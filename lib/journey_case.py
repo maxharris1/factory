@@ -33,7 +33,9 @@ SAFETY = (
 Claim = Literal["accepted", "delivered"]
 _SHA = re.compile(r"[0-9a-f]{40}")
 _STEPS = ("actor", "start", "end", "effect")
-_SENTENCE = re.compile(r"[^.!?;]+")
+_SENTENCE_END = re.compile(r"[.!?](?=\s|$)|;")
+_CLAUSE_END = re.compile(r",|\b(?:and|then)\b")
+_LEAD = frozenset({"a", "an", "the", "is", "are", "was", "were", "gets", "get"})
 _NEGATION = re.compile(r"\b(?:no|not|never|none|nothing|nobody|neither|nor|without|cannot|\w+n[’']t)\b")
 
 
@@ -210,15 +212,25 @@ def _subject(subject: Subject) -> Subject:
     return Subject(normalize_repo(subject.repo), subject.base, subject.head)
 
 
-def _quote(step: str, quote: str, sources: Sequence[tuple[str, str]]) -> Binding:
-    folded = _fold(quote)
-    pattern = re.compile(rf"(?<!\w){re.escape(folded)}(?!\w)")
+def _phrase(quote: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<!\w){re.escape(_fold(quote))}(?!\w)")
+
+
+def _quote(step: str, quotes: Mapping[str, str], sources: Sequence[tuple[str, str]]) -> Binding:
+    quote = quotes[step]
+    pattern = _phrase(quote)
+    others = [_phrase(q) for s, q in quotes.items() if s != step and q.strip()]
     bound = None
     for key, text in sources:
-        for sentence in _SENTENCE.findall(_fold(text)) if folded else ():
+        for sentence in _SENTENCE_END.split(_fold(text)) if quote.strip() else ():
             for match in pattern.finditer(sentence):
                 if _NEGATION.search(f"{sentence[: match.start()]} {sentence[match.end() :]}"):
                     raise CaseError(f"ambiguous binding for {step}: {key} negates {quote.strip()!r}")
+                lead = _CLAUSE_END.split(sentence[: match.start()])[-1]
+                for other in others:
+                    lead = other.sub(" ", lead)
+                if set(re.findall(r"\w+", lead)) - _LEAD:
+                    raise CaseError(f"ambiguous binding for {step}: {key} wraps {quote.strip()!r} in {lead.strip()!r}")
                 bound = bound or Binding(quote.strip(), key)
     if bound is None:
         raise CaseError(f"source is silent on {step}")
@@ -236,7 +248,7 @@ def _bind(
     sources = [(requirement.id, requirement.outcome)] + [
         (ruling.decision.id, ruling.decision.answer) for ruling in intent.decisions if ruling.status == "accepted"
     ]
-    return requirement, {step: _quote(step, quotes[step], sources) for step in _STEPS}
+    return requirement, {step: _quote(step, quotes, sources) for step in _STEPS}
 
 
 def freeze_case(
@@ -245,12 +257,7 @@ def freeze_case(
     root = _root(nodes)
     intent = root.intent
     subject = _subject(subject)
-    try:
-        owner = projects.resolve_project_id(subject.repo)
-    except ProjectIdentityError as exc:
-        raise CaseError(f"mixed project: {exc}") from exc
-    if owner != project_id(root.project):
-        raise CaseError(f"mixed project: {subject.repo} belongs to {owner}, not {root.project}")
+    _owned(subject, root.project, projects)
     requirement, steps = _bind(intent, journey.requirement, {step: getattr(journey, step) for step in _STEPS})
     carriers = sorted(
         (node.intent.issue_key, r.ac)
@@ -275,6 +282,15 @@ def freeze_case(
     return replace(case, case_id=_case_id(case))
 
 
+def _owned(subject: Subject, project: str, projects: ProjectIdentityRegistry) -> None:
+    try:
+        owner = projects.resolve_project_id(subject.repo)
+    except ProjectIdentityError as exc:
+        raise CaseError(f"mixed project: {exc}") from exc
+    if owner != project_id(project):
+        raise CaseError(f"mixed project: {subject.repo} belongs to {owner}, not {project}")
+
+
 def _case_id(case: JourneyCase) -> str:
     record = asdict(case)
     del record["case_id"]
@@ -285,7 +301,9 @@ def to_record(case: JourneyCase) -> dict[str, object]:
     return {"version": VERSION, **asdict(case)}
 
 
-def read_record(record: Mapping[str, object], *, intent: IntentSnapshot, subject: Subject) -> JourneyCase:
+def read_record(
+    record: Mapping[str, object], *, intent: IntentSnapshot, subject: Subject, projects: ProjectIdentityRegistry
+) -> JourneyCase:
     if record.get("version") != VERSION:
         raise CaseError(f"journey case record has version {record.get('version')}; this reader knows {VERSION}")
     case = JourneyCase(
@@ -307,6 +325,7 @@ def read_record(record: Mapping[str, object], *, intent: IntentSnapshot, subject
         raise CaseError(f"intent changed: case binds {case.parent}@{case.revision}")
     if _subject(subject) != case.subject:
         raise CaseError("subject changed")
+    _owned(case.subject, case.project, projects)
     bound = {step: getattr(case, step) for step in _STEPS}
     try:
         requirement, steps = _bind(intent, case.requirement, {step: b.text for step, b in bound.items()})
@@ -321,7 +340,7 @@ def blind(case: JourneyCase, environment: Environment, claims: Claims) -> tuple[
     simulated = set(environment.simulated)
     if unrunnable := set(case.dependencies) - set(environment.permitted) - simulated:
         raise CaseError(f"environment lacks dependencies {sorted(unrunnable)}")
-    rehearsed = bool(simulated & set(case.dependencies))
+    rehearsed = bool(simulated) or not case.dependencies
     obligations = (
         Obligation("end", case.end.text, simulated=rehearsed),
         Obligation("effect", case.effect.text, simulated=rehearsed),

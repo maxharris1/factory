@@ -89,7 +89,7 @@ def test_case_round_trips_redacted_and_binds_the_original_journey():
     parent = nodes[0].intent
 
     record = json.loads(json.dumps(to_record(case)))
-    assert read_record(record, intent=parent, subject=SUBJECT) == case
+    assert read_record(record, intent=parent, subject=SUBJECT, projects=PROJECTS) == case
     text = json.dumps(record)
     assert PRIVATE_URL not in text and AUTHOR not in text
 
@@ -204,11 +204,11 @@ def test_readback_refuses_changed_intent_subject_or_record():
     record = to_record(case)
     other_intent = _intent("7001", SIGNUP, NOTIFY)
     with pytest.raises(CaseError, match="intent changed"):
-        read_record(record, intent=other_intent, subject=SUBJECT)
+        read_record(record, intent=other_intent, subject=SUBJECT, projects=PROJECTS)
     with pytest.raises(CaseError, match="subject changed"):
-        read_record(record, intent=nodes[0].intent, subject=replace(SUBJECT, head="c" * 40))
+        read_record(record, intent=nodes[0].intent, subject=replace(SUBJECT, head="c" * 40), projects=PROJECTS)
     with pytest.raises(CaseError, match="record changed"):
-        read_record({**record, "outcome": "Anything."}, intent=nodes[0].intent, subject=SUBJECT)
+        read_record({**record, "outcome": "Anything."}, intent=nodes[0].intent, subject=SUBJECT, projects=PROJECTS)
 
 
 @pytest.mark.parametrize(
@@ -229,9 +229,9 @@ def test_readback_refuses_intent_text_changed_under_the_same_revision(path, text
     target[path[-1]] = text
     edited = intent_snapshot.read_record(saved)
     with pytest.raises(CaseError, match="intent changed"):
-        read_record(to_record(case), intent=edited, subject=SUBJECT)
+        read_record(to_record(case), intent=edited, subject=SUBJECT, projects=PROJECTS)
     original = intent_snapshot.read_record(json.loads(json.dumps(intent_snapshot.to_record(nodes[0].intent))))
-    assert read_record(to_record(case), intent=original, subject=SUBJECT) == case
+    assert read_record(to_record(case), intent=original, subject=SUBJECT, projects=PROJECTS) == case
 
 
 def test_view_states_before_results_that_simulation_supports_acceptance_never_delivery():
@@ -275,7 +275,7 @@ def test_clarification_makes_a_new_revision_and_keeps_the_old_promise():
     case = freeze_case(clarified, journey, SUBJECT, PROJECTS)
     assert case.outcome == SIGNUP
     with pytest.raises(CaseError, match="intent changed"):
-        read_record(to_record(case), intent=plain[0].intent, subject=SUBJECT)
+        read_record(to_record(case), intent=plain[0].intent, subject=SUBJECT, projects=PROJECTS)
 
 
 @pytest.mark.parametrize(
@@ -303,3 +303,48 @@ def test_unknown_requirement_or_conflicting_decisions_yield_no_case():
     conflicted = _tree((_clarify("The member row is stored."), replace(_clarify("Nothing is stored."), id="d-2")))
     with pytest.raises(CaseError, match="conflicting"):
         freeze_case(conflicted, _journey(conflicted), SUBJECT, PROJECTS)
+
+
+def test_readback_rechecks_current_project_ownership():
+    nodes, journey = _clarified()
+    foreign = replace(SUBJECT, repo="Other/Shop")
+    then = ProjectIdentityRegistry.from_bindings((RepoBinding("acme", "Other/Shop"),))
+    saved = json.loads(json.dumps(to_record(freeze_case(nodes, journey, foreign, then))))
+    assert read_record(saved, intent=nodes[0].intent, subject=foreign, projects=then).subject.repo == "other/shop"
+    with pytest.raises(CaseError, match="mixed project"):
+        read_record(saved, intent=nodes[0].intent, subject=foreign, projects=PROJECTS)
+
+
+def test_simulated_dependency_the_journey_omits_still_blocks_delivery():
+    nodes, journey = _clarified()
+    notify = _notify(nodes, replace(journey, dependencies=("sqlite",)))
+    view, _ = blind(notify, Environment(permitted=("sqlite",), simulated=("mail",)), Claims())
+    assert credits(view, Evidence("end", simulated=False, claim="accepted"))
+    assert not credits(view, Evidence("end", simulated=False, claim="delivered"))
+    real, _ = blind(notify, Environment(permitted=("sqlite",)), Claims())
+    assert credits(real, Evidence("end", simulated=False, claim="delivered"))
+    bare, _ = blind(replace(notify, dependencies=()), Environment(permitted=()), Claims())
+    assert not credits(bare, Evidence("end", simulated=False, claim="delivered"))
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "It is false that a member row is stored.",
+        "The claim that a member row is stored is wrong.",
+        "Nobody believes a member row is stored.",
+    ],
+)
+def test_excerpt_inside_a_wider_assertion_is_refused(answer):
+    nodes = _tree((_clarify(answer),))
+    with pytest.raises(CaseError, match="ambiguous binding for effect"):
+        freeze_case(nodes, _journey(nodes), SUBJECT, PROJECTS)
+
+
+def test_period_inside_a_word_does_not_split_the_assertion():
+    text = "Member data persists in members.sqlite"
+    nodes = _tree((_clarify(text),))
+    case = freeze_case(nodes, _journey(nodes, effect=text), SUBJECT, PROJECTS)
+    assert (case.effect.text, case.effect.source) == (text, "d-1")
+    saved = json.loads(json.dumps(to_record(case)))
+    assert read_record(saved, intent=nodes[0].intent, subject=SUBJECT, projects=PROJECTS) == case
