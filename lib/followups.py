@@ -298,6 +298,9 @@ def _defuse_gate_lines(text: str) -> str:
 
 SPLIT_LIMIT = 4_000
 SLICE_SECTIONS = ("Design & UX Specification", "Behavioral Contracts & Invariants", "Context & Anchors")
+PROMISE_SECTIONS = ("Why", "What to build", "Parent goal")
+PROMISE_LIMIT = 3_000
+_PARENT_GOAL = re.compile(r"From #(?P<source>\d+) \((?P<label>[^()\n]+)\):\n\n(?P<quote>(?:> .*|>)(?:\n(?:> .*|>))*)")
 INHERITED_LIMIT = 9_000
 SPLIT_DEPENDS_WORST = 9_999_999
 """The largest `Depends on:` issue a slice is sized for, so its sections do not depend on the numbers filed."""
@@ -348,12 +351,12 @@ def _heading_key(text: str) -> str:
     return " ".join(text.split()).casefold()
 
 
-_SLICE_KEYS = {_heading_key(heading): heading for heading in SLICE_SECTIONS}
-
-
-def slice_sections(text: str) -> tuple[tuple[str, str], ...]:
-    """Each of `SLICE_SECTIONS` the text has, with its body as written; a section ends at
+def slice_sections(
+    text: str, headings: tuple[str, ...] = SLICE_SECTIONS + PROMISE_SECTIONS
+) -> tuple[tuple[str, str], ...]:
+    """Each of `headings` the text has, with its body as written; a section ends at
     the next heading of its depth or shallower, and headings inside code never count."""
+    keys = {_heading_key(heading): heading for heading in headings}
     lines = re.sub(r"\r\n?", "\n", text or "").split("\n")
     code = _code_lines("\n".join(lines))
     found: dict[str, str] = {}
@@ -371,11 +374,11 @@ def slice_sections(text: str) -> tuple[tuple[str, str], ...]:
         if current is not None and level <= current[1]:
             close(index)
             current = None
-        if current is None and (heading := _SLICE_KEYS.get(_heading_key(match.group(2)))):
+        if current is None and (heading := keys.get(_heading_key(match.group(2)))):
             current = (heading, level, index + 1)
     if current is not None:
         close(len(lines))
-    return tuple((heading, found[heading]) for heading in SLICE_SECTIONS if found.get(heading))
+    return tuple((heading, found[heading]) for heading in headings if found.get(heading))
 
 
 def _split_bounds(lines: list[str]) -> tuple[int, int] | None:
@@ -450,7 +453,7 @@ def split_parts(plan_text: str) -> tuple[SplitPart, ...]:
             design_refs=_split_design_ref_field(lines),
             goal=_split_goal(lines),
             touches=_split_touches(lines),
-            sections=slice_sections(texts[old - 1]),
+            sections=slice_sections(texts[old - 1], SLICE_SECTIONS),
         ))
     return tuple(parts) if len(parts) >= 2 else ()
 
@@ -628,6 +631,7 @@ def split_issue(
     criteria = "".join(f"- {criterion}\n" for criterion in part.criteria)
     goal_text = "\n\n".join(_ungated((part.goal,) if part.goal else goal))
     goal_section = f"## Goal\n\n{goal_text}\n\n" if goal_text else ""
+    promise = _parent_promise(issue, part, goal, sections)
     scope = f"## Scope\n\n{_defuse_gate_lines(part.scope)}\n\n" if part.scope else ""
     excluded = "".join(f"- {item}\n" for item in _ungated(out_of_scope))
     excluded_section = f"## Out of scope\n\n{excluded}\n" if excluded else ""
@@ -639,7 +643,7 @@ def split_issue(
         f"Risk: {risk}\nPlan first: no\nDepends on: {depends}\n"
         f"Conflicts with: {', '.join(conflicts) or 'none'}\n{touches_line}"
         f"{_split_features(part.criteria, journeys)}"
-        f"{_split_design_refs(part, design_refs)}\n{goal_section}{scope}"
+        f"{_split_design_refs(part, design_refs)}\n{goal_section}{promise}{scope}"
     )
     tail = (
         f"{excluded_section}"
@@ -650,6 +654,28 @@ def split_issue(
     inherited = _inherited_sections(issue, part.sections, sections, room)
     body = head + inherited + tail
     return (part.title or f"Part {number} of #{issue}")[:256], body
+
+
+def _parent_promise(issue: str, part: SplitPart, goal: tuple[str, ...], sections: tuple[tuple[str, str], ...]) -> str:
+    found = dict(sections)
+    carried = _PARENT_GOAL.fullmatch(found.get("Parent goal", ""))
+    if carried and len(_unquoted(carried["quote"], carried["source"])) <= PROMISE_LIMIT:
+        return f"## Parent goal\n\n{carried.group(0)}\n\n"
+    legacy = [heading for heading in PROMISE_SECTIONS if found.get(heading)]
+    if not goal and legacy:
+        label, text = ", ".join(legacy), "\n\n".join(found[heading] for heading in legacy)
+    elif goal and part.goal:
+        label, text = "Goal", "\n\n".join(goal)
+    else:
+        return ""
+    if len(text) > PROMISE_LIMIT:
+        text = f"{text[:PROMISE_LIMIT]}\n[cut at {PROMISE_LIMIT} of {len(text)} characters; read the rest in #{issue}]"
+    return f"## Parent goal\n\nFrom #{issue} ({label}):\n\n{_defuse_gate_lines(text)}\n\n"
+
+
+def _unquoted(quote: str, source: str) -> str:
+    text = "\n".join(line[2:] for line in quote.split("\n"))
+    return re.sub(rf"\n\[cut at {PROMISE_LIMIT} of \d+ characters; read the rest in #{source}\]$", "", text)
 
 
 def _inherited_sections(
