@@ -22,6 +22,8 @@ Status = Literal[
     "unrepeated",
     "simulated",
     "stale",
+    "wrong-criterion",
+    "wrong-environment",
     "expired",
     "unverified",
     "unobserved",
@@ -30,13 +32,23 @@ Status = Literal[
 ]
 Attribution = Literal["introduced", "inherited", "unknown"]
 Outcome = Literal["verified", "contradicted", "inconclusive"]
-_FALLBACK: tuple[Status, ...] = ("simulated", "stale", "expired", "unverified", "unobserved", "infrastructure")
+_FALLBACK: tuple[Status, ...] = (
+    "simulated",
+    "stale",
+    "wrong-criterion",
+    "wrong-environment",
+    "expired",
+    "unverified",
+    "unobserved",
+    "infrastructure",
+)
 
 
 @dataclass(frozen=True)
 class Obligation:
     id: str
     kind: Kind
+    requirement_id: str
     critical: bool = True
 
     @property
@@ -55,6 +67,7 @@ class Conditions:
 @dataclass(frozen=True)
 class Subject:
     project: str
+    issue_key: str
     intent_revision: str
     revision: str
     base_revision: str
@@ -134,67 +147,88 @@ def _refusal(observation: Observation, subject: Subject) -> Refusal | None:
     return None
 
 
-def _evidence(step: Step, observation: Observation) -> Status | Result:
+def _evidence(step: Step, obligation: Obligation, observation: Observation, subject: Subject) -> Status | Result:
     if step.simulated:
         return "simulated"
     status = step.verification.status
     receipt = step.verification.receipt
+    requirement = step.verification.requirement
     if status == "wrong-revision":
         return "stale"
+    if status == "wrong-criterion":
+        return "wrong-criterion"
     if status == "expired":
         return "expired"
     if status == "absent":
         return "missing"
-    if status != "verified" or receipt is None:
+    if status != "verified" or receipt is None or requirement is None:
         return "unverified"
     if receipt.tested_head != observation.revision or receipt.intent_revision != observation.intent_revision:
         return "stale"
+    if receipt.issue_key != subject.issue_key:
+        return "wrong-criterion"
+    if not receipt.requirement_id == requirement.id == obligation.requirement_id:
+        return "wrong-criterion"
+    if receipt.environment != observation.conditions.environment:
+        return "wrong-environment"
     return step.result
 
 
 def _settle(
-    obligation: Obligation, observations: Sequence[Observation]
-) -> tuple[Status, tuple[tuple[str, Result], ...], list[tuple[Step, Observation]]]:
+    obligation: Obligation, subject: Subject, observations: Sequence[Observation]
+) -> tuple[Status, tuple[tuple[str, Result], ...], tuple[tuple[Observation, bool], ...]]:
+    """Grade each observation once; `failing` pairs each failed observation with whether it hit a dead end."""
     decided: list[tuple[str, Result]] = []
-    failing: list[tuple[Step, Observation]] = []
+    failing: dict[str, tuple[Observation, bool]] = {}
     fallbacks: set[Status] = set()
     for observation in observations:
         for step in observation.steps:
             if step.obligation_id != obligation.id:
                 continue
-            grade = _evidence(step, observation)
-            if grade in ("passed", "failed"):
-                decided.append((observation.id, grade))
-                if grade == "failed":
-                    failing.append((step, observation))
-            else:
+            grade = _evidence(step, obligation, observation, subject)
+            if grade not in ("passed", "failed"):
                 fallbacks.add(grade)
+                continue
+            if (observation.id, grade) not in decided:
+                decided.append((observation.id, grade))
+            if grade == "failed":
+                dead_end = failing.get(observation.id, (observation, False))[1] or step.dead_end
+                failing[observation.id] = (observation, dead_end)
     results = {result for _, result in decided}
     if len(results) > 1:
-        return "conflict", tuple(decided), failing
+        return "conflict", tuple(decided), ()
     if results:
-        return (results.pop() if len(decided) >= REPEATS else "unrepeated"), (), failing
-    return next((s for s in _FALLBACK if s in fallbacks), "missing"), (), failing
+        return (results.pop() if len(decided) >= REPEATS else "unrepeated"), (), tuple(failing.values())
+    return next((s for s in _FALLBACK if s in fallbacks), "missing"), (), ()
 
 
-def _attribute(obligation: Obligation, subjects: Sequence[Observation], bases: Sequence[Observation]) -> Attribution:
-    conditions = {o.conditions for o in subjects}
+def _matching(observation: Observation) -> tuple[Conditions, bool]:
+    return observation.conditions, observation.persisted_access
+
+
+def _attribute(
+    obligation: Obligation,
+    subject: Subject,
+    failing: Sequence[tuple[Observation, bool]],
+    bases: Sequence[Observation],
+) -> Attribution:
+    conditions = {_matching(o) for o, _ in failing}
     if len(conditions) != 1:
         return "unknown"
-    matched = [o for o in bases if o.conditions in conditions]
-    base_status, _, _ = _settle(obligation, matched)
+    matched = [o for o in bases if _matching(o) in conditions]
+    base_status, _, _ = _settle(obligation, subject, matched)
     return {"passed": "introduced", "failed": "inherited"}.get(base_status, "unknown")
 
 
 def _finding(
     obligation: Obligation, subject: Subject, subjects: Sequence[Observation], bases: Sequence[Observation]
 ) -> Finding:
-    status, discrepancy, failing = _settle(obligation, subjects)
+    status, discrepancy, failing = _settle(obligation, subject, subjects)
     if status != "failed":
         return Finding(obligation.id, subject.revision, status, discrepancy=discrepancy)
-    dead_end = all(step.dead_end and observation.persisted_access for step, observation in failing)
-    material = obligation.kind != "style" and (obligation.critical or dead_end)
-    return Finding(obligation.id, subject.revision, status, material, _attribute(obligation, subjects, bases))
+    dead_ends = sum(1 for observation, dead_end in failing if dead_end and observation.persisted_access)
+    material = obligation.kind != "style" and (obligation.critical or dead_ends >= REPEATS)
+    return Finding(obligation.id, subject.revision, status, material, _attribute(obligation, subject, failing, bases))
 
 
 def assess(
@@ -207,9 +241,13 @@ def assess(
     if any(prior.subject.project != subject.project for prior in history):
         raise ValueError(f"history contains assessments for another project (expected {subject.project})")
     known = {o.id for o in journey}
+    distinct: dict[str, Observation] = {}
+    for observation in observations:
+        if distinct.setdefault(observation.id, observation) != observation:
+            raise ValueError(f"observation id {observation.id} names two different observations")
     accepted: list[Observation] = []
     refused: list[Refusal] = []
-    for observation in observations:
+    for observation in distinct.values():
         unknown = {s.obligation_id for s in observation.steps} - known
         if unknown:
             raise ValueError(f"observation {observation.id} names unknown obligation {sorted(unknown)[0]}")

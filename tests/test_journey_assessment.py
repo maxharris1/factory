@@ -3,33 +3,49 @@ from dataclasses import replace
 import pytest
 
 from lib.evidence.receipt import EvidenceReceipt, Verification
+from lib.intent_snapshot import Requirement
 from lib.journey_assessment import Conditions, Observation, Obligation, Step, Subject, assess
 
 HEAD = "b" * 40
 BASE = "a" * 40
 FIX = "c" * 40
 INTENT = "1" * 16
+ISSUE = "shop/cart#1"
 SUBJECT = Subject(
-    project="shop", intent_revision=INTENT, revision=HEAD, base_revision=BASE, author="builder", verifier="qa"
+    project="shop",
+    issue_key=ISSUE,
+    intent_revision=INTENT,
+    revision=HEAD,
+    base_revision=BASE,
+    author="builder",
+    verifier="qa",
 )
 CONDITIONS = Conditions(inputs="cart-3-items", reset="fresh-db", environment="local", challenge="checkout")
+REQUIREMENTS = {
+    name: Requirement(f"req-{str(digit) * 12}", f"ac-{digit}", "outcome", "review")
+    for digit, name in enumerate(("cart", "to-payment", "payment", "button-color", "back-to-orders"), start=1)
+}
 JOURNEY = (
-    Obligation("cart", "screen"),
-    Obligation("to-payment", "transition"),
-    Obligation("payment", "screen"),
-    Obligation("button-color", "style"),
+    Obligation("cart", "screen", REQUIREMENTS["cart"].id),
+    Obligation("to-payment", "transition", REQUIREMENTS["to-payment"].id),
+    Obligation("payment", "screen", REQUIREMENTS["payment"].id),
+    Obligation("button-color", "style", REQUIREMENTS["button-color"].id),
+)
+DEAD_END_JOURNEY = (
+    JOURNEY[0],
+    Obligation("back-to-orders", "transition", REQUIREMENTS["back-to-orders"].id, critical=False),
 )
 
 
-def receipt(head=HEAD, revision=INTENT):
+def receipt(requirement_id, head=HEAD, revision=INTENT, *, issue_key=ISSUE, environment="local"):
     return EvidenceReceipt(
-        issue_key="issue-6987",
+        issue_key=issue_key,
         intent_revision=revision,
-        requirement_id="req-" + "0" * 12,
+        requirement_id=requirement_id,
         tested_head=head,
         claim="Journey step observed.",
         observation="Observed the screen.",
-        environment="local",
+        environment=environment,
         kind="screenshot",
         object_key="evidence/journey.png",
         sha256="0" * 64,
@@ -37,8 +53,10 @@ def receipt(head=HEAD, revision=INTENT):
     )
 
 
-def step(obligation_id, result="passed", *, head=HEAD, status="verified", **kwargs):
-    return Step(obligation_id, result, Verification(status, receipt=receipt(head)), **kwargs)
+def step(obligation_id, result="passed", *, head=HEAD, status="verified", proves=None, receipt_fields=None, **kwargs):
+    requirement = REQUIREMENTS[proves or obligation_id]
+    proof = receipt(requirement.id, head, **(receipt_fields or {}))
+    return Step(obligation_id, result, Verification(status, requirement=requirement, receipt=proof), **kwargs)
 
 
 def run(id, results, *, role="subject", revision=None, **kwargs):
@@ -91,11 +109,10 @@ def test_style_failure_alone_stays_advisory():
 
 
 def test_repeated_dead_end_for_user_with_persisted_access_is_material():
-    journey = (Obligation("cart", "screen"), Obligation("back-to-orders", "transition", critical=False))
     dead_end = {"cart": "passed", "back-to-orders": step("back-to-orders", "failed", dead_end=True)}
 
-    with_access = assess(journey, twice("s", dead_end, persisted_access=True), subject=SUBJECT)[-1]
-    anonymous = assess(journey, twice("s", dead_end), subject=SUBJECT)[-1]
+    with_access = assess(DEAD_END_JOURNEY, twice("s", dead_end, persisted_access=True), subject=SUBJECT)[-1]
+    anonymous = assess(DEAD_END_JOURNEY, twice("s", dead_end), subject=SUBJECT)[-1]
 
     assert with_access.outcome == "contradicted"
     assert with_access.cited == "back-to-orders"
@@ -224,7 +241,8 @@ def test_refuses_self_attestation_and_replayed_proof(override, reason):
 
 
 def test_receipt_from_another_intent_revision_is_stale():
-    replayed = Step("payment", "passed", Verification("verified", receipt=receipt(revision="2" * 16)))
+    proof = receipt(REQUIREMENTS["payment"].id, revision="2" * 16)
+    replayed = Step("payment", "passed", Verification("verified", requirement=REQUIREMENTS["payment"], receipt=proof))
 
     result = assess(JOURNEY, twice("s", {**CLEAN, "payment": replayed}), subject=SUBJECT)[-1]
 
@@ -266,4 +284,115 @@ def test_conflicting_repetitions_are_inconclusive_and_list_discrepancy():
 
 def test_unknown_obligation_is_rejected():
     with pytest.raises(ValueError, match="unknown obligation"):
-        assess(JOURNEY, (run("s-1", {"checkout": "passed"}),), subject=SUBJECT)
+        assess(JOURNEY, (run("s-1", {"checkout": step("checkout", proves="cart")}),), subject=SUBJECT)
+
+
+
+def dead_end_run(id, *, persisted_access, dead_end=True):
+    failed = step("back-to-orders", "failed", dead_end=dead_end)
+    return run(id, {"cart": "passed", "back-to-orders": failed}, persisted_access=persisted_access)
+
+
+def test_repeated_dead_end_stays_material_beside_a_guest_failure():
+    observations = (
+        dead_end_run("s-1", persisted_access=True),
+        dead_end_run("s-2", persisted_access=True),
+        dead_end_run("s-3", persisted_access=False),
+    )
+
+    result = assess(DEAD_END_JOURNEY, observations, subject=SUBJECT)[-1]
+
+    assert result.outcome == "contradicted"
+    assert result.cited == "back-to-orders"
+
+
+def test_single_dead_end_for_user_with_persisted_access_stays_advisory():
+    observations = (
+        dead_end_run("s-1", persisted_access=True),
+        dead_end_run("s-2", persisted_access=False),
+        dead_end_run("s-3", persisted_access=True, dead_end=False),
+    )
+
+    result = assess(DEAD_END_JOURNEY, observations, subject=SUBJECT)[-1]
+
+    assert result.outcome == "verified"
+    assert [f.obligation_id for f in result.advisories] == ["back-to-orders"]
+
+
+def test_same_observation_supplied_twice_counts_once():
+    failed = run("s-1", BROKEN)
+    clean = run("s-1", CLEAN)
+
+    broken = assess(JOURNEY, (failed, failed, *twice("b", CLEAN, role="base")), subject=SUBJECT)[-1]
+    verified = assess(JOURNEY, (clean, clean), subject=SUBJECT)[-1]
+
+    assert by_id(broken)["to-payment"].status == "unrepeated"
+    assert broken.outcome == "inconclusive"
+    assert by_id(verified)["cart"].status == "unrepeated"
+    assert verified.outcome == "inconclusive"
+
+
+def test_repeated_base_observation_counts_once():
+    base = run("b-1", CLEAN, role="base")
+
+    result = assess(JOURNEY, (*twice("s", BROKEN), base, base), subject=SUBJECT)[-1]
+
+    assert by_id(result)["to-payment"].attribution == "unknown"
+
+
+def test_duplicate_steps_within_one_observation_count_once():
+    doubled = run("s-1", CLEAN)
+    doubled = replace(doubled, steps=doubled.steps + (step("cart"),))
+
+    result = assess(JOURNEY, (doubled,), subject=SUBJECT)[-1]
+
+    assert by_id(result)["cart"].status == "unrepeated"
+
+
+def test_observation_id_reused_for_different_content_is_rejected():
+    with pytest.raises(ValueError, match="s-1"):
+        assess(JOURNEY, (run("s-1", CLEAN), run("s-1", BROKEN)), subject=SUBJECT)
+
+
+@pytest.mark.parametrize(
+    ("override", "status"),
+    [
+        ({"receipt_fields": {"issue_key": "fork/cart#1"}}, "wrong-criterion"),
+        ({"proves": "cart"}, "wrong-criterion"),
+        ({"status": "wrong-criterion"}, "wrong-criterion"),
+        ({"receipt_fields": {"environment": "windows"}}, "wrong-environment"),
+    ],
+)
+def test_proof_for_another_issue_requirement_or_environment_cannot_verify(override, status):
+    results = {**CLEAN, "to-payment": step("to-payment", **override)}
+
+    result = assess(JOURNEY, twice("s", results), subject=SUBJECT)[-1]
+
+    assert result.outcome == "inconclusive"
+    assert by_id(result)["to-payment"].status == status
+    assert result.cited == "to-payment"
+
+
+def test_base_receipt_from_another_environment_leaves_attribution_unknown():
+    clean_elsewhere = step("to-payment", head=BASE, receipt_fields={"environment": "windows"})
+    base = twice("b", {**CLEAN, "to-payment": clean_elsewhere}, role="base")
+
+    result = assess(JOURNEY, twice("s", BROKEN) + base, subject=SUBJECT)[-1]
+
+    assert by_id(result)["to-payment"].attribution == "unknown"
+
+
+def test_base_with_different_access_state_leaves_attribution_unknown():
+    observations = twice("s", BROKEN, persisted_access=True) + twice("b", CLEAN, role="base")
+    matched = twice("s", BROKEN, persisted_access=True) + twice("b", CLEAN, role="base", persisted_access=True)
+
+    assert by_id(assess(JOURNEY, observations, subject=SUBJECT)[-1])["to-payment"].attribution == "unknown"
+    assert by_id(assess(JOURNEY, matched, subject=SUBJECT)[-1])["to-payment"].attribution == "introduced"
+
+
+def test_attribution_uses_only_the_failing_observations():
+    other = run("s-3", {}, conditions=replace(CONDITIONS, inputs="cart-1-item"))
+
+    result = assess(JOURNEY, (*twice("s", BROKEN), other, *twice("b", CLEAN, role="base")), subject=SUBJECT)[-1]
+
+    assert by_id(result)["to-payment"].attribution == "introduced"
