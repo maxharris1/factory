@@ -24,8 +24,9 @@ dispatcher rejected it, and a late registration when its registration came
 after that rejection. Registration proven only by a dispatch is known to have
 happened but its wait is unknown. Wait to registration, review queue (queued
 to started) and active review (started to verdict) stay unknown unless both
-ends were seen. Each ready and review keeps its time (`at`: the ready post, or
-the review's last seen phase), so the timeline shows their order.
+ends were seen. Each ready and review keeps the time and id of its event (the
+ready post, or the review's last seen phase), so the timeline orders both by
+time, then numeric id.
 
 An approval of a revision whose previous approval had the same observed
 inputs is a candidate duplicate, never more. A changed input, or a new head,
@@ -74,6 +75,7 @@ class Ready:
 class Review:
     job: str
     at: float
+    event: str
     verdict: str | None
     queue: float | None
     active: float | None
@@ -161,7 +163,7 @@ def _classify(reviews: list[tuple[Review, dict | None]]) -> list[Review]:
         else:
             changed = tuple(name for name in INPUTS if inputs[name] != previous[name])
             classification = "mandatory" if changed else "candidate-duplicate"
-        classified.append(Review(review.job, review.at, review.verdict, review.queue, review.active,
+        classified.append(Review(review.job, review.at, review.event, review.verdict, review.queue, review.active,
                                  classification, changed, missing))
         previous = inputs
     return classified
@@ -190,7 +192,8 @@ def build(events: Iterable[dict]) -> tuple[Revision, ...]:
         revisions.setdefault(_key(event), ([], []))[0].append(_ready(event, linked.get(ref, [])))
     for (_, job), seen in sorted(phases.items(), key=lambda item: _last_seen(item[1])):
         verdict = seen.get("verdict")
-        review = Review(job, _last_seen(seen)[0], verdict["verdict"] if verdict else None,
+        last = max(seen.values(), key=_order)
+        review = Review(job, last["at"], str(last["id"]), verdict["verdict"] if verdict else None,
                         _span(seen.get("queued"), seen.get("started")), _span(seen.get("started"), verdict))
         revisions.setdefault(_key(next(iter(seen.values()))), ([], []))[1].append((review, verdict))
     return tuple(
@@ -239,15 +242,15 @@ def render(revisions: Iterable[Revision]) -> str:
     lines: list[str] = []
     for revision in revisions:
         lines.append(f"{revision.repo}#{revision.ticket} {revision.head}")
-        timeline = [(ready.at, f"ready {ready.id}: {ready.outcome}, wait to registration {_minutes(ready.wait)}")
+        timeline = [(ready.at, _id_order(ready.id), f"ready {ready.id}: {ready.outcome}, wait to registration {_minutes(ready.wait)}")
                     for ready in revision.readies]
         for review in revision.reviews:
             classified = review.classification or "-"
             if review.changed:
                 classified += f" ({', '.join(review.changed)} changed)"
-            timeline.append((review.at, f"review {review.job} {review.verdict or 'no verdict'}: "
+            timeline.append((review.at, _id_order(review.event), f"review {review.job} {review.verdict or 'no verdict'}: "
                                         f"queue {_minutes(review.queue)}, active {_minutes(review.active)}, {classified}"))
-        lines += [f"  at {_minutes(at)} {line}" for at, line in sorted(timeline, key=lambda item: item[0])]
+        lines += [f"  at {_minutes(at)} {line}" for at, _, line in sorted(timeline, key=lambda item: item[:2])]
     totals = summary(revisions)
     lines.append(" | ".join(f"{name} {count}" for name, count in totals["denominators"].items()))
     lines.append(f"candidate duplicates {totals['candidate_duplicates']}, "

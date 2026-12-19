@@ -111,6 +111,20 @@ def test_registration_at_the_rejection_second_follows_numeric_id_order():
     assert outcome("11") == Ready("1", 0, "late-registration", 5, True)
 
 
+@pytest.mark.parametrize(("verdict_id", "first"), [("9", "review j1"), ("11", "ready 10")])
+def test_a_ready_and_verdict_at_the_same_second_follow_numeric_id_order(verdict_id, first):
+    events = [
+        _event("7", "review", 3700, job="j1", phase="queued"),
+        _event("8", "review", 3800, job="j1", phase="started"),
+        _event(verdict_id, "review", 4400, job="j1", phase="verdict", verdict="APPROVE", inputs=INPUTS),
+        _event("10", "ready", 4400),
+    ]
+
+    timeline = eval_ready_registration.render(eval_ready_registration.build(events)).splitlines()
+
+    assert timeline[1].startswith(f"  at 73.3333m {first}")
+
+
 def test_a_dispatch_past_the_registration_check_proves_registration_with_unknown_wait():
     revisions = eval_ready_registration.build(event for event in PATTERN if event["id"] != "g2")
 
@@ -142,7 +156,7 @@ def test_a_changed_input_makes_the_second_approval_mandatory(name):
 
     [revision] = eval_ready_registration.build(events)
 
-    assert revision.reviews[1] == Review("j2", 50, "APPROVE", 10, 10, "mandatory", (name,))
+    assert revision.reviews[1] == Review("j2", 50, "j2-v", "APPROVE", 10, 10, "mandatory", (name,))
     assert eval_ready_registration.summary([revision])["candidate_duplicates"] == 0
 
 
