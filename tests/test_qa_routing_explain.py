@@ -1,3 +1,4 @@
+import ast
 import hashlib
 import json
 import os
@@ -52,7 +53,14 @@ qa:
 """
 
 
-def save_mix(db: Path) -> None:
+MEDIUM_POOL = (
+    ("cursor", "grok-4.7-xhigh", "medium", 40),
+    ("claude", "claude-opus-5-5", "medium", 30),
+    ("gemini", "gemini-4-neon", "medium", 30),
+)
+
+
+def save_mix(db: Path, qa_pool: tuple[tuple[str, str, str, int], ...] = MEDIUM_POOL) -> None:
     routing, findings = load_routing_yml()
     assert routing, findings
     shares = {
@@ -60,13 +68,9 @@ def save_mix(db: Path) -> None:
         for name in ("claude", "codex", "cursor", "gemini")
     }
     pool = []
-    for name, model, percent in (
-        ("cursor", "grok-4.7-xhigh", 40),
-        ("claude", "claude-opus-5-5", 30),
-        ("gemini", "gemini-4-neon", 30),
-    ):
+    for name, model, effort, percent in qa_pool:
         shares[name]["qa"] = percent
-        pool.append({"harness": name, "model": model, "effort": "medium"})
+        pool.append({"harness": name, "model": model, "effort": effort})
     outcome = routing_settings.change(
         db, routing, request_id="mix", actor="operator", approver="operator",
         action="save", expect=None, value={"shares": shares, "pools": {"qa": pool}}, now=1,
@@ -145,12 +149,14 @@ def test_requires_a_standalone_snapshot(tmp_path: Path, monkeypatch: pytest.Monk
 HALF = QaAllocation(1, (("claude-cloud", 50), ("cursor-cloud", 50)))
 
 
-def snapshot_with_mix(source: Path, db: Path) -> Path:
+def snapshot_with_mix(
+    source: Path, db: Path, qa_pool: tuple[tuple[str, str, str, int], ...] = MEDIUM_POOL, *, journal_mode: str = "DELETE",
+) -> Path:
     with closing(sqlite3.connect(source)) as live, closing(sqlite3.connect(db)) as copy:
         live.backup(copy)
-    save_mix(db)
+    save_mix(db, qa_pool)
     with closing(sqlite3.connect(db)) as copy:
-        copy.execute("PRAGMA journal_mode = DELETE")
+        copy.execute(f"PRAGMA journal_mode = {journal_mode}")
     return db
 
 
@@ -1187,3 +1193,127 @@ def test_audit_separates_same_label_and_bounds_policy_history(tmp_path: Path) ->
     assert first["runners"][0]["assigned"]["count"] == 1
     assert second["runners"][1]["requested"] == 100
     assert len(result.stdout.encode()) <= 4096
+
+
+MIX_DOC = ROOT / "docs/architecture/qa-mixed-policy.md"
+
+
+def _mix_doc_samples() -> dict[str, str]:
+    samples = re.findall(r"```(yaml|json|sh|text|python)\n(.*?)```", MIX_DOC.read_text(), re.S)
+    assert sorted(kind for kind, _ in samples) == ["json", "python", "sh", "text", "yaml"]
+    return dict(samples)
+
+
+def _production_trees() -> list[tuple[Path, ast.Module]]:
+    paths = [*sorted((ROOT / "lib").rglob("*.py")), *sorted((ROOT / "scripts").rglob("*.py")), ROOT / "bin/orch"]
+    return [(path.relative_to(ROOT), ast.parse(path.read_text())) for path in paths]
+
+
+def test_activate_3_no_live_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    shipped, _ = load_factory_md(ROOT / "factory.md")
+    assert shipped and shipped.qa and shipped.qa.mix is None
+
+    coordinators, assignments = [], []
+    for path, tree in _production_trees():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", None)) == "QaCoordinator":
+                coordinators.append((str(path), sorted(k.arg for k in node.keywords)))
+            targets = node.targets if isinstance(node, ast.Assign) else [getattr(node, "target", None)]
+            assignments += [(str(path), ast.unparse(t)) for t in targets
+                            if isinstance(t, ast.Attribute) and t.attr == "qa_mix"]
+    assert coordinators == [("lib/dispatch/core.py", ["connect", "port", "qa_diff", "qa_targets", "queue"])]
+    assert assignments == [("lib/dispatch/qa.py", "self.qa_mix")]
+
+    lab = Lab(tmp_path / "lab", gate="block", runners=("claude-cloud", "cursor-cloud"))
+    assert lab.run.dispatcher.qa.qa_mix is None
+    _audit_job(lab, "71101", "claude-cloud")
+    samples = _mix_doc_samples()
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    saved = json.loads(samples["json"])["saved_mix"]
+    shares = dict(saved["shares"])
+    snapshot_with_mix(lab.run.queue.path, snapshot / "snapshot.db", tuple(
+        (p["harness"], p["model"], p["effort"], shares[p["provider"]]) for p in saved["profiles"]
+    ), journal_mode="WAL")
+    with closing(sqlite3.connect(snapshot / "snapshot.db")) as connection:
+        assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+    assert sorted(path.name for path in snapshot.iterdir()) == ["snapshot.db"]
+    (snapshot / "factory.md").write_text(f"---\n{samples['yaml']}---\n")
+    (snapshot / "mix-evidence.json").write_text(samples["json"])
+    (snapshot / "saved_mix.py").write_text(samples["python"])
+    read = subprocess.run(
+        [sys.executable, "saved_mix.py"], cwd=snapshot, text=True, capture_output=True, check=True,
+        env={**os.environ, "PYTHONPATH": str(ROOT)},
+    )
+    assert json.loads(read.stdout) == saved
+    (snapshot / "saved_mix.py").unlink()
+    assert sorted(path.name for path in snapshot.iterdir()) == ["factory.md", "mix-evidence.json", "snapshot.db"]
+    command = shlex.split(samples["sh"])
+    assert command[:2] == ["python3", "scripts/qa_routing_explain.py"]
+    with closing(sqlite3.connect(snapshot / "snapshot.db")) as connection:
+        counts = [connection.execute(f"SELECT count(*) FROM {t}").fetchone() for t in ("jobs", "qa_runs", "qa_lanes")]
+    before = _fingerprint(snapshot)
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("explainer made a live call")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    monkeypatch.setattr(subprocess, "Popen", refuse)
+    monkeypatch.setattr(routing_settings, "change", refuse)
+    monkeypatch.chdir(snapshot)
+    outputs = []
+    for output in ("text", "json"):
+        assert main([*command[2:], "--format", output]) == 0
+        captured = capsys.readouterr()
+        assert not captured.err
+        outputs.append(captured.out)
+    fixtures = tmp_path / "fixtures" / "factory.md"
+    fixtures.parent.mkdir()
+    loads_fixtures = samples["yaml"].replace("  profile: none\n", "  profile: none\n  fixtures: {load: echo}\n")
+    fixtures.write_text(f"---\n{loads_fixtures}---\n")
+    assert main([*command[2:], "--factory-md", str(fixtures)]) == 0
+    assert "mix: new | refused (incomplete_capabilities)" in capsys.readouterr().out
+    evidence = json.loads(samples["json"])
+    for age, expected in ((3600, "mix: new | mixed gemini-trial"), (3601, "mix: new | refused (stale_readiness)")):
+        evidence["now"] = 1800000000 + age
+        aged = tmp_path / "fixtures" / f"evidence-{age}.json"
+        aged.write_text(json.dumps(evidence))
+        assert main([*command[2:], "--mix-evidence", str(aged)]) == 0
+        assert expected in capsys.readouterr().out
+    monkeypatch.undo()
+
+    assert samples["text"] in outputs[0]
+    assert "Audit s1 r1: 1 ticket" in outputs[0]
+    report = json.loads(outputs[1])
+    assert report["tickets"][0]["mix"]["status"] == "mixed"
+    assert report["audit"]["policies"][0]["tickets"] == 1
+    assert _fingerprint(snapshot) == before
+    with closing(sqlite3.connect(f"{(snapshot / 'snapshot.db').as_uri()}?mode=ro", uri=True)) as connection:
+        assert [connection.execute(f"SELECT count(*) FROM {t}").fetchone() for t in ("jobs", "qa_runs", "qa_lanes")] == counts
+
+    tree = ast.parse((ROOT / "scripts/qa_routing_explain.py").read_text())
+    imported = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
+    imported |= {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+    assert {name for name in imported if name.startswith("lib")} == {
+        "lib", "lib.dispatch.qa", "lib.factory_md", "lib.load", "lib.qa_cloud", "lib.qa_lane_diagnosis",
+        "lib.qa_mixed_policy", "lib.qa_runner_policy", "lib.qa_runners.claude_cloud", "lib.role_router",
+        "lib.routing_settings",
+    }
+    assert not [name for name in imported if name.split(".")[0] in {"socket", "subprocess", "urllib", "http", "requests"}]
+    [settings] = [node for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module == "lib.routing_settings"]
+    assert [alias.name for alias in settings.names] == ["live_routing"]
+
+
+def test_activate_3_mixed_policy_doc_lists_every_refusal_code() -> None:
+    tree = ast.parse((ROOT / "lib/qa_mixed_policy.py").read_text())
+    codes = {
+        node.args[0].value for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "PolicyRefusal"
+    }
+    [table] = re.findall(r"emits these refusal codes\.\n\n(.*?)\n\n", MIX_DOC.read_text(), re.S)
+    documented = re.findall(r"^\| `([a-z_]+)` \|", table, re.M)
+    assert len(documented) == len(set(documented))
+    assert set(documented) == codes
