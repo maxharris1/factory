@@ -16,8 +16,13 @@ differ from the manifest frozen at `init`:
 
 `export` writes one tick and does nothing without `--enable`. Nothing is read
 from the environment and there is no implicit time: `--at` is the only clock.
+A path flag may not be empty and no flag but `--project` may repeat.
+
 A refusal prints `qa_stage_series: <token>` to stderr and exits 2 without
-writing; a conflicting tick, a failed seal or an internal error exits 1.
+writing. A write that fails part way prints `qa_stage_series: unwritable` and
+exits 1; an export can then leave the slot's held file without its tick, and a
+rerun of the same tick commits both. A conflicting tick, a failed seal or an
+internal error also exits 1.
 """
 
 from __future__ import annotations
@@ -46,6 +51,19 @@ class _Refused(Exception):
     pass
 
 
+class _Once(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not self.default:
+            parser.error("repeated")
+        setattr(namespace, self.dest, values)
+
+
+def _path(value: str) -> Path:
+    if not value:
+        raise argparse.ArgumentTypeError("empty")
+    return Path(value)
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         raise _Refused("usage")
@@ -58,21 +76,21 @@ def _parser() -> _Parser:
     export = commands.add_parser("export", allow_abbrev=False)
     seal = commands.add_parser("seal", allow_abbrev=False)
     for command in (init, export, seal):
-        command.add_argument("--study", type=Path, required=True)
+        command.add_argument("--study", type=_path, required=True, action=_Once)
         command.add_argument("--project", action="append", required=True)
-        command.add_argument("--policy", type=Path, required=True)
-        command.add_argument("--resolution-seconds", type=int, required=True)
-        command.add_argument("--window-start", required=True)
-        command.add_argument("--window-stop", required=True)
-        command.add_argument("--cadence-seconds", type=float, required=True)
-        command.add_argument("--stale-after-seconds", type=float, required=True)
-        command.add_argument("--fixed-seconds", type=float, default=420.0)
+        command.add_argument("--policy", type=_path, required=True, action=_Once)
+        command.add_argument("--resolution-seconds", type=int, required=True, action=_Once)
+        command.add_argument("--window-start", required=True, action=_Once)
+        command.add_argument("--window-stop", required=True, action=_Once)
+        command.add_argument("--cadence-seconds", type=float, required=True, action=_Once)
+        command.add_argument("--stale-after-seconds", type=float, required=True, action=_Once)
+        command.add_argument("--fixed-seconds", type=float, default=420.0, action=_Once)
     export.add_argument("--enable", action="store_true")
-    export.add_argument("--at", required=True)
-    export.add_argument("--progress", type=Path, required=True)
-    export.add_argument("--observations", type=Path)
-    export.add_argument("--db", type=Path)
-    seal.add_argument("--out", type=Path, required=True)
+    export.add_argument("--at", required=True, action=_Once)
+    export.add_argument("--progress", type=_path, required=True, action=_Once)
+    export.add_argument("--observations", type=_path, action=_Once)
+    export.add_argument("--db", type=_path, action=_Once)
+    seal.add_argument("--out", type=_path, required=True, action=_Once)
     return parser
 
 
@@ -131,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
         body, code = _run(_parser().parse_args(argv))
     except (_Refused, StudyError) as refused:
         sys.stderr.write(f"qa_stage_series: {refused}\n")
-        return 2
+        return 1 if str(refused) == "unwritable" else 2
     except Exception:
         sys.stderr.write("qa_stage_series: internal\n")
         return 1

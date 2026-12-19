@@ -2811,6 +2811,24 @@ REFUSALS = [
     pytest.param("init", {}, "exists", id="init-existing-study"),
     pytest.param("seal", {"out": None}, "usage", id="seal-no-out"),
     pytest.param("seal", {"out": Path("progress")}, "exists", id="seal-existing-out"),
+    pytest.param("export", {"progress": ""}, "usage", id="export-empty-progress"),
+    pytest.param("export", {"observations": ""}, "usage", id="export-empty-observations"),
+    pytest.param("export", {"observations": None, "db": ""}, "usage", id="export-empty-db"),
+    pytest.param("export", {"study": ""}, "usage", id="export-empty-study"),
+    pytest.param("export", {"policy": ""}, "usage", id="export-empty-policy"),
+    pytest.param("init", {"study": ""}, "usage", id="init-empty-study"),
+    pytest.param("seal", {"out": ""}, "usage", id="seal-empty-out"),
+    pytest.param(
+        "export", {"observations": [Path(f"{CANARY}.jsonl"), Path("lanes.jsonl")]}, "usage",
+        id="export-repeated-observations",
+    ),
+    pytest.param(
+        "export", {"observations": None, "db": [Path(f"{CANARY}.db"), Path("orch.db")]}, "usage",
+        id="export-repeated-db",
+    ),
+    pytest.param("export", {"at": [CANARY, iso(AT)]}, "usage", id="export-repeated-at"),
+    pytest.param("seal", {"out": Path("study/sealed")}, "inside-study", id="seal-out-inside-study"),
+    pytest.param("seal", {"out": Path(f"{CANARY}/../study/sealed")}, "inside-study", id="seal-out-dotdot-into-study"),
 ]
 
 
@@ -2877,3 +2895,43 @@ def test_export_and_seal_leave_sources_unchanged_and_open_no_network(tmp_path, m
         assert calls == []
     finally:
         writer.close()
+
+
+def test_seal_refuses_an_output_inside_the_study_and_a_later_seal_still_succeeds(tmp_path, monkeypatch, capsys):
+    write_policy(tmp_path / "policy")
+    (tmp_path / "progress").mkdir()
+    write_export(tmp_path / "lanes.jsonl", [lane("lid-a")])
+    monkeypatch.chdir(tmp_path)
+    assert series_cli(cli_argv(tmp_path, "init", SEAL)) == 0
+    for slot in range(5):
+        assert series_cli(cli_argv(tmp_path, "export", SEAL, at=iso(T0 + 60 * slot))) == 0
+    (tmp_path / "link").symlink_to(tmp_path / "study")
+    capsys.readouterr()
+    study = snapshot(tmp_path / "study")
+
+    for out in (Path("study/sealed"), Path("link/sealed"), Path("study/ticks/sealed")):
+        assert series_cli(cli_argv(tmp_path, "seal", SEAL, out=out)) == 2
+        assert capsys.readouterr() == ("", "qa_stage_series: inside-study\n")
+    assert snapshot(tmp_path / "study") == study
+
+    assert series_cli(cli_argv(tmp_path, "seal", SEAL, out=Path("study-sealed"))) == 0
+    assert json.loads(capsys.readouterr().out) == {"status": "sealed", "reason": None, "slot": None}
+    assert snapshot(tmp_path / "study") == study
+
+
+def test_export_write_failure_exits_1_and_a_rerun_commits(tmp_path, monkeypatch, capsys):
+    init_study(tmp_path / "study", SETTINGS)
+    write_policy(tmp_path / "policy")
+    write_attempt(tmp_path / "progress", Attempt("lid-a", "run-1", 1, "claude-cloud"), [(0, M.RUNNER_ACCEPTED)])
+    write_export(tmp_path / "lanes.jsonl", [lane("lid-a")])
+    argv = cli_argv(tmp_path, "export")
+
+    monkeypatch.setattr(os, "replace", failing_tick_replace("ticks"))
+    assert series_cli(argv) == 1
+    assert capsys.readouterr() == ("", "qa_stage_series: unwritable\n")
+    assert (tmp_path / "study" / "held" / "10.json").exists()
+    assert not (tmp_path / "study" / "ticks" / "10.json").exists()
+    monkeypatch.undo()
+
+    assert series_cli(argv) == 0
+    assert json.loads(capsys.readouterr().out) == {"slot": 10, "status": "ok", "reason": None, "outcome": "written"}

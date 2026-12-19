@@ -458,6 +458,8 @@ class Seal:
 def seal_study(root: Path, settings: StudySettings, out: Path) -> Seal:
     if os.path.lexists(out):
         raise StudyError("exists")
+    if out.resolve().is_relative_to(root.resolve()):
+        raise StudyError("inside-study")
     last = int((settings.window_stop - settings.window_start) // settings.cadence_seconds)
     try:
         study: Study | None = open_study(root, settings)
