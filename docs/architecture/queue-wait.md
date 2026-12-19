@@ -1,6 +1,6 @@
 # Reading a queue wait in `orch trace`
 
-`orch trace <repo>#<ticket> --json` gives each job attempt a `queue` object. It shows what the dispatcher recorded while the job waited for pickup. It also shows when a failover moved a review to another harness. `orch trace` is read-only: it opens the database with `mode=ro` and never asks a provider or the device pool for the current state.
+`orch trace <repo>#<ticket> --json` gives each job attempt a `queue` object. It shows what the dispatcher recorded while the job waited for pickup. It also shows when a failover moved a review to another harness, and when ticket processing moved a queued job to another harness in place. `orch trace` is read-only: it opens the database with `mode=ro` and never asks a provider or the device pool for the current state.
 
 ## Example
 
@@ -24,7 +24,8 @@
       "disposition": "rerouted",
       "successor_row": 1,
       "picked_up_at": null,
-      "wait_seconds": null
+      "wait_seconds": null,
+      "moves": []
     },
     {
       "origin_row": 0,
@@ -37,7 +38,8 @@
       "disposition": "running",
       "successor_row": null,
       "picked_up_at": 115.0,
-      "wait_seconds": 15.0
+      "wait_seconds": 15.0,
+      "moves": []
     }
   ],
   "queued": [
@@ -52,7 +54,8 @@
       "disposition": "queued",
       "successor_row": null,
       "picked_up_at": null,
-      "wait_seconds": null
+      "wait_seconds": null,
+      "moves": []
     }
   ],
   "rerouted": [
@@ -67,7 +70,8 @@
       "disposition": "rerouted",
       "successor_row": 1,
       "picked_up_at": null,
-      "wait_seconds": null
+      "wait_seconds": null,
+      "moves": []
     },
     {
       "origin_row": 0,
@@ -80,7 +84,8 @@
       "disposition": "running",
       "successor_row": null,
       "picked_up_at": 125.0,
-      "wait_seconds": 25.0
+      "wait_seconds": 25.0,
+      "moves": []
     }
   ]
 }
@@ -93,6 +98,12 @@
 - **A wait detail.** `wait source=<category> <harness>=<category> ...` names the requested harness's category first, then each alternative in pool order. Harness names are `claude`, `codex`, `cursor` and `gemini`. A category is one of `quota-or-account-limit`, `placement-capacity`, `routing-exclusion`, `writer-independence`, `available`, `chosen` or `unknown`. Any stored detail outside that grammar reads `"unknown"`, and its time is kept.
 - **`null` is never `0`.** `picked_up_at` and `wait_seconds` are `null` when trace cannot see a pickup. `wait_seconds` runs from the origin's `enqueued_at` to this job's pickup.
 - **`disposition`** is the job state, or `rerouted` when a failover cancelled the job.
+- **`moves`** lists each in-place move of this job or a job in its failover chain, oldest first: `{"at", "moved_from", "moved_to", "reason"}`. Ticket processing moves a queued job without cancelling it, so the job keeps its id, attempt and `enqueued_at`, and `wait_seconds` still runs from the first enqueue. A failover instead cancels the job and queues a successor, which shows as `disposition: "rerouted"` and a `successor_row`, not as a move. `reason` is the category the dispatcher decided on when the job moved:
+  - `routing-exclusion`: live routing settings removed the old harness from the role's shares or pool, or the dispatcher refused it.
+  - `quota-or-account-limit`: the old harness was signed out, every account was held, or its lane was usage-limited.
+  - `unknown`: the move was recorded before the dispatcher stored a reason.
+
+  A stored move outside that grammar reads `moved_from` and `moved_to` as `null` and `reason` as `"unknown"`, and its time is kept.
 
 The `queue` object holds only harness names, category tokens, store timestamps, durations, row indices and job states. It holds no job, comment, account or device ids, no machine or OS user names, and no provider message, request body or credential. [`test_queue_wait_output_holds_no_identifiers_or_raw_text`](../../tests/test_trace.py) puts sentinels in each of those places and checks that none of them appears.
 
@@ -109,3 +120,4 @@ Trace cannot show these facts for an earlier wait. Most were never stored. Facts
 7. **Time to pickup after a requeue or a release before pickup.** A requeue or poller release writes a `requeued-*` or `released-*` event. Trace then keeps `enqueued_at` but shows `wait_seconds` as `null`. `SQLiteJobQueue.release` writes no event and keeps the job's queue-wait clock. Trace shows the latest pickup, and `wait_seconds` runs from `enqueued_at` through the released claim. The earlier pickup leaves no record.
 8. **The origin of a broken, garbled or looping `failover_of` chain.** `origin_row` and `enqueued_at` are `null`.
 9. **The original text of a detail outside the grammar.** It stays in `job_events.detail`, but trace shows `unknown`, so a raw provider message or credential never reaches its output.
+10. **Which guard fact and which readings were behind a move's `quota-or-account-limit`.** The dispatcher stores only the category. It does not store whether the harness was signed out, held on an account or lane-limited, or what headroom it read, and a balance read now cannot explain an earlier move. A move from before the dispatcher stored a reason reads `unknown`, because the same move can follow a routing change or a hold.

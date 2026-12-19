@@ -967,20 +967,22 @@ class DispatcherBase:
         if not share_override and not self.refused_harnesses:
             return
         guards = self._guards(ticket) if share_override else None
-        guard_cache: dict[str, bool] = {}
+        guard_cache: dict[str, str | None] = {}
 
-        def _is_guarded(harness: str) -> bool:
+        def _guard_reason(harness: str) -> str | None:
             if harness not in guard_cache:
-                if guards is None:
-                    guard_cache[harness] = False
+                facts = None if guards is None else guards(harness)
+                if facts is not None and (facts.signed_out or facts.usage_held):
+                    guard_cache[harness] = "quota-or-account-limit"
+                elif facts is not None and facts.refused:
+                    guard_cache[harness] = "routing-exclusion"
                 else:
-                    facts = guards(harness)
-                    guard_cache[harness] = facts.refused or facts.signed_out or facts.usage_held
+                    guard_cache[harness] = None
             return guard_cache[harness]
 
         now = self.queue.now()
         placement = self._placement_config()
-        updates: list[tuple[str, str, str, str]] = []
+        updates: list[tuple[str, str, str, str, str]] = []
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             rows = connection.execute(
@@ -1004,7 +1006,8 @@ class DispatcherBase:
                     continue
                 off = review_off if action == "review" else build_off
                 live_off = live_review_off if action == "review" else live_build_off
-                if old not in off and not _is_guarded(old):
+                reason = "routing-exclusion" if old in off else _guard_reason(old)
+                if reason is None:
                     continue
                 detail = json.loads(row["detail"]) if row["detail"] else {}
                 if isinstance(detail, dict):
@@ -1043,17 +1046,17 @@ class DispatcherBase:
                             action,
                             target,
                             "rerouted",
-                            f"retargeted queued {action} from {old} to {target}",
+                            f"retargeted queued {action} from {old} to {target} reason={reason}",
                             now,
                         ),
                     )
-                    updates.append((str(row["id"]), action, old, target))
+                    updates.append((str(row["id"]), action, old, target, reason))
             connection.commit()
         if self.log is not None:
-            for job_id, action, old, target in updates:
+            for job_id, action, old, target, reason in updates:
                 self.log(
                     f"job {job_id[:8]} {ticket.repo}#{ticket.ticket_id} "
-                    f"{action}: rerouted: retargeted queued {action} from {old} to {target}"
+                    f"{action}: rerouted: retargeted queued {action} from {old} to {target} reason={reason}"
                 )
 
     def _stored_route(

@@ -28,9 +28,25 @@ _CATEGORY = (
     "(?:quota-or-account-limit|placement-capacity|routing-exclusion"
     "|writer-independence|available|chosen|unknown)"
 )
-_WAIT = re.compile(
-    rf"wait source={_CATEGORY}(?: (?:{'|'.join(KNOWN_HARNESSES)})={_CATEGORY})*"
+_HARNESS = f"(?:{'|'.join(KNOWN_HARNESSES)})"
+_WAIT = re.compile(rf"wait source={_CATEGORY}(?: {_HARNESS}={_CATEGORY})*")
+_MOVE = re.compile(
+    rf"retargeted queued (?:plan|build|fix|update-from-main|review)"
+    rf" from (?P<moved_from>{_HARNESS}) to (?P<moved_to>{_HARNESS})"
+    r"(?: reason=(?P<reason>routing-exclusion|quota-or-account-limit|unknown))?"
 )
+
+
+@dataclass(frozen=True)
+class Move:
+    """A queued job the dispatcher moved to another harness in place. reason is
+    "unknown" when none was recorded; both harnesses are None, never raw text,
+    when the recorded detail is outside the dispatcher's move grammar."""
+
+    at: float
+    moved_from: str | None
+    moved_to: str | None
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -52,6 +68,7 @@ class QueueWait:
     successor_row: int | None
     picked_up_at: float | None
     wait_seconds: float | None
+    moves: tuple[Move, ...]
 
 
 @dataclass(frozen=True)
@@ -203,6 +220,7 @@ def _queue_waits(
 
     waited: dict[str, list[tuple[float, str]]] = {}
     rerouted: set[str] = set()
+    moved: dict[str, list[Move]] = {}
     released: dict[str, list[float]] = {}
     for job_id, event, detail, at in events:
         if event in _WAIT_EVENTS and detail.startswith("wait "):
@@ -211,6 +229,13 @@ def _queue_waits(
             )
         elif event == "cancelled" and detail.startswith("rerouted-"):
             rerouted.add(job_id)
+        elif event == "rerouted":
+            move = _MOVE.fullmatch(detail)
+            moved.setdefault(job_id, []).append(
+                Move(at, None, None, "unknown")
+                if move is None
+                else Move(at, move["moved_from"], move["moved_to"], move["reason"] or "unknown")
+            )
         elif event.startswith("released") or "requeued" in event:
             released.setdefault(job_id, []).append(at)
 
@@ -245,6 +270,9 @@ def _queue_waits(
                 if picked is not None and enqueued is not None and not requeued_first
                 else None
             ),
+            moves=tuple(sorted(
+                (move for member in chain for move in moved.get(member, ())), key=lambda move: move.at
+            )),
         )
     return result
 
