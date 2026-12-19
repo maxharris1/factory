@@ -1497,15 +1497,16 @@ def _qa_mix(qa: dict, shootout: object) -> tuple[QaMix | None, list[Finding]]:
             findings.append(Finding("error", "qa.mix cannot be combined with qa.shootout"))
         if isinstance(raw_runners, list) and "local-docker" in raw_runners:
             findings.append(Finding("error", "qa.mix cannot be combined with local-docker"))
-    if required and "revision" not in value:
+    revision = value.get("revision")
+    if required and revision is None:
         findings.append(Finding("error", "missing required field 'qa.mix.revision'"))
-    revision = _qa_int(
-        value.get("revision"), "qa.mix.revision", 1, QA_ALLOCATION_MAX_REVISION, 0, findings
-    )
+    revision = _qa_int(revision, "qa.mix.revision", 1, QA_ALLOCATION_MAX_REVISION, 0, findings)
     environments = _qa_mix_environments(value, required, findings)
-    saved_version = None
-    if "saved_version" in value:
-        saved_version = _qa_int(value["saved_version"], "qa.mix.saved_version", 1, None, 0, findings)
+    saved_version = value.get("saved_version")
+    if "saved_version" in value and saved_version is None:
+        findings.append(Finding("error", "qa.mix.saved_version must be a positive integer"))
+    elif saved_version is not None:
+        saved_version = _qa_int(saved_version, "qa.mix.saved_version", 1, None, 0, findings)
     if not required or any(item.severity == "error" for item in findings):
         return None, findings
     return QaMix(revision=revision, environments=environments, saved_version=saved_version), findings

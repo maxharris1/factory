@@ -1615,6 +1615,11 @@ MIX_BAD = [
         id="no-revision",
     ),
     pytest.param(
+        {**MIX_BASE, "mix": _mix(revision=None)},
+        "missing required field 'qa.mix.revision'",
+        id="revision-null",
+    ),
+    pytest.param(
         {**MIX_BASE, "mix": _mix(revision=0)},
         "qa.mix.revision must be an integer from 1 to 1000000000",
         id="revision-0",
@@ -1671,6 +1676,11 @@ MIX_BAD = [
         {**MIX_BASE, "mix": _mix(saved_version="3")},
         "qa.mix.saved_version must be a positive integer",
         id="saved-version-str",
+    ),
+    pytest.param(
+        {**MIX_BASE, "mix": _mix(saved_version=None)},
+        "qa.mix.saved_version must be a positive integer",
+        id="saved-version-null",
     ),
     pytest.param({**MIX_BASE, "mix": _mix(color="blue")}, "unknown field 'qa.mix.color'", id="unknown-key"),
     pytest.param(
