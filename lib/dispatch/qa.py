@@ -567,9 +567,10 @@ def decide_gate(
 
 
 def _arms(qa: QaConfig, primary: str | None = None) -> tuple[tuple[str, str], ...]:
-    arms = [(primary or qa.runners[0].name, "primary")]
+    lead = primary or qa.runners[0].name
+    arms = [(lead, "primary")]
     if qa.shootout:
-        arms.extend((runner.name, "shootout") for runner in qa.runners[1:])
+        arms.extend((runner.name, "shootout") for runner in qa.runners if runner.name != lead)
     return tuple(arms)
 
 
@@ -1022,7 +1023,7 @@ class QaCoordinator:
                         generation, decision, runner, arm, live, base_commit=base_commit,
                         targets=targets, visual_gaps=visual_gaps,
                         exploration_ticket=fresh,
-                        assignment=assignment,
+                        assignment=assignment if arm == "primary" else None,
                     )
             connection.commit()
 

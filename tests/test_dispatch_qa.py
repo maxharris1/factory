@@ -2064,3 +2064,31 @@ def test_activate_1_refused_activation_runs_current_policy_and_records_poll_erro
     [job] = lab.run.qa_jobs()
     assert job["runner"] == "claude-cloud"
     assert "assignment" not in job
+
+
+def test_activate_1_shootout_after_a_mixed_primary_runs_the_other_runner(tmp_path: Path) -> None:
+    lab, source, original = _mixed_lab(tmp_path, hold=True, paths=("src/**",))
+    run = lab.run
+    _publish(lab)
+    base = run.thread.base
+    run.thread.base = replace(
+        base,
+        factory=replace(base.factory, qa=replace(base.factory.qa, mix=None, gate="report", shootout=True)),
+    )
+    assert [runner.name for runner in run.thread.base.factory.qa.runners] == ["claude-cloud", "cursor-cloud"]
+
+    lab.current_head = HEAD_B
+    run.post("r2", ready(HEAD_B, "2/3", body=scenarios("qa-1", "qa-2", pack="demo")), head=HEAD_B)
+    run.poll()
+    run.finish("codex", "v2")
+    run.post("v2", verdict(HEAD_B, "APPROVE"))
+    run.poll(3)
+    lab.tick(7)
+
+    assert run.rows("SELECT runner, arm FROM qa_runs WHERE head = ? ORDER BY rowid", HEAD_B) == [
+        ("cursor-cloud", "primary"), ("claude-cloud", "shootout")
+    ]
+    head_b = [job for job in run.qa_jobs() if job["head"] == HEAD_B]
+    assert {job["runner"]: "assignment" in job for job in head_b} == {"cursor-cloud": True, "claude-cloud": False}
+    assert next(job for job in head_b if job["runner"] == "cursor-cloud")["assignment"] == original["assignment"]
+    assert len(source.calls) == 1
