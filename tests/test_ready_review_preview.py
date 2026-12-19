@@ -285,8 +285,16 @@ def test_registered_guidance_follows_the_recorded_dispatch_outcome():
         (fixture([*REGISTERED, {**_approval("j1", 100)[2], "inputs": None}]), "events[4].inputs must be an object"),
         (fixture([{**PENDING[0], "id": 5}]), "events[1].id must be a non-empty string"),
         (fixture([{**PENDING[0], "at": "0"}]), "events[1].at must be seconds"),
+        ({**fixture(PENDING), "ticket": " "}, "ticket must be a non-empty string without surrounding spaces"),
+        ({**fixture(PENDING), "ticket": "12 "}, "ticket must be a non-empty string without surrounding spaces"),
+        ({**fixture(PENDING), "repo": " acme/app"}, "repo must be a non-empty string without surrounding spaces"),
+        ({**fixture([]), "version": True}, "unsupported preview version True"),
+        ({**fixture([]), "version": 1.0}, "unsupported preview version 1.0"),
+        ({**fixture([]), "stored": {key: 34 for key in fixture([])["stored"]}}, "stored values must be sha256 digests"),
+        ({**fixture([]), "stored": {"k": "sha"}}, "stored values must be sha256 digests"),
     ],
-    ids=["ticket", "repo", "short-head", "receipt-id", "null-inputs", "event-id", "event-at"],
+    ids=["ticket", "repo", "short-head", "receipt-id", "null-inputs", "event-id", "event-at",
+         "blank-ticket", "padded-ticket", "padded-repo", "bool-version", "float-version", "int-digest", "short-digest"],
 )
 def test_invalid_selectors_and_nested_types_exit_2(tmp_path, capsys, data, message):
     code, out, err = run_main(tmp_path, capsys, data)
@@ -294,6 +302,51 @@ def test_invalid_selectors_and_nested_types_exit_2(tmp_path, capsys, data, messa
     assert (code, out) == (2, "")
     assert err.startswith("ready_review_preview: unsupported input: ") and message in err
     assert len(err.splitlines()) == 1
+
+
+LATE = [
+    _event("r2", "ready", 100),
+    _event("d2", "dispatch", 160, ready="r2", outcome="rejected-unregistered-ready"),
+    _event("g2", "registration", 3600, ready="r2"),
+]
+
+
+def test_an_earlier_pending_ready_on_the_head_blocks_a_recovery_post():
+    pending = ready_review_preview.preview({**fixture(PENDING + LATE), "now": 5000})
+    elsewhere = ready_review_preview.preview({**fixture([
+        _event("r1", "ready", 0, OLD),
+        _event("d1", "dispatch", 60, OLD, ready="r1", outcome="ready-awaiting-registration"),
+        *LATE,
+    ]), "now": 5000})
+
+    assert pending["gaps"] == [{"gap": "registration-pending", "ready": "r1"}]
+    assert (pending["guidance"]["action"], pending["guidance"]["post_ready"]) == ("await-registration", False)
+    assert "r1" in pending["guidance"]["next"]
+    assert (elsewhere["guidance"]["action"], elsewhere["guidance"]["post_ready"]) == ("post-ready", True)
+
+
+def test_a_review_dispatched_for_an_earlier_ready_on_the_head_blocks_a_recovery_post():
+    reviewed = ready_review_preview.preview({**fixture(REGISTERED + LATE), "now": 5000})["guidance"]
+    elsewhere = ready_review_preview.preview({**fixture([
+        _event("r1", "ready", 0, OLD),
+        _event("g1", "registration", 30, OLD, ready="r1"),
+        _event("d1", "dispatch", 60, OLD, ready="r1", outcome="queued-review"),
+        *LATE,
+    ]), "now": 5000})["guidance"]
+
+    assert (reviewed["action"], reviewed["post_ready"]) == ("await-review", False)
+    assert "r1" in reviewed["next"] and "queued its review" in reviewed["next"]
+    assert (elsewhere["action"], elsewhere["post_ready"]) == ("post-ready", True)
+
+
+def test_an_answered_review_points_to_the_existing_verdict():
+    answered = [*REGISTERED[:2], _event("d1", "dispatch", 60, ready="r1", outcome="answered-review")]
+
+    guidance = ready_review_preview.preview(fixture(answered))["guidance"]
+
+    assert (guidance["action"], guidance["post_ready"]) == ("read-verdict", False)
+    assert "answered-review" in guidance["next"] and "existing verdict" in guidance["next"]
+    assert "queued its review" not in guidance["next"]
 
 
 def _leaves(value, path=()):

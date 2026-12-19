@@ -40,6 +40,7 @@ RECEIPT_FIELDS = ("id", "requirement_id", "kind", "use", "surface")
 EVENT_TEXT = ("id", "kind", "repo", "ticket", "head", "ready", "outcome", "job", "phase", "verdict")
 REVIEW_ESTABLISHED = frozenset({"queued-review", "answered-review"})
 DIGEST = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 class PreviewInputError(ValueError):
@@ -116,8 +117,17 @@ def _unresolved(events: list[Mapping], repo: str, ticket: str, head: str) -> lis
 
 def _registration(revision: timeline.Revision | None, events: list[Mapping], repo: str, unresolved: list[str]) -> dict:
     reviews = revision.reviews if revision is not None else ()
+    readies = {ready.id for ready in revision.readies} if revision is not None else set()
+    dispatched = sorted(
+        (event for event in events
+         if event["kind"] == "dispatch" and event["repo"].lower() == repo and event["ready"] in readies
+         and event["outcome"] in REVIEW_ESTABLISHED),
+        key=lambda event: (event["at"], timeline._id_order(event["id"])),
+    )
     record = {
         "unresolved_links": unresolved,
+        "pending_readies": [ready.id for ready in revision.readies if ready.outcome == "pending"] if readies else [],
+        "review_dispatches": [{"ready": event["ready"], "outcome": event["outcome"]} for event in dispatched],
         "verdicts": [review.verdict for review in reviews if review.verdict is not None],
         "reviews_in_progress": [review.job for review in reviews if review.verdict is None],
     }
@@ -133,9 +143,7 @@ def _registration(revision: timeline.Revision | None, events: list[Mapping], rep
 
 
 def _gaps(registration: dict, evidence: ReadyEvidence) -> list[dict]:
-    gaps = []
-    if registration["status"] == "pending":
-        gaps.append({"gap": "registration-pending", "ready": registration["ready"]})
+    gaps = [{"gap": "registration-pending", "ready": ready} for ready in registration["pending_readies"]]
     if registration["status"] == "rejected":
         gaps.append({"gap": "ready-rejected", "ready": registration["ready"],
                      "outcomes": [o for o in registration["dispatch_outcomes"] if o.startswith("rejected-")]})
@@ -165,16 +173,12 @@ def _guidance(registration: dict, evidence: ReadyEvidence) -> dict:
             "Another ready post at this head adds nothing."
             + (" Close the evidence gaps meanwhile." if evidence.missing or evidence.unknown else "")
         )}
-    if status == "registered":
+    dispatched = registration["review_dispatches"]
+    if status == "registered" and activity is None and not dispatched:
         outcomes = registration["dispatch_outcomes"]
-        if activity is None and not REVIEW_ESTABLISHED.intersection(outcomes):
-            return {"action": "await-dispatch", "post_ready": False, "next": (
-                f"Ready {ready} registered, but the dispatcher outcomes ({', '.join(outcomes) or 'none recorded'}) "
-                "do not establish a review of this head. Follow that outcome; another ready at this head adds nothing."
-            )}
-        return {"action": "await-review", "post_ready": False, "next": (
-            f"Ready {ready} registered and " + (activity or "the dispatcher queued its review; "
-                                                "another ready at this head would repeat it.")
+        return {"action": "await-dispatch", "post_ready": False, "next": (
+            f"Ready {ready} registered, but the dispatcher outcomes ({', '.join(outcomes) or 'none recorded'}) "
+            "do not establish a review of this head. Follow that outcome; another ready at this head adds nothing."
         )}
     if status == "rejected":
         outcomes = [o for o in registration["dispatch_outcomes"] if o.startswith("rejected-")]
@@ -184,6 +188,21 @@ def _guidance(registration: dict, evidence: ReadyEvidence) -> dict:
         )}
     if activity is not None:
         return {"action": "await-review", "post_ready": False, "next": activity[0].upper() + activity[1:]}
+    if dispatched and dispatched[-1]["outcome"] == "answered-review":
+        return {"action": "read-verdict", "post_ready": False, "next": (
+            f"Ready {dispatched[-1]['ready']} was handled as answered-review: an existing verdict on this head "
+            "already answers it and no review was queued. Address that verdict; another ready at this head adds nothing."
+        )}
+    if dispatched:
+        return {"action": "await-review", "post_ready": False, "next": (
+            f"Ready {dispatched[-1]['ready']} registered and the dispatcher queued its review; "
+            "another ready at this head would repeat it."
+        )}
+    if registration["pending_readies"]:
+        return {"action": "await-registration", "post_ready": False, "next": (
+            f"Ready {', '.join(registration['pending_readies'])} at this head is still ready-awaiting-registration; "
+            "the dispatcher rechecks it on its own, so no new ready post is proposed."
+        )}
     if registration["unresolved_links"]:
         return {"action": "confirm-ready", "post_ready": False, "next": (
             f"Dispatch or registration records {', '.join(registration['unresolved_links'])} name a ready "
@@ -232,15 +251,15 @@ def _metrics(revisions: tuple[timeline.Revision, ...], head: str, evidence: Read
 
 def preview(data: object) -> dict:
     data = _mapping(data, "input")
-    if data.get("version") != VERSION:
+    if type(data.get("version")) is not int or data["version"] != VERSION:
         raise PreviewInputError(f"unsupported preview version {data.get('version')!r}; this reader knows {VERSION}")
     if absent := [name for name in FIELDS if name not in data]:
         raise PreviewInputError("missing fields: " + ", ".join(absent))
     if extra := sorted(set(data) - set(FIELDS)):
         raise PreviewInputError("unsupported fields: " + ", ".join(extra))
     for name in ("repo", "ticket"):
-        if not (isinstance(data[name], str) and data[name]):
-            raise PreviewInputError(f"{name} must be a non-empty string")
+        if not (isinstance(data[name], str) and data[name] and data[name] == data[name].strip()):
+            raise PreviewInputError(f"{name} must be a non-empty string without surrounding spaces")
     if not (isinstance(data["head"], str) and timeline._FULL_HEAD.fullmatch(data["head"])):
         raise PreviewInputError("head must be a full hex revision")
     repo, ticket, head = data["repo"].lower(), data["ticket"], data["head"]
@@ -248,6 +267,8 @@ def preview(data: object) -> dict:
         raise PreviewInputError("now must be Unix seconds")
     events = [_event(position, event) for position, event in enumerate(_list(data["events"], "events"), start=1)]
     stored = data["stored"] if data["stored"] is None else dict(_mapping(data["stored"], "stored"))
+    if stored is not None and not all(isinstance(value, str) and SHA256.fullmatch(value) for value in stored.values()):
+        raise PreviewInputError("stored values must be sha256 digests")
     try:
         revisions = tuple(
             revision for revision in timeline.build(events) if (revision.repo, revision.ticket) == (repo, ticket)
