@@ -157,6 +157,15 @@ whatever order the YAML uses. It cannot be combined with shootout or with
 local-docker. Without it qa.runners keeps its order and its first runner
 stays primary.
 
+qa.mix opts the project into the central QA mix (issue #6873). It takes
+enabled, a boolean, and when enabled a revision (an integer of at least 1),
+environments (exactly one token each for claude-cloud, cursor-cloud and
+gemini-cloud, stored in QA_MIX_RUNNERS order) and an optional saved_version
+(an integer of at least 1). Disabled, it parses to QaConfig.mix None. An
+enabled mix cannot be combined with qa.allocation, shootout or local-docker.
+Like qa.exploration, its unknown keys are always mix problems, and with
+strict=False mix problems warn and disable only qa.mix.
+
 Unknown fields are errors by default, as check-config reads them. The
 poller, feeder and waiter read factory.md with strict=False (issue #288):
 an unknown field is a warning there, so a just-merged factory.md naming a
@@ -267,6 +276,7 @@ _FEEDER_KEYS = {"max_holders_per_path", "exclusive_paths", "required_checks"}
 DEFAULT_MAX_HOLDERS_PER_PATH = 2
 QA_RUNNERS = ("claude-cloud", "cursor-cloud", "local-docker")
 QA_ALLOCATION_MAX_REVISION = 10**9
+QA_MIX_RUNNERS = ("claude-cloud", "cursor-cloud", "gemini-cloud")
 QA_GATES = ("report", "block")
 QA_PROFILES = ("full-stack", "supabase", "none")
 QA_VIDEO = ("multi-step", "always", "never")
@@ -291,11 +301,13 @@ _QA_KEYS = {
     "evidence",
     "exploration",
     "allocation",
+    "mix",
     *(name.replace("-", "_") for name in QA_RUNNERS),
 }
 _QA_ALLOCATION_KEYS = {"revision", "weights"}
 _QA_WEIGHT_KEYS = {"runner", "weight"}
 _QA_EXPLORATION_KEYS = {"enabled", "journeys", "minutes", "actions"}
+_QA_MIX_KEYS = {"enabled", "revision", "environments", "saved_version"}
 _JOURNEY_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _URL = re.compile(r"^https?://\S+$")
 _NAME_RULE = "a name, not a value or URL"
@@ -353,6 +365,13 @@ class QaAllocation:
 
 
 @dataclass(frozen=True)
+class QaMix:
+    revision: int
+    environments: tuple[tuple[str, str], ...]
+    saved_version: int | None = None
+
+
+@dataclass(frozen=True)
 class QaConfig:
     runners: tuple[QaRunner, ...]
     lane: QaLane
@@ -372,6 +391,7 @@ class QaConfig:
     evidence: QaEvidence = QaEvidence()
     exploration: QaExploration | None = None
     allocation: QaAllocation | None = None
+    mix: QaMix | None = None
 
 
 @dataclass(frozen=True)
@@ -1264,24 +1284,28 @@ def _qa(data: dict, strict: bool) -> tuple[QaConfig | None, list[Finding]]:
     unknown = "error" if strict else "warning"
     problems: list[Finding] = []
     exploration_problems: list[Finding] = []
-    qa = _qa_config(data["qa"], problems, unknown, exploration_problems)
+    mix_problems: list[Finding] = []
+    qa = _qa_config(data["qa"], problems, unknown, exploration_problems, mix_problems)
     if strict:
-        all_problems = [*problems, *exploration_problems]
+        all_problems = [*problems, *exploration_problems, *mix_problems]
         if any(item.severity == "error" for item in all_problems):
             return None, all_problems
         return qa, all_problems
-    exp_warnings = _exploration_warnings(exploration_problems)
+    off_warnings = [
+        *_off_warnings("qa.exploration", exploration_problems),
+        *_off_warnings("qa.mix", mix_problems),
+    ]
     if not any(item.severity == "error" for item in problems):
-        return qa, [*problems, *exp_warnings]
+        return qa, [*problems, *off_warnings]
     warnings = [Finding("warning", item.message) for item in problems]
-    return None, [*warnings, *exp_warnings, Finding("warning", "qa is off: its block is invalid")]
+    return None, [*warnings, *off_warnings, Finding("warning", "qa is off: its block is invalid")]
 
 
-def _exploration_warnings(findings: list[Finding]) -> list[Finding]:
+def _off_warnings(field: str, findings: list[Finding]) -> list[Finding]:
     if not findings:
         return []
     warnings = [Finding("warning", item.message) for item in findings]
-    return [*warnings, Finding("warning", f"qa.exploration is off: {findings[0].message}")]
+    return [*warnings, Finding("warning", f"{field} is off: {findings[0].message}")]
 
 
 def _qa_exploration(
@@ -1342,6 +1366,7 @@ def _qa_config(
     problems: list[Finding],
     unknown: str,
     exploration_problems: list[Finding],
+    mix_problems: list[Finding],
 ) -> QaConfig | None:
     if not isinstance(value, dict):
         problems.append(Finding("error", "qa must be a mapping"))
@@ -1369,6 +1394,10 @@ def _qa_config(
     allocation = None
     if "allocation" in value:
         allocation = _qa_allocation(value, shootout, problems, unknown)
+    mix: QaMix | None = None
+    if "mix" in value:
+        mix, mix_findings = _qa_mix(value, shootout)
+        mix_problems.extend(mix_findings)
     if required and value.get("profile") is None:
         problems.append(Finding("error", "missing required field 'qa.profile'"))
     profile = _qa_choice(value.get("profile"), "qa.profile", QA_PROFILES, problems)
@@ -1419,6 +1448,7 @@ def _qa_config(
         evidence=QaEvidence(video=video or "multi-step", trace=trace or "on-failure"),
         exploration=exploration,
         allocation=allocation,
+        mix=mix,
     )
 
 
@@ -1446,6 +1476,64 @@ def _qa_allocation(
     if any(item.severity == "error" for item in problems[start:]):
         return None
     return QaAllocation(revision=revision, weights=weights)
+
+
+def _qa_mix(qa: dict, shootout: object) -> tuple[QaMix | None, list[Finding]]:
+    value = qa["mix"]
+    if not isinstance(value, dict):
+        return None, [Finding("error", "qa.mix must be a mapping")]
+    findings = _unknown(value, _QA_MIX_KEYS, "qa.mix", "error")
+    enabled = value.get("enabled")
+    if "enabled" not in value:
+        findings.append(Finding("error", "missing required field 'qa.mix.enabled'"))
+    elif not isinstance(enabled, bool):
+        findings.append(Finding("error", "qa.mix.enabled must be true or false"))
+    required = enabled is True
+    if required:
+        raw_runners = qa.get("runners")
+        if "allocation" in qa:
+            findings.append(Finding("error", "qa.mix cannot be combined with qa.allocation"))
+        if shootout is True:
+            findings.append(Finding("error", "qa.mix cannot be combined with qa.shootout"))
+        if isinstance(raw_runners, list) and "local-docker" in raw_runners:
+            findings.append(Finding("error", "qa.mix cannot be combined with local-docker"))
+    if required and "revision" not in value:
+        findings.append(Finding("error", "missing required field 'qa.mix.revision'"))
+    revision = _qa_int(
+        value.get("revision"), "qa.mix.revision", 1, QA_ALLOCATION_MAX_REVISION, 0, findings
+    )
+    environments = _qa_mix_environments(value, required, findings)
+    saved_version = None
+    if "saved_version" in value:
+        saved_version = _qa_int(value["saved_version"], "qa.mix.saved_version", 1, None, 0, findings)
+    if not required or any(item.severity == "error" for item in findings):
+        return None, findings
+    return QaMix(revision=revision, environments=environments, saved_version=saved_version), findings
+
+
+def _qa_mix_environments(
+    mix: dict, required: bool, findings: list[Finding]
+) -> tuple[tuple[str, str], ...]:
+    if "environments" not in mix:
+        if required:
+            findings.append(Finding("error", "missing required field 'qa.mix.environments'"))
+        return ()
+    raw = mix["environments"]
+    if not isinstance(raw, dict):
+        findings.append(Finding("error", "qa.mix.environments must be a mapping"))
+        return ()
+    findings.extend(_unknown(raw, set(QA_MIX_RUNNERS), "qa.mix.environments", "error"))
+    environments: list[tuple[str, str]] = []
+    for name in QA_MIX_RUNNERS:
+        field = f"qa.mix.environments.{name}"
+        environment = raw.get(name)
+        if name not in raw:
+            findings.append(Finding("error", f"missing required field '{field}'"))
+        elif not isinstance(environment, str) or _MODEL.fullmatch(environment) is None:
+            findings.append(Finding("error", f"{field} must be a token"))
+        else:
+            environments.append((name, environment))
+    return tuple(environments)
 
 
 def _qa_weights(
