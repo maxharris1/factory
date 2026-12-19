@@ -585,3 +585,42 @@ def test_child_goal_equal_to_a_narrative_sentence_is_emitted_once_with_the_sourc
     assert [parse_intake(body, ()).goal for _, body in split] == [
         (SENTENCE,), (), (SENTENCE,), ("Prove the banner in the browser.",)
     ]
+
+
+def test_spec_section_nested_in_a_criteria_section_of_the_narrative_is_kept(tmp_path):
+    root = (
+        LEGACY_ROOT.replace(SENTENCE, "A checkout banner.")
+        .replace("## Acceptance criteria", "### Acceptance criteria")
+        .replace("## Out of scope", f"#### Behavioral Contracts & Invariants\n\n{SENTENCE}\n\n## Out of scope")
+    )
+    assert dict(slice_sections(root))["Behavioral Contracts & Invariants"] == SENTENCE
+    split = _nested_split(root)
+    assert [body.count(PRICE) for _, body in split] == [1, 1, 1, 1]
+    for _, body in split:
+        assert "ac-1: The banner appears on checkout" not in body.split("## Parent goal")[1].split("\n## ")[0]
+    flow = DesignSplitFlow(tmp_path, issue_body=root)
+    plan = _two_part_plan("- ac-1: Write A in `lib/a.py`.", "- ac-2: Write B in `lib/b.py`.")
+    assert flow.plan("500", "ac=met", estimated(300, plan)) == "auto-split"
+    assert [body.count(PRICE) for _, body, _ in flow.actions.issues.values()] == [1, 1]
+
+
+def test_child_goal_equal_to_one_sentence_of_a_narrative_paragraph_is_emitted_once():
+    rest = "Keep the banner visible until checkout ends."
+    plan = ROOT_PLAN.replace("Goal: Render the checkout banner.", f"Goal: {SENTENCE}")
+    children = _split(LEGACY_ROOT.replace(SENTENCE, f"{SENTENCE} {rest}"), int(ROOT), plan, 7001)
+    split = children + _split(children[0][1], 7001, CHILD_PLAN, 7003)
+    assert [body.count(PRICE) for _, body in split] == [1, 1, 1, 1]
+    for _, body in split:
+        assert body.count(rest) == 1, body
+        assert f"From #{ROOT} (" in body and "From #7001" not in body
+        assert parse_intake(body, ()).defects == ()
+    assert f"> {rest}\n\n" in split[0][1]
+    assert f"> {SENTENCE}\n\n" in split[3][1]
+
+
+def test_child_goal_inside_a_longer_sentence_leaves_the_parent_goal_whole():
+    narrative = f"Shoppers asked for this: {SENTENCE[0].lower()}{SENTENCE[1:]}"
+    plan = ROOT_PLAN.replace("Goal: Render the checkout banner.", f"Goal: {SENTENCE[0].lower()}{SENTENCE[1:]}")
+    (_, first), _ = _split(LEGACY_ROOT.replace(SENTENCE, narrative), int(ROOT), plan, 7001)
+    assert f"> {narrative}\n\n" in first
+    assert "From #7000 (Why, What to build):" in first

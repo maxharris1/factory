@@ -367,7 +367,7 @@ def slice_sections(
     code = _code_lines("\n".join(lines))
     found: dict[str, str] = {}
     outer: tuple[str, int, list[str]] | None = None
-    inner: tuple[str | None, int, list[str]] | None = None
+    cuts: list[tuple[str | None, int, list[str]]] = []
 
     def close(section: tuple[str | None, int, list[str]]) -> None:
         if section[0] is not None:
@@ -377,25 +377,24 @@ def slice_sections(
         match = None if index in code else _HEADING.match(line.strip())
         if match is not None:
             level, key = len(match.group(1)), _heading_key(match.group(2))
-            if inner is not None and level <= inner[1]:
-                close(inner)
-                inner = None
+            while cuts and level <= cuts[-1][1]:
+                close(cuts.pop())
             if outer is not None and level <= outer[1]:
                 close(outer)
                 outer = None
             if outer is None and (heading := keys.get(key)):
                 outer = (heading, level, [])
                 continue
-            if outer is not None and inner is None and outer[0] in PROMISE_SECTIONS:
+            if outer is not None and outer[0] in PROMISE_SECTIONS and not any(cut[0] for cut in cuts):
                 spec = keys.get(key) if keys.get(key) in SLICE_SECTIONS else None
-                if spec or (2 <= level <= 4 and _PARSED_HEADING.fullmatch(match.group(2))):
-                    inner = (spec, level, [])
+                if spec or (not cuts and 2 <= level <= 4 and _PARSED_HEADING.fullmatch(match.group(2))):
+                    cuts.append((spec, level, []))
                     continue
-        if inner is not None:
-            inner[2].append(line)
+        if cuts:
+            cuts[-1][2].append(line)
         elif outer is not None:
             outer[2].append(line)
-    for section in (inner, outer):
+    for section in (*reversed(cuts), outer):
         if section is not None:
             close(section)
     return tuple((heading, found[heading]) for heading in headings if found.get(heading))
@@ -699,12 +698,21 @@ def _parent_promise(
         if len(text) > PROMISE_LIMIT:
             text = f"{text[:PROMISE_LIMIT]}\n[cut at {PROMISE_LIMIT} of {len(text)} characters; read the rest in #{issue}]"
         source, paragraphs = issue, _paragraphs(text)
-    own = {" ".join(paragraph.split()) for paragraph in _paragraphs(shown)}
-    kept = [paragraph for paragraph in paragraphs if " ".join(paragraph.split()) not in own]
-    if len(kept) < len(paragraphs):
+    own = _paragraphs(shown)
+    kept = [left for paragraph in paragraphs if (left := _without(own, paragraph))]
+    if kept != paragraphs:
         label += _ALSO_GOAL
     quote = _defuse_gate_lines("\n\n".join(kept)) or ">"
     return f"## Parent goal\n\nFrom #{source} ({label}):\n\n{quote}\n\n"
+
+
+def _without(shown: list[str], paragraph: str) -> str:
+    """`paragraph` less each of the `shown` paragraphs it holds as whole sentences."""
+    left = paragraph
+    for text in shown:
+        words = r"\s+".join(map(re.escape, text.split()))
+        left = re.sub(rf"(?:\A|(?<=[.!?;]\s)|(?<=\n))[ \t]*{words}(?=\s|\Z)[ \t]*", "", left)
+    return paragraph if left == paragraph else re.sub(r"\n[ \t]*(?=\n)", "", left).strip()
 
 
 def _paragraphs(text: str) -> list[str]:
