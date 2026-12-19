@@ -18,6 +18,10 @@ evidence separately.
 | Did QA judge correctly? | Wrong judgments / independently adjudicated assignments | False passes and false failures separately, unassigned scope, missing fixtures, base result and observation gaps |
 | Did knowledge help? | Correct facts found / expected facts on frozen queries, then repeated work per comparable ticket | Stale and foreign hits, empty cases, omitted facts, latency and actual exposure |
 
+For [hosted comparisons](../tests/test_qa_trial_preflight.py), count an arm
+stopped before the launcher call as never started. A committed reservation
+still counts against the budget even when there was no launch call.
+
 ## How do we compare the verification pilot with earlier work?
 
 Freeze the [pilot cohort](../docs/architecture/verification-pilot.md) before
