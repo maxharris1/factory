@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, get_args
+from typing import Any, NoReturn, get_args
 
 import pytest
 
@@ -7874,6 +7874,7 @@ def _capability_loss_lab(tmp_path: Path, trial_env: dict[str, object], case: str
         ("gemini-unapproved", GEMINI_TRIAL, ("claim", "unconfigured")),
         ("gemini-trial-refused", GEMINI_TRIAL, ("launch", "trial-refused")),
         ("gemini-circuit-after-claim", GEMINI_TRIAL, ("launch", "circuit-open")),
+        ("gemini-circuit-after-launch-mark", GEMINI_TRIAL, ("launch", "circuit-open")),
         ("cursor-circuit-open", "cursor-cloud", ("claim", "circuit-open")),
         ("cursor-unregistered", "cursor-cloud", ("claim", "unregistered")),
         ("no-runner-left", "cursor-cloud", None),
@@ -7893,6 +7894,21 @@ def test_activate_2_capability_loss_records_deviation_never_assigned_pass(
         ]
         _open_circuit(lab, GEMINI_TRIAL)
         _restart_trial(lab, trial_env, transport, tmp_path / "attempts")
+    elif case == "gemini-circuit-after-launch-mark":
+        transport.model = NEON_LOW
+        lab.worker._claim()
+        _open_circuit(lab, GEMINI_TRIAL)
+
+        def crash(*_args: object, **_kwargs: object) -> NoReturn:
+            raise SystemExit("worker killed between the launch mark and the move")
+
+        lab.worker._move_to_next = crash  # type: ignore[method-assign]
+        with pytest.raises(SystemExit):
+            lab.tick()
+        [(marked,)] = lab.run.rows("SELECT launch_called_at FROM qa_lanes")
+        assert marked is not None and transport.starts == []
+        _restart_trial(lab, trial_env, transport, tmp_path / "attempts")
+        assert lab.worker.runners[GEMINI_TRIAL].attempt_id_for_lane(_trial_row(lab).lane_id) is None
     elif case == "cursor-circuit-open":
         _open_circuit(lab, "cursor-cloud")
     elif case == "cursor-unregistered":
@@ -7926,6 +7942,36 @@ def test_activate_2_capability_loss_records_deviation_never_assigned_pass(
     assert lab.run.rows("SELECT runner, state FROM qa_runs WHERE job_id = ?", job_id) == [("claude-cloud", "queued")]
     assert [h["runner"] for h in headers] == ["claude-cloud"]
     assert f"Runner: assigned {assigned}, accepted claude-cloud (moved: {reason})" in lab.only_comment()
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_activate_2_replayed_started_trial_adopts_through_open_circuit(
+    tmp_path: Path, trial_env: dict[str, object],
+) -> None:
+    lab, transport = _capability_loss_lab(tmp_path, trial_env, "gemini-circuit-after-launch-mark")
+    job_id = _mixed_thread(lab, _mixed_record(tmp_path, GEMINI_TRIAL))
+    transport.model = NEON_LOW
+    trial = lab.worker.runners[GEMINI_TRIAL]
+    start = trial.launch
+
+    def started_then_killed(lane: Lane) -> NoReturn:
+        start(lane)
+        raise SystemExit("worker killed after the trial started")
+
+    trial.launch = started_then_killed  # type: ignore[method-assign]
+    with pytest.raises(SystemExit):
+        lab.tick()
+    assert len(transport.starts) == 1
+    assert lab.run.rows("SELECT agent_id FROM qa_lanes") == [(None,)]
+    _open_circuit(lab, GEMINI_TRIAL)
+    _restart_trial(lab, trial_env, transport, tmp_path / "attempts")
+    lab.tick(3)
+
+    assert len(transport.starts) == 1
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == []
+    assert lab.launched() == []
+    [row] = lab.run.rows("SELECT runner, agent_id FROM qa_lanes")
+    assert row[0] == GEMINI_TRIAL and row[1] is not None
 
 
 def _stopped_state(lab: Lab) -> tuple[object, ...]:
