@@ -16,11 +16,12 @@ _JUDGMENT_KEYS = frozenset({"packet_id", "packet_digest", "judge", "findings"})
 _RULING_KEYS = frozenset({"rule", "reproduction", "duplicate_of"})
 _JUDGE = re.compile(r"[a-zA-Z0-9._-]+")
 _HISTORY = re.compile(
-    r"\b(?:approv(?:e|ed|es|al)|revise[ds]?|blocked|rejected|verdicts?|request[ _-]?changes|changes[ _-]?requested"
-    r"|re-?review(?:ed)?|(?:un)?merged|merge[ _-]?(?:state|status))\b"
-    r"|\brounds?\s*(?:[=:#]|\d)"
-    r"|\b(?:first|second|third|prior|previous|earlier|last|next|final)\s+rounds?\b"
+    r"(?<![a-z0-9])(?:approv(?:e|ed|es|al)|revise[ds]?|blocked|rejected|verdicts?|request[ _-]?changes"
+    r"|changes[ _-]?requested|re-?review(?:ed)?|(?:un)?merged|merge[ _-]?(?:state|status))(?![a-z0-9])"
+    r"|(?<![a-z0-9])rounds?[\"']?\s*(?:[=:#]|\d)"
+    r"|(?<![a-z0-9])(?:first|second|third|prior|previous|earlier|last|next|final)\s+rounds?(?![a-z0-9])"
 )
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 
 
 class MatchError(ValueError):
@@ -173,14 +174,11 @@ def packets(manifest: Manifest, *, salt: str) -> tuple[dict, list[dict]]:
             "evidence": case["evidence"],
             "findings": [{"finding_id": ref, "text": refs[ref][2]} for ref in sorted(refs)],
         }
-        visible = json.dumps(
-            [packet[key] for key in sorted(PACKET_KEYS - {"packet_id", "findings"})]
-            + [finding["text"] for finding in packet["findings"]],
-            ensure_ascii=False,
-        ).casefold()
-        if any(identity in visible for identity in identities):
+        fields = [packet[key] for key in sorted(PACKET_KEYS - {"packet_id", "findings"})]
+        fields += [finding["text"] for finding in packet["findings"]]
+        if any(identity in field.casefold() for field in fields for identity in identities):
             raise MatchError(f"{case_id}: packet reveals identity")
-        if _HISTORY.search(visible):
+        if any(_HISTORY.search(_CAMEL.sub(" ", field).casefold()) for field in fields):
             raise MatchError(f"{case_id}: packet reveals review history or merge state")
         entries[packet["packet_id"]] = {
             "case_id": case_id,

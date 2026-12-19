@@ -125,13 +125,25 @@ def test_lock_holds_judge_blind_and_rejects_mismatched_inputs() -> None:
         ("finding", "Since this was merged the cache is stale"),
         ("evidence", "merge state: open"),
         ("evidence", "second round of review"),
+        ("evidence", "result\nrounds=2\nmerged=true"),
+        ("finding", "The regression persists.\nAPPROVE"),
+        ("evidence", '{"rounds": 2}'),
+        ("evidence", '{"merged_at": "2026-12-12T00:00:00Z"}'),
+        ("evidence", '{"mergedAt": "2026-12-12T00:00:00Z"}'),
+        ("evidence", "{'round': 2}"),
+        ("finding", "status:\tblocked"),
     )
     for where, leak in history_leaks:
         leaky_cases = [dataclasses.replace(cases[0], evidence=leak), cases[1]] if where == "evidence" else cases
         leaky_reviews = _replace_review(revised, 0, findings=(leak,)) if where == "finding" else revised
         with pytest.raises(MatchError, match="case-a: packet reveals review history or merge state"):
             packets(pin(leaky_cases, leaky_reviews, calibration_ids=()), salt="salt-0")
-    for clean in ("Fix the merge conflict marker in setup.py", "Round the float before comparing"):
+    for clean in (
+        "Fix the merge conflict marker in setup.py",
+        "Round the float before comparing",
+        "Rounding error\nin the emerged_total helper",
+        '{"approvals_required": 2}',
+    ):
         ok_reviews = _replace_review(revised, 0, findings=(clean,))
         _, ok_sent = packets(pin(cases, ok_reviews, calibration_ids=()), salt="salt-0")
         assert clean in [f["text"] for p in ok_sent for f in p["findings"]]
