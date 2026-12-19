@@ -1452,6 +1452,9 @@ class ProgressRecorder:
             self._write(self.build_path(attempt), _serialize_build(updated))
         return updated
 
+    def withdraw_build(self, attempt: Attempt) -> None:
+        self.build_path(attempt).unlink(missing_ok=True)
+
     @staticmethod
     def _write(target: Path, record: dict[str, object]) -> Path:
         target.parent.mkdir(parents=True, exist_ok=True)

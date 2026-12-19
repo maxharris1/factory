@@ -19032,7 +19032,9 @@ def test_heartbeat_diagnostics_never_change_storage_launch_deadline_stop_routing
             "replay": {str(p.relative_to(root)): p.read_bytes().decode() for p in root.rglob("*") if p.is_file()},
             "progress": {p.name: p.read_text() for p in progress.glob("*.json")},
             "loaded": load_progress(progress),
-            "files": sorted(str(p.relative_to(progress)) for p in progress.rglob("*") if "heartbeat" not in p.parts),
+            "files": sorted(
+                str(p.relative_to(progress)) for p in progress.rglob("*") if not {"heartbeat", "build"} & set(p.parts)
+            ),
         }
         dumped = json.dumps(observed, default=str, sort_keys=True).replace(row.lane_id, "<lane>")
         return dumped, lab, progress / "heartbeat", body.decode().splitlines()
@@ -19049,3 +19051,339 @@ def test_heartbeat_diagnostics_never_change_storage_launch_deadline_stop_routing
     texts = [record.read_text(), *(line for _, lab, _, _ in runs.values() for line in lab.logs)]
     for canary in (STREAM_SECRET, "store.example", "X-Amz-Signature", str(tmp_path), *runs["present"][3]):
         assert not [text for text in texts if canary in text], canary
+
+
+_BUILD_A = "0a1b2c3d4e5f"
+_BUILD_B = "f5e4d3c2b1a0"
+
+
+def _build_rows(lab: Lab) -> list[LaneRow]:
+    with lab.run.queue.connect() as connection:
+        return [LaneRow.of(row) for row in connection.execute("SELECT * FROM qa_lanes ORDER BY slice, attempt")]
+
+
+def _build_record(lab: Lab, row: LaneRow) -> tuple[str, str | None, str | None] | None:
+    attempt = qa_lane_progress.Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
+    record = qa_lane_progress.ProgressRecorder(lab.run.queue.path.parent / "qa-progress").load_build(attempt)
+    return None if record is None else (record.launched_by, record.observed_by, record.closed_by)
+
+
+def _build_path(lab: Lab, row: LaneRow) -> Path:
+    attempt = qa_lane_progress.Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
+    return qa_lane_progress.ProgressRecorder(lab.run.queue.path.parent / "qa-progress").build_path(attempt)
+
+
+def test_build_attribution_names_the_loaded_process_not_the_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lib import checkout_sha, health
+
+    lab = Lab(tmp_path, lanes=1)
+    lab.worker.version = _BUILD_A
+    lab.enqueue(ids=2)
+    lab.silent.add((0, 1))
+    lab.tick()
+    [row] = _build_rows(lab)
+    assert row.state == "running"
+
+    consulted: list[str] = []
+
+    def moved_checkout(*args: object, **kwargs: object) -> str:
+        consulted.append("checkout_sha")
+        return _BUILD_B + "0" * 28
+
+    monkeypatch.setattr(checkout_sha, "checkout_sha", moved_checkout)
+    monkeypatch.setattr(health, "checkout_sha", moved_checkout)
+    monkeypatch.setattr(health, "STARTED_SHA", _BUILD_B + "0" * 28)
+    monkeypatch.setattr(health, "LOADED_VERSION", _BUILD_B)
+    git_calls: list[object] = []
+    popen = subprocess.Popen
+
+    class CountingPopen(popen):  # type: ignore[misc, valid-type]
+        def __init__(self, args: Any, *rest: Any, **kwargs: Any) -> None:
+            argv = [args] if isinstance(args, (str, bytes, os.PathLike)) else list(args)
+            if argv and Path(os.fsdecode(argv[0])).name == "git":
+                git_calls.append(args)
+            super().__init__(args, *rest, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", CountingPopen)
+    lab.tick(4)
+
+    [row] = _build_rows(lab)
+    assert row.state == "running" and row.commit == HEAD_A
+    assert _build_record(lab, row) == (_BUILD_A, _BUILD_A, None)
+    assert git_calls == [] and consulted == []
+
+    lab.silent.clear()
+    lab.tick()
+    [row] = _build_rows(lab)
+    assert row.state == "reported"
+    assert _build_record(lab, row) == (_BUILD_A, _BUILD_A, _BUILD_A)
+    assert git_calls == [] and consulted == []
+
+
+@pytest.mark.parametrize("case", ["launched", "legacy", "missing-version"])
+def test_build_attribution_survives_adoption(tmp_path: Path, case: str) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.worker.version = None if case == "missing-version" else _BUILD_A
+    lab.enqueue(ids=2)
+    lab.silent.add((0, 1))
+    lab.tick(2)
+    [row] = _build_rows(lab)
+    launcher = "unknown" if case == "missing-version" else _BUILD_A
+    assert _build_record(lab, row) == (launcher, launcher, None)
+    if case == "legacy":
+        _build_path(lab, row).unlink()
+        launcher = "unknown"
+
+    lab.worker = lab.new_worker()
+    lab.worker.version = _BUILD_B
+    lab.tick()
+    assert _build_record(lab, row) == (launcher, _BUILD_B, None)
+    lab.silent.clear()
+    lab.tick()
+
+    [row] = _build_rows(lab)
+    assert row.state == "reported"
+    assert _build_record(lab, row) == (launcher, _BUILD_B, _BUILD_B)
+
+
+@pytest.mark.parametrize("case", ["adopted", "legacy", "relaunched"])
+def test_build_attribution_replayed_launch_keeps_launcher(tmp_path: Path, case: str) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.worker.version = _BUILD_A
+    lab.enqueue(ids=2)
+    _crash_after_launch(lab)
+    [row] = _build_rows(lab)
+    assert row.state == "launching" and row.agent_id is None
+    assert _build_record(lab, row) == (_BUILD_A, None, None)
+    if case == "legacy":
+        _build_path(lab, row).unlink()
+    double = lab.fakes["claude-cloud"]
+    if case == "relaunched":
+        launch = double.launch
+        double.launch = lambda lane: replace(launch(lane), adopted=False)  # type: ignore[method-assign]
+
+    lab.worker = lab.new_worker()
+    lab.worker.version = _BUILD_B
+    lab.tick(2)
+
+    [row] = _build_rows(lab)
+    assert row.state == "reported"
+    launcher = {"adopted": _BUILD_A, "legacy": "unknown", "relaunched": _BUILD_B}[case]
+    assert _build_record(lab, row) == (launcher, _BUILD_B, _BUILD_B)
+
+
+def test_build_attribution_new_attempt_by_b_is_separate(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.worker.version = _BUILD_A
+    lab.enqueue(ids=2)
+    lab.silent.add((0, 1))
+    lab.tick()
+
+    lab.worker = lab.new_worker()
+    lab.worker.version = _BUILD_B
+    lab.silent.clear()
+    lab.broken[(0, 1)] = lambda result: result.pop("commit")
+    lab.tick()
+    first, second = _build_rows(lab)
+    assert (first.state, first.reason, second.attempt) == ("dropped", "wrong-commit", 2)
+    closed = _build_path(lab, first).read_bytes()
+    lab.tick(3)
+
+    first, second = _build_rows(lab)
+    assert (first.state, second.state) == ("dropped", "reported")
+    assert _build_path(lab, first).read_bytes() == closed
+    assert _build_record(lab, first) == (_BUILD_A, _BUILD_B, _BUILD_B)
+    assert _build_record(lab, second) == (_BUILD_B, _BUILD_B, _BUILD_B)
+
+
+@pytest.mark.parametrize(
+    "version", [None, "", "A" * 12, "a" * 40, "0a1b2c3d4e5", socket.gethostname(), "user@acct", 0xA1B2C3D4E5F6],
+    ids=["none", "empty", "upper", "full-sha", "short", "hostname", "account", "int"],
+)
+def test_build_attribution_rejects_malformed_versions(tmp_path: Path, version: object) -> None:
+    import getpass
+
+    lab = Lab(tmp_path, lanes=1)
+    lab.worker.version = version  # type: ignore[assignment]
+    lab.enqueue(ids=2)
+    lab.broken[(0, 1)] = lambda result: result.pop("commit")
+    lab.tick(4)
+
+    rows = _build_rows(lab)
+    assert [row.state for row in rows] == ["dropped", "reported"]
+    private = {str(Path.home()), socket.gethostname(), getpass.getuser(), str(tmp_path)}
+    for row in rows:
+        assert _build_record(lab, row) == ("unknown", "unknown", "unknown")
+        stored = json.loads(_build_path(lab, row).read_text())
+        assert stored == {
+            "schema": 1, "lane_id": row.lane_id, "run_id": row.run_id, "attempt": row.attempt, "runner": row.runner,
+            "launched_by": "unknown", "observed_by": "unknown", "closed_by": "unknown",
+        }
+        assert not [value for value in stored.values() for text in private if text in str(value)]
+
+
+def _attribution_flow(tmp_path: Path, mode: str) -> dict[str, object]:
+    calls: list[tuple] = []
+    linear = HttpLinear("lab-linear-key", post=lambda *args: calls.append(args) or NO_COMMENTS)
+    lab = Lab(tmp_path, lanes=2, linear=linear)
+    lab.worker.version = _BUILD_A
+    job_id = lab.enqueue(ids=3)
+    lab.broken[(0, 1)] = lambda result: result.pop("commit")
+    lab.silent.add((1, 1))
+    transitions = []
+    with pytest.MonkeyPatch.context() as patch:
+        if mode == "off":
+            patch.setattr(QaWorker, "_attribute_build", lambda self, row, role: None)
+        elif mode == "failing":
+            def unwritable(self: object, attempt: object, version: object, role: object) -> None:
+                raise OSError("disk full")
+
+            patch.setattr(qa_lane_progress.ProgressRecorder, "attribute_build", unwritable)
+        workers = [lab.worker]
+        for tick in range(16):
+            if tick == 3:
+                lab.worker = lab.new_worker()
+                workers.append(lab.worker)
+                lab.worker.version = _BUILD_B
+            lab.tick()
+            transitions.append(lab.lanes())
+    progress = lab.run.queue.path.parent / "qa-progress"
+    names = {row.lane_id: f"slice{row.slice}-attempt{row.attempt}" for row in _build_rows(lab)}
+    files = sorted(
+        re.sub("[0-9a-f]{32}", lambda found: names[found[0]], str(path.relative_to(tmp_path)))
+        for root in (lab.root, progress) for path in root.rglob("*")
+        if path.is_file() and progress / "build" not in path.parents
+    )
+    build = progress / "build"
+    return {
+        "transitions": transitions,
+        "job": lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id),
+        "posted": list(lab.posted.values()),
+        "linear": calls,
+        "files": files,
+        "progress": sorted(
+            json.dumps({**record, "lane_id": names[record["lane_id"]]}, sort_keys=True)
+            for record in load_progress(progress)
+        ),
+        "logs": lab.logs,
+        "builds": sorted(path.name for path in build.iterdir()) if build.is_dir() else [],
+        "rows": len(_build_rows(lab)),
+        "errors": [sorted(names[lane_id] for lane_id in worker._progress_errors) for worker in workers],
+    }
+
+
+def test_build_attribution_failure_leaves_qa_unchanged(tmp_path: Path) -> None:
+    runs = {mode: _attribution_flow(tmp_path / mode, mode) for mode in ("off", "healthy", "failing")}
+
+    assert runs["off"]["files"] and runs["off"]["progress"]
+    for key in ("transitions", "job", "posted", "linear", "files", "progress"):
+        assert runs["healthy"][key] == runs["off"][key] == runs["failing"][key], key
+    assert runs["off"]["logs"] == runs["healthy"]["logs"]
+    failing_logs = runs["failing"]["logs"]
+    assert isinstance(failing_logs, list)
+    assert [line for line in failing_logs if line != "qa progress: OSError"] == runs["off"]["logs"]
+    assert runs["failing"]["errors"] == [["slice0-attempt1", "slice0-attempt2", "slice1-attempt1"], ["slice1-attempt1"]]
+    assert failing_logs.count("qa progress: OSError") == 4
+    assert runs["off"]["builds"] == runs["failing"]["builds"] == []
+    assert len(runs["healthy"]["builds"]) == runs["healthy"]["rows"]  # type: ignore[arg-type]
+
+
+def _build_files(lab: Lab) -> list[str]:
+    build = lab.run.queue.path.parent / "qa-progress" / "build"
+    return sorted(path.name for path in build.iterdir()) if build.is_dir() else []
+
+
+@pytest.mark.parametrize("ids", [37, 38])
+def test_build_attribution_never_claims_a_brief_refused_launch(tmp_path: Path, ids: int) -> None:
+    lab = _signed_lab(tmp_path)
+    lab.worker.version = _BUILD_A
+    lab.enqueue(ids=ids)
+    lab.tick(3)
+
+    [row] = _build_rows(lab)
+    if ids == 37:
+        assert len(lab.launched()) == 1
+        assert _build_record(lab, row) is not None and _build_record(lab, row)[0] == _BUILD_A
+        return
+    assert lab.launched() == []
+    assert (row.state, row.reason, row.launch_called_at, row.agent_id) == (
+        "gap", "launch-failed:BriefTooLarge", None, None,
+    )
+    assert _build_files(lab) == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("fallback", [True, False], ids=["fallback", "no-fallback"])
+def test_build_attribution_never_claims_a_trial_refused_launch(
+    tmp_path: Path, trial_env: dict[str, object], fallback: bool,
+) -> None:
+    lab, transport = _gemini_lab(tmp_path, trial_env)
+    lab.worker.version = _BUILD_A
+    fallbacks = ("claude-cloud",) if fallback else ()
+    _enqueue_assigned(lab, "6711", GEMINI_TRIAL, *fallbacks, model="gemini-4-neon-high")
+    lab.tick(6)
+
+    assert transport.starts == []
+    if not fallback:
+        assert lab.run.rows("SELECT lane_id FROM qa_lanes") == []
+        assert _build_files(lab) == []
+        return
+    [row] = _build_rows(lab)
+    assert row.runner == "claude-cloud" and len(lab.fakes["claude-cloud"].launched) == 1
+    assert _build_files(lab) == [_build_path(lab, row).name]
+    assert _build_record(lab, row) == (_BUILD_A, _BUILD_A, None)
+
+
+@pytest.mark.parametrize("ids", [37, 38])
+def test_build_attribution_recovered_brief_refusal_withdraws_the_stamp(tmp_path: Path, ids: int) -> None:
+    lab = _signed_lab(tmp_path)
+    lab.worker.version = _BUILD_A
+    lab.enqueue(ids=ids)
+    fake = lab.fakes["claude-cloud"]
+    launch = fake.launch
+
+    def crash(_lane):
+        raise SystemExit("worker killed")
+
+    fake.launch = crash
+    with pytest.raises(SystemExit):
+        lab.tick()
+    fake.launch = launch
+    [row] = _build_rows(lab)
+    assert row.launch_called_at is not None and _build_record(lab, row) == (_BUILD_A, None, None)
+
+    lab.worker = lab.new_worker()
+    lab.worker.version = _BUILD_B
+    lab.tick(3)
+
+    [row] = _build_rows(lab)
+    if ids == 37:
+        assert len(lab.launched()) == 1
+        assert _build_record(lab, row) == (_BUILD_B, _BUILD_B, _BUILD_B)
+        return
+    assert lab.launched() == []
+    assert (row.state, row.reason, row.launch_called_at, row.agent_id) == ("gap", "launch-failed:BriefTooLarge", None, None)
+    assert _build_files(lab) == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_build_attribution_never_claims_a_retry_trial_refusal(tmp_path: Path, trial_env: dict[str, object]) -> None:
+    lab, transport = _gemini_lab(tmp_path, trial_env)
+    lab.worker.version = _BUILD_A
+    transport.model = NEON_LOW
+    lab.silent.clear()
+    lab.broken[(0, 1)] = lambda result: result.pop("commit")
+    _enqueue_assigned(lab, "6770", GEMINI_TRIAL, model=NEON_LOW)
+    lab.tick(4)
+
+    assert len(transport.starts) == 1
+    assert lab.lanes() == [
+        (0, "head", 1, "dropped", "wrong-commit", GEMINI_TRIAL),
+        (0, "head", 2, "gap", "trial-refused:lane-shape", GEMINI_TRIAL),
+    ]
+    first, second = _build_rows(lab)
+    assert second.agent_id is None and second.launch_called_at is not None
+    assert _build_record(lab, first) == (_BUILD_A, _BUILD_A, _BUILD_A)
+    assert _build_files(lab) == [_build_path(lab, first).name]

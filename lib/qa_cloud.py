@@ -53,6 +53,7 @@ from lib.dispatch.constants import ORCHESTRATOR
 from lib.dispatch.qa import record_runner_moved, record_stale
 from lib.dispatch.schema import ensure_qa_lanes
 from lib.factory_md import FactoryConfig, QaConfig
+from lib.health import LOADED_VERSION
 from lib.job_state import record_job_event
 from lib.linear_upload import UPLOAD_CAP_BYTES, LinearClient, LinearError, render, subset
 from lib.machines_yml import MachinesConfig, load_machines_yml, orch_host
@@ -66,9 +67,9 @@ from lib.qa_evidence import (
     record_evidence_dir, recycle, run_dir, stored, verdict_checkpoint,
 )
 from lib.qa_lane_progress import (
-    BRIEF_REFUSED, POLL_MISSED, Attempt, ClosingStatus, FinalOutcome, HeartbeatOffer, HeartbeatRead, LaneProgress,
-    LaunchFailureClass, Milestone, ProgressRecorder, ProviderState, ReadTally, StopReply, diagnose, last_evidence_at,
-    provider_state, start_class,
+    BRIEF_REFUSED, POLL_MISSED, Attempt, BuildRole, ClosingStatus, FinalOutcome, HeartbeatOffer, HeartbeatRead,
+    LaneProgress, LaunchFailureClass, Milestone, ProgressRecorder, ProviderState, ReadTally, StopReply, diagnose,
+    last_evidence_at, provider_state, start_class,
 )
 from lib.qa_runners import (
     AccountState, AccountStateReader, ActivityEntry, Lane, Launched, LaunchFailed, Runner, RunnerOutage, UsageLimit,
@@ -1727,6 +1728,8 @@ class QaWorker:
     _usage_limited_until: dict[str, float] = field(default_factory=dict, init=False, repr=False)
     trial: TrialApproval | None = None
     _trial_refused: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    version: str | None = LOADED_VERSION
+    _build_observed: set[str] = field(default_factory=set, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.progress is _AUTO_PROGRESS:
@@ -1738,6 +1741,26 @@ class QaWorker:
         if row.lane_id not in self._progress_errors:
             self._progress_errors.add(row.lane_id)
             self.log(f"qa progress: {type(exc).__name__}")
+
+    def _attribute_build(self, row: LaneRow, role: BuildRole) -> None:
+        recorder = self.progress
+        if row.runner == LOCAL_DOCKER_RUNNER or not isinstance(recorder, ProgressRecorder):
+            return
+        with self._progress_lock:
+            try:
+                recorder.attribute_build(Attempt(row.lane_id, row.run_id, row.attempt, row.runner), self.version, role)
+            except Exception as exc:
+                self._note_progress_error(row, exc)
+
+    def _withdraw_build(self, row: LaneRow) -> None:
+        recorder = self.progress
+        if row.runner == LOCAL_DOCKER_RUNNER or not isinstance(recorder, ProgressRecorder):
+            return
+        with self._progress_lock:
+            try:
+                recorder.withdraw_build(Attempt(row.lane_id, row.run_id, row.attempt, row.runner))
+            except Exception as exc:
+                self._note_progress_error(row, exc)
 
     def _read_stop_reply(self, row: LaneRow) -> StopReply | None:
         if (
@@ -2295,6 +2318,7 @@ class QaWorker:
                 )
         limited: list[str] = []
         launch_reasons: dict[str, MoveReason] = {}
+        build_role: BuildRole = "adopt" if recovered else "launch"
         while True:
             if first and plan.detail.assignment is not None:
                 unusable: MoveReason | None = (
@@ -2326,18 +2350,21 @@ class QaWorker:
                     self.log(f"qa lane {row.lane_no} of {row.run_id}: {runner} {unusable}; moving to {moved.runner}")
                     row = moved
                     runner = row.runner
+                    build_role = "launch"
                     continue
             try:
                 lane, links = self._lane(plan, row, runner)
+                self._attribute_build(row, build_role)
                 launched = self._trial_launch(plan, row, lane) if self._is_trial(runner) else (
                     self.runners[runner].launch(lane)
                 )
             except _TrialRefused as exc:
+                self._withdraw_build(row)
                 code = exc.code
                 self._trial_refused[job.id] = code
                 self.log(f"qa lane {row.lane_no} of {row.run_id}: {runner} trial-refused ({code})")
                 if not first:
-                    self._close(row, "gap", f"trial-refused:{code}")
+                    self._close(replace(row, launch_called_at=None), "gap", f"trial-refused:{code}")
                     return "gap"
                 launch_reasons[runner] = "trial-refused"
                 spent = frozenset(self.shares_usage_with[name] for name in limited)
@@ -2350,10 +2377,12 @@ class QaWorker:
                     return "requeued"
                 row = moved
                 runner = row.runner
+                build_role = "launch"
                 continue
             except _TrialStopPending:
                 return "deferred"
             except BriefTooLarge as exc:
+                self._withdraw_build(row)
                 self.log(
                     f"qa lane {row.lane_no} of {row.run_id} attempt {row.attempt}: "
                     f"brief refused before launch on {runner}: {exc}"
@@ -2399,6 +2428,7 @@ class QaWorker:
                 )
                 row = moved
                 runner = row.runner
+                build_role = "launch"
                 continue
             except Exception as exc:
                 self.log(
@@ -2441,6 +2471,8 @@ class QaWorker:
             self._progress(row, Milestone.RUNNER_ACCEPTED, accepted_at, pool_member=launched.served_by)
             self._start_telemetry(plan, row)
             adopted = recovered if launched.adopted is None else launched.adopted
+            if recovered and not adopted:
+                self._attribute_build(row, "launch")
             self._startup[row.lane_id] = startup = "unknown" if adopted else _startup_observation(runner, links)
             offer = "unknown" if adopted else _heartbeat_offer(runner, links)
             self._save_observation(row, lambda recorder, attempt: recorder.record_heartbeat_offer(attempt, offer))
@@ -2664,6 +2696,9 @@ class QaWorker:
         ), links
 
     def _watch(self, plan: RunPlan, row: LaneRow, pending: list[tuple[LaneRow, _Close | None]]) -> None:
+        if row.lane_id not in self._build_observed:
+            self._build_observed.add(row.lane_id)
+            self._attribute_build(row, "observe")
         trigger = row.reason
         if trigger != "ended-final-intake":
             unconfirmed = _unconfirmed_timeout_stop(trigger)
@@ -3728,6 +3763,7 @@ class QaWorker:
         if row.attempt == 2:
             self._close(row, "gap", f"dropped-twice:{reason}")
             return
+        self._attribute_build(row, "close")
         with self.queue.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             _set_state(
@@ -4436,6 +4472,8 @@ class QaWorker:
     ) -> None:
         exit_code = 0 if state == "reported" else None
         self._finish_telemetry(row, exit_code=exit_code)
+        if row.launch_called_at is not None or row.agent_id is not None:
+            self._attribute_build(row, "close")
         with self.queue.connect() as connection:
             _set_state(
                 connection, row.lane_id, state, reason, self.queue.now() if now is None else now, result=result,
