@@ -65,6 +65,11 @@ Factory never accepts it. A passing run clears the pause. The
 [explainer tests](../tests/test_qa_routing_explain.py) check each answer
 against the worker.
 
+For one personal Cursor Cloud automation, use the [subscription check](../docs/qa-cursor-subscription.md)
+to reconcile the ranked pin with execution, settled usage and retained browser
+proof. The [offline tests](../tests/test_qa_cursor_subscription.py) keep the
+pilot separate from automatic cutover and model quality.
+
 ## Triage a slow QA lane
 
 Open the ticket card to see the [newest running or queued primary QA run](../tests/test_dashboard_ticket_view.py)
