@@ -1,15 +1,30 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import inspect
 import json
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
 from typing import Any
 
 import pytest
 import yaml
 
+import lib.qa_mixed_policy
 from lib.factory_md import QaAllocation, QaConfig, QaLane, QaRunner, parse_factory_md
+from lib.qa_mixed_policy import (
+    QaProfile,
+    ReaderSupport,
+    WorkerSupport,
+    decide_mixed_qa_runner,
+    read_saved_qa_mix,
+    resolve_activation,
+    stage_mixed_allocation,
+)
 from lib.qa_runner_policy import (
+    ASSIGNMENT_SCHEMES,
     MAX_RECORD_LENGTH,
     MAX_REVISION,
     MAX_TOKEN_LENGTH,
@@ -18,8 +33,11 @@ from lib.qa_runner_policy import (
     QaRunnerDecision,
     assignment_unit,
     decide_qa_runner,
+    parse_assignment_record,
     policy_version,
 )
+from lib.role_router import central_routing
+from tests.test_qa_mixed_policy import OPT_IN, PROFILES, QA, READY, WEIGHTED, save_mix
 
 CORPUS_REPO = "example/app"
 CORPUS_SIZE = 10_000
@@ -518,3 +536,292 @@ def test_record_over_the_serialized_limit_is_refused(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(policy, "MAX_RECORD_LENGTH", len(json.dumps(record)) - 1)
     with pytest.raises(ValueError, match="record exceeds"):
         decide_qa_runner(qa, CORPUS_REPO, "1")
+
+
+QUALIFIED = tuple(replace(r, qualification=f"hq-{r.provider}-1") for r in READY)
+READERS = tuple(ReaderSupport(name, frozenset(ASSIGNMENT_SCHEMES)) for name in ("dispatch", "qa-worker", "explainer"))
+WORKERS = (
+    WorkerSupport("claude-cloud", frozenset({("claude-opus-5-5", None)})),
+    WorkerSupport("cursor-cloud", frozenset({("grok-4.7-xhigh", "high")})),
+    WorkerSupport("gemini-trial", frozenset({("gemini-4-neon-low", None)})),
+)
+NOW = 160.0
+_REQUESTED = [
+    {"runner": "claude-cloud", "weight": 30}, {"runner": "cursor-cloud", "weight": 40},
+    {"runner": "gemini-cloud", "weight": 30},
+]
+_LANES = {
+    "claude-cloud": (
+        {"provider": "claude-cloud", "harness": "claude", "model": "claude-opus-5-5", "effort": "medium"},
+        {"runner": "claude-cloud", "environment": "ci", "model": "claude-opus-5-5", "effort": None,
+         "effort_kind": "omitted"},
+        [{"runner": "cursor-cloud", "environment": "web", "model": None}],
+    ),
+    "cursor-cloud": (
+        {"provider": "cursor-cloud", "harness": "cursor", "model": "grok-4.7-xhigh", "effort": "high"},
+        {"runner": "cursor-cloud", "environment": "web", "model": "grok-4.7-xhigh", "effort": "high",
+         "effort_kind": "sent"},
+        [{"runner": "claude-cloud", "environment": "ci", "model": None}],
+    ),
+    "gemini-cloud": (
+        {"provider": "gemini-cloud", "harness": "gemini", "model": "gemini-4-neon", "effort": "low"},
+        {"runner": "gemini-trial", "environment": "ci", "model": "gemini-4-neon-low", "effort": None,
+         "effort_kind": "pinned"},
+        [{"runner": "cursor-cloud", "environment": "web", "model": None},
+         {"runner": "claude-cloud", "environment": "ci", "model": None}],
+    ),
+}
+
+
+@pytest.fixture
+def activation(tmp_path):
+    return dict(
+        repo="Org/Repo", qa=QA, saved_mix=save_mix(tmp_path / "qa.db"), opt_in=OPT_IN, readiness=QUALIFIED,
+        readers=READERS, workers=WORKERS, now=NOW,
+    )
+
+
+def _resolve(inputs, ticket="1", **changes):
+    return resolve_activation(**(inputs | dict(ticket=ticket) | changes))
+
+
+@pytest.mark.parametrize(("ticket", "provider", "draw", "assignment_id"), [
+    ("1", "cursor-cloud", "a32fbb263eb6833d", "9be61156e8ac20f9"),
+    ("2", "gemini-cloud", "c679cdad684cc951", "66028d7d6c4ab9b0"),
+    ("3", "claude-cloud", "1bae1a2d20a1ac35", "6f1986108be61091"),
+    ("APP-29", "claude-cloud", "2fdc00a8cdd0fad1", "345ff56843e7d0d8"),
+])
+def test_activate_1_resolve_activation_fixed_vectors(activation, ticket, provider, draw, assignment_id):
+    result = _resolve(activation, f" {ticket} ")
+    profile, selected, fallbacks = _LANES[provider]
+    assert result.assignment_record == {
+        "scheme": "qa-mixed-alloc/v1",
+        "policy_version": "qa-mixed-alloc/v1:s1:r7:0a7f97812f695ffd",
+        "assignment_id": assignment_id,
+        "unit": f"org/repo#{ticket}",
+        "draw": draw,
+        "requested": _REQUESTED,
+        "profile": profile,
+        "selected": selected,
+        "qualification": f"hq-{provider}-1",
+        "fallbacks": fallbacks,
+    }
+    assert (result.status, result.runner, result.refusals) == ("mixed", selected["runner"], ())
+    assert result.effective_gate == "block" and not result.gate_weakened
+    staged = {k: activation[k] for k in ("repo", "qa", "saved_mix", "opt_in", "readiness")}
+    candidate = stage_mixed_allocation(**staged).candidate
+    assert result.candidate == candidate
+    assert decide_mixed_qa_runner(candidate, "org/repo", ticket).selected == provider
+    saved = activation["saved_mix"]
+    reversed_inputs = dict(
+        activation, readiness=QUALIFIED[::-1], readers=READERS[::-1], workers=WORKERS[::-1],
+        saved_mix=replace(saved, shares=saved.shares[::-1], profiles=saved.profiles[::-1]),
+    )
+    assert json.dumps(_resolve(reversed_inputs, ticket).assignment_record) == json.dumps(result.assignment_record)
+
+
+def test_activate_1_mixed_record_round_trips(activation):
+    for ticket in map(str, range(1, 201)):
+        record = _resolve(activation, ticket).assignment_record
+        parsed = parse_assignment_record(json.loads(json.dumps(record)))
+        assert json.dumps(parsed.record()) == json.dumps(record)
+        assert parsed.scheme == "qa-mixed-alloc/v1"
+        assert parsed.selected.runner == record["selected"]["runner"]
+        assert (parsed.effort, parsed.effort_kind) == (record["selected"]["effort"], record["selected"]["effort_kind"])
+    longest = dict(activation, readiness=tuple(replace(r, qualification="q" * MAX_TOKEN_LENGTH) for r in QUALIFIED))
+    runners = set()
+    for suffix in range(100, 130):
+        ticket = str(suffix).rjust(MAX_UNIT_LENGTH - len("org/repo#"), "9")
+        record = _resolve(longest, ticket).assignment_record
+        runners.add(record["selected"]["runner"])
+        assert len(record["unit"]) == MAX_UNIT_LENGTH
+        assert len(json.dumps(record)) <= MAX_RECORD_LENGTH
+        assert parse_assignment_record(record).record() == record
+    assert runners == {"claude-cloud", "cursor-cloud", "gemini-trial"}
+
+
+@pytest.mark.parametrize(
+    "qa",
+    [
+        WEIGHTED,
+        _parsed_qa(weights=[("claude-cloud", 30), ("cursor-cloud", 70)], revision=4),
+        _parsed_qa(runners=["cursor-cloud"], weights=[("cursor-cloud", 1)]),
+        _two_runner_qa(MAX_REVISION, token="t" * MAX_TOKEN_LENGTH),
+    ],
+    ids=["weighted", "parsed", "single", "max-tokens"],
+)
+def test_activate_1_legacy_record_reads_unchanged(qa):
+    for ticket in map(str, range(1, 201)):
+        decision = decide_qa_runner(qa, CORPUS_REPO, ticket)
+        record = decision.record()
+        parsed = parse_assignment_record(json.loads(json.dumps(record)))
+        assert json.dumps(parsed.record()).encode() == json.dumps(record).encode()
+        assert parsed.scheme == POLICY_SCHEME and parsed.profile is None
+        assert (parsed.policy_version, parsed.assignment_id, parsed.unit, parsed.revision, parsed.requested) == (
+            decision.policy_version, decision.assignment_id, decision.unit, decision.revision, decision.requested,
+        )
+        assert (parsed.selected.runner, parsed.selected.environment, parsed.selected.model) == (
+            decision.selected, decision.environment, decision.model,
+        )
+        assert [(t.runner, t.environment, t.model) for t in parsed.fallbacks] == [
+            (r.name, r.environment, r.model) for r in decision.fallbacks
+        ]
+
+
+def _gemini_record(activation):
+    return _resolve(activation, "2").assignment_record
+
+
+def _legacy_record():
+    return decide_qa_runner(WEIGHTED, CORPUS_REPO, "1").record()
+
+
+@pytest.mark.parametrize("edit", [
+    lambda r: r.update(policy_version="qa-alloc/v2" + r["policy_version"][len("qa-mixed-alloc/v1"):]),
+    lambda r: r.update(scheme="qa-alloc/v1"),
+    lambda r: r.pop("qualification"),
+    lambda r: r.update(qualification=None),
+    lambda r: r.update(extra=1),
+    lambda r: r["selected"].update(effort="low"),
+    lambda r: r["selected"].update(runner="claude-cloud"),
+    lambda r: r["profile"].update(provider="codex-cloud"),
+    lambda r: r.update(unit="Org/Repo#2"),
+    lambda r: r.update(draw="xyz"),
+    lambda r: r["fallbacks"].append({"runner": "gemini-trial", "environment": "ci", "model": None}),
+    lambda r: r["fallbacks"][0].update(environment="e" * 1000),
+], ids=[
+    "unknown-scheme", "scheme-prefix-mismatch", "missing-key", "unqualified", "extra-key", "effort-without-sent",
+    "lane-not-profile", "unknown-provider", "unnormalized-unit", "bad-draw", "trial-fallback", "oversize",
+])
+def test_activate_1_parser_rejects_foreign_mixed_records(activation, edit):
+    record = json.loads(json.dumps(_gemini_record(activation)))
+    edit(record)
+    with pytest.raises(ValueError):
+        parse_assignment_record(record)
+
+
+@pytest.mark.parametrize("edit", [
+    lambda r: r["selected"].update(runner="gemini-trial"),
+    lambda r: r["fallbacks"][0].update(runner="gemini-trial"),
+    lambda r: r.update(scheme="qa-alloc/v1"),
+    lambda r: r.pop("assignment_id"),
+    lambda r: r.update(revision=r["revision"] + 1),
+    lambda r: r["requested"].append({"runner": "local-docker", "weight": 1}),
+    lambda r: r["selected"].update(runner="local-docker"),
+], ids=[
+    "trial-selected", "trial-fallback", "mixed-key", "missing-key", "revision-drift", "local-requested",
+    "local-selected",
+])
+def test_activate_1_parser_rejects_foreign_legacy_records(edit):
+    record = _legacy_record()
+    edit(record)
+    with pytest.raises(ValueError):
+        parse_assignment_record(record)
+
+
+def test_activate_1_parser_rejects_non_records():
+    for raw in (None, [], "qa-alloc/v1", {}, {"policy_version": 1}):
+        with pytest.raises(ValueError):
+            parse_assignment_record(raw)
+
+
+def _project_md(qa: QaConfig) -> str:
+    front = copy.deepcopy(_BASE_FRONT_MATTER)
+    front["qa"] = {
+        "enabled": True, "gate": qa.gate, "profile": qa.profile, "runners": [r.name for r in qa.runners],
+        **{r.name.replace("-", "_"): {"environment": r.environment} for r in qa.runners},
+        "lane": {"boot": qa.lane.boot, "base_url": qa.lane.base_url},
+    }
+    if qa.allocation is not None:
+        front["qa"]["allocation"] = {
+            "revision": qa.allocation.revision,
+            "weights": [{"runner": runner, "weight": weight} for runner, weight in qa.allocation.weights],
+        }
+    return f"---\n{yaml.safe_dump(front, sort_keys=False)}---\n"
+
+
+def _no_draw(*_args, **_kwargs):
+    raise AssertionError("activation drew before refusing")
+
+
+_REFUSALS = [
+    ("stale-pin", lambda i: dict(saved_mix=replace(i["saved_mix"], version=2), opt_in=replace(OPT_IN, saved_version=1)),
+     ("stale_mix", "saved_version")),
+    ("mismatched-pin", lambda i: dict(opt_in=replace(OPT_IN, saved_version=2)), ("version_mismatch", "saved_version")),
+    ("default-shares", lambda i: dict(saved_mix=replace(i["saved_mix"], shares_defaults=True)),
+     ("missing_mix", "version")),
+    ("stale-readiness", lambda i: dict(now=100 + 3600.5), ("stale_readiness", "readiness.recorded_at")),
+    ("unqualified", lambda i: dict(readiness=(*QUALIFIED[:2], replace(QUALIFIED[2], qualification=None))),
+     ("unqualified", "readiness.qualification")),
+    ("malformed-qualification", lambda i: dict(readiness=(*QUALIFIED[:2], replace(QUALIFIED[2], qualification="a b"))),
+     ("unqualified", "readiness.qualification")),
+    ("no-readers", lambda i: dict(readers=()), ("incompatible_reader", "readers")),
+    ("legacy-reader", lambda i: dict(readers=(*READERS[:2], ReaderSupport("old-worker", frozenset({POLICY_SCHEME})))),
+     ("incompatible_reader", "readers")),
+    ("no-gemini-worker", lambda i: dict(workers=WORKERS[:2]), ("incompatible_worker", "workers")),
+    ("claude-worker-other-model", lambda i: dict(
+        workers=(WorkerSupport("claude-cloud", frozenset({("claude-sonnet-5-5", None)})), *WORKERS[1:])),
+     ("incompatible_worker", "workers")),
+    ("cursor-worker-other-effort", lambda i: dict(
+        workers=(WORKERS[0], WorkerSupport("cursor-cloud", frozenset({("grok-4.7-xhigh", "low")})), WORKERS[2])),
+     ("incompatible_worker", "workers")),
+    ("non-neon-gemini", lambda i: dict(
+        saved_mix=replace(
+            i["saved_mix"], profiles=(*PROFILES[:2], QaProfile("gemini-cloud", "gemini", "gemini-4-neon", "medium")),
+        ),
+        readiness=(*QUALIFIED[:2], replace(QUALIFIED[2], effort="medium"))), ("incompatible_worker", "workers")),
+    ("duplicate-workers", lambda i: dict(workers=(*WORKERS, WORKERS[0])), ("ambiguous_precedence", "workers")),
+    ("project-allocation", lambda i: dict(qa=WEIGHTED), ("ambiguous_precedence", "qa.allocation")),
+    ("runner-model-pin", lambda i: dict(
+        qa=replace(i["qa"], runners=(QaRunner("cursor-cloud", "web", "other"), QaRunner("claude-cloud", "ci")))),
+     ("ambiguous_precedence", "qa.runners.model")),
+]
+
+
+@pytest.mark.parametrize("project", ["ordered", "weighted"])
+@pytest.mark.parametrize(("change", "code"), [(c, code) for _, c, code in _REFUSALS], ids=[r[0] for r in _REFUSALS])
+def test_activate_2_refuses_before_draw_and_keeps_current_policy(
+    activation, tmp_path, monkeypatch, project, change, code,
+):
+    base = QA if project == "ordered" else WEIGHTED
+    factory_md = tmp_path / "factory.md"
+    factory_md.write_text(_project_md(base))
+    config, findings = parse_factory_md(factory_md.read_text())
+    assert findings == [] and config is not None
+    qa = config.qa
+    assert (qa.runners, qa.gate) == (base.runners, base.gate)
+    assert decide_qa_runner(qa, "Org/Repo", "2") == decide_qa_runner(base, "Org/Repo", "2")
+    db = tmp_path / "qa.db"
+    with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as connection:
+        activation["saved_mix"] = read_saved_qa_mix(connection, central_routing())
+    activation["qa"] = qa
+    changes = change(activation)
+    if "qa" in changes and project == "weighted":
+        changes["qa"] = replace(changes["qa"], allocation=qa.allocation)
+    effective_qa = changes.get("qa", qa)
+    before = [hashlib.sha256(path.read_bytes()).hexdigest() for path in (db, factory_md)]
+    monkeypatch.setattr(lib.qa_mixed_policy, "_decide", _no_draw)
+    result = _resolve(activation, "2", **changes)
+    assert code in {(r.code, r.field) for r in result.refusals}
+    assert result.status == "refused" and result.candidate is None
+    assert result.effective_gate == effective_qa.gate == "block" and not result.gate_weakened
+    current = decide_qa_runner(effective_qa, "Org/Repo", "2")
+    if current is None:
+        assert (result.runner, result.assignment_record) == (effective_qa.runners[0].name, None)
+    else:
+        assert result.runner == current.selected
+        assert json.dumps(result.assignment_record).encode() == json.dumps(current.record()).encode()
+    assert [hashlib.sha256(path.read_bytes()).hexdigest() for path in (db, factory_md)] == before
+
+
+@pytest.mark.parametrize("opt_in", [None, replace(OPT_IN, enabled=False)])
+def test_activate_2_without_opt_in_keeps_current_policy(activation, opt_in):
+    for qa in (QA, WEIGHTED):
+        result = _resolve(activation, qa=qa, opt_in=opt_in, readers=(), workers=())
+        current = decide_qa_runner(qa, "Org/Repo", "1")
+        if current is None:
+            expected = ("ordered", "cursor-cloud", None)
+        else:
+            expected = ("weighted", current.selected, current.record())
+        assert (result.status, result.runner, result.assignment_record) == expected
+        assert (result.refusals, result.effective_gate) == ((), "block")
