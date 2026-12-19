@@ -2935,3 +2935,121 @@ def test_export_write_failure_exits_1_and_a_rerun_commits(tmp_path, monkeypatch,
 
     assert series_cli(argv) == 0
     assert json.loads(capsys.readouterr().out) == {"slot": 10, "status": "ok", "reason": None, "outcome": "written"}
+
+
+SECRET = "ghp_cnrytokenq7" + "0" * 30
+STDOUT_KEYS = {"init": {"settings", "spec"}, "export": {"slot", "status", "reason", "outcome"},
+               "seal": {"status", "reason", "slot"}}
+
+
+@pytest.mark.parametrize("source", ["export", "db"])
+def test_outputs_are_owner_only_bounded_and_carry_no_canaries(tmp_path, umask, monkeypatch, capsys, source):
+    os.umask(0o022)
+    base = tmp_path / "cnrydirq7"
+    base.mkdir()
+    write_policy(base / "policy")
+    (base / "policy" / "cnrybadq7.json").write_text(json.dumps({"name": "cnrybadq7"}), encoding="utf-8")
+    renamed = {**POLICY_RAW, "name": "cnryotherq7"}
+    (base / "policy" / "cnryotherq7.json").write_text(json.dumps(renamed), encoding="utf-8")
+    sources = canary_sources(base / "sources", source)
+    lanes = {"observations": sources["observations"]} if source == "export" else {"observations": None, **sources}
+    progress = base / "progress"
+    for attempt in (CANARY_A1, CANARY_A2):
+        write_attempt(progress, attempt, [ACCEPTED], pool_member=CANARY_POOL_MEMBER)
+    write_reads(progress, CANARY_A1, CANARY_READS)
+    planted = progress / "cnrylaneq7-2.json"
+    planted.write_text(json.dumps({**json.loads(planted.read_bytes()), "token": SECRET}), encoding="utf-8")
+    if source == "export":
+        rows = [json.loads(line) for line in sources["observations"].read_text().splitlines()]
+        write_export(sources["observations"], [{**row, "token": SECRET} for row in rows])
+    os.umask(umask)
+
+    runs = []
+
+    def run(command, code, settings=SEAL, **flags):
+        assert series_cli(cli_argv(base, command, settings, **flags)) == code
+        out, err = capsys.readouterr()
+        runs.append((command, out, err))
+        return out, err
+
+    run("init", 0)
+    for slot in range(5):
+        run("export", 0, at=iso(T0 + 60 * slot), progress=progress, **lanes)
+    tick = json.loads((base / "study" / "ticks" / "4.json").read_bytes())
+    rows = [row for found in tick["projects"].values() for row in found]
+    assert sorted((row["number"], row["input_status"], row["input_reason"]) for row in rows) == [
+        (1, "bound", None), (1, "incompatible-input", "lane-state-unknown"),
+        (2, "incompatible-input", "progress-unreadable"),
+    ]
+    run("seal", 0)
+    assert_sealed(base / "sealed", [0, 1, 2, 3, 4], [])
+    out, _ = run("export", 1, at=iso(T0 + 120), progress=Path("absent"), **lanes)
+    assert json.loads(out)["outcome"] == "conflict"
+
+    sealed = json.loads((base / "sealed" / "seal.json").read_bytes())
+    for n in (1, 2):
+        folder = base / "sealed" / f"project-{n}"
+        assert replay_cli([
+            "--project", PROJECT, "--policy", str(base / "policy" / "policy.json"),
+            "--snapshots", str(folder / "snapshots"), "--outcomes", str(folder / "held-outcomes.json"),
+            "--window-start", iso(SEAL.window_start), "--window-stop", iso(SEAL.window_stop),
+            "--poll-seconds", "60", "--stale-after-seconds", "90", "--source", "held-out",
+            "--frozen-digest", sealed["spec"],
+        ]) == 0
+        report, err = capsys.readouterr()
+        assert json.loads(report)["replay"]["polls"]["observed"] == 5 and err == ""
+        runs.append(("replay", report, err))
+
+    monkeypatch.setattr(series, "MAX_ATTEMPTS_PER_TICK", 1)
+    run("init", 0, study=Path("study-b"))
+    out, _ = run("export", 0, study=Path("study-b"), progress=progress, at=iso(T0), **lanes)
+    assert json.loads(out) == {"slot": 0, "status": "missed", "reason": "over-cap", "outcome": "written"}
+    run("seal", 1, study=Path("study-b"), out=Path("sealed-b"))
+    monkeypatch.undo()
+
+    refusals = [
+        ("export", {"at": "cnryatq7"}, "time"),
+        ("export", {"at": iso(T0 + 30)}, "off-grid"),
+        ("export", {"at": iso(T0 - 60)}, "out-of-window"),
+        ("export", {"cnryflagq7": "cnryvalueq7"}, "usage"),
+        ("export", {"policy": Path("cnrypolicyq7.json")}, "policy-unreadable"),
+        ("export", {"policy": Path("policy/cnrybadq7.json")}, "policy"),
+        ("export", {"policy": Path("policy/cnryotherq7.json")}, "policy"),
+        ("export", {"project": ["cnryprojq7/x"]}, "scope"),
+        ("export", {"study": Path("cnrymissingq7")}, "manifest"),
+        ("seal", {}, "exists"),
+    ]
+    for command, flags, token in refusals:
+        given = {"progress": progress, **lanes} if command == "export" else {}
+        assert run(command, 2, **given, **flags) == ("", f"qa_stage_series: {token}\n")
+
+    def leak(*args, **kwargs):
+        raise RuntimeError(f"{base} {SECRET} {PROJECT}")
+    monkeypatch.setattr("scripts.qa_stage_series.seal_study", leak)
+    assert run("seal", 1, out=Path("sealed-c")) == ("", "qa_stage_series: internal\n")
+
+    roots = [base / name for name in ("study", "study-b", "sealed", "sealed-b")]
+    assert sorted(p.name for p in base.iterdir()) == [
+        "policy", "progress", "sealed", "sealed-b", "sources", "study", "study-b",
+    ]
+    files = []
+    for root in roots:
+        for path in every_path(root):
+            if path.is_dir():
+                assert path.lstat().st_mode & 0o7777 == 0o700, path
+            else:
+                assert path.is_file() and path.lstat().st_mode & 0o7777 == 0o600, path
+                assert path.stat().st_size <= series.MAX_FILE_BYTES
+                assert not path.name.endswith(".tmp")
+                if path.name != "key":
+                    files.append(path)
+    assert {path.relative_to(base).parts[0] for path in files if path.parent.name == "conflicts"} == {"study"}
+    assert json.loads((base / "sealed-b" / "seal.json").read_bytes())["status"] == "failed"
+
+    for command, out, err in runs:
+        if out and command != "replay":
+            assert set(json.loads(out)) == STDOUT_KEYS[command]
+    haystack = [str(path.relative_to(base)) + path.read_bytes().decode() for path in files]
+    haystack += [out + err for _, out, err in runs]
+    words = [word.casefold() for word in (*CANARIES, "cnry", "ghp_", PROJECT, OTHER, str(tmp_path), "://")]
+    assert not [(word, text[:80]) for text in haystack for word in words if word in text.casefold()]

@@ -11,6 +11,7 @@ you need to answer. Read the linked source at the revision you are working on.
 | Which result would justify the next investment? | [Roadmap](ROADMAP.md) | Orchestrator |
 | How can we tell whether a change helped? | [Evaluations](EVALUATIONS.md) | Evaluation owner |
 | What can I check safely, and who has the missing evidence? | [Operations](OPERATIONS.md) | Operator |
+| How do I collect and seal a stage-series study? | [QA stage series](QA_STAGE_SERIES.md) | Operator |
 
 ## Keep it useful
 
