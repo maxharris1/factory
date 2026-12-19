@@ -1,7 +1,8 @@
 """Choose one bounded independent challenge before seeing the implementation (#6985).
 
 The highest consequence transition wins. When its challenge cannot run, the plan is skipped
-with a reason, never replaced by an easier one. A write challenge needs an explicit write action.
+with a reason, never replaced by an easier one. A write challenge needs an explicit write action
+and the number of records one write adds, which pins its persisted count.
 """
 
 from __future__ import annotations
@@ -9,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from lib.qa_charter import Budget, Consequence, Intent
@@ -30,6 +31,7 @@ class Transition:
     id: str
     capability: str
     consequence: Consequence
+    adds: int | None = None
     metadata: Mapping[str, object] = field(default_factory=dict, compare=False, hash=False)
 
 
@@ -92,16 +94,17 @@ CATALOG: tuple[Challenge, ...] = (
         minutes=10,
         pins=Pins(
             input="one fresh record from the reset fixture",
-            dimensions="the persisted record count and the write state the user sees",
+            dimensions="the persisted record count, the written value and the write state the user sees",
             order="control, then committed-lost-reply, then pre-commit-failure, resetting between arms",
-            comparison="the persisted count read from storage before and after each retry, against the control arm",
+            comparison="the persisted count read from storage before and after each retry, against the count before "
+            "the first submit plus the records the write declares it adds",
         ),
         arms=(
             Arm(
                 "control",
                 "control",
                 ("Submit the write with the network healthy.",),
-                ("Success is shown.", "The persisted count is one more than before the submit."),
+                ("Success is shown.", "The persisted count is exactly the count before the submit plus {adds}."),
             ),
             Arm(
                 "committed-lost-reply",
@@ -114,8 +117,10 @@ CATALOG: tuple[Challenge, ...] = (
                 ),
                 (
                     "Before the retry the user sees the write as unconfirmed with a way to recover, not as success.",
-                    "Before the retry the persisted count is already one more.",
-                    "After the retry the persisted count is still exactly one more than before the first submit.",
+                    "Before the retry the written value is already persisted.",
+                    "Before the retry the persisted count is already the count before the first submit plus {adds}.",
+                    "After the retry the persisted count is still exactly the count before the first submit "
+                    "plus {adds}.",
                 ),
             ),
             Arm(
@@ -124,7 +129,7 @@ CATALOG: tuple[Challenge, ...] = (
                 ("Fail the write before it commits and drop its reply.", "Retry from what the user sees."),
                 (
                     "Before the retry the persisted count is unchanged.",
-                    "After the retry the persisted count is exactly one more than before the first submit.",
+                    "After the retry the persisted count is exactly the count before the first submit plus {adds}.",
                 ),
             ),
         ),
@@ -200,11 +205,13 @@ def _rank(transition: Transition) -> tuple[int, str, str]:
     return SEVERITY.index(transition.consequence), transition.id, transition.capability
 
 
-def _blocker(request: Request, budget: Budget, challenge: Challenge, reset: str) -> str | None:
+def _blocker(request: Request, budget: Budget, transition: Transition, challenge: Challenge, reset: str) -> str | None:
     if challenge.writes and request.intent.action == "read":
         return "a read-only case cannot select a write"
     if challenge.writes and request.intent.action != "write":
         return "write authority is ambiguous"
+    if challenge.writes and transition.adds is None:
+        return "write effect is undeclared"
     if not request.intent.fixtures:
         return "fixture inventory is empty"
     missing = sorted(challenge.fixtures - request.intent.fixtures)
@@ -219,6 +226,13 @@ def _blocker(request: Request, budget: Budget, challenge: Challenge, reset: str)
     return None
 
 
+def _bind(challenge: Challenge, adds: int | None) -> Challenge:
+    if not challenge.writes:
+        return challenge
+    arms = tuple(replace(arm, oracle=tuple(line.format(adds=adds) for line in arm.oracle)) for arm in challenge.arms)
+    return replace(challenge, arms=arms)
+
+
 def plan(request: Request, budget: Budget) -> Plan | Skipped:
     if not request.transitions:
         return Skipped("no transition named")
@@ -227,10 +241,10 @@ def plan(request: Request, budget: Budget) -> Plan | Skipped:
     if challenge is None:
         return Skipped(f"no challenge guards {transition.consequence}", transition.id)
     reset = (request.reset or "").strip()
-    reason = _blocker(request, budget, challenge, reset)
+    reason = _blocker(request, budget, transition, challenge, reset)
     if reason:
         return Skipped(reason, transition.id)
-    return Plan(request.intent, transition, challenge, budget, reset)
+    return Plan(request.intent, transition, _bind(challenge, transition.adds), budget, reset)
 
 
 def serialize(plan: Plan) -> str:
@@ -243,6 +257,7 @@ def serialize(plan: Plan) -> str:
             "id": plan.transition.id,
             "capability": plan.transition.capability,
             "consequence": plan.transition.consequence,
+            "adds": plan.transition.adds,
         },
         "challenge": plan.challenge.id,
         "writes": plan.challenge.writes,

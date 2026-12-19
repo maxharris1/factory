@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import random
+import sqlite3
 from dataclasses import replace
 
 import pytest
@@ -20,7 +21,8 @@ WRITE = Intent(
     action="write",
 )
 READ = replace(WRITE, action="read")
-SAVE = Transition("save-title", "a saved title survives a lost reply", "duplicate-write")
+SAVE = Transition("save-title", "a saved title survives a lost reply", "duplicate-write", adds=0)
+CREATE = Transition("create-case", "a created case survives a lost reply", "duplicate-write", adds=1)
 STALE = Transition("switch-case", "the detail follows the latest selected case", "stale-view")
 HIDDEN = Transition("open-explanation", "the explanation and its action are visible", "hidden-content")
 ENOUGH = 60 * 60.0
@@ -52,9 +54,44 @@ def test_a_lost_reply_write_contrasts_a_committed_write_with_a_pre_commit_failur
     committed = " ".join(arms["committed-lost-reply"]["steps"] + arms["committed-lost-reply"]["oracle"])
     assert "commit" in committed and "Drop the write's reply" in committed and "inconclusive" in committed
     assert "a way to recover" in committed
-    assert "After the retry the persisted count is still exactly one more" in committed
-    assert "Before the retry the persisted count is already one more." in arms["committed-lost-reply"]["oracle"]
+    assert "After the retry the persisted count is still exactly the count before the first submit plus 0." in committed
+    assert "Before the retry the written value is already persisted." in arms["committed-lost-reply"]["oracle"]
     assert "Before the retry the persisted count is unchanged." in arms["pre-commit-failure"]["oracle"]
+
+
+def _count_after(statement: str) -> tuple[int, int]:
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE cases (id INTEGER PRIMARY KEY, title TEXT)")
+    db.execute("INSERT INTO cases (title) VALUES ('Draft')")
+    db.commit()
+    before = db.execute("SELECT COUNT(*) FROM cases").fetchone()[0]
+    for _ in range(2):
+        db.execute(statement)
+        db.commit()
+    return before, db.execute("SELECT COUNT(*) FROM cases").fetchone()[0]
+
+
+@pytest.mark.parametrize(
+    ("transition", "statement"),
+    [
+        (SAVE, "UPDATE cases SET title='Renamed' WHERE id=1"),
+        (CREATE, "INSERT OR IGNORE INTO cases (id, title) VALUES (2, 'Renamed')"),
+    ],
+)
+def test_the_persisted_count_is_pinned_to_the_declared_write_effect(transition: Transition, statement: str) -> None:
+    body = frozen(plan(request(WRITE, transition), Budget(3)))
+    before, after = _count_after(statement)
+
+    assert body["transition"]["adds"] == transition.adds
+    assert after == before + body["transition"]["adds"]
+    oracle = " ".join(line for arm in body["arms"] for line in arm["oracle"])
+    assert f"plus {transition.adds}." in oracle
+    assert "one more" not in oracle
+
+
+def test_a_write_without_a_declared_effect_is_skipped() -> None:
+    undeclared = replace(SAVE, adds=None)
+    assert plan(request(WRITE, undeclared), Budget(3)) == Skipped("write effect is undeclared", SAVE.id)
 
 
 def test_the_transition_oracle_budget_and_reset_are_frozen_with_a_digest_before_execution() -> None:
@@ -63,7 +100,12 @@ def test_the_transition_oracle_budget_and_reset_are_frozen_with_a_digest_before_
 
     assert body["purpose"] == PURPOSE
     assert body["promise"] == {"scenario": "qa-1", "criterion": "ac-1", "passes": 'the title reads "Renamed".'}
-    assert body["transition"] == {"id": SAVE.id, "capability": SAVE.capability, "consequence": SAVE.consequence}
+    assert body["transition"] == {
+        "id": SAVE.id,
+        "capability": SAVE.capability,
+        "consequence": SAVE.consequence,
+        "adds": 0,
+    }
     assert body["budget"] == {"arms": 3, "minutes": 10}
     assert body["reset"] == {"command": "make qa-reset", "between": "every arm"}
     assert all(arm["oracle"] for arm in body["arms"])
@@ -153,7 +195,7 @@ def test_ordering_survives_shuffled_inputs_and_unrelated_model_metadata() -> Non
     transitions = [
         HIDDEN,
         STALE,
-        Transition("save-body", "a saved body survives a lost reply", "duplicate-write"),
+        Transition("save-body", "a saved body survives a lost reply", "duplicate-write", adds=0),
         SAVE,
     ]
     expected = serialize(chosen(plan(request(WRITE, *transitions), Budget(3))))
