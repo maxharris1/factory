@@ -7875,6 +7875,7 @@ def _capability_loss_lab(tmp_path: Path, trial_env: dict[str, object], case: str
         ("gemini-trial-refused", GEMINI_TRIAL, ("launch", "trial-refused")),
         ("gemini-circuit-after-claim", GEMINI_TRIAL, ("launch", "circuit-open")),
         ("gemini-circuit-after-launch-mark", GEMINI_TRIAL, ("launch", "circuit-open")),
+        ("gemini-circuit-attempt-lookup-busy", GEMINI_TRIAL, ("launch", "circuit-open")),
         ("cursor-circuit-open", "cursor-cloud", ("claim", "circuit-open")),
         ("cursor-unregistered", "cursor-cloud", ("claim", "unregistered")),
         ("no-runner-left", "cursor-cloud", None),
@@ -7909,6 +7910,29 @@ def test_activate_2_capability_loss_records_deviation_never_assigned_pass(
         assert marked is not None and transport.starts == []
         _restart_trial(lab, trial_env, transport, tmp_path / "attempts")
         assert lab.worker.runners[GEMINI_TRIAL].attempt_id_for_lane(_trial_row(lab).lane_id) is None
+    elif case == "gemini-circuit-attempt-lookup-busy":
+        transport.model = NEON_LOW
+        lab.worker._claim()
+        _crash_before_trial_launch(lab)
+        assert transport.starts == [] and list((tmp_path / "attempts").iterdir()) == []
+        _open_circuit(lab, GEMINI_TRIAL)
+        lock = os.open(tmp_path / "attempts", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _restart_trial(lab, trial_env, transport, tmp_path / "attempts")
+            build = lab.worker._lane
+
+            def release_then_build(*args: object) -> object:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                return build(*args)
+
+            lab.worker._lane = release_then_build  # type: ignore[method-assign]
+            lab.tick()
+            assert transport.starts == []
+            assert lab.run.rows("SELECT runner, state FROM qa_lanes") == [(GEMINI_TRIAL, "launching")]
+        finally:
+            os.close(lock)
+        del lab.worker._lane
     elif case == "cursor-circuit-open":
         _open_circuit(lab, "cursor-cloud")
     elif case == "cursor-unregistered":

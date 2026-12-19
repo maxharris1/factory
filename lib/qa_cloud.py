@@ -2362,8 +2362,12 @@ class QaWorker:
                         )
                     )
                 # A replayed launch may already have an agent; moving it off a backed-off runner would orphan it.
-                if replayed and unusable in ("backoff", "circuit-open") and self._may_hold_agent(row, runner):
-                    unusable = None
+                if replayed and unusable in ("backoff", "circuit-open"):
+                    holds = self._may_hold_agent(row, runner)
+                    if holds is None:
+                        return "deferred"
+                    if holds:
+                        unusable = None
                 if unusable is not None:
                     launch_reasons[runner] = unusable
                     spent = persistent_spent | frozenset(self.shares_usage_with[name] for name in limited)
@@ -2515,13 +2519,14 @@ class QaWorker:
                 )
         return "launched"
 
-    def _may_hold_agent(self, row: LaneRow, runner: str) -> bool:
+    def _may_hold_agent(self, row: LaneRow, runner: str) -> bool | None:
+        """None when the trial's attempt records cannot be read yet."""
         if not self._is_trial(runner) or runner not in self.runners:
             return True
         try:
             return cast(GeminiTrialRunner, self.runners[runner]).attempt_id_for_lane(row.lane_id) is not None
         except Exception:
-            return True
+            return None
 
     def _is_trial(self, runner: str) -> bool:
         return self.trial is not None and runner == self.trial.runner
