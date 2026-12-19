@@ -182,7 +182,7 @@ reset, and an expired retry proves neither usable balance nor service.
 Check a frozen before/after snapshot pair offline before declaring recovery:
 
 ```sh
-python3 scripts/qa_setup_readout.py \
+python3 scripts/qa_setup_readout.py --project owner/repo \
   --evidence before.json --as-of 2026-12-19T12:00:00Z \
   --after-evidence after.json --after-as-of 2026-12-19T13:00:00Z
 ```

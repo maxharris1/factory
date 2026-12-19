@@ -17,7 +17,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
 from lib.qa_lane_progress import LAUNCH_FAILURE_PHASE, Milestone
-from lib.qa_setup_readout import Evidence, Launch, SUPPORTED_RUNNERS, load_evidence, readout
+from lib.qa_setup_readout import Evidence, Launch, LimitRefusal, SUPPORTED_RUNNERS, load_evidence, readout
 
 ReaderKind = Literal["pause", "usage", "progress"]
 ReaderStatus = Literal["available", "unavailable", "unknown"]
@@ -69,8 +69,8 @@ _ACTIONS: Mapping[str, tuple[OwnerRole, str]] = {
     ),
     "owner-spending-decision": (
         "product-owner",
-        "Monthly usage refusal without a confirmed reset: escalate to the product owner for a spending decision; "
-        "an expired worker retry does not prove usable balance.",
+        "Monthly usage refusal without a confirmed reset, window, and account scope: escalate to the product owner "
+        "for a spending decision; an expired worker retry does not prove usable balance.",
     ),
     "wait-confirmed-reset": (
         "host-operator",
@@ -79,8 +79,8 @@ _ACTIONS: Mapping[str, tuple[OwnerRole, str]] = {
     ),
     "verify-usage-reset-or-spending": (
         "product-owner",
-        "Usage refusal without a confirmed provider reset: verify trusted usage telemetry on the host or make an owner "
-        "spending decision; do not probe or treat an expired worker retry as cleared.",
+        "Usage refusal without a confirmed provider reset, window, and account scope: verify trusted usage telemetry "
+        "on the host or make an owner spending decision; do not probe or treat an expired worker retry as cleared.",
     ),
     "check-shared-pause": (
         "host-operator",
@@ -258,6 +258,56 @@ def _is_accepted(launch: Launch) -> bool:
     return launch.failure is None and launch.reached is not None and launch.reached >= Milestone.RUNNER_ACCEPTED
 
 
+def _is_settled_proof(launch: Launch) -> bool:
+    return (
+        _is_accepted(launch)
+        and launch.reached is not None
+        and launch.reached >= Milestone.BUNDLE
+        and launch.outcome in ("pass", "fail")
+    )
+
+
+def _open_launch_refusals(launches: Sequence[Launch]) -> list[Launch]:
+    refusals = [launch for launch in launches if _is_pre_submission_refusal(launch)]
+    proofs = [launch for launch in launches if _is_settled_proof(launch)]
+    return [
+        refusal for refusal in refusals
+        if refusal.binding is None
+        or not any(proof.at > refusal.at and proof.binding == refusal.binding for proof in proofs)
+    ]
+
+
+def _target_recovery_binding(
+    before_binding: str | None,
+    after_binding: str | None,
+    before_open_refusals: Sequence[Launch],
+) -> str | None:
+    if after_binding is None:
+        return None
+    if before_binding is not None and after_binding != before_binding:
+        return None
+    refused_bindings = {refusal.binding for refusal in before_open_refusals}
+    if None in refused_bindings:
+        return None
+    if refused_bindings and refused_bindings != {after_binding}:
+        return None
+    return after_binding
+
+
+def _is_limit_refusal_open(
+    limits: Sequence[LimitRefusal],
+    launches: Sequence[Launch],
+    limit: Mapping[str, object],
+    next_retry: Mapping[str, object],
+) -> bool:
+    if not limits:
+        return False
+    if limit["capped"] == "yes" or next_retry["worker_retry_state"] == "active":
+        return True
+    latest_limit_at = max(item.at for item in limits)
+    return not any(_is_settled_proof(launch) and launch.at > latest_limit_at for launch in launches)
+
+
 def _action(code: str) -> dict[str, str]:
     owner, guidance = _ACTIONS[code]
     return {"code": code, "owner": owner, "guidance": guidance}
@@ -270,7 +320,9 @@ def _refusal_summary(
     *,
     has_history: bool,
     unavailable_readers: Sequence[str],
+    unknown_readers: Sequence[str],
     cutoff: float,
+    limit_refusal_open: bool,
 ) -> dict[str, object]:
     launch_refusal = service["refused_before_submission"]
     limit_refusal = limit["kind"]
@@ -290,11 +342,11 @@ def _refusal_summary(
     if categories:
         if isinstance(launch_refusal, str) and service["refusal_open"]:
             category = launch_refusal
-        elif limit_refusal != "none" and (limit_active or launch_refusal is None):
+        elif limit_refusal != "none" and (limit_active or limit_refusal_open or launch_refusal is None):
             category = str(limit_refusal)
         else:
             category = categories[0]
-    elif pause_cause == "unknown" or unavailable_readers or not has_history or pause["scope"] == "unknown":
+    elif pause_cause == "unknown" or unavailable_readers or unknown_readers or not has_history or pause["scope"] == "unknown":
         category = "unknown"
     else:
         category = "none"
@@ -361,20 +413,24 @@ def _next_retry(
 
 def _recovery_checks(
     launches: Sequence[Launch],
-    current_binding: str | None,
+    limits: Sequence[LimitRefusal],
+    target_binding: str | None,
     *,
     after_time: float | None,
     service: Mapping[str, object],
+    readers_available: bool,
 ) -> tuple[dict[str, bool], bool, bool]:
-    scoped = [launch for launch in launches if after_time is None or launch.at > after_time]
-    refusals = [launch for launch in scoped if _is_pre_submission_refusal(launch)]
-    last_refusal_at = max((launch.at for launch in refusals), default=None)
+    scoped_launches = [launch for launch in launches if after_time is None or launch.at > after_time]
+    scoped_limits = [limit for limit in limits if after_time is None or limit.at > after_time]
+    launch_refusals = [launch for launch in scoped_launches if _is_pre_submission_refusal(launch)]
+    refusal_times = [launch.at for launch in launch_refusals] + [limit.at for limit in scoped_limits]
+    last_refusal_at = max(refusal_times, default=None)
     accepted = [
-        launch for launch in scoped
+        launch for launch in scoped_launches
         if _is_accepted(launch) and (last_refusal_at is None or launch.at > last_refusal_at)
     ]
     right_binding = [
-        launch for launch in accepted if current_binding is not None and launch.binding == current_binding
+        launch for launch in accepted if target_binding is not None and launch.binding == target_binding
     ]
     latest = right_binding[-1] if right_binding else None
     boot = latest is not None and latest.reached is not None and latest.reached >= Milestone.BOOT_STARTED
@@ -382,6 +438,7 @@ def _recovery_checks(
     run_settled = scenario_evidence and latest is not None and latest.outcome in ("pass", "fail")
     settlement = (
         run_settled
+        and readers_available
         and not service["refusal_open"]
         and service["eligible"] == "yes"
         and service["reports_without_receipt"] == 0
@@ -392,47 +449,56 @@ def _recovery_checks(
         "scenario_evidence": scenario_evidence,
         "settlement": settlement,
     }
-    return checks, latest is not None and not run_settled, bool(refusals)
+    has_unresolved_refusal = bool(refusal_times) and not run_settled
+    return checks, latest is not None and not run_settled, has_unresolved_refusal
 
 
 def _select_next_action(
     *,
     unavailable_readers: Sequence[str],
+    unknown_readers: Sequence[str],
     recovery_status: str,
     refusal: Mapping[str, object],
     pause: Mapping[str, object],
     limit: Mapping[str, object],
     service: Mapping[str, object],
     evidence_quality: Mapping[str, object],
-    next_retry: Mapping[str, object],
+    limit_refusal_open: bool,
 ) -> dict[str, str]:
     if unavailable_readers:
         return _action("restore-unavailable-reader")
     if recovery_status == "accepted-stall":
         return _action("escalate-accepted-stall")
+    if recovery_status == "recovered":
+        return _action("none")
+
     category = refusal["category"]
     if category == "workspace-refused" and (service["refusal_open"] or pause["cause"] == "workspace-refused"):
         return _action("attended-workspace-trust")
-    if category == "environment-unmapped":
+    if category == "environment-unmapped" and (service["refusal_open"] or pause["cause"] == "environment-unmapped"):
         return _action("map-qa-environment")
-    if category == "base-missing":
+    if category == "base-missing" and (service["refusal_open"] or pause["cause"] == "base-missing"):
         return _action("restore-base-branch")
-    if category == "monthly-usage":
-        if limit["capped"] == "yes" and limit["reset_at"] not in (None, "unknown"):
+
+    confirmed_reset = (
+        limit["capped"] == "yes"
+        and limit["reset_at"] not in (None, "unknown")
+        and limit["reset_window"] not in (None, "unknown")
+        and limit["account"] not in (None, "unknown")
+    )
+    if category == "monthly-usage" and limit_refusal_open:
+        if confirmed_reset:
             return _action("wait-reset-or-owner-spending")
         return _action("owner-spending-decision")
-    if category in ("rate-limit", "unclassified") and (
-        limit["capped"] in ("yes", "unknown") or next_retry["worker_retry_state"] == "active"
-    ):
-        if limit["capped"] == "yes" and limit["reset_at"] not in (None, "unknown"):
+    if category in ("rate-limit", "unclassified") and limit_refusal_open:
+        if confirmed_reset:
             return _action("wait-confirmed-reset")
         return _action("verify-usage-reset-or-spending")
+
     if pause["scope"] in ("shared", "both"):
         return _action("check-shared-pause")
-    if evidence_quality["status"] == "unknown" or service["eligible"] == "unknown":
+    if unknown_readers or evidence_quality["status"] == "unknown" or service["eligible"] == "unknown":
         return _action("collect-missing-evidence")
-    if recovery_status == "recovered":
-        return _action("none")
     return _action("await-natural-run")
 
 
@@ -455,6 +521,8 @@ def diagnose_project(
 
         reader_states = _reader_states_at(readers, runner, cutoff)
         unavailable = sorted(kind for kind, status in reader_states.items() if status == "unavailable")
+        unknown_readers = sorted(kind for kind, status in reader_states.items() if status == "unknown")
+        all_readers_available = not unavailable and not unknown_readers
         has_history = _has_history_at_cutoff(evidence, repo, runner, cutoff, pause)
 
         if reader_states["pause"] == "unavailable" and pause["scope"] == "none":
@@ -468,17 +536,37 @@ def diagnose_project(
                 limit["reset_window"] = "unknown"
             if limit["account"] is None:
                 limit["account"] = "unknown"
-        if (unavailable or not has_history) and service["eligible"] == "yes":
+        if (unavailable or unknown_readers or not has_history) and service["eligible"] == "yes":
             service["eligible"] = "unknown"
 
+        runner_launches = sorted(
+            (
+                launch for launch in evidence.launches
+                if launch.repo.lower() == repo and launch.runner == runner and launch.at <= cutoff
+            ),
+            key=lambda launch: launch.at,
+        )
+        runner_limits = sorted(
+            (limit_item for limit_item in evidence.limits if limit_item.runner == runner and limit_item.at <= cutoff),
+            key=lambda limit_item: limit_item.at,
+        )
+        next_retry = _next_retry(pause, limit, service, unavailable_readers=unavailable, cutoff=cutoff)
+        limit_refusal_open = _is_limit_refusal_open(runner_limits, runner_launches, limit, next_retry)
         refusal = _refusal_summary(
-            pause, limit, service, has_history=has_history, unavailable_readers=unavailable, cutoff=cutoff,
+            pause,
+            limit,
+            service,
+            has_history=has_history,
+            unavailable_readers=unavailable,
+            unknown_readers=unknown_readers,
+            cutoff=cutoff,
+            limit_refusal_open=limit_refusal_open,
         )
 
         if reader_states["usage"] == "unavailable":
             limit_trust = "unavailable"
         elif limit["kind"] == "none":
-            limit_trust = "none" if (reader_states["usage"] == "available" or has_history) else "unknown"
+            limit_trust = "none" if reader_states["usage"] == "available" else "unknown"
         elif limit["reset_at"] != "unknown" or limit["capped"] == "yes":
             limit_trust = "provider-usage"
         else:
@@ -496,7 +584,7 @@ def diagnose_project(
                 and (service["accepted"] or service["refused_before_submission"] is not None)
             )
             or service["reports_without_receipt"] != 0
-            or any(status == "unknown" for status in reader_states.values())
+            or unknown_readers
         ):
             quality_status = "partial"
         else:
@@ -519,37 +607,35 @@ def diagnose_project(
             "cause": pause["cause"],
             "account": limit["account"],
         }
-        next_retry = _next_retry(pause, limit, service, unavailable_readers=unavailable, cutoff=cutoff)
 
-        runner_launches = sorted(
-            (
-                launch for launch in evidence.launches
-                if launch.repo.lower() == repo and launch.runner == runner and launch.at <= cutoff
-            ),
-            key=lambda launch: launch.at,
-        )
         current_binding = dict(evidence.bindings).get((repo, runner))
         checks, accepted_stall, _had_refusal = _recovery_checks(
-            runner_launches, current_binding, after_time=None, service=service,
+            runner_launches,
+            runner_limits,
+            current_binding,
+            after_time=None,
+            service=service,
+            readers_available=all_readers_available,
         )
         escalation: str | None = None
         if unavailable:
             recovery_status = "unavailable"
-        elif all(checks.values()):
+        elif all(checks.values()) and all_readers_available:
             recovery_status = "recovered"
         elif accepted_stall:
             recovery_status = "accepted-stall"
             escalation = "escalate-accepted-stall"
-        elif service["proved"] == "recorded-only":
-            recovery_status = "recorded-only"
-        elif not has_history or (refusal["category"] == "unknown" and service["proved"] == "no"):
-            recovery_status = "unknown"
         elif (
             service["refusal_open"]
+            or limit_refusal_open
             or pause["scope"] in ("project", "shared", "both")
-            or limit["kind"] != "none"
-            or refusal["category"] not in ("none", "unknown")
         ):
+            recovery_status = "unrecovered"
+        elif unknown_readers or not has_history or (refusal["category"] == "unknown" and service["proved"] == "no"):
+            recovery_status = "unknown"
+        elif service["proved"] == "recorded-only":
+            recovery_status = "recorded-only"
+        elif refusal["category"] not in ("none", "unknown"):
             recovery_status = "unrecovered"
         else:
             recovery_status = "unknown"
@@ -563,13 +649,14 @@ def diagnose_project(
         }
         next_action = _select_next_action(
             unavailable_readers=unavailable,
+            unknown_readers=unknown_readers,
             recovery_status=recovery_status,
             refusal=refusal,
             pause=pause,
             limit=limit,
             service=service,
             evidence_quality=evidence_quality,
-            next_retry=next_retry,
+            limit_refusal_open=limit_refusal_open,
         )
 
         runners_out[runner] = {
@@ -610,27 +697,89 @@ def compare_recovery(
     after = diagnose_project(after_evidence, after_readers, project, after_cutoff)
 
     checklist: dict[str, dict[str, object]] = {}
+    before_runners = before["runners"]
     after_runners = after["runners"]
-    assert isinstance(after_runners, dict)
+    assert isinstance(before_runners, dict) and isinstance(after_runners, dict)
+    before_bindings = dict(before_evidence.bindings)
+    after_bindings = dict(after_evidence.bindings)
+
     for runner, after_runner in after_runners.items():
-        launches = sorted(
+        before_runner = before_runners.get(runner)
+        before_launches = sorted(
+            (
+                launch for launch in before_evidence.launches
+                if launch.repo.lower() == repo and launch.runner == runner and launch.at <= before_cutoff
+            ),
+            key=lambda launch: launch.at,
+        )
+        before_limits = sorted(
+            (limit_item for limit_item in before_evidence.limits if limit_item.runner == runner and limit_item.at <= before_cutoff),
+            key=lambda limit_item: limit_item.at,
+        )
+        after_launches = sorted(
             (
                 launch for launch in after_evidence.launches
                 if launch.repo.lower() == repo and launch.runner == runner and launch.at <= after_cutoff
             ),
             key=lambda launch: launch.at,
         )
-        current_binding = dict(after_evidence.bindings).get((repo, runner))
-        checks, accepted_stall, had_later_refusal = _recovery_checks(
-            launches, current_binding, after_time=before_cutoff, service=after_runner["service"],
+        after_limits = sorted(
+            (limit_item for limit_item in after_evidence.limits if limit_item.runner == runner and limit_item.at <= after_cutoff),
+            key=lambda limit_item: limit_item.at,
         )
+
+        before_open_refusals = _open_launch_refusals(before_launches)
+        target_binding = _target_recovery_binding(
+            before_bindings.get((repo, runner)),
+            after_bindings.get((repo, runner)),
+            before_open_refusals,
+        )
+        reader_states = after_runner["evidence_quality"]["readers"]
         unavailable = after_runner["evidence_quality"]["unavailable_readers"]
+        unknown_readers = sorted(kind for kind, r_status in reader_states.items() if r_status == "unknown")
+        readers_available = not unavailable and not unknown_readers
+
+        checks, accepted_stall, has_unresolved_later_refusal = _recovery_checks(
+            after_launches,
+            after_limits,
+            target_binding,
+            after_time=before_cutoff,
+            service=after_runner["service"],
+            readers_available=readers_available,
+        )
+
+        subsequent_proofs = [
+            launch for launch in after_launches
+            if launch.at > before_cutoff and _is_settled_proof(launch)
+        ]
+        before_launch_refusal_still_open = any(
+            refusal.binding is None
+            or not any(proof.at > refusal.at and proof.binding == refusal.binding for proof in subsequent_proofs)
+            for refusal in before_open_refusals
+        )
+        before_limit_open = bool(before_limits) and not any(
+            _is_settled_proof(launch) and launch.at > before_limits[-1].at for launch in before_launches
+        )
+        before_limit_still_open = before_limit_open and not any(
+            proof.at > before_limits[-1].at for proof in subsequent_proofs
+        )
+        after_limit_still_open = _is_limit_refusal_open(
+            after_limits, after_launches, after_runner["limit"], after_runner["next_retry"],
+        )
+        still_refused = (
+            has_unresolved_later_refusal
+            or bool(after_runner["service"]["refusal_open"])
+            or before_launch_refusal_still_open
+            or before_limit_still_open
+            or after_limit_still_open
+        )
+
         if unavailable:
             status = "reader-unavailable"
             declared_recovered = False
             escalation: str | None = "restore-unavailable-reader"
             next_action = _action("restore-unavailable-reader")
-        elif all(checks.values()):
+        elif all(checks.values()) and readers_available:
             status = "recovered"
             declared_recovered = True
             escalation = None
@@ -640,16 +789,29 @@ def compare_recovery(
             declared_recovered = False
             escalation = "escalate-accepted-stall"
             next_action = _action("escalate-accepted-stall")
-        elif had_later_refusal or after_runner["service"]["refusal_open"]:
+        elif still_refused:
             status = "still-refused"
             declared_recovered = False
             escalation = None
-            next_action = after_runner["next_action"]
+            after_action = after_runner["next_action"]
+            before_action = before_runner["next_action"] if before_runner is not None else None
+            if after_action["code"] not in ("none", "await-natural-run"):
+                next_action = after_action
+            elif before_action is not None and before_action["code"] not in ("none", "await-natural-run"):
+                next_action = before_action
+            else:
+                next_action = _action("await-natural-run")
         else:
             status = "unverified"
             declared_recovered = False
             escalation = None
-            next_action = after_runner["next_action"]
+            after_action = after_runner["next_action"]
+            if after_action["code"] != "none":
+                next_action = after_action
+            elif unknown_readers:
+                next_action = _action("collect-missing-evidence")
+            else:
+                next_action = _action("await-natural-run")
 
         checklist[runner] = {
             "status": status,

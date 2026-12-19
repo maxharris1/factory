@@ -1,5 +1,6 @@
 import ast
 import json
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -963,3 +964,295 @@ def test_operations_guide_documents_attended_recovery_and_claude_cloud_rules(tmp
     assert runner.checkout_path_for(REPO, "main") == (tmp_path / "qa-root" / "checkouts" / "acme__app" / "main").resolve()
     target = BotSshTarget("box", "box-claude-bot", "claude-bot", "/home/claude-bot/factory-work")
     assert target.work_root == "/home/claude-bot/factory-work/qa-claude"
+
+
+def _control_before_after() -> tuple[dict, dict]:
+    before = {
+        "configured": {REPO: [CLAUDE]},
+        "bindings": [{"repo": REPO, "runner": CLAUDE, "binding": "A"}],
+        "complete_from": 0,
+        "launches": [
+            {
+                "at": 80,
+                "repo": REPO,
+                "runner": CLAUDE,
+                "binding": "A",
+                "failure": "workspace-refused",
+                "setup_failure": "workspace-refused",
+            },
+        ],
+        "readers": [
+            {"at": 90, "runner": CLAUDE, "reader": "pause", "status": "available"},
+            {"at": 90, "runner": CLAUDE, "reader": "usage", "status": "available"},
+            {"at": 90, "runner": CLAUDE, "reader": "progress", "status": "available"},
+        ],
+    }
+    after = {
+        "configured": {REPO: [CLAUDE]},
+        "bindings": [{"repo": REPO, "runner": CLAUDE, "binding": "A"}],
+        "complete_from": 101,
+        "launches": [
+            {
+                "at": 200,
+                "repo": REPO,
+                "runner": CLAUDE,
+                "binding": "A",
+                "reached": "BUNDLE",
+                "outcome": "pass",
+            },
+        ],
+        "readers": [
+            {"at": 990, "runner": CLAUDE, "reader": "pause", "status": "available"},
+            {"at": 990, "runner": CLAUDE, "reader": "usage", "status": "available"},
+            {"at": 990, "runner": CLAUDE, "reader": "progress", "status": "available"},
+        ],
+    }
+    return before, after
+
+
+def _run_compare(tmp_path: Path, name: str, before: dict, after: dict) -> dict:
+    bp = _write_fixture(tmp_path, f"{name}-before.json", before)
+    ap = _write_fixture(tmp_path, f"{name}-after.json", after)
+    res = _run_cli(
+        bp,
+        "--after-evidence", str(ap),
+        "--after-as-of", _utc(1000),
+        "--format", "json",
+        as_of=100,
+    )
+    assert res.returncode == 0, res.stderr
+    return json.loads(res.stdout)
+
+
+def test_f1_switched_binding_with_truncated_after_history_cannot_recover_refused_binding(tmp_path: Path) -> None:
+    before, after_same = _control_before_after()
+    same = _run_compare(tmp_path, "f1-same", before, after_same)
+    assert same["checklist"][CLAUDE]["status"] == "recovered"
+    assert same["checklist"][CLAUDE]["declared_recovered"] is True
+
+    _, after_switched = _control_before_after()
+    after_switched["bindings"][0]["binding"] = "B"
+    after_switched["launches"][0]["binding"] = "B"
+    switched = _run_compare(tmp_path, "f1-switched", before, after_switched)
+    item = switched["checklist"][CLAUDE]
+    assert item["declared_recovered"] is False
+    assert item["status"] == "still-refused"
+    assert item["checks"]["accepted_on_right_binding"] is False
+    assert item["next_action"]["code"] == "attended-workspace-trust"
+
+    before_no_binding, after_switched_no_binding = _control_before_after()
+    before_no_binding["bindings"] = []
+    after_switched_no_binding["bindings"][0]["binding"] = "B"
+    after_switched_no_binding["launches"][0]["binding"] = "B"
+    switched_no_binding = _run_compare(tmp_path, "f1-switched-no-before-binding", before_no_binding, after_switched_no_binding)
+    assert switched_no_binding["checklist"][CLAUDE]["declared_recovered"] is False
+    assert switched_no_binding["checklist"][CLAUDE]["status"] == "still-refused"
+
+
+def test_f2_missing_or_later_only_readers_prevent_declaring_recovery(tmp_path: Path) -> None:
+    before, after_at_cutoff = _control_before_after()
+    for obs in after_at_cutoff["readers"]:
+        obs["at"] = 1000
+    at_cutoff = _run_compare(tmp_path, "f2-at-cutoff", before, after_at_cutoff)
+    assert at_cutoff["after"]["runners"][CLAUDE]["recovery"]["status"] == "recovered"
+    assert at_cutoff["checklist"][CLAUDE]["declared_recovered"] is True
+
+    _, after_later = _control_before_after()
+    for obs in after_later["readers"]:
+        obs["at"] = 1001
+    later = _run_compare(tmp_path, "f2-later", before, after_later)
+    assert later["after"]["runners"][CLAUDE]["evidence_quality"]["readers"] == {
+        "pause": "unknown", "usage": "unknown", "progress": "unknown",
+    }
+    assert later["after"]["runners"][CLAUDE]["recovery"]["status"] == "unknown"
+    assert later["after"]["runners"][CLAUDE]["next_action"]["code"] == "collect-missing-evidence"
+    assert later["checklist"][CLAUDE]["status"] == "unverified"
+    assert later["checklist"][CLAUDE]["declared_recovered"] is False
+    assert later["checklist"][CLAUDE]["next_action"]["code"] == "collect-missing-evidence"
+
+    _, after_no_progress = _control_before_after()
+    after_no_progress["readers"] = [obs for obs in after_no_progress["readers"] if obs["reader"] != "progress"]
+    no_progress = _run_compare(tmp_path, "f2-no-progress", before, after_no_progress)
+    assert no_progress["after"]["runners"][CLAUDE]["evidence_quality"]["readers"]["progress"] == "unknown"
+    assert no_progress["after"]["runners"][CLAUDE]["recovery"]["status"] == "unknown"
+    assert no_progress["checklist"][CLAUDE]["status"] == "unverified"
+    assert no_progress["checklist"][CLAUDE]["declared_recovered"] is False
+    assert no_progress["checklist"][CLAUDE]["next_action"]["code"] == "collect-missing-evidence"
+
+
+def test_f3_usage_refusal_after_only_pass_blocks_recovery(tmp_path: Path) -> None:
+    before, after_later_limit = _control_before_after()
+    after_later_limit["limits"] = [{"at": 300, "runner": CLAUDE, "kind": "monthly-usage"}]
+    blocked = _run_compare(tmp_path, "f3-later-limit", before, after_later_limit)
+    assert blocked["after"]["runners"][CLAUDE]["recovery"]["status"] == "unrecovered"
+    assert blocked["after"]["runners"][CLAUDE]["next_action"]["code"] == "owner-spending-decision"
+    item = blocked["checklist"][CLAUDE]
+    assert item["status"] == "still-refused"
+    assert item["declared_recovered"] is False
+    assert item["checks"]["accepted_on_right_binding"] is False
+    assert item["next_action"]["code"] == "owner-spending-decision"
+
+    _, after_earlier_limit = _control_before_after()
+    after_earlier_limit["limits"] = [{"at": 150, "runner": CLAUDE, "kind": "monthly-usage"}]
+    recovered = _run_compare(tmp_path, "f3-earlier-limit", before, after_earlier_limit)
+    assert recovered["after"]["runners"][CLAUDE]["recovery"]["status"] == "recovered"
+    assert recovered["after"]["runners"][CLAUDE]["next_action"]["code"] == "none"
+    assert recovered["checklist"][CLAUDE]["status"] == "recovered"
+    assert recovered["checklist"][CLAUDE]["declared_recovered"] is True
+
+    _, after_retained_then_limit = _control_before_after()
+    after_retained_then_limit["complete_from"] = 0
+    after_retained_then_limit["launches"] = before["launches"] + after_retained_then_limit["launches"]
+    after_retained_then_limit["limits"] = [{"at": 300, "runner": CLAUDE, "kind": "monthly-usage"}]
+    retained_blocked = _run_compare(tmp_path, "f3-retained-limit", before, after_retained_then_limit)
+    assert retained_blocked["after"]["runners"][CLAUDE]["refusal"]["category"] == "monthly-usage"
+    assert retained_blocked["checklist"][CLAUDE]["status"] == "still-refused"
+    assert retained_blocked["checklist"][CLAUDE]["next_action"]["code"] == "owner-spending-decision"
+
+
+def test_f4_unverified_without_subsequent_run_does_not_claim_verified_guidance(tmp_path: Path) -> None:
+    before, after_same = _control_before_after()
+    pass_80 = {
+        "at": 80,
+        "repo": REPO,
+        "runner": CLAUDE,
+        "binding": "A",
+        "reached": "BUNDLE",
+        "outcome": "pass",
+    }
+    before["launches"] = [pass_80]
+    after_same["complete_from"] = 0
+    after_same["launches"] = [pass_80]
+    unverified = _run_compare(tmp_path, "f4-same-pass", before, after_same)
+    item = unverified["checklist"][CLAUDE]
+    assert item["status"] == "unverified"
+    assert item["declared_recovered"] is False
+    assert len(item["missing"]) == 4
+    assert item["next_action"]["code"] == "await-natural-run"
+    assert "verified" not in item["next_action"]["guidance"].lower()
+
+    _, after_subsequent = _control_before_after()
+    after_subsequent["complete_from"] = 0
+    after_subsequent["launches"] = [pass_80, {**pass_80, "at": 101}]
+    verified = _run_compare(tmp_path, "f4-subsequent-pass", before, after_subsequent)
+    assert verified["checklist"][CLAUDE]["status"] == "recovered"
+    assert verified["checklist"][CLAUDE]["declared_recovered"] is True
+    assert verified["checklist"][CLAUDE]["next_action"]["code"] == "none"
+
+
+@pytest.mark.parametrize(
+    ("failure", "setup_failure", "open_action"),
+    [
+        ("config", "environment-unmapped", "map-qa-environment"),
+        ("checkout", "base-missing", "restore-base-branch"),
+    ],
+)
+def test_f5_historical_setup_refusal_action_is_suppressed_once_recovered(
+    tmp_path: Path, failure: str, setup_failure: str, open_action: str,
+) -> None:
+    before, after_recovered = _control_before_after()
+    refusal = {
+        "at": 80,
+        "repo": REPO,
+        "runner": CLAUDE,
+        "binding": "A",
+        "failure": failure,
+        "setup_failure": setup_failure,
+    }
+    before["launches"] = [refusal]
+    after_recovered["complete_from"] = 0
+    after_recovered["launches"] = [refusal, after_recovered["launches"][0]]
+    recovered = _run_compare(tmp_path, f"f5-{setup_failure}-ok", before, after_recovered)
+    after_runner = recovered["after"]["runners"][CLAUDE]
+    assert after_runner["refusal"]["category"] == setup_failure
+    assert after_runner["recovery"]["status"] == "recovered"
+    assert after_runner["next_action"]["code"] == "none"
+    assert recovered["before"]["runners"][CLAUDE]["next_action"]["code"] == open_action
+
+    _, after_unknown_reader = _control_before_after()
+    after_unknown_reader["complete_from"] = 0
+    after_unknown_reader["launches"] = [refusal, after_unknown_reader["launches"][0]]
+    after_unknown_reader["readers"] = [obs for obs in after_unknown_reader["readers"] if obs["reader"] != "progress"]
+    unknown_reader = _run_compare(tmp_path, f"f5-{setup_failure}-unknown-reader", before, after_unknown_reader)
+    assert unknown_reader["after"]["runners"][CLAUDE]["next_action"]["code"] == "collect-missing-evidence"
+
+
+def test_f6_unknown_account_scope_on_rate_limit_escalates_to_product_owner(tmp_path: Path) -> None:
+    before, after_unknown_scope = _control_before_after()
+    after_unknown_scope["limits"] = [
+        {
+            "at": 300,
+            "runner": CLAUDE,
+            "kind": "rate-limit",
+            "source": "provider-usage",
+            "reset_at": 1500,
+            "reset_window": "five-hour",
+        },
+    ]
+    unknown_scope = _run_compare(tmp_path, "f6-unknown-scope", before, after_unknown_scope)
+    after_runner = unknown_scope["after"]["runners"][CLAUDE]
+    assert after_runner["scope"]["account"] == "unknown"
+    assert after_runner["next_action"]["code"] == "verify-usage-reset-or-spending"
+    assert after_runner["next_action"]["owner"] == "product-owner"
+    assert unknown_scope["checklist"][CLAUDE]["declared_recovered"] is False
+    assert unknown_scope["checklist"][CLAUDE]["next_action"]["code"] == "verify-usage-reset-or-spending"
+
+    _, after_known_scope = _control_before_after()
+    after_known_scope["limits"] = [
+        {
+            "at": 300,
+            "runner": CLAUDE,
+            "kind": "rate-limit",
+            "source": "provider-usage",
+            "reset_at": 1500,
+            "reset_window": "five-hour",
+            "account": "runner",
+        },
+    ]
+    known_scope = _run_compare(tmp_path, "f6-known-scope", before, after_known_scope)
+    assert known_scope["after"]["runners"][CLAUDE]["scope"]["account"] == "runner"
+    assert known_scope["after"]["runners"][CLAUDE]["next_action"]["code"] == "wait-confirmed-reset"
+    assert known_scope["after"]["runners"][CLAUDE]["next_action"]["owner"] == "host-operator"
+
+    _, after_unknown_window = _control_before_after()
+    after_unknown_window["limits"] = [
+        {
+            "at": 300,
+            "runner": CLAUDE,
+            "kind": "rate-limit",
+            "source": "provider-usage",
+            "reset_at": 1500,
+            "account": "runner",
+        },
+    ]
+    unknown_window = _run_compare(tmp_path, "f6-unknown-window", before, after_unknown_window)
+    assert unknown_window["after"]["runners"][CLAUDE]["next_action"]["code"] == "verify-usage-reset-or-spending"
+    assert unknown_window["after"]["runners"][CLAUDE]["next_action"]["owner"] == "product-owner"
+
+
+def test_f7_documented_recovery_checklist_command_runs_verbatim(tmp_path: Path) -> None:
+    doc = OPERATIONS_DOC.read_text(encoding="utf-8")
+    subsection = doc.split("### Verify end-to-end recovery on before and after snapshots", 1)[1].split("\n##", 1)[0]
+    code_block = subsection.split("```sh\n", 1)[1].split("\n```", 1)[0]
+    tokens = shlex.split(code_block.replace("\\\n", " "))
+    assert tokens[:2] == ["python3", "scripts/qa_setup_readout.py"]
+
+    before, after = _control_before_after()
+    before["configured"] = {"owner/repo": [CLAUDE]}
+    before["bindings"][0]["repo"] = "owner/repo"
+    before["launches"][0]["repo"] = "owner/repo"
+    after["configured"] = {"owner/repo": [CLAUDE]}
+    after["bindings"][0]["repo"] = "owner/repo"
+    after["launches"][0]["repo"] = "owner/repo"
+    (tmp_path / "before.json").write_text(json.dumps(before), encoding="utf-8")
+    (tmp_path / "after.json").write_text(json.dumps(after), encoding="utf-8")
+
+    argv = [str(tmp_path / arg) if arg in ("before.json", "after.json") else arg for arg in tokens[2:]]
+    stdout, stderr = StringIO(), StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        try:
+            code = cli_script.main(argv)
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 1
+    assert code == 0, stderr.getvalue()
+    assert "QA recovery checklist (read-only)" in stdout.getvalue()
