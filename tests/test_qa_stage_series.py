@@ -2397,3 +2397,91 @@ def test_unpolled_and_unreadable_lifecycles_stay_unknown(tmp_path, monkeypatch, 
     found = census(out)
     assert {name: found["launched"][name] for name in launched} == launched
     assert found["unknown"]["lifecycle"] == (row["kind"] == "incomplete")
+
+
+def test_census_keeps_the_launch_a_superseded_carry_in_showed_before_it_was_cancelled(tmp_path, monkeypatch):
+    monkeypatch.setattr(series.secrets, "token_bytes", lambda size: ordered_key(before=TIMELINE_KEY[:1]))
+    root = exported(tmp_path, ["ok"] * 2, [held_lane("running", started=-60)])
+    superseded = [held_lane("cancelled", started=-60, finished=90, reason="superseded by a newer head")]
+    for slot in (2, 3, 4):
+        assert export_slot(root, slot, "ok", superseded).status == "ok"
+    out = tmp_path / "out"
+
+    assert seal_study(root, SEAL, out) == Seal("sealed")
+
+    assert ledgers(out)[1] == [outcome("cancelled", -60, 90)]
+    launched = census(out)["launched"]
+    assert {name: launched[name] for name in ("total", "carry-in", "cancelled", "censored")} == dict.fromkeys(
+        ("total", "carry-in", "cancelled", "censored"), 1,
+    )
+    assert census(out)["no-launch"] == {"launch-refused": 0, "never-launched": 0}
+
+
+def test_census_counts_a_cancelled_lane_never_seen_invoked_as_never_launched(tmp_path, monkeypatch):
+    monkeypatch.setattr(series.secrets, "token_bytes", lambda size: ordered_key(before=TIMELINE_KEY[:1]))
+    root = exported(tmp_path, ["ok"] * 5, [held_lane("cancelled", started=-60, finished=90, reason="superseded")])
+    out = tmp_path / "out"
+
+    assert seal_study(root, SEAL, out) == Seal("sealed")
+
+    assert ledgers(out)[1] == [outcome("never-launched")]
+    assert census(out)["launched"]["total"] == 0
+
+
+@pytest.mark.parametrize(("reason", "kind"), [(BRIEF_REFUSED, "launch-refused"), (None, "incomplete")])
+def test_a_refusal_with_unreadable_timing_stays_a_no_launch_record(tmp_path, monkeypatch, reason, kind):
+    monkeypatch.setattr(series.secrets, "token_bytes", lambda size: ordered_key(before=TIMELINE_KEY[:1]))
+    lanes = [{**held_lane("gap", finished=0, reason=reason), "started_at": None, "lifecycle_unreadable": True}]
+    root = exported(tmp_path, ["ok"] * 5, lanes)
+    out = tmp_path / "out"
+
+    assert seal_study(root, SEAL, out) == Seal("sealed")
+
+    [row] = ledgers(out)[1]
+    assert row["kind"] == kind
+    found = census(out)
+    refused = kind == "launch-refused"
+    assert found["launched"]["total"] == (not refused)
+    assert found["no-launch"]["launch-refused"] == refused
+    assert found["unknown"]["lifecycle"] == 1
+    [score] = reconciled(out).scores
+    assert (score.rules == {}) == refused
+
+
+@pytest.mark.parametrize(("other_run", "reads", "verdicts"), [
+    ("run-1", 2, {("unknown", "unknown", "unknown")}),
+    ("run-2", 1, {("quiet", "quiet", "warned"), ("unknown", "unknown", "unknown")}),
+    (None, 0, {("quiet", "quiet", "warned")}),
+], ids=["same-identity", "other-run-names-its-own-file", "one-project"])
+def test_a_recorder_file_two_attempts_could_own_stays_unknown(tmp_path, other_run, reads, verdicts):
+    lanes = [lane("lid-a")] + ([] if other_run is None else [lane("lid-a", repo=OTHER, run_id=other_run)])
+    root = series_study(tmp_path, [[(A1, BUDGETED, {})], [], []], lanes, settings=FINE,
+                        reads=[[(A1, r)] for r in SEEN])
+    out = tmp_path / "out"
+
+    assert seal_study(root, FINE, out) == Seal("sealed")
+
+    assert census(out)["unknown"]["reads"] == reads
+    assert sealed_verdicts(out, FINE) == verdicts
+
+
+@pytest.mark.parametrize(("later", "row"), [
+    ([held_lane("cancelled", started=-60, finished=90, reason="superseded")], outcome("incomplete", 0)),
+    ([held_lane("reported", started=-60, finished=90)], outcome("pass", -60, 90)),
+], ids=["cancel-hides-an-untimed-invocation", "a-later-start-times-it"])
+def test_an_untimed_invocation_held_earlier_is_not_erased(tmp_path, monkeypatch, later, row):
+    monkeypatch.setattr(series.secrets, "token_bytes", lambda size: ordered_key(before=TIMELINE_KEY[:1]))
+    root = exported(tmp_path, ["ok"] * 2, [held_lane("running", started=-60)])
+    for slot in (0, 1):
+        held = json.loads((root / "held" / f"{slot}.json").read_bytes())
+        [entry] = next(iter(held["projects"].values()))
+        entry["lanes"][0]["started_at"] = None
+        (root / "held" / f"{slot}.json").write_bytes(series._canonical(held))
+    for slot in (2, 3, 4):
+        assert export_slot(root, slot, "ok", later).status == "ok"
+    out = tmp_path / "out"
+
+    assert seal_study(root, SEAL, out) == Seal("sealed")
+
+    assert ledgers(out)[1] == [row]
+    assert census(out)["launched"]["total"] == 1

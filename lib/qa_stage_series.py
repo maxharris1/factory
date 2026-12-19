@@ -262,11 +262,17 @@ def export_tick(
     if sum(map(len, groups.values())) > MAX_ATTEMPTS_PER_TICK:
         return _commit(study, Tick(slot, "missed", "over-cap"), tick)
     recorder = ProgressRecorder(progress)
+    owners: dict[Attempt, set[str]] = {}
+    for slug, project_groups in groups.items():
+        for group in project_groups:
+            if (attempt := _identify(group, slug)[0]) is not None:
+                owners.setdefault(attempt, set()).add(slug)
+    shared = {attempt for attempt, slugs in owners.items() if len(slugs) > 1}
     held = {**tick, "projects": {}}
     tick["projects"] = {}
     for slug, project_groups in groups.items():
         project = pseudonym(study.key, "project", slug.casefold())
-        pairs = _rows(study.key, recorder, slug, project_groups, at)
+        pairs = _rows(study.key, recorder, slug, project_groups, at, shared)
         tick["projects"][project] = [row for row, _ in pairs]
         held["projects"][project] = [entry for _, entry in pairs]
     return _commit(study, Tick(slot, "ok"), tick, held)
@@ -300,20 +306,28 @@ def _ended_before(lane: dict, window_start: float) -> bool:
     return finished is not None and finished < window_start and lane.get("lifecycle_unreadable") is not True
 
 
+def _identify(group: list[dict], slug: str) -> tuple[Attempt | None, set[object], list]:
+    hashable = [lane if isinstance(lane.get("kind"), str) else {**lane, "kind": None} for lane in group]
+    return _attempts(hashable, slug)[0]
+
+
 def _rows(
-    key: bytes, recorder: ProgressRecorder, slug: str, groups: list[list[dict]], at: float,
+    key: bytes, recorder: ProgressRecorder, slug: str, groups: list[list[dict]], at: float, shared: set[Attempt],
 ) -> list[tuple[dict, dict]]:
+    """Bind each group to its recorder files unless another project has the same identity: the path has no project."""
     rows = []
     for group in groups:
-        hashable = [lane if isinstance(lane.get("kind"), str) else {**lane, "kind": None} for lane in group]
-        attempt, roles, lifecycle = _attempts(hashable, slug)[0]
+        attempt, roles, lifecycle = _identify(group, slug)
         try:
             if attempt is not None:
                 recorder.path_for(attempt)
         except ValueError:
             bound = WatchInput(None, None, "incompatible-input", "lane-identity-unreadable")
         else:
-            bound = _bind(recorder, attempt, roles, lifecycle, at)
+            role = next(iter(roles)) if len(roles) == 1 else None
+            bound = _bind(recorder, attempt, roles, lifecycle, at) if attempt not in shared else WatchInput(
+                attempt, role if isinstance(role, str) else None, "incompatible-input", "lane-identity-conflict",
+            )
         row = _row(key, slug, group, bound)
         held = {"attempt": row["attempt"], "lanes": sorted((_lifecycle(lane) for lane in group), key=_canonical)}
         rows.append((row, held))
@@ -618,6 +632,7 @@ class _Timeline:
         self.excluded = {"unidentified": 0, "unknown-role": 0}
         self.last_lanes: dict[tuple[str, str], list[dict]] = {}
         self.final: set[tuple[str, str]] = set()
+        self.evidence: dict[tuple[str, str], _Evidence] = {}
         self.polls: list[float] = []
         self.unknown_role: set[tuple[str, str | None]] = set()
         self.unidentified = 0
@@ -778,13 +793,15 @@ class _Timeline:
             (project, entry["attempt"]): entry["lanes"] for project, entries in projects.items() for entry in entries
         }
         self.final = held.keys() & self.roster.keys()
-        self.last_lanes.update((key, held[key]) for key in self.final)
+        for key in self.final:
+            self.last_lanes[key] = held[key]
+            self.evidence[key] = _evidence(held[key], self.evidence.get(key, _NO_EVIDENCE))
 
     def _outcomes(self) -> dict[tuple[str, str], HeldOutcome]:
         return {
             key: _outcome(
                 self.last_lanes[key], key in self.final, self.start + entry["first_slot"] * self.cadence,
-                self._quantize,
+                self._quantize, self.evidence[key],
             )
             for key, entry in self.roster.items()
         }
@@ -812,13 +829,13 @@ class _Timeline:
         unlaunched = {"launch-refused": 0, "never-launched": 0}
         lifecycle = 0
         for key, held in self._outcomes().items():
-            lanes = self.last_lanes[key]
-            lifecycle += _unreadable(lanes)
-            if held.launched_at is None:
+            evidence = self.evidence[key]
+            lifecycle += _unreadable(self.last_lanes[key], evidence)
+            if held.kind in unlaunched:
                 unlaunched[held.kind] += 1
                 continue
             entry = self.roster[key]
-            raw = _launch(lanes)
+            raw = _launch(evidence)
             carried = raw is not None and raw < self.start
             launched["total"] += 1
             launched["carry-in"] += carried
@@ -842,26 +859,49 @@ _WORST = ("launching", "running", "timed-out", "gap", "dropped", "cancelled", "r
 _FINISHED: dict[str, OutcomeKind] = {"reported": "pass", "timed-out": "timeout", "cancelled": "cancelled"}
 
 
-def _launch(lanes: list[dict]) -> float | None:
-    launches = [lane["launch_called_at"] for lane in lanes if lane["launch_called_at"] is not None] or [
-        lane["started_at"] for lane in lanes if lane["state"] in _INVOKED and lane["started_at"] is not None
-    ]
-    return min(launches, default=None)
+_Evidence = tuple[float | None, float | None, bool]
+_NO_EVIDENCE: _Evidence = (None, None, False)
 
 
-def _unreadable(lanes: list[dict]) -> bool:
-    return any(
-        lane["state"] == "unrecognized" or lane["lifecycle_unreadable"]
-        or lane["state"] in _INVOKED and lane["launch_called_at"] is None and lane["started_at"] is None
-        for lane in lanes
+def _evidence(lanes: list[dict], earlier: _Evidence = _NO_EVIDENCE) -> _Evidence:
+    """Fold one held slot's invocation evidence into every earlier slot's: earliest launch call, earliest invoked
+    start, and whether an invoked lane showed neither. A later slot's lanes never erase an earlier invocation."""
+    called = [lane["launch_called_at"] for lane in lanes if lane["launch_called_at"] is not None]
+    started = [lane["started_at"] for lane in lanes if lane["state"] in _INVOKED and lane["started_at"] is not None]
+    return _earliest(called, earlier[0]), _earliest(started, earlier[1]), any(map(_untimed, lanes)) or earlier[2]
+
+
+def _untimed(lane: dict) -> bool:
+    return lane["state"] in _INVOKED and lane["launch_called_at"] is None and lane["started_at"] is None
+
+
+def _earliest(times: list[float], earlier: float | None) -> float | None:
+    return min(times if earlier is None else [*times, earlier], default=None)
+
+
+def _launch(evidence: _Evidence) -> float | None:
+    return evidence[1] if evidence[0] is None else evidence[0]
+
+
+def _unreadable(lanes: list[dict], evidence: _Evidence) -> bool:
+    return evidence[2] and _launch(evidence) is None or any(
+        lane["state"] == "unrecognized" or lane["lifecycle_unreadable"] or _untimed(lane) for lane in lanes
     )
 
 
-def _outcome(lanes: list[dict], present: bool, first_at: float, quantize: Callable[[float], float]) -> HeldOutcome:
+def _outcome(
+    lanes: list[dict], present: bool, first_at: float, quantize: Callable[[float], float],
+    evidence: _Evidence | None = None,
+) -> HeldOutcome:
     states = {lane["state"] for lane in lanes}
-    raw = _launch(lanes)
+    evidence = _evidence(lanes) if evidence is None else evidence
+    raw = _launch(evidence)
     launched = None if raw is None else quantize(raw)
-    if _unreadable(lanes):
+    if _unreadable(lanes, evidence):
+        if launched is None and not evidence[2] and "unrecognized" not in states and any(
+            lane["reason_class"] in ("brief-refused", "launch-failed") for lane in lanes
+        ):
+            return HeldOutcome("launch-refused")
         return HeldOutcome("incomplete", first_at if launched is None else launched)
     if launched is None:
         refused = states & {"gap", "dropped"} or any(
