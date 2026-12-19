@@ -5,15 +5,13 @@ a `kind`, `ticket`, full `head` revision and `at` (seconds); events at the
 same second keep the numeric order of their ids. An event replayed under the
 same project and id counts once, and a replay that differs from the first
 copy is an error.
-Revisions are keyed by project, ticket and head, so two projects with the
-same ticket number never share one.
 
 - ready: a builder's ready post.
 - dispatch: the dispatcher handling the ready named by `ready`, with the
   `outcome` string `lib/dispatch/ready.py` returned. A `rejected-*` outcome
   rejects the ready.
-- registration: the builder job's handoff for the ready named by `ready`
-  registered.
+- registration: the builder job's handoff registered for the ready named by
+  `ready`.
 - review: one `phase` (`queued`, `started`, `verdict`) of the review `job`.
   A verdict also carries `verdict` and `inputs`, a mapping of each input in
   `INPUTS` to a digest, or null when unobserved.
