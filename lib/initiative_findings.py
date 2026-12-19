@@ -11,14 +11,15 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TypeVar
 
+from lib.evidence.receipt import Verification
 from lib.followups import followup_marker
 from lib.initiative_acceptance import intent_revision
 from lib.initiative_requirements import Initiative, Outcome, ProofMethod
 from lib.project_identity import normalize_repo
 
-Status = Literal["deferred", "recheck-required"]
+Status = Literal["deferred", "recheck-required", "unresolved"]
 _FINDING_ID = re.compile(r"f-[1-9][0-9]*")
 _HEAD = re.compile(r"[0-9a-f]{40}")
 
@@ -73,7 +74,7 @@ class DeferredFinding:
 
 
 @dataclass(frozen=True)
-class Exposure:
+class _Event:
     event_id: str
     project_id: str
     initiative_id: str
@@ -93,12 +94,32 @@ class Exposure:
 
 
 @dataclass(frozen=True)
+class Exposure(_Event):
+    pass
+
+
+@dataclass(frozen=True)
+class Recheck(_Event):
+    verification: Verification
+    passed: bool
+
+
+@dataclass(frozen=True, order=True)
+class Observation:
+    event_id: str
+    reason: str
+
+
+@dataclass(frozen=True)
 class Assessment:
     finding: DeferredFinding
-    outcome: Outcome
-    proof: ProofMethod
+    outcome: Outcome | None
+    proof: ProofMethod | None
     status: Status
     exposures: tuple[Exposure, ...]
+    missing: tuple[str, ...] = ()
+    observations: tuple[Observation, ...] = ()
+    counted: tuple[Recheck, ...] = ()
 
     @property
     def recheck_heads(self) -> tuple[str, ...]:
@@ -107,16 +128,19 @@ class Assessment:
     def to_record(self) -> dict:
         source = self.finding.source
         return {
+            "counted": [item.event_id for item in self.counted],
             "counterexample": self.finding.counterexample,
             "exposures": [
                 {"change": item.change, "event_id": item.event_id, "head": item.head} for item in self.exposures
             ],
             "initiative_id": self.finding.initiative_id,
             "intent_revision": self.finding.intent_revision,
-            "outcome": {"id": self.outcome.id, "text": self.outcome.text},
+            "missing": list(self.missing),
+            "observations": [{"event_id": item.event_id, "reason": item.reason} for item in self.observations],
+            "outcome": None if self.outcome is None else {"id": self.outcome.id, "text": self.outcome.text},
             "owner_id": self.finding.owner_id,
             "project_id": self.finding.project_id,
-            "proof": {"id": self.proof.id, "method": self.proof.method},
+            "proof": None if self.proof is None else {"id": self.proof.id, "method": self.proof.method},
             "recheck_heads": list(self.recheck_heads),
             "source": {
                 "finding_id": source.finding_id,
@@ -129,24 +153,66 @@ class Assessment:
         }
 
 
-def _bind(initiative: Initiative, project_id: str, finding: DeferredFinding) -> tuple[Outcome, ProofMethod]:
-    expected = {
-        "project_id": project_id,
-        "initiative_id": initiative.id,
-        "intent_revision": intent_revision(initiative),
-    }
-    for name, value in expected.items():
-        if getattr(finding, name) != value:
-            raise ValueError(f"{name} {getattr(finding, name)!r} does not match {value!r}")
+def _bind(
+    initiative: Initiative, project_id: str, finding: DeferredFinding, revision: str
+) -> tuple[Outcome | None, ProofMethod | None, tuple[str, ...]]:
+    if finding.project_id != project_id:
+        raise ValueError(f"project_id {finding.project_id!r} does not match {project_id!r}")
+    if finding.initiative_id != initiative.id:
+        raise ValueError(f"initiative_id {finding.initiative_id!r} does not match {initiative.id!r}")
     outcome = next((item for item in initiative.outcomes if item.id == finding.outcome_id), None)
+    proof = None
+    missing = []
     if outcome is None:
-        raise ValueError(f"outcome_id {finding.outcome_id!r} is not an outcome of {initiative.id}")
-    if finding.proof_id not in outcome.proof_ids:
-        raise ValueError(f"proof_id {finding.proof_id!r} does not prove {outcome.id}")
-    if finding.owner_id != outcome.owner_id:
-        raise ValueError(f"owner_id {finding.owner_id!r} does not own {outcome.id}")
-    proof = next(item for item in initiative.proof_methods if item.id == finding.proof_id)
-    return outcome, proof
+        missing.append("outcome_id")
+    if not finding.proof_id or (outcome and finding.proof_id not in outcome.proof_ids):
+        missing.append("proof_id")
+    elif outcome:
+        proof = next(item for item in initiative.proof_methods if item.id == finding.proof_id)
+    if not finding.owner_id or (outcome and finding.owner_id != outcome.owner_id):
+        missing.append("owner_id")
+    if finding.intent_revision != revision:
+        missing.append("intent_revision")
+    return outcome, proof, tuple(missing)
+
+
+_EventT = TypeVar("_EventT", bound=_Event)
+
+
+def _by_source(events: Iterable[_EventT]) -> dict[tuple, list[tuple[_EventT, bool]]]:
+    by_id: dict[str, set[_EventT]] = {}
+    for event in events:
+        by_id.setdefault(event.event_id, set()).add(event)
+    grouped: dict[tuple, list[tuple[_EventT, bool]]] = {}
+    for variants in by_id.values():
+        for event in variants:
+            grouped.setdefault(event.source.identity, []).append((event, len(variants) > 1))
+    return grouped
+
+
+def _mismatch(event: _Event, finding: DeferredFinding, revision: str, divergent: bool) -> str | None:
+    if divergent:
+        return "divergent-replay"
+    if event.project_id != finding.project_id:
+        return "other-project"
+    if event.initiative_id != finding.initiative_id:
+        return "other-intent"
+    if event.intent_revision != revision or event.intent_revision != finding.intent_revision:
+        return "stale-revision"
+    return None
+
+
+def _evidence_gap(check: Recheck, heads: set[str], slice_tickets: set[str]) -> str | None:
+    receipt = check.verification.receipt
+    if receipt and receipt.intent_revision != check.intent_revision:
+        return "stale-revision"
+    if check.verification.status != "verified" or receipt is None:
+        return "unverified"
+    if check.head not in heads or receipt.tested_head != check.head:
+        return "wrong-head"
+    if receipt.issue_key == check.change or receipt.issue_key in slice_tickets:
+        return "not-independent"
+    return None
 
 
 def assess(
@@ -154,18 +220,57 @@ def assess(
     project_id: str,
     findings: Iterable[DeferredFinding],
     exposures: Iterable[Exposure],
+    rechecks: Iterable[Recheck] = (),
 ) -> tuple[Assessment, ...]:
-    linked: dict[tuple, set[Exposure]] = {}
-    for exposure in exposures:
-        linked.setdefault(exposure.key, set()).add(exposure)
+    linked = _by_source(exposures)
+    checks = _by_source(rechecks)
+    revision = intent_revision(initiative)
+    slice_tickets = {item.ticket for item in initiative.slices}
     seen: set[tuple] = set()
     assessments = []
     for finding in sorted(findings, key=lambda item: item.key):
         if finding.key in seen:
             raise ValueError(f"duplicate finding {finding.source}")
         seen.add(finding.key)
-        outcome, proof = _bind(initiative, project_id, finding)
-        matched = tuple(sorted(linked.get(finding.key, ()), key=lambda item: (item.head, item.change, item.event_id)))
+        outcome, proof, missing = _bind(initiative, project_id, finding, revision)
+        source = finding.source.identity
+        observations = []
+        matched = []
+        for exposure, divergent in linked.get(source, ()):
+            if reason := _mismatch(exposure, finding, revision, divergent):
+                observations.append(Observation(exposure.event_id, reason))
+            else:
+                matched.append(exposure)
+
+        heads = {item.head for item in matched}
+        counted = []
+        candidates = checks.get(source, ())
+        for check, divergent in candidates:
+            reason = _mismatch(check, finding, revision, divergent) or _evidence_gap(check, heads, slice_tickets)
+            if reason:
+                observations.append(Observation(check.event_id, reason))
+            elif not missing:
+                counted.append(check)
+
+        if not missing and any(item.reason == "divergent-replay" for item in observations):
+            missing = ("replay",)
+        if not missing and matched and candidates and not counted:
+            missing = ("independent-evidence",)
         status: Status = "recheck-required" if matched else "deferred"
-        assessments.append(Assessment(finding, outcome, proof, status, matched))
+        if missing:
+            status = "unresolved"
+        matched.sort(key=lambda item: (item.head, item.change, item.event_id))
+        counted.sort(key=lambda item: item.event_id)
+        assessments.append(
+            Assessment(
+                finding,
+                outcome,
+                proof,
+                status,
+                tuple(matched),
+                missing=missing,
+                observations=tuple(sorted(observations)),
+                counted=tuple(counted),
+            )
+        )
     return tuple(assessments)

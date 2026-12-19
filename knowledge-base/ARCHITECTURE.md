@@ -18,6 +18,12 @@ Each prerequisite keeps the source criterion ID and requirement tag and names a
 check that can run on its own revision. The [split tests](../tests/test_dispatch_split.py)
 trace those obligations and the integration proof into the filed tickets.
 
+The [initiative finding assessment](../lib/initiative_findings.py) is read-only.
+Missing mappings or stale intent leave a finding unresolved. Once a consuming
+change exposes the finding, a recheck needs independent evidence for that head
+and revision. Identical events count once per kind and ID. Conflicting payloads
+leave the finding unresolved ([provenance tests](../tests/test_initiative_findings.py)).
+
 The [dispatcher](../lib/dispatch/plan.py) excludes the parent issue and PR in the
 same repository from the conflicts each child inherits. It records each filed
 child's issue number and its parent issue and PR in `split_lineage`.
