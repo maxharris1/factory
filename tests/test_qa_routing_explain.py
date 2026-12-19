@@ -7,9 +7,10 @@ import socket
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing
-from dataclasses import replace
+from contextlib import closing, redirect_stdout
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
+from io import StringIO
 from pathlib import Path
 
 import pytest
@@ -21,9 +22,9 @@ from lib.qa_cloud import CIRCUIT_BACKOFF_SECONDS
 from lib.qa_runners import claude_cloud
 from lib.qa_runners import LaunchFailed
 from lib.role_router import load_routing_yml
-from scripts.qa_routing_explain import _text, explain, main
+from scripts.qa_routing_explain import _mix_preview, _read_mix_evidence, _text, explain, main
 from tests.qa_support import HEAD_A, HEAD_B, REPO, TICKET, Harness, ready, scenarios, verdict
-from tests.test_dispatch_qa import CLAUDE_ONLY, CURSOR_ONLY_R2, _fallback_lab, _publish, _set_allocation
+from tests.test_dispatch_qa import CLAUDE_ONLY, CURSOR_ONLY_R2, MixSource, _fallback_lab, _publish, _set_allocation
 from tests.test_qa_cloud import Lab, _audit, _enqueue_assigned, _ready_thread, _set_backoff, _setup_streak
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -851,3 +852,169 @@ def test_setup_pause_reason_redacted(tmp_path: Path, capsys: pytest.CaptureFixtu
     assert "(unknown): Check the QA circuit flag" in run(forged, "text")
     assert json.loads(run(forged, "json"))["tickets"][0]["queue"]["project_pause"]["cause"] == "unknown"
     assert _fingerprint(snapshot) == before
+
+
+def _legacy_outputs(tmp_path: Path) -> dict:
+    lab, _ = _fallback_lab(tmp_path)
+    lab.tick(4)
+    history = snapshot_with_mix(lab.run.queue.path, tmp_path / "history.db")
+    db = tmp_path / "snapshot.db"
+    save_mix(db)
+    factory = tmp_path / "factory.md"
+    fallback = _with_qa(FACTORY, """  allocation:
+    revision: 2
+    weights: [{runner: claude-cloud, weight: 0}, {runner: cursor-cloud, weight: 100}]
+""")
+    docker = CLAUDE_ONLY_FACTORY.replace("claude-cloud", "local-docker").replace("claude_cloud", "local_docker")
+    shootout = _with_qa(FACTORY.replace("gate: block", "gate: report"), "  shootout: true\n")
+    results = {}
+    for name, config, snapshot, extra in (
+        ("ordered", FACTORY, db, []),
+        ("weighted", _with_qa(FACTORY, HALF_YAML), db, []),
+        ("fallback", fallback, history, []),
+        ("fallback-as-of", fallback, history, ["--as-of", _utc(lab.run.now[0])]),
+        ("local-docker", docker, db, []),
+        ("shootout", shootout, db, []),
+    ):
+        factory.write_text(config)
+        args = ["--factory-md", str(factory), "--db", str(snapshot), "--repo", REPO, "--ticket", TICKET, *extra]
+        results[name] = {}
+        for output in ("text", "json"):
+            with redirect_stdout(StringIO()) as stdout:
+                code = main([*args, "--format", output])
+            results[name][output] = {"code": code, "stdout": stdout.getvalue()}
+    return results
+
+
+def test_activate_3_explainer_unchanged_without_opt_in(tmp_path: Path) -> None:
+    golden = ROOT / "tests/snapshots/qa_routing_explain/unchanged.json"
+    assert _legacy_outputs(tmp_path) == json.loads(golden.read_text())
+
+
+MIX_FACTORY = _with_qa(FACTORY.replace("factory-qa", "full-stack"), """  mix:
+    enabled: true
+    revision: 1
+    environments: {claude-cloud: full-stack, cursor-cloud: full-stack, gemini-cloud: ci}
+""")
+
+
+def _preview_lab(tmp_path: Path, *, refused: bool = False) -> tuple[Harness, Path, Path, Path]:
+    factory = tmp_path / "factory.md"
+    factory.write_text(MIX_FACTORY)
+    config, findings = load_factory_md(factory)
+    assert config and config.qa and config.qa.mix, findings
+    run = Harness(tmp_path, config.qa)
+    inputs = MixSource()(run.thread.base)
+    if refused:
+        inputs = replace(inputs, now=99999, workers=inputs.workers[:-1])
+    run.dispatcher.qa.qa_mix = lambda ticket: inputs
+    evidence = tmp_path / "private-evidence.json"
+    evidence.write_text(json.dumps({
+        "saved_mix": asdict(inputs.saved_mix),
+        "readiness": [dict(vars(r), capabilities=dict(r.capabilities)) for r in inputs.readiness],
+        "readers": [asdict(r) for r in inputs.readers],
+        "workers": [asdict(w) for w in inputs.workers],
+        "now": inputs.now,
+    }, default=list))
+    db = snapshot_with_mix(run.queue.path, tmp_path / "before.db")
+    return run, factory, db, evidence
+
+
+def _dispatch_preview(run: Harness) -> dict:
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1", "qa-2", pack="demo")), head=HEAD_A)
+    run.poll()
+    [job] = run.qa_jobs()
+    return job
+
+
+def _preview_outputs(factory: Path, db: Path, evidence: Path) -> tuple[str, dict]:
+    before = db.read_bytes()
+    args = ("--mix-evidence", str(evidence), "--ticket", "9938842")
+    text = cli(factory, db, *args)
+    data = cli(factory, db, *args, "--format", "json")
+    for result in (text, data):
+        assert result.returncode == 0, result.stderr
+        assert not result.stderr
+        for value in (
+            REPO, TICKET, "9938842", evidence.name, "assignment_id", "policy_version", "input_fingerprint",
+            "unit", "draw", "qualification", "recorded_at", "hq-", "measured", "99999",
+        ):
+            assert value not in result.stdout
+    assert db.read_bytes() == before
+    report = json.loads(data.stdout)
+    assert report["blocking"] == "block"
+    return text.stdout, report
+
+
+def test_activate_3_mix_preview_matches_dispatch(tmp_path: Path) -> None:
+    run, factory, db, evidence = _preview_lab(tmp_path)
+    text, report = _preview_outputs(factory, db, evidence)
+    assert "Ticket 1 mix: new | mixed cursor-cloud (model grok-4.7-xhigh, effort high)" in text
+    assert "requested claude-cloud 0%, cursor-cloud 100%, gemini-cloud 0%" in text
+
+    job = _dispatch_preview(run)
+    stored = job["assignment"]
+    inputs = _read_mix_evidence(evidence)
+    assert inputs == MixSource()(run.thread.base)
+    preview = _mix_preview(run.thread.base.factory.qa, inputs, REPO, TICKET)
+    assert preview.assignment_record == stored
+    assert job["runner"] == "cursor-cloud"
+    assert report["tickets"][0]["mix"] == {
+        "new": True, "status": "mixed", "runner": job["runner"],
+        "record": {
+            "scheme": stored["scheme"], "requested": stored["requested"], "profile": stored["profile"],
+            "selected": stored["selected"], "fallbacks": ["claude-cloud"],
+        },
+    }
+    after = snapshot_with_mix(run.queue.path, tmp_path / "after.db")
+    existing, updated = _preview_outputs(factory, after, evidence)
+    assert "Ticket 1 mix: existing" in existing
+    assert [entry["mix"]["new"] for entry in updated["tickets"]] == [False, True]
+    for key in ("assignment_id", "policy_version", "unit", "draw", "qualification"):
+        assert stored[key] not in text + existing + json.dumps([report, updated])
+
+
+def test_activate_3_refused_preview_keeps_current_policy_redacted(tmp_path: Path) -> None:
+    run, factory, db, evidence = _preview_lab(tmp_path, refused=True)
+    text, report = _preview_outputs(factory, db, evidence)
+    assert "refused (incompatible_worker, stale_readiness) | current policy ordered claude-cloud" in text
+    codes = ["incompatible_worker", "stale_readiness"]
+    for entry in report["tickets"]:
+        assert entry["mix"] == {
+            "new": True, "status": "refused", "codes": codes,
+            "current": {"status": "ordered", "runner": "claude-cloud"},
+        }
+    assert _dispatch_preview(run)["runner"] == "claude-cloud"
+    assert run.rows("SELECT error FROM poll_errors") == [("qa-mix:refused:" + ",".join(codes),)]
+
+
+def test_activate_3_evidence_boundary(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _, factory, db, evidence = _preview_lab(tmp_path)
+    plain = cli(factory, db)
+    assert plain.returncode == 0 and "Ticket 1 mix:" not in plain.stdout
+    factory.write_text(FACTORY.replace("factory-qa", "full-stack"))
+    assert cli(factory, db).stdout == plain.stdout
+    args = ("--mix-evidence", str(evidence))
+    assert cli(factory, db, *args).returncode == 2
+    factory.write_text(MIX_FACTORY)
+    old = tmp_path / "old.db"
+    save_mix(old)
+    _, report = _preview_outputs(factory, old, evidence)
+    assert report["tickets"][0]["mix"]["new"] == "unreadable"
+    argv = ["--factory-md", str(factory), "--db", str(db), "--repo", REPO, "--ticket", TICKET, *args]
+    raw = json.loads(evidence.read_text())
+    evidence.unlink()
+    for bad in (
+        None, PRIVATE, "null", json.dumps(dict(raw, now=float("nan"))), json.dumps(dict(raw, extra=PRIVATE)),
+        '{"now": 0, ' + json.dumps(raw)[1:], json.dumps(dict(raw, readers=[dict(raw["readers"][0], extra=PRIVATE)])),
+        json.dumps(dict(raw, readiness=[dict(raw["readiness"][0], capabilities=[])])),
+        json.dumps(dict(raw, workers=[{"runner": PRIVATE, "profiles": ["ab"]}])),
+    ):
+        if bad is not None:
+            evidence.write_text(bad)
+        with pytest.raises(SystemExit) as error:
+            main(argv)
+        result = capsys.readouterr()
+        assert error.value.code == 2 and not result.out
+        assert "cannot read mix evidence" in result.err
+        assert PRIVATE not in result.err and evidence.name not in result.err

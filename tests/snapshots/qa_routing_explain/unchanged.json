@@ -1,0 +1,62 @@
+{
+  "ordered": {
+    "text": {
+      "code": 0,
+      "stdout": "Requested QA shares (routing v1): claude 30%, cursor 40%, gemini 30%\nThe saved QA shares do not select the cloud QA runner.\nPolicy: qa.runners order | qa.gate: block\n1. claude-cloud: primary (model unknown)\n2. cursor-cloud: fallback (model unknown)\ncodex: unsupported\ngemini: unsupported\nTicket 1 predicted primary: claude-cloud | fallbacks: cursor-cloud\nTicket 1 recorded: unreadable\n"
+    },
+    "json": {
+      "code": 0,
+      "stdout": "{\"requested\": {\"source\": \"routing v1\", \"percent\": {\"claude\": 30, \"cursor\": 40, \"gemini\": 30}}, \"policy\": \"qa.runners order\", \"policy_error\": null, \"policy_findings\": [], \"blocking\": \"block\", \"note\": \"The saved QA shares do not select the cloud QA runner.\", \"runners\": [{\"harness\": \"claude\", \"runner\": \"claude-cloud\", \"position\": 1, \"eligibility\": \"primary\", \"model\": \"unknown\"}, {\"harness\": \"cursor\", \"runner\": \"cursor-cloud\", \"position\": 2, \"eligibility\": \"fallback\", \"model\": \"unknown\"}, {\"harness\": \"codex\", \"runner\": null, \"position\": null, \"eligibility\": \"unsupported\", \"model\": \"unknown\"}, {\"harness\": \"gemini\", \"runner\": null, \"position\": null, \"eligibility\": \"unsupported\", \"model\": \"unknown\"}], \"tickets\": [{\"prediction\": {\"primary\": \"claude-cloud\", \"fallbacks\": [\"cursor-cloud\"]}, \"recorded\": \"unreadable\"}]}\n"
+    }
+  },
+  "weighted": {
+    "text": {
+      "code": 0,
+      "stdout": "Requested QA shares (routing v1): claude 30%, cursor 40%, gemini 30%\nThe saved QA shares do not select the cloud QA runner.\nPolicy: qa.allocation r1 | qa.gate: block\n1. claude-cloud: eligible (model unknown)\n2. cursor-cloud: eligible (model unknown)\ncodex: unsupported\ngemini: unsupported\nTicket 1 predicted primary: claude-cloud | fallbacks: cursor-cloud\nTicket 1 recorded: unreadable\n"
+    },
+    "json": {
+      "code": 0,
+      "stdout": "{\"requested\": {\"source\": \"routing v1\", \"percent\": {\"claude\": 30, \"cursor\": 40, \"gemini\": 30}}, \"policy\": \"qa.allocation r1\", \"policy_error\": null, \"policy_findings\": [], \"blocking\": \"block\", \"note\": \"The saved QA shares do not select the cloud QA runner.\", \"runners\": [{\"harness\": \"claude\", \"runner\": \"claude-cloud\", \"position\": 1, \"eligibility\": \"eligible\", \"model\": \"unknown\"}, {\"harness\": \"cursor\", \"runner\": \"cursor-cloud\", \"position\": 2, \"eligibility\": \"eligible\", \"model\": \"unknown\"}, {\"harness\": \"codex\", \"runner\": null, \"position\": null, \"eligibility\": \"unsupported\", \"model\": \"unknown\"}, {\"harness\": \"gemini\", \"runner\": null, \"position\": null, \"eligibility\": \"unsupported\", \"model\": \"unknown\"}], \"tickets\": [{\"prediction\": {\"primary\": \"claude-cloud\", \"fallbacks\": [\"cursor-cloud\"]}, \"recorded\": \"unreadable\"}]}\n"
+    }
+  },
+  "fallback": {
+    "text": {
+      "code": 0,
+      "stdout": "Requested QA shares (routing v1): claude 30%, cursor 40%, gemini 30%\nThe saved QA shares do not select the cloud QA runner.\nPolicy: qa.allocation r2 | qa.gate: block\n1. claude-cloud: fallback (model unknown)\n2. cursor-cloud: eligible (model unknown)\ncodex: unsupported\ngemini: unsupported\nTicket 1 predicted primary: cursor-cloud | fallbacks: claude-cloud\nTicket 1 recorded: assigned claude-cloud | actual cursor-cloud | reason launch-usage-limit | state terminal | same policy: no\n"
+    },
+    "json": {
+      "code": 0,
+      "stdout": "{\"requested\": {\"source\": \"routing v1\", \"percent\": {\"claude\": 30, \"cursor\": 40, \"gemini\": 30}}, \"policy\": \"qa.allocation r2\", \"policy_error\": null, \"policy_findings\": [], \"blocking\": \"block\", \"note\": \"The saved QA shares do not select the cloud QA runner.\", \"runners\": [{\"harness\": \"claude\", \"runner\": \"claude-cloud\", \"position\": 1, \"eligibility\": \"fallback\", \"model\": \"unknown\"}, {\"harness\": \"cursor\", \"runner\": \"cursor-cloud\", \"position\": 2, \"eligibility\": \"eligible\", \"model\": \"unknown\"}, {\"harness\": \"codex\", \"runner\": null, \"position\": null, \"eligibility\": \"unsupported\", \"model\": \"unknown\"}, {\"harness\": \"gemini\", \"runner\": null, \"position\": null, \"eligibility\": \"unsupported\", \"model\": \"unknown\"}], \"tickets\": [{\"prediction\": {\"primary\": \"cursor-cloud\", \"fallbacks\": [\"claude-cloud\"]}, \"recorded\": {\"assigned\": \"claude-cloud\", \"actual\": \"cursor-cloud\", \"reason\": \"launch-usage-limit\", \"state\": \"terminal\", \"same_policy\": false}}]}\n"
+    }
+  },
+  "fallback-as-of": {
+    "text": {
+      "code": 0,
+      "stdout": "Requested QA shares (routing v1): claude 30%, cursor 40%, gemini 30%\nThe saved QA shares do not select the cloud QA runner.\nPolicy: qa.allocation r2 | qa.gate: block\n1. claude-cloud: fallback (model unknown)\n2. cursor-cloud: eligible (model unknown)\ncodex: unsupported\ngemini: unsupported\nQueue as of 1970-01-01T00:19:40Z | runner-wide backoff (cause unknown) and this project's setup pause | fallback availability unknown\nTicket 1 predicted primary: cursor-cloud | fallbacks: claude-cloud\nTicket 1 recorded: assigned claude-cloud | actual cursor-cloud | reason launch-usage-limit | state terminal | same policy: no\nTicket 1 queue: not queued\n"
+    },
+    "json": {
+      "code": 0,
+      "stdout": "{\"requested\": {\"source\": \"routing v1\", \"percent\": {\"claude\": 30, \"cursor\": 40, \"gemini\": 30}}, \"policy\": \"qa.allocation r2\", \"policy_error\": null, \"policy_findings\": [], \"blocking\": \"block\", \"note\": \"The saved QA shares do not select the cloud QA runner.\", \"runners\": [{\"harness\": \"claude\", \"runner\": \"claude-cloud\", \"position\": 1, \"eligibility\": \"fallback\", \"model\": \"unknown\"}, {\"harness\": \"cursor\", \"runner\": \"cursor-cloud\", \"position\": 2, \"eligibility\": \"eligible\", \"model\": \"unknown\"}, {\"harness\": \"codex\", \"runner\": null, \"position\": null, \"eligibility\": \"unsupported\", \"model\": \"unknown\"}, {\"harness\": \"gemini\", \"runner\": null, \"position\": null, \"eligibility\": \"unsupported\", \"model\": \"unknown\"}], \"tickets\": [{\"prediction\": {\"primary\": \"cursor-cloud\", \"fallbacks\": [\"claude-cloud\"]}, \"recorded\": {\"assigned\": \"claude-cloud\", \"actual\": \"cursor-cloud\", \"reason\": \"launch-usage-limit\", \"state\": \"terminal\", \"same_policy\": false}, \"queue\": \"not queued\"}], \"as_of\": \"1970-01-01T00:19:40Z\", \"queue_note\": \"runner-wide backoff (cause unknown) and this project's setup pause | fallback availability unknown\"}\n"
+    }
+  },
+  "local-docker": {
+    "text": {
+      "code": 0,
+      "stdout": "Requested QA shares (routing v1): claude 30%, cursor 40%, gemini 30%\nThe saved QA shares do not select the cloud QA runner.\nPolicy: qa.runners order | qa.gate: block\n1. local-docker: primary (model unknown)\nclaude-cloud: not-configured\ncodex: unsupported\ncursor-cloud: not-configured\ngemini: unsupported\nTicket 1 predicted primary: local-docker | fallbacks: none\nTicket 1 recorded: unreadable\n"
+    },
+    "json": {
+      "code": 0,
+      "stdout": "{\"requested\": {\"source\": \"routing v1\", \"percent\": {\"claude\": 30, \"cursor\": 40, \"gemini\": 30}}, \"policy\": \"qa.runners order\", \"policy_error\": null, \"policy_findings\": [], \"blocking\": \"block\", \"note\": \"The saved QA shares do not select the cloud QA runner.\", \"runners\": [{\"harness\": null, \"runner\": \"local-docker\", \"position\": 1, \"eligibility\": \"primary\", \"model\": \"unknown\"}, {\"harness\": \"claude\", \"runner\": \"claude-cloud\", \"position\": null, \"eligibility\": \"not-configured\", \"model\": \"unknown\"}, {\"harness\": \"codex\", \"runner\": null, \"position\": null, \"eligibility\": \"unsupported\", \"model\": \"unknown\"}, {\"harness\": \"cursor\", \"runner\": \"cursor-cloud\", \"position\": null, \"eligibility\": \"not-configured\", \"model\": \"unknown\"}, {\"harness\": \"gemini\", \"runner\": null, \"position\": null, \"eligibility\": \"unsupported\", \"model\": \"unknown\"}], \"tickets\": [{\"prediction\": {\"primary\": \"local-docker\", \"fallbacks\": []}, \"recorded\": \"unreadable\"}]}\n"
+    }
+  },
+  "shootout": {
+    "text": {
+      "code": 0,
+      "stdout": "Requested QA shares (routing v1): claude 30%, cursor 40%, gemini 30%\nThe saved QA shares do not select the cloud QA runner.\nPolicy: qa.runners order | qa.gate: report\n1. claude-cloud: primary (model unknown)\n2. cursor-cloud: shootout (model unknown)\ncodex: unsupported\ngemini: unsupported\nTicket 1 predicted primary: claude-cloud | fallbacks: none\nTicket 1 recorded: unreadable\n"
+    },
+    "json": {
+      "code": 0,
+      "stdout": "{\"requested\": {\"source\": \"routing v1\", \"percent\": {\"claude\": 30, \"cursor\": 40, \"gemini\": 30}}, \"policy\": \"qa.runners order\", \"policy_error\": null, \"policy_findings\": [], \"blocking\": \"report\", \"note\": \"The saved QA shares do not select the cloud QA runner.\", \"runners\": [{\"harness\": \"claude\", \"runner\": \"claude-cloud\", \"position\": 1, \"eligibility\": \"primary\", \"model\": \"unknown\"}, {\"harness\": \"cursor\", \"runner\": \"cursor-cloud\", \"position\": 2, \"eligibility\": \"shootout\", \"model\": \"unknown\"}, {\"harness\": \"codex\", \"runner\": null, \"position\": null, \"eligibility\": \"unsupported\", \"model\": \"unknown\"}, {\"harness\": \"gemini\", \"runner\": null, \"position\": null, \"eligibility\": \"unsupported\", \"model\": \"unknown\"}], \"tickets\": [{\"prediction\": {\"primary\": \"claude-cloud\", \"fallbacks\": []}, \"recorded\": \"unreadable\"}]}\n"
+    }
+  }
+}
