@@ -1,7 +1,3 @@
-"""Enroll the first twenty eligible parents from a sealed, redacted intake register.
-
-Enrollment reads intake facts only, so no outcome can change which parents are in the cohort.
-"""
 from __future__ import annotations
 
 import hashlib
