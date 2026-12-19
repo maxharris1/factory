@@ -23,6 +23,7 @@ from lib.device_pool import (
     free_slots,
     harness_placeable,
     memory_holds,
+    offered,
     orphan_slot,
     placement_blocked,
     placement_blocks,
@@ -220,17 +221,41 @@ class _Placeability:
         except Exception:
             return "unknown"
 
+    def basis(self, harness: str) -> str:
+        """Whether these loads held a fresh headroom number for the accounts
+        placement would offer harness: "fresh-headroom" for all, "mixed" for
+        some, "no-fresh-reading" for none, else "unknown"."""
+        if self.placement is None or self.loads is None:
+            return "unknown"
+        try:
+            accounts = offered(self.placement, harness, self.used, self.blocked, self.loads)
+        except Exception:
+            return "unknown"
+        if not accounts:
+            return "unknown"
+        read = accounts.keys() & self.loads.read
+        if len(read) == len(accounts):
+            return "fresh-headroom"
+        return "mixed" if read else "no-fresh-reading"
+
 
 def _queue_decision_detail(
-    branch: str, recipient: str, source: str, skipped: Mapping[str, str], placeable: _Placeability
+    branch: str,
+    recipient: str,
+    source: str,
+    skipped: Mapping[str, str],
+    placeable: _Placeability,
+    basis: str | None = None,
 ) -> str:
-    """`<branch> source=<cat> <harness>=<cat> ...`, alternatives in pool order;
-    only known harness names, never ids or provider text."""
+    """`<branch> source=<cat> <harness>=<cat> ...[ basis=<basis>]`, alternatives
+    in pool order; only known harness names, never ids, numbers or provider text."""
     parts = [branch, f"source={source}"]
     for harness, reason in skipped.items():
         if harness != recipient and harness in KNOWN_HARNESSES:
             category = placeable.category(harness) if reason == "placement" else reason
             parts.append(f"{harness}={category}")
+    if basis is not None:
+        parts.append(f"basis={basis}")
     return " ".join(parts)
 
 
@@ -828,7 +853,7 @@ class JobsMixin:
             builder, reviewer, picks = routing
             skipped: dict[str, str] = {}
 
-            def decision(branch: str) -> str | None:
+            def decision(branch: str, basis: str | None = None) -> str | None:
                 return self._record_queue_decision(
                     connection, locked, now, branch, lambda: _queue_decision_detail(
                         branch,
@@ -836,6 +861,7 @@ class JobsMixin:
                         "routing-exclusion" if disabled else placeable.category(request.recipient),
                         skipped,
                         placeable,
+                        basis,
                     ),
                     self._eligible_source_at(locked),
                 )
@@ -859,7 +885,8 @@ class JobsMixin:
                 central=central,
                 skipped=skipped,
             )
-            if candidate is None and disabled:
+            forced = candidate is None and disabled
+            if forced:
                 # Never leave a queued job on a harness explicitly turned off in
                 # live routing settings: move it to an enabled cross-family
                 # candidate even if that candidate is currently busy/waiting.
@@ -904,7 +931,7 @@ class JobsMixin:
                 ),
             )
             reason = "rerouted-disabled-harness" if disabled else "rerouted-exhausted-harness"
-            recorded = decision("reroute")
+            recorded = decision("reroute", "unknown" if forced else placeable.basis(candidate.harness))
             self.queue.cancel(locked.id, reason, connection=connection)
             successor = self.queue.enqueue_in_transaction(
                 connection, replacement, dedupe_key=dedupe_key

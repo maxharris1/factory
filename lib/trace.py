@@ -31,6 +31,10 @@ _CATEGORY = (
 _HARNESS = f"(?:{'|'.join(KNOWN_HARNESSES)})"
 _ELIGIBLE = "eligible source=available"
 _WAIT = re.compile(rf"wait source={_CATEGORY}(?: {_HARNESS}={_CATEGORY})*")
+_REROUTE = re.compile(
+    rf"reroute source={_CATEGORY}(?: {_HARNESS}={_CATEGORY})*"
+    r" basis=(?P<basis>fresh-headroom|mixed|no-fresh-reading|unknown)"
+)
 _MOVE = re.compile(
     rf"retargeted queued (?:plan|build|fix|update-from-main|review)"
     rf" from (?P<moved_from>{_HARNESS}) to (?P<moved_to>{_HARNESS})"
@@ -59,7 +63,10 @@ class QueueWait:
     when the recorded detail is outside the dispatcher's wait grammar.
     source_check is "eligible-observed" when the dispatcher found the source
     placeable at eligible_at before a later decision, else "none-observed".
-    It never implies a pickup, an idle worker or a skipped poll."""
+    It never implies a pickup, an idle worker or a skipped poll.
+    reroute_basis is the quota basis the dispatcher recorded when it chose a
+    failover successor in the chain, "unknown" for a failover with none
+    recorded, and None when nothing in the chain failed over."""
 
     origin_row: int | None
     enqueued_at: float | None
@@ -70,6 +77,7 @@ class QueueWait:
     last_wait: str | None
     source_check: str
     eligible_at: float | None
+    reroute_basis: str | None
     disposition: str
     successor_row: int | None
     picked_up_at: float | None
@@ -227,6 +235,7 @@ def _queue_waits(
     waited: dict[str, list[tuple[float, str]]] = {}
     eligible: dict[str, list[tuple[float, str]]] = {}
     rerouted: set[str] = set()
+    bases: dict[str, str] = {}
     moved: dict[str, list[Move]] = {}
     released: dict[str, list[float]] = {}
     for job_id, event, detail, at in events:
@@ -238,6 +247,9 @@ def _queue_waits(
             eligible.setdefault(job_id, []).append(
                 (at, "eligible-observed" if detail == _ELIGIBLE else "unknown")
             )
+        elif event == "queue-decision" and detail.startswith("reroute "):
+            reroute = _REROUTE.fullmatch(detail)
+            bases[job_id] = "unknown" if reroute is None else reroute["basis"]
         elif event == "cancelled" and detail.startswith("rerouted-"):
             rerouted.add(job_id)
         elif event == "rerouted":
@@ -262,6 +274,7 @@ def _queue_waits(
         enqueued = None if origin is None else by_id[origin]["created_at"]
         seen = sorted(wait for member in chain for wait in waited.get(member, ()))
         checks = sorted(check for member in chain for check in eligible.get(member, ()))
+        failed_over = [member for member in chain if member in rerouted or member in bases]
         picked = placed.get(job["id"])
         requeued_first = picked is not None and any(
             at <= picked for member in chain for at in released.get(member, ())
@@ -276,6 +289,7 @@ def _queue_waits(
             last_wait=seen[-1][1] if seen else None,
             source_check=checks[-1][1] if checks else "none-observed",
             eligible_at=checks[-1][0] if checks else None,
+            reroute_basis=bases.get(failed_over[0], "unknown") if failed_over else None,
             disposition="rerouted" if job["id"] in rerouted else job["state"],
             successor_row=row_of.get(successor.get(job["id"])),
             picked_up_at=picked,
