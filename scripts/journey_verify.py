@@ -1,8 +1,17 @@
+import argparse
 import hashlib
 import json
+import re
+import sys
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Literal
+from pathlib import Path
+from typing import Literal, TypeVar
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from lib import intent_snapshot, journey_case, journey_challenge
 from lib.eval_parent_cohort import UNIT_ID
@@ -15,6 +24,12 @@ from lib.qa_charter import Budget, Intent
 from lib.qa_exploration import HANDOVER_MARGIN_MINUTES
 from scripts import parent_verification_report as report
 from scripts.parent_verification_report import Refused
+
+PROTOCOL_VERSION = "journey-verify/1"
+EntryStatus = Literal["eligible", "held", "duplicate"]
+HoldReason = Literal["pending-implementation", "no-scenarios", "duplicate-event"]
+T = TypeVar("T")
+_RAW_HEX = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
@@ -311,3 +326,180 @@ def load_batch(
     exported_at = source["exported_at"]
     batch = Batch(expected, repo, source["source_kind"], exported_at, batch_digest, exported_at, 0, projects, candidates)
     return apply_batch_as_of(batch, exported_at if as_of is None else as_of)
+
+
+@dataclass(frozen=True)
+class Entry:
+    candidate: Candidate
+    status: EntryStatus
+    reason: HoldReason | None
+    required_qa: str
+    protocol: str | None = None
+    event_id: str | None = None
+
+
+@dataclass(frozen=True)
+class Selection:
+    batch: Batch
+    protocol_version: str
+    entries: tuple[Entry, ...]
+    counts: dict[str, int]
+
+    @property
+    def reconciled(self) -> bool:
+        return (
+            self.counts["eligible"] + self.counts["held"] + self.counts["duplicate"]
+            == self.counts["total"]
+            == len(self.entries)
+        )
+
+
+def _group_hex(digest: str) -> str:
+    if not isinstance(digest, str) or not _RAW_HEX.fullmatch(digest):
+        raise Refused("invalid-batch")
+    return bytes.fromhex(digest).hex(":", 8 if len(digest) == 64 else 4)
+
+
+def _plan_digest(plan: journey_challenge.Plan) -> str:
+    return json.loads(journey_challenge.serialize(plan))["digest"]
+
+
+def event_id(
+    project: str, parent: str, intent_revision: str, journey: str, head: str, protocol: str
+) -> str:
+    payload = json.dumps(
+        [project, parent, intent_revision, journey, head, protocol],
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(payload.encode()).digest().hex(":", 8)
+
+
+def select(batch: Batch, *, protocol_version: str = PROTOCOL_VERSION) -> Selection:
+    if (
+        not isinstance(protocol_version, str)
+        or not protocol_version
+        or any(ch.isspace() for ch in protocol_version)
+        or report._unsafe(protocol_version)
+    ):
+        raise Refused("invalid-protocol")
+    entries: list[Entry] = []
+    seen: set[str] = set()
+    for candidate in batch.candidates:
+        if (
+            candidate.implementation not in ("approved", "integrated", "pending")
+            or type(candidate.scenarios) is not int
+            or candidate.scenarios < 0
+        ):
+            raise Refused("invalid-batch")
+        if candidate.implementation == "pending":
+            entries.append(Entry(candidate, "held", "pending-implementation", candidate.required_qa))
+            continue
+        if candidate.scenarios == 0:
+            entries.append(Entry(candidate, "held", "no-scenarios", candidate.required_qa))
+            continue
+        if (
+            candidate.base is None
+            or candidate.head is None
+            or candidate.base == candidate.head
+            or len(candidate.base) != 40
+            or len(candidate.head) != 40
+            or not isinstance(candidate.challenge, journey_challenge.Plan)
+        ):
+            raise Refused("invalid-batch")
+        _group_hex(candidate.base)
+        _group_hex(candidate.head)
+        protocol = f"{protocol_version}:{_group_hex(_plan_digest(candidate.challenge))}"
+        eid = event_id(
+            candidate.project,
+            candidate.parent,
+            candidate.intent_revision,
+            candidate.journey,
+            candidate.head,
+            protocol,
+        )
+        if eid in seen:
+            entries.append(Entry(candidate, "duplicate", "duplicate-event", candidate.required_qa, protocol, eid))
+        else:
+            seen.add(eid)
+            entries.append(Entry(candidate, "eligible", None, candidate.required_qa, protocol, eid))
+    counts = {"total": len(entries), "eligible": 0, "held": 0, "duplicate": 0}
+    for entry in entries:
+        counts[entry.status] += 1
+    return Selection(batch, protocol_version, tuple(entries), counts)
+
+
+def dispatch_eligible(selection: Selection, runner: Callable[[Entry], T]) -> tuple[tuple[Entry, T | None], ...]:
+    return tuple(
+        (entry, runner(entry) if entry.status == "eligible" else None)
+        for entry in selection.entries
+    )
+
+
+def selection_to_record(selection: Selection) -> dict:
+    batch = selection.batch
+    return {
+        "provenance": {
+            "source_kind": batch.source_kind,
+            "project_id": batch.project,
+            "repo": batch.repo,
+            "exported_at": batch.exported_at,
+            "as_of": batch.as_of,
+            "as_of_excluded": batch.as_of_excluded,
+            "input_digest": batch.input_digest,
+            "mode": "offline-read-only",
+            "protocol_version": selection.protocol_version,
+        },
+        "counts": dict(selection.counts),
+        "entries": [
+            {
+                "project": entry.candidate.project,
+                "repo": entry.candidate.repo,
+                "parent": entry.candidate.parent,
+                "journey": entry.candidate.journey,
+                "intent_revision": entry.candidate.intent_revision,
+                "implementation": entry.candidate.implementation,
+                "scenarios": entry.candidate.scenarios,
+                "required_qa": entry.required_qa,
+                "status": entry.status,
+                "reason": entry.reason,
+                "base": _group_hex(entry.candidate.base) if entry.candidate.base is not None else None,
+                "head": _group_hex(entry.candidate.head) if entry.candidate.head is not None else None,
+                "merged_at": entry.candidate.merged_at,
+                "protocol": entry.protocol,
+                "event_id": entry.event_id,
+            }
+            for entry in selection.entries
+        ],
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Offline independent journey verification batch CLI.")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    select_parser = subparsers.add_parser(
+        "select", help="Select eligible journey verification checks from a frozen batch."
+    )
+    select_parser.add_argument("--batch", type=Path, required=True, help="frozen v1 journey batch JSON")
+    select_parser.add_argument("--project", help="expected project ID")
+    select_parser.add_argument("--as-of", help="inclusive UTC cutoff (defaults to exported_at)")
+    select_parser.add_argument("--digest", help="expected colon-grouped input digest")
+    args = parser.parse_args(argv)
+    try:
+        try:
+            text = args.batch.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            raise Refused("unreadable") from None
+        batch = load_batch(text, project=args.project, as_of=args.as_of, digest=args.digest)
+        selection = select(batch)
+        out = json.dumps(selection_to_record(selection), sort_keys=True, indent=2, allow_nan=False)
+        report.check_output(out)
+    except Refused as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    print(out)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
