@@ -1,0 +1,422 @@
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+import json
+import math
+import os
+from pathlib import Path
+import re
+import selectors
+import signal
+import subprocess
+import time
+from types import MappingProxyType
+from typing import Literal
+
+from lib.qa_runners import AgentStatus
+
+RunState = Literal["active", "ended", "unknown", "conflicting"]
+_StatusClass = Literal["active", "ended", "unrecognized"]
+
+CLI_COMMANDS: Mapping[str, tuple[str, ...]] = MappingProxyType({"get": ("cloud", "get"), "list": ("cloud", "list")})
+CLI_FORMAT_ARGS: tuple[str, ...] = ("--format", "json")
+CLI_CURSOR_FLAG: str = "--cursor"
+SCHEMA_RUN_ID_KEY: str = "id"
+SCHEMA_ACCOUNT_KEY: str = "account"
+SCHEMA_STATUS_KEY: str = "status"
+SCHEMA_LIST_RUNS_KEY: str = "runs"
+SCHEMA_LIST_NEXT_CURSOR_KEY: str = "next_cursor"
+ACTIVE_STATUSES: frozenset[str] = frozenset({"queued", "running", "active"})
+ENDED_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled", "stopped"})
+
+_CLI_ENV_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "HOME", "HTTP_PROXY", "HTTPS_PROXY", "LANG", "LOGNAME", "NODE_EXTRA_CA_CERTS",
+        "NO_PROXY", "PATH", "REQUESTS_CA_BUNDLE", "SHELL", "SSL_CERT_DIR", "SSL_CERT_FILE",
+        "TERM", "TMPDIR", "TZ", "USER", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
+        "http_proxy", "https_proxy", "no_proxy",
+    }
+)
+_FORBIDDEN_ENV_NAMES: frozenset[str] = frozenset(
+    {
+        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+        "CURSOR_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+        "GROK_API_KEY", "OPENAI_API_KEY", "XAI_API_KEY",
+    }
+)
+_FORBIDDEN_ENV_PATTERN = re.compile(r"(?:API_?KEY|TOKEN|SECRET)", re.IGNORECASE)
+_AUTH_ERROR_PATTERN = re.compile(
+    r"\b(?:unauthori[sz]ed|unauthenticated|authentication\s+failed|auth(?:entication)?\s+error|"
+    r"not\s+logged\s+in|not\s+signed\s+in|not\s+authenticated|login\s+required|sign\s+in\s+required|"
+    r"invalid\s+(?:token|credentials?|session|api[_ -]?key)|expired\s+(?:token|session|credentials?)|"
+    r"token\s+expired|session\s+expired|forbidden)\b|(?:^|\b)(?:http|status|error:?)\s*40[13]\b",
+    re.IGNORECASE,
+)
+
+
+def _is_forbidden_env_name(name: str) -> bool:
+    return name in _FORBIDDEN_ENV_NAMES or bool(_FORBIDDEN_ENV_PATTERN.search(name))
+
+
+def _require_nonempty_token(value: str, field_name: str, *, allow_leading_dash: bool = True) -> None:
+    if not isinstance(value, str) or not value.strip() or any(ch in value for ch in ("\x00", "\n", "\r")):
+        raise ValueError(f"{field_name} must be a non-empty single-line string")
+    if not allow_leading_dash and value.startswith("-"):
+        raise ValueError(f"{field_name} must not start with '-'")
+
+
+def _require_positive_int(value: int, field_name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{field_name} must be a positive integer")
+
+
+@dataclass(frozen=True)
+class BoundRun:
+    agent_id: str
+    run_id: str
+    account: str
+
+    def __post_init__(self) -> None:
+        _require_nonempty_token(self.agent_id, "agent_id")
+        _require_nonempty_token(self.run_id, "run_id", allow_leading_dash=False)
+        _require_nonempty_token(self.account, "account")
+
+
+@dataclass(frozen=True)
+class RunObservation:
+    state: RunState
+    reason: str
+    account: str
+    run_id: str
+    remote_status: str
+
+
+@dataclass(frozen=True)
+class GrokCliLifecycleConfig:
+    cli_binary: str
+    home: Path
+    timeout_seconds: float = 20.0
+    max_output_bytes: int = 65536
+    max_list_pages: int = 5
+    max_list_items: int = 200
+    extra_env: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _require_nonempty_token(self.cli_binary, "cli_binary")
+        if not isinstance(self.home, Path):
+            object.__setattr__(self, "home", Path(self.home))
+        if (
+            isinstance(self.timeout_seconds, bool)
+            or not isinstance(self.timeout_seconds, (int, float))
+            or not math.isfinite(self.timeout_seconds)
+            or self.timeout_seconds <= 0
+        ):
+            raise ValueError("timeout_seconds must be a positive finite number")
+        _require_positive_int(self.max_output_bytes, "max_output_bytes")
+        _require_positive_int(self.max_list_pages, "max_list_pages")
+        _require_positive_int(self.max_list_items, "max_list_items")
+
+        frozen_extra: dict[str, str] = {}
+        for name, value in self.extra_env.items():
+            if not isinstance(name, str) or not name or "=" in name or "\x00" in name:
+                raise ValueError("extra_env keys must be valid environment variable names")
+            if not isinstance(value, str) or "\x00" in value:
+                raise ValueError("extra_env values must be strings without NUL bytes")
+            if _is_forbidden_env_name(name):
+                raise ValueError(f"forbidden environment override: {name}")
+            frozen_extra[name] = value
+        object.__setattr__(self, "extra_env", MappingProxyType(frozen_extra))
+
+
+@dataclass(frozen=True)
+class _CliResult:
+    ok: bool
+    stdout: str = ""
+    error_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class _RunRecord:
+    run_id: str
+    account: str
+    status: str
+    status_class: _StatusClass
+
+
+@dataclass(frozen=True)
+class _GetEvidence:
+    record: _RunRecord | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class _ListEvidence:
+    matches: tuple[_RunRecord, ...] = ()
+    truncated: bool = False
+    error: str | None = None
+
+
+def build_child_env(config: GrokCliLifecycleConfig, environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    source = os.environ if environ is None else environ
+    env = {
+        name: value
+        for name, value in source.items()
+        if (name in _CLI_ENV_ALLOWLIST or name.startswith("LC_")) and not _is_forbidden_env_name(name)
+    }
+    env.update(config.extra_env)
+    env["HOME"] = str(config.home)
+    return env
+
+
+def _terminate_process(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _run_cli(config: GrokCliLifecycleConfig, args: Sequence[str]) -> _CliResult:
+    try:
+        proc = subprocess.Popen(
+            [config.cli_binary, *args],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=build_child_env(config),
+            close_fds=True,
+            start_new_session=True,
+        )
+    except OSError:
+        return _CliResult(ok=False, error_reason="cli-failed")
+
+    assert proc.stdout is not None and proc.stderr is not None
+    stdout_buf, stderr_buf = bytearray(), bytearray()
+    cap = config.max_output_bytes
+    deadline = time.monotonic() + config.timeout_seconds
+    oversize = timed_out = False
+
+    selector = selectors.DefaultSelector()
+    try:
+        selector.register(proc.stdout, selectors.EVENT_READ, data=stdout_buf)
+        selector.register(proc.stderr, selectors.EVENT_READ, data=stderr_buf)
+
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            events = selector.select(timeout=remaining)
+            if not events:
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                continue
+            for key, _mask in events:
+                buf: bytearray = key.data
+                read_limit = min(8192, cap + 1 - (len(stdout_buf) + len(stderr_buf)))
+                try:
+                    chunk = os.read(key.fd, max(1, read_limit))
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                buf.extend(chunk)
+                if len(stdout_buf) + len(stderr_buf) > cap:
+                    oversize = True
+                    break
+            if oversize:
+                break
+
+        if timed_out or oversize:
+            _terminate_process(proc)
+        else:
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate_process(proc)
+    finally:
+        if proc.poll() is None:
+            _terminate_process(proc)
+        selector.close()
+        proc.stdout.close()
+        proc.stderr.close()
+
+    if timed_out:
+        return _CliResult(ok=False, error_reason="timeout")
+    if oversize:
+        return _CliResult(ok=False, error_reason="oversize")
+    if proc.returncode != 0:
+        stderr_text = stderr_buf.decode("utf-8", errors="replace")
+        reason = "auth-failed" if _AUTH_ERROR_PATTERN.search(stderr_text) else "cli-failed"
+        return _CliResult(ok=False, error_reason=reason)
+    try:
+        return _CliResult(ok=True, stdout=stdout_buf.decode("utf-8"))
+    except UnicodeDecodeError:
+        return _CliResult(ok=False, error_reason="malformed")
+
+
+def _parse_run_record(raw: object) -> _RunRecord | None:
+    if not isinstance(raw, dict):
+        return None
+    run_id, account, status = raw.get(SCHEMA_RUN_ID_KEY), raw.get(SCHEMA_ACCOUNT_KEY), raw.get(SCHEMA_STATUS_KEY)
+    if not (isinstance(run_id, str) and isinstance(account, str) and isinstance(status, str)):
+        return None
+    if not run_id.strip() or not account.strip():
+        return None
+    status_class: _StatusClass = (
+        "active" if status in ACTIVE_STATUSES else "ended" if status in ENDED_STATUSES else "unrecognized"
+    )
+    return _RunRecord(run_id=run_id, account=account, status=status, status_class=status_class)
+
+
+def _parse_get(result: _CliResult, expected_run_id: str) -> _GetEvidence:
+    if not result.ok:
+        return _GetEvidence(error=result.error_reason or "cli-failed")
+    if not result.stdout.strip():
+        return _GetEvidence(error="no-remote-evidence")
+    try:
+        payload = json.loads(result.stdout)
+    except ValueError:
+        return _GetEvidence(error="malformed")
+    record = _parse_run_record(payload)
+    if record is None or record.run_id != expected_run_id:
+        return _GetEvidence(error="malformed")
+    return _GetEvidence(record=record)
+
+
+def _observe_list(config: GrokCliLifecycleConfig, expected_run_id: str) -> _ListEvidence:
+    matches: list[_RunRecord] = []
+    cursor: str | None = None
+    pages_read = total_items = 0
+
+    while True:
+        args: list[str] = [*CLI_COMMANDS["list"], *CLI_FORMAT_ARGS]
+        if cursor is not None:
+            args.extend((CLI_CURSOR_FLAG, cursor))
+        result = _run_cli(config, args)
+        pages_read += 1
+
+        if not result.ok:
+            return _ListEvidence(matches=tuple(matches), error=result.error_reason or "cli-failed")
+        if not result.stdout.strip():
+            return _ListEvidence(matches=tuple(matches), error="no-remote-evidence")
+        try:
+            payload = json.loads(result.stdout)
+        except ValueError:
+            return _ListEvidence(matches=tuple(matches), error="malformed")
+
+        if (
+            not isinstance(payload, dict)
+            or SCHEMA_LIST_RUNS_KEY not in payload
+            or SCHEMA_LIST_NEXT_CURSOR_KEY not in payload
+        ):
+            return _ListEvidence(matches=tuple(matches), error="malformed")
+
+        runs, next_cursor = payload[SCHEMA_LIST_RUNS_KEY], payload[SCHEMA_LIST_NEXT_CURSOR_KEY]
+        if not isinstance(runs, list):
+            return _ListEvidence(matches=tuple(matches), error="malformed")
+        if next_cursor is not None and (
+            not isinstance(next_cursor, str)
+            or not next_cursor.strip()
+            or next_cursor.startswith("-")
+            or any(ch in next_cursor for ch in ("\x00", "\n", "\r"))
+        ):
+            return _ListEvidence(matches=tuple(matches), error="malformed")
+
+        for item in runs:
+            total_items += 1
+            if total_items > config.max_list_items:
+                return _ListEvidence(matches=tuple(matches), truncated=True)
+            record = _parse_run_record(item)
+            if record is None:
+                return _ListEvidence(matches=tuple(matches), error="malformed")
+            if record.run_id == expected_run_id:
+                matches.append(record)
+
+        if next_cursor is None:
+            return _ListEvidence(matches=tuple(matches))
+        if pages_read >= config.max_list_pages:
+            return _ListEvidence(matches=tuple(matches), truncated=True)
+        cursor = next_cursor
+
+
+def _classify_observation(bound: BoundRun, get_ev: _GetEvidence, list_ev: _ListEvidence) -> RunObservation:
+    def obs(state: RunState, reason: str, remote_status: str = "unknown") -> RunObservation:
+        return RunObservation(state, reason, bound.account, bound.run_id, remote_status)
+
+    get_rec = get_ev.record
+    if get_rec is not None and get_rec.account != bound.account:
+        return obs("conflicting", "account-mismatch")
+    if any(match.account != bound.account for match in list_ev.matches):
+        return obs("conflicting", "account-mismatch")
+    if len(list_ev.matches) > 1:
+        return obs("conflicting", "duplicate-attempts")
+
+    list_rec = list_ev.matches[0] if list_ev.matches else None
+    if (
+        get_rec is not None
+        and list_rec is not None
+        and {get_rec.status_class, list_rec.status_class} == {"active", "ended"}
+    ):
+        return obs("conflicting", "get-list-disagree")
+
+    if (
+        get_rec is not None
+        and get_rec.status_class == "ended"
+        and list_ev.error is None
+        and not list_ev.truncated
+        and list_rec is not None
+        and list_rec.status_class == "ended"
+    ):
+        return obs("ended", "matched", get_rec.status)
+
+    if get_rec is not None and get_rec.status_class == "active":
+        return obs("active", "matched", get_rec.status)
+    if list_rec is not None and list_rec.status_class == "active":
+        return obs("active", "matched", list_rec.status)
+
+    errors = {err for err in (get_ev.error, list_ev.error) if err is not None}
+    for code in ("auth-failed", "timeout", "oversize", "malformed"):
+        if code in errors:
+            return obs("unknown", code)
+    if (get_rec is not None and get_rec.status_class == "unrecognized") or (
+        list_rec is not None and list_rec.status_class == "unrecognized"
+    ):
+        return obs("unknown", "unrecognized-status")
+    if list_ev.truncated:
+        return obs("unknown", "list-truncated")
+    for code in ("no-remote-evidence", "cli-failed"):
+        if code in errors:
+            return obs("unknown", code)
+    return obs("unknown", "not-listed")
+
+
+class GrokCliLifecycle:
+    def __init__(self, config: GrokCliLifecycleConfig) -> None:
+        self._config = config
+        self._bindings: dict[str, BoundRun] = {}
+
+    def register_run(self, bound: BoundRun) -> None:
+        self._bindings[bound.agent_id] = bound
+
+    def observe_run(self, agent_id: str) -> RunObservation:
+        bound = self._bindings.get(agent_id)
+        if bound is None:
+            return RunObservation("unknown", "unbound-run", "", "", "unknown")
+        get_result = _run_cli(self._config, (*CLI_COMMANDS["get"], bound.run_id, *CLI_FORMAT_ARGS))
+        get_ev = _parse_get(get_result, bound.run_id)
+        list_ev = _observe_list(self._config, bound.run_id)
+        return _classify_observation(bound, get_ev, list_ev)
+
+    def status(self, agent_id: str) -> AgentStatus:
+        return "ended" if self.observe_run(agent_id).state == "ended" else "running"
