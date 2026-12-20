@@ -36,6 +36,7 @@ from scripts.journey_verify import (
     apply_batch_as_of,
     dispatch_eligible,
     event_id,
+    execute_entry,
     load_batch,
     load_ledger,
     main,
@@ -60,9 +61,9 @@ def _make_intent(parent="7001", decisions=()):
     return intent_snapshot.freeze(evidence, exclusions=("Payment",), decisions=decisions, authorities={"owner"})
 
 
-def _make_case(intent, subject=SUBJECT, project="shop", effect="sees its details"):
+def _make_case(intent, subject=SUBJECT, project="shop", effect="sees its details", dependencies=()):
     journey = journey_case.Journey(
-        intent.requirements[0].id, "a shopper", "opens the cart", "selects an item", effect
+        intent.requirements[0].id, "a shopper", "opens the cart", "selects an item", effect, dependencies
     )
     return journey_case.freeze_case([journey_case.Node(project, intent)], journey, subject, PROJECTS)
 
@@ -424,13 +425,17 @@ def test_load_batch_verifies_even_held_records(implementation):
         load_batch(json.dumps(_batch(_candidate(implementation=implementation, challenge=challenge))))
 
 
-def test_load_batch_runs_offline(monkeypatch):
+@pytest.fixture
+def offline(monkeypatch):
     def blocked(*args, **kwargs):
         pytest.fail("unexpected network or database access")
 
     monkeypatch.delenv("ORCH_DB", raising=False)
     monkeypatch.setattr(socket, "socket", blocked)
     monkeypatch.setattr(sqlite3, "connect", blocked)
+
+
+def test_load_batch_runs_offline(offline):
     raw = _batch(_candidate())
     raw["provenance"]["source_kind"] = "redacted-tracker-export"
     batch = load_batch(json.dumps(raw))
@@ -445,13 +450,14 @@ def _verified_candidate(
     repo="ACME/shop",
     subject=SUBJECT,
     exclusions=("Payment",),
+    dependencies=(),
     write=False,
     **changes,
 ):
     criteria = (Criterion("ac-1", OUTCOME), Criterion("ac-2", "A receipt is stored."))
     evidence = CriteriaEvidence(parent, None, "issue", None, "", criteria, None, ("ac-1",))
     intent = intent_snapshot.freeze(evidence, exclusions=exclusions, decisions=(), authorities={"owner"})
-    case = _make_case(intent, subject=subject, project=project)
+    case = _make_case(intent, subject=subject, project=project, dependencies=dependencies)
     challenge = _make_challenge(write=write)
     return {
         "parent": intent.issue_key, "journey": journey, "project": project, "repo": repo,
@@ -467,14 +473,7 @@ def _held_candidate(**changes):
     return {k: v for k, v in _candidate().items() if k not in drop} | changes
 
 
-def test_frozen_batch_selects_eligible_and_preserves_held_work(tmp_path, monkeypatch, capsys):
-    def blocked(*args, **kwargs):
-        pytest.fail("unexpected network or database access")
-
-    monkeypatch.delenv("ORCH_DB", raising=False)
-    monkeypatch.setattr(socket, "socket", blocked)
-    monkeypatch.setattr(sqlite3, "connect", blocked)
-
+def test_frozen_batch_selects_eligible_and_preserves_held_work(tmp_path, offline, capsys):
     raw = _batch(
         _verified_candidate(journey="cart.1", implementation="approved", required_qa="never-ran"),
         _verified_candidate(
@@ -1332,6 +1331,21 @@ def test_map_run_result_covers_every_verdict(name, run_result, expected):
         EntryOutcome(verdict="x", completed=True, complete=True, rehearsal=False)
 
 
+def _finished_outcome(eid, outcome):
+    return _ledger_finished(
+        eid,
+        completed=outcome.completed,
+        complete=outcome.complete,
+        verdict=outcome.verdict,
+        scope=outcome.scope,
+        rehearsal=outcome.rehearsal,
+        attribution=outcome.attribution,
+        unavailable=list(outcome.unavailable),
+        incomplete_reasons=list(outcome.incomplete_reasons),
+        artifacts_verified=outcome.artifacts_verified,
+    )
+
+
 def test_map_run_result_rejects_failed_write_with_unproven_retry_and_keeps_clean_write_supported(tmp_path):
     intent = _make_intent()
     case = _make_case(intent)
@@ -1423,22 +1437,172 @@ def test_map_run_result_rejects_failed_write_with_unproven_retry_and_keeps_clean
     eid_good = ":".join(["b" * 16] * 4)
     for eid, outcome in ((eid_bad, bad_outcome), (eid_good, good_outcome)):
         append_ledger(ledger, _ledger_started(eid, 1))
-        append_ledger(
-            ledger,
-            _ledger_finished(
-                eid,
-                1,
-                completed=outcome.completed,
-                complete=outcome.complete,
-                verdict=outcome.verdict,
-                attribution=outcome.attribution,
-                unavailable=list(outcome.unavailable),
-                incomplete_reasons=list(outcome.incomplete_reasons),
-                artifacts_verified=outcome.artifacts_verified,
-            ),
-        )
+        append_ledger(ledger, _finished_outcome(eid, outcome))
     state = load_ledger(ledger, project="shop")
     assert eid_bad not in state.completed
     assert state.incomplete_attempts[eid_bad] == (1,)
     assert eid_good in state.completed and state.completed[eid_good]["verdict"] == "supported"
     assert eid_good not in state.incomplete_attempts
+
+
+class _RunClock:
+    def __init__(self, start=0.0):
+        self.seconds = start
+
+    def __call__(self):
+        return self.seconds
+
+    def advance(self, seconds):
+        self.seconds += seconds
+
+
+class _RunSession:
+    def __init__(self, adapter, target):
+        self.adapter = adapter
+        self.target = target
+
+    def reset(self):
+        pass
+
+    def read_state(self):
+        return {}
+
+    def perform(self, step):
+        self.adapter.calls.append((self.target, step))
+        if self.adapter.perform is not None:
+            return self.adapter.perform(self.target, step)
+        return journey_run.Effect("read", f"ok:{step}", artifact=b"proof")
+
+    def release(self):
+        pass
+
+
+class _RunAdapter(_FakeAdapter):
+    def __init__(self, name="primary", *, perform=None, on_open=None, **options):
+        super().__init__(name, **options)
+        self.perform = perform
+        self.on_open = on_open
+        self.opens = []
+        self.calls = []
+
+    def open(self, target, fixtures, brief):
+        self.opens.append((target, fixtures, brief))
+        if self.on_open is not None:
+            self.on_open(target)
+        return _RunSession(self, target)
+
+
+def _registered(adapter, permitted=frozenset({"local"})):
+    catalog = AdapterCatalog.from_adapters([RegisteredAdapter("shop", adapter, permitted)])
+    return resolve_adapter("shop", {"shop": adapter.name}, catalog)
+
+
+def _eligible_entry(**changes):
+    batch = load_batch(json.dumps(_batch(_verified_candidate(**changes))))
+    (entry,) = select(batch).entries
+    assert entry.status == "eligible"
+    return entry
+
+
+def test_execute_entry_maps_supported_contradicted_and_inconclusive(tmp_path, offline):
+    entry = _eligible_entry(dependencies=("local",), required_qa="never-ran")
+    plan = entry.candidate.challenge
+    store = FileStore(tmp_path / "out" / "artifacts")
+    clock = _RunClock()
+
+    def run(adapter):
+        outcome = execute_entry(entry, _registered(adapter), store, projects=PROJECTS, clock=clock)
+        assert outcome.scope == "control" and outcome.rehearsal is True
+        assert not outcome.completed or outcome.complete
+        return outcome
+
+    adapter = _RunAdapter("shop-local")
+    supported = run(adapter)
+    assert supported.verdict == "supported" and supported.completed
+    target, fixtures, brief = adapter.opens[0]
+    assert target.revision == SUBJECT.head
+    assert fixtures == plan.challenge.fixtures
+    assert brief.environment == journey_case.Environment(permitted=("local",), fixtures=("network-fault",))
+    assert brief.case_ref == entry.candidate.case.case_id
+    assert brief.task.outcome == OUTCOME
+    keys = [path.relative_to(store.root).as_posix() for path in (store.root / "journey-run").iterdir()]
+    assert len(keys) == supported.artifacts_verified == len(adapter.calls) > 0
+    assert all(store.fetch(key) == b"proof" for key in keys)
+
+    ledger = tmp_path / "out" / "ledger.jsonl"
+    append_ledger(ledger, _ledger_started(entry.event_id, protocol=entry.protocol))
+    append_ledger(ledger, _finished_outcome(entry.event_id, supported))
+    assert load_ledger(ledger, project="shop").completed[entry.event_id]["verdict"] == "supported"
+
+    def fail_head(target, step):
+        return journey_run.Effect("read", step, artifact=b"proof", failed=target.revision == SUBJECT.head)
+
+    adapter = _RunAdapter(perform=fail_head)
+    contradicted = run(adapter)
+    assert contradicted.verdict == "contradicted" and contradicted.completed
+    assert contradicted.attribution == "introduced"
+    assert any(target.revision == SUBJECT.base for target, _, _ in adapter.opens)
+
+    missing = run(_RunAdapter(perform=lambda target, step: journey_run.Effect("read", step)))
+    assert missing.verdict == "inconclusive" and not missing.completed
+    assert missing.complete and missing.incomplete_reasons and missing.artifacts_verified == 0
+
+    def overrun(target, step):
+        clock.advance(plan.challenge.minutes * 60 + 1)
+        return journey_run.Effect("read", step, artifact=b"proof")
+
+    timeout = run(_RunAdapter(perform=overrun))
+    assert timeout.verdict == "inconclusive" and not timeout.complete and not timeout.completed
+    assert "timeout" in timeout.incomplete_reasons
+
+
+def test_execute_entry_keeps_unavailable_prerequisites_incomplete_and_rejections_visible(tmp_path, offline):
+    store = FileStore(tmp_path / "out" / "artifacts")
+    entry = _eligible_entry()
+
+    def check(candidate_entry, registered, verdict, unavailable=()):
+        outcome = execute_entry(candidate_entry, registered, store, projects=PROJECTS)
+        assert outcome.verdict == verdict
+        assert outcome.unavailable == unavailable
+        assert not outcome.completed and not outcome.complete and outcome.incomplete_reasons
+        assert outcome.scope == "control" and outcome.rehearsal is True
+        return outcome
+
+    unbound = check(entry, None, "unavailable(adapter)", ("adapter",))
+    assert unbound.incomplete_reasons == ("no-adapter",)
+
+    adapter = _RunAdapter()
+    registered = _registered(adapter)
+    missing = _eligible_entry(dependencies=("mail", "local", "cache"))
+    outcome = check(missing, registered, "unavailable(cache,mail)", ("cache", "mail"))
+    assert outcome.incomplete_reasons == ("missing-dependency",)
+    assert adapter.opens == []
+
+    def unavailable(target):
+        raise journey_run.Unavailable("sqlite")
+
+    offline_adapter = _RunAdapter(on_open=unavailable)
+    check(entry, _registered(offline_adapter), "unavailable(sqlite)", ("sqlite",))
+    assert offline_adapter.opens and not offline_adapter.calls
+
+    foreign = replace(entry, candidate=replace(entry.candidate, head="c" * 40))
+    for rejected, runner, reason in (
+        (entry, _RunAdapter(isolated=False), "missing-isolation"),
+        (_eligible_entry(builder=VERIFIER_ID), adapter, "same-author"),
+        (entry, _RunAdapter(effects=frozenset({"local-write"})), "unsafe-effect"),
+        (foreign, adapter, "foreign-subject"),
+    ):
+        outcome = check(rejected, _registered(runner), f"rejected({reason})")
+        assert outcome.incomplete_reasons == (reason,)
+        assert runner.opens == []
+
+    for invalid in (
+        replace(entry, status="held", reason="pending-implementation"),
+        replace(entry, status="duplicate", reason="duplicate-event"),
+        replace(entry, candidate=replace(entry.candidate, intent=None)),
+    ):
+        with pytest.raises(Refused, match="invalid-batch"):
+            execute_entry(invalid, registered, store, projects=PROJECTS)
+    with pytest.raises(Refused, match="foreign-adapter"):
+        execute_entry(entry, RegisteredAdapter("other", adapter), store, projects=PROJECTS)
+    assert adapter.opens == []
