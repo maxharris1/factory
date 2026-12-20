@@ -73,7 +73,7 @@ from lib.qa_lane_progress import Milestone, diagnose
 from lib.qa_mixed_policy import resolve_activation
 from lib.qa_runner_policy import decide_qa_runner
 from lib.qa_runners import ActivityEntry, AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
-from lib.qa_runners import claude_cloud
+from lib.qa_runners import claude_cloud, uncertain_submission
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
 from lib.qa_runners import registered
@@ -9025,6 +9025,137 @@ PRIVATE = "private acct-7002 https://provider.invalid/raw"
 
 def _ordered_lab(tmp_path: Path, **kwargs: Any) -> Lab:
     return Lab(tmp_path, lanes=1, runners=(ORDERED_PRIMARY, ORDERED_BACKUP), gate="block", **kwargs)
+
+
+def _backup_snapshot(lab: Lab, job: str) -> dict[str, object]:
+    run = lab.run
+    return {
+        "job": run.rows("SELECT state, attempt, last_activity_at, finished_at FROM jobs WHERE id = ?", job),
+        "lanes": run.rows(
+            "SELECT runner, attempt, state, reason, launch_called_at, started_at, finished_at "
+            "FROM qa_lanes WHERE job_id = ? ORDER BY lane_no", job,
+        ),
+        "runs": run.qa_runs(),
+        "gate": run.dispatcher.qa.gate(run.thread.snapshot(), "APPROVE", HEAD_A),
+        "backoff": run.rows("SELECT runner, until FROM qa_runner_backoff ORDER BY runner"),
+        "failures": run.rows(
+            "SELECT runner, failures, last_error, setup_failure, paused_until FROM qa_runner_failures ORDER BY runner"
+        ),
+    }
+
+
+def _backup_trace(tmp_path: Path, case: str, *, diagnostics: bool) -> dict[str, object]:
+    primary, backup = ORDERED_PRIMARY, ORDERED_BACKUP
+    allocation = QaAllocation(1, ((primary, 100), (backup, 0))) if case == "weighted" else None
+    lab = _ordered_lab(tmp_path, allocation=allocation)
+    run = lab.run
+    until = None
+    if case in ("ordered-paused", "weighted", "cancelled"):
+        until = _setup_streak(lab) + CIRCUIT_BACKOFF_SECONDS
+        lab.posted.clear()
+    run_id = _ready_thread(lab)
+    job = _qa_job_id(lab, run_id)
+    start = run.now[0]
+    retry = start + BACKOFF_SECONDS
+    errors = lab.fakes[primary].launch_errors
+    if case == "ambiguous":
+        errors.append(uncertain_submission(RunnerOutage(PRIVATE)))
+    elif case == "launch-failed":
+        errors.append(LaunchFailed(PRIVATE))
+    elif case != "accepted":
+        errors.extend(UsageLimit(PRIVATE) for _ in range(3 if until is not None else 1))
+
+    calls: list[tuple[str, float]] = []
+    launch = FakeRunner.launch
+
+    def timed_launch(runner: FakeRunner, lane: Lane) -> Launched:
+        assert run.rows("SELECT state, attempt FROM jobs WHERE id = ?", job) == [("running", 1)]
+        calls.append((runner.name, run.now[0]))
+        return launch(runner, lane)
+
+    with pytest.MonkeyPatch.context() as patch:
+        if not diagnostics:
+            patch.setattr(qa_cloud.RunPlan, "ordered_primary", None)
+        patch.setattr(FakeRunner, "launch", timed_launch)
+        lab.tick()
+        states = [_backup_snapshot(lab, job)]
+        if until is not None:
+            assert run.rows("SELECT state, attempt FROM jobs WHERE id = ?", job) == [("queued", 1)]
+            assert not lab.posted
+            if case == "cancelled":
+                _cancel_by_new_head(lab)
+            lab.worker = lab.new_worker()
+            for at in (retry - 1, retry, until):
+                _poll_at(lab, at)
+                states.append(_backup_snapshot(lab, job))
+
+    if case == "cancelled":
+        assert calls == [(primary, start)]
+        assert run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("cancelled",)]
+        assert not lab.posted
+        report = None
+    else:
+        if until is not None:
+            assert calls == [(primary, start), (primary, retry), (primary, until), (backup, until)]
+        elif case in ("accepted", "launch-failed"):
+            assert calls == [(primary, start)]
+        else:
+            assert calls == [(primary, start), (backup, start)]
+        assert lab.header()["result"] == ("BLOCKED" if case == "launch-failed" else "PASS")
+        report = lab.only_comment().replace(run_id, "<run>")
+        run.post("qa-comment-1", lab.only_comment())
+        run.poll()
+        states.append(_backup_snapshot(lab, job))
+        assert states[-1]["gate"] == (qa_dispatch.RetryQa() if case == "launch-failed" else qa_dispatch.Proceed())
+
+    events = run.rows("SELECT event, detail, recorded_at FROM job_events WHERE job_id = ? ORDER BY id", job)
+    unserved = [json.loads(detail) for event, detail, _ in events if event == "qa-unserved"]
+    if case == "weighted":
+        assert [item["stage"] for item in unserved] == ["launch", "claim", "launch"]
+        assert all("gates" not in item for item in unserved)
+    elif diagnostics and until is not None:
+        assert unserved == [{
+            "assigned": primary, "stage": "launch",
+            "reasons": {primary: "launch-usage-limit", backup: "circuit-open"},
+            "gates": {primary: {"scope": "runner", "until": retry}, backup: {"scope": "project", "until": until}},
+        }]
+        events = [row for row in events if row[0] != "qa-unserved"]
+    else:
+        assert unserved == []
+    if case == "ambiguous":
+        assert _assignment_events(lab, job, "qa-runner-moved") == []
+    return {"launches": calls, "states": states, "report": report, "events": events}
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("case", [
+    "ordered-paused", "ordered-immediate", "weighted", "accepted", "cancelled", "ambiguous", "launch-failed",
+])
+def test_backup_diagnostics_do_not_change_behaviour(tmp_path: Path, case: str) -> None:
+    control = _backup_trace(tmp_path / "control", case, diagnostics=False)
+    assert _backup_trace(tmp_path / "observed", case, diagnostics=True) == control
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_backup_diagnostics_are_bounded_and_redacted(tmp_path: Path) -> None:
+    primary, backup = ORDERED_PRIMARY, ORDERED_BACKUP
+    lab = _ordered_lab(tmp_path, shares_usage_with={primary: "private-pool", backup: "private-pool"})
+    job = lab.enqueue(ids=1, runner=primary)
+    until = lab.run.now[0] + BACKOFF_SECONDS
+    message = f"token=private-value https://provider.invalid/raw?sig={SIGNATURE}"
+    lab.fakes[primary].launch_errors.append(UsageLimit(message))
+    lab.tick()
+
+    [(raw,)] = lab.run.rows("SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-unserved'", job)
+    assert len(raw.encode()) <= 512
+    assert json.loads(raw) == {
+        "assigned": primary, "stage": "launch",
+        "reasons": {primary: "launch-usage-limit", backup: "shared-account-limit"},
+        "gates": {primary: {"scope": "runner", "until": until}, backup: {"scope": "account", "until": until}},
+    }
+    _assert_no_private_detail(lab)
+    assert_no_signed_link(lab)
+    assert not any("private" in line or "provider.invalid" in line for line in lab.logs)
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
