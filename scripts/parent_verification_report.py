@@ -37,7 +37,7 @@ from lib.followups import (
 from lib.handoff import Handoff, HandoffError, matching_head, parse_comment
 from lib.handoff_check import DeltaValidation, validate_handoff_delta
 from lib.initiative_acceptance import Check, acceptance_key, intent_revision
-from lib.initiative_findings import DeferredFinding, FindingSource, assess
+from lib.initiative_findings import DeferredFinding, Exposure, FindingSource, Recheck, assess
 from lib.initiative_outcome_report import ChildNode, Dependency, DependencyRun, OutcomeRow, ParentPromise, TransitionRun
 from lib.initiative_outcome_report import report as outcome_report
 from lib.initiative_requirements import (
@@ -64,7 +64,8 @@ _INITIATIVE_FIELDS = {
 }
 _ARTIFACT_FIELDS = {"object_key", "content", "observed_at"}
 _COMBINED_FIELDS = {
-    "initiative_id", "integrated_head", "checks", "transitions", "dependencies", "dependency_runs", "observed_at",
+    "initiative_id", "integrated_head", "checks", "transitions", "dependencies", "dependency_runs",
+    "exposures", "rechecks", "observed_at",
 }
 _SCENARIO_RESULTS = ("verified", "failed", "inconclusive", "needs-human")
 _COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -572,13 +573,21 @@ def _qa_steps(
     return steps
 
 
+def _pop_finding_source(fields: dict, verdict_prs: dict[str, tuple[int, int | None]]) -> FindingSource:
+    cid = fields.pop("verdict_comment_id")
+    cid = str(cid) if _positive_int(cid) else _name(cid)
+    issue_number, verdict_pr = verdict_prs.get(cid, (None, None))
+    return FindingSource(
+        repo=fields.pop("repo"),
+        pr=fields.pop("pr", verdict_pr or issue_number),
+        verdict_comment_id=cid,
+        finding_id=_name(fields.pop("finding_id")),
+    )
+
+
 def _bound_followups(
-    export: dict, initiative: Initiative | None, verdict_prs: dict[str, tuple[int, int | None]],
-) -> set[tuple[str, str]]:
-    provenance = export["provenance"]
-    defaults = {"project_id": provenance["project_id"]}
-    if initiative:
-        defaults.update(initiative_id=initiative.id, intent_revision=intent_revision(initiative))
+    export: dict, initiative: Initiative | None, defaults: dict, verdict_prs: dict[str, tuple[int, int | None]],
+) -> tuple[set[tuple[str, str]], tuple[DeferredFinding, ...]]:
     seen = set()
     candidates = []
     try:
@@ -588,18 +597,9 @@ def _bound_followups(
             fields = defaults | record
             fields.pop("created_at", None)
             fields.pop("observed_at", None)
-            cid = fields.pop("verdict_comment_id")
-            if _positive_int(cid):
-                cid = str(cid)
-            if not isinstance(cid, str):
-                raise Refused("invalid-export")
-            issue_number, verdict_pr = verdict_prs.get(cid, (None, None))
-            source = FindingSource(
-                repo=fields.pop("repo", provenance["repo"]),
-                pr=fields.pop("pr", verdict_pr or issue_number),
-                verdict_comment_id=cid,
-                finding_id=fields.pop("finding_id"),
-            )
+            source = _pop_finding_source(fields, verdict_prs)
+            cid = source.verdict_comment_id
+            _, verdict_pr = verdict_prs.get(cid, (None, None))
             if not all(isinstance(value, str) for value in fields.values()):
                 raise Refused("invalid-export")
             finding = DeferredFinding(source, **fields)
@@ -614,12 +614,13 @@ def _bound_followups(
     except (KeyError, TypeError, ValueError):
         raise Refused("invalid-export") from None
     if not initiative:
-        return set()
-    return {
+        return set(), ()
+    assessments = assess(initiative, defaults["project_id"], candidates, exposures=())
+    bound = {
         (result.finding.source.verdict_comment_id, result.finding.source.finding_id)
-        for result in assess(initiative, provenance["project_id"], candidates, exposures=())
-        if not result.missing
+        for result in assessments if not result.missing
     }
+    return bound, tuple(result.finding for result in assessments)
 
 
 def _followup_source(by_number: dict[int, dict], cid: str, verdict: dict) -> str | None:
@@ -627,12 +628,14 @@ def _followup_source(by_number: dict[int, dict], cid: str, verdict: dict) -> str
     for number, issue in sorted(by_number.items()):
         if has_marker(issue.get("body"), marker):
             return f"issue#{number}"
-        for comment in issue.get("comments", []):
-            comment_id = comment.get("id")
-            if comment is verdict or comment_id is None or not str(comment_id).strip():
-                continue
-            if has_marker(comment.get("body"), marker):
-                return _comment_source(number, comment, str(comment_id))
+        matches = (
+            comment for comment in issue.get("comments", [])
+            if comment is not verdict and comment.get("id") is not None and str(comment["id"]).strip()
+            and has_marker(comment.get("body"), marker)
+        )
+        earliest = min(matches, key=_comment_order, default=None)
+        if earliest is not None:
+            return _comment_source(number, earliest, str(earliest["id"]))
     return None
 
 
@@ -805,20 +808,45 @@ def _transition(raw: object) -> TransitionRun:
     )
 
 
-def _receipt_check(raw: object) -> tuple[str, str, bool, EvidenceReceipt]:
-    fields = _fields(raw, {"outcome_id", "proof_id", "passed", "receipt"}, {"observed_at"})
-    if not isinstance(fields["receipt"], dict):
+def _receipt(raw: object) -> EvidenceReceipt:
+    if not isinstance(raw, dict):
         raise Refused("invalid-export")
     try:
-        receipt = read_record(fields["receipt"])
+        return read_record(raw)
     except ValueError:
         raise Refused("invalid-export") from None
-    return _name(fields["outcome_id"]), _name(fields["proof_id"]), _flag(fields["passed"]), receipt
 
 
-def _parse_combined(raw: object) -> dict | None:
+def _receipt_check(raw: object) -> tuple[str, str, bool, EvidenceReceipt]:
+    fields = _fields(raw, {"outcome_id", "proof_id", "passed", "receipt"}, {"observed_at"})
+    return _name(fields["outcome_id"]), _name(fields["proof_id"]), _flag(fields["passed"]), _receipt(fields["receipt"])
+
+
+def _parse_combined(raw: object, defaults: dict, verdict_prs: dict[str, tuple[int, int | None]]) -> dict | None:
     if raw is None:
         return None
+
+    def event(item: object, extra: set[str]) -> dict:
+        required = {"event_id", "verdict_comment_id", "finding_id", "change", "head"} | extra
+        optional = {"project_id", "initiative_id", "intent_revision", "repo", "pr", "observed_at"}
+        fields = defaults | _fields(item, required, optional)
+        fields.pop("observed_at", None)
+        try:
+            fields["source"] = _pop_finding_source(fields, verdict_prs)
+        except ValueError:
+            raise Refused("invalid-export") from None
+        for key in ("event_id", "change", "project_id", "initiative_id", "intent_revision"):
+            if key in fields:
+                _name(fields[key])
+        _commit(fields["head"])
+        return fields
+
+    def recheck(item: object) -> tuple[dict, EvidenceReceipt]:
+        fields = event(item, {"passed", "receipt"})
+        _flag(fields["passed"])
+        receipt = _receipt(fields.pop("receipt"))
+        return fields, receipt
+
     fields = _fields(raw, set(), _COMBINED_FIELDS)
     head = fields.get("integrated_head")
     dependencies = tuple(
@@ -843,6 +871,8 @@ def _parse_combined(raw: object) -> dict | None:
         "transitions": tuple(_transition(item) for item in _items(fields, "transitions")),
         "dependencies": dependencies,
         "dependency_runs": dependency_runs,
+        "exposures": tuple(event(item, set()) for item in _items(fields, "exposures")),
+        "rechecks": tuple(recheck(item) for item in _items(fields, "rechecks")),
     }
 
 
@@ -885,7 +915,10 @@ def _outcome_gaps(row: OutcomeRow) -> list[str]:
         for reason in obligation.reasons
     }
     for item in row.contradictions:
-        cause = item.attribution.cause if item.attribution is not None else "unattributed"
+        if (assessment := item.finding) is not None:
+            cause = f"{assessment.finding.source.finding_id}:{assessment.status}"
+        else:
+            cause = item.attribution.cause if item.attribution is not None else "unattributed"
         gaps.add(f"contradiction:{item.kind}:{item.outcome_id}/{item.proof_id}:{cause}")
     if row.verification != "verified" and not gaps:
         gaps.add(f"combined-acceptance-{row.verification.replace('_', '-')}")
@@ -893,7 +926,9 @@ def _outcome_gaps(row: OutcomeRow) -> list[str]:
 
 
 def _combined_step(
-    export: dict,
+    combined: dict | None,
+    project_id: str,
+    findings: tuple[DeferredFinding, ...],
     initiative: Initiative | None,
     root: int,
     ordered: list[int],
@@ -904,7 +939,6 @@ def _combined_step(
     store: dict[str, bytes],
     now: int,
 ) -> dict:
-    combined = _parse_combined(export.get("combined_acceptance"))
     revisions = {"intent": snapshots[root].revision}
     if initiative is None:
         return _step("combined-acceptance", root, f"issue#{root}", revisions, None, ["no-initiative"])
@@ -935,6 +969,11 @@ def _combined_step(
         kids = tuple(node(child) for child in ordered if child != root and parent_of[child] == number)
         return ChildNode(_record(number, by_number[number], bodies[number]), kids)
 
+    rechecks = []
+    for event, receipt in combined["rechecks"]:
+        verification = verify(receipt, snapshot=snapshot, head=event["head"], fetch=store.get, now=now)
+        rechecks.append(Recheck(**event, verification=verification))
+
     promise = ParentPromise(
         parent=_record(root, by_number[root], bodies[root]),
         initiative_id=combined["initiative_id"] or initiative.id,
@@ -946,6 +985,10 @@ def _combined_step(
             checks=_acceptance_checks(initiative, combined, snapshot, store, now),
         ),
         merged=merged,
+        project_id=project_id,
+        findings=findings,
+        exposures=tuple(Exposure(**event) for event in combined["exposures"]),
+        rechecks=tuple(rechecks),
         transitions=combined["transitions"],
         dependencies=combined["dependencies"],
         dependency_runs=combined["dependency_runs"],
@@ -979,10 +1022,15 @@ def replay(export: dict, *, now: int | None = None) -> dict:
     verdicts_by_issue = {number: _handoff_comments(issue, "verdict") for number, issue in by_number.items()}
     verdict_prs = {
         cid: (number, comment.get("pr_number") or (by_number[number].get("pr") or {}).get("number"))
-        for number, verdicts in verdicts_by_issue.items()
+        for number, verdicts in sorted(verdicts_by_issue.items())
         for cid, comment, _ in verdicts
     }
-    bound = _bound_followups(export, initiative, verdict_prs)
+    provenance = export["provenance"]
+    defaults = {"project_id": provenance["project_id"], "repo": provenance["repo"]}
+    if initiative:
+        defaults.update(initiative_id=initiative.id, intent_revision=intent_revision(initiative))
+    bound, findings = _bound_followups(export, initiative, defaults, verdict_prs)
+    combined = _parse_combined(export.get("combined_acceptance"), defaults, verdict_prs)
     split_parents = {parent_of[number] for number in tree_issues if number != root}
     plan_lookup = {
         number: {cid: (comment, plan) for cid, comment, plan in plans}
@@ -1113,7 +1161,10 @@ def replay(export: dict, *, now: int | None = None) -> dict:
             )
         )
 
-    steps.append(_combined_step(export, initiative, root, ordered, parent_of, by_number, bodies, snapshots, store, now))
+    steps.append(_combined_step(
+        combined, provenance["project_id"], findings, initiative, root, ordered, parent_of, by_number, bodies,
+        snapshots, store, now,
+    ))
     first_gap = next((idx for idx, step in enumerate(steps) if step["gaps"]), None)
     return {
         "parent": parent_number,

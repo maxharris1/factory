@@ -89,6 +89,16 @@ export's `combined_acceptance` receipts at the integrated head with the
 [outcome report](../lib/initiative_outcome_report.py), including failing
 transitions, declared dependencies and unmerged slices.
 
+To link a consuming change to a deferred finding, add a record to
+`combined_acceptance.exposures` with `event_id`, `verdict_comment_id`,
+`finding_id`, `change` and the full commit `head`. Use the same fields with a
+new event ID, a boolean `passed` and a combined acceptance `receipt` in
+`combined_acceptance.rechecks`. Both lists use the follow-up defaults and
+accept `observed_at` for cutoff replay. An independent recheck that reproduces
+a material finding can fail the parent even when all children passed.
+The [contrast tests](../tests/test_parent_verification_report.py) show how
+the trace distinguishes `reproduced` from conflicting rechecks (`conflict`).
+
 `trace.first_gap` is the index of the first step with a gap. The trace also
 gives `trace.first_missing_handoff`, which is `null` when no step has a gap.
 Otherwise it gives that step's `index`, `issue`, `stage`, `source`, `evidence`

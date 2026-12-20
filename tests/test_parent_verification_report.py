@@ -41,7 +41,14 @@ def _export(**overrides):
 
 
 @pytest.fixture
-def run(tmp_path, capsys):
+def run(tmp_path, capsys, monkeypatch):
+    def blocked(*args, **kwargs):
+        pytest.fail("unexpected network or database access")
+
+    monkeypatch.delenv("ORCH_DB", raising=False)
+    monkeypatch.setattr(socket, "socket", blocked)
+    monkeypatch.setattr(sqlite3, "connect", blocked)
+
     def invoke(data, *args, project="notes"):
         path = tmp_path / "private-export.json"
         path.write_bytes(data if isinstance(data, bytes) else json.dumps(data).encode())
@@ -372,14 +379,14 @@ _GROUPED_HEAD = "ab12ab12:ab12ab12ab12ab12:ab12ab12ab12ab12"
 
 def _add_ready(
     data: dict, number: int, cid: int, *, created_at: str = "2026-11-29T06:00:00Z", head: str = _HEAD,
-    receipts: tuple | None = None, reused: tuple = (), **overrides,
+    receipts: tuple | None = None, reused: tuple = (), include_qa: bool = False, **overrides,
 ) -> tuple[EvidenceReceipt, ...]:
     issue = _issue_by_number(data, number)
     if receipts is None:
         snapshot = _issue_snapshot(issue)
         made = []
         for req in snapshot.requirements:
-            if req.owner != "review" or qa_tag(req.outcome) is not None:
+            if not include_qa and (req.owner != "review" or qa_tag(req.outcome) is not None):
                 continue
             key, content = f"runs/{number}-{cid}-{req.id}.txt", f"{req.id} passed on {number}"
             data.setdefault("artifacts", []).append({"object_key": key, "content": content})
@@ -1109,13 +1116,7 @@ def _followup_export(*, addition=False, items=("1. [follow-up] f-2: Check narrow
     return data
 
 
-def test_followup_replay_full_lifecycle(run, monkeypatch):
-    def blocked(*args, **kwargs):
-        pytest.fail("unexpected network or database access")
-
-    monkeypatch.delenv("ORCH_DB", raising=False)
-    monkeypatch.setattr(socket, "socket", blocked)
-    monkeypatch.setattr(sqlite3, "connect", blocked)
+def test_followup_replay_full_lifecycle(run):
     data = _followup_export()
     code, out, err = run(data)
     assert (code, err) == (0, "")
@@ -1788,14 +1789,7 @@ def test_combined_acceptance_refuses_malformed_records(run, mutate):
     assert run(data) == (2, "", "refused: invalid-export\n")
 
 
-def test_qa_steps_replay_results_staleness_and_absence(run, monkeypatch):
-    def blocked(*args, **kwargs):
-        pytest.fail("unexpected network or database access")
-
-    monkeypatch.delenv("ORCH_DB", raising=False)
-    monkeypatch.setattr(socket, "socket", blocked)
-    monkeypatch.setattr(sqlite3, "connect", blocked)
-
+def test_qa_steps_replay_results_staleness_and_absence(run):
     data = _nested_split_export()
     issue5 = _issue_by_number(data, 5)
     rev5 = _issue_snapshot(issue5).revision
@@ -1924,13 +1918,19 @@ _SLICES = {3: ("slice-markup", 76), 4: ("slice-banner-view", 77), 5: ("slice-ban
 _FOLLOWUP_ITEMS = ("1. [follow-up] f-2: Check narrow screens.",)
 
 
-def _full_lifecycle_export() -> dict:
+def _merged_slices_export() -> dict:
     data = _nested_split_export()
     data["provenance"]["source_kind"] = "redacted-tracker-export"
     for number, (slice_id, pr) in _SLICES.items():
         issue = _issue_by_number(data, number)
         del issue["merged_at"]
         issue.update(pr={"number": pr, "merged_at": "2026-11-29T09:00:00Z"}, slice_id=slice_id)
+    _declare_payments(data, {})
+    return data
+
+
+def _full_lifecycle_export() -> dict:
+    data = _merged_slices_export()
     leaf = _issue_by_number(data, 4)
     leaf["comments"] = [c for c in leaf["comments"] if c["id"] != 304]
     _add_verdict(
@@ -1944,7 +1944,6 @@ def _full_lifecycle_export() -> dict:
     _add_verdict(data, 4, 404, round_="2/3", pr_number=77, body="- [closed] f-1")
     _issue_by_number(data, 5)["comments"].pop()
     _add_qa(data, 5, 405, pr_number=78)
-    _declare_payments(data, {})
     return data
 
 
@@ -2054,14 +2053,7 @@ _PAYMENTS = [f"{{}}-dependency:{gap}" for gap in _DEPENDENCY_GAPS]
     (lambda d: _combined(d).update(initiative_id="other-initiative") or (),
      _lifecycle_root("combined-acceptance", ["foreign-initiative"])),
 ])
-def test_full_lifecycle_replay_through_combined_acceptance(run, monkeypatch, mutate, expected):
-    def blocked(*args, **kwargs):
-        pytest.fail("unexpected network or database access")
-
-    monkeypatch.delenv("ORCH_DB", raising=False)
-    monkeypatch.setattr(socket, "socket", blocked)
-    monkeypatch.setattr(sqlite3, "connect", blocked)
-
+def test_full_lifecycle_replay_through_combined_acceptance(run, mutate, expected):
     data = _full_lifecycle_export()
     code, out, err = run(data)
     assert (code, err) == (0, "")
@@ -2153,3 +2145,208 @@ def test_full_lifecycle_output_gate_refuses_unsafe_gap(run, monkeypatch):
         "split", [f"missing:{outcome}", "unknown:visible"],
     )
     assert any(outcome in gap for gap in trace["steps"][-1]["gaps"])
+
+
+def test_followup_source_uses_earliest_marker_in_either_order(run):
+    data = _followup_export(addition=True)
+    comments = _issue_by_number(data, 99)["comments"]
+    comments.extend([
+        {"id": " ", "body": followup_marker("304")},
+        {"id": 502, "created_at": _AS_OF, "body": followup_marker("304")},
+    ])
+    for _ in range(2):
+        code, out, err = run(data)
+        assert (code, err) == (0, "")
+        assert json.loads(out)["trace"]["steps"][14]["source"] == "issue#99#comment-502"
+        comments.reverse()
+
+
+def _green_history() -> dict:
+    data = _merged_slices_export()
+    _rebuild_ready(data, 5, include_qa=True)
+    for number in _SLICES:
+        issue = _issue_by_number(data, number)
+        issue.update(state="closed", reason="completed", closed_at="2026-11-29T10:00:00Z")
+        if number != 5:
+            _add_qa(data, number, 400 + number)
+    verdict = next(c for c in _issue_by_number(data, 4)["comments"] if c["id"] == 304)
+    verdict["body"] += "\n".join(_FOLLOWUP_ITEMS)
+    _issue_by_number(data, 99)["comments"].append({"id": 501, "body": followup_marker("304")})
+    data["followups"] = [_binding()]
+    return data
+
+
+def _add_recheck(data: dict, *, passed: bool, finding_id: str = "f-2") -> None:
+    event = {"verdict_comment_id": 304, "finding_id": finding_id, "change": "checkout", "head": _INTEGRATED}
+    observation = "Text fits." if passed else "Text overflows."
+    check = _combined_check(
+        data, "visible", "banner", claim="Text fits on mobile.", content=observation, observation=observation,
+    )
+    combined = _combined(data)
+    combined.setdefault("exposures", []).append({**event, "event_id": f"exposed-{finding_id}"})
+    combined.setdefault("rechecks", []).append({
+        **event, "event_id": f"recheck-{finding_id}", "passed": passed, "receipt": check["receipt"],
+    })
+
+
+_REPRODUCED = "contradiction:deferred-finding:visible/banner:f-2:reproduced"
+_REGRESSION = [f"{_CONTRADICTION}:product-defect", "failed:visible/banner"]
+
+
+def _contrast_export(case: str) -> dict:
+    data = _green_history()
+    _add_recheck(data, passed=case not in ("reproduced", "both"))
+    if case == "missing":
+        _combined(data)["checks"].pop(0)
+    elif case == "mocked":
+        _declare_payments(data, {"live": False})
+    elif case in ("regression", "both"):
+        _replace_banner_check(data, passed=False, content="Banner missing", observation="Banner missing")
+        _combined(data)["transitions"] = [_transition(_MISSING, _SHOWN)]
+    return data
+
+
+def test_identical_status_contrast_histories_separate_unverified_failed_and_control(run):
+    history = _green_history()
+    code, out, err = run(history)
+    assert (code, err) == (0, "")
+    green = json.loads(out)["trace"]["steps"][:-1]
+    assert all(step["evidence"] == "verified" and not step["gaps"] for step in green)
+    for number in _SLICES:
+        issue = _issue_by_number(history, number)
+        assert (issue["state"], issue["reason"]) == ("closed", "completed")
+        assert issue["closed_at"] and issue["pr"]["merged_at"]
+        bodies = [comment["body"] for comment in issue["comments"]]
+        assert any("kind=ready" in body and "## Handoff delta" in body for body in bodies)
+        assert any("verdict=APPROVE" in body for body in bodies)
+        assert any("result=PASS" in body for body in bodies)
+        assert [s["stage"] for s in green if s["issue"] == number] == [
+            "intake", "split", "ready", "verdict", *(["followup"] if number == 4 else []), "qa",
+        ]
+
+    for case, evidence, gaps in [
+        ("reproduced", "failed", [_REPRODUCED]),
+        ("regression", "failed", _REGRESSION),
+        ("both", "failed", [_REPRODUCED, *_REGRESSION]),
+        ("missing", "missing", ["missing:visible/banner"]),
+        ("mocked", "missing", [gap.format("mocked") for gap in _PAYMENTS]),
+        ("control", "verified", []),
+    ]:
+        data = _contrast_export(case)
+        assert data["issues"] == history["issues"]
+        assert data["followups"] == history["followups"]
+        code, out, err = run(data)
+        assert (code, err) == (0, ""), case
+        trace = json.loads(out)["trace"]
+        assert trace["steps"] == [*green, _combined_step(data, evidence=evidence, gaps=gaps)], case
+        assert trace["first_gap"] == (len(green) if gaps else None)
+        expected = {"index": len(green), **_lifecycle_root("combined-acceptance", gaps, evidence)}
+        assert trace["first_missing_handoff"] == (expected if gaps else None)
+        report.check_output(out)
+        assert not re.search(r"[0-9a-f]{32,}", out)
+        assert not any(text in out for text in ("Text overflows", "recheck-f-2", "exposed-f-2", "Banner missing"))
+
+
+def test_conflicting_independent_rechecks_fail_combined_acceptance(run):
+    data = _contrast_export("reproduced")
+    rechecks = _combined(data)["rechecks"]
+    passing = _combined_check(data, "visible", "banner")
+    rechecks.append({
+        **rechecks[0], "verdict_comment_id": "304", "pr": 77, "event_id": "second",
+        "passed": True, "receipt": passing["receipt"],
+    })
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    gaps = ["contradiction:deferred-finding:visible/banner:f-2:conflict"]
+    assert json.loads(out)["trace"]["steps"][-1] == _combined_step(data, evidence="failed", gaps=gaps)
+
+
+_LATE_EVENT = {"observed_at": "2026-11-30T12:00:01Z"}
+
+
+@pytest.mark.parametrize("target,change", [
+    ("finding", {"kind": "polish"}),
+    ("exposure", {"change": "checkout-banner@acceptance"}),
+    ("exposure", {"pr": 78}),
+    ("receipt", {"expires_at": _AS_OF_EPOCH}),
+    ("receipt", {"tested_head": _HEAD}),
+    ("receipt", {"issue_key": "4"}),
+    ("receipt", {"intent_revision": "0" * 16}),
+    ("recheck", {"intent_revision": "stale"}),
+    ("artifact", {"content": "edited"}),
+    ("exposure", _LATE_EVENT), ("recheck", _LATE_EVENT), ("artifact", _LATE_EVENT),
+])
+def test_deferred_finding_recheck_boundaries(run, target, change):
+    data = _contrast_export("reproduced")
+    combined = _combined(data)
+    recheck = combined["rechecks"][0]
+    receipt = recheck["receipt"]
+    records = {
+        "finding": data["followups"][0], "exposure": combined["exposures"][0],
+        "recheck": recheck, "receipt": receipt,
+        "artifact": next(a for a in data["artifacts"] if a["object_key"] == receipt["object_key"]),
+    }
+    records[target].update(change)
+    code, out, err = run(data, "--as-of", _AS_OF)
+    assert (code, err) == (0, "")
+    result = json.loads(out)
+    assert result["provenance"]["as_of_excluded"] == int("observed_at" in change)
+    assert result["trace"]["steps"][-1] == _combined_step(data)
+    assert result["trace"]["first_missing_handoff"] is None
+
+
+def test_unexposed_finding_does_not_contradict_combined_acceptance(run):
+    data = _contrast_export("reproduced")
+    del _combined(data)["exposures"]
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    assert json.loads(out)["trace"]["steps"][-1] == _combined_step(data)
+
+
+@pytest.mark.parametrize("key,change", [
+    ("exposures", {"event_id": ""}), ("exposures", {"finding_id": "f-0"}), ("exposures", {"pr": True}),
+    ("exposures", {"head": "bad"}), ("exposures", {"change": 2}), ("exposures", {"extra": 1}),
+    ("rechecks", {"verdict_comment_id": 0}), ("rechecks", {"verdict_comment_id": " "}),
+    ("rechecks", {"intent_revision": None}), ("rechecks", {"initiative_id": []}),
+    ("rechecks", {"passed": 1}), ("rechecks", {"receipt": []}), ("rechecks", {"receipt": {"version": 2}}),
+])
+def test_invalid_finding_events_refused_even_without_matching_initiative(run, key, change):
+    data = _contrast_export("control")
+    _combined(data)[key][0].update(change)
+    _combined(data)["initiative_id"] = "other"
+    assert run(data) == (2, "", "refused: invalid-export\n")
+    del data["initiative"], data["followups"]
+    assert run(data) == (2, "", "refused: invalid-export\n")
+
+
+def _reordered(value, *, arrays: bool):
+    if isinstance(value, dict):
+        return {key: _reordered(item, arrays=arrays) for key, item in reversed(value.items())}
+    if isinstance(value, list):
+        return [_reordered(item, arrays=arrays) for item in (reversed(value) if arrays else value)]
+    return value
+
+
+@pytest.mark.parametrize("case", ["control", "missing", "mocked", "both"])
+def test_replay_is_byte_identical_across_repeats_and_input_permutations(run, case):
+    data = _contrast_export(case)
+    data["followups"].append(_binding(finding_id="f-3"))
+    _add_recheck(data, finding_id="f-3", passed=True)
+    combined = _combined(data)
+    combined["dependencies"].append({"outcome_id": "markup", "name": "templates"})
+    combined["dependency_runs"].append({"outcome_id": "markup", "name": "templates", "head": _INTEGRATED, "live": True})
+    combined.setdefault("transitions", []).extend([
+        _transition(_SHOWN, proof_id="journey"), _transition(_SHOWN, outcome_id="markup", proof_id="file"),
+    ])
+    _issue_by_number(data, 99)["comments"].append({"id": 502, "body": followup_marker("304")})
+
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    assert run(data) == (0, out, "")
+    assert run(_reordered(data, arrays=False)) == (0, out, "")
+    code, permuted, err = run(_reordered(data, arrays=True))
+    assert (code, err) == (0, "")
+    digest = json.loads(out)["provenance"]["input_digest"]
+    new_digest = json.loads(permuted)["provenance"]["input_digest"]
+    assert new_digest != digest
+    assert permuted.replace(new_digest, digest) == out
