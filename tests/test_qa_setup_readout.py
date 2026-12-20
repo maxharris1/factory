@@ -1415,3 +1415,93 @@ def test_f9_expired_reset_from_before_snapshot_recomputes_action_at_after_cutoff
     assert monthly["before"]["runners"][CLAUDE]["next_action"]["code"] == "wait-reset-or-owner-spending"
     assert monthly["checklist"][CLAUDE]["next_action"]["code"] == "owner-spending-decision"
     assert monthly["checklist"][CLAUDE]["next_action"]["owner"] == "product-owner"
+
+
+def test_f10_known_shared_pause_from_before_snapshot_blocks_settlement_at_after_cutoff(tmp_path: Path) -> None:
+    def run_case(
+        name: str,
+        backoff_until: float,
+        *,
+        retain_in_after: bool = False,
+        after_has_pass: bool = True,
+        runner: str = CLAUDE,
+        observed_at: float = 90,
+    ) -> dict:
+        before, after = _control_before_after()
+        row = {
+            "repo": OTHER,
+            "runner": runner,
+            "observed_at": observed_at,
+            "failures": CIRCUIT_THRESHOLD,
+            "backoff_until": backoff_until,
+        }
+        before["launches"] = []
+        before["persisted"] = [row]
+        if after_has_pass:
+            after["launches"][0]["at"] = 600
+        else:
+            after["launches"] = []
+        if retain_in_after:
+            after["complete_from"] = 0
+            after["persisted"] = [row]
+        return _run_compare(tmp_path, name, before, after)["checklist"][CLAUDE]
+
+    truncated = run_case("f10-active-truncated", 3680)
+    retained = run_case("f10-active-retained", 3680, retain_in_after=True)
+    assert truncated == retained
+    assert truncated["status"] == "unverified"
+    assert truncated["declared_recovered"] is False
+    assert truncated["checks"] == {
+        "accepted_on_right_binding": True,
+        "boot": True,
+        "scenario_evidence": True,
+        "settlement": False,
+    }
+    assert truncated["next_action"]["code"] == "check-shared-pause"
+    assert truncated["next_action"]["owner"] == "host-operator"
+
+    future_edge = run_case("f10-boundary-1001", 1001)
+    assert future_edge["declared_recovered"] is False
+    assert future_edge["checks"]["settlement"] is False
+    assert future_edge["next_action"]["code"] == "check-shared-pause"
+
+    cutoff_truncated = run_case("f10-boundary-1000-truncated", 1000)
+    cutoff_retained = run_case("f10-boundary-1000-retained", 1000, retain_in_after=True)
+    assert cutoff_truncated == cutoff_retained
+    assert cutoff_truncated["status"] == "recovered"
+    assert cutoff_truncated["declared_recovered"] is True
+    assert cutoff_truncated["checks"]["settlement"] is True
+    assert cutoff_truncated["next_action"]["code"] == "none"
+
+    expired = run_case("f10-expired-500", 500)
+    assert expired["declared_recovered"] is True
+    assert expired["next_action"]["code"] == "none"
+
+    no_launch_truncated = run_case("f10-no-launch-truncated", 3680, after_has_pass=False)
+    no_launch_retained = run_case("f10-no-launch-retained", 3680, after_has_pass=False, retain_in_after=True)
+    assert no_launch_truncated == no_launch_retained
+    assert no_launch_truncated["status"] == "unverified"
+    assert no_launch_truncated["next_action"]["code"] == "check-shared-pause"
+
+    other_runner = run_case("f10-other-runner", 3680, runner=CURSOR)
+    assert other_runner["status"] == "recovered"
+    assert other_runner["declared_recovered"] is True
+
+    later_only = run_case("f10-later-only-before", 3680, observed_at=105)
+    assert later_only["status"] == "recovered"
+    assert later_only["declared_recovered"] is True
+
+    before_replay, after_replay = _control_before_after()
+    before_replay["launches"] = []
+    before_replay["runs"] = [
+        {"at": 50 + idx * 10, "repo": OTHER, "runner": CLAUDE, "blocked": True}
+        for idx in range(CIRCUIT_THRESHOLD)
+    ]
+    after_replay["launches"][0]["at"] = 600
+    replay_truncated = _run_compare(tmp_path, "f10-replay-truncated", before_replay, after_replay)["checklist"][CLAUDE]
+    after_replay_retained = {**after_replay, "complete_from": 0, "runs": list(before_replay["runs"])}
+    replay_retained = _run_compare(tmp_path, "f10-replay-retained", before_replay, after_replay_retained)["checklist"][CLAUDE]
+    assert replay_truncated == replay_retained
+    assert replay_truncated["declared_recovered"] is False
+    assert replay_truncated["checks"]["settlement"] is False
+    assert replay_truncated["next_action"]["code"] == "check-shared-pause"

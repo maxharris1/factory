@@ -17,7 +17,16 @@ if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
 from lib.qa_lane_progress import LAUNCH_FAILURE_PHASE, Milestone
-from lib.qa_setup_readout import Evidence, Launch, LimitRefusal, SUPPORTED_RUNNERS, limit_readout, load_evidence, readout
+from lib.qa_setup_readout import (
+    Evidence,
+    Launch,
+    LimitRefusal,
+    SUPPORTED_RUNNERS,
+    limit_readout,
+    load_evidence,
+    pause_scope,
+    readout,
+)
 
 ReaderKind = Literal["pause", "usage", "progress"]
 ReaderStatus = Literal["available", "unavailable", "unknown"]
@@ -711,6 +720,35 @@ def diagnose_project(
     }
 
 
+def _merge_shared_pause(
+    pause: Mapping[str, object], shared_until: float | None, cutoff: float,
+) -> dict[str, object]:
+    merged = dict(pause)
+    if shared_until is None:
+        return merged
+    after_shared = merged["shared_until"]
+    if isinstance(after_shared, (int, float)) and after_shared >= shared_until:
+        return merged
+    merged["shared_until"] = float(shared_until)
+    if merged["scope"] == "unknown":
+        return merged
+    project_until = merged["project_until"]
+    project_active = isinstance(project_until, (int, float)) and project_until > cutoff
+    shared_active = shared_until > cutoff
+    if project_active and shared_active:
+        scope = "both"
+    elif project_active:
+        scope = "project"
+    elif shared_active:
+        scope = "shared"
+    else:
+        scope = "none"
+    if merged["scope"] == "none":
+        merged["cause"] = "unknown" if scope == "shared" else None
+    merged["scope"] = scope
+    return merged
+
+
 def compare_recovery(
     before_evidence: Evidence,
     before_readers: Sequence[ReaderObservation],
@@ -781,6 +819,9 @@ def compare_recovery(
                 if combined_limit[field_name] is None:
                     combined_limit[field_name] = "unknown"
 
+        before_pause = pause_scope(before_evidence, repo, runner, before_cutoff)
+        combined_pause = _merge_shared_pause(after_runner["pause"], before_pause.shared_until, after_cutoff)
+
         combined_open_launch_refusals = _open_launch_refusals(combined_launches)
         combined_open_launch_refusal = _select_open_launch_refusal(
             combined_open_launch_refusals, after_bindings.get((repo, runner)),
@@ -788,13 +829,19 @@ def compare_recovery(
         combined_service = dict(after_runner["service"])
         if combined_open_launch_refusals:
             combined_service["refusal_open"] = True
-        if combined_limit["capped"] == "yes" or (
-            isinstance(combined_limit["retry_at"], (int, float)) and combined_limit["retry_at"] > after_cutoff
+        shared_pause_active = (
+            isinstance(combined_pause["shared_until"], (int, float))
+            and combined_pause["shared_until"] > after_cutoff
+        )
+        if (
+            combined_limit["capped"] == "yes"
+            or (isinstance(combined_limit["retry_at"], (int, float)) and combined_limit["retry_at"] > after_cutoff)
+            or shared_pause_active
         ):
             combined_service["eligible"] = "no"
 
         combined_next_retry = _next_retry(
-            after_runner["pause"],
+            combined_pause,
             combined_limit,
             combined_service,
             unavailable_readers=unavailable,
@@ -842,7 +889,7 @@ def compare_recovery(
                 unavailable_readers=unavailable,
                 unknown_readers=unknown_readers,
                 recovery_status="unrecovered",
-                pause=after_runner["pause"],
+                pause=combined_pause,
                 limit=combined_limit,
                 service=combined_service,
                 evidence_quality=after_runner["evidence_quality"],
@@ -854,13 +901,23 @@ def compare_recovery(
             status = "unverified"
             declared_recovered = False
             escalation = None
-            after_action = after_runner["next_action"]
-            if after_action["code"] != "none":
-                next_action = after_action
-            elif unknown_readers:
-                next_action = _action("collect-missing-evidence")
-            else:
-                next_action = _action("await-natural-run")
+            unverified_recovery = (
+                "accepted-stall"
+                if after_runner["recovery"]["status"] == "accepted-stall"
+                else "unverified"
+            )
+            next_action = _select_next_action(
+                unavailable_readers=unavailable,
+                unknown_readers=unknown_readers,
+                recovery_status=unverified_recovery,
+                pause=combined_pause,
+                limit=combined_limit,
+                service=combined_service,
+                evidence_quality=after_runner["evidence_quality"],
+                limit_refusal_open=combined_limit_open,
+                open_launch_refusal=combined_open_launch_refusal,
+                cutoff=after_cutoff,
+            )
 
         checklist[runner] = {
             "status": status,
