@@ -37,12 +37,16 @@ cannot be `verified`. Receipt prose never stands in for a dependency run.
 
 ## How do we check a frozen parent export?
 
-Run `python3 scripts/parent_verification_report.py --export export.json --project notes`
-with the expected project ID. The [offline check](../scripts/parent_verification_report.py)
-defaults to the export time. Use `--as-of 2026-11-30T12:00:00Z` to include
-events through an earlier UTC cutoff. The check refuses a cutoff after the
-export. `provenance.as_of_excluded` counts each list entry created or observed
-after the cutoff once, plus each close or merge undone on retained records.
+Run `env -u ORCH_DB python3 scripts/parent_verification_report.py --export export.json --project notes`
+with the expected project ID (optional `--as-of` UTC cutoff, defaulting to `exported_at`,
+and `--digest` to pin `provenance.input_digest` for the full export before cutoff).
+The [offline reader](../scripts/parent_verification_report.py) opens no database or network,
+refuses mismatched projects, cutoffs after the export, forbidden prompt/identity fields,
+private paths, secrets, and unsafe output (exit 2 on stderr without disclosing paths),
+and counts dropped or undone post-cutoff events in `provenance.as_of_excluded`.
+See the [parent verification architecture doc](../docs/architecture/parent-verification.md)
+for the schema, refusal table, and contrast guarantees, and the
+[export and CLI tests](../tests/test_parent_verification_report.py) for subprocess and digest replay proof.
 
 An issue can carry a nonblank `slice_id` and a `pr` object with a positive
 integer `number` and an optional UTC `merged_at`. Omit `merged_at` for an
@@ -106,12 +110,6 @@ and `gaps`. The
 [lifecycle replay test](../tests/test_parent_verification_report.py) replays a
 `redacted-tracker-export` from intake to combined acceptance. It breaks each
 stage in turn and checks which handoff is reported first.
-
-Save `provenance.input_digest` and pass it back with `--digest` to check the
-same full export at any cutoff. The
-[export tests](../tests/test_parent_verification_report.py) cover both comment
-sources and show that reordering JSON keys preserves the digest while editing
-a comment changes it.
 
 ## How do we score the seven-day parent cohort?
 
