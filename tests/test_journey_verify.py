@@ -1874,3 +1874,287 @@ def test_changed_base_never_reuses_a_finished_comparison(tmp_path, offline):
     append_ledger(mixed, _ledger_started(eid, 2, base=":".join(["d" * 8] * 5)))
     with pytest.raises(Refused, match="^invalid-ledger$"):
         load_ledger(mixed, project="shop")
+
+
+def test_missing_adapter_unavailable_prerequisite_and_incomplete_stay_visible(tmp_path, offline, capsys):
+    vague_head = replace(SUBJECT, head="c" * 40)
+    raw = _batch(
+        _verified_candidate(parent="7001", journey="cart.ok", dependencies=("local",)),
+        _verified_candidate(parent="7002", journey="cart.mail", dependencies=("mail",)),
+        _verified_candidate(parent="7003", journey="cart.vague", subject=vague_head),
+        _held_candidate(journey="cart.held", implementation="pending", required_qa="pending"),
+        _verified_candidate(parent="7001", journey="cart.ok", dependencies=("local",), required_qa="queued"),
+    )
+    batch_file = tmp_path / "batch.json"
+    batch_file.write_text(json.dumps(raw, sort_keys=True), encoding="utf-8")
+
+    def perform(target, step):
+        if target.revision == vague_head.head:
+            return journey_run.Effect("read", step)
+        return journey_run.Effect("read", f"ok:{step}", artifact=b"proof")
+
+    adapter = _RunAdapter("shop-local", perform=perform)
+    catalog = AdapterCatalog.from_adapters([RegisteredAdapter("shop", adapter, frozenset({"local"}))])
+    out = tmp_path / "out"
+
+    assert main(
+        ["run", "--batch", str(batch_file), "--out", str(out), "--rehearsal", "--adapter", "shop=shop-local"],
+        catalog=catalog,
+    ) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    check_output(captured.out)
+    first = json.loads(captured.out)
+    assert first == _results(out)
+
+    ok_row, mail_row, vague_row, held_row, dup_row = first["entries"]
+    assert (ok_row["journey"], ok_row["execution"], ok_row["verdict"], ok_row["completed"]) == (
+        "cart.ok", "executed", "supported", True,
+    )
+    assert ok_row["attempt"] == 1 and ok_row["incomplete_reasons"] == []
+    assert (mail_row["journey"], mail_row["execution"], mail_row["verdict"], mail_row["completed"]) == (
+        "cart.mail", "executed", "unavailable(mail)", False,
+    )
+    assert mail_row["unavailable"] == ["mail"] and mail_row["incomplete_reasons"] == ["missing-dependency"]
+    assert (vague_row["journey"], vague_row["execution"], vague_row["verdict"], vague_row["completed"]) == (
+        "cart.vague", "executed", "inconclusive", False,
+    )
+    assert vague_row["complete"] is True and vague_row["incomplete_reasons"] and vague_row["artifacts_verified"] == 0
+    assert (held_row["status"], held_row["execution"], held_row["reason"], held_row["verdict"]) == (
+        "held", "held", "pending-implementation", None,
+    )
+    assert (dup_row["status"], dup_row["execution"], dup_row["reason"], dup_row["verdict"]) == (
+        "duplicate", "duplicate", "duplicate-event", None,
+    )
+    expected_unresolved = sorted([mail_row["event_id"], vague_row["event_id"]])
+    assert first["unresolved_incomplete"] == expected_unresolved
+    assert first["counts"] == {
+        "total": 5, "eligible": 3, "held": 1, "duplicate": 1, "executed": 3, "already_finished": 0,
+        "missing_adapter": 0, "completed": 1, "incomplete": 2,
+        "verdicts": {"inconclusive": 1, "supported": 1, "unavailable(mail)": 1},
+    }
+    assert _reconciles(first["counts"])
+
+    opens_after_first = len(adapter.opens)
+    unbound_out = tmp_path / "unbound"
+    assert main(["run", "--batch", str(batch_file), "--out", str(unbound_out), "--rehearsal"], catalog=catalog) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    check_output(captured.out)
+    unbound = json.loads(captured.out)
+    assert unbound == _results(unbound_out)
+    for row in unbound["entries"][:3]:
+        assert row["execution"] == "missing-adapter" and row["verdict"] == "unavailable(adapter)"
+        assert row["unavailable"] == ["adapter"] and row["incomplete_reasons"] == ["no-adapter"]
+        assert row["attempt"] is None and row["completed"] is False
+    assert unbound["counts"]["missing_adapter"] == 3 and unbound["counts"]["incomplete"] == 3
+    assert _reconciles(unbound["counts"]) and unbound["provenance"]["adapter"] is None
+    assert not (unbound_out / "ledger.jsonl").exists() and len(adapter.opens) == opens_after_first
+
+    ok_lines_before = [line for line in _ledger_lines(out) if json.loads(line)["event_id"] == ok_row["event_id"]]
+    assert main(
+        ["run", "--batch", str(batch_file), "--out", str(out), "--rehearsal", "--adapter", "shop=shop-local"],
+        catalog=catalog,
+    ) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    rerun = json.loads(captured.out)
+    assert rerun == _results(out)
+    ok_again, mail_again, vague_again, _, _ = rerun["entries"]
+    assert (ok_again["execution"], ok_again["attempt"], ok_again["verdict"], ok_again["prior_incomplete_attempts"]) == (
+        "already-finished", 1, "supported", [],
+    )
+    ok_lines_after = [line for line in _ledger_lines(out) if json.loads(line)["event_id"] == ok_row["event_id"]]
+    assert ok_lines_after == ok_lines_before
+    assert adapter.opens[opens_after_first:]
+    assert all(target.revision == vague_head.head for target, _, _ in adapter.opens[opens_after_first:])
+    for row in (mail_again, vague_again):
+        assert row["execution"] == "executed" and row["attempt"] == 2 and row["prior_incomplete_attempts"] == [1]
+    assert rerun["unresolved_incomplete"] == expected_unresolved
+    assert rerun["counts"]["already_finished"] == 1 and rerun["counts"]["executed"] == 2
+    assert _reconciles(rerun["counts"])
+
+
+def test_never_runs_another_projects_adapter_as_fallback(tmp_path, offline, capsys):
+    raw = _batch(_verified_candidate(journey="cart.1"))
+    batch_file = tmp_path / "batch.json"
+    batch_file.write_text(json.dumps(raw, sort_keys=True), encoding="utf-8")
+
+    shop_adapter = _RunAdapter("shop-local")
+    other_adapter = _RunAdapter("other-local")
+    catalog = AdapterCatalog.from_adapters([
+        RegisteredAdapter("shop", shop_adapter, frozenset({"local"})),
+        RegisteredAdapter("other", other_adapter, frozenset({"local"})),
+    ])
+
+    other_out = tmp_path / "other-binding"
+    assert main(
+        ["run", "--batch", str(batch_file), "--out", str(other_out), "--rehearsal", "--adapter", "other=other-local"],
+        catalog=catalog,
+    ) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload == _results(other_out)
+    assert all(e["execution"] == "missing-adapter" for e in payload["entries"] if e["status"] == "eligible")
+    assert payload["counts"]["missing_adapter"] == payload["counts"]["eligible"] == 1
+    assert _reconciles(payload["counts"]) and not (other_out / "ledger.jsonl").exists()
+    assert other_adapter.opens == [] and shop_adapter.opens == []
+
+    foreign_out = tmp_path / "foreign-binding"
+    assert main(
+        ["run", "--batch", str(batch_file), "--out", str(foreign_out), "--rehearsal", "--adapter", "shop=other-local"],
+        catalog=catalog,
+    ) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err.strip() == "refused: foreign-adapter"
+    assert not foreign_out.exists() and other_adapter.opens == [] and shop_adapter.opens == []
+
+    mismatch_out = tmp_path / "project-mismatch"
+    assert main(
+        [
+            "run", "--batch", str(batch_file), "--out", str(mismatch_out), "--rehearsal",
+            "--project", "other", "--adapter", "other=other-local",
+        ],
+        catalog=catalog,
+    ) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err.strip() == "refused: project-mismatch"
+    assert not mismatch_out.exists() and other_adapter.opens == [] and shop_adapter.opens == []
+
+    sub_out = tmp_path / "subprocess-default-catalog"
+    proc = subprocess.run(
+        [
+            sys.executable, str(ROOT / "scripts" / "journey_verify.py"), "run",
+            "--batch", str(batch_file), "--out", str(sub_out), "--rehearsal", "--adapter", "shop=shop-local",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 2
+    assert proc.stdout == "" and proc.stderr.strip() == "refused: unknown-adapter"
+    assert not sub_out.exists()
+
+
+def test_run_cli_prints_checked_summary_and_refuses_invalid_invocations(tmp_path, offline, capsys):
+    raw = _batch(
+        _verified_candidate(created_at=CUTOFF, merged_at=EXPORTED, implementation="integrated", required_qa="queued"),
+        _verified_candidate(created_at=EXPORTED, journey="cart.2"),
+    )
+    batch_file = tmp_path / "batch.json"
+    batch_file.write_text(json.dumps(raw, sort_keys=True), encoding="utf-8")
+    digest = input_digest(raw)
+
+    adapter = _RunAdapter("shop-local")
+    catalog = AdapterCatalog.from_adapters([RegisteredAdapter("shop", adapter, frozenset({"local"}))])
+    out = tmp_path / "out"
+    base_args = [
+        "run", "--batch", str(batch_file), "--out", str(out), "--rehearsal",
+        "--adapter", "shop=shop-local", "--project", "shop",
+        "--as-of", CUTOFF, "--digest", digest, "--protocol-version", "journey-verify/1",
+    ]
+    assert main(base_args, catalog=catalog) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    check_output(captured.out)
+    first = json.loads(captured.out)
+    assert first == _results(out)
+    assert first["provenance"]["as_of"] == CUTOFF
+    assert first["provenance"]["as_of_excluded"] == 2
+    assert first["provenance"]["input_digest"] == digest
+    assert first["provenance"]["mode"] == "offline-rehearsal"
+    assert first["provenance"]["scope"] == "control"
+    assert first["provenance"]["rehearsal"] is True
+    assert first["provenance"]["adapter"] == "shop-local"
+    assert first["provenance"]["protocol_version"] == "journey-verify/1"
+    assert first["entries"][0]["merged_at"] is None
+    assert first["counts"]["eligible"] == 1 and first["counts"]["executed"] == 1 and _reconciles(first["counts"])
+
+    ledger_bytes = (out / "ledger.jsonl").read_bytes()
+    opens_before = len(adapter.opens)
+    assert main(base_args, catalog=catalog) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    second = json.loads(captured.out)
+    assert second == _results(out)
+    assert second["counts"]["already_finished"] == second["counts"]["eligible"] == 1
+    assert second["counts"]["executed"] == 0
+    assert (out / "ledger.jsonl").read_bytes() == ledger_bytes and len(adapter.opens) == opens_before
+
+    new_head_raw = _batch(_verified_candidate(subject=replace(SUBJECT, head="c" * 40)))
+    new_head_file = tmp_path / "new-head.json"
+    new_head_file.write_text(json.dumps(new_head_raw, sort_keys=True), encoding="utf-8")
+    assert main(
+        ["run", "--batch", str(new_head_file), "--out", str(out), "--rehearsal", "--adapter", "shop=shop-local"],
+        catalog=catalog,
+    ) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    fresh = json.loads(captured.out)
+    assert fresh == _results(out)
+    (fresh_entry,) = fresh["entries"]
+    assert (fresh_entry["execution"], fresh_entry["attempt"], fresh_entry["completed"]) == ("executed", 1, True)
+    assert fresh_entry["event_id"] != first["entries"][0]["event_id"]
+
+    script_path = ROOT / "scripts" / "journey_verify.py"
+    sub_out = tmp_path / "out-sub"
+    proc = subprocess.run(
+        [sys.executable, str(script_path), "run", "--batch", str(batch_file), "--out", str(sub_out), "--rehearsal"],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stderr == ""
+    check_output(proc.stdout)
+    sub_payload = json.loads(proc.stdout)
+    assert sub_payload == _results(sub_out)
+    assert [e["execution"] for e in sub_payload["entries"]] == ["missing-adapter", "missing-adapter"]
+
+    bad_utf8 = tmp_path / "bad.bin"
+    bad_utf8.write_bytes(b"\xff\xfe")
+    refused_out = tmp_path / "never-created"
+    invalid_cases = [
+        (["run", "--batch", str(batch_file), "--out", str(refused_out)], "rehearsal-required"),
+        (["run", "--batch", str(batch_file), "--out", str(ROOT / "journey-out"), "--rehearsal"], "unsafe-output-dir"),
+        (["run", "--batch", str(batch_file), "--out", "", "--rehearsal"], "unsafe-output-dir"),
+        (
+            [
+                "run", "--batch", str(batch_file), "--out", str(refused_out), "--rehearsal",
+                "--protocol-version", "journey verify/1",
+            ],
+            "invalid-protocol",
+        ),
+        (
+            ["run", "--batch", str(batch_file), "--out", str(refused_out), "--rehearsal", "--digest", "0" * 16],
+            "digest-mismatch",
+        ),
+        (["run", "--batch", str(tmp_path / "missing.json"), "--out", str(refused_out), "--rehearsal"], "unreadable"),
+        (["run", "--batch", str(bad_utf8), "--out", str(refused_out), "--rehearsal"], "unreadable"),
+        (
+            ["run", "--batch", str(batch_file), "--out", str(refused_out), "--rehearsal", "--adapter", "shop"],
+            "invalid-adapter-binding",
+        ),
+        (
+            [
+                "run", "--batch", str(batch_file), "--out", str(refused_out), "--rehearsal",
+                "--adapter", "shop=shop-local", "--adapter", "shop=shop-local",
+            ],
+            "duplicate-adapter-binding",
+        ),
+    ]
+    for argv, reason in invalid_cases:
+        assert main(argv, catalog=catalog) == 2
+        captured = capsys.readouterr()
+        assert captured.out == "" and captured.err.strip() == f"refused: {reason}"
+    assert not refused_out.exists() and not (ROOT / "journey-out").exists()
+
+    sub_refused = subprocess.run(
+        [sys.executable, str(script_path), "run", "--batch", str(batch_file), "--out", str(refused_out)],
+        capture_output=True, text=True, check=False,
+    )
+    assert sub_refused.returncode == 2
+    assert sub_refused.stdout == "" and sub_refused.stderr.strip() == "refused: rehearsal-required"
+    assert not refused_out.exists()
+
+    with pytest.raises(SystemExit) as exc_info:
+        main(["run", "--batch", str(batch_file), "--rehearsal"], catalog=catalog)
+    assert exc_info.value.code == 2
+    assert capsys.readouterr().out == ""
