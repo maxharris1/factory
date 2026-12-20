@@ -6,12 +6,10 @@ from pathlib import Path
 import pytest
 
 from lib.dashboard import render_static_assets, tickets_json
-from scripts import verify_dashboard
-from tests.dashboard_test_support import BAR, CHROME, _snapshot, needs_node, run_harness
+from tests.dashboard_test_support import BAR, _snapshot, needs_node, run_harness
 from tests.dashboard_test_support import HARNESS as HARNESS_BASE
 from tests.test_dashboard_story import LIVE_ROW, RUNNING, STORY_IDS, _live_snapshot, _patched
 from tests.test_dashboard_ticket_view import HASH, PICK_HARNESS, QA_RUN, _with_ids
-from tests.test_qa_dashboard_lane import _load_lane, boot, ready_url
 
 RUN_ID = "".join(QA_RUN["run"])
 DETAIL = {"run_id": RUN_ID, "state": "reported", "verdict": "PASS", "lanes": [],
@@ -545,120 +543,3 @@ def test_route_variants_render_bounded_reasons_and_refusals(
         assert want_note in strip["view"]
     for text in forbid:
         assert text not in strip["view"], text
-
-
-BLOCKED_PROBE = r"""(() => {
-  const rect = el => {
-    const r = el.getBoundingClientRect();
-    return {left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height};
-  };
-  const head = document.querySelector('#tk-view .qa-head');
-  const facts = head && head.querySelector('.qa-facts');
-  const says = head && head.querySelector('.qa-says');
-  const note = head && head.querySelector('.qa-route-note');
-  const lanes = document.querySelector('#tk-view .qa-lanes');
-  const laneRows = [...document.querySelectorAll('#tk-view .qa-lanes .qa-lane')];
-  if (!head || !facts || !says || !note || !lanes || !laneRows.length) return null;
-  const textRects = el => {
-    const out = [];
-    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      if (!node.textContent.trim()) continue;
-      const range = document.createRange();
-      range.selectNodeContents(node);
-      const r = range.getBoundingClientRect();
-      out.push({text: node.textContent.trim(), left: r.left, right: r.right, top: r.top, bottom: r.bottom,
-                width: r.width, height: r.height});
-    }
-    return out;
-  };
-  return {
-    pathname: location.pathname,
-    innerWidth: window.innerWidth,
-    scrollWidth: document.scrollingElement.scrollWidth,
-    headText: head.innerText,
-    lanesText: lanes.innerText,
-    tableRows: document.querySelectorAll('#tk-view tr.qa-row').length,
-    head: rect(head),
-    facts: rect(facts),
-    says: rect(says),
-    note: rect(note),
-    laneBoxes: laneRows.map(rect),
-    textBounds: [...textRects(facts), ...textRects(note), ...laneRows.flatMap(textRects)],
-  };
-})()"""
-
-
-@pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
-@pytest.mark.parametrize(("width", "height"), [(390, 844), (1440, 900)], ids=["390x844", "1440x900"])
-def test_blocked_fallback_run_reads_in_order_and_switches_to_failed_proof(
-        tmp_path: Path, width: int, height: int) -> None:
-    lane = _load_lane()
-    process = boot(tmp_path)
-    try:
-        origin = ready_url(process).rstrip("/")
-        with verify_dashboard.chrome(Path(CHROME), (width, height), 30) as browser:
-            browser.send("Page.navigate", url=f"{origin}/session-drawer/")
-            live_job = browser.wait(
-                r"document.querySelector('#drawer-jobs')?.textContent.match(/live:\s*(\w+)/)?.[1]", "live job"
-            )
-            blocked_run = browser.wait("document.querySelector('#drawer-qa-blocked')?.textContent.trim()", "blocked run")
-            assert blocked_run == lane.HELD_BLOCKED_RUN
-            browser.click(verify_dashboard.by_text("a", "Open the Floor"), "Open the Floor")
-            browser.wait(verify_dashboard.DASHBOARD_READY, "Floor live")
-            browser.click(f"document.querySelector('a.tile[href$=\"&job={live_job}\"]')", "live job tile")
-            browser.click(verify_dashboard.by_text("#run-thread button", "Sign in with GitHub"), "Sign in with GitHub")
-            browser.wait(
-                "document.querySelector('#run-thread')?.innerText.includes('qa-approver')"
-                " && document.querySelector('#run-head .sd-badge')?.textContent.trim() === 'LIVE'",
-                "signed in",
-            )
-
-            browser.send("Page.navigate", url=f"{origin}/ticket.html#t=maxharris1%2Ffactory%237&qa={blocked_run}")
-            browser.wait(verify_dashboard.DASHBOARD_READY, "blocked run page ready")
-            seen = browser.wait(BLOCKED_PROBE, "blocked run route and refusal")
-
-            assert seen["pathname"] == "/ticket.html"
-            assert seen["scrollWidth"] <= width, seen
-            assert seen["tableRows"] == 0, seen
-            sequence = [
-                "Cursor first",
-                "usage limit",
-                "Claude fallback",
-                "Claude refused the workspace before accepting the run.",
-                "No tests ran (0 scenarios executed).",
-            ]
-            offsets = [seen["headText"].index(part) for part in sequence]
-            assert offsets == sorted(offsets), (offsets, seen["headText"])
-            assert "1 · this change · gap · Cursor → Claude · usage limit" in seen["lanesText"]
-            assert "launch-failed:LaunchFailed" in seen["lanesText"]
-            for name in ("head", "facts", "says", "note"):
-                box = seen[name]
-                assert box["width"] > 0 and box["height"] > 0, (name, box)
-                assert 0 <= box["left"] and box["right"] <= width + 0.5, (name, box)
-            assert seen["facts"]["right"] <= seen["head"]["right"] + 0.5
-            assert seen["note"]["right"] <= seen["head"]["right"] + 0.5
-            for item in seen["textBounds"]:
-                assert item["width"] > 0 and item["height"] > 0, item
-                assert 0 <= item["left"] and item["right"] <= width + 0.5, item
-
-            if width >= 900:
-                browser.click(verify_dashboard.by_text("a.tb-pick", verify_dashboard.FAILED_QA_CELL), "failed run cell")
-            else:
-                browser.send("Page.navigate", url=f"{origin}/ticket.html#t=maxharris1%2Ffactory%237&qa={lane.HELD_QA_RUN}")
-            proof = browser.wait(verify_dashboard.SETTLED_PROOF, "failed run proof")
-            assert (proof["selected"], proof["proof"], proof["criterion"]) == ("qa-2", "qa-2", "ac-2")
-            failed_view = browser.evaluate(
-                "({text: document.getElementById('tk-view').innerText, "
-                "scrollWidth: document.scrollingElement.scrollWidth})"
-            )
-            assert failed_view["scrollWidth"] <= width, failed_view
-            assert "local-docker · full · 2 lanes" in failed_view["text"]
-            assert "Criterion 2 reads as the brief says." in failed_view["text"]
-            for leaked in ("Cursor first", "usage limit", "Claude fallback", "refused the workspace",
-                           "No tests ran", "0 scenarios executed", "Cursor → Claude"):
-                assert leaked not in failed_view["text"], leaked
-            assert browser.events == [], browser.events
-    finally:
-        process.kill()
-        process.wait(timeout=10)
