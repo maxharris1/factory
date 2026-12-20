@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
+from dataclasses import replace
 from email.message import Message
 import errno
 import hashlib
@@ -10,6 +12,7 @@ import logging
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import time
 import traceback
 from typing import Any
@@ -19,6 +22,8 @@ import urllib.request
 import pytest
 
 from lib import qa_runners
+from lib.machines_yml import MachinesConfig
+from lib.qa_runners import cursor_cloud
 from lib.qa_runners import (
     ActivityEntry, AgentInfo, Lane, LaunchError, LaunchFailed, Launched, RunnerOutage, UsageLimit, submission_uncertain,
 )
@@ -35,9 +40,11 @@ from lib.qa_runners.cursor_cloud import (
 )
 from tests.cursor_api_fake import (
     CursorApiFake,
+    RECORDED_ENV_ID,
     RECORDED_INVALID_API_KEY_RESPONSE,
     RECORDED_UNKNOWN_ENV_RESPONSE,
 )
+from tests.test_qa_cloud import Lab, _Crash, _assignment_events, _enqueue_assigned, _set_backoff
 
 
 def _closed_local_base_url() -> str:
@@ -68,6 +75,11 @@ def _make_runner(
 def test_cursor_cloud_is_registered() -> None:
     assert RUNNER_NAME in qa_runners.registered()
     assert isinstance(qa_runners.create(RUNNER_NAME), CursorCloudRunner)
+
+
+def test_api_launch_permission_rejects_a_truthy_string() -> None:
+    with pytest.raises(LaunchFailed, match="allow_new_api_launches"):
+        CursorCloudRunner(allow_new_api_launches="false")
 
 
 def test_ping_succeeds_and_returns_api_version() -> None:
@@ -385,6 +397,217 @@ def _lane(**overrides: Any) -> Lane:
 
 def _launch_posts(fake: CursorApiFake) -> list[Any]:
     return [r for r in fake.requests if r.method == "POST" and r.path == "/v1/agents"]
+
+
+def _worker_cursor(
+    monkeypatch: pytest.MonkeyPatch, root: Path, fake: CursorApiFake, *,
+    path: str = "host", key: str | None = DEFAULT_KEY_ENV, limited: bool = False,
+) -> CursorCloudRunner:
+    monkeypatch.setenv(WORK_ROOT_ENV, str(root))
+    if key and key != DEFAULT_KEY_ENV:
+        monkeypatch.setenv(KEY_ENV_VAR, key)
+    else:
+        monkeypatch.delenv(KEY_ENV_VAR, raising=False)
+    if key:
+        monkeypatch.setenv(key, "test-cursor-key")
+    else:
+        monkeypatch.delenv(DEFAULT_KEY_ENV, raising=False)
+
+    def states(accounts: Sequence[str]) -> dict[str, qa_runners.AccountState]:
+        return {name: qa_runners.AccountState(limited=limited, score=0 if limited else 1) for name in accounts}
+
+    if path == "registry":
+        runner = qa_runners.create(RUNNER_NAME, states)
+    else:
+        runner = qa_runners.create_for_host(RUNNER_NAME, MachinesConfig() if path == "host" else None, states)
+    assert isinstance(runner, CursorCloudRunner)
+    runner.config = replace(runner.config, api_base=fake.base_url)
+    return runner
+
+
+@pytest.mark.parametrize("path", ["host", "no-machines", "registry"])
+@pytest.mark.parametrize("key", [DEFAULT_KEY_ENV, "CUSTOM_CURSOR_KEY", None])
+@pytest.mark.parametrize("model", ["grok-4", "composer-2", None])
+def test_worker_created_cursor_runner_refuses_new_api_launches_before_and_after_cap_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, key: str | None, model: str | None,
+) -> None:
+    params = (("reasoning", "high"),) if model == "grok-4" else ()
+    for limited in (True, False):
+        with CursorApiFake() as fake:
+            if limited:
+                fake.queue_response(400, {"code": "usage_limit_exceeded"})
+            runner = _worker_cursor(monkeypatch, tmp_path, fake, path=path, key=key, limited=limited)
+            lane = _lane(lane_id=f"fresh-{limited}", model=model, model_params=params)
+            for call in (lambda: runner.launch(lane), runner.ping):
+                error = _capture_error(call)
+                assert [(r.method, r.path) for r in fake.requests] == []
+                assert isinstance(error, RunnerOutage) and not submission_uncertain(error)
+                reason = str(error)
+                assert reason == cursor_cloud.METERED_API_LAUNCH_DISABLED_REASON
+                assert 0 < len(reason) <= cursor_cloud._MAX_ERROR_DETAIL_CHARS
+                assert "test-cursor-key" not in reason and "authorization" not in reason.lower()
+                assert not cursor_cloud._USAGE_PATTERN.search(reason)
+            assert not list((tmp_path / "lanes").glob("*.json"))
+
+
+@pytest.mark.parametrize("restart", ["launching", "running"])
+def test_worker_created_cursor_runner_adopts_observes_and_stops_existing_attempt_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restart: str,
+) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=(RUNNER_NAME,))
+    lab.silent.add((0, 1))
+    lab.enqueue(ids=1, runner=RUNNER_NAME)
+    with CursorApiFake(expected_key="test-cursor-key") as fake:
+        legacy = _make_runner(fake.base_url, work_root=tmp_path)
+        if restart == "launching":
+            def crash_after_receipt(lane: Lane) -> Launched:
+                legacy.launch(lane)
+                raise _Crash()
+
+            monkeypatch.setattr(lab.fakes[RUNNER_NAME], "launch", crash_after_receipt)
+            with pytest.raises(_Crash):
+                lab.tick()
+        else:
+            lab.worker.runners = {RUNNER_NAME: legacy}
+            lab.tick()
+        [(lane_id, called)] = lab.run.rows("SELECT lane_id, launch_called_at FROM qa_lanes WHERE state = ?", restart)
+        assert len(_launch_posts(fake)) == 1
+        marker = _lane_marker(tmp_path, lane_id)
+        modified = marker.stat().st_mtime_ns
+        fake.clear_requests()
+        runner = _worker_cursor(monkeypatch, tmp_path, fake)
+        adopted = runner.launch(_lane(lane_id=lane_id))
+        assert adopted.adopted is True
+        agent_id = adopted.agent_id
+        assert fake.requests == [] and marker.stat().st_mtime_ns == modified
+
+        lab.worker = lab.new_worker()
+        lab.worker.runners = {RUNNER_NAME: runner}
+        lab.run.now[0] += 1
+        lab.tick()
+        assert lab.run.rows("SELECT agent_id, launch_called_at FROM qa_lanes WHERE state = 'running'") == [
+            (agent_id, called)
+        ]
+        lab.tick()
+        assert any(r.path == f"/v1/agents/{agent_id}/runs/{fake.latest_run_id(agent_id)}" for r in fake.requests)
+        assert runner.status(agent_id) == "running"
+        assert runner.describe(agent_id) == AgentInfo(RECORDED_ENV_ID, API_VERSION)
+        fake.set_conversation(agent_id, [_assistant("msg", "still running")])
+        assert runner.activity(agent_id) == [ActivityEntry("msg", "assistant", "still running")]
+        lab.run.now[0] += 300
+        lab.tick()
+        assert fake.cancel_statuses == [200] and runner.status(agent_id) == "ended"
+        assert _launch_posts(fake) == []
+
+
+@pytest.mark.parametrize("receipt", ['{"state":"submitting"}', "{"])
+def test_worker_created_cursor_runner_preserves_unresolved_send_without_new_attempt_or_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, receipt: str,
+) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=(RUNNER_NAME, "claude-cloud"), gate="block")
+    job = lab.enqueue(ids=1, runner=RUNNER_NAME)
+    lab.fakes[RUNNER_NAME].launch_errors.append(_Crash())
+    with pytest.raises(_Crash):
+        lab.tick()
+    [(lane_id,)] = lab.run.rows("SELECT lane_id FROM qa_lanes WHERE launch_called_at IS NOT NULL")
+    marker = _lane_marker(tmp_path, lane_id)
+    marker.parent.mkdir()
+    marker.write_text(receipt)
+    with CursorApiFake() as fake:
+        runner = _worker_cursor(monkeypatch, tmp_path, fake)
+        with pytest.raises(RunnerOutage) as caught:
+            runner.launch(_lane(lane_id=lane_id))
+        assert submission_uncertain(caught.value)
+        lab.worker = lab.new_worker()
+        lab.worker.runners = {**lab.fakes, RUNNER_NAME: runner}
+        lab.tick(3)
+        assert fake.requests == [] and marker.read_text() == receipt
+    assert lab.run.rows("SELECT runner, attempt, state, reason FROM qa_lanes") == [
+        (RUNNER_NAME, 1, "gap", "launch-unresolved:RunnerOutage")
+    ]
+    assert not lab.fakes["claude-cloud"].launched and not _assignment_events(lab, job, "qa-runner-moved")
+    assert lab.header()["result"] == "BLOCKED" and "PASS" not in lab.only_comment()
+
+
+@pytest.mark.parametrize("assigned", [False, True])
+def test_worker_fresh_cursor_lanes_use_approved_alternative(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, assigned: bool,
+) -> None:
+    order = (RUNNER_NAME, "claude-cloud")
+    lab = Lab(tmp_path, lanes=1, runners=order, shares_usage_with=dict.fromkeys(order, "shared"))
+    lab.silent.add((0, 1))
+    jobs = [
+        _enqueue_assigned(lab, ticket, *order) if assigned else lab.enqueue(ids=1, runner=RUNNER_NAME, ticket=ticket)
+        for ticket in ("801", "802", "803")
+    ]
+    with CursorApiFake() as fake:
+        lab.worker.runners = {**lab.fakes, RUNNER_NAME: _worker_cursor(monkeypatch, tmp_path, fake)}
+        lab.tick(3)
+        assert fake.requests == []
+    reasons = []
+    for job in jobs:
+        [move] = _assignment_events(lab, job, "qa-runner-moved")
+        assert move["from"] == RUNNER_NAME and move["to"] == "claude-cloud"
+        reasons.append(move["reason"])
+    assert sorted(reasons) == ["backoff", "backoff", "launch-outage"]
+    assert len(lab.fakes["claude-cloud"].launched) == 3
+    assert not lab.worker._usage_limited_until and not lab.posted
+
+
+@pytest.mark.parametrize("backup", [False, True])
+def test_worker_fresh_cursor_lanes_avoid_api_calls_and_quota_storm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backup: bool,
+) -> None:
+    order = (RUNNER_NAME, "claude-cloud") if backup else (RUNNER_NAME,)
+    lab = Lab(tmp_path, lanes=1, runners=order, shares_usage_with={RUNNER_NAME: "cursor"})
+    if backup:
+        _set_backoff(lab, "claude-cloud", seconds=3600)
+        job = lab.enqueue(ids=1, runner=RUNNER_NAME)
+    else:
+        job = _enqueue_assigned(lab, "804", RUNNER_NAME)
+    with CursorApiFake() as fake:
+        lab.worker.runners = {**lab.fakes, RUNNER_NAME: _worker_cursor(monkeypatch, tmp_path, fake)}
+        start = lab.run.now[0]
+        for failures in range(1, 6):
+            now = start + (failures - 1) * 300
+            lab.run.now[0] = now
+            lab.tick(3)
+            assert lab.run.rows("SELECT failures, last_error FROM qa_runner_failures") == [(failures, "RunnerOutage")]
+            assert lab.run.rows("SELECT until FROM qa_runner_backoff WHERE runner = ?", RUNNER_NAME) == [
+                (now + (3600 if failures == 5 else 300),)
+            ]
+        lab.run.now[0] += 300
+        lab.tick()
+        assert fake.requests == []
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("queued",)]
+    assert lab.run.rows("SELECT detail FROM job_events WHERE event = 'qa-requeued'") == [
+        ("cursor-cloud:RunnerOutage",)
+    ] * 5
+    reasons = _assignment_events(lab, job, "qa-unserved")[0]["reasons"]
+    assert reasons[RUNNER_NAME] == "launch-outage"
+    if backup:
+        assert reasons["claude-cloud"] == "backoff"
+    assert not lab.worker._usage_limited_until and not lab.posted
+    assert not lab.run.rows("SELECT 1 FROM job_events WHERE detail LIKE '%UsageLimit%' OR detail LIKE '%usage-limit%'")
+
+
+def test_operations_guide_documents_cursor_api_refusal_and_readonly_zero_launch_check(tmp_path: Path) -> None:
+    guide = (Path(__file__).parents[1] / "knowledge-base/OPERATIONS.md").read_text()
+    section = guide.split("## Cursor QA metered API launch refusal")[1].split("\n## ")[0]
+    for term in ("RunnerOutage", "launch-outage", "cap reset", "REST", "launch-unresolved", "read-only",
+                 "ORCH_QA_CURSOR_WORK_ROOT", "job_events"):
+        assert term in section
+    query = section.split("```sql\n")[1].split("```")[0]
+    db = tmp_path / "snapshot.db"
+    with closing(sqlite3.connect(db, isolation_level=None)) as fixture:
+        fixture.execute("CREATE TABLE qa_lanes (runner, agent_id, launch_called_at, started_at)")
+        fixture.executemany("INSERT INTO qa_lanes VALUES (?, ?, ?, ?)", [
+            (RUNNER_NAME, "old", 99, 101), (RUNNER_NAME, None, 101, 101), ("claude-cloud", "other", 101, 101),
+        ])
+        with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as snapshot:
+            assert snapshot.execute(query, {"DEPLOY_TS": 100}).fetchone() == (0,)
+            fixture.execute("INSERT INTO qa_lanes VALUES ('cursor-cloud', 'new', 100, 101)")
+            assert snapshot.execute(query, {"DEPLOY_TS": 100}).fetchone() == (1,)
 
 
 @pytest.mark.parametrize("nested", [False, True], ids=["top-level", "nested"])
