@@ -99,11 +99,20 @@ STOP_KEYS: frozenset[str] = frozenset({"stop_reply", "stop_observed_at"})
 _STOP_SERIALIZED_KEYS: frozenset[str] = SERIALIZED_KEYS | STOP_KEYS
 _POOL_MEMBER_STOP_KEYS: frozenset[str] = _POOL_MEMBER_KEYS | STOP_KEYS
 POOL_MEMBER = re.compile(r"^[0-9a-f]{10}\.[0-9a-f]{10}$")
-START_KEYS: frozenset[str] = frozenset({"heartbeat_at", "uploads", "provider_state", "provider_state_at"})
+START_KEYS: frozenset[str] = frozenset({
+    "heartbeat_at", "uploads", "provider_state", "provider_state_at", "startup_offer",
+})
 
 ProviderStateName = Literal["queued", "running", "finished", "failed", "not-started"]
 PROVIDER_STATES: tuple[ProviderStateName, ...] = get_args(ProviderStateName)
 StartClass = Literal["never-started", "start-unconfirmed", "started-then-stalled", "started"]
+StartupOffer = Literal["requested", "omitted:argument-cap", "not-offered", "unknown"]
+STARTUP_OFFERS: tuple[StartupOffer, ...] = get_args(StartupOffer)
+StartupEvidence = Literal[
+    "confirmed", "omitted", "not-offered", "read-empty", "rejected", "unreadable", "interrupted", "unknown",
+]
+STARTUP_EVIDENCE_CLASSES: tuple[StartupEvidence, ...] = get_args(StartupEvidence)
+RetentionStatus = Literal["complete", "incomplete"]
 
 _OBSERVER_PRIORITY: Mapping[ObserverState | None, int] = MappingProxyType({
     "available": 0,
@@ -203,8 +212,11 @@ class LaneProgress:
     heartbeat_at: float | None = None
     uploads: Mapping[str, Upload] = field(default_factory=lambda: MappingProxyType({}))
     provider: ProviderState | None = None
+    startup_offer: StartupOffer = "unknown"
 
     def __post_init__(self) -> None:
+        if self.startup_offer not in STARTUP_OFFERS:
+            raise ValueError(f"invalid startup offer: {self.startup_offer!r}")
         if self.observer not in _OBSERVER_PRIORITY:
             raise ValueError(f"invalid observer state: {self.observer!r}")
         if self.stop is not None and not isinstance(self.stop, StopReply):
@@ -565,6 +577,8 @@ def _serialize(progress: LaneProgress) -> dict[str, object]:
     if progress.provider is not None:
         payload["provider_state"] = progress.provider.state
         payload["provider_state_at"] = progress.provider.observed_at
+    if progress.startup_offer != "unknown":
+        payload["startup_offer"] = progress.startup_offer
     return payload
 
 
@@ -661,9 +675,14 @@ def _parse_payload(
             heartbeat_at=_parse_heartbeat_at(raw),
             uploads=_parse_uploads(raw.get("uploads")),
             provider=provider_state(raw.get("provider_state"), raw.get("provider_state_at")),
+            startup_offer=_parse_startup_offer(raw.get("startup_offer")),
         ),
         None,
     )
+
+
+def _parse_startup_offer(raw: object) -> StartupOffer:
+    return raw if isinstance(raw, str) and raw in STARTUP_OFFERS else "unknown"
 
 
 GapCause = Literal["list-failed", "fetch-failed", "poll-missed"]
@@ -956,6 +975,53 @@ def with_final(record: ObservationRecord, at: float, outcome: FinalOutcome) -> O
     return replace(record, final=FinalProbe(at, outcome))
 
 
+_UNCONFIRMED_FINAL_OUTCOMES: frozenset[FinalOutcome] = frozenset({"unfinished", "not-read"})
+
+
+def settle_final(record: ObservationRecord, at: float, outcome: FinalOutcome) -> ObservationRecord:
+    """Keep the first confirmed final; only a same-or-later probe may replace an unconfirmed one."""
+    candidate = FinalProbe(at, outcome)
+    existing = record.final
+    if existing is not None and (
+        candidate.at < existing.at
+        or existing.outcome not in _UNCONFIRMED_FINAL_OUTCOMES
+        or candidate == existing
+    ):
+        return record
+    return replace(record, final=candidate)
+
+
+def startup_evidence(progress: LaneProgress, observation: ObservationRecord | None = None) -> StartupEvidence:
+    """Say why startup milestones are absent without claiming the lane never started."""
+    if _STARTUP_MILESTONES.intersection(progress.observed):
+        return "confirmed"
+    if progress.startup_offer == "omitted:argument-cap":
+        return "omitted"
+    if progress.startup_offer == "not-offered":
+        return "not-offered"
+    if observation is None or observation.attempt != progress.attempt:
+        return "unknown"
+    counts = observation.counts
+    final = None if observation.final is None else observation.final.outcome
+    if final == "unfinished":
+        return "interrupted"
+    if final in ("list-failed", "fetch-failed"):
+        return "unreadable"
+    if final == "rejected":
+        return "rejected"
+    if final == "no-new-receipt":
+        return "rejected" if counts.get("rejected", 0) > 0 else "read-empty"
+    if observation.last_failure in ("list-failed", "fetch-failed"):
+        return "unreadable"
+    if counts.get("rejected", 0) > 0:
+        return "rejected"
+    if counts.get("listed-empty", 0) > 0:
+        return "read-empty"
+    if counts.get("list-failed", 0) > 0 or counts.get("fetch-failed", 0) > 0:
+        return "unreadable"
+    return "unknown"
+
+
 def _serialize_observation(record: ObservationRecord) -> dict[str, object]:
     payload: dict[str, object] = {
         "schema": 3,
@@ -1062,15 +1128,17 @@ class HeartbeatRecord:
 
 
 def fold_heartbeat_read(record: HeartbeatRecord, now: float, outcome: HeartbeatRead) -> HeartbeatRecord:
-    last_read = HeartbeatLastRead(now, outcome)
+    candidate = HeartbeatLastRead(now, outcome)
+    delayed = record.last_read is not None and candidate.at < record.last_read.at
+    last_read = record.last_read if delayed else candidate
     counts = dict(record.counts)
     counts[outcome] = min(COUNT_CAP, counts.get(outcome, 0) + 1)
     first_seen_at = record.first_seen_at
     first_miss_at = record.first_miss_at
     if outcome == "valid":
-        first_seen_at = last_read.at if first_seen_at is None else first_seen_at
+        first_seen_at = candidate.at if first_seen_at is None else first_seen_at
     elif first_seen_at is None and first_miss_at is None:
-        first_miss_at = last_read.at
+        first_miss_at = candidate.at
     return replace(
         record,
         counts=counts,
@@ -1212,6 +1280,7 @@ def _changed(disk: LaneProgress | None, updated: LaneProgress) -> bool:
         or updated.heartbeat_at != disk.heartbeat_at
         or updated.uploads != disk.uploads
         or updated.provider != disk.provider
+        or updated.startup_offer != disk.startup_offer
     )
 
 
@@ -1402,7 +1471,10 @@ class ProgressRecorder:
 
     def record_final(self, attempt: Attempt, at: float, outcome: FinalOutcome) -> ObservationRecord | None:
         record = self._read_observation(attempt)
-        return None if record is None else self._save_observation(with_final(record, at, outcome))
+        if record is None:
+            return None
+        updated = settle_final(record, at, outcome)
+        return record if updated == record else self._save_observation(updated)
 
     def heartbeat_path(self, attempt: Attempt) -> Path:
         return self.root / "heartbeat" / self.path_for(attempt).name
@@ -1427,6 +1499,24 @@ class ProgressRecorder:
 
     def record_heartbeat_read(self, attempt: Attempt, now: float, outcome: HeartbeatRead) -> HeartbeatRecord:
         return self._save_heartbeat(fold_heartbeat_read(self.load_heartbeat(attempt), now, outcome))
+
+    def retention(self, attempt: Attempt) -> RetentionStatus:
+        try:
+            if self._read_disk(attempt, activity_observable=True, strict=True) is None:
+                return "incomplete"
+        except ProgressUnreadable:
+            return "incomplete"
+        for path, parse in (
+            (self.observation_path(attempt), _parse_observation),
+            (self.heartbeat_path(attempt), _parse_heartbeat),
+        ):
+            try:
+                parse(json.loads(path.read_text(encoding="utf-8")), attempt)
+            except FileNotFoundError:
+                continue
+            except (OSError, UnicodeDecodeError, KeyError, TypeError, ValueError, OverflowError):
+                return "incomplete"
+        return "complete"
 
     def build_path(self, attempt: Attempt) -> Path:
         return self.root / "build" / self.path_for(attempt).name
@@ -1540,6 +1630,29 @@ class ProgressRecorder:
         return self._update(
             attempt,
             lambda progress: observe_heartbeat(progress, attempt, heartbeat),
+            activity_observable=activity_observable,
+            observer=observer,
+            launch_called_at=launch_called_at,
+            started_at=started_at,
+            agent_id=agent_id,
+        )
+
+    def record_startup_offer(
+        self,
+        attempt: Attempt,
+        offer: StartupOffer,
+        *,
+        activity_observable: bool = True,
+        observer: ObserverState | None = "available",
+        launch_called_at: float | None = None,
+        started_at: float | None = None,
+        agent_id: str | None = None,
+    ) -> LaneProgress:
+        if offer not in STARTUP_OFFERS:
+            raise ValueError(f"invalid startup offer: {offer!r}")
+        return self._update(
+            attempt,
+            lambda progress: progress if offer == "unknown" else replace(progress, startup_offer=offer),
             activity_observable=activity_observable,
             observer=observer,
             launch_called_at=launch_called_at,

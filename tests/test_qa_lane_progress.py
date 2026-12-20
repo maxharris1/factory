@@ -53,6 +53,8 @@ from lib.qa_storage import (
     LIVE_DIR,
     RESULT_NAME,
     STARTUP_PHASES,
+    UPLOAD_OUTCOMES,
+    UPLOAD_TARGETS,
     VERDICT_NAME,
     Heartbeat,
     StorageError,
@@ -4881,3 +4883,307 @@ def test_build_record_invalid_reads_absent(tmp_path: Path, mutate: Any) -> None:
     assert recorder.attribute_build(attempt, _B, "adopt").launched_by == "unknown"
     assert set(logs) == {"qa progress: ignoring invalid build record for lane-1 attempt 1"}
     assert not any(_BUILD_CANARY in line for line in logs)
+
+
+def _raw(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_startup_offer_reloads_per_attempt(tmp_path: Path) -> None:
+    offers = qa_lane_progress.STARTUP_OFFERS
+    assert set(offers) == {"requested", "omitted:argument-cap", "not-offered", "unknown"}
+    for offer in offers:
+        attempt = _attempt(lane_id=f"offer-{offers.index(offer)}")
+        recorder = ProgressRecorder(tmp_path)
+        recorder.record(attempt, Milestone.RUNNER_ACCEPTED, 10.0)
+        saved = recorder.record_startup_offer(attempt, offer)
+        assert saved.startup_offer == offer
+        reloaded = ProgressRecorder(tmp_path).load(attempt)
+        assert reloaded == saved and reloaded.reached is Milestone.RUNNER_ACCEPTED
+        raw = _raw(recorder.path_for(attempt))
+        assert raw.get("startup_offer", "unknown") == offer
+        assert parse_observer_field(raw) == ("available", None)
+        assert ProgressRecorder(tmp_path).load(_attempt(lane_id=attempt.lane_id, attempt=2)).startup_offer == "unknown"
+
+    attempt = _attempt()
+    recorder = ProgressRecorder(tmp_path)
+    recorder.record_startup_offer(attempt, "omitted:argument-cap")
+    assert recorder.record_startup_offer(attempt, "unknown").startup_offer == "omitted:argument-cap"
+    assert ProgressRecorder(tmp_path).load(attempt).startup_offer == "omitted:argument-cap"
+    with pytest.raises(ValueError):
+        recorder.record_startup_offer(attempt, "omitted:brief-size")
+    with pytest.raises(ValueError):
+        LaneProgress(attempt=attempt, startup_offer="bogus")
+
+    recorder.record(attempt, Milestone.BOOT_STARTED, 20.0)
+    path = recorder.path_for(attempt)
+    stored = _raw(path)
+    for value in (None, "bogus", 7, ["requested"], "missing"):
+        mutated = dict(stored)
+        if value == "missing":
+            del mutated["startup_offer"]
+        else:
+            mutated["startup_offer"] = value
+        path.write_text(json.dumps(mutated), encoding="utf-8")
+        loaded = ProgressRecorder(tmp_path).load(attempt)
+        assert loaded.startup_offer == "unknown", value
+        assert loaded.reached is Milestone.BOOT_STARTED and set(loaded.observed) == {Milestone.BOOT_STARTED}
+
+
+def _progress(*, offer: str = "unknown", observed: dict[Milestone, float] | None = None) -> LaneProgress:
+    observed = observed or {Milestone.RUNNER_ACCEPTED: 10.0}
+    return LaneProgress(
+        attempt=_attempt(), reached=max(observed), observed=observed, startup_offer=offer,
+    )
+
+
+def _folded(
+    *reads: object, final: str | None = None, attempt: Attempt | None = None,
+) -> qa_lane_progress.ObservationRecord:
+    record = _fresh_observation(attempt)
+    for index, read in enumerate(reads):
+        record = qa_lane_progress.fold_read(record, 60.0 + index, read)
+    return record if final is None else qa_lane_progress.with_final(record, 120.0, final)
+
+
+def test_startup_evidence_distinguishes_absence() -> None:
+    evidence = qa_lane_progress.startup_evidence
+    absent = {
+        "listed-empty": (_progress(), _folded(_HEALTHY["listed-empty"])),
+        "listed-empty final": (_progress(), _folded(_HEALTHY["listed-empty"], final="no-new-receipt")),
+        "offer omitted": (_progress(offer="omitted:argument-cap"), _folded(_HEALTHY["listed-empty"])),
+        "not offered": (_progress(offer="not-offered"), None),
+        "rejected receipt": (_progress(), _folded(_HEALTHY["rejected"])),
+        "rejected then empty final": (
+            _progress(), _folded(_HEALTHY["rejected"], _HEALTHY["listed-empty"], final="no-new-receipt"),
+        ),
+        "rejected final": (_progress(), _folded(final="rejected")),
+        "unfinished final": (_progress(), _folded(_HEALTHY["listed-empty"], final="unfinished")),
+        "list failed": (_progress(), _folded(_FAILURES["list-failed"])),
+        "fetch failed": (_progress(), _folded(_FAILURES["fetch-failed"])),
+        "fetch failed final": (_progress(), _folded(_HEALTHY["listed-empty"], final="fetch-failed")),
+        "failed then missed": (
+            _progress(), _folded(_FAILURES["list-failed"], _HEALTHY["listed-empty"], _FAILURES["poll-missed"]),
+        ),
+        "no observation": (_progress(), None),
+        "foreign attempt": (_progress(), _folded(_HEALTHY["listed-empty"], attempt=_attempt(attempt=2))),
+    }
+    got = {name: evidence(progress, observation) for name, (progress, observation) in absent.items()}
+    assert got == {
+        "listed-empty": "read-empty",
+        "listed-empty final": "read-empty",
+        "offer omitted": "omitted",
+        "not offered": "not-offered",
+        "rejected receipt": "rejected",
+        "rejected then empty final": "rejected",
+        "rejected final": "rejected",
+        "unfinished final": "interrupted",
+        "list failed": "unreadable",
+        "fetch failed": "unreadable",
+        "fetch failed final": "unreadable",
+        "failed then missed": "read-empty",
+        "no observation": "unknown",
+        "foreign attempt": "unknown",
+    }
+    assert set(got.values()) == set(qa_lane_progress.STARTUP_EVIDENCE_CLASSES) - {"confirmed"}
+    for progress, _ in absent.values():
+        assert qa_lane_progress.start_class(progress) != "never-started"
+
+    for milestone in (Milestone.CHECKOUT_STARTED, Milestone.BOOT_STARTED, Milestone.APP_READY, Milestone.DOCTOR_FAILED):
+        confirmed = _progress(offer="omitted:argument-cap", observed={milestone: 30.0})
+        assert evidence(confirmed, _folded(final="unfinished")) == "confirmed"
+    assert evidence(_progress(observed={Milestone.CHECKPOINT: 40.0}), None) == "unknown"
+
+
+def test_settle_final_and_heartbeat_reads_never_regress(tmp_path: Path) -> None:
+    settle = qa_lane_progress.settle_final
+    probe = qa_lane_progress.FinalProbe
+    fresh = _folded(_HEALTHY["receipt"])
+    confirmed = settle(fresh, 130.0, "new-receipt")
+    assert confirmed.final == probe(130.0, "new-receipt")
+    later_or_earlier = [
+        (120.0, "unfinished"), (140.0, "unfinished"), (140.0, "not-read"),
+        (150.0, "no-new-receipt"), (120.0, "rejected"),
+    ]
+    for at, outcome in later_or_earlier:
+        assert settle(confirmed, at, outcome) is confirmed, (at, outcome)
+    for pending in ("unfinished", "not-read"):
+        waiting = settle(fresh, 130.0, pending)
+        assert settle(waiting, 120.0, "new-receipt") is waiting
+        assert settle(waiting, 130.0, "new-receipt").final == probe(130.0, "new-receipt")
+        assert settle(waiting, 160.0, "receipt-prior-unknown").final == probe(160.0, "receipt-prior-unknown")
+    for at, outcome in [(float("nan"), "new-receipt"), (140.0, "crashed")]:
+        with pytest.raises(ValueError):
+            settle(confirmed, at, outcome)
+
+    attempt = _attempt()
+    recorder = ProgressRecorder(tmp_path)
+    recorder.fold_observation(attempt, 65.0, _HEALTHY["receipt"])
+    first = recorder.record_final(attempt, 130.0, "new-receipt")
+    stored = _observation_file(tmp_path, attempt).read_bytes()
+    for at, outcome in [(140.0, "unfinished"), (140.0, "not-read"), (100.0, "fetch-failed"), (200.0, "no-new-receipt")]:
+        assert recorder.record_final(attempt, at, outcome) == first
+    assert _observation_file(tmp_path, attempt).read_bytes() == stored
+    assert ProgressRecorder(tmp_path).load_observation(attempt).final == probe(130.0, "new-receipt")
+
+    fold = qa_lane_progress.fold_heartbeat_read
+    for earlier in _HEARTBEAT_READS:
+        for later in _HEARTBEAT_READS:
+            ahead = fold(qa_lane_progress.HeartbeatRecord(attempt), 100.0, earlier)
+            delayed = fold(ahead, 50.0, later)
+            assert delayed.last_read == ahead.last_read, (earlier, later)
+            assert delayed.counts[later] == ahead.counts.get(later, 0) + 1
+            assert delayed.first_miss_at == ahead.first_miss_at
+            if ahead.first_seen_at is None and later == "valid":
+                assert delayed.first_seen_at == 50.0
+            else:
+                assert delayed.first_seen_at == ahead.first_seen_at
+            assert fold(delayed, 150.0, later).last_read == qa_lane_progress.HeartbeatLastRead(150.0, later)
+
+    recorder.record_heartbeat_read(attempt, 100.0, "valid")
+    recorder.record_heartbeat_read(attempt, 40.0, "absent")
+    reloaded = ProgressRecorder(tmp_path).load_heartbeat(attempt)
+    assert reloaded.last_read == qa_lane_progress.HeartbeatLastRead(100.0, "valid")
+    assert dict(reloaded.counts) == {"valid": 1, "absent": 1} and reloaded.first_seen_at == 100.0
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "missing-timeline",
+        "corrupt-timeline",
+        "invalid-timeline",
+        "foreign-timeline",
+        "unreadable-timeline",
+        "corrupt-observation",
+        "invalid-observation",
+        "foreign-observation",
+        "unreadable-observation",
+        "corrupt-heartbeat",
+        "invalid-heartbeat",
+        "foreign-heartbeat",
+        "unreadable-heartbeat",
+    ],
+)
+def test_retention_reports_unreadable_records(tmp_path: Path, damage: str) -> None:
+    logs: list[str] = []
+    recorder = ProgressRecorder(tmp_path, log=logs.append)
+    attempt, sibling = _attempt(), _attempt(attempt=2)
+    assert recorder.retention(attempt) == "incomplete"
+    for each in (attempt, sibling):
+        recorder.record(each, Milestone.RUNNER_ACCEPTED, 10.0)
+    assert recorder.retention(attempt) == "complete"
+    for each in (attempt, sibling):
+        recorder.fold_observation(each, 65.0, _HEALTHY["listed-empty"])
+        recorder.record_heartbeat_read(each, 70.0, "valid")
+    assert recorder.retention(attempt) == recorder.retention(sibling) == "complete"
+
+    kind, _, name = damage.partition("-")
+    path = {
+        "timeline": recorder.path_for,
+        "observation": recorder.observation_path,
+        "heartbeat": recorder.heartbeat_path,
+    }[name](attempt)
+    sibling_path = path.with_name(path.name.replace("-1.json", "-2.json"))
+    if kind == "missing":
+        path.unlink()
+    elif kind == "corrupt":
+        path.write_text(path.read_text(encoding="utf-8")[:-4], encoding="utf-8")
+    elif kind == "invalid":
+        path.write_text(json.dumps({**_raw(path), "extra": "x"}), encoding="utf-8")
+    elif kind == "foreign":
+        path.write_bytes(sibling_path.read_bytes())
+    else:
+        path.unlink()
+        path.mkdir()
+    assert recorder.retention(attempt) == "incomplete"
+    assert recorder.retention(sibling) == "complete"
+    assert logs == []
+
+
+_OBSERVATION_ENUMS = (
+    set(get_args(qa_lane_progress.GapCause))
+    | set(get_args(qa_lane_progress.HealthyRead))
+    | set(get_args(qa_lane_progress.FinalOutcome))
+    | {"unknown:not-recorded"}
+)
+_HEARTBEAT_ENUMS = set(get_args(qa_lane_progress.HeartbeatOffer)) | set(_HEARTBEAT_READS)
+
+
+def _assert_bounded(stored: dict[str, Any], enums: set[str]) -> None:
+    leaves = dict(stored)
+    assert {leaves.pop(key) for key in ("lane_id", "run_id", "runner")} == {"lane-1", "run-1", "cursor-cloud"}
+    pool_member = leaves.pop("pool_member", None)
+    assert pool_member is None or qa_lane_progress.POOL_MEMBER.fullmatch(pool_member)
+    for leaf in _leaves(leaves):
+        assert (
+            leaf is None
+            or isinstance(leaf, bool)
+            or (isinstance(leaf, (int, float)) and math.isfinite(leaf) and abs(leaf) <= 1e12)
+            or leaf in enums
+        ), leaf
+
+
+def test_progress_payload_keys_are_bounded(tmp_path: Path) -> None:
+    attempt = _attempt()
+    logs: list[str] = []
+    recorder = ProgressRecorder(tmp_path, log=logs.append)
+    full = LaneProgress(
+        attempt=attempt,
+        reached=Milestone.BOOT_STARTED,
+        observed={Milestone.RUNNER_ACCEPTED: 10.0, Milestone.BOOT_STARTED: 20.0},
+        pool_member="0123456789.abcdef0123",
+        stop=StopReply("refused", 30.0),
+        launch_failure=qa_lane_progress.LaunchFailureClass.NO_REPLY,
+        heartbeat_at=25.0,
+        uploads={"checkpoint": qa_lane_progress.Upload(26.0, "ok")},
+        provider=qa_lane_progress.ProviderState("running", 27.0),
+        startup_offer="omitted:argument-cap",
+    )
+    progress_path = recorder.save(full)
+    stored = _raw(progress_path)
+    allowed = SERIALIZED_KEYS | {"pool_member", "launch_failure"} | STOP_KEYS | qa_lane_progress.START_KEYS
+    assert set(stored) == allowed
+    assert set(stored["observed"]) <= set(qa_lane_progress._MILESTONES_BY_NAME)
+    assert set(stored["uploads"]) <= set(UPLOAD_TARGETS)
+    assert all(set(item) == {"at", "outcome"} for item in stored["uploads"].values())
+    _assert_bounded(stored, (
+        set(qa_lane_progress._MILESTONES_BY_NAME)
+        | set(qa_lane_progress.STARTUP_OFFERS)
+        | set(qa_lane_progress.PROVIDER_STATES)
+        | set(STOP_REPLY_CLASSES)
+        | set(qa_lane_progress.LAUNCH_FAILURE_PHASE)
+        | set(UPLOAD_OUTCOMES)
+        | {"available", "unavailable"}
+    ))
+    assert parse_observer_field(stored) == ("available", None)
+    assert ProgressRecorder(tmp_path).load(attempt) == full
+
+    recorder.fold_observation(attempt, 60.0, _FAILURES["fetch-failed"])
+    recorder.fold_observation(attempt, 65.0, _HEALTHY["rejected"])
+    recorder.record_final(attempt, 130.0, "no-new-receipt")
+    observation = _raw(recorder.observation_path(attempt))
+    assert set(observation) == qa_lane_progress.OBSERVATION_KEYS | {"final"}
+    assert all(set(gap) == qa_lane_progress.OBSERVATION_GAP_KEYS for gap in observation["gaps"])
+    assert set(observation["counts"]) <= qa_lane_progress.OBSERVATION_COUNT_KEYS
+    assert set(observation["final"]) == qa_lane_progress.OBSERVATION_FINAL_KEYS
+    _assert_bounded(observation, _OBSERVATION_ENUMS)
+
+    recorder.record_heartbeat_offer(attempt, "requested")
+    recorder.record_heartbeat_read(attempt, 70.0, "absent")
+    heartbeat = _raw(recorder.heartbeat_path(attempt))
+    assert set(heartbeat) == qa_lane_progress.HEARTBEAT_KEYS
+    assert set(heartbeat["counts"]) <= qa_lane_progress.HEARTBEAT_COUNT_KEYS
+    assert set(heartbeat["last_read"]) == qa_lane_progress.HEARTBEAT_LAST_READ_KEYS
+    _assert_bounded(heartbeat, _HEARTBEAT_ENUMS)
+    assert logs == []
+
+    for path in (progress_path, recorder.observation_path(attempt), recorder.heartbeat_path(attempt)):
+        path.write_text(json.dumps({**_raw(path), "host": "leak"}), encoding="utf-8")
+    assert parse_observer_field(_raw(progress_path))[1] == "payload keys do not match allowlist"
+    reader = ProgressRecorder(tmp_path, log=logs.append)
+    assert reader.load(attempt) == LaneProgress(attempt=attempt)
+    assert reader._read_observation(attempt) is None
+    assert reader.load_heartbeat(attempt) == qa_lane_progress.HeartbeatRecord(attempt)
+    assert reader.retention(attempt) == "incomplete"
+    assert not any("leak" in line for line in logs)
