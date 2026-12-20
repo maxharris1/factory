@@ -16,8 +16,9 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
@@ -374,6 +375,22 @@ def _validate_deps(deps: Iterable[str]) -> tuple[str, ...]:
     return tuple(sorted(set(cleaned)))
 
 
+@contextmanager
+def _locked_output(out: Path) -> Iterator[None]:
+    try:
+        lock_fd = os.open(out, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        raise Refused("missing-assignments") from None
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("output-busy") from None
+        yield
+    finally:
+        os.close(lock_fd)
+
+
 def export_assignments(
     batch: journey_verify.Batch,
     *,
@@ -546,19 +563,12 @@ def export_assignments(
 
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(out, 0o700)
-    lock_fd = os.open(out, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
-    try:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Refused("output-busy") from None
+    with _locked_output(out):
         if store._resolve(ASSIGNMENTS_KEY).exists():
             raise Refused("assignments-exist")
         for key, data in staged_tasks:
             store.put(key, data)
         store.put(ASSIGNMENTS_KEY, sealed_text.encode("utf-8"))
-    finally:
-        os.close(lock_fd)
     return summary
 
 
@@ -1906,6 +1916,8 @@ def _exchange_ledger_records(path: Path | str) -> Iterable[dict[str, object]]:
                 raise Refused("invalid-ledger") from None
             record = _validate_exchange_ledger_record(parsed)
             report.check_output(line)
+            if not raw.endswith(b"\n"):
+                raise Refused("invalid-ledger")
             yield record
 
 
@@ -1969,6 +1981,95 @@ def load_exchange_ledger(path: Path | str, *, project: str | None = None) -> Exc
     )
 
 
+def _exchange_finished_row(started: dict, bound: BoundSubmission, replay: ReplayOutcome) -> dict:
+    assignment = bound.verified.assignment
+    outcome = replay.outcome
+    return {
+        **started,
+        "event": "finished",
+        "category": EXCHANGE_CATEGORY,
+        "scope": EXCHANGE_SCOPE,
+        "mode": EXCHANGE_MODE,
+        "rehearsal": True,
+        "verifier": bound.verifier,
+        "builder": assignment["builder"],
+        "packet_sha256": assignment["packet_sha256"],
+        "completed": outcome.completed,
+        "complete": outcome.complete,
+        "verdict": outcome.verdict,
+        "attribution": outcome.attribution,
+        "unavailable": list(outcome.unavailable),
+        "incomplete_reasons": list(outcome.incomplete_reasons),
+        "simulated": list(replay.simulated),
+        "receipts_verified": outcome.artifacts_verified,
+        "obligations": [asdict(credit) for credit in replay.credits],
+    }
+
+
+def import_submission(
+    batch: journey_verify.Batch,
+    *,
+    checkout: Path | str,
+    out_dir: Path | str,
+    envelope: Mapping[str, object],
+    rehearsal: bool,
+    expected_assignment_id: str | None = None,
+    verify_skill: Path | str | None = None,
+    protocol_version: str = journey_verify.PROTOCOL_VERSION,
+    clock: Callable[[], float] = time.monotonic,
+    now: Callable[[], int] = lambda: int(time.time()),
+) -> dict:
+    if rehearsal is not True:
+        raise Refused("rehearsal-required")
+    out = journey_verify.validate_out_dir(out_dir)
+    with _locked_output(out):
+        bound = bind_submission(
+            batch, checkout=checkout, out_dir=out, envelope=envelope, rehearsal=rehearsal,
+            expected_assignment_id=expected_assignment_id, verify_skill=verify_skill,
+            protocol_version=protocol_version,
+        )
+        submission = bound_to_record(bound)
+        path = Path(out_dir) / EXCHANGE_LEDGER_KEY
+        ledger = load_exchange_ledger(path, project=bound.project)
+        event_id = str(submission["event_id"])
+        key = (event_id, bound.assignment_id)
+        if ledger.bases.get(event_id) not in (None, submission["base"]):
+            raise Refused("base-mismatch")
+
+        previous = ledger.finished.get(key)
+        if previous is not None:
+            status = "already-imported"
+            finished = {
+                **previous,
+                "unavailable": list(previous["unavailable"]),
+                "incomplete_reasons": list(previous["incomplete_reasons"]),
+                "simulated": list(previous["simulated"]),
+                "obligations": [dict(item) for item in previous["obligations"]],
+            }
+        else:
+            if event_id in ledger.completed:
+                raise Refused("event-completed")
+            started = {
+                "version": EXCHANGE_VERSION,
+                "event": "started",
+                "project": bound.project,
+                "event_id": event_id,
+                "assignment_id": bound.assignment_id,
+                "attempt": ledger.next_attempts.get(key, 1),
+                "protocol": submission["protocol"],
+                "base": submission["base"],
+                "head": submission["head"],
+            }
+            append_exchange_ledger(path, started)
+            replay = replay_submission(bound, out_dir=out, clock=clock, now=now)
+            finished = _exchange_finished_row(started, bound, replay)
+            append_exchange_ledger(path, finished)
+            status = "imported"
+        result = {"status": status, "submission": submission, "finished": finished}
+        report.check_output(journey_verify._canonical(result))
+        return result
+
+
 def _read_batch(args: argparse.Namespace) -> journey_verify.Batch:
     try:
         text = args.batch.read_text(encoding="utf-8")
@@ -2022,7 +2123,7 @@ def main(argv: list[str] | None = None) -> int:
     export_parser.add_argument("--simulated", action="append", default=[], metavar="DEP", help="simulated dependency")
 
     import_parser = subparsers.add_parser(
-        "import", help="Verify and bind a returned independent verifier submission."
+        "import", help="Bind a verifier submission and record its offline replay once."
     )
     _add_common_exchange_args(import_parser)
     import_parser.add_argument(
@@ -2047,7 +2148,7 @@ def main(argv: list[str] | None = None) -> int:
                 protocol_version=args.protocol_version,
             )
         else:
-            bound = bind_submission(
+            record = import_submission(
                 _read_batch(args),
                 checkout=args.checkout,
                 out_dir=args.out,
@@ -2057,7 +2158,6 @@ def main(argv: list[str] | None = None) -> int:
                 verify_skill=args.verify_skill,
                 protocol_version=args.protocol_version,
             )
-            record = bound_to_record(bound)
         out = json.dumps(record, sort_keys=True, indent=2, allow_nan=False)
         report.check_output(out)
     except Refused as exc:
