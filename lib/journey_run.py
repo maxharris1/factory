@@ -226,17 +226,15 @@ def _execute_session(
         if not (clock() < deadline):
             return "timeout", steps_done, effects_done, baseline, True
         state = _snapshot(session.read_state())
-        now = clock()
-        if now > deadline:
+        if not (clock() <= deadline):
             return "timeout", steps_done, effects_done, baseline, True
         if baseline is _UNSET:
             baseline = state
         elif state != baseline:
             return "reset-unconfirmed", steps_done, effects_done, baseline, False
 
-        for step_index, step in enumerate(steps):
-            step_now = now if step_index == 0 else clock()
-            if not (step_now < deadline):
+        for step in steps:
+            if not (clock() < deadline):
                 return "timeout", steps_done, effects_done, baseline, True
             effect = session.perform(step)
             steps_done.append(step)
@@ -299,7 +297,7 @@ def run(request: RunRequest, registry: Registry) -> RunResult:
                 release_timed_out = True
 
         end_now = request.clock()
-        if release_timed_out or end_now > deadline:
+        if release_timed_out or not (end_now <= deadline):
             aborted = True
             if arm_status == "passed":
                 arm_status = "timeout"

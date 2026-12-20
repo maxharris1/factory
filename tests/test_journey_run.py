@@ -657,3 +657,63 @@ def test_timeout_error_across_session_lifecycle_preserves_prior_attempts(phase: 
             assert result.attempts[1].steps == ()
             assert result.attempts[1].effects == ()
     assert all(session.released == 1 for session in adapter.sessions)
+
+
+@pytest.mark.parametrize(
+    ("state_advance", "eq_advance", "expected_arm2_performed", "expected_statuses", "expected_complete"),
+    [
+        (599.999, 0.002, False, ["passed", "timeout"], False),
+        (599.999, 0.001, False, ["passed", "timeout"], False),
+        (599.998, 0.001, True, ["passed", "passed", "passed"], True),
+    ],
+)
+def test_budget_rechecked_after_reset_state_comparison_before_first_step(
+    state_advance: float,
+    eq_advance: float,
+    expected_arm2_performed: bool,
+    expected_statuses: list[str],
+    expected_complete: bool,
+) -> None:
+    clock = FakeClock()
+
+    class Value:
+        def __init__(self, arm_index: int) -> None:
+            self.arm_index = arm_index
+
+        def __eq__(self, other: object) -> bool:
+            if not isinstance(other, Value):
+                return NotImplemented
+            if self.arm_index == 2:
+                clock.advance(eq_advance)
+            return True
+
+    def state_for_arm(arm_index: int) -> Mapping[str, object]:
+        if arm_index == 2:
+            clock.advance(state_advance)
+        return {"data": Value(arm_index)}
+
+    def on_perform(arm_index: int, step_index: int, step: str) -> Effect:
+        return Effect("local-write", step)
+
+    adapter = FakeAdapter("primary", state_for_arm=state_for_arm, on_perform=on_perform)
+    challenge_plan = _plan(write=True)
+    result = run(
+        _request(challenge_plan=challenge_plan, clock=clock),
+        Registry.from_adapters((adapter,)),
+    )
+
+    assert result.rejected is None
+    assert result.complete is expected_complete
+    assert [attempt.status for attempt in result.attempts] == expected_statuses
+    arm2_performs = [call for call in adapter.calls if call[0] == "perform" and call[1] == 2]
+    if expected_arm2_performed:
+        assert len(arm2_performs) == len(challenge_plan.challenge.arms[1].steps)
+        assert result.attempts[1].steps == challenge_plan.challenge.arms[1].steps
+        assert result.attempts[1].effects == tuple(
+            Effect("local-write", step) for step in challenge_plan.challenge.arms[1].steps
+        )
+    else:
+        assert arm2_performs == []
+        assert result.attempts[1].steps == ()
+        assert result.attempts[1].effects == ()
+    assert all(session.released == 1 for session in adapter.sessions)
