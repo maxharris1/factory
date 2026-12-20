@@ -118,6 +118,7 @@ def _verified_candidate(
     dependencies: tuple[str, ...] = ("db",),
     exclusions: tuple[str, ...] = ("Payment",),
     outcome: str = OUTCOME,
+    journey_steps: tuple[str, str, str] = ("opens the cart", "selects an item", "sees its details"),
     reset: str = "reset-cart",
 ) -> dict:
     projects = ProjectIdentityRegistry.from_bindings((RepoBinding(PROJECT, REPO),))
@@ -128,8 +129,7 @@ def _verified_candidate(
     case = journey_case.freeze_case(
         [journey_case.Node(PROJECT, intent)],
         journey_case.Journey(
-            intent.requirements[0].id, "a shopper", "opens the cart", "selects an item", "sees its details",
-            dependencies,
+            intent.requirements[0].id, "a shopper", *journey_steps, dependencies,
         ),
         subject,
         projects,
@@ -644,9 +644,9 @@ def deliver(record):
     request = urllib.request.Request(MAIL_URL, data=body, headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
-            return response.status == 202
-    except OSError:
-        return False
+            return json.loads(response.read())["accepted"] if response.status == 202 else None
+    except (OSError, ValueError, KeyError):
+        return None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -672,7 +672,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/cart", "/orders"):
             items = state[path[1:]]
             return self.reply(200, {
-                "version": VERSION, "items": items, "count": len(items), "save": f"{path}/items", "status": "/status",
+                "items": items, "count": len(items), "save": f"{path}/items", "status": "/status",
             })
         if path == "/status":
             if self.headers.get("X-Fixture-Fault") == "timeout":
@@ -703,7 +703,8 @@ class Handler(BaseHTTPRequestHandler):
                 location = f"/{name}?saved={record[RETURN_FIELD]}"
             except KeyError:
                 return self.reply(500, {"error": "could not return to the list, so the save was rolled back"})
-            if name == "orders" and not deliver(record):
+            receipt = deliver(record) if name == "orders" else None
+            if name == "orders" and receipt is None:
                 return self.reply(502, {"error": "receipt delivery failed, so the save was rolled back"})
             state[name].append(record)
             state["keys"].append(payload.get("key"))
@@ -711,18 +712,23 @@ class Handler(BaseHTTPRequestHandler):
         if fault == "lost-reply":
             self.close_connection = True
             return
-        self.reply(303, {"saved": True, "id": record["id"]}, location=location)
+        saved = {"saved": True, "id": record["id"], **({"receipt": receipt} if receipt else {})}
+        self.reply(303, saved, location=location)
 """ + _SERVE + """
 
 serve(Handler)
 """
 
 _MAIL_STUB_SOURCE = """\
+import json
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 LOG = Path(sys.argv[1])
+MODE = sys.argv[2]
+LOCK = threading.Lock()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -730,12 +736,19 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-        with LOG.open("ab") as log:
-            log.write(body + b"\\n")
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        if MODE == "drop":
+            self.close_connection = True
+            return
+        with LOCK:
+            accepted = f"receipt-{len(LOG.read_text().splitlines()) + 1 if LOG.exists() else 1}"
+            with LOG.open("a") as log:
+                log.write(json.dumps({"accepted": accepted, **body}) + "\\n")
+        reply = json.dumps({"accepted": accepted}).encode()
         self.send_response(202)
-        self.send_header("Content-Length", "0")
+        self.send_header("Content-Length", str(len(reply)))
         self.end_headers()
+        self.wfile.write(reply)
 """ + _SERVE + """
 
 serve(Handler)
@@ -820,10 +833,10 @@ def submit(target, page, value, key, fault=None):
         _, _, shown, returned = target.call("GET", location)
         seen = any(item.get("value") == value for item in shown.get("items", []))
         observed = "the return page lists the saved item" if seen else "the return page omits the saved item"
-        return observed, not seen, proof + b"\r\n\r\n" + returned
+        return observed, not seen, proof + b"\r\n\r\n" + returned, {"status": status, **payload}
     if status is None:
-        return "no reply reached the user after the submit", fault is None, proof
-    return f"the save answered {status}: {payload.get('error', 'no detail')}", True, proof
+        return "no reply reached the user after the submit", fault is None, proof, {"status": None}
+    return f"the save answered {status}: {payload.get('error', 'no detail')}", True, proof, {"status": status, **payload}
 
 
 def run_arm(target, plan, arm, steps, attempt):
@@ -837,41 +850,69 @@ def run_arm(target, plan, arm, steps, attempt):
     for index, step in enumerate(steps, 1):
         lowered = step.lower()
         if "fail the write before it commits" in lowered:
-            status, _, _, proof = target.call("POST", page["save"], {"value": value, "key": key}, "pre-commit")
-            kind, failed = "local-write", status is not None
+            status, _, reply, proof = target.call("POST", page["save"], {"value": value, "key": key}, "pre-commit")
+            kind, failed, save = "local-write", status is not None, {"status": status, **reply}
             observed = "the write failed before commit and no reply came" if status is None else f"the save answered {status}"
         elif "submit the write" in lowered:
             kind = "local-write"
-            observed, failed, proof = submit(target, page, value, key, "lost-reply" if drop_reply else None)
+            observed, failed, proof, save = submit(target, page, value, key, "lost-reply" if drop_reply else None)
         elif "drop the write's reply" in lowered:
-            kind, (observed, proof) = "read", last
+            kind, save, (observed, proof) = "read", None, last
             failed = observed != "no reply reached the user after the submit"
         elif "status check time out" in lowered:
             status, _, _, proof = target.call("GET", f"{page['status']}?key={key}", fault="timeout")
-            kind, failed = "read", status != 504
+            kind, failed, save = "read", status != 504, None
             observed = f"the status check answered {status} and stayed inconclusive"
         elif "retry from what the user sees" in lowered:
             _, _, page, seen = target.call("GET", target.start)
             kind = "local-write"
-            observed, failed, proof = submit(target, page, value, key)
+            observed, failed, proof, save = submit(target, page, value, key)
             proof = seen + b"\r\n\r\n" + proof
         else:
-            kind, failed, observed, proof = "read", True, "the fixture cannot perform this step", b"(not performed)"
+            kind, failed, save = "read", True, None
+            observed, proof = "the fixture cannot perform this step", b"(not performed)"
         last = (observed, proof)
         recorded.append({
-            "step": step, "kind": kind, "observed": observed, "failed": failed,
+            "step": step, "kind": kind, "observed": observed, "failed": failed, "save": save,
             "proof": target.keep(f"{tag}/step-{index}.http", proof),
         })
     _, _, reloaded, proof = target.call("GET", target.start)
-    after = {"persisted_count": reloaded["count"], "proof": target.keep(f"{tag}/reload.http", proof)}
+    after = {
+        "persisted_count": reloaded["count"],
+        "lists_saved": any(item.get("value") == value for item in reloaded["items"]),
+        "proof": target.keep(f"{tag}/reload.http", proof),
+    }
     return {
         "target": target.label, "arm": arm, "attempt": attempt,
         "before": before, "after": after, "steps": recorded,
     }
 
 
+def persisted(run):
+    return run["after"]["persisted_count"] - run["before"]["persisted_count"] == 1 and run["after"]["lists_saved"]
+
+
+def measure_dependency(dep, runs):
+    saves = [step for run in runs for step in run["steps"] if step["save"]]
+    if dep == "mail":
+        accepted = [step for step in saves if step["save"].get("receipt")]
+        if accepted:
+            receipt = accepted[0]["save"]["receipt"]
+            return "observed", f"the save reply carried {receipt}, accepted by the simulated mail stub", accepted[0]["proof"]
+        refused = [step for step in saves if step["save"]["status"] == 502]
+        if refused:
+            return "contradicted", f"the save answered 502: {refused[0]['save']['error']}", refused[0]["proof"]
+        return "stopped", "no save reported a mail receipt or a delivery failure", None
+    if dep == "db":
+        kept = [run for run in runs if persisted(run)]
+        if kept:
+            return "observed", f"{kept[0]['target']}: a reload read the saved item back from storage", kept[0]["after"]["proof"]
+        return "stopped", "no save committed, so no write was read back from storage", None
+    return "stopped", f"the fixture has no measurement for {dep}", None
+
+
 def observe(runs, plan):
-    observations = []
+    observations, missing = [], []
     for label in dict.fromkeys(run["target"] for run in runs):
         mine = [run for run in runs if run["target"] == label]
         for arm in plan["arms"]:
@@ -887,22 +928,26 @@ def observe(runs, plan):
         for run in healthy[:1]:
             shown = not run["steps"][-1]["failed"]
             added = run["after"]["persisted_count"] - run["before"]["persisted_count"]
+            listed = "lists" if run["after"]["lists_saved"] else "omits"
             observations.append({
                 "obligation": "end", "result": "observed" if shown else "contradicted",
                 "seen": f"{label}: {run['steps'][-1]['observed']}", "proof": [run["steps"][-1]["proof"]],
             })
             observations.append({
-                "obligation": "effect", "result": "observed" if added == 1 else "contradicted",
-                "seen": f"{label}: after reload the list holds {added} more item(s)", "proof": [run["after"]["proof"]],
+                "obligation": "effect", "result": "observed" if persisted(run) else "contradicted",
+                "seen": f"{label}: after reload the list holds {added} more item(s) and {listed} the saved item",
+                "proof": [run["after"]["proof"]],
             })
     for dep in plan["real"] + plan["simulated"]:
         if f"dependency:{dep}" not in plan["step_ids"]:
             continue
-        observations.append({
-            "obligation": f"dependency:{dep}", "result": "observed",
-            "seen": f"{dep} answered through the local application", "proof": [runs[0]["after"]["proof"]],
-        })
-    return observations
+        result, seen, proof = measure_dependency(dep, runs)
+        observation = {"obligation": f"dependency:{dep}", "result": result, "seen": seen, "proof": [proof] if proof else []}
+        if result == "stopped":
+            observation["missing"] = seen
+            missing.append(seen)
+        observations.append(observation)
+    return observations, missing
 
 
 def main(argv):
@@ -924,17 +969,18 @@ def main(argv):
             for attempt in range(1, plan["attempts"] + 1):
                 runs.append({**run_arm(target, plan, arm, steps, attempt), "source_digest": group(source["source_digest"])})
         proofs.update(target.proofs)
+    observations, missing = observe(runs, plan)
     envelope = {
         "assignment_id": plan["assignment"],
         "verifier": options["--verifier"],
         "packet_sha256": group(hashlib.sha256(packet_bytes).hexdigest()),
         "report": {
             "case": plan["case"],
-            "observations": observe(runs, plan),
+            "observations": observations,
             "dependencies": {
                 **{dep: "real" for dep in plan["real"]}, **{dep: "simulated" for dep in plan["simulated"]},
             },
-            "missing": [],
+            "missing": missing,
             "advisory": [],
         },
         "runs": runs,
@@ -995,16 +1041,36 @@ def _store_count(store: Path, collection: str) -> int:
     return len(json.loads(store.read_text(encoding="utf-8"))[collection])
 
 
-def test_blind_session_measures_action_side_effect_and_reload(tmp_path, offline):
-    checkout, base, v1, v2 = _make_app_checkout(tmp_path)
-    candidates = {
-        "cart.v1": _verified_candidate(parent="7401", journey="cart.v1", base=base, head=v1, challenge_kind="write"),
-        "cart.v2": _verified_candidate(parent="7402", journey="cart.v2", base=base, head=v2, challenge_kind="write"),
-        "receipt.mail": _verified_candidate(
-            parent="7403", journey="receipt.mail", base=base, head=v1, challenge_kind="write",
-            dependencies=("db", "mail"),
-        ),
-    }
+_CART = {
+    "outcome": "A shopper opens the cart, saves an item, returns to the cart listing the saved item "
+    "and still sees the saved item after a reload.",
+    "journey_steps": ("opens the cart", "returns to the cart listing the saved item", "still sees the saved item after a reload"),
+}
+_ORDERS = {
+    "outcome": "A shopper opens the orders, places an order, returns to the orders listing the order "
+    "and still sees the order after a reload.",
+    "journey_steps": ("opens the orders", "returns to the orders listing the order", "still sees the order after a reload"),
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class _Session:
+    record: dict
+    candidate: journey_verify.Candidate
+    collection: str
+    stores: dict
+    task: str
+    envelope: dict
+    report: journey_verifier.Report
+
+    def proof(self, ref: str) -> bytes:
+        return base64.b64decode(self.envelope["proofs"][ref], validate=True)
+
+    def observations(self, obligation: str) -> list:
+        return [o for o in self.report.observations if o.obligation == obligation]
+
+
+def _run_blind_sessions(tmp_path: Path, checkout: Path, base: str, candidates: dict, *, mail_mode: str):
     batch = journey_verify.load_batch(json.dumps(_batch(*candidates.values())))
     out_dir = tmp_path / "exchange-out"
     journey_exchange.export_assignments(
@@ -1031,19 +1097,21 @@ def test_blind_session_measures_action_side_effect_and_reload(tmp_path, offline)
     )
     assert blocked.stdout.strip() == "outbound network is blocked"
 
+    sessions = []
+    mail_log = scratch / "mail" / "deliveries.jsonl"
     with contextlib.ExitStack() as stack:
-        mail_log = scratch / "mail" / "deliveries.jsonl"
         mail_log.parent.mkdir()
-        mail_url = f"http://127.0.0.1:{_spawn(stack, scripts / 'mail_stub.py', str(mail_log), workdir=mail_log.parent)}/send"
+        mail_port = _spawn(stack, scripts / "mail_stub.py", str(mail_log), mail_mode, workdir=mail_log.parent)
+        mail_url = f"http://127.0.0.1:{mail_port}/send"
 
         for record in sealed["assignments"]:
             cand = next(c for c in batch.candidates if c.journey == record["journey"])
-            journey = record["journey"]
+            journey, assignment = record["journey"], record["assignment_id"]
             collection = "orders" if journey == "receipt.mail" else "cart"
             urls, stores = {}, {}
             for label, target in record["targets"].items():
                 revision = base if target["role"] == "base" else str(cand.head)
-                staged = scratch / "targets" / journey / label
+                staged = scratch / "targets" / assignment / label
                 archive = _stage_target(checkout, revision, staged)
                 assert journey_verify._group_hex(hashlib.sha256(archive.read_bytes()).hexdigest()) == target["source_digest"]
                 stores[label] = staged / "store.json"
@@ -1052,11 +1120,11 @@ def test_blind_session_measures_action_side_effect_and_reload(tmp_path, offline)
                 )
                 urls[label] = f"http://127.0.0.1:{port}/{collection}"
 
-            session_dir = scratch / "sessions" / journey
+            session_dir = scratch / "sessions" / assignment
             inbox = session_dir / "inbox"
             inbox.mkdir(parents=True)
             task = inbox / "task.md"
-            task.write_bytes((out_dir / "tasks" / f"{record['assignment_id']}.md").read_bytes())
+            task.write_bytes((out_dir / "tasks" / f"{assignment}.md").read_bytes())
             envelope_path = session_dir / "envelope.json"
             argv = [
                 sys.executable, "-I", "-c", _LOOPBACK_ONLY, str(scripts / "blind_session.py"),
@@ -1064,7 +1132,8 @@ def test_blind_session_measures_action_side_effect_and_reload(tmp_path, offline)
                 "--evidence", str(session_dir / "evidence"), "--out", str(envelope_path),
                 *(arg for label, url in urls.items() for arg in ("--target", f"{label}={url}")),
             ]
-            for arg in argv[4:]:
+            for arg in [str(session_dir), *argv[4:]]:
+                assert journey not in arg
                 for private in (checkout, out_dir, journey_verify.ROOT):
                     assert not Path(arg).is_relative_to(private)
             session = subprocess.run(
@@ -1074,11 +1143,11 @@ def test_blind_session_measures_action_side_effect_and_reload(tmp_path, offline)
             assert session.returncode == 0, session.stderr
 
             envelope_text = envelope_path.read_text(encoding="utf-8")
-            for sha in (base, v1, v2):
+            for sha in (base, *(str(c.head) for c in batch.candidates)):
                 assert sha[:7] not in envelope_text
                 assert journey_verify._group_hex(sha) not in envelope_text
             envelope = json.loads(envelope_text)
-            assert envelope["assignment_id"] == record["assignment_id"]
+            assert envelope["assignment_id"] == assignment
             assert envelope["verifier"] == "ver-1"
             assert envelope["packet_sha256"] == record["packet_sha256"]
 
@@ -1093,46 +1162,115 @@ def test_blind_session_measures_action_side_effect_and_reload(tmp_path, offline)
             ))
             report = journey_verifier.read_report(view, blinded, envelope["report"])
             assert report.fidelity == {"db": "real", "mail": "simulated"}
+            sessions.append(_Session(
+                record, cand, collection, stores, task.read_text(encoding="utf-8"), envelope, report,
+            ))
+    return sessions, mail_log
 
-            runs = envelope["runs"]
-            arms = record["arms"]
-            assert {(run["target"], run["arm"], run["attempt"]) for run in runs} == {
-                (label, arm, attempt)
-                for label in record["targets"]
-                for arm in arms
-                for attempt in range(1, journey_run.ATTEMPTS_PER_ARM + 1)
-            }
-            for run in runs:
-                assert run["source_digest"] == record["targets"][run["target"]]["source_digest"]
-                for ref in (run["before"]["proof"], run["after"]["proof"], *(step["proof"] for step in run["steps"])):
-                    data = base64.b64decode(envelope["proofs"][ref], validate=True)
-                    assert data == (session_dir / "evidence" / ref).read_bytes()
-                    assert data.startswith(b"GET ") or data.startswith(b"POST ")
-                arm_steps = next(a.steps for a in cand.challenge.challenge.arms if a.id == arms[run["arm"]]["id"])
-                assert [step["step"] for step in run["steps"]] == list(arm_steps)
-                assert {step["kind"] for step in run["steps"]} <= journey_run.SAFE_EFFECTS
 
-            for label, target in record["targets"].items():
-                mine = [run for run in runs if run["target"] == label]
-                assert _store_count(stores[label], collection) == mine[-1]["after"]["persisted_count"]
-                added = {run["after"]["persisted_count"] - run["before"]["persisted_count"] for run in mine}
-                failed = [step for run in mine for step in run["steps"] if step["failed"]]
-                if journey == "cart.v2" and target["role"] == "head":
-                    assert added == {0}
-                    assert failed
-                    for step in failed:
-                        assert b" 500 " in base64.b64decode(envelope["proofs"][step["proof"]])
-                else:
-                    assert added == {1}
-                    assert failed == []
+def test_blind_session_measures_action_side_effect_and_reload(tmp_path, offline):
+    checkout, base, v1, v2 = _make_app_checkout(tmp_path)
+    candidates = {
+        "cart.v1": _verified_candidate(parent="7401", journey="cart.v1", base=base, head=v1, challenge_kind="write", **_CART),
+        "cart.v2": _verified_candidate(parent="7402", journey="cart.v2", base=base, head=v2, challenge_kind="write", **_CART),
+        "receipt.mail": _verified_candidate(
+            parent="7403", journey="receipt.mail", base=base, head=v1, challenge_kind="write",
+            dependencies=("db", "mail"), **_ORDERS,
+        ),
+    }
+    sessions, mail_log = _run_blind_sessions(tmp_path, checkout, base, candidates, mail_mode="accept")
+    deliveries = [json.loads(line) for line in mail_log.read_text(encoding="utf-8").splitlines()]
 
-            results = {(o.obligation, o.result) for o in report.observations}
-            if journey == "cart.v2":
-                assert ("effect", "contradicted") in results and ("effect", "observed") in results
+    for s in sessions:
+        journey, runs, arms = s.record["journey"], s.envelope["runs"], s.record["arms"]
+        assert f"- Observable end state: {s.candidate.case.end.text}" in s.task
+        assert f"- Durable effect: {s.candidate.case.effect.text}" in s.task
+        assert "returns to the" in s.candidate.case.end.text and "after a reload" in s.candidate.case.effect.text
+
+        assert {(run["target"], run["arm"], run["attempt"]) for run in runs} == {
+            (label, arm, attempt)
+            for label in s.record["targets"]
+            for arm in arms
+            for attempt in range(1, journey_run.ATTEMPTS_PER_ARM + 1)
+        }
+        first_reads = {s.proof(run["before"]["proof"]).split(b"\r\n\r\n")[-1] for run in runs}
+        assert len(first_reads) == 1, "a read before the first write tells the targets apart"
+        for run in runs:
+            assert run["source_digest"] == s.record["targets"][run["target"]]["source_digest"]
+            for ref in (run["before"]["proof"], run["after"]["proof"], *(step["proof"] for step in run["steps"])):
+                data = s.proof(ref)
+                assert data == (tmp_path / "scratch" / "sessions" / s.record["assignment_id"] / "evidence" / ref).read_bytes()
+                assert data.startswith(b"GET ") or data.startswith(b"POST ")
+                assert journey.encode() not in data
+            arm_steps = next(a.steps for a in s.candidate.challenge.challenge.arms if a.id == arms[run["arm"]]["id"])
+            assert [step["step"] for step in run["steps"]] == list(arm_steps)
+            assert {step["kind"] for step in run["steps"]} <= journey_run.SAFE_EFFECTS
+
+        for label, target in s.record["targets"].items():
+            mine = [run for run in runs if run["target"] == label]
+            assert _store_count(s.stores[label], s.collection) == mine[-1]["after"]["persisted_count"]
+            added = {run["after"]["persisted_count"] - run["before"]["persisted_count"] for run in mine}
+            failed = [step for run in mine for step in run["steps"] if step["failed"]]
+            if journey == "cart.v2" and target["role"] == "head":
+                assert added == {0}
+                assert failed
+                for step in failed:
+                    assert b" 500 " in s.proof(step["proof"])
             else:
-                assert ("effect", "contradicted") not in results
-            if journey == "receipt.mail":
-                deliveries = [json.loads(line) for line in mail_log.read_text(encoding="utf-8").splitlines()]
-                assert len(deliveries) == sum(
-                    run["after"]["persisted_count"] - run["before"]["persisted_count"] for run in runs
-                )
+                assert added == {1}
+                assert failed == []
+
+        results = {(o.obligation, o.result) for o in s.report.observations}
+        if journey == "cart.v2":
+            assert ("effect", "contradicted") in results and ("effect", "observed") in results
+        else:
+            assert ("effect", "contradicted") not in results
+        for o in s.observations("end"):
+            if o.result == "observed":
+                (data,) = (s.proof(ref) for ref in o.proof)
+                assert data.startswith(f"POST /{s.collection}/items ".encode()) and b" 303 " in data
+                assert len(json.loads(data.split(b"\r\n\r\n")[-1])["items"]) == 1
+        for o in s.observations("effect"):
+            (data,) = (s.proof(ref) for ref in o.proof)
+            assert data.startswith(f"GET /{s.collection} ".encode())
+            items = json.loads(data.split(b"\r\n\r\n")[-1])["items"]
+            assert len(items) == (1 if o.result == "observed" else 0)
+
+        (db,) = s.observations("dependency:db")
+        assert db.result == "observed"
+        assert len(json.loads(s.proof(db.proof[0]).split(b"\r\n\r\n")[-1])["items"]) == 1
+        if journey == "receipt.mail":
+            assert len(deliveries) == sum(
+                run["after"]["persisted_count"] - run["before"]["persisted_count"] for run in runs
+            )
+            (mail,) = s.observations("dependency:mail")
+            assert mail.result == "observed"
+            receipt = re.search(rb'"receipt": "(receipt-\d+)"', s.proof(mail.proof[0])).group(1).decode()
+            assert receipt in mail.seen
+            assert receipt in {delivery["accepted"] for delivery in deliveries}
+        else:
+            assert not s.observations("dependency:mail")
+
+
+def test_blind_session_reports_a_mail_stub_that_never_answers(tmp_path, offline):
+    checkout, base, v1, _ = _make_app_checkout(tmp_path)
+    candidates = {
+        "receipt.mail": _verified_candidate(
+            parent="7403", journey="receipt.mail", base=base, head=v1, challenge_kind="write",
+            dependencies=("db", "mail"), **_ORDERS,
+        ),
+    }
+    (s,), mail_log = _run_blind_sessions(tmp_path, checkout, base, candidates, mail_mode="drop")
+
+    assert not mail_log.exists()
+    for label in s.record["targets"]:
+        assert _store_count(s.stores[label], "orders") == 0
+    assert {run["after"]["persisted_count"] for run in s.envelope["runs"]} == {0}
+    assert not [o for o in s.report.observations if o.obligation in ("end", "effect") and o.result == "observed"]
+
+    (mail,) = s.observations("dependency:mail")
+    assert mail.result == "contradicted"
+    assert "receipt delivery failed" in mail.seen
+    assert b" 502 " in s.proof(mail.proof[0])
+    (db,) = s.observations("dependency:db")
+    assert db.result == "stopped" and db.missing in s.report.missing
