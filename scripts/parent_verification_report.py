@@ -12,10 +12,12 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from lib import qa_attribution
 from lib.dispatch.types import Comment
 from lib.evidence.criteria import ORCHESTRATOR, criteria_evidence, quoted_ticket
 from lib.evidence.findings import blocking_ids, findings_evidence
-from lib.evidence.receipt import EvidenceReceipt
+from lib.evidence.receipt import EvidenceReceipt, read_record, verify
+from lib.feeder import IssueRecord
 from lib.feeder.template import parse_intake
 from lib.followups import (
     _ALSO_GOAL,
@@ -34,8 +36,10 @@ from lib.followups import (
 )
 from lib.handoff import Handoff, HandoffError, matching_head, parse_comment
 from lib.handoff_check import DeltaValidation, validate_handoff_delta
-from lib.initiative_acceptance import intent_revision
+from lib.initiative_acceptance import Check, acceptance_key, intent_revision
 from lib.initiative_findings import DeferredFinding, FindingSource, assess
+from lib.initiative_outcome_report import ChildNode, Dependency, DependencyRun, OutcomeRow, ParentPromise, TransitionRun
+from lib.initiative_outcome_report import report as outcome_report
 from lib.initiative_requirements import (
     DesignAsset,
     Exclusion,
@@ -51,6 +55,7 @@ from lib.project_identity import ProjectIdentityError, normalize_repo, project_i
 from lib.qa_trial_readiness import _PRIVATE_PATH, _UNGROUPED_HEX
 from lib.redact import redact
 from lib.split_coverage import check_coverage, claims_from_child
+from lib.verified_delivery import AcceptanceSpec
 
 _EXPORT_FIELDS = {"provenance", "parent_number", "issues", "initiative", "artifacts", "followups", "combined_acceptance"}
 _INITIATIVE_FIELDS = {
@@ -58,6 +63,11 @@ _INITIATIVE_FIELDS = {
     "exclusions", "design_assets", "suggestions", "removals",
 }
 _ARTIFACT_FIELDS = {"object_key", "content", "observed_at"}
+_COMBINED_FIELDS = {
+    "initiative_id", "integrated_head", "checks", "transitions", "dependencies", "dependency_runs", "observed_at",
+}
+_SCENARIO_RESULTS = ("verified", "failed", "inconclusive", "needs-human")
+_COMMIT = re.compile(r"[0-9a-f]{40}")
 _PROVENANCE = {"schema_version", "source_kind", "project_id", "repo", "exported_at"}
 _FORBIDDEN = {
     "prompt", "raw_prompt", "system_prompt", "user_prompt", "messages", "transcript",
@@ -169,7 +179,7 @@ def load_export(text: str, *, project: str | None = None) -> dict:
         export = json.loads(text, object_pairs_hook=_unique_fields, parse_constant=_finite, parse_float=_finite)
         expected, repo = _validate_export_shape(export)
         for key, value in _entries(export):
-            if key.endswith("_at"):
+            if key.endswith("_at") and key != "expires_at":
                 _check_timestamp(value)
         if project is not None and project != expected:
             raise Refused("project-mismatch")
@@ -215,7 +225,12 @@ def apply_as_of(export: dict, as_of: str) -> tuple[dict, int]:
             return record
         return value
 
-    return visit(export), excluded
+    filtered = visit(export)
+    combined = filtered.get("combined_acceptance")
+    if isinstance(combined, dict) and later(combined, "observed_at"):
+        filtered["combined_acceptance"] = None
+        excluded += 1
+    return filtered, excluded
 
 
 def _seq(value: object) -> list:
@@ -708,6 +723,244 @@ def _valid_promise_source(
     return found
 
 
+def _fields(raw: object, required: set[str], optional: set[str] = frozenset()) -> dict:
+    if not isinstance(raw, dict) or not required <= raw.keys() <= required | optional:
+        raise Refused("invalid-export")
+    return raw
+
+
+def _name(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise Refused("invalid-export")
+    return value
+
+
+def _commit(value: object) -> str:
+    if not isinstance(value, str) or not _COMMIT.fullmatch(value):
+        raise Refused("invalid-export")
+    return value
+
+
+def _flag(value: object) -> bool:
+    if type(value) is not bool:
+        raise Refused("invalid-export")
+    return value
+
+
+def _items(raw: dict, key: str) -> list:
+    value = raw.get(key, [])
+    if not isinstance(value, list):
+        raise Refused("invalid-export")
+    return value
+
+
+def _lane_check(raw: object) -> qa_attribution.Check | None:
+    if raw is None:
+        return None
+    fields = _fields(raw, {"ok", "detail"})
+    if not isinstance(fields["detail"], str):
+        raise Refused("invalid-export")
+    return qa_attribution.Check(_flag(fields["ok"]), fields["detail"])
+
+
+def _scenario(raw: object) -> qa_attribution.ScenarioResult | None:
+    if raw is None:
+        return None
+    fields = _fields(raw, {"id", "result"}, {"observed", "cause", "findings"})
+    if (
+        not isinstance(fields["id"], str)
+        or fields["result"] not in _SCENARIO_RESULTS
+        or fields.get("cause") not in (None, "product", "drift")
+        or not isinstance(fields.get("observed", ""), str)
+        or not isinstance(fields.get("findings", []), list)
+    ):
+        raise Refused("invalid-export")
+    return qa_attribution.scenario_result(fields)
+
+
+def _lane(raw: object) -> qa_attribution.LaneChecks:
+    fields = _fields(raw, set(), {"boot", "fixture", "artifact", "app"})
+    return qa_attribution.LaneChecks(
+        boot=_lane_check(fields.get("boot")),
+        fixture=_lane_check(fields.get("fixture")),
+        artifact=_lane_check(fields.get("artifact")),
+        app=_scenario(fields.get("app")),
+    )
+
+
+def _transition(raw: object) -> TransitionRun:
+    fields = _fields(
+        raw, {"outcome_id", "proof_id", "from_step", "to_step", "head", "head_checks"},
+        {"base_head", "base_checks", "observed_at"},
+    )
+    base_head, base_checks = fields.get("base_head"), fields.get("base_checks")
+    if (base_head is None) != (base_checks is None) or base_head == fields["head"]:
+        raise Refused("invalid-export")
+    return TransitionRun(
+        _name(fields["outcome_id"]), _name(fields["proof_id"]),
+        _name(fields["from_step"]), _name(fields["to_step"]), _commit(fields["head"]),
+        None if base_head is None else _commit(base_head),
+        _lane(fields["head_checks"]),
+        None if base_checks is None else _lane(base_checks),
+    )
+
+
+def _receipt_check(raw: object) -> tuple[str, str, bool, EvidenceReceipt]:
+    fields = _fields(raw, {"outcome_id", "proof_id", "passed", "receipt"}, {"observed_at"})
+    if not isinstance(fields["receipt"], dict):
+        raise Refused("invalid-export")
+    try:
+        receipt = read_record(fields["receipt"])
+    except ValueError:
+        raise Refused("invalid-export") from None
+    return _name(fields["outcome_id"]), _name(fields["proof_id"]), _flag(fields["passed"]), receipt
+
+
+def _parse_combined(raw: object) -> dict | None:
+    if raw is None:
+        return None
+    fields = _fields(raw, set(), _COMBINED_FIELDS)
+    head = fields.get("integrated_head")
+    dependencies = tuple(
+        Dependency(_name(d["outcome_id"]), _name(d["name"]))
+        for d in (_fields(item, {"outcome_id", "name"}) for item in _items(fields, "dependencies"))
+    )
+    runs = [
+        _fields(item, {"outcome_id", "name", "head", "live"}, {"observed_at"})
+        for item in _items(fields, "dependency_runs")
+    ]
+    dependency_runs = tuple(
+        DependencyRun(_name(r["outcome_id"]), _name(r["name"]), _commit(r["head"]), _flag(r["live"]))
+        for r in runs
+    )
+    declared = {(d.outcome_id, d.name) for d in dependencies}
+    if any((r.outcome_id, r.name) not in declared for r in dependency_runs):
+        raise Refused("invalid-export")
+    return {
+        "initiative_id": _name(fields["initiative_id"]) if "initiative_id" in fields else None,
+        "head": None if head is None else _commit(head),
+        "checks": tuple(_receipt_check(item) for item in _items(fields, "checks")),
+        "transitions": tuple(_transition(item) for item in _items(fields, "transitions")),
+        "dependencies": dependencies,
+        "dependency_runs": dependency_runs,
+    }
+
+
+def _acceptance_checks(
+    initiative: Initiative,
+    combined: dict,
+    snapshot: IntentSnapshot,
+    store: dict[str, bytes],
+    now: int,
+) -> tuple[Check, ...]:
+    outcomes = {outcome.id: outcome for outcome in initiative.outcomes}
+    methods = {method.id: method for method in initiative.proof_methods}
+    assets = {asset.id: asset for asset in initiative.design_assets}
+    checks = []
+    for outcome_id, proof_id, passed, receipt in combined["checks"]:
+        outcome = outcomes.get(outcome_id)
+        if outcome is None or proof_id not in outcome.proof_ids:
+            raise Refused("invalid-export")
+        verification = verify(receipt, snapshot=snapshot, head=combined["head"] or "", fetch=store.get, now=now)
+        pins = tuple(assets[asset_id] for asset_id in outcome.asset_ids)
+        checks.append(Check(outcome_id, methods[proof_id], pins, receipt.tested_head, verification, passed))
+    return tuple(checks)
+
+
+def _record(number: int, issue: dict, body: str) -> IssueRecord:
+    state, reason = issue.get("state", "open"), issue.get("reason")
+    if not isinstance(state, str) or (reason is not None and not isinstance(reason, str)):
+        raise Refused("invalid-export")
+    return IssueRecord(number, state, reason, body)
+
+
+def _merged(issue: dict) -> bool:
+    return bool((issue.get("pr") or {}).get("merged_at") or issue.get("merged_at"))
+
+
+def _outcome_gaps(row: OutcomeRow) -> list[str]:
+    gaps = {
+        f"{reason}:{obligation.outcome_id}/{obligation.proof_id}"
+        for obligation in row.obligations
+        for reason in obligation.reasons
+    }
+    for item in row.contradictions:
+        cause = item.attribution.cause if item.attribution is not None else "unattributed"
+        gaps.add(f"contradiction:{item.kind}:{item.outcome_id}/{item.proof_id}:{cause}")
+    if row.verification != "verified" and not gaps:
+        gaps.add(f"combined-acceptance-{row.verification.replace('_', '-')}")
+    return sorted(gaps)
+
+
+def _combined_step(
+    export: dict,
+    initiative: Initiative | None,
+    root: int,
+    ordered: list[int],
+    parent_of: dict[int, int | None],
+    by_number: dict[int, dict],
+    bodies: dict[int, str],
+    snapshots: dict[int, IntentSnapshot],
+    store: dict[str, bytes],
+    now: int,
+) -> dict:
+    combined = _parse_combined(export.get("combined_acceptance"))
+    revisions = {"intent": snapshots[root].revision}
+    if initiative is None:
+        return _step("combined-acceptance", root, f"issue#{root}", revisions, None, ["no-initiative"])
+    revisions["initiative"] = bytes.fromhex(initiative.intent_digest).hex(":", 8)
+    if combined is None:
+        return _step("combined-acceptance", root, f"issue#{root}", revisions, None, ["no-combined-acceptance"])
+    if combined["head"] is not None:
+        revisions["head"] = _group_hex(combined["head"])
+
+    requirements = {req.id: req for number in ordered for req in snapshots[number].requirements}
+    snapshot = replace(
+        snapshots[root],
+        issue_key=acceptance_key(initiative),
+        revision=intent_revision(initiative),
+        requirements=tuple(requirements.values()),
+    )
+    merged = frozenset(number for number in ordered if _merged(by_number[number]))
+    slice_ids = {item.id for item in initiative.slices}
+    merged_slices: set[str] = set()
+    for number in merged:
+        explicit = by_number[number].get("slice_id")
+        if explicit in slice_ids:
+            merged_slices.add(explicit)
+        else:
+            merged_slices.update(item.id for item in initiative.slices if item.ticket == str(number))
+
+    def node(number: int) -> ChildNode:
+        kids = tuple(node(child) for child in ordered if child != root and parent_of[child] == number)
+        return ChildNode(_record(number, by_number[number], bodies[number]), kids)
+
+    promise = ParentPromise(
+        parent=_record(root, by_number[root], bodies[root]),
+        initiative_id=combined["initiative_id"] or initiative.id,
+        children=node(root).children,
+        spec=AcceptanceSpec(
+            initiative,
+            combined["head"],
+            tuple(sorted(merged_slices)),
+            checks=_acceptance_checks(initiative, combined, snapshot, store, now),
+        ),
+        merged=merged,
+        transitions=combined["transitions"],
+        dependencies=combined["dependencies"],
+        dependency_runs=combined["dependency_runs"],
+    )
+    if promise.initiative_id != initiative.id:
+        return _step("combined-acceptance", root, f"issue#{root}", revisions, None, ["foreign-initiative"])
+    try:
+        row = outcome_report(promise, now=now)
+    except (KeyError, TypeError, ValueError):
+        raise Refused("invalid-export") from None
+    gaps = _outcome_gaps(row)
+    evidence = row.verification if row.verification in ("verified", "failed") else "missing"
+    return _step("combined-acceptance", root, f"issue#{root}", revisions, None, gaps, evidence)
+
+
 def replay(export: dict, *, now: int | None = None) -> dict:
     if now is None:
         now = int(datetime.fromisoformat(export["provenance"]["exported_at"]).timestamp())
@@ -860,6 +1113,7 @@ def replay(export: dict, *, now: int | None = None) -> dict:
             )
         )
 
+    steps.append(_combined_step(export, initiative, root, ordered, parent_of, by_number, bodies, snapshots, store, now))
     first_gap = next((idx for idx, step in enumerate(steps) if step["gaps"]), None)
     return {"parent": parent_number, "promise": f"issue#{root}", "steps": steps, "first_gap": first_gap}
 

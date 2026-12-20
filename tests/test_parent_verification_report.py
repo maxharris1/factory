@@ -12,12 +12,13 @@ from lib.dispatch.types import Comment
 from lib.evidence.criteria import criteria_evidence
 from lib.feeder.template import parse_intake
 from lib.feeder_gates import parse_gate_lines
-from lib.evidence.receipt import EvidenceReceipt
+from lib.evidence.receipt import EvidenceReceipt, to_record
 from lib.followups import (
     followup_addition, followup_issue, followup_marker, slice_sections, split_dependencies, split_issue, split_parts,
 )
 from lib.handoff import format_header
 from lib.handoff_check import HandoffDelta, ReusedReceiptRef, format_handoff_delta
+from lib.initiative_acceptance import acceptance_key, intent_revision
 from lib.initiative_requirements import Initiative, Outcome, ProofMethod, Slice
 from lib.intent_snapshot import freeze
 from lib.journeys import qa_tag
@@ -87,6 +88,11 @@ def test_valid_export_reports_provenance(run):
                     "stage": "verdict", "issue": 1, "source": "issue#1",
                     "revisions": {"intent": empty_rev}, "role": None, "evidence": "missing",
                     "gaps": ["no-verdict"],
+                },
+                {
+                    "stage": "combined-acceptance", "issue": 1, "source": "issue#1",
+                    "revisions": {"intent": empty_rev}, "role": None, "evidence": "missing",
+                    "gaps": ["no-initiative"],
                 },
             ],
         },
@@ -505,19 +511,62 @@ def _nested_split_export(
     for number in (3, 4, 5):
         _add_ready(data, number, 100 + number)
         _add_verdict(data, number, 300 + number)
+        _issue_by_number(data, number)["merged_at"] = "2026-11-29T09:00:00Z"
+    data["combined_acceptance"] = {
+        "integrated_head": _INTEGRATED,
+        "checks": [_combined_check(data, outcome, proof) for outcome, proof in _OBLIGATIONS],
+    }
     _add_qa(data, 5, 405)
     return data
 
 
-def _initiative_revision(raw: dict) -> str:
-    initiative = Initiative(
+_INTEGRATED = "e0f1" * 10
+_OBLIGATIONS = (("visible", "banner"), ("visible", "journey"), ("markup", "file"))
+
+
+def _initiative(raw: dict) -> Initiative:
+    return Initiative(
         id=raw["id"],
         version=raw["version"],
         slices=tuple(Slice(**s) for s in raw["slices"]),
         outcomes=tuple(Outcome(**{**o, "proof_ids": tuple(o["proof_ids"])}) for o in raw["outcomes"]),
         proof_methods=tuple(ProofMethod(**p) for p in raw["proof_methods"]),
     )
-    return bytes.fromhex(initiative.intent_digest).hex(":", 8)
+
+
+def _initiative_revision(raw: dict) -> str:
+    return bytes.fromhex(_initiative(raw).intent_digest).hex(":", 8)
+
+
+def _combined_check(
+    data: dict, outcome_id: str, proof_id: str, *, passed: bool = True, requirement_id: str | None = None,
+    content: str | None = None, **overrides,
+) -> dict:
+    initiative = _initiative(data["initiative"])
+    if requirement_id is None:
+        requirement_id = _issue_snapshot(_issue_by_number(data, 1)).requirements[0].id
+    key = f"combined/{outcome_id}-{proof_id}-{len(data.get('artifacts', []))}.txt"
+    content = content or f"{outcome_id} {proof_id} held at the integrated head"
+    data.setdefault("artifacts", []).append({"object_key": key, "content": content})
+    receipt = EvidenceReceipt(**{
+        "issue_key": acceptance_key(initiative), "intent_revision": intent_revision(initiative),
+        "requirement_id": requirement_id, "tested_head": _INTEGRATED, "claim": "Combined journey holds.",
+        "observation": "1 passed.", "environment": "local", "kind": "test-result", "object_key": key,
+        "sha256": hashlib.sha256(content.encode()).hexdigest(), "expires_at": None, **overrides,
+    })
+    return {"outcome_id": outcome_id, "proof_id": proof_id, "passed": passed, "receipt": to_record(receipt)}
+
+
+def _combined_step(data: dict, revisions: dict | None = None, **step) -> dict:
+    return {
+        "stage": "combined-acceptance", "issue": 1, "source": "issue#1",
+        "revisions": revisions or {
+            "intent": _issue_snapshot(_issue_by_number(data, 1)).revision,
+            "initiative": _initiative_revision(data["initiative"]),
+            "head": "e0f1e0f1:e0f1e0f1e0f1e0f1:e0f1e0f1e0f1e0f1",
+        },
+        "role": None, "evidence": "verified", "gaps": [], **step,
+    }
 
 
 def test_split_trace_replays_nested_promise(run):
@@ -569,6 +618,7 @@ def test_split_trace_replays_nested_promise(run):
                     "revisions": {"intent": intent_rev, "head": _GROUPED_HEAD}, "role": "qa",
                     "evidence": "verified", "gaps": [],
                 })
+    expected_steps.append(_combined_step(data))
     assert trace == {"parent": 1, "promise": "issue#1", "first_gap": None, "steps": expected_steps}
 
     child_parent = _nested_split_export(parent_number=2)
@@ -662,6 +712,7 @@ def test_split_trace_canonical_comment_sources(run):
         (5, "ready", "issue#5#comment-105"),
         (5, "verdict", "issue#5#comment-305"),
         (5, "qa", "issue#5#comment-405"),
+        (1, "combined-acceptance", "issue#1"),
     ]
 
 
@@ -1071,7 +1122,7 @@ def test_followup_replay_full_lifecycle(run, monkeypatch):
         (2, "intake"), (2, "split"), (2, "plan"),
         (3, "intake"), (3, "split"), (3, "ready"), (3, "verdict"),
         (4, "intake"), (4, "split"), (4, "ready"), (4, "verdict"), (4, "followup"), (4, "ready"), (4, "verdict"),
-        (5, "intake"), (5, "split"), (5, "ready"), (5, "verdict"), (5, "qa"),
+        (5, "intake"), (5, "split"), (5, "ready"), (5, "verdict"), (5, "qa"), (1, "combined-acceptance"),
     ]
     assert steps[14] == {
         "stage": "followup", "issue": 4, "source": "issue#100", "role": "reviewer", "evidence": "verified",
@@ -1209,7 +1260,7 @@ def test_plan_and_ready_receipts_replay_nested_lifecycle(run):
         (2, "intake"), (2, "split"), (2, "plan"),
         (3, "intake"), (3, "split"), (3, "ready"), (3, "ready"), (3, "verdict"),
         (4, "intake"), (4, "split"), (4, "ready"), (4, "verdict"),
-        (5, "intake"), (5, "split"), (5, "ready"), (5, "verdict"), (5, "qa"),
+        (5, "intake"), (5, "split"), (5, "ready"), (5, "verdict"), (5, "qa"), (1, "combined-acceptance"),
     ]
     rev3 = _intent_revision(3, issue3["body"])
     ready_steps = [step for step in trace["steps"] if step["stage"] == "ready"]
@@ -1560,6 +1611,177 @@ def test_verdict_undated_correction_uses_numeric_order_and_round_base(run):
     assert verdicts[-1]["revisions"]["base"] == bytes.fromhex(base).hex(":", 8)
 
 
+def _lane(result: str, observed: str, *, boot: bool = True) -> dict:
+    app = {"id": "checkout", "result": result, "observed": observed}
+    if result == "failed":
+        app["cause"] = "product"
+    return {
+        "boot": {"ok": boot, "detail": "booted"}, "fixture": {"ok": True, "detail": "seeded"},
+        "artifact": {"ok": True, "detail": "stored"}, "app": app,
+    }
+
+
+def _transition(head_checks: dict, base_checks: dict | None = None, **overrides) -> dict:
+    record = {
+        "outcome_id": "visible", "proof_id": "banner", "from_step": "store", "to_step": "header",
+        "head": _INTEGRATED, "head_checks": head_checks, **overrides,
+    }
+    if base_checks is not None:
+        record.update(base_head="cd34" * 10, base_checks=base_checks)
+    return record
+
+
+def _combined(data: dict) -> dict:
+    return data["combined_acceptance"]
+
+
+def _replace_banner_check(data: dict, **overrides) -> None:
+    _combined(data)["checks"][0] = _combined_check(data, "visible", "banner", **overrides)
+
+
+def _fail_banner(data: dict, *transitions: dict) -> None:
+    _combined(data)["checks"][0]["passed"] = False
+    _combined(data)["transitions"] = list(transitions)
+
+
+def _declare_payments(data: dict, *runs: dict) -> None:
+    _combined(data)["dependencies"] = [{"outcome_id": "visible", "name": "payments"}]
+    _combined(data)["dependency_runs"] = [
+        {"outcome_id": "visible", "name": "payments", "head": _INTEGRATED, "live": True, **run} for run in runs
+    ]
+
+
+def _tamper_banner_artifact(data: dict) -> None:
+    key = _combined(data)["checks"][0]["receipt"]["object_key"]
+    next(a for a in data["artifacts"] if a["object_key"] == key)["content"] += " (edited)"
+
+
+def _drop_banner_artifact(data: dict) -> None:
+    key = _combined(data)["checks"][0]["receipt"]["object_key"]
+    data["artifacts"] = [a for a in data["artifacts"] if a["object_key"] != key]
+
+
+def _late_banner_artifact(data: dict) -> None:
+    key = _combined(data)["checks"][0]["receipt"]["object_key"]
+    next(a for a in data["artifacts"] if a["object_key"] == key)["observed_at"] = "2026-11-30T12:00:01Z"
+
+
+_SHOWN, _MISSING = _lane("verified", "Banner shown"), _lane("failed", "Banner missing")
+_CONTRADICTION = "contradiction:transition:visible/banner"
+_DEPENDENCY_GAPS = ("visible/banner", "visible/journey")
+
+
+@pytest.mark.parametrize("mutate,args,evidence,gaps", [
+    (lambda d: None, (), "verified", []),
+    (lambda d: _replace_banner_check(d, expires_at=_AS_OF_EPOCH + 1), ("--as-of", _AS_OF), "verified", []),
+    (lambda d: _replace_banner_check(d, requirement_id=_review_requirement(d, 4)), (), "verified", []),
+    (lambda d: _replace_banner_check(d, expires_at=_AS_OF_EPOCH), ("--as-of", _AS_OF), "missing",
+     ["stale:visible/banner"]),
+    (lambda d: _replace_banner_check(d, intent_revision="0" * 16), (), "missing", ["stale:visible/banner"]),
+    (lambda d: _replace_banner_check(d, tested_head="cd56" * 10), (), "missing", ["stale:visible/banner"]),
+    (lambda d: _replace_banner_check(d, issue_key="4"), (), "missing", ["unverified:visible/banner"]),
+    (lambda d: _replace_banner_check(d, requirement_id="req-ffffffffffff"), (), "missing",
+     ["unverified:visible/banner"]),
+    (_drop_banner_artifact, (), "missing", ["unverified:visible/banner"]),
+    (_late_banner_artifact, ("--as-of", _AS_OF), "missing", ["unverified:visible/banner"]),
+    (_tamper_banner_artifact, (), "missing", ["unverified:visible/banner"]),
+    (lambda d: _fail_banner(d, _transition(_MISSING, _SHOWN)), (), "failed",
+     [f"{_CONTRADICTION}:product-defect", "failed:visible/banner"]),
+    (lambda d: _fail_banner(d, _transition(_MISSING, _MISSING)), (), "failed",
+     [f"{_CONTRADICTION}:pre-existing", "failed:visible/banner"]),
+    (lambda d: _fail_banner(d, _transition(_lane("inconclusive", "Banner missing", boot=False), _SHOWN)), (), "failed",
+     [f"{_CONTRADICTION}:setup-failure", "failed:visible/banner"]),
+    (lambda d: _fail_banner(d, _transition(_MISSING)), (), "failed",
+     [f"{_CONTRADICTION}:unknown", "failed:visible/banner"]),
+    (lambda d: _fail_banner(d, _transition(_MISSING, _SHOWN, head="cd56" * 10)), (), "failed",
+     [f"{_CONTRADICTION}:unattributed", "failed:visible/banner"]),
+    (lambda d: _combined(d)["checks"].append(_combined_check(d, "visible", "banner", passed=False)), (), "failed",
+     ["conflict:visible/banner", f"{_CONTRADICTION}:unattributed"]),
+    (lambda d: _declare_payments(d, {}), (), "verified", []),
+    (lambda d: _declare_payments(d, {"live": False}), (), "missing",
+     [f"mocked-dependency:{gap}" for gap in _DEPENDENCY_GAPS]),
+    (lambda d: _declare_payments(d), (), "missing", [f"unobserved-dependency:{gap}" for gap in _DEPENDENCY_GAPS]),
+    (lambda d: _declare_payments(d, {"head": "cd56" * 10}), (), "missing",
+     [f"unobserved-dependency:{gap}" for gap in _DEPENDENCY_GAPS]),
+    (lambda d: _issue_by_number(d, 3).pop("merged_at"), (), "missing", ["pending:markup/file"]),
+    (lambda d: _issue_by_number(d, 3).update(merged_at="2026-11-30T12:00:01Z"), ("--as-of", _AS_OF), "missing",
+     ["pending:markup/file"]),
+    (lambda d: _combined(d).update(integrated_head=None), (), "missing",
+     ["missing:markup/file", "missing:visible/banner", "missing:visible/journey"]),
+    (lambda d: _combined(d).update(initiative_id="other-initiative"), (), "missing", ["foreign-initiative"]),
+    (lambda d: d.pop("combined_acceptance"), (), "missing", ["no-combined-acceptance"]),
+    (lambda d: _combined(d).update(observed_at="2026-11-30T12:00:01Z"), ("--as-of", _AS_OF), "missing",
+     ["no-combined-acceptance"]),
+    (lambda d: d.pop("initiative"), (), "missing", ["no-initiative"]),
+])
+def test_combined_acceptance_step_grades_receipts_transitions_and_dependencies(run, mutate, args, evidence, gaps):
+    data = _nested_split_export()
+    revisions = _combined_step(data)["revisions"]
+    mutate(data)
+    code, out, err = run(data, *args)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    step = trace["steps"][-1]
+    if gaps[:1] in (["no-initiative"], ["no-combined-acceptance"]) or _combined(data)["integrated_head"] is None:
+        del revisions["head"]
+    if "initiative" not in data:
+        del revisions["initiative"]
+    assert step == _combined_step(data, revisions, evidence=evidence, gaps=gaps)
+    if "initiative" in data:
+        assert trace["first_gap"] == (len(trace["steps"]) - 1 if gaps else None)
+    assert not re.search(r"[0-9a-f]{32,}", out)
+    assert "Banner" not in out and "booted" not in out
+
+
+def _malformed_lane(data: dict, lane: dict) -> None:
+    _fail_banner(data, _transition(lane, _SHOWN))
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda d: d.update(combined_acceptance="bad"),
+    lambda d: _combined(d).update(extra=1),
+    lambda d: _combined(d).update(checks={}),
+    lambda d: _combined(d).update(integrated_head="e0f1" * 5),
+    lambda d: _combined(d).update(initiative_id=""),
+    lambda d: _combined(d)["checks"][0].pop("receipt"),
+    lambda d: _combined(d)["checks"][0].update(passed=1),
+    lambda d: _combined(d)["checks"][0]["receipt"].update(version=2),
+    lambda d: _combined(d)["checks"][0]["receipt"].update(expires_at="2026-12-01T00:00:00Z"),
+    lambda d: _combined(d)["checks"][0]["receipt"].update(expires_at=1.5),
+    lambda d: _combined(d)["checks"][0]["receipt"].update(tested_head="abc"),
+    lambda d: _combined(d)["checks"][0].update(outcome_id="ghost"),
+    lambda d: _combined(d)["checks"][0].update(proof_id="file"),
+    lambda d: _malformed_lane(d, {**_MISSING, "app": {**_MISSING["app"], "result": "maybe"}}),
+    lambda d: _malformed_lane(d, {**_MISSING, "app": {**_MISSING["app"], "cause": "flaky"}}),
+    lambda d: _malformed_lane(d, {**_MISSING, "app": {"result": "failed"}}),
+    lambda d: _malformed_lane(d, {**_MISSING, "boot": {"ok": "yes", "detail": "booted"}}),
+    lambda d: _malformed_lane(d, {**_MISSING, "extra": {}}),
+    lambda d: _fail_banner(d, _transition(_MISSING, _SHOWN, outcome_id="ghost")),
+    lambda d: _fail_banner(d, _transition(_MISSING, _SHOWN, head="abc")),
+    lambda d: _fail_banner(d, {k: v for k, v in _transition(_MISSING).items() if k != "to_step"}),
+    lambda d: _combined(d).update(dependencies=[{"outcome_id": "ghost", "name": "payments"}]),
+    lambda d: _combined(d).update(dependencies=[{"outcome_id": "visible", "name": ""}]),
+    lambda d: _combined(d).update(
+        dependency_runs=[{"outcome_id": "visible", "name": "payments", "head": _INTEGRATED, "live": True}],
+    ),
+    lambda d: _declare_payments(d, {"live": "yes"}),
+    lambda d: _issue_by_number(d, 1).update(state=5),
+    lambda d: (d.pop("initiative"), _combined(d)["checks"][0].update(passed="yes")),
+    lambda d: (d.pop("initiative"), _combined(d).update(transitions=[{}])),
+    lambda d: (_declare_payments(d, {}), _combined(d).pop("dependencies"), d.pop("initiative")),
+    lambda d: (_declare_payments(d, {}), _combined(d).pop("dependencies"), _combined(d).update(initiative_id="other")),
+    lambda d: _combined(d).update(initiative_id=None),
+    lambda d: (d.pop("initiative"), _combined(d).update(initiative_id=None)),
+    lambda d: _fail_banner(d, {**_transition(_MISSING, _SHOWN), "base_head": _INTEGRATED}),
+    lambda d: _fail_banner(d, {**_transition(_MISSING, _SHOWN), "base_head": None}),
+    lambda d: _fail_banner(d, {**_transition(_MISSING), "base_head": "cd34" * 10}),
+])
+def test_combined_acceptance_refuses_malformed_records(run, mutate):
+    data = _nested_split_export()
+    mutate(data)
+    assert run(data) == (2, "", "refused: invalid-export\n")
+
+
 def test_qa_steps_replay_results_staleness_and_absence(run, monkeypatch):
     def blocked(*args, **kwargs):
         pytest.fail("unexpected network or database access")
@@ -1582,8 +1804,8 @@ def test_qa_steps_replay_results_staleness_and_absence(run, monkeypatch):
     trace = json.loads(out)["trace"]
     assert trace["first_gap"] is None
     assert 99 not in {s["issue"] for s in trace["steps"]}
-    assert [(s["issue"], s["stage"]) for s in trace["steps"][-2:]] == [(5, "verdict"), (5, "qa")]
-    assert trace["steps"][-1] == {
+    assert [(s["issue"], s["stage"]) for s in trace["steps"][-3:]] == [(5, "verdict"), (5, "qa"), (1, "combined-acceptance")]
+    assert trace["steps"][-2] == {
         "stage": "qa",
         "issue": 5,
         "source": "issue#5#comment-405",
