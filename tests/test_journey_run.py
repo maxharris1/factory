@@ -319,6 +319,8 @@ def test_each_arm_opens_a_new_session_after_a_confirmed_reset() -> None:
     assert [a.status for a in result.attempts] == ["passed", "passed", "passed", "reset-unconfirmed"]
     assert [a.phase for a in result.attempts] == ["control", "challenge", "reproduction", "challenge"]
     assert all(a.role == "subject" for a in result.attempts)
+    assert result.assessment is not None
+    assert result.assessment.outcome == "inconclusive"
     assert [a.material_failure for a in result.attempts] == [False, True, False, False]
     assert result.first_failure == result.attempts[1]
     assert result.first_failure.persisted == "broken"
@@ -331,6 +333,177 @@ def test_each_arm_opens_a_new_session_after_a_confirmed_reset() -> None:
             events.append(("read_state", index))
         events.append(("release", index))
     assert adapter.calls == events
+
+
+@pytest.mark.parametrize("write", [True, False])
+@pytest.mark.parametrize("reproduced", [True, False])
+def test_material_failure_is_reproduced_in_a_fresh_session(write: bool, reproduced: bool) -> None:
+    chosen = _plan(write=write)
+    adverse = chosen.challenge.arms[1]
+    counts: dict[int, int] = {}
+
+    def perform(session: int, step: int, text: str) -> Effect:
+        broken = session == 2 or (session == 3 and reproduced)
+        if write:
+            counts[session] = 2 if broken else 1
+            return Effect("local-write", text, artifact=b"write")
+        return Effect("read", text, artifact=b"read", failed=broken)
+
+    adapter = FakeAdapter(
+        "primary",
+        effects=SAFE_EFFECTS if write else frozenset({"read"}),
+        state_for_arm=lambda i: {"persisted_count": counts.get(i, 0)},
+        on_perform=perform,
+    )
+    result = run(_request(challenge_plan=chosen), Registry.from_adapters((adapter,)))
+    first, repeat = result.attempts[1:3]
+    assert result.first_failure == first
+    assert (first.phase, repeat.phase, repeat.index) == ("challenge", "reproduction", 2)
+    assert first.revision == repeat.revision == SUBJECT.head
+    assert first.arm == repeat.arm == adverse.id
+    assert first.steps == repeat.steps == adverse.steps
+    assert first.before == repeat.before == {"persisted_count": 0}
+    assert first.persisted == ("broken" if write else None)
+    assert first.material_failure and repeat.material_failure is reproduced
+    assert adapter.sessions[1] is not adapter.sessions[2]
+    start = adapter.calls.index(("release", 2)) + 1
+    assert adapter.calls[start : start + 4] == [
+        ("open", "arm-3"),
+        ("reset", 3),
+        ("read_state", 3),
+        ("perform", 3, adverse.steps[0]),
+    ]
+    assert result.assessment is not None
+    finding = result.assessment.findings[1]
+    assert finding.obligation_id == f"arm:{adverse.id}"
+    assert finding.status == ("failed" if reproduced else "conflict")
+    assert finding.material is reproduced
+    assert result.assessment.outcome == ("contradicted" if reproduced else "inconclusive")
+    if not reproduced:
+        assert all(target.revision == SUBJECT.head for target, _, _ in adapter.opens)
+
+
+@pytest.mark.parametrize(
+    ("subject", "base", "attribution"),
+    [
+        ("pass", None, None),
+        ("conflict", None, None),
+        ("missing", None, None),
+        ("fail", "pass", "introduced"),
+        ("fail", "fail", "inherited"),
+        ("fail", "unavailable", "unknown"),
+        ("fail", "reset-unconfirmed", "unknown"),
+        ("fail", "timeout", "unknown"),
+    ],
+)
+def test_base_runs_the_same_challenge_only_when_the_subject_fails(
+    subject: str, base: str | None, attribution: str | None
+) -> None:
+    chosen = _plan(write=False)
+    adverse = chosen.challenge.arms[1]
+    clock = FakeClock()
+
+    def open_session(i: int) -> None:
+        if i == 4 and base == "unavailable":
+            raise Unavailable("sqlite")
+        if base == "timeout" and i in (3, 4):
+            clock.advance(chosen.challenge.minutes * 30)
+
+    def perform(i: int, step: int, text: str) -> Effect:
+        if i >= 4:
+            failed = base == "fail"
+        else:
+            failed = (i == 2 and subject != "pass") or (i == 3 and subject != "conflict")
+        return Effect("read", text, artifact=None if subject == "missing" else b"proof", failed=failed)
+
+    adapter = FakeAdapter(
+        "primary",
+        effects=frozenset({"read"}),
+        on_open=open_session,
+        state_for_arm=lambda i: {"dirty": i == 4 and base == "reset-unconfirmed"},
+        on_perform=perform,
+    )
+    result = run(_request(challenge_plan=chosen, clock=clock), Registry.from_adapters((adapter,)))
+    targets = [Target("acme/shop", SUBJECT.head)] * (2 if subject == "pass" else 3)
+    if base:
+        targets.extend([Target("acme/shop", SUBJECT.base)] * (1 if base == "timeout" else 2))
+    assert [target for target, _, _ in adapter.opens] == targets
+    assert len(result.attempts) == len(targets)
+    assert all(session.released == 1 for session in adapter.sessions)
+    assert result.assessment is not None
+    assert result.assessment.findings[1].attribution == attribution
+    if base is None:
+        assert result.assessment.outcome == "inconclusive"
+        return
+
+    assert result.assessment.outcome == "contradicted"
+    assert result.complete is (attribution != "unknown")
+    assert result.first_failure == result.attempts[1]
+    for index, attempt in enumerate(result.attempts[3:], 1):
+        assert (attempt.role, attempt.phase, attempt.index) == ("base", "base", index)
+        assert attempt.arm == adverse.id and attempt.revision == SUBJECT.base
+        assert adapter.opens[index + 2][2].arm == BlindedArm(f"arm-{index + 3}", adverse.steps, adverse.oracle)
+        if index == 1 and attribution == "unknown":
+            assert attempt.status == base and not attempt.steps
+            continue
+        assert attempt.before == result.attempts[1].before
+        assert attempt.steps == adverse.steps
+        assert attempt.artifacts and all(a.status == "verified" for a in attempt.artifacts)
+        assert all(a.receipt.tested_head == SUBJECT.base for a in attempt.artifacts)
+        assert attempt.artifacts[0].receipt.object_key != result.attempts[index].artifacts[0].receipt.object_key
+
+
+@pytest.mark.parametrize("abort_session", [3, 5], ids=["subject", "base"])
+def test_unsafe_effect_after_verified_step_cannot_confirm_failure(abort_session: int) -> None:
+    def perform(session: int, step: int, text: str) -> Effect:
+        if session == abort_session and step == 2:
+            return Effect("local-write", "unexpected write")
+        return Effect("read", text, artifact=b"proof", failed=session > 1 and step == 2)
+
+    adapter = FakeAdapter("primary", effects=frozenset({"read"}), on_perform=perform)
+    result = run(_request(challenge_plan=_plan(write=False)), Registry.from_adapters((adapter,)))
+
+    first, repeat = result.attempts[-2:]
+    assert first.material_failure and first.arm == repeat.arm
+    assert repeat.status == "unsafe-effect" and not repeat.material_failure
+    assert [artifact.status for artifact in repeat.artifacts] == ["verified"]
+    assert not result.complete
+    assert result.assessment is not None
+    finding = result.assessment.findings[1]
+    if abort_session == 3:
+        assert repeat.phase == "reproduction"
+        assert result.assessment.outcome == "inconclusive"
+        assert finding.status == "unrepeated" and not finding.material
+    else:
+        assert repeat.role == "base"
+        assert result.assessment.outcome == "contradicted"
+        assert finding.attribution == "unknown"
+
+
+@pytest.mark.parametrize("status", ["simulated", "unverified"])
+def test_repeated_failure_needs_verified_evidence_before_comparison(status: str) -> None:
+    class CorruptSecondStep(DictStore):
+        def fetch(self, key: str) -> bytes | None:
+            data = super().fetch(key)
+            return b"changed" if data == b"2" else data
+
+    request = _request(challenge_plan=_plan(write=False))
+    if status == "simulated":
+        environment = replace(request.view.environment, permitted=(), simulated=("sqlite",))
+        view, _ = blind(request.case, environment, Claims())
+        request = replace(request, view=view)
+    else:
+        request = replace(request, store=CorruptSecondStep())
+    adapter = FakeAdapter(
+        "primary",
+        effects=frozenset({"read"}),
+        on_perform=lambda i, step, text: Effect("read", text, artifact=str(step).encode(), failed=i > 1),
+    )
+    result = run(request, Registry.from_adapters((adapter,)))
+    assert [a.phase for a in result.attempts] == ["control", "challenge", "reproduction"]
+    assert result.assessment is not None
+    assert result.assessment.findings[1].status == status
+    assert result.assessment.outcome == "inconclusive"
 
 
 def test_read_only_failure_is_reproduced_without_retaining_artifact_bytes() -> None:
@@ -386,9 +559,11 @@ def test_verifier_never_sees_verdicts_builder_evidence_or_seeded_names() -> None
 
     def capture(inputs: Claims) -> FakeAdapter:
         blinded, _ = blind(case, view.environment, inputs)
-        adapter = FakeAdapter("primary", on_perform=lambda i, step, text: Effect("read", text, failed=i == 2))
+        adapter = FakeAdapter(
+            "primary", on_perform=lambda i, step, text: Effect("read", text, artifact=b"proof", failed=i in (2, 3))
+        )
         result = run(replace(request, view=blinded), Registry.from_adapters((adapter,)))
-        assert result.complete and len(result.attempts) == 4
+        assert result.complete and len(result.attempts) == 6
         return adapter
 
     adapter = capture(claims)
@@ -396,12 +571,13 @@ def test_verifier_never_sees_verdicts_builder_evidence_or_seeded_names() -> None
     assert adapter.opens == empty.opens
     assert adapter.calls == empty.calls
     control, adverse, contrast = chosen.challenge.arms
-    expected = (control, adverse, adverse, contrast)
+    expected = (control, adverse, adverse, contrast, adverse, adverse)
     view_fields = dataclasses.asdict(view)
     del view_fields["version"]
     payloads = []
     for index, ((target, fixtures, brief), arm) in enumerate(zip(adapter.opens, expected, strict=True), 1):
-        assert target == Target("acme/shop", SUBJECT.head)
+        revision = SUBJECT.head if index <= 4 else SUBJECT.base
+        assert dataclasses.asdict(target) == {"repo": "acme/shop", "revision": revision}
         assert fixtures == chosen.challenge.fixtures
         assert isinstance(brief, VerifierBrief)
         assert brief.arm == BlindedArm(f"arm-{index}", arm.steps, arm.oracle)
@@ -409,9 +585,19 @@ def test_verifier_never_sees_verdicts_builder_evidence_or_seeded_names() -> None
         assert set(arm_fields) == {"ref", "steps", "oracle"}
         assert all(a.role not in json.dumps(arm_fields) for a in chosen.challenge.arms)
         assert dataclasses.asdict(brief) == {**view_fields, "arm": arm_fields}
-        payloads.append((dataclasses.asdict(target), sorted(fixtures), dataclasses.asdict(brief)))
+        payloads.append((sorted(fixtures), dataclasses.asdict(brief)))
+    for index in (5, 6):
+        start = adapter.calls.index(("open", f"arm-{index}"))
+        end = adapter.calls.index(("release", index))
+        assert adapter.calls[start + 1 : end] == [
+            ("reset", index),
+            ("read_state", index),
+            *(("perform", index, step) for step in adverse.steps),
+            ("read_state", index),
+        ]
     visible = json.dumps([payloads, [call[2] for call in adapter.calls if call[0] == "perform"]])
     for hidden in (
+        SUBJECT.head,
         SUBJECT.base,
         AUTHOR,
         VERIFIER,

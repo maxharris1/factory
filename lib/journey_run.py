@@ -18,9 +18,9 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Literal, Protocol
 
-from lib import intent_snapshot
+from lib import intent_snapshot, journey_assessment
 from lib.evidence import receipt as evidence_receipt
-from lib.evidence.receipt import EvidenceReceipt
+from lib.evidence.receipt import EvidenceReceipt, Verification
 from lib.intent_snapshot import IntentSnapshot
 from lib.journey_case import Environment, JourneyCase, Obligation, Subject, Task, VerifierView
 from lib.journey_challenge import Arm, Plan
@@ -80,6 +80,7 @@ class ArtifactStore(Protocol):
 class Artifact:
     receipt: EvidenceReceipt
     status: evidence_receipt.Status
+    verification: Verification
 
 
 @dataclass(frozen=True)
@@ -234,6 +235,7 @@ class RunResult:
     complete: bool
     rejected: RejectionReason | None = None
     first_failure: Attempt | None = None
+    assessment: journey_assessment.Assessment | None = None
     rehearsal: Literal[True] = field(default=True, init=False)
 
 
@@ -312,8 +314,8 @@ def _mask_observation(observed: str) -> str:
 def _capture_artifact(
     *,
     request: RunRequest,
-    subject: Subject,
-    adapter_name: str,
+    revision: str,
+    environment: str,
     arm_index: int,
     attempt_index: int,
     step_index: int,
@@ -324,7 +326,7 @@ def _capture_artifact(
         raise TypeError("effect artifact must be bytes")
     sha256 = hashlib.sha256(data).hexdigest()
     key_seed = json.dumps(
-        [request.case.case_id, subject.head, arm_index, attempt_index, step_index, sha256],
+        [request.case.case_id, revision, arm_index, attempt_index, step_index, sha256],
         separators=(",", ":"),
     ).encode("utf-8")
     object_key = f"journey-run/{hashlib.sha256(key_seed).hexdigest()[:32]}"
@@ -332,10 +334,10 @@ def _capture_artifact(
         issue_key=request.case.parent,
         intent_revision=request.case.revision,
         requirement_id=request.case.requirement,
-        tested_head=subject.head,
+        tested_head=revision,
         claim=f"attempt {attempt_index} step {step_index}",
         observation=_mask_observation(observed),
-        environment=adapter_name if _is_valid_summary(adapter_name) else _mask_observation(adapter_name),
+        environment=environment,
         kind="test-result",
         object_key=object_key,
         sha256=sha256,
@@ -345,11 +347,11 @@ def _capture_artifact(
     verification = evidence_receipt.verify(
         receipt,
         snapshot=request.snapshot,
-        head=subject.head,
+        head=revision,
         fetch=request.store.fetch,
         now=request.now(),
     )
-    return Artifact(receipt=receipt, status=verification.status)
+    return Artifact(receipt=receipt, status=verification.status, verification=verification)
 
 
 def _grade_persisted(
@@ -448,8 +450,8 @@ def _execute_session(
     steps: tuple[str, ...],
     allowed: frozenset[str],
     request: RunRequest,
-    subject: Subject,
-    adapter_name: str,
+    revision: str,
+    environment: str,
     arm_index: int,
     attempt_index: int,
     deadline: float,
@@ -517,8 +519,8 @@ def _execute_session(
                 artifacts_done.append(
                     _capture_artifact(
                         request=request,
-                        subject=subject,
-                        adapter_name=adapter_name,
+                        revision=revision,
+                        environment=environment,
                         arm_index=arm_index,
                         attempt_index=attempt_index,
                         step_index=step_index,
@@ -546,6 +548,67 @@ def _ordered_arms(arms: tuple[Arm, ...]) -> list[Arm]:
     return sorted(arms, key=lambda arm: arm.role != "control")
 
 
+def _assessment_step(attempt: Attempt) -> journey_assessment.Step:
+    result: journey_assessment.Result
+    if attempt.status != "passed":
+        result = "infrastructure"
+    elif attempt.material_failure:
+        result = "failed"
+    elif attempt.persisted == "unproven":
+        result = "unobserved"
+    else:
+        result = "passed"
+
+    artifacts = attempt.artifacts
+    verification = next(
+        (a.verification for a in artifacts if a.status != "verified"),
+        artifacts[0].verification if artifacts else Verification("absent"),
+    )
+    return journey_assessment.Step(
+        f"arm:{attempt.arm}", result, verification, simulated=bool(attempt.environment.simulated)
+    )
+
+
+def _assess(
+    request: RunRequest, arms: list[Arm], attempts: list[Attempt], environment: str
+) -> journey_assessment.Assessment:
+    case = request.case
+    challenge = request.plan.challenge
+    subject = journey_assessment.Subject(
+        project=project_id(case.project),
+        issue_key=case.parent,
+        intent_revision=case.revision,
+        revision=case.subject.head,
+        base_revision=case.subject.base,
+        author=request.author,
+        verifier=request.verifier,
+    )
+    obligations = [
+        journey_assessment.Obligation(f"arm:{arm.id}", "transition" if challenge.writes else "screen", case.requirement)
+        for arm in arms
+    ]
+    observations = (
+        journey_assessment.Observation(
+            id=f"attempt-{index}",
+            role=attempt.role,
+            project=subject.project,
+            actor=subject.verifier,
+            intent_revision=attempt.intent_revision,
+            revision=attempt.revision,
+            conditions=journey_assessment.Conditions(
+                inputs=challenge.pins.input,
+                reset=request.plan.reset.strip(),
+                environment=environment,
+                challenge=f"{challenge.id}:{attempt.arm}",
+            ),
+            steps=(_assessment_step(attempt),),
+            persisted_access=challenge.writes,
+        )
+        for index, attempt in enumerate(attempts, 1)
+    )
+    return journey_assessment.assess(obligations, observations, subject=subject)[0]
+
+
 def run(request: RunRequest, registry: Registry) -> RunResult:
     allowed = _allowed_effects(request.plan)
     checked = _preflight(request, registry, allowed)
@@ -553,7 +616,6 @@ def run(request: RunRequest, registry: Registry) -> RunResult:
         return RunResult(attempts=(), complete=False, rejected=checked)
 
     adapter, subject = checked
-    target = Target(subject.repo, subject.head)
     arms = _ordered_arms(request.plan.challenge.arms)
     if not arms:
         return RunResult(attempts=(), complete=False)
@@ -564,6 +626,7 @@ def run(request: RunRequest, registry: Registry) -> RunResult:
         simulated=request.view.environment.simulated,
         fixtures=request.view.environment.fixtures,
     )
+    environment = env.adapter if _is_valid_summary(env.adapter) else _mask_observation(env.adapter)
     run_start = request.clock()
     deadline = run_start + request.plan.challenge.minutes * 60.0
     attempts: list[Attempt] = []
@@ -574,6 +637,8 @@ def run(request: RunRequest, registry: Registry) -> RunResult:
     def record_attempt(
         *,
         arm_id: str,
+        role: AttemptRole,
+        revision: str,
         phase: AttemptPhase,
         attempt_index: int,
         attempt_start: float,
@@ -596,14 +661,14 @@ def run(request: RunRequest, registry: Registry) -> RunResult:
         )
         attempt = Attempt(
             arm=arm_id,
-            role="subject",
+            role=role,
             phase=phase,
             index=attempt_index,
             steps=steps,
             effects=effects,
             elapsed_seconds=max(0.0, end_now - attempt_start),
             status=status,
-            revision=subject.head,
+            revision=revision,
             intent_revision=request.case.revision,
             environment=env,
             before=before,
@@ -616,10 +681,18 @@ def run(request: RunRequest, registry: Registry) -> RunResult:
         attempts.append(attempt)
         return attempt
 
-    for arm_index, arm in enumerate(arms, start=1):
-        phase: AttemptPhase = "control" if arm.role == "control" else "challenge"
-        for attempt_index in range(1, ATTEMPTS_PER_ARM + 1):
-            attempt_start = run_start if arm_index == 1 and attempt_index == 1 else request.clock()
+    def attempt_arm(arm_index: int, arm: Arm, role: AttemptRole) -> None:
+        nonlocal baseline, complete, aborted
+        target = Target(subject.repo, subject.head if role == "subject" else subject.base)
+        phase: AttemptPhase
+        if role == "base":
+            phase = "base"
+            limit = journey_assessment.REPEATS
+        else:
+            phase = "control" if arm.role == "control" else "challenge"
+            limit = ATTEMPTS_PER_ARM
+        for attempt_index in range(1, limit + 1):
+            attempt_start = run_start if not attempts else request.clock()
             if not (attempt_start < deadline):
                 complete = False
                 aborted = True
@@ -628,34 +701,23 @@ def run(request: RunRequest, registry: Registry) -> RunResult:
             brief = _build_verifier_brief(request.view, arm, len(attempts) + 1)
             try:
                 session = adapter.open(target, request.plan.challenge.fixtures, brief)
-            except TimeoutError:
-                record_attempt(
-                    arm_id=arm.id,
-                    phase=phase,
-                    attempt_index=attempt_index,
-                    attempt_start=attempt_start,
-                    end_now=request.clock(),
-                    status="timeout",
-                )
-                complete = False
-                aborted = True
-                break
-            except Unavailable as exc:
+            except (TimeoutError, Unavailable) as exc:
                 end_now = request.clock()
+                unavailable = (exc.dependency,) if isinstance(exc, Unavailable) else ()
                 record_attempt(
                     arm_id=arm.id,
+                    role=role,
+                    revision=target.revision,
                     phase=phase,
                     attempt_index=attempt_index,
                     attempt_start=attempt_start,
                     end_now=end_now,
-                    status="unavailable",
-                    unavailable=(exc.dependency,),
+                    status="unavailable" if unavailable else "timeout",
+                    unavailable=unavailable,
                 )
                 complete = False
-                if not (end_now <= deadline):
+                if isinstance(exc, TimeoutError) or not (end_now <= deadline):
                     aborted = True
-                    break
-                if attempt_index >= ATTEMPTS_PER_ARM:
                     break
                 continue
 
@@ -666,8 +728,8 @@ def run(request: RunRequest, registry: Registry) -> RunResult:
                     steps=brief.arm.steps,
                     allowed=allowed,
                     request=request,
-                    subject=subject,
-                    adapter_name=adapter.name,
+                    revision=target.revision,
+                    environment=environment,
                     arm_index=arm_index,
                     attempt_index=attempt_index,
                     deadline=deadline,
@@ -692,6 +754,8 @@ def run(request: RunRequest, registry: Registry) -> RunResult:
 
             attempt = record_attempt(
                 arm_id=arm.id,
+                role=role,
+                revision=target.revision,
                 phase=phase,
                 attempt_index=attempt_index,
                 attempt_start=attempt_start,
@@ -707,16 +771,31 @@ def run(request: RunRequest, registry: Registry) -> RunResult:
 
             if aborted:
                 break
+            if role == "base":
+                continue
             if attempt.material_failure:
                 phase = "reproduction"
             elif arm_status != "unavailable":
                 break
 
+    for arm_index, arm in enumerate(arms, start=1):
+        attempt_arm(arm_index, arm, "subject")
         if aborted:
             break
+
+    assessment = _assess(request, arms, attempts, environment)
+    failed = {f.obligation_id for f in assessment.findings if f.status == "failed" and f.material}
+    if failed and not aborted:
+        for arm_index, arm in enumerate(arms, start=1):
+            if f"arm:{arm.id}" not in failed:
+                continue
+            attempt_arm(arm_index, arm, "base")
+            if aborted:
+                break
+        assessment = _assess(request, arms, attempts, environment)
 
     first_failure = next(
         (attempt for attempt in attempts if attempt.role == "subject" and attempt.material_failure),
         None,
     )
-    return RunResult(attempts=tuple(attempts), complete=complete, first_failure=first_failure)
+    return RunResult(attempts=tuple(attempts), complete=complete, first_failure=first_failure, assessment=assessment)
