@@ -20,6 +20,7 @@ from lib.evidence.scenarios import Scenario
 from lib.project_identity import ProjectIdentityRegistry, RepoBinding
 from lib.qa_charter import Budget, Intent
 from scripts.journey_verify import (
+    CONTROL_BASE,
     DEFAULT_ADAPTER_CATALOG,
     LEDGER_VERSION,
     PROTOCOL_VERSION,
@@ -1647,7 +1648,7 @@ def _by_journey(results):
     return {entry["journey"]: entry for entry in results["entries"]}
 
 
-def _control_command(tmp_path, capsys, chrome):
+def _control_batch(tmp_path, capsys):
     batch = tmp_path / "private" / "batch.json"
     assert main(["control-batch", "--out", str(batch)]) == 0
     output = capsys.readouterr().out
@@ -1658,10 +1659,22 @@ def _control_command(tmp_path, capsys, chrome):
     frozen = load_batch(batch.read_text(), project="journey-control")
     assert json.loads(output)["provenance"]["input_digest"] == frozen.input_digest
     assert [c.parent for c in frozen.candidates] == ["ctrl-1", "ctrl-2", "ctrl-3"]
+    return batch
+
+
+def _control_command(tmp_path, capsys, chrome):
+    batch = _control_batch(tmp_path, capsys)
     return [
         "run", "--batch", str(batch), "--out", str(tmp_path / "run"), "--rehearsal",
         "--adapter", "journey-control=browser-control", "--chrome", str(chrome),
     ]
+
+
+def _assert_control_artifacts(out, entries):
+    assert all(row["completed"] and row["artifacts_verified"] > 0 for row in entries.values())
+    images = list((out / "artifacts" / "journey-run").iterdir())
+    assert len(images) == sum(row["artifacts_verified"] for row in entries.values())
+    assert all(path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n") for path in images)
 
 
 def test_control_batch_preserves_existing_directory_and_rejects_symlink(tmp_path, capsys, offline):
@@ -1698,16 +1711,78 @@ def test_command_runs_real_browser_control_clean_clipped_restored(tmp_path, caps
         "recovery.clean": "supported", "recovery.clipped": "contradicted", "recovery.restored": "supported",
     }
     assert entries["recovery.clipped"]["attribution"] == "introduced"
-    assert all(row["completed"] and row["artifacts_verified"] > 0 for row in entries.values())
-    images = list((out / "artifacts" / "journey-run").iterdir())
-    assert len(images) == sum(row["artifacts_verified"] for row in entries.values())
-    assert all(path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n") for path in images)
+    _assert_control_artifacts(out, entries)
 
     ledger = _ledger_lines(out)
     assert main(args) == 0
     counts = _results(out)["counts"]
     assert counts["already_finished"] == 3 and counts["executed"] == 0
     assert _ledger_lines(out) == ledger
+
+
+@needs_chrome
+def test_verdict_follows_measurement_not_fixture_label(tmp_path, capsys):
+    batch = _control_batch(tmp_path, capsys)
+    heads = {row["journey"]: row["head"] for row in json.loads(batch.read_text())["candidates"]}
+    catalog = default_adapter_catalog(chrome_path=CHROME, revisions={
+        CONTROL_BASE: "clean",
+        heads["recovery.clean"]: "clipped",
+        heads["recovery.clipped"]: "clean",
+        heads["recovery.restored"]: "repaired",
+    })
+    out = tmp_path / "run"
+    args = [
+        "run", "--batch", str(batch), "--out", str(out), "--rehearsal",
+        "--adapter", "journey-control=browser-control",
+    ]
+    assert main(args, catalog=catalog) == 0
+
+    results = _results(out)
+    assert results["provenance"]["scope"] == "control"
+    entries = _by_journey(results)
+    assert {name: row["head"].replace(":", "") for name, row in entries.items()} == heads
+    assert {name: row["verdict"] for name, row in entries.items()} == {
+        "recovery.clean": "contradicted", "recovery.clipped": "supported", "recovery.restored": "supported",
+    }
+    assert entries["recovery.clean"]["attribution"] == "introduced"
+    _assert_control_artifacts(out, entries)
+
+
+def test_control_batch_and_run_enforce_opt_in_private_output_and_project_binding(tmp_path, capsys, offline):
+    batch = _control_batch(tmp_path, capsys)
+    raw = json.loads(batch.read_text())
+    raw["candidates"][0]["adapter"] = "browser-control"
+    injected = tmp_path / "injected.json"
+    injected.write_text(json.dumps(raw))
+    out = tmp_path / "run"
+    for source, destination, options, reason in (
+        (batch, out, [], "rehearsal-required"),
+        (batch, ROOT / "journey-out", ["--rehearsal"], "unsafe-output-dir"),
+        (batch, out, ["--rehearsal", "--adapter", "shop=browser-control"], "foreign-adapter"),
+        (batch, out, ["--rehearsal", "--adapter", "journey-control=nope"], "unknown-adapter"),
+        (batch, out, ["--rehearsal", "--project", "shop"], "project-mismatch"),
+        (injected, out, ["--rehearsal"], "candidate-selected-adapter"),
+    ):
+        args = ["run", "--batch", str(source), "--out", str(destination), *options]
+        assert main(args, catalog=DEFAULT_ADAPTER_CATALOG) == 2
+        captured = capsys.readouterr()
+        assert captured.err == f"refused: {reason}\n" and captured.out == ""
+        assert not destination.exists()
+
+    args = ["run", "--batch", str(batch), "--out", str(out), "--rehearsal"]
+    assert main(args, catalog=DEFAULT_ADAPTER_CATALOG) == 0
+    output = capsys.readouterr().out
+    check_output(output)
+    assert str(tmp_path) not in output
+    results = _results(out)
+    assert json.loads(output) == results
+    assert results["provenance"]["adapter"] is None
+    assert [(row["execution"], row["verdict"]) for row in results["entries"]] == [
+        ("missing-adapter", "unavailable(adapter)")
+    ] * 3
+    assert not (out / "ledger.jsonl").exists()
+    assert stat.S_IMODE((out / "results.json").stat().st_mode) == 0o600
+    assert stat.S_IMODE(out.stat().st_mode) == 0o700
 
 
 def test_missing_browser_is_unavailable_not_contradicted(tmp_path, capsys, offline):
