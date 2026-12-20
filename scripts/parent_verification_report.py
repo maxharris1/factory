@@ -4,6 +4,7 @@ import json
 import math
 import re
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -26,7 +27,7 @@ from lib.followups import (
     split_parts,
 )
 from lib.handoff import Handoff, HandoffError, parse_comment
-from lib.handoff_check import validate_handoff_delta
+from lib.handoff_check import DeltaValidation, validate_handoff_delta
 from lib.initiative_requirements import (
     DesignAsset,
     Exclusion,
@@ -388,6 +389,18 @@ def _ready_evidence(gaps: list[str]) -> str:
     return "failed"
 
 
+def _issue_key_mismatch(validation: DeltaValidation) -> bool:
+    return any(diag.field.endswith(".issue_key") for diag in validation.diagnostics)
+
+
+def _validate_ready(number: int, body: str, snapshot: IntentSnapshot, **kwargs) -> DeltaValidation:
+    validation = validate_handoff_delta(body, snapshot=snapshot, **kwargs)
+    if not _issue_key_mismatch(validation):
+        return validation
+    slice_keyed = validate_handoff_delta(body, snapshot=replace(snapshot, issue_key=str(number)), **kwargs)
+    return validation if _issue_key_mismatch(slice_keyed) else slice_keyed
+
+
 def _ready_steps(
     number: int,
     readies: list[tuple[str, Handoff]],
@@ -399,8 +412,8 @@ def _ready_steps(
     steps: list[dict] = []
     for idx, (cid, handoff) in enumerate(readies):
         fields = handoff.as_dict()
-        validation = validate_handoff_delta(
-            handoff.body, snapshot=snapshot, head=fields["head"], fetch=store.get, now=now,
+        validation = _validate_ready(
+            number, handoff.body, snapshot, head=fields["head"], fetch=store.get, now=now,
             known_receipts=tuple(known.values()),
         )
         for check in validation.verified_receipts:

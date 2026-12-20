@@ -1086,18 +1086,23 @@ def test_ready_receipt_verifies_against_dispatch_intent(run, body, brief):
     assert ready["revisions"]["intent"] == dispatched.revision
 
 
-@pytest.mark.parametrize("issue_key,evidence,gap", [
-    ("#4", "verified", None),
-    ("4", "failed", "wrong-criterion"),
-], ids=["dispatch-source-key", "bare-number-key"])
-def test_ready_receipt_issue_key_matches_dispatch_source(run, issue_key, evidence, gap):
+@pytest.mark.parametrize("issue_key,overrides,evidence,gap", [
+    ("#4", {}, "verified", None),
+    ("4", {}, "verified", None),
+    ("#5", {}, "failed", "wrong-criterion"),
+    ("5", {}, "failed", "wrong-criterion"),
+    ("4", {"tested_head": "cd56" * 10}, "failed", "stale-receipt"),
+    ("4", {"intent_revision": "0123456789abcdef"}, "failed", "wrong-revision"),
+], ids=["dispatch-source-key", "slice-ticket-key", "other-source-key", "other-ticket-key",
+        "slice-ticket-stale-head", "slice-ticket-stale-intent"])
+def test_ready_receipt_issue_key_matches_dispatch_source(run, issue_key, overrides, evidence, gap):
     data = _nested_split_export()
-    _rebuild_ready(data, issue_key=issue_key)
+    _rebuild_ready(data, issue_key=issue_key, **overrides)
     code, out, err = run(data)
     assert (code, err) == (0, "")
     (ready,) = [s for s in json.loads(out)["trace"]["steps"] if s["stage"] == "ready" and s["issue"] == 4]
     assert ready["evidence"] == evidence
-    assert (gap in ready["gaps"]) if gap else ready["gaps"] == []
+    assert ready["gaps"] == (sorted([gap, f"missing-receipt:{_review_requirement(data, 4)}"]) if gap else [])
 
 
 def test_ready_receipt_frozen_without_exclusions_is_wrong_revision(run):
@@ -1114,3 +1119,50 @@ def test_ready_receipt_frozen_without_exclusions_is_wrong_revision(run):
     step = trace["steps"][trace["first_gap"]]
     assert (step["issue"], step["stage"], step["evidence"]) == (4, "ready", "failed")
     assert "wrong-revision" in step["gaps"]
+
+
+def test_ready_receipts_keyed_by_slice_ticket_have_no_gap(run):
+    data = _nested_split_export()
+    for number in (3, 4):
+        _rebuild_ready(data, number, issue_key=str(number))
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    assert json.loads(out)["trace"]["first_gap"] is None
+
+
+def test_ready_receipt_from_reference_slice_workflow_verifies(run, monkeypatch):
+    from tests import test_factory_outcomes as outcomes
+
+    bodies = []
+
+    def recording_split_issue(*args, **kwargs):
+        rendered = split_issue(*args, **kwargs)
+        bodies.append(rendered[1])
+        return rendered
+
+    monkeypatch.setattr(outcomes, "split_issue", recording_split_issue)
+    initiative, children = outcomes._split(outcomes.NOTES)
+    owner = initiative.slices[0]
+    intent = outcomes._intent(outcomes.NOTES, owner, children[0])
+    assert intent.issue_key == owner.ticket == "2"
+    (req,) = intent.requirements
+    content = "1 passed."
+    receipt = EvidenceReceipt(
+        intent.issue_key, intent.revision, req.id, _HEAD, req.outcome, content, "offline", "test-result",
+        "proof/store.txt", hashlib.sha256(content.encode()).hexdigest(), None,
+    )
+    ready = f"<!-- orch:v1 kind=ready from=builder-bot role=builder head={_HEAD} -->\nBuilt.\n\n"
+    ready += format_handoff_delta(HandoffDelta(receipts=(receipt,), intent_revision=intent.revision))
+    body = bodies[0].replace(f"https://github.com/{outcomes.NOTES}/issues/1", "issue#1#comment-10")
+    data = _export(
+        parent_number=2,
+        issues=[{"number": 2, "created_at": "2026-11-29T00:00:00Z", "body": body, "comments": [
+            {"id": 21, "created_at": "2026-11-29T06:00:00Z", "body": ready},
+        ]}],
+        artifacts=[{"object_key": "proof/store.txt", "content": content}],
+    )
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    (step,) = [s for s in json.loads(out)["trace"]["steps"] if s["stage"] == "ready"]
+    assert (step["source"], step["revisions"]["intent"]) == ("issue#2#comment-21", intent.revision)
+    assert (step["evidence"], step["gaps"]) == ("verified", [])
