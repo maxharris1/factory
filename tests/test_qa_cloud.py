@@ -9655,6 +9655,90 @@ def test_unreadable_cursor_reply_reaches_a_bounded_environment_stop(tmp_path: Pa
     _assert_no_private_detail(lab)
 
 
+def _unresolved_first_run(lab: Lab, tmp_path: Path, **kwargs: Any) -> tuple[_LostReplyOpener, str]:
+    opener = _LostReplyOpener(lab.fakes[ORDERED_PRIMARY], "invalid-json")
+    _cursor_launch_through(lab, tmp_path, opener)
+    first = lab.enqueue(ids=1, runner=ORDERED_PRIMARY, **kwargs)
+    lab.tick(3)
+    assert lab.run.rows("SELECT reason FROM qa_lanes WHERE job_id = ?", first) == [("launch-unresolved:RunnerOutage",)]
+    assert opener.posts == 1
+    return opener, first
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_unresolved_cursor_hold_covers_a_retry_claimed_on_the_backup(tmp_path: Path) -> None:
+    lab = _ordered_lab(tmp_path)
+    with lab.run.queue.connect() as connection:
+        for _ in range(qa_cloud.CIRCUIT_THRESHOLD - 1):
+            qa_cloud._runner_failed(connection, REPO, ORDERED_PRIMARY, "RunnerOutage", lab.run.now[0])
+    opener, _ = _unresolved_first_run(lab, tmp_path)
+    with lab.run.queue.connect() as connection:
+        assert qa_cloud._circuit_open(connection, REPO, ORDERED_PRIMARY)
+
+    retry = lab.enqueue(ids=1, runner=ORDERED_PRIMARY, run_id="run-784-retry")
+    lab.tick(3)
+
+    assert lab.run.rows("SELECT state, reason FROM qa_lanes WHERE job_id = ?", retry) == [
+        ("gap", "launch-unresolved:prior")
+    ]
+    assert opener.posts == 1
+    assert lab.fakes[ORDERED_BACKUP].launched == []
+    assert [parse_comment(body).as_dict()["result"] for _, body in lab.posted.values()] == ["BLOCKED", "BLOCKED"]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("cancel", [False, True])
+def test_an_interrupted_hold_check_never_resubmits_after_restart(tmp_path: Path, cancel: bool) -> None:
+    lab = _ordered_lab(tmp_path)
+    opener, _ = _unresolved_first_run(lab, tmp_path)
+    check = qa_cloud._unresolved_cursor_launch
+
+    def crash(*_args: Any) -> bool:
+        raise _Crash("worker died inside the hold check")
+
+    retry = lab.enqueue(ids=1, runner=ORDERED_PRIMARY, run_id="run-784-retry")
+    qa_cloud._unresolved_cursor_launch = crash  # type: ignore[assignment]
+    try:
+        with pytest.raises(_Crash):
+            lab.tick()
+    finally:
+        qa_cloud._unresolved_cursor_launch = check  # type: ignore[assignment]
+    assert lab.run.rows("SELECT state, launch_called_at FROM qa_lanes WHERE job_id = ?", retry) == [
+        ("launching", None)
+    ]
+    if cancel:
+        with lab.run.queue.connect() as connection:
+            connection.execute("UPDATE jobs SET state = 'cancelled' WHERE id = ?", (retry,))
+    opener.reply = "ok"
+    lab.worker = lab.new_worker()
+    lab.tick(2)
+
+    assert opener.posts == 1
+    assert lab.fakes[ORDERED_BACKUP].launched == []
+    assert lab.run.rows("SELECT state, reason FROM qa_lanes WHERE job_id = ?", retry) == [
+        ("cancelled", None) if cancel else ("gap", "launch-unresolved:prior")
+    ]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize(("elapsed", "held"), [(1799, True), (1801, False)])
+def test_unresolved_cursor_hold_lasts_the_prior_jobs_own_timeout(tmp_path: Path, elapsed: int, held: bool) -> None:
+    lab = _ordered_lab(tmp_path)
+    opener, first = _unresolved_first_run(lab, tmp_path, timeout_seconds=1800)
+    [(called_at,)] = lab.run.rows("SELECT launch_called_at FROM qa_lanes WHERE job_id = ?", first)
+    lab.run.now[0] = called_at + elapsed
+    opener.reply = "ok"
+
+    retry = lab.enqueue(ids=1, runner=ORDERED_PRIMARY, run_id="run-784-retry", timeout_seconds=300)
+    lab.tick(3)
+
+    assert opener.posts == (1 if held else 2)
+    assert lab.fakes[ORDERED_BACKUP].launched == []
+    [(runner, reason)] = lab.run.rows("SELECT runner, reason FROM qa_lanes WHERE job_id = ?", retry)
+    assert runner == ORDERED_PRIMARY
+    assert (reason == "launch-unresolved:prior") is held
+
+
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
 def test_completed_cursor_reply_is_adopted_after_a_crash(tmp_path: Path) -> None:
     lab = _ordered_lab(tmp_path)
