@@ -32,6 +32,7 @@ from scripts.journey_verify import (
     RegisteredAdapter,
     Selection,
     _map_run_result,
+    _write_json_atomic,
     append_ledger,
     apply_batch_as_of,
     dispatch_eligible,
@@ -42,6 +43,7 @@ from scripts.journey_verify import (
     main,
     parse_adapter_bindings,
     resolve_adapter,
+    run_batch,
     select,
     validate_out_dir,
     verify_case_record,
@@ -1606,3 +1608,190 @@ def test_execute_entry_keeps_unavailable_prerequisites_incomplete_and_rejections
     with pytest.raises(Refused, match="foreign-adapter"):
         execute_entry(entry, RegisteredAdapter("other", adapter), store, projects=PROJECTS)
     assert adapter.opens == []
+
+
+class _Interrupted(BaseException):
+    pass
+
+
+def _run_batch(raw, out, adapter, **options):
+    catalog = AdapterCatalog.from_adapters([RegisteredAdapter("shop", adapter, frozenset({"local"}))])
+    batch = load_batch(json.dumps(raw))
+    defaults = {"adapters": {"shop": adapter.name}, "catalog": catalog, "clock": _RunClock()}
+    return run_batch(batch, out_dir=out, rehearsal=True, **(defaults | options))
+
+
+def _results(out):
+    text = (out / "results.json").read_text(encoding="utf-8")
+    check_output(text)
+    assert not re.search(r"[0-9a-f]{40}", text)
+    return json.loads(text)
+
+
+def _ledger_lines(out):
+    return (out / "ledger.jsonl").read_text(encoding="utf-8").splitlines()
+
+
+def _by_journey(results):
+    return {entry["journey"]: entry for entry in results["entries"]}
+
+
+def _reconciles(counts):
+    eligible = counts["eligible"]
+    return (
+        eligible == counts["executed"] + counts["already_finished"] + counts["missing_adapter"]
+        and eligible == counts["completed"] + counts["incomplete"]
+    )
+
+
+def test_rerun_of_unchanged_batch_counts_each_check_once(tmp_path, offline):
+    raw = _batch(
+        _verified_candidate(journey="cart.1", required_qa="never-ran"),
+        _verified_candidate(parent="7002", journey="checkout.1", required_qa="pass"),
+        _held_candidate(journey="cart.pending", implementation="pending", required_qa="pending"),
+        _verified_candidate(journey="cart.1", required_qa="queued"),
+    )
+    out = tmp_path / "out"
+    adapter = _RunAdapter("shop-local")
+    batch = load_batch(json.dumps(raw))
+    catalog = AdapterCatalog.from_adapters([RegisteredAdapter("shop", adapter)])
+    foreign = AdapterCatalog.from_adapters([RegisteredAdapter("other", adapter)])
+    for options, reason in (
+        ({"rehearsal": False, "out_dir": out}, "rehearsal-required"),
+        ({"rehearsal": True, "out_dir": ROOT / "journey-out"}, "unsafe-output-dir"),
+        ({"rehearsal": True, "out_dir": out, "adapters": ["shop=missing"]}, "unknown-adapter"),
+        ({"rehearsal": True, "out_dir": out, "adapters": ["shop"]}, "invalid-adapter-binding"),
+        ({"rehearsal": True, "out_dir": out, "adapters": {"shop": adapter.name}, "catalog": foreign},
+         "foreign-adapter"),
+    ):
+        with pytest.raises(Refused, match=f"^{reason}$"):
+            run_batch(batch, **({"catalog": catalog} | options))
+    assert adapter.opens == [] and not out.exists() and not (ROOT / "journey-out").exists()
+
+    first = _run_batch(raw, out, adapter)
+    assert _results(out) == first
+    assert stat.S_IMODE((out / "results.json").stat().st_mode) == 0o600
+    assert stat.S_IMODE(out.stat().st_mode) == 0o700
+    assert first["provenance"]["mode"] == "offline-rehearsal"
+    assert first["provenance"]["scope"] == "control" and first["provenance"]["rehearsal"] is True
+    assert first["provenance"]["verifier"] == VERIFIER_ID and first["provenance"]["adapter"] == "shop-local"
+    entries = first["entries"]
+    assert [(e["journey"], e["status"], e["execution"], e["attempt"], e["required_qa"]) for e in entries] == [
+        ("cart.1", "eligible", "executed", 1, "never-ran"),
+        ("checkout.1", "eligible", "executed", 1, "pass"),
+        ("cart.pending", "held", "held", None, "pending"),
+        ("cart.1", "duplicate", "duplicate", None, "queued"),
+    ]
+    assert entries[2]["reason"] == "pending-implementation" and entries[3]["reason"] == "duplicate-event"
+    for entry in entries[2:]:
+        assert entry["verdict"] is None and entry["completed"] is None and entry["prior_incomplete_attempts"] == []
+    for entry in entries[:2]:
+        assert entry["verdict"] == "supported" and entry["completed"] is True
+        assert entry["prior_incomplete_attempts"] == []
+        assert all(eval_parent_cohort.UNIT_ID.fullmatch(entry[key]) for key in ("project", "parent", "journey"))
+        assert re.fullmatch(r"[0-9a-f]{8}(?::[0-9a-f]{8}){4}", entry["base"])
+        assert re.fullmatch(r"[0-9a-f]{8}(?::[0-9a-f]{8}){4}", entry["head"])
+        assert re.fullmatch(r"[0-9a-f]{16}(?::[0-9a-f]{16}){3}", entry["event_id"])
+    assert first["counts"] == {
+        "total": 4, "eligible": 2, "held": 1, "duplicate": 1, "executed": 2, "already_finished": 0,
+        "missing_adapter": 0, "completed": 2, "incomplete": 0, "verdicts": {"supported": 2},
+    }
+    assert first["unresolved_incomplete"] == []
+    opens, lines = len(adapter.opens), _ledger_lines(out)
+    assert len(lines) == 4
+
+    second = _run_batch(raw, out, adapter)
+    assert len(adapter.opens) == opens and _ledger_lines(out) == lines
+    assert _results(out) == second
+    assert [e["execution"] for e in second["entries"]] == ["already-finished", "already-finished", "held", "duplicate"]
+    assert [(e["attempt"], e["verdict"]) for e in second["entries"][:2]] == [(1, "supported")] * 2
+    assert second["counts"] == first["counts"] | {"executed": 0, "already_finished": 2}
+    eligible_ids = [e["event_id"] for e in second["entries"] if e["status"] == "eligible"]
+    assert len(eligible_ids) == len(set(eligible_ids)) == 2
+    assert _reconciles(second["counts"])
+
+    unbound = _run_batch(raw, tmp_path / "unbound", adapter, adapters=None)
+    assert [e["execution"] for e in unbound["entries"][:2]] == ["missing-adapter"] * 2
+    assert all(e["attempt"] is None and e["verdict"] == "unavailable(adapter)" for e in unbound["entries"][:2])
+    assert unbound["provenance"]["adapter"] is None and _reconciles(unbound["counts"])
+    assert not (tmp_path / "unbound" / "ledger.jsonl").exists() and len(adapter.opens) == opens
+
+
+def test_resume_after_interruption_keeps_incomplete_visible_and_never_repeats_finished(tmp_path, offline):
+    second_head = journey_case.Subject(SUBJECT.repo, SUBJECT.base, "c" * 40)
+    raw = _batch(
+        _verified_candidate(journey="cart.1"),
+        _verified_candidate(parent="7002", journey="checkout.1", subject=second_head),
+        _verified_candidate(parent="7003", journey="cart.2"),
+    )
+    out = tmp_path / "out"
+    _write_json_atomic(out / "results.json", {"sentinel": True})
+    sentinel = (out / "results.json").read_bytes()
+
+    def interrupt(target, step):
+        if target.revision == second_head.head:
+            raise _Interrupted
+        return journey_run.Effect("read", f"ok:{step}", artifact=b"proof")
+
+    with pytest.raises(_Interrupted):
+        _run_batch(raw, out, _RunAdapter(perform=interrupt))
+    assert (out / "results.json").read_bytes() == sentinel
+    assert sorted(path.name for path in out.iterdir()) == ["artifacts", "ledger.jsonl", "results.json"]
+    state = load_ledger(out / "ledger.jsonl", project="shop")
+    selected = select(load_batch(json.dumps(raw))).entries
+    first_id, second_id, third_id = (e.event_id for e in selected)
+    assert set(state.completed) == {first_id}
+    assert state.incomplete_attempts == {second_id: (1,)}
+    assert third_id not in state.next_attempts
+
+    adapter = _RunAdapter()
+    resumed = _run_batch(raw, out, adapter)
+    assert {brief.case_ref for _, _, brief in adapter.opens} == {e.candidate.case.case_id for e in selected[1:]}
+    entries = _by_journey(resumed)
+    assert (entries["cart.1"]["execution"], entries["cart.1"]["attempt"]) == ("already-finished", 1)
+    assert entries["checkout.1"]["execution"] == "executed" and entries["checkout.1"]["attempt"] == 2
+    assert entries["checkout.1"]["prior_incomplete_attempts"] == [1] and entries["checkout.1"]["completed"] is True
+    assert (entries["cart.2"]["execution"], entries["cart.2"]["attempt"]) == ("executed", 1)
+    assert resumed["unresolved_incomplete"] == []
+    assert resumed["counts"]["executed"] == 2 and resumed["counts"]["already_finished"] == 1
+    assert _reconciles(resumed["counts"])
+    opens = len(adapter.opens)
+    assert _run_batch(raw, out, adapter)["counts"]["already_finished"] == 3 and len(adapter.opens) == opens
+
+    out = tmp_path / "inconclusive"
+    raw = _batch(_verified_candidate(journey="cart.1"))
+    (eid,) = (e.event_id for e in select(load_batch(json.dumps(raw))).entries)
+    vague = _run_batch(raw, out, _RunAdapter(perform=lambda target, step: journey_run.Effect("read", step)))
+    (entry,) = vague["entries"]
+    assert entry["verdict"] == "inconclusive" and entry["completed"] is False and entry["attempt"] == 1
+    assert vague["unresolved_incomplete"] == [eid]
+    assert vague["counts"]["incomplete"] == 1 and _reconciles(vague["counts"])
+    dropped = _run_batch(_batch(_verified_candidate(parent="7004", journey="cart.9")), out, _RunAdapter())
+    assert dropped["unresolved_incomplete"] == [eid]
+    retried = _run_batch(raw, out, _RunAdapter())
+    (entry,) = retried["entries"]
+    assert (entry["execution"], entry["attempt"], entry["prior_incomplete_attempts"]) == ("executed", 2, [1])
+    assert entry["completed"] is True and retried["unresolved_incomplete"] == []
+
+
+def test_new_head_gets_fresh_verification(tmp_path, offline):
+    out = tmp_path / "out"
+    old = _batch(_verified_candidate())
+    new_head = journey_case.Subject(SUBJECT.repo, SUBJECT.base, "c" * 40)
+    new = _batch(_verified_candidate(subject=new_head))
+
+    adapter = _RunAdapter()
+    (first,) = _run_batch(old, out, adapter)["entries"]
+    assert first["execution"] == "executed" and first["completed"] is True
+
+    (fresh,) = _run_batch(new, out, adapter)["entries"]
+    assert fresh["event_id"] != first["event_id"]
+    assert (fresh["execution"], fresh["attempt"], fresh["prior_incomplete_attempts"]) == ("executed", 1, [])
+    assert adapter.opens[-1][0].revision == new_head.head
+    state = load_ledger(out / "ledger.jsonl", project="shop")
+    assert set(state.completed) == {first["event_id"], fresh["event_id"]}
+
+    opens = len(adapter.opens)
+    (again,) = _run_batch(old, out, adapter)["entries"]
+    assert (again["execution"], again["event_id"]) == ("already-finished", first["event_id"])
+    assert len(adapter.opens) == opens

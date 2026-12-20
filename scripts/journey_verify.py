@@ -1220,6 +1220,111 @@ def load_ledger(path: Path, *, project: str | None = None) -> LedgerState:
     )
 
 
+def _write_json_atomic(path: Path | str, record: Mapping[str, object]) -> None:
+    target = _validate_ledger_path(path)
+    text = json.dumps(record, sort_keys=True, indent=2, allow_nan=False)
+    report.check_output(text)
+    FileStore(target.parent).put(target.name, (text + "\n").encode("utf-8"))
+
+
+_OUTCOME_FIELDS = (
+    "verdict", "completed", "complete", "attribution", "unavailable", "incomplete_reasons", "artifacts_verified",
+)
+
+
+def _finished_record(eid: str, attempt: int | None, project: str, outcome: EntryOutcome) -> dict[str, object]:
+    return {
+        "version": LEDGER_VERSION,
+        "event": "finished",
+        "project": project,
+        "event_id": eid,
+        "attempt": attempt,
+        "completed": outcome.completed,
+        "complete": outcome.complete,
+        "verdict": outcome.verdict,
+        "scope": outcome.scope,
+        "rehearsal": outcome.rehearsal,
+        "attribution": outcome.attribution,
+        "unavailable": list(outcome.unavailable),
+        "incomplete_reasons": list(outcome.incomplete_reasons),
+        "artifacts_verified": outcome.artifacts_verified,
+    }
+
+
+def run_batch(
+    batch: Batch,
+    *,
+    out_dir: Path | str,
+    rehearsal: bool,
+    adapters: Mapping[str, str] | Iterable[str] | None = None,
+    catalog: AdapterCatalog = DEFAULT_ADAPTER_CATALOG,
+    protocol_version: str = PROTOCOL_VERSION,
+    clock: Callable[[], float] = time.monotonic,
+    now: Callable[[], int] = lambda: int(time.time()),
+) -> dict:
+    if rehearsal is not True:
+        raise Refused("rehearsal-required")
+    out = validate_out_dir(out_dir)
+    ledger_path = _validate_ledger_path(out / "ledger.jsonl")
+    results_path = _validate_ledger_path(out / "results.json")
+    store = FileStore(out / "artifacts")
+    bindings = adapters if isinstance(adapters, Mapping) else parse_adapter_bindings(adapters)
+    registered = resolve_adapter(batch.project, bindings, catalog)
+    selection = select(batch, protocol_version=protocol_version)
+    ledger = load_ledger(ledger_path, project=batch.project)
+
+    record = selection_to_record(selection)
+    tally = {"executed": 0, "already-finished": 0, "missing-adapter": 0}
+    verdicts: dict[str, int] = {}
+    completed = 0
+    for entry, row in zip(selection.entries, record["entries"], strict=True):
+        if entry.status != "eligible":
+            row.update(
+                dict.fromkeys(_OUTCOME_FIELDS), unavailable=[], incomplete_reasons=[],
+                execution=entry.status, attempt=None, prior_incomplete_attempts=[],
+            )
+            continue
+        eid = str(entry.event_id)
+        prior = list(ledger.incomplete_attempts.get(eid, ()))
+        if eid in ledger.completed:
+            execution, finished = "already-finished", ledger.completed[eid]
+        elif registered is None:
+            outcome = execute_entry(entry, None, store, projects=batch.projects, clock=clock, now=now)
+            execution, finished = "missing-adapter", _finished_record(eid, None, batch.project, outcome)
+        else:
+            attempt = ledger.next_attempts.get(eid, 1)
+            append_ledger(ledger_path, {
+                "version": LEDGER_VERSION, "event": "started", "project": batch.project, "event_id": eid,
+                "attempt": attempt, "protocol": entry.protocol, "head": _group_hex(str(entry.candidate.head)),
+            })
+            outcome = execute_entry(entry, registered, store, projects=batch.projects, clock=clock, now=now)
+            finished = _finished_record(eid, attempt, batch.project, outcome)
+            append_ledger(ledger_path, finished)
+            execution = "executed"
+        row.update({key: finished[key] for key in _OUTCOME_FIELDS})
+        row.update(execution=execution, attempt=finished["attempt"], prior_incomplete_attempts=prior)
+        tally[execution] += 1
+        verdicts[str(finished["verdict"])] = verdicts.get(str(finished["verdict"]), 0) + 1
+        completed += finished["completed"] is True
+
+    final = load_ledger(ledger_path, project=batch.project)
+    record["provenance"].update(
+        mode="offline-rehearsal", scope="control", rehearsal=True, verifier=VERIFIER_ID,
+        adapter=registered.adapter.name if registered is not None else None,
+    )
+    record["counts"].update(
+        executed=tally["executed"],
+        already_finished=tally["already-finished"],
+        missing_adapter=tally["missing-adapter"],
+        completed=completed,
+        incomplete=selection.counts["eligible"] - completed,
+        verdicts=dict(sorted(verdicts.items())),
+    )
+    record["unresolved_incomplete"] = sorted(set(final.incomplete_attempts) - set(final.completed))
+    _write_json_atomic(results_path, record)
+    return record
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline independent journey verification batch CLI.")
     subparsers = parser.add_subparsers(dest="command", required=True)
