@@ -80,7 +80,7 @@ _UTC = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|\+00:00)", 
 _INPUT_HASH = re.compile(r"(?<![\w+-])[0-9a-f]{40}(?:[0-9a-f]{24})?(?![\w+-])")
 _RECEIPT_KEY_FIELD = re.compile(r'(?:^|(?<=[\s{,]))"(?:object|issue)_key"(?=\s*:\s*")')
 _MIN_UTC = datetime.min.replace(tzinfo=UTC)
-_ABSENCE_GAPS = {"absent-artifact", "missing-proof", "unresolved-receipt", "no-ready"}
+_ABSENCE_GAPS = {"absent-artifact", "missing-proof", "unresolved-receipt", "no-ready", "no-qa"}
 
 
 class Refused(Exception):
@@ -534,6 +534,41 @@ def _verdict_steps(
             evidence = "failed" if gaps else "verified"
         source = _comment_source(number, comment, cid)
         steps.append(_step("verdict", number, source, revisions, fields.get("role"), sorted(gaps), evidence))
+    return steps
+
+
+def _requires_qa(snapshot: IntentSnapshot) -> bool:
+    return any(req.owner == "qa" or qa_tag(req.outcome) is not None for req in snapshot.requirements)
+
+
+def _qa_steps(
+    number: int,
+    qas: list[tuple[str, dict, Handoff]],
+    snapshot: IntentSnapshot,
+    latest_ready_head: str | None,
+    requires_qa: bool,
+    is_split_parent: bool,
+) -> list[dict]:
+    if not qas:
+        if requires_qa and not is_split_parent:
+            return [_step("qa", number, f"issue#{number}", {"intent": snapshot.revision}, "qa", ["no-qa"])]
+        return []
+    steps: list[dict] = []
+    for idx, (cid, comment, handoff) in enumerate(qas):
+        fields = handoff.as_dict()
+        revisions = {"intent": snapshot.revision, "head": _group_hex(fields["head"])}
+        source = _comment_source(number, comment, cid)
+        if idx < len(qas) - 1:
+            steps.append(_step("qa", number, source, revisions, "qa", [], evidence="n/a"))
+            continue
+        gaps: set[str] = set()
+        if fields["result"] != "PASS":
+            gaps.add(f"qa-{fields['result'].lower()}")
+        if "cause" in fields:
+            gaps.add(f"qa-cause:{fields['cause']}")
+        if latest_ready_head and matching_head(fields["head"], latest_ready_head) is None:
+            gaps.add("stale-qa")
+        steps.append(_step("qa", number, source, revisions, "qa", sorted(gaps), "failed" if gaps else "verified"))
     return steps
 
 
@@ -1067,6 +1102,16 @@ def replay(export: dict, *, now: int | None = None) -> dict:
             steps.append(_step("followup", number, source or step["source"], split_revs, step["role"], sorted(missing)))
         if not verdicts and number not in split_parents:
             steps.append(_step("verdict", number, f"issue#{number}", intent, None, ["no-verdict"]))
+        steps.extend(
+            _qa_steps(
+                number,
+                _handoff_comments(by_number[number], "qa"),
+                snapshots[number],
+                latest_head,
+                _requires_qa(snapshots[number]),
+                number in split_parents,
+            )
+        )
 
     steps.append(_combined_step(export, initiative, root, ordered, parent_of, by_number, bodies, snapshots, store, now))
     first_gap = next((idx for idx, step in enumerate(steps) if step["gaps"]), None)

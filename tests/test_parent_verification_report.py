@@ -408,6 +408,23 @@ def _add_verdict(
     _issue_by_number(data, number)["comments"].append(comment)
 
 
+def _add_qa(
+    data: dict, number: int, cid: int, *, created_at: str | None = "2026-11-29T09:00:00Z",
+    head: str = _HEAD, result: str = "PASS", cause: str | None = None,
+    scope: str = "targeted", runner: str = "local-docker", arm: str = "primary",
+    role: str | None = "qa", sender: str = "qa-bot", body: str = "QA run.", **metadata,
+) -> None:
+    fields = {
+        "kind": "qa", "from": sender, "role": role, "head": head,
+        "result": result, "cause": cause, "scope": scope, "runner": runner, "arm": arm,
+    }
+    header = format_header({key: value for key, value in fields.items() if value is not None})
+    comment = {"id": cid, "body": f"{header}\n{body}\n", **metadata}
+    if created_at is not None:
+        comment["created_at"] = created_at
+    _issue_by_number(data, number)["comments"].append(comment)
+
+
 def _render_children(parent_number: int, parent_body: str, plan_comment_id: str, plan_body: str, first: int):
     parent = parse_intake(parent_body, ())
     parts = split_parts(plan_body)
@@ -499,6 +516,7 @@ def _nested_split_export(
         "integrated_head": _INTEGRATED,
         "checks": [_combined_check(data, outcome, proof) for outcome, proof in _OBLIGATIONS],
     }
+    _add_qa(data, 5, 405)
     return data
 
 
@@ -594,6 +612,12 @@ def test_split_trace_replays_nested_promise(run):
                 "revisions": {"intent": intent_rev, "head": _GROUPED_HEAD}, "role": "reviewer",
                 "evidence": "verified", "gaps": [],
             })
+            if number == 5:
+                expected_steps.append({
+                    "stage": "qa", "issue": 5, "source": "issue#5#comment-405",
+                    "revisions": {"intent": intent_rev, "head": _GROUPED_HEAD}, "role": "qa",
+                    "evidence": "verified", "gaps": [],
+                })
     expected_steps.append(_combined_step(data))
     assert trace == {"parent": 1, "promise": "issue#1", "first_gap": None, "steps": expected_steps}
 
@@ -687,6 +711,7 @@ def test_split_trace_canonical_comment_sources(run):
         (5, "split", "issue#2#comment-20"),
         (5, "ready", "issue#5#comment-105"),
         (5, "verdict", "issue#5#comment-305"),
+        (5, "qa", "issue#5#comment-405"),
         (1, "combined-acceptance", "issue#1"),
     ]
 
@@ -854,6 +879,7 @@ def _build_inherited_goal_case(case: str) -> dict:
             data["issues"].append({"number": num, "created_at": "2026-11-29T05:00:00Z", "body": body, "comments": []})
             _add_ready(data, num, 100 + num)
             _add_verdict(data, num, 300 + num)
+        _add_qa(data, 6, 406)
     elif case == "non-ancestor-sibling-source":
         _issue_by_number(data, 5)["body"] = _issue_by_number(data, 5)["body"].replace("From #2 ", "From #3 ")
     elif case == "ancestor-with-changed-goal":
@@ -1096,7 +1122,7 @@ def test_followup_replay_full_lifecycle(run, monkeypatch):
         (2, "intake"), (2, "split"), (2, "plan"),
         (3, "intake"), (3, "split"), (3, "ready"), (3, "verdict"),
         (4, "intake"), (4, "split"), (4, "ready"), (4, "verdict"), (4, "followup"), (4, "ready"), (4, "verdict"),
-        (5, "intake"), (5, "split"), (5, "ready"), (5, "verdict"), (1, "combined-acceptance"),
+        (5, "intake"), (5, "split"), (5, "ready"), (5, "verdict"), (5, "qa"), (1, "combined-acceptance"),
     ]
     assert steps[14] == {
         "stage": "followup", "issue": 4, "source": "issue#100", "role": "reviewer", "evidence": "verified",
@@ -1234,7 +1260,7 @@ def test_plan_and_ready_receipts_replay_nested_lifecycle(run):
         (2, "intake"), (2, "split"), (2, "plan"),
         (3, "intake"), (3, "split"), (3, "ready"), (3, "ready"), (3, "verdict"),
         (4, "intake"), (4, "split"), (4, "ready"), (4, "verdict"),
-        (5, "intake"), (5, "split"), (5, "ready"), (5, "verdict"), (1, "combined-acceptance"),
+        (5, "intake"), (5, "split"), (5, "ready"), (5, "verdict"), (5, "qa"), (1, "combined-acceptance"),
     ]
     rev3 = _intent_revision(3, issue3["body"])
     ready_steps = [step for step in trace["steps"] if step["stage"] == "ready"]
@@ -1754,3 +1780,135 @@ def test_combined_acceptance_refuses_malformed_records(run, mutate):
     data = _nested_split_export()
     mutate(data)
     assert run(data) == (2, "", "refused: invalid-export\n")
+
+
+def test_qa_steps_replay_results_staleness_and_absence(run, monkeypatch):
+    def blocked(*args, **kwargs):
+        pytest.fail("unexpected network or database access")
+
+    monkeypatch.delenv("ORCH_DB", raising=False)
+    monkeypatch.setattr(socket, "socket", blocked)
+    monkeypatch.setattr(sqlite3, "connect", blocked)
+
+    data = _nested_split_export()
+    issue5 = _issue_by_number(data, 5)
+    rev5 = _issue_snapshot(issue5).revision
+    issue5["comments"].append({
+        "id": 404,
+        "created_at": "2026-11-29T08:30:00Z",
+        "body": f"<!-- orch:v1 kind=qa head={_HEAD} result=FAIL scope=targeted runner=local-docker -->\n",
+    })
+    _add_qa(data, 99, 499, result="FAIL", cause="product")
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    assert trace["first_gap"] is None
+    assert 99 not in {s["issue"] for s in trace["steps"]}
+    assert [(s["issue"], s["stage"]) for s in trace["steps"][-3:]] == [(5, "verdict"), (5, "qa"), (1, "combined-acceptance")]
+    assert trace["steps"][-2] == {
+        "stage": "qa",
+        "issue": 5,
+        "source": "issue#5#comment-405",
+        "revisions": {"intent": rev5, "head": _GROUPED_HEAD},
+        "role": "qa",
+        "evidence": "verified",
+        "gaps": [],
+    }
+    assert not re.search(r"[0-9a-f]{32,}", out)
+
+    fail_data = _nested_split_export()
+    _issue_by_number(fail_data, 5)["comments"].pop()
+    _add_qa(fail_data, 5, 415, result="FAIL", cause="product", role=None, pr_number=77)
+    code, out, err = run(fail_data)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    step = trace["steps"][trace["first_gap"]]
+    assert step == {
+        "stage": "qa",
+        "issue": 5,
+        "source": "pr#77#comment-415",
+        "revisions": {"intent": rev5, "head": _GROUPED_HEAD},
+        "role": "qa",
+        "evidence": "failed",
+        "gaps": ["qa-cause:product", "qa-fail"],
+    }
+
+    for result, expected_gap in (("PARTIAL", "qa-partial"), ("BLOCKED", "qa-blocked")):
+        non_pass = _nested_split_export()
+        _issue_by_number(non_pass, 5)["comments"].pop()
+        _add_qa(non_pass, 5, 425, result=result)
+        code, out, err = run(non_pass)
+        assert (code, err) == (0, "")
+        trace = json.loads(out)["trace"]
+        step = trace["steps"][trace["first_gap"]]
+        assert (step["issue"], step["stage"], step["evidence"], step["gaps"]) == (5, "qa", "failed", [expected_gap])
+
+    stale_head = "cd34" * 10
+    stale_data = _nested_split_export()
+    _issue_by_number(stale_data, 5)["comments"].pop()
+    _add_qa(stale_data, 5, 435, head=stale_head, result="PASS")
+    code, out, err = run(stale_data)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    step = trace["steps"][trace["first_gap"]]
+    assert step == {
+        "stage": "qa",
+        "issue": 5,
+        "source": "issue#5#comment-435",
+        "revisions": {"intent": rev5, "head": bytes.fromhex(stale_head).hex(":", 8)},
+        "role": "qa",
+        "evidence": "failed",
+        "gaps": ["stale-qa"],
+    }
+
+    ordered_data = _nested_split_export()
+    _issue_by_number(ordered_data, 5)["comments"].pop()
+    _add_qa(ordered_data, 5, 446, created_at="2026-11-29T10:00:00Z", result="PASS")
+    _add_qa(ordered_data, 5, 445, created_at="2026-11-29T09:00:00Z", result="FAIL", cause="drift")
+    code, out, err = run(ordered_data)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    assert trace["first_gap"] is None
+    qa_steps = [s for s in trace["steps"] if s["stage"] == "qa"]
+    assert [(s["source"], s["evidence"], s["gaps"]) for s in qa_steps] == [
+        ("issue#5#comment-445", "n/a", []),
+        ("issue#5#comment-446", "verified", []),
+    ]
+    code, out, err = run(ordered_data, "--as-of", "2026-11-29T09:30:00Z")
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    step = trace["steps"][trace["first_gap"]]
+    assert (step["source"], step["evidence"], step["gaps"]) == (
+        "issue#5#comment-445",
+        "failed",
+        ["qa-cause:drift", "qa-fail"],
+    )
+
+    absent_data = _nested_split_export()
+    _issue_by_number(absent_data, 5)["comments"].pop()
+    code, out, err = run(absent_data)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    assert [s["issue"] for s in trace["steps"] if s["stage"] == "qa"] == [5]
+    step = trace["steps"][trace["first_gap"]]
+    assert step == {
+        "stage": "qa",
+        "issue": 5,
+        "source": "issue#5",
+        "revisions": {"intent": rev5},
+        "role": "qa",
+        "evidence": "missing",
+        "gaps": ["no-qa"],
+    }
+
+    followup_data = _followup_export()
+    _add_qa(followup_data, 4, 604, created_at="2026-11-29T06:15:00Z")
+    code, out, err = run(followup_data)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    assert trace["first_gap"] is None
+    assert [s["stage"] for s in trace["steps"] if s["issue"] == 4] == [
+        "intake", "split", "ready", "verdict", "followup", "ready", "verdict", "qa",
+    ]
+    qa4 = [s for s in trace["steps"] if s["issue"] == 4 and s["stage"] == "qa"][0]
+    assert (qa4["source"], qa4["evidence"], qa4["gaps"]) == ("issue#4#comment-604", "verified", [])

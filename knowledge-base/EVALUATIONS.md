@@ -48,7 +48,7 @@ An issue can carry a nonblank `slice_id` and a `pr` object with a positive
 integer `number` and an optional UTC `merged_at`. Omit `merged_at` for an
 unmerged PR. A comment can include a `base` of 40 lowercase hexadecimal
 characters. Set the comment's `pr_number` to a positive integer for PR threads.
-Split, plan, ready and verdict steps then cite the PR, as in `pr#66#comment-10`.
+Split, plan, ready, verdict and qa steps then cite the PR, as in `pr#66#comment-10`.
 Without `pr_number`, the source stays `issue#1#comment-10` even if the issue has a PR.
 
 Within each issue, the trace interleaves ready and verdict comments by time,
@@ -74,6 +74,15 @@ the marker is missing. `followup-unbound:f-2` means the report could not
 [bind that finding](../lib/initiative_findings.py) to the current initiative.
 An item without a finding ID gets `followup-unbound`. The
 [replay tests](../tests/test_parent_verification_report.py) cover both gaps.
+
+After each issue's ready, verdict and follow-up steps, the report replays its
+`kind=qa` comments as `qa` steps in timestamp and ID order. Earlier QA comments
+are superseded (`n/a`); the latest reports `qa-<result>` for non-passing runs,
+`qa-cause:<cause>` when a cause is present, and `stale-qa` if its head no
+longer matches the latest ready head. A non-split leaf with QA criteria and no
+QA comment reports `no-qa`. The
+[replay tests](../tests/test_parent_verification_report.py) cover results,
+staleness, ordering and absence.
 
 Save `provenance.input_digest` and pass it back with `--digest` to check the
 same full export at any cutoff. The
