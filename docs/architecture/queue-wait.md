@@ -139,6 +139,8 @@
   - `unknown`: the reroute row stored no basis, or a basis outside that grammar, or the dispatcher could not tell which accounts it would offer.
 
   `null` means nothing in the chain failed over.
+
+  Changes to `headroom_floor` in `machines.yml` reach placement and dispatch through the shared live settings row (`account_live` in `lib/live_settings.py`) without restarting waiters or the poller. Raising the floor takes effect on the next placement check as the highest floor across all recorded sources; lowering it takes effect once the poller adopts the updated `machines.yml`.
 - **`null` is never `0`.** `picked_up_at` and `wait_seconds` are `null` when trace cannot see a pickup. `wait_seconds` runs from the origin's `enqueued_at` to this job's pickup.
 - **`disposition`** is the job state, or `rerouted` when a failover cancelled the job.
 - **`moves`** lists each in-place move of this job or a job in its failover chain, oldest first: `{"at", "moved_from", "moved_to", "reason"}`. Ticket processing moves a queued job without cancelling it, so the job keeps its id, attempt and `enqueued_at`, and `wait_seconds` still runs from the first enqueue. A failover instead cancels the job and queues a successor, which shows as `disposition: "rerouted"` and a `successor_row`, not as a move. `reason` is the category the dispatcher decided on when the job moved:
