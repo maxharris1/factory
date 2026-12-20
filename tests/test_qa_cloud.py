@@ -657,7 +657,7 @@ class Lab:
                 runner: str = "claude-cloud", arm: str = "primary",
                 packs: dict[str, str | None] | None = None, repo: str = REPO,
                 targets: dict[str, dict] | None = None, timeout_seconds: int = 300, pad: str = "",
-                head: str = HEAD_A) -> str:
+                head: str = HEAD_A, assignment: dict | None = None) -> str:
         items = [{**item, "target": (targets or {}).get(item["id"])} for item in live(ids, packs)]
         if pad:
             items[0]["passes"] += pad
@@ -666,6 +666,8 @@ class Lab:
             "scenarios": [f"qa-{n}" for n in range(1, ids + 1)], "live": items,
             "regression": list(regression), "new": list(new), "run_id": f"run-{ticket}-{runner}", "pr_number": "833",
         }
+        if assignment is not None:
+            detail["assignment"] = assignment
         job = self.run.queue.enqueue(
             JobRequest(
                 repo=repo, ticket_id=ticket, action="qa", recipient="qa", source_comment_id=f"c-{ticket}",
@@ -8732,6 +8734,225 @@ def test_unweighted_ordered_requeue_preserves_unknown_account_reset(tmp_path: Pa
     assert decision.gates[backup] == {"scope": "account", "until": None}
 
 
+SIX_TICKETS = tuple(str(940 + n) for n in range(6))
+WEIGHTED = {
+    "selected": {"runner": "cursor-cloud", "environment": "full-stack", "model": None},
+    "fallbacks": [{"runner": "claude-cloud", "environment": "full-stack", "model": None}],
+}
+
+
+def _six_jobs(lab: Lab, **kwargs: Any) -> list[str]:
+    jobs = []
+    for ticket in SIX_TICKETS:
+        jobs.append(lab.enqueue(ids=1, ticket=ticket, runner=ORDERED_PRIMARY, **kwargs))
+        lab.run.now[0] += 1
+    return jobs
+
+
+def _adapter_calls(lab: Lab, runner: str, refuse: dict[str, bool] | None = None) -> list[str]:
+    """Every adapter launch call, refused or accepted, by lane id."""
+    fake = lab.fakes[runner]
+    launch = fake.launch
+    calls: list[str] = []
+
+    def counted(lane: Lane) -> Launched:
+        calls.append(lane.lane_id)
+        if refuse is not None and refuse["usage"]:
+            raise UsageLimit("rate limited")
+        return launch(lane)
+
+    fake.launch = counted  # type: ignore[method-assign]
+    return calls
+
+
+def _calls_at(lab: Lab, calls: list[str], start: float, offsets: Sequence[int], restart_before: int) -> list[int]:
+    seen = []
+    for offset in offsets:
+        if offset == restart_before:
+            lab.worker = lab.new_worker()
+        before = len(calls)
+        _poll_at(lab, start + offset)
+        seen.append(len(calls) - before)
+    return seen
+
+
+def _assert_recoverable(lab: Lab, jobs: list[str]) -> None:
+    assert lab.run.rows("SELECT state, attempt FROM jobs WHERE action = 'qa' ORDER BY created_at") == [
+        ("queued", 1)
+    ] * len(jobs)
+    assert lab.run.rows("SELECT COUNT(*) FROM qa_lanes") == [(0,)]
+    assert lab.run.rows("SELECT * FROM qa_runner_failures") == []
+    assert not lab.posted
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_usage_refusal_stops_same_cycle_primary_calls_with_a_paused_backup(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=(ORDERED_PRIMARY, ORDERED_BACKUP), shares_usage_with=BOTH)
+    jobs = _six_jobs(lab)
+    _pause(lab, "claude", 3600)
+    primary = _adapter_calls(lab, ORDERED_PRIMARY, {"usage": True})
+    backup = _adapter_calls(lab, ORDERED_BACKUP)
+
+    seen = _calls_at(lab, primary, lab.run.now[0], (0, 15, 299, 301, 602), restart_before=301)
+
+    assert seen == [1, 0, 0, 1, 1]
+    assert backup == []
+    _assert_recoverable(lab, jobs)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("cap", [10, 4])
+def test_usage_refusal_moves_same_cycle_jobs_once_to_an_eligible_backup(tmp_path: Path, cap: int) -> None:
+    lab = Lab(tmp_path, lanes=1, cap=cap, runners=(ORDERED_PRIMARY, ORDERED_BACKUP), shares_usage_with=BOTH)
+    jobs = _six_jobs(lab)
+    lab.silent.add((0, 1))
+    primary = _adapter_calls(lab, ORDERED_PRIMARY, {"usage": True})
+    backup = _adapter_calls(lab, ORDERED_BACKUP)
+
+    _poll_at(lab, lab.run.now[0])
+
+    started = min(cap, len(jobs))
+    assert len(primary) == 1
+    assert len(backup) == len(set(backup)) == started
+    assert lab.run.rows("SELECT runner, state, COUNT(*) FROM qa_lanes GROUP BY runner, state") == [
+        (ORDERED_BACKUP, "running", started)
+    ]
+    assert lab.run.rows("SELECT state, COUNT(*) FROM jobs WHERE action = 'qa' GROUP BY state ORDER BY state") == [
+        (state, count) for state, count in (("queued", len(jobs) - started), ("running", started)) if count
+    ]
+    assert lab.run.rows("SELECT * FROM qa_runner_failures") == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("case", ["healthy", "restored"])
+def test_a_healthy_primary_accepts_all_six_jobs_in_parallel(tmp_path: Path, case: str) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=(ORDERED_PRIMARY, ORDERED_BACKUP), shares_usage_with=BOTH)
+    jobs = _six_jobs(lab)
+    lab.silent.add((0, 1))
+    refuse = {"usage": case == "restored"}
+    primary = _adapter_calls(lab, ORDERED_PRIMARY, refuse)
+    backup = _adapter_calls(lab, ORDERED_BACKUP)
+    start = lab.run.now[0]
+    if case == "restored":
+        _pause(lab, "claude", 3600)
+        _poll_at(lab, start)
+        _assert_recoverable(lab, jobs)
+        refuse["usage"] = False
+        start += BACKOFF_SECONDS + 1
+    accepted = len(primary)
+
+    _poll_at(lab, start)
+
+    assert len(primary) - accepted == len(set(primary[accepted:])) == len(jobs)
+    assert backup == []
+    assert lab.run.rows("SELECT runner, state, COUNT(*) FROM qa_lanes GROUP BY runner, state") == [
+        (ORDERED_PRIMARY, "running", len(jobs))
+    ]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("assigned", [False, True], ids=["ordered", "weighted"])
+@pytest.mark.parametrize("restart", [False, True], ids=["same-worker", "restart"])
+def test_uncertain_submission_reconciles_on_its_runner_under_a_shared_account_limit(
+    tmp_path: Path, assigned: bool, restart: bool
+) -> None:
+    shares = {ORDERED_PRIMARY: "shared", ORDERED_BACKUP: "shared"}
+    lab = Lab(tmp_path, lanes=1, runners=(ORDERED_BACKUP, ORDERED_PRIMARY), shares_usage_with=shares)
+    held = lab.enqueue(ids=1, ticket="950", runner=ORDERED_PRIMARY, assignment=WEIGHTED if assigned else None)
+    lab.silent.add((0, 1))
+    lab.tick()
+    [(agent_id,)] = lab.run.rows("SELECT agent_id FROM qa_lanes WHERE job_id = ?", held)
+    refused = lab.enqueue(ids=1, ticket="951", runner=ORDERED_BACKUP)
+    lab.fakes[ORDERED_BACKUP].launch_errors.append(UsageLimit("rate limited"))
+    lab.tick()
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", refused) == [("queued",)]
+    with lab.run.queue.connect() as connection:
+        connection.execute(
+            "UPDATE qa_lanes SET agent_id = NULL, agent_url = NULL, state = 'launching' WHERE job_id = ?", (held,)
+        )
+    if restart:
+        lab.worker = lab.new_worker()
+    calls = _adapter_calls(lab, ORDERED_PRIMARY)
+
+    lab.tick()
+
+    assert len(calls) == 1
+    assert len(lab.fakes[ORDERED_PRIMARY].launched) == 1
+    assert lab.fakes[ORDERED_BACKUP].launched == []
+    assert lab.run.rows("SELECT runner, state, agent_id FROM qa_lanes WHERE job_id = ?", held) == [
+        (ORDERED_PRIMARY, "running", agent_id)
+    ]
+    assert _assignment_events(lab, held, "qa-runner-moved") == []
+    assert lab.run.rows("SELECT state, attempt FROM jobs WHERE id = ?", held) == [("running", 1)]
+    assert lab.run.rows("SELECT * FROM qa_runner_failures") == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_shared_account_refusal_holds_a_sibling_reserved_in_the_same_cycle(tmp_path: Path) -> None:
+    shares = {ORDERED_PRIMARY: "shared", ORDERED_BACKUP: "shared"}
+    lab = Lab(tmp_path, lanes=1, runners=(ORDERED_PRIMARY, ORDERED_BACKUP), shares_usage_with=shares)
+    refused = lab.enqueue(ids=1, ticket="960", runner=ORDERED_PRIMARY)
+    lab.run.now[0] += 1
+    sibling = lab.enqueue(ids=1, ticket="961", runner=ORDERED_BACKUP)
+    primary = _adapter_calls(lab, ORDERED_PRIMARY, {"usage": True})
+    backup = _adapter_calls(lab, ORDERED_BACKUP)
+
+    seen = _calls_at(lab, primary, lab.run.now[0], (0, 15, 299), restart_before=-1)
+
+    assert seen == [1, 0, 0]
+    assert backup == []
+    assert lab.run.rows("SELECT state, attempt FROM jobs WHERE id IN (?, ?) ORDER BY created_at", refused, sibling) == [
+        ("queued", 1), ("queued", 1)
+    ]
+    assert lab.run.rows("SELECT COUNT(*) FROM job_events WHERE job_id = ? AND event = 'qa-requeued'", sibling) == [
+        (1,)
+    ]
+    assert lab.run.rows("SELECT COUNT(*) FROM qa_lanes") == [(0,)]
+    assert lab.run.rows("SELECT * FROM qa_runner_failures") == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_usage_refusal_leaves_a_job_on_another_runner_alone(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=(ORDERED_PRIMARY, ORDERED_BACKUP), shares_usage_with=BOTH)
+    jobs = _six_jobs(lab)
+    other = lab.enqueue(ids=1, ticket="970", runner=ORDERED_BACKUP)
+    lab.silent.add((0, 1))
+    primary = _adapter_calls(lab, ORDERED_PRIMARY, {"usage": True})
+    backup = _adapter_calls(lab, ORDERED_BACKUP)
+
+    _poll_at(lab, lab.run.now[0])
+
+    assert len(primary) == 1
+    assert len(backup) == len(set(backup)) == len(jobs) + 1
+    assert lab.run.rows("SELECT runner, state FROM qa_lanes WHERE job_id = ?", other) == [(ORDERED_BACKUP, "running")]
+    assert _assignment_events(lab, other, "qa-runner-moved") == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_a_reservation_cancelled_mid_cycle_closes_without_an_adapter_call(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=(ORDERED_PRIMARY, ORDERED_BACKUP))
+    jobs = _six_jobs(lab)
+    fake = lab.fakes[ORDERED_PRIMARY]
+    launch = fake.launch
+    calls: list[str] = []
+
+    def cancel_then_launch(lane: Lane) -> Launched:
+        calls.append(lane.lane_id)
+        if len(calls) == 1:
+            with lab.run.queue.connect() as connection:
+                connection.execute("UPDATE jobs SET state = 'cancelled' WHERE id = ?", (jobs[2],))
+        return launch(lane)
+
+    fake.launch = cancel_then_launch  # type: ignore[method-assign]
+
+    _poll_at(lab, lab.run.now[0])
+
+    assert len(calls) == len(set(calls)) == len(jobs) - 1
+    assert lab.run.rows("SELECT state, agent_id FROM qa_lanes WHERE job_id = ?", jobs[2]) == [("cancelled", None)]
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", jobs[2]) == [("cancelled",)]
+    assert lab.fakes[ORDERED_BACKUP].launched == []
+
+
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
 def test_unweighted_ordered_requeue_reads_only_bounded_launch_history() -> None:
     runner = "cursor-cloud"
@@ -9510,10 +9731,11 @@ def test_a_failing_run_resets_the_runner_failure_count(tmp_path: Path) -> None:
 def test_runner_failures_are_counted_per_repo(tmp_path: Path) -> None:
     lab = Lab(tmp_path, lanes=1)
     lab.evidence["maxharris1/other"] = lab.evidence[REPO]
-    lab.enqueue(ids=2)
+    first = lab.enqueue(ids=2)
+    _outages(lab, 4)
+    lab.run.queue.cancel(first, "probe the other repo")
     lab.enqueue(ids=2, ticket="785", repo="maxharris1/other")
-    for _ in range(4):
-        _probe(lab, RunnerOutage("down"), RunnerOutage("down"))
+    _outages(lab, 4)
 
     assert lab.run.rows("SELECT repo, failures FROM qa_runner_failures ORDER BY repo") == [
         (REPO, 4), ("maxharris1/other", 4)
