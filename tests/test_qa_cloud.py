@@ -9740,6 +9740,35 @@ def test_unresolved_cursor_hold_lasts_the_prior_jobs_own_timeout(tmp_path: Path,
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("runners", [("claude-cloud", "cursor-cloud"), ("cursor-cloud", "claude-cloud")])
+def test_unresolved_cursor_arm_never_holds_the_parallel_shootout_arm(tmp_path: Path, runners: tuple[str, str]) -> None:
+    lab = Lab(tmp_path, lanes=2, runners=runners, shootout=True, gate="report")
+    opener = _LostReplyOpener(lab.fakes["cursor-cloud"], "invalid-json")
+    _cursor_launch_through(lab, tmp_path, opener)
+    lab.run.post("r1", ready(HEAD_A, body=scenarios("qa-1", "qa-2")), head=HEAD_A)
+    lab.run.poll()
+    lab.run.finish("codex", "v1")
+    lab.run.post("v1", verdict(HEAD_A, "APPROVE"))
+    lab.run.poll(2)
+    lab.tick(5)
+
+    lanes = lab.run.rows("SELECT runner, state, reason FROM qa_lanes ORDER BY runner, lane_no")
+    assert [lane for lane in lanes if lane[0] == "claude-cloud"] == [("claude-cloud", "reported", None)] * 2
+    assert len(lab.fakes["claude-cloud"].launched) == 2
+    assert ("cursor-cloud", "gap", "launch-unresolved:RunnerOutage") in lanes
+    assert all(reason != qa_cloud.UNRESOLVED_PRIOR for _, _, reason in lanes)
+
+    posts = opener.posts
+    [(ticket, arm)] = lab.run.rows("SELECT ticket_id, arm FROM qa_runs WHERE runner = 'cursor-cloud'")
+    retry = lab.enqueue(ids=1, ticket=ticket, runner="cursor-cloud", arm=arm, run_id="run-cursor-retry")
+    lab.tick(3)
+    assert lab.run.rows("SELECT state, reason FROM qa_lanes WHERE job_id = ?", retry) == [
+        ("gap", qa_cloud.UNRESOLVED_PRIOR)
+    ]
+    assert opener.posts == posts
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
 def test_completed_cursor_reply_is_adopted_after_a_crash(tmp_path: Path) -> None:
     lab = _ordered_lab(tmp_path)
     job_id = lab.enqueue(ids=1, runner=ORDERED_PRIMARY)

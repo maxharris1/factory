@@ -2381,7 +2381,7 @@ class QaWorker:
             if self._yields(connection, job.id, runner, plan.qa, self.queue.now(), plan.detail.assignment) is not None:
                 return "deferred"
             # Checked before launch intent is stored, so an interrupted check never looks like a submitted lane.
-            held = not recovered and _unresolved_cursor_launch(connection, job, row.run_id, self.queue.now())
+            held = not recovered and _unresolved_cursor_launch(connection, job, plan.detail, self.queue.now())
             if not recovered and not held:
                 row = replace(row, launch_called_at=self.queue.now())
                 connection.execute(
@@ -5791,16 +5791,21 @@ def _refused_before_launch(rows: Sequence[LaneRow]) -> bool:
     return bool(gaps) and gaps <= {BRIEF_REFUSED, UNRESOLVED_PRIOR}
 
 
-def _unresolved_cursor_launch(connection: sqlite3.Connection, job: Job, run_id: str, now: float) -> bool:
+def _unresolved_cursor_launch(connection: sqlite3.Connection, job: Job, detail: Detail, now: float) -> bool:
+    # Only an earlier run of the same arm is a retry; a parallel shootout arm runs independently.
     return connection.execute(
         """
         SELECT 1 FROM qa_lanes JOIN jobs ON jobs.id = qa_lanes.job_id
         WHERE qa_lanes.runner = ? AND qa_lanes.reason LIKE 'launch-unresolved:%'
             AND qa_lanes.launch_called_at IS NOT NULL AND qa_lanes.launch_called_at + jobs.timeout_seconds > ?
             AND qa_lanes.run_id != ? AND lower(jobs.repo) = ? AND jobs.ticket_id = ? AND jobs.head = ?
+            AND coalesce(json_extract(jobs.detail, '$.arm'), 'primary') = ?
         LIMIT 1
         """,
-        (CURSOR_CLOUD_RUNNER, now, run_id, job.request.repo.lower(), job.request.ticket_id, job.request.head),
+        (
+            CURSOR_CLOUD_RUNNER, now, detail.run_id, job.request.repo.lower(), job.request.ticket_id,
+            job.request.head, detail.arm,
+        ),
     ).fetchone() is not None
 
 
