@@ -23,6 +23,9 @@ CHECKOUT_FIELDS = {"head", "branch", "detached", "published", "remote_head", "di
 LEGACY_PREFLIGHT = {"account", "head", "ranking", "snapshot"}
 PREFLIGHT = LEGACY_PREFLIGHT | {"transport", "cli", "checkout"}
 AUDIT = LEGACY_PREFLIGHT | {"transport", "run", "serving", "billing", "browser", "retained", "production"}
+DIRECT_AUDIT = PREFLIGHT | {"send", "stop", "run", "serving", "billing", "browser", "retained", "production"}
+SEND_FIELDS = {"outcome", "requested_model", "local_exit", "reconciled", "duplicate_send", "auto_retry"}
+POST_PREFLIGHT = {"send", "stop", "run", "serving", "billing", "browser", "retained"}
 
 
 @dataclass(frozen=True)
@@ -207,10 +210,14 @@ def _included(billing: dict) -> bool:
             and all(type(billing[key]) is int and billing[key] == 0 for key in ("paid_credit_debit", "new_charges")))
 
 
-def _retained(run: dict, control: dict, retained: object) -> bool:
+def _retained(run: dict, control: dict, retained: object, transport: str = "automation") -> bool:
+    expected_keys = {"run_id", "archive_sha256", "summary"}
+    if transport == "direct-cli":
+        expected_keys |= {"transport"}
     return (control["platform"] == "cursor-cloud" and control["environment"] == run["environment"]
             and _hex(control["archive_sha256"], 64) and isinstance(retained, dict)
-            and set(retained) == {"run_id", "archive_sha256", "summary"}
+            and set(retained) == expected_keys
+            and (transport != "direct-cli" or retained["transport"] == "direct-cli")
             and retained["run_id"] == run["run_id"] and retained["archive_sha256"] == control["archive_sha256"]
             and _matched_control(retained["summary"]))
 
@@ -218,11 +225,143 @@ def _retained(run: dict, control: dict, retained: object) -> bool:
 PRODUCTION = ("duplicate_delivery", "private_head_assignment", "result_collection", "confirmed_cancellation")
 RUN_FIELDS = {"run_id", "account", "head", "started_at", "environment", "platform", "personal", "selected",
               "completed", "count"}
+DIRECT_RUN_FIELDS = RUN_FIELDS | {"transport"}
 BINDING = {"run_id", "account", "head"}
+STOP_FIELDS = BINDING | {"transport", "recorded_at", "attended", "ack", "remote_terminal_confirmed", "local_exit"}
+
+
+def _send_valid(send: object) -> bool:
+    return (
+        isinstance(send, dict) and set(send) == SEND_FIELDS
+        and send["outcome"] in ("accepted", "uncertain")
+        and isinstance(send["requested_model"], str) and 0 < len(send["requested_model"]) <= 128
+        and type(send["local_exit"]) is int
+        and type(send["reconciled"]) is bool
+        and type(send["duplicate_send"]) is bool
+        and type(send["auto_retry"]) is bool
+    )
+
+
+def _blockers(packet: dict) -> dict[str, str]:
+    production = packet.get("production")
+    production = production if isinstance(production, dict) else {}
+    blockers = {k: "failed" if production.get(k) == "failed" else "unverified" for k in PRODUCTION}
+    run = packet.get("run")
+    if isinstance(run, dict):
+        if type(run.get("count")) is int and run["count"] > 1:
+            blockers["duplicate_delivery"] = "failed"
+        if "head" in run and run["head"] != packet.get("head"):
+            blockers["private_head_assignment"] = "failed"
+    send = packet.get("send")
+    if isinstance(send, dict) and (send.get("duplicate_send") is True or send.get("auto_retry") is True):
+        blockers["duplicate_delivery"] = "failed"
+    return blockers
+
+
+def _audit_direct(packet: dict, now: int) -> dict:
+    valid_keys = not (set(packet) - DIRECT_AUDIT)
+    preflight_packet = {k: packet[k] for k in PREFLIGHT if k in packet}
+    selection = select(preflight_packet, now) if valid_keys else Selection("invalid-input", transport="direct-cli")
+    selected = selection.model
+
+    has_post_send = bool((POST_PREFLIGHT - {"send"}) & packet.keys())
+    send = packet.get("send")
+    send_present = "send" in packet
+    send_valid = _send_valid(send)
+    dup_violation = send_valid and (send["duplicate_send"] or send["auto_retry"])
+    uncertain = send_valid and send["outcome"] == "uncertain" and not send["reconciled"]
+    if not send_present:
+        reconciliation = "failed" if has_post_send else "not-required"
+    elif not send_valid:
+        reconciliation = "failed"
+    elif uncertain:
+        reconciliation = "required"
+    elif send["reconciled"]:
+        reconciliation = "reconciled"
+    else:
+        reconciliation = "not-required"
+    send_ready = send_valid and not uncertain and not dup_violation
+    send_violation = send_present and (not send_valid or dup_violation)
+
+    run = packet.get("run")
+    run_bound = (
+        valid_keys and selected is not None and send_ready
+        and isinstance(run, dict) and set(run) == DIRECT_RUN_FIELDS
+        and run["transport"] == "direct-cli"
+        and _hex(run["run_id"], 16) and _hex(run["environment"], 16)
+        and _hex(run["account"], 16) and run["account"] == packet.get("account")
+        and _hex(run["head"], 40) and run["head"] == packet.get("head")
+        and run["platform"] == "cursor-cloud" and run["personal"] is True
+        and type(run["completed"]) is bool
+        and type(run["count"]) is int and run["count"] == 1
+        and _fresh(run["started_at"], now)
+        and packet["snapshot"]["observed_at"] <= run["started_at"]
+    )
+    hosted_ok = run_bound and run["completed"] is True and "stop" not in packet
+
+    def matched(section: str, fields: set[str]) -> bool:
+        receipt = packet.get(section)
+        return (hosted_ok and isinstance(receipt, dict)
+                and set(receipt) == BINDING | {"transport", "recorded_at"} | fields
+                and receipt["transport"] == "direct-cli"
+                and all(receipt[k] == run[k] for k in BINDING)
+                and _fresh(receipt["recorded_at"], now) and receipt["recorded_at"] >= run["started_at"])
+
+    serving = matched("serving", {"environment", "source", "complete", "models"})
+    billing = matched("billing", {"final", "category", "paid_credit_debit", "new_charges"})
+    control = matched("browser", {"environment", "platform", "archive_sha256"})
+
+    stop = packet.get("stop")
+    stop_ok = (
+        run_bound and run["completed"] is False
+        and isinstance(stop, dict) and set(stop) == STOP_FIELDS
+        and stop["transport"] == "direct-cli"
+        and all(stop[k] == run[k] for k in BINDING)
+        and _fresh(stop["recorded_at"], now) and stop["recorded_at"] >= run["started_at"]
+        and stop["attended"] is True and type(stop["ack"]) is bool
+        and stop["remote_terminal_confirmed"] is True and type(stop["local_exit"]) is int
+    )
+
+    def status(section: str, ok: bool) -> str:
+        if section not in packet:
+            return "unverified"
+        return "verified" if ok else "failed"
+
+    checks = {
+        "hosted": "failed" if send_violation else status("run", hosted_ok),
+        "served_model": status("serving", serving and selected is not None
+                               and send["requested_model"] == selected
+                               and _served(run, packet["serving"], selected, now)),
+        "billing": status("billing", billing and _included(packet["billing"])),
+        "browser": status("browser", control and _retained(run, packet["browser"], packet.get("retained"), "direct-cli")),
+    }
+    remote_stop = status("stop", stop_ok)
+    complete = valid_keys and all(result == "verified" for result in checks.values())
+
+    if valid_keys and selected is not None and not (POST_PREFLIGHT & packet.keys()):
+        phase = "preflight"
+    elif valid_keys and selected is not None and uncertain:
+        phase = "uncertain-acceptance"
+    elif complete:
+        phase = "hosted-completion"
+    elif stop_ok:
+        phase = "confirmed-remote-stop"
+    else:
+        phase = "blocked"
+
+    return {
+        "transport": "direct-cli", "phase": phase, "reconciliation": reconciliation,
+        "remote_stop": remote_stop, "selection": selection.category, **checks,
+        "pilot": "verified" if complete else "blocked", "defect_detection": "unscored",
+        "automatic_cutover": "blocked", "production": _blockers(packet),
+    }
 
 
 def audit(packet: dict, now: int) -> dict:
-    automation = not (set(packet) - AUDIT) and _transport(packet) == "automation"
+    transport = _transport(packet)
+    if transport == "direct-cli":
+        return _audit_direct(packet, now)
+    automation = transport == "automation" and not (set(packet) - AUDIT)
     selection = select(packet, now) if automation else Selection("invalid-input")
     run = packet.get("run")
     hosted = (automation and isinstance(run, dict) and set(run) == RUN_FIELDS
@@ -257,17 +396,12 @@ def audit(packet: dict, now: int) -> dict:
         "billing": status("billing", billing and _included(packet["billing"])),
         "browser": status("browser", control and _retained(run, packet["browser"], packet.get("retained"))),
     }
-    production = packet.get("production")
-    production = production if isinstance(production, dict) else {}
-    blockers = {k: "failed" if production.get(k) == "failed" else "unverified" for k in PRODUCTION}
-    if isinstance(run, dict):
-        if type(run.get("count")) is int and run["count"] > 1:
-            blockers["duplicate_delivery"] = "failed"
-        if "head" in run and run["head"] != packet.get("head"):
-            blockers["private_head_assignment"] = "failed"
     complete = automation and all(result == "verified" for result in checks.values())
-    return {"selection": selection.category, **checks, "pilot": "verified" if complete else "blocked",
-            "defect_detection": "unscored", "automatic_cutover": "blocked", "production": blockers}
+    return {
+        "transport": transport or "invalid", "selection": selection.category, **checks,
+        "pilot": "verified" if complete else "blocked", "defect_detection": "unscored",
+        "automatic_cutover": "blocked", "production": _blockers(packet),
+    }
 
 
 def _unique(pairs: list[tuple]) -> dict:
