@@ -37,6 +37,7 @@ from scripts.parent_verification_report import Refused
 
 EXCHANGE_VERSION = 1
 EXCHANGE_LEDGER_KEY = "exchange.jsonl"
+EXCHANGE_RESULTS_KEY = "results.json"
 EXCHANGE_CATEGORY = "independent-project"
 EXCHANGE_SCOPE = "project"
 EXCHANGE_MODE = "offline-rehearsal"
@@ -123,6 +124,26 @@ def _validate_checkout(checkout: Path | str) -> Path:
     if not resolved.is_dir():
         raise Refused("invalid-checkout")
     return resolved
+
+
+def _validate_exchange_out_dir(out_dir: Path | str, *, checkout: Path | str) -> Path:
+    resolved = journey_verify.validate_out_dir(out_dir)
+    expanded = journey_verify._coerce_path(out_dir).expanduser().absolute()
+    lexical = Path(os.path.normpath(expanded))
+    if any(candidate.is_symlink() for candidate in (expanded, *expanded.parents)):
+        raise Refused("unsafe-output-dir")
+    checkout_root = _validate_checkout(checkout)
+    checkout_lexical = Path(os.path.normpath(_coerce_path(checkout, "invalid-checkout").expanduser().absolute()))
+    for candidate in (expanded, lexical, resolved):
+        for root in (checkout_root, checkout_lexical):
+            if candidate.is_relative_to(root) or root.is_relative_to(candidate):
+                raise Refused("unsafe-output-dir")
+    return resolved
+
+
+def _redact_observed(text: str) -> str:
+    cleaned = _UNGROUPED_HEX.sub("[redacted-hex]", journey_run._mask_observation(text))
+    return "[masked]" if report._unsafe(cleaned) else cleaned
 
 
 def _git_commit_archive_digest(checkout: Path | str, rev: str) -> str:
@@ -415,8 +436,8 @@ def export_assignments(
     if set(permitted_deps) & set(simulated_deps):
         raise Refused("invalid-environment")
 
-    store = journey_verify.FileStore(out_dir)
-    out = store.root
+    out = _validate_exchange_out_dir(out_dir, checkout=checkout)
+    store = journey_verify.FileStore(out)
     checkout_root = _validate_checkout(checkout)
     verify_skill_digest = _verify_skill_digest(checkout_root, verify_skill)
     selection = journey_verify.select(batch, protocol_version=protocol_version)
@@ -604,11 +625,7 @@ def _validate_assignment_shape(record: dict[str, object]) -> None:
     _validate_str_map_table(record["arms"], _ARM_SPEC_KEYS)
 
 
-def _load_sealed_record(
-    store: journey_verify.FileStore, assignment_id: str
-) -> tuple[dict[str, object], dict[str, object]]:
-    if not _valid_token(assignment_id):
-        raise Refused("unknown-assignment")
+def _load_sealed_assignments(store: journey_verify.FileStore) -> dict[str, object]:
     raw_bytes = store.fetch(ASSIGNMENTS_KEY)
     if raw_bytes is None:
         raise Refused("missing-assignments")
@@ -640,7 +657,6 @@ def _load_sealed_record(
     except Refused:
         raise Refused("invalid-assignments") from None
     seen_ids: set[str] = set()
-    matched: dict[str, object] | None = None
     for row in sealed["assignments"]:
         if not isinstance(row, dict):
             raise Refused("invalid-assignments")
@@ -648,12 +664,50 @@ def _load_sealed_record(
         if not isinstance(row_id, str) or not _valid_token(row_id) or row_id in seen_ids:
             raise Refused("invalid-assignments")
         seen_ids.add(row_id)
-        if row_id == assignment_id:
-            matched = row
+    return sealed
+
+
+def _load_sealed_record(
+    store: journey_verify.FileStore, assignment_id: str
+) -> tuple[dict[str, object], dict[str, object]]:
+    if not _valid_token(assignment_id):
+        raise Refused("unknown-assignment")
+    sealed = _load_sealed_assignments(store)
+    matched = next((row for row in sealed["assignments"] if row["assignment_id"] == assignment_id), None)
     if matched is None:
         raise Refused("unknown-assignment")
     _validate_assignment_shape(matched)
     return sealed, matched
+
+
+def _verify_sealed_header(
+    sealed: Mapping[str, object],
+    batch: journey_verify.Batch,
+    selection: journey_verify.Selection,
+) -> None:
+    try:
+        batch_cutoff = report._check_timestamp(batch.as_of)
+    except Refused:
+        raise Refused("invalid-batch") from None
+    sealed_cutoff = report._check_timestamp(str(sealed["as_of"]))
+    if (
+        sealed["batch_digest"],
+        sealed_cutoff,
+        sealed["as_of_excluded"],
+        sealed["protocol_version"],
+        sealed["project"],
+        sealed["repo"],
+        len(sealed["assignments"]),
+    ) != (
+        batch.input_digest,
+        batch_cutoff,
+        batch.as_of_excluded,
+        selection.protocol_version,
+        batch.project,
+        batch.repo,
+        selection.counts["eligible"],
+    ):
+        raise Refused("changed-inputs")
 
 
 def _reconstruct_blinded_plan(
@@ -696,30 +750,7 @@ def verify_assignment(
     store = journey_verify.FileStore(out_dir)
     sealed, record = _load_sealed_record(store, assignment_id)
     selection = journey_verify.select(batch, protocol_version=protocol_version)
-
-    try:
-        batch_cutoff = report._check_timestamp(batch.as_of)
-    except Refused:
-        raise Refused("invalid-batch") from None
-    sealed_cutoff = report._check_timestamp(sealed["as_of"])
-    if (
-        sealed["batch_digest"],
-        sealed_cutoff,
-        sealed["as_of_excluded"],
-        sealed["protocol_version"],
-        sealed["project"],
-        sealed["repo"],
-        len(sealed["assignments"]),
-    ) != (
-        batch.input_digest,
-        batch_cutoff,
-        batch.as_of_excluded,
-        selection.protocol_version,
-        batch.project,
-        batch.repo,
-        selection.counts["eligible"],
-    ):
-        raise Refused("changed-inputs")
+    _verify_sealed_header(sealed, batch, selection)
 
     entry = next(
         (item for item in selection.entries if item.status == "eligible" and item.event_id == record["event_id"]),
@@ -1390,7 +1421,7 @@ class _ReplaySession:
             raise journey_run.Unavailable("observation")
         return journey_run.Effect(
             kind=bound_step.kind,
-            observed=bound_step.observed,
+            observed=_redact_observed(bound_step.observed),
             artifact=artifact,
             failed=bound_step.failed,
         )
@@ -1561,7 +1592,7 @@ def _audit_submitted_runs(
         effects_done: list[journey_run.Effect] = []
         for step in run.steps:
             steps_done.append(step.step)
-            effects_done.append(journey_run.Effect(step.kind, step.observed, failed=step.failed))
+            effects_done.append(journey_run.Effect(step.kind, _redact_observed(step.observed), failed=step.failed))
             if step.kind not in allowed:
                 key = (run.role, run.arm_id, run.attempt, "unsafe-effect")
                 if key not in recorded:
@@ -2021,7 +2052,9 @@ def import_submission(
 ) -> dict:
     if rehearsal is not True:
         raise Refused("rehearsal-required")
-    out = journey_verify.validate_out_dir(out_dir)
+    if batch.project == journey_verify.CONTROL_PROJECT:
+        raise Refused("synthetic-control")
+    out = _validate_exchange_out_dir(out_dir, checkout=checkout)
     with _locked_output(out):
         bound = bind_submission(
             batch, checkout=checkout, out_dir=out, envelope=envelope, rehearsal=rehearsal,
@@ -2029,7 +2062,7 @@ def import_submission(
             protocol_version=protocol_version,
         )
         submission = bound_to_record(bound)
-        path = Path(out_dir) / EXCHANGE_LEDGER_KEY
+        path = out / EXCHANGE_LEDGER_KEY
         ledger = load_exchange_ledger(path, project=bound.project)
         event_id = str(submission["event_id"])
         key = (event_id, bound.assignment_id)
@@ -2068,6 +2101,139 @@ def import_submission(
         result = {"status": status, "submission": submission, "finished": finished}
         report.check_output(journey_verify._canonical(result))
         return result
+
+
+def _status_row(
+    entry: journey_verify.Entry,
+    row: dict[str, object],
+    assignment: Mapping[str, object] | None,
+    finished: Mapping[str, object] | None,
+    incomplete_attempts: tuple[int, ...],
+) -> None:
+    row.update(
+        category=EXCHANGE_CATEGORY, scope=EXCHANGE_SCOPE,
+        assignment_id=None, verifier=None, builder=None, packet_sha256=None,
+        attempt=None, prior_incomplete_attempts=[], completed=None, complete=None,
+        verdict=None, attribution=None, unavailable=[], incomplete_reasons=[],
+        simulated=[], receipts_verified=None, obligations=[],
+    )
+    if entry.status != "eligible" or assignment is None:
+        return
+    row.update(
+        assignment_id=assignment["assignment_id"],
+        verifier=assignment["verifier"],
+        builder=assignment["builder"],
+        packet_sha256=assignment["packet_sha256"],
+    )
+    if finished is None:
+        row.update(
+            status="pending", completed=False, complete=False, receipts_verified=0,
+            prior_incomplete_attempts=list(incomplete_attempts),
+        )
+        return
+    if any(
+        finished[k] != assignment[k]
+        for k in ("verifier", "builder", "packet_sha256", "protocol", "base", "head")
+    ):
+        raise Refused("invalid-ledger")
+    attempt = int(finished["attempt"])
+    row.update(
+        status="returned",
+        attempt=attempt,
+        prior_incomplete_attempts=[a for a in incomplete_attempts if a < attempt],
+        completed=finished["completed"],
+        complete=finished["complete"],
+        verdict=finished["verdict"],
+        attribution=finished["attribution"],
+        unavailable=list(finished["unavailable"]),
+        incomplete_reasons=list(finished["incomplete_reasons"]),
+        simulated=list(finished["simulated"]),
+        receipts_verified=finished["receipts_verified"],
+        obligations=[dict(item) for item in finished["obligations"]],
+    )
+
+
+def exchange_status(
+    batch: journey_verify.Batch,
+    *,
+    checkout: Path | str,
+    out_dir: Path | str,
+    rehearsal: bool,
+    verify_skill: Path | str | None = None,
+    protocol_version: str = journey_verify.PROTOCOL_VERSION,
+) -> dict:
+    if rehearsal is not True:
+        raise Refused("rehearsal-required")
+    if batch.project == journey_verify.CONTROL_PROJECT:
+        raise Refused("synthetic-control")
+    out = _validate_exchange_out_dir(out_dir, checkout=checkout)
+    with _locked_output(out):
+        store = journey_verify.FileStore(out)
+        sealed = _load_sealed_assignments(store)
+        selection = journey_verify.select(batch, protocol_version=protocol_version)
+        _verify_sealed_header(sealed, batch, selection)
+
+        assignments_by_event: dict[str, dict[str, object]] = {}
+        verifiers: set[str] = set()
+        for row in sealed["assignments"]:
+            verified = verify_assignment(
+                batch, checkout=checkout, out_dir=out, assignment_id=str(row["assignment_id"]),
+                rehearsal=rehearsal, verify_skill=verify_skill, protocol_version=protocol_version,
+            )
+            eid = str(verified.assignment["event_id"])
+            if eid in assignments_by_event:
+                raise Refused("changed-inputs")
+            assignments_by_event[eid] = verified.assignment
+            verifiers.add(str(verified.assignment["verifier"]))
+        if len(verifiers) > 1:
+            raise Refused("invalid-assignments")
+
+        ledger = load_exchange_ledger(out / EXCHANGE_LEDGER_KEY, project=batch.project)
+        base_record = journey_verify.selection_to_record(selection)
+        returned = 0
+        completed = 0
+        for entry, row in zip(selection.entries, base_record["entries"], strict=True):
+            if entry.status != "eligible":
+                _status_row(entry, row, None, None, ())
+                continue
+            eid = str(entry.event_id)
+            assignment = assignments_by_event.get(eid)
+            if assignment is None:
+                raise Refused("changed-inputs")
+            if ledger.bases.get(eid) not in (None, assignment["base"]):
+                raise Refused("base-mismatch")
+            key = (eid, str(assignment["assignment_id"]))
+            finished = ledger.finished.get(key)
+            _status_row(entry, row, assignment, finished, ledger.incomplete_attempts.get(key, ()))
+            if finished is not None:
+                returned += 1
+                completed += finished["completed"] is True
+
+        exported = len(assignments_by_event)
+        record = {
+            "version": EXCHANGE_VERSION,
+            "provenance": {
+                **base_record["provenance"],
+                "category": EXCHANGE_CATEGORY,
+                "scope": EXCHANGE_SCOPE,
+                "mode": EXCHANGE_MODE,
+                "rehearsal": True,
+                "verifier": next(iter(verifiers), None),
+                "ledger": EXCHANGE_LEDGER_KEY,
+                "sealed_record": ASSIGNMENTS_KEY,
+            },
+            "counts": {
+                **base_record["counts"],
+                "exported": exported,
+                "returned": returned,
+                "pending": exported - returned,
+                "completed": completed,
+                "incomplete": exported - completed,
+            },
+            "entries": base_record["entries"],
+        }
+        journey_verify._write_json_atomic(out / EXCHANGE_RESULTS_KEY, record)
+        return record
 
 
 def _read_batch(args: argparse.Namespace) -> journey_verify.Batch:
@@ -2131,6 +2297,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     import_parser.add_argument("--assignment", metavar="ID", help="expected assignment ID")
 
+    status_parser = subparsers.add_parser(
+        "status", help="Summarize exported and returned assignments and write results.json."
+    )
+    _add_common_exchange_args(status_parser)
+
     args = parser.parse_args(argv)
     try:
         if not args.rehearsal:
@@ -2147,7 +2318,7 @@ def main(argv: list[str] | None = None) -> int:
                 verify_skill=args.verify_skill,
                 protocol_version=args.protocol_version,
             )
-        else:
+        elif args.command == "import":
             record = import_submission(
                 _read_batch(args),
                 checkout=args.checkout,
@@ -2155,6 +2326,15 @@ def main(argv: list[str] | None = None) -> int:
                 envelope=_read_envelope(args.return_file),
                 rehearsal=args.rehearsal,
                 expected_assignment_id=args.assignment,
+                verify_skill=args.verify_skill,
+                protocol_version=args.protocol_version,
+            )
+        else:
+            record = exchange_status(
+                _read_batch(args),
+                checkout=args.checkout,
+                out_dir=args.out,
+                rehearsal=args.rehearsal,
                 verify_skill=args.verify_skill,
                 protocol_version=args.protocol_version,
             )

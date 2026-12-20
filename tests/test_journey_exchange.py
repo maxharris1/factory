@@ -3752,3 +3752,279 @@ def test_isolated_app_roundtrip_credits_control_once_and_holds_broken_return_and
         [(control["assignment_id"], ob) for ob in ("end", "effect", "base", "dependency:db")]
         + [(stubbed["assignment_id"], "dependency:db")]
     )
+
+
+@pytest.mark.parametrize("command", ["export", "import", "status"])
+def test_output_refuses_checkout_and_state_dirs(tmp_path, monkeypatch, offline, capsys, command):
+    ctx = _exported(tmp_path)
+    batch_file = tmp_path / "batch.json"
+    batch_file.write_text(json.dumps(ctx["raw"], sort_keys=True), encoding="utf-8")
+    assignment = ctx["sealed"]["assignments"][0]
+    verified = journey_exchange.verify_assignment(
+        ctx["batch"], checkout=ctx["checkout"], out_dir=ctx["out_dir"],
+        assignment_id=assignment["assignment_id"], rehearsal=True, verify_skill=ctx["verify_skill"],
+    )
+    envelope = _full_submission_envelope(verified)
+    return_file = tmp_path / "return.json"
+    return_file.write_text(json.dumps(envelope, sort_keys=True), encoding="utf-8")
+
+    state_dir = tmp_path / "state-dir"
+    dash_dir = tmp_path / "dash-dir"
+    monkeypatch.setenv("ORCH_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("ORCH_DASHBOARD_DIR", str(dash_dir))
+
+    benign = tmp_path / "benign-out"
+    benign.mkdir()
+    alias = tmp_path / "alias-out"
+    alias.symlink_to(benign, target_is_directory=True)
+    existing_alias = tmp_path / "existing-alias"
+    existing_alias.symlink_to(ctx["out_dir"], target_is_directory=True)
+
+    root_sub = journey_verify.ROOT / "exchange-out-should-not-exist"
+    bad_targets = [
+        ctx["checkout"],
+        ctx["checkout"] / "sub",
+        ctx["checkout"].parent,
+        journey_verify.ROOT,
+        root_sub,
+        state_dir / "out",
+        dash_dir / "out",
+        alias,
+        alias / "nested",
+        existing_alias,
+    ]
+    before_snapshots = {
+        path: sorted(p.name for p in path.iterdir())
+        for path in (ctx["checkout"], ctx["checkout"].parent, benign, ctx["out_dir"])
+    }
+    nonexistent = [ctx["checkout"] / "sub", root_sub, state_dir, dash_dir, benign / "nested"]
+    root_artifacts = [
+        journey_verify.ROOT / name
+        for name in ("sealed", "tasks", journey_exchange.EXCHANGE_LEDGER_KEY, journey_exchange.EXCHANGE_RESULTS_KEY)
+        if not (journey_verify.ROOT / name).exists()
+    ]
+
+    for bad_out in bad_targets:
+        with pytest.raises(Refused, match="^unsafe-output-dir$"):
+            if command == "export":
+                journey_exchange.export_assignments(
+                    ctx["batch"], checkout=ctx["checkout"], out_dir=bad_out,
+                    verifier="ver-1", rehearsal=True, permitted=("db",),
+                )
+            elif command == "import":
+                journey_exchange.import_submission(
+                    ctx["batch"], checkout=ctx["checkout"], out_dir=bad_out,
+                    envelope=envelope, rehearsal=True, verify_skill=ctx["verify_skill"],
+                )
+            else:
+                journey_exchange.exchange_status(
+                    ctx["batch"], checkout=ctx["checkout"], out_dir=bad_out,
+                    rehearsal=True, verify_skill=ctx["verify_skill"],
+                )
+
+        argv = [
+            command, "--batch", str(batch_file), "--checkout", str(ctx["checkout"]),
+            "--out", str(bad_out), "--rehearsal",
+        ]
+        if command == "export":
+            argv.extend(["--verifier", "ver-1", "--permitted", "db"])
+        elif command == "import":
+            argv.extend(["--return", str(return_file), "--verify-skill", str(ctx["verify_skill"])])
+        else:
+            argv.extend(["--verify-skill", str(ctx["verify_skill"])])
+        assert journey_exchange.main(argv) == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err.strip() == "refused: unsafe-output-dir"
+
+    for path, before in before_snapshots.items():
+        assert sorted(p.name for p in path.iterdir()) == before
+    for path in (*nonexistent, *root_artifacts):
+        assert not path.exists()
+
+
+def test_result_is_redacted(tmp_path, monkeypatch, offline, capsys):
+    ctx = _exported(tmp_path)
+    assignment = ctx["sealed"]["assignments"][0]
+    verified = journey_exchange.verify_assignment(
+        ctx["batch"], checkout=ctx["checkout"], out_dir=ctx["out_dir"],
+        assignment_id=assignment["assignment_id"], rehearsal=True, verify_skill=ctx["verify_skill"],
+    )
+    token = "ghp_0123456789abcdefABCDEF0123456789"
+    private_path = "/home/alice/secret/credentials.txt"
+    email = "someone@example.com"
+    raw_hex = "deadbeef" * 5
+    planted = (token, private_path, email, raw_hex)
+    envelope = _full_submission_envelope(verified)
+    for run in envelope["runs"]:
+        for step in run["steps"]:
+            step["observed"] = f"saw {token} at {private_path} for {email} commit {raw_hex}"
+
+    batch_file = tmp_path / "batch.json"
+    batch_file.write_text(json.dumps(ctx["raw"], sort_keys=True), encoding="utf-8")
+    return_file = tmp_path / "return.json"
+    return_file.write_text(json.dumps(envelope, sort_keys=True), encoding="utf-8")
+
+    replays = []
+    real_replay = journey_exchange.replay_submission
+
+    def capture_replay(bound, **kwargs):
+        out = real_replay(bound, **kwargs)
+        replays.append(out)
+        return out
+
+    monkeypatch.setattr(journey_exchange, "replay_submission", capture_replay)
+    assert journey_exchange.main([
+        "import", "--batch", str(batch_file), "--checkout", str(ctx["checkout"]),
+        "--out", str(ctx["out_dir"]), "--return", str(return_file), "--rehearsal",
+        "--verify-skill", str(ctx["verify_skill"]),
+    ]) == 0
+    import_stdout = capsys.readouterr().out
+
+    assert journey_exchange.main([
+        "status", "--batch", str(batch_file), "--checkout", str(ctx["checkout"]),
+        "--out", str(ctx["out_dir"]), "--rehearsal", "--verify-skill", str(ctx["verify_skill"]),
+    ]) == 0
+    status_captured = capsys.readouterr()
+    assert status_captured.err == ""
+
+    results_path = ctx["out_dir"] / "results.json"
+    assert stat.S_IMODE(results_path.stat().st_mode) == 0o600
+    results_text = results_path.read_text(encoding="utf-8")
+    check_output(results_text)
+    ledger_text = (ctx["out_dir"] / journey_exchange.EXCHANGE_LEDGER_KEY).read_text(encoding="utf-8")
+
+    artifact_texts = [
+        p.read_bytes().decode("utf-8", errors="replace")
+        for p in (ctx["out_dir"] / "artifacts").rglob("*")
+        if p.is_file()
+    ]
+    assert artifact_texts
+
+    assert len(replays) == 1
+    effect_obs = [effect.observed for attempt in replays[0].result.attempts for effect in attempt.effects]
+    receipt_obs = [
+        artifact.receipt.observation
+        for attempt in replays[0].result.attempts
+        for artifact in attempt.artifacts
+    ]
+    assert effect_obs and receipt_obs
+    for obs in (*effect_obs, *receipt_obs):
+        for marker in ("[redacted-token]", "[redacted-path]", "[redacted-email]", "[redacted-hex]"):
+            assert marker in obs
+        check_output(obs)
+
+    for text in (results_text, ledger_text, import_stdout, status_captured.out, *artifact_texts, *effect_obs, *receipt_obs):
+        for secret in planted:
+            assert secret not in text
+
+    control_raw = journey_verify.build_control_batch()
+    control_batch = journey_verify.load_batch(json.dumps(control_raw, sort_keys=True))
+    with pytest.raises(Refused, match="^synthetic-control$"):
+        journey_exchange.exchange_status(
+            control_batch, checkout=ctx["checkout"], out_dir=ctx["out_dir"], rehearsal=True,
+        )
+    control_file = tmp_path / "control.json"
+    control_file.write_text(json.dumps(control_raw, sort_keys=True), encoding="utf-8")
+    assert journey_exchange.main([
+        "status", "--batch", str(control_file), "--checkout", str(ctx["checkout"]),
+        "--out", str(ctx["out_dir"]), "--rehearsal",
+    ]) == 2
+    assert capsys.readouterr().err.strip() == "refused: synthetic-control"
+
+
+def test_unreturned_assignment_serializes_pending(tmp_path, offline, capsys):
+    checkout, base, v1, v2, skill = _make_git_checkout(tmp_path)
+    first = _verified_candidate(parent="7401", journey="cart.v1", base=base, head=v1, challenge_kind="stale")
+    second = _verified_candidate(parent="7402", journey="cart.v2", base=base, head=v2, challenge_kind="write")
+    held = _held_candidate()
+    raw = _batch(first, second, held)
+    batch = journey_verify.load_batch(json.dumps(raw, sort_keys=True))
+    out_dir = tmp_path / "exchange-out"
+    journey_exchange.export_assignments(
+        batch, checkout=checkout, out_dir=out_dir, verifier="ver-1", rehearsal=True,
+        permitted=("db",), verify_skill=skill, rng=random.Random(7),
+    )
+    sealed = json.loads((out_dir / "sealed" / "assignments.json").read_text(encoding="utf-8"))
+    returned_asg, pending_asg = sealed["assignments"]
+
+    verified = journey_exchange.verify_assignment(
+        batch, checkout=checkout, out_dir=out_dir,
+        assignment_id=returned_asg["assignment_id"], rehearsal=True, verify_skill=skill,
+    )
+    journey_exchange.import_submission(
+        batch, checkout=checkout, out_dir=out_dir,
+        envelope=_full_submission_envelope(verified), rehearsal=True, verify_skill=skill,
+    )
+    journey_exchange.append_exchange_ledger(
+        out_dir / journey_exchange.EXCHANGE_LEDGER_KEY,
+        {
+            "version": journey_exchange.EXCHANGE_VERSION,
+            "event": "started",
+            "project": PROJECT,
+            "event_id": pending_asg["event_id"],
+            "assignment_id": pending_asg["assignment_id"],
+            "attempt": 1,
+            "protocol": pending_asg["protocol"],
+            "base": pending_asg["base"],
+            "head": pending_asg["head"],
+        },
+    )
+
+    batch_file = tmp_path / "batch.json"
+    batch_file.write_text(json.dumps(raw, sort_keys=True), encoding="utf-8")
+    assert journey_exchange.main([
+        "status", "--batch", str(batch_file), "--checkout", str(checkout),
+        "--out", str(out_dir), "--rehearsal", "--verify-skill", str(skill),
+    ]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    cli_record = json.loads(captured.out)
+    results_path = out_dir / "results.json"
+    assert stat.S_IMODE(results_path.stat().st_mode) == 0o600
+    file_record = json.loads(results_path.read_text(encoding="utf-8"))
+    assert file_record == cli_record
+
+    assert file_record["version"] == journey_exchange.EXCHANGE_VERSION
+    prov = file_record["provenance"]
+    assert prov["category"] == "independent-project"
+    assert prov["scope"] == "project"
+    assert prov["mode"] == "offline-rehearsal"
+    assert prov["rehearsal"] is True
+    assert prov["verifier"] == "ver-1"
+    assert prov["ledger"] == journey_exchange.EXCHANGE_LEDGER_KEY
+    assert prov["sealed_record"] == journey_exchange.ASSIGNMENTS_KEY
+
+    counts = file_record["counts"]
+    assert counts["exported"] == 2
+    assert counts["returned"] == 1
+    assert counts["pending"] == 1
+    assert counts["completed"] == 1
+    assert counts["incomplete"] == 1
+    assert counts["held"] == 1
+
+    by_journey = {entry["journey"]: entry for entry in file_record["entries"]}
+    for entry in by_journey.values():
+        assert entry["category"] == "independent-project"
+        assert entry["scope"] == "project"
+
+    returned_row = by_journey["cart.v1"]
+    assert returned_row["status"] == "returned"
+    assert returned_row["verdict"] == "supported"
+    assert returned_row["completed"] is True
+    assert returned_row["prior_incomplete_attempts"] == []
+
+    pending_row = by_journey["cart.v2"]
+    assert pending_row["status"] == "pending"
+    assert pending_row["verdict"] is None
+    assert pending_row["completed"] is False
+    assert pending_row["attribution"] is None
+    assert pending_row["obligations"] == []
+    assert pending_row["prior_incomplete_attempts"] == [1]
+
+    held_row = by_journey["cart.pending"]
+    assert held_row["status"] == "held"
+    assert held_row["verdict"] is None
+    assert held_row["completed"] is None
+    assert held_row["attribution"] is None
+    assert held_row["obligations"] == []
