@@ -2089,8 +2089,11 @@ class QaWorker:
             if low[repo]:
                 self._restart_wait(job)
                 continue
+            recipient = self.shares_usage_with.get(runner)
             with self.queue.connect() as connection:
-                backed_off = _backoff_gate(connection, repo, runner, now) is not None
+                backed_off = _backoff_gate(connection, repo, runner, now) is not None or (
+                    recipient is not None and self._usage_limited_until.get(recipient, 0.0) > now
+                )
                 try_backup = (
                     backed_off and raw.get("arm") == "primary" and "assignment" not in raw
                     and _circuit_open(connection, repo, runner)
@@ -2325,6 +2328,8 @@ class QaWorker:
 
     def _advance(self, job: Job, waiting: Counter[str]) -> tuple[RunPlan, list[tuple[LaneRow, _Close | None]]] | None:
         detail = Detail.of(json.loads(job.request.detail or "{}"))
+        # An earlier job's launch in this cycle can outlast this job's cancellation.
+        job = replace(job, state=self._job_state(job.id))
         if job.state != "running" or self._run_cancelled(detail.run_id):
             self._cancel(job, detail)
             return
@@ -2380,31 +2385,34 @@ class QaWorker:
         launch_refusals: dict[str, _Refusal] = {}
         build_role: BuildRole = "adopt" if recovered else "launch"
         while True:
-            if first and plan.detail.assignment is not None:
+            if first:
                 with self.queue.connect() as connection:
                     persistent_spent = self._spent_recipients(connection, self.queue.now())
-                    unusable: MoveReason | None = (
-                        "unconfigured"
-                        if not self._configured(plan.qa, runner, plan.detail.assignment)
-                        else self._pre_plan_ineligible_reason(
-                            connection, job, runner, self.queue.now(), spent=persistent_spent
-                        )
+                    unusable, unusable_gate = self._pre_launch_unusable(
+                        connection, job, plan, runner, self.queue.now(), spent=persistent_spent
                     )
-                # A replayed launch may already have an agent; moving it off a backed-off runner would orphan it.
-                if replayed and unusable in ("backoff", "circuit-open"):
+                # A replayed launch may already have an agent; moving it off an unusable runner would orphan it.
+                if replayed and unusable in ("backoff", "circuit-open", "shared-account-limit"):
                     holds = self._may_hold_agent(row, runner)
                     if holds is None:
                         return "deferred"
                     if holds:
                         unusable = None
                 if unusable is not None:
-                    launch_refusals[runner] = _Refusal(unusable)
+                    launch_refusals[runner] = _Refusal(unusable, unusable_gate)
+                    recipient = self.shares_usage_with.get(runner)
+                    # A backoff from this account's usage refusal must requeue as UsageLimit so the job yields.
+                    usage_backoff = unusable == "backoff" and recipient is not None and (
+                        recipient in persistent_spent or self._usage_limited_until.get(recipient, 0.0) > self.queue.now()
+                    )
+                    if usage_backoff and runner not in limited:
+                        limited.append(runner)
                     spent = persistent_spent | frozenset(self.shares_usage_with[name] for name in limited)
                     moved, skipped = self._move_to_next(job, plan, row, runner, unusable, spent)
                     if moved is None:
                         unusable_exc: Exception = (
                             UsageLimit("shared account limit")
-                            if unusable == "shared-account-limit"
+                            if unusable == "shared-account-limit" or usage_backoff
                             else RunnerOutage(f"runner {unusable}")
                         )
                         self._requeue(
@@ -2416,6 +2424,7 @@ class QaWorker:
                     row = moved
                     runner = row.runner
                     build_role = "launch"
+                    replayed = recovered = False
                     continue
             try:
                 lane, links = self._lane(plan, row, runner)
@@ -2443,6 +2452,7 @@ class QaWorker:
                 row = moved
                 runner = row.runner
                 build_role = "launch"
+                replayed = recovered = False
                 continue
             except _TrialStopPending:
                 return "deferred"
@@ -2497,6 +2507,7 @@ class QaWorker:
                 row = moved
                 runner = row.runner
                 build_role = "launch"
+                replayed = recovered = False
                 continue
             except Exception as exc:
                 self.log(
@@ -2550,6 +2561,24 @@ class QaWorker:
                     "(argument-cap); startup milestones are not expected"
                 )
         return "launched"
+
+    def _pre_launch_unusable(
+        self, connection: sqlite3.Connection, job: Job, plan: RunPlan, runner: str, now: float, *,
+        spent: frozenset[str],
+    ) -> tuple[MoveReason | None, RequeueGate | None]:
+        """A refusal an earlier launch recorded this cycle must stop later launches: every claimable job
+        is reserved before any launches."""
+        assignment = plan.detail.assignment
+        if assignment is not None:
+            if not self._configured(plan.qa, runner, assignment):
+                return "unconfigured", None
+            return self._pre_plan_ineligible_reason(connection, job, runner, now, spent=spent), None
+        if (gate := _backoff_gate(connection, job.request.repo, runner, now)) is not None:
+            return "circuit-open" if _circuit_open(connection, job.request.repo, runner) else "backoff", gate
+        recipient = self.shares_usage_with.get(runner)
+        if recipient is not None and (until := self._usage_limited_until.get(recipient, 0.0)) > now:
+            return "shared-account-limit", RequeueGate(scope="account", until=until)
+        return None, None
 
     def _may_hold_agent(self, row: LaneRow, runner: str) -> bool | None:
         """None when the trial's attempt records cannot be read yet."""
