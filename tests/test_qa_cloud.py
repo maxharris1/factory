@@ -657,14 +657,15 @@ class Lab:
                 runner: str = "claude-cloud", arm: str = "primary",
                 packs: dict[str, str | None] | None = None, repo: str = REPO,
                 targets: dict[str, dict] | None = None, timeout_seconds: int = 300, pad: str = "",
-                head: str = HEAD_A, assignment: dict | None = None) -> str:
+                head: str = HEAD_A, assignment: dict | None = None, run_id: str | None = None) -> str:
+        run_id = run_id or f"run-{ticket}-{runner}"
         items = [{**item, "target": (targets or {}).get(item["id"])} for item in live(ids, packs)]
         if pad:
             items[0]["passes"] += pad
         detail = {
             "action": "qa", "head": head, "scope": "full", "runner": runner, "arm": arm,
             "scenarios": [f"qa-{n}" for n in range(1, ids + 1)], "live": items,
-            "regression": list(regression), "new": list(new), "run_id": f"run-{ticket}-{runner}", "pr_number": "833",
+            "regression": list(regression), "new": list(new), "run_id": run_id, "pr_number": "833",
         }
         if assignment is not None:
             detail["assignment"] = assignment
@@ -673,7 +674,7 @@ class Lab:
                 repo=repo, ticket_id=ticket, action="qa", recipient="qa", source_comment_id=f"c-{ticket}",
                 timeout_seconds=timeout_seconds, head=head, detail=json.dumps(detail),
             ),
-            dedupe_key=f"qa:{ticket}:{runner}:{arm}",
+            dedupe_key=f"qa:{ticket}:{runner}:{arm}:{run_id}",
         )
         return job.id
 
@@ -9543,8 +9544,6 @@ def test_ordered_launch_never_moves_ambiguous_or_accepted(tmp_path: Path, case: 
 
 
 class _LostReplyOpener:
-    """Cursor accepts POST /v1/agents, then the reply is lost (or the gateway answers 503)."""
-
     def __init__(self, fake: FakeRunner, reply: str) -> None:
         self.fake, self.reply, self.posts = fake, reply, 0
 
@@ -9553,14 +9552,19 @@ class _LostReplyOpener:
         self.posts += 1
         if self.reply == "503":
             raise urllib.error.HTTPError(req.full_url, 503, "unavailable", {}, io.BytesIO(b"{}"))  # type: ignore[arg-type]
-        self.fake.agents[f"bc-lost-{self.posts}"] = "running"
-        response = io.BytesIO()
+        agent_id = f"bc-{self.reply}-{self.posts}"
+        self.fake.agents[agent_id] = "running"
+        body = {
+            "invalid-json": b"<html>bad gateway</html>",
+            "ok": json.dumps({"agent": {"id": agent_id, "url": f"https://agents.invalid/{agent_id}"}}).encode(),
+        }.get(self.reply)
+        response = io.BytesIO(body or b"")
         response.status = 201  # type: ignore[attr-defined]
+        if body is None:
+            def read(_size: int = -1) -> bytes:
+                raise TimeoutError("timed out")
 
-        def read(_size: int = -1) -> bytes:
-            raise TimeoutError("timed out")
-
-        response.read = read  # type: ignore[method-assign]
+            response.read = read  # type: ignore[method-assign]
         return response
 
 
@@ -9612,8 +9616,204 @@ def test_lost_cursor_reply_holds_the_lane_without_a_backup(tmp_path: Path, gate:
     logs = "\n".join(lab.logs)
     for text in (comment, logs):
         assert "launch-unresolved" in text
-        assert "UsageLimit" not in text and "stopped" not in text.lower()
+        assert "UsageLimit" not in text
+    _assert_never_claims_stopped(comment, logs)
     _assert_no_private_detail(lab)
+
+
+NOT_CONFIRMED_STOPPED = "not confirmed stopped"
+
+
+def _assert_never_claims_stopped(comment: str, logs: str) -> None:
+    assert NOT_CONFIRMED_STOPPED in comment
+    for text in (comment, logs):
+        assert "stopped" not in text.lower().replace(NOT_CONFIRMED_STOPPED, "")
+
+
+def _blocked_comments(lab: Lab) -> list[str]:
+    return [body for _, body in lab.posted.values() if parse_comment(body).as_dict()["result"] == "BLOCKED"]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("reply", ["lost-after-201", "invalid-json"])
+def test_unreadable_cursor_reply_reaches_a_bounded_environment_stop(tmp_path: Path, reply: str) -> None:
+    lab = _ordered_lab(tmp_path)
+    opener = _LostReplyOpener(lab.fakes[ORDERED_PRIMARY], reply)
+    _cursor_launch_through(lab, tmp_path, opener)
+    lanes = "SELECT runner, state, reason FROM qa_lanes WHERE job_id = ?"
+
+    first = lab.enqueue(ids=1, runner=ORDERED_PRIMARY)
+    lab.tick(3)
+    assert lab.run.rows(lanes, first) == [(ORDERED_PRIMARY, "gap", "launch-unresolved:RunnerOutage")]
+    assert len(_blocked_comments(lab)) == 1
+    assert qa_dispatch.decide_gate("APPROVE", qa_dispatch.EnvFailed(1)) == qa_dispatch.RetryQa()
+
+    retry = lab.enqueue(ids=1, runner=ORDERED_PRIMARY, run_id="run-784-retry")
+    lab.tick(3)
+    assert lab.run.rows(lanes, retry) == [(ORDERED_PRIMARY, "gap", "launch-unresolved:prior")]
+    assert opener.posts == 1
+    assert lab.fakes[ORDERED_BACKUP].launched == []
+    blocked = _blocked_comments(lab)
+    assert len(blocked) == 2
+    assert qa_dispatch.decide_gate("APPROVE", qa_dispatch.EnvFailed(len(blocked))) == qa_dispatch.ParkQa()
+    assert lab.run.rows("SELECT runner, failures FROM qa_runner_failures") == [(ORDERED_PRIMARY, 1)]
+    for comment in blocked:
+        _assert_never_claims_stopped(comment, "\n".join(lab.logs))
+
+    [(called_at,)] = lab.run.rows("SELECT launch_called_at FROM qa_lanes WHERE job_id = ?", first)
+    lab.run.now[0] = called_at + lab.run.thread.base.factory.qa.timeout_minutes * 60 + 1
+    opener.reply = "ok"
+    later = lab.enqueue(ids=1, runner=ORDERED_PRIMARY, run_id="run-784-later")
+    lab.tick(3)
+    assert opener.posts == 2
+    assert lab.run.rows(lanes, later) == [(ORDERED_PRIMARY, "reported", None)]
+    assert lab.fakes[ORDERED_BACKUP].launched == []
+    _assert_no_private_detail(lab)
+
+
+def _unresolved_first_run(lab: Lab, tmp_path: Path, **kwargs: Any) -> tuple[_LostReplyOpener, str]:
+    opener = _LostReplyOpener(lab.fakes[ORDERED_PRIMARY], "invalid-json")
+    _cursor_launch_through(lab, tmp_path, opener)
+    first = lab.enqueue(ids=1, runner=ORDERED_PRIMARY, **kwargs)
+    lab.tick(3)
+    assert lab.run.rows("SELECT reason FROM qa_lanes WHERE job_id = ?", first) == [("launch-unresolved:RunnerOutage",)]
+    assert opener.posts == 1
+    return opener, first
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_unresolved_cursor_hold_covers_a_retry_claimed_on_the_backup(tmp_path: Path) -> None:
+    lab = _ordered_lab(tmp_path)
+    with lab.run.queue.connect() as connection:
+        for _ in range(qa_cloud.CIRCUIT_THRESHOLD - 1):
+            qa_cloud._runner_failed(connection, REPO, ORDERED_PRIMARY, "RunnerOutage", lab.run.now[0])
+    opener, _ = _unresolved_first_run(lab, tmp_path)
+    with lab.run.queue.connect() as connection:
+        assert qa_cloud._circuit_open(connection, REPO, ORDERED_PRIMARY)
+
+    retry = lab.enqueue(ids=1, runner=ORDERED_PRIMARY, run_id="run-784-retry")
+    lab.tick(3)
+
+    assert lab.run.rows("SELECT state, reason FROM qa_lanes WHERE job_id = ?", retry) == [
+        ("gap", "launch-unresolved:prior")
+    ]
+    assert opener.posts == 1
+    assert lab.fakes[ORDERED_BACKUP].launched == []
+    assert [parse_comment(body).as_dict()["result"] for _, body in lab.posted.values()] == ["BLOCKED", "BLOCKED"]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("cancel", [False, True])
+def test_an_interrupted_hold_check_never_resubmits_after_restart(tmp_path: Path, cancel: bool) -> None:
+    lab = _ordered_lab(tmp_path)
+    opener, _ = _unresolved_first_run(lab, tmp_path)
+    check = qa_cloud._unresolved_cursor_launch
+
+    def crash(*_args: Any) -> bool:
+        raise _Crash("worker died inside the hold check")
+
+    retry = lab.enqueue(ids=1, runner=ORDERED_PRIMARY, run_id="run-784-retry")
+    qa_cloud._unresolved_cursor_launch = crash  # type: ignore[assignment]
+    try:
+        with pytest.raises(_Crash):
+            lab.tick()
+    finally:
+        qa_cloud._unresolved_cursor_launch = check  # type: ignore[assignment]
+    assert lab.run.rows("SELECT state, launch_called_at FROM qa_lanes WHERE job_id = ?", retry) == [
+        ("launching", None)
+    ]
+    if cancel:
+        with lab.run.queue.connect() as connection:
+            connection.execute("UPDATE jobs SET state = 'cancelled' WHERE id = ?", (retry,))
+    opener.reply = "ok"
+    lab.worker = lab.new_worker()
+    lab.tick(2)
+
+    assert opener.posts == 1
+    assert lab.fakes[ORDERED_BACKUP].launched == []
+    assert lab.run.rows("SELECT state, reason FROM qa_lanes WHERE job_id = ?", retry) == [
+        ("cancelled", None) if cancel else ("gap", "launch-unresolved:prior")
+    ]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize(("elapsed", "held"), [(1799, True), (1801, False)])
+def test_unresolved_cursor_hold_lasts_the_prior_jobs_own_timeout(tmp_path: Path, elapsed: int, held: bool) -> None:
+    lab = _ordered_lab(tmp_path)
+    opener, first = _unresolved_first_run(lab, tmp_path, timeout_seconds=1800)
+    [(called_at,)] = lab.run.rows("SELECT launch_called_at FROM qa_lanes WHERE job_id = ?", first)
+    lab.run.now[0] = called_at + elapsed
+    opener.reply = "ok"
+
+    retry = lab.enqueue(ids=1, runner=ORDERED_PRIMARY, run_id="run-784-retry", timeout_seconds=300)
+    lab.tick(3)
+
+    assert opener.posts == (1 if held else 2)
+    assert lab.fakes[ORDERED_BACKUP].launched == []
+    [(runner, reason)] = lab.run.rows("SELECT runner, reason FROM qa_lanes WHERE job_id = ?", retry)
+    assert runner == ORDERED_PRIMARY
+    assert (reason == "launch-unresolved:prior") is held
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("runners", [("claude-cloud", "cursor-cloud"), ("cursor-cloud", "claude-cloud")])
+def test_unresolved_cursor_arm_never_holds_the_parallel_shootout_arm(tmp_path: Path, runners: tuple[str, str]) -> None:
+    lab = Lab(tmp_path, lanes=2, runners=runners, shootout=True, gate="report")
+    opener = _LostReplyOpener(lab.fakes["cursor-cloud"], "invalid-json")
+    _cursor_launch_through(lab, tmp_path, opener)
+    lab.run.post("r1", ready(HEAD_A, body=scenarios("qa-1", "qa-2")), head=HEAD_A)
+    lab.run.poll()
+    lab.run.finish("codex", "v1")
+    lab.run.post("v1", verdict(HEAD_A, "APPROVE"))
+    lab.run.poll(2)
+    lab.tick(5)
+
+    lanes = lab.run.rows("SELECT runner, state, reason FROM qa_lanes ORDER BY runner, lane_no")
+    assert [lane for lane in lanes if lane[0] == "claude-cloud"] == [("claude-cloud", "reported", None)] * 2
+    assert len(lab.fakes["claude-cloud"].launched) == 2
+    assert ("cursor-cloud", "gap", "launch-unresolved:RunnerOutage") in lanes
+    assert all(reason != qa_cloud.UNRESOLVED_PRIOR for _, _, reason in lanes)
+
+    posts = opener.posts
+    [(ticket, arm)] = lab.run.rows("SELECT ticket_id, arm FROM qa_runs WHERE runner = 'cursor-cloud'")
+    retry = lab.enqueue(ids=1, ticket=ticket, runner="cursor-cloud", arm=arm, run_id="run-cursor-retry")
+    lab.tick(3)
+    assert lab.run.rows("SELECT state, reason FROM qa_lanes WHERE job_id = ?", retry) == [
+        ("gap", qa_cloud.UNRESOLVED_PRIOR)
+    ]
+    assert opener.posts == posts
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_completed_cursor_reply_is_adopted_after_a_crash(tmp_path: Path) -> None:
+    lab = _ordered_lab(tmp_path)
+    job_id = lab.enqueue(ids=1, runner=ORDERED_PRIMARY)
+    opener = _LostReplyOpener(lab.fakes[ORDERED_PRIMARY], "ok")
+    _cursor_launch_through(lab, tmp_path, opener)
+    fake = lab.fakes[ORDERED_PRIMARY]
+    submit = fake.launch
+
+    def crash(lane: Lane) -> Launched:
+        submit(lane)
+        raise _Crash("worker died after the receipt was written")
+
+    fake.launch = crash  # type: ignore[method-assign]
+    lab.silent.add((0, 1))
+    with pytest.raises(_Crash):
+        lab.tick()
+    assert lab.run.rows(
+        "SELECT state, launch_called_at IS NOT NULL, agent_id FROM qa_lanes WHERE job_id = ?", job_id
+    ) == [("launching", 1, None)]
+    fake.launch = submit  # type: ignore[method-assign]
+    lab.worker = lab.new_worker()
+    lab.tick()
+
+    assert lab.run.rows("SELECT runner, state, agent_id FROM qa_lanes WHERE job_id = ?", job_id) == [
+        (ORDERED_PRIMARY, "running", "bc-ok-1")
+    ]
+    assert opener.posts == 1
+    assert lab.fakes[ORDERED_BACKUP].launched == []
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == []
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
