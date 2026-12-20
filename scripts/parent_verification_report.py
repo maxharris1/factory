@@ -14,6 +14,7 @@ if __name__ == "__main__":
 
 from lib.dispatch.types import Comment
 from lib.evidence.criteria import ORCHESTRATOR, criteria_evidence, quoted_ticket
+from lib.evidence.findings import blocking_ids, findings_evidence
 from lib.evidence.receipt import EvidenceReceipt
 from lib.feeder.template import parse_intake
 from lib.followups import (
@@ -26,7 +27,7 @@ from lib.followups import (
     split_parent,
     split_parts,
 )
-from lib.handoff import Handoff, HandoffError, parse_comment
+from lib.handoff import Handoff, HandoffError, matching_head, parse_comment
 from lib.handoff_check import DeltaValidation, validate_handoff_delta
 from lib.initiative_requirements import (
     DesignAsset,
@@ -459,6 +460,61 @@ def _ready_steps(
     return steps
 
 
+def _verdict_steps(
+    number: int,
+    verdicts: list[tuple[str, dict, Handoff]],
+    snapshot: IntentSnapshot,
+    latest_ready_head: str | None,
+) -> list[dict]:
+    reviewers: set[str] = set()
+    bases: dict[int, str] = {}
+    counted: dict[int, Comment] = {}
+    max_round = 0
+    for order, (cid, comment, handoff) in enumerate(verdicts):
+        fields = handoff.as_dict()
+        if fields.get("role") != "reviewer" or "from" not in fields or "round" not in fields:
+            continue
+        sender = fields["from"]
+        reviewers.add(sender)
+        round_number = int(fields["round"].split("/", 1)[0])
+        max_round = max(max_round, round_number)
+        if comment.get("base") is not None:
+            bases[round_number] = comment["base"]
+        counted[order] = Comment(cid, sender, comment["body"], created_at=float(order), url=str(order))
+
+    review = findings_evidence(
+        comments=list(counted.values()),
+        trusted_logins={"github": {sender: frozenset({sender}) for sender in reviewers}},
+        reviewers=reviewers, current_round=max_round + 1, bases=bases,
+    )
+    steps = []
+    for order, (cid, comment, handoff) in enumerate(verdicts):
+        fields = handoff.as_dict()
+        revisions = {"intent": snapshot.revision}
+        if "head" in fields:
+            revisions["head"] = _group_hex(fields["head"])
+        final = review.verdict_url == str(order)
+        base = comment.get("base") or (review.reviewed_base if final else None)
+        if base:
+            revisions["base"] = _group_hex(base)
+        gaps: set[str] = set()
+        evidence = "n/a"
+        if order not in counted:
+            gaps = {"verdict-uncounted", *blocking_ids(handoff.body)}
+            evidence = "failed"
+        elif final:
+            gaps = {finding.id for finding in review.findings} | blocking_ids(handoff.body)
+            if fields["verdict"] == "APPROVE":
+                if latest_ready_head and matching_head(review.reviewed_head or "", latest_ready_head) is None:
+                    gaps.add("stale-verdict")
+            elif not gaps:
+                gaps.add(f"verdict-{fields['verdict'].lower()}")
+            evidence = "failed" if gaps else "verified"
+        source = _comment_source(number, comment, cid)
+        steps.append(_step("verdict", number, source, revisions, fields.get("role"), sorted(gaps), evidence))
+    return steps
+
+
 def _match_part(body: str, plan_id: str, part_count: int) -> int | None:
     lines = {line.strip() for line in body.splitlines()}
     matched = [idx for idx in range(1, part_count + 1) if split_marker(plan_id, idx) in lines]
@@ -548,7 +604,6 @@ def replay(export: dict, *, now: int | None = None) -> dict:
     snapshots = {number: _intent_snapshot(number, by_number[number], bodies[number]) for number in tree_issues}
     intent_revs = {number: snapshot.revision for number, snapshot in snapshots.items()}
     plans_by_issue = {number: _handoff_comments(by_number[number], "plan") for number in tree_issues}
-    readies_by_issue = {number: _handoff_comments(by_number[number], "ready") for number in tree_issues}
     split_parents = {parent_of[number] for number in tree_issues if number != root}
     plan_lookup = {
         number: {cid: (comment, plan) for cid, comment, plan in plans}
@@ -644,10 +699,19 @@ def replay(export: dict, *, now: int | None = None) -> dict:
             source = _comment_source(number, comment, cid)
             steps.append(_step("plan", number, source, plan_revs, fields.get("role"), _plan_gaps(fields)))
 
-        if readies_by_issue[number]:
-            steps.extend(_ready_steps(number, readies_by_issue[number], snapshots[number], store, now))
-        elif number not in split_parents:
-            steps.append(_step("ready", number, f"issue#{number}", {"intent": intent_revs[number]}, None, ["no-ready"]))
+        readies = _handoff_comments(by_number[number], "ready")
+        verdicts = _handoff_comments(by_number[number], "verdict")
+        intent = {"intent": intent_revs[number]}
+        if not readies and number not in split_parents:
+            steps.append(_step("ready", number, f"issue#{number}", intent, None, ["no-ready"]))
+        latest_head = readies[-1][2].as_dict()["head"] if readies else None
+        ready_steps = _ready_steps(number, readies, snapshots[number], store, now)
+        verdict_steps = _verdict_steps(number, verdicts, snapshots[number], latest_head)
+        timeline = [*zip(readies, ready_steps, strict=True), *zip(verdicts, verdict_steps, strict=True)]
+        timeline.sort(key=lambda item: _comment_order(item[0][1]))
+        steps.extend(step for _, step in timeline)
+        if not verdicts and number not in split_parents:
+            steps.append(_step("verdict", number, f"issue#{number}", intent, None, ["no-verdict"]))
 
     first_gap = next((idx for idx, step in enumerate(steps) if step["gaps"]), None)
     return {"parent": parent_number, "promise": f"issue#{root}", "steps": steps, "first_gap": first_gap}

@@ -48,8 +48,18 @@ An issue can carry a nonblank `slice_id` and a `pr` object with a positive
 integer `number` and an optional UTC `merged_at`. Omit `merged_at` for an
 unmerged PR. A comment can include a `base` of 40 lowercase hexadecimal
 characters. Set the comment's `pr_number` to a positive integer for PR threads.
-Split, plan and ready steps then cite the PR, as in `pr#66#comment-10`. Without
-`pr_number`, the source stays `issue#1#comment-10` even if the issue has a PR.
+Split, plan, ready and verdict steps then cite the PR, as in `pr#66#comment-10`.
+Without `pr_number`, the source stays `issue#1#comment-10` even if the issue has a PR.
+
+Within each issue, the trace interleaves ready and verdict comments by time,
+then by comment ID. Undated comments come last. The offline check counts a
+verdict with `role=reviewer`, a sender and a round. It cannot authenticate
+the sender from a redacted export. The final counted review shows open
+findings carried across rounds and any blocking criteria. An approval
+clears earlier findings, but reports `stale-verdict` if its head no longer
+matches the latest ready head. A leaf without a verdict shows `no-verdict`.
+The [replay tests](../tests/test_parent_verification_report.py) show how a
+later ready can invalidate an approval at the selected cutoff.
 
 Save `provenance.input_digest` and pass it back with `--digest` to check the
 same full export at any cutoff. The
