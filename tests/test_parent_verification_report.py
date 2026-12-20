@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import json
 import socket
@@ -48,6 +49,63 @@ def test_valid_export_reports_provenance(run):
     assert run(json.loads(canonical), "--digest", digest) == (0, out, "")
     data["issues"][0]["comments"][0]["body"] = "Changed"
     assert run(data, "--digest", digest) == (2, "", "refused: digest-mismatch\n")
+
+
+def test_refuses_as_of_after_export(run):
+    data = _export()
+    assert run(data, "--as-of", "2026-12-01T00:00:00.000001Z") == (2, "", "refused: as-of-after-export\n")
+    for stamp in ("", "2026-12-01", "2026-12-01T00:00:00+01:00"):
+        assert run(data, "--as-of", stamp) == (2, "", "refused: invalid-timestamp\n")
+    equal = "2026-12-01T00:00:00.000000+00:00"
+    code, out, err = run(data, "--as-of", equal)
+    assert (code, err) == (0, "")
+    assert json.loads(out)["provenance"]["as_of"] == equal
+
+
+def test_as_of_filters_events(run):
+    cutoff = "2026-11-30T12:00:00Z"
+    boundary = "2026-11-30T12:00:00.000000+00:00"
+    late = "2026-11-30T12:00:00.000001+00:00"
+    issue = {
+        "number": 1, "created_at": "2026-11-29T12:00:00Z",
+        "state": "closed", "reason": "completed", "closed_at": late, "merged_at": late,
+        "comments": [{"created_at": boundary}, {"created_at": late}],
+    }
+    data = _export(
+        issues=[issue, {"number": 2, "created_at": late, "comments": [{"created_at": late}]}],
+        followups=[{"created_at": boundary, "observed_at": late}],
+        artifacts=[{"observed_at": boundary, "closed_at": boundary, "merged_at": boundary}],
+    )
+    original = copy.deepcopy(data)
+    filtered, excluded = report.apply_as_of(data, cutoff)
+    assert data == original
+    assert filtered == {
+        **original,
+        "issues": [{
+            **issue, "state": "open", "reason": None, "closed_at": None, "merged_at": None,
+            "comments": [{"created_at": boundary}],
+        }],
+        "followups": [],
+    }
+    assert excluded == 5
+
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    provenance = json.loads(out)["provenance"]
+    assert provenance["as_of_excluded"] == 0
+    code, out, err = run(data, "--as-of", cutoff, "--digest", provenance["input_digest"])
+    assert (code, err) == (0, "")
+    assert json.loads(out)["provenance"] == {**provenance, "as_of": cutoff, "as_of_excluded": 5}
+
+
+def test_default_cutoff_filters_only_after_validation(run):
+    future = {"observed_at": "2026-12-02T00:00:00Z"}
+    data = _export(followups=[future])
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    assert json.loads(out)["provenance"]["as_of_excluded"] == 1
+    future["raw_prompt"] = "hidden"
+    assert run(data) == (2, "", "refused: forbidden-field\n")
 
 
 @pytest.mark.parametrize("raw,reason", [
@@ -167,7 +225,7 @@ def test_input_hash_exception_does_not_apply_to_output(run):
 
 @pytest.mark.parametrize("unsafe", ["a" * 40, "a" * 64, "/home/person/work", "a@example.org"])
 def test_output_gate_refuses_unsafe_text(run, monkeypatch, unsafe):
-    monkeypatch.setattr(report, "build_report", lambda export: {"body": unsafe})
+    monkeypatch.setattr(report, "build_report", lambda export, **_: {"body": unsafe})
     assert run(_export()) == (2, "", "refused: unsafe-output\n")
 
 

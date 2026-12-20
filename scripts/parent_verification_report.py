@@ -57,11 +57,11 @@ def _entries(value):
             yield from _entries(child)
 
 
-def _check_timestamp(value):
+def _check_timestamp(value) -> datetime:
     if not isinstance(value, str) or not _UTC.fullmatch(value):
         raise Refused("invalid-timestamp")
     try:
-        datetime.fromisoformat(value)
+        return datetime.fromisoformat(value)
     except ValueError:
         raise Refused("invalid-timestamp") from None
 
@@ -133,13 +133,49 @@ def input_digest(export: dict) -> str:
     return hashlib.sha256(canonical.encode()).digest().hex(":", 8)
 
 
-def build_report(export: dict) -> dict:
-    source = export["provenance"]
+def apply_as_of(export: dict, as_of: str) -> tuple[dict, int]:
+    cutoff = _check_timestamp(as_of)
+    if cutoff > datetime.fromisoformat(export["provenance"]["exported_at"]):
+        raise Refused("as-of-after-export")
+    excluded = 0
+
+    def later(record, key):
+        return key in record and datetime.fromisoformat(record[key]) > cutoff
+
+    def visit(value):
+        nonlocal excluded
+        if isinstance(value, list):
+            kept = []
+            for item in value:
+                if isinstance(item, dict) and (later(item, "created_at") or later(item, "observed_at")):
+                    excluded += 1
+                else:
+                    kept.append(visit(item))
+            return kept
+        if isinstance(value, dict):
+            record = {key: visit(child) for key, child in value.items()}
+            if later(value, "closed_at"):
+                record.update(state="open", reason=None, closed_at=None)
+                excluded += 1
+            if later(value, "merged_at"):
+                record["merged_at"] = None
+                excluded += 1
+            return record
+        return value
+
+    return visit(export), excluded
+
+
+def build_report(export: dict, as_of: str | None = None) -> dict:
+    if as_of is None:
+        as_of = export["provenance"]["exported_at"]
+    digest = input_digest(export)
+    filtered, excluded = apply_as_of(export, as_of)
     provenance = {
-        **source,
-        "as_of": source["exported_at"],
-        "as_of_excluded": 0,
-        "input_digest": input_digest(export),
+        **filtered["provenance"],
+        "as_of": as_of,
+        "as_of_excluded": excluded,
+        "input_digest": digest,
         "mode": "offline-read-only",
     }
     return {"provenance": provenance}
@@ -154,6 +190,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Check a frozen parent verification export offline.")
     parser.add_argument("--export", type=Path, required=True, help="redacted v1 project export JSON")
     parser.add_argument("--project", required=True, help="expected project ID")
+    parser.add_argument("--as-of", help="inclusive UTC cutoff (defaults to exported_at)")
     parser.add_argument("--digest", help="expected colon-grouped input digest")
     args = parser.parse_args(argv)
     try:
@@ -162,7 +199,7 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, UnicodeError):
             raise Refused("unreadable") from None
         export = load_export(text, project=args.project)
-        result = build_report(export)
+        result = build_report(export, as_of=args.as_of)
         if args.digest is not None and args.digest != result["provenance"]["input_digest"]:
             raise Refused("digest-mismatch")
         out = json.dumps(result, sort_keys=True, indent=2, allow_nan=False)
