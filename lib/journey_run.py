@@ -209,6 +209,46 @@ def _preflight(
     return adapter, normalized_case_subject
 
 
+def _execute_session(
+    session: Session,
+    steps: tuple[str, ...],
+    allowed: frozenset[str],
+    clock: Callable[[], float],
+    deadline: float,
+    baseline: object,
+) -> tuple[AttemptStatus, list[str], list[Effect], object, bool]:
+    steps_done: list[str] = []
+    effects_done: list[Effect] = []
+    try:
+        if not (clock() < deadline):
+            return "timeout", steps_done, effects_done, baseline, True
+        session.reset()
+        if not (clock() < deadline):
+            return "timeout", steps_done, effects_done, baseline, True
+        state = _snapshot(session.read_state())
+        now = clock()
+        if now > deadline:
+            return "timeout", steps_done, effects_done, baseline, True
+        if baseline is _UNSET:
+            baseline = state
+        elif state != baseline:
+            return "reset-unconfirmed", steps_done, effects_done, baseline, False
+
+        for step_index, step in enumerate(steps):
+            step_now = now if step_index == 0 else clock()
+            if not (step_now < deadline):
+                return "timeout", steps_done, effects_done, baseline, True
+            effect = session.perform(step)
+            steps_done.append(step)
+            if isinstance(effect, Effect):
+                effects_done.append(effect)
+            if not _is_allowed_effect(effect, allowed):
+                return "unsafe-effect", steps_done, effects_done, baseline, True
+        return "passed", steps_done, effects_done, baseline, False
+    except TimeoutError:
+        return "timeout", steps_done, effects_done, baseline, True
+
+
 def run(request: RunRequest, registry: Registry) -> RunResult:
     allowed = _allowed_effects(request.plan)
     checked = _preflight(request, registry, allowed)
@@ -232,79 +272,49 @@ def run(request: RunRequest, registry: Registry) -> RunResult:
             complete = False
             break
 
-        session = adapter.open(subject, request.plan.challenge.fixtures)
-        aborted = False
         try:
-            session.reset()
-            state = _snapshot(session.read_state())
-            if baseline is _UNSET:
-                baseline = state
-            elif state != baseline:
-                attempts.append(
-                    Attempt(
-                        arm=arm.id,
-                        steps=(),
-                        effects=(),
-                        elapsed_seconds=max(0.0, request.clock() - arm_start),
-                        status="reset-unconfirmed",
-                    )
+            session = adapter.open(subject, request.plan.challenge.fixtures)
+        except TimeoutError:
+            attempts.append(
+                Attempt(
+                    arm=arm.id,
+                    steps=(),
+                    effects=(),
+                    elapsed_seconds=max(0.0, request.clock() - arm_start),
+                    status="timeout",
                 )
-                complete = False
-                continue
+            )
+            complete = False
+            break
 
-            steps_done: list[str] = []
-            effects_done: list[Effect] = []
-            for step in arm.steps:
-                now = request.clock()
-                if not (now < deadline):
-                    attempts.append(
-                        Attempt(
-                            arm=arm.id,
-                            steps=tuple(steps_done),
-                            effects=tuple(effects_done),
-                            elapsed_seconds=max(0.0, now - arm_start),
-                            status="timeout",
-                        )
-                    )
-                    complete = False
-                    aborted = True
-                    break
-
-                effect = session.perform(step)
-                steps_done.append(step)
-                if isinstance(effect, Effect):
-                    effects_done.append(effect)
-                if not _is_allowed_effect(effect, allowed):
-                    attempts.append(
-                        Attempt(
-                            arm=arm.id,
-                            steps=tuple(steps_done),
-                            effects=tuple(effects_done),
-                            elapsed_seconds=max(0.0, request.clock() - arm_start),
-                            status="unsafe-effect",
-                        )
-                    )
-                    complete = False
-                    aborted = True
-                    break
-
-            if not aborted:
-                now = request.clock()
-                status: AttemptStatus = "passed" if now <= deadline else "timeout"
-                if status == "timeout":
-                    complete = False
-                    aborted = True
-                attempts.append(
-                    Attempt(
-                        arm=arm.id,
-                        steps=tuple(steps_done),
-                        effects=tuple(effects_done),
-                        elapsed_seconds=max(0.0, now - arm_start),
-                        status=status,
-                    )
-                )
+        release_timed_out = False
+        try:
+            arm_status, steps_done, effects_done, baseline, aborted = _execute_session(
+                session, arm.steps, allowed, request.clock, deadline, baseline
+            )
         finally:
-            session.release()
+            try:
+                session.release()
+            except TimeoutError:
+                release_timed_out = True
+
+        end_now = request.clock()
+        if release_timed_out or end_now > deadline:
+            aborted = True
+            if arm_status == "passed":
+                arm_status = "timeout"
+        if arm_status != "passed" or aborted:
+            complete = False
+
+        attempts.append(
+            Attempt(
+                arm=arm.id,
+                steps=tuple(steps_done),
+                effects=tuple(effects_done),
+                elapsed_seconds=max(0.0, end_now - arm_start),
+                status=arm_status,
+            )
+        )
 
         if aborted:
             break

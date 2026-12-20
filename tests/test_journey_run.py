@@ -113,21 +113,31 @@ class FakeSession:
         adapter: FakeAdapter,
         arm_index: int,
         *,
+        on_reset: Callable[[int], None] | None = None,
+        on_read_state: Callable[[int], None] | None = None,
         on_perform: Callable[[int, int, str], Effect] | None = None,
+        on_release: Callable[[int], None] | None = None,
         state_for_arm: Callable[[int], Mapping[str, object]] | None = None,
     ) -> None:
         self._adapter = adapter
         self._arm_index = arm_index
+        self._on_reset = on_reset
+        self._on_read_state = on_read_state
         self._on_perform = on_perform
+        self._on_release = on_release
         self._state_for_arm = state_for_arm
         self._step_index = 0
         self.released = 0
 
     def reset(self) -> None:
         self._adapter.calls.append(("reset", self._arm_index))
+        if self._on_reset is not None:
+            self._on_reset(self._arm_index)
 
     def read_state(self) -> Mapping[str, object]:
         self._adapter.calls.append(("read_state", self._arm_index))
+        if self._on_read_state is not None:
+            self._on_read_state(self._arm_index)
         if self._state_for_arm is not None:
             return self._state_for_arm(self._arm_index)
         return MappingProxyType({"records": 1, "clean": True})
@@ -142,6 +152,8 @@ class FakeSession:
     def release(self) -> None:
         self.released += 1
         self._adapter.calls.append(("release", self._arm_index))
+        if self._on_release is not None:
+            self._on_release(self._arm_index)
 
 
 class FakeAdapter:
@@ -151,13 +163,21 @@ class FakeAdapter:
         *,
         isolated: bool = True,
         effects: frozenset[str] = SAFE_EFFECTS,
+        on_open: Callable[[int], None] | None = None,
+        on_reset: Callable[[int], None] | None = None,
+        on_read_state: Callable[[int], None] | None = None,
         on_perform: Callable[[int, int, str], Effect] | None = None,
+        on_release: Callable[[int], None] | None = None,
         state_for_arm: Callable[[int], Mapping[str, object]] | None = None,
     ) -> None:
         self.name = name
         self.isolated = isolated
         self.effects = effects
+        self._on_open = on_open
+        self._on_reset = on_reset
+        self._on_read_state = on_read_state
         self._on_perform = on_perform
+        self._on_release = on_release
         self._state_for_arm = state_for_arm
         self.calls: list[tuple[object, ...]] = []
         self.sessions: list[FakeSession] = []
@@ -165,10 +185,15 @@ class FakeAdapter:
     def open(self, subject: Subject, fixtures: frozenset[str]) -> FakeSession:
         arm_index = len(self.sessions) + 1
         self.calls.append(("open", subject, fixtures))
+        if self._on_open is not None:
+            self._on_open(arm_index)
         session = FakeSession(
             self,
             arm_index,
+            on_reset=self._on_reset,
+            on_read_state=self._on_read_state,
             on_perform=self._on_perform,
+            on_release=self._on_release,
             state_for_arm=self._state_for_arm,
         )
         self.sessions.append(session)
@@ -481,3 +506,154 @@ def test_registry_rejects_duplicates_and_is_frozen() -> None:
     assert result.rehearsal is True
     with pytest.raises(dataclasses.FrozenInstanceError):
         setattr(result, "rehearsal", False)
+
+
+def test_budget_expiry_during_open_only_releases() -> None:
+    clock = FakeClock()
+
+    def on_open(arm_index: int) -> None:
+        if arm_index == 2:
+            clock.advance(601.0)
+
+    adapter = FakeAdapter("primary", on_open=on_open)
+    result = run(_request(clock=clock), Registry.from_adapters((adapter,)))
+
+    assert result.rejected is None
+    assert result.complete is False
+    assert [attempt.status for attempt in result.attempts] == ["passed", "timeout"]
+    assert result.attempts[1].steps == ()
+    assert result.attempts[1].effects == ()
+    assert len(adapter.sessions) == 2
+    assert all(session.released == 1 for session in adapter.sessions)
+    second_open_index = [i for i, call in enumerate(adapter.calls) if call[0] == "open"][1]
+    assert adapter.calls[second_open_index + 1 :] == [("release", 2)]
+
+
+@pytest.mark.parametrize("phase", ["reset", "read_state"])
+def test_budget_expiry_during_reset_or_read_state_stops_before_next_op(phase: str) -> None:
+    clock = FakeClock()
+
+    def expire_arm_two(arm_index: int) -> None:
+        if arm_index == 2:
+            clock.advance(601.0)
+
+    adapter = FakeAdapter(
+        "primary",
+        on_reset=expire_arm_two if phase == "reset" else None,
+        on_read_state=expire_arm_two if phase == "read_state" else None,
+    )
+    result = run(_request(clock=clock), Registry.from_adapters((adapter,)))
+
+    assert result.rejected is None
+    assert result.complete is False
+    assert [attempt.status for attempt in result.attempts] == ["passed", "timeout"]
+    assert result.attempts[1].steps == ()
+    assert result.attempts[1].effects == ()
+    assert len(adapter.sessions) == 2
+    assert all(session.released == 1 for session in adapter.sessions)
+    phase_index = adapter.calls.index((phase, 2))
+    assert adapter.calls[phase_index + 1 :] == [("release", 2)]
+
+
+@pytest.mark.parametrize(
+    ("release_seconds", "expected_complete", "expected_last_status"),
+    [
+        (601.0, False, "timeout"),
+        (600.0, True, "passed"),
+    ],
+)
+def test_budget_accounts_for_final_release_cleanup_time(
+    release_seconds: float,
+    expected_complete: bool,
+    expected_last_status: str,
+) -> None:
+    clock = FakeClock()
+
+    def on_release(arm_index: int) -> None:
+        if arm_index == 3:
+            clock.advance(release_seconds)
+
+    adapter = FakeAdapter("primary", on_release=on_release)
+    challenge_plan = _plan()
+    result = run(
+        _request(challenge_plan=challenge_plan, clock=clock),
+        Registry.from_adapters((adapter,)),
+    )
+
+    assert result.rejected is None
+    assert result.complete is expected_complete
+    assert [attempt.status for attempt in result.attempts] == [
+        "passed",
+        "passed",
+        expected_last_status,
+    ]
+    assert result.attempts[2].steps == challenge_plan.challenge.arms[2].steps
+    assert len(result.attempts[2].effects) == len(challenge_plan.challenge.arms[2].steps)
+    assert len(adapter.sessions) == 3
+    assert all(session.released == 1 for session in adapter.sessions)
+
+
+def test_timeout_error_during_perform_preserves_prior_arm_and_partial_steps() -> None:
+    clock = FakeClock()
+
+    def on_perform(arm_index: int, step_index: int, step: str) -> Effect:
+        if arm_index == 2 and step_index == 2:
+            clock.advance(601.0)
+            raise TimeoutError("step timed out")
+        return Effect("read", step)
+
+    adapter = FakeAdapter("primary", on_perform=on_perform)
+    challenge_plan = _plan(write=True)
+    result = run(
+        _request(challenge_plan=challenge_plan, clock=clock),
+        Registry.from_adapters((adapter,)),
+    )
+
+    assert result.rejected is None
+    assert result.complete is False
+    assert [attempt.status for attempt in result.attempts] == ["passed", "timeout"]
+    arm1_step = challenge_plan.challenge.arms[0].steps[0]
+    arm2_first_step = challenge_plan.challenge.arms[1].steps[0]
+    assert result.attempts[0].steps == (arm1_step,)
+    assert result.attempts[0].effects == (Effect("read", arm1_step),)
+    assert result.attempts[1].steps == (arm2_first_step,)
+    assert result.attempts[1].effects == (Effect("read", arm2_first_step),)
+    assert len(adapter.sessions) == 2
+    assert all(session.released == 1 for session in adapter.sessions)
+
+
+@pytest.mark.parametrize("phase", ["open", "reset", "read_state", "release"])
+def test_timeout_error_across_session_lifecycle_preserves_prior_attempts(phase: str) -> None:
+    def fail_arm_two(arm_index: int) -> None:
+        if arm_index == 2:
+            raise TimeoutError(f"{phase} timed out")
+
+    adapter = FakeAdapter(
+        "primary",
+        on_open=fail_arm_two if phase == "open" else None,
+        on_reset=fail_arm_two if phase == "reset" else None,
+        on_read_state=fail_arm_two if phase == "read_state" else None,
+        on_release=fail_arm_two if phase == "release" else None,
+    )
+    challenge_plan = _plan()
+    result = run(
+        _request(challenge_plan=challenge_plan),
+        Registry.from_adapters((adapter,)),
+    )
+
+    assert result.rejected is None
+    assert result.complete is False
+    assert [attempt.status for attempt in result.attempts] == ["passed", "timeout"]
+    if phase == "open":
+        assert len(adapter.sessions) == 1
+        assert result.attempts[1].steps == ()
+        assert result.attempts[1].effects == ()
+    else:
+        assert len(adapter.sessions) == 2
+        if phase == "release":
+            assert result.attempts[1].steps == challenge_plan.challenge.arms[1].steps
+            assert len(result.attempts[1].effects) == len(challenge_plan.challenge.arms[1].steps)
+        else:
+            assert result.attempts[1].steps == ()
+            assert result.attempts[1].effects == ()
+    assert all(session.released == 1 for session in adapter.sessions)
