@@ -5101,6 +5101,36 @@ def test_retention_reports_unreadable_records(tmp_path: Path, damage: str) -> No
     assert logs == []
 
 
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"startup_offer": "bogus"},
+        {"startup_offer": 7},
+        {"heartbeat_at": "bad"},
+        {"heartbeat_at": 10**400},
+        {"uploads": {"artifact": {"at": "x", "outcome": "ok"}}},
+        {"uploads": []},
+        {"provider_state": "bogus", "provider_state_at": 10.0},
+        {"observed": {"RUNNER_ACCEPTED": 10**400}},
+        {"lane_id": None},
+    ],
+)
+def test_retention_reports_corrupt_timeline_fields(tmp_path: Path, patch: dict[str, Any]) -> None:
+    recorder = ProgressRecorder(tmp_path, log=lambda _: None)
+    attempt = _attempt()
+    recorder.record(attempt, Milestone.RUNNER_ACCEPTED, 10.0)
+    recorder.record_startup_offer(attempt, "requested")
+    path = recorder.path_for(attempt)
+    good = _raw(path)
+    assert recorder.retention(attempt) == "complete"
+    legacy = {key: value for key, value in good.items() if key != "startup_offer"}
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    assert recorder.retention(attempt) == "complete"
+
+    path.write_text(json.dumps(good | patch), encoding="utf-8")
+    assert recorder.retention(attempt) == "incomplete"
+
+
 _OBSERVATION_ENUMS = (
     set(get_args(qa_lane_progress.GapCause))
     | set(get_args(qa_lane_progress.HealthyRead))

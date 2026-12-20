@@ -263,7 +263,10 @@ class StopReply:
 def _finite_float(value: object) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"expected finite number, got {type(value).__name__}")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError:
+        raise ValueError("expected finite number") from None
     if not math.isfinite(result):
         raise ValueError("expected finite number")
     return result
@@ -683,6 +686,21 @@ def _parse_payload(
 
 def _parse_startup_offer(raw: object) -> StartupOffer:
     return raw if isinstance(raw, str) and raw in STARTUP_OFFERS else "unknown"
+
+
+def _parse_retained_timeline(raw: object, attempt: Attempt) -> LaneProgress:
+    progress, error = _parse_payload(raw, attempt, activity_observable=True)
+    if progress is None:
+        raise ValueError(error)
+    assert isinstance(raw, dict)
+    if (
+        ("startup_offer" in raw and progress.startup_offer != raw["startup_offer"])
+        or (raw.get("heartbeat_at") is not None and progress.heartbeat_at is None)
+        or ("uploads" in raw and (not isinstance(raw["uploads"], dict) or len(progress.uploads) != len(raw["uploads"])))
+        or ((raw.get("provider_state") is not None or raw.get("provider_state_at") is not None) and progress.provider is None)
+    ):
+        raise ValueError("start fact did not survive parsing")
+    return progress
 
 
 GapCause = Literal["list-failed", "fetch-failed", "poll-missed"]
@@ -1501,18 +1519,16 @@ class ProgressRecorder:
         return self._save_heartbeat(fold_heartbeat_read(self.load_heartbeat(attempt), now, outcome))
 
     def retention(self, attempt: Attempt) -> RetentionStatus:
-        try:
-            if self._read_disk(attempt, activity_observable=True, strict=True) is None:
-                return "incomplete"
-        except ProgressUnreadable:
-            return "incomplete"
-        for path, parse in (
-            (self.observation_path(attempt), _parse_observation),
-            (self.heartbeat_path(attempt), _parse_heartbeat),
+        for path, parse, required in (
+            (self.path_for(attempt), _parse_retained_timeline, True),
+            (self.observation_path(attempt), _parse_observation, False),
+            (self.heartbeat_path(attempt), _parse_heartbeat, False),
         ):
             try:
                 parse(json.loads(path.read_text(encoding="utf-8")), attempt)
             except FileNotFoundError:
+                if required:
+                    return "incomplete"
                 continue
             except (OSError, UnicodeDecodeError, KeyError, TypeError, ValueError, OverflowError):
                 return "incomplete"
