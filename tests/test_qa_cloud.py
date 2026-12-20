@@ -9097,16 +9097,18 @@ def _backup_trace(tmp_path: Path, case: str, *, diagnostics: bool) -> dict[str, 
     else:
         if until is not None:
             assert calls == [(primary, start), (primary, retry), (primary, until), (backup, until)]
-        elif case in ("accepted", "launch-failed"):
+        elif case in ("accepted", "ambiguous", "launch-failed"):
             assert calls == [(primary, start)]
         else:
             assert calls == [(primary, start), (backup, start)]
-        assert lab.header()["result"] == ("BLOCKED" if case == "launch-failed" else "PASS")
+        assert lab.header()["result"] == ("BLOCKED" if case in ("ambiguous", "launch-failed") else "PASS")
         report = lab.only_comment().replace(run_id, "<run>")
         run.post("qa-comment-1", lab.only_comment())
         run.poll()
         states.append(_backup_snapshot(lab, job))
-        assert states[-1]["gate"] == (qa_dispatch.RetryQa() if case == "launch-failed" else qa_dispatch.Proceed())
+        assert states[-1]["gate"] == (
+            qa_dispatch.RetryQa() if case in ("ambiguous", "launch-failed") else qa_dispatch.Proceed()
+        )
 
     events = run.rows("SELECT event, detail, recorded_at FROM job_events WHERE job_id = ? ORDER BY id", job)
     unserved = [json.loads(detail) for event, detail, _ in events if event == "qa-unserved"]
@@ -9563,10 +9565,71 @@ def test_ordered_launch_lost_cursor_reply_is_not_attributed_as_an_outage_move(
     lab.tick(3)
 
     assert opener.posts == 1
-    assert len(lab.fakes[ORDERED_BACKUP].launched) == 1
-    assert lab.header()["result"] == "PASS"
+    assert len(lab.fakes[ORDERED_BACKUP].launched) == (0 if reply == "lost-after-201" else 1)
+    assert lab.header()["result"] == ("BLOCKED" if reply == "lost-after-201" else "PASS")
     moved = _assignment_events(lab, job_id, "qa-runner-moved")
     assert moved == ([] if reply == "lost-after-201" else [_ordered_move("launch-outage")])
+    _assert_no_private_detail(lab)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("gate", ["report", "block"])
+@pytest.mark.parametrize("case", ["lost-after-201", "missing-agent-url", "invalid-json", "receipt-write-failed"])
+def test_unresolved_cursor_launch_never_starts_backup_or_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gate: str, case: str
+) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=(ORDERED_PRIMARY, ORDERED_BACKUP), gate=gate)
+    job_id = lab.enqueue(ids=1, runner=ORDERED_PRIMARY)
+    fake = lab.fakes[ORDERED_PRIMARY]
+    cursor_work = tmp_path / "cursor-work"
+    cursor = CursorCloudRunner(
+        CursorCloudConfig(work_root=cursor_work), environ={DEFAULT_KEY_ENV: "test-cursor-key"}
+    )
+    posts = 0
+
+    class _UnresolvedOpener:
+        def open(self, req: urllib.request.Request, timeout: float | None = None) -> Any:
+            nonlocal posts
+            assert req.get_method() == "POST" and req.full_url.endswith("/v1/agents")
+            posts += 1
+            fake.agents["bc-created"] = "running"
+            if case == "lost-after-201":
+                response = io.BytesIO()
+                response.status = 201  # type: ignore[attr-defined]
+
+                def read(_size: int = -1) -> bytes:
+                    raise TimeoutError("timed out")
+
+                response.read = read  # type: ignore[method-assign]
+                return response
+            bodies = {
+                "missing-agent-url": b'{"agent":{"id":"bc-created"}}',
+                "invalid-json": b"<html>bad gateway</html>",
+                "receipt-write-failed": b'{"agent":{"id":"bc-created","url":"https://cursor.com/agents/bc-created"}}',
+            }
+            response = io.BytesIO(bodies[case])
+            response.status = 201  # type: ignore[attr-defined]
+            return response
+
+    if case == "receipt-write-failed":
+        real_replace = os.replace
+
+        def fail_final_receipt_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+            if Path(dst).is_relative_to(cursor_work) and posts == 1:
+                raise OSError(errno.ENOSPC, "disk full")
+            real_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", fail_final_receipt_replace)
+
+    cursor._opener = _UnresolvedOpener()  # type: ignore[assignment]
+    fake.launch = cursor.launch  # type: ignore[method-assign]
+    lab.tick(3)
+
+    assert posts == 1
+    assert fake.agents["bc-created"] == "running"
+    assert lab.fakes[ORDERED_BACKUP].launched == []
+    assert lab.header()["result"] == "BLOCKED"
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == []
     _assert_no_private_detail(lab)
 
 

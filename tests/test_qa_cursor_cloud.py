@@ -854,6 +854,137 @@ def test_missing_api_key_writes_no_pending_receipt(tmp_path: Path) -> None:
     assert not _lane_marker(tmp_path, lane.lane_id).exists()
 
 
+@pytest.mark.parametrize("fault", ["eio", "chmod-unreadable", "corrupt-json"])
+def test_unreadable_pending_receipt_preserves_marker_and_never_reposts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    lane = _lane()
+    agent_id = "bc-00000000-0000-4000-8000-000000000077"
+    url = f"https://cursor.com/agents/{agent_id}"
+    success_body = json.dumps({"agent": {"id": agent_id, "url": url}}).encode("utf-8")
+    opener = _ScriptedOpener(
+        [
+            lambda _req: _MemoryResponse(status=201, read_error=TimeoutError("timed out")),
+            lambda _req: _MemoryResponse(success_body, status=201),
+        ]
+    )
+    first = _make_runner("https://api.cursor.com", work_root=tmp_path)
+    second = _make_runner("https://api.cursor.com", work_root=tmp_path)
+    first._opener = opener
+    second._opener = opener
+
+    with pytest.raises(RunnerOutage) as initial:
+        first.launch(lane)
+    assert type(initial.value) is RunnerOutage and submission_uncertain(initial.value)
+    assert opener.posts == 1
+    marker = _lane_marker(tmp_path, lane.lane_id)
+    assert json.loads(marker.read_text(encoding="utf-8")) == {"lane_id": lane.lane_id, "state": "submitting"}
+
+    if fault == "eio":
+        real_read_text = Path.read_text
+
+        def fail_marker_read(self: Path, *args: Any, **kwargs: Any) -> str:
+            if self == marker:
+                raise OSError(errno.EIO, "test")
+            return real_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", fail_marker_read)
+    elif fault == "chmod-unreadable":
+        marker.chmod(0o000)
+    else:
+        marker.write_text("{truncated", encoding="utf-8")
+
+    try:
+        with pytest.raises(RunnerOutage) as replay:
+            second.launch(lane)
+        assert type(replay.value) is RunnerOutage and submission_uncertain(replay.value)
+        assert opener.posts == 1
+    finally:
+        if fault == "chmod-unreadable":
+            marker.chmod(0o600)
+        monkeypatch.undo()
+
+    if fault == "corrupt-json":
+        assert marker.read_text(encoding="utf-8") == "{truncated"
+    else:
+        assert json.loads(marker.read_text(encoding="utf-8")) == {"lane_id": lane.lane_id, "state": "submitting"}
+
+    other = second.launch(_lane(lane_id="run-1:slice-2:1"))
+    assert other == Launched(agent_id, url)
+    assert other.adopted is False
+    assert opener.posts == 2
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"[" * 10000 + b"]" * 10000,
+        b'{"agent":' + b"[" * 10000 + b"]" * 10000 + b"}",
+    ],
+    ids=["nested-array", "nested-object"],
+)
+def test_deeply_nested_success_body_is_an_uncertain_submission_immediately(
+    tmp_path: Path, body: bytes
+) -> None:
+    lane = _lane()
+    opener = _ScriptedOpener([lambda _req: _MemoryResponse(body, status=201)])
+    first = _make_runner("https://api.cursor.com", work_root=tmp_path)
+    second = _make_runner("https://api.cursor.com", work_root=tmp_path)
+    first._opener = opener
+    second._opener = opener
+
+    with pytest.raises(RunnerOutage) as initial:
+        first.launch(lane)
+    assert type(initial.value) is RunnerOutage and submission_uncertain(initial.value)
+    assert opener.posts == 1
+    marker = _lane_marker(tmp_path, lane.lane_id)
+    assert json.loads(marker.read_text(encoding="utf-8")) == {"lane_id": lane.lane_id, "state": "submitting"}
+
+    with pytest.raises(RunnerOutage) as replay:
+        second.launch(lane)
+    assert type(replay.value) is RunnerOutage and submission_uncertain(replay.value)
+    assert opener.posts == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (429, UsageLimit),
+        (503, RunnerOutage),
+        (400, LaunchFailed),
+    ],
+)
+def test_deeply_nested_refusal_body_preserves_http_status_and_clears_receipt(
+    tmp_path: Path, status: int, expected: type[LaunchError]
+) -> None:
+    lane = _lane()
+    marker = _lane_marker(tmp_path, lane.lane_id)
+    nested = b"[" * 10000 + b"]" * 10000
+    body = b'{"detail":' + nested + b"}"
+    agent_id = "bc-00000000-0000-4000-8000-000000000088"
+    url = f"https://cursor.com/agents/{agent_id}"
+    success_body = json.dumps({"agent": {"id": agent_id, "url": url}}).encode("utf-8")
+
+    def refuse(req: urllib.request.Request) -> Any:
+        raise urllib.error.HTTPError(req.full_url, status, f"HTTP {status}", Message(), io.BytesIO(body))
+
+    opener = _ScriptedOpener([refuse, lambda _req: _MemoryResponse(success_body, status=201)])
+    runner = _make_runner("https://api.cursor.com", work_root=tmp_path)
+    runner._opener = opener
+
+    with pytest.raises(expected) as caught:
+        runner.launch(lane)
+    assert type(caught.value) is expected
+    assert not submission_uncertain(caught.value)
+    assert not marker.exists()
+    assert opener.posts == 1
+
+    launched = runner.launch(lane)
+    assert launched == Launched(agent_id, url)
+    assert launched.adopted is False
+    assert opener.posts == 2
+
+
 def test_stop_cancels_the_latest_run(tmp_path: Path) -> None:
     with CursorApiFake() as fake:
         runner = _make_runner(fake.base_url, work_root=tmp_path)

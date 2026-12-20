@@ -267,7 +267,7 @@ def _tolerated_body(
         return None
     try:
         parsed = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
 
@@ -406,7 +406,7 @@ def _parse_error_body(raw_text: str) -> _ParsedError:
     if stripped.startswith("{"):
         try:
             data = json.loads(stripped)
-        except ValueError:
+        except (ValueError, RecursionError):
             data = None
         if isinstance(data, dict):
             nested = data.get("error")
@@ -493,14 +493,27 @@ def _lock(lock_path: Path) -> Iterator[None]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def _read_json(path: Path) -> dict[str, object]:
+def _read_receipt(path: Path) -> dict[str, object] | None:
+    if path.is_symlink():
+        raise LaunchFailed(f"refusing to read symlink marker: {path.name}")
     try:
-        if path.is_symlink():
-            return {}
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        detail = _trim_detail(str(exc) or type(exc).__name__, "")
+        raise uncertain_submission(
+            RunnerOutage(f"{RUNNER_NAME} POST /v1/agents launch receipt read failed: {detail}")
+        ) from None
+    except (ValueError, RecursionError):
+        raise uncertain_submission(
+            RunnerOutage(f"{RUNNER_NAME} POST /v1/agents launch receipt is unreadable")
+        ) from None
+    if not isinstance(data, dict):
+        raise uncertain_submission(
+            RunnerOutage(f"{RUNNER_NAME} POST /v1/agents launch receipt is unreadable")
+        )
+    return data
 
 
 def _write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
@@ -713,7 +726,7 @@ class CursorCloudRunner:
             raise _BadPayload(f"{RUNNER_NAME} {method} {template} response exceeded size limit")
         try:
             parsed = json.loads(raw_body.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             raise _BadPayload(f"{RUNNER_NAME} {method} {template} returned invalid JSON") from None
         if not isinstance(parsed, dict):
             raise _BadPayload(f"{RUNNER_NAME} {method} {template} returned unexpected JSON payload") from None
@@ -729,13 +742,17 @@ class CursorCloudRunner:
         lanes = self.config.work_root / "lanes"
         marker = lanes / f"{stem}.json"
         with _lock(lanes / f"{stem}.lock"):
-            recorded = _read_json(marker)
-            replayed = _launched(recorded.get("agent_id"), recorded.get("url"))
-            if replayed is not None:
-                return replace(replayed, adopted=True)
-            if recorded.get("state") == "submitting":
+            recorded = _read_receipt(marker)
+            if recorded is not None:
+                replayed = _launched(recorded.get("agent_id"), recorded.get("url"))
+                if replayed is not None:
+                    return replace(replayed, adopted=True)
+                if recorded.get("state") == "submitting":
+                    raise uncertain_submission(
+                        RunnerOutage(f"{RUNNER_NAME} POST /v1/agents previous launch submission is unresolved")
+                    )
                 raise uncertain_submission(
-                    RunnerOutage(f"{RUNNER_NAME} POST /v1/agents previous launch submission is unresolved")
+                    RunnerOutage(f"{RUNNER_NAME} POST /v1/agents launch receipt is unreadable")
                 )
             key = self._read_api_key()
             payload: dict[str, object] = {

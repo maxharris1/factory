@@ -82,6 +82,7 @@ from lib.qa_runners.claude_cloud import (
     RUNNER_NAME as CLAUDE_CLOUD_RUNNER, BriefTooLarge, ClaudeCloudRunner, ProjectSetupFailure, check_brief,
     launch_failure_class, project_setup_failure,
 )
+from lib.qa_runners.cursor_cloud import RUNNER_NAME as CURSOR_CLOUD_RUNNER
 from lib.qa_runners.gemini_trial import (
     NEON_LOW, PROVIDER as GEMINI_TRIAL_RUNNER, GeminiTrialRunner, stop_profile, teardown_refusal,
 )
@@ -2467,7 +2468,7 @@ class QaWorker:
                 self._close(replace(row, launch_called_at=None), "gap", BRIEF_REFUSED)
                 return "gap"
             except (RunnerOutage, UsageLimit) as exc:
-                if not first:
+                if not first or (submission_uncertain(exc) and runner == CURSOR_CLOUD_RUNNER):
                     self.log(
                         f"qa lane {row.lane_no} of {row.run_id}: launch failed on {runner}: "
                         f"{type(exc).__name__}: {_safe_log_detail(exc)}"
