@@ -8800,6 +8800,47 @@ def test_usage_refusal_stops_same_cycle_primary_calls_with_a_paused_backup(tmp_p
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("error", [UsageLimit, RunnerOutage])
+def test_same_cycle_jobs_record_the_primary_refusal_cause(tmp_path: Path, error: type[Exception]) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=(ORDERED_PRIMARY, ORDERED_BACKUP), shares_usage_with=BOTH)
+    jobs = _six_jobs(lab)
+    _pause(lab, "claude", 3600)
+    lab.fakes[ORDERED_PRIMARY].launch_errors.append(error("refused"))
+
+    _poll_at(lab, lab.run.now[0])
+    lab.worker = lab.new_worker()
+
+    assert lab.run.rows(
+        "SELECT detail FROM job_events WHERE event = 'qa-requeued' ORDER BY job_id"
+    ) == [(f"{ORDERED_PRIMARY}:{error.__name__}",)] * len(jobs)
+    with lab.run.queue.connect() as connection:
+        owed = [lab.worker._owed(connection, job) for job in jobs]
+    assert owed == [{"cursor"} if error is UsageLimit else set()] * len(jobs)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_jobs_requeued_for_backup_capacity_keep_the_primary_account_spent(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, cap=2, runners=(ORDERED_PRIMARY, ORDERED_BACKUP), shares_usage_with=BOTH)
+    lab.silent.update({(0, 1), (1, 1)})
+    lab.enqueue(ids=1, ticket="939", runner=ORDERED_BACKUP)
+    lab.tick()
+    _six_jobs(lab)
+    lab.fakes[ORDERED_PRIMARY].launch_errors.append(UsageLimit("refused"))
+
+    _poll_at(lab, lab.run.now[0])
+    lab.worker = lab.new_worker()
+
+    assert lab.run.rows("SELECT runner, state, COUNT(*) FROM qa_lanes GROUP BY runner, state") == [
+        (ORDERED_BACKUP, "running", 2)
+    ]
+    requeued = lab.run.rows("SELECT job_id, detail FROM job_events WHERE event = 'qa-requeued'")
+    assert {detail for _, detail in requeued} == {f"{ORDERED_PRIMARY}:UsageLimit"}
+    with lab.run.queue.connect() as connection:
+        assert all(lab.worker._owed(connection, job) == {"cursor"} for job, _ in requeued)
+        assert lab.worker._spent_recipients(connection, lab.run.now[0]) == {"cursor"}
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
 @pytest.mark.parametrize("cap", [10, 4])
 def test_usage_refusal_moves_same_cycle_jobs_once_to_an_eligible_backup(tmp_path: Path, cap: int) -> None:
     lab = Lab(tmp_path, lanes=1, cap=cap, runners=(ORDERED_PRIMARY, ORDERED_BACKUP), shares_usage_with=BOTH)

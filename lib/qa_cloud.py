@@ -2400,12 +2400,19 @@ class QaWorker:
                         unusable = None
                 if unusable is not None:
                     launch_refusals[runner] = _Refusal(unusable, unusable_gate)
+                    recipient = self.shares_usage_with.get(runner)
+                    # A backoff from this account's usage refusal must requeue as UsageLimit so the job yields.
+                    usage_backoff = unusable == "backoff" and recipient is not None and (
+                        recipient in persistent_spent or self._usage_limited_until.get(recipient, 0.0) > self.queue.now()
+                    )
+                    if usage_backoff and runner not in limited:
+                        limited.append(runner)
                     spent = persistent_spent | frozenset(self.shares_usage_with[name] for name in limited)
                     moved, skipped = self._move_to_next(job, plan, row, runner, unusable, spent)
                     if moved is None:
                         unusable_exc: Exception = (
                             UsageLimit("shared account limit")
-                            if unusable == "shared-account-limit"
+                            if unusable == "shared-account-limit" or usage_backoff
                             else RunnerOutage(f"runner {unusable}")
                         )
                         self._requeue(
