@@ -5055,14 +5055,17 @@ def test_settle_final_and_heartbeat_reads_never_regress(tmp_path: Path) -> None:
         "invalid-timeline",
         "foreign-timeline",
         "unreadable-timeline",
+        "nested-timeline",
         "corrupt-observation",
         "invalid-observation",
         "foreign-observation",
         "unreadable-observation",
+        "nested-observation",
         "corrupt-heartbeat",
         "invalid-heartbeat",
         "foreign-heartbeat",
         "unreadable-heartbeat",
+        "nested-heartbeat",
     ],
 )
 def test_retention_reports_unreadable_records(tmp_path: Path, damage: str) -> None:
@@ -5093,6 +5096,8 @@ def test_retention_reports_unreadable_records(tmp_path: Path, damage: str) -> No
         path.write_text(json.dumps({**_raw(path), "extra": "x"}), encoding="utf-8")
     elif kind == "foreign":
         path.write_bytes(sibling_path.read_bytes())
+    elif kind == "nested":
+        path.write_text("[" * 100_000, encoding="utf-8")
     else:
         path.unlink()
         path.mkdir()
@@ -5113,6 +5118,7 @@ def test_retention_reports_unreadable_records(tmp_path: Path, damage: str) -> No
         {"provider_state": "bogus", "provider_state_at": 10.0},
         {"observed": {"RUNNER_ACCEPTED": 10**400}},
         {"lane_id": None},
+        {"pool_member": "Z" + "0" * 9 + "." + "0" * 10},
     ],
 )
 def test_retention_reports_corrupt_timeline_fields(tmp_path: Path, patch: dict[str, Any]) -> None:

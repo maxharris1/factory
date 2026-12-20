@@ -695,6 +695,7 @@ def _parse_retained_timeline(raw: object, attempt: Attempt) -> LaneProgress:
     assert isinstance(raw, dict)
     if (
         ("startup_offer" in raw and progress.startup_offer != raw["startup_offer"])
+        or (raw.get("pool_member") is not None and progress.pool_member != raw["pool_member"])
         or (raw.get("heartbeat_at") is not None and progress.heartbeat_at is None)
         or ("uploads" in raw and (not isinstance(raw["uploads"], dict) or len(progress.uploads) != len(raw["uploads"])))
         or ((raw.get("provider_state") is not None or raw.get("provider_state_at") is not None) and progress.provider is None)
@@ -1530,7 +1531,7 @@ class ProgressRecorder:
                 if required:
                     return "incomplete"
                 continue
-            except (OSError, UnicodeDecodeError, KeyError, TypeError, ValueError, OverflowError):
+            except (OSError, UnicodeDecodeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
                 return "incomplete"
         return "complete"
 
