@@ -17,6 +17,7 @@ from lib.factory_md import (
     QaConfig,
     QaEvidence,
     QaLane,
+    QaLanePrerequisites,
     QaMix,
     QaRunner,
     family_findings,
@@ -26,6 +27,7 @@ from lib.factory_md import (
     parse_factory_md,
     resolved_family,
     trust_front_matter_changed,
+    validate_qa_prerequisites,
 )
 from lib.schema import AUT0_REPO, HARNESSES
 
@@ -1286,6 +1288,143 @@ def test_qa_defaults_apply() -> None:
         60,
     )
     assert (qa.evidence.video, qa.evidence.trace) == ("multi-step", "on-failure")
+
+
+_NPM_PREREQUISITES = {"executables": ["supabase", "deno", "stripe"], "boot_files": ["scripts/qa/boot-lane.sh"]}
+
+
+def _with_prerequisites(value: object) -> dict:
+    return {**MIN_QA, "lane": {**MIN_QA["lane"], "prerequisites": value}}
+
+
+@pytest.mark.parametrize("raw", [
+    _NPM_PREREQUISITES,
+    {"executables": ["g++", "python3.12", "Deno", "deno", "x" * 64]},
+    {"boot_files": [".qa/boot_1.sh", "a" * 160]},
+    {"executables": [], "boot_files": []},
+    {},
+])
+def test_qa_lane_prerequisites_round_trip(raw: dict) -> None:
+    config, findings = parse_factory_md(qa_text(_with_prerequisites(raw)))
+    assert findings == []
+    assert config is not None and config.qa is not None
+    assert config.qa.lane.prerequisites == QaLanePrerequisites(
+        tuple(raw.get("executables", [])), tuple(raw.get("boot_files", []))
+    )
+
+
+@pytest.mark.parametrize("text", [
+    ROOT_FACTORY_MD, qa_text(MIN_QA), "---\n" + yaml.safe_dump(VALID) + TICKET_QA + "---\n",
+], ids=["root", "minimal", "ticket"])
+def test_omitted_prerequisites_are_empty(text: str) -> None:
+    config, findings = parse_factory_md(text)
+    assert findings == []
+    assert config is not None and config.qa is not None
+    assert config.qa.lane.prerequisites == QaLanePrerequisites((), ())
+
+
+def test_disabled_qa_still_checks_prerequisites_without_boot_or_url() -> None:
+    lane = {"prerequisites": {"executables": ["deno"]}}
+    config, findings = parse_factory_md(qa_text({"enabled": False, "lane": lane}))
+    assert config is not None and config.qa is None and findings == []
+    lane["prerequisites"]["executables"] = ["../deno"]
+    config, findings = parse_factory_md(qa_text({"enabled": False, "lane": lane}))
+    assert config is None and "qa.lane.prerequisites.executables" in findings[0].message
+
+
+_BAD_PREREQUISITE_ITEMS = [
+    None, True, 1, [], {}, "", "-flag", "/etc/passwd", "a\\b", "a b", "a\n", "a\0b", "café",
+    "a;bad", "a&&bad", "a|bad", "$(bad)", "`bad`", "a'b", 'a"b', "*", "a?", "~",
+]
+
+
+@pytest.mark.parametrize("key", ["executables", "boot_files"])
+@pytest.mark.parametrize("item", _BAD_PREREQUISITE_ITEMS)
+def test_qa_prerequisites_reject_bad_items(key: str, item: object) -> None:
+    text = qa_text(_with_prerequisites({key: [item]}))
+    config, findings = parse_factory_md(text)
+    assert config is None and f"qa.lane.prerequisites.{key}[0]" in findings[0].message
+    config, warnings = parse_factory_md(text, strict=False)
+    assert config is not None and config.base_branch == "main" and config.qa is None
+    assert _pairs(warnings) == [
+        ("warning", findings[0].message), ("warning", "qa is off: its block is invalid")
+    ]
+
+
+@pytest.mark.parametrize("raw", [
+    None, [], "deno", {"executables": None}, {"boot_files": None}, {"executables": "deno"},
+    {"boot_files": {}}, {"executables": ["x", "x"]}, {"boot_files": ["a/b", "a/b"]},
+    *({"executables": [name]} for name in [".deno", "bin/deno", "x" * 65]),
+    *({"boot_files": [path]} for path in ["a/", "a//b", ".", "..", "./a", "a/./b", "a/../b", "../a", "a" * 161]),
+])
+def test_bad_qa_prerequisites_fail_to_load(tmp_path: Path, raw: object) -> None:
+    config, findings = load_factory_md(write_factory(tmp_path, with_qa(_with_prerequisites(raw))))
+    assert config is None and findings[0].message.startswith("qa.lane.prerequisites")
+
+
+@pytest.mark.parametrize("key", ["executables", "boot_files"])
+def test_qa_prerequisites_bound_errors_before_checking_items(key: str) -> None:
+    config, findings = parse_factory_md(qa_text(_with_prerequisites({key: [None] * 1000})))
+    assert config is None and len(findings) == 1 and "16" in findings[0].message
+
+
+def test_qa_prerequisites_combined_limits() -> None:
+    names = [str(i).zfill(32) for i in range(8)]
+    files = [f"boot{i}".ljust(32, "x") for i in range(8)]
+    for paths, cap in [(files, None), (files + ["a"], 16), (files[:-1] + [files[-1] + "a"], 512)]:
+        raw = {"executables": names, "boot_files": paths}
+        config, findings = parse_factory_md(qa_text(_with_prerequisites(raw)))
+        if cap is None:
+            assert config is not None and findings == []
+        else:
+            assert config is None and str(cap) in findings[0].message
+
+
+def test_qa_prerequisites_unknown_fields_only_warn_in_lenient_mode() -> None:
+    text = qa_text(_with_prerequisites({"executables": ["deno"], "extra": "unused"}))
+    config, findings = parse_factory_md(text)
+    assert config is None
+    assert _pairs(findings) == [("error", "unknown field 'qa.lane.prerequisites.extra'")]
+    config, warnings = parse_factory_md(text, strict=False)
+    assert config is not None and config.qa.lane.prerequisites.executables == ("deno",)
+    assert _pairs(warnings) == [("warning", findings[0].message)]
+
+
+def test_check_config_validates_prerequisites_without_echoing_input(tmp_path: Path) -> None:
+    path = write_factory(tmp_path, with_qa(_with_prerequisites(_NPM_PREREQUISITES)))
+    command = [sys.executable, str(ROOT / "bin/orch"), "check-config", "--factory", str(path), "--allow-placeholders"]
+    subprocess.run(command, check=True, cwd=ROOT)
+    raw = {"executables": ["$(private-command)"], "boot_files": ["../private-file"], "bad;private-key": 1}
+    write_factory(tmp_path, with_qa(_with_prerequisites(raw)))
+    result = subprocess.run(command, capture_output=True, text=True, cwd=ROOT)
+    output = result.stdout + result.stderr
+    assert result.returncode != 0 and "private-" not in output
+    assert "qa.lane.prerequisites.executables" in output and "qa.lane.prerequisites.boot_files" in output
+
+
+def test_validate_qa_prerequisites_for_direct_callers() -> None:
+    assert validate_qa_prerequisites(QaLanePrerequisites(("deno",), ("qa/boot.sh",))) == []
+    for bad in [
+        None, {},
+        QaLanePrerequisites(["deno"]),
+        QaLanePrerequisites(boot_files="boot"),
+        QaLanePrerequisites(([],)),
+        QaLanePrerequisites(boot_files=("../boot",)),
+        QaLanePrerequisites(("a", "a")),
+        QaLanePrerequisites(tuple(map(str, range(17)))),
+        QaLanePrerequisites(boot_files=tuple(c * 160 for c in "abcd")),
+    ]:
+        assert validate_qa_prerequisites(bad, field="lane")[0].startswith("lane")
+
+
+def test_qa_prerequisites_changes_on_the_head_are_trust_changes() -> None:
+    raw = {"executables": ["deno", "1"], "boot_files": ["qa/boot.sh"]}
+    base = qa_text(_with_prerequisites(raw))
+    assert not trust_front_matter_changed(base, base + "New prose\n")
+    assert trust_front_matter_changed(qa_text(MIN_QA), base)
+    assert trust_front_matter_changed(base, qa_text(MIN_QA))
+    for change in [{"boot_files": ["other"]}, {"executables": ["1", "deno"]}, {"executables": ["deno", 1]}]:
+        assert trust_front_matter_changed(base, qa_text(_with_prerequisites({**raw, **change})))
 
 
 def test_unknown_qa_runner_model_only_warns() -> None:

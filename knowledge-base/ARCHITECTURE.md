@@ -147,6 +147,12 @@ and a guard reason without `landed` (an older sample) as `unclassified`. It neve
 eligibility from current settings ([tested](../tests/test_eval_route_trace.py)).
 Follow the QA path from [configuration](../lib/factory_md.py) through
 [dispatch](../lib/dispatch/qa.py) to [collection](../lib/qa_cloud.py).
+The [poller](../lib/poll/source.py) reads `qa.lane.prerequisites` from the
+project's trusted base. Its optional `executables` and `boot_files` lists
+hold command names and repository-relative file paths. Both default to
+empty. Edits on the tested head count as trust changes
+([schema and trust tests](../tests/test_factory_md.py)).
+
 With `qa.allocation`, [the runner policy](../lib/qa_runner_policy.py) selects one
 primary per repository and ticket. Dispatch stores the original draw in
 `jobs.detail.assignment`. The worker traverses `assignment.order` intersected with
