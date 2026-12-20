@@ -1365,25 +1365,51 @@ def _run_locked_batch(
     return record
 
 
-def main(argv: list[str] | None = None) -> int:
+def _add_batch_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("--batch", type=Path, required=True, help="frozen v1 journey batch JSON")
+    subparser.add_argument("--project", help="expected project ID")
+    subparser.add_argument("--as-of", help="inclusive UTC cutoff (defaults to exported_at)")
+    subparser.add_argument("--digest", help="expected colon-grouped input digest")
+
+
+def _read_batch(args: argparse.Namespace) -> Batch:
+    try:
+        text = args.batch.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        raise Refused("unreadable") from None
+    return load_batch(text, project=args.project, as_of=args.as_of, digest=args.digest)
+
+
+def main(argv: list[str] | None = None, catalog: AdapterCatalog = DEFAULT_ADAPTER_CATALOG) -> int:
     parser = argparse.ArgumentParser(description="Offline independent journey verification batch CLI.")
     subparsers = parser.add_subparsers(dest="command", required=True)
     select_parser = subparsers.add_parser(
         "select", help="Select eligible journey verification checks from a frozen batch."
     )
-    select_parser.add_argument("--batch", type=Path, required=True, help="frozen v1 journey batch JSON")
-    select_parser.add_argument("--project", help="expected project ID")
-    select_parser.add_argument("--as-of", help="inclusive UTC cutoff (defaults to exported_at)")
-    select_parser.add_argument("--digest", help="expected colon-grouped input digest")
+    _add_batch_args(select_parser)
+    run_parser = subparsers.add_parser(
+        "run", help="Run offline rehearsal journey verification checks from a frozen batch."
+    )
+    _add_batch_args(run_parser)
+    run_parser.add_argument("--out", metavar="PATH", required=True, help="private output directory")
+    run_parser.add_argument("--rehearsal", action="store_true", help="acknowledge offline rehearsal mode")
+    run_parser.add_argument("--adapter", action="append", metavar="PROJECT=NAME", help="operator adapter binding")
+    run_parser.add_argument("--protocol-version", default=PROTOCOL_VERSION, help="verification protocol version")
     args = parser.parse_args(argv)
     try:
-        try:
-            text = args.batch.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            raise Refused("unreadable") from None
-        batch = load_batch(text, project=args.project, as_of=args.as_of, digest=args.digest)
-        selection = select(batch)
-        out = json.dumps(selection_to_record(selection), sort_keys=True, indent=2, allow_nan=False)
+        batch = _read_batch(args)
+        if args.command == "select":
+            record = selection_to_record(select(batch))
+        else:
+            record = run_batch(
+                batch,
+                out_dir=args.out,
+                rehearsal=args.rehearsal,
+                adapters=args.adapter,
+                catalog=catalog,
+                protocol_version=args.protocol_version,
+            )
+        out = json.dumps(record, sort_keys=True, indent=2, allow_nan=False)
         report.check_output(out)
     except Refused as exc:
         print(f"refused: {exc}", file=sys.stderr)
