@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import sqlite3
 from dataclasses import replace
@@ -6,12 +7,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from lib import account_doctor, lane_limit, usage_readings
+from lib import account_doctor, lane_limit, live_settings, usage_readings
+from lib.device_pool import DevicePool
 from lib.dispatch import jobs as dispatch_jobs
 from lib.dispatch.jobs import QUEUE_DECISION_CHANGES, JobsMixin
 from lib.dispatcher import Dispatcher
 from lib.factory_md import FactoryRouting
-from lib.machines_yml import Account, Device, MachinesConfig
+from lib.machines_yml import Account, Device, MachinesConfig, load_machines_yml
 from lib.queue import JobRequest, _job
 from lib.role_router import KNOWN_HARNESSES, Candidate, RoutingConfig, family_for
 from tests.test_dispatcher import (
@@ -1645,3 +1647,42 @@ def test_basis_adds_no_probes_and_keeps_parity(tmp_path, monkeypatch):
     assert writer == "anthropic" != family_for(route["reviewer"], route["reviewer_model"])[0]
     assert decisions(queue, original.id)[-1][2] == f"{REROUTED} basis=fresh-headroom"
     assert decisions(twin, twin_original.id)[-1][2] == f"{REROUTED} basis=unknown"
+
+
+def test_dispatch_guards_and_account_held_read_live_headroom_floor_without_restart(
+    tmp_path, monkeypatch
+):
+    machines = tmp_path / "machines.yml"
+    base_yaml = (
+        "devices:\n"
+        "  - name: claude\n"
+        "    local: true\n"
+        "    slot_max: 1\n"
+        "    harnesses: {claude: claude-bot}\n"
+    )
+    machines.write_text(base_yaml, encoding="utf-8")
+    os.utime(machines, ns=(10**18, 10**18))
+    loaded, findings = load_machines_yml(machines)
+    assert loaded is not None, findings
+
+    dispatcher, queue, now, _ = _rig(tmp_path, monkeypatch)
+    pool = DevicePool(queue, loaded, machines_path=machines)
+    with queue.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        live_settings.adopted(connection, machines)
+        connection.commit()
+    dispatcher.devices = SimpleNamespace(config=loaded, pool=pool, reconcile=lambda *_: None)
+    headroom(queue, "claude", 0.96, now[0])
+    queued = enqueue(queue, "build", recipient="claude")
+    tracked = ticket()
+
+    guards_before = dispatcher._guards(tracked)
+    assert guards_before is not None and not guards_before("claude").usage_held
+    assert not dispatcher._account_held()(queued)
+
+    machines.write_text("headroom_floor: 0.05\n" + base_yaml, encoding="utf-8")
+    os.utime(machines, ns=(10**18 + 10**9, 10**18 + 10**9))
+
+    guards_after = dispatcher._guards(tracked)
+    assert guards_after is not None and guards_after("claude").usage_held
+    assert dispatcher._account_held()(queued)

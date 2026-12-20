@@ -11,9 +11,11 @@ from pathlib import Path
 
 import pytest
 
-from lib import live_settings
+from lib import live_settings, usage_readings
+from lib.device_pool import DevicePool
 from lib.live_settings import ACCOUNT_CLOSED, CLOSED, AccountSwitch, Live, Switch
 from lib.machines_yml import MachinesConfig, load_machines_yml
+from lib.queue import JobRequest, SQLiteJobQueue
 
 PC = """\
 devices:
@@ -604,3 +606,134 @@ def test_an_adopted_signed_in_on_holds_only_the_devices_the_poller_adopted(
 
     assert live.adopted_account_holds("work", "signed_in_on", ["box"])
     assert not live.adopted_account_holds("work", "signed_in_on", ["box", "pc"])
+
+
+def test_headroom_floor_change_reaches_placement_without_restart(tmp_path: Path) -> None:
+    machines = tmp_path / "machines.yml"
+    loaded = write(machines, accounts_text())
+    queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: 100.0)
+    pool = DevicePool(queue, loaded, machines_path=machines)
+    with queue.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        live_settings.adopted(connection, machines)
+        connection.commit()
+        usage_readings.store(
+            connection,
+            harness="claude",
+            bot="claude-bot",
+            device="box",
+            job_id="probe",
+            account="max-1",
+            readings=[usage_readings.Reading("five_hour", 0.96, 3700, 100.0)],
+        )
+        connection.commit()
+
+    first = queue.enqueue(
+        JobRequest("owner/repo", "1", "build", "claude", "c1", 60),
+        dedupe_key="j1",
+    )
+    assert pool.placement_config().headroom_floor == 0.0
+    placed = pool.claim("claude")
+    assert placed is not None and placed[0].id == first.id
+
+    write(machines, "headroom_floor: 0.05\n" + accounts_text())
+    second = queue.enqueue(
+        JobRequest("owner/repo", "2", "build", "claude", "c2", 60),
+        dedupe_key="j2",
+    )
+    assert pool.config.headroom_floor == 0.0, "the cached pool was not restarted"
+    assert pool.placement_config().headroom_floor == 0.05
+    assert pool.claim("claude") is None, "0.04 headroom is held below the live 0.05 floor"
+
+    write(machines, accounts_text())
+    assert pool.placement_config().headroom_floor == 0.0
+    placed_second = pool.claim("claude")
+    assert placed_second is not None and placed_second[0].id == second.id
+
+    write(machines, "headroom_floor: 0.05\n" + accounts_text())
+    with queue.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        adopted, _ = live_settings.adopted(connection, machines)
+        connection.commit()
+    assert adopted.headroom_floor == 0.05
+    assert adopted.places_by_adopted()
+
+    write(machines, accounts_text())
+    third = queue.enqueue(
+        JobRequest("owner/repo", "3", "build", "claude", "c3", 60),
+        dedupe_key="j3",
+    )
+    assert pool.placement_config().headroom_floor == 0.05, "a widening waits for the poller's adopt"
+    assert pool.claim("claude") is None
+
+    with queue.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        widened, _ = live_settings.adopted(connection, machines)
+        connection.commit()
+    assert widened.headroom_floor == 0.0
+    assert widened.places_by_adopted()
+    assert pool.placement_config().headroom_floor == 0.0
+    placed_third = pool.claim("claude")
+    assert placed_third is not None and placed_third[0].id == third.id
+
+
+def test_headroom_floor_meet_keeps_the_highest_floor_across_sources(
+    tmp_path: Path, db
+) -> None:
+    low, high, settings = checkouts(tmp_path, "low", "high", "settings")
+    loaded = write(low, accounts_text())
+    write(high, "headroom_floor: 0.05\n" + accounts_text())
+    write(settings, "headroom_floor: 0.08\n" + accounts_text())
+
+    adopted_low, _ = adopt(db, low)
+    assert adopted_low.headroom_floor == 0.0
+    assert adopted_low.places_by_adopted()
+
+    narrowed = narrow(db, high)
+    assert narrowed.headroom_floor == 0.05
+    assert not narrowed.places_by_adopted()
+    assert narrowed.placement_config(loaded).headroom_floor == 0.05
+
+    adopted_high, _ = adopt(db, high)
+    assert adopted_high.headroom_floor == 0.05
+    assert adopted_high.places_by_adopted()
+    still_high = narrow(db, low)
+    assert still_high.headroom_floor == 0.05
+    assert still_high.places_by_adopted()
+
+    request(db, settings)
+    pinned, _ = adopt(db, low)
+    assert pinned.headroom_floor == 0.08
+    assert not pinned.places_by_adopted()
+    assert pinned.placement_config(loaded).headroom_floor == 0.08
+
+
+def test_legacy_account_row_without_headroom_floor_keeps_process_floor(
+    tmp_path: Path, db
+) -> None:
+    machines = tmp_path / "machines.yml"
+    loaded_default = write(machines, accounts_text())
+    loaded_configured = write(machines, "headroom_floor: 0.05\n" + accounts_text())
+    adopt(db, machines)
+    (raw_sources,) = db.execute(
+        f"SELECT sources FROM {live_settings.ACCOUNT_TABLE}"
+    ).fetchone()
+    legacy = {
+        path: {"key": entry["key"], "accounts": entry["accounts"]}
+        for path, entry in json.loads(raw_sources).items()
+        if "key" in entry
+    }
+    db.execute(
+        f"UPDATE {live_settings.ACCOUNT_TABLE} SET sources = ?",
+        (json.dumps(legacy),),
+    )
+
+    peeked = live_settings.peek(db)
+
+    assert peeked is not None
+    assert peeked.headroom_floor is None
+    assert peeked.placement_config(loaded_default).headroom_floor == 0.0
+    assert peeked.placement_config(loaded_configured).headroom_floor == 0.05
+
+    backfilled = narrow(db, machines)
+    assert backfilled.headroom_floor == 0.05
