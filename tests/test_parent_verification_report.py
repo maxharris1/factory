@@ -1,10 +1,14 @@
 import copy
 import hashlib
 import json
+import os
 import re
 import socket
 import sqlite3
+import subprocess
 import sys
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import pytest
 
@@ -22,6 +26,7 @@ from lib.initiative_acceptance import acceptance_key, intent_revision
 from lib.initiative_requirements import Initiative, Outcome, ProofMethod, Slice
 from lib.intent_snapshot import freeze
 from lib.journeys import qa_tag
+from lib.markdown_items import MARKDOWN
 from scripts import parent_verification_report as report
 
 
@@ -2350,3 +2355,183 @@ def test_replay_is_byte_identical_across_repeats_and_input_permutations(run, cas
     new_digest = json.loads(permuted)["provenance"]["input_digest"]
     assert new_digest != digest
     assert permuted.replace(new_digest, digest) == out
+
+
+_ROOT = Path(__file__).resolve().parents[1]
+_SCRIPT = _ROOT / "scripts/parent_verification_report.py"
+_DOC = _ROOT / "docs/architecture/parent-verification.md"
+_GUIDE = _ROOT / "knowledge-base/EVALUATIONS.md"
+_OFFLINE_WRAPPER = """
+import runpy, socket, sqlite3, sys
+
+class _BlockedSocket(socket.socket):
+    def __init__(self, *args, **kwargs):
+        raise AssertionError("offline")
+
+def _blocked_db(*args, **kwargs):
+    raise AssertionError("offline")
+
+socket.socket = _BlockedSocket
+sqlite3.connect = _blocked_db
+script = sys.argv.pop(1)
+sys.argv[0] = script
+runpy.run_path(script, run_name="__main__")
+"""
+
+
+def _clean_env(home: Path) -> dict[str, str]:
+    return {
+        **{k: v for k, v in os.environ.items() if k not in ("ORCH_DB", "PYTHONPATH")},
+        "HOME": str(home),
+    }
+
+
+def test_cli_subprocess_offline_reads_export(tmp_path, capsys):
+    export_path = tmp_path / "export.json"
+    export_path.write_text(json.dumps(_full_lifecycle_export()), encoding="utf-8")
+    raw = export_path.read_bytes()
+
+    cmd = [sys.executable, "-I", "-c", _OFFLINE_WRAPPER, str(_SCRIPT), "--export", str(export_path), "--project", "notes"]
+    proc = subprocess.run(cmd, cwd=tmp_path, env=_clean_env(tmp_path), capture_output=True, text=True)
+    assert (proc.returncode, proc.stderr) == (0, "")
+
+    code = report.main(["--export", str(export_path), "--project", "notes"])
+    inproc_out, inproc_err = capsys.readouterr()
+    assert (code, inproc_err) == (0, "")
+    assert proc.stdout == inproc_out
+
+    result = json.loads(proc.stdout)
+    assert result["provenance"]["source_kind"] == "redacted-tracker-export"
+    assert result["provenance"]["mode"] == "offline-read-only"
+    assert result["trace"]["promise"] == "issue#1"
+    assert result["trace"]["first_missing_handoff"] is None
+
+    digest = result["provenance"]["input_digest"]
+    cutoff = "2026-11-29T06:40:00Z"
+    earlier = subprocess.run(
+        [*cmd, "--as-of", cutoff, "--digest", digest],
+        cwd=tmp_path, env=_clean_env(tmp_path), capture_output=True, text=True,
+    )
+    assert (earlier.returncode, earlier.stderr) == (0, "")
+    earlier_result = json.loads(earlier.stdout)
+    assert earlier_result["provenance"]["input_digest"] == digest
+    assert earlier_result["provenance"]["as_of"] == cutoff
+    assert earlier_result["provenance"]["as_of_excluded"] > 0
+    assert earlier_result["trace"]["promise"] == "issue#1"
+    assert earlier_result["trace"]["first_missing_handoff"] is not None
+
+    assert export_path.read_bytes() == raw
+    assert sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*")) == [Path("export.json")]
+
+
+def test_cli_subprocess_plain_invocation(tmp_path):
+    export_path = tmp_path / "export.json"
+    export_path.write_text(json.dumps(_full_lifecycle_export()), encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, "scripts/parent_verification_report.py", "--export", str(export_path), "--project", "notes"],
+        cwd=_ROOT, env=_clean_env(tmp_path), capture_output=True, text=True,
+    )
+    assert (proc.returncode, proc.stderr) == (0, "")
+    result = json.loads(proc.stdout)
+    assert result["provenance"]["mode"] == "offline-read-only"
+    assert result["trace"]["promise"] == "issue#1"
+    assert result["trace"]["first_missing_handoff"] is None
+
+
+@pytest.mark.parametrize("project,mutate,extra_args,reason,injected", [
+    ("other-proj", lambda d: None, (), "project-mismatch", "other-proj"),
+    ("notes", lambda d: d["issues"][0].update(repo="acme/wrong-repo"), (), "project-mismatch", "acme/wrong-repo"),
+    ("notes", lambda d: None, ("--as-of", "2026-12-01T00:00:01Z"), "as-of-after-export", "2026-12-01T00:00:01Z"),
+    ("notes", lambda d: None, ("--digest", "0000000000000000:1111111111111111:2222222222222222:3333333333333333"),
+     "digest-mismatch", "1111111111111111"),
+    ("notes", lambda d: d.update(initiative={"prompt": "secret-prompt-text"}), (), "forbidden-field", "secret-prompt-text"),
+    ("notes", lambda d: d["issues"][0].update(author="person-identity"), (), "forbidden-field", "person-identity"),
+    ("notes", lambda d: d.update(artifacts=[{"object_key": "k", "content": "/home/alice/private/work"}]),
+     (), "unsafe-input", "/home/alice/private/work"),
+    ("notes", lambda d: d.update(artifacts=[{"api_token": "top-secret-token"}]), (), "unsafe-input", "top-secret-token"),
+    ("notes", None, (), "unreadable", "missing-secret-export.json"),
+])
+def test_cli_subprocess_refusals(tmp_path, project, mutate, extra_args, reason, injected):
+    if mutate is None:
+        export_path = tmp_path / injected
+    else:
+        data = _export()
+        mutate(data)
+        export_path = tmp_path / "private-export.json"
+        export_path.write_text(json.dumps(data), encoding="utf-8")
+
+    proc = subprocess.run(
+        [sys.executable, str(_SCRIPT), "--export", str(export_path), "--project", project, *extra_args],
+        cwd=tmp_path, env=_clean_env(tmp_path), capture_output=True, text=True,
+    )
+    assert proc.returncode == 2
+    assert proc.stdout == ""
+    assert proc.stderr == f"refused: {reason}\n"
+    assert str(tmp_path) not in proc.stderr
+    assert injected not in proc.stderr
+
+
+def _markdown_links(page: Path) -> list[str]:
+    hrefs: list[str] = []
+    for token in MARKDOWN.parse(page.read_text(encoding="utf-8")):
+        for inline in token.children or ():
+            if inline.type == "link_open":
+                href = inline.attrGet("href") or ""
+                if href:
+                    hrefs.append(href)
+    return hrefs
+
+
+def test_architecture_doc_documents_cli_contract():
+    doc = _DOC.read_text(encoding="utf-8")
+    script_src = _SCRIPT.read_text(encoding="utf-8")
+
+    reasons = set(re.findall(r'Refused\("([^"]+)"\)', script_src))
+    assert reasons
+    for reason in sorted(reasons):
+        assert f"`{reason}`" in doc, reason
+
+    flags = set(re.findall(r'add_argument\("(--[^"]+)"', script_src))
+    assert flags == {"--export", "--project", "--as-of", "--digest"}
+    for flag in sorted(flags):
+        assert flag in doc, flag
+
+    for key in sorted(report._PROVENANCE):
+        assert f"`{key}`" in doc, key
+    for field in sorted(report._FORBIDDEN):
+        assert f"`{field}`" in doc, field
+    for kind in ("synthetic-fixture", "redacted-tracker-export"):
+        assert f"`{kind}`" in doc, kind
+    for field in ("promise", "first_gap", "first_missing_handoff", "as_of_excluded", "input_digest"):
+        assert f"`{field}`" in doc, field
+    assert "\n## Out of scope\n" in doc
+
+    hrefs = _markdown_links(_DOC)
+    assert hrefs
+    for href in hrefs:
+        url = urlsplit(href)
+        assert not url.scheme and not url.netloc, href
+        if not url.path:
+            continue
+        relative = Path(unquote(url.path))
+        target = (_DOC.parent / relative).resolve()
+        assert not relative.is_absolute() and target.is_relative_to(_ROOT), href
+        assert target.is_file(), href
+
+
+def test_evaluation_guide_links_parent_verification_doc():
+    guide = _GUIDE.read_text(encoding="utf-8")
+    sections = dict(section.split("\n", 1) for section in guide.split("\n## ")[1:])
+    section = sections["How do we check a frozen parent export?"]
+    for rel in (
+        "../docs/architecture/parent-verification.md",
+        "../scripts/parent_verification_report.py",
+        "../tests/test_parent_verification_report.py",
+    ):
+        assert f"]({rel})" in section, rel
+        assert (_GUIDE.parent / rel).resolve().is_file(), rel
+
+    doc_hrefs = _markdown_links(_DOC)
+    guide_links = [h for h in doc_hrefs if urlsplit(h).path == "../../knowledge-base/EVALUATIONS.md"]
+    assert guide_links
+    assert (_DOC.parent / "../../knowledge-base/EVALUATIONS.md").resolve().is_file()
