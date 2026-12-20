@@ -188,6 +188,12 @@ for the same event must share a base revision. Only one can complete the
 event, and that completion gives no production credit. The [roundtrip
 tests](../tests/test_journey_exchange.py) cover retries and parallel assignments.
 
+The [import command](../scripts/journey_exchange.py) locks the output directory
+and checks the returned submission against the sealed assignment on every call.
+It retries an interrupted start. Once a pair has a finished row, even for an
+incomplete replay, [repeat imports](../tests/test_journey_exchange.py) return
+`already-imported` and the saved result without replaying or awarding credit again.
+
 ## How do we compare the verification pilot with earlier work?
 
 Freeze the [pilot cohort](../docs/architecture/verification-pilot.md) before

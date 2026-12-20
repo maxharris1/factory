@@ -2276,7 +2276,13 @@ def test_import_binds_full_submission_and_cli_summary(tmp_path, offline, capsys)
         for proof_entry in envelope["proofs"].values():
             assert proof_entry["content_base64"] not in captured.out
 
-        summary = json.loads(captured.out)
+        result = json.loads(captured.out)
+        assert result["status"] == "imported"
+        assert result["finished"].keys() == journey_exchange._EXCHANGE_FINISHED_FIELDS
+        assert result["finished"]["assignment_id"] == assignment_id
+        assert journey_exchange.main(argv) == 0
+        assert json.loads(capsys.readouterr().out) == {**result, "status": "already-imported"}
+        summary = result["submission"]
         assert summary == journey_exchange.bound_to_record(bound)
         assert not (_collect_keys(summary) & journey_exchange._SELF_REPORT_KEYS)
         assert summary["version"] == journey_exchange.EXCHANGE_VERSION
@@ -2659,10 +2665,13 @@ def test_import_cli_uses_output_safe_proof_ids_for_runner_receipts(tmp_path, off
     assert captured.err == ""
     check_output(captured.out)
     assert not _UNGROUPED_HEX.search(captured.out)
-    for raw_ref in (obs_ref, step_ref, private_path_ref, secret_key_ref, opaque_ref):
+    assert str(tmp_path) not in captured.out
+    for raw_ref in bound.proofs:
         assert raw_ref not in captured.out
 
-    summary = json.loads(captured.out)
+    result = json.loads(captured.out)
+    assert result["status"] == "imported"
+    summary = result["submission"]
     assert summary == journey_exchange.bound_to_record(bound)
     expected_ids = {ref: f"proof-{idx}" for idx, ref in enumerate(sorted(bound.proofs), start=1)}
     assert set(summary["proofs"]) == set(expected_ids.values())
@@ -3509,3 +3518,148 @@ def test_exchange_ledger_roundtrip_refuses_unsafe_paths(tmp_path, offline):
     assert path.read_bytes() == b"unchanged"
     assert not (real / "fresh").exists()
     assert not (tmp_path / "missing").exists()
+
+
+@pytest.fixture
+def exchange_import(tmp_path, offline):
+    ctx = _exported(tmp_path)
+    assignment = ctx["sealed"]["assignments"][0]
+    args = {key: ctx[key] for key in ("batch", "checkout", "out_dir", "verify_skill")}
+    args["rehearsal"] = True
+    verified = journey_exchange.verify_assignment(**args, assignment_id=assignment["assignment_id"])
+    args["expected_assignment_id"] = assignment["assignment_id"]
+    args["envelope"] = _full_submission_envelope(verified)
+    return ctx, args, ctx["out_dir"] / "exchange.jsonl"
+
+
+@pytest.mark.parametrize("orphan,missing", [(False, False), (True, False), (False, True)])
+def test_exchange_ledger_import_submission_records_once(exchange_import, monkeypatch, orphan, missing):
+    ctx, args, path = exchange_import
+    assignment = ctx["sealed"]["assignments"][0]
+    identity = {key: assignment[key] for key in ("event_id", "assignment_id", "protocol", "base", "head")}
+    if orphan:
+        journey_exchange.append_exchange_ledger(path, _exchange_started(**identity))
+    if missing:
+        args["envelope"]["report"]["dependencies"]["db"] = "missing"
+
+    replay = journey_exchange.replay_submission
+    outcomes = []
+
+    def record_replay(bound, **kwargs):
+        with pytest.raises(Refused, match="^output-busy$"):
+            journey_exchange.import_submission(**args)
+        outcomes.append(replay(bound, **kwargs))
+        return outcomes[-1]
+
+    monkeypatch.setattr(journey_exchange, "replay_submission", record_replay)
+    result = journey_exchange.import_submission(**args)
+    assert result["status"] == "imported"
+    replayed, = outcomes
+    outcome = replayed.outcome
+    assert outcome.verdict == ("unavailable(db)" if missing else "supported")
+    assert outcome.completed == (not missing)
+    assert (outcome.artifacts_verified > 0) == (not missing)
+    assert all(credit.credited == (not missing) for credit in replayed.credits)
+    attempt = 2 if orphan else 1
+    started = _exchange_started(**identity, attempt=attempt)
+    finished = _exchange_finished(
+        **identity, attempt=attempt, packet_sha256=assignment["packet_sha256"],
+        verifier=assignment["verifier"], builder=assignment["builder"],
+        completed=outcome.completed, complete=outcome.complete,
+        verdict=outcome.verdict, attribution=outcome.attribution,
+        unavailable=list(outcome.unavailable), incomplete_reasons=list(outcome.incomplete_reasons),
+        simulated=list(replayed.simulated), receipts_verified=outcome.artifacts_verified,
+        obligations=[dataclasses.asdict(credit) for credit in replayed.credits],
+    )
+    assert result["finished"] == finished
+    original = path.read_bytes()
+    rows = [json.loads(line) for line in original.splitlines()]
+    assert rows == ([_exchange_started(**identity)] if orphan else []) + [started, finished]
+    assert journey_exchange.import_submission(**args) == {**result, "status": "already-imported"}
+    assert path.read_bytes() == original
+    assert len(outcomes) == 1
+
+
+def test_exchange_ledger_import_submission_refuses_busy_mismatch_and_corrupt(exchange_import, tmp_path):
+    ctx, args, path = exchange_import
+    assignment = ctx["sealed"]["assignments"][0]
+    with pytest.raises(Refused, match="^rehearsal-required$"):
+        journey_exchange.import_submission(**{**args, "rehearsal": False})
+    with pytest.raises(Refused, match="^missing-assignments$"):
+        journey_exchange.import_submission(**{**args, "out_dir": tmp_path / "missing"})
+    fd = os.open(ctx["out_dir"], os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(Refused, match="^output-busy$"):
+            journey_exchange.import_submission(**args)
+    finally:
+        os.close(fd)
+    assert not path.exists()
+
+    other = {"event_id": assignment["event_id"], "base": assignment["base"]}
+    start = _exchange_started(**other)
+
+    def line(row):
+        return json.dumps(row).encode() + b"\n"
+
+    for reason, data in (
+        ("project-mismatch", line(dict(start, project="other"))),
+        ("base-mismatch", line(dict(start, base=_EXCHANGE_BASE))),
+        ("event-completed", line(start) + line(_exchange_finished(**other))),
+        ("invalid-ledger", line(dict(start, extra=True))),
+        ("invalid-ledger", b"{garbage\n"),
+        ("invalid-ledger", line(start).rstrip()),
+    ):
+        path.write_bytes(data)
+        with pytest.raises(Refused, match=f"^{reason}$"):
+            journey_exchange.import_submission(**args)
+        assert path.read_bytes() == data
+    assert not (ctx["out_dir"] / "artifacts").exists()
+
+
+def test_exchange_ledger_import_submission_refuses_directory_alias(exchange_import, tmp_path):
+    ctx, args, path = exchange_import
+    alias = tmp_path / "alias"
+    alias.symlink_to(ctx["out_dir"], target_is_directory=True)
+    with pytest.raises(Refused, match="^unsafe-output-dir$"):
+        journey_exchange.import_submission(**dict(args, out_dir=alias))
+    assert not path.exists()
+
+
+def test_exchange_ledger_import_submission_binds_first(exchange_import, tmp_path, capsys):
+    ctx, args, path = exchange_import
+    batch_file = tmp_path / "batch.json"
+    batch_file.write_text(json.dumps(ctx["raw"]), encoding="utf-8")
+    return_file = tmp_path / "return.json"
+    argv = [
+        "import", "--batch", str(batch_file), "--checkout", str(ctx["checkout"]),
+        "--out", str(ctx["out_dir"]), "--return", str(return_file), "--rehearsal",
+        "--verify-skill", "skills/verify-shop/SKILL.md", "--assignment", args["expected_assignment_id"],
+    ]
+    envelope = args["envelope"]
+    tampered = json.loads(json.dumps(envelope))
+    tampered["proofs"]["shots/end.png"]["sha256"] = "0" * 64
+    missing = json.loads(json.dumps(envelope))
+    del missing["proofs"]["shots/end.png"]
+    swapped = dict(envelope, assignment_id=ctx["sealed"]["assignments"][1]["assignment_id"])
+    for state in ("empty", "imported", "corrupt"):
+        if state == "imported":
+            journey_exchange.import_submission(**args)
+        if state == "corrupt":
+            path.write_bytes(b"not json\n")
+        original = path.read_bytes() if path.exists() else None
+        for bad, reason in (
+            (tampered, "missing-source-bytes"),
+            (missing, "missing-source-bytes"),
+            (swapped, "swapped-submission"),
+            (dict(envelope, verdict="supported"), "self-report"),
+            ({"project": journey_verify.CONTROL_PROJECT}, "synthetic-control"),
+        ):
+            with pytest.raises(Refused, match=f"^{reason}$"):
+                journey_exchange.import_submission(**{**args, "envelope": bad})
+            return_file.write_text(json.dumps(bad), encoding="utf-8")
+            assert journey_exchange.main(argv) == 2
+            captured = capsys.readouterr()
+            assert not captured.out
+            assert captured.err.strip() == f"refused: {reason}"
+            assert (path.read_bytes() if path.exists() else None) == original
