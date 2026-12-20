@@ -823,9 +823,19 @@ def _incomplete_reasons(
     reasons.update(f"refused:{refusal.reason}" for refusal in assessment.refused)
     if reasons:
         return tuple(sorted(reasons))
-    if not result.complete and not any(finding.status == "unrepeated" for finding in assessment.findings):
+    if not any(finding.status == "unrepeated" for finding in assessment.findings):
         return ("incomplete",)
     return ("unrepeated",)
+
+
+def _is_clean_subject_attempt(attempt: journey_run.Attempt) -> bool:
+    return (
+        attempt.status == "passed"
+        and not attempt.material_failure
+        and attempt.persisted not in ("broken", "unproven")
+        and not any(effect.failed for effect in attempt.effects)
+        and not attempt.environment.simulated
+    )
 
 
 def _map_run_result(result: journey_run.RunResult) -> EntryOutcome:
@@ -904,18 +914,34 @@ def _map_run_result(result: journey_run.RunResult) -> EntryOutcome:
             artifacts_verified=artifacts_verified,
         )
 
+    subject_attempts = [attempt for attempt in result.attempts if attempt.role == "subject"]
     all_attempts_passed = all(attempt.status == "passed" for attempt in result.attempts)
+    clean_subject_attempts = (
+        bool(subject_attempts)
+        and result.first_failure is None
+        and all(_is_clean_subject_attempt(attempt) for attempt in subject_attempts)
+    )
     unrepeated_supported = (
-        bool(assessment.findings)
-        and bool(result.attempts)
-        and all(finding.status in ("passed", "unrepeated") for finding in assessment.findings)
+        all(
+            finding.status in ("passed", "unrepeated") and not finding.material
+            for finding in assessment.findings
+        )
         and all(
-            attempt.artifacts and all(artifact.status == "verified" for artifact in attempt.artifacts)
+            attempt.artifacts
+            and all(
+                artifact.status == "verified" and artifact.verification.status == "verified"
+                for artifact in attempt.artifacts
+            )
             for attempt in result.attempts
         )
     )
-    if result.complete and not assessment.refused and all_attempts_passed and (
-        assessment.outcome == "verified" or unrepeated_supported
+    if (
+        result.complete
+        and not assessment.refused
+        and bool(assessment.findings)
+        and all_attempts_passed
+        and clean_subject_attempts
+        and (assessment.outcome == "verified" or unrepeated_supported)
     ):
         return EntryOutcome(
             verdict="supported",

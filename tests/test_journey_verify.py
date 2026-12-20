@@ -1067,6 +1067,10 @@ def _attempt(
     role="subject",
     arm="control",
     index=1,
+    effects=(),
+    persisted=None,
+    material_failure=False,
+    simulated=(),
 ):
     if artifacts is None:
         artifacts = (_artifact(),) if status == "passed" else ()
@@ -1074,17 +1078,19 @@ def _attempt(
         arm=arm,
         index=index,
         steps=("open-cart",),
-        effects=(),
+        effects=tuple(effects),
         elapsed_seconds=0.1,
         status=status,
         revision=SUBJECT.head if role == "subject" else SUBJECT.base,
         intent_revision="1" * 16,
-        environment=journey_run.RunEnvironment("local-browser", ("read",)),
+        environment=journey_run.RunEnvironment("local-browser", ("read",), simulated=tuple(simulated)),
         before={},
         after={},
         artifacts=tuple(artifacts),
         unavailable=tuple(unavailable),
+        persisted=persisted,
         role=role,
+        material_failure=material_failure,
     )
 
 
@@ -1238,6 +1244,73 @@ def _assessment(outcome, findings, refused=()):
             EntryOutcome("inconclusive", False, True, incomplete_reasons=("refused:replay",), artifacts_verified=1),
         ),
         (
+            "supported-unrepeated-persisted-held",
+            journey_run.RunResult(
+                (_attempt(persisted="held"),),
+                complete=True,
+                assessment=_assessment("inconclusive", (_finding("unrepeated"),)),
+            ),
+            EntryOutcome("supported", True, True, artifacts_verified=1),
+        ),
+        (
+            "inconclusive-material-failure-unproven-retry",
+            journey_run.RunResult(
+                (
+                    _attempt(index=1, persisted="broken", material_failure=True),
+                    _attempt(index=2, persisted="unproven"),
+                ),
+                complete=True,
+                first_failure=_attempt(index=1, persisted="broken", material_failure=True),
+                assessment=_assessment("inconclusive", (_finding("unrepeated"),)),
+            ),
+            EntryOutcome("inconclusive", False, True, incomplete_reasons=("unrepeated",), artifacts_verified=2),
+        ),
+        (
+            "inconclusive-unproven-persistence",
+            journey_run.RunResult(
+                (_attempt(persisted="unproven"),),
+                complete=True,
+                assessment=_assessment("inconclusive", (_finding("unrepeated"),)),
+            ),
+            EntryOutcome("inconclusive", False, True, incomplete_reasons=("unrepeated",), artifacts_verified=1),
+        ),
+        (
+            "inconclusive-failed-effect",
+            journey_run.RunResult(
+                (_attempt(effects=(journey_run.Effect("local-write", "err", failed=True),)),),
+                complete=True,
+                assessment=_assessment("inconclusive", (_finding("unrepeated"),)),
+            ),
+            EntryOutcome("inconclusive", False, True, incomplete_reasons=("unrepeated",), artifacts_verified=1),
+        ),
+        (
+            "inconclusive-simulated-unrepeated",
+            journey_run.RunResult(
+                (_attempt(simulated=("local-browser",)),),
+                complete=True,
+                assessment=_assessment("inconclusive", (_finding("unrepeated"),)),
+            ),
+            EntryOutcome("inconclusive", False, True, incomplete_reasons=("unrepeated",), artifacts_verified=1),
+        ),
+        (
+            "inconclusive-base-only-unrepeated",
+            journey_run.RunResult(
+                (_attempt(role="base"),),
+                complete=True,
+                assessment=_assessment("inconclusive", (_finding("unrepeated"),)),
+            ),
+            EntryOutcome("inconclusive", False, True, incomplete_reasons=("unrepeated",), artifacts_verified=1),
+        ),
+        (
+            "inconclusive-verified-with-dirty-attempt",
+            journey_run.RunResult(
+                (_attempt(index=1, persisted="held"), _attempt(index=2, persisted="unproven")),
+                complete=True,
+                assessment=_assessment("verified", (_finding("passed"),)),
+            ),
+            EntryOutcome("inconclusive", False, True, incomplete_reasons=("incomplete",), artifacts_verified=2),
+        ),
+        (
             "inconclusive-no-arms",
             journey_run.RunResult((), complete=False, assessment=None),
             EntryOutcome("inconclusive", False, False, incomplete_reasons=("no-arms",)),
@@ -1257,3 +1330,115 @@ def test_map_run_result_covers_every_verdict(name, run_result, expected):
         EntryOutcome(verdict="x", completed=True, complete=True, scope="challenge")
     with pytest.raises(TypeError):
         EntryOutcome(verdict="x", completed=True, complete=True, rehearsal=False)
+
+
+def test_map_run_result_rejects_failed_write_with_unproven_retry_and_keeps_clean_write_supported(tmp_path):
+    intent = _make_intent()
+    case = _make_case(intent)
+    view, _ = journey_case.blind(
+        case,
+        journey_case.Environment(permitted=("local",), fixtures=("network-fault",)),
+        journey_case.Claims(),
+    )
+    plan = _make_challenge(write=True)
+
+    class _WriteSession:
+        def __init__(self, arm_num: int, counts: dict[int, int | None], overrides: dict[int, int | None]):
+            self._arm_num = arm_num
+            self._counts = counts
+            self._overrides = overrides
+
+        def reset(self) -> None:
+            self._counts[self._arm_num] = 0
+
+        def read_state(self) -> dict[str, object]:
+            return {"persisted_count": self._counts.get(self._arm_num, 0)}
+
+        def perform(self, step: str) -> journey_run.Effect:
+            self._counts[self._arm_num] = self._overrides.get(self._arm_num, 1)
+            return journey_run.Effect("local-write", f"did {step}", artifact=b"proof")
+
+        def release(self) -> None:
+            return None
+
+    class _WriteAdapter:
+        name = "primary"
+        isolated = True
+        effects = frozenset({"read", "local-write"})
+
+        def __init__(self, overrides: dict[int, int | None]):
+            self._overrides = overrides
+            self._counts: dict[int, int | None] = {}
+            self._opened = 0
+
+        def open(self, target, fixtures, brief):
+            self._opened += 1
+            return _WriteSession(self._opened, self._counts, self._overrides)
+
+    def _run_with(overrides: dict[int, int | None], store_name: str) -> journey_run.RunResult:
+        ticks = iter(float(i) for i in range(1, 100))
+        req = journey_run.RunRequest(
+            case=case,
+            view=view,
+            plan=plan,
+            subject=SUBJECT,
+            projects=PROJECTS,
+            adapter="primary",
+            verifier=VERIFIER_ID,
+            author="builder-bot",
+            clock=lambda: next(ticks),
+            snapshot=intent,
+            store=FileStore(tmp_path / store_name),
+            now=lambda: 1_700_000_000,
+        )
+        return journey_run.run(req, journey_run.Registry.from_adapters((_WriteAdapter(overrides),)))
+
+    failed_then_unproven = _run_with({1: 2, 2: None}, "store-failed")
+    assert failed_then_unproven.complete is True
+    assert failed_then_unproven.first_failure is not None
+    assert failed_then_unproven.attempts[0].material_failure is True
+    assert failed_then_unproven.attempts[1].persisted == "unproven"
+    bad_outcome = _map_run_result(failed_then_unproven)
+    assert bad_outcome == EntryOutcome(
+        verdict="inconclusive",
+        completed=False,
+        complete=True,
+        incomplete_reasons=("unrepeated",),
+        artifacts_verified=sum(len(a.artifacts) for a in failed_then_unproven.attempts),
+    )
+
+    clean_write = _run_with({}, "store-clean")
+    assert clean_write.complete is True
+    assert clean_write.first_failure is None
+    good_outcome = _map_run_result(clean_write)
+    assert good_outcome == EntryOutcome(
+        verdict="supported",
+        completed=True,
+        complete=True,
+        artifacts_verified=sum(len(a.artifacts) for a in clean_write.attempts),
+    )
+
+    ledger = tmp_path / "out" / "ledger.jsonl"
+    eid_bad = ":".join(["a" * 16] * 4)
+    eid_good = ":".join(["b" * 16] * 4)
+    for eid, outcome in ((eid_bad, bad_outcome), (eid_good, good_outcome)):
+        append_ledger(ledger, _ledger_started(eid, 1))
+        append_ledger(
+            ledger,
+            _ledger_finished(
+                eid,
+                1,
+                completed=outcome.completed,
+                complete=outcome.complete,
+                verdict=outcome.verdict,
+                attribution=outcome.attribution,
+                unavailable=list(outcome.unavailable),
+                incomplete_reasons=list(outcome.incomplete_reasons),
+                artifacts_verified=outcome.artifacts_verified,
+            ),
+        )
+    state = load_ledger(ledger, project="shop")
+    assert eid_bad not in state.completed
+    assert state.incomplete_attempts[eid_bad] == (1,)
+    assert eid_good in state.completed and state.completed[eid_good]["verdict"] == "supported"
+    assert eid_good not in state.incomplete_attempts
