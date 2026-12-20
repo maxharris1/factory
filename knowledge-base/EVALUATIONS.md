@@ -39,8 +39,13 @@ cannot be `verified`. Receipt prose never stands in for a dependency run.
 
 Run `python3 scripts/parent_verification_report.py --export export.json --project notes`
 with the expected project ID. The [offline check](../scripts/parent_verification_report.py)
-reports provenance at the export time. Save `provenance.input_digest` and pass
-it back with `--digest` to check a later run against the same input. The
+defaults to the export time. Use `--as-of 2026-11-30T12:00:00Z` to include
+events through an earlier UTC cutoff. The check refuses a cutoff after the
+export. `provenance.as_of_excluded` counts each list entry created or observed
+after the cutoff once, plus each close or merge undone on retained records.
+
+Save `provenance.input_digest` and pass it back with `--digest` to check the
+same full export at any cutoff. The
 [export tests](../tests/test_parent_verification_report.py) show that reordering
 JSON keys preserves the digest and editing a comment changes it.
 
