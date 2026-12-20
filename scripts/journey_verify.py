@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -50,7 +51,9 @@ HoldReason = Literal["pending-implementation", "no-scenarios", "duplicate-event"
 T = TypeVar("T")
 _RAW_HEX = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _ARTIFACT_KEY = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
-_LEDGER_STARTED_FIELDS = frozenset({"version", "event", "project", "event_id", "attempt", "protocol", "head"})
+_LEDGER_STARTED_FIELDS = frozenset(
+    {"version", "event", "project", "event_id", "attempt", "protocol", "base", "head"}
+)
 _LEDGER_FINISHED_FIELDS = frozenset({
     "version",
     "event",
@@ -781,6 +784,7 @@ class LedgerState:
     incomplete_attempts: Mapping[str, tuple[int, ...]]
     next_attempts: Mapping[str, int]
     records: int = 0
+    bases: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.project is not None:
@@ -793,6 +797,7 @@ class LedgerState:
         object.__setattr__(self, "completed", frozen_completed)
         object.__setattr__(self, "incomplete_attempts", frozen_incomplete)
         object.__setattr__(self, "next_attempts", frozen_next)
+        object.__setattr__(self, "bases", MappingProxyType(dict(self.bases)))
 
 
 @dataclass(frozen=True)
@@ -1045,7 +1050,6 @@ def _validate_ledger_record(raw: object) -> dict[str, object]:
         if record.keys() != _LEDGER_STARTED_FIELDS:
             raise Refused("invalid-ledger")
         protocol = record["protocol"]
-        head = record["head"]
         if (
             not isinstance(protocol, str)
             or not protocol
@@ -1053,8 +1057,9 @@ def _validate_ledger_record(raw: object) -> dict[str, object]:
             or not protocol.isprintable()
         ):
             raise Refused("invalid-ledger")
-        if not isinstance(head, str) or _GROUPED_SHA1.fullmatch(head) is None:
-            raise Refused("invalid-ledger")
+        for revision in (record["base"], record["head"]):
+            if not isinstance(revision, str) or _GROUPED_SHA1.fullmatch(revision) is None:
+                raise Refused("invalid-ledger")
         return record
 
     if event == "finished":
@@ -1165,6 +1170,7 @@ def load_ledger(path: Path, *, project: str | None = None) -> LedgerState:
     open_attempt: dict[str, int] = {}
     completed: dict[str, dict[str, object]] = {}
     incomplete: dict[str, list[int]] = {}
+    bases: dict[str, str] = {}
     count = 0
 
     for line in lines:
@@ -1194,6 +1200,8 @@ def load_ledger(path: Path, *, project: str | None = None) -> LedgerState:
         if record["event"] == "started":
             if eid in completed or attempt != last_attempt.get(eid, 0) + 1:
                 raise Refused("invalid-ledger")
+            if bases.setdefault(eid, str(record["base"])) != record["base"]:
+                raise Refused("invalid-ledger")
             if eid in open_attempt:
                 incomplete.setdefault(eid, []).append(open_attempt.pop(eid))
             last_attempt[eid] = attempt
@@ -1217,6 +1225,7 @@ def load_ledger(path: Path, *, project: str | None = None) -> LedgerState:
         {eid: tuple(attempts) for eid, attempts in incomplete.items()},
         next_attempts,
         count,
+        bases,
     )
 
 
@@ -1271,7 +1280,37 @@ def run_batch(
     bindings = adapters if isinstance(adapters, Mapping) else parse_adapter_bindings(adapters)
     registered = resolve_adapter(batch.project, bindings, catalog)
     selection = select(batch, protocol_version=protocol_version)
+    out.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(out, 0o700)
+    lock_fd = os.open(out, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("output-busy") from None
+        return _run_locked_batch(
+            batch, selection, store, registered, ledger_path, results_path, clock=clock, now=now
+        )
+    finally:
+        os.close(lock_fd)
+
+
+def _run_locked_batch(
+    batch: Batch,
+    selection: Selection,
+    store: FileStore,
+    registered: RegisteredAdapter | None,
+    ledger_path: Path,
+    results_path: Path,
+    *,
+    clock: Callable[[], float],
+    now: Callable[[], int],
+) -> dict:
     ledger = load_ledger(ledger_path, project=batch.project)
+    for entry in selection.entries:
+        recorded = ledger.bases.get(str(entry.event_id))
+        if entry.status == "eligible" and recorded not in (None, _group_hex(str(entry.candidate.base))):
+            raise Refused("base-mismatch")
 
     record = selection_to_record(selection)
     tally = {"executed": 0, "already-finished": 0, "missing-adapter": 0}
@@ -1295,7 +1334,8 @@ def run_batch(
             attempt = ledger.next_attempts.get(eid, 1)
             append_ledger(ledger_path, {
                 "version": LEDGER_VERSION, "event": "started", "project": batch.project, "event_id": eid,
-                "attempt": attempt, "protocol": entry.protocol, "head": _group_hex(str(entry.candidate.head)),
+                "attempt": attempt, "protocol": entry.protocol, "base": _group_hex(str(entry.candidate.base)),
+                "head": _group_hex(str(entry.candidate.head)),
             })
             outcome = execute_entry(entry, registered, store, projects=batch.projects, clock=clock, now=now)
             finished = _finished_record(eid, attempt, batch.project, outcome)

@@ -7,6 +7,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 from dataclasses import replace
 from pathlib import Path
 
@@ -870,6 +871,7 @@ def _ledger_started(eid: str, attempt: int = 1, project: str = "shop", **overrid
         "event_id": eid,
         "attempt": attempt,
         "protocol": f"{PROTOCOL_VERSION}:" + ":".join(["a" * 16] * 4),
+        "base": ":".join(["a" * 8] * 5),
         "head": ":".join(["b" * 8] * 5),
         **overrides,
     }
@@ -1795,3 +1797,80 @@ def test_new_head_gets_fresh_verification(tmp_path, offline):
     (again,) = _run_batch(old, out, adapter)["entries"]
     assert (again["execution"], again["event_id"]) == ("already-finished", first["event_id"])
     assert len(adapter.opens) == opens
+
+
+def test_concurrent_run_on_same_out_dir_is_refused_and_never_repeats_a_check(tmp_path, offline):
+    raw = _batch(_verified_candidate(), _verified_candidate(parent="7002"))
+    out = tmp_path / "out"
+    paused, release = threading.Event(), threading.Event()
+
+    def hold_first_open(target):
+        if not paused.is_set():
+            paused.set()
+            release.wait(10)
+
+    first_adapter = _RunAdapter(on_open=hold_first_open)
+    outcome = {}
+
+    def run_first():
+        try:
+            outcome["result"] = _run_batch(raw, out, first_adapter)
+        except BaseException as exc:
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run_first)
+    worker.start()
+    try:
+        assert paused.wait(10)
+        second_adapter = _RunAdapter()
+        with pytest.raises(Refused, match="^output-busy$"):
+            _run_batch(raw, out, second_adapter)
+        assert second_adapter.opens == []
+    finally:
+        release.set()
+        worker.join(10)
+    assert "error" not in outcome
+    assert outcome["result"]["counts"]["completed"] == 2
+    baseline = _RunAdapter()
+    _run_batch(raw, tmp_path / "baseline", baseline)
+    assert sorted(brief.case_ref for _, _, brief in first_adapter.opens) == sorted(
+        brief.case_ref for _, _, brief in baseline.opens
+    )
+    events = [(json.loads(line)["event"], json.loads(line)["attempt"]) for line in _ledger_lines(out)]
+    assert events == [("started", 1), ("finished", 1)] * 2
+
+    again_adapter = _RunAdapter()
+    again = _run_batch(raw, out, again_adapter)
+    assert again["counts"]["already_finished"] == 2 and again_adapter.opens == []
+
+
+def test_changed_base_never_reuses_a_finished_comparison(tmp_path, offline):
+    def perform(target, step):
+        return journey_run.Effect("read", step, artifact=b"proof", failed=target.revision != SUBJECT.base)
+
+    out = tmp_path / "out"
+    old = _batch(_verified_candidate())
+    new = _batch(_verified_candidate(subject=replace(SUBJECT, base="d" * 40)))
+    (first,) = _run_batch(old, out, _RunAdapter(perform=perform))["entries"]
+    assert first["execution"] == "executed"
+    assert json.loads(_ledger_lines(out)[0])["base"] == first["base"]
+    lines, results = _ledger_lines(out), (out / "results.json").read_bytes()
+
+    adapter = _RunAdapter(perform=perform)
+    with pytest.raises(Refused, match="^base-mismatch$"):
+        _run_batch(new, out, adapter)
+    assert adapter.opens == [] and _ledger_lines(out) == lines
+    assert (out / "results.json").read_bytes() == results
+
+    (same,) = _run_batch(old, out, adapter)["entries"]
+    assert (same["execution"], same["attribution"]) == ("already-finished", first["attribution"])
+    assert adapter.opens == []
+    (fresh,) = _run_batch(new, tmp_path / "fresh", adapter)["entries"]
+    assert fresh["execution"] == "executed" and fresh["base"] != first["base"]
+
+    eid = first["event_id"]
+    mixed = tmp_path / "mixed.jsonl"
+    append_ledger(mixed, _ledger_started(eid, 1))
+    append_ledger(mixed, _ledger_started(eid, 2, base=":".join(["d" * 8] * 5)))
+    with pytest.raises(Refused, match="^invalid-ledger$"):
+        load_ledger(mixed, project="shop")
