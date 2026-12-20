@@ -143,11 +143,17 @@ def _index(project: str, records: Iterable[Mapping]) -> dict[str, tuple[Mapping,
             event = entry.get("event_id")
             if entry.get("status") == "duplicate" or not event:
                 continue
-            if event not in rows or not rows[event][1].get("completed"):
+            current = rows.get(event)
+            if current and current[1].get("completed") and entry.get("completed"):
+                if _outcome(entry) != _outcome(current[1]):
+                    raise _refuse("conflicting-event", f"{event} finished twice with different outcomes")
+            if current is None or _rank(provenance, entry) > _rank(*current):
                 rows[event] = (provenance, entry)
-            elif entry.get("completed") and _outcome(entry) != _outcome(rows[event][1]):
-                raise _refuse("conflicting-event", f"{event} finished twice with different outcomes")
     return rows
+
+
+def _rank(provenance: Mapping, entry: Mapping) -> tuple[bool, bool]:
+    return bool(entry.get("completed")), _production(provenance, entry)
 
 
 def _outcome(entry: Mapping) -> tuple:
@@ -230,7 +236,8 @@ def _assess(
     outcomes = {outcome.id: outcome for outcome in initiative.outcomes}
     methods = {method.id: method.method for method in initiative.proof_methods}
     row = report(entry.promise, now=now)
-    counted = [item for item in evidence if item.production and item.status == "matched"]
+    owned = initiative.id == entry.promise.initiative_id
+    counted = [item for item in evidence if owned and item.production and item.status == "matched"]
     contradictions = []
     for item in counted:
         if item.verdict != "contradicted":

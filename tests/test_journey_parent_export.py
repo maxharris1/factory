@@ -239,3 +239,34 @@ def test_integrate_control_run_and_rehearsal_never_create_production_audit(tmp_p
 
     with pytest.raises(ValueError, match="^mixed-project:"):
         assess([control], [control_match])
+
+
+def test_integrate_rehearsal_twin_never_masks_production_contradiction():
+    rehearsal = results(entry(BROKEN), scope="control", rehearsal=True, mode="offline-rehearsal")
+    production = results(entry(BROKEN))
+    for records in ([rehearsal, production], [production, rehearsal]):
+        assessed = assess(records, [match(BROKEN)])[PARENT]
+        assert assessed.outcome.verification == "failed"
+        assert len(assessed.contradictions) == 1
+        assert len(assessed.audit_observations) == 1
+        assert assessed.evidence[0].production is True
+
+    only_rehearsals = [rehearsal, results(entry(BROKEN), mode="offline-rehearsal")]
+    assessed = assess(only_rehearsals, [match(BROKEN)])[PARENT]
+    assert assessed.journey_status == "rehearsal-only"
+    assert assessed.audit_observations == ()
+
+
+@pytest.mark.parametrize("verdict", ["supported", "contradicted"])
+def test_integrate_foreign_initiative_supplies_no_overlay_or_audit(verdict):
+    own = parent()
+    foreign = replace(own, promise=replace(own.promise, initiative_id="other-initiative"))
+    assessed = assess([results(entry(BROKEN, verdict=verdict))], [match(BROKEN)], parents=[foreign])[PARENT]
+    assert assessed.outcome == report(foreign.promise, now=NOW)
+    assert assessed.outcome.verification == "missing_proof"
+    assert assessed.contradictions == ()
+    assert assessed.audit_observations == ()
+    assert cohort_report(assessed.audit_observations) == cohort_report(())
+
+    owned = assess([results(entry(BROKEN, verdict=verdict))], [match(BROKEN)], parents=[own])[PARENT]
+    assert len(owned.audit_observations) == 1
