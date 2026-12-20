@@ -227,6 +227,8 @@ def test_export_one_private_task_per_eligible_subject(tmp_path, offline, capsys)
     assert sealed["project"] == PROJECT
     assert sealed["repo"] == "acme/shop"
     assert sealed["batch_digest"] == batch.input_digest
+    assert sealed["as_of"] == batch.as_of
+    assert sealed["as_of_excluded"] == batch.as_of_excluded
     assert sealed["protocol_version"] == journey_verify.PROTOCOL_VERSION
     assert len(sealed["assignments"]) == 2
 
@@ -578,21 +580,35 @@ def test_export_environment_verify_skill_and_lock_guards(tmp_path, offline):
         os.close(lock_fd)
 
 
-def _exported(tmp_path: Path, *, with_skill: bool = True) -> dict:
+def _exported(
+    tmp_path: Path,
+    *,
+    with_skill: bool = True,
+    first_builder: str = "build-1",
+    simulated: tuple[str, ...] = ("mail",),
+    first_merged_at: str | None = None,
+    second_created_at: str | None = None,
+    as_of: str | None = None,
+) -> dict:
     checkout, base, v1, v2, skill = _make_git_checkout(tmp_path)
     first = _verified_candidate(
-        parent="7401", journey="cart.v1", base=base, head=v1, challenge_kind="stale", required_qa="pass",
+        parent="7401", journey="cart.v1", base=base, head=v1, challenge_kind="stale",
+        builder=first_builder, required_qa="pass",
     )
     second = _verified_candidate(
         parent="7402", journey="cart.v2", base=base, head=v2, challenge_kind="write", required_qa="never-ran",
     )
+    if first_merged_at is not None:
+        first["merged_at"] = first_merged_at
+    if second_created_at is not None:
+        second["created_at"] = second_created_at
     raw = _batch(first, second)
-    batch = journey_verify.load_batch(json.dumps(raw, sort_keys=True))
+    batch = journey_verify.load_batch(json.dumps(raw, sort_keys=True), as_of=as_of)
     out_dir = tmp_path / "exchange-out"
     skill_arg = skill if with_skill else None
     journey_exchange.export_assignments(
         batch, checkout=checkout, out_dir=out_dir, verifier="ver-1", rehearsal=True,
-        permitted=("db",), simulated=("mail",), verify_skill=skill_arg, rng=random.Random(7),
+        permitted=("db",), simulated=simulated, verify_skill=skill_arg, rng=random.Random(7),
     )
     sealed_path = out_dir / "sealed" / "assignments.json"
     return {
@@ -850,4 +866,184 @@ def test_import_rejects_changed_inputs(tmp_path, offline, mutation):
         journey_exchange.verify_assignment(
             batch, checkout=ctx["checkout"], out_dir=ctx["out_dir"], assignment_id=assignment_id,
             rehearsal=True, verify_skill=verify_skill, protocol_version=protocol_version,
+        )
+
+
+def test_import_accepts_packet_instructed_return_envelope(tmp_path, offline):
+    ctx = _exported(tmp_path)
+    record = ctx["sealed"]["assignments"][0]
+    assignment_id = record["assignment_id"]
+    verified = journey_exchange.verify_assignment(
+        ctx["batch"], checkout=ctx["checkout"], out_dir=ctx["out_dir"],
+        assignment_id=assignment_id, rehearsal=True, verify_skill=ctx["verify_skill"],
+    )
+    packet = (ctx["out_dir"] / "tasks" / f"{assignment_id}.md").read_text(encoding="utf-8")
+    field_line = next(line for line in packet.splitlines() if line.startswith("- Return envelope fields:"))
+    instructed_fields = re.findall(r"`([^`]+)`", field_line)
+    assert instructed_fields
+
+    sample_values: dict[str, object] = {
+        "version": journey_exchange.EXCHANGE_VERSION,
+        "assignment_id": assignment_id,
+        "verifier": record["verifier"],
+        "report": _valid_envelope(verified)["report"],
+        "runs": [],
+        "proofs": {},
+        "target": "target-a",
+        "arm": "arm-1",
+        "attempt": 1,
+        "artifacts": [],
+    }
+    envelope = {field: sample_values[field] for field in instructed_fields}
+    parsed = journey_exchange.verify_report(verified, envelope)
+    assert parsed.case == verified.view.case_ref
+
+    with pytest.raises(Refused, match="^unassigned-verifier$"):
+        journey_exchange.verify_report(verified, {**envelope, "verifier": "ver-other"})
+    with pytest.raises(Refused, match="^self-report$"):
+        journey_exchange.verify_report(verified, {**envelope, "verifier": "BUILD-1"})
+    without_verifier = {k: v for k, v in envelope.items() if k != "verifier"}
+    with pytest.raises(Refused, match="^invalid-envelope$"):
+        journey_exchange.verify_report(verified, without_verifier)
+    with pytest.raises(Refused, match="^invalid-envelope$"):
+        journey_exchange.verify_report(verified, {**envelope, "unexpected": True})
+
+
+def test_import_loads_builder_with_internal_spaces(tmp_path, offline):
+    ctx = _exported(tmp_path, first_builder="Build Team")
+    first_id = ctx["sealed"]["assignments"][0]["assignment_id"]
+    verified = journey_exchange.verify_assignment(
+        ctx["batch"], checkout=ctx["checkout"], out_dir=ctx["out_dir"],
+        assignment_id=first_id, rehearsal=True, verify_skill=ctx["verify_skill"],
+    )
+    assert verified.assignment["builder"] == "Build Team"
+    assert journey_exchange.verify_report(verified, _valid_envelope(verified)).case == verified.view.case_ref
+
+    with pytest.raises(Refused, match="^self-report$"):
+        journey_exchange.verify_report(verified, _valid_envelope(verified, verifier="build team"))
+    with pytest.raises(Refused, match="^invalid-verifier$"):
+        journey_exchange.verify_report(verified, _valid_envelope(verified, verifier="bad verifier"))
+
+    tampered = json.loads(ctx["sealed_path"].read_text(encoding="utf-8"))
+    tampered["assignments"][0]["builder"] = "Other Team"
+    _write_sealed(ctx["sealed_path"], tampered)
+    with pytest.raises(Refused, match="^changed-inputs$"):
+        journey_exchange.verify_assignment(
+            ctx["batch"], checkout=ctx["checkout"], out_dir=ctx["out_dir"],
+            assignment_id=first_id, rehearsal=True, verify_skill=ctx["verify_skill"],
+        )
+
+    tampered["assignments"][0]["builder"] = " Build Team "
+    _write_sealed(ctx["sealed_path"], tampered)
+    with pytest.raises(Refused, match="^invalid-assignments$"):
+        journey_exchange.verify_assignment(
+            ctx["batch"], checkout=ctx["checkout"], out_dir=ctx["out_dir"],
+            assignment_id=first_id, rehearsal=True, verify_skill=ctx["verify_skill"],
+        )
+
+
+def test_import_allows_verified_dependency_named_credit_but_rejects_grading_fields(tmp_path, offline):
+    ctx = _exported(tmp_path, simulated=("credit",))
+    first_id = ctx["sealed"]["assignments"][0]["assignment_id"]
+    verified = journey_exchange.verify_assignment(
+        ctx["batch"], checkout=ctx["checkout"], out_dir=ctx["out_dir"],
+        assignment_id=first_id, rehearsal=True, verify_skill=ctx["verify_skill"],
+    )
+    parsed = journey_exchange.verify_report(verified, _valid_envelope(verified))
+    assert parsed.fidelity == {"db": "real", "credit": "simulated"}
+
+    for bad_envelope in (
+        {**_valid_envelope(verified), "credit": "pass"},
+        {**_valid_envelope(verified), "report": {**_valid_envelope(verified)["report"], "credit": "pass"}},
+        {
+            **_valid_envelope(verified),
+            "report": {
+                **_valid_envelope(verified)["report"],
+                "dependencies": {"db": "real", "credit": "simulated", "verdict": "pass"},
+            },
+        },
+        {
+            **_valid_envelope(verified),
+            "report": {
+                **_valid_envelope(verified)["report"],
+                "dependencies": {"db": "real", "credit": {"verdict": "pass"}},
+            },
+        },
+    ):
+        with pytest.raises(Refused, match="^self-report$"):
+            journey_exchange.verify_report(verified, bad_envelope)
+
+
+def test_import_rejects_changed_batch_as_of_cutoff(tmp_path, offline):
+    full_dir = tmp_path / "full"
+    full_dir.mkdir()
+    ctx = _exported(
+        full_dir,
+        first_merged_at="2026-12-18T00:00:00Z",
+        second_created_at="2026-12-18T00:00:00Z",
+    )
+    first_id = ctx["sealed"]["assignments"][0]["assignment_id"]
+
+    unchanged = journey_exchange.verify_assignment(
+        ctx["batch"], checkout=ctx["checkout"], out_dir=ctx["out_dir"],
+        assignment_id=first_id, rehearsal=True, verify_skill=ctx["verify_skill"],
+    )
+    assert unchanged.entry.candidate.merged_at == "2026-12-18T00:00:00Z"
+
+    same_instant = journey_verify.apply_batch_as_of(ctx["batch"], "2026-12-19T00:00:00+00:00")
+    assert journey_exchange.verify_assignment(
+        same_instant, checkout=ctx["checkout"], out_dir=ctx["out_dir"],
+        assignment_id=first_id, rehearsal=True, verify_skill=ctx["verify_skill"],
+    ).entry.candidate.merged_at == "2026-12-18T00:00:00Z"
+
+    earlier = journey_verify.apply_batch_as_of(ctx["batch"], "2026-12-17T00:00:00Z")
+    with pytest.raises(Refused, match="^changed-inputs$"):
+        journey_exchange.verify_assignment(
+            earlier, checkout=ctx["checkout"], out_dir=ctx["out_dir"],
+            assignment_id=first_id, rehearsal=True, verify_skill=ctx["verify_skill"],
+        )
+
+    different_same_count = journey_verify.apply_batch_as_of(ctx["batch"], "2026-12-18T12:00:00Z")
+    with pytest.raises(Refused, match="^changed-inputs$"):
+        journey_exchange.verify_assignment(
+            different_same_count, checkout=ctx["checkout"], out_dir=ctx["out_dir"],
+            assignment_id=first_id, rehearsal=True, verify_skill=ctx["verify_skill"],
+        )
+
+    cut_dir = tmp_path / "cut"
+    cut_dir.mkdir()
+    cut_ctx = _exported(
+        cut_dir,
+        first_merged_at="2026-12-18T00:00:00Z",
+        second_created_at="2026-12-18T00:00:00Z",
+        as_of="2026-12-17T00:00:00Z",
+    )
+    cut_first_id = cut_ctx["sealed"]["assignments"][0]["assignment_id"]
+    verified_cut = journey_exchange.verify_assignment(
+        cut_ctx["batch"], checkout=cut_ctx["checkout"], out_dir=cut_ctx["out_dir"],
+        assignment_id=cut_first_id, rehearsal=True, verify_skill=cut_ctx["verify_skill"],
+    )
+    assert verified_cut.entry.candidate.merged_at is None
+    full_batch_for_cut = journey_verify.load_batch(json.dumps(cut_ctx["raw"], sort_keys=True))
+    with pytest.raises(Refused, match="^changed-inputs$"):
+        journey_exchange.verify_assignment(
+            full_batch_for_cut, checkout=cut_ctx["checkout"], out_dir=cut_ctx["out_dir"],
+            assignment_id=cut_first_id, rehearsal=True, verify_skill=cut_ctx["verify_skill"],
+        )
+
+    tampered = json.loads(ctx["sealed_path"].read_text(encoding="utf-8"))
+    tampered["as_of"] = "2026-12-17T00:00:00Z"
+    _write_sealed(ctx["sealed_path"], tampered)
+    with pytest.raises(Refused, match="^changed-inputs$"):
+        journey_exchange.verify_assignment(
+            ctx["batch"], checkout=ctx["checkout"], out_dir=ctx["out_dir"],
+            assignment_id=first_id, rehearsal=True, verify_skill=ctx["verify_skill"],
+        )
+
+    tampered["as_of"] = "not-a-timestamp"
+    _write_sealed(ctx["sealed_path"], tampered)
+    with pytest.raises(Refused, match="^invalid-assignments$"):
+        journey_exchange.verify_assignment(
+            ctx["batch"], checkout=ctx["checkout"], out_dir=ctx["out_dir"],
+            assignment_id=first_id, rehearsal=True, verify_skill=ctx["verify_skill"],
         )

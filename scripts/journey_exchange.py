@@ -29,10 +29,13 @@ from scripts.parent_verification_report import Refused
 EXCHANGE_VERSION = 1
 ASSIGNMENTS_KEY = "sealed/assignments.json"
 TARGET_LABELS: tuple[str, str] = ("target-a", "target-b")
-ENVELOPE_KEYS = frozenset({"version", "assignment_id", "verifier", "packet_sha256", "report", "runs", "proofs"})
+_PACKET_ENVELOPE_FIELDS: tuple[str, ...] = ("version", "assignment_id", "verifier", "report", "runs", "proofs")
+ENVELOPE_KEYS = frozenset((*_PACKET_ENVELOPE_FIELDS, "packet_sha256"))
 _REQUIRED_ENVELOPE_KEYS = frozenset({"version", "assignment_id", "verifier", "report"})
 _SELF_REPORT_KEYS = frozenset({"verdict", "grade", "score", "credit", "credited"})
-_SEALED_KEYS = frozenset({"version", "project", "repo", "batch_digest", "protocol_version", "assignments"})
+_SEALED_KEYS = frozenset({
+    "version", "project", "repo", "batch_digest", "as_of", "as_of_excluded", "protocol_version", "assignments",
+})
 _ASSIGNMENT_STR_KEYS = frozenset({
     "assignment_id", "project", "repo", "parent", "journey", "event_id", "protocol",
     "intent_revision", "case_id", "verifier", "builder", "base", "head",
@@ -218,7 +221,10 @@ def _render_task_packet(
             f"- Run counts: {journey_run.ATTEMPTS_PER_ARM} attempts per arm; "
             f"repeat any suspected material harm {journey_assessment.REPEATS} times after reset."
         ),
-        "- Return envelope fields: `assignment_id`, `target`, `arm`, `attempt`, `report`, `artifacts`.",
+        (
+            f"- Return envelope fields: {', '.join(f'`{field}`' for field in _PACKET_ENVELOPE_FIELDS)} "
+            f"(version {EXCHANGE_VERSION})."
+        ),
     ])
     packet = f"{rendered.rstrip()}\n{appendix}\n"
     if len(packet) > journey_verifier.MAX_PACKET_CHARS:
@@ -412,6 +418,8 @@ def export_assignments(
         "project": batch.project,
         "repo": batch.repo,
         "batch_digest": batch.input_digest,
+        "as_of": batch.as_of,
+        "as_of_excluded": batch.as_of_excluded,
         "protocol_version": selection.protocol_version,
         "assignments": assignments,
     }
@@ -485,7 +493,7 @@ def _validate_assignment_shape(record: dict[str, object]) -> None:
         raise Refused("invalid-assignments")
     if any(not isinstance(record[k], str) or not record[k] for k in _ASSIGNMENT_STR_KEYS):
         raise Refused("invalid-assignments")
-    if not _valid_token(record["verifier"]) or not _valid_token(record["builder"]):
+    if not _valid_token(record["verifier"]) or record["builder"] != record["builder"].strip():
         raise Refused("invalid-assignments")
     skill_digest = record["verify_skill_digest"]
     if skill_digest is not None and (not isinstance(skill_digest, str) or not skill_digest):
@@ -523,10 +531,19 @@ def _load_sealed_record(
         or set(sealed.keys()) != _SEALED_KEYS
         or type(sealed["version"]) is not int
         or sealed["version"] != EXCHANGE_VERSION
-        or any(not isinstance(sealed[k], str) or not sealed[k] for k in ("project", "repo", "batch_digest", "protocol_version"))
+        or any(
+            not isinstance(sealed[k], str) or not sealed[k]
+            for k in ("project", "repo", "batch_digest", "as_of", "protocol_version")
+        )
+        or type(sealed["as_of_excluded"]) is not int
+        or sealed["as_of_excluded"] < 0
         or not isinstance(sealed["assignments"], list)
     ):
         raise Refused("invalid-assignments")
+    try:
+        report._check_timestamp(sealed["as_of"])
+    except Refused:
+        raise Refused("invalid-assignments") from None
     seen_ids: set[str] = set()
     matched: dict[str, object] | None = None
     for row in sealed["assignments"]:
@@ -585,8 +602,27 @@ def verify_assignment(
     sealed, record = _load_sealed_record(store, assignment_id)
     selection = journey_verify.select(batch, protocol_version=protocol_version)
 
-    if (sealed["batch_digest"], sealed["protocol_version"], sealed["project"], sealed["repo"]) != (
-        batch.input_digest, selection.protocol_version, batch.project, batch.repo
+    try:
+        batch_cutoff = report._check_timestamp(batch.as_of)
+    except Refused:
+        raise Refused("invalid-batch") from None
+    sealed_cutoff = report._check_timestamp(sealed["as_of"])
+    if (
+        sealed["batch_digest"],
+        sealed_cutoff,
+        sealed["as_of_excluded"],
+        sealed["protocol_version"],
+        sealed["project"],
+        sealed["repo"],
+        len(sealed["assignments"]),
+    ) != (
+        batch.input_digest,
+        batch_cutoff,
+        batch.as_of_excluded,
+        selection.protocol_version,
+        batch.project,
+        batch.repo,
+        selection.counts["eligible"],
     ):
         raise Refused("changed-inputs")
 
@@ -687,15 +723,25 @@ def verify_assignment(
     )
 
 
-def _reject_self_report_keys(value: object) -> None:
+def _reject_self_report_keys(
+    value: object,
+    *,
+    verified_deps: frozenset[str] = frozenset(),
+    path: tuple[str | int, ...] = (),
+) -> None:
     if isinstance(value, Mapping):
         for key, child in value.items():
-            if isinstance(key, str) and key.casefold() in _SELF_REPORT_KEYS:
+            is_verified_dep = path == ("report", "dependencies") and isinstance(key, str) and key in verified_deps
+            if isinstance(key, str) and not is_verified_dep and key.casefold() in _SELF_REPORT_KEYS:
                 raise Refused("self-report")
-            _reject_self_report_keys(child)
+            _reject_self_report_keys(
+                child,
+                verified_deps=verified_deps,
+                path=(*path, key) if isinstance(key, str) else (*path, ""),
+            )
     elif isinstance(value, (list, tuple)):
-        for item in value:
-            _reject_self_report_keys(item)
+        for index, item in enumerate(value):
+            _reject_self_report_keys(item, verified_deps=verified_deps, path=(*path, index))
 
 
 def _normalize_sha256(value: object) -> str | None:
@@ -712,8 +758,9 @@ def _normalize_sha256(value: object) -> str | None:
 def verify_report(verified: VerifiedAssignment, envelope: Mapping[str, object]) -> journey_verifier.Report:
     if not isinstance(envelope, Mapping):
         raise Refused("invalid-envelope")
+    verified_deps = frozenset((*verified.view.environment.permitted, *verified.view.environment.simulated))
     try:
-        _reject_self_report_keys(envelope)
+        _reject_self_report_keys(envelope, verified_deps=verified_deps)
     except RecursionError:
         raise Refused("invalid-envelope") from None
     keys = set(envelope.keys())
@@ -723,10 +770,10 @@ def verify_report(verified: VerifiedAssignment, envelope: Mapping[str, object]) 
         raise Refused("invalid-envelope")
 
     verifier = envelope["verifier"]
+    if isinstance(verifier, str) and verifier.casefold() == str(verified.assignment["builder"]).casefold():
+        raise Refused("self-report")
     if not _valid_token(verifier):
         raise Refused("invalid-verifier")
-    if verifier.casefold() == str(verified.assignment["builder"]).casefold():
-        raise Refused("self-report")
     if verifier != verified.assignment["verifier"]:
         raise Refused("unassigned-verifier")
 
