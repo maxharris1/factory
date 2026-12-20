@@ -28,7 +28,7 @@ from lib.dashboard import _id_parts, _qa_agent_url
 from lib.dashboard_telemetry import _text
 from lib.design_contract import is_private_link
 from lib.dispatch.schema import QA_LANE_STATES
-from lib.factory_md import _SKILL
+from lib.factory_md import QA_RUNNERS, _SKILL
 from lib.job_detail import as_object, load_row
 from lib.qa_cloud import (
     FALLBACK_METHODS,
@@ -42,6 +42,7 @@ from lib.qa_cloud import (
     save_name,
 )
 from lib.qa_storage import RESULT_NAME
+from lib.queue import JOB_ATTEMPTS, QA_RECOVERY_ATTEMPT
 
 REASON_LIMIT = 200
 RULED_BY_LIMIT = 64
@@ -85,6 +86,20 @@ _SCENARIO_RESULTS = frozenset(SCENARIO_RESULTS)
 _CAUSES = frozenset(get_args(Cause))
 _FINDING_TAGS = frozenset(("[blocking]", "[follow-up]"))
 _RUN_SCOPES = frozenset(("full", "targeted", "smoke", "none"))
+_RUNNERS = frozenset((*QA_RUNNERS, qa_cloud.GEMINI_TRIAL_RUNNER))
+_MOVE_STAGES = frozenset(("claim", "launch"))
+_MOVE_REASONS = {
+    "launch-usage-limit": "usage-limit",
+    "shared-account-limit": "usage-limit",
+    "launch-outage": "unavailable",
+    "circuit-open": "unavailable",
+    "backoff": "unavailable",
+    "capacity": "busy",
+    "paused": "paused",
+    "unconfigured": "not-set-up",
+    "unregistered": "not-set-up",
+    "trial-refused": "not-set-up",
+}
 _FIDELITIES = frozenset(("exact", "adaptive", "directional"))
 _VISUAL_COMPARISONS = frozenset(("compared", "unavailable"))
 _VISUAL_DRIFTS = frozenset(("none", "advisory", "beyond-tolerance"))
@@ -217,6 +232,7 @@ def read_qa_run_detail(
         "not_live": _not_live(detail.get("not_live")),
         "scenarios": scenarios,
         "lanes": lane_views,
+        "route": _route(connection, row, detail, lanes, scenarios, tables),
         "evidence": evidence,
     }
 
@@ -932,6 +948,76 @@ def _job_detail(connection: sqlite3.Connection, job_id: object) -> tuple[dict[st
         return as_object(load_row(connection, job_id, found[0])) or {}, _positive_int(found[1]) or 0
     except (ValueError, OSError):
         return {}, 0
+
+
+def _route(
+    connection: sqlite3.Connection,
+    row: dict[str, object],
+    detail: dict[str, object],
+    lanes: list[dict[str, object]],
+    scenarios: list[dict[str, object]],
+    tables: set[str],
+) -> dict[str, object]:
+    primary = _enum_or_none(detail.get("runner"), _RUNNERS)
+    serving = _enum_or_none(row.get("runner"), _RUNNERS)
+    history = []
+    if "job_events" in tables and row["job_id"] is not None:
+        events = connection.execute(
+            "SELECT event, detail FROM job_events WHERE job_id = ? "
+            "AND event IN ('qa-runner-moved', 'qa-requeued') ORDER BY id DESC LIMIT 8",
+            (row["job_id"],),
+        )
+        for event, payload in events:
+            if event == "qa-requeued":
+                break
+            move = _json_object(payload)
+            if move:
+                history.append(move)
+        history.reverse()
+    if history and primary is None:
+        primary = _enum_or_none(history[0].get("assigned"), _RUNNERS)
+    if not history and primary and serving and primary != serving:
+        history.append({"from": primary, "to": serving})
+    start, refusal = _route_start(lanes)
+    return {
+        "primary": primary,
+        "serving": serving,
+        "moves": [_route_move(move) for move in history],
+        "start": start,
+        "refusal": refusal,
+        "executed": sum(scenario["result"] is not None for scenario in scenarios),
+    }
+
+
+def _route_move(move: dict[str, object]) -> dict[str, object]:
+    reason = move.get("reason")
+    lane = _positive_int(move.get("lane"))
+    attempt = _positive_int(move.get("attempt"))
+    return {
+        "from": _enum_or_none(move.get("from"), _RUNNERS),
+        "to": _enum_or_none(move.get("to"), _RUNNERS),
+        "reason": _MOVE_REASONS.get(reason, "unknown") if isinstance(reason, str) else "unknown",
+        "stage": _enum_or_none(move.get("stage"), _MOVE_STAGES),
+        "lane_no": lane if lane is not None and lane <= 8 else None,
+        "attempt": attempt if attempt in (*JOB_ATTEMPTS, QA_RECOVERY_ATTEMPT) else None,
+    }
+
+
+def _route_start(lanes: list[dict[str, object]]) -> tuple[str, str | None]:
+    if any(lane.get("agent_id") or lane["state"] in ("running", "reported") for lane in lanes):
+        return "started", None
+    latest = _latest_lanes(lanes).values()
+    if not latest or not all(
+        lane["state"] == "gap" and isinstance(lane["reason"], str) and lane["reason"].startswith("launch-failed:")
+        for lane in latest
+    ):
+        return "unknown", None
+    failures = {lane.get("setup_failure") for lane in latest}
+    if failures == {"workspace-refused"}:
+        return "not-started", "workspace"
+    if failures <= set(qa_cloud.ProjectSetupFailure):
+        return "not-started", "setup"
+    return "not-started", "launch"
 
 
 def _scrub(value: object, limit: int) -> str | None:
