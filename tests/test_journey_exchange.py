@@ -4028,3 +4028,341 @@ def test_unreturned_assignment_serializes_pending(tmp_path, offline, capsys):
     assert held_row["completed"] is None
     assert held_row["attribution"] is None
     assert held_row["obligations"] == []
+
+
+def test_operator_handoff_checkout_to_blind_session_and_back(tmp_path, offline, capsys):
+    checkout, base, v1, v2 = _make_app_checkout(tmp_path)
+    verify_skill = checkout / "skills" / "verify-shop" / "SKILL.md"
+    verify_skill.parent.mkdir(parents=True)
+    verify_skill.write_text("# Verify shop\n", encoding="utf-8")
+    checkout_before = sorted(
+        p.relative_to(checkout).as_posix() for p in checkout.rglob("*") if ".git" not in p.parts
+    )
+
+    candidates = {
+        "cart.v1": _verified_candidate(parent="7401", journey="cart.v1", base=base, head=v1, challenge_kind="write", **_CART),
+        "cart.v2": _verified_candidate(parent="7402", journey="cart.v2", base=base, head=v2, challenge_kind="write", **_CART),
+        "receipt.mail": _verified_candidate(
+            parent="7403", journey="receipt.mail", base=base, head=v1, challenge_kind="write",
+            dependencies=("db", "mail"), **_ORDERS,
+        ),
+        "cart.unreturned": _verified_candidate(
+            parent="7404", journey="cart.unreturned", base=base, head=v1, challenge_kind="write", **_CART
+        ),
+    }
+    raw_batch = _batch(*candidates.values(), _held_candidate(parent="7499", journey="cart.held"))
+    batch_file = tmp_path / "batch.json"
+    batch_file.write_text(json.dumps(raw_batch, sort_keys=True), encoding="utf-8")
+    out_dir = tmp_path / "exchange-out"
+
+    assert journey_exchange.main([
+        "export", "--batch", str(batch_file), "--checkout", str(checkout), "--out", str(out_dir),
+        "--verifier", "ver-1", "--permitted", "db", "--simulated", "mail",
+        "--verify-skill", "skills/verify-shop/SKILL.md", "--rehearsal",
+    ]) == 0
+    export_out = capsys.readouterr()
+    assert export_out.err == ""
+    check_output(export_out.out)
+    export_summary = json.loads(export_out.out)
+    assert export_summary["counts"]["exported"] == 4
+    assert export_summary["counts"]["held"] == 1
+    assert export_summary["provenance"]["verify_skill_digest"] is not None
+
+    assert stat.S_IMODE(out_dir.stat().st_mode) == 0o700
+    sealed_path = out_dir / journey_exchange.ASSIGNMENTS_KEY
+    assert stat.S_IMODE(sealed_path.stat().st_mode) == 0o600
+    sealed = json.loads(sealed_path.read_text(encoding="utf-8"))
+    for item in sealed["assignments"]:
+        task_path = out_dir / "tasks" / f"{item['assignment_id']}.md"
+        assert stat.S_IMODE(task_path.stat().st_mode) == 0o600
+        task_text = task_path.read_text(encoding="utf-8")
+        check_output(task_text)
+        assert "ver-1" not in task_text
+        assert str(checkout) not in task_text and str(out_dir) not in task_text
+        for sha in (base, v1, v2):
+            assert sha[:7] not in task_text and journey_verify._group_hex(sha) not in task_text
+
+    assert journey_exchange.main([
+        "status", "--batch", str(batch_file), "--checkout", str(checkout), "--out", str(out_dir),
+        "--verify-skill", "skills/verify-shop/SKILL.md", "--rehearsal",
+    ]) == 0
+    pre_status = json.loads(capsys.readouterr().out)
+    assert pre_status["counts"]["exported"] == 4
+    assert pre_status["counts"]["returned"] == 0
+    assert pre_status["counts"]["pending"] == 4
+
+    scratch = tmp_path / "scratch"
+    scripts = scratch / "fixture-code"
+    scripts.mkdir(parents=True)
+    for name, source in (("mail_stub.py", _MAIL_STUB_SOURCE), ("blind_session.py", _BLIND_SESSION_SOURCE)):
+        (scripts / name).write_text(source, encoding="utf-8")
+    probe = scripts / "probe.py"
+    probe.write_text(
+        "import socket\ntry:\n    socket.create_connection(('192.0.2.1', 80), timeout=1)\n"
+        "except PermissionError as exc:\n    print(exc)\n",
+        encoding="utf-8",
+    )
+    blocked = subprocess.run(
+        [sys.executable, "-I", "-c", _LOOPBACK_ONLY, str(probe)], capture_output=True, text=True, timeout=30,
+    )
+    assert blocked.stdout.strip() == "outbound network is blocked"
+
+    return_files: dict[str, tuple[str, Path]] = {}
+    mail_log = scratch / "mail" / "deliveries.jsonl"
+    with contextlib.ExitStack() as stack:
+        mail_log.parent.mkdir()
+        mail_port = _spawn(stack, scripts / "mail_stub.py", str(mail_log), "accept", workdir=mail_log.parent)
+        mail_url = f"http://127.0.0.1:{mail_port}/send"
+
+        for record in sealed["assignments"]:
+            journey, assignment_id = record["journey"], record["assignment_id"]
+            if journey == "cart.unreturned":
+                continue
+            cand = candidates[journey]
+            collection = "orders" if journey == "receipt.mail" else "cart"
+            urls = {}
+            for label, target in record["targets"].items():
+                revision = base if target["role"] == "base" else cand["head"]
+                staged = scratch / "targets" / assignment_id / label
+                archive = _stage_target(checkout, revision, staged)
+                assert journey_verify._group_hex(hashlib.sha256(archive.read_bytes()).hexdigest()) == target["source_digest"]
+                port = _spawn(
+                    stack, staged / "src" / "app.py", str(archive), str(staged / "store.json"), mail_url, workdir=staged,
+                )
+                urls[label] = f"http://127.0.0.1:{port}/{collection}"
+
+            session_dir = scratch / "sessions" / assignment_id
+            inbox = session_dir / "inbox"
+            inbox.mkdir(parents=True)
+            task = inbox / "task.md"
+            task.write_bytes((out_dir / "tasks" / f"{assignment_id}.md").read_bytes())
+            envelope_path = session_dir / "envelope.json"
+            argv = [
+                sys.executable, "-I", "-c", _LOOPBACK_ONLY, str(scripts / "blind_session.py"),
+                "--task", str(task), "--verifier", "ver-1",
+                "--evidence", str(session_dir / "evidence"), "--out", str(envelope_path),
+                *(arg for label, url in urls.items() for arg in ("--target", f"{label}={url}")),
+            ]
+            for arg in (str(session_dir), *argv[4:]):
+                assert journey not in arg
+                for private in (checkout, out_dir, journey_verify.ROOT):
+                    assert not Path(arg).is_relative_to(private)
+            session = subprocess.run(
+                argv, cwd=session_dir, env={"PATH": os.environ.get("PATH", "")},
+                capture_output=True, text=True, timeout=120,
+            )
+            assert session.returncode == 0, session.stderr
+            envelope_text = envelope_path.read_text(encoding="utf-8")
+            assert str(checkout) not in envelope_text and str(out_dir) not in envelope_text
+            for sha in (base, v1, v2):
+                assert sha[:7] not in envelope_text and journey_verify._group_hex(sha) not in envelope_text
+            return_files[journey] = (assignment_id, envelope_path)
+
+    for journey, (assignment_id, envelope_path) in return_files.items():
+        assert journey_exchange.main([
+            "import", "--batch", str(batch_file), "--checkout", str(checkout), "--out", str(out_dir),
+            "--return", str(envelope_path), "--assignment", assignment_id,
+            "--verify-skill", "skills/verify-shop/SKILL.md", "--rehearsal",
+        ]) == 0
+        imported_out = capsys.readouterr()
+        assert imported_out.err == ""
+        check_output(imported_out.out)
+        assert json.loads(imported_out.out)["status"] == "imported"
+
+    assert journey_exchange.main([
+        "status", "--batch", str(batch_file), "--checkout", str(checkout), "--out", str(out_dir),
+        "--verify-skill", "skills/verify-shop/SKILL.md", "--rehearsal",
+    ]) == 0
+    status_out = capsys.readouterr()
+    assert status_out.err == ""
+    check_output(status_out.out)
+
+    results_path = out_dir / journey_exchange.EXCHANGE_RESULTS_KEY
+    ledger_path = out_dir / journey_exchange.EXCHANGE_LEDGER_KEY
+    assert stat.S_IMODE(results_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(ledger_path.stat().st_mode) == 0o600
+    results_text = results_path.read_text(encoding="utf-8")
+    ledger_text = ledger_path.read_text(encoding="utf-8")
+    check_output(results_text)
+    check_output(ledger_text)
+    for text in (results_text, ledger_text, status_out.out):
+        assert str(checkout) not in text and str(out_dir) not in text
+        for sha in (base, v1, v2):
+            assert sha not in text
+
+    record = json.loads(results_text)
+    assert record == json.loads(status_out.out)
+    assert record["provenance"]["category"] == "independent-project"
+    assert record["provenance"]["scope"] == "project"
+    assert record["provenance"]["mode"] == "offline-rehearsal"
+    assert record["provenance"]["rehearsal"] is True
+    assert record["provenance"]["verifier"] == "ver-1"
+    assert record["counts"] == {
+        "total": 5, "eligible": 4, "held": 1, "duplicate": 0,
+        "exported": 4, "returned": 3, "pending": 1, "completed": 2, "incomplete": 2,
+    }
+
+    by_journey = {entry["journey"]: entry for entry in record["entries"]}
+    assert all(
+        entry["category"] == "independent-project" and entry["scope"] == "project"
+        for entry in by_journey.values()
+    )
+
+    def credits(row: dict) -> dict:
+        return {o["obligation"]: (o["credited"], o["unverified"]) for o in row["obligations"]}
+
+    assert (by_journey["cart.v1"]["status"], by_journey["cart.v1"]["verdict"], by_journey["cart.v1"]["completed"]) == (
+        "returned", "supported", True,
+    )
+    assert by_journey["cart.v1"]["receipts_verified"] > 0
+    assert credits(by_journey["cart.v1"]) == {ob: (True, None) for ob in ("end", "effect", "base", "dependency:db")}
+
+    assert (
+        by_journey["cart.v2"]["status"],
+        by_journey["cart.v2"]["verdict"],
+        by_journey["cart.v2"]["attribution"],
+        by_journey["cart.v2"]["completed"],
+    ) == ("returned", "contradicted", "introduced", True)
+    assert credits(by_journey["cart.v2"]) == {ob: (False, None) for ob in ("end", "effect", "base", "dependency:db")}
+
+    assert (
+        by_journey["receipt.mail"]["status"],
+        by_journey["receipt.mail"]["verdict"],
+        by_journey["receipt.mail"]["completed"],
+        by_journey["receipt.mail"]["simulated"],
+        by_journey["receipt.mail"]["incomplete_reasons"],
+    ) == ("returned", "inconclusive", False, ["mail"], ["simulated"])
+    assert credits(by_journey["receipt.mail"]) == {
+        **{ob: (False, "simulated") for ob in ("end", "effect", "base")},
+        "dependency:db": (True, None),
+        "dependency:mail": (False, "simulated"),
+    }
+
+    pending = by_journey["cart.unreturned"]
+    assert pending["status"] == "pending"
+    assert pending["verdict"] is None
+    assert pending["completed"] is False
+    assert pending["complete"] is False
+    assert pending["attribution"] is None
+    assert pending["attempt"] is None
+    assert pending["receipts_verified"] == 0
+    assert pending["obligations"] == []
+    assert pending["prior_incomplete_attempts"] == []
+
+    held = by_journey["cart.held"]
+    assert held["status"] == "held"
+    assert held["assignment_id"] is None
+    assert held["verdict"] is None
+    assert held["completed"] is None
+
+    assert sorted(
+        p.relative_to(checkout).as_posix() for p in checkout.rglob("*") if ".git" not in p.parts
+    ) == checkout_before
+
+
+def test_synthetic_control_is_a_distinct_category(tmp_path, offline, capsys):
+    control_batch_file = tmp_path / "control-batch.json"
+    control_out = tmp_path / "control-out"
+    assert journey_verify.main(["control-batch", "--out", str(control_batch_file)]) == 0
+    capsys.readouterr()
+    assert journey_verify.main(["run", "--batch", str(control_batch_file), "--out", str(control_out), "--rehearsal"]) == 0
+    control_results = json.loads(capsys.readouterr().out)
+
+    ctx = _exported(tmp_path)
+    project_batch_file = tmp_path / "project-batch.json"
+    project_batch_file.write_text(json.dumps(ctx["raw"], sort_keys=True), encoding="utf-8")
+    assignment = ctx["sealed"]["assignments"][0]
+    verified = journey_exchange.verify_assignment(
+        ctx["batch"], checkout=ctx["checkout"], out_dir=ctx["out_dir"],
+        assignment_id=assignment["assignment_id"], rehearsal=True, verify_skill=ctx["verify_skill"],
+    )
+    envelope = _full_submission_envelope(verified)
+    return_file = tmp_path / "return.json"
+    return_file.write_text(json.dumps(envelope, sort_keys=True), encoding="utf-8")
+    assert journey_exchange.main([
+        "import", "--batch", str(project_batch_file), "--checkout", str(ctx["checkout"]),
+        "--out", str(ctx["out_dir"]), "--return", str(return_file), "--rehearsal",
+        "--verify-skill", str(ctx["verify_skill"]),
+    ]) == 0
+    capsys.readouterr()
+    assert journey_exchange.main([
+        "status", "--batch", str(project_batch_file), "--checkout", str(ctx["checkout"]),
+        "--out", str(ctx["out_dir"]), "--rehearsal", "--verify-skill", str(ctx["verify_skill"]),
+    ]) == 0
+    exchange_results = json.loads(capsys.readouterr().out)
+
+    assert control_results["provenance"]["project_id"] == journey_verify.CONTROL_PROJECT
+    assert control_results["provenance"]["source_kind"] == "synthetic-fixture"
+    assert control_results["provenance"]["scope"] == "control"
+    assert control_results["provenance"]["mode"] == "offline-rehearsal"
+    assert control_results["provenance"]["rehearsal"] is True
+    assert "category" not in control_results["provenance"]
+    assert all(
+        entry["project"] == journey_verify.CONTROL_PROJECT and "category" not in entry and "scope" not in entry
+        for entry in control_results["entries"]
+    )
+
+    assert exchange_results["provenance"]["project_id"] == PROJECT
+    assert exchange_results["provenance"]["project_id"] != journey_verify.CONTROL_PROJECT
+    assert exchange_results["provenance"]["scope"] == "project"
+    assert exchange_results["provenance"]["category"] == "independent-project"
+    assert exchange_results["provenance"]["mode"] == "offline-rehearsal"
+    assert exchange_results["provenance"]["rehearsal"] is True
+    assert all(
+        entry["scope"] == "project" and entry["category"] == "independent-project"
+        for entry in exchange_results["entries"]
+    )
+    assert control_results["provenance"]["scope"] != exchange_results["provenance"]["scope"]
+
+    ledger = journey_exchange.load_exchange_ledger(
+        ctx["out_dir"] / journey_exchange.EXCHANGE_LEDGER_KEY, project=PROJECT
+    )
+    finished_rows = list(ledger.finished.values())
+    assert finished_rows
+    assert all(row["category"] == "independent-project" and row["scope"] == "project" for row in finished_rows)
+    with pytest.raises(Refused, match="^project-mismatch$"):
+        journey_exchange.load_exchange_ledger(
+            ctx["out_dir"] / journey_exchange.EXCHANGE_LEDGER_KEY, project=journey_verify.CONTROL_PROJECT
+        )
+    for bad_row in (
+        _exchange_finished(project=journey_verify.CONTROL_PROJECT),
+        _exchange_finished(category="control"),
+        _exchange_finished(scope="control"),
+    ):
+        with pytest.raises(Refused, match="^invalid-ledger$"):
+            journey_exchange.append_exchange_ledger(tmp_path / "bad-ledger" / journey_exchange.EXCHANGE_LEDGER_KEY, bad_row)
+
+    for argv in (
+        [
+            "export", "--batch", str(control_batch_file), "--checkout", str(ctx["checkout"]),
+            "--out", str(tmp_path / "control-export-refused"), "--verifier", "ver-1", "--rehearsal",
+        ],
+        [
+            "import", "--batch", str(control_batch_file), "--checkout", str(ctx["checkout"]),
+            "--out", str(ctx["out_dir"]), "--return", str(return_file), "--rehearsal",
+        ],
+        [
+            "status", "--batch", str(control_batch_file), "--checkout", str(ctx["checkout"]),
+            "--out", str(ctx["out_dir"]), "--rehearsal",
+        ],
+    ):
+        assert journey_exchange.main(argv) == 2
+        assert capsys.readouterr().err.strip() == "refused: synthetic-control"
+    assert not (tmp_path / "control-export-refused").exists()
+
+    assert journey_verify.main([
+        "run", "--batch", str(project_batch_file), "--out", str(tmp_path / "verify-foreign"),
+        "--rehearsal", "--adapter", f"{PROJECT}=browser-control",
+    ]) == 2
+    assert capsys.readouterr().err.strip() == "refused: foreign-adapter"
+
+    assert journey_verify.main([
+        "run", "--batch", str(project_batch_file), "--out", str(tmp_path / "verify-no-adapter"), "--rehearsal",
+    ]) == 0
+    unadapted = json.loads(capsys.readouterr().out)
+    assert unadapted["provenance"]["adapter"] is None
+    assert all(
+        entry["execution"] == "missing-adapter" and entry["verdict"] == "unavailable(adapter)"
+        for entry in unadapted["entries"]
+        if entry["status"] == "eligible"
+    )
