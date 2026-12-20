@@ -20,7 +20,7 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from lib import intent_snapshot, journey_case, journey_challenge, journey_run
+from lib import intent_snapshot, journey_assessment, journey_case, journey_challenge, journey_run
 from lib.eval_parent_cohort import UNIT_ID
 from lib.evidence.criteria import CriteriaEvidence, Criterion
 from lib.evidence.scenarios import Scenario
@@ -792,6 +792,145 @@ class LedgerState:
         object.__setattr__(self, "completed", frozen_completed)
         object.__setattr__(self, "incomplete_attempts", frozen_incomplete)
         object.__setattr__(self, "next_attempts", frozen_next)
+
+
+@dataclass(frozen=True)
+class EntryOutcome:
+    verdict: str
+    completed: bool
+    complete: bool
+    attribution: str | None = None
+    unavailable: tuple[str, ...] = ()
+    incomplete_reasons: tuple[str, ...] = ()
+    artifacts_verified: int = 0
+    scope: Literal["control"] = field(default="control", init=False)
+    rehearsal: Literal[True] = field(default=True, init=False)
+
+    def __post_init__(self) -> None:
+        if self.completed and not self.complete:
+            raise ValueError("completed outcome requires complete=True")
+
+
+def _incomplete_reasons(
+    result: journey_run.RunResult, assessment: journey_assessment.Assessment
+) -> tuple[str, ...]:
+    reasons: set[str] = {attempt.status for attempt in result.attempts if attempt.status != "passed"}
+    reasons.update(
+        finding.status
+        for finding in assessment.findings
+        if finding.status not in ("passed", "unrepeated")
+    )
+    reasons.update(f"refused:{refusal.reason}" for refusal in assessment.refused)
+    if reasons:
+        return tuple(sorted(reasons))
+    if not result.complete and not any(finding.status == "unrepeated" for finding in assessment.findings):
+        return ("incomplete",)
+    return ("unrepeated",)
+
+
+def _map_run_result(result: journey_run.RunResult) -> EntryOutcome:
+    artifacts_verified = sum(
+        1
+        for attempt in result.attempts
+        for artifact in attempt.artifacts
+        if artifact.status == "verified"
+    )
+    if result.rejected:
+        return EntryOutcome(
+            verdict=f"rejected({result.rejected})",
+            completed=False,
+            complete=False,
+            incomplete_reasons=(result.rejected,),
+            artifacts_verified=artifacts_verified,
+        )
+
+    assessment = result.assessment
+    if assessment is None:
+        return EntryOutcome(
+            verdict="inconclusive",
+            completed=False,
+            complete=result.complete,
+            incomplete_reasons=("no-arms",),
+            artifacts_verified=artifacts_verified,
+        )
+
+    unavailable_attempts = [attempt for attempt in result.attempts if attempt.status == "unavailable"]
+    unavailable_deps = tuple(
+        sorted(
+            {
+                dep.strip()
+                for attempt in unavailable_attempts
+                for dep in attempt.unavailable
+                if isinstance(dep, str) and dep.strip()
+            }
+        )
+    )
+    if unavailable_attempts and not unavailable_deps:
+        unavailable_deps = ("unknown",)
+
+    if assessment.outcome == "contradicted":
+        attribution = next(
+            (
+                finding.attribution
+                for finding in assessment.findings
+                if finding.material and finding.status == "failed"
+            ),
+            None,
+        )
+        incomplete_reasons: tuple[str, ...] = ()
+        if not result.complete:
+            reasons = sorted(
+                {attempt.status for attempt in result.attempts if attempt.status != "passed"}
+                | {f"refused:{refusal.reason}" for refusal in assessment.refused}
+            )
+            incomplete_reasons = tuple(reasons) or ("incomplete",)
+        return EntryOutcome(
+            verdict="contradicted",
+            completed=result.complete,
+            complete=result.complete,
+            attribution=attribution,
+            unavailable=unavailable_deps,
+            incomplete_reasons=incomplete_reasons,
+            artifacts_verified=artifacts_verified,
+        )
+
+    if unavailable_attempts:
+        return EntryOutcome(
+            verdict=f"unavailable({','.join(unavailable_deps)})",
+            completed=False,
+            complete=result.complete,
+            unavailable=unavailable_deps,
+            incomplete_reasons=_incomplete_reasons(result, assessment),
+            artifacts_verified=artifacts_verified,
+        )
+
+    all_attempts_passed = all(attempt.status == "passed" for attempt in result.attempts)
+    unrepeated_supported = (
+        bool(assessment.findings)
+        and bool(result.attempts)
+        and all(finding.status in ("passed", "unrepeated") for finding in assessment.findings)
+        and all(
+            attempt.artifacts and all(artifact.status == "verified" for artifact in attempt.artifacts)
+            for attempt in result.attempts
+        )
+    )
+    if result.complete and not assessment.refused and all_attempts_passed and (
+        assessment.outcome == "verified" or unrepeated_supported
+    ):
+        return EntryOutcome(
+            verdict="supported",
+            completed=True,
+            complete=True,
+            artifacts_verified=artifacts_verified,
+        )
+
+    return EntryOutcome(
+        verdict="inconclusive",
+        completed=False,
+        complete=result.complete,
+        incomplete_reasons=_incomplete_reasons(result, assessment),
+        artifacts_verified=artifacts_verified,
+    )
 
 
 def _is_nonempty_stripped_str(value: object) -> bool:
