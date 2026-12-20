@@ -209,6 +209,22 @@ class BoundRun:
     steps: tuple[BoundStep, ...]
 
 
+@dataclass(frozen=True)
+class BoundSubmission:
+    verified: VerifiedAssignment
+    assignment_id: str
+    project: str
+    repo: str
+    base: str
+    head: str
+    verifier: str
+    report: journey_verifier.Report
+    runs: tuple[BoundRun, ...]
+    proofs: Mapping[str, bytes]
+    proof_digests: Mapping[str, str]
+    target_digests: Mapping[str, str]
+
+
 def _apply_arm_order(
     plan: journey_challenge.Plan, ordered_arms: Iterable[journey_challenge.Arm]
 ) -> tuple[journey_challenge.Plan, dict[str, dict[str, str]]]:
@@ -788,7 +804,39 @@ def _normalize_sha256(value: object) -> str | None:
     return None
 
 
-def verify_report(verified: VerifiedAssignment, envelope: Mapping[str, object]) -> journey_verifier.Report:
+def _sibling_sealed_digests(
+    store: journey_verify.FileStore,
+    assignment_id: str,
+    expected_packet_sha256: str,
+) -> tuple[frozenset[str], frozenset[str]]:
+    sealed, _ = _load_sealed_record(store, assignment_id)
+    expected_packet = _normalize_sha256(expected_packet_sha256)
+    packet_digests: set[str] = set()
+    source_digests: set[str] = set()
+    for row in sealed["assignments"]:
+        if row["assignment_id"] == assignment_id:
+            continue
+        packet_digest = _normalize_sha256(row.get("packet_sha256"))
+        if packet_digest is not None and packet_digest != expected_packet:
+            packet_digests.add(packet_digest)
+        targets = row.get("targets")
+        if isinstance(targets, Mapping):
+            for spec in targets.values():
+                if isinstance(spec, Mapping):
+                    source_digest = _normalize_sha256(spec.get("source_digest"))
+                    if source_digest is not None:
+                        source_digests.add(source_digest)
+    return frozenset(packet_digests), frozenset(source_digests)
+
+
+def _verify_envelope_header(
+    verified: VerifiedAssignment,
+    envelope: Mapping[str, object],
+    *,
+    sibling_packet_digests: frozenset[str] = frozenset(),
+    swap_on_assignment_mismatch: bool = False,
+    swap_on_case_mismatch: bool = False,
+) -> journey_verifier.Report:
     if not isinstance(envelope, Mapping):
         raise Refused("invalid-envelope")
     verified_deps = frozenset((*verified.view.environment.permitted, *verified.view.environment.simulated))
@@ -814,20 +862,32 @@ def verify_report(verified: VerifiedAssignment, envelope: Mapping[str, object]) 
     if not isinstance(assignment_id, str) or not assignment_id:
         raise Refused("invalid-envelope")
     if assignment_id != verified.assignment["assignment_id"]:
-        raise Refused("changed-inputs")
+        raise Refused("swapped-submission" if swap_on_assignment_mismatch else "changed-inputs")
 
     if "packet_sha256" in envelope:
         normalized = _normalize_sha256(envelope["packet_sha256"])
-        if normalized is None or normalized != verified.assignment["packet_sha256"]:
+        if normalized is None:
+            raise Refused("changed-inputs")
+        if normalized != verified.assignment["packet_sha256"]:
+            if normalized in sibling_packet_digests:
+                raise Refused("swapped-submission")
             raise Refused("changed-inputs")
 
     raw_report = envelope["report"]
     if not isinstance(raw_report, Mapping):
         raise Refused("invalid-report")
+    if swap_on_case_mismatch:
+        raw_case = raw_report.get("case")
+        if isinstance(raw_case, str) and raw_case.strip() and raw_case != verified.view.case_ref:
+            raise Refused("swapped-submission")
     try:
         return journey_verifier.read_report(verified.view, verified.blinded_plan, raw_report)
     except (journey_verifier.ReportError, TypeError):
         raise Refused("invalid-report") from None
+
+
+def verify_report(verified: VerifiedAssignment, envelope: Mapping[str, object]) -> journey_verifier.Report:
+    return _verify_envelope_header(verified, envelope)
 
 
 def _valid_proof_ref(value: object) -> bool:
@@ -1095,6 +1155,162 @@ def _validate_proofs(
     return MappingProxyType(bytes_map), MappingProxyType(digests_map)
 
 
+def _is_control_envelope(envelope: Mapping[object, object]) -> bool:
+    if envelope.get("project") == journey_verify.CONTROL_PROJECT:
+        return True
+    provenance = envelope.get("provenance")
+    return isinstance(provenance, Mapping) and (
+        provenance.get("project_id") == journey_verify.CONTROL_PROJECT
+        or provenance.get("scope") == "control"
+    )
+
+
+def bind_submission(
+    batch: journey_verify.Batch,
+    *,
+    checkout: Path | str,
+    out_dir: Path | str,
+    envelope: Mapping[str, object],
+    rehearsal: bool,
+    expected_assignment_id: str | None = None,
+    verify_skill: Path | str | None = None,
+    protocol_version: str = journey_verify.PROTOCOL_VERSION,
+) -> BoundSubmission:
+    if rehearsal is not True:
+        raise Refused("rehearsal-required")
+    if batch.project == journey_verify.CONTROL_PROJECT:
+        raise Refused("synthetic-control")
+    if not isinstance(envelope, Mapping):
+        raise Refused("invalid-envelope")
+    if _is_control_envelope(envelope):
+        raise Refused("synthetic-control")
+
+    raw_assignment_id = envelope.get("assignment_id")
+    if expected_assignment_id is None:
+        if not isinstance(raw_assignment_id, str) or not raw_assignment_id.strip():
+            raise Refused("invalid-envelope")
+        target_assignment_id = raw_assignment_id
+    else:
+        target_assignment_id = expected_assignment_id
+
+    verified = verify_assignment(
+        batch,
+        checkout=checkout,
+        out_dir=out_dir,
+        assignment_id=target_assignment_id,
+        rehearsal=rehearsal,
+        verify_skill=verify_skill,
+        protocol_version=protocol_version,
+    )
+
+    if not isinstance(raw_assignment_id, str) or not raw_assignment_id.strip():
+        raise Refused("invalid-envelope")
+    if raw_assignment_id != verified.assignment["assignment_id"]:
+        raise Refused("swapped-submission")
+
+    store = journey_verify.FileStore(out_dir)
+    sibling_packet_digests, sibling_source_digests = _sibling_sealed_digests(
+        store,
+        str(verified.assignment["assignment_id"]),
+        str(verified.assignment["packet_sha256"]),
+    )
+    parsed_report = _verify_envelope_header(
+        verified,
+        envelope,
+        sibling_packet_digests=sibling_packet_digests,
+        swap_on_assignment_mismatch=True,
+        swap_on_case_mismatch=True,
+    )
+    runs = _validate_runs(
+        verified,
+        envelope.get("runs"),
+        other_source_digests=sibling_source_digests,
+    )
+    required_refs = sorted({
+        *(ref for obs in parsed_report.observations for ref in obs.proof),
+        *(step.proof for run in runs for step in run.steps),
+    })
+    proofs, proof_digests = _validate_proofs(envelope.get("proofs"), required_refs=required_refs)
+    target_digests = MappingProxyType({
+        spec["role"]: spec["source_digest"] for spec in verified.targets.values()
+    })
+    return BoundSubmission(
+        verified=verified,
+        assignment_id=str(verified.assignment["assignment_id"]),
+        project=str(verified.assignment["project"]),
+        repo=str(verified.assignment["repo"]),
+        base=str(verified.entry.candidate.base),
+        head=str(verified.entry.candidate.head),
+        verifier=str(verified.assignment["verifier"]),
+        report=parsed_report,
+        runs=runs,
+        proofs=proofs,
+        proof_digests=proof_digests,
+        target_digests=target_digests,
+    )
+
+
+def bound_to_record(bound: BoundSubmission) -> dict[str, object]:
+    assignment = bound.verified.assignment
+    all_proof_refs = sorted({
+        *bound.proofs,
+        *(step.proof for run in bound.runs for step in run.steps),
+    })
+    proof_ids = {ref: f"proof-{index}" for index, ref in enumerate(all_proof_refs, start=1)}
+    record: dict[str, object] = {
+        "version": EXCHANGE_VERSION,
+        "mode": "offline-rehearsal",
+        "rehearsal": True,
+        "assignment_id": bound.assignment_id,
+        "project": bound.project,
+        "repo": bound.repo,
+        "parent": str(assignment["parent"]),
+        "journey": str(assignment["journey"]),
+        "event_id": str(assignment["event_id"]),
+        "protocol": str(assignment["protocol"]),
+        "case_id": str(assignment["case_id"]),
+        "verifier": bound.verifier,
+        "builder": str(assignment["builder"]),
+        "base": journey_verify._group_hex(bound.base),
+        "head": journey_verify._group_hex(bound.head),
+        "packet_sha256": str(assignment["packet_sha256"]),
+        "verify_skill_digest": assignment["verify_skill_digest"],
+        "targets": {role: bound.target_digests[role] for role in sorted(bound.target_digests)},
+        "report": {
+            "case": bound.report.case,
+            "observations": len(bound.report.observations),
+            "missing": len(bound.report.missing),
+            "advisory": len(bound.report.advisory),
+            "dependencies": dict(sorted(bound.report.fidelity.items())),
+        },
+        "runs": [
+            {
+                "target": run.target,
+                "role": run.role,
+                "revision": journey_verify._group_hex(run.revision),
+                "source_digest": run.source_digest,
+                "arm_ref": run.arm_ref,
+                "arm_id": run.arm_id,
+                "arm_role": run.arm_role,
+                "attempt": run.attempt,
+                "steps": len(run.steps),
+                "failed_steps": sum(1 for step in run.steps if step.failed),
+                "proofs": [proof_ids[step.proof] for step in run.steps],
+            }
+            for run in bound.runs
+        ],
+        "proofs": {
+            proof_ids[ref]: {
+                "sha256": bound.proof_digests[ref],
+                "bytes": len(bound.proofs[ref]),
+            }
+            for ref in sorted(bound.proofs)
+        },
+    }
+    report.check_output(json.dumps(record, sort_keys=True, indent=2, allow_nan=False))
+    return record
+
+
 def _read_batch(args: argparse.Namespace) -> journey_verify.Batch:
     try:
         text = args.batch.read_text(encoding="utf-8")
@@ -1103,39 +1319,87 @@ def _read_batch(args: argparse.Namespace) -> journey_verify.Batch:
     return journey_verify.load_batch(text, project=args.project, as_of=args.as_of, digest=args.digest)
 
 
+def _read_envelope(path: Path) -> dict[str, object]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        raise Refused("unreadable") from None
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=report._unique_fields,
+            parse_constant=report._finite,
+            parse_float=report._finite,
+        )
+    except (Refused, ValueError, RecursionError):
+        raise Refused("invalid-envelope") from None
+    if not isinstance(parsed, dict):
+        raise Refused("invalid-envelope")
+    return parsed
+
+
+def _add_common_exchange_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("--batch", type=Path, required=True, help="frozen v1 journey batch JSON")
+    subparser.add_argument("--checkout", type=Path, required=True, help="trusted local git checkout")
+    subparser.add_argument("--out", metavar="DIR", required=True, help="private output directory")
+    subparser.add_argument("--rehearsal", action="store_true", help="acknowledge offline rehearsal mode")
+    subparser.add_argument("--project", help="expected project ID")
+    subparser.add_argument("--as-of", help="inclusive UTC cutoff (defaults to exported_at)")
+    subparser.add_argument("--digest", help="expected colon-grouped input digest")
+    subparser.add_argument("--verify-skill", type=Path, metavar="PATH", help="verify skill file inside checkout")
+    subparser.add_argument(
+        "--protocol-version", default=journey_verify.PROTOCOL_VERSION, help="verification protocol version"
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline independent journey verification operator exchange CLI.")
     subparsers = parser.add_subparsers(dest="command", required=True)
     export_parser = subparsers.add_parser(
         "export", help="Export blind journey verification tasks and sealed operator assignments."
     )
-    export_parser.add_argument("--batch", type=Path, required=True, help="frozen v1 journey batch JSON")
-    export_parser.add_argument("--checkout", type=Path, required=True, help="trusted local git checkout")
-    export_parser.add_argument("--out", metavar="DIR", required=True, help="private output directory")
+    _add_common_exchange_args(export_parser)
     export_parser.add_argument("--verifier", metavar="ID", required=True, help="assigned independent verifier ID")
-    export_parser.add_argument("--rehearsal", action="store_true", help="acknowledge offline rehearsal mode")
-    export_parser.add_argument("--project", help="expected project ID")
-    export_parser.add_argument("--as-of", help="inclusive UTC cutoff (defaults to exported_at)")
-    export_parser.add_argument("--digest", help="expected colon-grouped input digest")
     export_parser.add_argument("--permitted", action="append", default=[], metavar="DEP", help="permitted dependency")
     export_parser.add_argument("--simulated", action="append", default=[], metavar="DEP", help="simulated dependency")
-    export_parser.add_argument("--verify-skill", type=Path, metavar="PATH", help="verify skill file inside checkout")
-    export_parser.add_argument(
-        "--protocol-version", default=journey_verify.PROTOCOL_VERSION, help="verification protocol version"
+
+    import_parser = subparsers.add_parser(
+        "import", help="Verify and bind a returned independent verifier submission."
     )
+    _add_common_exchange_args(import_parser)
+    import_parser.add_argument(
+        "--return", dest="return_file", type=Path, required=True, help="returned verifier submission JSON"
+    )
+    import_parser.add_argument("--assignment", metavar="ID", help="expected assignment ID")
+
     args = parser.parse_args(argv)
     try:
-        record = export_assignments(
-            _read_batch(args),
-            checkout=args.checkout,
-            out_dir=args.out,
-            verifier=args.verifier,
-            rehearsal=args.rehearsal,
-            permitted=args.permitted,
-            simulated=args.simulated,
-            verify_skill=args.verify_skill,
-            protocol_version=args.protocol_version,
-        )
+        if not args.rehearsal:
+            raise Refused("rehearsal-required")
+        if args.command == "export":
+            record = export_assignments(
+                _read_batch(args),
+                checkout=args.checkout,
+                out_dir=args.out,
+                verifier=args.verifier,
+                rehearsal=args.rehearsal,
+                permitted=args.permitted,
+                simulated=args.simulated,
+                verify_skill=args.verify_skill,
+                protocol_version=args.protocol_version,
+            )
+        else:
+            bound = bind_submission(
+                _read_batch(args),
+                checkout=args.checkout,
+                out_dir=args.out,
+                envelope=_read_envelope(args.return_file),
+                rehearsal=args.rehearsal,
+                expected_assignment_id=args.assignment,
+                verify_skill=args.verify_skill,
+                protocol_version=args.protocol_version,
+            )
+            record = bound_to_record(bound)
         out = json.dumps(record, sort_keys=True, indent=2, allow_nan=False)
         report.check_output(out)
     except Refused as exc:
