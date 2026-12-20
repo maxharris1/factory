@@ -17,6 +17,7 @@ ARCHIVE = "d" * 64
 RUN = "e" * 16
 FIRST = "grok-2-example"
 SECOND = "grok-10-example"
+BRANCH = "qa/disposable-1"
 NOW = 1_800_000_000
 
 
@@ -29,6 +30,28 @@ def preflight(now=NOW):
                 {"model": name, "kind": "pin", "available": True, "included": True}
                 for name in (SECOND, FIRST)
             ],
+        },
+    }
+
+
+def direct_preflight(now=NOW):
+    return {
+        **preflight(now),
+        "transport": "direct-cli",
+        "cli": {
+            "remote_stop_attended": True,
+            "api_key_override": False,
+            "substitution_blocked": True,
+            "cloud_eligible": True,
+        },
+        "checkout": {
+            "head": HEAD,
+            "branch": BRANCH,
+            "detached": False,
+            "published": True,
+            "remote_head": HEAD,
+            "dirty": False,
+            "untracked": False,
         },
     }
 
@@ -135,6 +158,7 @@ def test_hosted_pilot_requires_separate_proofs_and_never_authorizes_cutover(summ
     assert result.stderr == ""
     assert result.returncode == 0
     assert json.loads(result.stdout) == {
+        "transport": "automation",
         "selection": "rank-1", "hosted": "verified", "served_model": "verified", "billing": "verified",
         "browser": "verified", "pilot": "verified", "defect_detection": "unscored",
         "automatic_cutover": "blocked",
@@ -253,3 +277,529 @@ def test_observed_duplicates_and_wrong_head_are_production_failures(summary):
     assert report["production"]["duplicate_delivery"] == "failed"
     assert report["production"]["private_head_assignment"] == "failed"
     assert report["automatic_cutover"] == "blocked"
+
+
+def test_direct_preflight_passes_without_automation_fields():
+    packet = direct_preflight(int(time.time()))
+    assert not ({"automation", "trigger", "webhook", "schedule"} & packet.keys())
+    result = cli("select", json.dumps(packet))
+    assert result.stderr == ""
+    assert result.returncode == 0
+    assert json.loads(result.stdout) == {
+        "phase": "preflight", "selection": "rank-1", "transport": "direct-cli",
+    }
+
+
+def test_direct_preflight_retains_ranking_exact_grok_and_account_checks():
+    packet = direct_preflight()
+    packet["snapshot"]["options"][1]["included"] = False
+    selection = pilot.select(packet, NOW)
+    assert selection.category == "rank-2" and selection.model == SECOND
+    packet["snapshot"]["options"][0]["available"] = False
+    assert pilot.select(packet, NOW).category == "no-eligible-model"
+
+    for bad_model in ("grok-auto", "grok-latest", "other-4"):
+        packet = direct_preflight()
+        packet["ranking"] = [bad_model]
+        packet["snapshot"]["options"] = [dict(packet["snapshot"]["options"][0], model=bad_model)]
+        assert pilot.select(packet, NOW).category == "no-eligible-model"
+
+    for change, reason in (
+        ({"account": "f" * 16}, "wrong-account"),
+        ({"personal": False}, "wrong-account"),
+        ({"personal": 1}, "wrong-account"),
+        ({"observed_at": NOW - 3601}, "stale"),
+        ({"overage_blocked": False}, "spend-unprotected"),
+    ):
+        packet = direct_preflight()
+        packet["snapshot"].update(change)
+        assert pilot.select(packet, NOW).category == reason
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({"api_key_override": True}, "api-key-override"),
+    ({"api_key_override": 0}, "api-key-override"),
+    ({"api_key_override": "unknown"}, "api-key-override"),
+    ({"substitution_blocked": False}, "substitution-risk"),
+    ({"substitution_blocked": 1}, "substitution-risk"),
+    ({"substitution_blocked": "unknown"}, "substitution-risk"),
+    ({"cloud_eligible": False}, "cloud-ineligible"),
+    ({"cloud_eligible": None}, "cloud-ineligible"),
+    ({"remote_stop_attended": False}, "stop-unattended"),
+    ({"remote_stop_attended": "yes"}, "stop-unattended"),
+    ({"unknown_control": True}, "invalid-input"),
+    ({"automation": True}, "invalid-input"),
+])
+def test_direct_preflight_blocks_unsafe_or_unknown_cli_controls(change, reason):
+    packet = direct_preflight(int(time.time()))
+    packet["cli"].update(change)
+    selection = pilot.select(packet, int(time.time()))
+    assert selection.category == reason and selection.model is None
+    result = cli("select", json.dumps(packet))
+    assert result.stderr == ""
+    assert result.returncode == 2
+    assert json.loads(result.stdout) == {
+        "phase": "preflight", "selection": reason, "transport": "direct-cli",
+    }
+
+
+def test_direct_preflight_blocks_missing_cli_unknown_transport_and_automation_fields():
+    packet = direct_preflight()
+    del packet["cli"]
+    assert pilot.select(packet, NOW).category == "invalid-input"
+
+    for field, reason in (
+        ("api_key_override", "api-key-override"),
+        ("substitution_blocked", "substitution-risk"),
+        ("cloud_eligible", "cloud-ineligible"),
+        ("remote_stop_attended", "stop-unattended"),
+    ):
+        packet = direct_preflight()
+        del packet["cli"][field]
+        assert pilot.select(packet, NOW).category == reason
+
+    for field in ("automation", "webhook"):
+        packet = direct_preflight(int(time.time()))
+        packet[field] = "private-path"
+        assert pilot.select(packet, NOW).category == "invalid-input"
+        result = cli("select", json.dumps(packet))
+        assert result.returncode == 2 and result.stderr == ""
+        assert "private-path" not in result.stdout
+
+    for bad_transport in ("private-path", "", None, 123):
+        packet = direct_preflight(int(time.time()))
+        packet["transport"] = bad_transport
+        assert pilot.select(packet, NOW).category == "invalid-input"
+        result = cli("select", json.dumps(packet))
+        assert result.returncode == 2 and result.stderr == ""
+        assert "private-path" not in result.stdout
+
+    legacy = preflight()
+    legacy["transport"] = "automation"
+    assert pilot.select(legacy, NOW).category == "rank-1"
+    for forbidden in ("cli", "checkout"):
+        bad_legacy = preflight()
+        bad_legacy[forbidden] = direct_preflight()[forbidden]
+        assert pilot.select(bad_legacy, NOW).category == "invalid-input"
+
+
+def test_checkout_boundary_passes_clean_published_branch_at_reviewed_head():
+    packet = direct_preflight()
+    selection = pilot.select(packet, NOW)
+    assert selection.category == "rank-1" and selection.model == FIRST
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({"dirty": True}, "checkout-unsafe"),
+    ({"untracked": True}, "checkout-unsafe"),
+    ({"remote_head": "f" * 40}, "checkout-unsafe"),
+    ({"published": False}, "checkout-unsafe"),
+    ({"detached": True}, "checkout-unsafe"),
+    ({"branch": "HEAD"}, "checkout-unsafe"),
+    ({"branch": ""}, "checkout-unsafe"),
+    ({"branch": ".hidden"}, "checkout-unsafe"),
+    ({"branch": "qa/..bad"}, "checkout-unsafe"),
+    ({"branch": "qa branch"}, "checkout-unsafe"),
+    ({"branch": "unknown"}, "checkout-unsafe"),
+    ({"head": "f" * 40}, "checkout-unsafe"),
+    ({"head": "f" * 40, "remote_head": "f" * 40}, "checkout-unsafe"),
+    ({"dirty": "unknown"}, "checkout-unsafe"),
+    ({"dirty": 0}, "checkout-unsafe"),
+    ({"dirty": None}, "checkout-unsafe"),
+    ({"untracked": "unknown"}, "checkout-unsafe"),
+    ({"untracked": 0}, "checkout-unsafe"),
+    ({"untracked": None}, "checkout-unsafe"),
+    ({"published": "unknown"}, "checkout-unsafe"),
+    ({"published": 1}, "checkout-unsafe"),
+    ({"detached": "unknown"}, "checkout-unsafe"),
+    ({"detached": 0}, "checkout-unsafe"),
+    ({"remote_head": "unknown"}, "checkout-unsafe"),
+    ({"remote_head": None}, "checkout-unsafe"),
+    ({"head": "unknown"}, "checkout-unsafe"),
+    ({"branch": None}, "checkout-unsafe"),
+    ({"push_option": True}, "invalid-input"),
+])
+def test_checkout_boundary_refuses_unsafe_or_unknown_states(change, reason):
+    packet = direct_preflight(int(time.time()))
+    packet["checkout"].update(change)
+    selection = pilot.select(packet, int(time.time()))
+    assert selection.category == reason and selection.model is None
+    result = cli("select", json.dumps(packet))
+    assert result.stderr == ""
+    assert result.returncode == 2
+    assert json.loads(result.stdout) == {
+        "phase": "preflight", "selection": reason, "transport": "direct-cli",
+    }
+
+
+def test_checkout_boundary_refuses_missing_checkout_or_fields():
+    packet = direct_preflight()
+    del packet["checkout"]
+    assert pilot.select(packet, NOW).category == "checkout-unsafe"
+
+    for field in ("head", "branch", "detached", "published", "remote_head", "dirty", "untracked"):
+        packet = direct_preflight()
+        del packet["checkout"][field]
+        assert pilot.select(packet, NOW).category == "checkout-unsafe", field
+
+
+def direct_evidence(summary, now=NOW):
+    common = {"run_id": RUN, "account": ACCOUNT, "head": HEAD, "transport": "direct-cli", "recorded_at": now - 10}
+    return {
+        **direct_preflight(now),
+        "send": {
+            "outcome": "accepted", "requested_model": FIRST, "local_exit": 0,
+            "reconciled": False, "duplicate_send": False, "auto_retry": False,
+        },
+        "run": {
+            "run_id": RUN, "account": ACCOUNT, "head": HEAD, "transport": "direct-cli",
+            "started_at": now - 60, "environment": ENVIRONMENT, "platform": "cursor-cloud",
+            "personal": True, "selected": FIRST, "completed": True, "count": 1,
+        },
+        "serving": {**common, "environment": ENVIRONMENT, "source": "execution", "complete": True, "models": [FIRST]},
+        "billing": {**common, "final": True, "category": "included", "paid_credit_debit": 0, "new_charges": 0},
+        "browser": {**common, "environment": ENVIRONMENT, "platform": "cursor-cloud", "archive_sha256": ARCHIVE},
+        "retained": {"run_id": RUN, "transport": "direct-cli", "archive_sha256": ARCHIVE, "summary": summary},
+    }
+
+
+def direct_stop_evidence(now=NOW):
+    return {
+        **direct_preflight(now),
+        "send": {
+            "outcome": "uncertain", "requested_model": FIRST, "local_exit": 124,
+            "reconciled": True, "duplicate_send": False, "auto_retry": False,
+        },
+        "run": {
+            "run_id": RUN, "account": ACCOUNT, "head": HEAD, "transport": "direct-cli",
+            "started_at": now - 60, "environment": ENVIRONMENT, "platform": "cursor-cloud",
+            "personal": True, "selected": FIRST, "completed": False, "count": 1,
+        },
+        "stop": {
+            "run_id": RUN, "account": ACCOUNT, "head": HEAD, "transport": "direct-cli",
+            "recorded_at": now - 10, "attended": True, "ack": True,
+            "remote_terminal_confirmed": True, "local_exit": 1,
+        },
+    }
+
+
+def test_direct_cli_audit_blocks_legacy_automation_receipts(summary):
+    now = int(time.time())
+    direct_audit = evidence(summary, now) | direct_preflight(now)
+    result = cli("audit", json.dumps(direct_audit))
+    assert result.stderr == ""
+    assert result.returncode == 2
+    report = json.loads(result.stdout)
+    assert report["transport"] == "direct-cli"
+    assert report["selection"] == "rank-1"
+    assert report["phase"] == "blocked"
+    assert report["reconciliation"] == "failed"
+    assert report["pilot"] == "blocked"
+    assert report["automatic_cutover"] == "blocked"
+    for dimension in ("hosted", "served_model", "billing", "browser"):
+        assert report[dimension] == "failed", dimension
+    assert pilot.select(direct_audit, now).category == "invalid-input"
+    assert pilot.select(direct_audit, now).model is None
+
+    upgraded_attempt = direct_audit | {"send": direct_evidence(summary, now)["send"]}
+    upgraded_report = pilot.audit(upgraded_attempt, now)
+    assert upgraded_report["transport"] == "direct-cli"
+    assert upgraded_report["phase"] == "blocked"
+    assert upgraded_report["pilot"] == "blocked"
+    for dimension in ("hosted", "served_model", "billing", "browser"):
+        assert upgraded_report[dimension] == "failed", dimension
+
+    for extra in (
+        {"transport": "direct-cli"},
+        {"cli": direct_preflight(now)["cli"]},
+        {"checkout": direct_preflight(now)["checkout"]},
+        {"send": direct_evidence(summary, now)["send"]},
+        {"stop": direct_stop_evidence(now)["stop"]},
+        {"transport": "automation", "cli": direct_preflight(now)["cli"]},
+        {"transport": "unknown"},
+    ):
+        blocked = pilot.audit(evidence(summary, now) | extra, now)
+        assert blocked["selection"] == "invalid-input", extra
+        assert blocked["pilot"] == "blocked", extra
+        for dimension in ("hosted", "served_model", "billing", "browser"):
+            assert blocked[dimension] == "failed", (extra, dimension)
+
+    preflight_only = pilot.audit(direct_preflight(now), now)
+    assert preflight_only["transport"] == "direct-cli"
+    assert preflight_only["selection"] == "rank-1"
+    assert preflight_only["phase"] == "preflight"
+    assert preflight_only["reconciliation"] == "not-required"
+    assert preflight_only["remote_stop"] == "unverified"
+    assert preflight_only["pilot"] == "blocked"
+    for dimension in ("hosted", "served_model", "billing", "browser"):
+        assert preflight_only[dimension] == "unverified", dimension
+
+    for legacy_extra in ({}, {"transport": "automation"}):
+        legacy = cli("audit", json.dumps(evidence(summary, now) | legacy_extra))
+        assert legacy.stderr == ""
+        assert legacy.returncode == 0
+        payload = json.loads(legacy.stdout)
+        assert payload["transport"] == "automation"
+        assert payload["pilot"] == "verified"
+        assert payload["automatic_cutover"] == "blocked"
+        assert payload["defect_detection"] == "unscored"
+
+
+def test_direct_cli_lifecycle_phases_distinguish_preflight_uncertain_completion_and_stop(summary):
+    now = int(time.time())
+
+    pre = cli("audit", json.dumps(direct_preflight(now)))
+    assert pre.stderr == "" and pre.returncode == 2
+    assert json.loads(pre.stdout) == {
+        "transport": "direct-cli", "phase": "preflight", "reconciliation": "not-required",
+        "remote_stop": "unverified", "selection": "rank-1", "hosted": "unverified",
+        "served_model": "unverified", "billing": "unverified", "browser": "unverified",
+        "pilot": "blocked", "defect_detection": "unscored", "automatic_cutover": "blocked",
+        "production": {"duplicate_delivery": "unverified", "private_head_assignment": "unverified",
+                       "result_collection": "unverified", "confirmed_cancellation": "unverified"},
+    }
+
+    uncertain_packet = {
+        **direct_preflight(now),
+        "send": {
+            "outcome": "uncertain", "requested_model": FIRST, "local_exit": 0,
+            "reconciled": False, "duplicate_send": False, "auto_retry": False,
+        },
+    }
+    uncertain = cli("audit", json.dumps(uncertain_packet))
+    assert uncertain.stderr == "" and uncertain.returncode == 2
+    uncertain_report = json.loads(uncertain.stdout)
+    assert uncertain_report["phase"] == "uncertain-acceptance"
+    assert uncertain_report["reconciliation"] == "required"
+    assert uncertain_report["remote_stop"] == "unverified"
+    assert uncertain_report["hosted"] == "unverified"
+    assert uncertain_report["pilot"] == "blocked"
+
+    completed = cli("audit", json.dumps(direct_evidence(summary, now)))
+    assert completed.stderr == "" and completed.returncode == 0
+    assert json.loads(completed.stdout) == {
+        "transport": "direct-cli", "phase": "hosted-completion", "reconciliation": "not-required",
+        "remote_stop": "unverified", "selection": "rank-1", "hosted": "verified",
+        "served_model": "verified", "billing": "verified", "browser": "verified",
+        "pilot": "verified", "defect_detection": "unscored", "automatic_cutover": "blocked",
+        "production": {"duplicate_delivery": "unverified", "private_head_assignment": "unverified",
+                       "result_collection": "unverified", "confirmed_cancellation": "unverified"},
+    }
+
+    reconciled_packet = direct_evidence(summary, now)
+    reconciled_packet["send"].update(outcome="uncertain", local_exit=124, reconciled=True)
+    reconciled_report = pilot.audit(reconciled_packet, now)
+    assert reconciled_report["phase"] == "hosted-completion"
+    assert reconciled_report["reconciliation"] == "reconciled"
+    assert reconciled_report["pilot"] == "verified"
+
+    stopped = cli("audit", json.dumps(direct_stop_evidence(now)))
+    assert stopped.stderr == "" and stopped.returncode == 2
+    stopped_report = json.loads(stopped.stdout)
+    assert stopped_report["transport"] == "direct-cli"
+    assert stopped_report["phase"] == "confirmed-remote-stop"
+    assert stopped_report["reconciliation"] == "reconciled"
+    assert stopped_report["remote_stop"] == "verified"
+    assert stopped_report["pilot"] == "blocked"
+    assert stopped_report["automatic_cutover"] == "blocked"
+    assert stopped_report["defect_detection"] == "unscored"
+    assert stopped_report["production"]["confirmed_cancellation"] == "unverified"
+
+
+def test_uncertain_acceptance_requires_reconciliation_before_further_action(summary):
+    packet = direct_evidence(summary)
+    packet["send"].update(outcome="uncertain", reconciled=False, local_exit=0, requested_model=FIRST)
+    report = pilot.audit(packet, NOW)
+    assert report["phase"] == "uncertain-acceptance"
+    assert report["reconciliation"] == "required"
+    assert report["hosted"] == "failed"
+    assert report["pilot"] == "blocked"
+    assert report["automatic_cutover"] == "blocked"
+
+    stop_packet = direct_stop_evidence()
+    stop_packet["send"].update(outcome="uncertain", reconciled=False, local_exit=0)
+    stop_report = pilot.audit(stop_packet, NOW)
+    assert stop_report["phase"] == "uncertain-acceptance"
+    assert stop_report["reconciliation"] == "required"
+    assert stop_report["hosted"] == "failed"
+    assert stop_report["remote_stop"] == "failed"
+    assert stop_report["pilot"] == "blocked"
+
+
+@pytest.mark.parametrize("change, marks_duplicate", [
+    ({"duplicate_send": True}, True),
+    ({"auto_retry": True}, True),
+    ({"duplicate_send": 0}, False),
+    ({"auto_retry": "no"}, False),
+])
+def test_direct_cli_blocks_duplicate_send_and_auto_retry(summary, change, marks_duplicate):
+    packet = direct_evidence(summary)
+    packet["send"].update(change)
+    report = pilot.audit(packet, NOW)
+    assert report["hosted"] == "failed"
+    assert report["pilot"] == "blocked"
+    assert report["phase"] == "blocked"
+    assert report["automatic_cutover"] == "blocked"
+    expected_dup = "failed" if marks_duplicate else "unverified"
+    assert report["production"]["duplicate_delivery"] == expected_dup
+
+    send_only = {**direct_preflight(), "send": {**packet["send"]}}
+    send_report = pilot.audit(send_only, NOW)
+    assert send_report["hosted"] == "failed"
+    assert send_report["pilot"] == "blocked"
+    assert send_report["production"]["duplicate_delivery"] == expected_dup
+
+
+def test_local_exit_stop_ack_and_requested_pin_cannot_prove_stop_or_served_model(summary):
+    unconfirmed = direct_stop_evidence()
+    unconfirmed["stop"].update(ack=True, local_exit=0, remote_terminal_confirmed=False)
+    report = pilot.audit(unconfirmed, NOW)
+    assert report["phase"] != "confirmed-remote-stop"
+    assert report["phase"] == "blocked"
+    assert report["remote_stop"] == "failed"
+    assert report["pilot"] == "blocked"
+    assert report["automatic_cutover"] == "blocked"
+    assert report["production"]["confirmed_cancellation"] == "unverified"
+
+    for bad_stop in (
+        {"attended": False},
+        {"remote_terminal_confirmed": 1},
+        {"ack": 1},
+        {"local_exit": True},
+        {"recorded_at": NOW - 61},
+        {"recorded_at": NOW + 1},
+        {"run_id": "f" * 16},
+        {"account": "f" * 16},
+        {"head": "f" * 40},
+        {"transport": "automation"},
+    ):
+        packet = direct_stop_evidence()
+        packet["stop"].update(bad_stop)
+        bad_report = pilot.audit(packet, NOW)
+        assert bad_report["phase"] == "blocked", bad_stop
+        assert bad_report["remote_stop"] == "failed", bad_stop
+        assert bad_report["pilot"] == "blocked", bad_stop
+
+    stop_no_transport = direct_stop_evidence()
+    del stop_no_transport["stop"]["transport"]
+    stop_no_transport_report = pilot.audit(stop_no_transport, NOW)
+    assert stop_no_transport_report["phase"] == "blocked"
+    assert stop_no_transport_report["remote_stop"] == "failed"
+    assert stop_no_transport_report["pilot"] == "blocked"
+
+    contradictory = direct_evidence(summary)
+    contradictory["stop"] = direct_stop_evidence()["stop"]
+    contra_report = pilot.audit(contradictory, NOW)
+    assert contra_report["phase"] == "blocked"
+    assert contra_report["hosted"] == "failed"
+    assert contra_report["remote_stop"] == "failed"
+    assert contra_report["pilot"] == "blocked"
+
+    no_serving = direct_evidence(summary)
+    del no_serving["serving"]
+    no_serving_report = pilot.audit(no_serving, NOW)
+    assert no_serving_report["served_model"] == "unverified"
+    assert no_serving_report["pilot"] == "blocked"
+    assert no_serving_report["phase"] == "blocked"
+
+    for bad_model_case in (
+        ("serving", {"source": "request"}),
+        ("serving", {"models": [SECOND]}),
+        ("send", {"requested_model": SECOND}),
+    ):
+        section, change = bad_model_case
+        packet = direct_evidence(summary)
+        packet[section].update(change)
+        bad_model_report = pilot.audit(packet, NOW)
+        assert bad_model_report["served_model"] == "failed", bad_model_case
+        assert bad_model_report["pilot"] == "blocked", bad_model_case
+        assert bad_model_report["phase"] == "blocked", bad_model_case
+
+
+@pytest.mark.parametrize("section, dimension", [
+    ("run", "hosted"),
+    ("serving", "served_model"),
+    ("billing", "billing"),
+    ("browser", "browser"),
+    ("retained", "browser"),
+])
+def test_direct_cli_rejects_crossed_automation_receipts_both_directions(summary, section, dimension):
+    missing_transport = direct_evidence(summary)
+    del missing_transport[section]["transport"]
+    report = pilot.audit(missing_transport, NOW)
+    assert report[dimension] == "failed"
+    assert report["pilot"] == "blocked"
+    assert report["phase"] == "blocked"
+
+    automation_transport = direct_evidence(summary)
+    automation_transport[section]["transport"] = "automation"
+    report = pilot.audit(automation_transport, NOW)
+    assert report[dimension] == "failed"
+    assert report["pilot"] == "blocked"
+    assert report["phase"] == "blocked"
+
+    for legacy_extra in ({}, {"transport": "automation"}):
+        legacy = evidence(summary) | legacy_extra
+        legacy[section] = {**legacy[section], "transport": "direct-cli"}
+        legacy_report = pilot.audit(legacy, NOW)
+        assert legacy_report["transport"] == "automation"
+        assert legacy_report[dimension] == "failed"
+        assert legacy_report["pilot"] == "blocked"
+
+
+def test_direct_cli_rejects_missing_data_wrong_model_binding_mismatch_and_paid_credits(summary):
+    for section in ("send", "run", "serving", "billing", "browser", "retained"):
+        packet = direct_evidence(summary)
+        receipt = packet.pop(section)
+        assert pilot.audit(packet, NOW)["pilot"] == "blocked", section
+        for key in receipt:
+            packet[section] = {k: v for k, v in receipt.items() if k != key}
+            assert pilot.audit(packet, NOW)["pilot"] == "blocked", (section, key)
+        for key in {"run_id", "account", "head"} & receipt.keys():
+            packet[section] = {**receipt, key: "f" * len(receipt[key])}
+            assert pilot.audit(packet, NOW)["pilot"] == "blocked", (section, key)
+
+    for section, change, dimension in (
+        ("run", {"selected": SECOND}, "served_model"),
+        ("serving", {"models": [FIRST, SECOND]}, "served_model"),
+        ("serving", {"models": ["auto"]}, "served_model"),
+        ("serving", {"environment": "f" * 16}, "served_model"),
+        ("billing", {"paid_credit_debit": 1}, "billing"),
+        ("billing", {"paid_credit_debit": False}, "billing"),
+        ("billing", {"new_charges": 1}, "billing"),
+        ("billing", {"category": "on-demand"}, "billing"),
+        ("billing", {"final": False}, "billing"),
+        ("browser", {"environment": "f" * 16}, "browser"),
+        ("retained", {"archive_sha256": "f" * 64}, "browser"),
+        ("retained", {"summary": {}}, "browser"),
+    ):
+        packet = direct_evidence(summary)
+        packet[section].update(change)
+        report = pilot.audit(packet, NOW)
+        assert report[dimension] == "failed", (section, change)
+        assert report["pilot"] == "blocked", (section, change)
+        assert report["phase"] == "blocked", (section, change)
+        if section == "billing":
+            assert report["hosted"] == report["served_model"] == report["browser"] == "verified"
+
+
+def test_direct_cli_successful_control_never_authorizes_production_or_scores_judgment(summary):
+    packet = direct_evidence(summary)
+    packet["production"] = {
+        "duplicate_delivery": "passed",
+        "private_head_assignment": "verified",
+        "result_collection": "failed",
+        "confirmed_cancellation": "verified",
+    }
+    report = pilot.audit(packet, NOW)
+    assert report["transport"] == "direct-cli"
+    assert report["phase"] == "hosted-completion"
+    assert report["pilot"] == "verified"
+    assert report["defect_detection"] == "unscored"
+    assert report["automatic_cutover"] == "blocked"
+    assert report["production"] == {
+        "duplicate_delivery": "unverified",
+        "private_head_assignment": "unverified",
+        "result_collection": "failed",
+        "confirmed_cancellation": "unverified",
+    }

@@ -432,6 +432,42 @@ def test_schema_errors(tmp_path: Path, text: str, message: str) -> None:
 
 
 @pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        ("", 0.0),
+        ("headroom_floor: 0\n", 0.0),
+        ("headroom_floor: 0.0\n", 0.0),
+        ("headroom_floor: 0.05\n", 0.05),
+    ],
+)
+def test_headroom_floor_defaults_to_zero_and_accepts_valid_numbers(
+    tmp_path: Path, header: str, expected: float
+) -> None:
+    config, findings = load_machines_yml(write(tmp_path, header + "devices:\n" + BOX))
+
+    assert config is not None, findings
+    assert errors(findings) == []
+    assert config.headroom_floor == expected
+    assert isinstance(config.headroom_floor, float)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["-0.01", "1", "1.5", '"0.05"', "true", "null", ".nan", ".inf"],
+)
+def test_headroom_floor_rejects_invalid_values(tmp_path: Path, raw: str) -> None:
+    config, findings = load_machines_yml(
+        write(tmp_path, f"headroom_floor: {raw}\ndevices:\n" + BOX)
+    )
+
+    assert config is None
+    assert any(
+        "headroom_floor must be a number from 0 up to but not including 1" in item
+        for item in errors(findings)
+    ), findings
+
+
+@pytest.mark.parametrize(
     ("value", "message"),
     [
         ("/mnt/c/Users/max/work", "must not be under /mnt/"),

@@ -12,7 +12,6 @@ from lib import account_doctor, signin_broker, usage_readings, usage_record, usa
 from lib.account_doctor import SignIn
 from lib.dashboard import AUDIT_RESULTS, collect_snapshot
 from lib.dashboard_accounts import attention_count, attention_pairs, needs_pair_attention, read_accounts
-from lib.device_pool import FLOOR
 from lib.usage_readings import UNREAD, Freshness, Reading, StoredRow, freshness_by_pair
 from tests.test_dashboard import add_job, make_db
 from tests.test_remote_start import config_of
@@ -367,14 +366,23 @@ def test_each_account_carries_its_usage_floor_and_running_jobs(tmp_path: Path) -
     accounts = by_id(snapshot_accounts(tmp_path))
     default = accounts["claude-default"]
     assert (default["five_hour_used"], default["seven_day_used"], default["headroom"], default["floor"]) == (
-        0.25, 0.6, pytest.approx(0.4), FLOOR,
+        0.25, 0.6, pytest.approx(0.4), 0.0,
     )
+    assert all(account["floor"] == 0.0 for account in accounts.values())
     assert accounts["claude-b"]["five_hour_used"] is None
     assert accounts["claude-b"]["headroom"] is None
     assert default["running"] == [{"ticket": "42", "kind": "fix", "device": "box"}]
     assert accounts["claude-b"]["running"] == [{"ticket": "41", "kind": "build", "device": "pc"}]
     assert accounts["codex-default"]["running"] == [{"ticket": "43", "kind": "review", "device": "pc"}]
     assert accounts["ext-grok"]["running"] == []
+
+
+def test_dashboard_accounts_report_configured_headroom_floor(tmp_path: Path) -> None:
+    db, machines = world(tmp_path)
+    machines.write_text("headroom_floor: 0.05\n" + MACHINES, encoding="utf-8")
+    accounts = collect_snapshot(db, tmp_path / "poll.log", now=NOW, machines_path=machines)["accounts"]
+    assert accounts
+    assert all(account["floor"] == 0.05 for account in accounts)
 
 
 @pytest.mark.parametrize("usage_tables", [False, True], ids=["no-usage-tables", "usage-tables"])
