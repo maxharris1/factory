@@ -1,5 +1,13 @@
+import ast
+import importlib.util
+import json
+import os
 import random
+import re
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -443,3 +451,208 @@ def test_ac3_rejects_invalid_claims_spend_and_severity(record, reason):
     register = parse_register(_register([_row(0)]))
     with pytest.raises(ValueError, match=reason):
         _observations(register, record)
+
+
+ROOT = Path(__file__).resolve().parent.parent
+CLI = ROOT / "scripts" / "parent_cohort.py"
+_spec = importlib.util.spec_from_file_location("parent_cohort", CLI)
+cli = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(cli)
+AS_OF = "2026-12-08T20:30:00Z"
+
+
+def _cli(capsys, *argv):
+    code = cli.main([str(a) for a in argv])
+    out, err = capsys.readouterr()
+    return code, out, err
+
+
+def _cohort_files(tmp_path, *, seed=11, register_edit=None, observations_edit=None):
+    rows = [_row(n) for n in range(22)]
+    rows[2] = _row(2, excluded="operator: internal test")
+    rows[5] = _row(5, challenge=True)
+    claim = _event(3, "claim", report="ready3", child="a")
+    audit = _event(3, "audit", report="proof3", child="a", result="verified")
+    records = [
+        _event(0, "claim"), _event(0, "audit", report="a0", result="verified"),
+        _event(1, "claim"),
+        claim, dict(claim, child="b"), audit, dict(audit, child="b", pr="pr2"),
+        _event(4, "claim"), _miss(4, "minor", material=False),
+        _miss(6, "major", material=True),
+        _event(7, "claim", "2026-12-08T08:00:00Z"), _event(7, "audit", report="a7", result="verified"),
+        _event(8, "claim"), _miss(8, material=True),
+        _event(9, "claim"), _miss(9, "major", material=True),
+        _event(21, "claim"), _miss(21, material=True),
+        *[_event(n, "spend", report=f"bill{n}", cost_usd=n / 4) for n in range(22) if n not in (2, 5, 10)],
+    ]
+    register = _register(rows, seed=seed)
+    observations = {"schema_version": 1, "project": "factory", "records": records}
+    if register_edit:
+        register_edit(register)
+    if observations_edit:
+        observations_edit(observations)
+    register_path, observations_path = tmp_path / "register.json", tmp_path / "observations.json"
+    register_path.write_text(json.dumps(register))
+    observations_path.write_text(json.dumps(observations))
+    return register, observations, register_path, observations_path
+
+
+def _naive(register, observations, as_of):
+    def instant(text):
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(UTC)
+
+    eligible = [
+        r for r in register["rows"]
+        if not r["challenge"] and not r.get("unresolved") and not r.get("excluded") and r["original"] and r["user_facing"]
+    ]
+    cohort = sorted(eligible, key=lambda r: (instant(r["created_at"]), r["parent"]))[:20]
+    unique, seen = [], set()
+    for record in observations["records"]:
+        if record.get("report") in seen:
+            continue
+        if "report" in record:
+            seen.add(record["report"])
+        unique.append(record)
+    cutoff = instant(as_of)
+    verified = claimed = audited = 0
+    spend, false_passes = 0.0, set()
+    for row in cohort:
+        deadline = instant(row["created_at"]) + timedelta(hours=168)
+        mine = [r for r in unique if r["parent"] == row["parent"] and instant(r["at"]) <= min(deadline, cutoff)]
+        spend += sum(r["cost_usd"] for r in mine if r["kind"] == "spend")
+        if cutoff < deadline:
+            continue
+        results = {r["result"] for r in mine if r["kind"] == "audit"}
+        verified += results == {"verified"}
+        if not any(r["kind"] == "claim" for r in mine):
+            continue
+        claimed += 1
+        audited += bool(results)
+        misses = [r["severity"] for r in mine if r.get("result") == "contradicted" and r["material"]]
+        if misses:
+            false_passes.add((row["parent"], row["journey"], min(misses, key=["critical", "major", "minor"].index)))
+    return verified / len(cohort), audited / claimed, false_passes, spend
+
+
+def test_ac3_cli_report_matches_independent_recomputation(tmp_path, capsys):
+    register, observations, register_path, observations_path = _cohort_files(tmp_path)
+    code, out, err = _cli(capsys, "enroll", "--register", register_path)
+    assert (code, err) == (0, "")
+    digest = json.loads(out)["register_digest"]
+
+    argv = ("report", "--register", register_path, "--observations", observations_path, "--digest", digest, "--as-of", AS_OF)
+    code, out, err = _cli(capsys, *argv)
+    assert (code, err) == (0, "")
+    printed = json.loads(out)
+    assert printed["register_digest"] == digest
+    result = printed["report"]
+    verified_rate, coverage_rate, false_passes, spend = _naive(register, observations, AS_OF)
+
+    assert result["scoring"]["denominator"] == 20
+    assert result["scoring"]["counts"]["immature"] == 1
+    assert result["verified_fraction"]["rate"] == verified_rate == 3 / 20
+    assert result["claimed_pass_audit_coverage"]["rate"] == coverage_rate == 5 / 6
+    assert {tuple(f) for f in result["material_false_passes"]} == false_passes == {
+        ("p008", "j0", "critical"), ("p009", "j1", "major"),
+    }
+    assert result["expansion"] == "paused"
+    reason, = result["expansion_reasons"]
+    assert "p008" in reason and "j0" in reason
+    assert result["spend"]["status"] == "unknown"
+    assert result["spend"]["total"] is None and result["spend"]["per_verified"] is None
+    assert result["spend"]["known_total"] == spend
+    assert _cli(capsys, *argv)[1] == out
+
+    env = {k: v for k, v in os.environ.items() if k != "ORCH_DB"}
+    run = subprocess.run(
+        [sys.executable, str(CLI), "enroll", "--register", str(register_path)],
+        capture_output=True, text=True, env=env, cwd=tmp_path, check=False,
+    )
+    assert (run.returncode, run.stderr) == (0, "")
+    assert json.loads(run.stdout)["register_digest"] == digest
+
+
+def _set(path, value):
+    def edit(doc):
+        *keys, last = path
+        for key in keys:
+            doc = doc[key]
+        doc[last] = value
+    return edit
+
+
+def _flip_route(register):
+    row = register["rows"][0]
+    row["route"] = "direct" if row["route"] == "factory" else "factory"
+
+
+@pytest.mark.parametrize(("command", "edits", "reason"), [
+    ("report", {"register_edit": _flip_route}, "register-digest-mismatch"),
+    ("report-no-digest", {}, "register-digest-mismatch"),
+    ("report", {"register_edit": _set(("rows", 3, "project"), "other")}, r"invalid input: rows\[\d+\] is mixed-project"),
+    ("report", {"observations_edit": _set(("project",), "other")}, "invalid input: observations are mixed-project"),
+    ("report", {"observations_edit": _set(("records", 4, "project"), "other")}, r"invalid input: records\[4\] is mixed-project"),
+    ("enroll", {"register_edit": _set(("rows", 0, "excluded"), "ghp_" + "a" * 36)}, "unsafe cohort output"),
+    ("unreadable", {}, "invalid input: register is unreadable"),
+])
+def test_ac3_cli_refuses_changed_digest_or_mixed_project(tmp_path, capsys, command, edits, reason):
+    _, _, register_path, _ = _cohort_files(tmp_path)
+    digest = json.loads(_cli(capsys, "enroll", "--register", register_path)[1])["register_digest"]
+    changed = tmp_path / "changed"
+    changed.mkdir()
+    _, _, register_path, observations_path = _cohort_files(changed, **edits)
+    if command == "unreadable":
+        register_path.write_text("{not json")
+    if reason == "register-digest-mismatch":
+        observations_path.unlink()
+    argv = ["report", "--register", register_path, "--observations", observations_path, "--as-of", AS_OF]
+    if command in ("report", "unreadable"):
+        argv += ["--digest", digest]
+    elif command == "enroll":
+        argv = ["enroll", "--register", register_path]
+
+    code, out, err = _cli(capsys, *argv)
+
+    assert (code, out) == (2, "")
+    assert err.splitlines() == [err.strip()]
+    assert re.fullmatch(reason, err.strip())
+
+    shuffled = tmp_path / "shuffled"
+    shuffled.mkdir()
+    _, _, register_path, observations_path = _cohort_files(shuffled, seed=99)
+    argv = ("report", "--register", register_path, "--observations", observations_path, "--digest", digest, "--as-of", AS_OF)
+    assert _cli(capsys, *argv)[0] == 0
+
+
+@pytest.mark.parametrize("target", ["register", "observations"])
+@pytest.mark.parametrize("pair", [
+    '"project": "other", "project": "factory"',
+    '"project": "factory", "project": "other"',
+])
+def test_ac3_cli_refuses_a_duplicated_field_in_either_order(tmp_path, capsys, target, pair):
+    _, _, register_path, observations_path = _cohort_files(tmp_path)
+    digest = json.loads(_cli(capsys, "enroll", "--register", register_path)[1])["register_digest"]
+    path = register_path if target == "register" else observations_path
+    head, field, tail = path.read_text().partition('"project": "factory"')
+    tail = tail.replace('"project": "factory"', pair, 1)
+    path.write_text(head + field + tail)
+    argv = ("report", "--register", register_path, "--observations", observations_path, "--digest", digest, "--as-of", AS_OF)
+
+    assert _cli(capsys, *argv) == (2, "", f"invalid input: {target} has a duplicate JSON field\n")
+
+
+def test_cohort_cli_is_not_imported_by_live_code():
+    named = [
+        path.relative_to(ROOT).as_posix()
+        for top in ("lib", "bin", "scripts")
+        for path in (ROOT / top).rglob("*")
+        if path.is_file() and path != CLI and "__pycache__" not in path.parts
+        and "parent_cohort" in path.read_text(encoding="utf-8", errors="ignore").replace("eval_parent_cohort", "")
+    ]
+    assert named == []
+    tree = ast.parse(CLI.read_text())
+    imports = {
+        node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module
+    } | {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+    assert {name for name in imports if name.startswith("lib")} == {"lib.eval_parent_cohort", "lib.redact"}
+    assert "ORCH_DB" not in CLI.read_text()
