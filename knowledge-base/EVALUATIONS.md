@@ -144,6 +144,40 @@ one, lacks a receipt by the earlier of the cutoff and its deadline, spend
 stays `unknown`. The [report tests](../tests/test_eval_parent_cohort.py)
 show when a known subtotal can support a total and cost per verified parent.
 
+## How do we read the parent decision export?
+
+[export_decision](../lib/journey_parent_export.py) reads one
+reconciliation and returns JSON. It writes nothing, its `gate_effect` is
+always `none`, and its `paused` recommendation is advisory. Consecutive
+enrolled parents and deliberately selected challenges get separate sections,
+so a challenge never changes a cohort fraction. A critical challenge miss
+still pauses the recommendation with a `challenge:` reason.
+
+Each count is a numerator, denominator and rate. Cohort `eligible` divides
+enrolled parents by the cohort size of 20 and shows the shortfall, exclusions
+and unresolved rows before the boundary. `reached` counts parents with
+counted production journey evidence at the composed head by `as_of`, so a
+parent whose promise belongs to another initiative is never reached. `proved`,
+`contradicted` and `unknown` divide the seven-day states by every enrolled
+parent, and `states` keeps the immature, unfinished and abandoned counts.
+`audit_coverage` is the cohort report's claimed-pass coverage.
+
+A single journey event falls into at most one of the event classes:
+material contradiction, inherited failure or evaluator error. A parent can
+still appear in several lists, such as `missing_proof` with an evaluator
+error, or one class per run when it has several runs. A material false pass
+is a claimed parent with a material contradiction. An inherited failure is a pre-existing
+contradiction, which is never material. Missing proof is the promise's
+`missing_proof` state. An evaluator error is an incomplete or adapterless run,
+including a rehearsal, and it never proves or contradicts.
+
+Runtime and journey spend come from optional `runtime_seconds` and `cost_usd`
+on each counted evidence match. A negative or non-finite value is refused as
+`invalid-cost`. When any counted run lacks a value, the measure stays
+`unknown` with its known subtotal and missing count. Cohort spend passes
+through the report's receipt rule unchanged. The [decision tests](../tests/test_journey_parent_export.py)
+compare a golden export field by field.
+
 ## How do we compare the verification pilot with earlier work?
 
 Freeze the [pilot cohort](../docs/architecture/verification-pilot.md) before

@@ -8,9 +8,10 @@ row or emit a cohort audit. Nothing here writes a register or ledger. See #7176.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -53,6 +54,8 @@ class EvidenceMatch:
     to_step: str
     severity: Severity
     observed_at: str
+    runtime_seconds: float | None = None
+    cost_usd: float | None = None
 
 
 @dataclass(frozen=True)
@@ -90,6 +93,7 @@ class ParentAssessment:
     outcome: OutcomeRow
     contradictions: tuple[JourneyContradiction, ...]
     evidence: tuple[MatchedEvidence, ...]
+    counted: tuple[MatchedEvidence, ...]
     required_qa: tuple[str, ...]
     journey_status: JourneyStatus
     audit_observations: tuple[dict, ...]
@@ -100,7 +104,7 @@ class CohortReconciliation:
     register_digest: str
     enrollment: eval_parent_cohort.Enrollment
     cohort: eval_parent_cohort.CohortReport
-    challenges: eval_parent_cohort.Scoring
+    challenges: eval_parent_cohort.CohortReport
     assessments: dict[str, ParentAssessment]
 
 
@@ -285,6 +289,7 @@ def _assess(
         outcome=row,
         contradictions=tuple(contradictions),
         evidence=evidence,
+        counted=tuple(counted),
         required_qa=tuple(item.required_qa for item in evidence if item.required_qa is not None),
         journey_status=_journey_status(evidence),
         audit_observations=tuple(_audit(project, item) for item in counted),
@@ -329,6 +334,9 @@ def assess_parents(
             raise _refuse("revision-drift", f"{match.event_id} ran {row.get('intent_revision')}, not {parent.revision}")
         if match.severity not in ("critical", "major", "minor"):
             raise _refuse("invalid-severity", match.event_id)
+        for value in (match.runtime_seconds, match.cost_usd):
+            if value is not None and (type(value) not in (int, float) or not 0 <= value < math.inf):
+                raise _refuse("invalid-cost", match.event_id)
         if _instant(match.observed_at, "observed_at") > cutoff:
             continue
         collected[match.parent].append(_evidence(match, provenance, row, spec.integrated_head))
@@ -381,6 +389,86 @@ def reconcile_cohort(
         register_digest=enrollment.register_digest,
         enrollment=enrollment,
         cohort=eval_parent_cohort.report(enrollment, events, as_of),
-        challenges=eval_parent_cohort.score(replace(enrollment, enrolled=enrollment.challenges), events, as_of),
+        challenges=eval_parent_cohort.report(replace(enrollment, enrolled=enrollment.challenges), events, as_of),
         assessments=assessments,
     )
+
+
+def _fraction(numerator: int, denominator: int) -> dict:
+    return asdict(eval_parent_cohort.Fraction(numerator, denominator, numerator / denominator if denominator else None))
+
+
+def _measure(values: list[float | None]) -> dict:
+    known = [value for value in values if value is not None]
+    missing = len(values) - len(known)
+    known_total = round(math.fsum(known), 6) if known else None
+    total = None if missing else known_total
+    return {
+        "status": "measured" if total is not None else "unknown",
+        "observed": len(known),
+        "expected": len(values),
+        "missing": missing,
+        "known_total": known_total,
+        "total": total,
+    }
+
+
+def _section(cohort: eval_parent_cohort.CohortReport, assessments: list[ParentAssessment], eligible: dict) -> dict:
+    scoring = cohort.scoring
+    counted = [item for assessment in assessments for item in assessment.counted]
+    return {
+        "eligible": eligible,
+        "reached": _fraction(sum(bool(a.counted) for a in assessments), len(assessments)),
+        "proved": _fraction(scoring.counts["verified"], scoring.denominator),
+        "contradicted": _fraction(scoring.counts["contradicted"], scoring.denominator),
+        "unknown": _fraction(scoring.counts["unknown"], scoring.denominator),
+        "states": dict(scoring.counts),
+        "audit_coverage": asdict(cohort.claimed_pass_audit_coverage),
+        "errors": {
+            "material_false_passes": sorted(list(miss) for miss in cohort.material_false_passes),
+            "missing_proof": sorted(a.parent for a in assessments if a.outcome.verification == "missing_proof"),
+            "inherited_failures": sorted(
+                [a.parent, c.evidence.match.journey, c.evidence.match.event_id.replace(":", "")]
+                for a in assessments
+                for c in a.contradictions
+                if not c.evidence.material
+            ),
+            "evaluator_errors": sorted(
+                [a.parent, item.match.journey, item.match.event_id.replace(":", ""), list(item.incomplete_reasons)]
+                for a in assessments
+                for item in a.evidence
+                if item.status == "evaluator-error"
+            ),
+        },
+        "costs": {
+            "runtime_seconds": _measure([item.match.runtime_seconds for item in counted]),
+            "journey_spend_usd": _measure([item.match.cost_usd for item in counted]),
+            "cohort_spend": asdict(cohort.spend),
+        },
+    }
+
+
+def export_decision(reconciliation: CohortReconciliation) -> dict:
+    enrollment = reconciliation.enrollment
+    assessments = reconciliation.assessments
+    enrolled = [assessments[row.parent] for row in enrollment.enrolled]
+    challenges = [assessments[row.parent] for row in enrollment.challenges]
+    cohort_eligible = _fraction(len(enrolled), eval_parent_cohort.COHORT_SIZE) | {
+        "shortfall": enrollment.shortfall,
+        "excluded": len(enrollment.excluded),
+        "unresolved_before_boundary": len(enrollment.unresolved_before_boundary),
+    }
+    reasons = [
+        *reconciliation.cohort.expansion_reasons,
+        *(f"challenge: {reason}" for reason in reconciliation.challenges.expansion_reasons),
+    ]
+    return {
+        "mode": "offline-read-only",
+        "gate_effect": "none",
+        "register_digest": reconciliation.register_digest,
+        "as_of": reconciliation.cohort.scoring.as_of,
+        "cohort": _section(reconciliation.cohort, enrolled, cohort_eligible),
+        "challenges": _section(reconciliation.challenges, challenges, _fraction(len(challenges), len(challenges))),
+        "recommendation": "paused" if reasons else "clear",
+        "pause_reasons": reasons,
+    }
