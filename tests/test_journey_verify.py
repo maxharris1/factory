@@ -36,6 +36,7 @@ from scripts.journey_verify import (
     _write_json_atomic,
     append_ledger,
     apply_batch_as_of,
+    default_adapter_catalog,
     dispatch_eligible,
     event_id,
     execute_entry,
@@ -52,6 +53,7 @@ from scripts.journey_verify import (
     verify_intent_record,
 )
 from scripts.parent_verification_report import Refused, check_output, input_digest
+from tests.dashboard_test_support import CHROME, needs_chrome
 
 SUBJECT = journey_case.Subject("Acme/Shop", "a" * 40, "b" * 40)
 PROJECTS = ProjectIdentityRegistry.from_bindings((RepoBinding("shop", SUBJECT.repo), RepoBinding("other", "Other/App")))
@@ -702,8 +704,15 @@ class _FakeAdapter:
 
 def test_adapter_catalog_refuses_foreign_unknown_and_never_falls_back():
     assert VERIFIER_ID == "journey-verify"
-    assert len(DEFAULT_ADAPTER_CATALOG) == 0 and DEFAULT_ADAPTER_CATALOG.names == ()
+    assert DEFAULT_ADAPTER_CATALOG.names == ("browser-control",)
+    binding = {"journey-control": "browser-control"}
+    control = resolve_adapter("journey-control", binding, DEFAULT_ADAPTER_CATALOG)
+    assert control.permitted == frozenset({"chromium"})
+    assert control.adapter.isolated and control.adapter.effects == frozenset({"read"})
+    assert resolve_adapter("journey-control", {}, DEFAULT_ADAPTER_CATALOG) is None
     assert resolve_adapter("shop", {}, DEFAULT_ADAPTER_CATALOG) is None
+    with pytest.raises(Refused, match="^foreign-adapter$"):
+        resolve_adapter("shop", {"shop": "browser-control"}, DEFAULT_ADAPTER_CATALOG)
 
     shop = RegisteredAdapter("shop", _FakeAdapter("shop-local"), frozenset({"loopback"}))
     other = RegisteredAdapter("other", _FakeAdapter("other-local"))
@@ -1636,6 +1645,82 @@ def _ledger_lines(out):
 
 def _by_journey(results):
     return {entry["journey"]: entry for entry in results["entries"]}
+
+
+def _control_command(tmp_path, capsys, chrome):
+    batch = tmp_path / "private" / "batch.json"
+    assert main(["control-batch", "--out", str(batch)]) == 0
+    output = capsys.readouterr().out
+    check_output(output)
+    assert str(tmp_path) not in output
+    assert stat.S_IMODE(batch.stat().st_mode) == 0o600
+    assert stat.S_IMODE(batch.parent.stat().st_mode) == 0o700
+    frozen = load_batch(batch.read_text(), project="journey-control")
+    assert json.loads(output)["provenance"]["input_digest"] == frozen.input_digest
+    assert [c.parent for c in frozen.candidates] == ["ctrl-1", "ctrl-2", "ctrl-3"]
+    return [
+        "run", "--batch", str(batch), "--out", str(tmp_path / "run"), "--rehearsal",
+        "--adapter", "journey-control=browser-control", "--chrome", str(chrome),
+    ]
+
+
+def test_control_batch_preserves_existing_directory_and_rejects_symlink(tmp_path, capsys, offline):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o755)
+    batch = shared / "batch.json"
+    assert main(["control-batch", "--out", str(batch)]) == 0
+    original = batch.read_bytes()
+    assert main(["control-batch", "--out", str(batch)]) == 0
+    assert batch.read_bytes() == original and stat.S_IMODE(shared.stat().st_mode) == 0o755
+    link = shared / "link.json"
+    link.symlink_to(batch)
+    assert main(["control-batch", "--out", str(link)]) == 2
+    assert "unsafe-output-dir" in capsys.readouterr().err
+
+
+def test_browser_control_never_guesses_an_unknown_revision(tmp_path, capsys, offline):
+    args = _control_command(tmp_path, capsys, tmp_path / "missing-chrome")
+    assert main(args, catalog=default_adapter_catalog(revisions={})) == 0
+    assert _results(tmp_path / "run")["counts"]["verdicts"] == {"unavailable(revision)": 3}
+
+
+@needs_chrome
+def test_command_runs_real_browser_control_clean_clipped_restored(tmp_path, capsys):
+    args = _control_command(tmp_path, capsys, CHROME)
+    assert main(args) == 0
+    out = tmp_path / "run"
+    results = _results(out)
+    assert json.loads(capsys.readouterr().out) == results
+    assert results["provenance"]["scope"] == "control" and results["provenance"]["rehearsal"] is True
+    entries = _by_journey(results)
+    assert {key: row["verdict"] for key, row in entries.items()} == {
+        "recovery.clean": "supported", "recovery.clipped": "contradicted", "recovery.restored": "supported",
+    }
+    assert entries["recovery.clipped"]["attribution"] == "introduced"
+    assert all(row["completed"] and row["artifacts_verified"] > 0 for row in entries.values())
+    images = list((out / "artifacts" / "journey-run").iterdir())
+    assert len(images) == sum(row["artifacts_verified"] for row in entries.values())
+    assert all(path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n") for path in images)
+
+    ledger = _ledger_lines(out)
+    assert main(args) == 0
+    counts = _results(out)["counts"]
+    assert counts["already_finished"] == 3 and counts["executed"] == 0
+    assert _ledger_lines(out) == ledger
+
+
+def test_missing_browser_is_unavailable_not_contradicted(tmp_path, capsys, offline):
+    assert main(["control-batch", "--out", str(ROOT / "batch.json")]) == 2
+    assert "unsafe-output-dir" in capsys.readouterr().err
+    args = _control_command(tmp_path, capsys, tmp_path / "missing-chrome")
+    assert main(args) == 0
+    results = _results(tmp_path / "run")
+    assert results["counts"]["verdicts"] == {"unavailable(chromium)": 3}
+    for row in results["entries"]:
+        assert row["unavailable"] == ["chromium"]
+        assert row["completed"] is False and row["complete"] is False
+        assert row["artifacts_verified"] == 0
 
 
 def _reconciles(counts):

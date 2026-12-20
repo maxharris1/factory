@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import errno
 import fcntl
 import hashlib
@@ -38,6 +39,7 @@ from lib.project_identity import (
 from lib.qa_charter import Budget, Intent
 from lib.qa_exploration import HANDOVER_MARGIN_MINUTES
 from lib.qa_trial_readiness import _GROUPED_SHA1, _GROUPED_SHA256
+from scripts import journey_browser_control as browser
 from scripts import parent_verification_report as report
 from scripts import verify_dashboard
 from scripts.parent_verification_report import Refused
@@ -46,6 +48,18 @@ ROOT = Path(__file__).resolve().parents[1]
 VERIFIER_ID = "journey-verify"
 PROTOCOL_VERSION = "journey-verify/1"
 LEDGER_VERSION = 1
+CONTROL_PROJECT = "journey-control"
+CONTROL_REPO = "factory-control/journey-browser"
+CONTROL_ADAPTER_NAME = "browser-control"
+CONTROL_EXPORTED_AT = "2026-12-19T00:00:00Z"
+CONTROL_BASE = "a" * 40
+CONTROL_HEADS = MappingProxyType({"clean": "b" * 40, "clipped": "c" * 40, "restored": "d" * 40})
+CONTROL_REVISIONS = MappingProxyType({
+    CONTROL_BASE: "clean",
+    CONTROL_HEADS["clean"]: "clean",
+    CONTROL_HEADS["clipped"]: "clipped",
+    CONTROL_HEADS["restored"]: "repaired",
+})
 EntryStatus = Literal["eligible", "held", "duplicate"]
 HoldReason = Literal["pending-implementation", "no-scenarios", "duplicate-event"]
 T = TypeVar("T")
@@ -588,7 +602,97 @@ class AdapterCatalog:
         return tuple(sorted(self._entries))
 
 
-DEFAULT_ADAPTER_CATALOG = AdapterCatalog.empty()
+@dataclass
+class _BrowserControlSession:
+    binary: Path
+    layout: str
+    control_only: bool
+    timeout: float
+    _observation: dict | None = field(default=None, init=False, repr=False)
+    _measured: bool = field(default=False, init=False)
+
+    def reset(self) -> None:
+        self._observation = None
+        self._measured = False
+
+    def read_state(self) -> Mapping[str, object]:
+        return {"observed": self._measured}
+
+    def _load(self) -> dict:
+        sizes = (browser.CONTROL,) if self.control_only else (browser.CONTROL, browser.PHONE)
+        try:
+            records, _ = browser.run(self.binary, layouts=(self.layout,), sizes=sizes, timeout=self.timeout)
+        except OSError:
+            raise journey_run.Unavailable("loopback") from None
+        for record in records:
+            if record["status"] != "observed":
+                raise journey_run.Unavailable(record.get("reason") or "chromium")
+        control, measured = records[0], records[-1]
+        problems = (
+            browser._evidence(control, "control") if self.control_only else browser.check_record(measured, control)
+        )
+        if problems:
+            raise journey_run.Unavailable("measurement")
+        return measured
+
+    def perform(self, step: str) -> journey_run.Effect:
+        if step.casefold().startswith("load "):
+            self._observation = self._load()
+            width, height = self._observation["viewport"]
+            return journey_run.Effect("read", f"loaded {width}x{height}")
+        if step.casefold().startswith("record ") and self._observation is not None:
+            grade = browser.evaluate(self._observation)
+            png = base64.b64decode(self._observation["capture"]["png"], validate=True)
+            self._measured = True
+            return journey_run.Effect(
+                "read", f"explanation={grade['explanation']} recovery={grade['recovery']}",
+                artifact=png, failed=grade["verdict"] == "fail",
+            )
+        raise journey_run.Unavailable("unsupported-step")
+
+    def release(self) -> None:
+        self.reset()
+
+
+class BrowserControlAdapter:
+    name = CONTROL_ADAPTER_NAME
+    isolated = True
+    effects = frozenset({"read"})
+
+    def __init__(
+        self,
+        *,
+        chrome_path: Path | str | None = None,
+        revisions: Mapping[str, str] | None = None,
+        timeout: float = 15.0,
+    ) -> None:
+        self._chrome_path = Path(chrome_path) if chrome_path is not None else None
+        self._revisions = CONTROL_REVISIONS if revisions is None else MappingProxyType(dict(revisions))
+        self._timeout = timeout
+
+    def open(
+        self, target: journey_run.Target, fixtures: frozenset[str], brief: journey_run.VerifierBrief
+    ) -> journey_run.Session:
+        layout = self._revisions.get(target.revision)
+        if target.repo != CONTROL_REPO or layout not in browser.LAYOUTS:
+            raise journey_run.Unavailable("revision")
+        try:
+            binary = verify_dashboard.find_chrome(self._chrome_path)
+        except verify_dashboard.SetupError:
+            raise journey_run.Unavailable("chromium") from None
+        steps = brief.arm.steps
+        control_only = bool(steps) and "shortest" in steps[0].casefold()
+        return _BrowserControlSession(binary, layout, control_only, self._timeout)
+
+
+def default_adapter_catalog(
+    *, chrome_path: Path | str | None = None, revisions: Mapping[str, str] | None = None, timeout: float = 15.0
+) -> AdapterCatalog:
+    adapter = BrowserControlAdapter(chrome_path=chrome_path, revisions=revisions, timeout=timeout)
+    return AdapterCatalog.from_adapters([RegisteredAdapter(CONTROL_PROJECT, adapter, frozenset({"chromium"}))])
+
+
+DEFAULT_ADAPTER_CATALOG = default_adapter_catalog()
 
 
 def parse_adapter_bindings(specs: Iterable[str] | None) -> dict[str, str]:
@@ -727,6 +831,10 @@ class FileStore:
             os.chmod(parent, 0o700)
         if target.is_symlink() or target.is_dir():
             raise Refused("unsafe-artifact-key")
+        self._write_atomic(target, data)
+
+    @staticmethod
+    def _write_atomic(target: Path, data: bytes) -> None:
         fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".tmp-")
         tmp_path = Path(tmp_name)
         try:
@@ -1365,6 +1473,65 @@ def _run_locked_batch(
     return record
 
 
+def build_control_batch(*, exported_at: str = CONTROL_EXPORTED_AT) -> dict:
+    projects = ProjectIdentityRegistry.from_bindings((RepoBinding(CONTROL_PROJECT, CONTROL_REPO),))
+    outcome = "A reporter opens upload report, triggers upload and sees recovery guidance."
+    criterion = Criterion("ac-1", outcome)
+    scenario = Scenario("qa-1", criterion.id, "", outcome, None, ())
+    intent = Intent(scenario, "", frozenset({"hidden-content"}), frozenset({"long-text"}), "local", "read")
+    transition = journey_challenge.Transition("upload", "trigger upload", "hidden-content")
+    request = journey_challenge.Request(intent, (transition,), "fresh-browser-profile", 1200)
+    plan = journey_challenge.plan(request, Budget(2))
+    if isinstance(plan, journey_challenge.Skipped):
+        raise Refused("invalid-challenge")
+
+    candidates = []
+    for index, (state, head) in enumerate(CONTROL_HEADS.items(), start=1):
+        parent = f"ctrl-{index}"
+        evidence = CriteriaEvidence(parent, None, "issue", None, "", (criterion,), None, (criterion.id,))
+        snapshot = intent_snapshot.freeze(evidence)
+        journey = journey_case.Journey(
+            snapshot.requirements[0].id, "a reporter", "opens upload report", "triggers upload",
+            "sees recovery guidance", ("chromium",),
+        )
+        case = journey_case.freeze_case(
+            [journey_case.Node(CONTROL_PROJECT, snapshot)], journey, Subject(CONTROL_REPO, CONTROL_BASE, head), projects
+        )
+        candidates.append({
+            "parent": parent, "journey": f"recovery.{state}", "project": CONTROL_PROJECT, "repo": CONTROL_REPO,
+            "intent_revision": snapshot.revision, "implementation": "approved", "scenarios": 1, "required_qa": "pass",
+            "base": CONTROL_BASE, "head": head, "builder": "control-fixture",
+            "intent": intent_snapshot.to_record(snapshot), "case": journey_case.to_record(case),
+            "challenge": json.loads(journey_challenge.serialize(plan)),
+        })
+    return {
+        "schema_version": 1,
+        "provenance": {
+            "source_kind": "synthetic-fixture", "project_id": CONTROL_PROJECT, "repo": CONTROL_REPO,
+            "exported_at": exported_at,
+        },
+        "candidates": candidates,
+    }
+
+
+def write_control_batch(out_path: Path | str, *, exported_at: str = CONTROL_EXPORTED_AT) -> dict:
+    target = _validate_ledger_path(out_path)
+    raw = build_control_batch(exported_at=exported_at)
+    text = _canonical(raw) + "\n"
+    batch = load_batch(text, project=CONTROL_PROJECT)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    FileStore._write_atomic(target, text.encode("utf-8"))
+    return {
+        "provenance": {**raw["provenance"], "input_digest": batch.input_digest},
+        "adapter": CONTROL_ADAPTER_NAME,
+        "candidates": [
+            {"parent": row["parent"], "journey": row["journey"],
+             "base": _group_hex(row["base"]), "head": _group_hex(row["head"])}
+            for row in raw["candidates"]
+        ],
+    }
+
+
 def _add_batch_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--batch", type=Path, required=True, help="frozen v1 journey batch JSON")
     subparser.add_argument("--project", help="expected project ID")
@@ -1380,9 +1547,11 @@ def _read_batch(args: argparse.Namespace) -> Batch:
     return load_batch(text, project=args.project, as_of=args.as_of, digest=args.digest)
 
 
-def main(argv: list[str] | None = None, catalog: AdapterCatalog = DEFAULT_ADAPTER_CATALOG) -> int:
+def main(argv: list[str] | None = None, catalog: AdapterCatalog | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline independent journey verification batch CLI.")
     subparsers = parser.add_subparsers(dest="command", required=True)
+    control_parser = subparsers.add_parser("control-batch", help="Write a frozen synthetic browser control batch.")
+    control_parser.add_argument("--out", metavar="PATH", required=True, help="private batch file")
     select_parser = subparsers.add_parser(
         "select", help="Select eligible journey verification checks from a frozen batch."
     )
@@ -1394,19 +1563,21 @@ def main(argv: list[str] | None = None, catalog: AdapterCatalog = DEFAULT_ADAPTE
     run_parser.add_argument("--out", metavar="PATH", required=True, help="private output directory")
     run_parser.add_argument("--rehearsal", action="store_true", help="acknowledge offline rehearsal mode")
     run_parser.add_argument("--adapter", action="append", metavar="PROJECT=NAME", help="operator adapter binding")
+    run_parser.add_argument("--chrome", type=Path, metavar="PATH", help="local Chromium executable")
     run_parser.add_argument("--protocol-version", default=PROTOCOL_VERSION, help="verification protocol version")
     args = parser.parse_args(argv)
     try:
-        batch = _read_batch(args)
-        if args.command == "select":
-            record = selection_to_record(select(batch))
+        if args.command == "control-batch":
+            record = write_control_batch(args.out)
+        elif args.command == "select":
+            record = selection_to_record(select(_read_batch(args)))
         else:
             record = run_batch(
-                batch,
+                _read_batch(args),
                 out_dir=args.out,
                 rehearsal=args.rehearsal,
                 adapters=args.adapter,
-                catalog=catalog,
+                catalog=default_adapter_catalog(chrome_path=args.chrome) if catalog is None else catalog,
                 protocol_version=args.protocol_version,
             )
         out = json.dumps(record, sort_keys=True, indent=2, allow_nan=False)
