@@ -438,6 +438,83 @@ Commands:
     assert assessment.refusal_reasons == ("missing-remote-stop-command",)
 
 
+WRAPPED_PROSE_HELP_CASES: list[tuple[str, str, bool]] = [
+    (
+        "wrapped-stop-continuation",
+        "Commands:\n  get     Inspect a run\n  list    List runs, including runs with a\n  stop request pending\n",
+        True,
+    ),
+    (
+        "wrapped-cancel-continuation",
+        "Commands:\n  get     Inspect a run\n  list    List runs, including runs with a\n  cancel request pending\n",
+        True,
+    ),
+    (
+        "no-blank-line-prose-footer",
+        (
+            "Commands:\n"
+            "  get <id>           Get status\n"
+            "  list [options]     List cloud runs\n"
+            "  stop is only available in the hosted UI.\n"
+        ),
+        True,
+    ),
+    (
+        "wrapped-prose-with-double-space",
+        "Commands:\n  get     Inspect a run\n  list    List runs, including runs with a\n  stop request.  Use the hosted UI.\n",
+        True,
+    ),
+    (
+        "wrapped-placeholder-then-prose",
+        "Commands:\n  get <id>     Inspect a run\n  list         List runs (cannot\n  stop <id> remotely via CLI)\n",
+        True,
+    ),
+    (
+        "wrapped-trailing-bare-stop",
+        "Commands:\n  get     Inspect a run\n  list    List runs that require a manual\n  stop\n",
+        True,
+    ),
+    (
+        "indented-descriptions-with-wrapped-stop",
+        "Commands:\n  get\n    Inspect a run\n  list\n    List runs; cannot\n  stop\n",
+        False,
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "help_text", "expected_can_observe"),
+    WRAPPED_PROSE_HELP_CASES,
+    ids=[row[0] for row in WRAPPED_PROSE_HELP_CASES],
+)
+def test_capability_wrapped_prose_refuses_even_with_receipt(
+    tmp_path: Path,
+    name: str,
+    help_text: str,
+    expected_can_observe: bool,
+) -> None:
+    lifecycle, log_path, _home = _make_lifecycle(tmp_path, {"help": _raw(help_text)})
+    receipt = AttendedStopReceipt(run_id=RUN_ID, account=ACCOUNT, remote_terminal_confirmed=True)
+
+    caps = lifecycle.probe_capabilities()
+    assert caps.stop_command is None
+    assert caps.cloud_get is expected_can_observe
+    assert caps.cloud_list is expected_can_observe
+
+    assessment = assess_capability(caps, attended_receipt=receipt)
+    assert assessment.unattended_capable is False
+    assert assessment.can_observe is expected_can_observe
+    assert assessment.can_stop is False
+    assert assessment.stop_command is None
+    assert "missing-remote-stop-command" in assessment.refusal_reasons
+    assert "attended-receipt-not-unattended-capability" in assessment.refusal_reasons
+
+    with pytest.raises(LaunchFailed) as exc_info:
+        lifecycle.stop(AGENT_ID, attended_receipt=receipt)
+    assert "unattended-stop-refused" in str(exc_info.value)
+    assert [entry["argv"] for entry in _read_log(log_path)] == [["cloud", "--help"], ["cloud", "--help"]]
+
+
 PROBE_FAILURE_CASES: list[tuple[str, dict[str, Any], dict[str, Any], tuple[str, ...]]] = [
     (
         "auth-failure",
@@ -568,6 +645,20 @@ Commands:
     cancel_caps = _parse_cloud_help(cancel_help)
     assert cancel_caps.stop_command == ("cloud", "cancel")
     assert assess_capability(cancel_caps).unattended_capable is True
+
+    for nearby_help, expected_stop in (
+        ("Commands:\n  get <id>  Inspect\n  list  List\n  stop [options] <id>  Stop a run\n", ("cloud", "stop")),
+        ("Commands:\n  get\tInspect\n  list\tList\n  cancel\tCancel a run\n", ("cloud", "cancel")),
+        ("Commands:\n  get\n  list\n  stop\n", ("cloud", "stop")),
+    ):
+        nearby_caps = _parse_cloud_help(nearby_help)
+        assert nearby_caps == CliCapabilities(
+            cloud_get=True,
+            cloud_list=True,
+            stop_command=expected_stop,
+            probe_error=None,
+        )
+        assert assess_capability(nearby_caps).unattended_capable is True
 
 
 def test_missing_stop_advertised_stop_refuses_without_invoking(tmp_path: Path) -> None:

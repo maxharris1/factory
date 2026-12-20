@@ -26,6 +26,9 @@ _KNOWN_STOP_COMMANDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
 )
 _KNOWN_HELP_SUBCOMMANDS: frozenset[str] = frozenset({"get", "list", *_KNOWN_STOP_COMMANDS})
 _COMMANDS_HEADER_PATTERN = re.compile(r"^(?:Commands|Subcommands):\s*$", re.IGNORECASE)
+_HELP_COMMAND_SPEC = r"(?P<cmd>[a-z][a-z0-9_-]*)(?: (?:<[^<>\s]+>|\[[^\[\]\s]+\]))*"
+_HELP_COMMAND_ENTRY_PATTERN = re.compile(rf"^{_HELP_COMMAND_SPEC}(?:\t| {{2,}})\S.*$")
+_HELP_BARE_COMMAND_PATTERN = re.compile(rf"^{_HELP_COMMAND_SPEC}$")
 _PROBE_ERROR_CODES: frozenset[str] = frozenset({"timeout", "oversize", "auth-failed", "cli-failed", "malformed"})
 CLI_FORMAT_ARGS: tuple[str, ...] = ("--format", "json")
 CLI_CURSOR_FLAG: str = "--cursor"
@@ -489,28 +492,58 @@ def _parse_cloud_help(text: str) -> CliCapabilities:
     found: set[str] = set()
     in_commands = False
     command_indent: str | None = None
+    block_described: set[str] = set()
+    block_bare: set[str] = set()
+    block_has_described = False
+    block_has_other = False
+
+    def flush_block() -> None:
+        nonlocal command_indent, block_has_described, block_has_other
+        if block_has_described:
+            found.update(block_described)
+        elif not block_has_other:
+            found.update(block_bare)
+        block_described.clear()
+        block_bare.clear()
+        command_indent = None
+        block_has_described = False
+        block_has_other = False
 
     for raw_line in text.split("\n"):
-        line = raw_line.rstrip("\r")
+        line = raw_line.rstrip(" \t\r")
         if not line.strip():
+            flush_block()
             in_commands = False
-            command_indent = None
             continue
         stripped_left = line.lstrip(" \t")
         indent = line[: len(line) - len(stripped_left)]
         if not indent:
+            flush_block()
             in_commands = bool(_COMMANDS_HEADER_PATTERN.match(stripped_left))
-            command_indent = None
             continue
         if not in_commands:
             continue
         if command_indent is None:
             command_indent = indent
         if indent != command_indent:
+            block_has_other = True
             continue
-        token = stripped_left.split()[0]
-        if token in _KNOWN_HELP_SUBCOMMANDS:
-            found.add(token)
+        described_match = _HELP_COMMAND_ENTRY_PATTERN.match(stripped_left)
+        if described_match is not None:
+            block_has_described = True
+            token = described_match.group("cmd")
+            if token in _KNOWN_HELP_SUBCOMMANDS:
+                block_described.add(token)
+            continue
+        bare_match = _HELP_BARE_COMMAND_PATTERN.match(stripped_left)
+        if bare_match is not None:
+            token = bare_match.group("cmd")
+            if token in _KNOWN_HELP_SUBCOMMANDS:
+                block_bare.add(token)
+            continue
+        block_has_other = True
+
+    flush_block()
 
     stop_command: tuple[str, ...] | None = None
     for name in ("stop", "cancel"):
