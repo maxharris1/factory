@@ -4077,6 +4077,7 @@ def test_operator_handoff_checkout_to_blind_session_and_back(tmp_path, offline, 
         assert stat.S_IMODE(task_path.stat().st_mode) == 0o600
         task_text = task_path.read_text(encoding="utf-8")
         check_output(task_text)
+        assert "ver-1" not in task_text
         assert str(checkout) not in task_text and str(out_dir) not in task_text
         for sha in (base, v1, v2):
             assert sha[:7] not in task_text and journey_verify._group_hex(sha) not in task_text
@@ -4365,4 +4366,3 @@ def test_synthetic_control_is_a_distinct_category(tmp_path, offline, capsys):
         for entry in unadapted["entries"]
         if entry["status"] == "eligible"
     )
-

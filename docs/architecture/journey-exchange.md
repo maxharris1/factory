@@ -44,12 +44,17 @@ of Git.
   # 2. On the trusted side, materialize each opaque target from sealed/assignments.json
   #    with `git -C "$project_checkout" archive --format=tar <rev>` into a separate
   #    private directory under "$scratch/targets/", confirm its grouped SHA-256 matches
-  #    `source_digest`, and start isolated loopback-only instances (outbound blocked).
+  #    `source_digest`, and start isolated loopback-only instances (outbound blocked)
+  #    that expose their own staged archive SHA-256 to the session (for example, via a
+  #    loopback fixture endpoint such as `GET /__source` in tests/test_journey_exchange.py).
 
-  # 3. Hand the separately run blind session ONLY its copied `tasks/<assignment_id>.md`
-  #    and the opaque loopback URLs for `target-a` and `target-b`. Never pass the
-  #    trusted checkout, git history, `sealed/`, `exchange.jsonl` or revision SHAs.
-  #    The blind session writes its return JSON envelope to "$scratch/returns/<id>.json".
+  # 3. Hand the separately run blind session its copied `tasks/<assignment_id>.md`,
+  #    its assigned verifier ID (the same `--verifier` ID passed to `export`, supplied
+  #    out-of-band because the task packet omits it), and the opaque loopback URLs for
+  #    `target-a` and `target-b`. Never pass the trusted checkout, git history,
+  #    `sealed/`, `exchange.jsonl`, target/arm roles or revision SHAs.
+  #    The blind session reads each target's archive SHA-256 from the fixture and
+  #    writes its return JSON envelope to "$scratch/returns/<id>.json".
 
   # 4. Bind, replay and record each returned submission on the trusted side.
   python3 scripts/journey_exchange.py import \
@@ -83,16 +88,32 @@ and `status`.
   inside `--checkout` without escaping via symlinks; its grouped SHA-256 digest
   is pinned into `sealed/assignments.json` and re-verified on `import` and
   `status`.
-- The blind session returns a v1 envelope containing `version`, `assignment_id`,
-  `verifier`, `report` (following the [journey verifier](../../lib/brief/journey_verifier.py)
-  contract), `runs` (keyed by opaque `target-a`/`target-b` and `arm-1`..`arm-n`
-  with `source_digest`, `before`/`after` snapshots and step proofs), `proofs`
-  (base64 payload plus SHA-256 digest) and optional `packet_sha256`.
-- `import` locks `--out`, binds and validates the submission before writing to
-  `exchange.jsonl`, replays observations through the fixed built-in replay
-  adapter and stores verified proof receipts under `artifacts/journey-run/`.
-  Repeat imports of an already-finished `(event_id, assignment_id)` pair return
-  `status=already-imported` and the saved row without replaying again. See
+- The blind session returns a v1 JSON envelope containing:
+  - `version` (`1`), `assignment_id` (from the task packet) and `verifier`
+    (the assigned verifier ID passed out-of-band to the blind session because
+    `tasks/<assignment_id>.md` omits it; omitting `verifier` refuses with
+    `invalid-envelope`).
+  - `report`, following the [journey verifier](../../lib/brief/journey_verifier.py)
+    contract.
+  - `runs`, a JSON **array** of run records (not a target- or arm-keyed JSON
+    object). Each element carries `target` (`target-a` or `target-b`, with both
+    targets present), `arm` (opaque `arm-1`..`arm-n` from the packet), `attempt`
+    (unique positive integer per `(target, arm)` within the protocol attempt and
+    repeat bound), `source_digest` (the target's staged `git archive` SHA-256
+    digest, raw or colon-grouped, as exposed by the target fixture such as
+    `GET /__source` in
+    [`tests/test_journey_exchange.py`](../../tests/test_journey_exchange.py)),
+    `before` and `after` state-snapshot objects, and `steps` (ordered step
+    records with `step`, `kind`, `observed`, `failed` and `proof` reference).
+  - `proofs`, a JSON object mapping each referenced proof ID to
+    `{"sha256": ..., "content_base64": ...}`, plus optional `packet_sha256`.
+- `import` locks `--out`, runs preflight binding and ledger validation before
+  writing anything, then appends and fsyncs a `started` row to `exchange.jsonl`
+  before replaying observations through the fixed built-in replay adapter,
+  storing verified proof receipts under `artifacts/journey-run/` and appending
+  the `finished` row. Repeat imports of an already-finished
+  `(event_id, assignment_id)` pair return `status=already-imported` and the
+  saved row without writing or replaying again. See
   [exchange retry semantics](../../knowledge-base/EVALUATIONS.md#how-do-retries-count-in-an-offline-project-exchange).
 
 ## Private scratch and redaction
@@ -158,21 +179,39 @@ distinct categories and never substitute for each other:
 | Ledger file | `ledger.jsonl` | `exchange.jsonl` |
 | Cross-use guard | `browser-control` refuses foreign projects (`foreign-adapter`) | Refuses `journey-control` batches/envelopes (`synthetic-control`) and `control` ledger rows (`invalid-ledger` / `project-mismatch`) |
 
-## Refusals
+## Refusals and recovery
 
-A refusal exits `2` and prints `refused: <reason>` on stderr without mutating
-the output directory or ledger.
+A refusal exits `2` and prints `refused: <reason>` on stderr. **Preflight**
+refusals (validation in `export` and `status` before writing files, and all
+binding and ledger checks in `import` before the `started` row is appended)
+leave the output directory and `exchange.jsonl` untouched.
+
+Once `import` passes preflight checks, it appends and fsyncs a `started` row for
+the current `attempt` to `exchange.jsonl` before replay opens `artifacts/` and
+writes verified receipts. If replay then refuses (for example, `unsafe-output-dir`
+when `$out/artifacts` is obstructed by a regular file or symlink, or
+`unsafe-artifact-key` under `artifacts/`) or is interrupted before `finished` is
+written, that `started` row remains in the append-only ledger. To recover, fix
+the obstruction or failure cause and re-run the same `import` command: because no
+`finished` row exists for `(event_id, assignment_id)`, `import` records the next
+attempt (for example, `attempt=2`), completes replay and appends `finished`.
+`status` keeps the interrupted attempt visible in `prior_incomplete_attempts`
+(for example, `[1]`), both while the assignment is `pending` and after the retry
+reaches `returned`.
 
 | Condition | Refusal |
 | --- | --- |
 | Missing `--rehearsal` flag | `rehearsal-required` |
 | `journey-control` batch or envelope | `synthetic-control` |
-| Unsafe or symlinked `--out` (including `--checkout` or state dirs) | `unsafe-output-dir` |
+| Unsafe or symlinked `--out` (including `--checkout`, state dirs or obstructed `$out/artifacts`) or unsafe artifact path | `unsafe-output-dir`, `unsafe-artifact-key` |
 | Verifier equals builder, or envelope includes self-reported verdict/score/credit | `self-report` |
 | Invalid checkout, unknown git commit or invalid `--verify-skill` path | `invalid-checkout`, `unknown-revision`, `invalid-verify-skill` |
-| Re-exporting over existing sealed assignments, or missing/tampered sealed files | `assignments-exist`, `missing-assignments`, `invalid-assignments`, `changed-inputs` |
+| Re-exporting over existing sealed assignments, unknown `--assignment` ID, or missing/tampered sealed files | `assignments-exist`, `unknown-assignment`, `missing-assignments`, `invalid-assignments`, `changed-inputs` |
 | Blind packet leak or size limit exceeded | `packet-leak`, `packet-too-large` |
-| Wrong assignment/target/arm, wrong verifier or missing/mismatched proof bytes | `swapped-submission`, `unassigned-verifier`, `missing-source-bytes` |
+| Malformed envelope or missing required envelope key (such as `verifier`), invalid `report`, malformed `runs` (such as a keyed JSON object instead of an array, unknown `target`/`arm` label, bad `attempt` or unexpected steps), or malformed `proofs` | `invalid-envelope`, `invalid-report`, `invalid-runs`, `invalid-proofs` |
+| Swapped submission (mismatched `assignment_id` vs `--assignment`, sibling `packet_sha256`, mismatched `report.case`, `source_digest` belonging to the other target or a sibling assignment, or steps belonging to another blinded arm) | `swapped-submission` |
+| Malformed or wrong verifier ID | `invalid-verifier`, `unassigned-verifier` |
+| Missing/empty `runs` or `proofs`, missing `target-a`/`target-b`, unrecognized `source_digest`, or missing/mismatched proof bytes or SHA-256 | `missing-source-bytes` |
 | Concurrent output lock, base revision conflict, completed event or bad ledger | `output-busy`, `base-mismatch`, `event-completed`, `invalid-ledger`, `project-mismatch` |
 
 ## Check the contract
