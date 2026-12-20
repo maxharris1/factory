@@ -40,6 +40,7 @@ from lib.qa_runners import (
     RunnerOutage,
     UsageLimit,
     register,
+    submission_uncertain,
     uncertain_submission,
 )
 from lib.redact import redact
@@ -732,6 +733,11 @@ class CursorCloudRunner:
             replayed = _launched(recorded.get("agent_id"), recorded.get("url"))
             if replayed is not None:
                 return replace(replayed, adopted=True)
+            if recorded.get("state") == "submitting":
+                raise uncertain_submission(
+                    RunnerOutage(f"{RUNNER_NAME} POST /v1/agents previous launch submission is unresolved")
+                )
+            key = self._read_api_key()
             payload: dict[str, object] = {
                 "prompt": {"text": lane.brief},
                 "repos": [{"url": f"https://github.com/{lane.repo}", "startingRef": lane.base_ref}],
@@ -744,17 +750,35 @@ class CursorCloudRunner:
                 }
             elif lane.model:
                 payload["model"] = {"id": lane.model}
-            reply = self._request(
-                "POST",
-                "/v1/agents",
-                payload=payload,
-                timeout=self.config.launch_timeout_seconds,
-            )
-            launched = _launched_from_reply(reply)
-            _write_json_atomic(
-                marker,
-                {"lane_id": lane.lane_id, "agent_id": launched.agent_id, "url": launched.url},
-            )
+            _write_json_atomic(marker, {"lane_id": lane.lane_id, "state": "submitting"})
+            try:
+                reply = self._request(
+                    "POST",
+                    "/v1/agents",
+                    payload=payload,
+                    timeout=self.config.launch_timeout_seconds,
+                    key=key,
+                )
+            except _BadPayload as exc:
+                raise uncertain_submission(RunnerOutage(str(exc))) from None
+            except LaunchError as exc:
+                if not submission_uncertain(exc):
+                    marker.unlink(missing_ok=True)
+                raise
+            try:
+                launched = _launched_from_reply(reply)
+            except LaunchFailed as exc:
+                raise uncertain_submission(RunnerOutage(str(exc))) from None
+            try:
+                _write_json_atomic(
+                    marker,
+                    {"lane_id": lane.lane_id, "agent_id": launched.agent_id, "url": launched.url},
+                )
+            except (OSError, LaunchFailed) as exc:
+                detail = _trim_detail(str(exc) or type(exc).__name__, key)
+                raise uncertain_submission(
+                    RunnerOutage(f"{RUNNER_NAME} POST /v1/agents launch receipt write failed: {detail}")
+                ) from None
             return replace(launched, adopted=False)
 
     def _agent(self, agent_id: str) -> dict[str, object]:
