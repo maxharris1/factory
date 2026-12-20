@@ -11,8 +11,8 @@ import secrets
 import stat
 import subprocess
 import sys
-from collections.abc import Iterable
-from dataclasses import replace
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 if __name__ == "__main__":
@@ -29,7 +29,21 @@ from scripts.parent_verification_report import Refused
 EXCHANGE_VERSION = 1
 ASSIGNMENTS_KEY = "sealed/assignments.json"
 TARGET_LABELS: tuple[str, str] = ("target-a", "target-b")
+ENVELOPE_KEYS = frozenset({"version", "assignment_id", "verifier", "packet_sha256", "report", "runs", "proofs"})
+_REQUIRED_ENVELOPE_KEYS = frozenset({"version", "assignment_id", "verifier", "report"})
+_SELF_REPORT_KEYS = frozenset({"verdict", "grade", "score", "credit", "credited"})
+_SEALED_KEYS = frozenset({"version", "project", "repo", "batch_digest", "protocol_version", "assignments"})
+_ASSIGNMENT_STR_KEYS = frozenset({
+    "assignment_id", "project", "repo", "parent", "journey", "event_id", "protocol",
+    "intent_revision", "case_id", "verifier", "builder", "base", "head",
+    "required_qa", "plan_digest", "view_digest", "packet_sha256",
+})
+_ASSIGNMENT_KEYS = _ASSIGNMENT_STR_KEYS | frozenset({"verify_skill_digest", "environment", "targets", "arms"})
+_ENVIRONMENT_KEYS = frozenset({"permitted", "simulated", "fixtures"})
+_TARGET_KEYS = frozenset({"role", "revision", "source_digest"})
+_ARM_SPEC_KEYS = frozenset({"id", "role"})
 _RAW_SHA1 = re.compile(r"[0-9a-f]{40}")
+_RAW_SHA256 = re.compile(r"[0-9a-f]{64}")
 _MIN_SHA_HEX_LEAK = 7
 _SHA_HEX_RUN = re.compile(rf"[0-9a-f]{{{_MIN_SHA_HEX_LEAK},}}")
 _HEX_COLON = re.compile(r"(?<=[0-9a-f]):(?=[0-9a-f])")
@@ -150,15 +164,22 @@ def _verify_skill_digest(checkout: Path | str, verify_skill: Path | str | None) 
     return journey_verify._group_hex(hashlib.sha256(data).hexdigest())
 
 
-def _blind_plan(
-    plan: journey_challenge.Plan, rng: random.Random
+@dataclass(frozen=True)
+class VerifiedAssignment:
+    assignment: dict[str, object]
+    entry: journey_verify.Entry
+    view: journey_case.VerifierView
+    blinded_plan: journey_challenge.Plan
+    targets: dict[str, dict[str, str]]
+
+
+def _apply_arm_order(
+    plan: journey_challenge.Plan, ordered_arms: Iterable[journey_challenge.Arm]
 ) -> tuple[journey_challenge.Plan, dict[str, dict[str, str]]]:
-    shuffled = list(plan.challenge.arms)
-    rng.shuffle(shuffled)
     arm_map: dict[str, dict[str, str]] = {}
     blinded_arms: list[journey_challenge.Arm] = []
     opaque_refs: list[str] = []
-    for index, arm in enumerate(shuffled, start=1):
+    for index, arm in enumerate(ordered_arms, start=1):
         ref = f"arm-{index}"
         opaque_refs.append(ref)
         arm_map[ref] = {"id": arm.id, "role": arm.role}
@@ -168,6 +189,14 @@ def _blind_plan(
         pins = replace(pins, order=f"{', then '.join(opaque_refs)}, resetting between arms")
     blinded_challenge = replace(plan.challenge, pins=pins, arms=tuple(blinded_arms))
     return replace(plan, challenge=blinded_challenge), arm_map
+
+
+def _blind_plan(
+    plan: journey_challenge.Plan, rng: random.Random
+) -> tuple[journey_challenge.Plan, dict[str, dict[str, str]]]:
+    shuffled = list(plan.challenge.arms)
+    rng.shuffle(shuffled)
+    return _apply_arm_order(plan, shuffled)
 
 
 def _render_task_packet(
@@ -438,6 +467,287 @@ def export_assignments(
     finally:
         os.close(lock_fd)
     return summary
+
+
+def _validate_str_map_table(value: object, expected_keys: frozenset[str]) -> dict[str, dict[str, str]]:
+    if not isinstance(value, dict):
+        raise Refused("invalid-assignments")
+    for label, spec in value.items():
+        if not isinstance(label, str) or not isinstance(spec, dict) or set(spec.keys()) != expected_keys:
+            raise Refused("invalid-assignments")
+        if not all(isinstance(spec[k], str) and spec[k] for k in expected_keys):
+            raise Refused("invalid-assignments")
+    return value
+
+
+def _validate_assignment_shape(record: dict[str, object]) -> None:
+    if set(record.keys()) != _ASSIGNMENT_KEYS:
+        raise Refused("invalid-assignments")
+    if any(not isinstance(record[k], str) or not record[k] for k in _ASSIGNMENT_STR_KEYS):
+        raise Refused("invalid-assignments")
+    if not _valid_token(record["verifier"]) or not _valid_token(record["builder"]):
+        raise Refused("invalid-assignments")
+    skill_digest = record["verify_skill_digest"]
+    if skill_digest is not None and (not isinstance(skill_digest, str) or not skill_digest):
+        raise Refused("invalid-assignments")
+    env = record["environment"]
+    if not isinstance(env, dict) or set(env.keys()) != _ENVIRONMENT_KEYS:
+        raise Refused("invalid-assignments")
+    if any(not isinstance(env[k], list) or not all(isinstance(item, str) for item in env[k]) for k in _ENVIRONMENT_KEYS):
+        raise Refused("invalid-assignments")
+    if any(not _valid_token(item) for k in ("permitted", "simulated") for item in env[k]):
+        raise Refused("invalid-assignments")
+    _validate_str_map_table(record["targets"], _TARGET_KEYS)
+    _validate_str_map_table(record["arms"], _ARM_SPEC_KEYS)
+
+
+def _load_sealed_record(
+    store: journey_verify.FileStore, assignment_id: str
+) -> tuple[dict[str, object], dict[str, object]]:
+    if not _valid_token(assignment_id):
+        raise Refused("unknown-assignment")
+    raw_bytes = store.fetch(ASSIGNMENTS_KEY)
+    if raw_bytes is None:
+        raise Refused("missing-assignments")
+    try:
+        sealed = json.loads(
+            raw_bytes.decode("utf-8"),
+            object_pairs_hook=report._unique_fields,
+            parse_constant=report._finite,
+            parse_float=report._finite,
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise Refused("invalid-assignments") from None
+    if (
+        not isinstance(sealed, dict)
+        or set(sealed.keys()) != _SEALED_KEYS
+        or type(sealed["version"]) is not int
+        or sealed["version"] != EXCHANGE_VERSION
+        or any(not isinstance(sealed[k], str) or not sealed[k] for k in ("project", "repo", "batch_digest", "protocol_version"))
+        or not isinstance(sealed["assignments"], list)
+    ):
+        raise Refused("invalid-assignments")
+    seen_ids: set[str] = set()
+    matched: dict[str, object] | None = None
+    for row in sealed["assignments"]:
+        if not isinstance(row, dict):
+            raise Refused("invalid-assignments")
+        row_id = row.get("assignment_id")
+        if not isinstance(row_id, str) or not _valid_token(row_id) or row_id in seen_ids:
+            raise Refused("invalid-assignments")
+        seen_ids.add(row_id)
+        if row_id == assignment_id:
+            matched = row
+    if matched is None:
+        raise Refused("unknown-assignment")
+    _validate_assignment_shape(matched)
+    return sealed, matched
+
+
+def _reconstruct_blinded_plan(
+    plan: journey_challenge.Plan, sealed_arms: dict[str, dict[str, str]]
+) -> journey_challenge.Plan:
+    expected_refs = [f"arm-{index}" for index in range(1, len(plan.challenge.arms) + 1)]
+    if set(sealed_arms.keys()) != set(expected_refs):
+        raise Refused("changed-inputs")
+    arms_by_id = {arm.id: arm for arm in plan.challenge.arms}
+    if len(arms_by_id) != len(plan.challenge.arms):
+        raise Refused("changed-inputs")
+    ordered_arms: list[journey_challenge.Arm] = []
+    seen_arm_ids: set[str] = set()
+    for ref in expected_refs:
+        spec = sealed_arms[ref]
+        arm = arms_by_id.get(spec["id"])
+        if arm is None or arm.role != spec["role"] or arm.id in seen_arm_ids:
+            raise Refused("changed-inputs")
+        seen_arm_ids.add(arm.id)
+        ordered_arms.append(arm)
+    blinded_plan, _ = _apply_arm_order(plan, ordered_arms)
+    return blinded_plan
+
+
+def verify_assignment(
+    batch: journey_verify.Batch,
+    *,
+    checkout: Path | str,
+    out_dir: Path | str,
+    assignment_id: str,
+    rehearsal: bool,
+    verify_skill: Path | str | None = None,
+    protocol_version: str = journey_verify.PROTOCOL_VERSION,
+) -> VerifiedAssignment:
+    if rehearsal is not True:
+        raise Refused("rehearsal-required")
+    if batch.project == journey_verify.CONTROL_PROJECT:
+        raise Refused("synthetic-control")
+
+    store = journey_verify.FileStore(out_dir)
+    sealed, record = _load_sealed_record(store, assignment_id)
+    selection = journey_verify.select(batch, protocol_version=protocol_version)
+
+    if (sealed["batch_digest"], sealed["protocol_version"], sealed["project"], sealed["repo"]) != (
+        batch.input_digest, selection.protocol_version, batch.project, batch.repo
+    ):
+        raise Refused("changed-inputs")
+
+    entry = next(
+        (item for item in selection.entries if item.status == "eligible" and item.event_id == record["event_id"]),
+        None,
+    )
+    if entry is None:
+        raise Refused("changed-inputs")
+    candidate = entry.candidate
+    case, plan = candidate.case, candidate.challenge
+    if (
+        case is None or plan is None or candidate.base is None or candidate.head is None
+        or candidate.builder is None or entry.event_id is None or entry.protocol is None
+    ):
+        raise Refused("invalid-batch")
+
+    grouped_base = journey_verify._group_hex(candidate.base)
+    grouped_head = journey_verify._group_hex(candidate.head)
+    expected_fields = {
+        "project": candidate.project,
+        "repo": candidate.repo,
+        "parent": candidate.parent,
+        "journey": candidate.journey,
+        "intent_revision": candidate.intent_revision,
+        "case_id": case.case_id,
+        "protocol": entry.protocol,
+        "required_qa": entry.required_qa,
+        "builder": candidate.builder,
+        "base": grouped_base,
+        "head": grouped_head,
+        "plan_digest": journey_verify._group_hex(journey_verify._plan_digest(plan)),
+    }
+    if any(record[key] != value for key, value in expected_fields.items()):
+        raise Refused("changed-inputs")
+
+    if str(record["verifier"]).casefold() == candidate.builder.casefold():
+        raise Refused("self-report")
+
+    sealed_env = record["environment"]
+    permitted_deps = tuple(sorted(set(sealed_env["permitted"])))
+    simulated_deps = tuple(sorted(set(sealed_env["simulated"])))
+    expected_fixtures = tuple(sorted(plan.challenge.fixtures))
+    if (
+        sealed_env["permitted"] != list(permitted_deps)
+        or sealed_env["simulated"] != list(simulated_deps)
+        or sealed_env["fixtures"] != list(expected_fixtures)
+        or (set(permitted_deps) & set(simulated_deps))
+    ):
+        raise Refused("changed-inputs")
+    try:
+        view, provenance = journey_case.blind(
+            case,
+            journey_case.Environment(permitted=permitted_deps, simulated=simulated_deps, fixtures=expected_fixtures),
+            journey_case.Claims(),
+        )
+    except journey_case.CaseError:
+        raise Refused("changed-inputs") from None
+    if record["view_digest"] != journey_verify._group_hex(provenance.view_digest):
+        raise Refused("changed-inputs")
+
+    blinded_plan = _reconstruct_blinded_plan(plan, record["arms"])
+
+    packet_bytes = store.fetch(f"tasks/{assignment_id}.md")
+    if packet_bytes is None:
+        raise Refused("changed-inputs")
+    if journey_verify._group_hex(hashlib.sha256(packet_bytes).hexdigest()) != record["packet_sha256"]:
+        raise Refused("changed-inputs")
+    if packet_bytes != _render_task_packet(view, blinded_plan, assignment_id=assignment_id).encode("utf-8"):
+        raise Refused("changed-inputs")
+
+    checkout_root = _validate_checkout(checkout)
+    if _verify_skill_digest(checkout, verify_skill) != record["verify_skill_digest"]:
+        raise Refused("changed-inputs")
+
+    sealed_targets = record["targets"]
+    if set(sealed_targets.keys()) != set(TARGET_LABELS) or {
+        sealed_targets[label]["role"] for label in TARGET_LABELS
+    } != {"base", "head"}:
+        raise Refused("changed-inputs")
+    expected_rev_by_role = {"base": (candidate.base, grouped_base), "head": (candidate.head, grouped_head)}
+    archive_cache: dict[str, str] = {}
+    verified_targets: dict[str, dict[str, str]] = {}
+    for label in TARGET_LABELS:
+        spec = sealed_targets[label]
+        role = spec["role"]
+        raw_rev, grouped_rev = expected_rev_by_role[role]
+        if spec["revision"] != grouped_rev:
+            raise Refused("changed-inputs")
+        if raw_rev not in archive_cache:
+            archive_cache[raw_rev] = journey_verify._group_hex(_git_commit_archive_digest(checkout_root, raw_rev))
+        if spec["source_digest"] != archive_cache[raw_rev]:
+            raise Refused("changed-inputs")
+        verified_targets[label] = {"role": role, "revision": grouped_rev, "source_digest": archive_cache[raw_rev]}
+
+    return VerifiedAssignment(
+        assignment=record, entry=entry, view=view, blinded_plan=blinded_plan, targets=verified_targets,
+    )
+
+
+def _reject_self_report_keys(value: object) -> None:
+    if isinstance(value, Mapping):
+        for key, child in value.items():
+            if isinstance(key, str) and key.casefold() in _SELF_REPORT_KEYS:
+                raise Refused("self-report")
+            _reject_self_report_keys(child)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _reject_self_report_keys(item)
+
+
+def _normalize_sha256(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    lowered = value.lower()
+    if _RAW_SHA256.fullmatch(lowered):
+        return journey_verify._group_hex(lowered)
+    if _GROUPED_SHA256.fullmatch(lowered):
+        return lowered
+    return None
+
+
+def verify_report(verified: VerifiedAssignment, envelope: Mapping[str, object]) -> journey_verifier.Report:
+    if not isinstance(envelope, Mapping):
+        raise Refused("invalid-envelope")
+    try:
+        _reject_self_report_keys(envelope)
+    except RecursionError:
+        raise Refused("invalid-envelope") from None
+    keys = set(envelope.keys())
+    if not all(isinstance(k, str) for k in keys) or not (_REQUIRED_ENVELOPE_KEYS <= keys <= ENVELOPE_KEYS):
+        raise Refused("invalid-envelope")
+    if type(envelope["version"]) is not int or envelope["version"] != EXCHANGE_VERSION:
+        raise Refused("invalid-envelope")
+
+    verifier = envelope["verifier"]
+    if not _valid_token(verifier):
+        raise Refused("invalid-verifier")
+    if verifier.casefold() == str(verified.assignment["builder"]).casefold():
+        raise Refused("self-report")
+    if verifier != verified.assignment["verifier"]:
+        raise Refused("unassigned-verifier")
+
+    assignment_id = envelope["assignment_id"]
+    if not isinstance(assignment_id, str) or not assignment_id:
+        raise Refused("invalid-envelope")
+    if assignment_id != verified.assignment["assignment_id"]:
+        raise Refused("changed-inputs")
+
+    if "packet_sha256" in envelope:
+        normalized = _normalize_sha256(envelope["packet_sha256"])
+        if normalized is None or normalized != verified.assignment["packet_sha256"]:
+            raise Refused("changed-inputs")
+
+    raw_report = envelope["report"]
+    if not isinstance(raw_report, Mapping):
+        raise Refused("invalid-report")
+    try:
+        return journey_verifier.read_report(verified.view, verified.blinded_plan, raw_report)
+    except (journey_verifier.ReportError, TypeError):
+        raise Refused("invalid-report") from None
 
 
 def _read_batch(args: argparse.Namespace) -> journey_verify.Batch:
