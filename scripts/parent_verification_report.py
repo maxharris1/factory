@@ -759,6 +759,8 @@ def _transition(raw: object) -> TransitionRun:
         {"base_head", "base_checks", "observed_at"},
     )
     base_head, base_checks = fields.get("base_head"), fields.get("base_checks")
+    if (base_head is None) != (base_checks is None) or base_head == fields["head"]:
+        raise Refused("invalid-export")
     return TransitionRun(
         _name(fields["outcome_id"]), _name(fields["proof_id"]),
         _name(fields["from_step"]), _name(fields["to_step"]), _commit(fields["head"]),
@@ -783,23 +785,29 @@ def _parse_combined(raw: object) -> dict | None:
     if raw is None:
         return None
     fields = _fields(raw, set(), _COMBINED_FIELDS)
-    initiative_id = fields.get("initiative_id")
     head = fields.get("integrated_head")
-    dependencies = [_fields(item, {"outcome_id", "name"}) for item in _items(fields, "dependencies")]
+    dependencies = tuple(
+        Dependency(_name(d["outcome_id"]), _name(d["name"]))
+        for d in (_fields(item, {"outcome_id", "name"}) for item in _items(fields, "dependencies"))
+    )
     runs = [
         _fields(item, {"outcome_id", "name", "head", "live"}, {"observed_at"})
         for item in _items(fields, "dependency_runs")
     ]
+    dependency_runs = tuple(
+        DependencyRun(_name(r["outcome_id"]), _name(r["name"]), _commit(r["head"]), _flag(r["live"]))
+        for r in runs
+    )
+    declared = {(d.outcome_id, d.name) for d in dependencies}
+    if any((r.outcome_id, r.name) not in declared for r in dependency_runs):
+        raise Refused("invalid-export")
     return {
-        "initiative_id": None if initiative_id is None else _name(initiative_id),
+        "initiative_id": _name(fields["initiative_id"]) if "initiative_id" in fields else None,
         "head": None if head is None else _commit(head),
         "checks": tuple(_receipt_check(item) for item in _items(fields, "checks")),
         "transitions": tuple(_transition(item) for item in _items(fields, "transitions")),
-        "dependencies": tuple(Dependency(_name(d["outcome_id"]), _name(d["name"])) for d in dependencies),
-        "dependency_runs": tuple(
-            DependencyRun(_name(r["outcome_id"]), _name(r["name"]), _commit(r["head"]), _flag(r["live"]))
-            for r in runs
-        ),
+        "dependencies": dependencies,
+        "dependency_runs": dependency_runs,
     }
 
 

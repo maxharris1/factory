@@ -1742,6 +1742,13 @@ def _malformed_lane(data: dict, lane: dict) -> None:
     lambda d: _issue_by_number(d, 1).update(state=5),
     lambda d: (d.pop("initiative"), _combined(d)["checks"][0].update(passed="yes")),
     lambda d: (d.pop("initiative"), _combined(d).update(transitions=[{}])),
+    lambda d: (_declare_payments(d, {}), _combined(d).pop("dependencies"), d.pop("initiative")),
+    lambda d: (_declare_payments(d, {}), _combined(d).pop("dependencies"), _combined(d).update(initiative_id="other")),
+    lambda d: _combined(d).update(initiative_id=None),
+    lambda d: (d.pop("initiative"), _combined(d).update(initiative_id=None)),
+    lambda d: _fail_banner(d, {**_transition(_MISSING, _SHOWN), "base_head": _INTEGRATED}),
+    lambda d: _fail_banner(d, {**_transition(_MISSING, _SHOWN), "base_head": None}),
+    lambda d: _fail_banner(d, {**_transition(_MISSING), "base_head": "cd34" * 10}),
 ])
 def test_combined_acceptance_refuses_malformed_records(run, mutate):
     data = _nested_split_export()
