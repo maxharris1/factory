@@ -68,6 +68,10 @@ def test_valid_export_reports_provenance(run):
             "parent": 1,
             "promise": "issue#1",
             "first_gap": 0,
+            "first_missing_handoff": {
+                "index": 0, "issue": 1, "stage": "intake", "source": "issue#1", "evidence": "missing",
+                "gaps": ["no-criteria", "no-depends-on", "no-plan-first", "no-risk"],
+            },
             "steps": [
                 {
                     "stage": "intake", "issue": 1, "source": "issue#1",
@@ -619,7 +623,9 @@ def test_split_trace_replays_nested_promise(run):
                     "evidence": "verified", "gaps": [],
                 })
     expected_steps.append(_combined_step(data))
-    assert trace == {"parent": 1, "promise": "issue#1", "first_gap": None, "steps": expected_steps}
+    assert trace == {
+        "parent": 1, "promise": "issue#1", "first_gap": None, "first_missing_handoff": None, "steps": expected_steps,
+    }
 
     child_parent = _nested_split_export(parent_number=2)
     code, out, err = run(child_parent)
@@ -1912,3 +1918,238 @@ def test_qa_steps_replay_results_staleness_and_absence(run, monkeypatch):
     ]
     qa4 = [s for s in trace["steps"] if s["issue"] == 4 and s["stage"] == "qa"][0]
     assert (qa4["source"], qa4["evidence"], qa4["gaps"]) == ("issue#4#comment-604", "verified", [])
+
+
+_SLICES = {3: ("slice-markup", 76), 4: ("slice-banner-view", 77), 5: ("slice-banner-journey", 78)}
+_FOLLOWUP_ITEMS = ("1. [follow-up] f-2: Check narrow screens.",)
+
+
+def _full_lifecycle_export() -> dict:
+    data = _nested_split_export()
+    data["provenance"]["source_kind"] = "redacted-tracker-export"
+    for number, (slice_id, pr) in _SLICES.items():
+        issue = _issue_by_number(data, number)
+        del issue["merged_at"]
+        issue.update(pr={"number": pr, "merged_at": "2026-11-29T09:00:00Z"}, slice_id=slice_id)
+    leaf = _issue_by_number(data, 4)
+    leaf["comments"] = [c for c in leaf["comments"] if c["id"] != 304]
+    _add_verdict(
+        data, 4, 304, created_at="2026-11-29T06:30:00Z", verdict="REVISE", ac="unmet", pr_number=77,
+        base="cd34" * 10, body="- [blocking] f-1: Missing banner.\n\n" + "\n".join(_FOLLOWUP_ITEMS),
+    )
+    _, body = followup_issue("acme/notes", 77, 1, "pr#77#comment-304", "304", _FOLLOWUP_ITEMS, risk="low")
+    data["issues"].append({"number": 100, "created_at": "2026-11-29T06:45:00Z", "body": body})
+    data["followups"] = [_binding()]
+    _add_ready(data, 4, 204, created_at="2026-11-29T07:00:00Z", receipts=(), reused=(_reuse(data, 4, 104),))
+    _add_verdict(data, 4, 404, round_="2/3", pr_number=77, body="- [closed] f-1")
+    _issue_by_number(data, 5)["comments"].pop()
+    _add_qa(data, 5, 405, pr_number=78)
+    _declare_payments(data, {})
+    return data
+
+
+def _lifecycle_qa(data: dict, **qa) -> tuple[str, ...]:
+    _issue_by_number(data, 5)["comments"].pop()
+    _add_qa(data, 5, 405, pr_number=78, **qa)
+    return ()
+
+
+def _lifecycle_plan_unmet(data: dict) -> tuple[str, ...]:
+    plan = _issue_by_number(data, 2)["comments"][0]
+    plan["body"] = plan["body"].replace("ac=met", "ac=unmet unsat=ac-2", 1)
+    return ()
+
+
+def _lifecycle_drop_parent_goal(data: dict) -> tuple[str, ...]:
+    issue = _issue_by_number(data, 5)
+    issue["body"] = re.sub(r"## Parent goal\n\n.*?\n\n", "", issue["body"], count=1, flags=re.S)
+    return ()
+
+
+def _lifecycle_unclaim_markup(data: dict) -> tuple[str, ...]:
+    issue = _issue_by_number(data, 3)
+    issue["body"] = issue["body"].replace("(req: markup, proof: file)", "")
+    return ()
+
+
+def _lifecycle_drop_criteria(data: dict) -> tuple[str, ...]:
+    root = _issue_by_number(data, 1)
+    root["body"] = re.sub(r"## Acceptance criteria\n\n.*?\n\n", "", root["body"], count=1, flags=re.S)
+    return ()
+
+
+def _lifecycle_wrong_revision(data: dict) -> tuple[str, ...]:
+    _rebuild_ready(data, 3, intent_revision="0123456789abcdef")
+    return ()
+
+
+def _lifecycle_stale_verdict(data: dict) -> tuple[str, ...]:
+    issue = _issue_by_number(data, 3)
+    issue["comments"] = [c for c in issue["comments"] if c["id"] != 303]
+    _add_verdict(data, 3, 303, head="badcafe")
+    return ()
+
+
+def _lifecycle_drop_ready(data: dict) -> tuple[str, ...]:
+    issue = _issue_by_number(data, 3)
+    issue["comments"] = [c for c in issue["comments"] if c["id"] != 103]
+    return ()
+
+
+def _lifecycle_late_followup(data: dict) -> tuple[str, ...]:
+    _issue_by_number(data, 100)["created_at"] = "2026-11-30T12:00:01Z"
+    return ("--as-of", _AS_OF)
+
+
+def _lifecycle_unmerged(data: dict) -> tuple[str, ...]:
+    del _issue_by_number(data, 3)["pr"]["merged_at"]
+    return ()
+
+
+def _lifecycle_root(stage: str, gaps: list[str], evidence: str = "missing", issue: int = 1, source: str = "issue#1"):
+    return {"issue": issue, "stage": stage, "source": source, "evidence": evidence, "gaps": gaps}
+
+
+_PAYMENTS = [f"{{}}-dependency:{gap}" for gap in _DEPENDENCY_GAPS]
+
+
+@pytest.mark.parametrize("mutate,expected", [
+    (_lifecycle_drop_criteria, _lifecycle_root("intake", ["no-criteria"])),
+    (_lifecycle_drop_parent_goal, _lifecycle_root("split", ["promise-dropped"], issue=5, source="issue#2#comment-20")),
+    (_lifecycle_unclaim_markup, _lifecycle_root("split", ["missing:markup"])),
+    (_lifecycle_plan_unmet, _lifecycle_root("plan", ["unmet:ac-2"], issue=2, source="issue#2#comment-20")),
+    (_lifecycle_drop_ready, _lifecycle_root("ready", ["no-ready"], issue=3, source="issue#3")),
+    (_lifecycle_wrong_revision, _lifecycle_root(
+        "ready", ["wrong-revision"], "failed", issue=3, source="issue#3#comment-103",
+    )),
+    (_lifecycle_stale_verdict, _lifecycle_root(
+        "verdict", ["stale-verdict"], "failed", issue=3, source="issue#3#comment-303",
+    )),
+    (_lifecycle_late_followup, _lifecycle_root("followup", ["followup-unfiled"], issue=4, source="pr#77#comment-304")),
+    (lambda d: d.pop("followups") and (), _lifecycle_root(
+        "followup", ["followup-unbound:f-2"], issue=4, source="issue#100",
+    )),
+    (lambda d: _issue_by_number(d, 5)["comments"].pop() and (), _lifecycle_root(
+        "qa", ["no-qa"], issue=5, source="issue#5",
+    )),
+    (lambda d: _lifecycle_qa(d, result="FAIL", cause="product"), _lifecycle_root(
+        "qa", ["qa-cause:product", "qa-fail"], "failed", issue=5, source="pr#78#comment-405",
+    )),
+    (lambda d: _lifecycle_qa(d, head="cd34" * 10), _lifecycle_root(
+        "qa", ["stale-qa"], "failed", issue=5, source="pr#78#comment-405",
+    )),
+    (lambda d: _replace_banner_check(d, expires_at=_AS_OF_EPOCH) or ("--as-of", _AS_OF),
+     _lifecycle_root("combined-acceptance", ["stale:visible/banner"])),
+    (lambda d: _replace_banner_check(d, intent_revision="0" * 16) or (),
+     _lifecycle_root("combined-acceptance", ["stale:visible/banner"])),
+    (lambda d: _tamper_banner_artifact(d) or (), _lifecycle_root("combined-acceptance", ["unverified:visible/banner"])),
+    (lambda d: _fail_banner(d, _transition(_MISSING, _SHOWN)) or (), _lifecycle_root(
+        "combined-acceptance", [f"{_CONTRADICTION}:product-defect", "failed:visible/banner"], "failed",
+    )),
+    (lambda d: _declare_payments(d, {"live": False}) or (),
+     _lifecycle_root("combined-acceptance", [gap.format("mocked") for gap in _PAYMENTS])),
+    (lambda d: _declare_payments(d) or (),
+     _lifecycle_root("combined-acceptance", [gap.format("unobserved") for gap in _PAYMENTS])),
+    (_lifecycle_unmerged, _lifecycle_root("combined-acceptance", ["pending:markup/file"])),
+    (lambda d: _combined(d).update(initiative_id="other-initiative") or (),
+     _lifecycle_root("combined-acceptance", ["foreign-initiative"])),
+])
+def test_full_lifecycle_replay_through_combined_acceptance(run, monkeypatch, mutate, expected):
+    def blocked(*args, **kwargs):
+        pytest.fail("unexpected network or database access")
+
+    monkeypatch.delenv("ORCH_DB", raising=False)
+    monkeypatch.setattr(socket, "socket", blocked)
+    monkeypatch.setattr(sqlite3, "connect", blocked)
+
+    data = _full_lifecycle_export()
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    result = json.loads(out)
+    assert (result["provenance"]["source_kind"], result["provenance"]["mode"]) == (
+        "redacted-tracker-export", "offline-read-only",
+    )
+    trace = result["trace"]
+    assert (trace["parent"], trace["promise"], trace["first_gap"], trace["first_missing_handoff"]) == (
+        1, "issue#1", None, None,
+    )
+    revs = {n: _issue_snapshot(_issue_by_number(data, n)).revision for n in (1, 2, 3, 4, 5)}
+    init_rev = _initiative_revision(data["initiative"])
+    head, base = _GROUPED_HEAD, bytes.fromhex("cd34" * 10).hex(":", 8)
+
+    def step(stage, issue, source, role, extra=None, evidence="verified"):
+        revisions = {"intent": revs[issue], **(extra or {})}
+        return {
+            "stage": stage, "issue": issue, "source": source, "revisions": revisions, "role": role,
+            "evidence": evidence, "gaps": [],
+        }
+
+    split = {"initiative": init_rev}
+    assert trace["steps"] == [
+        step("intake", 1, "issue#1", "ticket"),
+        step("split", 1, "issue#1", None, split),
+        step("plan", 1, "issue#1#comment-10", "planner"),
+        step("intake", 2, "issue#2", "ticket"),
+        step("split", 2, "issue#1#comment-10", "planner", split),
+        step("plan", 2, "issue#2#comment-20", "builder"),
+        step("intake", 3, "issue#3", "ticket"),
+        step("split", 3, "issue#1#comment-10", "planner", split),
+        step("ready", 3, "issue#3#comment-103", "builder", {"head": head}),
+        step("verdict", 3, "issue#3#comment-303", "reviewer", {"head": head}),
+        step("intake", 4, "issue#4", "ticket"),
+        step("split", 4, "issue#2#comment-20", "builder", split),
+        step("ready", 4, "issue#4#comment-104", "builder", {"head": head}, "n/a"),
+        step("verdict", 4, "pr#77#comment-304", "reviewer", {"head": head, "base": base}, "n/a"),
+        step("followup", 4, "issue#100", "reviewer", split),
+        step("ready", 4, "issue#4#comment-204", "builder", {"head": head}),
+        step("verdict", 4, "pr#77#comment-404", "reviewer", {"head": head}),
+        step("intake", 5, "issue#5", "ticket"),
+        step("split", 5, "issue#2#comment-20", "builder", split),
+        step("ready", 5, "issue#5#comment-105", "builder", {"head": head}),
+        step("verdict", 5, "issue#5#comment-305", "reviewer", {"head": head}),
+        step("qa", 5, "pr#78#comment-405", "qa", {"head": head}),
+        _combined_step(data),
+    ]
+    assert 99 not in {s["issue"] for s in trace["steps"]}
+    report.check_output(out)
+    assert not re.search(r"[0-9a-f]{32,}", out)
+    assert not any(text in out for text in ("Text overflows", "Check narrow screens", "Missing banner", "1 passed"))
+
+    args = mutate(data)
+    code, out, err = run(data, *args)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    handoff = trace["first_missing_handoff"]
+    assert trace["first_gap"] == handoff["index"]
+    first = trace["steps"][handoff["index"]]
+    assert handoff == {
+        "index": handoff["index"], "issue": first["issue"], "stage": first["stage"], "source": first["source"],
+        "evidence": first["evidence"], "gaps": first["gaps"],
+    }
+    if mutate is _lifecycle_wrong_revision:
+        expected = {**expected, "gaps": [f"missing-receipt:{_review_requirement(data, 3)}", *expected["gaps"]]}
+    assert {key: value for key, value in handoff.items() if key != "index"} == expected
+    assert not any(s["gaps"] for s in trace["steps"][:handoff["index"]])
+    report.check_output(out)
+    assert not re.search(r"[0-9a-f]{32,}", out)
+
+
+def test_full_lifecycle_output_gate_refuses_unsafe_gap(run, monkeypatch):
+    data = _full_lifecycle_export()
+    outcome = "ab12" * 10
+    _combined(data)["dependencies"][0]["outcome_id"] = outcome
+    _combined(data)["dependency_runs"][0]["outcome_id"] = outcome
+    data["initiative"]["outcomes"][0]["id"] = outcome
+    for check in _combined(data)["checks"]:
+        if check["outcome_id"] == "visible":
+            check["outcome_id"] = outcome
+    assert run(data) == (2, "", "refused: unsafe-output\n")
+
+    monkeypatch.setattr(report, "check_output", lambda text: None)
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    assert (trace["first_missing_handoff"]["stage"], trace["first_missing_handoff"]["gaps"]) == (
+        "split", [f"missing:{outcome}", "unknown:visible"],
+    )
+    assert any(outcome in gap for gap in trace["steps"][-1]["gaps"])
