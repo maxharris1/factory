@@ -35,6 +35,15 @@ A declared external dependency needs a live run at the composed head. Otherwise
 its outcome gets `mocked-dependency` or `unobserved-dependency` and the row
 cannot be `verified`. Receipt prose never stands in for a dependency run.
 
+## How do we check a frozen parent export?
+
+Run `python3 scripts/parent_verification_report.py --export export.json --project notes`
+with the expected project ID. The [offline check](../scripts/parent_verification_report.py)
+reports provenance at the export time. Save `provenance.input_digest` and pass
+it back with `--digest` to check a later run against the same input. The
+[export tests](../tests/test_parent_verification_report.py) show that reordering
+JSON keys preserves the digest and editing a comment changes it.
+
 ## How do we score the seven-day parent cohort?
 
 The [cohort scorer](../lib/eval_parent_cohort.py) counts each enrolled parent
