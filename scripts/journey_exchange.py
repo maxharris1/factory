@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import errno
 import fcntl
 import hashlib
 import json
@@ -27,13 +28,25 @@ if __name__ == "__main__":
 
 from lib import journey_assessment, journey_case, journey_challenge, journey_run
 from lib.brief import journey_verifier
-from lib.project_identity import ProjectIdentityRegistry, RepoBinding
+from lib.project_identity import ProjectIdentityError, ProjectIdentityRegistry, RepoBinding, project_id
 from lib.qa_trial_readiness import _GROUPED_SHA1, _GROUPED_SHA256, _UNGROUPED_HEX
 from scripts import journey_verify
 from scripts import parent_verification_report as report
 from scripts.parent_verification_report import Refused
 
 EXCHANGE_VERSION = 1
+EXCHANGE_LEDGER_KEY = "exchange.jsonl"
+EXCHANGE_CATEGORY = "independent-project"
+EXCHANGE_SCOPE = "project"
+EXCHANGE_MODE = "offline-rehearsal"
+_EXCHANGE_STARTED_FIELDS = frozenset({
+    "version", "event", "project", "event_id", "assignment_id", "attempt", "protocol", "base", "head",
+})
+_EXCHANGE_FINISHED_FIELDS = _EXCHANGE_STARTED_FIELDS | frozenset({
+    "category", "scope", "mode", "rehearsal", "verifier", "builder", "packet_sha256", "completed", "complete",
+    "verdict", "attribution", "unavailable", "incomplete_reasons", "simulated", "receipts_verified", "obligations",
+})
+_EXCHANGE_OBLIGATION_FIELDS = frozenset({"obligation", "credited", "unverified"})
 ASSIGNMENTS_KEY = "sealed/assignments.json"
 TARGET_LABELS: tuple[str, str] = ("target-a", "target-b")
 _PACKET_ENVELOPE_FIELDS: tuple[str, ...] = ("version", "assignment_id", "verifier", "report", "runs", "proofs")
@@ -1707,6 +1720,134 @@ def replay_submission(
         simulated=simulated,
         result=result,
     )
+
+
+def _validate_exchange_obligations(value: object) -> list[dict[str, object]]:
+    if not isinstance(value, list) or not value:
+        raise Refused("invalid-ledger")
+    entries: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, Mapping) or item.keys() != _EXCHANGE_OBLIGATION_FIELDS:
+            raise Refused("invalid-ledger")
+        obligation, credited, unverified = item["obligation"], item["credited"], item["unverified"]
+        if not _valid_token(obligation) or obligation in seen:
+            raise Refused("invalid-ledger")
+        if type(credited) is not bool or unverified not in (None, "simulated") or (credited and unverified):
+            raise Refused("invalid-ledger")
+        seen.add(obligation)
+        entries.append({"obligation": obligation, "credited": credited, "unverified": unverified})
+    return entries
+
+
+def _validate_exchange_ledger_record(raw: object) -> dict[str, object]:
+    if not isinstance(raw, Mapping):
+        raise Refused("invalid-ledger")
+    record = dict(raw)
+    if type(record.get("version")) is not int or record["version"] != EXCHANGE_VERSION:
+        raise Refused("invalid-ledger")
+    event = record.get("event")
+    if event == "started":
+        expected = _EXCHANGE_STARTED_FIELDS
+    elif event == "finished":
+        expected = _EXCHANGE_FINISHED_FIELDS
+    else:
+        raise Refused("invalid-ledger")
+    if record.keys() != expected:
+        raise Refused("invalid-ledger")
+
+    project = record["project"]
+    if not isinstance(project, str) or project == journey_verify.CONTROL_PROJECT:
+        raise Refused("invalid-ledger")
+    try:
+        project_id(project)
+    except ProjectIdentityError:
+        raise Refused("invalid-ledger") from None
+    event_id = record["event_id"]
+    if not isinstance(event_id, str) or _GROUPED_SHA256.fullmatch(event_id) is None:
+        raise Refused("invalid-ledger")
+    if not _valid_token(record["assignment_id"]):
+        raise Refused("invalid-ledger")
+    attempt = record["attempt"]
+    if type(attempt) is not int or attempt < 1:
+        raise Refused("invalid-ledger")
+    protocol = record["protocol"]
+    if (
+        not isinstance(protocol, str)
+        or not protocol
+        or any(ch.isspace() for ch in protocol)
+        or not protocol.isprintable()
+    ):
+        raise Refused("invalid-ledger")
+    for revision in (record["base"], record["head"]):
+        if not isinstance(revision, str) or _GROUPED_SHA1.fullmatch(revision) is None:
+            raise Refused("invalid-ledger")
+    if event == "started":
+        return record
+
+    if (
+        record["category"] != EXCHANGE_CATEGORY
+        or record["scope"] != EXCHANGE_SCOPE
+        or record["mode"] != EXCHANGE_MODE
+        or record["rehearsal"] is not True
+    ):
+        raise Refused("invalid-ledger")
+    verifier, builder = record["verifier"], record["builder"]
+    if (
+        not journey_verify._is_nonempty_stripped_str(verifier)
+        or not journey_verify._is_nonempty_stripped_str(builder)
+        or verifier.casefold() == builder.casefold()
+    ):
+        raise Refused("invalid-ledger")
+    packet_sha256 = record["packet_sha256"]
+    if not isinstance(packet_sha256, str) or _GROUPED_SHA256.fullmatch(packet_sha256) is None:
+        raise Refused("invalid-ledger")
+    completed, complete = record["completed"], record["complete"]
+    if type(completed) is not bool or type(complete) is not bool or (completed and not complete):
+        raise Refused("invalid-ledger")
+    if not journey_verify._is_nonempty_stripped_str(record["verdict"]):
+        raise Refused("invalid-ledger")
+    attribution = record["attribution"]
+    if attribution is not None and not journey_verify._is_nonempty_stripped_str(attribution):
+        raise Refused("invalid-ledger")
+    for list_field in ("unavailable", "incomplete_reasons", "simulated"):
+        items = record[list_field]
+        if not isinstance(items, list) or not all(journey_verify._is_nonempty_stripped_str(i) for i in items):
+            raise Refused("invalid-ledger")
+        record[list_field] = list(items)
+    receipts_verified = record["receipts_verified"]
+    if type(receipts_verified) is not int or receipts_verified < 0:
+        raise Refused("invalid-ledger")
+    record["obligations"] = _validate_exchange_obligations(record["obligations"])
+    return record
+
+
+def append_exchange_ledger(path: Path | str, record: Mapping[str, object]) -> None:
+    target = journey_verify._validate_ledger_path(path)
+    given = journey_verify._coerce_path(path).expanduser().absolute()
+    if any(ancestor.is_symlink() for ancestor in given.parents):
+        raise Refused("unsafe-output-dir")
+    line = journey_verify._canonical(_validate_exchange_ledger_record(record))
+    report.check_output(line)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(target.parent, 0o700)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target, flags, 0o600)
+        try:
+            handle = os.fdopen(fd, "ab")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write((line + "\n").encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise Refused("unsafe-output-dir") from None
+        raise
 
 
 def _read_batch(args: argparse.Namespace) -> journey_verify.Batch:
