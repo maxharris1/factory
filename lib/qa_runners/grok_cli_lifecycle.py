@@ -59,8 +59,51 @@ def _is_forbidden_env_name(name: str) -> bool:
     return name in _FORBIDDEN_ENV_NAMES or bool(_FORBIDDEN_ENV_PATTERN.search(name))
 
 
+def _is_encodable_token(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+        os.fsencode(value)
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key}")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"non-JSON constant: {token}")
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict_json(raw: str) -> object:
+    return json.loads(
+        raw,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_float,
+    )
+
+
 def _require_nonempty_token(value: str, field_name: str, *, allow_leading_dash: bool = True) -> None:
-    if not isinstance(value, str) or not value.strip() or any(ch in value for ch in ("\x00", "\n", "\r")):
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or any(ch in value for ch in ("\x00", "\n", "\r"))
+        or not _is_encodable_token(value)
+    ):
         raise ValueError(f"{field_name} must be a non-empty single-line string")
     if not allow_leading_dash and value.startswith("-"):
         raise ValueError(f"{field_name} must not start with '-'")
@@ -106,6 +149,8 @@ class GrokCliLifecycleConfig:
         _require_nonempty_token(self.cli_binary, "cli_binary")
         if not isinstance(self.home, Path):
             object.__setattr__(self, "home", Path(self.home))
+        if not _is_encodable_token(str(self.home)):
+            raise ValueError("home must be an encodable path")
         if (
             isinstance(self.timeout_seconds, bool)
             or not isinstance(self.timeout_seconds, (int, float))
@@ -119,9 +164,9 @@ class GrokCliLifecycleConfig:
 
         frozen_extra: dict[str, str] = {}
         for name, value in self.extra_env.items():
-            if not isinstance(name, str) or not name or "=" in name or "\x00" in name:
+            if not isinstance(name, str) or not name or "=" in name or "\x00" in name or not _is_encodable_token(name):
                 raise ValueError("extra_env keys must be valid environment variable names")
-            if not isinstance(value, str) or "\x00" in value:
+            if not isinstance(value, str) or "\x00" in value or not _is_encodable_token(value):
                 raise ValueError("extra_env values must be strings without NUL bytes")
             if _is_forbidden_env_name(name):
                 raise ValueError(f"forbidden environment override: {name}")
@@ -285,8 +330,8 @@ def _parse_get(result: _CliResult, expected_run_id: str) -> _GetEvidence:
     if not result.stdout.strip():
         return _GetEvidence(error="no-remote-evidence")
     try:
-        payload = json.loads(result.stdout)
-    except ValueError:
+        payload = _loads_strict_json(result.stdout)
+    except (ValueError, RecursionError):
         return _GetEvidence(error="malformed")
     record = _parse_run_record(payload)
     if record is None or record.run_id != expected_run_id:
@@ -311,8 +356,8 @@ def _observe_list(config: GrokCliLifecycleConfig, expected_run_id: str) -> _List
         if not result.stdout.strip():
             return _ListEvidence(matches=tuple(matches), error="no-remote-evidence")
         try:
-            payload = json.loads(result.stdout)
-        except ValueError:
+            payload = _loads_strict_json(result.stdout)
+        except (ValueError, RecursionError):
             return _ListEvidence(matches=tuple(matches), error="malformed")
 
         if (
@@ -330,6 +375,7 @@ def _observe_list(config: GrokCliLifecycleConfig, expected_run_id: str) -> _List
             or not next_cursor.strip()
             or next_cursor.startswith("-")
             or any(ch in next_cursor for ch in ("\x00", "\n", "\r"))
+            or not _is_encodable_token(next_cursor)
         ):
             return _ListEvidence(matches=tuple(matches), error="malformed")
 

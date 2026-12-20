@@ -138,6 +138,20 @@ SCENARIOS: list[tuple[str, dict[str, Any], dict[str, Any], str, str, str, str]] 
     ("account-mismatch-on-get", {"get": _j(_item(account="wrong-acct", status="completed")), "list": _j(_page([_item(status="completed")]))}, {}, "conflicting", "account-mismatch", "running", "unknown"),
     ("account-mismatch-on-list", {"get": _j(_item(status="completed")), "list": _j(_page([_item(account="wrong-acct", status="completed")]))}, {}, "conflicting", "account-mismatch", "running", "unknown"),
     ("unbound-agent-id", {}, {"bind": False}, "unknown", "unbound-run", "running", "unknown"),
+    ("list-duplicate-next-cursor", {"get": _j(_item(status="completed")), "list": _raw('{"runs":[{"id":"run-123","account":"personal-acct","status":"completed"}],"next_cursor":"p2","next_cursor":null}')}, {}, "unknown", "malformed", "running", "unknown"),
+    ("list-page-2-duplicate-next-cursor", {"get": _j(_item(status="completed")), "list": _j(_page([_item(status="completed")], "p2")), "list:p2": _raw('{"runs":[],"next_cursor":"p3","next_cursor":null}')}, {}, "unknown", "malformed", "running", "unknown"),
+    ("list-item-duplicate-status", {"get": _j(_item(status="completed")), "list": _raw('{"runs":[{"id":"run-123","account":"personal-acct","status":"running","status":"completed"}],"next_cursor":null}')}, {}, "unknown", "malformed", "running", "unknown"),
+    ("get-duplicate-status", {"get": _raw('{"id":"run-123","account":"personal-acct","status":"running","status":"completed"}'), "list": _j(_page([_item(status="completed")]))}, {}, "unknown", "malformed", "running", "unknown"),
+    ("get-non-json-constant-nan", {"get": _raw('{"id":"run-123","account":"personal-acct","status":"completed","elapsed":NaN}'), "list": _j(_page([_item(status="completed")]))}, {}, "unknown", "malformed", "running", "unknown"),
+    ("list-non-json-constant-infinity", {"get": _j(_item(status="completed")), "list": _raw('{"runs":[{"id":"run-123","account":"personal-acct","status":"completed"}],"next_cursor":null,"elapsed":Infinity}')}, {}, "unknown", "malformed", "running", "unknown"),
+    ("list-page-2-non-json-constant-neg-infinity", {"get": _j(_item(status="completed")), "list": _j(_page([_item(status="completed")], "p2")), "list:p2": _raw('{"runs":[],"next_cursor":null,"elapsed":-Infinity}')}, {}, "unknown", "malformed", "running", "unknown"),
+    ("get-float-overflow-non-finite", {"get": _raw('{"id":"run-123","account":"personal-acct","status":"completed","elapsed":1e1000}'), "list": _j(_page([_item(status="completed")]))}, {}, "unknown", "malformed", "running", "unknown"),
+    ("ended-with-finite-float-and-nested-unique-keys", {"get": _raw('{"id":"run-123","account":"personal-acct","status":"completed","elapsed":12.5,"meta":{"step":2,"nested":[[[1]]]}}'), "list": _raw('{"runs":[{"id":"run-123","account":"personal-acct","status":"completed","elapsed":12.5}],"next_cursor":null,"meta":{"count":1}}')}, {}, "ended", "matched", "ended", "completed"),
+    ("deeply-nested-array-get", {"get": _raw("[" * 10000 + "]" * 10000), "list": _j(_page([_item(status="completed")]))}, {"max_output_bytes": 65536}, "unknown", "malformed", "running", "unknown"),
+    ("deeply-nested-array-list", {"get": _j(_item(status="completed")), "list": _raw("[" * 10000 + "]" * 10000)}, {"max_output_bytes": 65536}, "unknown", "malformed", "running", "unknown"),
+    ("deeply-nested-object-get", {"get": _raw('{"a":' * 5000 + '1' + '}' * 5000), "list": _j(_page([_item(status="completed")]))}, {"max_output_bytes": 65536}, "unknown", "malformed", "running", "unknown"),
+    ("unencodable-cursor-udfff", {"get": _j(_item(status="completed")), "list": _j(_page([_item(status="completed")], "\udfff"))}, {}, "unknown", "malformed", "running", "unknown"),
+    ("unencodable-cursor-surrogateescape", {"get": _j(_item(status="completed")), "list": _j(_page([_item(status="completed")], "\udc80"))}, {}, "unknown", "malformed", "running", "unknown"),
 ]
 
 
@@ -251,6 +265,31 @@ def test_single_invocation_per_source_and_page_without_retries(tmp_path: Path) -
         ["cloud", "get", RUN_ID, "--format", "json"],
         ["cloud", "list", "--format", "json"],
     ]
+
+
+@pytest.mark.parametrize("bad_cursor", ["\udfff", "\udc80"])
+def test_unencodable_cursor_rejected_before_spawning_next_page(tmp_path: Path, bad_cursor: str) -> None:
+    lifecycle, log_path, _home = _make_lifecycle(
+        tmp_path,
+        {"get": _j(_item(status="completed")), "list": _j(_page([_item(status="completed")], bad_cursor))},
+    )
+    obs = lifecycle.observe_run(AGENT_ID)
+    assert obs.state == "unknown"
+    assert obs.reason == "malformed"
+    assert [entry["argv"] for entry in _read_log(log_path)] == [
+        ["cloud", "get", RUN_ID, "--format", "json"],
+        ["cloud", "list", "--format", "json"],
+    ]
+    assert lifecycle.status(AGENT_ID) == "running"
+
+
+def test_config_and_bound_run_reject_unencodable_strings(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        BoundRun(agent_id=AGENT_ID, run_id="run-\udfff", account=ACCOUNT)
+    with pytest.raises(ValueError):
+        GrokCliLifecycleConfig(cli_binary="grok-\udfff", home=tmp_path)
+    with pytest.raises(ValueError):
+        GrokCliLifecycleConfig(cli_binary="grok", home=tmp_path, extra_env={"SAFE_OPT": "bad-\udfff"})
 
 
 def test_module_has_no_http_client_imports_and_is_unregistered() -> None:
