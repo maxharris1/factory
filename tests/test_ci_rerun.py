@@ -17,10 +17,10 @@ from lib.dispatch.constants import (
 from lib.dispatch.qa import Wait
 from lib.dispatch.types import BaseCheck
 from lib.dispatcher import CIResult, Dispatcher, FailedCheck
-from lib.factory_md import HoldConfig
+from lib.factory_md import CheckCommand, HoldConfig
 from lib.feeder import Feeder
 from lib.github_actions import GitHubAdapterError, GitHubReviewActions, GhResult, RerunOutcome
-from lib.queue import SQLiteJobQueue
+from lib.queue import PRE_READY_FAILED, SQLiteJobQueue
 from lib.update_check import RebaseScope
 from tests.merge_queue_support import PR, Board, sha
 from tests.test_dispatcher import (
@@ -637,6 +637,90 @@ def test_an_unannounced_green_head_after_the_build_queues_the_first_review(
     assert [job["head"] for job in reviews] == [sha(2)]
     assert json.loads(reviews[0]["detail"])["round"] == "1/3"
     assert board.state("42")["workflow_state"] == "review"
+
+
+@pytest.mark.job_bound
+def test_an_unannounced_green_head_after_a_resolved_build_failure_still_reviews(
+    tmp_path: Path,
+) -> None:
+    board = RerunBoard(tmp_path)
+    pr = board.open("42", sha(1))
+    board.go(pr, "go")
+    board.poll()
+
+    first = board.claim("claude")
+    board.queue.finish(first.id, owner="claude", handoff_comment_id=None)
+    board.poll()
+
+    retry = board.claim("claude")
+    assert retry.request.attempt == 2
+    ready = board.ready(pr, sha(1))
+    board.queue.finish(retry.id, owner="claude", handoff_comment_id=ready)
+    board.poll()
+    assert board.outcome(ready) == "queued-review"
+
+    review = board.claim("codex")
+    revise = board.revise(pr, "1/3")
+    board.queue.finish(review.id, owner="codex", handoff_comment_id=revise)
+    board.poll()
+    assert board.outcome(revise) == "queued-review-fix"
+
+    fix = board.claim("claude")
+    board.queue.finish(fix.id, owner="claude", handoff_comment_id=f"handoff-{fix.id}")
+
+    pr.push(sha(2))
+    board.poll()
+
+    reviews = board.jobs("review")
+    assert [job["head"] for job in reviews] == [sha(1), sha(2)]
+    detail = json.loads(reviews[-1]["detail"])
+    assert (detail["round"], detail["source"]) == ("2/3", "unannounced-green-head")
+    assert board.state("42")["workflow_state"] == "review"
+
+
+@pytest.mark.job_bound
+def test_a_failed_build_on_one_ticket_does_not_hold_another_tickets_unannounced_review(
+    tmp_path: Path,
+) -> None:
+    board = RerunBoard(tmp_path)
+    board.factory = replace(board.factory, pre_ready=CheckCommand("make check", 60))
+    pr42 = board.open("42", sha(1))
+    pr43 = board.open("43", sha(10))
+    board.go(pr42, "go-42")
+    board.go(pr43, "go-43")
+    board.poll()
+
+    claimed = [board.claim("claude"), board.claim("claude")]
+    by_ticket = {job.request.ticket_id: job for job in claimed}
+
+    board.queue.finish(
+        by_ticket["43"].id, owner="claude", handoff_comment_id=f"handoff-{by_ticket['43'].id}"
+    )
+    pr43.push(sha(11))
+
+    pr42.push(sha(2))
+    ready42 = board.ready(pr42, sha(2))
+    board.queue.record_invalid_handoff(
+        by_ticket["42"].id,
+        owner="claude",
+        comment_id=ready42,
+        detail="pre_ready failed: exit 1",
+        event=PRE_READY_FAILED,
+    )
+    board.queue.finish(by_ticket["42"].id, owner="claude", handoff_comment_id=None)
+
+    board.poll()
+
+    assert board.outcome(ready42) == "rejected-unregistered-ready"
+    assert board.jobs("review", "42") == []
+    assert [(job["attempt"], job["state"]) for job in board.jobs("build", "42")] == [
+        (1, "failed"),
+        (2, "queued"),
+    ]
+    reviews43 = board.jobs("review", "43")
+    assert [job["head"] for job in reviews43] == [sha(11)]
+    assert json.loads(reviews43[0]["detail"])["source"] == "unannounced-green-head"
+    assert board.state("43")["workflow_state"] == "review"
 
 
 def review_write_failed(tmp_path: Path) -> tuple[RerunBoard, PR]:
