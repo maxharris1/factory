@@ -14,6 +14,7 @@ if __name__ == "__main__":
 from lib.evidence.criteria import criteria_evidence
 from lib.feeder.template import parse_intake
 from lib.followups import (
+    _ALSO_GOAL,
     _PARENT_GOAL,
     slice_sections,
     split_dependencies,
@@ -346,6 +347,31 @@ def _step(stage: str, issue: int, source: str, revisions: dict[str, str], role: 
     }
 
 
+def _valid_promise_source(
+    number: int,
+    source: int,
+    label: str,
+    root: int,
+    parent_of: dict[int, int | None],
+    parent_goals: dict[int, str],
+    goals: dict[int, tuple[str, ...]],
+) -> bool:
+    if source == root:
+        return True
+    root_goal = goals[root]
+    if not root_goal or label not in ("Goal", f"Goal{_ALSO_GOAL}"):
+        return False
+    cur = parent_of[number]
+    found = False
+    while cur is not None and cur != root:
+        if cur == source:
+            found = True
+        if found and (parent_goals[cur] or goals[cur] != root_goal):
+            return False
+        cur = parent_of[cur]
+    return found
+
+
 def replay(export: dict) -> dict:
     initiative = _parse_initiative(export.get("initiative"))
     init_rev = None if initiative is None else bytes.fromhex(initiative.intent_digest).hex(":", 8)
@@ -399,7 +425,12 @@ def replay(export: dict) -> dict:
 
     ordered = sorted(tree_issues, key=lambda n: (depths[n], part_for[n] is None, part_for[n] or 0, n))
     root_split_gaps = _coverage_gaps(initiative, ordered, root, bodies)
-    root_goal = intakes[root].goal
+    goals = {number: intakes[number].goal for number in tree_issues}
+    root_goal = goals[root]
+    parent_goals = {
+        number: dict(slice_sections(bodies[number], ("Parent goal",))).get("Parent goal", "")
+        for number in tree_issues
+    }
 
     steps: list[dict] = []
     for number in ordered:
@@ -436,12 +467,14 @@ def replay(export: dict) -> dict:
                 else:
                     gaps.append("split-order")
 
-        parent_goal = dict(slice_sections(bodies[number], ("Parent goal",))).get("Parent goal", "")
+        parent_goal = parent_goals[number]
         carried = _PARENT_GOAL.fullmatch(parent_goal) if parent_goal else None
         if carried is not None:
-            if int(carried.group("source")) != root:
+            if not _valid_promise_source(
+                number, int(carried.group("source")), carried.group("label"), root, parent_of, parent_goals, goals
+            ):
                 gaps.append("promise-source-mismatch")
-        elif not (not parent_goal and root_goal and intakes[number].goal == root_goal):
+        elif not (not parent_goal and root_goal and goals[number] == root_goal):
             gaps.append("promise-dropped")
 
         steps.append(_step("split", number, source, split_revs, role, sorted(set(gaps))))

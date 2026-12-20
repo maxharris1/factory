@@ -334,9 +334,15 @@ def _render_children(parent_number: int, parent_body: str, plan_comment_id: str,
     ]
 
 
-def _nested_split_export(root_body: str = _ROOT_BODY, *, parent_number: int = 1):
-    children = _render_children(1, root_body, "10", _ROOT_PLAN, 2)
-    grandchildren = _render_children(2, children[0][1], "20", _CHILD_PLAN, 4)
+def _nested_split_export(
+    root_body: str = _ROOT_BODY,
+    *,
+    parent_number: int = 1,
+    root_plan: str = _ROOT_PLAN,
+    child_plan: str = _CHILD_PLAN,
+):
+    children = _render_children(1, root_body, "10", root_plan, 2)
+    grandchildren = _render_children(2, children[0][1], "20", child_plan, 4)
     initiative = {
         "id": "checkout-banner",
         "version": 1,
@@ -372,12 +378,12 @@ def _nested_split_export(root_body: str = _ROOT_BODY, *, parent_number: int = 1)
         {"number": 3, "created_at": "2026-11-29T02:00:00Z", "body": children[1][1], "comments": []},
         {
             "number": 1, "created_at": "2026-11-29T00:00:00Z", "body": root_body,
-            "comments": [{"id": "10", "created_at": "2026-11-29T00:30:00Z", "body": _ROOT_PLAN}],
+            "comments": [{"id": "10", "created_at": "2026-11-29T00:30:00Z", "body": root_plan}],
         },
         {"number": 4, "created_at": "2026-11-29T03:00:00Z", "body": grandchildren[0][1], "comments": []},
         {
             "number": 2, "created_at": "2026-11-29T01:00:00Z", "body": children[0][1],
-            "comments": [{"id": 20, "created_at": "2026-11-29T01:30:00Z", "body": _CHILD_PLAN}],
+            "comments": [{"id": 20, "created_at": "2026-11-29T01:30:00Z", "body": child_plan}],
         },
         {"number": 99, "created_at": "2026-11-29T05:00:00Z", "body": "Unrelated issue.", "comments": []},
     ]
@@ -522,29 +528,109 @@ def test_split_trace_first_gap(run, mutate, expected_index, expected_issue, expe
     assert expected_gap in step["gaps"]
 
 
+_GOAL_ROOT_TEXT = "Shoppers see the total price including tax and shipping before they pay."
+_GOAL_ROOT_BODY = _ROOT_BODY.replace(
+    "## Why\n\nShoppers abandon checkout when the total surprises them.\n\n", ""
+).replace(
+    "## What to build\n\nA checkout banner that shows the total price including tax and shipping before payment.",
+    f"## Goal\n\n{_GOAL_ROOT_TEXT}",
+)
+_ROOT_PLAN_INHERITED_GOAL = _ROOT_PLAN.replace("Goal: Render the checkout banner.\n", "")
+_GRANDCHILD_PLAN = """<!-- orch:v1 kind=plan from=planner-bot role=builder round=1/3 ac=met -->
+## Proposed split
+
+### Banner journey setup
+Goal: Load the checkout banner fixture.
+- ac-1: qa(dashboard-session-drawer): Open checkout: the banner is on screen. (req: visible, proof: journey) [id: req-0123456789ac, owner: qa]
+Touches: lib/a.py
+Depends on: none
+
+### Banner journey assertion
+Goal: Verify the banner text on checkout.
+- ac-2: The banner text includes tax and shipping.
+Touches: lib/a.py
+Depends on: part 1
+"""
+
+
 def test_split_promise_allows_matching_root_goal_without_parent_goal(run):
-    goal = "Shoppers see the total price including tax and shipping before they pay."
-    root_body = _ROOT_BODY.replace(
-        "## Why\n\nShoppers abandon checkout when the total surprises them.\n\n", ""
-    ).replace(
-        "## What to build\n\nA checkout banner that shows the total price including tax and shipping before payment.",
-        f"## Goal\n\n{goal}",
-    )
-    data = _nested_split_export(root_body=root_body)
+    data = _nested_split_export(root_body=_GOAL_ROOT_BODY)
     child2 = _issue_by_number(data, 3)
     assert "## Parent goal" not in child2["body"]
-    assert parse_intake(child2["body"], ()).goal == (goal,)
+    assert parse_intake(child2["body"], ()).goal == (_GOAL_ROOT_TEXT,)
 
     code, out, err = run(data)
     assert (code, err) == (0, "")
     assert json.loads(out)["trace"]["first_gap"] is None
 
-    child2["body"] = child2["body"].replace(goal, "A different goal.")
+    child2["body"] = child2["body"].replace(_GOAL_ROOT_TEXT, "A different goal.")
     code, out, err = run(data)
     assert (code, err) == (0, "")
     trace = json.loads(out)["trace"]
     assert trace["first_gap"] == 5
     assert trace["steps"][5]["gaps"] == ["promise-dropped"]
+
+
+def _build_inherited_goal_case(case: str) -> dict:
+    if case == "ancestor-with-parent-goal":
+        data = _nested_split_export(root_body=_GOAL_ROOT_BODY)
+        _issue_by_number(data, 5)["body"] = _issue_by_number(data, 5)["body"].replace("From #1 ", "From #2 ")
+        return data
+    if case == "ancestor-with-matching-goal-and-parent-goal":
+        root_plan = _ROOT_PLAN.replace("Goal: Render the checkout banner.", f"Goal: {_GOAL_ROOT_TEXT}")
+        data = _nested_split_export(root_body=_GOAL_ROOT_BODY, root_plan=root_plan)
+        assert parse_intake(_issue_by_number(data, 2)["body"], ()).goal == (_GOAL_ROOT_TEXT,)
+        assert "## Parent goal" in _issue_by_number(data, 2)["body"]
+        _issue_by_number(data, 5)["body"] = _issue_by_number(data, 5)["body"].replace("From #1 ", "From #2 ")
+        return data
+    child_plan = (
+        _CHILD_PLAN.replace("Goal: Prove the banner in the browser.", f"Goal: {_GOAL_ROOT_TEXT}")
+        if case == "inherited-goal-matching-child-goal"
+        else _CHILD_PLAN
+    )
+    data = _nested_split_export(
+        root_body=_GOAL_ROOT_BODY, root_plan=_ROOT_PLAN_INHERITED_GOAL, child_plan=child_plan
+    )
+    assert "## Parent goal" not in _issue_by_number(data, 2)["body"]
+    assert "From #2 (Goal" in _issue_by_number(data, 5)["body"]
+    if case == "inherited-goal-great-grandchild":
+        issue5 = _issue_by_number(data, 5)
+        issue5["comments"] = [{"id": 30, "created_at": "2026-11-29T04:30:00Z", "body": _GRANDCHILD_PLAN}]
+        leaves = _render_children(5, issue5["body"], "30", _GRANDCHILD_PLAN, 6)
+        assert all("From #2 (Goal):" in body for _, body in leaves)
+        for num, body in leaves:
+            data["issues"].append({"number": num, "created_at": "2026-11-29T05:00:00Z", "body": body, "comments": []})
+    elif case == "non-ancestor-sibling-source":
+        _issue_by_number(data, 5)["body"] = _issue_by_number(data, 5)["body"].replace("From #2 ", "From #3 ")
+    elif case == "ancestor-with-changed-goal":
+        _issue_by_number(data, 2)["body"] = _issue_by_number(data, 2)["body"].replace(
+            _GOAL_ROOT_TEXT, "A different goal."
+        )
+    elif case == "ancestor-wrong-label":
+        _issue_by_number(data, 5)["body"] = _issue_by_number(data, 5)["body"].replace(
+            "From #2 (Goal):", "From #2 (Why):"
+        )
+    return data
+
+
+@pytest.mark.parametrize("case,expected_first_gap,expected_step_gaps", [
+    ("inherited-goal-grandchild", None, {}),
+    ("inherited-goal-matching-child-goal", None, {}),
+    ("inherited-goal-great-grandchild", None, {}),
+    ("non-ancestor-sibling-source", 9, {9: ["promise-source-mismatch"]}),
+    ("ancestor-with-parent-goal", 9, {9: ["promise-source-mismatch"]}),
+    ("ancestor-with-matching-goal-and-parent-goal", 9, {9: ["promise-source-mismatch"]}),
+    ("ancestor-with-changed-goal", 3, {3: ["promise-dropped"], 9: ["promise-source-mismatch"]}),
+    ("ancestor-wrong-label", 9, {9: ["promise-source-mismatch"]}),
+])
+def test_split_promise_ancestor_goal_carry(run, case, expected_first_gap, expected_step_gaps):
+    data = _build_inherited_goal_case(case)
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    assert trace["first_gap"] == expected_first_gap
+    for index, gaps in expected_step_gaps.items():
+        assert trace["steps"][index]["gaps"] == gaps
 
 
 @pytest.mark.parametrize("issues", [
