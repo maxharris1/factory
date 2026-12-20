@@ -189,21 +189,28 @@ leave the output directory and `exchange.jsonl` untouched.
 Once `import` passes preflight checks, it appends and fsyncs a `started` row for
 the current `attempt` to `exchange.jsonl` before replay opens `artifacts/` and
 writes verified receipts. If replay then refuses (for example, `unsafe-output-dir`
-when `$out/artifacts` is obstructed by a regular file or symlink, or
-`unsafe-artifact-key` under `artifacts/`) or is interrupted before `finished` is
-written, that `started` row remains in the append-only ledger. To recover, fix
-the obstruction or failure cause and re-run the same `import` command: because no
-`finished` row exists for `(event_id, assignment_id)`, `import` records the next
-attempt (for example, `attempt=2`), completes replay and appends `finished`.
-`status` keeps the interrupted attempt visible in `prior_incomplete_attempts`
-(for example, `[1]`), both while the assignment is `pending` and after the retry
-reaches `returned`.
+when `$out/artifacts` is obstructed by a regular file, or `unsafe-artifact-key`
+when a path inside `artifacts/` such as `artifacts/journey-run` is a symlink) or
+is interrupted before `finished` is written, that `started` row remains in the
+append-only ledger. To recover, fix the obstruction or failure cause and re-run
+the same `import` command: because no `finished` row exists for
+`(event_id, assignment_id)`, `import` records the next attempt (for example,
+`attempt=2`), completes replay and appends `finished`. `status` keeps the
+interrupted attempt visible in `prior_incomplete_attempts` (for example, `[1]`),
+both while the assignment is `pending` and after the retry reaches `returned`.
+
+Do not place a directory symlink at `$out/artifacts`: `FileStore` resolves its
+root directory rather than rejecting a directory symlink there, so a symlink to
+an unblocked directory redirects `journey-run/` proof-receipt writes outside
+private scratch while still appending `finished` for that attempt. Removing the
+symlink and retrying `import` afterward returns `already-imported` without
+recreating local receipts under `$out/artifacts`.
 
 | Condition | Refusal |
 | --- | --- |
 | Missing `--rehearsal` flag | `rehearsal-required` |
 | `journey-control` batch or envelope | `synthetic-control` |
-| Unsafe or symlinked `--out` (including `--checkout`, state dirs or obstructed `$out/artifacts`) or unsafe artifact path | `unsafe-output-dir`, `unsafe-artifact-key` |
+| Unsafe or symlinked `--out` (including `--checkout`, state dirs or a non-directory `$out/artifacts`) or unsafe/symlinked path inside `artifacts/` | `unsafe-output-dir`, `unsafe-artifact-key` |
 | Verifier equals builder, or envelope includes self-reported verdict/score/credit | `self-report` |
 | Invalid checkout, unknown git commit or invalid `--verify-skill` path | `invalid-checkout`, `unknown-revision`, `invalid-verify-skill` |
 | Re-exporting over existing sealed assignments, unknown `--assignment` ID, or missing/tampered sealed files | `assignments-exist`, `unknown-assignment`, `missing-assignments`, `invalid-assignments`, `changed-inputs` |
