@@ -144,6 +144,15 @@ primary per repository and ticket. Dispatch stores the original draw in
 quotas, caps, circuits, or placement. The final QA receipt preserves both the assigned
 and accepted runner (with the bounded move reason) while `qa_lanes.runner` records which
 provider served each lane after a [fallback](../tests/test_qa_cloud.py).
+
+The signed-in [run detail](../lib/qa_run_detail.py) reads the primary from
+`jobs.detail.runner` or the first move’s assignment and the last runner from
+`qa_runs.runner`. Its `route` shows moves since the job’s last requeue. A runner
+change without a recorded cause stays unknown. The [worker](../lib/qa_cloud.py)
+sets `started_at` on reservation, so the [route tests](../tests/test_qa_run_detail.py)
+distinguish acceptance from a refused launch using agent and lane state. The
+executed count includes only head scenarios with a recorded result.
+
 `reconcile_assignments` in [the worker](../lib/qa_cloud.py) is a read-only audit that puts
 every assigned primary QA job in exactly one of terminal, active, explicit unserved or
 unreconciled, and counts retries and base-check lanes apart from new assignments

@@ -11,12 +11,14 @@ from urllib.parse import urlparse
 import pytest
 
 from lib import qa_evidence
+from lib.dashboard import collect_snapshot, tickets_json
+from lib.job_state import record_job_event
 from lib.qa_cloud import checkpoint_key, checkpoint_keys
 from lib.qa_evidence import MANIFEST_CAP, record_evidence_dir, recycle
 from lib.qa_run_detail import db_proof_state, read_qa_run_detail
 from tests.dashboard_test_support import dashboard_server
 from lib.telemetry import ensure_table as ensure_telemetry_table
-from tests.test_dashboard import NOW, add_job, make_db
+from tests.test_dashboard import NOW, add_job, add_ticket, make_db
 
 RUN_ID = "0123456789abcdef" * 2
 JOB_ID = "a" * 32
@@ -146,6 +148,10 @@ def test_a_reported_run_carries_its_full_metadata(tmp_path: Path) -> None:
         "not_live": [{"criterion": "ac-2", "reason": "needs a real phone"}],
         "scenarios": [],
         "lanes": [],
+        "route": {
+            "primary": None, "serving": "claude-cloud", "moves": [],
+            "start": "unknown", "refusal": None, "executed": 0,
+        },
         "evidence": {
             "standing": "current",
             "current_proof": True,
@@ -246,6 +252,8 @@ def test_a_run_whose_job_is_missing_reads_with_empty_job_facts(tmp_path: Path) -
     assert detail is not None
     assert (detail["pr_number"], detail["head_sha_short"], detail["base_sha_short"]) == (None, None, None)
     assert (detail["design_refs"], detail["not_live"]) == ([], [])
+    assert detail["route"]["primary"] is None
+    assert detail["route"]["moves"] == []
 
 
 @pytest.mark.parametrize(
@@ -386,6 +394,121 @@ def _add_lane(
             base_commit, runner, agent_url, state, attempt, reason, result_text, started_at, finished_at,
         ),
     )
+
+
+ORDERED_MOVE = {
+    "assigned": "cursor-cloud", "from": "cursor-cloud", "to": "claude-cloud",
+    "policy": "ordered", "stage": "launch", "reason": "launch-usage-limit", "lane": 1, "attempt": 1,
+}
+
+
+def test_route_records_a_workspace_refusal_after_a_usage_limit(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={"runner": "cursor-cloud", "live": [{"id": "qa-1"}]})
+    with sqlite3.connect(db) as connection:
+        record_job_event(connection, JOB_ID, "qa-runner-moved", json.dumps(ORDERED_MOVE), NOW)
+        _add_lane(connection, lane_id=_lane_id(1), state="gap", reason="launch-failed:LaunchFailed")
+        connection.execute("UPDATE qa_lanes SET setup_failure = 'workspace-refused'")
+
+    assert _detail(db)["route"] == {
+        "primary": "cursor-cloud", "serving": "claude-cloud",
+        "moves": [{
+            "from": "cursor-cloud", "to": "claude-cloud", "reason": "usage-limit",
+            "stage": "launch", "lane_no": 1, "attempt": 1,
+        }],
+        "start": "not-started", "refusal": "workspace", "executed": 0,
+    }
+
+
+def test_direct_route_counts_only_recorded_results(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={"runner": "claude-cloud", "live": [{"id": "qa-1"}, {"id": "qa-2"}]})
+    with sqlite3.connect(db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), scenarios=["qa-1", "qa-2"],
+                  result={"scenarios": [{"id": "s-1", "result": "verified"}]})
+
+    assert _detail(db)["route"] == {
+        "primary": "claude-cloud", "serving": "claude-cloud", "moves": [],
+        "start": "started", "refusal": None, "executed": 1,
+    }
+
+
+@pytest.mark.parametrize("state", ["running", "timed-out", "gap"])
+def test_route_keeps_an_accepted_fallback_started(tmp_path: Path, state: str) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={"runner": "cursor-cloud"})
+    with sqlite3.connect(db) as connection:
+        record_job_event(connection, JOB_ID, "qa-runner-moved", json.dumps(ORDERED_MOVE), NOW)
+        _add_lane(connection, lane_id=_lane_id(1), state=state)
+        connection.execute("UPDATE qa_lanes SET agent_id = 'accepted-agent'")
+        _add_lane(connection, lane_id=_lane_id(2), lane_no=2, slice_no=1, runner="cursor-cloud",
+                  state="gap", reason="launch-failed:LaunchFailed")
+        add_job(connection, "b" * 32, repo="maxharris1/factory", ticket_id="4388", action="qa", recipient="qa",
+                created_at=NOW, detail=json.dumps({"runner": "claude-cloud"}))
+        record_job_event(connection, "b" * 32, "qa-runner-moved", json.dumps(ORDERED_MOVE), NOW)
+
+    route = _detail(db)["route"]
+    assert (route["primary"], route["serving"]) == ("cursor-cloud", "claude-cloud")
+    assert [move["lane_no"] for move in route["moves"]] == [1]
+    assert (route["start"], route["refusal"], route["executed"]) == ("started", None, 0)
+    assert "accepted-agent" not in json.dumps(route)
+
+
+@pytest.mark.parametrize("history", ["missing", "malformed", "requeued"])
+def test_route_leaves_an_unrecorded_cause_unknown(tmp_path: Path, history: str) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={"runner": "cursor-cloud"})
+    with sqlite3.connect(db) as connection:
+        if history == "requeued":
+            record_job_event(connection, JOB_ID, "qa-runner-moved", json.dumps(ORDERED_MOVE), NOW)
+            record_job_event(connection, JOB_ID, "qa-requeued", "previous launch", NOW)
+        elif history == "malformed":
+            record_job_event(connection, JOB_ID, "qa-runner-moved", "bad json", NOW)
+        _add_lane(connection, lane_id=_lane_id(1), state="launching")
+
+    assert _detail(db)["route"] == {
+        "primary": "cursor-cloud", "serving": "claude-cloud",
+        "moves": [{
+            "from": "cursor-cloud", "to": "claude-cloud", "reason": "unknown",
+            "stage": None, "lane_no": None, "attempt": None,
+        }],
+        "start": "unknown", "refusal": None, "executed": 0,
+    }
+
+
+def test_route_limits_event_fields_and_uses_the_first_assignment_in_order(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={})
+    private = "account-123 /Users/example https://cloud.example/agent raw-provider-error"
+    first = {**ORDERED_MOVE, "to": "local-docker", "reason": "launch-outage"}
+    second = {**ORDERED_MOVE, "from": private, "reason": private, "stage": private, "lane": 1000,
+              "attempt": True, "assigned": "local-docker", "extra": private}
+    with sqlite3.connect(db) as connection:
+        record_job_event(connection, JOB_ID, "qa-runner-moved", json.dumps(first), NOW)
+        record_job_event(connection, JOB_ID, "qa-runner-moved", json.dumps(second), NOW - 1)
+        connection.execute("DELETE FROM jobs")
+
+    detail = _detail(db)
+    assert detail["route"]["primary"] == "cursor-cloud"
+    assert detail["route"]["moves"] == [
+        {"from": "cursor-cloud", "to": "local-docker", "reason": "unavailable",
+         "stage": "launch", "lane_no": 1, "attempt": 1},
+        {"from": None, "to": "claude-cloud", "reason": "unknown", "stage": None, "lane_no": None, "attempt": None},
+    ]
+    assert all(part not in json.dumps(detail) for part in private.split())
+
+
+def test_route_stays_out_of_the_public_snapshot(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={"runner": "cursor-cloud"})
+    with sqlite3.connect(db) as connection:
+        add_ticket(connection, "maxharris1/factory", "4388")
+        record_job_event(connection, JOB_ID, "qa-runner-moved", json.dumps(ORDERED_MOVE), NOW)
+
+    snapshot = collect_snapshot(db, tmp_path / "missing.log", now=NOW)
+    [run] = json.loads(tickets_json(snapshot))["tickets"]["maxharris1/factory#4388"]["qa"]
+    assert "route" not in run
+    assert "route" not in snapshot["qa"]["runs"][0]
 
 
 def _add_telemetry(
