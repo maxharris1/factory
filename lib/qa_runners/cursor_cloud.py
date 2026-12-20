@@ -46,6 +46,9 @@ from lib.qa_runners import (
 from lib.redact import redact
 
 RUNNER_NAME = "cursor-cloud"
+METERED_API_LAUNCH_DISABLED_REASON = (
+    "cursor-cloud metered API launches are disabled; no personal CLI transport is configured"
+)
 DEFAULT_API_BASE = "https://api.cursor.com"
 KEY_ENV_VAR = "ORCH_QA_CURSOR_API_KEY_ENV"
 DEFAULT_KEY_ENV = "CURSOR_API_KEY"
@@ -629,7 +632,11 @@ class CursorCloudRunner:
         config: CursorCloudConfig | None = None,
         *,
         environ: Mapping[str, str] | None = None,
+        allow_new_api_launches: bool = True,
     ) -> None:
+        if not isinstance(allow_new_api_launches, bool):
+            raise LaunchFailed("allow_new_api_launches must be a boolean")
+        self._allow_new_api_launches = allow_new_api_launches
         env = os.environ if environ is None else environ
         self.config = config if config is not None else CursorCloudConfig.from_env(env)
         self._env = _RedactedEnv(env)
@@ -733,6 +740,8 @@ class CursorCloudRunner:
         return parsed
 
     def ping(self) -> str:
+        if not self._allow_new_api_launches:
+            raise RunnerOutage(METERED_API_LAUNCH_DISABLED_REASON)
         self._request("GET", "/v1/environments", path_template="/v1/environments")
         return API_VERSION
 
@@ -754,6 +763,8 @@ class CursorCloudRunner:
                 raise uncertain_submission(
                     RunnerOutage(f"{RUNNER_NAME} POST /v1/agents launch receipt is unreadable")
                 )
+            if not self._allow_new_api_launches:
+                raise RunnerOutage(METERED_API_LAUNCH_DISABLED_REASON)
             key = self._read_api_key()
             payload: dict[str, object] = {
                 "prompt": {"text": lane.brief},
@@ -861,4 +872,12 @@ class CursorCloudRunner:
         return _activity_entries(reply, key)
 
 
-register(RUNNER_NAME, CursorCloudRunner)
+def _create_for_worker() -> CursorCloudRunner:
+    return CursorCloudRunner(allow_new_api_launches=False)
+
+
+def _for_host(_machines: object, _account_states: object = None) -> CursorCloudRunner:
+    return _create_for_worker()
+
+
+register(RUNNER_NAME, _create_for_worker, for_host=_for_host)

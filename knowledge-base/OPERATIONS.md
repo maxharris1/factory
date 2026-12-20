@@ -85,6 +85,38 @@ readable as `automation` without upgrading to direct-CLI proof, and the
 [offline tests](../tests/test_qa_cursor_subscription.py) keep a verified pilot
 separate from automatic cutover, production authorization and model judgment.
 
+## Cursor QA metered API launch refusal
+
+The [registered Cursor runner](../lib/qa_runners/cursor_cloud.py) refuses new
+QA launches and readiness probes before reading a key or calling the metered
+API. A model pin or cap reset cannot enable launches. The [worker](../lib/qa_cloud.py)
+treats this as `RunnerOutage` and records `launch-outage` when moving to an
+approved alternative or reporting an unserved route. If all routes are
+unavailable, work stays queued. Separate opt-in tools remain unchanged.
+
+Keep the original REST transport and receipts available. After restart the
+worker adopts completed launch receipts and can observe and stop existing
+agents. A pending or unreadable receipt blocks the lane as `launch-unresolved`
+without retry or fallback. Preserve it for reconciliation.
+
+To check the rollout without starting work, record the worker cutover time in
+Unix seconds. Bind that number to `:DEPLOY_TS` on a read-only SQLite snapshot.
+Expect zero new accepted Cursor launches. Adoption can update `started_at`
+while preserving the original launch time, as the [offline tests](../tests/test_qa_cursor_cloud.py) show.
+
+```sql
+SELECT count(*) FROM qa_lanes
+WHERE runner = 'cursor-cloud' AND agent_id IS NOT NULL
+  AND launch_called_at >= :DEPLOY_TS;
+```
+
+On each worker, count `${ORCH_QA_CURSOR_WORK_ROOT:-/tmp/factory-qa-cursor}/lanes/*.json`
+files modified at or after cutover using file metadata only. Expect zero.
+For naturally arriving work, check `job_events` for `launch-outage` in
+`qa-runner-moved` or `qa-unserved` and `cursor-cloud:RunnerOutage` on Cursor
+requeues. A `UsageLimit` from a new Cursor launch or a fresh receipt warrants
+investigation. Missing snapshots or receipt history leave the count unverified.
+
 ## Diagnose QA setup readiness and recover
 
 Before launching another QA attempt or guessing from the latest pause, run the
