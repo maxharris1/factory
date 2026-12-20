@@ -11,11 +11,38 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from lib.evidence.criteria import criteria_evidence
+from lib.feeder.template import parse_intake
+from lib.followups import (
+    _PARENT_GOAL,
+    slice_sections,
+    split_dependencies,
+    split_marker,
+    split_marker_plans,
+    split_parent,
+    split_parts,
+)
+from lib.handoff import Handoff, HandoffError, parse_comment
+from lib.initiative_requirements import (
+    DesignAsset,
+    Exclusion,
+    Initiative,
+    Outcome,
+    ProofMethod,
+    ScopeDecision,
+    Slice,
+)
+from lib.intent_snapshot import freeze
 from lib.project_identity import ProjectIdentityError, normalize_repo, project_id
 from lib.qa_trial_readiness import _PRIVATE_PATH, _UNGROUPED_HEX
 from lib.redact import redact
+from lib.split_coverage import check_coverage, claims_from_child
 
 _EXPORT_FIELDS = {"provenance", "parent_number", "issues", "initiative", "artifacts", "followups", "combined_acceptance"}
+_INITIATIVE_FIELDS = {
+    "id", "version", "slices", "outcomes", "proof_methods",
+    "exclusions", "design_assets", "suggestions", "removals",
+}
 _PROVENANCE = {"schema_version", "source_kind", "project_id", "repo", "exported_at"}
 _FORBIDDEN = {
     "prompt", "raw_prompt", "system_prompt", "user_prompt", "messages", "transcript",
@@ -166,6 +193,263 @@ def apply_as_of(export: dict, as_of: str) -> tuple[dict, int]:
     return visit(export), excluded
 
 
+def _seq(value: object) -> list:
+    if not isinstance(value, list):
+        raise TypeError("expected list")
+    return value
+
+
+def _records(value: object, cls):
+    items = _seq(value)
+    if not all(isinstance(item, dict) for item in items):
+        raise TypeError("expected objects")
+    return tuple(cls(**item) for item in items)
+
+
+def _parse_outcome(item: object) -> Outcome:
+    if not isinstance(item, dict):
+        raise TypeError("expected object")
+    fields = dict(item)
+    fields["proof_ids"] = tuple(_seq(fields["proof_ids"]))
+    if "asset_ids" in fields:
+        fields["asset_ids"] = tuple(_seq(fields["asset_ids"]))
+    return Outcome(**fields)
+
+
+def _parse_initiative(raw: object) -> Initiative | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or raw.keys() - _INITIATIVE_FIELDS:
+        raise Refused("invalid-export")
+    try:
+        suggestions = _seq(raw.get("suggestions", []))
+        if not all(isinstance(item, str) for item in suggestions):
+            raise TypeError("expected string suggestions")
+        return Initiative(
+            id=raw["id"],
+            version=raw["version"],
+            slices=_records(raw["slices"], Slice),
+            outcomes=tuple(_parse_outcome(item) for item in _seq(raw["outcomes"])),
+            proof_methods=_records(raw["proof_methods"], ProofMethod),
+            exclusions=_records(raw.get("exclusions", []), Exclusion),
+            design_assets=_records(raw.get("design_assets", []), DesignAsset),
+            suggestions=tuple(suggestions),
+            removals=_records(raw.get("removals", []), ScopeDecision),
+        )
+    except (KeyError, TypeError, ValueError):
+        raise Refused("invalid-export") from None
+
+
+def _index_issues(export: dict) -> tuple[dict[int, dict], dict[int, str]]:
+    by_number: dict[int, dict] = {}
+    bodies: dict[int, str] = {}
+    for issue in export["issues"]:
+        number = issue.get("number")
+        if type(number) is not int or number <= 0 or number in by_number:
+            raise Refused("invalid-export")
+        body = issue.get("body")
+        if body is None:
+            body = ""
+        elif not isinstance(body, str):
+            raise Refused("invalid-export")
+        comments = issue.get("comments", [])
+        if not isinstance(comments, list) or not all(isinstance(item, dict) for item in comments):
+            raise Refused("invalid-export")
+        for comment in comments:
+            cid = comment.get("id")
+            if cid is not None and type(cid) is not int and not isinstance(cid, str):
+                raise Refused("invalid-export")
+            cbody = comment.get("body")
+            if cbody is not None and not isinstance(cbody, str):
+                raise Refused("invalid-export")
+        by_number[number] = issue
+        bodies[number] = body
+    if export["parent_number"] not in by_number:
+        raise Refused("invalid-export")
+    return by_number, bodies
+
+
+def _split_tree(parent_number: int, bodies: dict[int, str]) -> tuple[int, dict[int, int | None], dict[int, int]]:
+    parent_of = {number: split_parent(body) for number, body in bodies.items()}
+    chains: dict[int, list[int]] = {}
+    for number in bodies:
+        chain = [number]
+        seen = {number}
+        cur = number
+        while (parent := parent_of[cur]) is not None:
+            if parent in seen:
+                raise Refused("invalid-export")
+            if parent not in bodies:
+                break
+            seen.add(parent)
+            chain.append(parent)
+            cur = parent
+        chains[number] = chain
+    root = chains[parent_number][-1]
+    depths = {number: len(chain) - 1 for number, chain in chains.items() if chain[-1] == root}
+    return root, parent_of, depths
+
+
+def _plan_comments(issue: dict) -> dict[str, Handoff]:
+    plans: dict[str, Handoff] = {}
+    for comment in issue.get("comments", []):
+        cid = comment.get("id")
+        if cid is None:
+            continue
+        try:
+            handoff = parse_comment(comment.get("body") or "")
+        except HandoffError:
+            continue
+        if handoff.as_dict().get("kind") == "plan":
+            plans[str(cid)] = handoff
+    return plans
+
+
+def _match_part(body: str, plan_id: str, part_count: int) -> int | None:
+    lines = {line.strip() for line in body.splitlines()}
+    matched = [idx for idx in range(1, part_count + 1) if split_marker(plan_id, idx) in lines]
+    return matched[0] if len(matched) == 1 else None
+
+
+def _coverage_gaps(initiative: Initiative | None, ordered: list[int], root: int, bodies: dict[int, str]) -> list[str]:
+    if initiative is None:
+        return ["no-initiative"]
+    slices_by_ticket: dict[str, list[Slice]] = {}
+    for item in initiative.slices:
+        slices_by_ticket.setdefault(item.ticket, []).append(item)
+    claims = [
+        claim
+        for number in ordered
+        if number != root
+        for item in slices_by_ticket.get(str(number), ())
+        for claim in claims_from_child(item.id, bodies[number])
+    ]
+    coverage = check_coverage(initiative, claims)
+    return sorted(
+        [f"missing:{oid}" for oid in coverage.missing]
+        + [f"unassigned:{oid}" for oid in coverage.unassigned]
+        + [f"unknown:{uid}" for uid in coverage.unknown]
+        + [f"downgraded:{oid}" for oid, _ in coverage.downgraded]
+        + [f"invalid-deferral:{oid}" for oid in coverage.invalid_deferrals]
+    )
+
+
+def _step(stage: str, issue: int, source: str, revisions: dict[str, str], role: str | None, gaps: list[str]) -> dict:
+    return {
+        "stage": stage,
+        "issue": issue,
+        "source": source,
+        "revisions": revisions,
+        "role": role,
+        "evidence": "verified" if not gaps else "missing",
+        "gaps": gaps,
+    }
+
+
+def replay(export: dict) -> dict:
+    initiative = _parse_initiative(export.get("initiative"))
+    init_rev = None if initiative is None else bytes.fromhex(initiative.intent_digest).hex(":", 8)
+    by_number, bodies = _index_issues(export)
+    parent_number = export["parent_number"]
+    root, parent_of, depths = _split_tree(parent_number, bodies)
+
+    tree_issues = list(depths)
+    intakes = {number: parse_intake(bodies[number], ()) for number in tree_issues}
+    intent_revs = {
+        number: freeze(
+            criteria_evidence(
+                issue_key=str(number),
+                issue_url=None,
+                brief=None,
+                issue_body=bodies[number],
+                pr_body=None,
+                ready_starts_review=False,
+            )
+        ).revision
+        for number in tree_issues
+    }
+    plans_by_issue = {number: _plan_comments(by_number[number]) for number in tree_issues}
+    parts_by_plan: dict[tuple[int, str], tuple] = {}
+    deps_by_plan: dict[tuple[int, str], tuple[tuple[int, ...], ...]] = {}
+    plan_for: dict[int, tuple[str, Handoff] | None] = {}
+    part_for: dict[int, int | None] = {root: None}
+    siblings_by_part: dict[tuple[int, str], dict[int, list[int]]] = {}
+
+    for number in tree_issues:
+        if number == root:
+            continue
+        parent = parent_of[number]
+        matched = sorted(pid for pid in split_marker_plans(bodies[number]) if pid in plans_by_issue[parent])
+        if not matched:
+            plan_for[number] = None
+            part_for[number] = None
+            continue
+        plan_id = matched[0]
+        plan = plans_by_issue[parent][plan_id]
+        plan_for[number] = (plan_id, plan)
+        key = (parent, plan_id)
+        if key not in parts_by_plan:
+            parts = split_parts(plan.body)
+            parts_by_plan[key] = parts
+            deps_by_plan[key] = split_dependencies(parts)
+        part_number = _match_part(bodies[number], plan_id, len(parts_by_plan[key]))
+        part_for[number] = part_number
+        if part_number is not None:
+            siblings_by_part.setdefault(key, {}).setdefault(part_number, []).append(number)
+
+    ordered = sorted(tree_issues, key=lambda n: (depths[n], part_for[n] is None, part_for[n] or 0, n))
+    root_split_gaps = _coverage_gaps(initiative, ordered, root, bodies)
+    root_goal = intakes[root].goal
+
+    steps: list[dict] = []
+    for number in ordered:
+        intake_gaps = sorted({defect.code for defect in intakes[number].defects})
+        steps.append(_step("intake", number, f"issue#{number}", {"intent": intent_revs[number]}, "ticket", intake_gaps))
+
+        split_revs = {"intent": intent_revs[number]}
+        if init_rev is not None:
+            split_revs["initiative"] = init_rev
+        if number == root:
+            steps.append(_step("split", number, f"issue#{root}", split_revs, None, root_split_gaps))
+            continue
+
+        parent = parent_of[number]
+        matched_plan = plan_for[number]
+        gaps: list[str] = []
+        if matched_plan is None:
+            source, role = f"issue#{number}", None
+            gaps.append("split-plan-missing")
+        else:
+            plan_id, plan = matched_plan
+            source, role = f"issue#{parent}#comment-{plan_id}", plan.as_dict().get("role")
+            part_number = part_for[number]
+            if part_number is None:
+                gaps.append("split-part-missing")
+            else:
+                key = (parent, plan_id)
+                expected_refs = deps_by_plan[key][part_number - 1]
+                siblings = siblings_by_part.get(key, {})
+                if all(len(siblings.get(ref, ())) == 1 for ref in expected_refs):
+                    expected_depends = ", ".join(f"#{siblings[ref][0]}" for ref in expected_refs) or "none"
+                    if intakes[number].depends_on != expected_depends:
+                        gaps.append("split-order")
+                else:
+                    gaps.append("split-order")
+
+        parent_goal = dict(slice_sections(bodies[number], ("Parent goal",))).get("Parent goal", "")
+        carried = _PARENT_GOAL.fullmatch(parent_goal) if parent_goal else None
+        if carried is not None:
+            if int(carried.group("source")) != root:
+                gaps.append("promise-source-mismatch")
+        elif not (not parent_goal and root_goal and intakes[number].goal == root_goal):
+            gaps.append("promise-dropped")
+
+        steps.append(_step("split", number, source, split_revs, role, sorted(set(gaps))))
+
+    first_gap = next((idx for idx, step in enumerate(steps) if step["gaps"]), None)
+    return {"parent": parent_number, "promise": f"issue#{root}", "steps": steps, "first_gap": first_gap}
+
+
 def build_report(export: dict, as_of: str | None = None) -> dict:
     if as_of is None:
         as_of = export["provenance"]["exported_at"]
@@ -178,7 +462,7 @@ def build_report(export: dict, as_of: str | None = None) -> dict:
         "input_digest": digest,
         "mode": "offline-read-only",
     }
-    return {"provenance": provenance}
+    return {"provenance": provenance, "trace": replay(filtered)}
 
 
 def check_output(text: str) -> None:

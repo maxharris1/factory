@@ -1,11 +1,18 @@
 import copy
 import hashlib
 import json
+import re
 import socket
 import sqlite3
 
 import pytest
 
+from lib.evidence.criteria import criteria_evidence
+from lib.feeder.template import parse_intake
+from lib.feeder_gates import parse_gate_lines
+from lib.followups import slice_sections, split_dependencies, split_issue, split_parts
+from lib.initiative_requirements import Initiative, Outcome, ProofMethod, Slice
+from lib.intent_snapshot import freeze
 from scripts import parent_verification_report as report
 
 
@@ -40,12 +47,32 @@ def test_valid_export_reports_provenance(run):
     data = _export()
     canonical = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
     digest = hashlib.sha256(canonical).digest().hex(":", 8)
+    empty_rev = _intent_revision(1, "")
     code, out, err = run(data)
     assert (code, err) == (0, "")
-    assert json.loads(out) == {"provenance": {
-        **data["provenance"], "as_of": data["provenance"]["exported_at"], "as_of_excluded": 0,
-        "input_digest": digest, "mode": "offline-read-only",
-    }}
+    assert json.loads(out) == {
+        "provenance": {
+            **data["provenance"], "as_of": data["provenance"]["exported_at"], "as_of_excluded": 0,
+            "input_digest": digest, "mode": "offline-read-only",
+        },
+        "trace": {
+            "parent": 1,
+            "promise": "issue#1",
+            "first_gap": 0,
+            "steps": [
+                {
+                    "stage": "intake", "issue": 1, "source": "issue#1",
+                    "revisions": {"intent": empty_rev}, "role": "ticket", "evidence": "missing",
+                    "gaps": ["no-criteria", "no-depends-on", "no-plan-first", "no-risk"],
+                },
+                {
+                    "stage": "split", "issue": 1, "source": "issue#1",
+                    "revisions": {"intent": empty_rev}, "role": None, "evidence": "missing",
+                    "gaps": ["no-initiative"],
+                },
+            ],
+        },
+    }
     assert run(json.loads(canonical), "--digest", digest) == (0, out, "")
     data["issues"][0]["comments"][0]["body"] = "Changed"
     assert run(data, "--digest", digest) == (2, "", "refused: digest-mismatch\n")
@@ -229,6 +256,334 @@ def test_output_gate_refuses_unsafe_text(run, monkeypatch, unsafe):
     assert run(_export()) == (2, "", "refused: unsafe-output\n")
 
 
+_ROOT_BODY = """Risk: low
+Plan first: yes
+Depends on: none
+Touches: lib/a.py, lib/b.py
+Features: dashboard-session-drawer
+
+## Why
+
+Shoppers abandon checkout when the total surprises them.
+
+## What to build
+
+A checkout banner that shows the total price including tax and shipping before payment.
+
+## Acceptance criteria
+
+- ac-1: The banner appears on checkout.
+- ac-2: The banner markup lives in `lib/b.py`.
+
+## Out of scope
+
+- No external services.
+"""
+
+_ROOT_PLAN = """<!-- orch:v1 kind=plan from=planner-bot role=planner round=1/3 ac=met -->
+## Proposed split
+
+### Banner
+Goal: Render the checkout banner.
+- ac-1: The banner appears on checkout. (req: visible, proof: banner) [id: req-0123456789ab, owner: review]
+- ac-2: qa(dashboard-session-drawer): Open checkout: the banner is on screen. (req: visible, proof: journey) [id: req-0123456789ac, owner: qa]
+Touches: lib/a.py
+Depends on: none
+
+### Markup
+- ac-3: The banner markup lives in `lib/b.py`. (req: markup, proof: file) [id: req-0123456789ad, owner: review]
+Depends on: part 1
+"""
+
+_CHILD_PLAN = """<!-- orch:v1 kind=plan from=planner-bot role=builder round=1/3 ac=met -->
+## Proposed split
+
+### Banner view
+- ac-1: The banner appears on checkout. (req: visible, proof: banner) [id: req-0123456789ab, owner: review]
+Touches: lib/a.py
+Depends on: none
+
+### Banner journey
+Goal: Prove the banner in the browser.
+- ac-2: qa(dashboard-session-drawer): Open checkout: the banner is on screen. (req: visible, proof: journey) [id: req-0123456789ac, owner: qa]
+Touches: lib/a.py
+Depends on: part 1
+"""
+
+
+def _intent_revision(number: int, body: str) -> str:
+    evidence = criteria_evidence(
+        issue_key=str(number), issue_url=None, brief=None,
+        issue_body=body, pr_body=None, ready_starts_review=False,
+    )
+    return freeze(evidence).revision
+
+
+def _render_children(parent_number: int, parent_body: str, plan_comment_id: str, plan_body: str, first: int):
+    parent = parse_intake(parent_body, ())
+    parts = split_parts(plan_body)
+    ref = f"issue#{parent_number}#comment-{plan_comment_id}"
+    return [
+        (first + idx - 1, split_issue(
+            str(parent_number), ref, plan_comment_id, idx, part, "low",
+            tuple(first + dep - 1 for dep in depends), parent.journeys, parent.design_refs,
+            goal=parent.goal, out_of_scope=parent.out_of_scope,
+            touches=parse_gate_lines(parent_body, "").touches, sections=slice_sections(parent_body),
+        )[1])
+        for idx, (part, depends) in enumerate(zip(parts, split_dependencies(parts), strict=True), 1)
+    ]
+
+
+def _nested_split_export(root_body: str = _ROOT_BODY, *, parent_number: int = 1):
+    children = _render_children(1, root_body, "10", _ROOT_PLAN, 2)
+    grandchildren = _render_children(2, children[0][1], "20", _CHILD_PLAN, 4)
+    initiative = {
+        "id": "checkout-banner",
+        "version": 1,
+        "slices": [
+            {"id": "slice-banner-view", "ticket": "4"},
+            {"id": "slice-banner-journey", "ticket": "5"},
+            {"id": "slice-markup", "ticket": "3"},
+        ],
+        "outcomes": [
+            {
+                "id": "visible",
+                "text": "The banner appears on checkout.",
+                "source": "issue#1",
+                "owner_id": "slice-banner-view",
+                "proof_ids": ["banner", "journey"],
+            },
+            {
+                "id": "markup",
+                "text": "The banner markup lives in lib/b.py.",
+                "source": "issue#1",
+                "owner_id": "slice-markup",
+                "proof_ids": ["file"],
+            },
+        ],
+        "proof_methods": [
+            {"id": "banner", "method": "unit"},
+            {"id": "journey", "method": "qa"},
+            {"id": "file", "method": "review"},
+        ],
+    }
+    issues = [
+        {"number": 5, "created_at": "2026-11-29T04:00:00Z", "body": grandchildren[1][1], "comments": []},
+        {"number": 3, "created_at": "2026-11-29T02:00:00Z", "body": children[1][1], "comments": []},
+        {
+            "number": 1, "created_at": "2026-11-29T00:00:00Z", "body": root_body,
+            "comments": [{"id": "10", "created_at": "2026-11-29T00:30:00Z", "body": _ROOT_PLAN}],
+        },
+        {"number": 4, "created_at": "2026-11-29T03:00:00Z", "body": grandchildren[0][1], "comments": []},
+        {
+            "number": 2, "created_at": "2026-11-29T01:00:00Z", "body": children[0][1],
+            "comments": [{"id": 20, "created_at": "2026-11-29T01:30:00Z", "body": _CHILD_PLAN}],
+        },
+        {"number": 99, "created_at": "2026-11-29T05:00:00Z", "body": "Unrelated issue.", "comments": []},
+    ]
+    return _export(parent_number=parent_number, issues=issues, initiative=initiative)
+
+
+def _initiative_revision(raw: dict) -> str:
+    initiative = Initiative(
+        id=raw["id"],
+        version=raw["version"],
+        slices=tuple(Slice(**s) for s in raw["slices"]),
+        outcomes=tuple(Outcome(**{**o, "proof_ids": tuple(o["proof_ids"])}) for o in raw["outcomes"]),
+        proof_methods=tuple(ProofMethod(**p) for p in raw["proof_methods"]),
+    )
+    return bytes.fromhex(initiative.intent_digest).hex(":", 8)
+
+
+def test_split_trace_replays_nested_promise(run):
+    data = _nested_split_export()
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    bodies = {issue["number"]: issue["body"] for issue in data["issues"]}
+    init_rev = _initiative_revision(data["initiative"])
+    expected_steps = []
+    for number, source, role in (
+        (1, "issue#1", None),
+        (2, "issue#1#comment-10", "planner"),
+        (3, "issue#1#comment-10", "planner"),
+        (4, "issue#2#comment-20", "builder"),
+        (5, "issue#2#comment-20", "builder"),
+    ):
+        intent_rev = _intent_revision(number, bodies[number])
+        expected_steps.append({
+            "stage": "intake", "issue": number, "source": f"issue#{number}",
+            "revisions": {"intent": intent_rev}, "role": "ticket", "evidence": "verified", "gaps": [],
+        })
+        expected_steps.append({
+            "stage": "split", "issue": number, "source": source,
+            "revisions": {"intent": intent_rev, "initiative": init_rev}, "role": role,
+            "evidence": "verified", "gaps": [],
+        })
+    assert trace == {"parent": 1, "promise": "issue#1", "first_gap": None, "steps": expected_steps}
+
+    child_parent = _nested_split_export(parent_number=2)
+    code, out, err = run(child_parent)
+    assert (code, err) == (0, "")
+    child_trace = json.loads(out)["trace"]
+    assert (child_trace["parent"], child_trace["promise"], child_trace["first_gap"]) == (2, "issue#1", None)
+
+
+def _issue_by_number(data: dict, number: int) -> dict:
+    return next(issue for issue in data["issues"] if issue["number"] == number)
+
+
+def _mutate_drop_parent_goal(data: dict) -> tuple[str, ...]:
+    grandchild = _issue_by_number(data, 5)
+    grandchild["body"] = re.sub(r"## Parent goal\n\n.*?\n\n(?=## )", "", grandchild["body"], flags=re.S)
+    return ()
+
+
+def _mutate_wrong_promise_source(data: dict) -> tuple[str, ...]:
+    grandchild = _issue_by_number(data, 5)
+    grandchild["body"] = grandchild["body"].replace("From #1 ", "From #2 ")
+    return ()
+
+
+def _mutate_remove_root_plan(data: dict) -> tuple[str, ...]:
+    _issue_by_number(data, 1)["comments"] = []
+    return ()
+
+
+def _mutate_bad_part_marker(data: dict) -> tuple[str, ...]:
+    child = _issue_by_number(data, 3)
+    child["body"] = child["body"].replace("part=2 -->", "part=9 -->")
+    return ()
+
+
+def _mutate_wrong_split_order(data: dict) -> tuple[str, ...]:
+    child = _issue_by_number(data, 3)
+    child["body"] = child["body"].replace("Depends on: #2", "Depends on: none")
+    return ()
+
+
+def _mutate_unclaimed_outcome(data: dict) -> tuple[str, ...]:
+    child = _issue_by_number(data, 3)
+    child["body"] = child["body"].replace("(req: markup, proof: file)", "")
+    return ()
+
+
+def _mutate_downgraded_proof(data: dict) -> tuple[str, ...]:
+    grandchild = _issue_by_number(data, 5)
+    grandchild["body"] = grandchild["body"].replace("proof: journey", "")
+    return ()
+
+
+def _mutate_unassigned_outcome(data: dict) -> tuple[str, ...]:
+    grandchild = _issue_by_number(data, 4)
+    grandchild["body"] = grandchild["body"].replace("(req: visible, proof: banner)", "")
+    return ()
+
+
+def _mutate_unknown_outcome(data: dict) -> tuple[str, ...]:
+    child = _issue_by_number(data, 3)
+    child["body"] = child["body"].replace("req: markup", "req: markup, mystery")
+    return ()
+
+
+def _mutate_child_after_as_of(data: dict) -> tuple[str, ...]:
+    _issue_by_number(data, 3)["created_at"] = "2026-11-30T12:00:01Z"
+    return ("--as-of", "2026-11-30T12:00:00Z")
+
+
+def _mutate_empty_root_criteria(data: dict) -> tuple[str, ...]:
+    root = _issue_by_number(data, 1)
+    root["body"] = re.sub(r"## Acceptance criteria\n\n.*?\n\n(?=## )", "", root["body"], flags=re.S)
+    return ()
+
+
+@pytest.mark.parametrize("mutate,expected_index,expected_issue,expected_stage,expected_gap", [
+    (_mutate_drop_parent_goal, 9, 5, "split", "promise-dropped"),
+    (_mutate_wrong_promise_source, 9, 5, "split", "promise-source-mismatch"),
+    (_mutate_remove_root_plan, 3, 2, "split", "split-plan-missing"),
+    (_mutate_bad_part_marker, 5, 3, "split", "split-part-missing"),
+    (_mutate_wrong_split_order, 5, 3, "split", "split-order"),
+    (_mutate_unclaimed_outcome, 1, 1, "split", "missing:markup"),
+    (_mutate_downgraded_proof, 1, 1, "split", "downgraded:visible"),
+    (_mutate_unassigned_outcome, 1, 1, "split", "unassigned:visible"),
+    (_mutate_unknown_outcome, 1, 1, "split", "unknown:mystery"),
+    (_mutate_child_after_as_of, 1, 1, "split", "missing:markup"),
+    (_mutate_empty_root_criteria, 0, 1, "intake", "no-criteria"),
+])
+def test_split_trace_first_gap(run, mutate, expected_index, expected_issue, expected_stage, expected_gap):
+    data = _nested_split_export()
+    args = mutate(data)
+    code, out, err = run(data, *args)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    assert trace["first_gap"] == expected_index
+    step = trace["steps"][expected_index]
+    assert (step["issue"], step["stage"], step["evidence"]) == (expected_issue, expected_stage, "missing")
+    assert expected_gap in step["gaps"]
+
+
+def test_split_promise_allows_matching_root_goal_without_parent_goal(run):
+    goal = "Shoppers see the total price including tax and shipping before they pay."
+    root_body = _ROOT_BODY.replace(
+        "## Why\n\nShoppers abandon checkout when the total surprises them.\n\n", ""
+    ).replace(
+        "## What to build\n\nA checkout banner that shows the total price including tax and shipping before payment.",
+        f"## Goal\n\n{goal}",
+    )
+    data = _nested_split_export(root_body=root_body)
+    child2 = _issue_by_number(data, 3)
+    assert "## Parent goal" not in child2["body"]
+    assert parse_intake(child2["body"], ()).goal == (goal,)
+
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    assert json.loads(out)["trace"]["first_gap"] is None
+
+    child2["body"] = child2["body"].replace(goal, "A different goal.")
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    assert trace["first_gap"] == 5
+    assert trace["steps"][5]["gaps"] == ["promise-dropped"]
+
+
+@pytest.mark.parametrize("issues", [
+    [{"number": 1, "body": "Split from #1.\n"}],
+    [{"number": 1, "body": "Split from #2.\n"}, {"number": 2, "body": "Split from #1.\n"}],
+])
+def test_split_cycle_refuses_invalid_export(run, issues):
+    assert run(_export(parent_number=1, issues=issues)) == (2, "", "refused: invalid-export\n")
+
+
+def test_intake_trace_without_initiative(run):
+    code, out, err = run(_export())
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    assert trace["first_gap"] == 0
+    assert trace["steps"][0]["stage"] == "intake"
+    assert {"no-criteria", "no-risk"} <= set(trace["steps"][0]["gaps"])
+    assert trace["steps"][1]["stage"] == "split"
+    assert trace["steps"][1]["gaps"] == ["no-initiative"]
+    assert "initiative" not in trace["steps"][1]["revisions"]
+
+    for bad in (
+        {},
+        "bad",
+        {"id": "x", "version": 0, "slices": [], "outcomes": [], "proof_methods": []},
+        {
+            "id": "x", "version": 1, "slices": [{"id": "s1", "ticket": "2"}],
+            "outcomes": [{"id": "o1", "text": "t", "source": "issue#1", "owner_id": "missing", "proof_ids": ["p1"]}],
+            "proof_methods": [{"id": "p1", "method": "unit"}],
+        },
+        {
+            "id": "x", "version": 1, "slices": [{"id": "s1", "ticket": "2"}],
+            "outcomes": [{"id": "o1", "text": "t", "source": "issue#1", "owner_id": "s1", "proof_ids": "p1"}],
+            "proof_methods": [{"id": "p1", "method": "unit"}],
+        },
+    ):
+        assert run(_export(initiative=bad)) == (2, "", "refused: invalid-export\n")
+
+
 def test_runs_offline(run, monkeypatch):
     def blocked(*args, **kwargs):
         pytest.fail("unexpected network or database access")
@@ -236,6 +591,8 @@ def test_runs_offline(run, monkeypatch):
     monkeypatch.delenv("ORCH_DB", raising=False)
     monkeypatch.setattr(socket, "socket", blocked)
     monkeypatch.setattr(sqlite3, "connect", blocked)
-    data = _export()
+    data = _nested_split_export()
     data["provenance"]["source_kind"] = "redacted-tracker-export"
-    assert run(data)[0] == 0
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    assert json.loads(out)["trace"]["first_gap"] is None
