@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import ssl
 import tempfile
 import threading
 import time
@@ -420,9 +421,14 @@ _UNCONNECTED = frozenset({errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNRE
 
 
 def _never_sent(exc: BaseException) -> bool:
-    """True when the connection failed, so the request never reached the provider."""
+    """True when connection setup failed, so the request never reached the provider.
+
+    urllib wraps only connect and send errors in URLError, so a TLS error there precedes a complete request.
+    """
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else None
-    return isinstance(reason, socket.gaierror) or (isinstance(reason, OSError) and reason.errno in _UNCONNECTED)
+    return isinstance(reason, (socket.gaierror, ssl.SSLError)) or (
+        isinstance(reason, OSError) and reason.errno in _UNCONNECTED
+    )
 
 
 def _classify(

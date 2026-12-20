@@ -2915,7 +2915,10 @@ def test_remote_launch_replayed_after_a_lost_reply_returns_the_original_session(
 @pytest.mark.parametrize(
     "stderr",
     ["ssh: connect to host bot.example port 22: Connection refused",
-     "ssh: Could not resolve hostname bot.example: nodename nor servname provided, or not known"],
+     "ssh: Could not resolve hostname bot.example: nodename nor servname provided, or not known",
+     "kex_exchange_identification: Connection closed by remote host",
+     "Unable to negotiate with 10.0.0.5 port 22: no matching host key type found. Their offer: ssh-dss",
+     "Connection timed out during banner exchange"],
 )
 def test_remote_launch_that_never_reached_the_bot_is_a_definite_outage(tmp_path: Path, stderr: str) -> None:
     class _Unreachable(_CannedOpTransport):

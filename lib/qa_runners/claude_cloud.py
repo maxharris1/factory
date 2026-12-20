@@ -157,7 +157,11 @@ _SSH_AUTH_REFUSED = re.compile(
     r"too many authentication failures|no supported authentication methods",
     re.IGNORECASE,
 )
-_SSH_NEVER_CONNECTED = re.compile(r"ssh: connect to host |could not resolve hostname", re.IGNORECASE)
+_SSH_NEVER_CONNECTED = re.compile(
+    r"ssh: connect to host |could not resolve hostname|kex_exchange_identification:"
+    r"|unable to negotiate with |during banner exchange",
+    re.IGNORECASE,
+)
 
 _FORBIDDEN_HOST_SUBPATHS = (
     Path(".local") / "state" / "factory",

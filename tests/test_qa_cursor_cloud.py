@@ -445,6 +445,33 @@ def test_launch_timeout_after_submission_stays_an_outage(tmp_path: Path) -> None
     assert type(refused.value) is RunnerOutage and not submission_uncertain(refused.value)
 
 
+@pytest.mark.parametrize("stage", ["connect", "getresponse"])
+def test_launch_tls_failure_is_definite_only_before_the_request_is_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    import http.client
+    import ssl
+
+    sent: list[str] = []
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", lambda self: None)
+
+    def send(self: http.client.HTTPSConnection, data: bytes) -> None:
+        self.connect()
+        sent.append("send")
+
+    monkeypatch.setattr(http.client.HTTPSConnection, "send", send)
+
+    def tls_failure(self: http.client.HTTPSConnection, *args: Any, **kwargs: Any) -> None:
+        raise ssl.SSLError(1, "[SSL: SSLV3_ALERT_HANDSHAKE_FAILURE] sslv3 alert handshake failure")
+
+    monkeypatch.setattr(http.client.HTTPSConnection, stage, tls_failure)
+    with pytest.raises(RunnerOutage) as caught:
+        _make_runner("https://127.0.0.1:9", work_root=tmp_path).launch(_lane())
+    assert type(caught.value) is RunnerOutage
+    assert submission_uncertain(caught.value) is (stage == "getresponse")
+    assert bool(sent) is (stage == "getresponse")
+
+
 def test_usage_code_after_acceptance_preserves_the_agent(tmp_path: Path) -> None:
     with CursorApiFake() as fake:
         runner = _make_runner(fake.base_url, work_root=tmp_path)

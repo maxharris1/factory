@@ -8957,13 +8957,67 @@ def test_ordered_launch_lost_cursor_reply_is_not_attributed_as_an_outage_move(
     _assert_no_private_detail(lab)
 
 
+@contextlib.contextmanager
+def _tls_alert_endpoint() -> Iterator[str]:
+    """Loopback endpoint that answers the ClientHello with a fatal handshake_failure alert."""
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    server.listen(4)
+
+    def serve() -> None:
+        while True:
+            try:
+                peer, _ = server.accept()
+            except OSError:
+                return
+            with peer:
+                peer.recv(4096)
+                peer.sendall(b"\x15\x03\x03\x00\x02\x02\x28")
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield f"https://127.0.0.1:{server.getsockname()[1]}"
+    finally:
+        server.close()
+        thread.join(timeout=5)
+
+
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
-def test_ordered_launch_refused_cursor_connection_is_attributed_as_an_outage_move(tmp_path: Path) -> None:
+@pytest.mark.parametrize("setup", ["refused", "tls-alert", "cert-unverified"])
+def test_ordered_launch_refused_cursor_connection_is_attributed_as_an_outage_move(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setup: str
+) -> None:
+    import http.client
+    import ssl
+
     lab = _ordered_lab(tmp_path)
     job_id = lab.enqueue(ids=1, runner=ORDERED_PRIMARY)
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed:
-        closed.bind(("127.0.0.1", 0))
-        api_base = f"http://127.0.0.1:{closed.getsockname()[1]}"
+    endpoint: contextlib.AbstractContextManager[str]
+    if setup == "refused":
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed:
+            closed.bind(("127.0.0.1", 0))
+            endpoint = contextlib.nullcontext(f"http://127.0.0.1:{closed.getsockname()[1]}")
+    elif setup == "tls-alert":
+        endpoint = _tls_alert_endpoint()
+    else:
+        def unverified(self: http.client.HTTPSConnection) -> None:
+            raise ssl.SSLCertVerificationError(1, "certificate verify failed: self-signed certificate")
+
+        monkeypatch.setattr(http.client.HTTPSConnection, "connect", unverified)
+        endpoint = contextlib.nullcontext("https://127.0.0.1:9")
+    with endpoint as api_base:
+        _run_ordered_cursor_launch(lab, tmp_path, api_base)
+
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == [_ordered_move("launch-outage")]
+    assert lab.fakes[ORDERED_BACKUP].launched == []
+    assert lab.run.rows("SELECT runner, state, agent_id FROM qa_lanes WHERE job_id = ?", job_id) == [
+        (ORDERED_BACKUP, "gap", None)
+    ]
+    _assert_no_private_detail(lab)
+
+
+def _run_ordered_cursor_launch(lab: Lab, tmp_path: Path, api_base: str) -> None:
     cursor = CursorCloudRunner(
         CursorCloudConfig(api_base=api_base, work_root=tmp_path / "cursor-work"),
         environ={DEFAULT_KEY_ENV: "test-cursor-key"},
@@ -8971,10 +9025,6 @@ def test_ordered_launch_refused_cursor_connection_is_attributed_as_an_outage_mov
     lab.fakes[ORDERED_PRIMARY].launch = cursor.launch  # type: ignore[method-assign]
     lab.fakes[ORDERED_BACKUP].launch_errors.append(LaunchFailed(f"workspace refused {PRIVATE}"))
     lab.tick(3)
-
-    assert _assignment_events(lab, job_id, "qa-runner-moved") == [_ordered_move("launch-outage")]
-    assert lab.fakes[ORDERED_BACKUP].launched == []
-    _assert_no_private_detail(lab)
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
