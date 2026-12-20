@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import hashlib
 import os
+import re
 import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -13,7 +15,7 @@ import pytest
 
 from lib.evidence.criteria import CriteriaEvidence, Criterion
 from lib.evidence.scenarios import Scenario
-from lib.intent_snapshot import Decision, freeze
+from lib.intent_snapshot import Decision, IntentSnapshot, freeze
 from lib.journey_case import (
     Claims,
     Environment,
@@ -27,11 +29,16 @@ from lib.journey_case import (
 )
 from lib.journey_challenge import Plan, Request, Transition, plan
 from lib.journey_run import (
+    ATTEMPTS_PER_ARM,
     SAFE_EFFECTS,
+    Artifact,
+    ArtifactStore,
     Effect,
     Registry,
+    RunEnvironment,
     RunRequest,
     RunResult,
+    Unavailable,
     run,
 )
 from lib.project_identity import ProjectIdentityRegistry, RepoBinding
@@ -46,7 +53,9 @@ PROJECTS = ProjectIdentityRegistry.from_bindings(
 )
 
 
-def _case_and_view() -> tuple[JourneyCase, VerifierView]:
+def _intent_case_and_view(
+    *, environment: Environment | None = None
+) -> tuple[IntentSnapshot, JourneyCase, VerifierView]:
     evidence = CriteriaEvidence(
         issue_key="7001",
         issue_url="https://tracker.invalid/private/7001",
@@ -73,7 +82,13 @@ def _case_and_view() -> tuple[JourneyCase, VerifierView]:
         dependencies=("sqlite",),
     )
     case = freeze_case([Node("acme", intent)], journey, SUBJECT, PROJECTS)
-    view, _ = blind(case, Environment(permitted=("sqlite",), fixtures=("network-fault",)), Claims())
+    env = environment or Environment(permitted=("sqlite",), fixtures=("network-fault",))
+    view, _ = blind(case, env, Claims())
+    return intent, case, view
+
+
+def _case_and_view() -> tuple[JourneyCase, VerifierView]:
+    _, case, view = _intent_case_and_view()
     return case, view
 
 
@@ -200,6 +215,31 @@ class FakeAdapter:
         return session
 
 
+class DictStore:
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+
+    def put(self, key: str, data: bytes) -> None:
+        self.objects[key] = data
+
+    def fetch(self, key: str) -> bytes | None:
+        return self.objects.get(key)
+
+
+class FileStore:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def put(self, key: str, data: bytes) -> None:
+        path = self.root / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    def fetch(self, key: str) -> bytes | None:
+        path = self.root / key
+        return path.read_bytes() if path.is_file() else None
+
+
 def _request(
     *,
     adapter: str = "primary",
@@ -211,8 +251,11 @@ def _request(
     verifier: str = VERIFIER,
     author: str = AUTHOR,
     clock: Callable[[], float] | None = None,
+    snapshot: IntentSnapshot | None = None,
+    store: ArtifactStore | None = None,
+    now: Callable[[], int] | None = None,
 ) -> RunRequest:
-    default_case, default_view = _case_and_view()
+    default_snapshot, default_case, default_view = _intent_case_and_view()
     return RunRequest(
         case=case or default_case,
         view=view or default_view,
@@ -223,6 +266,9 @@ def _request(
         verifier=verifier,
         author=author,
         clock=clock or FakeClock(),
+        snapshot=snapshot or default_snapshot,
+        store=store if store is not None else DictStore(),
+        now=now or (lambda: 1_700_000_000),
     )
 
 
@@ -338,6 +384,30 @@ def test_only_the_selected_registered_adapter_is_invoked() -> None:
                 Registry.from_adapters((FakeAdapter("primary", effects=frozenset({"read", "local-write"})), b)),
             ),
             "unsafe-effect",
+        ),
+        (
+            "intent-revision-changed",
+            lambda a, b: (
+                _request(snapshot=replace(_intent_case_and_view()[0], revision="0" * 16)),
+                Registry.from_adapters((a, b)),
+            ),
+            "intent-changed",
+        ),
+        (
+            "intent-issue-key-changed",
+            lambda a, b: (
+                _request(snapshot=replace(_intent_case_and_view()[0], issue_key="9999")),
+                Registry.from_adapters((a, b)),
+            ),
+            "intent-changed",
+        ),
+        (
+            "intent-snapshot-tampered",
+            lambda a, b: (
+                _request(snapshot=replace(_intent_case_and_view()[0], exclusions=("extra",))),
+                Registry.from_adapters((a, b)),
+            ),
+            "intent-changed",
         ),
     ],
 )
@@ -687,9 +757,12 @@ def test_budget_rechecked_after_reset_state_comparison_before_first_step(
                 clock.advance(eq_advance)
             return True
 
+    seen_arms: set[int] = set()
+
     def state_for_arm(arm_index: int) -> Mapping[str, object]:
-        if arm_index == 2:
+        if arm_index == 2 and arm_index not in seen_arms:
             clock.advance(state_advance)
+        seen_arms.add(arm_index)
         return {"data": Value(arm_index)}
 
     def on_perform(arm_index: int, step_index: int, step: str) -> Effect:
@@ -716,4 +789,460 @@ def test_budget_rechecked_after_reset_state_comparison_before_first_step(
         assert arm2_performs == []
         assert result.attempts[1].steps == ()
         assert result.attempts[1].effects == ()
+    assert all(session.released == 1 for session in adapter.sessions)
+
+
+def test_attempt_binds_actions_state_effects_masked_artifacts_environment_revision_and_elapsed(
+    tmp_path: Path,
+) -> None:
+    snapshot, case, view = _intent_case_and_view()
+    store = FileStore(tmp_path)
+    clock = FakeClock(start=100.0)
+    counts: dict[int, int] = {}
+    planted_path = f"/Users/alice/private/grants.db"
+    planted_tmp = f"{tmp_path}/fixture/state.db"
+    planted_token = "ghp_1234567890abcdef123456"
+    payload = b"synthetic-grant-snapshot"
+
+    def on_reset(session_index: int) -> None:
+        counts[session_index] = 0
+
+    def state_for_arm(session_index: int) -> Mapping[str, object]:
+        return {"persisted_count": counts.get(session_index, 0)}
+
+    def on_perform(session_index: int, step_index: int, step: str) -> Effect:
+        clock.advance(12.5)
+        if session_index == 1 and step_index == 1:
+            counts[session_index] = 1
+            return Effect(
+                "local-write",
+                f"saved {planted_path} and {planted_tmp} with {planted_token}",
+                artifact=payload,
+            )
+        if session_index == 2 and step_index == 1:
+            counts[session_index] = 1
+            return Effect(
+                "local-write",
+                "raw link //internal.invalid/leak?secret=1",
+                artifact=b"arm-two-payload",
+            )
+        if session_index == 3 and step_index == 2:
+            counts[session_index] = 1
+        return Effect("local-write", f"ok:{step}")
+
+    adapter = FakeAdapter(
+        "primary",
+        on_reset=on_reset,
+        state_for_arm=state_for_arm,
+        on_perform=on_perform,
+    )
+    challenge_plan = _plan(write=True)
+    result = run(
+        _request(
+            adapter="primary",
+            case=case,
+            view=view,
+            challenge_plan=challenge_plan,
+            snapshot=snapshot,
+            store=store,
+            clock=clock,
+        ),
+        Registry.from_adapters((adapter,)),
+    )
+
+    assert result.rejected is None
+    assert result.complete is True
+    assert result.rehearsal is True
+    assert result.first_failure is None
+    assert len(result.attempts) == 3
+
+    first = result.attempts[0]
+    assert first.arm == challenge_plan.challenge.arms[0].id
+    assert first.index == 1
+    assert first.status == "passed"
+    assert first.persisted == "held"
+    assert first.steps == challenge_plan.challenge.arms[0].steps
+    assert first.before == {"persisted_count": 0}
+    assert first.after == {"persisted_count": 1}
+    assert first.effects == (
+        Effect("local-write", f"saved {planted_path} and {planted_tmp} with {planted_token}"),
+    )
+    assert first.effects[0].artifact is None
+    assert first.environment == RunEnvironment(
+        adapter="primary",
+        permitted=view.environment.permitted,
+        simulated=view.environment.simulated,
+        fixtures=view.environment.fixtures,
+    )
+    assert first.revision == SUBJECT.head
+    assert first.intent_revision == case.revision
+    assert first.elapsed_seconds == pytest.approx(12.5)
+    assert first.unavailable == ()
+
+    assert len(first.artifacts) == 1
+    artifact = first.artifacts[0]
+    assert isinstance(artifact, Artifact)
+    assert artifact.status == "verified"
+    receipt = artifact.receipt
+    assert receipt.issue_key == case.parent
+    assert receipt.intent_revision == case.revision
+    assert receipt.requirement_id == case.requirement
+    assert receipt.tested_head == SUBJECT.head
+    assert receipt.environment == "primary"
+    assert receipt.kind == "test-result"
+    assert receipt.sha256 == hashlib.sha256(payload).hexdigest()
+    assert re.fullmatch(r"journey-run/[0-9a-f]{32}", receipt.object_key)
+    assert store.fetch(receipt.object_key) == payload
+    for leaked in (planted_path, "/Users/", "alice", str(tmp_path), planted_token, "ghp_", first.arm):
+        assert leaked not in receipt.object_key
+        assert leaked not in receipt.observation
+
+    fallback_receipt = result.attempts[1].artifacts[0].receipt
+    assert result.attempts[1].artifacts[0].status == "verified"
+    assert fallback_receipt.observation == "[masked]"
+
+    read_only_plan = _plan(write=False)
+    ro_adapter = FakeAdapter("primary", effects=frozenset({"read"}))
+    ro_result = run(
+        _request(adapter="primary", challenge_plan=read_only_plan),
+        Registry.from_adapters((ro_adapter,)),
+    )
+    assert ro_result.complete is True
+    assert all(attempt.persisted is None for attempt in ro_result.attempts)
+
+
+def test_failed_attempt_survives_a_successful_retry() -> None:
+    counts: dict[int, int] = {}
+
+    def on_reset(session_index: int) -> None:
+        counts[session_index] = 0
+
+    def state_for_arm(session_index: int) -> Mapping[str, object]:
+        return {"persisted_count": counts.get(session_index, 0)}
+
+    def on_perform(session_index: int, step_index: int, step: str) -> Effect:
+        if session_index == 1:
+            counts[session_index] = 2
+            return Effect("local-write", "duplicate grant", artifact=b"attempt-1")
+        if step_index == 1:
+            counts[session_index] = 1
+        return Effect("local-write", f"ok:{step}", artifact=f"session-{session_index}-{step_index}".encode())
+
+    adapter = FakeAdapter(
+        "primary",
+        on_reset=on_reset,
+        state_for_arm=state_for_arm,
+        on_perform=on_perform,
+    )
+    challenge_plan = _plan(write=True)
+    store = DictStore()
+    result = run(
+        _request(adapter="primary", challenge_plan=challenge_plan, store=store),
+        Registry.from_adapters((adapter,)),
+    )
+
+    assert result.rejected is None
+    assert result.complete is True
+    assert len(result.attempts) == 4
+    assert len(adapter.sessions) == 4
+    assert all(session.released == 1 for session in adapter.sessions)
+
+    first, retry = result.attempts[0], result.attempts[1]
+    assert first.arm == challenge_plan.challenge.arms[0].id
+    assert first.index == 1
+    assert first.status == "passed"
+    assert first.persisted == "broken"
+    assert first.before == {"persisted_count": 0}
+    assert first.after == {"persisted_count": 2}
+
+    assert retry.arm == first.arm
+    assert retry.index == 2
+    assert retry.status == "passed"
+    assert retry.persisted == "held"
+    assert retry.before == {"persisted_count": 0}
+    assert retry.after == {"persisted_count": 1}
+    assert result.first_failure == first
+    assert first.artifacts[0].receipt.object_key != retry.artifacts[0].receipt.object_key
+
+    always_broken_counts: dict[int, int] = {}
+
+    def broken_reset(session_index: int) -> None:
+        always_broken_counts[session_index] = 0
+
+    def broken_state(session_index: int) -> Mapping[str, object]:
+        return {"persisted_count": always_broken_counts.get(session_index, 0)}
+
+    def broken_perform(session_index: int, step_index: int, step: str) -> Effect:
+        always_broken_counts[session_index] = 2
+        return Effect("local-write", "always duplicate")
+
+    bounded_adapter = FakeAdapter(
+        "primary",
+        on_reset=broken_reset,
+        state_for_arm=broken_state,
+        on_perform=broken_perform,
+    )
+    single_arm_plan = replace(
+        challenge_plan,
+        challenge=replace(challenge_plan.challenge, arms=(challenge_plan.challenge.arms[0],)),
+    )
+    bounded_result = run(
+        _request(adapter="primary", challenge_plan=single_arm_plan),
+        Registry.from_adapters((bounded_adapter,)),
+    )
+    assert len(bounded_result.attempts) == ATTEMPTS_PER_ARM == 2
+    assert [attempt.index for attempt in bounded_result.attempts] == [1, 2]
+    assert bounded_result.first_failure == bounded_result.attempts[0]
+
+
+def test_missing_proof_and_unavailable_dependency_stay_explicit() -> None:
+    challenge_plan = _plan(write=True)
+    single_arm_plan = replace(
+        challenge_plan,
+        challenge=replace(challenge_plan.challenge, arms=(challenge_plan.challenge.arms[0],)),
+    )
+
+    class AbsentStore:
+        def put(self, key: str, data: bytes) -> None:
+            return None
+
+        def fetch(self, key: str) -> bytes | None:
+            return None
+
+    class TamperedStore(DictStore):
+        def fetch(self, key: str) -> bytes | None:
+            stored = super().fetch(key)
+            return None if stored is None else stored + b"-tampered"
+
+    def make_counting_adapter(*, artifact: bytes | None = b"proof") -> FakeAdapter:
+        counts: dict[int, int] = {}
+
+        def on_reset(session_index: int) -> None:
+            counts[session_index] = 0
+
+        def state_for_arm(session_index: int) -> Mapping[str, object]:
+            return {"persisted_count": counts.get(session_index, 0)}
+
+        def on_perform(session_index: int, step_index: int, step: str) -> Effect:
+            counts[session_index] = 1
+            return Effect("local-write", f"ok:{step}", artifact=artifact)
+
+        return FakeAdapter(
+            "primary",
+            on_reset=on_reset,
+            state_for_arm=state_for_arm,
+            on_perform=on_perform,
+        )
+
+    absent_result = run(
+        _request(challenge_plan=single_arm_plan, store=AbsentStore()),
+        Registry.from_adapters((make_counting_adapter(),)),
+    )
+    assert absent_result.attempts[0].artifacts[0].status == "absent"
+    assert absent_result.attempts[0].persisted == "unproven"
+
+    tampered_result = run(
+        _request(challenge_plan=single_arm_plan, store=TamperedStore()),
+        Registry.from_adapters((make_counting_adapter(),)),
+    )
+    assert tampered_result.attempts[0].artifacts[0].status == "digest-mismatch"
+    assert tampered_result.attempts[0].persisted == "unproven"
+
+    missing_count_result = run(
+        _request(challenge_plan=single_arm_plan),
+        Registry.from_adapters((FakeAdapter("primary"),)),
+    )
+    assert missing_count_result.attempts[0].persisted == "unproven"
+
+    bool_count_adapter = FakeAdapter(
+        "primary",
+        state_for_arm=lambda _index: {"persisted_count": True},
+    )
+    bool_count_result = run(
+        _request(challenge_plan=single_arm_plan),
+        Registry.from_adapters((bool_count_adapter,)),
+    )
+    assert bool_count_result.attempts[0].persisted == "unproven"
+
+    def raise_unavailable(session_index: int, step_index: int, step: str) -> Effect:
+        raise Unavailable("sqlite")
+
+    unavailable_adapter = FakeAdapter("primary", on_perform=raise_unavailable)
+    unavailable_result = run(
+        _request(challenge_plan=single_arm_plan),
+        Registry.from_adapters((unavailable_adapter,)),
+    )
+    assert unavailable_result.complete is False
+    assert unavailable_result.first_failure is None
+    assert len(unavailable_result.attempts) == 2
+    for attempt in unavailable_result.attempts:
+        assert attempt.status == "unavailable"
+        assert attempt.unavailable == ("sqlite",)
+        assert attempt.persisted == "unproven"
+    assert all(session.released == 1 for session in unavailable_adapter.sessions)
+
+    sim_snapshot, sim_case, sim_view = _intent_case_and_view(
+        environment=Environment(permitted=(), simulated=("sqlite",), fixtures=("network-fault",))
+    )
+    sim_result = run(
+        _request(
+            case=sim_case,
+            view=sim_view,
+            snapshot=sim_snapshot,
+            challenge_plan=single_arm_plan,
+        ),
+        Registry.from_adapters((make_counting_adapter(),)),
+    )
+    assert sim_result.attempts[0].environment.simulated == ("sqlite",)
+    assert sim_result.attempts[0].persisted == "unproven"
+
+    all_attempts = (
+        *absent_result.attempts,
+        *tampered_result.attempts,
+        *missing_count_result.attempts,
+        *bool_count_result.attempts,
+        *unavailable_result.attempts,
+        *sim_result.attempts,
+    )
+    assert not any(attempt.status == "passed" and attempt.persisted == "held" for attempt in all_attempts)
+
+
+def test_synthetic_account_flow_persists_a_single_grant() -> None:
+    class SyntheticAccountSession:
+        def __init__(self, adapter: SyntheticAccountAdapter) -> None:
+            self._adapter = adapter
+            self._grants: dict[str, str] = {}
+            self._pending_key: str | None = None
+            self.released = 0
+            self.adverse_retry_count: int | None = None
+
+        def reset(self) -> None:
+            self._grants.clear()
+            self._pending_key = None
+
+        def read_state(self) -> Mapping[str, object]:
+            return {
+                "persisted_count": len(self._grants),
+                "grants": tuple(sorted(self._grants)),
+            }
+
+        def perform(self, step: str) -> Effect:
+            if step == "Submit the write with the network healthy.":
+                self._grants.setdefault("grant-key-1", "member-1")
+                return Effect("local-write", "grant committed", artifact=b"control-committed")
+            if step == "Submit the write and let it commit.":
+                self._pending_key = "grant-key-1"
+                self._grants.setdefault(self._pending_key, "member-1")
+                return Effect("local-write", "grant committed before reply drop", artifact=b"adverse-committed")
+            if step == "Drop the write's reply.":
+                return Effect("read", "reply dropped; client sees unconfirmed", artifact=b"reply-dropped")
+            if step == "Make the follow-up status check time out so it is inconclusive.":
+                return Effect("read", "status check inconclusive", artifact=b"status-inconclusive")
+            if step == "Fail the write before it commits and drop its reply.":
+                self._pending_key = "grant-key-1"
+                return Effect("read", "pre-commit failure; no row written", artifact=b"pre-commit-fail")
+            if step == "Retry from what the user sees.":
+                key = self._pending_key or "grant-key-1"
+                already_present = key in self._grants
+                self._grants.setdefault(key, "member-1")
+                if already_present:
+                    self.adverse_retry_count = len(self._grants)
+                return Effect("local-write", "idempotent retry confirmed single grant", artifact=b"retry-confirmed")
+            raise AssertionError(f"unexpected step: {step}")
+
+        def release(self) -> None:
+            self.released += 1
+
+    class SyntheticAccountAdapter:
+        name = "synthetic-account"
+        isolated = True
+        effects = SAFE_EFFECTS
+
+        def __init__(self) -> None:
+            self.sessions: list[SyntheticAccountSession] = []
+
+        def open(self, subject: Subject, fixtures: frozenset[str]) -> SyntheticAccountSession:
+            session = SyntheticAccountSession(self)
+            self.sessions.append(session)
+            return session
+
+    adapter = SyntheticAccountAdapter()
+    challenge_plan = _plan(write=True)
+    store = DictStore()
+    result = run(
+        _request(adapter=adapter.name, challenge_plan=challenge_plan, store=store),
+        Registry.from_adapters((adapter,)),
+    )
+
+    assert result.rejected is None
+    assert result.complete is True
+    assert result.rehearsal is True
+    assert result.first_failure is None
+    assert len(result.attempts) == 3
+    assert len(adapter.sessions) == 3
+    assert all(session.released == 1 for session in adapter.sessions)
+
+    for attempt in result.attempts:
+        assert attempt.status == "passed"
+        assert attempt.persisted == "held"
+        assert attempt.before == {"persisted_count": 0, "grants": ()}
+        assert attempt.after == {"persisted_count": 1, "grants": ("grant-key-1",)}
+        assert attempt.artifacts
+        assert all(artifact.status == "verified" for artifact in attempt.artifacts)
+
+    adverse_session = adapter.sessions[1]
+    assert adverse_session.adverse_retry_count == 1
+    assert adverse_session.read_state() == {"persisted_count": 1, "grants": ("grant-key-1",)}
+
+
+def test_misleading_second_failure_does_not_replace_the_first() -> None:
+    counts: dict[int, int] = {}
+
+    def on_reset(session_index: int) -> None:
+        counts[session_index] = 0
+
+    def state_for_arm(session_index: int) -> Mapping[str, object]:
+        return {"persisted_count": counts.get(session_index, 0)}
+
+    def on_perform(session_index: int, step_index: int, step: str) -> Effect:
+        if session_index == 1:
+            counts[session_index] = 2
+            return Effect("local-write", "duplicate grant persisted", artifact=b"duplicate-grant")
+        if session_index == 2:
+            raise Unavailable("sqlite")
+        if step_index == 1:
+            counts[session_index] = 1
+        return Effect("local-write", f"ok:{step}")
+
+    adapter = FakeAdapter(
+        "primary",
+        on_reset=on_reset,
+        state_for_arm=state_for_arm,
+        on_perform=on_perform,
+    )
+    challenge_plan = _plan(write=True)
+    result = run(
+        _request(adapter="primary", challenge_plan=challenge_plan),
+        Registry.from_adapters((adapter,)),
+    )
+
+    assert result.rejected is None
+    assert result.complete is False
+    assert len(result.attempts) == 4
+    first, retry = result.attempts[0], result.attempts[1]
+
+    assert first.index == 1
+    assert first.status == "passed"
+    assert first.persisted == "broken"
+    assert first.before == {"persisted_count": 0}
+    assert first.after == {"persisted_count": 2}
+
+    assert retry.arm == first.arm
+    assert retry.index == 2
+    assert retry.status == "unavailable"
+    assert retry.unavailable == ("sqlite",)
+    assert retry.persisted == "unproven"
+
+    assert result.first_failure == first
+    assert result.first_failure != retry
     assert all(session.released == 1 for session in adapter.sessions)
