@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -33,12 +34,15 @@ from lib.journey_run import (
     SAFE_EFFECTS,
     Artifact,
     ArtifactStore,
+    BlindedArm,
     Effect,
     Registry,
     RunEnvironment,
     RunRequest,
     RunResult,
+    Target,
     Unavailable,
+    VerifierBrief,
     run,
 )
 from lib.project_identity import ProjectIdentityRegistry, RepoBinding
@@ -54,10 +58,10 @@ PROJECTS = ProjectIdentityRegistry.from_bindings(
 
 
 def _intent_case_and_view(
-    *, environment: Environment | None = None
+    *, environment: Environment | None = None, with_carrier: bool = False
 ) -> tuple[IntentSnapshot, JourneyCase, VerifierView]:
     evidence = CriteriaEvidence(
-        issue_key="7001",
+        issue_key="private-parent" if with_carrier else "7001",
         issue_url="https://tracker.invalid/private/7001",
         source="issue",
         source_url="https://tracker.invalid/private/7001",
@@ -81,7 +85,11 @@ def _intent_case_and_view(
         effect="member row is stored",
         dependencies=("sqlite",),
     )
-    case = freeze_case([Node("acme", intent)], journey, SUBJECT, PROJECTS)
+    nodes = [Node("acme", intent)]
+    if with_carrier:
+        child = freeze(replace(evidence, issue_key="private-carrier"))
+        nodes.append(Node("acme", child, intent.issue_key, intent.revision))
+    case = freeze_case(nodes, journey, SUBJECT, PROJECTS)
     env = environment or Environment(permitted=("sqlite",), fixtures=("network-fault",))
     view, _ = blind(case, env, Claims())
     return intent, case, view
@@ -195,11 +203,13 @@ class FakeAdapter:
         self._on_release = on_release
         self._state_for_arm = state_for_arm
         self.calls: list[tuple[object, ...]] = []
+        self.opens: list[tuple[Target, frozenset[str], VerifierBrief]] = []
         self.sessions: list[FakeSession] = []
 
-    def open(self, subject: Subject, fixtures: frozenset[str]) -> FakeSession:
-        arm_index = len(self.sessions) + 1
-        self.calls.append(("open", subject, fixtures))
+    def open(self, target: Target, fixtures: frozenset[str], brief: VerifierBrief) -> FakeSession:
+        self.opens.append((target, fixtures, brief))
+        self.calls.append(("open", brief.arm.ref))
+        arm_index = len(self.opens)
         if self._on_open is not None:
             self._on_open(arm_index)
         session = FakeSession(
@@ -287,6 +297,142 @@ def test_only_the_selected_registered_adapter_is_invoked() -> None:
     assert selected.calls
     assert unselected.calls == []
     assert all(session.released == 1 for session in selected.sessions)
+
+
+def test_each_arm_opens_a_new_session_after_a_confirmed_reset() -> None:
+    chosen = _plan()
+    control, adverse, contrast = chosen.challenge.arms
+    reversed_plan = replace(chosen, challenge=replace(chosen.challenge, arms=(contrast, adverse, control)))
+    counts = {1: 0, 2: 0, 3: 0, 4: 99}
+
+    def write(session: int, step: int, text: str) -> Effect:
+        counts[session] = 2 if session == 2 else 1
+        return Effect("local-write", text)
+
+    adapter = FakeAdapter("primary", state_for_arm=lambda i: {"persisted_count": counts[i]}, on_perform=write)
+    result = run(_request(challenge_plan=reversed_plan), Registry.from_adapters((adapter,)))
+
+    expected = (control, contrast, contrast, adverse)
+    assert [a.arm for a in result.attempts] == [arm.id for arm in expected]
+    assert len(set(adapter.sessions)) == len(expected)
+    assert result.complete is False
+    assert [a.status for a in result.attempts] == ["passed", "passed", "passed", "reset-unconfirmed"]
+    assert [a.phase for a in result.attempts] == ["control", "challenge", "reproduction", "challenge"]
+    assert all(a.role == "subject" for a in result.attempts)
+    assert [a.material_failure for a in result.attempts] == [False, True, False, False]
+    assert result.first_failure == result.attempts[1]
+    assert result.first_failure.persisted == "broken"
+
+    events: list[tuple[object, ...]] = []
+    for index, arm in enumerate(expected, 1):
+        events.extend([("open", f"arm-{index}"), ("reset", index), ("read_state", index)])
+        if arm != adverse:
+            events.extend(("perform", index, step) for step in arm.steps)
+            events.append(("read_state", index))
+        events.append(("release", index))
+    assert adapter.calls == events
+
+
+def test_read_only_failure_is_reproduced_without_retaining_artifact_bytes() -> None:
+    def observe(session: int, step: int, text: str) -> Effect:
+        if session == 2 and step == 1:
+            return Effect("read", "stale row", artifact=b"stale", failed=True)
+        return Effect("read", text)
+
+    adapter = FakeAdapter("primary", effects=frozenset({"read"}), on_perform=observe)
+    result = run(_request(challenge_plan=_plan(write=False)), Registry.from_adapters((adapter,)))
+
+    assert result.complete is True
+    assert [a.phase for a in result.attempts] == ["control", "challenge", "reproduction"]
+    assert [a.material_failure for a in result.attempts] == [False, True, False]
+    failure = result.attempts[1]
+    assert result.first_failure == failure
+    assert failure.persisted is None
+    assert failure.effects[0] == Effect("read", "stale row", failed=True)
+    assert failure.artifacts[0].status == "verified"
+    assert result.attempts[2].steps == failure.steps
+
+
+def test_unavailable_open_consumes_a_ref_but_keeps_the_original_phase() -> None:
+    def open_once_unavailable(index: int) -> None:
+        if index == 1:
+            raise Unavailable("sqlite")
+
+    adapter = FakeAdapter("primary", on_open=open_once_unavailable)
+    result = run(_request(), Registry.from_adapters((adapter,)))
+
+    assert [brief.arm.ref for _, _, brief in adapter.opens] == ["arm-1", "arm-2", "arm-3", "arm-4"]
+    assert [a.phase for a in result.attempts] == ["control", "control", "challenge", "challenge"]
+    assert [a.status for a in result.attempts] == ["unavailable", "passed", "passed", "passed"]
+    assert result.first_failure is None
+
+
+def test_verifier_never_sees_verdicts_builder_evidence_or_seeded_names() -> None:
+    snapshot, case, view = _intent_case_and_view(with_carrier=True)
+    assert case.carriers
+    claims = Claims(
+        builder_answers=("private-builder-evidence",),
+        diff_commentary=("private-diff",),
+        review_verdicts=("private-verdict",),
+        prior_qa=("private-qa",),
+        model="private-model",
+        expected_fault="private-fault",
+    )
+    chosen = _plan(reset="private-reset")
+    transition = replace(chosen.transition, metadata={"seed": "private-metadata"})
+    chosen = replace(chosen, transition=transition)
+    request = _request(case=case, snapshot=snapshot, view=view, challenge_plan=chosen)
+    assert {"claims", "provenance"}.isdisjoint(f.name for f in dataclasses.fields(request))
+
+    def capture(inputs: Claims) -> FakeAdapter:
+        blinded, _ = blind(case, view.environment, inputs)
+        adapter = FakeAdapter("primary", on_perform=lambda i, step, text: Effect("read", text, failed=i == 2))
+        result = run(replace(request, view=blinded), Registry.from_adapters((adapter,)))
+        assert result.complete and len(result.attempts) == 4
+        return adapter
+
+    adapter = capture(claims)
+    empty = capture(Claims())
+    assert adapter.opens == empty.opens
+    assert adapter.calls == empty.calls
+    control, adverse, contrast = chosen.challenge.arms
+    expected = (control, adverse, adverse, contrast)
+    view_fields = dataclasses.asdict(view)
+    del view_fields["version"]
+    payloads = []
+    for index, ((target, fixtures, brief), arm) in enumerate(zip(adapter.opens, expected, strict=True), 1):
+        assert target == Target("acme/shop", SUBJECT.head)
+        assert fixtures == chosen.challenge.fixtures
+        assert isinstance(brief, VerifierBrief)
+        assert brief.arm == BlindedArm(f"arm-{index}", arm.steps, arm.oracle)
+        arm_fields = dataclasses.asdict(brief.arm)
+        assert set(arm_fields) == {"ref", "steps", "oracle"}
+        assert all(a.role not in json.dumps(arm_fields) for a in chosen.challenge.arms)
+        assert dataclasses.asdict(brief) == {**view_fields, "arm": arm_fields}
+        payloads.append((dataclasses.asdict(target), sorted(fixtures), dataclasses.asdict(brief)))
+    visible = json.dumps([payloads, [call[2] for call in adapter.calls if call[0] == "perform"]])
+    for hidden in (
+        SUBJECT.base,
+        AUTHOR,
+        VERIFIER,
+        case.parent,
+        case.revision,
+        case.requirement,
+        case.carriers[0].issue_key,
+        case.carriers[0].ac,
+        chosen.reset,
+        chosen.challenge.id,
+        transition.id,
+        transition.capability,
+        transition.consequence,
+        "private-",
+        "control",
+        "contrast",
+        "challenge",
+        "reproduction",
+        *(arm.id for arm in chosen.challenge.arms),
+    ):
+        assert hidden not in visible
 
 
 @pytest.mark.parametrize(
@@ -952,6 +1098,7 @@ def test_failed_attempt_survives_a_successful_retry() -> None:
     assert first.index == 1
     assert first.status == "passed"
     assert first.persisted == "broken"
+    assert first.phase == "control" and first.material_failure
     assert first.before == {"persisted_count": 0}
     assert first.after == {"persisted_count": 2}
 
@@ -959,6 +1106,7 @@ def test_failed_attempt_survives_a_successful_retry() -> None:
     assert retry.index == 2
     assert retry.status == "passed"
     assert retry.persisted == "held"
+    assert retry.phase == "reproduction" and not retry.material_failure
     assert retry.before == {"persisted_count": 0}
     assert retry.after == {"persisted_count": 1}
     assert result.first_failure == first
@@ -1077,6 +1225,7 @@ def test_missing_proof_and_unavailable_dependency_stay_explicit() -> None:
     assert len(unavailable_result.attempts) == 2
     for attempt in unavailable_result.attempts:
         assert attempt.status == "unavailable"
+        assert attempt.phase == "control" and not attempt.material_failure
         assert attempt.unavailable == ("sqlite",)
         assert attempt.persisted == "unproven"
     assert all(session.released == 1 for session in unavailable_adapter.sessions)
@@ -1161,7 +1310,7 @@ def test_synthetic_account_flow_persists_a_single_grant() -> None:
         def __init__(self) -> None:
             self.sessions: list[SyntheticAccountSession] = []
 
-        def open(self, subject: Subject, fixtures: frozenset[str]) -> SyntheticAccountSession:
+        def open(self, target: Target, fixtures: frozenset[str], brief: VerifierBrief) -> SyntheticAccountSession:
             session = SyntheticAccountSession(self)
             self.sessions.append(session)
             return session

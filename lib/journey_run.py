@@ -22,8 +22,8 @@ from lib import intent_snapshot
 from lib.evidence import receipt as evidence_receipt
 from lib.evidence.receipt import EvidenceReceipt
 from lib.intent_snapshot import IntentSnapshot
-from lib.journey_case import JourneyCase, Subject, VerifierView
-from lib.journey_challenge import Plan
+from lib.journey_case import Environment, JourneyCase, Obligation, Subject, Task, VerifierView
+from lib.journey_challenge import Arm, Plan
 from lib.project_identity import ProjectIdentityError, ProjectIdentityRegistry, normalize_repo, project_id
 from lib.redact import redact
 
@@ -40,6 +40,8 @@ _RAW_PATH = re.compile(
 )
 
 AttemptStatus = Literal["passed", "reset-unconfirmed", "unsafe-effect", "timeout", "unavailable"]
+AttemptRole = Literal["subject", "base"]
+AttemptPhase = Literal["control", "challenge", "reproduction", "base"]
 PersistedStatus = Literal["held", "broken", "unproven"]
 RejectionReason = Literal[
     "unknown-adapter",
@@ -65,6 +67,7 @@ class Effect:
     kind: str
     observed: str
     artifact: bytes | None = None
+    failed: bool = False
 
 
 class ArtifactStore(Protocol):
@@ -87,6 +90,42 @@ class RunEnvironment:
     fixtures: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class Target:
+    repo: str
+    revision: str
+
+
+@dataclass(frozen=True)
+class BlindedArm:
+    ref: str
+    steps: tuple[str, ...]
+    oracle: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class VerifierBrief:
+    case_ref: str
+    purpose: str
+    task: Task
+    environment: Environment
+    obligations: tuple[Obligation, ...]
+    safety: tuple[str, ...]
+    arm: BlindedArm
+
+
+def _build_verifier_brief(view: VerifierView, arm: Arm, session_seq: int) -> VerifierBrief:
+    return VerifierBrief(
+        case_ref=view.case_ref,
+        purpose=view.purpose,
+        task=view.task,
+        environment=view.environment,
+        obligations=view.obligations,
+        safety=view.safety,
+        arm=BlindedArm(f"arm-{session_seq}", arm.steps, arm.oracle),
+    )
+
+
 class Session(Protocol):
     def reset(self) -> None: ...
 
@@ -107,7 +146,7 @@ class Adapter(Protocol):
     @property
     def effects(self) -> frozenset[str]: ...
 
-    def open(self, subject: Subject, fixtures: frozenset[str]) -> Session: ...
+    def open(self, target: Target, fixtures: frozenset[str], brief: VerifierBrief) -> Session: ...
 
 
 @dataclass(frozen=True)
@@ -184,6 +223,9 @@ class Attempt:
     artifacts: tuple[Artifact, ...] = ()
     unavailable: tuple[str, ...] = ()
     persisted: PersistedStatus | None = None
+    role: AttemptRole = "subject"
+    phase: AttemptPhase = "challenge"
+    material_failure: bool = False
 
 
 @dataclass(frozen=True)
@@ -467,11 +509,10 @@ def _execute_session(
                 status = "unavailable"
                 break
             steps_done.append(step)
+            if isinstance(effect, Effect):
+                effects_done.append(Effect(effect.kind, effect.observed, failed=effect.failed))
             if not _is_allowed_effect(effect, allowed):
-                if isinstance(effect, Effect):
-                    effects_done.append(Effect(effect.kind, effect.observed))
                 return outcome("unsafe-effect", aborted=True)
-            effects_done.append(Effect(effect.kind, effect.observed))
             if effect.artifact is not None:
                 artifacts_done.append(
                     _capture_artifact(
@@ -501,6 +542,10 @@ def _execute_session(
         return outcome("timeout" if status == "passed" else status, aborted=True)
 
 
+def _ordered_arms(arms: tuple[Arm, ...]) -> list[Arm]:
+    return sorted(arms, key=lambda arm: arm.role != "control")
+
+
 def run(request: RunRequest, registry: Registry) -> RunResult:
     allowed = _allowed_effects(request.plan)
     checked = _preflight(request, registry, allowed)
@@ -508,7 +553,8 @@ def run(request: RunRequest, registry: Registry) -> RunResult:
         return RunResult(attempts=(), complete=False, rejected=checked)
 
     adapter, subject = checked
-    arms = request.plan.challenge.arms
+    target = Target(subject.repo, subject.head)
+    arms = _ordered_arms(request.plan.challenge.arms)
     if not arms:
         return RunResult(attempts=(), complete=False)
 
@@ -528,6 +574,7 @@ def run(request: RunRequest, registry: Registry) -> RunResult:
     def record_attempt(
         *,
         arm_id: str,
+        phase: AttemptPhase,
         attempt_index: int,
         attempt_start: float,
         end_now: float,
@@ -539,8 +586,18 @@ def run(request: RunRequest, registry: Registry) -> RunResult:
         before: Mapping[str, object] | None = None,
         after: Mapping[str, object] | None = None,
     ) -> Attempt:
+        persisted = _grade_persisted(
+            plan=request.plan,
+            status=status,
+            before=before,
+            after=after,
+            simulated=bool(env.simulated),
+            artifacts=artifacts,
+        )
         attempt = Attempt(
             arm=arm_id,
+            role="subject",
+            phase=phase,
             index=attempt_index,
             steps=steps,
             effects=effects,
@@ -553,19 +610,14 @@ def run(request: RunRequest, registry: Registry) -> RunResult:
             after=after,
             artifacts=artifacts,
             unavailable=unavailable,
-            persisted=_grade_persisted(
-                plan=request.plan,
-                status=status,
-                before=before,
-                after=after,
-                simulated=bool(env.simulated),
-                artifacts=artifacts,
-            ),
+            persisted=persisted,
+            material_failure=status == "passed" and (persisted == "broken" or any(effect.failed for effect in effects)),
         )
         attempts.append(attempt)
         return attempt
 
     for arm_index, arm in enumerate(arms, start=1):
+        phase: AttemptPhase = "control" if arm.role == "control" else "challenge"
         for attempt_index in range(1, ATTEMPTS_PER_ARM + 1):
             attempt_start = run_start if arm_index == 1 and attempt_index == 1 else request.clock()
             if not (attempt_start < deadline):
@@ -573,11 +625,13 @@ def run(request: RunRequest, registry: Registry) -> RunResult:
                 aborted = True
                 break
 
+            brief = _build_verifier_brief(request.view, arm, len(attempts) + 1)
             try:
-                session = adapter.open(subject, request.plan.challenge.fixtures)
+                session = adapter.open(target, request.plan.challenge.fixtures, brief)
             except TimeoutError:
                 record_attempt(
                     arm_id=arm.id,
+                    phase=phase,
                     attempt_index=attempt_index,
                     attempt_start=attempt_start,
                     end_now=request.clock(),
@@ -590,6 +644,7 @@ def run(request: RunRequest, registry: Registry) -> RunResult:
                 end_now = request.clock()
                 record_attempt(
                     arm_id=arm.id,
+                    phase=phase,
                     attempt_index=attempt_index,
                     attempt_start=attempt_start,
                     end_now=end_now,
@@ -608,7 +663,7 @@ def run(request: RunRequest, registry: Registry) -> RunResult:
             try:
                 outcome = _execute_session(
                     session=session,
-                    steps=arm.steps,
+                    steps=brief.arm.steps,
                     allowed=allowed,
                     request=request,
                     subject=subject,
@@ -637,6 +692,7 @@ def run(request: RunRequest, registry: Registry) -> RunResult:
 
             attempt = record_attempt(
                 arm_id=arm.id,
+                phase=phase,
                 attempt_index=attempt_index,
                 attempt_start=attempt_start,
                 end_now=end_now,
@@ -651,14 +707,16 @@ def run(request: RunRequest, registry: Registry) -> RunResult:
 
             if aborted:
                 break
-            if attempt_index >= ATTEMPTS_PER_ARM or not (attempt.persisted == "broken" or arm_status == "unavailable"):
+            if attempt.material_failure:
+                phase = "reproduction"
+            elif arm_status != "unavailable":
                 break
 
         if aborted:
             break
 
     first_failure = next(
-        (attempt for attempt in attempts if attempt.status == "passed" and attempt.persisted == "broken"),
+        (attempt for attempt in attempts if attempt.role == "subject" and attempt.material_failure),
         None,
     )
     return RunResult(attempts=tuple(attempts), complete=complete, first_failure=first_failure)
