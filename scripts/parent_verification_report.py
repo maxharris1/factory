@@ -354,7 +354,7 @@ def _intent_snapshot(number: int, issue: dict, body: str) -> IntentSnapshot:
         raw = next(c["body"] for c in issue["comments"] if str(c.get("id")) == cid)
         brief = Comment(cid, "", raw, 0.0)
     evidence = criteria_evidence(
-        issue_key=str(number),
+        issue_key=f"#{number}",
         issue_url=None,
         brief=brief,
         issue_body=body,

@@ -324,7 +324,7 @@ Depends on: part 1
 def _snapshot(number: int, body: str, brief: str | None = None):
     comment = None if brief is None else Comment("1", "grok-bot", brief, 0.0)
     evidence = criteria_evidence(
-        issue_key=str(number), issue_url=None, brief=comment,
+        issue_key=f"#{number}", issue_url=None, brief=comment,
         issue_body=body, pr_body=None, ready_starts_review=False, limit=sys.maxsize, whole=True,
     )
     return freeze(evidence, exclusions=parse_intake(body, ()).out_of_scope)
@@ -357,7 +357,7 @@ def _add_ready(
             key, content = f"runs/{number}-{cid}-{req.id}.txt", f"{req.id} passed on {number}"
             data.setdefault("artifacts", []).append({"object_key": key, "content": content})
             made.append(EvidenceReceipt(**{
-                "issue_key": str(number), "intent_revision": snapshot.revision, "requirement_id": req.id,
+                "issue_key": f"#{number}", "intent_revision": snapshot.revision, "requirement_id": req.id,
                 "tested_head": head, "claim": "Criterion holds.", "observation": "1 passed.",
                 "environment": "local", "kind": "test-result", "object_key": key,
                 "sha256": hashlib.sha256(content.encode()).hexdigest(), "expires_at": None, **overrides,
@@ -1084,6 +1084,20 @@ def test_ready_receipt_verifies_against_dispatch_intent(run, body, brief):
     (ready,) = [step for step in json.loads(out)["trace"]["steps"] if step["stage"] == "ready"]
     assert (ready["evidence"], ready["gaps"]) == ("verified", [])
     assert ready["revisions"]["intent"] == dispatched.revision
+
+
+@pytest.mark.parametrize("issue_key,evidence,gap", [
+    ("#4", "verified", None),
+    ("4", "failed", "wrong-criterion"),
+], ids=["dispatch-source-key", "bare-number-key"])
+def test_ready_receipt_issue_key_matches_dispatch_source(run, issue_key, evidence, gap):
+    data = _nested_split_export()
+    _rebuild_ready(data, issue_key=issue_key)
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    (ready,) = [s for s in json.loads(out)["trace"]["steps"] if s["stage"] == "ready" and s["issue"] == 4]
+    assert ready["evidence"] == evidence
+    assert (gap in ready["gaps"]) if gap else ready["gaps"] == []
 
 
 def test_ready_receipt_frozen_without_exclusions_is_wrong_revision(run):
