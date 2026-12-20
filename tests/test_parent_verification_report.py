@@ -13,7 +13,9 @@ from lib.evidence.criteria import criteria_evidence
 from lib.feeder.template import parse_intake
 from lib.feeder_gates import parse_gate_lines
 from lib.evidence.receipt import EvidenceReceipt
-from lib.followups import slice_sections, split_dependencies, split_issue, split_parts
+from lib.followups import (
+    followup_addition, followup_issue, followup_marker, slice_sections, split_dependencies, split_issue, split_parts,
+)
 from lib.handoff import format_header
 from lib.handoff_check import HandoffDelta, ReusedReceiptRef, format_handoff_delta
 from lib.initiative_requirements import Initiative, Outcome, ProofMethod, Slice
@@ -105,18 +107,27 @@ def test_refuses_as_of_after_export(run):
     assert json.loads(out)["provenance"]["as_of"] == equal
 
 
+def _binding(**overrides):
+    return {
+        "verdict_comment_id": 304, "finding_id": "f-2", "outcome_id": "visible", "owner_id": "slice-banner-view",
+        "proof_id": "banner", "counterexample": "Text overflows on mobile.", **overrides,
+    }
+
+
 def test_as_of_filters_events(run):
     cutoff = "2026-11-30T12:00:00Z"
     boundary = "2026-11-30T12:00:00.000000+00:00"
     late = "2026-11-30T12:00:00.000001+00:00"
+    retained = {"created_at": boundary, "closed_at": boundary, "merged_at": boundary}
+    binding = _binding(pr=77, initiative_id="checkout-banner", intent_revision="0123456789abcdef", created_at=boundary)
     issue = {
         "number": 1, "created_at": "2026-11-29T12:00:00Z",
         "state": "closed", "reason": "completed", "closed_at": late, "merged_at": late,
-        "comments": [{"created_at": boundary}, {"created_at": late}],
+        "comments": [retained, {"created_at": late}],
     }
     data = _export(
         issues=[issue, {"number": 2, "created_at": late, "comments": [{"created_at": late}]}],
-        followups=[{"created_at": boundary, "observed_at": late}, {"closed_at": boundary, "merged_at": boundary}],
+        followups=[{**binding, "finding_id": "f-3", "observed_at": late}, binding],
         artifacts=[{"object_key": "runs/boundary.txt", "content": "", "observed_at": boundary}],
     )
     original = copy.deepcopy(data)
@@ -126,9 +137,9 @@ def test_as_of_filters_events(run):
         **original,
         "issues": [{
             **issue, "state": "open", "reason": None, "closed_at": None, "merged_at": None,
-            "comments": [{"created_at": boundary}],
+            "comments": [retained],
         }],
-        "followups": [{"closed_at": boundary, "merged_at": boundary}],
+        "followups": [binding],
     }
     assert excluded == 5
 
@@ -995,21 +1006,165 @@ def test_artifact_receipt_key_exception_is_json_field_only(run, form):
     assert run(_receipt_export(_receipt_delta(object_key=form))) == (2, "", "refused: unsafe-input\n")
 
 
-def test_runs_offline(run, monkeypatch):
+def _followup_export(*, addition=False, items=("1. [follow-up] f-2: Check narrow screens.",), **verdict):
+    data = _nested_split_export(parent_number=4)
+    data["provenance"]["source_kind"] = "redacted-tracker-export"
+    _issue_by_number(data, 4)["comments"].pop()
+    _add_verdict(
+        data, 4, 304, created_at="2026-11-29T06:30:00Z", verdict="REVISE", ac="unmet", pr_number=77,
+        body="- [blocking] f-1: Missing banner.\n\n" + "\n".join(items), **verdict,
+    )
+    args = ("acme/notes", 77, 1, "pr#77#comment-304", "304", items)
+    if addition:
+        _issue_by_number(data, 99)["comments"].append({"id": 501, "body": followup_addition(*args)})
+    else:
+        _, body = followup_issue(*args, risk="low")
+        data["issues"].append({"number": 100, "body": body})
+    data["followups"] = [_binding()]
+    _add_ready(data, 4, 204, created_at="2026-11-29T07:00:00Z", receipts=(), reused=(_reuse(data, 4, 104),))
+    _add_verdict(data, 4, 404, round_="2/3", pr_number=77, body="- [closed] f-1")
+    return data
+
+
+def test_followup_replay_full_lifecycle(run, monkeypatch):
     def blocked(*args, **kwargs):
         pytest.fail("unexpected network or database access")
 
     monkeypatch.delenv("ORCH_DB", raising=False)
     monkeypatch.setattr(socket, "socket", blocked)
     monkeypatch.setattr(sqlite3, "connect", blocked)
-    data = _nested_split_export()
-    data["provenance"]["source_kind"] = "redacted-tracker-export"
+    data = _followup_export()
     code, out, err = run(data)
     assert (code, err) == (0, "")
     trace = json.loads(out)["trace"]
     assert trace["first_gap"] is None
-    readies = [step for step in trace["steps"] if step["stage"] == "ready"]
-    assert [(step["issue"], step["evidence"]) for step in readies] == [(3, "verified"), (4, "verified"), (5, "verified")]
+    assert trace["promise"] == "issue#1"
+    steps = trace["steps"]
+    assert [(s["issue"], s["stage"]) for s in steps] == [
+        (1, "intake"), (1, "split"), (1, "plan"),
+        (2, "intake"), (2, "split"), (2, "plan"),
+        (3, "intake"), (3, "split"), (3, "ready"), (3, "verdict"),
+        (4, "intake"), (4, "split"), (4, "ready"), (4, "verdict"), (4, "followup"), (4, "ready"), (4, "verdict"),
+        (5, "intake"), (5, "split"), (5, "ready"), (5, "verdict"),
+    ]
+    assert steps[14] == {
+        "stage": "followup", "issue": 4, "source": "issue#100", "role": "reviewer", "evidence": "verified",
+        "gaps": [], "revisions": {
+            "intent": _issue_snapshot(_issue_by_number(data, 4)).revision,
+            "initiative": _initiative_revision(data["initiative"]),
+        },
+    }
+    assert [s["evidence"] for s in steps if s["stage"] == "ready"] == ["verified", "n/a", "verified", "verified"]
+    assert not re.search(r"[0-9a-f]{32,}", out)
+    assert "Text overflows" not in out and "Check narrow screens" not in out
+
+
+@pytest.mark.parametrize("addition", [False, True])
+def test_followup_marker_cutoff_and_source(run, addition):
+    data = _followup_export(addition=addition)
+    marker = _issue_by_number(data, 99)["comments"][0] if addition else _issue_by_number(data, 100)
+    marker["created_at"] = "2026-11-30T12:00:01Z"
+    _issue_by_number(data, 4)["comments"][1]["body"] += "\n" + followup_marker("304")
+    for args, index, source, gaps in [
+        (("--as-of", _AS_OF), 14, "pr#77#comment-304", ["followup-unfiled"]),
+        ((), None, "issue#99#comment-501" if addition else "issue#100", []),
+    ]:
+        code, out, err = run(data, *args)
+        assert (code, err) == (0, "")
+        trace = json.loads(out)["trace"]
+        assert trace["first_gap"] == index
+        step = trace["steps"][14]
+        assert (step["stage"], step["source"], step["gaps"]) == ("followup", source, gaps)
+
+
+def test_followup_prefers_lower_issue_then_body_over_comment(run):
+    data = _followup_export()
+    marker = followup_marker("304")
+    earlier = _issue_by_number(data, 99)
+    earlier.update(body=marker, comments=[{"id": 501, "body": marker}])
+    data["issues"].reverse()
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    assert json.loads(out)["trace"]["steps"][14]["source"] == "issue#99"
+
+
+@pytest.mark.parametrize("issue_pr,record_pr,gaps", [
+    (None, None, []), (77, None, []), (77, 77, []), (77, 88, ["followup-unbound:f-2"]),
+])
+def test_followup_pr_fallback(run, issue_pr, record_pr, gaps):
+    data = _followup_export()
+    leaf = _issue_by_number(data, 4)
+    del leaf["comments"][1]["pr_number"]
+    if issue_pr:
+        leaf["pr"] = {"number": issue_pr}
+    if record_pr:
+        data["followups"][0]["pr"] = record_pr
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    assert json.loads(out)["trace"]["steps"][14]["gaps"] == gaps
+
+
+@pytest.mark.parametrize("records", [
+    [], [_binding(observed_at="2026-11-30T12:00:01Z")], [_binding(initiative_id="other")],
+    [_binding(owner_id="slice-markup")], [_binding(outcome_id="unknown")], [_binding(proof_id="file")],
+    [_binding(intent_revision="stale")], [_binding(verdict_comment_id=404)], [_binding(pr=88)],
+])
+def test_followup_first_unbound_finding(run, records):
+    data = _followup_export()
+    data["followups"] = records
+    code, out, err = run(data, "--as-of", _AS_OF)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    assert trace["first_gap"] == 14
+    step = trace["steps"][14]
+    assert (step["stage"], step["evidence"], step["gaps"]) == ("followup", "missing", ["followup-unbound:f-2"])
+
+
+def test_followup_reports_only_unbound_items(run):
+    data = _followup_export(items=(
+        "1. [follow-up] **F-2**: Bound.",
+        "2. [follow-up] Missing id.",
+        "3. [follow-up] f-3: Unbound.",
+    ))
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    assert trace["first_gap"] == 14
+    assert trace["steps"][14]["gaps"] == ["followup-unbound", "followup-unbound:f-3"]
+
+
+def test_followup_without_initiative_needs_explicit_revisions(run):
+    data = _followup_export()
+    del data["initiative"]
+    assert run(data) == (2, "", "refused: invalid-export\n")
+    data["followups"][0].update(initiative_id="checkout-banner", intent_revision="0123456789abcdef")
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    assert trace["steps"][trace["first_gap"]]["gaps"] == ["no-initiative"]
+    assert trace["steps"][14]["gaps"] == ["followup-unbound:f-2"]
+    assert "initiative" not in trace["steps"][14]["revisions"]
+
+
+def test_uncounted_verdict_skips_followup(run):
+    data = _followup_export(role="builder")
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    assert "verdict-uncounted" in trace["steps"][trace["first_gap"]]["gaps"]
+    assert all(step["stage"] != "followup" for step in trace["steps"])
+
+
+@pytest.mark.parametrize("records", [
+    {}, ["invalid"], [_binding(extra="other")], [{k: v for k, v in _binding().items() if k != "proof_id"}],
+    [_binding(finding_id="bad")], [_binding(kind="unknown")], [_binding(pr=0)], [_binding(owner_id=[])],
+    [_binding(), _binding(verdict_comment_id="304")], [_binding(verdict_comment_id=999)],
+    [_binding(verdict_comment_id=True, pr=77)], [_binding(verdict_comment_id=" ", pr=77)],
+])
+def test_followup_invalid_export(run, records):
+    data = _nested_split_export()
+    data["followups"] = records
+    assert run(data) == (2, "", "refused: invalid-export\n")
 
 
 def test_plan_and_ready_receipts_replay_nested_lifecycle(run):

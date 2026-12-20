@@ -61,6 +61,20 @@ matches the latest ready head. A leaf without a verdict shows `no-verdict`.
 The [replay tests](../tests/test_parent_verification_report.py) show how a
 later ready can invalidate an approval at the selected cutoff.
 
+For each deferred finding, include a `followups[]` record with `verdict_comment_id`,
+`finding_id`, `outcome_id`, `owner_id`, `proof_id` and a redacted `counterexample`.
+The report defaults `repo` and `project_id` from provenance, `kind` to `material`,
+and `initiative_id` and `intent_revision` from the initiative. Supply both if
+the initiative is absent. The report infers `pr` from the verdict comment, then the
+issue's PR, then the issue number. Supply `pr` if the verdict is absent.
+
+After a counted verdict with follow-up items, the `followup` step cites the
+issue or comment carrying its marker. At the cutoff, `followup-unfiled` means
+the marker is missing. `followup-unbound:f-2` means the report could not
+[bind that finding](../lib/initiative_findings.py) to the current initiative.
+An item without a finding ID gets `followup-unbound`. The
+[replay tests](../tests/test_parent_verification_report.py) cover both gaps.
+
 Save `provenance.input_digest` and pass it back with `--digest` to check the
 same full export at any cutoff. The
 [export tests](../tests/test_parent_verification_report.py) cover both comment

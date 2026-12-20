@@ -19,7 +19,12 @@ from lib.evidence.receipt import EvidenceReceipt
 from lib.feeder.template import parse_intake
 from lib.followups import (
     _ALSO_GOAL,
+    _FINDING_ID,
+    _LEADING_TAG,
     _PARENT_GOAL,
+    followup_findings,
+    followup_marker,
+    has_marker,
     slice_sections,
     split_dependencies,
     split_marker,
@@ -29,6 +34,8 @@ from lib.followups import (
 )
 from lib.handoff import Handoff, HandoffError, matching_head, parse_comment
 from lib.handoff_check import DeltaValidation, validate_handoff_delta
+from lib.initiative_acceptance import intent_revision
+from lib.initiative_findings import DeferredFinding, FindingSource, assess
 from lib.initiative_requirements import (
     DesignAsset,
     Exclusion,
@@ -515,6 +522,83 @@ def _verdict_steps(
     return steps
 
 
+def _bound_followups(
+    export: dict, initiative: Initiative | None, verdict_prs: dict[str, tuple[int, int | None]],
+) -> set[tuple[str, str]]:
+    provenance = export["provenance"]
+    defaults = {"project_id": provenance["project_id"]}
+    if initiative:
+        defaults.update(initiative_id=initiative.id, intent_revision=intent_revision(initiative))
+    seen = set()
+    candidates = []
+    try:
+        for record in _seq(export.get("followups", [])):
+            if not isinstance(record, dict):
+                raise Refused("invalid-export")
+            fields = defaults | record
+            fields.pop("created_at", None)
+            fields.pop("observed_at", None)
+            cid = fields.pop("verdict_comment_id")
+            if _positive_int(cid):
+                cid = str(cid)
+            if not isinstance(cid, str):
+                raise Refused("invalid-export")
+            issue_number, verdict_pr = verdict_prs.get(cid, (None, None))
+            source = FindingSource(
+                repo=fields.pop("repo", provenance["repo"]),
+                pr=fields.pop("pr", verdict_pr or issue_number),
+                verdict_comment_id=cid,
+                finding_id=fields.pop("finding_id"),
+            )
+            if not all(isinstance(value, str) for value in fields.values()):
+                raise Refused("invalid-export")
+            finding = DeferredFinding(source, **fields)
+            key = cid, source.finding_id
+            if key in seen:
+                raise Refused("invalid-export")
+            seen.add(key)
+            if verdict_pr is not None and source.pr != verdict_pr:
+                continue
+            if initiative and finding.initiative_id == initiative.id:
+                candidates.append(finding)
+    except (KeyError, TypeError, ValueError):
+        raise Refused("invalid-export") from None
+    if not initiative:
+        return set()
+    return {
+        (result.finding.source.verdict_comment_id, result.finding.source.finding_id)
+        for result in assess(initiative, provenance["project_id"], candidates, exposures=())
+        if not result.missing
+    }
+
+
+def _followup_source(by_number: dict[int, dict], cid: str, verdict: dict) -> str | None:
+    marker = followup_marker(cid)
+    for number, issue in sorted(by_number.items()):
+        if has_marker(issue.get("body"), marker):
+            return f"issue#{number}"
+        for comment in issue.get("comments", []):
+            comment_id = comment.get("id")
+            if comment is verdict or comment_id is None or not str(comment_id).strip():
+                continue
+            if has_marker(comment.get("body"), marker):
+                return _comment_source(number, comment, str(comment_id))
+    return None
+
+
+def _followup_gaps(items: tuple[str, ...], cid: str, bound: set[tuple[str, str]]) -> set[str]:
+    gaps = set()
+    for item in items:
+        match = _FINDING_ID.match(_LEADING_TAG.sub("", item, count=1).lstrip())
+        if not match:
+            gaps.add("followup-unbound")
+            continue
+        finding_id = match.group(1).lower()
+        if (cid, finding_id) not in bound:
+            gaps.add(f"followup-unbound:{finding_id}")
+    return gaps
+
+
 def _match_part(body: str, plan_id: str, part_count: int) -> int | None:
     lines = {line.strip() for line in body.splitlines()}
     matched = [idx for idx in range(1, part_count + 1) if split_marker(plan_id, idx) in lines]
@@ -604,6 +688,13 @@ def replay(export: dict, *, now: int | None = None) -> dict:
     snapshots = {number: _intent_snapshot(number, by_number[number], bodies[number]) for number in tree_issues}
     intent_revs = {number: snapshot.revision for number, snapshot in snapshots.items()}
     plans_by_issue = {number: _handoff_comments(by_number[number], "plan") for number in tree_issues}
+    verdicts_by_issue = {number: _handoff_comments(issue, "verdict") for number, issue in by_number.items()}
+    verdict_prs = {
+        cid: (number, comment.get("pr_number") or (by_number[number].get("pr") or {}).get("number"))
+        for number, verdicts in verdicts_by_issue.items()
+        for cid, comment, _ in verdicts
+    }
+    bound = _bound_followups(export, initiative, verdict_prs)
     split_parents = {parent_of[number] for number in tree_issues if number != root}
     plan_lookup = {
         number: {cid: (comment, plan) for cid, comment, plan in plans}
@@ -700,7 +791,7 @@ def replay(export: dict, *, now: int | None = None) -> dict:
             steps.append(_step("plan", number, source, plan_revs, fields.get("role"), _plan_gaps(fields)))
 
         readies = _handoff_comments(by_number[number], "ready")
-        verdicts = _handoff_comments(by_number[number], "verdict")
+        verdicts = verdicts_by_issue[number]
         intent = {"intent": intent_revs[number]}
         if not readies and number not in split_parents:
             steps.append(_step("ready", number, f"issue#{number}", intent, None, ["no-ready"]))
@@ -709,7 +800,18 @@ def replay(export: dict, *, now: int | None = None) -> dict:
         verdict_steps = _verdict_steps(number, verdicts, snapshots[number], latest_head)
         timeline = [*zip(readies, ready_steps, strict=True), *zip(verdicts, verdict_steps, strict=True)]
         timeline.sort(key=lambda item: _comment_order(item[0][1]))
-        steps.extend(step for _, step in timeline)
+        for (cid, comment, handoff), step in timeline:
+            steps.append(step)
+            if step["stage"] != "verdict" or "verdict-uncounted" in step["gaps"]:
+                continue
+            items = followup_findings(handoff.body)
+            if not items:
+                continue
+            source = _followup_source(by_number, cid, comment)
+            missing = _followup_gaps(items, cid, bound)
+            if source is None:
+                missing.add("followup-unfiled")
+            steps.append(_step("followup", number, source or step["source"], split_revs, step["role"], sorted(missing)))
         if not verdicts and number not in split_parents:
             steps.append(_step("verdict", number, f"issue#{number}", intent, None, ["no-verdict"]))
 
