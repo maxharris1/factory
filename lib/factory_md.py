@@ -149,6 +149,10 @@ enabled. Unknown keys inside qa.exploration always count as exploration
 problems, and with strict=False exploration problems warn and disable only
 qa.exploration without turning qa off.
 
+qa.lane.prerequisites (issue #7254) optionally lists executable names
+under executables and repository-relative paths under boot_files. Both
+lists default to empty and together allow up to 16 items and 512 characters.
+
 qa.allocation selects the primary cloud runner per ticket (issue #5995).
 It takes a revision (an integer of at least 1) and weights, one {runner,
 weight} entry for each runner qa.runners names, each weight an integer from
@@ -281,6 +285,11 @@ QA_GATES = ("report", "block")
 QA_PROFILES = ("full-stack", "supabase", "none")
 QA_VIDEO = ("multi-step", "always", "never")
 QA_TRACE = ("on-failure", "always", "never")
+QA_EXECUTABLE_MAX_LENGTH = 64
+QA_BOOT_FILE_MAX_LENGTH = 160
+QA_PREREQUISITE_MAX_ITEMS = 16
+QA_PREREQUISITE_MAX_CHARS = 512
+_QA_PREREQUISITE_KEYS = {"executables", "boot_files"}
 _QA_KEYS = {
     "enabled",
     "gate",
@@ -338,11 +347,18 @@ class QaRunner:
 
 
 @dataclass(frozen=True)
+class QaLanePrerequisites:
+    executables: tuple[str, ...] = ()
+    boot_files: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class QaLane:
     boot: str
     base_url: str
     doctor: tuple[str, ...] = ()
     recover: str | None = None
+    prerequisites: QaLanePrerequisites = QaLanePrerequisites()
 
 
 @dataclass(frozen=True)
@@ -1623,10 +1639,83 @@ def _qa_runners(
     return tuple(runners[name] for name in names if name in runners)
 
 
+def valid_qa_executable(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) <= QA_EXECUTABLE_MAX_LENGTH
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", value) is not None
+    )
+
+
+def valid_qa_boot_file(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) <= QA_BOOT_FILE_MAX_LENGTH
+        and not value.startswith("-")
+        and re.fullmatch(r"[A-Za-z0-9._/-]+", value) is not None
+        and all(part not in ("", ".", "..") for part in value.split("/"))
+    )
+
+
+def validate_qa_prerequisites(value: object, *, field: str = "qa.lane.prerequisites") -> list[str]:
+    if not isinstance(value, QaLanePrerequisites):
+        return [f"{field} must be a QaLanePrerequisites instance"]
+    if not isinstance(value.executables, tuple) or not isinstance(value.boot_files, tuple):
+        return [f"{field}.executables and {field}.boot_files must be tuples"]
+    if len(value.executables) + len(value.boot_files) > QA_PREREQUISITE_MAX_ITEMS:
+        return [f"{field} allows at most {QA_PREREQUISITE_MAX_ITEMS} items in total"]
+    errors = []
+    chars = 0
+    for key, items, valid, rule, limit in (
+        ("executables", value.executables, valid_qa_executable, "an executable name", QA_EXECUTABLE_MAX_LENGTH),
+        ("boot_files", value.boot_files, valid_qa_boot_file, "a repo-relative file path", QA_BOOT_FILE_MAX_LENGTH),
+    ):
+        seen: set[str] = set()
+        for index, item in enumerate(items):
+            if not valid(item):
+                errors.append(f"{field}.{key}[{index}] must be {rule} of at most {limit} characters")
+            elif item in seen:
+                errors.append(f"{field}.{key}[{index}] is a duplicate")
+            else:
+                seen.add(item)
+                chars += len(item)
+    if chars > QA_PREREQUISITE_MAX_CHARS:
+        errors.append(f"{field} allows at most {QA_PREREQUISITE_MAX_CHARS} characters in total")
+    return errors
+
+
+def _qa_lane_prerequisites(lane: dict, problems: list[Finding], unknown: str) -> QaLanePrerequisites:
+    field = "qa.lane.prerequisites"
+    raw = lane.get("prerequisites", {})
+    if not isinstance(raw, dict):
+        problems.append(Finding("error", f"{field} must be a mapping"))
+        return QaLanePrerequisites()
+    if len(raw) <= QA_PREREQUISITE_MAX_ITEMS and all(
+        isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_]{1,64}", key) for key in raw
+    ):
+        problems.extend(_unknown(raw, _QA_PREREQUISITE_KEYS, field, unknown))
+    else:
+        problems.append(Finding(unknown, f"unknown field in {field}"))
+    values = {}
+    for key in sorted(_QA_PREREQUISITE_KEYS):
+        items = raw.get(key, [])
+        if not isinstance(items, list):
+            problems.append(Finding("error", f"{field}.{key} must be a list"))
+        elif len(items) > QA_PREREQUISITE_MAX_ITEMS:
+            problems.append(Finding("error", f"{field}.{key} allows at most {QA_PREREQUISITE_MAX_ITEMS} items"))
+        else:
+            values[key] = tuple(items)
+    prerequisites = QaLanePrerequisites(**values)
+    problems.extend(Finding("error", message) for message in validate_qa_prerequisites(prerequisites))
+    return prerequisites
+
+
 def _qa_lane(
     value: object, required: bool, problems: list[Finding], unknown: str = "error"
 ) -> QaLane | None:
-    lane = _qa_mapping(value, "qa.lane", {"boot", "doctor", "recover", "base_url"}, problems, unknown)
+    keys = {"boot", "doctor", "recover", "base_url", "prerequisites"}
+    lane = _qa_mapping(value, "qa.lane", keys, problems, unknown)
+    prerequisites = _qa_lane_prerequisites(lane, problems, unknown)
     boot = _qa_text(lane.get("boot"), "qa.lane.boot", problems)
     recover = _qa_text(lane.get("recover"), "qa.lane.recover", problems)
     doctor = _qa_list(lane.get("doctor"), "qa.lane.doctor", _is_filled, "a non-empty string", problems)
@@ -1638,7 +1727,7 @@ def _qa_lane(
             problems.append(Finding("error", f"missing required field 'qa.lane.{key}'"))
     if boot is None or not isinstance(base_url, str):
         return None
-    return QaLane(boot=boot, base_url=base_url, doctor=doctor, recover=recover)
+    return QaLane(boot=boot, base_url=base_url, doctor=doctor, recover=recover, prerequisites=prerequisites)
 
 
 def _qa_mapping(
