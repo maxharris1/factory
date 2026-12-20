@@ -2388,7 +2388,7 @@ class QaWorker:
             if first:
                 with self.queue.connect() as connection:
                     persistent_spent = self._spent_recipients(connection, self.queue.now())
-                    unusable, unusable_gate = self._pre_launch_unusable(
+                    unusable, refusal = self._pre_launch_unusable(
                         connection, job, plan, runner, self.queue.now(), spent=persistent_spent
                     )
                 # A replayed launch may already have an agent; moving it off an unusable runner would orphan it.
@@ -2399,7 +2399,7 @@ class QaWorker:
                     if holds:
                         unusable = None
                 if unusable is not None:
-                    launch_refusals[runner] = _Refusal(unusable, unusable_gate)
+                    launch_refusals[runner] = refusal or _Refusal(unusable)
                     recipient = self.shares_usage_with.get(runner)
                     # A backoff from this account's usage refusal must requeue as UsageLimit so the job yields.
                     usage_backoff = unusable == "backoff" and recipient is not None and (
@@ -2565,7 +2565,7 @@ class QaWorker:
     def _pre_launch_unusable(
         self, connection: sqlite3.Connection, job: Job, plan: RunPlan, runner: str, now: float, *,
         spent: frozenset[str],
-    ) -> tuple[MoveReason | None, RequeueGate | None]:
+    ) -> tuple[MoveReason | None, _Refusal | None]:
         """A refusal an earlier launch recorded this cycle must stop later launches: every claimable job
         is reserved before any launches."""
         assignment = plan.detail.assignment
@@ -2574,10 +2574,12 @@ class QaWorker:
                 return "unconfigured", None
             return self._pre_plan_ineligible_reason(connection, job, runner, now, spent=spent), None
         if (gate := _backoff_gate(connection, job.request.repo, runner, now)) is not None:
-            return "circuit-open" if _circuit_open(connection, job.request.repo, runner) else "backoff", gate
+            repo = job.request.repo
+            routing_reason: MoveReason = "circuit-open" if _circuit_open(connection, repo, runner) else "backoff"
+            return routing_reason, _Refusal(_backoff_reason(connection, repo, runner, gate), gate)
         recipient = self.shares_usage_with.get(runner)
         if recipient is not None and (until := self._usage_limited_until.get(recipient, 0.0)) > now:
-            return "shared-account-limit", RequeueGate(scope="account", until=until)
+            return "shared-account-limit", _Refusal("shared-account-limit", RequeueGate(scope="account", until=until))
         return None, None
 
     def _may_hold_agent(self, row: LaneRow, runner: str) -> bool | None:
@@ -4294,7 +4296,7 @@ class QaWorker:
             return _Refusal("shared-account-limit", RequeueGate(scope="account", until=until if until > now else None))
         gate = _backoff_gate(connection, job.request.repo, runner, now)
         if gate is not None:
-            return _Refusal("circuit-open" if _circuit_open(connection, job.request.repo, runner) else "backoff", gate)
+            return _Refusal(_backoff_reason(connection, job.request.repo, runner, gate), gate)
         limit = self._paused(connection, runner, qa, now)
         if limit is not None:
             return _Refusal("paused", RequeueGate(scope="account", until=limit.until))
@@ -5392,6 +5394,18 @@ def _circuit_open(connection: sqlite3.Connection, repo: str, runner: str) -> boo
     return row is not None and row[0] >= CIRCUIT_THRESHOLD
 
 
+def _backoff_reason(
+    connection: sqlite3.Connection, repo: str, runner: str, gate: RequeueGate
+) -> Literal["circuit-open", "backoff"]:
+    if gate["scope"] == "project":
+        return "circuit-open"
+    circuit = connection.execute(
+        "SELECT 1 FROM qa_runner_failures WHERE repo = ? AND runner = ? AND failures >= ? AND paused_until IS NULL",
+        (repo.lower(), runner, CIRCUIT_THRESHOLD),
+    ).fetchone()
+    return "circuit-open" if circuit else "backoff"
+
+
 def _format_unserved_reasons(
     reasons: Mapping[str, MoveReason], gates: Mapping[str, RequeueGate] | None = None
 ) -> str:
@@ -5436,6 +5450,11 @@ def _record_runner_moved_event(
     )
 
 
+def _unserved_observation_key(payload: Mapping) -> tuple[object, ...]:
+    scopes = {name: gate["scope"] for name, gate in payload.get("gates", {}).items()}
+    return payload.get("assigned"), payload.get("stage"), payload.get("reasons"), scopes
+
+
 def _record_unserved_event(
     connection: sqlite3.Connection,
     job: Job,
@@ -5463,13 +5482,18 @@ def _record_unserved_event(
     latest = connection.execute(
         """
         SELECT event, detail FROM job_events
-        WHERE job_id = ? AND event IN ('qa-unserved', 'qa-runner-moved', 'qa-requeued')
+        WHERE job_id = ? AND (event IN ('qa-unserved', 'qa-runner-moved') OR (event = 'qa-requeued' AND ?))
         ORDER BY id DESC LIMIT 1
         """,
-        (job.id,),
+        (job.id, gates is None),
     ).fetchone()
-    if latest is not None and latest["event"] == "qa-unserved" and latest["detail"] == payload:
-        return False
+    if latest is not None and latest["event"] == "qa-unserved":
+        if latest["detail"] == payload:
+            return False
+        if gates is not None:
+            previous = _bounded_unserved(latest["detail"])
+            if previous is not None and _unserved_observation_key(previous) == _unserved_observation_key(data):
+                return False
     connection.execute(
         """
         INSERT INTO job_events (job_id, repo, ticket_id, action, recipient, event, detail, recorded_at)
