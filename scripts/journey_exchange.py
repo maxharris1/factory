@@ -14,10 +14,12 @@ import secrets
 import stat
 import subprocess
 import sys
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+import time
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
+from typing import Literal
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
@@ -25,6 +27,7 @@ if __name__ == "__main__":
 
 from lib import journey_assessment, journey_case, journey_challenge, journey_run
 from lib.brief import journey_verifier
+from lib.project_identity import ProjectIdentityRegistry, RepoBinding
 from lib.qa_trial_readiness import _GROUPED_SHA1, _GROUPED_SHA256, _UNGROUPED_HEX
 from scripts import journey_verify
 from scripts import parent_verification_report as report
@@ -223,6 +226,26 @@ class BoundSubmission:
     proofs: Mapping[str, bytes]
     proof_digests: Mapping[str, str]
     target_digests: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class ObligationCredit:
+    obligation: str
+    credited: bool
+    unverified: Literal["simulated"] | None
+
+
+@dataclass(frozen=True)
+class ReplayOutcome:
+    outcome: journey_verify.EntryOutcome
+    credits: tuple[ObligationCredit, ...]
+    simulated: tuple[str, ...]
+    result: journey_run.RunResult
+    rehearsal: Literal[True] = field(default=True, init=False)
+
+    @property
+    def verdict(self) -> str:
+        return self.outcome.verdict
 
 
 def _apply_arm_order(
@@ -1309,6 +1332,381 @@ def bound_to_record(bound: BoundSubmission) -> dict[str, object]:
     }
     report.check_output(json.dumps(record, sort_keys=True, indent=2, allow_nan=False))
     return record
+
+
+def _strip_proof(state: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType(
+        {key: journey_run._freeze_value(value) for key, value in state.items() if key != "proof"}
+    )
+
+
+class _ReplaySession:
+    def __init__(self, run: BoundRun, proofs: Mapping[str, bytes]) -> None:
+        self._run = run
+        self._proofs = proofs
+        self._reads = 0
+        self._step_index = 0
+
+    def reset(self) -> None:
+        return None
+
+    def read_state(self) -> Mapping[str, object]:
+        state = self._run.before if self._reads == 0 else self._run.after
+        self._reads += 1
+        return {key: value for key, value in state.items() if key != "proof"}
+
+    def perform(self, step: str) -> journey_run.Effect:
+        if self._step_index >= len(self._run.steps):
+            raise journey_run.Unavailable("observation")
+        bound_step = self._run.steps[self._step_index]
+        self._step_index += 1
+        if bound_step.step != step:
+            raise journey_run.Unavailable("observation")
+        artifact = self._proofs.get(bound_step.proof)
+        if artifact is None:
+            raise journey_run.Unavailable("observation")
+        return journey_run.Effect(
+            kind=bound_step.kind,
+            observed=bound_step.observed,
+            artifact=artifact,
+            failed=bound_step.failed,
+        )
+
+    def release(self) -> None:
+        return None
+
+
+class _ReplayAdapter:
+    name = "replay"
+    isolated = True
+
+    def __init__(self, bound: BoundSubmission, plan: journey_challenge.Plan) -> None:
+        self.effects = journey_run._allowed_effects(plan)
+        self._base = bound.base
+        self._head = bound.head
+        self._proofs = bound.proofs
+        self._arms_by_steps = {arm.steps: arm.id for arm in plan.challenge.arms}
+        self._runs: dict[tuple[str, str, int], BoundRun] = {
+            (run.role, run.arm_id, run.attempt): run for run in bound.runs
+        }
+        self._counts: dict[tuple[str, str], int] = {}
+
+    def open(
+        self,
+        target: journey_run.Target,
+        fixtures: frozenset[str],
+        brief: journey_run.VerifierBrief,
+    ) -> _ReplaySession:
+        if target.revision == self._head:
+            role = "head"
+        elif target.revision == self._base:
+            role = "base"
+        else:
+            raise journey_run.Unavailable("observation")
+        arm_id = self._arms_by_steps.get(brief.arm.steps)
+        if arm_id is None:
+            raise journey_run.Unavailable("observation")
+        key = (role, arm_id)
+        attempt = self._counts.get(key, 0) + 1
+        self._counts[key] = attempt
+        run = self._runs.get((role, arm_id, attempt))
+        if run is None or run.revision != target.revision:
+            raise journey_run.Unavailable("observation")
+        return _ReplaySession(run, self._proofs)
+
+
+def _delivery_run_clean(
+    plan: journey_challenge.Plan,
+    result: journey_run.RunResult,
+    outcome: journey_verify.EntryOutcome,
+) -> bool:
+    if outcome.verdict == "supported":
+        return True
+    assessment = result.assessment
+    if (
+        result.rejected
+        or not result.complete
+        or assessment is None
+        or assessment.refused
+        or not assessment.findings
+        or result.first_failure is not None
+    ):
+        return False
+    subject_attempts = [attempt for attempt in result.attempts if attempt.role == "subject"]
+    if not subject_attempts or not all(attempt.status == "passed" for attempt in result.attempts):
+        return False
+    for attempt in subject_attempts:
+        if (
+            attempt.material_failure
+            or attempt.persisted == "broken"
+            or any(effect.failed for effect in attempt.effects)
+            or not attempt.artifacts
+            or any(
+                artifact.status != "verified" or artifact.verification.status != "verified"
+                for artifact in attempt.artifacts
+            )
+        ):
+            return False
+        if plan.challenge.writes and plan.transition.adds is not None:
+            before_count = None if attempt.before is None else attempt.before.get("persisted_count")
+            after_count = None if attempt.after is None else attempt.after.get("persisted_count")
+            if (
+                type(before_count) is not int
+                or type(after_count) is not int
+                or after_count != before_count + plan.transition.adds
+            ):
+                return False
+    return all(finding.status == "simulated" for finding in assessment.findings)
+
+
+def _audit_submitted_runs(
+    bound: BoundSubmission,
+    case: journey_case.JourneyCase,
+    plan: journey_challenge.Plan,
+    *,
+    allowed: frozenset[str],
+    run_env: journey_run.RunEnvironment,
+    existing_attempts: tuple[journey_run.Attempt, ...] = (),
+) -> tuple[journey_run.Attempt, ...]:
+    arm_order = {arm.id: idx for idx, arm in enumerate(journey_run._ordered_arms(plan.challenge.arms))}
+    ordered_runs = sorted(
+        bound.runs,
+        key=lambda run: (0 if run.role == "head" else 1, arm_order.get(run.arm_id, len(arm_order)), run.attempt),
+    )
+    recorded: set[tuple[str, str, int, str]] = {
+        ("head" if attempt.role == "subject" else "base", attempt.arm, attempt.index, attempt.status)
+        for attempt in existing_attempts
+    }
+    baseline: object = journey_run._UNSET
+    for attempt in existing_attempts:
+        if attempt.before is not None:
+            baseline = journey_run._snapshot_state(attempt.before)
+            break
+
+    persisted: journey_run.PersistedStatus | None = (
+        "unproven" if (plan.challenge.writes and plan.transition.adds is not None) else None
+    )
+
+    def make_attempt(
+        run: BoundRun,
+        status: journey_run.AttemptStatus,
+        before: Mapping[str, object],
+        *,
+        steps: tuple[str, ...] = (),
+        effects: tuple[journey_run.Effect, ...] = (),
+    ) -> journey_run.Attempt:
+        role: journey_run.AttemptRole = "subject" if run.role == "head" else "base"
+        if role == "base":
+            phase: journey_run.AttemptPhase = "base"
+        elif run.attempt > 1:
+            phase = "reproduction"
+        else:
+            phase = "control" if run.arm_role == "control" else "challenge"
+        return journey_run.Attempt(
+            arm=run.arm_id,
+            role=role,
+            phase=phase,
+            index=run.attempt,
+            steps=steps,
+            effects=effects,
+            elapsed_seconds=0.0,
+            status=status,
+            revision=run.revision,
+            intent_revision=case.revision,
+            environment=run_env,
+            before=before,
+            after=None,
+            artifacts=(),
+            unavailable=(),
+            persisted=persisted,
+            material_failure=False,
+        )
+
+    violations: list[journey_run.Attempt] = []
+    for run in ordered_runs:
+        before_frozen = _strip_proof(run.before)
+        before_snapshot = journey_run._snapshot_state(before_frozen)
+        if baseline is journey_run._UNSET:
+            baseline = before_snapshot
+        elif before_snapshot != baseline:
+            key = (run.role, run.arm_id, run.attempt, "reset-unconfirmed")
+            if key not in recorded:
+                violations.append(make_attempt(run, "reset-unconfirmed", before_frozen))
+                recorded.add(key)
+
+        steps_done: list[str] = []
+        effects_done: list[journey_run.Effect] = []
+        for step in run.steps:
+            steps_done.append(step.step)
+            effects_done.append(journey_run.Effect(step.kind, step.observed, failed=step.failed))
+            if step.kind not in allowed:
+                key = (run.role, run.arm_id, run.attempt, "unsafe-effect")
+                if key not in recorded:
+                    violations.append(
+                        make_attempt(
+                            run,
+                            "unsafe-effect",
+                            before_frozen,
+                            steps=tuple(steps_done),
+                            effects=tuple(effects_done),
+                        )
+                    )
+                    recorded.add(key)
+                break
+    return tuple(violations)
+
+
+def replay_submission(
+    bound: BoundSubmission,
+    *,
+    out_dir: Path | str,
+    clock: Callable[[], float] = time.monotonic,
+    now: Callable[[], int] = lambda: int(time.time()),
+) -> ReplayOutcome:
+    if bound.project == journey_verify.CONTROL_PROJECT:
+        raise Refused("synthetic-control")
+    entry = bound.verified.entry
+    candidate = entry.candidate
+    case, plan = candidate.case, candidate.challenge
+    if (
+        entry.status != "eligible"
+        or case is None
+        or plan is None
+        or candidate.intent is None
+        or candidate.base is None
+        or candidate.head is None
+        or candidate.builder is None
+    ):
+        raise Refused("invalid-batch")
+
+    out = journey_verify.validate_out_dir(out_dir)
+
+    sealed_env = bound.verified.view.environment
+    case_deps = tuple(sorted(set(case.dependencies)))
+    simulated = tuple(
+        dep
+        for dep in case_deps
+        if dep in sealed_env.simulated or bound.report.fidelity.get(dep) == "simulated"
+    )
+    simulated_set = set(simulated)
+    missing = tuple(
+        dep
+        for dep in case_deps
+        if bound.report.fidelity.get(dep) not in ("real", "simulated")
+        or (dep not in sealed_env.permitted and dep not in sealed_env.simulated)
+    )
+    missing_set = set(missing)
+    permitted = tuple(dep for dep in case_deps if dep not in simulated_set and dep not in missing_set)
+    fixtures = tuple(sorted(plan.challenge.fixtures))
+    allowed = journey_run._allowed_effects(plan)
+    run_env = journey_run.RunEnvironment(
+        adapter=_ReplayAdapter.name,
+        permitted=permitted,
+        simulated=simulated,
+        fixtures=fixtures,
+    )
+
+    if missing:
+        violations = _audit_submitted_runs(
+            bound,
+            case,
+            plan,
+            allowed=allowed,
+            run_env=run_env,
+        )
+        reasons = tuple(sorted({"missing-dependency", *(attempt.status for attempt in violations)}))
+        outcome = journey_verify.EntryOutcome(
+            verdict=f"unavailable({','.join(missing)})",
+            completed=False,
+            complete=False,
+            unavailable=missing,
+            incomplete_reasons=reasons,
+        )
+        rehearsed = bool(simulated_set) or not case.dependencies
+        credits = tuple(
+            ObligationCredit(
+                obligation=obligation.id,
+                credited=False,
+                unverified=(
+                    "simulated"
+                    if (
+                        (obligation.dependency in simulated_set)
+                        if obligation.dependency is not None
+                        else rehearsed
+                    )
+                    else None
+                ),
+            )
+            for obligation in bound.verified.view.obligations
+        )
+        return ReplayOutcome(
+            outcome=outcome,
+            credits=credits,
+            simulated=simulated,
+            result=journey_run.RunResult(attempts=violations, complete=False),
+        )
+
+    store = journey_verify.FileStore(out / "artifacts")
+    view, _ = journey_case.blind(
+        case,
+        journey_case.Environment(
+            permitted=permitted,
+            simulated=simulated,
+            fixtures=fixtures,
+        ),
+        journey_case.Claims(),
+    )
+
+    projects = ProjectIdentityRegistry.from_bindings((RepoBinding(candidate.project, candidate.repo),))
+    request = journey_run.RunRequest(
+        case=case,
+        view=view,
+        plan=plan,
+        subject=journey_case.Subject(candidate.repo, candidate.base, candidate.head),
+        projects=projects,
+        adapter=_ReplayAdapter.name,
+        verifier=bound.verifier,
+        author=candidate.builder,
+        clock=clock,
+        snapshot=candidate.intent,
+        store=store,
+        now=now,
+    )
+    registry = journey_run.Registry.from_adapters((_ReplayAdapter(bound, plan),))
+    result = journey_run.run(request, registry)
+    if not result.rejected:
+        violations = _audit_submitted_runs(
+            bound,
+            case,
+            plan,
+            allowed=allowed,
+            run_env=run_env,
+            existing_attempts=result.attempts,
+        )
+        if violations:
+            result = replace(result, attempts=(*result.attempts, *violations), complete=False)
+    outcome = journey_verify._map_run_result(result)
+
+    clean_delivery = _delivery_run_clean(plan, result, outcome)
+    credits_list: list[ObligationCredit] = []
+    for obligation in view.obligations:
+        credited = clean_delivery and journey_case.credits(
+            view,
+            journey_case.Evidence(obligation.id, simulated=obligation.simulated, claim="delivered"),
+        )
+        credits_list.append(
+            ObligationCredit(
+                obligation=obligation.id,
+                credited=credited,
+                unverified="simulated" if (not credited and obligation.simulated) else None,
+            )
+        )
+    return ReplayOutcome(
+        outcome=outcome,
+        credits=tuple(credits_list),
+        simulated=simulated,
+        result=result,
+    )
 
 
 def _read_batch(args: argparse.Namespace) -> journey_verify.Batch:
