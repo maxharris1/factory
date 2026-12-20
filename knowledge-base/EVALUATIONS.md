@@ -124,6 +124,14 @@ precedence, a merge leaves the outcome `unknown`, and unmerged work remains
 `unfinished`. Later observations through the cutoff appear only as corrections.
 The [boundary tests](../tests/test_eval_parent_cohort.py) cover both clocks.
 
+Use [reconcile_cohort](../lib/journey_parent_export.py) offline with the frozen
+register digest and one promise per enrolled or challenge parent. It scores
+deliberately selected challenges separately. A journey audit after the deadline
+but by `as_of` can change the current assessment while the seven-day score
+stays fixed. A merged parent can be `unknown` in the cohort with `no-run` for
+the journey and `missing_proof` for the promise. The [reconciliation tests](../tests/test_journey_parent_export.py)
+cover these distinctions, retry and report deduplication, and revision drift.
+
 The [cohort report](../lib/eval_parent_cohort.py) divides verified parents by
 all enrolled parents. For audit coverage, count mature parents with a claimed
 pass by their deadline. The numerator counts those with either audit result

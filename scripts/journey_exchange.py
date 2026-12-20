@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import fcntl
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -14,6 +17,7 @@ import sys
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import MappingProxyType
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
@@ -45,6 +49,11 @@ _ASSIGNMENT_KEYS = _ASSIGNMENT_STR_KEYS | frozenset({"verify_skill_digest", "env
 _ENVIRONMENT_KEYS = frozenset({"permitted", "simulated", "fixtures"})
 _TARGET_KEYS = frozenset({"role", "revision", "source_digest"})
 _ARM_SPEC_KEYS = frozenset({"id", "role"})
+_RUN_KEYS = frozenset({"target", "source_digest", "arm", "attempt", "before", "after", "steps"})
+_STEP_KEYS = frozenset({"step", "kind", "observed", "failed", "proof"})
+_PROOF_KEYS = frozenset({"sha256", "content_base64"})
+_MAX_ATTEMPT = max(journey_run.ATTEMPTS_PER_ARM, journey_assessment.REPEATS)
+_MAX_SNAPSHOT_DEPTH = 64
 _RAW_SHA1 = re.compile(r"[0-9a-f]{40}")
 _RAW_SHA256 = re.compile(r"[0-9a-f]{64}")
 _MIN_SHA_HEX_LEAK = 7
@@ -174,6 +183,30 @@ class VerifiedAssignment:
     view: journey_case.VerifierView
     blinded_plan: journey_challenge.Plan
     targets: dict[str, dict[str, str]]
+
+
+@dataclass(frozen=True)
+class BoundStep:
+    step: str
+    kind: str
+    observed: str
+    failed: bool
+    proof: str
+
+
+@dataclass(frozen=True)
+class BoundRun:
+    target: str
+    role: str
+    revision: str
+    source_digest: str
+    arm_ref: str
+    arm_id: str
+    arm_role: str
+    attempt: int
+    before: Mapping[str, object]
+    after: Mapping[str, object]
+    steps: tuple[BoundStep, ...]
 
 
 def _apply_arm_order(
@@ -795,6 +828,271 @@ def verify_report(verified: VerifiedAssignment, envelope: Mapping[str, object]) 
         return journey_verifier.read_report(verified.view, verified.blinded_plan, raw_report)
     except (journey_verifier.ReportError, TypeError):
         raise Refused("invalid-report") from None
+
+
+def _valid_proof_ref(value: object) -> bool:
+    return isinstance(value, str) and bool(value) and journey_verifier._PROOF_REF.fullmatch(value) is not None
+
+
+def _freeze_mapping(value: Mapping[object, object], *, _depth: int = 0) -> Mapping[str, object]:
+    if _depth > _MAX_SNAPSHOT_DEPTH:
+        raise Refused("invalid-runs")
+    frozen: dict[str, object] = {}
+    for key, child in value.items():
+        if not isinstance(key, str):
+            raise Refused("invalid-runs")
+        frozen[key] = _freeze_json_value(child, _depth=_depth + 1)
+    return MappingProxyType(frozen)
+
+
+def _freeze_json_value(value: object, *, _depth: int = 0) -> object:
+    if _depth > _MAX_SNAPSHOT_DEPTH:
+        raise Refused("invalid-runs")
+    if value is None or type(value) is bool or type(value) is int or isinstance(value, str):
+        return value
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise Refused("invalid-runs")
+        return value
+    if isinstance(value, Mapping):
+        return _freeze_mapping(value, _depth=_depth)
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_json_value(item, _depth=_depth + 1) for item in value)
+    raise Refused("invalid-runs")
+
+
+def _validate_state_snapshot(value: object) -> Mapping[str, object]:
+    if not isinstance(value, Mapping):
+        raise Refused("invalid-runs")
+    if "persisted_count" in value:
+        count = value["persisted_count"]
+        if type(count) is not int or count < 0:
+            raise Refused("invalid-runs")
+    try:
+        return _freeze_mapping(value)
+    except RecursionError:
+        raise Refused("invalid-runs") from None
+
+
+def _validate_bound_step(raw_step: object) -> BoundStep:
+    if not isinstance(raw_step, Mapping):
+        raise Refused("invalid-runs")
+    step_keys = set(raw_step.keys())
+    if not all(isinstance(k, str) for k in step_keys) or (step_keys - _STEP_KEYS):
+        raise Refused("invalid-runs")
+    if "proof" not in raw_step:
+        raise Refused("missing-source-bytes")
+    if step_keys != _STEP_KEYS:
+        raise Refused("invalid-runs")
+
+    step_text, kind, raw_observed, failed, proof = (
+        raw_step["step"], raw_step["kind"], raw_step["observed"], raw_step["failed"], raw_step["proof"],
+    )
+    if not isinstance(step_text, str) or not step_text:
+        raise Refused("invalid-runs")
+    if not isinstance(kind, str) or kind not in journey_run.SAFE_EFFECTS:
+        raise Refused("invalid-runs")
+    if (
+        not isinstance(raw_observed, str)
+        or len(raw_observed) > journey_verifier.MAX_TEXT_CHARS
+        or not raw_observed.isprintable()
+    ):
+        raise Refused("invalid-runs")
+    observed = raw_observed.strip()
+    if not observed:
+        raise Refused("invalid-runs")
+    if type(failed) is not bool:
+        raise Refused("invalid-runs")
+    if proof is None:
+        raise Refused("missing-source-bytes")
+    if not isinstance(proof, str):
+        raise Refused("invalid-runs")
+    if not proof.strip():
+        raise Refused("missing-source-bytes")
+    if not _valid_proof_ref(proof):
+        raise Refused("invalid-runs")
+    return BoundStep(step=step_text, kind=kind, observed=observed, failed=failed, proof=proof)
+
+
+def _validate_runs(
+    verified: VerifiedAssignment,
+    raw_runs: object,
+    *,
+    other_source_digests: Iterable[str] = (),
+) -> tuple[BoundRun, ...]:
+    if raw_runs is None:
+        raise Refused("missing-source-bytes")
+    if not isinstance(raw_runs, (list, tuple)) or isinstance(other_source_digests, (str, bytes)):
+        raise Refused("invalid-runs")
+    if not raw_runs:
+        raise Refused("missing-source-bytes")
+
+    other_digests = {
+        norm for digest in other_source_digests if (norm := _normalize_sha256(digest)) is not None
+    }
+    sealed_arms = verified.assignment["arms"]
+    plan_arms_by_ref = {arm.id: arm for arm in verified.blinded_plan.challenge.arms}
+    raw_revisions = {"base": verified.entry.candidate.base, "head": verified.entry.candidate.head}
+
+    bound_runs: list[BoundRun] = []
+    seen_keys: set[tuple[str, str, int]] = set()
+    seen_targets: set[str] = set()
+
+    for raw_run in raw_runs:
+        if not isinstance(raw_run, Mapping):
+            raise Refused("invalid-runs")
+        run_keys = set(raw_run.keys())
+        if not all(isinstance(k, str) for k in run_keys) or (run_keys - _RUN_KEYS):
+            raise Refused("invalid-runs")
+        if "source_digest" not in raw_run:
+            raise Refused("missing-source-bytes")
+        if run_keys != _RUN_KEYS:
+            raise Refused("invalid-runs")
+
+        target = raw_run["target"]
+        if not isinstance(target, str) or target not in TARGET_LABELS or target not in verified.targets:
+            raise Refused("invalid-runs")
+
+        raw_digest = raw_run["source_digest"]
+        if raw_digest is None:
+            raise Refused("missing-source-bytes")
+        if not isinstance(raw_digest, str):
+            raise Refused("invalid-runs")
+        normalized_digest = _normalize_sha256(raw_digest)
+        if normalized_digest is None:
+            raise Refused("missing-source-bytes")
+
+        target_spec = verified.targets[target]
+        expected_digest = target_spec["source_digest"]
+        if normalized_digest != expected_digest:
+            other_target_digests = {
+                spec["source_digest"] for label, spec in verified.targets.items() if label != target
+            }
+            if normalized_digest in other_target_digests or normalized_digest in other_digests:
+                raise Refused("swapped-submission")
+            raise Refused("missing-source-bytes")
+
+        arm_ref = raw_run["arm"]
+        if not isinstance(arm_ref, str) or arm_ref not in sealed_arms or arm_ref not in plan_arms_by_ref:
+            raise Refused("invalid-runs")
+        attempt = raw_run["attempt"]
+        if type(attempt) is not int or attempt < 1 or attempt > _MAX_ATTEMPT:
+            raise Refused("invalid-runs")
+        run_key = (target, arm_ref, attempt)
+        if run_key in seen_keys:
+            raise Refused("invalid-runs")
+        seen_keys.add(run_key)
+
+        before = _validate_state_snapshot(raw_run["before"])
+        after = _validate_state_snapshot(raw_run["after"])
+
+        raw_steps = raw_run["steps"]
+        if not isinstance(raw_steps, (list, tuple)) or not raw_steps:
+            raise Refused("invalid-runs")
+        bound_steps = tuple(_validate_bound_step(raw_step) for raw_step in raw_steps)
+
+        own_steps = plan_arms_by_ref[arm_ref].steps
+        other_arm_steps = [arm.steps for ref, arm in plan_arms_by_ref.items() if ref != arm_ref]
+        other_unique_steps = {step for steps in other_arm_steps for step in steps} - set(own_steps)
+        step_texts = tuple(step.step for step in bound_steps)
+        if any(text in other_unique_steps for text in step_texts):
+            raise Refused("swapped-submission")
+        if len(step_texts) > len(own_steps) or step_texts != own_steps[: len(step_texts)]:
+            if any(
+                len(step_texts) <= len(other_steps) and step_texts == other_steps[: len(step_texts)]
+                for other_steps in other_arm_steps
+            ):
+                raise Refused("swapped-submission")
+            raise Refused("invalid-runs")
+
+        role = target_spec["role"]
+        raw_revision = raw_revisions.get(role)
+        if not isinstance(raw_revision, str) or _RAW_SHA1.fullmatch(raw_revision) is None:
+            raise Refused("changed-inputs")
+
+        arm_spec = sealed_arms[arm_ref]
+        bound_runs.append(
+            BoundRun(
+                target=target,
+                role=role,
+                revision=raw_revision,
+                source_digest=expected_digest,
+                arm_ref=arm_ref,
+                arm_id=arm_spec["id"],
+                arm_role=arm_spec["role"],
+                attempt=attempt,
+                before=before,
+                after=after,
+                steps=bound_steps,
+            )
+        )
+        seen_targets.add(target)
+
+    if seen_targets != set(TARGET_LABELS):
+        raise Refused("missing-source-bytes")
+    return tuple(bound_runs)
+
+
+def _validate_proofs(
+    raw_proofs: object,
+    *,
+    required_refs: Iterable[str],
+) -> tuple[Mapping[str, bytes], Mapping[str, str]]:
+    if isinstance(required_refs, (str, bytes)):
+        raise Refused("invalid-proofs")
+    required: set[str] = set()
+    for ref in required_refs:
+        if not _valid_proof_ref(ref):
+            raise Refused("invalid-proofs")
+        required.add(ref)
+
+    if raw_proofs is None:
+        raise Refused("missing-source-bytes")
+    if not isinstance(raw_proofs, Mapping):
+        raise Refused("invalid-proofs")
+    if not raw_proofs:
+        raise Refused("missing-source-bytes")
+
+    bytes_map: dict[str, bytes] = {}
+    digests_map: dict[str, str] = {}
+    for ref, entry in raw_proofs.items():
+        if not _valid_proof_ref(ref) or not isinstance(entry, Mapping):
+            raise Refused("invalid-proofs")
+        entry_keys = set(entry.keys())
+        if not all(isinstance(k, str) for k in entry_keys) or (entry_keys - _PROOF_KEYS):
+            raise Refused("invalid-proofs")
+        if "content_base64" not in entry or "sha256" not in entry:
+            raise Refused("missing-source-bytes")
+
+        raw_b64, raw_sha = entry["content_base64"], entry["sha256"]
+        if raw_b64 is None:
+            raise Refused("missing-source-bytes")
+        if not isinstance(raw_b64, str):
+            raise Refused("invalid-proofs")
+        if not raw_b64 or not raw_b64.isascii():
+            raise Refused("missing-source-bytes")
+        try:
+            decoded = base64.b64decode(raw_b64, validate=True)
+        except (binascii.Error, ValueError):
+            raise Refused("missing-source-bytes") from None
+        if not decoded or base64.b64encode(decoded).decode("ascii") != raw_b64:
+            raise Refused("missing-source-bytes")
+
+        if raw_sha is None:
+            raise Refused("missing-source-bytes")
+        if not isinstance(raw_sha, str):
+            raise Refused("invalid-proofs")
+        claimed_digest = _normalize_sha256(raw_sha)
+        actual_digest = journey_verify._group_hex(hashlib.sha256(decoded).hexdigest())
+        if claimed_digest is None or claimed_digest != actual_digest:
+            raise Refused("missing-source-bytes")
+
+        bytes_map[ref] = decoded
+        digests_map[ref] = actual_digest
+
+    if not (required <= set(bytes_map)):
+        raise Refused("missing-source-bytes")
+    return MappingProxyType(bytes_map), MappingProxyType(digests_map)
 
 
 def _read_batch(args: argparse.Namespace) -> journey_verify.Batch:

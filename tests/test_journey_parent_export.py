@@ -1,12 +1,14 @@
 import json
+from copy import deepcopy
 from dataclasses import replace
+from datetime import datetime, timedelta
 
 import pytest
 
 from lib import eval_parent_cohort
 from lib.initiative_acceptance import intent_revision
 from lib.initiative_outcome_report import report
-from lib.journey_parent_export import EvidenceMatch, ParentEntry, assess_parents
+from lib.journey_parent_export import EvidenceMatch, ParentEntry, assess_parents, reconcile_cohort
 from scripts import journey_verify
 from tests.test_initiative_outcome_report import BASE_HEAD, HEAD, OLD_HEAD, PROJECT, initiative, passing_checks, promise
 
@@ -74,19 +76,29 @@ def assess(records, matches, *, parents=None, project=PROJECT, as_of=AS_OF):
     return assess_parents(project, parents or [parent()], records, matches, as_of=as_of)
 
 
+def intake(name=PARENT, day=13, **fields):
+    return {
+        "parent": name, "journey": JOURNEY, "project": PROJECT, "created_at": f"2026-12-{day:02d}T00:00:00Z",
+        "route": "factory", "original": True, "user_facing": True, "challenge": False, **fields,
+    }
+
+
+def register_for(*rows):
+    return {"schema_version": 1, "project": PROJECT, "rows": list(rows)}
+
+
+def observation(name, kind, at="2026-12-14T00:00:00Z", **fields):
+    return {"project": PROJECT, "parent": name, "journey": JOURNEY, "kind": kind, "at": at, **fields}
+
+
+def observations_for(*records, project=PROJECT):
+    return {"schema_version": 1, "project": project, "records": list(records)}
+
+
 def cohort_report(observations):
-    register = eval_parent_cohort.parse_register({
-        "schema_version": 1,
-        "project": PROJECT,
-        "rows": [{
-            "parent": PARENT, "journey": JOURNEY, "project": PROJECT, "created_at": "2026-12-13T00:00:00Z",
-            "route": "factory", "original": True, "user_facing": True, "challenge": False,
-        }],
-    })
-    claim = {"parent": PARENT, "journey": JOURNEY, "project": PROJECT, "kind": "claim", "at": "2026-12-14T00:00:00Z"}
-    parsed = eval_parent_cohort.parse_observations(
-        {"schema_version": 1, "project": PROJECT, "records": [claim, *observations]}, register
-    )
+    register = eval_parent_cohort.parse_register(register_for(intake()))
+    raw = observations_for(observation(PARENT, "claim"), *observations)
+    parsed = eval_parent_cohort.parse_observations(raw, register)
     return eval_parent_cohort.report(eval_parent_cohort.enroll(register), parsed, AS_OF)
 
 
@@ -270,3 +282,146 @@ def test_integrate_foreign_initiative_supplies_no_overlay_or_audit(verdict):
 
     owned = assess([results(entry(BROKEN, verdict=verdict))], [match(BROKEN)], parents=[own])[PARENT]
     assert len(owned.audit_observations) == 1
+
+
+def test_cohort_reconciles_each_parent_once_at_creation_plus_168h():
+    register = register_for(
+        intake("late", 12), intake("challenge", 10, challenge=True), intake(PARENT, 9),
+        intake("unproved", 10), intake("green", 11), intake("child", 12, original=False),
+    )
+    frozen = deepcopy(register)
+    digest = eval_parent_cohort.register_digest(eval_parent_cohort.parse_register(register))
+    parents = [
+        parent(), ParentEntry("unproved", replace(promise(), project_id=PROJECT)),
+        *(replace(parent(), parent=name) for name in ("green", "late", "challenge")),
+    ]
+    green_at = "2026-12-18T00:00:00Z"
+    claim = observation("green", "claim", report="carried")
+    exported = observation("green", "audit", green_at, report=GREEN, result="verified")
+    observations = observations_for(
+        observation(PARENT, "claim"), observation("unproved", "merged"), observation("late", "merged"),
+        observation("late", "claim"), observation("challenge", "claim"),
+        dict(claim, child="one", pr="1"), dict(claim, child="two", pr="2"), exported,
+    )
+    late, challenge = "33" * 32, "44" * 32
+    green = entry(GREEN, parent="green", verdict="supported")
+    records = [
+        results(entry(BROKEN), green, entry(late, parent="late"), entry(challenge, parent="challenge")),
+        results(green),
+    ]
+    matches = [
+        match(BROKEN, observed_at="2026-12-15T23:59:59Z"),
+        match(GREEN, parent="green", observed_at=green_at),
+        match(late, parent="late", observed_at="2026-12-19T00:00:01Z"),
+        match(challenge, parent="challenge", observed_at="2026-12-16T12:00:00Z"),
+    ]
+    result = reconcile_cohort(
+        register, digest, observations, iter(parents), iter(records), iter(matches), as_of=AS_OF
+    )
+
+    assert register == frozen
+    assert result.register_digest == digest
+    assert result.enrollment.excluded == (("child", JOURNEY, "not an original request"),)
+    assert result.cohort.scoring.reconciled
+    assert result.cohort.verified_fraction == eval_parent_cohort.Fraction(1, 4, 0.25)
+    assert result.cohort.claimed_pass_audit_coverage == eval_parent_cohort.Fraction(2, 3, 2 / 3)
+    assert result.cohort.material_false_passes == ((PARENT, JOURNEY, "major"),)
+    scores = result.cohort.scoring.parents
+    assert [(s.parent, s.state) for s in scores] == [
+        (PARENT, "contradicted"), ("unproved", "unknown"), ("green", "verified"), ("late", "unknown"),
+    ]
+    (selected,) = result.challenges.parents
+    assert (selected.parent, selected.state) == ("challenge", "contradicted")
+    for score in (*scores, selected):
+        assert datetime.fromisoformat(score.deadline) - datetime.fromisoformat(score.created_at) == timedelta(hours=168)
+    (correction,) = scores[-1].corrections
+    assert (correction.report, correction.result) == (late, "contradicted")
+    assert result.assessments["late"].outcome.verification == "failed"
+    assert result.assessments["unproved"].journey_status == "no-run"
+    assert result.assessments["unproved"].outcome.verification == "missing_proof"
+    assert result.assessments["green"].audit_observations == (exported,)
+    assert result.assessments["challenge"].required_qa == ("pass",)
+
+
+def test_cohort_records_one_late_pass_across_children_and_reexport():
+    register = register_for(intake(day=12))
+    digest = eval_parent_cohort.register_digest(eval_parent_cohort.parse_register(register))
+    audit = observation(PARENT, "audit", AS_OF, report=GREEN, result="verified")
+    observations = observations_for(dict(audit, child="one"), dict(audit, child="two"))
+    result = reconcile_cohort(
+        register, digest, observations, [parent()], [results(entry(GREEN, verdict="supported"))],
+        [match(GREEN, observed_at=AS_OF)], as_of=AS_OF,
+    )
+    (score,) = result.cohort.scoring.parents
+    assert score.state == "unfinished"
+    (correction,) = score.corrections
+    assert (correction.report, correction.result) == (GREEN, "verified")
+    assert observations["records"] == [dict(audit, child="one"), dict(audit, child="two")]
+
+
+def test_cohort_stops_at_twenty_and_withholds_rehearsal_and_future_audits():
+    names = [f"p{n:02d}" for n in range(1, 22)]
+    register = register_for(*(intake(name) for name in reversed(names)))
+    digest = eval_parent_cohort.register_digest(eval_parent_cohort.parse_register(register))
+    parents = [replace(parent(), parent=name) for name in names]
+    records = [
+        results(entry(GREEN, parent="p01", verdict="supported"), rehearsal=True),
+        results(entry(BROKEN, parent="p02")),
+    ]
+    matches = [match(GREEN, parent="p01"), match(BROKEN, parent="p02", observed_at="2026-12-20T00:00:01Z")]
+    result = reconcile_cohort(register, digest, observations_for(), parents[:20], records, matches, as_of=AS_OF)
+
+    assert [s.parent for s in result.cohort.scoring.parents] == names[:20]
+    assert result.cohort.scoring.counts["unfinished"] == 20
+    assert result.assessments["p01"].journey_status == "rehearsal-only"
+    assert result.assessments["p02"].journey_status == "no-run"
+    assert result.cohort.scoring.parents[1].corrections == ()
+    assert result.enrollment.beyond_boundary[0].parent == "p21"
+    with pytest.raises(ValueError, match="^unenrolled-parent: p21"):
+        reconcile_cohort(register, digest, observations_for(), parents, records, matches, as_of=AS_OF)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        (
+            {"register": register_for(intake(route="direct"), intake("child", original=False))},
+            "register-digest-mismatch",
+        ),
+        ({"observations": observations_for(project="other")}, "mixed-project"),
+        ({"results_records": [results(entry(BROKEN), project="other")]}, "mixed-project"),
+        ({"parents": [ParentEntry(PARENT, promise())]}, "mixed-project"),
+        (
+            {
+                "parents": [parent(intent_revision="old")],
+                "results_records": [results(entry(BROKEN, intent_revision="old"))],
+            },
+            "revision-drift",
+        ),
+        ({"results_records": [results(entry(BROKEN, intent_revision="old"))]}, "revision-drift"),
+        (
+            {"results_records": [results(entry(BROKEN)), results(entry(BROKEN, intent_revision="old"))]},
+            "revision-drift",
+        ),
+        ({"parents": [parent(), replace(parent(), parent="child")]}, "unenrolled-parent"),
+        ({"parents": []}, "missing-parent"),
+        (
+            {"matches": [match(BROKEN, journey="other")], "results_records": [results(entry(BROKEN, journey="other"))]},
+            "match-mismatch",
+        ),
+        (
+            {"observations": observations_for(observation(PARENT, "audit", report=BROKEN, result="verified"))},
+            f"report {BROKEN} conflicts",
+        ),
+    ],
+)
+def test_cohort_refuses_inconsistent_inputs(overrides, reason):
+    register = register_for(intake(), intake("child", original=False))
+    args = {
+        "register": register,
+        "expected_digest": eval_parent_cohort.register_digest(eval_parent_cohort.parse_register(register)),
+        "observations": observations_for(),
+        "parents": [parent()], "results_records": [results(entry(BROKEN))], "matches": [match(BROKEN)],
+    }
+    with pytest.raises(ValueError, match=f"^{reason}"):
+        reconcile_cohort(**(args | overrides), as_of=AS_OF)
