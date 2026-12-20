@@ -2693,3 +2693,317 @@ def test_import_cli_uses_output_safe_proof_ids_for_runner_receipts(tmp_path, off
             expected_assignment_id=assignment_id,
             verify_skill=ctx["verify_skill"],
         )
+
+
+def _bind_for_replay(
+    tmp_path: Path,
+    *,
+    challenge_kind: str = "stale",
+    dependencies: tuple[str, ...] = ("db",),
+    permitted: tuple[str, ...] = ("db",),
+    simulated: tuple[str, ...] = ("mail",),
+    attempts: tuple[int, ...] = (1,),
+    step_limit: int | None = None,
+    fidelity_override: dict[str, str] | None = None,
+    with_run_proof_state: bool = True,
+    mutate_envelope=None,
+) -> tuple[dict, journey_exchange.BoundSubmission]:
+    checkout, base, v1, _, skill = _make_git_checkout(tmp_path)
+    cand = _verified_candidate(
+        parent="7601",
+        journey="cart.replay",
+        base=base,
+        head=v1,
+        challenge_kind=challenge_kind,
+        dependencies=dependencies,
+    )
+    raw = _batch(cand)
+    batch = journey_verify.load_batch(json.dumps(raw, sort_keys=True))
+    out_dir = tmp_path / "exchange-out"
+    journey_exchange.export_assignments(
+        batch,
+        checkout=checkout,
+        out_dir=out_dir,
+        verifier="ver-1",
+        rehearsal=True,
+        permitted=permitted,
+        simulated=simulated,
+        verify_skill=skill,
+        rng=random.Random(13),
+    )
+    sealed = json.loads((out_dir / "sealed" / "assignments.json").read_text(encoding="utf-8"))
+    assignment_id = sealed["assignments"][0]["assignment_id"]
+    verified = journey_exchange.verify_assignment(
+        batch,
+        checkout=checkout,
+        out_dir=out_dir,
+        assignment_id=assignment_id,
+        rehearsal=True,
+        verify_skill=skill,
+    )
+    envelope = _valid_envelope(verified)
+    if fidelity_override is not None:
+        envelope["report"]["dependencies"] = dict(fidelity_override)
+    runs, proofs, _ = _valid_runs_and_proofs(verified, attempts=attempts, step_limit=step_limit)
+    if with_run_proof_state:
+        for idx, run in enumerate(runs, start=1):
+            run["before"]["proof"] = f"runs/{run['target']}/{run['arm']}/a{run['attempt']}/before-{idx}.http"
+            run["after"]["proof"] = f"runs/{run['target']}/{run['arm']}/a{run['attempt']}/after-{idx}.http"
+    for obs in envelope["report"]["observations"]:
+        for ref in obs["proof"]:
+            if ref not in proofs:
+                proofs[ref] = _proof_entry(f"obs-proof:{ref}".encode("utf-8"))
+    envelope["runs"] = runs
+    envelope["proofs"] = proofs
+    if mutate_envelope is not None:
+        mutate_envelope(envelope, verified)
+    bound = journey_exchange.bind_submission(
+        batch,
+        checkout=checkout,
+        out_dir=out_dir,
+        envelope=envelope,
+        rehearsal=True,
+        expected_assignment_id=assignment_id,
+        verify_skill=skill,
+    )
+    return {"out_dir": out_dir, "verified": verified, "batch": batch, "checkout": checkout}, bound
+
+
+def test_replay_submission_supported_and_stores_receipts(tmp_path, offline):
+    read_dir = tmp_path / "read-case"
+    read_dir.mkdir()
+    ctx, bound = _bind_for_replay(read_dir, challenge_kind="stale", dependencies=("db",), simulated=("mail",))
+
+    replay = journey_exchange.replay_submission(bound, out_dir=ctx["out_dir"], now=lambda: 1_797_638_400)
+    assert isinstance(replay, journey_exchange.ReplayOutcome)
+    assert replay.verdict == "supported"
+    assert replay.outcome.verdict == "supported"
+    assert replay.outcome.completed is True
+    assert replay.outcome.complete is True
+    assert replay.outcome.scope == "control"
+    assert replay.outcome.rehearsal is True
+    assert replay.rehearsal is True
+    assert replay.simulated == ()
+    assert replay.result.assessment is not None
+    assert replay.result.assessment.subject.verifier == bound.verifier
+
+    plan = bound.verified.entry.candidate.challenge
+    assert plan is not None
+    expected_steps = sum(len(arm.steps) for arm in plan.challenge.arms)
+    assert replay.outcome.artifacts_verified == expected_steps
+    assert all(attempt.status == "passed" for attempt in replay.result.attempts)
+    assert all("proof" not in (attempt.before or {}) and "proof" not in (attempt.after or {}) for attempt in replay.result.attempts)
+
+    assert [c.obligation for c in replay.credits] == ["end", "effect", "base", "dependency:db"]
+    assert all(c.credited is True and c.unverified is None for c in replay.credits)
+
+    receipt_files = sorted((ctx["out_dir"] / "artifacts" / "journey-run").iterdir())
+    assert len(receipt_files) == expected_steps
+    stored_bytes = {path.read_bytes() for path in receipt_files}
+    expected_bytes = {
+        bound.proofs[step.proof]
+        for run in bound.runs
+        if run.role == "head" and run.attempt == 1
+        for step in run.steps
+    }
+    assert stored_bytes == expected_bytes
+
+    with pytest.raises(AttributeError):
+        replay.simulated = ("db",)
+    with pytest.raises(Refused, match="^synthetic-control$"):
+        journey_exchange.replay_submission(replace(bound, project=journey_verify.CONTROL_PROJECT), out_dir=ctx["out_dir"])
+    with pytest.raises(Refused, match="^unsafe-output-dir$"):
+        journey_exchange.replay_submission(bound, out_dir=journey_verify.ROOT / "tmp-replay-out")
+
+    write_dir = tmp_path / "write-case"
+    write_dir.mkdir()
+    w_ctx, w_bound = _bind_for_replay(write_dir, challenge_kind="write", dependencies=("db",), simulated=())
+    w_replay = journey_exchange.replay_submission(w_bound, out_dir=w_ctx["out_dir"], now=lambda: 1_797_638_400)
+    assert w_replay.verdict == "supported"
+    assert all(attempt.persisted == "held" for attempt in w_replay.result.attempts)
+    assert all(c.credited is True and c.unverified is None for c in w_replay.credits)
+
+
+def test_replay_submission_simulated_dependency_inconclusive(tmp_path, offline):
+    mail_dir = tmp_path / "mail-sim"
+    mail_dir.mkdir()
+    ctx, bound = _bind_for_replay(
+        mail_dir,
+        challenge_kind="stale",
+        dependencies=("db", "mail"),
+        permitted=("db",),
+        simulated=("mail",),
+    )
+    replay = journey_exchange.replay_submission(bound, out_dir=ctx["out_dir"], now=lambda: 1_797_638_400)
+    assert replay.verdict == "inconclusive"
+    assert replay.outcome.completed is False
+    assert replay.simulated == ("mail",)
+    by_obligation = {c.obligation: c for c in replay.credits}
+    assert by_obligation["dependency:mail"] == journey_exchange.ObligationCredit(
+        "dependency:mail", credited=False, unverified="simulated"
+    )
+    assert by_obligation["dependency:db"] == journey_exchange.ObligationCredit(
+        "dependency:db", credited=True, unverified=None
+    )
+    for ob in ("end", "effect", "base"):
+        assert by_obligation[ob] == journey_exchange.ObligationCredit(ob, credited=False, unverified="simulated")
+
+    upgraded_report = replace(bound.report, fidelity={"db": "real", "mail": "real"})
+    cannot_upgrade = journey_exchange.replay_submission(
+        replace(bound, report=upgraded_report),
+        out_dir=tmp_path / "cannot-upgrade",
+        now=lambda: 1_797_638_400,
+    )
+    assert cannot_upgrade.verdict == "inconclusive"
+    assert cannot_upgrade.simulated == ("mail",)
+
+    downgrade_dir = tmp_path / "db-downgraded"
+    downgrade_dir.mkdir()
+    d_ctx, d_bound = _bind_for_replay(
+        downgrade_dir,
+        challenge_kind="stale",
+        dependencies=("db",),
+        permitted=("db",),
+        simulated=("mail",),
+        fidelity_override={"db": "simulated", "mail": "simulated"},
+    )
+    d_replay = journey_exchange.replay_submission(d_bound, out_dir=d_ctx["out_dir"], now=lambda: 1_797_638_400)
+    assert d_replay.verdict == "inconclusive"
+    assert d_replay.outcome.completed is False
+    assert d_replay.simulated == ("db",)
+    d_by_ob = {c.obligation: c for c in d_replay.credits}
+    assert set(d_by_ob) == {"end", "effect", "base", "dependency:db"}
+    for ob in ("end", "effect", "base", "dependency:db"):
+        assert d_by_ob[ob] == journey_exchange.ObligationCredit(ob, credited=False, unverified="simulated")
+
+
+@pytest.mark.parametrize("mode", ["missing_head_arm_run", "truncated_steps"])
+def test_replay_submission_missing_run_or_step_unavailable(tmp_path, offline, mode):
+    ctx, bound = _bind_for_replay(
+        tmp_path,
+        challenge_kind="stale",
+        dependencies=("db",),
+        simulated=(),
+        step_limit=1 if mode == "truncated_steps" else None,
+    )
+    if mode == "missing_head_arm_run":
+        dropped_arm = bound.verified.entry.candidate.challenge.challenge.arms[-1].id
+        kept_runs = tuple(run for run in bound.runs if not (run.role == "head" and run.arm_id == dropped_arm))
+        bound = replace(bound, runs=kept_runs)
+
+    replay = journey_exchange.replay_submission(bound, out_dir=ctx["out_dir"], now=lambda: 1_797_638_400)
+    assert replay.verdict == "unavailable(observation)"
+    assert replay.outcome.unavailable == ("observation",)
+    assert replay.outcome.completed is False
+    assert all(not c.credited for c in replay.credits)
+
+
+def test_replay_submission_reset_drift(tmp_path, offline):
+    def drift_second_arm(envelope, verified):
+        head_label = next(label for label, spec in verified.targets.items() if spec["role"] == "head")
+        second_arm_ref = next(
+            ref for ref, spec in verified.assignment["arms"].items() if spec["role"] != "control"
+        )
+        drifted = next(
+            run for run in envelope["runs"] if run["target"] == head_label and run["arm"] == second_arm_ref
+        )
+        drifted["before"]["screen"] = "leaked-previous-state"
+
+    arm_dir = tmp_path / "arm-drift"
+    arm_dir.mkdir()
+    ctx, bound = _bind_for_replay(
+        arm_dir,
+        challenge_kind="stale",
+        dependencies=("db",),
+        simulated=(),
+        mutate_envelope=drift_second_arm,
+    )
+    replay = journey_exchange.replay_submission(bound, out_dir=ctx["out_dir"], now=lambda: 1_797_638_400)
+    assert any(attempt.status == "reset-unconfirmed" for attempt in replay.result.attempts)
+    assert "reset-unconfirmed" in replay.outcome.incomplete_reasons
+    assert replay.verdict != "supported"
+    assert replay.outcome.completed is False
+    assert all(not c.credited for c in replay.credits)
+
+    def drift_reproduction_attempt(envelope, verified):
+        head_label = next(label for label, spec in verified.targets.items() if spec["role"] == "head")
+        control_ref = next(
+            ref for ref, spec in verified.assignment["arms"].items() if spec["role"] == "control"
+        )
+        attempt1 = next(
+            run
+            for run in envelope["runs"]
+            if run["target"] == head_label and run["arm"] == control_ref and run["attempt"] == 1
+        )
+        attempt2 = next(
+            run
+            for run in envelope["runs"]
+            if run["target"] == head_label and run["arm"] == control_ref and run["attempt"] == 2
+        )
+        attempt1["steps"][0]["failed"] = True
+        attempt2["before"]["screen"] = "drifted-after-reset"
+
+    rep_dir = tmp_path / "repro-drift"
+    rep_dir.mkdir()
+    r_ctx, r_bound = _bind_for_replay(
+        rep_dir,
+        challenge_kind="stale",
+        dependencies=("db",),
+        simulated=(),
+        attempts=(1, 2),
+        mutate_envelope=drift_reproduction_attempt,
+    )
+    r_replay = journey_exchange.replay_submission(r_bound, out_dir=r_ctx["out_dir"], now=lambda: 1_797_638_400)
+    assert any(attempt.status == "reset-unconfirmed" for attempt in r_replay.result.attempts)
+    assert "reset-unconfirmed" in r_replay.outcome.incomplete_reasons
+    assert r_replay.verdict != "supported"
+    assert all(not c.credited for c in r_replay.credits)
+
+
+def test_replay_submission_read_only_local_write_unsafe(tmp_path, offline):
+    ctx, bound = _bind_for_replay(tmp_path, challenge_kind="stale", dependencies=("db",), simulated=())
+    mutated_runs = []
+    mutated = False
+    for run in bound.runs:
+        if run.role == "head" and not mutated:
+            new_steps = (replace(run.steps[0], kind="local-write"), *run.steps[1:])
+            mutated_runs.append(replace(run, steps=new_steps))
+            mutated = True
+        else:
+            mutated_runs.append(run)
+    assert mutated
+    tampered = replace(bound, runs=tuple(mutated_runs))
+
+    replay = journey_exchange.replay_submission(tampered, out_dir=ctx["out_dir"], now=lambda: 1_797_638_400)
+    assert any(attempt.status == "unsafe-effect" for attempt in replay.result.attempts)
+    assert "unsafe-effect" in replay.outcome.incomplete_reasons
+    assert replay.verdict != "supported"
+    assert replay.outcome.completed is False
+    assert replay.outcome.complete is False
+    assert all(not c.credited for c in replay.credits)
+
+
+def test_replay_submission_contradicted_with_base_reruns(tmp_path, offline):
+    def fail_head_adverse(envelope, verified):
+        head_label = next(label for label, spec in verified.targets.items() if spec["role"] == "head")
+        adverse_ref = next(
+            ref for ref, spec in verified.assignment["arms"].items() if spec["role"] == "adverse"
+        )
+        for run in envelope["runs"]:
+            if run["target"] == head_label and run["arm"] == adverse_ref:
+                run["steps"][-1]["failed"] = True
+
+    ctx, bound = _bind_for_replay(
+        tmp_path,
+        challenge_kind="stale",
+        dependencies=("db",),
+        simulated=(),
+        attempts=(1, 2),
+        mutate_envelope=fail_head_adverse,
+    )
+    replay = journey_exchange.replay_submission(bound, out_dir=ctx["out_dir"], now=lambda: 1_797_638_400)
+    assert replay.verdict == "contradicted"
+    assert replay.outcome.completed is True
+    assert replay.outcome.attribution == "introduced"
+    assert sum(1 for attempt in replay.result.attempts if attempt.role == "base") == journey_assessment.REPEATS
+    assert all(not c.credited for c in replay.credits)
