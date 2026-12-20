@@ -178,6 +178,16 @@ on each counted evidence match. A negative or non-finite value is refused as
 through the report's receipt rule unchanged. The [decision tests](../tests/test_journey_parent_export.py)
 compare a golden export field by field.
 
+## How do retries count in an offline project exchange?
+
+[load_exchange_ledger](../scripts/journey_exchange.py) reads one project's
+`exchange.jsonl` into a frozen snapshot. Each event and assignment pair has
+its own attempt sequence and latest finished result. A start left open at
+the next attempt or at the end of the file counts as incomplete. Assignments
+for the same event must share a base revision. Only one can complete the
+event, and that completion gives no production credit. The [roundtrip
+tests](../tests/test_journey_exchange.py) cover retries and parallel assignments.
+
 ## How do we compare the verification pilot with earlier work?
 
 Freeze the [pilot cohort](../docs/architecture/verification-pilot.md) before
