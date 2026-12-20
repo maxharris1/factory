@@ -51,8 +51,10 @@ _VALID_KINDS: frozenset[str] = frozenset({PIN, ALIAS, PROVIDER_DEFAULT})
 _AUTO_SEGMENTS: frozenset[str] = frozenset({"auto", "default", "latest"})
 _GROK_PIN_RE = re.compile(r"\Agrok-[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
 _PARAM_VALUE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
-_GIT_COMMAND_KEYS = (
-    "filter.", "core.sshcommand", "core.askpass", "credential.", "remote.origin.vcs", "remote.origin.uploadpack",
+_GIT_CONFIG_KEY_RE = re.compile(
+    r"core\.(?:repositoryformatversion|filemode|bare|logallrefupdates|fsmonitor|hookspath)"
+    r"|extensions\.worktreeconfig|remote\.origin\.(?:url|fetch)"
+    r"|branch\..+\.(?:remote|merge)|user\.(?:name|email)"
 )
 _PROTECTION_GATES: tuple[tuple[str, str], ...] = (
     ("personal", "not-personal"),
@@ -323,6 +325,7 @@ def _git(root: Path, *args: str) -> str | None:
                 "GIT_OPTIONAL_LOCKS": "0",
                 "GIT_NO_LAZY_FETCH": "1",
                 "GIT_NO_REPLACE_OBJECTS": "1",
+                "GIT_GRAFT_FILE": os.devnull,
                 "GIT_CEILING_DIRECTORIES": str(root.parent),
                 "GIT_ALLOW_PROTOCOL": "file:https:ssh" if args[0] == "ls-remote" else "",
             },
@@ -370,17 +373,22 @@ def _worktree_issue(root: Path, repo: str) -> Refusal | None:
         or _git(root, "remote", "get-url", "--all", "origin") != origin
     ):
         return Refusal("wrong-repo", "repo")
-    keys = _git(root, "config", "--name-only", "--list")
-    if keys is None or any(key.startswith(_GIT_COMMAND_KEYS) for key in keys.splitlines()):
+    keys = _git(root, "config", "--null", "--name-only", "--no-includes", "--list")
+    if keys is None or any(key and not _GIT_CONFIG_KEY_RE.fullmatch(key) for key in keys.split("\0")):
         return Refusal("checkout-unsafe", "checkout_dir")
-    status = _git(root, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=no", "--ignore-submodules=none")
+    # A gitlink can make status run a child Git with the nested checkout's own filters.
+    index = _git(root, "ls-files", "--stage", "-v", "-z")
+    if index is None or any(
+        entry and not entry.startswith(("H 100644 ", "H 100755 ", "H 120000 ")) for entry in index.split("\0")
+    ):
+        return Refusal("checkout-unsafe", "checkout_dir")
+    status = _git(
+        root, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=no", "--ignore-submodules=dirty"
+    )
     if status is None:
         return Refusal("checkout-unsafe", "checkout_dir")
     if status:
         return Refusal("checkout-dirty", "checkout_dir")
-    index = _git(root, "ls-files", "-v", "-z")
-    if index is None or any(entry and not entry.startswith("H ") for entry in index.split("\0")):
-        return Refusal("checkout-unsafe", "checkout_dir")
     return None
 
 

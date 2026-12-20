@@ -5,6 +5,7 @@ import copy
 import json
 import os
 import re
+import shlex
 import subprocess
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -733,6 +734,67 @@ def test_checkout_clean_published_passes(
     assert same.lane.commits == (result.head,)
 
 
+def test_checkout_clean_linked_worktree_passes(git_fixture: CheckoutSpec, tmp_path: Path) -> None:
+    linked = tmp_path / "linked"
+    _git(Path(git_fixture.checkout_dir), "worktree", "add", "-b", "qa/linked", str(linked))
+    _git(linked, "push", "-u", "origin", "HEAD")
+    spec = replace(git_fixture, checkout_dir=linked)
+    result = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, spec)
+    assert isinstance(result, LaunchPlan)
+    assert result.branch == "qa/linked" and result.cwd == str(linked.resolve())
+
+
+def test_checkout_refuses_gitlink_before_nested_filter(git_fixture: CheckoutSpec, tmp_path: Path) -> None:
+    repo = Path(git_fixture.checkout_dir)
+    nested = repo / "sub"
+    _git(repo, "init", "sub")
+    (nested / ".gitattributes").write_text("f filter=fixture\n")
+    (nested / "f").write_text("fixture\n")
+    _git(nested, "add", ".")
+    _git(nested, "commit", "-m", "nested")
+    _git(repo, "add", "sub")
+    _git(repo, "commit", "-m", "gitlink")
+    _git(repo, "push", "origin", "HEAD")
+    spec = replace(git_fixture, head=_git(repo, "rev-parse", "HEAD"))
+    filtered = tmp_path / "filtered"
+    _git(nested, "config", "filter.fixture.clean", f"tee {shlex.quote(str(filtered))}")
+    os.utime(nested / "f", (5, 5))
+
+    calls = []
+    result = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, spec, post_gates=(calls.append,))
+    assert not filtered.exists()
+    assert result == Refusal("checkout-unsafe", "checkout_dir")
+    assert not calls
+
+    nested.rename(tmp_path / "removed")
+    _git(repo, "update-index", "--force-remove", "sub")
+    result = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, spec, post_gates=(calls.append,))
+    assert result == Refusal("checkout-dirty", "checkout_dir")
+    assert not calls
+
+
+@pytest.mark.parametrize("scope", ["local", "worktree", "include"])
+def test_checkout_refuses_http_config_before_remote(
+    scope: str, git_fixture: CheckoutSpec, tmp_path: Path, git_calls: list[list[str]]
+) -> None:
+    repo = Path(git_fixture.checkout_dir)
+    config = ["--local"]
+    if scope == "worktree":
+        _git(repo, "config", "extensions.worktreeConfig", "true")
+        config = ["--worktree"]
+    elif scope == "include":
+        included = tmp_path / "included"
+        _git(repo, "config", "include.path", str(included))
+        config = ["--file", str(included)]
+    _git(repo, "config", *config, "http.cookieFile", str(tmp_path / "jar"))
+    _git(repo, "config", *config, "http.saveCookies", "true")
+    calls = []
+    result = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, git_fixture, post_gates=(calls.append,))
+    assert not any("ls-remote" in args for args in git_calls)
+    assert result == Refusal("checkout-unsafe", "checkout_dir")
+    assert not calls
+
+
 @pytest.mark.parametrize(("case", "code", "field"), [
     ("wrong-repo", "wrong-repo", "repo"),
     ("suffix-trap", "wrong-repo", "repo"),
@@ -758,6 +820,7 @@ def test_checkout_clean_published_passes(
     ("missing-head", "missing-commit", "head"),
     ("missing-base", "missing-commit", "trusted_base"),
     ("sibling-base", "checkout-base-mismatch", "trusted_base"),
+    ("grafted-orphan", "checkout-base-mismatch", "trusted_base"),
     ("environment", "environment-mismatch", "environment_name"),
     ("non-repo", "checkout-unsafe", "checkout_dir"),
     ("nested", "checkout-unsafe", "checkout_dir"),
@@ -810,6 +873,12 @@ def test_checkout_refusals(case: str, code: str, field: str, git_fixture: Checko
     elif case == "sibling-base":
         sibling = _git(repo, "commit-tree", "HEAD^{tree}", "-p", spec.trusted_base, "-m", "sibling")
         spec = replace(spec, trusted_base=sibling)
+    elif case == "grafted-orphan":
+        _git(repo, "switch", "--orphan", "qa/orphan")
+        _git(repo, "commit", "--allow-empty", "-m", "orphan")
+        _git(repo, "push", "-u", "origin", "HEAD")
+        spec = replace(spec, head=_git(repo, "rev-parse", "HEAD"))
+        (repo / ".git/info/grafts").write_text(f"{spec.head} {spec.trusted_base}\n")
     elif case == "environment":
         spec = replace(spec, environment_name="private")
     elif case in {"non-repo", "nested"}:
