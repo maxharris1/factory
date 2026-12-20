@@ -3279,9 +3279,23 @@ _BOUND_HTTP_SERVER = (
 )
 
 
+def _reserved_port() -> socket.socket:
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    return sock
+
+
 @contextlib.contextmanager
-def _stranger(port: int = 0, handler: type[BaseHTTPRequestHandler] = BaseHTTPRequestHandler) -> Iterator[int]:
-    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+def _stranger(
+    port: int | socket.socket = 0, handler: type[BaseHTTPRequestHandler] = BaseHTTPRequestHandler,
+) -> Iterator[int]:
+    if isinstance(port, socket.socket):
+        server = ThreadingHTTPServer(port.getsockname(), handler, bind_and_activate=False)
+        server.socket.close()
+        server.socket = port
+        server.server_activate()
+    else:
+        server = ThreadingHTTPServer(("127.0.0.1", port), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         yield server.server_address[1]
@@ -3352,7 +3366,8 @@ def test_unrelated_listener_cannot_satisfy_cloud_boot(tmp_path: Path, runner: st
 
 @pytest.mark.parametrize("lane", sorted(_LANES))
 def test_listener_that_binds_during_boot_cannot_satisfy_readiness(tmp_path: Path, lane: str) -> None:
-    port, pid = free_port(), tmp_path / "boot.pid"
+    reserved, pid = _reserved_port(), tmp_path / "boot.pid"
+    port = reserved.getsockname()[1]
     url = f"http://127.0.0.1:{port}/"
     brief = _startup_brief(tmp_path, "claude-cloud", f"echo $$ > {pid}; exec sleep 15", url, ids=_LANES[lane])
     (tmp_path / "wt").mkdir()
@@ -3369,9 +3384,10 @@ def test_listener_that_binds_during_boot_cannot_satisfy_readiness(tmp_path: Path
             if pid.exists() and pid.read_text().strip():
                 break
             time.sleep(0.05)
-        with _stranger(port):
+        with _stranger(reserved):
             out, err = boot.communicate(timeout=30)
     finally:
+        reserved.close()
         _kill(pid)
 
     assert boot.returncode != 0 and "did not start" in err, (out, err)
