@@ -9,14 +9,17 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, get_args
 
 from lib.qa_lane_progress import (
     CONFIRMED_STOP_REPLY_CLASSES,
+    HeartbeatOffer,
+    HeartbeatRead,
     HeartbeatRecord,
     LaneProgress,
     Milestone,
     ObservationRecord,
+    fold_heartbeat_read,
 )
 from lib.qa_stage_clock import Observation, StageKey, _fold, _latest_stamp, _order, stage_clock
 from lib.qa_storage import UPLOAD_TARGETS
@@ -43,6 +46,13 @@ Reason = Literal[
 DEFAULT_THRESHOLD_SECONDS = 900.0
 DEFAULT_RUNNER = "claude-cloud"
 POST_CHECKOUT_UPLOAD_TARGETS = frozenset(UPLOAD_TARGETS) - {"checkout-start", "checkout"}
+_STARTUP_COVERAGES = frozenset(get_args(StartupCoverage))
+_HEARTBEAT_READ_ORDER: dict[HeartbeatRead, int] = {
+    "valid": 0,
+    "absent": 1,
+    "rejected": 2,
+    "read-failed": 3,
+}
 
 
 @dataclass(frozen=True)
@@ -96,18 +106,28 @@ def evaluate(item: StallInput, policy: StallPolicy) -> StallDecision:
 
     if item.startup != "requested":
         return StallDecision("abstain", "boot-coverage-unknown")
-    if item.heartbeat.offer != "requested":
+    if not _liveness_monitored(item.heartbeat, item.cutoff, policy.stale_after):
         return StallDecision("abstain", "liveness-unmonitored")
 
     if clock.uncertain or item.future_dated:
         return StallDecision("abstain", "clock-uncertain")
     if clock.visibility == "unobserved":
         return StallDecision("abstain", "observer-gap")
-    if clock.visibility not in ("visible", "recovered") or clock.state != "waiting" or clock.observed is None:
+    if (
+        clock.visibility not in ("visible", "recovered")
+        or clock.state != "waiting"
+        or clock.observed is None
+        or clock.blind is None
+    ):
         return StallDecision("abstain", "clock-uncertain")
 
     checkout_at = progress.observed[Milestone.CHECKOUT_DONE]
-    if clock.observed >= policy.threshold:
+    alive = progress.heartbeat_at if progress.heartbeat_at is not None and progress.heartbeat_at > checkout_at else None
+    if alive is not None and item.cutoff - alive <= policy.stale_after:
+        return StallDecision("wait", "liveness-current", checkout_at, clock.observed)
+    anchor = checkout_at if alive is None else alive
+    quiet_observed = min(clock.observed, item.cutoff - anchor - clock.blind)
+    if quiet_observed >= policy.threshold:
         return StallDecision("candidate", "threshold-met", checkout_at, clock.observed, signal_at=item.cutoff)
     return StallDecision("wait", "below-threshold", checkout_at, clock.observed)
 
@@ -118,18 +138,33 @@ def evaluate_replay(
     *,
     cutoff: float,
     policy: StallPolicy,
-    heartbeat: HeartbeatRecord,
+    heartbeat_offer: HeartbeatOffer = "requested",
+    heartbeat_reads: Iterable[tuple[float, HeartbeatRead]] = (),
     startup: StartupCoverage = "requested",
     latest_attempt: int | None = None,
     lane_active: bool = True,
     activity_observable: bool = True,
 ) -> StallDecision:
+    if not _finite(cutoff):
+        return StallDecision("abstain", "invalid-input")
     progress = LaneProgress(key.attempt, activity_observable=activity_observable)
     record = ObservationRecord(key.attempt)
     future_dated = False
     for item in sorted((o for o in observations if o.key == key and o.seen_at <= cutoff), key=_order):
         progress, record = _fold(progress, record, item)
         future_dated |= item.produced_at is not None and item.produced_at > item.seen_at
+    visible_reads: list[tuple[float, HeartbeatRead]] = []
+    for at, outcome in heartbeat_reads:
+        if not _finite(at):
+            return StallDecision("abstain", "invalid-input")
+        if at <= cutoff:
+            visible_reads.append((at, outcome))
+    heartbeat = HeartbeatRecord(key.attempt, offer=heartbeat_offer)
+    for at, outcome in sorted(
+        visible_reads,
+        key=lambda read: (read[0], _HEARTBEAT_READ_ORDER.get(read[1], len(_HEARTBEAT_READ_ORDER))),
+    ):
+        heartbeat = fold_heartbeat_read(heartbeat, at, outcome)
     return evaluate(
         StallInput(
             project=key.project,
@@ -146,18 +181,35 @@ def evaluate_replay(
     )
 
 
+def _liveness_monitored(heartbeat: HeartbeatRecord, cutoff: float, stale_after: float) -> bool:
+    last_read = heartbeat.last_read
+    return (
+        heartbeat.offer == "requested"
+        and last_read is not None
+        and last_read.outcome in ("absent", "valid")
+        and cutoff - last_read.at <= stale_after
+    )
+
+
 def _valid(item: StallInput, policy: StallPolicy) -> bool:
     attempt = item.progress.attempt
     numbers = (item.cutoff, policy.threshold, policy.stale_after)
     if not all(_finite(value) for value in numbers) or policy.threshold <= 0 or policy.stale_after <= 0:
+        return False
+    if item.startup not in _STARTUP_COVERAGES:
         return False
     if not (_attempt_number(attempt.attempt) and _attempt_number(item.latest_attempt)):
         return False
     if item.record.attempt != attempt or item.heartbeat.attempt != attempt or attempt.attempt > item.latest_attempt:
         return False
     last_read = item.heartbeat.last_read
-    return _latest_stamp(item.progress, item.record) <= item.cutoff and (
-        last_read is None or last_read.at <= item.cutoff
+    heartbeat_stamps = (
+        None if last_read is None else last_read.at,
+        item.heartbeat.first_miss_at,
+        item.heartbeat.first_seen_at,
+    )
+    return _latest_stamp(item.progress, item.record) <= item.cutoff and all(
+        at <= item.cutoff for at in heartbeat_stamps if at is not None
     )
 
 
