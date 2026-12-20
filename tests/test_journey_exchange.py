@@ -787,6 +787,7 @@ def parse(packet):
         "case": re.search(r"Case `([^`]+)`", packet).group(1),
         "assignment": re.search(r"- Assignment: `([^`]+)`", packet).group(1),
         "attempts": int(re.search(r"Run counts: (\d+) attempts per arm", packet).group(1)),
+        "version": int(re.search(r"\(version (\d+)\)\.$", packet, re.MULTILINE).group(1)),
         "reset": re.search(r"Reset with `([^`]+)`", packet).group(1),
         "real": re.findall(r"Real dependency: ([\w-]+)\.", packet),
         "simulated": re.findall(r"Simulated dependency: ([\w-]+)\.", packet),
@@ -827,7 +828,9 @@ class Target:
         path = self.evidence / ref
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
-        self.proofs[ref] = base64.b64encode(data).decode()
+        self.proofs[ref] = {
+            "sha256": group(hashlib.sha256(data).hexdigest()), "content_base64": base64.b64encode(data).decode(),
+        }
         return ref
 
 
@@ -974,7 +977,11 @@ def main(argv):
                 runs.append({**run_arm(target, plan, arm, steps, attempt), "source_digest": group(source["source_digest"])})
         proofs.update(target.proofs)
     observations, missing = observe(runs, plan)
+    for run in runs:
+        for step in run["steps"]:
+            del step["save"]
     envelope = {
+        "version": plan["version"],
         "assignment_id": plan["assignment"],
         "verifier": options["--verifier"],
         "packet_sha256": group(hashlib.sha256(packet_bytes).hexdigest()),
@@ -1068,7 +1075,7 @@ class _Session:
     report: journey_verifier.Report
 
     def proof(self, ref: str) -> bytes:
-        return base64.b64decode(self.envelope["proofs"][ref], validate=True)
+        return base64.b64decode(self.envelope["proofs"][ref]["content_base64"], validate=True)
 
     def observations(self, obligation: str) -> list:
         return [o for o in self.report.observations if o.obligation == obligation]
@@ -3663,3 +3670,85 @@ def test_exchange_ledger_import_submission_binds_first(exchange_import, tmp_path
             assert not captured.out
             assert captured.err.strip() == f"refused: {reason}"
             assert (path.read_bytes() if path.exists() else None) == original
+
+
+
+def test_isolated_app_roundtrip_credits_control_once_and_holds_broken_return_and_stub(tmp_path, offline, capsys):
+    checkout, base, v1, v2 = _make_app_checkout(tmp_path)
+    candidates = {
+        "cart.v1": _verified_candidate(parent="7401", journey="cart.v1", base=base, head=v1, challenge_kind="write", **_CART),
+        "cart.v2": _verified_candidate(parent="7402", journey="cart.v2", base=base, head=v2, challenge_kind="write", **_CART),
+        "receipt.mail": _verified_candidate(
+            parent="7403", journey="receipt.mail", base=base, head=v1, challenge_kind="write",
+            dependencies=("db", "mail"), **_ORDERS,
+        ),
+    }
+    sessions, mail_log = _run_blind_sessions(tmp_path, checkout, base, candidates, mail_mode="accept")
+    assert mail_log.read_text(encoding="utf-8").strip()
+    batch_file = tmp_path / "batch.json"
+    batch_file.write_text(json.dumps(_batch(*candidates.values())), encoding="utf-8")
+    out_dir = tmp_path / "exchange-out"
+    ledger_path = out_dir / journey_exchange.EXCHANGE_LEDGER_KEY
+
+    def run_import(s: _Session) -> dict:
+        return_file = tmp_path / "returns" / f"{s.record['assignment_id']}.json"
+        return_file.parent.mkdir(exist_ok=True)
+        return_file.write_text(json.dumps(s.envelope), encoding="utf-8")
+        argv = [
+            "import", "--batch", str(batch_file), "--checkout", str(checkout), "--out", str(out_dir),
+            "--return", str(return_file), "--rehearsal",
+        ]
+        assert journey_exchange.main(argv) == 0
+        captured = capsys.readouterr()
+        assert captured.err == ""
+        return json.loads(captured.out)
+
+    imported = {}
+    for s in sessions:
+        imported[s.record["journey"]] = run_import(s)
+        assert imported[s.record["journey"]]["status"] == "imported"
+    finished = {journey: result["finished"] for journey, result in imported.items()}
+
+    head_failures = {}
+    for s in sessions:
+        for run in s.envelope["runs"]:
+            if s.record["targets"][run["target"]]["role"] == "head":
+                failed = [step for step in run["steps"] if step["failed"]]
+                head_failures.setdefault(s.record["journey"], []).append(bool(failed))
+                for step in failed:
+                    assert b" 500 " in s.proof(step["proof"])
+    assert all(head_failures["cart.v2"]) and len(head_failures["cart.v2"]) >= journey_assessment.REPEATS
+    assert not any(head_failures["cart.v1"]) and not any(head_failures["receipt.mail"])
+
+    def credits(row: dict) -> dict:
+        return {o["obligation"]: (o["credited"], o["unverified"]) for o in row["obligations"]}
+
+    control, broken, stubbed = finished["cart.v1"], finished["cart.v2"], finished["receipt.mail"]
+    assert (control["verdict"], control["completed"], control["simulated"]) == ("supported", True, [])
+    assert credits(control) == {ob: (True, None) for ob in ("end", "effect", "base", "dependency:db")}
+    assert (broken["verdict"], broken["attribution"], broken["completed"]) == ("contradicted", "introduced", True)
+    assert credits(broken) == {ob: (False, None) for ob in ("end", "effect", "base", "dependency:db")}
+    assert (stubbed["verdict"], stubbed["completed"], stubbed["simulated"]) == ("inconclusive", False, ["mail"])
+    assert stubbed["incomplete_reasons"] == ["simulated"]
+    assert credits(stubbed) == {
+        **{ob: (False, "simulated") for ob in ("end", "effect", "base")},
+        "dependency:db": (True, None),
+        "dependency:mail": (False, "simulated"),
+    }
+
+    ledger_bytes = ledger_path.read_bytes()
+    receipts = sorted((out_dir / "artifacts" / "journey-run").iterdir())
+    for s in sessions:
+        assert run_import(s) == {**imported[s.record["journey"]], "status": "already-imported"}
+    assert ledger_path.read_bytes() == ledger_bytes
+    assert sorted((out_dir / "artifacts" / "journey-run").iterdir()) == receipts
+
+    ledger = journey_exchange.load_exchange_ledger(ledger_path, project=PROJECT)
+    assert ledger.records == 2 * len(sessions)
+    assert sorted(row["verdict"] for row in ledger.completed.values()) == ["contradicted", "supported"]
+    credited = [(row["assignment_id"], o["obligation"]) for row in ledger.finished.values()
+                for o in row["obligations"] if o["credited"]]
+    assert sorted(credited) == sorted(
+        [(control["assignment_id"], ob) for ob in ("end", "effect", "base", "dependency:db")]
+        + [(stubbed["assignment_id"], "dependency:db")]
+    )
