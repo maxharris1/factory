@@ -1822,11 +1822,42 @@ def _validate_exchange_ledger_record(raw: object) -> dict[str, object]:
     return record
 
 
-def append_exchange_ledger(path: Path | str, record: Mapping[str, object]) -> None:
+LedgerKey = tuple[str, str]
+
+
+@dataclass(frozen=True)
+class ExchangeLedgerState:
+    project: str | None
+    finished: Mapping[LedgerKey, Mapping[str, object]]
+    completed: Mapping[str, Mapping[str, object]]
+    incomplete_attempts: Mapping[LedgerKey, tuple[int, ...]]
+    next_attempts: Mapping[LedgerKey, int]
+    records: int = 0
+    bases: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.project is not None:
+            project_id(self.project)
+        finished = {key: _freeze_mapping(row) for key, row in self.finished.items()}
+        completed = {eid: _freeze_mapping(row) for eid, row in self.completed.items()}
+        incomplete = {key: tuple(attempts) for key, attempts in self.incomplete_attempts.items()}
+        object.__setattr__(self, "finished", MappingProxyType(finished))
+        object.__setattr__(self, "completed", MappingProxyType(completed))
+        object.__setattr__(self, "incomplete_attempts", MappingProxyType(incomplete))
+        object.__setattr__(self, "next_attempts", MappingProxyType(dict(self.next_attempts)))
+        object.__setattr__(self, "bases", MappingProxyType(dict(self.bases)))
+
+
+def _exchange_ledger_target(path: Path | str) -> Path:
     target = journey_verify._validate_ledger_path(path)
     given = journey_verify._coerce_path(path).expanduser().absolute()
     if any(ancestor.is_symlink() for ancestor in given.parents):
         raise Refused("unsafe-output-dir")
+    return target
+
+
+def append_exchange_ledger(path: Path | str, record: Mapping[str, object]) -> None:
+    target = _exchange_ledger_target(path)
     line = journey_verify._canonical(_validate_exchange_ledger_record(record))
     report.check_output(line)
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1848,6 +1879,94 @@ def append_exchange_ledger(path: Path | str, record: Mapping[str, object]) -> No
         if exc.errno in (errno.ELOOP, errno.EISDIR):
             raise Refused("unsafe-output-dir") from None
         raise
+
+
+def _exchange_ledger_records(path: Path | str) -> Iterable[dict[str, object]]:
+    target = _exchange_ledger_target(path)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        handle = open(target, "rb", opener=lambda name, flags: os.open(name, flags | nofollow))
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise Refused("unsafe-output-dir") from None
+        raise
+    with handle:
+        for raw in handle:
+            try:
+                line = raw.decode("utf-8").removesuffix("\n")
+                parsed = json.loads(
+                    line,
+                    object_pairs_hook=report._unique_fields,
+                    parse_constant=report._finite,
+                    parse_float=report._finite,
+                )
+            except (Refused, ValueError, RecursionError):
+                raise Refused("invalid-ledger") from None
+            record = _validate_exchange_ledger_record(parsed)
+            report.check_output(line)
+            yield record
+
+
+def load_exchange_ledger(path: Path | str, *, project: str | None = None) -> ExchangeLedgerState:
+    if project is not None:
+        try:
+            project_id(project)
+        except ProjectIdentityError:
+            raise Refused("project-mismatch") from None
+        if project == journey_verify.CONTROL_PROJECT:
+            raise Refused("project-mismatch")
+
+    finished: dict[LedgerKey, dict[str, object]] = {}
+    completed: dict[str, dict[str, object]] = {}
+    incomplete: dict[LedgerKey, list[int]] = {}
+    next_attempts: dict[LedgerKey, int] = {}
+    started: dict[LedgerKey, dict[str, object]] = {}
+    bases: dict[str, str] = {}
+    count = 0
+    for count, record in enumerate(_exchange_ledger_records(path), start=1):
+        if project is None:
+            project = str(record["project"])
+        elif project != record["project"]:
+            raise Refused("project-mismatch")
+
+        eid = str(record["event_id"])
+        key = (eid, str(record["assignment_id"]))
+        attempt = int(record["attempt"])
+        if record["event"] == "started":
+            if eid in completed or attempt != next_attempts.get(key, 1):
+                raise Refused("invalid-ledger")
+            if bases.setdefault(eid, str(record["base"])) != record["base"]:
+                raise Refused("invalid-ledger")
+            if key in started:
+                incomplete.setdefault(key, []).append(int(started[key]["attempt"]))
+            started[key] = record
+            next_attempts[key] = attempt + 1
+            continue
+
+        start = started.pop(key, None)
+        if start is None or any(start[k] != record[k] for k in ("attempt", "protocol", "base", "head")):
+            raise Refused("invalid-ledger")
+        finished[key] = record
+        if record["completed"]:
+            if eid in completed:
+                raise Refused("invalid-ledger")
+            completed[eid] = record
+        else:
+            incomplete.setdefault(key, []).append(attempt)
+
+    for key, start in started.items():
+        incomplete.setdefault(key, []).append(int(start["attempt"]))
+    return ExchangeLedgerState(
+        project=project if count else None,
+        finished=finished,
+        completed=completed,
+        incomplete_attempts={key: tuple(attempts) for key, attempts in incomplete.items()},
+        next_attempts=next_attempts,
+        records=count,
+        bases=bases,
+    )
 
 
 def _read_batch(args: argparse.Namespace) -> journey_verify.Batch:

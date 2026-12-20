@@ -3375,3 +3375,137 @@ def test_exchange_ledger_append_refuses_symlinked_directory(tmp_path, monkeypatc
 
     journey_exchange.append_exchange_ledger(real / journey_exchange.EXCHANGE_LEDGER_KEY, _exchange_started())
     assert len((real / journey_exchange.EXCHANGE_LEDGER_KEY).read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_exchange_ledger_roundtrip(tmp_path, offline):
+    path = tmp_path / "out" / journey_exchange.EXCHANGE_LEDGER_KEY
+    load = journey_exchange.load_exchange_ledger
+    empty = journey_exchange.ExchangeLedgerState(None, {}, {}, {}, {})
+    assert load(path, project=PROJECT) == empty
+    assert not path.parent.exists()
+    for project in (journey_verify.CONTROL_PROJECT, "Not A Project"):
+        with pytest.raises(Refused, match="^project-mismatch$"):
+            load(path, project=project)
+    path.parent.mkdir()
+    path.touch()
+    assert load(path) == empty
+
+    retry = _EXCHANGE_EID.replace("1", "2")
+    pending = _EXCHANGE_EID.replace("1", "3")
+    first = (_EXCHANGE_EID, "assign-1")
+    parallel = (_EXCHANGE_EID, "assign-2")
+    second = (retry, "assign-1")
+    third = (pending, "assign-1")
+    rows = [
+        _exchange_started(),
+        _exchange_started(assignment_id="assign-2"),
+        _exchange_finished(),
+        _exchange_finished(assignment_id="assign-2", completed=False),
+        _exchange_started(event_id=retry),
+        _exchange_started(event_id=retry, attempt=2),
+        _exchange_finished(event_id=retry, attempt=2),
+        _exchange_started(event_id=pending),
+        _exchange_finished(event_id=pending, completed=False),
+        _exchange_started(event_id=pending, attempt=2),
+    ]
+    for row in rows:
+        journey_exchange.append_exchange_ledger(path, row)
+    original = path.read_bytes()
+    state = load(path, project=PROJECT)
+    assert state == load(str(path))
+    assert path.read_bytes() == original
+    assert state.project == PROJECT and state.records == len(rows)
+    assert state.bases == dict.fromkeys((_EXCHANGE_EID, retry, pending), _EXCHANGE_BASE)
+    assert state.incomplete_attempts == {parallel: (1,), second: (1,), third: (1, 2)}
+    assert state.next_attempts == {first: 2, parallel: 2, second: 3, third: 3}
+    assert state.finished == {
+        key: {name: tuple(v) if isinstance(v, list) else v for name, v in row.items()}
+        for key, row in ((first, rows[2]), (parallel, rows[3]), (second, rows[6]), (third, rows[8]))
+    }
+    assert state.completed == {_EXCHANGE_EID: state.finished[first], retry: state.finished[second]}
+    with pytest.raises(AttributeError):
+        state.records = 0
+    for mapping in (
+        state.finished, state.completed, state.incomplete_attempts, state.next_attempts, state.bases,
+        state.finished[first], state.completed[retry], state.finished[first]["obligations"][0],
+    ):
+        with pytest.raises(TypeError):
+            mapping["new"] = 1
+
+    journey_exchange.append_exchange_ledger(path, _exchange_finished(event_id=pending, attempt=2))
+    retried = load(path)
+    assert retried.finished[third]["attempt"] == 2
+    assert retried.completed[pending] == retried.finished[third]
+    assert retried.incomplete_attempts[third] == (1,)
+    assert state.finished[third]["attempt"] == 1
+
+
+def test_exchange_ledger_roundtrip_refuses_invalid_history(tmp_path, offline):
+    path = tmp_path / journey_exchange.EXCHANGE_LEDGER_KEY
+    start, finish = _exchange_started(), _exchange_finished()
+    parallel = _exchange_started(assignment_id="assign-2")
+    for rows in (
+        [_exchange_started(attempt=2)],
+        [start, start],
+        [start, _exchange_started(attempt=3)],
+        [finish],
+        [start, _exchange_finished(assignment_id="assign-2")],
+        [start, _exchange_finished(attempt=2)],
+        [start, _exchange_finished(protocol="other")],
+        [start, _exchange_finished(base=_EXCHANGE_HEAD)],
+        [start, _exchange_finished(head=_EXCHANGE_BASE)],
+        [start, finish, _exchange_started(attempt=2)],
+        [start, finish, parallel],
+        [start, parallel, finish, _exchange_finished(assignment_id="assign-2")],
+        [start, dict(parallel, base=_EXCHANGE_HEAD)],
+        [_exchange_started(project=journey_verify.CONTROL_PROJECT)],
+        [start, _exchange_finished(verifier=finish["builder"])],
+        [start, _exchange_finished(receipts_verified=False)],
+        [start, _exchange_finished(obligations=[])],
+    ):
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        with pytest.raises(Refused, match="^invalid-ledger$"):
+            journey_exchange.load_exchange_ledger(path)
+
+    encoded = json.dumps(start).encode()
+    for data in (
+        b'{"attempt":1,' + encoded[1:], b'{"attempt":NaN}', b'{"attempt":Infinity}',
+        encoded + b"\n\n", b" \t\n", b"\xff", b"[]", b"{",
+    ):
+        path.write_bytes(data)
+        with pytest.raises(Refused, match="^invalid-ledger$"):
+            journey_exchange.load_exchange_ledger(path)
+
+    path.write_bytes(encoded + b"\n")
+    with pytest.raises(Refused, match="^project-mismatch$"):
+        journey_exchange.load_exchange_ledger(path, project="other")
+    journey_exchange.append_exchange_ledger(path, dict(parallel, project="other"))
+    with pytest.raises(Refused, match="^project-mismatch$"):
+        journey_exchange.load_exchange_ledger(path)
+
+    path.write_bytes(encoded + b"\n" + json.dumps(_exchange_finished(attribution="a" * 40)).encode())
+    with pytest.raises(Refused, match="^unsafe-output$"):
+        journey_exchange.load_exchange_ledger(path)
+
+
+def test_exchange_ledger_roundtrip_refuses_unsafe_paths(tmp_path, offline):
+    name = journey_exchange.EXCHANGE_LEDGER_KEY
+    real = tmp_path / "out"
+    real.mkdir()
+    path = real / name
+    path.write_bytes(b"unchanged")
+    alias = tmp_path / "alias"
+    alias.symlink_to(real, target_is_directory=True)
+    link = tmp_path / "link"
+    link.symlink_to(path)
+    dangling = tmp_path / "dangling"
+    dangling.symlink_to(tmp_path / "missing")
+    for bad_path in (
+        journey_verify.ROOT / name, Path("/srv/orch") / name, link, dangling, real,
+        alias / name, alias / "fresh" / name, alias / ".." / name,
+    ):
+        with pytest.raises(Refused, match="^unsafe-output-dir$"):
+            journey_exchange.load_exchange_ledger(bad_path)
+    assert path.read_bytes() == b"unchanged"
+    assert not (real / "fresh").exists()
+    assert not (tmp_path / "missing").exists()
