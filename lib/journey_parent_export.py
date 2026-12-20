@@ -93,6 +93,7 @@ class ParentAssessment:
     outcome: OutcomeRow
     contradictions: tuple[JourneyContradiction, ...]
     evidence: tuple[MatchedEvidence, ...]
+    counted: tuple[MatchedEvidence, ...]
     required_qa: tuple[str, ...]
     journey_status: JourneyStatus
     audit_observations: tuple[dict, ...]
@@ -288,6 +289,7 @@ def _assess(
         outcome=row,
         contradictions=tuple(contradictions),
         evidence=evidence,
+        counted=tuple(counted),
         required_qa=tuple(item.required_qa for item in evidence if item.required_qa is not None),
         journey_status=_journey_status(evidence),
         audit_observations=tuple(_audit(project, item) for item in counted),
@@ -413,11 +415,10 @@ def _measure(values: list[float | None]) -> dict:
 
 def _section(cohort: eval_parent_cohort.CohortReport, assessments: list[ParentAssessment], eligible: dict) -> dict:
     scoring = cohort.scoring
-    evidence = [item for assessment in assessments for item in assessment.evidence]
-    counted = [item for item in evidence if item.production and item.status == "matched"]
+    counted = [item for assessment in assessments for item in assessment.counted]
     return {
         "eligible": eligible,
-        "reached": _fraction(sum(a.journey_status == "matched" for a in assessments), len(assessments)),
+        "reached": _fraction(sum(bool(a.counted) for a in assessments), len(assessments)),
         "proved": _fraction(scoring.counts["verified"], scoring.denominator),
         "contradicted": _fraction(scoring.counts["contradicted"], scoring.denominator),
         "unknown": _fraction(scoring.counts["unknown"], scoring.denominator),

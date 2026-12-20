@@ -578,3 +578,16 @@ def test_decision_unknown_costs_stay_unknown():
             reconcile_cohort(**inputs, as_of=AS_OF)
     with pytest.raises(ValueError, match="^invalid-cost:"):
         reconcile_cohort(**decision_inputs(green_costs=(-0.5, 0.5)), as_of=AS_OF)
+
+
+@pytest.mark.parametrize("green_costs", [(120, 0.5), (None, None)])
+def test_decision_withholds_foreign_initiative_evidence_from_reached_and_costs(green_costs):
+    inputs = decision_inputs(green_costs=green_costs)
+    inputs["parents"] = [
+        replace(item, promise=replace(item.promise, initiative_id="other-initiative")) if item.parent == "green" else item
+        for item in inputs["parents"]
+    ]
+    cohort = export_decision(reconcile_cohort(**inputs, as_of=AS_OF))["cohort"]
+    assert cohort["reached"] == fraction(2, 6)
+    assert cohort["costs"]["runtime_seconds"] == measure(2, 2, 90, 90)
+    assert cohort["costs"]["journey_spend_usd"] == measure(2, 2, 0.35, 0.35)

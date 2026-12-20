@@ -156,13 +156,17 @@ still pauses the recommendation with a `challenge:` reason.
 Each count is a numerator, denominator and rate. Cohort `eligible` divides
 enrolled parents by the cohort size of 20 and shows the shortfall, exclusions
 and unresolved rows before the boundary. `reached` counts parents with
-production journey evidence at the composed head by `as_of`. `proved`,
+counted production journey evidence at the composed head by `as_of`, so a
+parent whose promise belongs to another initiative is never reached. `proved`,
 `contradicted` and `unknown` divide the seven-day states by every enrolled
 parent, and `states` keeps the immature, unfinished and abandoned counts.
 `audit_coverage` is the cohort report's claimed-pass coverage.
 
-The four error classes never overlap. A material false pass is a claimed
-parent with a material contradiction. An inherited failure is a pre-existing
+A single journey event falls into at most one of the event classes:
+material contradiction, inherited failure or evaluator error. A parent can
+still appear in several lists, such as `missing_proof` with an evaluator
+error, or one class per run when it has several runs. A material false pass
+is a claimed parent with a material contradiction. An inherited failure is a pre-existing
 contradiction, which is never material. Missing proof is the promise's
 `missing_proof` state. An evaluator error is an incomplete or adapterless run,
 including a rehearsal, and it never proves or contradicts.
