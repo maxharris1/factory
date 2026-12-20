@@ -4,6 +4,7 @@ import ast
 import copy
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -26,7 +27,14 @@ MODULE_PATH = ROOT / "lib/qa_runners/grok_cli_plan.py"
 
 NOW = 1_800_000_000
 ACCOUNT = "personal-acct-7238"
-ABSENT = object()
+
+
+class _Absent:
+    def __repr__(self) -> str:
+        return "absent"
+
+
+ABSENT = _Absent()
 
 
 @pytest.fixture(autouse=True)
@@ -345,7 +353,7 @@ def test_explicit_xhigh_pin_must_be_approved_and_listed_itself() -> None:
 
 
 _PROTECTION_CASES = [
-    pytest.param(field, bad_value, code, id=f"{field}-{bad_value!r}")
+    pytest.param(field, bad_value, code, id=f"{field}-{label}")
     for field, code in (
         ("personal", "not-personal"),
         ("cloud_eligible", "cloud-ineligible"),
@@ -354,7 +362,12 @@ _PROTECTION_CASES = [
         ("topups_blocked", "spend-unprotected"),
         ("overages_blocked", "spend-unprotected"),
     )
-    for bad_value in (ABSENT, False, "true", 1)
+    for bad_value, label in (
+        (ABSENT, "absent"),
+        (False, "false"),
+        ("true", "str-true"),
+        (1, "int-1"),
+    )
 ]
 
 
@@ -536,3 +549,28 @@ def test_module_is_pure_and_registers_no_runner() -> None:
             imported.add(node.module.split(".")[0])
     assert "subprocess" not in imported
     assert "grok-cli" not in registered()
+
+
+def test_parametrize_ids_are_xdist_deterministic() -> None:
+    addr_pattern = re.compile(r"\bat 0x[0-9a-fA-F]+\b")
+    assert not addr_pattern.search(repr(ABSENT))
+
+    parametrized_tests = 0
+    for obj in list(globals().values()):
+        for mark in getattr(obj, "pytestmark", ()):
+            if mark.name != "parametrize":
+                continue
+            parametrized_tests += 1
+            argvalues = mark.args[1] if len(mark.args) > 1 else mark.kwargs.get("argvalues", ())
+            explicit_ids = mark.kwargs.get("ids")
+            for idx, item in enumerate(argvalues):
+                if hasattr(item, "id") and item.id is not None:
+                    assert isinstance(item.id, str)
+                    assert not addr_pattern.search(item.id), f"non-deterministic id: {item.id}"
+                elif explicit_ids is None:
+                    raw_values = getattr(item, "values", (item,))
+                    for val in raw_values:
+                        assert not addr_pattern.search(repr(val)), (
+                            f"non-deterministic param repr at index {idx}: {val!r}"
+                        )
+    assert parametrized_tests > 0
