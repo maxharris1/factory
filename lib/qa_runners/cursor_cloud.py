@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -12,6 +13,8 @@ import math
 import os
 from pathlib import Path
 import re
+import socket
+import ssl
 import tempfile
 import threading
 import time
@@ -37,6 +40,7 @@ from lib.qa_runners import (
     RunnerOutage,
     UsageLimit,
     register,
+    uncertain_submission,
 )
 from lib.redact import redact
 
@@ -413,6 +417,20 @@ def _parse_error_body(raw_text: str) -> _ParsedError:
     return _ParsedError(code="", message="", fallback=stripped)
 
 
+_UNCONNECTED = frozenset({errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH})
+
+
+def _never_sent(exc: BaseException) -> bool:
+    """True when connection setup failed, so the request never reached the provider.
+
+    urllib wraps only connect and send errors in URLError, so a TLS error there precedes a complete request.
+    """
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else None
+    return isinstance(reason, (socket.gaierror, ssl.SSLError)) or (
+        isinstance(reason, OSError) and reason.errno in _UNCONNECTED
+    )
+
+
 def _classify(
     status: int | None,
     body: bytes | str,
@@ -677,14 +695,18 @@ class CursorCloudRunner:
             ) from None
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
             reason = str(exc.reason) if isinstance(exc, urllib.error.URLError) and exc.reason else str(exc)
-            raise _classify(
+            lost = _classify(
                 None,
                 b"",
                 method=method,
                 path_template=template,
                 reason=reason or type(exc).__name__,
                 secret=key,
-            ) from None
+            )
+            posted = method == "POST" and template == "/v1/agents" and not _never_sent(exc)
+            if posted and isinstance(lost, RunnerOutage):
+                uncertain_submission(lost)
+            raise lost from None
 
         if len(raw_body) > _MAX_RESPONSE_BYTES:
             raise _BadPayload(f"{RUNNER_NAME} {method} {template} response exceeded size limit")

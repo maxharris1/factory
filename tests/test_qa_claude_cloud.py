@@ -53,7 +53,7 @@ from lib.qa_runners import (
     RunnerOutage,
     UsageLimit,
 )
-from lib.qa_runners import _claude_cloud_exec, claude_cloud
+from lib.qa_runners import _claude_cloud_exec, claude_cloud, submission_uncertain
 from lib.qa_runners._claude_cloud_exec import _looks_like_trust_prompt
 from lib.qa_runners.claude_cloud import (
     BINARY_ENV,
@@ -2868,6 +2868,7 @@ def test_remote_stop_reply_round_trips_through_the_exec_helper(tmp_path: Path) -
 @pytest.mark.parametrize(
     "lost_reply,error,expected",
     [(Exchanged(255, b"", "Connection closed"), RunnerOutage, "unknown"),
+     (Exchanged(255, b"", "timed out after 255 seconds", timed_out=True), RunnerOutage, "unknown"),
      (Exchanged(255, b"\n", "profile: Permission denied\nConnection closed by remote host"), LaunchFailed, "unknown"),
      (Exchanged(0, b"truncated", ""), LaunchFailed, "no-reply")],
 )
@@ -2892,6 +2893,7 @@ def test_remote_launch_replayed_after_a_lost_reply_returns_the_original_session(
     with pytest.raises(error) as caught:
         _ssh_runner(tmp_path, transport, target=target).launch(lane)
     failure = claude_cloud.launch_failure_class(caught.value)
+    assert submission_uncertain(caught.value) is (error is RunnerOutage)
     assert b"session_01TestClaude0001" in lost[0].stdout
 
     replayed = _ssh_runner(tmp_path, transport, target=target).launch(lane)
@@ -2908,6 +2910,27 @@ def test_remote_launch_replayed_after_a_lost_reply_returns_the_original_session(
             text = path.read_bytes()
             assert lane.brief.encode() not in text
             assert b"SECRET_SIG_TOKEN" not in text
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    ["ssh: connect to host bot.example port 22: Connection refused",
+     "ssh: Could not resolve hostname bot.example: nodename nor servname provided, or not known",
+     "kex_exchange_identification: Connection closed by remote host",
+     "Unable to negotiate with 10.0.0.5 port 22: no matching host key type found. Their offer: ssh-dss",
+     "Connection timed out during banner exchange"],
+)
+def test_remote_launch_that_never_reached_the_bot_is_a_definite_outage(tmp_path: Path, stderr: str) -> None:
+    class _Unreachable(_CannedOpTransport):
+        def exchange(self, argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+            self.calls.append((list(argv), input, timeout))
+            return Exchanged(255, b"", stderr)
+
+    transport = _Unreachable(CANNED_OK)
+    with pytest.raises(RunnerOutage, match="cannot reach") as caught:
+        _ssh_runner(tmp_path, transport).launch(_lane())
+    assert not submission_uncertain(caught.value)
+    assert [req["op"] for req in _requests(transport, "launch")] == ["launch"]
 
 
 def test_remote_launch_replayed_under_a_new_account_stops_under_the_launch_account(
@@ -3995,6 +4018,7 @@ def test_local_launch_timeout_redacts_repository_urls_and_api_keys(tmp_path: Pat
     with pytest.raises(RunnerOutage, match="launch timed out") as exc_info:
         runner.launch(_lane("lane-stalled-local"))
     _assert_redacted(str(exc_info.value))
+    assert submission_uncertain(exc_info.value)
 
 
 def test_remote_launch_timeout_redacts_repository_urls_and_api_keys(tmp_path: Path) -> None:
@@ -4003,6 +4027,7 @@ def test_remote_launch_timeout_redacts_repository_urls_and_api_keys(tmp_path: Pa
 
     with pytest.raises(RunnerOutage, match="timeout") as exc_info:
         _ssh_runner(tmp_path, transport, launch_timeout=1).launch(_lane("lane-stalled-remote"))
+    assert submission_uncertain(exc_info.value)
     _assert_redacted(str(exc_info.value))
 
 

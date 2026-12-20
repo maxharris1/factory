@@ -38,7 +38,9 @@ from lib.qa_env_manifest import (
     valid_scratch_path,
 )
 from lib.qa_observations import Observations, ProbeJob, read_observations
-from lib.qa_runners import AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage
+from lib.qa_runners import (
+    AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, uncertain_submission,
+)
 from lib.qa_runners.local_docker import write_lane_evidence
 
 PROVIDER = "gemini-trial"
@@ -1269,7 +1271,7 @@ class GeminiTrialRunner:
             for rec in records.values():
                 if rec.lane_id == lane.lane_id:
                     if rec.state in ("reserved", "ambiguous"):
-                        raise RunnerOutage(f"attempt-uncertain: {rec.agent_id}")
+                        raise uncertain_submission(RunnerOutage(f"attempt-uncertain: {rec.agent_id}"))
                     return rec.launched(adopted=True)
 
             ws = self.workspace(lane) if callable(self.workspace) else self.workspace
@@ -1301,14 +1303,14 @@ class GeminiTrialRunner:
             except Exception as exc:
                 rec.state = "ambiguous"
                 rec.save(directory)
-                raise RunnerOutage(f"attempt-uncertain: {rec.agent_id}") from exc
+                raise uncertain_submission(RunnerOutage(f"attempt-uncertain: {rec.agent_id}")) from exc
             if not (
                 isinstance(handle, WorkerHandle) and handle.nonce == nonce
                 and isinstance(handle.handle_id, str) and handle.handle_id.strip()
             ):
                 rec.state = "ambiguous"
                 rec.save(directory)
-                raise RunnerOutage(f"identity-mismatch: {rec.agent_id}")
+                raise uncertain_submission(RunnerOutage(f"identity-mismatch: {rec.agent_id}"))
             rec.handle_id = handle.handle_id
             rec.state = "started"
             rec.save(directory)

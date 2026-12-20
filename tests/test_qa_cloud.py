@@ -22,6 +22,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -5662,7 +5663,10 @@ def test_ordered_circuit_claim_uses_the_configured_backup_before_launch(tmp_path
     [(event,)] = lab.run.rows(
         "SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-runner-moved'", job_id
     )
-    assert json.loads(event)["reason"] == "circuit-open"
+    assert json.loads(event) == {
+        "assigned": "claude-cloud", "from": "claude-cloud", "to": "cursor-cloud", "reason": "circuit-open",
+        "stage": "claim", "policy": "ordered", "attempt": 1, "lane": 1,
+    }
     lab.run.post("q1", lab.only_comment())
     lab.run.poll(12)
     assert lab.run.rows("SELECT runner, state, result FROM qa_runs") == [("cursor-cloud", "reported", "PASS")]
@@ -8754,6 +8758,391 @@ def test_unweighted_ordered_requeue_reads_only_bounded_launch_history() -> None:
     ]
 
 
+ORDERED_PRIMARY, ORDERED_BACKUP = "cursor-cloud", "claude-cloud"
+PRIVATE = "private acct-7002 https://provider.invalid/raw"
+
+
+def _ordered_lab(tmp_path: Path, **kwargs: Any) -> Lab:
+    return Lab(tmp_path, lanes=1, runners=(ORDERED_PRIMARY, ORDERED_BACKUP), gate="block", **kwargs)
+
+
+def _ordered_move(reason: str, *, attempt: int = 1, lane: int = 1, assigned: str = ORDERED_PRIMARY,
+                  source: str = ORDERED_PRIMARY, to: str = ORDERED_BACKUP, stage: str = "launch") -> dict:
+    return {
+        "assigned": assigned, "from": source, "to": to, "reason": reason, "stage": stage,
+        "policy": "ordered", "attempt": attempt, "lane": lane,
+    }
+
+
+def _assert_no_private_detail(lab: Lab) -> None:
+    for (detail,) in lab.run.rows("SELECT detail FROM job_events"):
+        assert "private" not in detail and "https://" not in detail and "agent" not in detail
+    for (detail,) in lab.run.rows("SELECT detail FROM job_events WHERE event = 'qa-runner-moved'"):
+        assert set(json.loads(detail)) <= {"assigned", "from", "to", "reason", "stage", "policy", "attempt", "lane"}
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("backup", ["accepts", "refuses"])
+@pytest.mark.parametrize("primary", ["normal", "usage", "outage"])
+def test_ordered_launch_move_records_each_committed_move(tmp_path: Path, primary: str, backup: str) -> None:
+    lab = _ordered_lab(tmp_path)
+    run_id = _ready_thread(lab)
+    job_id = _qa_job_id(lab, run_id)
+    if primary == "usage":
+        lab.fakes[ORDERED_PRIMARY].launch_errors.append(UsageLimit(PRIVATE))
+    elif primary == "outage":
+        lab.fakes[ORDERED_PRIMARY].launch_errors.append(RunnerOutage(PRIVATE))
+    if backup == "refuses":
+        lab.fakes[ORDERED_BACKUP].launch_errors.append(LaunchFailed(f"workspace refused {PRIVATE}"))
+    lab.tick(3)
+
+    moved = _assignment_events(lab, job_id, "qa-runner-moved")
+    if primary == "normal":
+        assert moved == []
+        assert len(lab.fakes[ORDERED_PRIMARY].launched) == 1 and lab.fakes[ORDERED_BACKUP].launched == []
+        assert lab.run.rows("SELECT runner FROM qa_runs") == [(ORDERED_PRIMARY,)]
+        return
+    reason = "launch-usage-limit" if primary == "usage" else "launch-outage"
+    [(attempt,)] = lab.run.rows("SELECT attempt FROM jobs WHERE id = ?", job_id)
+    [(lane_no,)] = lab.run.rows("SELECT lane_no FROM qa_lanes WHERE job_id = ?", job_id)
+    assert moved == [_ordered_move(reason, attempt=attempt, lane=lane_no)]
+    assert lab.fakes[ORDERED_PRIMARY].launched == []
+    assert lab.run.rows("SELECT runner FROM qa_runs") == [(ORDERED_BACKUP,)]
+    [(detail,)] = lab.run.rows("SELECT detail FROM jobs WHERE id = ?", job_id)
+    assert json.loads(detail)["runner"] == ORDERED_PRIMARY
+    if backup == "refuses":
+        assert lab.fakes[ORDERED_BACKUP].launched == []
+        assert lab.run.rows("SELECT runner, state, agent_id FROM qa_lanes WHERE job_id = ?", job_id) == [
+            (ORDERED_BACKUP, "gap", None)
+        ]
+        assert lab.header()["result"] == "BLOCKED"
+    else:
+        assert len(lab.fakes[ORDERED_BACKUP].launched) == 1
+        assert lab.header()["result"] == "PASS"
+    _assert_no_private_detail(lab)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_ordered_launch_move_skipped_backup_is_not_a_move(tmp_path: Path) -> None:
+    lab = _ordered_lab(tmp_path)
+    job_id = lab.enqueue(ids=1, runner=ORDERED_PRIMARY)
+    _set_backoff(lab, ORDERED_BACKUP)
+    lab.fakes[ORDERED_PRIMARY].launch_errors.append(UsageLimit(PRIVATE))
+    lab.tick()
+
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("queued",)]
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == []
+    [unserved] = _assignment_events(lab, job_id, "qa-unserved")
+    assert unserved["reasons"] == {ORDERED_PRIMARY: "launch-usage-limit", ORDERED_BACKUP: "backoff"}
+    assert lab.launched() == []
+    _assert_no_private_detail(lab)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("cancel", [False, True], ids=["restart", "cancel-then-restart"])
+def test_ordered_launch_move_survives_worker_reconstruction(tmp_path: Path, cancel: bool) -> None:
+    lab = _ordered_lab(tmp_path)
+    run_id = _ready_thread(lab)
+    job_id = _qa_job_id(lab, run_id)
+    lab.fakes[ORDERED_PRIMARY].launch_errors.append(RunnerOutage(PRIVATE))
+    lab.fakes[ORDERED_BACKUP].launch_errors.append(_Crash("worker died after the move committed"))
+    with pytest.raises(_Crash):
+        lab.tick()
+    print("\n".join(lab.logs))
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == [_ordered_move("launch-outage")]
+    assert lab.run.rows("SELECT runner, state, agent_id FROM qa_lanes WHERE job_id = ?", job_id) == [
+        (ORDERED_BACKUP, "launching", None)
+    ]
+    if cancel:
+        with lab.run.queue.connect() as connection:
+            connection.execute("UPDATE jobs SET state = 'cancelled' WHERE id = ?", (job_id,))
+    lab.worker = lab.new_worker()
+    lab.tick(3)
+
+    print("\n".join(lab.logs))
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == [_ordered_move("launch-outage")]
+    assert lab.fakes[ORDERED_PRIMARY].launched == []
+    if cancel:
+        assert lab.fakes[ORDERED_BACKUP].stopped == [f"{ORDERED_BACKUP}-1"]
+        assert lab.run.rows("SELECT runner, state FROM qa_lanes WHERE job_id = ?", job_id) == [
+            (ORDERED_BACKUP, "cancelled")
+        ]
+    else:
+        assert len(lab.fakes[ORDERED_BACKUP].launched) == 1
+        assert lab.header()["result"] == "PASS"
+    _assert_no_private_detail(lab)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_ordered_launch_move_chain_and_later_lane(tmp_path: Path) -> None:
+    third = "local-docker"
+    lab = Lab(tmp_path, lanes=2, cap=1, runners=(ORDERED_PRIMARY, ORDERED_BACKUP), gate="block")
+    base = lab.run.thread.base.factory
+    chained = replace(base, qa=replace(base.qa, runners=(*base.qa.runners, QaRunner(third, "playwright:latest"))))
+    lab.fakes[third] = FakeRunner(third)
+    lab.worker = lab.new_worker()
+    lab.worker.factory = lambda repo: chained
+    job_id = lab.enqueue(ids=2, runner=ORDERED_PRIMARY)
+    lab.fakes[ORDERED_PRIMARY].launch_errors.append(RunnerOutage(PRIVATE))
+    lab.fakes[ORDERED_BACKUP].launch_errors.append(UsageLimit(PRIVATE))
+    lab.silent.add((0, 1))
+    lab.tick()
+
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == [
+        _ordered_move("launch-outage"),
+        _ordered_move("launch-usage-limit", source=ORDERED_BACKUP, to=third),
+    ]
+    assert len(lab.fakes[third].launched) == 1
+    lab.fakes[third].launch_errors.append(RunnerOutage(PRIVATE))
+    lab.silent.clear()
+    lab.tick(4)
+
+    assert len(_assignment_events(lab, job_id, "qa-runner-moved")) == 2
+    assert len(lab.fakes[third].launched) == 1
+    assert lab.fakes[ORDERED_PRIMARY].launched == lab.fakes[ORDERED_BACKUP].launched == []
+    assert ("gap", "launch-failed:RunnerOutage", third) in [row[3:] for row in lab.lanes()]
+    _assert_no_private_detail(lab)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("case", ["accepted", "generic-failure", "submitted-then-crash"])
+def test_ordered_launch_never_moves_ambiguous_or_accepted(tmp_path: Path, case: str) -> None:
+    lab = _ordered_lab(tmp_path)
+    job_id = lab.enqueue(ids=1, runner=ORDERED_PRIMARY)
+    fake = lab.fakes[ORDERED_PRIMARY]
+    if case == "generic-failure":
+        fake.launch_errors.append(LaunchFailed(PRIVATE))
+    elif case == "submitted-then-crash":
+        submit = fake.launch
+
+        def crash(lane: Lane) -> Launched:
+            submit(lane)
+            raise _Crash("worker died after the provider accepted")
+
+        fake.launch = crash
+        with pytest.raises(_Crash):
+            lab.tick()
+        del fake.launch
+        lab.worker = lab.new_worker()
+    lab.tick(3)
+
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == []
+    assert lab.fakes[ORDERED_BACKUP].launched == []
+    assert len(fake.launched) == (0 if case == "generic-failure" else 1)
+    assert [row[-1] for row in lab.lanes()] == [ORDERED_PRIMARY]
+    _assert_no_private_detail(lab)
+
+
+class _LostReplyOpener:
+    """Cursor accepts POST /v1/agents, then the reply is lost (or the gateway answers 503)."""
+
+    def __init__(self, fake: FakeRunner, reply: str) -> None:
+        self.fake, self.reply, self.posts = fake, reply, 0
+
+    def open(self, req: urllib.request.Request, timeout: float | None = None) -> Any:
+        assert req.get_method() == "POST" and req.full_url.endswith("/v1/agents")
+        self.posts += 1
+        if self.reply == "503":
+            raise urllib.error.HTTPError(req.full_url, 503, "unavailable", {}, io.BytesIO(b"{}"))  # type: ignore[arg-type]
+        self.fake.agents[f"bc-lost-{self.posts}"] = "running"
+        response = io.BytesIO()
+        response.status = 201  # type: ignore[attr-defined]
+
+        def read(_size: int = -1) -> bytes:
+            raise TimeoutError("timed out")
+
+        response.read = read  # type: ignore[method-assign]
+        return response
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("reply", ["lost-after-201", "503"])
+def test_ordered_launch_lost_cursor_reply_is_not_attributed_as_an_outage_move(
+    tmp_path: Path, reply: str
+) -> None:
+    lab = _ordered_lab(tmp_path)
+    job_id = lab.enqueue(ids=1, runner=ORDERED_PRIMARY)
+    fake = lab.fakes[ORDERED_PRIMARY]
+    cursor = CursorCloudRunner(
+        CursorCloudConfig(work_root=tmp_path / "cursor-work"), environ={DEFAULT_KEY_ENV: "test-cursor-key"}
+    )
+    opener = _LostReplyOpener(fake, reply)
+    cursor._opener = opener  # type: ignore[assignment]
+    fake.launch = cursor.launch  # type: ignore[method-assign]
+    lab.tick(3)
+
+    assert opener.posts == 1
+    assert len(lab.fakes[ORDERED_BACKUP].launched) == 1
+    assert lab.header()["result"] == "PASS"
+    moved = _assignment_events(lab, job_id, "qa-runner-moved")
+    assert moved == ([] if reply == "lost-after-201" else [_ordered_move("launch-outage")])
+    _assert_no_private_detail(lab)
+
+
+@contextlib.contextmanager
+def _tls_alert_endpoint() -> Iterator[str]:
+    """Loopback endpoint that answers the ClientHello with a fatal handshake_failure alert."""
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    server.listen(4)
+
+    def serve() -> None:
+        while True:
+            try:
+                peer, _ = server.accept()
+            except OSError:
+                return
+            with peer:
+                peer.recv(4096)
+                peer.sendall(b"\x15\x03\x03\x00\x02\x02\x28")
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield f"https://127.0.0.1:{server.getsockname()[1]}"
+    finally:
+        server.close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("setup", ["refused", "tls-alert", "cert-unverified"])
+def test_ordered_launch_refused_cursor_connection_is_attributed_as_an_outage_move(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setup: str
+) -> None:
+    import http.client
+    import ssl
+
+    lab = _ordered_lab(tmp_path)
+    job_id = lab.enqueue(ids=1, runner=ORDERED_PRIMARY)
+    endpoint: contextlib.AbstractContextManager[str]
+    if setup == "refused":
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed:
+            closed.bind(("127.0.0.1", 0))
+            endpoint = contextlib.nullcontext(f"http://127.0.0.1:{closed.getsockname()[1]}")
+    elif setup == "tls-alert":
+        endpoint = _tls_alert_endpoint()
+    else:
+        def unverified(self: http.client.HTTPSConnection) -> None:
+            raise ssl.SSLCertVerificationError(1, "certificate verify failed: self-signed certificate")
+
+        monkeypatch.setattr(http.client.HTTPSConnection, "connect", unverified)
+        endpoint = contextlib.nullcontext("https://127.0.0.1:9")
+    with endpoint as api_base:
+        _run_ordered_cursor_launch(lab, tmp_path, api_base)
+
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == [_ordered_move("launch-outage")]
+    assert lab.fakes[ORDERED_BACKUP].launched == []
+    assert lab.run.rows("SELECT runner, state, agent_id FROM qa_lanes WHERE job_id = ?", job_id) == [
+        (ORDERED_BACKUP, "gap", None)
+    ]
+    _assert_no_private_detail(lab)
+
+
+def _run_ordered_cursor_launch(lab: Lab, tmp_path: Path, api_base: str) -> None:
+    cursor = CursorCloudRunner(
+        CursorCloudConfig(api_base=api_base, work_root=tmp_path / "cursor-work"),
+        environ={DEFAULT_KEY_ENV: "test-cursor-key"},
+    )
+    lab.fakes[ORDERED_PRIMARY].launch = cursor.launch  # type: ignore[method-assign]
+    lab.fakes[ORDERED_BACKUP].launch_errors.append(LaunchFailed(f"workspace refused {PRIVATE}"))
+    lab.tick(3)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("lost", ["closed", "timed-out"])
+def test_ordered_chain_lost_claude_helper_reply_is_not_attributed_as_a_move(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lost: str
+) -> None:
+    from tests.test_qa_claude_cloud import _bot_transport, _calls, _ssh_runner
+
+    third = "local-docker"
+    lab = _ordered_lab(tmp_path / "lab")
+    base = lab.run.thread.base.factory
+    chained = replace(base, qa=replace(base.qa, runners=(*base.qa.runners, QaRunner(third, "playwright:latest"))))
+    lab.fakes[third] = FakeRunner(third)
+    lab.worker = lab.new_worker()
+    lab.worker.factory = lambda repo: chained
+    job_id = lab.enqueue(ids=1, runner=ORDERED_PRIMARY)
+    lab.fakes[ORDERED_PRIMARY].launch_errors.append(UsageLimit(PRIVATE))
+    transport, bot_state = _bot_transport(tmp_path)
+    dispatch = transport.exchange
+    lost_reply = (
+        Exchanged(255, b"", "Connection closed") if lost == "closed"
+        else Exchanged(255, b"", "timed out after 255 seconds", timed_out=True)
+    )
+    dropped: list[Exchanged] = []
+
+    def _lose_the_first_launch_reply(argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        reply = dispatch(argv, timeout=timeout, input=input)
+        if json.loads(input)["op"] == "launch" and not dropped:
+            dropped.append(reply)
+            return lost_reply
+        return reply
+
+    monkeypatch.setattr(transport, "exchange", _lose_the_first_launch_reply)
+    lab.fakes[ORDERED_BACKUP].launch = (  # type: ignore[method-assign]
+        lambda lane: _ssh_runner(tmp_path, transport, environments={"full-stack": "ccpool_full_stack"}).launch(
+            replace(lane, base_ref="main", commits=())
+        )
+    )
+    lab.tick(3)
+
+    assert b"session_" in dropped[0].stdout
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == [_ordered_move("launch-usage-limit")]
+    assert len([call for call in _calls(bot_state) if "-p" not in call["argv"]]) == 1
+    _assert_no_private_detail(lab)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_ordered_launch_move_keeps_policy_readers_unchanged(tmp_path: Path) -> None:
+    lab = _ordered_lab(tmp_path, shares_usage_with=BOTH)
+    run_id = _ready_thread(lab)
+    job_id = _qa_job_id(lab, run_id)
+    lab.fakes[ORDERED_PRIMARY].launch_errors.append(UsageLimit(PRIVATE))
+    refused_at = lab.run.now[0]
+    lab.tick(3)
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == [_ordered_move("launch-usage-limit")]
+    assert lab.run.rows("SELECT runner, until FROM qa_runner_backoff") == [
+        (ORDERED_PRIMARY, refused_at + BACKOFF_SECONDS)
+    ]
+    assert lab.run.rows("SELECT * FROM qa_runner_failures") == []
+    assert lab.header()["runner"] == ORDERED_BACKUP
+    assert "moved" not in lab.only_comment()
+
+    worker = lab.new_worker()
+    with lab.run.queue.connect() as connection:
+        now = lab.run.now[0]
+        with_row = worker._spent_recipients(connection, now)
+        connection.execute("SAVEPOINT probe")
+        connection.execute("DELETE FROM job_events WHERE event = 'qa-runner-moved'")
+        without_row = worker._spent_recipients(connection, now)
+        connection.execute("ROLLBACK TO probe")
+        assert with_row == without_row == frozenset()
+        assert reconcile_assignments(connection).jobs == ()
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_spent_recipients_still_counts_legacy_and_weighted_moves(tmp_path: Path) -> None:
+    lab = _ordered_lab(tmp_path, shares_usage_with=BOTH)
+    job_id = lab.enqueue(ids=1, runner=ORDERED_PRIMARY)
+    _set_backoff(lab, ORDERED_PRIMARY)
+    legacy = {"assigned": ORDERED_PRIMARY, "from": ORDERED_PRIMARY, "reason": "launch-usage-limit",
+              "stage": "launch", "to": ORDERED_BACKUP}
+    with lab.run.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO job_events (job_id, repo, ticket_id, action, recipient, event, detail, recorded_at)"
+            " VALUES (?, ?, '784', 'qa', 'qa', 'qa-runner-moved', ?, ?)",
+            (job_id, REPO.lower(), json.dumps(legacy), lab.run.now[0]),
+        )
+        assert lab.worker._spent_recipients(connection, lab.run.now[0]) == frozenset({"cursor"})
+        connection.execute(
+            "UPDATE job_events SET detail = ? WHERE event = 'qa-runner-moved'",
+            (json.dumps(_ordered_move("launch-usage-limit")),),
+        )
+        assert lab.worker._spent_recipients(connection, lab.run.now[0]) == frozenset()
+
+
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
 def test_tagged_setup_streak_pauses_only_the_project(tmp_path: Path) -> None:
     lab = Lab(tmp_path, lanes=1)
@@ -9493,8 +9882,11 @@ def test_usage_limit_before_a_failed_fallback_still_waits_behind_recipient_build
     lab.fakes["cursor-cloud"].launch_errors.append(RunnerOutage("down"))
     lab.tick()
     assert lab.run.rows("SELECT event FROM job_events WHERE job_id = ? ORDER BY id", job) == [
-        ("qa-requeued",), ("qa-unserved",)
+        ("qa-runner-moved",), ("qa-requeued",), ("qa-unserved",)
     ]
+    assert _assignment_events(lab, job, "qa-runner-moved") == [_ordered_move(
+        "launch-usage-limit", assigned="claude-cloud", source="claude-cloud", to="cursor-cloud"
+    )]
     assert lab.run.rows("SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-requeued'", job) == [
         ("claude-cloud:UsageLimit,cursor-cloud:RunnerOutage",)
     ]

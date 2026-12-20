@@ -22,7 +22,7 @@ from lib import qa_capabilities as caps, qa_evidence, qa_fixture_db, qa_storage,
 from lib.factory_md import QaConfig, QaLane, QaRunner
 from lib.harnesses.gemini import AUTH_OVERRIDES
 from lib.qa_observations import ProbeJob
-from lib.qa_runners import Lane, LaunchFailed, RunnerOutage, gemini_trial, registered
+from lib.qa_runners import Lane, LaunchFailed, RunnerOutage, gemini_trial, registered, submission_uncertain
 from lib.qa_runners.gemini_trial import (
     ENV_ALLOWLIST,
     NEON_LOW,
@@ -602,8 +602,9 @@ def test_neon_2_lifecycle(trial_runner, outcome):
     assert "gemini-trial" not in registered()
     if outcome == "ambiguous":
         transport.start_error = OSError("lost launch response")
-        with pytest.raises(RunnerOutage, match="attempt-uncertain"):
+        with pytest.raises(RunnerOutage, match="attempt-uncertain") as lost:
             runner.launch(lane)
+        assert submission_uncertain(lost.value)
         agent_id = create().attempt_id_for_lane(lane.lane_id)
         for call, arg in [(runner.status, agent_id), (runner.collect_result, agent_id), (create().launch, lane)]:
             with pytest.raises(RunnerOutage, match="attempt-uncertain"):
@@ -670,8 +671,9 @@ def test_neon_2_interrupted_reservation(trial_runner, monkeypatch):
         with pytest.raises(KeyboardInterrupt):
             create().launch(_lane())
     runner = create()
-    with pytest.raises(RunnerOutage, match="attempt-uncertain"):
+    with pytest.raises(RunnerOutage, match="attempt-uncertain") as relaunch:
         runner.launch(_lane())
+    assert submission_uncertain(relaunch.value)
     assert not transport.starts
     agent_id = runner.attempt_id_for_lane(_lane().lane_id)
     runner.stop(agent_id)
