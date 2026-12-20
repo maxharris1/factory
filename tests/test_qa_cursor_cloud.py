@@ -440,6 +440,9 @@ def test_launch_timeout_after_submission_stays_an_outage(tmp_path: Path) -> None
     with pytest.raises(RunnerOutage) as unreachable:
         _make_runner(_closed_local_base_url()).ping()
     assert not submission_uncertain(unreachable.value)
+    with pytest.raises(RunnerOutage) as refused:
+        _make_runner(_closed_local_base_url(), work_root=tmp_path / "refused").launch(_lane())
+    assert type(refused.value) is RunnerOutage and not submission_uncertain(refused.value)
 
 
 def test_usage_code_after_acceptance_preserves_the_agent(tmp_path: Path) -> None:

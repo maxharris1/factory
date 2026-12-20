@@ -157,6 +157,7 @@ _SSH_AUTH_REFUSED = re.compile(
     r"too many authentication failures|no supported authentication methods",
     re.IGNORECASE,
 )
+_SSH_NEVER_CONNECTED = re.compile(r"ssh: connect to host |could not resolve hostname", re.IGNORECASE)
 
 _FORBIDDEN_HOST_SUBPATHS = (
     Path(".local") / "state" / "factory",
@@ -1060,18 +1061,21 @@ def _reply_returncode(reply: Mapping[str, object]) -> int:
     return code if type(code) is int and code != 0 else 1
 
 
-def _helper_reply(label: str, result: Exchanged) -> Mapping[str, object]:
+def _helper_reply(label: str, result: Exchanged, *, launch: bool) -> Mapping[str, object]:
     stderr = _sanitize_error_text(result.stderr)
-    if result.timed_out:
-        raise RunnerOutage(f"cannot reach {label} over ssh: {stderr or 'timed out'}")
-    if result.code == SSH_UNREACHABLE:
-        if _SSH_AUTH_REFUSED.search(result.stderr):
-            # Even a lone newline can be the login shell's echo before the helper starts.
-            raise _attributed(
-                LaunchFailed(f"ssh to {label} was refused: {stderr}"),
-                LaunchFailureClass.UNKNOWN if result.stdout else LaunchFailureClass.CONFIG,
-            )
-        raise RunnerOutage(f"cannot reach {label} over ssh: {stderr or f'exit {SSH_UNREACHABLE}'}")
+    if result.code == SSH_UNREACHABLE and not result.timed_out and _SSH_AUTH_REFUSED.search(result.stderr):
+        # Even a lone newline can be the login shell's echo before the helper starts.
+        raise _attributed(
+            LaunchFailed(f"ssh to {label} was refused: {stderr}"),
+            LaunchFailureClass.UNKNOWN if result.stdout else LaunchFailureClass.CONFIG,
+        )
+    if result.timed_out or result.code == SSH_UNREACHABLE:
+        detail = stderr or ("timed out" if result.timed_out else f"exit {SSH_UNREACHABLE}")
+        outage = RunnerOutage(f"cannot reach {label} over ssh: {detail}")
+        # A launch exchange that dropped after connecting may already have started the session.
+        if launch and (result.timed_out or not _SSH_NEVER_CONNECTED.search(result.stderr)):
+            raise uncertain_submission(outage)
+        raise outage
     if result.code != 0:
         raise _attributed(
             LaunchFailed(f"claude helper on {label} exited {result.code}: {stderr or 'no detail'}"),
@@ -1099,7 +1103,10 @@ class _RemoteHelper:
     ) -> tuple[subprocess.CompletedProcess[str], Mapping[str, object]]:
         argv = self.target.argv(_helper_script())
         payload = json.dumps(asdict(request) | {"op": _HELPER_OPS[type(request)]}).encode("utf-8")
-        reply = _helper_reply(self.target.label, self.transport.exchange(argv, timeout=timeout, input=payload))
+        reply = _helper_reply(
+            self.target.label, self.transport.exchange(argv, timeout=timeout, input=payload),
+            launch=isinstance(request, LaunchRequest),
+        )
         if reply.get("ok") is True:
             return subprocess.CompletedProcess(argv, 0, _reply_stdout(reply), _reply_text(reply, "stderr")), reply
         kind = reply.get("kind")

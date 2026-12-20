@@ -8826,6 +8826,7 @@ def test_ordered_launch_move_survives_worker_reconstruction(tmp_path: Path, canc
     lab.fakes[ORDERED_BACKUP].launch_errors.append(_Crash("worker died after the move committed"))
     with pytest.raises(_Crash):
         lab.tick()
+    print("\n".join(lab.logs))
     assert _assignment_events(lab, job_id, "qa-runner-moved") == [_ordered_move("launch-outage")]
     assert lab.run.rows("SELECT runner, state, agent_id FROM qa_lanes WHERE job_id = ?", job_id) == [
         (ORDERED_BACKUP, "launching", None)
@@ -8836,6 +8837,7 @@ def test_ordered_launch_move_survives_worker_reconstruction(tmp_path: Path, canc
     lab.worker = lab.new_worker()
     lab.tick(3)
 
+    print("\n".join(lab.logs))
     assert _assignment_events(lab, job_id, "qa-runner-moved") == [_ordered_move("launch-outage")]
     assert lab.fakes[ORDERED_PRIMARY].launched == []
     if cancel:
@@ -8952,6 +8954,71 @@ def test_ordered_launch_lost_cursor_reply_is_not_attributed_as_an_outage_move(
     assert lab.header()["result"] == "PASS"
     moved = _assignment_events(lab, job_id, "qa-runner-moved")
     assert moved == ([] if reply == "lost-after-201" else [_ordered_move("launch-outage")])
+    _assert_no_private_detail(lab)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_ordered_launch_refused_cursor_connection_is_attributed_as_an_outage_move(tmp_path: Path) -> None:
+    lab = _ordered_lab(tmp_path)
+    job_id = lab.enqueue(ids=1, runner=ORDERED_PRIMARY)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed:
+        closed.bind(("127.0.0.1", 0))
+        api_base = f"http://127.0.0.1:{closed.getsockname()[1]}"
+    cursor = CursorCloudRunner(
+        CursorCloudConfig(api_base=api_base, work_root=tmp_path / "cursor-work"),
+        environ={DEFAULT_KEY_ENV: "test-cursor-key"},
+    )
+    lab.fakes[ORDERED_PRIMARY].launch = cursor.launch  # type: ignore[method-assign]
+    lab.fakes[ORDERED_BACKUP].launch_errors.append(LaunchFailed(f"workspace refused {PRIVATE}"))
+    lab.tick(3)
+
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == [_ordered_move("launch-outage")]
+    assert lab.fakes[ORDERED_BACKUP].launched == []
+    _assert_no_private_detail(lab)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("lost", ["closed", "timed-out"])
+def test_ordered_chain_lost_claude_helper_reply_is_not_attributed_as_a_move(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lost: str
+) -> None:
+    from tests.test_qa_claude_cloud import _bot_transport, _calls, _ssh_runner
+
+    third = "local-docker"
+    lab = _ordered_lab(tmp_path / "lab")
+    base = lab.run.thread.base.factory
+    chained = replace(base, qa=replace(base.qa, runners=(*base.qa.runners, QaRunner(third, "playwright:latest"))))
+    lab.fakes[third] = FakeRunner(third)
+    lab.worker = lab.new_worker()
+    lab.worker.factory = lambda repo: chained
+    job_id = lab.enqueue(ids=1, runner=ORDERED_PRIMARY)
+    lab.fakes[ORDERED_PRIMARY].launch_errors.append(UsageLimit(PRIVATE))
+    transport, bot_state = _bot_transport(tmp_path)
+    dispatch = transport.exchange
+    lost_reply = (
+        Exchanged(255, b"", "Connection closed") if lost == "closed"
+        else Exchanged(255, b"", "timed out after 255 seconds", timed_out=True)
+    )
+    dropped: list[Exchanged] = []
+
+    def _lose_the_first_launch_reply(argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        reply = dispatch(argv, timeout=timeout, input=input)
+        if json.loads(input)["op"] == "launch" and not dropped:
+            dropped.append(reply)
+            return lost_reply
+        return reply
+
+    monkeypatch.setattr(transport, "exchange", _lose_the_first_launch_reply)
+    lab.fakes[ORDERED_BACKUP].launch = (  # type: ignore[method-assign]
+        lambda lane: _ssh_runner(tmp_path, transport, environments={"full-stack": "ccpool_full_stack"}).launch(
+            replace(lane, base_ref="main", commits=())
+        )
+    )
+    lab.tick(3)
+
+    assert b"session_" in dropped[0].stdout
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == [_ordered_move("launch-usage-limit")]
+    assert len([call for call in _calls(bot_state) if "-p" not in call["argv"]]) == 1
     _assert_no_private_detail(lab)
 
 
