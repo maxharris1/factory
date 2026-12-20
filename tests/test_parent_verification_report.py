@@ -14,6 +14,7 @@ from lib.feeder.template import parse_intake
 from lib.feeder_gates import parse_gate_lines
 from lib.evidence.receipt import EvidenceReceipt
 from lib.followups import slice_sections, split_dependencies, split_issue, split_parts
+from lib.handoff import format_header
 from lib.handoff_check import HandoffDelta, ReusedReceiptRef, format_handoff_delta
 from lib.initiative_requirements import Initiative, Outcome, ProofMethod, Slice
 from lib.intent_snapshot import freeze
@@ -79,6 +80,11 @@ def test_valid_export_reports_provenance(run):
                     "stage": "ready", "issue": 1, "source": "issue#1",
                     "revisions": {"intent": empty_rev}, "role": None, "evidence": "missing",
                     "gaps": ["no-ready"],
+                },
+                {
+                    "stage": "verdict", "issue": 1, "source": "issue#1",
+                    "revisions": {"intent": empty_rev}, "role": None, "evidence": "missing",
+                    "gaps": ["no-verdict"],
                 },
             ],
         },
@@ -370,6 +376,21 @@ def _add_ready(
     return receipts
 
 
+def _add_verdict(
+    data: dict, number: int, cid: int, *, created_at: str | None = "2026-11-29T08:00:00Z",
+    verdict="APPROVE", role="reviewer", sender="reviewer-bot", round_="1/3", head=_HEAD, ac="met",
+    body="", **metadata,
+) -> None:
+    fields = {
+        "kind": "verdict", "from": sender, "role": role, "round": round_, "head": head, "ac": ac, "verdict": verdict,
+    }
+    header = format_header({key: value for key, value in fields.items() if value is not None})
+    comment = {"id": cid, "body": f"{header}\n{body}\n", **metadata}
+    if created_at is not None:
+        comment["created_at"] = created_at
+    _issue_by_number(data, number)["comments"].append(comment)
+
+
 def _render_children(parent_number: int, parent_body: str, plan_comment_id: str, plan_body: str, first: int):
     parent = parse_intake(parent_body, ())
     parts = split_parts(plan_body)
@@ -455,6 +476,7 @@ def _nested_split_export(
     data = _export(parent_number=parent_number, issues=issues, initiative=initiative)
     for number in (3, 4, 5):
         _add_ready(data, number, 100 + number)
+        _add_verdict(data, number, 300 + number)
     return data
 
 
@@ -505,6 +527,11 @@ def test_split_trace_replays_nested_promise(run):
             expected_steps.append({
                 "stage": "ready", "issue": number, "source": f"issue#{number}#comment-{100 + number}",
                 "revisions": {"intent": intent_rev, "head": _GROUPED_HEAD}, "role": "builder",
+                "evidence": "verified", "gaps": [],
+            })
+            expected_steps.append({
+                "stage": "verdict", "issue": number, "source": f"issue#{number}#comment-{300 + number}",
+                "revisions": {"intent": intent_rev, "head": _GROUPED_HEAD}, "role": "reviewer",
                 "evidence": "verified", "gaps": [],
             })
     assert trace == {"parent": 1, "promise": "issue#1", "first_gap": None, "steps": expected_steps}
@@ -563,10 +590,11 @@ def test_metadata_accepts_pr_slice_and_comment_fields(run):
     ("base", "A" * 40, "unsafe-input"),
     ("base", "a" * 39, "unsafe-input"),
 ])
-def test_metadata_refuses_invalid_fields(run, field, value, reason):
+def test_verdict_metadata_refuses_invalid_fields(run, field, value, reason):
     data = _export()
+    _add_verdict(data, 1, 301)
     issue = data["issues"][0]
-    record = issue if field in ("pr", "slice_id") else issue["comments"][0]
+    record = issue if field in ("pr", "slice_id") else issue["comments"][-1]
     record[field] = value
     assert run(data) == (2, "", f"refused: {reason}\n")
 
@@ -577,7 +605,8 @@ def test_split_trace_canonical_comment_sources(run):
     _issue_by_number(data, 2)["pr"] = {"number": 70}
     leaf = _issue_by_number(data, 4)
     leaf["pr"] = {"number": 76}
-    leaf["comments"][0]["pr_number"] = 77
+    for comment in leaf["comments"]:
+        comment["pr_number"] = 77
 
     code, out, err = run(data)
     assert (code, err) == (0, "")
@@ -590,10 +619,13 @@ def test_split_trace_canonical_comment_sources(run):
         (2, "plan", "issue#2#comment-20"),
         (3, "split", "pr#66#comment-10"),
         (3, "ready", "issue#3#comment-103"),
+        (3, "verdict", "issue#3#comment-303"),
         (4, "split", "issue#2#comment-20"),
         (4, "ready", "pr#77#comment-104"),
+        (4, "verdict", "pr#77#comment-304"),
         (5, "split", "issue#2#comment-20"),
         (5, "ready", "issue#5#comment-105"),
+        (5, "verdict", "issue#5#comment-305"),
     ]
 
 
@@ -662,8 +694,8 @@ def _mutate_empty_root_criteria(data: dict) -> tuple[str, ...]:
 
 
 @pytest.mark.parametrize("mutate,expected_index,expected_issue,expected_stage,expected_gap", [
-    (_mutate_drop_parent_goal, 13, 5, "split", "promise-dropped"),
-    (_mutate_wrong_promise_source, 13, 5, "split", "promise-source-mismatch"),
+    (_mutate_drop_parent_goal, 15, 5, "split", "promise-dropped"),
+    (_mutate_wrong_promise_source, 15, 5, "split", "promise-source-mismatch"),
     (_mutate_remove_root_plan, 3, 2, "split", "split-plan-missing"),
     (_mutate_bad_part_marker, 7, 3, "split", "split-part-missing"),
     (_mutate_wrong_split_order, 7, 3, "split", "split-order"),
@@ -759,6 +791,7 @@ def _build_inherited_goal_case(case: str) -> dict:
         for num, body in leaves:
             data["issues"].append({"number": num, "created_at": "2026-11-29T05:00:00Z", "body": body, "comments": []})
             _add_ready(data, num, 100 + num)
+            _add_verdict(data, num, 300 + num)
     elif case == "non-ancestor-sibling-source":
         _issue_by_number(data, 5)["body"] = _issue_by_number(data, 5)["body"].replace("From #2 ", "From #3 ")
     elif case == "ancestor-with-changed-goal":
@@ -776,11 +809,11 @@ def _build_inherited_goal_case(case: str) -> dict:
     ("inherited-goal-grandchild", None, {}),
     ("inherited-goal-matching-child-goal", None, {}),
     ("inherited-goal-great-grandchild", None, {}),
-    ("non-ancestor-sibling-source", 13, {13: ["promise-source-mismatch"]}),
-    ("ancestor-with-parent-goal", 13, {13: ["promise-source-mismatch"]}),
-    ("ancestor-with-matching-goal-and-parent-goal", 13, {13: ["promise-source-mismatch"]}),
-    ("ancestor-with-changed-goal", 4, {4: ["promise-dropped"], 13: ["promise-source-mismatch"]}),
-    ("ancestor-wrong-label", 13, {13: ["promise-source-mismatch"]}),
+    ("non-ancestor-sibling-source", 15, {15: ["promise-source-mismatch"]}),
+    ("ancestor-with-parent-goal", 15, {15: ["promise-source-mismatch"]}),
+    ("ancestor-with-matching-goal-and-parent-goal", 15, {15: ["promise-source-mismatch"]}),
+    ("ancestor-with-changed-goal", 4, {4: ["promise-dropped"], 15: ["promise-source-mismatch"]}),
+    ("ancestor-wrong-label", 15, {15: ["promise-source-mismatch"]}),
 ])
 def test_split_promise_ancestor_goal_carry(run, case, expected_first_gap, expected_step_gaps):
     data = _build_inherited_goal_case(case)
@@ -869,8 +902,9 @@ def test_plan_steps_ordering_gaps_and_as_of(run):
         trace = json.loads(out)["trace"]
         assert [step["stage"] for step in trace["steps"][6:8]] == ["intake", "split"]
         assert trace["steps"][8:8 + len(expected) + len(tail)] == expected + tail
-        after = trace["steps"][8 + len(expected) + len(tail):][:2]
-        assert [(step["issue"], step["stage"]) for step in after] == [(3, "ready"), (4, "intake")]
+        after = trace["steps"][8 + len(expected) + len(tail):][:3]
+        assert [(step["issue"], step["stage"]) for step in after] == [(3, "ready"), (3, "verdict"), (4, "intake")]
+        assert after[1]["gaps"] == ["no-verdict"]
         assert after[0]["gaps"] == [f"missing-receipt:{_review_requirement(data, 3)}"]
         assert (after[0]["evidence"], after[0]["revisions"]["head"]) == ("missing", "abc1234")
         assert trace["first_gap"] == 9
@@ -992,9 +1026,9 @@ def test_plan_and_ready_receipts_replay_nested_lifecycle(run):
     assert stages == [
         (1, "intake"), (1, "split"), (1, "plan"),
         (2, "intake"), (2, "split"), (2, "plan"),
-        (3, "intake"), (3, "split"), (3, "ready"), (3, "ready"),
-        (4, "intake"), (4, "split"), (4, "ready"),
-        (5, "intake"), (5, "split"), (5, "ready"),
+        (3, "intake"), (3, "split"), (3, "ready"), (3, "ready"), (3, "verdict"),
+        (4, "intake"), (4, "split"), (4, "ready"), (4, "verdict"),
+        (5, "intake"), (5, "split"), (5, "ready"), (5, "verdict"),
     ]
     rev3 = _intent_revision(3, issue3["body"])
     ready_steps = [step for step in trace["steps"] if step["stage"] == "ready"]
@@ -1090,18 +1124,18 @@ def _break_wrong_criterion(data: dict) -> tuple[str, ...]:
 
 
 @pytest.mark.parametrize("mutate,index,issue,stage,evidence,gap", [
-    (_break_tampered_artifact, 11, 4, "ready", "failed", "digest-mismatch"),
-    (_break_artifact_after_as_of, 11, 4, "ready", "missing", "absent-artifact"),
-    (_break_stale_head, 11, 4, "ready", "failed", "stale-receipt"),
-    (_break_expired, 11, 4, "ready", "failed", "expired-receipt"),
-    (_break_no_receipt, 11, 4, "ready", "missing", "missing-receipt:"),
-    (_break_unresolved_reuse, 11, 4, "ready", "missing", "unresolved-receipt"),
-    (_break_reuse_unverified_round, 12, 4, "ready", "missing", "unresolved-receipt"),
-    (_break_ready_removed, 11, 4, "ready", "missing", "no-ready"),
-    (_break_ready_after_as_of, 11, 4, "ready", "missing", "no-ready"),
+    (_break_tampered_artifact, 12, 4, "ready", "failed", "digest-mismatch"),
+    (_break_artifact_after_as_of, 12, 4, "ready", "missing", "absent-artifact"),
+    (_break_stale_head, 12, 4, "ready", "failed", "stale-receipt"),
+    (_break_expired, 12, 4, "ready", "failed", "expired-receipt"),
+    (_break_no_receipt, 12, 4, "ready", "missing", "missing-receipt:"),
+    (_break_unresolved_reuse, 12, 4, "ready", "missing", "unresolved-receipt"),
+    (_break_reuse_unverified_round, 13, 4, "ready", "missing", "unresolved-receipt"),
+    (_break_ready_removed, 12, 4, "ready", "missing", "no-ready"),
+    (_break_ready_after_as_of, 12, 4, "ready", "missing", "no-ready"),
     (_break_plan_unmet, 5, 2, "plan", "missing", "unmet:ac-2"),
-    (_break_wrong_revision, 11, 4, "ready", "failed", "wrong-revision"),
-    (_break_wrong_criterion, 11, 4, "ready", "failed", "wrong-criterion"),
+    (_break_wrong_revision, 12, 4, "ready", "failed", "wrong-revision"),
+    (_break_wrong_criterion, 12, 4, "ready", "failed", "wrong-criterion"),
 ])
 def test_ready_receipt_first_gap(run, mutate, index, issue, stage, evidence, gap):
     data = _nested_split_export()
@@ -1243,3 +1277,103 @@ def test_ready_receipt_from_reference_slice_workflow_verifies(run, monkeypatch):
     (step,) = [s for s in json.loads(out)["trace"]["steps"] if s["stage"] == "ready"]
     assert (step["source"], step["revisions"]["intent"]) == ("issue#2#comment-21", intent.revision)
     assert (step["evidence"], step["gaps"]) == ("verified", [])
+
+
+def test_verdict_replay_multi_round_findings_and_chronological_order(run):
+    data = _nested_split_export()
+    leaf = _issue_by_number(data, 4)
+    leaf.update(pr={"number": 77}, slice_id="slice-banner-view")
+    leaf["comments"].pop()
+    head = "ef78" * 10
+    base = "cd34" * 10
+    _add_verdict(data, 4, 404, round_="2/3", head=head[:7], pr_number=77, base=base, body="- [closed] f-1")
+    _add_ready(data, 4, 204, created_at="2026-11-29T07:00:00Z", head=head)
+    _add_verdict(
+        data, 4, 304, created_at="2026-11-29T06:30:00Z", verdict="REVISE", ac="unmet",
+        pr_number=77, base=base, body="- [blocking] f-1: Missing banner.",
+    )
+    _add_verdict(data, 99, 399, verdict="BLOCKED")
+
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    assert trace["first_gap"] is None
+    assert 99 not in {step["issue"] for step in trace["steps"]}
+    steps = [step for step in trace["steps"] if step["issue"] == 4][2:]
+    assert [(s["stage"], s["source"], s["evidence"], s["gaps"]) for s in steps] == [
+        ("ready", "issue#4#comment-104", "n/a", []),
+        ("verdict", "pr#77#comment-304", "n/a", []),
+        ("ready", "issue#4#comment-204", "verified", []),
+        ("verdict", "pr#77#comment-404", "verified", []),
+    ]
+    for step, reviewed in ((steps[1], _GROUPED_HEAD), (steps[3], head[:7])):
+        assert step["role"] == "reviewer"
+        assert step["revisions"] == {
+            "intent": _issue_snapshot(leaf).revision, "head": reviewed, "base": bytes.fromhex(base).hex(":", 8),
+        }
+    assert not re.search(r"[0-9a-f]{32,}", out)
+    assert "Missing banner" not in out
+
+
+@pytest.mark.parametrize("verdicts,gaps", [
+    ([], ["no-verdict"]),
+    ([{"verdict": "REVISE", "body": "- [blocking] **f-1**: Missing."}], ["f-1"]),
+    ([{"verdict": "REVISE", "body": "- [blocking] f-1\n- [blocking] f-3"},
+      {"verdict": "REVISE", "body": "- [closed] f-3\n- [blocking] f-2", "round_": "2/3"}], ["f-1", "f-2"]),
+    ([{"body": "- [blocking] ac-1: Missing."}], ["ac-1"]),
+    ([{"verdict": "REVISE", "body": "```\n- [blocking] f-1\n```"}], ["verdict-revise"]),
+    ([{"verdict": "BLOCKED", "head": None}], ["verdict-blocked"]),
+    ([{"round_": None, "body": "- [blocking] f-1"}], ["f-1", "verdict-uncounted"]),
+    ([{"role": "builder", "body": "- [blocking] ac-1"}], ["ac-1", "verdict-uncounted"]),
+    ([{"sender": None}], ["verdict-uncounted"]),
+    ([{"head": "badcafe"}], ["stale-verdict"]),
+])
+def test_verdict_first_gap(run, verdicts, gaps):
+    data = _nested_split_export()
+    _issue_by_number(data, 3)["comments"].pop()
+    for cid, verdict in enumerate(verdicts, 303):
+        _add_verdict(data, 3, cid, **verdict)
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    step = trace["steps"][trace["first_gap"]]
+    assert (step["issue"], step["stage"], step["gaps"]) == (3, "verdict", gaps)
+    assert step["evidence"] == ("failed" if verdicts else "missing")
+    assert step["source"] == (f"issue#3#comment-{302 + len(verdicts)}" if verdicts else "issue#3")
+    if verdicts and verdicts[-1].get("head", _HEAD) is None:
+        assert "head" not in step["revisions"]
+
+
+def test_verdict_stale_after_new_ready_until_next_approval(run):
+    data = _nested_split_export()
+    head = "ef78" * 10
+    _add_ready(data, 3, 203, created_at=_AS_OF, head=head)
+    _add_verdict(data, 3, 403, created_at="2026-11-30T12:00:01Z", round_="2/3", head=head)
+
+    code, out, err = run(data, "--as-of", _AS_OF)
+    assert (code, err) == (0, "")
+    result = json.loads(out)
+    assert result["provenance"]["as_of_excluded"] == 1
+    trace = result["trace"]
+    step = trace["steps"][trace["first_gap"]]
+    assert (step["source"], step["evidence"], step["gaps"]) == ("issue#3#comment-303", "failed", ["stale-verdict"])
+    assert trace["steps"][trace["first_gap"] + 1]["source"] == "issue#3#comment-203"
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    assert json.loads(out)["trace"]["first_gap"] is None
+
+
+def test_verdict_undated_correction_uses_numeric_order_and_round_base(run):
+    data = _nested_split_export()
+    base = "cd34" * 10
+    _add_verdict(data, 3, 10, created_at=None)
+    _add_verdict(data, 3, 9, created_at=None, base=base, verdict="REVISE", body="- [blocking] f-2")
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    assert trace["first_gap"] is None
+    verdicts = [s for s in trace["steps"] if s["issue"] == 3 and s["stage"] == "verdict"]
+    assert [(s["source"], s["evidence"]) for s in verdicts] == [
+        ("issue#3#comment-303", "n/a"), ("issue#3#comment-9", "n/a"), ("issue#3#comment-10", "verified"),
+    ]
+    assert verdicts[-1]["revisions"]["base"] == bytes.fromhex(base).hex(":", 8)
