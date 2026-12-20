@@ -1,8 +1,12 @@
 import hashlib
 import json
+import re
 import socket
 import sqlite3
+import subprocess
+import sys
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -12,9 +16,20 @@ from lib.evidence.scenarios import Scenario
 from lib.project_identity import ProjectIdentityRegistry, RepoBinding
 from lib.qa_charter import Budget, Intent
 from scripts.journey_verify import (
-    apply_batch_as_of, load_batch, verify_case_record, verify_challenge_record, verify_intent_record,
+    PROTOCOL_VERSION,
+    Entry,
+    Selection,
+    apply_batch_as_of,
+    dispatch_eligible,
+    event_id,
+    load_batch,
+    main,
+    select,
+    verify_case_record,
+    verify_challenge_record,
+    verify_intent_record,
 )
-from scripts.parent_verification_report import Refused, input_digest
+from scripts.parent_verification_report import Refused, check_output, input_digest
 
 SUBJECT = journey_case.Subject("Acme/Shop", "a" * 40, "b" * 40)
 PROJECTS = ProjectIdentityRegistry.from_bindings((RepoBinding("shop", SUBJECT.repo), RepoBinding("other", "Other/App")))
@@ -402,3 +417,254 @@ def test_load_batch_runs_offline(monkeypatch):
     raw["provenance"]["source_kind"] = "redacted-tracker-export"
     batch = load_batch(json.dumps(raw))
     assert apply_batch_as_of(batch, CUTOFF).candidates == batch.candidates
+
+
+def _verified_candidate(
+    *,
+    parent="7001",
+    journey="cart.1",
+    project="shop",
+    repo="ACME/shop",
+    subject=SUBJECT,
+    exclusions=("Payment",),
+    write=False,
+    **changes,
+):
+    criteria = (Criterion("ac-1", OUTCOME), Criterion("ac-2", "A receipt is stored."))
+    evidence = CriteriaEvidence(parent, None, "issue", None, "", criteria, None, ("ac-1",))
+    intent = intent_snapshot.freeze(evidence, exclusions=exclusions, decisions=(), authorities={"owner"})
+    case = _make_case(intent, subject=subject, project=project)
+    challenge = _make_challenge(write=write)
+    return {
+        "parent": intent.issue_key, "journey": journey, "project": project, "repo": repo,
+        "intent_revision": intent.revision, "implementation": "approved", "scenarios": 1, "required_qa": "pass",
+        "base": subject.base, "head": subject.head, "builder": "build-1",
+        "intent": intent_snapshot.to_record(intent), "case": journey_case.to_record(case),
+        "challenge": json.loads(journey_challenge.serialize(challenge)),
+    } | changes
+
+
+def _held_candidate(**changes):
+    drop = {"base", "head", "builder", "intent", "case", "challenge"}
+    return {k: v for k, v in _candidate().items() if k not in drop} | changes
+
+
+def test_frozen_batch_selects_eligible_and_preserves_held_work(tmp_path, monkeypatch, capsys):
+    def blocked(*args, **kwargs):
+        pytest.fail("unexpected network or database access")
+
+    monkeypatch.delenv("ORCH_DB", raising=False)
+    monkeypatch.setattr(socket, "socket", blocked)
+    monkeypatch.setattr(sqlite3, "connect", blocked)
+
+    raw = _batch(
+        _verified_candidate(journey="cart.1", implementation="approved", required_qa="never-ran"),
+        _verified_candidate(
+            parent="7002", journey="checkout.1", implementation="integrated", merged_at=CUTOFF, required_qa="pass",
+        ),
+        _held_candidate(journey="cart.empty", implementation="approved", scenarios=0, required_qa="not-required"),
+        _verified_candidate(journey="cart.2", implementation="approved", required_qa="lane-unavailable"),
+        _verified_candidate(
+            journey="cart.3", implementation="integrated", merged_at=EXPORTED, required_qa="queued",
+        ),
+        _held_candidate(journey="cart.pending", implementation="pending", scenarios=1, required_qa="pending"),
+    )
+    batch_file = tmp_path / "batch.json"
+    batch_text = json.dumps(raw, sort_keys=True)
+    batch_file.write_text(batch_text, encoding="utf-8")
+
+    batch = load_batch(batch_text)
+    selection = select(batch)
+    assert isinstance(selection, Selection)
+    assert selection.reconciled
+    assert selection.protocol_version == PROTOCOL_VERSION
+    assert selection.counts == {"total": 6, "eligible": 4, "held": 2, "duplicate": 0}
+    assert all(isinstance(entry, Entry) for entry in selection.entries)
+
+    assert [(e.candidate.journey, e.status, e.reason, e.required_qa) for e in selection.entries] == [
+        ("cart.1", "eligible", None, "never-ran"),
+        ("checkout.1", "eligible", None, "pass"),
+        ("cart.empty", "held", "no-scenarios", "not-required"),
+        ("cart.2", "eligible", None, "lane-unavailable"),
+        ("cart.3", "eligible", None, "queued"),
+        ("cart.pending", "held", "pending-implementation", "pending"),
+    ]
+    for entry in selection.entries:
+        if entry.status == "eligible":
+            assert entry.protocol is not None and entry.protocol.startswith(f"{PROTOCOL_VERSION}:")
+            assert entry.event_id is not None
+            assert re.fullmatch(r"[0-9a-f]{16}(?::[0-9a-f]{16}){3}", entry.event_id)
+        else:
+            assert entry.protocol is None and entry.event_id is None
+
+    executed = []
+
+    def runner(entry: Entry) -> str:
+        executed.append((entry.candidate.journey, entry.required_qa))
+        return f"ran:{entry.candidate.journey}"
+
+    outcomes = dispatch_eligible(selection, runner)
+    assert executed == [
+        ("cart.1", "never-ran"),
+        ("checkout.1", "pass"),
+        ("cart.2", "lane-unavailable"),
+        ("cart.3", "queued"),
+    ]
+    assert [(entry.candidate.journey, result) for entry, result in outcomes] == [
+        ("cart.1", "ran:cart.1"),
+        ("checkout.1", "ran:checkout.1"),
+        ("cart.empty", None),
+        ("cart.2", "ran:cart.2"),
+        ("cart.3", "ran:cart.3"),
+        ("cart.pending", None),
+    ]
+
+    assert main(["select", "--batch", str(batch_file)]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    check_output(captured.out)
+    assert not re.search(r"[0-9a-f]{32,}", captured.out)
+    payload = json.loads(captured.out)
+    assert payload["provenance"] == {
+        "as_of": EXPORTED,
+        "as_of_excluded": 0,
+        "exported_at": EXPORTED,
+        "input_digest": batch.input_digest,
+        "mode": "offline-read-only",
+        "project_id": "shop",
+        "protocol_version": PROTOCOL_VERSION,
+        "repo": "acme/shop",
+        "source_kind": "synthetic-fixture",
+    }
+    assert payload["counts"] == {"total": 6, "eligible": 4, "held": 2, "duplicate": 0}
+    assert len(payload["entries"]) == 6
+    assert payload["entries"][0]["base"] == "aaaaaaaa:aaaaaaaa:aaaaaaaa:aaaaaaaa:aaaaaaaa"
+    assert payload["entries"][0]["head"] == "bbbbbbbb:bbbbbbbb:bbbbbbbb:bbbbbbbb:bbbbbbbb"
+    assert payload["entries"][1]["merged_at"] == CUTOFF
+    assert payload["entries"][2]["base"] is None and payload["entries"][2]["head"] is None
+    assert payload["entries"][4]["merged_at"] == EXPORTED and payload["entries"][4]["required_qa"] == "queued"
+    assert payload["entries"][5]["status"] == "held" and payload["entries"][5]["reason"] == "pending-implementation"
+
+
+def test_duplicate_events_are_suppressed_by_project_parent_intent_journey_head_protocol():
+    base = _verified_candidate(implementation="approved", required_qa="never-ran")
+    exact_repeat = _verified_candidate(implementation="approved", required_qa="never-ran")
+    metadata_repeat = _verified_candidate(
+        implementation="integrated", merged_at=EXPORTED, required_qa="queued", builder="build-2",
+    )
+
+    dup_selection = select(load_batch(json.dumps(_batch(base, exact_repeat, metadata_repeat))))
+    assert dup_selection.reconciled
+    assert dup_selection.counts == {"total": 3, "eligible": 1, "held": 0, "duplicate": 2}
+    first, second, third = dup_selection.entries
+    assert first.status == "eligible" and first.reason is None and first.required_qa == "never-ran"
+    assert second.status == "duplicate" and second.reason == "duplicate-event" and second.required_qa == "never-ran"
+    assert third.status == "duplicate" and third.reason == "duplicate-event" and third.required_qa == "queued"
+    assert first.event_id == second.event_id == third.event_id
+    assert first.event_id == event_id(
+        first.candidate.project,
+        first.candidate.parent,
+        first.candidate.intent_revision,
+        first.candidate.journey,
+        first.candidate.head,
+        first.protocol,
+    )
+
+    ran = []
+    outcomes = dispatch_eligible(dup_selection, lambda entry: ran.append(entry.event_id) or entry.event_id)
+    assert ran == [first.event_id]
+    assert [res for _, res in outcomes] == [first.event_id, None, None]
+
+    diff_parent = _verified_candidate(parent="7002")
+    diff_intent = _verified_candidate(exclusions=("Payment", "Billing"))
+    diff_journey = _verified_candidate(journey="cart.2")
+    diff_head = _verified_candidate(subject=replace(SUBJECT, head="c" * 40))
+    diff_plan = _verified_candidate(write=True)
+    assert diff_parent["intent_revision"] == base["intent_revision"]
+    assert diff_intent["intent_revision"] != base["intent_revision"]
+
+    variants_selection = select(
+        load_batch(json.dumps(_batch(base, diff_parent, diff_intent, diff_journey, diff_head, diff_plan)))
+    )
+    assert variants_selection.reconciled
+    assert variants_selection.counts == {"total": 6, "eligible": 6, "held": 0, "duplicate": 0}
+    variant_ids = [entry.event_id for entry in variants_selection.entries]
+    assert len(set(variant_ids)) == 6
+    executed = []
+    dispatch_eligible(variants_selection, lambda entry: executed.append(entry.event_id))
+    assert executed == variant_ids
+
+    other_version = select(load_batch(json.dumps(_batch(base))), protocol_version="journey-verify/2")
+    assert other_version.entries[0].protocol != first.protocol
+    assert other_version.entries[0].event_id != first.event_id
+
+    other_subject = replace(SUBJECT, repo="Other/App")
+    other_candidate = _verified_candidate(project="other", repo="Other/App", subject=other_subject)
+    other_batch = {
+        "schema_version": 1,
+        "provenance": {
+            "source_kind": "synthetic-fixture", "project_id": "other", "repo": "Other/App", "exported_at": EXPORTED,
+        },
+        "candidates": [other_candidate],
+    }
+    other_project = select(load_batch(json.dumps(other_batch)))
+    assert other_project.entries[0].protocol == first.protocol
+    assert other_project.entries[0].event_id != first.event_id
+
+
+def test_select_cli_options_and_refusals(tmp_path, capsys):
+    raw = _batch(
+        _verified_candidate(created_at=CUTOFF, merged_at=EXPORTED, implementation="integrated", required_qa="queued"),
+        _verified_candidate(created_at=EXPORTED, journey="cart.2"),
+    )
+    batch_file = tmp_path / "batch.json"
+    batch_file.write_text(json.dumps(raw, sort_keys=True), encoding="utf-8")
+    digest = input_digest(raw)
+
+    assert main([
+        "select", "--batch", str(batch_file), "--project", "shop", "--as-of", CUTOFF, "--digest", digest,
+    ]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    check_output(captured.out)
+    payload = json.loads(captured.out)
+    assert payload["provenance"]["as_of"] == CUTOFF
+    assert payload["provenance"]["as_of_excluded"] == 2
+    assert payload["provenance"]["input_digest"] == digest
+    assert payload["counts"] == {"total": 1, "eligible": 1, "held": 0, "duplicate": 0}
+    assert payload["entries"][0]["merged_at"] is None
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "journey_verify.py"
+    proc = subprocess.run(
+        [sys.executable, str(script_path), "select", "--batch", str(batch_file)],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["counts"] == {"total": 2, "eligible": 2, "held": 0, "duplicate": 0}
+
+    bad_utf8 = tmp_path / "bad.bin"
+    bad_utf8.write_bytes(b"\xff\xfe")
+    for path in (tmp_path / "missing.json", bad_utf8):
+        assert main(["select", "--batch", str(path)]) == 2
+        captured = capsys.readouterr()
+        assert captured.out == "" and captured.err.strip() == "refused: unreadable"
+
+    assert main(["select", "--batch", str(batch_file), "--project", "other"]) == 2
+    assert capsys.readouterr().err.strip() == "refused: project-mismatch"
+
+    assert main(["select", "--batch", str(batch_file), "--digest", "0" * 16]) == 2
+    assert capsys.readouterr().err.strip() == "refused: digest-mismatch"
+
+    loaded = load_batch(json.dumps(raw))
+    for bad_protocol in ("", " ", "journey-verify/1 ", "journey verify/1", "https://example.invalid/v1", "a" * 32):
+        with pytest.raises(Refused, match="^invalid-protocol$"):
+            select(loaded, protocol_version=bad_protocol)
+
+    for bad_candidate in (
+        replace(loaded.candidates[0], base=None),
+        replace(loaded.candidates[0], head=None),
+        replace(loaded.candidates[0], challenge=None),
+        replace(loaded.candidates[0], head="not-hex"),
+    ):
+        with pytest.raises(Refused, match="^invalid-batch$"):
+            select(replace(loaded, candidates=(bad_candidate,)))
