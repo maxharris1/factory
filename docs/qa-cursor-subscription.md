@@ -7,10 +7,12 @@ It cannot launch work, verify the origin of receipts or authorize a route change
 
 This path evaluates one direct cloud run using an existing personal sign-in.
 No native automation, webhook, separate API key or additional spend is required.
-The unified 2.0.25 CLI advertises `grok cloud send` with `-m`/`--model` and
+The unified 2.0.25 CLI advertises `grok cloud send` with `--model`, `--message`
+(aliased by `-m` under `cloud send`, whereas top-level `-m` means model) and
 `--format json`, plus `cloud list` and `cloud get`, and lacks a `cloud stop`
-command. CLI availability alone establishes neither account coverage nor
-cancellation.
+command. Always use unambiguous long flags (`--model`, `--message`, `--format`)
+so the model pin is never sent in the message slot. CLI availability alone
+establishes neither account coverage nor cancellation.
 
 1. Freeze a reviewed commit in an isolated disposable repository with an existing
    GitHub connection. Record the full 40-character SHA. Check out that exact
@@ -30,12 +32,15 @@ cancellation.
    automation fields). **If any control, checkout condition or evidence source
    is unavailable or unknown, stop before sending and record the gap privately.**
 5. Send one **fresh disposable message only** via
-   `grok cloud send -m <pin> --format json` using the exact approved Grok pin at
-   the returned one-based rank, instructing the hosted run to verify
-   `git rev-parse HEAD` equals the frozen SHA before running the
-   [hosted control](#hosted-control). Do not transfer or continue an existing
-   session, do not use any push or temporary-branch upload option (see the
-   [cloud-send guide](https://docs.grok.com/build/features/cloud-send)), and
+   `grok cloud send --model '<pin>' --message '<message>' --format json` using
+   the exact approved Grok pin at the returned one-based rank for `<pin>` and
+   the reviewed disposable task for `<message>`, instructing the hosted run to
+   verify `git rev-parse HEAD` equals the frozen SHA before running the
+   [hosted control](#hosted-control). Keep `<message>` single-quoted as one
+   complete argument and never use `-m` here (under `grok cloud send`, `-m`
+   aliases `--message` rather than `--model`). Do not transfer or continue an
+   existing session, do not use any push or temporary-branch upload option (see
+   the [cloud-send guide](https://docs.grok.com/build/features/cloud-send)), and
    never include private material, credentials, logs, identifiers, screenshots
    or archives in the message or on GitHub.
 6. Because `grok cloud send` can return uncertain acceptance and the CLI has no
