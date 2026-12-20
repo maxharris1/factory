@@ -2,24 +2,30 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from lib.qa_runners import Lane
 from lib.qa_trial_profiles import ALIAS, PIN, PROVIDER_DEFAULT, environment_fingerprint
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 
 __all__ = [
+    "CheckoutSpec",
     "Gate",
     "LISTING_ROW_KEYS",
     "LaunchPlan",
     "LaunchTarget",
+    "MeasuredCheckout",
     "PROOF_KEYS",
     "PROVIDER",
     "PinRequest",
     "Refusal",
     "SUPPORTED_CLI_PARAMS",
+    "inspect_checkout",
     "parse_proof_json",
     "plan",
 ]
@@ -45,6 +51,9 @@ _VALID_KINDS: frozenset[str] = frozenset({PIN, ALIAS, PROVIDER_DEFAULT})
 _AUTO_SEGMENTS: frozenset[str] = frozenset({"auto", "default", "latest"})
 _GROK_PIN_RE = re.compile(r"\Agrok-[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
 _PARAM_VALUE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
+_GIT_COMMAND_KEYS = (
+    "filter.", "core.sshcommand", "core.askpass", "credential.", "remote.origin.vcs", "remote.origin.uploadpack",
+)
 _PROTECTION_GATES: tuple[tuple[str, str], ...] = (
     ("personal", "not-personal"),
     ("cloud_eligible", "cloud-ineligible"),
@@ -75,11 +84,31 @@ class LaunchTarget:
 
 
 @dataclass(frozen=True)
+class CheckoutSpec:
+    checkout_dir: Path | str
+    trusted_base: str
+    head: str
+    environment_name: str
+
+
+@dataclass(frozen=True)
+class MeasuredCheckout:
+    cwd: str
+    branch: str
+    head: str
+    trusted_base: str
+
+
+@dataclass(frozen=True)
 class LaunchPlan:
     lane: Lane
     account: str
     observed_at: int
     environment_fingerprint: str
+    cwd: str
+    branch: str
+    head: str
+    trusted_base: str
 
 
 @dataclass(frozen=True)
@@ -134,6 +163,8 @@ def _target_issue(target: object) -> Refusal | None:
     for name in ("lane_id", "brief", "repo", "base_ref", "account", "environment_name"):
         if not _non_empty_str(getattr(target, name)):
             return Refusal("invalid-target", name)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.{1,2}$)[A-Za-z0-9_.-]+", target.repo):
+        return Refusal("invalid-target", "repo")
     if not isinstance(target.approved, (frozenset, set)) or not all(
         isinstance(item, str) for item in target.approved
     ):
@@ -279,11 +310,140 @@ def _pin_issue(
     return model, tuple(sorted(params))
 
 
+def _git(root: Path, *args: str) -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=root,
+            env={
+                "PATH": "/usr/bin:/bin",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_TERMINAL_PROMPT": "0",
+                "GIT_OPTIONAL_LOCKS": "0",
+                "GIT_NO_LAZY_FETCH": "1",
+                "GIT_NO_REPLACE_OBJECTS": "1",
+                "GIT_CEILING_DIRECTORIES": str(root.parent),
+                "GIT_ALLOW_PROTOCOL": "file:https:ssh" if args[0] == "ls-remote" else "",
+            },
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=True,
+        )
+        return result.stdout.decode().removesuffix("\n")
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return None
+
+
+def _matches_repo(url: str, repo: str) -> bool:
+    if re.search(r"[\s?#\\]", url):
+        return False
+    path = url.removesuffix("/").removesuffix(".git")
+    if path.startswith(("/", "file:///")):
+        return path.endswith("/" + repo)
+    host = r"[A-Za-z0-9][A-Za-z0-9.-]*"
+    ssh = rf"(?:[A-Za-z0-9_.-]+@)?{host}"
+    prefix = rf"(?:https://{host}(?::[0-9]+)?/|ssh://{ssh}(?::[0-9]+)?/|{ssh}:)"
+    return bool(re.fullmatch(prefix + re.escape(repo), path))
+
+
+def _valid_branch(name: str) -> bool:
+    return (
+        len(name) <= 128 and name != "HEAD" and name.lower() != "unknown"
+        and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", name))
+        and "//" not in name and ".." not in name and not name.endswith(("/", "."))
+        and not any(part.startswith(".") or part.endswith(".lock") for part in name.split("/"))
+    )
+
+
+def _worktree_issue(root: Path, repo: str) -> Refusal | None:
+    if (
+        _git(root, "rev-parse", "--is-inside-work-tree") != "true"
+        or _git(root, "rev-parse", "--show-toplevel") != str(root)
+    ):
+        return Refusal("checkout-unsafe", "checkout_dir")
+    origin = _git(root, "config", "--local", "--get-all", "remote.origin.url")
+    if (
+        not origin or not _matches_repo(origin, repo)
+        or _git(root, "remote", "get-url", "--all", "origin") != origin
+    ):
+        return Refusal("wrong-repo", "repo")
+    keys = _git(root, "config", "--name-only", "--list")
+    if keys is None or any(key.startswith(_GIT_COMMAND_KEYS) for key in keys.splitlines()):
+        return Refusal("checkout-unsafe", "checkout_dir")
+    status = _git(root, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=no", "--ignore-submodules=none")
+    if status is None:
+        return Refusal("checkout-unsafe", "checkout_dir")
+    if status:
+        return Refusal("checkout-dirty", "checkout_dir")
+    index = _git(root, "ls-files", "-v", "-z")
+    if index is None or any(entry and not entry.startswith("H ") for entry in index.split("\0")):
+        return Refusal("checkout-unsafe", "checkout_dir")
+    return None
+
+
+def inspect_checkout(
+    checkout: object, target: LaunchTarget, expected_fingerprint: str
+) -> MeasuredCheckout | Refusal:
+    if checkout is None:
+        return Refusal("missing-checkout", "checkout")
+    if not isinstance(checkout, CheckoutSpec):
+        return Refusal("invalid-checkout", "checkout")
+    if (
+        checkout.environment_name != target.environment_name
+        or environment_fingerprint(PROVIDER, checkout.environment_name) != expected_fingerprint
+    ):
+        return Refusal("environment-mismatch", "environment_name")
+    for name in ("trusted_base", "head"):
+        revision = getattr(checkout, name)
+        if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+            return Refusal("invalid-checkout", name)
+    directory = checkout.checkout_dir
+    if not isinstance(directory, (Path, str)) or not directory:
+        return Refusal("checkout-missing", "checkout_dir")
+    try:
+        root = Path(directory).resolve(strict=True)
+        if not root.is_dir():
+            return Refusal("checkout-missing", "checkout_dir")
+    except (OSError, ValueError, RuntimeError):
+        return Refusal("checkout-missing", "checkout_dir")
+
+    issue = _worktree_issue(root, target.repo)
+    if issue is not None:
+        return issue
+    ref = _git(root, "symbolic-ref", "-q", "HEAD")
+    if not ref or not ref.startswith("refs/heads/"):
+        return Refusal("checkout-detached", "branch")
+    branch = ref.removeprefix("refs/heads/")
+    if not _valid_branch(branch) or branch in {"main", "master", target.base_ref.removeprefix("refs/heads/")}:
+        return Refusal("checkout-non-disposable", "branch")
+
+    for name in ("trusted_base", "head"):
+        if _git(root, "cat-file", "-e", getattr(checkout, name) + "^{commit}") is None:
+            return Refusal("missing-commit", name)
+    head = _git(root, "rev-parse", "--verify", "HEAD^{commit}")
+    if head != checkout.head:
+        return Refusal("checkout-mismatched", "head")
+    if _git(root, "merge-base", "--is-ancestor", checkout.trusted_base, "HEAD") is None:
+        return Refusal("checkout-base-mismatch", "trusted_base")
+    published = _git(root, "ls-remote", "--", "origin", ref)
+    if published == "":
+        return Refusal("checkout-unpublished", "branch")
+    if published != f"{head}\t{ref}":
+        return Refusal("checkout-stale", "head")
+    if _git(root, "rev-parse", "--verify", f"refs/remotes/origin/{branch}^{{commit}}") != head:
+        return Refusal("checkout-stale", "head")
+    return MeasuredCheckout(str(root), branch, head, checkout.trusted_base)
+
+
 def plan(
     request: PinRequest,
     proof: Mapping[str, object] | None,
     target: LaunchTarget,
     now: int,
+    checkout: CheckoutSpec | None = None,
     *,
     post_gates: Sequence[Gate] = (),
 ) -> LaunchPlan | Refusal:
@@ -299,6 +459,11 @@ def plan(
     if isinstance(pin_or_refusal, Refusal):
         return pin_or_refusal
 
+    fingerprint = environment_fingerprint(PROVIDER, target.environment_name)
+    measured = inspect_checkout(checkout, target, fingerprint)
+    if isinstance(measured, Refusal):
+        return measured
+
     model, model_params = pin_or_refusal
     launch_plan = LaunchPlan(
         lane=Lane(
@@ -308,11 +473,16 @@ def plan(
             base_ref=target.base_ref,
             environment_name=target.environment_name,
             model=model,
+            commits=tuple(dict.fromkeys((measured.head, measured.trusted_base))),
             model_params=model_params,
         ),
         account=target.account,
         observed_at=validated_proof.observed_at,
-        environment_fingerprint=environment_fingerprint(PROVIDER, target.environment_name),
+        environment_fingerprint=fingerprint,
+        cwd=measured.cwd,
+        branch=measured.branch,
+        head=measured.head,
+        trusted_base=measured.trusted_base,
     )
     for gate in post_gates:
         refusal = gate(launch_plan)
