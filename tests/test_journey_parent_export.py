@@ -1,4 +1,5 @@
 import json
+import math
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -8,7 +9,7 @@ import pytest
 from lib import eval_parent_cohort
 from lib.initiative_acceptance import intent_revision
 from lib.initiative_outcome_report import report
-from lib.journey_parent_export import EvidenceMatch, ParentEntry, assess_parents, reconcile_cohort
+from lib.journey_parent_export import EvidenceMatch, ParentEntry, assess_parents, export_decision, reconcile_cohort
 from scripts import journey_verify
 from tests.test_initiative_outcome_report import BASE_HEAD, HEAD, OLD_HEAD, PROJECT, initiative, passing_checks, promise
 
@@ -330,7 +331,7 @@ def test_cohort_reconciles_each_parent_once_at_creation_plus_168h():
     assert [(s.parent, s.state) for s in scores] == [
         (PARENT, "contradicted"), ("unproved", "unknown"), ("green", "verified"), ("late", "unknown"),
     ]
-    (selected,) = result.challenges.parents
+    (selected,) = result.challenges.scoring.parents
     assert (selected.parent, selected.state) == ("challenge", "contradicted")
     for score in (*scores, selected):
         assert datetime.fromisoformat(score.deadline) - datetime.fromisoformat(score.created_at) == timedelta(hours=168)
@@ -425,3 +426,155 @@ def test_cohort_refuses_inconsistent_inputs(overrides, reason):
     }
     with pytest.raises(ValueError, match=f"^{reason}"):
         reconcile_cohort(**(args | overrides), as_of=AS_OF)
+
+
+DECIDED_AT = "2026-12-15T12:00:00Z"
+CHALLENGE_RUN, INHERITED_RUN, FLAKY_RUN = "55" * 32, "66" * 32, "77" * 32
+
+
+def decision_inputs(severity="major", challenge_severity="critical", green_costs=(120, 0.5)):
+    register = register_for(
+        intake("green", 9), intake(PARENT, 9), intake("inherit", 10), intake("unproved", 10), intake("flaky", 11),
+        intake("fresh", 15), intake("challenge", 10, challenge=True), intake("child", 12, original=False),
+    )
+    names = ("green", PARENT, "inherit", "flaky", "fresh", "challenge")
+    parents = [ParentEntry("unproved", replace(promise(), project_id=PROJECT))]
+    parents += [replace(parent(), parent=name) for name in names]
+    observations = observations_for(
+        *(observation(name, "claim") for name in ("green", PARENT, "inherit", "challenge")),
+        observation("unproved", "merged"), observation("flaky", "merged"),
+        observation("green", "spend", report="receipt", cost_usd=2.0),
+    )
+    records = [results(
+        entry(GREEN, parent="green", verdict="supported"),
+        entry(BROKEN),
+        entry(INHERITED_RUN, parent="inherit", attribution="inherited"),
+        entry(FLAKY_RUN, parent="flaky", complete=False),
+        entry(CHALLENGE_RUN, parent="challenge"),
+    )]
+    runtime, cost = green_costs
+    matches = [
+        match(GREEN, parent="green", observed_at=DECIDED_AT, runtime_seconds=runtime, cost_usd=cost),
+        match(BROKEN, severity=severity, observed_at=DECIDED_AT, runtime_seconds=60, cost_usd=0.25),
+        match(INHERITED_RUN, parent="inherit", observed_at=DECIDED_AT, runtime_seconds=30, cost_usd=0.1),
+        match(FLAKY_RUN, parent="flaky", observed_at=DECIDED_AT),
+        match(CHALLENGE_RUN, parent="challenge", severity=challenge_severity, observed_at=DECIDED_AT),
+    ]
+    digest = eval_parent_cohort.register_digest(eval_parent_cohort.parse_register(register))
+    return {
+        "register": register, "expected_digest": digest, "observations": observations,
+        "parents": parents, "results_records": records, "matches": matches,
+    }
+
+
+def decide(**fixture):
+    return export_decision(reconcile_cohort(**decision_inputs(**fixture), as_of=AS_OF))
+
+
+def fraction(numerator, denominator):
+    return {"numerator": numerator, "denominator": denominator, "rate": numerator / denominator}
+
+
+def measure(observed, expected, known_total, total):
+    status = "measured" if total is not None else "unknown"
+    return {
+        "status": status, "observed": observed, "expected": expected, "missing": expected - observed,
+        "known_total": known_total, "total": total,
+    }
+
+
+def spend(observed, expected, known_total):
+    return {
+        "observed": observed, "expected": expected, "missing": expected - observed, "known_total": known_total,
+        "total": None, "per_verified": None, "status": "unknown",
+    }
+
+
+def states(**counts):
+    return dict.fromkeys(("immature", "verified", "contradicted", "unknown", "unfinished", "abandoned"), 0) | counts
+
+
+def test_decision_golden_export():
+    inputs = decision_inputs()
+    exported = export_decision(reconcile_cohort(**inputs, as_of=AS_OF))
+    assert exported == {
+        "mode": "offline-read-only",
+        "gate_effect": "none",
+        "register_digest": inputs["expected_digest"],
+        "as_of": AS_OF,
+        "cohort": {
+            "eligible": fraction(6, 20) | {"shortfall": 14, "excluded": 1, "unresolved_before_boundary": 0},
+            "reached": fraction(3, 6),
+            "proved": fraction(1, 6),
+            "contradicted": fraction(2, 6),
+            "unknown": fraction(2, 6),
+            "states": states(immature=1, verified=1, contradicted=2, unknown=2),
+            "audit_coverage": fraction(3, 3),
+            "errors": {
+                "material_false_passes": [[PARENT, JOURNEY, "major"]],
+                "missing_proof": ["unproved"],
+                "inherited_failures": [["inherit", JOURNEY, INHERITED_RUN]],
+                "evaluator_errors": [["flaky", JOURNEY, FLAKY_RUN, ["no-adapter"]]],
+            },
+            "costs": {
+                "runtime_seconds": measure(3, 3, 210, 210),
+                "journey_spend_usd": measure(3, 3, 0.85, 0.85),
+                "cohort_spend": spend(1, 6, 2.0),
+            },
+        },
+        "challenges": {
+            "eligible": fraction(1, 1),
+            "reached": fraction(1, 1),
+            "proved": fraction(0, 1),
+            "contradicted": fraction(1, 1),
+            "unknown": fraction(0, 1),
+            "states": states(contradicted=1),
+            "audit_coverage": fraction(1, 1),
+            "errors": {
+                "material_false_passes": [["challenge", JOURNEY, "critical"]],
+                "missing_proof": [],
+                "inherited_failures": [],
+                "evaluator_errors": [],
+            },
+            "costs": {
+                "runtime_seconds": measure(0, 1, None, None),
+                "journey_spend_usd": measure(0, 1, None, None),
+                "cohort_spend": spend(0, 1, None),
+            },
+        },
+        "recommendation": "paused",
+        "pause_reasons": [f"challenge: Critical material false pass for parent challenge, journey {JOURNEY}"],
+    }
+    assert json.loads(json.dumps(exported, sort_keys=True, allow_nan=False)) == exported
+
+
+def test_decision_critical_miss_pauses_recommendation_without_gate_change(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    inputs = decision_inputs(severity="critical", challenge_severity="minor")
+    frozen = deepcopy(inputs)
+    cohort_miss = export_decision(reconcile_cohort(**inputs, as_of=AS_OF))
+    assert inputs == frozen
+    assert list(tmp_path.iterdir()) == []
+    assert cohort_miss["gate_effect"] == "none"
+    assert cohort_miss["recommendation"] == "paused"
+    assert cohort_miss["pause_reasons"] == [f"Critical material false pass for parent {PARENT}, journey {JOURNEY}"]
+    assert cohort_miss["cohort"]["errors"]["material_false_passes"] == [[PARENT, JOURNEY, "critical"]]
+
+    quiet, loud = decide(challenge_severity="minor"), decide(challenge_severity="critical")
+    assert quiet["recommendation"] == "clear" and quiet["pause_reasons"] == []
+    assert loud["recommendation"] == "paused" and loud["gate_effect"] == "none"
+    assert loud["cohort"] == quiet["cohort"]
+    assert loud["challenges"]["contradicted"] == quiet["challenges"]["contradicted"]
+
+
+def test_decision_unknown_costs_stay_unknown():
+    costs = decide(green_costs=(None, None))["cohort"]["costs"]
+    assert costs["runtime_seconds"] == measure(2, 3, 90, None)
+    assert costs["journey_spend_usd"] == measure(2, 3, 0.35, None)
+
+    for bad in (-1, math.nan, math.inf, True, "1"):
+        inputs = decision_inputs(green_costs=(120, bad))
+        with pytest.raises(ValueError, match="^invalid-cost:"):
+            reconcile_cohort(**inputs, as_of=AS_OF)
+    with pytest.raises(ValueError, match="^invalid-cost:"):
+        reconcile_cohort(**decision_inputs(green_costs=(-0.5, 0.5)), as_of=AS_OF)
