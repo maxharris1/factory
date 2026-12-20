@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
@@ -957,6 +958,62 @@ def _map_run_result(result: journey_run.RunResult) -> EntryOutcome:
         incomplete_reasons=_incomplete_reasons(result, assessment),
         artifacts_verified=artifacts_verified,
     )
+
+
+def execute_entry(
+    entry: Entry,
+    registered: RegisteredAdapter | None,
+    store: journey_run.ArtifactStore,
+    *,
+    projects: ProjectIdentityRegistry,
+    clock: Callable[[], float] = time.monotonic,
+    now: Callable[[], int] = lambda: int(time.time()),
+) -> EntryOutcome:
+    candidate = entry.candidate
+    case, plan = candidate.case, candidate.challenge
+    if (
+        entry.status != "eligible"
+        or case is None
+        or plan is None
+        or candidate.intent is None
+        or candidate.base is None
+        or candidate.head is None
+    ):
+        raise Refused("invalid-batch")
+    if registered is None:
+        return EntryOutcome(
+            verdict="unavailable(adapter)", completed=False, complete=False,
+            unavailable=("adapter",), incomplete_reasons=("no-adapter",),
+        )
+    if registered.project != candidate.project:
+        raise Refused("foreign-adapter")
+    missing = tuple(sorted(set(case.dependencies) - registered.permitted))
+    if missing:
+        return EntryOutcome(
+            verdict=f"unavailable({','.join(missing)})", completed=False, complete=False,
+            unavailable=missing, incomplete_reasons=("missing-dependency",),
+        )
+
+    environment = journey_case.Environment(
+        permitted=tuple(sorted(registered.permitted)), fixtures=tuple(sorted(plan.challenge.fixtures)),
+    )
+    view, _ = journey_case.blind(case, environment, journey_case.Claims())
+    request = journey_run.RunRequest(
+        case=case,
+        view=view,
+        plan=plan,
+        subject=Subject(candidate.repo, candidate.base, candidate.head),
+        projects=projects,
+        adapter=registered.adapter.name,
+        verifier=VERIFIER_ID,
+        author=candidate.builder or "",
+        clock=clock,
+        snapshot=candidate.intent,
+        store=store,
+        now=now,
+    )
+    registry = journey_run.Registry.from_adapters((registered.adapter,))
+    return _map_run_result(journey_run.run(request, registry))
 
 
 def _is_nonempty_stripped_str(value: object) -> bool:
