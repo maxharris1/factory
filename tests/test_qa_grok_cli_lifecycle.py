@@ -9,12 +9,17 @@ from typing import Any
 
 import pytest
 
-from lib.qa_runners import registered
+from lib.qa_runners import LaunchFailed, registered
 from lib.qa_runners.grok_cli_lifecycle import (
+    AttendedStopReceipt,
     BoundRun,
+    CapabilityAssessment,
+    CliCapabilities,
     GrokCliLifecycle,
     GrokCliLifecycleConfig,
     RunObservation,
+    _parse_cloud_help,
+    assess_capability,
 )
 
 AGENT_ID = "agent-1"
@@ -60,6 +65,8 @@ if argv[:2] == ["cloud", "get"]:
 elif argv[:2] == ["cloud", "list"]:
     cursor = argv[argv.index("--cursor") + 1] if "--cursor" in argv else ""
     key = f"list:{{cursor}}" if cursor else "list"
+elif argv == ["cloud", "--help"]:
+    key = "help"
 else:
     key = "unknown"
 
@@ -303,3 +310,275 @@ def test_module_has_no_http_client_imports_and_is_unregistered() -> None:
     assert imports.isdisjoint({"urllib", "http", "requests", "httpx", "aiohttp", "socket"})
     assert "grok_cli_lifecycle" not in registered()
     assert "grok" not in registered()
+
+
+GET_LIST_ONLY_HELP = """Usage: grok cloud [options] [command]
+
+Manage cloud runs
+
+Options:
+  -h, --help         display help for command
+
+Commands:
+  send [options]     Send a message to a cloud agent
+  list [options]     List cloud runs
+  get <id>           Inspect one cloud run
+  help [command]     display help for command
+"""
+
+
+def test_capability_get_list_only_refuses_unattended(tmp_path: Path) -> None:
+    lifecycle, log_path, _home = _make_lifecycle(tmp_path, {"help": _raw(GET_LIST_ONLY_HELP)})
+
+    caps = lifecycle.probe_capabilities()
+    assert caps == CliCapabilities(cloud_get=True, cloud_list=True, stop_command=None, probe_error=None)
+
+    assessment = assess_capability(caps)
+    assert assessment == CapabilityAssessment(
+        unattended_capable=False,
+        can_observe=True,
+        can_stop=False,
+        stop_command=None,
+        attended_stop_receipt_seen=False,
+        refusal_reasons=("missing-remote-stop-command",),
+    )
+    assert [entry["argv"] for entry in _read_log(log_path)] == [["cloud", "--help"]]
+
+
+def test_capability_refuses_even_with_attended_stop_receipt(tmp_path: Path) -> None:
+    lifecycle, _log_path, _home = _make_lifecycle(tmp_path, {"help": _raw(GET_LIST_ONLY_HELP)})
+    receipt = AttendedStopReceipt(run_id=RUN_ID, account=ACCOUNT, remote_terminal_confirmed=True)
+
+    assessment = assess_capability(lifecycle.probe_capabilities(), attended_receipt=receipt)
+    assert assessment.unattended_capable is False
+    assert assessment.can_observe is True
+    assert assessment.can_stop is False
+    assert assessment.stop_command is None
+    assert assessment.attended_stop_receipt_seen is True
+    assert assessment.refusal_reasons == (
+        "missing-remote-stop-command",
+        "attended-receipt-not-unattended-capability",
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"run_id": "", "account": ACCOUNT, "remote_terminal_confirmed": True},
+        {"run_id": "-bad", "account": ACCOUNT, "remote_terminal_confirmed": True},
+        {"run_id": RUN_ID, "account": "   ", "remote_terminal_confirmed": True},
+        {"run_id": RUN_ID, "account": ACCOUNT, "remote_terminal_confirmed": "yes"},
+    ],
+)
+def test_capability_attended_stop_receipt_validation(kwargs: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        AttendedStopReceipt(**kwargs)
+
+
+@pytest.mark.parametrize("bind", [True, False], ids=["bound", "unbound"])
+@pytest.mark.parametrize("with_receipt", [False, True], ids=["no-receipt", "with-receipt"])
+def test_missing_stop_stop_raises_launch_failed(
+    tmp_path: Path,
+    bind: bool,
+    with_receipt: bool,
+) -> None:
+    lifecycle, log_path, _home = _make_lifecycle(tmp_path, {"help": _raw(GET_LIST_ONLY_HELP)}, bind=bind)
+    receipt = (
+        AttendedStopReceipt(run_id=RUN_ID, account=ACCOUNT, remote_terminal_confirmed=True)
+        if with_receipt
+        else None
+    )
+
+    with pytest.raises(LaunchFailed) as exc_info:
+        lifecycle.stop(AGENT_ID, attended_receipt=receipt)
+
+    msg = str(exc_info.value)
+    assert "unattended-stop-refused" in msg
+    assert "missing-remote-stop-command" in msg
+    if with_receipt:
+        assert "attended-receipt-not-unattended-capability" in msg
+    else:
+        assert "attended-receipt-not-unattended-capability" not in msg
+
+    entries = _read_log(log_path)
+    assert [entry["argv"] for entry in entries] == [["cloud", "--help"]]
+    for entry in entries:
+        for arg in entry["argv"]:
+            lowered = arg.lower()
+            assert all(forbidden not in lowered for forbidden in ("stop", "cancel", "kill", "send", RUN_ID.lower()))
+
+    with pytest.raises(LaunchFailed):
+        lifecycle.stop(AGENT_ID, attended_receipt=receipt)
+
+    assert [entry["argv"] for entry in _read_log(log_path)] == [["cloud", "--help"], ["cloud", "--help"]]
+
+
+def test_capability_prose_mentions_are_not_commands(tmp_path: Path) -> None:
+    tricky_help = """Usage: grok cloud [options] [command]
+
+Options:
+  --api-key <key>    Do not use API key overrides
+  --stop             Unrelated flag
+
+Commands:
+  get <id>           Get status (cannot stop or cancel remotely;
+                     stop or cancel must use the hosted UI)
+  list [options]     List cloud runs; cancel via web dashboard
+
+  stop is only available in the hosted UI.
+"""
+    lifecycle, _log_path, _home = _make_lifecycle(tmp_path, {"help": _raw(tricky_help)})
+
+    caps = lifecycle.probe_capabilities()
+    assert caps == CliCapabilities(cloud_get=True, cloud_list=True, stop_command=None, probe_error=None)
+
+    assessment = assess_capability(caps)
+    assert assessment.unattended_capable is False
+    assert assessment.stop_command is None
+    assert assessment.refusal_reasons == ("missing-remote-stop-command",)
+
+
+PROBE_FAILURE_CASES: list[tuple[str, dict[str, Any], dict[str, Any], tuple[str, ...]]] = [
+    (
+        "auth-failure",
+        {"help": _raw(stdout="HELP_SENTINEL_1234", stderr="not logged in SECRET_SENTINEL_5678", exit_code=1)},
+        {},
+        ("probe-auth-failed",),
+    ),
+    (
+        "cli-failed",
+        {"help": _raw(stdout="HELP_SENTINEL_1234", stderr="boom SECRET_SENTINEL_5678", exit_code=2)},
+        {},
+        ("probe-cli-failed",),
+    ),
+    (
+        "timeout",
+        {"help": _raw(stdout="HELP_SENTINEL_1234", stderr="SECRET_SENTINEL_5678", sleep=1.5)},
+        {"timeout_seconds": 0.15},
+        ("probe-timeout",),
+    ),
+    (
+        "oversize",
+        {"help": _raw(stdout="HELP_SENTINEL_1234" * 64, repeat=20)},
+        {"max_output_bytes": 128},
+        ("probe-oversize",),
+    ),
+    (
+        "empty-output",
+        {"help": _raw("")},
+        {},
+        ("missing-cloud-get", "missing-cloud-list", "missing-remote-stop-command"),
+    ),
+    (
+        "non-commands-format",
+        {"help": _raw("Usage: grok cloud {get,list,stop}\nHELP_SENTINEL_1234\nstop cancel get list\n")},
+        {},
+        ("missing-cloud-get", "missing-cloud-list", "missing-remote-stop-command"),
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "scenario", "overrides", "expected_codes"),
+    PROBE_FAILURE_CASES,
+    ids=[row[0] for row in PROBE_FAILURE_CASES],
+)
+def test_missing_stop_probe_failure_fails_closed_without_retry(
+    tmp_path: Path,
+    name: str,
+    scenario: dict[str, dict[str, Any]],
+    overrides: dict[str, Any],
+    expected_codes: tuple[str, ...],
+) -> None:
+    lifecycle, log_path, _home = _make_lifecycle(tmp_path, scenario, **overrides)
+
+    with pytest.raises(LaunchFailed) as exc_info:
+        lifecycle.stop(AGENT_ID)
+
+    msg = str(exc_info.value)
+    assert "unattended-stop-refused" in msg
+    for code in expected_codes:
+        assert code in msg
+    assert "HELP_SENTINEL_1234" not in msg
+    assert "SECRET_SENTINEL_5678" not in msg
+    assert [entry["argv"] for entry in _read_log(log_path)] == [["cloud", "--help"]]
+
+
+def test_missing_stop_never_uses_api_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XAI_API_KEY", "xai-ambient-secret")
+    monkeypatch.setenv("GROK_API_KEY", "grok-ambient-secret")
+
+    lifecycle, log_path, home = _make_lifecycle(tmp_path, {"help": _raw(GET_LIST_ONLY_HELP)})
+    with pytest.raises(LaunchFailed):
+        lifecycle.stop(AGENT_ID)
+
+    entries = _read_log(log_path)
+    assert len(entries) == 1
+    assert entries[0]["argv"] == ["cloud", "--help"]
+    assert "XAI_API_KEY" not in entries[0]["env_keys"]
+    assert "GROK_API_KEY" not in entries[0]["env_keys"]
+    assert entries[0]["home"] == str(home)
+
+    override_dir = tmp_path / "override"
+    override_dir.mkdir()
+    cli_path, override_log = _write_fake_grok(override_dir, {"help": _raw(GET_LIST_ONLY_HELP)})
+    for key in ("XAI_API_KEY", "GROK_API_KEY"):
+        with pytest.raises(ValueError):
+            GrokCliLifecycleConfig(
+                cli_binary=str(cli_path),
+                home=override_dir,
+                extra_env={key: "override-secret"},
+            )
+    assert _read_log(override_log) == []
+
+
+def test_assess_reports_advertised_stop_command() -> None:
+    stop_help = """Usage: grok cloud [command]
+
+Commands:
+  get <id>     Inspect a run
+  list         List runs
+  stop <id>    Stop a run
+"""
+    caps = _parse_cloud_help(stop_help)
+    assert caps == CliCapabilities(
+        cloud_get=True,
+        cloud_list=True,
+        stop_command=("cloud", "stop"),
+        probe_error=None,
+    )
+    assessment = assess_capability(caps)
+    assert assessment == CapabilityAssessment(
+        unattended_capable=True,
+        can_observe=True,
+        can_stop=True,
+        stop_command=("cloud", "stop"),
+        attended_stop_receipt_seen=False,
+        refusal_reasons=(),
+    )
+
+    cancel_help = """Subcommands:
+  get     Inspect a run
+  list    List runs
+  cancel  Cancel a run
+"""
+    cancel_caps = _parse_cloud_help(cancel_help)
+    assert cancel_caps.stop_command == ("cloud", "cancel")
+    assert assess_capability(cancel_caps).unattended_capable is True
+
+
+def test_missing_stop_advertised_stop_refuses_without_invoking(tmp_path: Path) -> None:
+    stop_help = """Commands:
+  get <id>     Inspect a run
+  list         List runs
+  stop <id>    Stop a run
+"""
+    lifecycle, log_path, _home = _make_lifecycle(tmp_path, {"help": _raw(stop_help)})
+
+    with pytest.raises(LaunchFailed, match="^remote-stop-unsupported$"):
+        lifecycle.stop(AGENT_ID)
+
+    assert [entry["argv"] for entry in _read_log(log_path)] == [["cloud", "--help"]]
