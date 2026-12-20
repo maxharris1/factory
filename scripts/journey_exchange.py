@@ -1252,6 +1252,11 @@ def bind_submission(
 
 def bound_to_record(bound: BoundSubmission) -> dict[str, object]:
     assignment = bound.verified.assignment
+    all_proof_refs = sorted({
+        *bound.proofs,
+        *(step.proof for run in bound.runs for step in run.steps),
+    })
+    proof_ids = {ref: f"proof-{index}" for index, ref in enumerate(all_proof_refs, start=1)}
     record: dict[str, object] = {
         "version": EXCHANGE_VERSION,
         "mode": "offline-rehearsal",
@@ -1290,12 +1295,12 @@ def bound_to_record(bound: BoundSubmission) -> dict[str, object]:
                 "attempt": run.attempt,
                 "steps": len(run.steps),
                 "failed_steps": sum(1 for step in run.steps if step.failed),
-                "proofs": [step.proof for step in run.steps],
+                "proofs": [proof_ids[step.proof] for step in run.steps],
             }
             for run in bound.runs
         ],
         "proofs": {
-            ref: {
+            proof_ids[ref]: {
                 "sha256": bound.proof_digests[ref],
                 "bytes": len(bound.proofs[ref]),
             }

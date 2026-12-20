@@ -1608,6 +1608,9 @@ def test_import_binds_full_submission_and_cli_summary(tmp_path, offline, capsys)
             "advisory": len(bound.report.advisory),
             "dependencies": {"db": "real", "mail": "simulated"},
         }
+        expected_proof_ids = {
+            ref: f"proof-{proof_idx}" for proof_idx, ref in enumerate(sorted(bound.proofs), start=1)
+        }
         assert len(summary["runs"]) == len(bound.runs)
         for run_row, run in zip(summary["runs"], bound.runs, strict=True):
             assert run_row == {
@@ -1621,11 +1624,14 @@ def test_import_binds_full_submission_and_cli_summary(tmp_path, offline, capsys)
                 "attempt": run.attempt,
                 "steps": len(run.steps),
                 "failed_steps": sum(1 for step in run.steps if step.failed),
-                "proofs": [step.proof for step in run.steps],
+                "proofs": [expected_proof_ids[step.proof] for step in run.steps],
             }
-        assert list(summary["proofs"].keys()) == sorted(bound.proofs)
-        for ref, meta in summary["proofs"].items():
-            assert meta == {"sha256": bound.proof_digests[ref], "bytes": len(bound.proofs[ref])}
+        assert list(summary["proofs"].keys()) == sorted(expected_proof_ids.values())
+        for ref, proof_id in expected_proof_ids.items():
+            assert summary["proofs"][proof_id] == {
+                "sha256": bound.proof_digests[ref],
+                "bytes": len(bound.proofs[ref]),
+            }
 
 
 def test_import_bind_rejects_control_swapped_missing_and_self_report(tmp_path, offline, capsys):
@@ -1832,3 +1838,161 @@ def test_import_bind_rejects_control_swapped_missing_and_self_report(tmp_path, o
             "--verify-skill", "skills/verify-shop/SKILL.md",
         ]) == 2
         assert capsys.readouterr().err.strip() == "refused: unreadable"
+
+
+def test_import_cli_uses_output_safe_proof_ids_for_runner_receipts(tmp_path, offline, capsys):
+    ctx = _exported(tmp_path)
+    batch_file = tmp_path / "batch.json"
+    batch_file.write_text(json.dumps(ctx["raw"], sort_keys=True), encoding="utf-8")
+
+    record = ctx["sealed"]["assignments"][0]
+    assignment_id = record["assignment_id"]
+    verified = journey_exchange.verify_assignment(
+        ctx["batch"],
+        checkout=ctx["checkout"],
+        out_dir=ctx["out_dir"],
+        assignment_id=assignment_id,
+        rehearsal=True,
+        verify_skill=ctx["verify_skill"],
+    )
+    candidate = verified.entry.candidate
+    artifact_store = journey_verify.FileStore(tmp_path / "runner-store")
+    run_request = journey_run.RunRequest(
+        case=candidate.case,
+        view=verified.view,
+        plan=verified.blinded_plan,
+        subject=candidate.case.subject,
+        projects=ctx["batch"].projects,
+        adapter="local-runner",
+        verifier=verified.assignment["verifier"],
+        author=candidate.builder,
+        clock=lambda: 0.0,
+        snapshot=candidate.intent,
+        store=artifact_store,
+        now=lambda: 1_797_638_400,
+    )
+    obs_bytes = b"runner-observation-artifact"
+    step_bytes = b"runner-step-artifact"
+    obs_artifact = journey_run._capture_artifact(
+        request=run_request,
+        revision=candidate.head,
+        environment="local",
+        arm_index=0,
+        attempt_index=1,
+        step_index=0,
+        observed="Cart item details appeared.",
+        data=obs_bytes,
+    )
+    step_artifact = journey_run._capture_artifact(
+        request=run_request,
+        revision=candidate.head,
+        environment="local",
+        arm_index=0,
+        attempt_index=1,
+        step_index=1,
+        observed="Observed step 1 cleanly.",
+        data=step_bytes,
+    )
+    assert obs_artifact.status == "verified"
+    assert step_artifact.status == "verified"
+    obs_ref = obs_artifact.receipt.object_key
+    step_ref = step_artifact.receipt.object_key
+    assert obs_ref.startswith("journey-run/") and _UNGROUPED_HEX.search(obs_ref)
+    assert step_ref.startswith("journey-run/") and _UNGROUPED_HEX.search(step_ref)
+
+    private_path_ref = "shots/tmp/step.png"
+    secret_key_ref = "shots/session"
+    opaque_ref = "shots/step-01-capture-20261220-a1b2.png"
+
+    envelope = _full_submission_envelope(verified)
+    envelope["report"]["observations"][0]["proof"] = [obs_ref]
+    envelope["proofs"].pop("shots/end.png")
+    envelope["proofs"][obs_ref] = {
+        "sha256": obs_artifact.receipt.sha256,
+        "content_base64": base64.b64encode(obs_bytes).decode("ascii"),
+    }
+
+    all_steps = [step for run in envelope["runs"] for step in run["steps"]]
+    assert len(all_steps) >= 4
+    for step, new_ref in zip(
+        all_steps[:4], (step_ref, step_ref, private_path_ref, secret_key_ref), strict=True
+    ):
+        envelope["proofs"].pop(step["proof"], None)
+        step["proof"] = new_ref
+    envelope["proofs"][step_ref] = {
+        "sha256": step_artifact.receipt.sha256,
+        "content_base64": base64.b64encode(step_bytes).decode("ascii"),
+    }
+    envelope["proofs"][private_path_ref] = _proof_entry(b"tmp-path-proof", grouped=True)
+    envelope["proofs"][secret_key_ref] = _proof_entry(b"session-key-proof", grouped=True)
+    envelope["proofs"][opaque_ref] = _proof_entry(b"opaque-name-proof", grouped=True)
+
+    bound = journey_exchange.bind_submission(
+        ctx["batch"],
+        checkout=ctx["checkout"],
+        out_dir=ctx["out_dir"],
+        envelope=envelope,
+        rehearsal=True,
+        expected_assignment_id=assignment_id,
+        verify_skill=ctx["verify_skill"],
+    )
+    bound_steps = [step for run in bound.runs for step in run.steps]
+    assert bound.report.observations[0].proof == (obs_ref,)
+    assert [step.proof for step in bound_steps[:4]] == [
+        step_ref, step_ref, private_path_ref, secret_key_ref,
+    ]
+    assert bound.proofs[obs_ref] == obs_bytes
+    assert bound.proofs[step_ref] == step_bytes
+    assert opaque_ref in bound.proofs
+
+    return_file = tmp_path / "runner-return.json"
+    return_file.write_text(json.dumps(envelope, sort_keys=True), encoding="utf-8")
+    rc = journey_exchange.main([
+        "import",
+        "--batch", str(batch_file),
+        "--checkout", str(ctx["checkout"]),
+        "--out", str(ctx["out_dir"]),
+        "--return", str(return_file),
+        "--rehearsal",
+        "--verify-skill", "skills/verify-shop/SKILL.md",
+        "--assignment", assignment_id,
+    ])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    check_output(captured.out)
+    assert not _UNGROUPED_HEX.search(captured.out)
+    for raw_ref in (obs_ref, step_ref, private_path_ref, secret_key_ref, opaque_ref):
+        assert raw_ref not in captured.out
+
+    summary = json.loads(captured.out)
+    assert summary == journey_exchange.bound_to_record(bound)
+    expected_ids = {ref: f"proof-{idx}" for idx, ref in enumerate(sorted(bound.proofs), start=1)}
+    assert set(summary["proofs"]) == set(expected_ids.values())
+    for ref, proof_id in expected_ids.items():
+        assert summary["proofs"][proof_id] == {
+            "sha256": bound.proof_digests[ref],
+            "bytes": len(bound.proofs[ref]),
+        }
+    summary_step_proofs = [pid for run_row in summary["runs"] for pid in run_row["proofs"]]
+    assert summary_step_proofs == [expected_ids[step.proof] for step in bound_steps]
+    assert summary_step_proofs[0] == summary_step_proofs[1] == expected_ids[step_ref]
+    for run_row in summary["runs"]:
+        assert all(pid in summary["proofs"] for pid in run_row["proofs"])
+
+    for unsafe_verifier in ("ver-" + "a" * 32, "/tmp/private-verifier"):
+        with pytest.raises(Refused, match="^unsafe-output$"):
+            journey_exchange.bound_to_record(replace(bound, verifier=unsafe_verifier))
+
+    tampered = json.loads(json.dumps(envelope))
+    tampered["proofs"][obs_ref]["sha256"] = "0" * 64
+    with pytest.raises(Refused, match="^missing-source-bytes$"):
+        journey_exchange.bind_submission(
+            ctx["batch"],
+            checkout=ctx["checkout"],
+            out_dir=ctx["out_dir"],
+            envelope=tampered,
+            rehearsal=True,
+            expected_assignment_id=assignment_id,
+            verify_skill=ctx["verify_skill"],
+        )
