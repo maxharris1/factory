@@ -30,6 +30,9 @@ EXCHANGE_VERSION = 1
 ASSIGNMENTS_KEY = "sealed/assignments.json"
 TARGET_LABELS: tuple[str, str] = ("target-a", "target-b")
 _RAW_SHA1 = re.compile(r"[0-9a-f]{40}")
+_MIN_SHA_HEX_LEAK = 7
+_SHA_HEX_RUN = re.compile(rf"[0-9a-f]{{{_MIN_SHA_HEX_LEAK},}}")
+_HEX_COLON = re.compile(r"(?<=[0-9a-f]):(?=[0-9a-f])")
 _ARM_HEADER_ROLE = re.compile(r"^(- Arm `arm:arm-\d+`) \((?:control|adverse|contrast)\):$", re.MULTILINE)
 _ARM_LINE = re.compile(r"\barms?\b", re.IGNORECASE)
 _ARM_ROLE = re.compile(r"\b(?:control|adverse|contrast)\b", re.IGNORECASE)
@@ -204,14 +207,20 @@ def check_packet_leaks(
     if not isinstance(packet, str):
         raise Refused("packet-leak")
     lowered = packet.lower()
+    degrouped = _HEX_COLON.sub("", lowered)
     for sha in (base, head):
         if not sha:
             continue
-        raw_sha = sha.replace(":", "").lower()
-        if len(raw_sha) >= 8 and raw_sha[:8] in lowered:
+        sha_lower = sha.lower()
+        if sha_lower in lowered:
             raise Refused("packet-leak")
-        if sha.lower() in lowered:
+        raw_sha = sha_lower.replace(":", "")
+        if raw_sha and raw_sha in degrouped:
             raise Refused("packet-leak")
+        for run in _SHA_HEX_RUN.findall(raw_sha):
+            for idx in range(len(run) - _MIN_SHA_HEX_LEAK + 1):
+                if run[idx : idx + _MIN_SHA_HEX_LEAK] in degrouped:
+                    raise Refused("packet-leak")
     if _UNGROUPED_HEX.search(packet) or _GROUPED_SHA1.search(lowered) or _GROUPED_SHA256.search(lowered):
         raise Refused("packet-leak")
     if _FORBIDDEN_PROVENANCE.search(packet):

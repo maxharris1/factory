@@ -81,7 +81,7 @@ def _archive_sha256(repo: Path, rev: str) -> str:
     return journey_verify._group_hex(hashlib.sha256(proc.stdout).hexdigest())
 
 
-def _make_challenge(kind: str) -> journey_challenge.Plan:
+def _make_challenge(kind: str, reset: str = "reset-cart") -> journey_challenge.Plan:
     scenario = Scenario("qa-1", "ac-1", "", "The selected details appear.", None, ())
     if kind == "write":
         transition = journey_challenge.Transition("save", "save cart item", "duplicate-write", 1)
@@ -95,7 +95,7 @@ def _make_challenge(kind: str) -> journey_challenge.Plan:
         transition = journey_challenge.Transition("select", "select an item", "stale-view")
         intent = Intent(scenario, "", frozenset({"stale-view"}), frozenset({"network-fault"}), "local", "read")
         budget = Budget(2)
-    plan = journey_challenge.plan(journey_challenge.Request(intent, (transition,), "reset-cart", 1200), budget)
+    plan = journey_challenge.plan(journey_challenge.Request(intent, (transition,), reset, 1200), budget)
     assert isinstance(plan, journey_challenge.Plan)
     return plan
 
@@ -112,6 +112,7 @@ def _verified_candidate(
     dependencies: tuple[str, ...] = ("db",),
     exclusions: tuple[str, ...] = ("Payment",),
     outcome: str = OUTCOME,
+    reset: str = "reset-cart",
 ) -> dict:
     projects = ProjectIdentityRegistry.from_bindings((RepoBinding(PROJECT, REPO),))
     criteria = (Criterion("ac-1", outcome), Criterion("ac-2", "A receipt is stored."))
@@ -127,7 +128,7 @@ def _verified_candidate(
         subject,
         projects,
     )
-    plan = _make_challenge(challenge_kind)
+    plan = _make_challenge(challenge_kind, reset=reset)
     return {
         "parent": intent.issue_key,
         "journey": journey,
@@ -397,7 +398,7 @@ def test_packet_omits_base_proof_and_arm_metadata(tmp_path, offline):
         for sha in (base, v1, v2):
             assert sha not in lowered
             assert journey_verify._group_hex(sha) not in lowered
-            assert sha[:8] not in lowered
+            assert sha[:7] not in lowered
         assert not _UNGROUPED_HEX.search(packet)
         assert not _GROUPED_SHA1.search(lowered)
         assert not _GROUPED_SHA256.search(lowered)
@@ -426,6 +427,12 @@ def test_packet_omits_base_proof_and_arm_metadata(tmp_path, offline):
         f"{clean_packet}\nNote: {raw_head}\n",
         f"{clean_packet}\nNote: {clean_record['base']}\n",
         f"{clean_packet}\nNote: {clean_record['head']}\n",
+        f"{clean_packet}\nNote: {raw_base[:7]}\n",
+        f"{clean_packet}\nNote: {raw_head[:7]}\n",
+        f"{clean_packet}\nNote: {raw_head[:7].upper()}\n",
+        f"{clean_packet}\nNote: {raw_base[10:17]}\n",
+        f"{clean_packet}\nNote: {raw_head[10:17]}\n",
+        f"{clean_packet}\nNote: {raw_head[:4]}:{raw_head[4:7]}\n",
         f"{clean_packet}\nNote: {raw_base[:8]}\n",
         f"{clean_packet}\nNote: {raw_head[:8]}\n",
         f"{clean_packet}\nNote: {'e' * 40}\n",
@@ -463,6 +470,52 @@ def test_packet_omits_base_proof_and_arm_metadata(tmp_path, offline):
                 head=raw_head,
                 original_arm_ids=("control", "committed-lost-reply", "pre-commit-failure"),
             )
+
+    unrelated_hex = next(
+        f"{n:07x}" for n in range(1, 32) if f"{n:07x}" not in raw_base and f"{n:07x}" not in raw_head
+    )
+    for allowed in (
+        f"{clean_packet}\nNote: ref {raw_base[:6]}\n",
+        f"{clean_packet}\nNote: ref {raw_head[:6]}\n",
+        f"{clean_packet}\nNote: ref {unrelated_hex}\n",
+    ):
+        journey_exchange.check_packet_leaks(
+            allowed,
+            base=raw_base,
+            head=raw_head,
+            original_arm_ids=("control", "committed-lost-reply", "pre-commit-failure"),
+        )
+
+    leaking_outcome = _verified_candidate(
+        parent="7204",
+        journey="cart.short-outcome",
+        base=base,
+        head=v2,
+        challenge_kind="bounds",
+        outcome=f"{OUTCOME} (ref {v2[:7]})",
+    )
+    leaking_reset = _verified_candidate(
+        parent="7205",
+        journey="cart.short-reset",
+        base=base,
+        head=v2,
+        challenge_kind="bounds",
+        reset=f"git-reset {v2[:7]}",
+    )
+    for idx, (cand, perms) in enumerate([
+        (leaking_outcome, ("db",)),
+        (bounds_cand, ("db", v2[:7])),
+        (leaking_reset, ("db",)),
+    ]):
+        short_out = tmp_path / f"short-sha-leak-{idx}"
+        short_batch = journey_verify.load_batch(json.dumps(_batch(cand)))
+        with pytest.raises(Refused, match="^packet-leak$"):
+            journey_exchange.export_assignments(
+                short_batch, checkout=checkout, out_dir=short_out, verifier="ver-2", rehearsal=True,
+                permitted=perms,
+            )
+        assert not (short_out / "sealed" / "assignments.json").exists()
+        assert not list((short_out / "tasks").glob("*.md")) if (short_out / "tasks").exists() else True
 
     leaking_second = _verified_candidate(
         parent="7203",
