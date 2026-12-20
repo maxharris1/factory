@@ -132,6 +132,7 @@ REPLAY_FINISHED = -1
 GAPS = ("gap", "timed-out")
 FINAL_INTAKE = ("timeout-final-intake", "timeout-no-result-intake", "ended-final-intake")
 TIMEOUT_STOP_UNCONFIRMED_PREFIX = "timeout-stop-unconfirmed:"
+UNRESOLVED_PRIOR = "launch-unresolved:prior"
 FALLBACK_METHODS = ("fallback-playwright", "fallback-control-ui")
 SCENARIO_RESULTS = ("verified", "failed", "inconclusive", "needs-human")
 LANE_STATUSES = ("PASS", "ISSUES", "BLOCKED")
@@ -1341,6 +1342,8 @@ def decide(rows: Sequence[LaneRow], detail: Detail) -> Decision:
     for row in latest:
         if row.state in GAPS:
             gap = f"lane {row.lane_no} ({row.kind}): {row.state}, {row.reason}"
+            if row.reason and row.reason.startswith("launch-unresolved:"):
+                gap += " (Cursor may have started an agent; it was not confirmed stopped)"
             if row.reason in ("handover-ended", "handover-timeout"):
                 missing = ("result uploaded, evidence bundle missing" if row.result is not None
                            else "verdict checkpoint uploaded, result missing")
@@ -2386,6 +2389,17 @@ class QaWorker:
         launch_refusals: dict[str, _Refusal] = {}
         build_role: BuildRole = "adopt" if recovered else "launch"
         while True:
+            if runner == CURSOR_CLOUD_RUNNER and not recovered:
+                with self.queue.connect() as connection:
+                    held = _unresolved_cursor_launch(connection, job, plan, row.run_id, self.queue.now())
+                    if held:
+                        connection.execute(
+                            "UPDATE qa_lanes SET launch_called_at = NULL WHERE lane_id = ?", (row.lane_id,)
+                        )
+                if held:
+                    self.log(f"qa lane {row.lane_no} of {row.run_id}: {UNRESOLVED_PRIOR} on {runner}")
+                    self._close(replace(row, launch_called_at=None), "gap", UNRESOLVED_PRIOR)
+                    return "gap"
             if first:
                 with self.queue.connect() as connection:
                     persistent_spent = self._spent_recipients(connection, self.queue.now())
@@ -5779,7 +5793,25 @@ def _launch_error(rows: Sequence[LaneRow]) -> str:
 
 def _refused_before_launch(rows: Sequence[LaneRow]) -> bool:
     gaps = {row.reason for row in newest(rows).values() if row.state in GAPS}
-    return gaps == {BRIEF_REFUSED}
+    return bool(gaps) and gaps <= {BRIEF_REFUSED, UNRESOLVED_PRIOR}
+
+
+def _unresolved_cursor_launch(
+    connection: sqlite3.Connection, job: Job, plan: RunPlan, run_id: str, now: float
+) -> bool:
+    return connection.execute(
+        """
+        SELECT 1 FROM qa_lanes JOIN jobs ON jobs.id = qa_lanes.job_id
+        WHERE qa_lanes.runner = ? AND qa_lanes.reason LIKE 'launch-unresolved:%'
+            AND qa_lanes.launch_called_at IS NOT NULL AND qa_lanes.launch_called_at > ?
+            AND qa_lanes.run_id != ? AND lower(jobs.repo) = ? AND jobs.ticket_id = ? AND jobs.head = ?
+        LIMIT 1
+        """,
+        (
+            CURSOR_CLOUD_RUNNER, now - plan.qa.timeout_minutes * 60, run_id,
+            job.request.repo.lower(), job.request.ticket_id, job.request.head,
+        ),
+    ).fetchone() is not None
 
 
 def _setup_failure(rows: Sequence[LaneRow], runner: str) -> str | None:
