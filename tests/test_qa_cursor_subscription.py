@@ -1,4 +1,7 @@
+from dataclasses import dataclass
 import json
+import re
+import shlex
 import subprocess
 import sys
 import time
@@ -9,7 +12,10 @@ import pytest
 from scripts import qa_matched_browser as browser
 from scripts import qa_cursor_subscription as pilot
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts/qa_cursor_subscription.py"
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts/qa_cursor_subscription.py"
+RUNBOOK = ROOT / "docs/qa-cursor-subscription.md"
+BROKEN_CLOUD_SEND = "grok cloud send -m <pin> --format json"
 ACCOUNT = "a" * 16
 HEAD = "b" * 40
 ENVIRONMENT = "c" * 16
@@ -18,6 +24,7 @@ RUN = "e" * 16
 FIRST = "grok-2-example"
 SECOND = "grok-10-example"
 BRANCH = "qa/disposable-1"
+MESSAGE = f"Verify git rev-parse HEAD equals {HEAD} before running the hosted control"
 NOW = 1_800_000_000
 
 
@@ -803,3 +810,187 @@ def test_direct_cli_successful_control_never_authorizes_production_or_scores_jud
         "result_collection": "failed",
         "confirmed_cancellation": "unverified",
     }
+
+
+@dataclass(frozen=True)
+class ParsedCloudSend:
+    argv: tuple[str, ...]
+    model: str | None
+    message: str | None
+    output_format: str | None
+    short_flags: tuple[str, ...]
+    errors: tuple[str, ...]
+
+
+def parse_cloud_send(command: str) -> ParsedCloudSend:
+    try:
+        tokens = shlex.split(command, posix=True)
+    except ValueError:
+        return ParsedCloudSend((), None, None, None, (), ("invalid-shell-quoting",))
+    if tokens[:3] != ["grok", "cloud", "send"]:
+        return ParsedCloudSend(tuple(tokens), None, None, None, (), ("invalid-command",))
+
+    slots: dict[str, str | None] = {"model": None, "message": None, "format": None}
+    flag_map = {"--model": "model", "--message": "message", "-m": "message", "--format": "format"}
+    short_flags: list[str] = []
+    errors: list[str] = []
+    index = 3
+    while index < len(tokens):
+        token = tokens[index]
+        if "=" in token and token.split("=", 1)[0] in flag_map:
+            flag, value = token.split("=", 1)
+            index += 1
+        elif token in flag_map:
+            flag = token
+            if index + 1 >= len(tokens):
+                errors.append(f"missing-value:{flag}")
+                break
+            value = tokens[index + 1]
+            index += 2
+        elif token.startswith("-"):
+            errors.append(f"unknown-flag:{token}")
+            index += 1
+            continue
+        else:
+            errors.append(f"unexpected-arg:{token}")
+            index += 1
+            continue
+
+        if flag == "-m":
+            short_flags.append(flag)
+        slot = flag_map[flag]
+        if slots[slot] is not None:
+            errors.append(f"duplicate-flag:{slot}")
+        slots[slot] = value
+
+    return ParsedCloudSend(
+        argv=tuple(tokens),
+        model=slots["model"],
+        message=slots["message"],
+        output_format=slots["format"],
+        short_flags=tuple(short_flags),
+        errors=tuple(errors),
+    )
+
+
+def validate_cloud_send_example(
+    template: str, *, model: str, message: str
+) -> tuple[ParsedCloudSend, list[str]]:
+    values = {"pin": model, "message": message}
+    rendered = re.sub(r"<(pin|message)>", lambda match: values[match.group(1)], template)
+    parsed = parse_cloud_send(rendered)
+    issues = list(parsed.errors)
+    if parsed.short_flags:
+        issues.append("ambiguous-short-flag")
+    if parsed.model is None:
+        issues.append("missing-model")
+    elif parsed.model != model or not pilot._grok_pin(parsed.model):
+        issues.append("wrong-model")
+    if parsed.message is None:
+        issues.append("missing-message")
+    elif parsed.message != message or not parsed.message.strip():
+        issues.append("wrong-message")
+    if parsed.model is not None and parsed.model == parsed.message:
+        issues.append("model-equals-message")
+    if parsed.output_format != "json":
+        issues.append("missing-json-format")
+    return parsed, issues
+
+
+def direct_cli_runbook_section() -> str:
+    text = RUNBOOK.read_text(encoding="utf-8")
+    start = text.index("## Direct CLI run")
+    end = text.index("## Legacy native automation path")
+    return text[start:end]
+
+
+def documented_cloud_send_example() -> str:
+    examples = re.findall(r"`(grok cloud send [^`]+)`", direct_cli_runbook_section())
+    assert len(examples) == 1, examples
+    return examples[0]
+
+
+def test_direct_cli_runbook_example_pins_model_separately_from_spaced_message():
+    selection = pilot.select(direct_preflight(), NOW)
+    assert selection.category == "rank-1" and selection.model == FIRST
+    example = documented_cloud_send_example()
+
+    parsed, issues = validate_cloud_send_example(example, model=selection.model, message=MESSAGE)
+    assert issues == []
+    assert parsed.short_flags == ()
+    assert parsed.model == FIRST
+    assert parsed.message == MESSAGE
+    assert parsed.output_format == "json"
+    assert len(parsed.argv) == 9
+    assert MESSAGE in parsed.argv
+
+    section = direct_cli_runbook_section()
+    assert "`-m`/`--model`" not in section
+    assert "`--model`" in section and "`--message`" in section
+
+    rank2_packet = direct_preflight()
+    rank2_packet["snapshot"]["options"][1]["included"] = False
+    rank2 = pilot.select(rank2_packet, NOW)
+    assert rank2.category == "rank-2" and rank2.model == SECOND
+    spaced_literal = f"Verify `git rev-parse HEAD` equals {HEAD} before $private control"
+    parsed_rank2, issues_rank2 = validate_cloud_send_example(
+        example, model=rank2.model, message=spaced_literal
+    )
+    assert issues_rank2 == []
+    assert parsed_rank2.model == SECOND
+    assert parsed_rank2.message == spaced_literal
+    assert parsed_rank2.output_format == "json"
+    assert len(parsed_rank2.argv) == 9
+
+    normalized = " ".join(section.split())
+    for required_control in (
+        "git rev-parse HEAD",
+        "named published branch identical to its remote",
+        "clean working tree including no untracked files",
+        "included-only spend protection",
+        "no silent substitution outside the approved Grok choices",
+        "attended remote stop control",
+        "uncertain acceptance",
+        "reconciliation before any further action",
+    ):
+        assert required_control in normalized, required_control
+
+
+def test_direct_cli_runbook_check_rejects_broken_swapped_and_missing_examples():
+    broken_parsed, broken_issues = validate_cloud_send_example(
+        BROKEN_CLOUD_SEND, model=FIRST, message=MESSAGE
+    )
+    assert broken_parsed.model is None
+    assert broken_parsed.message == FIRST
+    assert broken_parsed.short_flags == ("-m",)
+    assert {"ambiguous-short-flag", "missing-model", "wrong-message"} <= set(broken_issues)
+
+    documented = documented_cloud_send_example()
+    swapped_doc = documented.replace("<pin>", MESSAGE).replace("<message>", FIRST)
+    _, swapped_doc_issues = validate_cloud_send_example(swapped_doc, model=FIRST, message=MESSAGE)
+    assert {"wrong-model", "wrong-message"} <= set(swapped_doc_issues)
+
+
+@pytest.mark.parametrize("bad_template, expected_issue", [
+    (BROKEN_CLOUD_SEND, "missing-model"),
+    ("grok cloud send --model '<message>' --message '<pin>' --format json", "wrong-model"),
+    ("grok cloud send --model '<pin>' --message '<pin>' --format json", "model-equals-message"),
+    ("grok cloud send --model '<pin>' -m '<message>' --format json", "ambiguous-short-flag"),
+    ("grok cloud send --model '<pin>' --message <message> --format json", "wrong-message"),
+    ("grok cloud send --message '<message>' --format json", "missing-model"),
+    ("grok cloud send --model '<pin>' --format json", "missing-message"),
+    ("grok cloud send --model '<pin>' --message '<message>'", "missing-json-format"),
+    ("grok cloud send --model '<pin>' --message '<message>' --format text", "missing-json-format"),
+    ("grok cloud send --model '' --message '<message>' --format json", "wrong-model"),
+    ("grok cloud send --model '<pin>' --message '' --format json", "wrong-message"),
+    ("grok cloud send --model --message '<message>' --format json", "wrong-model"),
+    ("grok cloud send --model '<pin>' --message", "missing-message"),
+    ("grok cloud send --model 'auto' --message '<message>' --format json", "wrong-model"),
+    ("grok cloud send --model 'grok-auto' --message '<message>' --format json", "wrong-model"),
+    (f"grok cloud send --model '{SECOND}' --message '<message>' --format json", "wrong-model"),
+    ("grok cloud send --model '<pin>' --message '<message>' --format json --push", "unknown-flag:--push"),
+    ("grok cloud send --model '<pin>' --message '<message>' --format json --session old", "unknown-flag:--session"),
+])
+def test_direct_cli_runbook_check_rejects_invalid_variants(bad_template, expected_issue):
+    _, issues = validate_cloud_send_example(bad_template, model=FIRST, message=MESSAGE)
+    assert expected_issue in issues
