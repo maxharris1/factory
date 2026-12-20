@@ -44,10 +44,18 @@ events through an earlier UTC cutoff. The check refuses a cutoff after the
 export. `provenance.as_of_excluded` counts each list entry created or observed
 after the cutoff once, plus each close or merge undone on retained records.
 
+An issue can carry a nonblank `slice_id` and a `pr` object with a positive
+integer `number` and an optional UTC `merged_at`. Omit `merged_at` for an
+unmerged PR. A comment can include a `base` of 40 lowercase hexadecimal
+characters. Set the comment's `pr_number` to a positive integer for PR threads.
+Split, plan and ready steps then cite the PR, as in `pr#66#comment-10`. Without
+`pr_number`, the source stays `issue#1#comment-10` even if the issue has a PR.
+
 Save `provenance.input_digest` and pass it back with `--digest` to check the
 same full export at any cutoff. The
-[export tests](../tests/test_parent_verification_report.py) show that reordering
-JSON keys preserves the digest and editing a comment changes it.
+[export tests](../tests/test_parent_verification_report.py) cover both comment
+sources and show that reordering JSON keys preserves the digest while editing
+a comment changes it.
 
 ## How do we score the seven-day parent cohort?
 

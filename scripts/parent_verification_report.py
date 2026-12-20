@@ -103,11 +103,15 @@ def _check_timestamp(value) -> datetime:
         raise Refused("invalid-timestamp") from None
 
 
+def _positive_int(value: object) -> bool:
+    return type(value) is int and value > 0
+
+
 def _validate_export_shape(export):
     if not isinstance(export, dict) or export.keys() - _EXPORT_FIELDS:
         raise Refused("invalid-export")
     parent, issues, source = export.get("parent_number"), export.get("issues"), export.get("provenance")
-    if type(parent) is not int or parent <= 0:
+    if not _positive_int(parent):
         raise Refused("invalid-export")
     if not isinstance(issues, list) or not all(isinstance(issue, dict) for issue in issues):
         raise Refused("invalid-export")
@@ -253,13 +257,26 @@ def _parse_initiative(raw: object) -> Initiative | None:
         raise Refused("invalid-export") from None
 
 
+def _check_metadata(issue: dict) -> None:
+    pr = issue.get("pr")
+    if pr is not None:
+        if not isinstance(pr, dict) or pr.keys() - {"number", "merged_at"} or not _positive_int(pr.get("number")):
+            raise Refused("invalid-export")
+        if pr.get("merged_at") is not None and not isinstance(pr["merged_at"], str):
+            raise Refused("invalid-export")
+    slice_id = issue.get("slice_id")
+    if slice_id is not None and (not isinstance(slice_id, str) or not slice_id.strip()):
+        raise Refused("invalid-export")
+
+
 def _index_issues(export: dict) -> tuple[dict[int, dict], dict[int, str]]:
     by_number: dict[int, dict] = {}
     bodies: dict[int, str] = {}
     for issue in export["issues"]:
         number = issue.get("number")
-        if type(number) is not int or number <= 0 or number in by_number:
+        if not _positive_int(number) or number in by_number:
             raise Refused("invalid-export")
+        _check_metadata(issue)
         body = issue.get("body")
         if body is None:
             body = ""
@@ -274,6 +291,12 @@ def _index_issues(export: dict) -> tuple[dict[int, dict], dict[int, str]]:
                 raise Refused("invalid-export")
             cbody = comment.get("body")
             if cbody is not None and not isinstance(cbody, str):
+                raise Refused("invalid-export")
+            pr_number = comment.get("pr_number")
+            if pr_number is not None and not _positive_int(pr_number):
+                raise Refused("invalid-export")
+            base = comment.get("base")
+            if base is not None and (not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base)):
                 raise Refused("invalid-export")
         by_number[number] = issue
         bodies[number] = body
@@ -327,8 +350,13 @@ def _comment_order(comment: dict) -> tuple:
     return created is None, stamp, 1, cid
 
 
-def _handoff_comments(issue: dict, kind: str) -> list[tuple[str, Handoff]]:
-    found: list[tuple[dict, Handoff]] = []
+def _comment_source(number: int, comment: dict, cid: str) -> str:
+    pr = comment.get("pr_number")
+    return f"pr#{pr}#comment-{cid}" if pr is not None else f"issue#{number}#comment-{cid}"
+
+
+def _handoff_comments(issue: dict, kind: str) -> list[tuple[str, dict, Handoff]]:
+    found = []
     for comment in issue.get("comments", []):
         cid = comment.get("id")
         if cid is None or (isinstance(cid, str) and not cid.strip()):
@@ -338,22 +366,18 @@ def _handoff_comments(issue: dict, kind: str) -> list[tuple[str, Handoff]]:
         except HandoffError:
             continue
         if handoff.as_dict().get("kind") == kind:
-            found.append((comment, handoff))
-    found.sort(key=lambda pair: _comment_order(pair[0]))
-    return [(str(comment["id"]), handoff) for comment, handoff in found]
+            found.append((str(cid), comment, handoff))
+    found.sort(key=lambda item: _comment_order(item[1]))
+    return found
 
 
 def _intent_snapshot(number: int, issue: dict, body: str) -> IntentSnapshot:
-    briefs = [
-        (cid, handoff)
-        for cid, handoff in _handoff_comments(issue, "brief")
-        if handoff.as_dict().get("from") == ORCHESTRATOR and handoff.as_dict().get("role") == "orchestrator"
-    ]
     brief = None
-    if briefs:
-        cid = briefs[-1][0]
-        raw = next(c["body"] for c in issue["comments"] if str(c.get("id")) == cid)
-        brief = Comment(cid, "", raw, 0.0)
+    for cid, comment, handoff in reversed(_handoff_comments(issue, "brief")):
+        fields = handoff.as_dict()
+        if fields.get("from") == ORCHESTRATOR and fields.get("role") == "orchestrator":
+            brief = Comment(cid, "", comment["body"], 0.0)
+            break
     evidence = criteria_evidence(
         issue_key=f"#{number}",
         issue_url=None,
@@ -403,14 +427,14 @@ def _validate_ready(number: int, body: str, snapshot: IntentSnapshot, **kwargs) 
 
 def _ready_steps(
     number: int,
-    readies: list[tuple[str, Handoff]],
+    readies: list[tuple[str, dict, Handoff]],
     snapshot: IntentSnapshot,
     store: dict[str, bytes],
     now: int,
 ) -> list[dict]:
     known: dict[tuple[str, str], EvidenceReceipt] = {}
     steps: list[dict] = []
-    for idx, (cid, handoff) in enumerate(readies):
+    for idx, (cid, comment, handoff) in enumerate(readies):
         fields = handoff.as_dict()
         validation = _validate_ready(
             number, handoff.body, snapshot, head=fields["head"], fetch=store.get, now=now,
@@ -420,7 +444,7 @@ def _ready_steps(
             if check.receipt is not None:
                 known[(check.receipt.object_key, check.receipt.requirement_id)] = check.receipt
         revisions = {"intent": snapshot.revision, "head": _group_hex(fields["head"])}
-        source = f"issue#{number}#comment-{cid}"
+        source = _comment_source(number, comment, cid)
         if idx < len(readies) - 1:
             steps.append(_step("ready", number, source, revisions, fields.get("role"), [], evidence="n/a"))
             continue
@@ -526,10 +550,13 @@ def replay(export: dict, *, now: int | None = None) -> dict:
     plans_by_issue = {number: _handoff_comments(by_number[number], "plan") for number in tree_issues}
     readies_by_issue = {number: _handoff_comments(by_number[number], "ready") for number in tree_issues}
     split_parents = {parent_of[number] for number in tree_issues if number != root}
-    plan_lookup = {number: dict(plans) for number, plans in plans_by_issue.items()}
+    plan_lookup = {
+        number: {cid: (comment, plan) for cid, comment, plan in plans}
+        for number, plans in plans_by_issue.items()
+    }
     parts_by_plan: dict[tuple[int, str], tuple] = {}
     deps_by_plan: dict[tuple[int, str], tuple[tuple[int, ...], ...]] = {}
-    plan_for: dict[int, tuple[str, Handoff] | None] = {}
+    plan_for: dict[int, tuple[str, dict, Handoff] | None] = {}
     part_for: dict[int, int | None] = {root: None}
     siblings_by_part: dict[tuple[int, str], dict[int, list[int]]] = {}
 
@@ -543,8 +570,8 @@ def replay(export: dict, *, now: int | None = None) -> dict:
             part_for[number] = None
             continue
         plan_id = matched[0]
-        plan = plan_lookup[parent][plan_id]
-        plan_for[number] = (plan_id, plan)
+        plan_comment, plan = plan_lookup[parent][plan_id]
+        plan_for[number] = (plan_id, plan_comment, plan)
         key = (parent, plan_id)
         if key not in parts_by_plan:
             parts = split_parts(plan.body)
@@ -582,8 +609,9 @@ def replay(export: dict, *, now: int | None = None) -> dict:
                 source, role = f"issue#{number}", None
                 gaps.append("split-plan-missing")
             else:
-                plan_id, plan = matched_plan
-                source, role = f"issue#{parent}#comment-{plan_id}", plan.as_dict().get("role")
+                plan_id, plan_comment, plan = matched_plan
+                source = _comment_source(parent, plan_comment, plan_id)
+                role = plan.as_dict().get("role")
                 part_number = part_for[number]
                 if part_number is None:
                     gaps.append("split-part-missing")
@@ -610,10 +638,10 @@ def replay(export: dict, *, now: int | None = None) -> dict:
 
             steps.append(_step("split", number, source, split_revs, role, sorted(set(gaps))))
 
-        for cid, plan in plans_by_issue[number]:
+        for cid, comment, plan in plans_by_issue[number]:
             fields = plan.as_dict()
             plan_revs = {"intent": intent_revs[number]}
-            source = f"issue#{number}#comment-{cid}"
+            source = _comment_source(number, comment, cid)
             steps.append(_step("plan", number, source, plan_revs, fields.get("role"), _plan_gaps(fields)))
 
         if readies_by_issue[number]:
