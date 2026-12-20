@@ -162,7 +162,11 @@ The signed-in [run detail](../lib/qa_run_detail.py) reads the primary from
 change without a recorded cause stays unknown. The [worker](../lib/qa_cloud.py)
 sets `started_at` on reservation, so the [route tests](../tests/test_qa_run_detail.py)
 distinguish acceptance from a refused launch using agent and lane state. The
-executed count includes only head scenarios with a recorded result.
+executed count includes only head scenarios with a recorded result. The
+[QA run view](../lib/dashboard_static/js/qa_run.js) renders `route` only from
+signed-in detail (header route summary, pre-acceptance refusal line, and moved
+lane rows), keeping direct runs compact, verified in
+[dashboard QA run tests](../tests/test_dashboard_qa_run.py).
 
 `reconcile_assignments` in [the worker](../lib/qa_cloud.py) is a read-only audit that puts
 every assigned primary QA job in exactly one of terminal, active, explicit unserved or
