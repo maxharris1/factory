@@ -4,6 +4,7 @@ import json
 import math
 import re
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -11,7 +12,9 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from lib.evidence.criteria import criteria_evidence
+from lib.dispatch.types import Comment
+from lib.evidence.criteria import ORCHESTRATOR, criteria_evidence, quoted_ticket
+from lib.evidence.receipt import EvidenceReceipt
 from lib.feeder.template import parse_intake
 from lib.followups import (
     _ALSO_GOAL,
@@ -24,6 +27,7 @@ from lib.followups import (
     split_parts,
 )
 from lib.handoff import Handoff, HandoffError, parse_comment
+from lib.handoff_check import DeltaValidation, validate_handoff_delta
 from lib.initiative_requirements import (
     DesignAsset,
     Exclusion,
@@ -33,7 +37,8 @@ from lib.initiative_requirements import (
     ScopeDecision,
     Slice,
 )
-from lib.intent_snapshot import freeze
+from lib.intent_snapshot import IntentSnapshot, freeze
+from lib.journeys import qa_tag
 from lib.project_identity import ProjectIdentityError, normalize_repo, project_id
 from lib.qa_trial_readiness import _PRIVATE_PATH, _UNGROUPED_HEX
 from lib.redact import redact
@@ -57,6 +62,7 @@ _UTC = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|\+00:00)", 
 _INPUT_HASH = re.compile(r"(?<![\w+-])[0-9a-f]{40}(?:[0-9a-f]{24})?(?![\w+-])")
 _RECEIPT_KEY_FIELD = re.compile(r'(?:^|(?<=[\s{,]))"(?:object|issue)_key"(?=\s*:\s*")')
 _MIN_UTC = datetime.min.replace(tzinfo=UTC)
+_ABSENCE_GAPS = {"absent-artifact", "missing-proof", "unresolved-receipt", "no-ready"}
 
 
 class Refused(Exception):
@@ -321,8 +327,8 @@ def _comment_order(comment: dict) -> tuple:
     return created is None, stamp, 1, cid
 
 
-def _plan_comments(issue: dict) -> list[tuple[str, Handoff]]:
-    plans: list[tuple[dict, Handoff]] = []
+def _handoff_comments(issue: dict, kind: str) -> list[tuple[str, Handoff]]:
+    found: list[tuple[dict, Handoff]] = []
     for comment in issue.get("comments", []):
         cid = comment.get("id")
         if cid is None or (isinstance(cid, str) and not cid.strip()):
@@ -331,16 +337,102 @@ def _plan_comments(issue: dict) -> list[tuple[str, Handoff]]:
             handoff = parse_comment(comment.get("body") or "")
         except HandoffError:
             continue
-        if handoff.as_dict().get("kind") == "plan":
-            plans.append((comment, handoff))
-    plans.sort(key=lambda pair: _comment_order(pair[0]))
-    return [(str(comment["id"]), handoff) for comment, handoff in plans]
+        if handoff.as_dict().get("kind") == kind:
+            found.append((comment, handoff))
+    found.sort(key=lambda pair: _comment_order(pair[0]))
+    return [(str(comment["id"]), handoff) for comment, handoff in found]
+
+
+def _intent_snapshot(number: int, issue: dict, body: str) -> IntentSnapshot:
+    briefs = [
+        (cid, handoff)
+        for cid, handoff in _handoff_comments(issue, "brief")
+        if handoff.as_dict().get("from") == ORCHESTRATOR and handoff.as_dict().get("role") == "orchestrator"
+    ]
+    brief = None
+    if briefs:
+        cid = briefs[-1][0]
+        raw = next(c["body"] for c in issue["comments"] if str(c.get("id")) == cid)
+        brief = Comment(cid, "", raw, 0.0)
+    evidence = criteria_evidence(
+        issue_key=f"#{number}",
+        issue_url=None,
+        brief=brief,
+        issue_body=body,
+        pr_body=None,
+        ready_starts_review=False,
+        limit=sys.maxsize,
+        whole=True,
+    )
+    source_body = quoted_ticket(parse_comment(brief.body).body) if evidence.source == "brief" else body
+    return freeze(evidence, exclusions=parse_intake(source_body, ()).out_of_scope)
 
 
 def _plan_gaps(fields: dict[str, str]) -> list[str]:
     if fields["ac"] == "met":
         return []
     return [f"unmet:{fields['unsat']}"] if "unsat" in fields else ["ac-unmet"]
+
+
+def _group_hex(value: str) -> str:
+    rem = len(value) % 16
+    chunks = [value[:rem]] if rem else []
+    chunks += [value[idx:idx + 16] for idx in range(rem, len(value), 16)]
+    return ":".join(chunks)
+
+
+def _ready_evidence(gaps: list[str]) -> str:
+    if not gaps:
+        return "verified"
+    if all(gap in _ABSENCE_GAPS or gap.startswith("missing-receipt:") for gap in gaps):
+        return "missing"
+    return "failed"
+
+
+def _issue_key_mismatch(validation: DeltaValidation) -> bool:
+    return any(diag.field.endswith(".issue_key") for diag in validation.diagnostics)
+
+
+def _validate_ready(number: int, body: str, snapshot: IntentSnapshot, **kwargs) -> DeltaValidation:
+    validation = validate_handoff_delta(body, snapshot=snapshot, **kwargs)
+    if not _issue_key_mismatch(validation):
+        return validation
+    slice_keyed = validate_handoff_delta(body, snapshot=replace(snapshot, issue_key=str(number)), **kwargs)
+    return validation if _issue_key_mismatch(slice_keyed) else slice_keyed
+
+
+def _ready_steps(
+    number: int,
+    readies: list[tuple[str, Handoff]],
+    snapshot: IntentSnapshot,
+    store: dict[str, bytes],
+    now: int,
+) -> list[dict]:
+    known: dict[tuple[str, str], EvidenceReceipt] = {}
+    steps: list[dict] = []
+    for idx, (cid, handoff) in enumerate(readies):
+        fields = handoff.as_dict()
+        validation = _validate_ready(
+            number, handoff.body, snapshot, head=fields["head"], fetch=store.get, now=now,
+            known_receipts=tuple(known.values()),
+        )
+        for check in validation.verified_receipts:
+            if check.receipt is not None:
+                known[(check.receipt.object_key, check.receipt.requirement_id)] = check.receipt
+        revisions = {"intent": snapshot.revision, "head": _group_hex(fields["head"])}
+        source = f"issue#{number}#comment-{cid}"
+        if idx < len(readies) - 1:
+            steps.append(_step("ready", number, source, revisions, fields.get("role"), [], evidence="n/a"))
+            continue
+        verified_ids = {check.requirement.id for check in validation.verified_receipts if check.requirement is not None}
+        missing = {
+            f"missing-receipt:{req.id}"
+            for req in snapshot.requirements
+            if req.owner == "review" and qa_tag(req.outcome) is None and req.id not in verified_ids
+        }
+        gaps = sorted({diag.code for diag in validation.diagnostics} | missing)
+        steps.append(_step("ready", number, source, revisions, fields.get("role"), gaps, evidence=_ready_evidence(gaps)))
+    return steps
 
 
 def _match_part(body: str, plan_id: str, part_count: int) -> int | None:
@@ -372,14 +464,22 @@ def _coverage_gaps(initiative: Initiative | None, ordered: list[int], root: int,
     )
 
 
-def _step(stage: str, issue: int, source: str, revisions: dict[str, str], role: str | None, gaps: list[str]) -> dict:
+def _step(
+    stage: str,
+    issue: int,
+    source: str,
+    revisions: dict[str, str],
+    role: str | None,
+    gaps: list[str],
+    evidence: str | None = None,
+) -> dict:
     return {
         "stage": stage,
         "issue": issue,
         "source": source,
         "revisions": revisions,
         "role": role,
-        "evidence": "verified" if not gaps else "missing",
+        "evidence": evidence or ("verified" if not gaps else "missing"),
         "gaps": gaps,
     }
 
@@ -409,30 +509,23 @@ def _valid_promise_source(
     return found
 
 
-def replay(export: dict) -> dict:
+def replay(export: dict, *, now: int | None = None) -> dict:
+    if now is None:
+        now = int(datetime.fromisoformat(export["provenance"]["exported_at"]).timestamp())
     initiative = _parse_initiative(export.get("initiative"))
     init_rev = None if initiative is None else bytes.fromhex(initiative.intent_digest).hex(":", 8)
     by_number, bodies = _index_issues(export)
-    _artifact_store(export)
+    store = _artifact_store(export)
     parent_number = export["parent_number"]
     root, parent_of, depths = _split_tree(parent_number, bodies)
 
     tree_issues = list(depths)
     intakes = {number: parse_intake(bodies[number], ()) for number in tree_issues}
-    intent_revs = {
-        number: freeze(
-            criteria_evidence(
-                issue_key=str(number),
-                issue_url=None,
-                brief=None,
-                issue_body=bodies[number],
-                pr_body=None,
-                ready_starts_review=False,
-            )
-        ).revision
-        for number in tree_issues
-    }
-    plans_by_issue = {number: _plan_comments(by_number[number]) for number in tree_issues}
+    snapshots = {number: _intent_snapshot(number, by_number[number], bodies[number]) for number in tree_issues}
+    intent_revs = {number: snapshot.revision for number, snapshot in snapshots.items()}
+    plans_by_issue = {number: _handoff_comments(by_number[number], "plan") for number in tree_issues}
+    readies_by_issue = {number: _handoff_comments(by_number[number], "ready") for number in tree_issues}
+    split_parents = {parent_of[number] for number in tree_issues if number != root}
     plan_lookup = {number: dict(plans) for number, plans in plans_by_issue.items()}
     parts_by_plan: dict[tuple[int, str], tuple] = {}
     deps_by_plan: dict[tuple[int, str], tuple[tuple[int, ...], ...]] = {}
@@ -523,6 +616,11 @@ def replay(export: dict) -> dict:
             source = f"issue#{number}#comment-{cid}"
             steps.append(_step("plan", number, source, plan_revs, fields.get("role"), _plan_gaps(fields)))
 
+        if readies_by_issue[number]:
+            steps.extend(_ready_steps(number, readies_by_issue[number], snapshots[number], store, now))
+        elif number not in split_parents:
+            steps.append(_step("ready", number, f"issue#{number}", {"intent": intent_revs[number]}, None, ["no-ready"]))
+
     first_gap = next((idx for idx, step in enumerate(steps) if step["gaps"]), None)
     return {"parent": parent_number, "promise": f"issue#{root}", "steps": steps, "first_gap": first_gap}
 
@@ -539,7 +637,8 @@ def build_report(export: dict, as_of: str | None = None) -> dict:
         "input_digest": digest,
         "mode": "offline-read-only",
     }
-    return {"provenance": provenance, "trace": replay(filtered)}
+    now = int(datetime.fromisoformat(as_of).timestamp())
+    return {"provenance": provenance, "trace": replay(filtered, now=now)}
 
 
 def check_output(text: str) -> None:

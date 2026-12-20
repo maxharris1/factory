@@ -4,17 +4,20 @@ import json
 import re
 import socket
 import sqlite3
+import sys
 
 import pytest
 
+from lib.dispatch.types import Comment
 from lib.evidence.criteria import criteria_evidence
 from lib.feeder.template import parse_intake
 from lib.feeder_gates import parse_gate_lines
 from lib.evidence.receipt import EvidenceReceipt
 from lib.followups import slice_sections, split_dependencies, split_issue, split_parts
-from lib.handoff_check import HandoffDelta, format_handoff_delta
+from lib.handoff_check import HandoffDelta, ReusedReceiptRef, format_handoff_delta
 from lib.initiative_requirements import Initiative, Outcome, ProofMethod, Slice
 from lib.intent_snapshot import freeze
+from lib.journeys import qa_tag
 from scripts import parent_verification_report as report
 
 
@@ -71,6 +74,11 @@ def test_valid_export_reports_provenance(run):
                     "stage": "split", "issue": 1, "source": "issue#1",
                     "revisions": {"intent": empty_rev}, "role": None, "evidence": "missing",
                     "gaps": ["no-initiative"],
+                },
+                {
+                    "stage": "ready", "issue": 1, "source": "issue#1",
+                    "revisions": {"intent": empty_rev}, "role": None, "evidence": "missing",
+                    "gaps": ["no-ready"],
                 },
             ],
         },
@@ -313,12 +321,53 @@ Depends on: part 1
 """
 
 
-def _intent_revision(number: int, body: str) -> str:
+def _snapshot(number: int, body: str, brief: str | None = None):
+    comment = None if brief is None else Comment("1", "grok-bot", brief, 0.0)
     evidence = criteria_evidence(
-        issue_key=str(number), issue_url=None, brief=None,
-        issue_body=body, pr_body=None, ready_starts_review=False,
+        issue_key=f"#{number}", issue_url=None, brief=comment,
+        issue_body=body, pr_body=None, ready_starts_review=False, limit=sys.maxsize, whole=True,
     )
-    return freeze(evidence).revision
+    return freeze(evidence, exclusions=parse_intake(body, ()).out_of_scope)
+
+
+def _intent_revision(number: int, body: str) -> str:
+    return _snapshot(number, body).revision
+
+
+def _issue_snapshot(issue: dict):
+    briefs = [c["body"] for c in issue["comments"] if "kind=brief" in (c.get("body") or "")]
+    return _snapshot(issue["number"], issue["body"], briefs[-1] if briefs else None)
+
+
+_HEAD = "ab12" * 10
+_GROUPED_HEAD = "ab12ab12:ab12ab12ab12ab12:ab12ab12ab12ab12"
+
+
+def _add_ready(
+    data: dict, number: int, cid: int, *, created_at: str = "2026-11-29T06:00:00Z", head: str = _HEAD,
+    receipts: tuple | None = None, reused: tuple = (), **overrides,
+) -> tuple[EvidenceReceipt, ...]:
+    issue = _issue_by_number(data, number)
+    if receipts is None:
+        snapshot = _issue_snapshot(issue)
+        made = []
+        for req in snapshot.requirements:
+            if req.owner != "review" or qa_tag(req.outcome) is not None:
+                continue
+            key, content = f"runs/{number}-{cid}-{req.id}.txt", f"{req.id} passed on {number}"
+            data.setdefault("artifacts", []).append({"object_key": key, "content": content})
+            made.append(EvidenceReceipt(**{
+                "issue_key": f"#{number}", "intent_revision": snapshot.revision, "requirement_id": req.id,
+                "tested_head": head, "claim": "Criterion holds.", "observation": "1 passed.",
+                "environment": "local", "kind": "test-result", "object_key": key,
+                "sha256": hashlib.sha256(content.encode()).hexdigest(), "expires_at": None, **overrides,
+            }))
+        receipts = tuple(made)
+    body = f"<!-- orch:v1 kind=ready from=builder-bot role=builder head={head} -->\nBuilt.\n"
+    if receipts or reused:
+        body += "\n" + format_handoff_delta(HandoffDelta(receipts=receipts, reused_receipts=reused))
+    issue["comments"].append({"id": cid, "created_at": created_at, "body": body})
+    return receipts
 
 
 def _render_children(parent_number: int, parent_body: str, plan_comment_id: str, plan_body: str, first: int):
@@ -334,6 +383,20 @@ def _render_children(parent_number: int, parent_body: str, plan_comment_id: str,
         )[1])
         for idx, (part, depends) in enumerate(zip(parts, split_dependencies(parts), strict=True), 1)
     ]
+
+
+def _review_requirement(data: dict, number: int) -> str:
+    (req,) = _snapshot(number, _issue_by_number(data, number)["body"]).requirements
+    return req.id
+
+
+def _reuse(data: dict, number: int, cid: int) -> ReusedReceiptRef:
+    requirement_id = _review_requirement(data, number)
+    key = f"runs/{number}-{cid}-{requirement_id}.txt"
+    content = next(item["content"] for item in data["artifacts"] if item["object_key"] == key)
+    return ReusedReceiptRef(
+        object_key=key, sha256=hashlib.sha256(content.encode()).hexdigest(), requirement_id=requirement_id,
+    )
 
 
 def _nested_split_export(
@@ -389,7 +452,10 @@ def _nested_split_export(
         },
         {"number": 99, "created_at": "2026-11-29T05:00:00Z", "body": "Unrelated issue.", "comments": []},
     ]
-    return _export(parent_number=parent_number, issues=issues, initiative=initiative)
+    data = _export(parent_number=parent_number, issues=issues, initiative=initiative)
+    for number in (3, 4, 5):
+        _add_ready(data, number, 100 + number)
+    return data
 
 
 def _initiative_revision(raw: dict) -> str:
@@ -434,6 +500,12 @@ def test_split_trace_replays_nested_promise(run):
             expected_steps.append({
                 "stage": "plan", "issue": number, "source": f"issue#{number}#comment-{cid}",
                 "revisions": {"intent": intent_rev}, "role": plan_role, "evidence": "verified", "gaps": [],
+            })
+        else:
+            expected_steps.append({
+                "stage": "ready", "issue": number, "source": f"issue#{number}#comment-{100 + number}",
+                "revisions": {"intent": intent_rev, "head": _GROUPED_HEAD}, "role": "builder",
+                "evidence": "verified", "gaps": [],
             })
     assert trace == {"parent": 1, "promise": "issue#1", "first_gap": None, "steps": expected_steps}
 
@@ -513,8 +585,8 @@ def _mutate_empty_root_criteria(data: dict) -> tuple[str, ...]:
 
 
 @pytest.mark.parametrize("mutate,expected_index,expected_issue,expected_stage,expected_gap", [
-    (_mutate_drop_parent_goal, 11, 5, "split", "promise-dropped"),
-    (_mutate_wrong_promise_source, 11, 5, "split", "promise-source-mismatch"),
+    (_mutate_drop_parent_goal, 13, 5, "split", "promise-dropped"),
+    (_mutate_wrong_promise_source, 13, 5, "split", "promise-source-mismatch"),
     (_mutate_remove_root_plan, 3, 2, "split", "split-plan-missing"),
     (_mutate_bad_part_marker, 7, 3, "split", "split-part-missing"),
     (_mutate_wrong_split_order, 7, 3, "split", "split-order"),
@@ -609,6 +681,7 @@ def _build_inherited_goal_case(case: str) -> dict:
         assert all("From #2 (Goal):" in body for _, body in leaves)
         for num, body in leaves:
             data["issues"].append({"number": num, "created_at": "2026-11-29T05:00:00Z", "body": body, "comments": []})
+            _add_ready(data, num, 100 + num)
     elif case == "non-ancestor-sibling-source":
         _issue_by_number(data, 5)["body"] = _issue_by_number(data, 5)["body"].replace("From #2 ", "From #3 ")
     elif case == "ancestor-with-changed-goal":
@@ -626,11 +699,11 @@ def _build_inherited_goal_case(case: str) -> dict:
     ("inherited-goal-grandchild", None, {}),
     ("inherited-goal-matching-child-goal", None, {}),
     ("inherited-goal-great-grandchild", None, {}),
-    ("non-ancestor-sibling-source", 11, {11: ["promise-source-mismatch"]}),
-    ("ancestor-with-parent-goal", 11, {11: ["promise-source-mismatch"]}),
-    ("ancestor-with-matching-goal-and-parent-goal", 11, {11: ["promise-source-mismatch"]}),
-    ("ancestor-with-changed-goal", 4, {4: ["promise-dropped"], 11: ["promise-source-mismatch"]}),
-    ("ancestor-wrong-label", 11, {11: ["promise-source-mismatch"]}),
+    ("non-ancestor-sibling-source", 13, {13: ["promise-source-mismatch"]}),
+    ("ancestor-with-parent-goal", 13, {13: ["promise-source-mismatch"]}),
+    ("ancestor-with-matching-goal-and-parent-goal", 13, {13: ["promise-source-mismatch"]}),
+    ("ancestor-with-changed-goal", 4, {4: ["promise-dropped"], 13: ["promise-source-mismatch"]}),
+    ("ancestor-wrong-label", 13, {13: ["promise-source-mismatch"]}),
 ])
 def test_split_promise_ancestor_goal_carry(run, case, expected_first_gap, expected_step_gaps):
     data = _build_inherited_goal_case(case)
@@ -719,7 +792,10 @@ def test_plan_steps_ordering_gaps_and_as_of(run):
         trace = json.loads(out)["trace"]
         assert [step["stage"] for step in trace["steps"][6:8]] == ["intake", "split"]
         assert trace["steps"][8:8 + len(expected) + len(tail)] == expected + tail
-        assert trace["steps"][8 + len(expected) + len(tail)]["stage"] == "intake"
+        after = trace["steps"][8 + len(expected) + len(tail):][:2]
+        assert [(step["issue"], step["stage"]) for step in after] == [(3, "ready"), (4, "intake")]
+        assert after[0]["gaps"] == [f"missing-receipt:{_review_requirement(data, 3)}"]
+        assert (after[0]["evidence"], after[0]["revisions"]["head"]) == ("missing", "abc1234")
         assert trace["first_gap"] == 9
 
 
@@ -819,4 +895,274 @@ def test_runs_offline(run, monkeypatch):
     data["provenance"]["source_kind"] = "redacted-tracker-export"
     code, out, err = run(data)
     assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    assert trace["first_gap"] is None
+    readies = [step for step in trace["steps"] if step["stage"] == "ready"]
+    assert [(step["issue"], step["evidence"]) for step in readies] == [(3, "verified"), (4, "verified"), (5, "verified")]
+
+
+def test_plan_and_ready_receipts_replay_nested_lifecycle(run):
+    data = _nested_split_export()
+    issue3 = _issue_by_number(data, 3)
+    _add_ready(data, 3, 203, created_at="2026-11-29T07:00:00Z", receipts=(), reused=(_reuse(data, 3, 103),))
+    _add_ready(data, 99, 199)
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    assert trace["first_gap"] is None
+    assert 99 not in {step["issue"] for step in trace["steps"]}
+    stages = [(step["issue"], step["stage"]) for step in trace["steps"]]
+    assert stages == [
+        (1, "intake"), (1, "split"), (1, "plan"),
+        (2, "intake"), (2, "split"), (2, "plan"),
+        (3, "intake"), (3, "split"), (3, "ready"), (3, "ready"),
+        (4, "intake"), (4, "split"), (4, "ready"),
+        (5, "intake"), (5, "split"), (5, "ready"),
+    ]
+    rev3 = _intent_revision(3, issue3["body"])
+    ready_steps = [step for step in trace["steps"] if step["stage"] == "ready"]
+    assert ready_steps[:2] == [
+        {
+            "stage": "ready", "issue": 3, "source": "issue#3#comment-103",
+            "revisions": {"intent": rev3, "head": _GROUPED_HEAD}, "role": "builder", "evidence": "n/a", "gaps": [],
+        },
+        {
+            "stage": "ready", "issue": 3, "source": "issue#3#comment-203",
+            "revisions": {"intent": rev3, "head": _GROUPED_HEAD}, "role": "builder", "evidence": "verified", "gaps": [],
+        },
+    ]
+    assert [step["evidence"] for step in ready_steps[2:]] == ["verified", "verified"]
+    assert _HEAD not in out
+    assert not re.search(r"[0-9a-f]{32,}", out)
+
+
+_AS_OF = "2026-11-30T12:00:00Z"
+_AS_OF_EPOCH = 1796040000
+
+
+def _rebuild_ready(data: dict, number: int = 4, **kwargs) -> None:
+    issue = _issue_by_number(data, number)
+    issue["comments"] = [c for c in issue["comments"] if c["id"] != 100 + number]
+    data["artifacts"] = [a for a in data["artifacts"] if not a["object_key"].startswith(f"runs/{number}-")]
+    _add_ready(data, number, 100 + number, **kwargs)
+
+
+def _break_tampered_artifact(data: dict) -> tuple[str, ...]:
+    artifact = next(a for a in data["artifacts"] if a["object_key"].startswith("runs/4-"))
+    artifact["content"] += " (edited)"
+    return ()
+
+
+def _break_artifact_after_as_of(data: dict) -> tuple[str, ...]:
+    next(a for a in data["artifacts"] if a["object_key"].startswith("runs/4-"))["observed_at"] = "2026-11-30T12:00:01Z"
+    return ("--as-of", _AS_OF)
+
+
+def _break_stale_head(data: dict) -> tuple[str, ...]:
+    _rebuild_ready(data, tested_head="cd56" * 10)
+    return ()
+
+
+def _break_expired(data: dict) -> tuple[str, ...]:
+    _rebuild_ready(data, expires_at=_AS_OF_EPOCH)
+    return ("--as-of", _AS_OF)
+
+
+def _break_no_receipt(data: dict) -> tuple[str, ...]:
+    _rebuild_ready(data, receipts=())
+    return ()
+
+
+def _break_unresolved_reuse(data: dict) -> tuple[str, ...]:
+    _rebuild_ready(data, receipts=(), reused=(
+        ReusedReceiptRef(object_key="runs/4-elsewhere.txt", sha256="ef78" * 16, requirement_id=_review_requirement(data, 4)),
+    ))
+    return ()
+
+
+def _break_reuse_unverified_round(data: dict) -> tuple[str, ...]:
+    _break_tampered_artifact(data)
+    _add_ready(data, 4, 204, created_at="2026-11-29T07:00:00Z", receipts=(), reused=(_reuse(data, 4, 104),))
+    return ()
+
+
+def _break_ready_removed(data: dict) -> tuple[str, ...]:
+    _issue_by_number(data, 4)["comments"] = []
+    return ()
+
+
+def _break_ready_after_as_of(data: dict) -> tuple[str, ...]:
+    _issue_by_number(data, 4)["comments"][0]["created_at"] = "2026-11-30T12:00:01Z"
+    return ("--as-of", _AS_OF)
+
+
+def _break_plan_unmet(data: dict) -> tuple[str, ...]:
+    plan = _issue_by_number(data, 2)["comments"][0]
+    plan["body"] = plan["body"].replace("ac=met", "ac=unmet unsat=ac-2", 1)
+    return ()
+
+
+def _break_wrong_revision(data: dict) -> tuple[str, ...]:
+    _rebuild_ready(data, intent_revision="0123456789abcdef")
+    return ()
+
+
+def _break_wrong_criterion(data: dict) -> tuple[str, ...]:
+    _rebuild_ready(data, requirement_id="req-ffffffffffff")
+    return ()
+
+
+@pytest.mark.parametrize("mutate,index,issue,stage,evidence,gap", [
+    (_break_tampered_artifact, 11, 4, "ready", "failed", "digest-mismatch"),
+    (_break_artifact_after_as_of, 11, 4, "ready", "missing", "absent-artifact"),
+    (_break_stale_head, 11, 4, "ready", "failed", "stale-receipt"),
+    (_break_expired, 11, 4, "ready", "failed", "expired-receipt"),
+    (_break_no_receipt, 11, 4, "ready", "missing", "missing-receipt:"),
+    (_break_unresolved_reuse, 11, 4, "ready", "missing", "unresolved-receipt"),
+    (_break_reuse_unverified_round, 12, 4, "ready", "missing", "unresolved-receipt"),
+    (_break_ready_removed, 11, 4, "ready", "missing", "no-ready"),
+    (_break_ready_after_as_of, 11, 4, "ready", "missing", "no-ready"),
+    (_break_plan_unmet, 5, 2, "plan", "missing", "unmet:ac-2"),
+    (_break_wrong_revision, 11, 4, "ready", "failed", "wrong-revision"),
+    (_break_wrong_criterion, 11, 4, "ready", "failed", "wrong-criterion"),
+])
+def test_ready_receipt_first_gap(run, mutate, index, issue, stage, evidence, gap):
+    data = _nested_split_export()
+    args = mutate(data)
+    code, out, err = run(data, *args)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    assert trace["first_gap"] == index
+    step = trace["steps"][index]
+    assert (step["issue"], step["stage"], step["evidence"]) == (issue, stage, evidence)
+    assert any(code == gap or (gap.endswith(":") and code.startswith(gap)) for code in step["gaps"])
+    if stage == "ready" and gap != "no-ready":
+        assert step["source"].startswith("issue#4#comment-")
+        assert step["revisions"]["head"] == _GROUPED_HEAD
+
+
+def test_ready_receipt_expiry_after_as_of_verifies(run):
+    data = _nested_split_export()
+    _rebuild_ready(data, expires_at=_AS_OF_EPOCH + 1)
+    code, out, err = run(data, "--as-of", _AS_OF)
+    assert (code, err) == (0, "")
     assert json.loads(out)["trace"]["first_gap"] is None
+
+
+_QA_BRIEF = f"""<!-- orch:v1 kind=brief from=grok-bot role=orchestrator -->
+### QA journeys
+- Verify skill: `verify-factory`
+- Base: `{"cd34" * 10}`
+- `upload-file`
+
+### QA criteria
+- ac-2 [upload-file]: Open checkout: the banner is on screen.
+"""
+
+
+@pytest.mark.parametrize("body,brief", [
+    ("## Acceptance criteria\n\n- ac-1: The banner appears on checkout.\n\n## Out of scope\n\n- No external services.\n",
+     None),
+    ("## Acceptance criteria\n\n- ac-1: The banner appears\n  on checkout.\n", None),
+    ("## Acceptance criteria\n\n- ac-1: The banner appears on checkout.\n"
+     "- ac-2: qa(upload-file): Open checkout: the banner is on screen.\n", _QA_BRIEF),
+], ids=["exclusions", "wrapped-criterion", "qa-plan-brief"])
+def test_ready_receipt_verifies_against_dispatch_intent(run, body, brief):
+    data = _export()
+    issue = data["issues"][0]
+    issue["body"] = body
+    if brief is not None:
+        issue["comments"].append({"id": 50, "created_at": "2026-11-29T05:00:00Z", "body": brief})
+    bare = freeze(criteria_evidence(
+        issue_key="1", issue_url=None, brief=None, issue_body=body, pr_body=None, ready_starts_review=False,
+    ))
+    dispatched = _issue_snapshot(issue)
+    assert bare.revision != dispatched.revision
+    _add_ready(data, 1, 101)
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    (ready,) = [step for step in json.loads(out)["trace"]["steps"] if step["stage"] == "ready"]
+    assert (ready["evidence"], ready["gaps"]) == ("verified", [])
+    assert ready["revisions"]["intent"] == dispatched.revision
+
+
+@pytest.mark.parametrize("issue_key,overrides,evidence,gap", [
+    ("#4", {}, "verified", None),
+    ("4", {}, "verified", None),
+    ("#5", {}, "failed", "wrong-criterion"),
+    ("5", {}, "failed", "wrong-criterion"),
+    ("4", {"tested_head": "cd56" * 10}, "failed", "stale-receipt"),
+    ("4", {"intent_revision": "0123456789abcdef"}, "failed", "wrong-revision"),
+], ids=["dispatch-source-key", "slice-ticket-key", "other-source-key", "other-ticket-key",
+        "slice-ticket-stale-head", "slice-ticket-stale-intent"])
+def test_ready_receipt_issue_key_matches_dispatch_source(run, issue_key, overrides, evidence, gap):
+    data = _nested_split_export()
+    _rebuild_ready(data, issue_key=issue_key, **overrides)
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    (ready,) = [s for s in json.loads(out)["trace"]["steps"] if s["stage"] == "ready" and s["issue"] == 4]
+    assert ready["evidence"] == evidence
+    assert ready["gaps"] == (sorted([gap, f"missing-receipt:{_review_requirement(data, 4)}"]) if gap else [])
+
+
+def test_ready_receipt_frozen_without_exclusions_is_wrong_revision(run):
+    data = _nested_split_export()
+    issue = _issue_by_number(data, 4)
+    assert parse_intake(issue["body"], ()).out_of_scope
+    stale = freeze(criteria_evidence(
+        issue_key="4", issue_url=None, brief=None, issue_body=issue["body"], pr_body=None, ready_starts_review=False,
+    ))
+    _rebuild_ready(data, intent_revision=stale.revision)
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    step = trace["steps"][trace["first_gap"]]
+    assert (step["issue"], step["stage"], step["evidence"]) == (4, "ready", "failed")
+    assert "wrong-revision" in step["gaps"]
+
+
+def test_ready_receipts_keyed_by_slice_ticket_have_no_gap(run):
+    data = _nested_split_export()
+    for number in (3, 4):
+        _rebuild_ready(data, number, issue_key=str(number))
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    assert json.loads(out)["trace"]["first_gap"] is None
+
+
+def test_ready_receipt_from_reference_slice_workflow_verifies(run, monkeypatch):
+    from tests import test_factory_outcomes as outcomes
+
+    bodies = []
+
+    def recording_split_issue(*args, **kwargs):
+        rendered = split_issue(*args, **kwargs)
+        bodies.append(rendered[1])
+        return rendered
+
+    monkeypatch.setattr(outcomes, "split_issue", recording_split_issue)
+    initiative, children = outcomes._split(outcomes.NOTES)
+    owner = initiative.slices[0]
+    intent = outcomes._intent(outcomes.NOTES, owner, children[0])
+    assert intent.issue_key == owner.ticket == "2"
+    (req,) = intent.requirements
+    content = "1 passed."
+    receipt = EvidenceReceipt(
+        intent.issue_key, intent.revision, req.id, _HEAD, req.outcome, content, "offline", "test-result",
+        "proof/store.txt", hashlib.sha256(content.encode()).hexdigest(), None,
+    )
+    ready = f"<!-- orch:v1 kind=ready from=builder-bot role=builder head={_HEAD} -->\nBuilt.\n\n"
+    ready += format_handoff_delta(HandoffDelta(receipts=(receipt,), intent_revision=intent.revision))
+    body = bodies[0].replace(f"https://github.com/{outcomes.NOTES}/issues/1", "issue#1#comment-10")
+    data = _export(
+        parent_number=2,
+        issues=[{"number": 2, "created_at": "2026-11-29T00:00:00Z", "body": body, "comments": [
+            {"id": 21, "created_at": "2026-11-29T06:00:00Z", "body": ready},
+        ]}],
+        artifacts=[{"object_key": "proof/store.txt", "content": content}],
+    )
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    (step,) = [s for s in json.loads(out)["trace"]["steps"] if s["stage"] == "ready"]
+    assert (step["source"], step["revisions"]["intent"]) == ("issue#2#comment-21", intent.revision)
+    assert (step["evidence"], step["gaps"]) == ("verified", [])
