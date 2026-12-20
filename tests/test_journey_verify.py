@@ -12,8 +12,9 @@ from pathlib import Path
 
 import pytest
 
-from lib import eval_parent_cohort, intent_snapshot, journey_case, journey_challenge
+from lib import eval_parent_cohort, intent_snapshot, journey_assessment, journey_case, journey_challenge, journey_run
 from lib.evidence.criteria import CriteriaEvidence, Criterion
+from lib.evidence.receipt import EvidenceReceipt, Verification
 from lib.evidence.scenarios import Scenario
 from lib.project_identity import ProjectIdentityRegistry, RepoBinding
 from lib.qa_charter import Budget, Intent
@@ -25,10 +26,12 @@ from scripts.journey_verify import (
     VERIFIER_ID,
     AdapterCatalog,
     Entry,
+    EntryOutcome,
     FileStore,
     LedgerState,
     RegisteredAdapter,
     Selection,
+    _map_run_result,
     append_ledger,
     apply_batch_as_of,
     dispatch_eligible,
@@ -1037,3 +1040,405 @@ def test_ledger_fsyncs_detects_incomplete_and_refuses_corruption(tmp_path, monke
     bad_utf8.write_bytes(b"\xff\xfe\n")
     with pytest.raises(Refused, match="^invalid-ledger$"):
         load_ledger(bad_utf8)
+
+
+def _artifact(status="verified"):
+    proof = EvidenceReceipt(
+        issue_key="shop/cart#7001",
+        intent_revision="1" * 16,
+        requirement_id="req-" + "1" * 12,
+        tested_head=SUBJECT.head,
+        claim="Journey step observed.",
+        observation="Observed the screen.",
+        environment="local",
+        kind="screenshot",
+        object_key="evidence/arm-1.png",
+        sha256="0" * 64,
+        expires_at=None,
+    )
+    return journey_run.Artifact(proof, status, Verification(status, receipt=proof))
+
+
+def _attempt(
+    status="passed",
+    *,
+    artifacts=None,
+    unavailable=(),
+    role="subject",
+    arm="control",
+    index=1,
+    effects=(),
+    persisted=None,
+    material_failure=False,
+    simulated=(),
+):
+    if artifacts is None:
+        artifacts = (_artifact(),) if status == "passed" else ()
+    return journey_run.Attempt(
+        arm=arm,
+        index=index,
+        steps=("open-cart",),
+        effects=tuple(effects),
+        elapsed_seconds=0.1,
+        status=status,
+        revision=SUBJECT.head if role == "subject" else SUBJECT.base,
+        intent_revision="1" * 16,
+        environment=journey_run.RunEnvironment("local-browser", ("read",), simulated=tuple(simulated)),
+        before={},
+        after={},
+        artifacts=tuple(artifacts),
+        unavailable=tuple(unavailable),
+        persisted=persisted,
+        role=role,
+        material_failure=material_failure,
+    )
+
+
+def _finding(status="passed", *, material=False, attribution=None, obligation_id="ob-1"):
+    return journey_assessment.Finding(
+        obligation_id=obligation_id,
+        revision=SUBJECT.head,
+        status=status,
+        material=material,
+        attribution=attribution,
+    )
+
+
+def _assessment(outcome, findings, refused=()):
+    subject = journey_assessment.Subject(
+        project="shop",
+        issue_key="shop/cart#7001",
+        intent_revision="1" * 16,
+        revision=SUBJECT.head,
+        base_revision=SUBJECT.base,
+        author="builder",
+        verifier=VERIFIER_ID,
+    )
+    return journey_assessment.Assessment(
+        subject=subject,
+        outcome=outcome,
+        cited=None,
+        findings=tuple(findings),
+        refused=tuple(refused),
+        prior_findings=(),
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "run_result", "expected"),
+    [
+        (
+            "rejected-missing-isolation",
+            journey_run.RunResult((), complete=False, rejected="missing-isolation"),
+            EntryOutcome("rejected(missing-isolation)", False, False, incomplete_reasons=("missing-isolation",)),
+        ),
+        (
+            "contradicted-introduced",
+            journey_run.RunResult(
+                (_attempt(),),
+                complete=True,
+                assessment=_assessment("contradicted", (_finding("failed", material=True, attribution="introduced"),)),
+            ),
+            EntryOutcome("contradicted", True, True, attribution="introduced", artifacts_verified=1),
+        ),
+        (
+            "contradicted-with-later-unavailable",
+            journey_run.RunResult(
+                (_attempt(), _attempt("unavailable", unavailable=("sqlite",), index=2)),
+                complete=False,
+                assessment=_assessment("contradicted", (_finding("failed", material=True, attribution="inherited"),)),
+            ),
+            EntryOutcome(
+                "contradicted",
+                False,
+                False,
+                attribution="inherited",
+                unavailable=("sqlite",),
+                incomplete_reasons=("unavailable",),
+                artifacts_verified=1,
+            ),
+        ),
+        (
+            "unavailable-sorted-deduped",
+            journey_run.RunResult(
+                (
+                    _attempt("unavailable", unavailable=("sqlite",), index=1),
+                    _attempt("unavailable", unavailable=("mail", "sqlite"), index=2),
+                ),
+                complete=False,
+                assessment=_assessment("inconclusive", (_finding("missing"),)),
+            ),
+            EntryOutcome(
+                "unavailable(mail,sqlite)",
+                False,
+                False,
+                unavailable=("mail", "sqlite"),
+                incomplete_reasons=("missing", "unavailable"),
+            ),
+        ),
+        (
+            "supported-unrepeated-complete",
+            journey_run.RunResult(
+                (_attempt(),),
+                complete=True,
+                assessment=_assessment("inconclusive", (_finding("unrepeated"),)),
+            ),
+            EntryOutcome("supported", True, True, artifacts_verified=1),
+        ),
+        (
+            "supported-verified",
+            journey_run.RunResult(
+                (_attempt(index=1), _attempt(index=2)),
+                complete=True,
+                assessment=_assessment("verified", (_finding("passed"),)),
+            ),
+            EntryOutcome("supported", True, True, artifacts_verified=2),
+        ),
+        (
+            "inconclusive-verified-incomplete",
+            journey_run.RunResult(
+                (_attempt(),),
+                complete=False,
+                assessment=_assessment("verified", (_finding("passed"),)),
+            ),
+            EntryOutcome("inconclusive", False, False, incomplete_reasons=("incomplete",), artifacts_verified=1),
+        ),
+        (
+            "inconclusive-digest-mismatch",
+            journey_run.RunResult(
+                (_attempt(artifacts=(_artifact("digest-mismatch"),)),),
+                complete=True,
+                assessment=_assessment("inconclusive", (_finding("unrepeated"),)),
+            ),
+            EntryOutcome("inconclusive", False, True, incomplete_reasons=("unrepeated",)),
+        ),
+        (
+            "inconclusive-timeout",
+            journey_run.RunResult(
+                (_attempt("timeout"),),
+                complete=False,
+                assessment=_assessment("inconclusive", (_finding("unrepeated"),)),
+            ),
+            EntryOutcome("inconclusive", False, False, incomplete_reasons=("timeout",)),
+        ),
+        (
+            "inconclusive-missing",
+            journey_run.RunResult(
+                (_attempt(),),
+                complete=True,
+                assessment=_assessment("inconclusive", (_finding("missing"),)),
+            ),
+            EntryOutcome("inconclusive", False, True, incomplete_reasons=("missing",), artifacts_verified=1),
+        ),
+        (
+            "inconclusive-refused",
+            journey_run.RunResult(
+                (_attempt(),),
+                complete=True,
+                assessment=_assessment(
+                    "inconclusive",
+                    (_finding("unrepeated"),),
+                    refused=(journey_assessment.Refusal("obs-1", "replay"),),
+                ),
+            ),
+            EntryOutcome("inconclusive", False, True, incomplete_reasons=("refused:replay",), artifacts_verified=1),
+        ),
+        (
+            "supported-unrepeated-persisted-held",
+            journey_run.RunResult(
+                (_attempt(persisted="held"),),
+                complete=True,
+                assessment=_assessment("inconclusive", (_finding("unrepeated"),)),
+            ),
+            EntryOutcome("supported", True, True, artifacts_verified=1),
+        ),
+        (
+            "inconclusive-material-failure-unproven-retry",
+            journey_run.RunResult(
+                (
+                    _attempt(index=1, persisted="broken", material_failure=True),
+                    _attempt(index=2, persisted="unproven"),
+                ),
+                complete=True,
+                first_failure=_attempt(index=1, persisted="broken", material_failure=True),
+                assessment=_assessment("inconclusive", (_finding("unrepeated"),)),
+            ),
+            EntryOutcome("inconclusive", False, True, incomplete_reasons=("unrepeated",), artifacts_verified=2),
+        ),
+        (
+            "inconclusive-unproven-persistence",
+            journey_run.RunResult(
+                (_attempt(persisted="unproven"),),
+                complete=True,
+                assessment=_assessment("inconclusive", (_finding("unrepeated"),)),
+            ),
+            EntryOutcome("inconclusive", False, True, incomplete_reasons=("unrepeated",), artifacts_verified=1),
+        ),
+        (
+            "inconclusive-failed-effect",
+            journey_run.RunResult(
+                (_attempt(effects=(journey_run.Effect("local-write", "err", failed=True),)),),
+                complete=True,
+                assessment=_assessment("inconclusive", (_finding("unrepeated"),)),
+            ),
+            EntryOutcome("inconclusive", False, True, incomplete_reasons=("unrepeated",), artifacts_verified=1),
+        ),
+        (
+            "inconclusive-simulated-unrepeated",
+            journey_run.RunResult(
+                (_attempt(simulated=("local-browser",)),),
+                complete=True,
+                assessment=_assessment("inconclusive", (_finding("unrepeated"),)),
+            ),
+            EntryOutcome("inconclusive", False, True, incomplete_reasons=("unrepeated",), artifacts_verified=1),
+        ),
+        (
+            "inconclusive-base-only-unrepeated",
+            journey_run.RunResult(
+                (_attempt(role="base"),),
+                complete=True,
+                assessment=_assessment("inconclusive", (_finding("unrepeated"),)),
+            ),
+            EntryOutcome("inconclusive", False, True, incomplete_reasons=("unrepeated",), artifacts_verified=1),
+        ),
+        (
+            "inconclusive-verified-with-dirty-attempt",
+            journey_run.RunResult(
+                (_attempt(index=1, persisted="held"), _attempt(index=2, persisted="unproven")),
+                complete=True,
+                assessment=_assessment("verified", (_finding("passed"),)),
+            ),
+            EntryOutcome("inconclusive", False, True, incomplete_reasons=("incomplete",), artifacts_verified=2),
+        ),
+        (
+            "inconclusive-no-arms",
+            journey_run.RunResult((), complete=False, assessment=None),
+            EntryOutcome("inconclusive", False, False, incomplete_reasons=("no-arms",)),
+        ),
+    ],
+)
+def test_map_run_result_covers_every_verdict(name, run_result, expected):
+    outcome = _map_run_result(run_result)
+    assert outcome == expected, name
+    assert outcome.scope == "control", name
+    assert outcome.rehearsal is True, name
+    assert not outcome.completed or outcome.complete, name
+
+    with pytest.raises(ValueError):
+        EntryOutcome(verdict="x", completed=True, complete=False)
+    with pytest.raises(TypeError):
+        EntryOutcome(verdict="x", completed=True, complete=True, scope="challenge")
+    with pytest.raises(TypeError):
+        EntryOutcome(verdict="x", completed=True, complete=True, rehearsal=False)
+
+
+def test_map_run_result_rejects_failed_write_with_unproven_retry_and_keeps_clean_write_supported(tmp_path):
+    intent = _make_intent()
+    case = _make_case(intent)
+    view, _ = journey_case.blind(
+        case,
+        journey_case.Environment(permitted=("local",), fixtures=("network-fault",)),
+        journey_case.Claims(),
+    )
+    plan = _make_challenge(write=True)
+
+    class _WriteSession:
+        def __init__(self, arm_num: int, counts: dict[int, int | None], overrides: dict[int, int | None]):
+            self._arm_num = arm_num
+            self._counts = counts
+            self._overrides = overrides
+
+        def reset(self) -> None:
+            self._counts[self._arm_num] = 0
+
+        def read_state(self) -> dict[str, object]:
+            return {"persisted_count": self._counts.get(self._arm_num, 0)}
+
+        def perform(self, step: str) -> journey_run.Effect:
+            self._counts[self._arm_num] = self._overrides.get(self._arm_num, 1)
+            return journey_run.Effect("local-write", f"did {step}", artifact=b"proof")
+
+        def release(self) -> None:
+            return None
+
+    class _WriteAdapter:
+        name = "primary"
+        isolated = True
+        effects = frozenset({"read", "local-write"})
+
+        def __init__(self, overrides: dict[int, int | None]):
+            self._overrides = overrides
+            self._counts: dict[int, int | None] = {}
+            self._opened = 0
+
+        def open(self, target, fixtures, brief):
+            self._opened += 1
+            return _WriteSession(self._opened, self._counts, self._overrides)
+
+    def _run_with(overrides: dict[int, int | None], store_name: str) -> journey_run.RunResult:
+        ticks = iter(float(i) for i in range(1, 100))
+        req = journey_run.RunRequest(
+            case=case,
+            view=view,
+            plan=plan,
+            subject=SUBJECT,
+            projects=PROJECTS,
+            adapter="primary",
+            verifier=VERIFIER_ID,
+            author="builder-bot",
+            clock=lambda: next(ticks),
+            snapshot=intent,
+            store=FileStore(tmp_path / store_name),
+            now=lambda: 1_700_000_000,
+        )
+        return journey_run.run(req, journey_run.Registry.from_adapters((_WriteAdapter(overrides),)))
+
+    failed_then_unproven = _run_with({1: 2, 2: None}, "store-failed")
+    assert failed_then_unproven.complete is True
+    assert failed_then_unproven.first_failure is not None
+    assert failed_then_unproven.attempts[0].material_failure is True
+    assert failed_then_unproven.attempts[1].persisted == "unproven"
+    bad_outcome = _map_run_result(failed_then_unproven)
+    assert bad_outcome == EntryOutcome(
+        verdict="inconclusive",
+        completed=False,
+        complete=True,
+        incomplete_reasons=("unrepeated",),
+        artifacts_verified=sum(len(a.artifacts) for a in failed_then_unproven.attempts),
+    )
+
+    clean_write = _run_with({}, "store-clean")
+    assert clean_write.complete is True
+    assert clean_write.first_failure is None
+    good_outcome = _map_run_result(clean_write)
+    assert good_outcome == EntryOutcome(
+        verdict="supported",
+        completed=True,
+        complete=True,
+        artifacts_verified=sum(len(a.artifacts) for a in clean_write.attempts),
+    )
+
+    ledger = tmp_path / "out" / "ledger.jsonl"
+    eid_bad = ":".join(["a" * 16] * 4)
+    eid_good = ":".join(["b" * 16] * 4)
+    for eid, outcome in ((eid_bad, bad_outcome), (eid_good, good_outcome)):
+        append_ledger(ledger, _ledger_started(eid, 1))
+        append_ledger(
+            ledger,
+            _ledger_finished(
+                eid,
+                1,
+                completed=outcome.completed,
+                complete=outcome.complete,
+                verdict=outcome.verdict,
+                attribution=outcome.attribution,
+                unavailable=list(outcome.unavailable),
+                incomplete_reasons=list(outcome.incomplete_reasons),
+                artifacts_verified=outcome.artifacts_verified,
+            ),
+        )
+    state = load_ledger(ledger, project="shop")
+    assert eid_bad not in state.completed
+    assert state.incomplete_attempts[eid_bad] == (1,)
+    assert eid_good in state.completed and state.completed[eid_good]["verdict"] == "supported"
+    assert eid_good not in state.incomplete_attempts
