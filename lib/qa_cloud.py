@@ -2468,13 +2468,15 @@ class QaWorker:
                 self._close(replace(row, launch_called_at=None), "gap", BRIEF_REFUSED)
                 return "gap"
             except (RunnerOutage, UsageLimit) as exc:
-                if not first or (submission_uncertain(exc) and runner == CURSOR_CLOUD_RUNNER):
+                unresolved = submission_uncertain(exc) and runner == CURSOR_CLOUD_RUNNER
+                if not first or unresolved:
+                    outcome = "launch-unresolved" if unresolved else "launch-failed"
                     self.log(
-                        f"qa lane {row.lane_no} of {row.run_id}: launch failed on {runner}: "
+                        f"qa lane {row.lane_no} of {row.run_id}: {outcome} on {runner}: "
                         f"{type(exc).__name__}: {_safe_log_detail(exc)}"
                     )
                     self._progress(row, Milestone.LAUNCH_CALLED, row.launch_called_at)
-                    self._close(row, "gap", f"launch-failed:{type(exc).__name__}")
+                    self._close(row, "gap", f"{outcome}:{type(exc).__name__}")
                     return "gap"
                 now = self.queue.now()
                 with self.queue.connect() as connection:
@@ -5769,7 +5771,8 @@ def _back_off(connection: sqlite3.Connection, runner: str, until: float) -> None
 def _launch_error(rows: Sequence[LaneRow]) -> str:
     failed = [
         row.reason for row in newest(rows).values()
-        if row.state in GAPS and row.reason and row.reason.startswith("launch-failed:") and row.reason != BRIEF_REFUSED
+        if row.state in GAPS and row.reason and row.reason != BRIEF_REFUSED
+        and row.reason.startswith(("launch-failed:", "launch-unresolved:"))
     ]
     return failed[-1].removeprefix("launch-failed:") if failed else "BLOCKED"
 
