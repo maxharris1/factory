@@ -2559,8 +2559,8 @@ class QaWorker:
         self, connection: sqlite3.Connection, job: Job, plan: RunPlan, runner: str, now: float, *,
         spent: frozenset[str],
     ) -> tuple[MoveReason | None, RequeueGate | None]:
-        """Read at launch: a worker reserves every claimable job before launching any, so a refusal
-        an earlier launch recorded in the same cycle must stop the later ones calling that runner."""
+        """A refusal an earlier launch recorded this cycle must stop later launches: every claimable job
+        is reserved before any launches."""
         assignment = plan.detail.assignment
         if assignment is not None:
             if not self._configured(plan.qa, runner, assignment):

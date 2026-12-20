@@ -8750,7 +8750,6 @@ def _six_jobs(lab: Lab, **kwargs: Any) -> list[str]:
 
 
 def _adapter_calls(lab: Lab, runner: str, refuse: dict[str, bool] | None = None) -> list[str]:
-    """Every adapter launch call, refused or accepted, by lane id."""
     fake = lab.fakes[runner]
     launch = fake.launch
     calls: list[str] = []
