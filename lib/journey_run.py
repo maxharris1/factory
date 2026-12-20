@@ -550,9 +550,9 @@ def _ordered_arms(arms: tuple[Arm, ...]) -> list[Arm]:
 
 def _assessment_step(attempt: Attempt) -> journey_assessment.Step:
     result: journey_assessment.Result
-    if attempt.status in ("unavailable", "reset-unconfirmed", "timeout"):
+    if attempt.status != "passed":
         result = "infrastructure"
-    elif attempt.status == "unsafe-effect" or attempt.material_failure:
+    elif attempt.material_failure:
         result = "failed"
     elif attempt.persisted == "unproven":
         result = "unobserved"

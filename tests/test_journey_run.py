@@ -453,6 +453,33 @@ def test_base_runs_the_same_challenge_only_when_the_subject_fails(
         assert attempt.artifacts[0].receipt.object_key != result.attempts[index].artifacts[0].receipt.object_key
 
 
+@pytest.mark.parametrize("abort_session", [3, 5], ids=["subject", "base"])
+def test_unsafe_effect_after_verified_step_cannot_confirm_failure(abort_session: int) -> None:
+    def perform(session: int, step: int, text: str) -> Effect:
+        if session == abort_session and step == 2:
+            return Effect("local-write", "unexpected write")
+        return Effect("read", text, artifact=b"proof", failed=session > 1 and step == 2)
+
+    adapter = FakeAdapter("primary", effects=frozenset({"read"}), on_perform=perform)
+    result = run(_request(challenge_plan=_plan(write=False)), Registry.from_adapters((adapter,)))
+
+    first, repeat = result.attempts[-2:]
+    assert first.material_failure and first.arm == repeat.arm
+    assert repeat.status == "unsafe-effect" and not repeat.material_failure
+    assert [artifact.status for artifact in repeat.artifacts] == ["verified"]
+    assert not result.complete
+    assert result.assessment is not None
+    finding = result.assessment.findings[1]
+    if abort_session == 3:
+        assert repeat.phase == "reproduction"
+        assert result.assessment.outcome == "inconclusive"
+        assert finding.status == "unrepeated" and not finding.material
+    else:
+        assert repeat.role == "base"
+        assert result.assessment.outcome == "contradicted"
+        assert finding.attribution == "unknown"
+
+
 @pytest.mark.parametrize("status", ["simulated", "unverified"])
 def test_repeated_failure_needs_verified_evidence_before_comparison(status: str) -> None:
     class CorruptSecondStep(DictStore):
