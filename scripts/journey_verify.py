@@ -1,35 +1,71 @@
+from __future__ import annotations
+
 import argparse
+import errno
 import hashlib
 import json
+import os
 import re
 import sys
-from collections.abc import Callable
-from dataclasses import dataclass, replace
+import tempfile
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import suppress
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Literal, TypeVar
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from lib import intent_snapshot, journey_case, journey_challenge
+from lib import intent_snapshot, journey_case, journey_challenge, journey_run
 from lib.eval_parent_cohort import UNIT_ID
 from lib.evidence.criteria import CriteriaEvidence, Criterion
 from lib.evidence.scenarios import Scenario
 from lib.intent_snapshot import IntentSnapshot
 from lib.journey_case import JourneyCase, Subject
-from lib.project_identity import ProjectIdentityRegistry, RepoBinding, normalize_repo, project_id
+from lib.project_identity import (
+    ProjectIdentityError,
+    ProjectIdentityRegistry,
+    RepoBinding,
+    normalize_repo,
+    project_id,
+)
 from lib.qa_charter import Budget, Intent
 from lib.qa_exploration import HANDOVER_MARGIN_MINUTES
+from lib.qa_trial_readiness import _GROUPED_SHA1, _GROUPED_SHA256
 from scripts import parent_verification_report as report
+from scripts import verify_dashboard
 from scripts.parent_verification_report import Refused
 
+ROOT = Path(__file__).resolve().parents[1]
+VERIFIER_ID = "journey-verify"
 PROTOCOL_VERSION = "journey-verify/1"
+LEDGER_VERSION = 1
 EntryStatus = Literal["eligible", "held", "duplicate"]
 HoldReason = Literal["pending-implementation", "no-scenarios", "duplicate-event"]
 T = TypeVar("T")
 _RAW_HEX = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_ARTIFACT_KEY = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+_LEDGER_STARTED_FIELDS = frozenset({"version", "event", "project", "event_id", "attempt", "protocol", "head"})
+_LEDGER_FINISHED_FIELDS = frozenset({
+    "version",
+    "event",
+    "project",
+    "event_id",
+    "attempt",
+    "completed",
+    "complete",
+    "verdict",
+    "scope",
+    "rehearsal",
+    "attribution",
+    "unavailable",
+    "incomplete_reasons",
+    "artifacts_verified",
+})
 
 
 @dataclass(frozen=True)
@@ -472,6 +508,494 @@ def selection_to_record(selection: Selection) -> dict:
             for entry in selection.entries
         ],
     }
+
+
+def _valid_adapter_name(name: object) -> bool:
+    return (
+        isinstance(name, str)
+        and bool(name)
+        and name == name.strip()
+        and not any(ch.isspace() for ch in name)
+        and "=" not in name
+        and not report._unsafe(name)
+    )
+
+
+@dataclass(frozen=True)
+class RegisteredAdapter:
+    project: str
+    adapter: journey_run.Adapter
+    permitted: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        project_id(self.project)
+        name = getattr(self.adapter, "name", None)
+        if not _valid_adapter_name(name):
+            raise ValueError(f"invalid adapter name: {name!r}")
+        if not isinstance(self.permitted, frozenset) or any(
+            not isinstance(item, str) or not item or item != item.strip() for item in self.permitted
+        ):
+            raise ValueError("permitted must be a frozenset of non-empty stripped strings")
+
+
+@dataclass(frozen=True)
+class AdapterCatalog:
+    _entries: Mapping[str, RegisteredAdapter] = field(repr=False)
+
+    def __post_init__(self) -> None:
+        entries: dict[str, RegisteredAdapter] = {}
+        for name, entry in self._entries.items():
+            if not isinstance(entry, RegisteredAdapter):
+                raise ValueError(f"expected RegisteredAdapter, got {type(entry).__name__}")
+            if not _valid_adapter_name(name) or entry.adapter.name != name:
+                raise ValueError(f"adapter name {entry.adapter.name!r} does not match key {name!r}")
+            entries[name] = entry
+        object.__setattr__(self, "_entries", MappingProxyType(entries))
+
+    @classmethod
+    def empty(cls) -> AdapterCatalog:
+        return cls(MappingProxyType({}))
+
+    @classmethod
+    def from_adapters(cls, entries: Iterable[RegisteredAdapter]) -> AdapterCatalog:
+        mapped: dict[str, RegisteredAdapter] = {}
+        for entry in entries:
+            if not isinstance(entry, RegisteredAdapter):
+                raise ValueError(f"expected RegisteredAdapter, got {type(entry).__name__}")
+            name = entry.adapter.name
+            if name in mapped:
+                raise ValueError(f"duplicate adapter name: {name!r}")
+            mapped[name] = entry
+        return cls(MappingProxyType(mapped))
+
+    def get(self, name: str) -> RegisteredAdapter | None:
+        if not isinstance(name, str) or not name:
+            return None
+        return self._entries.get(name)
+
+    def __contains__(self, name: object) -> bool:
+        return isinstance(name, str) and name in self._entries
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return tuple(sorted(self._entries))
+
+
+DEFAULT_ADAPTER_CATALOG = AdapterCatalog.empty()
+
+
+def parse_adapter_bindings(specs: Iterable[str] | None) -> dict[str, str]:
+    if specs is None:
+        return {}
+    if isinstance(specs, (str, bytes)):
+        raise Refused("invalid-adapter-binding")
+    bindings: dict[str, str] = {}
+    for spec in specs:
+        if not isinstance(spec, str) or spec.count("=") != 1:
+            raise Refused("invalid-adapter-binding")
+        raw_project, name = spec.split("=", 1)
+        try:
+            pid = project_id(raw_project)
+        except ProjectIdentityError:
+            raise Refused("invalid-adapter-binding") from None
+        if not _valid_adapter_name(name):
+            raise Refused("invalid-adapter-binding")
+        if pid in bindings:
+            raise Refused("duplicate-adapter-binding")
+        bindings[pid] = name
+    return bindings
+
+
+def resolve_adapter(
+    project: str,
+    bindings: Mapping[str, str],
+    catalog: AdapterCatalog = DEFAULT_ADAPTER_CATALOG,
+) -> RegisteredAdapter | None:
+    try:
+        target = project_id(project)
+    except ProjectIdentityError:
+        raise Refused("invalid-adapter-binding") from None
+    if not isinstance(bindings, Mapping):
+        raise Refused("invalid-adapter-binding")
+    resolved: dict[str, RegisteredAdapter] = {}
+    for raw_project, adapter_name in bindings.items():
+        try:
+            bound_project = project_id(raw_project)
+        except ProjectIdentityError:
+            raise Refused("invalid-adapter-binding") from None
+        if not _valid_adapter_name(adapter_name):
+            raise Refused("invalid-adapter-binding")
+        registered = catalog.get(adapter_name)
+        if registered is None:
+            raise Refused("unknown-adapter")
+        if registered.project != bound_project:
+            raise Refused("foreign-adapter")
+        resolved[bound_project] = registered
+    return resolved.get(target)
+
+
+def _blocked_roots() -> tuple[Path, ...]:
+    roots: list[Path] = [ROOT, ROOT.resolve()]
+    for env_name in ("ORCH_STATE_DIR", "ORCH_DASHBOARD_DIR"):
+        raw = os.environ.get(env_name, "").strip()
+        if raw:
+            expanded = Path(raw).expanduser().absolute()
+            roots.append(expanded)
+            roots.append(expanded.resolve())
+    return tuple(roots)
+
+
+def _coerce_path(path: Path | str) -> Path:
+    if isinstance(path, str):
+        if not path or not path.strip() or "\x00" in path:
+            raise Refused("unsafe-output-dir")
+        return Path(path)
+    if isinstance(path, Path):
+        if not str(path) or "\x00" in str(path):
+            raise Refused("unsafe-output-dir")
+        return path
+    raise Refused("unsafe-output-dir")
+
+
+def _check_safe_location(path: Path | str) -> Path:
+    raw = _coerce_path(path)
+    try:
+        expanded = raw.expanduser().absolute()
+        lexical = Path(os.path.normpath(expanded))
+        resolved = verify_dashboard.safe_path(expanded)
+        blocked = _blocked_roots()
+    except (verify_dashboard.SetupError, OSError, RuntimeError):
+        raise Refused("unsafe-output-dir") from None
+    for root in blocked:
+        if expanded.is_relative_to(root) or lexical.is_relative_to(root) or resolved.is_relative_to(root):
+            raise Refused("unsafe-output-dir")
+    return resolved
+
+
+def validate_out_dir(path: Path | str) -> Path:
+    resolved = _check_safe_location(path)
+    for ancestor in (resolved, *resolved.parents):
+        if ancestor.exists():
+            if not ancestor.is_dir():
+                raise Refused("unsafe-output-dir")
+            break
+    return resolved
+
+
+class FileStore:
+    def __init__(self, root: Path | str) -> None:
+        self.root = validate_out_dir(root)
+
+    def _resolve(self, key: str) -> Path:
+        if not isinstance(key, str) or _ARTIFACT_KEY.fullmatch(key) is None:
+            raise Refused("unsafe-artifact-key")
+        parts = key.split("/")
+        if any(part in (".", "..") for part in parts):
+            raise Refused("unsafe-artifact-key")
+        current = self.root
+        for part in parts:
+            current = current / part
+            if current.is_symlink():
+                raise Refused("unsafe-artifact-key")
+        try:
+            resolved = current.resolve()
+        except (OSError, RuntimeError):
+            raise Refused("unsafe-artifact-key") from None
+        if resolved == self.root or not resolved.is_relative_to(self.root):
+            raise Refused("unsafe-artifact-key")
+        return resolved
+
+    def put(self, key: str, data: bytes) -> None:
+        if not isinstance(data, bytes):
+            raise TypeError("artifact data must be bytes")
+        target = self._resolve(key)
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.root, 0o700)
+        parent = self.root
+        for part in target.relative_to(self.root).parts[:-1]:
+            parent = parent / part
+            if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+                raise Refused("unsafe-artifact-key")
+            parent.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(parent, 0o700)
+        if target.is_symlink() or target.is_dir():
+            raise Refused("unsafe-artifact-key")
+        fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".tmp-")
+        tmp_path = Path(tmp_name)
+        try:
+            try:
+                handle = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle:
+                os.fchmod(handle.fileno(), 0o600)
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, target)
+        except BaseException:
+            with suppress(OSError):
+                tmp_path.unlink()
+            raise
+
+    def fetch(self, key: str) -> bytes | None:
+        target = self._resolve(key)
+        if target.is_symlink() or target.is_dir():
+            raise Refused("unsafe-artifact-key")
+        if not target.exists():
+            return None
+        if not target.is_file():
+            raise Refused("unsafe-artifact-key")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(target, flags)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EISDIR):
+                raise Refused("unsafe-artifact-key") from None
+            raise
+        with os.fdopen(fd, "rb") as handle:
+            return handle.read()
+
+
+def _freeze_mapping(value: object) -> object:
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze_mapping(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return [_freeze_mapping(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_freeze_mapping(item) for item in value)
+    return value
+
+
+@dataclass(frozen=True)
+class LedgerState:
+    project: str | None
+    completed: Mapping[str, Mapping[str, object]]
+    incomplete_attempts: Mapping[str, tuple[int, ...]]
+    next_attempts: Mapping[str, int]
+    records: int = 0
+
+    def __post_init__(self) -> None:
+        if self.project is not None:
+            project_id(self.project)
+        frozen_completed = MappingProxyType({eid: _freeze_mapping(rec) for eid, rec in self.completed.items()})
+        frozen_incomplete = MappingProxyType(
+            {eid: tuple(attempts) for eid, attempts in self.incomplete_attempts.items()}
+        )
+        frozen_next = MappingProxyType(dict(self.next_attempts))
+        object.__setattr__(self, "completed", frozen_completed)
+        object.__setattr__(self, "incomplete_attempts", frozen_incomplete)
+        object.__setattr__(self, "next_attempts", frozen_next)
+
+
+def _is_nonempty_stripped_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value) and value == value.strip() and value.isprintable()
+
+
+def _validate_ledger_record(raw: object) -> dict[str, object]:
+    if not isinstance(raw, Mapping):
+        raise Refused("invalid-ledger")
+    record = dict(raw)
+    if type(record.get("version")) is not int or record["version"] != LEDGER_VERSION:
+        raise Refused("invalid-ledger")
+    event = record.get("event")
+    project = record.get("project")
+    if not isinstance(project, str):
+        raise Refused("invalid-ledger")
+    try:
+        project_id(project)
+    except ProjectIdentityError:
+        raise Refused("invalid-ledger") from None
+    eid = record.get("event_id")
+    attempt = record.get("attempt")
+    if not isinstance(eid, str) or _GROUPED_SHA256.fullmatch(eid) is None:
+        raise Refused("invalid-ledger")
+    if type(attempt) is not int or attempt < 1:
+        raise Refused("invalid-ledger")
+
+    if event == "started":
+        if record.keys() != _LEDGER_STARTED_FIELDS:
+            raise Refused("invalid-ledger")
+        protocol = record["protocol"]
+        head = record["head"]
+        if (
+            not isinstance(protocol, str)
+            or not protocol
+            or any(ch.isspace() for ch in protocol)
+            or not protocol.isprintable()
+        ):
+            raise Refused("invalid-ledger")
+        if not isinstance(head, str) or _GROUPED_SHA1.fullmatch(head) is None:
+            raise Refused("invalid-ledger")
+        return record
+
+    if event == "finished":
+        if record.keys() != _LEDGER_FINISHED_FIELDS:
+            raise Refused("invalid-ledger")
+        completed = record["completed"]
+        complete = record["complete"]
+        if type(completed) is not bool or type(complete) is not bool or (completed and not complete):
+            raise Refused("invalid-ledger")
+        if not _is_nonempty_stripped_str(record["verdict"]):
+            raise Refused("invalid-ledger")
+        if record["scope"] != "control" or record["rehearsal"] is not True:
+            raise Refused("invalid-ledger")
+        attribution = record["attribution"]
+        if attribution is not None and not _is_nonempty_stripped_str(attribution):
+            raise Refused("invalid-ledger")
+        for list_field in ("unavailable", "incomplete_reasons"):
+            items = record[list_field]
+            if not isinstance(items, list) or not all(_is_nonempty_stripped_str(item) for item in items):
+                raise Refused("invalid-ledger")
+        artifacts_verified = record["artifacts_verified"]
+        if type(artifacts_verified) is not int or artifacts_verified < 0:
+            raise Refused("invalid-ledger")
+        return record
+
+    raise Refused("invalid-ledger")
+
+
+def _validate_ledger_path(path: Path | str) -> Path:
+    raw = _coerce_path(path)
+    if raw == raw.parent or raw.name in ("", ".", ".."):
+        raise Refused("unsafe-output-dir")
+    expanded = raw.expanduser().absolute()
+    parent = validate_out_dir(expanded.parent)
+    _check_safe_location(expanded)
+    target = parent / expanded.name
+    if expanded.is_symlink() or target.is_symlink() or target.is_dir():
+        raise Refused("unsafe-output-dir")
+    if target.exists() and not target.is_file():
+        raise Refused("unsafe-output-dir")
+    return target
+
+
+def append_ledger(path: Path, record: Mapping[str, object]) -> None:
+    target = _validate_ledger_path(path)
+    validated = _validate_ledger_record(record)
+    line = _canonical(validated)
+    report.check_output(line)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(target.parent, 0o700)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target, flags, 0o600)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise Refused("unsafe-output-dir") from None
+        raise
+    try:
+        try:
+            handle = os.fdopen(fd, "ab")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write((line + "\n").encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise Refused("unsafe-output-dir") from None
+        raise
+
+
+def load_ledger(path: Path, *, project: str | None = None) -> LedgerState:
+    target = _validate_ledger_path(path)
+    expected_project: str | None = None
+    if project is not None:
+        try:
+            expected_project = project_id(project)
+        except ProjectIdentityError:
+            raise Refused("project-mismatch") from None
+    if not target.exists():
+        return LedgerState(None, {}, {}, {}, 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target, flags)
+    except FileNotFoundError:
+        return LedgerState(None, {}, {}, {}, 0)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise Refused("unsafe-output-dir") from None
+        raise
+    with os.fdopen(fd, "rb") as handle:
+        raw_bytes = handle.read()
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refused("invalid-ledger") from None
+    if not text:
+        return LedgerState(None, {}, {}, {}, 0)
+    lines = text.split("\n")
+    if text.endswith("\n"):
+        lines = lines[:-1]
+
+    ledger_project: str | None = None
+    last_attempt: dict[str, int] = {}
+    open_attempt: dict[str, int] = {}
+    completed: dict[str, dict[str, object]] = {}
+    incomplete: dict[str, list[int]] = {}
+    count = 0
+
+    for line in lines:
+        if not line or not line.strip():
+            raise Refused("invalid-ledger")
+        try:
+            parsed = json.loads(
+                line,
+                object_pairs_hook=report._unique_fields,
+                parse_constant=report._finite,
+                parse_float=report._finite,
+            )
+        except (Refused, ValueError, RecursionError):
+            raise Refused("invalid-ledger") from None
+        record = _validate_ledger_record(parsed)
+        report.check_output(line)
+        rec_project = str(record["project"])
+        if expected_project is not None and rec_project != expected_project:
+            raise Refused("project-mismatch")
+        if ledger_project is None:
+            ledger_project = rec_project
+        elif ledger_project != rec_project:
+            raise Refused("project-mismatch")
+
+        eid = str(record["event_id"])
+        attempt = int(record["attempt"])
+        if record["event"] == "started":
+            if eid in completed or attempt != last_attempt.get(eid, 0) + 1:
+                raise Refused("invalid-ledger")
+            if eid in open_attempt:
+                incomplete.setdefault(eid, []).append(open_attempt.pop(eid))
+            last_attempt[eid] = attempt
+            open_attempt[eid] = attempt
+        else:
+            if open_attempt.get(eid) != attempt:
+                raise Refused("invalid-ledger")
+            del open_attempt[eid]
+            if record["completed"] is True:
+                completed[eid] = record
+            else:
+                incomplete.setdefault(eid, []).append(attempt)
+        count += 1
+
+    for eid, attempt in open_attempt.items():
+        incomplete.setdefault(eid, []).append(attempt)
+    next_attempts = {eid: attempt + 1 for eid, attempt in last_attempt.items()}
+    return LedgerState(
+        ledger_project,
+        completed,
+        {eid: tuple(attempts) for eid, attempts in incomplete.items()},
+        next_attempts,
+        count,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

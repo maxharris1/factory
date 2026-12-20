@@ -1,8 +1,10 @@
 import hashlib
 import json
+import os
 import re
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 from dataclasses import replace
@@ -16,15 +18,28 @@ from lib.evidence.scenarios import Scenario
 from lib.project_identity import ProjectIdentityRegistry, RepoBinding
 from lib.qa_charter import Budget, Intent
 from scripts.journey_verify import (
+    DEFAULT_ADAPTER_CATALOG,
+    LEDGER_VERSION,
     PROTOCOL_VERSION,
+    ROOT,
+    VERIFIER_ID,
+    AdapterCatalog,
     Entry,
+    FileStore,
+    LedgerState,
+    RegisteredAdapter,
     Selection,
+    append_ledger,
     apply_batch_as_of,
     dispatch_eligible,
     event_id,
     load_batch,
+    load_ledger,
     main,
+    parse_adapter_bindings,
+    resolve_adapter,
     select,
+    validate_out_dir,
     verify_case_record,
     verify_challenge_record,
     verify_intent_record,
@@ -668,3 +683,357 @@ def test_select_cli_options_and_refusals(tmp_path, capsys):
     ):
         with pytest.raises(Refused, match="^invalid-batch$"):
             select(replace(loaded, candidates=(bad_candidate,)))
+
+
+class _FakeAdapter:
+    def __init__(self, name: str, *, isolated: bool = True, effects: frozenset[str] = frozenset({"read"})):
+        self.name = name
+        self.isolated = isolated
+        self.effects = effects
+
+    def open(self, target, fixtures, brief):
+        raise AssertionError("adapter should not open during catalog resolution")
+
+
+def test_adapter_catalog_refuses_foreign_unknown_and_never_falls_back():
+    assert VERIFIER_ID == "journey-verify"
+    assert len(DEFAULT_ADAPTER_CATALOG) == 0 and DEFAULT_ADAPTER_CATALOG.names == ()
+    assert resolve_adapter("shop", {}, DEFAULT_ADAPTER_CATALOG) is None
+
+    shop = RegisteredAdapter("shop", _FakeAdapter("shop-local"), frozenset({"loopback"}))
+    other = RegisteredAdapter("other", _FakeAdapter("other-local"))
+    catalog = AdapterCatalog.from_adapters((shop, other))
+    assert len(catalog) == 2 and catalog.names == ("other-local", "shop-local")
+    assert "shop-local" in catalog and catalog.get("shop-local") == shop and catalog.get("missing") is None
+
+    for bad_project, bad_name, bad_permitted in (
+        ("Shop", "ok", frozenset()),
+        ("shop", "", frozenset()),
+        ("shop", " bad", frozenset()),
+        ("shop", "a b", frozenset()),
+        ("shop", "a=b", frozenset()),
+        ("shop", "https://example.invalid/a", frozenset()),
+        ("shop", "ok", {"loopback"}),
+        ("shop", "ok", frozenset({" "})),
+    ):
+        with pytest.raises(ValueError):
+            RegisteredAdapter(bad_project, _FakeAdapter(bad_name), bad_permitted)
+    with pytest.raises(ValueError):
+        AdapterCatalog.from_adapters((shop, RegisteredAdapter("other", _FakeAdapter("shop-local"))))
+
+    assert parse_adapter_bindings(None) == {}
+    assert parse_adapter_bindings([]) == {}
+    bindings = parse_adapter_bindings(["shop=shop-local", "other=other-local"])
+    assert bindings == {"shop": "shop-local", "other": "other-local"}
+    assert resolve_adapter("shop", bindings, catalog) == shop
+    assert resolve_adapter("other", bindings, catalog) == other
+
+    assert resolve_adapter("shop", {}, catalog) is None
+    assert resolve_adapter("shop", {"other": "other-local"}, catalog) is None
+
+    for bad_specs in (
+        "shop=shop-local",
+        [123],
+        ["shop"],
+        ["shop=a=b"],
+        ["shop="],
+        ["=shop-local"],
+        ["Shop=shop-local"],
+        ["shop=shop local"],
+        ["shop=https://example.invalid/a"],
+        ["shop=" + "a" * 32],
+    ):
+        with pytest.raises(Refused, match="^invalid-adapter-binding$"):
+            parse_adapter_bindings(bad_specs)
+    for dup in (["shop=shop-local", "shop=shop-local"], ["shop=shop-local", "shop=other-local"]):
+        with pytest.raises(Refused, match="^duplicate-adapter-binding$"):
+            parse_adapter_bindings(dup)
+
+    for bad_project, bad_bindings, reason in (
+        ("Shop", {"shop": "shop-local"}, "invalid-adapter-binding"),
+        ("shop", {"Shop": "shop-local"}, "invalid-adapter-binding"),
+        ("shop", {"shop": "bad name"}, "invalid-adapter-binding"),
+        ("shop", {"shop": "missing"}, "unknown-adapter"),
+        ("shop", {"other": "missing"}, "unknown-adapter"),
+        ("shop", {"shop": "other-local"}, "foreign-adapter"),
+        ("shop", {"shop": "shop-local", "other": "shop-local"}, "foreign-adapter"),
+    ):
+        with pytest.raises(Refused, match=f"^{reason}$"):
+            resolve_adapter(bad_project, bad_bindings, catalog)
+
+
+def test_out_dir_and_file_store_stay_private_and_confined(tmp_path, monkeypatch):
+    monkeypatch.delenv("ORCH_STATE_DIR", raising=False)
+    monkeypatch.delenv("ORCH_DASHBOARD_DIR", raising=False)
+
+    private_out = tmp_path / "out"
+    assert validate_out_dir(private_out) == private_out.resolve()
+    assert validate_out_dir(str(private_out)) == private_out.resolve()
+
+    repo_link = tmp_path / "to-repo"
+    repo_link.symlink_to(ROOT)
+    live_link = tmp_path / "to-live"
+    live_link.symlink_to(Path("/srv/orch"))
+    regular_file = tmp_path / "not-a-dir"
+    regular_file.write_text("x", encoding="utf-8")
+
+    for bad in (
+        "",
+        "   ",
+        None,
+        123,
+        ROOT,
+        ROOT / "out",
+        repo_link,
+        repo_link / "nested",
+        Path.home() / ".local/state/factory",
+        Path.home() / ".local/state/factory/sub",
+        Path("/srv/orch"),
+        Path("/srv/orch/sub"),
+        live_link,
+        live_link / "sub",
+        regular_file,
+        regular_file / "nested",
+    ):
+        with pytest.raises(Refused, match="^unsafe-output-dir$"):
+            validate_out_dir(bad)
+
+    state_dir = tmp_path / "live-state"
+    dash_dir = tmp_path / "live-dash"
+    state_link = tmp_path / "to-state"
+    state_link.symlink_to(state_dir)
+    monkeypatch.setenv("ORCH_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("ORCH_DASHBOARD_DIR", str(dash_dir))
+    for bad in (state_dir, state_dir / "sub", state_link, dash_dir, dash_dir / "sub"):
+        with pytest.raises(Refused, match="^unsafe-output-dir$"):
+            validate_out_dir(bad)
+    assert validate_out_dir(private_out) == private_out.resolve()
+
+    with pytest.raises(Refused, match="^unsafe-output-dir$"):
+        FileStore(ROOT / "artifacts")
+    with pytest.raises(Refused, match="^unsafe-output-dir$"):
+        FileStore(state_dir / "artifacts")
+
+    store = FileStore(tmp_path / "artifacts")
+    key = "journey-run/" + "a" * 32
+    assert store.fetch(key) is None
+    store.put(key, b"first")
+    assert store.fetch(key) == b"first"
+    stored_file = store.root / key
+    assert stat.S_IMODE(store.root.stat().st_mode) == 0o700
+    assert stat.S_IMODE(stored_file.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(stored_file.stat().st_mode) == 0o600
+    store.put(key, b"updated")
+    assert store.fetch(key) == b"updated"
+    assert [p.name for p in stored_file.parent.iterdir()] == ["a" * 32]
+
+    with pytest.raises(TypeError):
+        store.put("plain", "not-bytes")
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "secret.bin"
+    outside_file.write_bytes(b"secret")
+    (store.root / "link-dir").symlink_to(outside)
+    (store.root / "link-file").symlink_to(outside_file)
+
+    for bad_key in (
+        "",
+        "/etc/passwd",
+        "../escape",
+        "journey-run/../escape",
+        "./item",
+        "journey-run/.",
+        "a\\b",
+        "a//b",
+        "bad key",
+        "a\x00b",
+        "link-dir/secret.bin",
+        "link-file",
+        "journey-run",
+    ):
+        with pytest.raises(Refused, match="^unsafe-artifact-key$"):
+            store.put(bad_key, b"data")
+        with pytest.raises(Refused, match="^unsafe-artifact-key$"):
+            store.fetch(bad_key)
+
+
+def _ledger_started(eid: str, attempt: int = 1, project: str = "shop", **overrides) -> dict[str, object]:
+    return {
+        "version": LEDGER_VERSION,
+        "event": "started",
+        "project": project,
+        "event_id": eid,
+        "attempt": attempt,
+        "protocol": f"{PROTOCOL_VERSION}:" + ":".join(["a" * 16] * 4),
+        "head": ":".join(["b" * 8] * 5),
+        **overrides,
+    }
+
+
+def _ledger_finished(
+    eid: str,
+    attempt: int = 1,
+    *,
+    project: str = "shop",
+    completed: bool = True,
+    complete: bool = True,
+    verdict: str = "passed",
+    **overrides,
+) -> dict[str, object]:
+    return {
+        "version": LEDGER_VERSION,
+        "event": "finished",
+        "project": project,
+        "event_id": eid,
+        "attempt": attempt,
+        "completed": completed,
+        "complete": complete,
+        "verdict": verdict,
+        "scope": "control",
+        "rehearsal": True,
+        "attribution": None,
+        "unavailable": [],
+        "incomplete_reasons": [],
+        "artifacts_verified": 1,
+        **overrides,
+    }
+
+
+def test_ledger_fsyncs_detects_incomplete_and_refuses_corruption(tmp_path, monkeypatch):
+    monkeypatch.delenv("ORCH_STATE_DIR", raising=False)
+    monkeypatch.delenv("ORCH_DASHBOARD_DIR", raising=False)
+
+    ledger = tmp_path / "out" / "ledger.jsonl"
+    empty = load_ledger(ledger, project="shop")
+    assert isinstance(empty, LedgerState)
+    assert empty.project is None and empty.records == 0
+    assert dict(empty.completed) == {} and dict(empty.incomplete_attempts) == {} and dict(empty.next_attempts) == {}
+    with pytest.raises(TypeError):
+        empty.completed["x"] = {}
+
+    ledger.parent.mkdir(mode=0o700)
+    ledger.write_text("", encoding="utf-8")
+    assert load_ledger(ledger).records == 0
+
+    real_fsync = os.fsync
+    synced_sizes: list[int] = []
+
+    def spy_fsync(fd: int) -> None:
+        synced_sizes.append(os.fstat(fd).st_size)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", spy_fsync)
+
+    eid1 = ":".join(["1" * 16] * 4)
+    eid2 = ":".join(["2" * 16] * 4)
+    eid3 = ":".join(["3" * 16] * 4)
+    records = [
+        _ledger_started(eid1, 1),
+        _ledger_finished(eid1, 1, verdict="passed"),
+        _ledger_started(eid2, 1),
+        _ledger_started(eid2, 2),
+        _ledger_finished(eid2, 2, verdict="rejected(same-author)", attribution="same-author"),
+        _ledger_started(eid3, 1),
+        _ledger_finished(
+            eid3,
+            1,
+            completed=False,
+            complete=False,
+            verdict="unavailable(browser)",
+            unavailable=["browser"],
+            incomplete_reasons=["browser-missing"],
+            artifacts_verified=0,
+        ),
+        _ledger_started(eid3, 2),
+    ]
+    for record in records:
+        append_ledger(ledger, record)
+
+    assert len(synced_sizes) == len(records) and synced_sizes == sorted(synced_sizes) and synced_sizes[0] > 0
+    assert stat.S_IMODE(ledger.stat().st_mode) == 0o600
+    raw_text = ledger.read_text(encoding="utf-8")
+    check_output(raw_text)
+
+    state = load_ledger(ledger, project="shop")
+    assert state.project == "shop" and state.records == len(records)
+    assert set(state.completed) == {eid1, eid2}
+    assert state.completed[eid1]["verdict"] == "passed"
+    assert state.completed[eid2]["verdict"] == "rejected(same-author)"
+    assert dict(state.incomplete_attempts) == {eid2: (1,), eid3: (1, 2)}
+    assert dict(state.next_attempts) == {eid1: 2, eid2: 3, eid3: 3}
+
+    with pytest.raises(Refused, match="^project-mismatch$"):
+        load_ledger(ledger, project="other")
+
+    symlink_ledger = tmp_path / "link-ledger.jsonl"
+    symlink_ledger.symlink_to(ledger)
+    dir_ledger = tmp_path / "dir-ledger"
+    dir_ledger.mkdir()
+    for bad_path in (ROOT / "ledger.jsonl", Path("/srv/orch/ledger.jsonl"), symlink_ledger, dir_ledger):
+        with pytest.raises(Refused, match="^unsafe-output-dir$"):
+            append_ledger(bad_path, _ledger_started(eid1, 1))
+        with pytest.raises(Refused, match="^unsafe-output-dir$"):
+            load_ledger(bad_path)
+
+    unsafe_ledger = tmp_path / "unsafe.jsonl"
+    for unsafe_record in (
+        _ledger_finished(eid1, 1, attribution="/Users/alice/secret"),
+        _ledger_finished(eid1, 1, attribution="a" * 40),
+        _ledger_finished(eid1, 1, verdict="ghp_" + "a" * 20),
+    ):
+        with pytest.raises(Refused, match="^unsafe-output$"):
+            append_ledger(unsafe_ledger, unsafe_record)
+    assert not unsafe_ledger.exists()
+
+    unsafe_disk = tmp_path / "unsafe-disk.jsonl"
+    unsafe_disk.write_text(
+        json.dumps(_ledger_started(eid1, 1)) + "\n"
+        + json.dumps(_ledger_finished(eid1, 1, attribution="/Users/alice/secret")) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(Refused, match="^unsafe-output$"):
+        load_ledger(unsafe_disk)
+
+    mixed_project = tmp_path / "mixed.jsonl"
+    mixed_project.write_text(
+        json.dumps(_ledger_started(eid1, 1, project="shop")) + "\n"
+        + json.dumps(_ledger_started(eid2, 1, project="other")) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(Refused, match="^project-mismatch$"):
+        load_ledger(mixed_project)
+
+    corrupted_cases = [
+        json.dumps(_ledger_started(eid1, 1))[:-3],
+        json.dumps(_ledger_started(eid1, 1)) + "\n\n",
+        '{"version":1,"version":1,"event":"started"}\n',
+        '{"version":1,"event":"started","attempt":NaN}\n',
+        json.dumps(_ledger_started(eid1, 1, version=2)) + "\n",
+        json.dumps(_ledger_started(eid1, 1, version=True)) + "\n",
+        json.dumps(_ledger_started(eid1, 1)) + "\n" + json.dumps(_ledger_finished(eid1, 1, rehearsal=False)) + "\n",
+        json.dumps(_ledger_started(eid1, 1)) + "\n"
+        + json.dumps(_ledger_finished(eid1, 1, completed=True, complete=False)) + "\n",
+        json.dumps(_ledger_started(eid1, 1)) + "\n" + json.dumps(_ledger_finished(eid1, 1, scope="challenge")) + "\n",
+        json.dumps(_ledger_finished(eid1, 1)) + "\n",
+        json.dumps(_ledger_started(eid1, 1)) + "\n"
+        + json.dumps(_ledger_finished(eid1, 1, completed=False, complete=False)) + "\n"
+        + json.dumps(_ledger_finished(eid1, 1, completed=False, complete=False)) + "\n",
+        json.dumps(_ledger_started(eid1, 1)) + "\n" + json.dumps(_ledger_finished(eid1, 2)) + "\n",
+        json.dumps(_ledger_started(eid1, 2)) + "\n",
+        json.dumps(_ledger_started(eid1, 1)) + "\n" + json.dumps(_ledger_started(eid1, 3)) + "\n",
+        json.dumps(_ledger_started(eid1, 1)) + "\n" + json.dumps(_ledger_started(eid1, 1)) + "\n",
+        json.dumps(_ledger_started(eid1, 1)) + "\n"
+        + json.dumps(_ledger_finished(eid1, 1, completed=True, complete=True)) + "\n"
+        + json.dumps(_ledger_started(eid1, 2)) + "\n",
+    ]
+    for index, body in enumerate(corrupted_cases):
+        bad_file = tmp_path / f"corrupt-{index}.jsonl"
+        bad_file.write_text(body, encoding="utf-8")
+        with pytest.raises(Refused, match="^invalid-ledger$"):
+            load_ledger(bad_file)
+
+    bad_utf8 = tmp_path / "bad-utf8.jsonl"
+    bad_utf8.write_bytes(b"\xff\xfe\n")
+    with pytest.raises(Refused, match="^invalid-ledger$"):
+        load_ledger(bad_utf8)
