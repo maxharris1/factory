@@ -84,6 +84,19 @@ QA comment reports `no-qa`. The
 [replay tests](../tests/test_parent_verification_report.py) cover results,
 staleness, ordering and absence.
 
+The trace ends with one `combined-acceptance` step on the parent. It grades the
+export's `combined_acceptance` receipts at the integrated head with the
+[outcome report](../lib/initiative_outcome_report.py), including failing
+transitions, declared dependencies and unmerged slices.
+
+`trace.first_gap` is the index of the first step with a gap. The trace also
+gives `trace.first_missing_handoff`, which is `null` when no step has a gap.
+Otherwise it gives that step's `index`, `issue`, `stage`, `source`, `evidence`
+and `gaps`. The
+[lifecycle replay test](../tests/test_parent_verification_report.py) replays a
+`redacted-tracker-export` from intake to combined acceptance. It breaks each
+stage in turn and checks which handoff is reported first.
+
 Save `provenance.input_digest` and pass it back with `--digest` to check the
 same full export at any cutoff. The
 [export tests](../tests/test_parent_verification_report.py) cover both comment

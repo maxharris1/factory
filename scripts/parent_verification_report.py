@@ -1115,7 +1115,27 @@ def replay(export: dict, *, now: int | None = None) -> dict:
 
     steps.append(_combined_step(export, initiative, root, ordered, parent_of, by_number, bodies, snapshots, store, now))
     first_gap = next((idx for idx, step in enumerate(steps) if step["gaps"]), None)
-    return {"parent": parent_number, "promise": f"issue#{root}", "steps": steps, "first_gap": first_gap}
+    return {
+        "parent": parent_number,
+        "promise": f"issue#{root}",
+        "steps": steps,
+        "first_gap": first_gap,
+        "first_missing_handoff": _first_missing_handoff(steps, first_gap),
+    }
+
+
+def _first_missing_handoff(steps: list[dict], first_gap: int | None) -> dict | None:
+    if first_gap is None:
+        return None
+    step = steps[first_gap]
+    return {
+        "index": first_gap,
+        "issue": step["issue"],
+        "stage": step["stage"],
+        "source": step["source"],
+        "evidence": step["evidence"],
+        "gaps": list(step["gaps"]),
+    }
 
 
 def build_report(export: dict, as_of: str | None = None) -> dict:
