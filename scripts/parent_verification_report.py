@@ -11,7 +11,8 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from lib.evidence.criteria import criteria_evidence
+from lib.dispatch.types import Comment
+from lib.evidence.criteria import ORCHESTRATOR, criteria_evidence, quoted_ticket
 from lib.evidence.receipt import EvidenceReceipt
 from lib.feeder.template import parse_intake
 from lib.followups import (
@@ -341,6 +342,31 @@ def _handoff_comments(issue: dict, kind: str) -> list[tuple[str, Handoff]]:
     return [(str(comment["id"]), handoff) for comment, handoff in found]
 
 
+def _intent_snapshot(number: int, issue: dict, body: str) -> IntentSnapshot:
+    briefs = [
+        (cid, handoff)
+        for cid, handoff in _handoff_comments(issue, "brief")
+        if handoff.as_dict().get("from") == ORCHESTRATOR and handoff.as_dict().get("role") == "orchestrator"
+    ]
+    brief = None
+    if briefs:
+        cid = briefs[-1][0]
+        raw = next(c["body"] for c in issue["comments"] if str(c.get("id")) == cid)
+        brief = Comment(cid, "", raw, 0.0)
+    evidence = criteria_evidence(
+        issue_key=str(number),
+        issue_url=None,
+        brief=brief,
+        issue_body=body,
+        pr_body=None,
+        ready_starts_review=False,
+        limit=sys.maxsize,
+        whole=True,
+    )
+    source_body = quoted_ticket(parse_comment(brief.body).body) if evidence.source == "brief" else body
+    return freeze(evidence, exclusions=parse_intake(source_body, ()).out_of_scope)
+
+
 def _plan_gaps(fields: dict[str, str]) -> list[str]:
     if fields["ac"] == "met":
         return []
@@ -482,19 +508,7 @@ def replay(export: dict, *, now: int | None = None) -> dict:
 
     tree_issues = list(depths)
     intakes = {number: parse_intake(bodies[number], ()) for number in tree_issues}
-    snapshots = {
-        number: freeze(
-            criteria_evidence(
-                issue_key=str(number),
-                issue_url=None,
-                brief=None,
-                issue_body=bodies[number],
-                pr_body=None,
-                ready_starts_review=False,
-            )
-        )
-        for number in tree_issues
-    }
+    snapshots = {number: _intent_snapshot(number, by_number[number], bodies[number]) for number in tree_issues}
     intent_revs = {number: snapshot.revision for number, snapshot in snapshots.items()}
     plans_by_issue = {number: _handoff_comments(by_number[number], "plan") for number in tree_issues}
     readies_by_issue = {number: _handoff_comments(by_number[number], "ready") for number in tree_issues}

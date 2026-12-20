@@ -4,9 +4,11 @@ import json
 import re
 import socket
 import sqlite3
+import sys
 
 import pytest
 
+from lib.dispatch.types import Comment
 from lib.evidence.criteria import criteria_evidence
 from lib.feeder.template import parse_intake
 from lib.feeder_gates import parse_gate_lines
@@ -319,16 +321,22 @@ Depends on: part 1
 """
 
 
-def _snapshot(number: int, body: str):
+def _snapshot(number: int, body: str, brief: str | None = None):
+    comment = None if brief is None else Comment("1", "grok-bot", brief, 0.0)
     evidence = criteria_evidence(
-        issue_key=str(number), issue_url=None, brief=None,
-        issue_body=body, pr_body=None, ready_starts_review=False,
+        issue_key=str(number), issue_url=None, brief=comment,
+        issue_body=body, pr_body=None, ready_starts_review=False, limit=sys.maxsize, whole=True,
     )
-    return freeze(evidence)
+    return freeze(evidence, exclusions=parse_intake(body, ()).out_of_scope)
 
 
 def _intent_revision(number: int, body: str) -> str:
     return _snapshot(number, body).revision
+
+
+def _issue_snapshot(issue: dict):
+    briefs = [c["body"] for c in issue["comments"] if "kind=brief" in (c.get("body") or "")]
+    return _snapshot(issue["number"], issue["body"], briefs[-1] if briefs else None)
 
 
 _HEAD = "ab12" * 10
@@ -341,7 +349,7 @@ def _add_ready(
 ) -> tuple[EvidenceReceipt, ...]:
     issue = _issue_by_number(data, number)
     if receipts is None:
-        snapshot = _snapshot(number, issue["body"])
+        snapshot = _issue_snapshot(issue)
         made = []
         for req in snapshot.requirements:
             if req.owner != "review" or qa_tag(req.outcome) is not None:
@@ -1039,3 +1047,56 @@ def test_ready_receipt_expiry_after_as_of_verifies(run):
     code, out, err = run(data, "--as-of", _AS_OF)
     assert (code, err) == (0, "")
     assert json.loads(out)["trace"]["first_gap"] is None
+
+
+_QA_BRIEF = f"""<!-- orch:v1 kind=brief from=grok-bot role=orchestrator -->
+### QA journeys
+- Verify skill: `verify-factory`
+- Base: `{"cd34" * 10}`
+- `upload-file`
+
+### QA criteria
+- ac-2 [upload-file]: Open checkout: the banner is on screen.
+"""
+
+
+@pytest.mark.parametrize("body,brief", [
+    ("## Acceptance criteria\n\n- ac-1: The banner appears on checkout.\n\n## Out of scope\n\n- No external services.\n",
+     None),
+    ("## Acceptance criteria\n\n- ac-1: The banner appears\n  on checkout.\n", None),
+    ("## Acceptance criteria\n\n- ac-1: The banner appears on checkout.\n"
+     "- ac-2: qa(upload-file): Open checkout: the banner is on screen.\n", _QA_BRIEF),
+], ids=["exclusions", "wrapped-criterion", "qa-plan-brief"])
+def test_ready_receipt_verifies_against_dispatch_intent(run, body, brief):
+    data = _export()
+    issue = data["issues"][0]
+    issue["body"] = body
+    if brief is not None:
+        issue["comments"].append({"id": 50, "created_at": "2026-11-29T05:00:00Z", "body": brief})
+    bare = freeze(criteria_evidence(
+        issue_key="1", issue_url=None, brief=None, issue_body=body, pr_body=None, ready_starts_review=False,
+    ))
+    dispatched = _issue_snapshot(issue)
+    assert bare.revision != dispatched.revision
+    _add_ready(data, 1, 101)
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    (ready,) = [step for step in json.loads(out)["trace"]["steps"] if step["stage"] == "ready"]
+    assert (ready["evidence"], ready["gaps"]) == ("verified", [])
+    assert ready["revisions"]["intent"] == dispatched.revision
+
+
+def test_ready_receipt_frozen_without_exclusions_is_wrong_revision(run):
+    data = _nested_split_export()
+    issue = _issue_by_number(data, 4)
+    assert parse_intake(issue["body"], ()).out_of_scope
+    stale = freeze(criteria_evidence(
+        issue_key="4", issue_url=None, brief=None, issue_body=issue["body"], pr_body=None, ready_starts_review=False,
+    ))
+    _rebuild_ready(data, intent_revision=stale.revision)
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    step = trace["steps"][trace["first_gap"]]
+    assert (step["issue"], step["stage"], step["evidence"]) == (4, "ready", "failed")
+    assert "wrong-revision" in step["gaps"]
