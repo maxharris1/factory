@@ -4,7 +4,7 @@ import json
 import math
 import re
 import sys
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 if __name__ == "__main__":
@@ -44,6 +44,7 @@ _INITIATIVE_FIELDS = {
     "id", "version", "slices", "outcomes", "proof_methods",
     "exclusions", "design_assets", "suggestions", "removals",
 }
+_ARTIFACT_FIELDS = {"object_key", "content", "observed_at"}
 _PROVENANCE = {"schema_version", "source_kind", "project_id", "repo", "exported_at"}
 _FORBIDDEN = {
     "prompt", "raw_prompt", "system_prompt", "user_prompt", "messages", "transcript",
@@ -54,6 +55,8 @@ _SECRET_FIELD = re.compile(
 )
 _UTC = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|\+00:00)", re.ASCII)
 _INPUT_HASH = re.compile(r"(?<![\w+-])[0-9a-f]{40}(?:[0-9a-f]{24})?(?![\w+-])")
+_RECEIPT_KEY_FIELD = re.compile(r'(?:^|(?<=[\s{,]))"(?:object|issue)_key"(?=\s*:\s*")')
+_MIN_UTC = datetime.min.replace(tzinfo=UTC)
 
 
 class Refused(Exception):
@@ -135,8 +138,11 @@ def _check_input(export):
             raise Refused("forbidden-field")
         if _SECRET_FIELD.search(key):
             raise Refused("unsafe-input")
-        for item in (key, value):
-            if isinstance(item, str) and _unsafe(_INPUT_HASH.sub("hash0000", item)):
+        if _unsafe(_INPUT_HASH.sub("hash0000", key)):
+            raise Refused("unsafe-input")
+        if isinstance(value, str):
+            text = _RECEIPT_KEY_FIELD.sub('"receipt_ref"', _INPUT_HASH.sub("hash0000", value))
+            if _unsafe(text):
                 raise Refused("unsafe-input")
 
 
@@ -291,19 +297,50 @@ def _split_tree(parent_number: int, bodies: dict[int, str]) -> tuple[int, dict[i
     return root, parent_of, depths
 
 
-def _plan_comments(issue: dict) -> dict[str, Handoff]:
-    plans: dict[str, Handoff] = {}
+def _artifact_store(export: dict) -> dict[str, bytes]:
+    records = export.get("artifacts", [])
+    if not isinstance(records, list):
+        raise Refused("invalid-export")
+    store: dict[str, bytes] = {}
+    for record in records:
+        if not isinstance(record, dict) or record.keys() - _ARTIFACT_FIELDS:
+            raise Refused("invalid-export")
+        key, content = record.get("object_key"), record.get("content")
+        if not isinstance(key, str) or not key.strip() or key in store or not isinstance(content, str):
+            raise Refused("invalid-export")
+        store[key] = content.encode()
+    return store
+
+
+def _comment_order(comment: dict) -> tuple:
+    created = comment.get("created_at")
+    cid = str(comment["id"])
+    stamp = datetime.fromisoformat(created) if isinstance(created, str) else _MIN_UTC
+    if cid.isascii() and cid.isdigit():
+        return created is None, stamp, 0, int(cid)
+    return created is None, stamp, 1, cid
+
+
+def _plan_comments(issue: dict) -> list[tuple[str, Handoff]]:
+    plans: list[tuple[dict, Handoff]] = []
     for comment in issue.get("comments", []):
         cid = comment.get("id")
-        if cid is None:
+        if cid is None or (isinstance(cid, str) and not cid.strip()):
             continue
         try:
             handoff = parse_comment(comment.get("body") or "")
         except HandoffError:
             continue
         if handoff.as_dict().get("kind") == "plan":
-            plans[str(cid)] = handoff
-    return plans
+            plans.append((comment, handoff))
+    plans.sort(key=lambda pair: _comment_order(pair[0]))
+    return [(str(comment["id"]), handoff) for comment, handoff in plans]
+
+
+def _plan_gaps(fields: dict[str, str]) -> list[str]:
+    if fields["ac"] == "met":
+        return []
+    return [f"unmet:{fields['unsat']}"] if "unsat" in fields else ["ac-unmet"]
 
 
 def _match_part(body: str, plan_id: str, part_count: int) -> int | None:
@@ -376,6 +413,7 @@ def replay(export: dict) -> dict:
     initiative = _parse_initiative(export.get("initiative"))
     init_rev = None if initiative is None else bytes.fromhex(initiative.intent_digest).hex(":", 8)
     by_number, bodies = _index_issues(export)
+    _artifact_store(export)
     parent_number = export["parent_number"]
     root, parent_of, depths = _split_tree(parent_number, bodies)
 
@@ -395,6 +433,7 @@ def replay(export: dict) -> dict:
         for number in tree_issues
     }
     plans_by_issue = {number: _plan_comments(by_number[number]) for number in tree_issues}
+    plan_lookup = {number: dict(plans) for number, plans in plans_by_issue.items()}
     parts_by_plan: dict[tuple[int, str], tuple] = {}
     deps_by_plan: dict[tuple[int, str], tuple[tuple[int, ...], ...]] = {}
     plan_for: dict[int, tuple[str, Handoff] | None] = {}
@@ -405,13 +444,13 @@ def replay(export: dict) -> dict:
         if number == root:
             continue
         parent = parent_of[number]
-        matched = sorted(pid for pid in split_marker_plans(bodies[number]) if pid in plans_by_issue[parent])
+        matched = sorted(pid for pid in split_marker_plans(bodies[number]) if pid in plan_lookup[parent])
         if not matched:
             plan_for[number] = None
             part_for[number] = None
             continue
         plan_id = matched[0]
-        plan = plans_by_issue[parent][plan_id]
+        plan = plan_lookup[parent][plan_id]
         plan_for[number] = (plan_id, plan)
         key = (parent, plan_id)
         if key not in parts_by_plan:
@@ -442,42 +481,47 @@ def replay(export: dict) -> dict:
             split_revs["initiative"] = init_rev
         if number == root:
             steps.append(_step("split", number, f"issue#{root}", split_revs, None, root_split_gaps))
-            continue
-
-        parent = parent_of[number]
-        matched_plan = plan_for[number]
-        gaps: list[str] = []
-        if matched_plan is None:
-            source, role = f"issue#{number}", None
-            gaps.append("split-plan-missing")
         else:
-            plan_id, plan = matched_plan
-            source, role = f"issue#{parent}#comment-{plan_id}", plan.as_dict().get("role")
-            part_number = part_for[number]
-            if part_number is None:
-                gaps.append("split-part-missing")
+            parent = parent_of[number]
+            matched_plan = plan_for[number]
+            gaps: list[str] = []
+            if matched_plan is None:
+                source, role = f"issue#{number}", None
+                gaps.append("split-plan-missing")
             else:
-                key = (parent, plan_id)
-                expected_refs = deps_by_plan[key][part_number - 1]
-                siblings = siblings_by_part.get(key, {})
-                if all(len(siblings.get(ref, ())) == 1 for ref in expected_refs):
-                    expected_depends = ", ".join(f"#{siblings[ref][0]}" for ref in expected_refs) or "none"
-                    if intakes[number].depends_on != expected_depends:
-                        gaps.append("split-order")
+                plan_id, plan = matched_plan
+                source, role = f"issue#{parent}#comment-{plan_id}", plan.as_dict().get("role")
+                part_number = part_for[number]
+                if part_number is None:
+                    gaps.append("split-part-missing")
                 else:
-                    gaps.append("split-order")
+                    key = (parent, plan_id)
+                    expected_refs = deps_by_plan[key][part_number - 1]
+                    siblings = siblings_by_part.get(key, {})
+                    if all(len(siblings.get(ref, ())) == 1 for ref in expected_refs):
+                        expected_depends = ", ".join(f"#{siblings[ref][0]}" for ref in expected_refs) or "none"
+                        if intakes[number].depends_on != expected_depends:
+                            gaps.append("split-order")
+                    else:
+                        gaps.append("split-order")
 
-        parent_goal = parent_goals[number]
-        carried = _PARENT_GOAL.fullmatch(parent_goal) if parent_goal else None
-        if carried is not None:
-            if not _valid_promise_source(
-                number, int(carried.group("source")), carried.group("label"), root, parent_of, parent_goals, goals
-            ):
-                gaps.append("promise-source-mismatch")
-        elif not (not parent_goal and root_goal and goals[number] == root_goal):
-            gaps.append("promise-dropped")
+            parent_goal = parent_goals[number]
+            carried = _PARENT_GOAL.fullmatch(parent_goal) if parent_goal else None
+            if carried is not None:
+                if not _valid_promise_source(
+                    number, int(carried.group("source")), carried.group("label"), root, parent_of, parent_goals, goals
+                ):
+                    gaps.append("promise-source-mismatch")
+            elif not (not parent_goal and root_goal and goals[number] == root_goal):
+                gaps.append("promise-dropped")
 
-        steps.append(_step("split", number, source, split_revs, role, sorted(set(gaps))))
+            steps.append(_step("split", number, source, split_revs, role, sorted(set(gaps))))
+
+        for cid, plan in plans_by_issue[number]:
+            fields = plan.as_dict()
+            plan_revs = {"intent": intent_revs[number]}
+            source = f"issue#{number}#comment-{cid}"
+            steps.append(_step("plan", number, source, plan_revs, fields.get("role"), _plan_gaps(fields)))
 
     first_gap = next((idx for idx, step in enumerate(steps) if step["gaps"]), None)
     return {"parent": parent_number, "promise": f"issue#{root}", "steps": steps, "first_gap": first_gap}

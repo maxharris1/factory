@@ -10,7 +10,9 @@ import pytest
 from lib.evidence.criteria import criteria_evidence
 from lib.feeder.template import parse_intake
 from lib.feeder_gates import parse_gate_lines
+from lib.evidence.receipt import EvidenceReceipt
 from lib.followups import slice_sections, split_dependencies, split_issue, split_parts
+from lib.handoff_check import HandoffDelta, format_handoff_delta
 from lib.initiative_requirements import Initiative, Outcome, ProofMethod, Slice
 from lib.intent_snapshot import freeze
 from scripts import parent_verification_report as report
@@ -100,8 +102,8 @@ def test_as_of_filters_events(run):
     }
     data = _export(
         issues=[issue, {"number": 2, "created_at": late, "comments": [{"created_at": late}]}],
-        followups=[{"created_at": boundary, "observed_at": late}],
-        artifacts=[{"observed_at": boundary, "closed_at": boundary, "merged_at": boundary}],
+        followups=[{"created_at": boundary, "observed_at": late}, {"closed_at": boundary, "merged_at": boundary}],
+        artifacts=[{"object_key": "runs/boundary.txt", "content": "", "observed_at": boundary}],
     )
     original = copy.deepcopy(data)
     filtered, excluded = report.apply_as_of(data, cutoff)
@@ -112,7 +114,7 @@ def test_as_of_filters_events(run):
             **issue, "state": "open", "reason": None, "closed_at": None, "merged_at": None,
             "comments": [{"created_at": boundary}],
         }],
-        "followups": [],
+        "followups": [{"closed_at": boundary, "merged_at": boundary}],
     }
     assert excluded == 5
 
@@ -236,7 +238,7 @@ def test_refuses_structured_secret(run, key):
 def test_accepts_raw_commit_hex_in_orch_header(run):
     head = "ab12" * 10
     body = f"<!-- orch:v1 kind=ready from=builder-bot role=builder head={head} -->"
-    data = _export(artifacts=[{"digest": "ab12" * 16}])
+    data = _export(artifacts=[{"object_key": "runs/digest.txt", "content": "ab12" * 16}])
     data["issues"][0]["comments"][0]["body"] = body
     assert report.load_export(json.dumps(data)) == data
     code, out, err = run(data)
@@ -408,6 +410,7 @@ def test_split_trace_replays_nested_promise(run):
     trace = json.loads(out)["trace"]
     bodies = {issue["number"]: issue["body"] for issue in data["issues"]}
     init_rev = _initiative_revision(data["initiative"])
+    plans = {1: ("10", "planner"), 2: ("20", "builder")}
     expected_steps = []
     for number, source, role in (
         (1, "issue#1", None),
@@ -426,6 +429,12 @@ def test_split_trace_replays_nested_promise(run):
             "revisions": {"intent": intent_rev, "initiative": init_rev}, "role": role,
             "evidence": "verified", "gaps": [],
         })
+        if number in plans:
+            cid, plan_role = plans[number]
+            expected_steps.append({
+                "stage": "plan", "issue": number, "source": f"issue#{number}#comment-{cid}",
+                "revisions": {"intent": intent_rev}, "role": plan_role, "evidence": "verified", "gaps": [],
+            })
     assert trace == {"parent": 1, "promise": "issue#1", "first_gap": None, "steps": expected_steps}
 
     child_parent = _nested_split_export(parent_number=2)
@@ -504,11 +513,11 @@ def _mutate_empty_root_criteria(data: dict) -> tuple[str, ...]:
 
 
 @pytest.mark.parametrize("mutate,expected_index,expected_issue,expected_stage,expected_gap", [
-    (_mutate_drop_parent_goal, 9, 5, "split", "promise-dropped"),
-    (_mutate_wrong_promise_source, 9, 5, "split", "promise-source-mismatch"),
+    (_mutate_drop_parent_goal, 11, 5, "split", "promise-dropped"),
+    (_mutate_wrong_promise_source, 11, 5, "split", "promise-source-mismatch"),
     (_mutate_remove_root_plan, 3, 2, "split", "split-plan-missing"),
-    (_mutate_bad_part_marker, 5, 3, "split", "split-part-missing"),
-    (_mutate_wrong_split_order, 5, 3, "split", "split-order"),
+    (_mutate_bad_part_marker, 7, 3, "split", "split-part-missing"),
+    (_mutate_wrong_split_order, 7, 3, "split", "split-order"),
     (_mutate_unclaimed_outcome, 1, 1, "split", "missing:markup"),
     (_mutate_downgraded_proof, 1, 1, "split", "downgraded:visible"),
     (_mutate_unassigned_outcome, 1, 1, "split", "unassigned:visible"),
@@ -567,8 +576,8 @@ def test_split_promise_allows_matching_root_goal_without_parent_goal(run):
     code, out, err = run(data)
     assert (code, err) == (0, "")
     trace = json.loads(out)["trace"]
-    assert trace["first_gap"] == 5
-    assert trace["steps"][5]["gaps"] == ["promise-dropped"]
+    assert trace["first_gap"] == 7
+    assert trace["steps"][7]["gaps"] == ["promise-dropped"]
 
 
 def _build_inherited_goal_case(case: str) -> dict:
@@ -617,11 +626,11 @@ def _build_inherited_goal_case(case: str) -> dict:
     ("inherited-goal-grandchild", None, {}),
     ("inherited-goal-matching-child-goal", None, {}),
     ("inherited-goal-great-grandchild", None, {}),
-    ("non-ancestor-sibling-source", 9, {9: ["promise-source-mismatch"]}),
-    ("ancestor-with-parent-goal", 9, {9: ["promise-source-mismatch"]}),
-    ("ancestor-with-matching-goal-and-parent-goal", 9, {9: ["promise-source-mismatch"]}),
-    ("ancestor-with-changed-goal", 3, {3: ["promise-dropped"], 9: ["promise-source-mismatch"]}),
-    ("ancestor-wrong-label", 9, {9: ["promise-source-mismatch"]}),
+    ("non-ancestor-sibling-source", 11, {11: ["promise-source-mismatch"]}),
+    ("ancestor-with-parent-goal", 11, {11: ["promise-source-mismatch"]}),
+    ("ancestor-with-matching-goal-and-parent-goal", 11, {11: ["promise-source-mismatch"]}),
+    ("ancestor-with-changed-goal", 4, {4: ["promise-dropped"], 11: ["promise-source-mismatch"]}),
+    ("ancestor-wrong-label", 11, {11: ["promise-source-mismatch"]}),
 ])
 def test_split_promise_ancestor_goal_carry(run, case, expected_first_gap, expected_step_gaps):
     data = _build_inherited_goal_case(case)
@@ -668,6 +677,135 @@ def test_intake_trace_without_initiative(run):
         },
     ):
         assert run(_export(initiative=bad)) == (2, "", "refused: invalid-export\n")
+
+
+def _plan_header(ac: str, role: str | None = None, unsat: str | None = None) -> str:
+    role_part = f" role={role}" if role else ""
+    unsat_part = f" unsat={unsat}" if unsat else ""
+    return f"<!-- orch:v1 kind=plan from=planner-bot{role_part} round=1/3 ac={ac}{unsat_part} -->\nPlan.\n"
+
+
+def test_plan_steps_ordering_gaps_and_as_of(run):
+    tied = "2026-11-29T02:30:00Z"
+    data = _nested_split_export()
+    leaf = _issue_by_number(data, 3)
+    leaf["comments"] = [
+        {"id": 7, "created_at": "2026-11-29T03:30:00Z", "body": _plan_header("unmet", "planner")},
+        {"id": "10", "created_at": tied, "body": _plan_header("unmet", "reviewer", "ac-2")},
+        {"id": "8", "created_at": "2026-11-30T12:00:01Z", "body": _plan_header("met")},
+        {"id": "9", "created_at": tied, "body": _plan_header("met")},
+        {"id": 3, "created_at": tied, "body": "<!-- orch:v1 kind=ready from=builder-bot role=builder head=abc1234 -->"},
+        {"id": 4, "created_at": tied, "body": "Not a handoff."},
+        {"id": 5, "created_at": tied, "body": "<!-- orch:v1 kind=plan from=planner-bot -->"},
+        {"created_at": tied, "body": _plan_header("met")},
+        {"id": " ", "created_at": tied, "body": _plan_header("met")},
+    ]
+    rev = _intent_revision(3, leaf["body"])
+
+    def plan_step(cid, role, gaps):
+        return {
+            "stage": "plan", "issue": 3, "source": f"issue#3#comment-{cid}", "revisions": {"intent": rev},
+            "role": role, "evidence": "missing" if gaps else "verified", "gaps": gaps,
+        }
+
+    expected = [
+        plan_step("9", None, []),
+        plan_step("10", "reviewer", ["unmet:ac-2"]),
+        plan_step("7", "planner", ["ac-unmet"]),
+    ]
+    for args, tail in (((), [plan_step("8", None, [])]), (("--as-of", "2026-11-30T12:00:00Z"), [])):
+        code, out, err = run(data, *args)
+        assert (code, err) == (0, "")
+        trace = json.loads(out)["trace"]
+        assert [step["stage"] for step in trace["steps"][6:8]] == ["intake", "split"]
+        assert trace["steps"][8:8 + len(expected) + len(tail)] == expected + tail
+        assert trace["steps"][8 + len(expected) + len(tail)]["stage"] == "intake"
+        assert trace["first_gap"] == 9
+
+
+def test_plan_steps_skip_issues_outside_split_tree(run):
+    data = _nested_split_export()
+    _issue_by_number(data, 99)["comments"] = [{"id": 1, "body": _plan_header("unmet")}]
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    assert 99 not in {step["issue"] for step in trace["steps"]}
+    assert trace["first_gap"] is None
+
+
+def test_artifact_records_validate_shape_uniqueness_and_as_of(run):
+    late = "2026-11-30T23:59:59.999999Z"
+    data = _export(artifacts=[
+        {"object_key": "runs/empty.txt", "content": ""},
+        {"object_key": "runs/late.txt", "content": "later", "observed_at": late},
+    ])
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    assert report._artifact_store(data) == {"runs/empty.txt": b"", "runs/late.txt": b"later"}
+    filtered, excluded = report.apply_as_of(data, "2026-11-30T23:59:59.500000Z")
+    assert (report._artifact_store(filtered), excluded) == ({"runs/empty.txt": b""}, 1)
+    assert report._artifact_store(_export()) == {}
+
+
+@pytest.mark.parametrize("artifacts", [
+    {}, None, "runs/a.txt", ["runs/a.txt"],
+    [{"content": "x"}],
+    [{"object_key": "", "content": "x"}],
+    [{"object_key": " ", "content": "x"}],
+    [{"object_key": 1, "content": "x"}],
+    [{"object_key": "runs/a.txt"}],
+    [{"object_key": "runs/a.txt", "content": 1}],
+    [{"object_key": "runs/a.txt", "content": "x", "kind": "test-result"}],
+    [{"object_key": "runs/a.txt", "content": "x"}, {"object_key": "runs/a.txt", "content": "y"}],
+])
+def test_artifact_records_refuse_invalid_shape(run, artifacts):
+    assert run(_export(artifacts=artifacts)) == (2, "", "refused: invalid-export\n")
+
+
+def _receipt_delta(**overrides) -> str:
+    receipt = EvidenceReceipt(
+        issue_key="7115", intent_revision="0123456789abcdef", requirement_id="req-50db2d6a25bf",
+        tested_head="ab12" * 10, claim="Plan steps replay.", observation="3 passed.", environment="local",
+        kind="test-result", object_key="runs/proof.txt", sha256="cd34" * 16, expires_at=None,
+    )
+    body = format_handoff_delta(HandoffDelta(receipts=(receipt,), intent_revision="0123456789abcdef"))
+    for field, value in overrides.items():
+        body = body.replace(f'"{field}": "{getattr(receipt, field)}"', value)
+    return body
+
+
+def _receipt_export(body: str) -> dict:
+    data = _export(artifacts=[{"object_key": "runs/delta.md", "content": body}])
+    header = "<!-- orch:v1 kind=ready from=builder-bot role=builder head=abc1234 -->\n"
+    data["issues"][0]["comments"][0]["body"] = header + body
+    return data
+
+
+def test_artifact_receipt_object_key_input_gate(run):
+    body = _receipt_delta()
+    assert '"object_key": "runs/proof.txt"' in body and '"issue_key": "7115"' in body
+    data = _receipt_export(body)
+    assert report.load_export(json.dumps(data)) == data
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    assert "ab12" * 10 not in out and "cd34" * 16 not in out
+
+
+@pytest.mark.parametrize("field", ["object_key", "issue_key"])
+@pytest.mark.parametrize("unsafe", [
+    "ghp_" + "a" * 40, "token=hidden", "Bearer abcdefghijklmnop", "/Users/person/work",
+    "https://example.org", "a@example.org", "a" * 32, "a" * 41, "A" * 64,
+])
+def test_artifact_receipt_key_still_refuses_unsafe_value(run, field, unsafe):
+    body = _receipt_delta(**{field: f'"{field}": "{unsafe}"'})
+    assert run(_receipt_export(body)) == (2, "", "refused: unsafe-input\n")
+
+
+@pytest.mark.parametrize("form", [
+    'object_key=secret', '"api_key": "safe"', '"my_object_key": "safe"', '\\"object_key\\": "secret"',
+])
+def test_artifact_receipt_key_exception_is_json_field_only(run, form):
+    assert run(_receipt_export(_receipt_delta(object_key=form))) == (2, "", "refused: unsafe-input\n")
 
 
 def test_runs_offline(run, monkeypatch):
