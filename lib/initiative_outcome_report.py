@@ -20,13 +20,14 @@ from typing import Literal
 from lib import initiative_acceptance, initiative_findings, qa_attribution, split_parent, verified_delivery
 from lib.evidence.receipt import Verification
 from lib.feeder import IssueRecord
-from lib.initiative_acceptance import AcceptanceRun, Status
-from lib.initiative_evidence import Status as SliceStatus
+from lib.initiative_acceptance import AcceptanceRun, Status, Verdict
+from lib.initiative_evidence import Status as SliceStatus, rollup
 from lib.initiative_findings import Assessment, DeferredFinding, Exposure, Recheck
 from lib.qa_attribution import Attribution, LaneChecks
 from lib.verified_delivery import AcceptanceSpec, DeliveryOutcome
 
 ContradictionKind = Literal["transition", "deferred-finding"]
+Reason = Literal["missing", "stale", "unverified", "failed", "conflict", "foreign", "unobserved", "pending"]
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,7 @@ class ObligationRow:
     slice_status: SliceStatus
     status: Status
     checked_head: str | None
+    reasons: tuple[Reason, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -106,6 +108,10 @@ class OutcomeRow:
     obligations: tuple[ObligationRow, ...]
     contradictions: tuple[Contradiction, ...] = ()
 
+    @property
+    def verified_obligations(self) -> int:
+        return sum(not obligation.reasons for obligation in self.obligations)
+
 
 def _leaves(nodes: Iterable[ChildNode]) -> Iterator[IssueRecord]:
     for node in nodes:
@@ -122,12 +128,10 @@ def _progress(promise: ParentPromise) -> Progress:
     return Progress(len(leaves) - len(open_), len(leaves), open_, f"{parent.state}/{parent.reason}")
 
 
-def _verification(spec: AcceptanceSpec, now: float) -> tuple[DeliveryOutcome, AcceptanceRun | None]:
-    if set(spec.merged_slices) != {s.id for s in spec.initiative.slices}:
-        return "pending", None
+def _run(spec: AcceptanceSpec, now: float) -> AcceptanceRun | None:
     if spec.integrated_head is None or not spec.initiative.outcomes:
-        return "missing_proof", None
-    run = initiative_acceptance.accept(
+        return None
+    return initiative_acceptance.accept(
         spec.initiative,
         spec.slice_evidence,
         [verified_delivery._unexpired(check, now) for check in spec.checks],
@@ -135,11 +139,42 @@ def _verification(spec: AcceptanceSpec, now: float) -> tuple[DeliveryOutcome, Ac
         merged=spec.merged_slices,
         history=spec.history,
     )[-1]
+
+
+def _verification(spec: AcceptanceSpec, run: AcceptanceRun | None) -> DeliveryOutcome:
+    if set(spec.merged_slices) != {s.id for s in spec.initiative.slices}:
+        return "pending"
+    if run is None:
+        return "missing_proof"
     if any(v.status in ("failed", "conflict") for v in run.gaps):
-        return "failed", run
-    if not run.passed:
-        return "missing_proof", run
-    return "verified", run
+        return "failed"
+    return "verified" if run.passed else "missing_proof"
+
+
+def _verdicts(spec: AcceptanceSpec, run: AcceptanceRun | None) -> tuple[Verdict, ...]:
+    if run is not None:
+        return run.verdicts
+    evidence = rollup(spec.initiative, spec.slice_evidence, merged=spec.merged_slices)
+    outcomes = {outcome.id: outcome for outcome in spec.initiative.outcomes}
+    verdicts = []
+    for finding in evidence.findings:
+        outcome = outcomes[finding.obligation.outcome_id]
+        verdicts.append(Verdict(finding.obligation, outcome.text, outcome.source, "missing", finding.status, None))
+    return tuple(verdicts)
+
+
+def _reasons(spec: AcceptanceSpec, verdict: Verdict, foreign: set[tuple[str, str]]) -> tuple[Reason, ...]:
+    reasons: list[Reason] = []
+    obligation = verdict.obligation
+    if verdict.status != "satisfied":
+        reasons.append(verdict.status)
+        if verdict.status == "missing" and verdict.slice_status == "satisfied":
+            reasons.append("unobserved")
+        if (obligation.outcome_id, obligation.proof.id) in foreign:
+            reasons.append("foreign")
+    if obligation.owner_id not in spec.merged_slices:
+        reasons.append("pending")
+    return tuple(sorted(reasons))
 
 
 def _unexpired_recheck(recheck: Recheck, now: float) -> Recheck:
@@ -237,7 +272,8 @@ def _finding_contradictions(promise: ParentPromise, now: float) -> list[Contradi
 def report(promise: ParentPromise, *, now: float) -> OutcomeRow:
     if promise.spec.initiative.id != promise.initiative_id:
         return OutcomeRow(promise.parent.number, _progress(promise), "missing_proof", None, ())
-    verification, run = _verification(promise.spec, now)
+    run = _run(promise.spec, now)
+    verification = _verification(promise.spec, run)
     contradictions = tuple(
         sorted(
             (
@@ -249,6 +285,12 @@ def report(promise: ParentPromise, *, now: float) -> OutcomeRow:
     )
     if contradictions and verification != "pending":
         verification = "failed"
+    key = initiative_acceptance.acceptance_key(promise.spec.initiative)
+    foreign = {
+        (check.outcome_id, check.proof.id)
+        for check in promise.spec.checks
+        if check.verification.receipt is not None and check.verification.receipt.issue_key != key
+    }
     obligations = tuple(
         ObligationRow(
             v.obligation.outcome_id,
@@ -257,8 +299,9 @@ def report(promise: ParentPromise, *, now: float) -> OutcomeRow:
             v.slice_status,
             v.status,
             v.checked_head,
+            _reasons(promise.spec, v, foreign),
         )
-        for v in (run.verdicts if run else ())
+        for v in _verdicts(promise.spec, run)
     )
     return OutcomeRow(
         promise.parent.number,
