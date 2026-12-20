@@ -7,7 +7,16 @@ from lib.feeder import IssueRecord
 from lib.initiative_acceptance import AcceptanceRun, Check, accept, acceptance_key, intent_revision
 from lib.initiative_evidence import Proof
 from lib.initiative_findings import DeferredFinding, Exposure, FindingSource, Recheck
-from lib.initiative_outcome_report import ChildNode, Contradiction, ParentPromise, TransitionRun, report, rows
+from lib.initiative_outcome_report import (
+    ChildNode,
+    Contradiction,
+    Dependency,
+    DependencyRun,
+    ParentPromise,
+    TransitionRun,
+    report,
+    rows,
+)
 from lib.initiative_requirements import Initiative, Outcome, ProofMethod, Slice
 from lib.qa_attribution import Attribution, Check as LaneCheck, LaneChecks, ScenarioResult
 from lib.verified_delivery import AcceptanceSpec
@@ -38,15 +47,23 @@ def initiative():
     )
 
 
-def receipt(issue_key, *, head=HEAD, revision=None, expires_at=None):
+def receipt(
+    issue_key,
+    *,
+    head=HEAD,
+    revision=None,
+    expires_at=None,
+    claim="Synthetic acceptance check executed.",
+    environment="local",
+):
     return EvidenceReceipt(
         issue_key=issue_key,
         intent_revision=revision or intent_revision(initiative()),
         requirement_id="req-" + "0" * 12,
         tested_head=head,
-        claim="Synthetic acceptance check executed.",
+        claim=claim,
         observation="Observed the expected count.",
-        environment="local",
+        environment=environment,
         kind="test-result",
         object_key="evidence/synthetic.json",
         sha256="0" * 64,
@@ -80,7 +97,15 @@ def issue(number, state="closed", reason="completed"):
 
 
 def promise(
-    checks=(), *, children=None, parent_state="closed", merged_issues=(), initiative_id="stock-count", **spec_fields
+    checks=(),
+    *,
+    children=None,
+    parent_state="closed",
+    merged_issues=(),
+    initiative_id="stock-count",
+    dependencies=(),
+    dependency_runs=(),
+    **spec_fields,
 ):
     children = (ChildNode(issue(CHILD_A)), ChildNode(issue(CHILD_B))) if children is None else children
     return ParentPromise(
@@ -89,7 +114,16 @@ def promise(
         children,
         spec(checks, **spec_fields),
         frozenset(merged_issues),
+        dependencies=tuple(dependencies),
+        dependency_runs=tuple(dependency_runs),
     )
+
+
+SYNC_API = Dependency("offline-sync", "sync-api")
+
+
+def sync_api_run(*, live, head=HEAD):
+    return DependencyRun("offline-sync", "sync-api", head, live)
 
 
 def statuses(row):
@@ -173,6 +207,19 @@ def test_implementation_complete_is_separate_from_verification_at_composed_head(
         ((check("offline-sync", SYNC, issue_key=TICKETS["syncer"]),), {}, ("foreign", "stale"), "missing_proof"),
         ((check("offline-sync", SYNC, issue_key="other@acceptance"),), {}, ("foreign", "stale"), "missing_proof"),
         ((check("offline-sync", SYNC),), {"merged": ("scanner",)}, ("pending",), "pending"),
+        (
+            (check("offline-sync", SYNC),),
+            {"dependencies": (SYNC_API,), "dependency_runs": (sync_api_run(live=False),)},
+            ("mocked-dependency",),
+            "missing_proof",
+        ),
+        ((check("offline-sync", SYNC),), {"dependencies": (SYNC_API,)}, ("unobserved-dependency",), "missing_proof"),
+        (
+            (check("offline-sync", SYNC),),
+            {"dependencies": (SYNC_API,), "dependency_runs": (sync_api_run(live=True, head=OLD_HEAD),)},
+            ("unobserved-dependency",),
+            "missing_proof",
+        ),
     ],
     ids=[
         "missing-unobserved-step",
@@ -183,6 +230,9 @@ def test_implementation_complete_is_separate_from_verification_at_composed_head(
         "foreign-slice-receipt",
         "foreign-initiative-receipt",
         "pending-work",
+        "mocked-dependency",
+        "unobserved-dependency",
+        "dependency-at-old-head",
     ],
 )
 def test_evidence_gap_stays_explicit_and_in_denominator(sync_checks, spec_fields, reasons, verification):
@@ -222,13 +272,23 @@ def test_foreign_receipt_only_marks_its_outcome_and_proof_without_a_head():
 
 def test_full_current_independent_evidence_clears_every_reason():
     gaps = (check("scan-count", SCAN, head=OLD_HEAD), check("offline-sync", SYNC, issue_key=TICKETS["syncer"]))
-    pending = report(promise(gaps, merged=("scanner",)), now=NOW)
-    full = report(promise((*gaps, *passing_checks())), now=NOW)
+    mocked = (sync_api_run(live=False),)
+    pending = report(
+        promise(gaps, merged=("scanner",), dependencies=(SYNC_API,), dependency_runs=mocked), now=NOW
+    )
+    full = report(
+        promise(
+            (*gaps, *passing_checks()),
+            dependencies=(SYNC_API,),
+            dependency_runs=(*mocked, sync_api_run(live=True)),
+        ),
+        now=NOW,
+    )
 
     assert pending.verification == "pending"
     assert {o.outcome_id: o.reasons for o in pending.obligations} == {
         "scan-count": ("stale",),
-        "offline-sync": ("foreign", "pending", "stale"),
+        "offline-sync": ("foreign", "mocked-dependency", "pending", "stale"),
     }
     assert (pending.verified_obligations, len(pending.obligations)) == (0, 2)
     assert full.verification == "verified"
@@ -685,9 +745,65 @@ def test_foreign_initiative_early_return_skips_findings_and_transitions():
         findings=(found,),
         exposures=(exp,),
         rechecks=(finding_recheck(exp, passed=False),),
+        dependencies=(Dependency("unknown-outcome", "sync-api"),),
+        dependency_runs=(DependencyRun("unknown-outcome", "other-api", HEAD, True),),
     )
 
     row = report(foreign, now=NOW)
 
     assert row.verification == "missing_proof"
     assert row.contradictions == ()
+
+
+def test_dependency_for_unknown_outcome_or_undeclared_run_raises():
+    cases = [
+        ((Dependency("no-such-outcome", "sync-api"),), (), "unknown outcome"),
+        ((Dependency("offline-sync", ""),), (), "name"),
+        ((SYNC_API,), (DependencyRun("offline-sync", "other-api", HEAD, True),), "undeclared"),
+        ((SYNC_API,), (DependencyRun("scan-count", "sync-api", HEAD, True),), "undeclared"),
+        ((), (sync_api_run(live=True),), "undeclared"),
+    ]
+    for dependencies, runs, match in cases:
+        with pytest.raises(ValueError, match=match):
+            report(promise(passing_checks(), dependencies=dependencies, dependency_runs=runs), now=NOW)
+
+
+def test_receipt_prose_never_infers_or_clears_a_dependency_gap():
+    live_prose = (
+        check("scan-count", SCAN),
+        check("offline-sync", SYNC, environment="live", claim="Ran against the live sync-api."),
+    )
+    mocked_prose = (
+        check("scan-count", SCAN),
+        check("offline-sync", SYNC, environment="mocked", claim="Ran against a mocked sync-api."),
+    )
+    dependencies = (SYNC_API, Dependency("offline-sync", "push-service"))
+
+    declared = report(
+        promise(live_prose, dependencies=dependencies, dependency_runs=(sync_api_run(live=False),)), now=NOW
+    )
+    undeclared = report(promise(mocked_prose), now=NOW)
+
+    assert declared.verification == "missing_proof"
+    assert {o.outcome_id: o.reasons for o in declared.obligations} == {
+        "scan-count": (),
+        "offline-sync": ("mocked-dependency", "unobserved-dependency"),
+    }
+    assert undeclared.verification == "verified"
+    assert all(o.reasons == () for o in undeclared.obligations)
+
+
+def test_dependency_gap_keeps_failed_and_pending_precedence_and_needs_a_head():
+    mocked = {"dependencies": (SYNC_API,), "dependency_runs": (sync_api_run(live=False),)}
+    failing = (check("scan-count", SCAN), check("offline-sync", SYNC, passed=False))
+
+    failed = report(promise(failing, **mocked), now=NOW)
+    pending = report(promise(passing_checks(), merged=("scanner",), **mocked), now=NOW)
+    headless = report(promise(passing_checks(), head=None, **mocked), now=NOW)
+
+    assert failed.verification == "failed"
+    assert failed.obligations[1].reasons == ("failed", "mocked-dependency")
+    assert pending.verification == "pending"
+    assert pending.obligations[1].reasons == ("mocked-dependency", "pending")
+    assert headless.verification == "missing_proof"
+    assert headless.obligations[1].reasons == ("missing", "unobserved", "unobserved-dependency")

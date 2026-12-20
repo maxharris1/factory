@@ -7,8 +7,9 @@ grades through ``initiative_acceptance.accept`` at the composed head, so a
 closed tracker without integrated proof stays visible. Failing integrated
 verdicts become transition contradictions attributed against an immediate base
 via ``qa_attribution.attribute_failure``, and reproduced material deferred
-findings from ``initiative_findings.assess`` prevent a verified outcome.
-See #7014 and #7015.
+findings from ``initiative_findings.assess`` prevent a verified outcome. A
+declared external dependency needs a live run at the composed head.
+See #7014, #7015 and #7052.
 """
 
 from __future__ import annotations
@@ -27,7 +28,18 @@ from lib.qa_attribution import Attribution, LaneChecks
 from lib.verified_delivery import AcceptanceSpec, DeliveryOutcome
 
 ContradictionKind = Literal["transition", "deferred-finding"]
-Reason = Literal["missing", "stale", "unverified", "failed", "conflict", "foreign", "unobserved", "pending"]
+Reason = Literal[
+    "missing",
+    "stale",
+    "unverified",
+    "failed",
+    "conflict",
+    "foreign",
+    "unobserved",
+    "pending",
+    "mocked-dependency",
+    "unobserved-dependency",
+]
 
 
 @dataclass(frozen=True)
@@ -49,6 +61,20 @@ class TransitionRun:
 
 
 @dataclass(frozen=True)
+class Dependency:
+    outcome_id: str
+    name: str
+
+
+@dataclass(frozen=True)
+class DependencyRun:
+    outcome_id: str
+    name: str
+    head: str
+    live: bool
+
+
+@dataclass(frozen=True)
 class ParentPromise:
     parent: IssueRecord
     initiative_id: str
@@ -60,6 +86,8 @@ class ParentPromise:
     findings: tuple[DeferredFinding, ...] = ()
     exposures: tuple[Exposure, ...] = ()
     rechecks: tuple[Recheck, ...] = ()
+    dependencies: tuple[Dependency, ...] = ()
+    dependency_runs: tuple[DependencyRun, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -163,8 +191,39 @@ def _verdicts(spec: AcceptanceSpec, run: AcceptanceRun | None) -> tuple[Verdict,
     return tuple(verdicts)
 
 
-def _reasons(spec: AcceptanceSpec, verdict: Verdict, foreign: set[tuple[str, str]]) -> tuple[Reason, ...]:
-    reasons: list[Reason] = []
+def _dependency_reasons(promise: ParentPromise) -> dict[str, tuple[Reason, ...]]:
+    outcomes = {outcome.id for outcome in promise.spec.initiative.outcomes}
+    declared: set[tuple[str, str]] = set()
+    for dependency in promise.dependencies:
+        if dependency.outcome_id not in outcomes:
+            raise ValueError(f"dependency names unknown outcome {dependency.outcome_id}")
+        if not dependency.name:
+            raise ValueError(f"dependency for {dependency.outcome_id} needs a name")
+        declared.add((dependency.outcome_id, dependency.name))
+    head = promise.spec.integrated_head
+    observed: dict[tuple[str, str], bool] = {}
+    for run in promise.dependency_runs:
+        key = (run.outcome_id, run.name)
+        if key not in declared:
+            raise ValueError(f"dependency run names undeclared dependency ({run.outcome_id}, {run.name})")
+        if head is not None and run.head == head:
+            observed[key] = observed.get(key, False) or run.live
+    reasons: dict[str, set[Reason]] = {}
+    for key in declared:
+        if key not in observed:
+            reasons.setdefault(key[0], set()).add("unobserved-dependency")
+        elif not observed[key]:
+            reasons.setdefault(key[0], set()).add("mocked-dependency")
+    return {outcome_id: tuple(sorted(found)) for outcome_id, found in reasons.items()}
+
+
+def _reasons(
+    spec: AcceptanceSpec,
+    verdict: Verdict,
+    foreign: set[tuple[str, str]],
+    dependency: tuple[Reason, ...],
+) -> tuple[Reason, ...]:
+    reasons: list[Reason] = list(dependency)
     obligation = verdict.obligation
     if verdict.status != "satisfied":
         reasons.append(verdict.status)
@@ -272,6 +331,7 @@ def _finding_contradictions(promise: ParentPromise, now: float) -> list[Contradi
 def report(promise: ParentPromise, *, now: float) -> OutcomeRow:
     if promise.spec.initiative.id != promise.initiative_id:
         return OutcomeRow(promise.parent.number, _progress(promise), "missing_proof", None, ())
+    dependency = _dependency_reasons(promise)
     run = _run(promise.spec, now)
     verification = _verification(promise.spec, run)
     contradictions = tuple(
@@ -299,10 +359,12 @@ def report(promise: ParentPromise, *, now: float) -> OutcomeRow:
             v.slice_status,
             v.status,
             v.checked_head,
-            _reasons(promise.spec, v, foreign),
+            _reasons(promise.spec, v, foreign, dependency.get(v.obligation.outcome_id, ())),
         )
         for v in _verdicts(promise.spec, run)
     )
+    if verification == "verified" and any(obligation.reasons for obligation in obligations):
+        verification = "missing_proof"
     return OutcomeRow(
         promise.parent.number,
         _progress(promise),

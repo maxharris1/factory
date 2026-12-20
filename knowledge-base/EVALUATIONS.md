@@ -31,6 +31,9 @@ An unmerged owner keeps its obligations pending even if their checks pass.
 Without a composed head, every obligation stays in the denominator as missing.
 The [report tests](../tests/test_initiative_outcome_report.py) show how a
 passing slice with missing integrated proof also gets the `unobserved` reason.
+A declared external dependency needs a live run at the composed head. Otherwise
+its outcome gets `mocked-dependency` or `unobserved-dependency` and the row
+cannot be `verified`. Receipt prose never stands in for a dependency run.
 
 ## How do we score the seven-day parent cohort?
 
