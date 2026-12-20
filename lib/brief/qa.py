@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from lib.brief.common import _REPO, _SKILL, _URL, BriefError, code_span, fenced
 from lib.design_contract import MODES
-from lib.factory_md import QA_RUNNERS, QaEvidence, QaLane
+from lib.factory_md import QA_RUNNERS, QaEvidence, QaLane, validate_qa_prerequisites
 from lib.pstack_pin import FACTORY_DIR
 from lib.qa_capabilities import INAPPLICABLE, MEASURED, UNAVAILABLE, UNVERIFIED
 from lib.qa_env_manifest import MANIFEST_ORIGINS, valid_scratch_path
@@ -222,6 +222,8 @@ def _check(facts: LaneFacts, runner: str) -> None:
         raise BriefError("attempt must be a whole number of at least 1")
     if facts.verify is not None and not _SKILL.fullmatch(facts.verify):
         raise BriefError("verify must be a skill name")
+    if errors := validate_qa_prerequisites(facts.lane_config.prerequisites):
+        raise BriefError(errors[0])
     if facts.evidence.video not in _VIDEO or facts.evidence.trace not in _TRACE:
         raise BriefError("evidence video or trace is not a known setting")
     if not facts.scenarios:
@@ -577,10 +579,53 @@ def _goal(facts: LaneFacts, kind: _Kind) -> str:
     )
 
 
+def _has_prerequisites(facts: LaneFacts) -> bool:
+    required = facts.lane_config.prerequisites
+    return bool(required.executables or required.boot_files)
+
+
+def _prerequisite_check(facts: LaneFacts, kind: _Kind) -> str:
+    required = facts.lane_config.prerequisites
+    folder = _folder(facts)
+    checks = []
+    if required.executables:
+        checks.append(f'for name in {shlex.join(required.executables)}; do '
+                      'command -v "$name" >/dev/null 2>&1 || _missing "$name"; done')
+    if required.boot_files:
+        checks.append(f'for path in {shlex.join(required.boot_files)}; do '
+                      f'[ -f {WORKTREE}/"$path" ] || _missing "$path"; done')
+    blocked = {
+        **_result_identity(facts, kind),
+        "method": facts.verify or "fallback-control-ui",
+        "status": "BLOCKED",
+        "scenarios": [
+            {"id": s.id, "criterion": s.criterion, "result": "inconclusive", "cause": None, "repeats": 0,
+             "artifacts": [], "observed": "not run: missing prerequisites", "findings": []}
+            for s in facts.scenarios
+        ],
+    }
+    prefix = json.dumps(blocked, separators=(",", ":")).removesuffix("}") + ',"missing":['
+    return "\n".join((
+        "(",
+        f'[ "$(git -C {WORKTREE} rev-parse HEAD)" = {_tested(facts, kind)} ] || exit 1',
+        "names= items=",
+        r'_missing() { names="$names, $1"; items="$items,\"$1\""; }',
+        *checks,
+        '[ -n "$names" ] || exit 0',
+        f"mkdir -p {folder} || exit 1",
+        f"printf '%s%s]}}\\n' {shlex.quote(prefix)} \"${{items#,}}\" > {folder}/{RESULT} || exit 1",
+        "printf 'Missing prerequisites: %s\\n' \"${names#, }\"",
+        "exit 1",
+        ")",
+    ))
+
+
 def _commit(facts: LaneFacts, kind: _Kind) -> str:
     sha = _tested(facts, kind)
+    declared = _has_prerequisites(facts)
+    quiet = " --quiet" if declared else ""
     lines = [f"git cat-file -e {sha}^{{commit}} 2>/dev/null || git fetch origin {sha}",
-             f"git worktree add --detach {WORKTREE} {sha}"]
+             f"git worktree add{quiet} --detach {WORKTREE} {sha}"]
     receipts = ""
     if facts.links.startup:
         lines = [
@@ -597,6 +642,12 @@ def _commit(facts: LaneFacts, kind: _Kind) -> str:
         receipts = (
             "\n\nRun the block as written, including the heartbeat helper before checkout. "
             "Never retry a startup receipt or heartbeat. Failed observations never stop the lane or change its result."
+        )
+    if declared:
+        lines.append(_prerequisite_check(facts, kind))
+        receipts += (
+            f"\n\nIf the block prints `Missing prerequisites:`, it has written `{_folder(facts)}/{RESULT}` "
+            "with status `BLOCKED`. Go straight to Hand-over. Do not install, boot, run setup or wait for a reply."
         )
     return (
         "## Exact commit\n"
@@ -1038,13 +1089,21 @@ def _verdict_checkpoint(facts: LaneFacts, kind: _Kind) -> str:
     )
 
 
-def _result(facts: LaneFacts, kind: _Kind) -> str:
-    skeleton = {
+def _result_identity(facts: LaneFacts, kind: _Kind) -> dict[str, str | int]:
+    return {
         "run_id": facts.run_id,
         "lane": facts.lane,
         "kind": facts.kind,
         "commit": _tested(facts, kind),
         "base_commit": facts.base_commit,
+    }
+
+
+def _result(facts: LaneFacts, kind: _Kind) -> str:
+    declared = _has_prerequisites(facts)
+    missing = " a declared prerequisite was missing," if declared else ""
+    skeleton = {
+        **_result_identity(facts, kind),
         "method": "<the method the Driving section names>",
         "status": "<PASS|ISSUES|BLOCKED>",
         "boot_seconds": "<seconds, a number>",
@@ -1086,10 +1145,10 @@ def _result(facts: LaneFacts, kind: _Kind) -> str:
         "`<...>` with its value. Give a scenario with no failure an empty `findings` list. Set `doctor` to the "
         "last required health check result, never to a later optional check. Hash each artifact as it was saved "
         "when the verdicts became final, and change no artifact afterward.\n\n"
-        + fenced(json.dumps(skeleton, indent=2, ensure_ascii=False))
+        + fenced(json.dumps(skeleton, indent=0 if declared else 2, ensure_ascii=False))
         + "\n\n`status` is `PASS` when every scenario is verified or needs-human, `BLOCKED` when the boot or "
-        "the health check failed after its one recovery, or the commit could not be checked out, and `ISSUES` "
-        "otherwise."
+        f"the health check failed after its one recovery,{missing} or the commit could not be checked out, "
+        "and `ISSUES` otherwise."
     )
 
 
