@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Literal
 
-from lib import initiative_acceptance, qa_attribution
+from lib import eval_parent_cohort, initiative_acceptance, qa_attribution
 from lib.initiative_outcome_report import Contradiction, OutcomeRow, ParentPromise, report
 
 CONTROL_PROJECT = "journey-control"
@@ -95,6 +95,15 @@ class ParentAssessment:
     audit_observations: tuple[dict, ...]
 
 
+@dataclass(frozen=True)
+class CohortReconciliation:
+    register_digest: str
+    enrollment: eval_parent_cohort.Enrollment
+    cohort: eval_parent_cohort.CohortReport
+    challenges: eval_parent_cohort.Scoring
+    assessments: dict[str, ParentAssessment]
+
+
 def _refuse(reason: str, detail: str) -> ValueError:
     return ValueError(f"{reason}: {detail}")
 
@@ -144,6 +153,8 @@ def _index(project: str, records: Iterable[Mapping]) -> dict[str, tuple[Mapping,
             if entry.get("status") == "duplicate" or not event:
                 continue
             current = rows.get(event)
+            if current and current[1].get("intent_revision") != entry.get("intent_revision"):
+                raise _refuse("revision-drift", f"{event} has conflicting intent revisions")
             if current and current[1].get("completed") and entry.get("completed"):
                 if _outcome(entry) != _outcome(current[1]):
                     raise _refuse("conflicting-event", f"{event} finished twice with different outcomes")
@@ -326,3 +337,50 @@ def assess_parents(
         parent: _assess(project, by_parent[parent], tuple(items), cutoff.timestamp())
         for parent, items in collected.items()
     }
+
+
+def reconcile_cohort(
+    register: dict,
+    expected_digest: str,
+    observations: dict,
+    parents: Iterable[ParentEntry],
+    results_records: Iterable[Mapping],
+    matches: Iterable[EvidenceMatch],
+    *,
+    as_of: str,
+) -> CohortReconciliation:
+    parsed = eval_parent_cohort.parse_register(register)
+    enrollment = eval_parent_cohort.enroll(parsed)
+    if enrollment.register_digest != expected_digest:
+        raise ValueError("register-digest-mismatch")
+    if observations.get("project") != parsed.project:
+        raise _refuse("mixed-project", "observations and register disagree")
+
+    journeys = {row.parent: row.journey for row in (*enrollment.enrolled, *enrollment.challenges)}
+    entries = tuple(parents)
+    for entry in entries:
+        if entry.parent not in journeys:
+            raise _refuse("unenrolled-parent", entry.parent)
+        pinned = entry.intent_revision
+        if pinned is not None and pinned != initiative_acceptance.intent_revision(entry.promise.spec.initiative):
+            raise _refuse("revision-drift", entry.parent)
+    if missing := journeys.keys() - {entry.parent for entry in entries}:
+        raise _refuse("missing-parent", ", ".join(sorted(missing)))
+    bindings = tuple(matches)
+    for match in bindings:
+        if journeys.get(match.parent) != match.journey:
+            raise _refuse("match-mismatch", f"{match.event_id} disagrees with the registered journey")
+
+    assessments = assess_parents(parsed.project, entries, results_records, bindings, as_of=as_of)
+    records = observations.get("records")
+    if not isinstance(records, list):
+        raise ValueError("observations.records is not a list")
+    audits = (audit for assessment in assessments.values() for audit in assessment.audit_observations)
+    events = eval_parent_cohort.parse_observations({**observations, "records": [*records, *audits]}, parsed)
+    return CohortReconciliation(
+        register_digest=enrollment.register_digest,
+        enrollment=enrollment,
+        cohort=eval_parent_cohort.report(enrollment, events, as_of),
+        challenges=eval_parent_cohort.score(replace(enrollment, enrolled=enrollment.challenges), events, as_of),
+        assessments=assessments,
+    )
