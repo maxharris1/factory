@@ -3351,3 +3351,27 @@ def test_exchange_ledger_append_validates_rows(tmp_path, monkeypatch, offline):
             journey_exchange.append_exchange_ledger(bad_path, _exchange_started())
     assert not (tmp_path / "missing.jsonl").exists()
     assert ledger.read_text(encoding="utf-8") == raw_text
+
+
+def test_exchange_ledger_append_refuses_symlinked_directory(tmp_path, monkeypatch, offline):
+    monkeypatch.delenv("ORCH_STATE_DIR", raising=False)
+    monkeypatch.delenv("ORCH_DASHBOARD_DIR", raising=False)
+    real = tmp_path / "real"
+    real.mkdir(mode=0o755)
+    real.chmod(0o755)
+    (tmp_path / "alias").symlink_to(real, target_is_directory=True)
+    (real / "nested").mkdir(mode=0o755)
+    for bad_path in (
+        tmp_path / "alias" / journey_exchange.EXCHANGE_LEDGER_KEY,
+        tmp_path / "alias" / "nested" / journey_exchange.EXCHANGE_LEDGER_KEY,
+        tmp_path / "alias" / "fresh" / journey_exchange.EXCHANGE_LEDGER_KEY,
+        tmp_path / "alias" / "nested" / ".." / journey_exchange.EXCHANGE_LEDGER_KEY,
+    ):
+        with pytest.raises(Refused, match="^unsafe-output-dir$"):
+            journey_exchange.append_exchange_ledger(bad_path, _exchange_started())
+    assert stat.S_IMODE(real.stat().st_mode) == 0o755
+    assert stat.S_IMODE((real / "nested").stat().st_mode) == 0o755
+    assert sorted(p.name for p in real.iterdir()) == ["nested"]
+
+    journey_exchange.append_exchange_ledger(real / journey_exchange.EXCHANGE_LEDGER_KEY, _exchange_started())
+    assert len((real / journey_exchange.EXCHANGE_LEDGER_KEY).read_text(encoding="utf-8").splitlines()) == 1

@@ -1824,6 +1824,9 @@ def _validate_exchange_ledger_record(raw: object) -> dict[str, object]:
 
 def append_exchange_ledger(path: Path | str, record: Mapping[str, object]) -> None:
     target = journey_verify._validate_ledger_path(path)
+    given = journey_verify._coerce_path(path).expanduser().absolute()
+    if any(ancestor.is_symlink() for ancestor in given.parents):
+        raise Refused("unsafe-output-dir")
     line = journey_verify._canonical(_validate_exchange_ledger_record(record))
     report.check_output(line)
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
