@@ -1,15 +1,54 @@
 import hashlib
 import json
+from dataclasses import dataclass, replace
+from datetime import datetime
+from typing import Literal
 
 from lib import intent_snapshot, journey_case, journey_challenge
+from lib.eval_parent_cohort import UNIT_ID
 from lib.evidence.criteria import CriteriaEvidence, Criterion
 from lib.evidence.scenarios import Scenario
 from lib.intent_snapshot import IntentSnapshot
 from lib.journey_case import JourneyCase, Subject
-from lib.project_identity import ProjectIdentityRegistry, project_id
+from lib.project_identity import ProjectIdentityRegistry, RepoBinding, normalize_repo, project_id
 from lib.qa_charter import Budget, Intent
 from lib.qa_exploration import HANDOVER_MARGIN_MINUTES
+from scripts import parent_verification_report as report
 from scripts.parent_verification_report import Refused
+
+
+@dataclass(frozen=True)
+class Candidate:
+    parent: str
+    journey: str
+    project: str
+    repo: str
+    intent_revision: str
+    implementation: Literal["approved", "integrated", "pending"]
+    scenarios: int
+    required_qa: str
+    base: str | None = None
+    head: str | None = None
+    builder: str | None = None
+    intent: IntentSnapshot | None = None
+    case: JourneyCase | None = None
+    challenge: journey_challenge.Plan | None = None
+    created_at: str | None = None
+    observed_at: str | None = None
+    merged_at: str | None = None
+
+
+@dataclass(frozen=True)
+class Batch:
+    project: str
+    repo: str
+    source_kind: str
+    exported_at: str
+    input_digest: str
+    as_of: str
+    as_of_excluded: int
+    projects: ProjectIdentityRegistry
+    candidates: tuple[Candidate, ...]
 
 
 def _canonical(record: dict) -> str:
@@ -120,3 +159,155 @@ def verify_challenge_record(raw: dict, *, case: JourneyCase, intent: IntentSnaps
     if requirement is None or scenario.criterion != requirement.ac:
         raise Refused("challenge-binding")
     return plan
+
+
+def _is_permitted_case_actor(path: tuple[str | int, ...], value: object) -> bool:
+    return (
+        len(path) == 4 and path[0] == "candidates" and type(path[1]) is int and path[2:] == ("case", "actor")
+        and isinstance(value, dict) and value.keys() == {"text", "source"}
+        and all(isinstance(item, str) for item in value.values())
+    )
+
+
+def _check_batch_input(raw: object) -> None:
+    def unsafe(text: str) -> bool:
+        return report._unsafe(report._INPUT_HASH.sub("hash0000", text))
+
+    def visit(value, path):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                child_path = (*path, key)
+                if "adapter" in key.casefold():
+                    raise Refused("candidate-selected-adapter")
+                if key.casefold() in report._FORBIDDEN and not _is_permitted_case_actor(child_path, child):
+                    raise Refused("forbidden-field")
+                if report._SECRET_FIELD.search(key) or unsafe(key):
+                    raise Refused("unsafe-input")
+                visit(child, child_path)
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                visit(child, (*path, index))
+        elif isinstance(value, str) and unsafe(value):
+            raise Refused("unsafe-input")
+
+    visit(raw, ())
+
+
+def _check_batch_project(raw: dict, expected: str, repo: str) -> None:
+    report._check_project(raw, expected, repo)
+    if any(key == "project" and value != expected for key, value in report._entries(raw)):
+        raise Refused("project-mismatch")
+
+
+_REQUIRED = {"parent", "journey", "project", "repo", "intent_revision", "implementation", "scenarios", "required_qa"}
+_PAYLOAD = ("base", "head", "builder", "intent", "case", "challenge")
+_TIMESTAMPS = ("created_at", "observed_at", "merged_at")
+_CANDIDATE_FIELDS = {*_REQUIRED, *_PAYLOAD, *_TIMESTAMPS}
+
+
+def _parse_candidate(raw: dict, projects: ProjectIdentityRegistry) -> Candidate:
+    if not _REQUIRED <= raw.keys() <= _CANDIDATE_FIELDS:
+        raise Refused("invalid-batch")
+    for key in ("parent", "journey", "intent_revision"):
+        if not isinstance(raw[key], str) or not UNIT_ID.fullmatch(raw[key]):
+            raise Refused("invalid-batch")
+    if raw["parent"] == raw["journey"] or raw["implementation"] not in ("approved", "integrated", "pending"):
+        raise Refused("invalid-batch")
+    if type(raw["scenarios"]) is not int or raw["scenarios"] < 0:
+        raise Refused("invalid-batch")
+    if raw["implementation"] != "pending" and raw["scenarios"] > 0:
+        if any(raw.get(key) is None for key in _PAYLOAD):
+            raise Refused("invalid-batch")
+    for key in ("required_qa", "builder"):
+        value = raw.get(key)
+        if key == "builder" and value is None:
+            continue
+        if not isinstance(value, str) or not value or value != value.strip():
+            raise Refused("invalid-batch")
+
+    repo = normalize_repo(raw["repo"])
+    base, head = raw.get("base"), raw.get("head")
+    subject = None
+    if base is not None or head is not None:
+        if not isinstance(base, str) or not isinstance(head, str):
+            raise Refused("invalid-batch")
+        subject = journey_case._subject(Subject(repo, base, head))
+
+    intent = case = challenge = None
+    if raw.get("intent") is not None:
+        intent = verify_intent_record(raw["intent"], parent=raw["parent"], intent_revision=raw["intent_revision"])
+    if raw.get("case") is not None:
+        if intent is None or subject is None:
+            raise Refused("invalid-batch")
+        case = verify_case_record(raw["case"], intent=intent, subject=subject, project=raw["project"], projects=projects)
+    if raw.get("challenge") is not None:
+        if case is None or intent is None:
+            raise Refused("invalid-batch")
+        challenge = verify_challenge_record(raw["challenge"], case=case, intent=intent)
+    return Candidate(**dict(raw, repo=repo, intent=intent, case=case, challenge=challenge))
+
+
+def apply_batch_as_of(batch: Batch, as_of: str) -> Batch:
+    cutoff = report._check_timestamp(as_of)
+    if cutoff > datetime.fromisoformat(batch.exported_at):
+        raise Refused("as-of-after-export")
+    if cutoff > datetime.fromisoformat(batch.as_of):
+        raise Refused("as-of-after-cutoff")
+
+    projected = []
+    for index, candidate in enumerate(batch.candidates):
+        row: dict[str, int | str] = {"index": index}
+        for key in _TIMESTAMPS:
+            if (stamp := getattr(candidate, key)) is not None:
+                row[key] = stamp
+        projected.append(row)
+    filtered, excluded = report.apply_as_of(
+        {"provenance": {"exported_at": batch.exported_at}, "candidates": projected}, as_of
+    )
+    kept = tuple(
+        replace(batch.candidates[row["index"]], merged_at=row.get("merged_at")) for row in filtered["candidates"]
+    )
+    return replace(batch, candidates=kept, as_of=as_of, as_of_excluded=batch.as_of_excluded + excluded)
+
+
+def load_batch(
+    text: str, *, project: str | None = None, as_of: str | None = None, digest: str | None = None
+) -> Batch:
+    envelope = {"schema_version", "provenance", "candidates"}
+    provenance = {"source_kind", "project_id", "repo", "exported_at"}
+    try:
+        raw = json.loads(
+            text, object_pairs_hook=report._unique_fields, parse_constant=report._finite, parse_float=report._finite
+        )
+        if not isinstance(raw, dict) or not envelope <= raw.keys():
+            raise Refused("invalid-batch")
+        if type(raw["schema_version"]) is not int or raw["schema_version"] != 1:
+            raise Refused("schema-version")
+        source, rows = raw["provenance"], raw["candidates"]
+        if not isinstance(source, dict) or not provenance <= source.keys():
+            raise Refused("invalid-batch")
+        if source["source_kind"] not in ("synthetic-fixture", "redacted-tracker-export"):
+            raise Refused("invalid-batch")
+        expected, repo = project_id(source["project_id"]), normalize_repo(source["repo"])
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise Refused("invalid-batch")
+        for key, value in report._entries(raw):
+            if key.endswith("_at"):
+                report._check_timestamp(value)
+        if project is not None and project != expected:
+            raise Refused("project-mismatch")
+        _check_batch_project(raw, expected, repo)
+        _check_batch_input(raw)
+        if raw.keys() != envelope or source.keys() != provenance:
+            raise Refused("invalid-batch")
+        batch_digest = report.input_digest(raw)
+        if digest is not None and digest != batch_digest:
+            raise Refused("digest-mismatch")
+        projects = ProjectIdentityRegistry.from_bindings((RepoBinding(expected, repo),))
+        candidates = tuple(_parse_candidate(row, projects) for row in rows)
+    except (ValueError, RecursionError):
+        raise Refused("invalid-batch") from None
+
+    exported_at = source["exported_at"]
+    batch = Batch(expected, repo, source["source_kind"], exported_at, batch_digest, exported_at, 0, projects, candidates)
+    return apply_batch_as_of(batch, exported_at if as_of is None else as_of)
