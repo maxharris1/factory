@@ -62,6 +62,17 @@ remain in `waiting-max` until an authorized operator step; pre-migration stops w
 origin columns stay untrusted and require a fresh round rather than guessed origin
 ([parked-stop recovery](OPERATIONS.md#recover-a-parked-qa-repeat-stop)).
 
+## What does the offline journey verifier see?
+
+The [journey runner](../lib/journey_run.py) calls `Adapter.open(target, fixtures, brief)`
+with one pinned revision, the required fixtures and a brief drawn from the
+[verifier view](../lib/journey_case.py). The brief gives the current arm's steps
+and expected observations under a fresh `arm-<n>` reference. The runner keeps
+the arm name, role and retry phase private. It runs controls first and checks
+each new session's reset against the first readback before performing any steps.
+The [runner tests](../tests/test_journey_run.py) check what crosses this boundary
+and how a failed observation is reproduced. Rehearsals earn no production credit.
+
 ## Where knowledge lives
 
 - **Git** carries reviewed guidance, product intent, policy and tests. Agent entry
