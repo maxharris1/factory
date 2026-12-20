@@ -9027,6 +9027,205 @@ def _ordered_lab(tmp_path: Path, **kwargs: Any) -> Lab:
     return Lab(tmp_path, lanes=1, runners=(ORDERED_PRIMARY, ORDERED_BACKUP), gate="block", **kwargs)
 
 
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize(("case", "reason", "scope"), [
+    ("project-setup-pause", "circuit-open", "project"),
+    ("runner-circuit", "circuit-open", "runner"),
+    ("global-backoff", "backoff", "runner"),
+    ("expired-project-pause", "backoff", "runner"),
+    ("capacity", "capacity", "none"),
+    ("shared-usage", "shared-account-limit", "account"),
+    ("shared-usage-paused", "paused", "account"),
+])
+def test_unweighted_ordered_requeue_distinguishes_backup_causes(
+    tmp_path: Path, case: str, reason: str, scope: str
+) -> None:
+    primary, backup = ORDERED_PRIMARY, ORDERED_BACKUP
+    shares = {primary: "shared", backup: "shared"} if case == "shared-usage" else BOTH
+    lab = _ordered_lab(tmp_path, cap=1, shares_usage_with=shares)
+    if case == "project-setup-pause":
+        until = _setup_streak(lab) + CIRCUIT_BACKOFF_SECONDS
+    elif case == "runner-circuit":
+        _open_circuit(lab, backup)
+        until = lab.run.now[0] + CIRCUIT_BACKOFF_SECONDS
+    elif case in ("global-backoff", "expired-project-pause"):
+        if case == "expired-project-pause":
+            lab.run.now[0] = _setup_streak(lab) + CIRCUIT_BACKOFF_SECONDS
+        _set_backoff(lab, backup)
+        until = lab.run.now[0] + BACKOFF_SECONDS
+    elif case == "capacity":
+        lab.silent.add((0, 1))
+        lab.enqueue(ids=1, ticket="910", runner=backup)
+        lab.tick()
+        until = None
+    elif case == "shared-usage-paused":
+        until = _pause(lab, "claude", 3600).until
+    else:
+        until = lab.run.now[0] + BACKOFF_SECONDS
+
+    job = lab.enqueue(ids=1, ticket="911", runner=primary)
+    at = lab.run.now[0]
+    lab.fakes[primary].launch_errors.append(UsageLimit())
+    lab.tick()
+    reasons = {primary: "launch-usage-limit", backup: reason}
+    gates = {primary: {"scope": "runner", "until": at + BACKOFF_SECONDS}, backup: {"scope": scope, "until": until}}
+    assert _assignment_events(lab, job, "qa-unserved") == [
+        {"assigned": primary, "stage": "launch", "reasons": reasons, "gates": gates}
+    ]
+    with lab.run.queue.connect() as connection:
+        assert qa_cloud.requeue_decisions(connection, job) == (
+            qa_cloud.RequeueDecision(at, "launch", primary, reasons, gates),
+        )
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_unweighted_ordered_requeue_expired_setup_does_not_change_usage_accounting(tmp_path: Path) -> None:
+    primary, backup = "claude-cloud", "cursor-cloud"
+    lab = Lab(tmp_path, lanes=1, runners=(primary, backup), shares_usage_with=BOTH)
+    lab.run.now[0] = _setup_streak(lab) + CIRCUIT_BACKOFF_SECONDS
+    _set_backoff(lab, backup)
+    lab.enqueue(ids=1, ticket="910", runner=primary)
+    lab.run.now[0] += 1
+    second = lab.enqueue(ids=1, ticket="911", runner=primary)
+    lab.fakes[primary].launch_errors.append(UsageLimit())
+    lab.tick()
+    assert lab.run.rows("SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-requeued'", second) == [
+        ("claude-cloud:RunnerOutage",)
+    ]
+    with lab.run.queue.connect() as connection:
+        assert lab.worker._owed(connection, second) == set()
+        decision, = qa_cloud.requeue_decisions(connection, second)
+    assert decision.reasons[primary] == "backoff"
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_project_setup_pause_leaves_second_project_backup_eligible(tmp_path: Path) -> None:
+    lab = _ordered_lab(tmp_path)
+    other = "maxharris1/other"
+    lab.evidence[other] = lab.evidence[REPO]
+    until = _setup_streak(lab) + CIRCUIT_BACKOFF_SECONDS
+    moved = lab.enqueue(ids=1, ticket="910", runner=ORDERED_PRIMARY, repo=other)
+    lab.fakes[ORDERED_PRIMARY].launch_errors.append(UsageLimit())
+    lab.tick()
+    assert [lane.repo for lane in lab.fakes[ORDERED_BACKUP].launched] == [other]
+    assert parse_comment(list(lab.posted.values())[-1][1]).as_dict()["result"] == "PASS"
+    assert _assignment_events(lab, moved, "qa-unserved") == []
+    assert _assignment_events(lab, moved, "qa-runner-moved") == [_ordered_move("launch-usage-limit")]
+
+    held = lab.enqueue(ids=1, ticket="911", runner=ORDERED_PRIMARY)
+    lab.fakes[ORDERED_PRIMARY].launch_errors.append(UsageLimit())
+    _probe(lab)
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", held) == [("queued",)]
+    decision, = _assignment_events(lab, held, "qa-unserved")
+    assert decision["gates"][ORDERED_BACKUP] == {"scope": "project", "until": until}
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_unweighted_ordered_requeue_suppresses_unchanged_repeats_and_records_changes(tmp_path: Path) -> None:
+    primary, backup = ORDERED_PRIMARY, ORDERED_BACKUP
+    lab = _ordered_lab(tmp_path, cap=1)
+    until = _setup_streak(lab) + CIRCUIT_BACKOFF_SECONDS
+    job = lab.enqueue(ids=1, ticket="911", runner=primary)
+    start = lab.run.now[0]
+    for poll in range(10):
+        if poll == 5:
+            lab.worker = lab.new_worker()
+        lab.fakes[primary].launch_errors.append(UsageLimit())
+        _poll_at(lab, start + poll * BACKOFF_SECONDS)
+    assert lab.run.rows("SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-requeued'", job) == [
+        ("cursor-cloud:UsageLimit",)
+    ] * 10
+    assert len(_assignment_events(lab, job, "qa-unserved")) == 1
+    assert sum(job in line and "unserved" in line for line in lab.logs) == 1
+
+    other = "maxharris1/other"
+    lab.evidence[other] = lab.evidence[REPO]
+    lab.silent.add((0, 1))
+    lab.enqueue(ids=1, ticket="912", runner=backup, repo=other, timeout_seconds=1800)
+    lab.tick()
+    lab.fakes[primary].launch_errors.append(UsageLimit())
+    _poll_at(lab, until)
+    lab.silent.clear()
+    lab.tick()
+    lab.run.now[0] = until + BACKOFF_SECONDS
+    _set_backoff(lab, backup)
+    lab.fakes[primary].launch_errors.append(UsageLimit())
+    lab.tick()
+    with lab.run.queue.connect() as connection:
+        history = qa_cloud.requeue_decisions(connection, job)
+    assert [(d.recorded_at, d.reasons[backup], d.gates[backup]) for d in history] == [
+        (start, "circuit-open", {"scope": "project", "until": until}),
+        (until, "capacity", {"scope": "none", "until": None}),
+        (until + BACKOFF_SECONDS, "backoff", {"scope": "runner", "until": until + 2 * BACKOFF_SECONDS}),
+    ]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_unweighted_ordered_requeue_records_scope_and_reason_changes_independently(tmp_path: Path) -> None:
+    primary, backup = ORDERED_PRIMARY, ORDERED_BACKUP
+    lab = _ordered_lab(tmp_path)
+    until = _setup_streak(lab) + CIRCUIT_BACKOFF_SECONDS
+    job = lab.enqueue(ids=1, runner=primary)
+    lab.fakes[primary].launch_errors.extend([UsageLimit(), UsageLimit(), RunnerOutage()])
+    lab.tick()
+    with lab.run.queue.connect() as connection:
+        qa_cloud._runner_failed(connection, REPO, backup, "RunnerOutage", until)
+    _poll_at(lab, until)
+    _poll_at(lab, until + BACKOFF_SECONDS)
+    with lab.run.queue.connect() as connection:
+        history = qa_cloud.requeue_decisions(connection, job)
+    assert [(d.reasons[primary], d.reasons[backup], d.gates[backup]["scope"]) for d in history] == [
+        ("launch-usage-limit", "circuit-open", "project"),
+        ("launch-usage-limit", "circuit-open", "runner"),
+        ("launch-outage", "circuit-open", "runner"),
+    ]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_unweighted_ordered_requeue_restarts_history_after_each_move(tmp_path: Path) -> None:
+    lab = _ordered_lab(tmp_path, shares_usage_with=BOTH)
+    job = lab.enqueue(ids=1, runner=ORDERED_PRIMARY)
+    for _ in range(2):
+        lab.fakes[ORDERED_PRIMARY].launch_errors.append(UsageLimit())
+        _probe(lab, RunnerOutage())
+    assert _assignment_events(lab, job, "qa-runner-moved") == [_ordered_move("launch-usage-limit")] * 2
+    assert len(_assignment_events(lab, job, "qa-unserved")) == 2
+    with lab.run.queue.connect() as connection:
+        assert qa_cloud._last_move_reason(connection, job, ORDERED_BACKUP) is None
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_unweighted_ordered_requeue_preserves_existing_events_and_readers(tmp_path: Path) -> None:
+    from scripts import qa_routing_explain
+
+    primary, backup = ORDERED_PRIMARY, ORDERED_BACKUP
+    lab = _ordered_lab(tmp_path, shares_usage_with={primary: "shared", backup: "shared"})
+    for ticket, assignment in (("910", None), ("911", WEIGHTED)):
+        job = lab.enqueue(ids=1, ticket=ticket, runner=primary, assignment=assignment)
+        for _ in range(2):
+            lab.fakes[primary].launch_errors.append(UsageLimit())
+            _probe(lab)
+        lab.worker = lab.new_worker()
+        assert lab.run.rows("SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-requeued'", job) == [
+            ("cursor-cloud:UsageLimit",)
+        ] * 2
+        assert _assignment_events(lab, job, "qa-runner-moved") == []
+        events = _assignment_events(lab, job, "qa-unserved")
+        with lab.run.queue.connect() as connection:
+            assert lab.worker._spent_recipients(connection, lab.run.now[0]) == {"shared"}
+            assert lab.worker._owed(connection, job) == {"shared"}
+            assert qa_cloud._last_move_reason(connection, job, backup) is None
+            snapshot = qa_routing_explain._latest(connection, REPO, ticket)
+            recorded = qa_routing_explain._recorded(connection, snapshot, None)
+        if assignment is None:
+            assert len(events) == 1
+            assert recorded is None and _audit(lab).jobs == ()
+            _probe(lab)
+        else:
+            assert len(events) == 2 and events[0] == events[1] and "gates" not in events[0]
+            assert recorded["state"] == _audit_by_id(lab)[job].state == "unserved"
+
+
 def _ordered_move(reason: str, *, attempt: int = 1, lane: int = 1, assigned: str = ORDERED_PRIMARY,
                   source: str = ORDERED_PRIMARY, to: str = ORDERED_BACKUP, stage: str = "launch") -> dict:
     return {
