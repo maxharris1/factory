@@ -95,7 +95,7 @@ DEFAULT_ORCH_HOST = "box"
 DEVICE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _NAME = DEVICE_NAME
 _LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
-_TOP_KEYS = {"devices", "orch_host", "accounts"}
+_TOP_KEYS = {"devices", "orch_host", "accounts", "headroom_floor"}
 EXTERNAL = "external"
 ACCOUNT_HARNESSES = (*HARNESSES, EXTERNAL)
 ACCOUNT_ID = re.compile(r"^(?!\.\.?$)[A-Za-z0-9._-]{1,64}$")
@@ -271,6 +271,7 @@ class MachinesConfig:
     devices: tuple[Device, ...] = field(default_factory=tuple)
     orch_host: str = DEFAULT_ORCH_HOST
     accounts: tuple[Account, ...] = field(default_factory=tuple)
+    headroom_floor: float = 0.0
 
     def device(self, name: str) -> Device | None:
         return next((item for item in self.devices if item.name == name), None)
@@ -390,6 +391,7 @@ def _validate(data: dict) -> tuple[MachinesConfig | None, list[Finding]]:
     for key in sorted(data, key=lambda item: str(item)):
         if key not in _TOP_KEYS:
             findings.append(Finding("error", f"unknown field {str(key)!r}"))
+    headroom_floor = _headroom_floor(data, findings)
     if "devices" not in data:
         findings.append(Finding("error", "missing required field 'devices'"))
         return None, findings
@@ -438,10 +440,34 @@ def _validate(data: dict) -> tuple[MachinesConfig | None, list[Finding]]:
         return None, findings
     return (
         MachinesConfig(
-            devices=tuple(devices), orch_host=host, accounts=tuple(accounts.values())
+            devices=tuple(devices),
+            orch_host=host,
+            accounts=tuple(accounts.values()),
+            headroom_floor=headroom_floor,
         ),
         findings,
     )
+
+
+def _headroom_floor(data: dict, findings: list[Finding]) -> float:
+    if "headroom_floor" not in data:
+        return 0.0
+    raw = data["headroom_floor"]
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        findings.append(
+            Finding("error", "headroom_floor must be a number from 0 up to but not including 1")
+        )
+        return 0.0
+    try:
+        value = float(raw)
+    except OverflowError:
+        value = math.inf
+    if not (math.isfinite(value) and 0.0 <= value < 1.0):
+        findings.append(
+            Finding("error", "headroom_floor must be a number from 0 up to but not including 1")
+        )
+        return 0.0
+    return value
 
 
 def _accounts(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
@@ -227,13 +228,13 @@ def run_brief_block(
 
 def run_script(
     block: str, cwd: Path, paths: dict[str, Path], *, env: dict[str, str] = GIT_ENV, timeout: float = 20,
-    errexit: bool = True, shell: str = "bash", pipefail: bool = False,
+    errexit: bool = True, shell: str = "bash", pipefail: bool = False, pass_fds: tuple[int, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     for old, new in paths.items():
         block = block.replace(old, str(new))
     return subprocess.run(
         [shell, *(["-e"] if errexit else []), *(["-o", "pipefail"] if pipefail else []), "-c", block],
-        cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+        cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, pass_fds=pass_fds,
     )
 
 
@@ -938,25 +939,65 @@ def _run_startup(
     heartbeat: UploadLink | None = None,
 ) -> tuple[LaneFacts, str, subprocess.CompletedProcess[str], Path]:
     clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
-    facts = _with_startup(commit=sha, verify=None, lane_config=replace(
-        QA_FACTS.lane_config, boot="echo ready > booted.txt", doctor=("test -f booted.txt",), recover=None,
-        base_url=f"{scheme}://{'localhost' if scheme == 'https' else '127.0.0.1'}:{free_port()}/",
-    ))
-    facts = replace(facts, links=replace(facts.links, heartbeat=heartbeat))
-    brief = render_qa_brief(facts, "claude-cloud")
-    script = "\n".join((
-        brief_block(brief, "Exact commit"),
-        f"cd {WORKTREE}",
-        brief_block(brief, "Boot"),
-        brief_block(brief, "Health check"),
-        brief_block(brief, "Health check", 1),
-    ))
-    paths = {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm", WORKTREE: tmp_path / "wt"}
-    if uploads:
-        proc = run_script(script, clone, {**paths, UPLOADS: uploads})
-    else:
-        proc = run_script(script, clone, paths, env=recording_env(tmp_path, fail=fail))
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        host, port = reservation.getsockname()
+        facts = _with_startup(commit=sha, verify=None, lane_config=replace(
+            QA_FACTS.lane_config, boot="echo ready > booted.txt", doctor=("test -f booted.txt",), recover=None,
+            base_url=f"{scheme}://{host}:{port}/",
+        ))
+        facts = replace(facts, links=replace(facts.links, heartbeat=heartbeat))
+        brief = render_qa_brief(facts, "claude-cloud")
+        script = "\n".join((
+            brief_block(brief, "Exact commit"),
+            f"cd {WORKTREE}",
+            brief_block(brief, "Boot"),
+            brief_block(brief, "Health check"),
+            brief_block(brief, "Health check", 1),
+        ))
+        paths = {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm", WORKTREE: tmp_path / "wt"}
+        if uploads:
+            proc = run_script(script, clone, {**paths, UPLOADS: uploads})
+        else:
+            proc = run_script(script, clone, paths, env=recording_env(tmp_path, fail=fail))
     return facts, sha, proc, tmp_path
+
+
+@pytest.mark.parametrize("timeout", [False, True], ids=["success", "timeout"])
+def test_finite_startup_reserves_port_until_script_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timeout: bool,
+) -> None:
+    run = run_script
+    endpoint: tuple[str, int]
+
+    def assert_reserved() -> None:
+        with socket.socket() as contender, pytest.raises(OSError) as exc:
+            contender.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            contender.bind(endpoint)
+        assert exc.value.errno == errno.EADDRINUSE
+
+    def run_with_contender(block: str, *args, **kwargs) -> subprocess.CompletedProcess[str]:
+        nonlocal endpoint
+        match = re.search(r"http://127\.0\.0\.1:(\d+)/", block)
+        assert match
+        endpoint = ("127.0.0.1", int(match[1]))
+        assert_reserved()
+        if timeout:
+            raise subprocess.TimeoutExpired("bash", 20)
+        proc = run(block, *args, **kwargs)
+        assert_reserved()
+        return proc
+
+    monkeypatch.setattr(sys.modules[__name__], "run_script", run_with_contender)
+    if timeout:
+        with pytest.raises(subprocess.TimeoutExpired):
+            _run_startup(tmp_path, fail=False)
+    else:
+        _, _, proc, _ = _run_startup(tmp_path, fail=False)
+        assert proc.returncode == 0, proc.stderr
+    with socket.socket() as contender:
+        contender.bind(endpoint)
+        contender.listen()
 
 
 def test_startup_receipts_follow_a_finite_boot_to_doctor(tmp_path: Path) -> None:

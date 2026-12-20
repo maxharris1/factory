@@ -75,7 +75,7 @@ def test_the_devices_login_account_places_with_no_signin_row(tmp_path: Path) -> 
 
 def test_placement_blocked_drops_a_signed_in_account_with_no_ok_row(tmp_path: Path) -> None:
     pool, queue, config = build(tmp_path, [NOW], B_ON_BOX)
-    read(queue, "claude-a", 0.99, NOW - 60)
+    read(queue, "claude-a", 1.0, NOW - 60)
     read(queue, "claude-b", 0.10, NOW - 60)
     assert not placement_blocks(queue, config, None).blocks("box", "claude"), "no table: claude-b serves box"
 
@@ -89,7 +89,7 @@ def test_placement_blocked_drops_a_signed_in_account_with_no_ok_row(tmp_path: Pa
 
 def test_placement_blocked_keeps_a_signed_in_account_with_an_ok_row(tmp_path: Path) -> None:
     _, queue, config = build(tmp_path, [NOW], B_ON_BOX)
-    read(queue, "claude-a", 0.99, NOW - 60)
+    read(queue, "claude-a", 1.0, NOW - 60)
     read(queue, "claude-b", 0.10, NOW - 60)
     signins(queue, ("claude-b", "box", "ok"))
 

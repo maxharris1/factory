@@ -2267,8 +2267,19 @@ class ReadyMixin:
                 """,
                 (*key, since),
             ).fetchall()
+            unreconciled_builders = connection.execute(
+                """
+                SELECT action, detail FROM jobs
+                WHERE lower(repo) = ? AND ticket_id = ? AND action IN ('build', 'fix')
+                  AND state = 'failed' AND failure_handled = 0
+                """,
+                key,
+            ).fetchall()
             active = _harness_job_active(connection, key)
-        if held:
+        if held or any(
+            not _is_report_evidence_job(str(row["action"]), row["detail"])
+            for row in unreconciled_builders
+        ):
             return
         reviews = [
             row

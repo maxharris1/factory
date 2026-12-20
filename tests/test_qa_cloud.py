@@ -3235,10 +3235,14 @@ def _startup_brief(tmp_path: Path, runner: str, boot: str, url: str, *, ids: int
     return launched.brief
 
 
-def _run_lane_block(brief: str, section: str, tmp_path: Path, index: int = 0) -> subprocess.CompletedProcess[str]:
+def _run_lane_block(
+    brief: str, section: str, tmp_path: Path, index: int = 0, *, pass_fds: tuple[int, ...] = (),
+) -> subprocess.CompletedProcess[str]:
     (tmp_path / "wt").mkdir(exist_ok=True)
     paths = {"/tmp/swarm-833": tmp_path / "swarm", WORKTREE: tmp_path / "wt"}
-    return run_script(brief_block(brief, section, index), tmp_path / "wt", paths, env=recording_env(tmp_path))
+    return run_script(
+        brief_block(brief, section, index), tmp_path / "wt", paths, env=recording_env(tmp_path), pass_fds=pass_fds,
+    )
 
 
 def _kill(pid_file: Path) -> None:
@@ -3253,6 +3257,24 @@ def _posted(tmp_path: Path) -> list[str]:
 
 def _python_server(port: int, host: str = "127.0.0.1") -> str:
     return f"{shlex.quote(sys.executable)} -c {shlex.quote(_HTTP_SERVER)} {port} {host}"
+
+
+def _bound_boot_socket() -> socket.socket:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        fd_above_shell_redirects = fcntl.fcntl(sock, fcntl.F_DUPFD_CLOEXEC, 10)
+        return socket.socket(fileno=fd_above_shell_redirects)
+
+
+_BOUND_HTTP_SERVER = (
+    "import http.server, socket, sys\n"
+    "sock = socket.socket(fileno=int(sys.argv[1]))\n"
+    "server = http.server.HTTPServer(sock.getsockname(), http.server.SimpleHTTPRequestHandler, bind_and_activate=False)\n"
+    "server.socket.close()\n"
+    "server.socket = sock\n"
+    "server.server_activate()\n"
+    "server.serve_forever()\n"
+)
 
 
 @contextlib.contextmanager
@@ -3275,16 +3297,15 @@ _LANES = {"signed": 1, "receipts dropped": 35}
 def test_cloud_boot_reaches_doctor_and_reuses_its_healthy_instance(
     tmp_path: Path, runner: str, service: str, lane: str,
 ) -> None:
-    port, counter, pid = free_port(), tmp_path / "boots", tmp_path / "server.pid"
-    url = f"http://127.0.0.1:{port}/"
-    boot = f"echo booted >> {counter}; " + (
-        f"echo $$ > {pid}; exec {_python_server(port)}" if service == "long-lived" else
-        f"{_python_server(port)} </dev/null >/dev/null 2>&1 & echo $! > {pid}; "
-        f"until curl -qs -o /dev/null {url}; do sleep 0.2; done"
-    )
-    brief = _startup_brief(tmp_path, runner, boot, url, ids=_LANES[lane])
+    counter, pid = tmp_path / "boots", tmp_path / "server.pid"
     try:
-        booted = _run_lane_block(brief, "Boot", tmp_path)
+        with _bound_boot_socket() as sock:
+            port = sock.getsockname()[1]
+            url = f"http://127.0.0.1:{port}/"
+            server = shlex.join([sys.executable, "-c", _BOUND_HTTP_SERVER, str(sock.fileno())])
+            boot = _service_boot(service, port, counter, pid, server=server)
+            brief = _startup_brief(tmp_path, runner, boot, url, ids=_LANES[lane])
+            booted = _run_lane_block(brief, "Boot", tmp_path, pass_fds=(sock.fileno(),))
         assert booted.returncode == 0, booted.stderr
         assert re.search(r"^boot_seconds=\d+$", booted.stdout, re.M)
         doctor = _run_lane_block(brief, "Health check", tmp_path)
@@ -3647,11 +3668,12 @@ def attempt(tmp_path: Path, _qa_runner_backend: str) -> Iterator[Callable[..., _
         yield lambda boot, url, **kwargs: _Attempt(tmp_path, _qa_runner_backend, boot, url, stack, **kwargs)
 
 
-def _service_boot(service: str, port: int, counter: Path, pid: Path) -> str:
+def _service_boot(service: str, port: int, counter: Path, pid: Path, *, server: str | None = None) -> str:
     url = f"http://127.0.0.1:{port}/"
+    server = server or _python_server(port)
     return f"echo booted >> {counter}; " + (
-        f"echo $$ > {pid}; exec {_python_server(port)}" if service == "long-lived" else
-        f"{_python_server(port)} </dev/null >/dev/null 2>&1 & echo $! > {pid}; "
+        f"echo $$ > {pid}; exec {server}" if service == "long-lived" else
+        f"{server} </dev/null >/dev/null 2>&1 & echo $! > {pid}; "
         f"until curl -qs -o /dev/null {url}; do sleep 0.2; done"
     )
 

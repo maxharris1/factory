@@ -72,10 +72,143 @@ Factory never accepts it. A passing run clears the pause. The
 [explainer tests](../tests/test_qa_routing_explain.py) check each answer
 against the worker.
 
-For one personal Cursor Cloud automation, use the [subscription check](../docs/qa-cursor-subscription.md)
-to reconcile the ranked pin with execution, settled usage and retained browser
-proof. The [offline tests](../tests/test_qa_cursor_subscription.py) keep the
-pilot separate from automatic cutover and model quality.
+For one personal Cursor Cloud run, start with the primary direct-CLI
+[subscription check](../docs/qa-cursor-subscription.md) to verify preflight
+controls and checkout boundaries, distinguish `preflight`,
+`uncertain-acceptance`, `hosted-completion` and `confirmed-remote-stop`,
+enforce reconciliation before further action without duplicate sends or retries,
+and reconcile transport-bound execution, settled included-only billing and
+retained browser proof for that same run. Legacy automation packets remain
+readable as `automation` without upgrading to direct-CLI proof, and the
+[offline tests](../tests/test_qa_cursor_subscription.py) keep a verified pilot
+separate from automatic cutover, production authorization and model judgment.
+
+## Diagnose QA setup readiness and recover
+
+Before launching another QA attempt or guessing from the latest pause, run the
+read-only [QA setup readout](../scripts/qa_setup_readout.py) on a supplied
+redacted JSON fixture with the project slug and UTC cutoff (following the
+offline style of [`scripts/qa_routing_explain.py`](../scripts/qa_routing_explain.py)):
+
+```sh
+python3 scripts/qa_setup_readout.py --evidence snapshot.json \
+  --project owner/repo --as-of 2026-12-19T12:00:00Z [--format json]
+```
+
+The command diagnoses every runner in the configured route order using the
+[offline readiness engine](../lib/qa_setup_readout.py). For each runner it
+reports the ordered route position, historical refusal category, current
+evidence quality, pause and account scope, next retry (keeping the worker's
+5-minute retry separate from a provider reset), separately known recovery, and
+the next owner action. Missing or later-only records stay `unknown`. An
+`unavailable` reader (`pause`, `usage`, or `progress`) downgrades evidence
+quality and eligibility so it can never be silently interpreted as healthy. The
+command never reads `$ORCH_DB`, runs a provider probe, writes files, or executes
+a trust action.
+
+### Identify `claude-cloud` bindings without sharing values
+
+On the host, the authorized operator locates the exact launch binding from
+[machine config](../lib/machines_yml.py), the
+[`claude_cloud` runner](../lib/qa_runners/claude_cloud.py) and
+[account pool](../lib/qa_runners/pool.py), keeping hostnames, usernames, local
+paths, account IDs and `qa-cloud.env` values private on the host:
+
+1. **Matching machine:** Resolve `orch_host` in `machines.yml` (with its local
+   `machines.local.yml` overlay). When `remote_target_from_machines` returns
+   `None` (`local: true`, no `claude` harness entry, or the worker already runs
+   as `harnesses["claude"]`), launches run locally on `orch_host`. Otherwise
+   they run on `orch_host` over SSH via `device.ssh_alias_for("claude")`.
+2. **QA OS user:** The [worker service](../deploy/qa-worker-service.sh) loads
+   mode-`0600` `~/.config/factory/qa-cloud.env` via [`lib/qa_env.py`](../lib/qa_env.py).
+   When `remote_target_from_machines` is active, `claude-cloud` runs as
+   `device.login_for("claude")` (`ssh_user` when set, else `harnesses["claude"]`);
+   otherwise it runs as the QA worker's own OS user.
+3. **Repo and base checkout:** Local launches use `ORCH_QA_CLAUDE_WORK_ROOT`
+   (default `/tmp/factory-qa-claude`); SSH launches use
+   `<workdir_root>/qa-claude` where `workdir_root` is
+   `device.workdir_for("claude")`. Both [`checkout_path_for`](../lib/qa_runners/claude_cloud.py)
+   and the [SSH exec helper](../lib/qa_runners/_claude_cloud_exec.py) prepare
+   `<work_root>/checkouts/<owner>__<repo>/<branch_slug>` from the project's
+   trusted `factory.md` base branch (`_branch_slug` keeps simple slugs verbatim
+   and hashes other refs with an 8-hex SHA-256 suffix).
+4. **Selected Claude profile:** Look up `qa.claude_cloud.environment` from
+   trusted `factory.md` in `ORCH_QA_CLAUDE_ENVIRONMENTS`:
+   - A `ccpool_...` ID (mapped or direct) passes `--environment <ccpool_id>` and
+     uses `CLAUDE_CONFIG_DIR` from `ORCH_QA_CLAUDE_CONFIG_DIR`.
+   - An absolute path runs with `CLAUDE_CONFIG_DIR` set to that dedicated
+     `/remote-env` directory and no `--environment` flag.
+   - A pooled account list uses [`AccountPool`](../lib/qa_runners/pool.py) with
+     [`read_account_states`](../lib/qa_cloud.py) (`signed_in and not paused and
+     not limited`), ranking eligible accounts by headroom score, active lanes,
+     recent placements, last placement time and list order, failing over to the
+     next account on `UsageLimit`. Ambient Claude API/OAuth env vars are dropped
+     and Factory never reads files inside `CLAUDE_CONFIG_DIR`.
+
+### Attended workspace trust and stop-on-ambiguity boundary
+
+Factory never accepts a Claude workspace trust prompt automatically; it ends the
+PTY and fails closed with `workspace-refused`. Only the authorized host
+operator, working interactively as the matching QA OS user with the exact
+`CLAUDE_CONFIG_DIR`, may inspect the checkout (`origin` URL, branch and clean
+tree) and manually accept **folder-specific** trust for that exact checkout
+directory only — never a parent folder, home directory, `/tmp`, or any scripted
+or automated trust action.
+
+**Stop without accepting trust or launching work** when bindings are ambiguous:
+
+- `machines.yml` and `machines.local.yml` disagree on `orch_host`, user, or
+  `workdir_root`, or contain placeholders.
+- A pooled `ORCH_QA_CLAUDE_ENVIRONMENTS` entry has multiple accounts and you
+  cannot confirm which profile hit the refusal (a trust prompt after usage-limit
+  failover is intentionally classified `unknown`, not `workspace-refused`).
+- The checkout path is missing, a symlink, overlaps a protected host directory,
+  or has an unexpected `origin` URL or branch.
+- The readout reports `binding=changed` or `binding=unknown`, `pause=unknown`
+  (`no-history` or `window-overwritten`), or any `unavailable` reader.
+- `qa-cloud.env` or `orch.local.yml` changed without a worker restart (the
+  running worker loads them once at startup).
+
+### Usage refusal: wait for a confirmed reset vs owner spending decision
+
+The worker's 5-minute retry backoff (`worker_retry_at`) is never a provider
+reset, and an expired retry proves neither usable balance nor service.
+
+- **Wait for a confirmed reset** only when trusted telemetry
+  (`source=provider-usage`) reports a specific future `provider_reset_at` and
+  window (`five-hour`, `weekly`, `monthly`), checking `account` scope (`shared`
+  vs `runner`) before assuming only one runner is affected.
+- **Escalate for an owner spending decision** for a `monthly-usage` cap, when
+  `provider_reset_at` or `account` scope is `unknown` (`error-text` or an
+  `unavailable` `usage` reader), or when waiting for the reset is unacceptable.
+  Never run a live provider probe or spend an attempt to check balance.
+
+### Verify end-to-end recovery on before and after snapshots
+
+Check a frozen before/after snapshot pair offline before declaring recovery:
+
+```sh
+python3 scripts/qa_setup_readout.py --project owner/repo \
+  --evidence before.json --as-of 2026-12-19T12:00:00Z \
+  --after-evidence after.json --after-as-of 2026-12-19T13:00:00Z
+```
+
+End-to-end recovery requires all four gates on the same runner with available
+readers ([readout and checklist tests](../tests/test_qa_setup_readout.py)):
+
+1. A subsequent **naturally accepted** run on the right binding (never another
+   project, another checkout, a synthetic probe, or a report without a matching
+   launch receipt).
+2. **Boot** reached (`BOOT_STARTED` or later).
+3. **Scenario evidence** uploaded (`BUNDLE`).
+4. **Settlement** (`pass` or `fail` outcome with no newer open refusal, active
+   pause/cap, or unreceipted report).
+
+If a subsequent run is naturally accepted on the right binding but fails to
+reach boot, bundle, or settlement (including `blocked`), the checklist reports
+`accepted-stall` with `escalate-accepted-stall`. Escalate an accepted stall
+separately via [`scripts/qa_stage_watch.py`](../scripts/qa_stage_watch.py) and
+the slow-lane triage table below rather than repeating setup or trust recovery.
 
 ## Triage a slow QA lane
 

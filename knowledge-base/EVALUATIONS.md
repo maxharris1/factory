@@ -22,6 +22,19 @@ For [hosted comparisons](../tests/test_qa_trial_preflight.py), count an arm
 stopped before the launcher call as never started. A committed reservation
 still counts against the budget even when there was no launch call.
 
+## How much of a split parent's promise has independent proof?
+
+The [initiative report](../lib/initiative_outcome_report.py) counts each approved
+outcome and proof method pair once. Report `row.verified_obligations` out of
+`len(row.obligations)`. Only obligations with no gap reasons count as verified.
+An unmerged owner keeps its obligations pending even if their checks pass.
+Without a composed head, every obligation stays in the denominator as missing.
+The [report tests](../tests/test_initiative_outcome_report.py) show how a
+passing slice with missing integrated proof also gets the `unobserved` reason.
+A declared external dependency needs a live run at the composed head. Otherwise
+its outcome gets `mocked-dependency` or `unobserved-dependency` and the row
+cannot be `verified`. Receipt prose never stands in for a dependency run.
+
 ## How do we score the seven-day parent cohort?
 
 The [cohort scorer](../lib/eval_parent_cohort.py) counts each enrolled parent

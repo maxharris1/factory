@@ -18,7 +18,10 @@ transaction, with the same meet over every account any side names: paused if
 any side says so, the lowest max_jobs, and only the devices every side signs
 it in on. A side that does not name an account leaves an
 implicit `<harness>-default` one open and closes any other. An entry written
-before account switches existed has no say on accounts.
+before account switches existed has no say on accounts. The top-level
+`headroom_floor` rides `account_live` too: its meet is the highest floor any
+side names, and an entry written before `headroom_floor` was recorded has no
+say on it.
 
 * `recorded` runs inside every claim's BEGIN IMMEDIATE. When the caller's
   file changed since its entry was written, it replaces that entry. A
@@ -62,6 +65,7 @@ from lib.schema import HARNESSES
 TABLE = "device_live"
 SEEN_TABLE = "device_live_seen"
 ACCOUNT_TABLE = "account_live"
+_ADOPTED_META_KEY = "__adopted__"
 
 
 @dataclass(frozen=True)
@@ -121,6 +125,8 @@ class Live:
     adopted_switches: Mapping[str, Switch] = field(default_factory=dict)
     accounts: Mapping[str, AccountSwitch] = field(default_factory=dict)
     adopted_accounts: Mapping[str, AccountSwitch] = field(default_factory=dict)
+    headroom_floor: float | None = None
+    adopted_headroom_floor: float | None = None
 
     def placement_config(self, config: MachinesConfig) -> MachinesConfig:
         devices = []
@@ -141,7 +147,15 @@ class Live:
             if name in _IMPLICIT and name not in declared:
                 accounts.append(Account(name, name.removesuffix("-default"),
                                         paused=switch.paused, max_jobs=switch.max_jobs))
-        return replace(config, devices=tuple(devices), accounts=tuple(accounts))
+        headroom_floor = (
+            config.headroom_floor if self.headroom_floor is None else self.headroom_floor
+        )
+        return replace(
+            config,
+            devices=tuple(devices),
+            accounts=tuple(accounts),
+            headroom_floor=headroom_floor,
+        )
 
     def is_applied(self, version: int) -> bool:
         return self.adopted >= version
@@ -157,7 +171,10 @@ class Live:
         return name not in _ACCOUNT_FIELDS or (switch is not None and getattr(switch, name) == value)
 
     def places_by_adopted(self) -> bool:
-        return self.adopted > 0 and _digest(self.switches, self.accounts) == self.adopted_digest
+        return (
+            self.adopted > 0
+            and _digest(self.switches, self.accounts, self.headroom_floor) == self.adopted_digest
+        )
 
 
 @dataclass(frozen=True)
@@ -166,6 +183,7 @@ class _Source:
     switches: Mapping[str, Switch]
     pinned: bool
     accounts: Mapping[str, AccountSwitch] | None
+    headroom_floor: float | None = None
 
     @property
     def has_accounts(self) -> bool:
@@ -180,6 +198,7 @@ class _Row:
     adopted: int
     adopted_digest: str
     sources: Mapping[str, _Source]
+    adopted_headroom_floor: float | None = None
 
     def live(self) -> Live:
         switches = dict(self.adopted_switches)
@@ -198,9 +217,20 @@ class _Row:
                 switch = switch.meet(side.get(name, _absent(name)))
             accounts[name] = switch
         accounts = _declared(accounts)
+        floors = [
+            floor
+            for floor in (
+                self.adopted_headroom_floor,
+                *(source.headroom_floor for source in self.sources.values()),
+            )
+            if floor is not None
+        ]
+        headroom_floor = max(floors) if floors else None
         return Live(switches, self.written, self.adopted, self.adopted_digest,
                     adopted_switches=self.adopted_switches, accounts=accounts,
-                    adopted_accounts=self.adopted_accounts or {})
+                    adopted_accounts=self.adopted_accounts or {},
+                    headroom_floor=headroom_floor,
+                    adopted_headroom_floor=self.adopted_headroom_floor)
 
 
 EMPTY = _Row({}, {}, written=0, adopted=0, adopted_digest="", sources={})
@@ -230,7 +260,7 @@ def _record(connection: sqlite3.Connection, machines: Path, *, pin: bool) -> Liv
     source = row.sources.get(path)
     pinned = pin or (source is not None and source.pinned)
     if (source is not None and source.key == key and source.pinned == pinned
-            and source.has_accounts):
+            and source.has_accounts and source.headroom_floor is not None):
         return row.live()
     config = _load(machines)
     if config is None:
@@ -239,7 +269,8 @@ def _record(connection: sqlite3.Connection, machines: Path, *, pin: bool) -> Liv
                for name, item in row.sources.items()}
     row = replace(row, written=row.written + 1,
                   sources={**sources, path: _Source(key, _switches(config), pinned,
-                                                    _account_switches(config))})
+                                                    _account_switches(config),
+                                                    config.headroom_floor)})
     _write(connection, row)
     return row.live()
 
@@ -263,10 +294,12 @@ def adopted(connection: sqlite3.Connection, machines: Path) -> tuple[Live, Machi
     written = found.written + (prior is None or prior.key != key)
     switches = _switches(config)
     accounts = _account_switches(config)
+    floor = config.headroom_floor
     kept = {name: item for name, item in found.sources.items() if item.pinned}
-    own = _Source(key, switches, prior is not None and prior.pinned, accounts)
+    own = _Source(key, switches, prior is not None and prior.pinned, accounts, floor)
     row = _Row(switches, accounts, written=written, adopted=written,
-               adopted_digest=_digest(switches, accounts), sources={**kept, path: own})
+               adopted_digest=_digest(switches, accounts, floor), sources={**kept, path: own},
+               adopted_headroom_floor=floor)
     _write(connection, row)
     return row.live(), config
 
@@ -358,11 +391,26 @@ def _parsed_accounts(plain: Mapping[str, Mapping]) -> dict[str, AccountSwitch]:
     }
 
 
-def _digest(switches: Mapping[str, Switch], accounts: Mapping[str, AccountSwitch]) -> str:
+def _parsed_floor(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    floor = float(value)
+    return floor if 0.0 <= floor < 1.0 else None
+
+
+def _digest(
+    switches: Mapping[str, Switch],
+    accounts: Mapping[str, AccountSwitch],
+    headroom_floor: float | None = None,
+) -> str:
     plain: dict = _plain(switches)
     accounts = _declared(accounts)
-    if accounts:
-        plain = {"devices": plain, "accounts": _plain_accounts(accounts)}
+    if accounts or headroom_floor:
+        plain = {"devices": plain}
+        if accounts:
+            plain["accounts"] = _plain_accounts(accounts)
+        if headroom_floor:
+            plain["headroom_floor"] = headroom_floor
     encoded = json.dumps(plain, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -407,23 +455,31 @@ def _read(connection: sqlite3.Connection) -> _Row | None:
     except sqlite3.OperationalError:
         account_row = None
     adopted_accounts = None
+    adopted_headroom_floor = None
     account_sources: dict = {}
     if account_row is not None:
         written_with_this_row = int(account_row[1]) == adopted
         if account_row[0] is not None and written_with_this_row:
             adopted_accounts = _parsed_accounts(json.loads(account_row[0]))
         account_sources = json.loads(account_row[2])
+        if written_with_this_row:
+            meta = account_sources.get(_ADOPTED_META_KEY)
+            if isinstance(meta, Mapping):
+                adopted_headroom_floor = _parsed_floor(meta.get("headroom_floor"))
     sources = {}
     for path, source in json.loads(row[4]).items():
         key = str(source["key"])
         entry = account_sources.get(path) or {}
-        found = entry.get("accounts") if entry.get("key") == key else None
+        same_key = entry.get("key") == key
+        found = entry.get("accounts") if same_key else None
+        floor = _parsed_floor(entry.get("headroom_floor")) if same_key else None
         sources[str(path)] = _Source(
             key, _parsed(source["switches"]), bool(source.get("pinned", False)),
             None if found is None else _parsed_accounts(found),
+            floor,
         )
     return _Row(_parsed(json.loads(row[0])), adopted_accounts, int(row[1]), adopted,
-                str(row[3]), sources)
+                str(row[3]), sources, adopted_headroom_floor=adopted_headroom_floor)
 
 
 def _seen(connection: sqlite3.Connection) -> dict[str, int]:
@@ -450,11 +506,16 @@ def _write(connection: sqlite3.Connection, row: _Row) -> None:
         (json.dumps(_plain(row.adopted_switches), separators=(",", ":")), row.written,
          row.adopted, row.adopted_digest, json.dumps(sources, separators=(",", ":"))),
     )
-    account_sources = {
-        path: {"key": source.key,
-               "accounts": None if source.accounts is None else _plain_accounts(source.accounts)}
+    account_sources: dict[str, dict] = {
+        path: {
+            "key": source.key,
+            "accounts": None if source.accounts is None else _plain_accounts(source.accounts),
+            **({} if source.headroom_floor is None else {"headroom_floor": source.headroom_floor}),
+        }
         for path, source in sorted(row.sources.items())
     }
+    if row.adopted_headroom_floor is not None:
+        account_sources[_ADOPTED_META_KEY] = {"headroom_floor": row.adopted_headroom_floor}
     adopted_accounts = (None if row.adopted_accounts is None
                         else json.dumps(_plain_accounts(row.adopted_accounts), separators=(",", ":")))
     connection.execute(

@@ -3,7 +3,66 @@
 The [checker](../scripts/qa_cursor_subscription.py) reads redacted JSON on stdin.
 It cannot launch work, verify the origin of receipts or authorize a route change.
 
-## One run, only with separate authorization
+## Direct CLI run (primary), only with separate authorization
+
+This path evaluates one direct cloud run using an existing personal sign-in.
+No native automation, webhook, separate API key or additional spend is required.
+The unified 2.0.25 CLI advertises `grok cloud send` with `--model`, `--message`
+(aliased by `-m` under `cloud send`, whereas top-level `-m` means model) and
+`--format json`, plus `cloud list` and `cloud get`, and lacks a `cloud stop`
+command. Always use unambiguous long flags (`--model`, `--message`, `--format`)
+so the model pin is never sent in the message slot. CLI availability alone
+establishes neither account coverage nor cancellation.
+
+1. Freeze a reviewed commit in an isolated disposable repository with an existing
+   GitHub connection. Record the full 40-character SHA. Check out that exact
+   reviewed revision on a named published branch identical to its remote, with a
+   clean working tree including no untracked files. Refuse dirty, unpushed,
+   detached, wrong-revision or unknown checkout states.
+2. Use the existing personal sign-in with no API-key override. Confirm verified
+   included-only spend protection for this model and cloud runs, covering
+   on-demand charges, paid credits and top-ups. Reopen the effective settings
+   and retain proof. A balance, alert or soft limit is insufficient.
+3. Confirm cloud eligibility for the account, confirm that no silent substitution
+   outside the approved Grok choices can occur (never Auto, a fallback or a new
+   key), and locate an attended remote stop control (such as the hosted run UI)
+   plus execution history, final itemized usage and private evidence export.
+4. Run `python3 scripts/qa_cursor_subscription.py select < "$private/plan.json"`
+   with `"transport": "direct-cli"`, `cli` controls and `checkout` facts (no
+   automation fields). **If any control, checkout condition or evidence source
+   is unavailable or unknown, stop before sending and record the gap privately.**
+5. Send one **fresh disposable message only** via
+   `grok cloud send --model '<pin>' --message '<message>' --format json` using
+   the exact approved Grok pin at the returned one-based rank for `<pin>` and
+   the reviewed disposable task for `<message>`, instructing the hosted run to
+   verify `git rev-parse HEAD` equals the frozen SHA before running the
+   [hosted control](#hosted-control). Keep `<message>` single-quoted as one
+   complete argument and never use `-m` here (under `grok cloud send`, `-m`
+   aliases `--message` rather than `--model`). Do not transfer or continue an
+   existing session, do not use any push or temporary-branch upload option (see
+   the [cloud-send guide](https://docs.grok.com/build/features/cloud-send)), and
+   never include private material, credentials, logs, identifiers, screenshots
+   or archives in the message or on GitHub.
+6. Because `grok cloud send` can return uncertain acceptance and the CLI has no
+   `cloud stop` command, inspect `cloud list`/`cloud get` and the attended
+   hosted stop control before taking any further action. Never retry or send a
+   duplicate message. On a mismatch, duplicate or timeout, stop the active run
+   from the attended remote control and confirm terminal cancellation in history.
+
+7. Reconcile the run with
+   `python3 scripts/qa_cursor_subscription.py audit < "$private/audit.json"`.
+   The report distinguishes `preflight`, `uncertain-acceptance`,
+   `hosted-completion` and `confirmed-remote-stop` (returning `blocked` on
+   violations or incomplete receipts). An uncertain send requires
+   reconciliation before any further action, and local exit status, stop
+   acknowledgements or requested model pins never prove remote termination or
+   the served model. Legacy automation receipts cannot verify a direct run.
+
+## Legacy native automation path, only with separate authorization
+
+Keep this path only when evaluating or reconciling a legacy native automation
+plan (omitting `transport` or setting `"transport": "automation"` without `cli`
+or `checkout`).
 
 1. Freeze a reviewed commit in an isolated disposable repository with an existing
    GitHub connection. Record the full SHA. Keep prompts, assignments, logs,
@@ -11,27 +70,21 @@ It cannot launch work, verify the origin of receipts or authorize a route change
 2. Use the existing personal sign-in. Match the account and normal subscription
    in billing and the private automation. On teams select **Run as Me**.
    Confirm an enforced stop at included usage for this model and cloud runs,
-   covering on-demand charges, paid credits and top-ups. Reopen the effective
-   settings and retain proof. A balance, alert or soft limit is insufficient.
+   covering on-demand charges, paid credits and top-ups.
 3. While inactive, keep one native GitHub **Push to branch** trigger scoped to
    the disposable branch outside a PR. Disable overlapping automations, schedules,
-   retries and publishing tools. Locate the active run's stop control. Confirm
+   retries and publishing tools. Locate the active run's stop control and confirm
    access to execution history, final itemized usage and private evidence export.
 4. Run `python3 scripts/qa_cursor_subscription.py select < "$private/plan.json"`.
    Pick the exact Grok variant at the returned one-based rank in the automation's
    model picker. Save and recheck the pin, identity and spend block.
-   **If any control or evidence source is unavailable, stop before activation
-   and record the missing control privately.** Never substitute Auto or a new key.
 5. In the private instructions require the checkout SHA to match before running
-   the [browser command](#hosted-control). Activate, push the frozen revision once
-   and disable the trigger immediately on delivery. Watch for repeats. On a
-   mismatch, duplicate or timeout, open each active agent run, choose stop or
-   cancel, and confirm terminal cancellation in history. Escalate an unconfirmed
-   stop to the operator. Disabling future triggers leaves active work to check.
-6. Reconcile one completed run with its final usage using
+   the [hosted control](#hosted-control). Activate, push the frozen revision once
+   and disable the trigger immediately on delivery. On a mismatch, duplicate or
+   timeout, cancel each active run and confirm terminal cancellation in history.
+6. Reconcile one completed run with
    `python3 scripts/qa_cursor_subscription.py audit < "$private/audit.json"`.
-   Leave the automation disabled. Missing proof blocks the pilot. Never retry
-   to fill a gap.
+   Leave the automation disabled.
 
 See the [automation guide](https://docs.grok.com/build/agents-window/cloud-agent/automations)
 for triggers, identity and model selection. Verify controls on the actual account.
@@ -64,14 +117,17 @@ as integers. The checker uses the [trial freshness window](../lib/qa_trial_readi
 of one hour, rejects future times and requires snapshot ≤ start ≤ receipts.
 Keep the original timestamps even if settlement is late.
 
-For `plan.json`, freeze the intended `account`, `head` and a strongest-first
-`ranking` of 1–16 distinct exact IDs approved for that subscription. Use the
-full lowercase `grok-` variant ID, including any distinguishing suffix. If
-settings cannot be identified uniquely, exclude the choice. The picker
-snapshot must cover the ranking. Mark absent variants unavailable.
+For direct CLI `plan.json`, set `"transport": "direct-cli"` and freeze the
+intended `account`, `head`, a strongest-first `ranking` of 1–16 distinct exact
+IDs approved for that subscription, the picker `snapshot`, `cli` controls and
+`checkout` boundary facts. Use the full lowercase `grok-` variant ID, including
+any distinguishing suffix. If settings cannot be identified uniquely, exclude
+the choice. The picker snapshot must cover the ranking. Mark absent variants
+unavailable. Omit all automation fields.
 
 ```json
 {
+  "transport": "direct-cli",
   "account": "aaaaaaaaaaaaaaaa", "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   "ranking": ["grok-2-example", "grok-10-example"],
   "snapshot": {
@@ -81,26 +137,62 @@ snapshot must cover the ranking. Mark absent variants unavailable.
       {"model": "grok-2-example", "kind": "pin", "available": true, "included": false},
       {"model": "grok-10-example", "kind": "pin", "available": true, "included": true}
     ]
+  },
+  "cli": {
+    "remote_stop_attended": true, "api_key_override": false,
+    "substitution_blocked": true, "cloud_eligible": true
+  },
+  "checkout": {
+    "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "branch": "qa/disposable-1",
+    "detached": false, "published": true,
+    "remote_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "dirty": false, "untracked": false
   }
 }
 ```
 
 These names and times are synthetic. Only a confirmed exact option gets
 `kind: pin`. Mark aliases and unknowns accordingly. Record explicit inclusion
-for this cloud use. The example selects `rank-2` at the snapshot time.
+for this cloud use. The example selects `rank-2` at the snapshot time with
+`transport: direct-cli` and `phase: preflight`. Omitting `transport` (or
+setting `"transport": "automation"` without `cli` or `checkout`) runs the
+legacy automation preflight check.
 
-For `audit.json`, extend the unchanged plan with these objects. Copy each
-binding from the corresponding observation. Never infer a missing binding
-from the plan. See the [executable fixture](../tests/test_qa_cursor_subscription.py)
-for a complete example.
+| Object | Required fields and refusal categories |
+| --- | --- |
+| `cli` | Exact boolean keys: `api_key_override` (`false`, else `api-key-override`), `substitution_blocked` (`true`, else `substitution-risk`), `cloud_eligible` (`true`, else `cloud-ineligible`), `remote_stop_attended` (`true`, else `stop-unattended`). Unknown keys or missing `cli` return `invalid-input`. |
+| `checkout` | Exact keys: `head` and `remote_head` (both equal to the frozen 40-char `head`), named `branch` (never empty, `HEAD` or `unknown`), `detached` (`false`), `published` (`true`), `dirty` (`false`) and `untracked` (`false`). Any dirty, unpushed, detached, wrong-revision, missing or unknown state returns `checkout-unsafe`; extra keys return `invalid-input`. |
+
+For direct-CLI `audit.json` (`"transport": "direct-cli"`), extend the unchanged
+direct-CLI plan with `send` and either transport-bound completion receipts
+(`run`, `serving`, `billing`, `browser`, `retained`) or an attended remote
+`stop` receipt alongside `run` (`completed: false`). Every direct-CLI receipt
+(`run`, `serving`, `billing`, `browser`, `retained`, `stop`) must carry
+`"transport": "direct-cli"`. Legacy automation `audit.json` (omitting
+`transport` or setting `"transport": "automation"` without `cli`, `checkout`,
+`send` or `stop`) remains readable and verifiable as `"transport": "automation"`
+without upgrading it to direct-CLI proof; legacy receipts omit per-receipt
+`transport` and crossed receipts fail in both directions. Copy each binding
+from the corresponding observation. Never infer a missing binding from the
+plan. See the [executable fixture](../tests/test_qa_cursor_subscription.py) for
+complete examples.
+
+| Lifecycle `phase` | Requirements and behavior |
+| --- | --- |
+| `preflight` | Valid direct-CLI preflight with no `send`, `stop`, `run`, `serving`, `billing`, `browser` or `retained`. `reconciliation` is `not-required`; `pilot` stays `blocked`. |
+| `uncertain-acceptance` | `send.outcome` is `uncertain` with `reconciled: false`. `reconciliation` is `required`, `pilot` stays `blocked`, and any `run` or `stop` action taken before reconciliation fails (`hosted: failed`, `remote_stop: failed`). |
+| `hosted-completion` | Reconciled `send` (`outcome: accepted` or `outcome: uncertain` with `reconciled: true`), `duplicate_send: false`, `auto_retry: false`, no `stop`, and verified transport-bound `run` (`completed: true`), `serving`, `billing`, `browser` and `retained`. Exit 0 (`pilot: verified`), with `defect_detection: unscored` and `automatic_cutover: blocked`. |
+| `confirmed-remote-stop` | Reconciled `send`, `duplicate_send: false`, `auto_retry: false`, direct-CLI `run` (`completed: false`), and matching `stop` with `attended: true` and `remote_terminal_confirmed: true`. Sets `remote_stop: verified` while keeping `pilot: blocked`, `automatic_cutover: blocked` and `production.confirmed_cancellation: unverified`. |
 
 | Object | Fields and source |
 | --- | --- |
-| `run` | Hosted history supplies `run_id`, `account`, checked-out `head`, `environment`, `started_at`, `platform` (`cursor-cloud`), `personal` and `completed` (true), saved `selected` ID and total delivery `count` (1). |
-| `serving` | Include `run_id`, `account`, `head`, `recorded_at`, `environment`, `source` (`execution`), `complete` (true) and `models`, the complete list of actually served IDs. A request, agent assertion or partial history cannot supply this receipt. |
-| `billing` | Include `run_id`, `account`, `head`, `recorded_at`, `final` (true), `category` (`included`) and gross `paid_credit_debit` and `new_charges` in integer minimum units. Both must be zero without rounding or netting refunds. |
-| `browser` | Hosted export supplies `run_id`, `account`, `head`, `recorded_at`, `environment`, `platform` (`cursor-cloud`) and `archive_sha256`. |
-| `retained` | Retained copy supplies `run_id`, independently computed `archive_sha256` and the full `summary` JSON object. |
+| `send` | Direct CLI only. Exact keys: `outcome` (`accepted` or `uncertain`), `requested_model` (must match the selected pin for completion; never proves served model), integer `local_exit` (never proves remote acceptance, termination or served model), and booleans `reconciled`, `duplicate_send` (`false`) and `auto_retry` (`false`). `duplicate_send: true` or `auto_retry: true` fails `hosted`, records `production.duplicate_delivery: failed` and blocks `pilot`. |
+| `stop` | Direct CLI only. Exact keys: `run_id`, `account`, `head`, `transport` (`direct-cli`), fresh `recorded_at >= run.started_at`, `attended` (`true`), boolean `ack`, `remote_terminal_confirmed` (`true`) and integer `local_exit`. Neither `ack: true` nor `local_exit: 0` proves remote termination without `remote_terminal_confirmed: true`. |
+| `run` | Hosted history supplies `run_id`, `account`, checked-out `head`, `environment`, `started_at`, `platform` (`cursor-cloud`), `personal` (true), `completed` (`true` for completion; `false` for `confirmed-remote-stop`), saved `selected` ID and total delivery `count` (1), plus `transport: direct-cli` for direct-CLI audits. |
+| `serving` | Include `run_id`, `account`, `head`, `recorded_at`, `environment`, `source` (`execution`), `complete` (true) and `models`, the complete list of actually served IDs, plus `transport: direct-cli` for direct-CLI audits. A request, agent assertion, requested pin or partial history cannot supply this receipt. |
+| `billing` | Include `run_id`, `account`, `head`, `recorded_at`, `final` (true), `category` (`included`) and gross `paid_credit_debit` and `new_charges` in integer minimum units, plus `transport: direct-cli` for direct-CLI audits. Both must be zero without rounding or netting refunds. |
+| `browser` | Hosted export supplies `run_id`, `account`, `head`, `recorded_at`, `environment`, `platform` (`cursor-cloud`) and `archive_sha256`, plus `transport: direct-cli` for direct-CLI audits. |
+| `retained` | Retained copy supplies `run_id`, independently computed `archive_sha256` and the full `summary` JSON object, plus `transport: direct-cli` for direct-CLI audits. |
 
 Exit 0 indicates a selection or a verified pilot for the requested command.
 Exit 2 means blocked. The report exposes only rank and fixed categories.

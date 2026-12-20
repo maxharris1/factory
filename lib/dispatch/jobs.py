@@ -503,7 +503,7 @@ class JobsMixin:
         return waiting
 
     def _account_held(self) -> Callable[[Job], bool]:
-        config = getattr(self.devices, "config", None)
+        config = self._placement_config()
         if config is None:
             return lambda job: False
         with self.queue.connect() as connection:
@@ -540,7 +540,7 @@ class JobsMixin:
         }
 
     def _guards(self, ticket: TrackedTicket) -> Callable[[str], GuardFacts] | None:
-        config = getattr(self.devices, "config", None)
+        config = self._placement_config()
         if config is None:
             return None
         allowed = self._pins().get(ticket.repo.lower())
