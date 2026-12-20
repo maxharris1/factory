@@ -71,8 +71,8 @@ def passing_checks():
     return (check("scan-count", SCAN), check("offline-sync", SYNC))
 
 
-def spec(checks=(), *, head=HEAD, merged=("scanner", "syncer"), history=()):
-    return AcceptanceSpec(initiative(), head, tuple(merged), slice_evidence(), tuple(checks), tuple(history))
+def spec(checks=(), *, head=HEAD, merged=("scanner", "syncer"), history=(), slice_evidence=slice_evidence()):
+    return AcceptanceSpec(initiative(), head, tuple(merged), slice_evidence, tuple(checks), tuple(history))
 
 
 def issue(number, state="closed", reason="completed"):
@@ -136,8 +136,18 @@ def test_merged_child_counts_as_done_while_its_issue_is_still_open():
             "failed",
             {"scan-count": ("satisfied", "satisfied"), "offline-sync": ("satisfied", "failed")},
         ),
-        (passing_checks(), {"merged": ("scanner",)}, "pending", {}),
-        (passing_checks(), {"head": None}, "missing_proof", {}),
+        (
+            passing_checks(),
+            {"merged": ("scanner",)},
+            "pending",
+            {"scan-count": ("satisfied", "satisfied"), "offline-sync": ("satisfied", "satisfied")},
+        ),
+        (
+            passing_checks(),
+            {"head": None},
+            "missing_proof",
+            {"scan-count": ("satisfied", "missing"), "offline-sync": ("satisfied", "missing")},
+        ),
     ],
     ids=["no-integrated-check", "passing", "one-failing", "unmerged-slice", "no-composed-head"],
 )
@@ -150,6 +160,80 @@ def test_implementation_complete_is_separate_from_verification_at_composed_head(
     assert row.implementation.tracker == "closed/completed"
     assert row.verification == verification
     assert statuses(row) == obligations
+
+
+@pytest.mark.parametrize(
+    ("sync_checks", "spec_fields", "reasons", "verification"),
+    [
+        ((), {}, ("missing", "unobserved"), "missing_proof"),
+        ((), {"slice_evidence": slice_evidence()[:1]}, ("missing",), "missing_proof"),
+        ((check("offline-sync", SYNC, head=OLD_HEAD),), {}, ("stale",), "missing_proof"),
+        ((check("offline-sync", SYNC, expires_at=NOW),), {}, ("stale",), "missing_proof"),
+        ((check("offline-sync", SYNC, status="unverified"),), {}, ("unverified",), "missing_proof"),
+        ((check("offline-sync", SYNC, issue_key=TICKETS["syncer"]),), {}, ("foreign", "stale"), "missing_proof"),
+        ((check("offline-sync", SYNC, issue_key="other@acceptance"),), {}, ("foreign", "stale"), "missing_proof"),
+        ((check("offline-sync", SYNC),), {"merged": ("scanner",)}, ("pending",), "pending"),
+    ],
+    ids=[
+        "missing-unobserved-step",
+        "missing-no-slice-proof",
+        "stale-head",
+        "stale-expired",
+        "unverified",
+        "foreign-slice-receipt",
+        "foreign-initiative-receipt",
+        "pending-work",
+    ],
+)
+def test_evidence_gap_stays_explicit_and_in_denominator(sync_checks, spec_fields, reasons, verification):
+    row = report(promise((check("scan-count", SCAN), *sync_checks), **spec_fields), now=NOW)
+
+    assert row.verification == verification
+    assert {o.outcome_id: o.reasons for o in row.obligations} == {"scan-count": (), "offline-sync": reasons}
+    assert (row.verified_obligations, len(row.obligations)) == (1, 2)
+
+
+def test_row_without_composed_head_keeps_every_obligation_missing():
+    row = report(promise(passing_checks(), head=None, merged=("scanner",)), now=NOW)
+
+    assert row.verification == "pending"
+    assert {o.outcome_id: o.reasons for o in row.obligations} == {
+        "scan-count": ("missing", "unobserved"),
+        "offline-sync": ("missing", "pending", "unobserved"),
+    }
+    assert all(o.status == "missing" and o.checked_head is None for o in row.obligations)
+    assert (row.verified_obligations, len(row.obligations)) == (0, 2)
+
+
+def test_foreign_receipt_only_marks_its_outcome_and_proof_without_a_head():
+    item = promise((check("scan-count", SYNC, issue_key="other@acceptance"),), head=None)
+    scan, sync = item.spec.initiative.outcomes
+    expanded = replace(item.spec.initiative, outcomes=(replace(scan, proof_ids=("scan", "sync")), sync))
+
+    row = report(replace(item, spec=replace(item.spec, initiative=expanded)), now=NOW)
+
+    assert {(o.outcome_id, o.proof_id): o.reasons for o in row.obligations} == {
+        ("scan-count", "scan"): ("missing", "unobserved"),
+        ("scan-count", "sync"): ("foreign", "missing"),
+        ("offline-sync", "sync"): ("missing", "unobserved"),
+    }
+    assert (row.verified_obligations, len(row.obligations)) == (0, 3)
+
+
+def test_full_current_independent_evidence_clears_every_reason():
+    gaps = (check("scan-count", SCAN, head=OLD_HEAD), check("offline-sync", SYNC, issue_key=TICKETS["syncer"]))
+    pending = report(promise(gaps, merged=("scanner",)), now=NOW)
+    full = report(promise((*gaps, *passing_checks())), now=NOW)
+
+    assert pending.verification == "pending"
+    assert {o.outcome_id: o.reasons for o in pending.obligations} == {
+        "scan-count": ("stale",),
+        "offline-sync": ("foreign", "pending", "stale"),
+    }
+    assert (pending.verified_obligations, len(pending.obligations)) == (0, 2)
+    assert full.verification == "verified"
+    assert all(o.reasons == () for o in full.obligations)
+    assert (full.verified_obligations, len(full.obligations)) == (2, 2)
 
 
 def test_obligation_rows_carry_the_checked_head_and_owner():
@@ -430,6 +514,7 @@ def test_conflict_verdict_without_transition_run_still_emits_contradiction():
 
     assert row.verification == "failed"
     assert statuses(row)["offline-sync"] == ("satisfied", "conflict")
+    assert row.obligations[1].reasons == ("conflict",)
     assert row.contradictions == (
         Contradiction(
             kind="transition",
@@ -444,6 +529,16 @@ def test_conflict_verdict_without_transition_run_still_emits_contradiction():
             finding=None,
         ),
     )
+
+
+def test_failed_transition_stays_visible_while_owner_is_pending():
+    checks = (check("scan-count", SCAN), check("offline-sync", SYNC, passed=False))
+    row = report(promise(checks, merged=("scanner",)), now=NOW)
+
+    assert row.verification == "pending"
+    assert row.obligations[1].reasons == ("failed", "pending")
+    assert (row.verified_obligations, len(row.obligations)) == (1, 2)
+    assert [(c.kind, c.proof_id) for c in row.contradictions] == [("transition", "sync")]
 
 
 def test_transition_for_unknown_obligation_raises():
