@@ -1436,3 +1436,399 @@ def test_import_rejects_missing_source_bytes(tmp_path, offline):
     for bad_entry in bad_proof_entries:
         with pytest.raises(Refused, match="^missing-source-bytes$"):
             journey_exchange._validate_proofs({**valid_proofs, ref0: bad_entry}, required_refs=valid_refs)
+
+
+def _full_submission_envelope(
+    verified: journey_exchange.VerifiedAssignment,
+    *,
+    attempts: tuple[int, ...] = (1,),
+    grouped_digests: bool = True,
+    packet_sha256: str | None = "DEFAULT",
+    verifier: str | None = None,
+    assignment_id: str | None = None,
+) -> dict[str, object]:
+    envelope = _valid_envelope(
+        verified,
+        verifier=verifier,
+        assignment_id=assignment_id,
+        packet_sha256=packet_sha256,
+    )
+    runs, proofs, _ = _valid_runs_and_proofs(
+        verified,
+        attempts=attempts,
+        grouped_digests=grouped_digests,
+    )
+    for obs in envelope["report"]["observations"]:
+        for ref in obs["proof"]:
+            if ref not in proofs:
+                proofs[ref] = _proof_entry(f"obs-proof:{ref}".encode("utf-8"), grouped=grouped_digests)
+    envelope["runs"] = runs
+    envelope["proofs"] = proofs
+    return envelope
+
+
+def _collect_keys(value: object) -> set[str]:
+    keys: set[str] = set()
+    if isinstance(value, Mapping):
+        for k, child in value.items():
+            if isinstance(k, str):
+                keys.add(k.casefold())
+            keys.update(_collect_keys(child))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            keys.update(_collect_keys(item))
+    return keys
+
+
+def test_import_binds_full_submission_and_cli_summary(tmp_path, offline, capsys):
+    ctx = _exported(tmp_path)
+    batch_file = tmp_path / "batch.json"
+    batch_file.write_text(json.dumps(ctx["raw"], sort_keys=True), encoding="utf-8")
+
+    for idx, record in enumerate(ctx["sealed"]["assignments"]):
+        assignment_id = record["assignment_id"]
+        verified = journey_exchange.verify_assignment(
+            ctx["batch"],
+            checkout=ctx["checkout"],
+            out_dir=ctx["out_dir"],
+            assignment_id=assignment_id,
+            rehearsal=True,
+            verify_skill=ctx["verify_skill"],
+        )
+        envelope = _full_submission_envelope(
+            verified,
+            attempts=(1, 2) if idx == 0 else (1,),
+            grouped_digests=(idx == 0),
+            packet_sha256="DEFAULT" if idx == 0 else None,
+        )
+
+        bound = journey_exchange.bind_submission(
+            ctx["batch"],
+            checkout=ctx["checkout"],
+            out_dir=ctx["out_dir"],
+            envelope=envelope,
+            rehearsal=True,
+            expected_assignment_id=assignment_id if idx == 0 else None,
+            verify_skill=ctx["verify_skill"],
+        )
+        assert isinstance(bound, journey_exchange.BoundSubmission)
+        assert bound.assignment_id == assignment_id
+        assert bound.project == PROJECT
+        assert bound.repo == "acme/shop"
+        assert bound.base == verified.entry.candidate.base
+        assert bound.head == verified.entry.candidate.head
+        assert bound.verifier == "ver-1"
+        assert bound.report.case == verified.view.case_ref
+        assert len(bound.runs) == len(envelope["runs"])
+        assert dict(bound.target_digests) == {
+            spec["role"]: spec["source_digest"] for spec in verified.targets.values()
+        }
+        expected_refs = {
+            *(ref for obs in bound.report.observations for ref in obs.proof),
+            *(step.proof for run in bound.runs for step in run.steps),
+        }
+        assert set(bound.proofs) == expected_refs == set(bound.proof_digests)
+        for ref in expected_refs:
+            assert bound.proof_digests[ref] == journey_verify._group_hex(
+                hashlib.sha256(bound.proofs[ref]).hexdigest()
+            )
+
+        with pytest.raises(AttributeError):
+            bound.verifier = "other"
+        with pytest.raises(TypeError):
+            bound.target_digests["base"] = "0" * 64
+        with pytest.raises(TypeError):
+            bound.proofs["extra.png"] = b"x"
+        with pytest.raises(TypeError):
+            bound.proof_digests["extra.png"] = "0" * 64
+
+        if idx == 0:
+            raw_pkt_env = {**envelope, "packet_sha256": record["packet_sha256"].replace(":", "").upper()}
+            bound_raw = journey_exchange.bind_submission(
+                ctx["batch"],
+                checkout=ctx["checkout"],
+                out_dir=ctx["out_dir"],
+                envelope=raw_pkt_env,
+                rehearsal=True,
+                verify_skill=ctx["verify_skill"],
+            )
+            assert bound_raw.assignment_id == assignment_id
+
+        return_file = tmp_path / f"return-{idx}.json"
+        return_file.write_text(json.dumps(envelope, sort_keys=True), encoding="utf-8")
+        argv = [
+            "import",
+            "--batch", str(batch_file),
+            "--checkout", str(ctx["checkout"]),
+            "--out", str(ctx["out_dir"]),
+            "--return", str(return_file),
+            "--rehearsal",
+            "--verify-skill", "skills/verify-shop/SKILL.md",
+        ]
+        if idx == 0:
+            argv.extend(["--assignment", assignment_id])
+        rc = journey_exchange.main(argv)
+        assert rc == 0
+        captured = capsys.readouterr()
+        assert captured.err == ""
+        check_output(captured.out)
+        assert not _UNGROUPED_HEX.search(captured.out)
+        assert str(tmp_path) not in captured.out
+        assert "Cart item details appeared." not in captured.out
+        assert "Observed step 1 cleanly." not in captured.out
+        for proof_entry in envelope["proofs"].values():
+            assert proof_entry["content_base64"] not in captured.out
+
+        summary = json.loads(captured.out)
+        assert summary == journey_exchange.bound_to_record(bound)
+        assert not (_collect_keys(summary) & journey_exchange._SELF_REPORT_KEYS)
+        assert summary["version"] == journey_exchange.EXCHANGE_VERSION
+        assert summary["mode"] == "offline-rehearsal"
+        assert summary["rehearsal"] is True
+        assert summary["assignment_id"] == assignment_id
+        assert summary["project"] == PROJECT
+        assert summary["repo"] == "acme/shop"
+        assert summary["parent"] == record["parent"]
+        assert summary["journey"] == record["journey"]
+        assert summary["event_id"] == record["event_id"]
+        assert summary["protocol"] == record["protocol"]
+        assert summary["case_id"] == record["case_id"]
+        assert summary["verifier"] == "ver-1"
+        assert summary["builder"] == record["builder"]
+        assert summary["base"] == record["base"]
+        assert summary["head"] == record["head"]
+        assert summary["packet_sha256"] == record["packet_sha256"]
+        assert summary["verify_skill_digest"] == record["verify_skill_digest"]
+        assert list(summary["targets"].keys()) == ["base", "head"]
+        assert summary["targets"] == dict(bound.target_digests)
+        assert summary["report"] == {
+            "case": bound.report.case,
+            "observations": len(bound.report.observations),
+            "missing": len(bound.report.missing),
+            "advisory": len(bound.report.advisory),
+            "dependencies": {"db": "real", "mail": "simulated"},
+        }
+        assert len(summary["runs"]) == len(bound.runs)
+        for run_row, run in zip(summary["runs"], bound.runs, strict=True):
+            assert run_row == {
+                "target": run.target,
+                "role": run.role,
+                "revision": journey_verify._group_hex(run.revision),
+                "source_digest": run.source_digest,
+                "arm_ref": run.arm_ref,
+                "arm_id": run.arm_id,
+                "arm_role": run.arm_role,
+                "attempt": run.attempt,
+                "steps": len(run.steps),
+                "failed_steps": sum(1 for step in run.steps if step.failed),
+                "proofs": [step.proof for step in run.steps],
+            }
+        assert list(summary["proofs"].keys()) == sorted(bound.proofs)
+        for ref, meta in summary["proofs"].items():
+            assert meta == {"sha256": bound.proof_digests[ref], "bytes": len(bound.proofs[ref])}
+
+
+def test_import_bind_rejects_control_swapped_missing_and_self_report(tmp_path, offline, capsys):
+    ctx = _exported(tmp_path)
+    batch_file = tmp_path / "batch.json"
+    batch_file.write_text(json.dumps(ctx["raw"], sort_keys=True), encoding="utf-8")
+
+    first_rec, second_rec = ctx["sealed"]["assignments"]
+    first_id, second_id = first_rec["assignment_id"], second_rec["assignment_id"]
+    first_v = journey_exchange.verify_assignment(
+        ctx["batch"], checkout=ctx["checkout"], out_dir=ctx["out_dir"],
+        assignment_id=first_id, rehearsal=True, verify_skill=ctx["verify_skill"],
+    )
+    second_v = journey_exchange.verify_assignment(
+        ctx["batch"], checkout=ctx["checkout"], out_dir=ctx["out_dir"],
+        assignment_id=second_id, rehearsal=True, verify_skill=ctx["verify_skill"],
+    )
+    first_env = _full_submission_envelope(first_v)
+    second_env = _full_submission_envelope(second_v)
+
+    def _bind(env, *, expected_id=first_id, batch=ctx["batch"], rehearsal=True, verify_skill=ctx["verify_skill"]):
+        return journey_exchange.bind_submission(
+            batch,
+            checkout=ctx["checkout"],
+            out_dir=ctx["out_dir"],
+            envelope=env,
+            rehearsal=rehearsal,
+            expected_assignment_id=expected_id,
+            verify_skill=verify_skill,
+        )
+
+    def _clone(env=first_env):
+        return json.loads(json.dumps(env))
+
+    with pytest.raises(Refused, match="^rehearsal-required$"):
+        _bind(first_env, rehearsal=False)
+    assert journey_exchange.main([
+        "import",
+        "--batch", str(tmp_path / "missing-batch.json"),
+        "--checkout", str(ctx["checkout"]),
+        "--out", str(ctx["out_dir"]),
+        "--return", str(tmp_path / "missing-return.json"),
+    ]) == 2
+    assert capsys.readouterr().err.strip() == "refused: rehearsal-required"
+
+    control_batch = journey_verify.load_batch(json.dumps(journey_verify.build_control_batch()))
+    with pytest.raises(Refused, match="^synthetic-control$"):
+        _bind(first_env, batch=control_batch)
+    control_results = journey_verify.run_batch(
+        control_batch,
+        out_dir=tmp_path / "control-run",
+        rehearsal=True,
+    )
+    for bad_control_env in (
+        control_results,
+        {"project": journey_verify.CONTROL_PROJECT},
+        {"provenance": {"scope": "control"}},
+    ):
+        with pytest.raises(Refused, match="^synthetic-control$"):
+            _bind(bad_control_env)
+        with pytest.raises(Refused, match="^synthetic-control$"):
+            _bind(bad_control_env, expected_id=None)
+    control_file = tmp_path / "control-results.json"
+    control_file.write_text(json.dumps(control_results), encoding="utf-8")
+    assert journey_exchange.main([
+        "import",
+        "--batch", str(batch_file),
+        "--checkout", str(ctx["checkout"]),
+        "--out", str(ctx["out_dir"]),
+        "--return", str(control_file),
+        "--rehearsal",
+        "--verify-skill", "skills/verify-shop/SKILL.md",
+    ]) == 2
+    assert capsys.readouterr().err.strip() == "refused: synthetic-control"
+
+    with pytest.raises(Refused, match="^self-report$"):
+        _bind({**_clone(), "verifier": "BUILD-1"})
+    for mutate_sr in (
+        lambda e: e.__setitem__("verdict", "pass"),
+        lambda e: e["report"].__setitem__("score", 1),
+        lambda e: e["runs"][0]["before"].__setitem__("grade", "A"),
+        lambda e: e["proofs"]["shots/end.png"].__setitem__("credit", True),
+    ):
+        bad = _clone()
+        mutate_sr(bad)
+        with pytest.raises(Refused, match="^self-report$"):
+            _bind(bad)
+
+    with pytest.raises(Refused, match="^unassigned-verifier$"):
+        _bind({**_clone(), "verifier": "ver-other"})
+
+    swapped_with_credit = _clone(second_env)
+    swapped_with_credit["report"]["dependencies"] = {"db": "real", "credit": "simulated"}
+    with pytest.raises(Refused, match="^swapped-submission$"):
+        _bind(swapped_with_credit, expected_id=first_id)
+
+    for sibling_pkt in (second_rec["packet_sha256"], second_rec["packet_sha256"].replace(":", "")):
+        with pytest.raises(Refused, match="^swapped-submission$"):
+            _bind({**_clone(), "packet_sha256": sibling_pkt})
+
+    swapped_case = _clone()
+    swapped_case["report"]["case"] = second_v.view.case_ref
+    with pytest.raises(Refused, match="^swapped-submission$"):
+        _bind(swapped_case)
+
+    swapped_target = _clone()
+    swapped_target["runs"][0]["source_digest"] = first_v.targets["target-b"]["source_digest"]
+    with pytest.raises(Refused, match="^swapped-submission$"):
+        _bind(swapped_target)
+
+    second_head_digest = next(
+        spec["source_digest"] for spec in second_v.targets.values() if spec["role"] == "head"
+    )
+    first_head_label = next(
+        label for label, spec in first_v.targets.items() if spec["role"] == "head"
+    )
+    swapped_sibling_digest = _clone()
+    next(r for r in swapped_sibling_digest["runs"] if r["target"] == first_head_label)["source_digest"] = second_head_digest
+    with pytest.raises(Refused, match="^swapped-submission$"):
+        _bind(swapped_sibling_digest)
+
+    swapped_arm = _clone()
+    arm_a, arm_b = first_v.blinded_plan.challenge.arms[:2]
+    run_a = next(r for r in swapped_arm["runs"] if r["arm"] == arm_a.id)
+    run_b = next(r for r in swapped_arm["runs"] if r["arm"] == arm_b.id)
+    run_a["steps"] = json.loads(json.dumps(run_b["steps"]))
+    with pytest.raises(Refused, match="^swapped-submission$"):
+        _bind(swapped_arm)
+
+    with pytest.raises(Refused, match="^changed-inputs$"):
+        _bind({**_clone(), "packet_sha256": "0" * 64})
+    with pytest.raises(Refused, match="^changed-inputs$"):
+        _bind(first_env, verify_skill=None)
+
+    for mutate_missing in (
+        lambda e: e.pop("runs"),
+        lambda e: e.__setitem__("runs", []),
+        lambda e: e.pop("proofs"),
+        lambda e: e.__setitem__("proofs", {}),
+        lambda e: e["proofs"].pop("shots/end.png"),
+        lambda e: e["proofs"].pop(e["runs"][0]["steps"][0]["proof"]),
+        lambda e: e["proofs"]["shots/end.png"].__setitem__("content_base64", "not!b64"),
+        lambda e: e["proofs"]["shots/end.png"].__setitem__("sha256", "0" * 64),
+    ):
+        bad = _clone()
+        mutate_missing(bad)
+        with pytest.raises(Refused, match="^missing-source-bytes$"):
+            _bind(bad)
+
+    for bad_case in ("", "   ", None, 123):
+        bad = _clone()
+        if bad_case is None:
+            bad["report"].pop("case")
+        else:
+            bad["report"]["case"] = bad_case
+        with pytest.raises(Refused, match="^invalid-report$"):
+            _bind(bad)
+    with pytest.raises(Refused, match="^invalid-report$"):
+        _bind({**_clone(), "report": []})
+
+    with pytest.raises(Refused, match="^invalid-envelope$"):
+        _bind(["not-a-mapping"])
+    for bad_asg in (None, "", "   ", 123):
+        bad = _clone()
+        if bad_asg is None:
+            bad.pop("assignment_id")
+        else:
+            bad["assignment_id"] = bad_asg
+        with pytest.raises(Refused, match="^invalid-envelope$"):
+            _bind(bad, expected_id=first_id)
+        with pytest.raises(Refused, match="^invalid-envelope$"):
+            _bind(bad, expected_id=None)
+
+    for idx, raw_text in enumerate((
+        '{"assignment_id": "a", "assignment_id": "b"}',
+        '{"assignment_id": "a", "x": NaN}',
+        '{"assignment_id": "a", "x": 1e999}',
+        "{not-json",
+        "[]",
+    )):
+        bad_file = tmp_path / f"bad-return-{idx}.json"
+        bad_file.write_text(raw_text, encoding="utf-8")
+        assert journey_exchange.main([
+            "import",
+            "--batch", str(batch_file),
+            "--checkout", str(ctx["checkout"]),
+            "--out", str(ctx["out_dir"]),
+            "--return", str(bad_file),
+            "--rehearsal",
+            "--verify-skill", "skills/verify-shop/SKILL.md",
+        ]) == 2
+        assert capsys.readouterr().err.strip() == "refused: invalid-envelope"
+
+    invalid_utf8 = tmp_path / "bad-utf8.json"
+    invalid_utf8.write_bytes(b"\xff\xfe")
+    for unreadable_path in (tmp_path / "does-not-exist.json", invalid_utf8):
+        assert journey_exchange.main([
+            "import",
+            "--batch", str(batch_file),
+            "--checkout", str(ctx["checkout"]),
+            "--out", str(ctx["out_dir"]),
+            "--return", str(unreadable_path),
+            "--rehearsal",
+            "--verify-skill", "skills/verify-shop/SKILL.md",
+        ]) == 2
+        assert capsys.readouterr().err.strip() == "refused: unreadable"
