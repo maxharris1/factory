@@ -520,6 +520,83 @@ def _issue_by_number(data: dict, number: int) -> dict:
     return next(issue for issue in data["issues"] if issue["number"] == number)
 
 
+def test_metadata_accepts_pr_slice_and_comment_fields(run):
+    data = _nested_split_export()
+    leaf = _issue_by_number(data, 4)
+    leaf.update(pr={"number": 77, "merged_at": "2026-11-30T12:00:01Z"}, slice_id="slice-banner-view")
+    leaf["comments"][0].update(pr_number=77, base="cd34" * 10)
+    other = _issue_by_number(data, 5)
+    other.update(pr=None, slice_id=None)
+    other["comments"][0].update(pr_number=None, base=None)
+
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    assert json.loads(out)["provenance"]["as_of_excluded"] == 0
+    filtered, excluded = report.apply_as_of(data, _AS_OF)
+    assert _issue_by_number(filtered, 4)["pr"] == {"number": 77, "merged_at": None}
+    assert excluded == 1
+    code, out, err = run(data, "--as-of", _AS_OF)
+    assert (code, err) == (0, "")
+    assert json.loads(out)["provenance"]["as_of_excluded"] == 1
+
+
+@pytest.mark.parametrize("field,value,reason", [
+    ("pr", 7, "invalid-export"),
+    ("pr", {"number": 7, "extra": 1}, "invalid-export"),
+    ("pr", {}, "invalid-export"),
+    ("pr", {"number": 0}, "invalid-export"),
+    ("pr", {"number": True}, "invalid-export"),
+    ("pr", {"number": "7"}, "invalid-export"),
+    ("pr", {"number": 7, "merged_at": None}, "invalid-timestamp"),
+    ("pr", {"number": 7, "merged_at": "yesterday"}, "invalid-timestamp"),
+    ("slice_id", "", "invalid-export"),
+    ("slice_id", " ", "invalid-export"),
+    ("slice_id", 5, "invalid-export"),
+    ("pr_number", 0, "invalid-export"),
+    ("pr_number", True, "invalid-export"),
+    ("pr_number", "12", "invalid-export"),
+    ("base", "main", "invalid-export"),
+    ("base", "abc1234", "invalid-export"),
+    ("base", "a" * 64, "invalid-export"),
+    ("base", "g" * 40, "invalid-export"),
+    ("base", 7, "invalid-export"),
+    ("base", "A" * 40, "unsafe-input"),
+    ("base", "a" * 39, "unsafe-input"),
+])
+def test_metadata_refuses_invalid_fields(run, field, value, reason):
+    data = _export()
+    issue = data["issues"][0]
+    record = issue if field in ("pr", "slice_id") else issue["comments"][0]
+    record[field] = value
+    assert run(data) == (2, "", f"refused: {reason}\n")
+
+
+def test_split_trace_canonical_comment_sources(run):
+    data = _nested_split_export()
+    _issue_by_number(data, 1)["comments"][0]["pr_number"] = 66
+    _issue_by_number(data, 2)["pr"] = {"number": 70}
+    leaf = _issue_by_number(data, 4)
+    leaf["pr"] = {"number": 76}
+    leaf["comments"][0]["pr_number"] = 77
+
+    code, out, err = run(data)
+    assert (code, err) == (0, "")
+    trace = json.loads(out)["trace"]
+    assert trace["first_gap"] is None
+    assert [(s["issue"], s["stage"], s["source"]) for s in trace["steps"] if s["stage"] != "intake"] == [
+        (1, "split", "issue#1"),
+        (1, "plan", "pr#66#comment-10"),
+        (2, "split", "pr#66#comment-10"),
+        (2, "plan", "issue#2#comment-20"),
+        (3, "split", "pr#66#comment-10"),
+        (3, "ready", "issue#3#comment-103"),
+        (4, "split", "issue#2#comment-20"),
+        (4, "ready", "pr#77#comment-104"),
+        (5, "split", "issue#2#comment-20"),
+        (5, "ready", "issue#5#comment-105"),
+    ]
+
+
 def _mutate_drop_parent_goal(data: dict) -> tuple[str, ...]:
     grandchild = _issue_by_number(data, 5)
     grandchild["body"] = re.sub(r"## Parent goal\n\n.*?\n\n(?=## )", "", grandchild["body"], flags=re.S)
