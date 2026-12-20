@@ -3194,3 +3194,160 @@ def test_replay_submission_missing_dependency_unavailable_and_uncredited(tmp_pat
         assert u_replay.outcome.incomplete_reasons == ()
         assert u_replay.simulated == ()
         assert all(c.credited is True and c.unverified is None for c in u_replay.credits)
+
+
+_EXCHANGE_EID = ":".join(["1" * 16] * 4)
+_EXCHANGE_BASE = ":".join(["a" * 8] * 5)
+_EXCHANGE_HEAD = ":".join(["b" * 8] * 5)
+
+
+def _exchange_started(**overrides) -> dict:
+    return {
+        "version": journey_exchange.EXCHANGE_VERSION,
+        "event": "started",
+        "project": PROJECT,
+        "event_id": _EXCHANGE_EID,
+        "assignment_id": "assign-1",
+        "attempt": 1,
+        "protocol": journey_verify.PROTOCOL_VERSION,
+        "base": _EXCHANGE_BASE,
+        "head": _EXCHANGE_HEAD,
+        **overrides,
+    }
+
+
+def _exchange_finished(**overrides) -> dict:
+    return {
+        **_exchange_started(),
+        "event": "finished",
+        "category": "independent-project",
+        "scope": "project",
+        "mode": "offline-rehearsal",
+        "rehearsal": True,
+        "verifier": "fresh-verifier",
+        "builder": "claude-bot",
+        "packet_sha256": ":".join(["2" * 16] * 4),
+        "completed": True,
+        "complete": True,
+        "verdict": "supported",
+        "attribution": None,
+        "unavailable": [],
+        "incomplete_reasons": [],
+        "simulated": ["mail"],
+        "receipts_verified": 2,
+        "obligations": [
+            {"obligation": "end", "credited": True, "unverified": None},
+            {"obligation": "dependency:mail", "credited": False, "unverified": "simulated"},
+        ],
+        **overrides,
+    }
+
+
+def test_exchange_ledger_append_validates_rows(tmp_path, monkeypatch, offline):
+    monkeypatch.delenv("ORCH_STATE_DIR", raising=False)
+    monkeypatch.delenv("ORCH_DASHBOARD_DIR", raising=False)
+    assert journey_exchange.EXCHANGE_LEDGER_KEY == "exchange.jsonl"
+
+    real_fsync = os.fsync
+    synced_sizes: list[int] = []
+
+    def spy_fsync(fd: int) -> None:
+        synced_sizes.append(os.fstat(fd).st_size)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", spy_fsync)
+
+    ledger = tmp_path / "out" / journey_exchange.EXCHANGE_LEDGER_KEY
+    rows = [_exchange_started(), _exchange_finished(), _exchange_started(attempt=2)]
+    for row in rows:
+        journey_exchange.append_exchange_ledger(ledger, row)
+    assert len(synced_sizes) == len(rows) and synced_sizes == sorted(set(synced_sizes)) and synced_sizes[0] > 0
+    assert stat.S_IMODE(ledger.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(ledger.stat().st_mode) == 0o600
+    raw_text = ledger.read_text(encoding="utf-8")
+    check_output(raw_text)
+    assert raw_text.splitlines() == [journey_verify._canonical(row) for row in rows]
+
+    end = {"obligation": "end", "credited": True, "unverified": None}
+    malformed = [
+        "not-a-mapping",
+        _exchange_started(version=2),
+        _exchange_started(version=True),
+        _exchange_started(event="aborted"),
+        {k: v for k, v in _exchange_started().items() if k != "head"},
+        _exchange_started(extra=1),
+        _exchange_started(category="independent-project"),
+        {k: v for k, v in _exchange_finished().items() if k != "obligations"},
+        _exchange_finished(category="control"),
+        _exchange_finished(scope="control"),
+        _exchange_finished(mode="live"),
+        _exchange_finished(rehearsal=False),
+        _exchange_started(project=journey_verify.CONTROL_PROJECT),
+        _exchange_finished(project=journey_verify.CONTROL_PROJECT),
+        _exchange_started(project="Not A Project"),
+        _exchange_finished(verifier="claude-bot"),
+        _exchange_finished(verifier="Claude-Bot"),
+        _exchange_finished(verifier=" fresh"),
+        _exchange_started(attempt=0),
+        _exchange_started(attempt=True),
+        _exchange_started(event_id="1" * 64),
+        _exchange_started(base="a" * 40),
+        _exchange_started(head="b" * 40),
+        _exchange_finished(packet_sha256="2" * 64),
+        _exchange_started(assignment_id="has space"),
+        _exchange_started(protocol="journey verify/1"),
+        _exchange_started(protocol=""),
+        _exchange_finished(completed=True, complete=False),
+        _exchange_finished(completed=1),
+        _exchange_finished(complete="yes"),
+        _exchange_finished(receipts_verified=-1),
+        _exchange_finished(receipts_verified=True),
+        _exchange_finished(verdict=""),
+        _exchange_finished(attribution=" same-author"),
+        _exchange_finished(unavailable="db"),
+        _exchange_finished(incomplete_reasons=[""]),
+        _exchange_finished(simulated=[1]),
+        _exchange_finished(obligations=[]),
+        _exchange_finished(obligations=[end, end]),
+        _exchange_finished(obligations=[{"obligation": "end", "credited": True}]),
+        _exchange_finished(obligations=[{**end, "extra": 1}]),
+        _exchange_finished(obligations=[{**end, "credited": 1}]),
+        _exchange_finished(obligations=[{**end, "unverified": "simulated"}]),
+        _exchange_finished(obligations=[{**end, "credited": False, "unverified": "skipped"}]),
+        _exchange_finished(obligations=[{**end, "obligation": "has space"}]),
+        _exchange_finished(obligations=["end"]),
+    ]
+    fresh = tmp_path / "malformed" / journey_exchange.EXCHANGE_LEDGER_KEY
+    for row in malformed:
+        with pytest.raises(Refused, match="^invalid-ledger$"):
+            journey_exchange.append_exchange_ledger(fresh, row)
+    assert not fresh.parent.exists()
+    assert ledger.read_text(encoding="utf-8") == raw_text
+
+    unsafe = tmp_path / "unsafe" / journey_exchange.EXCHANGE_LEDGER_KEY
+    for row in (
+        _exchange_finished(attribution="/Users/alice/secret"),
+        _exchange_finished(attribution="a" * 40),
+        _exchange_finished(verdict="ghp_" + "a" * 20),
+    ):
+        with pytest.raises(Refused, match="^unsafe-output$"):
+            journey_exchange.append_exchange_ledger(unsafe, row)
+    assert not unsafe.parent.exists()
+
+    symlink_ledger = tmp_path / "link.jsonl"
+    symlink_ledger.symlink_to(ledger)
+    dangling = tmp_path / "dangling.jsonl"
+    dangling.symlink_to(tmp_path / "missing.jsonl")
+    dir_ledger = tmp_path / "dir-ledger"
+    dir_ledger.mkdir()
+    for bad_path in (
+        journey_verify.ROOT / journey_exchange.EXCHANGE_LEDGER_KEY,
+        Path("/srv/orch") / journey_exchange.EXCHANGE_LEDGER_KEY,
+        symlink_ledger,
+        dangling,
+        dir_ledger,
+    ):
+        with pytest.raises(Refused, match="^unsafe-output-dir$"):
+            journey_exchange.append_exchange_ledger(bad_path, _exchange_started())
+    assert not (tmp_path / "missing.jsonl").exists()
+    assert ledger.read_text(encoding="utf-8") == raw_text
