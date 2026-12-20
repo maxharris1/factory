@@ -1,3 +1,4 @@
+import base64
 import fcntl
 import hashlib
 import json
@@ -8,6 +9,8 @@ import socket
 import sqlite3
 import stat
 import subprocess
+from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -1047,3 +1050,389 @@ def test_import_rejects_changed_batch_as_of_cutoff(tmp_path, offline):
             ctx["batch"], checkout=ctx["checkout"], out_dir=ctx["out_dir"],
             assignment_id=first_id, rehearsal=True, verify_skill=ctx["verify_skill"],
         )
+
+
+def _proof_entry(data: bytes, *, grouped: bool = True) -> dict[str, str]:
+    raw_hex = hashlib.sha256(data).hexdigest()
+    return {
+        "sha256": journey_verify._group_hex(raw_hex) if grouped else raw_hex,
+        "content_base64": base64.b64encode(data).decode("ascii"),
+    }
+
+
+def _valid_runs_and_proofs(
+    verified: journey_exchange.VerifiedAssignment,
+    *,
+    attempts: tuple[int, ...] = (1,),
+    step_limit: int | None = None,
+    grouped_digests: bool = True,
+) -> tuple[list[dict[str, object]], dict[str, dict[str, str]], list[str]]:
+    is_write = verified.blinded_plan.challenge.writes
+    step_kind = "local-write" if is_write else "read"
+    runs: list[dict[str, object]] = []
+    proofs: dict[str, dict[str, str]] = {}
+    required_refs: list[str] = []
+
+    for target_label in journey_exchange.TARGET_LABELS:
+        digest = verified.targets[target_label]["source_digest"]
+        if not grouped_digests:
+            digest = digest.replace(":", "").upper()
+        for arm in verified.blinded_plan.challenge.arms:
+            chosen_steps = arm.steps if step_limit is None else arm.steps[:step_limit]
+            for attempt in attempts:
+                step_rows: list[dict[str, object]] = []
+                for idx, step_text in enumerate(chosen_steps, start=1):
+                    ref = f"shots/{target_label}/{arm.id}/a{attempt}-s{idx}.png"
+                    payload = f"proof:{target_label}:{arm.id}:{attempt}:{idx}".encode("utf-8")
+                    proofs[ref] = _proof_entry(payload, grouped=grouped_digests)
+                    required_refs.append(ref)
+                    step_rows.append({
+                        "step": step_text,
+                        "kind": step_kind,
+                        "observed": f"  Observed step {idx} cleanly.  ",
+                        "failed": False,
+                        "proof": ref,
+                    })
+                before: dict[str, object] = {"screen": "cart", "items": [{"id": 1}]}
+                after: dict[str, object] = {"screen": "details", "items": [{"id": 1}]}
+                if is_write:
+                    before["persisted_count"] = 1
+                    after["persisted_count"] = 2
+                runs.append({
+                    "target": target_label,
+                    "source_digest": digest,
+                    "arm": arm.id,
+                    "attempt": attempt,
+                    "before": before,
+                    "after": after,
+                    "steps": step_rows,
+                })
+    return runs, proofs, required_refs
+
+
+def _export_three_challenges(tmp_path: Path) -> tuple[dict, list[journey_exchange.VerifiedAssignment]]:
+    checkout, base, v1, v2, skill = _make_git_checkout(tmp_path)
+    (checkout / "app.py").write_text("VERSION = 'v3'\n", encoding="utf-8")
+    _git(checkout, "add", "app.py")
+    _git(checkout, "commit", "-m", "v3")
+    v3 = _git(checkout, "rev-parse", "HEAD")
+
+    candidates = (
+        _verified_candidate(parent="7501", journey="cart.stale", base=base, head=v1, challenge_kind="stale"),
+        _verified_candidate(parent="7502", journey="cart.write", base=base, head=v2, challenge_kind="write"),
+        _verified_candidate(parent="7503", journey="cart.bounds", base=base, head=v3, challenge_kind="bounds"),
+    )
+    batch = journey_verify.load_batch(json.dumps(_batch(*candidates), sort_keys=True))
+    out_dir = tmp_path / "exchange-three"
+    journey_exchange.export_assignments(
+        batch, checkout=checkout, out_dir=out_dir, verifier="ver-1", rehearsal=True,
+        permitted=("db",), verify_skill=skill, rng=random.Random(11),
+    )
+    sealed = json.loads((out_dir / "sealed" / "assignments.json").read_text(encoding="utf-8"))
+    verified_list = [
+        journey_exchange.verify_assignment(
+            batch, checkout=checkout, out_dir=out_dir, assignment_id=row["assignment_id"],
+            rehearsal=True, verify_skill=skill,
+        )
+        for row in sealed["assignments"]
+    ]
+    return {"checkout": checkout, "base": base, "heads": (v1, v2, v3), "sealed": sealed}, verified_list
+
+
+def test_validate_runs_and_proofs(tmp_path, offline):
+    _, verified_list = _export_three_challenges(tmp_path)
+    all_target_digests = [
+        spec["source_digest"] for verified in verified_list for spec in verified.targets.values()
+    ]
+
+    for idx, verified in enumerate(verified_list):
+        sibling_digests = [
+            spec["source_digest"]
+            for other_idx, other in enumerate(verified_list)
+            if other_idx != idx
+            for spec in other.targets.values()
+        ]
+        raw_runs, raw_proofs, required_refs = _valid_runs_and_proofs(
+            verified, attempts=(1, 2), grouped_digests=(idx % 2 == 0),
+        )
+        bound = journey_exchange._validate_runs(verified, raw_runs, other_source_digests=sibling_digests)
+        assert isinstance(bound, tuple)
+        assert len(bound) == len(raw_runs)
+
+        raw_revisions = {"base": verified.entry.candidate.base, "head": verified.entry.candidate.head}
+        for run in bound:
+            assert isinstance(run, journey_exchange.BoundRun)
+            target_spec = verified.targets[run.target]
+            assert run.role == target_spec["role"]
+            assert run.revision == raw_revisions[run.role]
+            assert run.source_digest == target_spec["source_digest"]
+            assert run.arm_id == verified.assignment["arms"][run.arm_ref]["id"]
+            assert run.arm_role == verified.assignment["arms"][run.arm_ref]["role"]
+            assert isinstance(run.before, Mapping) and isinstance(run.after, Mapping)
+            assert isinstance(run.before["items"], tuple)
+            assert isinstance(run.before["items"][0], Mapping)
+            assert all(isinstance(step, journey_exchange.BoundStep) for step in run.steps)
+            assert all(step.observed == step.observed.strip() for step in run.steps)
+
+        bytes_map, digests_map = journey_exchange._validate_proofs(raw_proofs, required_refs=required_refs)
+        assert set(bytes_map) == set(required_refs) == set(digests_map)
+        for ref in required_refs:
+            assert digests_map[ref] == journey_verify._group_hex(hashlib.sha256(bytes_map[ref]).hexdigest())
+
+        with pytest.raises(AttributeError):
+            bound[0].target = "target-b"
+        with pytest.raises(AttributeError):
+            bound[0].steps[0].failed = True
+        with pytest.raises(TypeError):
+            bound[0].before["screen"] = "mutated"
+        with pytest.raises(TypeError):
+            bound[0].before["items"][0]["id"] = 99
+        with pytest.raises(TypeError):
+            bytes_map["extra.png"] = b"x"
+        with pytest.raises(TypeError):
+            digests_map["extra.png"] = "0" * 64
+
+    stale_v, write_v, bounds_v = verified_list
+    assert len(set(all_target_digests)) == 4
+
+    partial_runs, partial_proofs, partial_refs = _valid_runs_and_proofs(write_v, step_limit=1)
+    partial_bound = journey_exchange._validate_runs(write_v, partial_runs)
+    assert all(len(run.steps) == 1 for run in partial_bound)
+    assert len(journey_exchange._validate_proofs(partial_proofs, required_refs=partial_refs)[0]) == len(partial_refs)
+
+    valid_runs, valid_proofs, valid_refs = _valid_runs_and_proofs(write_v)
+
+    for bad_container in ({}, "runs", 123):
+        with pytest.raises(Refused, match="^invalid-runs$"):
+            journey_exchange._validate_runs(write_v, bad_container)
+
+    def _mutated_runs(mutate):
+        cloned = json.loads(json.dumps(valid_runs))
+        mutate(cloned)
+        return cloned
+
+    cyclic: dict[str, object] = {}
+    cyclic["self"] = cyclic
+    invalid_run_cases = [
+        lambda r: r.__setitem__(0, "not-a-dict"),
+        lambda r: r[0].__setitem__("extra", 1),
+        lambda r: r[0].pop("attempt"),
+        lambda r: r[0].__setitem__("target", "base"),
+        lambda r: r[0].__setitem__("target", "target-c"),
+        lambda r: r[0].__setitem__("source_digest", 123),
+        lambda r: r[0].__setitem__("arm", "control"),
+        lambda r: r[0].__setitem__("arm", "arm:arm-1"),
+        lambda r: r[0].__setitem__("arm", "arm-99"),
+        lambda r: r[0].__setitem__("attempt", True),
+        lambda r: r[0].__setitem__("attempt", 0),
+        lambda r: r[0].__setitem__("attempt", 3),
+        lambda r: r[0].__setitem__("attempt", "1"),
+        lambda r: r.append(dict(r[0])),
+        lambda r: r[0].__setitem__("before", ["not", "mapping"]),
+        lambda r: r[0].__setitem__("before", {1: "non-str-key"}),
+        lambda r: r[0].__setitem__("before", {"bad": float("nan")}),
+        lambda r: r[0].__setitem__("after", {"bad": float("inf")}),
+        lambda r: r[0].__setitem__("before", {"bad": b"bytes"}),
+        lambda r: r[0].__setitem__("before", cyclic),
+        lambda r: r[0].__setitem__("before", {"persisted_count": True}),
+        lambda r: r[0].__setitem__("before", {"persisted_count": -1}),
+        lambda r: r[0].__setitem__("after", {"persisted_count": 1.5}),
+        lambda r: r[0].__setitem__("after", {"persisted_count": "2"}),
+        lambda r: r[0].__setitem__("steps", []),
+        lambda r: r[0].__setitem__("steps", "not-a-list"),
+        lambda r: r[0]["steps"].__setitem__(0, "not-a-dict"),
+        lambda r: r[0]["steps"][0].__setitem__("extra", 1),
+        lambda r: r[0]["steps"][0].pop("observed"),
+        lambda r: r[0]["steps"][0].__setitem__("kind", "network"),
+        lambda r: r[0]["steps"][0].__setitem__("observed", "   "),
+        lambda r: r[0]["steps"][0].__setitem__("observed", "x" * (journey_verifier.MAX_TEXT_CHARS + 1)),
+        lambda r: r[0]["steps"][0].__setitem__("observed", "line1\nline2"),
+        lambda r: r[0]["steps"][0].__setitem__("observed", "ok\n"),
+        lambda r: r[0]["steps"][0].__setitem__("failed", 0),
+        lambda r: r[0]["steps"][0].__setitem__("proof", 123),
+        lambda r: r[0]["steps"][0].__setitem__("proof", "../escape.png"),
+        lambda r: r[0]["steps"][0].__setitem__("proof", "/abs/path.png"),
+        lambda r: r[0]["steps"][0].__setitem__("step", "Unknown invented step."),
+    ]
+    for mutate in invalid_run_cases:
+        with pytest.raises(Refused, match="^invalid-runs$"):
+            journey_exchange._validate_runs(write_v, _mutated_runs(mutate))
+
+    bounds_runs, _, _ = _valid_runs_and_proofs(bounds_v)
+    second_step_only = json.loads(json.dumps(bounds_runs))
+    second_step_only[0]["steps"] = [second_step_only[0]["steps"][1]]
+    with pytest.raises(Refused, match="^invalid-runs$"):
+        journey_exchange._validate_runs(bounds_v, second_step_only)
+
+    reversed_steps = json.loads(json.dumps(bounds_runs))
+    reversed_steps[0]["steps"] = list(reversed(reversed_steps[0]["steps"]))
+    with pytest.raises(Refused, match="^invalid-runs$"):
+        journey_exchange._validate_runs(bounds_v, reversed_steps)
+
+    for bad_proofs in ([], "proofs", 42):
+        with pytest.raises(Refused, match="^invalid-proofs$"):
+            journey_exchange._validate_proofs(bad_proofs, required_refs=valid_refs)
+
+    invalid_proof_cases = [
+        {**valid_proofs, "../escape.png": _proof_entry(b"x")},
+        {**valid_proofs, "/abs.png": _proof_entry(b"x")},
+        {**valid_proofs, "": _proof_entry(b"x")},
+        {**valid_proofs, 123: _proof_entry(b"x")},
+        {**valid_proofs, valid_refs[0]: "not-a-dict"},
+        {**valid_proofs, valid_refs[0]: {**valid_proofs[valid_refs[0]], "extra": True}},
+        {**valid_proofs, valid_refs[0]: {**valid_proofs[valid_refs[0]], "content_base64": 123}},
+        {**valid_proofs, valid_refs[0]: {**valid_proofs[valid_refs[0]], "sha256": 123}},
+    ]
+    for bad_map in invalid_proof_cases:
+        with pytest.raises(Refused, match="^invalid-proofs$"):
+            journey_exchange._validate_proofs(bad_map, required_refs=valid_refs)
+
+    with pytest.raises(Refused, match="^invalid-proofs$"):
+        journey_exchange._validate_proofs(valid_proofs, required_refs=valid_refs[0])
+    with pytest.raises(Refused, match="^invalid-proofs$"):
+        journey_exchange._validate_proofs(valid_proofs, required_refs=["../bad.png"])
+
+
+def test_import_rejects_swapped_submission(tmp_path, offline):
+    _, verified_list = _export_three_challenges(tmp_path)
+    stale_v, write_v, bounds_v = verified_list
+
+    stale_runs, _, _ = _valid_runs_and_proofs(stale_v)
+    swapped_target = json.loads(json.dumps(stale_runs))
+    for run in swapped_target:
+        if run["target"] == "target-a":
+            run["source_digest"] = stale_v.targets["target-b"]["source_digest"]
+    with pytest.raises(Refused, match="^swapped-submission$"):
+        journey_exchange._validate_runs(stale_v, swapped_target)
+
+    swapped_target_raw = json.loads(json.dumps(stale_runs))
+    swapped_target_raw[0]["source_digest"] = stale_v.targets["target-b"]["source_digest"].replace(":", "")
+    with pytest.raises(Refused, match="^swapped-submission$"):
+        journey_exchange._validate_runs(stale_v, swapped_target_raw)
+
+    write_head_digest = next(
+        spec["source_digest"] for spec in write_v.targets.values() if spec["role"] == "head"
+    )
+    stale_head_label = next(
+        label for label, spec in stale_v.targets.items() if spec["role"] == "head"
+    )
+    swapped_sibling = json.loads(json.dumps(stale_runs))
+    for run in swapped_sibling:
+        if run["target"] == stale_head_label:
+            run["source_digest"] = write_head_digest
+            break
+    with pytest.raises(Refused, match="^swapped-submission$"):
+        journey_exchange._validate_runs(stale_v, swapped_sibling, other_source_digests=[write_head_digest])
+    with pytest.raises(Refused, match="^swapped-submission$"):
+        journey_exchange._validate_runs(
+            stale_v, swapped_sibling, other_source_digests=[write_head_digest.replace(":", "")],
+        )
+
+    for verified in (stale_v, write_v, bounds_v):
+        runs, _, _ = _valid_runs_and_proofs(verified)
+        arms = verified.blinded_plan.challenge.arms
+        swapped_arms = json.loads(json.dumps(runs))
+        first_arm_run = next(r for r in swapped_arms if r["arm"] == arms[0].id)
+        second_arm_run = next(r for r in swapped_arms if r["arm"] == arms[1].id)
+        first_arm_run["steps"] = json.loads(json.dumps(second_arm_run["steps"]))
+        with pytest.raises(Refused, match="^swapped-submission$"):
+            journey_exchange._validate_runs(verified, swapped_arms)
+
+    write_runs, _, _ = _valid_runs_and_proofs(write_v)
+    assert len(journey_exchange._validate_runs(write_v, write_runs)) == len(write_runs)
+    bounds_runs, _, _ = _valid_runs_and_proofs(bounds_v)
+    assert len(journey_exchange._validate_runs(bounds_v, bounds_runs)) == len(bounds_runs)
+
+    committed_ref = next(
+        ref for ref, spec in write_v.assignment["arms"].items() if spec["id"] == "committed-lost-reply"
+    )
+    precommit_ref = next(
+        ref for ref, spec in write_v.assignment["arms"].items() if spec["id"] == "pre-commit-failure"
+    )
+    mixed = json.loads(json.dumps(write_runs))
+    target_run = next(r for r in mixed if r["arm"] == committed_ref)
+    other_arm_first_step = next(a.steps[0] for a in write_v.blinded_plan.challenge.arms if a.id == precommit_ref)
+    target_run["steps"][1]["step"] = other_arm_first_step
+    with pytest.raises(Refused, match="^swapped-submission$"):
+        journey_exchange._validate_runs(write_v, mixed)
+
+    first_arm, second_arm = bounds_v.blinded_plan.challenge.arms
+    overlap_challenge = replace(
+        bounds_v.blinded_plan.challenge,
+        arms=(first_arm, replace(second_arm, steps=(first_arm.steps[1],))),
+    )
+    overlap_v = replace(bounds_v, blinded_plan=replace(bounds_v.blinded_plan, challenge=overlap_challenge))
+    overlap_runs, _, _ = _valid_runs_and_proofs(overlap_v)
+    overlap_first = next(r for r in overlap_runs if r["arm"] == first_arm.id)
+    overlap_first["steps"] = [overlap_first["steps"][1]]
+    with pytest.raises(Refused, match="^swapped-submission$"):
+        journey_exchange._validate_runs(overlap_v, overlap_runs)
+
+
+def test_import_rejects_missing_source_bytes(tmp_path, offline):
+    _, verified_list = _export_three_challenges(tmp_path)
+    verified = verified_list[0]
+    valid_runs, valid_proofs, valid_refs = _valid_runs_and_proofs(verified)
+
+    for empty_runs in (None, []):
+        with pytest.raises(Refused, match="^missing-source-bytes$"):
+            journey_exchange._validate_runs(verified, empty_runs)
+
+    for missing_target in journey_exchange.TARGET_LABELS:
+        partial_target = [r for r in valid_runs if r["target"] != missing_target]
+        with pytest.raises(Refused, match="^missing-source-bytes$"):
+            journey_exchange._validate_runs(verified, partial_target)
+
+    def _mutated(mutate):
+        cloned = json.loads(json.dumps(valid_runs))
+        mutate(cloned)
+        return cloned
+
+    missing_run_cases = [
+        lambda r: r[0].pop("source_digest"),
+        lambda r: r[0].__setitem__("source_digest", None),
+        lambda r: r[0].__setitem__("source_digest", ""),
+        lambda r: r[0].__setitem__("source_digest", "   "),
+        lambda r: r[0].__setitem__("source_digest", "not-a-sha"),
+        lambda r: r[0].__setitem__("source_digest", "f" * 64),
+        lambda r: r[0]["steps"][0].pop("proof"),
+        lambda r: r[0]["steps"][0].__setitem__("proof", None),
+        lambda r: r[0]["steps"][0].__setitem__("proof", ""),
+        lambda r: r[0]["steps"][0].__setitem__("proof", "   "),
+    ]
+    for mutate in missing_run_cases:
+        with pytest.raises(Refused, match="^missing-source-bytes$"):
+            journey_exchange._validate_runs(verified, _mutated(mutate))
+
+    for empty_proofs in (None, {}):
+        with pytest.raises(Refused, match="^missing-source-bytes$"):
+            journey_exchange._validate_proofs(empty_proofs, required_refs=valid_refs)
+
+    missing_one = {k: v for k, v in valid_proofs.items() if k != valid_refs[0]}
+    with pytest.raises(Refused, match="^missing-source-bytes$"):
+        journey_exchange._validate_proofs(missing_one, required_refs=valid_refs)
+
+    abc_sha = hashlib.sha256(b"abc").hexdigest()
+    one_byte_sha = hashlib.sha256(b"\x01").hexdigest()
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    ref0 = valid_refs[0]
+    bad_proof_entries = [
+        {"sha256": abc_sha},
+        {"content_base64": "YWJj"},
+        {"sha256": None, "content_base64": "YWJj"},
+        {"sha256": abc_sha, "content_base64": None},
+        {"sha256": abc_sha, "content_base64": ""},
+        {"sha256": abc_sha, "content_base64": "not!base64"},
+        {"sha256": abc_sha, "content_base64": "YWJ\u00e9"},
+        {"sha256": abc_sha, "content_base64": "YWJj="},
+        {"sha256": abc_sha, "content_base64": "YWJj=="},
+        {"sha256": one_byte_sha, "content_base64": "AR=="},
+        {"sha256": empty_sha, "content_base64": "===="},
+        {"sha256": "", "content_base64": "YWJj"},
+        {"sha256": "bad-sha", "content_base64": "YWJj"},
+        {"sha256": "0" * 64, "content_base64": "YWJj"},
+        {"sha256": journey_verify._group_hex("0" * 64), "content_base64": "YWJj"},
+    ]
+    for bad_entry in bad_proof_entries:
+        with pytest.raises(Refused, match="^missing-source-bytes$"):
+            journey_exchange._validate_proofs({**valid_proofs, ref0: bad_entry}, required_refs=valid_refs)
