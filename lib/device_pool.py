@@ -8,8 +8,9 @@ by utilization (slots held over slot_max; a tie goes to a remote before the
 local box, remotes in machines.yml order; issue #223) among those that are
 schedulable, not draining, and list that harness (issue #85). Of the
 accounts signed in for the harness on a free device that are neither
-paused, usage-limited, at max_jobs across every device nor under FLOOR fresh
-headroom, the one with the highest score wins (then fewer running jobs, its
+paused, usage-limited, at max_jobs across every device nor under the
+configured headroom floor (or at 0), the one with the highest score wins
+(then fewer running jobs, its
 best device, its id) and takes its best-ranked device. The score is the
 burn rate (usage_readings.burn_rate, #4538): the least share of a fresh window
 left per day until it resets, after PENDING_CHARGE per job placed since the
@@ -232,7 +233,6 @@ def run_account(config: MachinesConfig, placement: Placement) -> tuple[str, str 
     return account, config.account_home(placement.device, placement.harness, account)
 
 
-FLOOR = 0.05
 PENDING_CHARGE = 0.02
 UNREAD_HEADROOM = 0.5
 UNREAD_RATE = round(UNREAD_HEADROOM / 7, 6)
@@ -339,8 +339,11 @@ def account_loads(
         charge = PENDING_CHARGE * pending[account]
         rate = usage_readings.burn_rate(list(newest.get(account, {}).values()), now, charge)
         score[account] = round(max(0.0, UNREAD_HEADROOM - charge) / 7 if rate is None else rate, 6)
+    floor = config.headroom_floor if config is not None else 0.0
     held = set(lane_limit.account_limits(connection, now))
-    held.update(account for account, left in fresh.items() if left is not None and left < FLOOR)
+    held.update(
+        account for account, left in fresh.items() if left is not None and (left < floor or left <= 0)
+    )
     closed = set(held)
     for item in config.accounts if config is not None else ():
         if item.paused or (item.max_jobs is not None and running.get(item.id, 0) >= item.max_jobs):

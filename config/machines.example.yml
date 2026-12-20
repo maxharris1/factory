@@ -3,6 +3,9 @@
 # orch_host names the device that runs orch. With no local: true device it is
 # required; a local device would have to be the orch host.
 orch_host: pc
+# headroom_floor holds an account out of placement when its fresh headroom is
+# below this share (0 up to 1, default 0; an exhausted account at 0 is still held).
+# headroom_floor: 0.0
 # accounts names each subscription (#772). id is a stable, non-secret name
 # (letters, digits, '.', '_' and '-'), never an email, org ID or token.
 # harness is claude, codex, cursor, gemini, or external (a plan no factory process

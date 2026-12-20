@@ -285,7 +285,7 @@ def read_accounts(
             ),
             **{f"{window}_used": _used(readings.get(window), now) for window in usage_readings.WINDOWS},
             "headroom": usage_readings.headroom(list(readings.values()), now),
-            "floor": device_pool.FLOOR,
+            "floor": machines.headroom_floor,
             "running": running.get(account.id, []),
         })
     return entries
