@@ -87,6 +87,12 @@ separate from automatic cutover, production authorization and model judgment.
 
 ## Grok CLI checkout inspection
 
+On Linux, Grok 2.0.25 can print a required `<ID>` with no description in
+`cloud get --help`. The [help adapter](../lib/qa_runners/grok_cli_help.py)
+accepts that row only in the matching get screen. A parsed screen grants no
+launch permission. The [regression tests](../tests/test_qa_grok_cli_help.py)
+check the capability set and reject missing, extra or repeated arguments.
+
 The [launch planner](../lib/qa_runners/grok_cli_plan.py) accepts a clean
 linked worktree on a published disposable branch. It refuses indexed gitlinks
 and Git settings outside its allowlist, including configuration includes
