@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import struct
 import subprocess
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -734,6 +735,21 @@ def test_checkout_clean_published_passes(
     assert same.lane.commits == (result.head,)
 
 
+def test_checkout_macos_filesystem_config(git_fixture: CheckoutSpec) -> None:
+    repo = Path(git_fixture.checkout_dir)
+    _git(repo, "config", "core.ignoreCase", "true")
+    _git(repo, "config", "core.precomposeUnicode", "true")
+    result = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, git_fixture)
+    assert isinstance(result, LaunchPlan)
+
+    # A second file on case-sensitive disks, a tracked edit on case-insensitive ones.
+    (repo / "FILE").write_text("dirty")
+    calls = []
+    result = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, git_fixture, post_gates=(calls.append,))
+    assert result == Refusal("checkout-dirty", "checkout_dir")
+    assert not calls
+
+
 def test_checkout_clean_linked_worktree_passes(git_fixture: CheckoutSpec, tmp_path: Path) -> None:
     linked = tmp_path / "linked"
     _git(Path(git_fixture.checkout_dir), "worktree", "add", "-b", "qa/linked", str(linked))
@@ -795,6 +811,21 @@ def test_checkout_refuses_http_config_before_remote(
     assert not calls
 
 
+def _cache_unrelated_parent(repo: Path, base: str) -> None:
+    orphan = _git(repo, "rev-parse", "HEAD^")
+    commits = sorted(_git(repo, "rev-list", "--all").splitlines())
+    _git(repo, "-c", "commitGraph.generationVersion=1", "commit-graph", "write", "--reachable")
+    path = repo / ".git/objects/info/commit-graph"
+    graph = bytearray(path.read_bytes())
+    # SHA-1 CDAT records contain a 20-byte tree, two parents, then generation and time.
+    (data_offset,) = struct.unpack_from(">Q", graph, graph.index(b"CDAT") + 4)
+    record = data_offset + 36 * commits.index(orphan)
+    struct.pack_into(">I", graph, record + 20, commits.index(base))
+    struct.pack_into(">I", graph, record + 28, 2 << 2)  # child of the generation-one base
+    path.chmod(0o600)
+    path.write_bytes(graph)
+
+
 @pytest.mark.parametrize(("case", "code", "field"), [
     ("wrong-repo", "wrong-repo", "repo"),
     ("suffix-trap", "wrong-repo", "repo"),
@@ -821,6 +852,7 @@ def test_checkout_refuses_http_config_before_remote(
     ("missing-base", "missing-commit", "trusted_base"),
     ("sibling-base", "checkout-base-mismatch", "trusted_base"),
     ("grafted-orphan", "checkout-base-mismatch", "trusted_base"),
+    ("commit-graph-orphan", "checkout-base-mismatch", "trusted_base"),
     ("environment", "environment-mismatch", "environment_name"),
     ("non-repo", "checkout-unsafe", "checkout_dir"),
     ("nested", "checkout-unsafe", "checkout_dir"),
@@ -873,12 +905,17 @@ def test_checkout_refusals(case: str, code: str, field: str, git_fixture: Checko
     elif case == "sibling-base":
         sibling = _git(repo, "commit-tree", "HEAD^{tree}", "-p", spec.trusted_base, "-m", "sibling")
         spec = replace(spec, trusted_base=sibling)
-    elif case == "grafted-orphan":
+    elif case in {"grafted-orphan", "commit-graph-orphan"}:
         _git(repo, "switch", "--orphan", "qa/orphan")
         _git(repo, "commit", "--allow-empty", "-m", "orphan")
+        if case == "commit-graph-orphan":
+            _git(repo, "commit", "--allow-empty", "-m", "orphan tip")
         _git(repo, "push", "-u", "origin", "HEAD")
         spec = replace(spec, head=_git(repo, "rev-parse", "HEAD"))
-        (repo / ".git/info/grafts").write_text(f"{spec.head} {spec.trusted_base}\n")
+        if case == "grafted-orphan":
+            (repo / ".git/info/grafts").write_text(f"{spec.head} {spec.trusted_base}\n")
+        else:
+            _cache_unrelated_parent(repo, spec.trusted_base)
     elif case == "environment":
         spec = replace(spec, environment_name="private")
     elif case in {"non-repo", "nested"}:

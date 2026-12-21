@@ -90,9 +90,11 @@ separate from automatic cutover, production authorization and model judgment.
 The [launch planner](../lib/qa_runners/grok_cli_plan.py) accepts a clean
 linked worktree on a published disposable branch. It refuses indexed gitlinks
 and Git settings outside its allowlist, including configuration includes
-and HTTP options. Local grafts cannot establish ancestry from the trusted
-base. The [checkout tests](../tests/test_qa_grok_cli_plan.py) cover these
-checks before workspace trust.
+and HTTP options. It accepts Git's macOS settings `core.ignoreCase` and
+`core.precomposeUnicode` while checking for untracked files that differ
+only in case. It ignores local grafts and commit graphs when checking ancestry
+from the trusted base. The [checkout tests](../tests/test_qa_grok_cli_plan.py)
+cover these checks before workspace trust.
 
 ## Cursor QA metered API launch refusal
 

@@ -52,7 +52,8 @@ _AUTO_SEGMENTS: frozenset[str] = frozenset({"auto", "default", "latest"})
 _GROK_PIN_RE = re.compile(r"\Agrok-[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
 _PARAM_VALUE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
 _GIT_CONFIG_KEY_RE = re.compile(
-    r"core\.(?:repositoryformatversion|filemode|bare|logallrefupdates|fsmonitor|hookspath)"
+    r"core\.(?:repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode"
+    r"|fsmonitor|hookspath|commitgraph)"
     r"|extensions\.worktreeconfig|remote\.origin\.(?:url|fetch)"
     r"|branch\..+\.(?:remote|merge)|user\.(?:name|email)"
 )
@@ -315,7 +316,10 @@ def _pin_issue(
 def _git(root: Path, *args: str) -> str | None:
     try:
         result = subprocess.run(
-            ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args],
+            [
+                "git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                "-c", "core.commitGraph=false", "-c", "core.ignoreCase=false", *args,
+            ],
             cwd=root,
             env={
                 "PATH": "/usr/bin:/bin",
