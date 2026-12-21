@@ -1765,6 +1765,7 @@ class QaWorker:
     linear: LinearClient | None = None
     upload_cap: int = UPLOAD_CAP_BYTES
     place: Callable[[sqlite3.Connection, str, str], bool] = lambda connection, job_id, repo: True
+    pool_machines: MachinesSource | None = field(default=None, repr=False)
     _plans: dict[str, RunPlan] = field(default_factory=dict)
     _telemetry: dict[str, _LocalLaneTelemetry] = field(default_factory=dict, repr=False)
     _telemetry_failed: set[str] = field(default_factory=set)
@@ -2240,6 +2241,8 @@ class QaWorker:
                 continue
             with self.queue.connect() as connection:
                 reason = self._yields(connection, job.id, runner, plan.qa, now)
+                if reason is None and plan.slices and self._pool_unavailable(connection, runner, plan.qa, now):
+                    reason = "claude: no signed-in unpaused QA account"
                 if reason is not None:
                     _restart_wait(connection, job.id, now)
                     if _note_yield(connection, job, reason, now):
@@ -2504,6 +2507,11 @@ class QaWorker:
         recovered = replayed and runner != LOCAL_DOCKER_RUNNER
         with self.queue.connect() as connection:
             if self._yields(connection, job.id, runner, plan.qa, self.queue.now(), plan.detail.assignment) is not None:
+                return "deferred"
+            # A prior launch may already have a remote receipt. Always let its runner reconcile.
+            if first and not replayed and self._pool_unavailable(
+                connection, runner, plan.qa, self.queue.now(), plan.detail.assignment,
+            ):
                 return "deferred"
             # Checked before launch intent is stored, so an interrupted check never looks like a submitted lane.
             held = not recovered and _unresolved_cursor_launch(connection, job, plan.detail, self.queue.now())
@@ -4923,6 +4931,8 @@ class QaWorker:
         limit = self._paused(connection, runner, qa, now)
         if limit is not None:
             return _Refusal("paused", RequeueGate(scope="account", until=limit.until))
+        if self._pool_unavailable(connection, runner, qa, now):
+            return _Refusal("paused", RequeueGate(scope="account", until=None))
         if recipient is not None and self._behind_queued(connection, job.id, recipient, now):
             return _Refusal("shared-account-limit", RequeueGate(scope="account", until=None))
         if _open_count(connection, runner) >= self.max_cloud_lanes:
@@ -5012,12 +5022,33 @@ class QaWorker:
             return pre
         if self._paused(connection, runner, qa, now, assignment) is not None:
             return "paused"
+        if self._pool_unavailable(connection, runner, qa, now, assignment):
+            return "paused"
         recipient = self.shares_usage_with.get(runner)
         if recipient is not None and self._behind_queued(connection, job.id, recipient, now):
             return "shared-account-limit"
         if _open_count(connection, runner) >= (1 if self._is_trial(runner) else self.max_cloud_lanes):
             return "capacity"
         return None
+
+    def _pool_unavailable(
+        self, connection: sqlite3.Connection, runner: str, qa: QaConfig, now: float,
+        assignment: Assignment | None = None,
+    ) -> bool:
+        """Consult the launcher's live login holds before reserving fresh pooled work."""
+        if runner != CLAUDE_CLOUD_RUNNER or self.pool_machines is None:
+            return False
+        mixed = _mixed_target(assignment, runner)
+        environment = (
+            mixed[0] if mixed is not None
+            else next((item.environment for item in qa.runners if item.name == runner), None)
+        )
+        accounts = self.serving.get(runner, {}).get(environment)
+        if not accounts:
+            return False
+        states = read_account_states(connection, self.pool_machines(), sorted(accounts), now)
+        # Usage holds already have their own expiry and backoff accounting.
+        return all(states[name].paused or not states[name].signed_in for name in accounts)
 
     def _paused(
         self, connection: sqlite3.Connection, runner: str, qa: QaConfig, now: float,
