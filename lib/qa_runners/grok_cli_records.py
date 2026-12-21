@@ -61,8 +61,6 @@ REASON_CODES: frozenset[str] = frozenset(
         "unrecognized-status",
     }
 )
-
-
 VERSIONED_REASON_CODES = REASON_CODES | {"matched-active", "auth-failed", "cli-failed", "timeout"}
 
 
@@ -412,9 +410,7 @@ def _fixture_pages(
     rows: list[tuple[SyntheticRunBinding, str]] = []
     remaining = limits.max_list_bytes
     for index, (key, raw) in enumerate(pages):
-        if key != expected or (index and expected is None):
-            raise ValueError
-        if type(raw) is not str or len(raw) > remaining:
+        if key != expected or (index and expected is None) or type(raw) is not str or len(raw) > remaining:
             raise ValueError
         remaining -= len(raw.encode())
         if remaining < 0:
@@ -456,8 +452,7 @@ def observe_versioned_records(
             return RecordObservation(cli_version, "unknown", "malformed")
         return observe_records(
             binding if isinstance(binding, AttemptBinding) else None, get_raw, list_raw,
-            cli_version=cli_version,
-            limits=limits, list_complete=list_complete,
+            cli_version=cli_version, limits=limits, list_complete=list_complete,
         )
     if type(cli_version) is not str or cli_version != SYNTHETIC_COMPATIBLE_CLI_VERSION:
         return RecordObservation("unknown", "unknown", "unsupported-cli-version")
@@ -481,21 +476,18 @@ def observe_versioned_records(
     except (ValueError, TypeError, RecursionError):
         return replace(obs, reason="malformed")
     obs = replace(obs, list_records_seen=len(rows))
-    if target[0] != binding:
-        return replace(obs, state="conflicting", reason="conflicting-identifiers")
     matches = [(row, status) for row, status in rows if row.id == binding.id or row.lane_id == binding.lane_id]
     if not matches:
         return replace(obs, reason="not-listed")
     if len(matches) > 1 or len({row.id for row, _ in rows}) != len(rows):
         return replace(obs, state="conflicting", reason="ambiguous-match")
-    if matches[0][0] != binding:
+    if target[0] != binding or matches[0][0] != binding:
         return replace(obs, state="conflicting", reason="conflicting-identifiers")
     status = target[1]
     if matches[0][1] != status:
         return replace(obs, state="conflicting", reason="conflicting-status")
-    if status in ACTIVE_STATUSES:
-        return replace(obs, state="active", reason="matched-active", matched_attempt=True, remote_status=status)
-    if status in ENDED_STATUSES:
-        return replace(obs, state="ended", reason="matched-terminal", matched_attempt=True,
-                       terminal_observed=True, remote_status=status)
-    return replace(obs, reason="unrecognized-status")
+    if status not in ACTIVE_STATUSES | ENDED_STATUSES:
+        return replace(obs, reason="unrecognized-status")
+    ended = status in ENDED_STATUSES
+    return replace(obs, state="ended" if ended else "active", reason="matched-terminal" if ended else "matched-active",
+                   matched_attempt=True, terminal_observed=ended, remote_status=status)

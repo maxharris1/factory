@@ -10,7 +10,9 @@ from lib.qa_runners.grok_cli_contract import (
     SYNTHETIC_COMPATIBLE_CLI_VERSION as SYNTHETIC,
     ListingObservation, evaluate_contract, synthetic_compatible_contract_inputs,
 )
-from lib.qa_runners.grok_cli_lifecycle import BoundRun, RequestedProfile
+from lib.qa_runners.grok_cli_accounts import measure_profile
+from lib.qa_runners.grok_cli_lifecycle import BoundRun, GrokCliLifecycle, RequestedProfile
+from lib.qa_runners.grok_cli_plan import ChildProfile
 from lib.qa_runners.grok_cli import observe_bound_attempt, observe_versioned_records
 from lib.qa_runners.grok_cli_records import (
     VERSIONED_REASON_CODES, DecodeLimits, DownstreamClaims, SyntheticRunBinding,
@@ -22,7 +24,9 @@ BOUND = BoundRun(AGENT_ID, BC_ID, ACCOUNT, RequestedProfile(PROFILE.requested_mo
 
 
 def _observe(reader, binding=BINDING):
-    obs = observe_bound_attempt(reader, binding, attempt_id=AGENT_ID, profile=PROFILE)
+    root = reader._config.work_root.parent
+    saved = measure_profile(ChildProfile(root / "isolated-home", root / "cli-home"))
+    obs = observe_bound_attempt(reader, binding, attempt_id=AGENT_ID, profile=PROFILE, profile_key=saved)
     assert obs.reason in VERSIONED_REASON_CODES
     assert not obs.absence_proven and obs.claims == DownstreamClaims()
     assert BC_ID not in repr(obs) and ACCOUNT not in repr(obs)
@@ -30,9 +34,11 @@ def _observe(reader, binding=BINDING):
 
 
 def _reader(tmp_path, *, get=None, listing=None, version=VERSION):
+    (tmp_path / "cli-home").mkdir(exist_ok=True)
     return _make_lifecycle(
         tmp_path, {"get": get or _raw(GET), "list": listing or _raw(LIST)}, bind=False,
         cli_version=version, max_output_bytes=65536, work_root=tmp_path / "worker",
+        extra_env={"GROK_HOME": str(tmp_path / "cli-home")},
     )[:2]
 
 
@@ -64,6 +70,16 @@ def test_no_cli_without_independent_receipt(tmp_path, saved):
     assert not calls.exists()
 
 
+def test_wrong_profile_on_restart_is_refused_before_read(tmp_path):
+    reader, calls = _reader(tmp_path)
+    reader.register_run(BOUND)
+    other = tmp_path / "other"
+    other.mkdir()
+    for change in (dict(home=other), dict(extra_env={}), dict(extra_env={"GROK_HOME": str(other)})):
+        assert _observe(GrokCliLifecycle(replace(reader._config, **change))).reason == "absent-binding"
+    assert not calls.exists()
+
+
 def test_profile_or_attempt_drift_does_not_read_either_command(tmp_path):
     reader, calls = _reader(tmp_path)
     reader.register_run(BOUND)
@@ -75,7 +91,7 @@ def test_profile_or_attempt_drift_does_not_read_either_command(tmp_path):
     assert not calls.exists()
 
 
-@pytest.mark.parametrize("changed_after", ["get", "list"])
+@pytest.mark.parametrize("changed_after", ["get", "list", "profile"])
 def test_receipt_replaced_mid_read_is_not_terminal(tmp_path, monkeypatch, changed_after):
     reader, calls = _reader(tmp_path)
     reader.register_run(BOUND)
@@ -85,11 +101,14 @@ def test_receipt_replaced_mid_read_is_not_terminal(tmp_path, monkeypatch, change
         result = original(config, args)
         if args[1] == changed_after:
             reader.register_run(replace(BOUND, account="another"))
+        if changed_after == "profile" and args[1] == "get":
+            (tmp_path / "cli-home").rename(tmp_path / "moved")
+            (tmp_path / "cli-home").mkdir()
         return result
 
     monkeypatch.setattr(lifecycle, "_run_cli", change)
     assert _observe(reader).reason == "absent-binding"
-    assert len(calls.read_text().splitlines()) == (1 if changed_after == "get" else 2)
+    assert len(calls.read_text().splitlines()) == (2 if changed_after == "list" else 1)
 
 
 @pytest.mark.parametrize("error", [

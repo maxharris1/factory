@@ -141,7 +141,9 @@ visible but may not survive a crash.
 
 For a known 2.0.25 attempt, the [read-only observer](../lib/qa_runners/grok_cli_observer.py)
 checks the worker profile and independent launch binding against the saved run.
-It reads one flat get reply and up to 20 list rows across all statuses, then
+Supply the original [measured directory identities](../lib/qa_runners/grok_cli_accounts.py)
+and explicit Grok home. Reconfirm the login separately, since an account can
+change within an unchanged directory. The observer reads one flat get reply and up to 20 list rows across all statuses, then
 [checks the identifiers and status](../lib/qa_runners/grok_cli_records.py).
 A match can confirm termination only. A missing row leaves the run unresolved.
 The [offline replays](../tests/test_qa_grok_cli_observer.py) cover restarts and
