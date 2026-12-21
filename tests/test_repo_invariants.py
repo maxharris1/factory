@@ -81,6 +81,42 @@ def test_test_isolation_guard_present() -> None:
     assert inv.check_test_isolation(ROOT) == []
 
 
+def test_git_maintenance_disable_holds_for_repo() -> None:
+    assert inv.check_git_maintenance_disabled(ROOT) == []
+
+
+def test_git_config_list_omits_suite_maintenance_keys(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    listed = subprocess.check_output(
+        ["git", "config", "--name-only", "--list"], cwd=tmp_path, text=True,
+    ).splitlines()
+    assert "maintenance" + ".auto" not in listed
+    assert "gc.auto" not in listed
+
+
+def test_git_commands_except_config_disable_auto_maintenance() -> None:
+    from tests.conftest import git_with_maintenance_off
+
+    rewritten = git_with_maintenance_off(["git", "commit", "-qm", "fixture"])
+    assert rewritten[1:5] == ["-c", "maintenance" + ".auto=false", "-c", "gc.auto=0"]
+    assert git_with_maintenance_off(["git", "config", "--list"]) == ["git", "config", "--list"]
+
+
+def test_git_maintenance_lint_catches_a_local_patch(tmp_path: Path) -> None:
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "conftest.py").write_text("ORCH_DB = 1\n", encoding="utf-8")
+    token = "maintenance" + ".auto"
+    (tests / "test_cleanup.py").write_text(
+        f'subprocess.run(["git", "-c", "{token}=false", "commit"])\n',
+        encoding="utf-8",
+    )
+    errors = inv.check_git_maintenance_disabled(tmp_path)
+    joined = "\n".join(errors)
+    assert "tests/conftest.py: disable git auto-maintenance" in joined
+    assert "tests/test_cleanup.py: git auto-maintenance is already disabled" in joined
+
+
 def test_handoff_and_route_request_contracts_are_frozen() -> None:
     assert inv.check_handoff_and_route_contract(ROOT) == []
 

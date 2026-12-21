@@ -828,10 +828,6 @@ GIT_ENV = {
     "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
     "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-    # A commit on git >= 2.47 starts a detached auto-maintenance that rewrites .git while age() walks it.
-    "GIT_CONFIG_COUNT": "2",
-    "GIT_CONFIG_KEY_0": "maintenance.auto", "GIT_CONFIG_VALUE_0": "false",
-    "GIT_CONFIG_KEY_1": "gc.auto", "GIT_CONFIG_VALUE_1": "0",
 }
 TAG = f"0123456789abcdef{os.getpid():016x}"
 
@@ -2047,8 +2043,7 @@ def test_a_nested_repository_with_its_own_work_keeps_the_folder(tmp_path: Path) 
     git_out(nested, "init", "-q")
     (nested / "work.txt").write_text("unique nested work\n")
     git_out(nested, "add", ".")
-    # A detached auto-maintenance would rewrite nested/.git while age() walks it.
-    git_out(nested, "-c", "maintenance.auto=false", "-c", "user.name=t",
+    git_out(nested, "-c", "user.name=t",
             "-c", "user.email=t@example.invalid", "commit", "-qm", "nested")
 
     report = collect_stale(tmp_path, root)

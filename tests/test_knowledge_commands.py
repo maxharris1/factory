@@ -827,7 +827,6 @@ def _guidance_checkout(
     root = tmp_path / name
     root.mkdir()
     _git(root, "init", "-b", ref)
-    _git(root, "config", "maintenance.auto", "false")
     _git(root, "config", "user.name", "Test Author")
     _git(root, "config", "user.email", "author@example.com")
     _git(root, "remote", "add", "origin", f"https://github.com/{repo}.git")

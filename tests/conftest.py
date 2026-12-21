@@ -22,6 +22,7 @@ import shutil
 import signal
 import site
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -58,10 +59,74 @@ def _fast_test_key(path: Path) -> str:
     return path.name
 
 
+_GIT_MAINTENANCE_OFF = ("-c", "maintenance.auto=false", "-c", "gc.auto=0")
+_GIT_OPTIONS_WITH_VALUE = frozenset({
+    "-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
+})
+_REAL_POPEN = subprocess.Popen
+_REAL_GIT = shutil.which("git") or "/usr/bin/git"
+_GIT_SHIM_DIR: Path | None = None
+
+
+def git_with_maintenance_off(args):
+    if isinstance(args, (str, bytes)) or not args:
+        return args
+    executable = os.fsdecode(args[0])
+    if Path(executable).name != "git":
+        return args
+    rest = list(args[1:])
+    index = 0
+    while index < len(rest):
+        arg = os.fsdecode(rest[index])
+        if arg in _GIT_OPTIONS_WITH_VALUE:
+            index += 2
+            continue
+        if arg.startswith("-"):
+            index += 1
+            continue
+        break
+    if index < len(rest) and os.fsdecode(rest[index]) == "config":
+        return args
+    return [args[0], *_GIT_MAINTENANCE_OFF, *rest]
+
+
+class _MaintenanceOffPopen(_REAL_POPEN):
+    def __init__(self, args, *rest, **kwargs):
+        super().__init__(git_with_maintenance_off(args), *rest, **kwargs)
+
+
+def _install_git_maintenance_shim() -> None:
+    global _GIT_SHIM_DIR
+    directory = Path(tempfile.mkdtemp(prefix="pytest-git-maintenance-"))
+    script = directory / "git"
+    script.write_text(
+        "#!/bin/sh\n"
+        "skip=0\n"
+        "config=0\n"
+        "for arg in \"$@\"; do\n"
+        "  if [ \"$skip\" = 1 ]; then skip=0; continue; fi\n"
+        "  case \"$arg\" in\n"
+        "    -c|-C|--git-dir|--work-tree|--namespace|--super-prefix|--config-env) skip=1 ;;\n"
+        "    -*) ;;\n"
+        "    config) config=1; break ;;\n"
+        "    *) break ;;\n"
+        "  esac\n"
+        "done\n"
+        f"if [ \"$config\" = 1 ]; then exec \"{_REAL_GIT}\" \"$@\"; fi\n"
+        f"exec \"{_REAL_GIT}\" -c maintenance.auto=false -c gc.auto=0 \"$@\"\n",
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    os.environ["PATH"] = f"{directory}{os.pathsep}{os.environ.get('PATH', '')}"
+    _GIT_SHIM_DIR = directory
+
+
 def pytest_configure(config: pytest.Config) -> None:
     _unguarded_env.update(getattr(config, "workerinput", {}).get("unguarded_env", os.environ))
     _live_state_env.update({name: os.environ.pop(name) for name in list(os.environ)
                             if name.startswith(LIVE_STATE_ENV_PREFIXES)})
+    _install_git_maintenance_shim()
+    subprocess.Popen = _MaintenanceOffPopen
     config.addinivalue_line("markers", "fast: a cross-cutting test review.pre_ready runs before a ready counts (#1026)")
 
 
@@ -88,6 +153,11 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
 
 def pytest_unconfigure(config: pytest.Config) -> None:
     os.environ.update(_live_state_env)
+    if _GIT_SHIM_DIR is not None:
+        os.environ["PATH"] = os.pathsep.join(
+            part for part in os.environ.get("PATH", "").split(os.pathsep) if part != str(_GIT_SHIM_DIR)
+        )
+        shutil.rmtree(_GIT_SHIM_DIR, ignore_errors=True)
 
 
 def sandbox_env(home: Path, **extra: str) -> dict[str, str]:
