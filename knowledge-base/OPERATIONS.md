@@ -122,6 +122,13 @@ excludes it, with no healthy default. Spend-unprotected proofs fail binding.
 Survivors that plan cleanly rank by the account pool's headroom order. The
 result reports only exclusion codes and counts.
 
+The [account selector](../lib/qa_runners/grok_cli_accounts.py) accepts
+`whoami_gate(read)` as a post-gate. Use a fresh response for the exact profile
+at selection and again immediately before sending. The
+[account tests](../tests/test_qa_grok_cli_accounts.py) cover a zero exit with
+a signed-out status, a changed directory and a healthy second account. A
+positive status alone cannot establish identity or spending protection.
+
 ## Grok CLI run state
 
 The [state file helpers](../lib/qa_runners/grok_cli_lifecycle.py) use the SHA-256

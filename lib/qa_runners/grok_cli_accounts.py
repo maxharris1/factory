@@ -24,6 +24,7 @@ from lib.qa_runners.grok_cli_plan import (
     _pin_issue,
     _proof_issue,
     _target_issue,
+    parse_proof_json,
     plan,
 )
 from lib.qa_runners.pool import AccountState, AccountStateReader, _rank, _valid_account
@@ -401,6 +402,42 @@ def _read_states(states: AccountStateReader | None, accounts: Sequence[str]) -> 
 def _planned_profile(launch: LaunchPlan) -> ProfileKey | Refusal:
     env = dict(launch.env)
     return measure_profile(ChildProfile(env["HOME"], env["GROK_HOME"]))
+
+
+def whoami_gate(read: Callable[[ProfileKey], tuple[int, bytes]]) -> Gate:
+    """Veto an unavailable CLI login without granting identity, spend or launch authority.
+
+    The caller supplies a fresh exit code and bounded JSON stdout from the
+    isolated profile. Use the gate during selection and again before sending.
+    """
+    def check(launch: LaunchPlan) -> Refusal | None:
+        key = _planned_profile(launch)
+        if isinstance(key, Refusal):
+            return key
+        try:
+            code, raw = read(key)
+        except Exception:
+            return Refusal("invalid-state")
+        if _planned_profile(launch) != key:
+            return Refusal("swapped-profile")
+        if type(code) is not int or code != 0 or type(raw) is not bytes or len(raw) > 65536:
+            return Refusal("invalid-state")
+        try:
+            data = parse_proof_json(raw.decode("utf-8"))
+            if isinstance(data, Refusal):
+                return Refusal("invalid-state")
+            # The standard decoder also accepts non-finite numbers in extra fields.
+            json.dumps(data, allow_nan=False)
+        except (ValueError, RecursionError):
+            return Refusal("invalid-state")
+        status, active = data.get("status"), data.get("isAuthenticated")
+        if status == "unauthenticated" and active is False:
+            return Refusal("signed-out")
+        if status != "authenticated" or active is not True:
+            return Refusal("invalid-state")
+        return None
+
+    return check
 
 
 def select(
