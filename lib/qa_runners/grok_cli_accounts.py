@@ -1,0 +1,279 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import stat
+from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Protocol
+
+from lib.qa_runners.grok_cli_plan import (
+    PROVIDER,
+    ChildProfile,
+    LaunchTarget,
+    PinRequest,
+    Refusal,
+    _clean_abs_path,
+    _non_empty_str,
+    _pin_issue,
+    _proof_issue,
+    _target_issue,
+)
+from lib.qa_runners.pool import _valid_account
+from lib.qa_trial_profiles import environment_fingerprint
+from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS, _finite
+
+BIND_REFUSAL_CODES = frozenset({
+    "invalid-candidate", "invalid-profile", "profile-not-isolated", "unbound", "stale-binding",
+    "changed-sign-in", "ambiguous-alias", "swapped-profile", "proof-mismatch",
+})
+
+
+@dataclass(frozen=True)
+class ProfileKey:
+    home: tuple[int, int]
+    grok_home: tuple[int, int]
+
+
+@dataclass(frozen=True)
+class LoginEvidence:
+    profile: ProfileKey
+    login: str = field(repr=False)
+    observed_at: int
+
+
+@dataclass(frozen=True)
+class LoginBinding:
+    login: str = field(repr=False)
+    account: str
+    scope_digest: str = field(repr=False)
+    observed_at: int
+
+
+class TrustedEvidence(Protocol):
+    def login_for(self, profile: ProfileKey) -> Sequence[LoginEvidence]: ...
+    def bindings_for(self, login: str) -> Sequence[LoginBinding]: ...
+
+
+@dataclass(frozen=True)
+class Candidate:
+    account: str
+    profile: ChildProfile = field(repr=False)
+    proof: Mapping[str, object] = field(repr=False)
+
+
+@dataclass(frozen=True)
+class BoundCandidate:
+    candidate: Candidate
+    profile_key: ProfileKey
+    login: str = field(repr=False)
+    scope_digest: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class BindResult:
+    admitted: tuple[BoundCandidate, ...] = field(repr=False)
+    excluded: tuple[tuple[str, int], ...]
+
+
+def _directory_id(value: object) -> tuple[int, int] | None:
+    path = _clean_abs_path(value)
+    if path is None:
+        return None
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISDIR(info.st_mode):
+            return None
+        resolved = path.resolve(strict=True)
+        if resolved == Path("/") or not os.path.samestat(info, os.lstat(resolved)):
+            return None
+        return info.st_dev, info.st_ino
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def measure_profile(profile: object) -> ProfileKey | Refusal:
+    if not isinstance(profile, ChildProfile):
+        return Refusal("invalid-profile")
+    home = _directory_id(profile.home)
+    grok_home = _directory_id(profile.grok_home)
+    if home is None or grok_home is None or home == grok_home:
+        return Refusal("profile-not-isolated")
+    return ProfileKey(home, grok_home)
+
+
+def _json_value(value: object) -> object:
+    if isinstance(value, Mapping):
+        result = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise ValueError("invalid-proof")
+            result[key] = _json_value(item)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_json_value(item) for item in value]
+    if value is None or type(value) in (str, int, float, bool):
+        return value
+    raise ValueError("invalid-proof")
+
+
+def _scoped_proof(
+    proof: Mapping[str, object], repo: str, environment_name: str, model: str,
+) -> tuple[dict[str, object], str]:
+    snapshot = _json_value(proof)
+    if not isinstance(snapshot, dict):
+        raise ValueError("invalid-proof")
+    scope = {
+        "provider": PROVIDER,
+        "repo": repo,
+        "environment_fingerprint": environment_fingerprint(PROVIDER, environment_name),
+        "model": model,
+        "proof": snapshot,
+    }
+    encoded = json.dumps(scope, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return snapshot, hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def scope_digest(proof: Mapping[str, object], *, repo: str, environment_name: str, model: str) -> str:
+    _, digest = _scoped_proof(proof, repo, environment_name, model)
+    return digest
+
+
+def _has_records(value: object) -> bool:
+    return isinstance(value, Sequence) and not isinstance(value, (str, bytes)) and bool(value)
+
+
+def _trimmed(value: object) -> bool:
+    return isinstance(value, str) and bool(value) and value == value.strip()
+
+
+def _fresh(observed_at: int, now: float, max_age: float) -> bool:
+    return _finite(observed_at) and 0 <= now - observed_at <= max_age
+
+
+def _collect_bindings(
+    evidence: TrustedEvidence | None, key: ProfileKey, now: float, max_age: float, logins: dict[str, set[str]],
+) -> Sequence[LoginBinding] | Refusal:
+    if not callable(getattr(evidence, "login_for", None)) or not callable(getattr(evidence, "bindings_for", None)):
+        return Refusal("unbound")
+    try:
+        records = evidence.login_for(key)
+    except (LookupError, OSError):
+        return Refusal("unbound")
+    if not _has_records(records) or not all(
+        isinstance(r, LoginEvidence) and _trimmed(r.login) and type(r.observed_at) is int for r in records
+    ):
+        return Refusal("unbound")
+    if any(r.profile != key for r in records):
+        return Refusal("swapped-profile")
+    if len({r.login for r in records}) != 1:
+        return Refusal("ambiguous-alias")
+    if not all(_fresh(item.observed_at, now, max_age) for item in records):
+        return Refusal("stale-binding")
+
+    login = records[0].login
+    try:
+        bindings = evidence.bindings_for(login)
+    except (LookupError, OSError):
+        return Refusal("changed-sign-in")
+    if not _has_records(bindings):
+        return Refusal("changed-sign-in")
+    valid = [
+        b for b in bindings if isinstance(b, LoginBinding) and b.login == login and _trimmed(b.account)
+        and _trimmed(b.scope_digest) and type(b.observed_at) is int
+    ]
+    for binding in valid:
+        if _fresh(binding.observed_at, now, max_age):
+            logins[binding.account].add(login)
+    if len(valid) != len(bindings):
+        return Refusal("changed-sign-in")
+    return valid
+
+
+def _candidate_scope(
+    candidate: Candidate, request: PinRequest, target: LaunchTarget,
+) -> tuple[dict[str, object], str] | Refusal:
+    if not _valid_account(candidate.account):
+        return Refusal("invalid-candidate")
+    issue = _target_issue(target)
+    if issue:
+        return issue
+    if not isinstance(request, PinRequest) or not _non_empty_str(request.model):
+        return Refusal("missing-pin")
+    try:
+        return _scoped_proof(candidate.proof, target.repo, target.environment_name, request.model)
+    except (TypeError, ValueError, RecursionError, LookupError):
+        return Refusal("invalid-proof")
+
+
+def _bind_one(
+    candidate: Candidate, request: PinRequest, target: LaunchTarget, evidence: TrustedEvidence | None,
+    now: float, max_age: float, logins: dict[str, set[str]],
+) -> BoundCandidate | Refusal:
+    if not isinstance(candidate, Candidate):
+        return Refusal("invalid-candidate")
+    if not isinstance(target, LaunchTarget):
+        return Refusal("invalid-target")
+    target = replace(target, account=candidate.account)
+    key = measure_profile(candidate.profile)
+    if isinstance(key, Refusal):
+        return key
+    if not _finite(now) or not _finite(max_age) or max_age < 0:
+        return Refusal("stale-binding")
+    scope = _candidate_scope(candidate, request, target)
+    bindings = _collect_bindings(evidence, key, now, max_age, logins)
+    if isinstance(scope, Refusal):
+        return scope
+    if isinstance(bindings, Refusal):
+        return bindings
+    snapshot, digest = scope
+    if len({b.account for b in bindings}) != 1:
+        return Refusal("ambiguous-alias")
+    if bindings[0].account != candidate.account:
+        return Refusal("swapped-profile")
+    matching = [b for b in bindings if b.scope_digest == digest]
+    if not matching:
+        return Refusal("proof-mismatch")
+    if not all(_fresh(item.observed_at, now, max_age) for item in matching):
+        return Refusal("stale-binding")
+    try:
+        proof = _proof_issue(snapshot, target, now)
+    except OverflowError:
+        return Refusal("stale")
+    if isinstance(proof, Refusal):
+        return proof
+    pin = _pin_issue(request, proof.listing_by_name, target)
+    if isinstance(pin, Refusal):
+        return pin
+    return BoundCandidate(replace(candidate, proof=snapshot), key, bindings[0].login, digest)
+
+
+def bind(
+    candidates: Sequence[Candidate],
+    request: PinRequest,
+    target: LaunchTarget,
+    evidence: TrustedEvidence | None,
+    now: int | float,
+    *,
+    max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
+) -> BindResult:
+    excluded: Counter[str] = Counter()
+    verified = []
+    logins: dict[str, set[str]] = defaultdict(set)
+    for candidate in candidates:
+        result = _bind_one(candidate, request, target, evidence, now, max_age_seconds, logins)
+        if isinstance(result, Refusal):
+            excluded[result.code] += 1
+        else:
+            verified.append(result)
+
+    admitted = []
+    for result in verified:
+        if len(logins[result.candidate.account]) > 1:
+            excluded["ambiguous-alias"] += 1
+        else:
+            admitted.append(result)
+    return BindResult(tuple(admitted), tuple(sorted(excluded.items())))
