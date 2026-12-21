@@ -94,12 +94,19 @@ def test_git_config_list_omits_suite_maintenance_keys(tmp_path: Path) -> None:
     assert "gc.auto" not in listed
 
 
-def test_git_commands_except_config_disable_auto_maintenance() -> None:
+def test_git_commands_except_config_disable_auto_maintenance(tmp_path: Path) -> None:
     from tests.conftest import git_with_maintenance_off
 
     rewritten = git_with_maintenance_off(["git", "commit", "-qm", "fixture"])
     assert rewritten[1:5] == ["-c", "maintenance" + ".auto=false", "-c", "gc.auto=0"]
     assert git_with_maintenance_off(["git", "config", "--list"]) == ["git", "config", "--list"]
+    fake = tmp_path / "git"
+    fake.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake.chmod(0o755)
+    assert git_with_maintenance_off([str(fake), "clone", "dest"]) == [str(fake), "clone", "dest"]
+    assert git_with_maintenance_off(["git", "clone", "dest"], {"PATH": str(tmp_path)}) == [
+        "git", "clone", "dest",
+    ]
 
 
 def test_git_maintenance_lint_catches_a_local_patch(tmp_path: Path) -> None:

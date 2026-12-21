@@ -68,11 +68,41 @@ _REAL_GIT = shutil.which("git") or "/usr/bin/git"
 _GIT_SHIM_DIR: Path | None = None
 
 
-def git_with_maintenance_off(args):
+def _suite_git_paths() -> set[Path]:
+    paths: set[Path] = set()
+    try:
+        paths.add(Path(_REAL_GIT).resolve())
+    except OSError:
+        pass
+    if _GIT_SHIM_DIR is not None:
+        try:
+            paths.add((_GIT_SHIM_DIR / "git").resolve())
+        except OSError:
+            pass
+    return paths
+
+
+def _resolved_git(executable: str, env) -> Path | None:
+    if os.path.dirname(executable):
+        candidate = executable
+    else:
+        search = os.environ.get("PATH", os.defpath) if env is None else env.get("PATH", "")
+        found = shutil.which(executable, path=os.fsdecode(search) if search is not None else "")
+        if found is None:
+            return None
+        candidate = found
+    try:
+        return Path(candidate).resolve()
+    except OSError:
+        return None
+
+
+def git_with_maintenance_off(args, env=None, executable=None):
     if isinstance(args, (str, bytes)) or not args:
         return args
-    executable = os.fsdecode(args[0])
-    if Path(executable).name != "git":
+    command = os.fsdecode(executable if executable is not None else args[0])
+    resolved = _resolved_git(command, env)
+    if resolved is None or resolved not in _suite_git_paths():
         return args
     rest = list(args[1:])
     index = 0
@@ -92,7 +122,11 @@ def git_with_maintenance_off(args):
 
 class _MaintenanceOffPopen(_REAL_POPEN):
     def __init__(self, args, *rest, **kwargs):
-        super().__init__(git_with_maintenance_off(args), *rest, **kwargs)
+        super().__init__(
+            git_with_maintenance_off(args, kwargs.get("env"), kwargs.get("executable")),
+            *rest,
+            **kwargs,
+        )
 
 
 def _install_git_maintenance_shim() -> None:
