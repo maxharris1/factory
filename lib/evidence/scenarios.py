@@ -5,7 +5,10 @@ decides nothing about trust. When the canonical brief carries a QA plan
 (`### QA journeys`, lib.journeys), the scenarios come from it alone, one per
 `### QA criteria` line, and no plan or ready comment is read. A scenario
 that drives a journey new in the pull request is in `new`, never in
-`regression`, so it is never compared against base. When the issue's
+`regression`, so it is never compared against base. Each plan scenario
+carries its check's journey ids in order with their new status; a check
+naming a journey the plan does not list carries none, as does every
+scenario from a builder's section. When the issue's
 criteria are given and a `qa` tag no longer matches the brief's check, or a
 check's ac id is gone, the result is an `EditedTag` naming the first such
 ac id.
@@ -54,7 +57,7 @@ from lib.dispatch.constants import _FENCE_OPEN
 from lib.dispatcher import Comment, _comment_order
 from lib.evidence.criteria import Criterion
 from lib.handoff import HandoffError, parse_comment
-from lib.journeys import QaCheck, QaPlan
+from lib.journeys import Journey, QaCheck, QaPlan
 
 HEADING = "## Verify, live"
 SOURCE_KINDS = ("plan", "ready")
@@ -78,6 +81,7 @@ class Scenario:
     passes: str
     pack: str | None
     saves: tuple[str, ...]
+    journeys: tuple[Journey, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -239,7 +243,7 @@ def from_plan(plan: QaPlan) -> LiveScenarios:
     """One scenario per qa check; a check that drives a new journey is in `new`, not base regression."""
     new = {journey.id for journey in plan.journeys if journey.new}
     scenarios = tuple(
-        Scenario(f"qa-{n}", check.ac, _steps(plan, check, new), check.text, None, ())
+        Scenario(f"qa-{n}", check.ac, _steps(plan, check, new), check.text, None, (), _bound(plan, check, new))
         for n, check in enumerate(plan.checks, start=1)
     )
     fresh = {scenario.id for scenario, check in zip(scenarios, plan.checks) if new & set(check.journeys)}
@@ -248,6 +252,13 @@ def from_plan(plan: QaPlan) -> LiveScenarios:
         regression=tuple(scenario.id for scenario in scenarios if scenario.id not in fresh),
         new=tuple(scenario.id for scenario in scenarios if scenario.id in fresh),
     )
+
+
+def _bound(plan: QaPlan, check: QaCheck, new: set[str]) -> tuple[Journey, ...]:
+    listed = {journey.id for journey in plan.journeys}
+    if not all(journey in listed for journey in check.journeys):
+        return ()
+    return tuple(Journey(journey, new=journey in new) for journey in dict.fromkeys(check.journeys))
 
 
 def _steps(plan: QaPlan, check: QaCheck, new: set[str]) -> str:

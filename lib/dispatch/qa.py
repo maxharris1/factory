@@ -36,6 +36,7 @@ from lib.dispatch.types import Comment, QaDiff, QaTargets, RouteError, TrackedTi
 from lib.factory_md import QA_RUNNERS, QaConfig, QaMix
 from lib.feeder_gates import path_matches
 from lib.handoff import HandoffError, matching_head, parse_comment
+from lib.journeys import ID as JOURNEY_ID, Journey
 from lib.markdown_items import MARKDOWN
 from lib.qa_lane_progress import Attempt, LaunchFailureClass, Milestone, ProgressRecorder
 from lib.qa_evidence import MANIFEST_NAME, has_visual_evidence
@@ -633,6 +634,24 @@ def _not_live_payload(live: LiveScenarios | None) -> list[dict[str, str]]:
     ]
 
 
+def _journeys_from_detail(raw: object) -> tuple[Journey, ...]:
+    """Journeys from a queued scenario, or () when malformed."""
+    if not isinstance(raw, list) or not raw:
+        return ()
+    journeys = []
+    for item in raw:
+        if not (
+            isinstance(item, Mapping)
+            and item.keys() == {"id", "new"}
+            and isinstance(item["id"], str)
+            and JOURNEY_ID.fullmatch(item["id"])
+            and type(item["new"]) is bool
+        ):
+            return ()
+        journeys.append(Journey(item["id"], new=item["new"]))
+    return tuple(journeys) if len({j.id for j in journeys}) == len(journeys) else ()
+
+
 def _live_from_detail(detail: Mapping[str, object]) -> LiveScenarios:
     from lib.evidence.scenarios import LiveScenarios, NotLive, Scenario
 
@@ -645,6 +664,7 @@ def _live_from_detail(detail: Mapping[str, object]) -> LiveScenarios:
                 item["passes"],
                 item["pack"],
                 tuple(item["saves"]),
+                _journeys_from_detail(item.get("journeys")),
             )
             for item in detail.get("live") or ()
         ),
@@ -775,7 +795,8 @@ def _exploration_request(
         for index, check in enumerate(plan.checks, start=1)
         if (sid := f"qa-{index}") not in live_new
         and (scenario := live_by_id.get(sid)) is not None
-        and scenario == planned_by_id.get(sid)
+        and (planned := planned_by_id.get(sid)) is not None
+        and scenario in (planned, replace(planned, journeys=()))
         and check.journeys
         and all(journey in allowed and journey in existing_journeys for journey in check.journeys)
     }
@@ -1150,6 +1171,7 @@ class QaCoordinator:
                     "passes": scenario.passes,
                     "pack": scenario.pack,
                     "saves": list(scenario.saves),
+                    **({"journeys": [{"id": j.id, "new": j.new} for j in scenario.journeys]} if scenario.journeys else {}),
                     **({"target": targets[scenario.id]} if targets and scenario.id in targets else {}),
                 }
                 for scenario in chosen
