@@ -1073,28 +1073,28 @@ def test_activate_3_audit_counts_each_ticket_once_against_actual_runners(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     lab = Lab(tmp_path / "lab", gate="block", runners=("claude-cloud", "cursor-cloud"))
-    tickets = [str(n) for n in range(71101, 71107)]
+    tickets = [str(n) for n in range(40811, 40817)]
     candidate = _audit_preview(lab, tickets[0]).candidate
     expected = preview_distribution(candidate, [(REPO, ticket) for ticket in tickets])
-    _audit_job(lab, "71101", "gemini-trial")
-    _audit_job(lab, "71102", "claude-cloud")
-    _audit_job(lab, "71102", "claude-cloud", attempt=2)
-    _audit_job(lab, "71102", "claude-cloud")
-    _audit_job(lab, "71102", "cursor-cloud", head=HEAD_B,
+    _audit_job(lab, "40811", "gemini-trial")
+    _audit_job(lab, "40812", "claude-cloud")
+    _audit_job(lab, "40812", "claude-cloud", attempt=2)
+    _audit_job(lab, "40812", "claude-cloud")
+    _audit_job(lab, "40812", "cursor-cloud", head=HEAD_B,
                event=("qa-runner-moved", {"to": "cursor-cloud", "reason": "launch-usage-limit"}))
-    _audit_job(lab, "71103", "cursor-cloud")
-    _audit_job(lab, "71104", "claude-cloud")
-    _audit_job(lab, "71105", event=("qa-unserved", {"reason": "capacity"}))
-    _audit_job(lab, "71106")
-    _audit_job(lab, "71101", PRIVATE, mix=replace(AUDIT_MIX, version=2))
-    _audit_job(lab, "71107", "claude-cloud", repo=OTHER)
-    spilled = _audit_job(lab, "71108")
+    _audit_job(lab, "40813", "cursor-cloud")
+    _audit_job(lab, "40814", "claude-cloud")
+    _audit_job(lab, "40815", event=("qa-unserved", {"reason": "capacity"}))
+    _audit_job(lab, "40816")
+    _audit_job(lab, "40811", PRIVATE, mix=replace(AUDIT_MIX, version=2))
+    _audit_job(lab, "40817", "claude-cloud", repo=OTHER)
+    spilled = _audit_job(lab, "40818")
     snapshot = tmp_path / "snapshot"
     snapshot.mkdir()
     db = snapshot_with_mix(lab.run.queue.path, snapshot / "snapshot.db")
     factory = snapshot / "factory.md"
     factory.write_text(FACTORY)
-    forbidden = _forbidden(db, tmp_path) | set(tickets) | {REPO.upper(), OTHER, "71107", "71108"}
+    forbidden = _forbidden(db, tmp_path) | set(tickets) | {REPO.upper(), OTHER, "40817", "40818"}
     with closing(sqlite3.connect(db)) as conn, conn:
         for job, raw in conn.execute("SELECT id, detail FROM jobs WHERE action = 'qa'"):
             record = json.loads(raw)["assignment"]
@@ -1158,19 +1158,19 @@ Audit unreadable QA jobs: 1
 
 def test_audit_separates_same_label_and_bounds_policy_history(tmp_path: Path) -> None:
     lab = Lab(tmp_path, gate="block", runners=("claude-cloud", "cursor-cloud"))
-    _audit_job(lab, "71102", "claude-cloud")
-    conflict = _audit_job(lab, "71102", "cursor-cloud")
-    _audit_job(lab, "71102", "cursor-cloud", mix=CURSOR_MIX)
+    _audit_job(lab, "40812", "claude-cloud")
+    conflict = _audit_job(lab, "40812", "cursor-cloud")
+    _audit_job(lab, "40812", "cursor-cloud", mix=CURSOR_MIX)
     for version in range(2, 6):
-        _audit_job(lab, "71102", mix=replace(AUDIT_MIX, version=version))
-    malformed = _audit_job(lab, "71103")
-    secondary = _audit_job(lab, "71104")
-    lab.enqueue(ticket="71105")
-    invalid = lab.enqueue(ticket="71106")
-    missing_version = _audit_job(lab, "71107")
+        _audit_job(lab, "40812", mix=replace(AUDIT_MIX, version=version))
+    malformed = _audit_job(lab, "40813")
+    secondary = _audit_job(lab, "40814")
+    lab.enqueue(ticket="40815")
+    invalid = lab.enqueue(ticket="40816")
+    missing_version = _audit_job(lab, "40817")
     db = snapshot_with_mix(lab.run.queue.path, tmp_path / "snapshot.db")
     with closing(sqlite3.connect(db)) as conn, conn:
-        cursor = _audit_preview(lab, "71103").assignment_record
+        cursor = _audit_preview(lab, "40813").assignment_record
         conn.execute(
             "UPDATE jobs SET detail = json_set(detail, '$.assignment.selected', json(?), "
             "'$.assignment.profile', json(?)) WHERE id = ?",
@@ -1228,7 +1228,7 @@ def test_activate_3_no_live_call(
 
     lab = Lab(tmp_path / "lab", gate="block", runners=("claude-cloud", "cursor-cloud"))
     assert lab.run.dispatcher.qa.qa_mix is None
-    _audit_job(lab, "71101", "claude-cloud")
+    _audit_job(lab, "40811", "claude-cloud")
     samples = _mix_doc_samples()
     snapshot = tmp_path / "snapshot"
     snapshot.mkdir()

@@ -36,7 +36,7 @@ from lib.qa_runner_policy import MAX_RECORD_LENGTH, MAX_UNIT_LENGTH, decide_qa_r
 from lib.role_router import ReviewShare, ShareTable, central_routing
 
 PROFILES = (
-    QaProfile("claude-cloud", "claude", "claude-opus-5-5", "medium"),
+    QaProfile("claude-cloud", "claude", "claude-opus-5-6", "medium"),
     QaProfile("cursor-cloud", "cursor", "grok-4.7-xhigh", "high"),
     QaProfile("gemini-cloud", "gemini", "gemini-4-neon", "low"),
 )
@@ -103,6 +103,14 @@ def test_policy_1_stages_exact_saved_profiles_and_project_limits(inputs):
         candidate.saved_version = 2
     with pytest.raises(TypeError):
         candidate.allowed_environments["gemini-cloud"] = "other"
+
+
+def test_claude_cloud_profile_follows_the_shipped_qa_pool_without_a_save(tmp_path):
+    db = tmp_path / "empty.db"
+    queue.SQLiteJobQueue(db, clock=lambda: 1.0)
+    with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as connection:
+        profiles = read_saved_qa_mix(connection, central_routing()).profiles
+    assert QaProfile("claude-cloud", "claude", "claude-opus-5-6", "medium") in profiles
 
 
 def test_policy_1_copies_caller_owned_mappings(inputs):
@@ -253,15 +261,15 @@ def candidate(inputs):
 
 
 @pytest.mark.parametrize(("ticket", "draw", "runner", "assignment_id"), [
-    ("1", "a32fbb263eb6833d", "cursor-cloud", "9be61156e8ac20f9"),
-    ("2", "c679cdad684cc951", "gemini-cloud", "66028d7d6c4ab9b0"),
-    ("3", "1bae1a2d20a1ac35", "claude-cloud", "6f1986108be61091"),
-    ("APP-29", "2fdc00a8cdd0fad1", "claude-cloud", "345ff56843e7d0d8"),
-    ("10000", "d2c48bc60fa55210", "gemini-cloud", "f75d2c8aaab8ed22"),
+    ("1", "502bd5f1bea776f6", "cursor-cloud", "a46e09aeb0478a01"),
+    ("2", "2061bb8cce78d37f", "claude-cloud", "1883900d1e99bf0d"),
+    ("3", "bd0fe175932fc3f2", "gemini-cloud", "bf7f9960dd5960ef"),
+    ("APP-29", "2f30a7b88fbf4236", "claude-cloud", "f35e1ffc45d3805e"),
+    ("10000", "c3ea51a283401339", "gemini-cloud", "c69a4d890153555f"),
 ])
 def test_policy_2_fixed_vectors(candidate, ticket, draw, runner, assignment_id):
     decision = decide_mixed_qa_runner(candidate, " ORG/Repo ", f" {ticket} ")
-    assert decision.policy_version == "qa-mixed-alloc/v1:s1:r7:0a7f97812f695ffd"
+    assert decision.policy_version == "qa-mixed-alloc/v1:s1:r7:6963473003d3123a"
     assert decision.unit == f"org/repo#{ticket}"
     assert decision.selected == runner
     assert decision.assignment_id == assignment_id
@@ -388,8 +396,8 @@ def test_policy_2_batch_reports_actual_draws_without_quotas(candidate):
     preview = preview_distribution(candidate, ((candidate.repo, t) for t in TICKETS))
     assert preview.total == 10_000
     assert preview.requested == candidate.weights
-    assert dict(preview.counts) == {"claude-cloud": 3076, "cursor-cloud": 3988, "gemini-cloud": 2936}
-    assert dict(preview.observed) == pytest.approx({"claude-cloud": 30.76, "cursor-cloud": 39.88, "gemini-cloud": 29.36})
+    assert dict(preview.counts) == {"claude-cloud": 2932, "cursor-cloud": 3911, "gemini-cloud": 3157}
+    assert dict(preview.observed) == pytest.approx({"claude-cloud": 29.32, "cursor-cloud": 39.11, "gemini-cloud": 31.57})
     empty = preview_distribution(candidate, [])
     assert empty.total == 0 and not any(dict(empty.observed).values())
 
