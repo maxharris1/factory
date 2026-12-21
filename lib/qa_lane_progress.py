@@ -850,6 +850,10 @@ class FinalProbe:
         if self.outcome not in get_args(FinalOutcome):
             raise ValueError("invalid final outcome")
 
+    @property
+    def confirmed(self) -> bool:
+        return self.outcome not in ("unfinished", "not-read")
+
 
 @dataclass(frozen=True)
 class ObservationRecord:
@@ -994,18 +998,11 @@ def with_final(record: ObservationRecord, at: float, outcome: FinalOutcome) -> O
     return replace(record, final=FinalProbe(at, outcome))
 
 
-_UNCONFIRMED_FINAL_OUTCOMES: frozenset[FinalOutcome] = frozenset({"unfinished", "not-read"})
-
-
 def settle_final(record: ObservationRecord, at: float, outcome: FinalOutcome) -> ObservationRecord:
     """Keep the first confirmed final; only a same-or-later probe may replace an unconfirmed one."""
     candidate = FinalProbe(at, outcome)
     existing = record.final
-    if existing is not None and (
-        candidate.at < existing.at
-        or existing.outcome not in _UNCONFIRMED_FINAL_OUTCOMES
-        or candidate == existing
-    ):
+    if existing is not None and (candidate.at < existing.at or existing.confirmed or candidate == existing):
         return record
     return replace(record, final=candidate)
 
