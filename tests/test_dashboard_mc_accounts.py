@@ -2886,7 +2886,7 @@ def test_review_model_and_effort_save_with_shares_and_read_back(tmp_path):
     ])
     model_read, effort_read = live_editor._reads(out)
     assert (model_read["value"], model_read["text"]) == (
-        "claude-opus-5-5", "claude-haiku-5-5claude-opus-5-5claude-sonnet-5-5")
+        "claude-opus-5-6", "claude-haiku-5-5claude-opus-5-6claude-sonnet-5-5")
     assert (effort_read["value"], effort_read["text"]) == ("medium", "maxxhighhighmediumlow")
     shares = {
         "claude": {"difficulty": "hard", "build": 50, "review": 45, "plan": 100, "orchestrate": 100, "qa": 100},
@@ -2980,7 +2980,7 @@ def _apply(db, yml, body, request_id="req-2"):
 
 
 BUILD_POOL = [
-    {"harness": "claude", "model": "claude-opus-5-5", "effort": "medium"},
+    {"harness": "claude", "model": "claude-opus-5-6", "effort": "medium"},
     {"harness": "codex", "model": "gpt-6.2-astra", "effort": "high"},
     {"harness": "cursor", "model": "grok-4.7-xhigh", "effort": "high"},
 ]
@@ -3001,7 +3001,7 @@ def test_build_model_and_effort_save_with_shares_and_read_back(tmp_path):
     ])
     model_read, effort_read, cursor_model = live_editor._reads(out)
     assert (model_read["value"], model_read["text"]) == (
-        "claude-opus-5-5", "claude-haiku-5-5claude-opus-5-5claude-sonnet-5-5")
+        "claude-opus-5-6", "claude-haiku-5-5claude-opus-5-6claude-sonnet-5-5")
     assert (effort_read["value"], effort_read["text"]) == ("medium", "maxxhighhighmediumlow")
     assert (cursor_model["value"], cursor_model["text"]) == ("grok-4.7-xhigh", "grok-4.7-xhigh")
     drafted = _parse_routing_detail(next(step["grab"] for step in out["steps"] if "grab" in step))
@@ -3675,7 +3675,7 @@ def test_ordered_add_save_matches_request_and_reads_back(tmp_path):
         SAVE_MIX, SETTLE,
     ])
     plan = [
-        {"harness": "claude", "model": "claude-opus-5-5", "effort": "high"},
+        {"harness": "claude", "model": "claude-opus-5-6", "effort": "high"},
         {"harness": "codex", "model": "gpt-6.2-astra", "effort": "high"},
         {"harness": "cursor", "model": "grok-4.7-xhigh", "effort": "low"},
         {"harness": "gemini", "model": "gemini-4-neon", "effort": "high"},
@@ -3804,7 +3804,7 @@ def test_review_add_survives_a_dirty_poll(tmp_path, saved, poll, bump):
     assert (_parse_routing_detail(after)["buttons"]["review"]["summary"]
             == _parse_routing_detail(before)["buttons"]["review"]["summary"])
     claude = next(r for r in rows_after if r["harness"] == "claude")
-    assert claude["model_select"]["value"] == ("claude-sonnet-5-5" if poll == "changed" else "claude-opus-5-5")
+    assert claude["model_select"]["value"] == ("claude-sonnet-5-5" if poll == "changed" else "claude-opus-5-6")
     (save,) = live_editor._reads(out)
     assert not save["disabled"]
 
@@ -4064,7 +4064,7 @@ def test_build_add_survives_a_dirty_poll(tmp_path, saved, poll, bump):
     assert (_parse_routing_detail(after)["buttons"]["build"]["summary"]
             == _parse_routing_detail(before)["buttons"]["build"]["summary"])
     claude = _row_of(after, "claude")
-    assert claude["model_select"]["value"] == ("claude-sonnet-5-5" if poll == "changed" else "claude-opus-5-5")
+    assert claude["model_select"]["value"] == ("claude-sonnet-5-5" if poll == "changed" else "claude-opus-5-6")
     (save,) = live_editor._reads(out)
     assert not save["disabled"]
 
@@ -6495,7 +6495,7 @@ def test_catalog_model_removal_blocks_in_use_and_removes_unused(tmp_path):
     yml = live_editor._yml(tmp_path)
     routing_settings.add_model(db, "claude", "claude-unused-test")
     snapshot = live_editor.routing_snapshot(db, log, yml)
-    in_use_btn = {"attr": {"data-op": "remove-model", "data-harness": "claude", "data-model": "claude-opus-5-5"}}
+    in_use_btn = {"attr": {"data-op": "remove-model", "data-harness": "claude", "data-model": "claude-opus-5-6"}}
     unused_btn = {"attr": {"data-op": "remove-model", "data-harness": "claude", "data-model": "claude-unused-test"}}
     applied = live_editor._with_results(snapshot, live_editor._result_row(
         "remove-req", op="remove-model", previous="defaults", new="defaults"))

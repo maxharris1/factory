@@ -141,7 +141,7 @@ def test_an_unloadable_routing_yml_raises_a_config_error(tmp_path: Path, text: s
 def test_shipped_planning_slots_resolve_on_each_harness(slot: str, effort: str) -> None:
     routing, findings = load_routing_yml(ROOT / ROUTING_PATH)
     assert routing is not None and not findings
-    candidates = [("claude", "claude-opus-5-5"), ("codex", "gpt-6.2-astra"), ("gemini", "gemini-4-neon")]
+    candidates = [("claude", "claude-opus-5-6"), ("codex", "gpt-6.2-astra"), ("gemini", "gemini-4-neon")]
     pool, _ = slot_pool(slot, routing=routing)
     assert [(cand.harness, cand.model) for cand in pool] == candidates
     for harness, model in candidates:
@@ -927,10 +927,10 @@ def test_a_review_job_through_codex_review_harness_gets_the_routed_reviewer_pick
 def test_build_and_fix_jobs_through_claude_harness_get_the_routed_build_pick(
     action: str, pinned: list[str]
 ) -> None:
-    routing = json.loads(_build_detail("claude", "claude-opus-5-5", "medium"))["routing"]
+    routing = json.loads(_build_detail("claude", "claude-opus-5-6", "medium"))["routing"]
     detail = json.dumps({"action": action, "routing": routing})
     assert routing_argv_for_detail(["claude-harness", "-p", *pinned], harness="claude", detail=detail) == [
-        "claude-harness", "-p", "--model", "claude-opus-5-5", "--effort", "medium",
+        "claude-harness", "-p", "--model", "claude-opus-5-6", "--effort", "medium",
     ]
 
 

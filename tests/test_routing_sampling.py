@@ -1784,7 +1784,7 @@ def test_an_outside_ready_with_no_cross_family_reviewer_left_on_goes_stuck(tmp_p
 @pytest.mark.parametrize("present", [False, True])
 @pytest.mark.parametrize(
     ("named", "harness", "file_model", "file_effort"),
-    [("builder", "claude", "claude-opus-5-5", "medium"),
+    [("builder", "claude", "claude-opus-5-6", "medium"),
      ("reviewer", "gemini", "gemini-4-neon", "high")],
 )
 def test_a_named_go_honors_the_pin_and_takes_no_draw(

@@ -65,11 +65,11 @@ def test_shipped_table_lists_every_harness_with_its_models():
     assert editable_harnesses(SHIPPED) == (
         HarnessRow(
             "claude",
-            Seat("claude-opus-5-5", "anthropic"),
-            Seat("claude-opus-5-5", "anthropic"),
-            Seat("claude-opus-5-5", "anthropic"),
-            Seat("claude-opus-5-5", "anthropic"),
-            Seat("claude-opus-5-5", "anthropic"),
+            Seat("claude-opus-5-6", "anthropic"),
+            Seat("claude-opus-5-6", "anthropic"),
+            Seat("claude-opus-5-6", "anthropic"),
+            Seat("claude-opus-5-6", "anthropic"),
+            Seat("claude-opus-5-6", "anthropic"),
         ),
         HarnessRow(
             "codex",
@@ -97,9 +97,9 @@ def test_small_tier_drops_cursor_and_uses_the_tier_models():
             "claude",
             Seat("claude-sonnet-5-5", "anthropic"),
             Seat("claude-sonnet-5-5", "anthropic"),
-            Seat("claude-opus-5-5", "anthropic"),
-            Seat("claude-opus-5-5", "anthropic"),
-            Seat("claude-opus-5-5", "anthropic"),
+            Seat("claude-opus-5-6", "anthropic"),
+            Seat("claude-opus-5-6", "anthropic"),
+            Seat("claude-opus-5-6", "anthropic"),
         ),
         HarnessRow(
             "codex",
@@ -1327,7 +1327,7 @@ def test_catalog_persists_custom_choices_independently_of_the_mix(tmp_path):
         original = mix(conn)
         choices = routing_settings.catalog(conn, config)
         assert set(choices["cursor"]["gpt-small-only"]) == efforts
-        assert set(choices["claude"]["claude-opus-5-5"]) == efforts
+        assert set(choices["claude"]["claude-opus-5-6"]) == efforts
         assert set(choices["codex"]["gpt-6.2-astra"]) == efforts
     for _ in range(2):
         routing_settings.add_model(db, "cursor", "gpt-new")
@@ -1489,3 +1489,93 @@ def test_a_review_removal_save_leaves_no_share_entry_and_a_zero_share_keeps_one(
 
     assert ("cursor" in {c.harness for c in central_pool(config, "review")}) is pool
     assert {e.harness: e.share for e in table.entries_for("review")}.get("cursor") == entry
+
+
+def test_shipped_claude_opus_candidates_are_opus_5_6():
+    expected_roles = {
+        "orchestrate": "medium",
+        "plan": "high",
+        "plan:light": "medium",
+        "build": "medium",
+        "build:feature": "medium",
+        "build:bug": "medium",
+        "build:refactor": "medium",
+        "build:perf": "medium",
+        "review": "medium",
+        "qa": "medium",
+        "helper:deep": "medium",
+    }
+    expected_overrides = {
+        ("unlimited", "orchestrate"): "max",
+        ("unlimited", "plan"): "max",
+        ("unlimited", "review"): "max",
+    }
+    seen_roles: dict[str, tuple[str | None, str | None]] = {}
+    for slot, pool in SHIPPED.roles.items():
+        if pool == "inherit":
+            continue
+        for cand in pool:
+            if cand.harness == "claude" and (cand.model or "").startswith("claude-opus-"):
+                seen_roles[slot] = (cand.model, cand.effort)
+    assert seen_roles == {slot: ("claude-opus-5-6", effort) for slot, effort in expected_roles.items()}
+
+    seen_overrides: dict[tuple[str, str], tuple[str | None, str | None]] = {}
+    for tier, roles in SHIPPED.budget_overrides.items():
+        for slot, pool in roles.items():
+            if pool == "inherit":
+                continue
+            for cand in pool:
+                if cand.harness == "claude" and (cand.model or "").startswith("claude-opus-"):
+                    seen_overrides[(tier, slot)] = (cand.model, cand.effort)
+    assert seen_overrides == {
+        key: ("claude-opus-5-6", effort) for key, effort in expected_overrides.items()
+    }
+    assert [c.model for c in SHIPPED.roles["helper:standard"] if c.harness == "claude"] == ["claude-sonnet-5-5"]
+    assert [c.model for c in SHIPPED.roles["helper:fast"] if c.harness == "claude"] == ["claude-haiku-5-5"]
+
+
+def test_resaved_opus_pools_route_every_claude_opus_role_to_opus_5_6(tmp_path):
+    db = tmp_path / "orch.db"
+    saved_roles = ("build", "orchestrate", "plan", "qa", "review")
+
+    def _pool_with_claude(role: str, model: str) -> list[dict[str, str | None]]:
+        return [
+            _candidate(c.harness, model if c.harness == "claude" else c.model, c.effort)
+            for c in central_pool(SHIPPED, role)
+        ]
+
+    pools_v1 = {role: _pool_with_claude(role, "claude-opus-5-5") for role in saved_roles}
+    assert _save(db, "opus-5-5", {"shares": SPLIT, "pools": pools_v1}, expect=None).result == "applied"
+
+    with closing(sqlite3.connect(db)) as conn:
+        config_v1, table_v1 = routing_settings.live_routing(conn, SHIPPED)
+
+    overridden_slots = (
+        "build", "build:feature", "build:bug", "build:refactor", "build:perf",
+        "orchestrate", "plan", "qa", "review",
+    )
+    for slot in overridden_slots:
+        claude = [c for c in central_pool(config_v1, slot) if c.harness == "claude"]
+        assert [c.model for c in claude] == ["claude-opus-5-5"], slot
+    for slot in ("plan:light", "helper:deep"):
+        claude = [c for c in central_pool(config_v1, slot) if c.harness == "claude"]
+        assert [c.model for c in claude] == ["claude-opus-5-6"], slot
+
+    pools_v2 = {role: _pool_with_claude(role, "claude-opus-5-6") for role in saved_roles}
+    assert _save(db, "opus-5-6", {"shares": SPLIT, "pools": pools_v2}, expect=1).result == "applied"
+
+    with closing(sqlite3.connect(db)) as conn:
+        config_v2, table_v2 = routing_settings.live_routing(conn, SHIPPED)
+        choices = routing_settings.catalog(conn, SHIPPED)
+
+    all_opus_slots = (*overridden_slots, "plan:light", "helper:deep")
+    for slot in all_opus_slots:
+        claude = [c for c in central_pool(config_v2, slot) if c.harness == "claude"]
+        expected_effort = "high" if slot == "plan" else "medium"
+        assert claude == [Candidate("claude", "claude-opus-5-6", expected_effort)], slot
+    for role in saved_roles:
+        before = [(c.harness, c.effort) for c in central_pool(config_v1, role)]
+        after = [(c.harness, c.effort) for c in central_pool(config_v2, role)]
+        assert after == before, role
+    assert table_v2 == replace(table_v1, version=2)
+    assert "claude-opus-5-6" in choices["claude"]

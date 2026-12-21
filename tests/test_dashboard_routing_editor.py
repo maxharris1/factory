@@ -36,9 +36,9 @@ def _cell(model, share, *, listed=True, on=True, flag=None):
 def _row(harness, difficulty, build, review, plan=None, orchestrate=None, qa=None):
     defaults = {
         "claude": (
-            _cell("claude-opus-5-5", 100),
-            _cell("claude-opus-5-5", 100),
-            _cell("claude-opus-5-5", 100),
+            _cell("claude-opus-5-6", 100),
+            _cell("claude-opus-5-6", 100),
+            _cell("claude-opus-5-6", 100),
         ),
         "codex": (
             _cell("gpt-6.2-astra", 0),
@@ -74,7 +74,7 @@ def _editor(db, log, yml=None) -> dict:
 
 
 SHIPPED_DEFAULT_ROWS = [
-    _row("claude", "any", _cell("claude-opus-5-5", None), _cell("claude-opus-5-5", None)),
+    _row("claude", "any", _cell("claude-opus-5-6", None), _cell("claude-opus-5-6", None)),
     _row("codex", "any", _cell("gpt-6.2-astra", None), _cell("gpt-6.2-sol", None)),
     _row("cursor", "any", _cell("grok-4.7-xhigh", None), _cell("grok-4.7-xhigh", None)),
     _row("gemini", "hard", _cell("gemini-4-neon", 25), _cell("gemini-4-neon", None)),
@@ -82,7 +82,7 @@ SHIPPED_DEFAULT_ROWS = [
 
 
 SHIPPED_MODELS = {
-    "claude": ["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"],
+    "claude": ["claude-haiku-5-5", "claude-opus-5-6", "claude-sonnet-5-5"],
     "codex": ["gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol"],
     "cursor": ["grok-4.7-xhigh"],
     "gemini": ["gemini-4-hydrogen", "gemini-4-neon"],
@@ -130,7 +130,7 @@ def test_a_saved_override_reads_back_with_version_saver_and_shares(tmp_path):
     )
     assert (editor["name"], editor["pools"]) == (None, {})
     assert editor["rows"] == [
-        _row("claude", "hard", _cell("claude-opus-5-5", 50), _cell("claude-opus-5-5", 50)),
+        _row("claude", "hard", _cell("claude-opus-5-6", 50), _cell("claude-opus-5-6", 50)),
         _row("codex", "any", _cell("gpt-6.2-astra", 25), _cell("gpt-6.2-sol", 50)),
         _row(
             "cursor", "any",
@@ -278,7 +278,7 @@ def test_rows_are_flagged_when_the_table_and_the_override_drift(tmp_path):
     assert _save(db, before, "req-1", OVERRIDE, expect=None).result == "applied"
     after = _yml(tmp_path, drop=(("gemini", "build"),), name="after.yml")
     assert _editor(db, log, after)["rows"] == [
-        _row("claude", "hard", _cell("claude-opus-5-5", 50), _cell("claude-opus-5-5", 50)),
+        _row("claude", "hard", _cell("claude-opus-5-6", 50), _cell("claude-opus-5-6", 50)),
         _row("codex", "any", _cell("gpt-6.2-astra", 25), _cell("gpt-6.2-sol", 50)),
         _row(
             "cursor", "any",
