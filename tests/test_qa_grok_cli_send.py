@@ -3,13 +3,18 @@ from __future__ import annotations
 import ast
 import base64
 import json
+import logging
 import os
 import stat
 import subprocess
 import sys
+import tempfile
+import threading
 import time
-from collections.abc import Callable
-from dataclasses import replace
+import traceback
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +35,7 @@ from tests.test_qa_grok_cli_plan import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+_REAL_POPEN = subprocess.Popen
 MODULE_PATH = ROOT / "lib/qa_runners/grok_cli_send.py"
 BRIEF = "Verify personal subscription QA launch plan"
 _FORBIDDEN_WORDS = ("push", "upload", "branch", "resume", "continue", "session", "transfer")
@@ -100,6 +106,7 @@ def git_calls(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
 
 class _FakeCli:
     def __init__(self, binary: Path, log_path: Path, scenario_path: Path) -> None:
+        self.dir = log_path.parent
         self.binary = str(binary)
         self.log_path = log_path
         self.scenario_path = scenario_path
@@ -126,10 +133,11 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 @pytest.fixture
 def fake_cli(tmp_path: Path) -> _FakeCli:
-    scenario_path = tmp_path / "fake-grok-scenario.json"
-    log_path = tmp_path / "fake-grok-invocations.jsonl"
-    script = tmp_path / "bin/grok"
-    script.parent.mkdir()
+    fake_dir = tmp_path / "fake"
+    scenario_path = fake_dir / "fake-grok-scenario.json"
+    log_path = fake_dir / "fake-grok-invocations.jsonl"
+    script = fake_dir / "bin/grok"
+    script.parent.mkdir(parents=True)
     scenario_path.write_text(json.dumps({"stdout": json.dumps(_DEFAULT_REPLY)}), encoding="utf-8")
     body = f"""#!{sys.executable}
 import base64, json, os, subprocess, sys, time
@@ -140,17 +148,28 @@ LOG = Path({str(log_path)!r})
 PROBES = LOG.with_name("fake-grok-probes.jsonl")
 cfg = json.loads(SCENARIO.read_text(encoding="utf-8"))
 
+def hold(kind):
+    if not cfg.get("hold_dir"):
+        return
+    pidfile = Path(cfg["hold_dir"]) / f"{{kind}}-{{os.getpid()}}.pid"
+    pidfile.with_suffix(".tmp").touch()
+    pidfile.with_suffix(".tmp").rename(pidfile)
+    deadline = time.monotonic() + 10
+    while not pidfile.with_suffix(".release").exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+
 if sys.argv[1:] == ["cloud", "send", "--help"]:
     with PROBES.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps({{"argv": sys.argv, "cwd": os.getcwd(), "env": dict(os.environ)}}) + "\\n")
+    hold("probe")
     if cfg.get("help_grandchild_pidfile"):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         Path(cfg["help_grandchild_pidfile"]).write_text(str(child.pid), encoding="utf-8")
-    if cfg.get("help_sleep"):
-        time.sleep(float(cfg["help_sleep"]))
     if cfg.get("help_stderr"):
         sys.stderr.buffer.write(str(cfg["help_stderr"]).encode("utf-8") * int(cfg.get("help_stderr_repeat", 1)))
         sys.stderr.buffer.flush()
+    if cfg.get("help_sleep"):
+        time.sleep(float(cfg["help_sleep"]))
     if cfg.get("help_b64"):
         sys.stdout.buffer.write(base64.b64decode(cfg["help_b64"]))
     else:
@@ -158,6 +177,7 @@ if sys.argv[1:] == ["cloud", "send", "--help"]:
     sys.stdout.buffer.flush()
     raise SystemExit(int(cfg.get("help_exit", 0)))
 
+hold("send")
 if cfg.get("close_stdin_early"):
     os.close(0)
     stdin_bytes = b""
@@ -198,12 +218,12 @@ if cfg.get("grandchild_pidfile"):
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     Path(cfg["grandchild_pidfile"]).write_text(str(child.pid), encoding="utf-8")
 
-if cfg.get("sleep"):
-    time.sleep(float(cfg["sleep"]))
-
 if cfg.get("stderr"):
     sys.stderr.buffer.write(str(cfg["stderr"]).encode("utf-8") * int(cfg.get("stderr_repeat", 1)))
     sys.stderr.buffer.flush()
+
+if cfg.get("sleep"):
+    time.sleep(float(cfg["sleep"]))
 
 if cfg.get("stdout_b64"):
     sys.stdout.buffer.write(base64.b64decode(cfg["stdout_b64"]))
@@ -1208,3 +1228,169 @@ def test_private_delivery_accepts_wrapped_stdin_help(
     assert len(fake_cli.probes()) == 2
     assert all(probe["cwd"] == launch_plan.cwd for probe in fake_cli.probes())
     assert len(fake_cli.invocations()) == 1
+
+
+_PRIVATE_BRIEF = "PRIVATE-BRIEF-SENTINEL-7352"
+_SIGNED_URL = "https://storage.example.invalid/brief?X-Amz-Signature=SIGNED-URL-SENTINEL-7352"
+_SESSION_MATERIAL = "SESSION-MATERIAL-SENTINEL-7352"
+_PROVIDER_OUTPUT = "PROVIDER-OUTPUT-SENTINEL-7352"
+_SENTINELS = (_PRIVATE_BRIEF, "SIGNED-URL-SENTINEL-7352", _SESSION_MATERIAL, _PROVIDER_OUTPUT)
+_TAINT = f"{_PROVIDER_OUTPUT} {_SESSION_MATERIAL} {_SIGNED_URL}\n"
+_TAINTED_CHOICES_HELP = (
+    _help(drop="speed") + f"      --speed <SPEED>  Speed tier [possible values: fast, {_PROVIDER_OUTPUT}]\n"
+)
+_TAINTED_REPLY = {**_DEFAULT_REPLY, "session": _SESSION_MATERIAL, "output": _TAINT}
+
+
+def _inspect_live_process(pid: int) -> bytes:
+    proc = Path(f"/proc/{pid}")
+    if proc.exists():
+        return (proc / "cmdline").read_bytes() + b"\0" + (proc / "environ").read_bytes()
+    with _REAL_POPEN(["ps", "-ww", "-o", "command=", "-p", str(pid)], stdout=subprocess.PIPE) as ps:
+        return ps.communicate()[0]
+
+
+@contextmanager
+def _watch_held_processes(hold_dir: Path) -> Iterator[list[tuple[str, bytes]]]:
+    listings: list[tuple[str, bytes]] = []
+    errors: list[Exception] = []
+    stop = threading.Event()
+
+    def watch() -> None:
+        while not stop.wait(0.01):
+            for pidfile in hold_dir.glob("*.pid"):
+                release = pidfile.with_suffix(".release")
+                if release.exists():
+                    continue
+                kind, pid = pidfile.stem.split("-")
+                try:
+                    listings.append((kind, _inspect_live_process(int(pid))))
+                except Exception as exc:
+                    errors.append(exc)
+                finally:
+                    release.touch()
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        yield listings
+    finally:
+        stop.set()
+        watcher.join()
+        for pidfile in hold_dir.glob("*.pid"):
+            pidfile.with_suffix(".release").touch()
+    if errors:
+        raise errors[0]
+
+
+_LEAK_CASES: dict[str, tuple[dict[str, Any], dict[str, Any], type[Exception] | None, str]] = {
+    "success": ({}, {}, None, ""),
+    "probe-refused": (
+        {"help": _help(message=f"Message text {_TAINT.strip()}")},
+        {},
+        LaunchFailed,
+        "private-delivery-unavailable",
+    ),
+    "probe-failed": ({"help_exit": 2}, {}, LaunchFailed, "probe-cli-failed"),
+    "send-nonzero-exit": ({"stdout": _TAINT, "exit_code": 1}, {}, RunnerOutage, "cli-failed"),
+    "tainted-signed-url-reply": (
+        {"stdout": json.dumps({**_TAINTED_REPLY, "url": _SIGNED_URL})},
+        {},
+        RunnerOutage,
+        "malformed-reply",
+    ),
+    "oversize": (
+        {"stdout": _TAINT, "stdout_repeat": 20, "stderr_repeat": 20},
+        {"max_output_bytes": 1024},
+        RunnerOutage,
+        "oversize",
+    ),
+    "timeout": ({"sleep": 10.0}, {"timeout_seconds": 3.0}, RunnerOutage, "timeout"),
+}
+
+
+@pytest.mark.parametrize("name", _LEAK_CASES)
+def test_sentinels_never_leak_to_process_listing_logs_errors_or_disk(
+    name: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    tmp_path: Path,
+    git_calls: list[list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    scenario, config_kwargs, error, code = _LEAK_CASES[name]
+    hold_dir = fake_cli.dir / "hold"
+    hold_dir.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    monkeypatch.setenv("GROK_SESSION_TOKEN", _SESSION_MATERIAL)
+    monkeypatch.setenv("GROK_LAST_OUTPUT", _PROVIDER_OUTPUT)
+    fake_cli.configure(
+        {
+            "help": _TAINTED_CHOICES_HELP,
+            "help_stderr": _TAINT,
+            "stdout": json.dumps(_TAINTED_REPLY),
+            "stderr": _TAINT,
+            **scenario,
+            "hold_dir": str(hold_dir),
+        }
+    )
+    received: dict[int, bytearray] = {}
+    real_read = os.read
+
+    def spy_read(fd: int, size: int) -> bytes:
+        chunk = real_read(fd, size)
+        received.setdefault(fd, bytearray()).extend(chunk)
+        return chunk
+
+    monkeypatch.setattr(os, "read", spy_read)
+    caplog.set_level(logging.DEBUG)
+    brief = f"{BRIEF}\n{_PRIVATE_BRIEF}\n{_SIGNED_URL}"
+    launch_plan = _plan(git_fixture, profile_fixture, PinRequest("grok-4.7", "high", "fast"), brief=brief)
+    sender = GrokCliSender(_config(fake_cli.binary, work_root, **{"timeout_seconds": 10.0, **config_kwargs}))
+    surfaces: dict[str, str] = {}
+
+    with _watch_held_processes(hold_dir) as listings:
+        caps = sender.probe_send_capabilities(launch_plan, now=NOW)
+        received.clear()
+        if error is None:
+            launched = sender.send(launch_plan, now=NOW)
+            assert launched == Launched(agent_id="run-7292", url="https://grok.x.ai/runs/run-7292")
+            surfaces["launched"] = repr(launched)
+        else:
+            with pytest.raises(error, match=rf"\Agrok-send-{code}\Z") as info:
+                sender.send(launch_plan, now=NOW)
+            exc = info.value
+            assert submission_uncertain(exc) is (error is RunnerOutage)
+            assert exc.__cause__ is None and exc.__context__ is None
+            surfaces["error"] = f"{exc.args!r} {exc!r} {''.join(traceback.format_exception(exc))}"
+
+    sends = error is not LaunchFailed
+    assert [kind for kind, _listing in listings] == ["probe", "probe", *["send"] * sends]
+    assert all(fake_cli.binary.encode() in listing for _kind, listing in listings)
+    provider_bytes = b"\n".join(received.values())
+    assert _PROVIDER_OUTPUT.encode() in provider_bytes and _SESSION_MATERIAL.encode() in provider_bytes
+    invocations = fake_cli.invocations()
+    assert len(invocations) == sends
+    assert all(_PRIVATE_BRIEF in seen["stdin"] and _SIGNED_URL in seen["stdin"] for seen in invocations)
+    if name == "success":
+        assert caps == SendCapabilities(True, True, True, frozenset({"effort", "speed"}))
+
+    surfaces["listings"] = repr(listings)
+    surfaces["git"] = repr(git_calls)
+    surfaces["logs"] = caplog.text + "".join(repr(vars(record)) for record in caplog.records)
+    surfaces["output"] = "".join(capfd.readouterr())
+    surfaces["reprs"] = repr(
+        (sender, sender.config, build_send(launch_plan, sender.config, now=NOW), caps, asdict(caps))
+    )
+    assert list(work_root.iterdir()) == []
+    for path in tmp_path.rglob("*"):
+        if not path.is_relative_to(fake_cli.dir):
+            surfaces[str(path)] = f"{path} {path.read_bytes()!r}" if path.is_file() else str(path)
+    leaks = [(where, item) for where, text in surfaces.items() for item in _SENTINELS if item in text]
+    assert leaks == []

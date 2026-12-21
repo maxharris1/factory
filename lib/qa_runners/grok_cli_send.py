@@ -136,7 +136,6 @@ class SendCapabilities:
     long_format: bool
     params: frozenset[str] = frozenset()
     probe_error: str | None = None
-    choices: tuple[tuple[str, frozenset[str]], ...] = ()
 
 
 def _header_value(value: object) -> bool:
@@ -461,7 +460,11 @@ def _split_description(name: str, desc: str) -> tuple[str, frozenset[str] | None
     return (desc, choices) if not desc or grammar.fullmatch(desc) else None
 
 
-def _parse_send_help(text: str) -> SendCapabilities:
+def _requested_params(argv: tuple[str, ...]) -> dict[str, str]:
+    return {argv[i][2:]: argv[i + 1] for i in range(len(argv) - 1) if argv[i] in ("--effort", "--speed")}
+
+
+def _parse_send_help(text: str, requested: Mapping[str, str]) -> SendCapabilities:
     descriptions: dict[str, list[str]] = {}
     in_options = True
     active: list[str] | None = None
@@ -492,20 +495,19 @@ def _parse_send_help(text: str) -> SendCapabilities:
             active.append(match.group("desc"))
 
     supported: dict[str, str] = {}
-    choices: dict[str, frozenset[str]] = {}
+    wanted = {"format": CLI_FORMAT_ARGS[1], **requested}
     for name, desc in descriptions.items():
         split = _split_description(name, " ".join(desc))
-        if split is not None:
-            supported[name] = split[0]
-            if split[1] is not None:
-                choices[name] = split[1]
-    params = frozenset(SUPPORTED_CLI_PARAMS & supported.keys())
+        if split is None:
+            continue
+        description, choices = split
+        if choices is None or name not in wanted or wanted[name] in choices:
+            supported[name] = description
     return SendCapabilities(
         stdin_message=bool(supported.get("message")),
         long_model="model" in supported,
-        long_format="format" in supported and CLI_FORMAT_ARGS[1] in choices.get("format", {CLI_FORMAT_ARGS[1]}),
-        params=params,
-        choices=tuple(sorted((name, choices[name]) for name in params & choices.keys())),
+        long_format="format" in supported,
+        params=frozenset(SUPPORTED_CLI_PARAMS & supported.keys()),
     )
 
 
@@ -523,21 +525,15 @@ def probe_send_capabilities(command: SendCommand, config: GrokCliSendConfig) -> 
         text = ""
     if not text.strip():
         return SendCapabilities(False, False, False, probe_error="malformed")
-    return _parse_send_help(text)
+    return _parse_send_help(text, _requested_params(command.argv))
 
 
 def _require_private_delivery(caps: SendCapabilities, argv: tuple[str, ...]) -> None:
-    requested = {argv[i][2:]: argv[i + 1] for i in range(len(argv) - 1) if argv[i] in ("--effort", "--speed")}
-    choices = dict(caps.choices)
     if caps.probe_error is not None:
         raise _fail(f"probe-{caps.probe_error}")
     if not caps.stdin_message:
         raise _fail("private-delivery-unavailable")
-    if (
-        not (caps.long_model and caps.long_format)
-        or not requested.keys() <= caps.params
-        or any(value not in choices.get(name, {value}) for name, value in requested.items())
-    ):
+    if not (caps.long_model and caps.long_format and _requested_params(argv).keys() <= caps.params):
         raise _fail("send-flags-unavailable")
 
 
