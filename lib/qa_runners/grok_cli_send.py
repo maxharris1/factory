@@ -70,10 +70,14 @@ _HELP_OPTION_RE = re.compile(
     r"(?:,[ \t]*-[A-Za-z0-9])?"
     r"(?:(?:\t|[ ]{2,})(?P<desc>.*))?"
 )
-_HELP_OPTIONS_HEADER_RE = re.compile(r"(?i)\b(?:options|flags)\b")
-_STDIN_DASH_RE = re.compile(r"(?<![A-Za-z0-9_-])-(?![A-Za-z0-9_-])")
-_STDIN_WORD_RE = re.compile(r"(?i)\b(?:stdin|standard input)\b")
-_NEGATION_RE = re.compile(r"(?i)\b(?:not|no|never|unsupported|deprecated|disabled|cannot|can't|won't|ignored?)\b")
+_HELP_OPTIONS_HEADER_RE = re.compile(r"(?i)(?:(?:global|send|cloud send)[ \t]+)?(?:options|flags):")
+_STDIN_LINK_RE = re.compile(
+    r"(?i)(?:^|[\s(,:])(?:'-'|\"-\"|`-`|-)\s+(?:to\s+read|reads?|for|means)\s+"
+    r"(?:(?:it|the\s+message|message)\s+)?(?:from\s+)?(?:stdin|standard\s+input)\b"
+)
+_UNSUPPORTED_RE = re.compile(
+    r"(?i)\b(?:not|no|never|only|local|unsupported|deprecated|disabled|cannot|can't|won't|ignored?)\b"
+)
 
 
 def _fail(code: str) -> LaunchFailed:
@@ -451,7 +455,7 @@ def _parse_send_help(text: str) -> SendCapabilities:
             continue
         if indent == 0 and not stripped.startswith("-"):
             active = None
-            in_options = stripped.endswith(":") and bool(_HELP_OPTIONS_HEADER_RE.search(stripped))
+            in_options = bool(_HELP_OPTIONS_HEADER_RE.fullmatch(stripped))
             continue
         if not in_options:
             continue
@@ -467,17 +471,13 @@ def _parse_send_help(text: str) -> SendCapabilities:
         if match.group("desc"):
             active.append(match.group("desc"))
 
-    message = " ".join(descriptions.get("message", ()))
+    joined = {name: " ".join(desc) for name, desc in descriptions.items()}
+    supported = {name: desc for name, desc in joined.items() if not _UNSUPPORTED_RE.search(desc)}
     return SendCapabilities(
-        stdin_message=(
-            "message" in descriptions
-            and bool(_STDIN_DASH_RE.search(message))
-            and bool(_STDIN_WORD_RE.search(message))
-            and not _NEGATION_RE.search(message)
-        ),
-        long_model="model" in descriptions,
-        long_format="format" in descriptions,
-        params=frozenset(SUPPORTED_CLI_PARAMS & descriptions.keys()),
+        stdin_message=bool(_STDIN_LINK_RE.search(supported.get("message", ""))),
+        long_model="model" in supported,
+        long_format="format" in supported,
+        params=frozenset(SUPPORTED_CLI_PARAMS & supported.keys()),
     )
 
 

@@ -1010,6 +1010,27 @@ _HELP_REFUSALS: dict[str, tuple[str, bool, str]] = {
     "missing-format": (_help(drop="format"), False, _NO_FLAGS),
     "missing-requested-effort": (_help(drop="effort"), True, _NO_FLAGS),
     "missing-requested-speed": (_help(drop="speed"), True, _NO_FLAGS),
+    "dash-as-separator": (_help(message="Message text - omit to read from stdin"), False, _UNSUPPORTED),
+    "dash-and-stdin-unlinked": (
+        _help(message="Use - for an empty message. Omit this option to read from stdin."),
+        False,
+        _UNSUPPORTED,
+    ),
+    "flag-in-unsupported-section": (
+        _help(drop="speed", extra="\nUnsupported options:\n      --speed <SPEED>  Available only with local runs\n"),
+        True,
+        _NO_FLAGS,
+    ),
+    "flag-declared-unsupported": (
+        _help(drop="speed") + "      --speed <SPEED>  Not supported by cloud send\n",
+        True,
+        _NO_FLAGS,
+    ),
+    "model-declared-unsupported": (
+        _help(drop="model") + "      --model <MODEL>  Deprecated; ignored by cloud send\n",
+        False,
+        _NO_FLAGS,
+    ),
 }
 
 _PRIVATE_DELIVERY_CASES = [
