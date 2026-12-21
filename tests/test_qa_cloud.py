@@ -22488,3 +22488,154 @@ def test_checkout_stall_shadow_concurrent_stream_updates_stay_atomic(
     assert tick_acquires == 1
     if case == "heartbeat-pre-checkout":
         assert events[-1].endswith("candidate:threshold-met observed=901s")
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("case", ["heartbeat", "checkout-receipt"])
+def test_progress_write_failure_preserves_independent_diagnostic_writes(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    lab, row, receipts = _heartbeat_lab(tmp_path, replay_root)
+    attempt = qa_lane_progress.Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
+    assert isinstance(lab.worker.progress, qa_lane_progress.ProgressRecorder)
+    progress_path = lab.worker.progress.path_for(attempt)
+    if case == "heartbeat":
+        lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, f"{int(row.started_at) + 5} started")
+    else:
+        lab.storage.objects[_first_live_key(row.runner, "startup/checkout.json")] = receipts["checkout"]
+
+    real_replace = os.replace
+    failed_once = False
+
+    def fail_progress_once(src: Any, dst: Any) -> None:
+        nonlocal failed_once
+        if not failed_once and Path(dst) == progress_path:
+            failed_once = True
+            raise OSError("injected progress replace failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_progress_once)
+    _private_poll(lab, row.started_at + 34)
+    assert failed_once
+
+    if case == "heartbeat":
+        hb_34 = _heartbeat_record(lab, row)
+        assert hb_34.first_seen_at == row.started_at + 34
+        assert hb_34.last_read == qa_lane_progress.HeartbeatLastRead(row.started_at + 34, "valid")
+        assert dict(hb_34.counts) == {"valid": 1}
+        assert _saved_startup(lab, row).heartbeat_at is None
+    else:
+        obs_34 = _observation(lab, row)
+        assert obs_34.first_read_at == row.started_at + 34
+        assert dict(obs_34.counts) == {"receipt": 1}
+        assert _saved_startup(lab, row).reached == Milestone.CHECKOUT_DONE
+
+    _private_poll(lab, row.started_at + 64)
+
+    if case == "heartbeat":
+        hb_64 = _heartbeat_record(lab, row)
+        assert hb_64.first_seen_at == row.started_at + 34
+        assert hb_64.last_read == qa_lane_progress.HeartbeatLastRead(row.started_at + 64, "valid")
+        assert dict(hb_64.counts) == {"valid": 2}
+        assert _saved_startup(lab, row).heartbeat_at == int(row.started_at) + 5
+    else:
+        obs_64 = _observation(lab, row)
+        assert obs_64.first_read_at == row.started_at + 34
+        assert dict(obs_64.counts) == {"receipt": 1, "listed-empty": 1}
+    assert _checkout_stall_events(lab, row.job_id) == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("case", ["heartbeat-upload", "heartbeat-pre-checkout", "boot-receipt"])
+def test_checkout_stall_shadow_incomplete_progress_write_never_qualifies_candidate(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    lab, row, receipts = _checkout_stall_lab(tmp_path, replay_root, shadow=REPO)
+    attempt = qa_lane_progress.Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
+    assert isinstance(lab.worker.progress, qa_lane_progress.ProgressRecorder)
+    progress_path = lab.worker.progress.path_for(attempt)
+    checkout_at = row.started_at + 34
+    lab.storage.objects[_first_live_key(row.runner, "startup/checkout.json")] = receipts["checkout"]
+    _private_poll(lab, checkout_at)
+    for elapsed in range(45, 856, 45):
+        _private_poll(lab, checkout_at + elapsed)
+    _poll_at(lab, checkout_at + 899)
+    assert _stall_pair(_checkout_stall_events(lab, row.job_id)[-1]) == ("wait", "below-threshold")
+
+    if case == "boot-receipt":
+        orig_list_keys = lab.storage.list_keys
+        lab.storage.list_keys = lambda prefix: (_ for _ in ()).throw(StorageError("transient"))
+        lab.run.now[0] = checkout_at + 901
+        lab.worker.stream_activity()
+        lab.storage.list_keys = orig_list_keys
+        _poll_at(lab, checkout_at + 914)
+        expected_gap = ("abstain", "observer-gap")
+        lab.storage.objects[_first_live_key(row.runner, "startup/boot.json")] = receipts["boot"]
+    else:
+        lab.storage.objects[_heartbeat_key(row)] = b"malformed heartbeat\n"
+        lab.run.now[0] = checkout_at + 901
+        lab.worker.stream_activity()
+        _poll_at(lab, checkout_at + 914)
+        expected_gap = ("abstain", "liveness-unmonitored")
+        if case == "heartbeat-upload":
+            lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, f"{int(checkout_at + 915)} boot network")
+        else:
+            lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(
+                row, f"{int(row.started_at + 5)} started", f"{int(checkout_at - 1)} checkout ok",
+            )
+    assert _stall_pair(_checkout_stall_events(lab, row.job_id)[-1]) == expected_gap
+
+    real_replace = os.replace
+    failed_once = False
+
+    def fail_progress_once(src: Any, dst: Any) -> None:
+        nonlocal failed_once
+        if not failed_once and Path(dst) == progress_path:
+            failed_once = True
+            raise OSError("injected progress replace failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_progress_once)
+    lab.run.now[0] = checkout_at + 916
+    lab.worker.stream_activity()
+    lab.worker.tick()
+    assert failed_once
+
+    if case == "boot-receipt":
+        assert _observation(lab, row).last_healthy_at == checkout_at + 916
+        assert _observation(lab, row).counts["receipt"] == 2
+        assert _saved_startup(lab, row).reached == Milestone.CHECKOUT_DONE
+    else:
+        assert _heartbeat_record(lab, row).last_read == qa_lane_progress.HeartbeatLastRead(checkout_at + 916, "valid")
+        assert _saved_startup(lab, row).heartbeat_at is None
+    assert [_stall_pair(detail) for detail in _checkout_stall_events(lab, row.job_id)] == [
+        ("abstain", "no-verified-checkout"),
+        ("wait", "below-threshold"),
+        expected_gap,
+    ]
+
+    lab.run.now[0] = checkout_at + 946
+    lab.worker.stream_activity()
+    lab.worker.tick()
+    pairs = [_stall_pair(detail) for detail in _checkout_stall_events(lab, row.job_id)]
+    if case == "heartbeat-upload":
+        assert pairs == [
+            ("abstain", "no-verified-checkout"),
+            ("wait", "below-threshold"),
+            expected_gap,
+            ("defeated", "in-flight-result"),
+        ]
+    elif case == "heartbeat-pre-checkout":
+        assert pairs == [
+            ("abstain", "no-verified-checkout"),
+            ("wait", "below-threshold"),
+            expected_gap,
+            ("candidate", "threshold-met"),
+        ]
+    else:
+        assert _observation(lab, row).last_healthy_at == checkout_at + 946
+        assert pairs == [
+            ("abstain", "no-verified-checkout"),
+            ("wait", "below-threshold"),
+            expected_gap,
+        ]

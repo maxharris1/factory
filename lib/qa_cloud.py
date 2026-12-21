@@ -1793,6 +1793,8 @@ class QaWorker:
     version: str | None = LOADED_VERSION
     _build_observed: set[str] = field(default_factory=set, init=False, repr=False)
     _heartbeat_reads: dict[tuple[str, int], ObservationRecord] = field(default_factory=dict, init=False, repr=False)
+    _incomplete_heartbeat_progress: set[tuple[str, int]] = field(default_factory=set, init=False, repr=False)
+    _incomplete_milestone_progress: set[tuple[str, int]] = field(default_factory=set, init=False, repr=False)
     _stall_shadow_state: dict[tuple[str, int], tuple[str, str] | None] = field(
         default_factory=dict, init=False, repr=False,
     )
@@ -3015,10 +3017,14 @@ class QaWorker:
         if row.runner == LOCAL_DOCKER_RUNNER or recorder is None or isinstance(recorder, _ProgressDefault):
             return
         attempt = Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
+        key = (row.lane_id, row.attempt)
         with self._progress_lock:
             now = self.queue.now()
-            if heartbeat is not None and self._progress_locked(recorder, row, heartbeat=heartbeat) is None:
-                return
+            if heartbeat is not None:
+                if self._progress_locked(recorder, row, heartbeat=heartbeat) is None:
+                    self._incomplete_heartbeat_progress.add(key)
+                else:
+                    self._incomplete_heartbeat_progress.discard(key)
             if self._progress_only() and isinstance(recorder, ProgressRecorder):
                 try:
                     self._record_heartbeat_read(recorder, attempt, now, outcome)
@@ -3042,6 +3048,8 @@ class QaWorker:
         key = (row.lane_id, row.attempt)
         with self._progress_lock:
             self._heartbeat_reads.pop(key, None)
+            self._incomplete_heartbeat_progress.discard(key)
+            self._incomplete_milestone_progress.discard(key)
         self._stall_shadow_state.pop(key, None)
 
     def _stall_shadowed(self, plan: RunPlan, row: LaneRow) -> bool:
@@ -3056,14 +3064,17 @@ class QaWorker:
         if not isinstance(recorder, ProgressRecorder):
             return None
         attempt = Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
+        key = (row.lane_id, row.attempt)
         with self._progress_lock:
+            if key in self._incomplete_heartbeat_progress or key in self._incomplete_milestone_progress:
+                return None
             try:
                 record = recorder.load_observation(attempt, strict=True)
                 heartbeat = recorder.load_heartbeat(attempt)
             except Exception as exc:
                 self._note_progress_error(row, exc)
                 return None
-            heartbeat_record = self._heartbeat_reads.get((row.lane_id, row.attempt))
+            heartbeat_record = self._heartbeat_reads.get(key)
             progress = self._progress_locked(recorder, row)
             cutoff = self.queue.now()
         if progress is None:
@@ -3794,19 +3805,13 @@ class QaWorker:
         self, row: LaneRow, repo: str, tally: ReadTally, milestones: list[Milestone], failed: bool,
         keys: _LiveKeys | None,
     ) -> None:
-        if isinstance(self.progress, ProgressRecorder) and self._progress_only():
+        if isinstance(self.progress, ProgressRecorder) and self._progress_only() and row.runner != LOCAL_DOCKER_RUNNER:
             with self._closing_lock:
                 if self._closed_at(row) is None and row.state in OPEN:
                     def save(recorder: ProgressRecorder, attempt: Attempt) -> None:
-                        if failed:
-                            try:
-                                recorder.fold_observation(attempt, self.queue.now(), tally)
-                            except Exception as exc:
-                                self._note_progress_error(row, exc)
-                            self._record_milestones_locked(recorder, row, milestones, True, None)
-                            return
-                        if self._record_milestones_locked(recorder, row, milestones, False, None):
-                            recorder.fold_observation(attempt, self.queue.now(), tally)
+                        if not self._record_milestones_locked(recorder, row, milestones, failed):
+                            self._incomplete_milestone_progress.add((row.lane_id, row.attempt))
+                        recorder.fold_observation(attempt, self.queue.now(), tally)
 
                     self._save_observation(row, save)
                     return
