@@ -2127,7 +2127,9 @@ def test_reconcile_refuses_nothing_to_reconcile_and_drifted_plan(
         ("reconcile", "dir-fsync-after-replace"),
         ("send", "dir-fsync-after-replace"),
         ("reconcile", "dir-fsync-and-rollback-fail"),
-        ("reconcile", "dir-fsync-after-pending-unlink"),
+        ("send", "dir-fsync-and-rollback-fail"),
+        ("reconcile", "pending-unlink-fail"),
+        ("send", "pending-unlink-fail"),
     ],
 )
 def test_directory_fsync_failure_after_replace_keeps_submission_unresolved(
@@ -2157,10 +2159,97 @@ def test_directory_fsync_failure_after_replace_keeps_submission_unresolved(
     real_replace = os.replace
     real_fsync = os.fsync
     real_unlink = os.unlink
-    state = {"replaced": False, "unlinked_pending": False}
+    state = {"replaced": False, "failed_unlink": False}
 
     def tracked_replace(src: str, dst: str, **kwargs: Any) -> None:
-        if mode == "dir-fsync-and-rollback-fail" and state["replaced"] and dst == path.name:
+        if mode in {"dir-fsync-and-rollback-fail", "pending-unlink-fail"} and state["replaced"] and dst == path.name:
+            raise OSError(5, "I/O error")
+        is_upgrade = dst == path.name and path.exists()
+        real_replace(src, dst, **kwargs)
+        if is_upgrade:
+            state["replaced"] = True
+
+    def failing_unlink(target: str, **kwargs: Any) -> None:
+        if target == path.with_suffix(".pending").name:
+            state["failed_unlink"] = True
+            raise OSError(5, "I/O error")
+        real_unlink(target, **kwargs)
+
+    def failing_fsync(fd: int) -> None:
+        is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
+        if is_dir and mode != "pending-unlink-fail" and state["replaced"]:
+            raise OSError(5, "I/O error")
+        real_fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", tracked_replace)
+        patch.setattr(os, "fsync", failing_fsync)
+        if mode == "pending-unlink-fail":
+            patch.setattr(os, "unlink", failing_unlink)
+        with pytest.raises(RunnerOutage, match=r"\Agrok-send-receipt-write\Z") as info:
+            if operation == "reconcile":
+                GrokCliSender(config).reconcile(launch, now=NOW)
+            else:
+                GrokCliSender(config).send(launch, now=NOW)
+
+    exc = info.value
+    assert submission_uncertain(exc) is True
+    assert exc.__cause__ is None and exc.__context__ is None
+    assert state["replaced"] is True
+    if mode == "pending-unlink-fail":
+        assert state["failed_unlink"] is True
+    reads_after_failure = len(fake_cli.reads())
+
+    with pytest.raises(RunnerOutage, match=r"\Agrok-send-submission-unresolved\Z") as follow_info:
+        GrokCliSender(config).send(launch, now=NOW)
+    assert submission_uncertain(follow_info.value) is True
+    assert len(fake_cli.invocations()) == 1
+    assert len(fake_cli.reads()) == reads_after_failure
+    if mode == "dir-fsync-after-replace":
+        assert json.loads(path.read_bytes())["state"] == "submitting"
+        assert not path.with_suffix(".pending").exists()
+    else:
+        assert path.with_suffix(".pending").exists()
+
+    adopted = GrokCliSender(config).reconcile(launch, now=NOW)
+    assert adopted == Launched(agent_id="run-7292", url="https://grok.x.ai/runs/run-7292", adopted=True)
+    assert len(fake_cli.reads()) == reads_after_failure + 2
+    assert json.loads(path.read_bytes())["reconciled"] is True
+    assert not path.with_suffix(".pending").exists()
+    assert GrokCliSender(config).send(launch, now=NOW) == adopted
+
+
+@pytest.mark.parametrize("operation", ["send", "reconcile"])
+def test_directory_fsync_after_pending_unlink_commits_durably_synced_receipt(
+    operation: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launch = _plan(git_fixture, profile_fixture)
+    match = _match_record(launch, "run-7292")
+    get_reply = _match_record(launch, "run-7292", url="https://grok.x.ai/runs/run-7292")
+    reconcile_scenario = {
+        "stdout": json.dumps(_DEFAULT_REPLY),
+        "list_pages": {"": json.dumps({"runs": [match], "next_cursor": None})},
+        "get": json.dumps(get_reply),
+    }
+    if operation == "reconcile":
+        config, path, _raw = _leave_submitting(launch, fake_cli, work_root)
+    else:
+        config = _config(fake_cli.binary, work_root)
+        path = _receipt(work_root, launch)
+    fake_cli.configure(reconcile_scenario)
+
+    real_replace = os.replace
+    real_fsync = os.fsync
+    real_unlink = os.unlink
+    state = {"replaced": False, "unlinked_pending": False, "post_unlink_fsync_failed": False}
+
+    def tracked_replace(src: str, dst: str, **kwargs: Any) -> None:
+        if state["replaced"] and dst == path.name:
             raise OSError(5, "I/O error")
         is_upgrade = dst == path.name and path.exists()
         real_replace(src, dst, **kwargs)
@@ -2173,50 +2262,130 @@ def test_directory_fsync_failure_after_replace_keeps_submission_unresolved(
             state["unlinked_pending"] = True
 
     def failing_fsync(fd: int) -> None:
-        is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
-        if is_dir and (
-            (mode == "dir-fsync-after-pending-unlink" and state["unlinked_pending"])
-            or (mode != "dir-fsync-after-pending-unlink" and state["replaced"])
-        ):
+        if stat.S_ISDIR(os.fstat(fd).st_mode) and state["unlinked_pending"]:
+            state["post_unlink_fsync_failed"] = True
+            raise OSError(5, "I/O error")
+        real_fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", tracked_replace)
+        patch.setattr(os, "unlink", tracked_unlink)
+        patch.setattr(os, "fsync", failing_fsync)
+        if operation == "reconcile":
+            result = GrokCliSender(config).reconcile(launch, now=NOW)
+        else:
+            result = GrokCliSender(config).send(launch, now=NOW)
+
+    expected = Launched(
+        agent_id="run-7292",
+        url="https://grok.x.ai/runs/run-7292",
+        adopted=(operation == "reconcile"),
+    )
+    assert result == expected
+    assert state["replaced"] is True
+    assert state["unlinked_pending"] is True
+    assert state["post_unlink_fsync_failed"] is True
+    assert not path.with_suffix(".pending").exists()
+    assert json.loads(path.read_bytes())["state"] == "launched"
+    reads_after_commit = len(fake_cli.reads())
+    assert GrokCliSender(config).send(launch, now=NOW) == Launched(
+        agent_id="run-7292",
+        url="https://grok.x.ai/runs/run-7292",
+        adopted=True,
+    )
+    assert len(fake_cli.invocations()) == 1
+    assert len(fake_cli.reads()) == reads_after_commit
+
+
+@pytest.mark.parametrize("operation", ["send", "reconcile"])
+def test_pending_receipt_preserves_uncertainty_on_json_lstat_io_error(
+    operation: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launch = _plan(git_fixture, profile_fixture)
+    match = _match_record(launch, "run-7292")
+    get_reply = _match_record(launch, "run-7292", url="https://grok.x.ai/runs/run-7292")
+    config, path, _raw = _leave_submitting(launch, fake_cli, work_root)
+    fake_cli.configure(
+        {
+            "stdout": json.dumps(_DEFAULT_REPLY),
+            "list_pages": {"": json.dumps({"runs": [match], "next_cursor": None})},
+            "get": json.dumps(get_reply),
+        }
+    )
+
+    real_replace = os.replace
+    real_fsync = os.fsync
+    replaced = {"done": False}
+
+    def tracked_replace(src: str, dst: str, **kwargs: Any) -> None:
+        if replaced["done"] and dst == path.name:
+            raise OSError(5, "I/O error")
+        is_upgrade = dst == path.name and path.exists()
+        real_replace(src, dst, **kwargs)
+        if is_upgrade:
+            replaced["done"] = True
+
+    def failing_fsync(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode) and replaced["done"]:
             raise OSError(5, "I/O error")
         real_fsync(fd)
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "replace", tracked_replace)
         patch.setattr(os, "fsync", failing_fsync)
-        if mode == "dir-fsync-after-pending-unlink":
-            patch.setattr(os, "unlink", tracked_unlink)
-        with pytest.raises(RunnerOutage, match=r"\Agrok-send-receipt-write\Z") as info:
-            if operation == "reconcile":
-                GrokCliSender(config).reconcile(launch, now=NOW)
-            else:
+        with pytest.raises(RunnerOutage, match=r"\Agrok-send-receipt-write\Z"):
+            GrokCliSender(config).reconcile(launch, now=NOW)
+
+    assert path.with_suffix(".pending").exists()
+    assert json.loads(path.read_bytes())["state"] == "launched"
+    reads_before = len(fake_cli.reads())
+
+    real_lstat = os.lstat
+
+    def failing_json_lstat(target: Any, **kwargs: Any) -> os.stat_result:
+        if target == path.name:
+            raise OSError(5, "I/O error")
+        return real_lstat(target, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "lstat", failing_json_lstat)
+        with pytest.raises(RunnerOutage, match=r"\Agrok-send-receipt-unreadable\Z") as info:
+            if operation == "send":
                 GrokCliSender(config).send(launch, now=NOW)
+            else:
+                GrokCliSender(config).reconcile(launch, now=NOW)
 
     exc = info.value
     assert submission_uncertain(exc) is True
     assert exc.__cause__ is None and exc.__context__ is None
-    assert state["replaced"] is True
-    if mode == "dir-fsync-after-pending-unlink":
-        assert state["unlinked_pending"] is True
-    reads_after_failure = len(fake_cli.reads())
-
-    with pytest.raises(RunnerOutage, match=r"\Agrok-send-submission-unresolved\Z") as follow_info:
-        GrokCliSender(config).send(launch, now=NOW)
-    assert submission_uncertain(follow_info.value) is True
     assert len(fake_cli.invocations()) == 1
-    assert len(fake_cli.reads()) == reads_after_failure
-    if mode != "dir-fsync-and-rollback-fail":
-        assert json.loads(path.read_bytes())["state"] == "submitting"
-        assert not path.with_suffix(".pending").exists()
-    else:
-        assert path.with_suffix(".pending").exists()
+    assert len(fake_cli.reads()) == reads_before
 
-    adopted = GrokCliSender(config).reconcile(launch, now=NOW)
-    assert adopted == Launched(agent_id="run-7292", url="https://grok.x.ai/runs/run-7292", adopted=True)
-    assert len(fake_cli.reads()) == reads_after_failure + 2
-    assert json.loads(path.read_bytes())["reconciled"] is True
-    assert not path.with_suffix(".pending").exists()
-    assert GrokCliSender(config).send(launch, now=NOW) == adopted
+    stashed = path.rename(tmp_path / f"{operation}-{path.name}")
+    path.symlink_to(stashed)
+    with pytest.raises(LaunchFailed, match=r"\Agrok-cli state: unsafe path\Z") as unsafe_info:
+        if operation == "send":
+            GrokCliSender(config).send(launch, now=NOW)
+        else:
+            GrokCliSender(config).reconcile(launch, now=NOW)
+    assert submission_uncertain(unsafe_info.value) is False
+    path.unlink()
+    stashed.rename(path)
+
+    with pytest.raises(RunnerOutage, match=r"\Agrok-send-submission-unresolved\Z") as unresolved_info:
+        GrokCliSender(config).send(launch, now=NOW)
+    assert submission_uncertain(unresolved_info.value) is True
+    assert GrokCliSender(config).reconcile(launch, now=NOW) == Launched(
+        agent_id="run-7292",
+        url="https://grok.x.ai/runs/run-7292",
+        adopted=True,
+    )
 
 
 @pytest.mark.parametrize(

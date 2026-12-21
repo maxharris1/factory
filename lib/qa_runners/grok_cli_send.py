@@ -6,7 +6,6 @@ import json
 import math
 import os
 import re
-import secrets
 import selectors
 import stat
 import subprocess
@@ -28,7 +27,6 @@ from lib.qa_runners.grok_cli_lifecycle import (
     SCHEMA_LIST_RUNS_KEY,
     SCHEMA_RUN_ID_KEY,
     _RUN_ID_PATTERN,
-    _STATE_FLAGS,
     _close_state_fd,
     _decode_json_bytes,
     _locked_run_file,
@@ -627,13 +625,23 @@ def _read_optional_state(lanes: int, name: str) -> bytes | None:
     return raw
 
 
+def _check_optional_regular(lanes: int, name: str) -> None:
+    unreadable = False
+    try:
+        _lstat_regular(lanes, name)
+    except RunnerOutage:
+        unreadable = True
+    if unreadable:
+        raise _uncertain("receipt-unreadable")
+
+
 def _read_receipt(lanes: int, stem: str, binding: dict[str, object]) -> tuple[str, Launched | None]:
     pending_raw = _read_optional_state(lanes, f"{stem}.pending")
     if pending_raw is not None:
         state, _launched = _parse_receipt(pending_raw, binding)
         if state != "submitting":
             raise _uncertain("receipt-unreadable")
-        _lstat_regular(lanes, f"{stem}.json")
+        _check_optional_regular(lanes, f"{stem}.json")
         return "submitting", None
     raw = _read_optional_state(lanes, f"{stem}.json")
     return ("absent", None) if raw is None else _parse_receipt(raw, binding)
@@ -700,41 +708,6 @@ def _rollback_pending(lanes: int, pending_name: str, name: str) -> None:
                 os.fsync(lanes)
 
 
-def _restore_submitting(lanes: int, stem: str, name: str, raw: bytes) -> None:
-    tmp = f".{stem}.{secrets.token_hex(8)}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _STATE_FLAGS
-    fd: int | None = None
-    try:
-        if not _lstat_regular(lanes, name):
-            return
-        fd = os.open(tmp, flags, 0o600, dir_fd=lanes)
-        os.fchmod(fd, 0o600)
-        offset = 0
-        while offset < len(raw):
-            written = os.write(fd, raw[offset:])
-            if not written:
-                break
-            offset += written
-        if offset == len(raw):
-            with suppress(OSError):
-                os.fsync(fd)
-        os.close(fd)
-        fd = None
-        if offset == len(raw) and _lstat_regular(lanes, name):
-            os.replace(tmp, name, src_dir_fd=lanes, dst_dir_fd=lanes)
-            with suppress(OSError):
-                os.fsync(lanes)
-        else:
-            with suppress(OSError):
-                os.unlink(tmp, dir_fd=lanes)
-    except (OSError, LaunchFailed, RunnerOutage):
-        if fd is not None:
-            with suppress(OSError):
-                os.close(fd)
-        with suppress(OSError):
-            os.unlink(tmp, dir_fd=lanes)
-
-
 def _commit_receipt(
     lanes: int,
     stem: str,
@@ -790,20 +763,16 @@ def _commit_receipt(
                 _rollback_pending(lanes, pending_name, name)
             raise _uncertain("receipt-write")
 
-        unlinked = False
-        synced_unlink = True
+        unlinked = True
         try:
             os.unlink(pending_name, dir_fd=lanes)
-            unlinked = True
-            os.fsync(lanes)
         except OSError:
-            synced_unlink = False
-        if not synced_unlink:
-            if not unlinked:
-                _rollback_pending(lanes, pending_name, name)
-            else:
-                _restore_submitting(lanes, stem, name, submitting_raw)
+            unlinked = False
+        if not unlinked:
+            _rollback_pending(lanes, pending_name, name)
             raise _uncertain("receipt-write")
+        with suppress(OSError):
+            os.fsync(lanes)
 
 
 def _run_send(command: SendCommand, config: GrokCliSendConfig, lanes: int, name: str) -> Launched:
