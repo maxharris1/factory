@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import math
 import os
 import re
+import secrets
 import selectors
 import stat
 import subprocess
+import threading
 import time
 from collections.abc import Iterator, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -25,12 +28,15 @@ from lib.qa_runners.grok_cli_lifecycle import (
     SCHEMA_LIST_RUNS_KEY,
     SCHEMA_RUN_ID_KEY,
     _RUN_ID_PATTERN,
+    _STATE_FLAGS,
     _close_state_fd,
     _decode_json_bytes,
     _locked_run_file,
+    _lstat_regular,
     _open_dir_nofollow,
     _read_state_bytes,
     _terminate_process,
+    _thread_lock_for,
     _write_state_bytes,
 )
 from lib.qa_runners.grok_cli_plan import (
@@ -609,7 +615,7 @@ def _parse_receipt(
     raise _uncertain("receipt-unreadable")
 
 
-def _read_receipt(lanes: int, name: str, binding: dict[str, object]) -> tuple[str, Launched | None]:
+def _read_optional_state(lanes: int, name: str) -> bytes | None:
     raw: bytes | None = None
     unreadable = False
     try:
@@ -618,7 +624,36 @@ def _read_receipt(lanes: int, name: str, binding: dict[str, object]) -> tuple[st
         unreadable = True
     if unreadable:
         raise _uncertain("receipt-unreadable")
+    return raw
+
+
+def _read_receipt(lanes: int, stem: str, binding: dict[str, object]) -> tuple[str, Launched | None]:
+    pending_raw = _read_optional_state(lanes, f"{stem}.pending")
+    if pending_raw is not None:
+        state, _launched = _parse_receipt(pending_raw, binding)
+        if state != "submitting":
+            raise _uncertain("receipt-unreadable")
+        _lstat_regular(lanes, f"{stem}.json")
+        return "submitting", None
+    raw = _read_optional_state(lanes, f"{stem}.json")
     return ("absent", None) if raw is None else _parse_receipt(raw, binding)
+
+
+def _receipt_bytes(
+    binding: dict[str, object],
+    launched: Launched | None = None,
+    *,
+    reconciled: bool = False,
+) -> bytes:
+    receipt: dict[str, object] = {"binding": binding, "state": "submitting"}
+    if launched is not None:
+        receipt.update(state="launched", agent_id=launched.agent_id, url=launched.url)
+        if reconciled:
+            receipt["reconciled"] = True
+    raw = json.dumps(receipt, separators=(",", ":")).encode()
+    if len(raw) > MAX_STATE_BYTES:
+        raise _fail("receipt-oversize")
+    return raw
 
 
 def _write_receipt(
@@ -629,15 +664,75 @@ def _write_receipt(
     *,
     reconciled: bool = False,
 ) -> None:
-    receipt: dict[str, object] = {"binding": binding, "state": "submitting"}
-    if launched is not None:
-        receipt.update(state="launched", agent_id=launched.agent_id, url=launched.url)
-        if reconciled:
-            receipt["reconciled"] = True
-    raw = json.dumps(receipt, separators=(",", ":")).encode()
-    if len(raw) > MAX_STATE_BYTES:
-        raise _fail("receipt-oversize")
+    raw = _receipt_bytes(binding, launched, reconciled=reconciled)
     _write_state_bytes(lanes, stem, f"{stem}.json", raw)
+
+
+@contextmanager
+def _locked_lanes_dir(lanes: int) -> Iterator[None]:
+    lock: threading.Lock | None = None
+    try:
+        lock = _thread_lock_for(lanes, "")
+    except (OSError, LaunchFailed, RunnerOutage):
+        lock = None
+    if lock is None:
+        raise _uncertain("receipt-write")
+    with lock:
+        acquired = True
+        try:
+            fcntl.flock(lanes, fcntl.LOCK_EX)
+        except OSError:
+            acquired = False
+        if not acquired:
+            raise _uncertain("receipt-write")
+        try:
+            yield
+        finally:
+            with suppress(OSError):
+                fcntl.flock(lanes, fcntl.LOCK_UN)
+
+
+def _rollback_pending(lanes: int, pending_name: str, name: str) -> None:
+    with suppress(OSError, LaunchFailed, RunnerOutage):
+        if _lstat_regular(lanes, pending_name) and _lstat_regular(lanes, name):
+            os.replace(pending_name, name, src_dir_fd=lanes, dst_dir_fd=lanes)
+            with suppress(OSError):
+                os.fsync(lanes)
+
+
+def _restore_submitting(lanes: int, stem: str, name: str, raw: bytes) -> None:
+    tmp = f".{stem}.{secrets.token_hex(8)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _STATE_FLAGS
+    fd: int | None = None
+    try:
+        if not _lstat_regular(lanes, name):
+            return
+        fd = os.open(tmp, flags, 0o600, dir_fd=lanes)
+        os.fchmod(fd, 0o600)
+        offset = 0
+        while offset < len(raw):
+            written = os.write(fd, raw[offset:])
+            if not written:
+                break
+            offset += written
+        if offset == len(raw):
+            with suppress(OSError):
+                os.fsync(fd)
+        os.close(fd)
+        fd = None
+        if offset == len(raw) and _lstat_regular(lanes, name):
+            os.replace(tmp, name, src_dir_fd=lanes, dst_dir_fd=lanes)
+            with suppress(OSError):
+                os.fsync(lanes)
+        else:
+            with suppress(OSError):
+                os.unlink(tmp, dir_fd=lanes)
+    except (OSError, LaunchFailed, RunnerOutage):
+        if fd is not None:
+            with suppress(OSError):
+                os.close(fd)
+        with suppress(OSError):
+            os.unlink(tmp, dir_fd=lanes)
 
 
 def _commit_receipt(
@@ -648,13 +743,67 @@ def _commit_receipt(
     *,
     reconciled: bool = False,
 ) -> None:
-    wrote = True
+    name = f"{stem}.json"
+    pending_name = f"{stem}.pending"
+    submitting_raw: bytes | None = None
+    launched_raw: bytes | None = None
     try:
-        _write_receipt(lanes, stem, binding, launched, reconciled=reconciled)
+        submitting_raw = _receipt_bytes(binding)
+        launched_raw = _receipt_bytes(binding, launched, reconciled=reconciled)
     except Exception:
-        wrote = False
-    if not wrote:
+        submitting_raw = None
+    if submitting_raw is None or launched_raw is None:
         raise _uncertain("receipt-write")
+
+    with _locked_lanes_dir(lanes):
+        bound_ids = _bound_sibling_agent_ids(lanes, stem)
+        if launched.agent_id in bound_ids:
+            raise _uncertain("reconcile-not-listed" if reconciled else "agent-already-bound")
+
+        pending_written = True
+        try:
+            _write_state_bytes(lanes, stem, pending_name, submitting_raw)
+        except Exception:
+            pending_written = False
+        if not pending_written:
+            current: bytes | None = None
+            with suppress(Exception):
+                current = _read_state_bytes(lanes, name)
+            if current == submitting_raw:
+                with suppress(OSError):
+                    os.unlink(pending_name, dir_fd=lanes)
+            raise _uncertain("receipt-write")
+
+        replaced_and_synced = True
+        try:
+            _write_state_bytes(lanes, stem, name, launched_raw)
+        except Exception:
+            replaced_and_synced = False
+        if not replaced_and_synced:
+            current = None
+            with suppress(Exception):
+                current = _read_state_bytes(lanes, name)
+            if current == submitting_raw:
+                with suppress(OSError):
+                    os.unlink(pending_name, dir_fd=lanes)
+            else:
+                _rollback_pending(lanes, pending_name, name)
+            raise _uncertain("receipt-write")
+
+        unlinked = False
+        synced_unlink = True
+        try:
+            os.unlink(pending_name, dir_fd=lanes)
+            unlinked = True
+            os.fsync(lanes)
+        except OSError:
+            synced_unlink = False
+        if not synced_unlink:
+            if not unlinked:
+                _rollback_pending(lanes, pending_name, name)
+            else:
+                _restore_submitting(lanes, stem, name, submitting_raw)
+            raise _uncertain("receipt-write")
 
 
 def _run_send(command: SendCommand, config: GrokCliSendConfig, lanes: int, name: str) -> Launched:
@@ -717,6 +866,9 @@ def _list_matching_runs(
     command: SendCommand, expected: Mapping[str, str], config: GrokCliSendConfig
 ) -> list[dict[str, object]]:
     matches: list[dict[str, object]] = []
+    seen_by_id: dict[str, str] = {}
+    duplicate_ids: set[str] = set()
+    conflicting = False
     cursor: str | None = None
     pages = total_items = 0
     while True:
@@ -745,16 +897,40 @@ def _list_matching_runs(
                 raise _uncertain("reconcile-list-truncated")
             if type(item) is not dict or not _valid_run_id(item.get(SCHEMA_RUN_ID_KEY)):
                 raise _uncertain("reconcile-list-malformed")
+            run_id = item[SCHEMA_RUN_ID_KEY]
+            assert isinstance(run_id, str)
+            canonical = json.dumps(item, sort_keys=True, separators=(",", ":"))
+            prior = seen_by_id.get(run_id)
+            if prior is None:
+                seen_by_id[run_id] = canonical
+            else:
+                duplicate_ids.add(run_id)
+                if canonical != prior:
+                    conflicting = True
             if _record_matches(item, expected):
                 matches.append(item)
         if next_cursor is None:
+            if conflicting or any(item[SCHEMA_RUN_ID_KEY] in duplicate_ids for item in matches):
+                raise _uncertain("reconcile-ambiguous")
             return matches
         if pages >= _MAX_RECONCILE_PAGES:
             raise _uncertain("reconcile-list-truncated")
         cursor = next_cursor
 
 
-def _bound_sibling_agent_ids(lanes: int, own_name: str) -> set[str]:
+def _read_sibling_receipt(lanes: int, entry: str) -> tuple[str, Launched | None] | None:
+    raw: bytes | None = None
+    unreadable = False
+    try:
+        raw = _read_state_bytes(lanes, entry)
+    except (LaunchFailed, RunnerOutage):
+        unreadable = True
+    if unreadable:
+        raise _uncertain("receipt-unreadable")
+    return None if raw is None else _parse_receipt(raw)
+
+
+def _bound_sibling_agent_ids(lanes: int, own_stem: str) -> set[str]:
     entries: list[str] | None = None
     try:
         entries = sorted(os.listdir(lanes))
@@ -762,21 +938,26 @@ def _bound_sibling_agent_ids(lanes: int, own_name: str) -> set[str]:
         entries = None
     if entries is None:
         raise _uncertain("receipt-unreadable")
+    own_json = f"{own_stem}.json"
+    own_pending = f"{own_stem}.pending"
+    pending_stems: set[str] = set()
+    for entry in entries:
+        if entry == own_pending or entry.startswith(".") or not entry.endswith(".pending"):
+            continue
+        parsed = _read_sibling_receipt(lanes, entry)
+        if parsed is None:
+            continue
+        if parsed[0] != "submitting":
+            raise _uncertain("receipt-unreadable")
+        pending_stems.add(entry.removesuffix(".pending"))
     bound: set[str] = set()
     for entry in entries:
-        if entry == own_name or entry.startswith(".") or not entry.endswith(".json"):
+        if entry == own_json or entry.startswith(".") or not entry.endswith(".json"):
             continue
-        raw: bytes | None = None
-        unreadable = False
-        try:
-            raw = _read_state_bytes(lanes, entry)
-        except (LaunchFailed, RunnerOutage):
-            unreadable = True
-        if unreadable:
-            raise _uncertain("receipt-unreadable")
-        if raw is None:
+        parsed = _read_sibling_receipt(lanes, entry)
+        if parsed is None or entry.removesuffix(".json") in pending_stems:
             continue
-        state, launched = _parse_receipt(raw)
+        state, launched = parsed
         if state == "launched" and launched is not None:
             bound.add(launched.agent_id)
     return bound
@@ -835,7 +1016,7 @@ class GrokCliSender:
 
     def send(self, plan: object, *, now: object = None) -> Launched:
         with self._lane_session(plan, now) as (_plan, command, lanes, stem, name, binding):
-            state, adopted = _read_receipt(lanes, name, binding)
+            state, adopted = _read_receipt(lanes, stem, binding)
             if state == "submitting":
                 raise _uncertain("submission-unresolved")
             if adopted is not None:
@@ -847,8 +1028,8 @@ class GrokCliSender:
             return launched
 
     def reconcile(self, plan: object, *, now: object = None) -> Launched:
-        with self._lane_session(plan, now) as (validated, command, lanes, stem, name, binding):
-            state, adopted = _read_receipt(lanes, name, binding)
+        with self._lane_session(plan, now) as (validated, command, lanes, stem, _name, binding):
+            state, adopted = _read_receipt(lanes, stem, binding)
             if state == "absent":
                 raise _fail("nothing-to-reconcile")
             if adopted is not None:
@@ -861,7 +1042,8 @@ class GrokCliSender:
                 "repo": validated.lane.repo,
             }
             matches = _list_matching_runs(command, expected, self._config)
-            bound_ids = _bound_sibling_agent_ids(lanes, name)
+            with _locked_lanes_dir(lanes):
+                bound_ids = _bound_sibling_agent_ids(lanes, stem)
             candidates = [item for item in matches if item[SCHEMA_RUN_ID_KEY] not in bound_ids]
             if not candidates:
                 raise _uncertain("reconcile-not-listed")

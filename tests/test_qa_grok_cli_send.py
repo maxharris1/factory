@@ -2119,3 +2119,331 @@ def test_reconcile_refuses_nothing_to_reconcile_and_drifted_plan(
     assert path.read_bytes() == raw_before
     assert fake_cli.reads() == []
     assert len(fake_cli.invocations()) == 1
+
+
+@pytest.mark.parametrize(
+    ("operation", "mode"),
+    [
+        ("reconcile", "dir-fsync-after-replace"),
+        ("send", "dir-fsync-after-replace"),
+        ("reconcile", "dir-fsync-and-rollback-fail"),
+        ("reconcile", "dir-fsync-after-pending-unlink"),
+    ],
+)
+def test_directory_fsync_failure_after_replace_keeps_submission_unresolved(
+    operation: str,
+    mode: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launch = _plan(git_fixture, profile_fixture)
+    match = _match_record(launch, "run-7292")
+    get_reply = _match_record(launch, "run-7292", url="https://grok.x.ai/runs/run-7292")
+    reconcile_scenario = {
+        "stdout": json.dumps(_DEFAULT_REPLY),
+        "list_pages": {"": json.dumps({"runs": [match], "next_cursor": None})},
+        "get": json.dumps(get_reply),
+    }
+    if operation == "reconcile":
+        config, path, _raw = _leave_submitting(launch, fake_cli, work_root)
+    else:
+        config = _config(fake_cli.binary, work_root)
+        path = _receipt(work_root, launch)
+    fake_cli.configure(reconcile_scenario)
+
+    real_replace = os.replace
+    real_fsync = os.fsync
+    real_unlink = os.unlink
+    state = {"replaced": False, "unlinked_pending": False}
+
+    def tracked_replace(src: str, dst: str, **kwargs: Any) -> None:
+        if mode == "dir-fsync-and-rollback-fail" and state["replaced"] and dst == path.name:
+            raise OSError(5, "I/O error")
+        is_upgrade = dst == path.name and path.exists()
+        real_replace(src, dst, **kwargs)
+        if is_upgrade:
+            state["replaced"] = True
+
+    def tracked_unlink(target: str, **kwargs: Any) -> None:
+        real_unlink(target, **kwargs)
+        if target == path.with_suffix(".pending").name:
+            state["unlinked_pending"] = True
+
+    def failing_fsync(fd: int) -> None:
+        is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
+        if is_dir and (
+            (mode == "dir-fsync-after-pending-unlink" and state["unlinked_pending"])
+            or (mode != "dir-fsync-after-pending-unlink" and state["replaced"])
+        ):
+            raise OSError(5, "I/O error")
+        real_fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", tracked_replace)
+        patch.setattr(os, "fsync", failing_fsync)
+        if mode == "dir-fsync-after-pending-unlink":
+            patch.setattr(os, "unlink", tracked_unlink)
+        with pytest.raises(RunnerOutage, match=r"\Agrok-send-receipt-write\Z") as info:
+            if operation == "reconcile":
+                GrokCliSender(config).reconcile(launch, now=NOW)
+            else:
+                GrokCliSender(config).send(launch, now=NOW)
+
+    exc = info.value
+    assert submission_uncertain(exc) is True
+    assert exc.__cause__ is None and exc.__context__ is None
+    assert state["replaced"] is True
+    if mode == "dir-fsync-after-pending-unlink":
+        assert state["unlinked_pending"] is True
+    reads_after_failure = len(fake_cli.reads())
+
+    with pytest.raises(RunnerOutage, match=r"\Agrok-send-submission-unresolved\Z") as follow_info:
+        GrokCliSender(config).send(launch, now=NOW)
+    assert submission_uncertain(follow_info.value) is True
+    assert len(fake_cli.invocations()) == 1
+    assert len(fake_cli.reads()) == reads_after_failure
+    if mode != "dir-fsync-and-rollback-fail":
+        assert json.loads(path.read_bytes())["state"] == "submitting"
+        assert not path.with_suffix(".pending").exists()
+    else:
+        assert path.with_suffix(".pending").exists()
+
+    adopted = GrokCliSender(config).reconcile(launch, now=NOW)
+    assert adopted == Launched(agent_id="run-7292", url="https://grok.x.ai/runs/run-7292", adopted=True)
+    assert len(fake_cli.reads()) == reads_after_failure + 2
+    assert json.loads(path.read_bytes())["reconciled"] is True
+    assert not path.with_suffix(".pending").exists()
+    assert GrokCliSender(config).send(launch, now=NOW) == adopted
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "same-page-conflict-after-match",
+        "same-page-conflict-before-match",
+        "cross-page-conflict",
+        "missing-fields-conflict",
+        "url-conflict",
+        "duplicate-matching-id",
+        "unrelated-id-contradiction",
+    ],
+)
+def test_reconcile_rejects_contradictory_listing_records_for_same_id(
+    case: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+) -> None:
+    launch = _plan(git_fixture, profile_fixture)
+    config, path, raw_before = _leave_submitting(launch, fake_cli, work_root)
+    match = _match_record(launch, "run-7292")
+    get_reply = _match_record(launch, "run-7292", url="https://grok.x.ai/runs/run-7292")
+
+    if case == "same-page-conflict-after-match":
+        pages = {"": json.dumps({"runs": [match, dict(match, lane_id="other-lane")], "next_cursor": None})}
+    elif case == "same-page-conflict-before-match":
+        pages = {"": json.dumps({"runs": [dict(match, lane_id="other-lane"), match], "next_cursor": None})}
+    elif case == "cross-page-conflict":
+        pages = {
+            "": json.dumps({"runs": [match], "next_cursor": "page-2"}),
+            "page-2": json.dumps({"runs": [dict(match, account="other-account")], "next_cursor": None}),
+        }
+    elif case == "missing-fields-conflict":
+        pages = {"": json.dumps({"runs": [match, {"id": "run-7292"}], "next_cursor": None})}
+    elif case == "url-conflict":
+        pages = {
+            "": json.dumps(
+                {
+                    "runs": [
+                        dict(match, url="https://grok.x.ai/runs/run-7292"),
+                        dict(match, url="https://grok.x.ai/runs/other"),
+                    ],
+                    "next_cursor": None,
+                }
+            )
+        }
+    elif case == "duplicate-matching-id":
+        pages = {"": json.dumps({"runs": [match, dict(match)], "next_cursor": None})}
+    else:
+        pages = {
+            "": json.dumps(
+                {
+                    "runs": [
+                        match,
+                        {"id": "run-other", "lane_id": "lane-x"},
+                        {"id": "run-other", "lane_id": "lane-y"},
+                    ],
+                    "next_cursor": None,
+                }
+            )
+        }
+
+    fake_cli.configure({"list_pages": pages, "get": json.dumps(get_reply)})
+    with pytest.raises(RunnerOutage, match=r"\Agrok-send-reconcile-ambiguous\Z") as info:
+        GrokCliSender(config).reconcile(launch, now=NOW)
+    exc = info.value
+    assert submission_uncertain(exc) is True
+    assert exc.__cause__ is None and exc.__context__ is None
+    assert path.read_bytes() == raw_before
+    assert all(item["argv"][1:3] != ["cloud", "get"] for item in fake_cli.reads())
+    assert len(fake_cli.invocations()) == 1
+
+
+def test_reconcile_allows_other_lane_with_distinct_run_id(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+) -> None:
+    launch = _plan(git_fixture, profile_fixture)
+    config, path, _raw = _leave_submitting(launch, fake_cli, work_root)
+    match = _match_record(launch, "run-7292")
+    other = _match_record(launch, "run-other", lane_id="other-lane")
+    get_reply = _match_record(launch, "run-7292", url="https://grok.x.ai/runs/run-7292")
+    fake_cli.configure(
+        {
+            "list_pages": {"": json.dumps({"runs": [match, other], "next_cursor": None})},
+            "get": json.dumps(get_reply),
+        }
+    )
+
+    reconciled = GrokCliSender(config).reconcile(launch, now=NOW)
+    assert reconciled == Launched(agent_id="run-7292", url="https://grok.x.ai/runs/run-7292", adopted=True)
+    assert json.loads(path.read_bytes())["reconciled"] is True
+
+
+def test_reconcile_excludes_run_claimed_concurrently_by_sibling_send(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+) -> None:
+    launch_a = _plan(git_fixture, profile_fixture)
+    launch_b = _lane(launch_a, lane_id="lane-b-sibling")
+    config, path_a, raw_a = _leave_submitting(launch_a, fake_cli, work_root)
+    match_a = _match_record(launch_a, "run-7292")
+    get_a = _match_record(launch_a, "run-7292", url="https://grok.x.ai/runs/run-7292")
+    fake_cli.configure(
+        {
+            "stdout": json.dumps(_DEFAULT_REPLY),
+            "list_pages": {"": json.dumps({"runs": [match_a], "next_cursor": None})},
+            "get": json.dumps(get_a),
+            "get_sleep": 0.8,
+        }
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reconcile_future = pool.submit(GrokCliSender(config).reconcile, launch_a, now=NOW)
+        deadline = time.monotonic() + 5.0
+        while not any(item["argv"][1:3] == ["cloud", "get"] for item in fake_cli.reads()):
+            assert not reconcile_future.done() and time.monotonic() < deadline
+            time.sleep(0.01)
+        sent_b = GrokCliSender(config).send(launch_b, now=NOW)
+        assert not reconcile_future.done()
+        with pytest.raises(RunnerOutage, match=r"\Agrok-send-reconcile-not-listed\Z") as info:
+            reconcile_future.result()
+
+    exc = info.value
+    assert submission_uncertain(exc) is True
+    assert exc.__cause__ is None and exc.__context__ is None
+    assert sent_b == Launched(agent_id="run-7292", url="https://grok.x.ai/runs/run-7292", adopted=False)
+    assert json.loads(_receipt(work_root, launch_b).read_bytes())["agent_id"] == "run-7292"
+    assert path_a.read_bytes() == raw_a
+
+
+def test_send_refuses_agent_id_already_bound_to_sibling_and_allows_distinct_id(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+) -> None:
+    launch_a = _plan(git_fixture, profile_fixture)
+    launch_b = _lane(launch_a, lane_id="lane-b-conflict")
+    launch_c = _lane(launch_a, lane_id="lane-c-distinct")
+    config = _config(fake_cli.binary, work_root)
+    fake_cli.configure({"stdout": json.dumps(_DEFAULT_REPLY)})
+
+    sent_a = GrokCliSender(config).send(launch_a, now=NOW)
+    assert sent_a == Launched(agent_id="run-7292", url="https://grok.x.ai/runs/run-7292", adopted=False)
+
+    with pytest.raises(RunnerOutage, match=r"\Agrok-send-agent-already-bound\Z") as info:
+        GrokCliSender(config).send(launch_b, now=NOW)
+    exc = info.value
+    assert submission_uncertain(exc) is True
+    assert exc.__cause__ is None and exc.__context__ is None
+    assert json.loads(_receipt(work_root, launch_b).read_bytes())["state"] == "submitting"
+
+    fake_cli.configure({"stdout": json.dumps({"id": "run-7293", "url": "https://grok.x.ai/runs/run-7293"})})
+    sent_c = GrokCliSender(config).send(launch_c, now=NOW)
+    assert sent_c == Launched(agent_id="run-7293", url="https://grok.x.ai/runs/run-7293", adopted=False)
+    assert json.loads(_receipt(work_root, launch_c).read_bytes())["agent_id"] == "run-7293"
+
+
+def test_concurrent_reconcile_and_send_with_distinct_ids_both_succeed(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+) -> None:
+    launch_a = _plan(git_fixture, profile_fixture)
+    launch_b = _lane(launch_a, lane_id="lane-b-distinct")
+    config, path_a, _raw_a = _leave_submitting(launch_a, fake_cli, work_root)
+    match_a = _match_record(launch_a, "run-7292")
+    get_a = _match_record(launch_a, "run-7292", url="https://grok.x.ai/runs/run-7292")
+    fake_cli.configure(
+        {
+            "stdout": json.dumps({"id": "run-7293", "url": "https://grok.x.ai/runs/run-7293"}),
+            "list_pages": {"": json.dumps({"runs": [match_a], "next_cursor": None})},
+            "get": json.dumps(get_a),
+            "get_sleep": 0.6,
+        }
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reconcile_future = pool.submit(GrokCliSender(config).reconcile, launch_a, now=NOW)
+        deadline = time.monotonic() + 5.0
+        while not any(item["argv"][1:3] == ["cloud", "get"] for item in fake_cli.reads()):
+            assert not reconcile_future.done() and time.monotonic() < deadline
+            time.sleep(0.01)
+        sent_b = GrokCliSender(config).send(launch_b, now=NOW)
+        reconciled_a = reconcile_future.result()
+
+    assert sent_b == Launched(agent_id="run-7293", url="https://grok.x.ai/runs/run-7293", adopted=False)
+    assert reconciled_a == Launched(agent_id="run-7292", url="https://grok.x.ai/runs/run-7292", adopted=True)
+    assert json.loads(path_a.read_bytes())["agent_id"] == "run-7292"
+    assert json.loads(_receipt(work_root, launch_b).read_bytes())["agent_id"] == "run-7293"
+
+
+def test_concurrent_sends_returning_same_agent_id_commit_only_one(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+) -> None:
+    launch_a = _plan(git_fixture, profile_fixture)
+    launch_b = _lane(launch_a, lane_id="lane-b-race")
+    config = _config(fake_cli.binary, work_root)
+    fake_cli.configure({"stdout": json.dumps(_DEFAULT_REPLY), "sleep": 0.15})
+
+    def attempt(launch: LaunchPlan) -> Launched | RunnerOutage:
+        try:
+            return GrokCliSender(config).send(launch, now=NOW)
+        except RunnerOutage as exc:
+            return exc
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(attempt, launch_a), pool.submit(attempt, launch_b)]
+        results = [future.result() for future in futures]
+
+    winners = [res for res in results if isinstance(res, Launched)]
+    losers = [res for res in results if isinstance(res, RunnerOutage)]
+    assert winners == [Launched(agent_id="run-7292", url="https://grok.x.ai/runs/run-7292", adopted=False)]
+    assert len(losers) == 1
+    assert str(losers[0]) == "grok-send-agent-already-bound"
+    assert submission_uncertain(losers[0]) is True
+    states = sorted(json.loads(_receipt(work_root, item).read_bytes())["state"] for item in (launch_a, launch_b))
+    assert states == ["launched", "submitting"]
