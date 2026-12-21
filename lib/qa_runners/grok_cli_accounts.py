@@ -12,7 +12,10 @@ from typing import Protocol
 
 from lib.qa_runners.grok_cli_plan import (
     PROVIDER,
+    CheckoutSpec,
     ChildProfile,
+    Gate,
+    LaunchPlan,
     LaunchTarget,
     PinRequest,
     Refusal,
@@ -21,8 +24,9 @@ from lib.qa_runners.grok_cli_plan import (
     _pin_issue,
     _proof_issue,
     _target_issue,
+    plan,
 )
-from lib.qa_runners.pool import _valid_account
+from lib.qa_runners.pool import AccountState, AccountStateReader, _rank, _valid_account
 from lib.qa_trial_profiles import environment_fingerprint
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS, _finite
 
@@ -30,6 +34,8 @@ BIND_REFUSAL_CODES = frozenset({
     "invalid-candidate", "invalid-profile", "profile-not-isolated", "unbound", "stale-binding",
     "changed-sign-in", "ambiguous-alias", "swapped-profile", "proof-mismatch",
 })
+SELECT_REFUSAL_CODES = frozenset({"duplicate-login", "missing-state", "invalid-state", "paused", "signed-out", "exhausted"})
+REASONS = frozenset({"no-candidates", "no-eligible-candidate"})
 
 
 @dataclass(frozen=True)
@@ -277,3 +283,96 @@ def bind(
         else:
             admitted.append(result)
     return BindResult(tuple(admitted), tuple(sorted(excluded.items())))
+
+
+@dataclass(frozen=True)
+class Selection:
+    plan: LaunchPlan
+    order: tuple[LaunchPlan, ...] = field(repr=False)
+    excluded: tuple[tuple[str, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class NoSelection:
+    reason: str
+    excluded: tuple[tuple[str, int], ...]
+
+
+def _state_issue(state: object) -> str | None:
+    if not isinstance(state, AccountState):
+        return "missing-state"
+    placed = state.last_placed_at
+    if not (
+        all(type(flag) is bool for flag in (state.signed_in, state.paused, state.limited))
+        and _finite(state.score)
+        and all(type(n) is int and n >= 0 for n in (state.running, state.recent_placements))
+        and isinstance(placed, tuple) and len(placed) == 2 and _finite(placed[0]) and type(placed[1]) is int
+    ):
+        return "invalid-state"
+    if not state.signed_in:
+        return "signed-out"
+    if state.paused:
+        return "paused"
+    if state.limited:
+        return "exhausted"
+    return None
+
+
+def _read_states(states: AccountStateReader | None, accounts: list[str]) -> Mapping[str, object]:
+    if not callable(states):
+        return {}
+    try:
+        raw = states(accounts)
+    except (LookupError, OSError):
+        return {}
+    return raw if isinstance(raw, Mapping) else {}
+
+
+def select(
+    candidates: Sequence[Candidate],
+    request: PinRequest,
+    target: LaunchTarget,
+    now: int | float,
+    checkout: CheckoutSpec | None,
+    environ: Mapping[str, str] | None,
+    *,
+    evidence: TrustedEvidence | None,
+    states: AccountStateReader | None,
+    max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
+    post_gates: Sequence[Gate] = (),
+) -> Selection | NoSelection:
+    if not candidates:
+        return NoSelection("no-candidates", ())
+    bound = bind(candidates, request, target, evidence, now, max_age_seconds=max_age_seconds)
+    excluded = Counter(dict(bound.excluded))
+
+    unique: dict[str, BoundCandidate] = {}
+    for item in bound.admitted:
+        if item.login in unique:
+            excluded["duplicate-login"] += 1
+        else:
+            unique[item.login] = item
+
+    read = _read_states(states, [item.candidate.account for item in unique.values()]) if unique else {}
+    ranked = []
+    for index, item in enumerate(unique.values()):
+        candidate = item.candidate
+        state = read.get(candidate.account)
+        issue = _state_issue(state)
+        if issue:
+            excluded[issue] += 1
+            continue
+        result = plan(
+            request, candidate.proof, replace(target, account=candidate.account), now, checkout,
+            candidate.profile, environ, post_gates=post_gates,
+        )
+        if isinstance(result, Refusal):
+            excluded[result.code] += 1
+        else:
+            ranked.append((_rank(state, index), result))
+
+    summary = tuple(sorted(excluded.items()))
+    if not ranked:
+        return NoSelection("no-eligible-candidate", summary)
+    order = tuple(launch for _, launch in sorted(ranked, key=lambda pair: pair[0]))
+    return Selection(order[0], order, summary)
