@@ -16,11 +16,12 @@ from typing import Any
 
 import pytest
 
-from lib import qa_lane_diagnosis, qa_lane_progress
+from lib import qa_cloud, qa_lane_diagnosis, qa_lane_progress
 from lib.brief import BriefError, render_qa_brief
 from lib.brief import qa as qa_brief
 from lib.brief.qa import STARTUP_CONNECT_TIMEOUT, STARTUP_MAX_TIME, WORKTREE, LaneFacts
-from lib.factory_md import QaLanePrerequisites
+from lib.factory_md import QaLane, QaLanePrerequisites, QaRunner
+from lib.qa_cloud import LOCAL_DOCKER_RUNNER, LaneRow
 from lib.qa_lane_progress import (
     CHECKS_DEPS,
     CHECKS_KEYS,
@@ -46,10 +47,16 @@ from lib.qa_storage import (
     CHECKS_PHASE, STARTUP_PHASES, STARTUP_RECEIPT_CAP, UPLOAD_LAUNCH_ALLOWANCE, UPLOAD_TARGETS, StartupLink,
     links_for_lane,
 )
-from tests.qa_support import FakeStorage
+from tests.qa_support import STORE, FakeStorage
 from tests.regenerate_brief_snapshots import QA_CASES, UPLOADS, render_qa_snapshot, upload_link
-from tests.test_qa_brief import GIT_ENV, RUNNERS, _git, _telemetry_receiver, brief_block, run_script
+from tests.test_qa_brief import GIT_ENV, RUNNERS, _git, _telemetry_receiver, brief_block, free_port, run_script
+from tests.test_qa_cloud import (
+    Lab, _crash_after_launch, _heartbeat_record, _poll_at, _private_signed_lab, _restart,
+    _restart_with_longer_boot, _saved_startup, replay_root,
+)
 from tests.test_qa_prerequisite_readiness import SHELLS, SWARM, _assert_blocked_handover, _facts, _tool
+
+__all__ = ["replay_root"]
 
 NPM = QaLanePrerequisites(("node", "npm", "npx"), ("package.json",))
 _UTILITIES = ("bash", "curl", "git", "grep", "mkdir", "sh", "sleep", "touch")
@@ -107,9 +114,10 @@ def _tools(tmp_path: Path, *, missing: str = "", broken: str = "") -> dict[str, 
 
 
 def _checkout(brief: str, clone: Path, tmp_path: Path, env: dict[str, str], url: str, shell: str = "sh",
-              worktree: str = "wt", xtrace: bool = False) -> subprocess.CompletedProcess[str]:
+              worktree: str = "wt", xtrace: bool = False, swarm: str = SWARM,
+              uploads: str = UPLOADS) -> subprocess.CompletedProcess[str]:
     name, errexit, pipefail = SHELLS[shell]
-    paths = {WORKTREE: tmp_path / worktree, SWARM: tmp_path / "swarm", UPLOADS: url}
+    paths = {WORKTREE: tmp_path / worktree, swarm: tmp_path / "swarm", uploads: url}
     return run_script(brief_block(brief, "Exact commit"), clone, paths, env=env, shell=name, errexit=errexit,
                       pipefail=pipefail, timeout=15, xtrace=xtrace)
 
@@ -122,6 +130,38 @@ def _checks(hits: list) -> dict[str, object]:
 
 def _no_tool_ran(tmp_path: Path) -> None:
     assert not list(tmp_path.rglob("*.ran"))
+
+
+LAB_SWARM = "/tmp/swarm-833"
+
+
+def _set_lane(lab: Lab, lane: QaLane) -> None:
+    base = lab.run.thread.base
+    lab.run.thread.base = replace(base, factory=replace(base.factory, qa=replace(base.factory.qa, lane=lane)))
+
+
+def _declaring(lab: Lab, prerequisites: QaLanePrerequisites = NPM) -> Lab:
+    _set_lane(lab, replace(lab.run.thread.base.factory.qa.lane, prerequisites=prerequisites))
+    return lab
+
+
+def _launch(lab: Lab, runner: str, **job: Any) -> LaneRow:
+    lab.enqueue(ids=1, runner=runner, **job)
+    lab.silent.add((0, 1))
+    lab.tick()
+    [row] = lab.worker._lanes(f"run-784-{runner}")
+    return row
+
+
+def _stall(lab: Lab, row: LaneRow) -> str:
+    lab.worker._log_stall(row)
+    assert "stalled at" in lab.logs[-1]
+    return lab.logs[-1]
+
+
+def _stored_progress(lab: Lab) -> dict[str, Any]:
+    [path] = (lab.run.queue.path.parent / "qa-progress").glob("*.json")
+    return _raw(path)
 
 
 @pytest.mark.parametrize("runner", RUNNERS)
@@ -255,6 +295,139 @@ def test_nonparticipating_lane_brief_and_links_unchanged(case: str) -> None:
     assert "checks.json" in render_qa_brief(declared, "claude-cloud")
     fallback = replace(declared, links=replace(declared.links, heartbeat=None, startup=()))
     assert "checks.json" not in render_qa_brief(fallback, "claude-cloud")
+
+
+@pytest.mark.parametrize("runner", RUNNERS)
+def test_nonparticipating_lane_brief_and_links_unchanged_through_worker(tmp_path: Path, runner: str) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=(runner,))
+    row = _launch(lab, runner)
+    assert not [key for _, key, _ in lab.storage.signed if key.endswith("/checks.json")]
+    assert "checks.json" not in lab.launched()[0].brief
+    before = _stored_progress(lab)
+    assert set(before) == SERIALIZED_KEYS | {"startup_offer"}
+    assert " checks=not-offered evidence=" in _stall(lab, row)
+    assert _stored_progress(lab) == before
+
+    _restart(lab)
+    lab.logs.clear()
+    _poll_at(lab, row.started_at + 300)
+    [stall] = [line for line in lab.logs if "stalled at" in line]
+    assert " checks=not-offered evidence=" in stall
+    assert "checks" not in _stored_progress(lab)
+
+
+def test_nonparticipating_lane_brief_and_links_unchanged_on_local_docker(tmp_path: Path) -> None:
+    lab = _declaring(Lab(tmp_path, lanes=1))
+    row = _launch(lab, "claude-cloud")
+    plan = lab.worker._plans[row.run_id]
+    local = replace(plan, qa=replace(plan.qa, runners=(QaRunner(LOCAL_DOCKER_RUNNER, "full-stack"),)))
+    lab.storage.signed.clear()
+    _, links, _ = lab.worker._lane(local, replace(row, runner=LOCAL_DOCKER_RUNNER), LOCAL_DOCKER_RUNNER)
+    assert links.startup == ()
+    assert not [key for _, key, _ in lab.storage.signed if "/startup/" in key]
+
+
+def test_startup_size_fallback_marks_checks_not_offered(tmp_path: Path, replay_root: Path) -> None:
+    def launch(name: str, pad: str) -> tuple[Lab, LaneRow, str]:
+        lab = _declaring(_private_signed_lab(tmp_path / name, replay_root))
+        row = _launch(lab, "claude-cloud", pad=pad)
+        [lane] = lab.launched()
+        return lab, row, lane.brief
+
+    def shape(brief: str) -> tuple[bool, bool, bool]:
+        phases = {phase for phase in STARTUP_PHASES if f"/live/startup/{phase}.json" in brief}
+        assert phases in (set(), set(STARTUP_PHASES))
+        return "/live/startup/checks.json" in brief, "qa-heartbeat 1" in brief, bool(phases)
+
+    lab, row, brief = launch("full", "")
+    assert shape(brief) == (True, True, True)
+    assert "checks" not in _stored_progress(lab)
+    assert " checks=unknown evidence=" in _stall(lab, row)
+
+    _, row, at_cap = launch("at-cap", "x" * (131071 - len(brief.encode())))
+    assert len(at_cap.encode()) == 131071 and shape(at_cap) == (True, True, True)
+
+    steps = (
+        ("no-checks", (False, True, True), "requested", "requested"),
+        ("no-heartbeat", (False, False, True), "omitted:brief-size", "requested"),
+        ("no-startup", (False, False, False), "omitted:brief-size", "omitted:argument-cap"),
+    )
+    unpadded = len(brief.encode())
+    for name, expected, heartbeat, startup in steps:
+        pad = "x" * (131072 - unpadded)
+        lab, row, brief = launch(name, pad)
+        unpadded = len(brief.encode()) - len(pad)
+        assert shape(brief) == expected, name
+        assert _heartbeat_record(lab, row).offer == heartbeat
+        saved = _saved_startup(lab, row)
+        assert (saved.startup_offer, saved.checks, saved.checks_receipt) == (startup, "not-offered", None)
+        assert _stored_progress(lab)["checks"] == "not-offered"
+        assert any("omitted by design (argument-cap)" in line for line in lab.logs) == (name == "no-startup")
+        evidence = "omitted" if name == "no-startup" else "unknown"
+        suffix = f" checks=not-offered evidence={evidence} startup={startup}"
+        assert _stall(lab, row).endswith(suffix)
+        _restart(lab)
+        assert _stall(lab, row).endswith(suffix)
+
+
+def test_adopted_lane_never_claims_checks_not_offered(tmp_path: Path, replay_root: Path) -> None:
+    probe = _declaring(_private_signed_lab(tmp_path / "probe", replay_root))
+    _launch(probe, "claude-cloud")
+    [lane] = probe.launched()
+    lab = _declaring(_private_signed_lab(tmp_path / "run", replay_root))
+    lab.enqueue(ids=1, pad="x" * (131071 - len(lane.brief.encode())))
+    lab.silent.add((0, 1))
+    _crash_after_launch(lab)
+    [original] = lab.launched()
+    assert "/live/startup/checks.json" in original.brief
+    _restart_with_longer_boot(lab)
+    lab.tick()
+    assert lab.launched() == [original]
+    [row] = lab.worker._lanes("run-784-claude-cloud")
+    assert "checks" not in _stored_progress(lab)
+    assert " checks=unknown evidence=" in _stall(lab, row)
+
+
+def test_stall_line_prints_a_recorded_receipt_in_fixed_words(tmp_path: Path) -> None:
+    lab = _declaring(Lab(tmp_path, lanes=1))
+    row = _launch(lab, "claude-cloud")
+    receipt = CheckoutChecks(outcome="blocked", tools="110", files="1", deps="absent", setting="unknown")
+    lab.worker._progress(row, checks="recorded", checks_receipt=receipt)
+    assert (" checks=recorded outcome=blocked tools=110 files=1 deps=absent setting=unknown evidence="
+            in _stall(lab, row))
+
+
+@pytest.mark.parametrize("runner", RUNNERS)
+def test_healthy_npm_lane_boots(tmp_path: Path, runner: str) -> None:
+    clone, base, head = _repo(tmp_path, _npm_project())
+    lab = Lab(tmp_path / "lab", lanes=1, runners=(runner,))
+    _set_lane(lab, QaLane(boot="sh scripts/qa/boot-lane.sh", base_url=f"http://127.0.0.1:{free_port()}/",
+                          prerequisites=NPM))
+    lab.worker.base_commit = lambda *_: base
+    lab.current_head = head
+    row = _launch(lab, runner, head=head)
+    checks_key = f"qa/factory/{row.run_id}/lane-1/live/startup/checks.json"
+    assert checks_key in [key for _, key, _ in lab.storage.signed]
+    [lane] = lab.launched()
+
+    env = _tools(tmp_path)
+    with _telemetry_receiver() as (url, hits):
+        run = _checkout(lane.brief, clone, tmp_path, env, url, swarm=LAB_SWARM, uploads=STORE)
+        assert run.returncode == 0, run.stdout + run.stderr
+        assert [hit.name for hit in hits] == ["checkout-start.json", "checkout.json", "checks.json"]
+        assert hits[-1].key == checks_key
+        checks = _checks(hits)
+        paths = {WORKTREE: tmp_path / "wt", LAB_SWARM: tmp_path / "swarm", STORE: url}
+        boot = run_script(brief_block(lane.brief, "Boot"), tmp_path / "wt", paths,
+                          env={**env, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}"}, timeout=30)
+    assert boot.returncode == 0, boot.stdout + boot.stderr
+    assert (tmp_path / "wt/booted").exists()
+    assert checks == {
+        "schema": 1, "run_id": row.run_id, "lane": 1, "attempt": 1, "commit": head, "phase": "checks",
+        "outcome": "ok", "tools": "111", "files": "1", "deps": "present", "setting": "unknown",
+    }
+    assert not (tmp_path / "swarm/worker-1/result.json").exists()
+    _no_tool_ran(tmp_path)
 
 
 @pytest.mark.parametrize("runner", RUNNERS)
@@ -653,6 +826,39 @@ def test_setting_unknown_without_trusted_check(tmp_path: Path) -> None:
     for dropped in (_with_checks(opted, checks=False), replace(opted, links=replace(opted.links, startup=())),
                     _with_checks(_facts(head, QaLanePrerequisites((), ()), required_setting=SETTING), checks=False)):
         assert SETTING not in render_qa_brief(dropped, "claude-cloud")
+
+
+@pytest.mark.parametrize("runner", RUNNERS)
+def test_worker_lane_never_selects_a_required_setting(
+    tmp_path: Path, runner: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clone, base, head = _repo(tmp_path, _npm_project())
+    rendered: list[LaneFacts] = []
+
+    def capture(facts: LaneFacts, *args: Any, **kwargs: Any) -> str:
+        rendered.append(facts)
+        return render_qa_brief(facts, *args, **kwargs)
+
+    monkeypatch.setattr(qa_cloud, "render_qa_brief", capture)
+    monkeypatch.setenv(SETTING, SENTINEL)
+    lab = _declaring(Lab(tmp_path / "lab", lanes=1, runners=(runner,)))
+    lab.worker.base_commit = lambda *_: base
+    lab.current_head = head
+    row = _launch(lab, runner, head=head)
+    assert rendered
+    for facts in rendered:
+        assert facts.required_setting is None
+        assert CHECKS_PHASE in [link.phase for link in facts.links.startup]
+
+    [lane] = lab.launched()
+    env = {**_tools(tmp_path), SETTING: SENTINEL}
+    with _telemetry_receiver() as (url, hits):
+        run = _checkout(lane.brief, clone, tmp_path, env, url, swarm=LAB_SWARM, uploads=STORE)
+    assert run.returncode == 0, run.stderr
+    assert _checks(hits)["setting"] == "unknown"
+    assert _setting_leaks(run, hits, tmp_path, SETTING, "s3ntinel") == []
+    texts = [lane.brief, _stall(lab, row), *lab.logs, json.dumps(_stored_progress(lab))]
+    assert not [text for text in texts if SETTING in text or "s3ntinel" in text]
 
 
 UNSAFE_SETTINGS = (
