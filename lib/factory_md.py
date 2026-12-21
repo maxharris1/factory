@@ -153,6 +153,15 @@ qa.lane.prerequisites (issue #7254) optionally lists executable names
 under executables and repository-relative paths under boot_files. Both
 lists default to empty and together allow up to 16 items and 512 characters.
 
+qa.lane_profiles (issue #7341) optionally maps profile ids to bounded
+journey subsets with a complete lane declaration sharing qa.lane.base_url's
+origin. Profile ids and journey ids must match the journey-id grammar,
+profile ids exclude reserved names (default, full, none and QA_PROFILES),
+journeys cannot overlap across profiles, and key sets are closed without
+echoing input values. Up to 8 profiles with up to 32 journeys each are
+allowed, requiring a valid default qa.lane. With strict=False, profile
+errors warn and disable only qa.lane_profiles while keeping qa.lane active.
+
 qa.allocation selects the primary cloud runner per ticket (issue #5995).
 It takes a revision (an integer of at least 1) and weights, one {runner,
 weight} entry for each runner qa.runners names, each weight an integer from
@@ -184,8 +193,10 @@ at CONTEXT_LIMIT characters.
 
 from __future__ import annotations
 
+import ipaddress
 import math
 import re
+import urllib.parse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from fractions import Fraction
@@ -289,7 +300,15 @@ QA_EXECUTABLE_MAX_LENGTH = 64
 QA_BOOT_FILE_MAX_LENGTH = 160
 QA_PREREQUISITE_MAX_ITEMS = 16
 QA_PREREQUISITE_MAX_CHARS = 512
+QA_LANE_PROFILE_MAX_COUNT = 8
+QA_LANE_PROFILE_MAX_JOURNEYS = 32
 _QA_PREREQUISITE_KEYS = {"executables", "boot_files"}
+_QA_LANE_KEYS = {"boot", "doctor", "recover", "base_url", "prerequisites"}
+_QA_LANE_PROFILE_KEYS = {"journeys", "lane"}
+_QA_LANE_PROFILE_RESERVED_IDS = frozenset({"default", "full", "none", *QA_PROFILES})
+_QA_LANE_IPV6_NETLOC = re.compile(r"^\[([0-9A-Fa-f:.]+)\](?::([0-9]*))?$")
+_QA_LANE_HOST_LABEL = re.compile(r"^[A-Za-z0-9_-]+$")
+_QA_LANE_NUMERIC_LABEL = re.compile(r"^[0-9]+$|^0[xX][0-9A-Fa-f]*$")
 _QA_KEYS = {
     "enabled",
     "gate",
@@ -302,6 +321,7 @@ _QA_KEYS = {
     "full_rerun_lines",
     "setup",
     "lane",
+    "lane_profiles",
     "fixtures",
     "outside",
     "secrets",
@@ -362,6 +382,13 @@ class QaLane:
 
 
 @dataclass(frozen=True)
+class QaLaneProfile:
+    id: str
+    journeys: tuple[str, ...]
+    lane: QaLane
+
+
+@dataclass(frozen=True)
 class QaEvidence:
     video: str = "multi-step"
     trace: str = "on-failure"
@@ -408,6 +435,7 @@ class QaConfig:
     exploration: QaExploration | None = None
     allocation: QaAllocation | None = None
     mix: QaMix | None = None
+    lane_profiles: tuple[QaLaneProfile, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -736,6 +764,14 @@ def _unknown(data: dict, allowed: set[str], prefix: str, severity: str) -> list[
             dotted = f"{prefix}.{key}" if prefix else str(key)
             findings.append(Finding(severity, f"unknown field {dotted!r}"))
     return findings
+
+
+def _unknown_silent(data: dict, allowed: set[str], field: str, severity: str) -> list[Finding]:
+    count = sum(1 for key in data if key not in allowed)
+    if not count:
+        return []
+    noun = "field" if count == 1 else "fields"
+    return [Finding(severity, f"{field} has {count} unknown {noun}")]
 
 
 def _branch(data: dict, findings: list[Finding]) -> str | None:
@@ -1301,15 +1337,24 @@ def _qa(data: dict, strict: bool) -> tuple[QaConfig | None, list[Finding]]:
     problems: list[Finding] = []
     exploration_problems: list[Finding] = []
     mix_problems: list[Finding] = []
-    qa = _qa_config(data["qa"], problems, unknown, exploration_problems, mix_problems)
+    lane_profiles_problems: list[Finding] = []
+    qa = _qa_config(
+        data["qa"],
+        problems,
+        unknown,
+        exploration_problems,
+        mix_problems,
+        lane_profiles_problems,
+    )
     if strict:
-        all_problems = [*problems, *exploration_problems, *mix_problems]
+        all_problems = [*problems, *exploration_problems, *mix_problems, *lane_profiles_problems]
         if any(item.severity == "error" for item in all_problems):
             return None, all_problems
         return qa, all_problems
     off_warnings = [
         *_off_warnings("qa.exploration", exploration_problems),
         *_off_warnings("qa.mix", mix_problems),
+        *_off_warnings("qa.lane_profiles", lane_profiles_problems),
     ]
     if not any(item.severity == "error" for item in problems):
         return qa, [*problems, *off_warnings]
@@ -1383,6 +1428,7 @@ def _qa_config(
     unknown: str,
     exploration_problems: list[Finding],
     mix_problems: list[Finding],
+    lane_profiles_problems: list[Finding],
 ) -> QaConfig | None:
     if not isinstance(value, dict):
         problems.append(Finding("error", "qa must be a mapping"))
@@ -1417,7 +1463,16 @@ def _qa_config(
     if required and value.get("profile") is None:
         problems.append(Finding("error", "missing required field 'qa.profile'"))
     profile = _qa_choice(value.get("profile"), "qa.profile", QA_PROFILES, problems)
+    lane_start = len(problems)
     lane = _qa_lane(value.get("lane"), required, problems, unknown)
+    valid_default_lane = (
+        lane if not any(item.severity == "error" for item in problems[lane_start:]) else None
+    )
+    lane_profiles: tuple[QaLaneProfile, ...] = ()
+    if "lane_profiles" in value:
+        lane_profiles = _qa_lane_profiles(
+            value["lane_profiles"], valid_default_lane, lane_profiles_problems
+        )
     fixtures = _qa_mapping(value.get("fixtures"), "qa.fixtures", {"load"}, problems, unknown)
     evidence = _qa_mapping(value.get("evidence"), "qa.evidence", {"video", "trace"}, problems, unknown)
     verify = value.get("verify")
@@ -1465,6 +1520,7 @@ def _qa_config(
         exploration=exploration,
         allocation=allocation,
         mix=mix,
+        lane_profiles=lane_profiles,
     )
 
 
@@ -1684,13 +1740,255 @@ def validate_qa_prerequisites(value: object, *, field: str = "qa.lane.prerequisi
     return errors
 
 
-def _qa_lane_prerequisites(lane: dict, problems: list[Finding], unknown: str) -> QaLanePrerequisites:
-    field = "qa.lane.prerequisites"
+def _qa_lane_port(raw_port: str | None, default: int) -> int | None:
+    if not raw_port:
+        return default
+    if not raw_port.isascii() or not raw_port.isdigit():
+        return None
+    stripped = raw_port.lstrip("0")
+    if not stripped or len(stripped) > 5:
+        return None
+    port = int(stripped)
+    return port if port <= 65535 else None
+
+
+def _format_ipv6_host(addr: ipaddress.IPv6Address) -> str:
+    ip_int = int(addr)
+    pieces = [f"{(ip_int >> shift) & 0xFFFF:x}" for shift in range(112, -1, -16)]
+    best_start = best_len = cur_start = cur_len = 0
+    for idx, piece in enumerate(pieces):
+        if piece == "0":
+            if cur_len == 0:
+                cur_start = idx
+            cur_len += 1
+            if cur_len > best_len:
+                best_start, best_len = cur_start, cur_len
+        else:
+            cur_len = 0
+    if best_len > 1:
+        end = best_start + best_len
+        pieces[best_start:end] = [""]
+        if best_start == 0:
+            pieces.insert(0, "")
+        if end == 8:
+            pieces.append("")
+    return ":".join(pieces)
+
+
+def qa_lane_origin(url: object) -> tuple[str, str, int] | None:
+    if (
+        type(url) is not str
+        or not url
+        or any(ord(ch) <= 0x20 or 0x7F <= ord(ch) <= 0x9F or ch.isspace() for ch in url)
+    ):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    if not parts.scheme.isascii() or not parts.netloc or not parts.netloc.isascii():
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    default_port = 80 if scheme == "http" else 443
+    netloc = parts.netloc
+    if netloc.startswith("["):
+        match = _QA_LANE_IPV6_NETLOC.fullmatch(netloc)
+        if match is None:
+            return None
+        try:
+            host = _format_ipv6_host(ipaddress.IPv6Address(match.group(1)))
+        except ValueError:
+            return None
+        port = _qa_lane_port(match.group(2), default_port)
+        return (scheme, host, port) if port is not None else None
+    raw_host, sep, raw_port = netloc.partition(":")
+    if not raw_host or ":" in raw_port:
+        return None
+    port = _qa_lane_port(raw_port if sep else None, default_port)
+    if port is None:
+        return None
+    core = raw_host[:-1] if raw_host.endswith(".") else raw_host
+    labels = core.split(".")
+    if any(not label for label in labels):
+        return None
+    if _QA_LANE_NUMERIC_LABEL.fullmatch(labels[-1]) is not None:
+        if raw_host.endswith("."):
+            return None
+        try:
+            host = str(ipaddress.IPv4Address(raw_host))
+        except ValueError:
+            return None
+        return scheme, host, port
+    if not all(_QA_LANE_HOST_LABEL.fullmatch(label) is not None for label in labels):
+        return None
+    return scheme, raw_host.lower(), port
+
+
+def validate_qa_lane_profiles(
+    profiles: object,
+    default_lane: QaLane | None,
+    *,
+    field: str = "qa.lane_profiles",
+) -> list[str]:
+    if not isinstance(profiles, tuple):
+        return [f"{field} must be a tuple of QaLaneProfile instances"]
+    if not profiles:
+        return []
+    if len(profiles) > QA_LANE_PROFILE_MAX_COUNT:
+        return [f"{field} allows at most {QA_LANE_PROFILE_MAX_COUNT} profiles"]
+    default_origin = qa_lane_origin(default_lane.base_url) if isinstance(default_lane, QaLane) else None
+    errors: list[str] = []
+    if (
+        not isinstance(default_lane, QaLane)
+        or not _is_filled(default_lane.boot)
+        or default_origin is None
+        or validate_qa_prerequisites(default_lane.prerequisites)
+    ):
+        errors.append(f"{field} requires a valid default qa.lane")
+    seen_ids: set[str] = set()
+    assigned_journeys: set[str] = set()
+    for index, profile in enumerate(profiles):
+        entry_field = f"{field}[{index}]"
+        if not isinstance(profile, QaLaneProfile):
+            errors.append(f"{entry_field} must be a QaLaneProfile instance")
+            continue
+        if not isinstance(profile.id, str) or _JOURNEY_ID.fullmatch(profile.id) is None:
+            errors.append(f"{entry_field} id must be a valid profile id")
+        elif profile.id in _QA_LANE_PROFILE_RESERVED_IDS:
+            errors.append(f"{entry_field} id is reserved")
+        elif profile.id in seen_ids:
+            errors.append(f"{entry_field} id is a duplicate")
+        else:
+            seen_ids.add(profile.id)
+        if not isinstance(profile.journeys, tuple) or not profile.journeys:
+            errors.append(f"{entry_field}.journeys must be a non-empty tuple of journey ids")
+        elif len(profile.journeys) > QA_LANE_PROFILE_MAX_JOURNEYS:
+            errors.append(
+                f"{entry_field}.journeys allows at most {QA_LANE_PROFILE_MAX_JOURNEYS} journeys"
+            )
+        else:
+            profile_journeys: set[str] = set()
+            for j_index, journey in enumerate(profile.journeys):
+                if not isinstance(journey, str) or _JOURNEY_ID.fullmatch(journey) is None:
+                    errors.append(f"{entry_field}.journeys[{j_index}] must be a journey id")
+                elif journey in profile_journeys:
+                    errors.append(f"{entry_field}.journeys[{j_index}] is a duplicate")
+                elif journey in assigned_journeys:
+                    errors.append(f"{entry_field}.journeys[{j_index}] overlaps another profile")
+                else:
+                    profile_journeys.add(journey)
+                    assigned_journeys.add(journey)
+        lane = profile.lane
+        lane_field = f"{entry_field}.lane"
+        if not isinstance(lane, QaLane):
+            errors.append(f"{lane_field} must be a QaLane instance")
+        else:
+            if not _is_filled(lane.boot):
+                errors.append(f"{lane_field}.boot must be a non-empty string")
+            if lane.recover is not None and not _is_filled(lane.recover):
+                errors.append(f"{lane_field}.recover must be a non-empty string")
+            if not isinstance(lane.doctor, tuple):
+                errors.append(f"{lane_field}.doctor must be a tuple")
+            else:
+                for d_index, cmd in enumerate(lane.doctor):
+                    if not _is_filled(cmd):
+                        errors.append(f"{lane_field}.doctor[{d_index}] must be a non-empty string")
+            errors.extend(
+                validate_qa_prerequisites(lane.prerequisites, field=f"{lane_field}.prerequisites")
+            )
+            profile_origin = qa_lane_origin(lane.base_url)
+            if profile_origin is None:
+                errors.append(
+                    f"{lane_field}.base_url must be an http:// or https:// URL with an ASCII host or IP literal and no userinfo"
+                )
+            elif default_origin is not None and profile_origin != default_origin:
+                errors.append(f"{lane_field}.base_url must match qa.lane.base_url origin")
+    return errors
+
+
+def _qa_lane_profiles(
+    value: object, default_lane: QaLane | None, problems: list[Finding]
+) -> tuple[QaLaneProfile, ...]:
+    field = "qa.lane_profiles"
+    if not isinstance(value, dict) or not value:
+        problems.append(Finding("error", f"{field} must be a non-empty mapping"))
+        return ()
+    if len(value) > QA_LANE_PROFILE_MAX_COUNT:
+        problems.append(Finding("error", f"{field} allows at most {QA_LANE_PROFILE_MAX_COUNT} profiles"))
+        return ()
+    start = len(problems)
+    built: list[QaLaneProfile] = []
+    for index, (raw_id, raw_entry) in enumerate(value.items()):
+        entry_field = f"{field}[{index}]"
+        if not isinstance(raw_entry, dict):
+            problems.append(Finding("error", f"{entry_field} must be a mapping"))
+            continue
+        problems.extend(_unknown_silent(raw_entry, _QA_LANE_PROFILE_KEYS, entry_field, "error"))
+        journeys: tuple[str, ...] | None = None
+        if "journeys" not in raw_entry:
+            problems.append(Finding("error", f"missing required field '{entry_field}.journeys'"))
+        else:
+            raw_journeys = raw_entry["journeys"]
+            if not isinstance(raw_journeys, list) or not raw_journeys:
+                problems.append(Finding("error", f"{entry_field}.journeys must be a non-empty list"))
+            elif len(raw_journeys) > QA_LANE_PROFILE_MAX_JOURNEYS:
+                problems.append(
+                    Finding(
+                        "error",
+                        f"{entry_field}.journeys allows at most {QA_LANE_PROFILE_MAX_JOURNEYS} journeys",
+                    )
+                )
+            else:
+                journeys = tuple(raw_journeys)
+        lane: QaLane | None = None
+        if "lane" not in raw_entry:
+            problems.append(Finding("error", f"missing required field '{entry_field}.lane'"))
+        elif not isinstance(raw_entry["lane"], dict):
+            problems.append(Finding("error", f"{entry_field}.lane must be a mapping"))
+        else:
+            lane = _qa_lane(
+                raw_entry["lane"],
+                True,
+                problems,
+                "error",
+                field=f"{entry_field}.lane",
+                echo=False,
+            )
+        if journeys is not None and lane is not None:
+            built.append(QaLaneProfile(id=raw_id, journeys=journeys, lane=lane))
+    if len(built) == len(value):
+        seen_messages = {item.message for item in problems[start:]}
+        for message in validate_qa_lane_profiles(tuple(built), default_lane, field=field):
+            if message not in seen_messages:
+                problems.append(Finding("error", message))
+                seen_messages.add(message)
+    elif not isinstance(default_lane, QaLane) or qa_lane_origin(default_lane.base_url) is None:
+        problems.append(Finding("error", f"{field} requires a valid default qa.lane"))
+    if any(item.severity == "error" for item in problems[start:]):
+        return ()
+    return tuple(
+        QaLaneProfile(id=profile.id, journeys=tuple(sorted(profile.journeys)), lane=profile.lane)
+        for profile in sorted(built, key=lambda item: item.id)
+    )
+
+
+def _qa_lane_prerequisites(
+    lane: dict,
+    problems: list[Finding],
+    unknown: str,
+    *,
+    field: str = "qa.lane.prerequisites",
+    echo: bool = True,
+) -> QaLanePrerequisites:
     raw = lane.get("prerequisites", {})
     if not isinstance(raw, dict):
         problems.append(Finding("error", f"{field} must be a mapping"))
         return QaLanePrerequisites()
-    if len(raw) <= QA_PREREQUISITE_MAX_ITEMS and all(
+    if not echo:
+        problems.extend(_unknown_silent(raw, _QA_PREREQUISITE_KEYS, field, unknown))
+    elif len(raw) <= QA_PREREQUISITE_MAX_ITEMS and all(
         isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_]{1,64}", key) for key in raw
     ):
         problems.extend(_unknown(raw, _QA_PREREQUISITE_KEYS, field, unknown))
@@ -1706,39 +2004,55 @@ def _qa_lane_prerequisites(lane: dict, problems: list[Finding], unknown: str) ->
         else:
             values[key] = tuple(items)
     prerequisites = QaLanePrerequisites(**values)
-    problems.extend(Finding("error", message) for message in validate_qa_prerequisites(prerequisites))
+    problems.extend(Finding("error", message) for message in validate_qa_prerequisites(prerequisites, field=field))
     return prerequisites
 
 
 def _qa_lane(
-    value: object, required: bool, problems: list[Finding], unknown: str = "error"
+    value: object,
+    required: bool,
+    problems: list[Finding],
+    unknown: str = "error",
+    *,
+    field: str = "qa.lane",
+    echo: bool = True,
 ) -> QaLane | None:
-    keys = {"boot", "doctor", "recover", "base_url", "prerequisites"}
-    lane = _qa_mapping(value, "qa.lane", keys, problems, unknown)
-    prerequisites = _qa_lane_prerequisites(lane, problems, unknown)
-    boot = _qa_text(lane.get("boot"), "qa.lane.boot", problems)
-    recover = _qa_text(lane.get("recover"), "qa.lane.recover", problems)
-    doctor = _qa_list(lane.get("doctor"), "qa.lane.doctor", _is_filled, "a non-empty string", problems)
+    lane = _qa_mapping(value, field, _QA_LANE_KEYS, problems, unknown, echo=echo)
+    prerequisites = _qa_lane_prerequisites(
+        lane, problems, unknown, field=f"{field}.prerequisites", echo=echo
+    )
+    boot = _qa_text(lane.get("boot"), f"{field}.boot", problems)
+    recover = _qa_text(lane.get("recover"), f"{field}.recover", problems)
+    doctor = _qa_list(lane.get("doctor"), f"{field}.doctor", _is_filled, "a non-empty string", problems)
     base_url = lane.get("base_url")
     if base_url is not None and (not isinstance(base_url, str) or _URL.fullmatch(base_url) is None):
-        problems.append(Finding("error", "qa.lane.base_url must be an http:// or https:// URL"))
+        problems.append(Finding("error", f"{field}.base_url must be an http:// or https:// URL"))
     for key in ("boot", "base_url"):
         if required and lane.get(key) is None:
-            problems.append(Finding("error", f"missing required field 'qa.lane.{key}'"))
+            problems.append(Finding("error", f"missing required field '{field}.{key}'"))
     if boot is None or not isinstance(base_url, str):
         return None
     return QaLane(boot=boot, base_url=base_url, doctor=doctor, recover=recover, prerequisites=prerequisites)
 
 
 def _qa_mapping(
-    value: object, field: str, keys: set[str], problems: list[Finding], unknown: str = "error"
+    value: object,
+    field: str,
+    keys: set[str],
+    problems: list[Finding],
+    unknown: str = "error",
+    *,
+    echo: bool = True,
 ) -> dict:
     if value is None:
         return {}
     if not isinstance(value, dict):
         problems.append(Finding("error", f"{field} must be a mapping"))
         return {}
-    problems.extend(_unknown(value, keys, field, unknown))
+    if echo:
+        problems.extend(_unknown(value, keys, field, unknown))
+    else:
+        problems.extend(_unknown_silent(value, keys, field, unknown))
     return value
 
 

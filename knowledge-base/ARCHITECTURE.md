@@ -162,7 +162,12 @@ The [poller](../lib/poll/source.py) reads `qa.lane.prerequisites` from the
 project's trusted base. Its optional `executables` and `boot_files` lists
 hold command names and repository-relative file paths. Both default to
 empty. Edits on the tested head count as trust changes
-([schema and trust tests](../tests/test_factory_md.py)).
+([schema and trust tests](../tests/test_factory_md.py)). Optional
+`qa.lane_profiles` maps bounded non-overlapping journey subsets to complete
+variant lanes sharing `qa.lane.base_url`'s canonical ASCII/IP origin; strict
+validation refuses invalid declarations or origin/policy changes, lenient
+parsing warns and falls back to the default `qa.lane`, and edits count as
+trust changes ([lane profile matrix](../tests/test_qa_lane_profiles.py)).
 
 With `qa.allocation`, [the runner policy](../lib/qa_runner_policy.py) selects one
 primary per repository and ticket. Dispatch stores the original draw in
