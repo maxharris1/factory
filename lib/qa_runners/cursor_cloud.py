@@ -496,11 +496,18 @@ def _lock(lock_path: Path) -> Iterator[None]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _receipt_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("ambiguous launch receipt")
+    return fields
+
+
 def _read_receipt(path: Path) -> dict[str, object] | None:
     if path.is_symlink():
         raise LaunchFailed(f"refusing to read symlink marker: {path.name}")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_receipt_fields)
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -753,9 +760,12 @@ class CursorCloudRunner:
         with _lock(lanes / f"{stem}.lock"):
             recorded = _read_receipt(marker)
             if recorded is not None:
-                replayed = _launched(recorded.get("agent_id"), recorded.get("url"))
-                if replayed is not None:
-                    return replace(replayed, adopted=True)
+                # Personal CLI receipts can also contain a bc- identifier and HTTPS URL.
+                # Only an unambiguous, completed REST receipt belongs to this transport.
+                if recorded.keys() == {"lane_id", "agent_id", "url"} and recorded["lane_id"] == lane.lane_id:
+                    replayed = _launched(recorded["agent_id"], recorded["url"])
+                    if replayed is not None:
+                        return replace(replayed, adopted=True)
                 if recorded.get("state") == "submitting":
                     raise uncertain_submission(
                         RunnerOutage(f"{RUNNER_NAME} POST /v1/agents previous launch submission is unresolved")

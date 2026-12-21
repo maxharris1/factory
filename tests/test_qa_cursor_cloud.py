@@ -500,7 +500,9 @@ def test_worker_created_cursor_runner_adopts_observes_and_stops_existing_attempt
         assert _launch_posts(fake) == []
 
 
-@pytest.mark.parametrize("receipt", ['{"state":"submitting"}', "{"])
+@pytest.mark.parametrize("receipt", [
+    '{"state":"submitting"}', "{", "personal", "wrong-lane", "mixed", "duplicate", "invalid-encoding",
+])
 def test_worker_created_cursor_runner_preserves_unresolved_send_without_new_attempt_or_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, receipt: str,
 ) -> None:
@@ -512,7 +514,17 @@ def test_worker_created_cursor_runner_preserves_unresolved_send_without_new_atte
     [(lane_id,)] = lab.run.rows("SELECT lane_id FROM qa_lanes WHERE launch_called_at IS NOT NULL")
     marker = _lane_marker(tmp_path, lane_id)
     marker.parent.mkdir()
-    marker.write_text(receipt)
+    # The same provider can issue a bc- ID and HTTPS URL to either transport.
+    fields = {"agent_id": "bc-control", "url": "https://cursor.com/agents/bc-control"}
+    raw = {
+        "personal": json.dumps({"binding": {"lane_id": lane_id, "account": "personal"},
+                                "state": "launched", **fields}).encode(),
+        "wrong-lane": json.dumps({"lane_id": "other", **fields}).encode(),
+        "mixed": json.dumps({"lane_id": lane_id, "state": "submitting", **fields}).encode(),
+        "duplicate": ('{"lane_id":"other",' + json.dumps({"lane_id": lane_id, **fields})[1:]).encode(),
+        "invalid-encoding": bytes([255]),
+    }.get(receipt, receipt.encode())
+    marker.write_bytes(raw)
     with CursorApiFake() as fake:
         runner = _worker_cursor(monkeypatch, tmp_path, fake)
         with pytest.raises(RunnerOutage) as caught:
@@ -521,7 +533,7 @@ def test_worker_created_cursor_runner_preserves_unresolved_send_without_new_atte
         lab.worker = lab.new_worker()
         lab.worker.runners = {**lab.fakes, RUNNER_NAME: runner}
         lab.tick(3)
-        assert fake.requests == [] and marker.read_text() == receipt
+        assert fake.requests == [] and marker.read_bytes() == raw
     assert lab.run.rows("SELECT runner, attempt, state, reason FROM qa_lanes") == [
         (RUNNER_NAME, 1, "gap", "launch-unresolved:RunnerOutage")
     ]
