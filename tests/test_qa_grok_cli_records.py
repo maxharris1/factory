@@ -1,5 +1,5 @@
 import ast
-from dataclasses import fields
+from dataclasses import fields, replace
 import json
 from pathlib import Path
 from uuid import UUID
@@ -586,5 +586,434 @@ def test_negative_matrix_reason_codes_closed_set():
             "ambiguous-match",
             "unrecognized-status",
         }
+    )
+
+
+_ABSENT = object()
+
+
+def _row_with_model(model_value: object = _ABSENT, **overrides: object) -> str:
+    row: dict[str, object] = {**TARGET, **overrides}
+    if model_value is _ABSENT:
+        row.pop("modelName", None)
+    else:
+        row["modelName"] = model_value
+    return json.dumps(row)
+
+
+@pytest.mark.parametrize(
+    "get_model,list_model,expected_name,expected_status",
+    [
+        pytest.param("grok-4.7", "grok-4.7", "grok-4.7", "observed", id="safe-equal"),
+        pytest.param("grok-4-fast", "grok-4-fast", "grok-4-fast", "observed", id="safe-equal-hyphen"),
+        pytest.param(_ABSENT, _ABSENT, None, "unknown", id="both-absent"),
+        pytest.param(None, None, None, "unknown", id="both-null"),
+        pytest.param(_ABSENT, None, None, "unknown", id="absent-vs-null"),
+        pytest.param(
+            "xai-1234567890abcdefghij1234", "xai-1234567890abcdefghij1234", None, "unknown", id="both-xai-key"
+        ),
+        pytest.param("grok-api-key", "grok-api-key", None, "unknown", id="both-api-key"),
+        pytest.param("grok-bearer-1", "grok-secret-2", None, "unknown", id="both-secret-words"),
+        pytest.param("grok-auto", "grok-auto", None, "unknown", id="both-grok-auto"),
+        pytest.param("grok-default", "grok-latest", None, "unknown", id="both-unresolved-auto"),
+        pytest.param("grok-unknown", "grok-unknown", None, "unknown", id="both-grok-unknown"),
+        pytest.param("grok", "grok", None, "unknown", id="both-bare-grok"),
+        pytest.param("GROK-4.7", "GROK-4.7", None, "unknown", id="both-uppercase"),
+        pytest.param("free text with spaces", "free text with spaces", None, "unknown", id="both-free-text"),
+        pytest.param("free text with spaces", _ABSENT, None, "unknown", id="unsafe-free-text-vs-absent"),
+        pytest.param(42, 42, None, "unknown", id="both-int"),
+        pytest.param(["grok-4.7"], ["grok-4.7"], None, "unknown", id="both-list"),
+        pytest.param({"name": "grok-4.7"}, True, None, "unknown", id="dict-vs-bool"),
+        pytest.param("grok-" + "a" * 65, "grok-" + "a" * 65, None, "unknown", id="both-over-64-chars"),
+        pytest.param("grok-4.7", _ABSENT, None, "conflicting", id="safe-vs-absent"),
+        pytest.param(_ABSENT, "grok-4.7", None, "conflicting", id="absent-vs-safe"),
+        pytest.param("grok-4.7", None, None, "conflicting", id="safe-vs-null"),
+        pytest.param(None, "grok-4.7", None, "conflicting", id="null-vs-safe"),
+        pytest.param("grok-4.7", "xai-1234567890abcdefghij1234", None, "conflicting", id="safe-vs-xai-key"),
+        pytest.param("grok-4.7", "grok-api-key", None, "conflicting", id="safe-vs-api-key"),
+        pytest.param("grok-4.7", "grok-auto", None, "conflicting", id="safe-vs-grok-auto"),
+        pytest.param("grok-4.7", "grok", None, "conflicting", id="safe-vs-bare-grok"),
+        pytest.param("grok-4.7", "GROK-4.7", None, "conflicting", id="safe-vs-uppercase"),
+        pytest.param("grok-4.7", "free text with spaces", None, "conflicting", id="safe-vs-free-text"),
+        pytest.param("grok-4.7", 42, None, "conflicting", id="safe-vs-int"),
+        pytest.param(["grok-4.7"], "grok-4.7", None, "conflicting", id="list-vs-safe"),
+        pytest.param("grok-4.7", "grok-4.6", None, "conflicting", id="two-different-safe-slugs"),
+    ],
+)
+def test_attribution_model_name_matrix(get_model, list_model, expected_name, expected_status):
+    get_raw = _row_with_model(get_model)
+    list_raw = _row_with_model(list_model) + "\n"
+    obs = records.observe_records(BINDING, get_raw, list_raw, cli_version=VERSION)
+    assert (obs.state, obs.reason, obs.remote_status) == ("ended", "matched-terminal", "FINISHED")
+    assert obs.terminal_observed is True and obs.matched_attempt is True
+    assert obs.claims == records.DownstreamClaims()
+    attr = obs.attribution
+    assert (attr.reported_model_name, attr.reported_model_name_status) == (expected_name, expected_status)
+    assert attr.served == ServedAttribution()
+    assert attr.served.model is None and attr.served.effort is None
+    assert attr.served.model_status == "unknown" and attr.served.effort_status == "unknown"
+
+
+@pytest.mark.parametrize(
+    "name,status",
+    [
+        pytest.param(None, "observed", id="observed-none"),
+        pytest.param("xai-1234567890abcdefghij1234", "observed", id="observed-xai-key"),
+        pytest.param("grok-api-key", "observed", id="observed-api-key"),
+        pytest.param("grok-auto", "observed", id="observed-grok-auto"),
+        pytest.param("grok", "observed", id="observed-bare-grok"),
+        pytest.param("GROK-4.7", "observed", id="observed-uppercase"),
+        pytest.param("free text with spaces", "observed", id="observed-free-text"),
+        pytest.param(123, "observed", id="observed-int"),
+        pytest.param(["grok-4.7"], "observed", id="observed-list"),
+        pytest.param("grok-4.7", "unknown", id="unknown-with-safe-name"),
+        pytest.param("free text", "unknown", id="unknown-with-unsafe-name"),
+        pytest.param("grok-4.7", "conflicting", id="conflicting-with-safe-name"),
+        pytest.param("free text", "conflicting", id="conflicting-with-unsafe-name"),
+        pytest.param(None, "", id="bad-status-empty"),
+        pytest.param(None, "matched", id="bad-status-matched"),
+        pytest.param("grok-4.7", "OBSERVED", id="bad-status-uppercase"),
+        pytest.param(None, None, id="bad-status-none"),
+        pytest.param(None, 123, id="bad-status-int"),
+        pytest.param(None, ["observed"], id="bad-status-list"),
+    ],
+)
+def test_attribution_record_rejects_inconsistent_construction(name, status):
+    with pytest.raises(ValueError) as exc_info:
+        records.RecordAttribution(name, status)
+    if isinstance(name, str) and name:
+        assert name not in str(exc_info.value)
+    if isinstance(status, str) and status and status not in {"observed", "unknown", "conflicting"}:
+        assert status not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"served": ServedAttribution("grok-4.7", None, "observed", "unknown")}, id="served"),
+        pytest.param({"remote_account": ACCOUNT}, id="remote-account"),
+        pytest.param({"remote_effort": "high"}, id="remote-effort"),
+        pytest.param({"remote_speed": "fast"}, id="remote-speed"),
+        pytest.param({"remote_environment": "qa-lab"}, id="remote-environment"),
+    ],
+)
+def test_attribution_record_rejects_fixed_field_kwargs(kwargs):
+    with pytest.raises(TypeError):
+        records.RecordAttribution(**kwargs)
+    with pytest.raises(ValueError):
+        replace(records.RecordAttribution(), **kwargs)
+
+
+@pytest.mark.parametrize(
+    "profile,row_model,extra_keys,expected_name,expected_status",
+    [
+        pytest.param(
+            records.TrustedProfile("acct-a", "env-a", "grok-4.6", "high"),
+            _ABSENT,
+            {},
+            None,
+            "unknown",
+            id="absent-model-no-extra-keys",
+        ),
+        pytest.param(
+            records.TrustedProfile("acct-a", "env-a", "grok-4.6", "high"),
+            "grok-4.7",
+            {},
+            "grok-4.7",
+            "observed",
+            id="present-model-no-extra-keys",
+        ),
+        pytest.param(
+            records.TrustedProfile("acct-a", "env-a", "grok-4.6", "high"),
+            "grok-4.7",
+            {
+                "account": "remote-acct",
+                "effort": "max",
+                "speed": "turbo",
+                "environment": "remote-env",
+                "environmentName": "remote-env-name",
+            },
+            "grok-4.7",
+            "observed",
+            id="cli-remote-keys-ignored",
+        ),
+        pytest.param(
+            records.TrustedProfile("acct-a", "env-a", "grok-4.7", "high"),
+            "grok-4.7",
+            {},
+            "grok-4.7",
+            "observed",
+            id="requested-model-matches-row",
+        ),
+        pytest.param(
+            records.TrustedProfile("acct-a", "env-a", "grok-4.6", "high"),
+            _ABSENT,
+            {"account": "remote-acct", "effort": "high", "speed": "fast", "environment": "env-a"},
+            None,
+            "unknown",
+            id="requested-model-differs-and-row-absent",
+        ),
+        pytest.param(
+            records.TrustedProfile("acct-a", "env-a", None, None),
+            "grok-4.7",
+            {},
+            "grok-4.7",
+            "observed",
+            id="profile-without-requested-model",
+        ),
+    ],
+)
+def test_attribution_never_synthesized_from_profile(
+    profile, row_model, extra_keys, expected_name, expected_status
+):
+    binding = records.AttemptBinding(AGENT_ID, BC_ID, WORKFLOW_ID, SESSION_ID, profile)
+    row = _row_with_model(row_model, **extra_keys)
+    obs = records.observe_records(binding, row, row + "\n", cli_version=VERSION)
+    assert (obs.state, obs.reason, obs.remote_status) == ("ended", "matched-terminal", "FINISHED")
+    attr = obs.attribution
+    assert (attr.reported_model_name, attr.reported_model_name_status) == (expected_name, expected_status)
+    assert attr.served == ServedAttribution()
+    assert attr.served.model is None and attr.served.effort is None
+    assert attr.remote_account == "unknown"
+    assert attr.remote_effort == "unknown"
+    assert attr.remote_speed == "unknown"
+    assert attr.remote_environment == "unknown"
+
+
+_PRIVACY_SENTINELS = {
+    "attempt": "SENTINEL_ATTEMPT_9a1b",
+    "bc": "SENTINEL_BC_2c3d",
+    "wf": "SENTINEL_WF_4e5f",
+    "sess": "SENTINEL_SESS_6a7b",
+    "other_bc": "SENTINEL_OTHER_BC_8c9d",
+    "other_wf": "SENTINEL_OTHER_WF_0e1f",
+    "other_sess": "SENTINEL_OTHER_SESS_2a3b",
+    "account": "SENTINEL_ACCOUNT_4c5d",
+    "env": "SENTINEL_ENV_6e7f",
+    "req_model": "SENTINEL_REQ_MODEL_8a9b",
+    "req_effort": "SENTINEL_REQ_EFFORT_0c1d",
+    "unsafe_model": "SENTINEL_UNSAFE_MODEL_2e3f free text",
+    "bad_status": "SENTINEL_STATUS_4a5b",
+    "dup_key": "SENTINEL_DUP_KEY_6c7d",
+    "free_text": "SENTINEL_FREE_TEXT_8e9f",
+    "malformed_line": "SENTINEL_MALFORMED_LINE_0a1b",
+    "bad_version": "SENTINEL_CLI_VER_2c3d",
+}
+
+
+def _sentinel_row(
+    *,
+    bc: str = _PRIVACY_SENTINELS["bc"],
+    wf: str = _PRIVACY_SENTINELS["wf"],
+    sess: str = _PRIVACY_SENTINELS["sess"],
+    status: str = "FINISHED",
+    is_archived: bool = False,
+    is_killed: bool = False,
+    model_name: object = _PRIVACY_SENTINELS["unsafe_model"],
+) -> str:
+    return json.dumps(
+        {
+            "bcId": bc,
+            "workflowId": wf,
+            "agentSessionId": sess,
+            "status": status,
+            "isArchived": is_archived,
+            "isKilled": is_killed,
+            "modelName": model_name,
+            "extraFreeText": _PRIVACY_SENTINELS["free_text"],
+        }
+    )
+
+
+def _privacy_case(reason: str):
+    s = _PRIVACY_SENTINELS
+    profile = records.TrustedProfile(s["account"], s["env"], s["req_model"], s["req_effort"])
+    binding = records.AttemptBinding(s["attempt"], s["bc"], s["wf"], s["sess"], profile)
+    base_row = _sentinel_row()
+    bystander = _sentinel_row(bc=s["other_bc"], wf=s["other_wf"], sess=s["other_sess"])
+    limits = records.DecodeLimits()
+    cli_version = VERSION
+    list_complete = True
+
+    if reason == "matched-terminal":
+        return binding, base_row, base_row + "\n", cli_version, limits, list_complete
+    if reason == "absent-binding":
+        return None, base_row, base_row + "\n", cli_version, limits, list_complete
+    if reason == "unsupported-cli-version":
+        return binding, base_row, base_row + "\n", s["bad_version"], limits, list_complete
+    if reason == "oversize":
+        limits = records.DecodeLimits(max_get_bytes=10, max_list_bytes=10, max_record_bytes=10)
+        return binding, base_row, base_row + "\n", cli_version, limits, list_complete
+    if reason == "duplicate-key":
+        dup_row = base_row[:-1] + f', "{s["dup_key"]}": 1, "{s["dup_key"]}": 2}}'
+        return binding, dup_row, dup_row + "\n", cli_version, limits, list_complete
+    if reason == "malformed":
+        return binding, s["malformed_line"], s["malformed_line"] + "\n", cli_version, limits, list_complete
+    if reason == "no-remote-evidence":
+        return binding, "", base_row + "\n", cli_version, limits, list_complete
+    if reason == "not-listed":
+        return binding, base_row, bystander + "\n", cli_version, limits, list_complete
+    if reason == "list-incomplete":
+        return binding, base_row, base_row + "\n", cli_version, limits, False
+    if reason == "conflicting-identifiers":
+        conflict = _sentinel_row(bc=s["other_bc"])
+        return binding, conflict, base_row + "\n", cli_version, limits, list_complete
+    if reason == "conflicting-status":
+        running = _sentinel_row(status=s["bad_status"])
+        return binding, base_row, running + "\n", cli_version, limits, list_complete
+    if reason == "contradictory-flags":
+        killed = _sentinel_row(is_killed=True)
+        return binding, killed, base_row + "\n", cli_version, limits, list_complete
+    if reason == "ambiguous-match":
+        return binding, base_row, base_row + "\n" + base_row + "\n", cli_version, limits, list_complete
+    if reason == "unrecognized-status":
+        bad = _sentinel_row(status=s["bad_status"])
+        return binding, bad, bad + "\n", cli_version, limits, list_complete
+    raise AssertionError(f"unhandled reason: {reason}")
+
+
+@pytest.mark.parametrize("reason", sorted(records.REASON_CODES))
+def test_privacy_sentinels_never_echoed(reason):
+    binding, get_raw, list_raw, cli_version, limits, list_complete = _privacy_case(reason)
+    get_res = records.decode_get_record(get_raw, cli_version=cli_version, limits=limits)
+    list_res = records.decode_list_records(list_raw, cli_version=cli_version, limits=limits)
+    obs = records.observe_records(
+        binding, get_raw, list_raw, cli_version=cli_version, limits=limits, list_complete=list_complete
+    )
+    assert obs.reason == reason
+    assert obs.remote_status == ("FINISHED" if reason == "matched-terminal" else "unknown")
+
+    surfaces = [
+        repr(obs),
+        str(obs),
+        repr(obs.attribution),
+        str(obs.attribution),
+        repr(get_res),
+        str(get_res),
+        repr(list_res),
+        str(list_res),
+    ]
+    if binding is not None:
+        surfaces.extend([repr(binding), str(binding), repr(binding.profile), str(binding.profile)])
+
+    for sentinel in _PRIVACY_SENTINELS.values():
+        for text in surfaces:
+            assert sentinel not in text
+
+
+def test_privacy_sentinels_never_echoed_in_constructor_errors():
+    s = _PRIVACY_SENTINELS
+    profile = records.TrustedProfile(s["account"], s["env"], s["req_model"], s["req_effort"])
+    bad_calls = [
+        lambda: records.TrustedProfile(s["account"] + "\n", s["env"]),
+        lambda: records.TrustedProfile(s["account"], s["env"] + "\x00"),
+        lambda: records.TrustedProfile(s["account"], s["env"], requested_model=s["req_model"] + "\r"),
+        lambda: records.TrustedProfile(s["account"], s["env"], requested_effort=s["req_effort"] + "\n"),
+        lambda: records.AttemptBinding(s["attempt"] + "\n", s["bc"], s["wf"], s["sess"], profile),
+        lambda: records.AttemptBinding(s["attempt"], s["bc"], s["bc"], s["sess"], profile),
+        lambda: records.AttemptBinding(s["attempt"], s["bc"], s["wf"], s["sess"], s["account"]),
+        lambda: records.RecordAttribution(s["unsafe_model"], "observed"),
+        lambda: records.RecordAttribution(None, s["bad_status"]),
+    ]
+    for call in bad_calls:
+        with pytest.raises(ValueError) as exc_info:
+            call()
+        message = str(exc_info.value)
+        for sentinel in s.values():
+            assert sentinel not in message
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["finished", "Finished", "RUNNING", "FAILED", "CANCELLED", "KILLED", "ARCHIVED", "QUEUED", "FINISHED "],
+)
+def test_unrecognized_status_matrix(status):
+    row = _row_json(status=status)
+    obs = records.observe_records(BINDING, row, row + "\n", cli_version=VERSION)
+    _assert_refused(obs, state="unknown", reason="unrecognized-status")
+
+
+@pytest.mark.parametrize(
+    "get_flags,list_flags",
+    [
+        ({"isKilled": True}, {}),
+        ({}, {"isKilled": True}),
+        ({"isArchived": True}, {"isKilled": True}),
+        ({"isArchived": True, "isKilled": True}, {"isArchived": True, "isKilled": True}),
+    ],
+)
+def test_unrecognized_status_wins_over_contradictory_flags(get_flags, list_flags):
+    get_row = _row_json(status="RUNNING", **get_flags)
+    list_row = _row_json(status="RUNNING", **list_flags) + "\n"
+    obs = records.observe_records(BINDING, get_row, list_row, cli_version=VERSION)
+    _assert_refused(obs, state="unknown", reason="unrecognized-status")
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        pytest.param({"isArchived": True}, id="archived"),
+        pytest.param({"isKilled": True}, id="killed"),
+        pytest.param({"isArchived": True, "isKilled": True}, id="archived-and-killed"),
+    ],
+)
+@pytest.mark.parametrize("location", ["get-only", "list-only", "both"])
+def test_contradictory_flags_matrix(flags, location):
+    get_row = _row_json(**flags) if location in {"get-only", "both"} else GET
+    list_row = (_row_json(**flags) if location in {"list-only", "both"} else GET) + "\n"
+    obs = records.observe_records(BINDING, get_row, list_row, cli_version=VERSION)
+    _assert_refused(obs, state="unknown", reason="contradictory-flags")
+
+
+def test_archived_killed_bystanders_permitted():
+    bystanders = [
+        dict(
+            TARGET,
+            bcId=str(UUID(int=401)),
+            workflowId=str(UUID(int=501)),
+            agentSessionId=str(UUID(int=601)),
+            isArchived=True,
+        ),
+        dict(
+            TARGET,
+            bcId=str(UUID(int=402)),
+            workflowId=str(UUID(int=502)),
+            agentSessionId=str(UUID(int=602)),
+            isKilled=True,
+        ),
+        dict(
+            TARGET,
+            bcId=str(UUID(int=403)),
+            workflowId=str(UUID(int=503)),
+            agentSessionId=str(UUID(int=603)),
+            isArchived=True,
+            isKilled=True,
+        ),
+        dict(
+            TARGET,
+            bcId=str(UUID(int=404)),
+            workflowId=str(UUID(int=504)),
+            agentSessionId=str(UUID(int=604)),
+            status="RUNNING",
+            isKilled=True,
+        ),
+    ]
+    list_raw = "".join(json.dumps(row) + "\n" for row in [bystanders[0], TARGET, *bystanders[1:]])
+    obs = records.observe_records(BINDING, GET, list_raw, cli_version=VERSION)
+    assert (obs.state, obs.reason, obs.remote_status) == ("ended", "matched-terminal", "FINISHED")
+    assert obs.terminal_observed is True and obs.matched_attempt is True
+    assert obs.list_records_seen == 5 and obs.list_at_limit is False
+    assert obs.claims == records.DownstreamClaims()
+    assert (obs.attribution.reported_model_name, obs.attribution.reported_model_name_status) == (
+        "grok-4.7",
+        "observed",
+    )
+    assert obs.attribution.served == ServedAttribution()
+    assert (
+        obs.attribution.remote_account
+        == obs.attribution.remote_effort
+        == obs.attribution.remote_speed
+        == obs.attribution.remote_environment
+        == "unknown"
     )
 
