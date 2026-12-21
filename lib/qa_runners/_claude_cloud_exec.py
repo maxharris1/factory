@@ -1467,7 +1467,9 @@ def _launch_session(
                 break
 
     output = proc.stdout or ""
-    history = {"first_account": index == 0} if _looks_like_trust_prompt(output) else {}
+    # With a pool, the caller cannot infer which attempt rejected sign-in
+    # from the number of eligible accounts. Keep earlier attempts ambiguous.
+    history = {"first_account": index == 0} if proc.returncode != 0 or _looks_like_trust_prompt(output) else {}
     if proc.returncode != 0:
         detail = _sanitize_error_text(output) or f"exit {proc.returncode}"
         raise _ExecError(
