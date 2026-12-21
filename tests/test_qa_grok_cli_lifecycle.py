@@ -141,6 +141,7 @@ def _make_lifecycle(
     requested: RequestedProfile | None = None,
     cli_version: str = "unknown",
     account: str = ACCOUNT,
+    work_root: Path | None = None,
 ) -> tuple[GrokCliLifecycle, Path, Path]:
     cli_path, log_path = _write_fake_grok(tmp_path, scenario)
     home = tmp_path / "isolated-home"
@@ -155,6 +156,7 @@ def _make_lifecycle(
         confirm_polls=confirm_polls,
         extra_env=extra_env or {},
         cli_version=cli_version,
+        work_root=work_root,
     )
     lifecycle = GrokCliLifecycle(config)
     if bind:
@@ -1949,6 +1951,14 @@ def test_state_store_refuses_unsafe_entries(tmp_path: Path, create: bool, locati
     else:
         path.mkdir()
 
+    runner, _, _ = _make_lifecycle(tmp_path, {}, bind=False, work_root=root)
+    with pytest.raises(LaunchFailed) as error:
+        if create:
+            runner.register_run(BoundRun(AGENT_ID, RUN_ID, ACCOUNT))
+        else:
+            runner.load_state(AGENT_ID)
+    assert runner.observe_run(AGENT_ID).reason == "unbound-run"
+
     with pytest.raises(LaunchFailed) as exc:
         with lifecycle._open_runs_dir(root, create=create) as fd:
             assert fd is not None
@@ -1957,9 +1967,10 @@ def test_state_store_refuses_unsafe_entries(tmp_path: Path, create: bool, locati
                     lifecycle._write_state_bytes(fd, stem, name, b"new")
                 else:
                     lifecycle._read_state_bytes(fd, name)
-    assert str(exc.value) == "grok-cli state: unsafe path"
-    assert exc.value.__cause__ is exc.value.__context__ is None
-    assert SENTINEL not in repr(exc.value) and str(tmp_path) not in repr(exc.value)
+    for failure in (error.value, exc.value):
+        assert str(failure) == "grok-cli state: unsafe path"
+        assert failure.__cause__ is failure.__context__ is None
+        assert SENTINEL not in repr(failure) and str(tmp_path) not in repr(failure)
 
 
 def test_state_store_pins_runs_directory(tmp_path: Path) -> None:
@@ -2038,3 +2049,182 @@ def test_locked_run_file_flock_and_thread_serialization(tmp_path: Path) -> None:
         assert events == ["first leaving", "second"]
         with (tmp_path / "runs" / lock).open("rb") as other:
             fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.parametrize(
+    ("account", "published"),
+    [
+        (ACCOUNT, ACCOUNT),
+        (f"{SENTINEL}@example.com", "[redacted-email]"),
+        (XAI_KEY, "[redacted-token]"),
+        (f"{SENTINEL}@b.co " + " ".join(["a@b.co"] * 15), "[redacted-account]"),
+    ],
+    ids=["plain", "email", "xai-token", "oversize-expanded"],
+)
+def test_register_run_persists_redacted_state(tmp_path: Path, account: str, published: str) -> None:
+    root = tmp_path / "work"
+    requested = RequestedProfile("grok-4.7", "high")
+    scenario = _labelled("running", {"account": account}, {"account": account})
+    writer, log, _ = _make_lifecycle(tmp_path, scenario, bind=False, work_root=root)
+    old = os.umask(0)
+    try:
+        writer.register_run(BoundRun(AGENT_ID, RUN_ID, account, requested))
+    finally:
+        os.umask(old)
+    _, name, lock = lifecycle._state_file_names(AGENT_ID)
+    runs = root / "runs"
+    assert {p.name: stat.S_IMODE(p.stat().st_mode) for p in runs.iterdir()} == {name: 0o600, lock: 0o600}
+    for path in runs.iterdir():
+        raw = path.read_bytes()
+        assert SENTINEL.encode() not in raw and XAI_KEY.encode() not in raw
+
+    reader, _, _ = _make_lifecycle(tmp_path, scenario, bind=False, work_root=root)
+    expected = PersistedRunState(BoundRun(AGENT_ID, RUN_ID, published, requested))
+    assert reader.load_state(AGENT_ID) == expected
+    assert reader._load_state_entry(AGENT_ID) == _LoadedState(expected, _sha256_hex(account))
+    assert not log.exists()
+    assert writer.observe_run(AGENT_ID).reason == "matched"
+
+
+def test_lifecycle_without_work_root(tmp_path: Path) -> None:
+    runner, _, _ = _make_lifecycle(tmp_path, _obs("running"))
+    assert runner.observe_run(AGENT_ID).reason == "matched"
+    assert runner.load_state(AGENT_ID) is None
+    assert runner._update_state_entry(AGENT_ID, lambda _: pytest.fail("unexpected update")) is None
+    with pytest.raises(RunnerOutage, match="grok-cli state: invalid"):
+        runner._write_state_entry(_loaded_state(account=XAI_KEY))
+    with pytest.raises(ValueError, match="bound must be a BoundRun"):
+        runner.register_run(None)
+    with pytest.raises(ValueError, match="agent_id"):
+        runner.load_state(" ")
+    with pytest.raises(ValueError, match="agent_id"):
+        runner._update_state_entry("", lambda _: None)
+    assert not (tmp_path / "runs").exists()
+
+
+def test_load_state_miss_creates_nothing(tmp_path: Path) -> None:
+    root = tmp_path / "work"
+    runner, _, _ = _make_lifecycle(tmp_path, {}, bind=False, work_root=root)
+    for path in (root, root / "runs"):
+        assert runner.load_state(AGENT_ID) is None
+        assert not path.exists()
+        path.mkdir()
+    assert runner.load_state(AGENT_ID) is None
+    assert not list((root / "runs").iterdir())
+
+
+def test_register_run_preserves_state_on_failure_and_resets_on_success(tmp_path: Path, monkeypatch) -> None:
+    runner, _, _ = _make_lifecycle(tmp_path, _labelled("running", {"machine": "host"}, {}), work_root=tmp_path)
+    assert runner.observe_run(AGENT_ID).reason == "matched"
+    ended = _state_obs("ended", "matched", "completed")
+    stop = StopOutcome("confirmed", True, True, "confirmed", ended, True)
+    prior = _loaded_state(observation=ended, stop=stop, machine="host", cli_version="2.0.1")
+    runner._write_state_entry(prior)
+    new = BoundRun(AGENT_ID, "run-2", "another")
+
+    def fail_replace(*args, **kwargs):
+        raise OSError(errno.EIO, SENTINEL, str(tmp_path))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail_replace)
+        with pytest.raises(RunnerOutage) as exc:
+            runner.register_run(new)
+    _assert_state_outage(exc, "grok-cli state: io-error")
+    assert not list((tmp_path / "runs").glob("*.tmp"))
+    assert runner.load_state(AGENT_ID) == prior.state
+    assert runner.describe(AGENT_ID).machine == "host"
+    assert runner.observe_run(AGENT_ID).reason == "matched"
+
+    runner.register_run(new)
+    assert runner.describe(AGENT_ID).machine == "unknown"
+    assert runner._load_state_entry(AGENT_ID) == _LoadedState(PersistedRunState(new), _sha256_hex(new.account))
+
+
+def test_register_run_oversize_leaves_no_binding_or_files(tmp_path: Path) -> None:
+    root = tmp_path / "work"
+    runner, _, _ = _make_lifecycle(tmp_path, {}, bind=False, work_root=root)
+    agent_id = SENTINEL + "a" * MAX_STATE_BYTES
+    with pytest.raises(RunnerOutage) as exc:
+        runner.register_run(BoundRun(agent_id, RUN_ID, ACCOUNT))
+    _assert_state_outage(exc, "grok-cli state: oversize")
+    assert not root.exists()
+    assert runner.observe_run(agent_id).reason == "unbound-run"
+
+
+def test_update_state_entry_serializes_writers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first, _, _ = _make_lifecycle(tmp_path, {}, work_root=tmp_path)
+    second, _, _ = _make_lifecycle(tmp_path, {}, bind=False, work_root=tmp_path)
+    _, _, lock = lifecycle._state_file_names(AGENT_ID)
+    entered, contending = threading.Event(), threading.Event()
+    updated = _loaded_state(machine="host")
+    thread_lock_for = lifecycle._thread_lock_for
+
+    def track_lock(fd, name):
+        thread_lock = thread_lock_for(fd, name)
+        if name == lock:
+            assert thread_lock.locked()
+            contending.set()
+        return thread_lock
+
+    def hold(current):
+        assert current == _loaded_state()
+        with (tmp_path / "runs" / lock).open("rb") as fd:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        entered.set()
+        assert contending.wait(5)
+        return updated
+
+    with ThreadPoolExecutor(max_workers=2) as pool, monkeypatch.context() as patch:
+        writer = pool.submit(first._update_state_entry, AGENT_ID, hold)
+        assert entered.wait(5)
+        patch.setattr(lifecycle, "_thread_lock_for", track_lock)
+        other = pool.submit(second._update_state_entry, "other", lambda _: _loaded_state(agent_id="other"))
+        assert other.result(timeout=5) == _loaded_state(agent_id="other")
+        reader = pool.submit(second._update_state_entry, AGENT_ID, lambda _: None)
+        assert writer.result(timeout=5) == reader.result(timeout=5) == updated
+    assert second.load_state(AGENT_ID) == updated.state
+
+
+def test_update_state_entry_rejects_invalid_replacements(tmp_path: Path) -> None:
+    runner, _, _ = _make_lifecycle(tmp_path, {}, work_root=tmp_path)
+    _, name, _ = lifecycle._state_file_names(AGENT_ID)
+    path = tmp_path / "runs" / name
+    before = path.stat()
+    assert runner._update_state_entry(AGENT_ID, lambda _: None) == _loaded_state()
+    for invalid in (_loaded_state(agent_id="other"), _loaded_state(account=XAI_KEY), {}):
+        with pytest.raises(RunnerOutage) as exc:
+            runner._update_state_entry(AGENT_ID, lambda _, entry=invalid: entry)
+        _assert_state_outage(exc, "grok-cli state: invalid")
+    assert path.stat().st_ino == before.st_ino
+    assert runner._load_state_entry(AGENT_ID) == _loaded_state()
+
+
+def test_load_and_update_state_fail_closed_on_disk(tmp_path: Path) -> None:
+    runner, _, _ = _make_lifecycle(tmp_path, {}, work_root=tmp_path)
+    _, name, _ = lifecycle._state_file_names(AGENT_ID)
+    path = tmp_path / "runs" / name
+    ended = _state_obs("ended", "matched", "completed")
+    stop = StopOutcome("confirmed", True, True, "confirmed", ended, True)
+    base = json.loads(path.read_bytes())
+    completed = json.loads(_serialize_state(_loaded_state(observation=ended, stop=stop)))
+    cases = [
+        (b"\xff" + SENTINEL.encode(), "malformed"),
+        (b"{", "malformed"),
+        (b'{"schema_version":1,"schema_version":1}', "malformed"),
+        (b" " * (MAX_STATE_BYTES + 1), "oversize"),
+        (_mutated_payload(base, lambda p: p["bound"].update(agent_id="other")), "invalid"),
+        (_mutated_payload(base, lambda p: p["bound"].update(account=f"{SENTINEL}@example.com")), "invalid"),
+        (_mutated_payload(base, lambda p: p["bound"].update(account=XAI_KEY)), "invalid"),
+        (_mutated_payload(completed, lambda p: p["observation"].update(state="active")), "invalid"),
+        (_mutated_payload(completed, lambda p: p["stop"].update(confirmed=False)), "invalid"),
+    ]
+    for raw, reason in cases:
+        path.write_bytes(raw)
+        with pytest.raises(RunnerOutage) as exc:
+            runner.load_state(AGENT_ID)
+        _assert_state_outage(exc, f"grok-cli state: {reason}")
+        with pytest.raises(RunnerOutage) as exc:
+            runner._update_state_entry(AGENT_ID, lambda _: pytest.fail("corrupt state reached updater"))
+        _assert_state_outage(exc, f"grok-cli state: {reason}")
+        assert path.read_bytes() == raw
