@@ -3972,11 +3972,14 @@ class _HealthyStranger(BaseHTTPRequestHandler):
         pass
 
 
-def _other_loopback(port: int) -> None:
-    try:
-        socket.create_server(("127.0.0.2", port)).close()
-    except OSError:
-        pytest.skip("127.0.0.2 is not a local address here")
+@pytest.fixture
+def reserved_stranger() -> Iterator[socket.socket]:
+    with _reserved_port() as sock:
+        try:
+            socket.create_server(("127.0.0.2", sock.getsockname()[1])).close()
+        except OSError:
+            pytest.skip("127.0.0.2 is not a local address here")
+        yield sock
 
 
 def _listening(host: str, port: int) -> None:
@@ -3989,9 +3992,10 @@ def _listening(host: str, port: int) -> None:
 
 @pytest.mark.parametrize("lane", sorted(_LANES))
 @pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
-def test_lane_listener_on_another_address_cannot_vouch_for_a_stranger(tmp_path: Path, runner: str, lane: str) -> None:
-    port, pid = free_port(), tmp_path / "server.pid"
-    _other_loopback(port)
+def test_lane_listener_on_another_address_cannot_vouch_for_a_stranger(
+    tmp_path: Path, runner: str, lane: str, reserved_stranger: socket.socket,
+) -> None:
+    port, pid = reserved_stranger.getsockname()[1], tmp_path / "server.pid"
     url = f"http://127.0.0.1:{port}/"
     boot = f"echo $$ > {pid}; exec {_python_server(port, '127.0.0.2')}"
     brief = _startup_brief(tmp_path, runner, boot, url, ids=_LANES[lane])
@@ -4005,7 +4009,7 @@ def test_lane_listener_on_another_address_cannot_vouch_for_a_stranger(tmp_path: 
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         _listening("127.0.0.2", port)
-        with _stranger(port, _HealthyStranger):
+        with _stranger(reserved_stranger, _HealthyStranger):
             out, err = boot_run.communicate(timeout=30)
     finally:
         _kill(pid)
@@ -4019,10 +4023,9 @@ def test_lane_listener_on_another_address_cannot_vouch_for_a_stranger(tmp_path: 
 @pytest.mark.parametrize("lane", sorted(_LANES))
 @pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
 def test_replay_never_reuses_when_a_stranger_answers_in_front_of_the_lane(
-    tmp_path: Path, runner: str, lane: str,
+    tmp_path: Path, runner: str, lane: str, reserved_stranger: socket.socket,
 ) -> None:
-    port, pid = free_port(), tmp_path / "server.pid"
-    _other_loopback(port)
+    port, pid = reserved_stranger.getsockname()[1], tmp_path / "server.pid"
     url = f"http://127.0.0.1:{port}/"
     boot = f"{_python_server(port, '127.0.0.2')} </dev/null >/dev/null 2>&1 & echo $! > {pid}"
     brief = _startup_brief(tmp_path, runner, boot, url, ids=_LANES[lane])
@@ -4030,7 +4033,7 @@ def test_replay_never_reuses_when_a_stranger_answers_in_front_of_the_lane(
         booted = _run_lane_block(brief, "Boot", tmp_path)
         assert booted.returncode == 0, booted.stderr
         _listening("127.0.0.2", port)
-        with _stranger(port, _HealthyStranger):
+        with _stranger(reserved_stranger, _HealthyStranger):
             replayed = _run_lane_block(brief, "Boot", tmp_path)
     finally:
         _kill(pid)
