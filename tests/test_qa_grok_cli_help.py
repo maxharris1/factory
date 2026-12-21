@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import ast
+import logging
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import fields, replace
 from pathlib import Path
 
 import pytest
 
 from lib.qa_runners import registered
 from lib.qa_runners.grok_cli_contract import (
+    CLOUD_SUBCOMMANDS,
+    LIST_FLAGS,
     MAX_HELP_BYTES,
     MAX_HELP_LINES,
+    SEND_FLAGS,
     HelpFixtures,
     capability_matrix,
     grok_cli_2_0_25_help,
@@ -192,8 +196,12 @@ def test_four_screens_match_synthetic_matrix() -> None:
 
     expected = capability_matrix(grok_cli_2_0_25_help())
     assert expected is not None
-    actual = capability_matrix_from_help(clap)
-    assert actual == expected
+    assert capability_matrix_from_help(clap) == expected
+
+
+def test_negative_capabilities() -> None:
+    actual = capability_matrix_from_help(_clap_2_0_25_help())
+    assert actual is not None
     assert actual.subcommands == {"send", "get", "list"}
     assert actual.send_flags == {"--message", "--model", "--format"}
     assert actual.get_flags == {"--format"}
@@ -201,11 +209,19 @@ def test_four_screens_match_synthetic_matrix() -> None:
     assert actual.stop_subcommand is False
     assert actual.private_input_channel is False
     assert actual.complete_paging is False
+    assert CLOUD_SUBCOMMANDS - actual.subcommands == {"stop", "cancel"}
+    assert SEND_FLAGS - actual.send_flags == {"--stdin", "--environment", "--speed", "--effort"}
+    assert LIST_FLAGS - actual.list_flags == {"--cursor"}
+    for field in fields(actual):
+        values = getattr(actual, field.name)
+        assert isinstance(values, frozenset)
+        assert all(isinstance(value, str) for value in values)
 
 
 def test_legacy_screens_pass_through() -> None:
     legacy = grok_cli_2_0_25_help()
     assert capability_matrix_from_help(legacy) == capability_matrix(legacy)
+    assert capability_matrix_from_help(replace(legacy, send=legacy.send.rstrip("\n"))) == capability_matrix(legacy)
 
 
 def test_only_declared_rows_count() -> None:
@@ -273,6 +289,47 @@ def test_only_declared_rows_count() -> None:
     assert "stop" in stop_matrix.subcommands
 
 
+def _assert_silent_refusal(
+    capture: HelpFixtures, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    assert capability_matrix_from_help(capture) is None
+    assert capsys.readouterr() == ("", "")
+    assert not caplog.records
+
+
+@pytest.mark.parametrize(
+    ("screen", "marker", "suffix", "continuation", "shifted_indent", "column"),
+    [
+        ("cloud", "  list  List cloud tasks", "", "stop  Stop a cloud task", 3, 8),
+        ("get", "  <ID>", "  Cloud task identifier.", "<EXTRA>  Extra required arg.", 4, 8),
+        ("send", "Options:", "\n  -x, --example <TEXT>  Example text.", "--stdin  Read input", 8, 24),
+        ("send", "[default: grok-code-fast]", "\n      --hint\tExample text.", "--stdin  Read input", 11, 16),
+    ],
+    ids=["command", "argument", "first-option", "later-option"],
+)
+def test_same_line_description_indent(
+    screen: str,
+    marker: str,
+    suffix: str,
+    continuation: str,
+    shifted_indent: int,
+    column: int,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clap = _clap_2_0_25_help()
+    raw = getattr(clap, screen)
+
+    def wrapped(indent: int) -> HelpFixtures:
+        text = raw.replace(marker, f"{marker}{suffix}\n{' ' * indent}{continuation}", 1)
+        return replace(clap, **{screen: text})
+
+    _assert_silent_refusal(wrapped(shifted_indent), capsys, caplog)
+    _assert_silent_refusal(wrapped(column - 1), capsys, caplog)
+    assert capability_matrix_from_help(wrapped(column)) == capability_matrix_from_help(clap)
+
+
 @pytest.mark.parametrize(
     ("mutator", "check_normalized_passes"),
     [
@@ -304,11 +361,14 @@ def test_only_declared_rows_count() -> None:
     ],
 )
 def test_raw_bounds_checked_before_normalization(
-    mutator: Callable[[str], object], check_normalized_passes: bool
+    mutator: Callable[[str], object],
+    check_normalized_passes: bool,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     clap = _clap_2_0_25_help()
     mutated_send = mutator(clap.send)
-    assert capability_matrix_from_help(replace(clap, **{"send": mutated_send})) is None
+    _assert_silent_refusal(replace(clap, **{"send": mutated_send}), capsys, caplog)
     if check_normalized_passes:
         assert isinstance(mutated_send, str)
         raw_lines = mutated_send.split("\n")
@@ -329,75 +389,107 @@ def test_exact_raw_bounds_accepted() -> None:
     assert capability_matrix_from_help(at_lines) == expected
 
 
-@pytest.mark.parametrize(
-    "suffix",
-    [
-        pytest.param("      --for", id="truncated-eof"),
-        pytest.param("      --for\n", id="truncated-newline"),
-    ],
-)
-def test_truncated_row_refuses(suffix: str) -> None:
-    clap = _clap_2_0_25_help()
-    prefix = clap.send.split("      --format <FORMAT>", 1)[0]
-    truncated = replace(clap, send=prefix + suffix)
-    assert capability_matrix_from_help(truncated) is None
+def _omit_section(text: str, header: str) -> str:
+    before, rest = text.split(f"\n{header}:\n", 1)
+    return before + "\nOptions:\n" + rest.split("\nOptions:\n", 1)[1]
 
 
 @pytest.mark.parametrize(
-    ("field", "mutator"),
+    "mutate",
     [
+        pytest.param(lambda f: replace(f, cli_version="2.0.24"), id="wrong-version"),
+        pytest.param(lambda f: replace(f, cli_version="2.0.25 "), id="padded-version"),
+        pytest.param(lambda f: replace(f, cli_version=2025), id="non-string-version"),
+        pytest.param(lambda f: replace(f, list_help=f.send), id="send-help-passed-as-list"),
+        pytest.param(lambda f: replace(f, send=f.get), id="get-help-passed-as-send"),
+        pytest.param(lambda f: replace(f, cloud=f.cloud.replace("grok cloud", "grok-dev cloud")), id="wrong-binary"),
+        pytest.param(lambda f: replace(f, send=grok_cli_2_0_25_help().send), id="mixed-formats"),
         pytest.param(
-            "send",
-            lambda t: t.replace("      --format <FORMAT>", "    --format <FORMAT>"),
+            lambda f: replace(f, send=f.send.replace("cloud worker.", "worker. Never use\n  --stdin\n          here.")),
+            id="flag-in-wrapped-description-at-short-indent",
+        ),
+        pytest.param(
+            lambda f: replace(f, send=f.send.replace("      --model", "  --model")),
+            id="long-at-short-indent",
+        ),
+        pytest.param(
+            lambda f: replace(f, send=f.send.replace("      --format", "    --format")),
             id="intermediate-indent-row",
         ),
         pytest.param(
-            "send",
-            lambda t: t.replace("          [default: grok-code-fast]", "        [default: grok-code-fast]"),
+            lambda f: replace(f, send=f.send.replace("          [default: grok", "        [default: grok")),
             id="intermediate-indent-description",
         ),
         pytest.param(
-            "send",
-            lambda t: t.replace("      --format <FORMAT>", "      not-an-option"),
+            lambda f: replace(f, send=f.send.replace("--format <FORMAT>", "not-an-option")),
             id="unparseable-row-indent-line",
         ),
+        pytest.param(lambda f: replace(f, send=f.send.replace("--model <", "--model=<")), id="malformed-option"),
         pytest.param(
-            "send",
-            lambda t: t.replace(
-                "Global Options:\n",
-                "Global Options:\n      --format <FORMAT>\n          Duplicate format option.\n\n",
-            ),
+            lambda f: replace(f, cloud=f.cloud.replace("list  List cloud tasks", "list")),
+            id="command-without-description",
+        ),
+        pytest.param(
+            lambda f: replace(f, send=f.send + "\nOptions:\n      --stdin  Read input\n"),
+            id="second-options",
+        ),
+        pytest.param(
+            lambda f: replace(f, send=f.send + "\n      --format <FORMAT>\n          Duplicate format option.\n"),
             id="duplicate-flag-across-options-and-global-options",
         ),
         pytest.param(
-            "send",
-            lambda t: t + "\nUsage: grok cloud send [OPTIONS]\n",
+            lambda f: replace(f, send=f.send + "\nUsage: grok cloud send [OPTIONS]\n"),
             id="second-usage-line",
         ),
+        pytest.param(lambda f: replace(f, send=f.send + "\nCommands:\n  stop  Stop task\n"), id="commands-on-send"),
+        pytest.param(lambda f: replace(f, send=f.send + "\nArguments:\n  <ID>  Task ID\n"), id="arguments-on-send"),
         pytest.param(
-            "list_help",
-            lambda _: CLAP_SEND_HELP,
-            id="send-help-passed-as-list",
+            lambda f: replace(
+                f, send=f.send.replace("[OPTIONS]", "[OPTIONS] <FILE>") + "\nArguments:\n  <FILE>  Input file\n"
+            ),
+            id="unsupported-send-positional",
         ),
+        pytest.param(lambda f: replace(f, get=f.get.replace("  <ID>\n", "  <OTHER>\n")), id="wrong-argument"),
+        pytest.param(lambda f: replace(f, get=_omit_section(f.get, "Arguments")), id="missing-arguments"),
+        pytest.param(lambda f: replace(f, cloud=_omit_section(f.cloud, "Commands")), id="missing-commands"),
         pytest.param(
-            "cloud",
-            lambda t: t.replace("Usage: grok cloud [OPTIONS] <COMMAND>", "Usage: grok cloud [OPTIONS]"),
-            id="root-synopsis-missing-command",
+            lambda f: replace(f, send=f.send.replace("Usage: grok cloud send [OPTIONS]", "")),
+            id="missing-usage",
         ),
+        pytest.param(lambda f: replace(f, cloud=f.cloud.replace(" <COMMAND>", "")), id="root-synopsis-missing-command"),
+        pytest.param(lambda f: replace(f, get=f.get.replace(" <ID>\n\n", "\n\n")), id="get-synopsis-missing-id"),
         pytest.param(
-            "get",
-            lambda t: t.replace("Usage: grok cloud get [OPTIONS] <ID>", "Usage: grok cloud get [OPTIONS]"),
-            id="get-synopsis-missing-id",
+            lambda f: replace(f, list_help=f.list_help.replace("[OPTIONS]", "[OPTIONS] [X]")),
+            id="optional-arg",
         ),
+        pytest.param(lambda f: replace(f, send=f.send.split("--format")[0] + "--for"), id="truncated-eof"),
+        pytest.param(lambda f: replace(f, send=f.send.split("--format")[0] + "--for\n"), id="truncated-newline"),
+        pytest.param(
+            lambda f: replace(f, send=f.send.split("Model to request")[0] + "Model to req"),
+            id="truncated-description",
+        ),
+        pytest.param(lambda f: replace(f, send=f.send.split("Options:")[0]), id="truncated-before-options"),
+        pytest.param(lambda f: replace(f, cloud=f.cloud.split("Options:")[0]), id="root-truncated-before-options"),
     ],
 )
-def test_clap_structural_strictness(field: str, mutator: Callable[[str], str]) -> None:
+def test_refusal_matrix(
+    mutate: Callable[[HelpFixtures], HelpFixtures],
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     clap = _clap_2_0_25_help()
-    assert capability_matrix_from_help(replace(clap, **{field: mutator(getattr(clap, field))})) is None
+    marked = replace(clap, cloud=clap.cloud.replace("Run and inspect Grok cloud tasks.", "RAW_HELP_SENTINEL"))
+    _assert_silent_refusal(mutate(marked), capsys, caplog)
 
 
 def test_help_adapter_is_offline_and_unregistered() -> None:
     tree = ast.parse(MODULE_PATH.read_text(encoding="utf-8"))
+    public_definitions = {
+        node.name
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and not node.name.startswith("_")
+    }
+    assert public_definitions == {"capability_matrix_from_help"}
     allowed_modules = {
         "__future__",
         "re",

@@ -12,21 +12,21 @@ from lib.qa_runners.grok_cli_contract import (
 )
 
 _ARG = r"(?:<[^<>\s]+>|\[[^\[\]\s]+\])"
-_SAME_LINE_DESCRIPTION = r"(?P<description>(?: {2,}|\t)\S.*)?"
+_SAME_LINE_DESCRIPTION = r"(?: {2,}|\t)(?P<description>\S.*)"
 _LEGACY_USAGE_PREFIX = re.compile(r"^Usage: grok cloud(?: |$)")
 _USAGE_HEADER_PATTERN = re.compile(r"^usage\s*:", re.IGNORECASE)
-_CLAP_USAGE_PATTERNS: dict[str, re.Pattern[str]] = {
-    "cloud": re.compile(r"^Usage: grok cloud \[OPTIONS\] <COMMAND>$"),
-    "send": re.compile(rf"^Usage: grok cloud send \[OPTIONS\](?: {_ARG})*$"),
-    "get": re.compile(r"^Usage: grok cloud get \[OPTIONS\] <ID>$"),
-    "list": re.compile(rf"^Usage: grok cloud list \[OPTIONS\](?: {_ARG})*$"),
+_CLAP_USAGE_LINES = {
+    "cloud": "Usage: grok cloud [OPTIONS] <COMMAND>",
+    "send": "Usage: grok cloud send [OPTIONS]",
+    "get": "Usage: grok cloud get [OPTIONS] <ID>",
+    "list": "Usage: grok cloud list [OPTIONS]",
 }
 _CLAP_SECTIONS = frozenset({"Commands:", "Arguments:", "Options:", "Global Options:"})
 _CLAP_OPTION_ROW_PATTERN = re.compile(
-    rf"^(?:(?P<short>-[A-Za-z]), )?(?P<long>--[a-z][a-z0-9-]*)(?: {_ARG})?{_SAME_LINE_DESCRIPTION}$"
+    rf"^(?:(?P<short>-[A-Za-z]), )?(?P<long>--[a-z][a-z0-9-]*)(?: {_ARG})?(?:{_SAME_LINE_DESCRIPTION})?$"
 )
-_CLAP_COMMAND_ROW_PATTERN = re.compile(r"^(?P<cmd>[a-z][a-z0-9_-]*)(?: {2,}|\t)\S.*$")
-_CLAP_ARGUMENT_ROW_PATTERN = re.compile(rf"^(?P<arg><[A-Z][A-Z0-9_-]*>){_SAME_LINE_DESCRIPTION}$")
+_CLAP_COMMAND_ROW_PATTERN = re.compile(rf"^(?P<cmd>[a-z][a-z0-9_-]*){_SAME_LINE_DESCRIPTION}$")
+_CLAP_ARGUMENT_ROW_PATTERN = re.compile(rf"^(?P<arg><[A-Z][A-Z0-9_-]*>)(?:{_SAME_LINE_DESCRIPTION})?$")
 _LEGACY_USAGE_LINES: dict[str, str] = {
     "cloud": "Usage: grok cloud [options]",
     "send": "Usage: grok cloud send [options]",
@@ -75,11 +75,14 @@ def _trim_section_lines(section_lines: list[str]) -> list[str] | None:
 class _DescriptionTracker:
     pending: bool = False
     section_indent: int | None = None
-    row_indent: int | None = None
+    row_indent: int = 0
 
-    def start_row(self, *, has_same_line_desc: bool) -> None:
-        self.pending = not has_same_line_desc
-        self.row_indent = None
+    def start_row(self, line: str, match: re.Match[str]) -> None:
+        description = match.group("description")
+        self.pending = description is None
+        if description is not None:
+            column = len(line.removesuffix(description).expandtabs())
+            self.row_indent = max(column, self.section_indent or 0)
 
     def accept_line(self, indent: int) -> bool:
         if self.pending:
@@ -89,11 +92,6 @@ class _DescriptionTracker:
                 return False
             self.row_indent = indent
             self.pending = False
-            return True
-        if self.row_indent is None:
-            if self.section_indent is not None and indent < self.section_indent:
-                return False
-            self.row_indent = indent
             return True
         return indent >= self.row_indent
 
@@ -122,49 +120,49 @@ def _parse_commands_section(section_lines: list[str]) -> list[str] | None:
             if match is None:
                 return None
             commands.append(match.group("cmd"))
-            desc.start_row(has_same_line_desc=True)
+            desc.start_row(line, match)
             continue
         if not desc.accept_line(indent):
             return None
     return commands
 
 
-def _parse_arguments_section(section_lines: list[str]) -> bool:
+def _parse_arguments_section(section_lines: list[str]) -> set[str] | None:
     lines = _trim_section_lines(section_lines)
     if lines is None:
-        return False
+        return None
     first = _split_spaces(lines[0])
     if first is None:
-        return False
+        return None
     row_indent = first[0]
     seen_args: set[str] = set()
     desc = _DescriptionTracker()
     for line in lines:
         if not line.strip():
             if desc.pending:
-                return False
+                return None
             continue
         split = _split_spaces(line)
         if split is None:
-            return False
+            return None
         indent, body = split
         if indent < row_indent:
-            return False
+            return None
         if indent == row_indent:
             if desc.pending:
-                return False
+                return None
             match = _CLAP_ARGUMENT_ROW_PATTERN.match(body)
             if match is None:
-                return False
+                return None
             arg = match.group("arg")
             if arg in seen_args:
-                return False
+                return None
             seen_args.add(arg)
-            desc.start_row(has_same_line_desc=match.group("description") is not None)
+            desc.start_row(line, match)
             continue
         if not desc.accept_line(indent):
-            return False
-    return bool(seen_args) and not desc.pending
+            return None
+    return None if desc.pending else seen_args
 
 
 def _parse_options_section(section_lines: list[str]) -> list[tuple[str | None, str]] | None:
@@ -179,17 +177,10 @@ def _parse_options_section(section_lines: list[str]) -> list[tuple[str | None, s
     if first_match is None:
         return None
 
-    short_indent: int | None
-    if first_match.group("short") is not None:
-        short_indent = first_indent
-        long_indent = first_indent + 4
-    else:
-        short_indent = None
-        long_indent = first_indent
-
+    long_indent = first_indent + 4 if first_match.group("short") is not None else first_indent
     options: list[tuple[str | None, str]] = [(first_match.group("short"), first_match.group("long"))]
     desc = _DescriptionTracker()
-    desc.start_row(has_same_line_desc=first_match.group("description") is not None)
+    desc.start_row(lines[0], first_match)
 
     for line in lines[1:]:
         if not line.strip():
@@ -210,19 +201,11 @@ def _parse_options_section(section_lines: list[str]) -> list[tuple[str | None, s
         match = _CLAP_OPTION_ROW_PATTERN.match(body)
         if match is None:
             return None
-        if indent == long_indent:
-            if match.group("short") is not None:
-                return None
-        elif short_indent is not None and indent == short_indent:
-            pass
-        elif short_indent is None and long_indent > 4 and indent == long_indent - 4:
-            if match.group("short") is None:
-                return None
-            short_indent = indent
-        else:
+        expected_indent = long_indent - 4 if match.group("short") is not None else long_indent
+        if indent != expected_indent:
             return None
         options.append((match.group("short"), match.group("long")))
-        desc.start_row(has_same_line_desc=match.group("description") is not None)
+        desc.start_row(line, match)
 
     if desc.pending:
         return None
@@ -230,8 +213,8 @@ def _parse_options_section(section_lines: list[str]) -> list[tuple[str | None, s
 
 
 def _normalize_clap_lines(lines: list[str], command: str) -> str | None:
-    usage_pattern = _CLAP_USAGE_PATTERNS.get(command)
-    if usage_pattern is None or not lines:
+    usage = _CLAP_USAGE_LINES.get(command)
+    if usage is None or not lines:
         return None
 
     seen_desc = False
@@ -245,7 +228,7 @@ def _normalize_clap_lines(lines: list[str], command: str) -> str | None:
             continue
         if line[0] in " \t":
             return None
-        if usage_pattern.match(line):
+        if line == usage:
             if not (seen_desc and prev_blank):
                 return None
             usage_index = index
@@ -285,11 +268,11 @@ def _normalize_clap_lines(lines: list[str], command: str) -> str | None:
     if current_header is not None:
         sections.append((current_header, current_lines))
 
-    required_section = "Commands:" if command == "cloud" else "Options:"
-    if required_section not in seen_sections:
+    if "Options:" not in seen_sections or (command == "cloud" and "Commands:" not in seen_sections):
         return None
 
     commands: list[str] = []
+    arguments: set[str] = set()
     options: list[tuple[str | None, str]] = []
     for header, section_lines in sections:
         if header == "Commands:":
@@ -298,13 +281,19 @@ def _normalize_clap_lines(lines: list[str], command: str) -> str | None:
                 return None
             commands.extend(parsed_commands)
         elif header == "Arguments:":
-            if not _parse_arguments_section(section_lines):
+            parsed_args = _parse_arguments_section(section_lines)
+            if parsed_args is None:
                 return None
+            arguments = parsed_args
         else:
             parsed_options = _parse_options_section(section_lines)
             if parsed_options is None:
                 return None
             options.extend(parsed_options)
+
+    positional = set(usage.partition("[OPTIONS]")[2].split()) - {"<COMMAND>"}
+    if arguments != positional:
+        return None
 
     emitted = [_LEGACY_USAGE_LINES[command]]
     if commands:
@@ -319,20 +308,31 @@ def _normalize_clap_lines(lines: list[str], command: str) -> str | None:
     return "\n".join(emitted) + "\n"
 
 
-def _normalize_screen(text: object, command: str) -> str | None:
+@dataclass(frozen=True)
+class _Screen:
+    layout: str
+    text: str
+
+
+def _normalize_screen(text: object, command: str) -> _Screen | None:
     if not isinstance(text, str):
         return None
     lines = _raw_lines(text)
     if lines is None:
         return None
     if _LEGACY_USAGE_PREFIX.match(lines[0]):
-        return text
-    return _normalize_clap_lines(lines, command)
+        return _Screen("legacy", text)
+    if not text.endswith("\n"):
+        return None
+    normalized = _normalize_clap_lines(lines, command)
+    return _Screen("clap", normalized) if normalized is not None else None
 
 
 def capability_matrix_from_help(help: HelpFixtures) -> CapabilityMatrix | None:
     """Evaluate raw legacy or clap-formatted help screens against the bounded capability contract."""
     if not isinstance(help, HelpFixtures):
+        return None
+    if type(help.cli_version) is not str or help.cli_version != "2.0.25":
         return None
     cloud = _normalize_screen(help.cloud, "cloud")
     send = _normalize_screen(help.send, "send")
@@ -340,12 +340,14 @@ def capability_matrix_from_help(help: HelpFixtures) -> CapabilityMatrix | None:
     list_help = _normalize_screen(help.list_help, "list")
     if cloud is None or send is None or get is None or list_help is None:
         return None
+    if not (cloud.layout == send.layout == get.layout == list_help.layout):
+        return None
     return capability_matrix(
         HelpFixtures(
             cli_version=help.cli_version,
-            cloud=cloud,
-            send=send,
-            get=get,
-            list_help=list_help,
+            cloud=cloud.text,
+            send=send.text,
+            get=get.text,
+            list_help=list_help.text,
         )
     )
