@@ -20,6 +20,8 @@ from lib.qa_runners.grok_cli_contract import (
 )
 from lib.qa_runners.grok_cli_help import capability_matrix_from_help
 from lib.qa_runners.grok_cli_plan import SUPPORTED_CLI_PARAMS, CheckoutSpec, LaunchPlan, PinRequest, Refusal
+from lib.qa_runners.grok_cli_observer import observe_bound_attempt
+from lib.qa_runners.grok_cli_records import observe_versioned_records
 from lib.qa_runners.pool import AccountStateReader
 from lib.qa_trial_profiles import ExecutionReceipt
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
@@ -37,6 +39,8 @@ __all__ = [
     "ServedProfileProof",
     "UnattendedCancellationProof",
     "evaluate_versioned_contract",
+    "observe_bound_attempt",
+    "observe_versioned_records",
     "resolve_pin",
 ]
 

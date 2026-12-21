@@ -4,7 +4,15 @@ from dataclasses import dataclass, field, fields, replace
 import json
 from typing import Literal, TypeGuard
 
+from lib.qa_runners.grok_cli_contract import (
+    SYNTHETIC_COMPATIBLE_CLI_VERSION,
+    ContractDecision,
+    ListingObservation,
+    listing_proves_absence,
+)
 from lib.qa_runners.grok_cli_lifecycle import (
+    ACTIVE_STATUSES,
+    ENDED_STATUSES,
     AttributionState,
     RunState,
     ServedAttribution,
@@ -53,6 +61,9 @@ REASON_CODES: frozenset[str] = frozenset(
         "unrecognized-status",
     }
 )
+
+
+VERSIONED_REASON_CODES = REASON_CODES | {"matched-active", "auth-failed", "cli-failed", "timeout"}
 
 
 class _DuplicateKeyError(ValueError):
@@ -133,8 +144,8 @@ def _validate_binding(binding: AttemptBinding) -> None:
     _validate_profile(binding.profile)
 
 
-def _is_valid_binding(binding: object) -> TypeGuard[AttemptBinding]:
-    if not isinstance(binding, AttemptBinding):
+def valid_attempt_binding(binding: object) -> TypeGuard[AttemptBinding]:
+    if type(binding) is not AttemptBinding:
         return False
     try:
         _validate_binding(binding)
@@ -306,7 +317,7 @@ def observe_records(
 ) -> RecordObservation:
     if not isinstance(cli_version, str) or cli_version not in SUPPORTED_CLI_VERSIONS:
         return RecordObservation("unknown", "unknown", "unsupported-cli-version")
-    if not _is_valid_binding(binding):
+    if not valid_attempt_binding(binding):
         return RecordObservation(cli_version, "unknown", "absent-binding")
 
     get = decode_get_record(get_raw, cli_version=cli_version, limits=limits)
@@ -368,3 +379,123 @@ def observe_records(
         matched_attempt=True,
         attribution=attribution,
     )
+
+
+@dataclass(frozen=True, repr=False)
+class SyntheticRunBinding:
+    """Only for the paged offline fixture. Real CLI output lacks these fields."""
+    id: str
+    account: str
+    lane_id: str
+    head: str
+    repo: str
+    environment: str
+
+    def __post_init__(self) -> None:
+        for key in fields(self):
+            _require_nonempty_token(getattr(self, key.name), key.name)
+
+
+def _fixture_row(raw: object) -> tuple[SyntheticRunBinding, str]:
+    if type(raw) is not dict or raw.keys() != {f.name for f in fields(SyntheticRunBinding)} | {"status"}:
+        raise ValueError
+    _require_nonempty_token(raw["status"], "status")
+    return SyntheticRunBinding(**{f.name: raw[f.name] for f in fields(SyntheticRunBinding)}), raw["status"]
+
+
+def _fixture_pages(
+    pages: tuple[tuple[str | None, str], ...], limits: DecodeLimits,
+) -> list[tuple[SyntheticRunBinding, str]]:
+    """Require the actual cursor chain, including an explicit null final cursor."""
+    expected = None
+    seen: set[str] = set()
+    rows: list[tuple[SyntheticRunBinding, str]] = []
+    remaining = limits.max_list_bytes
+    for index, (key, raw) in enumerate(pages):
+        if key != expected or (index and expected is None):
+            raise ValueError
+        if type(raw) is not str or len(raw) > remaining:
+            raise ValueError
+        remaining -= len(raw.encode())
+        if remaining < 0:
+            raise ValueError
+        page = _loads_strict_json(raw)
+        if type(page) is not dict or page.keys() != {"runs", "next_cursor"}:
+            raise ValueError
+        runs, expected = page["runs"], page["next_cursor"]
+        if type(runs) is not list or len(rows) + len(runs) > limits.max_list_records:
+            raise ValueError
+        for row in runs:
+            if len(json.dumps(row, ensure_ascii=False).encode()) > limits.max_record_bytes:
+                raise ValueError
+            rows.append(_fixture_row(row))
+        if expected is not None:
+            _require_nonempty_token(expected, "cursor", allow_leading_dash=False)
+            if expected in seen:
+                raise ValueError
+            seen.add(expected)
+    if expected is not None:
+        raise ValueError
+    return rows
+
+
+def observe_versioned_records(
+    cli_version: str,
+    binding: AttemptBinding | SyntheticRunBinding | None,
+    get_raw: str,
+    list_raw: str | tuple[tuple[str | None, str], ...],
+    *,
+    limits: DecodeLimits = DecodeLimits(),
+    list_complete: bool = True,
+    contract: ContractDecision | None = None,
+    listing: ListingObservation | None = None,
+) -> RecordObservation:
+    """Use one decoder for poll and restart. Never infer a binding from the replies."""
+    if type(cli_version) is str and cli_version == CLI_VERSION_2_0_25:
+        if type(list_raw) is not str:
+            return RecordObservation(cli_version, "unknown", "malformed")
+        return observe_records(
+            binding if isinstance(binding, AttemptBinding) else None, get_raw, list_raw,
+            cli_version=cli_version,
+            limits=limits, list_complete=list_complete,
+        )
+    if type(cli_version) is not str or cli_version != SYNTHETIC_COMPATIBLE_CLI_VERSION:
+        return RecordObservation("unknown", "unknown", "unsupported-cli-version")
+    obs = RecordObservation(cli_version, "unknown", "absent-binding")
+    if type(binding) is not SyntheticRunBinding:
+        return obs
+    # Check coverage only. The result below never authorizes a resend, even on a miss.
+    if list_complete is not True or not listing_proves_absence(contract, listing).proves_absence:
+        return replace(obs, reason="list-incomplete")
+    if type(list_raw) is str:
+        list_raw = ((None, list_raw),)
+    if type(list_raw) is not tuple or not 1 <= len(list_raw) <= 5:
+        return replace(obs, reason="list-incomplete")
+    try:
+        if type(get_raw) is not str or len(get_raw) > limits.max_get_bytes or len(get_raw.encode()) > limits.max_get_bytes:
+            return replace(obs, reason="oversize")
+        target = _fixture_row(_loads_strict_json(get_raw))
+        rows = _fixture_pages(list_raw, limits)
+    except _DuplicateKeyError:
+        return replace(obs, reason="duplicate-key")
+    except (ValueError, TypeError, RecursionError):
+        return replace(obs, reason="malformed")
+    obs = replace(obs, list_records_seen=len(rows))
+    if target[0] != binding:
+        return replace(obs, state="conflicting", reason="conflicting-identifiers")
+    matches = [(row, status) for row, status in rows if row.id == binding.id or row.lane_id == binding.lane_id]
+    if not matches:
+        return replace(obs, reason="not-listed")
+    if len(matches) > 1 or len({row.id for row, _ in rows}) != len(rows):
+        return replace(obs, state="conflicting", reason="ambiguous-match")
+    if matches[0][0] != binding:
+        return replace(obs, state="conflicting", reason="conflicting-identifiers")
+    status = target[1]
+    if matches[0][1] != status:
+        return replace(obs, state="conflicting", reason="conflicting-status")
+    if status in ACTIVE_STATUSES:
+        return replace(obs, state="active", reason="matched-active", matched_attempt=True, remote_status=status)
+    if status in ENDED_STATUSES:
+        return replace(obs, state="ended", reason="matched-terminal", matched_attempt=True,
+                       terminal_observed=True, remote_status=status)
+    return replace(obs, reason="unrecognized-status")

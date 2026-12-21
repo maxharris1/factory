@@ -139,6 +139,15 @@ failure points. A failed file sync or replacement leaves the previous bytes
 intact. If the directory sync fails after replacement, the new bytes are
 visible but may not survive a crash.
 
+For a known 2.0.25 attempt, the [read-only observer](../lib/qa_runners/grok_cli_observer.py)
+checks the worker profile and independent launch binding against the saved run.
+It reads one flat get reply and up to 20 list rows across all statuses, then
+[checks the identifiers and status](../lib/qa_runners/grok_cli_records.py).
+A match can confirm termination only. A missing row leaves the run unresolved.
+The [offline replays](../tests/test_qa_grok_cli_observer.py) cover restarts and
+receipt replacement during either read. No result permits a resend or proves
+billing, QA success or cancellation.
+
 ## Cursor QA metered API launch refusal
 
 The [registered Cursor runner](../lib/qa_runners/cursor_cloud.py) refuses new
