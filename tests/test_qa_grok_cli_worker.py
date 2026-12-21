@@ -288,16 +288,16 @@ def test_matrix_round_trips_through_legacy_layout(monkeypatch: pytest.MonkeyPatc
     assert evaluate_versioned_contract(_clap_help(), _request()).matrix == matrix
 
 
-@pytest.mark.parametrize(
-    "help_fixtures",
-    [
-        pytest.param(replace(_clap_help(), send=CLAP_SEND_HELP.split("--format")[0] + "--for"), id="truncated"),
-        pytest.param(replace(_clap_help(), send=grok_cli_2_0_25_help().send), id="mixed-layout"),
-        pytest.param(replace(_clap_help(), get="\x1b[1m" + CLAP_GET_HELP), id="ansi"),
-        pytest.param(replace(_clap_help(), list_help=""), id="empty"),
-        pytest.param(replace(_clap_help(), cloud=None), id="non-str"),
-    ],
-)
+MALFORMED_2_0_25_HELP = [
+    pytest.param(replace(_clap_help(), send=CLAP_SEND_HELP.split("--format")[0] + "--for"), id="truncated"),
+    pytest.param(replace(_clap_help(), send=grok_cli_2_0_25_help().send), id="mixed-layout"),
+    pytest.param(replace(_clap_help(), get="\x1b[1m" + CLAP_GET_HELP), id="ansi"),
+    pytest.param(replace(_clap_help(), list_help=""), id="empty"),
+    pytest.param(replace(_clap_help(), cloud=None), id="non-str"),
+]
+
+
+@pytest.mark.parametrize("help_fixtures", MALFORMED_2_0_25_HELP)
 def test_malformed_2_0_25_help_stays_unverified(help_fixtures: HelpFixtures) -> None:
     decision = evaluate_versioned_contract(help_fixtures, _request(), _safe_reply())
     assert decision.status == "unverified"
@@ -899,6 +899,8 @@ def test_readiness_allows_synthetic_baseline(
         pytest.param(lambda o: o, True, "invalid-clock", id="bool-now"),
         pytest.param(lambda o: o, float("nan"), "invalid-clock", id="nan-now"),
         pytest.param(lambda o: o, -1, "invalid-clock", id="negative-now"),
+        pytest.param(lambda o: o, "100", "invalid-clock", id="str-now"),
+        pytest.param(lambda o: replace(o, max_age_seconds=float("nan")), NOW, "invalid-clock", id="nan-max-age"),
         pytest.param(lambda o: replace(o, max_age_seconds=float("inf")), NOW, "invalid-clock", id="infinite-max-age"),
         pytest.param(lambda o: replace(o, max_age_seconds=-1), NOW, "invalid-clock", id="negative-max-age"),
     ],
@@ -910,15 +912,6 @@ def test_readiness_refuses_untrusted_opt_in(ready: Any, mutate: Any, now: object
     assert decision.resolved_pin is None and decision.contract_decision is None
 
 
-def test_readiness_refuses_pilot_pass_alone(ready: Any) -> None:
-    lane, opt_in = ready()
-    audit = {"transport": "direct-cli", "pilot": "verified", "automatic_cutover": "blocked"}
-    assert _refusal(evaluate_production_readiness(lane, audit, now=NOW)) == (False, "trusted-opt-in", "pilot-pass-only")
-    pilot_only = replace(opt_in, proof_bundle=ProductionProofBundle(pilot_report=audit))
-    decision = evaluate_production_readiness(lane, pilot_only, now=NOW)
-    assert _refusal(decision) == (False, "settled-zero-paid-billing", "pilot-pass-only")
-
-
 def _evidence_for(version: str) -> CapabilityEvidence:
     return CapabilityEvidence(
         cli_version=version,
@@ -927,24 +920,6 @@ def _evidence_for(version: str) -> CapabilityEvidence:
         safe_reply_interpretation=SafeReplyEvidence(version, True, "structured-format-schema-probe"),
         paging=PagingEvidence(version, True, "cursor-exhaustion-probe"),
     )
-
-
-@pytest.mark.parametrize(
-    "help_fixtures",
-    [pytest.param(_clap_help(), id="clap"), pytest.param(grok_cli_2_0_25_help(), id="legacy")],
-)
-def test_readiness_refuses_2_0_25_help_only(ready: Any, help_fixtures: HelpFixtures) -> None:
-    lane, opt_in = ready()
-    opt_in = replace(
-        opt_in, help_fixtures=help_fixtures, cli_version=PINNED_CLI_VERSION,
-        capability_evidence=_evidence_for(PINNED_CLI_VERSION),
-    )
-    decision = evaluate_production_readiness(lane, opt_in, now=NOW)
-    assert _refusal(decision) == (False, "cli-contract", "contract-unverified")
-    contract = decision.contract_decision
-    assert contract is not None and contract.status == "unverified"
-    assert {"missing-unattended-stop", "unproved-private-input", "unsupported-paging"} <= set(contract.reasons)
-    assert decision.resolved_pin == PinRequest("grok-4.7")
 
 
 def _without_effort_flag(lane: Lane, opt_in: ProductionOptIn) -> tuple[Lane, ProductionOptIn]:
@@ -983,10 +958,6 @@ def _with_proof(opt_in: ProductionOptIn, slot: str, **changes: Any) -> Productio
             id="unapproved-pin",
         ),
         pytest.param(
-            {}, lambda lane, o: (replace(lane, model=None), o), ("explicit-grok-pin", "missing-pin"),
-            id="null-model-no-operator-pin",
-        ),
-        pytest.param(
             {}, lambda lane, o: (lane, replace(o, help_fixtures=_clap_help("2.0.26"))),
             ("cli-contract", "contract-unverified"), id="unverified-help",
         ),
@@ -997,10 +968,6 @@ def _with_proof(opt_in: ProductionOptIn, slot: str, **changes: Any) -> Productio
         pytest.param(
             {}, lambda lane, o: (replace(lane, environment_name="other-env"), o),
             ("revision-and-environment", "environment-mismatch"), id="wrong-environment",
-        ),
-        pytest.param(
-            {}, lambda lane, o: (lane, replace(o, checkout=None)),
-            ("revision-and-environment", "missing-checkout"), id="missing-checkout",
         ),
         pytest.param(
             {}, lambda lane, o: (replace(lane, commits=lane.commits[:1]), o),
@@ -1015,28 +982,12 @@ def _with_proof(opt_in: ProductionOptIn, slot: str, **changes: Any) -> Productio
             ("revision-and-environment", "invalid-target"), id="empty-brief",
         ),
         pytest.param(
-            {"proof": _proof(paid_credits_blocked=False)}, None,
-            ("included-only-protection", "spend-unprotected"), id="paid-credits-not-blocked",
-        ),
-        pytest.param(
-            {"proof": _proof(listing=[_row(included=False)])}, None,
-            ("included-only-protection", "not-included"), id="model-not-included",
-        ),
-        pytest.param(
             {}, lambda lane, o: (lane, replace(o, candidates=())),
             ("included-only-protection", "no-candidates"), id="no-candidates",
         ),
         pytest.param(
             {}, lambda lane, o: (lane, replace(o, states=None)),
             ("included-only-protection", "missing-state"), id="no-account-state",
-        ),
-        pytest.param(
-            {}, lambda lane, o: (lane, _with_proof(o, "billing", paid_credit_debit=1)),
-            ("settled-zero-paid-billing", "billing-not-settled-zero"), id="paid-debit",
-        ),
-        pytest.param(
-            {}, lambda lane, o: (lane, _with_proof(o, "unattended_cancellation", attended_only=True)),
-            ("unattended-cancellation", "cancellation-unverified"), id="attended-only-cancel",
         ),
     ],
 )
@@ -1095,3 +1046,297 @@ def test_readiness_pipeline_is_redacted(ready: Any, git_fixture: CheckoutSpec) -
     for decision in decisions:
         rendered = repr(decision)
         assert all(marker not in rendered for marker in markers), rendered
+
+
+_PILOT_MARKER = "PILOT_MARKER_7434"
+_PILOT_AUDIT = {"transport": "direct-cli", "pilot": f"verified {_PILOT_MARKER}", "automatic_cutover": "blocked"}
+
+
+def _assert_refused(
+    decision: ReadinessDecision, lane: Lane, opt_in: ProductionOptIn, gate: str, code: str, *markers: str
+) -> None:
+    assert decision.allowed is False
+    assert decision.launch_plan is None
+    assert (decision.first_missing_proof, decision.refusal_code) == (gate, code)
+    assert opt_in.checkout is not None
+    hidden = [lane.brief, str(opt_in.checkout.checkout_dir), _PILOT_MARKER, *markers]
+    for candidate in opt_in.candidates:
+        hidden += [str(candidate.profile.home), str(candidate.profile.grok_home)]
+    rendered = repr(decision)
+    assert [marker for marker in hidden if marker in rendered] == [], rendered
+
+
+def _without_proof(slot: str) -> Any:
+    def mutate(lane: Lane, opt_in: ProductionOptIn) -> tuple[Lane, ProductionOptIn]:
+        assert opt_in.proof_bundle is not None
+        return lane, replace(opt_in, proof_bundle=replace(opt_in.proof_bundle, **{slot: None}))
+    return mutate
+
+
+_REMOVALS: tuple[tuple[str, Any, str], ...] = (
+    ("trusted-opt-in", lambda lane, o: (lane, replace(o, enabled=False)), "opt-in-disabled"),
+    ("explicit-grok-pin", lambda lane, o: (replace(lane, model=None), o), "missing-pin"),
+    ("cli-contract", lambda lane, o: (lane, replace(o, capability_evidence=None)), "contract-unverified"),
+    ("revision-and-environment", lambda lane, o: (lane, replace(o, checkout=None)), "missing-checkout"),
+    ("included-only-protection", lambda lane, o: (lane, replace(o, evidence=None)), "unbound"),
+    *((name, _without_proof(slot), "missing-proof") for name, slot in _BOUND_SLOTS),
+)
+
+
+def test_removal_matrix_covers_every_gate() -> None:
+    assert tuple(gate for gate, _, _ in _REMOVALS) == FIRST_MISSING_PROOF_ORDER
+
+
+@pytest.mark.parametrize(("gate", "remove", "code"), _REMOVALS, ids=[gate for gate, _, _ in _REMOVALS])
+def test_readiness_blocks_each_single_removed_proof(ready: Any, gate: str, remove: Any, code: str) -> None:
+    lane, opt_in = ready()
+    assert evaluate_production_readiness(lane, opt_in, now=NOW).allowed is True
+    decision = evaluate_production_readiness(*remove(lane, opt_in), now=NOW)
+    _assert_refused(decision, lane, opt_in, gate, code)
+
+
+@pytest.mark.parametrize(("gate", "slot"), _BOUND_SLOTS, ids=[gate for gate, _ in _BOUND_SLOTS])
+@pytest.mark.parametrize(
+    ("changes", "code"),
+    [
+        pytest.param({"recorded_at": NOW - _BOUND_MAX_AGE - 1}, "stale-proof", id="expired"),
+        pytest.param({"recorded_at": NOW + 1}, "stale-proof", id="future"),
+        pytest.param({"recorded_at": float(NOW)}, "stale-proof", id="float"),
+        pytest.param({"recorded_at": True}, "stale-proof", id="bool"),
+        pytest.param({"account": "wrong-account"}, "scope-mismatch", id="account"),
+        pytest.param({"head": "wrong-head"}, "scope-mismatch", id="head"),
+        pytest.param({"environment_fingerprint": "wrong-fingerprint"}, "scope-mismatch", id="fingerprint"),
+    ],
+)
+def test_readiness_binds_proof_freshness_and_scope(
+    ready: Any, gate: str, slot: str, changes: dict[str, object], code: str
+) -> None:
+    lane, opt_in = ready()
+    decision = evaluate_production_readiness(lane, _with_proof(opt_in, slot, **changes), now=NOW)
+    _assert_refused(decision, lane, opt_in, gate, code, "wrong-")
+
+
+def _with_receipt(opt_in: ProductionOptIn, *, extra: bool = False, **changes: Any) -> ProductionOptIn:
+    assert opt_in.proof_bundle is not None and opt_in.proof_bundle.served_profile is not None
+    original = opt_in.proof_bundle.served_profile.receipts[0]
+    receipt = replace(original, **changes)
+    return _with_proof(opt_in, "served_profile", receipts=(original, receipt) if extra else (receipt,))
+
+
+def _with_listing(opt_in: ProductionOptIn, **changes: object) -> ProductionOptIn:
+    assert opt_in.proof_bundle is not None and opt_in.proof_bundle.one_send_recovery is not None
+    listing = replace(opt_in.proof_bundle.one_send_recovery.listing, **changes)
+    return _with_proof(opt_in, "one_send_recovery", listing=listing)
+
+
+def _with_digests(opt_in: ProductionOptIn, archive: str, retained: str | None = None) -> ProductionOptIn:
+    retained = archive if retained is None else retained
+    return _with_proof(opt_in, "private_collection", archive_sha256=archive, retained_archive_sha256=retained)
+
+
+def _with_commits(pick: Any) -> Any:
+    return lambda lane, o: (replace(lane, commits=pick(o.checkout)), o)
+
+
+def _with_account_proof(**overrides: Any) -> Any:
+    def mutate(lane: Lane, opt_in: ProductionOptIn) -> tuple[Lane, ProductionOptIn]:
+        candidate = replace(opt_in.candidates[0], proof=_proof(**overrides))
+        opt_in.evidence.enroll(candidate, "login-7439")
+        return lane, replace(opt_in, candidates=(candidate,))
+    return mutate
+
+
+def _row_case(build: dict[str, Any], mutate: Any, gate: str, code: str, id: str) -> Any:
+    return pytest.param(build, mutate, gate, code, id=id)
+
+
+_PINNED = {"model_params": _PINNED_PARAMS}
+_REVISION, _PROTECTION, _BILLING, _SERVED, _COLLECTION, _RECOVERY, _CANCEL = FIRST_MISSING_PROOF_ORDER[3:]
+
+
+@pytest.mark.parametrize(
+    ("build", "mutate", "gate", "code"),
+    [
+        _row_case({}, _with_commits(lambda c: (c.trusted_base, c.head)), _REVISION, "lane-commits-mismatch",
+                  "commits-reversed"),
+        _row_case({}, _with_commits(lambda c: (c.head, "f" * 40)), _REVISION, "lane-commits-mismatch",
+                  "commits-foreign-sha"),
+        _row_case({}, lambda lane, o: (lane, replace(o, checkout=replace(o.checkout, head=o.checkout.trusted_base))),
+                  _REVISION, "checkout-mismatched", "checkout-head-mismatch"),
+        _row_case({}, _with_account_proof(paid_credits_blocked=False), _PROTECTION, "spend-unprotected",
+                  "spend-unprotected"),
+        _row_case({}, _with_account_proof(listing=[_row(included=False)]), _PROTECTION, "not-included",
+                  "not-included"),
+        *(
+            _row_case({}, lambda lane, o, c=changes: (lane, _with_proof(o, "billing", **c)), _BILLING,
+                      "billing-not-settled-zero", id)
+            for id, changes in (
+                ("unsettled", {"final": False}),
+                ("paid-category", {"category": "paid"}),
+                ("paid-debit", {"paid_credit_debit": 1}),
+                ("new-charges", {"new_charges": 1}),
+            )
+        ),
+        _row_case({}, lambda lane, o: (lane, _with_receipt(o, model=None)), _SERVED, "profile-not-qualified",
+                  "unattributed-receipt"),
+        _row_case({}, lambda lane, o: (lane, _with_receipt(o, extra=True, model="grok-4.6")), _SERVED,
+                  "profile-not-qualified", "extra-model-receipt"),
+        _row_case(_PINNED, lambda lane, o: (lane, _with_receipt(o, source="provider")), _SERVED,
+                  "profile-not-qualified", "pinned-params-provider-only"),
+        _row_case(_PINNED, lambda lane, o: (lane, _with_receipt(o, effort="effort=low,speed=fast")), _SERVED,
+                  "profile-not-qualified", "pinned-params-mismatched"),
+        *(
+            _row_case({}, lambda lane, o, a=archive, r=retained: (lane, _with_digests(o, a, r)), _COLLECTION,
+                      "collection-unverified", id)
+            for id, archive, retained in (
+                ("retained-mismatch", "a" * 64, "b" * 64),
+                ("short-sha", "a" * 63, None),
+                ("non-hex-sha", "z" * 64, None),
+                ("upper-case-sha", "A" * 64, None),
+            )
+        ),
+        *(
+            _row_case({}, lambda lane, o, c=changes: (lane, _with_proof(o, "private_collection", **c)), _COLLECTION,
+                      "collection-unverified", id)
+            for id, changes in (
+                ("summary-unverified", {"summary_verified": False}),
+                ("private-export-unverified", {"private_export_verified": False}),
+            )
+        ),
+        *(
+            _row_case({}, lambda lane, o, c=changes: (lane, _with_proof(o, "one_send_recovery", **c)), _RECOVERY,
+                      "recovery-unverified", id)
+            for id, changes in (
+                ("duplicate-send", {"duplicate_send": True}),
+                ("auto-retry", {"auto_retry": True}),
+                ("unreconciled", {"reconcile_verified": False}),
+            )
+        ),
+        *(
+            _row_case({}, lambda lane, o, c=changes: (lane, _with_listing(o, **c)), _RECOVERY, "absence-unproved", id)
+            for id, changes in (
+                ("limited-listing", {"limit": 50}),
+                ("truncated-listing", {"truncated": True}),
+                ("unpaged-listing", {"paged": False}),
+                ("non-exhausted-listing", {"exhausted": False}),
+            )
+        ),
+        *(
+            _row_case({}, lambda lane, o, c=changes: (lane, _with_proof(o, "unattended_cancellation", **c)), _CANCEL,
+                      "cancellation-unverified", id)
+            for id, changes in (
+                ("attended-only", {"attended_only": True}),
+                ("remote-terminal-unconfirmed", {"remote_terminal_confirmed": False}),
+                ("unattended-stop-unverified", {"unattended_stop_verified": False}),
+            )
+        ),
+    ],
+)
+def test_readiness_refuses_domain_corruption(
+    ready: Any, build: dict[str, Any], mutate: Any, gate: str, code: str
+) -> None:
+    lane, opt_in = ready(**build)
+    assert evaluate_production_readiness(lane, opt_in, now=NOW).allowed is True
+    decision = evaluate_production_readiness(*mutate(lane, opt_in), now=NOW)
+    _assert_refused(decision, lane, opt_in, gate, code)
+    assert decision.consumer_decision is None
+
+
+def test_readiness_refuses_swapped_profile(ready: Any, tmp_path: Path) -> None:
+    lane, opt_in = ready()
+    other = _candidate(tmp_path / "other", "personal-other")
+    opt_in.evidence.enroll(other, "login-other")
+    assert evaluate_production_readiness(lane, opt_in, now=NOW).allowed is True
+    swapped = replace(opt_in, candidates=(replace(opt_in.candidates[0], profile=other.profile),))
+    decision = evaluate_production_readiness(lane, swapped, now=NOW)
+    _assert_refused(decision, lane, swapped, _PROTECTION, "swapped-profile", "login-other")
+    assert decision.consumer_decision is None
+
+
+@pytest.mark.parametrize(
+    ("mutate", "gate", "code"),
+    [
+        pytest.param(lambda o: _PILOT_AUDIT, "trusted-opt-in", "pilot-pass-only", id="audit-as-opt-in"),
+        pytest.param(lambda o: replace(o, proof_bundle=_PILOT_AUDIT), _BILLING, "pilot-pass-only",
+                     id="audit-as-bundle"),
+        pytest.param(lambda o: replace(o, proof_bundle=ProductionProofBundle(pilot_report=_PILOT_AUDIT)), _BILLING,
+                     "pilot-pass-only", id="pilot-only-bundle"),
+        *(
+            pytest.param(
+                lambda o, s=slot: replace(
+                    o, proof_bundle=replace(o.proof_bundle, pilot_report=_PILOT_AUDIT, **{s: None})
+                ),
+                name, "missing-proof", id=f"pilot-fills-no-{name}",
+            )
+            for name, slot in _BOUND_SLOTS
+        ),
+        pytest.param(
+            lambda o: replace(o, enabled=False, proof_bundle=replace(o.proof_bundle, pilot_report=_PILOT_AUDIT)),
+            "trusted-opt-in", "opt-in-disabled", id="disabled-with-pilot",
+        ),
+    ],
+)
+def test_readiness_refuses_pilot_pass_alone(ready: Any, mutate: Any, gate: str, code: str) -> None:
+    lane, opt_in = ready()
+    with_pilot = replace(opt_in, proof_bundle=replace(opt_in.proof_bundle, pilot_report=_PILOT_AUDIT))
+    assert evaluate_production_readiness(lane, with_pilot, now=NOW).allowed is True
+    _assert_refused(evaluate_production_readiness(lane, mutate(opt_in), now=NOW), lane, opt_in, gate, code)
+
+
+_HELP_ONLY_REASONS = (
+    "incomplete-proof",
+    "missing-unattended-stop",
+    "unproved-private-input",
+    "unproved-remote-terminal-confirmation",
+    "unsupported-paging",
+)
+
+
+def _with_2_0_25_help(opt_in: ProductionOptIn, help_fixtures: HelpFixtures) -> ProductionOptIn:
+    return replace(
+        opt_in, help_fixtures=help_fixtures, cli_version=PINNED_CLI_VERSION,
+        capability_evidence=_evidence_for(PINNED_CLI_VERSION),
+    )
+
+
+@pytest.mark.parametrize(
+    "help_fixtures",
+    [pytest.param(_clap_help(), id="clap"), pytest.param(grok_cli_2_0_25_help(), id="legacy")],
+)
+@pytest.mark.parametrize(
+    ("model_params", "reasons", "rejected"),
+    [
+        pytest.param((), _HELP_ONLY_REASONS, (), id="bare-pin"),
+        pytest.param(
+            _PINNED_PARAMS,
+            tuple(sorted((*_HELP_ONLY_REASONS, "incompatible-requested-flags", "unsupported-pin-or-param"))),
+            ("--effort", "--speed"),
+            id="pinned-params",
+        ),
+    ],
+)
+def test_readiness_refuses_2_0_25_help_only(
+    ready: Any, help_fixtures: HelpFixtures, model_params: Any, reasons: tuple[str, ...], rejected: tuple[str, ...]
+) -> None:
+    assert capability_matrix_from_help(_clap_help()) == capability_matrix(grok_cli_2_0_25_help())
+    lane, opt_in = ready(model_params=model_params)
+    assert evaluate_production_readiness(lane, opt_in, now=NOW).allowed is True
+    decision = evaluate_production_readiness(lane, _with_2_0_25_help(opt_in, help_fixtures), now=NOW)
+    _assert_refused(decision, lane, opt_in, "cli-contract", "contract-unverified")
+    contract = decision.contract_decision
+    assert contract is not None and contract.status == "unverified"
+    assert contract.reasons == reasons
+    assert contract.rejected_flags == rejected
+    assert decision.resolved_pin == resolve_pin(lane, approved_models=opt_in.approved_models)
+
+
+@pytest.mark.parametrize("help_fixtures", MALFORMED_2_0_25_HELP)
+def test_readiness_refuses_malformed_2_0_25_help(ready: Any, help_fixtures: HelpFixtures) -> None:
+    assert capability_matrix_from_help(help_fixtures) is None
+    lane, opt_in = ready()
+    assert evaluate_production_readiness(lane, opt_in, now=NOW).allowed is True
+    decision = evaluate_production_readiness(lane, _with_2_0_25_help(opt_in, help_fixtures), now=NOW)
+    _assert_refused(decision, lane, opt_in, "cli-contract", "contract-unverified")
+    contract = decision.contract_decision
+    assert contract is not None and contract.matrix is None
+    assert contract.reasons == ("ambiguous-help",)
