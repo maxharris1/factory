@@ -1159,3 +1159,92 @@ def test_describe_reports_last_matched_run_without_spawning(tmp_path: Path) -> N
 def test_default_describe_version_is_unknown(tmp_path: Path) -> None:
     lifecycle, _log, _home = _make_lifecycle(tmp_path, {}, bind=False)
     assert lifecycle.describe(AGENT_ID) == AgentInfo("unknown", "grok-cli-unknown")
+
+
+XAI_KEY = "xai-" + "A" * 24
+UUID_RUN_ID = "123e4567-e89b-12d3-a456-426614174000"
+
+
+@pytest.mark.parametrize("run_id", ["session:example", "ghp_" + "a" * 24, XAI_KEY])
+def test_published_run_id_is_redacted_but_cli_uses_exact_id(tmp_path: Path, run_id: str) -> None:
+    scenario = _stop_scenario([{"get": _j(_item(run_id=run_id, status="completed")), "list": _j(_page([_item(run_id=run_id, status="completed")]))}])
+    lifecycle, log_path, _home = _make_lifecycle(tmp_path, scenario, bind=False)
+    lifecycle.register_run(BoundRun(agent_id=AGENT_ID, run_id=run_id, account=ACCOUNT))
+
+    outcome = lifecycle.stop_run(AGENT_ID)
+    assert outcome.status == "already-ended"
+    assert outcome.observation is not None and outcome.observation.reason == "matched"
+    assert ["cloud", "get", run_id, "--format", "json"] in _argvs(log_path)
+    for published in (outcome.observation.run_id, repr(outcome), repr(lifecycle.describe(AGENT_ID))):
+        assert run_id not in published
+
+
+@pytest.mark.parametrize("run_id", [RUN_ID, UUID_RUN_ID, UUID_RUN_ID.upper()])
+def test_ordinary_and_uuid_run_ids_stay_published(tmp_path: Path, run_id: str) -> None:
+    scenario = {"get": _j(_item(run_id=run_id)), "list": _j(_page([_item(run_id=run_id)]))}
+    lifecycle, _log, _home = _make_lifecycle(tmp_path, scenario, bind=False)
+    lifecycle.register_run(BoundRun(agent_id=AGENT_ID, run_id=run_id, account=ACCOUNT))
+    assert lifecycle.observe_run(AGENT_ID).run_id == run_id
+
+
+def test_provider_key_labels_never_reach_observation_or_describe(tmp_path: Path) -> None:
+    labels = {"machine": XAI_KEY, "cli_version": XAI_KEY, "served_model": "grok-" + XAI_KEY}
+    scenario = {"get": _j(_item(account=XAI_KEY, **labels)), "list": _j(_page([_item(account=XAI_KEY, **labels)]))}
+    lifecycle, _log, _home = _make_lifecycle(tmp_path, scenario, account=XAI_KEY)
+    obs = lifecycle.observe_run(AGENT_ID)
+    assert obs.reason == "matched"
+    assert (obs.machine, obs.cli_version, obs.served.model) == ("unknown", "unknown", None)
+    for published in (repr(obs), repr(lifecycle.describe(AGENT_ID))):
+        assert XAI_KEY not in published
+    with pytest.raises(ValueError):
+        GrokCliLifecycleConfig(cli_binary="grok", home=tmp_path, cli_version=XAI_KEY)
+
+
+@pytest.mark.parametrize("served_model", ["grok-auto", "grok-latest", "grok-unknown", "grok-default", "grok", "claude-auto"])
+def test_unresolved_served_model_is_unknown(tmp_path: Path, served_model: str) -> None:
+    labels = {"served_model": served_model}
+    lifecycle, _log, _home = _make_lifecycle(tmp_path, _labelled("running", labels, labels))
+    obs = lifecycle.observe_run(AGENT_ID)
+    assert obs.reason == "matched"
+    assert (obs.served.model, obs.served.model_status) == (None, "unknown")
+    with pytest.raises(ValueError):
+        RequestedProfile(model=served_model)
+
+
+@pytest.mark.parametrize("model", ["grok-4_7", "grok-4.7", "grok-code-fast-1", "claude-opus-5-5"])
+def test_resolved_model_slugs_are_requested_and_observed(tmp_path: Path, model: str) -> None:
+    labels = {"served_model": model}
+    requested = RequestedProfile(model=model, effort="high")
+    lifecycle, _log, _home = _make_lifecycle(tmp_path, _labelled("running", labels, labels), requested=requested)
+    obs = lifecycle.observe_run(AGENT_ID)
+    assert (obs.requested.model, obs.served.model, obs.served.model_status) == (model, model, "observed")
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        {"get": _raw(stderr="boom", exit_code=1), "list": _raw(json.dumps(_page([_item(**FULL_LABELS), None, _item(served_model="grok-3", served_effort="low")])))},
+        {"get": _j(_item()), "list": _j(_page([_item(status="paused", **FULL_LABELS)]))},
+        {"get": _j(_item(status="paused", **FULL_LABELS)), "list": _j(_page([_item()]))},
+        {"get": _raw(stderr="boom", exit_code=1), "list": _j(_page([_item(**FULL_LABELS), _item(run_id="o1"), _item(run_id="o2")]))},
+        {"get": _j(_item()), "list": _j(_page([_item(**FULL_LABELS)], "p2")), "list:p2": _raw("{not-json")},
+    ],
+    ids=["get-failed-list-malformed", "list-unrecognized", "get-unrecognized", "list-truncated", "list-page-2-malformed"],
+)
+def test_invalid_sources_carry_no_attribution(tmp_path: Path, scenario: dict[str, Any]) -> None:
+    lifecycle, _log, _home = _make_lifecycle(tmp_path, scenario, max_list_items=2)
+    obs = lifecycle.observe_run(AGENT_ID)
+    assert (obs.state, obs.reason) == ("active", "matched")
+    assert (obs.served, obs.activity_evidence, obs.execution_evidence, obs.machine, obs.cli_version) == (
+        ServedAttribution(), "unknown", "unknown", "unknown", "unknown"
+    )
+    assert lifecycle.describe(AGENT_ID) == AgentInfo("unknown", "grok-cli-unknown")
+
+
+def test_valid_list_record_still_attributes_when_get_is_unlabelled(tmp_path: Path) -> None:
+    scenario = {"get": _j(_item()), "list": _j(_page([_item(**FULL_LABELS)]))}
+    lifecycle, _log, _home = _make_lifecycle(tmp_path, scenario)
+    obs = lifecycle.observe_run(AGENT_ID)
+    assert (obs.served, obs.machine, obs.cli_version) == (
+        ServedAttribution("grok-4.7", "high", "observed", "observed"), "gce-runner-1", "1.4.0"
+    )
