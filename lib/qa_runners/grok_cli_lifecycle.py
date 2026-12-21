@@ -1473,6 +1473,7 @@ class GrokCliLifecycle:
         if self._config.work_root is not None:
             persisted = replace(bound, account=_publish_account(bound.account))
             self._write_state_entry(_LoadedState(PersistedRunState(persisted), _sha256_hex(bound.account)))
+            return
         self._bindings[bound.agent_id] = bound
         self._described.pop(bound.agent_id, None)
         self._binding_versions[bound.agent_id] = self._binding_versions.get(bound.agent_id, 0) + 1
@@ -1638,35 +1639,46 @@ class GrokCliLifecycle:
     def status(self, agent_id: str) -> AgentStatus:
         return "ended" if self.observe_run(agent_id).state == "ended" else "running"
 
+    def _persist_stop(self, target: _BoundTarget, outcome: StopOutcome) -> None:
+        if target.snapshot is not None:
+            self._persist_bound(target.snapshot, lambda state: replace(state, stop=outcome))
+
     def stop_run(self, agent_id: str, *, attended_receipt: AttendedStopReceipt | None = None) -> StopOutcome:
+        target = self._resolve_binding(agent_id)
         assessment = assess_capability(self.probe_capabilities(), attended_receipt=attended_receipt)
         if not assessment.unattended_capable or assessment.stop_command is None:
-            return StopOutcome("refused", False, False, ", ".join(assessment.refusal_reasons), None, False)
+            outcome = StopOutcome("refused", False, False, ", ".join(assessment.refusal_reasons), None, False)
+            if target is not None:
+                self._persist_stop(target, outcome)
+            return outcome
 
-        target = self._resolve_binding(agent_id)
         if target is None:
             unbound = RunObservation("unknown", "unbound-run", "", "", "unknown")
             return StopOutcome("unconfirmed", False, False, "unbound-run", unbound, False)
 
         pre, target = self._observe_binding(target)
         if pre.state == "ended":
-            return StopOutcome("already-ended", True, False, "already-ended", pre, False)
-        if pre.state == "conflicting" or pre.reason in _PRECHECK_SKIP_STOP_REASONS:
-            return StopOutcome("unconfirmed", False, False, pre.reason, pre, False)
-
-        ack = _parse_stop_ack(
-            _run_cli(self._config, (*assessment.stop_command, target.bound.run_id, *CLI_FORMAT_ARGS)),
-            target.bound,
-            account_sha256=target.account_sha256,
-        )
-
-        for _ in range(self._config.confirm_polls):
-            post, target = self._observe_binding(target)
+            outcome = StopOutcome("already-ended", True, False, "already-ended", pre, False)
+        elif pre.state == "conflicting" or pre.reason in _PRECHECK_SKIP_STOP_REASONS:
+            outcome = StopOutcome("unconfirmed", False, False, pre.reason, pre, False)
+        else:
+            ack = _parse_stop_ack(
+                _run_cli(self._config, (*assessment.stop_command, target.bound.run_id, *CLI_FORMAT_ARGS)),
+                target.bound,
+                account_sha256=target.account_sha256,
+            )
+            for _ in range(self._config.confirm_polls):
+                post, target = self._observe_binding(target)
+                if post.state == "ended" or post.reason in _CONFIRM_STOP_EARLY_REASONS:
+                    break
             if post.state == "ended":
-                return StopOutcome("confirmed", True, ack.acknowledged, "confirmed", post, True)
-            if post.reason in _CONFIRM_STOP_EARLY_REASONS:
-                break
-        return StopOutcome("unconfirmed", False, ack.acknowledged, _unconfirmed_stop_reason(post, ack), post, True)
+                outcome = StopOutcome("confirmed", True, ack.acknowledged, "confirmed", post, True)
+            else:
+                reason = _unconfirmed_stop_reason(post, ack)
+                outcome = StopOutcome("unconfirmed", False, ack.acknowledged, reason, post, True)
+
+        self._persist_stop(target, outcome)
+        return outcome
 
     def stop(self, agent_id: str, *, attended_receipt: AttendedStopReceipt | None = None) -> None:
         outcome = self.stop_run(agent_id, attended_receipt=attended_receipt)
