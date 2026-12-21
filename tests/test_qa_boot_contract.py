@@ -1,0 +1,478 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import sys
+import time
+import urllib.error
+import urllib.request
+from contextlib import suppress
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+import pytest
+
+from lib.brief import qa as qa_brief, render_qa_brief
+from lib.brief.qa import BOOT_PROBE_SLOTS, WORKTREE, LaneFacts, LaneKind, _probe_folder
+from lib.qa_cloud import _startup_receipt
+from lib.qa_lane_progress import Milestone
+from tests.procs import alive
+from tests.regenerate_brief_snapshots import QA_FACTS
+from tests.test_qa_brief import (
+    _clone_without_remotes,
+    _gone,
+    _lane_row,
+    _v4_stranger,
+    _with_startup,
+    brief_block,
+    free_port,
+    recording_env,
+    run_script,
+)
+
+DELETION_COMMAND = re.compile(r"\b(?:rm|rmdir|unlink|mv|truncate)\b|(?<!\w)-delete\b")
+
+_LOOPBACK_SERVER = (
+    "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+    "import signal, sys\n"
+    "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+    "class H(BaseHTTPRequestHandler):\n"
+    "    def do_GET(self):\n"
+    "        self.send_response(200)\n"
+    "        self.send_header('Content-Length', '2')\n"
+    "        self.end_headers()\n"
+    "        self.wfile.write(b'ok')\n"
+    "    def log_message(self, *args): pass\n"
+    "HTTPServer.allow_reuse_address = True\n"
+    "HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n"
+)
+
+_FAKE_NPM = (
+    "#!/bin/bash\n"
+    'case "$1 $2" in\n'
+    '  "run qa:boot")\n'
+    '    echo boot >> "$NPM_LOG"\n'
+    '    echo $$ > "$SERVER_PID"\n'
+    '    exec "$PYTHON" "$SERVER_SCRIPT" "$PORT"\n'
+    "    ;;\n"
+    '  "run qa:doctor")\n'
+    '    echo doctor >> "$NPM_LOG"\n'
+    '    exec "$PYTHON" -c '
+    "'import sys, urllib.request; sys.exit(0 if urllib.request.urlopen(sys.argv[1], timeout=5).status == 200 else 1)' "
+    '"$BASE_URL"\n'
+    "    ;;\n"
+    "  *)\n"
+    '    echo "unexpected npm call: $*" >&2\n'
+    "    exit 2\n"
+    "    ;;\n"
+    "esac\n"
+)
+
+
+@dataclass(frozen=True)
+class ReportedFixture:
+    clone: Path
+    sha: str
+    facts: LaneFacts
+    paths: dict[str, Path]
+    env: dict[str, str]
+    swarm: Path
+    worktree: Path
+    npm_log: Path
+    server_pid: Path
+
+    def probe_dir(self) -> Path:
+        return self.swarm / f"probe-{self.facts.run_id}-{self.facts.lane}-{self.facts.attempt}"
+
+    def startup_dir(self) -> Path:
+        return self.swarm / f"startup-{self.facts.lane}"
+
+    def _recorded_pids(self) -> list[int]:
+        pids: list[int] = []
+        for path in (self.startup_dir() / "owner", self.server_pid):
+            if not path.exists():
+                continue
+            lines = path.read_text().splitlines()
+            raw = lines[1] if path.name == "owner" and len(lines) >= 2 else (lines[0] if lines else "")
+            if raw.isdigit() and int(raw) not in pids:
+                pids.append(int(raw))
+        return pids
+
+    def cleanup_server(self) -> int | None:
+        pids = self._recorded_pids()
+        my_pgid = os.getpgid(0)
+        for pid in pids:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                with suppress(ProcessLookupError, PermissionError):
+                    pgid = os.getpgid(pid)
+                    if pgid != my_pgid:
+                        os.killpg(pgid, sig)
+                    else:
+                        os.kill(pid, sig)
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(pid, sig)
+                if _gone(pid):
+                    break
+        return pids[0] if pids else None
+
+    def read_server_pid(self) -> int | None:
+        pids = self._recorded_pids()
+        return pids[0] if pids else None
+
+
+def make_reported_fixture(
+    tmp_path: Path, *, kind: LaneKind = "head", port: int | None = None,
+) -> ReportedFixture:
+    clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
+    listen_port = free_port() if port is None else port
+    base_url = f"http://127.0.0.1:{listen_port}/"
+    facts = _with_startup(
+        kind=kind,
+        commit=sha,
+        base_commit=sha,
+        verify=None,
+        lane_config=replace(
+            QA_FACTS.lane_config,
+            boot="npm run qa:boot",
+            doctor=("npm run qa:doctor",),
+            recover=None,
+            base_url=base_url,
+        ),
+    )
+    env = recording_env(tmp_path)
+    bin_dir = tmp_path / "bin"
+    server_script = tmp_path / "server.py"
+    server_script.write_text(_LOOPBACK_SERVER)
+    npm = bin_dir / "npm"
+    npm.write_text(_FAKE_NPM)
+    npm.chmod(0o755)
+    npm_log = tmp_path / "npm.log"
+    server_pid = tmp_path / "server.pid"
+    env.update({
+        "PYTHON": sys.executable,
+        "SERVER_SCRIPT": str(server_script),
+        "PORT": str(listen_port),
+        "BASE_URL": base_url,
+        "NPM_LOG": str(npm_log),
+        "SERVER_PID": str(server_pid),
+    })
+    swarm = tmp_path / "swarm"
+    worktree = tmp_path / "wt"
+    paths = {f"/tmp/swarm-{facts.pr}": swarm, WORKTREE: worktree}
+    return ReportedFixture(
+        clone=clone, sha=sha, facts=facts, paths=paths, env=env,
+        swarm=swarm, worktree=worktree, npm_log=npm_log, server_pid=server_pid,
+    )
+
+
+@pytest.mark.parametrize("kind", ["head", "base-check", "regression"])
+def test_reported_fixture_boot_needs_no_deletion(kind: LaneKind) -> None:
+    facts = _with_startup(
+        kind=kind,
+        verify=None,
+        lane_config=replace(
+            QA_FACTS.lane_config,
+            boot="npm run qa:boot",
+            doctor=("npm run qa:doctor",),
+            recover=None,
+            base_url="http://127.0.0.1:4173/",
+        ),
+    )
+    claude = brief_block(render_qa_brief(facts, "claude-cloud"), "Boot")
+    cursor = brief_block(render_qa_brief(facts, "cursor-cloud"), "Boot")
+    assert claude == cursor
+    assert not DELETION_COMMAND.search(claude), claude
+    expected_probe = f"/tmp/swarm-{facts.pr}/probe-{facts.run_id}-{facts.lane}-{facts.attempt}"
+    assert _probe_folder(facts) == expected_probe
+    assert expected_probe in claude
+
+
+def test_reported_fixture_receipts_keep_checkout_boot_ready_doctor_order(tmp_path: Path) -> None:
+    if not (shutil.which("ss") or shutil.which("lsof")):
+        pytest.skip("no listener backend here")
+    fixture = make_reported_fixture(tmp_path)
+    brief = render_qa_brief(fixture.facts, "claude-cloud")
+    script = "\n".join((
+        brief_block(brief, "Exact commit"),
+        f"cd {WORKTREE}",
+        brief_block(brief, "Boot"),
+        brief_block(brief, "Health check"),
+        brief_block(brief, "Health check", 1),
+    ))
+    pid: int | None = None
+    try:
+        proc = run_script(script, fixture.clone, fixture.paths, env=fixture.env, timeout=30)
+        assert proc.returncode == 0, proc.stderr
+        assert re.search(r"^boot_seconds=\d+$", proc.stdout, re.M), proc.stdout
+        phases = ["checkout-start", "checkout", "boot", "ready", "doctor-passed"]
+        assert (tmp_path / "posted").read_text().splitlines() == phases
+        assert fixture.npm_log.read_text().splitlines() == ["boot", "doctor"]
+        assert sorted(p.name for p in fixture.startup_dir().iterdir()) == sorted(
+            ["boot.log", "owner", *(f"{phase}.json" for phase in phases)]
+        )
+        assert (fixture.probe_dir() / "0").is_dir()
+        pid = fixture.read_server_pid()
+        assert pid is not None and alive(pid)
+    finally:
+        fixture.cleanup_server()
+    assert pid is not None and _gone(pid)
+
+
+@pytest.mark.parametrize("case", ["file-in-the-way", "slots-used-up"])
+def test_unclaimable_probe_state_blocks_before_launch(tmp_path: Path, case: str) -> None:
+    fixture = make_reported_fixture(tmp_path)
+    fixture.worktree.mkdir()
+    probe_dir = fixture.probe_dir()
+    probe_dir.parent.mkdir(parents=True, exist_ok=True)
+    if case == "file-in-the-way":
+        probe_dir.write_text("not a directory")
+    else:
+        for slot in range(BOOT_PROBE_SLOTS):
+            (probe_dir / str(slot)).mkdir(parents=True)
+
+    block = brief_block(render_qa_brief(fixture.facts, "claude-cloud"), "Boot")
+    try:
+        proc = run_script(block, fixture.worktree, fixture.paths, env=fixture.env, errexit=False, timeout=20)
+        assert proc.returncode == 1, proc
+        assert "boot_seconds" not in proc.stdout
+        assert not fixture.npm_log.exists()
+        assert not (fixture.startup_dir() / "owner").exists()
+        assert not (tmp_path / "posted").exists()
+    finally:
+        fixture.cleanup_server()
+
+
+def test_boot_never_run_leaves_no_ready_milestone(tmp_path: Path) -> None:
+    fixture = make_reported_fixture(tmp_path)
+    brief = render_qa_brief(fixture.facts, "claude-cloud")
+    exact = run_script(brief_block(brief, "Exact commit"), fixture.clone, fixture.paths, env=fixture.env, timeout=20)
+    assert exact.returncode == 0, exact.stderr
+
+    posted = (tmp_path / "posted").read_text().splitlines()
+    assert posted == ["checkout-start", "checkout"]
+    assert not fixture.npm_log.exists()
+    assert not (fixture.startup_dir() / "owner").exists()
+    assert not (fixture.startup_dir() / "boot.json").exists()
+    assert not (fixture.startup_dir() / "ready.json").exists()
+
+    row = _lane_row(fixture.facts)
+    milestones = [
+        _startup_receipt((tmp_path / f"posted.{phase}.json").read_bytes(), row, phase)
+        for phase in posted
+    ]
+    assert milestones == [Milestone.CHECKOUT_STARTED, Milestone.CHECKOUT_DONE]
+    assert all(m is not None and m < Milestone.APP_READY for m in milestones)
+
+
+def test_noclobber_refuses_foreign_listener_and_allows_clean_rerun(tmp_path: Path) -> None:
+    if not (shutil.which("ss") or shutil.which("lsof")):
+        pytest.skip("no listener backend here")
+    occupied_dir = tmp_path / "occupied"
+    occupied_dir.mkdir()
+    with _v4_stranger() as occupied_port:
+        occupied = make_reported_fixture(occupied_dir, port=occupied_port)
+        occupied.worktree.mkdir()
+        block = "set -C\n" + brief_block(render_qa_brief(occupied.facts, "claude-cloud"), "Boot")
+        refused = run_script(block, occupied.worktree, occupied.paths, env=occupied.env, errexit=False, timeout=20)
+        with urllib.request.urlopen(occupied.facts.lane_config.base_url, timeout=5) as response:
+            assert response.status == 200
+        assert refused.returncode == 1, refused
+        assert "already answers" in refused.stderr
+        assert "boot_seconds" not in refused.stdout
+        assert not occupied.npm_log.exists()
+        assert not (occupied.startup_dir() / "owner").exists()
+        assert (occupied_dir / "posted").read_text().splitlines() == ["boot"]
+        assert json.loads((occupied_dir / "posted.boot.json").read_bytes())["outcome"] == "refused"
+
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    clean = make_reported_fixture(clean_dir)
+    clean.worktree.mkdir()
+    flag = clean_dir / "healthy"
+    facts = replace(
+        clean.facts,
+        lane_config=replace(clean.facts.lane_config, doctor=(f"test -f {flag}",)),
+    )
+    block = "set -C\n" + brief_block(render_qa_brief(facts, "claude-cloud"), "Boot")
+    try:
+        first = run_script(block, clean.worktree, clean.paths, env=clean.env, errexit=False, timeout=30)
+        assert first.returncode == 0, first
+        pid1 = clean.read_server_pid()
+        assert pid1 is not None and alive(pid1)
+        rerun = run_script(block, clean.worktree, clean.paths, env=clean.env, errexit=False, timeout=30)
+        assert rerun.returncode == 0 and "reused" not in rerun.stdout, rerun
+        pid2 = clean.read_server_pid()
+        assert pid2 is not None and pid2 != pid1 and _gone(pid1) and alive(pid2)
+        assert (clean.startup_dir() / "owner").read_text().splitlines()[1] == str(pid2)
+    finally:
+        clean.cleanup_server()
+
+
+@pytest.mark.parametrize("shell", ["bash", "sh"])
+@pytest.mark.parametrize("stage", ["before-launch", "after-launch"])
+def test_probe_scratch_refusal_inside_answers_fails_closed(tmp_path: Path, shell: str, stage: str) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("requires non-root to enforce read-only file permissions")
+    if not (shutil.which("ss") or shutil.which("lsof")):
+        pytest.skip("no listener backend here")
+    fixture = make_reported_fixture(tmp_path)
+    fixture.worktree.mkdir()
+    block = brief_block(render_qa_brief(fixture.facts, "claude-cloud"), "Boot")
+    if stage == "before-launch":
+        block = block.replace(
+            "if answers; then",
+            ': >"$R/answer"; chmod 0444 "$R/answer"\nif answers; then',
+            1,
+        )
+    else:
+        block = block.replace(
+            "while :; do",
+            'while [ ! -s "$SERVER_PID" ]; do sleep 0.05; done; chmod 0444 "$R/answer"\nwhile :; do',
+            1,
+        )
+    try:
+        proc = run_script(block, fixture.worktree, fixture.paths, env=fixture.env, errexit=False, timeout=20, shell=shell)
+        assert proc.returncode == 1, proc
+        assert "boot_seconds" not in proc.stdout
+        assert not (fixture.startup_dir() / "owner").exists()
+        posted = (tmp_path / "posted").read_text().splitlines() if (tmp_path / "posted").exists() else []
+        assert "ready" not in posted
+        if stage == "before-launch":
+            assert not fixture.npm_log.exists()
+            assert posted == []
+        else:
+            pid = fixture.read_server_pid()
+            assert pid is not None and _gone(pid)
+            assert posted == ["boot"]
+    finally:
+        for p in fixture.probe_dir().rglob("answer"):
+            p.chmod(0o644)
+        fixture.cleanup_server()
+
+
+@pytest.mark.parametrize("shell", ["bash", "sh"])
+def test_late_start_after_launch_refusal_stops_child_and_allows_clean_boot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shell: str,
+) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("requires non-root to enforce read-only file permissions")
+    if not (shutil.which("ss") or shutil.which("lsof")):
+        pytest.skip("no listener backend here")
+    monkeypatch.setattr(qa_brief, "BOOT_WAIT_SECONDS", 5)
+    fixture = make_reported_fixture(tmp_path)
+    fixture.worktree.mkdir()
+    setsid = tmp_path / "bin" / "setsid"
+    setsid.write_text(f'#!/bin/sh\nsleep 1.5\nexec {shutil.which("setsid")} "$@"\n')
+    setsid.chmod(0o755)
+    block = brief_block(render_qa_brief(fixture.facts, "claude-cloud"), "Boot")
+    refused_block = block.replace("while :; do", 'chmod 0444 "$R/answer"\nwhile :; do', 1)
+    try:
+        proc = run_script(
+            refused_block, fixture.worktree, fixture.paths, env=fixture.env, errexit=False, timeout=20, shell=shell,
+        )
+        assert proc.returncode == 1, proc
+        assert "boot_seconds" not in proc.stdout
+        assert not (fixture.startup_dir() / "owner").exists()
+        assert (tmp_path / "posted").read_text().splitlines() == ["boot"]
+
+        time.sleep(2.0)
+        assert not fixture.server_pid.exists()
+        with pytest.raises(urllib.error.URLError):
+            urllib.request.urlopen(fixture.facts.lane_config.base_url, timeout=1)
+
+        setsid.unlink()
+        retry = run_script(
+            block, fixture.worktree, fixture.paths, env=fixture.env, errexit=False, timeout=20, shell=shell,
+        )
+        assert retry.returncode == 0, retry
+        assert re.search(r"^boot_seconds=\d+$", retry.stdout, re.M), retry.stdout
+        with urllib.request.urlopen(fixture.facts.lane_config.base_url, timeout=5) as response:
+            assert response.status == 200
+        pid = fixture.read_server_pid()
+        assert pid is not None and alive(pid)
+    finally:
+        for p in fixture.probe_dir().rglob("answer"):
+            p.chmod(0o644)
+        fixture.cleanup_server()
+
+
+def test_failed_boot_command_stops_leaked_background_child(tmp_path: Path) -> None:
+    if not (shutil.which("ss") or shutil.which("lsof")):
+        pytest.skip("no listener backend here")
+    fixture = make_reported_fixture(tmp_path)
+    fixture.worktree.mkdir()
+    leaky_facts = replace(
+        fixture.facts,
+        lane_config=replace(
+            fixture.facts.lane_config,
+            boot='"$PYTHON" "$SERVER_SCRIPT" "$PORT" & echo $! > "$SERVER_PID"; exit 1',
+        ),
+    )
+    leaky_block = brief_block(render_qa_brief(leaky_facts, "claude-cloud"), "Boot")
+    clean_block = brief_block(render_qa_brief(fixture.facts, "claude-cloud"), "Boot")
+    try:
+        failed = run_script(leaky_block, fixture.worktree, fixture.paths, env=fixture.env, errexit=False, timeout=20)
+        assert failed.returncode == 1 and "the boot command failed" in failed.stderr, failed
+        pid = fixture.read_server_pid()
+        assert pid is not None and _gone(pid)
+        assert not (fixture.startup_dir() / "owner").exists()
+
+        fixture.server_pid.unlink()
+        retry = run_script(clean_block, fixture.worktree, fixture.paths, env=fixture.env, errexit=False, timeout=20)
+        assert retry.returncode == 0, retry
+        restarted = fixture.read_server_pid()
+        assert restarted is not None and alive(restarted)
+    finally:
+        fixture.cleanup_server()
+
+
+@pytest.mark.parametrize("shell", ["bash", "sh"])
+@pytest.mark.parametrize("case", ["invalidation", "replacement"])
+def test_unwritable_owner_prevents_readiness(tmp_path: Path, shell: str, case: str) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("requires non-root to enforce read-only file permissions")
+    if not (shutil.which("ss") or shutil.which("lsof")):
+        pytest.skip("no listener backend here")
+    fixture = make_reported_fixture(tmp_path)
+    fixture.worktree.mkdir()
+    healthy_flag = tmp_path / "healthy"
+    facts = replace(
+        fixture.facts,
+        lane_config=replace(fixture.facts.lane_config, doctor=(f"test -f {healthy_flag}",)),
+    )
+    block = brief_block(render_qa_brief(facts, "claude-cloud"), "Boot")
+    owner = fixture.startup_dir() / "owner"
+    try:
+        if case == "invalidation":
+            first = run_script(block, fixture.worktree, fixture.paths, env=fixture.env, timeout=30, shell=shell)
+            assert first.returncode == 0, first
+            pid1 = fixture.read_server_pid()
+            assert pid1 is not None and alive(pid1)
+            owner_before = owner.read_bytes()
+            owner.chmod(0o444)
+            second = run_script(block, fixture.worktree, fixture.paths, env=fixture.env, errexit=False, timeout=20, shell=shell)
+            assert second.returncode == 1, second
+            assert "boot_seconds" not in second.stdout
+            assert _gone(pid1)
+            assert fixture.npm_log.read_text().splitlines() == ["boot"]
+            assert (tmp_path / "posted").read_text().splitlines() == ["boot", "ready"]
+            assert owner.read_bytes() == owner_before
+        else:
+            owner.parent.mkdir(parents=True, exist_ok=True)
+            stale = f"{facts.run_id} {facts.lane} 0 {facts.commit}\n999999\n".encode()
+            owner.write_bytes(stale)
+            owner.chmod(0o444)
+            proc = run_script(block, fixture.worktree, fixture.paths, env=fixture.env, errexit=False, timeout=20, shell=shell)
+            assert proc.returncode == 1, proc
+            assert "boot_seconds" not in proc.stdout
+            assert (tmp_path / "posted").read_text().splitlines() == ["boot"]
+            assert owner.read_bytes() == stale
+            pid = int(fixture.server_pid.read_text().strip())
+            assert _gone(pid)
+    finally:
+        if owner.exists():
+            owner.chmod(0o644)
+        fixture.cleanup_server()

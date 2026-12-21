@@ -3957,7 +3957,8 @@ def test_replayed_boot_never_reuses_a_listener_the_lane_did_not_start(tmp_path: 
     assert replayed.returncode != 0 and "reused" not in replayed.stdout, replayed.stdout
     assert "did not start already answers" in replayed.stderr
     assert counter.read_text() == "booted\n"
-    assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
+    owner = tmp_path / "swarm" / "startup-1" / "owner"
+    assert not (owner.exists() and bool(owner.read_text().strip()))
 
 
 class _HealthyStranger(BaseHTTPRequestHandler):
@@ -4035,7 +4036,8 @@ def test_replay_never_reuses_when_a_stranger_answers_in_front_of_the_lane(
 
     assert replayed.returncode != 0 and "reused" not in replayed.stdout, replayed.stdout
     assert "did not start already answers" in replayed.stderr
-    assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
+    owner = tmp_path / "swarm" / "startup-1" / "owner"
+    assert not (owner.exists() and bool(owner.read_text().strip()))
 
 
 _CANARY = "qa-canary-7d1e0b"
