@@ -69,8 +69,9 @@ from lib.qa_evidence import (
     record_evidence_dir, recycle, run_dir, stored, verdict_checkpoint,
 )
 from lib.qa_lane_progress import (
-    BRIEF_REFUSED, CONFIRMED_STOP_REPLY_CLASSES, POLL_MISSED, Attempt, BuildRole, ClosingStatus, FinalOutcome,
-    HeartbeatOffer, HeartbeatRead, LaneProgress, LaunchFailureClass, Milestone, ObservationRecord, ProgressRecorder, ProviderState, ReadTally,
+    BRIEF_REFUSED, CONFIRMED_STOP_REPLY_CLASSES, POLL_MISSED, Attempt, BuildRole, CheckoutChecks, ChecksState,
+    ClosingStatus, FinalOutcome, HeartbeatOffer, HeartbeatRead, LaneProgress, LaunchFailureClass, Milestone,
+    ObservationRecord, ProgressRecorder, ProviderState, ReadTally,
     StartupOffer, StopReply, diagnose, fold_read, last_evidence_at, provider_state, start_class, startup_evidence,
 )
 from lib.qa_runner_policy import MIXED_POLICY_SCHEME, mixed_lane, parse_assignment_record
@@ -88,9 +89,9 @@ from lib.qa_runners.gemini_trial import (
     NEON_LOW, PROVIDER as GEMINI_TRIAL_RUNNER, GeminiTrialRunner, stop_profile, teardown_refusal,
 )
 from lib.qa_storage import (
-    BUNDLE_NAME, CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, HEARTBEAT_CAP, HEARTBEAT_DIR, LIVE_DIR, RESULT_NAME,
-    STARTUP_DIR, STARTUP_PHASES, STARTUP_RECEIPT_CAP, UPLOAD_LAUNCH_ALLOWANCE, Heartbeat, LaneLinks, Storage,
-    StorageError, StoredObject, lane_prefix, links_for_lane, pack_key, parse_heartbeat, run_prefix,
+    BUNDLE_NAME, CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, CHECKS_PHASE, HEARTBEAT_CAP, HEARTBEAT_DIR, LIVE_DIR,
+    RESULT_NAME, STARTUP_DIR, STARTUP_PHASES, STARTUP_RECEIPT_CAP, UPLOAD_LAUNCH_ALLOWANCE, Heartbeat, LaneLinks,
+    Storage, StorageError, StoredObject, lane_prefix, links_for_lane, pack_key, parse_heartbeat, run_prefix,
 )
 from lib.role_context import KnowledgeContext, read_knowledge
 
@@ -1884,6 +1885,7 @@ class QaWorker:
         stop_reply: StopReply | None = None, stop_reply_repeat: bool = False,
         launch_failure: LaunchFailureClass | None = None, provider: ProviderState | None = None,
         heartbeat: Heartbeat | None = None, startup_offer: StartupOffer | None = None,
+        checks: ChecksState | None = None, checks_receipt: CheckoutChecks | None = None,
     ) -> LaneProgress | None:
         attempt = Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
         if milestone is not None and now is None:
@@ -1903,6 +1905,11 @@ class QaWorker:
             elif startup_offer is not None:
                 result = recorder.record_startup_offer(
                     attempt, startup_offer, activity_observable=observable, observer=observer,
+                    launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
+                )
+            elif checks is not None:
+                result = recorder.record_checks(
+                    attempt, checks, checks_receipt, activity_observable=observable, observer=observer,
                     launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
                 )
             elif heartbeat is not None:
@@ -1955,6 +1962,7 @@ class QaWorker:
         stop_reply: StopReply | None = None, stop_reply_repeat: bool = False,
         launch_failure: LaunchFailureClass | None = None, provider: ProviderState | None = None,
         heartbeat: Heartbeat | None = None, startup_offer: StartupOffer | None = None,
+        checks: ChecksState | None = None, checks_receipt: CheckoutChecks | None = None,
     ) -> LaneProgress | None:
         recorder = self.progress
         if row.runner == LOCAL_DOCKER_RUNNER or recorder is None or isinstance(recorder, _ProgressDefault):
@@ -1964,6 +1972,7 @@ class QaWorker:
                 recorder, row, milestone, now, unavailable=unavailable, pool_member=pool_member,
                 stop_reply=stop_reply, stop_reply_repeat=stop_reply_repeat,
                 launch_failure=launch_failure, provider=provider, heartbeat=heartbeat, startup_offer=startup_offer,
+                checks=checks, checks_receipt=checks_receipt,
             )
 
     def _load_observation(self, row: LaneRow) -> ObservationRecord | None:
@@ -1988,6 +1997,7 @@ class QaWorker:
         evidence = last_evidence_at(progress)
         intervals += f" start={start_class(progress)} last_evidence={'unknown' if evidence is None else _utc(evidence)}"
         observation = self._load_observation(row)
+        intervals += f" {_checks_summary(progress, self._plans.get(row.run_id))}"
         intervals += f" evidence={startup_evidence(progress, observation)} startup={progress.startup_offer}"
         self.log(
             f"qa lane {row.lane_no} of {row.run_id} attempt {row.attempt}: stalled at {diagnosis.stage}; {intervals}"
@@ -2683,6 +2693,8 @@ class QaWorker:
             if recovered and not adopted:
                 self._attribute_build(row, "launch")
             startup = "unknown" if adopted else _startup_observation(runner, links, omitted_for_cap=startup_omitted)
+            if not adopted and _checks_participating(plan, runner) and not _has_checks_link(links):
+                self._progress(row, checks="not-offered")
             self._progress(row, startup_offer=startup)
             offer = "unknown" if adopted else _heartbeat_offer(runner, links)
             self._save_observation(row, lambda recorder, attempt: recorder.record_heartbeat_offer(attempt, offer))
@@ -2891,11 +2903,13 @@ class QaWorker:
     def _lane(self, plan: RunPlan, row: LaneRow, runner: str) -> tuple[Lane, LaneLinks, bool]:
         exploration = qa_exploration.config(plan.detail.exploration)
         scenarios, manifest, offer = self._lane_inputs(plan, row, runner, exploration)
+        include_checks = _checks_participating(plan, runner)
         links = links_for_lane(
             row.run_id, row.lane_no, pack_ids(scenarios), plan.qa.timeout_minutes * 60,
             storage=self.storage(plan.repo), repo=plan.repo,
             scenario_ids=() if runner == LOCAL_DOCKER_RUNNER else [s.id for s in scenarios],
             include_startup=runner != LOCAL_DOCKER_RUNNER,
+            include_checks=include_checks,
             attempt=row.attempt if runner == CLAUDE_CLOUD_RUNNER else None,
         )
         facts = LaneFacts(
@@ -2929,14 +2943,19 @@ class QaWorker:
         brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
         startup_omitted = False
         if runner == CLAUDE_CLOUD_RUNNER:
-            for fallback in ({"heartbeat": None}, {"heartbeat": None, "startup": ()}):
+            without_checks = replace(links, startup=tuple(s for s in links.startup if s.phase != CHECKS_PHASE))
+            for smaller in (
+                *((without_checks,) if include_checks else ()),
+                replace(without_checks, heartbeat=None),
+                replace(without_checks, heartbeat=None, startup=()),
+            ):
                 try:
                     check_brief(brief)
                     break
                 except BriefTooLarge:
-                    if "startup" in fallback and links.startup:
+                    if links.startup and not smaller.startup:
                         startup_omitted = True
-                    links = replace(links, **fallback)
+                    links = smaller
                     facts = replace(facts, links=links)
                     brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
         return Lane(
@@ -5897,6 +5916,28 @@ def _startup_observation(runner: str, links: LaneLinks, *, omitted_for_cap: bool
     if links.startup:
         return "requested"
     return "omitted:argument-cap" if omitted_for_cap else "not-offered"
+
+
+def _checks_participating(plan: RunPlan, runner: str) -> bool:
+    required = plan.qa.lane.prerequisites
+    return runner != LOCAL_DOCKER_RUNNER and bool(required.executables or required.boot_files)
+
+
+def _has_checks_link(links: LaneLinks) -> bool:
+    return any(link.phase == CHECKS_PHASE for link in links.startup)
+
+
+def _checks_summary(progress: LaneProgress, plan: RunPlan | None) -> str:
+    receipt = progress.checks_receipt
+    if receipt is not None:
+        return (
+            f"checks=recorded outcome={receipt.outcome} tools={receipt.tools} files={receipt.files}"
+            f" deps={receipt.deps} setting={receipt.setting}"
+        )
+    never_offered = progress.startup_offer in ("omitted:argument-cap", "not-offered") or (
+        plan is not None and not _checks_participating(plan, progress.attempt.runner)
+    )
+    return f"checks={'not-offered' if progress.checks == 'unknown' and never_offered else progress.checks}"
 
 
 def _heartbeat_offer(runner: str, links: LaneLinks) -> HeartbeatOffer:
