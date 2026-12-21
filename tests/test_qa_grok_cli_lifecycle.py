@@ -99,14 +99,14 @@ with LOG.open("a", encoding="utf-8") as handle:
 
 data = json.loads(SCENARIO.read_text(encoding="utf-8"))
 if argv[:2] == ["cloud", "get"]:
-    key = "get"
+    key = f"get:{{argv[2]}}" if len(argv) > 2 and f"get:{{argv[2]}}" in data else "get"
 elif argv[:2] == ["cloud", "list"]:
     cursor = argv[argv.index("--cursor") + 1] if "--cursor" in argv else ""
     key = f"list:{{cursor}}" if cursor else "list"
 elif argv == ["cloud", "--help"]:
     key = "help"
 elif argv[:2] in (["cloud", "stop"], ["cloud", "cancel"]):
-    key = argv[1]
+    key = f"{{argv[1]}}:{{argv[2]}}" if len(argv) > 2 and f"{{argv[1]}}:{{argv[2]}}" in data else argv[1]
 else:
     key = "unknown"
 
@@ -2655,3 +2655,305 @@ def test_observe_run_releases_locks_across_every_cli_call(
     reloaded = registrar.load_state(AGENT_ID)
     assert reloaded is not None and reloaded.observation == obs
     assert registrar.describe(AGENT_ID) == AgentInfo("gce-runner-1", "grok-cli-2.0.1")
+
+
+def test_observe_run_intervening_observation_does_not_clobber(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "work"
+    bound = BoundRun(AGENT_ID, RUN_ID, ACCOUNT, REQUESTED)
+    first_dir = tmp_path / "first"
+    first_dir.mkdir()
+    first, _, _ = _make_lifecycle(first_dir, _obs("running"), bind=False, work_root=root)
+    first.register_run(bound)
+
+    second_dir = tmp_path / "second"
+    second_dir.mkdir()
+    second, _, _ = _make_lifecycle(
+        second_dir,
+        _labelled(
+            "completed",
+            {"execution_evidence": "observed", "machine": "box1", "cli_version": "2.0.1"},
+            {"execution_evidence": "observed", "machine": "box1", "cli_version": "2.0.1"},
+        ),
+        bind=False,
+        work_root=root,
+    )
+
+    reader_dir = tmp_path / "reader"
+    reader_dir.mkdir()
+    reader, _, _ = _make_lifecycle(reader_dir, {}, bind=False, work_root=root)
+
+    entered, release = threading.Event(), threading.Event()
+    real_persist = first._persist_bound
+
+    def paused_persist(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        assert release.wait(5)
+        return real_persist(*args, **kwargs)
+
+    monkeypatch.setattr(first, "_persist_bound", paused_persist)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(first.observe_run, AGENT_ID)
+        assert entered.wait(5)
+        newer = second.observe_run(AGENT_ID)
+        assert (newer.state, newer.execution_evidence, newer.machine) == ("ended", "observed", "box1")
+        mid_state = reader.load_state(AGENT_ID)
+        assert mid_state is not None and mid_state.observation == newer
+        assert reader.describe(AGENT_ID) == AgentInfo("box1", "grok-cli-2.0.1")
+        release.set()
+        stale = pending.result(timeout=5)
+    assert (stale.state, stale.execution_evidence, stale.machine) == ("active", "unknown", "unknown")
+
+    final_state = reader.load_state(AGENT_ID)
+    assert final_state is not None and final_state.observation is not None
+    assert (final_state.observation.state, final_state.observation.execution_evidence) == ("ended", "observed")
+    assert final_state.machine == "box1"
+    assert reader.describe(AGENT_ID) == AgentInfo("box1", "grok-cli-2.0.1")
+
+    rereg_root = tmp_path / "rereg-work"
+    rereg_first_dir = tmp_path / "rereg-first"
+    rereg_first_dir.mkdir()
+    rereg_first, _, _ = _make_lifecycle(
+        rereg_first_dir,
+        _labelled("running", {"machine": "stale-host"}, {"machine": "stale-host"}),
+        bind=False,
+        work_root=rereg_root,
+    )
+    rereg_first.register_run(bound)
+    rereg_second_dir = tmp_path / "rereg-second"
+    rereg_second_dir.mkdir()
+    rereg_second, _, _ = _make_lifecycle(rereg_second_dir, {}, bind=False, work_root=rereg_root)
+
+    real_rereg_persist = rereg_first._persist_bound
+
+    def rereg_midflight(*args: Any, **kwargs: Any) -> Any:
+        rereg_second.register_run(bound)
+        return real_rereg_persist(*args, **kwargs)
+
+    monkeypatch.setattr(rereg_first, "_persist_bound", rereg_midflight)
+    assert rereg_first.observe_run(AGENT_ID).reason == "matched"
+    assert rereg_second.load_state(AGENT_ID) == PersistedRunState(bound)
+    assert rereg_second.describe(AGENT_ID) == AgentInfo("unknown", "grok-cli-unknown")
+
+    ro_root = tmp_path / "ro-work"
+    ro_writer_dir = tmp_path / "ro-writer"
+    ro_writer_dir.mkdir()
+    ro_writer, _, _ = _make_lifecycle(
+        ro_writer_dir,
+        _labelled(
+            "completed",
+            {"execution_evidence": "observed", "machine": "box2"},
+            {"execution_evidence": "observed", "machine": "box2"},
+        ),
+        bind=False,
+        work_root=ro_root,
+    )
+    ro_writer.register_run(bound)
+    ro_reader_dir = tmp_path / "ro-reader"
+    ro_reader_dir.mkdir()
+    ro_reader, _, _ = _make_lifecycle(ro_reader_dir, {}, bind=False, work_root=ro_root)
+
+    real_ro_persist = ro_writer._persist_bound
+
+    def read_midflight(*args: Any, **kwargs: Any) -> Any:
+        assert ro_reader.load_state(AGENT_ID) == PersistedRunState(bound)
+        assert ro_reader.describe(AGENT_ID) == AgentInfo("unknown", "grok-cli-unknown")
+        return real_ro_persist(*args, **kwargs)
+
+    monkeypatch.setattr(ro_writer, "_persist_bound", read_midflight)
+    persisted_obs = ro_writer.observe_run(AGENT_ID)
+    assert (persisted_obs.state, persisted_obs.execution_evidence) == ("ended", "observed")
+    ro_state = ro_reader.load_state(AGENT_ID)
+    assert ro_state is not None and ro_state.observation == persisted_obs
+    assert ro_reader.describe(AGENT_ID).machine == "box2"
+
+
+def test_stop_run_stays_on_one_binding_across_rebind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_a, run_b = "run-A", "run-B"
+    bound_a = BoundRun(AGENT_ID, run_a, ACCOUNT)
+    bound_b = BoundRun(AGENT_ID, run_b, ACCOUNT)
+
+    root1 = tmp_path / "work-rebind-before"
+    scenario1 = {
+        "help": _raw(STOP_HELP),
+        f"get:{run_a}": _j(_item(run_id=run_a, status="running")),
+        f"get:{run_b}": [_j(_item(run_id=run_b, status="running")), _j(_item(run_id=run_b, status="completed"))],
+        "list": [
+            _j(_page([_item(run_id=run_a, status="running"), _item(run_id=run_b, status="running")])),
+            _j(_page([_item(run_id=run_a, status="running"), _item(run_id=run_b, status="completed")])),
+        ],
+        f"stop:{run_a}": _j({"id": run_a, "account": ACCOUNT, "acknowledged": True}),
+        f"stop:{run_b}": _j({"id": run_b, "account": ACCOUNT, "acknowledged": True}),
+    }
+    first_dir = tmp_path / "first1"
+    first_dir.mkdir()
+    first, first_log, _ = _make_lifecycle(first_dir, scenario1, bind=False, work_root=root1)
+    first.register_run(bound_a)
+
+    second_dir = tmp_path / "second1"
+    second_dir.mkdir()
+    second, _, _ = _make_lifecycle(second_dir, {}, bind=False, work_root=root1)
+    second.register_run(bound_b)
+
+    outcome1 = first.stop_run(AGENT_ID)
+    assert (outcome1.status, outcome1.confirmed, outcome1.acknowledged, outcome1.stop_invoked) == (
+        "confirmed",
+        True,
+        True,
+        True,
+    )
+    assert outcome1.observation is not None and outcome1.observation.run_id == run_b
+    assert _argvs(first_log) == [
+        ["cloud", "--help"],
+        ["cloud", "get", run_b, "--format", "json"],
+        ["cloud", "list", "--format", "json"],
+        ["cloud", "stop", run_b, "--format", "json"],
+        ["cloud", "get", run_b, "--format", "json"],
+        ["cloud", "list", "--format", "json"],
+    ]
+
+    root2 = tmp_path / "work-rebind-midflight"
+    scenario2 = {
+        "help": _raw(STOP_HELP),
+        f"get:{run_a}": _j(_item(run_id=run_a, status="running")),
+        f"get:{run_b}": _j(_item(run_id=run_b, status="completed")),
+        "list": _j(_page([_item(run_id=run_a, status="running"), _item(run_id=run_b, status="completed")])),
+        f"stop:{run_a}": _j({"id": run_a, "account": ACCOUNT, "acknowledged": True}),
+        f"stop:{run_b}": _j({"id": run_b, "account": ACCOUNT, "acknowledged": True}),
+    }
+    mid_first_dir = tmp_path / "mid-first"
+    mid_first_dir.mkdir()
+    mid_first, mid_log, _ = _make_lifecycle(mid_first_dir, scenario2, bind=False, work_root=root2)
+    mid_first.register_run(bound_a)
+
+    mid_second_dir = tmp_path / "mid-second"
+    mid_second_dir.mkdir()
+    mid_second, _, _ = _make_lifecycle(mid_second_dir, {}, bind=False, work_root=root2)
+
+    real_run_cli = lifecycle._run_cli
+    rebound_once = False
+
+    def rebind_on_first_get(config: GrokCliLifecycleConfig, args: Any) -> Any:
+        nonlocal rebound_once
+        if not rebound_once and tuple(args[:2]) == ("cloud", "get"):
+            rebound_once = True
+            mid_second.register_run(bound_b)
+        return real_run_cli(config, args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_run_cli", rebind_on_first_get)
+        outcome2 = mid_first.stop_run(AGENT_ID)
+    assert rebound_once
+    assert (outcome2.status, outcome2.confirmed, outcome2.acknowledged, outcome2.reason, outcome2.stop_invoked) == (
+        "unconfirmed",
+        False,
+        True,
+        "acknowledged-still-active",
+        True,
+    )
+    assert outcome2.observation is not None and outcome2.observation.run_id == run_a
+    assert _argvs(mid_log) == [
+        ["cloud", "--help"],
+        ["cloud", "get", run_a, "--format", "json"],
+        ["cloud", "list", "--format", "json"],
+        ["cloud", "stop", run_a, "--format", "json"],
+        ["cloud", "get", run_a, "--format", "json"],
+        ["cloud", "list", "--format", "json"],
+    ]
+    assert mid_second.load_state(AGENT_ID) == PersistedRunState(bound_b)
+
+
+def test_stop_run_empty_cache_uses_persisted_state_and_verifies_ack_digest(tmp_path: Path) -> None:
+    run_a = "run-A"
+    root = tmp_path / "work-empty-cache"
+    email_account = f"{SENTINEL}@example.com"
+    reg_dir = tmp_path / "reg"
+    reg_dir.mkdir()
+    reg, _, _ = _make_lifecycle(reg_dir, {}, bind=False, work_root=root)
+    reg.register_run(BoundRun(AGENT_ID, run_a, email_account))
+
+    spoof_dir = tmp_path / "spoof-stop"
+    spoof_dir.mkdir()
+    spoof_stopper, _, _ = _make_lifecycle(
+        spoof_dir,
+        {
+            "help": _raw(STOP_HELP),
+            f"get:{run_a}": _j(_item(run_id=run_a, account=email_account, status="running")),
+            "list": _j(_page([_item(run_id=run_a, account=email_account, status="running")])),
+            f"stop:{run_a}": _j({"id": run_a, "account": "[redacted-email]", "acknowledged": True}),
+        },
+        bind=False,
+        work_root=root,
+    )
+    spoof_outcome = spoof_stopper.stop_run(AGENT_ID)
+    assert (spoof_outcome.status, spoof_outcome.confirmed, spoof_outcome.acknowledged, spoof_outcome.reason) == (
+        "unconfirmed",
+        False,
+        False,
+        "stop-mismatched-ack-still-active",
+    )
+
+    fresh_dir = tmp_path / "fresh-stop"
+    fresh_dir.mkdir()
+    fresh_stopper, fresh_log, _ = _make_lifecycle(
+        fresh_dir,
+        {
+            "help": _raw(STOP_HELP),
+            f"get:{run_a}": [
+                _j(_item(run_id=run_a, account=email_account, status="running")),
+                _j(_item(run_id=run_a, account=email_account, status="running")),
+                _j(_item(run_id=run_a, account=email_account, status="completed")),
+            ],
+            "list": [
+                _j(_page([_item(run_id=run_a, account=email_account, status="running")])),
+                _j(_page([_item(run_id=run_a, account=email_account, status="running")])),
+                _j(_page([_item(run_id=run_a, account=email_account, status="completed")])),
+            ],
+            f"stop:{run_a}": _j({"id": run_a, "account": email_account, "acknowledged": True}),
+        },
+        bind=False,
+        confirm_polls=2,
+        work_root=root,
+    )
+    fresh_outcome = fresh_stopper.stop_run(AGENT_ID)
+    assert (fresh_outcome.status, fresh_outcome.confirmed, fresh_outcome.acknowledged, fresh_outcome.stop_invoked) == (
+        "confirmed",
+        True,
+        True,
+        True,
+    )
+    assert SENTINEL not in repr(fresh_outcome)
+    assert _argvs(fresh_log) == [
+        ["cloud", "--help"],
+        ["cloud", "get", run_a, "--format", "json"],
+        ["cloud", "list", "--format", "json"],
+        ["cloud", "stop", run_a, "--format", "json"],
+        ["cloud", "get", run_a, "--format", "json"],
+        ["cloud", "list", "--format", "json"],
+        ["cloud", "get", run_a, "--format", "json"],
+        ["cloud", "list", "--format", "json"],
+    ]
+    reloaded = reg.load_state(AGENT_ID)
+    assert reloaded is not None and reloaded.observation is not None and reloaded.observation.state == "ended"
+
+    unbound_root = tmp_path / "work-unbound"
+    unbound_dir = tmp_path / "unbound-stop"
+    unbound_dir.mkdir()
+    unbound, unbound_log, _ = _make_lifecycle(
+        unbound_dir,
+        {"help": _raw(STOP_HELP)},
+        bind=False,
+        work_root=unbound_root,
+    )
+    unbound_outcome = unbound.stop_run(AGENT_ID)
+    assert (unbound_outcome.status, unbound_outcome.confirmed, unbound_outcome.reason, unbound_outcome.stop_invoked) == (
+        "unconfirmed",
+        False,
+        "unbound-run",
+        False,
+    )
+    assert not unbound_root.exists()
+    assert _argvs(unbound_log) == [["cloud", "--help"]]
