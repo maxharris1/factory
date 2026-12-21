@@ -505,6 +505,8 @@ def verify_capability_evidence(
                 type(record) is record_type
                 and _version_matches(record.cli_version, help_version, help_version_valid)
                 and record.verified is False
+                and type(record.method) is str
+                and record.method in methods
             )
             if not consistent_negative:
                 reasons.add("incomplete-proof")
@@ -521,7 +523,13 @@ def _model_supported(request: CommandRequest) -> bool:
     return not set(re.split(r"[^a-z0-9]+", model)) & _UNRESOLVED_SEGMENTS and {model} <= request.approved_models
 
 
-def evaluate_contract(help: HelpFixtures, request: CommandRequest) -> ContractDecision:
+def evaluate_contract(
+    help: HelpFixtures,
+    request: CommandRequest,
+    evidence: CapabilityEvidence | None = None,
+    *,
+    expected_cli_version: str | None = None,
+) -> ContractDecision:
     matrix = capability_matrix(help)
     reasons: set[str] = set()
     pinned = {name: value for name in SUPPORTED_CLI_PARAMS if (value := getattr(request.pin, name)) is not None}
@@ -530,9 +538,7 @@ def evaluate_contract(help: HelpFixtures, request: CommandRequest) -> ContractDe
     }
     rejected: frozenset[str] = frozenset()
 
-    if matrix is None:
-        reasons.add("ambiguous-help")
-    else:
+    if matrix is not None:
         pinned_flags = {f"--{name}" for name in pinned}
         rejected = (
             (request.requested_send_flags - matrix.send_flags)
@@ -556,6 +562,8 @@ def evaluate_contract(help: HelpFixtures, request: CommandRequest) -> ContractDe
             reasons.add("unsupported-paging")
         if not matrix.stop_subcommand:
             reasons.add("missing-unattended-stop")
+
+    reasons.update(verify_capability_evidence(help, matrix, evidence, expected_cli_version=expected_cli_version))
 
     if unsupported_params or not _model_supported(request):
         reasons.add("unsupported-pin-or-param")

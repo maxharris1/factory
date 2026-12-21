@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import ast
+import json
+import logging
 from collections.abc import Callable
-from dataclasses import fields, replace
+from dataclasses import asdict, fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -243,12 +245,62 @@ def _capable_help() -> HelpFixtures:
     return _ADD_STOP(_ADD_CURSOR(_ADD_STDIN(grok_cli_2_0_25_help())))
 
 
+def _safe_reply_evidence(version: str = PINNED_CLI_VERSION) -> CapabilityEvidence:
+    return CapabilityEvidence(
+        cli_version=version,
+        safe_reply_interpretation=SafeReplyEvidence(version, True, next(iter(SAFE_REPLY_METHODS))),
+    )
+
+
+def _evidence_for(fixtures: HelpFixtures) -> CapabilityEvidence:
+    matrix = capability_matrix(fixtures)
+    assert matrix is not None
+    version = fixtures.cli_version
+    stop_cmd = "stop" if "stop" in matrix.subcommands else "cancel"
+    safe_reply_declared = (
+        "--format" in matrix.send_value_flags
+        and "--format" in matrix.get_value_flags
+        and "--format" in matrix.list_value_flags
+    )
+    return CapabilityEvidence(
+        cli_version=version,
+        private_delivery=(
+            PrivateDeliveryEvidence(version, True, next(iter(PRIVATE_DELIVERY_METHODS)))
+            if matrix.private_input_channel
+            else None
+        ),
+        remote_terminal_confirmation=(
+            RemoteTerminalEvidence(version, True, next(iter(REMOTE_TERMINAL_METHODS)), stop_cmd)
+            if matrix.stop_subcommand
+            else None
+        ),
+        safe_reply_interpretation=(
+            SafeReplyEvidence(version, True, next(iter(SAFE_REPLY_METHODS))) if safe_reply_declared else None
+        ),
+        paging=PagingEvidence(version, True, next(iter(PAGING_METHODS))) if matrix.complete_paging else None,
+    )
+
+
 def test_2_0_25_reasons() -> None:
-    decision = evaluate_contract(grok_cli_2_0_25_help(), _request())
+    without_evidence = evaluate_contract(grok_cli_2_0_25_help(), _request())
+    assert without_evidence.status == "unverified"
+    assert without_evidence.reasons == (
+        "incomplete-proof",
+        "missing-unattended-stop",
+        "unproved-private-input",
+        "unproved-safe-reply-interpretation",
+        "unsupported-paging",
+    )
+    assert without_evidence.rejected_flags == without_evidence.unsupported_params == ()
+    assert without_evidence.matrix == capability_matrix(grok_cli_2_0_25_help())
+    assert without_evidence.launch_authorized is False
+
+    decision = evaluate_contract(grok_cli_2_0_25_help(), _request(), _safe_reply_evidence())
     assert decision.status == "incompatible"
     assert decision.reasons == ("missing-unattended-stop", "unproved-private-input", "unsupported-paging")
     assert decision.rejected_flags == decision.unsupported_params == ()
     assert decision.matrix == capability_matrix(grok_cli_2_0_25_help())
+    assert decision.launch_authorized is False
 
 
 def _drop(field: str, token: str):  # type: ignore[no-untyped-def]
@@ -275,8 +327,10 @@ def _drop(field: str, token: str):  # type: ignore[no-untyped-def]
     ],
 )
 def test_reasons_are_separate(mutate, request_: CommandRequest, only: str) -> None:  # type: ignore[no-untyped-def]
-    assert evaluate_contract(_capable_help(), _request()).status == "compatible"
-    decision = evaluate_contract(mutate(_capable_help()), request_)
+    assert evaluate_contract(_capable_help(), _request()).status == "unverified"
+    assert evaluate_contract(_capable_help(), _request(), _strong_evidence()).status == "compatible"
+    mutated = mutate(_capable_help())
+    decision = evaluate_contract(mutated, request_, _evidence_for(mutated))
     assert (decision.status, decision.reasons) == ("incompatible", (only,))
 
 
@@ -286,13 +340,25 @@ def test_reasons_are_separate(mutate, request_: CommandRequest, only: str) -> No
     + [("requested_list_flags", "--cursor")],
 )
 def test_requested_flags_rejected_not_dropped(field: str, flag: str) -> None:
-    decision = evaluate_contract(grok_cli_2_0_25_help(), _request(**{field: frozenset({flag, "--format"})}))
+    request = _request(**{field: frozenset({flag, "--format"})})
+    decision = evaluate_contract(grok_cli_2_0_25_help(), request, _safe_reply_evidence())
+    assert decision.status == "incompatible"
     assert set(decision.reasons) == _BASELINE_REASONS | {"incompatible-requested-flags"}
     assert decision.rejected_flags == (flag,)
 
+    without_evidence = evaluate_contract(grok_cli_2_0_25_help(), request)
+    assert without_evidence.status == "unverified"
+    assert without_evidence.rejected_flags == (flag,)
+    assert {"incomplete-proof", "unproved-safe-reply-interpretation", "incompatible-requested-flags"} <= set(
+        without_evidence.reasons
+    )
+
 
 def test_requested_flags_rejected_not_dropped_when_unknown() -> None:
-    decision = evaluate_contract(_capable_help(), _request(requested_send_flags=frozenset({"--sentinel-7328"})))
+    decision = evaluate_contract(
+        _capable_help(), _request(requested_send_flags=frozenset({"--sentinel-7328"})), _strong_evidence()
+    )
+    assert decision.status == "incompatible"
     assert decision.reasons == ("incompatible-requested-flags",)
     assert decision.rejected_flags == ()
     assert "sentinel" not in repr(decision)
@@ -301,17 +367,24 @@ def test_requested_flags_rejected_not_dropped_when_unknown() -> None:
 @pytest.mark.parametrize("param", ["effort", "speed"])
 def test_pin_params_refused_not_dropped(param: str) -> None:
     request = _request(PinRequest("grok-x", **{param: "high"}))
-    decision = evaluate_contract(_capable_help(), request)
+    decision = evaluate_contract(_capable_help(), request, _strong_evidence())
+    assert decision.status == "incompatible"
     assert decision.reasons == ("incompatible-requested-flags", "unsupported-pin-or-param")
     assert decision.unsupported_params == (param,)
     assert decision.rejected_flags == (f"--{param}",)
     assert request == _request(PinRequest("grok-x", **{param: "high"}))
 
     declare = _edit("send", lambda t: t.replace("  -h, --help", f"  --{param} <value>      tune\n  -h, --help"))
-    assert evaluate_contract(declare(_capable_help()), request).status == "compatible"
+    assert evaluate_contract(declare(_capable_help()), request, _strong_evidence()).status == "compatible"
     for value in ("", "high;x"):
-        refused = evaluate_contract(declare(_capable_help()), _request(PinRequest("grok-x", **{param: value})))
-        assert (refused.reasons, refused.unsupported_params) == (("unsupported-pin-or-param",), (param,))
+        refused = evaluate_contract(
+            declare(_capable_help()), _request(PinRequest("grok-x", **{param: value})), _strong_evidence()
+        )
+        assert (refused.status, refused.reasons, refused.unsupported_params) == (
+            "incompatible",
+            ("unsupported-pin-or-param",),
+            (param,),
+        )
 
 
 @pytest.mark.parametrize(
@@ -320,13 +393,17 @@ def test_pin_params_refused_not_dropped(param: str) -> None:
 def test_unsupported_models_refused_not_substituted(model: str | None) -> None:
     approved = frozenset({"grok-x"} | ({model} if model is not None else set()))
     request = CommandRequest(pin=PinRequest(model), approved_models=approved)
-    decision = evaluate_contract(_capable_help(), request)
+    decision = evaluate_contract(_capable_help(), request, _strong_evidence())
     assert (decision.status, decision.reasons) == ("incompatible", ("unsupported-pin-or-param",))
     assert request.pin == PinRequest(model)
     assert "model" not in {field.name for field in fields(ContractDecision)}
     assert "grok-x" not in repr(decision)
     with pytest.raises(TypeError):
-        evaluate_contract(_capable_help(), replace(_request(), approved_models="grok-x-large"))  # type: ignore[arg-type]
+        evaluate_contract(
+            _capable_help(),
+            replace(_request(), approved_models="grok-x-large"),  # type: ignore[arg-type]
+            _strong_evidence(),
+        )
 
 
 def test_pin_rules_match_grok_cli_plan() -> None:
@@ -336,10 +413,16 @@ def test_pin_rules_match_grok_cli_plan() -> None:
 
 
 def test_launch_never_authorized() -> None:
-    compatible = evaluate_contract(_capable_help(), _request())
+    compatible = evaluate_contract(_capable_help(), _request(), _strong_evidence())
     assert compatible.status == "compatible"
-    for help_ in (_capable_help(), grok_cli_2_0_25_help(), replace(_capable_help(), send="")):
-        assert evaluate_contract(help_, _request()).launch_authorized is False
+    for help_, evidence in (
+        (_capable_help(), None),
+        (_capable_help(), _strong_evidence()),
+        (grok_cli_2_0_25_help(), None),
+        (grok_cli_2_0_25_help(), _safe_reply_evidence()),
+        (replace(_capable_help(), send=""), None),
+    ):
+        assert evaluate_contract(help_, _request(), evidence).launch_authorized is False
     for change in (
         {"launch_authorized": True},
         {"launch_authorized": 0},
@@ -359,16 +442,17 @@ def _with_send_option(row: str):  # type: ignore[no-untyped-def]
 def test_pin_params_need_an_option_that_takes_a_value(param: str) -> None:
     request = _request(PinRequest("grok-x", **{param: "slow"}))
     for row in (f"--{param}               tune", f"--{param} [value]       tune"):
-        decision = evaluate_contract(_with_send_option(row)(_capable_help()), request)
+        decision = evaluate_contract(_with_send_option(row)(_capable_help()), request, _strong_evidence())
         assert decision.status == "incompatible"
         assert decision.reasons == ("incompatible-requested-flags", "unsupported-pin-or-param")
         assert decision.unsupported_params == (param,)
         assert decision.rejected_flags == (f"--{param}",)
     valued = _with_send_option(f"--{param} <value>       tune")(_capable_help())
-    assert evaluate_contract(valued, request).status == "compatible"
+    assert evaluate_contract(valued, request, _strong_evidence()).status == "compatible"
     switch_only = evaluate_contract(
         _with_send_option(f"--{param}               tune")(_capable_help()),
         _request(requested_send_flags=frozenset({f"--{param}"})),
+        _strong_evidence(),
     )
     assert switch_only.status == "compatible"
 
@@ -399,8 +483,9 @@ def test_pin_params_need_an_option_that_takes_a_value(param: str) -> None:
     ],
 )
 def test_value_options_declared_without_a_value_are_refused(mutate, reasons: tuple[str, ...]) -> None:  # type: ignore[no-untyped-def]
-    assert evaluate_contract(_capable_help(), _request()).status == "compatible"
-    decision = evaluate_contract(mutate(_capable_help()), _request())
+    assert evaluate_contract(_capable_help(), _request(), _strong_evidence()).status == "compatible"
+    mutated = mutate(_capable_help())
+    decision = evaluate_contract(mutated, _request(), _evidence_for(mutated))
     assert (decision.status, decision.reasons) == ("incompatible", reasons)
 
 
@@ -461,7 +546,7 @@ def test_capability_matrix_closed_vocabulary(changes: dict[str, Any]) -> None:
     ],
 )
 def test_contract_decision_closed_vocabulary(changes: dict[str, Any]) -> None:
-    base = evaluate_contract(_capable_help(), _request())
+    base = evaluate_contract(_capable_help(), _request(), _strong_evidence())
     with pytest.raises(ValueError):
         replace(base, **changes)
 
@@ -827,3 +912,356 @@ def test_verify_evidence_closed_tokens_only() -> None:
         assert tuple(sorted(set(result))) == result
         assert set(result) <= KNOWN_REASONS
         assert "RAW_SENTINEL" not in repr(result)
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        pytest.param(
+            PrivateDeliveryEvidence("2.0.25", True, "stdin-isolation-probe", "--stdin", True),
+            id="dash-parsed-true-verified",
+        ),
+        pytest.param(
+            PrivateDeliveryEvidence("2.0.25", False, "stdin-isolation-probe", "--stdin", True),
+            id="dash-parsed-true-unverified",
+        ),
+        pytest.param(
+            PrivateDeliveryEvidence("2.0.25", True, "stdin-isolation-probe", "--stdin", 0),
+            id="dash-parsed-non-bool",
+        ),
+        pytest.param(
+            PrivateDeliveryEvidence("2.0.25", True, "stdin-isolation-probe", flag="--message"),
+            id="flag-message-verified",
+        ),
+        pytest.param(
+            PrivateDeliveryEvidence("2.0.25", False, "stdin-isolation-probe", flag="--message"),
+            id="flag-message-unverified",
+        ),
+        pytest.param(
+            PrivateDeliveryEvidence("2.0.25", True, "stdin-isolation-probe", flag="--message -"),
+            id="flag-message-dash-verified",
+        ),
+        pytest.param(
+            PrivateDeliveryEvidence("2.0.25", False, "stdin-isolation-probe", flag="--message -"),
+            id="flag-message-dash-unverified",
+        ),
+        pytest.param(
+            PrivateDeliveryEvidence("2.0.25", True, "dash-message-parse"),
+            id="method-dash-message-parse-verified",
+        ),
+        pytest.param(
+            PrivateDeliveryEvidence("2.0.25", False, "dash-message-parse"),
+            id="method-dash-message-parse-unverified",
+        ),
+    ],
+)
+def test_negative_matrix_dash_message_never_proves_private_stdin(record: PrivateDeliveryEvidence) -> None:
+    capable_decision = evaluate_contract(
+        _capable_help(), _request(), replace(_strong_evidence(), private_delivery=record)
+    )
+    assert capable_decision.status == "unverified"
+    assert capable_decision.reasons == ("incomplete-proof", "unproved-private-input")
+    assert capable_decision.launch_authorized is False
+
+    pinned = grok_cli_2_0_25_help()
+    dash_prose_pinned = replace(
+        pinned, send=pinned.send.replace("task message text", "task message text or - to read stdin")
+    )
+    for fixtures in (pinned, dash_prose_pinned):
+        decision = evaluate_contract(fixtures, _request(), replace(_safe_reply_evidence(), private_delivery=record))
+        assert decision.status == "unverified"
+        assert {"incomplete-proof", "unproved-private-input"} <= set(decision.reasons)
+        assert decision.launch_authorized is False
+
+
+def test_negative_matrix_evidence_gaps_and_mismatches_stay_unverified() -> None:
+    help_only = evaluate_contract(_capable_help(), _request())
+    assert help_only.status == "unverified"
+    assert help_only.reasons == (
+        "incomplete-proof",
+        "unproved-private-input",
+        "unproved-remote-terminal-confirmation",
+        "unproved-safe-reply-interpretation",
+        "unsupported-paging",
+    )
+    assert help_only.launch_authorized is False
+
+    bad_evidences: tuple[Any, ...] = ("not-evidence", {}, object(), True)
+    for bad_evidence in bad_evidences:
+        for fixtures in (_capable_help(), grok_cli_2_0_25_help()):
+            decision = evaluate_contract(fixtures, _request(), bad_evidence)
+            assert decision.status == "unverified"
+            assert "incomplete-proof" in decision.reasons
+            assert decision.launch_authorized is False
+
+    for param in _weak_record_cases():
+        slot, token, bad_record, use_cancel_help = param.values
+        fixtures = _capable_help()
+        if use_cancel_help:
+            fixtures = replace(fixtures, cloud=fixtures.cloud.replace("  stop <id>", "  cancel <id>"))
+        stop_cmd = "cancel" if use_cancel_help else "stop"
+        decision = evaluate_contract(
+            fixtures, _request(), replace(_strong_evidence(stop_subcommand=stop_cmd), **{slot: bad_record})
+        )
+        assert decision.status == "unverified"
+        assert decision.reasons == tuple(sorted({"incomplete-proof", token}))
+        assert decision.launch_authorized is False
+
+    extra_weak: tuple[tuple[str, str, Any], ...] = (
+        (
+            "remote_terminal_confirmation",
+            "unproved-remote-terminal-confirmation",
+            RemoteTerminalEvidence("2.0.25", True, "local-exit-only", "stop"),
+        ),
+        (
+            "remote_terminal_confirmation",
+            "unproved-remote-terminal-confirmation",
+            RemoteTerminalEvidence("2.0.25", True, "attended-ui-only", "stop"),
+        ),
+        (
+            "remote_terminal_confirmation",
+            "unproved-remote-terminal-confirmation",
+            RemoteTerminalEvidence("2.0.25", True, "remote-terminal-state-probe", "cancel"),
+        ),
+        (
+            "safe_reply_interpretation",
+            "unproved-safe-reply-interpretation",
+            SafeReplyEvidence("2.0.25", True, "stdout-regex"),
+        ),
+        (
+            "paging",
+            "unsupported-paging",
+            PagingEvidence("2.0.25", True, "status-filter-only"),
+        ),
+    )
+    for slot, token, bad_record in extra_weak:
+        decision = evaluate_contract(_capable_help(), _request(), replace(_strong_evidence(), **{slot: bad_record}))
+        assert decision.status == "unverified"
+        assert decision.reasons == tuple(sorted({"incomplete-proof", token}))
+        assert decision.launch_authorized is False
+
+    pinned = grok_cli_2_0_25_help()
+    contradictory_cases: tuple[tuple[str, str, Any], ...] = (
+        (
+            "private_delivery",
+            "unproved-private-input",
+            PrivateDeliveryEvidence("2.0.25", True, "stdin-isolation-probe"),
+        ),
+        (
+            "remote_terminal_confirmation",
+            "unproved-remote-terminal-confirmation",
+            RemoteTerminalEvidence("2.0.25", True, "remote-terminal-state-probe", "stop"),
+        ),
+        ("paging", "unsupported-paging", PagingEvidence("2.0.25", True, "cursor-exhaustion-probe")),
+    )
+    for slot, token, positive_record in contradictory_cases:
+        decision = evaluate_contract(pinned, _request(), replace(_safe_reply_evidence(), **{slot: positive_record}))
+        assert decision.status == "unverified"
+        assert {"incomplete-proof", token} <= set(decision.reasons)
+        assert decision.launch_authorized is False
+
+    no_format = _drop("get", "--format")(pinned)
+    contradictory_safe_reply = evaluate_contract(no_format, _request(), _safe_reply_evidence())
+    assert contradictory_safe_reply.status == "unverified"
+    assert {"incomplete-proof", "unproved-safe-reply-interpretation", "missing-required-flags"} <= set(
+        contradictory_safe_reply.reasons
+    )
+    assert contradictory_safe_reply.launch_authorized is False
+
+
+def test_negative_matrix_new_release_and_ambiguous_help_stay_unverified() -> None:
+    capable = _capable_help()
+    v26 = replace(capable, cli_version="2.0.26")
+
+    for fixtures, evidence, expected_ver in (
+        (v26, None, None),
+        (v26, _strong_evidence("2.0.25"), None),
+        (v26, _strong_evidence("2.0.26"), "2.0.25"),
+        (capable, _strong_evidence("2.0.25"), "2.0.26"),
+        (replace(capable, cli_version="latest"), None, None),
+        (replace(capable, cli_version="2.0.25-auto"), None, None),
+        (replace(capable, cli_version="2.0.25 "), None, None),
+        (replace(capable, cli_version="2.0.25-UNKNOWN"), _strong_evidence("2.0.25-UNKNOWN"), "2.0.25-UNKNOWN"),
+        (capable, replace(_strong_evidence("2.0.25"), cli_version="2.0.24"), None),
+        (
+            capable,
+            replace(
+                _strong_evidence("2.0.25"),
+                private_delivery=PrivateDeliveryEvidence("2.0.24", True, "stdin-isolation-probe"),
+            ),
+            None,
+        ),
+        (
+            capable,
+            replace(
+                _strong_evidence("2.0.25"),
+                remote_terminal_confirmation=RemoteTerminalEvidence(
+                    "2.0.24", True, "remote-terminal-state-probe", "stop"
+                ),
+            ),
+            None,
+        ),
+        (
+            capable,
+            replace(
+                _strong_evidence("2.0.25"),
+                safe_reply_interpretation=SafeReplyEvidence("2.0.24", True, "structured-format-schema-probe"),
+            ),
+            None,
+        ),
+        (
+            capable,
+            replace(
+                _strong_evidence("2.0.25"),
+                paging=PagingEvidence("2.0.24", True, "cursor-exhaustion-probe"),
+            ),
+            None,
+        ),
+    ):
+        decision = evaluate_contract(fixtures, _request(), evidence, expected_cli_version=expected_ver)
+        assert decision.status == "unverified"
+        assert "unverified-release" in decision.reasons
+        assert decision.launch_authorized is False
+
+    malformed = replace(capable, send="broken help\n")
+    assert (
+        evaluate_contract(malformed, _request()).status,
+        evaluate_contract(malformed, _request()).reasons,
+        evaluate_contract(malformed, _request()).matrix,
+    ) == ("unverified", ("ambiguous-help",), None)
+
+    malformed_cases: tuple[tuple[Any, Any, str | None, tuple[str, ...]], ...] = (
+        (replace(malformed, cli_version="2.0.26"), None, None, ("ambiguous-help", "unverified-release")),
+        (replace(malformed, cli_version="latest"), None, None, ("ambiguous-help", "unverified-release")),
+        (malformed, None, "2.0.26", ("ambiguous-help", "unverified-release")),
+        (malformed, _strong_evidence("2.0.26"), None, ("ambiguous-help", "unverified-release")),
+        (malformed, "not-evidence", None, ("ambiguous-help", "incomplete-proof")),
+        (
+            replace(capable, send=capable.send.split("\nOptions:\n", 1)[0] + "\nOptions:\n"),
+            _strong_evidence(),
+            None,
+            ("ambiguous-help",),
+        ),
+        (
+            replace(capable, cloud=capable.cloud.split("\nCommands:\n", 1)[0] + "\nCommands:\n"),
+            _strong_evidence(),
+            None,
+            ("ambiguous-help",),
+        ),
+        (None, _strong_evidence(), "2.0.25", ("ambiguous-help",)),
+        (object(), _strong_evidence(), "2.0.25", ("ambiguous-help",)),
+    )
+    for bad_help, evidence, expected_ver, expected_reasons in malformed_cases:
+        decision = evaluate_contract(bad_help, _request(), evidence, expected_cli_version=expected_ver)
+        assert (decision.status, decision.reasons, decision.matrix) == ("unverified", expected_reasons, None)
+        assert decision.launch_authorized is False
+
+    verified_v26 = evaluate_contract(v26, _request(), _strong_evidence("2.0.26"), expected_cli_version="2.0.26")
+    assert verified_v26.status == "compatible"
+    assert verified_v26.reasons == ()
+    assert verified_v26.launch_authorized is False
+
+
+def test_negative_matrix_zero_raw_provider_material(
+    capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    sentinels = (
+        "SENTINEL_HELP_DESC_7393",
+        "sentinel-flag-7393",
+        "sentinel_cmd_7393",
+        "SENTINEL_HELP_VER_7393",
+        "grok-sentinel-model-7393",
+        "grok-sentinel-approved-7393",
+        "SENTINEL_PARAM_VAL_7393",
+        "sentinel-req-flag-7393",
+        "SENTINEL_EVID_TOP_7393",
+        "SENTINEL_EVID_PRIV_7393",
+        "SENTINEL_EVID_TERM_7393",
+        "SENTINEL_EVID_SAFE_7393",
+        "SENTINEL_EVID_PAGE_7393",
+        "SENTINEL_RAW_EVID_OBJ_7393",
+        "SENTINEL_EXPECTED_VER_7393",
+        "SENTINEL_BAD_HELP_7393",
+    )
+    base = _capable_help()
+    poisoned_help = replace(
+        base,
+        cli_version="SENTINEL_HELP_VER_7393",
+        cloud=base.cloud.replace(
+            "  help [command]",
+            "  sentinel_cmd_7393  SENTINEL_HELP_DESC_7393\n  help [command]",
+        ),
+        send=base.send.replace(
+            "  -h, --help",
+            "  --sentinel-flag-7393 <val>  SENTINEL_HELP_DESC_7393\n  -h, --help",
+        ),
+    )
+    poisoned_2025 = replace(poisoned_help, cli_version=PINNED_CLI_VERSION)
+    malformed_poisoned = replace(poisoned_help, send="SENTINEL_HELP_DESC_7393\n")
+    poisoned_request = CommandRequest(
+        pin=PinRequest("grok-sentinel-model-7393", effort="SENTINEL_PARAM_VAL_7393", speed="SENTINEL_PARAM_VAL_7393"),
+        approved_models=frozenset({"grok-sentinel-approved-7393"}),
+        requested_send_flags=frozenset({"--sentinel-req-flag-7393"}),
+        requested_list_flags=frozenset({"--sentinel-req-flag-7393"}),
+    )
+    poisoned_evidence = CapabilityEvidence(
+        cli_version="SENTINEL_EVID_TOP_7393",
+        private_delivery=PrivateDeliveryEvidence(
+            "SENTINEL_EVID_PRIV_7393", True, "SENTINEL_EVID_PRIV_7393", flag="--sentinel-flag-7393"
+        ),
+        remote_terminal_confirmation=RemoteTerminalEvidence(
+            "SENTINEL_EVID_TERM_7393", True, "SENTINEL_EVID_TERM_7393", "sentinel_cmd_7393"
+        ),
+        safe_reply_interpretation=SafeReplyEvidence(
+            "SENTINEL_EVID_SAFE_7393", True, "SENTINEL_EVID_SAFE_7393", format_flag="--sentinel-flag-7393"
+        ),
+        paging=PagingEvidence(
+            "SENTINEL_EVID_PAGE_7393", True, "SENTINEL_EVID_PAGE_7393", cursor_flag="--sentinel-flag-7393"
+        ),
+    )
+
+    raw_evidence: Any = "SENTINEL_RAW_EVID_OBJ_7393"
+    raw_bad_help: Any = "SENTINEL_BAD_HELP_7393"
+    with caplog.at_level(logging.DEBUG):
+        decisions = [
+            evaluate_contract(
+                poisoned_help,
+                poisoned_request,
+                poisoned_evidence,
+                expected_cli_version="SENTINEL_EXPECTED_VER_7393",
+            ),
+            evaluate_contract(poisoned_2025, poisoned_request, raw_evidence),
+            evaluate_contract(
+                malformed_poisoned,
+                poisoned_request,
+                poisoned_evidence,
+                expected_cli_version="SENTINEL_EXPECTED_VER_7393",
+            ),
+            evaluate_contract(
+                raw_bad_help,
+                poisoned_request,
+                raw_evidence,
+                expected_cli_version="SENTINEL_EXPECTED_VER_7393",
+            ),
+        ]
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+    assert caplog.records == []
+
+    for decision in decisions:
+        assert decision.status == "unverified"
+        assert decision.launch_authorized is False
+        assert set(decision.reasons) <= KNOWN_REASONS
+        serialized = (
+            repr(decision),
+            str(decision),
+            repr(asdict(decision)),
+            json.dumps(asdict(decision), default=lambda v: sorted(v) if isinstance(v, frozenset) else str(v)),
+        )
+        for text in serialized:
+            lowered = text.lower()
+            assert "sentinel" not in lowered, text
+            for sentinel in sentinels:
+                assert sentinel not in text, text
