@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+import hashlib
 import json
 import math
 import os
@@ -58,6 +59,46 @@ STOP_ACK_STATUSES: frozenset[str] = frozenset(
 _PRECHECK_SKIP_STOP_REASONS: frozenset[str] = frozenset({"unbound-run", "auth-failed"})
 _CONFIRM_STOP_EARLY_REASONS: frozenset[str] = frozenset(
     {"auth-failed", "account-mismatch", "duplicate-attempts", "unbound-run"}
+)
+MAX_STATE_BYTES: int = 16384
+STATE_SCHEMA_VERSION: int = 1
+_SHA256_HEX_PATTERN = re.compile(r"[0-9a-f]{64}")
+_ATTRIBUTION_STATES: frozenset[str] = frozenset({"observed", "unknown", "conflicting"})
+_EVIDENCE_STATES: frozenset[str] = frozenset({"observed", "unknown"})
+_CONFLICTING_OBSERVATION_REASONS: frozenset[str] = frozenset(
+    {"account-mismatch", "duplicate-attempts", "get-list-disagree"}
+)
+_UNKNOWN_OBSERVATION_REASONS: frozenset[str] = frozenset(
+    {
+        "auth-failed",
+        "timeout",
+        "oversize",
+        "malformed",
+        "unrecognized-status",
+        "list-truncated",
+        "no-remote-evidence",
+        "cli-failed",
+        "not-listed",
+    }
+)
+_OBSERVATION_REASONS: frozenset[str] = (
+    frozenset({"matched", "unbound-run"}) | _CONFLICTING_OBSERVATION_REASONS | _UNKNOWN_OBSERVATION_REASONS
+)
+_STOP_ACK_ERRORS: frozenset[str] = _PROBE_ERROR_CODES | {"mismatched-ack", "not-acknowledged"}
+_STOP_ACTIVE_REASONS: frozenset[str] = frozenset(
+    {"acknowledged-still-active", "local-exit-still-active", *(f"stop-{err}-still-active" for err in _STOP_ACK_ERRORS)}
+)
+_STOP_REASONS: frozenset[str] = (
+    frozenset({"confirmed", "already-ended"}) | _OBSERVATION_REASONS | _STOP_ACTIVE_REASONS
+)
+_REFUSAL_REASONS: frozenset[str] = frozenset(
+    {
+        *(f"probe-{code}" for code in _PROBE_ERROR_CODES),
+        "missing-cloud-get",
+        "missing-cloud-list",
+        "missing-remote-stop-command",
+        "attended-receipt-not-unattended-capability",
+    }
 )
 
 _CLI_ENV_ALLOWLIST: frozenset[str] = frozenset(
@@ -154,6 +195,17 @@ def _publish_text(value: str) -> str:
     return _PROVIDER_KEY_PATTERN.sub("[redacted-token]", redact(value))
 
 
+def _sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _publish_account(account: str) -> str:
+    redacted = _publish_text(account)
+    if not redacted.strip() or len(redacted) > _MAX_ACCOUNT_CHARS:
+        return "[redacted-account]"
+    return redacted
+
+
 def _publishable(value: object, pattern: re.Pattern[str]) -> str | None:
     # The pattern runs first so oversized text never reaches redact's cache.
     if (
@@ -215,6 +267,24 @@ class ServedAttribution:
     model_status: AttributionState = "unknown"
     effort_status: AttributionState = "unknown"
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.model_status, str) or self.model_status not in _ATTRIBUTION_STATES:
+            raise ValueError("served model_status must be one of observed, unknown, or conflicting")
+        if not isinstance(self.effort_status, str) or self.effort_status not in _ATTRIBUTION_STATES:
+            raise ValueError("served effort_status must be one of observed, unknown, or conflicting")
+        if self.model_status == "observed":
+            if _publishable_model(self.model) is None:
+                raise ValueError("observed served model must be a known model slug of at most 64 characters")
+        elif self.model is not None:
+            raise ValueError("non-observed served model must be None")
+        if self.effort_status == "observed":
+            if _publishable(self.effort, _EFFORT_PATTERN) is None:
+                raise ValueError("observed served effort must be one of the known efforts")
+        elif self.effort is not None:
+            raise ValueError("non-observed served effort must be None")
+        if self.model_status == "conflicting" and self.effort_status == "observed":
+            raise ValueError("served effort_status cannot be observed when model_status is conflicting")
+
 
 @dataclass(frozen=True)
 class BoundRun:
@@ -260,6 +330,21 @@ class StopOutcome:
 
 
 @dataclass(frozen=True)
+class PersistedRunState:
+    bound: BoundRun
+    observation: RunObservation | None = None
+    stop: StopOutcome | None = None
+    machine: str = "unknown"
+    cli_version: str = "unknown"
+
+
+@dataclass(frozen=True)
+class _LoadedState:
+    state: PersistedRunState
+    account_sha256: str
+
+
+@dataclass(frozen=True)
 class CliCapabilities:
     cloud_get: bool
     cloud_list: bool
@@ -301,6 +386,7 @@ class GrokCliLifecycleConfig:
     confirm_polls: int = 1
     extra_env: Mapping[str, str] = field(default_factory=dict)
     cli_version: str = "unknown"
+    work_root: Path | None = None
 
     def __post_init__(self) -> None:
         _require_nonempty_token(self.cli_binary, "cli_binary")
@@ -308,6 +394,11 @@ class GrokCliLifecycleConfig:
             object.__setattr__(self, "home", Path(self.home))
         if not _is_encodable_token(str(self.home)):
             raise ValueError("home must be an encodable path")
+        if self.work_root is not None:
+            if not isinstance(self.work_root, (str, Path)):
+                raise ValueError("work_root must be a path or None")
+            _require_nonempty_token(str(self.work_root), "work_root")
+            object.__setattr__(self, "work_root", Path(self.work_root))
         if (
             isinstance(self.timeout_seconds, bool)
             or not isinstance(self.timeout_seconds, (int, float))
@@ -600,7 +691,7 @@ def _observe_list(config: GrokCliLifecycleConfig, expected_run_id: str) -> _List
 def _classify_observation(bound: BoundRun, get_ev: _GetEvidence, list_ev: _ListEvidence) -> RunObservation:
     def obs(state: RunState, reason: str, remote_status: str = "unknown") -> RunObservation:
         return RunObservation(
-            state, reason, _publish_text(bound.account), _published_run_id(bound.run_id), remote_status, bound.requested
+            state, reason, _publish_account(bound.account), _published_run_id(bound.run_id), remote_status, bound.requested
         )
 
     def matched(state: RunState, remote_status: str) -> RunObservation:
