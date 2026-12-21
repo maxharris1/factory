@@ -2958,13 +2958,11 @@ class QaWorker:
         if trigger != "ended-final-intake":
             unconfirmed = _unconfirmed_timeout_stop(trigger)
             stall_stop = _unconfirmed_checkout_stall_stop(trigger)
-            expired = self.queue.now() >= _deadline(plan, row)
-            if unconfirmed is not None or trigger in FINAL_INTAKE or expired:
-                previous = "unread" if stall_stop is not None and unconfirmed is None else unconfirmed
-                self._watch_timeout(plan, row, previous, pending)
-                return
             if stall_stop is not None:
                 self._watch_checkout_stall_stop(plan, row, stall_stop, pending, first=False)
+                return
+            if unconfirmed is not None or trigger in FINAL_INTAKE or self.queue.now() >= _deadline(plan, row):
+                self._watch_timeout(plan, row, unconfirmed, pending)
                 return
         try:
             if trigger not in FINAL_INTAKE:
@@ -3325,11 +3323,13 @@ class QaWorker:
         if observed in ("unread", "no-result"):
             return
         if observed == "empty" or observed.partition(":")[0] == "refused":
-            stall_reason = f"checkout-stall:checkout-without-boot observed={observed_s}s"
+            close: _Close = ("gap", f"checkout-stall:checkout-without-boot observed={observed_s}s")
+            if observed == "empty" and self.queue.now() >= _deadline(plan, row):
+                close = ("timed-out", "no-result-in-time")
             if self._observes_final_checkpoint(row.runner) and self._streams_activity(row.runner):
-                pending.append((row, ("gap", stall_reason)))
+                pending.append((row, close))
                 return
-            self._close(row, "gap", stall_reason)
+            self._close(row, *close)
             return
         self._reconcile_timeout(plan, row, observed, partial)
 
@@ -3411,8 +3411,7 @@ class QaWorker:
             self._read_heartbeat(row, plan.repo)
 
         if not stopped:
-            if _unconfirmed_checkout_stall_stop(row.reason) is None:
-                self._mark_timeout_stop_unconfirmed(row, observed, result=partial)
+            self._mark_timeout_stop_unconfirmed(row, observed, result=partial)
         elif observed in ("unread", "no-result"):
             return
         if observed == "empty" and self._observes_final_checkpoint(row.runner):

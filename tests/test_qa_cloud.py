@@ -23042,7 +23042,7 @@ def test_checkout_stall_unconfirmed_stop_holds_lane(
     deadline2 = row2.started_at + 20 * 60
     assert deadline2 < checkout_at2 + 960 + BACKOFF_SECONDS
     _poll_at(lab2, deadline2)
-    assert [item[3:5] for item in lab2.lanes()] == [("running", "timeout-stop-unconfirmed:empty")]
+    assert [item[3:5] for item in lab2.lanes()] == [("running", "checkout-stall-stop-unconfirmed:900")]
     assert fake2.stopped == []
     assert len(lab2.run.rows(
         "SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-stop-unconfirmed'",
@@ -23434,3 +23434,93 @@ def test_checkout_stall_unread_stop_holds_past_deadline_and_cancel(
         _poll_at(lab, at)
         _assert_stall_held(lab, row)
     assert lab.worker._open_count("claude-cloud") == 1
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+@pytest.mark.parametrize("boundary", ["acknowledged-at-deadline", "confirmed-before-deadline"])
+def test_checkout_stall_refused_evidence_at_deadline_never_relaunches(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch, boundary: str,
+) -> None:
+    lab, row, receipts = _checkout_stall_lab(tmp_path, replay_root, enforce=REPO)
+    fake = lab.fakes["claude-cloud"]
+    checkout_at = _drive_to_checkout_stall_899(lab, row, receipts)
+    deadline = row.started_at + 20 * 60
+    drops: list[str] = []
+    real_drop = QaWorker._drop
+
+    def counted_drop(self: QaWorker, target: LaneRow, reason: str, *, stop: bool = True) -> None:
+        drops.append(reason)
+        real_drop(self, target, reason, stop=stop)
+
+    monkeypatch.setattr(QaWorker, "_drop", counted_drop)
+
+    if boundary == "acknowledged-at-deadline":
+        with monkeypatch.context() as patch:
+            patch.setattr(fake, "stop_reply", lambda _agent_id: None)
+            _poll_at(lab, checkout_at + 900)
+        _assert_stall_held(lab, row)
+    else:
+        real_fetch = lab.storage.fetch
+
+        def down_after_stop(key: str, dest: Path, max_bytes: int) -> bool:
+            if fake.stopped:
+                raise StorageError("result-down")
+            return real_fetch(key, dest, max_bytes)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(lab.storage, "fetch", down_after_stop)
+            _poll_at(lab, checkout_at + 900)
+        _assert_one_attempt(lab, row, _STALL_HELD)
+        assert len(_stop_events(lab, row, "qa-stop-confirmed")) == 1
+
+    key = lane_prefix(REPO, row.run_id, row.lane_no) + VERDICT_NAME
+    lab.storage.objects[key] = json.dumps({"run_id": row.run_id, "lane": row.lane_no, "commit": HEAD_B}).encode()
+    lab.storage.stamp(key, deadline - 1)
+
+    for at in (deadline, deadline + 15, deadline + 30):
+        _restart_worker(lab)
+        _poll_at(lab, at)
+        _assert_stall_blocked(lab, row)
+    saved = _saved_startup(lab, row).stop
+    assert saved is not None and saved.reply_class == "acknowledged"
+    assert drops == []
+    assert len(lab.posted) == 1
+
+
+def _guide_decision_query() -> str:
+    guide = (Path(__file__).resolve().parents[1] / "knowledge-base/OPERATIONS.md").read_text(encoding="utf-8")
+    section = guide.split("### Enable early checkout-stall failure", 1)[1]
+    listing = section.split("lane attempt's decisions in order", 1)[1]
+    return listing.split('sqlite3 -readonly snapshot.db "', 1)[1].split('"', 1)[0]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("write", ["recorded", "candidate-lost"])
+def test_checkout_stall_guide_query_keeps_attempt_and_lost_write_is_logged(
+    tmp_path: Path, replay_root: Path, write: str,
+) -> None:
+    lab, row, receipts = _checkout_stall_lab(tmp_path, replay_root, shadow=REPO)
+    if write == "candidate-lost":
+        with lab.run.queue.connect() as connection:
+            connection.execute(
+                "CREATE TRIGGER lose_candidate BEFORE INSERT ON job_events "
+                "WHEN NEW.event = 'qa-checkout-stall' AND NEW.detail LIKE '%candidate:%' "
+                "BEGIN SELECT RAISE(ABORT, 'lost'); END"
+            )
+    checkout_at = row.started_at + 34
+    lab.storage.objects[_first_live_key(row.runner, "startup/checkout.json")] = receipts["checkout"]
+    for elapsed in range(0, 901, 15):
+        _private_poll(lab, checkout_at + elapsed)
+
+    listed = lab.run.rows(_guide_decision_query())
+    assert {(job_id, lane_id, attempt, runner) for job_id, lane_id, attempt, runner, *_ in listed} == {
+        (row.job_id, row.lane_id, row.attempt, "claude-cloud"),
+    }
+    decisions = [decision.split(" ", 1)[0] for *_, decision in listed]
+    lost = [line for line in lab.logs if "qa-checkout-stall not recorded" in line]
+    if write == "recorded":
+        assert decisions == ["abstain:no-verified-checkout", "wait:below-threshold", "candidate:threshold-met"]
+        assert lost == []
+    else:
+        assert decisions == ["abstain:no-verified-checkout", "wait:below-threshold"]
+        assert lost == [f"qa lane {row.lane_no} of {row.run_id}: qa-checkout-stall not recorded: IntegrityError"]
