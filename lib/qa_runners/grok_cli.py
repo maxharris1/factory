@@ -44,6 +44,7 @@ from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 __all__ = [
     "BillingProof",
     "FIRST_MISSING_PROOF_ORDER",
+    "LaunchPreparation",
     "OneSendRecoveryProof",
     "PrivateCollectionProof",
     "ProductionOptIn",
@@ -58,6 +59,7 @@ __all__ = [
     "evaluate_versioned_contract",
     "observe_bound_attempt",
     "observe_versioned_records",
+    "plan_production_launch",
     "resolve_pin",
     "verify_proof_bundle",
 ]
@@ -521,10 +523,28 @@ def _opt_in_issue(opt_in: object, now: object) -> str | None:
     return None if opt_in.enabled is True else "opt-in-disabled"
 
 
-def evaluate_production_readiness(lane: object, opt_in: object, *, now: object) -> ReadinessDecision:
-    """Decide whether ``lane`` may use the personal Grok CLI transport, refusing at the first missing proof.
+@dataclass(frozen=True)
+class LaunchPreparation:
+    """A planned launch for the measured checkout head; it carries no proof that this head ever ran."""
 
-    It never sends, registers or launches anything; its only side effects are read-only git calls on the checkout.
+    resolved_pin: PinRequest
+    contract_decision: ContractDecision
+    launch_plan: LaunchPlan = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if (
+            not _is_explicit_pin(self.resolved_pin)
+            or type(self.contract_decision) is not ContractDecision
+            or self.contract_decision.status != "compatible"
+            or type(self.launch_plan) is not LaunchPlan
+        ):
+            raise ValueError("a launch preparation requires an explicit pin, a compatible contract and a launch plan")
+
+
+def plan_production_launch(lane: object, opt_in: object, *, now: object) -> LaunchPreparation | ReadinessDecision:
+    """Run the readiness steps before the proof bundle, refusing at the first missing one.
+
+    It never reads ``opt_in.proof_bundle``; its only side effects are read-only git calls on the checkout.
     """
     code = _opt_in_issue(opt_in, now)
     if code is not None:
@@ -583,6 +603,19 @@ def evaluate_production_readiness(lane: object, opt_in: object, *, now: object) 
         measured.head, measured.trusted_base, fingerprint
     ):
         return _refuse("included-only-protection", "plan-drift", pin, contract)
+    return LaunchPreparation(pin, contract, launch_plan)
+
+
+def evaluate_production_readiness(lane: object, opt_in: object, *, now: object) -> ReadinessDecision:
+    """Decide whether ``lane`` may use the personal Grok CLI transport, refusing at the first missing proof.
+
+    It never sends, registers or launches anything; its only side effects are read-only git calls on the checkout.
+    """
+    prepared = plan_production_launch(lane, opt_in, now=now)
+    if isinstance(prepared, ReadinessDecision):
+        return prepared
+    assert isinstance(opt_in, ProductionOptIn)
+    pin, contract, launch_plan = prepared.resolved_pin, prepared.contract_decision, prepared.launch_plan
 
     verdict = verify_proof_bundle(
         opt_in.proof_bundle, launch_plan, contract, now=now, max_age_seconds=opt_in.max_age_seconds
