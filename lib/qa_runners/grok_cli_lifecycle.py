@@ -14,12 +14,22 @@ import time
 from types import MappingProxyType
 from typing import Literal
 
-from lib.qa_runners import AgentStatus
+from lib.qa_runners import AgentStatus, LaunchFailed
 
 RunState = Literal["active", "ended", "unknown", "conflicting"]
 _StatusClass = Literal["active", "ended", "unrecognized"]
 
 CLI_COMMANDS: Mapping[str, tuple[str, ...]] = MappingProxyType({"get": ("cloud", "get"), "list": ("cloud", "list")})
+CLI_HELP_ARGS: tuple[str, ...] = ("cloud", "--help")
+_KNOWN_STOP_COMMANDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {"stop": ("cloud", "stop"), "cancel": ("cloud", "cancel")}
+)
+_KNOWN_HELP_SUBCOMMANDS: frozenset[str] = frozenset({"get", "list", *_KNOWN_STOP_COMMANDS})
+_COMMANDS_HEADER_PATTERN = re.compile(r"^(?:Commands|Subcommands):\s*$", re.IGNORECASE)
+_HELP_COMMAND_SPEC = r"(?P<cmd>[a-z][a-z0-9_-]*)(?: (?:<[^<>\s]+>|\[[^\[\]\s]+\]))*"
+_HELP_COMMAND_ENTRY_PATTERN = re.compile(rf"^{_HELP_COMMAND_SPEC}(?:\t| {{2,}})\S.*$")
+_HELP_BARE_COMMAND_PATTERN = re.compile(rf"^{_HELP_COMMAND_SPEC}$")
+_PROBE_ERROR_CODES: frozenset[str] = frozenset({"timeout", "oversize", "auth-failed", "cli-failed", "malformed"})
 CLI_FORMAT_ARGS: tuple[str, ...] = ("--format", "json")
 CLI_CURSOR_FLAG: str = "--cursor"
 SCHEMA_RUN_ID_KEY: str = "id"
@@ -133,6 +143,37 @@ class RunObservation:
     account: str
     run_id: str
     remote_status: str
+
+
+@dataclass(frozen=True)
+class CliCapabilities:
+    cloud_get: bool
+    cloud_list: bool
+    stop_command: tuple[str, ...] | None
+    probe_error: str | None = None
+
+
+@dataclass(frozen=True)
+class AttendedStopReceipt:
+    run_id: str
+    account: str
+    remote_terminal_confirmed: bool
+
+    def __post_init__(self) -> None:
+        _require_nonempty_token(self.run_id, "run_id", allow_leading_dash=False)
+        _require_nonempty_token(self.account, "account")
+        if not isinstance(self.remote_terminal_confirmed, bool):
+            raise ValueError("remote_terminal_confirmed must be a bool")
+
+
+@dataclass(frozen=True)
+class CapabilityAssessment:
+    unattended_capable: bool
+    can_observe: bool
+    can_stop: bool
+    stop_command: tuple[str, ...] | None
+    attended_stop_receipt_seen: bool
+    refusal_reasons: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -447,6 +488,111 @@ def _classify_observation(bound: BoundRun, get_ev: _GetEvidence, list_ev: _ListE
     return obs("unknown", "not-listed")
 
 
+def _parse_cloud_help(text: str) -> CliCapabilities:
+    found: set[str] = set()
+    in_commands = False
+    command_indent: str | None = None
+    block_described: set[str] = set()
+    block_bare: set[str] = set()
+    block_has_described = False
+    block_has_other = False
+
+    def flush_block() -> None:
+        nonlocal command_indent, block_has_described, block_has_other
+        if block_has_described:
+            found.update(block_described)
+        elif not block_has_other:
+            found.update(block_bare)
+        block_described.clear()
+        block_bare.clear()
+        command_indent = None
+        block_has_described = False
+        block_has_other = False
+
+    for raw_line in text.split("\n"):
+        line = raw_line.rstrip(" \t\r")
+        if not line.strip():
+            flush_block()
+            in_commands = False
+            continue
+        stripped_left = line.lstrip(" \t")
+        indent = line[: len(line) - len(stripped_left)]
+        if not indent:
+            flush_block()
+            in_commands = bool(_COMMANDS_HEADER_PATTERN.match(stripped_left))
+            continue
+        if not in_commands:
+            continue
+        if command_indent is None:
+            command_indent = indent
+        if indent != command_indent:
+            block_has_other = True
+            continue
+        described_match = _HELP_COMMAND_ENTRY_PATTERN.match(stripped_left)
+        if described_match is not None:
+            block_has_described = True
+            token = described_match.group("cmd")
+            if token in _KNOWN_HELP_SUBCOMMANDS:
+                block_described.add(token)
+            continue
+        bare_match = _HELP_BARE_COMMAND_PATTERN.match(stripped_left)
+        if bare_match is not None:
+            token = bare_match.group("cmd")
+            if token in _KNOWN_HELP_SUBCOMMANDS:
+                block_bare.add(token)
+            continue
+        block_has_other = True
+
+    flush_block()
+
+    stop_command: tuple[str, ...] | None = None
+    for name in ("stop", "cancel"):
+        if name in found:
+            stop_command = _KNOWN_STOP_COMMANDS[name]
+            break
+
+    return CliCapabilities(
+        cloud_get="get" in found,
+        cloud_list="list" in found,
+        stop_command=stop_command,
+        probe_error=None,
+    )
+
+
+def assess_capability(
+    caps: CliCapabilities,
+    attended_receipt: AttendedStopReceipt | None = None,
+) -> CapabilityAssessment:
+    probe_ok = caps.probe_error is None
+    can_observe = probe_ok and caps.cloud_get and caps.cloud_list
+    valid_stop = caps.stop_command if (probe_ok and caps.stop_command in _KNOWN_STOP_COMMANDS.values()) else None
+    can_stop = valid_stop is not None
+    unattended_capable = can_observe and can_stop and probe_ok
+
+    reasons: list[str] = []
+    if caps.probe_error is not None:
+        code = caps.probe_error if caps.probe_error in _PROBE_ERROR_CODES else "cli-failed"
+        reasons.append(f"probe-{code}")
+    else:
+        if not caps.cloud_get:
+            reasons.append("missing-cloud-get")
+        if not caps.cloud_list:
+            reasons.append("missing-cloud-list")
+        if not can_stop:
+            reasons.append("missing-remote-stop-command")
+    if attended_receipt is not None and not can_stop:
+        reasons.append("attended-receipt-not-unattended-capability")
+
+    return CapabilityAssessment(
+        unattended_capable=unattended_capable,
+        can_observe=can_observe,
+        can_stop=can_stop,
+        stop_command=valid_stop,
+        attended_stop_receipt_seen=attended_receipt is not None,
+        refusal_reasons=tuple(reasons),
+    )
+
+
 class GrokCliLifecycle:
     def __init__(self, config: GrokCliLifecycleConfig) -> None:
         self._config = config
@@ -454,6 +600,17 @@ class GrokCliLifecycle:
 
     def register_run(self, bound: BoundRun) -> None:
         self._bindings[bound.agent_id] = bound
+
+    def probe_capabilities(self) -> CliCapabilities:
+        result = _run_cli(self._config, CLI_HELP_ARGS)
+        if not result.ok:
+            return CliCapabilities(
+                cloud_get=False,
+                cloud_list=False,
+                stop_command=None,
+                probe_error=result.error_reason or "cli-failed",
+            )
+        return _parse_cloud_help(result.stdout)
 
     def observe_run(self, agent_id: str) -> RunObservation:
         bound = self._bindings.get(agent_id)
@@ -466,3 +623,10 @@ class GrokCliLifecycle:
 
     def status(self, agent_id: str) -> AgentStatus:
         return "ended" if self.observe_run(agent_id).state == "ended" else "running"
+
+    def stop(self, agent_id: str, *, attended_receipt: AttendedStopReceipt | None = None) -> None:
+        assessment = assess_capability(self.probe_capabilities(), attended_receipt=attended_receipt)
+        if not assessment.unattended_capable:
+            reasons = ", ".join(assessment.refusal_reasons)
+            raise LaunchFailed(f"unattended-stop-refused: {reasons}")
+        raise LaunchFailed("remote-stop-unsupported")
