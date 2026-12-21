@@ -180,6 +180,11 @@ digest to keep commands and identifiers private.
 [Selection and identity tests](../tests/test_qa_lane_profiles.py)
 cover these outputs and the default fallback for exploratory runs and mixed requirements.
 
+At [fresh QA dispatch](../lib/dispatch/qa.py), projects with lane profiles store the
+`qa-lane-audit/v1` record in `jobs.detail["lane_policy"]` for each arm, including
+default fallbacks. [Dispatch tests](../tests/test_qa_lane_selection.py) verify that
+projects without profiles omit the field and keep their existing runner assignments.
+
 With `qa.allocation`, [the runner policy](../lib/qa_runner_policy.py) selects one
 primary per repository and ticket. Dispatch stores the original draw in
 `jobs.detail.assignment`. The worker traverses `assignment.order` intersected with
