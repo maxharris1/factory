@@ -3311,7 +3311,7 @@ class QaWorker:
             self._read_heartbeat(row, plan.repo)
         if observed in ("unread", "no-result"):
             return
-        if observed == "empty":
+        if observed == "empty" or observed.partition(":")[0] == "refused":
             stall_reason = f"checkout-stall:checkout-without-boot observed={observed_s}s"
             if self._observes_final_checkpoint(row.runner) and self._streams_activity(row.runner):
                 pending.append((row, ("gap", stall_reason)))

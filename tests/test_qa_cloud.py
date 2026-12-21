@@ -23051,3 +23051,61 @@ def test_checkout_stall_unconfirmed_stop_holds_lane(
     assert [item[3:5] for item in lab2.lanes()] == [("timed-out", "no-result-in-time")]
     assert len(lab2.lanes()) == 1
     assert lab2.header()["result"] == "BLOCKED"
+
+    for variant, expected_lane in (
+        ("refused-checkpoint", ("gap", "checkout-stall:checkout-without-boot observed=900s")),
+        ("refused-result", ("gap", "checkout-stall:checkout-without-boot observed=900s")),
+        ("valid-handover", ("timed-out", "handover-timeout")),
+    ):
+        case_lab, case_row, case_receipts = _checkout_stall_lab(
+            tmp_path / variant, _variant_root(replay_root, variant), enforce=REPO,
+        )
+        case_checkout = _drive_to_checkout_stall_899(case_lab, case_row, case_receipts)
+        case_fake = case_lab.fakes["claude-cloud"]
+        case_fake.stop_errors.append(ConnectionError("stop-unavailable"))
+        case_drops: list[tuple[str, str]] = []
+        real_case_drop = case_lab.worker._drop
+
+        def spy_case_drop(
+            target: LaneRow, reason: str, *, stop: bool = True,
+            _drops: list[tuple[str, str]] = case_drops, _real: Any = real_case_drop,
+        ) -> None:
+            _drops.append((target.lane_id, reason))
+            _real(target, reason, stop=stop)
+
+        monkeypatch.setattr(case_lab.worker, "_drop", spy_case_drop)
+
+        _poll_at(case_lab, case_checkout + 900)
+        assert [item[3:5] for item in case_lab.lanes()] == [("running", "checkout-stall-stop-unconfirmed:900")]
+        case_prefix = lane_prefix(REPO, case_row.run_id, case_row.lane_no)
+        if variant == "refused-checkpoint":
+            case_lab.storage.objects[case_prefix + VERDICT_NAME] = json.dumps(
+                {"run_id": case_row.run_id, "lane": case_row.lane_no, "commit": HEAD_B}
+            ).encode()
+        elif variant == "refused-result":
+            case_lab.storage.objects[case_prefix + RESULT_NAME] = json.dumps(
+                {
+                    "run_id": case_row.run_id,
+                    "lane": case_row.lane_no,
+                    "kind": case_row.kind,
+                    "commit": HEAD_B,
+                    "base_commit": BASE,
+                    "method": "fallback-playwright",
+                    "status": "PASS",
+                    "scenarios": [scenario("s-1", "verified")],
+                    "artifacts": [],
+                }
+            ).encode()
+            case_lab.storage.stamp(case_prefix + RESULT_NAME, case_checkout + 910)
+        else:
+            case_lab.storage.objects[case_prefix + VERDICT_NAME] = json.dumps(
+                {"run_id": case_row.run_id, "lane": case_row.lane_no, "commit": HEAD_A}
+            ).encode()
+
+        _poll_at(case_lab, case_checkout + 915)
+        assert case_drops == []
+        assert case_fake.stopped == [case_row.agent_id]
+        assert [item[3:5] for item in case_lab.lanes()] == [expected_lane]
+        assert len(case_lab.lanes()) == 1
+        assert case_lab.worker._open_count("claude-cloud") == 0
+        assert case_lab.header()["result"] == "BLOCKED"
