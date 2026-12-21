@@ -10,9 +10,10 @@ from typing import Any
 
 import pytest
 
-from lib.qa_runners import grok_cli_contract, grok_cli_plan, registered
+from lib.qa_runners import Lane, grok_cli_contract, grok_cli_plan, registered
 from lib.qa_runners.grok_cli_contract import (
     ABSENCE_REASONS,
+    CONSUMER_REASONS,
     KNOWN_REASONS,
     MAX_HELP_BYTES,
     MAX_HELP_LINES,
@@ -32,7 +33,11 @@ from lib.qa_runners.grok_cli_contract import (
     PrivateDeliveryEvidence,
     RemoteTerminalEvidence,
     SafeReplyEvidence,
+    WorkerConsumerDecision,
+    WorkerRuntimeProofs,
     capability_matrix,
+    consume_contract_decision,
+    contract_plan_gate,
     evaluate_contract,
     grok_cli_2_0_25_help,
     listing_proves_absence,
@@ -41,7 +46,7 @@ from lib.qa_runners.grok_cli_contract import (
     verify_capability_evidence,
 )
 from lib.qa_runners.grok_cli_lifecycle import _parse_cloud_help
-from lib.qa_runners.grok_cli_plan import PinRequest
+from lib.qa_runners.grok_cli_plan import LaunchPlan, PinRequest, Refusal
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = ROOT / "lib/qa_runners/grok_cli_contract.py"
@@ -231,7 +236,13 @@ def test_module_is_offline_and_unregistered() -> None:
         elif isinstance(node, ast.ImportFrom):
             assert node.level == 0 and node.module in allowed_modules, node.module
             if node.module == "lib.qa_runners.grok_cli_plan":
-                assert {alias.name for alias in node.names} <= {"PinRequest", "SUPPORTED_CLI_PARAMS"}
+                assert {alias.name for alias in node.names} <= {
+                    "Gate",
+                    "LaunchPlan",
+                    "PinRequest",
+                    "Refusal",
+                    "SUPPORTED_CLI_PARAMS",
+                }
         elif isinstance(node, ast.Call):
             func = node.func
             name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
@@ -1651,3 +1662,503 @@ def test_absence_decision_zero_raw_material(
         assert set(result.reasons) <= ABSENCE_REASONS
         for text in (repr(result), str(result), repr(asdict(result)), json.dumps(asdict(result))):
             assert "sentinel" not in text.lower()
+
+
+class _StrSub(str):
+    pass
+
+
+_UNSET = object()
+
+
+def _launch_plan(
+    model: Any = "grok-4.7",
+    model_params: Any = (),
+    *,
+    lane: Any = _UNSET,
+    account: str = "personal-acct",
+    cwd: str = "/offline/worktree",
+    env: tuple[tuple[str, str], ...] = (("HOME", "/offline/home"),),
+) -> LaunchPlan:
+    built_lane = (
+        Lane(
+            lane_id="lane-7405",
+            brief="offline test brief",
+            repo="maxharris1/factory",
+            base_ref="main",
+            environment_name="qa-env",
+            model=model,
+            commits=("deadbeef",),
+            model_params=model_params,
+        )
+        if lane is _UNSET
+        else lane
+    )
+    return LaunchPlan(
+        lane=built_lane,
+        account=account,
+        observed_at=1_700_000_000,
+        environment_fingerprint="env-fp",
+        cwd=cwd,
+        branch="factory/issue-7405",
+        head="deadbeef",
+        trusted_base="cafebabe",
+        env=env,
+    )
+
+
+def test_contract_plan_gate() -> None:
+    bare_inputs = synthetic_compatible_contract_inputs()
+    bare_decision = evaluate_contract(**vars(bare_inputs))
+    assert bare_decision.status == "compatible"
+    assert contract_plan_gate(bare_decision, verified_pin=bare_inputs.request.pin)(_launch_plan()) is None
+
+    tuned_pin = PinRequest("grok-4.7", effort="high", speed="fast")
+    tuned_inputs = synthetic_compatible_contract_inputs(pin=tuned_pin)
+    tuned_decision = evaluate_contract(**vars(tuned_inputs))
+    assert tuned_decision.status == "compatible"
+    tuned_plan = _launch_plan("grok-4.7", (("effort", "high"), ("speed", "fast")))
+    assert contract_plan_gate(tuned_decision, verified_pin=tuned_pin)(tuned_plan) is None
+
+    pinned = grok_cli_2_0_25_help()
+    for bad_decision in (
+        None,
+        object(),
+        {"status": "compatible"},
+        evaluate_contract(pinned, _request(), _safe_reply_evidence()),
+        evaluate_contract(pinned, _request()),
+        replace(bare_decision, matrix=None),
+    ):
+        gate = contract_plan_gate(bad_decision, verified_pin=bare_inputs.request.pin)
+        assert gate(_launch_plan()) == Refusal("contract-not-compatible", "contract")
+
+    bare_gate = contract_plan_gate(bare_decision, verified_pin=bare_inputs.request.pin)
+    bad_plans: tuple[Any, ...] = (
+        None,
+        object(),
+        Refusal("not-personal", "personal"),
+        _launch_plan(lane=None),
+        _launch_plan(lane=object()),
+    )
+    for bad_plan in bad_plans:
+        assert bare_gate(bad_plan) == Refusal("invalid-launch-plan", "plan")
+
+    for bad_pin in (None, "grok-4.7", PinRequest(None), PinRequest("grok-auto"), PinRequest("gpt-5")):
+        assert contract_plan_gate(bare_decision, verified_pin=bad_pin)(_launch_plan()) == Refusal(
+            "contract-pin-mismatch", "model"
+        )
+
+    non_str_effort: Any = 1
+    for bad_param_pin in (
+        PinRequest("grok-4.7", effort="high;x"),
+        PinRequest("grok-4.7", effort=non_str_effort),
+        PinRequest("grok-4.7", speed=_StrSub("fast")),
+    ):
+        assert contract_plan_gate(bare_decision, verified_pin=bad_param_pin)(_launch_plan()) == Refusal(
+            "contract-pin-mismatch", "model_params"
+        )
+
+    no_effort_decision = evaluate_contract(_capable_help(), _request(), _strong_evidence())
+    assert no_effort_decision.status == "compatible"
+    assert contract_plan_gate(
+        no_effort_decision, verified_pin=PinRequest("grok-x", effort="high")
+    )(_launch_plan("grok-x", (("effort", "high"),))) == Refusal("contract-pin-mismatch", "model_params")
+
+    for bad_model_plan in (
+        _launch_plan(model=None),
+        _launch_plan(model="grok-other"),
+        _launch_plan(model=_StrSub("grok-4.7")),
+    ):
+        assert bare_gate(bad_model_plan) == Refusal("contract-pin-mismatch", "model")
+
+    tuned_gate = contract_plan_gate(tuned_decision, verified_pin=tuned_pin)
+    for bad_params_plan in (
+        _launch_plan("grok-4.7", [("effort", "high"), ("speed", "fast")]),
+        _launch_plan("grok-4.7", (["effort", "high"], ["speed", "fast"])),
+        _launch_plan("grok-4.7", (("speed", "fast"), ("effort", "high"))),
+        _launch_plan("grok-4.7", (("effort", "low"), ("speed", "fast"))),
+        _launch_plan("grok-4.7", ((_StrSub("effort"), "high"), ("speed", "fast"))),
+        _launch_plan("grok-4.7", (("effort", _StrSub("high")), ("speed", "fast"))),
+        _launch_plan("grok-4.7", ()),
+    ):
+        assert tuned_gate(bad_params_plan) == Refusal("contract-pin-mismatch", "model_params")
+    assert bare_gate(tuned_plan) == Refusal("contract-pin-mismatch", "model_params")
+
+
+@pytest.mark.parametrize(
+    ("pin", "model_params"),
+    [
+        pytest.param(PinRequest("grok-4.7"), (), id="bare-pin"),
+        pytest.param(
+            PinRequest("grok-4.7", effort="high", speed="fast"),
+            (("effort", "high"), ("speed", "fast")),
+            id="effort-and-speed-pin",
+        ),
+    ],
+)
+def test_consume_contract_decision_ready(pin: PinRequest, model_params: tuple[tuple[str, str], ...]) -> None:
+    inputs = synthetic_compatible_contract_inputs(pin=pin)
+    decision = evaluate_contract(**vars(inputs))
+    absence = listing_proves_absence(decision, _COMPLETE_LISTING)
+    assert absence.proves_absence is True
+    result = consume_contract_decision(
+        decision,
+        plan_result=_launch_plan("grok-4.7", model_params),
+        runtime_proofs=WorkerRuntimeProofs(no_duplicate=absence, stop_ready=True),
+        expected_pin=pin,
+    )
+    assert result.ready_for_launch_gate is True
+    assert result.contract_status == "compatible"
+    assert result.reasons == ()
+    assert result.launch_authorized is False
+
+
+def test_consume_contract_decision_reasons() -> None:
+    inputs = synthetic_compatible_contract_inputs()
+    compatible = evaluate_contract(**vars(inputs))
+    valid_pin = inputs.request.pin
+    valid_plan = _launch_plan()
+    valid_absence = listing_proves_absence(compatible, _COMPLETE_LISTING)
+    valid_proofs = WorkerRuntimeProofs(no_duplicate=valid_absence, stop_ready=True)
+    limited_absence = listing_proves_absence(compatible, replace(_COMPLETE_LISTING, limit=50))
+    assert limited_absence.proves_absence is False
+
+    pinned = grok_cli_2_0_25_help()
+    incompatible_2025 = evaluate_contract(pinned, _request(), _safe_reply_evidence())
+    unverified_missing_evidence = evaluate_contract(inputs.help, inputs.request)
+    ambiguous = evaluate_contract(replace(inputs.help, send="broken\n"), inputs.request, inputs.evidence)
+    no_effort_compatible = evaluate_contract(_capable_help(), _request(), _strong_evidence())
+    no_effort_absence = listing_proves_absence(no_effort_compatible, _COMPLETE_LISTING)
+
+    cases: list[tuple[str, Any, Any, Any, Any, str, tuple[str, ...]]] = [
+        ("invalid-decision-none", None, valid_plan, valid_proofs, valid_pin, "unverified", ("invalid-decision",)),
+        (
+            "invalid-decision-obj",
+            object(),
+            valid_plan,
+            valid_proofs,
+            valid_pin,
+            "unverified",
+            ("invalid-decision",),
+        ),
+        (
+            "contract-incompatible",
+            incompatible_2025,
+            _launch_plan("grok-x"),
+            valid_proofs,
+            PinRequest("grok-x"),
+            "incompatible",
+            ("contract-not-compatible", "missing-unattended-stop", "unproved-private-input", "unsupported-paging"),
+        ),
+        (
+            "contract-unverified",
+            unverified_missing_evidence,
+            valid_plan,
+            valid_proofs,
+            valid_pin,
+            "unverified",
+            tuple(sorted({"contract-not-compatible", *unverified_missing_evidence.reasons})),
+        ),
+        (
+            "contract-ambiguous-help",
+            ambiguous,
+            valid_plan,
+            valid_proofs,
+            valid_pin,
+            "unverified",
+            ("ambiguous-help", "contract-not-compatible"),
+        ),
+        (
+            "contract-ambiguous-help-pin-mismatch",
+            ambiguous,
+            _launch_plan("grok-other"),
+            valid_proofs,
+            valid_pin,
+            "unverified",
+            ("ambiguous-help", "contract-not-compatible", "plan-pin-mismatch"),
+        ),
+        ("missing-plan", compatible, None, valid_proofs, valid_pin, "compatible", ("missing-launch-plan",)),
+        (
+            "plan-refused",
+            compatible,
+            Refusal("not-personal", "personal"),
+            valid_proofs,
+            valid_pin,
+            "compatible",
+            ("plan-refused",),
+        ),
+        ("invalid-plan-obj", compatible, object(), valid_proofs, valid_pin, "compatible", ("invalid-launch-plan",)),
+        (
+            "invalid-plan-lane-none",
+            compatible,
+            _launch_plan(lane=None),
+            valid_proofs,
+            valid_pin,
+            "compatible",
+            ("invalid-launch-plan",),
+        ),
+        (
+            "invalid-plan-lane-obj",
+            compatible,
+            _launch_plan(lane=object()),
+            valid_proofs,
+            valid_pin,
+            "compatible",
+            ("invalid-launch-plan",),
+        ),
+        ("missing-expected-pin", compatible, valid_plan, valid_proofs, None, "compatible", ("missing-expected-pin",)),
+        (
+            "pin-mismatch-model",
+            compatible,
+            _launch_plan("grok-other"),
+            valid_proofs,
+            valid_pin,
+            "compatible",
+            ("plan-pin-mismatch",),
+        ),
+        (
+            "pin-mismatch-lane-model-none",
+            compatible,
+            _launch_plan(model=None),
+            valid_proofs,
+            valid_pin,
+            "compatible",
+            ("plan-pin-mismatch",),
+        ),
+        (
+            "pin-mismatch-params-order",
+            compatible,
+            _launch_plan("grok-4.7", (("speed", "fast"), ("effort", "high"))),
+            valid_proofs,
+            PinRequest("grok-4.7", effort="high", speed="fast"),
+            "compatible",
+            ("plan-pin-mismatch",),
+        ),
+        (
+            "pin-mismatch-params-list",
+            compatible,
+            _launch_plan("grok-4.7", [("effort", "high")]),
+            valid_proofs,
+            PinRequest("grok-4.7", effort="high"),
+            "compatible",
+            ("plan-pin-mismatch",),
+        ),
+        (
+            "pin-mismatch-invalid-pin",
+            compatible,
+            valid_plan,
+            valid_proofs,
+            PinRequest("grok-auto"),
+            "compatible",
+            ("plan-pin-mismatch",),
+        ),
+        (
+            "pin-mismatch-undeclared-flag",
+            no_effort_compatible,
+            _launch_plan("grok-x", (("effort", "high"),)),
+            WorkerRuntimeProofs(no_duplicate=no_effort_absence, stop_ready=True),
+            PinRequest("grok-x", effort="high"),
+            "compatible",
+            ("plan-pin-mismatch",),
+        ),
+        ("missing-proofs-none", compatible, valid_plan, None, valid_pin, "compatible", ("missing-runtime-proofs",)),
+        (
+            "missing-proofs-dict",
+            compatible,
+            valid_plan,
+            {"no_duplicate": valid_absence, "stop_ready": True},
+            valid_pin,
+            "compatible",
+            ("missing-runtime-proofs",),
+        ),
+        (
+            "duplicate-limited-listing",
+            compatible,
+            valid_plan,
+            WorkerRuntimeProofs(no_duplicate=limited_absence, stop_ready=True),
+            valid_pin,
+            "compatible",
+            ("duplicate-check-unproved",),
+        ),
+        (
+            "duplicate-non-absence-bool",
+            compatible,
+            valid_plan,
+            WorkerRuntimeProofs(no_duplicate=True, stop_ready=True),
+            valid_pin,
+            "compatible",
+            ("duplicate-check-unproved",),
+        ),
+        (
+            "stop-false",
+            compatible,
+            valid_plan,
+            WorkerRuntimeProofs(no_duplicate=valid_absence, stop_ready=False),
+            valid_pin,
+            "compatible",
+            ("stop-unproved",),
+        ),
+        (
+            "stop-int-1",
+            compatible,
+            valid_plan,
+            WorkerRuntimeProofs(no_duplicate=valid_absence, stop_ready=1),
+            valid_pin,
+            "compatible",
+            ("stop-unproved",),
+        ),
+        (
+            "stop-str-true",
+            compatible,
+            valid_plan,
+            WorkerRuntimeProofs(no_duplicate=valid_absence, stop_ready="true"),
+            valid_pin,
+            "compatible",
+            ("stop-unproved",),
+        ),
+        (
+            "stop-none",
+            compatible,
+            valid_plan,
+            WorkerRuntimeProofs(no_duplicate=valid_absence, stop_ready=None),
+            valid_pin,
+            "compatible",
+            ("stop-unproved",),
+        ),
+        (
+            "default-runtime-proofs",
+            compatible,
+            valid_plan,
+            WorkerRuntimeProofs(),
+            valid_pin,
+            "compatible",
+            ("duplicate-check-unproved", "stop-unproved"),
+        ),
+        (
+            "multi-reason-accumulation",
+            None,
+            _launch_plan("grok-other"),
+            WorkerRuntimeProofs(no_duplicate=limited_absence, stop_ready=False),
+            valid_pin,
+            "unverified",
+            ("duplicate-check-unproved", "invalid-decision", "plan-pin-mismatch", "stop-unproved"),
+        ),
+        (
+            "multi-reason-missing-both",
+            compatible,
+            None,
+            None,
+            None,
+            "compatible",
+            ("missing-launch-plan", "missing-runtime-proofs"),
+        ),
+    ]
+    for case_id, decision, plan_result, proofs, expected_pin, expected_status, expected_reasons in cases:
+        result = consume_contract_decision(
+            decision,
+            plan_result=plan_result,
+            runtime_proofs=proofs,
+            expected_pin=expected_pin,
+        )
+        assert result.ready_for_launch_gate is False, case_id
+        assert result.contract_status == expected_status, case_id
+        assert result.reasons == expected_reasons, case_id
+        assert result.launch_authorized is False, case_id
+        assert set(result.reasons) <= CONSUMER_REASONS, case_id
+
+
+@pytest.mark.parametrize(
+    ("ready", "status", "reasons", "launch_authorized"),
+    [
+        pytest.param(True, "compatible", (), True, id="launch-authorized-true"),
+        pytest.param(True, "compatible", (), 0, id="launch-authorized-zero"),
+        pytest.param(1, "compatible", (), False, id="ready-int"),
+        pytest.param("true", "compatible", (), False, id="ready-str"),
+        pytest.param(False, "ok", ("plan-refused",), False, id="unknown-status"),
+        pytest.param(False, _StrSub("incompatible"), ("plan-refused",), False, id="status-str-subclass"),
+        pytest.param(False, "compatible", ("stop-unproved", "plan-refused"), False, id="unsorted-reasons"),
+        pytest.param(False, "compatible", ("plan-refused", "plan-refused"), False, id="duplicate-reasons"),
+        pytest.param(False, "compatible", ("unknown-reason",), False, id="unknown-reason"),
+        pytest.param(False, "compatible", (123,), False, id="non-str-reason"),
+        pytest.param(False, "compatible", (_StrSub("plan-refused"),), False, id="reason-str-subclass"),
+        pytest.param(False, "compatible", (["plan-refused"],), False, id="unhashable-reason"),
+        pytest.param(False, "compatible", ["plan-refused"], False, id="list-reasons"),
+        pytest.param(True, "compatible", ("plan-refused",), False, id="ready-with-reasons"),
+        pytest.param(True, "incompatible", (), False, id="ready-incompatible"),
+        pytest.param(True, "unverified", (), False, id="ready-unverified"),
+        pytest.param(False, "compatible", (), False, id="not-ready-empty-compatible"),
+        pytest.param(False, "incompatible", (), False, id="not-ready-empty-incompatible"),
+        pytest.param(False, "unverified", (), False, id="not-ready-empty-unverified"),
+    ],
+)
+def test_worker_consumer_decision_closed_vocabulary(
+    ready: Any, status: Any, reasons: Any, launch_authorized: Any
+) -> None:
+    with pytest.raises(ValueError):
+        WorkerConsumerDecision(ready, status, reasons, launch_authorized)
+
+
+def test_worker_consumer_zero_raw_material(
+    capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    compatible = evaluate_contract(**vars(synthetic_compatible_contract_inputs()))
+    poisoned_plan = _launch_plan(
+        model="grok-sentinel-model-7405",
+        model_params=(("effort", "SENTINEL_PARAM_7405"),),
+        account="SENTINEL_ACCOUNT_7405",
+        cwd="/SENTINEL_CWD_7405",
+        env=(("SENTINEL_ENV_KEY_7405", "SENTINEL_ENV_VAL_7405"),),
+    )
+    poisoned_pin = PinRequest("grok-sentinel-pin-7405", effort="SENTINEL_PIN_EFFORT_7405")
+    poisoned_refusal = Refusal("SENTINEL_REFUSAL_CODE_7405", "SENTINEL_REFUSAL_FIELD_7405")
+    poisoned_proofs = WorkerRuntimeProofs(no_duplicate="SENTINEL_NODUP_7405", stop_ready="SENTINEL_STOP_7405")
+
+    with caplog.at_level(logging.DEBUG):
+        decisions = (
+            consume_contract_decision(
+                {"status": "SENTINEL_DECISION_7405"},
+                plan_result=poisoned_plan,
+                runtime_proofs=poisoned_proofs,
+                expected_pin=poisoned_pin,
+            ),
+            consume_contract_decision(
+                compatible,
+                plan_result=poisoned_refusal,
+                runtime_proofs="SENTINEL_PROOFS_7405",
+                expected_pin=poisoned_pin,
+            ),
+            consume_contract_decision(
+                compatible,
+                plan_result=poisoned_plan,
+                runtime_proofs=poisoned_proofs,
+                expected_pin=poisoned_pin,
+            ),
+        )
+        bad_plan: Any = "SENTINEL_PLAN_7405"
+        gate_refusals = (
+            contract_plan_gate("SENTINEL_DECISION_7405", verified_pin=poisoned_pin)(poisoned_plan),
+            contract_plan_gate(compatible, verified_pin=poisoned_pin)(poisoned_plan),
+            contract_plan_gate(compatible, verified_pin="SENTINEL_PIN_7405")(poisoned_plan),
+            contract_plan_gate(compatible, verified_pin=PinRequest("grok-4.7"))(bad_plan),
+        )
+        bad_status_val: Any = "SENTINEL_STATUS_7405"
+        with pytest.raises(ValueError) as bad_status:
+            WorkerConsumerDecision(False, bad_status_val, ("plan-refused",))
+        with pytest.raises(ValueError) as bad_reason:
+            WorkerConsumerDecision(False, "compatible", ("SENTINEL_REASON_7405",))
+
+    assert capsys.readouterr() == ("", "")
+    assert caplog.records == []
+    assert "sentinel" not in str(bad_status.value).lower()
+    assert "sentinel" not in str(bad_reason.value).lower()
+
+    for decision in decisions:
+        assert decision.launch_authorized is False
+        assert set(decision.reasons) <= CONSUMER_REASONS
+        for text in (repr(decision), str(decision), repr(asdict(decision)), json.dumps(asdict(decision))):
+            assert "sentinel" not in text.lower(), text
+
+    for refusal in gate_refusals:
+        assert type(refusal) is Refusal
+        for text in (repr(refusal), str(refusal), repr(asdict(refusal)), json.dumps(asdict(refusal))):
+            assert "sentinel" not in text.lower(), text

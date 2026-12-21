@@ -3,9 +3,9 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
-from lib.qa_runners.grok_cli_plan import SUPPORTED_CLI_PARAMS, PinRequest
+from lib.qa_runners.grok_cli_plan import SUPPORTED_CLI_PARAMS, Gate, LaunchPlan, PinRequest, Refusal
 
 MAX_HELP_BYTES = 16384
 MAX_HELP_LINES = 256
@@ -69,6 +69,21 @@ ABSENCE_REASONS: frozenset[str] = frozenset(
         "truncated-listing",
         "unpaged-listing",
         "unsupported-paging",
+    }
+)
+_CONTRACT_STATUSES: frozenset[str] = frozenset({"compatible", "incompatible", "unverified"})
+CONSUMER_REASONS: frozenset[str] = KNOWN_REASONS | frozenset(
+    {
+        "contract-not-compatible",
+        "duplicate-check-unproved",
+        "invalid-decision",
+        "invalid-launch-plan",
+        "missing-expected-pin",
+        "missing-launch-plan",
+        "missing-runtime-proofs",
+        "plan-pin-mismatch",
+        "plan-refused",
+        "stop-unproved",
     }
 )
 _UNVERIFIED_REASONS: frozenset[str] = frozenset({"ambiguous-help", "incomplete-proof", "unverified-release"})
@@ -588,12 +603,49 @@ def verify_capability_evidence(
     return tuple(sorted(reasons))
 
 
+def _valid_pin_model(model: object) -> TypeGuard[str]:
+    if type(model) is not str or _GROK_PIN_RE.fullmatch(model) is None:
+        return False
+    return not (set(re.split(r"[^a-z0-9]+", model)) & _UNRESOLVED_SEGMENTS)
+
+
 def _model_supported(request: CommandRequest) -> bool:
     model = request.pin.model
-    if not isinstance(model, str) or _GROK_PIN_RE.fullmatch(model) is None:
-        return False
     # Set operators raise on a plain str, where `in` would match a substring.
-    return not set(re.split(r"[^a-z0-9]+", model)) & _UNRESOLVED_SEGMENTS and {model} <= request.approved_models
+    return _valid_pin_model(model) and {model} <= request.approved_models
+
+
+def _validated_pin_params(
+    matrix: CapabilityMatrix | None, pin: object
+) -> tuple[str, tuple[tuple[str, str], ...]] | None:
+    if type(pin) is not PinRequest or not _valid_pin_model(pin.model):
+        return None
+    params: list[tuple[str, str]] = []
+    for name in sorted(SUPPORTED_CLI_PARAMS):
+        val = getattr(pin, name)
+        if val is None:
+            continue
+        if type(val) is not str or _PARAM_VALUE_RE.fullmatch(val) is None:
+            return None
+        if matrix is not None and f"--{name}" not in matrix.send_value_flags:
+            return None
+        params.append((name, val))
+    return pin.model, tuple(params)
+
+
+def _exact_model_params_match(actual: object, expected: tuple[tuple[str, str], ...]) -> bool:
+    if type(actual) is not tuple or len(actual) != len(expected):
+        return False
+    for pair, expected_pair in zip(actual, expected):
+        if (
+            type(pair) is not tuple
+            or len(pair) != 2
+            or type(pair[0]) is not str
+            or type(pair[1]) is not str
+            or pair != expected_pair
+        ):
+            return False
+    return True
 
 
 def evaluate_contract(
@@ -702,3 +754,125 @@ def listing_proves_absence(decision: object, listing: object) -> AbsenceDecision
             reasons.add("non-exhausted-listing")
 
     return AbsenceDecision(proves_absence=not reasons, reasons=tuple(sorted(reasons)))
+
+
+@dataclass(frozen=True)
+class WorkerRuntimeProofs:
+    no_duplicate: object = None
+    stop_ready: object = False
+
+
+@dataclass(frozen=True)
+class WorkerConsumerDecision:
+    ready_for_launch_gate: bool
+    contract_status: Literal["compatible", "incompatible", "unverified"]
+    reasons: tuple[str, ...]
+    launch_authorized: Literal[False] = False
+
+    def __post_init__(self) -> None:
+        if self.launch_authorized is not False:
+            raise ValueError("a worker consumer decision cannot authorize a launch")
+        if type(self.ready_for_launch_gate) is not bool:
+            raise ValueError("ready_for_launch_gate must be a bool")
+        if type(self.contract_status) is not str or self.contract_status not in _CONTRACT_STATUSES:
+            raise ValueError("contract_status must be in the closed contract status vocabulary")
+        if (
+            type(self.reasons) is not tuple
+            or not all(type(reason) is str and reason in CONSUMER_REASONS for reason in self.reasons)
+            or tuple(sorted(set(self.reasons))) != self.reasons
+        ):
+            raise ValueError("expected sorted, unique consumer reasons from the closed vocabulary")
+        if self.ready_for_launch_gate is not (self.reasons == ()):
+            raise ValueError("ready_for_launch_gate must be true exactly when reasons are empty")
+        if self.ready_for_launch_gate and self.contract_status != "compatible":
+            raise ValueError("ready_for_launch_gate requires a compatible contract")
+
+
+def contract_plan_gate(decision: object, *, verified_pin: object) -> Gate:
+    """Return a plan post-gate verifying compatibility and pin binding.
+
+    Callers must pass the same PinRequest evaluated by evaluate_contract().
+    """
+
+    def _gate(launch_plan: LaunchPlan) -> Refusal | None:
+        if type(decision) is not ContractDecision or decision.status != "compatible" or decision.matrix is None:
+            return Refusal("contract-not-compatible", "contract")
+        if type(launch_plan) is not LaunchPlan or not (
+            hasattr(launch_plan.lane, "model") and hasattr(launch_plan.lane, "model_params")
+        ):
+            return Refusal("invalid-launch-plan", "plan")
+        expected = _validated_pin_params(decision.matrix, verified_pin)
+        if expected is None:
+            bad_model = type(verified_pin) is not PinRequest or not _valid_pin_model(verified_pin.model)
+            return Refusal("contract-pin-mismatch", "model" if bad_model else "model_params")
+        expected_model, expected_params = expected
+        lane = launch_plan.lane
+        if type(lane.model) is not str or lane.model != expected_model:
+            return Refusal("contract-pin-mismatch", "model")
+        if not _exact_model_params_match(lane.model_params, expected_params):
+            return Refusal("contract-pin-mismatch", "model_params")
+        return None
+
+    return _gate
+
+
+def consume_contract_decision(
+    decision: object,
+    *,
+    plan_result: object = None,
+    runtime_proofs: object = None,
+    expected_pin: object = None,
+) -> WorkerConsumerDecision:
+    """Gate entry to the worker launch gate using a contract decision, LaunchPlan, and runtime proofs.
+
+    Callers must pass the same PinRequest evaluated by evaluate_contract() as expected_pin.
+    """
+    reasons: set[str] = set()
+
+    if type(decision) is not ContractDecision:
+        contract_status: Literal["compatible", "incompatible", "unverified"] = "unverified"
+        matrix: CapabilityMatrix | None = None
+        reasons.add("invalid-decision")
+    else:
+        contract_status = decision.status
+        matrix = decision.matrix
+        if contract_status != "compatible":
+            reasons.add("contract-not-compatible")
+            reasons.update(decision.reasons)
+
+    if plan_result is None:
+        reasons.add("missing-launch-plan")
+    elif type(plan_result) is Refusal:
+        reasons.add("plan-refused")
+    elif type(plan_result) is not LaunchPlan or not (
+        hasattr(plan_result.lane, "model") and hasattr(plan_result.lane, "model_params")
+    ):
+        reasons.add("invalid-launch-plan")
+    elif expected_pin is None:
+        reasons.add("missing-expected-pin")
+    else:
+        expected = _validated_pin_params(matrix, expected_pin)
+        if (
+            expected is None
+            or type(plan_result.lane.model) is not str
+            or plan_result.lane.model != expected[0]
+            or not _exact_model_params_match(plan_result.lane.model_params, expected[1])
+        ):
+            reasons.add("plan-pin-mismatch")
+
+    if type(runtime_proofs) is not WorkerRuntimeProofs:
+        reasons.add("missing-runtime-proofs")
+    else:
+        if (
+            type(runtime_proofs.no_duplicate) is not AbsenceDecision
+            or runtime_proofs.no_duplicate.proves_absence is not True
+        ):
+            reasons.add("duplicate-check-unproved")
+        if runtime_proofs.stop_ready is not True:
+            reasons.add("stop-unproved")
+
+    return WorkerConsumerDecision(
+        ready_for_launch_gate=not reasons and contract_status == "compatible",
+        contract_status=contract_status,
+        reasons=tuple(sorted(reasons)),
+    )
