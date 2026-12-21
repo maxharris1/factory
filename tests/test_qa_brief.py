@@ -28,8 +28,8 @@ import pytest
 from lib.brief import BriefError, render_qa_brief
 from lib.brief import qa as qa_brief
 from lib.brief.qa import WORKTREE, LaneFacts, Scenario, pack_ids
-from lib.factory_md import QaLane
-from lib.qa_cloud import s_id
+from lib.factory_md import QaLane, QaLanePrerequisites
+from lib.qa_cloud import LaneRow, qa_id, rejection, s_id
 from lib.qa_runners._claude_cloud_exec import LAUNCH_ARGUMENT_CAP
 from lib.qa_storage import (
     HEARTBEAT_CAP, HEARTBEAT_ENTRIES, STARTUP_PHASES, STARTUP_RECEIPT_CAP, CheckpointLinks, DownloadLink,
@@ -2111,7 +2111,12 @@ def test_boot_probe_whole_requires_complete_final_http_response(tmp_path: Path) 
             assert (result.returncode == 0) is expected, (payload, e, result)
 
 
-def test_signed_long_cloud_brief_fits_launch_argument_cap() -> None:
+_MAX_PREREQUISITES = QaLanePrerequisites(executables=tuple(f"tool-{i:027d}" for i in range(16)))
+
+
+@pytest.mark.parametrize("prerequisites", [QaLanePrerequisites(), _MAX_PREREQUISITES],
+                         ids=["undeclared", "max-prerequisites"])
+def test_signed_long_cloud_brief_fits_launch_argument_cap(prerequisites: QaLanePrerequisites) -> None:
     storage = _s3_storage(endpoint="https://store.example")
     for count, include_startup in ((34, True), (37, False)):
         scenarios = tuple(
@@ -2131,7 +2136,8 @@ def test_signed_long_cloud_brief_fits_launch_argument_cap() -> None:
             scenario_ids=(s.id for s in scenarios),
             include_startup=include_startup,
         )
-        facts = replace(QA_FACTS, scenarios=scenarios, links=links)
+        lane = replace(QA_FACTS.lane_config, prerequisites=prerequisites)
+        facts = replace(QA_FACTS, scenarios=scenarios, links=links, lane_config=lane)
         brief = render_qa_brief(facts, "claude-cloud")
         assert len(brief.encode("utf-8")) < LAUNCH_ARGUMENT_CAP, (count, include_startup, len(brief.encode("utf-8")))
 
@@ -2925,6 +2931,167 @@ def test_startup_receipts_honour_their_timing_controls(tmp_path: Path, monkeypat
 
 
 _HEARTBEAT = upload_link("live/heartbeat/attempt-1.txt")
+
+_CLIS = ("supabase", "deno", "stripe")
+_BOOT_FILE = "scripts/qa/boot-lane.sh"
+
+
+def _npm_project(tmp_path: Path, missing: str | None) -> tuple[Path, str, dict[str, str]]:
+    clone, head = _clone_without_remotes(tmp_path, tag_pr=True)
+    _git("checkout", "--detach", head, cwd=clone)
+    (clone / "package.json").write_text("{}")
+    if missing != _BOOT_FILE:
+        (clone / _BOOT_FILE).parent.mkdir(parents=True)
+        (clone / _BOOT_FILE).write_text("touch ran-script\n")
+    _git("add", ".", cwd=clone)
+    _git("commit", "-m", "private-value", cwd=clone)
+    sha = _git("rev-parse", "HEAD", cwd=clone)
+    _git("checkout", "main", cwd=clone)
+    if missing == _BOOT_FILE:
+        (clone / _BOOT_FILE).parent.mkdir(parents=True)
+        (clone / _BOOT_FILE).touch()
+
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    env = {**GIT_ENV, "PATH": f"{tools}:/usr/bin:/bin", "CANARY": "private-value"}
+    for name in (*_CLIS, "npm"):
+        if name == missing:
+            assert shutil.which(name, path=env["PATH"]) is None
+            continue
+        script = "mkdir node_modules" if name == "npm" else 'echo "$CANARY"; touch "$0.ran"'
+        (tools / name).write_text(f"#!/bin/sh\n{script}\n")
+        (tools / name).chmod(0o755)
+    return clone, sha, env
+
+
+@pytest.mark.parametrize("runner", RUNNERS)
+@pytest.mark.parametrize("missing", [*_CLIS, _BOOT_FILE, None])
+def test_missing_checkout_prerequisite_blocks_before_boot(tmp_path: Path, runner: str, missing: str | None) -> None:
+    clone, sha, env = _npm_project(tmp_path, missing)
+    lane = QaLane(boot="npm ci && touch booted", base_url=f"http://127.0.0.1:{free_port()}/",
+                  prerequisites=QaLanePrerequisites(_CLIS, (_BOOT_FILE,)))
+    facts = replace(QA_FACTS, commit=sha, lane_config=lane)
+    brief = render_qa_brief(facts, runner)
+    assert brief == render_qa_brief(facts, "claude-cloud")
+    worktree = tmp_path / "private-value"
+    swarm = tmp_path / "swarm"
+    paths = {WORKTREE: worktree, "/tmp/swarm-42": swarm}
+    script = "\n".join((brief_block(brief, "Exact commit"), f"cd {WORKTREE}", brief_block(brief, "Boot")))
+    proc = run_script(script, clone, paths, env=env, timeout=10)
+    assert _git("rev-parse", "HEAD", cwd=worktree) == sha
+    assert not list((tmp_path / "bin").glob("*.ran"))
+    assert not (worktree / "ran-script").exists()
+    result = swarm / "worker-1/result.json"
+    if missing is None:
+        assert proc.returncode == 0, proc.stderr
+        assert (worktree / "booted").exists()
+        assert not result.exists()
+        return
+
+    assert proc.returncode != 0
+    assert proc.stdout == f"Missing prerequisites: {missing}\n"
+    assert not (worktree / "node_modules").exists()
+    assert not (worktree / "booted").exists()
+    assert env["CANARY"] not in result.read_text()
+    commit = sections(brief)["Exact commit"]
+    assert "Go straight to Hand-over" in commit and "Do not install, boot, run setup or wait for a reply" in commit
+    assert "a declared prerequisite was missing" in sections(brief)["Result file"]
+    with _telemetry_receiver() as (url, hits):
+        (post,), _ = _hand_over(brief, tmp_path, url)
+    assert post.returncode == 0, post.stderr
+    assert [(h.name, h.status) for h in hits] == [("result.json", 204), ("bundle-1.tar.gz", 204)]
+    assert hits[0].body == result.read_bytes()
+    blocked = json.loads(hits[0].body)
+    assert blocked["status"] == "BLOCKED" and blocked["missing"] == [missing]
+    assert blocked["method"] == facts.verify
+    row = LaneRow(
+        lane_id="lane", run_id=facts.run_id, job_id="job", slice=0, kind=facts.kind, lane_no=facts.lane,
+        scenarios=tuple(qa_id(s.id) for s in facts.scenarios), commit=sha, base_commit=facts.base_commit,
+        runner=runner, agent_id=None, agent_url=None, state="running", attempt=1, reason=None, result=None,
+        started_at=0, launch_called_at=None, pack_keys=None,
+    )
+    assert rejection(row, blocked, facts.verify) is None
+
+
+@pytest.mark.parametrize("case", sorted(QA_CASES))
+def test_undeclared_lane_brief_is_unchanged_by_empty_prerequisites(case: str) -> None:
+    facts = QA_CASES[case]
+    lane = replace(facts.lane_config, prerequisites=QaLanePrerequisites())
+    brief = render_qa_brief(replace(facts, lane_config=lane), "cursor-cloud")
+    assert brief == render_qa_snapshot(case)
+    assert "Missing prerequisites" not in brief
+
+
+@pytest.mark.parametrize("startup", [False, True])
+@pytest.mark.parametrize("heartbeat", [False, True])
+def test_prerequisite_check_follows_checkout_receipts(tmp_path: Path, startup: bool, heartbeat: bool) -> None:
+    clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
+    lane = replace(QA_FACTS.lane_config, prerequisites=QaLanePrerequisites(boot_files=(_BOOT_FILE,)))
+    facts = replace(QA_FACTS, commit=sha, lane_config=lane)
+    if startup:
+        facts = _with_startup(facts)
+    if heartbeat:
+        facts = replace(facts, links=replace(facts.links, heartbeat=_HEARTBEAT))
+    brief = render_qa_brief(facts, "cursor-cloud")
+    block = brief_block(brief, "Exact commit")
+    assert block.index(_BOOT_FILE) > block.rfind("|| true")
+    with _telemetry_receiver({"checkout.json": (503, 0)}) as (url, hits):
+        paths = {WORKTREE: tmp_path / "wt", "/tmp/swarm-42": tmp_path / "swarm", UPLOADS: url}
+        run = run_script(block, clone, paths, shell="sh")
+    assert run.returncode != 0
+    assert run.stdout == f"Missing prerequisites: {_BOOT_FILE}\n"
+    receipts = [hit.name for hit in hits if hit.key != _HEARTBEAT.key]
+    assert receipts == (["checkout-start.json", "checkout.json"] if startup else [])
+    assert any(hit.key == _HEARTBEAT.key for hit in hits) == heartbeat
+    assert json.loads((tmp_path / "swarm/worker-1/result.json").read_bytes())["missing"] == [_BOOT_FILE]
+
+
+@pytest.mark.parametrize("startup", [False, True])
+def test_wrong_checkout_never_reports_missing_prerequisites(tmp_path: Path, startup: bool) -> None:
+    clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
+    lane = replace(QA_FACTS.lane_config, prerequisites=QaLanePrerequisites(boot_files=(_BOOT_FILE,)))
+    facts = replace(QA_FACTS, commit=sha, lane_config=lane)
+    brief = render_qa_brief(_with_startup(facts) if startup else facts, "claude-cloud")
+    block = brief_block(brief, "Exact commit").replace(f"{WORKTREE} {sha}", f"{WORKTREE} main")
+    paths = {WORKTREE: tmp_path / "wt", "/tmp/swarm-42": tmp_path / "swarm"}
+    run = run_script(block, clone, paths, env=recording_env(tmp_path), errexit=False)
+    assert _git("rev-parse", "HEAD", cwd=tmp_path / "wt") != sha
+    assert run.returncode != 0
+    assert "Missing prerequisites" not in run.stdout
+    assert not (tmp_path / "swarm/worker-1/result.json").exists()
+
+
+def test_blocked_prerequisite_result_carries_only_declared_names(tmp_path: Path) -> None:
+    clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
+    names = _MAX_PREREQUISITES.executables
+    lane = replace(QA_FACTS.lane_config, prerequisites=_MAX_PREREQUISITES)
+    facts = replace(QA_FACTS, base_commit=sha, kind="base-check", lane_config=lane, verify=None)
+    brief = render_qa_brief(facts, "cursor-cloud")
+    paths = {WORKTREE: tmp_path / "canary", "/tmp/swarm-42": tmp_path / "swarm"}
+    env = {**GIT_ENV, "CANARY": "canary", "PATH": "/usr/bin:/bin"}
+    proc = run_brief_block(brief, "Exact commit", clone, paths, env=env)
+    assert proc.returncode != 0
+    assert proc.stdout == f"Missing prerequisites: {', '.join(names)}\n"
+    data = (tmp_path / "swarm/worker-1/result.json").read_bytes()
+    assert len(data) <= 2048 and b"canary" not in data
+    assert json.loads(data) == {
+        "run_id": facts.run_id, "lane": 1, "kind": "base-check", "commit": sha, "base_commit": sha,
+        "method": "fallback-control-ui", "status": "BLOCKED", "missing": list(names),
+        "scenarios": [
+            {"id": s.id, "criterion": s.criterion, "result": "inconclusive", "cause": None, "repeats": 0,
+             "artifacts": [], "observed": "not run: missing prerequisites", "findings": []}
+            for s in facts.scenarios
+        ],
+    }
+
+
+@pytest.mark.parametrize("invalid", [
+    QaLanePrerequisites(executables=("a;rm -rf /",)), QaLanePrerequisites(boot_files=("../x",)),
+])
+def test_invalid_prerequisites_are_refused(invalid: QaLanePrerequisites) -> None:
+    lane = replace(QA_FACTS.lane_config, prerequisites=invalid)
+    with pytest.raises(BriefError, match="prerequisites"):
+        render_qa_brief(replace(QA_FACTS, lane_config=lane), "claude-cloud")
 
 
 @pytest.mark.parametrize("lost", ["boot", "after checkout", "none", "heartbeat"])
