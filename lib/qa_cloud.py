@@ -1794,7 +1794,9 @@ class QaWorker:
     _build_observed: set[str] = field(default_factory=set, init=False, repr=False)
     _heartbeat_reads: dict[tuple[str, int], ObservationRecord] = field(default_factory=dict, init=False, repr=False)
     _incomplete_heartbeat_progress: set[tuple[str, int]] = field(default_factory=set, init=False, repr=False)
-    _incomplete_milestone_progress: set[tuple[str, int]] = field(default_factory=set, init=False, repr=False)
+    _incomplete_milestone_progress: dict[tuple[str, int], Milestone] = field(
+        default_factory=dict, init=False, repr=False,
+    )
     _stall_shadow_state: dict[tuple[str, int], tuple[str, str] | None] = field(
         default_factory=dict, init=False, repr=False,
     )
@@ -1920,8 +1922,18 @@ class QaWorker:
                 )
             if not isinstance(result, LaneProgress):
                 raise TypeError(f"expected LaneProgress, got {type(result).__name__}")
+            if milestone is not None:
+                key = (row.lane_id, row.attempt)
+                pending = self._incomplete_milestone_progress.get(key)
+                if pending is not None and result.reached is not None and result.reached >= pending:
+                    self._incomplete_milestone_progress.pop(key, None)
             return result
         except Exception as exc:
+            if milestone is not None:
+                key = (row.lane_id, row.attempt)
+                previous = self._incomplete_milestone_progress.get(key)
+                if previous is None or milestone > previous:
+                    self._incomplete_milestone_progress[key] = milestone
             self._note_progress_error(row, exc)
             return None
 
@@ -3049,7 +3061,7 @@ class QaWorker:
         with self._progress_lock:
             self._heartbeat_reads.pop(key, None)
             self._incomplete_heartbeat_progress.discard(key)
-            self._incomplete_milestone_progress.discard(key)
+            self._incomplete_milestone_progress.pop(key, None)
         self._stall_shadow_state.pop(key, None)
 
     def _stall_shadowed(self, plan: RunPlan, row: LaneRow) -> bool:
@@ -3426,17 +3438,13 @@ class QaWorker:
 
     def _record_milestones_locked(
         self, recorder: ProgressRecorder, row: LaneRow, milestones: list[Milestone], failed: bool,
-        now: float | None = None,
-    ) -> bool:
-        ok = True
+    ) -> None:
         for milestone in milestones:
-            if self._progress_locked(recorder, row, milestone, now) is None:
-                ok = False
+            self._progress_locked(recorder, row, milestone)
             if milestone == Milestone.CHECKPOINT:
                 self._checkpointed.add(row.lane_id)
-        if failed and self._progress_locked(recorder, row, unavailable=True) is None:
-            ok = False
-        return ok
+        if failed:
+            self._progress_locked(recorder, row, unavailable=True)
 
     def _record_milestones(
         self, row: LaneRow, milestones: list[Milestone], failed: bool, now: float | None = None,
@@ -3809,9 +3817,11 @@ class QaWorker:
             with self._closing_lock:
                 if self._closed_at(row) is None and row.state in OPEN:
                     def save(recorder: ProgressRecorder, attempt: Attempt) -> None:
-                        if not self._record_milestones_locked(recorder, row, milestones, failed):
-                            self._incomplete_milestone_progress.add((row.lane_id, row.attempt))
-                        recorder.fold_observation(attempt, self.queue.now(), tally)
+                        try:
+                            recorder.fold_observation(attempt, self.queue.now(), tally)
+                        except Exception as exc:
+                            self._note_progress_error(row, exc)
+                        self._record_milestones_locked(recorder, row, milestones, failed)
 
                     self._save_observation(row, save)
                     return
