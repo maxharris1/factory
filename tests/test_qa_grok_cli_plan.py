@@ -8,6 +8,8 @@ import re
 import shlex
 import struct
 import subprocess
+import sys
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -15,13 +17,16 @@ import pytest
 
 from lib.qa_runners import Lane, registered
 from lib.qa_runners.grok_cli_plan import (
+    APPROVED_GIT_CONFIG_VARS,
     CheckoutSpec,
+    ChildProfile,
     LaunchPlan,
     LaunchTarget,
     PinRequest,
     Refusal,
     _matches_repo,
     _unique,
+    child_env,
     inspect_checkout,
     parse_proof_json,
     plan,
@@ -30,6 +35,7 @@ from lib.qa_trial_profiles import ALIAS, PIN, PROVIDER_DEFAULT, environment_fing
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = ROOT / "lib/qa_runners/grok_cli_plan.py"
+_REAL_POPEN = subprocess.Popen
 
 NOW = 1_800_000_000
 ACCOUNT = "personal-acct-7238"
@@ -112,6 +118,14 @@ def git_fixture(tmp_path: Path) -> CheckoutSpec:
     _git(checkout, "commit", "-am", "head")
     _git(checkout, "push", "-u", "origin", "HEAD")
     return CheckoutSpec(checkout, base, _git(checkout, "rev-parse", "HEAD"), "factory-qa")
+
+
+@pytest.fixture
+def profile_fixture(tmp_path: Path) -> ChildProfile:
+    return ChildProfile(
+        home=tmp_path / "profile/home",
+        grok_home=tmp_path / "profile/grok_home",
+    )
 
 
 def _target(
@@ -375,7 +389,9 @@ def test_pin_table(
 ) -> None:
     target = _target(approved=approved, cli_params=cli_params)
     checkout = request.getfixturevalue("git_fixture") if expected[0] == "plan" else None
-    result = plan(request_obj, _proof(listing=listing), target, NOW, checkout)
+    profile = request.getfixturevalue("profile_fixture") if expected[0] == "plan" else None
+    environ = {} if expected[0] == "plan" else None
+    result = plan(request_obj, _proof(listing=listing), target, NOW, checkout, profile, environ)
     if expected[0] == "plan":
         _, model, params = expected
         assert isinstance(result, LaunchPlan)
@@ -389,6 +405,8 @@ def test_pin_table(
         assert result.account == ACCOUNT
         assert result.observed_at == NOW - 60
         assert result.environment_fingerprint == environment_fingerprint("grok-cli", target.environment_name)
+        assert dict(result.env)["HOME"] == str(Path(profile.home).resolve())
+        assert dict(result.env)["GROK_HOME"] == str(Path(profile.grok_home).resolve())
     else:
         assert not git_calls
         _, code, field = expected
@@ -397,25 +415,27 @@ def test_pin_table(
         assert result == Refusal(code, field)
 
 
-def test_bare_pin_never_infers_xhigh(git_fixture: CheckoutSpec) -> None:
+def test_bare_pin_never_infers_xhigh(git_fixture: CheckoutSpec, profile_fixture: ChildProfile) -> None:
     proof = _proof(listing=[_row("grok-4.7", efforts=["low", "high", "xhigh"])])
     target = _target(approved=frozenset({"grok-4.7"}), cli_params=frozenset({"effort", "speed"}))
 
-    bare = plan(PinRequest("grok-4.7", None, None), proof, target, NOW, git_fixture)
+    bare = plan(PinRequest("grok-4.7", None, None), proof, target, NOW, git_fixture, profile_fixture, {})
     assert isinstance(bare, LaunchPlan)
     assert bare.lane.model == "grok-4.7"
     assert bare.lane.model_params == ()
 
-    suffixed = plan(PinRequest("grok-4.7-xhigh", None, None), proof, target, NOW, git_fixture)
+    suffixed = plan(PinRequest("grok-4.7-xhigh", None, None), proof, target, NOW, git_fixture, profile_fixture, {})
     assert isinstance(suffixed, Refusal)
     assert suffixed == Refusal("unknown", "model")
 
 
-def test_explicit_xhigh_pin_must_be_approved_and_listed_itself(git_fixture: CheckoutSpec) -> None:
+def test_explicit_xhigh_pin_must_be_approved_and_listed_itself(
+    git_fixture: CheckoutSpec, profile_fixture: ChildProfile
+) -> None:
     proof = _proof(listing=[_row("grok-4.7-xhigh", efforts=[])])
     target = _target(approved=frozenset({"grok-4.7-xhigh"}), cli_params=frozenset())
 
-    result = plan(PinRequest("grok-4.7-xhigh", None, None), proof, target, NOW, git_fixture)
+    result = plan(PinRequest("grok-4.7-xhigh", None, None), proof, target, NOW, git_fixture, profile_fixture, {})
     assert isinstance(result, LaunchPlan)
     assert result.lane.model == "grok-4.7-xhigh"
     assert result.lane.model_params == ()
@@ -528,15 +548,19 @@ def test_spend_proof_negative_duplicate_json_keys() -> None:
     assert parsed == Refusal("contradictory", "proof")
 
 
-def test_spend_proof_complete_passes(git_fixture: CheckoutSpec) -> None:
-    result = plan(PinRequest("grok-4.7", "high", "fast"), _proof(), _target(), NOW, git_fixture)
+def test_spend_proof_complete_passes(git_fixture: CheckoutSpec, profile_fixture: ChildProfile) -> None:
+    result = plan(
+        PinRequest("grok-4.7", "high", "fast"), _proof(), _target(), NOW, git_fixture, profile_fixture, {}
+    )
     assert isinstance(result, LaunchPlan)
     assert result.lane.model == "grok-4.7"
     assert result.lane.model_params == (("effort", "high"), ("speed", "fast"))
 
-    at_boundary = plan(PinRequest("grok-4.7"), _proof(observed_at=NOW - 3600), _target(), NOW, git_fixture)
+    at_boundary = plan(
+        PinRequest("grok-4.7"), _proof(observed_at=NOW - 3600), _target(), NOW, git_fixture, profile_fixture, {}
+    )
     assert isinstance(at_boundary, LaunchPlan)
-    at_now = plan(PinRequest("grok-4.7"), _proof(observed_at=NOW), _target(), NOW, git_fixture)
+    at_now = plan(PinRequest("grok-4.7"), _proof(observed_at=NOW), _target(), NOW, git_fixture, profile_fixture, {})
     assert isinstance(at_now, LaunchPlan)
 
 
@@ -596,7 +620,9 @@ def test_git_timeout_refuses_before_trust(git_fixture: CheckoutSpec, monkeypatch
     assert result == Refusal("checkout-unsafe", "checkout_dir")
 
 
-def test_post_gate_hook_runs_after_proof_pin_and_checkout(git_fixture: CheckoutSpec) -> None:
+def test_post_gate_hook_runs_after_proof_pin_and_checkout(
+    git_fixture: CheckoutSpec, profile_fixture: ChildProfile
+) -> None:
     called: list[str] = []
 
     def _refuse_checkout(launch_plan: LaunchPlan) -> Refusal:
@@ -609,6 +635,8 @@ def test_post_gate_hook_runs_after_proof_pin_and_checkout(git_fixture: CheckoutS
         _target(),
         NOW,
         git_fixture,
+        profile_fixture,
+        {},
         post_gates=(_refuse_checkout,),
     )
     assert refused == Refusal("checkout-unsafe", "checkout")
@@ -621,6 +649,8 @@ def test_post_gate_hook_runs_after_proof_pin_and_checkout(git_fixture: CheckoutS
         _target(),
         NOW,
         git_fixture,
+        profile_fixture,
+        {},
         post_gates=(_refuse_checkout,),
     )
     assert early == Refusal("spend-unprotected", "paid_credits_blocked")
@@ -715,13 +745,24 @@ def test_checkout_rejects_wrong_origins(url: str) -> None:
 
 
 def test_checkout_clean_published_passes(
-    git_fixture: CheckoutSpec, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     alias = tmp_path / "alias"
     alias.symlink_to(git_fixture.checkout_dir)
     monkeypatch.setenv("GIT_DIR", str(tmp_path / "unrelated"))
     target = _target()
-    result = plan(PinRequest("grok-4.7"), _proof(), target, NOW, replace(git_fixture, checkout_dir=str(alias)))
+    result = plan(
+        PinRequest("grok-4.7"),
+        _proof(),
+        target,
+        NOW,
+        replace(git_fixture, checkout_dir=str(alias)),
+        profile_fixture,
+        {},
+    )
     assert isinstance(result, LaunchPlan)
     assert result.cwd == str(alias.resolve())
     assert result.branch == "qa/disposable-1"
@@ -730,32 +771,46 @@ def test_checkout_clean_published_passes(
     assert result.lane.commits == (result.head, result.trusted_base)
     assert result.environment_fingerprint == environment_fingerprint("grok-cli", target.environment_name)
     assert json.loads(json.dumps(asdict(result)))["cwd"] == result.cwd
-    same = plan(PinRequest("grok-4.7"), _proof(), target, NOW, replace(git_fixture, trusted_base=result.head))
+    same = plan(
+        PinRequest("grok-4.7"),
+        _proof(),
+        target,
+        NOW,
+        replace(git_fixture, trusted_base=result.head),
+        profile_fixture,
+        {},
+    )
     assert isinstance(same, LaunchPlan)
     assert same.lane.commits == (result.head,)
 
 
-def test_checkout_macos_filesystem_config(git_fixture: CheckoutSpec) -> None:
+def test_checkout_macos_filesystem_config(
+    git_fixture: CheckoutSpec, profile_fixture: ChildProfile
+) -> None:
     repo = Path(git_fixture.checkout_dir)
     _git(repo, "config", "core.ignoreCase", "true")
     _git(repo, "config", "core.precomposeUnicode", "true")
-    result = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, git_fixture)
+    result = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, git_fixture, profile_fixture, {})
     assert isinstance(result, LaunchPlan)
 
     # A second file on case-sensitive disks, a tracked edit on case-insensitive ones.
     (repo / "FILE").write_text("dirty")
     calls = []
-    result = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, git_fixture, post_gates=(calls.append,))
+    result = plan(
+        PinRequest("grok-4.7"), _proof(), _target(), NOW, git_fixture, profile_fixture, {}, post_gates=(calls.append,)
+    )
     assert result == Refusal("checkout-dirty", "checkout_dir")
     assert not calls
 
 
-def test_checkout_clean_linked_worktree_passes(git_fixture: CheckoutSpec, tmp_path: Path) -> None:
+def test_checkout_clean_linked_worktree_passes(
+    git_fixture: CheckoutSpec, profile_fixture: ChildProfile, tmp_path: Path
+) -> None:
     linked = tmp_path / "linked"
     _git(Path(git_fixture.checkout_dir), "worktree", "add", "-b", "qa/linked", str(linked))
     _git(linked, "push", "-u", "origin", "HEAD")
     spec = replace(git_fixture, checkout_dir=linked)
-    result = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, spec)
+    result = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, spec, profile_fixture, {})
     assert isinstance(result, LaunchPlan)
     assert result.branch == "qa/linked" and result.cwd == str(linked.resolve())
 
@@ -937,14 +992,582 @@ def test_checkout_refusals(case: str, code: str, field: str, git_fixture: Checko
     assert calls == [] and not home.exists()
 
 
-def test_plan_never_pushes(git_fixture: CheckoutSpec, tmp_path: Path) -> None:
+def test_plan_never_pushes(
+    git_fixture: CheckoutSpec, profile_fixture: ChildProfile, tmp_path: Path
+) -> None:
     remote = tmp_path / "remote/maxharris1/factory.git"
     repo = Path(git_fixture.checkout_dir)
     before = _git(remote, "for-each-ref")
-    assert isinstance(plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, git_fixture), LaunchPlan)
+    assert isinstance(
+        plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, git_fixture, profile_fixture, {}),
+        LaunchPlan,
+    )
     assert _git(remote, "for-each-ref") == before
     _git(repo, "commit", "--allow-empty", "-m", "unpublished")
     ahead = replace(git_fixture, head=_git(repo, "rev-parse", "HEAD"))
-    assert plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, ahead) == Refusal("checkout-stale", "head")
+    assert plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, ahead, profile_fixture, {}) == Refusal(
+        "checkout-stale", "head"
+    )
     assert _git(remote, "for-each-ref") == before
     assert not (repo / ".git/FETCH_HEAD").exists()
+
+
+def _run_fake_child(launch_plan: LaunchPlan, script: Path) -> tuple[int, str, str]:
+    proc = _REAL_POPEN(
+        [sys.executable, "-I", str(script)],
+        cwd=launch_plan.cwd,
+        env=dict(launch_plan.env),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    stdout, stderr = proc.communicate(timeout=15)
+    return proc.returncode, stdout, stderr
+
+
+@pytest.mark.parametrize("mode", ["global-and-xdg", "xdg-only", "system-config"])
+def test_fake_child_local_fetch(
+    mode: str, git_fixture: CheckoutSpec, profile_fixture: ChildProfile, tmp_path: Path
+) -> None:
+    approved_root = tmp_path / "approved-config"
+    approved_root.mkdir()
+    global_cfg = approved_root / "gitconfig"
+    global_cfg.write_text("[user]\n\tname = Global Approved\n", encoding="utf-8")
+    xdg_dir = approved_root / "xdg"
+    (xdg_dir / "git").mkdir(parents=True)
+    (xdg_dir / "git/config").write_text("[user]\n\tname = XDG Approved\n", encoding="utf-8")
+    system_cfg = approved_root / "system-gitconfig"
+    system_cfg.write_text("[user]\n\tname = System Approved\n", encoding="utf-8")
+
+    host_home = tmp_path / "host-home"
+    host_home.mkdir()
+    (host_home / ".gitconfig").write_text("[user]\n\tname = Host Decoy\n", encoding="utf-8")
+
+    environ: dict[str, str] = {
+        "HOME": str(host_home),
+        "UNRELATED_HOST_VAR": "should-be-dropped",
+    }
+    approved: dict[str, Path] = {}
+    if mode == "global-and-xdg":
+        approved = {"GIT_CONFIG_GLOBAL": global_cfg, "XDG_CONFIG_HOME": xdg_dir}
+        environ["GIT_CONFIG_GLOBAL"] = str(global_cfg)
+        environ["XDG_CONFIG_HOME"] = str(xdg_dir)
+        expected_name = "Global Approved"
+        expected_keys = {
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_OPTIONAL_LOCKS",
+            "GIT_TERMINAL_PROMPT",
+            "GROK_HOME",
+            "HOME",
+            "PATH",
+            "XDG_CONFIG_HOME",
+        }
+    elif mode == "xdg-only":
+        approved = {"XDG_CONFIG_HOME": xdg_dir}
+        environ["XDG_CONFIG_HOME"] = str(xdg_dir)
+        environ["GIT_CONFIG_GLOBAL"] = str(global_cfg)
+        expected_name = "XDG Approved"
+        expected_keys = {
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_OPTIONAL_LOCKS",
+            "GIT_TERMINAL_PROMPT",
+            "GROK_HOME",
+            "HOME",
+            "PATH",
+            "XDG_CONFIG_HOME",
+        }
+    else:
+        approved = {"GIT_CONFIG_SYSTEM": system_cfg}
+        environ["GIT_CONFIG_SYSTEM"] = str(system_cfg)
+        expected_name = "System Approved"
+        expected_keys = {
+            "GIT_CONFIG_SYSTEM",
+            "GIT_OPTIONAL_LOCKS",
+            "GIT_TERMINAL_PROMPT",
+            "GROK_HOME",
+            "HOME",
+            "PATH",
+        }
+
+    profile = replace(profile_fixture, approved_git_config=approved)
+    result = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, git_fixture, profile, environ)
+    assert isinstance(result, LaunchPlan)
+    assert not Path(profile.home).exists()
+    assert not Path(profile.grok_home).exists()
+
+    remote_url = _git(Path(git_fixture.checkout_dir), "remote", "get-url", "origin")
+    publisher = tmp_path / "publisher"
+    _git(tmp_path, "clone", remote_url, str(publisher))
+    _git(publisher, "switch", "-c", "qa/fetched-branch")
+    (publisher / "fetched.txt").write_text("fetched-commit\n", encoding="utf-8")
+    _git(publisher, "add", "fetched.txt")
+    _git(publisher, "commit", "-m", "remote commit for child fetch")
+    _git(publisher, "push", "-u", "origin", "qa/fetched-branch")
+    remote_sha = _git(publisher, "rev-parse", "HEAD")
+
+    child_script = tmp_path / "fake_child.py"
+    child_script.write_text(
+        "import json, os, subprocess\n"
+        "subprocess.run(['git', 'fetch', 'origin'], check=True)\n"
+        "sha = subprocess.check_output("
+        "['git', 'rev-parse', 'refs/remotes/origin/qa/fetched-branch'], text=True"
+        ").strip()\n"
+        "name = subprocess.check_output(['git', 'config', '--get', 'user.name'], text=True).strip()\n"
+        "print(json.dumps({'env': dict(os.environ), 'sha': sha, 'user_name': name}))\n",
+        encoding="utf-8",
+    )
+
+    returncode, stdout, stderr = _run_fake_child(result, child_script)
+    assert returncode == 0, stderr
+    payload = json.loads(stdout)
+    assert payload["sha"] == remote_sha
+    assert payload["user_name"] == expected_name
+    assert set(dict(result.env)) == expected_keys
+    assert set(payload["env"]) - {"LC_CTYPE"} == expected_keys
+    assert payload["env"]["HOME"] == str(Path(profile.home).resolve())
+    assert payload["env"]["GROK_HOME"] == str(Path(profile.grok_home).resolve())
+    for var, approved_path in approved.items():
+        assert payload["env"][var] == str(approved_path.resolve())
+    assert "UNRELATED_HOST_VAR" not in payload["env"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "unapproved-existing-file",
+        "unapproved-existing-dir",
+        "approved-path-mismatch",
+        "approved-nonexistent-file",
+        "approved-nonexistent-dir",
+        "wrong-type-dir-for-global",
+        "wrong-type-file-for-xdg",
+        "wrong-type-dir-for-system",
+        "env-leaf-symlink",
+        "approved-leaf-symlink",
+        "relative-env-path",
+        "dotdot-env-path",
+        "path-inside-cwd",
+        "approved-absent-from-environ",
+        "empty-env-value",
+    ],
+)
+def test_unapproved_or_missing_git_config_dropped(
+    case: str, git_fixture: CheckoutSpec, profile_fixture: ChildProfile, tmp_path: Path
+) -> None:
+    cfg_root = tmp_path / "cfg"
+    cfg_root.mkdir()
+    real_file = cfg_root / "gitconfig"
+    real_file.write_text("[user]\n\tname = Approved\n", encoding="utf-8")
+    other_file = cfg_root / "other.gitconfig"
+    other_file.write_text("[user]\n\tname = Other\n", encoding="utf-8")
+    real_dir = cfg_root / "xdg"
+    real_dir.mkdir()
+    link_file = cfg_root / "gitconfig.link"
+    link_file.symlink_to(real_file)
+
+    approved: dict[str, Path | str] = {}
+    environ: dict[str, str] = {}
+
+    if case == "unapproved-existing-file":
+        environ["GIT_CONFIG_GLOBAL"] = str(real_file)
+    elif case == "unapproved-existing-dir":
+        environ["XDG_CONFIG_HOME"] = str(real_dir)
+    elif case == "approved-path-mismatch":
+        approved["GIT_CONFIG_GLOBAL"] = real_file
+        environ["GIT_CONFIG_GLOBAL"] = str(other_file)
+    elif case == "approved-nonexistent-file":
+        missing = cfg_root / "missing.gitconfig"
+        approved["GIT_CONFIG_GLOBAL"] = missing
+        environ["GIT_CONFIG_GLOBAL"] = str(missing)
+    elif case == "approved-nonexistent-dir":
+        missing_dir = cfg_root / "missing-xdg"
+        approved["XDG_CONFIG_HOME"] = missing_dir
+        environ["XDG_CONFIG_HOME"] = str(missing_dir)
+    elif case == "wrong-type-dir-for-global":
+        approved["GIT_CONFIG_GLOBAL"] = real_dir
+        environ["GIT_CONFIG_GLOBAL"] = str(real_dir)
+    elif case == "wrong-type-file-for-xdg":
+        approved["XDG_CONFIG_HOME"] = real_file
+        environ["XDG_CONFIG_HOME"] = str(real_file)
+    elif case == "wrong-type-dir-for-system":
+        approved["GIT_CONFIG_SYSTEM"] = real_dir
+        environ["GIT_CONFIG_SYSTEM"] = str(real_dir)
+    elif case == "env-leaf-symlink":
+        approved["GIT_CONFIG_GLOBAL"] = real_file
+        environ["GIT_CONFIG_GLOBAL"] = str(link_file)
+    elif case == "approved-leaf-symlink":
+        approved["GIT_CONFIG_GLOBAL"] = link_file
+        environ["GIT_CONFIG_GLOBAL"] = str(link_file)
+    elif case == "relative-env-path":
+        approved["GIT_CONFIG_GLOBAL"] = real_file
+        environ["GIT_CONFIG_GLOBAL"] = "cfg/gitconfig"
+    elif case == "dotdot-env-path":
+        approved["GIT_CONFIG_GLOBAL"] = real_file
+        environ["GIT_CONFIG_GLOBAL"] = f"{cfg_root}/../cfg/gitconfig"
+    elif case == "path-inside-cwd":
+        inside_file = Path(git_fixture.checkout_dir) / "file"
+        approved["GIT_CONFIG_GLOBAL"] = inside_file
+        environ["GIT_CONFIG_GLOBAL"] = str(inside_file)
+    elif case == "approved-absent-from-environ":
+        approved["GIT_CONFIG_GLOBAL"] = real_file
+        approved["XDG_CONFIG_HOME"] = real_dir
+    elif case == "empty-env-value":
+        approved["GIT_CONFIG_GLOBAL"] = real_file
+        environ["GIT_CONFIG_GLOBAL"] = ""
+
+    profile = replace(profile_fixture, approved_git_config=approved)
+    result = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, git_fixture, profile, environ)
+    assert isinstance(result, LaunchPlan)
+    env_map = dict(result.env)
+    for var in APPROVED_GIT_CONFIG_VARS:
+        assert var not in env_map
+    assert env_map["HOME"] == str(Path(profile.home).resolve())
+    assert env_map["GROK_HOME"] == str(Path(profile.grok_home).resolve())
+    assert env_map["GIT_CONFIG_NOSYSTEM"] == "1"
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        pytest.param("missing-profile", Refusal("missing-profile", "profile"), id="missing-profile"),
+        pytest.param("non-profile-type", Refusal("invalid-profile", "profile"), id="non-profile-type"),
+        pytest.param("missing-environ", Refusal("missing-environ", "environ"), id="missing-environ"),
+        pytest.param("non-mapping-environ", Refusal("invalid-environ", "environ"), id="non-mapping-environ"),
+        pytest.param("empty-env-key", Refusal("invalid-environ", "environ"), id="empty-env-key"),
+        pytest.param("equals-env-key", Refusal("invalid-environ", "environ"), id="equals-env-key"),
+        pytest.param("nul-env-key", Refusal("invalid-environ", "environ"), id="nul-env-key"),
+        pytest.param("non-str-env-key", Refusal("invalid-environ", "environ"), id="non-str-env-key"),
+        pytest.param("newline-env-home", Refusal("invalid-environ", "environ"), id="newline-env-home"),
+        pytest.param("nul-env-git-config", Refusal("invalid-environ", "environ"), id="nul-env-git-config"),
+        pytest.param("relative-home", Refusal("profile-not-isolated", "home"), id="relative-home"),
+        pytest.param("dotdot-home", Refusal("profile-not-isolated", "home"), id="dotdot-home"),
+        pytest.param("root-home", Refusal("profile-not-isolated", "home"), id="root-home"),
+        pytest.param("symlink-home", Refusal("profile-not-isolated", "home"), id="symlink-home"),
+        pytest.param("file-home", Refusal("profile-not-isolated", "home"), id="file-home"),
+        pytest.param("relative-grok-home", Refusal("profile-not-isolated", "grok_home"), id="relative-grok-home"),
+        pytest.param("dotdot-grok-home", Refusal("profile-not-isolated", "grok_home"), id="dotdot-grok-home"),
+        pytest.param("root-grok-home", Refusal("profile-not-isolated", "grok_home"), id="root-grok-home"),
+        pytest.param("symlink-grok-home", Refusal("profile-not-isolated", "grok_home"), id="symlink-grok-home"),
+        pytest.param("file-grok-home", Refusal("profile-not-isolated", "grok_home"), id="file-grok-home"),
+        pytest.param("home-equals-host", Refusal("profile-not-isolated", "home"), id="home-equals-host"),
+        pytest.param("home-contains-host", Refusal("profile-not-isolated", "home"), id="home-contains-host"),
+        pytest.param("grok-equals-host-home", Refusal("profile-not-isolated", "grok_home"), id="grok-equals-host-home"),
+        pytest.param(
+            "grok-equals-host-dot-grok", Refusal("profile-not-isolated", "grok_home"), id="grok-equals-host-dot-grok"
+        ),
+        pytest.param(
+            "grok-equals-host-grok-home",
+            Refusal("profile-not-isolated", "grok_home"),
+            id="grok-equals-host-grok-home",
+        ),
+        pytest.param(
+            "grok-contains-host-grok-home",
+            Refusal("profile-not-isolated", "grok_home"),
+            id="grok-contains-host-grok-home",
+        ),
+        pytest.param("home-equals-cwd", Refusal("profile-not-isolated", "home"), id="home-equals-cwd"),
+        pytest.param("home-inside-cwd", Refusal("profile-not-isolated", "home"), id="home-inside-cwd"),
+        pytest.param("home-contains-cwd", Refusal("profile-not-isolated", "home"), id="home-contains-cwd"),
+        pytest.param("grok-equals-cwd", Refusal("profile-not-isolated", "grok_home"), id="grok-equals-cwd"),
+        pytest.param("grok-inside-cwd", Refusal("profile-not-isolated", "grok_home"), id="grok-inside-cwd"),
+        pytest.param("grok-contains-cwd", Refusal("profile-not-isolated", "grok_home"), id="grok-contains-cwd"),
+        pytest.param(
+            "unapproved-git-var",
+            Refusal("invalid-profile", "approved_git_config"),
+            id="unapproved-git-var",
+        ),
+        pytest.param(
+            "invalid-approved-path-relative",
+            Refusal("invalid-profile", "approved_git_config"),
+            id="invalid-approved-path-relative",
+        ),
+        pytest.param(
+            "invalid-approved-path-dotdot",
+            Refusal("invalid-profile", "approved_git_config"),
+            id="invalid-approved-path-dotdot",
+        ),
+        pytest.param(
+            "invalid-approved-mapping",
+            Refusal("invalid-profile", "approved_git_config"),
+            id="invalid-approved-mapping",
+        ),
+    ],
+)
+def test_profile_isolation_refusals(
+    case: str,
+    expected: Refusal,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    tmp_path: Path,
+) -> None:
+    cwd = Path(git_fixture.checkout_dir)
+    host_home = tmp_path / "host-root/bot-home"
+    host_grok = tmp_path / "host-grok-root/state"
+    file_path = tmp_path / "plain-file"
+    file_path.write_text("not a dir\n", encoding="utf-8")
+    link_target = tmp_path / "link-target"
+    link_target.mkdir()
+    link_dir = tmp_path / "dir-symlink"
+    link_dir.symlink_to(link_target)
+
+    profile: object = profile_fixture
+    environ: object = {}
+
+    if case == "missing-profile":
+        profile = None
+    elif case == "non-profile-type":
+        profile = {"home": str(profile_fixture.home)}
+    elif case == "missing-environ":
+        environ = None
+    elif case == "non-mapping-environ":
+        environ = [("HOME", str(host_home))]
+    elif case == "empty-env-key":
+        environ = {"": "val"}
+    elif case == "equals-env-key":
+        environ = {"A=B": "val"}
+    elif case == "nul-env-key":
+        environ = {"A\x00B": "val"}
+    elif case == "non-str-env-key":
+        environ = {123: "val"}
+    elif case == "newline-env-home":
+        environ = {"HOME": f"{host_home}\n"}
+    elif case == "nul-env-git-config":
+        profile = replace(profile_fixture, approved_git_config={"GIT_CONFIG_GLOBAL": file_path})
+        environ = {"GIT_CONFIG_GLOBAL": f"{file_path}\x00"}
+    elif case == "relative-home":
+        profile = replace(profile_fixture, home="relative/home")
+    elif case == "dotdot-home":
+        profile = replace(profile_fixture, home=f"{tmp_path}/a/../home")
+    elif case == "root-home":
+        profile = replace(profile_fixture, home="/")
+    elif case == "symlink-home":
+        profile = replace(profile_fixture, home=link_dir)
+    elif case == "file-home":
+        profile = replace(profile_fixture, home=file_path)
+    elif case == "relative-grok-home":
+        profile = replace(profile_fixture, grok_home="relative/grok")
+    elif case == "dotdot-grok-home":
+        profile = replace(profile_fixture, grok_home=f"{tmp_path}/a/../grok")
+    elif case == "root-grok-home":
+        profile = replace(profile_fixture, grok_home="/")
+    elif case == "symlink-grok-home":
+        profile = replace(profile_fixture, grok_home=link_dir)
+    elif case == "file-grok-home":
+        profile = replace(profile_fixture, grok_home=file_path)
+    elif case == "home-equals-host":
+        profile = replace(profile_fixture, home=host_home)
+        environ = {"HOME": str(host_home)}
+    elif case == "home-contains-host":
+        profile = replace(profile_fixture, home=host_home.parent)
+        environ = {"HOME": str(host_home)}
+    elif case == "grok-equals-host-home":
+        profile = replace(profile_fixture, grok_home=host_home)
+        environ = {"HOME": str(host_home)}
+    elif case == "grok-equals-host-dot-grok":
+        profile = replace(profile_fixture, grok_home=host_home / ".grok")
+        environ = {"HOME": str(host_home)}
+    elif case == "grok-equals-host-grok-home":
+        profile = replace(profile_fixture, grok_home=host_grok)
+        environ = {"GROK_HOME": str(host_grok)}
+    elif case == "grok-contains-host-grok-home":
+        profile = replace(profile_fixture, grok_home=host_grok.parent)
+        environ = {"GROK_HOME": str(host_grok)}
+    elif case == "home-equals-cwd":
+        profile = replace(profile_fixture, home=cwd)
+    elif case == "home-inside-cwd":
+        profile = replace(profile_fixture, home=cwd / "sub-home")
+    elif case == "home-contains-cwd":
+        profile = replace(profile_fixture, home=cwd.parent)
+    elif case == "grok-equals-cwd":
+        profile = replace(profile_fixture, grok_home=cwd)
+    elif case == "grok-inside-cwd":
+        profile = replace(profile_fixture, grok_home=cwd / "sub-grok")
+    elif case == "grok-contains-cwd":
+        profile = replace(profile_fixture, grok_home=cwd.parent)
+    elif case == "unapproved-git-var":
+        profile = replace(profile_fixture, approved_git_config={"GIT_SSH_COMMAND": file_path})
+    elif case == "invalid-approved-path-relative":
+        profile = replace(profile_fixture, approved_git_config={"GIT_CONFIG_GLOBAL": "rel.gitconfig"})
+    elif case == "invalid-approved-path-dotdot":
+        profile = replace(profile_fixture, approved_git_config={"GIT_CONFIG_GLOBAL": f"{tmp_path}/../gitconfig"})
+    elif case == "invalid-approved-mapping":
+        profile = replace(profile_fixture, approved_git_config=[("GIT_CONFIG_GLOBAL", file_path)])
+
+    calls: list[LaunchPlan] = []
+    result = plan(
+        PinRequest("grok-4.7"),
+        _proof(),
+        _target(),
+        NOW,
+        git_fixture,
+        profile,
+        environ,
+        post_gates=(calls.append,),
+    )
+    assert isinstance(result, Refusal)
+    assert not isinstance(result, LaunchPlan)
+    assert result == expected
+    assert calls == []
+    assert not Path(profile_fixture.home).exists()
+    assert not Path(profile_fixture.grok_home).exists()
+
+
+def test_profile_under_host_home_subdirectory_is_allowed(
+    git_fixture: CheckoutSpec, tmp_path: Path
+) -> None:
+    host_home = tmp_path / "host-bot"
+    account_home = host_home / ".factory-accounts/acct-1"
+    profile = ChildProfile(home=account_home, grok_home=account_home / ".grok")
+    result = plan(
+        PinRequest("grok-4.7"),
+        _proof(),
+        _target(),
+        NOW,
+        git_fixture,
+        profile,
+        {"HOME": str(host_home)},
+    )
+    assert isinstance(result, LaunchPlan)
+    env_map = dict(result.env)
+    assert env_map["HOME"] == str(account_home.resolve())
+    assert env_map["GROK_HOME"] == str((account_home / ".grok").resolve())
+    assert not account_home.exists()
+
+
+@pytest.mark.parametrize(
+    ("source", "var_name", "var_value", "expected_field"),
+    [
+        pytest.param("environ", "XAI_API_KEY", "xai-live", "environ", id="env-XAI_API_KEY"),
+        pytest.param("environ", "GROK_API_KEY", "grok-live", "environ", id="env-GROK_API_KEY"),
+        pytest.param("environ", "CURSOR_API_KEY", "cur-live", "environ", id="env-CURSOR_API_KEY"),
+        pytest.param("environ", "OPENAI_API_KEY", "sk-live", "environ", id="env-OPENAI_API_KEY"),
+        pytest.param("environ", "ANTHROPIC_API_KEY", "sk-ant", "environ", id="env-ANTHROPIC_API_KEY"),
+        pytest.param("environ", "GEMINI_API_KEY", "gem-live", "environ", id="env-GEMINI_API_KEY"),
+        pytest.param("environ", "XAI_TOKEN", "xai-tok", "environ", id="env-XAI_TOKEN"),
+        pytest.param("environ", "GROK_AUTH_TOKEN", "grok-tok", "environ", id="env-GROK_AUTH_TOKEN"),
+        pytest.param("environ", "grok_api_key", "lower-live", "environ", id="env-lowercase-grok_api_key"),
+        pytest.param("environ", "XAI_API_KEY", "", "environ", id="env-empty-XAI_API_KEY"),
+        pytest.param("profile", "XAI_API_KEY", "/tmp/unused", "profile", id="profile-XAI_API_KEY"),
+        pytest.param("profile", "GROK_AUTH_TOKEN", "/tmp/unused", "profile", id="profile-GROK_AUTH_TOKEN"),
+    ],
+)
+def test_api_key_override_refuses(
+    source: str,
+    var_name: str,
+    var_value: str,
+    expected_field: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+) -> None:
+    profile = profile_fixture
+    environ: dict[str, str] = {}
+    if source == "environ":
+        environ[var_name] = var_value
+    else:
+        profile = replace(profile_fixture, approved_git_config={var_name: var_value})
+
+    calls: list[LaunchPlan] = []
+    result = plan(
+        PinRequest("grok-4.7"),
+        _proof(),
+        _target(),
+        NOW,
+        git_fixture,
+        profile,
+        environ,
+        post_gates=(calls.append,),
+    )
+    assert isinstance(result, Refusal)
+    assert not isinstance(result, LaunchPlan)
+    assert result == Refusal("api-key-override", expected_field)
+    assert calls == []
+    assert not Path(profile_fixture.home).exists()
+    assert not Path(profile_fixture.grok_home).exists()
+
+
+class _TrackingEnviron(Mapping[str, str]):
+    def __init__(self, data: dict[str, str]) -> None:
+        self._data = data
+        self.read_keys: set[str] = set()
+
+    def __getitem__(self, key: str) -> str:
+        self.read_keys.add(key)
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
+def test_secrets_never_leak(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    cfg = tmp_path / "approved.gitconfig"
+    cfg.write_text("# file-secret-7240\n[user]\n\tname = Safe\n", encoding="utf-8")
+    profile = replace(profile_fixture, approved_git_config={"GIT_CONFIG_GLOBAL": cfg})
+
+    accept_secrets = {
+        "UNRELATED_TOKEN": "sekret-7240",
+        "GH_TOKEN": "ghp-sekret-7240",
+        "AWS_SECRET_ACCESS_KEY": "aws-sekret-7240",
+        "GIT_SSH_COMMAND": "evil-ssh-7240",
+        "GIT_CONFIG_PARAMETERS": "evil-param-7240",
+    }
+    tracked = _TrackingEnviron({**accept_secrets, "GIT_CONFIG_GLOBAL": str(cfg)})
+    accepted = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, git_fixture, profile, tracked)
+    assert isinstance(accepted, LaunchPlan)
+    assert tracked.read_keys == {"GIT_CONFIG_GLOBAL"}
+
+    plan_dump = json.dumps(asdict(accepted))
+    plan_repr = repr(accepted)
+    plan_str = str(accepted)
+    env_map = dict(accepted.env)
+    captured = capfd.readouterr()
+
+    for key, secret in accept_secrets.items():
+        assert key not in env_map
+        for text in (plan_dump, plan_repr, plan_str, captured.out, captured.err):
+            assert key not in text
+            assert secret not in text
+    for text in (plan_dump, plan_repr, plan_str, captured.out, captured.err):
+        assert "file-secret-7240" not in text
+
+    child_script = tmp_path / "dump_env.py"
+    child_script.write_text("import json, os\nprint(json.dumps(dict(os.environ)))\n", encoding="utf-8")
+    returncode, stdout, stderr = _run_fake_child(accepted, child_script)
+    assert returncode == 0, stderr
+    child_environ = json.loads(stdout)
+    for key, secret in accept_secrets.items():
+        assert key not in child_environ
+        assert secret not in stdout
+        assert secret not in stderr
+
+    refused = plan(
+        PinRequest("grok-4.7"),
+        _proof(),
+        _target(),
+        NOW,
+        git_fixture,
+        profile,
+        {"SECRET_999_API_KEY": "sekret-key-7240"},
+    )
+    assert refused == Refusal("api-key-override", "environ")
+    refused_captured = capfd.readouterr()
+    for text in (
+        repr(refused),
+        str(refused),
+        json.dumps(asdict(refused)),
+        refused_captured.out,
+        refused_captured.err,
+    ):
+        assert "SECRET_999_API_KEY" not in text
+        assert "sekret-key-7240" not in text
+
+    assert isinstance(child_env(profile, {"GIT_CONFIG_GLOBAL": str(cfg)}, checkout_cwd=accepted.cwd), tuple)

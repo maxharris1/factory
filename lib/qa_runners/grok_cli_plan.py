@@ -4,17 +4,21 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 
 from lib.qa_runners import Lane
 from lib.qa_trial_profiles import ALIAS, PIN, PROVIDER_DEFAULT, environment_fingerprint
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 
 __all__ = [
+    "APPROVED_GIT_CONFIG_VARS",
     "CheckoutSpec",
+    "ChildProfile",
     "Gate",
     "LISTING_ROW_KEYS",
     "LaunchPlan",
@@ -25,6 +29,7 @@ __all__ = [
     "PinRequest",
     "Refusal",
     "SUPPORTED_CLI_PARAMS",
+    "child_env",
     "inspect_checkout",
     "parse_proof_json",
     "plan",
@@ -46,11 +51,18 @@ PROOF_KEYS: frozenset[str] = frozenset(
 )
 LISTING_ROW_KEYS: frozenset[str] = frozenset({"model", "kind", "available", "included", "efforts", "speeds"})
 SUPPORTED_CLI_PARAMS: frozenset[str] = frozenset({"effort", "speed"})
+APPROVED_GIT_CONFIG_VARS: frozenset[str] = frozenset(
+    {"GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME", "GIT_CONFIG_SYSTEM"}
+)
 
 _VALID_KINDS: frozenset[str] = frozenset({PIN, ALIAS, PROVIDER_DEFAULT})
 _AUTO_SEGMENTS: frozenset[str] = frozenset({"auto", "default", "latest"})
 _GROK_PIN_RE = re.compile(r"\Agrok-[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
 _PARAM_VALUE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
+_API_KEY_OVERRIDE_RE = re.compile(
+    r"(?:^|_)API_?KEY(?:$|_)|^(?:XAI|GROK|CURSOR)_.*(?:KEY|TOKEN)",
+    re.IGNORECASE,
+)
 _GIT_CONFIG_KEY_RE = re.compile(
     r"core\.(?:repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode"
     r"|fsmonitor|hookspath|commitgraph)"
@@ -103,6 +115,13 @@ class MeasuredCheckout:
 
 
 @dataclass(frozen=True)
+class ChildProfile:
+    home: Path | str
+    grok_home: Path | str
+    approved_git_config: Mapping[str, Path | str] = MappingProxyType({})
+
+
+@dataclass(frozen=True)
 class LaunchPlan:
     lane: Lane
     account: str
@@ -112,6 +131,7 @@ class LaunchPlan:
     branch: str
     head: str
     trusted_base: str
+    env: tuple[tuple[str, str], ...]
 
 
 @dataclass(frozen=True)
@@ -450,12 +470,228 @@ def inspect_checkout(
     return MeasuredCheckout(str(root), branch, head, checkout.trusted_base)
 
 
+def _is_encodable_str(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode("utf-8")
+        os.fsencode(value)
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _clean_abs_path(value: object) -> Path | None:
+    if not isinstance(value, (Path, str)):
+        return None
+    raw = os.fspath(value)
+    if not raw or not _is_encodable_str(raw) or any(ch in raw for ch in ("\x00", "\n", "\r")):
+        return None
+    path = Path(raw)
+    if not path.is_absolute() or ".." in path.parts or path == Path("/"):
+        return None
+    return path
+
+
+def _paths_overlap(left: Path, right: Path) -> bool:
+    return left.is_relative_to(right) or right.is_relative_to(left)
+
+
+def _validate_isolated_dir(value: object, field_name: str) -> Path | Refusal:
+    path = _clean_abs_path(value)
+    if path is None:
+        return Refusal("profile-not-isolated", field_name)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    except OSError:
+        return Refusal("profile-not-isolated", field_name)
+    if st is not None and (stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode)):
+        return Refusal("profile-not-isolated", field_name)
+    try:
+        resolved = path.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return Refusal("profile-not-isolated", field_name)
+    if resolved == Path("/"):
+        return Refusal("profile-not-isolated", field_name)
+    return resolved
+
+
+def _inherited_abs_path(raw: object) -> Path | None | Refusal:
+    if not _is_encodable_str(raw) or any(ch in raw for ch in ("\x00", "\n", "\r")):
+        return Refusal("invalid-environ", "environ")
+    if not raw:
+        return None
+    path = Path(raw)
+    if not path.is_absolute():
+        return None
+    try:
+        return path.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _resolve_approved_git_config(
+    var: str,
+    approved_path: Path,
+    raw_env_value: object,
+    cwd_path: Path | None,
+) -> str | None | Refusal:
+    if not _is_encodable_str(raw_env_value) or any(ch in raw_env_value for ch in ("\x00", "\n", "\r")):
+        return Refusal("invalid-environ", "environ")
+    env_path = _clean_abs_path(raw_env_value)
+    if env_path is None:
+        return None
+    try:
+        if env_path.is_symlink() or approved_path.is_symlink():
+            return None
+        resolved_env = env_path.resolve(strict=True)
+        resolved_approved = approved_path.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if resolved_env != resolved_approved or resolved_env == Path("/"):
+        return None
+    if cwd_path is not None and _paths_overlap(resolved_env, cwd_path):
+        return None
+    try:
+        st = os.stat(resolved_env)
+    except OSError:
+        return None
+    if var == "XDG_CONFIG_HOME":
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+    elif not stat.S_ISREG(st.st_mode):
+        return None
+    return str(resolved_env)
+
+
+def child_env(
+    profile: object,
+    environ: object,
+    *,
+    checkout_cwd: Path | str | None = None,
+) -> tuple[tuple[str, str], ...] | Refusal:
+    if profile is None:
+        return Refusal("missing-profile", "profile")
+    if not isinstance(profile, ChildProfile):
+        return Refusal("invalid-profile", "profile")
+    if environ is None:
+        return Refusal("missing-environ", "environ")
+    if not isinstance(environ, Mapping):
+        return Refusal("invalid-environ", "environ")
+
+    env_keys: list[str] = []
+    for key in environ:
+        if (
+            not isinstance(key, str)
+            or not key
+            or not _is_encodable_str(key)
+            or any(ch in key for ch in ("=", "\x00", "\n", "\r"))
+        ):
+            return Refusal("invalid-environ", "environ")
+        env_keys.append(key)
+
+    for key in env_keys:
+        if _API_KEY_OVERRIDE_RE.search(key):
+            return Refusal("api-key-override", "environ")
+
+    env_key_set = set(env_keys)
+
+    if not isinstance(profile.approved_git_config, Mapping):
+        return Refusal("invalid-profile", "approved_git_config")
+
+    for key in profile.approved_git_config:
+        if isinstance(key, str) and _API_KEY_OVERRIDE_RE.search(key):
+            return Refusal("api-key-override", "profile")
+
+    approved_paths: dict[str, Path] = {}
+    for key, raw_path in profile.approved_git_config.items():
+        if not isinstance(key, str) or key not in APPROVED_GIT_CONFIG_VARS:
+            return Refusal("invalid-profile", "approved_git_config")
+        cleaned = _clean_abs_path(raw_path)
+        if cleaned is None:
+            return Refusal("invalid-profile", "approved_git_config")
+        approved_paths[key] = cleaned
+
+    cwd_path: Path | None = None
+    if checkout_cwd is not None:
+        cwd_clean = _clean_abs_path(checkout_cwd)
+        if cwd_clean is None:
+            return Refusal("checkout-unsafe", "checkout_dir")
+        try:
+            cwd_path = cwd_clean.resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            return Refusal("checkout-unsafe", "checkout_dir")
+
+    resolved_home = _validate_isolated_dir(profile.home, "home")
+    if isinstance(resolved_home, Refusal):
+        return resolved_home
+    resolved_grok_home = _validate_isolated_dir(profile.grok_home, "grok_home")
+    if isinstance(resolved_grok_home, Refusal):
+        return resolved_grok_home
+
+    host_home = _inherited_abs_path(environ["HOME"]) if "HOME" in env_key_set else None
+    if isinstance(host_home, Refusal):
+        return host_home
+    if host_home is not None:
+        if host_home.is_relative_to(resolved_home):
+            return Refusal("profile-not-isolated", "home")
+        if host_home.is_relative_to(resolved_grok_home):
+            return Refusal("profile-not-isolated", "grok_home")
+        host_default_grok = (host_home / ".grok").resolve(strict=False)
+        if _paths_overlap(resolved_home, host_default_grok):
+            return Refusal("profile-not-isolated", "home")
+        if _paths_overlap(resolved_grok_home, host_default_grok):
+            return Refusal("profile-not-isolated", "grok_home")
+
+    host_grok_home = _inherited_abs_path(environ["GROK_HOME"]) if "GROK_HOME" in env_key_set else None
+    if isinstance(host_grok_home, Refusal):
+        return host_grok_home
+    if host_grok_home is not None:
+        if _paths_overlap(resolved_home, host_grok_home):
+            return Refusal("profile-not-isolated", "home")
+        if _paths_overlap(resolved_grok_home, host_grok_home):
+            return Refusal("profile-not-isolated", "grok_home")
+
+    if cwd_path is not None:
+        if _paths_overlap(resolved_home, cwd_path):
+            return Refusal("profile-not-isolated", "home")
+        if _paths_overlap(resolved_grok_home, cwd_path):
+            return Refusal("profile-not-isolated", "grok_home")
+
+    env: dict[str, str] = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(resolved_home),
+        "GROK_HOME": str(resolved_grok_home),
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_OPTIONAL_LOCKS": "0",
+    }
+
+    for var in sorted(approved_paths):
+        if var not in env_key_set:
+            continue
+        preserved = _resolve_approved_git_config(var, approved_paths[var], environ[var], cwd_path)
+        if isinstance(preserved, Refusal):
+            return preserved
+        if preserved is not None:
+            env[var] = preserved
+
+    # Git ignores $XDG_CONFIG_HOME/git/config if GIT_CONFIG_GLOBAL is set, so only block /etc/gitconfig here.
+    if "GIT_CONFIG_SYSTEM" not in env:
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+
+    return tuple(sorted(env.items()))
+
+
 def plan(
     request: PinRequest,
     proof: Mapping[str, object] | None,
     target: LaunchTarget,
     now: int,
     checkout: CheckoutSpec | None = None,
+    profile: ChildProfile | None = None,
+    environ: Mapping[str, str] | None = None,
     *,
     post_gates: Sequence[Gate] = (),
 ) -> LaunchPlan | Refusal:
@@ -476,6 +712,10 @@ def plan(
     if isinstance(measured, Refusal):
         return measured
 
+    env_or_refusal = child_env(profile, environ, checkout_cwd=measured.cwd)
+    if isinstance(env_or_refusal, Refusal):
+        return env_or_refusal
+
     model, model_params = pin_or_refusal
     launch_plan = LaunchPlan(
         lane=Lane(
@@ -495,6 +735,7 @@ def plan(
         branch=measured.branch,
         head=measured.head,
         trusted_base=measured.trusted_base,
+        env=env_or_refusal,
     )
     for gate in post_gates:
         refusal = gate(launch_plan)
