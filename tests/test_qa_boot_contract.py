@@ -5,10 +5,13 @@ import os
 import re
 import shutil
 import signal
+import socket
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -89,6 +92,10 @@ class ReportedFixture:
 
     def startup_dir(self) -> Path:
         return self.swarm / f"startup-{self.facts.lane}"
+
+    def boot(self) -> subprocess.CompletedProcess[str]:
+        block = brief_block(render_qa_brief(self.facts, "claude-cloud"), "Boot")
+        return run_script(block, self.worktree, self.paths, env=self.env, errexit=False, timeout=30)
 
     def _recorded_pids(self) -> list[int]:
         pids: list[int] = []
@@ -185,9 +192,145 @@ def test_reported_fixture_boot_needs_no_deletion(kind: LaneKind) -> None:
     cursor = brief_block(render_qa_brief(facts, "cursor-cloud"), "Boot")
     assert claude == cursor
     assert not DELETION_COMMAND.search(claude), claude
+    assert not re.search(r"\b(?:pkill|killall|sudo)\b", claude)
+    assert "npm run qa:boot" in claude and "npm run qa:doctor" in claude
     expected_probe = f"/tmp/swarm-{facts.pr}/probe-{facts.run_id}-{facts.lane}-{facts.attempt}"
     assert _probe_folder(facts) == expected_probe
     assert expected_probe in claude
+
+
+@pytest.fixture
+def replay(tmp_path: Path) -> Iterator[ReportedFixture]:
+    if not (shutil.which("ss") or shutil.which("lsof")):
+        pytest.skip("no listener backend here")
+    fixture = make_reported_fixture(tmp_path)
+    fixture.worktree.mkdir()
+    try:
+        yield fixture
+    finally:
+        fixture.cleanup_server()
+
+
+def test_repeated_starts_claim_fresh_bounded_slots(replay: ReportedFixture) -> None:
+    area = replay.probe_dir()
+    assert BOOT_PROBE_SLOTS == 8
+    inodes = set()
+    for index in range(BOOT_PROBE_SLOTS):
+        started = replay.boot()
+        assert started.returncode == 0, started
+        assert ("reused" in started.stdout) == (index > 0)
+        slot = area / str(index)
+        assert {p.name for p in slot.iterdir()} == {"probe", "req", "answer"}
+        assert (slot / "probe").is_fifo()
+        assert (slot / "req").read_bytes().startswith(b"GET / HTTP/1.0\r\n")
+        assert (slot / "answer").read_bytes().endswith(b"\r\n\r\nok")
+        inodes.update(p.stat().st_ino for p in slot.iterdir())
+        assert len(inodes) == 3 * (index + 1)
+
+    full = replay.boot()
+    assert full.returncode == 1 and "probe slots full" in full.stderr, full
+    assert "boot_seconds" not in full.stdout
+    assert {p.name for p in area.iterdir()} == {str(i) for i in range(BOOT_PROBE_SLOTS)}
+    assert replay.npm_log.read_text().splitlines() == ["boot"] + ["doctor"] * (BOOT_PROBE_SLOTS - 1)
+    assert Path(replay.env["LOG"]).read_text().splitlines() == ["boot", "ready"]
+
+
+def test_interrupted_probe_never_feeds_a_later_start(replay: ReportedFixture) -> None:
+    block = brief_block(render_qa_brief(replay.facts, "claude-cloud"), "Boot")
+    for old, new in replay.paths.items():
+        block = block.replace(old, str(new))
+    subshell_body = block.removeprefix("(\n").removesuffix("\n)")
+    abandoned = replay.probe_dir() / "0" / "answer"
+    fresh = replay.probe_dir() / "1" / "answer"
+    late = b"HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\nlate"
+    with socket.create_server(("127.0.0.1", int(replay.env["PORT"]))) as listener:
+        listener.settimeout(10)
+        with subprocess.Popen(
+            ["bash", "-c", subshell_body], cwd=replay.worktree, env=replay.env, start_new_session=True,
+        ) as shell:
+            try:
+                conn, _ = listener.accept()
+                with conn, conn.makefile("rb") as request:
+                    listener.close()
+                    conn.settimeout(10)
+                    assert request.readline() == b"GET / HTTP/1.0\r\n"
+                    shell.kill()
+                    assert shell.wait(timeout=5) == -signal.SIGKILL
+                    assert not replay.npm_log.exists() and not Path(replay.env["LOG"]).exists()
+
+                    retry = replay.boot()
+                    assert retry.returncode == 0 and "reused" not in retry.stdout, retry
+                    assert abandoned.read_bytes() == b""
+                    answer = fresh.read_bytes()
+                    assert answer.endswith(b"\r\n\r\nok")
+                    conn.sendall(late)
+                    conn.shutdown(socket.SHUT_WR)
+                    request.read()
+            finally:
+                with suppress(ProcessLookupError):
+                    os.killpg(shell.pid, signal.SIGKILL)
+
+    assert abandoned.read_bytes() == late
+    assert fresh.read_bytes() == answer
+    assert replay.npm_log.read_text().splitlines() == ["boot"]
+
+
+def test_seeded_stale_probe_state_is_never_read(replay: ReportedFixture) -> None:
+    current = replace(replay, facts=replace(replay.facts, attempt=2))
+    stale = [replay.probe_dir() / "0", current.probe_dir() / "0", replay.startup_dir()]
+    old_answer = b"HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nold"
+    for slot in stale:
+        slot.mkdir(parents=True)
+        os.mkfifo(slot / "probe")
+        (slot / "req").write_bytes(b"GET /stale HTTP/1.0\r\n\r\n")
+        (slot / "answer").write_bytes(old_answer)
+    before = {p: p.stat().st_ino for slot in stale for p in slot.iterdir()}
+    for path in before:
+        os.utime(path, (0, 0))
+
+    started = current.boot()
+    assert started.returncode == 0 and "reused" not in started.stdout, started
+    assert replay.npm_log.read_text().splitlines() == ["boot"]
+    assert list(replay.probe_dir().iterdir()) == [stale[0]]
+    assert {p: p.stat().st_ino for p in before} == before
+    for path in before:
+        assert path.stat().st_atime_ns == 0, path
+    for slot in stale:
+        assert (slot / "probe").is_fifo()
+        assert (slot / "req").read_bytes() == b"GET /stale HTTP/1.0\r\n\r\n"
+        assert (slot / "answer").read_bytes() == old_answer
+    fresh = current.probe_dir() / "1"
+    assert (fresh / "req").read_bytes().startswith(b"GET / HTTP/1.0\r\n")
+    assert (fresh / "answer").read_bytes().endswith(b"\r\n\r\nok")
+
+
+@pytest.mark.parametrize("marker", ["another-attempt", "dead-pid", "empty"])
+def test_stale_ownership_markers_never_reuse_or_stop_unrelated(replay: ReportedFixture, marker: str) -> None:
+    first = replay.boot()
+    assert first.returncode == 0, first
+    owner = replay.startup_dir() / "owner"
+    bystander = replay.read_server_pid()
+    assert bystander is not None and alive(bystander)
+    current = replace(replay, facts=replace(replay.facts, attempt=2))
+    if marker == "dead-pid":
+        with subprocess.Popen(["true"], start_new_session=True) as dead:
+            assert dead.wait() == 0
+        facts = current.facts
+        owner.write_text(f"{facts.run_id} {facts.lane} {facts.attempt} {facts.commit}\n{dead.pid}\n")
+    elif marker == "empty":
+        owner.write_bytes(b"")
+    before = owner.read_bytes()
+
+    refused = current.boot()
+    assert refused.returncode == 1 and "already answers" in refused.stderr, refused
+    assert "boot_seconds" not in refused.stdout
+    assert owner.read_bytes() == (b"" if marker == "dead-pid" else before)
+    assert replay.npm_log.read_text().splitlines() == ["boot"]
+    assert Path(replay.env["LOG"]).read_text().splitlines() == ["boot", "ready", "boot"]
+    assert json.loads((owner.parent / "boot.json").read_bytes())["outcome"] == "refused"
+    assert alive(bystander)
+    with urllib.request.urlopen(replay.facts.lane_config.base_url, timeout=5) as response:
+        assert response.read() == b"ok"
 
 
 def test_reported_fixture_receipts_keep_checkout_boot_ready_doctor_order(tmp_path: Path) -> None:
