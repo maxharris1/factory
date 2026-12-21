@@ -4,7 +4,7 @@ Usage:
 
     python3 scripts/review_cohort.py --project maxharris1/factory --db snapshot.db \\
         --history history.jsonl --checkout ../factory --spec pilot.yml \\
-        --calibration calibration.json --challenger claude=claude-opus-5-5 --challenger codex=gpt-5.5 \\
+        --calibration calibration.json --challenger claude=claude-opus-5-6 --challenger codex=gpt-5.5 \\
         --private evaluation --summary summary.json \\
         [--since 2026-12-01T00:00:00Z] [--until 2026-12-14T00:00:00Z]
 
