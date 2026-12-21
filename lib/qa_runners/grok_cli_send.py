@@ -3,12 +3,21 @@ from __future__ import annotations
 import math
 import os
 import re
+import selectors
+import subprocess
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from lib.qa_runners import Lane, LaunchFailed
-from lib.qa_runners.grok_cli_lifecycle import CLI_FORMAT_ARGS
+from lib.qa_runners import Lane, Launched, LaunchFailed, RunnerOutage, uncertain_submission
+from lib.qa_runners.grok_cli_lifecycle import (
+    CLI_FORMAT_ARGS,
+    SCHEMA_RUN_ID_KEY,
+    _RUN_ID_PATTERN,
+    _loads_strict_json,
+    _terminate_process,
+)
 from lib.qa_runners.grok_cli_plan import (
     _API_KEY_OVERRIDE_RE,
     _AUTO_SEGMENTS,
@@ -34,9 +43,16 @@ from lib.qa_runners.grok_cli_plan import (
 from lib.qa_trial_profiles import environment_fingerprint
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 
-__all__ = ["GrokCliSendConfig", "SendCommand", "build_send"]
+__all__ = ["GrokCliSendConfig", "GrokCliSender", "SendCommand", "build_send"]
 
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
+_HTTPS_URL_RE = re.compile(
+    r"\Ahttps://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+"
+    r"(?:/[A-Za-z0-9._~/-]*)?\Z"
+)
+_MAX_URL_CHARS = 2048
+_IO_CHUNK_BYTES = 8192
 _BRIEF_SEPARATOR = "----- QA brief -----"
 _FIXED_ENV: Mapping[str, str] = {"PATH": "/usr/bin:/bin", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
 _ALLOWED_ENV = frozenset({*_FIXED_ENV, "HOME", "GROK_HOME", "GIT_CONFIG_NOSYSTEM", *APPROVED_GIT_CONFIG_VARS})
@@ -46,19 +62,30 @@ def _fail(code: str) -> LaunchFailed:
     return LaunchFailed(f"grok-send-{code}")
 
 
+def _uncertain(code: str) -> RunnerOutage:
+    return uncertain_submission(RunnerOutage(f"grok-send-{code}"))
+
+
 @dataclass(frozen=True)
 class GrokCliSendConfig:
     cli_binary: str
     max_message_bytes: int = 262144
+    timeout_seconds: float = 30.0
+    max_output_bytes: int = 65536
 
     def __post_init__(self) -> None:
         binary = self.cli_binary
         if not (
-            isinstance(binary, str)
+            _is_encodable_str(binary)
             and os.path.isabs(binary)
             and not any(ch in binary for ch in ("\x00", "\n", "\r"))
             and type(self.max_message_bytes) is int
             and self.max_message_bytes > 0
+            and type(self.timeout_seconds) in (int, float)
+            and math.isfinite(self.timeout_seconds)
+            and self.timeout_seconds > 0
+            and type(self.max_output_bytes) is int
+            and self.max_output_bytes > 0
         ):
             raise _fail("config")
 
@@ -222,3 +249,172 @@ def build_send(plan: object, config: object, *, now: object) -> SendCommand:
         env=env,
         stdin=stdin,
     )
+
+
+def _run_send(command: SendCommand, config: GrokCliSendConfig) -> bytes:
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(
+            command.argv,
+            cwd=command.cwd,
+            env=dict(command.env),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except OSError:
+        proc = None
+    if proc is None:
+        raise _fail("spawn")
+
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    stdout_buf, stderr_buf = bytearray(), bytearray()
+    cap = config.max_output_bytes
+    deadline = time.monotonic() + config.timeout_seconds
+    view = memoryview(command.stdin)
+    written = 0
+    stdin_broken = oversize = timed_out = False
+
+    selector = selectors.DefaultSelector()
+    try:
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            os.set_blocking(pipe.fileno(), False)
+        if len(view) > 0:
+            selector.register(proc.stdin, selectors.EVENT_WRITE, data="stdin")
+        else:
+            proc.stdin.close()
+        selector.register(proc.stdout, selectors.EVENT_READ, data=stdout_buf)
+        selector.register(proc.stderr, selectors.EVENT_READ, data=stderr_buf)
+
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            events = selector.select(timeout=remaining)
+            if not events:
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                continue
+            for key, _mask in events:
+                if key.data == "stdin":
+                    try:
+                        chunk_written = os.write(key.fd, view[written : written + _IO_CHUNK_BYTES])
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        stdin_broken = True
+                        selector.unregister(key.fileobj)
+                        proc.stdin.close()
+                        continue
+                    if chunk_written <= 0:
+                        stdin_broken = True
+                        selector.unregister(key.fileobj)
+                        proc.stdin.close()
+                        continue
+                    written += chunk_written
+                    if written >= len(view):
+                        selector.unregister(key.fileobj)
+                        proc.stdin.close()
+                else:
+                    buf: bytearray = key.data
+                    read_limit = min(_IO_CHUNK_BYTES, cap + 1 - (len(stdout_buf) + len(stderr_buf)))
+                    try:
+                        chunk = os.read(key.fd, max(1, read_limit))
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        continue
+                    buf.extend(chunk)
+                    if len(stdout_buf) + len(stderr_buf) > cap:
+                        oversize = True
+                        break
+            if oversize:
+                break
+
+        if timed_out or oversize:
+            _terminate_process(proc)
+        else:
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate_process(proc)
+    finally:
+        if proc.poll() is None:
+            _terminate_process(proc)
+        view.release()
+        selector.close()
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+    if timed_out:
+        raise _uncertain("timeout")
+    if oversize:
+        raise _uncertain("oversize")
+    if proc.returncode != 0:
+        raise _uncertain("cli-failed")
+    if stdin_broken or written != len(command.stdin):
+        raise _uncertain("stdin-failed")
+    return bytes(stdout_buf)
+
+
+def _parse_send_reply(raw_stdout: bytes) -> Launched:
+    text: str | None
+    try:
+        text = raw_stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        text = None
+    if text is None or not text.strip():
+        raise _uncertain("malformed-reply")
+
+    payload: object = None
+    try:
+        payload = _loads_strict_json(text)
+    except (ValueError, RecursionError):
+        payload = None
+    if not isinstance(payload, dict):
+        raise _uncertain("malformed-reply")
+
+    run_id = payload.get(SCHEMA_RUN_ID_KEY)
+    url = payload.get("url")
+    if not (
+        isinstance(run_id, str)
+        and ".." not in run_id
+        and _RUN_ID_PATTERN.fullmatch(run_id)
+        and isinstance(url, str)
+        and len(url) <= _MAX_URL_CHARS
+        and ".." not in url
+        and _HTTPS_URL_RE.fullmatch(url)
+    ):
+        raise _uncertain("malformed-reply")
+    return Launched(agent_id=run_id, url=url, adopted=False)
+
+
+class GrokCliSender:
+    def __init__(self, config: GrokCliSendConfig) -> None:
+        if not isinstance(config, GrokCliSendConfig):
+            raise _fail("config")
+        self._config = config
+
+    @property
+    def config(self) -> GrokCliSendConfig:
+        return self._config
+
+    def __repr__(self) -> str:
+        return f"GrokCliSender(config={self._config!r})"
+
+    def send(self, plan: object, *, now: object = None) -> Launched:
+        command = build_send(plan, self._config, now=time.time() if now is None else now)
+        raw_stdout = _run_send(command, self._config)
+        return _parse_send_reply(raw_stdout)
