@@ -11,6 +11,7 @@ import pytest
 
 from lib.qa_checkout_stall import Decision, Reason, StallInput, StallPolicy, evaluate, evaluate_replay
 from lib.qa_lane_progress import (
+    COUNT_CAP,
     Attempt,
     FinalProbe,
     HeartbeatRecord,
@@ -492,6 +493,128 @@ def test_ac2_gaps_never_count_as_observed():
     assert disjoint_fires.observed == 900.0
 
 
+def test_ac2_reconstructed_heartbeat_history_reconciles_failure_counts(tmp_path):
+    attempt = KEY.attempt
+    split = T0 + CHECKOUT + 400
+
+    def reconstruct(name, offset, fail_offsets, *, omit_history_offsets=()):
+        events = stalled(offset)
+        fail_times = {T0 + t for t in fail_offsets}
+        omit_times = {T0 + t for t in omit_history_offsets}
+        root = tmp_path / name
+
+        def write(recorder, hb_recorder, item):
+            if isinstance(item.fact, Milestone):
+                recorder.record(attempt, item.fact, item.seen_at)
+            else:
+                recorder.fold_observation(attempt, item.seen_at, item.fact)
+                failed = item.seen_at in fail_times
+                recorder.record_heartbeat_read(attempt, item.seen_at, "read-failed" if failed else "absent")
+                if item.seen_at in omit_times:
+                    return
+                hb_recorder.fold_observation(attempt, item.seen_at, "poll-missed" if failed else HEALTHY)
+
+        first = ProgressRecorder(root)
+        first_hb = ProgressRecorder(root / "heartbeat-obs")
+        first.record_heartbeat_offer(attempt, "requested")
+        ordered = sorted(events, key=_order)
+        for item in (e for e in ordered if e.seen_at <= split):
+            write(first, first_hb, item)
+        resumed = ProgressRecorder(root)
+        resumed_hb = ProgressRecorder(root / "heartbeat-obs")
+        for item in (e for e in ordered if e.seen_at > split):
+            write(resumed, resumed_hb, item)
+        return StallInput(
+            KEY.project,
+            resumed.load(attempt),
+            resumed.load_observation(attempt),
+            resumed.load_heartbeat(attempt),
+            startup="requested",
+            latest_attempt=1,
+            lane_active=True,
+            cutoff=T0 + offset,
+            heartbeat_record=resumed_hb.load_observation(attempt),
+        )
+
+    complete = evaluate(reconstruct("complete-900", THRESHOLD, (20, 940)), POLICY)
+    assert outcome(complete) == ("wait", "below-threshold", None)
+    assert complete.observed == 880.0
+
+    complete_after_gap = evaluate(reconstruct("complete-920", THRESHOLD + 20, (20, 940)), POLICY)
+    assert outcome(complete_after_gap) == ("candidate", "threshold-met", float(THRESHOLD + 20))
+    assert complete_after_gap.observed == 900.0
+
+    incomplete = evaluate(
+        reconstruct("incomplete-900", THRESHOLD, (20, 940), omit_history_offsets=(940,)),
+        POLICY,
+    )
+    assert outcome(incomplete) == ("abstain", "liveness-unmonitored", None)
+
+    pre_checkout_pair = evaluate(reconstruct("pre-checkout-pair", THRESHOLD, (20, 40)), POLICY)
+    assert outcome(pre_checkout_pair) == ("candidate", "threshold-met", float(THRESHOLD))
+    assert pre_checkout_pair.observed == 900.0
+
+    base = snapshot(stalled(THRESHOLD), THRESHOLD)
+    hb_dropped = HeartbeatRecord(attempt, offer="requested")
+    obs_dropped = ObservationRecord(attempt)
+    for idx in range(9):
+        fail_at = T0 + idx * 4
+        ok_at = T0 + idx * 4 + 2
+        hb_dropped = fold_heartbeat_read(fold_heartbeat_read(hb_dropped, fail_at, "read-failed"), ok_at, "absent")
+        obs_dropped = fold_read(fold_read(obs_dropped, fail_at, "poll-missed"), ok_at, HEALTHY)
+    for t in range(40, THRESHOLD + 1, 20):
+        hb_dropped = fold_heartbeat_read(hb_dropped, T0 + t, "absent")
+        obs_dropped = fold_read(obs_dropped, T0 + t, HEALTHY)
+    assert obs_dropped.gaps_dropped == 1
+    assert outcome(evaluate(replace(base, heartbeat=hb_dropped, heartbeat_record=obs_dropped), POLICY)) == (
+        "candidate",
+        "threshold-met",
+        float(THRESHOLD),
+    )
+
+    hb_dropped_missing = fold_heartbeat_read(
+        fold_heartbeat_read(hb_dropped, T0 + THRESHOLD - 10, "read-failed"),
+        T0 + THRESHOLD,
+        "absent",
+    )
+    assert outcome(evaluate(replace(base, heartbeat=hb_dropped_missing, heartbeat_record=obs_dropped), POLICY)) == (
+        "abstain",
+        "liveness-unmonitored",
+        None,
+    )
+
+    hb_one_fail = fold_heartbeat_read(
+        fold_heartbeat_read(HeartbeatRecord(attempt, offer="requested"), T0 + 20, "read-failed"),
+        T0 + THRESHOLD,
+        "absent",
+    )
+    obs_two_misses = fold_read(
+        fold_read(fold_read(ObservationRecord(attempt), T0, HEALTHY), T0 + 20, "poll-missed"),
+        T0 + 40,
+        "poll-missed",
+    )
+    for t in range(60, THRESHOLD + 1, 20):
+        obs_two_misses = fold_read(obs_two_misses, T0 + t, HEALTHY)
+    assert outcome(evaluate(replace(base, heartbeat=hb_one_fail, heartbeat_record=obs_two_misses), POLICY)) == (
+        "abstain",
+        "liveness-unmonitored",
+        None,
+    )
+
+    hb_capped = HeartbeatRecord(
+        attempt,
+        offer="requested",
+        counts={"read-failed": COUNT_CAP, "absent": 1},
+        last_read=hb_one_fail.last_read,
+        first_miss_at=T0 + 20,
+    )
+    assert outcome(evaluate(replace(base, heartbeat=hb_capped, heartbeat_record=obs_two_misses), POLICY)) == (
+        "abstain",
+        "liveness-unmonitored",
+        None,
+    )
+
+
 OTHER_ATTEMPT = Attempt("lane-1", "run-1", 2, "claude-cloud")
 
 INVALID_INPUTS = [
@@ -508,6 +631,76 @@ INVALID_INPUTS = [
     ("stamp-after-cutoff", lambda item, policy: (replace(item, progress=replace(item.progress, heartbeat_at=item.cutoff + 1)), policy)),
     ("last-read-after-cutoff", lambda item, policy: (replace(item, heartbeat=monitored(at_offset=THRESHOLD + 1)), policy)),
     ("heartbeat-record-after-cutoff", lambda item, policy: (replace(item, heartbeat_record=heartbeat_observation(until=THRESHOLD + 20)), policy)),
+    (
+        "nan-observed-first",
+        lambda item, policy: (
+            replace(item, progress=replace(item.progress, observed={**item.progress.observed, M.RUNNER_ACCEPTED: float("nan")})),
+            policy,
+        ),
+    ),
+    (
+        "nan-observed-middle",
+        lambda item, policy: (
+            replace(item, progress=replace(item.progress, observed={**item.progress.observed, M.CHECKOUT_STARTED: float("nan")})),
+            policy,
+        ),
+    ),
+    (
+        "neg-inf-observed",
+        lambda item, policy: (
+            replace(item, progress=replace(item.progress, observed={**item.progress.observed, M.RUNNER_ACCEPTED: float("-inf")})),
+            policy,
+        ),
+    ),
+    (
+        "inf-observed",
+        lambda item, policy: (
+            replace(item, progress=replace(item.progress, observed={**item.progress.observed, M.RUNNER_ACCEPTED: float("inf")})),
+            policy,
+        ),
+    ),
+    (
+        "bool-observed",
+        lambda item, policy: (
+            replace(item, progress=replace(item.progress, observed={**item.progress.observed, M.RUNNER_ACCEPTED: True})),
+            policy,
+        ),
+    ),
+    (
+        "non-numeric-observed",
+        lambda item, policy: (
+            replace(item, progress=replace(item.progress, observed={**item.progress.observed, M.RUNNER_ACCEPTED: "bad"})),
+            policy,
+        ),
+    ),
+    (
+        "non-milestone-observed-key",
+        lambda item, policy: (
+            replace(item, progress=replace(item.progress, observed={**item.progress.observed, "bad": T0})),
+            policy,
+        ),
+    ),
+    (
+        "non-milestone-reached",
+        lambda item, policy: (replace(item, progress=replace(item.progress, reached="CHECKOUT_DONE")), policy),
+    ),
+    (
+        "non-bool-activity-observable",
+        lambda item, policy: (replace(item, progress=replace(item.progress, activity_observable="yes")), policy),
+    ),
+    (
+        "non-str-attempt-runner",
+        lambda item, policy: (
+            replace(
+                item,
+                progress=replace(item.progress, attempt=Attempt("lane-1", "run-1", 1, None)),
+                record=replace(item.record, attempt=Attempt("lane-1", "run-1", 1, None)),
+                heartbeat=replace(item.heartbeat, attempt=Attempt("lane-1", "run-1", 1, None)),
+                heartbeat_record=replace(item.heartbeat_record, attempt=Attempt("lane-1", "run-1", 1, None)),
+            ),
+            policy,
+        ),
+    ),
 ]
 
 
@@ -519,6 +712,8 @@ INVALID_INPUTS = [
 def test_ac2_invalid_input_abstains(mutate):
     base = snapshot(stalled(THRESHOLD), THRESHOLD)
     assert evaluate(base, POLICY).decision == "candidate"
+    int_observed = replace(base, progress=replace(base.progress, observed={m: int(at) for m, at in base.progress.observed.items()}))
+    assert evaluate(int_observed, POLICY).decision == "candidate"
     item, policy = mutate(base, POLICY)
     assert outcome(evaluate(item, policy)) == ("abstain", "invalid-input", None)
 

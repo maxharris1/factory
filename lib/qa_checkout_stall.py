@@ -13,7 +13,10 @@ from typing import Literal, get_args
 
 from lib.qa_lane_progress import (
     CONFIRMED_STOP_REPLY_CLASSES,
+    COUNT_CAP,
+    MAX_GAPS,
     Attempt,
+    GapCause,
     HeartbeatOffer,
     HeartbeatRead,
     HeartbeatRecord,
@@ -28,7 +31,7 @@ from lib.qa_lane_progress import (
     fold_read,
     last_evidence_at,
 )
-from lib.qa_stage_clock import Observation, StageKey, _fold, _latest_stamp, _measure, _order, stage_clock
+from lib.qa_stage_clock import Observation, StageKey, _fold, _measure, _order, stage_clock
 from lib.qa_storage import UPLOAD_TARGETS
 
 StartupCoverage = Literal["requested", "omitted:argument-cap", "not-offered", "unknown"]
@@ -56,6 +59,7 @@ POST_CHECKOUT_UPLOAD_TARGETS = frozenset(UPLOAD_TARGETS) - {"checkout-start", "c
 _STARTUP_COVERAGES = frozenset(get_args(StartupCoverage))
 _HEARTBEAT_OFFERS = frozenset(get_args(HeartbeatOffer))
 _HEARTBEAT_READS = frozenset(get_args(HeartbeatRead))
+_GAP_CAUSES = get_args(GapCause)
 _STRING_FACTS = frozenset({"poll-missed", "heartbeat", "observer-unavailable"})
 _HEALTHY_HEARTBEAT_READ = ReadTally(listed=True)
 _HEARTBEAT_READ_ORDER: dict[HeartbeatRead, int] = {
@@ -134,9 +138,7 @@ def evaluate(item: StallInput, policy: StallPolicy) -> StallDecision:
         return StallDecision("abstain", "clock-uncertain")
 
     hb_record = item.heartbeat_record
-    if hb_record is None or (
-        _heartbeat_has_failures(item.heartbeat) and not (hb_record.gaps or hb_record.gaps_dropped)
-    ):
+    if hb_record is None or not _heartbeat_history_covers(item.heartbeat, hb_record):
         return StallDecision("abstain", "liveness-unmonitored")
     hb_clock = stage_clock(
         progress, hb_record, project=item.project, cutoff=item.cutoff, stale_after=policy.stale_after,
@@ -165,7 +167,7 @@ def evaluate(item: StallInput, policy: StallPolicy) -> StallDecision:
     if alive is not None and item.cutoff - alive <= policy.stale_after:
         return StallDecision("wait", "liveness-current", checkout_at, observed)
     anchor = checkout_at if alive is None else alive
-    quiet_observed = min(observed, item.cutoff - anchor - blind)
+    quiet_observed = item.cutoff - anchor - blind
     if quiet_observed >= policy.threshold:
         return StallDecision("candidate", "threshold-met", checkout_at, observed, signal_at=item.cutoff)
     return StallDecision("wait", "below-threshold", checkout_at, observed)
@@ -249,8 +251,36 @@ def _blind_spans(
     return spans
 
 
-def _heartbeat_has_failures(heartbeat: HeartbeatRecord) -> bool:
-    return heartbeat.counts.get("read-failed", 0) > 0 or heartbeat.counts.get("rejected", 0) > 0
+def _heartbeat_history_covers(heartbeat: HeartbeatRecord, hb_record: ObservationRecord) -> bool:
+    read_failed = heartbeat.counts.get("read-failed", 0)
+    rejected = heartbeat.counts.get("rejected", 0)
+    failures = read_failed + rejected
+    if failures == 0:
+        return True
+    if (
+        read_failed >= COUNT_CAP
+        or rejected >= COUNT_CAP
+        or hb_record.gaps_dropped >= COUNT_CAP
+        or any(gap.misses >= COUNT_CAP for gap in hb_record.gaps)
+        or any(hb_record.counts.get(cause, 0) >= COUNT_CAP for cause in _GAP_CAUSES)
+    ):
+        return False
+    gap_misses = sum(gap.misses for gap in hb_record.gaps)
+    recorded_counts = sum(hb_record.counts.get(cause, 0) for cause in _GAP_CAUSES)
+    if hb_record.gaps_dropped == 0:
+        if gap_misses != failures:
+            return False
+        if recorded_counts == 0:
+            return True
+        if hb_record.counts.get("fetch-failed", 0) == 0:
+            return recorded_counts == gap_misses
+        return recorded_counts >= gap_misses
+    return (
+        len(hb_record.gaps) == MAX_GAPS
+        and hb_record.counts.get("fetch-failed", 0) == 0
+        and recorded_counts == failures
+        and recorded_counts >= gap_misses + hb_record.gaps_dropped
+    )
 
 
 def _collect_observations(
@@ -323,6 +353,41 @@ def _liveness_monitored(heartbeat: HeartbeatRecord, cutoff: float, stale_after: 
     )
 
 
+def _progress_stamps_valid(progress: LaneProgress, cutoff: float) -> bool:
+    if not all(
+        isinstance(milestone, Milestone) and _finite(at) and at <= cutoff
+        for milestone, at in progress.observed.items()
+    ):
+        return False
+    stamps: list[object] = [upload.at for upload in progress.uploads.values()]
+    if progress.heartbeat_at is not None:
+        stamps.append(progress.heartbeat_at)
+    if progress.provider is not None:
+        stamps.append(progress.provider.observed_at)
+    if progress.stop is not None:
+        stamps.append(progress.stop.observed_at)
+    return all(_finite(at) and at <= cutoff for at in stamps)
+
+
+def _record_stamps_valid(record: ObservationRecord, cutoff: float) -> bool:
+    stamps: list[object] = []
+    if record.last_healthy_at is not None:
+        stamps.append(record.last_healthy_at)
+    if record.final is not None:
+        stamps.append(record.final.at)
+    for maybe_at in (record.first_gap_at, record.first_read_at):
+        if maybe_at is not None and maybe_at != "unknown:not-recorded":
+            stamps.append(maybe_at)
+    if record.quiet != "unknown:not-recorded":
+        for quiet in record.quiet:
+            stamps.extend((quiet.started_at, quiet.ended_at))
+    for gap in record.gaps:
+        stamps.append(gap.opened_at)
+        if gap.closed_at is not None:
+            stamps.append(gap.closed_at)
+    return all(_finite(at) and at <= cutoff for at in stamps)
+
+
 def _valid(item: StallInput, policy: StallPolicy) -> bool:
     if not isinstance(item, StallInput) or not isinstance(policy, StallPolicy):
         return False
@@ -338,6 +403,13 @@ def _valid(item: StallInput, policy: StallPolicy) -> bool:
     ):
         return False
     attempt = item.progress.attempt
+    if not (
+        isinstance(attempt, Attempt)
+        and isinstance(attempt.lane_id, str)
+        and isinstance(attempt.run_id, str)
+        and isinstance(attempt.runner, str)
+    ):
+        return False
     numbers = (item.cutoff, policy.threshold, policy.stale_after)
     if not all(_finite(value) for value in numbers) or policy.threshold <= 0 or policy.stale_after <= 0:
         return False
@@ -349,17 +421,23 @@ def _valid(item: StallInput, policy: StallPolicy) -> bool:
         return False
     if item.heartbeat_record is not None and item.heartbeat_record.attempt != attempt:
         return False
+    if item.progress.reached is not None and not isinstance(item.progress.reached, Milestone):
+        return False
+    if not isinstance(item.progress.activity_observable, bool):
+        return False
+    if not _progress_stamps_valid(item.progress, item.cutoff):
+        return False
+    if not _record_stamps_valid(item.record, item.cutoff):
+        return False
+    if item.heartbeat_record is not None and not _record_stamps_valid(item.heartbeat_record, item.cutoff):
+        return False
     last_read = item.heartbeat.last_read
     heartbeat_stamps = (
         None if last_read is None else last_read.at,
         item.heartbeat.first_miss_at,
         item.heartbeat.first_seen_at,
     )
-    if _latest_stamp(item.progress, item.record) > item.cutoff:
-        return False
-    if item.heartbeat_record is not None and _latest_stamp(item.progress, item.heartbeat_record) > item.cutoff:
-        return False
-    return all(at <= item.cutoff for at in heartbeat_stamps if at is not None)
+    return all(_finite(at) and at <= item.cutoff for at in heartbeat_stamps if at is not None)
 
 
 def _terminal(item: StallInput) -> bool:
