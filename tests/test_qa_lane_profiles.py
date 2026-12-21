@@ -2,6 +2,7 @@ import copy
 import ipaddress
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,8 @@ from lib.factory_md import (
     trust_front_matter_changed,
     validate_qa_lane_profiles,
 )
+from lib.journeys import FeatureJourney, FeatureMap, Journey, QaCheck, QaPlan
+from lib.qa_lane_profiles import REASON_CODES, LaneSelection, select_qa_lane
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -526,3 +529,137 @@ def test_parser_matrix_legacy_unchanged() -> None:
     cfg_lenient, warnings = parse_factory_md(qa_text(legacy_unknown), strict=False)
     assert cfg_lenient is not None and cfg_lenient.qa is not None
     assert [(w.severity, w.message) for w in warnings] == [("warning", "unknown field 'qa.lane.extra'")]
+
+
+_FAST = QaLaneProfile("fast", ("j-a", "j-b"), QaLane(**_lane(doctor=("check",), recover="recover.sh")))
+_OTHER = QaLaneProfile("other", ("j-c",), QaLane(**_lane(boot="other.sh")))
+_QA = QaConfig(
+    runners=(QaRunner("claude-cloud", "qa-env"),),
+    lane=QaLane(**MIN_QA["lane"]),
+    profile="none",
+    verify="verify-app",
+    lane_profiles=(_FAST, _OTHER),
+)
+_MAP = FeatureMap(
+    "verify-app", "skills/verify-app",
+    tuple(FeatureJourney(j, f"features/{j}.md") for j in ("j-a", "j-b", "j-c", "full")),
+)
+_PLAN = QaPlan(
+    "verify-app", "a" * 40,
+    tuple(Journey(j.id) for j in _MAP.journeys) + (Journey("fresh", new=True), Journey("unknown")),
+    (
+        QaCheck("ac-1", ("j-a",), "qa(j-c): needs full-stack"),
+        QaCheck("ac-2", ("j-b",), ""),
+        QaCheck("ac-3", ("j-c",), ""),
+        QaCheck("ac-4", ("full",), "qa(j-a): fast"),
+        QaCheck("ac-5", ("fresh",), ""),
+        QaCheck("ac-6", ("unknown",), ""),
+        QaCheck("ac-7", (), "qa(j-a): fast"),
+        QaCheck("ac-8", ("j-a", "absent"), ""),
+        QaCheck("ac-9", ("j-a", "j-b"), ""),
+        QaCheck("ac-10", ("j-a", "j-c"), ""),
+        QaCheck("ac-11", ("j-a", "full"), ""),
+    ),
+)
+
+
+@pytest.mark.parametrize("selected", [["ac-1"], ["ac-9"], ["ac-1", "ac-2"], ["ac-2", "ac-1", "ac-2"]])
+def test_table_tests_targeted_and_multi_check(selected):
+    before = copy.deepcopy((_QA, _PLAN, _MAP, selected))
+    result = select_qa_lane(_QA, plan=_PLAN, feature_map=_MAP, selected_checks=selected)
+    assert result == LaneSelection(_FAST.lane, "fast", False, "variant_selected")
+    assert result.lane is _FAST.lane
+    assert (_QA, _PLAN, _MAP, selected) == before
+
+
+_FALLBACK_CASES = [
+    ("no_variants", dict(qa=replace(_QA, lane_profiles=()))),
+    ("invalid_policy", dict(qa=replace(_QA, lane_profiles=[]))),
+    ("invalid_policy", dict(qa=replace(_QA, lane_profiles=(_FAST, replace(_OTHER, journeys=("j-b",)))))),
+    ("invalid_policy", dict(qa=replace(_QA, lane_profiles=(replace(_FAST, id="default"),)))),
+    ("invalid_policy", dict(qa=replace(_QA, lane=replace(_QA.lane, base_url="http://elsewhere")))),
+    ("exploratory_run", dict(exploratory=True)),
+    ("exploratory_run", dict(exploratory=0)),
+    ("untrusted_binding", dict(trusted=False)),
+    ("untrusted_binding", dict(trusted="true")),
+    ("missing_binding", dict(plan=None)),
+    ("missing_binding", dict(feature_map=None)),
+    ("missing_binding", dict(qa=replace(_QA, verify=None))),
+    ("missing_binding", dict(plan=replace(_PLAN, verify="other"))),
+    ("missing_binding", dict(feature_map=replace(_MAP, verify="other"))),
+    ("missing_binding", dict(plan=replace(_PLAN, base_sha="bad"))),
+    ("missing_binding", dict(plan=replace(_PLAN, journeys=_PLAN.journeys * 2))),
+    ("missing_binding", dict(plan=replace(_PLAN, checks=_PLAN.checks * 2))),
+    ("missing_binding", dict(feature_map=replace(_MAP, journeys=_MAP.journeys * 2))),
+    ("missing_binding", dict(plan=replace(_PLAN, journeys=(Journey("j-a"), Journey("INVALID"))))),
+    ("missing_binding", dict(feature_map=replace(_MAP, journeys=(Journey("j-a"),)))),
+    ("missing_binding", dict(plan=replace(_PLAN, journeys=(Journey("j-a", new=0),)))),
+    ("missing_binding", dict(plan=replace(_PLAN, checks=(QaCheck("ac-0", ("j-a",), ""),)))),
+    ("missing_binding", dict(plan=replace(_PLAN, checks=(QaCheck("ac-1", ["j-a"], ""),)))),
+    ("missing_binding", dict(feature_map=replace(_MAP, journeys=()))),
+    *(("missing_binding", dict(selected_checks=value)) for value in (None, "ac-1", b"", bytearray(), {"ac-1"})),
+    ("empty_selection", dict(selected_checks=[])),
+    ("unbound_check", dict(plan=replace(_PLAN, checks=(QaCheck("ac-1", ("j-a", "BAD"), ""),)))),
+    *(("unbound_check", dict(selected_checks=["ac-1", ac])) for ac in ("ac-7", "ac-8", "ac-99", "bad", [])),
+    ("new_journey", dict(selected_checks=["ac-5"])),
+    ("new_journey", dict(plan=replace(_PLAN, journeys=(Journey("j-a", new=True),)))),
+    ("unknown_journey", dict(selected_checks=["ac-6"])),
+    ("unknown_journey", dict(feature_map=replace(_MAP, journeys=_MAP.journeys[1:]))),
+    ("journey_not_covered", dict(selected_checks=["ac-4"])),
+    ("mixed_requirements", dict(selected_checks=["ac-10"])),
+    ("mixed_requirements", dict(selected_checks=["ac-11"])),
+    ("mixed_requirements", dict(selected_checks=["ac-1", "ac-3"])),
+    ("mixed_requirements", dict(selected_checks=["ac-1", "ac-4"])),
+]
+
+
+@pytest.mark.parametrize("reason,overrides", _FALLBACK_CASES)
+def test_table_tests_retain_full_lane(reason, overrides):
+    inputs = dict(qa=_QA, plan=_PLAN, feature_map=_MAP, selected_checks=("ac-1",)) | overrides
+    result = select_qa_lane(**inputs)
+    assert result == LaneSelection(inputs["qa"].lane, None, True, reason)
+    assert result.lane is inputs["qa"].lane
+
+
+def test_table_tests_reason_coverage():
+    assert set(REASON_CODES) == {"variant_selected", *(reason for reason, _ in _FALLBACK_CASES)}
+
+
+@pytest.mark.parametrize("verify", ["", "verify app"])
+def test_table_tests_invalid_shared_verify(verify):
+    result = select_qa_lane(
+        replace(_QA, verify=verify), plan=replace(_PLAN, verify=verify),
+        feature_map=replace(_MAP, verify=verify), selected_checks=["ac-1"],
+    )
+    assert result == LaneSelection(_QA.lane, None, True, "missing_binding")
+
+
+@pytest.mark.parametrize(
+    "checks,reason",
+    [
+        (["ac-1", "ac-4", "ac-6"], "unknown_journey"),
+        (["ac-1", "ac-6", "ac-5"], "new_journey"),
+        (["ac-1", "ac-5", "ac-7"], "unbound_check"),
+    ],
+)
+def test_table_tests_failure_precedence(checks, reason):
+    for selected in (checks, checks[::-1]):
+        result = select_qa_lane(_QA, plan=_PLAN, feature_map=_MAP, selected_checks=selected)
+        assert result == LaneSelection(_QA.lane, None, True, reason)
+
+
+@pytest.mark.parametrize("label", QA_PROFILES)
+@pytest.mark.parametrize("runner", ["cursor-cloud", "claude-cloud"])
+def test_table_tests_ignore_provider_and_profile(label, runner):
+    qa = replace(_QA, profile=label, runners=(QaRunner(runner, "qa-env"),), lane_profiles=(_OTHER, _FAST))
+    plan = replace(_PLAN, checks=_PLAN.checks[::-1], journeys=_PLAN.journeys[::-1])
+    feature_map = replace(_MAP, journeys=_MAP.journeys[::-1])
+    for checks, profile in [(("ac-3",), _OTHER), (("ac-2", "ac-1"), _FAST)]:
+        result = select_qa_lane(qa, plan=plan, feature_map=feature_map, selected_checks=checks)
+        assert result == LaneSelection(profile.lane, profile.id, False, "variant_selected")
+
+
+@pytest.mark.parametrize("qa", [None, replace(_QA, lane=None)])
+def test_table_tests_require_a_default_lane(qa):
+    with pytest.raises(TypeError):
+        select_qa_lane(qa, plan=_PLAN, feature_map=_MAP, selected_checks=["ac-1"])
