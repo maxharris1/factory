@@ -3,18 +3,21 @@ from __future__ import annotations
 import ast
 import json
 import socket
+import time
 import urllib.request
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from lib.qa_runners import Lane, Launched, LaunchFailed, registered, submission_uncertain
+from lib.qa_runners import Lane, Launched, LaunchFailed, RunnerOutage, registered, submission_uncertain
 from lib.qa_runners.grok_cli import (
     FIRST_MISSING_PROOF_ORDER,
     READINESS_REFUSAL_CODES,
     BillingProof,
+    GrokCliTransport,
     OneSendRecoveryProof,
     PrivateCollectionProof,
     ProductionOptIn,
@@ -1608,3 +1611,166 @@ def test_sender_contract_send_refuses_unverified_contract(
     assert fake_cli.probes() == [] and fake_cli.invocations() == [] and fake_cli.reads() == []
     assert git_calls == []
     assert list(work_root.iterdir()) == []
+
+
+_LIVE_HELP = _send_help(_LEGACY_MESSAGE_ROW, _STDIN_ROW)
+
+
+@pytest.fixture
+def transport(
+    fake_cli: _FakeCli, work_root: Path, no_rest: None, monkeypatch: pytest.MonkeyPatch
+) -> Callable[[ProductionOptIn], GrokCliTransport]:
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    fake_cli.configure({"help": _LIVE_HELP, "stdout": json.dumps(_SEND_REPLY)})
+
+    def build(opt_in: ProductionOptIn) -> GrokCliTransport:
+        return GrokCliTransport(opt_in, GrokCliSender(_config(fake_cli.binary, work_root)), clock=lambda: NOW)
+
+    return build
+
+
+def _receipts(work_root: Path) -> list[Path]:
+    return sorted((work_root / "lanes").glob("*.json"))
+
+
+def _receipt_state(work_root: Path) -> str:
+    [receipt] = _receipts(work_root)
+    return json.loads(receipt.read_text(encoding="utf-8"))["state"]
+
+
+def test_transport_sends_brief_on_stdin_only(
+    ready: Any, transport: Any, fake_cli: _FakeCli, work_root: Path
+) -> None:
+    lane, opt_in = ready(model_params=_PINNED_PARAMS)
+
+    launched = transport(opt_in).launch(lane)
+
+    assert launched == Launched(agent_id=_SEND_REPLY["id"], url=_SEND_REPLY["url"]) and launched.adopted is False
+    probes, sends = fake_cli.probes(), fake_cli.invocations()
+    assert [probe["argv"][1:] for probe in probes] == [["cloud", "send", "--help"]]
+    assert [send["argv"][1:] for send in sends] == [[
+        "cloud", "send", "--model", "grok-4.7", "--effort", "high", "--speed", "fast", "--stdin", "--format", "json",
+    ]]
+    assert _READY_BRIEF in sends[0]["stdin"]
+    for record in (*probes, *sends):
+        assert not any(_READY_BRIEF in value for value in (*record["argv"], *record["env"].values()))
+    assert _receipt_state(work_root) == "launched"
+
+    again = transport(opt_in).launch(lane)
+    assert again == launched and again.adopted is True
+    assert len(fake_cli.probes()) == len(fake_cli.invocations()) == 1 and fake_cli.reads() == []
+    assert "grok-cli" not in registered()
+
+
+def test_transport_refuses_unproved_private_channel(
+    ready: Any, transport: Any, fake_cli: _FakeCli, work_root: Path
+) -> None:
+    lane, opt_in = ready()
+    for refused, code in (
+        (_with_2_0_25_help(opt_in, _clap_help()), "contract-unverified"),
+        (replace(opt_in, enabled=False), "opt-in-disabled"),
+        (_PILOT_AUDIT, "pilot-pass-only"),
+        (replace(opt_in, proof_bundle=None), "missing-proof"),
+    ):
+        with pytest.raises(LaunchFailed, match=f"^grok-transport-{code}$"):
+            transport(refused).launch(lane)
+    with pytest.raises(LaunchFailed, match="^grok-transport-config$"):
+        GrokCliTransport(opt_in, object())  # type: ignore[arg-type]
+    assert fake_cli.probes() == [] and list(work_root.iterdir()) == []
+
+    fake_cli.configure({"help": _send_help(_LEGACY_MESSAGE_ROW), "stdout": json.dumps(_SEND_REPLY)})
+    with pytest.raises(LaunchFailed, match="^grok-send-private-delivery-unavailable$") as info:
+        transport(opt_in).launch(lane)
+    assert not submission_uncertain(info.value)
+    assert len(fake_cli.probes()) == 1 and fake_cli.invocations() == [] and _receipts(work_root) == []
+
+
+def test_transport_rejects_mismatched_receipt(
+    ready: Any, transport: Any, fake_cli: _FakeCli, work_root: Path
+) -> None:
+    lane, opt_in = ready()
+    transport(opt_in).launch(lane)
+    [path] = _receipts(work_root)
+    receipt = json.loads(path.read_bytes())
+    calls = (fake_cli.probes(), fake_cli.invocations())
+    for state in ("launched", "submitting"):
+        changed = {"binding": {**receipt["binding"], "head": "0" * 40}, "state": state}
+        if state == "launched":
+            changed |= {"agent_id": receipt["agent_id"], "url": receipt["url"]}
+        raw = json.dumps(changed).encode()
+        path.write_bytes(raw)
+        for act in (transport(opt_in).launch, transport(opt_in).reconcile):
+            with pytest.raises(LaunchFailed, match="^grok-send-receipt-binding-mismatch$"):
+                act(lane)
+        assert path.read_bytes() == raw
+    assert (fake_cli.probes(), fake_cli.invocations()) == calls and fake_cli.reads() == []
+
+
+def test_transport_preserves_submitting_receipt_and_reconciles_once(
+    ready: Any, transport: Any, fake_cli: _FakeCli, work_root: Path
+) -> None:
+    lane, opt_in = ready()
+
+    def refuse_uncertain(act: Any, code: str) -> None:
+        with pytest.raises(RunnerOutage, match=f"^{code}$") as info:
+            act(lane)
+        assert submission_uncertain(info.value)
+        assert _receipt_state(work_root) == "submitting"
+
+    fake_cli.configure({"help": _LIVE_HELP, "exit_code": 1})
+    refuse_uncertain(transport(opt_in).launch, "grok-send-cli-failed")
+    refuse_uncertain(transport(opt_in).launch, "grok-send-submission-unresolved")
+    assert len(fake_cli.probes()) == 1
+
+    run = {
+        "id": "run-7481", "account": ACCOUNT, "lane_id": lane.lane_id, "environment": lane.environment_name,
+        "head": lane.commits[0], "repo": lane.repo, "url": "https://grok.x.ai/runs/run-7481",
+    }
+
+    def listed(*runs: dict[str, str]) -> None:
+        fake_cli.configure({
+            "help": _LIVE_HELP, "stdout": json.dumps(_SEND_REPLY), "get": json.dumps(run),
+            "list_stdout": json.dumps({"runs": runs, "next_cursor": None}),
+        })
+
+    unproved = replace(opt_in, proof_bundle=None)
+    listed()
+    refuse_uncertain(transport(unproved).reconcile, "grok-send-reconcile-not-listed")
+    listed(run, {**run, "id": "run-other"})
+    refuse_uncertain(transport(unproved).reconcile, "grok-send-reconcile-ambiguous")
+    listed(run)
+    reads = len(fake_cli.reads())
+    with pytest.raises(LaunchFailed, match="^grok-transport-opt-in-disabled$"):
+        transport(replace(opt_in, enabled=False)).reconcile(lane)
+    assert _receipt_state(work_root) == "submitting" and len(fake_cli.reads()) == reads
+
+    adopted = transport(unproved).reconcile(lane)
+    assert adopted == Launched(agent_id=run["id"], url=run["url"]) and adopted.adopted is True
+    [path] = _receipts(work_root)
+    receipt = json.loads(path.read_bytes())
+    assert (receipt["state"], receipt["agent_id"], receipt["reconciled"]) == ("launched", run["id"], True)
+    assert transport(opt_in).launch(lane) == adopted
+    assert len(fake_cli.invocations()) == len(fake_cli.probes()) == 1
+
+
+def test_transport_rechecks_spend_cutoff_after_intent(
+    ready: Any, transport: Any, fake_cli: _FakeCli, work_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane, opt_in = ready(proof=_proof(spend_blocked_until=NOW + 601, max_billable_seconds=600))
+    plan = evaluate_production_readiness(lane, opt_in, now=NOW).launch_plan
+    assert plan is not None and plan.spend_start_before == NOW + 1
+    intents: list[str] = []
+
+    def cutoff_once_intent_is_saved() -> int:
+        if not _receipts(work_root):
+            return NOW
+        intents.append(_receipt_state(work_root))
+        return NOW + 1
+
+    monkeypatch.setattr(time, "time", cutoff_once_intent_is_saved)
+    with pytest.raises(LaunchFailed, match="^grok-send-spend-unprotected$") as info:
+        transport(opt_in).launch(lane)
+
+    assert not submission_uncertain(info.value)
+    assert intents == ["submitting"]
+    assert len(fake_cli.probes()) == 1 and fake_cli.invocations() == [] and _receipts(work_root) == []

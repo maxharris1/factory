@@ -4,8 +4,9 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from math import isfinite
+from time import time
 
-from lib.qa_runners import Lane
+from lib.qa_runners import Lane, Launched, LaunchFailed
 from lib.qa_runners.grok_cli_accounts import EXCLUSION_CODES, REASONS, Candidate, NoSelection, SelectedScope, TrustedEvidence, select
 from lib.qa_runners.grok_cli_contract import (
     PINNED_CLI_VERSION,
@@ -37,6 +38,7 @@ from lib.qa_runners.grok_cli_plan import (
 )
 from lib.qa_runners.grok_cli_observer import observe_bound_attempt
 from lib.qa_runners.grok_cli_records import observe_versioned_records
+from lib.qa_runners.grok_cli_send import GrokCliSender
 from lib.qa_runners.pool import AccountStateReader
 from lib.qa_trial_profiles import OMITTED, PIN, BoundProfile, ExecutionReceipt, environment_fingerprint, qualify_attempt
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
@@ -44,6 +46,7 @@ from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 __all__ = [
     "BillingProof",
     "FIRST_MISSING_PROOF_ORDER",
+    "GrokCliTransport",
     "LaunchPreparation",
     "OneSendRecoveryProof",
     "PrivateCollectionProof",
@@ -636,3 +639,32 @@ def evaluate_production_readiness(lane: object, opt_in: object, *, now: object) 
     return ReadinessDecision(
         True, resolved_pin=pin, contract_decision=contract, consumer_decision=consumer, launch_plan=launch_plan
     )
+
+
+class GrokCliTransport:
+    """Launch and reconcile lanes through a sender, only when the trusted opt-in allows it.
+
+    ``clock`` dates the readiness decision only; the sender rechecks each new send against the wall clock.
+    """
+
+    def __init__(
+        self, opt_in: ProductionOptIn, sender: GrokCliSender, *, clock: Callable[[], int | float] = time
+    ) -> None:
+        if type(sender) is not GrokCliSender or not callable(clock):
+            raise LaunchFailed("grok-transport-config")
+        self._opt_in = opt_in
+        self._sender = sender
+        self._clock = clock
+
+    def launch(self, lane: Lane) -> Launched:
+        decision = evaluate_production_readiness(lane, self._opt_in, now=self._clock())
+        if not decision.allowed:
+            raise LaunchFailed(f"grok-transport-{decision.refusal_code}")
+        return self._sender.send(decision.launch_plan, contract=decision.contract_decision)
+
+    def reconcile(self, lane: Lane) -> Launched:
+        """Adopt an already submitted run. It never sends, so it needs no launch proof bundle."""
+        prepared = plan_production_launch(lane, self._opt_in, now=self._clock())
+        if isinstance(prepared, ReadinessDecision):
+            raise LaunchFailed(f"grok-transport-{prepared.refusal_code}")
+        return self._sender.reconcile(prepared.launch_plan)
