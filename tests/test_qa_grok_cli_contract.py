@@ -334,3 +334,56 @@ def test_launch_never_authorized() -> None:
     ):
         with pytest.raises(ValueError):
             replace(compatible, **change)
+
+
+def _with_send_option(row: str):  # type: ignore[no-untyped-def]
+    return _edit("send", lambda t: t.replace("  -h, --help", f"  {row}\n  -h, --help"))
+
+
+@pytest.mark.parametrize("param", ["effort", "speed"])
+def test_pin_params_need_an_option_that_takes_a_value(param: str) -> None:
+    request = _request(PinRequest("grok-x", **{param: "slow"}))
+    for row in (f"--{param}               tune", f"--{param} [value]       tune"):
+        decision = evaluate_contract(_with_send_option(row)(_capable_help()), request)
+        assert decision.status == "incompatible"
+        assert decision.reasons == ("incompatible-requested-flags", "unsupported-pin-or-param")
+        assert decision.unsupported_params == (param,)
+        assert decision.rejected_flags == (f"--{param}",)
+    valued = _with_send_option(f"--{param} <value>       tune")(_capable_help())
+    assert evaluate_contract(valued, request).status == "compatible"
+    switch_only = evaluate_contract(
+        _with_send_option(f"--{param}               tune")(_capable_help()),
+        _request(requested_send_flags=frozenset({f"--{param}"})),
+    )
+    assert switch_only.status == "compatible"
+
+
+@pytest.mark.parametrize(
+    ("mutate", "reasons"),
+    [
+        pytest.param(
+            _edit("send", lambda t: t.replace("--model <model>  ", "--model          ")),
+            ("missing-required-flags",),
+            id="bare-model",
+        ),
+        pytest.param(
+            _edit("send", lambda t: t.replace("--format <format>", "--format         ")),
+            ("missing-required-flags",),
+            id="bare-send-format",
+        ),
+        pytest.param(
+            _edit("get", lambda t: t.replace("--format <format>", "--format         ")),
+            ("missing-required-flags",),
+            id="bare-get-format",
+        ),
+        pytest.param(
+            _edit("list_help", lambda t: t.replace("--cursor <c>", "--cursor    ")),
+            ("unsupported-paging",),
+            id="bare-cursor",
+        ),
+    ],
+)
+def test_value_options_declared_without_a_value_are_refused(mutate, reasons: tuple[str, ...]) -> None:  # type: ignore[no-untyped-def]
+    assert evaluate_contract(_capable_help(), _request()).status == "compatible"
+    decision = evaluate_contract(mutate(_capable_help()), _request())
+    assert (decision.status, decision.reasons) == ("incompatible", reasons)
