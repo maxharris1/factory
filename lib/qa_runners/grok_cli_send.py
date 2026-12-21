@@ -1,31 +1,42 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import math
 import os
 import re
+import secrets
 import selectors
 import stat
 import subprocess
+import threading
 import time
 from collections.abc import Iterator, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from lib.qa_runners import Lane, Launched, LaunchFailed, RunnerOutage, uncertain_submission
+from lib.qa_runners import Lane, Launched, LaunchFailed, RunnerOutage, submission_uncertain, uncertain_submission
 from lib.qa_runners.grok_cli_lifecycle import (
+    CLI_COMMANDS,
+    CLI_CURSOR_FLAG,
     CLI_FORMAT_ARGS,
     MAX_STATE_BYTES,
+    SCHEMA_ACCOUNT_KEY,
+    SCHEMA_LIST_NEXT_CURSOR_KEY,
+    SCHEMA_LIST_RUNS_KEY,
     SCHEMA_RUN_ID_KEY,
     _RUN_ID_PATTERN,
+    _STATE_FLAGS,
     _close_state_fd,
     _decode_json_bytes,
     _locked_run_file,
+    _lstat_regular,
     _open_dir_nofollow,
     _read_state_bytes,
     _terminate_process,
+    _thread_lock_for,
     _write_state_bytes,
 )
 from lib.qa_runners.grok_cli_plan import (
@@ -70,6 +81,11 @@ _HTTPS_URL_RE = re.compile(
 )
 _MAX_URL_CHARS = 2048
 _IO_CHUNK_BYTES = 8192
+_MAX_RECONCILE_PAGES = 5
+_MAX_RECONCILE_ITEMS = 200
+_SUBMITTING_KEYS = frozenset({"binding", "state"})
+_LAUNCHED_KEYS = frozenset({"binding", "state", "agent_id", "url"})
+_LIST_PAGE_KEYS = frozenset({SCHEMA_LIST_RUNS_KEY, SCHEMA_LIST_NEXT_CURSOR_KEY})
 _BRIEF_SEPARATOR = "----- QA brief -----"
 _FIXED_ENV: Mapping[str, str] = {"PATH": "/usr/bin:/bin", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
 _ALLOWED_ENV = frozenset({*_FIXED_ENV, "HOME", "GROK_HOME", "GIT_CONFIG_NOSYSTEM", *APPROVED_GIT_CONFIG_VARS})
@@ -540,17 +556,22 @@ def _require_private_delivery(caps: SendCapabilities, argv: tuple[str, ...]) -> 
         raise _fail("send-flags-unavailable")
 
 
-def _launched(run_id: object, url: object, *, adopted: bool) -> Launched:
+def _valid_run_id(value: object) -> bool:
+    return type(value) is str and ".." not in value and bool(_RUN_ID_PATTERN.fullmatch(value))
+
+
+def _launched(
+    run_id: object, url: object, *, adopted: bool, error_code: str | None = None
+) -> Launched:
     if not (
-        isinstance(run_id, str)
-        and ".." not in run_id
-        and _RUN_ID_PATTERN.fullmatch(run_id)
+        _valid_run_id(run_id)
         and isinstance(url, str)
         and len(url) <= _MAX_URL_CHARS
         and ".." not in url
         and _HTTPS_URL_RE.fullmatch(url)
     ):
-        raise _uncertain("receipt-unreadable" if adopted else "malformed-reply")
+        raise _uncertain(error_code or ("receipt-unreadable" if adopted else "malformed-reply"))
+    assert isinstance(run_id, str)
     return Launched(agent_id=run_id, url=url, adopted=adopted)
 
 
@@ -569,51 +590,479 @@ def _binding(plan: LaunchPlan) -> dict[str, object]:
     }
 
 
-def _read_receipt(lanes: int, name: str, binding: dict[str, object]) -> Launched | None:
-    try:
-        raw = _read_state_bytes(lanes, name)
-    except RunnerOutage:
-        raise _uncertain("receipt-unreadable") from None
-    if raw is None:
-        return None
+def _parse_receipt(
+    raw: bytes, expected_binding: dict[str, object] | None = None
+) -> tuple[str, Launched | None]:
     if len(raw) > MAX_STATE_BYTES:
         raise _uncertain("receipt-unreadable")
     receipt = _decode_json_bytes(raw)
-    if not isinstance(receipt, dict) or not isinstance(receipt.get("binding"), dict):
+    if type(receipt) is not dict or type(receipt.get("binding")) is not dict:
         raise _uncertain("receipt-unreadable")
-    if receipt["binding"] != binding:
+    if expected_binding is not None and receipt["binding"] != expected_binding:
         raise _fail("receipt-binding-mismatch")
-    if receipt.get("state") == "submitting":
-        raise _uncertain("submission-unresolved")
-    if receipt.get("state") != "launched":
+    state = receipt.get("state")
+    if state == "submitting":
+        if receipt.keys() != _SUBMITTING_KEYS:
+            raise _uncertain("receipt-unreadable")
+        return "submitting", None
+    extra = receipt.keys() - _LAUNCHED_KEYS
+    if (
+        state == "launched"
+        and _LAUNCHED_KEYS <= receipt.keys()
+        and (not extra or (extra == {"reconciled"} and receipt["reconciled"] is True))
+    ):
+        return "launched", _launched(receipt.get("agent_id"), receipt.get("url"), adopted=True)
+    raise _uncertain("receipt-unreadable")
+
+
+def _read_optional_state(lanes: int, name: str) -> bytes | None:
+    raw: bytes | None = None
+    unreadable = False
+    try:
+        raw = _read_state_bytes(lanes, name)
+    except RunnerOutage:
+        unreadable = True
+    if unreadable:
         raise _uncertain("receipt-unreadable")
-    return _launched(receipt.get("agent_id"), receipt.get("url"), adopted=True)
+    return raw
 
 
-def _write_receipt(lanes: int, stem: str, binding: dict[str, object], launched: Launched | None = None) -> None:
+def _check_optional_regular(lanes: int, name: str) -> None:
+    unreadable = False
+    try:
+        _lstat_regular(lanes, name)
+    except RunnerOutage:
+        unreadable = True
+    if unreadable:
+        raise _uncertain("receipt-unreadable")
+
+
+def _read_receipt(lanes: int, stem: str, binding: dict[str, object]) -> tuple[str, Launched | None]:
+    pending_raw = _read_optional_state(lanes, f"{stem}.pending")
+    if pending_raw is not None:
+        state, _launched = _parse_receipt(pending_raw, binding)
+        if state != "submitting":
+            raise _uncertain("receipt-unreadable")
+        _check_optional_regular(lanes, f"{stem}.json")
+        return "submitting", None
+    raw = _read_optional_state(lanes, f"{stem}.json")
+    return ("absent", None) if raw is None else _parse_receipt(raw, binding)
+
+
+def _receipt_bytes(
+    binding: dict[str, object],
+    launched: Launched | None = None,
+    *,
+    reconciled: bool = False,
+) -> bytes:
     receipt: dict[str, object] = {"binding": binding, "state": "submitting"}
     if launched is not None:
         receipt.update(state="launched", agent_id=launched.agent_id, url=launched.url)
+        if reconciled:
+            receipt["reconciled"] = True
     raw = json.dumps(receipt, separators=(",", ":")).encode()
     if len(raw) > MAX_STATE_BYTES:
         raise _fail("receipt-oversize")
+    return raw
+
+
+def _write_receipt(
+    lanes: int,
+    stem: str,
+    binding: dict[str, object],
+    launched: Launched | None = None,
+    *,
+    reconciled: bool = False,
+) -> None:
+    raw = _receipt_bytes(binding, launched, reconciled=reconciled)
     _write_state_bytes(lanes, stem, f"{stem}.json", raw)
 
 
+@contextmanager
+def _locked_lanes_dir(lanes: int) -> Iterator[None]:
+    lock: threading.Lock | None = None
+    try:
+        lock = _thread_lock_for(lanes, "")
+    except (OSError, LaunchFailed, RunnerOutage):
+        lock = None
+    if lock is None:
+        raise _uncertain("receipt-write")
+    with lock:
+        acquired = True
+        try:
+            fcntl.flock(lanes, fcntl.LOCK_EX)
+        except OSError:
+            acquired = False
+        if not acquired:
+            raise _uncertain("receipt-write")
+        try:
+            yield
+        finally:
+            with suppress(OSError):
+                fcntl.flock(lanes, fcntl.LOCK_UN)
+
+
+def _rollback_pending(lanes: int, pending_name: str, name: str) -> None:
+    with suppress(OSError, LaunchFailed, RunnerOutage):
+        if _lstat_regular(lanes, pending_name) and _lstat_regular(lanes, name):
+            os.replace(pending_name, name, src_dir_fd=lanes, dst_dir_fd=lanes)
+            with suppress(OSError):
+                os.fsync(lanes)
+
+
+def _write_all(fd: int, raw: bytes) -> bool:
+    view = memoryview(raw)
+    offset = 0
+    while offset < len(view):
+        written = os.write(fd, view[offset:])
+        if not written:
+            return False
+        offset += written
+    return True
+
+
+def _create_recovery_file(lanes: int, file_name: str, raw: bytes) -> bool:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _STATE_FLAGS
+    fd: int | None = None
+    created = False
+    try:
+        fd = os.open(file_name, flags, 0o600, dir_fd=lanes)
+        created = True
+        os.fchmod(fd, 0o600)
+        if not _write_all(fd, raw):
+            with suppress(OSError):
+                os.unlink(file_name, dir_fd=lanes)
+            return False
+        with suppress(OSError):
+            os.fsync(fd)
+        return True
+    except OSError:
+        if created:
+            with suppress(OSError):
+                os.unlink(file_name, dir_fd=lanes)
+        return False
+    finally:
+        if fd is not None:
+            with suppress(OSError):
+                os.close(fd)
+
+
+def _write_recovery_atomic(
+    lanes: int, stem: str, target_name: str, raw: bytes, *, must_exist: bool
+) -> bool:
+    tmp = f".{stem}.{secrets.token_hex(8)}.tmp"
+    try:
+        if _lstat_regular(lanes, target_name) != must_exist:
+            return False
+        if not _create_recovery_file(lanes, tmp, raw):
+            return False
+        if _lstat_regular(lanes, target_name) == must_exist:
+            os.replace(tmp, target_name, src_dir_fd=lanes, dst_dir_fd=lanes)
+            with suppress(OSError):
+                os.fsync(lanes)
+            return True
+        with suppress(OSError):
+            os.unlink(tmp, dir_fd=lanes)
+        return False
+    except (OSError, LaunchFailed, RunnerOutage):
+        with suppress(OSError):
+            os.unlink(tmp, dir_fd=lanes)
+        return False
+
+
+def _write_recovery_pending_direct(lanes: int, pending_name: str, raw: bytes) -> bool:
+    try:
+        if _lstat_regular(lanes, pending_name):
+            return False
+    except (OSError, LaunchFailed, RunnerOutage):
+        return False
+    if not _create_recovery_file(lanes, pending_name, raw):
+        return False
+    with suppress(OSError):
+        os.fsync(lanes)
+    return True
+
+
+def _write_recovery_in_place(lanes: int, name: str, raw: bytes) -> bool:
+    fd: int | None = None
+    try:
+        if not _lstat_regular(lanes, name):
+            return False
+        fd = os.open(name, os.O_WRONLY | _STATE_FLAGS, dir_fd=lanes)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        with suppress(OSError):
+            os.fchmod(fd, 0o600)
+        if not _write_all(fd, raw):
+            return False
+        os.ftruncate(fd, len(raw))
+        with suppress(OSError):
+            os.fsync(fd)
+    except (OSError, LaunchFailed, RunnerOutage):
+        return False
+    finally:
+        if fd is not None:
+            with suppress(OSError):
+                os.close(fd)
+    with suppress(OSError):
+        os.fsync(lanes)
+    return True
+
+
+def _recover_post_unlink_sync_failure(
+    lanes: int, stem: str, pending_name: str, name: str, submitting_raw: bytes
+) -> None:
+    if _write_recovery_atomic(lanes, stem, pending_name, submitting_raw, must_exist=False):
+        return
+    if _write_recovery_pending_direct(lanes, pending_name, submitting_raw):
+        return
+    if _write_recovery_atomic(lanes, stem, name, submitting_raw, must_exist=True):
+        return
+    _write_recovery_in_place(lanes, name, submitting_raw)
+
+
+def _commit_receipt(
+    lanes: int,
+    stem: str,
+    binding: dict[str, object],
+    launched: Launched,
+    *,
+    reconciled: bool = False,
+) -> None:
+    name = f"{stem}.json"
+    pending_name = f"{stem}.pending"
+    submitting_raw: bytes | None = None
+    launched_raw: bytes | None = None
+    try:
+        submitting_raw = _receipt_bytes(binding)
+        launched_raw = _receipt_bytes(binding, launched, reconciled=reconciled)
+    except Exception:
+        submitting_raw = None
+    if submitting_raw is None or launched_raw is None:
+        raise _uncertain("receipt-write")
+
+    with _locked_lanes_dir(lanes):
+        bound_ids = _bound_sibling_agent_ids(lanes, stem)
+        if launched.agent_id in bound_ids:
+            raise _uncertain("reconcile-not-listed" if reconciled else "agent-already-bound")
+
+        pending_written = True
+        try:
+            _write_state_bytes(lanes, stem, pending_name, submitting_raw)
+        except Exception:
+            pending_written = False
+        if not pending_written:
+            current: bytes | None = None
+            with suppress(Exception):
+                current = _read_state_bytes(lanes, name)
+            if current == submitting_raw:
+                with suppress(OSError):
+                    os.unlink(pending_name, dir_fd=lanes)
+            raise _uncertain("receipt-write")
+
+        replaced_and_synced = True
+        try:
+            _write_state_bytes(lanes, stem, name, launched_raw)
+        except Exception:
+            replaced_and_synced = False
+        if not replaced_and_synced:
+            current = None
+            with suppress(Exception):
+                current = _read_state_bytes(lanes, name)
+            if current == submitting_raw:
+                with suppress(OSError):
+                    os.unlink(pending_name, dir_fd=lanes)
+            else:
+                _rollback_pending(lanes, pending_name, name)
+            raise _uncertain("receipt-write")
+
+        unlinked = False
+        synced_unlink = True
+        try:
+            os.unlink(pending_name, dir_fd=lanes)
+            unlinked = True
+            os.fsync(lanes)
+        except OSError:
+            synced_unlink = False
+        if not synced_unlink:
+            if not unlinked:
+                _rollback_pending(lanes, pending_name, name)
+            else:
+                _recover_post_unlink_sync_failure(lanes, stem, pending_name, name, submitting_raw)
+            raise _uncertain("receipt-write")
+
+
 def _run_send(command: SendCommand, config: GrokCliSendConfig, lanes: int, name: str) -> Launched:
-    status, stdout = _run_bounded(command.argv, command.cwd, command.env, command.stdin, config)
+    crashed = False
+    status, stdout = "", b""
+    try:
+        status, stdout = _run_bounded(command.argv, command.cwd, command.env, command.stdin, config)
+    except Exception:
+        crashed = True
+    if crashed:
+        raise _uncertain("crash")
     if status == "spawn":
+        cleaned = True
         try:
             os.unlink(name, dir_fd=lanes)
         except OSError:
-            raise _fail("receipt-cleanup") from None
+            cleaned = False
+        if not cleaned:
+            raise _fail("receipt-cleanup")
         raise _fail("spawn")
     if status != "ok":
         raise _uncertain(status)
-    reply = _decode_json_bytes(stdout)
-    if not isinstance(reply, dict):
-        raise _uncertain("malformed-reply")
-    return _launched(reply.get(SCHEMA_RUN_ID_KEY), reply.get("url"), adopted=False)
+    launched: Launched | None = None
+    try:
+        reply = _decode_json_bytes(stdout)
+        if not isinstance(reply, dict):
+            raise _uncertain("malformed-reply")
+        launched = _launched(reply.get(SCHEMA_RUN_ID_KEY), reply.get("url"), adopted=False)
+    except RunnerOutage as exc:
+        if submission_uncertain(exc):
+            raise
+    except Exception:
+        pass
+    if launched is None:
+        raise _uncertain("crash")
+    return launched
+
+
+def _record_matches(record: dict[str, object], expected: Mapping[str, str]) -> bool:
+    return all(type(record.get(key)) is str and record[key] == value for key, value in expected.items())
+
+
+def _run_reconcile_cmd(
+    argv: tuple[str, ...], command: SendCommand, config: GrokCliSendConfig, phase: str
+) -> object:
+    crashed = False
+    status, stdout = "", b""
+    try:
+        status, stdout = _run_bounded(argv, command.cwd, command.env, b"", config)
+    except Exception:
+        crashed = True
+    if crashed:
+        raise _uncertain(f"reconcile-{phase}-crash")
+    if status != "ok":
+        raise _uncertain(f"reconcile-{phase}-{status}")
+    return _decode_json_bytes(stdout)
+
+
+def _list_matching_runs(
+    command: SendCommand, expected: Mapping[str, str], config: GrokCliSendConfig
+) -> list[dict[str, object]]:
+    matches: list[dict[str, object]] = []
+    seen_by_id: dict[str, str] = {}
+    duplicate_ids: set[str] = set()
+    conflicting = False
+    cursor: str | None = None
+    pages = total_items = 0
+    while True:
+        argv = (config.cli_binary, *CLI_COMMANDS["list"], *CLI_FORMAT_ARGS)
+        if cursor is not None:
+            argv = (*argv, CLI_CURSOR_FLAG, cursor)
+        payload = _run_reconcile_cmd(argv, command, config, "list")
+        pages += 1
+        if type(payload) is not dict or payload.keys() != _LIST_PAGE_KEYS:
+            raise _uncertain("reconcile-list-malformed")
+        runs = payload[SCHEMA_LIST_RUNS_KEY]
+        next_cursor = payload[SCHEMA_LIST_NEXT_CURSOR_KEY]
+        if type(runs) is not list or (
+            next_cursor is not None
+            and not (
+                type(next_cursor) is str
+                and bool(next_cursor.strip())
+                and not next_cursor.startswith("-")
+                and _single_line(next_cursor)
+            )
+        ):
+            raise _uncertain("reconcile-list-malformed")
+        for item in runs:
+            total_items += 1
+            if total_items > _MAX_RECONCILE_ITEMS:
+                raise _uncertain("reconcile-list-truncated")
+            if type(item) is not dict or not _valid_run_id(item.get(SCHEMA_RUN_ID_KEY)):
+                raise _uncertain("reconcile-list-malformed")
+            run_id = item[SCHEMA_RUN_ID_KEY]
+            assert isinstance(run_id, str)
+            canonical = json.dumps(item, sort_keys=True, separators=(",", ":"))
+            prior = seen_by_id.get(run_id)
+            if prior is None:
+                seen_by_id[run_id] = canonical
+            else:
+                duplicate_ids.add(run_id)
+                if canonical != prior:
+                    conflicting = True
+            if _record_matches(item, expected):
+                matches.append(item)
+        if next_cursor is None:
+            if conflicting or any(item[SCHEMA_RUN_ID_KEY] in duplicate_ids for item in matches):
+                raise _uncertain("reconcile-ambiguous")
+            return matches
+        if pages >= _MAX_RECONCILE_PAGES:
+            raise _uncertain("reconcile-list-truncated")
+        cursor = next_cursor
+
+
+def _read_sibling_receipt(lanes: int, entry: str) -> tuple[str, Launched | None] | None:
+    raw: bytes | None = None
+    unreadable = False
+    try:
+        raw = _read_state_bytes(lanes, entry)
+    except (LaunchFailed, RunnerOutage):
+        unreadable = True
+    if unreadable:
+        raise _uncertain("receipt-unreadable")
+    return None if raw is None else _parse_receipt(raw)
+
+
+def _bound_sibling_agent_ids(lanes: int, own_stem: str) -> set[str]:
+    entries: list[str] | None = None
+    try:
+        entries = sorted(os.listdir(lanes))
+    except OSError:
+        entries = None
+    if entries is None:
+        raise _uncertain("receipt-unreadable")
+    own_json = f"{own_stem}.json"
+    own_pending = f"{own_stem}.pending"
+    for entry in entries:
+        if entry == own_pending or entry.startswith(".") or not entry.endswith(".pending"):
+            continue
+        parsed = _read_sibling_receipt(lanes, entry)
+        if parsed is not None and parsed[0] != "submitting":
+            raise _uncertain("receipt-unreadable")
+    bound: set[str] = set()
+    for entry in entries:
+        if entry == own_json or entry.startswith(".") or not entry.endswith(".json"):
+            continue
+        parsed = _read_sibling_receipt(lanes, entry)
+        if parsed is None:
+            continue
+        state, launched = parsed
+        if state == "launched" and launched is not None:
+            bound.add(launched.agent_id)
+    return bound
+
+
+def _verify_get_match(
+    command: SendCommand,
+    match: dict[str, object],
+    expected: Mapping[str, str],
+    config: GrokCliSendConfig,
+) -> Launched:
+    run_id = match[SCHEMA_RUN_ID_KEY]
+    assert isinstance(run_id, str)
+    argv = (config.cli_binary, *CLI_COMMANDS["get"], run_id, *CLI_FORMAT_ARGS)
+    payload = _run_reconcile_cmd(argv, command, config, "get")
+    if type(payload) is not dict or not _valid_run_id(payload.get(SCHEMA_RUN_ID_KEY)):
+        raise _uncertain("reconcile-get-malformed")
+    if payload[SCHEMA_RUN_ID_KEY] != run_id or not _record_matches(payload, expected):
+        raise _uncertain("reconcile-get-mismatch")
+    launched = _launched(run_id, payload.get("url"), adopted=True, error_code="reconcile-get-malformed")
+    if "url" in match and match["url"] is not None and match["url"] != launched.url:
+        raise _uncertain("reconcile-get-mismatch")
+    return launched
 
 
 class GrokCliSender:
@@ -633,24 +1082,55 @@ class GrokCliSender:
         command = build_send(plan, self._config, now=time.time() if now is None else now)
         return probe_send_capabilities(command, self._config)
 
-    def send(self, plan: object, *, now: object = None) -> Launched:
+    @contextmanager
+    def _lane_session(
+        self, plan: object, now: object
+    ) -> Iterator[tuple[LaunchPlan, SendCommand, int, str, str, dict[str, object]]]:
         command = build_send(plan, self._config, now=time.time() if now is None else now)
         assert isinstance(plan, LaunchPlan)
         stem = hashlib.sha256(plan.lane.lane_id.encode()).hexdigest()[:24]
         name = f"{stem}.json"
-        binding = _binding(plan)
         with (
             _open_lanes(Path(self._config.work_root), Path(command.cwd)) as lanes,
             _locked_run_file(lanes, f"{stem}.lock"),
         ):
-            adopted = _read_receipt(lanes, name, binding)
+            yield plan, command, lanes, stem, name, _binding(plan)
+
+    def send(self, plan: object, *, now: object = None) -> Launched:
+        with self._lane_session(plan, now) as (_plan, command, lanes, stem, name, binding):
+            state, adopted = _read_receipt(lanes, stem, binding)
+            if state == "submitting":
+                raise _uncertain("submission-unresolved")
             if adopted is not None:
                 return adopted
             _require_private_delivery(probe_send_capabilities(command, self._config), command.argv)
             _write_receipt(lanes, stem, binding)
             launched = _run_send(command, self._config, lanes, name)
-            try:
-                _write_receipt(lanes, stem, binding, launched)
-            except (LaunchFailed, RunnerOutage):
-                raise _uncertain("receipt-write") from None
+            _commit_receipt(lanes, stem, binding, launched)
+            return launched
+
+    def reconcile(self, plan: object, *, now: object = None) -> Launched:
+        with self._lane_session(plan, now) as (validated, command, lanes, stem, _name, binding):
+            state, adopted = _read_receipt(lanes, stem, binding)
+            if state == "absent":
+                raise _fail("nothing-to-reconcile")
+            if adopted is not None:
+                return adopted
+            expected = {
+                SCHEMA_ACCOUNT_KEY: validated.account,
+                "lane_id": validated.lane.lane_id,
+                "environment": validated.lane.environment_name,
+                "head": validated.head,
+                "repo": validated.lane.repo,
+            }
+            matches = _list_matching_runs(command, expected, self._config)
+            with _locked_lanes_dir(lanes):
+                bound_ids = _bound_sibling_agent_ids(lanes, stem)
+            candidates = [item for item in matches if item[SCHEMA_RUN_ID_KEY] not in bound_ids]
+            if not candidates:
+                raise _uncertain("reconcile-not-listed")
+            if len(candidates) > 1:
+                raise _uncertain("reconcile-ambiguous")
+            launched = _verify_get_match(command, candidates[0], expected, self._config)
+            _commit_receipt(lanes, stem, binding, launched, reconciled=True)
             return launched

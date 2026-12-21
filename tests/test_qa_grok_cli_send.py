@@ -124,6 +124,9 @@ class _FakeCli:
     def probes(self) -> list[dict[str, Any]]:
         return _read_jsonl(self.log_path.with_name("fake-grok-probes.jsonl"))
 
+    def reads(self) -> list[dict[str, Any]]:
+        return _read_jsonl(self.log_path.with_name("fake-grok-reads.jsonl"))
+
 
 def _child_env(record: dict[str, Any]) -> dict[str, str]:
     return {k: v for k, v in record["env"].items() if k not in {"LC_CTYPE", "__CF_USER_TEXT_ENCODING"}}
@@ -150,6 +153,7 @@ from pathlib import Path
 SCENARIO = Path({str(scenario_path)!r})
 LOG = Path({str(log_path)!r})
 PROBES = LOG.with_name("fake-grok-probes.jsonl")
+READS = LOG.with_name("fake-grok-reads.jsonl")
 cfg = json.loads(SCENARIO.read_text(encoding="utf-8"))
 
 def hold(kind):
@@ -181,6 +185,38 @@ if sys.argv[1:] == ["cloud", "send", "--help"]:
         sys.stdout.buffer.write(str(cfg.get("help", {_DEFAULT_HELP!r})).encode("utf-8") * int(cfg.get("help_repeat", 1)))
     sys.stdout.buffer.flush()
     raise SystemExit(int(cfg.get("help_exit", 0)))
+
+if sys.argv[1:3] == ["cloud", "list"]:
+    with READS.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({{"argv": sys.argv, "cwd": os.getcwd(), "env": dict(os.environ)}}) + "\\n")
+    if cfg.get("list_stderr"):
+        sys.stderr.buffer.write(str(cfg["list_stderr"]).encode("utf-8") * int(cfg.get("list_stderr_repeat", 1)))
+        sys.stderr.buffer.flush()
+    if cfg.get("list_sleep"):
+        time.sleep(float(cfg["list_sleep"]))
+    if "list_pages" in cfg:
+        cursor = sys.argv[sys.argv.index("--cursor") + 1] if "--cursor" in sys.argv else ""
+        page = cfg["list_pages"].get(cursor, "")
+        sys.stdout.buffer.write(str(page).encode("utf-8"))
+    elif cfg.get("list_stdout"):
+        sys.stdout.buffer.write(str(cfg["list_stdout"]).encode("utf-8") * int(cfg.get("list_stdout_repeat", 1)))
+    sys.stdout.buffer.flush()
+    raise SystemExit(int(cfg.get("list_exit", 0)))
+
+if sys.argv[1:3] == ["cloud", "get"]:
+    with READS.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({{"argv": sys.argv, "cwd": os.getcwd(), "env": dict(os.environ)}}) + "\\n")
+    if cfg.get("get_stderr"):
+        sys.stderr.buffer.write(str(cfg["get_stderr"]).encode("utf-8") * int(cfg.get("get_stderr_repeat", 1)))
+        sys.stderr.buffer.flush()
+    if cfg.get("get_sleep"):
+        time.sleep(float(cfg["get_sleep"]))
+    if cfg.get("get_b64"):
+        sys.stdout.buffer.write(base64.b64decode(cfg["get_b64"]))
+    elif "get" in cfg:
+        sys.stdout.buffer.write(str(cfg["get"]).encode("utf-8") * int(cfg.get("get_repeat", 1)))
+    sys.stdout.buffer.flush()
+    raise SystemExit(int(cfg.get("get_exit", 0)))
 
 hold("send")
 if cfg.get("close_stdin_early"):
@@ -1625,6 +1661,10 @@ def test_unreadable_receipt_stays_uncertain(
         json.dumps({**valid, "agent_id": "../other"}).encode(),
         json.dumps({**valid, "url": "https://example.org/?private"}).encode(),
         json.dumps({**valid, "state": "unknown"}).encode(),
+        json.dumps({**valid, "reconciled": False}).encode(),
+        json.dumps({**valid, "reconciled": 1}).encode(),
+        json.dumps({**valid, "extra": True}).encode(),
+        json.dumps({"binding": valid["binding"], "state": "submitting", "extra": True}).encode(),
     ):
         path.write_bytes(invalid)
         with pytest.raises(RunnerOutage, match="grok-send-receipt-unreadable") as info:
@@ -1632,3 +1672,1158 @@ def test_unreadable_receipt_stays_uncertain(
         assert submission_uncertain(info.value)
         assert path.read_bytes() == invalid
     assert len(fake_cli.invocations()) == len(fake_cli.probes()) == 1
+
+
+def _match_record(launch: LaunchPlan, run_id: str = "run-reconciled-1", **overrides: Any) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "id": run_id,
+        "account": launch.account,
+        "lane_id": launch.lane.lane_id,
+        "environment": launch.lane.environment_name,
+        "head": launch.head,
+        "repo": launch.lane.repo,
+        "status": "running",
+    }
+    record.update(overrides)
+    return record
+
+
+def _expected_binding(launch: LaunchPlan) -> dict[str, Any]:
+    return {
+        "lane_id": launch.lane.lane_id,
+        "provider": PROVIDER,
+        "account": launch.account,
+        "environment_fingerprint": launch.environment_fingerprint,
+        "repo": launch.lane.repo,
+        "branch": launch.branch,
+        "head": launch.head,
+        "trusted_base": launch.trusted_base,
+        "model": launch.lane.model,
+        "model_params": [list(pair) for pair in launch.lane.model_params],
+    }
+
+
+def _leave_submitting(
+    launch: LaunchPlan,
+    fake_cli: _FakeCli,
+    work_root: Path,
+) -> tuple[GrokCliSendConfig, Path, bytes]:
+    fake_cli.configure({"stdout": "{not-json"})
+    config = _config(fake_cli.binary, work_root)
+    with pytest.raises(RunnerOutage, match=r"\Agrok-send-malformed-reply\Z") as info:
+        GrokCliSender(config).send(launch, now=NOW)
+    assert submission_uncertain(info.value)
+    path = _receipt(work_root, launch)
+    raw = path.read_bytes()
+    assert json.loads(raw) == {"binding": _expected_binding(launch), "state": "submitting"}
+    assert len(fake_cli.invocations()) == 1
+    return config, path, raw
+
+
+def _write_sibling_launched(work_root: Path, launch: LaunchPlan, lane_id: str, agent_id: str) -> Path:
+    sibling = _lane(launch, lane_id=lane_id)
+    path = _receipt(work_root, sibling)
+    payload = {
+        "binding": _expected_binding(sibling),
+        "state": "launched",
+        "agent_id": agent_id,
+        "url": f"https://grok.x.ai/runs/{agent_id}",
+    }
+    path.write_bytes(json.dumps(payload, separators=(",", ":")).encode())
+    path.chmod(0o600)
+    return path
+
+
+_POST_SEND_FAULT_NAMES = {
+    "malformed-json",
+    "empty-stdout",
+    "duplicate-key-json",
+    "nan-json",
+    "generic-ok-json",
+    "bad-url-query",
+    "nonzero-exit-secret-stderr",
+    "oversize-stdout",
+    "timeout-kills-process-group",
+}
+_POST_SEND_FAULT_CASES: list[Any] = [
+    pytest.param(
+        "cli",
+        scenario,
+        {**opts, "timeout_seconds": 0.4} if name == "timeout-kills-process-group" else opts,
+        code,
+        id=name,
+    )
+    for name, scenario, opts, code in _UNCERTAIN_CASES
+    if name in _POST_SEND_FAULT_NAMES
+] + [
+    pytest.param("crash-after-spawn", {"stdout": json.dumps(_DEFAULT_REPLY)}, {}, "grok-send-crash", id="crash-after-spawn"),
+    pytest.param("crash-in-decode", {"stdout": json.dumps(_DEFAULT_REPLY)}, {}, "grok-send-crash", id="crash-in-decode"),
+    pytest.param("receipt-write", {"stdout": json.dumps(_DEFAULT_REPLY)}, {}, "grok-send-receipt-write", id="receipt-write"),
+]
+
+
+@pytest.mark.parametrize(("fault_kind", "scenario", "opts", "expected_code"), _POST_SEND_FAULT_CASES)
+def test_post_send_faults_preserve_unresolved_submission(
+    fault_kind: str,
+    scenario: dict[str, Any],
+    opts: dict[str, Any],
+    expected_code: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launch = _plan(git_fixture, profile_fixture)
+    fake_cli.configure(scenario)
+    config = _config(
+        fake_cli.binary,
+        work_root,
+        timeout_seconds=float(opts.get("timeout_seconds", 5.0)),
+        max_output_bytes=int(opts.get("max_output_bytes", 65536)),
+    )
+    path = _receipt(work_root, launch)
+
+    with monkeypatch.context() as patch:
+        if fault_kind == "crash-after-spawn":
+            popen = subprocess.Popen
+
+            def popen_crash_on_wait(args: Any, **kwargs: Any) -> Any:
+                proc = popen(args, **kwargs)
+                if args[0] == fake_cli.binary and "--help" not in args:
+                    real_wait = proc.wait
+
+                    def crash_wait(*w_args: Any, **w_kwargs: Any) -> int:
+                        real_wait(*w_args, **w_kwargs)
+                        raise RuntimeError(f"boom {_SECRET_SENTINEL}")
+
+                    patch.setattr(proc, "wait", crash_wait)
+                return proc
+
+            patch.setattr(subprocess, "Popen", popen_crash_on_wait)
+        elif fault_kind == "crash-in-decode":
+            def crash_decode(_raw: bytes) -> object:
+                raise RuntimeError(f"decode {_SECRET_SENTINEL}")
+
+            patch.setattr("lib.qa_runners.grok_cli_send._decode_json_bytes", crash_decode)
+        elif fault_kind == "receipt-write":
+            replace_file = os.replace
+
+            def fail_commit(src: str, dst: str, **kwargs: Any) -> None:
+                if dst == path.name and path.exists():
+                    raise OSError(f"disk {_SECRET_SENTINEL}")
+                replace_file(src, dst, **kwargs)
+
+            patch.setattr(os, "replace", fail_commit)
+
+        with pytest.raises(RunnerOutage) as info:
+            GrokCliSender(config).send(launch, now=NOW)
+
+    exc = info.value
+    assert submission_uncertain(exc) is True
+    assert str(exc) == expected_code
+    assert _SECRET_SENTINEL not in str(exc)
+    assert exc.__cause__ is None and exc.__context__ is None
+    assert json.loads(path.read_bytes()) == {"binding": _expected_binding(launch), "state": "submitting"}
+    assert len(fake_cli.invocations()) == 1
+
+    fake_cli.configure({"stdout": json.dumps(_DEFAULT_REPLY)})
+    with pytest.raises(RunnerOutage, match=r"\Agrok-send-submission-unresolved\Z") as restart_info:
+        GrokCliSender(config).send(launch, now=NOW)
+    assert submission_uncertain(restart_info.value) is True
+    assert len(fake_cli.invocations()) == 1
+
+
+def test_reconcile_unambiguous_get_and_list_adopts_across_restart(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+) -> None:
+    launch = _plan(git_fixture, profile_fixture)
+    config, path, _raw = _leave_submitting(launch, fake_cli, work_root)
+    _write_sibling_launched(work_root, launch, "lane-sibling-1", "run-bound-sibling")
+
+    page_1 = {
+        "runs": [
+            _match_record(launch, "run-decoy-account", account="other-account"),
+            _match_record(launch, "run-decoy-lane", lane_id="other-lane"),
+            _match_record(launch, "run-decoy-env", environment="other-env"),
+            _match_record(launch, "run-decoy-head", head="0" * 40),
+            _match_record(launch, "run-decoy-repo", repo="other/repo"),
+            _match_record(launch, "run-bound-sibling"),
+            {"id": "run-unrelated-minimal"},
+        ],
+        "next_cursor": "cursor-page-2",
+    }
+    page_2 = {
+        "runs": [
+            _match_record(launch, "run-reconciled-1"),
+            _match_record(launch, "run-decoy-non-str", lane_id=123),
+        ],
+        "next_cursor": None,
+    }
+    get_record = _match_record(launch, "run-reconciled-1", url="https://grok.x.ai/runs/run-reconciled-1")
+    fake_cli.configure(
+        {
+            "list_pages": {"": json.dumps(page_1), "cursor-page-2": json.dumps(page_2)},
+            "get": json.dumps(get_record),
+        }
+    )
+
+    reconciled = GrokCliSender(config).reconcile(launch, now=NOW)
+
+    assert reconciled == Launched(agent_id="run-reconciled-1", url="https://grok.x.ai/runs/run-reconciled-1")
+    assert reconciled.adopted is True
+    assert json.loads(path.read_bytes()) == {
+        "binding": _expected_binding(launch),
+        "state": "launched",
+        "agent_id": "run-reconciled-1",
+        "url": "https://grok.x.ai/runs/run-reconciled-1",
+        "reconciled": True,
+    }
+    reads = fake_cli.reads()
+    assert [tuple(item["argv"]) for item in reads] == [
+        (fake_cli.binary, "cloud", "list", "--format", "json"),
+        (fake_cli.binary, "cloud", "list", "--format", "json", "--cursor", "cursor-page-2"),
+        (fake_cli.binary, "cloud", "get", "run-reconciled-1", "--format", "json"),
+    ]
+    for item in reads:
+        assert item["cwd"] == launch.cwd
+        assert _child_env(item) == dict(launch.env)
+
+    adopted_send = GrokCliSender(config).send(launch, now=NOW)
+    assert adopted_send == reconciled and adopted_send.adopted is True
+    adopted_reconcile = GrokCliSender(config).reconcile(launch, now=NOW)
+    assert adopted_reconcile == reconciled and adopted_reconcile.adopted is True
+    assert len(fake_cli.reads()) == 3
+    assert len(fake_cli.invocations()) == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "empty-history",
+        "two-matches",
+        "match-only-bound-to-sibling",
+        "unreadable-sibling-receipt",
+        "symlink-sibling-receipt",
+        "truncated-page-cap",
+        "truncated-item-cap",
+        "list-malformed-json",
+        "list-duplicate-key",
+        "list-nan",
+        "list-extra-wrapper-key",
+        "list-generic-ok",
+        "list-bad-record",
+        "list-nonzero-exit",
+        "list-timeout",
+        "get-mismatch-id",
+        "get-mismatch-account",
+        "get-mismatch-lane-id",
+        "get-mismatch-environment",
+        "get-mismatch-head",
+        "get-mismatch-repo",
+        "get-mismatch-url",
+        "get-bad-url",
+        "get-generic-ok",
+        "get-duplicate-key",
+        "get-timeout",
+        "get-nonzero-exit",
+        "receipt-write-failure",
+        "cross-provider-binding-mismatch",
+    ],
+)
+def test_reconcile_rejects_ambiguous_or_missing_evidence_without_resend(
+    case: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launch = _plan(git_fixture, profile_fixture)
+    config, path, raw_before = _leave_submitting(launch, fake_cli, work_root)
+    match = _match_record(launch, "run-reconciled-1")
+    valid_list = {"": json.dumps({"runs": [match], "next_cursor": None})}
+    valid_get = json.dumps(_match_record(launch, "run-reconciled-1", url="https://grok.x.ai/runs/run-reconciled-1"))
+
+    scenario: dict[str, Any] = {"list_pages": valid_list, "get": valid_get}
+    expected_code = ""
+    expected_exc: type[Exception] = RunnerOutage
+    timeout = 5.0
+
+    if case == "empty-history":
+        scenario["list_pages"] = {"": json.dumps({"runs": [], "next_cursor": None})}
+        expected_code = "grok-send-reconcile-not-listed"
+    elif case == "two-matches":
+        scenario["list_pages"] = {
+            "": json.dumps({"runs": [match], "next_cursor": "p2"}),
+            "p2": json.dumps({"runs": [_match_record(launch, "run-reconciled-2")], "next_cursor": None}),
+        }
+        expected_code = "grok-send-reconcile-ambiguous"
+    elif case == "match-only-bound-to-sibling":
+        _write_sibling_launched(work_root, launch, "lane-sibling-1", "run-reconciled-1")
+        expected_code = "grok-send-reconcile-not-listed"
+    elif case == "unreadable-sibling-receipt":
+        sibling = path.parent / "corrupt-sibling.json"
+        sibling.write_bytes(b"{broken")
+        sibling.chmod(0o600)
+        expected_code = "grok-send-receipt-unreadable"
+    elif case == "symlink-sibling-receipt":
+        target = work_root.parent / "outside-receipt.json"
+        target.write_bytes(b"{}")
+        (path.parent / "symlink-sibling.json").symlink_to(target)
+        expected_code = "grok-send-receipt-unreadable"
+    elif case == "truncated-page-cap":
+        scenario["list_pages"] = {
+            "": json.dumps({"runs": [], "next_cursor": "c2"}),
+            "c2": json.dumps({"runs": [], "next_cursor": "c3"}),
+            "c3": json.dumps({"runs": [], "next_cursor": "c4"}),
+            "c4": json.dumps({"runs": [], "next_cursor": "c5"}),
+            "c5": json.dumps({"runs": [match], "next_cursor": "c6"}),
+        }
+        expected_code = "grok-send-reconcile-list-truncated"
+    elif case == "truncated-item-cap":
+        scenario["list_pages"] = {
+            "": json.dumps({"runs": [{"id": f"run-{i}"} for i in range(201)], "next_cursor": None})
+        }
+        expected_code = "grok-send-reconcile-list-truncated"
+    elif case == "list-malformed-json":
+        scenario["list_pages"] = {"": "{broken"}
+        expected_code = "grok-send-reconcile-list-malformed"
+    elif case == "list-duplicate-key":
+        scenario["list_pages"] = {"": '{"runs":[],"runs":[],"next_cursor":null}'}
+        expected_code = "grok-send-reconcile-list-malformed"
+    elif case == "list-nan":
+        scenario["list_pages"] = {"": '{"runs":[{"id":"run-1","score":NaN}],"next_cursor":null}'}
+        expected_code = "grok-send-reconcile-list-malformed"
+    elif case == "list-extra-wrapper-key":
+        scenario["list_pages"] = {"": json.dumps({"runs": [match], "next_cursor": None, "extra": True})}
+        expected_code = "grok-send-reconcile-list-malformed"
+    elif case == "list-generic-ok":
+        scenario["list_pages"] = {"": '{"ok": true}'}
+        expected_code = "grok-send-reconcile-list-malformed"
+    elif case == "list-bad-record":
+        scenario["list_pages"] = {"": json.dumps({"runs": [{"ok": True}], "next_cursor": None})}
+        expected_code = "grok-send-reconcile-list-malformed"
+    elif case == "list-nonzero-exit":
+        scenario.update(list_exit=1, list_stderr=f"boom {_SECRET_SENTINEL}")
+        expected_code = "grok-send-reconcile-list-cli-failed"
+    elif case == "list-timeout":
+        scenario.update(list_sleep=5.0, list_stderr=_SECRET_SENTINEL)
+        timeout = 0.3
+        expected_code = "grok-send-reconcile-list-timeout"
+    elif case == "get-mismatch-id":
+        scenario["get"] = json.dumps(_match_record(launch, "run-other", url="https://grok.x.ai/runs/run-other"))
+        expected_code = "grok-send-reconcile-get-mismatch"
+    elif case.startswith("get-mismatch-") and case != "get-mismatch-url":
+        field_name = case.removeprefix("get-mismatch-").replace("-", "_")
+        bad = _match_record(launch, "run-reconciled-1", url="https://grok.x.ai/runs/run-reconciled-1")
+        bad[field_name] = "different-value"
+        scenario["get"] = json.dumps(bad)
+        expected_code = "grok-send-reconcile-get-mismatch"
+    elif case == "get-mismatch-url":
+        list_with_url = _match_record(launch, "run-reconciled-1", url="https://grok.x.ai/runs/run-a")
+        scenario["list_pages"] = {"": json.dumps({"runs": [list_with_url], "next_cursor": None})}
+        scenario["get"] = json.dumps(_match_record(launch, "run-reconciled-1", url="https://grok.x.ai/runs/run-b"))
+        expected_code = "grok-send-reconcile-get-mismatch"
+    elif case == "get-bad-url":
+        scenario["get"] = json.dumps(
+            _match_record(launch, "run-reconciled-1", url="https://grok.x.ai/runs/1?token=secret")
+        )
+        expected_code = "grok-send-reconcile-get-malformed"
+    elif case == "get-generic-ok":
+        scenario["get"] = '{"ok": true}'
+        expected_code = "grok-send-reconcile-get-malformed"
+    elif case == "get-duplicate-key":
+        scenario["get"] = (
+            '{"id":"run-reconciled-1","id":"run-reconciled-2",'
+            f'"account":{json.dumps(launch.account)},"lane_id":{json.dumps(launch.lane.lane_id)},'
+            f'"environment":{json.dumps(launch.lane.environment_name)},"head":{json.dumps(launch.head)},'
+            f'"repo":{json.dumps(launch.lane.repo)},"url":"https://grok.x.ai/runs/run-reconciled-1"}}'
+        )
+        expected_code = "grok-send-reconcile-get-malformed"
+    elif case == "get-timeout":
+        scenario.update(get_sleep=5.0, get_stderr=_SECRET_SENTINEL)
+        timeout = 0.3
+        expected_code = "grok-send-reconcile-get-timeout"
+    elif case == "get-nonzero-exit":
+        scenario.update(get_exit=2, get_stderr=f"boom {_SECRET_SENTINEL}")
+        expected_code = "grok-send-reconcile-get-cli-failed"
+    elif case == "receipt-write-failure":
+        expected_code = "grok-send-receipt-write"
+    elif case == "cross-provider-binding-mismatch":
+        mutated = json.loads(raw_before)
+        mutated["binding"]["provider"] = "cursor-cloud"
+        raw_before = json.dumps(mutated, separators=(",", ":")).encode()
+        path.write_bytes(raw_before)
+        expected_exc = LaunchFailed
+        expected_code = "grok-send-receipt-binding-mismatch"
+
+    fake_cli.configure(scenario)
+    reconcile_config = _config(fake_cli.binary, work_root, timeout_seconds=timeout)
+
+    with monkeypatch.context() as patch:
+        if case == "receipt-write-failure":
+            replace_file = os.replace
+
+            def fail_commit(src: str, dst: str, **kwargs: Any) -> None:
+                if dst == path.name:
+                    raise OSError(f"disk {_SECRET_SENTINEL}")
+                replace_file(src, dst, **kwargs)
+
+            patch.setattr(os, "replace", fail_commit)
+
+        with pytest.raises(expected_exc) as info:
+            GrokCliSender(reconcile_config).reconcile(launch, now=NOW)
+
+    exc = info.value
+    assert str(exc) == expected_code
+    assert submission_uncertain(exc) is (expected_exc is RunnerOutage)
+    assert _SECRET_SENTINEL not in str(exc)
+    assert exc.__cause__ is None and exc.__context__ is None
+    assert path.read_bytes() == raw_before
+    assert len(fake_cli.invocations()) == 1
+    if case == "cross-provider-binding-mismatch":
+        assert fake_cli.reads() == []
+        with pytest.raises(LaunchFailed, match=r"\Agrok-send-receipt-binding-mismatch\Z"):
+            GrokCliSender(config).send(launch, now=NOW)
+    else:
+        with pytest.raises(RunnerOutage, match=r"\Agrok-send-submission-unresolved\Z") as follow_info:
+            GrokCliSender(config).send(launch, now=NOW)
+        assert submission_uncertain(follow_info.value) is True
+    assert len(fake_cli.invocations()) == 1
+
+
+def test_reconcile_refuses_nothing_to_reconcile_and_drifted_plan(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    tmp_path: Path,
+) -> None:
+    launch = _plan(git_fixture, profile_fixture)
+    sender = GrokCliSender(_config(fake_cli.binary, work_root))
+
+    with pytest.raises(LaunchFailed, match=r"\Agrok-send-nothing-to-reconcile\Z") as info:
+        sender.reconcile(launch, now=NOW)
+    assert not submission_uncertain(info.value)
+    assert fake_cli.reads() == [] and fake_cli.probes() == [] and fake_cli.invocations() == []
+
+    config, path, raw_before = _leave_submitting(launch, fake_cli, work_root)
+    _new_commit(git_fixture, tmp_path)
+    with pytest.raises(LaunchFailed) as drift_info:
+        GrokCliSender(config).reconcile(launch, now=NOW)
+    assert not submission_uncertain(drift_info.value)
+    assert path.read_bytes() == raw_before
+    assert fake_cli.reads() == []
+    assert len(fake_cli.invocations()) == 1
+
+
+@pytest.mark.parametrize(
+    ("operation", "mode"),
+    [
+        ("reconcile", "dir-fsync-after-replace"),
+        ("send", "dir-fsync-after-replace"),
+        ("reconcile", "dir-fsync-and-rollback-fail"),
+        ("send", "dir-fsync-and-rollback-fail"),
+        ("reconcile", "pending-unlink-fail"),
+        ("send", "pending-unlink-fail"),
+    ],
+)
+def test_directory_fsync_failure_after_replace_keeps_submission_unresolved(
+    operation: str,
+    mode: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launch = _plan(git_fixture, profile_fixture)
+    match = _match_record(launch, "run-7292")
+    get_reply = _match_record(launch, "run-7292", url="https://grok.x.ai/runs/run-7292")
+    reconcile_scenario = {
+        "stdout": json.dumps(_DEFAULT_REPLY),
+        "list_pages": {"": json.dumps({"runs": [match], "next_cursor": None})},
+        "get": json.dumps(get_reply),
+    }
+    if operation == "reconcile":
+        config, path, _raw = _leave_submitting(launch, fake_cli, work_root)
+    else:
+        config = _config(fake_cli.binary, work_root)
+        path = _receipt(work_root, launch)
+    fake_cli.configure(reconcile_scenario)
+
+    real_replace = os.replace
+    real_fsync = os.fsync
+    real_unlink = os.unlink
+    state = {"replaced": False, "failed_unlink": False}
+
+    def tracked_replace(src: str, dst: str, **kwargs: Any) -> None:
+        if mode in {"dir-fsync-and-rollback-fail", "pending-unlink-fail"} and state["replaced"] and dst == path.name:
+            raise OSError(5, "I/O error")
+        is_upgrade = dst == path.name and path.exists()
+        real_replace(src, dst, **kwargs)
+        if is_upgrade:
+            state["replaced"] = True
+
+    def failing_unlink(target: str, **kwargs: Any) -> None:
+        if target == path.with_suffix(".pending").name:
+            state["failed_unlink"] = True
+            raise OSError(5, "I/O error")
+        real_unlink(target, **kwargs)
+
+    def failing_fsync(fd: int) -> None:
+        is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
+        if is_dir and mode != "pending-unlink-fail" and state["replaced"]:
+            raise OSError(5, "I/O error")
+        real_fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", tracked_replace)
+        patch.setattr(os, "fsync", failing_fsync)
+        if mode == "pending-unlink-fail":
+            patch.setattr(os, "unlink", failing_unlink)
+        with pytest.raises(RunnerOutage, match=r"\Agrok-send-receipt-write\Z") as info:
+            if operation == "reconcile":
+                GrokCliSender(config).reconcile(launch, now=NOW)
+            else:
+                GrokCliSender(config).send(launch, now=NOW)
+
+    exc = info.value
+    assert submission_uncertain(exc) is True
+    assert exc.__cause__ is None and exc.__context__ is None
+    assert state["replaced"] is True
+    if mode == "pending-unlink-fail":
+        assert state["failed_unlink"] is True
+    reads_after_failure = len(fake_cli.reads())
+
+    with pytest.raises(RunnerOutage, match=r"\Agrok-send-submission-unresolved\Z") as follow_info:
+        GrokCliSender(config).send(launch, now=NOW)
+    assert submission_uncertain(follow_info.value) is True
+    assert len(fake_cli.invocations()) == 1
+    assert len(fake_cli.reads()) == reads_after_failure
+    if mode == "dir-fsync-after-replace":
+        assert json.loads(path.read_bytes())["state"] == "submitting"
+        assert not path.with_suffix(".pending").exists()
+    else:
+        assert path.with_suffix(".pending").exists()
+
+    adopted = GrokCliSender(config).reconcile(launch, now=NOW)
+    assert adopted == Launched(agent_id="run-7292", url="https://grok.x.ai/runs/run-7292", adopted=True)
+    assert len(fake_cli.reads()) == reads_after_failure + 2
+    assert json.loads(path.read_bytes())["reconciled"] is True
+    assert not path.with_suffix(".pending").exists()
+    assert GrokCliSender(config).send(launch, now=NOW) == adopted
+
+
+@pytest.mark.parametrize("operation", ["send", "reconcile"])
+@pytest.mark.parametrize(
+    "recovery",
+    ["recreate-pending", "recreate-pending-direct", "replace-json", "in-place-json"],
+)
+def test_directory_fsync_after_pending_unlink_leaves_unresolved_and_recovers(
+    operation: str,
+    recovery: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launch = _plan(git_fixture, profile_fixture)
+    match = _match_record(launch, "run-7292")
+    get_reply = _match_record(launch, "run-7292", url="https://grok.x.ai/runs/run-7292")
+    reconcile_scenario = {
+        "stdout": json.dumps(_DEFAULT_REPLY),
+        "list_pages": {"": json.dumps({"runs": [match], "next_cursor": None})},
+        "get": json.dumps(get_reply),
+    }
+    if operation == "reconcile":
+        config, path, _raw = _leave_submitting(launch, fake_cli, work_root)
+    else:
+        config = _config(fake_cli.binary, work_root)
+        path = _receipt(work_root, launch)
+    fake_cli.configure(reconcile_scenario)
+    pending_path = path.with_suffix(".pending")
+
+    real_replace = os.replace
+    real_fsync = os.fsync
+    real_unlink = os.unlink
+    real_open = os.open
+    state = {"unlinked_pending": False, "post_unlink_fsync_failed": False}
+
+    def tracked_unlink(target: str, **kwargs: Any) -> None:
+        real_unlink(target, **kwargs)
+        if target == pending_path.name:
+            state["unlinked_pending"] = True
+
+    def failing_fsync(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode) and state["unlinked_pending"]:
+            state["post_unlink_fsync_failed"] = True
+            raise OSError(5, "I/O error")
+        real_fsync(fd)
+
+    def guarded_replace(src: str, dst: str, **kwargs: Any) -> None:
+        if state["unlinked_pending"]:
+            if recovery in {"recreate-pending-direct", "in-place-json"}:
+                raise OSError(5, "I/O error")
+            if recovery == "replace-json" and dst == pending_path.name:
+                raise OSError(5, "I/O error")
+        real_replace(src, dst, **kwargs)
+
+    def guarded_open(target: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if state["unlinked_pending"]:
+            if recovery == "replace-json" and target == pending_path.name:
+                raise OSError(5, "I/O error")
+            if recovery == "in-place-json" and (flags & os.O_CREAT):
+                raise OSError(5, "I/O error")
+        return real_open(target, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", tracked_unlink)
+        patch.setattr(os, "fsync", failing_fsync)
+        patch.setattr(os, "replace", guarded_replace)
+        patch.setattr(os, "open", guarded_open)
+        with pytest.raises(RunnerOutage, match=r"\Agrok-send-receipt-write\Z") as info:
+            if operation == "reconcile":
+                GrokCliSender(config).reconcile(launch, now=NOW)
+            else:
+                GrokCliSender(config).send(launch, now=NOW)
+
+    exc = info.value
+    assert submission_uncertain(exc) is True
+    assert exc.__cause__ is None and exc.__context__ is None
+    assert state["unlinked_pending"] is True
+    assert state["post_unlink_fsync_failed"] is True
+    assert not list(path.parent.glob(".*.tmp"))
+    reads_after_failure = len(fake_cli.reads())
+    assert len(fake_cli.invocations()) == 1
+
+    with pytest.raises(RunnerOutage, match=r"\Agrok-send-submission-unresolved\Z") as follow_info:
+        GrokCliSender(config).send(launch, now=NOW)
+    assert submission_uncertain(follow_info.value) is True
+    assert len(fake_cli.invocations()) == 1
+    assert len(fake_cli.reads()) == reads_after_failure
+
+    if recovery in {"recreate-pending", "recreate-pending-direct"}:
+        assert pending_path.exists()
+        assert json.loads(pending_path.read_bytes())["state"] == "submitting"
+        assert json.loads(path.read_bytes())["state"] == "launched"
+
+        sibling = _lane(launch, lane_id="lane-sibling-conflict")
+        with pytest.raises(RunnerOutage, match=r"\Agrok-send-agent-already-bound\Z") as sib_send_info:
+            GrokCliSender(config).send(sibling, now=NOW)
+        assert submission_uncertain(sib_send_info.value) is True
+        assert json.loads(_receipt(work_root, sibling).read_bytes())["state"] == "submitting"
+
+        fake_cli.configure(
+            {
+                "stdout": json.dumps(_DEFAULT_REPLY),
+                "list_pages": {"": json.dumps({"runs": [_match_record(sibling, "run-7292")], "next_cursor": None})},
+                "get": json.dumps(_match_record(sibling, "run-7292", url="https://grok.x.ai/runs/run-7292")),
+            }
+        )
+        with pytest.raises(RunnerOutage, match=r"\Agrok-send-reconcile-not-listed\Z") as sib_rec_info:
+            GrokCliSender(config).reconcile(sibling, now=NOW)
+        assert submission_uncertain(sib_rec_info.value) is True
+
+        sibling_distinct = _lane(launch, lane_id="lane-sibling-distinct")
+        fake_cli.configure({"stdout": json.dumps({"id": "run-7293", "url": "https://grok.x.ai/runs/run-7293"})})
+        assert GrokCliSender(config).send(sibling_distinct, now=NOW) == Launched(
+            agent_id="run-7293",
+            url="https://grok.x.ai/runs/run-7293",
+            adopted=False,
+        )
+        fake_cli.configure(reconcile_scenario)
+    else:
+        assert not pending_path.exists()
+        assert json.loads(path.read_bytes())["state"] == "submitting"
+
+    reads_before_reconcile = len(fake_cli.reads())
+    adopted = GrokCliSender(config).reconcile(launch, now=NOW)
+    assert adopted == Launched(agent_id="run-7292", url="https://grok.x.ai/runs/run-7292", adopted=True)
+    assert len(fake_cli.reads()) == reads_before_reconcile + 2
+    assert json.loads(path.read_bytes())["reconciled"] is True
+    assert not pending_path.exists()
+    assert GrokCliSender(config).send(launch, now=NOW) == adopted
+    assert len(fake_cli.reads()) == reads_before_reconcile + 2
+
+
+@pytest.mark.parametrize("operation", ["send", "reconcile"])
+def test_directory_fsync_after_pending_unlink_when_all_recovery_writes_fail_and_on_replay(
+    operation: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launch = _plan(git_fixture, profile_fixture)
+    match = _match_record(launch, "run-7292")
+    get_reply = _match_record(launch, "run-7292", url="https://grok.x.ai/runs/run-7292")
+    reconcile_scenario = {
+        "stdout": json.dumps(_DEFAULT_REPLY),
+        "list_pages": {"": json.dumps({"runs": [match], "next_cursor": None})},
+        "get": json.dumps(get_reply),
+    }
+    if operation == "reconcile":
+        config, path, _raw = _leave_submitting(launch, fake_cli, work_root)
+    else:
+        config = _config(fake_cli.binary, work_root)
+        path = _receipt(work_root, launch)
+    fake_cli.configure(reconcile_scenario)
+    pending_path = path.with_suffix(".pending")
+
+    real_replace = os.replace
+    real_fsync = os.fsync
+    real_unlink = os.unlink
+    real_open = os.open
+    state: dict[str, Any] = {
+        "unlinked_pending": False,
+        "post_unlink_fsync_failed": False,
+        "pending_snapshot": b"",
+    }
+
+    def tracked_unlink(target: str, **kwargs: Any) -> None:
+        if target == pending_path.name:
+            state["pending_snapshot"] = pending_path.read_bytes()
+        real_unlink(target, **kwargs)
+        if target == pending_path.name:
+            state["unlinked_pending"] = True
+
+    def failing_fsync(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode) and state["unlinked_pending"]:
+            state["post_unlink_fsync_failed"] = True
+            raise OSError(5, "I/O error")
+        real_fsync(fd)
+
+    def failing_replace(src: str, dst: str, **kwargs: Any) -> None:
+        if state["unlinked_pending"]:
+            raise OSError(5, "I/O error")
+        real_replace(src, dst, **kwargs)
+
+    def failing_open(target: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if state["unlinked_pending"] and (flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT)):
+            raise OSError(5, "I/O error")
+        return real_open(target, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", tracked_unlink)
+        patch.setattr(os, "fsync", failing_fsync)
+        patch.setattr(os, "replace", failing_replace)
+        patch.setattr(os, "open", failing_open)
+        with pytest.raises(RunnerOutage, match=r"\Agrok-send-receipt-write\Z") as info:
+            if operation == "reconcile":
+                GrokCliSender(config).reconcile(launch, now=NOW)
+            else:
+                GrokCliSender(config).send(launch, now=NOW)
+
+    exc = info.value
+    assert submission_uncertain(exc) is True
+    assert exc.__cause__ is None and exc.__context__ is None
+    assert state["unlinked_pending"] is True
+    assert state["post_unlink_fsync_failed"] is True
+    assert state["pending_snapshot"]
+    assert not list(path.parent.glob(".*.tmp"))
+    assert not pending_path.exists()
+    assert json.loads(path.read_bytes())["state"] == "launched"
+
+    reads_after_failure = len(fake_cli.reads())
+    assert len(fake_cli.invocations()) == 1
+    assert GrokCliSender(config).send(launch, now=NOW) == Launched(
+        agent_id="run-7292",
+        url="https://grok.x.ai/runs/run-7292",
+        adopted=True,
+    )
+    assert len(fake_cli.invocations()) == 1
+    assert len(fake_cli.reads()) == reads_after_failure
+
+    sibling_live = _lane(launch, lane_id="lane-sibling-live")
+    with pytest.raises(RunnerOutage, match=r"\Agrok-send-agent-already-bound\Z") as live_sib_info:
+        GrokCliSender(config).send(sibling_live, now=NOW)
+    assert submission_uncertain(live_sib_info.value) is True
+    assert json.loads(_receipt(work_root, sibling_live).read_bytes())["state"] == "submitting"
+
+    fake_cli.configure(
+        {
+            "stdout": json.dumps(_DEFAULT_REPLY),
+            "list_pages": {"": json.dumps({"runs": [_match_record(sibling_live, "run-7292")], "next_cursor": None})},
+            "get": json.dumps(_match_record(sibling_live, "run-7292", url="https://grok.x.ai/runs/run-7292")),
+        }
+    )
+    with pytest.raises(RunnerOutage, match=r"\Agrok-send-reconcile-not-listed\Z") as live_rec_info:
+        GrokCliSender(config).reconcile(sibling_live, now=NOW)
+    assert submission_uncertain(live_rec_info.value) is True
+
+    pending_path.write_bytes(state["pending_snapshot"])
+    pending_path.chmod(0o600)
+    invocations_before_replay = len(fake_cli.invocations())
+    reads_before_replay = len(fake_cli.reads())
+
+    with pytest.raises(RunnerOutage, match=r"\Agrok-send-submission-unresolved\Z") as replay_info:
+        GrokCliSender(config).send(launch, now=NOW)
+    assert submission_uncertain(replay_info.value) is True
+    assert len(fake_cli.invocations()) == invocations_before_replay
+    assert len(fake_cli.reads()) == reads_before_replay
+
+    sibling_replay = _lane(launch, lane_id="lane-sibling-replay")
+    fake_cli.configure(reconcile_scenario)
+    with pytest.raises(RunnerOutage, match=r"\Agrok-send-agent-already-bound\Z") as replay_sib_info:
+        GrokCliSender(config).send(sibling_replay, now=NOW)
+    assert submission_uncertain(replay_sib_info.value) is True
+    assert json.loads(_receipt(work_root, sibling_replay).read_bytes())["state"] == "submitting"
+
+    fake_cli.configure(
+        {
+            "stdout": json.dumps(_DEFAULT_REPLY),
+            "list_pages": {
+                "": json.dumps({"runs": [_match_record(sibling_replay, "run-7292")], "next_cursor": None})
+            },
+            "get": json.dumps(_match_record(sibling_replay, "run-7292", url="https://grok.x.ai/runs/run-7292")),
+        }
+    )
+    with pytest.raises(RunnerOutage, match=r"\Agrok-send-reconcile-not-listed\Z") as replay_rec_info:
+        GrokCliSender(config).reconcile(sibling_replay, now=NOW)
+    assert submission_uncertain(replay_rec_info.value) is True
+
+    sibling_distinct = _lane(launch, lane_id="lane-sibling-replay-distinct")
+    fake_cli.configure({"stdout": json.dumps({"id": "run-7293", "url": "https://grok.x.ai/runs/run-7293"})})
+    assert GrokCliSender(config).send(sibling_distinct, now=NOW) == Launched(
+        agent_id="run-7293",
+        url="https://grok.x.ai/runs/run-7293",
+        adopted=False,
+    )
+
+    fake_cli.configure(reconcile_scenario)
+    reads_before_reconcile = len(fake_cli.reads())
+    adopted = GrokCliSender(config).reconcile(launch, now=NOW)
+    assert adopted == Launched(agent_id="run-7292", url="https://grok.x.ai/runs/run-7292", adopted=True)
+    assert len(fake_cli.reads()) == reads_before_reconcile + 2
+    assert json.loads(path.read_bytes())["reconciled"] is True
+    assert not pending_path.exists()
+    assert GrokCliSender(config).send(launch, now=NOW) == adopted
+    assert len(fake_cli.reads()) == reads_before_reconcile + 2
+
+
+@pytest.mark.parametrize("operation", ["send", "reconcile"])
+def test_pending_receipt_preserves_uncertainty_on_json_lstat_io_error(
+    operation: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launch = _plan(git_fixture, profile_fixture)
+    match = _match_record(launch, "run-7292")
+    get_reply = _match_record(launch, "run-7292", url="https://grok.x.ai/runs/run-7292")
+    config, path, _raw = _leave_submitting(launch, fake_cli, work_root)
+    fake_cli.configure(
+        {
+            "stdout": json.dumps(_DEFAULT_REPLY),
+            "list_pages": {"": json.dumps({"runs": [match], "next_cursor": None})},
+            "get": json.dumps(get_reply),
+        }
+    )
+
+    real_replace = os.replace
+    real_fsync = os.fsync
+    replaced = {"done": False}
+
+    def tracked_replace(src: str, dst: str, **kwargs: Any) -> None:
+        if replaced["done"] and dst == path.name:
+            raise OSError(5, "I/O error")
+        is_upgrade = dst == path.name and path.exists()
+        real_replace(src, dst, **kwargs)
+        if is_upgrade:
+            replaced["done"] = True
+
+    def failing_fsync(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode) and replaced["done"]:
+            raise OSError(5, "I/O error")
+        real_fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", tracked_replace)
+        patch.setattr(os, "fsync", failing_fsync)
+        with pytest.raises(RunnerOutage, match=r"\Agrok-send-receipt-write\Z"):
+            GrokCliSender(config).reconcile(launch, now=NOW)
+
+    assert path.with_suffix(".pending").exists()
+    assert json.loads(path.read_bytes())["state"] == "launched"
+    reads_before = len(fake_cli.reads())
+
+    real_lstat = os.lstat
+
+    def failing_json_lstat(target: Any, **kwargs: Any) -> os.stat_result:
+        if target == path.name:
+            raise OSError(5, "I/O error")
+        return real_lstat(target, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "lstat", failing_json_lstat)
+        with pytest.raises(RunnerOutage, match=r"\Agrok-send-receipt-unreadable\Z") as info:
+            if operation == "send":
+                GrokCliSender(config).send(launch, now=NOW)
+            else:
+                GrokCliSender(config).reconcile(launch, now=NOW)
+
+    exc = info.value
+    assert submission_uncertain(exc) is True
+    assert exc.__cause__ is None and exc.__context__ is None
+    assert len(fake_cli.invocations()) == 1
+    assert len(fake_cli.reads()) == reads_before
+
+    stashed = path.rename(tmp_path / f"{operation}-{path.name}")
+    path.symlink_to(stashed)
+    with pytest.raises(LaunchFailed, match=r"\Agrok-cli state: unsafe path\Z") as unsafe_info:
+        if operation == "send":
+            GrokCliSender(config).send(launch, now=NOW)
+        else:
+            GrokCliSender(config).reconcile(launch, now=NOW)
+    assert submission_uncertain(unsafe_info.value) is False
+    path.unlink()
+    stashed.rename(path)
+
+    with pytest.raises(RunnerOutage, match=r"\Agrok-send-submission-unresolved\Z") as unresolved_info:
+        GrokCliSender(config).send(launch, now=NOW)
+    assert submission_uncertain(unresolved_info.value) is True
+    assert GrokCliSender(config).reconcile(launch, now=NOW) == Launched(
+        agent_id="run-7292",
+        url="https://grok.x.ai/runs/run-7292",
+        adopted=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "same-page-conflict-after-match",
+        "same-page-conflict-before-match",
+        "cross-page-conflict",
+        "missing-fields-conflict",
+        "url-conflict",
+        "duplicate-matching-id",
+        "unrelated-id-contradiction",
+    ],
+)
+def test_reconcile_rejects_contradictory_listing_records_for_same_id(
+    case: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+) -> None:
+    launch = _plan(git_fixture, profile_fixture)
+    config, path, raw_before = _leave_submitting(launch, fake_cli, work_root)
+    match = _match_record(launch, "run-7292")
+    get_reply = _match_record(launch, "run-7292", url="https://grok.x.ai/runs/run-7292")
+
+    if case == "same-page-conflict-after-match":
+        pages = {"": json.dumps({"runs": [match, dict(match, lane_id="other-lane")], "next_cursor": None})}
+    elif case == "same-page-conflict-before-match":
+        pages = {"": json.dumps({"runs": [dict(match, lane_id="other-lane"), match], "next_cursor": None})}
+    elif case == "cross-page-conflict":
+        pages = {
+            "": json.dumps({"runs": [match], "next_cursor": "page-2"}),
+            "page-2": json.dumps({"runs": [dict(match, account="other-account")], "next_cursor": None}),
+        }
+    elif case == "missing-fields-conflict":
+        pages = {"": json.dumps({"runs": [match, {"id": "run-7292"}], "next_cursor": None})}
+    elif case == "url-conflict":
+        pages = {
+            "": json.dumps(
+                {
+                    "runs": [
+                        dict(match, url="https://grok.x.ai/runs/run-7292"),
+                        dict(match, url="https://grok.x.ai/runs/other"),
+                    ],
+                    "next_cursor": None,
+                }
+            )
+        }
+    elif case == "duplicate-matching-id":
+        pages = {"": json.dumps({"runs": [match, dict(match)], "next_cursor": None})}
+    else:
+        pages = {
+            "": json.dumps(
+                {
+                    "runs": [
+                        match,
+                        {"id": "run-other", "lane_id": "lane-x"},
+                        {"id": "run-other", "lane_id": "lane-y"},
+                    ],
+                    "next_cursor": None,
+                }
+            )
+        }
+
+    fake_cli.configure({"list_pages": pages, "get": json.dumps(get_reply)})
+    with pytest.raises(RunnerOutage, match=r"\Agrok-send-reconcile-ambiguous\Z") as info:
+        GrokCliSender(config).reconcile(launch, now=NOW)
+    exc = info.value
+    assert submission_uncertain(exc) is True
+    assert exc.__cause__ is None and exc.__context__ is None
+    assert path.read_bytes() == raw_before
+    assert all(item["argv"][1:3] != ["cloud", "get"] for item in fake_cli.reads())
+    assert len(fake_cli.invocations()) == 1
+
+
+def test_reconcile_allows_other_lane_with_distinct_run_id(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+) -> None:
+    launch = _plan(git_fixture, profile_fixture)
+    config, path, _raw = _leave_submitting(launch, fake_cli, work_root)
+    match = _match_record(launch, "run-7292")
+    other = _match_record(launch, "run-other", lane_id="other-lane")
+    get_reply = _match_record(launch, "run-7292", url="https://grok.x.ai/runs/run-7292")
+    fake_cli.configure(
+        {
+            "list_pages": {"": json.dumps({"runs": [match, other], "next_cursor": None})},
+            "get": json.dumps(get_reply),
+        }
+    )
+
+    reconciled = GrokCliSender(config).reconcile(launch, now=NOW)
+    assert reconciled == Launched(agent_id="run-7292", url="https://grok.x.ai/runs/run-7292", adopted=True)
+    assert json.loads(path.read_bytes())["reconciled"] is True
+
+
+def test_reconcile_excludes_run_claimed_concurrently_by_sibling_send(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+) -> None:
+    launch_a = _plan(git_fixture, profile_fixture)
+    launch_b = _lane(launch_a, lane_id="lane-b-sibling")
+    config, path_a, raw_a = _leave_submitting(launch_a, fake_cli, work_root)
+    match_a = _match_record(launch_a, "run-7292")
+    get_a = _match_record(launch_a, "run-7292", url="https://grok.x.ai/runs/run-7292")
+    fake_cli.configure(
+        {
+            "stdout": json.dumps(_DEFAULT_REPLY),
+            "list_pages": {"": json.dumps({"runs": [match_a], "next_cursor": None})},
+            "get": json.dumps(get_a),
+            "get_sleep": 0.8,
+        }
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reconcile_future = pool.submit(GrokCliSender(config).reconcile, launch_a, now=NOW)
+        deadline = time.monotonic() + 5.0
+        while not any(item["argv"][1:3] == ["cloud", "get"] for item in fake_cli.reads()):
+            assert not reconcile_future.done() and time.monotonic() < deadline
+            time.sleep(0.01)
+        sent_b = GrokCliSender(config).send(launch_b, now=NOW)
+        assert not reconcile_future.done()
+        with pytest.raises(RunnerOutage, match=r"\Agrok-send-reconcile-not-listed\Z") as info:
+            reconcile_future.result()
+
+    exc = info.value
+    assert submission_uncertain(exc) is True
+    assert exc.__cause__ is None and exc.__context__ is None
+    assert sent_b == Launched(agent_id="run-7292", url="https://grok.x.ai/runs/run-7292", adopted=False)
+    assert json.loads(_receipt(work_root, launch_b).read_bytes())["agent_id"] == "run-7292"
+    assert path_a.read_bytes() == raw_a
+
+
+def test_send_refuses_agent_id_already_bound_to_sibling_and_allows_distinct_id(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+) -> None:
+    launch_a = _plan(git_fixture, profile_fixture)
+    launch_b = _lane(launch_a, lane_id="lane-b-conflict")
+    launch_c = _lane(launch_a, lane_id="lane-c-distinct")
+    config = _config(fake_cli.binary, work_root)
+    fake_cli.configure({"stdout": json.dumps(_DEFAULT_REPLY)})
+
+    sent_a = GrokCliSender(config).send(launch_a, now=NOW)
+    assert sent_a == Launched(agent_id="run-7292", url="https://grok.x.ai/runs/run-7292", adopted=False)
+
+    with pytest.raises(RunnerOutage, match=r"\Agrok-send-agent-already-bound\Z") as info:
+        GrokCliSender(config).send(launch_b, now=NOW)
+    exc = info.value
+    assert submission_uncertain(exc) is True
+    assert exc.__cause__ is None and exc.__context__ is None
+    assert json.loads(_receipt(work_root, launch_b).read_bytes())["state"] == "submitting"
+
+    fake_cli.configure({"stdout": json.dumps({"id": "run-7293", "url": "https://grok.x.ai/runs/run-7293"})})
+    sent_c = GrokCliSender(config).send(launch_c, now=NOW)
+    assert sent_c == Launched(agent_id="run-7293", url="https://grok.x.ai/runs/run-7293", adopted=False)
+    assert json.loads(_receipt(work_root, launch_c).read_bytes())["agent_id"] == "run-7293"
+
+
+def test_concurrent_reconcile_and_send_with_distinct_ids_both_succeed(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+) -> None:
+    launch_a = _plan(git_fixture, profile_fixture)
+    launch_b = _lane(launch_a, lane_id="lane-b-distinct")
+    config, path_a, _raw_a = _leave_submitting(launch_a, fake_cli, work_root)
+    match_a = _match_record(launch_a, "run-7292")
+    get_a = _match_record(launch_a, "run-7292", url="https://grok.x.ai/runs/run-7292")
+    fake_cli.configure(
+        {
+            "stdout": json.dumps({"id": "run-7293", "url": "https://grok.x.ai/runs/run-7293"}),
+            "list_pages": {"": json.dumps({"runs": [match_a], "next_cursor": None})},
+            "get": json.dumps(get_a),
+            "get_sleep": 0.6,
+        }
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reconcile_future = pool.submit(GrokCliSender(config).reconcile, launch_a, now=NOW)
+        deadline = time.monotonic() + 5.0
+        while not any(item["argv"][1:3] == ["cloud", "get"] for item in fake_cli.reads()):
+            assert not reconcile_future.done() and time.monotonic() < deadline
+            time.sleep(0.01)
+        sent_b = GrokCliSender(config).send(launch_b, now=NOW)
+        reconciled_a = reconcile_future.result()
+
+    assert sent_b == Launched(agent_id="run-7293", url="https://grok.x.ai/runs/run-7293", adopted=False)
+    assert reconciled_a == Launched(agent_id="run-7292", url="https://grok.x.ai/runs/run-7292", adopted=True)
+    assert json.loads(path_a.read_bytes())["agent_id"] == "run-7292"
+    assert json.loads(_receipt(work_root, launch_b).read_bytes())["agent_id"] == "run-7293"
+
+
+def test_concurrent_sends_returning_same_agent_id_commit_only_one(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+) -> None:
+    launch_a = _plan(git_fixture, profile_fixture)
+    launch_b = _lane(launch_a, lane_id="lane-b-race")
+    config = _config(fake_cli.binary, work_root)
+    fake_cli.configure({"stdout": json.dumps(_DEFAULT_REPLY), "sleep": 0.15})
+
+    def attempt(launch: LaunchPlan) -> Launched | RunnerOutage:
+        try:
+            return GrokCliSender(config).send(launch, now=NOW)
+        except RunnerOutage as exc:
+            return exc
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(attempt, launch_a), pool.submit(attempt, launch_b)]
+        results = [future.result() for future in futures]
+
+    winners = [res for res in results if isinstance(res, Launched)]
+    losers = [res for res in results if isinstance(res, RunnerOutage)]
+    assert winners == [Launched(agent_id="run-7292", url="https://grok.x.ai/runs/run-7292", adopted=False)]
+    assert len(losers) == 1
+    assert str(losers[0]) == "grok-send-agent-already-bound"
+    assert submission_uncertain(losers[0]) is True
+    states = sorted(json.loads(_receipt(work_root, item).read_bytes())["state"] for item in (launch_a, launch_b))
+    assert states == ["launched", "submitting"]
