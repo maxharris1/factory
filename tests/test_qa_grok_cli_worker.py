@@ -21,11 +21,13 @@ from lib.qa_runners.grok_cli import (
     ReadinessDecision,
     ServedProfileProof,
     UnattendedCancellationProof,
+    evaluate_production_readiness,
     evaluate_versioned_contract,
     resolve_pin,
     verify_proof_bundle,
 )
-from lib.qa_runners.grok_cli_accounts import EXCLUSION_CODES, REASONS, Candidate
+from lib.qa_runners import grok_cli
+from lib.qa_runners.grok_cli_accounts import EXCLUSION_CODES, REASONS, Candidate, Selection
 from lib.qa_runners.grok_cli_contract import (
     PINNED_CLI_VERSION,
     SAFE_REPLY_METHODS,
@@ -36,6 +38,9 @@ from lib.qa_runners.grok_cli_contract import (
     ContractDecision,
     HelpFixtures,
     ListingObservation,
+    PagingEvidence,
+    PrivateDeliveryEvidence,
+    RemoteTerminalEvidence,
     SafeReplyEvidence,
     WorkerConsumerDecision,
     capability_matrix,
@@ -46,8 +51,13 @@ from lib.qa_runners.grok_cli_contract import (
 from lib.qa_runners.grok_cli_help import capability_matrix_from_help
 from lib.qa_runners.grok_cli_plan import CheckoutSpec, ChildProfile, LaunchPlan, PinRequest, Refusal
 from lib.qa_trial_profiles import ExecutionReceipt, environment_fingerprint
+from lib.qa_runners.pool import AccountState
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
+from tests.test_qa_grok_cli_accounts import Evidence, _candidate, _reader
 from tests.test_qa_grok_cli_help import CLAP_CLOUD_HELP, CLAP_GET_HELP, CLAP_LIST_HELP, CLAP_SEND_HELP
+from tests.test_qa_grok_cli_plan import ACCOUNT, NOW, _proof, _row
+from tests.test_qa_grok_cli_plan import git_calls as git_calls
+from tests.test_qa_grok_cli_plan import git_fixture as git_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = ROOT / "lib/qa_runners/grok_cli.py"
@@ -541,21 +551,22 @@ def _bound_bundle(
     receipt_source: str = "provider",
     receipt_effort: str | None = None,
     pilot_report: object = None,
+    now: int = _BOUND_NOW,
 ) -> ProductionProofBundle:
     t = plan or _bound_plan()
     fp, digest = t.environment_fingerprint, "a" * 64
-    receipt = ExecutionReceipt(receipt_source, "attempt-1", "cursor-cloud", fp, t.lane.model, receipt_effort, _BOUND_NOW - 5)
+    receipt = ExecutionReceipt(receipt_source, "attempt-1", "cursor-cloud", fp, t.lane.model, receipt_effort, now - 5)
     return ProductionProofBundle(
-        billing=BillingProof(t.account, t.head, fp, _BOUND_NOW, True, "included", 0, 0, attempt_id="attempt-1"),
-        served_profile=ServedProfileProof(t.account, t.head, fp, _BOUND_NOW, "attempt-1", _BOUND_NOW - 10, (receipt,)),
+        billing=BillingProof(t.account, t.head, fp, now, True, "included", 0, 0, attempt_id="attempt-1"),
+        served_profile=ServedProfileProof(t.account, t.head, fp, now, "attempt-1", now - 10, (receipt,)),
         private_collection=PrivateCollectionProof(
-            t.account, t.head, fp, _BOUND_NOW, digest, digest, True, True, attempt_id="attempt-1",
+            t.account, t.head, fp, now, digest, digest, True, True, attempt_id="attempt-1",
         ),
         one_send_recovery=OneSendRecoveryProof(
-            t.account, t.head, fp, _BOUND_NOW, False, False, True,
+            t.account, t.head, fp, now, False, False, True,
             ListingObservation(limit=None, status_filter=None, truncated=False, paged=True, exhausted=True),
         ),
-        unattended_cancellation=UnattendedCancellationProof(t.account, t.head, fp, _BOUND_NOW, True, True, False),
+        unattended_cancellation=UnattendedCancellationProof(t.account, t.head, fp, now, True, True, False),
         pilot_report=pilot_report,
     )
 
@@ -793,3 +804,294 @@ def test_proof_bundle_verdict_invariants() -> None:
         with pytest.raises(ValueError) as exc_info:
             ProofBundleVerdict(*args)
         assert marker not in str(exc_info.value)
+
+
+_READY_FP = environment_fingerprint("grok-cli", "factory-qa")
+_READY_BRIEF = "READINESS_BRIEF_MARKER_7439"
+_PINNED_PARAMS = (("effort", "high"), ("speed", "fast"))
+
+
+@pytest.fixture
+def ready(tmp_path: Path, git_fixture: CheckoutSpec) -> Any:
+    def build(
+        model: str | None = "grok-4.7",
+        model_params: tuple[tuple[str, str], ...] = (),
+        *,
+        operator_pin: PinRequest | None = None,
+        proof: dict[str, object] | None = None,
+    ) -> tuple[Lane, ProductionOptIn]:
+        lane = Lane(
+            lane_id="lane-7439", brief=_READY_BRIEF, repo="maxharris1/factory", base_ref="main",
+            environment_name="factory-qa", model=model,
+            commits=(git_fixture.head, git_fixture.trusted_base), model_params=model_params,
+        )
+        pin = resolve_pin(lane, approved_models=frozenset({"grok-4.7"}), operator_pin=operator_pin)
+        assert isinstance(pin, PinRequest)
+        inputs = synthetic_compatible_contract_inputs(pin=pin)
+        candidate = _candidate(tmp_path / "account", ACCOUNT)
+        if proof is not None:
+            candidate = replace(candidate, proof=proof)
+        evidence = Evidence()
+        evidence.enroll(candidate, "login-7439")
+        params = tuple(sorted((name, value) for name, value in (("effort", pin.effort), ("speed", pin.speed)) if value))
+        scope = replace(
+            _bound_plan(model_params=params), account=ACCOUNT, head=git_fixture.head, environment_fingerprint=_READY_FP
+        )
+        receipt_effort = ",".join(f"{name}={value}" for name, value in params) or None
+        bundle = _bound_bundle(
+            scope, receipt_source="independent" if params else "provider", receipt_effort=receipt_effort, now=NOW
+        )
+        opt_in = ProductionOptIn(
+            enabled=True, approved_models=frozenset({"grok-4.7"}), cli_version=inputs.expected_cli_version,
+            help_fixtures=inputs.help, candidates=(candidate,), checkout=git_fixture, environ={},
+            evidence=evidence, states=_reader(**{ACCOUNT: AccountState()}), operator_pin=operator_pin,
+            capability_evidence=inputs.evidence, proof_bundle=bundle, max_age_seconds=_BOUND_MAX_AGE,
+        )
+        return lane, opt_in
+
+    return build
+
+
+def _refusal(decision: ReadinessDecision) -> tuple[bool, str | None, str | None]:
+    assert decision.launch_plan is None
+    return decision.allowed, decision.first_missing_proof, decision.refusal_code
+
+
+@pytest.mark.parametrize(
+    ("model", "model_params", "operator_pin", "expected_pin"),
+    [
+        pytest.param("grok-4.7", _PINNED_PARAMS, None, PinRequest("grok-4.7", "high", "fast"), id="project-pin"),
+        pytest.param(
+            "grok-4.7", _PINNED_PARAMS[::-1], None, PinRequest("grok-4.7", "high", "fast"), id="project-pin-reversed"
+        ),
+        pytest.param(None, (), OPERATOR_PIN, OPERATOR_PIN, id="operator-pin-for-null-model"),
+        pytest.param("grok-4.7", (), None, PinRequest("grok-4.7"), id="bare-pin"),
+    ],
+)
+def test_readiness_allows_synthetic_baseline(
+    ready: Any, git_fixture: CheckoutSpec, model: str | None, model_params: Any, operator_pin: Any, expected_pin: Any
+) -> None:
+    lane, opt_in = ready(model, model_params, operator_pin=operator_pin)
+    decision = evaluate_production_readiness(lane, opt_in, now=NOW)
+    assert decision.allowed is True and decision.first_missing_proof is None and decision.refusal_code is None
+    assert decision.resolved_pin == expected_pin
+    assert decision.launch_plan is not None
+    assert decision.launch_plan.account == ACCOUNT
+    assert decision.launch_plan.head == git_fixture.head
+    assert decision.launch_plan.environment_fingerprint == _READY_FP
+    assert decision.launch_plan.lane.model == "grok-4.7"
+    assert decision.consumer_decision == WorkerConsumerDecision(True, "compatible", ())
+    assert decision.contract_decision is not None and decision.contract_decision.launch_authorized is False
+    assert decision.consumer_decision.launch_authorized is False
+    assert "grok-cli" not in registered()
+
+
+@pytest.mark.parametrize(
+    ("mutate", "now", "expected_code"),
+    [
+        pytest.param(lambda o: replace(o, enabled=False), NOW, "opt-in-disabled", id="disabled"),
+        pytest.param(lambda o: replace(o, enabled=1), NOW, "opt-in-disabled", id="truthy-not-true"),
+        pytest.param(lambda o: object(), NOW, "invalid-opt-in", id="not-an-opt-in"),
+        pytest.param(lambda o: {"enabled": True}, NOW, "invalid-opt-in", id="mapping-opt-in"),
+        pytest.param(lambda o: replace(o, candidates=iter(o.candidates)), NOW, "invalid-opt-in", id="candidates"),
+        pytest.param(lambda o: replace(o, environ="PATH=/bin"), NOW, "invalid-opt-in", id="environ"),
+        pytest.param(lambda o: replace(o, cli_version=None), NOW, "invalid-opt-in", id="cli-version"),
+        pytest.param(lambda o: o, True, "invalid-clock", id="bool-now"),
+        pytest.param(lambda o: o, float("nan"), "invalid-clock", id="nan-now"),
+        pytest.param(lambda o: o, -1, "invalid-clock", id="negative-now"),
+        pytest.param(lambda o: replace(o, max_age_seconds=float("inf")), NOW, "invalid-clock", id="infinite-max-age"),
+        pytest.param(lambda o: replace(o, max_age_seconds=-1), NOW, "invalid-clock", id="negative-max-age"),
+    ],
+)
+def test_readiness_refuses_untrusted_opt_in(ready: Any, mutate: Any, now: object, expected_code: str) -> None:
+    lane, opt_in = ready()
+    decision = evaluate_production_readiness(lane, mutate(opt_in), now=now)
+    assert _refusal(decision) == (False, "trusted-opt-in", expected_code)
+    assert decision.resolved_pin is None and decision.contract_decision is None
+
+
+def test_readiness_refuses_pilot_pass_alone(ready: Any) -> None:
+    lane, opt_in = ready()
+    audit = {"transport": "direct-cli", "pilot": "verified", "automatic_cutover": "blocked"}
+    assert _refusal(evaluate_production_readiness(lane, audit, now=NOW)) == (False, "trusted-opt-in", "pilot-pass-only")
+    pilot_only = replace(opt_in, proof_bundle=ProductionProofBundle(pilot_report=audit))
+    decision = evaluate_production_readiness(lane, pilot_only, now=NOW)
+    assert _refusal(decision) == (False, "settled-zero-paid-billing", "pilot-pass-only")
+
+
+def _evidence_for(version: str) -> CapabilityEvidence:
+    return CapabilityEvidence(
+        cli_version=version,
+        private_delivery=PrivateDeliveryEvidence(version, True, "stdin-isolation-probe"),
+        remote_terminal_confirmation=RemoteTerminalEvidence(version, True, "remote-terminal-state-probe", "stop"),
+        safe_reply_interpretation=SafeReplyEvidence(version, True, "structured-format-schema-probe"),
+        paging=PagingEvidence(version, True, "cursor-exhaustion-probe"),
+    )
+
+
+@pytest.mark.parametrize(
+    "help_fixtures",
+    [pytest.param(_clap_help(), id="clap"), pytest.param(grok_cli_2_0_25_help(), id="legacy")],
+)
+def test_readiness_refuses_2_0_25_help_only(ready: Any, help_fixtures: HelpFixtures) -> None:
+    lane, opt_in = ready()
+    opt_in = replace(
+        opt_in, help_fixtures=help_fixtures, cli_version=PINNED_CLI_VERSION,
+        capability_evidence=_evidence_for(PINNED_CLI_VERSION),
+    )
+    decision = evaluate_production_readiness(lane, opt_in, now=NOW)
+    assert _refusal(decision) == (False, "cli-contract", "contract-unverified")
+    contract = decision.contract_decision
+    assert contract is not None and contract.status == "unverified"
+    assert {"missing-unattended-stop", "unproved-private-input", "unsupported-paging"} <= set(contract.reasons)
+    assert decision.resolved_pin == PinRequest("grok-4.7")
+
+
+def _without_effort_flag(lane: Lane, opt_in: ProductionOptIn) -> tuple[Lane, ProductionOptIn]:
+    send = opt_in.help_fixtures.send.replace("  --effort <level>  reasoning effort\n", "")
+    assert send != opt_in.help_fixtures.send
+    return lane, replace(opt_in, help_fixtures=replace(opt_in.help_fixtures, send=send))
+
+
+_REAL_SELECT = grok_cli.select
+
+
+def _drifted_select(**changes: str) -> Any:
+    def select(*args: Any, **kwargs: Any) -> Selection:
+        result = _REAL_SELECT(*args, **kwargs)
+        assert isinstance(result, Selection)
+        return replace(result, plan=replace(result.plan, **changes))
+    return select
+
+
+def _with_proof(opt_in: ProductionOptIn, slot: str, **changes: Any) -> ProductionOptIn:
+    assert opt_in.proof_bundle is not None
+    return replace(opt_in, proof_bundle=_replace_slot(opt_in.proof_bundle, slot, **changes))
+
+
+@pytest.mark.parametrize(
+    ("build", "mutate", "expected"),
+    [
+        pytest.param(
+            {}, lambda lane, o: (replace(lane, model="grok-auto"), o), ("explicit-grok-pin", "auto"), id="auto-pin",
+        ),
+        pytest.param(
+            {}, lambda lane, o: (replace(lane, model="gpt-5"), o), ("explicit-grok-pin", "non-grok"), id="non-grok-pin",
+        ),
+        pytest.param(
+            {}, lambda lane, o: (replace(lane, model="grok-9"), o), ("explicit-grok-pin", "unknown"),
+            id="unapproved-pin",
+        ),
+        pytest.param(
+            {}, lambda lane, o: (replace(lane, model=None), o), ("explicit-grok-pin", "missing-pin"),
+            id="null-model-no-operator-pin",
+        ),
+        pytest.param(
+            {}, lambda lane, o: (lane, replace(o, help_fixtures=_clap_help("2.0.26"))),
+            ("cli-contract", "contract-unverified"), id="unverified-help",
+        ),
+        pytest.param(
+            {"model_params": _PINNED_PARAMS}, _without_effort_flag,
+            ("cli-contract", "contract-incompatible"), id="effort-not-in-help",
+        ),
+        pytest.param(
+            {}, lambda lane, o: (replace(lane, environment_name="other-env"), o),
+            ("revision-and-environment", "environment-mismatch"), id="wrong-environment",
+        ),
+        pytest.param(
+            {}, lambda lane, o: (lane, replace(o, checkout=None)),
+            ("revision-and-environment", "missing-checkout"), id="missing-checkout",
+        ),
+        pytest.param(
+            {}, lambda lane, o: (replace(lane, commits=lane.commits[:1]), o),
+            ("revision-and-environment", "lane-commits-mismatch"), id="partial-commits",
+        ),
+        pytest.param(
+            {}, lambda lane, o: (replace(lane, commits=()), o),
+            ("revision-and-environment", "lane-commits-mismatch"), id="no-commits",
+        ),
+        pytest.param(
+            {}, lambda lane, o: (replace(lane, brief=""), o),
+            ("revision-and-environment", "invalid-target"), id="empty-brief",
+        ),
+        pytest.param(
+            {"proof": _proof(paid_credits_blocked=False)}, None,
+            ("included-only-protection", "spend-unprotected"), id="paid-credits-not-blocked",
+        ),
+        pytest.param(
+            {"proof": _proof(listing=[_row(included=False)])}, None,
+            ("included-only-protection", "not-included"), id="model-not-included",
+        ),
+        pytest.param(
+            {}, lambda lane, o: (lane, replace(o, candidates=())),
+            ("included-only-protection", "no-candidates"), id="no-candidates",
+        ),
+        pytest.param(
+            {}, lambda lane, o: (lane, replace(o, states=None)),
+            ("included-only-protection", "missing-state"), id="no-account-state",
+        ),
+        pytest.param(
+            {}, lambda lane, o: (lane, _with_proof(o, "billing", paid_credit_debit=1)),
+            ("settled-zero-paid-billing", "billing-not-settled-zero"), id="paid-debit",
+        ),
+        pytest.param(
+            {}, lambda lane, o: (lane, _with_proof(o, "unattended_cancellation", attended_only=True)),
+            ("unattended-cancellation", "cancellation-unverified"), id="attended-only-cancel",
+        ),
+    ],
+)
+def test_readiness_refuses_first_missing_step(
+    ready: Any, build: dict[str, Any], mutate: Any, expected: tuple[str, str]
+) -> None:
+    lane, opt_in = ready(**build)
+    if mutate is not None:
+        lane, opt_in = mutate(lane, opt_in)
+    decision = evaluate_production_readiness(lane, opt_in, now=NOW)
+    assert _refusal(decision) == (False, *expected)
+    assert decision.consumer_decision is None
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        pytest.param({"head": "c" * 40}, id="head"),
+        pytest.param({"trusted_base": "c" * 40}, id="trusted-base"),
+        pytest.param({"environment_fingerprint": "other-fp"}, id="environment-fingerprint"),
+    ],
+)
+def test_readiness_refuses_plan_drift(ready: Any, monkeypatch: pytest.MonkeyPatch, changes: dict[str, str]) -> None:
+    lane, opt_in = ready()
+    monkeypatch.setattr(grok_cli, "select", _drifted_select(**changes))
+    decision = evaluate_production_readiness(lane, opt_in, now=NOW)
+    assert _refusal(decision) == (False, "included-only-protection", "plan-drift")
+
+
+def test_readiness_consumer_gate_refusal(ready: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    lane, opt_in = ready()
+    refused = WorkerConsumerDecision(False, "compatible", ("stop-unproved",))
+    monkeypatch.setattr(grok_cli, "consume_contract_decision", lambda *args, **kwargs: refused)
+    decision = evaluate_production_readiness(lane, opt_in, now=NOW)
+    assert _refusal(decision) == (False, "unattended-cancellation", "consumer-gate-refused")
+    assert decision.consumer_decision == refused
+
+
+def test_readiness_pipeline_is_redacted(ready: Any, git_fixture: CheckoutSpec) -> None:
+    lane, opt_in = ready(model_params=_PINNED_PARAMS)
+    profile = opt_in.candidates[0].profile
+    markers = (
+        _READY_BRIEF, str(git_fixture.checkout_dir), str(profile.home), str(profile.grok_home),
+        "read message from stdin", "PILOT_MARKER_7439",
+    )
+    decisions = (
+        evaluate_production_readiness(lane, opt_in, now=NOW),
+        evaluate_production_readiness(
+            lane, replace(opt_in, proof_bundle=ProductionProofBundle(pilot_report=markers[-1])), now=NOW
+        ),
+        evaluate_production_readiness(replace(lane, commits=()), opt_in, now=NOW),
+        evaluate_production_readiness(lane, {"pilot": markers[-1]}, now=NOW),
+    )
+    assert [d.allowed for d in decisions] == [True, False, False, False]
+    assert decisions[0].launch_plan is not None and decisions[0].launch_plan.lane.brief == _READY_BRIEF
+    for decision in decisions:
+        rendered = repr(decision)
+        assert all(marker not in rendered for marker in markers), rendered
