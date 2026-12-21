@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
@@ -631,3 +631,74 @@ def test_plan_refusal_codes_cover_planner():
     assert non_literal == 1
     assert PLAN_REFUSAL_CODES == literal_codes | gate_codes
     assert PLAN_REFUSAL_CODES <= EXCLUSION_CODES
+
+
+class _PartialSequence(Sequence[object]):
+    def __init__(self, items: Sequence[object], length: int, tail_error: Exception | None = None):
+        self._items = tuple(items)
+        self._length = length
+        self._tail_error = tail_error
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __getitem__(self, index: int) -> object:
+        if index < len(self._items):
+            return self._items[index]
+        if self._tail_error is not None and index == len(self._items):
+            raise self._tail_error
+        raise IndexError(index)
+
+
+@pytest.mark.parametrize("tail_error", [OSError("io failure"), None])
+def test_partial_binding_read_preserves_observed_alias_conflict(pair, tmp_path, git_fixture, tail_error):
+    a, b, evidence = pair
+    alias = replace(a, profile=b.profile)
+    evidence.enroll(alias, "login-b")
+    secret_error = type(tail_error)(f"path={tmp_path} account={ACCOUNT} login=login-b") if tail_error else None
+    fresh_binding = evidence.bindings["login-b"][0]
+    evidence.bindings["login-b"] = _PartialSequence([fresh_binding], 2, secret_error)
+    states = _reader(**{a.account: AccountState()})
+    expected = NoSelection("no-eligible-candidate", (("ambiguous-alias", 1), ("changed-sign-in", 1)))
+    for candidates in ([a, alias], [alias, a]):
+        result = _select(candidates, evidence, states, git_fixture)
+        assert result == expected
+        for private in (str(tmp_path), ACCOUNT, "login-a", "login-b", _digest(a.proof)):
+            assert private not in repr(result)
+
+    stale_binding = replace(fresh_binding, observed_at=NOW - 4000)
+    evidence.bindings["login-b"] = _PartialSequence([stale_binding], 2, secret_error)
+    selected = _select([a, alias], evidence, states, git_fixture)
+    assert isinstance(selected, Selection)
+    assert _accounts(selected) == [ACCOUNT]
+    assert selected.excluded == (("changed-sign-in", 1),)
+
+
+@pytest.mark.parametrize(("surface", "expected_code"), [
+    ("bindings_for", "changed-sign-in"),
+    ("login_for", "unbound"),
+])
+def test_incomplete_evidence_sequence_cannot_establish_eligibility(pair, git_fixture, surface, expected_code):
+    a, _, evidence = pair
+    key = measure_profile(a.profile)
+    assert isinstance(key, ProfileKey)
+    states = _reader(**{a.account: AccountState()})
+    if surface == "bindings_for":
+        existing = evidence.bindings["login-a"][0]
+        evidence.bindings["login-a"] = _PartialSequence([existing], 2)
+    else:
+        existing = evidence.logins[key][0]
+        evidence.logins[key] = _PartialSequence([existing], 2)
+
+    assert _select([a], evidence, states, git_fixture) == NoSelection("no-eligible-candidate", ((expected_code, 1),))
+
+    if surface == "bindings_for":
+        other = replace(existing, scope_digest=_digest(a.proof, repo="another/project"))
+        evidence.bindings["login-a"] = _PartialSequence([existing, other], 2)
+    else:
+        evidence.logins[key] = _PartialSequence([existing, existing], 2)
+
+    result = _select([a], evidence, states, git_fixture)
+    assert isinstance(result, Selection)
+    assert _accounts(result) == [ACCOUNT]
+    assert result.excluded == ()

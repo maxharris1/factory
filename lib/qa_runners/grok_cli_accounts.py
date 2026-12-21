@@ -163,8 +163,11 @@ def scope_digest(proof: Mapping[str, object], *, repo: str, environment_name: st
     return digest
 
 
-def _has_records(value: object) -> bool:
-    return isinstance(value, Sequence) and not isinstance(value, (str, bytes)) and bool(value)
+def _sequence_len(value: object) -> int | None:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        return None
+    length = len(value)
+    return length if length > 0 else None
 
 
 def _trimmed(value: object) -> bool:
@@ -187,12 +190,15 @@ def _collect_bindings(
         return Refusal("unbound")
     try:
         raw_records = login_for(key)
-        if not _has_records(raw_records):
+        declared_records = _sequence_len(raw_records)
+        if declared_records is None:
             return Refusal("unbound")
         records = tuple(raw_records)
+        if len(records) != declared_records or len(raw_records) != declared_records:
+            return Refusal("unbound")
     except Exception:
         return Refusal("unbound")
-    if not records or not all(
+    if not all(
         isinstance(r, LoginEvidence) and _trimmed(r.login) and type(r.observed_at) is int for r in records
     ):
         return Refusal("unbound")
@@ -204,23 +210,30 @@ def _collect_bindings(
         return Refusal("stale-binding")
 
     login = records[0].login
+    valid: list[LoginBinding] = []
+    observed = 0
     try:
         raw_bindings = bindings_for(login)
-        if not _has_records(raw_bindings):
+        declared_bindings = _sequence_len(raw_bindings)
+        if declared_bindings is None:
             return Refusal("changed-sign-in")
-        bindings = tuple(raw_bindings)
+        for binding in raw_bindings:
+            observed += 1
+            if (
+                isinstance(binding, LoginBinding)
+                and binding.login == login
+                and _trimmed(binding.account)
+                and _trimmed(binding.scope_digest)
+                and type(binding.observed_at) is int
+            ):
+                if _fresh(binding.observed_at, now, max_age):
+                    logins[binding.account].add(login)
+                valid.append(binding)
+        if observed != declared_bindings or len(raw_bindings) != declared_bindings:
+            return Refusal("changed-sign-in")
     except Exception:
         return Refusal("changed-sign-in")
-    if not bindings:
-        return Refusal("changed-sign-in")
-    valid = [
-        b for b in bindings if isinstance(b, LoginBinding) and b.login == login and _trimmed(b.account)
-        and _trimmed(b.scope_digest) and type(b.observed_at) is int
-    ]
-    for binding in valid:
-        if _fresh(binding.observed_at, now, max_age):
-            logins[binding.account].add(login)
-    if len(valid) != len(bindings):
+    if len(valid) != declared_bindings:
         return Refusal("changed-sign-in")
     return valid
 
@@ -305,7 +318,7 @@ def bind(
     admitted = []
     for result in verified:
         if len(logins[result.candidate.account]) > 1:
-            excluded[_bounded("ambiguous-alias")] += 1
+            excluded["ambiguous-alias"] += 1
         else:
             admitted.append(result)
     return BindResult(tuple(admitted), tuple(sorted(excluded.items())))
@@ -382,7 +395,7 @@ def select(
     unique: dict[str, BoundCandidate] = {}
     for item in bound.admitted:
         if item.login in unique:
-            excluded[_bounded("duplicate-login")] += 1
+            excluded["duplicate-login"] += 1
         else:
             unique[item.login] = item
 
@@ -407,7 +420,7 @@ def select(
     ranked = []
     for rank, result, key in planned:
         if _planned_profile(result) != key:
-            excluded[_bounded("swapped-profile")] += 1
+            excluded["swapped-profile"] += 1
         else:
             ranked.append((rank, result))
 
