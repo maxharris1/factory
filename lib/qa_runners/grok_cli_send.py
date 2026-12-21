@@ -72,11 +72,15 @@ _HELP_OPTION_RE = re.compile(
 )
 _HELP_OPTIONS_HEADER_RE = re.compile(r"(?i)(?:(?:global|send|cloud send)[ \t]+)?(?:options|flags):")
 _STDIN_LINK_RE = re.compile(
-    r"(?i)(?:^|[\s(,:])(?:'-'|\"-\"|`-`|-)\s+(?:to\s+read|reads?|for|means)\s+"
+    r"(?i)(?:(?:^|[\s(,:])(?:'-'|\"-\"|`-`)|\b(?:pass|use|give|specify|or)\s+-)\s+(?:to\s+read|reads?|for|means)\s+"
     r"(?:(?:it|the\s+message|message)\s+)?(?:from\s+)?(?:stdin|standard\s+input)\b"
 )
+_STDIN_ON_OMISSION_RE = re.compile(
+    r"(?i)\b(?:omit(?:s|ted|ting)?|absent|missing|if\s+not\s+(?:given|provided|set|specified|passed))\b"
+)
 _UNSUPPORTED_RE = re.compile(
-    r"(?i)\b(?:not|no|never|only|local|unsupported|deprecated|disabled|cannot|can't|won't|ignored?)\b"
+    r"(?i)\b(?:not|no|never|only|local|n/a|un(?:available|supported|implemented|used)|inapplicable|removed|obsolete"
+    r"|deprecated|disabled|cannot|can't|won't|ignored?)\b"
 )
 
 
@@ -473,8 +477,9 @@ def _parse_send_help(text: str) -> SendCapabilities:
 
     joined = {name: " ".join(desc) for name, desc in descriptions.items()}
     supported = {name: desc for name, desc in joined.items() if not _UNSUPPORTED_RE.search(desc)}
+    message = supported.get("message", "")
     return SendCapabilities(
-        stdin_message=bool(_STDIN_LINK_RE.search(supported.get("message", ""))),
+        stdin_message=bool(_STDIN_LINK_RE.search(message) and not _STDIN_ON_OMISSION_RE.search(message)),
         long_model="model" in supported,
         long_format="format" in supported,
         params=frozenset(SUPPORTED_CLI_PARAMS & supported.keys()),

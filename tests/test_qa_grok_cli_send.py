@@ -1031,6 +1031,31 @@ _HELP_REFUSALS: dict[str, tuple[str, bool, str]] = {
         False,
         _NO_FLAGS,
     ),
+    "dash-separator-stdin-if-omitted": (
+        _help(message="Message text - read from stdin if omitted"),
+        False,
+        _UNSUPPORTED,
+    ),
+    "quoted-dash-stdin-when-omitted": (
+        _help(message="Message text; '-' reads from stdin if the flag is omitted"),
+        False,
+        _UNSUPPORTED,
+    ),
+    "flag-declared-unavailable": (
+        _help(drop="speed") + "      --speed <SPEED>  Unavailable for cloud send\n",
+        True,
+        _NO_FLAGS,
+    ),
+    "flag-declared-unavailable-single-space": (
+        _help(drop="speed", extra=" --speed <SPEED> Unavailable for cloud send\n"),
+        True,
+        _NO_FLAGS,
+    ),
+    "flag-declared-not-applicable": (
+        _help(drop="speed") + "      --speed <SPEED>  N/A for cloud send\n",
+        True,
+        _NO_FLAGS,
+    ),
 }
 
 _PRIVATE_DELIVERY_CASES = [
@@ -1087,6 +1112,32 @@ def test_private_delivery_refused_before_send(
         while not _pid_dead(grandchild_pid) and time.monotonic() < deadline:
             time.sleep(0.02)
         assert _pid_dead(grandchild_pid)
+
+
+@pytest.mark.parametrize(
+    "help_text",
+    [
+        pytest.param(_help(message="Message text. Use - to read it from stdin"), id="bare-dash-after-verb"),
+        pytest.param(_help(message='Message text, or "-" for stdin'), id="double-quoted-dash"),
+        pytest.param(
+            _help(drop="speed") + "      --speed <SPEED>  Available for cloud send\n", id="speed-declared-available"
+        ),
+    ],
+)
+def test_private_delivery_accepts_linked_stdin_and_available_params(
+    help_text: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+) -> None:
+    fake_cli.configure({"help": help_text})
+    launch_plan = _plan(git_fixture, profile_fixture, PinRequest("grok-4.7", "high", "fast"))
+    sender = GrokCliSender(_config(fake_cli.binary, work_root))
+
+    assert sender.probe_send_capabilities(launch_plan, now=NOW) == SendCapabilities(
+        True, True, True, frozenset({"effort", "speed"})
+    )
 
 
 def test_private_delivery_accepts_wrapped_stdin_help(
