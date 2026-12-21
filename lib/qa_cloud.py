@@ -146,6 +146,8 @@ BUCKET_DELETES_PER_TICK = 20
 DEFAULT_MAX_CLOUD_LANES = 10
 LOCAL_DOCKER_RUNNER = "local-docker"
 CHECKOUT_STALL_SHADOW_ENV = "ORCH_QA_CHECKOUT_STALL_SHADOW"
+CHECKOUT_STALL_ENFORCE_ENV = "ORCH_QA_CHECKOUT_STALL_ENFORCE"
+CHECKOUT_STALL_STOP_UNCONFIRMED_PREFIX = "checkout-stall-stop-unconfirmed:"
 CHECKOUT_STALL_EVENT = "qa-checkout-stall"
 CHECKOUT_STALL_POLICY = qa_checkout_stall.StallPolicy(stale_after=60.0)
 _HEALTHY_HEARTBEAT_READ = ReadTally(listed=True)
@@ -2447,7 +2449,11 @@ class QaWorker:
         pending: list[tuple[LaneRow, _Close | None]] = []
         for row in self._lanes(detail.run_id):
             if row.state == "running":
-                if _unconfirmed_timeout_stop(row.reason) is None and row.reason != "timeout-no-result-intake":
+                if (
+                    _unconfirmed_timeout_stop(row.reason) is None
+                    and _unconfirmed_checkout_stall_stop(row.reason) is None
+                    and row.reason != "timeout-no-result-intake"
+                ):
                     self._owe_activity(row)
                 self._watch(plan, row, pending)
         if pending:
@@ -2941,9 +2947,14 @@ class QaWorker:
         trigger = row.reason
         if trigger != "ended-final-intake":
             unconfirmed = _unconfirmed_timeout_stop(trigger)
+            stall_stop = _unconfirmed_checkout_stall_stop(trigger)
             expired = self.queue.now() >= _deadline(plan, row)
             if unconfirmed is not None or trigger in FINAL_INTAKE or expired:
-                self._watch_timeout(plan, row, unconfirmed, pending)
+                previous = "unread" if stall_stop is not None and unconfirmed is None else unconfirmed
+                self._watch_timeout(plan, row, previous, pending)
+                return
+            if stall_stop is not None:
+                self._watch_checkout_stall_stop(plan, row, stall_stop, pending, first=False)
                 return
         try:
             if trigger not in FINAL_INTAKE:
@@ -2956,7 +2967,8 @@ class QaWorker:
                 if self._settle_intake(plan, row, found, release=True):
                     return
                 if not self._ended(row):
-                    self._shadow_checkout_stall(plan, row)
+                    if self._check_checkout_stall(plan, row, pending):
+                        return
                     self._poll_telemetry(plan, row)
                     return
                 if not self._release(row):
@@ -3064,12 +3076,18 @@ class QaWorker:
             self._incomplete_milestone_progress.pop(key, None)
         self._stall_shadow_state.pop(key, None)
 
-    def _stall_shadowed(self, plan: RunPlan, row: LaneRow) -> bool:
-        raw = self._environ().get(CHECKOUT_STALL_SHADOW_ENV)
+    def _stall_policy_enabled(self, env_name: str, plan: RunPlan, row: LaneRow) -> bool:
+        raw = self._environ().get(env_name)
         if not raw or row.runner != CHECKOUT_STALL_POLICY.runner or not self._progress_only():
             return False
         projects = {item.strip().lower() for item in raw.split(",") if item.strip()}
         return plan.repo.lower() in projects
+
+    def _stall_shadowed(self, plan: RunPlan, row: LaneRow) -> bool:
+        return self._stall_policy_enabled(CHECKOUT_STALL_SHADOW_ENV, plan, row)
+
+    def _stall_enforced(self, plan: RunPlan, row: LaneRow) -> bool:
+        return self._stall_policy_enabled(CHECKOUT_STALL_ENFORCE_ENV, plan, row)
 
     def _checkout_stall_input(self, plan: RunPlan, row: LaneRow) -> qa_checkout_stall.StallInput | None:
         recorder = self.progress
@@ -3091,11 +3109,17 @@ class QaWorker:
             cutoff = self.queue.now()
         if progress is None:
             return None
-        with self.queue.connect() as connection:
-            latest_row = connection.execute(
-                "SELECT MAX(attempt) FROM qa_lanes WHERE run_id = ? AND lane_no = ?",
-                (row.run_id, row.lane_no),
-            ).fetchone()
+        try:
+            with self.queue.connect() as connection:
+                latest_row = connection.execute(
+                    "SELECT MAX(attempt) FROM qa_lanes WHERE run_id = ? AND lane_no = ?",
+                    (row.run_id, row.lane_no),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            self.log(
+                f"qa lane {row.lane_no} of {row.run_id}: {CHECKOUT_STALL_EVENT} input unread: {type(exc).__name__}"
+            )
+            return None
         latest_attempt = None if latest_row is None else latest_row[0]
         if latest_attempt is None:
             return None
@@ -3111,18 +3135,14 @@ class QaWorker:
             heartbeat_record=heartbeat_record,
         )
 
-    def _shadow_checkout_stall(self, plan: RunPlan, row: LaneRow) -> None:
-        if not self._stall_shadowed(plan, row):
+    def _record_checkout_stall_event(
+        self, row: LaneRow, decision_kind: str, reason: str, observed: float | None, cutoff: float,
+    ) -> None:
+        pair = (decision_kind, reason)
+        key = (row.lane_id, row.attempt)
+        if key in self._stall_shadow_state and self._stall_shadow_state[key] == pair:
             return
         try:
-            item = self._checkout_stall_input(plan, row)
-            if item is None:
-                return
-            decision = qa_checkout_stall.evaluate(item, CHECKOUT_STALL_POLICY)
-            pair = (decision.decision, decision.reason)
-            key = (row.lane_id, row.attempt)
-            if key in self._stall_shadow_state and self._stall_shadow_state[key] == pair:
-                return
             with self.queue.connect() as connection:
                 if key not in self._stall_shadow_state:
                     self._stall_shadow_state[key] = _last_checkout_stall_shadow(
@@ -3130,18 +3150,175 @@ class QaWorker:
                     )
                     if self._stall_shadow_state[key] == pair:
                         return
-                observed = "unknown" if decision.observed is None else f"{int(decision.observed)}s"
+                observed_text = "unknown" if observed is None else f"{int(observed)}s"
                 detail = (
                     f"lane {row.lane_no} ({row.lane_id}) attempt {row.attempt}: "
-                    f"{decision.decision}:{decision.reason} observed={observed}"
+                    f"{decision_kind}:{reason} observed={observed_text}"
                 )
-                record_job_event(connection, row.job_id, CHECKOUT_STALL_EVENT, detail, item.cutoff)
+                record_job_event(connection, row.job_id, CHECKOUT_STALL_EVENT, detail, cutoff)
             self._stall_shadow_state[key] = pair
             self.log(detail)
         except sqlite3.Error as exc:
             self.log(
                 f"qa lane {row.lane_no} of {row.run_id}: {CHECKOUT_STALL_EVENT} not recorded: {type(exc).__name__}"
             )
+
+    def _evaluate_and_record_checkout_stall(
+        self, plan: RunPlan, row: LaneRow,
+    ) -> qa_checkout_stall.StallDecision | None:
+        item = self._checkout_stall_input(plan, row)
+        if item is None:
+            return None
+        decision = qa_checkout_stall.evaluate(item, CHECKOUT_STALL_POLICY)
+        self._record_checkout_stall_event(row, decision.decision, decision.reason, decision.observed, item.cutoff)
+        return decision
+
+    def _check_checkout_stall(
+        self, plan: RunPlan, row: LaneRow, pending: list[tuple[LaneRow, _Close | None]],
+    ) -> bool:
+        enforced = self._stall_enforced(plan, row)
+        if not enforced and not self._stall_shadowed(plan, row):
+            return False
+        item = self._checkout_stall_input(plan, row)
+        if item is None:
+            return False
+        decision = qa_checkout_stall.evaluate(item, CHECKOUT_STALL_POLICY)
+        if not enforced or decision.decision != "candidate":
+            self._record_checkout_stall_event(row, decision.decision, decision.reason, decision.observed, item.cutoff)
+            return False
+        outcome = self._probe_checkout_stall(plan, row, item, decision)
+        if outcome == "settled":
+            return True
+        if isinstance(outcome, tuple):
+            _, refreshed = outcome
+            observed_s = str(0 if refreshed.observed is None else int(refreshed.observed))
+            self._watch_checkout_stall_stop(plan, row, observed_s, pending, first=True)
+            return True
+        return False
+
+    def _probe_checkout_stall(
+        self,
+        plan: RunPlan,
+        row: LaneRow,
+        item: qa_checkout_stall.StallInput,
+        decision: qa_checkout_stall.StallDecision,
+    ) -> Literal["suppressed", "inconclusive", "settled"] | tuple[Literal["candidate"], qa_checkout_stall.StallDecision]:
+        if self.head is None:
+            return "inconclusive"
+        try:
+            current = self.head(plan.repo, plan.detail.pr)
+        except Exception as exc:
+            self.log(
+                f"qa lane {row.lane_no} of {row.run_id}: checkout-stall head check failed: {type(exc).__name__}"
+            )
+            return "inconclusive"
+        if not isinstance(current, str) or not current:
+            return "inconclusive"
+        if current != plan.detail.head:
+            self._record_checkout_stall_event(row, "suppressed", "head-changed", decision.observed, item.cutoff)
+            return "suppressed"
+
+        if not self._poll_progress(row, plan.repo):
+            self._evaluate_and_record_checkout_stall(plan, row)
+            return "inconclusive"
+
+        self._read_heartbeat(row, plan.repo)
+
+        try:
+            if verdict_checkpoint(
+                row.run_id, row.lane_no, row.commit, storage=self.storage(plan.repo), repo=plan.repo,
+                deadline=_deadline(plan, row),
+            ):
+                self._progress(row, Milestone.CHECKPOINT)
+                self._evaluate_and_record_checkout_stall(plan, row)
+                return "suppressed"
+        except (StorageError, EvidenceRefused) as exc:
+            self.log(
+                f"qa lane {row.lane_no} of {row.run_id}: checkout-stall checkpoint probe inconclusive: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            return "inconclusive"
+
+        try:
+            found = self._intake(plan, row)
+        except (StorageError, EvidenceRefused) as exc:
+            self.log(
+                f"qa lane {row.lane_no} of {row.run_id}: checkout-stall intake probe inconclusive: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            return "inconclusive"
+        if found is not None:
+            if self._settle_intake(plan, row, found, release=True):
+                return "settled"
+            self._evaluate_and_record_checkout_stall(plan, row)
+            return "suppressed"
+
+        if self.queue.now() >= _deadline(plan, row):
+            return "inconclusive"
+        refreshed = self._evaluate_and_record_checkout_stall(plan, row)
+        if refreshed is None:
+            return "inconclusive"
+        if refreshed.decision == "candidate":
+            return ("candidate", refreshed)
+        return "inconclusive" if refreshed.decision == "abstain" else "suppressed"
+
+    def _stop_for_checkout_stall(self, row: LaneRow, observed_s: str) -> bool:
+        repo = self._plans[row.run_id].repo
+        self._finish_telemetry(row)
+        self._mark_checkout_stall_stop_unconfirmed(row, observed_s)
+        self._note_provider_state(row)
+        before = self._read_stop_reply(row)
+        try:
+            self.runners[row.runner].stop(row.agent_id)
+        except Exception as exc:
+            self._record_stop_reply(row, before, self._read_stop_reply(row))
+            self._record_stop_unconfirmed(row, exc, repo=repo, attempts=1)
+            return False
+        self._record_stop_reply(row, before, self._read_stop_reply(row))
+        detail = f"lane {row.lane_no} ({row.lane_id}): checkout-stall"
+        with self.queue.connect() as connection:
+            record_job_event(connection, row.job_id, "qa-stop-confirmed", detail, self.queue.now())
+        return True
+
+    def _mark_checkout_stall_stop_unconfirmed(self, row: LaneRow, observed_s: str) -> None:
+        with self.queue.connect() as connection:
+            connection.execute(
+                "UPDATE qa_lanes SET reason = ? WHERE lane_id = ? AND state = 'running'",
+                (f"{CHECKOUT_STALL_STOP_UNCONFIRMED_PREFIX}{observed_s}", row.lane_id),
+            )
+
+    def _watch_checkout_stall_stop(
+        self,
+        plan: RunPlan,
+        row: LaneRow,
+        observed_s: str,
+        pending: list[tuple[LaneRow, _Close | None]],
+        *,
+        first: bool,
+    ) -> None:
+        stopped = (
+            self._stop_for_checkout_stall(row, observed_s)
+            if first
+            else self._retry_timeout_stop(plan.repo, row, "checkout-stall")
+        )
+        if not stopped:
+            return
+        row = replace(row, reason=f"{CHECKOUT_STALL_STOP_UNCONFIRMED_PREFIX}{observed_s}")
+        observed, partial = self._observe_deadline(plan, row)
+        if observed == "no-result":
+            observed = self._observe_deadline_checkpoint(plan, row)
+        if observed in ("no-result", "empty"):
+            self._read_heartbeat(row, plan.repo)
+        if observed in ("unread", "no-result"):
+            return
+        if observed == "empty":
+            stall_reason = f"checkout-stall:checkout-without-boot observed={observed_s}s"
+            if self._observes_final_checkpoint(row.runner) and self._streams_activity(row.runner):
+                pending.append((row, ("gap", stall_reason)))
+                return
+            self._close(row, "gap", stall_reason)
+            return
+        self._reconcile_timeout(plan, row, observed, partial)
 
     def _note_provider_state(self, row: LaneRow) -> None:
         if row.runner == LOCAL_DOCKER_RUNNER:
@@ -4427,7 +4604,10 @@ class QaWorker:
         if row.runner not in self.runners:
             self.log(f"qa lane {row.lane_id}: runner {row.runner} is not registered; cleanup kept")
             return False
-        if _unconfirmed_timeout_stop(row.reason) is not None:
+        if (
+            _unconfirmed_timeout_stop(row.reason) is not None
+            or _unconfirmed_checkout_stall_stop(row.reason) is not None
+        ):
             return self._retry_timeout_stop(job.request.repo, row, "cancelled")
         runner = self.runners[row.runner]
         try:
@@ -5652,13 +5832,23 @@ def _scenario(item: Mapping) -> Scenario:
 
 
 def _in_final_intake(reason: str | None) -> bool:
-    return reason in FINAL_INTAKE or _unconfirmed_timeout_stop(reason) is not None
+    return (
+        reason in FINAL_INTAKE
+        or _unconfirmed_timeout_stop(reason) is not None
+        or _unconfirmed_checkout_stall_stop(reason) is not None
+    )
 
 
 def _unconfirmed_timeout_stop(reason: str | None) -> str | None:
     if reason is None or not reason.startswith(TIMEOUT_STOP_UNCONFIRMED_PREFIX):
         return None
     return reason.removeprefix(TIMEOUT_STOP_UNCONFIRMED_PREFIX)
+
+
+def _unconfirmed_checkout_stall_stop(reason: str | None) -> str | None:
+    if reason is None or not reason.startswith(CHECKOUT_STALL_STOP_UNCONFIRMED_PREFIX):
+        return None
+    return reason.removeprefix(CHECKOUT_STALL_STOP_UNCONFIRMED_PREFIX)
 
 
 def _startup_observation(runner: str, links: LaneLinks, *, omitted_for_cap: bool = False) -> StartupOffer:
@@ -6212,10 +6402,11 @@ def _sync_runner_attention(connection: sqlite3.Connection, repo: str, runner: st
     for job_id, lane_id, run_id, lane_no in connection.execute(
         """
         SELECT l.job_id, l.lane_id, l.run_id, l.lane_no FROM qa_lanes l JOIN jobs j ON j.id = l.job_id
-        WHERE l.runner = ? AND l.state IN ('launching', 'running') AND l.reason LIKE ? AND lower(j.repo) = ?
+        WHERE l.runner = ? AND l.state IN ('launching', 'running')
+          AND (l.reason LIKE ? OR l.reason LIKE ?) AND lower(j.repo) = ?
         ORDER BY l.started_at, l.lane_no
         """,
-        (runner, TIMEOUT_STOP_UNCONFIRMED_PREFIX + "%", repo),
+        (runner, TIMEOUT_STOP_UNCONFIRMED_PREFIX + "%", CHECKOUT_STALL_STOP_UNCONFIRMED_PREFIX + "%", repo),
     ):
         attempts, _, confirmed = _stop_history(connection, job_id, lane_id)
         if attempts >= STOP_RETRY_BUDGET and not confirmed:
