@@ -594,11 +594,15 @@ def _prerequisite_check(facts: LaneFacts, kind: _Kind) -> str:
     folder = _folder(facts)
     checks = []
     if required.executables:
-        checks.append(f'for name in {shlex.join(required.executables)}; do '
-                      'command -v "$name" >/dev/null 2>&1 || _missing "$name"; done')
+        checks.append(r'_exe() { _p=$(command -v "$1" 2>/dev/null) || return 1; '
+                      r'case "$_p" in */*) [ -f "$_p" ] && [ -x "$_p" ] ;; *) return 1 ;; esac; }')
+        checks.append(f'for name in {shlex.join(required.executables)}; do _exe "$name" || _missing "$name"; done')
     if required.boot_files:
-        checks.append(f'for path in {shlex.join(required.boot_files)}; do '
-                      f'[ -f {WORKTREE}/"$path" ] || _missing "$path"; done')
+        checks.append(f"_w=$(cd -P {WORKTREE} 2>/dev/null && pwd -P) || exit 1")
+        checks.append(r'_file() { case "$1" in */*) _d=$(cd -P "$_w/${1%/*}" 2>/dev/null && pwd -P) || return 1 ;; '
+                      r'*) _d=$_w ;; esac; case "$_d/" in "$_w/"*) ;; *) return 1 ;; esac; '
+                      r'_f=$_d/${1##*/}; [ ! -L "$_f" ] && [ -f "$_f" ] && [ -r "$_f" ]; }')
+        checks.append(f'for path in {shlex.join(required.boot_files)}; do _file "$path" || _missing "$path"; done')
     blocked = {
         **_result_identity(facts, kind),
         "method": facts.verify or "fallback-control-ui",
