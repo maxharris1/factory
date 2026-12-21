@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 
 import pytest
 
-from lib.qa_runners import grok_cli_accounts as accounts, registered
+from lib.qa_runners import grok_cli_accounts as accounts, grok_cli_plan, registered
 from lib.qa_runners.grok_cli_accounts import (
-    BindResult, Candidate, LoginBinding, LoginEvidence, NoSelection, ProfileKey, Selection, bind, measure_profile,
-    scope_digest, select,
+    EXCLUSION_CODES, PLAN_REFUSAL_CODES, REASONS, BindResult, Candidate, LoginBinding, LoginEvidence,
+    NoSelection, ProfileKey, Selection, bind, measure_profile, scope_digest, select,
 )
 from lib.qa_runners.grok_cli_plan import ChildProfile, LaunchPlan, PinRequest, Refusal, plan
 from lib.qa_runners.pool import AccountState
@@ -412,7 +413,7 @@ def test_plan_refusal_keeps_healthy_sibling(pair, git_fixture):
     states = _reader(**{ACCOUNT: AccountState(score=9), "personal-b": AccountState()})
     result = _select([a, b], evidence, states, git_fixture, post_gates=(gate,))
     assert _accounts(result) == ["personal-b"]
-    assert result.excluded == (("gated", 1),)
+    assert result.excluded == (("gate-refused", 1),)
 
 
 @pytest.fixture
@@ -440,7 +441,7 @@ def test_duplicate_login_never_adds_capacity(duplicate, git_fixture):
     (AccountState(paused=True), False, "paused"),
     (AccountState(limited=True), False, "exhausted"),
     (None, False, "missing-state"),
-    (AccountState(), True, "gated"),
+    (AccountState(), True, "gate-refused"),
 ])
 def test_excluded_login_is_not_rescued_by_its_duplicate(duplicate, git_fixture, state, gated, code):
     a, second, b, evidence = duplicate
@@ -522,3 +523,111 @@ def test_profile_rebound_while_checking_sibling_is_discarded(pair, tmp_path, git
     else:
         assert _accounts(result) == ["personal-b"]
         assert result.excluded == (("swapped-profile", 1),)
+
+
+@pytest.mark.parametrize(("model", "proof_patch", "use_base_head", "code"), [
+    (PIN.model, None, True, "checkout-mismatched"),
+    ("grok-auto", None, False, "auto"),
+    (PIN.model, {"paid_credits_blocked": False}, False, "spend-unprotected"),
+    (PIN.model, {"topups_blocked": False}, False, "spend-unprotected"),
+    (PIN.model, {"overages_blocked": False}, False, "spend-unprotected"),
+])
+def test_select_retains_planner_checks(pair, git_fixture, model, proof_patch, use_base_head, code):
+    a, b, evidence = pair
+    request = PinRequest(model)
+    updated = []
+    for candidate, login in ((a, "login-a"), (b, "login-b")):
+        if proof_patch is not None:
+            candidate = replace(candidate, proof=_proof(account=candidate.account, **proof_patch))
+        key = measure_profile(candidate.profile)
+        assert isinstance(key, ProfileKey)
+        evidence.logins[key] = [LoginEvidence(key, login, NOW)]
+        evidence.bindings[login] = [LoginBinding(login, candidate.account, _digest(candidate.proof, model=model), NOW)]
+        updated.append(candidate)
+    checkout = replace(git_fixture, head=git_fixture.trusted_base) if use_base_head else git_fixture
+    states = _reader(**{ACCOUNT: AccountState(score=2), "personal-b": AccountState(score=1)})
+    result = select(updated, request, TARGET, NOW, checkout, {}, evidence=evidence, states=states)
+    assert result == NoSelection("no-eligible-candidate", ((code, 2),))
+
+
+@pytest.mark.parametrize("code_kind", ["account", "path", "digest"])
+def test_no_selection_codes_are_bounded(pair, tmp_path, git_fixture, code_kind):
+    a, b, evidence = pair
+    digest_a = _digest(a.proof)
+    digest_b = _digest(b.proof)
+    raw_code = {"account": ACCOUNT, "path": str(tmp_path), "digest": digest_a}[code_kind]
+    states = _reader(**{ACCOUNT: AccountState(score=2), "personal-b": AccountState(score=1)})
+    result = _select([a, b], evidence, states, git_fixture, post_gates=(lambda _: Refusal(raw_code),))
+    assert isinstance(result, NoSelection) and not isinstance(result, Selection)
+    assert result.reason in REASONS
+    assert result.excluded == (("gate-refused", 2),)
+    assert all(code in EXCLUSION_CODES for code, _ in result.excluded)
+    for private in (str(tmp_path), ACCOUNT, "personal-b", "login-a", "login-b", digest_a, digest_b):
+        assert private not in repr(result)
+
+
+class _HostileMapping(Mapping[str, object]):
+    def __init__(self, message: str):
+        self._message = message
+
+    def __getitem__(self, key: str) -> object:
+        raise RuntimeError(self._message)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(())
+
+    def __len__(self) -> int:
+        return 0
+
+
+@pytest.mark.parametrize(("surface", "exc_type", "expected_code"), [
+    ("login_for", ValueError, "unbound"),
+    ("login_for", RuntimeError, "unbound"),
+    ("bindings_for", ValueError, "changed-sign-in"),
+    ("bindings_for", RuntimeError, "changed-sign-in"),
+    ("states", ValueError, "missing-state"),
+    ("states", RuntimeError, "missing-state"),
+    ("states_mapping", RuntimeError, "missing-state"),
+])
+def test_reader_failures_refuse_without_raw_text(pair, tmp_path, git_fixture, surface, exc_type, expected_code):
+    a, b, evidence = pair
+    digest_a = _digest(a.proof)
+    digest_b = _digest(b.proof)
+    secret = f"path={tmp_path} account={ACCOUNT} other=personal-b logins=login-a,login-b digest={digest_a}"
+    states = _reader(**{ACCOUNT: AccountState(score=2), "personal-b": AccountState(score=1)})
+
+    def fail(*_args):
+        raise exc_type(secret)
+
+    if surface == "login_for":
+        evidence.login_for = fail
+    elif surface == "bindings_for":
+        evidence.bindings_for = fail
+    elif surface == "states":
+        states = fail
+    elif surface == "states_mapping":
+        states = lambda _accounts: _HostileMapping(secret)
+
+    result = _select([a, b], evidence, states, git_fixture)
+    assert result == NoSelection("no-eligible-candidate", ((expected_code, 2),))
+    assert result.reason in REASONS
+    assert all(code in EXCLUSION_CODES for code, _ in result.excluded)
+    for private in (str(tmp_path), ACCOUNT, "personal-b", "login-a", "login-b", digest_a, digest_b):
+        assert private not in repr(result)
+
+
+def test_plan_refusal_codes_cover_planner():
+    tree = ast.parse(Path(grok_cli_plan.__file__).read_text())
+    literal_codes: set[str] = set()
+    non_literal = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Refusal":
+            arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "code"), None)
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                literal_codes.add(arg.value)
+            else:
+                non_literal += 1
+    gate_codes = {code for _, code in grok_cli_plan._PROTECTION_GATES}
+    assert non_literal == 1
+    assert PLAN_REFUSAL_CODES == literal_codes | gate_codes
+    assert PLAN_REFUSAL_CODES <= EXCLUSION_CODES
