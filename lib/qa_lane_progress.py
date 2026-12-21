@@ -55,6 +55,7 @@ class LaunchFailureClass(StrEnum):
     CONFIG = "config"
     CHECKOUT = "checkout"
     WORKSPACE_REFUSED = "workspace-refused"
+    SIGNIN_REFUSED = "signin-refused"
     CLI_REJECTED = "cli-rejected"
     NO_REPLY = "no-reply"
     UNKNOWN = "unknown"
@@ -64,6 +65,7 @@ LAUNCH_FAILURE_PHASE = MappingProxyType({
     LaunchFailureClass.CONFIG: "pre-invocation",
     LaunchFailureClass.CHECKOUT: "pre-invocation",
     LaunchFailureClass.WORKSPACE_REFUSED: "pre-invocation",
+    LaunchFailureClass.SIGNIN_REFUSED: "possibly-submitted",
     LaunchFailureClass.CLI_REJECTED: "possibly-submitted",
     LaunchFailureClass.NO_REPLY: "possibly-submitted",
     LaunchFailureClass.UNKNOWN: "unknown",

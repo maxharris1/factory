@@ -238,6 +238,7 @@ _OUTAGE_PATTERNS = (
         re.IGNORECASE,
     ),
 )
+_SIGNIN_REFUSAL = re.compile(r"(?:error:[ \t]*)?cloud sessions require a claude\.ai sign-in\.?", re.IGNORECASE)
 _ACCESS_DENIED_PATTERN = re.compile(
     r"\b(?:permission denied|authentication failed|repository(?:\s+<location>)?\s+not\s+found|access denied|"
     r"could not read (?:username|password)|terminal prompts disabled|host key verification failed)\b",
@@ -549,21 +550,21 @@ def project_setup_failure(exc: Exception) -> ProjectSetupFailure | None:
     return failure if isinstance(failure, ProjectSetupFailure) else None
 
 
-def _workspace_refusal(location: str, output: str, *, first_account: bool, has_session: bool = False) -> LaunchError:
+def _has_session_evidence(output: str) -> bool:
     session, url, _ = _claude_cloud_exec.launch_fields(output)
-    created = (
-        _claude_cloud_exec._CLOUD_SESSION_CREATED.search(_strip_ansi(output))
+    return bool(
+        session or url or '"session_id"' in output or '"url"' in output
+        or _claude_cloud_exec._CLOUD_SESSION_CREATED.search(_strip_ansi(output))
         or _claude_cloud_exec._ends_in_session_banner(output)
     )
-    ambiguous = (
-        not first_account or has_session or session or url or created
-        or '"session_id"' in output or '"url"' in output
-    )
+
+
+def _workspace_refusal(location: str, output: str, *, first_account: bool, has_session: bool = False) -> LaunchError:
     refusal = LaunchFailed(
         f"claude workspace trust is not accepted for {location}; "
         "pre-trust this folder once with the QA worker's Claude config directory"
     )
-    if ambiguous:
+    if not first_account or has_session or _has_session_evidence(output):
         return _attributed(refusal, LaunchFailureClass.UNKNOWN)
     refused = _attributed(refusal, LaunchFailureClass.WORKSPACE_REFUSED)
     return _project_setup(refused, ProjectSetupFailure.WORKSPACE_REFUSED)
@@ -887,6 +888,7 @@ class _Started:
 
 def _started(
     proc: subprocess.CompletedProcess[str], checkout: str, config_dir: str, *, first_account: bool,
+    helper_reply: Mapping[str, object] | None = None,
 ) -> _Started:
     combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
     if _claude_cloud_exec._looks_like_trust_prompt(combined):
@@ -894,6 +896,14 @@ def _started(
     err_text = combined if proc.returncode != 0 else _claude_cloud_exec.launch_payload_error(combined)
     if err_text is not None:
         failure = _classify_cli_failure("claude --cloud failed", err_text, proc.returncode)
+        if (
+            proc.returncode != 0 and first_account and isinstance(failure, LaunchFailed)
+            and _SIGNIN_REFUSAL.fullmatch(_strip_ansi(combined).strip())
+            and not _is_access_denied(combined) and not _has_session_evidence(combined)
+            and (helper_reply is None or _unambiguous_cli_exit(helper_reply))
+        ):
+            refusal = LaunchFailed("claude --cloud refused the launch: account sign-in required")
+            raise _attributed(refusal, LaunchFailureClass.SIGNIN_REFUSED)
         raise _attributed(failure, LaunchFailureClass.CLI_REJECTED)
     launched, machine = parse_launch_output(combined)
     return _Started(launched, machine, checkout, config_dir)
@@ -1063,6 +1073,15 @@ def _reply_error(reply: Mapping[str, object]) -> str:
 def _reply_returncode(reply: Mapping[str, object]) -> int:
     code = reply.get("returncode")
     return code if type(code) is int and code != 0 else 1
+
+
+def _unambiguous_cli_exit(reply: Mapping[str, object]) -> bool:
+    code = reply.get("returncode")
+    return (
+        type(code) is int and code != 0
+        and "session_id" not in reply and "url" not in reply
+        and not (reply.get("stdout") and reply.get("output"))
+    )
 
 
 def _helper_reply(label: str, result: Exchanged, *, launch: bool) -> Mapping[str, object]:
@@ -1695,7 +1714,7 @@ class ClaudeCloudRunner:
         launch_config_dir = reply.get("config_dir", plan.order[0].target.config_dir if plan.order else None)
         started = _started(
             proc, _reply_text(reply, "checkout"), launch_config_dir if isinstance(launch_config_dir, str) else "",
-            first_account=_first_account(reply, len(plan.order)),
+            first_account=_first_account(reply, len(plan.order)), helper_reply=reply,
         )
         member = reply.get("member")
         return replace(
