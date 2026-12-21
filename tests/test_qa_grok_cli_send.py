@@ -18,7 +18,7 @@ import pytest
 from lib.qa_cloud import _TRIAL_CODE
 from lib.qa_runners import Launched, LaunchFailed, RunnerOutage, registered, submission_uncertain
 from lib.qa_runners.grok_cli_plan import PROVIDER, CheckoutSpec, ChildProfile, LaunchPlan, PinRequest, plan
-from lib.qa_runners.grok_cli_send import GrokCliSendConfig, GrokCliSender, SendCommand, build_send
+from lib.qa_runners.grok_cli_send import GrokCliSendConfig, GrokCliSender, SendCapabilities, SendCommand, build_send
 from lib.qa_trial_profiles import environment_fingerprint
 from tests.test_qa_grok_cli_plan import (
     NOW,
@@ -35,6 +35,18 @@ BRIEF = "Verify personal subscription QA launch plan"
 _FORBIDDEN_WORDS = ("push", "upload", "branch", "resume", "continue", "session", "transfer")
 _DEFAULT_REPLY = {"id": "run-7292", "url": "https://grok.x.ai/runs/run-7292"}
 _SECRET_SENTINEL = "xai-secret-stderr-sentinel-7292"
+_DEFAULT_HELP = """Send a message to a Grok cloud agent
+
+Usage: grok cloud send [OPTIONS] --model <MODEL> --message <MESSAGE>
+
+Options:
+      --model <MODEL>      Model to run
+      --effort <EFFORT>    Reasoning effort
+      --speed <SPEED>      Speed tier
+  -m, --message <MESSAGE>  Message text, or '-' to read it from standard input
+      --format <FORMAT>    Output format [possible values: text, json]
+  -h, --help               Print help
+"""
 
 
 @pytest.fixture(autouse=True)
@@ -96,9 +108,20 @@ class _FakeCli:
         self.scenario_path.write_text(json.dumps(scenario), encoding="utf-8")
 
     def invocations(self) -> list[dict[str, Any]]:
-        if not self.log_path.exists():
-            return []
-        return [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line]
+        return _read_jsonl(self.log_path)
+
+    def probes(self) -> list[dict[str, Any]]:
+        return _read_jsonl(self.log_path.with_name("fake-grok-probes.jsonl"))
+
+
+def _child_env(record: dict[str, Any]) -> dict[str, str]:
+    return {k: v for k, v in record["env"].items() if k not in {"LC_CTYPE", "__CF_USER_TEXT_ENCODING"}}
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
 
 
 @pytest.fixture
@@ -114,7 +137,26 @@ from pathlib import Path
 
 SCENARIO = Path({str(scenario_path)!r})
 LOG = Path({str(log_path)!r})
+PROBES = LOG.with_name("fake-grok-probes.jsonl")
 cfg = json.loads(SCENARIO.read_text(encoding="utf-8"))
+
+if sys.argv[1:] == ["cloud", "send", "--help"]:
+    with PROBES.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({{"argv": sys.argv, "cwd": os.getcwd(), "env": dict(os.environ)}}) + "\\n")
+    if cfg.get("help_grandchild_pidfile"):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        Path(cfg["help_grandchild_pidfile"]).write_text(str(child.pid), encoding="utf-8")
+    if cfg.get("help_sleep"):
+        time.sleep(float(cfg["help_sleep"]))
+    if cfg.get("help_stderr"):
+        sys.stderr.buffer.write(str(cfg["help_stderr"]).encode("utf-8") * int(cfg.get("help_stderr_repeat", 1)))
+        sys.stderr.buffer.flush()
+    if cfg.get("help_b64"):
+        sys.stdout.buffer.write(base64.b64decode(cfg["help_b64"]))
+    else:
+        sys.stdout.buffer.write(str(cfg.get("help", {_DEFAULT_HELP!r})).encode("utf-8") * int(cfg.get("help_repeat", 1)))
+    sys.stdout.buffer.flush()
+    raise SystemExit(int(cfg.get("help_exit", 0)))
 
 if cfg.get("close_stdin_early"):
     os.close(0)
@@ -177,6 +219,18 @@ raise SystemExit(int(cfg.get("exit_code", 0)))
     return _FakeCli(script, log_path, scenario_path)
 
 
+@pytest.fixture
+def work_root(tmp_path: Path) -> Path:
+    path = tmp_path.resolve() / "work-root"
+    path.mkdir()
+    path.chmod(0o700)
+    return path
+
+
+def _config(binary: str, work_root: Path, *args: Any, **kwargs: Any) -> GrokCliSendConfig:
+    return GrokCliSendConfig(binary, *args, work_root=work_root, **kwargs)
+
+
 def _plan(
     spec: CheckoutSpec,
     profile: ChildProfile,
@@ -234,13 +288,14 @@ def test_build_send_head_and_base_command(
     profile_fixture: ChildProfile,
     fake_cli: _FakeCli,
     git_calls: list[list[str]],
+    work_root: Path,
 ) -> None:
     spec = _base_spec(git_fixture) if kind == "base" else git_fixture
     request = PinRequest("grok-4.7", "high", "fast") if params == "effort-and-speed" else PinRequest("grok-4.7")
     launch_plan = _plan(spec, profile_fixture, request)
     refs_before = _remote_refs(spec)
 
-    command = build_send(launch_plan, GrokCliSendConfig(fake_cli.binary), now=NOW)
+    command = build_send(launch_plan, _config(fake_cli.binary, work_root), now=NOW)
 
     assert isinstance(command, SendCommand)
     flags = ("--effort", "high", "--speed", "fast") if params == "effort-and-speed" else ()
@@ -272,19 +327,24 @@ def test_send_head_and_base_argv_and_assignment(
     fake_cli: _FakeCli,
     git_calls: list[list[str]],
     monkeypatch: pytest.MonkeyPatch,
+    work_root: Path,
 ) -> None:
     monkeypatch.setenv("XAI_API_KEY", "xai-ambient-secret-7292")
     spec = _base_spec(git_fixture) if kind == "base" else git_fixture
     request = PinRequest("grok-4.7", "high", "fast") if params == "effort-and-speed" else PinRequest("grok-4.7")
     launch_plan = _plan(spec, profile_fixture, request)
     refs_before = _remote_refs(spec)
-    sender = GrokCliSender(GrokCliSendConfig(fake_cli.binary))
+    sender = GrokCliSender(_config(fake_cli.binary, work_root))
 
     launched = sender.send(launch_plan, now=NOW)
 
     assert launched == Launched(agent_id="run-7292", url="https://grok.x.ai/runs/run-7292")
     assert launched.adopted is False
     assert launched.served_by is None
+    probes = fake_cli.probes()
+    assert [tuple(probe["argv"]) for probe in probes] == [(fake_cli.binary, "cloud", "send", "--help")]
+    assert probes[0]["cwd"] == launch_plan.cwd
+    assert _child_env(probes[0]) == dict(launch_plan.env)
     invocations = fake_cli.invocations()
     assert len(invocations) == 1
     seen = invocations[0]
@@ -293,7 +353,7 @@ def test_send_head_and_base_argv_and_assignment(
         fake_cli.binary, "cloud", "send", "--model", "grok-4.7", *flags, "--message", "-", "--format", "json"
     )
     assert seen["cwd"] == launch_plan.cwd
-    assert {k: v for k, v in seen["env"].items() if k != "LC_CTYPE"} == dict(launch_plan.env)
+    assert _child_env(seen) == dict(launch_plan.env)
     assert seen["env"]["HOME"] == str(Path(profile_fixture.home).resolve())
     assert seen["env"]["GROK_HOME"] == str(Path(profile_fixture.grok_home).resolve())
     tested = git_fixture.trusted_base if kind == "base" else git_fixture.head
@@ -307,9 +367,10 @@ def test_send_uses_wall_clock_when_now_omitted(
     git_fixture: CheckoutSpec,
     profile_fixture: ChildProfile,
     fake_cli: _FakeCli,
+    work_root: Path,
 ) -> None:
     launch_plan = _plan(git_fixture, profile_fixture, now=int(time.time()))
-    sender = GrokCliSender(GrokCliSendConfig(fake_cli.binary))
+    sender = GrokCliSender(_config(fake_cli.binary, work_root))
 
     launched = sender.send(launch_plan)
 
@@ -323,6 +384,7 @@ def test_send_no_branch_upload_or_short_flags(
     profile_fixture: ChildProfile,
     fake_cli: _FakeCli,
     git_calls: list[list[str]],
+    work_root: Path,
 ) -> None:
     sentinel = "PRIVATE-ASSIGNMENT-SENTINEL-7292"
     large_brief = f"{sentinel}\n" + ("a" * 140_000)
@@ -335,7 +397,7 @@ def test_send_no_branch_upload_or_short_flags(
         }
     )
     refs_before = _remote_refs(git_fixture)
-    sender = GrokCliSender(GrokCliSendConfig(fake_cli.binary, max_message_bytes=262144, timeout_seconds=10.0))
+    sender = GrokCliSender(_config(fake_cli.binary, work_root, max_message_bytes=262144, timeout_seconds=10.0))
 
     launched = sender.send(launch_plan, now=NOW)
 
@@ -478,15 +540,19 @@ _INVALID: dict[str, Callable[[LaunchPlan], tuple[object, object, object]]] = {
 }
 
 
-def _assert_refused(call: Callable[[], object], fake_cli: _FakeCli, git_calls: list[list[str]]) -> str:
+def _assert_refused(
+    call: Callable[[], object], fake_cli: _FakeCli, git_calls: list[list[str]], *, probes: int = 0
+) -> str:
     with pytest.raises(LaunchFailed) as info:
         call()
     exc = info.value
     message = str(exc)
     assert not submission_uncertain(exc)
     assert message.startswith("grok-send-") and len(message) <= 80 and _TRIAL_CODE.fullmatch(message)
-    assert BRIEF not in message and exc.__cause__ is None and exc.__context__ is None
+    assert BRIEF not in message and _SECRET_SENTINEL not in message
+    assert exc.__cause__ is None and exc.__context__ is None
     assert fake_cli.invocations() == []
+    assert len(fake_cli.probes()) == probes
     assert all(call[0] == "git" and "push" not in call for call in git_calls)
     return message
 
@@ -499,10 +565,11 @@ def test_send_refuses_drifted_checkout(
     fake_cli: _FakeCli,
     tmp_path: Path,
     git_calls: list[list[str]],
+    work_root: Path,
 ) -> None:
     launch_plan = _plan(git_fixture, profile_fixture)
     _DRIFT[case](git_fixture, tmp_path)
-    _assert_refused(lambda: build_send(launch_plan, GrokCliSendConfig(fake_cli.binary), now=NOW), fake_cli, git_calls)
+    _assert_refused(lambda: build_send(launch_plan, _config(fake_cli.binary, work_root), now=NOW), fake_cli, git_calls)
 
 
 @pytest.mark.parametrize("case", sorted(_INVALID))
@@ -512,13 +579,14 @@ def test_send_refuses_invalid_plan(
     profile_fixture: ChildProfile,
     fake_cli: _FakeCli,
     git_calls: list[list[str]],
+    work_root: Path,
 ) -> None:
     launch_plan = _plan(git_fixture, profile_fixture)
     git_calls.clear()
     candidate, config_kind, now = _INVALID[case](launch_plan)
     config: object = {
-        None: GrokCliSendConfig(fake_cli.binary),
-        "small": GrokCliSendConfig(fake_cli.binary, max_message_bytes=64),
+        None: _config(fake_cli.binary, work_root),
+        "small": _config(fake_cli.binary, work_root, max_message_bytes=64),
         "not-config": {"cli_binary": fake_cli.binary},
     }[config_kind]
     _assert_refused(lambda: build_send(candidate, config, now=now), fake_cli, git_calls)
@@ -546,27 +614,28 @@ def test_send_refuses_drifted_or_invalid_before_spawn(
     fake_cli: _FakeCli,
     tmp_path: Path,
     git_calls: list[list[str]],
+    work_root: Path,
 ) -> None:
     launch_plan = _plan(git_fixture, profile_fixture)
     kind, name = case.split(":", 1)
     if kind == "drift":
         _DRIFT[name](git_fixture, tmp_path)
-        sender = GrokCliSender(GrokCliSendConfig(fake_cli.binary))
+        sender = GrokCliSender(_config(fake_cli.binary, work_root))
         _assert_refused(lambda: sender.send(launch_plan, now=NOW), fake_cli, git_calls)
     elif kind == "invalid":
         candidate, config_kind, now = _INVALID[name](launch_plan)
         config = (
-            GrokCliSendConfig(fake_cli.binary, max_message_bytes=64)
+            _config(fake_cli.binary, work_root, max_message_bytes=64)
             if config_kind == "small"
-            else GrokCliSendConfig(fake_cli.binary)
+            else _config(fake_cli.binary, work_root)
         )
         sender = GrokCliSender(config)
         _assert_refused(lambda: sender.send(candidate, now=now), fake_cli, git_calls)
     else:
         missing = tmp_path / "missing/grok"
-        sender = GrokCliSender(GrokCliSendConfig(str(missing)))
+        sender = GrokCliSender(_config(str(missing), work_root))
         code = _assert_refused(lambda: sender.send(launch_plan, now=NOW), fake_cli, git_calls)
-        assert code == "grok-send-spawn"
+        assert code == "grok-send-probe-spawn"
 
 
 def _pid_dead(pid: int) -> bool:
@@ -695,7 +764,7 @@ _UNCERTAIN_CASES: list[tuple[str, dict[str, Any], dict[str, Any], str]] = [
     (
         "timeout-kills-process-group",
         {"sleep": 10.0, "stderr": _SECRET_SENTINEL},
-        {"timeout_seconds": 0.5, "with_grandchild": True},
+        {"timeout_seconds": 3.0, "with_grandchild": True},
         "grok-send-timeout",
     ),
     (
@@ -719,6 +788,7 @@ def test_send_post_spawn_failures_are_uncertain_submission(
     profile_fixture: ChildProfile,
     fake_cli: _FakeCli,
     tmp_path: Path,
+    work_root: Path,
 ) -> None:
     brief = f"{BRIEF}\n" + ("b" * 140_000) if opts.get("large_brief") else BRIEF
     launch_plan = _plan(git_fixture, profile_fixture, brief=brief)
@@ -728,8 +798,9 @@ def test_send_post_spawn_failures_are_uncertain_submission(
         configured["grandchild_pidfile"] = str(pidfile)
     fake_cli.configure(configured)
     sender = GrokCliSender(
-        GrokCliSendConfig(
+        _config(
             fake_cli.binary,
+            work_root,
             timeout_seconds=float(opts.get("timeout_seconds", 5.0)),
             max_output_bytes=int(opts.get("max_output_bytes", 65536)),
         )
@@ -756,7 +827,10 @@ def test_send_post_spawn_failures_are_uncertain_submission(
 
 
 def test_send_keeps_approved_git_config(
-    git_fixture: CheckoutSpec, tmp_path: Path, fake_cli: _FakeCli
+    git_fixture: CheckoutSpec,
+    tmp_path: Path,
+    fake_cli: _FakeCli,
+    work_root: Path,
 ) -> None:
     global_config = tmp_path / "approved/gitconfig"
     system_config = tmp_path / "approved/system-gitconfig"
@@ -772,7 +846,7 @@ def test_send_keeps_approved_git_config(
     launch_plan = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, git_fixture, profile, environ)
     assert isinstance(launch_plan, LaunchPlan)
 
-    command = build_send(launch_plan, GrokCliSendConfig(fake_cli.binary), now=NOW)
+    command = build_send(launch_plan, _config(fake_cli.binary, work_root), now=NOW)
 
     assert command.env == dict(launch_plan.env)
     assert command.env["GIT_CONFIG_GLOBAL"] == str(global_config.resolve())
@@ -799,19 +873,27 @@ def test_send_keeps_approved_git_config(
         pytest.param("/bin/grok", 100, {"max_output_bytes": -1}, id="negative-output-cap"),
         pytest.param("/bin/grok", 100, {"max_output_bytes": True}, id="bool-output-cap"),
         pytest.param("/bin/grok", 100, {"max_output_bytes": 1.5}, id="float-output-cap"),
+        pytest.param("/bin/grok", 100, {"work_root": None}, id="missing-work-root"),
+        pytest.param("/bin/grok", 100, {"work_root": ""}, id="empty-work-root"),
+        pytest.param("/bin/grok", 100, {"work_root": "work-root"}, id="relative-work-root"),
+        pytest.param("/bin/grok", 100, {"work_root": "/tmp/../work-root"}, id="dotdot-work-root"),
+        pytest.param("/bin/grok", 100, {"work_root": "/"}, id="root-work-root"),
+        pytest.param("/bin/grok", 100, {"work_root": "/tmp/a\nb"}, id="multiline-work-root"),
+        pytest.param("/bin/grok", 100, {"work_root": 7}, id="int-work-root"),
     ],
 )
 def test_config_refuses_invalid_values(binary: object, limit: object, kwargs: dict[str, Any]) -> None:
     with pytest.raises(LaunchFailed, match=r"\Agrok-send-config\Z"):
-        GrokCliSendConfig(binary, limit, **kwargs)  # type: ignore[arg-type]
+        GrokCliSendConfig(binary, limit, **{"work_root": "/tmp/work-root", **kwargs})  # type: ignore[arg-type]
 
 
 def test_sender_rejects_invalid_config_and_exposes_config() -> None:
     with pytest.raises(LaunchFailed, match=r"\Agrok-send-config\Z"):
         GrokCliSender({"cli_binary": "/bin/grok"})  # type: ignore[arg-type]
-    cfg = GrokCliSendConfig("/bin/grok")
+    cfg = GrokCliSendConfig("/bin/grok", work_root="/tmp/work-root")
     sender = GrokCliSender(cfg)
     assert sender.config == cfg
+    assert cfg.work_root == Path("/tmp/work-root")
     with pytest.raises(AttributeError):
         sender.config = cfg  # type: ignore[misc]
 
@@ -834,3 +916,295 @@ def test_module_has_no_http_imports_and_is_unregistered() -> None:
             assert not node.attr.startswith(("exec", "spawn", "system", "popen", "fork")), node.attr
     assert "grok-cli" not in registered()
     assert "grok_cli_send" not in (ROOT / "lib/qa_runners/__init__.py").read_text(encoding="utf-8")
+
+
+def _help(
+    *, message: str | None = "Message text, or '-' to read it from standard input", drop: str = "", extra: str = ""
+) -> str:
+    lines = ["Usage: grok cloud send [OPTIONS]", "", "Options:"]
+    for name in ("model", "effort", "speed", "format"):
+        if name != drop:
+            lines.append(f"      --{name} <{name.upper()}>  Set {name}")
+    if message is not None:
+        lines.append(f"  -m, --message <MESSAGE>  {message}")
+    return "\n".join(lines) + "\n" + extra
+
+
+def _symlink_to(target: Path, link: Path) -> Path:
+    link.symlink_to(target)
+    return link
+
+
+def _symlinked_parent(work_root: Path) -> Path:
+    inner = work_root / "inner"
+    inner.mkdir(mode=0o700)
+    return _symlink_to(work_root, work_root.parent / "parent-link") / "inner"
+
+
+def _chmod(path: Path, mode: int) -> Path:
+    path.chmod(mode)
+    return path
+
+
+def _foreign_owner(work_root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    euid = os.geteuid()
+    monkeypatch.setattr(os, "geteuid", lambda: euid + 1)
+    return work_root
+
+
+def _regular_file(work_root: Path) -> Path:
+    path = work_root.parent / "work-root-file"
+    path.write_text("x")
+    path.chmod(0o700)
+    return path
+
+
+_WORK_ROOT_CASES: dict[str, Callable[[Path, Path, pytest.MonkeyPatch], Path]] = {
+    "missing": lambda w, _c, _m: w / "missing",
+    "regular-file": lambda w, _c, _m: _regular_file(w),
+    "symlink-dir": lambda w, _c, _m: _symlink_to(w, w.parent / "work-root-link"),
+    "symlinked-parent": lambda w, _c, _m: _symlinked_parent(w),
+    "mode-755": lambda w, _c, _m: _chmod(w, 0o755),
+    "mode-770": lambda w, _c, _m: _chmod(w, 0o770),
+    "sticky-1700": lambda w, _c, _m: _chmod(w, 0o1700),
+    "read-only-500": lambda w, _c, _m: _chmod(w, 0o500),
+    "foreign-owner": lambda w, _c, m: _foreign_owner(w, m),
+    "inside-checkout": lambda _w, c, _m: _chmod(c / ".git", 0o700),
+    "equal-checkout": lambda _w, c, _m: _chmod(c, 0o700),
+    "encloses-checkout": lambda _w, c, _m: _chmod(c.parent, 0o700),
+}
+
+_PROBE_FAILURES: dict[str, tuple[dict[str, Any], dict[str, Any], str]] = {
+    "timeout": ({"help_sleep": 10.0, "help_stderr": _SECRET_SENTINEL}, {"timeout_seconds": 3.0}, "probe-timeout"),
+    "oversize-stdout": ({"help_repeat": 40}, {"max_output_bytes": 512}, "probe-oversize"),
+    "oversize-stderr": (
+        {"help_stderr": _SECRET_SENTINEL, "help_stderr_repeat": 40},
+        {"max_output_bytes": 1024},
+        "probe-oversize",
+    ),
+    "nonzero-exit": ({"help_exit": 2, "help_stderr": f"boom {_SECRET_SENTINEL}"}, {}, "probe-cli-failed"),
+    "non-utf8": ({"help_b64": base64.b64encode(b"\xff--message -\xfe").decode("ascii")}, {}, "probe-malformed"),
+    "empty": ({"help": " \n\t\n"}, {}, "probe-malformed"),
+}
+
+_UNSUPPORTED = "private-delivery-unavailable"
+_NO_FLAGS = "send-flags-unavailable"
+_EXAMPLES = "\nExamples:\n  --message -  Read the message from standard input\n"
+_HELP_REFUSALS: dict[str, tuple[str, bool, str]] = {
+    "argv-only-message": (_help(message="Message text to send"), False, _UNSUPPORTED),
+    "stdin-without-dash": (_help(message="Message text. Omit to read from stdin"), False, _UNSUPPORTED),
+    "negated-stdin": (_help(message="Message text; '-' for stdin is not supported"), False, _UNSUPPORTED),
+    "dash-only-in-examples": (_help(message="Message text", extra=_EXAMPLES), False, _UNSUPPORTED),
+    "dash-only-in-usage": (
+        "Usage: grok cloud send --message - (reads standard input)\n\n" + _help(message="Message text"),
+        False,
+        _UNSUPPORTED,
+    ),
+    "short-flag-only": (
+        _help(message=None) + "  -m <MESSAGE>  Message text, or '-' to read from standard input\n",
+        False,
+        _UNSUPPORTED,
+    ),
+    "missing-message": (_help(message=None), False, _UNSUPPORTED),
+    "missing-model": (_help(drop="model"), False, _NO_FLAGS),
+    "missing-format": (_help(drop="format"), False, _NO_FLAGS),
+    "missing-requested-effort": (_help(drop="effort"), True, _NO_FLAGS),
+    "missing-requested-speed": (_help(drop="speed"), True, _NO_FLAGS),
+    "dash-as-separator": (_help(message="Message text - omit to read from stdin"), False, _UNSUPPORTED),
+    "dash-and-stdin-unlinked": (
+        _help(message="Use - for an empty message. Omit this option to read from stdin."),
+        False,
+        _UNSUPPORTED,
+    ),
+    "flag-in-unsupported-section": (
+        _help(drop="speed", extra="\nUnsupported options:\n      --speed <SPEED>  Available only with local runs\n"),
+        True,
+        _NO_FLAGS,
+    ),
+    "flag-declared-unsupported": (
+        _help(drop="speed") + "      --speed <SPEED>  Not supported by cloud send\n",
+        True,
+        _NO_FLAGS,
+    ),
+    "model-declared-unsupported": (
+        _help(drop="model") + "      --model <MODEL>  Deprecated; ignored by cloud send\n",
+        False,
+        _NO_FLAGS,
+    ),
+    "dash-separator-stdin-if-omitted": (
+        _help(message="Message text - read from stdin if omitted"),
+        False,
+        _UNSUPPORTED,
+    ),
+    "quoted-dash-stdin-when-omitted": (
+        _help(message="Message text; '-' reads from stdin if the flag is omitted"),
+        False,
+        _UNSUPPORTED,
+    ),
+    "flag-declared-unavailable": (
+        _help(drop="speed") + "      --speed <SPEED>  Unavailable for cloud send\n",
+        True,
+        _NO_FLAGS,
+    ),
+    "flag-declared-unavailable-single-space": (
+        _help(drop="speed", extra=" --speed <SPEED> Unavailable for cloud send\n"),
+        True,
+        _NO_FLAGS,
+    ),
+    "flag-declared-not-applicable": (
+        _help(drop="speed") + "      --speed <SPEED>  N/A for cloud send\n",
+        True,
+        _NO_FLAGS,
+    ),
+    "stdin-incompatible-with-json": (
+        _help(message="Use '-' for stdin (incompatible with --format json)"),
+        True,
+        _UNSUPPORTED,
+    ),
+    "stdin-invalid-for-cloud-send": (
+        _help(message="Passing '-' for stdin is invalid for cloud send"),
+        True,
+        _UNSUPPORTED,
+    ),
+    "flag-declared-invalid-single-space": (
+        _help(drop="speed", extra=" --speed <SPEED> Invalid for cloud send\n"),
+        True,
+        _NO_FLAGS,
+    ),
+    "flag-declared-invalid": (
+        _help(drop="speed") + "      --speed <SPEED>  Invalid for cloud send\n",
+        True,
+        _NO_FLAGS,
+    ),
+    "stdin-qualified-by-plain-words": (_help(message="Use - for stdin for text format"), True, _UNSUPPORTED),
+    "stdin-or-text-output": (_help(message="Message text, or - for stdin or text output"), True, _UNSUPPORTED),
+    "flag-qualified-by-plain-words": (
+        _help(drop="speed") + "      --speed <SPEED>  Set speed for text output\n",
+        True,
+        _NO_FLAGS,
+    ),
+    "format-described-as-text": (
+        _help(drop="format") + "      --format <FORMAT>  Text output format\n",
+        False,
+        _NO_FLAGS,
+    ),
+    "format-choices-exclude-json": (
+        _help(drop="format") + "      --format <FORMAT>  Output format [possible values: text]\n",
+        False,
+        _NO_FLAGS,
+    ),
+    "speed-choices-exclude-requested": (
+        _help(drop="speed") + "      --speed <SPEED>  Speed tier [possible values: slow, normal]\n",
+        True,
+        _NO_FLAGS,
+    ),
+}
+
+_PRIVATE_DELIVERY_CASES = [
+    *(pytest.param("work-root", name, id=f"work-root:{name}") for name in _WORK_ROOT_CASES),
+    pytest.param("probe", "spawn", id="probe:spawn"),
+    *(pytest.param("probe", name, id=f"probe:{name}") for name in _PROBE_FAILURES),
+    *(pytest.param("help", name, id=f"help:{name}") for name in _HELP_REFUSALS),
+]
+
+
+@pytest.mark.parametrize(("kind", "name"), _PRIVATE_DELIVERY_CASES)
+def test_private_delivery_refused_before_send(
+    kind: str,
+    name: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    tmp_path: Path,
+    git_calls: list[list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request = PinRequest("grok-4.7")
+    binary, root, config_kwargs, probes = fake_cli.binary, work_root, {}, 1
+    pidfile = tmp_path / "probe-grandchild.pid"
+    if kind == "work-root":
+        expected, probes = "work-root", 0
+    elif kind == "probe" and name == "spawn":
+        binary, expected, probes = str(tmp_path / "missing/grok"), "probe-spawn", 0
+    elif kind == "probe":
+        scenario, config_kwargs, expected = _PROBE_FAILURES[name]
+        if name == "timeout":
+            scenario = {**scenario, "help_grandchild_pidfile": str(pidfile)}
+        fake_cli.configure(scenario)
+    else:
+        help_text, wants_params, expected = _HELP_REFUSALS[name]
+        fake_cli.configure({"help": help_text})
+        if wants_params:
+            request = PinRequest("grok-4.7", "high", "fast")
+    launch_plan = _plan(git_fixture, profile_fixture, request)
+    if kind == "work-root":
+        root = _WORK_ROOT_CASES[name](work_root, Path(launch_plan.cwd), monkeypatch)
+    sender = GrokCliSender(_config(binary, root, **config_kwargs))
+
+    code = _assert_refused(lambda: sender.send(launch_plan, now=NOW), fake_cli, git_calls, probes=probes)
+
+    assert code == f"grok-send-{expected}"
+    for probe in fake_cli.probes():
+        assert probe["cwd"] == launch_plan.cwd
+        assert _child_env(probe) == dict(launch_plan.env)
+    if pidfile.exists():
+        grandchild_pid = int(pidfile.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 2.0
+        while not _pid_dead(grandchild_pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert _pid_dead(grandchild_pid)
+
+
+@pytest.mark.parametrize(
+    "help_text",
+    [
+        pytest.param(_help(message="Message text. Use - to read it from stdin"), id="bare-dash-after-verb"),
+        pytest.param(_help(message='Message text, or "-" for stdin'), id="double-quoted-dash"),
+        pytest.param(
+            _help(drop="speed") + "      --speed <SPEED>  Available for cloud send\n", id="speed-declared-available"
+        ),
+    ],
+)
+def test_private_delivery_accepts_linked_stdin_and_available_params(
+    help_text: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+) -> None:
+    fake_cli.configure({"help": help_text})
+    launch_plan = _plan(git_fixture, profile_fixture, PinRequest("grok-4.7", "high", "fast"))
+    sender = GrokCliSender(_config(fake_cli.binary, work_root))
+
+    assert sender.probe_send_capabilities(launch_plan, now=NOW) == SendCapabilities(
+        True, True, True, frozenset({"effort", "speed"})
+    )
+
+
+def test_private_delivery_accepts_wrapped_stdin_help(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+) -> None:
+    wrapped = (
+        "Options:\n"
+        "      --model <MODEL>\n"
+        "          Model to run\n"
+        "  -m, --message <TEXT>\n"
+        "          Message text. Pass '-' to read the\n"
+        "          message from standard input\n"
+        "      --format <FORMAT>  Output format\n"
+    )
+    fake_cli.configure({"help": wrapped, "stdout": json.dumps(_DEFAULT_REPLY)})
+    launch_plan = _plan(git_fixture, profile_fixture)
+    sender = GrokCliSender(_config(fake_cli.binary, work_root))
+
+    assert sender.probe_send_capabilities(launch_plan, now=NOW) == SendCapabilities(True, True, True, frozenset())
+    launched = sender.send(launch_plan, now=NOW)
+
+    assert launched == Launched(agent_id="run-7292", url="https://grok.x.ai/runs/run-7292")
+    assert len(fake_cli.probes()) == 2
+    assert all(probe["cwd"] == launch_plan.cwd for probe in fake_cli.probes())
+    assert len(fake_cli.invocations()) == 1
