@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import os
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -9,8 +10,9 @@ import pytest
 
 from lib.qa_cloud import _TRIAL_CODE
 from lib.qa_runners import LaunchFailed, registered
-from lib.qa_runners.grok_cli_plan import CheckoutSpec, ChildProfile, LaunchPlan, PinRequest, plan
+from lib.qa_runners.grok_cli_plan import PROVIDER, CheckoutSpec, ChildProfile, LaunchPlan, PinRequest, plan
 from lib.qa_runners.grok_cli_send import GrokCliSendConfig, SendCommand, build_send
+from lib.qa_trial_profiles import environment_fingerprint
 from tests.test_qa_grok_cli_plan import (  # noqa: F401 - git_calls is an autouse fixture
     NOW,
     _git,
@@ -143,6 +145,27 @@ def _lane(launch_plan: LaunchPlan, **changes: object) -> LaunchPlan:
     return replace(launch_plan, lane=replace(launch_plan.lane, **changes))
 
 
+def _env(launch_plan: LaunchPlan, *extra: tuple[str, str], **changes: str | None) -> LaunchPlan:
+    env = {**dict(launch_plan.env), **changes}
+    pairs = tuple((name, value) for name, value in env.items() if value is not None)
+    return replace(launch_plan, env=(*pairs, *extra))
+
+
+def _symlinked_home(launch_plan: LaunchPlan) -> LaunchPlan:
+    real = Path(launch_plan.cwd).parent / "real-home"
+    real.mkdir()
+    link = Path(launch_plan.cwd).parent / "home-link"
+    link.symlink_to(real)
+    return _env(launch_plan, HOME=str(link))
+
+
+def _blank_environment(launch_plan: LaunchPlan) -> LaunchPlan:
+    return replace(
+        _lane(launch_plan, environment_name=" "),
+        environment_fingerprint=environment_fingerprint(PROVIDER, " "),
+    )
+
+
 _DRIFT: dict[str, Callable[[CheckoutSpec, Path], None]] = {
     "new-local-commit": _new_commit,
     "untracked-file": _untracked,
@@ -169,6 +192,33 @@ _INVALID: dict[str, Callable[[LaunchPlan], tuple[object, object, object]]] = {
     "equals-param-value": lambda p: (_lane(p, model_params=(("effort", "a=b"),)), None, NOW),
     "api-key-env": lambda p: (replace(p, env=(*p.env, ("XAI_API_KEY", "x"))), None, NOW),
     "duplicate-env": lambda p: (replace(p, env=(*p.env, p.env[0])), None, NOW),
+    "empty-env": lambda p: (replace(p, env=()), None, NOW),
+    "home-is-cwd": lambda p: (_env(p, HOME=p.cwd, GROK_HOME=p.cwd), None, NOW),
+    "grok-home-inside-cwd": lambda p: (_env(p, GROK_HOME=p.cwd + "/.grok"), None, NOW),
+    "symlinked-home": lambda p: (_symlinked_home(p), None, NOW),
+    "missing-grok-home": lambda p: (_env(p, GROK_HOME=None), None, NOW),
+    "missing-path": lambda p: (_env(p, PATH=None), None, NOW),
+    "widened-path": lambda p: (_env(p, PATH="/tmp:/usr/bin:/bin"), None, NOW),
+    "git-prompt-enabled": lambda p: (_env(p, GIT_TERMINAL_PROMPT="1"), None, NOW),
+    "system-config-enabled": lambda p: (_env(p, GIT_CONFIG_NOSYSTEM=None), None, NOW),
+    "unapproved-git-config": lambda p: (_env(p, GIT_CONFIG_GLOBAL=p.cwd + "/.gitconfig"), None, NOW),
+    "ld-preload-env": lambda p: (_env(p, ("LD_PRELOAD", "/tmp/evil.so")), None, NOW),
+    "git-ssh-command-env": lambda p: (_env(p, ("GIT_SSH_COMMAND", "sh -c id")), None, NOW),
+    "gh-token-env": lambda p: (_env(p, ("GH_TOKEN", "ghp_secret")), None, NOW),
+    "anthropic-auth-token-env": lambda p: (_env(p, ("ANTHROPIC_AUTH_TOKEN", "tok")), None, NOW),
+    "unencodable-home": lambda p: (_env(p, HOME="/tmp/bad\ud800home"), None, NOW),
+    "multiline-home": lambda p: (_env(p, HOME="/tmp/a\nb"), None, NOW),
+    "multiline-env-key": lambda p: (_env(p, ("FOO\nBAR", "1")), None, NOW),
+    "blank-lane-id": lambda p: (_lane(p, lane_id=" "), None, NOW),
+    "blank-base-ref": lambda p: (_lane(p, base_ref=" "), None, NOW),
+    "blank-account": lambda p: (replace(p, account=" "), None, NOW),
+    "blank-environment": lambda p: (_blank_environment(p), None, NOW),
+    "bare-repo-name": lambda p: (_lane(p, repo="factory"), None, NOW),
+    "main-branch": lambda p: (replace(p, branch="main"), None, NOW),
+    "branch-is-base-ref": lambda p: (_lane(replace(p, branch="release"), base_ref="release"), None, NOW),
+    "invalid-branch": lambda p: (replace(p, branch="qa/a..b"), None, NOW),
+    "relative-cwd": lambda p: (replace(p, cwd=os.path.relpath(p.cwd)), None, NOW),
+    "unnormalized-cwd": lambda p: (replace(p, cwd=p.cwd + "/"), None, NOW),
     "multiline-lane-id": lambda p: (_lane(p, lane_id="lane\ntested commit: x"), None, NOW),
     "empty-brief": lambda p: (_lane(p, brief="  "), None, NOW),
     "unencodable-brief": lambda p: (_lane(p, brief=BRIEF + "\ud800"), None, NOW),
@@ -223,6 +273,32 @@ def test_send_refuses_invalid_plan(
     }[config_kind]
     _assert_refused(lambda: build_send(candidate, config, now=now), marker, git_calls)
     assert git_calls == []
+
+
+def test_send_keeps_approved_git_config(
+    git_fixture: CheckoutSpec, tmp_path: Path, fake_cli: tuple[str, Path]
+) -> None:
+    binary, _marker = fake_cli
+    global_config = tmp_path / "approved/gitconfig"
+    system_config = tmp_path / "approved/system-gitconfig"
+    global_config.parent.mkdir()
+    global_config.write_text("")
+    system_config.write_text("")
+    profile = ChildProfile(
+        home=tmp_path / "profile/home",
+        grok_home=tmp_path / "profile/grok_home",
+        approved_git_config={"GIT_CONFIG_GLOBAL": global_config, "GIT_CONFIG_SYSTEM": system_config},
+    )
+    environ = {"GIT_CONFIG_GLOBAL": str(global_config), "GIT_CONFIG_SYSTEM": str(system_config)}
+    launch_plan = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, git_fixture, profile, environ)
+    assert isinstance(launch_plan, LaunchPlan)
+
+    command = build_send(launch_plan, GrokCliSendConfig(binary), now=NOW)
+
+    assert command.env == dict(launch_plan.env)
+    assert command.env["GIT_CONFIG_GLOBAL"] == str(global_config.resolve())
+    assert command.env["GIT_CONFIG_SYSTEM"] == str(system_config.resolve())
+    assert "GIT_CONFIG_NOSYSTEM" not in command.env
 
 
 @pytest.mark.parametrize(

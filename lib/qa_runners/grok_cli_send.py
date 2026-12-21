@@ -5,6 +5,7 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from lib.qa_runners import Lane, LaunchFailed
 from lib.qa_runners.grok_cli_lifecycle import CLI_FORMAT_ARGS
@@ -13,6 +14,7 @@ from lib.qa_runners.grok_cli_plan import (
     _AUTO_SEGMENTS,
     _GROK_PIN_RE,
     _PARAM_VALUE_RE,
+    APPROVED_GIT_CONFIG_VARS,
     PROVIDER,
     SUPPORTED_CLI_PARAMS,
     CheckoutSpec,
@@ -20,6 +22,13 @@ from lib.qa_runners.grok_cli_plan import (
     LaunchTarget,
     MeasuredCheckout,
     Refusal,
+    _clean_abs_path,
+    _is_encodable_str,
+    _paths_overlap,
+    _resolve_approved_git_config,
+    _target_issue,
+    _valid_branch,
+    _validate_isolated_dir,
     inspect_checkout,
 )
 from lib.qa_trial_profiles import environment_fingerprint
@@ -29,6 +38,8 @@ __all__ = ["GrokCliSendConfig", "SendCommand", "build_send"]
 
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
 _BRIEF_SEPARATOR = "----- QA brief -----"
+_FIXED_ENV: Mapping[str, str] = {"PATH": "/usr/bin:/bin", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+_ALLOWED_ENV = frozenset({*_FIXED_ENV, "HOME", "GROK_HOME", "GIT_CONFIG_NOSYSTEM", *APPROVED_GIT_CONFIG_VARS})
 
 
 def _fail(code: str) -> LaunchFailed:
@@ -61,17 +72,53 @@ class SendCommand:
 
 
 def _header_value(value: object) -> bool:
-    return isinstance(value, str) and bool(value) and value.isprintable()
+    return isinstance(value, str) and bool(value.strip()) and value.isprintable()
 
 
-def _validate_plan(plan: object, now: object) -> tuple[LaunchPlan, Lane, dict[str, str]]:
+def _single_line(value: object) -> bool:
+    return _is_encodable_str(value) and not any(ch in value for ch in ("\x00", "\n", "\r"))
+
+
+def _validate_env(raw: object, cwd: Path) -> dict[str, str]:
+    if not isinstance(raw, tuple):
+        raise _fail("env")
+    env: dict[str, str] = {}
+    for pair in raw:
+        if not (isinstance(pair, tuple) and len(pair) == 2 and all(_single_line(item) for item in pair)):
+            raise _fail("env")
+        name, value = pair
+        if not name or name in env or "=" in name:
+            raise _fail("env")
+        if _API_KEY_OVERRIDE_RE.search(name):
+            raise _fail("api-key-override")
+        env[name] = value
+    if not env.keys() <= _ALLOWED_ENV or any(env.get(name) != value for name, value in _FIXED_ENV.items()):
+        raise _fail("env")
+    if env.get("GIT_CONFIG_NOSYSTEM") != (None if "GIT_CONFIG_SYSTEM" in env else "1"):
+        raise _fail("env")
+    for name in ("HOME", "GROK_HOME"):
+        isolated = _validate_isolated_dir(env.get(name), name)
+        if isinstance(isolated, Refusal) or str(isolated) != env[name] or _paths_overlap(isolated, cwd):
+            raise _fail("profile-not-isolated")
+    for name in APPROVED_GIT_CONFIG_VARS & env.keys():
+        if _resolve_approved_git_config(name, Path(env[name]), env[name], cwd) != env[name]:
+            raise _fail("env")
+    return env
+
+
+def _validate_plan(plan: object, now: object) -> tuple[LaunchPlan, Lane, LaunchTarget, dict[str, str]]:
     if not isinstance(plan, LaunchPlan) or not isinstance(plan.lane, Lane):
         raise _fail("invalid-plan")
     lane = plan.lane
-    for value in (lane.lane_id, lane.repo, lane.base_ref, lane.environment_name, plan.account, plan.cwd, plan.branch):
+    for value in (lane.lane_id, lane.repo, lane.base_ref, lane.environment_name, plan.account, plan.branch):
         if not _header_value(value):
             raise _fail("invalid-plan")
     if not isinstance(lane.brief, str) or not lane.brief.strip():
+        raise _fail("invalid-plan")
+    cwd = _clean_abs_path(plan.cwd)
+    if cwd is None or str(cwd.resolve(strict=False)) != plan.cwd:
+        raise _fail("invalid-plan")
+    if not _valid_branch(plan.branch) or plan.branch in {"main", "master", lane.base_ref.removeprefix("refs/heads/")}:
         raise _fail("invalid-plan")
 
     model = lane.model
@@ -106,19 +153,18 @@ def _validate_plan(plan: object, now: object) -> tuple[LaunchPlan, Lane, dict[st
     if type(plan.observed_at) is not int or not (0 <= now - plan.observed_at <= DEFAULT_MAX_AGE_SECONDS):
         raise _fail("stale")
 
-    if not isinstance(plan.env, tuple):
-        raise _fail("env")
-    env: dict[str, str] = {}
-    for pair in plan.env:
-        if not (isinstance(pair, tuple) and len(pair) == 2 and all(isinstance(item, str) for item in pair)):
-            raise _fail("env")
-        name, value = pair
-        if not name or name in env or any(ch in name for ch in ("=", "\x00")) or "\x00" in value:
-            raise _fail("env")
-        if _API_KEY_OVERRIDE_RE.search(name):
-            raise _fail("api-key-override")
-        env[name] = value
-    return plan, lane, env
+    target = LaunchTarget(
+        lane_id=lane.lane_id,
+        brief=lane.brief,
+        repo=lane.repo,
+        base_ref=lane.base_ref,
+        account=plan.account,
+        environment_name=lane.environment_name,
+        approved=frozenset({model}),
+    )
+    if _target_issue(target) is not None:
+        raise _fail("invalid-plan")
+    return plan, lane, target, _validate_env(plan.env, cwd)
 
 
 def _assignment(plan: LaunchPlan, lane: Lane, limit: int) -> bytes:
@@ -157,20 +203,12 @@ def _argv(binary: str, model: str, params: Mapping[str, str]) -> tuple[str, ...]
 def build_send(plan: object, config: object, *, now: object) -> SendCommand:
     if not isinstance(config, GrokCliSendConfig):
         raise _fail("config")
-    plan, lane, env = _validate_plan(plan, now)
+    plan, lane, target, env = _validate_plan(plan, now)
     stdin = _assignment(plan, lane, config.max_message_bytes)
 
     measured = inspect_checkout(
         CheckoutSpec(plan.cwd, plan.trusted_base, plan.head, lane.environment_name),
-        LaunchTarget(
-            lane_id=lane.lane_id,
-            brief=lane.brief,
-            repo=lane.repo,
-            base_ref=lane.base_ref,
-            account=plan.account,
-            environment_name=lane.environment_name,
-            approved=frozenset({lane.model}),
-        ),
+        target,
         plan.environment_fingerprint,
     )
     if isinstance(measured, Refusal):
