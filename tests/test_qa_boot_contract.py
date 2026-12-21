@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import signal
 import sys
+import urllib.request
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -21,6 +23,7 @@ from tests.test_qa_brief import (
     _clone_without_remotes,
     _gone,
     _lane_row,
+    _v4_stranger,
     _with_startup,
     brief_block,
     free_port,
@@ -86,15 +89,21 @@ class ReportedFixture:
         return self.swarm / f"startup-{self.facts.lane}"
 
     def cleanup_server(self) -> int | None:
-        pid = self.read_server_pid()
-        if pid is None:
-            return None
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            with suppress(ProcessLookupError, PermissionError):
-                os.killpg(pid, sig)
-            if _gone(pid):
-                break
-        return pid
+        pids: list[int] = []
+        for path in (self.startup_dir() / "owner", self.server_pid):
+            if not path.exists():
+                continue
+            lines = path.read_text().splitlines()
+            raw = lines[1] if path.name == "owner" and len(lines) >= 2 else (lines[0] if lines else "")
+            if raw.isdigit() and int(raw) not in pids:
+                pids.append(int(raw))
+        for pid in pids:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(pid, sig)
+                if _gone(pid):
+                    break
+        return pids[0] if pids else None
 
     def read_server_pid(self) -> int | None:
         for path in (self.startup_dir() / "owner", self.server_pid):
@@ -249,3 +258,136 @@ def test_boot_never_run_leaves_no_ready_milestone(tmp_path: Path) -> None:
     ]
     assert milestones == [Milestone.CHECKOUT_STARTED, Milestone.CHECKOUT_DONE]
     assert all(m is not None and m < Milestone.APP_READY for m in milestones)
+
+
+def test_noclobber_refuses_foreign_listener_and_allows_clean_rerun(tmp_path: Path) -> None:
+    if not (shutil.which("ss") or shutil.which("lsof")):
+        pytest.skip("no listener backend here")
+    occupied_dir = tmp_path / "occupied"
+    occupied_dir.mkdir()
+    with _v4_stranger() as occupied_port:
+        occupied = make_reported_fixture(occupied_dir, port=occupied_port)
+        occupied.worktree.mkdir()
+        block = "set -C\n" + brief_block(render_qa_brief(occupied.facts, "claude-cloud"), "Boot")
+        refused = run_script(block, occupied.worktree, occupied.paths, env=occupied.env, errexit=False, timeout=20)
+        with urllib.request.urlopen(occupied.facts.lane_config.base_url, timeout=5) as response:
+            assert response.status == 200
+        assert refused.returncode == 1, refused
+        assert "already answers" in refused.stderr
+        assert "boot_seconds" not in refused.stdout
+        assert not occupied.npm_log.exists()
+        assert not (occupied.startup_dir() / "owner").exists()
+        assert (occupied_dir / "posted").read_text().splitlines() == ["boot"]
+        assert json.loads((occupied_dir / "posted.boot.json").read_bytes())["outcome"] == "refused"
+
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    clean = make_reported_fixture(clean_dir)
+    clean.worktree.mkdir()
+    flag = clean_dir / "healthy"
+    facts = replace(
+        clean.facts,
+        lane_config=replace(clean.facts.lane_config, doctor=(f"test -f {flag}",)),
+    )
+    block = "set -C\n" + brief_block(render_qa_brief(facts, "claude-cloud"), "Boot")
+    try:
+        first = run_script(block, clean.worktree, clean.paths, env=clean.env, errexit=False, timeout=30)
+        assert first.returncode == 0, first
+        pid1 = clean.read_server_pid()
+        assert pid1 is not None and alive(pid1)
+        rerun = run_script(block, clean.worktree, clean.paths, env=clean.env, errexit=False, timeout=30)
+        assert rerun.returncode == 0 and "reused" not in rerun.stdout, rerun
+        pid2 = clean.read_server_pid()
+        assert pid2 is not None and pid2 != pid1 and _gone(pid1) and alive(pid2)
+        assert (clean.startup_dir() / "owner").read_text().splitlines()[1] == str(pid2)
+    finally:
+        clean.cleanup_server()
+
+
+@pytest.mark.parametrize("stage", ["before-launch", "after-launch"])
+def test_probe_scratch_refusal_inside_answers_fails_closed(tmp_path: Path, stage: str) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("requires non-root to enforce read-only file permissions")
+    if not (shutil.which("ss") or shutil.which("lsof")):
+        pytest.skip("no listener backend here")
+    fixture = make_reported_fixture(tmp_path)
+    fixture.worktree.mkdir()
+    block = brief_block(render_qa_brief(fixture.facts, "claude-cloud"), "Boot")
+    if stage == "before-launch":
+        block = block.replace(
+            "if answers; then",
+            ': >"$R/answer"; chmod 0444 "$R/answer"\nif answers; then',
+            1,
+        )
+    else:
+        block = block.replace(
+            "while :; do",
+            'while [ ! -s "$SERVER_PID" ]; do sleep 0.05; done; chmod 0444 "$R/answer"\nwhile :; do',
+            1,
+        )
+    try:
+        proc = run_script(block, fixture.worktree, fixture.paths, env=fixture.env, errexit=False, timeout=20)
+        assert proc.returncode == 1, proc
+        assert "boot_seconds" not in proc.stdout
+        assert not (fixture.startup_dir() / "owner").exists()
+        posted = (tmp_path / "posted").read_text().splitlines() if (tmp_path / "posted").exists() else []
+        assert "ready" not in posted
+        if stage == "before-launch":
+            assert not fixture.npm_log.exists()
+            assert posted == []
+        else:
+            pid = fixture.read_server_pid()
+            assert pid is not None and _gone(pid)
+            assert posted == ["boot"]
+    finally:
+        for p in fixture.probe_dir().rglob("answer"):
+            p.chmod(0o644)
+        fixture.cleanup_server()
+
+
+@pytest.mark.parametrize("case", ["invalidation", "replacement"])
+def test_unwritable_owner_prevents_readiness(tmp_path: Path, case: str) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("requires non-root to enforce read-only file permissions")
+    if not (shutil.which("ss") or shutil.which("lsof")):
+        pytest.skip("no listener backend here")
+    fixture = make_reported_fixture(tmp_path)
+    fixture.worktree.mkdir()
+    healthy_flag = tmp_path / "healthy"
+    facts = replace(
+        fixture.facts,
+        lane_config=replace(fixture.facts.lane_config, doctor=(f"test -f {healthy_flag}",)),
+    )
+    block = brief_block(render_qa_brief(facts, "claude-cloud"), "Boot")
+    owner = fixture.startup_dir() / "owner"
+    try:
+        if case == "invalidation":
+            first = run_script(block, fixture.worktree, fixture.paths, env=fixture.env, timeout=30)
+            assert first.returncode == 0, first
+            pid1 = fixture.read_server_pid()
+            assert pid1 is not None and alive(pid1)
+            owner_before = owner.read_bytes()
+            owner.chmod(0o444)
+            second = run_script(block, fixture.worktree, fixture.paths, env=fixture.env, errexit=False, timeout=20)
+            assert second.returncode == 1, second
+            assert "boot_seconds" not in second.stdout
+            assert _gone(pid1)
+            assert fixture.npm_log.read_text().splitlines() == ["boot"]
+            assert (tmp_path / "posted").read_text().splitlines() == ["boot", "ready"]
+            assert owner.read_bytes() == owner_before
+        else:
+            owner.parent.mkdir(parents=True, exist_ok=True)
+            stale = f"{facts.run_id} {facts.lane} 0 {facts.commit}\n999999\n".encode()
+            owner.write_bytes(stale)
+            owner.chmod(0o444)
+            proc = run_script(block, fixture.worktree, fixture.paths, env=fixture.env, errexit=False, timeout=20)
+            assert proc.returncode == 1, proc
+            assert "boot_seconds" not in proc.stdout
+            assert (tmp_path / "posted").read_text().splitlines() == ["boot"]
+            assert owner.read_bytes() == stale
+            pid = int(fixture.server_pid.read_text().strip())
+            assert _gone(pid)
+    finally:
+        if owner.exists():
+            owner.chmod(0o644)
+        fixture.cleanup_server()
