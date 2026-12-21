@@ -2960,7 +2960,6 @@ def test_repeated_finalization_across_restart_keeps_first_final(
     lab.storage.objects[_first_live_key(row.runner, "startup/ready.json")] = receipts["ready"]
     deadline = row.started_at + 300
     lab.run.now[0] = deadline
-    lab.worker._read_heartbeat(row, REPO)
     lab.worker._observe_final([(row, REPO)], deadline)
     before = _saved_startup(lab, row)
     assert before.reached == Milestone.APP_READY
@@ -2976,15 +2975,15 @@ def test_repeated_finalization_across_restart_keeps_first_final(
     assert _saved_startup(lab, row) == before
     assert row.lane_id not in lab.worker._late_probes
     assert _observation(lab, row).final == final
+    milestone = _put_progress(lab, row.runner, receipts, "receipt")
     lab.worker.tick()
     assert lab.lanes()[0][3:5] == _CLOSES["timeout"]
     lab.worker._save_observation(
         row, lambda recorder, attempt: recorder.record_heartbeat_read(attempt, deadline - 5, "read-failed"),
     )
-    assert _heartbeat_record(lab, row).last_read == qa_lane_progress.HeartbeatLastRead(deadline, "absent")
+    assert _heartbeat_record(lab, row).last_read == qa_lane_progress.HeartbeatLastRead(deadline + 10, "absent")
     lab.worker._progress(row, Milestone.BOOT_STARTED, deadline - 5)
     lab.run.now[0] = deadline + 30
-    milestone = _put_progress(lab, row.runner, receipts, "receipt")
     _restart(lab)
     lab.worker.stream_activity()
     recorder = qa_lane_progress.ProgressRecorder(tmp_path / "qa-progress")

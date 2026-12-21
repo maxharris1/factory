@@ -1922,7 +1922,8 @@ class QaWorker:
         if self._progress_only() and isinstance(self.progress, ProgressRecorder):
             with self._progress_lock:
                 try:
-                    return self.progress.load_observation(Attempt(row.lane_id, row.run_id, row.attempt, row.runner))
+                    attempt = Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
+                    return self.progress.load_observation(attempt, strict=True)
                 except Exception as exc:
                     self._note_progress_error(row, exc)
         return None
@@ -2965,7 +2966,7 @@ class QaWorker:
     def _read_heartbeat(self, row: LaneRow, repo: str, *, streaming: bool = False) -> None:
         if row.runner != CLAUDE_CLOUD_RUNNER:
             return
-        if not streaming and self._final_cutoff(row, self.queue.now()) is not None:
+        if not streaming and _in_final_intake(row.reason) and self._final_cutoff(row, self.queue.now()) is not None:
             return
         key = f"{lane_prefix(repo, row.run_id, row.lane_no)}{HEARTBEAT_DIR}attempt-{row.attempt}.txt"
         heartbeat = None
@@ -3176,17 +3177,12 @@ class QaWorker:
         """A private probe can reach disk before the lane close commits."""
         observation = self._load_observation(row)
         final = observation.final if observation else None
-        if final is not None and (final.confirmed or observed_at < final.at):
+        if final is not None and not final.allows_retry(observed_at):
             return final.at
         return None
 
     def _observe_final(self, pending: list[tuple[LaneRow, str]], observed_at: float) -> None:
         deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT
-        pending = [
-            (row, repo) for row, repo in pending
-            if self._final_cutoff(row, observed_at) is None
-            and (row.lane_id in self._closing or self._closed_at(row) is None)
-        ]
         probes: dict[str, tuple[threading.Thread, _FinalProbe]] = {}
         private = self._progress_only()
 
@@ -3238,7 +3234,16 @@ class QaWorker:
                 final.in_time = time.monotonic() <= deadline
                 final.future.set_result(observation)
 
+        started: list[tuple[LaneRow, bool]] = []
         for row, repo in pending:
+            if row.lane_id not in self._closing and self._closed_at(row) is not None:
+                continue
+            history = self._load_observation(row)
+            if history is not None and history.final is not None and not history.final.allows_retry(observed_at):
+                continue
+            if private and history is None and _in_final_intake(row.reason):
+                continue
+            started.append((row, history is not None))
             try:
                 final = _FinalProbe()
                 thread = threading.Thread(target=probe, args=(row, repo, final), daemon=True)
@@ -3246,7 +3251,7 @@ class QaWorker:
             except Exception:
                 continue
             probes[row.lane_id] = thread, final
-        for row, _ in pending:
+        for row, writable in started:
             milestones, failed = [], True
             outcome: FinalOutcome | None = "not-read"
             self._late_probes.pop(row.lane_id, None)
@@ -3268,7 +3273,7 @@ class QaWorker:
             if not milestones and not failed:
                 milestones = [Milestone.RUNNER_ACCEPTED]
             self._record_milestones(row, milestones, failed, observed_at)
-            if outcome is not None:
+            if writable and outcome is not None:
                 self._save_observation(
                     row, lambda recorder, attempt: recorder.record_final(attempt, observed_at, outcome),
                 )
@@ -3344,7 +3349,7 @@ class QaWorker:
             return None
         if found["state"] not in OPEN:
             return found["finished_at"]
-        if found["reason"] in FINAL_INTAKE or _unconfirmed_timeout_stop(found["reason"]) is not None:
+        if _in_final_intake(found["reason"]):
             return self._final_cutoff(row, self.queue.now())
         return None
 
@@ -5455,6 +5460,10 @@ def _scenario(item: Mapping) -> Scenario:
         save=named + tuple(name for name in (AFTER_SCREENSHOT, PASS_OUTPUT) if name not in named),
         target=item.get("target"),
     )
+
+
+def _in_final_intake(reason: str | None) -> bool:
+    return reason in FINAL_INTAKE or _unconfirmed_timeout_stop(reason) is not None
 
 
 def _unconfirmed_timeout_stop(reason: str | None) -> str | None:
