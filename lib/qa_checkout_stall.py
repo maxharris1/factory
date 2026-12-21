@@ -159,15 +159,14 @@ def evaluate(item: StallInput, policy: StallPolicy) -> StallDecision:
     spans = _blind_spans(record, checkout_at, item.cutoff, policy.stale_after) + _blind_spans(
         hb_record, checkout_at, item.cutoff, policy.stale_after,
     )
-    blind = _measure(spans, checkout_at, item.cutoff)
-    observed = (item.cutoff - checkout_at) - blind
+    observed = (item.cutoff - checkout_at) - _measure(spans, checkout_at, item.cutoff)
 
     evidence_at = last_evidence_at(progress)
     alive = evidence_at if evidence_at is not None and evidence_at > checkout_at else None
     if alive is not None and item.cutoff - alive <= policy.stale_after:
         return StallDecision("wait", "liveness-current", checkout_at, observed)
     anchor = checkout_at if alive is None else alive
-    quiet_observed = item.cutoff - anchor - blind
+    quiet_observed = (item.cutoff - anchor) - _measure(spans, anchor, item.cutoff)
     if quiet_observed >= policy.threshold:
         return StallDecision("candidate", "threshold-met", checkout_at, observed, signal_at=item.cutoff)
     return StallDecision("wait", "below-threshold", checkout_at, observed)
