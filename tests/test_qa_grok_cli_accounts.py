@@ -9,9 +9,11 @@ import pytest
 
 from lib.qa_runners import grok_cli_accounts as accounts, registered
 from lib.qa_runners.grok_cli_accounts import (
-    BindResult, Candidate, LoginBinding, LoginEvidence, ProfileKey, bind, measure_profile, scope_digest,
+    BindResult, Candidate, LoginBinding, LoginEvidence, NoSelection, ProfileKey, Selection, bind, measure_profile,
+    scope_digest, select,
 )
-from lib.qa_runners.grok_cli_plan import ChildProfile, LaunchPlan, PinRequest, plan
+from lib.qa_runners.grok_cli_plan import ChildProfile, LaunchPlan, PinRequest, Refusal, plan
+from lib.qa_runners.pool import AccountState
 from tests.test_qa_grok_cli_plan import ACCOUNT, NOW, _proof, _row, _target
 from tests.test_qa_grok_cli_plan import git_calls as git_calls
 from tests.test_qa_grok_cli_plan import git_fixture as git_fixture
@@ -303,3 +305,220 @@ def test_no_admission_on_missing_inputs_or_invalid_time(pair):
     for value in (True, float("nan"), float("inf"), 10**400, -1):
         _refused(a, evidence, "stale-binding", max_age_seconds=value)
         assert bind([a], PIN, TARGET, evidence, value).excluded == (("stale-binding", 1),)
+
+
+def _select(candidates, evidence, states, checkout, **kwargs):
+    return select(candidates, PIN, TARGET, NOW, checkout, {}, evidence=evidence, states=states, **kwargs)
+
+
+def _reader(**states):
+    def read(accounts):
+        return {account: states[account] for account in accounts if account in states}
+    return read
+
+
+def _accounts(result):
+    return [launch.account for launch in result.order]
+
+
+@pytest.mark.parametrize(("first", "second", "winner"), [
+    (AccountState(score=2), AccountState(score=1), ACCOUNT),
+    (AccountState(score=1), AccountState(score=2), "personal-b"),
+    (AccountState(running=1), AccountState(), "personal-b"),
+    (AccountState(recent_placements=1), AccountState(), "personal-b"),
+    (AccountState(last_placed_at=(5.0, 0)), AccountState(last_placed_at=(4.0, 9)), "personal-b"),
+    (AccountState(), AccountState(), ACCOUNT),
+])
+def test_two_account_matrix_ranks_by_headroom(pair, git_fixture, first, second, winner):
+    a, b, evidence = pair
+    states = _reader(**{ACCOUNT: first, "personal-b": second})
+    result = _select([a, b], evidence, states, git_fixture)
+    assert isinstance(result, Selection)
+    assert result.excluded == ()
+    assert result.plan is result.order[0]
+    assert _accounts(result) == [winner, ({ACCOUNT, "personal-b"} - {winner}).pop()]
+    chosen = a if winner == ACCOUNT else b
+    assert dict(result.plan.env)["HOME"] == str(chosen.profile.home.resolve())
+    assert dict(result.plan.env)["GROK_HOME"] == str(chosen.profile.grok_home.resolve())
+
+
+@pytest.mark.parametrize(("state", "proof", "code"), [
+    (None, None, "missing-state"),
+    (object(), None, "missing-state"),
+    (AccountState(score=9, paused=True), None, "paused"),
+    (AccountState(score=9, signed_in=False), None, "signed-out"),
+    (AccountState(score=9, limited=True), None, "exhausted"),
+    (AccountState(score=float("nan")), None, "invalid-state"),
+    (AccountState(score=float("inf")), None, "invalid-state"),
+    (AccountState(score=9, paused=1), None, "invalid-state"),
+    (AccountState(score=9, running=-1), None, "invalid-state"),
+    (AccountState(score=9, recent_placements=True), None, "invalid-state"),
+    (AccountState(score=9, last_placed_at=(float("nan"), 0)), None, "invalid-state"),
+    (AccountState(score=9, last_placed_at=(0.0,)), None, "invalid-state"),
+    (AccountState(score=9), {"paid_credits_blocked": False}, "spend-unprotected"),
+    (AccountState(score=9), {"topups_blocked": False}, "spend-unprotected"),
+    (AccountState(score=9), {"overages_blocked": False}, "spend-unprotected"),
+])
+def test_two_account_matrix_excludes_before_ranking(pair, git_fixture, git_calls, state, proof, code):
+    a, b, evidence = pair
+    if proof is not None:
+        a = replace(a, proof=_proof(**proof))
+        evidence.enroll(a, "login-a")
+    states = {"personal-b": AccountState()}
+    if state is not None:
+        states[ACCOUNT] = state
+    git_calls.clear()
+    healthy = _select([b], evidence, _reader(**states), git_fixture)
+    planned_once = len(git_calls)
+    git_calls.clear()
+    result = _select([a, b], evidence, _reader(**states), git_fixture)
+    assert isinstance(result, Selection)
+    assert _accounts(result) == ["personal-b"]
+    assert result.excluded == ((code, 1),)
+    assert len(git_calls) == planned_once and healthy.plan == result.plan
+    assert _select([a], evidence, _reader(**states), git_fixture) == NoSelection("no-eligible-candidate", ((code, 1),))
+
+
+class FalsyReader(dict):
+    def __call__(self, accounts):
+        return {account: AccountState() for account in accounts}
+
+
+def test_unreadable_states_never_default_to_healthy(pair, git_fixture):
+    a, b, evidence = pair
+    missing = NoSelection("no-eligible-candidate", (("missing-state", 2),))
+
+    def raises(error):
+        def read(accounts):
+            raise error
+        return read
+
+    for states in (None, raises(LookupError()), raises(OSError()), lambda accounts: [AccountState()]):
+        assert _select([a, b], evidence, states, git_fixture) == missing
+    assert not FalsyReader()
+    assert _accounts(_select([a, b], evidence, FalsyReader(), git_fixture)) == [ACCOUNT, "personal-b"]
+
+
+def test_empty_selection_reads_nothing(git_fixture):
+    def fail(*_):
+        raise AssertionError("consulted")
+    assert _select([], fail, fail, git_fixture) == NoSelection("no-candidates", ())
+
+
+def test_plan_refusal_keeps_healthy_sibling(pair, git_fixture):
+    a, b, evidence = pair
+    def gate(launch):
+        return Refusal("gated") if launch.account == ACCOUNT else None
+    states = _reader(**{ACCOUNT: AccountState(score=9), "personal-b": AccountState()})
+    result = _select([a, b], evidence, states, git_fixture, post_gates=(gate,))
+    assert _accounts(result) == ["personal-b"]
+    assert result.excluded == (("gated", 1),)
+
+
+@pytest.fixture
+def duplicate(pair, tmp_path):
+    a, b, evidence = pair
+    second = _candidate(tmp_path / "a2", ACCOUNT)
+    evidence.enroll(second, "login-a")
+    return a, second, b, evidence
+
+
+def test_duplicate_login_never_adds_capacity(duplicate, git_fixture):
+    a, second, b, evidence = duplicate
+    healthy = _reader(**{ACCOUNT: AccountState(), "personal-b": AccountState()})
+    for candidates in ([a, a], [a, second]):
+        result = _select(candidates, evidence, healthy, git_fixture)
+        assert _accounts(result) == [ACCOUNT]
+        assert result.excluded == (("duplicate-login", 1),)
+    result = _select([a, second, b], evidence, healthy, git_fixture)
+    assert _accounts(result) == [ACCOUNT, "personal-b"]
+    assert dict(result.plan.env)["HOME"] == str(a.profile.home.resolve())
+    assert result.excluded == (("duplicate-login", 1),)
+
+
+@pytest.mark.parametrize(("state", "gated", "code"), [
+    (AccountState(paused=True), False, "paused"),
+    (AccountState(limited=True), False, "exhausted"),
+    (None, False, "missing-state"),
+    (AccountState(), True, "gated"),
+])
+def test_excluded_login_is_not_rescued_by_its_duplicate(duplicate, git_fixture, state, gated, code):
+    a, second, b, evidence = duplicate
+    states = {"personal-b": AccountState()}
+    if state is not None:
+        states[ACCOUNT] = state
+    first_home = str(a.profile.home.resolve())
+    def gate(launch):
+        return Refusal("gated") if gated and dict(launch.env)["HOME"] == first_home else None
+    kwargs = {"post_gates": (gate,)}
+    expected = ((code, 1), ("duplicate-login", 1))
+    assert _select([a, second], evidence, _reader(**states), git_fixture, **kwargs) == NoSelection(
+        "no-eligible-candidate", tuple(sorted(expected)),
+    )
+    result = _select([a, second, b], evidence, _reader(**states), git_fixture, **kwargs)
+    assert _accounts(result) == ["personal-b"]
+    assert result.excluded == tuple(sorted(expected))
+
+
+def test_no_selection_is_redacted(duplicate, tmp_path, git_fixture):
+    a, second, b, evidence = duplicate
+    result = _select([a, second, replace(b, profile=a.profile)], evidence, None, git_fixture)
+    assert result == NoSelection("no-eligible-candidate", (("duplicate-login", 1), ("missing-state", 1), ("swapped-profile", 1)))
+    for private in (str(tmp_path), ACCOUNT, "personal-b", "login-a", _digest(a.proof)):
+        assert private not in repr(result)
+
+
+@pytest.mark.parametrize("b_state", [AccountState(score=1), AccountState(paused=True)])
+def test_profile_rebound_after_binding_is_discarded(pair, tmp_path, git_fixture, b_state):
+    a, b, evidence = pair
+    link = tmp_path / "current"
+    link.symlink_to(a.profile.home.parent)
+    a = replace(a, profile=ChildProfile(link / "home", link / "grok"))
+    evidence.enroll(a, "login-a")
+
+    def read(accounts):
+        nxt = tmp_path / "next"
+        nxt.symlink_to(b.profile.home.parent)
+        nxt.replace(link)
+        return {ACCOUNT: AccountState(score=9), "personal-b": b_state}
+
+    result = _select([a, b], evidence, read, git_fixture)
+    if b_state.paused:
+        assert result == NoSelection("no-eligible-candidate", (("paused", 1), ("swapped-profile", 1)))
+    else:
+        assert _accounts(result) == ["personal-b"]
+        assert dict(result.plan.env)["HOME"] == str(b.profile.home.resolve())
+        assert result.excluded == (("swapped-profile", 1),)
+
+
+def test_stable_symlinked_profile_still_selected(pair, tmp_path, git_fixture):
+    a, b, evidence = pair
+    link = tmp_path / "current"
+    link.symlink_to(a.profile.home.parent)
+    a = replace(a, profile=ChildProfile(link / "home", link / "grok"))
+    evidence.enroll(a, "login-a")
+    states = _reader(**{ACCOUNT: AccountState(score=9), "personal-b": AccountState(score=1)})
+    result = _select([a, b], evidence, states, git_fixture)
+    assert _accounts(result) == [ACCOUNT, "personal-b"]
+    assert result.excluded == ()
+
+
+
+@pytest.mark.parametrize("b_state", [AccountState(score=1), AccountState(paused=True)])
+def test_profile_rebound_while_checking_sibling_is_discarded(pair, tmp_path, git_fixture, monkeypatch, b_state):
+    a, b, evidence = pair
+    check = accounts._state_issue
+
+    def rebind_on_sibling(state):
+        if state is b_state:
+            (tmp_path / "a").rename(tmp_path / "a-old")
+            (tmp_path / "a").symlink_to(tmp_path / "b")
+        return check(state)
+
+    monkeypatch.setattr(accounts, "_state_issue", rebind_on_sibling)
+    result = _select([a, b], evidence, _reader(**{ACCOUNT: AccountState(score=9), "personal-b": b_state}), git_fixture)
+    if b_state.paused:
+        assert result == NoSelection("no-eligible-candidate", (("paused", 1), ("swapped-profile", 1)))
+    else:
+        assert _accounts(result) == ["personal-b"]
+        assert result.excluded == (("swapped-profile", 1),)
