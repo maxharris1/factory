@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from math import isfinite
 
 from lib.qa_runners import Lane
-from lib.qa_runners.grok_cli_accounts import EXCLUSION_CODES, REASONS, Candidate, TrustedEvidence
+from lib.qa_runners.grok_cli_accounts import EXCLUSION_CODES, REASONS, Candidate, NoSelection, TrustedEvidence, select
 from lib.qa_runners.grok_cli_contract import (
     PINNED_CLI_VERSION,
     AbsenceDecision,
@@ -17,16 +17,28 @@ from lib.qa_runners.grok_cli_contract import (
     HelpFixtures,
     ListingObservation,
     WorkerConsumerDecision,
+    WorkerRuntimeProofs,
     capability_matrix,
+    consume_contract_decision,
+    contract_plan_gate,
     evaluate_contract,
     listing_proves_absence,
 )
 from lib.qa_runners.grok_cli_help import capability_matrix_from_help
-from lib.qa_runners.grok_cli_plan import SUPPORTED_CLI_PARAMS, CheckoutSpec, LaunchPlan, PinRequest, Refusal
+from lib.qa_runners.grok_cli_plan import (
+    PROVIDER,
+    SUPPORTED_CLI_PARAMS,
+    CheckoutSpec,
+    LaunchPlan,
+    LaunchTarget,
+    PinRequest,
+    Refusal,
+    inspect_checkout,
+)
 from lib.qa_runners.grok_cli_observer import observe_bound_attempt
 from lib.qa_runners.grok_cli_records import observe_versioned_records
 from lib.qa_runners.pool import AccountStateReader
-from lib.qa_trial_profiles import OMITTED, PIN, BoundProfile, ExecutionReceipt, qualify_attempt
+from lib.qa_trial_profiles import OMITTED, PIN, BoundProfile, ExecutionReceipt, environment_fingerprint, qualify_attempt
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 
 __all__ = [
@@ -42,6 +54,7 @@ __all__ = [
     "ReadinessDecision",
     "ServedProfileProof",
     "UnattendedCancellationProof",
+    "evaluate_production_readiness",
     "evaluate_versioned_contract",
     "observe_bound_attempt",
     "observe_versioned_records",
@@ -70,6 +83,7 @@ _SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _BUNDLE_PROOFS = FIRST_MISSING_PROOF_ORDER[5:]
 _BUNDLE_PROOF_SET = frozenset(_BUNDLE_PROOFS)
 _FIRST_BUNDLE_PROOF = _BUNDLE_PROOFS[0]
+_UNSELECTED_ACCOUNT = "unselected"
 
 
 def _validate_model(model: object, approved_models: frozenset[str]) -> Refusal | None:
@@ -480,3 +494,111 @@ def verify_proof_bundle(
         if isinstance(outcome, AbsenceDecision):
             absence = outcome
     return ProofBundleVerdict(None, None, absence)
+
+
+def _refuse(
+    step: str, code: str, pin: PinRequest | None = None, contract: ContractDecision | None = None,
+    consumer: WorkerConsumerDecision | None = None,
+) -> ReadinessDecision:
+    return ReadinessDecision(
+        False, first_missing_proof=step, refusal_code=code, resolved_pin=pin, contract_decision=contract,
+        consumer_decision=consumer,
+    )
+
+
+def _opt_in_issue(opt_in: object, now: object) -> str | None:
+    if type(opt_in) is not ProductionOptIn:
+        return "pilot-pass-only" if isinstance(opt_in, Mapping) and "pilot" in opt_in else "invalid-opt-in"
+    if (
+        type(opt_in.candidates) not in (tuple, list)
+        or not (opt_in.environ is None or isinstance(opt_in.environ, Mapping))
+        or type(opt_in.cli_version) is not str
+    ):
+        return "invalid-opt-in"
+    for value in (now, opt_in.max_age_seconds):
+        if not _is_finite_number(value) or value < 0:  # type: ignore[operator]
+            return "invalid-clock"
+    return None if opt_in.enabled is True else "opt-in-disabled"
+
+
+def evaluate_production_readiness(lane: object, opt_in: object, *, now: object) -> ReadinessDecision:
+    """Decide whether ``lane`` may use the personal Grok CLI transport, refusing at the first missing proof.
+
+    It never sends, registers or launches anything; its only side effects are read-only git calls on the checkout.
+    """
+    code = _opt_in_issue(opt_in, now)
+    if code is not None:
+        return _refuse("trusted-opt-in", code)
+    assert isinstance(opt_in, ProductionOptIn) and isinstance(now, (int, float))
+
+    pin = resolve_pin(lane, approved_models=opt_in.approved_models, operator_pin=opt_in.operator_pin)
+    if isinstance(pin, Refusal):
+        return _refuse("explicit-grok-pin", pin.code)
+    assert isinstance(lane, Lane)
+
+    contract = evaluate_versioned_contract(
+        opt_in.help_fixtures,
+        CommandRequest(pin, opt_in.approved_models),
+        opt_in.capability_evidence,
+        expected_cli_version=opt_in.cli_version,
+    )
+    if contract.status != "compatible" or contract.matrix is None:
+        return _refuse("cli-contract", f"contract-{contract.status}", pin, contract)
+
+    if not all(
+        type(value) is str and value.strip()
+        for value in (lane.lane_id, lane.brief, lane.repo, lane.base_ref, lane.environment_name)
+    ):
+        return _refuse("revision-and-environment", "invalid-target", pin, contract)
+    cli_params = frozenset(flag.removeprefix("--") for flag in contract.matrix.send_value_flags)
+    target = LaunchTarget(
+        lane_id=lane.lane_id,
+        brief=lane.brief,
+        repo=lane.repo,
+        base_ref=lane.base_ref,
+        account=_UNSELECTED_ACCOUNT,
+        environment_name=lane.environment_name,
+        approved=opt_in.approved_models,
+        cli_params=cli_params & SUPPORTED_CLI_PARAMS,
+    )
+    fingerprint = environment_fingerprint(PROVIDER, lane.environment_name)
+    measured = inspect_checkout(opt_in.checkout, target, fingerprint)
+    if isinstance(measured, Refusal):
+        return _refuse("revision-and-environment", measured.code, pin, contract)
+    if lane.commits != tuple(dict.fromkeys((measured.head, measured.trusted_base))):
+        return _refuse("revision-and-environment", "lane-commits-mismatch", pin, contract)
+
+    selection = select(
+        opt_in.candidates, pin, target, now, opt_in.checkout, opt_in.environ,
+        evidence=opt_in.evidence,
+        states=opt_in.states,
+        max_age_seconds=opt_in.max_age_seconds,
+        post_gates=(contract_plan_gate(contract, verified_pin=pin),),
+    )
+    if isinstance(selection, NoSelection):
+        code = selection.excluded[0][0] if len(selection.excluded) == 1 else selection.reason
+        return _refuse("included-only-protection", code, pin, contract)
+    launch_plan = selection.plan
+    if (launch_plan.head, launch_plan.trusted_base, launch_plan.environment_fingerprint) != (
+        measured.head, measured.trusted_base, fingerprint
+    ):
+        return _refuse("included-only-protection", "plan-drift", pin, contract)
+
+    verdict = verify_proof_bundle(
+        opt_in.proof_bundle, launch_plan, contract, now=now, max_age_seconds=opt_in.max_age_seconds
+    )
+    if verdict.first_missing_proof is not None and verdict.refusal_code is not None:
+        return _refuse(verdict.first_missing_proof, verdict.refusal_code, pin, contract)
+
+    # stop_ready=True only because verify_proof_bundle accepted this plan's UnattendedCancellationProof.
+    consumer = consume_contract_decision(
+        contract,
+        plan_result=launch_plan,
+        runtime_proofs=WorkerRuntimeProofs(no_duplicate=verdict.absence, stop_ready=True),
+        expected_pin=pin,
+    )
+    if not consumer.ready_for_launch_gate:
+        return _refuse("unattended-cancellation", "consumer-gate-refused", pin, contract, consumer)
+    return ReadinessDecision(
+        True, resolved_pin=pin, contract_decision=contract, consumer_decision=consumer, launch_plan=launch_plan
+    )
