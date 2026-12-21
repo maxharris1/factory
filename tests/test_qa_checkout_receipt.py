@@ -429,7 +429,8 @@ def test_wrong_attempt_commit_or_base_receipt_is_malformed(tmp_path: Path) -> No
         ("schema", 2), ("schema", True), ("run_id", "another"), ("lane", 2), ("lane", True),
         ("attempt", 2), ("attempt", True), ("commit", "wrong"), ("phase", "checkout"), ("outcome", "blocked"),
         ("tools", "11"), ("tools", "110"), ("tools", "112"), ("files", "11"), ("files", "0"),
-        ("deps", "unchecked"), ("setting", True), ("setting", "invalid"), ("extra", "ignored"),
+        ("deps", "unchecked"), ("setting", True), ("setting", "invalid"), ("setting", "true"),
+        ("setting", "false"), ("extra", "ignored"),
     ):
         assert parse(_checks_bytes(row, **{field: value}), row, NPM) is None, field
     for bad in (
@@ -591,6 +592,82 @@ def test_bound_receipt_survives_sweep_and_worker_restart(
         recorder = lab.worker.progress
         assert isinstance(recorder, ProgressRecorder)
         assert recorder.retention(reloaded.attempt) == "complete"
+
+
+@pytest.mark.parametrize("read", ["poll", "final"])
+@pytest.mark.parametrize("setting", ["true", "false"])
+def test_setting_claim_without_trusted_check_is_malformed(
+    tmp_path: Path, replay_root: Path, setting: str, read: str,
+) -> None:
+    lab = _declaring(_private_signed_lab(tmp_path, replay_root))
+    row = _launch(lab, "claude-cloud")
+    key = _first_live_key(row.runner, "startup/checks.json")
+    lab.storage.objects[key] = _checks_bytes(row, setting=setting)
+    if read == "poll":
+        _private_poll(lab, row.started_at + 100)
+        assert _saved_startup(lab, row).checks == "malformed"
+        del lab.storage.objects[key]
+    assert _checks_token(_time_out(lab, row)) == "malformed"
+    saved = _saved_startup(lab, row)
+    assert (saved.checks, saved.checks_receipt) == ("malformed", None)
+
+
+@pytest.mark.parametrize("stopped", ["checks-save", "final-marker"])
+def test_receipt_survives_worker_stop_during_final_writes(
+    tmp_path: Path, replay_root: Path, stopped: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab = _declaring(_private_signed_lab(tmp_path, replay_root))
+    row = _launch(lab, "claude-cloud")
+    _private_poll(lab, row.started_at + 100)
+    assert _saved_startup(lab, row).checks == "absent"
+    lab.storage.objects[_first_live_key(row.runner, "startup/checks.json")] = _checks_bytes(row)
+
+    def stop(*_: object) -> None:
+        raise SystemExit
+
+    if stopped == "checks-save":
+        monkeypatch.setattr(lab.worker, "_save_checks", stop)
+    else:
+        monkeypatch.setattr(lab.worker.progress, "record_final", stop)
+    with pytest.raises(SystemExit):
+        _poll_at(lab, row.started_at + 300)
+    assert _observation(lab, row).final is None
+    assert _saved_startup(lab, row).checks == ("absent" if stopped == "checks-save" else "recorded")
+
+    _restart(lab)
+    assert _checks_token(_time_out(lab, row)) == RECORDED
+    assert _observation(lab, row).final is not None
+    _sweep_startup_run(lab, row)
+    _restart(lab)
+    assert _checks_token(_stall(lab, row)) == RECORDED
+
+
+@pytest.mark.parametrize("late", [True, False])
+def test_final_checks_read_is_judged_by_when_it_finished(
+    tmp_path: Path, replay_root: Path, late: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab = _declaring(_private_signed_lab(tmp_path, replay_root))
+    row = _launch(lab, "claude-cloud")
+    key = _first_live_key(row.runner, "startup/checks.json")
+    lab.storage.objects[key] = _checks_bytes(row)
+    fetch, record = lab.storage.fetch, lab.worker._record_milestones
+    past_limit = qa_cloud.TELEMETRY_FINISH_TIMEOUT + 0.05
+
+    def slow_fetch(name: str, dest: Path, cap: int) -> bool:
+        if name == key and late:
+            time.sleep(past_limit)
+        return fetch(name, dest, cap)
+
+    def slow_record(*args: Any, **kwargs: Any) -> None:
+        time.sleep(past_limit + 0.2)
+        record(*args, **kwargs)
+
+    monkeypatch.setattr(lab.storage, "fetch", slow_fetch)
+    monkeypatch.setattr(lab.worker, "_record_milestones", slow_record)
+    state = "unavailable" if late else "recorded"
+    assert _checks_token(_time_out(lab, row)) == (RECORDED if state == "recorded" else state)
+    assert _saved_startup(lab, row).checks == state
+    assert key in lab.storage.fetched
 
 
 def test_absent_malformed_unavailable_not_offered_distinct_on_timeout(

@@ -3078,19 +3078,23 @@ class QaWorker:
             if self._closed_at(row) is None:
                 self._save_checks(recorder, row, state, receipt)
 
-    def _start_final_checks(self, row: LaneRow, repo: str) -> Callable[[float], None] | None:
+    def _start_final_checks(self, row: LaneRow, repo: str, deadline: float) -> Callable[[], None] | None:
         read = self._checks_read(row, repo)
         if read is None:
             return None
         recorder, fetch = read
         future: Future[tuple[ChecksState, CheckoutChecks | None]] = Future()
 
+        def finish() -> None:
+            result = fetch()
+            future.set_result(result if time.monotonic() <= deadline else ("unavailable", None))
+
         try:
-            threading.Thread(target=lambda: future.set_result(fetch()), daemon=True).start()
+            threading.Thread(target=finish, daemon=True).start()
         except RuntimeError:
             future.set_result(("unavailable", None))
 
-        def save(deadline: float) -> None:
+        def save() -> None:
             try:
                 state, receipt = future.result(timeout=max(0.0, deadline - time.monotonic()))
             except TimeoutError:
@@ -3699,7 +3703,7 @@ class QaWorker:
                 final.future.set_result(observation)
 
         started: list[tuple[LaneRow, bool]] = []
-        checks: list[Callable[[float], None]] = []
+        checks: dict[str, Callable[[], None]] = {}
         for row, repo in pending:
             if row.lane_id not in self._closing and self._closed_at(row) is not None:
                 continue
@@ -3709,8 +3713,8 @@ class QaWorker:
             if private and history is None and _in_final_intake(row.reason):
                 continue
             started.append((row, history is not None))
-            if save := self._start_final_checks(row, repo):
-                checks.append(save)
+            if save := self._start_final_checks(row, repo, deadline):
+                checks[row.lane_id] = save
             try:
                 final = _FinalProbe()
                 thread = threading.Thread(target=probe, args=(row, repo, final), daemon=True)
@@ -3740,12 +3744,13 @@ class QaWorker:
             if not milestones and not failed:
                 milestones = [Milestone.RUNNER_ACCEPTED]
             self._record_milestones(row, milestones, failed, observed_at)
+            # A final marker stops later probes, so the checks outcome is saved before it.
+            if save := checks.get(row.lane_id):
+                save()
             if writable and outcome is not None:
                 self._save_observation(
                     row, lambda recorder, attempt: recorder.record_final(attempt, observed_at, outcome),
                 )
-        for save in checks:
-            save(deadline)
 
     def _record_milestones_locked(
         self, recorder: ProgressRecorder, row: LaneRow, milestones: list[Milestone], failed: bool,
@@ -5389,7 +5394,8 @@ def _checks_receipt(data: bytes, row: LaneRow, declared: QaLanePrerequisites) ->
         return None
     if (receipt.deps == "unchecked") != ("package.json" not in declared.boot_files):
         return None
-    return receipt
+    # _lane selects no required-setting check, so no lane can vouch for a boolean.
+    return receipt if receipt.setting == "unknown" else None
 
 
 def _oversized_fetch(exc: Exception, key: str, cap: int) -> bool:
