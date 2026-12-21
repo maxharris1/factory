@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import time
@@ -25,6 +26,7 @@ from tests.test_qa_brief import GIT_ENV, RUNNERS, _git, _telemetry_receiver, bri
 from tests.test_qa_prerequisite_readiness import SHELLS, SWARM, _assert_blocked_handover, _facts, _tool
 
 NPM = QaLanePrerequisites(("node", "npm", "npx"), ("package.json",))
+_UTILITIES = ("bash", "curl", "git", "grep", "mkdir", "sh", "sleep", "touch")
 _HEARTBEAT = upload_link("live/heartbeat/attempt-1.txt")
 
 
@@ -64,15 +66,18 @@ def _with_checks(facts: LaneFacts, *, checks: bool = True, heartbeat: bool = Fal
 
 
 def _tools(tmp_path: Path, *, missing: str = "", broken: str = "") -> dict[str, str]:
-    tools = tmp_path / "bin"
+    tools, utilities = tmp_path / "bin", tmp_path / "utilities"
     tools.mkdir()
+    utilities.mkdir()
+    for name in _UTILITIES:
+        (utilities / name).symlink_to(shutil.which(name))
     for name in NPM.executables:
         if name != missing:
             _tool(tools / name, mode=0o644 if name == broken else 0o755)
     outside = tmp_path / "outside"
     (outside / "node_modules").mkdir(parents=True)
     (outside / "package.json").write_text("{}\n")
-    return {**GIT_ENV, "PATH": f"{tools}:/usr/bin:/bin", "CDPATH": str(tmp_path)}
+    return {**GIT_ENV, "PATH": f"{tools}:{utilities}", "CDPATH": str(tmp_path)}
 
 
 def _checkout(brief: str, clone: Path, tmp_path: Path, env: dict[str, str], url: str, shell: str = "sh",
