@@ -25,15 +25,17 @@ from pathlib import Path
 
 import pytest
 
+from lib import qa_evidence
 from lib.brief import BriefError, render_qa_brief
 from lib.brief import qa as qa_brief
 from lib.brief.qa import WORKTREE, LaneFacts, Scenario, pack_ids
 from lib.factory_md import QaLane, QaLanePrerequisites
 from lib.qa_cloud import LaneRow, qa_id, rejection, s_id
 from lib.qa_runners._claude_cloud_exec import LAUNCH_ARGUMENT_CAP
+from lib.qa_runners.claude_cloud import BriefTooLarge, check_brief
 from lib.qa_storage import (
     HEARTBEAT_CAP, HEARTBEAT_ENTRIES, STARTUP_PHASES, STARTUP_RECEIPT_CAP, CheckpointLinks, DownloadLink,
-    StartupLink, UploadLink, links_for_lane, parse_heartbeat,
+    StartupLink, UploadLink, lane_prefix, links_for_lane, parse_heartbeat,
 )
 from tests.procs import alive
 from tests.regenerate_brief_snapshots import (
@@ -195,7 +197,11 @@ def test_result_file_says_blocked_when_boot_or_health_check_failed() -> None:
 
 
 GIT_ENV = {
-    **os.environ,
+    **{
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"SSH_CLIENT", "SSH_CONNECTION", "SSH2_CLIENT", "BASH_ENV", "ENV"}
+    },
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_CONFIG_GLOBAL": os.devnull,
     "GIT_TERMINAL_PROMPT": "0",
@@ -3092,6 +3098,392 @@ def test_invalid_prerequisites_are_refused(invalid: QaLanePrerequisites) -> None
     lane = replace(QA_FACTS.lane_config, prerequisites=invalid)
     with pytest.raises(BriefError, match="prerequisites"):
         render_qa_brief(replace(QA_FACTS, lane_config=lane), "claude-cloud")
+
+
+def _lane_row(facts: LaneFacts, runner: str = "claude-cloud") -> LaneRow:
+    tested = facts.base_commit if facts.kind in {"base-check", "regression"} else facts.commit
+    return LaneRow(
+        lane_id="lane", run_id=facts.run_id, job_id="job", slice=0, kind=facts.kind, lane_no=facts.lane,
+        scenarios=tuple(qa_id(s.id) for s in facts.scenarios), commit=tested, base_commit=facts.base_commit,
+        runner=runner, agent_id=None, agent_url=None, state="running", attempt=facts.attempt, reason=None,
+        result=None, started_at=0, launch_called_at=None, pack_keys=None,
+    )
+
+
+class _MemoryStorage:
+    def __init__(self, blobs: dict[str, bytes]) -> None:
+        self._blobs = blobs
+
+    def fetch(self, key: str, dest: Path, max_bytes: int) -> bool:
+        data = self._blobs.get(key)
+        if data is None:
+            return False
+        assert len(data) <= max_bytes
+        dest.write_bytes(data)
+        return True
+
+
+def _write_fake_tools(
+    tools: Path, *, missing: set[str] = frozenset(), curl_wrapper: str | None = None,
+) -> dict[str, str]:
+    tools.mkdir(parents=True, exist_ok=True)
+    if not (tools / "python3").exists():
+        (tools / "python3").symlink_to(sys.executable)
+    env = {**GIT_ENV, "PATH": f"{tools}:/usr/bin:/bin"}
+    for name in (*_CLIS, "npm"):
+        if name in missing:
+            assert shutil.which(name, path=env["PATH"]) is None
+            continue
+        script = "mkdir -p node_modules" if name == "npm" else 'echo "$CANARY"; touch "$0.ran"'
+        (tools / name).write_text(f"#!/bin/sh\n{script}\n")
+        (tools / name).chmod(0o755)
+    if curl_wrapper is not None:
+        (tools / "curl").write_text(curl_wrapper)
+        (tools / "curl").chmod(0o755)
+    return env
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash"])
+@pytest.mark.parametrize(
+    ("startup", "heartbeat"),
+    [(True, True), (True, False), (False, False)],
+    ids=["heartbeat-and-startup", "startup-only", "omitted-observations"],
+)
+def test_prerequisite_boot_parity_without_node_modules(
+    tmp_path: Path, shell: str, startup: bool, heartbeat: bool,
+) -> None:
+    clone, sha, env = _npm_project(tmp_path, missing=None)
+    (tmp_path / "bin/python3").symlink_to(sys.executable)
+    lane = QaLane(
+        boot="test ! -d node_modules && npm ci && touch booted",
+        base_url=f"http://127.0.0.1:{free_port()}/",
+        prerequisites=QaLanePrerequisites(_CLIS, (_BOOT_FILE,)),
+    )
+    facts = replace(QA_FACTS, commit=sha, lane_config=lane)
+    if startup:
+        facts = _with_startup(facts)
+    if heartbeat:
+        facts = replace(facts, links=replace(facts.links, heartbeat=_HEARTBEAT))
+    brief = render_qa_brief(facts, "claude-cloud")
+    worktree = tmp_path / "wt"
+    swarm = tmp_path / "swarm"
+    script = "\n".join((brief_block(brief, "Exact commit"), f"cd {WORKTREE}", brief_block(brief, "Boot")))
+    with _telemetry_receiver() as (url, hits):
+        paths = {WORKTREE: worktree, "/tmp/swarm-42": swarm, UPLOADS: url}
+        proc = run_script(script, clone, paths, env=env, shell=shell, timeout=15)
+    assert proc.returncode == 0, proc.stderr
+    assert _git("rev-parse", "HEAD", cwd=worktree) == sha
+    assert (worktree / "node_modules").is_dir()
+    assert (worktree / "booted").exists()
+    assert not (swarm / "worker-1/result.json").exists()
+    assert not list((tmp_path / "bin").glob("*.ran"))
+    assert not (worktree / "ran-script").exists()
+    receipts = [hit.name for hit in hits if hit.key != _HEARTBEAT.key]
+    assert receipts == (["checkout-start.json", "checkout.json", "boot.json", "ready.json"] if startup else [])
+    assert any(hit.key == _HEARTBEAT.key for hit in hits) == heartbeat
+
+
+@pytest.mark.parametrize("runner", RUNNERS)
+def test_undeclared_project_stays_byte_compatible_and_boots_without_tools(tmp_path: Path, runner: str) -> None:
+    for case, facts in sorted(QA_CASES.items()):
+        expected = render_qa_snapshot(case)
+        assert render_qa_brief(facts, runner) == expected
+        explicit = replace(facts, lane_config=replace(facts.lane_config, prerequisites=QaLanePrerequisites()))
+        assert render_qa_brief(explicit, runner) == expected
+        assert "Missing prerequisites" not in expected
+
+    clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
+    lane = QaLane(boot="touch booted", base_url=f"http://127.0.0.1:{free_port()}/")
+    brief = render_qa_brief(replace(QA_FACTS, commit=sha, lane_config=lane), runner)
+    worktree = tmp_path / "wt"
+    swarm = tmp_path / "swarm"
+    env = {**GIT_ENV, "PATH": "/usr/bin:/bin"}
+    for name in _CLIS:
+        assert shutil.which(name, path=env["PATH"]) is None
+    script = "\n".join((brief_block(brief, "Exact commit"), f"cd {WORKTREE}", brief_block(brief, "Boot")))
+    proc = run_script(script, clone, {WORKTREE: worktree, "/tmp/swarm-42": swarm}, env=env, timeout=15)
+    assert proc.returncode == 0, proc.stderr
+    assert _git("rev-parse", "HEAD", cwd=worktree) == sha
+    assert (worktree / "booted").exists()
+    assert not (worktree / _BOOT_FILE).exists()
+    assert not (swarm / "worker-1/result.json").exists()
+
+
+@pytest.mark.parametrize("boot_file_on", ["base", "head"])
+def test_head_and_base_check_validate_their_own_worktrees(tmp_path: Path, boot_file_on: str) -> None:
+    clone = tmp_path / "clone"
+    _git("init", "-b", "main", clone, cwd=tmp_path)
+    (clone / "package.json").write_text("{}")
+    if boot_file_on == "base":
+        (clone / _BOOT_FILE).parent.mkdir(parents=True)
+        (clone / _BOOT_FILE).write_text("touch ran-script\n")
+    _git("add", ".", cwd=clone)
+    _git("commit", "-m", "base", cwd=clone)
+    base_sha = _git("rev-parse", "HEAD", cwd=clone)
+
+    _git("checkout", "-b", "pr", cwd=clone)
+    if boot_file_on == "base":
+        (clone / _BOOT_FILE).unlink()
+        (clone / "factory.md").write_text("---\nqa:\n  lane:\n    prerequisites: {}\n---\n")
+    else:
+        (clone / _BOOT_FILE).parent.mkdir(parents=True)
+        (clone / _BOOT_FILE).write_text("touch ran-script\n")
+    _git("add", "-A", cwd=clone)
+    _git("commit", "-m", "head", cwd=clone)
+    head_sha = _git("rev-parse", "HEAD", cwd=clone)
+    _git("checkout", "main", cwd=clone)
+    _git("tag", f"factory-qa/{head_sha}", head_sha, cwd=clone)
+    _git("branch", "-D", "pr", cwd=clone)
+
+    env = _write_fake_tools(tmp_path / "bin")
+    lane = QaLane(
+        boot="npm ci && touch booted",
+        base_url=f"http://127.0.0.1:{free_port()}/",
+        prerequisites=QaLanePrerequisites(_CLIS, (_BOOT_FILE,)),
+    )
+    for kind in ("head", "base-check", "regression"):
+        facts = replace(QA_FACTS, commit=head_sha, base_commit=base_sha, kind=kind, lane_config=lane)
+        brief = render_qa_brief(facts, "claude-cloud")
+        worktree = tmp_path / f"wt-{kind}"
+        swarm = tmp_path / f"swarm-{kind}"
+        script = "\n".join((brief_block(brief, "Exact commit"), f"cd {WORKTREE}", brief_block(brief, "Boot")))
+        proc = run_script(script, clone, {WORKTREE: worktree, "/tmp/swarm-42": swarm}, env=env, timeout=15)
+        on_base = kind in {"base-check", "regression"}
+        expected_sha = base_sha if on_base else head_sha
+        assert _git("rev-parse", "HEAD", cwd=worktree) == expected_sha
+        should_pass = on_base == (boot_file_on == "base")
+        result = swarm / "worker-1/result.json"
+        if should_pass:
+            assert proc.returncode == 0, proc.stderr
+            assert (worktree / "booted").exists()
+            assert not result.exists()
+        else:
+            assert proc.returncode != 0
+            assert proc.stdout == f"Missing prerequisites: {_BOOT_FILE}\n"
+            assert not (worktree / "booted").exists()
+            blocked = json.loads(result.read_bytes())
+            assert blocked["status"] == "BLOCKED"
+            assert blocked["kind"] == kind
+            assert blocked["commit"] == expected_sha
+            assert blocked["base_commit"] == base_sha
+            assert blocked["missing"] == [_BOOT_FILE]
+            assert rejection(_lane_row(facts), blocked, facts.verify) is None
+
+
+def test_prerequisite_brief_size_fallback_preserves_verification_and_order(tmp_path: Path) -> None:
+    storage = _s3_storage(endpoint="https://store.example")
+    lane = QaLane(
+        boot="npm ci && touch booted",
+        base_url=f"http://127.0.0.1:{free_port()}/",
+        prerequisites=QaLanePrerequisites(_CLIS, (_BOOT_FILE,)),
+    )
+
+    def make_facts(count: int, sha: str) -> LaneFacts:
+        scenarios = tuple(
+            Scenario(
+                id=s_id(f"qa-{n}"),
+                criterion=f"ac-{n}",
+                steps=("open the home page",),
+                pass_test="the page shows its title",
+                pack="demo",
+                save=("after-screenshot.png", "pass-test-output.txt"),
+            )
+            for n in range(1, count + 1)
+        )
+        links = links_for_lane(
+            QA_FACTS.run_id, QA_FACTS.lane, ("demo",), 300,
+            storage=storage, repo=QA_FACTS.repo,
+            scenario_ids=(s.id for s in scenarios),
+            include_startup=True, attempt=QA_FACTS.attempt,
+        )
+        return replace(QA_FACTS, commit=sha, scenarios=scenarios, links=links, lane_config=lane)
+
+    missing_root = tmp_path / "missing"
+    missing_root.mkdir()
+    clone_missing, sha_missing, env_missing = _npm_project(missing_root, missing=_BOOT_FILE)
+    facts_34 = make_facts(34, sha_missing)
+    with pytest.raises(BriefTooLarge):
+        check_brief(render_qa_brief(facts_34, "claude-cloud"))
+    no_hb_34 = render_qa_brief(replace(facts_34, links=replace(facts_34.links, heartbeat=None)), "claude-cloud")
+    check_brief(no_hb_34)
+    block_34 = brief_block(no_hb_34, "Exact commit")
+    assert block_34.index("checkout-start") < block_34.index("checkout.json") < block_34.index(_BOOT_FILE)
+
+    facts_37 = make_facts(37, sha_missing)
+    full_37 = render_qa_brief(facts_37, "claude-cloud")
+    no_hb_37 = render_qa_brief(replace(facts_37, links=replace(facts_37.links, heartbeat=None)), "claude-cloud")
+    fallback_facts = replace(facts_37, links=replace(facts_37.links, heartbeat=None, startup=()))
+    fallback_brief = render_qa_brief(fallback_facts, "claude-cloud")
+    assert len(fallback_brief.encode("utf-8")) < len(no_hb_37.encode("utf-8")) < len(full_37.encode("utf-8"))
+    with pytest.raises(BriefTooLarge):
+        check_brief(full_37)
+    with pytest.raises(BriefTooLarge):
+        check_brief(no_hb_37)
+    check_brief(fallback_brief)
+    assert len(fallback_brief.encode("utf-8")) < LAUNCH_ARGUMENT_CAP
+
+    wrong_block = brief_block(fallback_brief, "Exact commit").replace(f"{WORKTREE} {sha_missing}", f"{WORKTREE} main")
+    wrong_paths = {WORKTREE: tmp_path / "wt-wrong", "/tmp/swarm-42": tmp_path / "swarm-wrong"}
+    wrong_run = run_script(wrong_block, clone_missing, wrong_paths, env=env_missing, errexit=False, timeout=15)
+    assert wrong_run.returncode != 0
+    assert "Missing prerequisites" not in wrong_run.stdout
+    assert not (tmp_path / "swarm-wrong/worker-1/result.json").exists()
+
+    with _telemetry_receiver() as (url, hits):
+        missing_paths = {WORKTREE: tmp_path / "wt-miss", "/tmp/swarm-42": tmp_path / "swarm-miss", UPLOADS: url}
+        missing_script = "\n".join(
+            (brief_block(fallback_brief, "Exact commit"), f"cd {WORKTREE}", brief_block(fallback_brief, "Boot"))
+        )
+        miss_run = run_script(missing_script, clone_missing, missing_paths, env=env_missing, timeout=15)
+    assert miss_run.returncode != 0
+    assert miss_run.stdout == f"Missing prerequisites: {_BOOT_FILE}\n"
+    assert hits == []
+    assert not (tmp_path / "wt-miss/booted").exists()
+    blocked = json.loads((tmp_path / "swarm-miss/worker-1/result.json").read_bytes())
+    assert blocked["status"] == "BLOCKED" and blocked["missing"] == [_BOOT_FILE]
+    assert rejection(_lane_row(fallback_facts), blocked, fallback_facts.verify) is None
+
+    present_root = tmp_path / "present"
+    present_root.mkdir()
+    clone_ok, sha_ok, env_ok = _npm_project(present_root, missing=None)
+    ok_facts = replace(fallback_facts, commit=sha_ok)
+    ok_brief = render_qa_brief(ok_facts, "claude-cloud")
+    check_brief(ok_brief)
+    with _telemetry_receiver() as (url, hits):
+        ok_paths = {WORKTREE: tmp_path / "wt-ok", "/tmp/swarm-42": tmp_path / "swarm-ok", UPLOADS: url}
+        ok_script = "\n".join((brief_block(ok_brief, "Exact commit"), f"cd {WORKTREE}", brief_block(ok_brief, "Boot")))
+        ok_run = run_script(ok_script, clone_ok, ok_paths, env=env_ok, timeout=15)
+    assert ok_run.returncode == 0, ok_run.stderr
+    assert hits == []
+    assert (tmp_path / "wt-ok/booted").exists()
+    assert not (tmp_path / "swarm-ok/worker-1/result.json").exists()
+
+
+@pytest.mark.parametrize(("shell", "pipefail"), [("sh", False), ("bash", True)], ids=["sh", "bash-pipefail"])
+@pytest.mark.parametrize("receipt_failure", ["http-errors", "curl-exit-22"])
+def test_prerequisite_sentinel_redaction_and_failing_receipt_handover(
+    tmp_path: Path, shell: str, pipefail: bool, receipt_failure: str,
+) -> None:
+    sentinels = (
+        "sentinel-env-secret-token",
+        "sentinel-db-password",
+        "sentinel-service-role-key",
+        "sentinel-env-canary",
+        "sentinel-worktree-git-leak",
+        "sentinel-curl-stderr-leak",
+    )
+    clone, head = _clone_without_remotes(tmp_path, tag_pr=True)
+    _git("checkout", "--detach", head, cwd=clone)
+    (clone / "package.json").write_text("{}")
+    _git("add", ".", cwd=clone)
+    _git("commit", "-m", "sentinel-worktree-git-leak", cwd=clone)
+    sha = _git("rev-parse", "HEAD", cwd=clone)
+    _git("checkout", "main", cwd=clone)
+
+    real_curl = shutil.which("curl")
+    assert real_curl is not None
+    fail_action = "exit 22" if receipt_failure == "curl-exit-22" else f'exec {shlex.quote(real_curl)} "$@"'
+    curl_wrapper = (
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        "  *live/*)\n"
+        "    printf 'sentinel-curl-stderr-leak\\n' >&2\n"
+        f"    {fail_action}\n"
+        "    ;;\n"
+        "esac\n"
+        f'exec {shlex.quote(real_curl)} "$@"\n'
+    )
+    env = {
+        **_write_fake_tools(tmp_path / "bin", missing={"stripe"}, curl_wrapper=curl_wrapper),
+        "SECRET_TOKEN": "sentinel-env-secret-token",
+        "DATABASE_URL": "postgres://sentinel-db-password@db.invalid/app",
+        "SUPABASE_SERVICE_ROLE_KEY": "sentinel-service-role-key",
+        "CANARY": "sentinel-env-canary",
+    }
+
+    lane = QaLane(
+        boot="npm ci && touch booted",
+        base_url=f"http://127.0.0.1:{free_port()}/",
+        prerequisites=QaLanePrerequisites(_CLIS, (_BOOT_FILE,)),
+    )
+    facts = replace(_with_startup(QA_FACTS), commit=sha, lane_config=lane)
+    facts = replace(facts, links=replace(facts.links, heartbeat=_HEARTBEAT))
+    brief = render_qa_brief(facts, "claude-cloud")
+
+    rules = {
+        "checkout-start.json": (403, 0.0),
+        "checkout.json": (500, 0.0),
+        _HEARTBEAT.key: (503, 0.0),
+    }
+    worktree = tmp_path / "sentinel-worktree-git-leak"
+    swarm = tmp_path / "swarm"
+    script = "\n".join((brief_block(brief, "Exact commit"), f"cd {WORKTREE}", brief_block(brief, "Boot")))
+    with _telemetry_receiver(rules) as (url, hits):
+        paths = {WORKTREE: worktree, "/tmp/swarm-42": swarm, UPLOADS: url}
+        proc = run_script(script, clone, paths, env=env, shell=shell, errexit=True, pipefail=pipefail, timeout=15)
+        no_errexit = run_script(
+            brief_block(brief, "Exact commit"), clone,
+            {WORKTREE: tmp_path / "wt-no-errexit", "/tmp/swarm-42": tmp_path / "swarm-no-errexit", UPLOADS: url},
+            env=env, shell=shell, errexit=False, pipefail=pipefail, timeout=15,
+        )
+        (post,), _ = _hand_over(brief, tmp_path, url, shell=shell, env=env, pipefail=pipefail)
+
+    assert proc.returncode != 0
+    assert no_errexit.returncode != 0
+    assert "sentinel-curl-stderr-leak" in proc.stderr
+    assert proc.stdout == f"Missing prerequisites: stripe, {_BOOT_FILE}\n"
+    assert no_errexit.stdout == f"Missing prerequisites: stripe, {_BOOT_FILE}\n"
+    assert not (worktree / "node_modules").exists()
+    assert not (worktree / "booted").exists()
+    assert post.returncode == 0, post.stderr
+    assert _last_line(post) == "Hand-over complete"
+
+    if receipt_failure == "http-errors":
+        receipt_hits = [(h.name, h.status) for h in hits if h.name in {"checkout-start.json", "checkout.json"}]
+        assert receipt_hits[:2] == [("checkout-start.json", 403), ("checkout.json", 500)]
+    else:
+        assert not [h for h in hits if h.key.startswith("live/")]
+
+    delivered = {h.name: h.body for h in hits if h.status == 204 and h.name in {"result.json", "bundle-1.tar.gz"}}
+    assert set(delivered) == {"result.json", "bundle-1.tar.gz"}
+    raw_result = delivered["result.json"]
+    assert raw_result == (swarm / "worker-1/result.json").read_bytes()
+    assert len(raw_result) <= 2048
+    blocked = json.loads(raw_result)
+    assert blocked["status"] == "BLOCKED"
+    assert blocked["missing"] == ["stripe", _BOOT_FILE]
+    assert rejection(_lane_row(facts), blocked, facts.verify) is None
+
+    prefix = lane_prefix(facts.repo, facts.run_id, facts.lane)
+    storage = _MemoryStorage({
+        f"{prefix}result.json": delivered["result.json"],
+        f"{prefix}bundle.tar.gz": delivered["bundle-1.tar.gz"],
+    })
+    collected = qa_evidence.collect(
+        facts.run_id, facts.lane, storage=storage, repo=facts.repo, ticket=str(facts.pr), root=tmp_path / "evidence",
+    )
+    assert isinstance(collected, dict)
+    assert collected["status"] == "BLOCKED"
+    assert collected["missing"] == ["stripe", _BOOT_FILE]
+    assert collected["mismatches"] == []
+
+    bundle_bytes = delivered["bundle-1.tar.gz"]
+    evidence_dir = qa_evidence.lane_dir(tmp_path / "evidence", facts.repo, str(facts.pr), facts.run_id, facts.lane)
+    evidence_blobs = [raw_result, bundle_bytes, proc.stdout.encode("utf-8")]
+    with tarfile.open(fileobj=io.BytesIO(bundle_bytes), mode="r:gz") as tar:
+        for member in tar.getmembers():
+            evidence_blobs.append(member.name.encode("utf-8"))
+            if member.isfile():
+                extracted = tar.extractfile(member)
+                assert extracted is not None
+                evidence_blobs.append(extracted.read())
+    for path in sorted(evidence_dir.rglob("*")):
+        if path.is_file():
+            evidence_blobs.append(path.read_bytes())
+
+    for sentinel in sentinels:
+        needle = sentinel.encode("utf-8")
+        assert all(needle not in blob for blob in evidence_blobs), sentinel
 
 
 @pytest.mark.parametrize("lost", ["boot", "after checkout", "none", "heartbeat"])
