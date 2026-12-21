@@ -2384,12 +2384,12 @@ qa:
 """
 SCRATCH_TICKETS = [str(n) for n in range(1, 13)]
 _SAVED_PROFILES = {
-    "claude-cloud": ("claude", "claude-opus-5-5", "medium"),
+    "claude-cloud": ("claude", "claude-opus-5-6", "medium"),
     "cursor-cloud": ("cursor", "grok-4.7-xhigh", "high"),
     GEMINI_TRIAL: ("gemini", "gemini-4-neon", "low"),
 }
 _LAUNCHED = {
-    "claude-cloud": ("full-stack", "claude-opus-5-5", ()),
+    "claude-cloud": ("full-stack", "claude-opus-5-6", ()),
     "cursor-cloud": ("full-stack", "grok-4.7-xhigh", (("effort", "high"),)),
 }
 

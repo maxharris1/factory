@@ -25,7 +25,7 @@ pool in canonical order. The saved QA pool supplies the exact model and effort.
 
 | Provider | Harness | Share | Model | Effort | Project environment |
 | --- | --- | ---: | --- | --- | --- |
-| claude-cloud | claude | 30% | claude-opus-5-5 | medium | ci |
+| claude-cloud | claude | 30% | claude-opus-5-6 | medium | ci |
 | cursor-cloud | cursor | 40% | grok-4.7-xhigh | high | web |
 | gemini-cloud | gemini | 30% | gemini-4-neon | low | ci |
 
@@ -78,7 +78,7 @@ percentages, counts and observed percentages in canonical order. An empty batch
 reports zero counts and observed percentages. Each draw stands on its own, so
 the batch can differ from the requested shares. For example, the
 [fixed preview tests](../../tests/test_qa_mixed_policy.py) assign ticket 1 to
-Cursor and observe 39.88% Cursor across tickets 1 through 10,000 for the same
+Cursor and observe 39.11% Cursor across tickets 1 through 10,000 for the same
 40% request.
 
 ## Preview the effective policy
@@ -242,7 +242,7 @@ print(json.dumps({**dataclasses.asdict(mix), "off": sorted(mix.off)}))
 
 The sample below needs a snapshot whose applied routing save is version 1 with
 QA shares of 30% Claude, 40% Cursor and 30% Gemini and the QA pool
-`claude-opus-5-5` at `medium`, `grok-4.7-xhigh` at `high` and `gemini-4-neon` at
+`claude-opus-5-6` at `medium`, `grok-4.7-xhigh` at `high` and `gemini-4-neon` at
 `low`. A save with other profiles reads back different `profiles`, and readiness
 and workers must then match those instead. The `artifacts` capability is the only
 one the isolated project above requires. A project that loads fixtures or runs a
@@ -255,14 +255,14 @@ one the isolated project above requires. A project that loads fixtures or runs a
     "shares_defaults": false,
     "shares": [["claude-cloud", 30], ["cursor-cloud", 40], ["gemini-cloud", 30]],
     "profiles": [
-      {"provider": "claude-cloud", "harness": "claude", "model": "claude-opus-5-5", "effort": "medium"},
+      {"provider": "claude-cloud", "harness": "claude", "model": "claude-opus-5-6", "effort": "medium"},
       {"provider": "cursor-cloud", "harness": "cursor", "model": "grok-4.7-xhigh", "effort": "high"},
       {"provider": "gemini-cloud", "harness": "gemini", "model": "gemini-4-neon", "effort": "low"}
     ],
     "off": []
   },
   "readiness": [
-    {"provider": "claude-cloud", "capable": true, "environment": "full-stack", "model": "claude-opus-5-5",
+    {"provider": "claude-cloud", "capable": true, "environment": "full-stack", "model": "claude-opus-5-6",
      "effort": "medium", "recorded_at": 1800000000, "capabilities": {"artifacts": "measured"},
      "source": "measured", "qualification": "hq-claude-cloud-1"},
     {"provider": "cursor-cloud", "capable": true, "environment": "full-stack", "model": "grok-4.7-xhigh",
@@ -278,7 +278,7 @@ one the isolated project above requires. A project that loads fixtures or runs a
     {"reader": "explainer", "schemes": ["qa-alloc/v1", "qa-mixed-alloc/v1"]}
   ],
   "workers": [
-    {"runner": "claude-cloud", "profiles": [["claude-opus-5-5", null]]},
+    {"runner": "claude-cloud", "profiles": [["claude-opus-5-6", null]]},
     {"runner": "cursor-cloud", "profiles": [["grok-4.7-xhigh", "high"]]},
     {"runner": "gemini-trial", "profiles": [["gemini-4-neon-low", null]]}
   ],
@@ -319,10 +319,10 @@ The [routing explainer](qa-routing-explain.md) previews an enabled `qa.mix` from
 standalone snapshot and the evidence file, and audits recorded mixed shares:
 
 ```sh
-python3 scripts/qa_routing_explain.py --factory-md factory.md --db snapshot.db --repo maxharris1/factory --ticket 763 --mix-evidence mix-evidence.json --audit
+python3 scripts/qa_routing_explain.py --factory-md factory.md --db snapshot.db --repo maxharris1/factory --ticket 762 --mix-evidence mix-evidence.json --audit
 ```
 
-With the samples above, ticket 763 is new and draws the Gemini lane:
+With the samples above, ticket 762 is new and draws the Gemini lane:
 
 ```text
 Ticket 1 mix: new | mixed gemini-trial (model gemini-4-neon, effort low) | requested claude-cloud 30%, cursor-cloud 40%, gemini-cloud 30%
