@@ -370,12 +370,16 @@ def _grey_frame(level: int) -> bytes:
 HELD_TICKET = "7"
 NO_PR_TICKET = "6"
 HELD_QA_RUN = "7777777777777777" * 2
+HELD_BLOCKED_RUN = "7777666677776666" * 2
+HELD_BLOCKED_LANE = "7777555577775555" * 2
 DRAWER_QA_CHECKPOINT_RUN = "7777888877778888" * 2
 DRAWER_QA_CHECKPOINT_LANE = "7777eeee7777ffff" * 2
 HELD_QA_JOB_COMMENT = "9000000077"
+HELD_BLOCKED_JOB_COMMENT = "9000000076"
 HELD_APPROVE_COMMENT = "9000000070"
 HELD_HEAD = "7a" * 20
 HELD_BASE = "7b" * 20
+HELD_OLD_HEAD = "7c" * 20
 HELD_LANES = {"head": "7777aaaa7777bbbb" * 2, "base-check": "7777cccc7777dddd" * 2}
 HELD_AGENT_URL = "https://cursor.com/agents?id=bc-qa-held-base"
 HELD_SCENARIOS = tuple(
@@ -824,6 +828,15 @@ def seed_held_qa(queue: SQLiteJobQueue, run: Path, now: float) -> str:
             "VALUES (?, ?, ?, ?, 'visual-qa-review', ?, ?)",
             (REPO, HELD_TICKET, HELD_HEAD, AUTH_LOGIN, HELD_APPROVE_COMMENT, at["awaiting-ok"]),
         )
+    blocked_started, blocked_finished = at["review"] + 5, at["review"] + 35
+    queue.enqueue(JobRequest(
+        repo=REPO, ticket_id=HELD_TICKET, action="qa", recipient="qa", source_comment_id="qa-7-qa-blocked",
+        timeout_seconds=600, detail=json.dumps({
+            "pr_number": 7, "base_commit": HELD_BASE, "runner": "cursor-cloud", "live": list(HELD_SCENARIOS),
+        }),
+    ), dedupe_key="qa-lane-7-qa-blocked")
+    blocked_job = queue.claim("qa")
+    queue.finish(blocked_job.id, owner="qa", handoff_comment_id=HELD_BLOCKED_JOB_COMMENT)
     queue.enqueue(JobRequest(
         repo=REPO, ticket_id=HELD_TICKET, action="qa", recipient="qa", source_comment_id="qa-7-qa",
         timeout_seconds=600, detail=json.dumps({
@@ -836,6 +849,39 @@ def seed_held_qa(queue: SQLiteJobQueue, run: Path, now: float) -> str:
     started, finished = at["ship"] + 5, at["awaiting-ok"] - 5
     scenarios = json.dumps([scenario["id"] for scenario in HELD_SCENARIOS])
     with queue.connect() as connection:
+        connection.execute(
+            "UPDATE jobs SET created_at = ?, last_activity_at = ?, finished_at = ? WHERE id = ?",
+            (blocked_started, blocked_finished, blocked_finished, blocked_job.id),
+        )
+        connection.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
+            "comment_id, started_at, finished_at) "
+            "VALUES (?, ?, ?, ?, 1, 'full', 'claude-cloud', 'primary', ?, 'reported', 'BLOCKED', ?, ?, ?)",
+            (HELD_BLOCKED_RUN, REPO, HELD_TICKET, HELD_OLD_HEAD, blocked_job.id, HELD_BLOCKED_JOB_COMMENT,
+             blocked_started, blocked_finished),
+        )
+        connection.execute(
+            "INSERT INTO qa_lanes (lane_id, run_id, job_id, slice, kind, lane_no, scenarios, commit_sha, base_commit, "
+            "runner, agent_url, state, attempt, reason, setup_failure, started_at, finished_at) "
+            "VALUES (?, ?, ?, 0, 'head', 1, ?, ?, ?, 'claude-cloud', NULL, 'gap', 1, "
+            "'launch-failed:LaunchFailed', 'workspace-refused', ?, ?)",
+            (HELD_BLOCKED_LANE, HELD_BLOCKED_RUN, blocked_job.id, scenarios, HELD_OLD_HEAD, HELD_BASE,
+             blocked_started + 5, blocked_finished),
+        )
+        connection.execute(
+            "INSERT INTO job_events (job_id, repo, ticket_id, action, recipient, event, detail, recorded_at) "
+            "VALUES (?, ?, ?, 'qa', 'qa', 'qa-runner-moved', ?, ?)",
+            (blocked_job.id, REPO, HELD_TICKET, json.dumps({
+                "assigned": "cursor-cloud",
+                "from": "cursor-cloud",
+                "to": "claude-cloud",
+                "reason": "launch-usage-limit",
+                "stage": "launch",
+                "policy": "ordered",
+                "attempt": 1,
+                "lane": 1,
+            }), blocked_started + 5),
+        )
         seed_checkpoint_qa(connection, run, now, job.id, scenarios)
         connection.execute(
             "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
@@ -1237,6 +1283,7 @@ class SessionDrawer(SignInLane):
             f'<a href="/">Open the Floor</a> or <a href="{DRAWER_PREFIX}/leave">leave</a>.</p>'
             f'<p id="drawer-jobs">{escape(jobs)}</p>'
             f'<p id="drawer-qa-run">{self.qa_run}</p>'
+            f'<p id="drawer-qa-blocked">{HELD_BLOCKED_RUN}</p>'
             f'<p id="drawer-qa-live-run">{DRAWER_QA_LIVE_RUN}</p>'
             f'<p id="drawer-qa-live">{DRAWER_QA_CHECKPOINT_RUN}</p>'
             + "".join(f'<p id="drawer-qa-parked-{ticket}">{run}</p>' for ticket, run in self.parked.items()) +
@@ -1709,6 +1756,7 @@ def main() -> int:
     print(f"inbox acts: http://127.0.0.1:{actual_port}{INBOX_ACTS_PREFIX}/", flush=True)
     print(" ".join(f"{name}: {job}" for name, job in drawer.jobs.items()), flush=True)
     print(f"session drawer qa run: {drawer.qa_run}", flush=True)
+    print(f"session drawer qa blocked: {HELD_BLOCKED_RUN}", flush=True)
     print(" ".join(f"parked #{ticket}: {run}" for ticket, run in drawer.parked.items()), flush=True)
     print(f"ticket qa: http://127.0.0.1:{actual_port}{TICKET_QA_PREFIX}/ticket.html", flush=True)
     print(f"report outcomes: http://127.0.0.1:{actual_port}{REPORT_OUTCOMES_PREFIX}/<cohort>/report.html for "

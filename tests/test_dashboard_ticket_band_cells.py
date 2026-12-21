@@ -138,7 +138,7 @@ def test_the_qa_journeys_name_strip_cells_the_lane_seeds_render(tmp_path: Path) 
     drawer = _lane_snapshot(tmp_path / "drawer", drawer=True)
     rendered = {"4": _picks(tmp_path, lane, "4"), "5": _picks(tmp_path, lane, "5"), "7": _picks(tmp_path, drawer, "7")}
     assert rendered == {"4": ["build 1 claude", "review 1 codex", "fix 1 claude · live"],
-                        "5": ["qa 1 · passed"], "7": [FAILED_QA_CELL]}
+                        "5": ["qa 1 · passed"], "7": ["qa 1 · blocked", FAILED_QA_CELL]}
     guides = {name: (FEATURES_DIR / f"{name}.md").read_text(encoding="utf-8")
               for name in ("dashboard-mission-control", "dashboard-qa-run", "dashboard-qa-lane")}
     for cell in rendered["4"] + rendered["5"]:

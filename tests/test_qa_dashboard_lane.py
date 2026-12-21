@@ -975,8 +975,8 @@ def test_the_session_drawer_lane_serves_the_held_qa_run_detail(tmp_path: Path) -
     assert records["maxharris1/factory#7"]["state"] == "awaiting-ok"
     assert {"ok", "request-changes", "rerun-qa"} <= set(records["maxharris1/factory#7"]["actions"])
     visits = records["maxharris1/factory#7"]["visits"]
-    first_qa = next(job for visit in visits for job in visit["jobs"] if job["action"] == "qa")
-    assert "".join(first_qa["qa"]["run"]) == run_id
+    qa_runs_in_visits = ["".join(job["qa"]["run"]) for visit in visits for job in visit["jobs"] if job["action"] == "qa"]
+    assert qa_runs_in_visits == [lane.HELD_BLOCKED_RUN, run_id]
     (held,) = (row for row in rows if row["record"] == "maxharris1/factory#7")
     assert held["wait"]["why"] == "visual-qa-review"
     assert {"ok", "request-changes", "rerun-qa"} <= set(held["actions"])

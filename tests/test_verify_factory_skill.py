@@ -1438,6 +1438,7 @@ def test_session_drawer_lane_seeds_32_hex_qa_lanes_with_evidence_streams_and_bro
             note_lane: (4, "claude-cloud", "running", True, "https://claude.ai/code/session_qa-drawer-note"),
             fixture.DRAWER_QA_CHECKPOINT_LANE: (
                 1, "claude-cloud", "running", True, "https://claude.ai/code/session_qa-drawer-checkpoints"),
+            fixture.HELD_BLOCKED_LANE: (1, "claude-cloud", "gap", False, None),
             held_head: (1, "local-docker", "reported", True, None),
             held_base: (2, "cursor-cloud", "reported", False, fixture.HELD_AGENT_URL),
         }
