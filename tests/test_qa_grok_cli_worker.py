@@ -16,17 +16,20 @@ from lib.qa_runners.grok_cli import (
     PrivateCollectionProof,
     ProductionOptIn,
     ProductionProofBundle,
+    ProofBundleVerdict,
     ProofScope,
     ReadinessDecision,
     ServedProfileProof,
     UnattendedCancellationProof,
     evaluate_versioned_contract,
     resolve_pin,
+    verify_proof_bundle,
 )
 from lib.qa_runners.grok_cli_accounts import EXCLUSION_CODES, REASONS, Candidate
 from lib.qa_runners.grok_cli_contract import (
     PINNED_CLI_VERSION,
     SAFE_REPLY_METHODS,
+    AbsenceDecision,
     CapabilityEvidence,
     CapabilityMatrix,
     CommandRequest,
@@ -42,7 +45,7 @@ from lib.qa_runners.grok_cli_contract import (
 )
 from lib.qa_runners.grok_cli_help import capability_matrix_from_help
 from lib.qa_runners.grok_cli_plan import CheckoutSpec, ChildProfile, LaunchPlan, PinRequest, Refusal
-from lib.qa_trial_profiles import ExecutionReceipt
+from lib.qa_trial_profiles import ExecutionReceipt, environment_fingerprint
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 from tests.test_qa_grok_cli_help import CLAP_CLOUD_HELP, CLAP_GET_HELP, CLAP_LIST_HELP, CLAP_SEND_HELP
 
@@ -510,3 +513,243 @@ def test_readiness_decision_is_redacted() -> None:
         assert all(marker not in rendered for marker in markers)
     assert "allowed=True" in repr(allowed) and "grok-4.7" in repr(allowed)
     assert "pilot-pass-only" in repr(refused) and "settled-zero-paid-billing" in repr(refused)
+
+
+_BOUND_NOW = 100
+_BOUND_MAX_AGE = 100
+_BOUND_FP = environment_fingerprint("grok-cli", "qa")
+_BOUND_SLOTS: tuple[tuple[str, str], ...] = (
+    ("settled-zero-paid-billing", "billing"),
+    ("served-grok-profile", "served_profile"),
+    ("private-collection", "private_collection"),
+    ("one-send-recovery", "one_send_recovery"),
+    ("unattended-cancellation", "unattended_cancellation"),
+)
+
+
+def _bound_plan(model: object = "grok-4.7", model_params: object = ()) -> LaunchPlan:
+    return LaunchPlan(
+        lane=_lane(model=model, model_params=model_params), account="acct-1", observed_at=_BOUND_NOW,
+        environment_fingerprint=_BOUND_FP, cwd="/tmp/checkout", branch="main", head="a" * 40,
+        trusted_base="b" * 40, env=(("PATH", "/usr/bin:/bin"),),
+    )
+
+
+def _bound_bundle(
+    plan: LaunchPlan | None = None,
+    *,
+    receipt_source: str = "provider",
+    receipt_effort: str | None = None,
+    pilot_report: object = None,
+) -> ProductionProofBundle:
+    t = plan or _bound_plan()
+    fp, digest = t.environment_fingerprint, "a" * 64
+    receipt = ExecutionReceipt(receipt_source, "attempt-1", "cursor-cloud", fp, t.lane.model, receipt_effort, _BOUND_NOW - 5)
+    return ProductionProofBundle(
+        billing=BillingProof(t.account, t.head, fp, _BOUND_NOW, True, "included", 0, 0),
+        served_profile=ServedProfileProof(t.account, t.head, fp, _BOUND_NOW, "attempt-1", _BOUND_NOW - 10, (receipt,)),
+        private_collection=PrivateCollectionProof(t.account, t.head, fp, _BOUND_NOW, digest, digest, True, True),
+        one_send_recovery=OneSendRecoveryProof(
+            t.account, t.head, fp, _BOUND_NOW, False, False, True,
+            ListingObservation(limit=None, status_filter=None, truncated=False, paged=True, exhausted=True),
+        ),
+        unattended_cancellation=UnattendedCancellationProof(t.account, t.head, fp, _BOUND_NOW, True, True, False),
+        pilot_report=pilot_report,
+    )
+
+
+def _replace_slot(bundle: ProductionProofBundle, slot: str, **changes: Any) -> ProductionProofBundle:
+    return replace(bundle, **{slot: replace(getattr(bundle, slot), **changes)})
+
+
+@pytest.mark.parametrize(
+    ("model_params", "receipt_source", "receipt_effort"),
+    [
+        pytest.param((), "provider", None, id="unpinned"),
+        pytest.param((("speed", "fast"), ("effort", "high")), "independent", "effort=high,speed=fast", id="pinned"),
+    ],
+)
+def test_proof_bundle_passes_bound_baseline(
+    model_params: tuple[tuple[str, str], ...], receipt_source: str, receipt_effort: str | None
+) -> None:
+    plan = _bound_plan(model_params=model_params)
+    bundle = _bound_bundle(plan, receipt_source=receipt_source, receipt_effort=receipt_effort)
+    verdict = verify_proof_bundle(bundle, plan, _compatible_contract(), now=_BOUND_NOW, max_age_seconds=_BOUND_MAX_AGE)
+    assert verdict == ProofBundleVerdict(None, None, AbsenceDecision(True, ()))
+    assert verdict.absence is not None and verdict.absence.proves_absence is True and verdict.absence.launch_authorized is False
+
+
+def test_proof_bundle_pass_ignores_pilot_report() -> None:
+    plan = _bound_plan()
+    bundle = _bound_bundle(plan, pilot_report={"pilot": "verified", "note": "PILOT_SECRET_MARKER"})
+    verdict = verify_proof_bundle(bundle, plan, _compatible_contract(), now=_BOUND_NOW, max_age_seconds=_BOUND_MAX_AGE)
+    assert verdict.first_missing_proof is None and verdict.refusal_code is None
+    assert verdict.absence is not None and verdict.absence.proves_absence is True
+    assert "PILOT_SECRET_MARKER" not in repr(verdict)
+
+
+@pytest.mark.parametrize(("proof_name", "slot"), _BOUND_SLOTS)
+@pytest.mark.parametrize("field_name", ("account", "head", "environment_fingerprint"))
+def test_proof_bundle_scope_mismatch(proof_name: str, slot: str, field_name: str) -> None:
+    plan = _bound_plan()
+    corrupted = _replace_slot(_bound_bundle(plan), slot, **{field_name: "wrong-" + field_name})
+    verdict = verify_proof_bundle(corrupted, plan, _compatible_contract(), now=_BOUND_NOW, max_age_seconds=_BOUND_MAX_AGE)
+    assert verdict == ProofBundleVerdict(proof_name, "scope-mismatch", None)
+
+
+@pytest.mark.parametrize(("proof_name", "slot"), _BOUND_SLOTS)
+@pytest.mark.parametrize(
+    "recorded_at",
+    [
+        pytest.param(_BOUND_NOW - _BOUND_MAX_AGE - 1, id="expired"),
+        pytest.param(_BOUND_NOW + 1, id="future"),
+        pytest.param(float(_BOUND_NOW), id="float"),
+        pytest.param(True, id="bool"),
+    ],
+)
+def test_proof_bundle_stale(proof_name: str, slot: str, recorded_at: object) -> None:
+    plan = _bound_plan()
+    corrupted = _replace_slot(_bound_bundle(plan), slot, recorded_at=recorded_at)
+    verdict = verify_proof_bundle(corrupted, plan, _compatible_contract(), now=_BOUND_NOW, max_age_seconds=_BOUND_MAX_AGE)
+    assert verdict == ProofBundleVerdict(proof_name, "stale-proof", None)
+
+
+def _corrupt_receipt(bundle: ProductionProofBundle, **changes: Any) -> ProductionProofBundle:
+    assert bundle.served_profile is not None
+    return _replace_slot(bundle, "served_profile", receipts=(replace(bundle.served_profile.receipts[0], **changes),))
+
+
+@pytest.mark.parametrize(
+    ("mutator", "expected_proof", "expected_code"),
+    [
+        pytest.param(lambda p, b, c: (p, _replace_slot(b, "billing", paid_credit_debit=1), c), "settled-zero-paid-billing", "billing-not-settled-zero", id="billing-debit"),
+        pytest.param(lambda p, b, c: (p, _replace_slot(b, "billing", paid_credit_debit=False), c), "settled-zero-paid-billing", "billing-not-settled-zero", id="billing-bool-debit"),
+        pytest.param(lambda p, b, c: (p, _replace_slot(b, "billing", new_charges=1), c), "settled-zero-paid-billing", "billing-not-settled-zero", id="billing-charges"),
+        pytest.param(lambda p, b, c: (p, _replace_slot(b, "billing", final=False), c), "settled-zero-paid-billing", "billing-not-settled-zero", id="billing-not-final"),
+        pytest.param(lambda p, b, c: (p, _replace_slot(b, "billing", category="paid"), c), "settled-zero-paid-billing", "billing-not-settled-zero", id="billing-category"),
+        pytest.param(lambda p, b, c: ((np := _bound_plan(model="gpt-5")), _bound_bundle(np), c), "served-grok-profile", "profile-not-qualified", id="served-non-grok-plan"),
+        pytest.param(lambda p, b, c: (p, _corrupt_receipt(b, model="grok-4.6"), c), "served-grok-profile", "profile-not-qualified", id="served-wrong-model"),
+        pytest.param(lambda p, b, c: (p, _corrupt_receipt(b, environment_fingerprint=environment_fingerprint("cursor-cloud", "qa")), c), "served-grok-profile", "profile-not-qualified", id="served-cursor-fp"),
+        pytest.param(lambda p, b, c: ((np := _bound_plan(model_params=(("effort", "high"), ("speed", "fast")))), _bound_bundle(np, receipt_source="provider", receipt_effort="effort=high,speed=fast"), c), "served-grok-profile", "profile-not-qualified", id="served-pinned-provider-only"),
+        pytest.param(lambda p, b, c: (p, _replace_slot(b, "served_profile", receipts=()), c), "served-grok-profile", "profile-not-qualified", id="served-empty-receipts"),
+        pytest.param(lambda p, b, c: (p, _replace_slot(b, "private_collection", retained_archive_sha256="b" * 64), c), "private-collection", "collection-unverified", id="collection-mismatch"),
+        pytest.param(lambda p, b, c: (p, _replace_slot(b, "private_collection", archive_sha256="A" * 64, retained_archive_sha256="A" * 64), c), "private-collection", "collection-unverified", id="collection-uppercase-hex"),
+        pytest.param(lambda p, b, c: (p, _replace_slot(b, "private_collection", summary_verified=False), c), "private-collection", "collection-unverified", id="collection-summary"),
+        pytest.param(lambda p, b, c: (p, _replace_slot(b, "private_collection", private_export_verified=False), c), "private-collection", "collection-unverified", id="collection-private-export"),
+        pytest.param(lambda p, b, c: (p, _replace_slot(b, "one_send_recovery", duplicate_send=True), c), "one-send-recovery", "recovery-unverified", id="recovery-duplicate"),
+        pytest.param(lambda p, b, c: (p, _replace_slot(b, "one_send_recovery", auto_retry=True), c), "one-send-recovery", "recovery-unverified", id="recovery-auto-retry"),
+        pytest.param(lambda p, b, c: (p, _replace_slot(b, "one_send_recovery", reconcile_verified=False), c), "one-send-recovery", "recovery-unverified", id="recovery-reconcile"),
+        pytest.param(lambda p, b, c: (p, _replace_slot(b, "one_send_recovery", listing=replace(b.one_send_recovery.listing, truncated=True)), c), "one-send-recovery", "absence-unproved", id="recovery-truncated"),
+        pytest.param(lambda p, b, c: (p, b, evaluate_versioned_contract(_clap_help(), _request(), _safe_reply(), expected_cli_version=PINNED_CLI_VERSION)), "one-send-recovery", "absence-unproved", id="recovery-2-0-25-contract"),
+        pytest.param(lambda p, b, c: (p, _replace_slot(b, "unattended_cancellation", unattended_stop_verified=False), c), "unattended-cancellation", "cancellation-unverified", id="cancel-stop-unverified"),
+        pytest.param(lambda p, b, c: (p, _replace_slot(b, "unattended_cancellation", remote_terminal_confirmed=False), c), "unattended-cancellation", "cancellation-unverified", id="cancel-remote-unconfirmed"),
+        pytest.param(lambda p, b, c: (p, _replace_slot(b, "unattended_cancellation", attended_only=True), c), "unattended-cancellation", "cancellation-unverified", id="cancel-attended-only"),
+    ],
+)
+def test_proof_bundle_domain_corruption(mutator: Any, expected_proof: str, expected_code: str) -> None:
+    plan = _bound_plan()
+    plan, bundle, contract = mutator(plan, _bound_bundle(plan), _compatible_contract())
+    verdict = verify_proof_bundle(bundle, plan, contract, now=_BOUND_NOW, max_age_seconds=_BOUND_MAX_AGE)
+    assert verdict == ProofBundleVerdict(expected_proof, expected_code, None)
+
+
+def test_proof_bundle_follows_first_missing_order() -> None:
+    plan = _bound_plan()
+    full = _bound_bundle(plan)
+    contract = _compatible_contract()
+    assert tuple(name for name, _ in _BOUND_SLOTS) == FIRST_MISSING_PROOF_ORDER[5:]
+
+    for idx, (proof_name, slot) in enumerate(_BOUND_SLOTS):
+        single_missing = replace(full, **{slot: None})
+        assert verify_proof_bundle(
+            single_missing, plan, contract, now=_BOUND_NOW, max_age_seconds=_BOUND_MAX_AGE
+        ) == ProofBundleVerdict(proof_name, "missing-proof", None)
+
+        tail_missing = replace(full, **{later_slot: None for _, later_slot in _BOUND_SLOTS[idx:]})
+        assert verify_proof_bundle(
+            tail_missing, plan, contract, now=_BOUND_NOW, max_age_seconds=_BOUND_MAX_AGE
+        ) == ProofBundleVerdict(proof_name, "missing-proof", None)
+
+    wrong_slot: dict[str, Any] = {"served_profile": full.billing}
+    wrong_class = replace(full, **wrong_slot)
+    assert verify_proof_bundle(
+        wrong_class, plan, contract, now=_BOUND_NOW, max_age_seconds=_BOUND_MAX_AGE
+    ) == ProofBundleVerdict("served-grok-profile", "missing-proof", None)
+
+
+@pytest.mark.parametrize(
+    ("bundle", "expected_code"),
+    [
+        pytest.param(ProductionProofBundle(pilot_report={"pilot": "verified"}), "pilot-pass-only", id="empty-with-pilot"),
+        pytest.param(
+            {"transport": "direct-cli", "pilot": "verified", "automatic_cutover": "blocked"},
+            "pilot-pass-only",
+            id="audit-direct-mapping",
+        ),
+        pytest.param(None, "missing-proof", id="none"),
+        pytest.param(ProductionProofBundle(), "missing-proof", id="empty-no-pilot"),
+        pytest.param({"transport": "direct-cli"}, "missing-proof", id="mapping-without-pilot"),
+    ],
+)
+def test_proof_bundle_pilot_report_only_refuses(bundle: object, expected_code: str) -> None:
+    verdict = verify_proof_bundle(
+        bundle, _bound_plan(), _compatible_contract(), now=_BOUND_NOW, max_age_seconds=_BOUND_MAX_AGE
+    )
+    assert verdict == ProofBundleVerdict("settled-zero-paid-billing", expected_code, None)
+
+
+@pytest.mark.parametrize(
+    ("now", "max_age_seconds", "plan_override", "expected_code"),
+    [
+        pytest.param(True, _BOUND_MAX_AGE, None, "invalid-clock", id="bool-now"),
+        pytest.param(float("nan"), _BOUND_MAX_AGE, None, "invalid-clock", id="nan-now"),
+        pytest.param(float("inf"), _BOUND_MAX_AGE, None, "invalid-clock", id="inf-now"),
+        pytest.param(_BOUND_NOW, False, None, "invalid-clock", id="bool-max-age"),
+        pytest.param(_BOUND_NOW, -1, None, "invalid-clock", id="negative-max-age"),
+        pytest.param(_BOUND_NOW, float("nan"), None, "invalid-clock", id="nan-max-age"),
+        pytest.param(_BOUND_NOW, _BOUND_MAX_AGE, "not-a-plan", "scope-mismatch", id="non-launch-plan"),
+    ],
+)
+def test_proof_bundle_refuses_invalid_clock_and_plan(
+    now: object, max_age_seconds: object, plan_override: object, expected_code: str
+) -> None:
+    plan = _bound_plan()
+    bundle = _bound_bundle(plan)
+    target_plan = plan if plan_override is None else plan_override
+    verdict = verify_proof_bundle(
+        bundle, target_plan, _compatible_contract(), now=now, max_age_seconds=max_age_seconds
+    )
+    assert verdict == ProofBundleVerdict("settled-zero-paid-billing", expected_code, None)
+
+
+def test_proof_bundle_verdict_invariants() -> None:
+    class _StrSub(str):
+        pass
+
+    class _AbsenceSub(AbsenceDecision):
+        pass
+
+    passed_absence = AbsenceDecision(True, ())
+    failed_absence = AbsenceDecision(False, ("truncated-listing",))
+    assert ProofBundleVerdict(None, None, passed_absence).absence is passed_absence
+    assert ProofBundleVerdict("settled-zero-paid-billing", "missing-proof", None).absence is None
+
+    marker = "VERDICT_LEAK_MARKER"
+    bad_cases: list[tuple[Any, Any, Any]] = [
+        (None, None, None),
+        (None, None, failed_absence),
+        (None, None, _AbsenceSub(True, ())),
+        (None, None, marker),
+        ("settled-zero-paid-billing", None, None),
+        (None, "missing-proof", None),
+        ("trusted-opt-in", "missing-proof", None),
+        (_StrSub("settled-zero-paid-billing"), "missing-proof", None),
+        ("settled-zero-paid-billing", _StrSub("missing-proof"), None),
+        ("settled-zero-paid-billing", marker, None),
+        ([marker], "missing-proof", None),
+        ("settled-zero-paid-billing", "missing-proof", passed_absence),
+    ]
+    for args in bad_cases:
+        with pytest.raises(ValueError) as exc_info:
+            ProofBundleVerdict(*args)
+        assert marker not in str(exc_info.value)
