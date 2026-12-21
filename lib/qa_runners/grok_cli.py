@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from math import isfinite
 
 from lib.qa_runners import Lane
-from lib.qa_runners.grok_cli_accounts import EXCLUSION_CODES, REASONS, Candidate, NoSelection, TrustedEvidence, select
+from lib.qa_runners.grok_cli_accounts import EXCLUSION_CODES, REASONS, Candidate, NoSelection, SelectedScope, TrustedEvidence, select
 from lib.qa_runners.grok_cli_contract import (
     PINNED_CLI_VERSION,
     AbsenceDecision,
@@ -530,6 +530,7 @@ class LaunchPreparation:
     resolved_pin: PinRequest
     contract_decision: ContractDecision
     launch_plan: LaunchPlan = field(repr=False)
+    scope: SelectedScope = field(repr=False)
 
     def __post_init__(self) -> None:
         if (
@@ -603,7 +604,7 @@ def plan_production_launch(lane: object, opt_in: object, *, now: object) -> Laun
         measured.head, measured.trusted_base, fingerprint
     ):
         return _refuse("included-only-protection", "plan-drift", pin, contract)
-    return LaunchPreparation(pin, contract, launch_plan)
+    return LaunchPreparation(pin, contract, launch_plan, selection.scope)
 
 
 def evaluate_production_readiness(lane: object, opt_in: object, *, now: object) -> ReadinessDecision:

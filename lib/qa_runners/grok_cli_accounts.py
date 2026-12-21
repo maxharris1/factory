@@ -354,10 +354,33 @@ def bind(
     return BindResult(tuple(admitted), tuple(sorted(excluded.items())))
 
 
+@dataclass(frozen=True, repr=False)
+class SelectedScope:
+    login_digest: str
+    subscription_scope_digest: str
+
+
+def _selected_scope(bound: BoundCandidate, launch: LaunchPlan) -> SelectedScope:
+    # bind() already authenticated the entire snapshot including observed_at.
+    # Only the observation clock can advance without changing this qualification.
+    proof = dict(bound.candidate.proof)
+    proof.pop("observed_at")
+    lane = launch.lane
+    assert lane.model is not None
+    return SelectedScope(
+        hashlib.sha256(json.dumps(bound.login).encode()).hexdigest(),
+        scope_digest(
+            {"base_ref": lane.base_ref, "subscription": proof}, repo=lane.repo,
+            environment_name=lane.environment_name, model=lane.model,
+        ),
+    )
+
+
 @dataclass(frozen=True)
 class Selection:
     plan: LaunchPlan
     order: tuple[LaunchPlan, ...] = field(repr=False)
+    scope: SelectedScope = field(repr=False)
     excluded: tuple[tuple[str, int], ...] = ()
 
 
@@ -528,17 +551,18 @@ def select(
         if isinstance(result, Refusal):
             excluded[_bounded(result.code)] += 1
         else:
-            planned.append((_rank(state, index), result, item.profile_key))
+            planned.append((_rank(state, index), result, item))
 
     ranked = []
-    for rank, result, key in planned:
-        if _planned_profile(result) != key:
+    for rank, result, bound_item in planned:
+        if _planned_profile(result) != bound_item.profile_key:
             excluded["swapped-profile"] += 1
         else:
-            ranked.append((rank, result))
+            ranked.append((rank, result, bound_item))
 
     summary = tuple(sorted(excluded.items()))
     if not ranked:
         return NoSelection("no-eligible-candidate", summary)
-    order = tuple(launch for _, launch in sorted(ranked, key=lambda pair: pair[0]))
-    return Selection(order[0], order, summary)
+    ranked.sort(key=lambda entry: entry[0])
+    order = tuple(launch for _, launch, _ in ranked)
+    return Selection(order[0], order, _selected_scope(ranked[0][2], order[0]), summary)

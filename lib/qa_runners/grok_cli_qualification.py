@@ -14,8 +14,11 @@ from math import isfinite
 from typing import Protocol, TypeGuard
 
 from lib.qa_runners import Lane
-from lib.qa_runners.grok_cli import ProductionProofBundle, ProofBundleVerdict, verify_proof_bundle
-from lib.qa_runners.grok_cli_contract import AbsenceDecision, ContractDecision
+from lib.qa_runners.grok_cli import (
+    LaunchPreparation, ProductionOptIn, ProductionProofBundle, ProofBundleVerdict, ReadinessDecision,
+    evaluate_production_readiness, plan_production_launch, verify_proof_bundle,
+)
+from lib.qa_runners.grok_cli_contract import AbsenceDecision, ContractDecision, HelpFixtures
 from lib.qa_runners.grok_cli_plan import SUPPORTED_CLI_PARAMS, LaunchPlan
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 
@@ -25,7 +28,10 @@ __all__ = [
     "ControlRecord",
     "ControlVerification",
     "QualificationAuthority",
+    "QualifiedRevision",
     "control_fixture_digest",
+    "evaluate_revision",
+    "help_digest",
     "verify_control",
 ]
 
@@ -221,3 +227,66 @@ def verify_control(
     if not _binds(auth, approval_policy_id, control.launch_plan, control.bundle):
         return _refuse("qualification-scope-mismatch", verdict)
     return ControlVerification(True, bundle_verdict=verdict, absence=verdict.absence, authorization=auth)
+
+
+def help_digest(help_fixtures: HelpFixtures) -> str:
+    """Bind the version and all four captured help screens in declaration order."""
+    values = [getattr(help_fixtures, item.name) for item in fields(HelpFixtures)]
+    return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class QualifiedRevision:
+    """A new plan only. No result, billing receipt or duplicate check transfers from the control."""
+
+    preparation: LaunchPreparation = field(repr=False)
+
+
+def evaluate_revision(
+    lane: object,
+    opt_in: object,
+    *,
+    now: object,
+    control: ControlRecord | None = None,
+    authority: QualificationAuthority | None = None,
+    approval_policy_id: str | None = None,
+) -> QualifiedRevision | ReadinessDecision | ControlVerification:
+    """Repeat live selection on B and verify A using a separately supplied trusted authority.
+
+    The caller must still check B's own launch receipt and revalidate at dispatch.
+    Absence of a control preserves the original same-revision decision exactly.
+    """
+    if control is None:
+        return evaluate_production_readiness(lane, opt_in, now=now)
+    candidate = plan_production_launch(lane, opt_in, now=now)
+    if isinstance(candidate, ReadinessDecision):
+        return candidate
+    assert isinstance(opt_in, ProductionOptIn)
+    result = verify_control(
+        control, authority, candidate.contract_decision, approval_policy_id=approval_policy_id,
+        now=now, max_age_seconds=opt_in.max_age_seconds,
+    )
+    if not result.verified:
+        return result
+    auth = result.authorization
+    assert auth is not None
+    plan = candidate.launch_plan
+    assert isinstance(now, (float, int))
+    if not 0 <= now - plan.observed_at <= opt_in.max_age_seconds:
+        return _refuse("qualification-expired")
+    if (
+        plan.head == auth.control_head
+        or plan.lane.lane_id in (control.launch_plan.lane.lane_id, auth.control_attempt_id)
+        or plan.lane.repo != auth.repo
+        or plan.lane.base_ref != control.launch_plan.lane.base_ref
+        or plan.environment_fingerprint != auth.environment_fingerprint
+        or plan.account != auth.account
+        or candidate.scope.login_digest != auth.login_digest
+        or candidate.scope.subscription_scope_digest != auth.subscription_scope_digest
+        or opt_in.cli_version != auth.cli_version
+        or help_digest(opt_in.help_fixtures) != auth.help_digest
+        or plan.lane.model != auth.model
+        or tuple(sorted(plan.lane.model_params)) != auth.model_params
+    ):
+        return _refuse("qualification-scope-mismatch")
+    return QualifiedRevision(candidate)
