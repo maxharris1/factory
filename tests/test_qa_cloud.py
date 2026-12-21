@@ -23436,6 +23436,41 @@ def test_checkout_stall_unread_stop_holds_past_deadline_and_cancel(
     assert lab.worker._open_count("claude-cloud") == 1
 
 
+@pytest.mark.parametrize("_qa_runner_backend", ["fake", "claude-cloud"], indirect=True)
+@pytest.mark.parametrize("bundle", ["rewritten-late", "unchanged"])
+def test_checkout_stall_unconfirmed_stop_keeps_deadline_evidence(
+    tmp_path: Path, replay_root: Path, bundle: str,
+) -> None:
+    lab, row, receipts = _checkout_stall_lab(tmp_path, replay_root, enforce=REPO)
+    fake = lab.fakes["claude-cloud"]
+    fake.stop_errors.extend(ConnectionError(f"stop-down-{n}") for n in range(2))
+    checkout_at = _drive_to_checkout_stall_899(lab, row, receipts)
+    _poll_at(lab, checkout_at + 900)
+    _assert_stall_held(lab, row)
+
+    deadline = row.started_at + 20 * 60
+    prefix = lane_prefix(REPO, row.run_id, row.lane_no)
+    _upload_pass_bundle(lab, prefix, at=deadline - 1)
+    _restart_worker(lab)
+    _poll_at(lab, deadline)
+    _assert_one_attempt(lab, row, ("running", "checkout-stall-stop-unconfirmed:900:bundle"))
+    assert lab.worker._open_count("claude-cloud") == 1
+    assert _stop_events(lab, row, "qa-stop-confirmed") == []
+    assert lab.posted == {}
+
+    if bundle == "rewritten-late":
+        lab.storage.objects[prefix + BUNDLE_NAME] = lab.storage.objects[prefix + BUNDLE_NAME]
+        lab.storage.stamp(prefix + BUNDLE_NAME, deadline + 1)
+    _restart_worker(lab)
+    _poll_at(lab, deadline + 15)
+
+    _assert_one_attempt(lab, row, ("reported", None))
+    assert fake.stopped == [row.agent_id]
+    assert lab.worker._open_count("claude-cloud") == 0
+    assert _stop_events(lab, row, "qa-stop-confirmed") == [f"lane {row.lane_no} ({row.lane_id}): checkout-stall"]
+    assert lab.header()["result"] == "PASS"
+
+
 @pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
 @pytest.mark.parametrize("boundary", ["acknowledged-at-deadline", "confirmed-before-deadline"])
 def test_checkout_stall_refused_evidence_at_deadline_never_relaunches(

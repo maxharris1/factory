@@ -3307,12 +3307,18 @@ class QaWorker:
         *,
         first: bool,
     ) -> None:
+        observed_s, _, at_deadline = observed_s.partition(":")
         stopped = (
             self._stop_for_checkout_stall(row, observed_s)
             if first
             else self._retry_timeout_stop(plan.repo, row, "checkout-stall")
         )
         if not stopped:
+            if not at_deadline and self.queue.now() >= _deadline(plan, row):
+                self._keep_checkout_stall_deadline_evidence(plan, row, observed_s)
+            return
+        if at_deadline:
+            self._reconcile_timeout(plan, row, at_deadline, row.result)
             return
         row = replace(row, reason=f"{CHECKOUT_STALL_STOP_UNCONFIRMED_PREFIX}{observed_s}")
         observed, partial = self._observe_deadline(plan, row)
@@ -3332,6 +3338,22 @@ class QaWorker:
             self._close(row, *close)
             return
         self._reconcile_timeout(plan, row, observed, partial)
+
+    def _keep_checkout_stall_deadline_evidence(self, plan: RunPlan, row: LaneRow, observed_s: str) -> None:
+        observed, partial = self._observe_deadline(plan, row)
+        if observed == "no-result":
+            observed = self._observe_deadline_checkpoint(plan, row)
+        if observed not in ("bundle", "handover"):
+            return
+        with self.queue.connect() as connection:
+            connection.execute(
+                "UPDATE qa_lanes SET reason = ?, result = ? WHERE lane_id = ? AND state = 'running'",
+                (
+                    f"{CHECKOUT_STALL_STOP_UNCONFIRMED_PREFIX}{observed_s}:{observed}",
+                    None if partial is None else json.dumps(partial, sort_keys=True),
+                    row.lane_id,
+                ),
+            )
 
     def _note_provider_state(self, row: LaneRow) -> None:
         if row.runner == LOCAL_DOCKER_RUNNER:
