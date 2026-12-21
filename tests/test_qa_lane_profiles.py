@@ -1,5 +1,6 @@
 import copy
 import ipaddress
+import re
 import subprocess
 import sys
 from dataclasses import replace
@@ -23,7 +24,7 @@ from lib.factory_md import (
     validate_qa_lane_profiles,
 )
 from lib.journeys import FeatureJourney, FeatureMap, Journey, QaCheck, QaPlan
-from lib.qa_lane_profiles import REASON_CODES, LaneSelection, select_qa_lane
+from lib.qa_lane_profiles import REASON_CODES, LaneSelection, format_diagnostic, policy_identity, select_qa_lane
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -384,6 +385,10 @@ def test_parser_matrix_findings_do_not_echo(tmp_path: Path) -> None:
             }
         }
     )
+    _assert_private_findings(tmp_path, qa, canaries)
+
+
+def _assert_private_findings(tmp_path: Path, qa: dict, canaries: list[str]) -> None:
     text = qa_text(qa)
     for strict in (True, False):
         _cfg, findings = parse_factory_md(text, strict=strict)
@@ -567,7 +572,7 @@ _PLAN = QaPlan(
 def test_table_tests_targeted_and_multi_check(selected):
     before = copy.deepcopy((_QA, _PLAN, _MAP, selected))
     result = select_qa_lane(_QA, plan=_PLAN, feature_map=_MAP, selected_checks=selected)
-    assert result == LaneSelection(_FAST.lane, "fast", False, "variant_selected")
+    assert result == LaneSelection(_FAST.lane, "fast", False, "variant_selected", policy_identity(_QA))
     assert result.lane is _FAST.lane
     assert (_QA, _PLAN, _MAP, selected) == before
 
@@ -617,7 +622,7 @@ _FALLBACK_CASES = [
 def test_table_tests_retain_full_lane(reason, overrides):
     inputs = dict(qa=_QA, plan=_PLAN, feature_map=_MAP, selected_checks=("ac-1",)) | overrides
     result = select_qa_lane(**inputs)
-    assert result == LaneSelection(inputs["qa"].lane, None, True, reason)
+    assert result == LaneSelection(inputs["qa"].lane, None, True, reason, policy_identity(inputs["qa"]))
     assert result.lane is inputs["qa"].lane
 
 
@@ -627,11 +632,12 @@ def test_table_tests_reason_coverage():
 
 @pytest.mark.parametrize("verify", ["", "verify app"])
 def test_table_tests_invalid_shared_verify(verify):
+    qa = replace(_QA, verify=verify)
     result = select_qa_lane(
-        replace(_QA, verify=verify), plan=replace(_PLAN, verify=verify),
+        qa, plan=replace(_PLAN, verify=verify),
         feature_map=replace(_MAP, verify=verify), selected_checks=["ac-1"],
     )
-    assert result == LaneSelection(_QA.lane, None, True, "missing_binding")
+    assert result == LaneSelection(_QA.lane, None, True, "missing_binding", policy_identity(qa))
 
 
 @pytest.mark.parametrize(
@@ -645,7 +651,7 @@ def test_table_tests_invalid_shared_verify(verify):
 def test_table_tests_failure_precedence(checks, reason):
     for selected in (checks, checks[::-1]):
         result = select_qa_lane(_QA, plan=_PLAN, feature_map=_MAP, selected_checks=selected)
-        assert result == LaneSelection(_QA.lane, None, True, reason)
+        assert result == LaneSelection(_QA.lane, None, True, reason, policy_identity(_QA))
 
 
 @pytest.mark.parametrize("label", QA_PROFILES)
@@ -656,10 +662,152 @@ def test_table_tests_ignore_provider_and_profile(label, runner):
     feature_map = replace(_MAP, journeys=_MAP.journeys[::-1])
     for checks, profile in [(("ac-3",), _OTHER), (("ac-2", "ac-1"), _FAST)]:
         result = select_qa_lane(qa, plan=plan, feature_map=feature_map, selected_checks=checks)
-        assert result == LaneSelection(profile.lane, profile.id, False, "variant_selected")
+        assert result == LaneSelection(profile.lane, profile.id, False, "variant_selected", policy_identity(qa))
 
 
 @pytest.mark.parametrize("qa", [None, replace(_QA, lane=None)])
 def test_table_tests_require_a_default_lane(qa):
     with pytest.raises(TypeError):
         select_qa_lane(qa, plan=_PLAN, feature_map=_MAP, selected_checks=["ac-1"])
+    with pytest.raises(TypeError):
+        policy_identity(qa)
+
+
+@pytest.mark.parametrize("reason,overrides", [
+    *_FALLBACK_CASES,
+    ("variant_selected", dict(selected_checks=["ac-1"])),
+    ("variant_selected", dict(selected_checks=["ac-3"])),
+])
+def test_identity_controls_attached_and_bounded(reason, overrides):
+    inputs = dict(qa=_QA, plan=_PLAN, feature_map=_MAP, selected_checks=("ac-1",)) | overrides
+    result = select_qa_lane(**inputs)
+    assert result.policy_identity == policy_identity(inputs["qa"])
+    assert re.fullmatch(r"qa-lane-policy:v1:[0-9a-f]{16}", result.policy_identity)
+    record = result.audit_record()
+    assert set(record) == {"schema", "reason", "default", "policy", "lane"}
+    assert record["schema"] == "qa-lane-audit/v1"
+    assert record["reason"] == reason and reason in REASON_CODES
+    assert record["default"] is (reason != "variant_selected")
+    assert record["policy"] == result.policy_identity
+    assert re.fullmatch(r"qa-lane:v1:[0-9a-f]{16}", record["lane"])
+    kind = "default" if result.is_default else "variant"
+    assert format_diagnostic(result) == (
+        f"qa lane {kind} reason={reason} policy={result.policy_identity} lane={record['lane']}"
+    )
+
+
+@pytest.mark.parametrize("edit", [
+    dict(boot="run-server"),
+    dict(base_url="http://127.0.0.1:8080/changed"),
+    dict(doctor=("health",)),
+    dict(recover="restart"),
+    dict(prerequisites=QaLanePrerequisites(executables=("node",))),
+    dict(prerequisites=QaLanePrerequisites(boot_files=("start.sh",))),
+])
+def test_identity_controls_changes_with_requirements(edit):
+    original = policy_identity(_QA)
+    assert policy_identity(replace(_QA, lane=replace(_QA.lane, **edit))) != original
+    changed = replace(_FAST, lane=replace(_FAST.lane, **edit))
+    assert policy_identity(replace(_QA, lane_profiles=(changed, _OTHER))) != original
+
+
+def test_identity_controls_policy_and_selected_lane():
+    fast, other, full = [
+        select_qa_lane(_QA, plan=_PLAN, feature_map=_MAP, selected_checks=[ac]).audit_record()
+        for ac in ("ac-1", "ac-3", "ac-4")
+    ]
+    assert fast["policy"] == other["policy"] == full["policy"] == "qa-lane-policy:v1:55dca46193d8caed"
+    assert fast["lane"] == "qa-lane:v1:b7485601e8c10219"
+    assert other["lane"] == "qa-lane:v1:9de519987c9e097d"
+    assert full["lane"] == "qa-lane:v1:f7d12703d4c4e9ae"
+    for changed in (
+        replace(_QA, verify="verify-other"),
+        replace(_QA, lane_profiles=(_FAST,)),
+        replace(_QA, lane_profiles=(replace(_FAST, id="renamed"), _OTHER)),
+        replace(_QA, lane_profiles=(replace(_FAST, journeys=("j-a",)), _OTHER)),
+    ):
+        assert policy_identity(changed) != fast["policy"]
+
+
+def test_identity_controls_stable_under_reordering():
+    prereqs = {"executables": ["node", "bash"], "boot_files": ["z.sh", "a.sh"]}
+    lane = _lane(doctor=["first", "second"], prerequisites=prereqs)
+    reordered = {"prerequisites": {k: v[::-1] for k, v in prereqs.items()}, **_lane(), "doctor": lane["doctor"]}
+    left = {"fast": _profile(("j-b", "j-a"), lane), "other": _profile(("j-c",))}
+    right = {"other": _profile(("j-c",)), "fast": _profile(("j-a", "j-b"), reordered)}
+    a, errors_a = parse_factory_md(qa_text(_qa_with_profiles(left, lane=lane)))
+    b, errors_b = parse_factory_md(qa_text(_qa_with_profiles(right, lane=reordered)))
+    assert errors_a == errors_b == []
+    assert a and a.qa and b and b.qa
+    identity = policy_identity(a.qa)
+    assert identity == policy_identity(b.qa)
+    fast, other = b.qa.lane_profiles
+    unsorted = replace(b.qa, lane_profiles=(other, replace(fast, journeys=fast.journeys[::-1])))
+    assert identity == policy_identity(unsorted)
+    unrelated = replace(
+        a.qa, profile="full-stack", gate="block", runners=(QaRunner("cursor-cloud", "another-env"),),
+        evidence=replace(a.qa.evidence, video="always"),
+    )
+    assert identity == policy_identity(unrelated)
+    assert identity != policy_identity(replace(a.qa, lane=replace(a.qa.lane, doctor=("second", "first"))))
+
+
+def test_identity_controls_invalid_policy():
+    invalid = replace(_QA, lane_profiles=(object(),))
+    identity = policy_identity(invalid)
+    assert identity == policy_identity(replace(_QA, lane_profiles=[]))
+    assert identity != policy_identity(replace(_QA, lane_profiles=()))
+    assert identity != policy_identity(replace(invalid, lane=replace(_QA.lane, boot="new")))
+
+
+@pytest.mark.parametrize("qa,reason", [
+    (replace(_QA, lane=replace(_QA.lane, boot={object(): "canary"})), "invalid_policy"),
+    (replace(_QA, lane=replace(_QA.lane, prerequisites=None)), "invalid_policy"),
+    (replace(_QA, verify={1: "canary", "two": "canary"}), "missing_binding"),
+])
+def test_identity_controls_malformed_inputs_keep_fallback(qa, reason):
+    result = select_qa_lane(qa, plan=_PLAN, feature_map=_MAP, selected_checks=["ac-1"])
+    assert result.audit_record()["reason"] == reason
+    assert "canary" not in format_diagnostic(result)
+
+
+@pytest.mark.parametrize("edit", [
+    dict(reason="canary-reason"),
+    dict(policy_identity="qa-lane-policy:v1:0123456789abcdef\ncanary-policy"),
+    dict(policy_identity=None),
+    dict(is_default="canary-default"),
+])
+def test_identity_controls_reject_unbounded_fields(edit):
+    selection = select_qa_lane(_QA, plan=_PLAN, feature_map=_MAP, selected_checks=["ac-1"])
+    forged = replace(selection, **edit)
+    with pytest.raises(ValueError):
+        forged.audit_record()
+    with pytest.raises(ValueError):
+        format_diagnostic(forged)
+
+
+def test_identity_controls_no_leak(tmp_path):
+    lane = _lane(
+        boot="run canary-boot", base_url="https://canary-host.example/canary-path",
+        doctor=["check canary-doctor"], recover="run canary-recover",
+        prerequisites={"executables": ["canary-tool"], "boot_files": ["canary-script.sh"]},
+    )
+    journey = "canary-journey"
+    verify = "verify-canary"
+    raw = _qa_with_profiles(
+        {"canary-profile": _profile((journey,), lane)},
+        lane={**lane, "boot": "run canary-default"}, verify=verify,
+        claude_cloud={"environment": "canary-env"},
+    )
+    config, findings = parse_factory_md(qa_text(raw))
+    assert findings == [] and config and config.qa
+    plan = QaPlan(verify, "b" * 40, (Journey(journey),), (QaCheck("ac-1", (journey,), "canary-check"),))
+    features = FeatureMap(verify, "canary-skill", (FeatureJourney(journey, "canary-feature"),))
+    for trusted in (True, False):
+        result = select_qa_lane(config.qa, plan=plan, feature_map=features, selected_checks=["ac-1"], trusted=trusted)
+        assert result.is_default is not trusted
+        assert "canary" not in repr(result)
+        assert "canary" not in repr(result.audit_record())
+        assert "canary" not in format_diagnostic(result)
+    lane["base_url"] = "https://canary-different.example"
+    _assert_private_findings(tmp_path, raw, ["canary"])

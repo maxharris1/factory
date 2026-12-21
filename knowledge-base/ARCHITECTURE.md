@@ -171,8 +171,14 @@ trust changes ([lane profile matrix](../tests/test_qa_lane_profiles.py)).
 
 The offline [`select_qa_lane` selector](../lib/qa_lane_profiles.py) returns a variant
 only when trusted bindings tie every selected check to existing journeys covered
-by one profile. [Selection tests](../tests/test_qa_lane_profiles.py) cover the
-default lane fallback, including exploratory runs and mixed requirements.
+by one profile. Every selection carries a policy identity covering the verifier,
+default lane and variants. Only the order of doctor commands matters among lane
+requirements. The identity stays stable when profiles, journeys or prerequisites
+are reordered. `LaneSelection.audit_record()` and `format_diagnostic()` report
+which kind of lane was selected and why. They identify the policy and lane by
+digest to keep commands and identifiers private.
+[Selection and identity tests](../tests/test_qa_lane_profiles.py)
+cover these outputs and the default fallback for exploratory runs and mixed requirements.
 
 With `qa.allocation`, [the runner policy](../lib/qa_runner_policy.py) selects one
 primary per repository and ticket. Dispatch stores the original draw in
