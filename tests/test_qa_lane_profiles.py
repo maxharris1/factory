@@ -1,4 +1,5 @@
 import copy
+import ipaddress
 import subprocess
 import sys
 from pathlib import Path
@@ -411,6 +412,13 @@ def test_parser_matrix_validate_direct() -> None:
     assert qa_lane_origin("http://[::1]") == ("http", "::1", 80)
     assert qa_lane_origin("http://[0:0:0:0:0:0:0:1]") == ("http", "::1", 80)
     assert qa_lane_origin("http://[::ffff:127.0.0.1]") == ("http", "::ffff:7f00:1", 80)
+    assert qa_lane_origin("http://[::ffff:7f00:1]") == ("http", "::ffff:7f00:1", 80)
+    assert qa_lane_origin("http://[::ffff:0.0.0.0]") == ("http", "::ffff:0:0", 80)
+    assert qa_lane_origin("http://[0:0:0:0:0:0:0:0]") == ("http", "::", 80)
+    assert qa_lane_origin("http://[fe80:0:0:0:0:0:0:0]") == ("http", "fe80::", 80)
+    assert qa_lane_origin("http://[1:0:0:2:0:0:0:3]") == ("http", "1:0:0:2::3", 80)
+    assert qa_lane_origin("http://[1:0:0:2:0:0:3:4]") == ("http", "1::2:0:0:3:4", 80)
+    assert qa_lane_origin("http://[1:0:2:3:4:5:6:7]") == ("http", "1:0:2:3:4:5:6:7", 80)
     assert qa_lane_origin("http://xn---demo-vbe9aya.example/") == ("http", "xn---demo-vbe9aya.example", 80)
     assert qa_lane_origin("http://XN---DEMO-VBE9AYA.EXAMPLE") == ("http", "xn---demo-vbe9aya.example", 80)
     assert qa_lane_origin("http://example.com.") == ("http", "example.com.", 80)
@@ -463,6 +471,21 @@ def test_parser_matrix_validate_direct() -> None:
     for profiles, base in bad_cases:
         errs = validate_qa_lane_profiles(profiles, base, field="custom")
         assert errs and errs[0].startswith("custom")
+
+
+def test_qa_lane_origin_ipv6_independent_of_stdlib_str(monkeypatch: pytest.MonkeyPatch) -> None:
+    orig_str = ipaddress.IPv6Address.__str__
+
+    def rfc5952_v4_mapped_str(self: ipaddress.IPv6Address) -> str:
+        if self.ipv4_mapped is not None:
+            return f"::ffff:{self.ipv4_mapped}"
+        return orig_str(self)
+
+    monkeypatch.setattr(ipaddress.IPv6Address, "__str__", rfc5952_v4_mapped_str)
+    assert qa_lane_origin("http://[::ffff:127.0.0.1]") == ("http", "::ffff:7f00:1", 80)
+    assert qa_lane_origin("http://[::ffff:7f00:1]") == ("http", "::ffff:7f00:1", 80)
+    assert qa_lane_origin("http://[::ffff:0.0.0.0]") == ("http", "::ffff:0:0", 80)
+    assert qa_lane_origin("http://[::ffff:127.0.0.1]") == qa_lane_origin("http://[0:0:0:0:0:ffff:7f00:1]:80")
 
 
 def test_parser_matrix_trust_change() -> None:

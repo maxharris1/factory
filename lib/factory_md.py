@@ -1752,6 +1752,29 @@ def _qa_lane_port(raw_port: str | None, default: int) -> int | None:
     return port if port <= 65535 else None
 
 
+def _format_ipv6_host(addr: ipaddress.IPv6Address) -> str:
+    ip_int = int(addr)
+    pieces = [f"{(ip_int >> shift) & 0xFFFF:x}" for shift in range(112, -1, -16)]
+    best_start = best_len = cur_start = cur_len = 0
+    for idx, piece in enumerate(pieces):
+        if piece == "0":
+            if cur_len == 0:
+                cur_start = idx
+            cur_len += 1
+            if cur_len > best_len:
+                best_start, best_len = cur_start, cur_len
+        else:
+            cur_len = 0
+    if best_len > 1:
+        end = best_start + best_len
+        pieces[best_start:end] = [""]
+        if best_start == 0:
+            pieces.insert(0, "")
+        if end == 8:
+            pieces.append("")
+    return ":".join(pieces)
+
+
 def qa_lane_origin(url: object) -> tuple[str, str, int] | None:
     if (
         type(url) is not str
@@ -1775,7 +1798,7 @@ def qa_lane_origin(url: object) -> tuple[str, str, int] | None:
         if match is None:
             return None
         try:
-            host = str(ipaddress.IPv6Address(match.group(1)))
+            host = _format_ipv6_host(ipaddress.IPv6Address(match.group(1)))
         except ValueError:
             return None
         port = _qa_lane_port(match.group(2), default_port)
