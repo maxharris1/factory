@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import os
 import re
@@ -7,17 +9,24 @@ import selectors
 import stat
 import subprocess
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from lib.qa_runners import Lane, Launched, LaunchFailed, RunnerOutage, uncertain_submission
 from lib.qa_runners.grok_cli_lifecycle import (
     CLI_FORMAT_ARGS,
+    MAX_STATE_BYTES,
     SCHEMA_RUN_ID_KEY,
     _RUN_ID_PATTERN,
-    _loads_strict_json,
+    _close_state_fd,
+    _decode_json_bytes,
+    _locked_run_file,
+    _open_dir_nofollow,
+    _read_state_bytes,
     _terminate_process,
+    _write_state_bytes,
 )
 from lib.qa_runners.grok_cli_plan import (
     _API_KEY_OVERRIDE_RE,
@@ -411,38 +420,32 @@ def _run_bounded(
     return "ok", bytes(stdout_buf)
 
 
-def _run_send(command: SendCommand, config: GrokCliSendConfig) -> bytes:
-    status, stdout = _run_bounded(command.argv, command.cwd, command.env, command.stdin, config)
-    if status == "spawn":
-        raise _fail("spawn")
-    if status != "ok":
-        raise _uncertain(status)
-    return stdout
-
-
-def _check_work_root(work_root: Path, cwd: Path) -> None:
+@contextmanager
+def _open_lanes(work_root: Path, cwd: Path) -> Iterator[int]:
     path = _clean_abs_path(work_root)
     if path is None or _paths_overlap(path, cwd):
         raise _fail("work-root")
-    real: str | None
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    with ExitStack() as dirs:
         try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            dirs.callback(_close_state_fd, fd)
             st = os.fstat(fd)
             real = os.path.realpath(path)
             real_st = os.stat(real)
-        finally:
-            os.close(fd)
-    except OSError:
-        real = None
-    if not (
-        real == str(path)
-        and (st.st_dev, st.st_ino) == (real_st.st_dev, real_st.st_ino)
-        and stat.S_ISDIR(st.st_mode)
-        and st.st_uid == os.geteuid()
-        and stat.S_IMODE(st.st_mode) == 0o700
-    ):
-        raise _fail("work-root")
+        except OSError:
+            real = None
+        if not (
+            real == str(path)
+            and (st.st_dev, st.st_ino) == (real_st.st_dev, real_st.st_ino)
+            and stat.S_ISDIR(st.st_mode)
+            and st.st_uid == os.geteuid()
+            and stat.S_IMODE(st.st_mode) == 0o700
+        ):
+            raise _fail("work-root")
+        lanes = _open_dir_nofollow("lanes", dir_fd=fd, create=True)
+        assert lanes is not None
+        dirs.callback(_close_state_fd, lanes)
+        yield lanes
 
 
 def _split_description(name: str, desc: str) -> tuple[str, frozenset[str] | None] | None:
@@ -537,25 +540,7 @@ def _require_private_delivery(caps: SendCapabilities, argv: tuple[str, ...]) -> 
         raise _fail("send-flags-unavailable")
 
 
-def _parse_send_reply(raw_stdout: bytes) -> Launched:
-    text: str | None
-    try:
-        text = raw_stdout.decode("utf-8")
-    except UnicodeDecodeError:
-        text = None
-    if text is None or not text.strip():
-        raise _uncertain("malformed-reply")
-
-    payload: object = None
-    try:
-        payload = _loads_strict_json(text)
-    except (ValueError, RecursionError):
-        payload = None
-    if not isinstance(payload, dict):
-        raise _uncertain("malformed-reply")
-
-    run_id = payload.get(SCHEMA_RUN_ID_KEY)
-    url = payload.get("url")
+def _launched(run_id: object, url: object, *, adopted: bool) -> Launched:
     if not (
         isinstance(run_id, str)
         and ".." not in run_id
@@ -565,8 +550,70 @@ def _parse_send_reply(raw_stdout: bytes) -> Launched:
         and ".." not in url
         and _HTTPS_URL_RE.fullmatch(url)
     ):
+        raise _uncertain("receipt-unreadable" if adopted else "malformed-reply")
+    return Launched(agent_id=run_id, url=url, adopted=adopted)
+
+
+def _binding(plan: LaunchPlan) -> dict[str, object]:
+    return {
+        "lane_id": plan.lane.lane_id,
+        "provider": PROVIDER,
+        "account": plan.account,
+        "environment_fingerprint": plan.environment_fingerprint,
+        "repo": plan.lane.repo,
+        "branch": plan.branch,
+        "head": plan.head,
+        "trusted_base": plan.trusted_base,
+        "model": plan.lane.model,
+        "model_params": [list(pair) for pair in plan.lane.model_params],
+    }
+
+
+def _read_receipt(lanes: int, name: str, binding: dict[str, object]) -> Launched | None:
+    try:
+        raw = _read_state_bytes(lanes, name)
+    except RunnerOutage:
+        raise _uncertain("receipt-unreadable") from None
+    if raw is None:
+        return None
+    if len(raw) > MAX_STATE_BYTES:
+        raise _uncertain("receipt-unreadable")
+    receipt = _decode_json_bytes(raw)
+    if not isinstance(receipt, dict) or not isinstance(receipt.get("binding"), dict):
+        raise _uncertain("receipt-unreadable")
+    if receipt["binding"] != binding:
+        raise _fail("receipt-binding-mismatch")
+    if receipt.get("state") == "submitting":
+        raise _uncertain("submission-unresolved")
+    if receipt.get("state") != "launched":
+        raise _uncertain("receipt-unreadable")
+    return _launched(receipt.get("agent_id"), receipt.get("url"), adopted=True)
+
+
+def _write_receipt(lanes: int, stem: str, binding: dict[str, object], launched: Launched | None = None) -> None:
+    receipt: dict[str, object] = {"binding": binding, "state": "submitting"}
+    if launched is not None:
+        receipt.update(state="launched", agent_id=launched.agent_id, url=launched.url)
+    raw = json.dumps(receipt, separators=(",", ":")).encode()
+    if len(raw) > MAX_STATE_BYTES:
+        raise _fail("receipt-oversize")
+    _write_state_bytes(lanes, stem, f"{stem}.json", raw)
+
+
+def _run_send(command: SendCommand, config: GrokCliSendConfig, lanes: int, name: str) -> Launched:
+    status, stdout = _run_bounded(command.argv, command.cwd, command.env, command.stdin, config)
+    if status == "spawn":
+        try:
+            os.unlink(name, dir_fd=lanes)
+        except OSError:
+            raise _fail("receipt-cleanup") from None
+        raise _fail("spawn")
+    if status != "ok":
+        raise _uncertain(status)
+    reply = _decode_json_bytes(stdout)
+    if not isinstance(reply, dict):
         raise _uncertain("malformed-reply")
-    return Launched(agent_id=run_id, url=url, adopted=False)
+    return _launched(reply.get(SCHEMA_RUN_ID_KEY), reply.get("url"), adopted=False)
 
 
 class GrokCliSender:
@@ -588,7 +635,22 @@ class GrokCliSender:
 
     def send(self, plan: object, *, now: object = None) -> Launched:
         command = build_send(plan, self._config, now=time.time() if now is None else now)
-        _check_work_root(Path(self._config.work_root), Path(command.cwd))
-        _require_private_delivery(probe_send_capabilities(command, self._config), command.argv)
-        raw_stdout = _run_send(command, self._config)
-        return _parse_send_reply(raw_stdout)
+        assert isinstance(plan, LaunchPlan)
+        stem = hashlib.sha256(plan.lane.lane_id.encode()).hexdigest()[:24]
+        name = f"{stem}.json"
+        binding = _binding(plan)
+        with (
+            _open_lanes(Path(self._config.work_root), Path(command.cwd)) as lanes,
+            _locked_run_file(lanes, f"{stem}.lock"),
+        ):
+            adopted = _read_receipt(lanes, name, binding)
+            if adopted is not None:
+                return adopted
+            _require_private_delivery(probe_send_capabilities(command, self._config), command.argv)
+            _write_receipt(lanes, stem, binding)
+            launched = _run_send(command, self._config, lanes, name)
+            try:
+                _write_receipt(lanes, stem, binding, launched)
+            except (LaunchFailed, RunnerOutage):
+                raise _uncertain("receipt-write") from None
+            return launched
