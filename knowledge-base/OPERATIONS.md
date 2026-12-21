@@ -106,6 +106,14 @@ check or presents a different account label. The [profile tests](../tests/test_q
 use synthetic records to demonstrate swapped directories and conflicting aliases.
 Admission grants no launch authority.
 
+Its `select()` ranks admitted candidates offline. It keeps one entry per
+login, so a second registration of the same login adds no capacity and cannot
+stand in when the first fails. Each survivor needs a valid account state from
+the reader: a missing, malformed, paused, signed-out or exhausted state
+excludes it, with no healthy default. Spend-unprotected proofs fail binding.
+Survivors that plan cleanly rank by the account pool's headroom order. The
+result reports only exclusion codes and counts.
+
 ## Grok CLI run state
 
 The [state file helpers](../lib/qa_runners/grok_cli_lifecycle.py) use the SHA-256
