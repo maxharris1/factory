@@ -106,6 +106,16 @@ check or presents a different account label. The [profile tests](../tests/test_q
 use synthetic records to demonstrate swapped directories and conflicting aliases.
 Admission grants no launch authority.
 
+## Grok CLI run state
+
+The [state file helpers](../lib/qa_runners/grok_cli_lifecycle.py) use the SHA-256
+digest of the agent ID for the JSON and lock filenames under `work_root/runs`.
+They reject symlinks at the work root, runs directory and both file entries.
+The [offline tests](../tests/test_qa_grok_cli_lifecycle.py) distinguish two
+failure points. A failed file sync or replacement leaves the previous bytes
+intact. If the directory sync fails after replacement, the new bytes are
+visible but may not survive a crash.
+
 ## Cursor QA metered API launch refusal
 
 The [registered Cursor runner](../lib/qa_runners/cursor_cloud.py) refuses new
