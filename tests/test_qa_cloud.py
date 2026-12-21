@@ -23331,9 +23331,13 @@ def test_checkout_stall_acknowledged_or_local_exit_is_not_termination(
         assert saved is not None and saved.reply_class == "acknowledged"
 
     _poll_at(lab, deadline)
-    _assert_one_attempt(lab, row, ("running", "timeout-stop-unconfirmed:empty"))
+    _assert_stall_held(lab, row)
     assert len(_stop_events(lab, row, "qa-stop-unconfirmed")) == STOP_RETRY_BUDGET
     _poll_at(lab, checkout_at + 960 + BACKOFF_SECONDS)
+    if _qa_runner_backend == "claude-cloud":
+        _assert_stall_held(lab, row)
+        assert len(_stop_events(lab, row, "qa-stop-unconfirmed")) == STOP_RETRY_BUDGET + 1
+        return
     _assert_one_attempt(lab, row, ("timed-out", "no-result-in-time"))
     assert lab.header()["result"] == "BLOCKED"
     assert _circuit_flags(lab) == []
@@ -23397,3 +23401,36 @@ def test_checkout_stall_policy_scope(tmp_path: Path, replay_root: Path, case: st
     assert "ORCH_QA_CHECKOUT_STALL" not in written
     assert all(REPO not in detail and lane_env["ORCH_QA_PROGRESS_ROOT"] not in detail for detail in events)
     assert_no_signed_link(lab)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+@pytest.mark.parametrize("path", ["deadline", "cancelled"])
+def test_checkout_stall_unread_stop_holds_past_deadline_and_cancel(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch, path: str,
+) -> None:
+    lab, row, receipts = _checkout_stall_lab(tmp_path, replay_root, enforce=REPO)
+    fake = lab.fakes["claude-cloud"]
+    real_head = lab.worker.head
+
+    def exit_during_probe(repo: str, pr: int) -> str:
+        fake.end(row.agent_id)
+        return real_head(repo, pr)
+
+    monkeypatch.setattr(lab.worker, "head", exit_during_probe)
+    checkout_at = _drive_to_checkout_stall_899(lab, row, receipts)
+    _poll_at(lab, checkout_at + 900)
+    _assert_stall_held(lab, row)
+    deadline = row.started_at + 20 * 60
+    if path == "deadline":
+        key = lane_prefix(REPO, row.run_id, row.lane_no) + VERDICT_NAME
+        lab.storage.objects[key] = json.dumps({"run_id": row.run_id, "lane": row.lane_no, "commit": HEAD_B}).encode()
+        lab.storage.stamp(key, deadline - 1)
+    else:
+        with lab.run.queue.connect() as connection:
+            connection.execute("UPDATE jobs SET state = 'cancelled' WHERE id = ?", (row.job_id,))
+
+    for at in (deadline, deadline + 15, deadline + BACKOFF_SECONDS):
+        _restart_worker(lab)
+        _poll_at(lab, at)
+        _assert_stall_held(lab, row)
+    assert lab.worker._open_count("claude-cloud") == 1

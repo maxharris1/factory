@@ -371,7 +371,8 @@ enforced, the [worker](../lib/qa_cloud.py) rechecks the lane after 15 observed
 minutes of silence, stops it and closes it once as BLOCKED with the reason
 `checkout-stall:checkout-without-boot observed=<seconds>s`. It never relaunches
 the lane or starts a fallback. If the stop is unconfirmed, the lane keeps its
-capacity and the ordinary deadline still applies. A local session marker that
+capacity, also past the deadline or after a cancel, and the worker retries the
+stop within the ordinary retry limits until the runner confirms it. A local session marker that
 only says `ended` does not confirm a stop.
 
 The policy is off by default. Turning on enforcement for a project needs the
@@ -386,17 +387,28 @@ Other projects, runners and steps keep the ordinary deadline.
 
 1. **Shadow first.** Set `ORCH_QA_CHECKOUT_STALL_SHADOW=<owner/repo>` on the QA
    service and restart it. Shadow records decisions and stops nothing.
-2. **Replay healthy controls.** Take a frozen snapshot of the observations and
-   private progress. Choose observed `claude-cloud` attempts that later booted
-   or returned a valid result. Use the stage watch command above to check that
-   their observations are readable. Then run `evaluate_replay` from the
-   [evaluator](../lib/qa_checkout_stall.py) offline on each control, at every
-   observed time from checkout until it progressed. The
-   [replay tests](../tests/test_qa_checkout_stall.py) show the inputs.
-   The stage watch alone does not evaluate this policy.
+2. **Read the shadow decisions of healthy controls.** Choose `claude-cloud`
+   attempts that ran under shadow and later booted or returned a valid result.
+   On each poll the worker evaluates the policy from the time of every heartbeat
+   read and its outcome, which it keeps only in memory, and records each change
+   of decision as a `qa-checkout-stall` event at the time of that poll. These
+   events are the replay. Do not rebuild them from the saved progress files:
+   those keep only the latest heartbeat read, not when each read happened, so
+   two runs with the same files can reach different decisions. List each
+   control's decisions in order on a SQLite snapshot opened read-only:
+
+   ```sh
+   sqlite3 -readonly snapshot.db "
+   SELECT v.job_id, v.recorded_at, substr(v.detail, instr(v.detail, ': ') + 2)
+   FROM job_events v WHERE v.event = 'qa-checkout-stall' ORDER BY v.job_id, v.id;"
+   ```
+
 3. **Check for premature stops.** Any `candidate` on a healthy control blocks
-   activation. So does having no observed healthy controls. An `abstain` means
-   missing measurement and does not count as a healthy result.
+   activation. A control counts only if its events include a measured `wait`
+   decision. A control with no events, or with only `abstain` and `defeated`
+   events, had no usable inputs, for example after a service restart
+   cleared the in-memory reads, and does not count. Keep enforcement off until
+   at least one control counts and none reached `candidate`.
 4. **Enforce.** Set `ORCH_QA_CHECKOUT_STALL_ENFORCE=<owner/repo>` and restart the
    service. Start with one project.
 

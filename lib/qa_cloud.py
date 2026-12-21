@@ -3380,7 +3380,7 @@ class QaWorker:
             self._record_stop_unconfirmed(row, exc, repo=repo, attempts=attempts + 1)
             return False
         self._record_stop_reply(row, before, self._read_stop_reply(row))
-        if observed == "checkout-stall" and not self._has_confirmed_stop_reply(row):
+        if _unconfirmed_checkout_stall_stop(row.reason) is not None and not self._has_confirmed_stop_reply(row):
             self._record_stop_unconfirmed(
                 row, RuntimeError("stop-reply-unconfirmed"), repo=repo, attempts=attempts + 1,
             )
@@ -3411,7 +3411,8 @@ class QaWorker:
             self._read_heartbeat(row, plan.repo)
 
         if not stopped:
-            self._mark_timeout_stop_unconfirmed(row, observed, result=partial)
+            if _unconfirmed_checkout_stall_stop(row.reason) is None:
+                self._mark_timeout_stop_unconfirmed(row, observed, result=partial)
         elif observed in ("unread", "no-result"):
             return
         if observed == "empty" and self._observes_final_checkpoint(row.runner):
