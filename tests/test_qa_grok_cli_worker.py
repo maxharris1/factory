@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import ast
+import json
+import socket
+import urllib.request
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from lib.qa_runners import Lane, registered
+from lib.qa_runners import Lane, Launched, LaunchFailed, registered, submission_uncertain
 from lib.qa_runners.grok_cli import (
     FIRST_MISSING_PROOF_ORDER,
     READINESS_REFUSAL_CODES,
@@ -50,14 +53,19 @@ from lib.qa_runners.grok_cli_contract import (
 )
 from lib.qa_runners.grok_cli_help import capability_matrix_from_help
 from lib.qa_runners.grok_cli_plan import CheckoutSpec, ChildProfile, LaunchPlan, PinRequest, Refusal
+from lib.qa_runners.grok_cli_send import GrokCliSender
 from lib.qa_trial_profiles import ExecutionReceipt, environment_fingerprint
 from lib.qa_runners.pool import AccountState
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 from tests.test_qa_grok_cli_accounts import Evidence, _candidate, _reader
 from tests.test_qa_grok_cli_help import CLAP_CLOUD_HELP, CLAP_GET_HELP, CLAP_LIST_HELP, CLAP_SEND_HELP
 from tests.test_qa_grok_cli_plan import ACCOUNT, NOW, _proof, _row
-from tests.test_qa_grok_cli_plan import git_calls as git_calls
 from tests.test_qa_grok_cli_plan import git_fixture as git_fixture
+from tests.test_qa_grok_cli_plan import profile_fixture as profile_fixture
+from tests.test_qa_grok_cli_send import _config, _FakeCli, _plan
+from tests.test_qa_grok_cli_send import fake_cli as fake_cli
+from tests.test_qa_grok_cli_send import git_calls as git_calls
+from tests.test_qa_grok_cli_send import work_root as work_root
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = ROOT / "lib/qa_runners/grok_cli.py"
@@ -1340,3 +1348,263 @@ def test_readiness_refuses_malformed_2_0_25_help(ready: Any, help_fixtures: Help
     contract = decision.contract_decision
     assert contract is not None and contract.matrix is None
     assert contract.reasons == ("ambiguous-help",)
+
+
+_SEND_MARKER = "SENDER_CONTRACT_BRIEF_MARKER_7480"
+_SEND_PIN = PinRequest("grok-4.7", effort="high", speed="fast")
+_SEND_REPLY = {"id": "run-7292", "url": "https://grok.x.ai/runs/run-7292"}
+_STDIN_ROW = "      --stdin              Read the message from standard input\n"
+_LEGACY_MESSAGE_ROW = "  -m, --message <MESSAGE>  Message text, or '-' to read it from standard input\n"
+
+
+def _send_help(*rows: str) -> str:
+    return (
+        "Usage: grok cloud send [OPTIONS] --model <MODEL>\n\nOptions:\n"
+        "      --model <MODEL>      Model to run\n"
+        "      --effort <EFFORT>    Reasoning effort\n"
+        "      --speed <SPEED>      Speed tier\n"
+        + "".join(rows)
+        + "      --format <FORMAT>    Output format [possible values: text, json]\n"
+        "  -h, --help               Print help\n"
+    )
+
+
+def _matrix_contract(*, without: str | None = None, value_flag: str | None = None) -> ContractDecision:
+    matrix = _compatible_contract().matrix
+    assert matrix is not None
+    matrix = replace(
+        matrix,
+        send_flags=matrix.send_flags - {without},
+        send_value_flags=(matrix.send_value_flags - {without}) | ({value_flag} - {None}),
+    )
+    return ContractDecision(reasons=(), rejected_flags=(), unsupported_params=(), matrix=matrix)
+
+
+@pytest.fixture
+def no_rest(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("sender contract tests must not make network calls")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+
+
+def _contract_send(
+    fake_cli: _FakeCli, work_root: Path, spec: CheckoutSpec, profile: ChildProfile, contract: object
+) -> Any:
+    launch_plan = _plan(spec, profile, _SEND_PIN, brief=_SEND_MARKER)
+    sender = GrokCliSender(_config(fake_cli.binary, work_root))
+    return lambda: sender.send(launch_plan, contract=contract, now=NOW)
+
+
+@pytest.mark.parametrize(
+    "live_help",
+    [
+        pytest.param(_send_help(_LEGACY_MESSAGE_ROW, _STDIN_ROW), id="aligned-long-flags"),
+        pytest.param(synthetic_compatible_contract_inputs(pin=_SEND_PIN).help.send, id="contract-help"),
+        pytest.param(
+            _send_help(
+                "      --hint <TEXT>\n          Hint text\n\n          --stdin  is described below\n\n",
+                "      --stdin\n          Read the message\n          from standard input\n\n",
+            ),
+            id="multiline-descriptions",
+        ),
+    ],
+)
+def test_sender_contract_send_uses_stdin_only(
+    live_help: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    no_rest: None,
+) -> None:
+    fake_cli.configure({"help": live_help, "stdout": json.dumps(_SEND_REPLY)})
+    send = _contract_send(fake_cli, work_root, git_fixture, profile_fixture, _compatible_contract())
+
+    assert send() == Launched(agent_id=_SEND_REPLY["id"], url=_SEND_REPLY["url"])
+
+    probes, sends = fake_cli.probes(), fake_cli.invocations()
+    assert [tuple(probe["argv"]) for probe in probes] == [(fake_cli.binary, "cloud", "send", "--help")]
+    assert len(sends) == 1
+    assert tuple(sends[0]["argv"]) == (
+        fake_cli.binary, "cloud", "send", "--model", "grok-4.7", "--effort", "high", "--speed", "fast",
+        "--stdin", "--format", "json",
+    )
+    assert _SEND_MARKER in sends[0]["stdin"]
+    for record in (*probes, *sends):
+        assert not any(_SEND_MARKER in token for token in record["argv"])
+        assert not any(_SEND_MARKER in value for value in record["env"].values())
+    assert fake_cli.reads() == []
+    [receipt] = (work_root / "lanes").glob("*.json")
+    assert json.loads(receipt.read_text(encoding="utf-8"))["state"] == "launched"
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        pytest.param((_LEGACY_MESSAGE_ROW,), id="legacy-message-dash-only"),
+        pytest.param(("      --stdin <FILE>       Read the message from standard input\n",), id="stdin-takes-value"),
+        pytest.param(("      --stdin              Stream logs to stdout\n",), id="stdin-unrelated-text"),
+        pytest.param(
+            ("      --stdin              Read the message from standard input [possible values: true, false]\n",),
+            id="stdin-possible-values",
+        ),
+        pytest.param((), id="no-stdin-row"),
+        pytest.param(
+            (
+                "      --hint <TEXT>        Unsupported options:\n",
+                " " * 27 + "--stdin  Read the message from standard input\n",
+            ),
+            id="stdin-in-wrapped-description",
+        ),
+        pytest.param(
+            ("      --hint <TEXT>\n          Unsupported options:\n\n          --stdin  Read the message from stdin\n",),
+            id="stdin-in-later-paragraph",
+        ),
+        pytest.param(
+            ("      --hint\tUnsupported options:\n", "\t\t--stdin  Read the message from standard input\n"),
+            id="stdin-in-tabbed-description",
+        ),
+        pytest.param(
+            ("  -x <TEXT>  Unsupported options:\n", " " * 13 + "--stdin  Read the message from standard input\n"),
+            id="stdin-in-short-only-description",
+        ),
+        pytest.param(("  Examples:\n", _STDIN_ROW), id="stdin-under-indented-heading"),
+        pytest.param(
+            (
+                "      --stdin\n          Read the message from standard input\n\n"
+                "          [possible values: true, false]\n",
+            ),
+            id="stdin-possible-values-after-blank",
+        ),
+        pytest.param(
+            ("      --stdin\n          Read the message from standard input\n\n          Not supported here.\n",),
+            id="stdin-restricted-after-blank",
+        ),
+    ],
+)
+def test_sender_contract_send_refuses_without_live_stdin(
+    rows: tuple[str, ...],
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    no_rest: None,
+) -> None:
+    fake_cli.configure({"help": _send_help(*rows)})
+    send = _contract_send(fake_cli, work_root, git_fixture, profile_fixture, _compatible_contract())
+
+    with pytest.raises(LaunchFailed, match="^grok-send-private-delivery-unavailable$") as info:
+        send()
+
+    assert not submission_uncertain(info.value)
+    assert len(fake_cli.probes()) == 1
+    assert fake_cli.invocations() == [] and fake_cli.reads() == []
+    assert list((work_root / "lanes").glob("*.json")) == []
+
+
+@pytest.mark.parametrize(
+    "live_help",
+    [
+        pytest.param(
+            "  --stdin  Read the message from standard input\n" + _send_help(), id="stdin-before-options-header"
+        ),
+        pytest.param(
+            "Usage: grok cloud send [options]\n\nOptions:\n"
+            "  -x <text>  unsupported options:\n"
+            "             --stdin  read message from stdin\n"
+            "             --model <model>  model to request\n"
+            "             --format <format>  output format\n",
+            id="flags-in-first-row-description",
+        ),
+        pytest.param(
+            synthetic_compatible_contract_inputs().help.send.replace("  --stdin ", "      --stdin "),
+            id="stdin-off-the-row-column",
+        ),
+    ],
+)
+def test_sender_contract_send_refuses_undeclared_live_stdin(
+    live_help: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    no_rest: None,
+) -> None:
+    fake_cli.configure({"help": live_help})
+    sender = GrokCliSender(_config(fake_cli.binary, work_root))
+    launch_plan = _plan(git_fixture, profile_fixture, PinRequest("grok-4.7"), brief=_SEND_MARKER)
+
+    with pytest.raises(LaunchFailed, match="^grok-send-private-delivery-unavailable$"):
+        sender.send(launch_plan, contract=_compatible_contract(), now=NOW)
+
+    assert len(fake_cli.probes()) == 1 and fake_cli.invocations() == []
+    assert list((work_root / "lanes").glob("*.json")) == []
+
+
+@pytest.mark.parametrize(
+    ("row", "replacement"),
+    [
+        pytest.param("model to request", "model to request for local runs", id="model-qualified"),
+        pytest.param("response speed", "response speed is ignored", id="speed-ignored"),
+        pytest.param("response speed", "response speed [possible values: slow, normal]", id="speed-value-unavailable"),
+    ],
+)
+def test_sender_contract_send_refuses_restricted_contract_help(
+    row: str,
+    replacement: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    no_rest: None,
+) -> None:
+    contract_help = synthetic_compatible_contract_inputs(pin=_SEND_PIN).help.send
+    assert contract_help.count(row) == 1
+    fake_cli.configure({"help": contract_help.replace(row, replacement)})
+    send = _contract_send(fake_cli, work_root, git_fixture, profile_fixture, _compatible_contract())
+
+    with pytest.raises(LaunchFailed, match="^grok-send-send-flags-unavailable$"):
+        send()
+
+    assert len(fake_cli.probes()) == 1 and fake_cli.invocations() == []
+
+
+@pytest.mark.parametrize(
+    "contract",
+    [
+        pytest.param(lambda: None, id="none"),
+        pytest.param(lambda: object(), id="not-a-decision"),
+        pytest.param(
+            lambda: evaluate_contract(_clap_help(), _request(), _safe_reply(), expected_cli_version=PINNED_CLI_VERSION),
+            id="clap-2-0-25",
+        ),
+        pytest.param(lambda: _matrix_contract(without="--stdin"), id="no-stdin"),
+        pytest.param(lambda: _matrix_contract(value_flag="--stdin"), id="stdin-takes-value"),
+        pytest.param(lambda: _matrix_contract(without="--speed"), id="missing-pinned-speed"),
+    ],
+)
+def test_sender_contract_send_refuses_unverified_contract(
+    contract: Any,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    git_calls: list[list[str]],
+    work_root: Path,
+    no_rest: None,
+) -> None:
+    decision = contract()
+    if isinstance(decision, ContractDecision) and decision.reasons == ():
+        assert decision.status == "compatible"
+    send = _contract_send(fake_cli, work_root, git_fixture, profile_fixture, decision)
+    git_calls.clear()
+
+    with pytest.raises(LaunchFailed, match="^grok-send-contract-unverified$") as info:
+        send()
+
+    assert not submission_uncertain(info.value)
+    assert fake_cli.probes() == [] and fake_cli.invocations() == [] and fake_cli.reads() == []
+    assert git_calls == []
+    assert list(work_root.iterdir()) == []
