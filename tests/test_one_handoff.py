@@ -564,10 +564,11 @@ commands = [
     "env ORCH_JOB_PROOF=" + ansi_c + " orch job done",
     "env ORCH_JOB_PROOF=" + locale + " orch job done",
 ]
-for n, command in enumerate(commands):
-    print(json.dumps({"type": "assistant", "message": {"id": f"m{n}", "content": [
-        {"type": "tool_use", "id": f"t{n}", "name": "Bash", "input": {"command": command}}]}}),
-        flush=True)
+content = [
+    {"type": "tool_use", "id": f"t{n}", "name": "Bash", "input": {"command": command}}
+    for n, command in enumerate(commands)
+]
+print(json.dumps({"type": "assistant", "message": {"id": "m0", "content": content}}), flush=True)
 out = Path(os.environ["FAKE_HARNESS_DIR"])
 (out / f"{job}.proof").write_text(proof)
 go = out / f"{job}.go"
@@ -605,7 +606,7 @@ def test_the_runs_proof_never_reaches_its_persisted_or_published_summary(
 
     proc, db, queue = autostart["proc"], autostart["db"], autostart["queue"]
     autostart["harness"].write_text(PROOF_IN_COMMANDS, encoding="utf-8")
-    job_id = enqueue(queue, "a", head=None, timeout_seconds=6)
+    job_id = enqueue(queue, "a", head=None)
     proof_file = autostart["harness_dir"] / f"{job_id}.proof"
     proof = _wait_for(lambda: proof_file.exists() and proof_file.read_text(), 20, proc)
     steps = _wait_for(lambda: len(_command_steps(db, job_id)) == 5 and _command_steps(db, job_id), 20, proc)
