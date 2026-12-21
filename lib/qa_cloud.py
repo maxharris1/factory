@@ -3051,23 +3051,57 @@ class QaWorker:
             return None
         return progress
 
-    def _read_checks(self, row: LaneRow, repo: str) -> None:
+    def _checks_read(
+        self, row: LaneRow, repo: str,
+    ) -> tuple[ProgressRecorder, Callable[[], tuple[ChecksState, CheckoutChecks | None]]] | None:
         plan = self._plans.get(row.run_id)
-        recorder = self.progress
+        recorder, storage = self.progress, self.storage
         if plan is None or not _checks_participating(plan, row.runner):
-            return
-        if self.storage is None or not isinstance(recorder, ProgressRecorder):
-            return
+            return None
+        if storage is None or not isinstance(recorder, ProgressRecorder):
+            return None
         with self._progress_lock:
             if self._pending_checks(recorder, row) is None:
-                return
+                return None
+        return recorder, lambda: _fetch_checks(storage, repo, row, plan.qa.lane.prerequisites)
+
+    def _read_checks(self, row: LaneRow, repo: str) -> None:
+        read = self._checks_read(row, repo)
+        if read is None:
+            return
+        recorder, fetch = read
         with self._closing_lock:
             if self._closed_at(row) is not None:
                 return
-        state, receipt = _fetch_checks(self.storage, repo, row, plan.qa.lane.prerequisites)
+        state, receipt = fetch()
         with self._closing_lock:
             if self._closed_at(row) is None:
                 self._save_checks(recorder, row, state, receipt)
+
+    def _start_final_checks(self, row: LaneRow, repo: str, deadline: float) -> Callable[[], None] | None:
+        read = self._checks_read(row, repo)
+        if read is None:
+            return None
+        recorder, fetch = read
+        future: Future[tuple[ChecksState, CheckoutChecks | None]] = Future()
+
+        def finish() -> None:
+            result = fetch()
+            future.set_result(result if time.monotonic() <= deadline else ("unavailable", None))
+
+        try:
+            threading.Thread(target=finish, daemon=True).start()
+        except RuntimeError:
+            future.set_result(("unavailable", None))
+
+        def save() -> None:
+            try:
+                state, receipt = future.result(timeout=max(0.0, deadline - time.monotonic()))
+            except TimeoutError:
+                state, receipt = "unavailable", None
+            self._save_checks(recorder, row, state, receipt)
+
+        return save
 
     def _save_checks(
         self, recorder: ProgressRecorder, row: LaneRow, state: ChecksState, receipt: CheckoutChecks | None,
@@ -3669,6 +3703,7 @@ class QaWorker:
                 final.future.set_result(observation)
 
         started: list[tuple[LaneRow, bool]] = []
+        checks: dict[str, Callable[[], None]] = {}
         for row, repo in pending:
             if row.lane_id not in self._closing and self._closed_at(row) is not None:
                 continue
@@ -3678,6 +3713,8 @@ class QaWorker:
             if private and history is None and _in_final_intake(row.reason):
                 continue
             started.append((row, history is not None))
+            if save := self._start_final_checks(row, repo, deadline):
+                checks[row.lane_id] = save
             try:
                 final = _FinalProbe()
                 thread = threading.Thread(target=probe, args=(row, repo, final), daemon=True)
@@ -3707,6 +3744,9 @@ class QaWorker:
             if not milestones and not failed:
                 milestones = [Milestone.RUNNER_ACCEPTED]
             self._record_milestones(row, milestones, failed, observed_at)
+            # A final marker stops later probes, so the checks outcome is saved before it.
+            if save := checks.get(row.lane_id):
+                save()
             if writable and outcome is not None:
                 self._save_observation(
                     row, lambda recorder, attempt: recorder.record_final(attempt, observed_at, outcome),
@@ -5354,7 +5394,8 @@ def _checks_receipt(data: bytes, row: LaneRow, declared: QaLanePrerequisites) ->
         return None
     if (receipt.deps == "unchecked") != ("package.json" not in declared.boot_files):
         return None
-    return receipt
+    # _lane selects no required-setting check, so no lane can vouch for a boolean.
+    return receipt if receipt.setting == "unknown" else None
 
 
 def _oversized_fetch(exc: Exception, key: str, cap: int) -> bool:

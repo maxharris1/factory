@@ -54,7 +54,8 @@ from tests.regenerate_brief_snapshots import QA_CASES, UPLOADS, render_qa_snapsh
 from tests.test_qa_brief import GIT_ENV, RUNNERS, _git, _telemetry_receiver, brief_block, free_port, run_script
 from tests.test_qa_cloud import (
     Lab, _crash_after_launch, _first_live_key, _heartbeat_record, _observation, _poll_at, _private_poll,
-    _private_signed_lab, _restart, _restart_with_longer_boot, _saved_startup, replay_root,
+    _private_signed_lab, _restart, _restart_with_longer_boot, _saved_startup, _sweep_startup_run,
+    replay_root,
 )
 from tests.test_qa_prerequisite_readiness import SHELLS, SWARM, _assert_blocked_handover, _facts, _tool
 
@@ -428,7 +429,8 @@ def test_wrong_attempt_commit_or_base_receipt_is_malformed(tmp_path: Path) -> No
         ("schema", 2), ("schema", True), ("run_id", "another"), ("lane", 2), ("lane", True),
         ("attempt", 2), ("attempt", True), ("commit", "wrong"), ("phase", "checkout"), ("outcome", "blocked"),
         ("tools", "11"), ("tools", "110"), ("tools", "112"), ("files", "11"), ("files", "0"),
-        ("deps", "unchecked"), ("setting", True), ("setting", "invalid"), ("extra", "ignored"),
+        ("deps", "unchecked"), ("setting", True), ("setting", "invalid"), ("setting", "true"),
+        ("setting", "false"), ("extra", "ignored"),
     ):
         assert parse(_checks_bytes(row, **{field: value}), row, NPM) is None, field
     for bad in (
@@ -511,9 +513,249 @@ def test_poll_records_checks_state_transitions_during_close(
     del lab.worker._closing[row.lane_id]
     _poll_at(lab, row.started_at + 300)
     assert lab.worker._lanes(row.run_id)[0].finished_at is not None
+    assert lab.storage.fetched.count(key) == 2
+    assert _saved_startup(lab, row).checks == "recorded"
     lab.worker._read_checks(row, repo)
-    assert lab.storage.fetched.count(key) == 1
-    assert _saved_startup(lab, row).checks == "unknown"
+    assert lab.storage.fetched.count(key) == 2
+
+
+RECORDED = "recorded outcome=ok tools=111 files=1 deps=present setting=unknown"
+
+
+def _hang_checks(monkeypatch: pytest.MonkeyPatch, lab: Lab, key: str) -> threading.Event:
+    release, fetch = threading.Event(), lab.storage.fetch
+
+    def hang(name: str, dest: Path, cap: int) -> bool:
+        found = fetch(name, dest, cap)
+        if name == key:
+            release.wait(10)
+        return found
+
+    monkeypatch.setattr(lab.storage, "fetch", hang)
+    return release
+
+
+def _refuse_checks(monkeypatch: pytest.MonkeyPatch, lab: Lab, key: str, error: str = "offline") -> None:
+    fetch = lab.storage.fetch
+
+    def refuse(name: str, dest: Path, cap: int) -> bool:
+        if name == key:
+            lab.storage.fetched.append(name)
+            raise RuntimeError(error)
+        return fetch(name, dest, cap)
+
+    monkeypatch.setattr(lab.storage, "fetch", refuse)
+
+
+def _time_out(lab: Lab, row: LaneRow) -> str:
+    before = len(lab.logs)
+    _poll_at(lab, row.started_at + 300)
+    [closed] = [lane for lane in lab.worker._lanes(row.run_id) if lane.attempt == row.attempt]
+    assert (closed.state, closed.reason) == ("timed-out", "no-result-in-time")
+    [line] = [line for line in lab.logs[before:] if f"attempt {row.attempt}: stalled at" in line]
+    return line
+
+
+def _checks_token(line: str) -> str:
+    [token] = re.findall(r" checks=(.*?) evidence=", line)
+    return token
+
+
+def test_bound_receipt_survives_sweep_and_worker_restart(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    good = CheckoutChecks("ok", "111", "1", "present", "unknown")
+    for name, attempt, state, receipt, token in (
+        ("bound", 1, "recorded", good, RECORDED), ("unbound", 2, "malformed", None, "malformed"),
+    ):
+        lab = _declaring(_private_signed_lab(tmp_path / name, replay_root))
+        row = _launch(lab, "claude-cloud")
+        _private_poll(lab, row.started_at + 100)
+        assert _saved_startup(lab, row).checks == "absent"
+        lab.storage.objects[_first_live_key(row.runner, "startup/checks.json")] = _checks_bytes(row, attempt=attempt)
+        assert _checks_token(_time_out(lab, row)) == token
+        saved = _saved_startup(lab, row)
+        assert (saved.checks, saved.checks_receipt) == (state, receipt)
+
+        _sweep_startup_run(lab, row)
+
+        def unread(*_: object) -> Any:
+            pytest.fail("a closed lane read storage again")
+
+        for read in ("list_keys", "list_objects", "fetch"):
+            monkeypatch.setattr(lab.storage, read, unread)
+        _restart(lab)
+        lab.worker.stream_activity()
+        assert _checks_token(_stall(lab, row)) == token
+        reloaded = _saved_startup(lab, row)
+        assert (reloaded.checks, reloaded.checks_receipt) == (state, receipt)
+        recorder = lab.worker.progress
+        assert isinstance(recorder, ProgressRecorder)
+        assert recorder.retention(reloaded.attempt) == "complete"
+
+
+@pytest.mark.parametrize("read", ["poll", "final"])
+@pytest.mark.parametrize("setting", ["true", "false"])
+def test_setting_claim_without_trusted_check_is_malformed(
+    tmp_path: Path, replay_root: Path, setting: str, read: str,
+) -> None:
+    lab = _declaring(_private_signed_lab(tmp_path, replay_root))
+    row = _launch(lab, "claude-cloud")
+    key = _first_live_key(row.runner, "startup/checks.json")
+    lab.storage.objects[key] = _checks_bytes(row, setting=setting)
+    if read == "poll":
+        _private_poll(lab, row.started_at + 100)
+        assert _saved_startup(lab, row).checks == "malformed"
+        del lab.storage.objects[key]
+    assert _checks_token(_time_out(lab, row)) == "malformed"
+    saved = _saved_startup(lab, row)
+    assert (saved.checks, saved.checks_receipt) == ("malformed", None)
+
+
+@pytest.mark.parametrize("stopped", ["checks-save", "final-marker"])
+def test_receipt_survives_worker_stop_during_final_writes(
+    tmp_path: Path, replay_root: Path, stopped: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab = _declaring(_private_signed_lab(tmp_path, replay_root))
+    row = _launch(lab, "claude-cloud")
+    _private_poll(lab, row.started_at + 100)
+    assert _saved_startup(lab, row).checks == "absent"
+    lab.storage.objects[_first_live_key(row.runner, "startup/checks.json")] = _checks_bytes(row)
+
+    def stop(*_: object) -> None:
+        raise SystemExit
+
+    if stopped == "checks-save":
+        monkeypatch.setattr(lab.worker, "_save_checks", stop)
+    else:
+        monkeypatch.setattr(lab.worker.progress, "record_final", stop)
+    with pytest.raises(SystemExit):
+        _poll_at(lab, row.started_at + 300)
+    assert _observation(lab, row).final is None
+    assert _saved_startup(lab, row).checks == ("absent" if stopped == "checks-save" else "recorded")
+
+    _restart(lab)
+    assert _checks_token(_time_out(lab, row)) == RECORDED
+    assert _observation(lab, row).final is not None
+    _sweep_startup_run(lab, row)
+    _restart(lab)
+    assert _checks_token(_stall(lab, row)) == RECORDED
+
+
+@pytest.mark.parametrize("late", [True, False])
+def test_final_checks_read_is_judged_by_when_it_finished(
+    tmp_path: Path, replay_root: Path, late: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab = _declaring(_private_signed_lab(tmp_path, replay_root))
+    row = _launch(lab, "claude-cloud")
+    key = _first_live_key(row.runner, "startup/checks.json")
+    lab.storage.objects[key] = _checks_bytes(row)
+    fetch, record = lab.storage.fetch, lab.worker._record_milestones
+    past_limit = qa_cloud.TELEMETRY_FINISH_TIMEOUT + 0.05
+
+    def slow_fetch(name: str, dest: Path, cap: int) -> bool:
+        if name == key and late:
+            time.sleep(past_limit)
+        return fetch(name, dest, cap)
+
+    def slow_record(*args: Any, **kwargs: Any) -> None:
+        time.sleep(past_limit + 0.2)
+        record(*args, **kwargs)
+
+    monkeypatch.setattr(lab.storage, "fetch", slow_fetch)
+    monkeypatch.setattr(lab.worker, "_record_milestones", slow_record)
+    state = "unavailable" if late else "recorded"
+    assert _checks_token(_time_out(lab, row)) == (RECORDED if state == "recorded" else state)
+    assert _saved_startup(lab, row).checks == state
+    assert key in lab.storage.fetched
+
+
+def test_absent_malformed_unavailable_not_offered_distinct_on_timeout(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tokens: dict[str, str] = {}
+    sized = _declaring(_private_signed_lab(tmp_path / "size", replay_root))
+    _launch(sized, "claude-cloud")
+    [lane] = sized.launched()
+    unpadded = len(lane.brief.encode())
+    for case, state in (
+        ("no-object", "absent"), ("wrong-attempt", "malformed"), ("oversize", "malformed"),
+        ("fetch-error", "unavailable"), ("no-thread", "unavailable"), ("hanging", "unavailable"),
+        ("link-dropped", "not-offered"), ("valid", "recorded"),
+    ):
+        lab = _declaring(_private_signed_lab(tmp_path / case, replay_root))
+        row = _launch(lab, "claude-cloud", pad="x" * (131072 - unpadded) if case == "link-dropped" else "")
+        key = _first_live_key(row.runner, "startup/checks.json")
+        body = {"wrong-attempt": _checks_bytes(row, attempt=2), "valid": _checks_bytes(row),
+                "oversize": _checks_bytes(row).ljust(STARTUP_RECEIPT_CAP + 1), "hanging": _checks_bytes(row),
+                "no-thread": _checks_bytes(row)}
+        if case in body:
+            lab.storage.objects[key] = body[case]
+        with monkeypatch.context() as patch:
+            release = threading.Event()
+            if case == "fetch-error":
+                _refuse_checks(patch, lab, key)
+            elif case == "hanging":
+                patch.setattr(qa_cloud, "TELEMETRY_FINISH_TIMEOUT", 0.05)
+                release = _hang_checks(patch, lab, key)
+            elif case == "no-thread":
+                def refuse(_: threading.Thread) -> None:
+                    raise RuntimeError("can't start new thread")
+
+                patch.setattr(threading.Thread, "start", refuse)
+            started = time.monotonic()
+            try:
+                line = _time_out(lab, row)
+            finally:
+                elapsed = time.monotonic() - started
+                release.set()
+        if case == "hanging":
+            assert elapsed < 1
+        assert (key in lab.storage.fetched) == (case not in ("no-thread", "link-dropped")), case
+        tokens[case] = _checks_token(line)
+        assert tokens[case] == (RECORDED if state == "recorded" else state), case
+        assert _saved_startup(lab, row).checks == state, case
+        _restart(lab)
+        assert _checks_token(_stall(lab, row)) == tokens[case], case
+    assert len({token.split()[0] for token in tokens.values()}) == 5
+
+
+@pytest.mark.parametrize("runner", RUNNERS)
+def test_unavailable_checks_never_advance_stage_or_claim_boot(
+    tmp_path: Path, replay_root: Path, runner: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def timed_out(case: str) -> tuple:
+        lab = _private_signed_lab(tmp_path / case, replay_root, runner)
+        if case != "control":
+            _declaring(lab)
+        row = _launch(lab, runner)
+        key = _first_live_key(runner, "startup/checks.json")
+        if case == "malformed":
+            lab.storage.objects[key] = _checks_bytes(row, attempt=2)
+        with monkeypatch.context() as patch:
+            release = threading.Event()
+            if case == "unavailable":
+                _refuse_checks(patch, lab, key)
+            elif case == "hanging":
+                release = _hang_checks(patch, lab, key)
+            try:
+                line = _time_out(lab, row)
+            finally:
+                release.set()
+        state = {"control": "unknown", "hanging": "unavailable"}.get(case, case)
+        saved, observation = _saved_startup(lab, row), _observation(lab, row)
+        assert (saved.checks, saved.checks_receipt) == (state, None)
+        assert _checks_token(line) == ("not-offered" if case == "control" else state)
+        assert (key in lab.storage.fetched) == (case != "control")
+        assert observation.final is not None
+        assert saved.reached is None or saved.reached < Milestone.BOOT_STARTED
+        return (lab.lanes(), diagnose(saved).stage, start_class(saved), startup_evidence(saved, observation),
+                saved.observer, saved.reached, saved.observed, saved.provider, observation.final.outcome,
+                re.sub(r" checks=.*? evidence=", " evidence=", line))
+
+    control = timed_out("control")
+    for case in ("absent", "malformed", "unavailable", "hanging"):
+        assert timed_out(case) == control, case
 
 
 @pytest.mark.parametrize("runner", RUNNERS)
@@ -1028,6 +1270,39 @@ def test_worker_lane_never_selects_a_required_setting(
     assert _setting_leaks(run, hits, tmp_path, SETTING, "s3ntinel") == []
     texts = [lane.brief, _stall(lab, row), *lab.logs, json.dumps(_stored_progress(lab))]
     assert not [text for text in texts if SETTING in text or "s3ntinel" in text]
+
+
+@pytest.mark.parametrize("case", ["extra-field", "setting-value", "fetch-error"])
+def test_sentinel_absent_from_worker_log_and_progress_record(
+    tmp_path: Path, replay_root: Path, case: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rendered: list[LaneFacts] = []
+
+    def capture(facts: LaneFacts, *args: Any, **kwargs: Any) -> str:
+        rendered.append(facts)
+        return render_qa_brief(facts, *args, **kwargs)
+
+    monkeypatch.setattr(qa_cloud, "render_qa_brief", capture)
+    monkeypatch.setenv(SETTING, SENTINEL)
+    lab = _declaring(_private_signed_lab(tmp_path, replay_root))
+    lab.worker.environ = {**lab.worker.environ, SETTING: SENTINEL}
+    row = _launch(lab, "claude-cloud")
+    assert rendered and all(facts.required_setting is None for facts in rendered)
+    key = _first_live_key(row.runner, "startup/checks.json")
+    if case == "fetch-error":
+        _refuse_checks(monkeypatch, lab, key, f"{SETTING}={SENTINEL}")
+    else:
+        body = _checks_bytes(row, **{SETTING if case == "extra-field" else "setting": SENTINEL})
+        assert len(body) <= STARTUP_RECEIPT_CAP
+        lab.storage.objects[key] = body
+    line = _time_out(lab, row)
+    state = "unavailable" if case == "fetch-error" else "malformed"
+    assert _checks_token(line) == _saved_startup(lab, row).checks == state
+    records = [path for path in (lab.run.queue.path.parent / "qa-progress").rglob("*") if path.is_file()]
+    assert records
+    texts = [*lab.logs, *(path.read_text(encoding="utf-8") for path in records)]
+    leaks = (SETTING, "s3ntinel", "pwned")
+    assert not [text for text in texts if any(leak in text for leak in leaks)]
 
 
 UNSAFE_SETTINGS = (
