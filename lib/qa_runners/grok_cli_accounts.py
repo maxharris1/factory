@@ -5,7 +5,7 @@ import json
 import os
 import stat
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
@@ -35,7 +35,22 @@ BIND_REFUSAL_CODES = frozenset({
     "changed-sign-in", "ambiguous-alias", "swapped-profile", "proof-mismatch",
 })
 SELECT_REFUSAL_CODES = frozenset({"duplicate-login", "missing-state", "invalid-state", "paused", "signed-out", "exhausted"})
+PLAN_REFUSAL_CODES = frozenset({
+    "api-key-override", "auto", "checkout-base-mismatch", "checkout-detached", "checkout-dirty",
+    "checkout-mismatched", "checkout-missing", "checkout-non-disposable", "checkout-stale",
+    "checkout-unpublished", "checkout-unsafe", "cloud-ineligible", "contradictory",
+    "environment-mismatch", "invalid-checkout", "invalid-environ", "invalid-profile",
+    "invalid-proof", "invalid-target", "missing-checkout", "missing-commit", "missing-environ",
+    "missing-pin", "missing-profile", "non-grok", "not-included", "not-personal",
+    "profile-not-isolated", "spend-unprotected", "stale", "substituted", "substitution-risk",
+    "unknown", "unrepresentable", "wrong-account", "wrong-repo",
+})
+EXCLUSION_CODES = BIND_REFUSAL_CODES | SELECT_REFUSAL_CODES | PLAN_REFUSAL_CODES | {"gate-refused"}
 REASONS = frozenset({"no-candidates", "no-eligible-candidate"})
+
+
+def _bounded(code: object) -> str:
+    return code if type(code) is str and code in EXCLUSION_CODES else "gate-refused"
 
 
 @dataclass(frozen=True)
@@ -148,8 +163,11 @@ def scope_digest(proof: Mapping[str, object], *, repo: str, environment_name: st
     return digest
 
 
-def _has_records(value: object) -> bool:
-    return isinstance(value, Sequence) and not isinstance(value, (str, bytes)) and bool(value)
+def _sequence_len(value: object) -> int | None:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        return None
+    length = len(value)
+    return length if length >= 0 else None
 
 
 def _trimmed(value: object) -> bool:
@@ -160,43 +178,93 @@ def _fresh(observed_at: int, now: float, max_age: float) -> bool:
     return _finite(observed_at) and 0 <= now - observed_at <= max_age
 
 
+def _collect_login_bindings(
+    bindings_for: Callable[[str], Sequence[LoginBinding]],
+    login: str,
+    now: float,
+    max_age: float,
+    logins: dict[str, set[str]],
+) -> list[LoginBinding] | Refusal:
+    valid: list[LoginBinding] = []
+    observed = 0
+    try:
+        raw_bindings = bindings_for(login)
+        declared_bindings = _sequence_len(raw_bindings)
+        if declared_bindings is None:
+            return Refusal("changed-sign-in")
+        for binding in raw_bindings:
+            observed += 1
+            if (
+                isinstance(binding, LoginBinding)
+                and binding.login == login
+                and _trimmed(binding.account)
+                and _trimmed(binding.scope_digest)
+                and type(binding.observed_at) is int
+            ):
+                if _fresh(binding.observed_at, now, max_age):
+                    logins[binding.account].add(login)
+                valid.append(binding)
+        if declared_bindings == 0 or observed != declared_bindings or len(raw_bindings) != declared_bindings:
+            return Refusal("changed-sign-in")
+    except Exception:
+        return Refusal("changed-sign-in")
+    if len(valid) != declared_bindings:
+        return Refusal("changed-sign-in")
+    return valid
+
+
 def _collect_bindings(
     evidence: TrustedEvidence | None, key: ProfileKey, now: float, max_age: float, logins: dict[str, set[str]],
 ) -> Sequence[LoginBinding] | Refusal:
-    if not callable(getattr(evidence, "login_for", None)) or not callable(getattr(evidence, "bindings_for", None)):
-        return Refusal("unbound")
     try:
-        records = evidence.login_for(key)
-    except (LookupError, OSError):
+        login_for = getattr(evidence, "login_for", None)
+        bindings_for = getattr(evidence, "bindings_for", None)
+    except Exception:
         return Refusal("unbound")
-    if not _has_records(records) or not all(
-        isinstance(r, LoginEvidence) and _trimmed(r.login) and type(r.observed_at) is int for r in records
-    ):
+    if not callable(login_for) or not callable(bindings_for):
         return Refusal("unbound")
-    if any(r.profile != key for r in records):
-        return Refusal("swapped-profile")
-    if len({r.login for r in records}) != 1:
-        return Refusal("ambiguous-alias")
-    if not all(_fresh(item.observed_at, now, max_age) for item in records):
-        return Refusal("stale-binding")
 
-    login = records[0].login
+    records: list[LoginEvidence] = []
+    fresh_logins: list[str] = []
+    declared_records: int | None = None
+    observed = 0
+    incomplete = False
+    swapped = False
     try:
-        bindings = evidence.bindings_for(login)
-    except (LookupError, OSError):
-        return Refusal("changed-sign-in")
-    if not _has_records(bindings):
-        return Refusal("changed-sign-in")
-    valid = [
-        b for b in bindings if isinstance(b, LoginBinding) and b.login == login and _trimmed(b.account)
-        and _trimmed(b.scope_digest) and type(b.observed_at) is int
-    ]
-    for binding in valid:
-        if _fresh(binding.observed_at, now, max_age):
-            logins[binding.account].add(login)
-    if len(valid) != len(bindings):
-        return Refusal("changed-sign-in")
-    return valid
+        raw_records = login_for(key)
+        declared_records = _sequence_len(raw_records)
+        if declared_records is None:
+            return Refusal("unbound")
+        for record in raw_records:
+            observed += 1
+            if isinstance(record, LoginEvidence) and _trimmed(record.login) and type(record.observed_at) is int:
+                records.append(record)
+                if record.profile != key:
+                    swapped = True
+                elif _fresh(record.observed_at, now, max_age) and record.login not in fresh_logins:
+                    fresh_logins.append(record.login)
+        if declared_records == 0 or observed != declared_records or len(raw_records) != declared_records:
+            incomplete = True
+    except Exception:
+        incomplete = True
+
+    if incomplete or len(records) != declared_records:
+        login_refusal: Refusal | None = Refusal("unbound")
+    elif swapped:
+        login_refusal = Refusal("swapped-profile")
+    elif len({r.login for r in records}) != 1:
+        login_refusal = Refusal("ambiguous-alias")
+    elif not all(_fresh(item.observed_at, now, max_age) for item in records):
+        login_refusal = Refusal("stale-binding")
+    else:
+        login_refusal = None
+
+    if login_refusal is not None:
+        for login in fresh_logins:
+            _collect_login_bindings(bindings_for, login, now, max_age, logins)
+        return login_refusal
+
+    return _collect_login_bindings(bindings_for, records[0].login, now, max_age, logins)
 
 
 def _candidate_scope(
@@ -272,7 +340,7 @@ def bind(
     for candidate in candidates:
         result = _bind_one(candidate, request, target, evidence, now, max_age_seconds, logins)
         if isinstance(result, Refusal):
-            excluded[result.code] += 1
+            excluded[_bounded(result.code)] += 1
         else:
             verified.append(result)
 
@@ -318,14 +386,16 @@ def _state_issue(state: object) -> str | None:
     return None
 
 
-def _read_states(states: AccountStateReader | None, accounts: list[str]) -> Mapping[str, object]:
+def _read_states(states: AccountStateReader | None, accounts: Sequence[str]) -> dict[str, object]:
     if not callable(states):
         return {}
     try:
-        raw = states(accounts)
-    except (LookupError, OSError):
+        raw = states(list(accounts))
+        if not isinstance(raw, Mapping):
+            return {}
+        return {account: raw.get(account) for account in accounts}
+    except Exception:
         return {}
-    return raw if isinstance(raw, Mapping) else {}
 
 
 def _planned_profile(launch: LaunchPlan) -> ProfileKey | Refusal:
@@ -365,14 +435,14 @@ def select(
         state = read.get(candidate.account)
         issue = _state_issue(state)
         if issue:
-            excluded[issue] += 1
+            excluded[_bounded(issue)] += 1
             continue
         result = plan(
             request, candidate.proof, replace(target, account=candidate.account), now, checkout,
             candidate.profile, environ, post_gates=post_gates,
         )
         if isinstance(result, Refusal):
-            excluded[result.code] += 1
+            excluded[_bounded(result.code)] += 1
         else:
             planned.append((_rank(state, index), result, item.profile_key))
 
