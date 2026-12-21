@@ -5,7 +5,7 @@ import json
 import os
 import stat
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
@@ -167,7 +167,7 @@ def _sequence_len(value: object) -> int | None:
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
         return None
     length = len(value)
-    return length if length > 0 else None
+    return length if length >= 0 else None
 
 
 def _trimmed(value: object) -> bool:
@@ -178,38 +178,13 @@ def _fresh(observed_at: int, now: float, max_age: float) -> bool:
     return _finite(observed_at) and 0 <= now - observed_at <= max_age
 
 
-def _collect_bindings(
-    evidence: TrustedEvidence | None, key: ProfileKey, now: float, max_age: float, logins: dict[str, set[str]],
-) -> Sequence[LoginBinding] | Refusal:
-    try:
-        login_for = getattr(evidence, "login_for", None)
-        bindings_for = getattr(evidence, "bindings_for", None)
-    except Exception:
-        return Refusal("unbound")
-    if not callable(login_for) or not callable(bindings_for):
-        return Refusal("unbound")
-    try:
-        raw_records = login_for(key)
-        declared_records = _sequence_len(raw_records)
-        if declared_records is None:
-            return Refusal("unbound")
-        records = tuple(raw_records)
-        if len(records) != declared_records or len(raw_records) != declared_records:
-            return Refusal("unbound")
-    except Exception:
-        return Refusal("unbound")
-    if not all(
-        isinstance(r, LoginEvidence) and _trimmed(r.login) and type(r.observed_at) is int for r in records
-    ):
-        return Refusal("unbound")
-    if any(r.profile != key for r in records):
-        return Refusal("swapped-profile")
-    if len({r.login for r in records}) != 1:
-        return Refusal("ambiguous-alias")
-    if not all(_fresh(item.observed_at, now, max_age) for item in records):
-        return Refusal("stale-binding")
-
-    login = records[0].login
+def _collect_login_bindings(
+    bindings_for: Callable[[str], Sequence[LoginBinding]],
+    login: str,
+    now: float,
+    max_age: float,
+    logins: dict[str, set[str]],
+) -> list[LoginBinding] | Refusal:
     valid: list[LoginBinding] = []
     observed = 0
     try:
@@ -229,13 +204,67 @@ def _collect_bindings(
                 if _fresh(binding.observed_at, now, max_age):
                     logins[binding.account].add(login)
                 valid.append(binding)
-        if observed != declared_bindings or len(raw_bindings) != declared_bindings:
+        if declared_bindings == 0 or observed != declared_bindings or len(raw_bindings) != declared_bindings:
             return Refusal("changed-sign-in")
     except Exception:
         return Refusal("changed-sign-in")
     if len(valid) != declared_bindings:
         return Refusal("changed-sign-in")
     return valid
+
+
+def _collect_bindings(
+    evidence: TrustedEvidence | None, key: ProfileKey, now: float, max_age: float, logins: dict[str, set[str]],
+) -> Sequence[LoginBinding] | Refusal:
+    try:
+        login_for = getattr(evidence, "login_for", None)
+        bindings_for = getattr(evidence, "bindings_for", None)
+    except Exception:
+        return Refusal("unbound")
+    if not callable(login_for) or not callable(bindings_for):
+        return Refusal("unbound")
+
+    records: list[LoginEvidence] = []
+    fresh_logins: list[str] = []
+    declared_records: int | None = None
+    observed = 0
+    incomplete = False
+    swapped = False
+    try:
+        raw_records = login_for(key)
+        declared_records = _sequence_len(raw_records)
+        if declared_records is None:
+            return Refusal("unbound")
+        for record in raw_records:
+            observed += 1
+            if isinstance(record, LoginEvidence) and _trimmed(record.login) and type(record.observed_at) is int:
+                records.append(record)
+                if record.profile != key:
+                    swapped = True
+                elif _fresh(record.observed_at, now, max_age) and record.login not in fresh_logins:
+                    fresh_logins.append(record.login)
+        if declared_records == 0 or observed != declared_records or len(raw_records) != declared_records:
+            incomplete = True
+    except Exception:
+        incomplete = True
+
+    if incomplete or len(records) != declared_records:
+        login_refusal: Refusal | None = Refusal("unbound")
+    elif swapped:
+        login_refusal = Refusal("swapped-profile")
+    elif len({r.login for r in records}) != 1:
+        login_refusal = Refusal("ambiguous-alias")
+    elif not all(_fresh(item.observed_at, now, max_age) for item in records):
+        login_refusal = Refusal("stale-binding")
+    else:
+        login_refusal = None
+
+    if login_refusal is not None:
+        for login in fresh_logins:
+            _collect_login_bindings(bindings_for, login, now, max_age, logins)
+        return login_refusal
+
+    return _collect_login_bindings(bindings_for, records[0].login, now, max_age, logins)
 
 
 def _candidate_scope(

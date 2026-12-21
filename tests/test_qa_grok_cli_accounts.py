@@ -674,6 +674,102 @@ def test_partial_binding_read_preserves_observed_alias_conflict(pair, tmp_path, 
     assert selected.excluded == (("changed-sign-in", 1),)
 
 
+@pytest.mark.parametrize("tail_error", [OSError("io failure"), None])
+def test_partial_login_read_preserves_observed_alias_conflict(pair, tmp_path, git_fixture, tail_error):
+    a, b, evidence = pair
+    alias = replace(a, profile=b.profile)
+    evidence.enroll(alias, "login-b")
+    key = measure_profile(alias.profile)
+    assert isinstance(key, ProfileKey)
+    secret_error = type(tail_error)(f"path={tmp_path} account={ACCOUNT} login=login-b") if tail_error else None
+    fresh_login = evidence.logins[key][0]
+    fresh_binding = evidence.bindings["login-b"][0]
+    evidence.logins[key] = _PartialSequence([fresh_login], 2, secret_error)
+    states = _reader(**{a.account: AccountState()})
+    expected = NoSelection("no-eligible-candidate", (("ambiguous-alias", 1), ("unbound", 1)))
+    for candidates in ([a, alias], [alias, a]):
+        result = _select(candidates, evidence, states, git_fixture)
+        assert result == expected
+        for private in (str(tmp_path), ACCOUNT, "login-a", "login-b", _digest(a.proof)):
+            assert private not in repr(result)
+
+    evidence.bindings["login-b"] = _PartialSequence([fresh_binding], 2, secret_error)
+    for candidates in ([a, alias], [alias, a]):
+        result = _select(candidates, evidence, states, git_fixture)
+        assert result == expected
+        for private in (str(tmp_path), ACCOUNT, "login-a", "login-b", _digest(a.proof)):
+            assert private not in repr(result)
+
+    evidence.bindings["login-b"] = [replace(fresh_binding, observed_at=NOW - 4000)]
+    selected = _select([a, alias], evidence, states, git_fixture)
+    assert isinstance(selected, Selection)
+    assert _accounts(selected) == [ACCOUNT]
+    assert selected.excluded == (("unbound", 1),)
+
+    evidence.bindings["login-b"] = [fresh_binding]
+    evidence.logins[key] = _PartialSequence([replace(fresh_login, observed_at=NOW - 4000)], 2, secret_error)
+    selected = _select([a, alias], evidence, states, git_fixture)
+    assert isinstance(selected, Selection)
+    assert _accounts(selected) == [ACCOUNT]
+    assert selected.excluded == (("unbound", 1),)
+
+
+@pytest.mark.parametrize(("mode", "code"), [
+    ("malformed", "unbound"),
+    ("zero-len", "unbound"),
+    ("swapped-sibling", "swapped-profile"),
+    ("multi-login", "ambiguous-alias"),
+    ("mixed-stale", "stale-binding"),
+])
+def test_failed_login_checks_preserve_observed_fresh_alias_conflict(pair, git_fixture, mode, code):
+    a, b, evidence = pair
+    alias = replace(a, profile=b.profile)
+    evidence.enroll(alias, "login-b")
+    a_key = measure_profile(a.profile)
+    b_key = measure_profile(alias.profile)
+    assert isinstance(a_key, ProfileKey) and isinstance(b_key, ProfileKey)
+    fresh_login = evidence.logins[b_key][0]
+    if mode == "malformed":
+        evidence.logins[b_key] = [fresh_login, "corrupt"]
+    elif mode == "zero-len":
+        evidence.logins[b_key] = _PartialSequence([fresh_login], 0)
+    elif mode == "swapped-sibling":
+        evidence.logins[b_key] = [fresh_login, LoginEvidence(a_key, "login-c", NOW)]
+    elif mode == "multi-login":
+        evidence.logins[b_key] = [LoginEvidence(b_key, "login-c", NOW), fresh_login]
+        base_bindings_for = evidence.bindings_for
+
+        def bindings_for(login):
+            if login == "login-c":
+                raise OSError("boom")
+            return base_bindings_for(login)
+
+        evidence.bindings_for = bindings_for
+    elif mode == "mixed-stale":
+        evidence.logins[b_key] = [fresh_login, replace(fresh_login, observed_at=NOW - 4000)]
+
+    states = _reader(**{a.account: AccountState()})
+    expected_counts = (("ambiguous-alias", 2),) if code == "ambiguous-alias" else tuple(sorted((("ambiguous-alias", 1), (code, 1))))
+    expected = NoSelection("no-eligible-candidate", expected_counts)
+    for candidates in ([a, alias], [alias, a]):
+        assert _select(candidates, evidence, states, git_fixture) == expected
+
+
+def test_wrong_profile_login_record_does_not_mask_or_poison_sibling(pair, git_fixture):
+    a, b, evidence = pair
+    alias = replace(a, profile=b.profile)
+    evidence.enroll(alias, "login-b")
+    a_key = measure_profile(a.profile)
+    b_key = measure_profile(alias.profile)
+    assert isinstance(a_key, ProfileKey) and isinstance(b_key, ProfileKey)
+    evidence.logins[b_key] = [LoginEvidence(a_key, "login-b", NOW)]
+    states = _reader(**{a.account: AccountState()})
+    selected = _select([a, alias], evidence, states, git_fixture)
+    assert isinstance(selected, Selection)
+    assert _accounts(selected) == [ACCOUNT]
+    assert selected.excluded == (("swapped-profile", 1),)
+
+
 @pytest.mark.parametrize(("surface", "expected_code"), [
     ("bindings_for", "changed-sign-in"),
     ("login_for", "unbound"),
