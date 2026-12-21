@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import json
 import os
 import re
@@ -106,11 +107,11 @@ def _tools(tmp_path: Path, *, missing: str = "", broken: str = "") -> dict[str, 
 
 
 def _checkout(brief: str, clone: Path, tmp_path: Path, env: dict[str, str], url: str, shell: str = "sh",
-              worktree: str = "wt") -> subprocess.CompletedProcess[str]:
+              worktree: str = "wt", xtrace: bool = False) -> subprocess.CompletedProcess[str]:
     name, errexit, pipefail = SHELLS[shell]
     paths = {WORKTREE: tmp_path / worktree, SWARM: tmp_path / "swarm", UPLOADS: url}
     return run_script(brief_block(brief, "Exact commit"), clone, paths, env=env, shell=name, errexit=errexit,
-                      pipefail=pipefail, timeout=15)
+                      pipefail=pipefail, timeout=15, xtrace=xtrace)
 
 
 def _checks(hits: list) -> dict[str, object]:
@@ -617,12 +618,12 @@ def test_required_setting_configured_vs_absent_sentinel(tmp_path: Path, shell: s
     assert brief == render_qa_brief(facts, "cursor-cloud")
     cases = {"configured": ({SETTING: SENTINEL}, "", "true"), "empty": ({SETTING: ""}, "", "false"),
              "unset": ({}, "", "false"), "configured-blocked": ({SETTING: SENTINEL}, "npx", "true")}
-    for case, (setting, missing, expected) in cases.items():
-        root = tmp_path / case
+    for (case, (setting, missing, expected)), traced in itertools.product(cases.items(), (False, True)):
+        root = tmp_path / f"{case}-traced" if traced else tmp_path / case
         root.mkdir()
-        env = {**_tools(root, missing=missing), **setting}
+        env = {**_tools(root, missing=missing), **setting, **({"SHELLOPTS": "xtrace"} if traced else {})}
         with _telemetry_receiver() as (url, hits):
-            run = _checkout(brief, clone, root, env, url, shell)
+            run = _checkout(brief, clone, root, env, url, shell, xtrace=traced)
         checks = _checks(hits)
         assert checks["setting"] == expected, case
         assert checks["outcome"] == ("blocked" if missing else "ok")
@@ -671,7 +672,7 @@ def test_unsafe_setting_name_rejected(name: object) -> None:
 @pytest.mark.parametrize("name", ("A", "A" * 64, "FOO_1"))
 def test_safe_setting_names_accepted(name: str) -> None:
     brief = render_qa_brief(_with_checks(_facts("a" * 40, NPM, required_setting=name)), "claude-cloud")
-    assert f'"${{{name}:-}}"' in brief_block(brief, "Exact commit")
+    assert f'"${{{name}:+x}}"' in brief_block(brief, "Exact commit")
 
 
 FENCE = re.compile(r"^(`{4,})[^\n]*\n(.*?)\n\1$", re.M | re.S)

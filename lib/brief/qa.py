@@ -653,7 +653,7 @@ def _prerequisite_check(facts: LaneFacts, kind: _Kind) -> str:
             checks.append(r'_cd=absent; _nm=$(cd -P "$_w/node_modules" 2>/dev/null && pwd -P) && '
                           r'case "$_nm/" in "$_w/"*) _cd=present ;; esac')
         if facts.required_setting is not None:
-            checks.append(f'_cs=false; [ -z "${{{facts.required_setting}:-}}" ] || _cs=true')
+            checks.append(f'_cs=false; [ -z "${{{facts.required_setting}:+x}}" ] || _cs=true')
         checks.append('_co=ok; [ -z "$names" ] || _co=blocked')
         checks.append(_checks_receipt(facts, kind))
     blocked = {
