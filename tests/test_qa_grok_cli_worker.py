@@ -3,26 +3,47 @@ from __future__ import annotations
 import ast
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from lib.qa_runners import Lane, registered
-from lib.qa_runners.grok_cli import evaluate_versioned_contract, resolve_pin
+from lib.qa_runners.grok_cli import (
+    FIRST_MISSING_PROOF_ORDER,
+    READINESS_REFUSAL_CODES,
+    BillingProof,
+    OneSendRecoveryProof,
+    PrivateCollectionProof,
+    ProductionOptIn,
+    ProductionProofBundle,
+    ProofScope,
+    ReadinessDecision,
+    ServedProfileProof,
+    UnattendedCancellationProof,
+    evaluate_versioned_contract,
+    resolve_pin,
+)
+from lib.qa_runners.grok_cli_accounts import EXCLUSION_CODES, REASONS, Candidate
 from lib.qa_runners.grok_cli_contract import (
     PINNED_CLI_VERSION,
     SAFE_REPLY_METHODS,
     CapabilityEvidence,
     CapabilityMatrix,
     CommandRequest,
+    ContractDecision,
     HelpFixtures,
+    ListingObservation,
     SafeReplyEvidence,
+    WorkerConsumerDecision,
     capability_matrix,
     evaluate_contract,
     grok_cli_2_0_25_help,
     synthetic_compatible_contract_inputs,
 )
 from lib.qa_runners.grok_cli_help import capability_matrix_from_help
-from lib.qa_runners.grok_cli_plan import PinRequest, Refusal
+from lib.qa_runners.grok_cli_plan import CheckoutSpec, ChildProfile, LaunchPlan, PinRequest, Refusal
+from lib.qa_trial_profiles import ExecutionReceipt
+from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 from tests.test_qa_grok_cli_help import CLAP_CLOUD_HELP, CLAP_GET_HELP, CLAP_LIST_HELP, CLAP_SEND_HELP
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -317,3 +338,175 @@ def test_worker_module_is_offline_and_unregistered() -> None:
             assert name not in banned_calls, name
     assert "grok-cli" not in registered()
     assert "grok_cli" not in (ROOT / "lib/qa_runners/__init__.py").read_text(encoding="utf-8")
+
+
+def _compatible_contract() -> ContractDecision:
+    inputs = synthetic_compatible_contract_inputs()
+    return evaluate_versioned_contract(
+        inputs.help, inputs.request, inputs.evidence, expected_cli_version=inputs.expected_cli_version
+    )
+
+
+def _launch_plan(brief: str = "secret brief", cwd: str = "/tmp/checkout", env_val: str = "secret-env") -> LaunchPlan:
+    return LaunchPlan(
+        lane=replace(_lane(), brief=brief), account="acct-1", observed_at=100, environment_fingerprint="env-fp",
+        cwd=cwd, branch="main", head="a" * 40, trusted_base="b" * 40, env=(("SECRET_TOKEN", env_val),),
+    )
+
+
+def test_readiness_decision_invariants() -> None:
+    expected_order = (
+        "trusted-opt-in", "explicit-grok-pin", "cli-contract", "revision-and-environment",
+        "included-only-protection", "settled-zero-paid-billing", "served-grok-profile",
+        "private-collection", "one-send-recovery", "unattended-cancellation",
+    )
+    assert FIRST_MISSING_PROOF_ORDER == expected_order
+    assert READINESS_REFUSAL_CODES == EXCLUSION_CODES | REASONS | {
+        "opt-in-disabled", "pilot-pass-only", "invalid-opt-in", "invalid-clock",
+        "contract-unverified", "contract-incompatible", "lane-commits-mismatch", "plan-drift",
+        "missing-proof", "scope-mismatch", "stale-proof", "billing-not-settled-zero",
+        "profile-not-qualified", "collection-unverified", "recovery-unverified",
+        "absence-unproved", "cancellation-unverified", "consumer-gate-refused",
+    }
+
+    compatible = _compatible_contract()
+    incompatible = evaluate_versioned_contract(
+        _clap_help(), _request(), _safe_reply(), expected_cli_version=PINNED_CLI_VERSION
+    )
+    unverified = evaluate_versioned_contract(_clap_help(), _request())
+    ready = WorkerConsumerDecision(True, "compatible", ())
+    unready = WorkerConsumerDecision(False, "compatible", ("stop-unproved",))
+    launch = _launch_plan()
+    pin = PinRequest("grok-4.7", effort="high", speed="fast")
+
+    allowed = ReadinessDecision(
+        True, resolved_pin=pin, contract_decision=compatible, consumer_decision=ready, launch_plan=launch
+    )
+    assert allowed.allowed and allowed.launch_plan is launch
+    for proof in FIRST_MISSING_PROOF_ORDER:
+        refused = ReadinessDecision(
+            False, first_missing_proof=proof, refusal_code="missing-proof", contract_decision=unverified
+        )
+        assert not refused.allowed and refused.first_missing_proof == proof and refused.launch_plan is None
+    for code in READINESS_REFUSAL_CODES:
+        refused = ReadinessDecision(
+            False, first_missing_proof="trusted-opt-in", refusal_code=code,
+            resolved_pin=pin, contract_decision=incompatible, consumer_decision=unready,
+        )
+        assert not refused.allowed and refused.refusal_code == code
+
+    class _StrSub(str):
+        pass
+
+    class _PinSub(PinRequest):
+        pass
+
+    class _ContractSub(ContractDecision):
+        pass
+
+    class _ConsumerSub(WorkerConsumerDecision):
+        pass
+
+    class _PlanSub(LaunchPlan):
+        pass
+
+    marker = "LEAK_MARKER_VALUE"
+    unhashable: Any = [marker]
+    base_allowed: dict[str, Any] = dict(
+        allowed=True, resolved_pin=pin, contract_decision=compatible, consumer_decision=ready, launch_plan=launch
+    )
+    base_refused: dict[str, Any] = dict(
+        allowed=False, first_missing_proof="trusted-opt-in", refusal_code="missing-proof"
+    )
+    bad_cases: list[dict[str, Any]] = [
+        {**base_allowed, "allowed": 1},
+        {**base_allowed, "allowed": marker},
+        {**base_allowed, "first_missing_proof": "trusted-opt-in"},
+        {**base_allowed, "refusal_code": "missing-proof"},
+        {**base_allowed, "resolved_pin": None},
+        {**base_allowed, "resolved_pin": marker},
+        {**base_allowed, "resolved_pin": PinRequest(marker)},
+        {**base_allowed, "resolved_pin": PinRequest("grok-auto")},
+        {**base_allowed, "resolved_pin": PinRequest(_StrSub("grok-4.7"))},
+        {**base_allowed, "resolved_pin": PinRequest("grok-4.7", effort=f"/{marker}")},
+        {**base_allowed, "resolved_pin": PinRequest("grok-4.7", speed=f"/{marker}")},
+        {**base_allowed, "resolved_pin": PinRequest(unhashable)},
+        {**base_allowed, "resolved_pin": _PinSub("grok-4.7")},
+        {**base_allowed, "contract_decision": None},
+        {**base_allowed, "contract_decision": incompatible},
+        {**base_allowed, "contract_decision": unverified},
+        {**base_allowed, "contract_decision": marker},
+        {**base_allowed, "contract_decision": _ContractSub((), (), (), compatible.matrix)},
+        {**base_allowed, "consumer_decision": None},
+        {**base_allowed, "consumer_decision": unready},
+        {**base_allowed, "consumer_decision": marker},
+        {**base_allowed, "consumer_decision": _ConsumerSub(True, "compatible", ())},
+        {**base_allowed, "launch_plan": None},
+        {**base_allowed, "launch_plan": marker},
+        {**base_allowed, "launch_plan": _PlanSub(**launch.__dict__)},
+        {**base_refused, "first_missing_proof": None},
+        {**base_refused, "first_missing_proof": marker},
+        {**base_refused, "first_missing_proof": _StrSub("trusted-opt-in")},
+        {**base_refused, "first_missing_proof": unhashable},
+        {**base_refused, "refusal_code": None},
+        {**base_refused, "refusal_code": marker},
+        {**base_refused, "refusal_code": _StrSub("missing-proof")},
+        {**base_refused, "refusal_code": unhashable},
+        {**base_refused, "launch_plan": launch},
+        {**base_refused, "launch_plan": marker},
+        {**base_refused, "resolved_pin": PinRequest(marker)},
+        {**base_refused, "contract_decision": marker},
+        {**base_refused, "consumer_decision": marker},
+    ]
+    for kwargs in bad_cases:
+        with pytest.raises(ValueError) as exc_info:
+            ReadinessDecision(**kwargs)
+        assert marker not in str(exc_info.value)
+
+
+def test_readiness_decision_is_redacted() -> None:
+    markers = (
+        "BRIEF_MARKER_99", "/secret/checkout/path_99", "/secret/home/path_99",
+        "ENV_SECRET_VAL_99", "HELP_TEXT_MARKER_99", "PILOT_REPORT_MARKER_99", "PROOF_SECRET_MARKER_99",
+    )
+    launch = _launch_plan(brief=markers[0], cwd=markers[1], env_val=markers[3])
+    billing = BillingProof(markers[6], "a" * 40, "env-fp", 100, True, "included", 0, 0)
+    served = ServedProfileProof(
+        "acct-1", "a" * 40, "env-fp", 100, markers[6], 90,
+        (ExecutionReceipt("s", markers[6], "cursor-cloud", "env-fp", "grok-4.7", None, 95.0),),
+    )
+    collection = PrivateCollectionProof(markers[6], "a" * 40, "env-fp", 100, "0" * 64, "0" * 64, True, True)
+    recovery = OneSendRecoveryProof(
+        "acct-1", "a" * 40, "env-fp", 100, False, False, True,
+        ListingObservation(limit=markers[6], status_filter=None, truncated=False, paged=True, exhausted=True),
+    )
+    cancellation = UnattendedCancellationProof(markers[6], "a" * 40, "env-fp", 100, True, True, False)
+    bundle = ProductionProofBundle(
+        billing, served, collection, recovery, cancellation, {"verdict": "PASS", "note": markers[5]}
+    )
+    opt_in = ProductionOptIn(
+        enabled=True, approved_models=frozenset({"grok-4.7"}), cli_version=PINNED_CLI_VERSION,
+        help_fixtures=HelpFixtures(PINNED_CLI_VERSION, markers[4], markers[4], markers[4], markers[4]),
+        candidates=(Candidate("acct-1", ChildProfile(markers[2], f"{markers[2]}/grok"), {"secret": markers[3]}),),
+        checkout=CheckoutSpec(markers[1], "b" * 40, "a" * 40, "qa"),
+        environ={"API_TOKEN": markers[3]}, evidence=None, states=None,
+        operator_pin=PinRequest("grok-4.7"), proof_bundle=bundle,
+    )
+    assert opt_in.max_age_seconds == DEFAULT_MAX_AGE_SECONDS and opt_in.capability_evidence is None
+    assert ProductionProofBundle() == ProductionProofBundle(None, None, None, None, None, None)
+    assert isinstance(billing, ProofScope)
+
+    compatible = _compatible_contract()
+    allowed = ReadinessDecision(
+        True, resolved_pin=PinRequest("grok-4.7"), contract_decision=compatible,
+        consumer_decision=WorkerConsumerDecision(True, "compatible", ()), launch_plan=launch,
+    )
+    refused = ReadinessDecision(
+        False, first_missing_proof="settled-zero-paid-billing", refusal_code="pilot-pass-only",
+        resolved_pin=PinRequest("grok-4.7"), contract_decision=compatible,
+    )
+    for obj in (allowed, refused, opt_in, bundle, billing, served, collection, recovery, cancellation):
+        rendered = repr(obj)
+        assert all(marker not in rendered for marker in markers)
+    assert "allowed=True" in repr(allowed) and "grok-4.7" in repr(allowed)
+    assert "pilot-pass-only" in repr(refused) and "settled-zero-paid-billing" in repr(refused)
