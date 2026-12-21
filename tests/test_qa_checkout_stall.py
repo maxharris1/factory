@@ -829,6 +829,233 @@ def test_ac2_current_heartbeat_or_upload_suppresses(tmp_path):
     assert outcome(decide(at_checkout_hb, CHECKOUT + 30)) == ("wait", "below-threshold", None)
 
 
+def _gap_window_events(until, *, hb_at=500, gap=None, silent=None):
+    events = [
+        at(0, M.RUNNER_ACCEPTED),
+        at(10, M.CHECKOUT_STARTED),
+        at(CHECKOUT, M.CHECKOUT_DONE),
+    ]
+    for t in range(0, until + 1, 20):
+        if silent is not None and silent[0] < t < silent[1]:
+            continue
+        fact = "poll-missed" if gap is not None and gap[0] <= t < gap[1] else HEALTHY
+        events.append(at(t, fact))
+    if hb_at is not None:
+        events.append(at(hb_at, "heartbeat"))
+    return events
+
+
+def _gap_window_reads(until, *, hb_at=500, gap=None):
+    reads = []
+    for t in range(0, until + 1, 20):
+        if gap is not None and gap[0] <= t < gap[1]:
+            outcome_name = "read-failed"
+        elif hb_at is not None and t == hb_at:
+            outcome_name = "valid"
+        else:
+            outcome_name = "absent"
+        reads.append((T0 + t, outcome_name))
+    return reads
+
+
+def test_ac1_earlier_recovered_gap_does_not_delay_post_heartbeat_window(tmp_path):
+    attempt = KEY.attempt
+    earlier_gap_events = _gap_window_events(1600, hb_at=500, gap=(100, 300))
+    healthy_reads = _gap_window_reads(1600, hb_at=500)
+    no_gap_events = _gap_window_events(1600, hb_at=500)
+
+    def reconstruct(name, offset):
+        root = tmp_path / name
+        split = T0 + 400
+        reads_by_time = {at_time: read_outcome for at_time, read_outcome in healthy_reads if at_time <= T0 + offset}
+
+        def write(recorder, hb_recorder, item):
+            if isinstance(item.fact, Milestone):
+                recorder.record(attempt, item.fact, item.seen_at)
+            elif item.fact == "heartbeat":
+                recorder.save(replace(recorder.load(attempt), heartbeat_at=item.seen_at))
+            else:
+                recorder.fold_observation(attempt, item.seen_at, item.fact)
+                read_outcome = reads_by_time[item.seen_at]
+                recorder.record_heartbeat_read(attempt, item.seen_at, read_outcome)
+                hb_recorder.fold_observation(
+                    attempt, item.seen_at, HEALTHY if read_outcome in ("valid", "absent") else "poll-missed",
+                )
+
+        first = ProgressRecorder(root)
+        first_hb = ProgressRecorder(root / "heartbeat-obs")
+        first.record_heartbeat_offer(attempt, "requested")
+        ordered = sorted((e for e in earlier_gap_events if e.seen_at <= T0 + offset), key=_order)
+        for item in (e for e in ordered if e.seen_at <= split):
+            write(first, first_hb, item)
+        resumed = ProgressRecorder(root)
+        resumed_hb = ProgressRecorder(root / "heartbeat-obs")
+        for item in (e for e in ordered if e.seen_at > split):
+            write(resumed, resumed_hb, item)
+        return StallInput(
+            KEY.project,
+            resumed.load(attempt),
+            resumed.load_observation(attempt),
+            resumed.load_heartbeat(attempt),
+            startup="requested",
+            latest_attempt=1,
+            lane_active=True,
+            cutoff=T0 + offset,
+            heartbeat_record=resumed_hb.load_observation(attempt),
+        )
+
+    at_1399 = decide(earlier_gap_events, 1399, heartbeat_reads=healthy_reads)
+    control_1399 = decide(no_gap_events, 1399, heartbeat_reads=healthy_reads)
+    rebuilt_1399 = evaluate(reconstruct("at-1399", 1399), POLICY)
+    assert outcome(at_1399) == ("wait", "below-threshold", None)
+    assert outcome(control_1399) == ("wait", "below-threshold", None)
+    assert rebuilt_1399 == at_1399
+    assert (at_1399.observed, control_1399.observed) == (1139.0, 1339.0)
+
+    at_1400 = decide(earlier_gap_events, 1400, heartbeat_reads=healthy_reads)
+    control_1400 = decide(no_gap_events, 1400, heartbeat_reads=healthy_reads)
+    rebuilt_1400 = evaluate(reconstruct("at-1400", 1400), POLICY)
+    assert outcome(at_1400) == ("candidate", "threshold-met", 1400.0)
+    assert outcome(control_1400) == ("candidate", "threshold-met", 1400.0)
+    assert rebuilt_1400 == at_1400
+    assert (at_1400.observed, control_1400.observed) == (1140.0, 1340.0)
+
+    hb_earlier_reads = _gap_window_reads(1400, hb_at=500, gap=(100, 300))
+    assert outcome(decide(no_gap_events, 1399, heartbeat_reads=hb_earlier_reads)) == ("wait", "below-threshold", None)
+    hb_earlier_1400 = decide(no_gap_events, 1400, heartbeat_reads=hb_earlier_reads)
+    assert outcome(hb_earlier_1400) == ("candidate", "threshold-met", 1400.0)
+    assert hb_earlier_1400.observed == 1140.0
+
+    silent_earlier_events = _gap_window_events(1400, hb_at=500, silent=(100, 300))
+    assert outcome(decide(silent_earlier_events, 1399, heartbeat_reads=healthy_reads)) == (
+        "wait", "below-threshold", None,
+    )
+    silent_earlier_1400 = decide(silent_earlier_events, 1400, heartbeat_reads=healthy_reads)
+    assert outcome(silent_earlier_1400) == ("candidate", "threshold-met", 1400.0)
+    assert silent_earlier_1400.observed == 1140.0
+
+
+def test_ac2_silence_window_gap_intersections_and_total_observed():
+    post_events = _gap_window_events(1600, hb_at=500, gap=(700, 900))
+    reads_1600 = _gap_window_reads(1600, hb_at=500)
+    post_1400 = decide(post_events, 1400, heartbeat_reads=reads_1600)
+    assert outcome(post_1400) == ("wait", "below-threshold", None)
+    assert post_1400.observed == 1140.0
+    assert outcome(decide(post_events, 1599, heartbeat_reads=reads_1600)) == ("wait", "below-threshold", None)
+    post_1600 = decide(post_events, 1600, heartbeat_reads=reads_1600)
+    assert outcome(post_1600) == ("candidate", "threshold-met", 1600.0)
+    assert post_1600.observed == 1340.0
+
+    straddle_events = _gap_window_events(1500, hb_at=500, gap=(400, 600))
+    reads_1500 = _gap_window_reads(1500, hb_at=500)
+    straddle_1499 = decide(straddle_events, 1499, heartbeat_reads=reads_1500)
+    assert outcome(straddle_1499) == ("wait", "below-threshold", None)
+    assert straddle_1499.observed == 1239.0
+    straddle_1500 = decide(straddle_events, 1500, heartbeat_reads=reads_1500)
+    assert outcome(straddle_1500) == ("candidate", "threshold-met", 1500.0)
+    assert straddle_1500.observed == 1240.0
+
+    silent_straddle = _gap_window_events(1500, hb_at=500, silent=(400, 600))
+    assert outcome(decide(silent_straddle, 1499, heartbeat_reads=reads_1500)) == ("wait", "below-threshold", None)
+    silent_straddle_1500 = decide(silent_straddle, 1500, heartbeat_reads=reads_1500)
+    assert outcome(silent_straddle_1500) == ("candidate", "threshold-met", 1500.0)
+    assert silent_straddle_1500.observed == 1240.0
+
+    def hb_straddle_snapshot(offset):
+        hb_rec = HeartbeatRecord(KEY.attempt, offer="requested")
+        hb_obs = ObservationRecord(KEY.attempt)
+        for at_time, read_outcome in _gap_window_reads(offset, hb_at=None, gap=(400, 600)):
+            hb_rec = fold_heartbeat_read(hb_rec, at_time, read_outcome)
+            hb_obs = fold_read(
+                hb_obs, at_time, HEALTHY if read_outcome in ("valid", "absent") else "poll-missed",
+            )
+        return _with_upload(
+            snapshot(stalled(offset), offset, heartbeat=hb_rec, heartbeat_record=hb_obs),
+            "checkout",
+            at_time=T0 + 500,
+        )
+
+    upload_1499 = evaluate(hb_straddle_snapshot(1499), POLICY)
+    assert outcome(upload_1499) == ("wait", "below-threshold", None)
+    assert upload_1499.observed == 1239.0
+    upload_1500 = evaluate(hb_straddle_snapshot(1500), POLICY)
+    assert outcome(upload_1500) == ("candidate", "threshold-met", 1500.0)
+    assert upload_1500.observed == 1240.0
+
+    overlap_events = _gap_window_events(1700, hb_at=500, gap=(400, 700))
+    overlap_reads = _gap_window_reads(1700, hb_at=500, gap=(600, 800))
+    overlap_1699 = decide(overlap_events, 1699, heartbeat_reads=overlap_reads)
+    assert outcome(overlap_1699) == ("wait", "below-threshold", None)
+    assert overlap_1699.observed == 1239.0
+    overlap_1700 = decide(overlap_events, 1700, heartbeat_reads=overlap_reads)
+    assert outcome(overlap_1700) == ("candidate", "threshold-met", 1700.0)
+    assert overlap_1700.observed == 1240.0
+
+    combined_events = _gap_window_events(1500, hb_at=500, gap=(100, 300))
+    combined_reads = _gap_window_reads(1500, hb_at=500, gap=(700, 800))
+    combined_1499 = decide(combined_events, 1499, heartbeat_reads=combined_reads)
+    assert outcome(combined_1499) == ("wait", "below-threshold", None)
+    assert combined_1499.observed == 1139.0
+    combined_1500 = decide(combined_events, 1500, heartbeat_reads=combined_reads)
+    assert outcome(combined_1500) == ("candidate", "threshold-met", 1500.0)
+    assert combined_1500.observed == 1140.0
+
+
+def test_ac3_guards_hold_with_earlier_recovered_gap():
+    events = _gap_window_events(1400, hb_at=500, gap=(100, 300))
+    reads = _gap_window_reads(1400, hb_at=500)
+    assert outcome(decide(events, 1400, heartbeat_reads=reads)) == ("candidate", "threshold-met", 1400.0)
+
+    assert outcome(decide(events + [at(1400, "observer-unavailable")], 1400, heartbeat_reads=reads)) == (
+        "abstain", "clock-uncertain", None,
+    )
+    assert outcome(decide(events, 1400, heartbeat_reads=reads, startup="unknown")) == (
+        "abstain", "boot-coverage-unknown", None,
+    )
+    assert outcome(decide(events, 1400, heartbeat_reads=reads, heartbeat_offer="unknown")) == (
+        "abstain", "liveness-unmonitored", None,
+    )
+
+    stale_events = [e for e in events if e.seen_at <= T0 + 1260]
+    assert outcome(decide(stale_events, 1400, heartbeat_reads=reads)) == ("abstain", "clock-uncertain", None)
+    stale_reads = [r for r in reads if r[0] <= T0 + 1260]
+    assert outcome(decide(events, 1400, heartbeat_reads=stale_reads)) == ("abstain", "liveness-unmonitored", None)
+    open_gap_events = [e for e in events if e.seen_at <= T0 + 1360] + [at(1380, "poll-missed"), at(1400, "poll-missed")]
+    assert outcome(decide(open_gap_events, 1400, heartbeat_reads=reads)) == ("abstain", "observer-gap", None)
+
+    assert outcome(decide(events + [at(1400, M.BOOT_STARTED)], 1400, heartbeat_reads=reads)) == (
+        "defeated", "progressed", None,
+    )
+    assert outcome(decide(events + [at(1400, M.CHECKPOINT)], 1400, heartbeat_reads=reads)) == (
+        "defeated", "progressed", None,
+    )
+    assert outcome(decide(events + [at(1400, StopReply("acknowledged", T0 + 1400))], 1400, heartbeat_reads=reads)) == (
+        "defeated", "lane-terminal", None,
+    )
+    assert outcome(decide(events + [at(1400, ProviderState("finished", T0 + 1400))], 1400, heartbeat_reads=reads)) == (
+        "defeated", "lane-terminal", None,
+    )
+    assert outcome(decide(events, 1400, heartbeat_reads=reads, lane_active=False)) == (
+        "defeated", "lane-terminal", None,
+    )
+    assert outcome(decide(events, 1400, heartbeat_reads=reads, latest_attempt=2)) == (
+        "defeated", "superseded", None,
+    )
+
+    snap = snapshot(events, 1400)
+    assert outcome(evaluate(snap, POLICY)) == ("candidate", "threshold-met", 1400.0)
+    assert outcome(evaluate(replace(snap, record=replace(snap.record, first_gap_at="unknown:not-recorded")), POLICY)) == (
+        "abstain", "clock-uncertain", None,
+    )
+    assert outcome(evaluate(replace(snap, heartbeat_record=None), POLICY)) == (
+        "abstain", "liveness-unmonitored", None,
+    )
+    assert outcome(evaluate(_with_upload(snap, "result"), POLICY)) == ("defeated", "in-flight-result", None)
+    assert outcome(
+        evaluate(replace(snap, record=replace(snap.record, final=FinalProbe(T0 + 1400, "no-new-receipt"))), POLICY)
+    ) == ("defeated", "lane-terminal", None)
+
+
 def _control_lanes():
     rapid_end = CHECKOUT + 1200
     rapid = (
