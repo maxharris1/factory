@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import FrozenInstanceError
+import hashlib
 import json
 import stat
 import sys
@@ -17,10 +19,23 @@ from lib.qa_runners.grok_cli_lifecycle import (
     CliCapabilities,
     GrokCliLifecycle,
     GrokCliLifecycleConfig,
+    MAX_STATE_BYTES,
+    PersistedRunState,
     RequestedProfile,
     RunObservation,
+    STATE_SCHEMA_VERSION,
     ServedAttribution,
+    _CONFLICTING_OBSERVATION_REASONS,
+    _LoadedState,
+    _OBSERVATION_REASONS,
+    _REFUSAL_REASONS,
+    _SHA256_HEX_PATTERN,
+    _STOP_ACTIVE_REASONS,
+    _STOP_REASONS,
+    _UNKNOWN_OBSERVATION_REASONS,
     _parse_cloud_help,
+    _publish_account,
+    _sha256_hex,
     assess_capability,
 )
 
@@ -202,6 +217,13 @@ def test_observe_and_status_scenarios(
     assert isinstance(obs, RunObservation)
     assert obs.state == expected_state
     assert obs.reason == expected_reason
+    assert obs.reason in _OBSERVATION_REASONS
+    if obs.state in ("active", "ended"):
+        assert obs.reason == "matched"
+    elif obs.state == "conflicting":
+        assert obs.reason in _CONFLICTING_OBSERVATION_REASONS
+    else:
+        assert obs.reason in _UNKNOWN_OBSERVATION_REASONS | {"unbound-run"}
     assert obs.remote_status == expected_remote_status
     if overrides.get("bind", True):
         assert obs.account == ACCOUNT
@@ -362,6 +384,7 @@ def test_capability_get_list_only_refuses_unattended(tmp_path: Path) -> None:
         attended_stop_receipt_seen=False,
         refusal_reasons=("missing-remote-stop-command",),
     )
+    assert set(assessment.refusal_reasons) <= _REFUSAL_REASONS
     assert [entry["argv"] for entry in _read_log(log_path)] == [["cloud", "--help"]]
 
 
@@ -379,6 +402,7 @@ def test_capability_refuses_even_with_attended_stop_receipt(tmp_path: Path) -> N
         "missing-remote-stop-command",
         "attended-receipt-not-unattended-capability",
     )
+    assert set(assessment.refusal_reasons) <= _REFUSAL_REASONS
 
 
 @pytest.mark.parametrize(
@@ -414,6 +438,7 @@ def test_missing_stop_stop_raises_launch_failed(
 
     msg = str(exc_info.value)
     assert "unattended-stop-refused" in msg
+    assert set(msg.removeprefix("unattended-stop-refused: ").split(", ")) <= _REFUSAL_REASONS
     assert "missing-remote-stop-command" in msg
     if with_receipt:
         assert "attended-receipt-not-unattended-capability" in msg
@@ -594,6 +619,7 @@ def test_missing_stop_probe_failure_fails_closed_without_retry(
 
     msg = str(exc_info.value)
     assert "unattended-stop-refused" in msg
+    assert set(msg.removeprefix("unattended-stop-refused: ").split(", ")) <= _REFUSAL_REASONS
     for code in expected_codes:
         assert code in msg
     assert "HELP_SENTINEL_1234" not in msg
@@ -726,6 +752,7 @@ def test_stop_supported_command_then_independent_terminal_confirmation(tmp_path:
     assert (outcome.status, outcome.confirmed, outcome.acknowledged, outcome.stop_invoked) == (
         "confirmed", True, True, True,
     )
+    assert outcome.reason in _STOP_REASONS
     assert outcome.observation is not None and outcome.observation.state == "ended"
     assert _argvs(log_path) == [
         ["cloud", "--help"],
@@ -807,6 +834,11 @@ def test_stop_ack_or_local_exit_alone_stays_unconfirmed(
     assert (outcome.status, outcome.confirmed, outcome.acknowledged, outcome.reason, outcome.stop_invoked) == (
         "unconfirmed", False, acknowledged, expected_reason, True,
     )
+    assert outcome.reason in _STOP_REASONS
+    if post_reason is None:
+        assert outcome.reason in _STOP_ACTIVE_REASONS
+    else:
+        assert outcome.reason in _OBSERVATION_REASONS
     assert _stop_calls(log_path) == 1
 
 
@@ -843,8 +875,11 @@ def test_stop_command_failure_unconfirmed_unless_remote_ends(
     lifecycle, log_path, _home = _make_lifecycle(
         tmp_path, _stop_scenario([ACTIVE], stop_resp), timeout_seconds=0.5, max_output_bytes=512
     )
-    with pytest.raises(RunnerOutage, match=f"^stop-unconfirmed: {expected_reason}$"):
+    with pytest.raises(RunnerOutage, match=f"^stop-unconfirmed: {expected_reason}$") as exc_info:
         lifecycle.stop(AGENT_ID)
+    emitted_reason = str(exc_info.value).removeprefix("stop-unconfirmed: ")
+    assert emitted_reason in _STOP_ACTIVE_REASONS
+    assert emitted_reason in _STOP_REASONS
     assert _stop_calls(log_path) == 1
 
     ended_dir = tmp_path / "ended"
@@ -854,6 +889,7 @@ def test_stop_command_failure_unconfirmed_unless_remote_ends(
     )
     outcome = ended.stop_run(AGENT_ID)
     assert (outcome.status, outcome.confirmed, outcome.acknowledged) == ("confirmed", True, False)
+    assert outcome.reason in _STOP_REASONS
     assert _stop_calls(ended_log) == 1
 
 
@@ -865,6 +901,7 @@ def test_stop_already_ended_run_is_idempotent_without_stop_command(tmp_path: Pat
     assert (outcome.status, outcome.confirmed, outcome.acknowledged, outcome.stop_invoked) == (
         "already-ended", True, False, False,
     )
+    assert outcome.reason in _STOP_REASONS
     assert outcome.observation is not None and outcome.observation.remote_status == status
     assert lifecycle.stop(AGENT_ID) is None
     assert _stop_calls(log_path) == 0
@@ -924,6 +961,8 @@ def test_stop_precheck_fails_closed_without_stop_command(
     assert (outcome.status, outcome.confirmed, outcome.reason, outcome.stop_invoked) == (
         "unconfirmed", False, expected_reason, False,
     )
+    assert outcome.reason in _STOP_REASONS
+    assert outcome.reason in _OBSERVATION_REASONS
     with pytest.raises(RunnerOutage, match=f"^stop-unconfirmed: {expected_reason}$"):
         lifecycle.stop(AGENT_ID)
     assert _stop_calls(log_path) == 0
@@ -1248,3 +1287,142 @@ def test_valid_list_record_still_attributes_when_get_is_unlabelled(tmp_path: Pat
     assert (obs.served, obs.machine, obs.cli_version) == (
         ServedAttribution("grok-4.7", "high", "observed", "observed"), "gce-runner-1", "1.4.0"
     )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"model_status": f"bad-{SENTINEL}"},
+        {"model_status": None},
+        {"model_status": 123},
+        {"model_status": [SENTINEL]},
+        {"effort_status": f"bad-{SENTINEL}"},
+        {"effort_status": None},
+        {"effort_status": [SENTINEL]},
+        {"model": None, "model_status": "observed"},
+        {"model": "grok-auto", "model_status": "observed"},
+        {"model": "grok-unknown", "model_status": "observed"},
+        {"model": f"mystery-{SENTINEL}", "model_status": "observed"},
+        {"model": f"grok-{SENTINEL}-token", "model_status": "observed"},
+        {"model": XAI_KEY, "model_status": "observed"},
+        {"model": 42, "model_status": "observed"},
+        {"model": "grok-4.7", "model_status": "unknown"},
+        {"model": f"grok-{SENTINEL}", "model_status": "conflicting"},
+        {"model": "", "model_status": "unknown"},
+        {"effort": None, "effort_status": "observed"},
+        {"effort": "HIGH", "effort_status": "observed"},
+        {"effort": f"{SENTINEL}-secret", "effort_status": "observed"},
+        {"effort": True, "effort_status": "observed"},
+        {"effort": "high", "effort_status": "unknown"},
+        {"effort": f"{SENTINEL}", "effort_status": "conflicting"},
+        {"effort": "", "effort_status": "unknown"},
+        {"model": None, "effort": "high", "model_status": "conflicting", "effort_status": "observed"},
+    ],
+)
+def test_served_attribution_rejects_inconsistent_status(kwargs: dict[str, Any]) -> None:
+    with pytest.raises(ValueError) as exc_info:
+        ServedAttribution(**kwargs)
+    assert SENTINEL not in str(exc_info.value)
+    assert XAI_KEY not in str(exc_info.value)
+
+    for valid in (
+        ServedAttribution(),
+        ServedAttribution("grok-4.7", "high", "observed", "observed"),
+        ServedAttribution("grok-4.7", None, "observed", "unknown"),
+        ServedAttribution("grok-4.7", None, "observed", "conflicting"),
+        ServedAttribution(None, "low", "unknown", "observed"),
+        ServedAttribution(None, None, "conflicting", "unknown"),
+        ServedAttribution(None, None, "conflicting", "conflicting"),
+        ServedAttribution(None, None, "unknown", "conflicting"),
+    ):
+        assert isinstance(valid, ServedAttribution)
+
+
+@pytest.mark.parametrize(
+    "bad_work_root",
+    [
+        "",
+        "   ",
+        Path("   "),
+        f"bad-{SENTINEL}\nline",
+        f"bad-{SENTINEL}\rline",
+        f"bad-{SENTINEL}\x00nul",
+        f"bad-{SENTINEL}\udfff",
+        Path(f"bad-{SENTINEL}\nline"),
+        123,
+        True,
+        b"/tmp/bytes",
+        [f"/tmp/{SENTINEL}"],
+    ],
+)
+def test_config_validates_work_root(tmp_path: Path, bad_work_root: Any) -> None:
+    default_cfg = GrokCliLifecycleConfig(cli_binary="grok", home=tmp_path)
+    assert default_cfg.work_root is None
+
+    none_cfg = GrokCliLifecycleConfig(cli_binary="grok", home=tmp_path, work_root=None)
+    assert none_cfg.work_root is None
+
+    missing_path = tmp_path / "uncreated-path-root"
+    path_cfg = GrokCliLifecycleConfig(cli_binary="grok", home=tmp_path, work_root=missing_path)
+    assert path_cfg.work_root == missing_path
+    assert not missing_path.exists()
+
+    missing_str = tmp_path / "uncreated-str-root"
+    str_cfg = GrokCliLifecycleConfig(cli_binary="grok", home=tmp_path, work_root=str(missing_str))
+    assert str_cfg.work_root == missing_str
+    assert isinstance(str_cfg.work_root, Path)
+    assert not missing_str.exists()
+
+    with pytest.raises(ValueError) as exc_info:
+        GrokCliLifecycleConfig(cli_binary="grok", home=tmp_path, work_root=bad_work_root)
+    assert SENTINEL not in str(exc_info.value)
+
+
+def test_publish_account_bounds_redaction(tmp_path: Path) -> None:
+    assert MAX_STATE_BYTES == 16384
+    assert STATE_SCHEMA_VERSION == 1
+
+    assert _publish_account(ACCOUNT) == ACCOUNT
+    redacted_email = _publish_account(f"{SENTINEL}@example.com")
+    assert redacted_email == "[redacted-email]"
+    assert SENTINEL not in redacted_email
+    redacted_key = _publish_account(XAI_KEY)
+    assert redacted_key == "[redacted-token]"
+    assert XAI_KEY not in redacted_key
+
+    multi_email = " ".join(["a@b.co"] * 18)
+    assert len(multi_email) == 125
+    bounded = _publish_account(multi_email)
+    assert bounded == "[redacted-account]"
+    assert _publish_account(bounded) == "[redacted-account]"
+    assert len(bounded) <= 128
+
+    bound_raw = BoundRun(agent_id=AGENT_ID, run_id=RUN_ID, account=multi_email)
+    bound_redacted = BoundRun(agent_id=AGENT_ID, run_id=RUN_ID, account=bounded)
+    assert bound_redacted.account == "[redacted-account]"
+
+    scenario = {"get": _j(_item(account=multi_email)), "list": _j(_page([_item(account=multi_email)]))}
+    lifecycle, _log, _home = _make_lifecycle(tmp_path, scenario, account=multi_email)
+    obs = lifecycle.observe_run(AGENT_ID)
+    assert obs.account == "[redacted-account]"
+    assert len(obs.account) <= 128
+
+    for blank in ("", "   ", "\x01\x02"):
+        assert _publish_account(blank) == "[redacted-account]"
+
+    digest = _sha256_hex(multi_email)
+    assert _SHA256_HEX_PATTERN.fullmatch(digest) is not None
+    assert digest == hashlib.sha256(multi_email.encode("utf-8")).hexdigest()
+
+    persisted = PersistedRunState(bound=bound_raw)
+    assert (persisted.observation, persisted.stop, persisted.machine, persisted.cli_version) == (
+        None, None, "unknown", "unknown"
+    )
+    with pytest.raises(FrozenInstanceError):
+        setattr(persisted, "machine", "other")
+
+    loaded = _LoadedState(state=persisted, account_sha256=digest)
+    assert loaded.state == persisted
+    assert loaded.account_sha256 == digest
+    with pytest.raises(FrozenInstanceError):
+        setattr(loaded, "account_sha256", "0" * 64)
