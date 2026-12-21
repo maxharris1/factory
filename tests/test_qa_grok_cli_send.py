@@ -2701,6 +2701,7 @@ def test_reconcile_excludes_run_claimed_concurrently_by_sibling_send(
     profile_fixture: ChildProfile,
     fake_cli: _FakeCli,
     work_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     launch_a = _plan(git_fixture, profile_fixture)
     launch_b = _lane(launch_a, lane_id="lane-b-sibling")
@@ -2712,18 +2713,32 @@ def test_reconcile_excludes_run_claimed_concurrently_by_sibling_send(
             "stdout": json.dumps(_DEFAULT_REPLY),
             "list_pages": {"": json.dumps({"runs": [match_a], "next_cursor": None})},
             "get": json.dumps(get_a),
-            "get_sleep": 0.8,
         }
     )
 
+    # Force the sibling to claim the run between the initial scan and the
+    # final commit, even when checkout validation is slower than a CLI read.
+    from lib.qa_runners import grok_cli_send as send
+
+    verified = threading.Event()
+    release = threading.Event()
+    verify = send._verify_get_match
+
+    def pause_after_get(*args):
+        match = verify(*args)
+        verified.set()
+        assert release.wait(30)
+        return match
+
+    monkeypatch.setattr(send, "_verify_get_match", pause_after_get)
     with ThreadPoolExecutor(max_workers=2) as pool:
         reconcile_future = pool.submit(GrokCliSender(config).reconcile, launch_a, now=NOW)
-        deadline = time.monotonic() + 5.0
-        while not any(item["argv"][1:3] == ["cloud", "get"] for item in fake_cli.reads()):
-            assert not reconcile_future.done() and time.monotonic() < deadline
-            time.sleep(0.01)
-        sent_b = GrokCliSender(config).send(launch_b, now=NOW)
-        assert not reconcile_future.done()
+        try:
+            assert verified.wait(30)
+            sent_b = GrokCliSender(config).send(launch_b, now=NOW)
+            assert not reconcile_future.done()
+        finally:
+            release.set()
         with pytest.raises(RunnerOutage, match=r"\Agrok-send-reconcile-not-listed\Z") as info:
             reconcile_future.result()
 
