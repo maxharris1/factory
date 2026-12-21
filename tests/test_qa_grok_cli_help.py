@@ -331,6 +331,43 @@ def test_same_line_description_indent(
 
 
 @pytest.mark.parametrize(
+    ("arg", "takes_value"),
+    [
+        pytest.param(" <VALUE>", True, id="required-value"),
+        pytest.param(" [VALUE]", False, id="optional-value"),
+        pytest.param(" [<VALUE>]", False, id="optional-clap-value"),
+        pytest.param("", False, id="switch"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("screen", "row", "flag"),
+    [
+        pytest.param("send", "  -m, --message <TEXT>", "--message", id="send-message"),
+        pytest.param("send", "      --model <MODEL>", "--model", id="send-model"),
+        pytest.param("send", "      --format <FORMAT>", "--format", id="send-format"),
+        pytest.param("get", "      --format <FORMAT>", "--format", id="get-format"),
+        pytest.param("list", "  -n, --limit <LIMIT>", "--limit", id="list-limit"),
+        pytest.param("list", "      --status <STATUS>", "--status", id="list-status"),
+        pytest.param("list", "      --format <FORMAT>", "--format", id="list-format"),
+    ],
+)
+def test_option_value_shape_survives_normalization(
+    screen: str, row: str, flag: str, arg: str, takes_value: bool
+) -> None:
+    clap = _clap_2_0_25_help()
+    field = "list_help" if screen == "list" else screen
+    text = getattr(clap, field)
+    assert text.count(row) == 1
+    baseline = capability_matrix(grok_cli_2_0_25_help())
+    matrix = capability_matrix_from_help(replace(clap, **{field: text.replace(row, row.rsplit(" ", 1)[0] + arg)}))
+    assert baseline is not None and matrix is not None
+    value_field = f"{screen}_value_flags"
+    declared = getattr(baseline, value_field)
+    expected = declared if takes_value else declared - {flag}
+    assert matrix == replace(baseline, **{value_field: expected})
+
+
+@pytest.mark.parametrize(
     ("mutator", "check_normalized_passes"),
     [
         pytest.param(
