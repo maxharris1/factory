@@ -24,7 +24,8 @@ from types import MappingProxyType
 from typing import Literal, ParamSpec, TypeVar
 
 from lib.qa_runners import AgentInfo, AgentStatus, LaunchFailed, RunnerOutage
-from lib.qa_runners.grok_cli_plan import _AUTO_SEGMENTS, _GROK_PIN_RE
+from lib.qa_runners.grok_cli_accounts import ProfileKey, measure_profile
+from lib.qa_runners.grok_cli_plan import ChildProfile, _AUTO_SEGMENTS, _GROK_PIN_RE
 from lib.redact import redact
 from lib.schema import EFFORTS
 
@@ -982,6 +983,15 @@ class _CliResult:
 
 
 @dataclass(frozen=True)
+class BoundRecordPair:
+    """Transient private output for the pinned decoder. Never persisted."""
+    error: str | None = None
+    limit: int = 20
+    get_raw: str = field(default="", repr=False)
+    list_raw: str = field(default="", repr=False)
+
+
+@dataclass(frozen=True)
 class _StopAck:
     acknowledged: bool
     error: str | None = None
@@ -1587,6 +1597,41 @@ class GrokCliLifecycle:
                 _write_state_bytes(runs_fd, stem, state_name, _serialize_state(updated))
                 new_stamp = _stat_regular_stamp(runs_fd, state_name)
                 return None if new_stamp is None else _StateSnapshot(updated, new_stamp)
+
+    def read_bound_pair(self, expected: BoundRun, *, profile_key: ProfileKey) -> BoundRecordPair:
+        """Read the pinned CLI's flat pair for an independently recorded attempt.
+
+        Re-check the receipt after each command, without holding a lock over
+        provider I/O. A concurrent replacement invalidates both observations.
+        """
+        if self._config.cli_version != "2.0.25":
+            return BoundRecordPair("unsupported-cli-version")
+        # Use the launch-time directory identities, never the current pool ranking.
+        grok_home = self._config.extra_env.get("GROK_HOME")
+        if not grok_home or type(profile_key) is not ProfileKey:
+            return BoundRecordPair("absent-binding")
+        profile = ChildProfile(self._config.home, grok_home)
+        if measure_profile(profile) != profile_key:
+            return BoundRecordPair("absent-binding")
+        target = self._resolve_binding(expected.agent_id)
+        if (target is None or target.bound.run_id != expected.run_id
+                or target.bound.requested != expected.requested
+                or not _account_matches(expected.account, target.bound, target.account_sha256)):
+            return BoundRecordPair("absent-binding")
+        limit = min(20, self._config.max_list_items)
+        get = _run_cli(self._config, (*CLI_COMMANDS["get"], target.bound.run_id, *CLI_FORMAT_ARGS))
+        if not get.ok:
+            return BoundRecordPair(get.error_reason or "cli-failed")
+        if self._resolve_binding(expected.agent_id) != target or measure_profile(profile) != profile_key:
+            return BoundRecordPair("absent-binding")
+        listing = _run_cli(self._config, (
+            *CLI_COMMANDS["list"], "--limit", str(limit), "--status", "all", *CLI_FORMAT_ARGS,
+        ))
+        if not listing.ok:
+            return BoundRecordPair(listing.error_reason or "cli-failed")
+        if self._resolve_binding(expected.agent_id) != target or measure_profile(profile) != profile_key:
+            return BoundRecordPair("absent-binding")
+        return BoundRecordPair(limit=limit, get_raw=get.stdout, list_raw=listing.stdout)
 
     def _observe_binding(self, target: _BoundTarget) -> tuple[RunObservation, _BoundTarget]:
         bound = target.bound
