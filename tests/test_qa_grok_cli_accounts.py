@@ -164,6 +164,66 @@ def test_two_distinct_logins_claiming_one_account_exclude_both(pair):
     assert bind([a, alias], PIN, TARGET, evidence, NOW) == BindResult((), (("ambiguous-alias", 2),))
 
 
+@pytest.mark.parametrize(("proof", "changes", "code"), [
+    (_proof(), {"account": "personal-b"}, "swapped-profile"),
+    (_proof(), {"account": "invalid account"}, "invalid-candidate"),
+    (_proof(), {"proof": {"listing": object()}}, "invalid-proof"),
+    (_proof(listing=[_row(included=False)]), {}, "not-included"),
+    (_proof(personal=False), {}, "not-personal"),
+])
+def test_rejected_candidate_cannot_hide_trusted_alias(pair, proof, changes, code):
+    a, b, evidence = pair
+    alias = replace(a, profile=b.profile, proof=proof)
+    evidence.enroll(alias, "login-b")
+    rejected = replace(alias, **changes)
+    expected = BindResult((), (("ambiguous-alias", 1), (code, 1)))
+    assert bind([a, rejected], PIN, TARGET, evidence, NOW) == expected
+    assert bind([rejected, a], PIN, TARGET, evidence, NOW) == expected
+
+
+def test_trusted_alias_across_scopes(pair):
+    a, b, evidence = pair
+    alias = replace(a, profile=b.profile)
+    other = LoginBinding("login-b", ACCOUNT, _digest(a.proof, repo="another/project"), NOW)
+    evidence.bindings["login-b"] = [other]
+    assert bind([a, alias], PIN, TARGET, evidence, NOW) == BindResult(
+        (), (("ambiguous-alias", 1), ("proof-mismatch", 1)),
+    )
+
+
+def test_ambiguous_login_counts_for_each_bound_account(pair):
+    a, b, evidence = pair
+    evidence.bindings["login-b"].append(LoginBinding("login-b", ACCOUNT, _digest(a.proof), NOW))
+    assert bind([a, b], PIN, TARGET, evidence, NOW) == BindResult((), (("ambiguous-alias", 2),))
+
+
+def test_wrong_login_record_cannot_mask_a_valid_alias(pair):
+    a, b, evidence = pair
+    alias = replace(a, profile=b.profile)
+    wrong = LoginBinding("other", ACCOUNT, _digest(a.proof), NOW)
+    evidence.bindings["login-b"] = [wrong]
+    result = bind([a, alias], PIN, TARGET, evidence, NOW)
+    assert [item.login for item in result.admitted] == ["login-a"]
+    assert result.excluded == (("changed-sign-in", 1),)
+    evidence.bindings["login-b"].append(replace(wrong, login="login-b"))
+    assert bind([a, alias], PIN, TARGET, evidence, NOW) == BindResult(
+        (), (("ambiguous-alias", 1), ("changed-sign-in", 1)),
+    )
+
+
+@pytest.mark.parametrize("record", ["login", "binding"])
+def test_only_fresh_aliases_block_a_sibling(pair, record):
+    a, b, evidence = pair
+    alias = replace(a, profile=b.profile)
+    evidence.enroll(alias, "login-b")
+    records = evidence.login_for(measure_profile(b.profile)) if record == "login" else evidence.bindings_for("login-b")
+    records[0] = replace(records[0], observed_at=NOW - 10)
+    result = bind([a, alias], PIN, TARGET, evidence, NOW, max_age_seconds=9)
+    assert [item.login for item in result.admitted] == ["login-a"]
+    assert result.excluded == (("stale-binding", 1),)
+    assert bind([a, alias], PIN, TARGET, evidence, NOW, max_age_seconds=10) == BindResult((), (("ambiguous-alias", 2),))
+
+
 @pytest.mark.parametrize("scope", [{"repo": "another/project"}, {"environment_name": "another"}, {"model": "grok-4"}])
 def test_binding_covers_exact_scope_and_proof(pair, scope):
     a, _, evidence = pair

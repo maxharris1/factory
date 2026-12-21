@@ -154,9 +154,9 @@ def _fresh(observed_at: int, now: float, max_age: float) -> bool:
     return _finite(observed_at) and 0 <= now - observed_at <= max_age
 
 
-def _bound_login(
-    evidence: TrustedEvidence | None, key: ProfileKey, account: str, digest: str, now: float, max_age: float,
-) -> str | Refusal:
+def _collect_bindings(
+    evidence: TrustedEvidence | None, key: ProfileKey, now: float, max_age: float, logins: dict[str, set[str]],
+) -> Sequence[LoginBinding] | Refusal:
     if not callable(getattr(evidence, "login_for", None)) or not callable(getattr(evidence, "bindings_for", None)):
         return Refusal("unbound")
     try:
@@ -179,49 +179,66 @@ def _bound_login(
         bindings = evidence.bindings_for(login)
     except (LookupError, OSError):
         return Refusal("changed-sign-in")
-    if not _has_records(bindings) or not all(
-        isinstance(b, LoginBinding) and b.login == login and _trimmed(b.account)
-        and _trimmed(b.scope_digest) and type(b.observed_at) is int for b in bindings
-    ):
+    if not _has_records(bindings):
         return Refusal("changed-sign-in")
+    valid = [
+        b for b in bindings if isinstance(b, LoginBinding) and b.login == login and _trimmed(b.account)
+        and _trimmed(b.scope_digest) and type(b.observed_at) is int
+    ]
+    for binding in valid:
+        if _fresh(binding.observed_at, now, max_age):
+            logins[binding.account].add(login)
+    if len(valid) != len(bindings):
+        return Refusal("changed-sign-in")
+    return valid
+
+
+def _candidate_scope(
+    candidate: Candidate, request: PinRequest, target: LaunchTarget,
+) -> tuple[dict[str, object], str] | Refusal:
+    if not _valid_account(candidate.account):
+        return Refusal("invalid-candidate")
+    issue = _target_issue(target)
+    if issue:
+        return issue
+    if not isinstance(request, PinRequest) or not _non_empty_str(request.model):
+        return Refusal("missing-pin")
+    try:
+        return _scoped_proof(candidate.proof, target.repo, target.environment_name, request.model)
+    except (TypeError, ValueError, RecursionError, LookupError):
+        return Refusal("invalid-proof")
+
+
+def _bind_one(
+    candidate: Candidate, request: PinRequest, target: LaunchTarget, evidence: TrustedEvidence | None,
+    now: float, max_age: float, logins: dict[str, set[str]],
+) -> BoundCandidate | Refusal:
+    if not isinstance(candidate, Candidate):
+        return Refusal("invalid-candidate")
+    if not isinstance(target, LaunchTarget):
+        return Refusal("invalid-target")
+    target = replace(target, account=candidate.account)
+    key = measure_profile(candidate.profile)
+    if isinstance(key, Refusal):
+        return key
+    if not _finite(now) or not _finite(max_age) or max_age < 0:
+        return Refusal("stale-binding")
+    scope = _candidate_scope(candidate, request, target)
+    bindings = _collect_bindings(evidence, key, now, max_age, logins)
+    if isinstance(scope, Refusal):
+        return scope
+    if isinstance(bindings, Refusal):
+        return bindings
+    snapshot, digest = scope
     if len({b.account for b in bindings}) != 1:
         return Refusal("ambiguous-alias")
-    if bindings[0].account != account:
+    if bindings[0].account != candidate.account:
         return Refusal("swapped-profile")
     matching = [b for b in bindings if b.scope_digest == digest]
     if not matching:
         return Refusal("proof-mismatch")
     if not all(_fresh(item.observed_at, now, max_age) for item in matching):
         return Refusal("stale-binding")
-    return login
-
-
-def _bind_one(
-    candidate: Candidate, request: PinRequest, target: LaunchTarget, evidence: TrustedEvidence | None,
-    now: float, max_age: float,
-) -> BoundCandidate | Refusal:
-    if not isinstance(candidate, Candidate) or not _valid_account(candidate.account):
-        return Refusal("invalid-candidate")
-    if not isinstance(target, LaunchTarget):
-        return Refusal("invalid-target")
-    target = replace(target, account=candidate.account)
-    issue = _target_issue(target)
-    if issue:
-        return issue
-    if not isinstance(request, PinRequest) or not _non_empty_str(request.model):
-        return Refusal("missing-pin")
-    key = measure_profile(candidate.profile)
-    if isinstance(key, Refusal):
-        return key
-    if not _finite(now) or not _finite(max_age) or max_age < 0:
-        return Refusal("stale-binding")
-    try:
-        snapshot, digest = _scoped_proof(candidate.proof, target.repo, target.environment_name, request.model)
-    except (TypeError, ValueError, RecursionError, LookupError):
-        return Refusal("invalid-proof")
-    login = _bound_login(evidence, key, candidate.account, digest, now, max_age)
-    if isinstance(login, Refusal):
-        return login
     try:
         proof = _proof_issue(snapshot, target, now)
     except OverflowError:
@@ -231,7 +248,7 @@ def _bind_one(
     pin = _pin_issue(request, proof.listing_by_name, target)
     if isinstance(pin, Refusal):
         return pin
-    return BoundCandidate(replace(candidate, proof=snapshot), key, login, digest)
+    return BoundCandidate(replace(candidate, proof=snapshot), key, bindings[0].login, digest)
 
 
 def bind(
@@ -247,12 +264,11 @@ def bind(
     verified = []
     logins: dict[str, set[str]] = defaultdict(set)
     for candidate in candidates:
-        result = _bind_one(candidate, request, target, evidence, now, max_age_seconds)
+        result = _bind_one(candidate, request, target, evidence, now, max_age_seconds, logins)
         if isinstance(result, Refusal):
             excluded[result.code] += 1
         else:
             verified.append(result)
-            logins[candidate.account].add(result.login)
 
     admitted = []
     for result in verified:

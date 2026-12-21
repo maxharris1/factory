@@ -100,7 +100,9 @@ The planner accepts an account label without verifying who signed in. The
 separate [offline binding check](../lib/qa_runners/grok_cli_accounts.py)
 matches both profile directories by device and inode to a fresh login observation.
 An independent reader must also bind that login to one account and the exact
-proof, repository, environment and model. The [profile tests](../tests/test_qa_grok_cli_accounts.py)
+proof, repository, environment and model. If two fresh logins have fresh bindings
+to the same account, neither can use it, even if one candidate fails a separate
+check or presents a different account label. The [profile tests](../tests/test_qa_grok_cli_accounts.py)
 use synthetic records to demonstrate swapped directories and conflicting aliases.
 Admission grants no launch authority.
 
