@@ -501,3 +501,24 @@ def test_stable_symlinked_profile_still_selected(pair, tmp_path, git_fixture):
     result = _select([a, b], evidence, states, git_fixture)
     assert _accounts(result) == [ACCOUNT, "personal-b"]
     assert result.excluded == ()
+
+
+
+@pytest.mark.parametrize("b_state", [AccountState(score=1), AccountState(paused=True)])
+def test_profile_rebound_while_checking_sibling_is_discarded(pair, tmp_path, git_fixture, monkeypatch, b_state):
+    a, b, evidence = pair
+    check = accounts._state_issue
+
+    def rebind_on_sibling(state):
+        if state is b_state:
+            (tmp_path / "a").rename(tmp_path / "a-old")
+            (tmp_path / "a").symlink_to(tmp_path / "b")
+        return check(state)
+
+    monkeypatch.setattr(accounts, "_state_issue", rebind_on_sibling)
+    result = _select([a, b], evidence, _reader(**{ACCOUNT: AccountState(score=9), "personal-b": b_state}), git_fixture)
+    if b_state.paused:
+        assert result == NoSelection("no-eligible-candidate", (("paused", 1), ("swapped-profile", 1)))
+    else:
+        assert _accounts(result) == ["personal-b"]
+        assert result.excluded == (("swapped-profile", 1),)

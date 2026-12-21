@@ -359,7 +359,7 @@ def select(
             unique[item.login] = item
 
     read = _read_states(states, [item.candidate.account for item in unique.values()]) if unique else {}
-    ranked = []
+    planned = []
     for index, item in enumerate(unique.values()):
         candidate = item.candidate
         state = read.get(candidate.account)
@@ -373,10 +373,15 @@ def select(
         )
         if isinstance(result, Refusal):
             excluded[result.code] += 1
-        elif _planned_profile(result) != item.profile_key:
+        else:
+            planned.append((_rank(state, index), result, item.profile_key))
+
+    ranked = []
+    for rank, result, key in planned:
+        if _planned_profile(result) != key:
             excluded["swapped-profile"] += 1
         else:
-            ranked.append((_rank(state, index), result))
+            ranked.append((rank, result))
 
     summary = tuple(sorted(excluded.items()))
     if not ranked:
