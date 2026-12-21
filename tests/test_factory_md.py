@@ -1977,8 +1977,8 @@ def test_without_qa_mix_config_is_unchanged(
 
 def test_qa_mix_is_the_only_new_qa_field() -> None:
     names = [f.name for f in fields(QaConfig)]
-    assert set(names) - {"mix"} == PRE_MIX_QA_FIELDS
-    assert names[-1] == "mix"
+    assert set(names) - {"mix", "lane_profiles"} == PRE_MIX_QA_FIELDS
+    assert names[-2:] == ["mix", "lane_profiles"]
 
 def _with_root_qa(text: str, qa: str) -> str:
     return re.sub(r"^qa:\n(?:  .*\n)*", "", text, count=1, flags=re.M).replace("---\n", f"---\n{qa}", 1)
