@@ -1,17 +1,23 @@
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
+import errno
+import fcntl
 import hashlib
 import json
+import os
 import stat
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from lib.qa_runners import AgentInfo, LaunchFailed, RunnerOutage, registered
+from lib.qa_runners import grok_cli_lifecycle as lifecycle
 from lib.qa_runners.grok_cli_lifecycle import (
     AttendedStopReceipt,
     BoundRun,
@@ -1821,3 +1827,214 @@ def test_serialize_refuses_invalid_or_oversize() -> None:
     with pytest.raises(RunnerOutage) as exc_info:
         _serialize_state(oversize_loaded)
     _assert_state_outage(exc_info, "grok-cli state: oversize")
+
+
+def test_state_file_names_hash_agent_id() -> None:
+    agent_id = f"../{SENTINEL}/α"
+    stem = hashlib.sha256(agent_id.encode()).hexdigest()
+    assert lifecycle._state_file_names(agent_id) == (stem, f"{stem}.json", f"{stem}.lock")
+    with pytest.raises(ValueError):
+        lifecycle._state_file_names(" ")
+
+
+def test_open_runs_dir_read_only_does_not_create(tmp_path: Path) -> None:
+    root = tmp_path / "missing"
+    with lifecycle._open_runs_dir(root, create=False) as fd:
+        assert fd is None
+    assert not root.exists()
+    root.mkdir()
+    with lifecycle._open_runs_dir(root, create=False) as fd:
+        assert fd is None
+    assert not (root / "runs").exists()
+
+
+def test_write_state_bytes_atomic_0600_no_tmp(tmp_path: Path) -> None:
+    root = tmp_path / "parent" / "work"
+    runs = root / "runs"
+    stem, name, lock = lifecycle._state_file_names(AGENT_ID)
+    old = os.umask(0)
+    try:
+        with lifecycle._open_runs_dir(root, create=True) as fd, lifecycle._locked_run_file(fd, lock):
+            for raw in (b"original", b"new"):
+                lifecycle._write_state_bytes(fd, stem, name, raw)
+                assert lifecycle._read_state_bytes(fd, name) == raw
+                assert {p.name: stat.S_IMODE(p.stat().st_mode) for p in runs.iterdir()} == {name: 0o600, lock: 0o600}
+    finally:
+        os.umask(old)
+
+
+@pytest.mark.parametrize("failure", ["fchmod", "write", "fsync", "replace"])
+def test_write_state_bytes_failure_cleans_tmp_and_preserves_prior(tmp_path: Path, monkeypatch, failure: str) -> None:
+    stem, name, lock = lifecycle._state_file_names(AGENT_ID)
+    runs = tmp_path / "runs"
+
+    def fail(*args, **kwargs):
+        raise OSError(errno.EIO, SENTINEL, str(tmp_path))
+
+    with lifecycle._open_runs_dir(tmp_path, create=True) as fd, lifecycle._locked_run_file(fd, lock):
+        (runs / name).write_bytes(b"prior")
+        monkeypatch.setattr(os, failure, fail)
+        with pytest.raises(RunnerOutage) as exc:
+            lifecycle._write_state_bytes(fd, stem, name, b"next")
+        _assert_state_outage(exc, "grok-cli state: io-error")
+        assert str(tmp_path) not in repr(exc.value)
+        assert (runs / name).read_bytes() == b"prior"
+        assert not list(runs.glob("*.tmp"))
+
+
+def test_write_state_bytes_directory_sync_failure_after_replace(tmp_path: Path, monkeypatch) -> None:
+    stem, name, _ = lifecycle._state_file_names(AGENT_ID)
+    runs = tmp_path / "runs"
+    fsync = os.fsync
+
+    def sync_file_only(fd: int) -> None:
+        if fd == runs_fd:
+            raise OSError(errno.EIO, SENTINEL, str(tmp_path))
+        fsync(fd)
+
+    with lifecycle._open_runs_dir(tmp_path, create=True) as runs_fd:
+        monkeypatch.setattr(os, "fsync", sync_file_only)
+        with pytest.raises(RunnerOutage) as exc:
+            lifecycle._write_state_bytes(runs_fd, stem, name, b"new")
+        _assert_state_outage(exc, "grok-cli state: io-error")
+        assert (runs / name).read_bytes() == b"new"
+        assert not list(runs.glob("*.tmp"))
+
+
+def test_write_state_bytes_leaves_colliding_temp_untouched(tmp_path: Path, monkeypatch) -> None:
+    stem, name, _ = lifecycle._state_file_names(AGENT_ID)
+    with lifecycle._open_runs_dir(tmp_path, create=True) as fd:
+        monkeypatch.setattr(lifecycle.secrets, "token_hex", lambda size: "a" * (2 * size))
+        collision = tmp_path / "runs" / f".{stem}.{'a' * 16}.tmp"
+        collision.write_bytes(b"other")
+        with pytest.raises(RunnerOutage) as exc:
+            lifecycle._write_state_bytes(fd, stem, name, b"new")
+        _assert_state_outage(exc, "grok-cli state: io-error")
+        assert collision.read_bytes() == b"other"
+
+
+def test_read_state_bytes_bounded(tmp_path: Path) -> None:
+    _, name, _ = lifecycle._state_file_names(AGENT_ID)
+    with lifecycle._open_runs_dir(tmp_path, create=True) as fd:
+        assert lifecycle._read_state_bytes(fd, name) is None
+        (tmp_path / "runs" / name).write_bytes(b"x" * (3 * MAX_STATE_BYTES))
+        raw = lifecycle._read_state_bytes(fd, name)
+        assert raw == b"x" * (MAX_STATE_BYTES + 1)
+        with pytest.raises(RunnerOutage, match="oversize"):
+            _deserialize_state(raw, AGENT_ID)
+
+
+@pytest.mark.parametrize("create", [False, True], ids=["read", "write"])
+@pytest.mark.parametrize("location", ["root", "runs", "state", "lock"])
+@pytest.mark.parametrize("kind", ["symlink", "dangling", "fifo", "wrong-type"])
+def test_state_store_refuses_unsafe_entries(tmp_path: Path, create: bool, location: str, kind: str) -> None:
+    stem, name, lock = lifecycle._state_file_names(AGENT_ID)
+    root = tmp_path / SENTINEL
+    runs = root / "runs"
+    path = {"root": root, "runs": runs, "state": runs / name, "lock": runs / lock}[location]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    directory = location in ("root", "runs")
+    if kind in ("symlink", "dangling"):
+        target = tmp_path / "target"
+        if kind == "symlink":
+            if directory:
+                target.mkdir()
+            else:
+                target.touch()
+        path.symlink_to(target)
+    elif kind == "fifo":
+        os.mkfifo(path)
+    elif directory:
+        path.touch()
+    else:
+        path.mkdir()
+
+    with pytest.raises(LaunchFailed) as exc:
+        with lifecycle._open_runs_dir(root, create=create) as fd:
+            assert fd is not None
+            with lifecycle._locked_run_file(fd, lock):
+                if create:
+                    lifecycle._write_state_bytes(fd, stem, name, b"new")
+                else:
+                    lifecycle._read_state_bytes(fd, name)
+    assert str(exc.value) == "grok-cli state: unsafe path"
+    assert exc.value.__cause__ is exc.value.__context__ is None
+    assert SENTINEL not in repr(exc.value) and str(tmp_path) not in repr(exc.value)
+
+
+def test_state_store_pins_runs_directory(tmp_path: Path) -> None:
+    stem, name, lock = lifecycle._state_file_names(AGENT_ID)
+    runs, original = tmp_path / "runs", tmp_path / "original"
+    with lifecycle._open_runs_dir(tmp_path, create=True) as fd:
+        runs.rename(original)
+        runs.mkdir()
+        with lifecycle._open_runs_dir(tmp_path, create=False) as other:
+            assert lifecycle._thread_lock_for(fd, lock) is not lifecycle._thread_lock_for(other, lock)
+        with lifecycle._locked_run_file(fd, lock):
+            lifecycle._write_state_bytes(fd, stem, name, b"pinned")
+            assert lifecycle._read_state_bytes(fd, name) == b"pinned"
+    assert (original / name).read_bytes() == b"pinned"
+    assert (original / lock).is_file()
+    assert not list(runs.iterdir())
+
+
+def test_state_store_scrubs_directory_close_error(tmp_path: Path, monkeypatch) -> None:
+    close = os.close
+
+    def fail(fd: int) -> None:
+        close(fd)
+        if fd == runs_fd:
+            raise OSError(errno.EIO, SENTINEL, str(tmp_path))
+
+    monkeypatch.setattr(os, "close", fail)
+    with pytest.raises(RunnerOutage) as exc:
+        with lifecycle._open_runs_dir(tmp_path, create=True) as runs_fd:
+            assert runs_fd is not None
+    _assert_state_outage(exc, "grok-cli state: io-error")
+
+
+def test_write_state_bytes_rechecks_target_before_replace(tmp_path: Path, monkeypatch) -> None:
+    stem, name, _ = lifecycle._state_file_names(AGENT_ID)
+    runs = tmp_path / "runs"
+
+    def swap_target(fd: int) -> None:
+        (runs / name).symlink_to(tmp_path / SENTINEL)
+
+    with lifecycle._open_runs_dir(tmp_path, create=True) as fd:
+        monkeypatch.setattr(os, "fsync", swap_target)
+        with pytest.raises(LaunchFailed, match="unsafe path"):
+            lifecycle._write_state_bytes(fd, stem, name, b"new")
+        assert (runs / name).is_symlink()
+        assert not list(runs.glob("*.tmp"))
+
+
+def test_locked_run_file_flock_and_thread_serialization(tmp_path: Path) -> None:
+    _, _, lock = lifecycle._state_file_names(AGENT_ID)
+    started = threading.Event()
+    events = []
+
+    def contend(fd: int) -> None:
+        started.set()
+        with lifecycle._locked_run_file(fd, lock):
+            events.append("second")
+
+    with (
+        lifecycle._open_runs_dir(tmp_path, create=True) as first,
+        lifecycle._open_runs_dir(tmp_path, create=False) as second,
+    ):
+        thread_lock = lifecycle._thread_lock_for(first, lock)
+        assert thread_lock is lifecycle._thread_lock_for(second, lock)
+        assert thread_lock is not lifecycle._thread_lock_for(first, "other.lock")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with lifecycle._locked_run_file(first, lock):
+                assert thread_lock.locked()
+                with (tmp_path / "runs" / lock).open("rb") as other:
+                    with pytest.raises(BlockingIOError):
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                future = pool.submit(contend, second)
+                assert started.wait(5)
+                events.append("first leaving")
+            future.result(timeout=5)
+        assert events == ["first leaving", "second"]
+        with (tmp_path / "runs" / lock).open("rb") as other:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)

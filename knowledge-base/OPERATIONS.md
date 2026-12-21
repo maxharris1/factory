@@ -114,6 +114,16 @@ excludes it, with no healthy default. Spend-unprotected proofs fail binding.
 Survivors that plan cleanly rank by the account pool's headroom order. The
 result reports only exclusion codes and counts.
 
+## Grok CLI run state
+
+The [state file helpers](../lib/qa_runners/grok_cli_lifecycle.py) use the SHA-256
+digest of the agent ID for the JSON and lock filenames under `work_root/runs`.
+They reject symlinks at the work root, runs directory and both file entries.
+The [offline tests](../tests/test_qa_grok_cli_lifecycle.py) distinguish two
+failure points. A failed file sync or replacement leaves the previous bytes
+intact. If the directory sync fails after replacement, the new bytes are
+visible but may not survive a crash.
+
 ## Cursor QA metered API launch refusal
 
 The [registered Cursor runner](../lib/qa_runners/cursor_cloud.py) refuses new
@@ -209,6 +219,14 @@ paths, account IDs and `qa-cloud.env` values private on the host:
      and Factory never reads files inside `CLAUDE_CONFIG_DIR`.
 
 ### Attended workspace trust and stop-on-ambiguity boundary
+
+The [launch diagnosis](../tests/test_qa_claude_signin.py) reports
+`signin-refused` when the first Claude Cloud launch attempt exits with an
+explicit requirement to sign in to claude.ai. Check that the selected profile
+(`CLAUDE_CONFIG_DIR` for the lane’s environment) is signed in on the matching
+host as the QA OS user. The attempt remains `possibly-submitted`. Check for an
+existing session before considering another launch. This diagnosis grants no
+automatic retry or fallback.
 
 Factory never accepts a Claude workspace trust prompt automatically; it ends the
 PTY and fails closed with `workspace-refused`. Only the authorized host

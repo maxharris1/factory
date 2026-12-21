@@ -8,6 +8,7 @@ from lib.qa_runners.grok_cli_lifecycle import (
     AttributionState,
     RunState,
     ServedAttribution,
+    _ATTRIBUTION_STATES,
     _parse_finite_float,
     _publishable_model,
     _reject_json_constant,
@@ -173,11 +174,23 @@ class ListDecodeResult:
 class RecordAttribution:
     reported_model_name: str | None = None
     reported_model_name_status: AttributionState = "unknown"
-    served: ServedAttribution = ServedAttribution()
-    remote_account: str = "unknown"
-    remote_effort: str = "unknown"
-    remote_speed: str = "unknown"
-    remote_environment: str = "unknown"
+    served: ServedAttribution = field(init=False, default=ServedAttribution())
+    remote_account: str = field(init=False, default="unknown")
+    remote_effort: str = field(init=False, default="unknown")
+    remote_speed: str = field(init=False, default="unknown")
+    remote_environment: str = field(init=False, default="unknown")
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.reported_model_name_status, str)
+            or self.reported_model_name_status not in _ATTRIBUTION_STATES
+        ):
+            raise ValueError("reported_model_name_status must be one of observed, unknown, or conflicting")
+        if self.reported_model_name_status == "observed":
+            if _publishable_model(self.reported_model_name) is None:
+                raise ValueError("observed reported_model_name must be a publishable model slug")
+        elif self.reported_model_name is not None:
+            raise ValueError("non-observed reported_model_name must be None")
 
 
 @dataclass(frozen=True)

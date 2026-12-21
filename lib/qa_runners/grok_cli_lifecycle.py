@@ -1,19 +1,26 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
+import errno
+import fcntl
+from functools import wraps
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import secrets
 import selectors
 import signal
+import stat
 import subprocess
+import threading
 import time
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, ParamSpec, TypeVar
 
 from lib.qa_runners import AgentInfo, AgentStatus, LaunchFailed, RunnerOutage
 from lib.qa_runners.grok_cli_plan import _AUTO_SEGMENTS, _GROK_PIN_RE
@@ -690,6 +697,168 @@ def _deserialize_state(raw: bytes, expected_agent_id: str) -> _LoadedState:
         raise RunnerOutage("grok-cli state: invalid")
     _check_state(loaded, expected_agent_id)
     return loaded
+
+
+_UNSAFE_PATH_ERRNOS = {errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.ENXIO}
+_STATE_FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[tuple[int, int, str], threading.Lock] = {}
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def _state_file_names(agent_id: str) -> tuple[str, str, str]:
+    _require_nonempty_token(agent_id, "agent_id")
+    stem = _sha256_hex(agent_id)
+    return stem, f"{stem}.json", f"{stem}.lock"
+
+
+def _state_io(operation: Callable[_P, _T]) -> Callable[_P, _T]:
+    @wraps(operation)
+    def checked(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+        try:
+            return operation(*args, **kwargs)
+        except OSError as exc:
+            unsafe = exc.errno in _UNSAFE_PATH_ERRNOS
+        if unsafe:
+            raise LaunchFailed("grok-cli state: unsafe path")
+        raise RunnerOutage("grok-cli state: io-error")
+
+    return checked
+
+
+@_state_io
+def _open_dir_nofollow(name: Path | str, *, dir_fd: int | None, create: bool) -> int | None:
+    if create:
+        if dir_fd is None:
+            Path(name).parent.mkdir(parents=True, exist_ok=True)
+        with suppress(FileExistsError):
+            os.mkdir(name, 0o700, dir_fd=dir_fd)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | _STATE_FLAGS, dir_fd=dir_fd)
+    except FileNotFoundError:
+        if not create:
+            return None
+        raise
+    try:
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise LaunchFailed("grok-cli state: unsafe path")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@_state_io
+def _close_state_fd(fd: int) -> None:
+    os.close(fd)
+
+
+@contextmanager
+def _open_runs_dir(work_root: Path, *, create: bool) -> Iterator[int | None]:
+    with ExitStack() as dirs:
+        root_fd = _open_dir_nofollow(work_root, dir_fd=None, create=create)
+        if root_fd is None:
+            yield None
+            return
+        dirs.callback(_close_state_fd, root_fd)
+        runs_fd = _open_dir_nofollow("runs", dir_fd=root_fd, create=create)
+        if runs_fd is not None:
+            dirs.callback(_close_state_fd, runs_fd)
+        yield runs_fd
+
+
+@_state_io
+def _lstat_regular(runs_fd: int, name: str) -> bool:
+    try:
+        info = os.lstat(name, dir_fd=runs_fd)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        raise LaunchFailed("grok-cli state: unsafe path")
+    return True
+
+
+@_state_io
+def _thread_lock_for(runs_fd: int, lock_name: str) -> threading.Lock:
+    info = os.fstat(runs_fd)
+    key = (info.st_dev, info.st_ino, lock_name)
+    with _THREAD_LOCKS_GUARD:
+        return _THREAD_LOCKS.setdefault(key, threading.Lock())
+
+
+@_state_io
+def _acquire_run_lock(runs_fd: int, lock_name: str) -> int:
+    _lstat_regular(runs_fd, lock_name)
+    fd = os.open(lock_name, os.O_RDWR | os.O_CREAT | _STATE_FLAGS, 0o600, dir_fd=runs_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise LaunchFailed("grok-cli state: unsafe path")
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextmanager
+def _locked_run_file(runs_fd: int, lock_name: str) -> Iterator[None]:
+    with _thread_lock_for(runs_fd, lock_name):
+        fd = _acquire_run_lock(runs_fd, lock_name)
+        try:
+            yield
+        finally:
+            with suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            _close_state_fd(fd)
+
+
+@_state_io
+def _read_state_bytes(runs_fd: int, state_name: str) -> bytes | None:
+    if not _lstat_regular(runs_fd, state_name):
+        return None
+    try:
+        fd = os.open(state_name, os.O_RDONLY | _STATE_FLAGS, dir_fd=runs_fd)
+    except FileNotFoundError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise LaunchFailed("grok-cli state: unsafe path")
+        raw = bytearray()
+        limit = MAX_STATE_BYTES + 1
+        while len(raw) < limit and (chunk := os.read(fd, limit - len(raw))):
+            raw.extend(chunk)
+        return bytes(raw)
+    finally:
+        os.close(fd)
+
+
+@_state_io
+def _write_state_bytes(runs_fd: int, stem: str, state_name: str, raw: bytes) -> None:
+    _lstat_regular(runs_fd, state_name)
+    tmp = f".{stem}.{secrets.token_hex(8)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _STATE_FLAGS
+    fd = os.open(tmp, flags, 0o600, dir_fd=runs_fd)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            remaining = memoryview(raw)
+            while remaining:
+                written = os.write(fd, remaining)
+                if not written:
+                    raise RunnerOutage("grok-cli state: io-error")
+                remaining = remaining[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _lstat_regular(runs_fd, state_name)
+        os.replace(tmp, state_name, src_dir_fd=runs_fd, dst_dir_fd=runs_fd)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp, dir_fd=runs_fd)
+        raise
+    os.fsync(runs_fd)
 
 
 @dataclass(frozen=True)

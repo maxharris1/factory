@@ -3504,7 +3504,7 @@ def test_launch_failure_breakdown_by_phase_and_class():
         "total": 12, "reconciled": True,
         "by_phase": {"pre-invocation": 1, "possibly-submitted": 1, "unknown": 10},
         "by_class": {"config": 1, "checkout": 0, "workspace-refused": 0,
-                     "cli-rejected": 0, "no-reply": 1, "unknown": 10},
+                     "signin-refused": 0, "cli-rejected": 0, "no-reply": 1, "unknown": 10},
     }
     assert "possibly-submitted=1" in render_text(report)
     assert "arbitrary-private-text" not in render_text(report) + json.dumps(report_to_dict(report))
