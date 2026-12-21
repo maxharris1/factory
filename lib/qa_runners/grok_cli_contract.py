@@ -22,8 +22,9 @@ _FLAG_ALLOWLISTS: dict[str, frozenset[str]] = {
 _STOP_SUBCOMMANDS = frozenset({"stop", "cancel"})
 
 _ARG = r"(?:<[^<>\s]+>|\[[^\[\]\s]+\])"
-_DESCRIPTION = r"(?:(?:\t| {2,})\S.*)?"
+_DESCRIPTION = r"(?P<description>(?:\t| {2,})\S.*)?"
 _USAGE_PATTERN = re.compile(rf"^Usage: grok cloud(?: (?P<command>send|get|list))?(?: {_ARG})*$")
+_USAGE_HEADER_PATTERN = re.compile(r"^usage\s*:", re.IGNORECASE)
 _OPTION_ROW_PATTERN = re.compile(rf"^(?:(?P<short>-[A-Za-z]), )?(?P<long>--[a-z][a-z0-9-]*)(?: {_ARG})?{_DESCRIPTION}$")
 _COMMAND_ROW_PATTERN = re.compile(rf"^(?P<cmd>[a-z][a-z0-9_-]*)(?: {_ARG})*{_DESCRIPTION}$")
 _SECTIONS = frozenset({"Options:", "Commands:"})
@@ -141,6 +142,7 @@ def parse_help(text: object, command: str) -> tuple[frozenset[str], frozenset[st
     flags: set[str] = set()
     section: str | None = None
     row_indent: str | None = None
+    rows_described: bool | None = None
     for line in lines[1:]:
         if not line.strip():
             section = None
@@ -148,6 +150,8 @@ def parse_help(text: object, command: str) -> tuple[frozenset[str], frozenset[st
         body = line.lstrip(" \t")
         indent = line[: len(line) - len(body)]
         if not indent:
+            if _USAGE_HEADER_PATTERN.match(body):
+                return None
             section = None
             if body in _SECTIONS:
                 if body in seen_sections or (body == "Commands:" and command != "cloud"):
@@ -155,6 +159,7 @@ def parse_help(text: object, command: str) -> tuple[frozenset[str], frozenset[st
                 seen_sections.add(body)
                 section = body
                 row_indent = None
+                rows_described = None
             continue
         if section is None:
             return None
@@ -162,16 +167,17 @@ def parse_help(text: object, command: str) -> tuple[frozenset[str], frozenset[st
             row_indent = indent
         if indent != row_indent:
             return None
-        if section == "Options:":
-            option = _OPTION_ROW_PATTERN.match(body)
-            if option is None:
-                return None
-            tokens = [token for token in option.group("short", "long") if token is not None]
-        else:
-            row = _COMMAND_ROW_PATTERN.match(body)
-            if row is None:
-                return None
-            tokens = [row.group("cmd")]
+        row = (_OPTION_ROW_PATTERN if section == "Options:" else _COMMAND_ROW_PATTERN).match(body)
+        if row is None:
+            return None
+        # A bare row beside described rows may be a wrapped description, so it cannot count as declared.
+        described = row.group("description") is not None
+        if rows_described is None:
+            rows_described = described
+        if described != rows_described:
+            return None
+        names = ("short", "long") if section == "Options:" else ("cmd",)
+        tokens = [row[name] for name in names if row[name] is not None]
         target = flags if section == "Options:" else subcommands
         for token in tokens:
             if token in target:

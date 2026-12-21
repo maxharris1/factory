@@ -94,6 +94,41 @@ _BAD_INPUTS = [
         ),
         id="wrapped-continuation",
     ),
+    pytest.param(
+        _edit("cloud", lambda t: t.replace("list cloud tasks", "List runs that require a manual\n  stop")),
+        id="bare-stop-continuation",
+    ),
+    pytest.param(
+        _edit("cloud", lambda t: t.replace("list cloud tasks", "List runs; cannot\n  cancel <id>")),
+        id="bare-cancel-with-argument-continuation",
+    ),
+    pytest.param(
+        _edit("send", lambda t: t.replace("task message text", "Never use\n  --stdin")),
+        id="bare-stdin-continuation",
+    ),
+    pytest.param(
+        _edit("list_help", lambda t: t.replace("filter by task status", "There is no\n  --cursor <c>")),
+        id="bare-cursor-with-argument-continuation",
+    ),
+    pytest.param(
+        _edit("send", lambda t: t.replace("Options:\n", "Options:\n  --stdin\n")),
+        id="bare-option-before-described-rows",
+    ),
+    pytest.param(
+        _edit(
+            "send",
+            lambda t: (
+                "Usage: grok cloud send [options]\nUsage: grok cloud get [options] <id>\n"
+                "Options:\n  --stdin  read input\n"
+            ),
+        ),
+        id="second-usage-header",
+    ),
+    pytest.param(
+        _edit("cloud", lambda t: t.replace("Commands:\n", "USAGE: grok cloud get <id>\nCommands:\n")),
+        id="second-usage-header-between-sections",
+    ),
+    pytest.param(_edit("get", lambda t: t + "\nUsage: grok cloud get\n"), id="trailing-usage-header"),
 ]
 
 
@@ -112,6 +147,16 @@ def test_parser_strictness_accepts_help_at_exact_bounds() -> None:
     assert len(at_bytes.send.encode("utf-8")) == MAX_HELP_BYTES
     assert capability_matrix(at_bytes) == capability_matrix(fixtures)
     assert capability_matrix(at_lines) == capability_matrix(fixtures)
+
+
+def test_parser_strictness_accepts_unambiguous_bare_rows_and_usage_prose() -> None:
+    fixtures = grok_cli_2_0_25_help()
+    unambiguous = replace(
+        fixtures,
+        cloud="Usage: grok cloud [command]\n\nCommands:\n  send\n  list\n  get <id>\n",
+        get=fixtures.get.replace("output format", "Usage: json or text") + "\nUsage limits apply.\n",
+    )
+    assert capability_matrix(unambiguous) == capability_matrix(fixtures)
 
 
 def test_parser_strictness_prose_grants_nothing() -> None:
