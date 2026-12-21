@@ -68,6 +68,7 @@ _RUN_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 _REPO_PATH = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$")
 _BLOB = re.compile(r"^[0-9a-f]{4,40}$")
+_SETTING = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 
 
 @dataclass(frozen=True)
@@ -113,6 +114,7 @@ class LaneFacts:
     knowledge: KnowledgeContext | None = None
     post_boot: PostBoot | None = None
     attempt: int = 1
+    required_setting: str | None = None
 
 
 def design_ref_ok(ref: str) -> bool:
@@ -224,6 +226,9 @@ def _check(facts: LaneFacts, runner: str) -> None:
         raise BriefError("attempt must be a whole number of at least 1")
     if facts.verify is not None and not _SKILL.fullmatch(facts.verify):
         raise BriefError("verify must be a skill name")
+    setting = facts.required_setting
+    if setting is not None and (type(setting) is not str or not _SETTING.fullmatch(setting)):
+        raise BriefError("required_setting must be an uppercase name of 1 to 64 letters, digits or underscores")
     if errors := validate_qa_prerequisites(facts.lane_config.prerequisites):
         raise BriefError(errors[0])
     if facts.evidence.video not in _VIDEO or facts.evidence.trace not in _TRACE:
@@ -601,21 +606,22 @@ def _has_checks_link(facts: LaneFacts) -> bool:
 def _checks_receipt(facts: LaneFacts, kind: _Kind) -> str:
     required = facts.lane_config.prerequisites
 
-    def payload(outcome: str, tools: str, files: str, deps: str) -> str:
+    def payload(outcome: str, tools: str, files: str, deps: str, setting: str) -> str:
         return json.dumps({
             **json.loads(_receipt_payload(facts, kind, CHECKS_PHASE, outcome)),
-            "tools": tools, "files": files, "deps": deps, "setting": "unknown",
+            "tools": tools, "files": files, "deps": deps, "setting": setting,
         }, separators=(",", ":"))
 
-    longest = payload("blocked", "1" * len(required.executables), "1" * len(required.boot_files), "unchecked")
+    longest = payload("blocked", "1" * len(required.executables), "1" * len(required.boot_files), "unchecked",
+                      "unknown")
     if len(longest.encode()) + 1 > STARTUP_RECEIPT_CAP:
         raise BriefError(f"the {CHECKS_PHASE} receipt is over {STARTUP_RECEIPT_CAP} bytes")
     if "%" in longest or "\\" in longest:
         raise BriefError("the checks receipt cannot contain format characters")
     folder = _startup_folder(facts)
-    fmt = shlex.quote(payload("%s", "%s", "%s", "%s") + "\\n")
+    fmt = shlex.quote(payload("%s", "%s", "%s", "%s", "%s") + "\\n")
     return (
-        f'mkdir -p {folder} && printf {fmt} "$_co" "$_ct" "$_cf" "$_cd" > {folder}/{CHECKS_PHASE}.json && '
+        f'mkdir -p {folder} && printf {fmt} "$_co" "$_ct" "$_cf" "$_cd" "$_cs" > {folder}/{CHECKS_PHASE}.json && '
         f"{_startup_post(facts, CHECKS_PHASE)} || true"
     )
 
@@ -631,7 +637,7 @@ def _prerequisite_check(facts: LaneFacts, kind: _Kind) -> str:
         return (f'for {var} in {shlex.join(names)}; do if {test} "${var}"; then {bits}="${{{bits}}}1"; '
                 f'else {bits}="${{{bits}}}0"; _missing "${var}"; fi; done')
 
-    checks = ["_ct= _cf= _cd=unchecked"] if receipt else []
+    checks = ["_ct= _cf= _cd=unchecked _cs=unknown"] if receipt else []
     if required.executables:
         checks.append(r'_exe() { _p=$(command -v "$1" 2>/dev/null) || return 1; '
                       r'case "$_p" in */*) [ -f "$_p" ] && [ -x "$_p" ] ;; *) return 1 ;; esac; }')
@@ -646,6 +652,8 @@ def _prerequisite_check(facts: LaneFacts, kind: _Kind) -> str:
         if "package.json" in required.boot_files:
             checks.append(r'_cd=absent; _nm=$(cd -P "$_w/node_modules" 2>/dev/null && pwd -P) && '
                           r'case "$_nm/" in "$_w/"*) _cd=present ;; esac')
+        if facts.required_setting is not None:
+            checks.append(f'_cs=false; [ -z "${{{facts.required_setting}:+x}}" ] || _cs=true')
         checks.append('_co=ok; [ -z "$names" ] || _co=blocked')
         checks.append(_checks_receipt(facts, kind))
     blocked = {

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -105,11 +107,11 @@ def _tools(tmp_path: Path, *, missing: str = "", broken: str = "") -> dict[str, 
 
 
 def _checkout(brief: str, clone: Path, tmp_path: Path, env: dict[str, str], url: str, shell: str = "sh",
-              worktree: str = "wt") -> subprocess.CompletedProcess[str]:
+              worktree: str = "wt", xtrace: bool = False) -> subprocess.CompletedProcess[str]:
     name, errexit, pipefail = SHELLS[shell]
     paths = {WORKTREE: tmp_path / worktree, SWARM: tmp_path / "swarm", UPLOADS: url}
     return run_script(brief_block(brief, "Exact commit"), clone, paths, env=env, shell=name, errexit=errexit,
-                      pipefail=pipefail, timeout=15)
+                      pipefail=pipefail, timeout=15, xtrace=xtrace)
 
 
 def _checks(hits: list) -> dict[str, object]:
@@ -596,3 +598,108 @@ def test_checks_state_never_changes_stage(tmp_path: Path) -> None:
             assert start_class(after) == before_start
             assert last_evidence_at(after) == before_last
             assert startup_evidence(after) == before_startup
+
+
+SETTING = "FACTORY_QA_TEST_REQUIRED_SETTING"
+SENTINEL = "s3ntinel-value $(touch pwned) `touch pwned` ' \" %s \\n -n ! ="
+
+
+def _setting_leaks(run: subprocess.CompletedProcess[str], hits: list, tmp_path: Path, *secrets: str) -> list[str]:
+    texts = [run.stdout, run.stderr, *(hit.body.decode() if isinstance(hit.body, bytes) else hit.body for hit in hits)]
+    texts += [path.read_text() for name in ("checks.json", "result.json") for path in tmp_path.rglob(name)]
+    return [secret for secret in secrets for text in texts if secret in text]
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_required_setting_configured_vs_absent_sentinel(tmp_path: Path, shell: str) -> None:
+    clone, _, head = _repo(tmp_path, _npm_project())
+    facts = _with_checks(_facts(head, NPM, required_setting=SETTING))
+    brief = render_qa_brief(facts, "claude-cloud")
+    assert brief == render_qa_brief(facts, "cursor-cloud")
+    cases = {"configured": ({SETTING: SENTINEL}, "", "true"), "empty": ({SETTING: ""}, "", "false"),
+             "unset": ({}, "", "false"), "configured-blocked": ({SETTING: SENTINEL}, "npx", "true")}
+    for (case, (setting, missing, expected)), traced in itertools.product(cases.items(), (False, True)):
+        root = tmp_path / f"{case}-traced" if traced else tmp_path / case
+        root.mkdir()
+        env = {**_tools(root, missing=missing), **setting, **({"SHELLOPTS": "xtrace"} if traced else {})}
+        with _telemetry_receiver() as (url, hits):
+            run = _checkout(brief, clone, root, env, url, shell, xtrace=traced)
+        checks = _checks(hits)
+        assert checks["setting"] == expected, case
+        assert checks["outcome"] == ("blocked" if missing else "ok")
+        assert (run.returncode != 0) == bool(missing), run.stdout + run.stderr
+        assert (root / "swarm/worker-1/result.json").exists() == bool(missing)
+        assert json.loads((root / "swarm/startup-1/checks.json").read_text()) == checks
+        assert _setting_leaks(run, hits, root, SETTING, "s3ntinel") == []
+        assert not (root / "wt/pwned").exists() and not (clone / "pwned").exists()
+        _no_tool_ran(root)
+
+
+def test_setting_unknown_without_trusted_check(tmp_path: Path) -> None:
+    assert LaneFacts.__dataclass_fields__["required_setting"].default is None
+    clone, _, head = _repo(tmp_path, _npm_project())
+    facts = _with_checks(_facts(head, NPM))
+    assert facts.required_setting is None
+    brief = render_qa_brief(facts, "claude-cloud")
+    assert SETTING not in brief
+    env = {**_tools(tmp_path), SETTING: SENTINEL}
+    with _telemetry_receiver() as (url, hits):
+        run = _checkout(brief, clone, tmp_path, env, url, "bash-errexit-pipefail")
+    assert run.returncode == 0, run.stderr
+    assert _checks(hits)["setting"] == "unknown"
+    assert _setting_leaks(run, hits, tmp_path, SETTING, "s3ntinel") == []
+
+    opted = replace(facts, required_setting=SETTING)
+    for dropped in (_with_checks(opted, checks=False), replace(opted, links=replace(opted.links, startup=())),
+                    _with_checks(_facts(head, QaLanePrerequisites((), ()), required_setting=SETTING), checks=False)):
+        assert SETTING not in render_qa_brief(dropped, "claude-cloud")
+
+
+UNSAFE_SETTINGS = (
+    "", "a", "foo", "Foo", "1FOO", "_FOO", "A" * 65, "FOO\n", "FOO\0", "ÄBC", "FOO;BAR", "$(FOO)", "`FOO`",
+    "FOO:-", "FOO=1", "FOO BAR", "$FOO", "FOO/BAR", "FOO-BAR", "FOO.BAR", 1, True, b"FOO", ["FOO"],
+    _StrSubclass("FOO"),
+)
+
+
+@pytest.mark.parametrize("name", UNSAFE_SETTINGS, ids=repr)
+def test_unsafe_setting_name_rejected(name: object) -> None:
+    for facts in (_with_checks(_facts("a" * 40, NPM)), QA_CASES[sorted(QA_CASES)[0]]):
+        with pytest.raises(BriefError, match="required_setting"):
+            render_qa_brief(replace(facts, required_setting=name), "claude-cloud")
+
+
+@pytest.mark.parametrize("name", ("A", "A" * 64, "FOO_1"))
+def test_safe_setting_names_accepted(name: str) -> None:
+    brief = render_qa_brief(_with_checks(_facts("a" * 40, NPM, required_setting=name)), "claude-cloud")
+    assert f'"${{{name}:+x}}"' in brief_block(brief, "Exact commit")
+
+
+FENCE = re.compile(r"^(`{4,})[^\n]*\n(.*?)\n\1$", re.M | re.S)
+ENUMERATION = re.compile(r"\b(env|printenv|export|declare|typeset|compgen|environ|set)\b")
+
+
+@pytest.mark.parametrize("shell", ("bash-errexit-pipefail", "sh"))
+def test_brief_never_enumerates_environment(tmp_path: Path, shell: str) -> None:
+    clone, _, head = _repo(tmp_path, _npm_project())
+    plain = _with_checks(_facts(head, NPM), heartbeat=True)
+    for facts in (plain, replace(plain, required_setting=SETTING)):
+        brief = render_qa_brief(facts, "claude-cloud")
+        assert not ENUMERATION.search(brief_block(brief, "Exact commit"))
+        code = "\n".join(match.group(2) for match in FENCE.finditer(brief))
+        assert {match.group(0) for match in re.finditer(r"\bset\b\s*\S*", code)} == {"set --"}
+        assert not re.search(r"\b(env|printenv|export|declare|typeset|compgen|environ)\b", code)
+
+    (tmp_path / "stubs").mkdir()
+    for name in ("env", "printenv"):
+        _tool(tmp_path / "stubs" / name)
+    env = _tools(tmp_path)
+    env.update(PATH=f"{tmp_path / 'stubs'}:{env['PATH']}", FACTORY_QA_TEST_CANARY="canary-value-7411",
+               **{SETTING: SENTINEL})
+    with _telemetry_receiver() as (url, hits):
+        run = _checkout(render_qa_brief(replace(plain, required_setting=SETTING), "claude-cloud"),
+                        clone, tmp_path, env, url, shell)
+    assert run.returncode == 0, run.stderr
+    assert _checks(hits)["setting"] == "true"
+    assert _setting_leaks(run, hits, tmp_path, "FACTORY_QA_TEST_CANARY", "canary-value-7411", SETTING, "s3ntinel") == []
+    _no_tool_ran(tmp_path)

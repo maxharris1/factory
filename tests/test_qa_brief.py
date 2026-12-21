@@ -235,11 +235,13 @@ def run_brief_block(
 def run_script(
     block: str, cwd: Path, paths: dict[str, Path], *, env: dict[str, str] = GIT_ENV, timeout: float = 20,
     errexit: bool = True, shell: str = "bash", pipefail: bool = False, pass_fds: tuple[int, ...] = (),
+    xtrace: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     for old, new in paths.items():
         block = block.replace(old, str(new))
     return subprocess.run(
-        [shell, *(["-e"] if errexit else []), *(["-o", "pipefail"] if pipefail else []), "-c", block],
+        [shell, *(["-e"] if errexit else []), *(["-o", "pipefail"] if pipefail else []),
+         *(["-x"] if xtrace else []), "-c", block],
         cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, pass_fds=pass_fds,
     )
 
