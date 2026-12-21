@@ -96,6 +96,7 @@ _HELP_OPTION_RE = re.compile(
     r"(?:,[ \t]*-[A-Za-z0-9])?"
     r"(?:(?:\t|[ ]{2,})(?P<desc>.*))?"
 )
+_HELP_LONG_FLAG_RE = re.compile(r"(?:-[A-Za-z0-9],[ \t]*)?(?=--)")
 _HELP_OPTIONS_HEADER_RE = re.compile(r"(?i)(?:(?:global|send|cloud send)[ \t]+)?(?:options|flags):")
 _STDIN_DESCRIPTION_RE = re.compile(
     r"(?i)(?:(?:the\s+)?(?:message|prompt)(?:\s+text)?(?:[.,;]\s*|\s+))?"
@@ -106,8 +107,8 @@ _STDIN_FLAG_DESCRIPTION_RE = re.compile(
     r"(?i)reads?\s+(?:the\s+)?(?:message|prompt)(?:\s+text)?\s+from\s+(?:stdin|standard\s+input)\.?"
 )
 _FLAG_DESCRIPTION_RE = re.compile(
-    r"(?i)(?:(?:(?:set|select|choose|use)\s+(?:the\s+)?)?(?:(?:output|reasoning|speed|effort)\s+)?"
-    r"(?:model|effort|speed|format|level|tier)(?:\s+to\s+(?:run|use))?|available)(?:\s+for\s+cloud\s+send)?\.?"
+    r"(?i)(?:(?:(?:set|select|choose|use)\s+(?:the\s+)?)?(?:(?:output|reasoning|response|speed|effort)\s+)?"
+    r"(?:model|effort|speed|format|level|tier)(?:\s+to\s+(?:run|use|request))?|available)(?:\s+for\s+cloud\s+send)?\.?"
 )
 _CLAP_TRAILER_RE = re.compile(r"\s*\[(?P<key>default|possible values): (?P<values>[^\[\]]*)\]\Z")
 _CHOICE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -520,32 +521,51 @@ def _requested_params(argv: tuple[str, ...]) -> dict[str, str]:
     return {argv[i][2:]: argv[i + 1] for i in range(len(argv) - 1) if argv[i] in ("--effort", "--speed")}
 
 
+def _row_columns(line: str, stripped: str) -> set[tuple[str, int]]:
+    """Columns a row shares with its siblings: its indent (legacy help) or its long flag (clap help)."""
+    start = len(line) - len(stripped)
+    indent = len(line[:start].expandtabs())
+    flag = _HELP_LONG_FLAG_RE.match(stripped)
+    # A short-only row still leaves room for "-x, " before the long-flag column.
+    long_column = len(line[: start + flag.end()].expandtabs()) if flag else indent + 4
+    return {("indent", indent), ("long", long_column)}
+
+
 def _parse_send_help(text: str, requested: Mapping[str, str]) -> SendCapabilities:
     descriptions: dict[str, list[str]] = {}
     takes_value: set[str] = set()
-    in_options = True
+    in_options = False
     active: list[str] | None = None
     active_indent = 0
+    columns: set[tuple[str, int]] = set()
     for raw_line in text.split("\n"):
         line = raw_line.rstrip(" \t\r")
         stripped = line.lstrip(" \t")
-        indent = len(line) - len(stripped)
         if not stripped:
-            active = None
             continue
+        indent = len(line[: len(line) - len(stripped)].expandtabs())
         if indent == 0 and not stripped.startswith("-"):
             active = None
+            columns = set()
             in_options = bool(_HELP_OPTIONS_HEADER_RE.fullmatch(stripped))
             continue
         if not in_options:
             continue
+        row_columns = _row_columns(line, stripped)
+        columns = columns or row_columns
         match = _HELP_OPTION_RE.fullmatch(stripped)
-        if match is None:
-            if active is not None and indent > active_indent:
+        if indent > max(column for _, column in columns) or (
+            match is None and active is not None and indent > active_indent
+        ):
+            if active is not None:
                 active.append(stripped)
-            else:
-                active = None
             continue
+        if match is None and stripped.startswith("-"):
+            active = None
+            continue
+        columns &= row_columns
+        if match is None or not columns:
+            return SendCapabilities(False, False, False)
         active = descriptions.setdefault(match.group("name"), [])
         active_indent = indent
         if match.group("arg"):

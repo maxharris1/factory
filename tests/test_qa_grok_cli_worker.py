@@ -1398,10 +1398,29 @@ def _contract_send(
     return lambda: sender.send(launch_plan, contract=contract, now=NOW)
 
 
+@pytest.mark.parametrize(
+    "live_help",
+    [
+        pytest.param(_send_help(_LEGACY_MESSAGE_ROW, _STDIN_ROW), id="aligned-long-flags"),
+        pytest.param(synthetic_compatible_contract_inputs(pin=_SEND_PIN).help.send, id="contract-help"),
+        pytest.param(
+            _send_help(
+                "      --hint <TEXT>\n          Hint text\n\n          --stdin  is described below\n\n",
+                "      --stdin\n          Read the message\n          from standard input\n\n",
+            ),
+            id="multiline-descriptions",
+        ),
+    ],
+)
 def test_sender_contract_send_uses_stdin_only(
-    git_fixture: CheckoutSpec, profile_fixture: ChildProfile, fake_cli: _FakeCli, work_root: Path, no_rest: None
+    live_help: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    no_rest: None,
 ) -> None:
-    fake_cli.configure({"help": _send_help(_LEGACY_MESSAGE_ROW, _STDIN_ROW), "stdout": json.dumps(_SEND_REPLY)})
+    fake_cli.configure({"help": live_help, "stdout": json.dumps(_SEND_REPLY)})
     send = _contract_send(fake_cli, work_root, git_fixture, profile_fixture, _compatible_contract())
 
     assert send() == Launched(agent_id=_SEND_REPLY["id"], url=_SEND_REPLY["url"])
@@ -1433,6 +1452,37 @@ def test_sender_contract_send_uses_stdin_only(
             id="stdin-possible-values",
         ),
         pytest.param((), id="no-stdin-row"),
+        pytest.param(
+            (
+                "      --hint <TEXT>        Unsupported options:\n",
+                " " * 27 + "--stdin  Read the message from standard input\n",
+            ),
+            id="stdin-in-wrapped-description",
+        ),
+        pytest.param(
+            ("      --hint <TEXT>\n          Unsupported options:\n\n          --stdin  Read the message from stdin\n",),
+            id="stdin-in-later-paragraph",
+        ),
+        pytest.param(
+            ("      --hint\tUnsupported options:\n", "\t\t--stdin  Read the message from standard input\n"),
+            id="stdin-in-tabbed-description",
+        ),
+        pytest.param(
+            ("  -x <TEXT>  Unsupported options:\n", " " * 13 + "--stdin  Read the message from standard input\n"),
+            id="stdin-in-short-only-description",
+        ),
+        pytest.param(("  Examples:\n", _STDIN_ROW), id="stdin-under-indented-heading"),
+        pytest.param(
+            (
+                "      --stdin\n          Read the message from standard input\n\n"
+                "          [possible values: true, false]\n",
+            ),
+            id="stdin-possible-values-after-blank",
+        ),
+        pytest.param(
+            ("      --stdin\n          Read the message from standard input\n\n          Not supported here.\n",),
+            id="stdin-restricted-after-blank",
+        ),
     ],
 )
 def test_sender_contract_send_refuses_without_live_stdin(
@@ -1453,6 +1503,73 @@ def test_sender_contract_send_refuses_without_live_stdin(
     assert len(fake_cli.probes()) == 1
     assert fake_cli.invocations() == [] and fake_cli.reads() == []
     assert list((work_root / "lanes").glob("*.json")) == []
+
+
+@pytest.mark.parametrize(
+    "live_help",
+    [
+        pytest.param(
+            "  --stdin  Read the message from standard input\n" + _send_help(), id="stdin-before-options-header"
+        ),
+        pytest.param(
+            "Usage: grok cloud send [options]\n\nOptions:\n"
+            "  -x <text>  unsupported options:\n"
+            "             --stdin  read message from stdin\n"
+            "             --model <model>  model to request\n"
+            "             --format <format>  output format\n",
+            id="flags-in-first-row-description",
+        ),
+        pytest.param(
+            synthetic_compatible_contract_inputs().help.send.replace("  --stdin ", "      --stdin "),
+            id="stdin-off-the-row-column",
+        ),
+    ],
+)
+def test_sender_contract_send_refuses_undeclared_live_stdin(
+    live_help: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    no_rest: None,
+) -> None:
+    fake_cli.configure({"help": live_help})
+    sender = GrokCliSender(_config(fake_cli.binary, work_root))
+    launch_plan = _plan(git_fixture, profile_fixture, PinRequest("grok-4.7"), brief=_SEND_MARKER)
+
+    with pytest.raises(LaunchFailed, match="^grok-send-private-delivery-unavailable$"):
+        sender.send(launch_plan, contract=_compatible_contract(), now=NOW)
+
+    assert len(fake_cli.probes()) == 1 and fake_cli.invocations() == []
+    assert list((work_root / "lanes").glob("*.json")) == []
+
+
+@pytest.mark.parametrize(
+    ("row", "replacement"),
+    [
+        pytest.param("model to request", "model to request for local runs", id="model-qualified"),
+        pytest.param("response speed", "response speed is ignored", id="speed-ignored"),
+        pytest.param("response speed", "response speed [possible values: slow, normal]", id="speed-value-unavailable"),
+    ],
+)
+def test_sender_contract_send_refuses_restricted_contract_help(
+    row: str,
+    replacement: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    no_rest: None,
+) -> None:
+    contract_help = synthetic_compatible_contract_inputs(pin=_SEND_PIN).help.send
+    assert contract_help.count(row) == 1
+    fake_cli.configure({"help": contract_help.replace(row, replacement)})
+    send = _contract_send(fake_cli, work_root, git_fixture, profile_fixture, _compatible_contract())
+
+    with pytest.raises(LaunchFailed, match="^grok-send-send-flags-unavailable$"):
+        send()
+
+    assert len(fake_cli.probes()) == 1 and fake_cli.invocations() == []
 
 
 @pytest.mark.parametrize(
