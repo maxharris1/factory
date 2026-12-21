@@ -1162,6 +1162,235 @@ def test_negative_matrix_new_release_and_ambiguous_help_stay_unverified() -> Non
     assert verified_v26.launch_authorized is False
 
 
+def test_negative_matrix_empty_evidence_for_new_release_stays_unverified() -> None:
+    pinned = grok_cli_2_0_25_help()
+    no_format = _drop("get", "--format")(pinned)
+    new_no_caps = replace(no_format, cli_version="2.0.26")
+    new_with_format = replace(pinned, cli_version="2.0.26")
+    new_malformed = replace(no_format, cli_version="2.0.26", send="broken help\n")
+
+    for fixtures, proof, expected_ver in (
+        (new_no_caps, None, None),
+        (new_no_caps, CapabilityEvidence("2.0.26"), None),
+        (new_no_caps, CapabilityEvidence("2.0.26"), "2.0.26"),
+        (new_with_format, CapabilityEvidence("2.0.26"), None),
+        (new_malformed, CapabilityEvidence("2.0.26"), None),
+        (
+            new_no_caps,
+            CapabilityEvidence("2.0.26", paging=PagingEvidence("2.0.26", False, "weak-method")),
+            None,
+        ),
+        (
+            new_no_caps,
+            CapabilityEvidence(
+                "2.0.26",
+                remote_terminal_confirmation=RemoteTerminalEvidence(
+                    "2.0.26", False, "remote-terminal-state-probe", "list"
+                ),
+            ),
+            None,
+        ),
+        (
+            new_no_caps,
+            CapabilityEvidence(
+                "2.0.26",
+                private_delivery=SafeReplyEvidence(  # type: ignore[arg-type]
+                    "2.0.26", False, "structured-format-schema-probe"
+                ),
+            ),
+            None,
+        ),
+    ):
+        decision = evaluate_contract(fixtures, _request(), proof, expected_cli_version=expected_ver)
+        assert decision.status == "unverified"
+        assert "unverified-release" in decision.reasons
+        assert decision.launch_authorized is False
+
+    for valid_new_proof in (
+        CapabilityEvidence(
+            "2.0.26",
+            safe_reply_interpretation=SafeReplyEvidence("2.0.26", False, "structured-format-schema-probe"),
+        ),
+        CapabilityEvidence(
+            "2.0.26",
+            remote_terminal_confirmation=RemoteTerminalEvidence("2.0.26", False, "remote-terminal-state-probe", "stop"),
+        ),
+    ):
+        verified_missing = evaluate_contract(new_no_caps, _request(), valid_new_proof)
+        assert verified_missing.status == "incompatible"
+        assert "unverified-release" not in verified_missing.reasons
+        assert "incomplete-proof" not in verified_missing.reasons
+        assert verified_missing.launch_authorized is False
+
+    verified_format_only = evaluate_contract(
+        new_with_format,
+        _request(),
+        CapabilityEvidence(
+            "2.0.26",
+            safe_reply_interpretation=SafeReplyEvidence("2.0.26", True, "structured-format-schema-probe"),
+        ),
+    )
+    assert verified_format_only.status == "incompatible"
+    assert "unverified-release" not in verified_format_only.reasons
+    assert "incomplete-proof" not in verified_format_only.reasons
+
+    pinned_empty = evaluate_contract(no_format, _request(), CapabilityEvidence("2.0.25"))
+    assert pinned_empty.status == "incompatible"
+    assert "unverified-release" not in pinned_empty.reasons
+
+
+def test_negative_matrix_negative_evidence_validates_target() -> None:
+    pinned = grok_cli_2_0_25_help()
+    no_format = _drop("get", "--format")(pinned)
+    v = pinned.cli_version
+    valid_reply = SafeReplyEvidence(v, True, "structured-format-schema-probe")
+
+    bad_negative_cases: tuple[tuple[HelpFixtures, CapabilityEvidence, str], ...] = (
+        (
+            pinned,
+            CapabilityEvidence(
+                v,
+                remote_terminal_confirmation=RemoteTerminalEvidence(v, False, "remote-terminal-state-probe", "list"),
+                safe_reply_interpretation=valid_reply,
+            ),
+            "unproved-remote-terminal-confirmation",
+        ),
+        (
+            pinned,
+            CapabilityEvidence(
+                v,
+                remote_terminal_confirmation=RemoteTerminalEvidence(
+                    v, False, "remote-terminal-state-probe", ["stop"]  # type: ignore[arg-type]
+                ),
+                safe_reply_interpretation=valid_reply,
+            ),
+            "unproved-remote-terminal-confirmation",
+        ),
+        (
+            no_format,
+            CapabilityEvidence(
+                v,
+                safe_reply_interpretation=SafeReplyEvidence(
+                    v, False, "structured-format-schema-probe", format_flag="--model"
+                ),
+            ),
+            "unproved-safe-reply-interpretation",
+        ),
+        (
+            no_format,
+            CapabilityEvidence(
+                v,
+                safe_reply_interpretation=SafeReplyEvidence(
+                    v, False, "structured-format-schema-probe", format_flag=["--format"]  # type: ignore[arg-type]
+                ),
+            ),
+            "unproved-safe-reply-interpretation",
+        ),
+        (
+            pinned,
+            CapabilityEvidence(
+                v,
+                safe_reply_interpretation=valid_reply,
+                paging=PagingEvidence(v, False, "cursor-exhaustion-probe", cursor_flag="--limit"),
+            ),
+            "unsupported-paging",
+        ),
+        (
+            pinned,
+            CapabilityEvidence(
+                v,
+                safe_reply_interpretation=valid_reply,
+                paging=PagingEvidence(
+                    v, False, "cursor-exhaustion-probe", cursor_flag=["--cursor"]  # type: ignore[arg-type]
+                ),
+            ),
+            "unsupported-paging",
+        ),
+        (
+            pinned,
+            CapabilityEvidence(
+                v,
+                private_delivery=PrivateDeliveryEvidence(v, False, "stdin-isolation-probe", flag="--model"),
+                safe_reply_interpretation=valid_reply,
+            ),
+            "unproved-private-input",
+        ),
+        (
+            pinned,
+            CapabilityEvidence(
+                v,
+                private_delivery=PrivateDeliveryEvidence(
+                    v, False, "stdin-isolation-probe", flag="--stdin", dash_message_parsed=True
+                ),
+                safe_reply_interpretation=valid_reply,
+            ),
+            "unproved-private-input",
+        ),
+    )
+    for fixtures, proof, token in bad_negative_cases:
+        matrix = capability_matrix(fixtures)
+        assert matrix is not None
+        assert verify_capability_evidence(fixtures, matrix, proof) == tuple(sorted({"incomplete-proof", token}))
+        decision = evaluate_contract(fixtures, _request(), proof)
+        assert decision.status == "unverified"
+        assert {"incomplete-proof", token} <= set(decision.reasons)
+        assert decision.launch_authorized is False
+
+    valid_negative_cases: tuple[tuple[HelpFixtures, CapabilityEvidence], ...] = (
+        (
+            pinned,
+            CapabilityEvidence(
+                v,
+                remote_terminal_confirmation=RemoteTerminalEvidence(v, False, "remote-terminal-state-probe", "stop"),
+                safe_reply_interpretation=valid_reply,
+            ),
+        ),
+        (
+            pinned,
+            CapabilityEvidence(
+                v,
+                remote_terminal_confirmation=RemoteTerminalEvidence(v, False, "remote-terminal-state-probe", "cancel"),
+                safe_reply_interpretation=valid_reply,
+            ),
+        ),
+        (
+            no_format,
+            CapabilityEvidence(
+                v,
+                safe_reply_interpretation=SafeReplyEvidence(
+                    v, False, "structured-format-schema-probe", format_flag="--format"
+                ),
+            ),
+        ),
+        (
+            pinned,
+            CapabilityEvidence(
+                v,
+                safe_reply_interpretation=valid_reply,
+                paging=PagingEvidence(v, False, "cursor-exhaustion-probe", cursor_flag="--cursor"),
+            ),
+        ),
+        (
+            pinned,
+            CapabilityEvidence(
+                v,
+                private_delivery=PrivateDeliveryEvidence(
+                    v, False, "stdin-isolation-probe", flag="--stdin", dash_message_parsed=False
+                ),
+                safe_reply_interpretation=valid_reply,
+            ),
+        ),
+    )
+    for fixtures, proof in valid_negative_cases:
+        matrix = capability_matrix(fixtures)
+        assert matrix is not None
+        assert verify_capability_evidence(fixtures, matrix, proof) == ()
+        decision = evaluate_contract(fixtures, _request(), proof)
+        assert decision.status == "incompatible"
+        assert "incomplete-proof" not in decision.reasons
+        assert decision.launch_authorized is False
+
+
 def test_negative_matrix_zero_raw_provider_material(
     capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
 ) -> None:
