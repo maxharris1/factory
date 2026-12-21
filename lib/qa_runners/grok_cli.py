@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 
 from lib.qa_runners import Lane
+from lib.qa_runners.grok_cli_accounts import EXCLUSION_CODES, REASONS, Candidate, TrustedEvidence
 from lib.qa_runners.grok_cli_contract import (
     PINNED_CLI_VERSION,
     CapabilityEvidence,
@@ -10,13 +13,45 @@ from lib.qa_runners.grok_cli_contract import (
     CommandRequest,
     ContractDecision,
     HelpFixtures,
+    ListingObservation,
+    WorkerConsumerDecision,
     capability_matrix,
     evaluate_contract,
 )
 from lib.qa_runners.grok_cli_help import capability_matrix_from_help
-from lib.qa_runners.grok_cli_plan import SUPPORTED_CLI_PARAMS, PinRequest, Refusal
+from lib.qa_runners.grok_cli_plan import SUPPORTED_CLI_PARAMS, CheckoutSpec, LaunchPlan, PinRequest, Refusal
+from lib.qa_runners.pool import AccountStateReader
+from lib.qa_trial_profiles import ExecutionReceipt
+from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 
-__all__ = ["evaluate_versioned_contract", "resolve_pin"]
+__all__ = [
+    "BillingProof",
+    "FIRST_MISSING_PROOF_ORDER",
+    "OneSendRecoveryProof",
+    "PrivateCollectionProof",
+    "ProductionOptIn",
+    "ProductionProofBundle",
+    "ProofScope",
+    "READINESS_REFUSAL_CODES",
+    "ReadinessDecision",
+    "ServedProfileProof",
+    "UnattendedCancellationProof",
+    "evaluate_versioned_contract",
+    "resolve_pin",
+]
+
+FIRST_MISSING_PROOF_ORDER: tuple[str, ...] = (
+    "trusted-opt-in", "explicit-grok-pin", "cli-contract", "revision-and-environment",
+    "included-only-protection", "settled-zero-paid-billing", "served-grok-profile",
+    "private-collection", "one-send-recovery", "unattended-cancellation",
+)
+READINESS_REFUSAL_CODES: frozenset[str] = EXCLUSION_CODES | REASONS | frozenset({
+    "opt-in-disabled", "pilot-pass-only", "invalid-opt-in", "invalid-clock",
+    "contract-unverified", "contract-incompatible", "lane-commits-mismatch", "plan-drift",
+    "missing-proof", "scope-mismatch", "stale-proof", "billing-not-settled-zero",
+    "profile-not-qualified", "collection-unverified", "recovery-unverified",
+    "absence-unproved", "cancellation-unverified", "consumer-gate-refused",
+})
 
 # Copies of the grok_cli_plan pin rules: lib/ may not add private cross-module imports.
 _AUTO_SEGMENTS = frozenset({"auto", "default", "latest"})
@@ -130,3 +165,122 @@ def evaluate_versioned_contract(
         else:
             help_fixtures = _canonical_legacy_help(matrix)
     return evaluate_contract(help_fixtures, request, evidence, expected_cli_version=expected_cli_version)
+
+
+@dataclass(frozen=True, repr=False)
+class ProofScope:
+    account: str
+    head: str
+    environment_fingerprint: str
+    recorded_at: int
+
+
+@dataclass(frozen=True, repr=False)
+class BillingProof(ProofScope):
+    final: bool
+    category: str
+    paid_credit_debit: int
+    new_charges: int
+
+
+@dataclass(frozen=True, repr=False)
+class ServedProfileProof(ProofScope):
+    attempt_id: str
+    started_at: int | float
+    receipts: tuple[ExecutionReceipt, ...]
+
+
+@dataclass(frozen=True, repr=False)
+class PrivateCollectionProof(ProofScope):
+    archive_sha256: str
+    retained_archive_sha256: str
+    summary_verified: bool
+    private_export_verified: bool
+
+
+@dataclass(frozen=True, repr=False)
+class OneSendRecoveryProof(ProofScope):
+    duplicate_send: bool
+    auto_retry: bool
+    reconcile_verified: bool
+    listing: ListingObservation
+
+
+@dataclass(frozen=True, repr=False)
+class UnattendedCancellationProof(ProofScope):
+    unattended_stop_verified: bool
+    remote_terminal_confirmed: bool
+    attended_only: bool
+
+
+@dataclass(frozen=True, repr=False)
+class ProductionProofBundle:
+    billing: BillingProof | None = None
+    served_profile: ServedProfileProof | None = None
+    private_collection: PrivateCollectionProof | None = None
+    one_send_recovery: OneSendRecoveryProof | None = None
+    unattended_cancellation: UnattendedCancellationProof | None = None
+    pilot_report: object = None
+
+
+@dataclass(frozen=True, repr=False)
+class ProductionOptIn:
+    enabled: bool
+    approved_models: frozenset[str]
+    cli_version: str
+    help_fixtures: HelpFixtures
+    candidates: Sequence[Candidate]
+    checkout: CheckoutSpec | None
+    environ: Mapping[str, str] | None
+    evidence: TrustedEvidence | None
+    states: AccountStateReader | None
+    operator_pin: PinRequest | None = None
+    capability_evidence: CapabilityEvidence | None = None
+    proof_bundle: ProductionProofBundle | None = None
+    max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS
+
+
+def _is_explicit_pin(pin: object) -> bool:
+    return (
+        type(pin) is PinRequest
+        and type(pin.model) is str
+        and _validate_model(pin.model, frozenset({pin.model})) is None
+        and all(value is None or _valid_param_value(value) for value in (pin.effort, pin.speed))
+    )
+
+
+@dataclass(frozen=True)
+class ReadinessDecision:
+    """Whether a lane may use the production transport. It never sends or registers anything."""
+
+    allowed: bool
+    first_missing_proof: str | None = None
+    refusal_code: str | None = None
+    resolved_pin: PinRequest | None = None
+    contract_decision: ContractDecision | None = None
+    consumer_decision: WorkerConsumerDecision | None = None
+    launch_plan: LaunchPlan | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        contract, consumer = self.contract_decision, self.consumer_decision
+        if (
+            type(self.allowed) is not bool
+            or (self.resolved_pin is not None and not _is_explicit_pin(self.resolved_pin))
+            or type(contract) not in (ContractDecision, type(None))
+            or type(consumer) not in (WorkerConsumerDecision, type(None))
+        ):
+            raise ValueError("a readiness decision holds a field outside its closed types")
+        if self.allowed:
+            if self.first_missing_proof is not None or self.refusal_code is not None or self.resolved_pin is None:
+                raise ValueError("an allowed decision requires a resolved pin and no missing proof or refusal code")
+            if contract is None or contract.status != "compatible":
+                raise ValueError("an allowed decision requires a compatible contract decision")
+            if consumer is None or not consumer.ready_for_launch_gate or type(self.launch_plan) is not LaunchPlan:
+                raise ValueError("an allowed decision requires a ready consumer decision and a launch plan")
+            return
+        if type(self.first_missing_proof) is not str or self.first_missing_proof not in FIRST_MISSING_PROOF_ORDER:
+            raise ValueError("a refused decision requires a first missing proof from the closed order")
+        if type(self.refusal_code) is not str or self.refusal_code not in READINESS_REFUSAL_CODES:
+            raise ValueError("a refused decision requires a refusal code from the closed vocabulary")
+        if self.launch_plan is not None:
+            raise ValueError("a refused decision cannot carry a launch plan")
