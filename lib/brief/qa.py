@@ -728,10 +728,10 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
             'if($1==c)m=$3" "$2}END{for(i=1;i<=NR;i++)if(m!=""&&k[i]==m&&p[i]!=c)o=o" "p[i];print o}\'; }',
             "answers() {",
             'p=$R/probe; [ -p "$p" -a -r "$p" -a -w "$p" -a -r "$R/req" ] && '
-            'exec 5>|"$R/answer" && [ -r "$R/answer" ] || die',
+            'command exec 5>|"$R/answer" && [ -r "$R/answer" ] || die',
             "bash -c 'exec 3<>\"/dev/tcp/$1/$2\" && cat >&3 && exec cat <&3' dial "
             f'{shlex.quote(parts.hostname)} {port} <"$p" >&5 2>/dev/null & c=$!; exec 5>&-',
-            'exec 4>"$p" || { kill "$c" 2>&-; die; }; O=; i=0',
+            'command exec 4>"$p" || { kill "$c" 2>&-; die; }; O=; i=0',
             'while [ $i -lt 20 ] && kill -0 "$c" 2>&-; do '
             'O=$(served "$c"); i=$((i+1)); case "$O " in " "|*" 0 "*) sleep 0.1 ;; *) break ;; esac; done',
             'cat "$R/req" >&4 2>/dev/null || :; exec 4>&-',
@@ -761,14 +761,14 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
     return "\n".join((
         "(",
         f'S={_startup_folder(facts)}; W={owner}{unowned_var}; P=; mkdir -p "$S" || exit 1',
-        'stop() { for s in TERM 0 0 0 KILL; do kill -$s -$1 2>&- || return 0; '
-        '[ $s = KILL ] || sleep 0.2; done; }',
-        'die() { [ -n "$P" ] && stop "$P"; exit 1; }',
+        'stop() { [ -z "$P" ] || [ "$1" != "$P" ] || kill -0 -$1 2>&- || kill -KILL $1 2>&- || :; '
+        'for s in TERM 0 0 0 KILL; do kill -$s -$1 2>&- || return 0; [ $s = KILL ] || sleep 0.2; done; }',
+        'die() { [ -z "$P" ] || stop "$P"; exit 1; }',
         *boot_fn,
         *probe,
         'if [ -f "$S/owner" ] && [ "$(head -n 1 "$S/owner")" = "$W" ]; then',
         f'if {healthy}; then echo "boot_seconds=0 (reused the instance this lane started)"; exit 0; fi',
-        'stop "$(sed -n 2p "$S/owner")"; : >|"$S/owner" || exit 1; sleep 1',
+        'stop "$(sed -n 2p "$S/owner")"; true >|"$S/owner" || exit 1; sleep 1',
         "fi",
         *((f"if answers; then echo {shlex.quote(stranger)} >&2;{stranger_refusal} exit 1; fi",) if loopback else ()),
         "T=$(date +%s)",
@@ -778,23 +778,23 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
         f'launch sh -c {shlex.quote(lane.boot)} </dev/null >|"$S/boot.log" 2>&1 &',
         "P=$!",
         f"( trap 'kill $w 2>&- || :' TERM; sleep {max(BOOT_WAIT_SECONDS - 2, BOOT_WAIT_SECONDS / 2):g} & w=$!; "
-        "wait $w && { kill -0 -$P 2>&- || kill -KILL $P 2>&-; stop $P; } ) &",
+        "wait $w && stop $P ) &",
         "G=$!",
         'expired() { { kill $G; wait $G; } 2>&- || return 0; '
         f'echo "no answer within {BOOT_WAIT_SECONDS} seconds:" >&2; tail -n 20 "$S/boot.log" >&2; exit 1; }}',
         "trap expired EXIT",
         "while :; do",
         *((
-            'if answers; then ours "$P" && break; stop "$P"; echo "$U" >&2; exit 1; fi',
+            'if answers; then ours "$P" && break; echo "$U" >&2; die; fi',
         ) if loopback else ("if answers; then break; fi",)),
         'if ! kill -0 "$P" 2>&-; then',
         'if wait "$P"; then',
         *((
-            'if answers && ! ours "$P"; then echo "$U" >&2; exit 1; fi',
+            'if answers && ! ours "$P"; then echo "$U" >&2; die; fi',
         ) if loopback else ()),
         "break",
         "fi",
-        'expired; echo "the boot command failed:" >&2; tail -n 20 "$S/boot.log" >&2; exit 1',
+        'expired; stop "$P"; echo "the boot command failed:" >&2; tail -n 20 "$S/boot.log" >&2; exit 1',
         "fi",
         "sleep 1",
         "done",

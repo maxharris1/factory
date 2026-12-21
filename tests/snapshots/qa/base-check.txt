@@ -26,8 +26,8 @@ Run this block in the second worktree. It starts the boot command in the backgro
 ````
 (
 S=/tmp/swarm-42/startup-3; W='qa-run-7 3 1 9b8a7c6d5e4f3021fedcba9876543210abcdef01'; U='something this lane did not start answers at http://127.0.0.1:8080'; P=; mkdir -p "$S" || exit 1
-stop() { for s in TERM 0 0 0 KILL; do kill -$s -$1 2>&- || return 0; [ $s = KILL ] || sleep 0.2; done; }
-die() { [ -n "$P" ] && stop "$P"; exit 1; }
+stop() { [ -z "$P" ] || [ "$1" != "$P" ] || kill -0 -$1 2>&- || kill -KILL $1 2>&- || :; for s in TERM 0 0 0 KILL; do kill -$s -$1 2>&- || return 0; [ $s = KILL ] || sleep 0.2; done; }
+die() { [ -z "$P" ] || stop "$P"; exit 1; }
 A=/tmp/swarm-42/probe-qa-run-7-3-1; mkdir -p "$A" || exit 1; n=0
 until mkdir "$A/$n" 2>/dev/null; do n=$((n+1)); [ $n -lt 8 ] || { echo "probe slots full: $A" >&2; exit 1; }; done
 R=$A/$n; mkfifo "$R/probe" && printf '%s\r\n' 'GET / HTTP/1.0' 'Host: 127.0.0.1:8080' 'Connection: close' '' >|"$R/req" || exit 1
@@ -37,9 +37,9 @@ else lsof -nP -iTCP:8080 -sTCP:ESTABLISHED -Fpn 2>/dev/null | awk '/^p/{p=substr
 }
 served() { conns | awk -v c="$1" '{gsub(/\[|\]|::ffff:/,"");k[NR]=$2" "$3;p[NR]=$1;if($1==c)m=$3" "$2}END{for(i=1;i<=NR;i++)if(m!=""&&k[i]==m&&p[i]!=c)o=o" "p[i];print o}'; }
 answers() {
-p=$R/probe; [ -p "$p" -a -r "$p" -a -w "$p" -a -r "$R/req" ] && exec 5>|"$R/answer" && [ -r "$R/answer" ] || die
+p=$R/probe; [ -p "$p" -a -r "$p" -a -w "$p" -a -r "$R/req" ] && command exec 5>|"$R/answer" && [ -r "$R/answer" ] || die
 bash -c 'exec 3<>"/dev/tcp/$1/$2" && cat >&3 && exec cat <&3' dial 127.0.0.1 8080 <"$p" >&5 2>/dev/null & c=$!; exec 5>&-
-exec 4>"$p" || { kill "$c" 2>&-; die; }; O=; i=0
+command exec 4>"$p" || { kill "$c" 2>&-; die; }; O=; i=0
 while [ $i -lt 20 ] && kill -0 "$c" 2>&-; do O=$(served "$c"); i=$((i+1)); case "$O " in " "|*" 0 "*) sleep 0.1 ;; *) break ;; esac; done
 cat "$R/req" >&4 2>/dev/null || :; exec 4>&-
 r=1; i=0; while [ $i -lt 50 ]; do
@@ -55,25 +55,25 @@ started() { t=$1 q=$2; while [ "${q:-1}" -gt 1 ]; do [ "$q" = "$t" ] && return 0
 ours() { n=; for q in $O; do started "$1" "$q" || return 1; n=1; done; [ -n "$n" ]; }
 if [ -f "$S/owner" ] && [ "$(head -n 1 "$S/owner")" = "$W" ]; then
 if answers && ours "$(sed -n 2p "$S/owner")" && sh -c 'bash scripts/qa/doctor.sh' && sh -c 'curl --fail http://127.0.0.1:8080/health'; then echo "boot_seconds=0 (reused the instance this lane started)"; exit 0; fi
-stop "$(sed -n 2p "$S/owner")"; : >|"$S/owner" || exit 1; sleep 1
+stop "$(sed -n 2p "$S/owner")"; true >|"$S/owner" || exit 1; sleep 1
 fi
 if answers; then echo 'something this lane did not start already answers at http://127.0.0.1:8080' >&2; exit 1; fi
 T=$(date +%s)
 launch() { command -v setsid >/dev/null && exec setsid "$@"; exec perl -e 'setpgrp; exec @ARGV' "$@"; }
 launch sh -c 'bash scripts/qa/boot-lane.sh' </dev/null >|"$S/boot.log" 2>&1 &
 P=$!
-( trap 'kill $w 2>&- || :' TERM; sleep 178 & w=$!; wait $w && { kill -0 -$P 2>&- || kill -KILL $P 2>&-; stop $P; } ) &
+( trap 'kill $w 2>&- || :' TERM; sleep 178 & w=$!; wait $w && stop $P ) &
 G=$!
 expired() { { kill $G; wait $G; } 2>&- || return 0; echo "no answer within 180 seconds:" >&2; tail -n 20 "$S/boot.log" >&2; exit 1; }
 trap expired EXIT
 while :; do
-if answers; then ours "$P" && break; stop "$P"; echo "$U" >&2; exit 1; fi
+if answers; then ours "$P" && break; echo "$U" >&2; die; fi
 if ! kill -0 "$P" 2>&-; then
 if wait "$P"; then
-if answers && ! ours "$P"; then echo "$U" >&2; exit 1; fi
+if answers && ! ours "$P"; then echo "$U" >&2; die; fi
 break
 fi
-expired; echo "the boot command failed:" >&2; tail -n 20 "$S/boot.log" >&2; exit 1
+expired; stop "$P"; echo "the boot command failed:" >&2; tail -n 20 "$S/boot.log" >&2; exit 1
 fi
 sleep 1
 done
