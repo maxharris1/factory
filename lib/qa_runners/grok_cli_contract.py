@@ -120,12 +120,13 @@ class CapabilityEvidence:
     paging: PagingEvidence | None = None
 
 
-_EVIDENCE_RECORD_TYPES = (
-    PrivateDeliveryEvidence,
-    RemoteTerminalEvidence,
-    SafeReplyEvidence,
-    PagingEvidence,
+_EVIDENCE_SLOTS: tuple[tuple[str, type[Any]], ...] = (
+    ("private_delivery", PrivateDeliveryEvidence),
+    ("remote_terminal_confirmation", RemoteTerminalEvidence),
+    ("safe_reply_interpretation", SafeReplyEvidence),
+    ("paging", PagingEvidence),
 )
+_EVIDENCE_RECORD_TYPES = tuple(record_type for _, record_type in _EVIDENCE_SLOTS)
 
 
 @dataclass(frozen=True)
@@ -405,6 +406,7 @@ def verify_capability_evidence(
 
     help_version = help.cli_version
     help_version_valid = _valid_cli_version(help_version)
+    is_pinned = help_version_valid and help_version == PINNED_CLI_VERSION
     if not help_version_valid:
         reasons.add("unverified-release")
     if expected_cli_version is not None and not _version_matches(
@@ -414,38 +416,30 @@ def verify_capability_evidence(
 
     valid_evidence: CapabilityEvidence | None = None
     if evidence is None:
-        if not help_version_valid or help_version != PINNED_CLI_VERSION:
+        if not is_pinned:
             reasons.add("unverified-release")
     elif type(evidence) is CapabilityEvidence:
         valid_evidence = evidence
         if not _version_matches(evidence.cli_version, help_version, help_version_valid):
             reasons.add("unverified-release")
-        for sub in (
-            evidence.private_delivery,
-            evidence.remote_terminal_confirmation,
-            evidence.safe_reply_interpretation,
-            evidence.paging,
-        ):
+        has_typed_slot = False
+        for slot, expected_type in _EVIDENCE_SLOTS:
+            sub = getattr(evidence, slot)
+            if type(sub) is expected_type:
+                has_typed_slot = True
             if type(sub) in _EVIDENCE_RECORD_TYPES and not _version_matches(
                 sub.cli_version, help_version, help_version_valid
             ):
                 reasons.add("unverified-release")
+        if not is_pinned and not has_typed_slot:
+            reasons.add("unverified-release")
     else:
         reasons.add("incomplete-proof")
-        if not help_version_valid or help_version != PINNED_CLI_VERSION:
+        if not is_pinned:
             reasons.add("unverified-release")
 
     if not isinstance(matrix, CapabilityMatrix):
         return tuple(sorted(reasons))
-
-    private_record = None if valid_evidence is None else valid_evidence.private_delivery
-    if type(private_record) is PrivateDeliveryEvidence and (
-        private_record.dash_message_parsed is not False
-        or type(private_record.flag) is not str
-        or private_record.flag != "--stdin"
-    ):
-        reasons.add("incomplete-proof")
-        reasons.add("unproved-private-input")
 
     safe_reply_declared = (
         "--format" in matrix.send_value_flags
@@ -453,13 +447,21 @@ def verify_capability_evidence(
         and "--format" in matrix.list_value_flags
     )
     stop_allowed = _STOP_SUBCOMMANDS & matrix.subcommands
-    checks: tuple[tuple[bool, object, type[Any], frozenset[str], Callable[[Any], bool], str], ...] = (
+    private_target: Callable[[Any], bool] = (
+        lambda r: type(r.flag) is str and r.flag == "--stdin" and r.dash_message_parsed is False
+    )
+    format_target: Callable[[Any], bool] = lambda r: type(r.format_flag) is str and r.format_flag == "--format"
+    cursor_target: Callable[[Any], bool] = lambda r: type(r.cursor_flag) is str and r.cursor_flag == "--cursor"
+    checks: tuple[
+        tuple[bool, object, type[Any], frozenset[str], Callable[[Any], bool], Callable[[Any], bool], str], ...
+    ] = (
         (
             matrix.private_input_channel,
-            private_record,
+            None if valid_evidence is None else valid_evidence.private_delivery,
             PrivateDeliveryEvidence,
             PRIVATE_DELIVERY_METHODS,
-            lambda r: type(r.flag) is str and r.flag == "--stdin" and r.dash_message_parsed is False,
+            private_target,
+            private_target,
             "unproved-private-input",
         ),
         (
@@ -468,6 +470,7 @@ def verify_capability_evidence(
             RemoteTerminalEvidence,
             REMOTE_TERMINAL_METHODS,
             lambda r: type(r.stop_subcommand) is str and r.stop_subcommand in stop_allowed,
+            lambda r: type(r.stop_subcommand) is str and r.stop_subcommand in _STOP_SUBCOMMANDS,
             "unproved-remote-terminal-confirmation",
         ),
         (
@@ -475,7 +478,8 @@ def verify_capability_evidence(
             None if valid_evidence is None else valid_evidence.safe_reply_interpretation,
             SafeReplyEvidence,
             SAFE_REPLY_METHODS,
-            lambda r: type(r.format_flag) is str and r.format_flag == "--format",
+            format_target,
+            format_target,
             "unproved-safe-reply-interpretation",
         ),
         (
@@ -483,11 +487,13 @@ def verify_capability_evidence(
             None if valid_evidence is None else valid_evidence.paging,
             PagingEvidence,
             PAGING_METHODS,
-            lambda r: type(r.cursor_flag) is str and r.cursor_flag == "--cursor",
+            cursor_target,
+            cursor_target,
             "unsupported-paging",
         ),
     )
-    for declared, record, record_type, methods, field_matches, token in checks:
+    valid_probes = 0
+    for declared, record, record_type, methods, positive_matches, negative_matches, token in checks:
         if declared:
             strong = (
                 type(record) is record_type
@@ -495,9 +501,11 @@ def verify_capability_evidence(
                 and record.verified is True
                 and type(record.method) is str
                 and record.method in methods
-                and field_matches(record)
+                and positive_matches(record)
             )
-            if not strong:
+            if strong:
+                valid_probes += 1
+            else:
                 reasons.add("incomplete-proof")
                 reasons.add(token)
         elif record is not None:
@@ -505,10 +513,18 @@ def verify_capability_evidence(
                 type(record) is record_type
                 and _version_matches(record.cli_version, help_version, help_version_valid)
                 and record.verified is False
+                and type(record.method) is str
+                and record.method in methods
+                and negative_matches(record)
             )
-            if not consistent_negative:
+            if consistent_negative:
+                valid_probes += 1
+            else:
                 reasons.add("incomplete-proof")
                 reasons.add(token)
+
+    if not is_pinned and valid_probes == 0:
+        reasons.add("unverified-release")
 
     return tuple(sorted(reasons))
 
@@ -521,7 +537,13 @@ def _model_supported(request: CommandRequest) -> bool:
     return not set(re.split(r"[^a-z0-9]+", model)) & _UNRESOLVED_SEGMENTS and {model} <= request.approved_models
 
 
-def evaluate_contract(help: HelpFixtures, request: CommandRequest) -> ContractDecision:
+def evaluate_contract(
+    help: HelpFixtures,
+    request: CommandRequest,
+    evidence: CapabilityEvidence | None = None,
+    *,
+    expected_cli_version: str | None = None,
+) -> ContractDecision:
     matrix = capability_matrix(help)
     reasons: set[str] = set()
     pinned = {name: value for name in SUPPORTED_CLI_PARAMS if (value := getattr(request.pin, name)) is not None}
@@ -530,9 +552,7 @@ def evaluate_contract(help: HelpFixtures, request: CommandRequest) -> ContractDe
     }
     rejected: frozenset[str] = frozenset()
 
-    if matrix is None:
-        reasons.add("ambiguous-help")
-    else:
+    if matrix is not None:
         pinned_flags = {f"--{name}" for name in pinned}
         rejected = (
             (request.requested_send_flags - matrix.send_flags)
@@ -556,6 +576,8 @@ def evaluate_contract(help: HelpFixtures, request: CommandRequest) -> ContractDe
             reasons.add("unsupported-paging")
         if not matrix.stop_subcommand:
             reasons.add("missing-unattended-stop")
+
+    reasons.update(verify_capability_evidence(help, matrix, evidence, expected_cli_version=expected_cli_version))
 
     if unsupported_params or not _model_supported(request):
         reasons.add("unsupported-pin-or-param")
