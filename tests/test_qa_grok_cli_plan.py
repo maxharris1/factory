@@ -5,18 +5,24 @@ import copy
 import json
 import os
 import re
+import shlex
+import struct
 import subprocess
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
 
 from lib.qa_runners import Lane, registered
 from lib.qa_runners.grok_cli_plan import (
+    CheckoutSpec,
     LaunchPlan,
     LaunchTarget,
     PinRequest,
     Refusal,
+    _matches_repo,
     _unique,
+    inspect_checkout,
     parse_proof_json,
     plan,
 )
@@ -38,15 +44,74 @@ ABSENT = _Absent()
 
 
 @pytest.fixture(autouse=True)
-def _forbid_process_spawn(monkeypatch: pytest.MonkeyPatch) -> None:
-    def _boom(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("grok_cli_plan must not start a process")
+def git_calls(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    calls = []
+    popen = subprocess.Popen
 
-    monkeypatch.setattr(subprocess, "Popen", _boom)
-    monkeypatch.setattr(subprocess, "run", _boom)
+    def git_only(args, **kwargs):
+        assert args[0] == "git" and not kwargs.get("shell") and not kwargs.get("executable")
+        assert kwargs["env"]["PATH"] == "/usr/bin:/bin"
+        if args[1] != "-C":
+            calls.append(args)
+            assert "push" not in args
+            assert "safe.directory" not in " ".join(args)
+            assert kwargs["stdin"] == subprocess.DEVNULL
+            assert kwargs["env"]["GIT_CEILING_DIRECTORIES"] == str(Path(kwargs["cwd"]).parent)
+            assert kwargs["env"]["GIT_CONFIG_GLOBAL"] == os.devnull
+            for key, value in (
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_TERMINAL_PROMPT", "0"),
+                ("GIT_OPTIONAL_LOCKS", "0"),
+                ("GIT_NO_LAZY_FETCH", "1"),
+            ):
+                assert kwargs["env"][key] == value
+        return popen(args, **kwargs)
+
+    def _boom(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("grok_cli_plan must not replace the current process")
+
+    monkeypatch.setattr(subprocess, "Popen", git_only)
     for name in ("execvp", "execvpe", "execv", "execve", "execl", "execlp", "execle", "execlpe"):
         if hasattr(os, name):
             monkeypatch.setattr(os, name, _boom)
+    return calls
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        env={
+            "PATH": "/usr/bin:/bin",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_ALLOW_PROTOCOL": "file",
+            "GIT_AUTHOR_NAME": "Fixture",
+            "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+            "GIT_COMMITTER_NAME": "Fixture",
+            "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+@pytest.fixture
+def git_fixture(tmp_path: Path) -> CheckoutSpec:
+    remote = tmp_path / "remote/maxharris1/factory.git"
+    remote.mkdir(parents=True)
+    _git(remote, "init", "--bare", "-b", "main")
+    checkout = tmp_path / "checkout"
+    _git(tmp_path, "clone", remote.as_uri(), str(checkout))
+    (checkout / "file").write_text("base")
+    _git(checkout, "add", "file")
+    _git(checkout, "commit", "-m", "base")
+    base = _git(checkout, "rev-parse", "HEAD")
+    _git(checkout, "switch", "-c", "qa/disposable-1")
+    (checkout / "file").write_text("head")
+    _git(checkout, "commit", "-am", "head")
+    _git(checkout, "push", "-u", "origin", "HEAD")
+    return CheckoutSpec(checkout, base, _git(checkout, "rev-parse", "HEAD"), "factory-qa")
 
 
 def _target(
@@ -305,9 +370,12 @@ def test_pin_table(
     approved: frozenset[str],
     cli_params: frozenset[str],
     expected: tuple[object, ...],
+    request: pytest.FixtureRequest,
+    git_calls: list[list[str]],
 ) -> None:
     target = _target(approved=approved, cli_params=cli_params)
-    result = plan(request_obj, _proof(listing=listing), target, NOW)
+    checkout = request.getfixturevalue("git_fixture") if expected[0] == "plan" else None
+    result = plan(request_obj, _proof(listing=listing), target, NOW, checkout)
     if expected[0] == "plan":
         _, model, params = expected
         assert isinstance(result, LaunchPlan)
@@ -322,31 +390,32 @@ def test_pin_table(
         assert result.observed_at == NOW - 60
         assert result.environment_fingerprint == environment_fingerprint("grok-cli", target.environment_name)
     else:
+        assert not git_calls
         _, code, field = expected
         assert isinstance(result, Refusal)
         assert not isinstance(result, LaunchPlan)
         assert result == Refusal(code, field)
 
 
-def test_bare_pin_never_infers_xhigh() -> None:
+def test_bare_pin_never_infers_xhigh(git_fixture: CheckoutSpec) -> None:
     proof = _proof(listing=[_row("grok-4.7", efforts=["low", "high", "xhigh"])])
     target = _target(approved=frozenset({"grok-4.7"}), cli_params=frozenset({"effort", "speed"}))
 
-    bare = plan(PinRequest("grok-4.7", None, None), proof, target, NOW)
+    bare = plan(PinRequest("grok-4.7", None, None), proof, target, NOW, git_fixture)
     assert isinstance(bare, LaunchPlan)
     assert bare.lane.model == "grok-4.7"
     assert bare.lane.model_params == ()
 
-    suffixed = plan(PinRequest("grok-4.7-xhigh", None, None), proof, target, NOW)
+    suffixed = plan(PinRequest("grok-4.7-xhigh", None, None), proof, target, NOW, git_fixture)
     assert isinstance(suffixed, Refusal)
     assert suffixed == Refusal("unknown", "model")
 
 
-def test_explicit_xhigh_pin_must_be_approved_and_listed_itself() -> None:
+def test_explicit_xhigh_pin_must_be_approved_and_listed_itself(git_fixture: CheckoutSpec) -> None:
     proof = _proof(listing=[_row("grok-4.7-xhigh", efforts=[])])
     target = _target(approved=frozenset({"grok-4.7-xhigh"}), cli_params=frozenset())
 
-    result = plan(PinRequest("grok-4.7-xhigh", None, None), proof, target, NOW)
+    result = plan(PinRequest("grok-4.7-xhigh", None, None), proof, target, NOW, git_fixture)
     assert isinstance(result, LaunchPlan)
     assert result.lane.model == "grok-4.7-xhigh"
     assert result.lane.model_params == ()
@@ -459,15 +528,15 @@ def test_spend_proof_negative_duplicate_json_keys() -> None:
     assert parsed == Refusal("contradictory", "proof")
 
 
-def test_spend_proof_complete_passes() -> None:
-    result = plan(PinRequest("grok-4.7", "high", "fast"), _proof(), _target(), NOW)
+def test_spend_proof_complete_passes(git_fixture: CheckoutSpec) -> None:
+    result = plan(PinRequest("grok-4.7", "high", "fast"), _proof(), _target(), NOW, git_fixture)
     assert isinstance(result, LaunchPlan)
     assert result.lane.model == "grok-4.7"
     assert result.lane.model_params == (("effort", "high"), ("speed", "fast"))
 
-    at_boundary = plan(PinRequest("grok-4.7"), _proof(observed_at=NOW - 3600), _target(), NOW)
+    at_boundary = plan(PinRequest("grok-4.7"), _proof(observed_at=NOW - 3600), _target(), NOW, git_fixture)
     assert isinstance(at_boundary, LaunchPlan)
-    at_now = plan(PinRequest("grok-4.7"), _proof(observed_at=NOW), _target(), NOW)
+    at_now = plan(PinRequest("grok-4.7"), _proof(observed_at=NOW), _target(), NOW, git_fixture)
     assert isinstance(at_now, LaunchPlan)
 
 
@@ -510,7 +579,24 @@ def test_refusal_carries_no_values() -> None:
     assert "sekret-val-7238" not in str(extra_result)
 
 
-def test_post_gate_hook_runs_after_proof_and_pin() -> None:
+def test_missing_checkout_refuses_before_trust() -> None:
+    calls = []
+    result = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, post_gates=(calls.append,))
+    assert result == Refusal("missing-checkout", "checkout")
+    assert calls == []
+
+
+def test_git_timeout_refuses_before_trust(git_fixture: CheckoutSpec, monkeypatch: pytest.MonkeyPatch) -> None:
+    def timeout(args, **kwargs):
+        assert args[0] == "git" and kwargs["timeout"] == 10
+        raise subprocess.TimeoutExpired(args, kwargs["timeout"], stderr=b"private")
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    result = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, git_fixture, post_gates=(pytest.fail,))
+    assert result == Refusal("checkout-unsafe", "checkout_dir")
+
+
+def test_post_gate_hook_runs_after_proof_pin_and_checkout(git_fixture: CheckoutSpec) -> None:
     called: list[str] = []
 
     def _refuse_checkout(launch_plan: LaunchPlan) -> Refusal:
@@ -522,6 +608,7 @@ def test_post_gate_hook_runs_after_proof_and_pin() -> None:
         _proof(),
         _target(),
         NOW,
+        git_fixture,
         post_gates=(_refuse_checkout,),
     )
     assert refused == Refusal("checkout-unsafe", "checkout")
@@ -533,21 +620,21 @@ def test_post_gate_hook_runs_after_proof_and_pin() -> None:
         _proof(paid_credits_blocked=False),
         _target(),
         NOW,
+        git_fixture,
         post_gates=(_refuse_checkout,),
     )
     assert early == Refusal("spend-unprotected", "paid_credits_blocked")
     assert called == []
 
 
-def test_module_is_pure_and_registers_no_runner() -> None:
+def test_no_trust_or_push_calls() -> None:
     tree = ast.parse(MODULE_PATH.read_text(encoding="utf-8"))
-    imported: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported.update(alias.name.split(".")[0] for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported.add(node.module.split(".")[0])
-    assert "subprocess" not in imported
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            assert node.value not in {"push", "trust", "grok"}
+            assert "safe.directory" not in node.value
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "subprocess.run":
+            assert ast.literal_eval(node.args[0].elts[0]) == "git"
     assert "grok-cli" not in registered()
 
 
@@ -574,3 +661,290 @@ def test_parametrize_ids_are_xdist_deterministic() -> None:
                             f"non-deterministic param repr at index {idx}: {val!r}"
                         )
     assert parametrized_tests > 0
+
+
+def test_pin_and_proof_refusals_spawn_no_process(tmp_path: Path, git_calls: list[list[str]]) -> None:
+    pin = PinRequest("grok-4.7")
+    target = _target()
+    spec = CheckoutSpec(tmp_path, "1" * 40, "2" * 40, target.environment_name)
+    missing_dir = replace(spec, checkout_dir=tmp_path / "missing")
+    other_env = replace(spec, environment_name="private")
+    cases = [
+        (pin, _proof(), replace(target, repo="bad/repo/name"), spec, Refusal("invalid-target", "repo")),
+        (pin, _proof(personal=False), target, spec, Refusal("not-personal", "personal")),
+        (PinRequest("auto"), _proof(), target, spec, Refusal("auto", "model")),
+        (pin, _proof(), target, None, Refusal("missing-checkout", "checkout")),
+        (pin, _proof(), target, {}, Refusal("invalid-checkout", "checkout")),
+        (pin, _proof(), target, replace(spec, head="HEAD"), Refusal("invalid-checkout", "head")),
+        (pin, _proof(), target, replace(spec, trusted_base="A" * 40), Refusal("invalid-checkout", "trusted_base")),
+        (pin, _proof(), target, replace(spec, checkout_dir=""), Refusal("checkout-missing", "checkout_dir")),
+        (pin, _proof(), target, missing_dir, Refusal("checkout-missing", "checkout_dir")),
+        (pin, _proof(), target, other_env, Refusal("environment-mismatch", "environment_name")),
+    ]
+    for model, proof, lane, checkout, refusal in cases:
+        assert plan(model, proof, lane, NOW, checkout, post_gates=(pytest.fail,)) == refusal
+    assert inspect_checkout(spec, target, "wrong") == Refusal("environment-mismatch", "environment_name")
+    assert not git_calls
+
+
+@pytest.mark.parametrize("url", [
+    "https://github.com/maxharris1/factory.git",
+    "ssh://git@github.com/maxharris1/factory",
+    "git@github.com:maxharris1/factory.git",
+    "file:///tmp/remote/maxharris1/factory.git",
+    "/tmp/remote/maxharris1/factory",
+])
+def test_checkout_repo_urls(url: str) -> None:
+    assert _matches_repo(url, _target().repo)
+
+
+@pytest.mark.parametrize("url", [
+    "http://github.com/maxharris1/factory.git",
+    "https://user:password@github.com/maxharris1/factory",
+    "https://github.com/extra/maxharris1/factory.git",
+    "ssh://git@github.com/not-maxharris1/factory",
+    "git@github.com:maxharris1/factory.git.git",
+    "file:///tmp/not-maxharris1/factory.git",
+    "file:///tmp/maxharris1/factory.git?query",
+    "file:///tmp/maxharris1/factory.git#fragment",
+    "file:///tmp/ space/maxharris1/factory.git",
+    "relative/maxharris1/factory",
+])
+def test_checkout_rejects_wrong_origins(url: str) -> None:
+    assert not _matches_repo(url, _target().repo)
+
+
+def test_checkout_clean_published_passes(
+    git_fixture: CheckoutSpec, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alias = tmp_path / "alias"
+    alias.symlink_to(git_fixture.checkout_dir)
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "unrelated"))
+    target = _target()
+    result = plan(PinRequest("grok-4.7"), _proof(), target, NOW, replace(git_fixture, checkout_dir=str(alias)))
+    assert isinstance(result, LaunchPlan)
+    assert result.cwd == str(alias.resolve())
+    assert result.branch == "qa/disposable-1"
+    assert result.head == git_fixture.head
+    assert result.trusted_base == git_fixture.trusted_base
+    assert result.lane.commits == (result.head, result.trusted_base)
+    assert result.environment_fingerprint == environment_fingerprint("grok-cli", target.environment_name)
+    assert json.loads(json.dumps(asdict(result)))["cwd"] == result.cwd
+    same = plan(PinRequest("grok-4.7"), _proof(), target, NOW, replace(git_fixture, trusted_base=result.head))
+    assert isinstance(same, LaunchPlan)
+    assert same.lane.commits == (result.head,)
+
+
+def test_checkout_macos_filesystem_config(git_fixture: CheckoutSpec) -> None:
+    repo = Path(git_fixture.checkout_dir)
+    _git(repo, "config", "core.ignoreCase", "true")
+    _git(repo, "config", "core.precomposeUnicode", "true")
+    result = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, git_fixture)
+    assert isinstance(result, LaunchPlan)
+
+    # A second file on case-sensitive disks, a tracked edit on case-insensitive ones.
+    (repo / "FILE").write_text("dirty")
+    calls = []
+    result = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, git_fixture, post_gates=(calls.append,))
+    assert result == Refusal("checkout-dirty", "checkout_dir")
+    assert not calls
+
+
+def test_checkout_clean_linked_worktree_passes(git_fixture: CheckoutSpec, tmp_path: Path) -> None:
+    linked = tmp_path / "linked"
+    _git(Path(git_fixture.checkout_dir), "worktree", "add", "-b", "qa/linked", str(linked))
+    _git(linked, "push", "-u", "origin", "HEAD")
+    spec = replace(git_fixture, checkout_dir=linked)
+    result = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, spec)
+    assert isinstance(result, LaunchPlan)
+    assert result.branch == "qa/linked" and result.cwd == str(linked.resolve())
+
+
+def test_checkout_refuses_gitlink_before_nested_filter(git_fixture: CheckoutSpec, tmp_path: Path) -> None:
+    repo = Path(git_fixture.checkout_dir)
+    nested = repo / "sub"
+    _git(repo, "init", "sub")
+    (nested / ".gitattributes").write_text("f filter=fixture\n")
+    (nested / "f").write_text("fixture\n")
+    _git(nested, "add", ".")
+    _git(nested, "commit", "-m", "nested")
+    _git(repo, "add", "sub")
+    _git(repo, "commit", "-m", "gitlink")
+    _git(repo, "push", "origin", "HEAD")
+    spec = replace(git_fixture, head=_git(repo, "rev-parse", "HEAD"))
+    filtered = tmp_path / "filtered"
+    _git(nested, "config", "filter.fixture.clean", f"tee {shlex.quote(str(filtered))}")
+    os.utime(nested / "f", (5, 5))
+
+    calls = []
+    result = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, spec, post_gates=(calls.append,))
+    assert not filtered.exists()
+    assert result == Refusal("checkout-unsafe", "checkout_dir")
+    assert not calls
+
+    nested.rename(tmp_path / "removed")
+    _git(repo, "update-index", "--force-remove", "sub")
+    result = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, spec, post_gates=(calls.append,))
+    assert result == Refusal("checkout-dirty", "checkout_dir")
+    assert not calls
+
+
+@pytest.mark.parametrize("scope", ["local", "worktree", "include"])
+def test_checkout_refuses_http_config_before_remote(
+    scope: str, git_fixture: CheckoutSpec, tmp_path: Path, git_calls: list[list[str]]
+) -> None:
+    repo = Path(git_fixture.checkout_dir)
+    config = ["--local"]
+    if scope == "worktree":
+        _git(repo, "config", "extensions.worktreeConfig", "true")
+        config = ["--worktree"]
+    elif scope == "include":
+        included = tmp_path / "included"
+        _git(repo, "config", "include.path", str(included))
+        config = ["--file", str(included)]
+    _git(repo, "config", *config, "http.cookieFile", str(tmp_path / "jar"))
+    _git(repo, "config", *config, "http.saveCookies", "true")
+    calls = []
+    result = plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, git_fixture, post_gates=(calls.append,))
+    assert not any("ls-remote" in args for args in git_calls)
+    assert result == Refusal("checkout-unsafe", "checkout_dir")
+    assert not calls
+
+
+def _cache_unrelated_parent(repo: Path, base: str) -> None:
+    orphan = _git(repo, "rev-parse", "HEAD^")
+    commits = sorted(_git(repo, "rev-list", "--all").splitlines())
+    _git(repo, "-c", "commitGraph.generationVersion=1", "commit-graph", "write", "--reachable")
+    path = repo / ".git/objects/info/commit-graph"
+    graph = bytearray(path.read_bytes())
+    # SHA-1 CDAT records contain a 20-byte tree, two parents, then generation and time.
+    (data_offset,) = struct.unpack_from(">Q", graph, graph.index(b"CDAT") + 4)
+    record = data_offset + 36 * commits.index(orphan)
+    struct.pack_into(">I", graph, record + 20, commits.index(base))
+    struct.pack_into(">I", graph, record + 28, 2 << 2)  # child of the generation-one base
+    path.chmod(0o600)
+    path.write_bytes(graph)
+
+
+@pytest.mark.parametrize(("case", "code", "field"), [
+    ("wrong-repo", "wrong-repo", "repo"),
+    ("suffix-trap", "wrong-repo", "repo"),
+    ("multiple-origins", "wrong-repo", "repo"),
+    ("rewritten-origin", "wrong-repo", "repo"),
+    ("custom-uploadpack", "checkout-unsafe", "checkout_dir"),
+    ("assume-unchanged", "checkout-unsafe", "checkout_dir"),
+    ("skip-worktree", "checkout-unsafe", "checkout_dir"),
+    ("tracked", "checkout-dirty", "checkout_dir"),
+    ("staged", "checkout-dirty", "checkout_dir"),
+    ("untracked", "checkout-dirty", "checkout_dir"),
+    ("detached", "checkout-detached", "branch"),
+    ("main", "checkout-non-disposable", "branch"),
+    ("master", "checkout-non-disposable", "branch"),
+    ("unknown", "checkout-non-disposable", "branch"),
+    ("base-branch", "checkout-non-disposable", "branch"),
+    ("remote-advanced", "checkout-stale", "head"),
+    ("local-ahead", "checkout-stale", "head"),
+    ("tracking-stale", "checkout-stale", "head"),
+    ("tracking-missing", "checkout-stale", "head"),
+    ("unpublished", "checkout-unpublished", "branch"),
+    ("wrong-head", "checkout-mismatched", "head"),
+    ("missing-head", "missing-commit", "head"),
+    ("missing-base", "missing-commit", "trusted_base"),
+    ("sibling-base", "checkout-base-mismatch", "trusted_base"),
+    ("grafted-orphan", "checkout-base-mismatch", "trusted_base"),
+    ("commit-graph-orphan", "checkout-base-mismatch", "trusted_base"),
+    ("environment", "environment-mismatch", "environment_name"),
+    ("non-repo", "checkout-unsafe", "checkout_dir"),
+    ("nested", "checkout-unsafe", "checkout_dir"),
+])
+def test_checkout_refusals(case: str, code: str, field: str, git_fixture: CheckoutSpec, tmp_path: Path) -> None:
+    spec = git_fixture
+    repo = Path(spec.checkout_dir)
+    target = _target()
+    tracking = "refs/remotes/origin/qa/disposable-1"
+    if case in {"wrong-repo", "suffix-trap"}:
+        name = "other-org/other-repo" if case == "wrong-repo" else "not-maxharris1/factory"
+        _git(repo, "remote", "set-url", "origin", f"file:///private/{name}.git")
+    elif case == "multiple-origins":
+        _git(repo, "remote", "set-url", "--add", "origin", _git(repo, "remote", "get-url", "origin"))
+    elif case == "rewritten-origin":
+        _git(repo, "config", "url.file:///private/other.git.insteadOf", _git(repo, "remote", "get-url", "origin"))
+    elif case == "custom-uploadpack":
+        _git(repo, "config", "remote.origin.uploadpack", "git-upload-pack")
+    elif case in {"assume-unchanged", "skip-worktree"}:
+        _git(repo, "update-index", "--" + case, "file")
+        (repo / "file").write_text("private")
+    elif case in {"tracked", "staged", "untracked"}:
+        (repo / ("new" if case == "untracked" else "file")).write_text("private")
+        if case == "staged":
+            _git(repo, "add", "file")
+    elif case == "detached":
+        _git(repo, "switch", "--detach")
+    elif case in {"main", "master", "unknown", "unpublished"}:
+        _git(repo, "switch", "-C", case)
+    elif case == "base-branch":
+        target = replace(target, base_ref="qa/disposable-1")
+    elif case == "remote-advanced":
+        other = tmp_path / "publisher"
+        _git(tmp_path, "clone", "-b", "qa/disposable-1", _git(repo, "remote", "get-url", "origin"), str(other))
+        _git(other, "commit", "--allow-empty", "-m", "advance")
+        _git(other, "push", "origin", "HEAD")
+    elif case == "local-ahead":
+        _git(repo, "commit", "--allow-empty", "-m", "ahead")
+        spec = replace(spec, head=_git(repo, "rev-parse", "HEAD"))
+    elif case == "tracking-stale":
+        _git(repo, "update-ref", tracking, spec.trusted_base)
+    elif case == "tracking-missing":
+        _git(repo, "update-ref", "-d", tracking)
+    elif case == "wrong-head":
+        spec = replace(spec, head=spec.trusted_base)
+    elif case == "missing-head":
+        spec = replace(spec, head="a" * 40)
+    elif case == "missing-base":
+        spec = replace(spec, trusted_base="b" * 40)
+    elif case == "sibling-base":
+        sibling = _git(repo, "commit-tree", "HEAD^{tree}", "-p", spec.trusted_base, "-m", "sibling")
+        spec = replace(spec, trusted_base=sibling)
+    elif case in {"grafted-orphan", "commit-graph-orphan"}:
+        _git(repo, "switch", "--orphan", "qa/orphan")
+        _git(repo, "commit", "--allow-empty", "-m", "orphan")
+        if case == "commit-graph-orphan":
+            _git(repo, "commit", "--allow-empty", "-m", "orphan tip")
+        _git(repo, "push", "-u", "origin", "HEAD")
+        spec = replace(spec, head=_git(repo, "rev-parse", "HEAD"))
+        if case == "grafted-orphan":
+            (repo / ".git/info/grafts").write_text(f"{spec.head} {spec.trusted_base}\n")
+        else:
+            _cache_unrelated_parent(repo, spec.trusted_base)
+    elif case == "environment":
+        spec = replace(spec, environment_name="private")
+    elif case in {"non-repo", "nested"}:
+        directory = (repo if case == "nested" else tmp_path) / "private"
+        directory.mkdir()
+        spec = replace(spec, checkout_dir=directory)
+
+    home = tmp_path / "grok_home"
+    calls = []
+
+    def trust(launch: LaunchPlan) -> None:
+        calls.append(launch)
+        home.mkdir()
+
+    result = plan(PinRequest("grok-4.7"), _proof(), target, NOW, spec, post_gates=(trust,))
+    assert isinstance(result, Refusal)
+    assert result == Refusal(code, field)
+    assert "private" not in repr(result) and str(tmp_path) not in repr(result)
+    assert calls == [] and not home.exists()
+
+
+def test_plan_never_pushes(git_fixture: CheckoutSpec, tmp_path: Path) -> None:
+    remote = tmp_path / "remote/maxharris1/factory.git"
+    repo = Path(git_fixture.checkout_dir)
+    before = _git(remote, "for-each-ref")
+    assert isinstance(plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, git_fixture), LaunchPlan)
+    assert _git(remote, "for-each-ref") == before
+    _git(repo, "commit", "--allow-empty", "-m", "unpublished")
+    ahead = replace(git_fixture, head=_git(repo, "rev-parse", "HEAD"))
+    assert plan(PinRequest("grok-4.7"), _proof(), _target(), NOW, ahead) == Refusal("checkout-stale", "head")
+    assert _git(remote, "for-each-ref") == before
+    assert not (repo / ".git/FETCH_HEAD").exists()

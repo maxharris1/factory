@@ -85,6 +85,17 @@ readable as `automation` without upgrading to direct-CLI proof, and the
 [offline tests](../tests/test_qa_cursor_subscription.py) keep a verified pilot
 separate from automatic cutover, production authorization and model judgment.
 
+## Grok CLI checkout inspection
+
+The [launch planner](../lib/qa_runners/grok_cli_plan.py) accepts a clean
+linked worktree on a published disposable branch. It refuses indexed gitlinks
+and Git settings outside its allowlist, including configuration includes
+and HTTP options. It accepts Git's macOS settings `core.ignoreCase` and
+`core.precomposeUnicode` while checking for untracked files that differ
+only in case. It ignores local grafts and commit graphs when checking ancestry
+from the trusted base. The [checkout tests](../tests/test_qa_grok_cli_plan.py)
+cover these checks before workspace trust.
+
 ## Cursor QA metered API launch refusal
 
 The [registered Cursor runner](../lib/qa_runners/cursor_cloud.py) refuses new
