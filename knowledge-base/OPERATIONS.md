@@ -166,8 +166,11 @@ approved alternative or reporting an unserved route. If all routes are
 unavailable, work stays queued. Separate opt-in tools remain unchanged.
 
 Keep the original REST transport and receipts available. After restart the
-worker adopts completed launch receipts and can observe and stop existing
-agents. A pending or unreadable receipt blocks the lane as `launch-unresolved`
+worker adopts only a completed REST receipt for the same lane. Both transports
+can return a `bc-` identifier and an HTTPS URL. The [restart tests](../tests/test_qa_cursor_cloud.py)
+cover personal CLI receipts, mismatched lanes and ambiguous records. The REST
+runner must leave those attempts unresolved without polling, stopping or
+resubmitting them. A pending or unreadable receipt blocks the lane as `launch-unresolved`
 without retry or fallback. Preserve it for reconciliation.
 
 To check the rollout without starting work, record the worker cutover time in
