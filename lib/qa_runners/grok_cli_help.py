@@ -23,7 +23,7 @@ _CLAP_USAGE_PATTERNS: dict[str, re.Pattern[str]] = {
 }
 _CLAP_SECTIONS = frozenset({"Commands:", "Arguments:", "Options:", "Global Options:"})
 _CLAP_OPTION_ROW_PATTERN = re.compile(
-    rf"^(?:(?P<short>-[A-Za-z]), )?(?P<long>--[a-z][a-z0-9-]*)(?: {_ARG})?{_SAME_LINE_DESCRIPTION}$"
+    rf"^(?:(?P<short>-[A-Za-z]), )?(?P<long>--[a-z][a-z0-9-]*)(?P<arg> {_ARG})?{_SAME_LINE_DESCRIPTION}$"
 )
 _CLAP_COMMAND_ROW_PATTERN = re.compile(r"^(?P<cmd>[a-z][a-z0-9_-]*)(?: {2,}|\t)\S.*$")
 _CLAP_ARGUMENT_ROW_PATTERN = re.compile(rf"^(?P<arg><[A-Z][A-Z0-9_-]*>){_SAME_LINE_DESCRIPTION}$")
@@ -167,7 +167,7 @@ def _parse_arguments_section(section_lines: list[str]) -> bool:
     return bool(seen_args) and not desc.pending
 
 
-def _parse_options_section(section_lines: list[str]) -> list[tuple[str | None, str]] | None:
+def _parse_options_section(section_lines: list[str]) -> list[tuple[str | None, str, str]] | None:
     lines = _trim_section_lines(section_lines)
     if lines is None:
         return None
@@ -187,7 +187,9 @@ def _parse_options_section(section_lines: list[str]) -> list[tuple[str | None, s
         short_indent = None
         long_indent = first_indent
 
-    options: list[tuple[str | None, str]] = [(first_match.group("short"), first_match.group("long"))]
+    options: list[tuple[str | None, str, str]] = [
+        (first_match.group("short"), first_match.group("long"), first_match.group("arg") or "")
+    ]
     desc = _DescriptionTracker()
     desc.start_row(has_same_line_desc=first_match.group("description") is not None)
 
@@ -221,7 +223,7 @@ def _parse_options_section(section_lines: list[str]) -> list[tuple[str | None, s
             short_indent = indent
         else:
             return None
-        options.append((match.group("short"), match.group("long")))
+        options.append((match.group("short"), match.group("long"), match.group("arg") or ""))
         desc.start_row(has_same_line_desc=match.group("description") is not None)
 
     if desc.pending:
@@ -290,7 +292,7 @@ def _normalize_clap_lines(lines: list[str], command: str) -> str | None:
         return None
 
     commands: list[str] = []
-    options: list[tuple[str | None, str]] = []
+    options: list[tuple[str | None, str, str]] = []
     for header, section_lines in sections:
         if header == "Commands:":
             parsed_commands = _parse_commands_section(section_lines)
@@ -313,8 +315,8 @@ def _normalize_clap_lines(lines: list[str], command: str) -> str | None:
     if options:
         emitted.extend(["", "Options:"])
         emitted.extend(
-            f"  {short}, {long}  d" if short is not None else f"  {long}  d"
-            for short, long in options
+            f"  {short}, {long}{arg}  d" if short is not None else f"  {long}{arg}  d"
+            for short, long, arg in options
         )
     return "\n".join(emitted) + "\n"
 
