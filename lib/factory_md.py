@@ -193,6 +193,7 @@ at CONTEXT_LIMIT characters.
 
 from __future__ import annotations
 
+import ipaddress
 import math
 import re
 import urllib.parse
@@ -305,6 +306,9 @@ _QA_PREREQUISITE_KEYS = {"executables", "boot_files"}
 _QA_LANE_KEYS = {"boot", "doctor", "recover", "base_url", "prerequisites"}
 _QA_LANE_PROFILE_KEYS = {"journeys", "lane"}
 _QA_LANE_PROFILE_RESERVED_IDS = frozenset({"default", "full", "none", *QA_PROFILES})
+_QA_LANE_IPV6_NETLOC = re.compile(r"^\[([0-9A-Fa-f:.]+)\](?::([0-9]*))?$")
+_QA_LANE_HOST_LABEL = re.compile(r"^[A-Za-z0-9_-]+$")
+_QA_LANE_NUMERIC_LABEL = re.compile(r"^[0-9]+$|^0[xX][0-9A-Fa-f]*$")
 _QA_KEYS = {
     "enabled",
     "gate",
@@ -1736,6 +1740,18 @@ def validate_qa_prerequisites(value: object, *, field: str = "qa.lane.prerequisi
     return errors
 
 
+def _qa_lane_port(raw_port: str | None, default: int) -> int | None:
+    if not raw_port:
+        return default
+    if not raw_port.isascii() or not raw_port.isdigit():
+        return None
+    stripped = raw_port.lstrip("0")
+    if not stripped or len(stripped) > 5:
+        return None
+    port = int(stripped)
+    return port if port <= 65535 else None
+
+
 def qa_lane_origin(url: object) -> tuple[str, str, int] | None:
     if (
         type(url) is not str
@@ -1745,20 +1761,46 @@ def qa_lane_origin(url: object) -> tuple[str, str, int] | None:
         return None
     try:
         parts = urllib.parse.urlsplit(url)
-        port = parts.port
     except ValueError:
         return None
-    scheme = parts.scheme.lower()
-    host = parts.hostname
-    if (
-        scheme not in ("http", "https")
-        or "@" in parts.netloc
-        or "\\" in parts.netloc
-        or not host
-        or port == 0
-    ):
+    if not parts.scheme.isascii() or not parts.netloc or not parts.netloc.isascii():
         return None
-    return scheme, host.lower(), port or (80 if scheme == "http" else 443)
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    default_port = 80 if scheme == "http" else 443
+    netloc = parts.netloc
+    if netloc.startswith("["):
+        match = _QA_LANE_IPV6_NETLOC.fullmatch(netloc)
+        if match is None:
+            return None
+        try:
+            host = str(ipaddress.IPv6Address(match.group(1)))
+        except ValueError:
+            return None
+        port = _qa_lane_port(match.group(2), default_port)
+        return (scheme, host, port) if port is not None else None
+    raw_host, sep, raw_port = netloc.partition(":")
+    if not raw_host or ":" in raw_port:
+        return None
+    port = _qa_lane_port(raw_port if sep else None, default_port)
+    if port is None:
+        return None
+    core = raw_host[:-1] if raw_host.endswith(".") else raw_host
+    labels = core.split(".")
+    if any(not label for label in labels):
+        return None
+    if _QA_LANE_NUMERIC_LABEL.fullmatch(labels[-1]) is not None:
+        if raw_host.endswith("."):
+            return None
+        try:
+            host = str(ipaddress.IPv4Address(raw_host))
+        except ValueError:
+            return None
+        return scheme, host, port
+    if not all(_QA_LANE_HOST_LABEL.fullmatch(label) is not None for label in labels):
+        return None
+    return scheme, raw_host.lower(), port
 
 
 def validate_qa_lane_profiles(
@@ -1835,7 +1877,9 @@ def validate_qa_lane_profiles(
             )
             profile_origin = qa_lane_origin(lane.base_url)
             if profile_origin is None:
-                errors.append(f"{lane_field}.base_url must be an http:// or https:// URL without userinfo")
+                errors.append(
+                    f"{lane_field}.base_url must be an http:// or https:// URL with an ASCII host or IP literal and no userinfo"
+                )
             elif default_origin is not None and profile_origin != default_origin:
                 errors.append(f"{lane_field}.base_url must match qa.lane.base_url origin")
     return errors

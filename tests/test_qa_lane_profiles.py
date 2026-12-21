@@ -124,6 +124,22 @@ def test_parser_matrix_accepts_complete_profiles(tmp_path: Path) -> None:
     cfg_eq, eq_findings = parse_factory_md(qa_text(port_eq))
     assert eq_findings == [] and cfg_eq is not None and cfg_eq.qa is not None
 
+    for default_url, profile_url in (
+        ("http://xn---demo-vbe9aya.example/", "http://XN---DEMO-VBE9AYA.EXAMPLE/sub"),
+        ("http://[::1]:8080/", "http://[0:0:0:0:0:0:0:1]:8080/app"),
+        ("http://[::ffff:127.0.0.1]/", "http://[::ffff:7f00:1]:80/app"),
+        ("http://example.com/", "http://Example.COM:80/κος"),
+        ("http://app_server:3000", "http://APP_SERVER:3000/app"),
+        ("http://example.com./", "http://EXAMPLE.COM.:80/app"),
+    ):
+        same_origin = _qa_with_profiles(
+            {"fast": _profile(("j-1",), _lane(base_url=profile_url))},
+            lane={"boot": "bash boot.sh", "base_url": default_url},
+        )
+        cfg_same, same_findings = parse_factory_md(qa_text(same_origin))
+        assert same_findings == [] and cfg_same is not None and cfg_same.qa is not None
+        assert len(cfg_same.qa.lane_profiles) == 1
+
     disabled = {"enabled": False, "lane": MIN_QA["lane"], "lane_profiles": {"fast": _profile()}}
     cfg_off, off_findings = parse_factory_md(qa_text(disabled))
     assert off_findings == [] and cfg_off is not None and cfg_off.qa is None
@@ -205,6 +221,88 @@ _REFUSE_CASES = [
     pytest.param(
         _qa_with_profiles({"fast": _profile(lane=_lane(base_url="http://127.0.0.1:0"))}),
         id="origin-port-zero",
+    ),
+    pytest.param(
+        _qa_with_profiles(
+            {"fast": _profile(lane=_lane(base_url="http://ΚΟΣ-demo.example"))},
+            lane={"boot": "bash boot.sh", "base_url": "http://κος-demo.example/"},
+        ),
+        id="origin-idn-final-sigma",
+    ),
+    pytest.param(
+        _qa_with_profiles(
+            {"fast": _profile(lane=_lane(base_url="http://κος-demo.example/sub"))},
+            lane={"boot": "bash boot.sh", "base_url": "http://κος-demo.example/"},
+        ),
+        id="origin-idn-unverifiable",
+    ),
+    pytest.param(
+        _qa_with_profiles(
+            {"fast": _profile(lane=_lane(base_url="http://ẞ.example"))},
+            lane={"boot": "bash boot.sh", "base_url": "http://ß.example/"},
+        ),
+        id="origin-idn-sharp-s",
+    ),
+    pytest.param(
+        _qa_with_profiles(
+            {"fast": _profile(lane=_lane(base_url="http://xn---demo-vbe9a6a.example"))},
+            lane={"boot": "bash boot.sh", "base_url": "http://xn---demo-vbe9aya.example/"},
+        ),
+        id="origin-punycode-mismatch",
+    ),
+    pytest.param(
+        _qa_with_profiles(
+            {"fast": _profile(lane=_lane(base_url="http://ex%61mple.com"))},
+            lane={"boot": "bash boot.sh", "base_url": "http://example.com/"},
+        ),
+        id="origin-percent-encoded-host",
+    ),
+    pytest.param(
+        _qa_with_profiles(
+            {"fast": _profile(lane=_lane(base_url="http://example.com."))},
+            lane={"boot": "bash boot.sh", "base_url": "http://example.com/"},
+        ),
+        id="origin-trailing-dot-mismatch",
+    ),
+    pytest.param(
+        _qa_with_profiles(
+            {"fast": _profile(lane=_lane(base_url="http://127.1:8080"))},
+        ),
+        id="origin-noncanonical-ipv4-short",
+    ),
+    pytest.param(
+        _qa_with_profiles(
+            {"fast": _profile(lane=_lane(base_url="http://127.0.0.1.:8080"))},
+        ),
+        id="origin-noncanonical-ipv4-dot",
+    ),
+    pytest.param(
+        _qa_with_profiles(
+            {"fast": _profile(lane=_lane(base_url="http://[::1%25eth0]:8080"))},
+            lane={"boot": "bash boot.sh", "base_url": "http://[::1]:8080"},
+        ),
+        id="origin-ipv6-zone",
+    ),
+    pytest.param(
+        _qa_with_profiles(
+            {"fast": _profile(lane=_lane(base_url="http://[::1%25eth0]:8080"))},
+            lane={"boot": "bash boot.sh", "base_url": "http://[::1%25eth0]:8080"},
+        ),
+        id="origin-ipv6-zone-both",
+    ),
+    pytest.param(
+        _qa_with_profiles(
+            {"fast": _profile(lane=_lane(base_url="http://256.0.0.1:8080"))},
+            lane={"boot": "bash boot.sh", "base_url": "http://256.0.0.1:8080"},
+        ),
+        id="origin-invalid-ipv4-both",
+    ),
+    pytest.param(
+        _qa_with_profiles(
+            {"fast": _profile(lane=_lane(base_url="http://%ce%9a%ce%9f%ce%a3-demo.example"))},
+            lane={"boot": "bash boot.sh", "base_url": "http://%ce%ba%ce%bf%cf%82-demo.example/"},
+        ),
+        id="origin-percent-encoded-idn",
     ),
     pytest.param(
         _qa_with_profiles({"fast": _profile(lane=_lane(prerequisites={"executables": ["../bad"]}))}),
@@ -311,10 +409,23 @@ def test_parser_matrix_validate_direct() -> None:
     assert qa_lane_origin("HTTP://Example.COM/a") == ("http", "example.com", 80)
     assert qa_lane_origin("https://Example.COM") == qa_lane_origin("HTTPS://example.com:443/b")
     assert qa_lane_origin("http://[::1]") == ("http", "::1", 80)
+    assert qa_lane_origin("http://[0:0:0:0:0:0:0:1]") == ("http", "::1", 80)
+    assert qa_lane_origin("http://[::ffff:127.0.0.1]") == ("http", "::ffff:7f00:1", 80)
+    assert qa_lane_origin("http://xn---demo-vbe9aya.example/") == ("http", "xn---demo-vbe9aya.example", 80)
+    assert qa_lane_origin("http://XN---DEMO-VBE9AYA.EXAMPLE") == ("http", "xn---demo-vbe9aya.example", 80)
+    assert qa_lane_origin("http://example.com.") == ("http", "example.com.", 80)
+    assert qa_lane_origin("http://example.com.") != qa_lane_origin("http://example.com")
     for bad_url in [
         None, 123, "", " http://h", "http://h ", "http://h/a b", "http://h/\x00", "http://h/\x7f",
         "ftp://h", "ws://h", "http://u@h", "http://u:p@h", "http://a\\@b",
         "http://", "http:///p", "http://:80", "http://h:0", "http://h:99999", "http://h:-1", "http://h:abc",
+        "http://κος-demo.example/", "http://ΚΟΣ-demo.example", "http://ß.example", "http://ẞ.example",
+        "http://ex%61mple.com", "http://%ce%ba%ce%bf%cf%82-demo.example",
+        "http://127.1", "http://0x7f.0.0.1", "http://0177.0.0.1", "http://2130706433",
+        "http://127.0.0.1.", "http://127.0.0.01", "http://256.0.0.1", "http://foo.123",
+        "http://[::1%25eth0]", "http://[::1%eth0]", "http://[not-an-ip]",
+        "http://.", "http://..", "http://.example.com", "http://example..com", "http://example.com..",
+        "http://example.com:80:80", "http://example.com:8_0", "http://example.com:+80",
     ]:
         assert qa_lane_origin(bad_url) is None
 
