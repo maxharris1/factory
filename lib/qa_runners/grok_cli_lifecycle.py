@@ -1415,8 +1415,63 @@ class GrokCliLifecycle:
         self._described: dict[str, AgentInfo] = {}
 
     def register_run(self, bound: BoundRun) -> None:
+        if not isinstance(bound, BoundRun):
+            raise ValueError("bound must be a BoundRun")
+        if self._config.work_root is not None:
+            persisted = replace(bound, account=_publish_account(bound.account))
+            self._write_state_entry(_LoadedState(PersistedRunState(persisted), _sha256_hex(bound.account)))
         self._bindings[bound.agent_id] = bound
         self._described.pop(bound.agent_id, None)
+
+    def load_state(self, agent_id: str) -> PersistedRunState | None:
+        entry = self._load_state_entry(agent_id)
+        return None if entry is None else entry.state
+
+    def _load_state_entry(self, agent_id: str) -> _LoadedState | None:
+        _, state_name, lock_name = _state_file_names(agent_id)
+        root = self._config.work_root
+        if root is None:
+            return None
+        with _open_runs_dir(root, create=False) as runs_fd:
+            if runs_fd is None:
+                return None
+            has_lock = _lstat_regular(runs_fd, lock_name)
+            has_state = _lstat_regular(runs_fd, state_name)
+            if not has_lock and not has_state:
+                return None
+            with _locked_run_file(runs_fd, lock_name):
+                raw = _read_state_bytes(runs_fd, state_name)
+                return None if raw is None else _deserialize_state(raw, agent_id)
+
+    def _write_state_entry(self, loaded: _LoadedState) -> None:
+        raw = _serialize_state(loaded)
+        stem, state_name, lock_name = _state_file_names(loaded.state.bound.agent_id)
+        root = self._config.work_root
+        if root is None:
+            return
+        with _open_runs_dir(root, create=True) as runs_fd:
+            assert runs_fd is not None
+            with _locked_run_file(runs_fd, lock_name):
+                _write_state_bytes(runs_fd, stem, state_name, raw)
+
+    def _update_state_entry(
+        self, agent_id: str, updater: Callable[[_LoadedState | None], _LoadedState | None]
+    ) -> _LoadedState | None:
+        stem, state_name, lock_name = _state_file_names(agent_id)
+        root = self._config.work_root
+        if root is None:
+            return None
+        with _open_runs_dir(root, create=True) as runs_fd:
+            assert runs_fd is not None
+            with _locked_run_file(runs_fd, lock_name):
+                raw = _read_state_bytes(runs_fd, state_name)
+                current = None if raw is None else _deserialize_state(raw, agent_id)
+                updated = updater(current)
+                if updated is None:
+                    return current
+                _check_state(updated, agent_id)
+                _write_state_bytes(runs_fd, stem, state_name, _serialize_state(updated))
+                return updated
 
     def probe_capabilities(self) -> CliCapabilities:
         result = _run_cli(self._config, CLI_HELP_ARGS)
