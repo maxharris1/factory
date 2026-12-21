@@ -7,6 +7,7 @@ import errno
 import fcntl
 from functools import wraps
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -1205,7 +1206,22 @@ def _observe_list(config: GrokCliLifecycleConfig, expected_run_id: str) -> _List
         cursor = next_cursor
 
 
-def _classify_observation(bound: BoundRun, get_ev: _GetEvidence, list_ev: _ListEvidence) -> RunObservation:
+def _account_matches(remote_account: str, bound: BoundRun, account_sha256: str | None) -> bool:
+    expected = _sha256_hex(bound.account) if account_sha256 is None else account_sha256
+    try:
+        actual = _sha256_hex(remote_account)
+    except UnicodeEncodeError:
+        return False
+    return hmac.compare_digest(actual, expected)
+
+
+def _classify_observation(
+    bound: BoundRun,
+    get_ev: _GetEvidence,
+    list_ev: _ListEvidence,
+    *,
+    account_sha256: str | None = None,
+) -> RunObservation:
     def obs(state: RunState, reason: str, remote_status: str = "unknown") -> RunObservation:
         return RunObservation(
             state, reason, _publish_account(bound.account), _published_run_id(bound.run_id), remote_status, bound.requested
@@ -1221,9 +1237,9 @@ def _classify_observation(bound: BoundRun, get_ev: _GetEvidence, list_ev: _ListE
         return _attributed(obs(state, "matched", remote_status), records)
 
     get_rec = get_ev.record
-    if get_rec is not None and get_rec.account != bound.account:
+    if get_rec is not None and not _account_matches(get_rec.account, bound, account_sha256):
         return obs("conflicting", "account-mismatch")
-    if any(match.account != bound.account for match in list_ev.matches):
+    if any(not _account_matches(match.account, bound, account_sha256) for match in list_ev.matches):
         return obs("conflicting", "account-mismatch")
     if len(list_ev.matches) > 1:
         return obs("conflicting", "duplicate-attempts")
@@ -1484,23 +1500,67 @@ class GrokCliLifecycle:
             )
         return _parse_cloud_help(result.stdout)
 
-    def observe_run(self, agent_id: str) -> RunObservation:
+    def _resolve_binding(self, agent_id: str) -> tuple[BoundRun, str] | None:
+        if self._config.work_root is not None:
+            entry = self._load_state_entry(agent_id)
+            return None if entry is None else (entry.state.bound, entry.account_sha256)
         bound = self._bindings.get(agent_id)
-        if bound is None:
-            return RunObservation("unknown", "unbound-run", "", "", "unknown")
+        return None if bound is None else (bound, _sha256_hex(bound.account))
+
+    def _persist_bound(
+        self,
+        bound: BoundRun,
+        account_sha256: str,
+        update: Callable[[PersistedRunState], PersistedRunState],
+    ) -> None:
+        if self._config.work_root is None:
+            return
+
+        def _apply(current: _LoadedState | None) -> _LoadedState | None:
+            if current is None or current.state.bound != bound or current.account_sha256 != account_sha256:
+                return None
+            return _LoadedState(update(current.state), current.account_sha256)
+
+        self._update_state_entry(bound.agent_id, _apply)
+
+    def _observe_binding(self, bound: BoundRun, account_sha256: str) -> RunObservation:
         get_result = _run_cli(self._config, (*CLI_COMMANDS["get"], bound.run_id, *CLI_FORMAT_ARGS))
         get_ev = _parse_get(get_result, bound.run_id)
         list_ev = _observe_list(self._config, bound.run_id)
-        observation = _classify_observation(bound, get_ev, list_ev)
-        if observation.reason == "matched":
-            self._described[agent_id] = AgentInfo(observation.machine, self._version(observation.cli_version))
+        observation = _classify_observation(bound, get_ev, list_ev, account_sha256=account_sha256)
+        if self._config.work_root is not None:
+            def _apply_observation(state: PersistedRunState) -> PersistedRunState:
+                if observation.reason == "matched":
+                    return replace(
+                        state,
+                        observation=observation,
+                        machine=observation.machine,
+                        cli_version=observation.cli_version,
+                    )
+                return replace(state, observation=observation)
+
+            self._persist_bound(bound, account_sha256, _apply_observation)
+        elif observation.reason == "matched":
+            self._described[bound.agent_id] = AgentInfo(observation.machine, self._version(observation.cli_version))
         return observation
+
+    def observe_run(self, agent_id: str) -> RunObservation:
+        resolved = self._resolve_binding(agent_id)
+        if resolved is None:
+            return RunObservation("unknown", "unbound-run", "", "", "unknown")
+        bound, account_sha256 = resolved
+        return self._observe_binding(bound, account_sha256)
 
     def _version(self, remote_cli_version: str) -> str:
         version = remote_cli_version if remote_cli_version != "unknown" else self._config.cli_version
         return f"grok-cli-{version}"
 
     def describe(self, agent_id: str) -> AgentInfo:
+        if self._config.work_root is not None:
+            state = self.load_state(agent_id)
+            if state is None:
+                return AgentInfo("unknown", self._version("unknown"))
+            return AgentInfo(state.machine, self._version(state.cli_version))
         return self._described.get(agent_id) or AgentInfo("unknown", self._version("unknown"))
 
     def status(self, agent_id: str) -> AgentStatus:

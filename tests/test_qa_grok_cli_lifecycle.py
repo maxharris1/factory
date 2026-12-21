@@ -77,13 +77,24 @@ def _write_fake_grok(tmp_path: Path, scenario: dict[str, Any]) -> tuple[Path, Pa
     scenario_path.write_text(json.dumps(scenario), encoding="utf-8")
 
     script = f"""#!{sys.executable}
-import json, os, sys, time
+import fcntl, json, os, sys, time
 from pathlib import Path
 
 SCENARIO, LOG, STATE = Path({str(scenario_path)!r}), Path({str(log_path)!r}), Path({str(state_path)!r})
 argv = sys.argv[1:]
+entry = {{"argv": argv, "env_keys": sorted(os.environ), "home": os.environ.get("HOME")}}
+lock_file = os.environ.get("GROK_TEST_LOCK_FILE")
+if lock_file:
+    with open(lock_file, "rb") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            entry["lock_acquired"] = False
+        else:
+            entry["lock_acquired"] = True
+            fcntl.flock(handle, fcntl.LOCK_UN)
 with LOG.open("a", encoding="utf-8") as handle:
-    handle.write(json.dumps({{"argv": argv, "env_keys": sorted(os.environ), "home": os.environ.get("HOME")}}) + "\\n")
+    handle.write(json.dumps(entry) + "\\n")
     handle.flush()
 
 data = json.loads(SCENARIO.read_text(encoding="utf-8"))
@@ -1951,13 +1962,18 @@ def test_state_store_refuses_unsafe_entries(tmp_path: Path, create: bool, locati
     else:
         path.mkdir()
 
-    runner, _, _ = _make_lifecycle(tmp_path, {}, bind=False, work_root=root)
+    runner, log_path, _ = _make_lifecycle(tmp_path, {}, bind=False, work_root=root)
     with pytest.raises(LaunchFailed) as error:
         if create:
             runner.register_run(BoundRun(AGENT_ID, RUN_ID, ACCOUNT))
         else:
             runner.load_state(AGENT_ID)
-    assert runner.observe_run(AGENT_ID).reason == "unbound-run"
+    assert AGENT_ID not in runner._bindings
+    with pytest.raises(LaunchFailed) as observe_error:
+        runner.observe_run(AGENT_ID)
+    with pytest.raises(LaunchFailed) as describe_error:
+        runner.describe(AGENT_ID)
+    assert _read_log(log_path) == []
 
     with pytest.raises(LaunchFailed) as exc:
         with lifecycle._open_runs_dir(root, create=create) as fd:
@@ -1967,7 +1983,7 @@ def test_state_store_refuses_unsafe_entries(tmp_path: Path, create: bool, locati
                     lifecycle._write_state_bytes(fd, stem, name, b"new")
                 else:
                     lifecycle._read_state_bytes(fd, name)
-    for failure in (error.value, exc.value):
+    for failure in (error.value, observe_error.value, describe_error.value, exc.value):
         assert str(failure) == "grok-cli state: unsafe path"
         assert failure.__cause__ is failure.__context__ is None
         assert SENTINEL not in repr(failure) and str(tmp_path) not in repr(failure)
@@ -2228,3 +2244,414 @@ def test_load_and_update_state_fail_closed_on_disk(tmp_path: Path) -> None:
             runner._update_state_entry(AGENT_ID, lambda _: pytest.fail("corrupt state reached updater"))
         _assert_state_outage(exc, f"grok-cli state: {reason}")
         assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize(
+    ("get_extra", "list_extra", "expected_served"),
+    [row[1:] for row in ATTRIBUTION_CASES],
+    ids=[row[0] for row in ATTRIBUTION_CASES],
+)
+def test_observe_run_reconstructs_attribution_and_evidence_on_fresh_instance(
+    tmp_path: Path,
+    get_extra: dict[str, Any],
+    list_extra: dict[str, Any],
+    expected_served: ServedAttribution,
+) -> None:
+    root = tmp_path / "work"
+    bound = BoundRun(AGENT_ID, RUN_ID, ACCOUNT, REQUESTED)
+    reg_dir = tmp_path / "reg"
+    reg_dir.mkdir()
+    registrar, _, _ = _make_lifecycle(reg_dir, {}, bind=False, work_root=root)
+    registrar.register_run(bound)
+
+    active_dir = tmp_path / "active"
+    active_dir.mkdir()
+    active_runner, _, _ = _make_lifecycle(
+        active_dir, _labelled("running", get_extra, list_extra), bind=False, work_root=root
+    )
+    active_obs = active_runner.observe_run(AGENT_ID)
+    assert (active_obs.state, active_obs.reason, active_obs.remote_status) == ("active", "matched", "running")
+    assert active_obs.requested == REQUESTED
+    assert active_obs.served == expected_served
+    assert (active_obs.activity_evidence, active_obs.execution_evidence) == ("unknown", "unknown")
+
+    reader_dir = tmp_path / "reader"
+    reader_dir.mkdir()
+    reader, reader_log, _ = _make_lifecycle(reader_dir, {}, bind=False, work_root=root)
+    assert reader.load_state(AGENT_ID) == PersistedRunState(bound, observation=active_obs)
+    assert _read_log(reader_log) == []
+
+    ended_get = {
+        **get_extra,
+        "activity_evidence": "observed",
+        "execution_evidence": "observed",
+        "machine": "gce-runner-1",
+        "cli_version": "2.0.1",
+    }
+    ended_list = {**list_extra, "activity_evidence": "observed", "execution_evidence": "observed"}
+    ended_dir = tmp_path / "ended"
+    ended_dir.mkdir()
+    ended_runner, _, _ = _make_lifecycle(
+        ended_dir, _labelled("completed", ended_get, ended_list), bind=False, work_root=root
+    )
+    assert ended_runner.status(AGENT_ID) == "ended"
+
+    reloaded = reader.load_state(AGENT_ID)
+    assert reloaded is not None and reloaded.observation is not None
+    assert reloaded.bound == bound
+    assert (reloaded.observation.state, reloaded.observation.reason, reloaded.observation.remote_status) == (
+        "ended",
+        "matched",
+        "completed",
+    )
+    assert reloaded.observation.requested == REQUESTED
+    assert reloaded.observation.served == expected_served
+    assert (reloaded.observation.activity_evidence, reloaded.observation.execution_evidence) == (
+        "observed",
+        "observed",
+    )
+    assert (reloaded.machine, reloaded.cli_version) == ("gce-runner-1", "2.0.1")
+    assert _read_log(reader_log) == []
+
+
+@pytest.mark.parametrize(
+    ("account", "published", "spoofs"),
+    [
+        (ACCOUNT, ACCOUNT, ["wrong-acct", "\udfff"]),
+        (f"{SENTINEL}@example.com", "[redacted-email]", ["[redacted-email]", "other@example.com", "\udfff"]),
+        (XAI_KEY, "[redacted-token]", ["[redacted-token]", "xai-" + "B" * 24, "\udfff"]),
+        (
+            f"{SENTINEL}@b.co " + " ".join(["a@b.co"] * 15),
+            "[redacted-account]",
+            ["[redacted-account]", "other@b.co", "\udfff"],
+        ),
+    ],
+    ids=["plain", "email", "xai-token", "oversize-expanded"],
+)
+def test_observe_run_account_sha256_and_spoof_rejection(
+    tmp_path: Path, account: str, published: str, spoofs: list[str]
+) -> None:
+    root = tmp_path / "work"
+    unbound_dir = tmp_path / "unbound"
+    unbound_dir.mkdir()
+    unbound, unbound_log, _ = _make_lifecycle(unbound_dir, {}, bind=False, work_root=root)
+    for directory in (root, root / "runs"):
+        assert unbound.observe_run(AGENT_ID) == RunObservation("unknown", "unbound-run", "", "", "unknown")
+        assert unbound.status(AGENT_ID) == "running"
+        assert unbound.describe(AGENT_ID) == AgentInfo("unknown", "grok-cli-unknown")
+        assert not directory.exists()
+        assert _read_log(unbound_log) == []
+        directory.mkdir()
+    assert unbound.observe_run(AGENT_ID).reason == "unbound-run"
+    assert unbound.describe(AGENT_ID) == AgentInfo("unknown", "grok-cli-unknown")
+    assert not list((root / "runs").iterdir())
+    assert _read_log(unbound_log) == []
+
+    reg_dir = tmp_path / "reg"
+    reg_dir.mkdir()
+    registrar, _, _ = _make_lifecycle(reg_dir, {}, bind=False, work_root=root)
+    registrar.register_run(BoundRun(AGENT_ID, RUN_ID, account))
+
+    match_dir = tmp_path / "match"
+    match_dir.mkdir()
+    matcher, _, _ = _make_lifecycle(
+        match_dir, _labelled("running", {"account": account}, {"account": account}), bind=False, work_root=root
+    )
+    matched = matcher.observe_run(AGENT_ID)
+    assert (matched.state, matched.reason, matched.account) == ("active", "matched", published)
+    assert SENTINEL not in repr(matched) and XAI_KEY not in repr(matched)
+    loaded = unbound.load_state(AGENT_ID)
+    assert loaded is not None and loaded.observation == matched
+
+    for index, spoof in enumerate(spoofs):
+        for source, scenario in (
+            ("get", _labelled("completed", {"account": spoof}, {"account": account})),
+            ("list", _labelled("completed", {"account": account}, {"account": spoof})),
+        ):
+            spoof_dir = tmp_path / f"spoof-{index}-{source}"
+            spoof_dir.mkdir()
+            observer, _, _ = _make_lifecycle(spoof_dir, scenario, bind=False, work_root=root)
+            obs = observer.observe_run(AGENT_ID)
+            assert (obs.state, obs.reason, obs.account) == ("conflicting", "account-mismatch", published)
+            assert observer.status(AGENT_ID) == "running"
+            reloaded = unbound.load_state(AGENT_ID)
+            assert reloaded is not None and reloaded.observation == obs
+
+
+def test_describe_offline_from_persisted_state_without_spawning(tmp_path: Path) -> None:
+    root = tmp_path / "work"
+    labelled = {
+        "get": _j(_item(machine="gce-runner-1", cli_version="2.0.1")),
+        "list": _j(_page([_item(machine="gce-runner-1")])),
+    }
+    failed = {"get": _raw(stderr="boom", exit_code=1), "list": _raw(stderr="boom", exit_code=1)}
+    unlabelled = _obs("running")
+    scenario = {key: [labelled[key], failed[key], unlabelled[key]] for key in ("get", "list")}
+
+    writer_dir = tmp_path / "writer"
+    writer_dir.mkdir()
+    writer, writer_log, _ = _make_lifecycle(writer_dir, scenario, bind=False, cli_version="1.9.0", work_root=root)
+
+    def offline_describe(agent_id: str) -> AgentInfo:
+        probe_dir = tmp_path / f"probe-{agent_id}-{len(_read_log(writer_log))}-{len(list(tmp_path.iterdir()))}"
+        probe_dir.mkdir()
+        probe, probe_log, _ = _make_lifecycle(probe_dir, {}, bind=False, cli_version="1.9.0", work_root=root)
+        info = probe.describe(agent_id)
+        assert _read_log(probe_log) == []
+        return info
+
+    assert offline_describe("never-bound") == AgentInfo("unknown", "grok-cli-1.9.0")
+    assert not root.exists()
+
+    writer.register_run(BoundRun(AGENT_ID, RUN_ID, ACCOUNT))
+    assert offline_describe(AGENT_ID) == AgentInfo("unknown", "grok-cli-1.9.0")
+    assert _read_log(writer_log) == []
+
+    first = writer.observe_run(AGENT_ID)
+    assert (first.machine, first.cli_version) == ("gce-runner-1", "2.0.1")
+    assert offline_describe(AGENT_ID) == AgentInfo("gce-runner-1", "grok-cli-2.0.1")
+
+    ended = _state_obs("ended", "matched", "completed")
+    stop = StopOutcome("confirmed", True, True, "confirmed", ended, True)
+    writer._write_state_entry(
+        _loaded_state(observation=first, stop=stop, machine="gce-runner-1", cli_version="2.0.1")
+    )
+
+    second = writer.observe_run(AGENT_ID)
+    assert (second.state, second.reason) == ("unknown", "cli-failed")
+    assert offline_describe(AGENT_ID) == AgentInfo("gce-runner-1", "grok-cli-2.0.1")
+    after_fail = writer.load_state(AGENT_ID)
+    assert after_fail is not None and after_fail.observation == second and after_fail.stop == stop
+
+    writer.register_run(BoundRun(AGENT_ID, RUN_ID, ACCOUNT))
+    assert offline_describe(AGENT_ID) == AgentInfo("unknown", "grok-cli-1.9.0")
+
+    third = writer.observe_run(AGENT_ID)
+    assert (third.state, third.reason) == ("active", "matched")
+    assert offline_describe(AGENT_ID) == AgentInfo("unknown", "grok-cli-1.9.0")
+
+
+def test_observe_run_concurrent_rebind_does_not_clobber(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "work"
+    first_email = f"{SENTINEL}-first@example.com"
+    second_email = f"{SENTINEL}-second@example.com"
+    real_run_cli = lifecycle._run_cli
+
+    def observe_with_midflight_hook(
+        name: str, initial: BoundRun, scenario: dict[str, Any], hook: Any
+    ) -> tuple[RunObservation, GrokCliLifecycle]:
+        case_dir = tmp_path / name
+        case_dir.mkdir()
+        runner, _, _ = _make_lifecycle(case_dir, scenario, bind=False, work_root=root)
+        runner.register_run(initial)
+        fired = False
+
+        def intercept(config: GrokCliLifecycleConfig, args: Any) -> Any:
+            nonlocal fired
+            if not fired:
+                fired = True
+                hook()
+            return real_run_cli(config, args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(lifecycle, "_run_cli", intercept)
+            obs = runner.observe_run(AGENT_ID)
+        assert fired
+        return obs, runner
+
+    rebound = BoundRun(AGENT_ID, "run-2", "other-acct", RequestedProfile("grok-4.7", "high"))
+    rebind_dir = tmp_path / "rebinder"
+    rebind_dir.mkdir()
+    rebinder, _, _ = _make_lifecycle(rebind_dir, {}, bind=False, work_root=root)
+
+    obs1, reader = observe_with_midflight_hook(
+        "rebind-run-id",
+        BoundRun(AGENT_ID, RUN_ID, ACCOUNT, RequestedProfile("grok-4.7", "low")),
+        _labelled("running", {"machine": "stale-host", "cli_version": "1.0.0"}, {}),
+        lambda: rebinder.register_run(rebound),
+    )
+    assert obs1.reason == "matched"
+    assert reader.load_state(AGENT_ID) == PersistedRunState(rebound)
+    assert reader.describe(AGENT_ID) == AgentInfo("unknown", "grok-cli-unknown")
+
+    same_placeholder_rebound = BoundRun(AGENT_ID, RUN_ID, second_email, REQUESTED)
+    obs2, reader2 = observe_with_midflight_hook(
+        "rebind-email-sha",
+        BoundRun(AGENT_ID, RUN_ID, first_email, REQUESTED),
+        _labelled("running", {"account": first_email, "machine": "stale-host"}, {"account": first_email}),
+        lambda: rebinder.register_run(same_placeholder_rebound),
+    )
+    assert obs2.reason == "matched"
+    loaded_entry = reader2._load_state_entry(AGENT_ID)
+    assert loaded_entry == _LoadedState(
+        PersistedRunState(BoundRun(AGENT_ID, RUN_ID, "[redacted-email]", REQUESTED)),
+        _sha256_hex(second_email),
+    )
+    assert reader2.describe(AGENT_ID) == AgentInfo("unknown", "grok-cli-unknown")
+
+    _, state_name, _ = lifecycle._state_file_names(AGENT_ID)
+    state_path = root / "runs" / state_name
+    obs3, reader3 = observe_with_midflight_hook(
+        "delete-midflight",
+        BoundRun(AGENT_ID, RUN_ID, ACCOUNT),
+        _labelled("running", {"machine": "stale-host"}, {}),
+        state_path.unlink,
+    )
+    assert obs3.reason == "matched"
+    assert not state_path.exists()
+    assert reader3.load_state(AGENT_ID) is None
+    assert reader3.describe(AGENT_ID) == AgentInfo("unknown", "grok-cli-unknown")
+
+
+def test_observe_run_and_describe_fail_closed_on_corrupt_state(tmp_path: Path) -> None:
+    root = tmp_path / "work"
+    runner, log_path, _ = _make_lifecycle(tmp_path, _obs("running"), work_root=root)
+    _, name, _ = lifecycle._state_file_names(AGENT_ID)
+    path = root / "runs" / name
+    base = json.loads(path.read_bytes())
+    cases = [
+        (b"{", "malformed"),
+        (b'{"schema_version":1,"schema_version":1}', "malformed"),
+        (b" " * (MAX_STATE_BYTES + 1), "oversize"),
+        (_mutated_payload(base, lambda p: p["bound"].update(agent_id="other")), "invalid"),
+        (_mutated_payload(base, lambda p: p["bound"].update(account=XAI_KEY)), "invalid"),
+    ]
+    for raw, reason in cases:
+        path.write_bytes(raw)
+        with pytest.raises(RunnerOutage) as observe_exc:
+            runner.observe_run(AGENT_ID)
+        _assert_state_outage(observe_exc, f"grok-cli state: {reason}")
+        with pytest.raises(RunnerOutage) as describe_exc:
+            runner.describe(AGENT_ID)
+        _assert_state_outage(describe_exc, f"grok-cli state: {reason}")
+        assert _read_log(log_path) == []
+        assert path.read_bytes() == raw
+
+
+def test_observe_run_persisted_files_zero_sentinel_leakage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw_stdout_marker = "RAW_STDOUT_MARKER_7382"
+    raw_stderr_marker = "RAW_STDERR_MARKER_7382"
+    monkeypatch.setenv("XAI_API_KEY", XAI_KEY)
+    monkeypatch.setenv("GROK_API_KEY", SENTINEL)
+    monkeypatch.setenv("UNRELATED_AMBIENT_VAR", SENTINEL)
+
+    for acct_idx, account in enumerate((f"{SENTINEL}@example.com", XAI_KEY)):
+        root = tmp_path / f"work-{acct_idx}"
+        reg_dir = tmp_path / f"reg-{acct_idx}"
+        reg_dir.mkdir()
+        registrar, _, _ = _make_lifecycle(reg_dir, {}, bind=False, work_root=root)
+        registrar.register_run(BoundRun(AGENT_ID, RUN_ID, account, REQUESTED))
+
+        for h_idx, hostile in enumerate(HOSTILE_VALUES):
+            extra = {
+                **{key: hostile for key in LABEL_KEYS},
+                "account": account,
+                "model": f"grok-{SENTINEL}",
+                "requested_model": f"grok-{SENTINEL}",
+                f"{SENTINEL}_extra": XAI_KEY,
+            }
+            case_dir = tmp_path / f"hostile-{acct_idx}-{h_idx}"
+            case_dir.mkdir()
+            observer, _, _ = _make_lifecycle(
+                case_dir,
+                {"get": _j(_item(**extra)), "list": _j(_page([_item(**extra)]))},
+                bind=False,
+                work_root=root,
+            )
+            obs = observer.observe_run(AGENT_ID)
+            assert obs.reason == "matched"
+            for surface in (repr(obs), repr(observer.describe(AGENT_ID)), repr(observer.load_state(AGENT_ID))):
+                for forbidden in (SENTINEL, XAI_KEY, raw_stdout_marker, raw_stderr_marker):
+                    assert forbidden not in surface
+
+        fail_dir = tmp_path / f"fail-{acct_idx}"
+        fail_dir.mkdir()
+        fail_observer, _, _ = _make_lifecycle(
+            fail_dir,
+            {
+                "get": _raw(
+                    f"{raw_stdout_marker} {SENTINEL} {XAI_KEY}",
+                    stderr=f"HTTP 401 Unauthorized {raw_stderr_marker} {SENTINEL} {XAI_KEY}",
+                    exit_code=1,
+                ),
+                "list": _raw(
+                    f"{raw_stdout_marker} {SENTINEL} {XAI_KEY}",
+                    stderr=f"login required {raw_stderr_marker} {SENTINEL} {XAI_KEY}",
+                    exit_code=1,
+                ),
+            },
+            bind=False,
+            work_root=root,
+        )
+        failed = fail_observer.observe_run(AGENT_ID)
+        assert (failed.state, failed.reason) == ("unknown", "auth-failed")
+
+        persisted_files = list((root / "runs").iterdir())
+        assert persisted_files
+        for path in persisted_files:
+            content = path.read_bytes()
+            for forbidden in (SENTINEL, XAI_KEY, raw_stdout_marker, raw_stderr_marker):
+                assert forbidden.encode("utf-8") not in content
+
+
+def test_observe_run_releases_locks_across_every_cli_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "work"
+    reg_dir = tmp_path / "reg"
+    reg_dir.mkdir()
+    registrar, _, _ = _make_lifecycle(reg_dir, {}, bind=False, work_root=root)
+    registrar.register_run(BoundRun(AGENT_ID, RUN_ID, ACCOUNT, REQUESTED))
+
+    _, _, lock_name = lifecycle._state_file_names(AGENT_ID)
+    lock_path = root / "runs" / lock_name
+    with lifecycle._open_runs_dir(root, create=False) as runs_fd:
+        assert runs_fd is not None
+        thread_lock = lifecycle._thread_lock_for(runs_fd, lock_name)
+
+    scenario = {
+        "get": _j(_item(status="completed", machine="gce-runner-1", cli_version="2.0.1")),
+        "list": _j(_page([_item(run_id="other-1", status="running")], "p2")),
+        "list:p2": _j(_page([_item(status="completed", machine="gce-runner-1", cli_version="2.0.1")])),
+    }
+    obs_dir = tmp_path / "obs"
+    obs_dir.mkdir()
+    observer, log_path, _ = _make_lifecycle(
+        obs_dir,
+        scenario,
+        bind=False,
+        extra_env={"GROK_TEST_LOCK_FILE": str(lock_path)},
+        work_root=root,
+    )
+
+    real_run_cli = lifecycle._run_cli
+    thread_lock_states: list[bool] = []
+
+    def check_unlocked(config: GrokCliLifecycleConfig, args: Any) -> Any:
+        thread_lock_states.append(thread_lock.locked())
+        return real_run_cli(config, args)
+
+    monkeypatch.setattr(lifecycle, "_run_cli", check_unlocked)
+    obs = observer.observe_run(AGENT_ID)
+    assert (obs.state, obs.reason) == ("ended", "matched")
+    assert thread_lock_states == [False, False, False]
+
+    entries = _read_log(log_path)
+    assert [entry["argv"] for entry in entries] == [
+        ["cloud", "get", RUN_ID, "--format", "json"],
+        ["cloud", "list", "--format", "json"],
+        ["cloud", "list", "--format", "json", "--cursor", "p2"],
+    ]
+    assert all(entry.get("lock_acquired") is True for entry in entries)
+
+    assert not thread_lock.locked()
+    with lock_path.open("rb") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(handle, fcntl.LOCK_UN)
+    reloaded = registrar.load_state(AGENT_ID)
+    assert reloaded is not None and reloaded.observation == obs
+    assert registrar.describe(AGENT_ID) == AgentInfo("gce-runner-1", "grok-cli-2.0.1")
