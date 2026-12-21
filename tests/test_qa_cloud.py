@@ -22349,3 +22349,142 @@ def test_checkout_stall_shadow_scope_never_acts(
     else:
         assert events == []
         assert seen == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize(
+    ("case", "expected_final"),
+    [
+        ("heartbeat-upload", ("defeated", "in-flight-result")),
+        ("heartbeat-liveness", ("wait", "liveness-current")),
+        ("boot-receipt", ("defeated", "progressed")),
+        ("heartbeat-pre-checkout", ("candidate", "threshold-met")),
+    ],
+)
+def test_checkout_stall_shadow_concurrent_stream_updates_stay_atomic(
+    tmp_path: Path,
+    replay_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    expected_final: tuple[str, str],
+) -> None:
+    class _PauseOnRelease:
+        def __init__(self, lock: threading.Lock) -> None:
+            self._lock = lock
+            self.arm = False
+            self.paused = threading.Event()
+            self.resume = threading.Event()
+            self.acquires = 0
+
+        def __enter__(self) -> None:
+            self._lock.acquire()
+            self.acquires += 1
+
+        def __exit__(self, *exc: object) -> None:
+            should_pause = self.arm
+            if should_pause:
+                self.arm = False
+            self._lock.release()
+            if should_pause:
+                self.paused.set()
+                assert self.resume.wait(timeout=5)
+
+    lab, row, receipts = _checkout_stall_lab(tmp_path, replay_root, shadow=REPO)
+    checkout_at = row.started_at + 34
+    lab.storage.objects[_first_live_key(row.runner, "startup/checkout.json")] = receipts["checkout"]
+    _private_poll(lab, checkout_at)
+    for elapsed in range(45, 856, 45):
+        _private_poll(lab, checkout_at + elapsed)
+    _poll_at(lab, checkout_at + 899)
+    assert _stall_pair(_checkout_stall_events(lab, row.job_id)[-1]) == ("wait", "below-threshold")
+
+    if case == "boot-receipt":
+        orig_list_keys = lab.storage.list_keys
+        lab.storage.list_keys = lambda prefix: (_ for _ in ()).throw(StorageError("transient"))
+        lab.run.now[0] = checkout_at + 901
+        lab.worker.stream_activity()
+        lab.storage.list_keys = orig_list_keys
+        _poll_at(lab, checkout_at + 914)
+        expected_gap = ("abstain", "observer-gap")
+    else:
+        lab.storage.objects[_heartbeat_key(row)] = b"malformed heartbeat\n"
+        lab.run.now[0] = checkout_at + 901
+        lab.worker.stream_activity()
+        _poll_at(lab, checkout_at + 914)
+        expected_gap = ("abstain", "liveness-unmonitored")
+    assert _stall_pair(_checkout_stall_events(lab, row.job_id)[-1]) == expected_gap
+
+    if case == "heartbeat-upload":
+        lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, f"{int(checkout_at + 915)} boot network")
+    elif case == "heartbeat-liveness":
+        lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, f"{int(checkout_at + 915)} started")
+    elif case == "boot-receipt":
+        lab.storage.objects[_first_live_key(row.runner, "startup/boot.json")] = receipts["boot"]
+    else:
+        lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(
+            row, f"{int(row.started_at + 5)} started", f"{int(checkout_at - 1)} checkout ok",
+        )
+
+    proxy = _PauseOnRelease(lab.worker._progress_lock)
+    lab.worker._progress_lock = proxy  # type: ignore[assignment]
+    arm_active = True
+    if case == "boot-receipt":
+        real_fold = qa_lane_progress.ProgressRecorder.fold_observation
+
+        def armed_fold(
+            self: qa_lane_progress.ProgressRecorder, attempt: qa_lane_progress.Attempt, now: float, read: Any,
+        ) -> qa_lane_progress.ObservationRecord:
+            if arm_active and attempt.lane_id == row.lane_id:
+                proxy.arm = True
+            return real_fold(self, attempt, now, read)
+
+        monkeypatch.setattr(qa_lane_progress.ProgressRecorder, "fold_observation", armed_fold)
+    else:
+        real_read = qa_lane_progress.ProgressRecorder.record_heartbeat_read
+
+        def armed_read(
+            self: qa_lane_progress.ProgressRecorder,
+            attempt: qa_lane_progress.Attempt,
+            now: float,
+            outcome: qa_lane_progress.HeartbeatRead,
+        ) -> qa_lane_progress.HeartbeatRecord:
+            if arm_active and attempt.lane_id == row.lane_id:
+                proxy.arm = True
+            return real_read(self, attempt, now, outcome)
+
+        monkeypatch.setattr(qa_lane_progress.ProgressRecorder, "record_heartbeat_read", armed_read)
+
+    lab.run.now[0] = checkout_at + 916
+    errors: list[BaseException] = []
+
+    def run_stream() -> None:
+        try:
+            lab.worker.stream_activity()
+        except BaseException as exc:
+            errors.append(exc)
+
+    stream_thread = threading.Thread(target=run_stream, daemon=True)
+    stream_thread.start()
+    try:
+        assert proxy.paused.wait(timeout=5)
+        arm_active = False
+        before_acquires = proxy.acquires
+        lab.worker.tick()
+        tick_acquires = proxy.acquires - before_acquires
+    finally:
+        proxy.resume.set()
+        stream_thread.join(timeout=5)
+    assert not stream_thread.is_alive()
+    assert not errors
+    lab.worker.tick()
+
+    events = _checkout_stall_events(lab, row.job_id)
+    assert [_stall_pair(detail) for detail in events] == [
+        ("abstain", "no-verified-checkout"),
+        ("wait", "below-threshold"),
+        expected_gap,
+        expected_final,
+    ]
+    assert tick_acquires == 1
+    if case == "heartbeat-pre-checkout":
+        assert events[-1].endswith("candidate:threshold-met observed=901s")

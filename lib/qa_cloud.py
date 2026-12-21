@@ -1862,6 +1862,67 @@ class QaWorker:
         reply = after if repeat else StopReply(after.reply_class, self.queue.now())
         self._progress(row, stop_reply=reply, stop_reply_repeat=repeat)
 
+    def _progress_locked(
+        self, recorder: ProgressRecorder, row: LaneRow, milestone: Milestone | None = None,
+        now: float | None = None, *, unavailable: bool = False, pool_member: str | None = None,
+        stop_reply: StopReply | None = None, stop_reply_repeat: bool = False,
+        launch_failure: LaunchFailureClass | None = None, provider: ProviderState | None = None,
+        heartbeat: Heartbeat | None = None, startup_offer: StartupOffer | None = None,
+    ) -> LaneProgress | None:
+        attempt = Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
+        if milestone is not None and now is None:
+            now = self.queue.now()
+        try:
+            collecting = self._streams_activity(row.runner)
+            observable = (
+                collecting and not self._progress_only() and hasattr(self.runners.get(row.runner), "activity")
+            )
+            observer = "available" if collecting else "unavailable"
+            if stop_reply is not None:
+                result = recorder.record_stop_reply(
+                    attempt, stop_reply, repeat=stop_reply_repeat, activity_observable=observable,
+                    observer=observer, launch_called_at=row.launch_called_at,
+                    started_at=row.started_at, agent_id=row.agent_id,
+                )
+            elif startup_offer is not None:
+                result = recorder.record_startup_offer(
+                    attempt, startup_offer, activity_observable=observable, observer=observer,
+                    launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
+                )
+            elif heartbeat is not None:
+                result = recorder.record_heartbeat(
+                    attempt, heartbeat, activity_observable=observable, observer=observer,
+                    launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
+                )
+            elif provider is not None:
+                result = recorder.record_provider_state(
+                    attempt, provider, activity_observable=observable, observer=observer,
+                    launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
+                )
+            elif unavailable or (milestone is None and not collecting):
+                result = recorder.mark_unavailable(
+                    attempt, activity_observable=observable, launch_called_at=row.launch_called_at,
+                    started_at=row.started_at, agent_id=row.agent_id,
+                )
+            elif milestone is None:
+                result = recorder.load(
+                    attempt, activity_observable=observable, observer=observer,
+                    launch_called_at=row.launch_called_at,
+                    started_at=row.started_at, agent_id=row.agent_id,
+                )
+            else:
+                result = recorder.record(
+                    attempt, milestone, now, activity_observable=observable, observer=observer,
+                    launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
+                    pool_member=pool_member, launch_failure=launch_failure,
+                )
+            if not isinstance(result, LaneProgress):
+                raise TypeError(f"expected LaneProgress, got {type(result).__name__}")
+            return result
+        except Exception as exc:
+            self._note_progress_error(row, exc)
+            return None
+
     def _progress(
         self, row: LaneRow, milestone: Milestone | None = None, now: float | None = None,
         *, unavailable: bool = False, pool_member: str | None = None,
@@ -1872,60 +1933,12 @@ class QaWorker:
         recorder = self.progress
         if row.runner == LOCAL_DOCKER_RUNNER or recorder is None or isinstance(recorder, _ProgressDefault):
             return None
-        attempt = Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
-        if milestone is not None and now is None:
-            now = self.queue.now()
         with self._progress_lock:
-            try:
-                collecting = self._streams_activity(row.runner)
-                observable = (
-                    collecting and not self._progress_only() and hasattr(self.runners.get(row.runner), "activity")
-                )
-                observer = "available" if collecting else "unavailable"
-                if stop_reply is not None:
-                    result = recorder.record_stop_reply(
-                        attempt, stop_reply, repeat=stop_reply_repeat, activity_observable=observable,
-                        observer=observer, launch_called_at=row.launch_called_at,
-                        started_at=row.started_at, agent_id=row.agent_id,
-                    )
-                elif startup_offer is not None:
-                    result = recorder.record_startup_offer(
-                        attempt, startup_offer, activity_observable=observable, observer=observer,
-                        launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
-                    )
-                elif heartbeat is not None:
-                    result = recorder.record_heartbeat(
-                        attempt, heartbeat, activity_observable=observable, observer=observer,
-                        launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
-                    )
-                elif provider is not None:
-                    result = recorder.record_provider_state(
-                        attempt, provider, activity_observable=observable, observer=observer,
-                        launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
-                    )
-                elif unavailable or (milestone is None and not collecting):
-                    result = recorder.mark_unavailable(
-                        attempt, activity_observable=observable, launch_called_at=row.launch_called_at,
-                        started_at=row.started_at, agent_id=row.agent_id,
-                    )
-                elif milestone is None:
-                    result = recorder.load(
-                        attempt, activity_observable=observable, observer=observer,
-                        launch_called_at=row.launch_called_at,
-                        started_at=row.started_at, agent_id=row.agent_id,
-                    )
-                else:
-                    result = recorder.record(
-                        attempt, milestone, now, activity_observable=observable, observer=observer,
-                        launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
-                        pool_member=pool_member, launch_failure=launch_failure,
-                    )
-                if not isinstance(result, LaneProgress):
-                    raise TypeError(f"expected LaneProgress, got {type(result).__name__}")
-                return result
-            except Exception as exc:
-                self._note_progress_error(row, exc)
-                return None
+            return self._progress_locked(
+                recorder, row, milestone, now, unavailable=unavailable, pool_member=pool_member,
+                stop_reply=stop_reply, stop_reply_repeat=stop_reply_repeat,
+                launch_failure=launch_failure, provider=provider, heartbeat=heartbeat, startup_offer=startup_offer,
+            )
 
     def _load_observation(self, row: LaneRow) -> ObservationRecord | None:
         if self._progress_only() and isinstance(self.progress, ProgressRecorder):
@@ -2993,12 +3006,24 @@ class QaWorker:
         with self._closing_lock if streaming else nullcontext():
             if streaming and self._closed_at(row) is not None:
                 return
+            self._save_heartbeat_read(row, outcome, heartbeat)
+
+    def _save_heartbeat_read(
+        self, row: LaneRow, outcome: HeartbeatRead, heartbeat: Heartbeat | None,
+    ) -> None:
+        recorder = self.progress
+        if row.runner == LOCAL_DOCKER_RUNNER or recorder is None or isinstance(recorder, _ProgressDefault):
+            return
+        attempt = Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
+        with self._progress_lock:
             now = self.queue.now()
-            self._save_observation(
-                row, lambda recorder, attempt: self._record_heartbeat_read(recorder, attempt, now, outcome),
-            )
-            if heartbeat is not None:
-                self._progress(row, heartbeat=heartbeat)
+            if heartbeat is not None and self._progress_locked(recorder, row, heartbeat=heartbeat) is None:
+                return
+            if self._progress_only() and isinstance(recorder, ProgressRecorder):
+                try:
+                    self._record_heartbeat_read(recorder, attempt, now, outcome)
+                except Exception as exc:
+                    self._note_progress_error(row, exc)
 
     def _record_heartbeat_read(
         self, recorder: ProgressRecorder, attempt: Attempt, now: float, outcome: HeartbeatRead,
@@ -3028,7 +3053,7 @@ class QaWorker:
 
     def _checkout_stall_input(self, plan: RunPlan, row: LaneRow) -> qa_checkout_stall.StallInput | None:
         recorder = self.progress
-        if not self._progress_only() or not isinstance(recorder, ProgressRecorder):
+        if not isinstance(recorder, ProgressRecorder):
             return None
         attempt = Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
         with self._progress_lock:
@@ -3039,7 +3064,8 @@ class QaWorker:
                 self._note_progress_error(row, exc)
                 return None
             heartbeat_record = self._heartbeat_reads.get((row.lane_id, row.attempt))
-        progress = self._progress(row)
+            progress = self._progress_locked(recorder, row)
+            cutoff = self.queue.now()
         if progress is None:
             return None
         with self.queue.connect() as connection:
@@ -3058,7 +3084,7 @@ class QaWorker:
             startup=progress.startup_offer,
             latest_attempt=int(latest_attempt),
             lane_active=row.state in OPEN,
-            cutoff=self.queue.now(),
+            cutoff=cutoff,
             heartbeat_record=heartbeat_record,
         )
 
@@ -3386,6 +3412,20 @@ class QaWorker:
                 self._save_observation(
                     row, lambda recorder, attempt: recorder.record_final(attempt, observed_at, outcome),
                 )
+
+    def _record_milestones_locked(
+        self, recorder: ProgressRecorder, row: LaneRow, milestones: list[Milestone], failed: bool,
+        now: float | None = None,
+    ) -> bool:
+        ok = True
+        for milestone in milestones:
+            if self._progress_locked(recorder, row, milestone, now) is None:
+                ok = False
+            if milestone == Milestone.CHECKPOINT:
+                self._checkpointed.add(row.lane_id)
+        if failed and self._progress_locked(recorder, row, unavailable=True) is None:
+            ok = False
+        return ok
 
     def _record_milestones(
         self, row: LaneRow, milestones: list[Milestone], failed: bool, now: float | None = None,
@@ -3744,12 +3784,34 @@ class QaWorker:
             if tally.listed:
                 tally.fetch_failed += 1
             milestones, failed = [], True
-        self._note_read(row, tally)
-        self._record_read(row, repo, milestones, failed, keys)
+        self._record_progress_poll(row, repo, tally, milestones, failed, keys)
         if failed:
             self._note(row, "checkpoints unavailable")
             return row.state not in OPEN
         return True
+
+    def _record_progress_poll(
+        self, row: LaneRow, repo: str, tally: ReadTally, milestones: list[Milestone], failed: bool,
+        keys: _LiveKeys | None,
+    ) -> None:
+        if isinstance(self.progress, ProgressRecorder) and self._progress_only():
+            with self._closing_lock:
+                if self._closed_at(row) is None and row.state in OPEN:
+                    def save(recorder: ProgressRecorder, attempt: Attempt) -> None:
+                        if failed:
+                            try:
+                                recorder.fold_observation(attempt, self.queue.now(), tally)
+                            except Exception as exc:
+                                self._note_progress_error(row, exc)
+                            self._record_milestones_locked(recorder, row, milestones, True, None)
+                            return
+                        if self._record_milestones_locked(recorder, row, milestones, False, None):
+                            recorder.fold_observation(attempt, self.queue.now(), tally)
+
+                    self._save_observation(row, save)
+                    return
+        self._note_read(row, tally)
+        self._record_read(row, repo, milestones, failed, keys)
 
     def _checkpoints(
         self, row: LaneRow, repo: str, target: telemetry.ReplayTarget, stream: LaneStream, first_activity_at: float | None,
