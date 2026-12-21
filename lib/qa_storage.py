@@ -37,6 +37,7 @@ CHECKPOINT_NOTE_CAP = 4096
 STARTUP_DIR = LIVE_DIR + "startup/"
 STARTUP_RECEIPT_CAP = 512
 STARTUP_PHASES = ("checkout-start", "checkout", "boot", "ready", "doctor-failed", "doctor-passed")
+CHECKS_PHASE = "checks"
 HEARTBEAT_DIR = LIVE_DIR + "heartbeat/"
 HEARTBEAT_CAP = 1024
 HEARTBEAT_ENTRIES = 16
@@ -174,7 +175,8 @@ def sweep(storage: Storage, repo: str, cutoff: datetime, *, dry_run: bool = Fals
 
 def links_for_lane(run_id: str, lane: int, pack_ids: Iterable[str], timeout: int, *,
                    storage: Storage, repo: str, scenario_ids: Iterable[str] = (),
-                   include_startup: bool = False, attempt: int | None = None) -> LaneLinks:
+                   include_startup: bool = False, include_checks: bool = False,
+                   attempt: int | None = None) -> LaneLinks:
     prefix = lane_prefix(repo, run_id, lane)
     _check_expires(timeout)
     if attempt is not None and (type(attempt) is not int or attempt < 1):
@@ -186,6 +188,7 @@ def links_for_lane(run_id: str, lane: int, pack_ids: Iterable[str], timeout: int
     except ValueError as exc:
         raise StorageError(str(exc)) from None
     live = prefix + LIVE_DIR
+    phases = (*STARTUP_PHASES, CHECKS_PHASE) if include_checks else STARTUP_PHASES
     return LaneLinks(
         result=storage.sign_upload(prefix + RESULT_NAME, RESULT_CAP, upload),
         bundle=storage.sign_upload(prefix + BUNDLE_NAME, BUNDLE_CAP, upload),
@@ -198,7 +201,7 @@ def links_for_lane(run_id: str, lane: int, pack_ids: Iterable[str], timeout: int
         ) for sid in scenarios),
         startup=tuple(
             StartupLink(phase, storage.sign_upload(f"{prefix}{STARTUP_DIR}{phase}.json", STARTUP_RECEIPT_CAP, upload))
-            for phase in (STARTUP_PHASES if include_startup else ())
+            for phase in (phases if include_startup else ())
         ),
         heartbeat=None if attempt is None else storage.sign_upload(
             f"{prefix}{HEARTBEAT_DIR}attempt-{attempt}.txt", HEARTBEAT_CAP, upload),
