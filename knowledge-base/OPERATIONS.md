@@ -102,6 +102,15 @@ served-model receipt. Neither may predate that attempt. The
 [offline tests](../tests/test_qa_grok_cli_worker.py) exercise simultaneous
 controls on one revision. Recovery and cancellation can use separate controls.
 
+## Claude QA account availability
+
+The [worker](../lib/qa_cloud.py) checks sign-in and pause state for the
+configured Claude environment before claiming fresh pooled work or moving
+a lane to that pool. If every member is signed out or paused, the job can
+wait for the next poll. A worker recovering an existing launch still consults
+the runner for its receipt. [Queue tests](../tests/test_qa_claude_pool_wait.py)
+cover account recovery, fallback and adoption after restart.
+
 ## Grok CLI checkout inspection
 
 On Linux, Grok 2.0.25 can print a required `<ID>` with no description in
