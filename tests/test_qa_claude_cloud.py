@@ -4337,6 +4337,24 @@ def test_pool_member_label_names_only_the_accepting_member(tmp_path: Path, kind:
 
 @pytest.mark.parametrize("kind", ["local", "remote"])
 @pytest.mark.parametrize("limited", [False, True], ids=["first", "after-limit"])
+def test_pooled_signin_refusal_preserves_attempt_history(tmp_path: Path, kind: str, limited: bool) -> None:
+    a, b = tmp_path / "a", tmp_path / "b"
+    runner, state = _observing_runner(tmp_path, kind, _pool(acct_a=a, acct_b=b))
+    (state / "mode.json").write_text(json.dumps({
+        "limited_config_dirs": [str(a)] if limited else [],
+        "launch_error": {"text": "Cloud sessions require a claude.ai sign-in"},
+    }))
+    with pytest.raises(LaunchFailed) as caught:
+        runner.launch(_lane(environment="qa-pool"))
+    assert _launch_accounts(state) == ([str(a), str(b)] if limited else [str(a)])
+    failure = claude_cloud.launch_failure_class(caught.value)
+    assert failure == ("cli-rejected" if limited else "signin-refused")
+    assert LAUNCH_FAILURE_PHASE[failure] == "possibly-submitted"
+    assert claude_cloud.project_setup_failure(caught.value) is None
+
+
+@pytest.mark.parametrize("kind", ["local", "remote"])
+@pytest.mark.parametrize("limited", [False, True], ids=["first", "after-limit"])
 def test_pooled_trust_prompt_attribution(tmp_path: Path, kind: str, limited: bool) -> None:
     a, b = tmp_path / "a", tmp_path / "b"
     runner, state = _observing_runner(tmp_path, kind, _pool(acct_a=a, acct_b=b))

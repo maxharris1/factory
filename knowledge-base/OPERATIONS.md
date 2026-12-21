@@ -226,7 +226,10 @@ explicit requirement to sign in to claude.ai. Check that the selected profile
 (`CLAUDE_CONFIG_DIR` for the lane’s environment) is signed in on the matching
 host as the QA OS user. The attempt remains `possibly-submitted`. Check for an
 existing session before considering another launch. This diagnosis grants no
-automatic retry or fallback.
+automatic retry or fallback. For a pooled SSH launch the
+[helper](../lib/qa_runners/_claude_cloud_exec.py) records whether the CLI
+exited on the first account. A sign-in refusal after a usage limit stays
+generic, as covered by the [pool tests](../tests/test_qa_claude_cloud.py).
 
 Factory never accepts a Claude workspace trust prompt automatically; it ends the
 PTY and fails closed with `workspace-refused`. Only the authorized host
