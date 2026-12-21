@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from lib.qa_runners import Lane, Launched, LaunchFailed, RunnerOutage, submission_uncertain, uncertain_submission
+from lib.qa_runners.grok_cli_contract import ContractDecision
 from lib.qa_runners.grok_cli_lifecycle import (
     CLI_COMMANDS,
     CLI_CURSOR_FLAG,
@@ -91,7 +92,7 @@ _FIXED_ENV: Mapping[str, str] = {"PATH": "/usr/bin:/bin", "GIT_TERMINAL_PROMPT":
 _ALLOWED_ENV = frozenset({*_FIXED_ENV, "HOME", "GROK_HOME", "GIT_CONFIG_NOSYSTEM", *APPROVED_GIT_CONFIG_VARS})
 _HELP_OPTION_RE = re.compile(
     r"(?:-[A-Za-z0-9],[ \t]*)?--(?P<name>[a-z][a-z0-9-]*)"
-    r"(?:[ =](?:<[^<>]*>|\[[^\[\]]*\]|[A-Z][A-Z0-9_-]*))?"
+    r"(?:[ =](?P<arg><[^<>]*>|\[[^\[\]]*\]|[A-Z][A-Z0-9_-]*))?"
     r"(?:,[ \t]*-[A-Za-z0-9])?"
     r"(?:(?:\t|[ ]{2,})(?P<desc>.*))?"
 )
@@ -101,12 +102,16 @@ _STDIN_DESCRIPTION_RE = re.compile(
     r"(?:(?:or|use|pass|give|specify)\s+)?(?:-|'-'|\"-\"|`-`)\s+(?:to\s+read|reads?|for|means)\s+"
     r"(?:(?:it|the\s+message|message)\s+)?(?:from\s+)?(?:stdin|standard\s+input)\.?"
 )
+_STDIN_FLAG_DESCRIPTION_RE = re.compile(
+    r"(?i)reads?\s+(?:the\s+)?(?:message|prompt)(?:\s+text)?\s+from\s+(?:stdin|standard\s+input)\.?"
+)
 _FLAG_DESCRIPTION_RE = re.compile(
     r"(?i)(?:(?:(?:set|select|choose|use)\s+(?:the\s+)?)?(?:(?:output|reasoning|speed|effort)\s+)?"
     r"(?:model|effort|speed|format|level|tier)(?:\s+to\s+(?:run|use))?|available)(?:\s+for\s+cloud\s+send)?\.?"
 )
 _CLAP_TRAILER_RE = re.compile(r"\s*\[(?P<key>default|possible values): (?P<values>[^\[\]]*)\]\Z")
 _CHOICE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_NO_CONTRACT = object()
 
 
 def _fail(code: str) -> LaunchFailed:
@@ -161,6 +166,7 @@ class SendCapabilities:
     long_format: bool
     params: frozenset[str] = frozenset()
     probe_error: str | None = None
+    stdin_flag: bool = False
 
 
 def _header_value(value: object) -> bool:
@@ -296,15 +302,34 @@ def _assignment(plan: LaunchPlan, lane: Lane, limit: int) -> bytes:
     return payload
 
 
-def _argv(binary: str, model: str, params: Mapping[str, str]) -> tuple[str, ...]:
+def _argv(binary: str, model: str, params: Mapping[str, str], stdin_flag: bool) -> tuple[str, ...]:
     argv = [binary, "cloud", "send", "--model", model]
     for name in ("effort", "speed"):
         if name in params:
             argv += [f"--{name}", params[name]]
-    return (*argv, "--message", "-", *CLI_FORMAT_ARGS)
+    delivery = ("--stdin",) if stdin_flag else ("--message", "-")
+    return (*argv, *delivery, *CLI_FORMAT_ARGS)
 
 
-def build_send(plan: object, config: object, *, now: object) -> SendCommand:
+def _check_contract(contract: object, plan: object) -> None:
+    matrix = contract.matrix if type(contract) is ContractDecision and contract.status == "compatible" else None
+    lane = plan.lane if isinstance(plan, LaunchPlan) and isinstance(plan.lane, Lane) else None
+    pairs = lane.model_params if lane is not None and isinstance(lane.model_params, tuple) else ()
+    flags = {
+        f"--{pair[0]}"
+        for pair in pairs
+        if isinstance(pair, tuple) and len(pair) == 2 and isinstance(pair[0], str) and pair[0] in SUPPORTED_CLI_PARAMS
+    }
+    if not (
+        matrix is not None
+        and "--stdin" in matrix.send_flags
+        and "--stdin" not in matrix.send_value_flags
+        and flags <= matrix.send_value_flags
+    ):
+        raise _fail("contract-unverified")
+
+
+def build_send(plan: object, config: object, *, now: object, stdin_flag: bool = False) -> SendCommand:
     if not isinstance(config, GrokCliSendConfig):
         raise _fail("config")
     plan, lane, target, env = _validate_plan(plan, now)
@@ -321,7 +346,7 @@ def build_send(plan: object, config: object, *, now: object) -> SendCommand:
         raise _fail("checkout-drift")
 
     return SendCommand(
-        argv=_argv(config.cli_binary, lane.model, dict(lane.model_params)),
+        argv=_argv(config.cli_binary, lane.model, dict(lane.model_params), stdin_flag),
         cwd=plan.cwd,
         env=env,
         stdin=stdin,
@@ -487,7 +512,7 @@ def _split_description(name: str, desc: str) -> tuple[str, frozenset[str] | None
                 return None
             choices = frozenset(values)
         desc = desc[: match.start()]
-    grammar = _STDIN_DESCRIPTION_RE if name == "message" else _FLAG_DESCRIPTION_RE
+    grammar = {"message": _STDIN_DESCRIPTION_RE, "stdin": _STDIN_FLAG_DESCRIPTION_RE}.get(name, _FLAG_DESCRIPTION_RE)
     return (desc, choices) if not desc or grammar.fullmatch(desc) else None
 
 
@@ -497,6 +522,7 @@ def _requested_params(argv: tuple[str, ...]) -> dict[str, str]:
 
 def _parse_send_help(text: str, requested: Mapping[str, str]) -> SendCapabilities:
     descriptions: dict[str, list[str]] = {}
+    takes_value: set[str] = set()
     in_options = True
     active: list[str] | None = None
     active_indent = 0
@@ -522,16 +548,21 @@ def _parse_send_help(text: str, requested: Mapping[str, str]) -> SendCapabilitie
             continue
         active = descriptions.setdefault(match.group("name"), [])
         active_indent = indent
+        if match.group("arg"):
+            takes_value.add(match.group("name"))
         if match.group("desc"):
             active.append(match.group("desc"))
 
     supported: dict[str, str] = {}
+    stdin_flag = False
     wanted = {"format": CLI_FORMAT_ARGS[1], **requested}
     for name, desc in descriptions.items():
         split = _split_description(name, " ".join(desc))
         if split is None:
             continue
         description, choices = split
+        if name == "stdin":
+            stdin_flag = bool(description) and choices is None and name not in takes_value
         if choices is None or name not in wanted or wanted[name] in choices:
             supported[name] = description
     return SendCapabilities(
@@ -539,6 +570,7 @@ def _parse_send_help(text: str, requested: Mapping[str, str]) -> SendCapabilitie
         long_model="model" in supported,
         long_format="format" in supported,
         params=frozenset(SUPPORTED_CLI_PARAMS & supported.keys()),
+        stdin_flag=stdin_flag,
     )
 
 
@@ -562,7 +594,7 @@ def probe_send_capabilities(command: SendCommand, config: GrokCliSendConfig) -> 
 def _require_private_delivery(caps: SendCapabilities, argv: tuple[str, ...]) -> None:
     if caps.probe_error is not None:
         raise _fail(f"probe-{caps.probe_error}")
-    if not caps.stdin_message:
+    if not (caps.stdin_flag if "--stdin" in argv else caps.stdin_message):
         raise _fail("private-delivery-unavailable")
     if not (caps.long_model and caps.long_format and _requested_params(argv).keys() <= caps.params):
         raise _fail("send-flags-unavailable")
@@ -1096,9 +1128,9 @@ class GrokCliSender:
 
     @contextmanager
     def _lane_session(
-        self, plan: object, now: object
+        self, plan: object, now: object, *, stdin_flag: bool = False
     ) -> Iterator[tuple[LaunchPlan, SendCommand, int, str, str, dict[str, object]]]:
-        command = build_send(plan, self._config, now=time.time() if now is None else now)
+        command = build_send(plan, self._config, now=time.time() if now is None else now, stdin_flag=stdin_flag)
         assert isinstance(plan, LaunchPlan)
         stem = hashlib.sha256(plan.lane.lane_id.encode()).hexdigest()[:24]
         name = f"{stem}.json"
@@ -1108,8 +1140,11 @@ class GrokCliSender:
         ):
             yield plan, command, lanes, stem, name, _binding(plan)
 
-    def send(self, plan: object, *, now: object = None) -> Launched:
-        with self._lane_session(plan, now) as (validated, command, lanes, stem, name, binding):
+    def send(self, plan: object, *, contract: object = _NO_CONTRACT, now: object = None) -> Launched:
+        stdin_flag = contract is not _NO_CONTRACT
+        if stdin_flag:
+            _check_contract(contract, plan)
+        with self._lane_session(plan, now, stdin_flag=stdin_flag) as (validated, command, lanes, stem, name, binding):
             state, adopted = _read_receipt(lanes, stem, binding)
             if state == "submitting":
                 raise _uncertain("submission-unresolved")
