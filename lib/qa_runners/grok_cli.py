@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from math import isfinite
 
 from lib.qa_runners import Lane
 from lib.qa_runners.grok_cli_accounts import EXCLUSION_CODES, REASONS, Candidate, TrustedEvidence
 from lib.qa_runners.grok_cli_contract import (
     PINNED_CLI_VERSION,
+    AbsenceDecision,
     CapabilityEvidence,
     CapabilityMatrix,
     CommandRequest,
@@ -17,11 +19,12 @@ from lib.qa_runners.grok_cli_contract import (
     WorkerConsumerDecision,
     capability_matrix,
     evaluate_contract,
+    listing_proves_absence,
 )
 from lib.qa_runners.grok_cli_help import capability_matrix_from_help
 from lib.qa_runners.grok_cli_plan import SUPPORTED_CLI_PARAMS, CheckoutSpec, LaunchPlan, PinRequest, Refusal
 from lib.qa_runners.pool import AccountStateReader
-from lib.qa_trial_profiles import ExecutionReceipt
+from lib.qa_trial_profiles import OMITTED, PIN, BoundProfile, ExecutionReceipt, qualify_attempt
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 
 __all__ = [
@@ -31,6 +34,7 @@ __all__ = [
     "PrivateCollectionProof",
     "ProductionOptIn",
     "ProductionProofBundle",
+    "ProofBundleVerdict",
     "ProofScope",
     "READINESS_REFUSAL_CODES",
     "ReadinessDecision",
@@ -38,6 +42,7 @@ __all__ = [
     "UnattendedCancellationProof",
     "evaluate_versioned_contract",
     "resolve_pin",
+    "verify_proof_bundle",
 ]
 
 FIRST_MISSING_PROOF_ORDER: tuple[str, ...] = (
@@ -57,6 +62,10 @@ READINESS_REFUSAL_CODES: frozenset[str] = EXCLUSION_CODES | REASONS | frozenset(
 _AUTO_SEGMENTS = frozenset({"auto", "default", "latest"})
 _GROK_PIN_RE = re.compile(r"\Agrok-[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
 _PARAM_VALUE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
+_SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_BUNDLE_PROOFS = FIRST_MISSING_PROOF_ORDER[5:]
+_BUNDLE_PROOF_SET = frozenset(_BUNDLE_PROOFS)
+_FIRST_BUNDLE_PROOF = _BUNDLE_PROOFS[0]
 
 
 def _validate_model(model: object, approved_models: frozenset[str]) -> Refusal | None:
@@ -284,3 +293,167 @@ class ReadinessDecision:
             raise ValueError("a refused decision requires a refusal code from the closed vocabulary")
         if self.launch_plan is not None:
             raise ValueError("a refused decision cannot carry a launch plan")
+
+
+@dataclass(frozen=True)
+class ProofBundleVerdict:
+    first_missing_proof: str | None
+    refusal_code: str | None
+    absence: AbsenceDecision | None
+
+    def __post_init__(self) -> None:
+        if self.first_missing_proof is None and self.refusal_code is None:
+            if type(self.absence) is not AbsenceDecision or self.absence.proves_absence is not True:
+                raise ValueError("a passed proof bundle verdict requires an absence decision that proves absence")
+            return
+        if type(self.first_missing_proof) is not str or self.first_missing_proof not in _BUNDLE_PROOF_SET:
+            raise ValueError("a refused proof bundle verdict requires a bundle proof from the closed order")
+        if type(self.refusal_code) is not str or self.refusal_code not in READINESS_REFUSAL_CODES:
+            raise ValueError("a refused proof bundle verdict requires a refusal code from the closed vocabulary")
+        if self.absence is not None:
+            raise ValueError("a refused proof bundle verdict cannot carry an absence decision")
+
+
+def _is_finite_number(value: object) -> bool:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _matches_scope(proof: ProofScope, launch_plan: LaunchPlan) -> bool:
+    for attr in ("account", "head", "environment_fingerprint"):
+        proof_val, plan_val = getattr(proof, attr), getattr(launch_plan, attr)
+        if type(proof_val) is not str or type(plan_val) is not str or not plan_val.strip() or proof_val != plan_val:
+            return False
+    return True
+
+
+def _is_fresh(recorded_at: object, now: int | float, max_age_seconds: int | float) -> bool:
+    if type(recorded_at) is not int:
+        return False
+    try:
+        age = now - recorded_at
+    except OverflowError:
+        return False
+    return 0 <= age <= max_age_seconds
+
+
+def _check_billing(proof: BillingProof, *_: object) -> str | None:
+    ok = (
+        proof.final is True and type(proof.category) is str and proof.category == "included"
+        and type(proof.paid_credit_debit) is int and proof.paid_credit_debit == 0
+        and type(proof.new_charges) is int and proof.new_charges == 0
+    )
+    return None if ok else "billing-not-settled-zero"
+
+
+def _check_served_profile(
+    proof: ServedProfileProof, launch_plan: LaunchPlan, _contract: object, now: int | float, max_age: int | float
+) -> str | None:
+    lane = launch_plan.lane
+    if type(lane) is not Lane or type(lane.model) is not str:
+        return "profile-not-qualified"
+    if _validate_model(lane.model, frozenset({lane.model})) is not None:
+        return "profile-not-qualified"
+    params_map = _lane_params(lane.model_params)
+    if isinstance(params_map, Refusal):
+        return "profile-not-qualified"
+    sorted_params = tuple(sorted(params_map.items()))
+    effort = ",".join(f"{key}={value}" for key, value in sorted_params) if sorted_params else None
+    effort_kind = PIN if sorted_params else OMITTED
+    bound = BoundProfile(
+        provider="cursor-cloud",
+        model=lane.model,
+        model_kind=PIN,
+        effort=effort,
+        effort_kind=effort_kind,
+        environment_fingerprint=launch_plan.environment_fingerprint,
+        params=sorted_params,
+    )
+    verdict = qualify_attempt(
+        bound, proof.attempt_id, proof.started_at, True, proof.receipts, now=now, max_age_seconds=max_age
+    )
+    ok = (
+        verdict.platform_attributed is True and verdict.model_attributed is True and verdict.refusals == ()
+        and (effort_kind != PIN or verdict.profile_attributed is True)
+    )
+    return None if ok else "profile-not-qualified"
+
+
+def _check_private_collection(proof: PrivateCollectionProof, *_: object) -> str | None:
+    ok = (
+        type(proof.archive_sha256) is str and type(proof.retained_archive_sha256) is str
+        and _SHA256_RE.fullmatch(proof.archive_sha256) is not None
+        and proof.archive_sha256 == proof.retained_archive_sha256
+        and proof.summary_verified is True and proof.private_export_verified is True
+    )
+    return None if ok else "collection-unverified"
+
+
+def _check_one_send_recovery(
+    proof: OneSendRecoveryProof, _plan: LaunchPlan, contract: object, *_: object
+) -> str | AbsenceDecision:
+    if not (proof.duplicate_send is False and proof.auto_retry is False and proof.reconcile_verified is True):
+        return "recovery-unverified"
+    absence = listing_proves_absence(contract, proof.listing)
+    return absence if absence.proves_absence else "absence-unproved"
+
+
+def _check_unattended_cancellation(proof: UnattendedCancellationProof, *_: object) -> str | None:
+    ok = (
+        proof.unattended_stop_verified is True
+        and proof.remote_terminal_confirmed is True
+        and proof.attended_only is False
+    )
+    return None if ok else "cancellation-unverified"
+
+
+_ProofDomainCheck = Callable[..., str | AbsenceDecision | None]
+_BUNDLE_PROOF_CHECKS: tuple[tuple[str, str, type[ProofScope], _ProofDomainCheck], ...] = (
+    ("settled-zero-paid-billing", "billing", BillingProof, _check_billing),
+    ("served-grok-profile", "served_profile", ServedProfileProof, _check_served_profile),
+    ("private-collection", "private_collection", PrivateCollectionProof, _check_private_collection),
+    ("one-send-recovery", "one_send_recovery", OneSendRecoveryProof, _check_one_send_recovery),
+    ("unattended-cancellation", "unattended_cancellation", UnattendedCancellationProof, _check_unattended_cancellation),
+)
+assert tuple(name for name, _, _, _ in _BUNDLE_PROOF_CHECKS) == _BUNDLE_PROOFS
+
+
+def verify_proof_bundle(
+    bundle: object,
+    launch_plan: object,
+    contract_decision: object,
+    *,
+    now: object,
+    max_age_seconds: object,
+) -> ProofBundleVerdict:
+    """Verify the five bound production proofs against launch_plan in FIRST_MISSING_PROOF_ORDER."""
+    if not _is_finite_number(now) or not _is_finite_number(max_age_seconds) or max_age_seconds < 0:
+        return ProofBundleVerdict(_FIRST_BUNDLE_PROOF, "invalid-clock", None)
+    if type(launch_plan) is not LaunchPlan:
+        return ProofBundleVerdict(_FIRST_BUNDLE_PROOF, "scope-mismatch", None)
+    if type(bundle) is not ProductionProofBundle:
+        code = "pilot-pass-only" if isinstance(bundle, Mapping) and "pilot" in bundle else "missing-proof"
+        return ProofBundleVerdict(_FIRST_BUNDLE_PROOF, code, None)
+    if all(getattr(bundle, slot) is None for _, slot, _, _ in _BUNDLE_PROOF_CHECKS):
+        code = "pilot-pass-only" if bundle.pilot_report is not None else "missing-proof"
+        return ProofBundleVerdict(_FIRST_BUNDLE_PROOF, code, None)
+
+    absence: AbsenceDecision | None = None
+    for proof_name, slot, proof_cls, domain_check in _BUNDLE_PROOF_CHECKS:
+        proof = getattr(bundle, slot)
+        if type(proof) is not proof_cls:
+            return ProofBundleVerdict(proof_name, "missing-proof", None)
+        if not _matches_scope(proof, launch_plan):
+            return ProofBundleVerdict(proof_name, "scope-mismatch", None)
+        if not _is_fresh(proof.recorded_at, now, max_age_seconds):
+            return ProofBundleVerdict(proof_name, "stale-proof", None)
+        outcome = domain_check(proof, launch_plan, contract_decision, now, max_age_seconds)
+        if isinstance(outcome, str):
+            return ProofBundleVerdict(proof_name, outcome, None)
+        if isinstance(outcome, AbsenceDecision):
+            absence = outcome
+    return ProofBundleVerdict(None, None, absence)
