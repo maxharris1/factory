@@ -283,6 +283,11 @@ def _normalize_clap_lines(lines: list[str], command: str) -> str | None:
                 return None
             commands.extend(parsed_commands)
         elif header == "Arguments:":
+            # Linux 2.0.25 leaves the get ID description blank. The exact
+            # synopsis and required Options section are still checked above.
+            if command == "get" and _trim_section_lines(section_lines) == ["  <ID>"]:
+                arguments = {"<ID>"}
+                continue
             parsed_args = _parse_arguments_section(section_lines)
             if parsed_args is None:
                 return None
