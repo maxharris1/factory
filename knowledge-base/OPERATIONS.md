@@ -342,7 +342,10 @@ the slow-lane triage table below rather than repeating setup or trust recovery.
 
 Open the ticket card to see the [newest running or queued primary QA run](../tests/test_dashboard_ticket_view.py)
 on the current head. A running or queued non-QA job takes precedence.
-Use the run strip to inspect an earlier report. Polling keeps that selection.
+Use the run strip to inspect an earlier report. On a phone, open the
+[runs menu](../tests/test_dashboard_qa_run_phone.py) beside the ticket breadcrumb.
+Choose by state when two runs share a round. Polling keeps that selection.
+Tap the ticket breadcrumb to return to the active run.
 
 | Observed fact | Check next |
 | --- | --- |
