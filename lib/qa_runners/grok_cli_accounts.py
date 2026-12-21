@@ -328,6 +328,11 @@ def _read_states(states: AccountStateReader | None, accounts: list[str]) -> Mapp
     return raw if isinstance(raw, Mapping) else {}
 
 
+def _planned_profile(launch: LaunchPlan) -> ProfileKey | Refusal:
+    env = dict(launch.env)
+    return measure_profile(ChildProfile(env["HOME"], env["GROK_HOME"]))
+
+
 def select(
     candidates: Sequence[Candidate],
     request: PinRequest,
@@ -368,6 +373,8 @@ def select(
         )
         if isinstance(result, Refusal):
             excluded[result.code] += 1
+        elif _planned_profile(result) != item.profile_key:
+            excluded["swapped-profile"] += 1
         else:
             ranked.append((_rank(state, index), result))
 

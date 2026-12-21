@@ -466,3 +466,38 @@ def test_no_selection_is_redacted(duplicate, tmp_path, git_fixture):
     assert result == NoSelection("no-eligible-candidate", (("duplicate-login", 1), ("missing-state", 1), ("swapped-profile", 1)))
     for private in (str(tmp_path), ACCOUNT, "personal-b", "login-a", _digest(a.proof)):
         assert private not in repr(result)
+
+
+@pytest.mark.parametrize("b_state", [AccountState(score=1), AccountState(paused=True)])
+def test_profile_rebound_after_binding_is_discarded(pair, tmp_path, git_fixture, b_state):
+    a, b, evidence = pair
+    link = tmp_path / "current"
+    link.symlink_to(a.profile.home.parent)
+    a = replace(a, profile=ChildProfile(link / "home", link / "grok"))
+    evidence.enroll(a, "login-a")
+
+    def read(accounts):
+        nxt = tmp_path / "next"
+        nxt.symlink_to(b.profile.home.parent)
+        nxt.replace(link)
+        return {ACCOUNT: AccountState(score=9), "personal-b": b_state}
+
+    result = _select([a, b], evidence, read, git_fixture)
+    if b_state.paused:
+        assert result == NoSelection("no-eligible-candidate", (("paused", 1), ("swapped-profile", 1)))
+    else:
+        assert _accounts(result) == ["personal-b"]
+        assert dict(result.plan.env)["HOME"] == str(b.profile.home.resolve())
+        assert result.excluded == (("swapped-profile", 1),)
+
+
+def test_stable_symlinked_profile_still_selected(pair, tmp_path, git_fixture):
+    a, b, evidence = pair
+    link = tmp_path / "current"
+    link.symlink_to(a.profile.home.parent)
+    a = replace(a, profile=ChildProfile(link / "home", link / "grok"))
+    evidence.enroll(a, "login-a")
+    states = _reader(**{ACCOUNT: AccountState(score=9), "personal-b": AccountState(score=1)})
+    result = _select([a, b], evidence, states, git_fixture)
+    assert _accounts(result) == [ACCOUNT, "personal-b"]
+    assert result.excluded == ()
