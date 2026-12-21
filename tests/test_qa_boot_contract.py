@@ -1,18 +1,20 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -22,7 +24,7 @@ from lib.brief import qa as qa_brief, render_qa_brief
 from lib.brief.qa import BOOT_PROBE_SLOTS, WORKTREE, LaneFacts, LaneKind, _probe_folder
 from lib.qa_cloud import _startup_receipt
 from lib.qa_lane_progress import Milestone
-from tests.procs import alive
+from tests.procs import alive, kill
 from tests.regenerate_brief_snapshots import QA_FACTS
 from tests.test_qa_brief import (
     _clone_without_remotes,
@@ -619,3 +621,167 @@ def test_unwritable_owner_prevents_readiness(tmp_path: Path, shell: str, case: s
         if owner.exists():
             owner.chmod(0o644)
         fixture.cleanup_server()
+
+
+_UNHEALTHY_CAPABLE_SERVER = "import os, pathlib\n" + _LOOPBACK_SERVER.replace(
+    "send_response(200)",
+    "send_response(503 if pathlib.Path(os.environ['UNHEALTHY_PID']).read_text() == str(os.getpid()) else 200)",
+)
+_DEAD_SERVICE_SERVER = "import time\ntime.sleep(60)\n"
+
+
+def _seed_swarm_tree(swarm: Path, bystander: int) -> None:
+    for name, text in {
+        "unrelated.txt": "keep me\n",
+        "startup-99/owner": f"other-run 99 1 {'0' * 40}\n{bystander}\n",
+        "probe-other-run/0/answer": "HTTP/1.0 200 OK\r\n\r\n",
+    }.items():
+        path = swarm / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+
+def _swarm_manifest(fixture: ReportedFixture, slot: Path) -> dict[str, str]:
+    manifest: dict[str, str] = {}
+
+    def record(folder: Path) -> None:
+        for path in folder.iterdir():
+            if path in (fixture.startup_dir(), slot):
+                continue
+            name, mode = str(path.relative_to(fixture.swarm)), path.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                if path != fixture.probe_dir():
+                    manifest[name] = "dir"
+                record(path)
+            elif stat.S_ISREG(mode):
+                manifest[name] = f"file:{hashlib.sha256(path.read_bytes()).hexdigest()}"
+            elif stat.S_ISLNK(mode):
+                manifest[name] = f"symlink:{path.readlink()}"
+            else:
+                manifest[name] = f"special:{stat.S_IFMT(mode):o}"
+
+    record(fixture.swarm)
+    return manifest
+
+
+def _assert_owner(fixture: ReportedFixture) -> tuple[int, int]:
+    facts = fixture.facts
+    identity, owner = (fixture.startup_dir() / "owner").read_text().splitlines()
+    assert identity == f"{facts.run_id} {facts.lane} {facts.attempt} {fixture.sha}"
+    owner_pid, server_pid = int(owner), int(fixture.server_pid.read_text())
+    assert alive(owner_pid) and alive(server_pid)
+    assert os.getpgid(server_pid) == owner_pid
+    return owner_pid, server_pid
+
+
+@pytest.mark.parametrize(
+    "case", ["first-boot", "healthy-reuse", "unhealthy-recovery", "dead-service", "foreign-listener"],
+)
+def test_reported_fixture_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    if not (shutil.which("ss") or shutil.which("lsof")):
+        pytest.skip("no listener backend here")
+    wait = 6
+    if case == "dead-service":
+        monkeypatch.setattr(qa_brief, "BOOT_WAIT_SECONDS", wait)
+    launched: set[int] = set()
+    bystander = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    try:
+        with _v4_stranger() if case == "foreign-listener" else nullcontext() as occupied_port:
+            fixture = make_reported_fixture(tmp_path, port=occupied_port)
+            fixture.worktree.mkdir()
+            _seed_swarm_tree(fixture.swarm, bystander.pid)
+            unhealthy = tmp_path / "unhealthy.pid"
+            unhealthy.write_text("")
+            fixture.env["UNHEALTHY_PID"] = str(unhealthy)
+            Path(fixture.env["SERVER_SCRIPT"]).write_text(
+                _DEAD_SERVICE_SERVER if case == "dead-service" else _UNHEALTHY_CAPABLE_SERVER
+            )
+            assert brief_block(render_qa_brief(fixture.facts, "claude-cloud"), "Boot") == brief_block(
+                render_qa_brief(fixture.facts, "cursor-cloud"), "Boot",
+            )
+            owner = fixture.startup_dir() / "owner"
+
+            def boot(slot: int) -> subprocess.CompletedProcess[str]:
+                claimed = fixture.probe_dir() / str(slot)
+                before = _swarm_manifest(fixture, claimed)
+                assert not claimed.exists()
+                try:
+                    proc = fixture.boot()
+                finally:
+                    if fixture.server_pid.exists():
+                        launched.add(int(fixture.server_pid.read_text()))
+                assert claimed.is_dir()
+                assert _swarm_manifest(fixture, claimed) == before
+                assert alive(bystander.pid)
+                return proc
+
+            def npm_calls() -> list[str]:
+                return fixture.npm_log.read_text().splitlines() if fixture.npm_log.exists() else []
+
+            def posted() -> list[str]:
+                return (tmp_path / "posted").read_text().splitlines()
+
+            def boot_outcome() -> str:
+                return json.loads((tmp_path / "posted.boot.json").read_bytes())["outcome"]
+
+            def assert_serving() -> None:
+                with urllib.request.urlopen(fixture.facts.lane_config.base_url, timeout=5) as response:
+                    assert response.status == 200
+
+            first = boot(slot=0)
+
+            if case == "dead-service":
+                assert first.returncode == 1, first
+                assert f"no answer within {wait} seconds" in first.stderr
+                assert "boot_seconds" not in first.stdout
+                assert not owner.exists()
+                assert npm_calls() == ["boot"]
+                assert posted() == ["boot"] and boot_outcome() == "ok"
+                assert _gone(int(fixture.server_pid.read_text()))
+                return
+
+            if case == "foreign-listener":
+                assert first.returncode == 1, first
+                base_url = fixture.facts.lane_config.base_url
+                assert f"something this lane did not start already answers at {base_url}" in first.stderr
+                assert "boot_seconds" not in first.stdout
+                assert not owner.exists()
+                assert npm_calls() == []
+                assert posted() == ["boot"] and boot_outcome() == "refused"
+                assert_serving()
+                return
+
+            assert first.returncode == 0, first
+            assert re.fullmatch(r"boot_seconds=\d+", first.stdout.strip()), first
+            assert npm_calls() == ["boot"]
+            assert posted() == ["boot", "ready"] and boot_outcome() == "ok"
+            assert_serving()
+            first_pids = _assert_owner(fixture)
+            if case == "first-boot":
+                return
+
+            owner_before = owner.read_bytes()
+            if case == "unhealthy-recovery":
+                unhealthy.write_text(str(first_pids[1]))
+                with pytest.raises(urllib.error.HTTPError, match="503"):
+                    assert_serving()
+            second = boot(slot=1)
+            assert second.returncode == 0, second
+            assert_serving()
+            second_pids = _assert_owner(fixture)
+
+            if case == "healthy-reuse":
+                assert second.stdout.strip() == "boot_seconds=0 (reused the instance this lane started)"
+                assert owner.read_bytes() == owner_before and second_pids == first_pids
+                assert npm_calls() == ["boot", "doctor"]
+                assert posted() == ["boot", "ready"]
+            else:
+                assert re.fullmatch(r"boot_seconds=\d+", second.stdout.strip()), second
+                assert all(_gone(pid) for pid in first_pids)
+                assert set(second_pids).isdisjoint(first_pids)
+                assert npm_calls() == ["boot", "doctor", "boot"]
+                assert posted() == ["boot", "ready", "boot", "ready"] and boot_outcome() == "ok"
+    finally:
+        bystander.kill()
+        bystander.wait()
+        kill(launched, launched)

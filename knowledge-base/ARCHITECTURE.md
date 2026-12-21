@@ -169,6 +169,11 @@ validation refuses invalid declarations or origin/policy changes, lenient
 parsing warns and falls back to the default `qa.lane`, and edits count as
 trust changes ([lane profile matrix](../tests/test_qa_lane_profiles.py)).
 
+The offline [`select_qa_lane` selector](../lib/qa_lane_profiles.py) returns a variant
+only when trusted bindings tie every selected check to existing journeys covered
+by one profile. [Selection tests](../tests/test_qa_lane_profiles.py) cover the
+default lane fallback, including exploratory runs and mixed requirements.
+
 With `qa.allocation`, [the runner policy](../lib/qa_runner_policy.py) selects one
 primary per repository and ticket. Dispatch stores the original draw in
 `jobs.detail.assignment`. The worker traverses `assignment.order` intersected with
