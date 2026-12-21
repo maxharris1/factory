@@ -7,6 +7,7 @@ import errno
 import fcntl
 from functools import wraps
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -364,6 +365,23 @@ class PersistedRunState:
 class _LoadedState:
     state: PersistedRunState
     account_sha256: str
+
+
+_FileStamp = tuple[int, int, int, int, int]
+
+
+@dataclass(frozen=True)
+class _StateSnapshot:
+    entry: _LoadedState
+    stamp: _FileStamp
+
+
+@dataclass(frozen=True)
+class _BoundTarget:
+    bound: BoundRun
+    account_sha256: str
+    snapshot: _StateSnapshot | None = None
+    version: int | None = None
 
 
 def _is_valid_label(value: object) -> bool:
@@ -768,15 +786,23 @@ def _open_runs_dir(work_root: Path, *, create: bool) -> Iterator[int | None]:
         yield runs_fd
 
 
+def _file_stamp(info: os.stat_result) -> _FileStamp:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 @_state_io
-def _lstat_regular(runs_fd: int, name: str) -> bool:
+def _stat_regular_stamp(runs_fd: int, name: str) -> _FileStamp | None:
     try:
         info = os.lstat(name, dir_fd=runs_fd)
     except FileNotFoundError:
-        return False
+        return None
     if not stat.S_ISREG(info.st_mode):
         raise LaunchFailed("grok-cli state: unsafe path")
-    return True
+    return _file_stamp(info)
+
+
+def _lstat_regular(runs_fd: int, name: str) -> bool:
+    return _stat_regular_stamp(runs_fd, name) is not None
 
 
 @_state_io
@@ -815,7 +841,7 @@ def _locked_run_file(runs_fd: int, lock_name: str) -> Iterator[None]:
 
 
 @_state_io
-def _read_state_bytes(runs_fd: int, state_name: str) -> bytes | None:
+def _read_state_bytes_with_stamp(runs_fd: int, state_name: str) -> tuple[bytes, _FileStamp] | None:
     if not _lstat_regular(runs_fd, state_name):
         return None
     try:
@@ -823,15 +849,21 @@ def _read_state_bytes(runs_fd: int, state_name: str) -> bytes | None:
     except FileNotFoundError:
         return None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             raise LaunchFailed("grok-cli state: unsafe path")
         raw = bytearray()
         limit = MAX_STATE_BYTES + 1
         while len(raw) < limit and (chunk := os.read(fd, limit - len(raw))):
             raw.extend(chunk)
-        return bytes(raw)
+        return bytes(raw), _file_stamp(info)
     finally:
         os.close(fd)
+
+
+def _read_state_bytes(runs_fd: int, state_name: str) -> bytes | None:
+    loaded = _read_state_bytes_with_stamp(runs_fd, state_name)
+    return None if loaded is None else loaded[0]
 
 
 @_state_io
@@ -1205,7 +1237,22 @@ def _observe_list(config: GrokCliLifecycleConfig, expected_run_id: str) -> _List
         cursor = next_cursor
 
 
-def _classify_observation(bound: BoundRun, get_ev: _GetEvidence, list_ev: _ListEvidence) -> RunObservation:
+def _account_matches(remote_account: str, bound: BoundRun, account_sha256: str | None) -> bool:
+    expected = _sha256_hex(bound.account) if account_sha256 is None else account_sha256
+    try:
+        actual = _sha256_hex(remote_account)
+    except UnicodeEncodeError:
+        return False
+    return hmac.compare_digest(actual, expected)
+
+
+def _classify_observation(
+    bound: BoundRun,
+    get_ev: _GetEvidence,
+    list_ev: _ListEvidence,
+    *,
+    account_sha256: str | None = None,
+) -> RunObservation:
     def obs(state: RunState, reason: str, remote_status: str = "unknown") -> RunObservation:
         return RunObservation(
             state, reason, _publish_account(bound.account), _published_run_id(bound.run_id), remote_status, bound.requested
@@ -1221,9 +1268,9 @@ def _classify_observation(bound: BoundRun, get_ev: _GetEvidence, list_ev: _ListE
         return _attributed(obs(state, "matched", remote_status), records)
 
     get_rec = get_ev.record
-    if get_rec is not None and get_rec.account != bound.account:
+    if get_rec is not None and not _account_matches(get_rec.account, bound, account_sha256):
         return obs("conflicting", "account-mismatch")
-    if any(match.account != bound.account for match in list_ev.matches):
+    if any(not _account_matches(match.account, bound, account_sha256) for match in list_ev.matches):
         return obs("conflicting", "account-mismatch")
     if len(list_ev.matches) > 1:
         return obs("conflicting", "duplicate-attempts")
@@ -1267,7 +1314,12 @@ def _classify_observation(bound: BoundRun, get_ev: _GetEvidence, list_ev: _ListE
     return obs("unknown", "not-listed")
 
 
-def _parse_stop_ack(result: _CliResult, bound: BoundRun) -> _StopAck:
+def _parse_stop_ack(
+    result: _CliResult,
+    bound: BoundRun,
+    *,
+    account_sha256: str | None = None,
+) -> _StopAck:
     if not result.ok:
         return _StopAck(False, result.error_reason or "cli-failed")
     if not result.stdout.strip():
@@ -1281,7 +1333,7 @@ def _parse_stop_ack(result: _CliResult, bound: BoundRun) -> _StopAck:
     run_id, account = payload.get(SCHEMA_RUN_ID_KEY), payload.get(SCHEMA_ACCOUNT_KEY)
     if not (isinstance(run_id, str) and isinstance(account, str)):
         return _StopAck(False, "malformed")
-    if (run_id, account) != (bound.run_id, bound.account):
+    if run_id != bound.run_id or not _account_matches(account, bound, account_sha256):
         return _StopAck(False, "mismatched-ack")
     acknowledged, status = payload.get(SCHEMA_STOP_ACK_KEY), payload.get(SCHEMA_STATUS_KEY)
     if (acknowledged is not None and not isinstance(acknowledged, bool)) or (
@@ -1413,6 +1465,7 @@ class GrokCliLifecycle:
         self._config = config
         self._bindings: dict[str, BoundRun] = {}
         self._described: dict[str, AgentInfo] = {}
+        self._binding_versions: dict[str, int] = {}
 
     def register_run(self, bound: BoundRun) -> None:
         if not isinstance(bound, BoundRun):
@@ -1422,12 +1475,13 @@ class GrokCliLifecycle:
             self._write_state_entry(_LoadedState(PersistedRunState(persisted), _sha256_hex(bound.account)))
         self._bindings[bound.agent_id] = bound
         self._described.pop(bound.agent_id, None)
+        self._binding_versions[bound.agent_id] = self._binding_versions.get(bound.agent_id, 0) + 1
 
     def load_state(self, agent_id: str) -> PersistedRunState | None:
         entry = self._load_state_entry(agent_id)
         return None if entry is None else entry.state
 
-    def _load_state_entry(self, agent_id: str) -> _LoadedState | None:
+    def _load_state_snapshot(self, agent_id: str) -> _StateSnapshot | None:
         _, state_name, lock_name = _state_file_names(agent_id)
         root = self._config.work_root
         if root is None:
@@ -1440,8 +1494,15 @@ class GrokCliLifecycle:
             if not has_lock and not has_state:
                 return None
             with _locked_run_file(runs_fd, lock_name):
-                raw = _read_state_bytes(runs_fd, state_name)
-                return None if raw is None else _deserialize_state(raw, agent_id)
+                loaded = _read_state_bytes_with_stamp(runs_fd, state_name)
+                if loaded is None:
+                    return None
+                raw, stamp = loaded
+                return _StateSnapshot(_deserialize_state(raw, agent_id), stamp)
+
+    def _load_state_entry(self, agent_id: str) -> _LoadedState | None:
+        snapshot = self._load_state_snapshot(agent_id)
+        return None if snapshot is None else snapshot.entry
 
     def _write_state_entry(self, loaded: _LoadedState) -> None:
         raw = _serialize_state(loaded)
@@ -1484,16 +1545,82 @@ class GrokCliLifecycle:
             )
         return _parse_cloud_help(result.stdout)
 
-    def observe_run(self, agent_id: str) -> RunObservation:
+    def _resolve_binding(self, agent_id: str) -> _BoundTarget | None:
+        if self._config.work_root is not None:
+            snapshot = self._load_state_snapshot(agent_id)
+            if snapshot is None:
+                return None
+            return _BoundTarget(snapshot.entry.state.bound, snapshot.entry.account_sha256, snapshot=snapshot)
         bound = self._bindings.get(agent_id)
         if bound is None:
-            return RunObservation("unknown", "unbound-run", "", "", "unknown")
+            return None
+        return _BoundTarget(bound, _sha256_hex(bound.account), version=self._binding_versions.get(agent_id, 0))
+
+    def _persist_bound(
+        self,
+        expected: _StateSnapshot,
+        update: Callable[[PersistedRunState], PersistedRunState],
+    ) -> _StateSnapshot | None:
+        root = self._config.work_root
+        if root is None:
+            return None
+        agent_id = expected.entry.state.bound.agent_id
+        stem, state_name, lock_name = _state_file_names(agent_id)
+        with _open_runs_dir(root, create=False) as runs_fd:
+            if runs_fd is None:
+                return None
+            has_lock = _lstat_regular(runs_fd, lock_name)
+            has_state = _lstat_regular(runs_fd, state_name)
+            if not has_lock and not has_state:
+                return None
+            with _locked_run_file(runs_fd, lock_name):
+                loaded = _read_state_bytes_with_stamp(runs_fd, state_name)
+                if loaded is None:
+                    return None
+                raw, stamp = loaded
+                current = _deserialize_state(raw, agent_id)
+                if current != expected.entry or stamp != expected.stamp:
+                    return None
+                updated = _LoadedState(update(current.state), current.account_sha256)
+                _check_state(updated, agent_id)
+                _write_state_bytes(runs_fd, stem, state_name, _serialize_state(updated))
+                new_stamp = _stat_regular_stamp(runs_fd, state_name)
+                return None if new_stamp is None else _StateSnapshot(updated, new_stamp)
+
+    def _observe_binding(self, target: _BoundTarget) -> tuple[RunObservation, _BoundTarget]:
+        bound = target.bound
         get_result = _run_cli(self._config, (*CLI_COMMANDS["get"], bound.run_id, *CLI_FORMAT_ARGS))
         get_ev = _parse_get(get_result, bound.run_id)
         list_ev = _observe_list(self._config, bound.run_id)
-        observation = _classify_observation(bound, get_ev, list_ev)
-        if observation.reason == "matched":
-            self._described[agent_id] = AgentInfo(observation.machine, self._version(observation.cli_version))
+        observation = _classify_observation(bound, get_ev, list_ev, account_sha256=target.account_sha256)
+        if self._config.work_root is not None:
+            if target.snapshot is None:
+                return observation, target
+
+            def _apply_observation(state: PersistedRunState) -> PersistedRunState:
+                if observation.reason == "matched":
+                    return replace(
+                        state,
+                        observation=observation,
+                        machine=observation.machine,
+                        cli_version=observation.cli_version,
+                    )
+                return replace(state, observation=observation)
+
+            next_snapshot = self._persist_bound(target.snapshot, _apply_observation)
+            return observation, replace(target, snapshot=next_snapshot)
+        if observation.reason == "matched" and self._binding_versions.get(bound.agent_id, 0) == target.version:
+            next_version = (target.version or 0) + 1
+            self._described[bound.agent_id] = AgentInfo(observation.machine, self._version(observation.cli_version))
+            self._binding_versions[bound.agent_id] = next_version
+            return observation, replace(target, version=next_version)
+        return observation, target
+
+    def observe_run(self, agent_id: str) -> RunObservation:
+        target = self._resolve_binding(agent_id)
+        if target is None:
+            return RunObservation("unknown", "unbound-run", "", "", "unknown")
+        observation, _ = self._observe_binding(target)
         return observation
 
     def _version(self, remote_cli_version: str) -> str:
@@ -1501,6 +1628,11 @@ class GrokCliLifecycle:
         return f"grok-cli-{version}"
 
     def describe(self, agent_id: str) -> AgentInfo:
+        if self._config.work_root is not None:
+            state = self.load_state(agent_id)
+            if state is None:
+                return AgentInfo("unknown", self._version("unknown"))
+            return AgentInfo(state.machine, self._version(state.cli_version))
         return self._described.get(agent_id) or AgentInfo("unknown", self._version("unknown"))
 
     def status(self, agent_id: str) -> AgentStatus:
@@ -1511,19 +1643,25 @@ class GrokCliLifecycle:
         if not assessment.unattended_capable or assessment.stop_command is None:
             return StopOutcome("refused", False, False, ", ".join(assessment.refusal_reasons), None, False)
 
-        pre = self.observe_run(agent_id)
+        target = self._resolve_binding(agent_id)
+        if target is None:
+            unbound = RunObservation("unknown", "unbound-run", "", "", "unknown")
+            return StopOutcome("unconfirmed", False, False, "unbound-run", unbound, False)
+
+        pre, target = self._observe_binding(target)
         if pre.state == "ended":
             return StopOutcome("already-ended", True, False, "already-ended", pre, False)
         if pre.state == "conflicting" or pre.reason in _PRECHECK_SKIP_STOP_REASONS:
             return StopOutcome("unconfirmed", False, False, pre.reason, pre, False)
 
-        bound = self._bindings[agent_id]
         ack = _parse_stop_ack(
-            _run_cli(self._config, (*assessment.stop_command, bound.run_id, *CLI_FORMAT_ARGS)), bound
+            _run_cli(self._config, (*assessment.stop_command, target.bound.run_id, *CLI_FORMAT_ARGS)),
+            target.bound,
+            account_sha256=target.account_sha256,
         )
 
         for _ in range(self._config.confirm_polls):
-            post = self.observe_run(agent_id)
+            post, target = self._observe_binding(target)
             if post.state == "ended":
                 return StopOutcome("confirmed", True, ack.acknowledged, "confirmed", post, True)
             if post.reason in _CONFIRM_STOP_EARLY_REASONS:
