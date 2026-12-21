@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import math
 import os
@@ -14,9 +14,13 @@ import time
 from types import MappingProxyType
 from typing import Literal
 
-from lib.qa_runners import AgentStatus, LaunchFailed, RunnerOutage
+from lib.qa_runners import AgentInfo, AgentStatus, LaunchFailed, RunnerOutage
+from lib.redact import redact
+from lib.schema import EFFORTS
 
 RunState = Literal["active", "ended", "unknown", "conflicting"]
+EvidenceState = Literal["observed", "unknown"]
+AttributionState = Literal["observed", "unknown", "conflicting"]
 StopStatus = Literal["confirmed", "already-ended", "unconfirmed", "refused"]
 _StatusClass = Literal["active", "ended", "unrecognized"]
 
@@ -38,6 +42,12 @@ SCHEMA_ACCOUNT_KEY: str = "account"
 SCHEMA_STATUS_KEY: str = "status"
 SCHEMA_LIST_RUNS_KEY: str = "runs"
 SCHEMA_LIST_NEXT_CURSOR_KEY: str = "next_cursor"
+SCHEMA_SERVED_MODEL_KEY: str = "served_model"
+SCHEMA_SERVED_EFFORT_KEY: str = "served_effort"
+SCHEMA_ACTIVITY_EVIDENCE_KEY: str = "activity_evidence"
+SCHEMA_EXECUTION_EVIDENCE_KEY: str = "execution_evidence"
+SCHEMA_MACHINE_KEY: str = "machine"
+SCHEMA_CLI_VERSION_KEY: str = "cli_version"
 ACTIVE_STATUSES: frozenset[str] = frozenset({"queued", "running", "active"})
 ENDED_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled", "stopped"})
 SCHEMA_STOP_ACK_KEY: str = "acknowledged"
@@ -65,6 +75,23 @@ _FORBIDDEN_ENV_NAMES: frozenset[str] = frozenset(
     }
 )
 _FORBIDDEN_ENV_PATTERN = re.compile(r"(?:API_?KEY|TOKEN|SECRET)", re.IGNORECASE)
+_RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+_MAX_ACCOUNT_CHARS = 128
+_MODEL_PATTERN = re.compile(r"(?=.{1,64}\Z)(?:cursor-)?(?:grok|claude|composer|gemini|gpt)(?:[-.][a-z0-9]+)*")
+_LABEL_PATTERN = re.compile(r"[A-Za-z0-9._+-]{1,64}")
+_EFFORT_PATTERN = re.compile("|".join(EFFORTS))
+_EVIDENCE_PATTERN = re.compile("observed")
+_SECRET_WORD_PATTERN = re.compile(r"key|token|secret|passw|bearer|cred", re.IGNORECASE)
+_REMOTE_LABEL_PATTERNS: Mapping[str, re.Pattern[str]] = MappingProxyType(
+    {
+        SCHEMA_SERVED_MODEL_KEY: _MODEL_PATTERN,
+        SCHEMA_SERVED_EFFORT_KEY: _EFFORT_PATTERN,
+        SCHEMA_ACTIVITY_EVIDENCE_KEY: _EVIDENCE_PATTERN,
+        SCHEMA_EXECUTION_EVIDENCE_KEY: _EVIDENCE_PATTERN,
+        SCHEMA_MACHINE_KEY: _LABEL_PATTERN,
+        SCHEMA_CLI_VERSION_KEY: _LABEL_PATTERN,
+    }
+)
 _AUTH_ERROR_PATTERN = re.compile(
     r"\b(?:unauthori[sz]ed|unauthenticated|authentication\s+failed|auth(?:entication)?\s+error|"
     r"not\s+logged\s+in|not\s+signed\s+in|not\s+authenticated|login\s+required|sign\s+in\s+required|"
@@ -128,9 +155,41 @@ def _require_nonempty_token(value: str, field_name: str, *, allow_leading_dash: 
         raise ValueError(f"{field_name} must not start with '-'")
 
 
+def _publishable(value: object, pattern: re.Pattern[str]) -> str | None:
+    # The pattern runs first so oversized text never reaches redact's cache.
+    if (
+        isinstance(value, str)
+        and pattern.fullmatch(value)
+        and not _SECRET_WORD_PATTERN.search(value)
+        and redact(value) == value
+    ):
+        return value
+    return None
+
+
 def _require_positive_int(value: int, field_name: str) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{field_name} must be a positive integer")
+
+
+@dataclass(frozen=True)
+class RequestedProfile:
+    model: str | None = None
+    effort: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.model is not None and _publishable(self.model, _MODEL_PATTERN) is None:
+            raise ValueError("requested model must be a known model slug of at most 64 characters")
+        if self.effort is not None and _publishable(self.effort, _EFFORT_PATTERN) is None:
+            raise ValueError("requested effort must be one of the known efforts")
+
+
+@dataclass(frozen=True)
+class ServedAttribution:
+    model: str | None = None
+    effort: str | None = None
+    model_status: AttributionState = "unknown"
+    effort_status: AttributionState = "unknown"
 
 
 @dataclass(frozen=True)
@@ -138,11 +197,17 @@ class BoundRun:
     agent_id: str
     run_id: str
     account: str
+    requested: RequestedProfile = field(default_factory=RequestedProfile)
 
     def __post_init__(self) -> None:
         _require_nonempty_token(self.agent_id, "agent_id")
-        _require_nonempty_token(self.run_id, "run_id", allow_leading_dash=False)
+        if not isinstance(self.run_id, str) or not _RUN_ID_PATTERN.fullmatch(self.run_id):
+            raise ValueError("run_id must be 1-128 characters from [A-Za-z0-9._:-] starting alphanumeric")
         _require_nonempty_token(self.account, "account")
+        if len(self.account) > _MAX_ACCOUNT_CHARS:
+            raise ValueError(f"account must be at most {_MAX_ACCOUNT_CHARS} characters")
+        if not isinstance(self.requested, RequestedProfile):
+            raise ValueError("requested must be a RequestedProfile")
 
 
 @dataclass(frozen=True)
@@ -152,6 +217,12 @@ class RunObservation:
     account: str
     run_id: str
     remote_status: str
+    requested: RequestedProfile = field(default_factory=RequestedProfile)
+    served: ServedAttribution = field(default_factory=ServedAttribution)
+    activity_evidence: EvidenceState = "unknown"
+    execution_evidence: EvidenceState = "unknown"
+    machine: str = "unknown"
+    cli_version: str = "unknown"
 
 
 @dataclass(frozen=True)
@@ -205,6 +276,7 @@ class GrokCliLifecycleConfig:
     max_list_items: int = 200
     confirm_polls: int = 1
     extra_env: Mapping[str, str] = field(default_factory=dict)
+    cli_version: str = "unknown"
 
     def __post_init__(self) -> None:
         _require_nonempty_token(self.cli_binary, "cli_binary")
@@ -223,6 +295,8 @@ class GrokCliLifecycleConfig:
         _require_positive_int(self.max_list_pages, "max_list_pages")
         _require_positive_int(self.max_list_items, "max_list_items")
         _require_positive_int(self.confirm_polls, "confirm_polls")
+        if _publishable(self.cli_version, _LABEL_PATTERN) is None:
+            raise ValueError("cli_version must be a label of at most 64 characters from [A-Za-z0-9._+-]")
 
         frozen_extra: dict[str, str] = {}
         for name, value in self.extra_env.items():
@@ -255,6 +329,8 @@ class _RunRecord:
     account: str
     status: str
     status_class: _StatusClass
+    # "" means the remote value was present but failed validation.
+    labels: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -389,7 +465,40 @@ def _parse_run_record(raw: object) -> _RunRecord | None:
     status_class: _StatusClass = (
         "active" if status in ACTIVE_STATUSES else "ended" if status in ENDED_STATUSES else "unrecognized"
     )
-    return _RunRecord(run_id=run_id, account=account, status=status, status_class=status_class)
+    labels = {
+        key: _publishable(raw[key], pattern) or ""
+        for key, pattern in _REMOTE_LABEL_PATTERNS.items()
+        if raw.get(key) is not None
+    }
+    return _RunRecord(run_id=run_id, account=account, status=status, status_class=status_class, labels=labels)
+
+
+def _merge_label(records: Sequence[_RunRecord], key: str) -> tuple[AttributionState, str | None]:
+    reported = {record.labels[key] for record in records if key in record.labels}
+    if not reported or reported == {""}:
+        return "unknown", None
+    if len(reported) > 1:
+        return "conflicting", None
+    return "observed", reported.pop()
+
+
+def _attributed(base: RunObservation, records: Sequence[_RunRecord]) -> RunObservation:
+    model_status, model = _merge_label(records, SCHEMA_SERVED_MODEL_KEY)
+    effort_status, effort = _merge_label(records, SCHEMA_SERVED_EFFORT_KEY)
+    if model_status == "conflicting" and effort_status == "observed":
+        effort_status, effort = "conflicting", None
+
+    def evidence(key: str) -> EvidenceState:
+        return "observed" if _merge_label(records, key)[0] == "observed" else "unknown"
+
+    return replace(
+        base,
+        served=ServedAttribution(model, effort, model_status, effort_status),
+        activity_evidence=evidence(SCHEMA_ACTIVITY_EVIDENCE_KEY),
+        execution_evidence=evidence(SCHEMA_EXECUTION_EVIDENCE_KEY),
+        machine=_merge_label(records, SCHEMA_MACHINE_KEY)[1] or "unknown",
+        cli_version=_merge_label(records, SCHEMA_CLI_VERSION_KEY)[1] or "unknown",
+    )
 
 
 def _parse_get(result: _CliResult, expected_run_id: str) -> _GetEvidence:
@@ -466,7 +575,11 @@ def _observe_list(config: GrokCliLifecycleConfig, expected_run_id: str) -> _List
 
 def _classify_observation(bound: BoundRun, get_ev: _GetEvidence, list_ev: _ListEvidence) -> RunObservation:
     def obs(state: RunState, reason: str, remote_status: str = "unknown") -> RunObservation:
-        return RunObservation(state, reason, bound.account, bound.run_id, remote_status)
+        return RunObservation(state, reason, redact(bound.account), bound.run_id, remote_status, bound.requested)
+
+    def matched(state: RunState, remote_status: str) -> RunObservation:
+        records = [record for record in (get_rec, list_rec) if record is not None]
+        return _attributed(obs(state, "matched", remote_status), records)
 
     get_rec = get_ev.record
     if get_rec is not None and get_rec.account != bound.account:
@@ -492,12 +605,12 @@ def _classify_observation(bound: BoundRun, get_ev: _GetEvidence, list_ev: _ListE
         and list_rec is not None
         and list_rec.status_class == "ended"
     ):
-        return obs("ended", "matched", get_rec.status)
+        return matched("ended", get_rec.status)
 
     if get_rec is not None and get_rec.status_class == "active":
-        return obs("active", "matched", get_rec.status)
+        return matched("active", get_rec.status)
     if list_rec is not None and list_rec.status_class == "active":
-        return obs("active", "matched", list_rec.status)
+        return matched("active", list_rec.status)
 
     errors = {err for err in (get_ev.error, list_ev.error) if err is not None}
     for code in ("auth-failed", "timeout", "oversize", "malformed"):
@@ -660,9 +773,11 @@ class GrokCliLifecycle:
     def __init__(self, config: GrokCliLifecycleConfig) -> None:
         self._config = config
         self._bindings: dict[str, BoundRun] = {}
+        self._described: dict[str, AgentInfo] = {}
 
     def register_run(self, bound: BoundRun) -> None:
         self._bindings[bound.agent_id] = bound
+        self._described.pop(bound.agent_id, None)
 
     def probe_capabilities(self) -> CliCapabilities:
         result = _run_cli(self._config, CLI_HELP_ARGS)
@@ -682,7 +797,17 @@ class GrokCliLifecycle:
         get_result = _run_cli(self._config, (*CLI_COMMANDS["get"], bound.run_id, *CLI_FORMAT_ARGS))
         get_ev = _parse_get(get_result, bound.run_id)
         list_ev = _observe_list(self._config, bound.run_id)
-        return _classify_observation(bound, get_ev, list_ev)
+        observation = _classify_observation(bound, get_ev, list_ev)
+        if observation.reason == "matched":
+            self._described[agent_id] = AgentInfo(observation.machine, self._version(observation.cli_version))
+        return observation
+
+    def _version(self, remote_cli_version: str) -> str:
+        version = remote_cli_version if remote_cli_version != "unknown" else self._config.cli_version
+        return f"grok-cli-{version}"
+
+    def describe(self, agent_id: str) -> AgentInfo:
+        return self._described.get(agent_id) or AgentInfo("unknown", self._version("unknown"))
 
     def status(self, agent_id: str) -> AgentStatus:
         return "ended" if self.observe_run(agent_id).state == "ended" else "running"

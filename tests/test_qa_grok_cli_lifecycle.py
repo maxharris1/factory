@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from lib.qa_runners import LaunchFailed, RunnerOutage, registered
+from lib.qa_runners import AgentInfo, LaunchFailed, RunnerOutage, registered
 from lib.qa_runners.grok_cli_lifecycle import (
     AttendedStopReceipt,
     BoundRun,
@@ -17,7 +17,9 @@ from lib.qa_runners.grok_cli_lifecycle import (
     CliCapabilities,
     GrokCliLifecycle,
     GrokCliLifecycleConfig,
+    RequestedProfile,
     RunObservation,
+    ServedAttribution,
     _parse_cloud_help,
     assess_capability,
 )
@@ -27,8 +29,8 @@ RUN_ID = "run-123"
 ACCOUNT = "personal-acct"
 
 
-def _item(run_id: str = RUN_ID, account: str = ACCOUNT, status: str = "running") -> dict[str, Any]:
-    return {"id": run_id, "account": account, "status": status}
+def _item(run_id: str = RUN_ID, account: str = ACCOUNT, status: str = "running", **extra: Any) -> dict[str, Any]:
+    return {"id": run_id, "account": account, "status": status, **extra}
 
 
 def _page(runs: list[dict[str, Any]], next_cursor: str | None = None) -> dict[str, Any]:
@@ -112,6 +114,9 @@ def _make_lifecycle(
     max_list_items: int = 20,
     confirm_polls: int = 1,
     extra_env: dict[str, str] | None = None,
+    requested: RequestedProfile | None = None,
+    cli_version: str = "unknown",
+    account: str = ACCOUNT,
 ) -> tuple[GrokCliLifecycle, Path, Path]:
     cli_path, log_path = _write_fake_grok(tmp_path, scenario)
     home = tmp_path / "isolated-home"
@@ -125,10 +130,13 @@ def _make_lifecycle(
         max_list_items=max_list_items,
         confirm_polls=confirm_polls,
         extra_env=extra_env or {},
+        cli_version=cli_version,
     )
     lifecycle = GrokCliLifecycle(config)
     if bind:
-        lifecycle.register_run(BoundRun(agent_id=AGENT_ID, run_id=RUN_ID, account=ACCOUNT))
+        lifecycle.register_run(
+            BoundRun(agent_id=AGENT_ID, run_id=RUN_ID, account=account, requested=requested or RequestedProfile())
+        )
     return lifecycle, log_path, home
 
 
@@ -944,3 +952,210 @@ def test_stop_strips_ambient_keys_and_never_leaks_raw_output(
         assert "XAI_API_KEY" not in entry["env_keys"]
         assert "GROK_API_KEY" not in entry["env_keys"]
         assert entry["home"] == str(home)
+
+
+REQUESTED = RequestedProfile(model="grok-4.7", effort="high")
+SERVED_GROK_HIGH = {"served_model": "grok-4.7", "served_effort": "high"}
+
+
+def _labelled(status: str, get_extra: dict[str, Any], list_extra: dict[str, Any]) -> dict[str, Any]:
+    return {"get": _j(_item(status=status, **get_extra)), "list": _j(_page([_item(status=status, **list_extra)]))}
+
+
+ATTRIBUTION_CASES: list[tuple[str, dict[str, Any], dict[str, Any], ServedAttribution]] = [
+    ("same-as-requested", SERVED_GROK_HIGH, SERVED_GROK_HIGH, ServedAttribution("grok-4.7", "high", "observed", "observed")),
+    ("substituted", {"served_model": "claude-opus-5-5", "served_effort": "medium"}, {}, ServedAttribution("claude-opus-5-5", "medium", "observed", "observed")),
+    ("bare-model-without-effort", {"served_model": "grok-4.7"}, {"served_model": "grok-4.7"}, ServedAttribution("grok-4.7", None, "observed", "unknown")),
+    ("suffixed-model-effort-not-inferred", {"served_model": "grok-4.7-xhigh"}, {}, ServedAttribution("grok-4.7-xhigh", None, "observed", "unknown")),
+    ("effort-only", {}, {"served_effort": "low"}, ServedAttribution(None, "low", "unknown", "observed")),
+    ("requested-echo-and-bare-keys-ignored", {"requested_model": "grok-4.7", "requested_effort": "high", "model": "grok-4.7", "effort": "high"}, {"model": "grok-4.7"}, ServedAttribution()),
+    ("nothing-reported", {}, {}, ServedAttribution()),
+    ("model-conflict-taints-effort", SERVED_GROK_HIGH, {"served_model": "grok-3", "served_effort": "high"}, ServedAttribution(None, None, "conflicting", "conflicting")),
+    ("effort-conflict", SERVED_GROK_HIGH, {"served_model": "grok-4.7", "served_effort": "low"}, ServedAttribution("grok-4.7", None, "observed", "conflicting")),
+    ("one-side-rejected-conflicts", SERVED_GROK_HIGH, {"served_model": "grok-4.7 ", "served_effort": "turbo"}, ServedAttribution(None, None, "conflicting", "conflicting")),
+    ("rejected-alone-is-unknown", {"served_model": "mystery-model", "served_effort": "HIGH"}, {}, ServedAttribution()),
+]
+
+
+@pytest.mark.parametrize("status", ["running", "completed"])
+@pytest.mark.parametrize(
+    ("get_extra", "list_extra", "expected"),
+    [row[1:] for row in ATTRIBUTION_CASES],
+    ids=[row[0] for row in ATTRIBUTION_CASES],
+)
+def test_attribution_keeps_requested_and_served_separate(
+    tmp_path: Path, status: str, get_extra: dict[str, Any], list_extra: dict[str, Any], expected: ServedAttribution
+) -> None:
+    lifecycle, _log, _home = _make_lifecycle(tmp_path, _labelled(status, get_extra, list_extra), requested=REQUESTED)
+    obs = lifecycle.observe_run(AGENT_ID)
+    assert obs.reason == "matched"
+    assert obs.requested == REQUESTED
+    assert obs.served == expected
+
+
+def test_attribution_uses_list_record_alone_when_get_fails(tmp_path: Path) -> None:
+    scenario = {"get": _raw(stderr="temporary error", exit_code=1), "list": _j(_page([_item(**SERVED_GROK_HIGH)]))}
+    lifecycle, _log, _home = _make_lifecycle(tmp_path, scenario)
+    obs = lifecycle.observe_run(AGENT_ID)
+    assert (obs.state, obs.served) == ("active", ServedAttribution("grok-4.7", "high", "observed", "observed"))
+    assert obs.requested == RequestedProfile()
+
+
+@pytest.mark.parametrize("status", ["running", "completed"])
+@pytest.mark.parametrize(
+    ("get_value", "list_value", "expected"),
+    [
+        (None, None, "unknown"),
+        ("observed", None, "observed"),
+        ("observed", "observed", "observed"),
+        ("observed", "unknown", "unknown"),
+        ("unknown", None, "unknown"),
+        (True, None, "unknown"),
+        ("yes", None, "unknown"),
+    ],
+)
+def test_evidence_is_observed_only_when_reported(
+    tmp_path: Path, status: str, get_value: Any, list_value: Any, expected: str
+) -> None:
+    def extra(value: Any) -> dict[str, Any]:
+        return {} if value is None else {"activity_evidence": value, "execution_evidence": value}
+
+    lifecycle, _log, _home = _make_lifecycle(tmp_path, _labelled(status, extra(get_value), extra(list_value)))
+    obs = lifecycle.observe_run(AGENT_ID)
+    assert obs.reason == "matched"
+    assert (obs.activity_evidence, obs.execution_evidence) == (expected, expected)
+
+
+FULL_LABELS = {
+    **SERVED_GROK_HIGH,
+    "activity_evidence": "observed",
+    "execution_evidence": "observed",
+    "machine": "gce-runner-1",
+    "cli_version": "1.4.0",
+}
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        {"get": _j(_item(account="wrong-acct", **FULL_LABELS)), "list": _j(_page([_item(**FULL_LABELS)]))},
+        {"get": _j(_item(**FULL_LABELS)), "list": _j(_page([_item(account="wrong-acct", **FULL_LABELS)]))},
+        {"get": _j(_item(**FULL_LABELS)), "list": _j(_page([_item(**FULL_LABELS), _item(**FULL_LABELS)]))},
+        {"get": _j(_item(status="completed", **FULL_LABELS)), "list": _j(_page([_item(**FULL_LABELS)]))},
+        {"get": _j(_item(status="paused", **FULL_LABELS)), "list": _j(_page([_item(status="paused", **FULL_LABELS)]))},
+        {"get": _j(_item(run_id="other", **FULL_LABELS)), "list": _j(_page([_item(status="completed", **FULL_LABELS)]))},
+        {"get": _j(_item(status="completed", **FULL_LABELS)), "list": _j(_page([]))},
+    ],
+    ids=["account-mismatch-get", "account-mismatch-list", "duplicates", "get-list-disagree", "unrecognized", "malformed-get", "not-listed"],
+)
+def test_unmatched_records_carry_no_attribution(tmp_path: Path, scenario: dict[str, Any]) -> None:
+    lifecycle, _log, _home = _make_lifecycle(tmp_path, scenario, requested=REQUESTED)
+    obs = lifecycle.observe_run(AGENT_ID)
+    assert obs.reason != "matched"
+    assert obs.requested == REQUESTED
+    assert (obs.served, obs.activity_evidence, obs.execution_evidence, obs.machine, obs.cli_version) == (
+        ServedAttribution(), "unknown", "unknown", "unknown", "unknown"
+    )
+    assert lifecycle.describe(AGENT_ID) == AgentInfo("unknown", "grok-cli-unknown")
+
+
+SENTINEL = "zq9sentinel"
+HOSTILE_VALUES: list[Any] = [
+    f"sk-ant-{SENTINEL}abcdefghijklmnopqrstuvwxyz0123",
+    f"ghp_{SENTINEL}abcdefghijklmnopqrstuvwxyz0",
+    f"{SENTINEL}0123456789abcdef0123456789abcdef",
+    f"grok-{SENTINEL}0123456789abcdef0123456789abcdef",
+    f"https://evil.example/{SENTINEL}",
+    f"{SENTINEL}@example.com",
+    f"grok-{SENTINEL}" + "a" * 80,
+    f"{SENTINEL}" + "a" * 80,
+    f"grok-{SENTINEL}\nline",
+    f"<b>{SENTINEL}</b>",
+    f"grok-{SENTINEL}\udc80",
+    f"grok-{SENTINEL}-token",
+    f"{SENTINEL}-secret",
+    {"value": SENTINEL},
+    [SENTINEL],
+]
+LABEL_KEYS = ("served_model", "served_effort", "activity_evidence", "execution_evidence", "machine", "cli_version")
+
+
+@pytest.mark.parametrize("hostile", HOSTILE_VALUES, ids=[f"hostile-{i}" for i in range(len(HOSTILE_VALUES))])
+def test_hostile_values_never_reach_observation_describe_or_errors(tmp_path: Path, hostile: Any) -> None:
+    extra = {
+        **{key: hostile for key in LABEL_KEYS},
+        "model": f"grok-{SENTINEL}",
+        "requested_model": f"grok-{SENTINEL}",
+        f"{SENTINEL}_extra": SENTINEL,
+    }
+    observation = {"get": _j(_item(**extra)), "list": _j(_page([_item(**extra)]))}
+    scenario = _stop_scenario([observation], _raw(f"{SENTINEL} stdout", stderr=f"{SENTINEL} stderr", exit_code=1))
+    lifecycle, _log, _home = _make_lifecycle(tmp_path, scenario)
+
+    obs = lifecycle.observe_run(AGENT_ID)
+    assert obs.reason == "matched"
+    assert (obs.served, obs.activity_evidence, obs.machine, obs.cli_version) == (
+        ServedAttribution(), "unknown", "unknown", "unknown"
+    )
+    outcome = lifecycle.stop_run(AGENT_ID)
+    with pytest.raises(RunnerOutage) as exc_info:
+        lifecycle.stop(AGENT_ID)
+    for published in (repr(obs), repr(lifecycle.describe(AGENT_ID)), repr(outcome), str(exc_info.value)):
+        assert SENTINEL not in published
+
+    if isinstance(hostile, str):
+        for kwargs in ({"model": hostile}, {"effort": hostile}):
+            with pytest.raises(ValueError) as profile_error:
+                RequestedProfile(**kwargs)
+            assert SENTINEL not in str(profile_error.value)
+        with pytest.raises(ValueError) as config_error:
+            GrokCliLifecycleConfig(cli_binary="grok", home=tmp_path, cli_version=hostile)
+        assert SENTINEL not in str(config_error.value)
+
+
+@pytest.mark.parametrize("bad_run_id", ["-run", "run 1", "run/1", "a" * 129, "", "run\n1", "рun"])
+def test_bound_identity_is_bounded_and_account_is_redacted(tmp_path: Path, bad_run_id: str) -> None:
+    with pytest.raises(ValueError):
+        BoundRun(agent_id=AGENT_ID, run_id=bad_run_id, account=ACCOUNT)
+    with pytest.raises(ValueError):
+        BoundRun(agent_id=AGENT_ID, run_id=RUN_ID, account="a" * 129)
+    BoundRun(agent_id=AGENT_ID, run_id="a" * 128, account="a" * 128)
+
+    email = f"{SENTINEL}@example.com"
+    scenario = {"get": _j(_item(account=email)), "list": _j(_page([_item(account=email)]))}
+    lifecycle, _log, _home = _make_lifecycle(tmp_path, scenario, account=email)
+    obs = lifecycle.observe_run(AGENT_ID)
+    assert (obs.state, obs.reason, obs.run_id) == ("active", "matched", RUN_ID)
+    assert SENTINEL not in repr(obs)
+
+
+def test_describe_reports_last_matched_run_without_spawning(tmp_path: Path) -> None:
+    labelled = {"get": _j(_item(machine="gce-runner-1", cli_version="2.0.1")), "list": _j(_page([_item(machine="gce-runner-1")]))}
+    failed = {"get": _raw(stderr="boom", exit_code=1), "list": _raw(stderr="boom", exit_code=1)}
+    unlabelled = _obs("running")
+    scenario = {key: [labelled[key], failed[key], unlabelled[key]] for key in ("get", "list")}
+    lifecycle, log_path, _home = _make_lifecycle(tmp_path, scenario, cli_version="1.9.0")
+
+    assert lifecycle.describe(AGENT_ID) == AgentInfo("unknown", "grok-cli-1.9.0")
+    assert lifecycle.describe("never-bound") == AgentInfo("unknown", "grok-cli-1.9.0")
+    assert _read_log(log_path) == []
+
+    first = lifecycle.observe_run(AGENT_ID)
+    assert (first.machine, first.cli_version) == ("gce-runner-1", "2.0.1")
+    calls = len(_read_log(log_path))
+    assert lifecycle.describe(AGENT_ID) == AgentInfo("gce-runner-1", "grok-cli-2.0.1")
+    assert len(_read_log(log_path)) == calls
+
+    assert lifecycle.observe_run(AGENT_ID).reason == "cli-failed"
+    assert lifecycle.describe(AGENT_ID) == AgentInfo("gce-runner-1", "grok-cli-2.0.1")
+
+    lifecycle.register_run(BoundRun(agent_id=AGENT_ID, run_id=RUN_ID, account=ACCOUNT))
+    assert lifecycle.describe(AGENT_ID) == AgentInfo("unknown", "grok-cli-1.9.0")
+
+    assert lifecycle.observe_run(AGENT_ID).reason == "matched"
+    assert lifecycle.describe(AGENT_ID) == AgentInfo("unknown", "grok-cli-1.9.0")
+
+
+def test_default_describe_version_is_unknown(tmp_path: Path) -> None:
+    lifecycle, _log, _home = _make_lifecycle(tmp_path, {}, bind=False)
+    assert lifecycle.describe(AGENT_ID) == AgentInfo("unknown", "grok-cli-unknown")
