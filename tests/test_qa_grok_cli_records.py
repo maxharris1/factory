@@ -1,4 +1,5 @@
 import ast
+from dataclasses import fields
 import json
 from pathlib import Path
 from uuid import UUID
@@ -111,3 +112,479 @@ def test_records_module_offline_and_unregistered():
             assert (node.module or "").split(".")[0] not in banned
     assert "grok_cli_records" not in path.with_name("__init__.py").read_text(encoding="utf-8")
     assert "grok-cli" not in registered()
+
+
+OTHER_BC, OTHER_WF, OTHER_SESS = (str(UUID(int=n)) for n in (901, 902, 903))
+BYSTANDER = dict(TARGET, bcId=OTHER_BC, workflowId=OTHER_WF, agentSessionId=OTHER_SESS)
+BYSTANDER_JSON = json.dumps(BYSTANDER)
+
+
+def _row_json(**overrides) -> str:
+    return json.dumps({**TARGET, **overrides})
+
+
+def _bystander_rows(count: int) -> str:
+    rows = [
+        dict(
+            TARGET,
+            bcId=str(UUID(int=1000 + i)),
+            workflowId=str(UUID(int=2000 + i)),
+            agentSessionId=str(UUID(int=3000 + i)),
+        )
+        for i in range(count)
+    ]
+    return "".join(json.dumps(row) + "\n" for row in rows)
+
+
+def _assert_refused(obs: records.RecordObservation, *, state: str, reason: str) -> None:
+    assert (obs.state, obs.reason) == (state, reason)
+    assert obs.reason in records.REASON_CODES
+    assert obs.terminal_observed is False
+    assert obs.matched_attempt is False
+    assert obs.absence_proven is False
+    assert obs.remote_status == "unknown"
+    assert obs.claims == records.DownstreamClaims()
+    assert obs.claims.lane_release_permitted is False
+    assert obs.attribution == records.RecordAttribution()
+
+
+_DUP_TOP = GET[:-1] + ', "status": "FINISHED"}'
+_DUP_NESTED_DICT = GET[:-1] + ', "meta": {"a": 1, "a": 2}}'
+_DUP_NESTED_LIST = GET[:-1] + ', "items": [{"k": 1, "k": 2}]}'
+_DUP_BYSTANDER_TOP = BYSTANDER_JSON[:-1] + ', "status": "FINISHED"}'
+_DUP_BYSTANDER_NESTED = BYSTANDER_JSON[:-1] + ', "meta": {"nested": {"x": 1, "x": 2}}}'
+_DUP_BYSTANDER_LIST = BYSTANDER_JSON[:-1] + ', "items": [1, {"k": "v", "k": "v2"}]}'
+
+
+@pytest.mark.parametrize("payload", [_DUP_TOP, _DUP_NESTED_DICT, _DUP_NESTED_LIST])
+def test_negative_matrix_duplicate_keys_in_get_and_list(payload):
+    get_res = records.decode_get_record(payload, cli_version=VERSION)
+    assert not get_res.ok and get_res.record is None and get_res.error == "duplicate-key"
+    list_res = records.decode_list_records(payload + "\n", cli_version=VERSION)
+    assert not list_res.ok and list_res.records == () and list_res.error == "duplicate-key"
+
+    obs_get = records.observe_records(BINDING, payload, LIST, cli_version=VERSION)
+    _assert_refused(obs_get, state="unknown", reason="duplicate-key")
+
+    obs_list = records.observe_records(BINDING, GET, payload + "\n", cli_version=VERSION)
+    _assert_refused(obs_list, state="unknown", reason="duplicate-key")
+
+
+@pytest.mark.parametrize(
+    "list_payload",
+    [
+        GET + "\n" + _DUP_BYSTANDER_TOP + "\n",
+        _DUP_BYSTANDER_NESTED + "\n" + GET + "\n",
+        GET + "\n" + _DUP_BYSTANDER_LIST + "\n",
+        "not-json\n" + _DUP_TOP + "\n",
+        _DUP_TOP + "\nnot-json\n",
+    ],
+)
+def test_negative_matrix_duplicate_keys_in_bystander_and_mixed_list(list_payload):
+    list_res = records.decode_list_records(list_payload, cli_version=VERSION)
+    assert not list_res.ok and list_res.error == "duplicate-key"
+    obs = records.observe_records(BINDING, GET, list_payload, cli_version=VERSION)
+    _assert_refused(obs, state="unknown", reason="duplicate-key")
+
+
+def test_negative_matrix_duplicate_keys_error_priority():
+    obs_dup_over_malformed = records.observe_records(BINDING, "{bad", _DUP_TOP + "\n", cli_version=VERSION)
+    _assert_refused(obs_dup_over_malformed, state="unknown", reason="duplicate-key")
+
+    obs_dup_over_malformed_rev = records.observe_records(BINDING, _DUP_TOP, "{bad\n", cli_version=VERSION)
+    _assert_refused(obs_dup_over_malformed_rev, state="unknown", reason="duplicate-key")
+
+    limits = records.DecodeLimits(max_get_bytes=len(_DUP_TOP), max_list_bytes=len(_DUP_TOP) + 10)
+    obs_oversize_over_dup = records.observe_records(
+        BINDING, _DUP_TOP + " ", _DUP_TOP + "\n", cli_version=VERSION, limits=limits
+    )
+    _assert_refused(obs_oversize_over_dup, state="unknown", reason="oversize")
+
+
+_DEEP_OBJECT = '{"a":' * 1500 + "1" + "}" * 1500
+_DEEP_ARRAY = "[" * 1500 + "]" * 1500
+
+_MALFORMED_SINGLE_PAYLOADS = [
+    pytest.param(GET[:-1] + ', "score": NaN}', id="nan"),
+    pytest.param(GET[:-1] + ', "score": Infinity}', id="pos-infinity"),
+    pytest.param(GET[:-1] + ', "score": -Infinity}', id="neg-infinity"),
+    pytest.param(GET[:-1] + ', "score": 1e1000}', id="overflow-pos-float"),
+    pytest.param(GET[:-1] + ', "score": -1e1000}', id="overflow-neg-float"),
+    pytest.param(GET[:-1] + ', "nested": {"x": [NaN]}}', id="nested-nan"),
+    pytest.param(_DEEP_OBJECT, id="deep-nesting-dict"),
+    pytest.param(_DEEP_ARRAY, id="deep-nesting-array"),
+    pytest.param(GET + GET, id="two-objects-one-line"),
+    pytest.param(GET + " " + BYSTANDER_JSON, id="two-objects-spaced"),
+    pytest.param(json.dumps([TARGET]), id="json-array"),
+    pytest.param(json.dumps({"runs": [TARGET]}), id="legacy-runs-wrapper"),
+    pytest.param(json.dumps({"runs": [TARGET], "next_cursor": "c1"}), id="legacy-runs-next-cursor"),
+    pytest.param(_row_json(runs=[]), id="forbidden-key-runs"),
+    pytest.param(_row_json(next_cursor="c1"), id="forbidden-key-next_cursor"),
+    pytest.param(_row_json(next_cursor=None), id="forbidden-key-next_cursor-none"),
+    pytest.param(_row_json(cursor="c1"), id="forbidden-key-cursor"),
+    pytest.param(_row_json(nextCursor="c1"), id="forbidden-key-nextCursor"),
+    pytest.param(_row_json(page_token="p1"), id="forbidden-key-page_token"),
+    pytest.param(_row_json(next_page_token="p1"), id="forbidden-key-next_page_token"),
+    pytest.param(_row_json(pageToken="p1"), id="forbidden-key-pageToken"),
+    pytest.param(_row_json(nextPageToken="p1"), id="forbidden-key-nextPageToken"),
+    pytest.param(json.dumps({"id": BC_ID, "account": ACCOUNT, "status": "completed"}), id="legacy-flat-shape"),
+    pytest.param(json.dumps({k: v for k, v in TARGET.items() if k != "bcId"}), id="missing-bcId"),
+    pytest.param(json.dumps({k: v for k, v in TARGET.items() if k != "workflowId"}), id="missing-workflowId"),
+    pytest.param(json.dumps({k: v for k, v in TARGET.items() if k != "agentSessionId"}), id="missing-agentSessionId"),
+    pytest.param(json.dumps({k: v for k, v in TARGET.items() if k != "status"}), id="missing-status"),
+    pytest.param(json.dumps({k: v for k, v in TARGET.items() if k != "isArchived"}), id="missing-isArchived"),
+    pytest.param(json.dumps({k: v for k, v in TARGET.items() if k != "isKilled"}), id="missing-isKilled"),
+    pytest.param(_row_json(bcId=""), id="blank-bcId"),
+    pytest.param(_row_json(workflowId="   "), id="whitespace-workflowId"),
+    pytest.param(_row_json(agentSessionId=None), id="null-agentSessionId"),
+    pytest.param(_row_json(status=123), id="int-status"),
+    pytest.param(_row_json(bcId="a\nb"), id="newline-in-bcId"),
+    pytest.param(_row_json(status="FIN\x00ISHED"), id="escaped-nul-in-status"),
+    pytest.param(_row_json(isArchived=0), id="int-isArchived"),
+    pytest.param(_row_json(isKilled="false"), id="str-isKilled"),
+    pytest.param(_row_json(isKilled=None), id="null-isKilled"),
+    pytest.param("\x00", id="raw-nul-only"),
+    pytest.param(GET + "\x00", id="raw-nul-trailing"),
+    pytest.param("\ud800", id="lone-surrogate-only"),
+    pytest.param(GET + "\ud800", id="lone-surrogate-trailing"),
+    pytest.param(None, id="non-string-none"),
+    pytest.param(123, id="non-string-int"),
+    pytest.param(b"{}", id="non-string-bytes"),
+    pytest.param(TARGET, id="non-string-dict"),
+]
+
+
+@pytest.mark.parametrize("payload", _MALFORMED_SINGLE_PAYLOADS)
+def test_negative_matrix_malformed_json_and_wrappers(payload):
+    get_res = records.decode_get_record(payload, cli_version=VERSION)
+    assert not get_res.ok and get_res.error == "malformed"
+
+    list_input = payload + "\n" if isinstance(payload, str) else payload
+    list_res = records.decode_list_records(list_input, cli_version=VERSION)
+    assert not list_res.ok and list_res.error == "malformed"
+
+    obs_get = records.observe_records(BINDING, payload, LIST, cli_version=VERSION)
+    _assert_refused(obs_get, state="unknown", reason="malformed")
+
+    obs_list = records.observe_records(BINDING, GET, list_input, cli_version=VERSION)
+    _assert_refused(obs_list, state="unknown", reason="malformed")
+
+
+@pytest.mark.parametrize(
+    "list_payload",
+    [
+        pytest.param(GET + "\n\n" + BYSTANDER_JSON + "\n", id="blank-internal-line"),
+        pytest.param(GET + "\n   \n" + BYSTANDER_JSON + "\n", id="whitespace-internal-line"),
+        pytest.param("\n" + GET + "\n", id="blank-leading-line"),
+        pytest.param(GET + "\n\n", id="blank-trailing-line"),
+        pytest.param(json.dumps(TARGET, indent=2), id="pretty-printed-object-in-list"),
+    ],
+)
+def test_negative_matrix_malformed_ndjson_lines(list_payload):
+    list_res = records.decode_list_records(list_payload, cli_version=VERSION)
+    assert not list_res.ok and list_res.error == "malformed"
+    obs = records.observe_records(BINDING, GET, list_payload, cli_version=VERSION)
+    _assert_refused(obs, state="unknown", reason="malformed")
+
+
+def test_negative_matrix_no_invented_pagination_surface():
+    forbidden = {
+        "cursor",
+        "next_cursor",
+        "nextCursor",
+        "page_token",
+        "next_page_token",
+        "pageToken",
+        "nextPageToken",
+        "paginate",
+        "fetch_next_page",
+    }
+    list_fields = {f.name for f in fields(records.ListDecodeResult)}
+    obs_fields = {f.name for f in fields(records.RecordObservation)}
+    assert forbidden.isdisjoint(list_fields)
+    assert forbidden.isdisjoint(obs_fields)
+    assert forbidden.isdisjoint(dir(records))
+
+
+def test_negative_matrix_pre_parse_bounds(monkeypatch):
+    def _must_not_parse(_raw: str):
+        pytest.fail("_loads_strict_json must not be called on pre-parse refusal")
+
+    monkeypatch.setattr(records, "_loads_strict_json", _must_not_parse)
+
+    limits = records.DecodeLimits(max_get_bytes=5, max_list_bytes=12, max_record_bytes=5, max_list_records=3)
+
+    assert records.decode_get_record("ééé", cli_version=VERSION, limits=limits).error == "oversize"
+    assert records.decode_get_record("123456", cli_version=VERSION, limits=limits).error == "oversize"
+    assert records.decode_list_records("ééééééé", cli_version=VERSION, limits=limits).error == "oversize"
+    assert records.decode_list_records("ok\nééé\nok", cli_version=VERSION, limits=limits).error == "oversize"
+    assert records.decode_list_records("a\nb\nc\nd\n", cli_version=VERSION, limits=limits).error == "oversize"
+    assert records.decode_list_records("x\n" * 21, cli_version=VERSION).error == "oversize"
+
+    assert records.decode_get_record("a\x00b", cli_version=VERSION, limits=limits).error == "malformed"
+    assert records.decode_get_record("\ud800", cli_version=VERSION, limits=limits).error == "malformed"
+    assert records.decode_list_records("a\x00b", cli_version=VERSION, limits=limits).error == "malformed"
+    assert records.decode_list_records("\ud800", cli_version=VERSION, limits=limits).error == "malformed"
+
+    obs_get = records.observe_records(BINDING, "ééé", "", cli_version=VERSION, limits=limits)
+    _assert_refused(obs_get, state="unknown", reason="oversize")
+
+    obs_list = records.observe_records(BINDING, "", "ok\nééé", cli_version=VERSION, limits=limits)
+    _assert_refused(obs_list, state="unknown", reason="oversize")
+
+    obs_count = records.observe_records(BINDING, "", "x\n" * 21, cli_version=VERSION)
+    _assert_refused(obs_count, state="unknown", reason="oversize")
+
+
+@pytest.mark.parametrize("field_name", ["max_get_bytes", "max_list_bytes", "max_record_bytes", "max_list_records"])
+@pytest.mark.parametrize("bad_value", [0, -1, False, True, 1.5, "10", None])
+def test_negative_matrix_pre_parse_bounds_invalid_limits(field_name, bad_value):
+    with pytest.raises(ValueError):
+        records.DecodeLimits(**{field_name: bad_value})
+
+
+def _bypassed_binding(**attrs) -> records.AttemptBinding:
+    inst = object.__new__(records.AttemptBinding)
+    for key, value in attrs.items():
+        object.__setattr__(inst, key, value)
+    return inst
+
+
+def _bypassed_profile(**attrs) -> records.TrustedProfile:
+    inst = object.__new__(records.TrustedProfile)
+    for key, value in attrs.items():
+        object.__setattr__(inst, key, value)
+    return inst
+
+
+@pytest.mark.parametrize(
+    "bad_binding",
+    [
+        pytest.param(None, id="none"),
+        pytest.param("not-a-binding", id="str"),
+        pytest.param({}, id="dict"),
+        pytest.param(PROFILE, id="profile-not-binding"),
+        pytest.param(_bypassed_binding(), id="bypassed-empty"),
+        pytest.param(
+            _bypassed_binding(attempt_id=AGENT_ID, bc_id=BC_ID, workflow_id=WORKFLOW_ID, agent_session_id=SESSION_ID),
+            id="bypassed-missing-profile",
+        ),
+        pytest.param(
+            _bypassed_binding(
+                attempt_id=AGENT_ID, bc_id="", workflow_id=WORKFLOW_ID, agent_session_id=SESSION_ID, profile=PROFILE
+            ),
+            id="bypassed-empty-bc-id",
+        ),
+        pytest.param(
+            _bypassed_binding(
+                attempt_id=AGENT_ID, bc_id=BC_ID, workflow_id=BC_ID, agent_session_id=SESSION_ID, profile=PROFILE
+            ),
+            id="bypassed-colliding-ids",
+        ),
+        pytest.param(
+            _bypassed_binding(
+                attempt_id=AGENT_ID,
+                bc_id=BC_ID,
+                workflow_id=WORKFLOW_ID,
+                agent_session_id=SESSION_ID,
+                profile=_bypassed_profile(account="", environment_name="qa-lab", requested_model=None, requested_effort=None),
+            ),
+            id="bypassed-invalid-profile",
+        ),
+    ],
+)
+def test_negative_matrix_absent_and_incomplete_binding(bad_binding, monkeypatch):
+    def _must_not_decode(*_args, **_kwargs):
+        pytest.fail("decode must not run when binding is absent or incomplete")
+
+    monkeypatch.setattr(records, "decode_get_record", _must_not_decode)
+    monkeypatch.setattr(records, "decode_list_records", _must_not_decode)
+
+    obs = records.observe_records(bad_binding, "{bad", "{bad", cli_version=VERSION)
+    _assert_refused(obs, state="unknown", reason="absent-binding")
+    assert obs.cli_version == VERSION
+
+    obs_bad_ver = records.observe_records(bad_binding, "{bad", "{bad", cli_version="2.0.24")
+    _assert_refused(obs_bad_ver, state="unknown", reason="unsupported-cli-version")
+    assert obs_bad_ver.cli_version == "unknown"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param(dict(attempt_id="", bc_id=BC_ID, workflow_id=WORKFLOW_ID, agent_session_id=SESSION_ID, profile=PROFILE), id="empty-attempt"),
+        pytest.param(dict(attempt_id=AGENT_ID, bc_id="  ", workflow_id=WORKFLOW_ID, agent_session_id=SESSION_ID, profile=PROFILE), id="blank-bc"),
+        pytest.param(dict(attempt_id=AGENT_ID, bc_id=BC_ID, workflow_id="a\nb", agent_session_id=SESSION_ID, profile=PROFILE), id="newline-wf"),
+        pytest.param(dict(attempt_id=AGENT_ID, bc_id=BC_ID, workflow_id=WORKFLOW_ID, agent_session_id="a\x00b", profile=PROFILE), id="nul-sess"),
+        pytest.param(dict(attempt_id=AGENT_ID, bc_id=BC_ID, workflow_id=WORKFLOW_ID, agent_session_id=SESSION_ID, profile="bad"), id="bad-profile"),
+        pytest.param(dict(attempt_id=AGENT_ID, bc_id=BC_ID, workflow_id=BC_ID, agent_session_id=SESSION_ID, profile=PROFILE), id="bc-eq-wf"),
+        pytest.param(dict(attempt_id=AGENT_ID, bc_id=BC_ID, workflow_id=WORKFLOW_ID, agent_session_id=BC_ID, profile=PROFILE), id="bc-eq-sess"),
+        pytest.param(dict(attempt_id=AGENT_ID, bc_id=BC_ID, workflow_id=SESSION_ID, agent_session_id=SESSION_ID, profile=PROFILE), id="wf-eq-sess"),
+        pytest.param(dict(attempt_id=AGENT_ID, bc_id=BC_ID, workflow_id=BC_ID, agent_session_id=BC_ID, profile=PROFILE), id="all-three-equal"),
+    ],
+)
+def test_negative_matrix_binding_constructor_rejects_invalid_and_colliding(kwargs):
+    with pytest.raises(ValueError):
+        records.AttemptBinding(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param(dict(account="", environment_name="qa-lab"), id="empty-account"),
+        pytest.param(dict(account=ACCOUNT, environment_name="  "), id="blank-env"),
+        pytest.param(dict(account=ACCOUNT, environment_name="qa-lab", requested_model=""), id="empty-model"),
+        pytest.param(dict(account=ACCOUNT, environment_name="qa-lab", requested_effort="a\nb"), id="newline-effort"),
+    ],
+)
+def test_negative_matrix_profile_constructor_rejects_invalid(kwargs):
+    with pytest.raises(ValueError):
+        records.TrustedProfile(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "get_overrides",
+    [
+        pytest.param({"bcId": OTHER_BC}, id="1-id-bc-mismatch"),
+        pytest.param({"workflowId": OTHER_WF}, id="1-id-wf-mismatch"),
+        pytest.param({"agentSessionId": OTHER_SESS}, id="1-id-sess-mismatch"),
+        pytest.param({"bcId": OTHER_BC, "workflowId": OTHER_WF}, id="2-id-mismatch"),
+        pytest.param({"bcId": OTHER_BC, "workflowId": OTHER_WF, "agentSessionId": OTHER_SESS}, id="3-id-mismatch"),
+        pytest.param({"bcId": WORKFLOW_ID, "workflowId": BC_ID}, id="swap-bc-wf"),
+        pytest.param({"workflowId": SESSION_ID, "agentSessionId": WORKFLOW_ID}, id="swap-wf-sess"),
+        pytest.param({"bcId": SESSION_ID, "agentSessionId": BC_ID}, id="swap-bc-sess"),
+        pytest.param({"bcId": WORKFLOW_ID, "workflowId": SESSION_ID, "agentSessionId": BC_ID}, id="rotate-all-3"),
+        pytest.param({"bcId": BC_ID, "workflowId": BC_ID}, id="repeated-slot"),
+        pytest.param({"bcId": AGENT_ID}, id="attempt-id-in-bcId"),
+    ],
+)
+@pytest.mark.parametrize("list_raw,list_complete", [(LIST, True), ("", True), (LIST, False)])
+def test_negative_matrix_identifier_conflicts_in_get(get_overrides, list_raw, list_complete):
+    obs = records.observe_records(
+        BINDING, _row_json(**get_overrides), list_raw, cli_version=VERSION, list_complete=list_complete
+    )
+    _assert_refused(obs, state="conflicting", reason="conflicting-identifiers")
+
+
+@pytest.mark.parametrize(
+    "conflict_row",
+    [
+        pytest.param(_row_json(workflowId=OTHER_WF, agentSessionId=OTHER_SESS), id="partial-bc-only"),
+        pytest.param(_row_json(bcId=OTHER_BC, agentSessionId=OTHER_SESS), id="partial-wf-only"),
+        pytest.param(_row_json(bcId=OTHER_BC, workflowId=OTHER_WF), id="partial-sess-only"),
+        pytest.param(_row_json(agentSessionId=OTHER_SESS), id="partial-bc-and-wf"),
+        pytest.param(_row_json(bcId=WORKFLOW_ID, workflowId=BC_ID), id="swap-bc-wf"),
+        pytest.param(_row_json(bcId=WORKFLOW_ID, workflowId=SESSION_ID, agentSessionId=BC_ID), id="rotate-all-3"),
+        pytest.param(_row_json(bcId=OTHER_BC, workflowId=BC_ID, agentSessionId=OTHER_SESS), id="cross-slot-single-overlap"),
+        pytest.param(_row_json(workflowId=BC_ID, agentSessionId=BC_ID), id="repeated-slot"),
+    ],
+)
+@pytest.mark.parametrize(
+    "arrangement",
+    [
+        "alone",
+        "exact-first",
+        "conflict-first",
+        "dup-exact-then-conflict",
+        "conflict-then-dup-exact",
+    ],
+)
+@pytest.mark.parametrize("get_raw,list_complete", [(GET, True), ("", True), (GET, False)])
+def test_negative_matrix_identifier_conflicts_in_list(conflict_row, arrangement, get_raw, list_complete):
+    if arrangement == "alone":
+        rows = [BYSTANDER_JSON, conflict_row]
+    elif arrangement == "exact-first":
+        rows = [GET, conflict_row]
+    elif arrangement == "conflict-first":
+        rows = [conflict_row, GET]
+    elif arrangement == "dup-exact-then-conflict":
+        rows = [GET, GET, conflict_row]
+    else:
+        rows = [conflict_row, GET, GET]
+    list_raw = "\n".join(rows) + "\n"
+    obs = records.observe_records(BINDING, get_raw, list_raw, cli_version=VERSION, list_complete=list_complete)
+    _assert_refused(obs, state="conflicting", reason="conflicting-identifiers")
+
+
+@pytest.mark.parametrize(
+    "list_raw",
+    [
+        pytest.param(GET + "\n" + GET + "\n", id="two-exact"),
+        pytest.param(BYSTANDER_JSON + "\n" + GET + "\n" + BYSTANDER_JSON + "\n" + GET + "\n", id="interleaved-exact"),
+        pytest.param(GET + "\n" + _row_json(status="RUNNING") + "\n", id="dup-exact-different-status"),
+    ],
+)
+@pytest.mark.parametrize("get_raw,list_complete", [(GET, True), ("", True), (GET, False)])
+def test_negative_matrix_identifier_ambiguity_in_list(list_raw, get_raw, list_complete):
+    obs = records.observe_records(BINDING, get_raw, list_raw, cli_version=VERSION, list_complete=list_complete)
+    _assert_refused(obs, state="conflicting", reason="ambiguous-match")
+
+
+@pytest.mark.parametrize(
+    "get_status,list_status",
+    [
+        ("FINISHED", "RUNNING"),
+        ("RUNNING", "FINISHED"),
+        ("FINISHED", "FAILED"),
+    ],
+)
+@pytest.mark.parametrize("list_complete", [True, False])
+def test_negative_matrix_conflicting_status(get_status, list_status, list_complete):
+    obs = records.observe_records(
+        BINDING,
+        _row_json(status=get_status),
+        _row_json(status=list_status) + "\n",
+        cli_version=VERSION,
+        list_complete=list_complete,
+    )
+    _assert_refused(obs, state="conflicting", reason="conflicting-status")
+
+
+@pytest.mark.parametrize(
+    "get_raw,list_raw,list_complete,expected_reason,expected_at_limit",
+    [
+        pytest.param(GET, LIST, False, "list-incomplete", True, id="incomplete-with-match"),
+        pytest.param(GET, _bystander_rows(5), False, "list-incomplete", False, id="incomplete-missing-row"),
+        pytest.param(GET, "", False, "list-incomplete", False, id="incomplete-empty-list"),
+        pytest.param("", LIST, False, "list-incomplete", True, id="incomplete-empty-get"),
+        pytest.param(GET, LIST, None, "list-incomplete", True, id="non-true-list-complete"),
+        pytest.param(GET, _bystander_rows(20), True, "list-incomplete", True, id="at-limit-20-missing-row"),
+        pytest.param(GET, _bystander_rows(19), True, "not-listed", False, id="under-limit-19-missing-row"),
+        pytest.param(GET, _bystander_rows(1), True, "not-listed", False, id="under-limit-1-missing-row"),
+        pytest.param("", LIST, True, "no-remote-evidence", True, id="empty-get"),
+        pytest.param("   \n\t", LIST, True, "no-remote-evidence", True, id="whitespace-get"),
+        pytest.param(GET, "", True, "no-remote-evidence", False, id="empty-list"),
+        pytest.param(GET, "  \n\t ", True, "no-remote-evidence", False, id="whitespace-list"),
+        pytest.param("", "", True, "no-remote-evidence", False, id="both-empty"),
+    ],
+)
+def test_negative_matrix_non_absence_guarantees(
+    get_raw, list_raw, list_complete, expected_reason, expected_at_limit
+):
+    obs = records.observe_records(
+        BINDING, get_raw, list_raw, cli_version=VERSION, list_complete=list_complete
+    )
+    _assert_refused(obs, state="unknown", reason=expected_reason)
+    assert obs.list_at_limit is expected_at_limit
+
+
+def test_negative_matrix_reason_codes_closed_set():
+    assert records.REASON_CODES == frozenset(
+        {
+            "matched-terminal",
+            "absent-binding",
+            "unsupported-cli-version",
+            "oversize",
+            "duplicate-key",
+            "malformed",
+            "no-remote-evidence",
+            "not-listed",
+            "list-incomplete",
+            "conflicting-identifiers",
+            "conflicting-status",
+            "contradictory-flags",
+            "ambiguous-match",
+            "unrecognized-status",
+        }
+    )
+
