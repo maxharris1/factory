@@ -1,0 +1,223 @@
+"""Offline verification that an authorized control run on revision A still meets every production proof.
+
+A verified control never credits another revision with its QA result, evidence or charges: it only says the
+control itself was authorized, unrevoked, fresh and passed ``verify_proof_bundle`` against its own launch plan.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass, field, fields
+from math import isfinite
+from typing import Protocol, TypeGuard
+
+from lib.qa_runners import Lane
+from lib.qa_runners.grok_cli import ProductionProofBundle, ProofBundleVerdict, verify_proof_bundle
+from lib.qa_runners.grok_cli_contract import AbsenceDecision, ContractDecision
+from lib.qa_runners.grok_cli_plan import SUPPORTED_CLI_PARAMS, LaunchPlan
+from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
+
+__all__ = [
+    "CONTROL_REFUSAL_CODES",
+    "ControlAuthorization",
+    "ControlRecord",
+    "ControlVerification",
+    "QualificationAuthority",
+    "control_fixture_digest",
+    "verify_control",
+]
+
+CONTROL_REFUSAL_CODES: frozenset[str] = frozenset({
+    "invalid-clock", "invalid-control", "contract-unverified", "contract-incompatible",
+    "qualification-unauthorized", "qualification-revoked", "qualification-expired",
+    "control-proof-refused", "qualification-scope-mismatch",
+})
+
+_SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_COMMIT_RE = re.compile(r"\A[0-9a-f]{40}\Z")
+_DIGEST_FIELDS = ("control_fixture_digest", "login_digest", "subscription_scope_digest", "help_digest")
+_COMMIT_FIELDS = ("control_head", "control_trusted_base")
+
+
+@dataclass(frozen=True, repr=False)
+class ControlAuthorization:
+    qualification_id: str
+    approver: str
+    approval_policy_id: str
+    control_fixture_digest: str
+    control_head: str
+    control_trusted_base: str
+    control_attempt_id: str
+    repo: str
+    account: str
+    login_digest: str
+    subscription_scope_digest: str
+    environment_fingerprint: str
+    cli_version: str
+    help_digest: str
+    model: str
+    model_params: tuple[tuple[str, str], ...]
+    issued_at: int
+    expires_at: int
+
+
+class QualificationAuthority(Protocol):
+    def authorization_for(self, qualification_id: str) -> ControlAuthorization | None: ...
+
+    def is_revoked(self, qualification_id: str) -> bool: ...
+
+
+@dataclass(frozen=True, repr=False)
+class ControlRecord:
+    """Untrusted: whatever the caller claims the control ran. Every field is re-verified."""
+
+    qualification_id: str
+    launch_plan: LaunchPlan
+    bundle: ProductionProofBundle
+
+
+@dataclass(frozen=True)
+class ControlVerification:
+    verified: bool
+    refusal_code: str | None = None
+    bundle_verdict: ProofBundleVerdict | None = None
+    absence: AbsenceDecision | None = None
+    authorization: ControlAuthorization | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        verdict = self.bundle_verdict
+        if type(self.verified) is not bool or type(verdict) not in (ProofBundleVerdict, type(None)):
+            raise ValueError("a control verification holds a field outside its closed types")
+        if self.verified:
+            if (
+                self.refusal_code is not None
+                or verdict is None or verdict.first_missing_proof is not None
+                or type(self.absence) is not AbsenceDecision or self.absence.proves_absence is not True
+                or type(self.authorization) is not ControlAuthorization
+            ):
+                raise ValueError("a verified control requires a passed bundle, proven absence and an authorization")
+            return
+        if type(self.refusal_code) is not str or self.refusal_code not in CONTROL_REFUSAL_CODES:
+            raise ValueError("a refused control requires a refusal code from the closed vocabulary")
+        if self.absence is not None or self.authorization is not None:
+            raise ValueError("a refused control cannot carry an absence decision or an authorization")
+
+
+def control_fixture_digest(lane: object) -> str:
+    if type(lane) is not Lane or not all(
+        type(value) is str and value.strip() for value in (lane.lane_id, lane.brief)
+    ):
+        raise ValueError("a control fixture digest requires a lane with an id and a brief")
+    encoded = json.dumps(
+        {"brief": lane.brief, "lane_id": lane.lane_id}, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _is_number(value: object) -> TypeGuard[int | float]:
+    if type(value) is bool or not isinstance(value, (int, float)):
+        return False
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _non_empty(value: object) -> TypeGuard[str]:
+    return type(value) is str and bool(value.strip())
+
+
+def _valid_params(params: object) -> bool:
+    return (
+        type(params) is tuple
+        and all(type(entry) is tuple and len(entry) == 2 and all(type(item) is str for item in entry) for entry in params)
+        and all(key in SUPPORTED_CLI_PARAMS for key, _ in params)
+        and tuple(sorted(set(params))) == params
+        and len({key for key, _ in params}) == len(params)
+    )
+
+
+def _valid_authorization(auth: object) -> TypeGuard[ControlAuthorization]:
+    if type(auth) is not ControlAuthorization:
+        return False
+    numeric = ("model_params", "issued_at", "expires_at")
+    return (
+        all(_non_empty(getattr(auth, f.name)) for f in fields(auth) if f.name not in numeric)
+        and all(_SHA256_RE.fullmatch(getattr(auth, name)) for name in _DIGEST_FIELDS)
+        and all(_COMMIT_RE.fullmatch(getattr(auth, name)) for name in _COMMIT_FIELDS)
+        and _valid_params(auth.model_params)
+        and type(auth.issued_at) is int and type(auth.expires_at) is int and auth.expires_at > auth.issued_at
+    )
+
+
+def _binds(auth: ControlAuthorization, approval_policy_id: str, plan: LaunchPlan, bundle: ProductionProofBundle) -> bool:
+    lane = plan.lane
+    try:
+        fixture = control_fixture_digest(lane)
+    except ValueError:
+        return False
+    attempts = {getattr(proof, "attempt_id", None) for proof in (bundle.served_profile, bundle.billing, bundle.private_collection)}
+    return (
+        auth.approval_policy_id == approval_policy_id
+        and (auth.control_head, auth.control_trusted_base) == (plan.head, plan.trusted_base)
+        and (auth.account, auth.environment_fingerprint) == (plan.account, plan.environment_fingerprint)
+        and (auth.repo, auth.model, auth.control_fixture_digest) == (lane.repo, lane.model, fixture)
+        and auth.model_params == tuple(sorted(lane.model_params))
+        and attempts == {auth.control_attempt_id}
+    )
+
+
+def _refuse(code: str, verdict: ProofBundleVerdict | None = None) -> ControlVerification:
+    return ControlVerification(False, refusal_code=code, bundle_verdict=verdict)
+
+
+def verify_control(
+    control: object,
+    authority: object,
+    contract_decision: object,
+    *,
+    approval_policy_id: object,
+    now: object,
+    max_age_seconds: object = DEFAULT_MAX_AGE_SECONDS,
+) -> ControlVerification:
+    """Verify an authorized control on its own revision. It never sends, launches or registers anything."""
+    if not (_is_number(now) and _is_number(max_age_seconds)) or not (
+        now >= 0 and 0 <= max_age_seconds <= DEFAULT_MAX_AGE_SECONDS
+    ):
+        return _refuse("invalid-clock")
+    if (
+        type(control) is not ControlRecord or not _non_empty(control.qualification_id)
+        or type(control.launch_plan) is not LaunchPlan or not _non_empty(approval_policy_id)
+        or type(contract_decision) is not ContractDecision
+    ):
+        return _refuse("invalid-control")
+    if contract_decision.status != "compatible":
+        return _refuse(f"contract-{contract_decision.status}")
+
+    qualification_id = control.qualification_id
+    try:
+        auth = getattr(authority, "authorization_for")(qualification_id)
+    except Exception:
+        auth = None
+    if not _valid_authorization(auth) or auth.qualification_id != qualification_id:
+        return _refuse("qualification-unauthorized")
+    try:
+        revoked = getattr(authority, "is_revoked")(qualification_id)
+    except Exception:
+        revoked = True
+    if revoked is not False:
+        return _refuse("qualification-revoked")
+    if not auth.issued_at <= now < auth.expires_at:
+        return _refuse("qualification-expired")
+
+    verdict = verify_proof_bundle(
+        control.bundle, control.launch_plan, contract_decision, now=now, max_age_seconds=max_age_seconds
+    )
+    if verdict.first_missing_proof is not None:
+        return _refuse("control-proof-refused", verdict)
+    assert isinstance(control.bundle, ProductionProofBundle)
+    if not _binds(auth, approval_policy_id, control.launch_plan, control.bundle):
+        return _refuse("qualification-scope-mismatch", verdict)
+    return ControlVerification(True, bundle_verdict=verdict, absence=verdict.absence, authorization=auth)
