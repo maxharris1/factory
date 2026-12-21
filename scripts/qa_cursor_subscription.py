@@ -117,7 +117,17 @@ def select(packet: dict, now: int) -> Selection:
         return Selection("stale", transport=transport)
     if snapshot.get("overage_blocked") is not True:
         return Selection("spend-unprotected", transport=transport)
-    if set(snapshot) != {"account", "observed_at", "personal", "overage_blocked", "options"}:
+    fields = {"account", "observed_at", "personal", "overage_blocked", "options"}
+    if transport == "direct-cli":
+        cli_issue = _direct_cli_issue(packet.get("cli"))
+        if cli_issue is not None:
+            return Selection(cli_issue, transport=transport)
+        if snapshot.get("paid_credits_blocked") is not True:
+            return Selection("paid-credits-unprotected", transport=transport)
+        if snapshot.get("topups_blocked") is not True:
+            return Selection("topups-unprotected", transport=transport)
+        fields.update({"paid_credits_blocked", "topups_blocked"})
+    if set(snapshot) != fields:
         return Selection("invalid-input", transport=transport)
     options = snapshot["options"]
     if not isinstance(options, list):
@@ -131,9 +141,6 @@ def select(packet: dict, now: int) -> Selection:
             return Selection("invalid-input", transport=transport)
         by_name[name] = option
     if transport == "direct-cli":
-        cli_issue = _direct_cli_issue(packet.get("cli"))
-        if cli_issue is not None:
-            return Selection(cli_issue, transport=transport)
         checkout_issue = _checkout_issue(packet.get("checkout"), head)
         if checkout_issue is not None:
             return Selection(checkout_issue, transport=transport)
