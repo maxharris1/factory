@@ -1076,6 +1076,18 @@ _HELP_REFUSALS: dict[str, tuple[str, bool, str]] = {
         True,
         _NO_FLAGS,
     ),
+    "stdin-qualified-by-plain-words": (_help(message="Use - for stdin for text format"), True, _UNSUPPORTED),
+    "stdin-or-text-output": (_help(message="Message text, or - for stdin or text output"), True, _UNSUPPORTED),
+    "flag-qualified-by-plain-words": (
+        _help(drop="speed") + "      --speed <SPEED>  Set speed for text output\n",
+        True,
+        _NO_FLAGS,
+    ),
+    "format-described-as-text": (
+        _help(drop="format") + "      --format <FORMAT>  Text output format\n",
+        False,
+        _NO_FLAGS,
+    ),
     "format-choices-exclude-json": (
         _help(drop="format") + "      --format <FORMAT>  Output format [possible values: text]\n",
         False,

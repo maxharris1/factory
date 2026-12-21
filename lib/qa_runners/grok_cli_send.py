@@ -71,18 +71,14 @@ _HELP_OPTION_RE = re.compile(
     r"(?:(?:\t|[ ]{2,})(?P<desc>.*))?"
 )
 _HELP_OPTIONS_HEADER_RE = re.compile(r"(?i)(?:(?:global|send|cloud send)[ \t]+)?(?:options|flags):")
-_STDIN_LINK_RE = re.compile(
-    r"(?i)(?:(?:^|[\s(,:])(?:'-'|\"-\"|`-`)|\b(?:pass|use|give|specify|or)\s+-)\s+(?:to\s+read|reads?|for|means)\s+"
-    r"(?:(?:it|the\s+message|message)\s+)?(?:from\s+)?(?:stdin|standard\s+input)\b"
+_STDIN_DESCRIPTION_RE = re.compile(
+    r"(?i)(?:(?:the\s+)?(?:message|prompt)(?:\s+text)?(?:[.,;]\s*|\s+))?"
+    r"(?:(?:or|use|pass|give|specify)\s+)?(?:-|'-'|\"-\"|`-`)\s+(?:to\s+read|reads?|for|means)\s+"
+    r"(?:(?:it|the\s+message|message)\s+)?(?:from\s+)?(?:stdin|standard\s+input)\.?"
 )
-_DASH_TOKENS = frozenset({"-", "'-'", '"-"', "`-`"})
-_PLAIN_DESCRIPTION_WORDS = frozenset(
-    {
-        *("a", "an", "the", "it", "or", "to", "for", "from", "means", "reads", "read"),
-        *("use", "pass", "give", "specify", "set", "select", "choose", "run", "send", "cloud", "available"),
-        *("message", "text", "prompt", "stdin", "standard", "input", "model", "effort", "speed", "format"),
-        *("output", "reasoning", "level", "tier", "json"),
-    }
+_FLAG_DESCRIPTION_RE = re.compile(
+    r"(?i)(?:(?:(?:set|select|choose|use)\s+(?:the\s+)?)?(?:(?:output|reasoning|speed|effort)\s+)?"
+    r"(?:model|effort|speed|format|level|tier)(?:\s+to\s+(?:run|use))?|available)(?:\s+for\s+cloud\s+send)?\.?"
 )
 _CLAP_TRAILER_RE = re.compile(r"\s*\[(?P<key>default|possible values): (?P<values>[^\[\]]*)\]\Z")
 _CHOICE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -450,15 +446,7 @@ def _check_work_root(work_root: Path, cwd: Path) -> None:
         raise _fail("work-root")
 
 
-def _is_plain_description(desc: str) -> bool:
-    for token in desc.split():
-        word = token.rstrip(",.") if token not in _DASH_TOKENS else ""
-        if word and not (word.isascii() and word.isalpha() and word.lower() in _PLAIN_DESCRIPTION_WORDS):
-            return False
-    return True
-
-
-def _split_description(desc: str) -> tuple[str, frozenset[str] | None] | None:
+def _split_description(name: str, desc: str) -> tuple[str, frozenset[str] | None] | None:
     choices = None
     while match := _CLAP_TRAILER_RE.search(desc):
         values = match.group("values").split(", ")
@@ -469,7 +457,8 @@ def _split_description(desc: str) -> tuple[str, frozenset[str] | None] | None:
                 return None
             choices = frozenset(values)
         desc = desc[: match.start()]
-    return (desc, choices) if _is_plain_description(desc) else None
+    grammar = _STDIN_DESCRIPTION_RE if name == "message" else _FLAG_DESCRIPTION_RE
+    return (desc, choices) if not desc or grammar.fullmatch(desc) else None
 
 
 def _parse_send_help(text: str) -> SendCapabilities:
@@ -505,14 +494,14 @@ def _parse_send_help(text: str) -> SendCapabilities:
     supported: dict[str, str] = {}
     choices: dict[str, frozenset[str]] = {}
     for name, desc in descriptions.items():
-        split = _split_description(" ".join(desc))
+        split = _split_description(name, " ".join(desc))
         if split is not None:
             supported[name] = split[0]
             if split[1] is not None:
                 choices[name] = split[1]
     params = frozenset(SUPPORTED_CLI_PARAMS & supported.keys())
     return SendCapabilities(
-        stdin_message=bool(_STDIN_LINK_RE.search(supported.get("message", ""))),
+        stdin_message=bool(supported.get("message")),
         long_model="model" in supported,
         long_format="format" in supported and CLI_FORMAT_ARGS[1] in choices.get("format", {CLI_FORMAT_ARGS[1]}),
         params=params,
