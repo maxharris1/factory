@@ -546,9 +546,11 @@ def _bound_bundle(
     fp, digest = t.environment_fingerprint, "a" * 64
     receipt = ExecutionReceipt(receipt_source, "attempt-1", "cursor-cloud", fp, t.lane.model, receipt_effort, _BOUND_NOW - 5)
     return ProductionProofBundle(
-        billing=BillingProof(t.account, t.head, fp, _BOUND_NOW, True, "included", 0, 0),
+        billing=BillingProof(t.account, t.head, fp, _BOUND_NOW, True, "included", 0, 0, attempt_id="attempt-1"),
         served_profile=ServedProfileProof(t.account, t.head, fp, _BOUND_NOW, "attempt-1", _BOUND_NOW - 10, (receipt,)),
-        private_collection=PrivateCollectionProof(t.account, t.head, fp, _BOUND_NOW, digest, digest, True, True),
+        private_collection=PrivateCollectionProof(
+            t.account, t.head, fp, _BOUND_NOW, digest, digest, True, True, attempt_id="attempt-1",
+        ),
         one_send_recovery=OneSendRecoveryProof(
             t.account, t.head, fp, _BOUND_NOW, False, False, True,
             ListingObservation(limit=None, status_filter=None, truncated=False, paged=True, exhausted=True),
@@ -577,6 +579,44 @@ def test_proof_bundle_passes_bound_baseline(
     verdict = verify_proof_bundle(bundle, plan, _compatible_contract(), now=_BOUND_NOW, max_age_seconds=_BOUND_MAX_AGE)
     assert verdict == ProofBundleVerdict(None, None, AbsenceDecision(True, ()))
     assert verdict.absence is not None and verdict.absence.proves_absence is True and verdict.absence.launch_authorized is False
+
+
+@pytest.mark.parametrize(("name", "slot"), [_BOUND_SLOTS[0], _BOUND_SLOTS[2]])
+@pytest.mark.parametrize("other", [None, "", " ", 1, "other-control"])
+def test_included_bill_and_archive_must_name_executed_control(name, slot, other):
+    plan = _bound_plan()
+    bundle = _replace_slot(_bound_bundle(plan), slot, attempt_id=other)
+    verdict = verify_proof_bundle(bundle, plan, _compatible_contract(), now=_BOUND_NOW, max_age_seconds=_BOUND_MAX_AGE)
+    assert verdict == ProofBundleVerdict(name, "scope-mismatch", None)
+    assert "other-control" not in repr(verdict) + repr(bundle)
+
+
+@pytest.mark.parametrize(("name", "slot"), [_BOUND_SLOTS[0], _BOUND_SLOTS[2]])
+def test_fresh_proof_before_launch_is_not_evidence_for_this_attempt(name, slot):
+    plan = _bound_plan()
+    bundle = _replace_slot(_bound_bundle(plan), slot, recorded_at=_BOUND_NOW - 11)
+    verdict = verify_proof_bundle(bundle, plan, _compatible_contract(), now=_BOUND_NOW, max_age_seconds=_BOUND_MAX_AGE)
+    assert verdict == ProofBundleVerdict(name, "scope-mismatch", None)
+
+
+def test_same_commit_simultaneous_controls_cannot_share_included_billing():
+    plan = _bound_plan()
+    bundle = _bound_bundle(plan)
+    first = bundle.served_profile
+    receipt = replace(first.receipts[0], attempt_id="attempt-2")
+    second = replace(first, attempt_id="attempt-2", receipts=(receipt,))
+    bundle = replace(bundle, served_profile=second)
+
+    def verify():
+        return verify_proof_bundle(bundle, plan, _compatible_contract(), now=_BOUND_NOW, max_age_seconds=_BOUND_MAX_AGE)
+
+    assert verify() == ProofBundleVerdict("settled-zero-paid-billing", "scope-mismatch", None)
+    bundle = _replace_slot(bundle, "billing", attempt_id="attempt-2")
+    assert verify() == ProofBundleVerdict("private-collection", "scope-mismatch", None)
+    bundle = _replace_slot(bundle, "private_collection", attempt_id="attempt-2")
+    assert verify().first_missing_proof is None
+    bundle = _replace_slot(bundle, "billing", new_charges=1)
+    assert verify() == ProofBundleVerdict("settled-zero-paid-billing", "billing-not-settled-zero", None)
 
 
 def test_proof_bundle_pass_ignores_pilot_report() -> None:

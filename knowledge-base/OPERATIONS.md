@@ -87,6 +87,12 @@ readable as `automation` without upgrading to direct-CLI proof, and the
 [offline tests](../tests/test_qa_cursor_subscription.py) keep a verified pilot
 separate from automatic cutover, production authorization and model judgment.
 
+For [production proof verification](../lib/qa_runners/grok_cli.py), the included bill
+and privately retained evidence must name the same control attempt as the
+served-model receipt. Neither may predate that attempt. The
+[offline tests](../tests/test_qa_grok_cli_worker.py) exercise simultaneous
+controls on one revision. Recovery and cancellation can use separate controls.
+
 ## Grok CLI checkout inspection
 
 On Linux, Grok 2.0.25 can print a required `<ID>` with no description in

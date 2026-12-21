@@ -190,6 +190,7 @@ class ProofScope:
 
 @dataclass(frozen=True, repr=False)
 class BillingProof(ProofScope):
+    attempt_id: str | None = field(default=None, kw_only=True)
     final: bool
     category: str
     paid_credit_debit: int
@@ -205,6 +206,7 @@ class ServedProfileProof(ProofScope):
 
 @dataclass(frozen=True, repr=False)
 class PrivateCollectionProof(ProofScope):
+    attempt_id: str | None = field(default=None, kw_only=True)
     archive_sha256: str
     retained_archive_sha256: str
     summary_verified: bool
@@ -345,6 +347,19 @@ def _is_fresh(recorded_at: object, now: int | float, max_age_seconds: int | floa
     return 0 <= age <= max_age_seconds
 
 
+def _matches_execution(proof: BillingProof | PrivateCollectionProof, served: ServedProfileProof | None) -> bool:
+    """The bill and archive must belong to the same executed control as the model receipt."""
+    if type(proof.attempt_id) is not str or not proof.attempt_id.strip():
+        return False
+    # Report missing or malformed served proof in its own position in the checklist.
+    if type(served) is not ServedProfileProof:
+        return True
+    return (
+        type(served.attempt_id) is str and proof.attempt_id == served.attempt_id
+        and _is_finite_number(served.started_at) and proof.recorded_at >= served.started_at
+    )
+
+
 def _check_billing(proof: BillingProof, *_: object) -> str | None:
     ok = (
         proof.final is True and type(proof.category) is str and proof.category == "included"
@@ -455,6 +470,10 @@ def verify_proof_bundle(
             return ProofBundleVerdict(proof_name, "scope-mismatch", None)
         if not _is_fresh(proof.recorded_at, now, max_age_seconds):
             return ProofBundleVerdict(proof_name, "stale-proof", None)
+        if isinstance(proof, (BillingProof, PrivateCollectionProof)) and not _matches_execution(
+            proof, bundle.served_profile
+        ):
+            return ProofBundleVerdict(proof_name, "scope-mismatch", None)
         outcome = domain_check(proof, launch_plan, contract_decision, now, max_age_seconds)
         if isinstance(outcome, str):
             return ProofBundleVerdict(proof_name, outcome, None)
