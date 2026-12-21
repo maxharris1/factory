@@ -420,24 +420,71 @@ def whoami_gate(read: Callable[[ProfileKey], tuple[int, bytes]]) -> Gate:
             return Refusal("invalid-state")
         if _planned_profile(launch) != key:
             return Refusal("swapped-profile")
-        if type(code) is not int or code != 0 or type(raw) is not bytes or len(raw) > 65536:
-            return Refusal("invalid-state")
-        try:
-            data = parse_proof_json(raw.decode("utf-8"))
-            if isinstance(data, Refusal):
-                return Refusal("invalid-state")
-            # The standard decoder also accepts non-finite numbers in extra fields.
-            json.dumps(data, allow_nan=False)
-        except (ValueError, RecursionError):
-            return Refusal("invalid-state")
-        status, active = data.get("status"), data.get("isAuthenticated")
-        if status == "unauthenticated" and active is False:
-            return Refusal("signed-out")
-        if status != "authenticated" or active is not True:
-            return Refusal("invalid-state")
-        return None
-
+        return _status_issue(code, raw)
     return check
+
+
+def _status_issue(code: int, raw: bytes) -> Refusal | None:
+    if type(code) is not int or code != 0 or type(raw) is not bytes or len(raw) > 65536:
+        return Refusal("invalid-state")
+    try:
+        data = parse_proof_json(raw.decode("utf-8"))
+        if isinstance(data, Refusal):
+            return Refusal("invalid-state")
+        # The standard decoder also accepts non-finite numbers in extra fields.
+        json.dumps(data, allow_nan=False)
+    except (ValueError, RecursionError):
+        return Refusal("invalid-state")
+    status, active = data.get("status"), data.get("isAuthenticated")
+    if status == "unauthenticated" and active is False:
+        return Refusal("signed-out")
+    if status != "authenticated" or active is not True:
+        return Refusal("invalid-state")
+    return None
+
+
+def worker_states(
+    candidates: Sequence[Candidate],
+    states: AccountStateReader | None,
+    read_status: Callable[[ProfileKey], tuple[int, bytes]],
+) -> AccountStateReader:
+    """Use worker policy and a fresh CLI status for each otherwise eligible subscription."""
+    profiles: dict[str, ChildProfile] = {}
+    expected: dict[str, ProfileKey | Refusal] = {}
+    for item in candidates:
+        if item.account in expected:
+            expected[item.account] = Refusal("ambiguous-alias")
+            continue
+        profiles[item.account] = item.profile
+        expected[item.account] = measure_profile(item.profile)
+
+    def read(accounts: Sequence[str]) -> Mapping[str, AccountState]:
+        names = [name for name in accounts if isinstance(expected.get(name), ProfileKey)]
+        current = _read_states(states, names) if names else {}
+        result: dict[str, AccountState] = {}
+        for name in names:
+            state = current.get(name)
+            if not isinstance(state, AccountState):
+                continue
+            if _state_issue(state):
+                result[name] = state
+                continue
+            key = expected[name]
+            if not isinstance(key, ProfileKey) or measure_profile(profiles[name]) != key:
+                continue
+            try:
+                issue = _status_issue(*read_status(key))
+            except Exception:
+                continue
+            if measure_profile(profiles[name]) != key:
+                continue
+            if issue is None:
+                result[name] = state
+            elif issue.code == "signed-out":
+                result[name] = replace(state, signed_in=False)
+        return result
+
+    return read
 
 
 def select(
