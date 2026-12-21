@@ -198,6 +198,21 @@ def _validate_env(raw: object, cwd: Path) -> dict[str, str]:
     return env
 
 
+def _check_age(plan: LaunchPlan, now: object) -> None:
+    if type(now) not in (int, float) or not math.isfinite(now):
+        raise _fail("invalid-now")
+    if type(plan.observed_at) is not int or not (0 <= now - plan.observed_at <= DEFAULT_MAX_AGE_SECONDS):
+        raise _fail("stale")
+
+
+def _check_new_send(plan: LaunchPlan, now: object) -> None:
+    when = time.time() if now is None else now
+    _check_age(plan, when)
+    cutoff = plan.spend_start_before
+    if cutoff is not None and (type(cutoff) is not int or when >= cutoff):
+        raise _fail("spend-unprotected")
+
+
 def _validate_plan(plan: object, now: object) -> tuple[LaunchPlan, Lane, LaunchTarget, dict[str, str]]:
     if not isinstance(plan, LaunchPlan) or not isinstance(plan.lane, Lane):
         raise _fail("invalid-plan")
@@ -240,10 +255,7 @@ def _validate_plan(plan: object, now: object) -> tuple[LaunchPlan, Lane, LaunchT
     if environment_fingerprint(PROVIDER, lane.environment_name) != plan.environment_fingerprint:
         raise _fail("environment-mismatch")
 
-    if type(now) not in (int, float) or not math.isfinite(now):
-        raise _fail("invalid-now")
-    if type(plan.observed_at) is not int or not (0 <= now - plan.observed_at <= DEFAULT_MAX_AGE_SECONDS):
-        raise _fail("stale")
+    _check_age(plan, now)
 
     target = LaunchTarget(
         lane_id=lane.lane_id,
@@ -1097,14 +1109,25 @@ class GrokCliSender:
             yield plan, command, lanes, stem, name, _binding(plan)
 
     def send(self, plan: object, *, now: object = None) -> Launched:
-        with self._lane_session(plan, now) as (_plan, command, lanes, stem, name, binding):
+        with self._lane_session(plan, now) as (validated, command, lanes, stem, name, binding):
             state, adopted = _read_receipt(lanes, stem, binding)
             if state == "submitting":
                 raise _uncertain("submission-unresolved")
             if adopted is not None:
                 return adopted
+            _check_new_send(validated, now)
             _require_private_delivery(probe_send_capabilities(command, self._config), command.argv)
+            _check_new_send(validated, now)
             _write_receipt(lanes, stem, binding)
+            try:
+                _check_new_send(validated, now)
+            except LaunchFailed:
+                # The receipt is ours and no submission was attempted.
+                try:
+                    os.unlink(name, dir_fd=lanes)
+                except OSError:
+                    raise _fail("receipt-cleanup") from None
+                raise
             launched = _run_send(command, self._config, lanes, name)
             _commit_receipt(lanes, stem, binding, launched)
             return launched

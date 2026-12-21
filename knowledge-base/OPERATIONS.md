@@ -87,6 +87,15 @@ readable as `automation` without upgrading to direct-CLI proof, and the
 [offline tests](../tests/test_qa_cursor_subscription.py) keep a verified pilot
 separate from automatic cutover, production authorization and model judgment.
 
+Temporary spending blocks require both the provider cutoff (`spend_blocked_until`
+in Unix seconds) and a confirmed upper bound on time through final billing
+(`max_billable_seconds`). Omit both only for durable blocks. A local timeout
+does not establish a hosted billing bound. All three spending checks still
+apply. The [planner](../lib/qa_runners/grok_cli_plan.py) reserves the full
+interval. The [sender](../lib/qa_runners/grok_cli_send.py) checks again before
+submission and can still [recognize an existing run](../tests/test_qa_grok_cli_send.py)
+after its start window closes.
+
 For [production proof verification](../lib/qa_runners/grok_cli.py), the included bill
 and privately retained evidence must name the same control attempt as the
 served-model receipt. Neither may predate that attempt. The

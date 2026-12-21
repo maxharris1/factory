@@ -2701,6 +2701,7 @@ def test_reconcile_excludes_run_claimed_concurrently_by_sibling_send(
     profile_fixture: ChildProfile,
     fake_cli: _FakeCli,
     work_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     launch_a = _plan(git_fixture, profile_fixture)
     launch_b = _lane(launch_a, lane_id="lane-b-sibling")
@@ -2712,18 +2713,32 @@ def test_reconcile_excludes_run_claimed_concurrently_by_sibling_send(
             "stdout": json.dumps(_DEFAULT_REPLY),
             "list_pages": {"": json.dumps({"runs": [match_a], "next_cursor": None})},
             "get": json.dumps(get_a),
-            "get_sleep": 0.8,
         }
     )
 
+    # Force the sibling to claim the run between the initial scan and the
+    # final commit, even when checkout validation is slower than a CLI read.
+    from lib.qa_runners import grok_cli_send as send
+
+    verified = threading.Event()
+    release = threading.Event()
+    verify = send._verify_get_match
+
+    def pause_after_get(*args):
+        match = verify(*args)
+        verified.set()
+        assert release.wait(30)
+        return match
+
+    monkeypatch.setattr(send, "_verify_get_match", pause_after_get)
     with ThreadPoolExecutor(max_workers=2) as pool:
         reconcile_future = pool.submit(GrokCliSender(config).reconcile, launch_a, now=NOW)
-        deadline = time.monotonic() + 5.0
-        while not any(item["argv"][1:3] == ["cloud", "get"] for item in fake_cli.reads()):
-            assert not reconcile_future.done() and time.monotonic() < deadline
-            time.sleep(0.01)
-        sent_b = GrokCliSender(config).send(launch_b, now=NOW)
-        assert not reconcile_future.done()
+        try:
+            assert verified.wait(30)
+            sent_b = GrokCliSender(config).send(launch_b, now=NOW)
+            assert not reconcile_future.done()
+        finally:
+            release.set()
         with pytest.raises(RunnerOutage, match=r"\Agrok-send-reconcile-not-listed\Z") as info:
             reconcile_future.result()
 
@@ -2827,3 +2842,64 @@ def test_concurrent_sends_returning_same_agent_id_commit_only_one(
     assert submission_uncertain(losers[0]) is True
     states = sorted(json.loads(_receipt(work_root, item).read_bytes())["state"] for item in (launch_a, launch_b))
     assert states == ["launched", "submitting"]
+
+
+def test_proof_can_expire_during_probe(git_fixture, profile_fixture, fake_cli, work_root, monkeypatch):
+    from lib.qa_runners import grok_cli_send as send
+
+    fake_cli.configure({"help": _DEFAULT_HELP, "stdout": json.dumps(_DEFAULT_REPLY)})
+    launch_plan = _plan(git_fixture, profile_fixture)
+    sender = GrokCliSender(_config(fake_cli.binary, work_root))
+    monkeypatch.setattr(send.time, "time", lambda: NOW)
+    real_probe = send.probe_send_capabilities
+
+    def delayed_probe(*args):
+        result = real_probe(*args)
+        monkeypatch.setattr(send.time, "time", lambda: NOW + 3601)
+        return result
+
+    monkeypatch.setattr(send, "probe_send_capabilities", delayed_probe)
+    with pytest.raises(LaunchFailed, match="grok-send-stale"):
+        sender.send(launch_plan)
+    assert not fake_cli.invocations()
+    assert not _receipt(work_root, launch_plan).exists()
+
+
+def _temporary_plan(git_fixture, profile_fixture):
+    proof = _proof(spend_blocked_until=NOW + 601, max_billable_seconds=600)
+    result = plan(PinRequest("grok-4.7"), proof, _target(), NOW, git_fixture, profile_fixture, {})
+    assert isinstance(result, LaunchPlan) and result.spend_start_before == NOW + 1
+    return result
+
+
+def test_spend_reset_during_receipt_write(git_fixture, profile_fixture, fake_cli, work_root, monkeypatch):
+    from lib.qa_runners import grok_cli_send as send
+
+    fake_cli.configure({"help": _DEFAULT_HELP, "stdout": json.dumps(_DEFAULT_REPLY)})
+    launch_plan = _temporary_plan(git_fixture, profile_fixture)
+    sender = GrokCliSender(_config(fake_cli.binary, work_root))
+    monkeypatch.setattr(send.time, "time", lambda: NOW)
+    write_receipt = send._write_receipt
+
+    def delayed_write(*args):
+        write_receipt(*args)
+        monkeypatch.setattr(send.time, "time", lambda: NOW + 1)
+
+    monkeypatch.setattr(send, "_write_receipt", delayed_write)
+    with pytest.raises(LaunchFailed, match="grok-send-spend-unprotected"):
+        sender.send(launch_plan)
+    assert not fake_cli.invocations()
+    assert not _receipt(work_root, launch_plan).exists()
+
+
+def test_expired_spend_window_still_adopts_prior_send(git_fixture, profile_fixture, fake_cli, work_root):
+    fake_cli.configure({"help": _DEFAULT_HELP, "stdout": json.dumps(_DEFAULT_REPLY)})
+    launch_plan = _temporary_plan(git_fixture, profile_fixture)
+    sender = GrokCliSender(_config(fake_cli.binary, work_root))
+    with pytest.raises(LaunchFailed, match="grok-send-spend-unprotected"):
+        sender.send(launch_plan, now=NOW + 1)
+    assert not fake_cli.probes()
+    launched = sender.send(launch_plan, now=NOW)
+    assert sender.send(launch_plan, now=NOW + 1).agent_id == launched.agent_id
+    assert sender.reconcile(launch_plan, now=NOW + 1).agent_id == launched.agent_id
+    assert len(fake_cli.invocations()) == 1
