@@ -27,11 +27,13 @@ issue #780 (recorded in PR #1664):
   under the login shell.
 - ORCH_QA_CLAUDE_POOL_OBSERVATION=1: a pooled launch reports and records an
   opaque label for the accepting account, keyed by a file that never leaves
-  this host.
+  this host. A first-account workspace refusal leaves a private record that only
+  `refused-profile` on this host can resolve.
 """
 
 from __future__ import annotations
 
+import argparse
 import errno
 import fcntl
 import hashlib
@@ -46,6 +48,7 @@ import select
 import shlex
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import tempfile
@@ -63,7 +66,7 @@ from urllib.parse import unquote
 from lib import qa_capabilities
 from lib.factory_md import QaConfig
 from lib.harness_env import account_environ
-from lib.machines_yml import MachinesConfig, is_placeholder
+from lib.machines_yml import MachinesConfig, is_placeholder, load_machines_yml
 from lib.qa_capabilities import APP_SERVICES, DATASTORE, UNAVAILABLE, Capability
 from lib.qa_lane_progress import CONFIRMED_STOP_REPLY_CLASSES, LaunchFailureClass, StopReply, StopReplyClass
 from lib.qa_observations import DETAIL_CAP, Observations, ProbeJob, needs_docker, read_observations
@@ -127,6 +130,8 @@ LAUNCH_TIMEOUT_ENV = "ORCH_QA_CLAUDE_TIMEOUT_SECONDS"
 STOP_TIMEOUT_ENV = "ORCH_QA_CLAUDE_STOP_TIMEOUT_SECONDS"
 REPO_URL_TEMPLATE_ENV = "ORCH_QA_REPO_URL_TEMPLATE"
 POOL_OBSERVATION_ENV = "ORCH_QA_CLAUDE_POOL_OBSERVATION"
+_CHECKOUT_MACHINES = Path(__file__).resolve().parents[2] / "machines.yml"
+_MAX_REFUSAL_BYTES = 512
 
 DEFAULT_WORK_ROOT = Path("/tmp") / "factory-qa-claude"
 DEFAULT_REPO_CACHE = Path("/tmp") / "factory-qa-repos"
@@ -688,8 +693,20 @@ def _write_json_if_absent(path: Path, data: Mapping[str, object]) -> bool:
             pass
 
 
-def _observation_key(work_root: Path) -> bytes | None:
-    path = work_root / "pool-observation.key"
+def _observation_key_path(work_root: Path) -> Path:
+    return work_root / "pool-observation.key"
+
+
+def _read_observation_key(work_root: Path) -> bytes | None:
+    try:
+        key = _observation_key_path(work_root).read_bytes()
+    except OSError:
+        return None
+    return key if len(key) == 32 else None
+
+
+def _ensure_observation_key(work_root: Path) -> bytes | None:
+    path = _observation_key_path(work_root)
     try:
         if not path.exists():
             work_root.mkdir(parents=True, exist_ok=True)
@@ -703,10 +720,9 @@ def _observation_key(work_root: Path) -> bytes | None:
                     pass
             finally:
                 os.unlink(tmp_name)
-        key = path.read_bytes()
     except OSError:
         return None
-    return key if len(key) == 32 else None
+    return _read_observation_key(work_root)
 
 
 def _mac(key: bytes, *parts: str) -> str:
@@ -727,6 +743,16 @@ def _pool_member(record: Mapping[str, object]) -> str | None:
 
 def _without_pool_member(record: Mapping[str, object]) -> dict[str, object]:
     return {key: value for key, value in record.items() if key != "pool_member"}
+
+
+def _read_refusal(path: Path) -> dict:
+    try:
+        info = path.lstat()
+    except OSError:
+        return {}
+    if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_REFUSAL_BYTES:
+        return {}
+    return _read_json(path)
 
 
 def _lane_record(session_record: Mapping[str, object]) -> dict[str, object]:
@@ -1591,15 +1617,17 @@ class ClaudeCloudRunner:
                 _attributed(exc, LaunchFailureClass.CONFIG)
                 raise
             labels = self._observed_labels(lane, accounts)
-            if helper is None:
-                started = self._local_launch(lane, remote_url, accounts, labels)
-            else:
-                _write_json_if_absent(dispatched, {"lane_id": lane.lane_id})
-                try:
-                    started = self._remote_launch(helper, lane, remote_url, accounts, labels)
-                except BriefTooLarge:
-                    dispatched.unlink(missing_ok=True)
-                    raise
+            attempted: list[AccountTarget[_Account]] = []
+            with self._noting_refusal(lane, accounts, attempted):
+                if helper is None:
+                    started = self._local_launch(lane, remote_url, accounts, labels, attempted)
+                else:
+                    _write_json_if_absent(dispatched, {"lane_id": lane.lane_id})
+                    try:
+                        started = self._remote_launch(helper, lane, remote_url, accounts, labels, attempted)
+                    except BriefTooLarge:
+                        dispatched.unlink(missing_ok=True)
+                        raise
             launched = replace(started.launched, served_by=started.pool_member, adopted=started.adopted)
             self._persist_markers(
                 lane,
@@ -1617,10 +1645,91 @@ class ClaudeCloudRunner:
     ) -> Mapping[str, str]:
         if not self.config.pool_observation or isinstance(accounts, _Account):
             return {}
-        key = _observation_key(self._work_root())
+        key = _ensure_observation_key(self._work_root())
         if key is None:
             return {}
         return _pool_labels(key, lane.repo, lane.environment_name.strip(), [target.account for target in accounts])
+
+    def _refusal_path(self, lane_id: str) -> Path:
+        return self._work_root() / "refusals" / _lane_marker_name(lane_id)
+
+    def _refusal_record(
+        self, key: bytes, lane: Lane, pool: Sequence[AccountTarget[_Account]], member: AccountTarget[_Account]
+    ) -> dict[str, object]:
+        helper = self._helper()
+        host, work_root = (
+            ("local", str(self._work_root())) if helper is None else (helper.target.label, helper.target.work_root)
+        )
+        scope = _mac(
+            key, "refusal-scope", host, work_root, lane.repo, lane.base_ref, lane.environment_name.strip(),
+            *sorted(target.account for target in pool),
+        )
+        target = member.target
+        return {
+            "v": 1,
+            "attempt": _mac(key, "refusal-attempt", lane.lane_id),
+            "scope": scope,
+            "member": _mac(key, "refusal-member", scope, member.account),
+            "binding": _mac(
+                key, "refusal-binding", scope, member.account, target.config_dir, target.cli_environment or ""
+            ),
+        }
+
+    @contextmanager
+    def _noting_refusal(
+        self,
+        lane: Lane,
+        accounts: _Account | tuple[AccountTarget[_Account], ...],
+        attempted: Sequence[AccountTarget[_Account]],
+    ) -> Iterator[None]:
+        try:
+            yield
+        except Exception as exc:
+            if self.config.pool_observation and not isinstance(accounts, _Account) and attempted:
+                refused = project_setup_failure(exc) is ProjectSetupFailure.WORKSPACE_REFUSED
+                try:
+                    self._note_refusal(lane, accounts, attempted[0] if refused else None)
+                except (OSError, ValueError, LaunchFailed):
+                    pass
+            raise
+
+    def _note_refusal(
+        self, lane: Lane, pool: Sequence[AccountTarget[_Account]], refused: AccountTarget[_Account] | None
+    ) -> None:
+        path = self._refusal_path(lane.lane_id)
+        key = _read_observation_key(self._work_root())
+        record = None if refused is None or key is None else self._refusal_record(key, lane, pool, refused)
+        if not os.path.lexists(path):
+            if record is not None:
+                _write_json_if_absent(path, record)
+        elif record is None or _read_refusal(path) != record:
+            path.unlink()
+            _write_json_if_absent(path, {"v": 1, "conflict": True})
+
+    def _has_session_marker(self, lane_id: str) -> bool:
+        return self._lane_marker(lane_id).exists() or any(
+            _read_json(marker).get("lane_id") == lane_id for marker in self._sessions_dir().glob("*.json")
+        )
+
+    def refused_profile(self, lane_id: str, *, repo: str, base_ref: str, environment: str) -> str | None:
+        """Return the pooled account whose workspace refusal ended this launch attempt, or None if unproven.
+
+        Host-operator diagnostic: the account id must not reach logs, events or reports.
+        """
+        if not self.config.pool_observation:
+            return None
+        lane = Lane(lane_id, "", repo, base_ref, environment, None)
+        try:
+            key = _read_observation_key(self._work_root())
+            pool = self._resolve_environment(lane)
+            if key is None or isinstance(pool, _Account) or self._has_session_marker(lane_id):
+                return None
+            record = _read_refusal(self._refusal_path(lane_id))
+            return next(
+                (member.account for member in pool if record == self._refusal_record(key, lane, pool, member)), None
+            )
+        except (OSError, ValueError, LaunchFailed):
+            return None
 
     def _local_launch(
         self,
@@ -1628,6 +1737,7 @@ class ClaudeCloudRunner:
         remote_url: str,
         accounts: _Account | tuple[AccountTarget[_Account], ...],
         labels: Mapping[str, str],
+        attempted_members: list[AccountTarget[_Account]],
     ) -> _Started:
         checkout = self.checkout_path_for(lane.repo, lane.base_ref)
         checkout_lock = checkout.parent / f"{checkout.name}.lock"
@@ -1664,9 +1774,12 @@ class ClaudeCloudRunner:
         with self._lock(checkout_lock):
             if isinstance(accounts, _Account):
                 return attempt(accounts)
-            account, started = AccountPool(accounts, self._account_states).launch(
-                lambda target: (target.account, attempt(target.target))
-            )
+
+            def attempt_member(member: AccountTarget[_Account]) -> tuple[str, _Started]:
+                attempted_members.append(member)
+                return member.account, attempt(member.target)
+
+            account, started = AccountPool(accounts, self._account_states).launch(attempt_member)
             return replace(started, pool_member=labels.get(account))
 
     def _remote_launch(
@@ -1676,11 +1789,13 @@ class ClaudeCloudRunner:
         remote_url: str,
         accounts: _Account | tuple[AccountTarget[_Account], ...],
         labels: Mapping[str, str],
+        attempted_members: list[AccountTarget[_Account]],
     ) -> _Started:
         if isinstance(accounts, _Account):
             plan = AccountPlan((AccountTarget(lane.lane_id, accounts),), limited=False)
         else:
             plan = AccountPool(accounts, self._account_states).plan()
+            attempted_members.extend(plan.order)
         launch_timeout = self.config.launch_timeout_seconds
         try:
             proc, reply = helper.run(
@@ -1890,3 +2005,29 @@ def _for_host(machines: MachinesConfig, account_states: AccountStateReader | Non
 
 
 register(RUNNER_NAME, ClaudeCloudRunner, accepts_account_states=True, for_host=_for_host)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="claude_cloud")
+    command = parser.add_subparsers(dest="command", required=True).add_parser(
+        "refused-profile", help="print the pooled account that hit a workspace refusal, or unknown"
+    )
+    for option in ("--lane", "--repo", "--base", "--environment"):
+        command.add_argument(option, required=True)
+    command.add_argument("--machines", type=Path, default=_CHECKOUT_MACHINES)
+    args = parser.parse_args(argv)
+    account = None
+    try:
+        machines, findings = load_machines_yml(args.machines)
+        if machines is not None and not any(finding.severity == "error" for finding in findings):
+            account = _for_host(machines).refused_profile(
+                args.lane, repo=args.repo, base_ref=args.base, environment=args.environment
+            )
+    except (OSError, ValueError, LaunchFailed):
+        pass
+    print(account or "unknown")
+    return 0 if account else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -315,15 +315,47 @@ or automated trust action.
 
 - `machines.yml` and `machines.local.yml` disagree on `orch_host`, user, or
   `workdir_root`, or contain placeholders.
-- A pooled `ORCH_QA_CLAUDE_ENVIRONMENTS` entry has multiple accounts and you
-  cannot confirm which profile hit the refusal (a trust prompt after usage-limit
-  failover is intentionally classified `unknown`, not `workspace-refused`).
+- A pooled `ORCH_QA_CLAUDE_ENVIRONMENTS` entry has multiple accounts and
+  `refused-profile` below prints `unknown` for the refused attempt. A trust
+  prompt after usage-limit failover is intentionally classified `unknown`, not
+  `workspace-refused`. Never infer the profile from list order or a new ranking.
 - The checkout path is missing, a symlink, overlaps a protected host directory,
   or has an unexpected `origin` URL or branch.
 - The readout reports `binding=changed` or `binding=unknown`, `pause=unknown`
   (`no-history` or `window-overwritten`), or any `unavailable` reader.
 - `qa-cloud.env` or `orch.local.yml` changed without a worker restart (the
   running worker loads them once at startup).
+
+#### Identify the refused profile in a pool
+
+With `ORCH_QA_CLAUDE_POOL_OBSERVATION=1`, a workspace refusal on the first
+attempted account leaves a mode-`0600` record of keyed digests under
+`<ORCH_QA_CLAUDE_WORK_ROOT>/refusals/` on the QA worker host, including for SSH
+launches. With observation off nothing is recorded or resolved.
+
+1. On the worker host, as the worker's own OS user and from its deployed factory
+   checkout, run the following with the refused attempt's `lane_id` from
+   `qa_lanes`, and the repo, base branch and `qa.claude_cloud.environment` from
+   trusted `factory.md`:
+
+   ```sh
+   python3 -m lib.qa_env --optional-env ~/.config/factory/orch-poll.env exec -- \
+     python3 -W ignore -m lib.qa_runners.claude_cloud refused-profile \
+     --lane LANE_ID --repo owner/repo --base main --environment ENVIRONMENT
+   ```
+
+   It reads the checkout's `machines.yml` with its local overlay, as the worker
+   does. Pass `--machines PATH` for another file.
+2. If it prints an account ID, find that account's `target` in
+   `ORCH_QA_CLAUDE_ENVIRONMENTS` and follow the attended trust procedure above
+   for that profile and checkout only.
+3. If it prints `unknown` (exit 1), stop. The record is missing or conflicting,
+   the attempt has a session, or the pool, profile, host or checkout changed.
+
+Keep the output on the host terminal. Never paste it into GitHub, logs or the
+dashboard. The command reads local files only and starts no launch or trust
+action. The [pool tests](../tests/test_qa_claude_cloud.py) cover local and SSH
+launches and each `unknown` case.
 
 ### Usage refusal: wait for a confirmed reset vs owner spending decision
 
