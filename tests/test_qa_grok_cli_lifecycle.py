@@ -1953,7 +1953,7 @@ def test_state_store_refuses_unsafe_entries(tmp_path: Path, create: bool, locati
             if directory:
                 target.mkdir()
             else:
-                target.touch()
+                target.write_bytes(b"untouched")
         path.symlink_to(target)
     elif kind == "fifo":
         os.mkfifo(path)
@@ -1969,11 +1969,14 @@ def test_state_store_refuses_unsafe_entries(tmp_path: Path, create: bool, locati
         else:
             runner.load_state(AGENT_ID)
     assert AGENT_ID not in runner._bindings
-    with pytest.raises(LaunchFailed) as observe_error:
-        runner.observe_run(AGENT_ID)
-    with pytest.raises(LaunchFailed) as describe_error:
-        runner.describe(AGENT_ID)
+    failures = [error.value]
+    for operation in (runner.observe_run, runner.describe, runner.stop_run, runner.stop):
+        with pytest.raises(LaunchFailed) as failure_info:
+            operation(AGENT_ID)
+        failures.append(failure_info.value)
     assert _read_log(log_path) == []
+    if kind == "symlink" and not directory:
+        assert target.read_bytes() == b"untouched"
 
     with pytest.raises(LaunchFailed) as exc:
         with lifecycle._open_runs_dir(root, create=create) as fd:
@@ -1983,7 +1986,7 @@ def test_state_store_refuses_unsafe_entries(tmp_path: Path, create: bool, locati
                     lifecycle._write_state_bytes(fd, stem, name, b"new")
                 else:
                     lifecycle._read_state_bytes(fd, name)
-    for failure in (error.value, observe_error.value, describe_error.value, exc.value):
+    for failure in (*failures, exc.value):
         assert str(failure) == "grok-cli state: unsafe path"
         assert failure.__cause__ is failure.__context__ is None
         assert SENTINEL not in repr(failure) and str(tmp_path) not in repr(failure)
@@ -2087,6 +2090,9 @@ def test_register_run_persists_redacted_state(tmp_path: Path, account: str, publ
         writer.register_run(BoundRun(AGENT_ID, RUN_ID, account, requested))
     finally:
         os.umask(old)
+    assert not writer._bindings
+    assert not writer._described
+    assert not writer._binding_versions
     _, name, lock = lifecycle._state_file_names(AGENT_ID)
     runs = root / "runs"
     assert {p.name: stat.S_IMODE(p.stat().st_mode) for p in runs.iterdir()} == {name: 0o600, lock: 0o600}
@@ -2520,12 +2526,10 @@ def test_observe_run_and_describe_fail_closed_on_corrupt_state(tmp_path: Path) -
     ]
     for raw, reason in cases:
         path.write_bytes(raw)
-        with pytest.raises(RunnerOutage) as observe_exc:
-            runner.observe_run(AGENT_ID)
-        _assert_state_outage(observe_exc, f"grok-cli state: {reason}")
-        with pytest.raises(RunnerOutage) as describe_exc:
-            runner.describe(AGENT_ID)
-        _assert_state_outage(describe_exc, f"grok-cli state: {reason}")
+        for operation in (runner.observe_run, runner.describe, runner.stop_run, runner.stop):
+            with pytest.raises(RunnerOutage) as exc:
+                operation(AGENT_ID)
+            _assert_state_outage(exc, f"grok-cli state: {reason}")
         assert _read_log(log_path) == []
         assert path.read_bytes() == raw
 
@@ -2866,94 +2870,308 @@ def test_stop_run_stays_on_one_binding_across_rebind(
     assert mid_second.load_state(AGENT_ID) == PersistedRunState(bound_b)
 
 
-def test_stop_run_empty_cache_uses_persisted_state_and_verifies_ack_digest(tmp_path: Path) -> None:
-    run_a = "run-A"
-    root = tmp_path / "work-empty-cache"
-    email_account = f"{SENTINEL}@example.com"
-    reg_dir = tmp_path / "reg"
-    reg_dir.mkdir()
-    reg, _, _ = _make_lifecycle(reg_dir, {}, bind=False, work_root=root)
-    reg.register_run(BoundRun(AGENT_ID, run_a, email_account))
-
-    spoof_dir = tmp_path / "spoof-stop"
-    spoof_dir.mkdir()
-    spoof_stopper, _, _ = _make_lifecycle(
-        spoof_dir,
-        {
-            "help": _raw(STOP_HELP),
-            f"get:{run_a}": _j(_item(run_id=run_a, account=email_account, status="running")),
-            "list": _j(_page([_item(run_id=run_a, account=email_account, status="running")])),
-            f"stop:{run_a}": _j({"id": run_a, "account": "[redacted-email]", "acknowledged": True}),
-        },
-        bind=False,
-        work_root=root,
+@pytest.mark.parametrize(
+    ("account", "spoof"),
+    [
+        (f"{SENTINEL}@example.com", "[redacted-email]"),
+        (XAI_KEY, "[redacted-token]"),
+        (f"{SENTINEL}@b.co " + " ".join(["a@b.co"] * 15), "[redacted-account]"),
+        (ACCOUNT, "\udfff"),
+    ],
+    ids=["email", "token", "expanded", "surrogate"],
+)
+def test_stop_run_empty_cache_uses_persisted_state_and_verifies_ack_digest(
+    tmp_path: Path, account: str, spoof: str
+) -> None:
+    root = tmp_path / "work"
+    run_id = "run-A"
+    identity = {"run_id": run_id, "account": account}
+    active = _labelled("running", identity, identity)
+    ended = _labelled("completed", identity, identity)
+    fake_ack = _j({"id": run_id, "account": spoof, "acknowledged": True})
+    real_ack = _j({"id": run_id, "account": account, "acknowledged": True})
+    registrar, _, _ = _make_lifecycle(tmp_path, _stop_scenario([active], fake_ack), bind=False, work_root=root)
+    registrar.register_run(BoundRun(AGENT_ID, run_id, account))
+    config = registrar._config
+    spoofed = GrokCliLifecycle(config).stop_run(AGENT_ID)
+    assert (spoofed.status, spoofed.confirmed, spoofed.acknowledged, spoofed.reason) == (
+        "unconfirmed", False, False, "stop-mismatched-ack-still-active",
     )
-    spoof_outcome = spoof_stopper.stop_run(AGENT_ID)
-    assert (spoof_outcome.status, spoof_outcome.confirmed, spoof_outcome.acknowledged, spoof_outcome.reason) == (
-        "unconfirmed",
-        False,
-        False,
-        "stop-mismatched-ack-still-active",
-    )
+    reloaded = GrokCliLifecycle(config).load_state(AGENT_ID)
+    assert reloaded is not None and reloaded.stop == spoofed
+    with pytest.raises(RunnerOutage, match="stop-unconfirmed: stop-mismatched-ack-still-active"):
+        GrokCliLifecycle(config).stop(AGENT_ID)
 
     fresh_dir = tmp_path / "fresh-stop"
     fresh_dir.mkdir()
-    fresh_stopper, fresh_log, _ = _make_lifecycle(
-        fresh_dir,
-        {
-            "help": _raw(STOP_HELP),
-            f"get:{run_a}": [
-                _j(_item(run_id=run_a, account=email_account, status="running")),
-                _j(_item(run_id=run_a, account=email_account, status="running")),
-                _j(_item(run_id=run_a, account=email_account, status="completed")),
-            ],
-            "list": [
-                _j(_page([_item(run_id=run_a, account=email_account, status="running")])),
-                _j(_page([_item(run_id=run_a, account=email_account, status="running")])),
-                _j(_page([_item(run_id=run_a, account=email_account, status="completed")])),
-            ],
-            f"stop:{run_a}": _j({"id": run_a, "account": email_account, "acknowledged": True}),
-        },
-        bind=False,
-        confirm_polls=2,
-        work_root=root,
+    fresh, log, _ = _make_lifecycle(
+        fresh_dir, _stop_scenario([active, active, ended] * 2, real_ack), bind=False, confirm_polls=2, work_root=root
     )
-    fresh_outcome = fresh_stopper.stop_run(AGENT_ID)
-    assert (fresh_outcome.status, fresh_outcome.confirmed, fresh_outcome.acknowledged, fresh_outcome.stop_invoked) == (
-        "confirmed",
-        True,
-        True,
-        True,
+    confirmed = fresh.stop_run(AGENT_ID)
+    assert (confirmed.status, confirmed.confirmed, confirmed.acknowledged, confirmed.stop_invoked) == (
+        "confirmed", True, True, True,
     )
-    assert SENTINEL not in repr(fresh_outcome)
-    assert _argvs(fresh_log) == [
-        ["cloud", "--help"],
-        ["cloud", "get", run_a, "--format", "json"],
-        ["cloud", "list", "--format", "json"],
-        ["cloud", "stop", run_a, "--format", "json"],
-        ["cloud", "get", run_a, "--format", "json"],
-        ["cloud", "list", "--format", "json"],
-        ["cloud", "get", run_a, "--format", "json"],
-        ["cloud", "list", "--format", "json"],
+    assert SENTINEL not in repr(confirmed) and XAI_KEY not in repr(confirmed)
+    observe = [["cloud", "get", run_id, "--format", "json"], ["cloud", "list", "--format", "json"]]
+    assert _argvs(log) == [
+        ["cloud", "--help"], *observe, ["cloud", "stop", run_id, "--format", "json"], *observe, *observe,
     ]
-    reloaded = reg.load_state(AGENT_ID)
+    reloaded = GrokCliLifecycle(config).load_state(AGENT_ID)
     assert reloaded is not None and reloaded.observation is not None and reloaded.observation.state == "ended"
+    assert reloaded.stop == confirmed
+    assert GrokCliLifecycle(fresh._config).stop(AGENT_ID) is None
+    assert _stop_calls(log) == 2
 
-    unbound_root = tmp_path / "work-unbound"
-    unbound_dir = tmp_path / "unbound-stop"
-    unbound_dir.mkdir()
-    unbound, unbound_log, _ = _make_lifecycle(
-        unbound_dir,
-        {"help": _raw(STOP_HELP)},
-        bind=False,
-        work_root=unbound_root,
+
+@pytest.mark.parametrize(
+    ("help_text", "status", "reason"),
+    [
+        (STOP_HELP, "unconfirmed", "unbound-run"),
+        (GET_LIST_ONLY_HELP, "refused", "missing-remote-stop-command"),
+    ],
+)
+def test_stop_run_unbound_creates_nothing(tmp_path: Path, help_text: str, status: str, reason: str) -> None:
+    root = tmp_path / "work"
+    runner, log, _ = _make_lifecycle(tmp_path, {"help": _raw(help_text)}, bind=False, work_root=root)
+    for directory in (root, root / "runs"):
+        outcome = runner.stop_run(AGENT_ID)
+        assert (outcome.status, outcome.reason) == (status, reason)
+        assert not outcome.confirmed and not outcome.stop_invoked
+        assert not directory.exists()
+        directory.mkdir()
+    assert runner.stop_run(AGENT_ID) == outcome
+    assert not list((root / "runs").iterdir())
+    assert _argvs(log) == [["cloud", "--help"]] * 3
+
+
+def _assert_reconstructed_stop(
+    registrar: GrokCliLifecycle, log: Path, observation: RunObservation, outcome: StopOutcome
+) -> None:
+    calls = _argvs(log)
+    reader = GrokCliLifecycle(registrar._config)
+    bound = BoundRun(AGENT_ID, RUN_ID, ACCOUNT, REQUESTED)
+    assert reader.load_state(AGENT_ID) == PersistedRunState(
+        bound, observation, outcome, observation.machine, observation.cli_version
     )
-    unbound_outcome = unbound.stop_run(AGENT_ID)
-    assert (unbound_outcome.status, unbound_outcome.confirmed, unbound_outcome.reason, unbound_outcome.stop_invoked) == (
-        "unconfirmed",
-        False,
-        "unbound-run",
-        False,
+    assert reader.describe(AGENT_ID) == AgentInfo(observation.machine, f"grok-cli-{observation.cli_version}")
+    assert _argvs(log) == calls
+
+
+@pytest.mark.parametrize(
+    ("reply", "reason", "acknowledged"),
+    [(ACK, "acknowledged-still-active", True), (_raw(), "local-exit-still-active", False)],
+)
+def test_stop_run_reconstructs_unconfirmed_attribution(
+    tmp_path: Path, reply: dict[str, Any], reason: str, acknowledged: bool
+) -> None:
+    labels = {"served_model": "grok-3", "served_effort": "medium", "machine": "worker-1", "cli_version": "2.0"}
+    active = _labelled("running", labels, {})
+    registrar, log, _ = _make_lifecycle(
+        tmp_path, _stop_scenario([ACTIVE, active], reply), requested=REQUESTED, work_root=tmp_path / "work"
     )
-    assert not unbound_root.exists()
-    assert _argvs(unbound_log) == [["cloud", "--help"]]
+    outcome = GrokCliLifecycle(registrar._config).stop_run(AGENT_ID)
+    expected = _state_obs(
+        requested=REQUESTED, served=ServedAttribution("grok-3", "medium", "observed", "observed"),
+        machine="worker-1", cli_version="2.0",
+    )
+    assert outcome == StopOutcome("unconfirmed", False, acknowledged, reason, expected, True)
+    _assert_reconstructed_stop(registrar, log, expected, outcome)
+
+
+@pytest.mark.parametrize("verb", ["stop", "cancel"])
+def test_stop_run_reconstructs_confirmed_then_already_ended(tmp_path: Path, verb: str) -> None:
+    labels = {"served_model": "grok-3", "execution_evidence": "observed", "machine": "worker-2", "cli_version": "3.0"}
+    ended = _labelled("completed", {}, labels)
+    registrar, log, _ = _make_lifecycle(
+        tmp_path, _stop_scenario([ACTIVE, ended], verb=verb), requested=REQUESTED, work_root=tmp_path / "work"
+    )
+    expected = _state_obs(
+        "ended", "matched", "completed", requested=REQUESTED,
+        served=ServedAttribution("grok-3", None, "observed", "unknown"),
+        execution_evidence="observed", machine="worker-2", cli_version="3.0",
+    )
+    confirmed = GrokCliLifecycle(registrar._config).stop_run(AGENT_ID)
+    assert confirmed == StopOutcome("confirmed", True, True, "confirmed", expected, True)
+    _assert_reconstructed_stop(registrar, log, expected, confirmed)
+
+    already = GrokCliLifecycle(registrar._config).stop_run(AGENT_ID)
+    assert already == StopOutcome("already-ended", True, False, "already-ended", expected, False)
+    assert _stop_calls(log) == 1
+    _assert_reconstructed_stop(registrar, log, expected, already)
+
+
+def test_stop_run_reconstructs_precheck_conflict(tmp_path: Path) -> None:
+    conflict = {"get": ACTIVE["get"], "list": ENDED["list"]}
+    registrar, log, _ = _make_lifecycle(
+        tmp_path, _stop_scenario([conflict]), requested=REQUESTED, work_root=tmp_path / "work"
+    )
+    outcome = GrokCliLifecycle(registrar._config).stop_run(AGENT_ID)
+    expected = _state_obs("conflicting", "get-list-disagree", "unknown", requested=REQUESTED)
+    assert outcome == StopOutcome("unconfirmed", False, False, "get-list-disagree", expected, False)
+    assert _stop_calls(log) == 0
+    _assert_reconstructed_stop(registrar, log, expected, outcome)
+
+
+def test_stop_run_reconstructs_refusal_preserving_prior_observation(tmp_path: Path) -> None:
+    scenario = _labelled("running", {"machine": "worker-1", "cli_version": "2.0"}, {})
+    scenario["help"] = _raw(GET_LIST_ONLY_HELP)
+    registrar, log, _ = _make_lifecycle(tmp_path, scenario, requested=REQUESTED, work_root=tmp_path / "work")
+    prior = registrar.observe_run(AGENT_ID)
+    assert (prior.machine, prior.cli_version) == ("worker-1", "2.0")
+    receipt = AttendedStopReceipt(RUN_ID, ACCOUNT, True)
+    outcome = GrokCliLifecycle(registrar._config).stop_run(AGENT_ID, attended_receipt=receipt)
+    reason = "missing-remote-stop-command, attended-receipt-not-unattended-capability"
+    assert outcome == StopOutcome("refused", False, False, reason, None, False)
+    assert _argvs(log) == [*_observe_argvs(), ["cloud", "--help"]]
+    _assert_reconstructed_stop(registrar, log, prior, outcome)
+    with pytest.raises(LaunchFailed, match=f"unattended-stop-refused: {reason}"):
+        GrokCliLifecycle(registrar._config).stop(AGENT_ID, attended_receipt=receipt)
+
+
+@pytest.mark.parametrize("change", ["rebind-help", "rebind-stop", "delete-stop"])
+def test_stop_run_concurrent_rebind_and_delete_do_not_clobber(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    root = tmp_path / "work"
+    account = "first@example.com"
+    active = _labelled("running", {"account": account}, {"account": account})
+    ack = _j({"id": RUN_ID, "account": account, "acknowledged": True})
+    scenario = _stop_scenario([active], ack)
+    if change == "rebind-help":
+        scenario["help"] = _raw(GET_LIST_ONLY_HELP)
+    writer, _, _ = _make_lifecycle(tmp_path, scenario, account=account, work_root=root)
+    state_path = root / "runs" / lifecycle._state_file_names(AGENT_ID)[1]
+    real_run_cli = lifecycle._run_cli
+    replacement = BoundRun(AGENT_ID, "other-run" if change == "rebind-help" else RUN_ID, "second@example.com")
+
+    def change_during_cli(config: GrokCliLifecycleConfig, args: Any) -> Any:
+        if change == "rebind-help" and args[1] == "--help":
+            writer.register_run(replacement)
+        elif change == "rebind-stop" and args[1] == "stop":
+            writer.register_run(replacement)
+        elif change == "delete-stop" and args[1] == "stop":
+            state_path.unlink()
+        return real_run_cli(config, args)
+
+    monkeypatch.setattr(lifecycle, "_run_cli", change_during_cli)
+    outcome = GrokCliLifecycle(writer._config).stop_run(AGENT_ID)
+    if change == "rebind-help":
+        assert outcome.status == "refused"
+    else:
+        assert outcome.reason == "acknowledged-still-active"
+    if change == "delete-stop":
+        assert not state_path.exists()
+    else:
+        assert writer._load_state_entry(AGENT_ID) == _loaded_state(
+            run_id=replacement.run_id, raw_account=replacement.account
+        )
+
+
+def test_stop_run_identical_registration_before_refusal_write_wins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writer, _, _ = _make_lifecycle(tmp_path, {"help": _raw(GET_LIST_ONLY_HELP)}, work_root=tmp_path / "work")
+    stopper = GrokCliLifecycle(writer._config)
+    bound = BoundRun(AGENT_ID, RUN_ID, ACCOUNT)
+    persist = stopper._persist_stop
+
+    def register_again(target: lifecycle._BoundTarget, outcome: StopOutcome) -> None:
+        writer.register_run(bound)
+        persist(target, outcome)
+
+    monkeypatch.setattr(stopper, "_persist_stop", register_again)
+    assert stopper.stop_run(AGENT_ID).status == "refused"
+    assert writer.load_state(AGENT_ID) == PersistedRunState(bound)
+
+
+@pytest.mark.parametrize("capable", [True, False], ids=["paginated", "refused"])
+def test_stop_run_releases_locks_across_every_cli_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capable: bool
+) -> None:
+    root = tmp_path / "work"
+    _, _, lock_name = lifecycle._state_file_names(AGENT_ID)
+    lock_path = root / "runs" / lock_name
+    precheck = {"get": ACTIVE["get"], "list": _j(_page([], "p2"))}
+    scenario = _stop_scenario([precheck, ACTIVE, ENDED])
+    scenario["list:p2"] = ACTIVE["list"]
+    if not capable:
+        scenario["help"] = _raw(GET_LIST_ONLY_HELP)
+    writer, log, _ = _make_lifecycle(
+        tmp_path, scenario, work_root=root, confirm_polls=2, extra_env={"GROK_TEST_LOCK_FILE": str(lock_path)}
+    )
+    with lifecycle._open_runs_dir(root, create=False) as runs_fd:
+        assert runs_fd is not None
+        thread_lock = lifecycle._thread_lock_for(runs_fd, lock_name)
+    real_run_cli = lifecycle._run_cli
+
+    def check_unlocked(config: GrokCliLifecycleConfig, args: Any) -> Any:
+        assert not thread_lock.locked()
+        return real_run_cli(config, args)
+
+    monkeypatch.setattr(lifecycle, "_run_cli", check_unlocked)
+    outcome = GrokCliLifecycle(writer._config).stop_run(AGENT_ID)
+    assert outcome.status == ("confirmed" if capable else "refused")
+    expected = [["cloud", "--help"]]
+    if capable:
+        expected += [
+            *_observe_argvs(),
+            ["cloud", "list", "--format", "json", "--cursor", "p2"],
+            ["cloud", "stop", RUN_ID, "--format", "json"],
+            *_observe_argvs(),
+            *_observe_argvs(),
+        ]
+    assert _argvs(log) == expected
+    assert all(entry["lock_acquired"] for entry in _read_log(log))
+    assert not thread_lock.locked()
+    with lock_path.open("rb") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    state = writer.load_state(AGENT_ID)
+    assert state is not None and state.stop == outcome
+
+
+@pytest.mark.parametrize("hostile", HOSTILE_VALUES, ids=[f"hostile-{i}" for i in range(len(HOSTILE_VALUES))])
+def test_stop_run_persisted_files_zero_sentinel_leakage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hostile: Any
+) -> None:
+    root = tmp_path / "work"
+    ambient = {"XAI_API_KEY": XAI_KEY, "GROK_API_KEY": SENTINEL, "UNRELATED_AMBIENT_VAR": SENTINEL}
+    for key, value in ambient.items():
+        monkeypatch.setenv(key, value)
+    account = f"{SENTINEL}@example.com"
+    labels = {key: hostile for key in LABEL_KEYS}
+    labels["account"] = account
+    labels["requested_model"] = XAI_KEY
+    active = _labelled("running", labels, labels)
+    stdout = f"RAW_STDOUT_MARKER {SENTINEL} {XAI_KEY}"
+    stderr = f"RAW_STDERR_MARKER {SENTINEL} {XAI_KEY}"
+    ack = _j({"id": RUN_ID, "account": account, "acknowledged": True, "extra": stdout}, stderr=stderr)
+    failed = _raw(stdout, stderr=stderr, exit_code=1)
+    scenario = _stop_scenario([active], [ack, failed])
+    scenario["help"] = [_raw(STOP_HELP), _raw(STOP_HELP), failed]
+    writer, log, _ = _make_lifecycle(tmp_path, scenario, account=account, requested=REQUESTED, work_root=root)
+    runner = GrokCliLifecycle(writer._config)
+    forbidden = (SENTINEL, XAI_KEY, "RAW_STDOUT_MARKER", "RAW_STDERR_MARKER")
+    write = lifecycle._write_state_bytes
+
+    def check_files(*args: Any) -> None:
+        write(*args)
+        for path in (root / "runs").iterdir():
+            content = path.read_bytes()
+            for marker in forbidden:
+                assert marker.encode() not in content
+
+    monkeypatch.setattr(lifecycle, "_write_state_bytes", check_files)
+    outcome = runner.stop_run(AGENT_ID)
+    assert outcome.reason == "acknowledged-still-active"
+    assert outcome.observation == _state_obs(account="[redacted-email]", requested=REQUESTED)
+    reader = GrokCliLifecycle(writer._config)
+    state = reader.load_state(AGENT_ID)
+    assert state is not None and state.stop == outcome
+    with pytest.raises(RunnerOutage, match="stop-cli-failed-still-active") as failed_stop:
+        runner.stop(AGENT_ID)
+    with pytest.raises(LaunchFailed, match="probe-cli-failed") as refused:
+        runner.stop(AGENT_ID)
+    surfaces = (outcome, failed_stop.value, refused.value, reader.load_state(AGENT_ID), reader.describe(AGENT_ID))
+    for marker in forbidden:
+        assert marker not in repr(surfaces)
+    assert all(ambient.keys().isdisjoint(entry["env_keys"]) for entry in _read_log(log))
