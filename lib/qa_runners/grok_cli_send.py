@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import secrets
 import selectors
 import stat
 import subprocess
@@ -27,6 +28,7 @@ from lib.qa_runners.grok_cli_lifecycle import (
     SCHEMA_LIST_RUNS_KEY,
     SCHEMA_RUN_ID_KEY,
     _RUN_ID_PATTERN,
+    _STATE_FLAGS,
     _close_state_fd,
     _decode_json_bytes,
     _locked_run_file,
@@ -708,6 +710,117 @@ def _rollback_pending(lanes: int, pending_name: str, name: str) -> None:
                 os.fsync(lanes)
 
 
+def _write_all(fd: int, raw: bytes) -> bool:
+    view = memoryview(raw)
+    offset = 0
+    while offset < len(view):
+        written = os.write(fd, view[offset:])
+        if not written:
+            return False
+        offset += written
+    return True
+
+
+def _create_recovery_file(lanes: int, file_name: str, raw: bytes) -> bool:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _STATE_FLAGS
+    fd: int | None = None
+    created = False
+    try:
+        fd = os.open(file_name, flags, 0o600, dir_fd=lanes)
+        created = True
+        os.fchmod(fd, 0o600)
+        if not _write_all(fd, raw):
+            with suppress(OSError):
+                os.unlink(file_name, dir_fd=lanes)
+            return False
+        with suppress(OSError):
+            os.fsync(fd)
+        return True
+    except OSError:
+        if created:
+            with suppress(OSError):
+                os.unlink(file_name, dir_fd=lanes)
+        return False
+    finally:
+        if fd is not None:
+            with suppress(OSError):
+                os.close(fd)
+
+
+def _write_recovery_atomic(
+    lanes: int, stem: str, target_name: str, raw: bytes, *, must_exist: bool
+) -> bool:
+    tmp = f".{stem}.{secrets.token_hex(8)}.tmp"
+    try:
+        if _lstat_regular(lanes, target_name) != must_exist:
+            return False
+        if not _create_recovery_file(lanes, tmp, raw):
+            return False
+        if _lstat_regular(lanes, target_name) == must_exist:
+            os.replace(tmp, target_name, src_dir_fd=lanes, dst_dir_fd=lanes)
+            with suppress(OSError):
+                os.fsync(lanes)
+            return True
+        with suppress(OSError):
+            os.unlink(tmp, dir_fd=lanes)
+        return False
+    except (OSError, LaunchFailed, RunnerOutage):
+        with suppress(OSError):
+            os.unlink(tmp, dir_fd=lanes)
+        return False
+
+
+def _write_recovery_pending_direct(lanes: int, pending_name: str, raw: bytes) -> bool:
+    try:
+        if _lstat_regular(lanes, pending_name):
+            return False
+    except (OSError, LaunchFailed, RunnerOutage):
+        return False
+    if not _create_recovery_file(lanes, pending_name, raw):
+        return False
+    with suppress(OSError):
+        os.fsync(lanes)
+    return True
+
+
+def _write_recovery_in_place(lanes: int, name: str, raw: bytes) -> bool:
+    fd: int | None = None
+    try:
+        if not _lstat_regular(lanes, name):
+            return False
+        fd = os.open(name, os.O_WRONLY | _STATE_FLAGS, dir_fd=lanes)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        with suppress(OSError):
+            os.fchmod(fd, 0o600)
+        if not _write_all(fd, raw):
+            return False
+        os.ftruncate(fd, len(raw))
+        with suppress(OSError):
+            os.fsync(fd)
+    except (OSError, LaunchFailed, RunnerOutage):
+        return False
+    finally:
+        if fd is not None:
+            with suppress(OSError):
+                os.close(fd)
+    with suppress(OSError):
+        os.fsync(lanes)
+    return True
+
+
+def _recover_post_unlink_sync_failure(
+    lanes: int, stem: str, pending_name: str, name: str, submitting_raw: bytes
+) -> None:
+    if _write_recovery_atomic(lanes, stem, pending_name, submitting_raw, must_exist=False):
+        return
+    if _write_recovery_pending_direct(lanes, pending_name, submitting_raw):
+        return
+    if _write_recovery_atomic(lanes, stem, name, submitting_raw, must_exist=True):
+        return
+    _write_recovery_in_place(lanes, name, submitting_raw)
+
+
 def _commit_receipt(
     lanes: int,
     stem: str,
@@ -763,16 +876,20 @@ def _commit_receipt(
                 _rollback_pending(lanes, pending_name, name)
             raise _uncertain("receipt-write")
 
-        unlinked = True
+        unlinked = False
+        synced_unlink = True
         try:
             os.unlink(pending_name, dir_fd=lanes)
-        except OSError:
-            unlinked = False
-        if not unlinked:
-            _rollback_pending(lanes, pending_name, name)
-            raise _uncertain("receipt-write")
-        with suppress(OSError):
+            unlinked = True
             os.fsync(lanes)
+        except OSError:
+            synced_unlink = False
+        if not synced_unlink:
+            if not unlinked:
+                _rollback_pending(lanes, pending_name, name)
+            else:
+                _recover_post_unlink_sync_failure(lanes, stem, pending_name, name, submitting_raw)
+            raise _uncertain("receipt-write")
 
 
 def _run_send(command: SendCommand, config: GrokCliSendConfig, lanes: int, name: str) -> Launched:
@@ -909,22 +1026,18 @@ def _bound_sibling_agent_ids(lanes: int, own_stem: str) -> set[str]:
         raise _uncertain("receipt-unreadable")
     own_json = f"{own_stem}.json"
     own_pending = f"{own_stem}.pending"
-    pending_stems: set[str] = set()
     for entry in entries:
         if entry == own_pending or entry.startswith(".") or not entry.endswith(".pending"):
             continue
         parsed = _read_sibling_receipt(lanes, entry)
-        if parsed is None:
-            continue
-        if parsed[0] != "submitting":
+        if parsed is not None and parsed[0] != "submitting":
             raise _uncertain("receipt-unreadable")
-        pending_stems.add(entry.removesuffix(".pending"))
     bound: set[str] = set()
     for entry in entries:
         if entry == own_json or entry.startswith(".") or not entry.endswith(".json"):
             continue
         parsed = _read_sibling_receipt(lanes, entry)
-        if parsed is None or entry.removesuffix(".json") in pending_stems:
+        if parsed is None:
             continue
         state, launched = parsed
         if state == "launched" and launched is not None:
