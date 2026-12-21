@@ -1,0 +1,245 @@
+from __future__ import annotations
+
+import ast
+from dataclasses import replace
+from pathlib import Path
+from types import MappingProxyType
+
+import pytest
+
+from lib.qa_runners import grok_cli_accounts as accounts, registered
+from lib.qa_runners.grok_cli_accounts import (
+    BindResult, Candidate, LoginBinding, LoginEvidence, ProfileKey, bind, measure_profile, scope_digest,
+)
+from lib.qa_runners.grok_cli_plan import ChildProfile, LaunchPlan, PinRequest, plan
+from tests.test_qa_grok_cli_plan import ACCOUNT, NOW, _proof, _row, _target
+from tests.test_qa_grok_cli_plan import git_calls as git_calls
+from tests.test_qa_grok_cli_plan import git_fixture as git_fixture
+
+PIN = PinRequest("grok-4.7")
+TARGET = _target()
+
+
+def _digest(proof, *, repo=TARGET.repo, environment_name=TARGET.environment_name, model=PIN.model):
+    return scope_digest(proof, repo=repo, environment_name=environment_name, model=model)
+
+
+class Evidence:
+    def __init__(self):
+        self.logins = {}
+        self.bindings = {}
+
+    def login_for(self, profile):
+        return self.logins.get(profile, ())
+
+    def bindings_for(self, login):
+        return self.bindings.get(login, ())
+
+    def enroll(self, candidate, login):
+        key = measure_profile(candidate.profile)
+        assert isinstance(key, ProfileKey)
+        self.logins[key] = [LoginEvidence(key, login, NOW)]
+        self.bindings[login] = [LoginBinding(login, candidate.account, _digest(candidate.proof), NOW)]
+
+
+def _candidate(root: Path, account: str) -> Candidate:
+    home, grok = root / "home", root / "grok"
+    home.mkdir(parents=True)
+    grok.mkdir()
+    return Candidate(account, ChildProfile(home, grok), _proof(account=account))
+
+
+@pytest.fixture
+def pair(tmp_path):
+    a = _candidate(tmp_path / "a", ACCOUNT)
+    b = _candidate(tmp_path / "b", "personal-b")
+    evidence = Evidence()
+    evidence.enroll(a, "login-a")
+    evidence.enroll(b, "login-b")
+    return a, b, evidence
+
+
+def _refused(candidate, evidence, code, **kwargs):
+    assert bind([candidate], PIN, TARGET, evidence, NOW, **kwargs) == BindResult((), ((code, 1),))
+
+
+def test_plan_accepts_swapped_profile_regression(pair, git_fixture):
+    a, b, evidence = pair
+    swapped = replace(a, profile=b.profile)
+    result = plan(PIN, swapped.proof, TARGET, NOW, git_fixture, swapped.profile, {})
+    assert isinstance(result, LaunchPlan)
+    assert result.account == ACCOUNT
+    assert dict(result.env)["HOME"] == str(b.profile.home.resolve())
+    assert dict(result.env)["GROK_HOME"] == str(b.profile.grok_home.resolve())
+    _refused(swapped, evidence, "swapped-profile")
+    _refused(swapped, None, "unbound")
+
+
+def test_bind_admits_valid_profiles_and_builds_isolated_plans(pair, git_fixture):
+    a, b, evidence = pair
+    other = _digest(a.proof, repo="another/project")
+    evidence.bindings["login-a"].append(LoginBinding("login-a", ACCOUNT, other, NOW - 4000))
+    result = bind([b, replace(a, profile=b.profile), a, b], PIN, TARGET, evidence, NOW)
+    assert result.excluded == (("swapped-profile", 1),)
+    assert [item.candidate for item in result.admitted] == [b, a, b]
+    assert [item.login for item in result.admitted] == ["login-b", "login-a", "login-b"]
+    for bound in result.admitted[:2]:
+        candidate = bound.candidate
+        assert bound.profile_key == measure_profile(candidate.profile)
+        assert bound.scope_digest == _digest(candidate.proof)
+        launch = plan(PIN, candidate.proof, _target(account=candidate.account), NOW, git_fixture, candidate.profile, {})
+        assert isinstance(launch, LaunchPlan)
+        assert launch.account == candidate.account
+        assert dict(launch.env)["HOME"] == str(candidate.profile.home.resolve())
+        assert dict(launch.env)["GROK_HOME"] == str(candidate.profile.grok_home.resolve())
+
+
+def test_swapped_profiles(pair, tmp_path):
+    a, b, evidence = pair
+    _refused(replace(a, profile=replace(a.profile, grok_home=b.profile.grok_home)), evidence, "unbound")
+    alias = tmp_path / "alias"
+    alias.symlink_to(b.profile.home.parent, target_is_directory=True)
+    _refused(replace(a, profile=ChildProfile(alias / "home", alias / "grok")), evidence, "swapped-profile")
+    home = a.profile.home
+    home.rename(tmp_path / "original")
+    _refused(a, evidence, "profile-not-isolated")
+    home.mkdir()
+    _refused(a, evidence, "unbound")
+
+
+def test_profile_must_be_two_distinct_directories(pair, tmp_path):
+    a, _, evidence = pair
+    link = tmp_path / "link"
+    link.symlink_to(a.profile.home, target_is_directory=True)
+    file = tmp_path / "file"
+    file.touch()
+    for home in (link, file, "/", "relative", tmp_path / "a/../a/home", a.profile.grok_home):
+        _refused(replace(a, profile=replace(a.profile, home=home)), evidence, "profile-not-isolated")
+
+
+@pytest.mark.parametrize("age", [-1, 3601])
+def test_both_observations_must_be_fresh(pair, age):
+    a, _, evidence = pair
+    logins = evidence.login_for(measure_profile(a.profile))
+    bindings = evidence.bindings_for("login-a")
+    for records in (logins, bindings):
+        records.append(replace(records[0], observed_at=NOW - age))
+        _refused(a, evidence, "stale-binding")
+        records.pop()
+    logins[0] = replace(logins[0], observed_at=NOW - 10)
+    _refused(a, evidence, "stale-binding", max_age_seconds=9)
+    assert bind([a], PIN, TARGET, evidence, NOW, max_age_seconds=10).admitted
+
+
+def test_missing_changed_or_ambiguous_login(pair):
+    a, b, evidence = pair
+    key = measure_profile(a.profile)
+    original, = evidence.login_for(key)
+    for records, code in [
+        ([], "unbound"),
+        ([a.account], "unbound"),
+        ([replace(original, profile=measure_profile(b.profile))], "swapped-profile"),
+        ([replace(original, login="new-login")], "changed-sign-in"),
+        ([original, replace(original, login="login-b")], "ambiguous-alias"),
+        ([replace(original, observed_at=True)], "unbound"),
+        ([replace(original, login=" ")], "unbound"),
+    ]:
+        evidence.logins[key] = records
+        _refused(a, evidence, code)
+
+
+def test_binding_must_identify_one_account_across_all_scopes(pair):
+    a, b, evidence = pair
+    binding, = evidence.bindings_for("login-a")
+    evidence.bindings["login-a"].append(replace(binding, account=b.account, scope_digest=_digest(b.proof)))
+    _refused(a, evidence, "ambiguous-alias")
+    evidence.bindings["login-a"] = [replace(binding, login="login-b")]
+    _refused(a, evidence, "changed-sign-in")
+
+
+def test_two_distinct_logins_claiming_one_account_exclude_both(pair):
+    a, b, evidence = pair
+    alias = replace(a, profile=b.profile)
+    evidence.enroll(alias, "login-b")
+    assert bind([a, alias], PIN, TARGET, evidence, NOW) == BindResult((), (("ambiguous-alias", 2),))
+
+
+@pytest.mark.parametrize("scope", [{"repo": "another/project"}, {"environment_name": "another"}, {"model": "grok-4"}])
+def test_binding_covers_exact_scope_and_proof(pair, scope):
+    a, _, evidence = pair
+    _refused(replace(a, proof=_proof(observed_at=NOW)), evidence, "proof-mismatch")
+    evidence.bindings["login-a"] = [LoginBinding("login-a", ACCOUNT, _digest(a.proof, **scope), NOW)]
+    _refused(a, evidence, "proof-mismatch")
+
+
+@pytest.mark.parametrize(("proof", "model", "code"), [
+    (_proof(listing=[_row(included=False)]), PIN.model, "not-included"),
+    (_proof(paid_credits_blocked=False), PIN.model, "spend-unprotected"),
+    (_proof(personal=False), PIN.model, "not-personal"),
+    (_proof(account="personal-b"), PIN.model, "wrong-account"),
+    (_proof(observed_at=NOW - 3601), PIN.model, "stale"),
+    (_proof(observed_at=10**400), PIN.model, "stale"),
+    (_proof(), "grok-auto", "auto"),
+])
+def test_matching_binding_cannot_bypass_planner_gates(pair, proof, model, code):
+    a, _, evidence = pair
+    evidence.bindings["login-a"] = [LoginBinding("login-a", ACCOUNT, _digest(proof, model=model), NOW)]
+    assert bind([replace(a, proof=proof)], PinRequest(model), TARGET, evidence, float(NOW)) == BindResult((), ((code, 1),))
+
+
+def test_digest_canonicalizes_json_containers_and_rejects_invalid_proof(pair):
+    a, _, evidence = pair
+    proof = MappingProxyType(dict(reversed(_proof(listing=(MappingProxyType(_row()),)).items())))
+    assert _digest(proof) == _digest(a.proof)
+    assert bind([replace(a, proof=proof)], PIN, TARGET, evidence, NOW).admitted
+    for value in (float("nan"), float("inf"), {1: "value"}, {"set"}, object()):
+        _refused(replace(a, proof=_proof(listing=[value])), evidence, "invalid-proof")
+
+
+def test_exclusions_redacted_and_module_offline(pair, tmp_path):
+    a, b, evidence = pair
+    result = bind([replace(a, profile=b.profile), replace(a, proof=_proof(personal=False))], PIN, TARGET, evidence, NOW)
+    assert result.excluded == (("proof-mismatch", 1), ("swapped-profile", 1))
+    for private in (str(tmp_path), ACCOUNT, "login-a", _digest(a.proof), PIN.model):
+        assert private not in repr(result.excluded)
+    module = Path(accounts.__file__)
+    banned = {"subprocess", "socket", "ssl", "urllib", "requests", "httpx", "aiohttp", "http"}
+    for node in ast.walk(ast.parse(module.read_text())):
+        if isinstance(node, ast.Import):
+            assert all(alias.name.split(".")[0] not in banned for alias in node.names)
+        if isinstance(node, ast.ImportFrom):
+            assert node.module.split(".")[0] not in banned
+        if isinstance(node, ast.Attribute):
+            assert not node.attr.startswith(("exec", "spawn", "system", "popen", "fork"))
+    assert "grok-cli" not in registered()
+    assert "grok_cli_accounts" not in module.with_name("__init__.py").read_text()
+
+
+def test_validates_the_proof_that_was_digested(pair):
+    a, _, evidence = pair
+    a.proof["listing"][0]["included"] = False
+    evidence.enroll(a, "login-a")
+
+    def read_bindings(login):
+        a.proof["listing"][0]["included"] = True
+        return evidence.bindings[login]
+
+    evidence.bindings_for = read_bindings
+    _refused(a, evidence, "not-included")
+
+
+def test_no_admission_on_missing_inputs_or_invalid_time(pair):
+    a, _, evidence = pair
+    assert bind([], PIN, TARGET, None, NOW) == BindResult((), ())
+    _refused(a, object(), "unbound")
+    labels = Evidence()
+    labels.logins[a.account] = labels.logins[a.profile.home] = evidence.login_for(measure_profile(a.profile))
+    labels.bindings = evidence.bindings
+    _refused(a, labels, "unbound")
+    _refused(replace(a, account="invalid account"), evidence, "invalid-candidate")
+    _refused(replace(a, profile=None), evidence, "invalid-profile")
+    assert bind([a], PIN, None, evidence, NOW).excluded == (("invalid-target", 1),)
+    assert bind([a], PinRequest(None), TARGET, evidence, NOW).excluded == (("missing-pin", 1),)
+    for value in (True, float("nan"), float("inf"), 10**400, -1):
+        _refused(a, evidence, "stale-binding", max_age_seconds=value)
+        assert bind([a], PIN, TARGET, evidence, value).excluded == (("stale-binding", 1),)

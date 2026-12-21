@@ -96,6 +96,14 @@ only in case. It ignores local grafts and commit graphs when checking ancestry
 from the trusted base. The [checkout tests](../tests/test_qa_grok_cli_plan.py)
 cover these checks before workspace trust.
 
+The planner accepts an account label without verifying who signed in. The
+separate [offline binding check](../lib/qa_runners/grok_cli_accounts.py)
+matches both profile directories by device and inode to a fresh login observation.
+An independent reader must also bind that login to one account and the exact
+proof, repository, environment and model. The [profile tests](../tests/test_qa_grok_cli_accounts.py)
+use synthetic records to demonstrate swapped directories and conflicting aliases.
+Admission grants no launch authority.
+
 ## Cursor QA metered API launch refusal
 
 The [registered Cursor runner](../lib/qa_runners/cursor_cloud.py) refuses new
