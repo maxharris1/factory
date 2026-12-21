@@ -100,6 +100,21 @@ _REFUSAL_REASONS: frozenset[str] = frozenset(
         "attended-receipt-not-unattended-capability",
     }
 )
+_STATE_KEYS: frozenset[str] = frozenset(
+    {"schema_version", "account_sha256", "bound", "observation", "stop", "machine", "cli_version"}
+)
+_BOUND_KEYS: frozenset[str] = frozenset({"agent_id", "run_id", "account", "requested"})
+_REQUESTED_KEYS: frozenset[str] = frozenset({"model", "effort"})
+_SERVED_KEYS: frozenset[str] = frozenset({"model", "effort", "model_status", "effort_status"})
+_OBSERVATION_KEYS: frozenset[str] = frozenset(
+    {
+        "state", "reason", "account", "run_id", "remote_status", "requested", "served",
+        "activity_evidence", "execution_evidence", "machine", "cli_version",
+    }
+)
+_STOP_KEYS: frozenset[str] = frozenset({"status", "confirmed", "acknowledged", "stop_invoked", "reason", "observation"})
+_STOP_NON_ACK_ACTIVE_REASONS: frozenset[str] = _STOP_ACTIVE_REASONS - {"acknowledged-still-active"}
+_MALFORMED_STATE = object()
 
 _CLI_ENV_ALLOWLIST: frozenset[str] = frozenset(
     {
@@ -342,6 +357,339 @@ class PersistedRunState:
 class _LoadedState:
     state: PersistedRunState
     account_sha256: str
+
+
+def _is_valid_label(value: object) -> bool:
+    return type(value) is str and (value == "unknown" or _publishable(value, _LABEL_PATTERN) is not None)
+
+
+def _is_opt_str(value: object) -> bool:
+    return value is None or type(value) is str
+
+
+def _exact_object(raw: object, keys: frozenset[str]) -> dict[str, object] | None:
+    return raw if type(raw) is dict and raw.keys() == keys else None
+
+
+def _require_state(valid: bool) -> None:
+    if not valid:
+        raise RunnerOutage("grok-cli state: invalid")
+
+
+def _check_observation(obs: object, bound: BoundRun) -> None:
+    if not isinstance(obs, RunObservation):
+        raise RunnerOutage("grok-cli state: invalid")
+    _require_state(
+        all(
+            type(v) is str
+            for v in (
+                obs.state, obs.reason, obs.account, obs.run_id, obs.remote_status,
+                obs.activity_evidence, obs.execution_evidence, obs.machine, obs.cli_version,
+            )
+        )
+        and isinstance(obs.requested, RequestedProfile)
+        and _is_opt_str(obs.requested.model)
+        and _is_opt_str(obs.requested.effort)
+        and obs.requested == bound.requested
+        and isinstance(obs.served, ServedAttribution)
+        and _is_opt_str(obs.served.model)
+        and _is_opt_str(obs.served.effort)
+        and type(obs.served.model_status) is str
+        and type(obs.served.effort_status) is str
+        and obs.account == bound.account
+        and obs.run_id == _published_run_id(bound.run_id)
+    )
+    if obs.state in ("active", "ended"):
+        valid_statuses = ACTIVE_STATUSES if obs.state == "active" else ENDED_STATUSES
+        _require_state(
+            obs.reason == "matched"
+            and obs.remote_status in valid_statuses
+            and obs.activity_evidence in _EVIDENCE_STATES
+            and obs.execution_evidence in _EVIDENCE_STATES
+            and _is_valid_label(obs.machine)
+            and _is_valid_label(obs.cli_version)
+        )
+        return
+    valid_reasons = (
+        _CONFLICTING_OBSERVATION_REASONS
+        if obs.state == "conflicting"
+        else _UNKNOWN_OBSERVATION_REASONS
+        if obs.state == "unknown"
+        else None
+    )
+    _require_state(
+        valid_reasons is not None
+        and obs.reason in valid_reasons
+        and obs.remote_status == "unknown"
+        and obs.served == ServedAttribution()
+        and obs.activity_evidence == "unknown"
+        and obs.execution_evidence == "unknown"
+        and obs.machine == "unknown"
+        and obs.cli_version == "unknown"
+    )
+
+
+def _check_stop(stop: object, bound: BoundRun) -> None:
+    if not isinstance(stop, StopOutcome):
+        raise RunnerOutage("grok-cli state: invalid")
+    _require_state(
+        type(stop.status) is str
+        and type(stop.reason) is str
+        and type(stop.confirmed) is bool
+        and type(stop.acknowledged) is bool
+        and type(stop.stop_invoked) is bool
+    )
+    if stop.status == "refused":
+        parts = stop.reason.split(", ")
+        _require_state(
+            not stop.confirmed
+            and not stop.acknowledged
+            and not stop.stop_invoked
+            and stop.observation is None
+            and len(parts) == len(set(parts))
+            and all(part in _REFUSAL_REASONS for part in parts)
+        )
+        return
+    if stop.observation is None:
+        raise RunnerOutage("grok-cli state: invalid")
+    _check_observation(stop.observation, bound)
+    obs = stop.observation
+    if stop.status == "confirmed":
+        _require_state(stop.confirmed and stop.stop_invoked and stop.reason == "confirmed" and obs.state == "ended")
+    elif stop.status == "already-ended":
+        _require_state(
+            stop.confirmed
+            and not stop.acknowledged
+            and not stop.stop_invoked
+            and stop.reason == "already-ended"
+            and obs.state == "ended"
+        )
+    elif stop.status == "unconfirmed":
+        _require_state(not stop.confirmed and obs.state != "ended")
+        if not stop.stop_invoked:
+            _require_state(
+                not stop.acknowledged
+                and stop.reason == obs.reason
+                and (obs.state == "conflicting" or obs.reason == "auth-failed")
+            )
+        elif obs.state == "active":
+            _require_state(
+                stop.reason == "acknowledged-still-active"
+                if stop.acknowledged
+                else stop.reason in _STOP_NON_ACK_ACTIVE_REASONS
+            )
+        else:
+            _require_state(stop.reason == obs.reason)
+    else:
+        raise RunnerOutage("grok-cli state: invalid")
+
+
+def _check_state(loaded: object, expected_agent_id: str) -> None:
+    if not isinstance(loaded, _LoadedState):
+        raise RunnerOutage("grok-cli state: invalid")
+    state = loaded.state
+    if not isinstance(state, PersistedRunState):
+        raise RunnerOutage("grok-cli state: invalid")
+    bound = state.bound
+    if not isinstance(bound, BoundRun):
+        raise RunnerOutage("grok-cli state: invalid")
+    _require_state(
+        type(loaded.account_sha256) is str
+        and _SHA256_HEX_PATTERN.fullmatch(loaded.account_sha256) is not None
+        and type(expected_agent_id) is str
+        and type(bound.agent_id) is str
+        and type(bound.run_id) is str
+        and type(bound.account) is str
+        and isinstance(bound.requested, RequestedProfile)
+        and _is_opt_str(bound.requested.model)
+        and _is_opt_str(bound.requested.effort)
+        and bound.agent_id == expected_agent_id
+        and bound.account == _publish_account(bound.account)
+        and _is_valid_label(state.machine)
+        and _is_valid_label(state.cli_version)
+    )
+    if state.observation is not None:
+        _check_observation(state.observation, bound)
+    if state.stop is not None:
+        _check_stop(state.stop, bound)
+
+
+def _encode_observation(obs: RunObservation) -> dict[str, object]:
+    return {
+        "state": obs.state,
+        "reason": obs.reason,
+        "account": obs.account,
+        "run_id": obs.run_id,
+        "remote_status": obs.remote_status,
+        "requested": {"model": obs.requested.model, "effort": obs.requested.effort},
+        "served": {
+            "model": obs.served.model,
+            "effort": obs.served.effort,
+            "model_status": obs.served.model_status,
+            "effort_status": obs.served.effort_status,
+        },
+        "activity_evidence": obs.activity_evidence,
+        "execution_evidence": obs.execution_evidence,
+        "machine": obs.machine,
+        "cli_version": obs.cli_version,
+    }
+
+
+def _serialize_state(loaded: _LoadedState) -> bytes:
+    _require_state(
+        isinstance(loaded, _LoadedState)
+        and isinstance(loaded.state, PersistedRunState)
+        and isinstance(loaded.state.bound, BoundRun)
+    )
+    _check_state(loaded, loaded.state.bound.agent_id)
+    state = loaded.state
+    stop_payload = (
+        None
+        if state.stop is None
+        else {
+            "status": state.stop.status,
+            "confirmed": state.stop.confirmed,
+            "acknowledged": state.stop.acknowledged,
+            "stop_invoked": state.stop.stop_invoked,
+            "reason": state.stop.reason,
+            "observation": None if state.stop.observation is None else _encode_observation(state.stop.observation),
+        }
+    )
+    payload = {
+        "schema_version": STATE_SCHEMA_VERSION,
+        "account_sha256": loaded.account_sha256,
+        "bound": {
+            "agent_id": state.bound.agent_id,
+            "run_id": state.bound.run_id,
+            "account": state.bound.account,
+            "requested": {"model": state.bound.requested.model, "effort": state.bound.requested.effort},
+        },
+        "observation": None if state.observation is None else _encode_observation(state.observation),
+        "stop": stop_payload,
+        "machine": state.machine,
+        "cli_version": state.cli_version,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
+    if len(raw) > MAX_STATE_BYTES:
+        raise RunnerOutage("grok-cli state: oversize")
+    return raw
+
+
+def _decode_json_bytes(raw: bytes) -> object:
+    try:
+        return _loads_strict_json(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return _MALFORMED_STATE
+
+
+def _decode_requested(raw: object) -> RequestedProfile | None:
+    obj = _exact_object(raw, _REQUESTED_KEYS)
+    if obj is None or not (_is_opt_str(obj["model"]) and _is_opt_str(obj["effort"])):
+        return None
+    try:
+        return RequestedProfile(obj["model"], obj["effort"])
+    except ValueError:
+        return None
+
+
+def _decode_served(raw: object) -> ServedAttribution | None:
+    obj = _exact_object(raw, _SERVED_KEYS)
+    if obj is None or not (
+        _is_opt_str(obj["model"])
+        and _is_opt_str(obj["effort"])
+        and type(obj["model_status"]) is str
+        and type(obj["effort_status"]) is str
+    ):
+        return None
+    try:
+        return ServedAttribution(obj["model"], obj["effort"], obj["model_status"], obj["effort_status"])
+    except ValueError:
+        return None
+
+
+def _decode_bound(raw: object) -> BoundRun | None:
+    obj = _exact_object(raw, _BOUND_KEYS)
+    if obj is None or not all(type(obj[k]) is str for k in ("agent_id", "run_id", "account")):
+        return None
+    requested = _decode_requested(obj["requested"])
+    if requested is None:
+        return None
+    try:
+        return BoundRun(obj["agent_id"], obj["run_id"], obj["account"], requested)
+    except ValueError:
+        return None
+
+
+def _decode_observation(raw: object) -> RunObservation | None:
+    obj = _exact_object(raw, _OBSERVATION_KEYS)
+    if obj is None:
+        return None
+    requested, served = _decode_requested(obj["requested"]), _decode_served(obj["served"])
+    str_keys = (
+        "state", "reason", "account", "run_id", "remote_status",
+        "activity_evidence", "execution_evidence", "machine", "cli_version",
+    )
+    if requested is None or served is None or not all(type(obj[k]) is str for k in str_keys):
+        return None
+    return RunObservation(
+        obj["state"], obj["reason"], obj["account"], obj["run_id"], obj["remote_status"],
+        requested, served, obj["activity_evidence"], obj["execution_evidence"], obj["machine"], obj["cli_version"],
+    )
+
+
+def _decode_stop(raw: object) -> StopOutcome | None:
+    obj = _exact_object(raw, _STOP_KEYS)
+    if obj is None or not (
+        type(obj["status"]) is str
+        and type(obj["reason"]) is str
+        and type(obj["confirmed"]) is bool
+        and type(obj["acknowledged"]) is bool
+        and type(obj["stop_invoked"]) is bool
+    ):
+        return None
+    obs = None if obj["observation"] is None else _decode_observation(obj["observation"])
+    if obj["observation"] is not None and obs is None:
+        return None
+    return StopOutcome(obj["status"], obj["confirmed"], obj["acknowledged"], obj["reason"], obs, obj["stop_invoked"])
+
+
+def _decode_loaded_state(raw: object) -> _LoadedState | None:
+    obj = _exact_object(raw, _STATE_KEYS)
+    if (
+        obj is None
+        or type(obj["schema_version"]) is not int
+        or obj["schema_version"] != STATE_SCHEMA_VERSION
+        or not all(type(obj[k]) is str for k in ("account_sha256", "machine", "cli_version"))
+    ):
+        return None
+    bound = _decode_bound(obj["bound"])
+    if bound is None:
+        return None
+    obs = None if obj["observation"] is None else _decode_observation(obj["observation"])
+    if obj["observation"] is not None and obs is None:
+        return None
+    stop = None if obj["stop"] is None else _decode_stop(obj["stop"])
+    if obj["stop"] is not None and stop is None:
+        return None
+    return _LoadedState(
+        PersistedRunState(bound, obs, stop, obj["machine"], obj["cli_version"]),
+        obj["account_sha256"],
+    )
+
+
+def _deserialize_state(raw: bytes, expected_agent_id: str) -> _LoadedState:
+    if type(raw) is not bytes:
+        raise RunnerOutage("grok-cli state: malformed")
+    if len(raw) > MAX_STATE_BYTES:
+        raise RunnerOutage("grok-cli state: oversize")
+    payload = _decode_json_bytes(raw)
+    if payload is _MALFORMED_STATE:
+        raise RunnerOutage("grok-cli state: malformed")
+    loaded = _decode_loaded_state(payload)
+    if loaded is None:
+        raise RunnerOutage("grok-cli state: invalid")
+    _check_state(loaded, expected_agent_id)
+    return loaded
 
 
 @dataclass(frozen=True)

@@ -25,6 +25,7 @@ from lib.qa_runners.grok_cli_lifecycle import (
     RunObservation,
     STATE_SCHEMA_VERSION,
     ServedAttribution,
+    StopOutcome,
     _CONFLICTING_OBSERVATION_REASONS,
     _LoadedState,
     _OBSERVATION_REASONS,
@@ -33,8 +34,10 @@ from lib.qa_runners.grok_cli_lifecycle import (
     _STOP_ACTIVE_REASONS,
     _STOP_REASONS,
     _UNKNOWN_OBSERVATION_REASONS,
+    _deserialize_state,
     _parse_cloud_help,
     _publish_account,
+    _serialize_state,
     _sha256_hex,
     assess_capability,
 )
@@ -1426,3 +1429,395 @@ def test_publish_account_bounds_redaction(tmp_path: Path) -> None:
     assert loaded.account_sha256 == digest
     with pytest.raises(FrozenInstanceError):
         setattr(loaded, "account_sha256", "0" * 64)
+
+
+def _state_obs(
+    state: str = "active",
+    reason: str = "matched",
+    remote_status: str = "running",
+    *,
+    account: str = ACCOUNT,
+    run_id: str = RUN_ID,
+    requested: RequestedProfile | None = None,
+    served: ServedAttribution | None = None,
+    activity_evidence: str = "unknown",
+    execution_evidence: str = "unknown",
+    machine: str = "unknown",
+    cli_version: str = "unknown",
+) -> RunObservation:
+    return RunObservation(
+        state, reason, account, run_id, remote_status,
+        requested or RequestedProfile(), served or ServedAttribution(),
+        activity_evidence, execution_evidence, machine, cli_version,
+    )
+
+
+def _loaded_state(
+    *,
+    agent_id: str = AGENT_ID,
+    run_id: str = RUN_ID,
+    raw_account: str = ACCOUNT,
+    account: str | None = None,
+    requested: RequestedProfile | None = None,
+    observation: Any = None,
+    stop: Any = None,
+    machine: str = "unknown",
+    cli_version: str = "unknown",
+    account_sha256: str | None = None,
+) -> _LoadedState:
+    bound = BoundRun(
+        agent_id=agent_id,
+        run_id=run_id,
+        account=_publish_account(raw_account) if account is None else account,
+        requested=requested or RequestedProfile(),
+    )
+    return _LoadedState(
+        state=PersistedRunState(bound, observation, stop, machine, cli_version),
+        account_sha256=_sha256_hex(raw_account) if account_sha256 is None else account_sha256,
+    )
+
+
+def _assert_state_outage(exc_info: pytest.ExceptionInfo[RunnerOutage], expected_message: str) -> None:
+    exc = exc_info.value
+    assert str(exc) == expected_message
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+    for text in (str(exc), repr(exc), repr(exc.__cause__), repr(exc.__context__)):
+        assert SENTINEL not in text
+        assert XAI_KEY not in text
+
+
+def test_state_round_trips() -> None:
+    req = RequestedProfile(model="grok-4.7", effort="high")
+    served = ServedAttribution("grok-4.7", "high", "observed", "observed")
+    active_obs = _state_obs(
+        "active", "matched", "running", requested=req, served=served,
+        activity_evidence="observed", execution_evidence="observed", machine="gce-runner-1", cli_version="1.4.0",
+    )
+    ended_obs = _state_obs(
+        "ended", "matched", "completed", requested=req,
+        served=ServedAttribution(None, None, "conflicting", "unknown"), machine="gce-runner-1", cli_version="1.4.0",
+    )
+    unknown_obs = _state_obs("unknown", "timeout", "unknown", requested=req)
+    auth_obs = _state_obs("unknown", "auth-failed", "unknown", requested=req)
+    conflict_obs = _state_obs("conflicting", "account-mismatch", "unknown", requested=req)
+    token_obs = _state_obs("active", "matched", "queued", run_id="[redacted-token]")
+
+    cases = [
+        _loaded_state(),
+        _loaded_state(agent_id="agent-é-🚀"),
+        _loaded_state(requested=req, observation=active_obs, machine="gce-runner-1", cli_version="1.4.0"),
+        _loaded_state(requested=req, observation=unknown_obs, machine="gce-runner-1", cli_version="1.4.0"),
+        _loaded_state(run_id=XAI_KEY, observation=token_obs),
+        _loaded_state(
+            requested=req, observation=ended_obs,
+            stop=StopOutcome("confirmed", True, True, "confirmed", ended_obs, True),
+            machine="gce-runner-1", cli_version="1.4.0",
+        ),
+        _loaded_state(requested=req, stop=StopOutcome("confirmed", True, False, "confirmed", ended_obs, True)),
+        _loaded_state(requested=req, stop=StopOutcome("already-ended", True, False, "already-ended", ended_obs, False)),
+        _loaded_state(stop=StopOutcome("refused", False, False, "missing-remote-stop-command", None, False)),
+        _loaded_state(
+            stop=StopOutcome(
+                "refused", False, False,
+                "missing-remote-stop-command, attended-receipt-not-unattended-capability", None, False,
+            ),
+        ),
+        _loaded_state(requested=req, stop=StopOutcome("unconfirmed", False, False, "account-mismatch", conflict_obs, False)),
+        _loaded_state(requested=req, stop=StopOutcome("unconfirmed", False, False, "auth-failed", auth_obs, False)),
+        _loaded_state(requested=req, stop=StopOutcome("unconfirmed", False, True, "acknowledged-still-active", active_obs, True)),
+        _loaded_state(requested=req, stop=StopOutcome("unconfirmed", False, False, "local-exit-still-active", active_obs, True)),
+        _loaded_state(requested=req, stop=StopOutcome("unconfirmed", False, False, "stop-timeout-still-active", active_obs, True)),
+        _loaded_state(requested=req, stop=StopOutcome("unconfirmed", False, True, "timeout", unknown_obs, True)),
+        _loaded_state(requested=req, stop=StopOutcome("unconfirmed", False, False, "account-mismatch", conflict_obs, True)),
+    ]
+
+    for loaded in cases:
+        raw = _serialize_state(loaded)
+        assert isinstance(raw, bytes) and raw.isascii() and len(raw) <= MAX_STATE_BYTES
+        assert _deserialize_state(raw, loaded.state.bound.agent_id) == loaded
+
+    pad_base = len(_serialize_state(_loaded_state(agent_id="a")))
+    exact_max = _loaded_state(agent_id="a" * (MAX_STATE_BYTES - pad_base + 1))
+    exact_raw = _serialize_state(exact_max)
+    assert len(exact_raw) == MAX_STATE_BYTES
+    assert _deserialize_state(exact_raw, exact_max.state.bound.agent_id) == exact_max
+
+
+@pytest.mark.parametrize(
+    ("raw_account", "expected_published"),
+    [
+        (f"{SENTINEL}@example.com", "[redacted-email]"),
+        (XAI_KEY, "[redacted-token]"),
+        (" ".join([f"{SENTINEL}@b.co"] * 10), "[redacted-account]"),
+    ],
+    ids=["email", "xai-token", "oversize-expanded"],
+)
+def test_persisted_account_never_leaks_sentinel(raw_account: str, expected_published: str) -> None:
+    published = _publish_account(raw_account)
+    assert published == expected_published
+    obs = _state_obs("active", "matched", "running", account=published)
+    loaded = _loaded_state(raw_account=raw_account, observation=obs)
+    assert loaded.account_sha256 == _sha256_hex(raw_account)
+
+    raw = _serialize_state(loaded)
+    decoded = _deserialize_state(raw, AGENT_ID)
+    assert decoded == loaded and decoded.state.bound.account == expected_published
+    for surface in (raw.decode("ascii"), repr(decoded)):
+        assert SENTINEL not in surface
+        assert XAI_KEY not in surface
+
+
+def _mutated_payload(base: dict[str, Any], mutator: Any) -> bytes:
+    payload = json.loads(json.dumps(base))
+    mutator(payload)
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _unmatched_obs_dict(base_dict: dict[str, Any], state: str, reason: str, **extra: Any) -> dict[str, Any]:
+    return {
+        **base_dict["observation"],
+        "state": state,
+        "reason": reason,
+        "remote_status": "unknown",
+        "served": {"model": None, "effort": None, "model_status": "unknown", "effort_status": "unknown"},
+        "activity_evidence": "unknown",
+        "execution_evidence": "unknown",
+        "machine": "unknown",
+        "cli_version": "unknown",
+        **extra,
+    }
+
+
+def test_deserialize_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    req = RequestedProfile(model="grok-4.7", effort="high")
+    active_obs = _state_obs(
+        "active", "matched", "running", requested=req,
+        served=ServedAttribution("grok-4.7", "high", "observed", "observed"),
+        activity_evidence="observed", execution_evidence="observed", machine="gce-runner-1", cli_version="1.4.0",
+    )
+    ended_obs = _state_obs("ended", "matched", "completed", requested=req)
+    base_loaded = _loaded_state(
+        requested=req, observation=active_obs,
+        stop=StopOutcome("confirmed", True, True, "confirmed", ended_obs, True),
+        machine="gce-runner-1", cli_version="1.4.0",
+    )
+    base_bytes = _serialize_state(base_loaded)
+    base_dict = json.loads(base_bytes.decode("ascii"))
+
+    malformed_cases: list[Any] = [
+        "not-bytes", None, 123, bytearray(base_bytes),
+        b"\xff\xfe" + SENTINEL.encode("utf-8"),
+        f'{{"{SENTINEL}":'.encode("utf-8"),
+        f'{{"{SENTINEL}":1,"{SENTINEL}":2}}'.encode("utf-8"),
+        base_bytes[:-1] + f',"{SENTINEL}":1,"{SENTINEL}":2}}'.encode("utf-8"),
+        b'{"schema_version":NaN}', b'{"schema_version":Infinity}',
+        b'{"schema_version":-Infinity}', b'{"schema_version":1e1000}',
+    ]
+    for raw in malformed_cases:
+        with pytest.raises(RunnerOutage) as exc_info:
+            _deserialize_state(raw, AGENT_ID)
+        _assert_state_outage(exc_info, "grok-cli state: malformed")
+
+    with pytest.raises(RunnerOutage) as deep_exc:
+        _deserialize_state(b"[" * 5000 + b"]" * 5000, AGENT_ID)
+    assert str(deep_exc.value) in {"grok-cli state: malformed", "grok-cli state: invalid"}
+    assert deep_exc.value.__cause__ is None and deep_exc.value.__context__ is None
+
+    for oversize_raw in (
+        b" " * (MAX_STATE_BYTES + 1),
+        SENTINEL.encode("utf-8") * (MAX_STATE_BYTES // len(SENTINEL) + 2),
+    ):
+        with pytest.raises(RunnerOutage) as exc_info:
+            _deserialize_state(oversize_raw, AGENT_ID)
+        _assert_state_outage(exc_info, "grok-cli state: oversize")
+
+    bad_agent_ids: list[Any] = ["other-agent", 123]
+    for bad_agent_id in bad_agent_ids:
+        with pytest.raises(RunnerOutage) as exc_info:
+            _deserialize_state(base_bytes, bad_agent_id)
+        _assert_state_outage(exc_info, "grok-cli state: invalid")
+
+    invalid_raw_cases: list[bytes] = [
+        b"null", b"[]", b"123", b'"hello"',
+        _mutated_payload(base_dict, lambda p: p.pop("machine")),
+        _mutated_payload(base_dict, lambda p: p.__setitem__(f"extra_{SENTINEL}", 1)),
+        _mutated_payload(base_dict, lambda p: p["bound"].pop("run_id")),
+        _mutated_payload(base_dict, lambda p: p["bound"].__setitem__("extra", 1)),
+        _mutated_payload(base_dict, lambda p: p["bound"]["requested"].pop("effort")),
+        _mutated_payload(base_dict, lambda p: p["bound"]["requested"].__setitem__("extra", 1)),
+        _mutated_payload(base_dict, lambda p: p["observation"]["served"].pop("effort_status")),
+        _mutated_payload(base_dict, lambda p: p["observation"]["served"].__setitem__("extra", 1)),
+        _mutated_payload(base_dict, lambda p: p["observation"].pop("cli_version")),
+        _mutated_payload(base_dict, lambda p: p["observation"].__setitem__("extra", 1)),
+        _mutated_payload(base_dict, lambda p: p["stop"].pop("stop_invoked")),
+        _mutated_payload(base_dict, lambda p: p["stop"].__setitem__("extra", 1)),
+        _mutated_payload(base_dict, lambda p: p["stop"]["observation"].pop("state")),
+        _mutated_payload(base_dict, lambda p: p["stop"]["observation"].__setitem__("extra", 1)),
+        _mutated_payload(base_dict, lambda p: p.__setitem__("schema_version", 0)),
+        _mutated_payload(base_dict, lambda p: p.__setitem__("schema_version", 2)),
+        _mutated_payload(base_dict, lambda p: p.__setitem__("schema_version", True)),
+        _mutated_payload(base_dict, lambda p: p.__setitem__("schema_version", "1")),
+        _mutated_payload(base_dict, lambda p: p.__setitem__("schema_version", 1.0)),
+        _mutated_payload(base_dict, lambda p: p["stop"].__setitem__("confirmed", 1)),
+        _mutated_payload(base_dict, lambda p: p["stop"].__setitem__("acknowledged", 0)),
+        _mutated_payload(base_dict, lambda p: p["stop"].__setitem__("stop_invoked", 1)),
+        _mutated_payload(base_dict, lambda p: p["bound"]["requested"].__setitem__("model", 123)),
+        _mutated_payload(base_dict, lambda p: p["observation"]["served"].__setitem__("effort", True)),
+        _mutated_payload(base_dict, lambda p: p.__setitem__("machine", None)),
+        _mutated_payload(base_dict, lambda p: p["bound"].__setitem__("agent_id", 42)),
+        _mutated_payload(base_dict, lambda p: p.__setitem__("account_sha256", 99)),
+        base_bytes.replace(f'"{AGENT_ID}"'.encode("ascii"), rb'"agent-\udfff"'),
+        _mutated_payload(base_dict, lambda p: p["bound"].__setitem__("account", f"{SENTINEL}@example.com")),
+        _mutated_payload(base_dict, lambda p: p["bound"].__setitem__("account", XAI_KEY)),
+        _mutated_payload(base_dict, lambda p: p.__setitem__("account_sha256", "A" * 64)),
+        _mutated_payload(base_dict, lambda p: p.__setitem__("account_sha256", "a" * 63)),
+        _mutated_payload(base_dict, lambda p: p.__setitem__("account_sha256", "g" * 64)),
+        _mutated_payload(base_dict, lambda p: p.__setitem__("account_sha256", "a" * 64 + "\n")),
+        _mutated_payload(base_dict, lambda p: p.__setitem__("machine", f"{SENTINEL}-token")),
+        _mutated_payload(base_dict, lambda p: p.__setitem__("cli_version", "")),
+        _mutated_payload(base_dict, lambda p: p["observation"].__setitem__("account", "other-acct")),
+        _mutated_payload(base_dict, lambda p: p["observation"].__setitem__("run_id", "other-run")),
+        _mutated_payload(base_dict, lambda p: p["observation"]["requested"].__setitem__("effort", "low")),
+        _mutated_payload(
+            base_dict,
+            lambda p: (
+                p["bound"].__setitem__("run_id", XAI_KEY),
+                p["observation"].__setitem__("run_id", XAI_KEY),
+                p["stop"]["observation"].__setitem__("run_id", "[redacted-token]"),
+            ),
+        ),
+        _mutated_payload(base_dict, lambda p: p["observation"]["served"].update({"model": None, "model_status": "observed"})),
+        _mutated_payload(
+            base_dict,
+            lambda p: p["observation"]["served"].update(
+                {"model": None, "effort": "high", "model_status": "conflicting", "effort_status": "observed"}
+            ),
+        ),
+        _mutated_payload(base_dict, lambda p: p["observation"].__setitem__("state", "paused")),
+        _mutated_payload(base_dict, lambda p: p["observation"].__setitem__("reason", "timeout")),
+        _mutated_payload(base_dict, lambda p: p["observation"].__setitem__("remote_status", "completed")),
+        _mutated_payload(base_dict, lambda p: p["observation"].__setitem__("activity_evidence", "yes")),
+        _mutated_payload(base_dict, lambda p: p["observation"].__setitem__("machine", f"{SENTINEL}-secret")),
+        _mutated_payload(base_dict, lambda p: p["stop"]["observation"].__setitem__("remote_status", "running")),
+        _mutated_payload(base_dict, lambda p: p.__setitem__("observation", _unmatched_obs_dict(base_dict, "unknown", "unbound-run"))),
+        _mutated_payload(base_dict, lambda p: p.__setitem__("observation", _unmatched_obs_dict(base_dict, "unknown", "account-mismatch"))),
+        _mutated_payload(
+            base_dict,
+            lambda p: p.__setitem__("observation", _unmatched_obs_dict(base_dict, "conflicting", "account-mismatch", machine="gce-runner-1")),
+        ),
+        _mutated_payload(base_dict, lambda p: p.__setitem__("observation", _unmatched_obs_dict(base_dict, "conflicting", "timeout"))),
+        _mutated_payload(base_dict, lambda p: p["stop"].__setitem__("status", "failed")),
+        _mutated_payload(base_dict, lambda p: p["stop"].__setitem__("confirmed", False)),
+        _mutated_payload(base_dict, lambda p: p["stop"].__setitem__("stop_invoked", False)),
+        _mutated_payload(base_dict, lambda p: p["stop"].__setitem__("reason", "already-ended")),
+        _mutated_payload(base_dict, lambda p: p["stop"].__setitem__("observation", None)),
+        _mutated_payload(base_dict, lambda p: p["stop"].__setitem__("observation", base_dict["observation"])),
+        _mutated_payload(
+            base_dict,
+            lambda p: p["stop"].update({"status": "already-ended", "confirmed": True, "acknowledged": True, "stop_invoked": False, "reason": "already-ended"}),
+        ),
+        _mutated_payload(
+            base_dict,
+            lambda p: p["stop"].update({"status": "already-ended", "confirmed": True, "acknowledged": False, "stop_invoked": True, "reason": "already-ended"}),
+        ),
+        _mutated_payload(
+            base_dict,
+            lambda p: p["stop"].update({"status": "refused", "confirmed": False, "acknowledged": False, "stop_invoked": False, "reason": "", "observation": None}),
+        ),
+        _mutated_payload(
+            base_dict,
+            lambda p: p["stop"].update(
+                {"status": "refused", "confirmed": False, "acknowledged": False, "stop_invoked": False, "reason": "missing-cloud-get, missing-cloud-get", "observation": None}
+            ),
+        ),
+        _mutated_payload(
+            base_dict,
+            lambda p: p["stop"].update(
+                {"status": "refused", "confirmed": False, "acknowledged": False, "stop_invoked": False, "reason": "missing-cloud-get", "observation": base_dict["stop"]["observation"]}
+            ),
+        ),
+        _mutated_payload(
+            base_dict,
+            lambda p: p["stop"].update({"status": "refused", "confirmed": False, "acknowledged": True, "stop_invoked": False, "reason": "missing-cloud-get", "observation": None}),
+        ),
+        _mutated_payload(
+            base_dict,
+            lambda p: p["stop"].update({"status": "unconfirmed", "confirmed": False, "acknowledged": False, "stop_invoked": False, "reason": "matched", "observation": base_dict["observation"]}),
+        ),
+        _mutated_payload(
+            base_dict,
+            lambda p: p["stop"].update(
+                {"status": "unconfirmed", "confirmed": False, "acknowledged": True, "stop_invoked": True, "reason": "local-exit-still-active", "observation": base_dict["observation"]}
+            ),
+        ),
+        _mutated_payload(
+            base_dict,
+            lambda p: p["stop"].update(
+                {"status": "unconfirmed", "confirmed": False, "acknowledged": False, "stop_invoked": True, "reason": "acknowledged-still-active", "observation": base_dict["observation"]}
+            ),
+        ),
+        _mutated_payload(
+            base_dict,
+            lambda p: p["stop"].update(
+                {"status": "unconfirmed", "confirmed": False, "acknowledged": False, "stop_invoked": False, "reason": "timeout", "observation": _unmatched_obs_dict(base_dict, "unknown", "timeout")}
+            ),
+        ),
+        _mutated_payload(
+            base_dict,
+            lambda p: p["stop"].update(
+                {"status": "unconfirmed", "confirmed": False, "acknowledged": True, "stop_invoked": True, "reason": "cli-failed", "observation": _unmatched_obs_dict(base_dict, "unknown", "timeout")}
+            ),
+        ),
+        _mutated_payload(
+            base_dict,
+            lambda p: p["stop"].update(
+                {"status": "unconfirmed", "confirmed": False, "acknowledged": False, "stop_invoked": True, "reason": "confirmed", "observation": base_dict["stop"]["observation"]}
+            ),
+        ),
+    ]
+    for raw in invalid_raw_cases:
+        with pytest.raises(RunnerOutage) as exc_info:
+            _deserialize_state(raw, AGENT_ID)
+        _assert_state_outage(exc_info, "grok-cli state: invalid")
+
+    def _raise_recursion(_raw: str) -> object:
+        raise RecursionError(SENTINEL)
+
+    monkeypatch.setattr("lib.qa_runners.grok_cli_lifecycle._loads_strict_json", _raise_recursion)
+    with pytest.raises(RunnerOutage) as rec_exc:
+        _deserialize_state(base_bytes, AGENT_ID)
+    _assert_state_outage(rec_exc, "grok-cli state: malformed")
+
+
+def test_serialize_refuses_invalid_or_oversize() -> None:
+    class _StrSub(str):
+        pass
+
+    bad_state_obj: Any = {}
+    bad_bound_obj: Any = {}
+    invalid_loaded_cases: list[Any] = [
+        None,
+        {},
+        PersistedRunState(bound=BoundRun(agent_id=AGENT_ID, run_id=RUN_ID, account=ACCOUNT)),
+        _LoadedState(state=bad_state_obj, account_sha256=_sha256_hex(ACCOUNT)),
+        _LoadedState(state=PersistedRunState(bound=bad_bound_obj), account_sha256=_sha256_hex(ACCOUNT)),
+        _loaded_state(agent_id=_StrSub(AGENT_ID)),
+        _loaded_state(account=f"{SENTINEL}@example.com"),
+        _loaded_state(account=XAI_KEY),
+        _loaded_state(account_sha256="not-a-sha256"),
+        _loaded_state(machine=f"{SENTINEL}-token"),
+        _loaded_state(observation=_state_obs("unknown", "unbound-run", "unknown")),
+        _loaded_state(observation={}),
+        _loaded_state(stop=StopOutcome("refused", True, False, "missing-cloud-get", None, False)),
+        _loaded_state(stop={}),
+    ]
+    for bad in invalid_loaded_cases:
+        with pytest.raises(RunnerOutage) as exc_info:
+            _serialize_state(bad)
+        _assert_state_outage(exc_info, "grok-cli state: invalid")
+
+    oversize_loaded = _loaded_state(agent_id=f"{SENTINEL}-" + "a" * MAX_STATE_BYTES)
+    with pytest.raises(RunnerOutage) as exc_info:
+        _serialize_state(oversize_loaded)
+    _assert_state_outage(exc_info, "grok-cli state: oversize")
