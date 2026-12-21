@@ -69,8 +69,8 @@ from lib.qa_evidence import (
     record_evidence_dir, recycle, run_dir, stored, verdict_checkpoint,
 )
 from lib.qa_lane_progress import (
-    BRIEF_REFUSED, POLL_MISSED, Attempt, BuildRole, ClosingStatus, FinalOutcome, HeartbeatOffer, HeartbeatRead,
-    LaneProgress, LaunchFailureClass, Milestone, ObservationRecord, ProgressRecorder, ProviderState, ReadTally,
+    BRIEF_REFUSED, CONFIRMED_STOP_REPLY_CLASSES, POLL_MISSED, Attempt, BuildRole, ClosingStatus, FinalOutcome,
+    HeartbeatOffer, HeartbeatRead, LaneProgress, LaunchFailureClass, Milestone, ObservationRecord, ProgressRecorder, ProviderState, ReadTally,
     StartupOffer, StopReply, diagnose, fold_read, last_evidence_at, provider_state, start_class, startup_evidence,
 )
 from lib.qa_runner_policy import MIXED_POLICY_SCHEME, mixed_lane, parse_assignment_record
@@ -1861,6 +1861,16 @@ class QaWorker:
             return None
         return reply if isinstance(reply, StopReply) else None
 
+    def _has_confirmed_stop_reply(self, row: LaneRow) -> bool:
+        reader = getattr(self.runners[row.runner], "stop_reply", None)
+        if not callable(reader):
+            return True
+        try:
+            reply = reader(row.agent_id)
+        except Exception:
+            return False
+        return isinstance(reply, StopReply) and reply.reply_class in CONFIRMED_STOP_REPLY_CLASSES
+
     def _record_stop_reply(self, row: LaneRow, before: StopReply | None, after: StopReply | None) -> None:
         if after is None:
             return
@@ -3275,6 +3285,9 @@ class QaWorker:
             self._record_stop_unconfirmed(row, exc, repo=repo, attempts=1)
             return False
         self._record_stop_reply(row, before, self._read_stop_reply(row))
+        if not self._has_confirmed_stop_reply(row):
+            self._record_stop_unconfirmed(row, RuntimeError("stop-reply-unconfirmed"), repo=repo, attempts=1)
+            return False
         detail = f"lane {row.lane_no} ({row.lane_id}): checkout-stall"
         with self.queue.connect() as connection:
             record_job_event(connection, row.job_id, "qa-stop-confirmed", detail, self.queue.now())
@@ -3367,6 +3380,11 @@ class QaWorker:
             self._record_stop_unconfirmed(row, exc, repo=repo, attempts=attempts + 1)
             return False
         self._record_stop_reply(row, before, self._read_stop_reply(row))
+        if observed == "checkout-stall" and not self._has_confirmed_stop_reply(row):
+            self._record_stop_unconfirmed(
+                row, RuntimeError("stop-reply-unconfirmed"), repo=repo, attempts=attempts + 1,
+            )
+            return False
         detail = f"lane {row.lane_no} ({row.lane_id}): {observed}"
         with self.queue.connect() as connection:
             now = self.queue.now()

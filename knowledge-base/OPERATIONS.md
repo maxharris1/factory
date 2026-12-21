@@ -364,6 +364,76 @@ and [the dispatcher](../lib/dispatch/qa.py) for the current contract. A process
 health check establishes liveness only. A diagnostic threshold grants no authority
 to cancel or retry work.
 
+### Enable early checkout-stall failure
+
+A Claude lane can check out the code and then go silent. With this policy
+enforced, the [worker](../lib/qa_cloud.py) rechecks the lane after 15 observed
+minutes of silence, stops it and closes it once as BLOCKED with the reason
+`checkout-stall:checkout-without-boot observed=<seconds>s`. It never relaunches
+the lane or starts a fallback. If the stop is unconfirmed, the lane keeps its
+capacity and the ordinary deadline still applies. A local session marker that
+only says `ended` does not confirm a stop.
+
+The policy is off by default. Turning on enforcement for a project needs the
+owner's approval. It acts only when all of these hold:
+
+- The QA service uses private progress: `ORCH_QA_PROGRESS_ROOT` equals
+  `ORCH_REPLAY_ROOT`.
+- The project's `<owner/repo>` is in the comma-separated list for that mode.
+- The lane runs on `claude-cloud` and its last verified step is `CHECKOUT_DONE`.
+
+Other projects, runners and steps keep the ordinary deadline.
+
+1. **Shadow first.** Set `ORCH_QA_CHECKOUT_STALL_SHADOW=<owner/repo>` on the QA
+   service and restart it. Shadow records decisions and stops nothing.
+2. **Replay healthy controls.** Take a frozen snapshot of the observations and
+   private progress. Choose observed `claude-cloud` attempts that later booted
+   or returned a valid result. Use the stage watch command above to check that
+   their observations are readable. Then run `evaluate_replay` from the
+   [evaluator](../lib/qa_checkout_stall.py) offline on each control, at every
+   observed time from checkout until it progressed. The
+   [replay tests](../tests/test_qa_checkout_stall.py) show the inputs.
+   The stage watch alone does not evaluate this policy.
+3. **Check for premature stops.** Any `candidate` on a healthy control blocks
+   activation. So does having no observed healthy controls. An `abstain` means
+   missing measurement and does not count as a healthy result.
+4. **Enforce.** Set `ORCH_QA_CHECKOUT_STALL_ENFORCE=<owner/repo>` and restart the
+   service. Start with one project.
+
+Count the recorded reasons on a SQLite snapshot opened read-only:
+
+```sh
+sqlite3 -readonly snapshot.db "
+WITH e AS (
+  SELECT j.repo, substr(v.detail, instr(v.detail, ' attempt ') + 9) AS rest
+  FROM job_events v JOIN jobs j ON j.id = v.job_id
+  WHERE v.event = 'qa-checkout-stall'
+), d AS (SELECT repo, substr(rest, instr(rest, ': ') + 2) AS decision FROM e)
+SELECT repo, substr(decision, 1, instr(decision, ' ') - 1) AS reason, COUNT(*)
+FROM d GROUP BY repo, reason ORDER BY repo, reason;"
+```
+
+Each row counts changes of decision, not polls or lanes. Compare
+`candidate:threshold-met` with the lanes closed for this reason. A candidate can
+exceed the closures because the last check or an unconfirmed stop can defer to
+the deadline:
+
+```sh
+sqlite3 -readonly snapshot.db "
+SELECT j.repo, COUNT(*) FROM qa_lanes l JOIN jobs j ON j.id = l.job_id
+WHERE l.state = 'gap' AND l.reason LIKE 'checkout-stall:%' GROUP BY j.repo;"
+```
+
+To disable, remove the project from `ORCH_QA_CHECKOUT_STALL_ENFORCE`, or unset
+it, and restart the service. Unset `ORCH_QA_CHECKOUT_STALL_SHADOW` too if you no
+longer need the decisions. A stop already in progress still finishes. Leave
+`qa.timeout_minutes`, the retry limits and the QA gate as they are.
+
+The [worker tests](../tests/test_qa_cloud.py) `test_checkout_stall_policy_scope`,
+`test_checkout_stall_reconstructs_across_restart` and
+`test_checkout_stall_acknowledged_or_local_exit_is_not_termination` cover scope,
+restarts and stop confirmation.
+
 ## Check Gemini trial shutdown offline
 
 Run `python scripts/qa_gemini_stop_check.py --run` under the intended supervisor.

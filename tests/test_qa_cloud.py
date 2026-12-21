@@ -23112,3 +23112,288 @@ def test_checkout_stall_unconfirmed_stop_holds_lane(
         assert len(case_lab.lanes()) == 1
         assert case_lab.worker._open_count("claude-cloud") == 0
         assert case_lab.header()["result"] == "BLOCKED"
+
+
+_STALL_GAP = ("gap", "checkout-stall:checkout-without-boot observed=900s")
+_STALL_HELD = ("running", "checkout-stall-stop-unconfirmed:900")
+
+
+def _restart_worker(lab: Lab) -> None:
+    env = dict(lab.worker.environ)
+    lab.worker = lab.new_worker()
+    lab.worker.environ = env
+
+
+def _stop_events(lab: Lab, row: LaneRow, event: str) -> list[str]:
+    return [str(detail) for (detail,) in lab.run.rows(
+        "SELECT detail FROM job_events WHERE job_id = ? AND event = ? ORDER BY id", row.job_id, event,
+    )]
+
+
+def _assert_one_attempt(lab: Lab, row: LaneRow, expected: tuple[str, str]) -> None:
+    assert [item[3:5] for item in lab.lanes()] == [expected]
+    assert [lane.lane_id for lane in lab.launched()] == [row.lane_id]
+    assert lab.run.rows("SELECT id FROM jobs WHERE action = 'qa'") == [(row.job_id,)]
+
+
+def _assert_stall_held(lab: Lab, row: LaneRow) -> None:
+    _assert_one_attempt(lab, row, _STALL_HELD)
+    assert lab.worker._open_count("claude-cloud") == 1
+    assert _stop_events(lab, row, "qa-stop-confirmed") == []
+    assert lab.posted == {}
+
+
+def _assert_stall_blocked(lab: Lab, row: LaneRow) -> None:
+    _assert_one_attempt(lab, row, _STALL_GAP)
+    assert lab.worker._open_count("claude-cloud") == 0
+    assert _stop_events(lab, row, "qa-stop-confirmed") == [f"lane {row.lane_no} ({row.lane_id}): checkout-stall"]
+    assert lab.header()["result"] == "BLOCKED"
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("boundary", ["detected", "marked", "mid-budget", "backoff", "confirmed"])
+def test_checkout_stall_reconstructs_across_restart(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch, boundary: str,
+) -> None:
+    lab, row, receipts = _checkout_stall_lab(tmp_path, replay_root, enforce=REPO, timeout_minutes=40)
+    checkout_at = _drive_to_checkout_stall_899(lab, row, receipts)
+    fake = lab.fakes["claude-cloud"]
+    stop_calls: list[float] = []
+    real_stop = fake.stop
+
+    def counted_stop(agent_id: str) -> None:
+        stop_calls.append(lab.run.now[0] - checkout_at)
+        real_stop(agent_id)
+
+    monkeypatch.setattr(fake, "stop", counted_stop)
+
+    probes: list[float] = []
+    real_probe = QaWorker._probe_checkout_stall
+
+    def counted_probe(self: QaWorker, *args: Any) -> Any:
+        probes.append(lab.run.now[0] - checkout_at)
+        return real_probe(self, *args)
+
+    monkeypatch.setattr(QaWorker, "_probe_checkout_stall", counted_probe)
+
+    def killed(*_args: object) -> None:
+        raise SystemExit("worker killed")
+
+    if boundary == "detected":
+        with monkeypatch.context() as patch:
+            patch.setattr(lab.worker, "_stop_for_checkout_stall", killed)
+            with pytest.raises(SystemExit):
+                _poll_at(lab, checkout_at + 900)
+        _restart_worker(lab)
+        _poll_at(lab, checkout_at + 915)
+        _assert_one_attempt(lab, row, ("running", None))
+        assert _stall_pair(_checkout_stall_events(lab, row.job_id)[-1]) == ("abstain", "liveness-unmonitored")
+        assert stop_calls == []
+        _private_poll(lab, row.started_at + 40 * 60)
+        _assert_one_attempt(lab, row, ("timed-out", "no-result-in-time"))
+        assert fake.stopped == [row.agent_id]
+        assert probes == [900]
+        assert lab.header()["result"] == "BLOCKED"
+        return
+
+    if boundary == "marked":
+        with monkeypatch.context() as patch:
+            patch.setattr(fake, "stop", killed)
+            with pytest.raises(SystemExit):
+                _poll_at(lab, checkout_at + 900)
+        _assert_stall_held(lab, row)
+        assert _stop_events(lab, row, "qa-stop-unconfirmed") == []
+        _restart_worker(lab)
+        _poll_at(lab, checkout_at + 915)
+        expected_stops = [915]
+    elif boundary == "confirmed":
+        real_fetch = lab.storage.fetch
+
+        def down_after_stop(key: str, dest: Path, max_bytes: int) -> bool:
+            if fake.stopped:
+                raise StorageError("result-down")
+            return real_fetch(key, dest, max_bytes)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(lab.storage, "fetch", down_after_stop)
+            _poll_at(lab, checkout_at + 900)
+            _restart_worker(lab)
+            _poll_at(lab, checkout_at + 915)
+        _assert_one_attempt(lab, row, _STALL_HELD)
+        assert lab.worker._open_count("claude-cloud") == 1
+        assert len(_stop_events(lab, row, "qa-stop-confirmed")) == 1
+        _restart_worker(lab)
+        _poll_at(lab, checkout_at + 930)
+        expected_stops = [900]
+    else:
+        failures = 2 if boundary == "mid-budget" else STOP_RETRY_BUDGET
+        fake.stop_errors.extend(ConnectionError("stop-down") for _ in range(failures))
+        offsets = [900 + 15 * n for n in range(failures)]
+        for offset in offsets:
+            _poll_at(lab, checkout_at + offset)
+            _restart_worker(lab)
+        _assert_stall_held(lab, row)
+        assert len(_stop_events(lab, row, "qa-stop-unconfirmed")) == failures
+        if boundary == "mid-budget":
+            assert _circuit_flags(lab) == []
+            retry_at = offsets[-1] + 15
+        else:
+            [(_, _, flagged, _)] = _circuit_flags(lab)
+            assert f"{row.run_id} lane {row.lane_no} holds capacity after {STOP_RETRY_BUDGET} unconfirmed stops" in flagged
+            retry_at = offsets[-1] + BACKOFF_SECONDS
+            for offset in (offsets[-1] + 15, retry_at - 1):
+                _poll_at(lab, checkout_at + offset)
+                _restart_worker(lab)
+                _assert_stall_held(lab, row)
+                assert stop_calls == offsets
+        _poll_at(lab, checkout_at + retry_at)
+        expected_stops = [*offsets, retry_at]
+
+    _assert_stall_blocked(lab, row)
+    assert _circuit_flags(lab) == []
+    _restart_worker(lab)
+    _poll_at(lab, row.started_at + 40 * 60)
+    _assert_stall_blocked(lab, row)
+    assert stop_calls == expected_stops
+    assert fake.stopped == [row.agent_id]
+    assert probes == [900]
+    assert len(lab.posted) == 1
+
+
+@pytest.mark.parametrize(
+    ("_qa_runner_backend", "case"),
+    [
+        ("fake", "acknowledged-reply"),
+        ("fake", "provider-running"),
+        ("fake", "provider-stopping"),
+        ("fake", "provider-unknown"),
+        ("fake", "provider-finished"),
+        ("fake", "local-exit"),
+        ("claude-cloud", "local-exit"),
+        ("claude-cloud", "local-exit-before-stop"),
+        ("claude-cloud", "confirmed-stop"),
+    ],
+    indirect=["_qa_runner_backend"],
+)
+def test_checkout_stall_acknowledged_or_local_exit_is_not_termination(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch, _qa_runner_backend: str, case: str,
+) -> None:
+    lab, row, receipts = _checkout_stall_lab(tmp_path, replay_root, enforce=REPO)
+    checkout_at = _drive_to_checkout_stall_899(lab, row, receipts)
+    fake = lab.fakes["claude-cloud"]
+    deadline = row.started_at + 20 * 60
+
+    if case == "confirmed-stop":
+        _poll_at(lab, checkout_at + 900)
+        _restart_worker(lab)
+        _poll_at(lab, checkout_at + 915)
+        _assert_stall_blocked(lab, row)
+        assert fake.stopped == [row.agent_id]
+        saved = _saved_startup(lab, row).stop
+        assert saved is not None and saved.reply_class == "acknowledged"
+        written = json.dumps([lab.logs, lab.lanes(), list(lab.posted.values()), lab.run.rows(
+            "SELECT event, detail FROM job_events WHERE job_id = ?", row.job_id,
+        )])
+        assert "terminated" not in written
+        return
+
+    if case == "local-exit-before-stop":
+        real_head = lab.worker.head
+
+        def exit_during_probe(repo: str, pr: int) -> str:
+            fake.end(row.agent_id)
+            return real_head(repo, pr)
+
+        monkeypatch.setattr(lab.worker, "head", exit_during_probe)
+    else:
+        fake.stop_errors.extend(ConnectionError("stop-down") for _ in range(1 if _qa_runner_backend == "claude-cloud" else STOP_RETRY_BUDGET))
+        if case == "acknowledged-reply":
+            reply = qa_lane_progress.StopReply("acknowledged", checkout_at + 900)
+            monkeypatch.setattr(fake, "stop_reply", lambda _agent_id: reply, raising=False)
+        elif case.startswith("provider-"):
+            state = case.removeprefix("provider-")
+            seen_at = checkout_at + 900
+            monkeypatch.setattr(fake, "provider_state", lambda _agent_id: (state, seen_at), raising=False)
+
+    _poll_at(lab, checkout_at + 900)
+    _assert_stall_held(lab, row)
+    if case == "local-exit":
+        fake.end(row.agent_id)
+    for offset in (915, 930, 945, 960, 975):
+        _restart_worker(lab)
+        _poll_at(lab, checkout_at + offset)
+        _assert_stall_held(lab, row)
+    assert fake.stopped == []
+    assert len(_stop_events(lab, row, "qa-stop-unconfirmed")) == STOP_RETRY_BUDGET
+    assert len(_circuit_flags(lab)) == 1
+    if case == "acknowledged-reply":
+        saved = _saved_startup(lab, row).stop
+        assert saved is not None and saved.reply_class == "acknowledged"
+
+    _poll_at(lab, deadline)
+    _assert_one_attempt(lab, row, ("running", "timeout-stop-unconfirmed:empty"))
+    assert len(_stop_events(lab, row, "qa-stop-unconfirmed")) == STOP_RETRY_BUDGET
+    _poll_at(lab, checkout_at + 960 + BACKOFF_SECONDS)
+    _assert_one_attempt(lab, row, ("timed-out", "no-result-in-time"))
+    assert lab.header()["result"] == "BLOCKED"
+    assert _circuit_flags(lab) == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize(
+    "case", ["unset", "shadow", "enforce", "other-repo", "cursor-cloud", "BOOT_STARTED", "before-checkout"],
+)
+def test_checkout_stall_policy_scope(tmp_path: Path, replay_root: Path, case: str) -> None:
+    runner = "cursor-cloud" if case == "cursor-cloud" else "claude-cloud"
+    shadow = REPO if case == "shadow" else None
+    enforce = {"unset": None, "shadow": None, "other-repo": "other/repo"}.get(case, f"other/repo, {REPO}")
+    lab, row, receipts = _checkout_stall_lab(tmp_path, replay_root, runner=runner, shadow=shadow, enforce=enforce)
+    lane_env = dict(lab.worker.environ)
+    with lab.run.queue.connect() as connection:
+        job = job_from_row(connection.execute("SELECT * FROM jobs WHERE action = 'qa'").fetchone(), connection)
+    plan = lab.worker._plan(job)
+    deadline = row.started_at + 20 * 60
+    assert _deadline(plan, row) == deadline
+
+    checkout_at = row.started_at + 34
+    if case != "before-checkout":
+        lab.storage.objects[_first_live_key(runner, "startup/checkout.json")] = receipts["checkout"]
+    if case == "BOOT_STARTED":
+        lab.storage.objects[_first_live_key(runner, "startup/boot.json")] = receipts["boot"]
+    for elapsed in range(0, 900, 15):
+        _private_poll(lab, checkout_at + elapsed)
+    assert lab.fakes[runner].stopped == []
+    assert [item[3:5] for item in lab.lanes()] == [("running", None)]
+    _private_poll(lab, checkout_at + 900)
+    _private_poll(lab, checkout_at + 915)
+
+    if case == "enforce":
+        _assert_stall_blocked(lab, row)
+    else:
+        assert lab.fakes[runner].stopped == []
+        assert [item[3:5] for item in lab.lanes()] == [("running", None)]
+        assert lab.posted == {}
+        _private_poll(lab, deadline - 1)
+        assert [item[3:5] for item in lab.lanes()] == [("running", None)]
+    assert _deadline(plan, row) == deadline
+    _private_poll(lab, deadline)
+
+    assert lab.fakes[runner].stopped == [row.agent_id]
+    _assert_one_attempt(lab, row, _STALL_GAP if case == "enforce" else ("timed-out", "no-result-in-time"))
+    assert lab.header()["result"] == "BLOCKED"
+    assert len(lab.posted) == 1
+
+    events = _checkout_stall_events(lab, row.job_id)
+    reached_candidate = [
+        ("abstain", "no-verified-checkout"), ("wait", "below-threshold"), ("candidate", "threshold-met"),
+    ]
+    assert [_stall_pair(detail) for detail in events] == {
+        "shadow": [*reached_candidate, ("abstain", "liveness-unmonitored")],
+        "enforce": reached_candidate,
+        "BOOT_STARTED": [("abstain", "no-verified-checkout"), ("defeated", "progressed")],
+        "before-checkout": [("abstain", "no-verified-checkout")],
+    }.get(case, [])
+    written = json.dumps([events, lab.logs])
+    assert "ORCH_QA_CHECKOUT_STALL" not in written
+    assert all(REPO not in detail and lane_env["ORCH_QA_PROGRESS_ROOT"] not in detail for detail in events)
+    assert_no_signed_link(lab)
