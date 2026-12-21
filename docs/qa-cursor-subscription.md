@@ -133,6 +133,7 @@ unavailable. Omit all automation fields.
   "snapshot": {
     "account": "aaaaaaaaaaaaaaaa", "observed_at": 1800000000,
     "personal": true, "overage_blocked": true,
+    "paid_credits_blocked": true, "topups_blocked": true,
     "options": [
       {"model": "grok-2-example", "kind": "pin", "available": true, "included": false},
       {"model": "grok-10-example", "kind": "pin", "available": true, "included": true}
@@ -151,12 +152,25 @@ unavailable. Omit all automation fields.
 }
 ```
 
+For each direct CLI account, record three independent facts in the same fresh
+snapshot. Keep `overage_blocked` true only when the provider prevents billable
+overages. Set `paid_credits_blocked` only when existing paid credit cannot be
+consumed and `topups_blocked` only when automatic purchases cannot occur.
+An exhausted limit can reset. An earlier included run proves only its own bill.
+See the provider's [usage controls](https://docs.grok.com/build/agents-window/help/account-and-billing/overages).
+
+If any fact is unknown, stop. The checker reports `spend-unprotected`,
+`paid-credits-unprotected` or `topups-unprotected` for the first missing
+protection. Older direct CLI packets without these facts cannot qualify.
+Preserve their original receipts. Legacy automation packets retain the original
+snapshot format without the two new fields.
+
 These names and times are synthetic. Only a confirmed exact option gets
 `kind: pin`. Mark aliases and unknowns accordingly. Record explicit inclusion
 for this cloud use. The example selects `rank-2` at the snapshot time with
 `transport: direct-cli` and `phase: preflight`. Omitting `transport` (or
-setting `"transport": "automation"` without `cli` or `checkout`) runs the
-legacy automation preflight check.
+setting `"transport": "automation"`) requires the legacy snapshot and omitting
+both `cli` and `checkout`.
 
 | Object | Required fields and refusal categories |
 | --- | --- |

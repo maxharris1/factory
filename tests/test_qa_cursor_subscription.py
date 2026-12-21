@@ -42,8 +42,10 @@ def preflight(now=NOW):
 
 
 def direct_preflight(now=NOW):
+    base = preflight(now)
+    base["snapshot"].update(paid_credits_blocked=True, topups_blocked=True)
     return {
-        **preflight(now),
+        **base,
         "transport": "direct-cli",
         "cli": {
             "remote_stop_attended": True,
@@ -284,6 +286,45 @@ def test_observed_duplicates_and_wrong_head_are_production_failures(summary):
     assert report["production"]["duplicate_delivery"] == "failed"
     assert report["production"]["private_head_assignment"] == "failed"
     assert report["automatic_cutover"] == "blocked"
+
+
+def test_direct_single_overage_flag_cannot_qualify_a_subscription(summary):
+    packet = direct_evidence(summary)
+    packet["snapshot"] = preflight()["snapshot"]
+    plan = {k: packet[k] for k in pilot.PREFLIGHT}
+    assert pilot.select(plan, NOW).model is None
+    # Even a settled, zero-charge receipt cannot establish future spending controls.
+    assert pilot.audit(packet, NOW)["pilot"] == "blocked"
+    assert pilot.select(preflight(), NOW).model == FIRST
+
+
+@pytest.mark.parametrize("field,reason", [
+    ("paid_credits_blocked", "paid-credits-unprotected"),
+    ("topups_blocked", "topups-unprotected"),
+    ("overage_blocked", "spend-unprotected"),
+])
+def test_direct_spend_controls_are_separate_and_strict(field, reason):
+    for value in [None, False, 1, "true", "unknown"]:
+        packet = direct_preflight()
+        packet["snapshot"][field] = value
+        assert pilot.select(packet, NOW) == pilot.Selection(reason, None, "direct-cli")
+
+    packet = direct_preflight(int(time.time()))
+    del packet["snapshot"][field]
+    result = cli("select", json.dumps(packet))
+    assert result.returncode == 2 and result.stderr == ""
+    assert json.loads(result.stdout) == {
+        "selection": reason, "phase": "preflight", "transport": "direct-cli",
+    }
+
+
+def test_direct_controls_cannot_transfer_to_another_account_or_legacy_transport():
+    packet = direct_preflight()
+    packet["account"] = "c" * 16
+    assert pilot.select(packet, NOW).category == "wrong-account"
+    legacy = preflight()
+    legacy["snapshot"] = packet["snapshot"]
+    assert pilot.select(legacy, NOW).category == "invalid-input"
 
 
 def test_direct_preflight_passes_without_automation_fields():

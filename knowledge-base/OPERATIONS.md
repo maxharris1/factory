@@ -80,7 +80,9 @@ controls and checkout boundaries, distinguish `preflight`,
 `uncertain-acceptance`, `hosted-completion` and `confirmed-remote-stop`,
 enforce reconciliation before further action without duplicate sends or retries,
 and reconcile transport-bound execution, settled included-only billing and
-retained browser proof for that same run. Legacy automation packets remain
+retained browser proof for that same run. Each direct CLI
+snapshot must separately confirm that overages, paid credit use and automatic
+top-ups are blocked on the same account. Legacy automation packets remain
 readable as `automation` without upgrading to direct-CLI proof, and the
 [offline tests](../tests/test_qa_cursor_subscription.py) keep a verified pilot
 separate from automatic cutover, production authorization and model judgment.
