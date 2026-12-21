@@ -8,8 +8,10 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -51,8 +53,8 @@ from tests.qa_support import STORE, FakeStorage
 from tests.regenerate_brief_snapshots import QA_CASES, UPLOADS, render_qa_snapshot, upload_link
 from tests.test_qa_brief import GIT_ENV, RUNNERS, _git, _telemetry_receiver, brief_block, free_port, run_script
 from tests.test_qa_cloud import (
-    Lab, _crash_after_launch, _heartbeat_record, _poll_at, _private_signed_lab, _restart,
-    _restart_with_longer_boot, _saved_startup, replay_root,
+    Lab, _crash_after_launch, _first_live_key, _heartbeat_record, _observation, _poll_at, _private_poll,
+    _private_signed_lab, _restart, _restart_with_longer_boot, _saved_startup, replay_root,
 )
 from tests.test_qa_prerequisite_readiness import SHELLS, SWARM, _assert_blocked_handover, _facts, _tool
 
@@ -395,6 +397,173 @@ def test_stall_line_prints_a_recorded_receipt_in_fixed_words(tmp_path: Path) -> 
     lab.worker._progress(row, checks="recorded", checks_receipt=receipt)
     assert (" checks=recorded outcome=blocked tools=110 files=1 deps=absent setting=unknown evidence="
             in _stall(lab, row))
+
+
+def _checks_bytes(row: LaneRow, **changes: object) -> bytes:
+    return json.dumps({
+        "schema": 1, "run_id": row.run_id, "lane": row.lane_no, "attempt": row.attempt,
+        "commit": row.commit, "phase": "checks", "outcome": "ok", "tools": "111",
+        "files": "1", "deps": "present", "setting": "unknown", **changes,
+    }).encode()
+
+
+def test_wrong_attempt_commit_or_base_receipt_is_malformed(tmp_path: Path) -> None:
+    row = _launch(_declaring(Lab(tmp_path, lanes=1)), "claude-cloud")
+    base = replace(row, kind="base-check", commit=row.base_commit)
+    parse = qa_cloud._checks_receipt
+    good = _checks_bytes(row)
+    assert parse(good.ljust(STARTUP_RECEIPT_CAP), row, NPM) == CheckoutChecks("ok", "111", "1", "present", "unknown")
+    assert parse(_checks_bytes(base, outcome="blocked", tools="101"), base, NPM) == (
+        CheckoutChecks("blocked", "101", "1", "present", "unknown")
+    )
+    assert parse(_checks_bytes(row, files="0", outcome="blocked"), row, NPM)
+    assert parse(_checks_bytes(row, deps="absent"), row, NPM)
+    tools_only = QaLanePrerequisites(NPM.executables)
+    assert parse(_checks_bytes(row, files="", deps="unchecked"), row, tools_only)
+    assert parse(_checks_bytes(row, files=""), row, tools_only) is None
+    assert parse(_checks_bytes(row, tools="", files="", deps="unchecked"), row, QaLanePrerequisites()) is None
+    assert parse(good, base, NPM) is None
+    assert parse(_checks_bytes(base), row, NPM) is None
+    for field, value in (
+        ("schema", 2), ("schema", True), ("run_id", "another"), ("lane", 2), ("lane", True),
+        ("attempt", 2), ("attempt", True), ("commit", "wrong"), ("phase", "checkout"), ("outcome", "blocked"),
+        ("tools", "11"), ("tools", "110"), ("tools", "112"), ("files", "11"), ("files", "0"),
+        ("deps", "unchecked"), ("setting", True), ("setting", "invalid"), ("extra", "ignored"),
+    ):
+        assert parse(_checks_bytes(row, **{field: value}), row, NPM) is None, field
+    for bad in (
+        b"{", b"\xff", good.ljust(STARTUP_RECEIPT_CAP + 1), good.replace(b', "setting": "unknown"', b""),
+        b'{"schema": 1, ' + good[1:], good.replace(b'"files"', b'"tools"'),
+    ):
+        assert parse(bad, row, NPM) is None
+
+
+@pytest.mark.parametrize("runner", RUNNERS)
+def test_poll_records_checks_state_transitions(
+    tmp_path: Path, replay_root: Path, runner: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab = _declaring(_private_signed_lab(tmp_path, replay_root, runner))
+    row = _launch(lab, runner)
+    key = _first_live_key(runner, "startup/checks.json")
+    fetch = lab.storage.fetch
+
+    def fail_checks(name: str, dest: Path, cap: int) -> bool:
+        if name == key:
+            lab.storage.fail.append(RuntimeError("unavailable"))
+        return fetch(name, dest, cap)
+
+    def poll(expected: str, *, fetched: bool = True, unavailable: bool = False) -> None:
+        monkeypatch.setattr(lab.storage, "fetch", fail_checks if unavailable else fetch)
+        lab.storage.fetched.clear()
+        _private_poll(lab, lab.run.now[0] + 10)
+        assert [k for k in lab.storage.fetched if k.endswith("/checks.json")] == ([key] if fetched else [])
+        saved = _saved_startup(lab, row)
+        assert saved.checks == expected and saved.observer == "available"
+        assert set(_observation(lab, row).counts) == {"listed-empty"}
+
+    assert _saved_startup(lab, row).checks == "unknown"
+    poll("absent")
+    poll("unavailable", unavailable=True)
+    poll("absent")
+    lab.storage.objects[key] = _checks_bytes(row).ljust(STARTUP_RECEIPT_CAP + 1)
+    poll("malformed")
+    del lab.storage.objects[key]
+    poll("malformed")
+    poll("malformed", unavailable=True)
+    lab.storage.objects[key] = _checks_bytes(row, attempt=2)
+    poll("malformed")
+    lab.storage.objects[key] = _checks_bytes(row)
+    poll("recorded")
+    lab.storage.objects[key] = _checks_bytes(row, deps="absent")
+    poll("recorded", fetched=False)
+    assert _saved_startup(lab, row).checks_receipt == CheckoutChecks("ok", "111", "1", "present", "unknown")
+
+
+def test_poll_records_checks_state_transitions_during_close(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab = _declaring(_private_signed_lab(tmp_path, replay_root))
+    row = _launch(lab, "claude-cloud")
+    key = _first_live_key(row.runner, "startup/checks.json")
+    lab.storage.objects[key] = _checks_bytes(row)
+    fetch = lab.storage.fetch
+    reading, resume = threading.Event(), threading.Event()
+
+    def pause(name: str, dest: Path, cap: int) -> bool:
+        if name == key:
+            reading.set()
+            assert resume.wait(5)
+        return fetch(name, dest, cap)
+
+    monkeypatch.setattr(lab.storage, "fetch", pause)
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(_private_poll, lab, lab.run.now[0])
+        try:
+            assert reading.wait(5)
+            with lab.worker._closing_lock:
+                lab.worker._closing[row.lane_id] = lab.run.now[0]
+        finally:
+            resume.set()
+        pending.result()
+    assert _saved_startup(lab, row).checks == "unknown"
+    repo = lab.worker._plans[row.run_id].repo
+    lab.worker._read_checks(row, repo)
+    del lab.worker._closing[row.lane_id]
+    _poll_at(lab, row.started_at + 300)
+    assert lab.worker._lanes(row.run_id)[0].finished_at is not None
+    lab.worker._read_checks(row, repo)
+    assert lab.storage.fetched.count(key) == 1
+    assert _saved_startup(lab, row).checks == "unknown"
+
+
+@pytest.mark.parametrize("runner", RUNNERS)
+def test_poll_checks_read_changes_no_other_progress_fact(tmp_path: Path, replay_root: Path, runner: str) -> None:
+    plain = _private_signed_lab(tmp_path / "plain", replay_root, runner)
+    _launch(plain, runner)
+    _private_poll(plain, plain.run.now[0])
+    assert not any(k.endswith("/checks.json") for k in plain.storage.fetched)
+
+    lab = _declaring(_private_signed_lab(tmp_path / "declared", replay_root, runner))
+    row = _launch(lab, runner)
+    key = _first_live_key(runner, "startup/checks.json")
+    worker = lab.worker
+    plan = worker._plans.pop(row.run_id)
+    worker._read_checks(row, plan.repo)
+    worker._plans[row.run_id] = plan
+    worker._read_checks(replace(row, runner=LOCAL_DOCKER_RUNNER), plan.repo)
+    recorder = worker.progress
+    assert isinstance(recorder, ProgressRecorder)
+    initial = _saved_startup(lab, row)
+    for skipped in (replace(initial, checks="not-offered"), replace(initial, startup_offer="omitted:argument-cap"),
+                    replace(initial, startup_offer="not-offered")):
+        recorder.save(skipped)
+        worker._read_checks(row, plan.repo)
+    assert not any(k.endswith("/checks.json") for k in lab.storage.fetched)
+    recorder.save(LaneProgress(initial.attempt))
+    worker._read_checks(row, plan.repo)
+    assert key in lab.storage.fetched and _saved_startup(lab, row).checks == "unknown"
+
+    def facts() -> tuple:
+        saved = _saved_startup(lab, row)
+        raw = {k: v for k, v in _stored_progress(lab).items() if k not in CHECKS_KEYS}
+        return (raw, _observation(lab, row), diagnose(saved), start_class(saved), last_evidence_at(saved),
+                startup_evidence(saved))
+
+    recorder.save(LaneProgress(
+        initial.attempt, startup_offer="requested", heartbeat_at=row.started_at, activity_observable=False,
+        uploads={"checkout": qa_lane_progress.Upload(row.started_at, "ok")},
+    ))
+    before = facts()
+    for expected in ("absent", "unavailable", "malformed", "recorded"):
+        if expected == "unavailable":
+            lab.storage.fail.append(RuntimeError("offline"))
+        elif expected == "malformed":
+            lab.storage.objects[key] = b"{}"
+        elif expected == "recorded":
+            lab.storage.objects[key] = _checks_bytes(row)
+        worker._read_checks(row, plan.repo)
+        assert _saved_startup(lab, row).checks == expected
+        assert facts() == before
 
 
 @pytest.mark.parametrize("runner", RUNNERS)

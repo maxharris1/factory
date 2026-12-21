@@ -54,7 +54,7 @@ from lib.brief.qa import (
 from lib.dispatch.constants import ORCHESTRATOR
 from lib.dispatch.qa import record_runner_moved, record_stale
 from lib.dispatch.schema import ensure_qa_lanes
-from lib.factory_md import QA_RUNNERS, FactoryConfig, QaConfig
+from lib.factory_md import QA_RUNNERS, FactoryConfig, QaConfig, QaLanePrerequisites
 from lib.health import LOADED_VERSION
 from lib.job_state import has_job_events, record_job_event
 from lib.linear_upload import UPLOAD_CAP_BYTES, LinearClient, LinearError, render, subset
@@ -69,9 +69,9 @@ from lib.qa_evidence import (
     record_evidence_dir, recycle, run_dir, stored, verdict_checkpoint,
 )
 from lib.qa_lane_progress import (
-    BRIEF_REFUSED, CONFIRMED_STOP_REPLY_CLASSES, POLL_MISSED, Attempt, BuildRole, CheckoutChecks, ChecksState,
-    ClosingStatus, FinalOutcome, HeartbeatOffer, HeartbeatRead, LaneProgress, LaunchFailureClass, Milestone,
-    ObservationRecord, ProgressRecorder, ProviderState, ReadTally,
+    BRIEF_REFUSED, CHECKS_RECEIPT_KEYS, CONFIRMED_STOP_REPLY_CLASSES, POLL_MISSED, Attempt, BuildRole,
+    CheckoutChecks, ChecksState, ClosingStatus, FinalOutcome, HeartbeatOffer, HeartbeatRead, LaneProgress,
+    LaunchFailureClass, Milestone, ObservationRecord, ProgressRecorder, ProviderState, ReadTally,
     StartupOffer, StopReply, diagnose, fold_read, last_evidence_at, provider_state, start_class, startup_evidence,
 )
 from lib.qa_runner_policy import MIXED_POLICY_SCHEME, mixed_lane, parse_assignment_record
@@ -1908,10 +1908,7 @@ class QaWorker:
                     launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
                 )
             elif checks is not None:
-                result = recorder.record_checks(
-                    attempt, checks, checks_receipt, activity_observable=observable, observer=observer,
-                    launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
-                )
+                result = recorder.record_checks(attempt, checks, checks_receipt, activity_observable=observable)
             elif heartbeat is not None:
                 result = recorder.record_heartbeat(
                     attempt, heartbeat, activity_observable=observable, observer=observer,
@@ -3042,6 +3039,49 @@ class QaWorker:
         self._record_stop_reply(row, before, self._read_stop_reply(row))
         return True
 
+    def _pending_checks(self, recorder: ProgressRecorder, row: LaneRow) -> LaneProgress | None:
+        try:
+            progress = recorder.load(Attempt(row.lane_id, row.run_id, row.attempt, row.runner))
+        except Exception as exc:
+            self._note_progress_error(row, exc)
+            return None
+        if progress.checks in ("recorded", "not-offered") or progress.startup_offer in (
+            "omitted:argument-cap", "not-offered",
+        ):
+            return None
+        return progress
+
+    def _read_checks(self, row: LaneRow, repo: str) -> None:
+        plan = self._plans.get(row.run_id)
+        recorder = self.progress
+        if plan is None or not _checks_participating(plan, row.runner):
+            return
+        if self.storage is None or not isinstance(recorder, ProgressRecorder):
+            return
+        with self._progress_lock:
+            if self._pending_checks(recorder, row) is None:
+                return
+        with self._closing_lock:
+            if self._closed_at(row) is not None:
+                return
+        state, receipt = _fetch_checks(self.storage, repo, row, plan.qa.lane.prerequisites)
+        with self._closing_lock:
+            if self._closed_at(row) is None:
+                self._save_checks(recorder, row, state, receipt)
+
+    def _save_checks(
+        self, recorder: ProgressRecorder, row: LaneRow, state: ChecksState, receipt: CheckoutChecks | None,
+    ) -> None:
+        with self._progress_lock:
+            current = self._pending_checks(recorder, row)
+            if current is None or current.checks == state:
+                return
+            if current.checks == "malformed" and state != "recorded":
+                return
+            if state == "absent" and current.startup_offer != "requested":
+                return
+            self._progress_locked(recorder, row, checks=state, checks_receipt=receipt)
+
     def _read_heartbeat(self, row: LaneRow, repo: str, *, streaming: bool = False) -> None:
         if row.runner != CLAUDE_CLOUD_RUNNER:
             return
@@ -3891,6 +3931,7 @@ class QaWorker:
                 polled, whole = self._poll(row, repo, target, activity, times)
                 if not closed:
                     self._read_heartbeat(row, repo, streaming=True)
+                    self._read_checks(row, repo)
             finish = closed and polled > 0 and whole
             if finish:
                 self._end_stream(row)
@@ -5268,26 +5309,52 @@ _STARTUP_RECEIPT_PHASES: Mapping[str, tuple[str, Mapping[str, Milestone]]] = {
 }
 
 
-def _startup_receipt(data: bytes | None, row: LaneRow, phase: str) -> Milestone | None:
-    if not data or len(data) > STARTUP_RECEIPT_CAP or phase not in _STARTUP_RECEIPT_PHASES:
+def _receipt_object(data: bytes | None, row: LaneRow, step: str, fields: frozenset[str]) -> dict | None:
+    if not data or len(data) > STARTUP_RECEIPT_CAP:
         return None
-    step, outcomes = _STARTUP_RECEIPT_PHASES[phase]
-    expected = {
+    identity = {
         "schema": 1, "run_id": row.run_id, "lane": row.lane_no, "attempt": row.attempt,
-        "commit": row.commit, "phase": step, "outcome": None,
+        "commit": row.commit, "phase": step,
     }
+    expected = identity.keys() | fields
     try:
         payload = json.loads(
             data.decode("utf-8"), object_pairs_hook=lambda pairs: dict(pairs) if len(pairs) == len(expected) else None,
         )
     except (ValueError, RecursionError):
         return None
-    outcome = payload.get("outcome") if isinstance(payload, dict) else None
-    if type(outcome) is not str or outcome not in outcomes or payload != expected | {"outcome": outcome}:
+    if not isinstance(payload, dict) or payload.keys() != expected or type(payload["outcome"]) is not str:
         return None
     if any(type(payload[k]) is not int for k in ("schema", "lane", "attempt")):
         return None
-    return outcomes[outcome]
+    return payload if all(payload[k] == v for k, v in identity.items()) else None
+
+
+def _startup_receipt(data: bytes | None, row: LaneRow, phase: str) -> Milestone | None:
+    if phase not in _STARTUP_RECEIPT_PHASES:
+        return None
+    step, outcomes = _STARTUP_RECEIPT_PHASES[phase]
+    payload = _receipt_object(data, row, step, frozenset({"outcome"}))
+    return outcomes.get(payload["outcome"]) if payload is not None else None
+
+
+def _checks_receipt(data: bytes, row: LaneRow, declared: QaLanePrerequisites) -> CheckoutChecks | None:
+    if not (declared.executables or declared.boot_files):
+        return None
+    payload = _receipt_object(data, row, CHECKS_PHASE, CHECKS_RECEIPT_KEYS)
+    if payload is None:
+        return None
+    try:
+        receipt = CheckoutChecks(**{key: payload[key] for key in CHECKS_RECEIPT_KEYS})
+    except ValueError:
+        return None
+    if len(receipt.tools) != len(declared.executables) or len(receipt.files) != len(declared.boot_files):
+        return None
+    if (receipt.outcome == "blocked") != ("0" in receipt.tools or "0" in receipt.files):
+        return None
+    if (receipt.deps == "unchecked") != ("package.json" not in declared.boot_files):
+        return None
+    return receipt
 
 
 def _oversized_fetch(exc: Exception, key: str, cap: int) -> bool:
@@ -5295,6 +5362,22 @@ def _oversized_fetch(exc: Exception, key: str, cap: int) -> bool:
         f"fetch {key}: more than {cap} bytes",
         f"fetch {key}: over {cap} bytes",
     )
+
+
+def _fetch_checks(
+    storage: Callable[[str], Storage], repo: str, row: LaneRow, declared: QaLanePrerequisites,
+) -> tuple[ChecksState, CheckoutChecks | None]:
+    key = f"{lane_prefix(repo, row.run_id, row.lane_no)}{STARTUP_DIR}{CHECKS_PHASE}.json"
+    try:
+        data = _fetch(storage(repo), key, STARTUP_RECEIPT_CAP)
+    except Exception as exc:
+        if _oversized_fetch(exc, key, STARTUP_RECEIPT_CAP):
+            return "malformed", None
+        return "unavailable", None
+    if data is None:
+        return "absent", None
+    receipt = _checks_receipt(data, row, declared)
+    return ("recorded", receipt) if receipt is not None else ("malformed", None)
 
 
 def _startup_milestones(
