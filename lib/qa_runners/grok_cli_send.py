@@ -75,13 +75,17 @@ _STDIN_LINK_RE = re.compile(
     r"(?i)(?:(?:^|[\s(,:])(?:'-'|\"-\"|`-`)|\b(?:pass|use|give|specify|or)\s+-)\s+(?:to\s+read|reads?|for|means)\s+"
     r"(?:(?:it|the\s+message|message)\s+)?(?:from\s+)?(?:stdin|standard\s+input)\b"
 )
-_STDIN_ON_OMISSION_RE = re.compile(
-    r"(?i)\b(?:omit(?:s|ted|ting)?|absent|missing|if\s+not\s+(?:given|provided|set|specified|passed))\b"
+_DASH_TOKENS = frozenset({"-", "'-'", '"-"', "`-`"})
+_PLAIN_DESCRIPTION_WORDS = frozenset(
+    {
+        *("a", "an", "the", "it", "or", "to", "for", "from", "means", "reads", "read"),
+        *("use", "pass", "give", "specify", "set", "select", "choose", "run", "send", "cloud", "available"),
+        *("message", "text", "prompt", "stdin", "standard", "input", "model", "effort", "speed", "format"),
+        *("output", "reasoning", "level", "tier", "json"),
+    }
 )
-_UNSUPPORTED_RE = re.compile(
-    r"(?i)\b(?:not|no|never|only|local|n/a|un(?:available|supported|implemented|used)|inapplicable|removed|obsolete"
-    r"|deprecated|disabled|cannot|can't|won't|ignored?)\b"
-)
+_CLAP_TRAILER_RE = re.compile(r"\s*\[(?P<key>default|possible values): (?P<values>[^\[\]]*)\]\Z")
+_CHOICE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 def _fail(code: str) -> LaunchFailed:
@@ -136,6 +140,7 @@ class SendCapabilities:
     long_format: bool
     params: frozenset[str] = frozenset()
     probe_error: str | None = None
+    choices: tuple[tuple[str, frozenset[str]], ...] = ()
 
 
 def _header_value(value: object) -> bool:
@@ -445,6 +450,28 @@ def _check_work_root(work_root: Path, cwd: Path) -> None:
         raise _fail("work-root")
 
 
+def _is_plain_description(desc: str) -> bool:
+    for token in desc.split():
+        word = token.rstrip(",.") if token not in _DASH_TOKENS else ""
+        if word and not (word.isascii() and word.isalpha() and word.lower() in _PLAIN_DESCRIPTION_WORDS):
+            return False
+    return True
+
+
+def _split_description(desc: str) -> tuple[str, frozenset[str] | None] | None:
+    choices = None
+    while match := _CLAP_TRAILER_RE.search(desc):
+        values = match.group("values").split(", ")
+        if not all(_CHOICE_RE.fullmatch(value) for value in values):
+            return None
+        if match.group("key") == "possible values":
+            if choices is not None:
+                return None
+            choices = frozenset(values)
+        desc = desc[: match.start()]
+    return (desc, choices) if _is_plain_description(desc) else None
+
+
 def _parse_send_help(text: str) -> SendCapabilities:
     descriptions: dict[str, list[str]] = {}
     in_options = True
@@ -475,14 +502,21 @@ def _parse_send_help(text: str) -> SendCapabilities:
         if match.group("desc"):
             active.append(match.group("desc"))
 
-    joined = {name: " ".join(desc) for name, desc in descriptions.items()}
-    supported = {name: desc for name, desc in joined.items() if not _UNSUPPORTED_RE.search(desc)}
-    message = supported.get("message", "")
+    supported: dict[str, str] = {}
+    choices: dict[str, frozenset[str]] = {}
+    for name, desc in descriptions.items():
+        split = _split_description(" ".join(desc))
+        if split is not None:
+            supported[name] = split[0]
+            if split[1] is not None:
+                choices[name] = split[1]
+    params = frozenset(SUPPORTED_CLI_PARAMS & supported.keys())
     return SendCapabilities(
-        stdin_message=bool(_STDIN_LINK_RE.search(message) and not _STDIN_ON_OMISSION_RE.search(message)),
+        stdin_message=bool(_STDIN_LINK_RE.search(supported.get("message", ""))),
         long_model="model" in supported,
-        long_format="format" in supported,
-        params=frozenset(SUPPORTED_CLI_PARAMS & supported.keys()),
+        long_format="format" in supported and CLI_FORMAT_ARGS[1] in choices.get("format", {CLI_FORMAT_ARGS[1]}),
+        params=params,
+        choices=tuple(sorted((name, choices[name]) for name in params & choices.keys())),
     )
 
 
@@ -504,12 +538,17 @@ def probe_send_capabilities(command: SendCommand, config: GrokCliSendConfig) -> 
 
 
 def _require_private_delivery(caps: SendCapabilities, argv: tuple[str, ...]) -> None:
-    requested = {token[2:] for token in argv if token in ("--effort", "--speed")}
+    requested = {argv[i][2:]: argv[i + 1] for i in range(len(argv) - 1) if argv[i] in ("--effort", "--speed")}
+    choices = dict(caps.choices)
     if caps.probe_error is not None:
         raise _fail(f"probe-{caps.probe_error}")
     if not caps.stdin_message:
         raise _fail("private-delivery-unavailable")
-    if not (caps.long_model and caps.long_format) or not requested <= caps.params:
+    if (
+        not (caps.long_model and caps.long_format)
+        or not requested.keys() <= caps.params
+        or any(value not in choices.get(name, {value}) for name, value in requested.items())
+    ):
         raise _fail("send-flags-unavailable")
 
 

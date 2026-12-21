@@ -1056,6 +1056,36 @@ _HELP_REFUSALS: dict[str, tuple[str, bool, str]] = {
         True,
         _NO_FLAGS,
     ),
+    "stdin-incompatible-with-json": (
+        _help(message="Use '-' for stdin (incompatible with --format json)"),
+        True,
+        _UNSUPPORTED,
+    ),
+    "stdin-invalid-for-cloud-send": (
+        _help(message="Passing '-' for stdin is invalid for cloud send"),
+        True,
+        _UNSUPPORTED,
+    ),
+    "flag-declared-invalid-single-space": (
+        _help(drop="speed", extra=" --speed <SPEED> Invalid for cloud send\n"),
+        True,
+        _NO_FLAGS,
+    ),
+    "flag-declared-invalid": (
+        _help(drop="speed") + "      --speed <SPEED>  Invalid for cloud send\n",
+        True,
+        _NO_FLAGS,
+    ),
+    "format-choices-exclude-json": (
+        _help(drop="format") + "      --format <FORMAT>  Output format [possible values: text]\n",
+        False,
+        _NO_FLAGS,
+    ),
+    "speed-choices-exclude-requested": (
+        _help(drop="speed") + "      --speed <SPEED>  Speed tier [possible values: slow, normal]\n",
+        True,
+        _NO_FLAGS,
+    ),
 }
 
 _PRIVATE_DELIVERY_CASES = [
