@@ -4818,14 +4818,26 @@ def test_attribute_build_roles(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "value",
     [None, "", "unknown", "a" * 11, "a" * 13, "a" * 40, "A" * 12, "g" * 12, "a" * 12 + "\n",
-     123456789012, b"a" * 12, "user@acct", socket.gethostname()],
+     123456789012, b"a" * 12, "user@acct", "qa-worker-7.internal"],
 )
 def test_factory_revision_rejects_malformed(value: object) -> None:
     assert qa_lane_progress.factory_revision(value) == "unknown"
     assert qa_lane_progress.factory_revision("0123456789ab") == "0123456789ab"
 
 
-def test_build_record_allowlist_and_bound(tmp_path: Path) -> None:
+_HEX_HOST = "0a1b2c3d4e5f"
+
+
+def _host_data(stored: dict[str, object]) -> list[str]:
+    values = [str(value) for value in stored.values()]
+    return [private for private in (socket.gethostname(), getpass.getuser(), str(Path.home()))
+            if any(private in value for value in values)]
+
+
+def test_build_record_allowlist_and_bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(socket, "gethostname", lambda: _HEX_HOST)
+    monkeypatch.setattr(getpass, "getuser", lambda: "qa-synthetic-user")
+    monkeypatch.setattr(Path, "home", lambda: Path("/home/qa-synthetic-user"))
     attempt = _attempt(lane_id=uuid4().hex, run_id=uuid4().hex)
     recorder = ProgressRecorder(tmp_path)
     before = (load_progress(tmp_path), readiness._count_unavailable_progress(tmp_path))
@@ -4842,9 +4854,12 @@ def test_build_record_allowlist_and_bound(tmp_path: Path) -> None:
     for key in ("launched_by", "observed_by", "closed_by"):
         assert stored[key] is None or stored[key] == "unknown" or re.fullmatch(r"[0-9a-f]{12}", stored[key])
     assert len(text.encode("utf-8")) <= qa_lane_progress.BUILD_MAX_BYTES
-    values = [str(value) for value in stored.values()]
-    for private in (socket.gethostname(), getpass.getuser(), str(Path.home())):
-        assert not any(private in value for value in values)
+    assert _host_data(stored) == []
+
+    leaked = ProgressRecorder(tmp_path / "leak")
+    leaked.attribute_build(attempt, socket.gethostname(), "launch")
+    assert leaked.load_build(attempt).launched_by == _HEX_HOST
+    assert _host_data(json.loads(_build_file(tmp_path / "leak", attempt).read_text(encoding="utf-8"))) == [_HEX_HOST]
 
     oversized = _attempt(lane_id="lane-big", run_id="r" * qa_lane_progress.BUILD_MAX_BYTES)
     with pytest.raises(ValueError):
