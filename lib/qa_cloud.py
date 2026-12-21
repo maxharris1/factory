@@ -69,8 +69,8 @@ from lib.qa_evidence import (
     record_evidence_dir, recycle, run_dir, stored, verdict_checkpoint,
 )
 from lib.qa_lane_progress import (
-    BRIEF_REFUSED, POLL_MISSED, Attempt, BuildRole, ClosingStatus, FinalOutcome, HeartbeatOffer, HeartbeatRead,
-    LaneProgress, LaunchFailureClass, Milestone, ObservationRecord, ProgressRecorder, ProviderState, ReadTally,
+    BRIEF_REFUSED, CONFIRMED_STOP_REPLY_CLASSES, POLL_MISSED, Attempt, BuildRole, ClosingStatus, FinalOutcome,
+    HeartbeatOffer, HeartbeatRead, LaneProgress, LaunchFailureClass, Milestone, ObservationRecord, ProgressRecorder, ProviderState, ReadTally,
     StartupOffer, StopReply, diagnose, fold_read, last_evidence_at, provider_state, start_class, startup_evidence,
 )
 from lib.qa_runner_policy import MIXED_POLICY_SCHEME, mixed_lane, parse_assignment_record
@@ -1861,6 +1861,16 @@ class QaWorker:
             return None
         return reply if isinstance(reply, StopReply) else None
 
+    def _has_confirmed_stop_reply(self, row: LaneRow) -> bool:
+        reader = getattr(self.runners[row.runner], "stop_reply", None)
+        if not callable(reader):
+            return True
+        try:
+            reply = reader(row.agent_id)
+        except Exception:
+            return False
+        return isinstance(reply, StopReply) and reply.reply_class in CONFIRMED_STOP_REPLY_CLASSES
+
     def _record_stop_reply(self, row: LaneRow, before: StopReply | None, after: StopReply | None) -> None:
         if after is None:
             return
@@ -2948,13 +2958,11 @@ class QaWorker:
         if trigger != "ended-final-intake":
             unconfirmed = _unconfirmed_timeout_stop(trigger)
             stall_stop = _unconfirmed_checkout_stall_stop(trigger)
-            expired = self.queue.now() >= _deadline(plan, row)
-            if unconfirmed is not None or trigger in FINAL_INTAKE or expired:
-                previous = "unread" if stall_stop is not None and unconfirmed is None else unconfirmed
-                self._watch_timeout(plan, row, previous, pending)
-                return
             if stall_stop is not None:
                 self._watch_checkout_stall_stop(plan, row, stall_stop, pending, first=False)
+                return
+            if unconfirmed is not None or trigger in FINAL_INTAKE or self.queue.now() >= _deadline(plan, row):
+                self._watch_timeout(plan, row, unconfirmed, pending)
                 return
         try:
             if trigger not in FINAL_INTAKE:
@@ -3275,6 +3283,9 @@ class QaWorker:
             self._record_stop_unconfirmed(row, exc, repo=repo, attempts=1)
             return False
         self._record_stop_reply(row, before, self._read_stop_reply(row))
+        if not self._has_confirmed_stop_reply(row):
+            self._record_stop_unconfirmed(row, RuntimeError("stop-reply-unconfirmed"), repo=repo, attempts=1)
+            return False
         detail = f"lane {row.lane_no} ({row.lane_id}): checkout-stall"
         with self.queue.connect() as connection:
             record_job_event(connection, row.job_id, "qa-stop-confirmed", detail, self.queue.now())
@@ -3296,12 +3307,18 @@ class QaWorker:
         *,
         first: bool,
     ) -> None:
+        observed_s, _, at_deadline = observed_s.partition(":")
         stopped = (
             self._stop_for_checkout_stall(row, observed_s)
             if first
             else self._retry_timeout_stop(plan.repo, row, "checkout-stall")
         )
         if not stopped:
+            if not at_deadline and self.queue.now() >= _deadline(plan, row):
+                self._keep_checkout_stall_deadline_evidence(plan, row, observed_s)
+            return
+        if at_deadline:
+            self._reconcile_timeout(plan, row, at_deadline, row.result)
             return
         row = replace(row, reason=f"{CHECKOUT_STALL_STOP_UNCONFIRMED_PREFIX}{observed_s}")
         observed, partial = self._observe_deadline(plan, row)
@@ -3312,13 +3329,31 @@ class QaWorker:
         if observed in ("unread", "no-result"):
             return
         if observed == "empty" or observed.partition(":")[0] == "refused":
-            stall_reason = f"checkout-stall:checkout-without-boot observed={observed_s}s"
+            close: _Close = ("gap", f"checkout-stall:checkout-without-boot observed={observed_s}s")
+            if observed == "empty" and self.queue.now() >= _deadline(plan, row):
+                close = ("timed-out", "no-result-in-time")
             if self._observes_final_checkpoint(row.runner) and self._streams_activity(row.runner):
-                pending.append((row, ("gap", stall_reason)))
+                pending.append((row, close))
                 return
-            self._close(row, "gap", stall_reason)
+            self._close(row, *close)
             return
         self._reconcile_timeout(plan, row, observed, partial)
+
+    def _keep_checkout_stall_deadline_evidence(self, plan: RunPlan, row: LaneRow, observed_s: str) -> None:
+        observed, partial = self._observe_deadline(plan, row)
+        if observed == "no-result":
+            observed = self._observe_deadline_checkpoint(plan, row)
+        if observed not in ("bundle", "handover"):
+            return
+        with self.queue.connect() as connection:
+            connection.execute(
+                "UPDATE qa_lanes SET reason = ?, result = ? WHERE lane_id = ? AND state = 'running'",
+                (
+                    f"{CHECKOUT_STALL_STOP_UNCONFIRMED_PREFIX}{observed_s}:{observed}",
+                    None if partial is None else json.dumps(partial, sort_keys=True),
+                    row.lane_id,
+                ),
+            )
 
     def _note_provider_state(self, row: LaneRow) -> None:
         if row.runner == LOCAL_DOCKER_RUNNER:
@@ -3367,6 +3402,11 @@ class QaWorker:
             self._record_stop_unconfirmed(row, exc, repo=repo, attempts=attempts + 1)
             return False
         self._record_stop_reply(row, before, self._read_stop_reply(row))
+        if _unconfirmed_checkout_stall_stop(row.reason) is not None and not self._has_confirmed_stop_reply(row):
+            self._record_stop_unconfirmed(
+                row, RuntimeError("stop-reply-unconfirmed"), repo=repo, attempts=attempts + 1,
+            )
+            return False
         detail = f"lane {row.lane_no} ({row.lane_id}): {observed}"
         with self.queue.connect() as connection:
             now = self.queue.now()

@@ -364,6 +364,112 @@ and [the dispatcher](../lib/dispatch/qa.py) for the current contract. A process
 health check establishes liveness only. A diagnostic threshold grants no authority
 to cancel or retry work.
 
+### Enable early checkout-stall failure
+
+A Claude lane can check out the code and then go silent. With this policy
+enforced, the [worker](../lib/qa_cloud.py) rechecks the lane after 15 observed
+minutes of silence, stops it and closes it once as BLOCKED with the reason
+`checkout-stall:checkout-without-boot observed=<seconds>s`. It never relaunches
+the lane or starts a fallback. If the stop is unconfirmed, the lane keeps its
+capacity, also past the deadline or after a cancel, and the worker retries the
+stop within the ordinary retry limits until the runner confirms it. A local session marker that
+only says `ended` does not confirm a stop. Refused evidence never starts another
+attempt, even past the deadline or after a restart. A stop confirmed after the
+deadline with no evidence closes as `timed-out` `no-result-in-time`.
+
+The policy is off by default. Turning on enforcement for a project needs the
+owner's approval. It acts only when all of these hold:
+
+- The QA service uses private progress: `ORCH_QA_PROGRESS_ROOT` equals
+  `ORCH_REPLAY_ROOT`.
+- The project's `<owner/repo>` is in the comma-separated list for that mode.
+- The lane runs on `claude-cloud` and its last verified step is `CHECKOUT_DONE`.
+
+Other projects, runners and steps keep the ordinary deadline.
+
+1. **Shadow first.** Set `ORCH_QA_CHECKOUT_STALL_SHADOW=<owner/repo>` on the QA
+   service and restart it. Shadow records decisions and stops nothing.
+2. **Read the shadow decisions of healthy controls.** Choose `claude-cloud`
+   attempts that ran under shadow and later booted or returned a valid result.
+   On each poll the worker evaluates the policy from the time of every heartbeat
+   read and its outcome, which it keeps only in memory, and records each change
+   of decision as a `qa-checkout-stall` event at the time of that poll. These
+   events are the replay. Do not rebuild them from the saved progress files:
+   those keep only the latest heartbeat read, not when each read happened, so
+   two runs with the same files can reach different decisions. List each
+   lane attempt's decisions in order on a SQLite snapshot opened read-only. The
+   lane and attempt come from the event, so a retried lane shows each attempt
+   separately:
+
+   ```sh
+   sqlite3 -readonly snapshot.db "
+   WITH e AS (
+     SELECT v.id, v.job_id, v.recorded_at,
+       substr(v.detail, instr(v.detail, '(') + 1, instr(v.detail, ')') - instr(v.detail, '(') - 1) AS lane_id,
+       CAST(substr(v.detail, instr(v.detail, ' attempt ') + 9) AS INTEGER) AS attempt,
+       substr(v.detail, instr(v.detail, ': ') + 2) AS decision
+     FROM job_events v WHERE v.event = 'qa-checkout-stall'
+   )
+   SELECT e.job_id, e.lane_id, e.attempt, l.runner, l.state, l.reason, e.recorded_at, e.decision
+   FROM e LEFT JOIN qa_lanes l ON l.lane_id = e.lane_id AND l.attempt = e.attempt
+   ORDER BY e.job_id, e.lane_id, e.attempt, e.id;"
+   ```
+
+3. **Check for premature stops.** The events are best effort: when the
+   database write fails, the worker logs
+   `qa lane <n> of <run>: qa-checkout-stall not recorded: <error>` and the
+   decision is missing from the query, even if it was `candidate`. A lost
+   decision can be followed by a passing result and no later event. Read the
+   QA service log for the whole shadow window. Keep enforcement off if the log
+   is missing for any part of the window, or if any line contains
+   `qa-checkout-stall not recorded`, `qa-checkout-stall input unread` or
+   `qa progress:`. Fix the cause and shadow again. Then judge each lane
+   attempt on its own. Any `candidate` on a healthy control blocks activation.
+   A control counts only if its events include a measured `wait` decision. A
+   control with no events, or with only `abstain` and `defeated` events, had
+   no usable inputs, for example after a service restart cleared the in-memory
+   reads, and does not count. Keep enforcement off until at least one control
+   counts and none reached `candidate`.
+4. **Enforce.** Set `ORCH_QA_CHECKOUT_STALL_ENFORCE=<owner/repo>` and restart the
+   service. Start with one project.
+
+Count the recorded reasons on a SQLite snapshot opened read-only:
+
+```sh
+sqlite3 -readonly snapshot.db "
+WITH e AS (
+  SELECT j.repo, substr(v.detail, instr(v.detail, ' attempt ') + 9) AS rest
+  FROM job_events v JOIN jobs j ON j.id = v.job_id
+  WHERE v.event = 'qa-checkout-stall'
+), d AS (SELECT repo, substr(rest, instr(rest, ': ') + 2) AS decision FROM e)
+SELECT repo, substr(decision, 1, instr(decision, ' ') - 1) AS reason, COUNT(*)
+FROM d GROUP BY repo, reason ORDER BY repo, reason;"
+```
+
+Each row counts changes of decision, not polls or lanes. Compare
+`candidate:threshold-met` with the lanes closed for this reason. A candidate can
+exceed the closures because the last check or an unconfirmed stop can defer to
+the deadline:
+
+```sh
+sqlite3 -readonly snapshot.db "
+SELECT j.repo, COUNT(*) FROM qa_lanes l JOIN jobs j ON j.id = l.job_id
+WHERE l.state = 'gap' AND l.reason LIKE 'checkout-stall:%' GROUP BY j.repo;"
+```
+
+To disable, remove the project from `ORCH_QA_CHECKOUT_STALL_ENFORCE`, or unset
+it, and restart the service. Unset `ORCH_QA_CHECKOUT_STALL_SHADOW` too if you no
+longer need the decisions. A stop already in progress still finishes. Leave
+`qa.timeout_minutes`, the retry limits and the QA gate as they are.
+
+The [worker tests](../tests/test_qa_cloud.py) `test_checkout_stall_policy_scope`,
+`test_checkout_stall_reconstructs_across_restart`,
+`test_checkout_stall_acknowledged_or_local_exit_is_not_termination` and
+`test_checkout_stall_refused_evidence_at_deadline_never_relaunches` cover scope,
+restarts and stop confirmation.
+`test_checkout_stall_guide_query_keeps_attempt_and_lost_write_is_logged` runs
+the decision query above and shows that a lost write appears only in the log.
+
 ## Check Gemini trial shutdown offline
 
 Run `python scripts/qa_gemini_stop_check.py --run` under the intended supervisor.
