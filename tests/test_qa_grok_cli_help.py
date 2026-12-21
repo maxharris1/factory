@@ -221,6 +221,7 @@ def test_negative_capabilities() -> None:
 def test_legacy_screens_pass_through() -> None:
     legacy = grok_cli_2_0_25_help()
     assert capability_matrix_from_help(legacy) == capability_matrix(legacy)
+    assert capability_matrix_from_help(replace(legacy, send=legacy.send.rstrip("\n"))) == capability_matrix(legacy)
 
 
 def test_only_declared_rows_count() -> None:
@@ -295,6 +296,38 @@ def _assert_silent_refusal(
     assert capability_matrix_from_help(capture) is None
     assert capsys.readouterr() == ("", "")
     assert not caplog.records
+
+
+@pytest.mark.parametrize(
+    ("screen", "marker", "suffix", "continuation", "shifted_indent", "column"),
+    [
+        ("cloud", "  list  List cloud tasks", "", "stop  Stop a cloud task", 3, 8),
+        ("get", "  <ID>", "  Cloud task identifier.", "<EXTRA>  Extra required arg.", 4, 8),
+        ("send", "Options:", "\n  -x, --example <TEXT>  Example text.", "--stdin  Read input", 8, 24),
+        ("send", "[default: grok-code-fast]", "\n      --hint\tExample text.", "--stdin  Read input", 11, 16),
+    ],
+    ids=["command", "argument", "first-option", "later-option"],
+)
+def test_same_line_description_indent(
+    screen: str,
+    marker: str,
+    suffix: str,
+    continuation: str,
+    shifted_indent: int,
+    column: int,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clap = _clap_2_0_25_help()
+    raw = getattr(clap, screen)
+
+    def wrapped(indent: int) -> HelpFixtures:
+        text = raw.replace(marker, f"{marker}{suffix}\n{' ' * indent}{continuation}", 1)
+        return replace(clap, **{screen: text})
+
+    _assert_silent_refusal(wrapped(shifted_indent), capsys, caplog)
+    _assert_silent_refusal(wrapped(column - 1), capsys, caplog)
+    assert capability_matrix_from_help(wrapped(column)) == capability_matrix_from_help(clap)
 
 
 @pytest.mark.parametrize(
@@ -431,6 +464,10 @@ def _omit_section(text: str, header: str) -> str:
         ),
         pytest.param(lambda f: replace(f, send=f.send.split("--format")[0] + "--for"), id="truncated-eof"),
         pytest.param(lambda f: replace(f, send=f.send.split("--format")[0] + "--for\n"), id="truncated-newline"),
+        pytest.param(
+            lambda f: replace(f, send=f.send.split("Model to request")[0] + "Model to req"),
+            id="truncated-description",
+        ),
         pytest.param(lambda f: replace(f, send=f.send.split("Options:")[0]), id="truncated-before-options"),
         pytest.param(lambda f: replace(f, cloud=f.cloud.split("Options:")[0]), id="root-truncated-before-options"),
     ],

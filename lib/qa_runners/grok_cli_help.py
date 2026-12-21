@@ -12,7 +12,7 @@ from lib.qa_runners.grok_cli_contract import (
 )
 
 _ARG = r"(?:<[^<>\s]+>|\[[^\[\]\s]+\])"
-_SAME_LINE_DESCRIPTION = r"(?P<description>(?: {2,}|\t)\S.*)?"
+_SAME_LINE_DESCRIPTION = r"(?: {2,}|\t)(?P<description>\S.*)"
 _LEGACY_USAGE_PREFIX = re.compile(r"^Usage: grok cloud(?: |$)")
 _USAGE_HEADER_PATTERN = re.compile(r"^usage\s*:", re.IGNORECASE)
 _CLAP_USAGE_LINES = {
@@ -23,10 +23,10 @@ _CLAP_USAGE_LINES = {
 }
 _CLAP_SECTIONS = frozenset({"Commands:", "Arguments:", "Options:", "Global Options:"})
 _CLAP_OPTION_ROW_PATTERN = re.compile(
-    rf"^(?:(?P<short>-[A-Za-z]), )?(?P<long>--[a-z][a-z0-9-]*)(?: {_ARG})?{_SAME_LINE_DESCRIPTION}$"
+    rf"^(?:(?P<short>-[A-Za-z]), )?(?P<long>--[a-z][a-z0-9-]*)(?: {_ARG})?(?:{_SAME_LINE_DESCRIPTION})?$"
 )
-_CLAP_COMMAND_ROW_PATTERN = re.compile(r"^(?P<cmd>[a-z][a-z0-9_-]*)(?: {2,}|\t)\S.*$")
-_CLAP_ARGUMENT_ROW_PATTERN = re.compile(rf"^(?P<arg><[A-Z][A-Z0-9_-]*>){_SAME_LINE_DESCRIPTION}$")
+_CLAP_COMMAND_ROW_PATTERN = re.compile(rf"^(?P<cmd>[a-z][a-z0-9_-]*){_SAME_LINE_DESCRIPTION}$")
+_CLAP_ARGUMENT_ROW_PATTERN = re.compile(rf"^(?P<arg><[A-Z][A-Z0-9_-]*>)(?:{_SAME_LINE_DESCRIPTION})?$")
 _LEGACY_USAGE_LINES: dict[str, str] = {
     "cloud": "Usage: grok cloud [options]",
     "send": "Usage: grok cloud send [options]",
@@ -75,11 +75,14 @@ def _trim_section_lines(section_lines: list[str]) -> list[str] | None:
 class _DescriptionTracker:
     pending: bool = False
     section_indent: int | None = None
-    row_indent: int | None = None
+    row_indent: int = 0
 
-    def start_row(self, *, has_same_line_desc: bool) -> None:
-        self.pending = not has_same_line_desc
-        self.row_indent = None
+    def start_row(self, line: str, match: re.Match[str]) -> None:
+        description = match.group("description")
+        self.pending = description is None
+        if description is not None:
+            column = len(line.removesuffix(description).expandtabs())
+            self.row_indent = max(column, self.section_indent or 0)
 
     def accept_line(self, indent: int) -> bool:
         if self.pending:
@@ -89,11 +92,6 @@ class _DescriptionTracker:
                 return False
             self.row_indent = indent
             self.pending = False
-            return True
-        if self.row_indent is None:
-            if self.section_indent is not None and indent < self.section_indent:
-                return False
-            self.row_indent = indent
             return True
         return indent >= self.row_indent
 
@@ -122,7 +120,7 @@ def _parse_commands_section(section_lines: list[str]) -> list[str] | None:
             if match is None:
                 return None
             commands.append(match.group("cmd"))
-            desc.start_row(has_same_line_desc=True)
+            desc.start_row(line, match)
             continue
         if not desc.accept_line(indent):
             return None
@@ -160,7 +158,7 @@ def _parse_arguments_section(section_lines: list[str]) -> set[str] | None:
             if arg in seen_args:
                 return None
             seen_args.add(arg)
-            desc.start_row(has_same_line_desc=match.group("description") is not None)
+            desc.start_row(line, match)
             continue
         if not desc.accept_line(indent):
             return None
@@ -182,7 +180,7 @@ def _parse_options_section(section_lines: list[str]) -> list[tuple[str | None, s
     long_indent = first_indent + 4 if first_match.group("short") is not None else first_indent
     options: list[tuple[str | None, str]] = [(first_match.group("short"), first_match.group("long"))]
     desc = _DescriptionTracker()
-    desc.start_row(has_same_line_desc=first_match.group("description") is not None)
+    desc.start_row(lines[0], first_match)
 
     for line in lines[1:]:
         if not line.strip():
@@ -207,7 +205,7 @@ def _parse_options_section(section_lines: list[str]) -> list[tuple[str | None, s
         if indent != expected_indent:
             return None
         options.append((match.group("short"), match.group("long")))
-        desc.start_row(has_same_line_desc=match.group("description") is not None)
+        desc.start_row(line, match)
 
     if desc.pending:
         return None
@@ -324,6 +322,8 @@ def _normalize_screen(text: object, command: str) -> _Screen | None:
         return None
     if _LEGACY_USAGE_PREFIX.match(lines[0]):
         return _Screen("legacy", text)
+    if not text.endswith("\n"):
+        return None
     normalized = _normalize_clap_lines(lines, command)
     return _Screen("clap", normalized) if normalized is not None else None
 
