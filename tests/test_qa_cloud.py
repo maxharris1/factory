@@ -43,6 +43,7 @@ from lib.browser_stream import FRAME_CAP, FrameStore
 from lib import cli
 from lib import device_pool
 from lib import lane_limit
+from lib import qa_checkout_stall
 from lib import qa_cloud
 from lib import qa_lane_progress
 from lib import qa_provider_eval
@@ -22150,3 +22151,201 @@ def test_build_attribution_never_claims_a_retry_trial_refusal(tmp_path: Path, tr
     assert second.agent_id is None and second.launch_called_at is not None
     assert _build_record(lab, first) == (_BUILD_A, _BUILD_A, _BUILD_A)
     assert _build_files(lab) == [_build_path(lab, first).name]
+
+
+def _checkout_stall_lab(
+    tmp_path: Path,
+    root: Path,
+    *,
+    runner: str = "claude-cloud",
+    shadow: str | None = None,
+    timeout_minutes: int = 20,
+) -> tuple[Lab, LaneRow, dict[str, bytes]]:
+    lab = Lab(tmp_path, lanes=1, runners=(runner,), timeout_minutes=timeout_minutes)
+    env = _private_env(root)
+    if shadow is not None:
+        env["ORCH_QA_CHECKOUT_STALL_SHADOW"] = shadow
+    lab.worker.environ = env
+    lab.fakes[runner].activity = Activity()
+    lab.enqueue(ids=1, runner=runner, timeout_seconds=timeout_minutes * 60)
+    lab.silent.add((0, 1))
+    lab.tick()
+    [row] = lab.worker._lanes(f"run-784-{runner}")
+    receipts = {key: json.dumps(value).encode() for key, value in _receipts(lab.launched()[0].brief).items()}
+    return lab, row, receipts
+
+
+def _checkout_stall_events(lab: Lab, job_id: str) -> list[str]:
+    return [
+        str(detail)
+        for (detail,) in lab.run.rows(
+            "SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-checkout-stall' ORDER BY id",
+            job_id,
+        )
+    ]
+
+
+def _stall_pair(detail: str) -> tuple[str, str]:
+    pair = detail.split(": ", 1)[1].split(" ", 1)[0]
+    decision, _, reason = pair.partition(":")
+    return decision, reason
+
+
+def _collapse(pairs: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
+    collapsed: list[tuple[str, str]] = []
+    for pair in pairs:
+        if not collapsed or collapsed[-1] != pair:
+            collapsed.append(pair)
+    return collapsed
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_checkout_stall_shadow_reaches_candidate_at_900_observed_seconds(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab, row, receipts = _checkout_stall_lab(tmp_path, replay_root, shadow=REPO.upper())
+    captured: list[tuple[qa_checkout_stall.StallInput, qa_checkout_stall.StallPolicy, qa_checkout_stall.StallDecision]] = []
+    real_evaluate = qa_checkout_stall.evaluate
+
+    def spy_evaluate(
+        item: qa_checkout_stall.StallInput, policy: qa_checkout_stall.StallPolicy,
+    ) -> qa_checkout_stall.StallDecision:
+        result = real_evaluate(item, policy)
+        captured.append((item, policy, result))
+        return result
+
+    monkeypatch.setattr(qa_checkout_stall, "evaluate", spy_evaluate)
+
+    checkout_at = row.started_at + 34
+    lab.storage.objects[_first_live_key(row.runner, "startup/checkout.json")] = receipts["checkout"]
+    _private_poll(lab, checkout_at)
+    assert _saved_startup(lab, row).reached == Milestone.CHECKOUT_DONE
+    assert _heartbeat_record(lab, row).offer == "requested"
+
+    for elapsed in range(15, 886, 15):
+        _private_poll(lab, checkout_at + elapsed)
+
+    _poll_at(lab, checkout_at + 899)
+    events_899 = _checkout_stall_events(lab, row.job_id)
+    assert [_stall_pair(detail) for detail in events_899] == [
+        ("abstain", "no-verified-checkout"),
+        ("wait", "below-threshold"),
+    ]
+    input_899, policy_899, decision_899 = captured[-1]
+    assert input_899.cutoff == checkout_at + 899
+    assert (decision_899.decision, decision_899.reason) == ("wait", "below-threshold")
+    assert real_evaluate(input_899, policy_899) == qa_checkout_stall.StallDecision(
+        "wait", "below-threshold", checkout_at, 899.0, None,
+    )
+    assert input_899.progress == _saved_startup(lab, row)
+    assert input_899.record == _observation(lab, row)
+    assert input_899.heartbeat == _heartbeat_record(lab, row)
+    assert input_899.heartbeat_record is not None
+    assert input_899.heartbeat_record.counts["listed-empty"] == 60
+    lab.worker.stream_activity()
+
+    _poll_at(lab, checkout_at + 900)
+    events_900 = _checkout_stall_events(lab, row.job_id)
+    assert [_stall_pair(detail) for detail in events_900] == [
+        ("abstain", "no-verified-checkout"),
+        ("wait", "below-threshold"),
+        ("candidate", "threshold-met"),
+    ]
+    assert events_900[-1] == (
+        f"lane {row.lane_no} ({row.lane_id}) attempt {row.attempt}: candidate:threshold-met observed=900s"
+    )
+    assert events_900[-1] in lab.logs
+    input_900, policy_900, decision_900 = captured[-1]
+    assert input_900.cutoff == checkout_at + 900
+    assert (decision_900.decision, decision_900.reason) == ("candidate", "threshold-met")
+    assert real_evaluate(input_900, policy_900) == qa_checkout_stall.StallDecision(
+        "candidate", "threshold-met", checkout_at, 900.0, checkout_at + 900,
+    )
+    assert input_900.progress == _saved_startup(lab, row)
+    assert input_900.record == _observation(lab, row)
+    assert input_900.heartbeat == _heartbeat_record(lab, row)
+    assert input_900.heartbeat_record is not None
+    assert input_900.heartbeat_record.counts["listed-empty"] == 61
+    assert lab.fakes["claude-cloud"].stopped == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("case", ["unset", "other-repo", "cursor-cloud", "shadow"])
+def test_checkout_stall_shadow_scope_never_acts(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    def run(variant: str, runner: str) -> tuple[float, list[tuple], str, list[str], list[tuple[str, str]], list[str]]:
+        shadow = {
+            "unset": None,
+            "other-repo": "other/repo",
+            "cursor-cloud": REPO,
+            "shadow": f"other/repo, {REPO}",
+        }[variant]
+        root = _variant_root(replay_root, f"{case}-{variant}")
+        lab, row, receipts = _checkout_stall_lab(tmp_path / f"{case}-{variant}", root, runner=runner, shadow=shadow)
+        with lab.run.queue.connect() as connection:
+            job = job_from_row(connection.execute("SELECT * FROM jobs WHERE action = 'qa'").fetchone(), connection)
+        plan = lab.worker._plan(job)
+        expected_deadline = row.started_at + 20 * 60
+        assert _deadline(plan, row) == expected_deadline
+
+        seen: list[tuple[str, str]] = []
+        real_evaluate = qa_checkout_stall.evaluate
+
+        def spy_evaluate(
+            item: qa_checkout_stall.StallInput, policy: qa_checkout_stall.StallPolicy,
+        ) -> qa_checkout_stall.StallDecision:
+            result = real_evaluate(item, policy)
+            seen.append((result.decision, result.reason))
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(qa_checkout_stall, "evaluate", spy_evaluate)
+            checkout_at = row.started_at + 34
+            lab.storage.objects[_first_live_key(row.runner, "startup/checkout.json")] = receipts["checkout"]
+            _private_poll(lab, checkout_at)
+            for elapsed in range(15, 931, 15):
+                _private_poll(lab, checkout_at + elapsed)
+                assert lab.fakes[runner].stopped == []
+                assert [item[3] for item in lab.lanes()] == ["running"]
+                assert _deadline(plan, row) == expected_deadline
+
+            for restart_at in (checkout_at + 945, checkout_at + 960):
+                env = dict(lab.worker.environ)
+                lab.worker = lab.new_worker()
+                lab.worker.environ = env
+                _poll_at(lab, restart_at)
+                assert lab.fakes[runner].stopped == []
+                assert [item[3] for item in lab.lanes()] == ["running"]
+                assert _deadline(plan, row) == expected_deadline
+
+            _private_poll(lab, expected_deadline)
+        assert lab.fakes[runner].stopped == [row.agent_id]
+        assert (row.lane_id, row.attempt) not in lab.worker._heartbeat_reads
+        return expected_deadline, lab.lanes(), lab.header()["result"], _checkout_stall_events(lab, row.job_id), seen, lab.logs
+
+    runner = "cursor-cloud" if case == "cursor-cloud" else "claude-cloud"
+    baseline = run("unset", runner)
+    result = baseline if case == "unset" else run(case, runner)
+
+    assert result[:3] == baseline[:3]
+    assert [item[3:5] for item in result[1]] == [("timed-out", "no-result-in-time")]
+    assert result[2] == "BLOCKED"
+
+    events, seen, logs = result[3], result[4], result[5]
+    if case == "shadow":
+        pairs = [_stall_pair(detail) for detail in events]
+        assert pairs == _collapse(seen)
+        assert pairs == [
+            ("abstain", "no-verified-checkout"),
+            ("wait", "below-threshold"),
+            ("candidate", "threshold-met"),
+            ("abstain", "liveness-unmonitored"),
+        ]
+        assert all(left != right for left, right in zip(pairs, pairs[1:]))
+        for detail in events:
+            assert detail in logs
+            assert REPO not in detail and "ORCH_QA_CHECKOUT_STALL_SHADOW" not in detail
+    else:
+        assert events == []
+        assert seen == []

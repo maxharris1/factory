@@ -42,6 +42,7 @@ from lib import (
     live_settings,
     qa_capabilities as caps,
     qa_charter,
+    qa_checkout_stall,
     qa_exploration,
     qa_lane_investigation,
     telemetry,
@@ -55,7 +56,7 @@ from lib.dispatch.qa import record_runner_moved, record_stale
 from lib.dispatch.schema import ensure_qa_lanes
 from lib.factory_md import QA_RUNNERS, FactoryConfig, QaConfig
 from lib.health import LOADED_VERSION
-from lib.job_state import record_job_event
+from lib.job_state import has_job_events, record_job_event
 from lib.linear_upload import UPLOAD_CAP_BYTES, LinearClient, LinearError, render, subset
 from lib.machines_yml import MachinesConfig, load_machines_yml, orch_host
 from lib.orch_yml import QaStorage
@@ -70,7 +71,7 @@ from lib.qa_evidence import (
 from lib.qa_lane_progress import (
     BRIEF_REFUSED, POLL_MISSED, Attempt, BuildRole, ClosingStatus, FinalOutcome, HeartbeatOffer, HeartbeatRead,
     LaneProgress, LaunchFailureClass, Milestone, ObservationRecord, ProgressRecorder, ProviderState, ReadTally,
-    StartupOffer, StopReply, diagnose, last_evidence_at, provider_state, start_class, startup_evidence,
+    StartupOffer, StopReply, diagnose, fold_read, last_evidence_at, provider_state, start_class, startup_evidence,
 )
 from lib.qa_runner_policy import MIXED_POLICY_SCHEME, mixed_lane, parse_assignment_record
 from lib.qa_runners import (
@@ -144,6 +145,10 @@ BUCKET_BACKOFF_SECONDS = 900
 BUCKET_DELETES_PER_TICK = 20
 DEFAULT_MAX_CLOUD_LANES = 10
 LOCAL_DOCKER_RUNNER = "local-docker"
+CHECKOUT_STALL_SHADOW_ENV = "ORCH_QA_CHECKOUT_STALL_SHADOW"
+CHECKOUT_STALL_EVENT = "qa-checkout-stall"
+CHECKOUT_STALL_POLICY = qa_checkout_stall.StallPolicy(stale_after=60.0)
+_HEALTHY_HEARTBEAT_READ = ReadTally(listed=True)
 ExplorationStage = Literal["requested", "eligible", "offered", "executed", "reset-confirmed"]
 _POST_BOOT_RUNNERS = frozenset({"claude-cloud", "cursor-cloud"})
 _MEASUREMENT_RECORD = "exploration/measurement.json"
@@ -1787,6 +1792,10 @@ class QaWorker:
     _trial_refused: dict[str, str] = field(default_factory=dict, init=False, repr=False)
     version: str | None = LOADED_VERSION
     _build_observed: set[str] = field(default_factory=set, init=False, repr=False)
+    _heartbeat_reads: dict[tuple[str, int], ObservationRecord] = field(default_factory=dict, init=False, repr=False)
+    _stall_shadow_state: dict[tuple[str, int], tuple[str, str] | None] = field(
+        default_factory=dict, init=False, repr=False,
+    )
 
     def __post_init__(self) -> None:
         if self.progress is _AUTO_PROGRESS:
@@ -2920,6 +2929,7 @@ class QaWorker:
                 if self._settle_intake(plan, row, found, release=True):
                     return
                 if not self._ended(row):
+                    self._shadow_checkout_stall(plan, row)
                     self._poll_telemetry(plan, row)
                     return
                 if not self._release(row):
@@ -2984,9 +2994,105 @@ class QaWorker:
             if streaming and self._closed_at(row) is not None:
                 return
             now = self.queue.now()
-            self._save_observation(row, lambda recorder, attempt: recorder.record_heartbeat_read(attempt, now, outcome))
+            self._save_observation(
+                row, lambda recorder, attempt: self._record_heartbeat_read(recorder, attempt, now, outcome),
+            )
             if heartbeat is not None:
                 self._progress(row, heartbeat=heartbeat)
+
+    def _record_heartbeat_read(
+        self, recorder: ProgressRecorder, attempt: Attempt, now: float, outcome: HeartbeatRead,
+    ) -> None:
+        recorder.record_heartbeat_read(attempt, now, outcome)
+        read: ReadTally | Literal["poll-missed"] = (
+            _HEALTHY_HEARTBEAT_READ if outcome in ("valid", "absent") else POLL_MISSED
+        )
+        key = (attempt.lane_id, attempt.attempt)
+        previous = self._heartbeat_reads.get(key)
+        self._heartbeat_reads[key] = fold_read(
+            ObservationRecord(attempt) if previous is None else previous, now, read,
+        )
+
+    def _clear_checkout_stall_state(self, row: LaneRow) -> None:
+        key = (row.lane_id, row.attempt)
+        with self._progress_lock:
+            self._heartbeat_reads.pop(key, None)
+        self._stall_shadow_state.pop(key, None)
+
+    def _stall_shadowed(self, plan: RunPlan, row: LaneRow) -> bool:
+        raw = self._environ().get(CHECKOUT_STALL_SHADOW_ENV)
+        if not raw or row.runner != CHECKOUT_STALL_POLICY.runner or not self._progress_only():
+            return False
+        projects = {item.strip().lower() for item in raw.split(",") if item.strip()}
+        return plan.repo.lower() in projects
+
+    def _checkout_stall_input(self, plan: RunPlan, row: LaneRow) -> qa_checkout_stall.StallInput | None:
+        recorder = self.progress
+        if not self._progress_only() or not isinstance(recorder, ProgressRecorder):
+            return None
+        attempt = Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
+        with self._progress_lock:
+            try:
+                record = recorder.load_observation(attempt, strict=True)
+                heartbeat = recorder.load_heartbeat(attempt)
+            except Exception as exc:
+                self._note_progress_error(row, exc)
+                return None
+            heartbeat_record = self._heartbeat_reads.get((row.lane_id, row.attempt))
+        progress = self._progress(row)
+        if progress is None:
+            return None
+        with self.queue.connect() as connection:
+            latest_row = connection.execute(
+                "SELECT MAX(attempt) FROM qa_lanes WHERE run_id = ? AND lane_no = ?",
+                (row.run_id, row.lane_no),
+            ).fetchone()
+        latest_attempt = None if latest_row is None else latest_row[0]
+        if latest_attempt is None:
+            return None
+        return qa_checkout_stall.StallInput(
+            project=plan.repo,
+            progress=progress,
+            record=record,
+            heartbeat=heartbeat,
+            startup=progress.startup_offer,
+            latest_attempt=int(latest_attempt),
+            lane_active=row.state in OPEN,
+            cutoff=self.queue.now(),
+            heartbeat_record=heartbeat_record,
+        )
+
+    def _shadow_checkout_stall(self, plan: RunPlan, row: LaneRow) -> None:
+        if not self._stall_shadowed(plan, row):
+            return
+        try:
+            item = self._checkout_stall_input(plan, row)
+            if item is None:
+                return
+            decision = qa_checkout_stall.evaluate(item, CHECKOUT_STALL_POLICY)
+            pair = (decision.decision, decision.reason)
+            key = (row.lane_id, row.attempt)
+            if key in self._stall_shadow_state and self._stall_shadow_state[key] == pair:
+                return
+            with self.queue.connect() as connection:
+                if key not in self._stall_shadow_state:
+                    self._stall_shadow_state[key] = _last_checkout_stall_shadow(
+                        connection, row.job_id, row.lane_id, row.attempt,
+                    )
+                    if self._stall_shadow_state[key] == pair:
+                        return
+                observed = "unknown" if decision.observed is None else f"{int(decision.observed)}s"
+                detail = (
+                    f"lane {row.lane_no} ({row.lane_id}) attempt {row.attempt}: "
+                    f"{decision.decision}:{decision.reason} observed={observed}"
+                )
+                record_job_event(connection, row.job_id, CHECKOUT_STALL_EVENT, detail, item.cutoff)
+            self._stall_shadow_state[key] = pair
+            self.log(detail)
+        except sqlite3.Error as exc:
+            self.log(
+                f"qa lane {row.lane_no} of {row.run_id}: {CHECKOUT_STALL_EVENT} not recorded: {type(exc).__name__}"
+            )
 
     def _note_provider_state(self, row: LaneRow) -> None:
         if row.runner == LOCAL_DOCKER_RUNNER:
@@ -3788,6 +3894,7 @@ class QaWorker:
         self._late_probes.pop(row.lane_id, None)
         self._closing_listing.pop(row.lane_id, None)
         self._settled_startup.pop(row.lane_id, None)
+        self._clear_checkout_stall_state(row)
         with self._stream_lock:
             stream = self._streams.pop(row.lane_id, None)
         if stream is not None:
@@ -4015,6 +4122,7 @@ class QaWorker:
                     pass
             _relaunch(connection, row, self.queue.now())
             connection.commit()
+        self._clear_checkout_stall_state(row)
         self._log_stall(row)
 
     def _exploration_blocks(self, plan: RunPlan, rows: Sequence[LaneRow]) -> tuple[str, ...]:
@@ -4763,6 +4871,7 @@ class QaWorker:
                     _finalize_telemetry_on_connection(connection, row.lane_id, row.job_id, exit_code=exit_code)
                 except Exception:
                     pass
+        self._clear_checkout_stall_state(row)
         if state in GAPS:
             self._log_stall(row)
 
@@ -5974,6 +6083,29 @@ def _stop_history(connection: sqlite3.Connection, job_id: str, lane_id: str) -> 
         (job_id, f"({lane_id})"),
     ).fetchone()
     return attempts, last or 0, bool(confirmed)
+
+
+def _last_checkout_stall_shadow(
+    connection: sqlite3.Connection, job_id: str, lane_id: str, attempt: int,
+) -> tuple[str, str] | None:
+    if not has_job_events(connection):
+        return None
+    marker = f"({lane_id}) attempt {attempt}: "
+    row = connection.execute(
+        """
+        SELECT detail FROM job_events
+        WHERE job_id = ? AND event = ? AND instr(detail, ?) > 0
+        ORDER BY id DESC LIMIT 1
+        """,
+        (job_id, CHECKOUT_STALL_EVENT, marker),
+    ).fetchone()
+    if row is None:
+        return None
+    _, sep, rest = str(row[0]).partition(marker)
+    if not sep:
+        return None
+    decision, colon, reason = rest.split(" ", 1)[0].partition(":")
+    return (decision, reason) if colon else None
 
 
 def _sync_runner_attention(connection: sqlite3.Connection, repo: str, runner: str, now: float) -> None:
