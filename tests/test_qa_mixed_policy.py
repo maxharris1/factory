@@ -398,6 +398,9 @@ def test_policy_2_batch_reports_actual_draws_without_quotas(candidate):
     assert preview.requested == candidate.weights
     assert dict(preview.counts) == {"claude-cloud": 2932, "cursor-cloud": 3911, "gemini-cloud": 3157}
     assert dict(preview.observed) == pytest.approx({"claude-cloud": 29.32, "cursor-cloud": 39.11, "gemini-cloud": 31.57})
+    doc = REPO_ROOT / "docs/architecture/qa-mixed-policy.md"
+    cursor = dict(preview.observed)["cursor-cloud"]
+    assert f"observe {cursor:.2f}% Cursor across tickets 1 through 10,000" in " ".join(doc.read_text().split())
     empty = preview_distribution(candidate, [])
     assert empty.total == 0 and not any(dict(empty.observed).values())
 

@@ -78,7 +78,7 @@ percentages, counts and observed percentages in canonical order. An empty batch
 reports zero counts and observed percentages. Each draw stands on its own, so
 the batch can differ from the requested shares. For example, the
 [fixed preview tests](../../tests/test_qa_mixed_policy.py) assign ticket 1 to
-Cursor and observe 39.88% Cursor across tickets 1 through 10,000 for the same
+Cursor and observe 39.11% Cursor across tickets 1 through 10,000 for the same
 40% request.
 
 ## Preview the effective policy
