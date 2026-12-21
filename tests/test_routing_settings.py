@@ -95,8 +95,8 @@ def test_small_tier_drops_cursor_and_uses_the_tier_models():
     assert editable_harnesses(replace(SHIPPED, budget="small")) == (
         HarnessRow(
             "claude",
-            Seat("claude-sonnet-5-5", "anthropic"),
-            Seat("claude-sonnet-5-5", "anthropic"),
+            Seat("claude-sonnet-5-6", "anthropic"),
+            Seat("claude-sonnet-5-6", "anthropic"),
             Seat("claude-opus-5-6", "anthropic"),
             Seat("claude-opus-5-6", "anthropic"),
             Seat("claude-opus-5-6", "anthropic"),
@@ -1530,8 +1530,26 @@ def test_shipped_claude_opus_candidates_are_opus_5_6():
     assert seen_overrides == {
         key: ("claude-opus-5-6", effort) for key, effort in expected_overrides.items()
     }
-    assert [c.model for c in SHIPPED.roles["helper:standard"] if c.harness == "claude"] == ["claude-sonnet-5-5"]
+    assert [c.model for c in SHIPPED.roles["helper:standard"] if c.harness == "claude"] == ["claude-sonnet-5-6"]
     assert [c.model for c in SHIPPED.roles["helper:fast"] if c.harness == "claude"] == ["claude-haiku-5-5"]
+
+
+def test_shipped_claude_sonnet_candidates_are_sonnet_5_6():
+    slots = {("base", slot): pool for slot, pool in SHIPPED.roles.items()}
+    for tier, roles in SHIPPED.budget_overrides.items():
+        slots.update({(tier, slot): pool for slot, pool in roles.items()})
+    sonnet = {
+        key: (cand.harness, cand.model, cand.effort)
+        for key, pool in slots.items()
+        if pool != "inherit"
+        for cand in pool
+        if (cand.model or "").startswith("claude-sonnet-")
+    }
+    assert sonnet == {
+        ("base", "helper:standard"): ("claude", "claude-sonnet-5-6", "medium"),
+        ("small", "build"): ("claude", "claude-sonnet-5-6", "medium"),
+        ("small", "review"): ("claude", "claude-sonnet-5-6", "medium"),
+    }
 
 
 def test_resaved_opus_pools_route_every_claude_opus_role_to_opus_5_6(tmp_path):
@@ -1579,3 +1597,41 @@ def test_resaved_opus_pools_route_every_claude_opus_role_to_opus_5_6(tmp_path):
         assert after == before, role
     assert table_v2 == replace(table_v1, version=2)
     assert "claude-opus-5-6" in choices["claude"]
+
+
+def test_resaved_sonnet_pools_route_saved_and_small_tier_roles_to_sonnet_5_6(tmp_path):
+    db = tmp_path / "orch.db"
+    small = replace(SHIPPED, budget="small")
+
+    def _save_claude_model(request_id: str, model: str, *, expect: int | None) -> None:
+        pools = {
+            role: [
+                _candidate(c.harness, model if c.harness == "claude" else c.model, c.effort)
+                for c in central_pool(small, role)
+            ]
+            for role in ("build", "review")
+        }
+        assert _save(db, request_id, {"shares": SPLIT, "pools": pools}, expect=expect).result == "applied"
+
+    def _claude(config: RoutingConfig, slot: str) -> list[Candidate]:
+        return [c for c in central_pool(config, slot) if c.harness == "claude"]
+
+    _save_claude_model("sonnet-5-5", "claude-sonnet-5-5", expect=None)
+    with closing(sqlite3.connect(db)) as conn:
+        before, table_before = routing_settings.live_routing(conn, small)
+    for slot in ("build", "build:feature", "review"):
+        assert _claude(before, slot) == [Candidate("claude", "claude-sonnet-5-5", "medium")], slot
+    assert _claude(before, "helper:standard") == [Candidate("claude", "claude-sonnet-5-6", "medium")]
+
+    _save_claude_model("sonnet-5-6", "claude-sonnet-5-6", expect=1)
+    with closing(sqlite3.connect(db)) as conn:
+        after, table_after = routing_settings.live_routing(conn, small)
+        choices = routing_settings.catalog(conn, SHIPPED)
+    for slot in ("build", "build:feature", "review", "helper:standard"):
+        assert _claude(after, slot) == [Candidate("claude", "claude-sonnet-5-6", "medium")], slot
+    for role in ("build", "review"):
+        assert [(c.harness, c.effort) for c in central_pool(after, role)] == [
+            (c.harness, c.effort) for c in central_pool(before, role)
+        ], role
+    assert table_after == replace(table_before, version=2)
+    assert "claude-sonnet-5-6" in choices["claude"]

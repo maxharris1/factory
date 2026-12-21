@@ -154,7 +154,7 @@ roles:
 
   helper:standard:
     - harness: claude
-      model: claude-sonnet-5-5
+      model: claude-sonnet-5-6
       effort: medium
     - harness: codex
       model: gpt-6.2-sol
@@ -207,7 +207,7 @@ budget_overrides:
   small:
     build:
       - harness: claude
-        model: claude-sonnet-5-5
+        model: claude-sonnet-5-6
         effort: medium
       - harness: gemini
         model: gemini-4-neon
@@ -220,7 +220,7 @@ budget_overrides:
         model: gpt-6-luna
         effort: medium
       - harness: claude
-        model: claude-sonnet-5-5
+        model: claude-sonnet-5-6
         effort: medium
       - harness: gemini
         model: gemini-4-neon
