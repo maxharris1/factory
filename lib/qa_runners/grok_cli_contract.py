@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Literal
+
+from lib.qa_runners.grok_cli_plan import SUPPORTED_CLI_PARAMS, PinRequest
 
 MAX_HELP_BYTES = 16384
 MAX_HELP_LINES = 256
@@ -28,6 +31,27 @@ _USAGE_HEADER_PATTERN = re.compile(r"^usage\s*:", re.IGNORECASE)
 _OPTION_ROW_PATTERN = re.compile(rf"^(?:(?P<short>-[A-Za-z]), )?(?P<long>--[a-z][a-z0-9-]*)(?: {_ARG})?{_DESCRIPTION}$")
 _COMMAND_ROW_PATTERN = re.compile(rf"^(?P<cmd>[a-z][a-z0-9_-]*)(?: {_ARG})*{_DESCRIPTION}$")
 _SECTIONS = frozenset({"Options:", "Commands:"})
+
+KNOWN_REASONS: frozenset[str] = frozenset(
+    {
+        "ambiguous-help",
+        "incompatible-requested-flags",
+        "missing-required-flags",
+        "missing-required-subcommand",
+        "missing-unattended-stop",
+        "unproved-private-input",
+        "unsupported-paging",
+        "unsupported-pin-or-param",
+    }
+)
+_REQUESTABLE_FLAGS = SEND_FLAGS | LIST_FLAGS
+_REQUIRED_SUBCOMMANDS = frozenset({"send", "get", "list"})
+_REQUIRED_SEND_FLAGS = frozenset({"--message", "--model", "--format"})
+
+# Copies of the grok_cli_plan pin rules: lib/ may not add private cross-module imports.
+_GROK_PIN_RE = re.compile(r"\Agrok-[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
+_PARAM_VALUE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
+_UNRESOLVED_SEGMENTS = frozenset({"auto", "default", "latest", "unknown"})
 
 
 @dataclass(frozen=True)
@@ -57,6 +81,42 @@ class CapabilityMatrix:
     @property
     def complete_paging(self) -> bool:
         return "--cursor" in self.list_flags
+
+
+@dataclass(frozen=True)
+class CommandRequest:
+    pin: PinRequest
+    approved_models: frozenset[str]
+    requested_send_flags: frozenset[str] = frozenset()
+    requested_list_flags: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class ContractDecision:
+    """What the help contract refuses. It never authorizes a launch, even when compatible."""
+
+    reasons: tuple[str, ...]
+    rejected_flags: tuple[str, ...]
+    unsupported_params: tuple[str, ...]
+    matrix: CapabilityMatrix | None
+    launch_authorized: Literal[False] = False
+
+    def __post_init__(self) -> None:
+        if self.launch_authorized is not False:
+            raise ValueError("a contract decision cannot authorize a launch")
+        for name, allowed in (
+            ("reasons", KNOWN_REASONS),
+            ("rejected_flags", _REQUESTABLE_FLAGS),
+            ("unsupported_params", SUPPORTED_CLI_PARAMS),
+        ):
+            if not set(getattr(self, name)) <= allowed:
+                raise ValueError(f"{name} holds a value outside the closed vocabulary")
+
+    @property
+    def status(self) -> Literal["compatible", "incompatible", "unverified"]:
+        if self.matrix is None:
+            return "unverified"
+        return "incompatible" if self.reasons else "compatible"
 
 
 def grok_cli_2_0_25_help() -> HelpFixtures:
@@ -201,4 +261,54 @@ def capability_matrix(help: HelpFixtures) -> CapabilityMatrix | None:
         send_flags=send[1],
         get_flags=get[1],
         list_flags=list_help[1],
+    )
+
+
+def _model_supported(request: CommandRequest) -> bool:
+    model = request.pin.model
+    if not isinstance(model, str) or _GROK_PIN_RE.fullmatch(model) is None:
+        return False
+    # Set operators raise on a plain str, where `in` would match a substring.
+    return not set(re.split(r"[^a-z0-9]+", model)) & _UNRESOLVED_SEGMENTS and {model} <= request.approved_models
+
+
+def evaluate_contract(help: HelpFixtures, request: CommandRequest) -> ContractDecision:
+    matrix = capability_matrix(help)
+    reasons: set[str] = set()
+    pinned = {name: value for name in SUPPORTED_CLI_PARAMS if (value := getattr(request.pin, name)) is not None}
+    unsupported_params = {
+        name for name, value in pinned.items() if not isinstance(value, str) or _PARAM_VALUE_RE.fullmatch(value) is None
+    }
+    rejected: frozenset[str] = frozenset()
+
+    if matrix is None:
+        reasons.add("ambiguous-help")
+    else:
+        send_flags = request.requested_send_flags | {f"--{name}" for name in pinned}
+        rejected = (send_flags - matrix.send_flags) | (request.requested_list_flags - matrix.list_flags)
+        unsupported_params |= {name for name in pinned if f"--{name}" not in matrix.send_flags}
+        if rejected:
+            reasons.add("incompatible-requested-flags")
+        if not _REQUIRED_SUBCOMMANDS <= matrix.subcommands:
+            reasons.add("missing-required-subcommand")
+        if not (
+            _REQUIRED_SEND_FLAGS <= matrix.send_flags
+            and "--format" in matrix.get_flags
+            and "--format" in matrix.list_flags
+        ):
+            reasons.add("missing-required-flags")
+        if not matrix.private_input_channel:
+            reasons.add("unproved-private-input")
+        if not matrix.complete_paging:
+            reasons.add("unsupported-paging")
+        if not matrix.stop_subcommand:
+            reasons.add("missing-unattended-stop")
+
+    if unsupported_params or not _model_supported(request):
+        reasons.add("unsupported-pin-or-param")
+    return ContractDecision(
+        reasons=tuple(sorted(reasons)),
+        rejected_flags=tuple(sorted(rejected & _REQUESTABLE_FLAGS)),
+        unsupported_params=tuple(sorted(unsupported_params)),
+        matrix=matrix,
     )
