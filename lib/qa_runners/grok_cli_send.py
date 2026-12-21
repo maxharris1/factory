@@ -4,6 +4,7 @@ import math
 import os
 import re
 import selectors
+import stat
 import subprocess
 import time
 from collections.abc import Mapping
@@ -43,7 +44,14 @@ from lib.qa_runners.grok_cli_plan import (
 from lib.qa_trial_profiles import environment_fingerprint
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 
-__all__ = ["GrokCliSendConfig", "GrokCliSender", "SendCommand", "build_send"]
+__all__ = [
+    "GrokCliSendConfig",
+    "GrokCliSender",
+    "SendCapabilities",
+    "SendCommand",
+    "build_send",
+    "probe_send_capabilities",
+]
 
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
 _HTTPS_URL_RE = re.compile(
@@ -56,6 +64,16 @@ _IO_CHUNK_BYTES = 8192
 _BRIEF_SEPARATOR = "----- QA brief -----"
 _FIXED_ENV: Mapping[str, str] = {"PATH": "/usr/bin:/bin", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
 _ALLOWED_ENV = frozenset({*_FIXED_ENV, "HOME", "GROK_HOME", "GIT_CONFIG_NOSYSTEM", *APPROVED_GIT_CONFIG_VARS})
+_HELP_OPTION_RE = re.compile(
+    r"(?:-[A-Za-z0-9],[ \t]*)?--(?P<name>[a-z][a-z0-9-]*)"
+    r"(?:[ =](?:<[^<>]*>|\[[^\[\]]*\]|[A-Z][A-Z0-9_-]*))?"
+    r"(?:,[ \t]*-[A-Za-z0-9])?"
+    r"(?:(?:\t|[ ]{2,})(?P<desc>.*))?"
+)
+_HELP_OPTIONS_HEADER_RE = re.compile(r"(?i)\b(?:options|flags)\b")
+_STDIN_DASH_RE = re.compile(r"(?<![A-Za-z0-9_-])-(?![A-Za-z0-9_-])")
+_STDIN_WORD_RE = re.compile(r"(?i)\b(?:stdin|standard input)\b")
+_NEGATION_RE = re.compile(r"(?i)\b(?:not|no|never|unsupported|deprecated|disabled|cannot|can't|won't|ignored?)\b")
 
 
 def _fail(code: str) -> LaunchFailed:
@@ -72,6 +90,7 @@ class GrokCliSendConfig:
     max_message_bytes: int = 262144
     timeout_seconds: float = 30.0
     max_output_bytes: int = 65536
+    work_root: Path | str = field(kw_only=True)
 
     def __post_init__(self) -> None:
         binary = self.cli_binary
@@ -88,6 +107,10 @@ class GrokCliSendConfig:
             and self.max_output_bytes > 0
         ):
             raise _fail("config")
+        work_root = _clean_abs_path(self.work_root)
+        if work_root is None:
+            raise _fail("config")
+        object.__setattr__(self, "work_root", work_root)
 
 
 @dataclass(frozen=True)
@@ -96,6 +119,15 @@ class SendCommand:
     cwd: str
     env: Mapping[str, str]
     stdin: bytes = field(repr=False)
+
+
+@dataclass(frozen=True)
+class SendCapabilities:
+    stdin_message: bool
+    long_model: bool
+    long_format: bool
+    params: frozenset[str] = frozenset()
+    probe_error: str | None = None
 
 
 def _header_value(value: object) -> bool:
@@ -251,13 +283,15 @@ def build_send(plan: object, config: object, *, now: object) -> SendCommand:
     )
 
 
-def _run_send(command: SendCommand, config: GrokCliSendConfig) -> bytes:
+def _run_bounded(
+    argv: tuple[str, ...], cwd: str, env: Mapping[str, str], stdin: bytes, config: GrokCliSendConfig
+) -> tuple[str, bytes]:
     proc: subprocess.Popen[bytes] | None = None
     try:
         proc = subprocess.Popen(
-            command.argv,
-            cwd=command.cwd,
-            env=dict(command.env),
+            argv,
+            cwd=cwd,
+            env=dict(env),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -268,13 +302,13 @@ def _run_send(command: SendCommand, config: GrokCliSendConfig) -> bytes:
     except OSError:
         proc = None
     if proc is None:
-        raise _fail("spawn")
+        return "spawn", b""
 
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
     stdout_buf, stderr_buf = bytearray(), bytearray()
     cap = config.max_output_bytes
     deadline = time.monotonic() + config.timeout_seconds
-    view = memoryview(command.stdin)
+    view = memoryview(stdin)
     written = 0
     stdin_broken = oversize = timed_out = False
 
@@ -359,14 +393,119 @@ def _run_send(command: SendCommand, config: GrokCliSendConfig) -> bytes:
                 pass
 
     if timed_out:
-        raise _uncertain("timeout")
+        return "timeout", b""
     if oversize:
-        raise _uncertain("oversize")
+        return "oversize", b""
     if proc.returncode != 0:
-        raise _uncertain("cli-failed")
-    if stdin_broken or written != len(command.stdin):
-        raise _uncertain("stdin-failed")
-    return bytes(stdout_buf)
+        return "cli-failed", b""
+    if stdin_broken or written != len(stdin):
+        return "stdin-failed", b""
+    return "ok", bytes(stdout_buf)
+
+
+def _run_send(command: SendCommand, config: GrokCliSendConfig) -> bytes:
+    status, stdout = _run_bounded(command.argv, command.cwd, command.env, command.stdin, config)
+    if status == "spawn":
+        raise _fail("spawn")
+    if status != "ok":
+        raise _uncertain(status)
+    return stdout
+
+
+def _check_work_root(work_root: Path, cwd: Path) -> None:
+    path = _clean_abs_path(work_root)
+    if path is None or _paths_overlap(path, cwd):
+        raise _fail("work-root")
+    real: str | None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            st = os.fstat(fd)
+            real = os.path.realpath(path)
+            real_st = os.stat(real)
+        finally:
+            os.close(fd)
+    except OSError:
+        real = None
+    if not (
+        real == str(path)
+        and (st.st_dev, st.st_ino) == (real_st.st_dev, real_st.st_ino)
+        and stat.S_ISDIR(st.st_mode)
+        and st.st_uid == os.geteuid()
+        and stat.S_IMODE(st.st_mode) == 0o700
+    ):
+        raise _fail("work-root")
+
+
+def _parse_send_help(text: str) -> SendCapabilities:
+    descriptions: dict[str, list[str]] = {}
+    in_options = True
+    active: list[str] | None = None
+    active_indent = 0
+    for raw_line in text.split("\n"):
+        line = raw_line.rstrip(" \t\r")
+        stripped = line.lstrip(" \t")
+        indent = len(line) - len(stripped)
+        if not stripped:
+            active = None
+            continue
+        if indent == 0 and not stripped.startswith("-"):
+            active = None
+            in_options = stripped.endswith(":") and bool(_HELP_OPTIONS_HEADER_RE.search(stripped))
+            continue
+        if not in_options:
+            continue
+        match = _HELP_OPTION_RE.fullmatch(stripped)
+        if match is None:
+            if active is not None and indent > active_indent:
+                active.append(stripped)
+            else:
+                active = None
+            continue
+        active = descriptions.setdefault(match.group("name"), [])
+        active_indent = indent
+        if match.group("desc"):
+            active.append(match.group("desc"))
+
+    message = " ".join(descriptions.get("message", ()))
+    return SendCapabilities(
+        stdin_message=(
+            "message" in descriptions
+            and bool(_STDIN_DASH_RE.search(message))
+            and bool(_STDIN_WORD_RE.search(message))
+            and not _NEGATION_RE.search(message)
+        ),
+        long_model="model" in descriptions,
+        long_format="format" in descriptions,
+        params=frozenset(SUPPORTED_CLI_PARAMS & descriptions.keys()),
+    )
+
+
+def probe_send_capabilities(command: SendCommand, config: GrokCliSendConfig) -> SendCapabilities:
+    if not isinstance(config, GrokCliSendConfig) or not isinstance(command, SendCommand):
+        raise _fail("config")
+    status, raw_stdout = _run_bounded(
+        (config.cli_binary, "cloud", "send", "--help"), command.cwd, command.env, b"", config
+    )
+    if status != "ok":
+        return SendCapabilities(False, False, False, probe_error=status)
+    try:
+        text = raw_stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        text = ""
+    if not text.strip():
+        return SendCapabilities(False, False, False, probe_error="malformed")
+    return _parse_send_help(text)
+
+
+def _require_private_delivery(caps: SendCapabilities, argv: tuple[str, ...]) -> None:
+    requested = {token[2:] for token in argv if token in ("--effort", "--speed")}
+    if caps.probe_error is not None:
+        raise _fail(f"probe-{caps.probe_error}")
+    if not caps.stdin_message:
+        raise _fail("private-delivery-unavailable")
+    if not (caps.long_model and caps.long_format) or not requested <= caps.params:
+        raise _fail("send-flags-unavailable")
 
 
 def _parse_send_reply(raw_stdout: bytes) -> Launched:
@@ -414,7 +553,13 @@ class GrokCliSender:
     def __repr__(self) -> str:
         return f"GrokCliSender(config={self._config!r})"
 
+    def probe_send_capabilities(self, plan: object, *, now: object = None) -> SendCapabilities:
+        command = build_send(plan, self._config, now=time.time() if now is None else now)
+        return probe_send_capabilities(command, self._config)
+
     def send(self, plan: object, *, now: object = None) -> Launched:
         command = build_send(plan, self._config, now=time.time() if now is None else now)
+        _check_work_root(Path(self._config.work_root), Path(command.cwd))
+        _require_private_delivery(probe_send_capabilities(command, self._config), command.argv)
         raw_stdout = _run_send(command, self._config)
         return _parse_send_reply(raw_stdout)
