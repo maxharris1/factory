@@ -1562,7 +1562,8 @@ def test_replay_credits_only_the_process_that_accepted_the_probe(
         assert (tmp_path / "boots").read_text() == "booted\n"
         assert alive(probe.stranger.pid)
         assert _gone(probe.lane_pid()) is not reused
-        assert (tmp_path / "swarm" / "startup-1" / "owner").exists() is reused
+        owner = tmp_path / "swarm" / "startup-1" / "owner"
+        assert (owner.exists() and bool(owner.read_text().strip())) is reused
 
 
 @pytest.mark.parametrize("backend", ["ss", "lsof"])
@@ -1772,7 +1773,8 @@ def test_replay_refuses_a_stranger_whose_listener_exists_only_during_the_probe(t
         assert stranger.served >= 1 and _hits(tmp_path) == lane_hits
         assert again.returncode == 1 and "reused" not in again.stdout, again
         assert "did not start already answers" in again.stderr
-        assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
+        owner = tmp_path / "swarm" / "startup-1" / "owner"
+        assert not (owner.exists() and bool(owner.read_text().strip()))
 
 
 class _V6OnlyServer(ThreadingHTTPServer):

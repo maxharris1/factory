@@ -41,6 +41,7 @@ AFTER_SCREENSHOT = "after-screenshot.png"
 RECEIPTS = (AFTER_SCREENSHOT, PASS_OUTPUT)
 WORKTREE = "/tmp/lane-worktree"
 BOOT_WAIT_SECONDS = 180
+BOOT_PROBE_SLOTS = 8
 TELEMETRY_CONNECT_TIMEOUT = 5
 TELEMETRY_MAX_TIME = 15
 TELEMETRY_TOTAL_WAIT_SECONDS = 45
@@ -408,6 +409,10 @@ def _startup_folder(facts: LaneFacts) -> str:
     return f"/tmp/swarm-{facts.pr}/startup-{facts.lane}"
 
 
+def _probe_folder(facts: LaneFacts) -> str:
+    return f"/tmp/swarm-{facts.pr}/probe-{facts.run_id}-{facts.lane}-{facts.attempt}"
+
+
 def _heartbeat_helper(facts: LaneFacts) -> str:
     return f"/tmp/swarm-{facts.pr}/heartbeat-{facts.run_id}-{facts.lane}-{facts.attempt}.py"
 
@@ -708,6 +713,10 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
         probe: tuple[str, ...] = (answers, *(("ours() { return 1; }",) if loopback else ()))
     else:
         probe = (
+            f'A={_probe_folder(facts)}; mkdir -p "$A" || exit 1; n=0',
+            f'until mkdir "$A/$n" 2>/dev/null; do n=$((n+1)); [ $n -lt {BOOT_PROBE_SLOTS} ] || '
+            '{ echo "probe slots full: $A" >&2; exit 1; }; done',
+            'R=$A/$n; mkfifo "$R/probe" || { echo "probe fifo failed: $R" >&2; exit 1; }',
             "conns() {",
             f"  if command -v ss >/dev/null; then ss -Htnp state established '( sport = :{port} or dport = :{port} )' "
             '2>/dev/null | awk \'{ l = ""; r = ""; for (i = 1; i <= NF; i++) if ($i ~ /:[0-9]+$/) { l = r; r = $i } '
@@ -721,23 +730,23 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
             'END { for (i = 1; i <= NR; i++) if (m != "" && k[i] == m && p[i] != c) o = o " " p[i]; print o }\'',
             "}",
             "answers() {",
-            '  rm -f "$S/probe" "$S/answer" "$S/req"; mkfifo "$S/probe" || return 1',
-            f"  printf '%s\\r\\n' {request} >\"$S/req\"",
+            '  : >"$R/answer"',
+            f"  printf '%s\\r\\n' {request} >\"$R/req\"",
             "  bash -c 'exec 3<>\"/dev/tcp/$1/$2\" && cat >&3 && exec cat <&3' dial "
-            f'{shlex.quote(parts.hostname)} {port} <"$S/probe" >"$S/answer" 2>/dev/null & c=$!',
-            '  exec 4>"$S/probe"; O=; i=0',
+            f'{shlex.quote(parts.hostname)} {port} <"$R/probe" >"$R/answer" 2>/dev/null & c=$!',
+            '  exec 4>"$R/probe"; O=; i=0',
             '  while [ $i -lt 20 ] && kill -0 "$c" 2>&-; do',
             '    O=$(served "$c"); i=$((i + 1)); case "$O " in " " | *" 0 "*) sleep 0.1 ;; *) break ;; esac',
             "  done",
-            '  cat "$S/req" >&4 2>/dev/null || true; exec 4>&-',
+            '  cat "$R/req" >&4 2>/dev/null || true; exec 4>&-',
             '  r=1; i=0; while [ $i -lt 50 ]; do',
             '    if ! kill -0 "$c" 2>&-; then wait "$c" && e=1 || e=0; whole "$e" && r=0; break; fi',
             '    whole 0 && { r=0; break; }; i=$((i + 1)); sleep 0.1',
             "  done",
-            '  kill "$c" 2>&-; wait "$c" 2>&-; rm -f "$S/probe" "$S/answer" "$S/req"; return $r',
+            '  kill "$c" 2>&-; wait "$c" 2>&-; return $r',
             "}",
             "whole() {",
-            '  LC_ALL=C awk -v n="$(wc -c <"$S/answer")" -v e="$1" \''
+            '  LC_ALL=C awk -v n="$(wc -c <"${R:-$S}/answer")" -v e="$1" \''
             '{b+=length+1;sub(/\\r$/,"");'
             'if(!s){if(!/^HTTP\\/[0-9]+\\.[0-9]+ [1-5][0-9][0-9]( |$)/)exit;s=$2;f=l=te=0;next}'
             'if($0==""){if(b>n+0)exit;if(s~/^1/){s="";next}h=1;exit}'
@@ -745,7 +754,7 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
             'if(/^content-length:/){sub(/^[^:]*:[ \\t]*/,"");sub(/[ \\t]+$/,"");'
             'if(!/^[0-9]+$/||(f&&$0+0!=l))exit;l=$0+0;f=1}'
             'else if(/^transfer-encoding:/){if(!/:[ \\t]*[^ \\t]/)exit;te=1}}'
-            'END{exit!(h&&(s~/^(204|304)$/||(!te&&f?n-b>=l:e)))}\' "$S/answer"',
+            'END{exit!(h&&(s~/^(204|304)$/||(!te&&f?n-b>=l:e)))}\' "${R:-$S}/answer"',
             "}",
             "started() {",
             '  q=$2; while [ "${q:-1}" -gt 1 ]; do',
@@ -765,7 +774,7 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
         '[ $s = KILL ] || sleep 0.2; done; }',
         f'if [ -f "$S/owner" ] && [ "$(head -n 1 "$S/owner")" = {owner} ]; then',
         f'  if {healthy}; then echo "boot_seconds=0 (reused the instance this lane started)"; exit 0; fi',
-        '  stop "$(sed -n 2p "$S/owner")"; rm -f "$S/owner"; sleep 1',
+        '  stop "$(sed -n 2p "$S/owner")"; : >"$S/owner"; sleep 1',
         "fi",
         *((f"if answers; then echo {shlex.quote(stranger)} >&2;{stranger_refusal} exit 1; fi",) if loopback else ()),
         "T=$(date +%s)",
