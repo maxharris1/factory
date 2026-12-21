@@ -2953,6 +2953,276 @@ def test_startup_absence_from_saved_final_probe(
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+def test_startup_absence_faults_stay_distinct_through_worker(
+    tmp_path: Path, replay_root: Path, private: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases: tuple[tuple[str, str, str], ...] = (
+        ("control", "confirmed", "requested"),
+        ("read-empty", "read-empty", "requested"),
+        ("not-offered", "not-offered", "not-offered"),
+        ("omitted", "omitted", "omitted:argument-cap"),
+        ("malformed", "rejected", "requested"),
+        ("wrong-attempt", "rejected", "requested"),
+        ("oversized", "rejected", "requested"),
+        ("interrupted", "interrupted", "requested"),
+        ("list-failed", "unreadable", "requested"),
+        ("startup-fetch-failed", "unreadable", "requested"),
+    )
+    observed_evidence: dict[str, str] = {}
+
+    for case, expected_private, expected_offer in cases:
+        case_dir = tmp_path / case
+        case_replay = replay_root / case
+        case_replay.mkdir(mode=0o755)
+        (case_replay / "qa").mkdir(mode=0o750)
+        release: threading.Event | None = None
+
+        with monkeypatch.context() as fault:
+            if case == "not-offered":
+                orig_links = qa_cloud.links_for_lane
+
+                def without_startup(*args: Any, **kwargs: Any) -> Any:
+                    return orig_links(*args, **{**kwargs, "include_startup": False})
+
+                fault.setattr(qa_cloud, "links_for_lane", without_startup)
+                lab, row, _ = _startup_lab(case_dir, case_replay, "claude-cloud", private)
+                assert _receipts(lab.launched()[0].brief) == {}
+            elif case == "omitted":
+                lab = _signed_lab(case_dir)
+                lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(case_replay)}
+                if private:
+                    lab.worker.environ["ORCH_QA_PROGRESS_ROOT"] = str(case_replay)
+                    lab.fakes["claude-cloud"].activity = Activity()
+                lab.enqueue(ids=37)
+                lab.silent.add((0, 1))
+                lab.tick()
+                assert _receipts(lab.launched()[0].brief) == {}
+                [row] = lab.worker._lanes("run-784-claude-cloud")
+            else:
+                lab, row, receipts = _startup_lab(case_dir, case_replay, "claude-cloud", private)
+                ready_key = _first_live_key(row.runner, "startup/ready.json")
+                if case == "control":
+                    lab.storage.objects[ready_key] = receipts["ready"]
+                elif case == "malformed":
+                    lab.storage.objects[ready_key] = b"{"
+                elif case == "wrong-attempt":
+                    wrong = json.loads(receipts["ready"]) | {"attempt": row.attempt + 1}
+                    lab.storage.objects[ready_key] = json.dumps(wrong).encode()
+                elif case == "oversized":
+                    lab.storage.objects[ready_key] = receipts["ready"].ljust(STARTUP_RECEIPT_CAP + 1)
+                elif case == "interrupted":
+                    release = threading.Event()
+                    orig_list = lab.storage.list_keys
+
+                    def blocked_list(prefix: str, *, _wait: threading.Event = release, _orig: Any = orig_list) -> list[str]:
+                        _wait.wait(5)
+                        return _orig(prefix)
+
+                    fault.setattr(qa_cloud, "TELEMETRY_FINISH_TIMEOUT", 0)
+                    fault.setattr(lab.storage, "list_keys", blocked_list)
+                elif case == "list-failed":
+                    def unavailable_list(prefix: str) -> NoReturn:
+                        raise StorageError(STREAM_SECRET)
+
+                    fault.setattr(lab.storage, "list_keys", unavailable_list)
+                elif case == "startup-fetch-failed":
+                    lab.storage.objects[ready_key] = receipts["ready"]
+                    orig_fetch = lab.storage.fetch
+
+                    def failing_startup_fetch(
+                        key: str, dest: Path, cap: int, *, _target: str = ready_key, _orig: Any = orig_fetch,
+                    ) -> bool:
+                        if key == _target:
+                            raise StorageError(f"fetch {key}: HTTP 503")
+                        return _orig(key, dest, cap)
+
+                    fault.setattr(lab.storage, "fetch", failing_startup_fetch)
+
+            try:
+                _poll_at(lab, row.started_at + 300)
+            finally:
+                if release is not None:
+                    release.set()
+
+        _restart(lab)
+        lab.worker._log_stall(row)
+        stall = lab.logs[-1]
+        match = re.search(r" evidence=([^\s]+) startup=([^\s]+)$", stall)
+        assert match is not None, (case, stall)
+        evidence_value, offer_value = match.group(1), match.group(2)
+        observed_evidence[case] = evidence_value
+
+        assert offer_value == expected_offer, (case, stall)
+        assert lab.lanes()[0][3:5] == _CLOSES["timeout"], (case, lab.lanes())
+        assert lab.header()["result"] == "BLOCKED", case
+        if case == "not-offered":
+            assert not any("omitted by design (argument-cap)" in line for line in lab.logs)
+        saved = _saved_startup(lab, row)
+        if case == "control":
+            assert evidence_value == "confirmed", stall
+            assert saved.reached == Milestone.APP_READY
+            assert Milestone.APP_READY in saved.observed
+            assert qa_lane_progress.start_class(saved) == "started-then-stalled"
+        else:
+            assert saved.reached == Milestone.RUNNER_ACCEPTED, (case, saved)
+            assert not qa_lane_progress._STARTUP_MILESTONES.intersection(saved.observed), (case, saved.observed)
+            assert qa_lane_progress.start_class(saved) == "start-unconfirmed", (case, saved)
+            assert " start=start-unconfirmed " in stall, (case, stall)
+            if private:
+                assert evidence_value == expected_private, (case, stall)
+            else:
+                expected_full = expected_private if case in ("omitted", "not-offered") else "unknown"
+                assert evidence_value == expected_full, (case, stall)
+                assert evidence_value in {"unknown", "omitted", "not-offered"}, (case, stall)
+                assert evidence_value not in {"read-empty", "confirmed"}, (case, stall)
+
+    if private:
+        assert set(observed_evidence.values()) == {
+            "confirmed", "read-empty", "not-offered", "omitted", "rejected", "interrupted", "unreadable",
+        }
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+def test_startup_fault_sentinels_stay_private_and_keep_verdict_artifacts_and_deletion(
+    tmp_path: Path, replay_root: Path, private: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_qa_cloud_checkpoints import note, png
+
+    timeline_keys = (
+        qa_lane_progress.SERIALIZED_KEYS
+        | qa_lane_progress.START_KEYS
+        | qa_lane_progress.STOP_KEYS
+        | {"pool_member", "launch_failure"}
+    )
+    observation_keys = qa_lane_progress.OBSERVATION_KEYS | {"final"}
+    heartbeat_keys = qa_lane_progress.HEARTBEAT_KEYS
+    build_keys = qa_lane_progress.BUILD_KEYS
+    late_keys = {milestone.name for milestone in Milestone}
+
+    def run_variant(variant: str) -> tuple[str, list[tuple], dict[str, str], list[str]]:
+        variant_dir = tmp_path / variant
+        variant_replay = replay_root / variant
+        variant_replay.mkdir(mode=0o755)
+        (variant_replay / "qa").mkdir(mode=0o750)
+        lab, row, receipts = _startup_lab(variant_dir, variant_replay, "claude-cloud", private)
+
+        if variant == "faulty":
+            wrong_attempt = json.loads(receipts["boot"]) | {
+                "attempt": row.attempt + 1,
+                "extra": f"{_CANARY}:{STREAM_SECRET}",
+            }
+            lab.storage.objects[_first_live_key(row.runner, "startup/boot.json")] = json.dumps(wrong_attempt).encode()
+            lab.storage.objects[_first_live_key(row.runner, "startup/checkout.json")] = (
+                f"{{{_CANARY} {STREAM_SECRET}".encode()
+            )
+            lab.storage.objects[_first_live_key(row.runner, "startup/checkout-start.json")] = (
+                f"{_CANARY}-{STREAM_SECRET}-".encode() + b"x" * STARTUP_RECEIPT_CAP
+            )
+            ready_key = _first_live_key(row.runner, "startup/ready.json")
+            lab.storage.objects[ready_key] = receipts["ready"]
+            lab.storage.objects[_first_live_key(row.runner, f"startup/{_CANARY}.json")] = (
+                f"{_CANARY} {STREAM_SECRET}".encode()
+            )
+            orig_fetch = lab.storage.fetch
+
+            def failing_ready_fetch(key: str, dest: Path, cap: int) -> bool:
+                if key == ready_key:
+                    raise StorageError(
+                        f"fetch {key}: https://store.example/{_CANARY}?sig={SIGNATURE} {tmp_path} {STREAM_SECRET}"
+                    )
+                return orig_fetch(key, dest, cap)
+
+            with monkeypatch.context() as transport:
+                transport.setattr(lab.storage, "fetch", failing_ready_fetch)
+                lab.worker.stream_activity()
+            if private:
+                assert _observation(lab, row).counts == Counter({"rejected": 3, "fetch-failed": 1})
+
+            lab.storage.objects[_first_live_key(row.runner, "s-1.json")] = note("s-1", f"{_CANARY} {STREAM_SECRET}")
+            lab.storage.objects[_first_live_key(row.runner, "s-1.png")] = png()
+            _private_poll(lab, row.started_at + 30)
+            assert _saved_startup(lab, row).reached == Milestone.CHECKPOINT
+        else:
+            lab.worker.stream_activity()
+
+        lab.silent.discard((0, 1))
+        lab.tick(2)
+
+        folder = lane_dir(lab.root, REPO, "784", row.run_id, 1)
+        manifest_raw = (folder / MANIFEST_NAME).read_text()
+        manifest = json.loads(manifest_raw)
+        assert manifest["mismatches"] == []
+        assert "startup" not in manifest_raw
+        assert _CANARY not in manifest_raw and STREAM_SECRET not in manifest_raw
+        file_hashes = {item["path"]: item["sha256"] for item in manifest["files"]}
+
+        _sweep_startup_run(lab, row)
+        retention_lines = [line for line in lab.logs if "qa retention:" in line]
+
+        progress_root = lab.run.queue.path.parent / "qa-progress"
+        progress_files = sorted(path for path in progress_root.rglob("*") if path.is_file())
+        assert progress_files
+        for path in progress_files:
+            raw = path.read_text(encoding="utf-8")
+            payload = json.loads(raw)
+            assert isinstance(payload, dict), path
+            parts = path.relative_to(progress_root).parts
+            if len(parts) == 1:
+                assert set(payload) <= timeline_keys, (path, set(payload) - timeline_keys)
+            elif parts[0] == "observation":
+                assert set(payload) <= observation_keys, (path, set(payload) - observation_keys)
+                assert set(payload["counts"]) <= qa_lane_progress.OBSERVATION_COUNT_KEYS
+                assert all(set(gap) == qa_lane_progress.OBSERVATION_GAP_KEYS for gap in payload["gaps"])
+                if isinstance(payload["quiet"], list):
+                    assert all(set(item) == qa_lane_progress.OBSERVATION_QUIET_KEYS for item in payload["quiet"])
+                if "final" in payload:
+                    assert set(payload["final"]) == qa_lane_progress.OBSERVATION_FINAL_KEYS
+            elif parts[0] == "heartbeat":
+                assert set(payload) <= heartbeat_keys, (path, set(payload) - heartbeat_keys)
+                assert set(payload["counts"]) <= qa_lane_progress.HEARTBEAT_COUNT_KEYS
+                if payload["last_read"] is not None:
+                    assert set(payload["last_read"]) == qa_lane_progress.HEARTBEAT_LAST_READ_KEYS
+            elif parts[0] == "build":
+                assert set(payload) <= build_keys, (path, set(payload) - build_keys)
+            elif parts[0] == "late":
+                assert set(payload) <= late_keys, (path, set(payload) - late_keys)
+            else:
+                pytest.fail(f"unexpected progress artifact: {path}")
+            for forbidden in (
+                _CANARY, STREAM_SECRET, SIGNATURE, "http", "store.example",
+                STARTUP_DIR, LIVE_DIR, "ready.json", "boot.json", "s-1.json", str(tmp_path),
+            ):
+                assert forbidden not in raw, (path, forbidden)
+
+        assert_no_signed_link(lab)
+        surfaces = [
+            *lab.logs,
+            *(str(value) for (value,) in lab.run.rows("SELECT detail FROM job_events") if value is not None),
+            *(
+                str(value)
+                for row_vals in lab.run.rows("SELECT reason, result FROM qa_lanes")
+                for value in row_vals
+                if value is not None
+            ),
+            *(body for _, body in lab.posted.values()),
+        ]
+        for forbidden in (_CANARY, STREAM_SECRET, SIGNATURE, "https://store.example", str(tmp_path)):
+            assert [text for text in surfaces if forbidden in text] == [], (variant, forbidden)
+
+        return lab.header()["result"], lab.lanes(), file_hashes, retention_lines
+
+    control_header, control_lanes, control_hashes, control_retention = run_variant("control")
+    faulty_header, faulty_lanes, faulty_hashes, faulty_retention = run_variant("faulty")
+
+    assert control_header == faulty_header == "PASS"
+    assert control_lanes == faulty_lanes
+    assert control_hashes == faulty_hashes and control_hashes
+    assert control_retention == faulty_retention == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
 def test_repeated_finalization_across_restart_keeps_first_final(
     tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

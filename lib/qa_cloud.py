@@ -2503,7 +2503,7 @@ class QaWorker:
                     replayed = recovered = False
                     continue
             try:
-                lane, links = self._lane(plan, row, runner)
+                lane, links, startup_omitted = self._lane(plan, row, runner)
                 self._attribute_build(row, build_role)
                 launched = self._trial_launch(plan, row, lane) if self._is_trial(runner) else (
                     self.runners[runner].launch(lane)
@@ -2630,7 +2630,7 @@ class QaWorker:
             adopted = recovered if launched.adopted is None else launched.adopted
             if recovered and not adopted:
                 self._attribute_build(row, "launch")
-            startup = "unknown" if adopted else _startup_observation(runner, links)
+            startup = "unknown" if adopted else _startup_observation(runner, links, omitted_for_cap=startup_omitted)
             self._progress(row, startup_offer=startup)
             offer = "unknown" if adopted else _heartbeat_offer(runner, links)
             self._save_observation(row, lambda recorder, attempt: recorder.record_heartbeat_offer(attempt, offer))
@@ -2836,7 +2836,7 @@ class QaWorker:
             )
         return brief
 
-    def _lane(self, plan: RunPlan, row: LaneRow, runner: str) -> tuple[Lane, LaneLinks]:
+    def _lane(self, plan: RunPlan, row: LaneRow, runner: str) -> tuple[Lane, LaneLinks, bool]:
         exploration = qa_exploration.config(plan.detail.exploration)
         scenarios, manifest, offer = self._lane_inputs(plan, row, runner, exploration)
         links = links_for_lane(
@@ -2875,12 +2875,15 @@ class QaWorker:
             config = next(item for item in plan.qa.runners if item.name == runner)
             environment, model = config.environment, config.model
         brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
+        startup_omitted = False
         if runner == CLAUDE_CLOUD_RUNNER:
             for fallback in ({"heartbeat": None}, {"heartbeat": None, "startup": ()}):
                 try:
                     check_brief(brief)
                     break
                 except BriefTooLarge:
+                    if "startup" in fallback and links.startup:
+                        startup_omitted = True
                     links = replace(links, **fallback)
                     facts = replace(facts, links=links)
                     brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
@@ -2893,7 +2896,7 @@ class QaWorker:
             model=model,
             commits=tuple(dict.fromkeys(sha for sha in (facts.commit, facts.base_commit) if sha)),
             model_params=params,
-        ), links
+        ), links, startup_omitted
 
     def _watch(self, plan: RunPlan, row: LaneRow, pending: list[tuple[LaneRow, _Close | None]]) -> None:
         if row.lane_id not in self._build_observed:
@@ -4249,7 +4252,7 @@ class QaWorker:
                 if agent_id is None:
                     return True
             if agent_id is None:
-                lane, links = self._lane(self._plan(job), row, row.runner)
+                lane, links, _ = self._lane(self._plan(job), row, row.runner)
                 try:
                     launched = runner.launch(lane)
                 except BriefTooLarge:
@@ -5472,10 +5475,12 @@ def _unconfirmed_timeout_stop(reason: str | None) -> str | None:
     return reason.removeprefix(TIMEOUT_STOP_UNCONFIRMED_PREFIX)
 
 
-def _startup_observation(runner: str, links: LaneLinks) -> StartupOffer:
+def _startup_observation(runner: str, links: LaneLinks, *, omitted_for_cap: bool = False) -> StartupOffer:
     if runner == LOCAL_DOCKER_RUNNER:
         return "not-offered"
-    return "requested" if links.startup else "omitted:argument-cap"
+    if links.startup:
+        return "requested"
+    return "omitted:argument-cap" if omitted_for_cap else "not-offered"
 
 
 def _heartbeat_offer(runner: str, links: LaneLinks) -> HeartbeatOffer:
