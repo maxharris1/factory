@@ -850,6 +850,9 @@ class FinalProbe:
         if self.outcome not in get_args(FinalOutcome):
             raise ValueError("invalid final outcome")
 
+    def allows_retry(self, at: float) -> bool:
+        return self.outcome in ("unfinished", "not-read") and at >= self.at
+
 
 @dataclass(frozen=True)
 class ObservationRecord:
@@ -994,18 +997,11 @@ def with_final(record: ObservationRecord, at: float, outcome: FinalOutcome) -> O
     return replace(record, final=FinalProbe(at, outcome))
 
 
-_UNCONFIRMED_FINAL_OUTCOMES: frozenset[FinalOutcome] = frozenset({"unfinished", "not-read"})
-
-
 def settle_final(record: ObservationRecord, at: float, outcome: FinalOutcome) -> ObservationRecord:
     """Keep the first confirmed final; only a same-or-later probe may replace an unconfirmed one."""
     candidate = FinalProbe(at, outcome)
     existing = record.final
-    if existing is not None and (
-        candidate.at < existing.at
-        or existing.outcome not in _UNCONFIRMED_FINAL_OUTCOMES
-        or candidate == existing
-    ):
+    if existing is not None and (not existing.allows_retry(candidate.at) or candidate == existing):
         return record
     return replace(record, final=candidate)
 
@@ -1461,8 +1457,10 @@ class ProgressRecorder:
     def observation_path(self, attempt: Attempt) -> Path:
         return self.root / "observation" / self.path_for(attempt).name
 
-    def load_observation(self, attempt: Attempt) -> ObservationRecord:
+    def load_observation(self, attempt: Attempt, *, strict: bool = False) -> ObservationRecord:
         record = self._read_observation(attempt)
+        if strict and record is None:
+            raise ValueError("unreadable observation history")
         return _not_recorded_observation(attempt) if record is None else record
 
     def _read_observation(self, attempt: Attempt) -> ObservationRecord | None:

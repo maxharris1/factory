@@ -100,6 +100,17 @@ and how a failed observation is reproduced. Rehearsals earn no production credit
   that attempt. A missing heartbeat leaves the start unconfirmed unless other
   evidence establishes it. [Rendered command tests](../tests/test_qa_brief.py)
   cover lost receipts and heartbeat failures.
+  The [worker](../lib/qa_cloud.py) saves the startup receipt offer with the
+  attempt. After a restart, the stall line reads local progress to distinguish
+  an intentional omission from an empty or failed private probe. The worker
+  records progress write failures as `qa-progress-error` job events for the
+  affected lane attempt. Even after a restart,
+  the [bucket sweep](../tests/test_qa_cloud.py) reports incomplete records for
+  accepted cloud attempts as `qa-retention-incomplete` and deletes the hosted
+  objects on schedule. The local timeline survives deletion. Any remaining
+  activity polls finish without reading the deleted objects.
+  A confirmed private final probe fixes the observation cutoff even if the
+  worker must retry the database update that closes the lane.
   In private mode, [poll diagnostics](../docs/architecture/qa.md#reading-observation-gaps-privately)
   track missed reads separately from milestones. A fresh read can close an
   attempt's gap even when the observer remains unavailable. [Recovery tests](../tests/test_qa_cloud.py)

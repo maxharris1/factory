@@ -26,7 +26,7 @@ import zlib
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -69,8 +69,8 @@ from lib.qa_evidence import (
 )
 from lib.qa_lane_progress import (
     BRIEF_REFUSED, POLL_MISSED, Attempt, BuildRole, ClosingStatus, FinalOutcome, HeartbeatOffer, HeartbeatRead,
-    LaneProgress, LaunchFailureClass, Milestone, ProgressRecorder, ProviderState, ReadTally, StopReply, diagnose,
-    last_evidence_at, provider_state, start_class,
+    LaneProgress, LaunchFailureClass, Milestone, ObservationRecord, ProgressRecorder, ProviderState, ReadTally,
+    StartupOffer, StopReply, diagnose, last_evidence_at, provider_state, start_class, startup_evidence,
 )
 from lib.qa_runner_policy import MIXED_POLICY_SCHEME, mixed_lane, parse_assignment_record
 from lib.qa_runners import (
@@ -144,7 +144,6 @@ BUCKET_BACKOFF_SECONDS = 900
 BUCKET_DELETES_PER_TICK = 20
 DEFAULT_MAX_CLOUD_LANES = 10
 LOCAL_DOCKER_RUNNER = "local-docker"
-StartupObservation = Literal["requested", "omitted:argument-cap", "not-offered", "unknown"]
 ExplorationStage = Literal["requested", "eligible", "offered", "executed", "reset-confirmed"]
 _POST_BOOT_RUNNERS = frozenset({"claude-cloud", "cursor-cloud"})
 _MEASUREMENT_RECORD = "exploration/measurement.json"
@@ -1782,8 +1781,7 @@ class QaWorker:
     _progress_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _closing: dict[str, float] = field(default_factory=dict, init=False, repr=False)
     _closing_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
-    _progress_errors: set[str] = field(default_factory=set, init=False, repr=False)
-    _startup: dict[str, StartupObservation] = field(default_factory=dict, init=False, repr=False)
+    _progress_errors: dict[str, bool] = field(default_factory=dict, init=False, repr=False)
     _usage_limited_until: dict[str, float] = field(default_factory=dict, init=False, repr=False)
     trial: TrialApproval | None = None
     _trial_refused: dict[str, str] = field(default_factory=dict, init=False, repr=False)
@@ -1796,10 +1794,18 @@ class QaWorker:
         with self.queue.connect() as connection:
             ensure_qa_lanes(connection)
 
-    def _note_progress_error(self, row: LaneRow, exc: Exception) -> None:
+    def _note_progress_error(self, row: LaneRow, exc: Exception, *, persist: bool = True) -> None:
         if row.lane_id not in self._progress_errors:
-            self._progress_errors.add(row.lane_id)
+            self._progress_errors[row.lane_id] = False
             self.log(f"qa progress: {type(exc).__name__}")
+        if not persist or self._progress_errors[row.lane_id] or not isinstance(self.progress, ProgressRecorder):
+            return
+        try:
+            with _connect_bounded(self.queue) as connection:
+                recorded = record_job_event(connection, row.job_id, "qa-progress-error", row.lane_id, self.queue.now())
+            self._progress_errors[row.lane_id] = recorded
+        except sqlite3.Error:
+            self.log("qa progress: could not persist retention error")
 
     def _attribute_build(self, row: LaneRow, role: BuildRole) -> None:
         recorder = self.progress
@@ -1836,7 +1842,7 @@ class QaWorker:
             reply = reader(row.agent_id)
         except Exception as exc:
             with self._progress_lock:
-                self._note_progress_error(row, exc)
+                self._note_progress_error(row, exc, persist=False)
             return None
         return reply if isinstance(reply, StopReply) else None
 
@@ -1852,7 +1858,7 @@ class QaWorker:
         *, unavailable: bool = False, pool_member: str | None = None,
         stop_reply: StopReply | None = None, stop_reply_repeat: bool = False,
         launch_failure: LaunchFailureClass | None = None, provider: ProviderState | None = None,
-        heartbeat: Heartbeat | None = None,
+        heartbeat: Heartbeat | None = None, startup_offer: StartupOffer | None = None,
     ) -> LaneProgress | None:
         recorder = self.progress
         if row.runner == LOCAL_DOCKER_RUNNER or recorder is None or isinstance(recorder, _ProgressDefault):
@@ -1872,6 +1878,11 @@ class QaWorker:
                         attempt, stop_reply, repeat=stop_reply_repeat, activity_observable=observable,
                         observer=observer, launch_called_at=row.launch_called_at,
                         started_at=row.started_at, agent_id=row.agent_id,
+                    )
+                elif startup_offer is not None:
+                    result = recorder.record_startup_offer(
+                        attempt, startup_offer, activity_observable=observable, observer=observer,
+                        launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
                     )
                 elif heartbeat is not None:
                     result = recorder.record_heartbeat(
@@ -1907,6 +1918,16 @@ class QaWorker:
                 self._note_progress_error(row, exc)
                 return None
 
+    def _load_observation(self, row: LaneRow) -> ObservationRecord | None:
+        if self._progress_only() and isinstance(self.progress, ProgressRecorder):
+            with self._progress_lock:
+                try:
+                    attempt = Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
+                    return self.progress.load_observation(attempt, strict=True)
+                except Exception as exc:
+                    self._note_progress_error(row, exc)
+        return None
+
     def _log_stall(self, row: LaneRow) -> None:
         progress = self._progress(row)
         if progress is None or progress.reached is None:
@@ -1918,8 +1939,8 @@ class QaWorker:
         )
         evidence = last_evidence_at(progress)
         intervals += f" start={start_class(progress)} last_evidence={'unknown' if evidence is None else _utc(evidence)}"
-        if row.lane_id in self._startup:
-            intervals += f" startup={self._startup[row.lane_id]}"
+        observation = self._load_observation(row)
+        intervals += f" evidence={startup_evidence(progress, observation)} startup={progress.startup_offer}"
         self.log(
             f"qa lane {row.lane_no} of {row.run_id} attempt {row.attempt}: stalled at {diagnosis.stage}; {intervals}"
         )
@@ -1997,6 +2018,43 @@ class QaWorker:
                     self._skips_logged.add((run_id, reason))
                     self.log(f"qa recycle {repo}: skipped run {run_id}: {reason}")
 
+    def _check_retention(self, run_id: str, now: float) -> bool:
+        recorder = self.progress
+        if not isinstance(recorder, ProgressRecorder):
+            return True
+        incomplete = []
+        with self.queue.connect() as connection:
+            lanes = connection.execute(
+                """
+                SELECT lane_id, lane_no, attempt, runner, job_id, EXISTS (
+                    SELECT 1 FROM job_events e
+                    WHERE e.job_id = l.job_id AND e.event = 'qa-progress-error' AND e.detail = l.lane_id
+                ) FROM qa_lanes l
+                WHERE run_id = ? AND runner IN (?, ?) AND agent_id IS NOT NULL
+                """,
+                (run_id, CLAUDE_CLOUD_RUNNER, CURSOR_CLOUD_RUNNER),
+            ).fetchall()
+        for lane_id, lane_no, number, runner, job_id, failed in lanes:
+            attempt = Attempt(lane_id, run_id, number, runner)
+            try:
+                with self._progress_lock:
+                    retained = (
+                        not failed
+                        and lane_id not in self._progress_errors
+                        and recorder.retention(attempt) == "complete"
+                    )
+            except Exception:
+                retained = False
+            if not retained:
+                detail = f"lane {lane_no} attempt {number}"
+                self.log(f"qa retention: run {run_id} {detail} incomplete")
+                incomplete.append((job_id, detail))
+        if incomplete:
+            with self.queue.connect() as connection:
+                for job_id, detail in incomplete:
+                    record_job_event(connection, job_id, "qa-retention-incomplete", detail, now)
+        return not incomplete
+
     def sweep_bucket(self) -> None:
         if self.storage is None:
             return
@@ -2026,12 +2084,20 @@ class QaWorker:
                         (repo, BUCKET_DELETES_PER_TICK),
                     ).fetchall()
                 for run_id, job_repo in rows:
+                    try:
+                        retained = self._check_retention(run_id, now)
+                    except sqlite3.Error:
+                        retained = False
+                        self.log(f"qa retention: run {run_id} incomplete, database unavailable")
                     count = self.storage(repo).delete_prefix(run_prefix(job_repo, run_id))
                     with self.queue.connect() as connection:
                         connection.execute(
                             "UPDATE qa_runs SET bucket_deleted_at = ? WHERE run_id = ?", (self.queue.now(), run_id)
                         )
-                    self.log(f"qa bucket {repo}: deleted run {run_id} ({count} objects)")
+                    if retained:
+                        self.log(f"qa bucket {repo}: deleted run {run_id} ({count} objects)")
+                    else:
+                        self.log(f"qa bucket {repo}: removed {count} objects for run {run_id}, retention incomplete")
             except Exception as exc:
                 text = str(exc) if isinstance(exc, StorageError) else type(exc).__name__
                 where = "" if run_id is None else f"run {run_id} "
@@ -2564,7 +2630,8 @@ class QaWorker:
             adopted = recovered if launched.adopted is None else launched.adopted
             if recovered and not adopted:
                 self._attribute_build(row, "launch")
-            self._startup[row.lane_id] = startup = "unknown" if adopted else _startup_observation(runner, links)
+            startup = "unknown" if adopted else _startup_observation(runner, links)
+            self._progress(row, startup_offer=startup)
             offer = "unknown" if adopted else _heartbeat_offer(runner, links)
             self._save_observation(row, lambda recorder, attempt: recorder.record_heartbeat_offer(attempt, offer))
             if startup == "omitted:argument-cap":
@@ -2896,8 +2963,10 @@ class QaWorker:
         self._record_stop_reply(row, before, self._read_stop_reply(row))
         return True
 
-    def _read_heartbeat(self, row: LaneRow, repo: str) -> None:
+    def _read_heartbeat(self, row: LaneRow, repo: str, *, streaming: bool = False) -> None:
         if row.runner != CLAUDE_CLOUD_RUNNER:
+            return
+        if not streaming and _in_final_intake(row.reason) and self._final_cutoff(row, self.queue.now()) is not None:
             return
         key = f"{lane_prefix(repo, row.run_id, row.lane_no)}{HEARTBEAT_DIR}attempt-{row.attempt}.txt"
         heartbeat = None
@@ -2908,10 +2977,13 @@ class QaWorker:
         else:
             heartbeat = parse_heartbeat(data, run_id=row.run_id, lane=row.lane_no, attempt=row.attempt)
             outcome = "absent" if data is None else "rejected" if heartbeat is None else "valid"
-        now = self.queue.now()
-        self._save_observation(row, lambda recorder, attempt: recorder.record_heartbeat_read(attempt, now, outcome))
-        if heartbeat is not None:
-            self._progress(row, heartbeat=heartbeat)
+        with self._closing_lock if streaming else nullcontext():
+            if streaming and self._closed_at(row) is not None:
+                return
+            now = self.queue.now()
+            self._save_observation(row, lambda recorder, attempt: recorder.record_heartbeat_read(attempt, now, outcome))
+            if heartbeat is not None:
+                self._progress(row, heartbeat=heartbeat)
 
     def _note_provider_state(self, row: LaneRow) -> None:
         if row.runner == LOCAL_DOCKER_RUNNER:
@@ -3101,6 +3173,14 @@ class QaWorker:
     def _observes_final_checkpoint(self, runner: str) -> bool:
         return self.progress is not None and self._gets_checkpoints(runner)
 
+    def _final_cutoff(self, row: LaneRow, observed_at: float) -> float | None:
+        """A private probe can reach disk before the lane close commits."""
+        observation = self._load_observation(row)
+        final = observation.final if observation else None
+        if final is not None and not final.allows_retry(observed_at):
+            return final.at
+        return None
+
     def _observe_final(self, pending: list[tuple[LaneRow, str]], observed_at: float) -> None:
         deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT
         probes: dict[str, tuple[threading.Thread, _FinalProbe]] = {}
@@ -3154,7 +3234,16 @@ class QaWorker:
                 final.in_time = time.monotonic() <= deadline
                 final.future.set_result(observation)
 
+        started: list[tuple[LaneRow, bool]] = []
         for row, repo in pending:
+            if row.lane_id not in self._closing and self._closed_at(row) is not None:
+                continue
+            history = self._load_observation(row)
+            if history is not None and history.final is not None and not history.final.allows_retry(observed_at):
+                continue
+            if private and history is None and _in_final_intake(row.reason):
+                continue
+            started.append((row, history is not None))
             try:
                 final = _FinalProbe()
                 thread = threading.Thread(target=probe, args=(row, repo, final), daemon=True)
@@ -3162,7 +3251,7 @@ class QaWorker:
             except Exception:
                 continue
             probes[row.lane_id] = thread, final
-        for row, _ in pending:
+        for row, writable in started:
             milestones, failed = [], True
             outcome: FinalOutcome | None = "not-read"
             self._late_probes.pop(row.lane_id, None)
@@ -3184,7 +3273,7 @@ class QaWorker:
             if not milestones and not failed:
                 milestones = [Milestone.RUNNER_ACCEPTED]
             self._record_milestones(row, milestones, failed, observed_at)
-            if outcome is not None:
+            if writable and outcome is not None:
                 self._save_observation(
                     row, lambda recorder, attempt: recorder.record_final(attempt, observed_at, outcome),
                 )
@@ -3254,9 +3343,15 @@ class QaWorker:
             return self._closing[row.lane_id]
         with self.queue.connect() as connection:
             found = connection.execute(
-                "SELECT state, finished_at FROM qa_lanes WHERE lane_id = ?", (row.lane_id,)
+                "SELECT state, finished_at, reason FROM qa_lanes WHERE lane_id = ?", (row.lane_id,)
             ).fetchone()
-        return None if found is None or found["state"] in OPEN else found["finished_at"]
+        if found is None:
+            return None
+        if found["state"] not in OPEN:
+            return found["finished_at"]
+        if _in_final_intake(found["reason"]):
+            return self._final_cutoff(row, self.queue.now())
+        return None
 
     def _live_milestones(
         self, row: LaneRow, storage: Storage, keys: _LiveKeys, reached: Milestone | None, *,
@@ -3329,7 +3424,8 @@ class QaWorker:
                     stage = "read-owed"
                     owed = connection.execute(
                         f"""
-                        SELECT l.*, j.repo AS repo FROM qa_lanes l JOIN jobs j ON j.id = l.job_id
+                        SELECT l.*, j.repo AS repo, r.bucket_deleted_at FROM qa_lanes l JOIN jobs j ON j.id = l.job_id
+                        LEFT JOIN qa_runs r ON r.run_id = l.run_id
                         WHERE l.activity_polls > 0 OR (l.activity_polls = 0 AND l.state NOT IN ({open_lanes}))
                         ORDER BY l.started_at, l.lane_id
                         """
@@ -3349,12 +3445,16 @@ class QaWorker:
                 f"after {missed} missed since {_utc(since)}"
             )
         for item in owed:
-            self._drain(LaneRow.of(item), item["repo"], item["activity_polls"])
+            self._drain(
+                LaneRow.of(item), item["repo"], item["activity_polls"], swept=item["bucket_deleted_at"] is not None,
+            )
 
     def _miss_poll(self, stage: str, exc: Exception, unobserved: list[LaneRow]) -> None:
         now = self.queue.now()
         attempts = {row.lane_id: row for row in unobserved}
         for row in attempts.values():
+            if self._final_cutoff(row, now) is not None:
+                continue
             self._note_read(row, POLL_MISSED)
             self._progress(row, unavailable=True)
         if self._poll_gap is not None:
@@ -3366,7 +3466,7 @@ class QaWorker:
         scope = f"{len(attempts)} attempt{'s' * (len(attempts) != 1)}" if attempts else "attempt unknown"
         self.log(f"qa activity streams: poll missed at {_utc(now)} (stage {stage}, {failure}); {scope} unobserved")
 
-    def _drain(self, row: LaneRow, repo: str, owed: int) -> None:
+    def _drain(self, row: LaneRow, repo: str, owed: int, swept: bool) -> None:
         closed = row.state not in OPEN
         activity: Callable[[str], list[ActivityEntry]] | None = getattr(
             self.runners.get(row.runner), "activity", None
@@ -3376,14 +3476,17 @@ class QaWorker:
         )
         times = max(owed, 1) if closed else owed
         try:
-            if target.refused is not None or not self._streams_activity(row.runner):
+            if swept:
+                polled, whole = times, True
+            elif target.refused is not None or not self._streams_activity(row.runner):
                 if target.refused is not None:
                     self._note(row, f"replay log off ({target.refused})")
                 self._progress(row, unavailable=True)
                 polled, whole = times, True
             else:
                 polled, whole = self._poll(row, repo, target, activity, times)
-                self._read_heartbeat(row, repo)
+                if not closed:
+                    self._read_heartbeat(row, repo, streaming=True)
             finish = closed and polled > 0 and whole
             if finish:
                 self._end_stream(row)
@@ -5359,13 +5462,17 @@ def _scenario(item: Mapping) -> Scenario:
     )
 
 
+def _in_final_intake(reason: str | None) -> bool:
+    return reason in FINAL_INTAKE or _unconfirmed_timeout_stop(reason) is not None
+
+
 def _unconfirmed_timeout_stop(reason: str | None) -> str | None:
     if reason is None or not reason.startswith(TIMEOUT_STOP_UNCONFIRMED_PREFIX):
         return None
     return reason.removeprefix(TIMEOUT_STOP_UNCONFIRMED_PREFIX)
 
 
-def _startup_observation(runner: str, links: LaneLinks) -> StartupObservation:
+def _startup_observation(runner: str, links: LaneLinks) -> StartupOffer:
     if runner == LOCAL_DOCKER_RUNNER:
         return "not-offered"
     return "requested" if links.startup else "omitted:argument-cap"

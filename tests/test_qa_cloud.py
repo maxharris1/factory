@@ -2875,6 +2875,274 @@ def test_startup_ready_at_timeout(tmp_path: Path, replay_root: Path, private: bo
     assert lab.header()["result"] == "BLOCKED"
 
 
+def _sweep_startup_run(lab: Lab, row: LaneRow) -> None:
+    with lab.run.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, started_at)"
+            " VALUES (?, ?, '784', ?, 1, 'full', ?, 'primary', ?, 'reported', ?)",
+            (row.run_id, REPO.lower(), HEAD_A, row.runner, row.job_id, row.started_at),
+        )
+    ticket_state(lab, "784", "merged")
+    assert run_objects(lab, row.run_id)
+    lab.worker.sweep_bucket()
+    assert not run_objects(lab, row.run_id)
+    assert bucket_deleted(lab) == {row.run_id: True}
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+def test_startup_facts_survive_timeout_sweep_and_restart(
+    tmp_path: Path, replay_root: Path, private: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab, row, receipts = _startup_lab(tmp_path, replay_root, "claude-cloud", private)
+    assert _saved_startup(lab, row).startup_offer == "requested"
+    lab.storage.objects[_first_live_key(row.runner, "startup/boot.json")] = receipts["boot"]
+    lab.worker.stream_activity()
+    lab.storage.objects[_first_live_key(row.runner, "startup/ready.json")] = receipts["ready"]
+    lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, f"{int(row.started_at) + 5} started")
+    deadline = row.started_at + 300
+    _poll_at(lab, deadline)
+    assert lab.lanes()[0][3:5] == _CLOSES["timeout"]
+    before = _saved_startup(lab, row)
+    assert before.observed[Milestone.BOOT_STARTED] == row.started_at + 30
+    assert before.observed[Milestone.APP_READY] == deadline
+    if private:
+        heartbeat = _heartbeat_record(lab, row)
+        final = _observation(lab, row).final
+        assert heartbeat.last_read == qa_lane_progress.HeartbeatLastRead(deadline, "valid")
+        assert final == qa_lane_progress.FinalProbe(deadline, "new-receipt")
+    _sweep_startup_run(lab, row)
+    assert not any("qa retention:" in line for line in lab.logs)
+
+    def unexpected_read(*args: object, **kwargs: object) -> NoReturn:
+        pytest.fail("read storage after prefix deletion")
+
+    for method in ("list_keys", "list_objects", "fetch"):
+        monkeypatch.setattr(lab.storage, method, unexpected_read)
+    _restart(lab)
+    lab.run.now[0] = deadline + 60
+    lab.worker.stream_activity()
+    assert lab.run.rows("SELECT activity_polls FROM qa_lanes") == [(qa_cloud.REPLAY_FINISHED,)]
+    saved = _saved_startup(lab, row)
+    assert saved.observed == before.observed
+    assert saved.startup_offer == "requested"
+    if private:
+        assert _heartbeat_record(lab, row) == heartbeat
+        assert _observation(lab, row).final == final
+    lab.worker._log_stall(row)
+    assert lab.logs[-1].endswith(" evidence=confirmed startup=requested")
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("failed", [False, True], ids=["empty", "unreadable"])
+def test_startup_absence_from_saved_final_probe(
+    tmp_path: Path, replay_root: Path, failed: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab, row, _ = _heartbeat_lab(tmp_path, replay_root)
+    if failed:
+        def unavailable(prefix: str) -> NoReturn:
+            raise StorageError(STREAM_SECRET)
+
+        monkeypatch.setattr(lab.storage, "list_keys", unavailable)
+    _poll_at(lab, row.started_at + 300)
+    _restart(lab)
+    lab.worker._log_stall(row)
+    expected = "unreadable" if failed else "read-empty"
+    assert lab.logs[-1].endswith(f" evidence={expected} startup=requested")
+    assert STREAM_SECRET not in str(lab.logs)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_repeated_finalization_across_restart_keeps_first_final(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab, row, receipts = _heartbeat_lab(tmp_path, replay_root)
+    lab.storage.objects[_first_live_key(row.runner, "startup/ready.json")] = receipts["ready"]
+    deadline = row.started_at + 300
+    lab.run.now[0] = deadline
+    lab.worker._observe_final([(row, REPO)], deadline)
+    before = _saved_startup(lab, row)
+    assert before.reached == Milestone.APP_READY
+    final = qa_lane_progress.FinalProbe(deadline, "new-receipt")
+    assert _observation(lab, row).final == final
+    _restart(lab)
+    lab.worker._observe_final([(row, REPO)], deadline - 10)
+    assert _observation(lab, row).final == final
+    lab.run.now[0] = deadline + 10
+    with monkeypatch.context() as fault:
+        fault.setattr(qa_cloud, "TELEMETRY_FINISH_TIMEOUT", 0)
+        lab.worker._observe_final([(row, REPO)], deadline + 10)
+    assert _saved_startup(lab, row) == before
+    assert row.lane_id not in lab.worker._late_probes
+    assert _observation(lab, row).final == final
+    milestone = _put_progress(lab, row.runner, receipts, "receipt")
+    lab.worker.tick()
+    assert lab.lanes()[0][3:5] == _CLOSES["timeout"]
+    lab.worker._save_observation(
+        row, lambda recorder, attempt: recorder.record_heartbeat_read(attempt, deadline - 5, "read-failed"),
+    )
+    assert _heartbeat_record(lab, row).last_read == qa_lane_progress.HeartbeatLastRead(deadline + 10, "absent")
+    lab.worker._progress(row, Milestone.BOOT_STARTED, deadline - 5)
+    lab.run.now[0] = deadline + 30
+    _restart(lab)
+    lab.worker.stream_activity()
+    recorder = qa_lane_progress.ProgressRecorder(tmp_path / "qa-progress")
+    assert recorder.load_late(before.attempt) == {
+        milestone: qa_lane_progress.LateObservation(deadline + 30, "unrecorded"),
+    }
+    lab.worker._observe_final([(row, REPO)], deadline - 1)
+    assert _saved_startup(lab, row).observed == before.observed
+    assert _observation(lab, row).final == final
+    other = replace(row, attempt=row.attempt + 1)
+    assert _saved_startup(lab, other).startup_offer == "unknown"
+    assert not _saved_startup(lab, other).observed
+    assert _observation(lab, other).final is None
+    assert _heartbeat_record(lab, other).last_read is None
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("retry", ["receipt", "timeout", "owed-poll", "missed-poll", "heartbeat"])
+def test_confirmed_final_survives_failed_close(
+    tmp_path: Path, replay_root: Path, retry: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab, row, receipts = _heartbeat_lab(tmp_path, replay_root)
+    deadline = row.started_at + 300
+
+    def locked(*args: object, **kwargs: object) -> NoReturn:
+        raise sqlite3.OperationalError("locked")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(lab.worker, "_close", locked)
+        _poll_at(lab, deadline)
+    assert lab.lanes()[0][3:5] == ("running", "timeout-no-result-intake")
+    final = qa_lane_progress.FinalProbe(deadline, "no-new-receipt")
+    assert _observation(lab, row).final == final
+    before = _saved_startup(lab, row)
+    assert diagnose(before).stage == "accepted-without-checkpoint"
+    if retry in ("receipt", "owed-poll"):
+        lab.storage.objects[_first_live_key(row.runner, "startup/ready.json")] = receipts["ready"]
+    elif retry == "heartbeat":
+        lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, f"{int(deadline) + 5} started")
+    elif retry == "timeout":
+        monkeypatch.setattr(qa_cloud, "TELEMETRY_FINISH_TIMEOUT", 0)
+    if retry in ("owed-poll", "missed-poll"):
+        lab.run.now[0] = deadline + 5
+        if retry == "missed-poll":
+            monkeypatch.setattr(telemetry, "ensure_table", locked)
+        lab.worker.stream_activity()
+    _restart(lab)
+    _poll_at(lab, deadline + 10)
+    assert lab.lanes()[0][3:5] == _CLOSES["timeout"]
+    assert _observation(lab, row).final == final
+    assert _saved_startup(lab, row) == before
+    assert _heartbeat_record(lab, row).last_read == qa_lane_progress.HeartbeatLastRead(deadline, "absent")
+    assert any("stalled at accepted-without-checkpoint" in line and "evidence=read-empty" in line for line in lab.logs)
+    if retry in ("receipt", "owed-poll"):
+        lab.worker.stream_activity()
+        assert Milestone.APP_READY in lab.worker.progress.load_late(before.attempt)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_unfinished_final_allows_only_same_or_later_retry(tmp_path: Path, replay_root: Path) -> None:
+    lab, row, receipts = _heartbeat_lab(tmp_path, replay_root)
+    deadline = row.started_at + 300
+    lab.worker.progress.record_final(_saved_startup(lab, row).attempt, deadline, "unfinished")
+    _restart(lab)
+    lab.storage.objects[_first_live_key(row.runner, "startup/ready.json")] = receipts["ready"]
+    lab.worker._observe_final([(row, REPO)], deadline - 1)
+    assert Milestone.APP_READY not in _saved_startup(lab, row).observed
+    _poll_at(lab, deadline)
+    assert _saved_startup(lab, row).observed[Milestone.APP_READY] == deadline
+    assert _observation(lab, row).final == qa_lane_progress.FinalProbe(deadline, "new-receipt")
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+def test_closed_stream_ignores_delayed_heartbeat(tmp_path: Path, replay_root: Path, private: bool) -> None:
+    lab, row, _ = _startup_lab(tmp_path, replay_root, "claude-cloud", private)
+    deadline = row.started_at + 300
+    _poll_at(lab, deadline)
+    before = _heartbeat_record(lab, row)
+    assert qa_lane_progress.start_class(_saved_startup(lab, row)) == "start-unconfirmed"
+    lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, f"{int(deadline) + 15} started")
+    lab.run.now[0] = deadline + 30
+    lab.worker.stream_activity()
+    assert _heartbeat_record(lab, row) == before
+    assert qa_lane_progress.start_class(_saved_startup(lab, row)) == "start-unconfirmed"
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_heartbeat_read_spanning_close_keeps_final_read(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab, row, _ = _heartbeat_lab(tmp_path, replay_root)
+    deadline = row.started_at + 300
+    fetch = lab.storage.fetch
+
+    def delayed(key: str, dest: Path, cap: int) -> bool:
+        if key == _heartbeat_key(row):
+            monkeypatch.setattr(lab.storage, "fetch", fetch)
+            _poll_at(lab, deadline)
+            lab.run.now[0] = deadline + 30
+            lab.storage.objects[key] = _heartbeat_body(row, f"{int(deadline) + 15} started")
+        return fetch(key, dest, cap)
+
+    monkeypatch.setattr(lab.storage, "fetch", delayed)
+    lab.worker.stream_activity()
+    assert lab.lanes()[0][3:5] == _CLOSES["timeout"]
+    assert _heartbeat_record(lab, row).last_read == qa_lane_progress.HeartbeatLastRead(deadline, "absent")
+    assert qa_lane_progress.start_class(_saved_startup(lab, row)) == "start-unconfirmed"
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("failure", [
+    "write", "write-local", "offer", "heartbeat", "milestone", "corrupt", "missing", "check",
+])
+def test_sweep_reports_incomplete_retention_and_still_deletes(
+    tmp_path: Path, replay_root: Path, failure: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write = qa_lane_progress.ProgressRecorder._write
+
+    def fail_write(path: Path, payload: dict[str, object]) -> Path:
+        if (
+            (failure.startswith("write") and "final" in payload)
+            or (failure == "offer" and "startup_offer" in payload)
+            or (failure == "heartbeat" and payload.get("last_read") is not None)
+            or (failure == "milestone" and payload.get("reached") == "APP_READY")
+        ):
+            raise OSError(f"{STREAM_SECRET} {path}")
+        return write(path, payload)
+
+    def unreadable(attempt: qa_lane_progress.Attempt) -> NoReturn:
+        raise OSError(STREAM_SECRET)
+
+    monkeypatch.setattr(qa_lane_progress.ProgressRecorder, "_write", staticmethod(fail_write))
+    lab, row, receipts = _heartbeat_lab(tmp_path, replay_root)
+    lab.storage.objects[_first_live_key(row.runner, "startup/ready.json")] = receipts["ready"]
+    recorder = lab.worker.progress
+    _poll_at(lab, row.started_at + 300)
+    assert lab.header()["result"] == "BLOCKED"
+    assert (_observation(lab, row).final is None) == failure.startswith("write")
+    if failure in ("corrupt", "missing"):
+        attempt = _saved_startup(lab, row).attempt
+        if failure == "corrupt":
+            recorder.observation_path(attempt).write_text(STREAM_SECRET)
+        else:
+            recorder.path_for(attempt).unlink()
+    if failure == "check":
+        monkeypatch.setattr(recorder, "retention", unreadable)
+    elif failure != "write-local":
+        _restart(lab)
+    _sweep_startup_run(lab, row)
+    assert [line for line in lab.logs if line.startswith("qa retention:")] == [
+        f"qa retention: run {row.run_id} lane 1 attempt 1 incomplete",
+    ]
+    assert lab.run.rows(
+        "SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-retention-incomplete'", row.job_id,
+    ) == [("lane 1 attempt 1",)]
+    assert not any("deleted run" in line or STREAM_SECRET in line or str(tmp_path) in line for line in lab.logs)
+
+
 @pytest.mark.parametrize("refused", [False, True], ids=["doctor", "boot-refused"])
 def test_startup_receipts_are_not_checkpoints_or_results(
     tmp_path: Path, replay_root: Path, refused: bool, monkeypatch: pytest.MonkeyPatch,
@@ -4335,6 +4603,11 @@ def test_brief_visibility_replay_omission_differs_from_missing_milestone(tmp_pat
         lab.tick(2)
         assert [row[3:5] for row in lab.lanes()] == [("gap", "ended-without-result")]
         stalls[ids] = _refusal_lines(lab)
+        if ids == 37:
+            _restart(lab)
+            [row] = lab.worker._lanes("run-784-claude-cloud")
+            lab.worker._log_stall(row)
+            assert lab.logs[-1].endswith(" evidence=omitted startup=omitted:argument-cap")
         _assert_redacted(lab, tmp_path)
 
     omitted, [requested] = stalls[37], stalls[2]
@@ -21090,10 +21363,9 @@ def test_heartbeat_offer_follows_the_final_brief(
         _private_poll(lab, row.started_at + 34)
 
     record = _heartbeat_record(lab, row)
-
-    assert (record.offer, lab.worker._startup[row.lane_id]) == (offer, startup)
-    assert dict(record.counts) == ({"absent": 1} if case == "legacy" else {})
     saved = _saved_startup(lab, row)
+    assert (record.offer, saved.startup_offer) == (offer, startup)
+    assert dict(record.counts) == ({"absent": 1} if case == "legacy" else {})
     progress = lab.run.queue.path.parent / "qa-progress"
     shutil.rmtree(progress / "heartbeat")
     without = _saved_startup(lab, row)

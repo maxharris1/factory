@@ -2176,7 +2176,8 @@ def test_progress_data_and_logs_exclude_sensitive_and_raw_browser_data(
     for path in progress_files:
         text = path.read_text(encoding="utf-8")
         raw = json.loads(text)
-        assert set(raw.keys()) == SERIALIZED_KEYS
+        assert set(raw.keys()) == SERIALIZED_KEYS | {"startup_offer"}
+        assert raw["startup_offer"] == "requested"
         assert raw["reached"] in valid_milestones
         assert isinstance(raw["observed"], dict) and raw["observed"]
         for name, ts in raw["observed"].items():
@@ -3534,7 +3535,8 @@ def test_stop_reply_progress_and_logs_redacted(tmp_path: Path, reply_class: Stop
 
     raw_text = _saved_path(lab).read_text(encoding="utf-8")
     raw_payload = json.loads(raw_text)
-    assert set(raw_payload.keys()) == SERIALIZED_KEYS | STOP_KEYS
+    assert set(raw_payload.keys()) == SERIALIZED_KEYS | STOP_KEYS | {"startup_offer"}
+    assert raw_payload["startup_offer"] == "requested"
     assert raw_payload["stop_reply"] == reply_class
     assert raw_payload["stop_observed_at"] == stop_tick_now
 
