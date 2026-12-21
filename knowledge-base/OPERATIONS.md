@@ -135,6 +135,15 @@ at selection and again immediately before sending. The
 a signed-out status, a changed directory and a healthy second account. A
 positive status alone cannot establish identity or spending protection.
 
+For the [registered worker](../lib/qa_runners/cursor_cloud.py), call
+`subscription_inputs(opt_in, read_status)` for each new selection. This returns
+a copy of the production inputs with the dispatcher's live account reader
+in place of any supplied scores. An eligible account also needs a fresh
+response from its original CLI profile. The [worker tests](../tests/test_qa_cursor_worker_accounts.py)
+show that a signed-out first choice can yield to a healthy sibling, and that
+a new quota hold takes effect on the next read. Selection alone cannot send
+a job or move an accepted attempt to another login.
+
 ## Grok CLI run state
 
 The [state file helpers](../lib/qa_runners/grok_cli_lifecycle.py) use the SHA-256
