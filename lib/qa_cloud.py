@@ -3051,23 +3051,53 @@ class QaWorker:
             return None
         return progress
 
-    def _read_checks(self, row: LaneRow, repo: str) -> None:
+    def _checks_read(
+        self, row: LaneRow, repo: str,
+    ) -> tuple[ProgressRecorder, Callable[[], tuple[ChecksState, CheckoutChecks | None]]] | None:
         plan = self._plans.get(row.run_id)
-        recorder = self.progress
+        recorder, storage = self.progress, self.storage
         if plan is None or not _checks_participating(plan, row.runner):
-            return
-        if self.storage is None or not isinstance(recorder, ProgressRecorder):
-            return
+            return None
+        if storage is None or not isinstance(recorder, ProgressRecorder):
+            return None
         with self._progress_lock:
             if self._pending_checks(recorder, row) is None:
-                return
+                return None
+        return recorder, lambda: _fetch_checks(storage, repo, row, plan.qa.lane.prerequisites)
+
+    def _read_checks(self, row: LaneRow, repo: str) -> None:
+        read = self._checks_read(row, repo)
+        if read is None:
+            return
+        recorder, fetch = read
         with self._closing_lock:
             if self._closed_at(row) is not None:
                 return
-        state, receipt = _fetch_checks(self.storage, repo, row, plan.qa.lane.prerequisites)
+        state, receipt = fetch()
         with self._closing_lock:
             if self._closed_at(row) is None:
                 self._save_checks(recorder, row, state, receipt)
+
+    def _start_final_checks(self, row: LaneRow, repo: str) -> Callable[[float], None] | None:
+        read = self._checks_read(row, repo)
+        if read is None:
+            return None
+        recorder, fetch = read
+        future: Future[tuple[ChecksState, CheckoutChecks | None]] = Future()
+
+        try:
+            threading.Thread(target=lambda: future.set_result(fetch()), daemon=True).start()
+        except RuntimeError:
+            future.set_result(("unavailable", None))
+
+        def save(deadline: float) -> None:
+            try:
+                state, receipt = future.result(timeout=max(0.0, deadline - time.monotonic()))
+            except TimeoutError:
+                state, receipt = "unavailable", None
+            self._save_checks(recorder, row, state, receipt)
+
+        return save
 
     def _save_checks(
         self, recorder: ProgressRecorder, row: LaneRow, state: ChecksState, receipt: CheckoutChecks | None,
@@ -3669,6 +3699,7 @@ class QaWorker:
                 final.future.set_result(observation)
 
         started: list[tuple[LaneRow, bool]] = []
+        checks: list[Callable[[float], None]] = []
         for row, repo in pending:
             if row.lane_id not in self._closing and self._closed_at(row) is not None:
                 continue
@@ -3678,6 +3709,8 @@ class QaWorker:
             if private and history is None and _in_final_intake(row.reason):
                 continue
             started.append((row, history is not None))
+            if save := self._start_final_checks(row, repo):
+                checks.append(save)
             try:
                 final = _FinalProbe()
                 thread = threading.Thread(target=probe, args=(row, repo, final), daemon=True)
@@ -3711,6 +3744,8 @@ class QaWorker:
                 self._save_observation(
                     row, lambda recorder, attempt: recorder.record_final(attempt, observed_at, outcome),
                 )
+        for save in checks:
+            save(deadline)
 
     def _record_milestones_locked(
         self, recorder: ProgressRecorder, row: LaneRow, milestones: list[Milestone], failed: bool,
