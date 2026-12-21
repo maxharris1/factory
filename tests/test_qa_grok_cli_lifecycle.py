@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from lib.qa_runners import LaunchFailed, registered
+from lib.qa_runners import LaunchFailed, RunnerOutage, registered
 from lib.qa_runners.grok_cli_lifecycle import (
     AttendedStopReceipt,
     BoundRun,
@@ -43,9 +43,10 @@ def _raw(stdout: str = "", *, stderr: str = "", exit_code: int = 0, sleep: float
     return {"exit_code": exit_code, "stdout": stdout, "stderr": stderr, "sleep": sleep, "repeat": repeat}
 
 
-def _write_fake_grok(tmp_path: Path, scenario: dict[str, dict[str, Any]]) -> tuple[Path, Path]:
+def _write_fake_grok(tmp_path: Path, scenario: dict[str, Any]) -> tuple[Path, Path]:
     scenario_path = tmp_path / "scenario.json"
     log_path = tmp_path / "invocations.jsonl"
+    state_path = tmp_path / "state.json"
     cli_path = tmp_path / "fake-grok"
     scenario_path.write_text(json.dumps(scenario), encoding="utf-8")
 
@@ -53,7 +54,7 @@ def _write_fake_grok(tmp_path: Path, scenario: dict[str, dict[str, Any]]) -> tup
 import json, os, sys, time
 from pathlib import Path
 
-SCENARIO, LOG = Path({str(scenario_path)!r}), Path({str(log_path)!r})
+SCENARIO, LOG, STATE = Path({str(scenario_path)!r}), Path({str(log_path)!r}), Path({str(state_path)!r})
 argv = sys.argv[1:]
 with LOG.open("a", encoding="utf-8") as handle:
     handle.write(json.dumps({{"argv": argv, "env_keys": sorted(os.environ), "home": os.environ.get("HOME")}}) + "\\n")
@@ -67,10 +68,18 @@ elif argv[:2] == ["cloud", "list"]:
     key = f"list:{{cursor}}" if cursor else "list"
 elif argv == ["cloud", "--help"]:
     key = "help"
+elif argv[:2] in (["cloud", "stop"], ["cloud", "cancel"]):
+    key = argv[1]
 else:
     key = "unknown"
 
 resp = data.get(key, {{"exit_code": 2, "stdout": "", "stderr": f"unexpected key: {{key}}"}})
+if isinstance(resp, list):
+    counts = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {{}}
+    index = counts.get(key, 0)
+    counts[key] = index + 1
+    STATE.write_text(json.dumps(counts), encoding="utf-8")
+    resp = resp[min(index, len(resp) - 1)]
 if resp.get("sleep"):
     time.sleep(float(resp["sleep"]))
 if resp.get("stdout"):
@@ -94,13 +103,14 @@ def _read_log(log_path: Path) -> list[dict[str, Any]]:
 
 def _make_lifecycle(
     tmp_path: Path,
-    scenario: dict[str, dict[str, Any]],
+    scenario: dict[str, Any],
     *,
     bind: bool = True,
     timeout_seconds: float = 2.0,
     max_output_bytes: int = 4096,
     max_list_pages: int = 2,
     max_list_items: int = 20,
+    confirm_polls: int = 1,
     extra_env: dict[str, str] | None = None,
 ) -> tuple[GrokCliLifecycle, Path, Path]:
     cli_path, log_path = _write_fake_grok(tmp_path, scenario)
@@ -113,6 +123,7 @@ def _make_lifecycle(
         max_output_bytes=max_output_bytes,
         max_list_pages=max_list_pages,
         max_list_items=max_list_items,
+        confirm_polls=confirm_polls,
         extra_env=extra_env or {},
     )
     lifecycle = GrokCliLifecycle(config)
@@ -241,6 +252,7 @@ def test_config_rejects_forbidden_extra_env(tmp_path: Path, bad_env: dict[str, s
         {"timeout_seconds": 0}, {"timeout_seconds": -1}, {"timeout_seconds": True},
         {"max_output_bytes": 0}, {"max_output_bytes": -10},
         {"max_list_pages": 0}, {"max_list_items": 0}, {"cli_binary": ""},
+        {"confirm_polls": 0}, {"confirm_polls": -1}, {"confirm_polls": True}, {"confirm_polls": 1.5},
     ],
 )
 def test_config_rejects_invalid_caps(tmp_path: Path, kwargs: dict[str, Any]) -> None:
@@ -661,15 +673,274 @@ Commands:
         assert assess_capability(nearby_caps).unattended_capable is True
 
 
-def test_missing_stop_advertised_stop_refuses_without_invoking(tmp_path: Path) -> None:
-    stop_help = """Commands:
-  get <id>     Inspect a run
-  list         List runs
-  stop <id>    Stop a run
-"""
-    lifecycle, log_path, _home = _make_lifecycle(tmp_path, {"help": _raw(stop_help)})
 
-    with pytest.raises(LaunchFailed, match="^remote-stop-unsupported$"):
+
+STOP_HELP = "Commands:\n  get <id>     Inspect a run\n  list         List runs\n  stop <id>    Stop a run\n"
+CANCEL_HELP = "Commands:\n  get <id>     Inspect a run\n  list         List runs\n  cancel <id>  Cancel a run\n"
+
+
+def _obs(status: str) -> dict[str, Any]:
+    return {"get": _j(_item(status=status)), "list": _j(_page([_item(status=status)]))}
+
+
+ACTIVE = _obs("running")
+ENDED = _obs("completed")
+ACK = _j({"id": RUN_ID, "account": ACCOUNT, "acknowledged": True})
+
+
+def _stop_scenario(observations: list[dict[str, Any]], stop: Any = ACK, *, verb: str = "stop") -> dict[str, Any]:
+    return {
+        "help": _raw(STOP_HELP if verb == "stop" else CANCEL_HELP),
+        "get": [o["get"] for o in observations],
+        "list": [o["list"] for o in observations],
+        verb: stop,
+    }
+
+
+def _argvs(log_path: Path) -> list[list[str]]:
+    return [entry["argv"] for entry in _read_log(log_path)]
+
+
+def _stop_calls(log_path: Path) -> int:
+    return sum(1 for argv in _argvs(log_path) if argv[:2] in (["cloud", "stop"], ["cloud", "cancel"]))
+
+
+def _observe_argvs() -> list[list[str]]:
+    return [["cloud", "get", RUN_ID, "--format", "json"], ["cloud", "list", "--format", "json"]]
+
+
+@pytest.mark.parametrize("verb", ["stop", "cancel"])
+def test_stop_supported_command_then_independent_terminal_confirmation(tmp_path: Path, verb: str) -> None:
+    lifecycle, log_path, _home = _make_lifecycle(tmp_path, _stop_scenario([ACTIVE, ENDED], verb=verb))
+
+    outcome = lifecycle.stop_run(AGENT_ID)
+
+    assert (outcome.status, outcome.confirmed, outcome.acknowledged, outcome.stop_invoked) == (
+        "confirmed", True, True, True,
+    )
+    assert outcome.observation is not None and outcome.observation.state == "ended"
+    assert _argvs(log_path) == [
+        ["cloud", "--help"],
+        *_observe_argvs(),
+        ["cloud", verb, RUN_ID, "--format", "json"],
+        *_observe_argvs(),
+    ]
+
+    second_dir = tmp_path / "via-stop"
+    second_dir.mkdir()
+    runner, second_log, _ = _make_lifecycle(second_dir, _stop_scenario([ACTIVE, ENDED], verb=verb))
+    assert runner.stop(AGENT_ID) is None
+    assert _stop_calls(second_log) == 1
+
+
+def test_stop_bounded_confirmation_polls_converge_or_stay_unconfirmed(tmp_path: Path) -> None:
+    lifecycle, log_path, _home = _make_lifecycle(
+        tmp_path, _stop_scenario([ACTIVE, ACTIVE, ENDED, ACTIVE]), confirm_polls=3
+    )
+    outcome = lifecycle.stop_run(AGENT_ID)
+    assert outcome.status == "confirmed"
+    assert _stop_calls(log_path) == 1
+    assert sum(1 for argv in _argvs(log_path) if argv[:2] == ["cloud", "get"]) == 3
+
+    exhaust_dir = tmp_path / "exhaust"
+    exhaust_dir.mkdir()
+    exhaust, exhaust_log, _ = _make_lifecycle(exhaust_dir, _stop_scenario([ACTIVE]), confirm_polls=2)
+    with pytest.raises(RunnerOutage, match="^stop-unconfirmed: acknowledged-still-active$"):
+        exhaust.stop(AGENT_ID)
+    assert _stop_calls(exhaust_log) == 1
+    assert sum(1 for argv in _argvs(exhaust_log) if argv[:2] == ["cloud", "get"]) == 3
+
+
+ACK_ONLY_STOP_RESPONSES: list[tuple[str, dict[str, Any], bool, str]] = [
+    ("local-exit-zero-empty", _raw(""), False, "local-exit-still-active"),
+    ("explicit-ack", ACK, True, "acknowledged-still-active"),
+    ("ack-status-stopped", _j({"id": RUN_ID, "account": ACCOUNT, "status": "stopped"}), True, "acknowledged-still-active"),
+]
+
+POST_STOP_NOT_ENDED: list[tuple[str, dict[str, Any], str | None]] = [
+    ("active", ACTIVE, None),
+    ("no-remote-evidence", {"get": _raw(""), "list": _raw("")}, "no-remote-evidence"),
+    ("timeout", {"get": _raw(json.dumps(_item(status="completed")), sleep=1.5), "list": _j(_page([]))}, "timeout"),
+    ("list-truncated", {"get": _j(_item(status="completed")), "list": _j(_page([_item(run_id="o1")], "p2")), "list:p2": _j(_page([_item(run_id="o2")], "p3"))}, "list-truncated"),
+    ("malformed", {"get": _raw("{bad"), "list": _j(_page([_item(status="completed")]))}, "malformed"),
+    ("not-listed", {"get": _j(_item(status="completed")), "list": _j(_page([]))}, "not-listed"),
+    ("get-list-disagree", {"get": _j(_item(status="completed")), "list": _j(_page([_item(status="running")]))}, "get-list-disagree"),
+    ("account-mismatch", {"get": _j(_item(account="other", status="completed")), "list": _j(_page([_item(status="completed")]))}, "account-mismatch"),
+]
+
+
+@pytest.mark.parametrize(
+    ("stop_name", "stop_resp", "acknowledged", "active_reason"),
+    ACK_ONLY_STOP_RESPONSES,
+    ids=[row[0] for row in ACK_ONLY_STOP_RESPONSES],
+)
+@pytest.mark.parametrize(
+    ("post_name", "post", "post_reason"),
+    POST_STOP_NOT_ENDED,
+    ids=[row[0] for row in POST_STOP_NOT_ENDED],
+)
+def test_stop_ack_or_local_exit_alone_stays_unconfirmed(
+    tmp_path: Path,
+    stop_name: str,
+    stop_resp: dict[str, Any],
+    acknowledged: bool,
+    active_reason: str,
+    post_name: str,
+    post: dict[str, Any],
+    post_reason: str | None,
+) -> None:
+    scenario = _stop_scenario([ACTIVE, post], stop_resp)
+    if "list:p2" in post:
+        scenario["list:p2"] = post["list:p2"]
+    lifecycle, log_path, _home = _make_lifecycle(tmp_path, scenario, timeout_seconds=1.0)
+
+    outcome = lifecycle.stop_run(AGENT_ID)
+    expected_reason = post_reason or active_reason
+    assert (outcome.status, outcome.confirmed, outcome.acknowledged, outcome.reason, outcome.stop_invoked) == (
+        "unconfirmed", False, acknowledged, expected_reason, True,
+    )
+    assert _stop_calls(log_path) == 1
+
+
+def test_stop_ack_alone_raises_runner_outage_from_stop(tmp_path: Path) -> None:
+    lifecycle, log_path, _home = _make_lifecycle(tmp_path, _stop_scenario([ACTIVE], _raw("")))
+    with pytest.raises(RunnerOutage, match="^stop-unconfirmed: local-exit-still-active$"):
         lifecycle.stop(AGENT_ID)
+    assert _stop_calls(log_path) == 1
 
-    assert [entry["argv"] for entry in _read_log(log_path)] == [["cloud", "--help"]]
+
+STOP_COMMAND_FAILURES: list[tuple[str, dict[str, Any], str]] = [
+    ("non-zero-exit", _raw(stderr="boom", exit_code=1), "stop-cli-failed-still-active"),
+    ("timeout", _raw(json.dumps({"id": RUN_ID, "account": ACCOUNT, "acknowledged": True}), sleep=1.5), "stop-timeout-still-active"),
+    ("oversize", _raw("x" * 1024, repeat=10), "stop-oversize-still-active"),
+    ("auth-failed", _raw(stderr="HTTP 401 Unauthorized", exit_code=1), "stop-auth-failed-still-active"),
+    ("malformed-json", _raw("{nope"), "stop-malformed-still-active"),
+    ("duplicate-key-json", _raw('{"id":"run-123","account":"personal-acct","acknowledged":false,"acknowledged":true}'), "stop-malformed-still-active"),
+    ("non-object-json", _j([RUN_ID]), "stop-malformed-still-active"),
+    ("mismatched-id", _j({"id": "other-run", "account": ACCOUNT, "acknowledged": True}), "stop-mismatched-ack-still-active"),
+    ("mismatched-account", _j({"id": RUN_ID, "account": "other", "acknowledged": True}), "stop-mismatched-ack-still-active"),
+    ("acknowledged-false", _j({"id": RUN_ID, "account": ACCOUNT, "acknowledged": False, "status": "stopped"}), "stop-not-acknowledged-still-active"),
+    ("unrecognized-ack-status", _j({"id": RUN_ID, "account": ACCOUNT, "status": "queued"}), "stop-not-acknowledged-still-active"),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "stop_resp", "expected_reason"),
+    STOP_COMMAND_FAILURES,
+    ids=[row[0] for row in STOP_COMMAND_FAILURES],
+)
+def test_stop_command_failure_unconfirmed_unless_remote_ends(
+    tmp_path: Path, name: str, stop_resp: dict[str, Any], expected_reason: str
+) -> None:
+    lifecycle, log_path, _home = _make_lifecycle(
+        tmp_path, _stop_scenario([ACTIVE], stop_resp), timeout_seconds=0.5, max_output_bytes=512
+    )
+    with pytest.raises(RunnerOutage, match=f"^stop-unconfirmed: {expected_reason}$"):
+        lifecycle.stop(AGENT_ID)
+    assert _stop_calls(log_path) == 1
+
+    ended_dir = tmp_path / "ended"
+    ended_dir.mkdir()
+    ended, ended_log, _ = _make_lifecycle(
+        ended_dir, _stop_scenario([ACTIVE, ENDED], stop_resp), timeout_seconds=0.5, max_output_bytes=512
+    )
+    outcome = ended.stop_run(AGENT_ID)
+    assert (outcome.status, outcome.confirmed, outcome.acknowledged) == ("confirmed", True, False)
+    assert _stop_calls(ended_log) == 1
+
+
+@pytest.mark.parametrize("status", sorted(["completed", "stopped", "cancelled", "failed"]))
+def test_stop_already_ended_run_is_idempotent_without_stop_command(tmp_path: Path, status: str) -> None:
+    lifecycle, log_path, _home = _make_lifecycle(tmp_path, _stop_scenario([_obs(status)]))
+
+    outcome = lifecycle.stop_run(AGENT_ID)
+    assert (outcome.status, outcome.confirmed, outcome.acknowledged, outcome.stop_invoked) == (
+        "already-ended", True, False, False,
+    )
+    assert outcome.observation is not None and outcome.observation.remote_status == status
+    assert lifecycle.stop(AGENT_ID) is None
+    assert _stop_calls(log_path) == 0
+
+
+def test_stop_repeated_after_confirmed_skips_stop_command(tmp_path: Path) -> None:
+    lifecycle, log_path, _home = _make_lifecycle(tmp_path, _stop_scenario([ACTIVE, ENDED]))
+    assert lifecycle.stop_run(AGENT_ID).status == "confirmed"
+    second = lifecycle.stop_run(AGENT_ID)
+    assert (second.status, second.stop_invoked) == ("already-ended", False)
+    assert lifecycle.stop(AGENT_ID) is None
+    assert _stop_calls(log_path) == 1
+
+
+def test_stop_repeated_after_unconfirmed_sees_remote_end(tmp_path: Path) -> None:
+    lifecycle, log_path, _home = _make_lifecycle(tmp_path, _stop_scenario([ACTIVE, ACTIVE, ENDED]))
+    with pytest.raises(RunnerOutage):
+        lifecycle.stop(AGENT_ID)
+    second = lifecycle.stop_run(AGENT_ID)
+    assert (second.status, second.confirmed, second.stop_invoked) == ("already-ended", True, False)
+    assert lifecycle.stop(AGENT_ID) is None
+    assert _stop_calls(log_path) == 1
+
+
+def test_stop_repeated_while_still_active_issues_one_stop_per_call(tmp_path: Path) -> None:
+    lifecycle, log_path, _home = _make_lifecycle(
+        tmp_path, _stop_scenario([ACTIVE, ACTIVE, ACTIVE, ENDED], [_raw(""), ACK])
+    )
+    first = lifecycle.stop_run(AGENT_ID)
+    assert (first.status, first.reason) == ("unconfirmed", "local-exit-still-active")
+    assert _stop_calls(log_path) == 1
+
+    second = lifecycle.stop_run(AGENT_ID)
+    assert (second.status, second.confirmed, second.acknowledged) == ("confirmed", True, True)
+    assert _stop_calls(log_path) == 2
+
+
+PRECHECK_FAIL_CLOSED: list[tuple[str, dict[str, Any], dict[str, Any], str]] = [
+    ("unbound-run", ACTIVE, {"bind": False}, "unbound-run"),
+    ("account-mismatch", {"get": _j(_item(account="other")), "list": _j(_page([_item()]))}, {}, "account-mismatch"),
+    ("duplicate-attempts", {"get": _j(_item()), "list": _j(_page([_item(), _item()]))}, {}, "duplicate-attempts"),
+    ("get-list-disagree", {"get": _j(_item(status="completed")), "list": _j(_page([_item()]))}, {}, "get-list-disagree"),
+    ("auth-failed", {"get": _raw(stderr="not logged in", exit_code=1), "list": _raw(stderr="not logged in", exit_code=1)}, {}, "auth-failed"),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "pre", "overrides", "expected_reason"),
+    PRECHECK_FAIL_CLOSED,
+    ids=[row[0] for row in PRECHECK_FAIL_CLOSED],
+)
+def test_stop_precheck_fails_closed_without_stop_command(
+    tmp_path: Path, name: str, pre: dict[str, Any], overrides: dict[str, Any], expected_reason: str
+) -> None:
+    lifecycle, log_path, _home = _make_lifecycle(tmp_path, _stop_scenario([pre]), **overrides)
+    outcome = lifecycle.stop_run(AGENT_ID)
+    assert (outcome.status, outcome.confirmed, outcome.reason, outcome.stop_invoked) == (
+        "unconfirmed", False, expected_reason, False,
+    )
+    with pytest.raises(RunnerOutage, match=f"^stop-unconfirmed: {expected_reason}$"):
+        lifecycle.stop(AGENT_ID)
+    assert _stop_calls(log_path) == 0
+
+
+def test_stop_strips_ambient_keys_and_never_leaks_raw_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sentinel = "sentinel-secret-value-do-not-leak"
+    monkeypatch.setenv("XAI_API_KEY", sentinel)
+    monkeypatch.setenv("GROK_API_KEY", sentinel)
+    stop_resp = _raw(f"RAW_STDOUT_MARKER {sentinel}", stderr=f"RAW_STDERR_MARKER {sentinel}", exit_code=1)
+    lifecycle, log_path, home = _make_lifecycle(tmp_path, _stop_scenario([ACTIVE], stop_resp))
+
+    outcome = lifecycle.stop_run(AGENT_ID)
+    with pytest.raises(RunnerOutage) as exc_info:
+        lifecycle.stop(AGENT_ID)
+    for forbidden in (sentinel, "RAW_STDOUT_MARKER", "RAW_STDERR_MARKER"):
+        assert forbidden not in repr(outcome)
+        assert forbidden not in str(exc_info.value)
+
+    stop_entries = [entry for entry in _read_log(log_path) if entry["argv"][:2] == ["cloud", "stop"]]
+    assert len(stop_entries) == 2
+    for entry in stop_entries:
+        assert "XAI_API_KEY" not in entry["env_keys"]
+        assert "GROK_API_KEY" not in entry["env_keys"]
+        assert entry["home"] == str(home)

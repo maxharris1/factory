@@ -14,9 +14,10 @@ import time
 from types import MappingProxyType
 from typing import Literal
 
-from lib.qa_runners import AgentStatus, LaunchFailed
+from lib.qa_runners import AgentStatus, LaunchFailed, RunnerOutage
 
 RunState = Literal["active", "ended", "unknown", "conflicting"]
+StopStatus = Literal["confirmed", "already-ended", "unconfirmed", "refused"]
 _StatusClass = Literal["active", "ended", "unrecognized"]
 
 CLI_COMMANDS: Mapping[str, tuple[str, ...]] = MappingProxyType({"get": ("cloud", "get"), "list": ("cloud", "list")})
@@ -39,6 +40,14 @@ SCHEMA_LIST_RUNS_KEY: str = "runs"
 SCHEMA_LIST_NEXT_CURSOR_KEY: str = "next_cursor"
 ACTIVE_STATUSES: frozenset[str] = frozenset({"queued", "running", "active"})
 ENDED_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled", "stopped"})
+SCHEMA_STOP_ACK_KEY: str = "acknowledged"
+STOP_ACK_STATUSES: frozenset[str] = frozenset(
+    {"acknowledged", "accepted", "stopping", "cancelling", "cancelled", "stopped"}
+)
+_PRECHECK_SKIP_STOP_REASONS: frozenset[str] = frozenset({"unbound-run", "auth-failed"})
+_CONFIRM_STOP_EARLY_REASONS: frozenset[str] = frozenset(
+    {"auth-failed", "account-mismatch", "duplicate-attempts", "unbound-run"}
+)
 
 _CLI_ENV_ALLOWLIST: frozenset[str] = frozenset(
     {
@@ -146,6 +155,16 @@ class RunObservation:
 
 
 @dataclass(frozen=True)
+class StopOutcome:
+    status: StopStatus
+    confirmed: bool
+    acknowledged: bool
+    reason: str
+    observation: RunObservation | None
+    stop_invoked: bool
+
+
+@dataclass(frozen=True)
 class CliCapabilities:
     cloud_get: bool
     cloud_list: bool
@@ -184,6 +203,7 @@ class GrokCliLifecycleConfig:
     max_output_bytes: int = 65536
     max_list_pages: int = 5
     max_list_items: int = 200
+    confirm_polls: int = 1
     extra_env: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -202,6 +222,7 @@ class GrokCliLifecycleConfig:
         _require_positive_int(self.max_output_bytes, "max_output_bytes")
         _require_positive_int(self.max_list_pages, "max_list_pages")
         _require_positive_int(self.max_list_items, "max_list_items")
+        _require_positive_int(self.confirm_polls, "confirm_polls")
 
         frozen_extra: dict[str, str] = {}
         for name, value in self.extra_env.items():
@@ -220,6 +241,12 @@ class _CliResult:
     ok: bool
     stdout: str = ""
     error_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class _StopAck:
+    acknowledged: bool
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -488,6 +515,42 @@ def _classify_observation(bound: BoundRun, get_ev: _GetEvidence, list_ev: _ListE
     return obs("unknown", "not-listed")
 
 
+def _parse_stop_ack(result: _CliResult, bound: BoundRun) -> _StopAck:
+    if not result.ok:
+        return _StopAck(False, result.error_reason or "cli-failed")
+    if not result.stdout.strip():
+        return _StopAck(False, "no-ack")
+    try:
+        payload = _loads_strict_json(result.stdout)
+    except (ValueError, RecursionError):
+        return _StopAck(False, "malformed")
+    if not isinstance(payload, dict):
+        return _StopAck(False, "malformed")
+    run_id, account = payload.get(SCHEMA_RUN_ID_KEY), payload.get(SCHEMA_ACCOUNT_KEY)
+    if not (isinstance(run_id, str) and isinstance(account, str)):
+        return _StopAck(False, "malformed")
+    if (run_id, account) != (bound.run_id, bound.account):
+        return _StopAck(False, "mismatched-ack")
+    acknowledged, status = payload.get(SCHEMA_STOP_ACK_KEY), payload.get(SCHEMA_STATUS_KEY)
+    if (acknowledged is not None and not isinstance(acknowledged, bool)) or (
+        status is not None and not isinstance(status, str)
+    ):
+        return _StopAck(False, "malformed")
+    if acknowledged is False or not (acknowledged is True or status in STOP_ACK_STATUSES):
+        return _StopAck(False, "not-acknowledged")
+    return _StopAck(True)
+
+
+def _unconfirmed_stop_reason(post: RunObservation, ack: _StopAck) -> str:
+    if post.state != "active":
+        return post.reason
+    if ack.acknowledged:
+        return "acknowledged-still-active"
+    if ack.error == "no-ack":
+        return "local-exit-still-active"
+    return f"stop-{ack.error}-still-active"
+
+
 def _parse_cloud_help(text: str) -> CliCapabilities:
     found: set[str] = set()
     in_commands = False
@@ -624,9 +687,33 @@ class GrokCliLifecycle:
     def status(self, agent_id: str) -> AgentStatus:
         return "ended" if self.observe_run(agent_id).state == "ended" else "running"
 
-    def stop(self, agent_id: str, *, attended_receipt: AttendedStopReceipt | None = None) -> None:
+    def stop_run(self, agent_id: str, *, attended_receipt: AttendedStopReceipt | None = None) -> StopOutcome:
         assessment = assess_capability(self.probe_capabilities(), attended_receipt=attended_receipt)
-        if not assessment.unattended_capable:
-            reasons = ", ".join(assessment.refusal_reasons)
-            raise LaunchFailed(f"unattended-stop-refused: {reasons}")
-        raise LaunchFailed("remote-stop-unsupported")
+        if not assessment.unattended_capable or assessment.stop_command is None:
+            return StopOutcome("refused", False, False, ", ".join(assessment.refusal_reasons), None, False)
+
+        pre = self.observe_run(agent_id)
+        if pre.state == "ended":
+            return StopOutcome("already-ended", True, False, "already-ended", pre, False)
+        if pre.state == "conflicting" or pre.reason in _PRECHECK_SKIP_STOP_REASONS:
+            return StopOutcome("unconfirmed", False, False, pre.reason, pre, False)
+
+        bound = self._bindings[agent_id]
+        ack = _parse_stop_ack(
+            _run_cli(self._config, (*assessment.stop_command, bound.run_id, *CLI_FORMAT_ARGS)), bound
+        )
+
+        for _ in range(self._config.confirm_polls):
+            post = self.observe_run(agent_id)
+            if post.state == "ended":
+                return StopOutcome("confirmed", True, ack.acknowledged, "confirmed", post, True)
+            if post.reason in _CONFIRM_STOP_EARLY_REASONS:
+                break
+        return StopOutcome("unconfirmed", False, ack.acknowledged, _unconfirmed_stop_reason(post, ack), post, True)
+
+    def stop(self, agent_id: str, *, attended_receipt: AttendedStopReceipt | None = None) -> None:
+        outcome = self.stop_run(agent_id, attended_receipt=attended_receipt)
+        if outcome.status == "refused":
+            raise LaunchFailed(f"unattended-stop-refused: {outcome.reason}")
+        if not outcome.confirmed:
+            raise RunnerOutage(f"stop-unconfirmed: {outcome.reason}")
