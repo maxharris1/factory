@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import subprocess
@@ -28,6 +29,7 @@ from lib.poll_source import (
 )
 from lib.queue import SQLiteJobQueue
 from tests.test_github_actions import pr
+from tests.loopback import port_of, reserved_port
 from tests.test_github_http import (
     JSON,
     SENTINEL,
@@ -35,7 +37,6 @@ from tests.test_github_http import (
     Reply,
     Server,
     client,
-    closed_port,
     local,
     server,
     unresolvable,
@@ -416,7 +417,7 @@ CASES = {
     "502": http_case(502, "<html>Bad Gateway</html>", "gh: HTTP 502\n", content_type="text/html"),
     "timeout": Case(Reply(body="x", trickle=True), gh_times_out, timeout=0.1),
     "unresolved": Case(None, gh_cannot_connect, connect=unresolvable),
-    "refused": Case(None, gh_cannot_connect, connect=lambda timeout: local(closed_port())(timeout), served=False),
+    "refused": Case(None, gh_cannot_connect, served=False),
 }
 
 
@@ -471,7 +472,10 @@ def test_a_failed_read_over_http_leaves_the_poller_as_gh_would(server: Server, c
         server.script(f"/{PULL}", case.reply)
     server.script("/rate_limit", Reply(body=RATE))
     over_http = gh_prints(case)
-    http, http_lines = poller(over_http, client(server.port, connect=case.connect), timeout=case.timeout)
+    held = reserved_port() if case.connect is None and not case.served else contextlib.nullcontext()
+    with held as sock:
+        connect = local(port_of(sock)) if sock is not None else case.connect
+        http, http_lines = poller(over_http, client(server.port, connect=connect), timeout=case.timeout)
     forked, forked_lines = poller(gh_prints(case), None, timeout=case.timeout)
 
     assert observed(read, http, http_lines) == observed(read, forked, forked_lines)
@@ -490,33 +494,36 @@ def test_no_token_reaches_any_poller_output(
     if shape.reply is not None:
         server.script(f"/{pull}", shape.reply)
     server.script("/rate_limit", Reply(body=RATE))
-    http = client(server.port, FakeGh([SENTINEL]), token_root / "claude-bot", connect=shape.connect)
-    results: list[GhResult | subprocess.TimeoutExpired | None] = []
-    run = http.run
+    held = reserved_port() if case == "refused" else contextlib.nullcontext()
+    with held as sock:
+        connect = local(port_of(sock)) if sock is not None else shape.connect
+        http = client(server.port, FakeGh([SENTINEL]), token_root / "claude-bot", connect=connect)
+        results: list[GhResult | subprocess.TimeoutExpired | None] = []
+        run = http.run
 
-    def recorded(*args) -> GhResult | None:
-        try:
-            results.append(run(*args))
-        except subprocess.TimeoutExpired as exc:
-            results.append(exc)
-            raise
-        return results[-1]
+        def recorded(*args) -> GhResult | None:
+            try:
+                results.append(run(*args))
+            except subprocess.TimeoutExpired as exc:
+                results.append(exc)
+                raise
+            return results[-1]
 
-    http.run = recorded
-    errors: list[tuple[str, ...]] = []
-    source, lines = poller(
-        gh_prints(shape), http, source_config=replace(config(), poller_reads_app="claude-bot"),
-        environ=environ, timeout=shape.timeout,
-    )
-    source.error_sink = lambda *error: errors.append(error)
+        http.run = recorded
+        errors: list[tuple[str, ...]] = []
+        source, lines = poller(
+            gh_prints(shape), http, source_config=replace(config(), poller_reads_app="claude-bot"),
+            environ=environ, timeout=shape.timeout,
+        )
+        source.error_sink = lambda *error: errors.append(error)
 
-    seen: list[str] = []
-    for read in (lambda: source.github.pull_head(repo, "12"), lambda: source._gh_call(pull)):
-        try:
-            seen.append(repr(read()))
-        except Exception as exc:
-            source._record(repo, "12", exc)
-            seen.append("".join(traceback.format_exception(exc)))
+        seen: list[str] = []
+        for read in (lambda: source.github.pull_head(repo, "12"), lambda: source._gh_call(pull)):
+            try:
+                seen.append(repr(read()))
+            except Exception as exc:
+                source._record(repo, "12", exc)
+                seen.append("".join(traceback.format_exception(exc)))
 
     if shape.reply is not None:
         assert f"token {token}" in server.header(0, "Authorization")

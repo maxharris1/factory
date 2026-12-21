@@ -12,6 +12,7 @@ import json
 import math
 import os
 import signal
+import socket
 import sqlite3
 import stat
 import sys
@@ -273,7 +274,12 @@ def _linear_webhook(argv: list[str]) -> int:
             path=webhook.path,
             log=linear_webhook.utc_log,
         )
-        server = linear_webhook.make_server(app, *bind)
+        listen_fd = os.environ.get("LINEAR_WEBHOOK_LISTEN_FD")
+        if listen_fd:
+            sock = socket.socket(fileno=os.dup(int(listen_fd)))
+            server = linear_webhook.make_server(app, *bind, sock=sock)
+        else:
+            server = linear_webhook.make_server(app, *bind)
     except (
         linear_webhook.WebhookSecretError,
         WaitError,

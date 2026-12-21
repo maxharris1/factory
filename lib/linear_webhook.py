@@ -996,13 +996,20 @@ def make_server(
     max_workers: int = MAX_WORKERS,
     deadline_seconds: float = REQUEST_DEADLINE_SECONDS,
     clock: Callable[[], float] = time.monotonic,
+    sock: socket.socket | None = None,
 ) -> ThreadingHTTPServer:
     server_class = type(
         "_BoundServer",
         (_Server,),
         {"address_family": _family(host)},
     )
-    server = server_class((host, port), _Handler)
+    if sock is None:
+        server = server_class((host, port), _Handler)
+    else:
+        server = server_class(sock.getsockname(), _Handler, bind_and_activate=False)
+        server.socket.close()
+        server.socket = sock
+        server.server_activate()
     server.app = app
     server.slots = threading.BoundedSemaphore(max_workers)
     server.deadline_seconds = deadline_seconds

@@ -1326,11 +1326,7 @@ def _poll_source_error():
     return PollSourceError("Linear request failed: URLError")
 
 
-def _closed_port_url():
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    return f"http://127.0.0.1:{port}/v1/chat/completions"
+from tests.loopback import port_of, reserved_port
 
 
 @pytest.mark.parametrize(
@@ -1348,11 +1344,15 @@ def _closed_port_url():
     ],
 )
 def test_generate_handles_429_503_transport_and_refused_without_leaking_url_or_key(send, reason):
-    endpoint = _closed_port_url() if send is None else "https://api.example/v1"
-    config = WaitBriefConfig(endpoint, "WAIT_BRIEF_KEY", "gpt-5")
+    held = reserved_port() if send is None else contextlib.nullcontext()
+    with held as sock:
+        endpoint = (
+            f"http://127.0.0.1:{port_of(sock)}/v1/chat/completions" if sock is not None else "https://api.example/v1"
+        )
+        config = WaitBriefConfig(endpoint, "WAIT_BRIEF_KEY", "gpt-5")
 
-    with patch("urllib.request.getproxies", return_value={}):
-        result = generate(config, ENV, INPUT, QUESTION, send)
+        with patch("urllib.request.getproxies", return_value={}):
+            result = generate(config, ENV, INPUT, QUESTION, send)
 
     assert result == Failed(reason)
     assert endpoint not in result.reason and KEY not in result.reason

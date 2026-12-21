@@ -45,6 +45,7 @@ from lib.qa_storage import (
     BUNDLE_NAME, HEARTBEAT_DIR, RESULT_NAME, STARTUP_DIR, STARTUP_PHASES, STARTUP_RECEIPT_CAP, Heartbeat, S3Storage,
     check_id, links_for_lane, parse_heartbeat,
 )
+from tests.loopback import LISTEN_FD_ENV, bound_http_server_fd, port_of, reserved_port
 
 HANDOVER_RESERVE_SECONDS = HANDOVER_MARGIN_MINUTES * 60
 REHEARSAL_BUCKET = "qa-rehearsal"
@@ -101,6 +102,7 @@ class StartupSpec:
     receipt_urls: Mapping[str, str]
     deadline_epoch: float
     lane_outputs: tuple[str, ...] = ()
+    listen_fd: int | None = None
 
     def __post_init__(self):
         if not isinstance(self.commit, str) or not re.fullmatch("[0-9a-f]{40}", self.commit):
@@ -870,9 +872,11 @@ def _boot(run: _Run) -> None:
     log_path = spec.startup_dir / "boot.log"
     with log_path.open("wb") as log, run.defer_sigterm():
         _require_budget(spec)
+        listen_fd = spec.listen_fd
         proc = run.boot_proc = subprocess.Popen(
             ["sh", "-c", lane.boot], cwd=spec.worktree_dir, env=_with_loopback_no_proxy(os.environ),
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+            pass_fds=() if listen_fd is None else (listen_fd,),
         )
         run.reach("boot")
     run.current_stage = "ready"
@@ -1240,9 +1244,12 @@ class ComparisonCase:
     divergence: str | None = None
     poisoned: bool = False
 
-    def lane_config(self, port: int) -> QaLane:
+    def lane_config(self, port: int, listen_fd: int | None = None) -> QaLane:
         gate = "until test -e ../go; do sleep 0.05; done; " if self.fault else ""
-        server = f"echo $$ >> launches; {gate}exec {shlex.quote(sys.executable)} -m http.server {port} --bind 127.0.0.1"
+        if listen_fd is None:
+            server = f"echo $$ >> launches; {gate}exec {shlex.quote(sys.executable)} -m http.server {port} --bind 127.0.0.1"
+        else:
+            server = f"echo $$ >> launches; {gate}exec {bound_http_server_fd(listen_fd)}"
         if self.long_running:
             url = f"http://127.0.0.1:{port}/version"
             return QaLane(boot=server, base_url=url, doctor=(f"curl -fsS -o /dev/null {shlex.quote(url)}",), recover=self.recover)
@@ -1506,17 +1513,13 @@ def _canonical_phases(observed: Sequence[ObservedReceipt]) -> tuple[str, ...]:
 
 
 @contextmanager
-def _lane_port(case: ComparisonCase) -> Iterator[int]:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-        if case.long_running or case.stranger:
-            sock.close()
-        yield port
+def _lane_port(case: ComparisonCase) -> Iterator[socket.socket]:
+    with reserved_port(inheritable=case.long_running or case.stranger) as sock:
+        yield sock
 
 
 @contextmanager
-def _stranger_server(port: int):
+def _stranger_server(sock: socket.socket):
     class QuietOkHandler(BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200)
@@ -1527,7 +1530,11 @@ def _stranger_server(port: int):
         def log_message(self, *args):
             pass
 
-    server = ThreadingHTTPServer(("127.0.0.1", port), QuietOkHandler)
+    dup = socket.socket(fileno=os.dup(sock.fileno()))
+    server = ThreadingHTTPServer(dup.getsockname(), QuietOkHandler, bind_and_activate=False)
+    server.socket.close()
+    server.socket = dup
+    server.server_activate()
     thread = Thread(target=server.serve_forever, args=(0.05,), daemon=True)
     thread.start()
     try:
@@ -1577,10 +1584,12 @@ def _lane_replacements(
 def _run_shell_block(
     block: str, cwd: Path, replacements: Mapping[str, str], *, env: Mapping[str, str],
     errexit: bool = True, timeout: float = 30.0, track: Callable[[subprocess.Popen], None] = lambda proc: None,
+    pass_fds: tuple[int, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     proc = subprocess.Popen(
         ["bash", *(["-e"] if errexit else []), "-c", _rewrite_shell_block(block, replacements)], cwd=cwd, env=env,
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+        pass_fds=pass_fds,
     )
     track(proc)
     try:
@@ -1595,7 +1604,7 @@ def run_baseline(
     facts: LaneFacts, runner: str, clone: Path, root: Path, env: Mapping[str, str] | None = None, *,
     collector: FakeUploadCollector | None = None, collector_root: str | None = None,
     case: ComparisonCase = _SINGLE, stranger_url: str | None = None, foreign: subprocess.Popen | None = None,
-    render: Callable[[LaneFacts, str], str] = render_qa_brief,
+    render: Callable[[LaneFacts, str], str] = render_qa_brief, listen_fd: int | None = None,
 ) -> ArmResult:
     clone, root = clone.resolve(), root.resolve()
     run_env = _git_env(env)
@@ -1626,13 +1635,17 @@ def run_baseline(
         doctor: list[bool] = []
         refused = False
 
+        boot_fds = () if listen_fd is None else (listen_fd,)
+
         def sh(block: str, cwd: Path = worktree, errexit: bool = True) -> int:
             return _run_shell_block(block, cwd, replacements, env=run_env, errexit=errexit, track=track).returncode
 
         def boot() -> bool:
             nonlocal refused
             before = _count_launches(worktree)
-            proc = _run_shell_block(boot_block, worktree, replacements, env=run_env, track=track)
+            proc = _run_shell_block(
+                boot_block, worktree, replacements, env=run_env, track=track, pass_fds=boot_fds,
+            )
             if _count_launches(worktree) > before:
                 reached.add("boot")
             elif proc.returncode and "something this lane did not start already answers at" in proc.stderr:
@@ -1701,10 +1714,14 @@ def _spec_payload(
 def run_candidate(
     facts: LaneFacts, runner: str, clone: Path, root: Path, env: Mapping[str, str] | None = None, *,
     collector: FakeUploadCollector, case: ComparisonCase = _SINGLE, stranger_url: str | None = None,
-    foreign: subprocess.Popen | None = None,
+    foreign: subprocess.Popen | None = None, listen_fd: int | None = None,
 ) -> ArmResult:
     clone, root = clone.resolve(), root.resolve()
     run_env = _git_env(env)
+    boot_fds: tuple[int, ...] = ()
+    if listen_fd is not None:
+        run_env = {**run_env, LISTEN_FD_ENV: str(listen_fd)}
+        boot_fds = (listen_fd,)
     root.mkdir(parents=True, exist_ok=True)
     worktree, startup_dir, spec_path = root / "worktree", root / "startup", root / "startup-spec.json"
     deadline = time.time() + HANDOVER_RESERVE_SECONDS + case.startup_seconds
@@ -1722,7 +1739,7 @@ def run_candidate(
 
     def invoke(track: Callable[[subprocess.Popen], None]) -> _Invocation:
         proc = subprocess.Popen(argv, cwd=clone, env=run_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+                                stderr=subprocess.PIPE, text=True, start_new_session=True, pass_fds=boot_fds)
         track(proc)
         try:
             out, _ = proc.communicate(timeout=60)
@@ -1847,11 +1864,14 @@ def compare_case(case_name: str, runner: str, *, work_root: Path | None = None) 
         raw_root = stack.enter_context(tempfile.TemporaryDirectory(prefix=f"qa-compare-{case_name}-")) if work_root is None else work_root
         root = Path(raw_root).resolve()
         clone, target = _make_disposable_repo(root, env, poisoned=case.poisoned)
-        commit, port = _MISSING_COMMIT if case.revision == "missing" else target, stack.enter_context(_lane_port(case))
-        lane = case.lane_config(port)
+        sock = stack.enter_context(_lane_port(case))
+        port = port_of(sock)
+        listen_fd = sock.fileno() if case.long_running or case.stranger else None
+        commit = _MISSING_COMMIT if case.revision == "missing" else target
+        lane = case.lane_config(port, listen_fd)
         stranger_url = f"http://127.0.0.1:{port}/" if case.stranger else None
         if case.stranger:
-            stack.enter_context(_stranger_server(port))
+            stack.enter_context(_stranger_server(sock))
         foreign = None
         if case.foreign:
             foreign = stack.enter_context(subprocess.Popen(["sleep", "300"], start_new_session=True))
@@ -1867,13 +1887,13 @@ def compare_case(case_name: str, runner: str, *, work_root: Path | None = None) 
         base_root, cand_root = root / "baseline", root / "candidate"
         try:
             baseline = run_baseline(facts, runner, clone, base_root, env, collector=collector, case=case,
-                                    stranger_url=stranger_url, foreign=foreign)
+                                    stranger_url=stranger_url, foreign=foreign, listen_fd=listen_fd)
         finally:
             _stop_launched(base_root / "worktree")
             _cleanup_owned_group(base_root / "swarm" / f"startup-{facts.lane}", identity)
         try:
             candidate = run_candidate(facts, runner, clone, cand_root, env, collector=collector, case=case,
-                                      stranger_url=stranger_url, foreign=foreign)
+                                      stranger_url=stranger_url, foreign=foreign, listen_fd=listen_fd)
         finally:
             _stop_launched(cand_root / "worktree")
             _cleanup_owned_group(cand_root / "startup", identity)
@@ -1937,7 +1957,8 @@ def heartbeat_wire(
         clone, target = _make_disposable_repo(root, env)
         collector = stack.enter_context(FakeUploadCollector(
             QA_FACTS.run_id, QA_FACTS.lane, QA_FACTS.attempt, target, drop=(loss,) if loss == "heartbeat" else ()))
-        lane = case.lane_config(stack.enter_context(_lane_port(case)))
+        sock = stack.enter_context(_lane_port(case))
+        lane = case.lane_config(port_of(sock))
         facts = anchor_facts(collector.root, lane_config=lane, commit=target, runner=CLAUDE_CLOUD)
         arm_root = root / arm
         stack.callback(_stop_launched, arm_root / "worktree")
@@ -2219,6 +2240,9 @@ def main(argv=None) -> int:
     except (ValueError, OSError) as exc:
         result = StartupOutcome("BLOCKED", "setup", "spec", detail=str(exc))
     else:
+        listen = os.environ.get(LISTEN_FD_ENV)
+        if listen is not None:
+            spec = replace(spec, listen_fd=int(listen))
         result = run_candidate_startup(spec)
     print(json.dumps(result.to_dict()))
     if result.status == "BLOCKED":

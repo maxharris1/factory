@@ -1390,6 +1390,173 @@ def check_knowledge_scope_sql(root: Path = ROOT, *, cache: _RepoCache | None = N
     return errors
 
 
+_PORT_HELPER_NAMES = frozenset({
+    "free_port", "_free_port", "closed_port", "_closed_port_url",
+    "_closed_loopback_port", "_closed_local_base_url",
+})
+_RESERVED_PORT_FIX = (
+    "hold the socket with tests.loopback.reserved_port() until the listener owns the port"
+)
+
+
+def _is_socket_constructor(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Attribute) and func.attr == "socket":
+        return True
+    return isinstance(func, ast.Name) and func.id == "socket"
+
+
+def _binds_ephemeral_port(node: ast.AST) -> bool:
+    for child in ast.walk(node):
+        if not isinstance(child, ast.Call) or not isinstance(child.func, ast.Attribute):
+            continue
+        if child.func.attr != "bind" or not child.args:
+            continue
+        addr = child.args[0]
+        if isinstance(addr, ast.Tuple) and addr.elts:
+            port = addr.elts[-1]
+            if isinstance(port, ast.Constant) and port.value == 0:
+                return True
+    return False
+
+
+def _getsockname_call(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "getsockname"
+    )
+
+
+def _port_from_getsockname(node: ast.AST) -> bool:
+    if isinstance(node, ast.Subscript) and _getsockname_call(node.value):
+        return True
+    return _getsockname_call(node)
+
+
+def _assigned_port_names(node: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Assign) and _port_from_getsockname(child.value):
+            for target in child.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+                elif isinstance(target, ast.Tuple):
+                    names.update(elt.id for elt in target.elts if isinstance(elt, ast.Name))
+        if isinstance(child, ast.AnnAssign) and child.value is not None and _port_from_getsockname(child.value):
+            if isinstance(child.target, ast.Name):
+                names.add(child.target.id)
+    return names
+
+
+def _returns_released_port(node: ast.With) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Return) and child.value is not None:
+            if any(_port_from_getsockname(sub) or (
+                isinstance(sub, ast.Name) and sub.id in _assigned_port_names(node)
+            ) for sub in ast.walk(child.value)):
+                return True
+        if isinstance(child, ast.Yield) and child.value is not None:
+            assigned = _assigned_port_names(node)
+            if any(
+                _port_from_getsockname(sub) or (isinstance(sub, ast.Name) and sub.id in assigned)
+                for sub in ast.walk(child.value)
+            ):
+                closes_early = any(
+                    isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Attribute)
+                    and call.func.attr == "close"
+                    for call in ast.walk(node)
+                )
+                if closes_early:
+                    return True
+    return False
+
+
+def _parent_map(tree: ast.AST) -> dict[ast.AST, ast.AST]:
+    parents: dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[child] = parent
+    return parents
+
+
+def _enclosing_function(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> ast.AST:
+    current = node
+    while current in parents:
+        current = parents[current]
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
+            return current
+    return current
+
+
+def _name_used_after(scope: ast.AST, names: set[str], after_lineno: int) -> bool:
+    if not names:
+        return False
+    for child in ast.walk(scope):
+        if isinstance(child, ast.Name) and child.id in names and getattr(child, "lineno", 0) > after_lineno:
+            return True
+    return False
+
+
+def _releases_bound_port(node: ast.With, parents: dict[ast.AST, ast.AST]) -> bool:
+    if not _binds_ephemeral_port(node):
+        return False
+    assigned = _assigned_port_names(node)
+    uses_getsockname = any(_getsockname_call(child) for child in ast.walk(node))
+    if not uses_getsockname:
+        return False
+    if _returns_released_port(node):
+        return True
+    scope = _enclosing_function(node, parents)
+    return _name_used_after(scope, assigned, node.end_lineno or node.lineno)
+
+
+def check_held_loopback_ports(root: Path = ROOT, *, cache: _RepoCache | None = None) -> list[str]:
+    """Tests must not bind port 0, close the socket, then reuse the released port number."""
+    repo_cache = cache if cache is not None else _RepoCache(root)
+    errors: list[str] = []
+    files = [
+        *repo_cache.files("tests"),
+        *[
+            (path.relative_to(root).as_posix(), path)
+            for path in sorted((root / "scripts").glob("*.py"))
+        ],
+    ]
+    for rel, path in files:
+        if rel == "tests/loopback.py":
+            continue
+        tree = repo_cache.tree(path, rel)
+        if tree is None:
+            continue
+        parents = _parent_map(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name in _PORT_HELPER_NAMES:
+                errors.append(f"{rel}:{node.lineno}: `{node.name}` releases a loopback port; {_RESERVED_PORT_FIX}")
+            if isinstance(node, ast.Call):
+                func = node.func
+                name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
+                if name in _PORT_HELPER_NAMES:
+                    errors.append(f"{rel}:{node.lineno}: `{name}()` releases a loopback port; {_RESERVED_PORT_FIX}")
+            if isinstance(node, ast.With):
+                socket_with = any(
+                    _is_socket_constructor(item.context_expr) for item in node.items
+                )
+                if socket_with and _releases_bound_port(node, parents):
+                    errors.append(
+                        f"{rel}:{node.lineno}: bind-and-close picks a loopback port; {_RESERVED_PORT_FIX}"
+                    )
+        if rel == "tests/test_qa_cloud.py":
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and any(alias.name == "free_port" for alias in node.names):
+                    errors.append(
+                        f"{rel}:{node.lineno}: `free_port` releases a loopback port; {_RESERVED_PORT_FIX}"
+                    )
+    return errors
+
+
 def check_private_import_ratchet(
     root: Path = ROOT, *, cache: _RepoCache | None = None, baseline: int = PRIVATE_IMPORT_BASELINE
 ) -> list[str]:
@@ -1425,6 +1592,7 @@ def run_all(root: Path = ROOT, *, check_prose: bool = False) -> list[str]:
     errors.extend(check_layer_boundaries(root, cache=cache))
     errors.extend(check_dependency_manifest(root, cache=cache))
     errors.extend(check_private_import_ratchet(root, cache=cache))
+    errors.extend(check_held_loopback_ports(root, cache=cache))
     errors.extend(check_gate_line_visibility(root, cache=cache))
     errors.extend(check_knowledge_scope_sql(root, cache=cache))
     if check_prose:

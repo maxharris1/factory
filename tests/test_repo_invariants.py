@@ -764,6 +764,37 @@ def test_private_import_ratchet_holds_for_repo() -> None:
     assert inv.check_private_import_ratchet(ROOT) == []
 
 
+def test_held_loopback_ports_hold_for_repo() -> None:
+    assert inv.check_held_loopback_ports(ROOT) == []
+
+
+def test_held_loopback_port_lint_catches_bind_and_close(tmp_path: Path) -> None:
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_boot.py").write_text(
+        "import socket\n"
+        "def free_port():\n"
+        "    with socket.socket() as sock:\n"
+        "        sock.bind(('127.0.0.1', 0))\n"
+        "        return sock.getsockname()[1]\n",
+        encoding="utf-8",
+    )
+    (tests / "test_health.py").write_text(
+        "import socket\n"
+        "def test_the_linear_listener_passes_its_public_url():\n"
+        "    with socket.socket() as free:\n"
+        "        free.bind(('127.0.0.1', 0))\n"
+        "        port = free.getsockname()[1]\n"
+        "    bind = f'127.0.0.1:{port}'\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_held_loopback_ports(tmp_path)
+    joined = "\n".join(errors)
+    assert "free_port" in joined
+    assert "bind-and-close picks a loopback port" in joined
+    assert "tests.loopback.reserved_port()" in joined
+
+
 def test_knowledge_scope_sql_is_written_once() -> None:
     assert inv.check_knowledge_scope_sql(ROOT) == []
 

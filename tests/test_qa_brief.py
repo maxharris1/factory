@@ -224,11 +224,11 @@ def brief_block(brief: str, section: str, index: int = 0) -> str:
 
 def run_brief_block(
     brief: str, section: str, cwd: Path, paths: dict[str, Path], *, env: dict[str, str] = GIT_ENV, timeout: float = 20,
-    errexit: bool = True, shell: str = "bash", pipefail: bool = False,
+    errexit: bool = True, shell: str = "bash", pipefail: bool = False, pass_fds: tuple[int, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     return run_script(
         brief_block(brief, section), cwd, paths,
-        env=env, timeout=timeout, errexit=errexit, shell=shell, pipefail=pipefail,
+        env=env, timeout=timeout, errexit=errexit, shell=shell, pipefail=pipefail, pass_fds=pass_fds,
     )
 
 
@@ -923,10 +923,13 @@ _RECORDING_CURL = (
 )
 
 
-def free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+from tests.loopback import bound_http_server, port_of, reserved_port
+
+
+@pytest.fixture
+def unused_base_url() -> Iterator[str]:
+    with reserved_port() as sock:
+        yield f"http://127.0.0.1:{port_of(sock)}/"
 
 
 def recording_env(tmp_path: Path, *, fail: bool = False) -> dict[str, str]:
@@ -945,8 +948,7 @@ def _run_startup(
     heartbeat: UploadLink | None = None,
 ) -> tuple[LaneFacts, str, subprocess.CompletedProcess[str], Path]:
     clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
-    with socket.socket() as reservation:
-        reservation.bind(("127.0.0.1", 0))
+    with reserved_port() as reservation:
         host, port = reservation.getsockname()
         facts = _with_startup(commit=sha, verify=None, lane_config=replace(
             QA_FACTS.lane_config, boot="echo ready > booted.txt", doctor=("test -f booted.txt",), recover=None,
@@ -1145,8 +1147,10 @@ def test_refusal_receipt_is_redacted(tmp_path: Path) -> None:
 def test_boot_that_never_answers_is_stopped_after_the_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(qa_brief, "BOOT_WAIT_SECONDS", 2)
     pid = tmp_path / "boot.pid"
+    held = reserved_port()
+    reserved = held.__enter__()
     facts = _with_startup(lane_config=replace(
-        QA_FACTS.lane_config, boot=f"echo $$ > {pid}; exec sleep 30", base_url=f"http://127.0.0.1:{free_port()}/",
+        QA_FACTS.lane_config, boot=f"echo $$ > {pid}; exec sleep 30", base_url=f"http://127.0.0.1:{port_of(reserved)}/",
     ))
     (tmp_path / "wt").mkdir()
     proc = run_brief_block(
@@ -1161,20 +1165,19 @@ def test_boot_that_never_answers_is_stopped_after_the_wait(tmp_path: Path, monke
         for _ in range(20):
             os.kill(int(pid.read_text()), 0)
             time.sleep(0.1)
+    held.__exit__(None, None, None)
 
 
 _HUNG_LANE = (
     "import signal, socket, sys\n"
     "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-    "s = socket.socket()\n"
-    "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
-    "s.bind(('127.0.0.1', int(sys.argv[1]))); s.listen(8)\n"
+    "s = socket.socket(fileno=int(sys.argv[1])); s.listen(8)\n"
     "held = []\n"
     "while True:\n"
     "    held.append(s.accept()[0])\n"
 )
 _STUBBORN_LANE = (
-    "import http.server, signal, sys\n"
+    "import http.server, signal, socket, sys\n"
     "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
     "class H(http.server.BaseHTTPRequestHandler):\n"
     "    def do_GET(self):\n"
@@ -1182,7 +1185,9 @@ _STUBBORN_LANE = (
     "        self.wfile.write(b'ok')\n"
     "    def log_message(self, *a):\n"
     "        pass\n"
-    "http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n"
+    "sock = socket.socket(fileno=int(sys.argv[1]))\n"
+    "server = http.server.ThreadingHTTPServer(sock.getsockname(), H, bind_and_activate=False)\n"
+    "server.socket.close(); server.socket = sock; server.server_activate(); server.serve_forever()\n"
 )
 
 
@@ -1194,15 +1199,19 @@ def _kill_all(*pids: int) -> None:
             os.kill(pid, 9)
 
 
-def _stubborn_lane(tmp_path: Path, *, attempt: int = 1, boot_prefix: str = "") -> tuple[LaneFacts, dict[str, Path]]:
-    port = free_port()
-    facts = _with_startup(attempt=attempt, verify=None, lane_config=replace(
-        QA_FACTS.lane_config, recover=None, doctor=("test -f healthy",), base_url=f"http://127.0.0.1:{port}/",
-        boot=f"{boot_prefix}echo $$ >> {tmp_path / 'launches'}; "
-        f"exec {shlex.quote(sys.executable)} -c {shlex.quote(_STUBBORN_LANE)} {port}",
-    ))
-    (tmp_path / "wt").mkdir(exist_ok=True)
-    return facts, {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"}
+@contextmanager
+def _stubborn_lane(
+    tmp_path: Path, *, attempt: int = 1, boot_prefix: str = "",
+) -> Iterator[tuple[LaneFacts, dict[str, Path], socket.socket]]:
+    with reserved_port(inheritable=True) as sock:
+        port = port_of(sock)
+        facts = _with_startup(attempt=attempt, verify=None, lane_config=replace(
+            QA_FACTS.lane_config, recover=None, doctor=("test -f healthy",), base_url=f"http://127.0.0.1:{port}/",
+            boot=f"{boot_prefix}echo $$ >> {tmp_path / 'launches'}; "
+            f"exec {shlex.quote(sys.executable)} -c {shlex.quote(_STUBBORN_LANE)} {sock.fileno()}",
+        ))
+        (tmp_path / "wt").mkdir(exist_ok=True)
+        yield facts, {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"}, sock
 
 
 def _launches(tmp_path: Path) -> list[int]:
@@ -1231,11 +1240,14 @@ def test_boot_that_hangs_and_ignores_sigterm_is_killed_within_the_wait(
 ) -> None:
     wait = 4
     monkeypatch.setattr(qa_brief, "BOOT_WAIT_SECONDS", wait)
-    port, pid, child = free_port(), tmp_path / "boot.pid", tmp_path / "child.pid"
+    pid, child = tmp_path / "boot.pid", tmp_path / "child.pid"
+    held = reserved_port(inheritable=True)
+    sock = held.__enter__()
+    port = port_of(sock)
     facts = _with_startup(verify=None, lane_config=replace(
         QA_FACTS.lane_config, recover=None, doctor=(), base_url=f"http://127.0.0.1:{port}/",
         boot=f"trap '' TERM; sleep 300 & echo $! > {child}; echo $$ > {pid}; "
-        f"exec {shlex.quote(sys.executable)} -c {shlex.quote(_HUNG_LANE)} {port}",
+        f"exec {shlex.quote(sys.executable)} -c {shlex.quote(_HUNG_LANE)} {sock.fileno()}",
     ))
     (tmp_path / "wt").mkdir()
     started = time.monotonic()
@@ -1243,6 +1255,7 @@ def test_boot_that_hangs_and_ignores_sigterm_is_killed_within_the_wait(
         proc = run_brief_block(
             render_qa_brief(facts, "claude-cloud"), "Boot", tmp_path / "wt",
             {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"}, env=recording_env(tmp_path), timeout=30, shell=shell,
+            pass_fds=(sock.fileno(),),
         )
         returned = time.monotonic() - started
 
@@ -1253,6 +1266,7 @@ def test_boot_that_hangs_and_ignores_sigterm_is_killed_within_the_wait(
         assert _dead(int(child.read_text()))
         assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
     finally:
+        held.__exit__(None, None, None)
         _kill_all(*(int(p.read_text()) for p in (pid, child) if p.exists()))
 
 
@@ -1263,11 +1277,14 @@ def test_boot_kills_a_hung_lane_whose_process_group_starts_late(
 ) -> None:
     wait = 2
     monkeypatch.setattr(qa_brief, "BOOT_WAIT_SECONDS", wait)
-    port, pid, child = free_port(), tmp_path / "boot.pid", tmp_path / "child.pid"
+    pid, child = tmp_path / "boot.pid", tmp_path / "child.pid"
+    held = reserved_port(inheritable=True)
+    sock = held.__enter__()
+    port = port_of(sock)
     facts = _with_startup(verify=None, lane_config=replace(
         QA_FACTS.lane_config, recover=None, doctor=(), base_url=f"http://127.0.0.1:{port}/",
         boot=f"trap '' TERM; sleep 300 & echo $! > {child}; echo $$ > {pid}; "
-        f"exec {shlex.quote(sys.executable)} -c {shlex.quote(_HUNG_LANE)} {port}",
+        f"exec {shlex.quote(sys.executable)} -c {shlex.quote(_HUNG_LANE)} {sock.fileno()}",
     ))
     env = recording_env(tmp_path)
     setsid = tmp_path / "bin" / "setsid"
@@ -1279,6 +1296,7 @@ def test_boot_kills_a_hung_lane_whose_process_group_starts_late(
         proc = run_brief_block(
             render_qa_brief(facts, "claude-cloud"), "Boot", tmp_path / "wt",
             {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"}, env=env, timeout=15, shell=shell,
+            pass_fds=(sock.fileno(),),
         )
 
         assert proc.returncode == 1 and f"no answer within {wait} seconds" in proc.stderr, proc
@@ -1286,11 +1304,15 @@ def test_boot_kills_a_hung_lane_whose_process_group_starts_late(
         assert all(_dead(int(p.read_text())) for p in (pid, child) if p.exists())
         assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
     finally:
+        held.__exit__(None, None, None)
         _kill_all(*(int(p.read_text()) for p in (pid, child) if p.exists()))
 
 
 def test_boot_fails_safely_without_a_way_to_make_a_process_group(tmp_path: Path) -> None:
-    port, launched = free_port(), tmp_path / "launched"
+    launched = tmp_path / "launched"
+    held = reserved_port()
+    sock = held.__enter__()
+    port = port_of(sock)
     facts = _with_startup(verify=None, lane_config=replace(
         QA_FACTS.lane_config, recover=None, doctor=(), base_url=f"http://127.0.0.1:{port}/",
         boot=f"touch {launched}; sleep 300",
@@ -1304,70 +1326,77 @@ def test_boot_fails_safely_without_a_way_to_make_a_process_group(tmp_path: Path)
 
     assert proc.returncode == 1 and "the boot command failed" in proc.stderr and "perl" in proc.stderr, proc
     assert not launched.exists()
+    held.__exit__(None, None, None)
 
 
 @pytest.mark.parametrize("outcome", ["recovered", "blocked"])
 def test_boot_rerun_recovers_a_sigterm_ignoring_unhealthy_instance_once(tmp_path: Path, outcome: str) -> None:
     second = f"[ -s {tmp_path / 'launches'} ] && touch healthy; " if outcome == "recovered" else ""
-    facts, paths = _stubborn_lane(tmp_path, boot_prefix=second)
-    brief = render_qa_brief(facts, "claude-cloud")
-    assert "rerun the Boot block once" in sections(brief)["Health check"]
-    assert "If it still fails, stop and report `BLOCKED`" in sections(brief)["Health check"]
-    env, wt = recording_env(tmp_path), tmp_path / "wt"
-    try:
-        booted = run_brief_block(brief, "Boot", wt, paths, env=env, timeout=30)
-        assert booted.returncode == 0, booted.stderr
-        assert run_brief_block(brief, "Health check", wt, paths, env=env).returncode != 0
+    with _stubborn_lane(tmp_path, boot_prefix=second) as (facts, paths, sock):
+        brief = render_qa_brief(facts, "claude-cloud")
+        assert "rerun the Boot block once" in sections(brief)["Health check"]
+        assert "If it still fails, stop and report `BLOCKED`" in sections(brief)["Health check"]
+        env, wt = recording_env(tmp_path), tmp_path / "wt"
+        fds = (sock.fileno(),)
+        try:
+            booted = run_brief_block(brief, "Boot", wt, paths, env=env, timeout=30, pass_fds=fds)
+            assert booted.returncode == 0, booted.stderr
+            assert run_brief_block(brief, "Health check", wt, paths, env=env).returncode != 0
 
-        rerun = run_brief_block(brief, "Boot", wt, paths, env=env, timeout=30)
-        rechecked = run_brief_block(brief, "Health check", wt, paths, env=env)
+            rerun = run_brief_block(brief, "Boot", wt, paths, env=env, timeout=30, pass_fds=fds)
+            rechecked = run_brief_block(brief, "Health check", wt, paths, env=env)
 
-        assert rerun.returncode == 0 and "reused" not in rerun.stdout, rerun
-        first, relaunched = _launches(tmp_path)
-        assert _gone(first)
-        assert alive(relaunched)
-        assert (tmp_path / "swarm" / "startup-1" / "owner").read_text().splitlines()[1] == str(relaunched)
-        assert (rechecked.returncode == 0) is (outcome == "recovered")
-        assert len(_launches(tmp_path)) == 2
-    finally:
-        _kill_all(*_launches(tmp_path))
+            assert rerun.returncode == 0 and "reused" not in rerun.stdout, rerun
+            first, relaunched = _launches(tmp_path)
+            assert _gone(first)
+            assert alive(relaunched)
+            assert (tmp_path / "swarm" / "startup-1" / "owner").read_text().splitlines()[1] == str(relaunched)
+            assert (rechecked.returncode == 0) is (outcome == "recovered")
+            assert len(_launches(tmp_path)) == 2
+        finally:
+            _kill_all(*_launches(tmp_path))
 
 
 @pytest.mark.parametrize("case", ["live earlier attempt", "stale earlier attempt"])
 def test_boot_never_reuses_or_stops_another_attempts_instance(tmp_path: Path, case: str) -> None:
-    earlier, paths = _stubborn_lane(tmp_path, attempt=1, boot_prefix="touch healthy; ")
-    facts, _ = _stubborn_lane(tmp_path, attempt=2, boot_prefix="touch healthy; ")
-    facts = replace(facts, lane_config=earlier.lane_config)
-    owner = tmp_path / "swarm" / "startup-1" / "owner"
-    env, wt = recording_env(tmp_path), tmp_path / "wt"
-    bystander = subprocess.Popen(["sleep", "60"])
-    try:
-        if case == "live earlier attempt":
-            booted = run_brief_block(render_qa_brief(earlier, "claude-cloud"), "Boot", wt, paths, env=env, timeout=30)
-            assert booted.returncode == 0, booted.stderr
-            recorded = owner.read_bytes()
-        else:
-            owner.parent.mkdir(parents=True)
-            header = f"{earlier.run_id} {earlier.lane} 1 {earlier.commit}"
-            owner.write_text(f"{header}\n{bystander.pid}\n")
+    with _stubborn_lane(tmp_path, attempt=1, boot_prefix="touch healthy; ") as (earlier, paths, sock):
+      with _stubborn_lane(tmp_path, attempt=2, boot_prefix="touch healthy; ") as (facts, _, _other):
+        facts = replace(facts, lane_config=earlier.lane_config)
+        owner = tmp_path / "swarm" / "startup-1" / "owner"
+        env, wt = recording_env(tmp_path), tmp_path / "wt"
+        bystander = subprocess.Popen(["sleep", "60"])
+        fds = (sock.fileno(),)
+        try:
+            if case == "live earlier attempt":
+                booted = run_brief_block(
+                    render_qa_brief(earlier, "claude-cloud"), "Boot", wt, paths, env=env, timeout=30, pass_fds=fds,
+                )
+                assert booted.returncode == 0, booted.stderr
+                recorded = owner.read_bytes()
+            else:
+                owner.parent.mkdir(parents=True)
+                header = f"{earlier.run_id} {earlier.lane} 1 {earlier.commit}"
+                owner.write_text(f"{header}\n{bystander.pid}\n")
 
-        again = run_brief_block(render_qa_brief(facts, "claude-cloud"), "Boot", wt, paths, env=env, timeout=30)
+            again = run_brief_block(
+                render_qa_brief(facts, "claude-cloud"), "Boot", wt, paths, env=env, timeout=30, pass_fds=fds,
+            )
 
-        assert "reused" not in again.stdout
-        assert alive(bystander.pid)
-        if case == "live earlier attempt":
-            assert again.returncode == 1 and "did not start already answers" in again.stderr, again
-            assert _launches(tmp_path) == [int(recorded.decode().splitlines()[1])]
-            assert alive(_launches(tmp_path)[0])
-            assert owner.read_bytes() == recorded
-        else:
-            assert again.returncode == 0, again.stderr
-            [launched] = _launches(tmp_path)
-            assert owner.read_text().splitlines() == [f"{facts.run_id} {facts.lane} 2 {facts.commit}", str(launched)]
-    finally:
-        bystander.kill()
-        bystander.wait()
-        _kill_all(*_launches(tmp_path))
+            assert "reused" not in again.stdout
+            assert alive(bystander.pid)
+            if case == "live earlier attempt":
+                assert again.returncode == 1 and "did not start already answers" in again.stderr, again
+                assert _launches(tmp_path) == [int(recorded.decode().splitlines()[1])]
+                assert alive(_launches(tmp_path)[0])
+                assert owner.read_bytes() == recorded
+            else:
+                assert again.returncode == 0, again.stderr
+                [launched] = _launches(tmp_path)
+                assert owner.read_text().splitlines() == [f"{facts.run_id} {facts.lane} 2 {facts.commit}", str(launched)]
+        finally:
+            bystander.kill()
+            bystander.wait()
+            _kill_all(*_launches(tmp_path))
 
 
 _FAKE_PROBE_CURL = (
@@ -1453,7 +1482,9 @@ def _probe(tmp_path: Path, backend: str) -> Iterator[_Probe]:
     for tool in _TOOLS:
         if found := shutil.which(tool):
             (tools / tool).symlink_to(found)
-    port = free_port()
+    held = reserved_port()
+    sock = held.__enter__()
+    port = port_of(sock)
     env = {
         "PATH": f"{fake}:{tools}", "LOG": str(tmp_path / "posted"), "LANE": str(tmp_path / "lane.pid"),
         "ANSWER": str(tmp_path / "answer"), "CONNS": str(tmp_path / "conns"), "PORT": str(port),
@@ -1467,6 +1498,7 @@ def _probe(tmp_path: Path, backend: str) -> Iterator[_Probe]:
         stranger.wait()
         with suppress(FileNotFoundError, ValueError, ProcessLookupError):
             os.killpg(int((tmp_path / "lane.pid").read_text()), 9)
+        held.__exit__(None, None, None)
 
 
 def _probe_brief(probe: _Probe) -> tuple[LaneFacts, str]:
@@ -1592,7 +1624,9 @@ _HTTPS_ANSWERS = '#!/bin/bash\n[ -f "$UP" ] && [[ " $* " == *" $URL "* ]] && exi
 
 
 def test_https_loopback_answer_is_never_credited_to_the_lane(tmp_path: Path) -> None:
-    url, pid = f"https://localhost:{free_port()}/", tmp_path / "lane.pid"
+    held = reserved_port()
+    reserved = held.__enter__()
+    url, pid = f"https://localhost:{port_of(reserved)}/", tmp_path / "lane.pid"
     facts = _with_startup(verify=None, lane_config=replace(
         QA_FACTS.lane_config, recover=None, doctor=(), base_url=url,
         boot=f"echo $$ > {pid}; touch {tmp_path / 'up'}; exec sleep 30",
@@ -1616,6 +1650,7 @@ def test_https_loopback_answer_is_never_credited_to_the_lane(tmp_path: Path) -> 
         assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
         assert _gone(int(pid.read_text()))
     finally:
+        held.__exit__(None, None, None)
         with suppress(FileNotFoundError, ValueError, ProcessLookupError):
             os.killpg(int(pid.read_text()), 9)
 
@@ -1699,7 +1734,9 @@ class _TransientStranger:
 def _transient(tmp_path: Path) -> Iterator[tuple[_TransientStranger, LaneFacts, dict[str, str]]]:
     if not (shutil.which("ss") or shutil.which("lsof")):
         pytest.skip("needs a listener backend")
-    port = free_port()
+    held = reserved_port()
+    reserved = held.__enter__()
+    port = port_of(reserved)
     stranger = _TransientStranger(tmp_path, port)
     try:
         lane_probe = socket.socket(socket.AF_INET6)
@@ -1737,6 +1774,7 @@ def _transient(tmp_path: Path) -> Iterator[tuple[_TransientStranger, LaneFacts, 
         stranger.thread.join(10)
         with suppress(FileNotFoundError, ValueError, ProcessLookupError):
             os.killpg(int(pid.read_text()), 9)
+        held.__exit__(None, None, None)
 
 
 def _hits(root: Path) -> int:
@@ -1821,11 +1859,14 @@ def _serving(url: str) -> bool:
 def test_dual_stack_loopback_services_on_one_port(tmp_path: Path, runner: str, host: str, bind: str) -> None:
     if not (shutil.which("ss") or shutil.which("lsof")):
         pytest.skip("no listener backend here")
-    port, pid = free_port(), tmp_path / "lane.pid"
+    pid = tmp_path / "lane.pid"
+    held = reserved_port(inheritable=True)
+    sock = held.__enter__()
+    port = port_of(sock)
     url = f"http://{host}:{port}/"
     facts = _with_startup(verify=None, lane_config=replace(
         QA_FACTS.lane_config, recover=None, doctor=(), base_url=url,
-        boot=f"echo $$ > {pid}; exec {shlex.quote(sys.executable)} -m http.server --bind {bind} {port}",
+        boot=f"echo $$ > {pid}; exec {bound_http_server(sock)}",
     ))
     brief = render_qa_brief(facts, runner)
     (tmp_path / "wt").mkdir()
@@ -1833,7 +1874,9 @@ def test_dual_stack_loopback_services_on_one_port(tmp_path: Path, runner: str, h
     env = recording_env(tmp_path)
     try:
         if host == "localhost":
-            booted = run_brief_block(brief, "Boot", tmp_path / "wt", paths, env=env, timeout=30)
+            booted = run_brief_block(
+                brief, "Boot", tmp_path / "wt", paths, env=env, timeout=30, pass_fds=(sock.fileno(),),
+            )
             assert booted.returncode == 0, booted.stderr
             with _v6_stranger(port):
                 answered = subprocess.run(
@@ -1848,21 +1891,22 @@ def test_dual_stack_loopback_services_on_one_port(tmp_path: Path, runner: str, h
             assert _gone(int(pid.read_text()))
         else:
             with _v6_stranger(port):
-                booted = run_brief_block(brief, "Boot", tmp_path / "wt", paths, env=env, timeout=30)
+                booted = run_brief_block(
+                    brief, "Boot", tmp_path / "wt", paths, env=env, timeout=30, pass_fds=(sock.fileno(),),
+                )
                 assert booted.returncode == 0, booted.stderr
                 replayed = run_brief_block(brief, "Boot", tmp_path / "wt", paths, env=env, timeout=30)
                 assert replayed.returncode == 0 and "reused" in replayed.stdout, replayed
                 assert _serving(f"http://[::1]:{port}/")
     finally:
+        held.__exit__(None, None, None)
         with suppress(FileNotFoundError, ValueError, ProcessLookupError):
             os.killpg(int(pid.read_text()), 9)
 
 
 _QUITTING_LANE = (
     "import socket, sys\n"
-    "s = socket.socket()\n"
-    "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
-    "s.bind(('127.0.0.1', int(sys.argv[1]))); s.listen(8)\n"
+    "s = socket.socket(fileno=int(sys.argv[1])); s.listen(8)\n"
     "c, _ = s.accept(); c.close(); sys.exit(7)\n"
 )
 
@@ -1870,7 +1914,10 @@ _QUITTING_LANE = (
 @pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
 @pytest.mark.parametrize("body", [b"ok", b"x" * 20])
 def test_one_shot_v6_stranger_cannot_establish_readiness(tmp_path: Path, runner: str, body: bytes) -> None:
-    port, pid = free_port(), tmp_path / "lane.pid"
+    pid = tmp_path / "lane.pid"
+    held = reserved_port(inheritable=True)
+    sock = held.__enter__()
+    port = port_of(sock)
     try:
         listener = socket.socket(socket.AF_INET6)
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1900,7 +1947,7 @@ def test_one_shot_v6_stranger_cannot_establish_readiness(tmp_path: Path, runner:
     (tmp_path / "lane.py").write_text(_QUITTING_LANE)
     facts = _with_startup(verify=None, lane_config=replace(
         QA_FACTS.lane_config, recover=None, doctor=(), base_url=f"http://localhost:{port}/",
-        boot=f"echo $$ > {pid}; exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {port}",
+        boot=f"echo $$ > {pid}; exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {sock.fileno()}",
     ))
     block = brief_block(render_qa_brief(facts, runner), "Boot").replace(
         "launch sh -c",
@@ -1908,8 +1955,9 @@ def test_one_shot_v6_stranger_cannot_establish_readiness(tmp_path: Path, runner:
     )
     try:
         booted = run_script(block, tmp_path, {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"},
-                            env=recording_env(tmp_path), timeout=60)
+                            env=recording_env(tmp_path), timeout=60, pass_fds=(sock.fileno(),))
     finally:
+        held.__exit__(None, None, None)
         thread.join(10)
         with suppress(FileNotFoundError, ValueError, ProcessLookupError):
             os.killpg(int(pid.read_text()), 9)
@@ -1923,9 +1971,7 @@ def test_one_shot_v6_stranger_cannot_establish_readiness(tmp_path: Path, runner:
 
 _SHORT_BODY_LANE = (
     "import socket, sys\n"
-    "s = socket.socket()\n"
-    "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
-    "s.bind(('127.0.0.1', int(sys.argv[1]))); s.listen(8)\n"
+    "s = socket.socket(fileno=int(sys.argv[1])); s.listen(8)\n"
     "first = True\n"
     "while True:\n"
     f"{_ACCEPT_REQUEST}"
@@ -1935,26 +1981,29 @@ _SHORT_BODY_LANE = (
 )
 
 
-def _short_body_brief(tmp_path: Path, runner: str, mode: str) -> tuple[LaneFacts, str, Path]:
+def _short_body_brief(tmp_path: Path, runner: str, mode: str) -> tuple[LaneFacts, str, Path, object]:
     if not (shutil.which("ss") or shutil.which("lsof")):
         pytest.skip("no listener backend here")
-    port, pid = free_port(), tmp_path / "lane.pid"
+    held = reserved_port(inheritable=True)
+    sock = held.__enter__()
+    port, pid = port_of(sock), tmp_path / "lane.pid"
     (tmp_path / "lane.py").write_text(_SHORT_BODY_LANE)
     facts = _with_startup(verify=None, lane_config=replace(
         QA_FACTS.lane_config, recover=None, doctor=(), base_url=f"http://127.0.0.1:{port}/",
-        boot=f"echo $$ > {pid}; exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {port} {mode}",
+        boot=f"echo $$ > {pid}; exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {sock.fileno()} {mode}",
     ))
     (tmp_path / "wt").mkdir()
-    return facts, brief_block(render_qa_brief(facts, runner), "Boot"), pid
+    return facts, brief_block(render_qa_brief(facts, runner), "Boot"), pid, (held, sock)
 
 
 @pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
 def test_boot_short_of_its_declared_body_is_not_ready(tmp_path: Path, runner: str) -> None:
-    facts, block, pid = _short_body_brief(tmp_path, runner, "short")
+    facts, block, pid, (held, sock) = _short_body_brief(tmp_path, runner, "short")
     try:
         booted = run_script(block, tmp_path / "wt", {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"},
-                            env=recording_env(tmp_path), timeout=60)
+                            env=recording_env(tmp_path), timeout=60, pass_fds=(sock.fileno(),))
     finally:
+        held.__exit__(None, None, None)
         with suppress(FileNotFoundError, ValueError, ProcessLookupError):
             os.killpg(int(pid.read_text()), 9)
 
@@ -1965,15 +2014,16 @@ def test_boot_short_of_its_declared_body_is_not_ready(tmp_path: Path, runner: st
 
 @pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
 def test_replay_short_of_its_declared_body_is_not_reused(tmp_path: Path, runner: str) -> None:
-    facts, block, pid = _short_body_brief(tmp_path, runner, "replay")
+    facts, block, pid, (held, sock) = _short_body_brief(tmp_path, runner, "replay")
     paths, env = {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"}, recording_env(tmp_path)
     try:
-        booted = run_script(block, tmp_path / "wt", paths, env=env, timeout=60)
+        booted = run_script(block, tmp_path / "wt", paths, env=env, timeout=60, pass_fds=(sock.fileno(),))
         assert booted.returncode == 0 and "boot_seconds" in booted.stdout, booted
         first = int(pid.read_text())
 
         again = run_script(block, tmp_path / "wt", paths, env=env, timeout=60)
     finally:
+        held.__exit__(None, None, None)
         with suppress(FileNotFoundError, ValueError, ProcessLookupError):
             os.killpg(int(pid.read_text()), 9)
 
@@ -1983,7 +2033,10 @@ def test_replay_short_of_its_declared_body_is_not_reused(tmp_path: Path, runner:
 
 @pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
 def test_boot_starts_the_lane_promptly_when_nothing_answers(tmp_path: Path, runner: str) -> None:
-    port, pid = free_port(), tmp_path / "lane.pid"
+    pid = tmp_path / "lane.pid"
+    held = reserved_port()
+    sock = held.__enter__()
+    port = port_of(sock)
     facts = _with_startup(verify=None, lane_config=replace(
         QA_FACTS.lane_config, recover=None, doctor=(), base_url=f"http://127.0.0.1:{port}/",
         boot=f"echo $$ > {pid}; exec sleep 30",
@@ -2000,6 +2053,7 @@ def test_boot_starts_the_lane_promptly_when_nothing_answers(tmp_path: Path, runn
     finally:
         boot.kill()
         boot.wait()
+        held.__exit__(None, None, None)
         with suppress(FileNotFoundError, ValueError, ProcessLookupError):
             os.killpg(int(pid.read_text()), 9)
 
@@ -2152,9 +2206,7 @@ def test_signed_long_cloud_brief_fits_launch_argument_cap(prerequisites: QaLaneP
 
 _SINGLE_RECV_UNDELIMITED_LANE = (
     "import socket, sys\n"
-    "s = socket.socket()\n"
-    "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
-    "s.bind(('127.0.0.1', int(sys.argv[1]))); s.listen(8)\n"
+    "s = socket.socket(fileno=int(sys.argv[1])); s.listen(8)\n"
     "while True:\n"
     "    c, _ = s.accept()\n"
     "    req = c.recv(4096)\n"
@@ -2166,22 +2218,26 @@ _SINGLE_RECV_UNDELIMITED_LANE = (
 def test_boot_probe_sends_request_atomically_to_single_recv_lane(tmp_path: Path) -> None:
     if not (shutil.which("ss") or shutil.which("lsof")):
         pytest.skip("no listener backend here")
-    port, pid = free_port(), tmp_path / "lane.pid"
+    pid = tmp_path / "lane.pid"
+    held = reserved_port(inheritable=True)
+    sock = held.__enter__()
+    port = port_of(sock)
     (tmp_path / "lane.py").write_text(_SINGLE_RECV_UNDELIMITED_LANE)
     facts = _with_startup(verify=None, lane_config=replace(
         QA_FACTS.lane_config, recover=None, doctor=(), base_url=f"http://127.0.0.1:{port}/",
-        boot=f"echo $$ > {pid}; exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {port}",
+        boot=f"echo $$ > {pid}; exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {sock.fileno()}",
     ))
     (tmp_path / "wt").mkdir()
     block = brief_block(render_qa_brief(facts, "claude-cloud"), "Boot")
     paths, env = {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"}, recording_env(tmp_path)
     try:
-        booted = run_script(block, tmp_path / "wt", paths, env=env, timeout=30)
+        booted = run_script(block, tmp_path / "wt", paths, env=env, timeout=30, pass_fds=(sock.fileno(),))
         assert booted.returncode == 0 and "boot_seconds" in booted.stdout, booted
         for _ in range(5):
             reused = run_script(block, tmp_path / "wt", paths, env=env, timeout=30)
             assert reused.returncode == 0 and "reused" in reused.stdout, reused
     finally:
+        held.__exit__(None, None, None)
         with suppress(FileNotFoundError, ValueError, ProcessLookupError):
             os.killpg(int(pid.read_text()), 9)
 
@@ -2974,9 +3030,11 @@ def _npm_project(tmp_path: Path, missing: str | None) -> tuple[Path, str, dict[s
 
 @pytest.mark.parametrize("runner", RUNNERS)
 @pytest.mark.parametrize("missing", [*_CLIS, _BOOT_FILE, None])
-def test_missing_checkout_prerequisite_blocks_before_boot(tmp_path: Path, runner: str, missing: str | None) -> None:
+def test_missing_checkout_prerequisite_blocks_before_boot(
+    tmp_path: Path, runner: str, missing: str | None, unused_base_url: str,
+) -> None:
     clone, sha, env = _npm_project(tmp_path, missing)
-    lane = QaLane(boot="npm ci && touch booted", base_url=f"http://127.0.0.1:{free_port()}/",
+    lane = QaLane(boot="npm ci && touch booted", base_url=unused_base_url,
                   prerequisites=QaLanePrerequisites(_CLIS, (_BOOT_FILE,)))
     facts = replace(QA_FACTS, commit=sha, lane_config=lane)
     brief = render_qa_brief(facts, runner)
@@ -3152,13 +3210,13 @@ def _write_fake_tools(
     ids=["heartbeat-and-startup", "startup-only", "omitted-observations"],
 )
 def test_prerequisite_boot_parity_without_node_modules(
-    tmp_path: Path, shell: str, startup: bool, heartbeat: bool,
+    tmp_path: Path, shell: str, startup: bool, heartbeat: bool, unused_base_url: str,
 ) -> None:
     clone, sha, env = _npm_project(tmp_path, missing=None)
     (tmp_path / "bin/python3").symlink_to(sys.executable)
     lane = QaLane(
         boot="test ! -d node_modules && npm ci && touch booted",
-        base_url=f"http://127.0.0.1:{free_port()}/",
+        base_url=unused_base_url,
         prerequisites=QaLanePrerequisites(_CLIS, (_BOOT_FILE,)),
     )
     facts = replace(QA_FACTS, commit=sha, lane_config=lane)
@@ -3186,7 +3244,9 @@ def test_prerequisite_boot_parity_without_node_modules(
 
 
 @pytest.mark.parametrize("runner", RUNNERS)
-def test_undeclared_project_stays_byte_compatible_and_boots_without_tools(tmp_path: Path, runner: str) -> None:
+def test_undeclared_project_stays_byte_compatible_and_boots_without_tools(
+    tmp_path: Path, runner: str, unused_base_url: str,
+) -> None:
     for case, facts in sorted(QA_CASES.items()):
         expected = render_qa_snapshot(case)
         assert render_qa_brief(facts, runner) == expected
@@ -3195,7 +3255,7 @@ def test_undeclared_project_stays_byte_compatible_and_boots_without_tools(tmp_pa
         assert "Missing prerequisites" not in expected
 
     clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
-    lane = QaLane(boot="touch booted", base_url=f"http://127.0.0.1:{free_port()}/")
+    lane = QaLane(boot="touch booted", base_url=unused_base_url)
     brief = render_qa_brief(replace(QA_FACTS, commit=sha, lane_config=lane), runner)
     worktree = tmp_path / "wt"
     swarm = tmp_path / "swarm"
@@ -3212,7 +3272,9 @@ def test_undeclared_project_stays_byte_compatible_and_boots_without_tools(tmp_pa
 
 
 @pytest.mark.parametrize("boot_file_on", ["base", "head"])
-def test_head_and_base_check_validate_their_own_worktrees(tmp_path: Path, boot_file_on: str) -> None:
+def test_head_and_base_check_validate_their_own_worktrees(
+    tmp_path: Path, boot_file_on: str, unused_base_url: str,
+) -> None:
     clone = tmp_path / "clone"
     _git("init", "-b", "main", clone, cwd=tmp_path)
     (clone / "package.json").write_text("{}")
@@ -3240,7 +3302,7 @@ def test_head_and_base_check_validate_their_own_worktrees(tmp_path: Path, boot_f
     env = _write_fake_tools(tmp_path / "bin")
     lane = QaLane(
         boot="npm ci && touch booted",
-        base_url=f"http://127.0.0.1:{free_port()}/",
+        base_url=unused_base_url,
         prerequisites=QaLanePrerequisites(_CLIS, (_BOOT_FILE,)),
     )
     for kind in ("head", "base-check", "regression"):
@@ -3272,11 +3334,13 @@ def test_head_and_base_check_validate_their_own_worktrees(tmp_path: Path, boot_f
             assert rejection(_lane_row(facts), blocked, facts.verify) is None
 
 
-def test_prerequisite_brief_size_fallback_preserves_verification_and_order(tmp_path: Path) -> None:
+def test_prerequisite_brief_size_fallback_preserves_verification_and_order(
+    tmp_path: Path, unused_base_url: str,
+) -> None:
     storage = _s3_storage(endpoint="https://store.example")
     lane = QaLane(
         boot="npm ci && touch booted",
-        base_url=f"http://127.0.0.1:{free_port()}/",
+        base_url=unused_base_url,
         prerequisites=QaLanePrerequisites(_CLIS, (_BOOT_FILE,)),
     )
 
@@ -3364,7 +3428,7 @@ def test_prerequisite_brief_size_fallback_preserves_verification_and_order(tmp_p
 @pytest.mark.parametrize(("shell", "pipefail"), [("sh", False), ("bash", True)], ids=["sh", "bash-pipefail"])
 @pytest.mark.parametrize("receipt_failure", ["http-errors", "curl-exit-22"])
 def test_prerequisite_sentinel_redaction_and_failing_receipt_handover(
-    tmp_path: Path, shell: str, pipefail: bool, receipt_failure: str,
+    tmp_path: Path, shell: str, pipefail: bool, receipt_failure: str, unused_base_url: str,
 ) -> None:
     sentinels = (
         "sentinel-env-secret-token",
@@ -3405,7 +3469,7 @@ def test_prerequisite_sentinel_redaction_and_failing_receipt_handover(
 
     lane = QaLane(
         boot="npm ci && touch booted",
-        base_url=f"http://127.0.0.1:{free_port()}/",
+        base_url=unused_base_url,
         prerequisites=QaLanePrerequisites(_CLIS, (_BOOT_FILE,)),
     )
     facts = replace(_with_startup(QA_FACTS), commit=sha, lane_config=lane)
