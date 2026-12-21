@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import ast
 import base64
+import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -13,6 +15,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -22,6 +25,7 @@ import pytest
 
 from lib.qa_cloud import _TRIAL_CODE
 from lib.qa_runners import Launched, LaunchFailed, RunnerOutage, registered, submission_uncertain
+from lib.qa_runners.grok_cli_lifecycle import MAX_STATE_BYTES
 from lib.qa_runners.grok_cli_plan import PROVIDER, CheckoutSpec, ChildProfile, LaunchPlan, PinRequest, plan
 from lib.qa_runners.grok_cli_send import GrokCliSendConfig, GrokCliSender, SendCapabilities, SendCommand, build_send
 from lib.qa_trial_profiles import environment_fingerprint
@@ -161,7 +165,8 @@ def hold(kind):
 if sys.argv[1:] == ["cloud", "send", "--help"]:
     with PROBES.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps({{"argv": sys.argv, "cwd": os.getcwd(), "env": dict(os.environ)}}) + "\\n")
-    hold("probe")
+    if not cfg.get("hold_send_only"):
+        hold("probe")
     if cfg.get("help_grandchild_pidfile"):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         Path(cfg["help_grandchild_pidfile"]).write_text(str(child.pid), encoding="utf-8")
@@ -1388,9 +1393,242 @@ def test_sentinels_never_leak_to_process_listing_logs_errors_or_disk(
     surfaces["reprs"] = repr(
         (sender, sender.config, build_send(launch_plan, sender.config, now=NOW), caps, asdict(caps))
     )
-    assert list(work_root.iterdir()) == []
+    receipt = _receipt(work_root, launch_plan)
+    expected = {receipt.parent, receipt.with_suffix(".lock")}
+    if sends:
+        expected.add(receipt)
+    assert set(work_root.rglob("*")) == expected
     for path in tmp_path.rglob("*"):
         if not path.is_relative_to(fake_cli.dir):
             surfaces[str(path)] = f"{path} {path.read_bytes()!r}" if path.is_file() else str(path)
     leaks = [(where, item) for where, text in surfaces.items() for item in _SENTINELS if item in text]
     assert leaks == []
+
+
+def _receipt(root: Path, launch: LaunchPlan) -> Path:
+    stem = hashlib.sha256(launch.lane.lane_id.encode()).hexdigest()[:24]
+    return root / "lanes" / f"{stem}.json"
+
+
+def test_concurrent_submissions_and_worker_reconstruction_adopt_single_send(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launch = _plan(git_fixture, profile_fixture)
+    config = _config(fake_cli.binary, work_root)
+    receipt = _receipt(work_root, launch)
+    reply = {"stdout": json.dumps(_DEFAULT_REPLY)}
+    fake_cli.configure({**reply, "hold_dir": str(fake_cli.dir), "hold_send_only": True})
+    validated = threading.Event()
+
+    def build_contender(*args: Any, **kwargs: Any) -> SendCommand:
+        command = build_send(*args, **kwargs)
+        validated.set()
+        return command
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(GrokCliSender(config).send, launch, now=NOW)
+        deadline = time.monotonic() + 10
+        while not (pidfiles := list(fake_cli.dir.glob("send-*.pid"))):
+            assert not first.done() and time.monotonic() < deadline
+            time.sleep(0.01)
+        try:
+            monkeypatch.setattr("lib.qa_runners.grok_cli_send.build_send", build_contender)
+            second = pool.submit(GrokCliSender(config).send, launch, now=NOW)
+            assert validated.wait(5)
+            pending = json.loads(receipt.read_bytes())
+            with receipt.with_suffix(".lock").open() as lock:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            pidfiles[0].with_suffix(".release").touch()
+        sent, adopted = first.result(), second.result()
+
+    assert len(fake_cli.invocations()) == 1
+    assert pending["state"] == "submitting"
+    assert sent == adopted == Launched(_DEFAULT_REPLY["id"], _DEFAULT_REPLY["url"])
+    assert sent.adopted is False and adopted.adopted is True
+    assert json.loads(receipt.read_bytes()) == {
+        "binding": pending["binding"],
+        "state": "launched",
+        "agent_id": sent.agent_id,
+        "url": sent.url,
+    }
+    restarted = GrokCliSender(config).send(launch, now=NOW)
+    assert restarted == sent and restarted.adopted is True
+    assert len(fake_cli.invocations()) == len(fake_cli.probes()) == 1
+
+
+def test_spawn_failure_allows_retry(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launch = _plan(git_fixture, profile_fixture)
+    config = _config(fake_cli.binary, work_root)
+    popen = subprocess.Popen
+
+    def fail_send(argv: Any, **kwargs: Any) -> Any:
+        if argv[0] == fake_cli.binary and "--help" not in argv:
+            raise OSError
+        return popen(argv, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "Popen", fail_send)
+        with pytest.raises(LaunchFailed, match="grok-send-spawn"):
+            GrokCliSender(config).send(launch, now=NOW)
+    assert not _receipt(work_root, launch).exists()
+    assert GrokCliSender(config).send(launch, now=NOW).adopted is False
+    assert len(fake_cli.invocations()) == 1
+
+
+@pytest.mark.parametrize("failure", ["cli-failed", "receipt-write"])
+def test_reconstruction_preserves_uncertain_submission(
+    failure: str,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launch = _plan(git_fixture, profile_fixture)
+    config = _config(fake_cli.binary, work_root)
+    path = _receipt(work_root, launch)
+    replace_file = os.replace
+
+    def fail_commit(src: str, dst: str, **kwargs: Any) -> None:
+        if dst == path.name and path.exists():
+            raise OSError
+        replace_file(src, dst, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if failure == "receipt-write":
+            patch.setattr(os, "replace", fail_commit)
+        else:
+            fake_cli.configure({"exit_code": 1})
+        with pytest.raises(RunnerOutage, match=f"grok-send-{failure}") as info:
+            GrokCliSender(config).send(launch, now=NOW)
+    assert submission_uncertain(info.value)
+    assert json.loads(path.read_bytes())["state"] == "submitting"
+
+    fake_cli.configure({"stdout": json.dumps(_DEFAULT_REPLY)})
+    with pytest.raises(RunnerOutage, match="grok-send-submission-unresolved") as info:
+        GrokCliSender(config).send(launch, now=NOW)
+    assert submission_uncertain(info.value)
+    assert len(fake_cli.invocations()) == len(fake_cli.probes()) == 1
+
+
+def test_distinct_lane_attempts_cannot_adopt_each_other(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+) -> None:
+    first = _plan(git_fixture, profile_fixture, PinRequest("grok-4.7", "high", "fast"))
+    second = _lane(first, lane_id="lane-7238-attempt-2")
+    sender = GrokCliSender(_config(fake_cli.binary, work_root))
+    one = sender.send(first, now=NOW)
+    fake_cli.configure({"stdout": json.dumps({"id": "run-2", "url": "https://grok.x.ai/runs/run-2"})})
+    two = sender.send(second, now=NOW)
+    assert one.adopted is two.adopted is False
+    assert one.agent_id != two.agent_id
+    for launch, expected in ((first, one), (second, two)):
+        assert json.loads(_receipt(work_root, launch).read_bytes())["agent_id"] == expected.agent_id
+        replay = sender.send(launch, now=NOW)
+        assert replay.adopted is True and replay == expected
+
+    with pytest.raises(LaunchFailed, match="grok-send-receipt-binding-mismatch"):
+        sender.send(_lane(first, model_params=()), now=NOW)
+    assert len(fake_cli.invocations()) == len(fake_cli.probes()) == 2
+
+
+def test_receipt_requires_exact_plan_binding(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+) -> None:
+    launch = _plan(git_fixture, profile_fixture, PinRequest("grok-4.7", "high", "fast"))
+    sender = GrokCliSender(_config(fake_cli.binary, work_root))
+    sender.send(launch, now=NOW)
+    path = _receipt(work_root, launch)
+    receipt = json.loads(path.read_bytes())
+    binding = receipt["binding"]
+    assert binding == {
+        "lane_id": launch.lane.lane_id,
+        "provider": PROVIDER,
+        "account": launch.account,
+        "environment_fingerprint": launch.environment_fingerprint,
+        "repo": launch.lane.repo,
+        "branch": launch.branch,
+        "head": launch.head,
+        "trusted_base": launch.trusted_base,
+        "model": launch.lane.model,
+        "model_params": [list(pair) for pair in launch.lane.model_params],
+    }
+    for key in binding:
+        changed = {**binding, key: [] if key == "model_params" else "different"}
+        raw = json.dumps({**receipt, "binding": changed}).encode()
+        path.write_bytes(raw)
+        with pytest.raises(LaunchFailed, match="grok-send-receipt-binding-mismatch") as info:
+            sender.send(launch, now=NOW)
+        assert not submission_uncertain(info.value)
+        assert path.read_bytes() == raw, key
+    assert len(fake_cli.invocations()) == len(fake_cli.probes()) == 1
+
+
+def test_receipt_symlink_refusal_and_permissions(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+    tmp_path: Path,
+) -> None:
+    launch = _plan(git_fixture, profile_fixture)
+    sender = GrokCliSender(_config(fake_cli.binary, work_root))
+    sender.send(launch, now=NOW)
+    path = _receipt(work_root, launch)
+    for item in (path.parent, path.with_suffix(".lock"), path):
+        assert stat.S_IMODE(item.stat().st_mode) == (0o700 if item.is_dir() else 0o600)
+        target = item.rename(tmp_path / item.name)
+        item.symlink_to(target)
+        with pytest.raises(LaunchFailed):
+            sender.send(launch, now=NOW)
+        item.unlink()
+        target.rename(item)
+    path.unlink()
+    path.mkdir()
+    with pytest.raises(LaunchFailed):
+        sender.send(launch, now=NOW)
+    assert len(fake_cli.invocations()) == len(fake_cli.probes()) == 1
+
+
+def test_unreadable_receipt_stays_uncertain(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    work_root: Path,
+) -> None:
+    launch = _plan(git_fixture, profile_fixture)
+    sender = GrokCliSender(_config(fake_cli.binary, work_root))
+    sender.send(launch, now=NOW)
+    path = _receipt(work_root, launch)
+    raw = path.read_bytes()
+    valid = json.loads(raw)
+    for invalid in (
+        b"[]", b"{", b"\xff", raw + b" " * MAX_STATE_BYTES,
+        json.dumps({**valid, "agent_id": "../other"}).encode(),
+        json.dumps({**valid, "url": "https://example.org/?private"}).encode(),
+        json.dumps({**valid, "state": "unknown"}).encode(),
+    ):
+        path.write_bytes(invalid)
+        with pytest.raises(RunnerOutage, match="grok-send-receipt-unreadable") as info:
+            sender.send(launch, now=NOW)
+        assert submission_uncertain(info.value)
+        assert path.read_bytes() == invalid
+    assert len(fake_cli.invocations()) == len(fake_cli.probes()) == 1
