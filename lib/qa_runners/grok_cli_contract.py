@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from lib.qa_runners.grok_cli_plan import SUPPORTED_CLI_PARAMS, PinRequest
 
 MAX_HELP_BYTES = 16384
 MAX_HELP_LINES = 256
+PINNED_CLI_VERSION = "2.0.25"
 
 CLOUD_SUBCOMMANDS: frozenset[str] = frozenset({"send", "get", "list", "stop", "cancel"})
 SEND_FLAGS: frozenset[str] = frozenset(
@@ -15,6 +17,11 @@ SEND_FLAGS: frozenset[str] = frozenset(
 )
 GET_FLAGS: frozenset[str] = frozenset({"--format"})
 LIST_FLAGS: frozenset[str] = frozenset({"--limit", "--status", "--format", "--cursor"})
+
+PRIVATE_DELIVERY_METHODS: frozenset[str] = frozenset({"stdin-isolation-probe"})
+REMOTE_TERMINAL_METHODS: frozenset[str] = frozenset({"remote-terminal-state-probe"})
+SAFE_REPLY_METHODS: frozenset[str] = frozenset({"structured-format-schema-probe"})
+PAGING_METHODS: frozenset[str] = frozenset({"cursor-exhaustion-probe"})
 
 _FLAG_ALLOWLISTS: dict[str, frozenset[str]] = {
     "cloud": frozenset(),
@@ -38,14 +45,19 @@ KNOWN_REASONS: frozenset[str] = frozenset(
     {
         "ambiguous-help",
         "incompatible-requested-flags",
+        "incomplete-proof",
         "missing-required-flags",
         "missing-required-subcommand",
         "missing-unattended-stop",
         "unproved-private-input",
+        "unproved-remote-terminal-confirmation",
+        "unproved-safe-reply-interpretation",
         "unsupported-paging",
         "unsupported-pin-or-param",
+        "unverified-release",
     }
 )
+_UNVERIFIED_REASONS: frozenset[str] = frozenset({"ambiguous-help", "incomplete-proof", "unverified-release"})
 _REQUESTABLE_FLAGS = SEND_FLAGS | LIST_FLAGS
 _REQUIRED_SUBCOMMANDS = frozenset({"send", "get", "list"})
 _REQUIRED_SEND_FLAGS = frozenset({"--message", "--model", "--format"})
@@ -53,6 +65,7 @@ _REQUIRED_SEND_FLAGS = frozenset({"--message", "--model", "--format"})
 # Copies of the grok_cli_plan pin rules: lib/ may not add private cross-module imports.
 _GROK_PIN_RE = re.compile(r"\Agrok-[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
 _PARAM_VALUE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
+_CLI_VERSION_RE = re.compile(r"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9][A-Za-z0-9._-]{0,31})?\Z")
 _UNRESOLVED_SEGMENTS = frozenset({"auto", "default", "latest", "unknown"})
 
 
@@ -66,6 +79,56 @@ class HelpFixtures:
 
 
 @dataclass(frozen=True)
+class PrivateDeliveryEvidence:
+    cli_version: str
+    verified: bool
+    method: str
+    flag: str = "--stdin"
+    dash_message_parsed: bool = False
+
+
+@dataclass(frozen=True)
+class RemoteTerminalEvidence:
+    cli_version: str
+    verified: bool
+    method: str
+    stop_subcommand: str
+
+
+@dataclass(frozen=True)
+class SafeReplyEvidence:
+    cli_version: str
+    verified: bool
+    method: str
+    format_flag: str = "--format"
+
+
+@dataclass(frozen=True)
+class PagingEvidence:
+    cli_version: str
+    verified: bool
+    method: str
+    cursor_flag: str = "--cursor"
+
+
+@dataclass(frozen=True)
+class CapabilityEvidence:
+    cli_version: str
+    private_delivery: PrivateDeliveryEvidence | None = None
+    remote_terminal_confirmation: RemoteTerminalEvidence | None = None
+    safe_reply_interpretation: SafeReplyEvidence | None = None
+    paging: PagingEvidence | None = None
+
+
+_EVIDENCE_RECORD_TYPES = (
+    PrivateDeliveryEvidence,
+    RemoteTerminalEvidence,
+    SafeReplyEvidence,
+    PagingEvidence,
+)
+
+
+@dataclass(frozen=True)
 class CapabilityMatrix:
     subcommands: frozenset[str]
     send_flags: frozenset[str]
@@ -75,6 +138,31 @@ class CapabilityMatrix:
     send_value_flags: frozenset[str]
     get_value_flags: frozenset[str]
     list_value_flags: frozenset[str]
+
+    def __post_init__(self) -> None:
+        for name, allowed in (
+            ("subcommands", CLOUD_SUBCOMMANDS),
+            ("send_flags", SEND_FLAGS),
+            ("get_flags", GET_FLAGS),
+            ("list_flags", LIST_FLAGS),
+            ("send_value_flags", SEND_FLAGS),
+            ("get_value_flags", GET_FLAGS),
+            ("list_value_flags", LIST_FLAGS),
+        ):
+            values = getattr(self, name)
+            if (
+                type(values) is not frozenset
+                or not all(type(item) is str for item in values)
+                or not (values <= allowed)
+            ):
+                raise ValueError(f"{name} must be a frozenset of closed-vocabulary strings")
+        for value_name, flag_name in (
+            ("send_value_flags", "send_flags"),
+            ("get_value_flags", "get_flags"),
+            ("list_value_flags", "list_flags"),
+        ):
+            if not (getattr(self, value_name) <= getattr(self, flag_name)):
+                raise ValueError(f"{value_name} must be a subset of {flag_name}")
 
     @property
     def stop_subcommand(self) -> bool:
@@ -110,17 +198,25 @@ class ContractDecision:
     def __post_init__(self) -> None:
         if self.launch_authorized is not False:
             raise ValueError("a contract decision cannot authorize a launch")
+        if self.matrix is not None and not isinstance(self.matrix, CapabilityMatrix):
+            raise ValueError("matrix must be a CapabilityMatrix or None")
         for name, allowed in (
             ("reasons", KNOWN_REASONS),
             ("rejected_flags", _REQUESTABLE_FLAGS),
             ("unsupported_params", SUPPORTED_CLI_PARAMS),
         ):
-            if not set(getattr(self, name)) <= allowed:
+            values = getattr(self, name)
+            if (
+                type(values) is not tuple
+                or not all(type(item) is str for item in values)
+                or tuple(sorted(set(values))) != values
+                or not (set(values) <= allowed)
+            ):
                 raise ValueError(f"{name} holds a value outside the closed vocabulary")
 
     @property
     def status(self) -> Literal["compatible", "incompatible", "unverified"]:
-        if self.matrix is None:
+        if self.matrix is None or bool(set(self.reasons) & _UNVERIFIED_REASONS):
             return "unverified"
         return "incompatible" if self.reasons else "compatible"
 
@@ -128,7 +224,7 @@ class ContractDecision:
 def grok_cli_2_0_25_help() -> HelpFixtures:
     """Synthetic help modelling only the publisher-pinned 2.0.25 surface, not captured CLI output."""
     return HelpFixtures(
-        cli_version="2.0.25",
+        cli_version=PINNED_CLI_VERSION,
         cloud=(
             "Usage: grok cloud [options] [command]\n"
             "\n"
@@ -204,6 +300,7 @@ def parse_help(text: object, command: str) -> tuple[frozenset[str], frozenset[st
     required_section = "Commands:" if command == "cloud" else "Options:"
 
     seen_sections: set[str] = set()
+    sections_with_rows: set[str] = set()
     subcommands: set[str] = set()
     flags: set[str] = set()
     value_flags: set[str] = set()
@@ -243,6 +340,7 @@ def parse_help(text: object, command: str) -> tuple[frozenset[str], frozenset[st
             rows_described = described
         if described != rows_described:
             return None
+        sections_with_rows.add(section)
         names = ("short", "long") if section == "Options:" else ("cmd",)
         tokens = [row[name] for name in names if row[name] is not None]
         target = flags if section == "Options:" else subcommands
@@ -253,7 +351,7 @@ def parse_help(text: object, command: str) -> tuple[frozenset[str], frozenset[st
             if section == "Options:" and (row["arg"] or "").startswith("<"):
                 value_flags.add(token)
 
-    if required_section not in seen_sections:
+    if required_section not in seen_sections or not (seen_sections <= sections_with_rows):
         return None
     return (
         frozenset(subcommands) & CLOUD_SUBCOMMANDS,
@@ -263,6 +361,8 @@ def parse_help(text: object, command: str) -> tuple[frozenset[str], frozenset[st
 
 
 def capability_matrix(help: HelpFixtures) -> CapabilityMatrix | None:
+    if not isinstance(help, HelpFixtures):
+        return None
     cloud = parse_help(help.cloud, "cloud")
     send = parse_help(help.send, "send")
     get = parse_help(help.get, "get")
@@ -278,6 +378,139 @@ def capability_matrix(help: HelpFixtures) -> CapabilityMatrix | None:
         get_value_flags=get[2],
         list_value_flags=list_help[2],
     )
+
+
+def _valid_cli_version(version: object) -> bool:
+    if type(version) is not str or len(version) > 64 or _CLI_VERSION_RE.fullmatch(version) is None:
+        return False
+    return not (set(re.split(r"[^a-z0-9]+", version.lower())) & _UNRESOLVED_SEGMENTS)
+
+
+def _version_matches(version: object, help_version: str, help_version_valid: bool) -> bool:
+    return help_version_valid and _valid_cli_version(version) and version == help_version
+
+
+def verify_capability_evidence(
+    help: HelpFixtures,
+    matrix: CapabilityMatrix | None,
+    evidence: CapabilityEvidence | None,
+    *,
+    expected_cli_version: str | None = None,
+) -> tuple[str, ...]:
+    reasons: set[str] = set()
+    if not isinstance(help, HelpFixtures):
+        return ("ambiguous-help",)
+    if not isinstance(matrix, CapabilityMatrix):
+        reasons.add("ambiguous-help")
+
+    help_version = help.cli_version
+    help_version_valid = _valid_cli_version(help_version)
+    if not help_version_valid:
+        reasons.add("unverified-release")
+    if expected_cli_version is not None and not _version_matches(
+        expected_cli_version, help_version, help_version_valid
+    ):
+        reasons.add("unverified-release")
+
+    valid_evidence: CapabilityEvidence | None = None
+    if evidence is None:
+        if not help_version_valid or help_version != PINNED_CLI_VERSION:
+            reasons.add("unverified-release")
+    elif type(evidence) is CapabilityEvidence:
+        valid_evidence = evidence
+        if not _version_matches(evidence.cli_version, help_version, help_version_valid):
+            reasons.add("unverified-release")
+        for sub in (
+            evidence.private_delivery,
+            evidence.remote_terminal_confirmation,
+            evidence.safe_reply_interpretation,
+            evidence.paging,
+        ):
+            if type(sub) in _EVIDENCE_RECORD_TYPES and not _version_matches(
+                sub.cli_version, help_version, help_version_valid
+            ):
+                reasons.add("unverified-release")
+    else:
+        reasons.add("incomplete-proof")
+        if not help_version_valid or help_version != PINNED_CLI_VERSION:
+            reasons.add("unverified-release")
+
+    if not isinstance(matrix, CapabilityMatrix):
+        return tuple(sorted(reasons))
+
+    private_record = None if valid_evidence is None else valid_evidence.private_delivery
+    if type(private_record) is PrivateDeliveryEvidence and (
+        private_record.dash_message_parsed is not False
+        or type(private_record.flag) is not str
+        or private_record.flag != "--stdin"
+    ):
+        reasons.add("incomplete-proof")
+        reasons.add("unproved-private-input")
+
+    safe_reply_declared = (
+        "--format" in matrix.send_value_flags
+        and "--format" in matrix.get_value_flags
+        and "--format" in matrix.list_value_flags
+    )
+    stop_allowed = _STOP_SUBCOMMANDS & matrix.subcommands
+    checks: tuple[tuple[bool, object, type[Any], frozenset[str], Callable[[Any], bool], str], ...] = (
+        (
+            matrix.private_input_channel,
+            private_record,
+            PrivateDeliveryEvidence,
+            PRIVATE_DELIVERY_METHODS,
+            lambda r: type(r.flag) is str and r.flag == "--stdin" and r.dash_message_parsed is False,
+            "unproved-private-input",
+        ),
+        (
+            matrix.stop_subcommand,
+            None if valid_evidence is None else valid_evidence.remote_terminal_confirmation,
+            RemoteTerminalEvidence,
+            REMOTE_TERMINAL_METHODS,
+            lambda r: type(r.stop_subcommand) is str and r.stop_subcommand in stop_allowed,
+            "unproved-remote-terminal-confirmation",
+        ),
+        (
+            safe_reply_declared,
+            None if valid_evidence is None else valid_evidence.safe_reply_interpretation,
+            SafeReplyEvidence,
+            SAFE_REPLY_METHODS,
+            lambda r: type(r.format_flag) is str and r.format_flag == "--format",
+            "unproved-safe-reply-interpretation",
+        ),
+        (
+            matrix.complete_paging,
+            None if valid_evidence is None else valid_evidence.paging,
+            PagingEvidence,
+            PAGING_METHODS,
+            lambda r: type(r.cursor_flag) is str and r.cursor_flag == "--cursor",
+            "unsupported-paging",
+        ),
+    )
+    for declared, record, record_type, methods, field_matches, token in checks:
+        if declared:
+            strong = (
+                type(record) is record_type
+                and _version_matches(record.cli_version, help_version, help_version_valid)
+                and record.verified is True
+                and type(record.method) is str
+                and record.method in methods
+                and field_matches(record)
+            )
+            if not strong:
+                reasons.add("incomplete-proof")
+                reasons.add(token)
+        elif record is not None:
+            consistent_negative = (
+                type(record) is record_type
+                and _version_matches(record.cli_version, help_version, help_version_valid)
+                and record.verified is False
+            )
+            if not consistent_negative:
+                reasons.add("incomplete-proof")
+                reasons.add(token)
+
+    return tuple(sorted(reasons))
 
 
 def _model_supported(request: CommandRequest) -> bool:
