@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from lib.qa_runners.grok_cli_plan import SUPPORTED_CLI_PARAMS, PinRequest
@@ -10,6 +10,7 @@ from lib.qa_runners.grok_cli_plan import SUPPORTED_CLI_PARAMS, PinRequest
 MAX_HELP_BYTES = 16384
 MAX_HELP_LINES = 256
 PINNED_CLI_VERSION = "2.0.25"
+SYNTHETIC_COMPATIBLE_CLI_VERSION = "0.0.0-synthetic"
 
 CLOUD_SUBCOMMANDS: frozenset[str] = frozenset({"send", "get", "list", "stop", "cancel"})
 SEND_FLAGS: frozenset[str] = frozenset(
@@ -55,6 +56,19 @@ KNOWN_REASONS: frozenset[str] = frozenset(
         "unsupported-paging",
         "unsupported-pin-or-param",
         "unverified-release",
+    }
+)
+ABSENCE_REASONS: frozenset[str] = frozenset(
+    {
+        "contract-not-compatible",
+        "filtered-listing",
+        "invalid-decision",
+        "invalid-listing",
+        "limited-listing",
+        "non-exhausted-listing",
+        "truncated-listing",
+        "unpaged-listing",
+        "unsupported-paging",
     }
 )
 _UNVERIFIED_REASONS: frozenset[str] = frozenset({"ambiguous-help", "incomplete-proof", "unverified-release"})
@@ -271,6 +285,51 @@ def grok_cli_2_0_25_help() -> HelpFixtures:
             "  --format <format>    output format\n"
             "  -h, --help           display help for command\n"
         ),
+    )
+
+
+@dataclass(frozen=True)
+class SyntheticCompatibleInputs:
+    help: HelpFixtures
+    request: CommandRequest
+    evidence: CapabilityEvidence
+    expected_cli_version: str
+
+
+def synthetic_compatible_contract_inputs(
+    *, approved_model: str = "grok-4.7", pin: PinRequest | None = None, stop_subcommand: str = "stop"
+) -> SyntheticCompatibleInputs:
+    """Build offline inputs for a hypothetical release. No CLI output or probes were captured."""
+    if type(stop_subcommand) is not str or stop_subcommand not in _STOP_SUBCOMMANDS:
+        raise ValueError("stop subcommand must be stop or cancel")
+    version = SYNTHETIC_COMPATIBLE_CLI_VERSION
+    base = grok_cli_2_0_25_help()
+    return SyntheticCompatibleInputs(
+        help=replace(
+            base,
+            cli_version=version,
+            cloud=base.cloud + f"  {stop_subcommand} <id>  end a cloud task\n",
+            send=base.send + (
+                "  --stdin           read message from stdin\n"
+                "  --effort <level>  reasoning effort\n"
+                "  --speed <speed>   response speed\n"
+            ),
+            list_help=base.list_help + "  --cursor <cursor>    next page\n",
+        ),
+        request=CommandRequest(
+            pin=PinRequest(approved_model) if pin is None else pin,
+            approved_models=frozenset({approved_model}),
+        ),
+        evidence=CapabilityEvidence(
+            cli_version=version,
+            private_delivery=PrivateDeliveryEvidence(version, True, "stdin-isolation-probe"),
+            remote_terminal_confirmation=RemoteTerminalEvidence(
+                version, True, "remote-terminal-state-probe", stop_subcommand
+            ),
+            safe_reply_interpretation=SafeReplyEvidence(version, True, "structured-format-schema-probe"),
+            paging=PagingEvidence(version, True, "cursor-exhaustion-probe"),
+        ),
+        expected_cli_version=version,
     )
 
 
@@ -587,3 +646,59 @@ def evaluate_contract(
         unsupported_params=tuple(sorted(unsupported_params)),
         matrix=matrix,
     )
+
+
+@dataclass(frozen=True)
+class ListingObservation:
+    limit: object = None
+    status_filter: object = None
+    truncated: object = True
+    paged: object = False
+    exhausted: object = False
+
+
+@dataclass(frozen=True)
+class AbsenceDecision:
+    proves_absence: bool
+    reasons: tuple[str, ...]
+    launch_authorized: Literal[False] = False
+
+    def __post_init__(self) -> None:
+        if self.launch_authorized is not False:
+            raise ValueError("an absence decision cannot authorize a launch")
+        if (
+            type(self.reasons) is not tuple
+            or not all(type(reason) is str and reason in ABSENCE_REASONS for reason in self.reasons)
+            or tuple(sorted(set(self.reasons))) != self.reasons
+        ):
+            raise ValueError("expected sorted, unique absence reasons from the closed vocabulary")
+        if self.proves_absence is not (self.reasons == ()):
+            raise ValueError("proves_absence must be true exactly when reasons are empty")
+
+
+def listing_proves_absence(decision: object, listing: object) -> AbsenceDecision:
+    """Check whether a listing the caller searched without a match covers every task."""
+    reasons: set[str] = set()
+    if type(decision) is not ContractDecision:
+        reasons.add("invalid-decision")
+    else:
+        if decision.status != "compatible":
+            reasons.add("contract-not-compatible")
+        if decision.matrix is None or not decision.matrix.complete_paging:
+            reasons.add("unsupported-paging")
+
+    if type(listing) is not ListingObservation:
+        reasons.add("invalid-listing")
+    else:
+        if listing.limit is not None:
+            reasons.add("limited-listing")
+        if listing.status_filter is not None:
+            reasons.add("filtered-listing")
+        if listing.truncated is not False:
+            reasons.add("truncated-listing")
+        if listing.paged is not True:
+            reasons.add("unpaged-listing")
+        if listing.exhausted is not True:
+            reasons.add("non-exhausted-listing")
+
+    return AbsenceDecision(proves_absence=not reasons, reasons=tuple(sorted(reasons)))

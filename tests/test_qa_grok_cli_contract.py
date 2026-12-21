@@ -12,6 +12,7 @@ import pytest
 
 from lib.qa_runners import grok_cli_contract, grok_cli_plan, registered
 from lib.qa_runners.grok_cli_contract import (
+    ABSENCE_REASONS,
     KNOWN_REASONS,
     MAX_HELP_BYTES,
     MAX_HELP_LINES,
@@ -20,10 +21,13 @@ from lib.qa_runners.grok_cli_contract import (
     PRIVATE_DELIVERY_METHODS,
     REMOTE_TERMINAL_METHODS,
     SAFE_REPLY_METHODS,
+    SYNTHETIC_COMPATIBLE_CLI_VERSION,
+    AbsenceDecision,
     CapabilityEvidence,
     CommandRequest,
     ContractDecision,
     HelpFixtures,
+    ListingObservation,
     PagingEvidence,
     PrivateDeliveryEvidence,
     RemoteTerminalEvidence,
@@ -31,7 +35,9 @@ from lib.qa_runners.grok_cli_contract import (
     capability_matrix,
     evaluate_contract,
     grok_cli_2_0_25_help,
+    listing_proves_absence,
     parse_help,
+    synthetic_compatible_contract_inputs,
     verify_capability_evidence,
 )
 from lib.qa_runners.grok_cli_lifecycle import _parse_cloud_help
@@ -1494,3 +1500,154 @@ def test_negative_matrix_zero_raw_provider_material(
             assert "sentinel" not in lowered, text
             for sentinel in sentinels:
                 assert sentinel not in text, text
+
+
+@pytest.mark.parametrize("stop_subcommand", ["stop", "cancel"])
+def test_synthetic_compatible_inputs_evaluate_compatible(stop_subcommand: str) -> None:
+    inputs = synthetic_compatible_contract_inputs(stop_subcommand=stop_subcommand)
+    assert inputs.help.cli_version == inputs.expected_cli_version == SYNTHETIC_COMPATIBLE_CLI_VERSION
+    assert inputs.expected_cli_version != PINNED_CLI_VERSION
+    assert inputs.request.pin == PinRequest("grok-4.7")
+    decision = evaluate_contract(**vars(inputs))
+    assert decision.status == "compatible"
+    assert decision.reasons == ()
+    assert decision.matrix is not None and decision.matrix.complete_paging is True
+    assert decision.matrix.subcommands & {"stop", "cancel"} == {stop_subcommand}
+    assert decision.launch_authorized is False
+
+
+def test_synthetic_compatible_inputs_reject_unknown_stop_subcommand() -> None:
+    with pytest.raises(ValueError):
+        synthetic_compatible_contract_inputs(stop_subcommand="halt")
+
+
+def test_synthetic_compatible_inputs_pin_variants() -> None:
+    pin = PinRequest("grok-x", effort="high", speed="fast")
+    inputs = synthetic_compatible_contract_inputs(approved_model="grok-x", pin=pin)
+    assert inputs.request.pin == pin
+    assert evaluate_contract(**vars(inputs)).status == "compatible"
+    unapproved = synthetic_compatible_contract_inputs(pin=pin)
+    refused = evaluate_contract(**vars(unapproved))
+    assert (refused.status, refused.reasons) == ("incompatible", ("unsupported-pin-or-param",))
+
+
+_COMPLETE_LISTING = ListingObservation(truncated=False, paged=True, exhausted=True)
+
+
+def test_listing_proves_absence_complete_cursor_exhausted() -> None:
+    decision = evaluate_contract(**vars(synthetic_compatible_contract_inputs()))
+    result = listing_proves_absence(decision, _COMPLETE_LISTING)
+    assert result.proves_absence is True
+    assert result.reasons == ()
+    assert result.launch_authorized is False
+
+
+@pytest.mark.parametrize(
+    ("proves_absence", "reasons", "launch_authorized"),
+    [
+        (True, (), True),
+        (True, (), 0),
+        (1, (), False),
+        (True, ("invalid-listing",), False),
+        (False, (), False),
+        (False, ("unknown",), False),
+        (False, ("limited-listing", "filtered-listing"), False),
+        (False, ("invalid-listing", "invalid-listing"), False),
+        (False, ["invalid-listing"], False),
+        (False, ([],), False),
+    ],
+)
+def test_absence_decision_closed_vocabulary(proves_absence: Any, reasons: Any, launch_authorized: Any) -> None:
+    with pytest.raises(ValueError):
+        AbsenceDecision(proves_absence, reasons, launch_authorized)
+
+
+@pytest.mark.parametrize(
+    ("listing", "reasons"),
+    [
+        (replace(_COMPLETE_LISTING, limit=0), ("limited-listing",)),
+        (replace(_COMPLETE_LISTING, limit=50), ("limited-listing",)),
+        (replace(_COMPLETE_LISTING, status_filter="running"), ("filtered-listing",)),
+        (replace(_COMPLETE_LISTING, status_filter=""), ("filtered-listing",)),
+        (replace(_COMPLETE_LISTING, truncated=True), ("truncated-listing",)),
+        (replace(_COMPLETE_LISTING, truncated=0), ("truncated-listing",)),
+        (replace(_COMPLETE_LISTING, paged=False), ("unpaged-listing",)),
+        (replace(_COMPLETE_LISTING, paged=1), ("unpaged-listing",)),
+        (replace(_COMPLETE_LISTING, exhausted=False), ("non-exhausted-listing",)),
+        (replace(_COMPLETE_LISTING, exhausted=1), ("non-exhausted-listing",)),
+        (replace(_COMPLETE_LISTING, exhausted="true"), ("non-exhausted-listing",)),
+        (replace(_COMPLETE_LISTING, exhausted=None), ("non-exhausted-listing",)),
+        (ListingObservation(), ("non-exhausted-listing", "truncated-listing", "unpaged-listing")),
+        (asdict(_COMPLETE_LISTING), ("invalid-listing",)),
+        ("raw", ("invalid-listing",)),
+    ],
+)
+def test_listing_proves_absence_refuses_listing(listing: object, reasons: tuple[str, ...]) -> None:
+    decision = evaluate_contract(**vars(synthetic_compatible_contract_inputs()))
+    result = listing_proves_absence(decision, listing)
+    assert result.proves_absence is False
+    assert result.reasons == reasons
+    assert result.launch_authorized is False
+
+
+def test_listing_proves_absence_requires_compatible_contract_and_cursor() -> None:
+    inputs = synthetic_compatible_contract_inputs()
+    compatible = evaluate_contract(**vars(inputs))
+    pinned = grok_cli_2_0_25_help()
+    unsupported = ("contract-not-compatible", "unsupported-paging")
+    no_cursor = replace(compatible, matrix=capability_matrix(pinned))
+    assert no_cursor.status == "compatible"
+    for decision, reasons in (
+        (None, ("invalid-decision",)),
+        (object(), ("invalid-decision",)),
+        (evaluate_contract(pinned, _request()), unsupported),
+        (evaluate_contract(pinned, _request(), _safe_reply_evidence()), unsupported),
+        (replace(compatible, matrix=None), unsupported),
+        (evaluate_contract(inputs.help, inputs.request), ("contract-not-compatible",)),
+        (evaluate_contract(inputs.help, _request(PinRequest("grok-y")), inputs.evidence), ("contract-not-compatible",)),
+        (no_cursor, ("unsupported-paging",)),
+    ):
+        result = listing_proves_absence(decision, _COMPLETE_LISTING)
+        assert result.proves_absence is False
+        assert result.reasons == reasons
+        assert result.launch_authorized is False
+
+
+def test_absence_decision_zero_raw_material(
+    capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    compatible = evaluate_contract(**vars(synthetic_compatible_contract_inputs()))
+    listing = ListingObservation(
+        limit="SENTINEL_LIMIT_7399",
+        status_filter="SENTINEL_FILTER_7399",
+        truncated="SENTINEL_TRUNCATED_7399",
+        paged="SENTINEL_PAGED_7399",
+        exhausted="SENTINEL_EXHAUSTED_7399",
+    )
+    with caplog.at_level(logging.DEBUG):
+        results = (
+            listing_proves_absence(compatible, listing),
+            listing_proves_absence({"status": "SENTINEL_DECISION_7399"}, "SENTINEL_LISTING_7399"),
+        )
+        with pytest.raises(ValueError) as bad_command:
+            synthetic_compatible_contract_inputs(stop_subcommand="SENTINEL_COMMAND_7399")
+        with pytest.raises(ValueError) as bad_reason:
+            AbsenceDecision(False, ("SENTINEL_REASON_7399",))
+
+    assert capsys.readouterr() == ("", "")
+    assert caplog.records == []
+    assert "sentinel" not in str(bad_command.value).lower()
+    assert "sentinel" not in str(bad_reason.value).lower()
+    assert results[0].reasons == (
+        "filtered-listing",
+        "limited-listing",
+        "non-exhausted-listing",
+        "truncated-listing",
+        "unpaged-listing",
+    )
+    assert results[1].reasons == ("invalid-decision", "invalid-listing")
+    for result in results:
+        assert result.proves_absence is result.launch_authorized is False
+        assert set(result.reasons) <= ABSENCE_REASONS
+        for text in (repr(result), str(result), repr(asdict(result)), json.dumps(asdict(result))):
+            assert "sentinel" not in text.lower()
