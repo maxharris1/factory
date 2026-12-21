@@ -286,7 +286,7 @@ def _candidate_scope(
 
 def _bind_one(
     candidate: Candidate, request: PinRequest, target: LaunchTarget, evidence: TrustedEvidence | None,
-    now: float, max_age: float, logins: dict[str, set[str]],
+    now: float, max_age: float, logins: dict[str, set[str]], saved_account: str | None,
 ) -> BoundCandidate | Refusal:
     if not isinstance(candidate, Candidate):
         return Refusal("invalid-candidate")
@@ -315,7 +315,7 @@ def _bind_one(
     if not all(_fresh(item.observed_at, now, max_age) for item in matching):
         return Refusal("stale-binding")
     try:
-        proof = _proof_issue(snapshot, target, now)
+        proof = _proof_issue(snapshot, target, now, saved_account)
     except OverflowError:
         return Refusal("stale")
     if isinstance(proof, Refusal):
@@ -334,12 +334,13 @@ def bind(
     now: int | float,
     *,
     max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
+    saved_account: str | None = None,
 ) -> BindResult:
     excluded: Counter[str] = Counter()
     verified = []
     logins: dict[str, set[str]] = defaultdict(set)
     for candidate in candidates:
-        result = _bind_one(candidate, request, target, evidence, now, max_age_seconds, logins)
+        result = _bind_one(candidate, request, target, evidence, now, max_age_seconds, logins, saved_account)
         if isinstance(result, Refusal):
             excluded[_bounded(result.code)] += 1
         else:
@@ -522,10 +523,13 @@ def select(
     states: AccountStateReader | None,
     max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
     post_gates: Sequence[Gate] = (),
+    saved_account: str | None = None,
 ) -> Selection | NoSelection:
     if not candidates:
         return NoSelection("no-candidates", ())
-    bound = bind(candidates, request, target, evidence, now, max_age_seconds=max_age_seconds)
+    bound = bind(
+        candidates, request, target, evidence, now, max_age_seconds=max_age_seconds, saved_account=saved_account
+    )
     excluded = Counter(dict(bound.excluded))
 
     unique: dict[str, BoundCandidate] = {}
@@ -546,7 +550,7 @@ def select(
             continue
         result = plan(
             request, candidate.proof, replace(target, account=candidate.account), now, checkout,
-            candidate.profile, environ, post_gates=post_gates,
+            candidate.profile, environ, post_gates=post_gates, saved_account=saved_account,
         )
         if isinstance(result, Refusal):
             excluded[_bounded(result.code)] += 1

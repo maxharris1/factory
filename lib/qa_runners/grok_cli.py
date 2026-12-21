@@ -545,10 +545,14 @@ class LaunchPreparation:
             raise ValueError("a launch preparation requires an explicit pin, a compatible contract and a launch plan")
 
 
-def plan_production_launch(lane: object, opt_in: object, *, now: object) -> LaunchPreparation | ReadinessDecision:
+def plan_production_launch(
+    lane: object, opt_in: object, *, now: object, saved_account: Callable[[str], str | None] | None = None
+) -> LaunchPreparation | ReadinessDecision:
     """Run the readiness steps before the proof bundle, refusing at the first missing one.
 
     It never reads ``opt_in.proof_bundle``; its only side effects are read-only git calls on the checkout.
+    ``saved_account`` names the account on the lane's send receipt. That account's plan survives a closed
+    ``spend_start_before``, so use it only with a sender that rechecks the cutoff before each new send.
     """
     code = _opt_in_issue(opt_in, now)
     if code is not None:
@@ -598,6 +602,7 @@ def plan_production_launch(lane: object, opt_in: object, *, now: object) -> Laun
         states=opt_in.states,
         max_age_seconds=opt_in.max_age_seconds,
         post_gates=(contract_plan_gate(contract, verified_pin=pin),),
+        saved_account=None if saved_account is None else saved_account(lane.lane_id),
     )
     if isinstance(selection, NoSelection):
         code = selection.excluded[0][0] if len(selection.excluded) == 1 else selection.reason
@@ -610,12 +615,15 @@ def plan_production_launch(lane: object, opt_in: object, *, now: object) -> Laun
     return LaunchPreparation(pin, contract, launch_plan, selection.scope)
 
 
-def evaluate_production_readiness(lane: object, opt_in: object, *, now: object) -> ReadinessDecision:
+def evaluate_production_readiness(
+    lane: object, opt_in: object, *, now: object, saved_account: Callable[[str], str | None] | None = None
+) -> ReadinessDecision:
     """Decide whether ``lane`` may use the personal Grok CLI transport, refusing at the first missing proof.
 
     It never sends, registers or launches anything; its only side effects are read-only git calls on the checkout.
+    ``saved_account`` works as in ``plan_production_launch``.
     """
-    prepared = plan_production_launch(lane, opt_in, now=now)
+    prepared = plan_production_launch(lane, opt_in, now=now, saved_account=saved_account)
     if isinstance(prepared, ReadinessDecision):
         return prepared
     assert isinstance(opt_in, ProductionOptIn)
@@ -657,14 +665,18 @@ class GrokCliTransport:
         self._clock = clock
 
     def launch(self, lane: Lane) -> Launched:
-        decision = evaluate_production_readiness(lane, self._opt_in, now=self._clock())
+        decision = evaluate_production_readiness(
+            lane, self._opt_in, now=self._clock(), saved_account=self._sender.saved_account
+        )
         if not decision.allowed:
             raise LaunchFailed(f"grok-transport-{decision.refusal_code}")
         return self._sender.send(decision.launch_plan, contract=decision.contract_decision)
 
     def reconcile(self, lane: Lane) -> Launched:
         """Adopt an already submitted run. It never sends, so it needs no launch proof bundle."""
-        prepared = plan_production_launch(lane, self._opt_in, now=self._clock())
+        prepared = plan_production_launch(
+            lane, self._opt_in, now=self._clock(), saved_account=self._sender.saved_account
+        )
         if isinstance(prepared, ReadinessDecision):
             raise LaunchFailed(f"grok-transport-{prepared.refusal_code}")
         return self._sender.reconcile(prepared.launch_plan)

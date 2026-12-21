@@ -252,6 +252,7 @@ def _proof_issue(
     proof: object,
     target: LaunchTarget,
     now: int | float,
+    saved_account: str | None = None,
 ) -> _ValidatedProof | Refusal:
     if type(now) not in (int, float) or not math.isfinite(now):
         return Refusal("invalid-proof", "now")
@@ -295,7 +296,8 @@ def _proof_issue(
         if type(bound) is not int or bound <= 0:
             return Refusal("invalid-proof", "max_billable_seconds")
         start_before = until - bound
-        if now >= start_before:
+        # The cutoff bars new sends. The account that already sent must stay recoverable.
+        if now >= start_before and target.account != saved_account:
             return Refusal("spend-unprotected", "spend_blocked_until")
 
     by_name: dict[str, _ListingRow] = {}
@@ -712,12 +714,13 @@ def plan(
     environ: Mapping[str, str] | None = None,
     *,
     post_gates: Sequence[Gate] = (),
+    saved_account: str | None = None,
 ) -> LaunchPlan | Refusal:
     target_refusal = _target_issue(target)
     if target_refusal is not None:
         return target_refusal
 
-    validated_proof = _proof_issue(proof, target, now)
+    validated_proof = _proof_issue(proof, target, now, saved_account)
     if isinstance(validated_proof, Refusal):
         return validated_proof
 

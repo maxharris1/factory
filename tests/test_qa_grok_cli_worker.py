@@ -1774,3 +1774,93 @@ def test_transport_rechecks_spend_cutoff_after_intent(
     assert not submission_uncertain(info.value)
     assert intents == ["submitting"]
     assert len(fake_cli.probes()) == 1 and fake_cli.invocations() == [] and _receipts(work_root) == []
+
+
+def test_transport_recovers_saved_receipt_after_spend_cutoff(
+    ready: Any, transport: Any, fake_cli: _FakeCli, work_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane, opt_in = ready(proof=_proof(spend_blocked_until=NOW + 601, max_billable_seconds=600))
+    fake_cli.configure({"help": _LIVE_HELP, "exit_code": 1})
+    with pytest.raises(RunnerOutage, match="^grok-send-cli-failed$"):
+        transport(opt_in).launch(lane)
+    monkeypatch.setitem(globals(), "NOW", NOW + 1)
+
+    def listed(*runs: dict[str, str]) -> None:
+        fake_cli.configure({
+            "help": _LIVE_HELP, "stdout": json.dumps(_SEND_REPLY), "get": json.dumps(run),
+            "list_stdout": json.dumps({"runs": runs, "next_cursor": None}),
+        })
+
+    run = {
+        "id": "run-7481", "account": ACCOUNT, "lane_id": lane.lane_id, "environment": lane.environment_name,
+        "head": lane.commits[0], "repo": lane.repo, "url": "https://grok.x.ai/runs/run-7481",
+    }
+    listed()
+    for act, code in (
+        (transport(opt_in).launch, "submission-unresolved"),
+        (transport(opt_in).reconcile, "reconcile-not-listed"),
+    ):
+        with pytest.raises(RunnerOutage, match=f"^grok-send-{code}$") as info:
+            act(lane)
+        assert submission_uncertain(info.value) and _receipt_state(work_root) == "submitting"
+    listed(run)
+    reads = len(fake_cli.reads())
+    with pytest.raises(LaunchFailed, match="^grok-transport-opt-in-disabled$"):
+        transport(replace(opt_in, enabled=False)).reconcile(lane)
+    assert len(fake_cli.reads()) == reads
+
+    adopted = transport(replace(opt_in, proof_bundle=None)).reconcile(lane)
+    assert adopted == Launched(agent_id=run["id"], url=run["url"]) and adopted.adopted is True
+    assert transport(opt_in).launch(lane) == adopted
+    assert len(fake_cli.probes()) == len(fake_cli.invocations()) == 1
+
+
+def test_transport_refuses_new_send_after_spend_cutoff(
+    ready: Any, transport: Any, fake_cli: _FakeCli, work_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane, opt_in = ready(proof=_proof(spend_blocked_until=NOW + 601, max_billable_seconds=600))
+    opened = NOW
+    monkeypatch.setitem(globals(), "NOW", opened + 1)
+    for act in (transport(opt_in).launch, transport(opt_in).reconcile):
+        with pytest.raises(LaunchFailed, match="^grok-transport-spend-unprotected$"):
+            act(lane)
+    assert fake_cli.probes() == [] and list(work_root.iterdir()) == []
+
+    monkeypatch.setitem(globals(), "NOW", opened)
+    transport(opt_in).launch(lane)
+    monkeypatch.setitem(globals(), "NOW", opened + 1)
+    [receipt] = _receipts(work_root)
+    saved = receipt.read_bytes()
+    with pytest.raises(LaunchFailed, match="^grok-transport-spend-unprotected$"):
+        transport(opt_in).launch(replace(lane, lane_id="lane-other"))
+    receipt.write_bytes(saved.replace(lane.commits[0].encode(), b"0" * 40))
+    with pytest.raises(LaunchFailed, match="^grok-send-receipt-binding-mismatch$"):
+        transport(opt_in).launch(lane)
+    receipt.write_bytes(b"{}")
+    with pytest.raises(LaunchFailed, match="^grok-transport-spend-unprotected$"):
+        transport(opt_in).launch(lane)
+    assert len(fake_cli.probes()) == len(fake_cli.invocations()) == 1 and fake_cli.reads() == []
+
+
+@pytest.mark.parametrize("closed_account_sent", [True, False])
+def test_transport_spend_cutoff_keeps_the_receipt_account(
+    closed_account_sent: bool, ready: Any, transport: Any, fake_cli: _FakeCli, work_root: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lane, opt_in = ready(proof=_proof(spend_blocked_until=NOW + 601, max_billable_seconds=600))
+    other = _candidate(tmp_path / "other", "account-other")
+    opt_in.evidence.enroll(other, "login-other")
+    both = replace(
+        opt_in, candidates=(*opt_in.candidates, other),
+        states=_reader(**{ACCOUNT: AccountState(), "account-other": AccountState()}),
+    )
+    sent = opt_in if closed_account_sent else replace(both, candidates=(other,))
+    prepared = grok_cli.plan_production_launch(lane, sent, now=NOW)
+    assert isinstance(prepared, grok_cli.LaunchPreparation)
+    launched = GrokCliSender(_config(fake_cli.binary, work_root)).send(
+        prepared.launch_plan, contract=prepared.contract_decision
+    )
+    monkeypatch.setitem(globals(), "NOW", NOW + 1)
+
+    assert transport(both).reconcile(lane) == launched
+    assert len(fake_cli.invocations()) == 1 and fake_cli.reads() == []
