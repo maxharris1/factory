@@ -33,6 +33,7 @@ from lib.qa_runners.grok_cli_contract import (
     PrivateDeliveryEvidence,
     RemoteTerminalEvidence,
     SafeReplyEvidence,
+    SyntheticCompatibleInputs,
     WorkerConsumerDecision,
     WorkerRuntimeProofs,
     capability_matrix,
@@ -46,7 +47,11 @@ from lib.qa_runners.grok_cli_contract import (
     verify_capability_evidence,
 )
 from lib.qa_runners.grok_cli_lifecycle import _parse_cloud_help
-from lib.qa_runners.grok_cli_plan import LaunchPlan, PinRequest, Refusal
+from lib.qa_runners.grok_cli_plan import CheckoutSpec, ChildProfile, LaunchPlan, PinRequest, Refusal
+from tests.test_qa_grok_cli_plan import ACCOUNT, NOW, _proof, _target
+from tests.test_qa_grok_cli_plan import git_calls as git_calls
+from tests.test_qa_grok_cli_plan import git_fixture as git_fixture
+from tests.test_qa_grok_cli_plan import profile_fixture as profile_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = ROOT / "lib/qa_runners/grok_cli_contract.py"
@@ -2162,3 +2167,466 @@ def test_worker_consumer_zero_raw_material(
         assert type(refusal) is Refusal
         for text in (repr(refusal), str(refusal), repr(asdict(refusal)), json.dumps(asdict(refusal))):
             assert "sentinel" not in text.lower(), text
+
+
+def _without_row(text: str, needle: str) -> str:
+    lines = text.splitlines(keepends=True)
+    kept = [line for line in lines if needle not in line]
+    assert len(kept) == len(lines) - 1, f"expected {needle!r} on exactly one line"
+    return "".join(kept)
+
+
+@pytest.mark.parametrize(
+    ("pin", "expected_params"),
+    [
+        pytest.param(PinRequest("grok-4.7"), (), id="bare-pin"),
+        pytest.param(
+            PinRequest("grok-4.7", effort="high", speed="fast"),
+            (("effort", "high"), ("speed", "fast")),
+            id="effort-and-speed-pin",
+        ),
+    ],
+)
+def test_consumer_positive_synthetic_flow(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    pin: PinRequest,
+    expected_params: tuple[tuple[str, str], ...],
+) -> None:
+    inputs = synthetic_compatible_contract_inputs(pin=pin)
+    decision = evaluate_contract(**vars(inputs))
+    assert decision.status == "compatible"
+    assert decision.reasons == ()
+    assert decision.launch_authorized is False
+
+    gate = contract_plan_gate(decision, verified_pin=pin)
+    plan_result = grok_cli_plan.plan(
+        pin, _proof(), _target(), NOW, git_fixture, profile_fixture, {}, post_gates=(gate,)
+    )
+    assert type(plan_result) is LaunchPlan
+    assert plan_result.lane.model == "grok-4.7"
+    assert plan_result.lane.model_params == expected_params
+
+    absence = listing_proves_absence(decision, _COMPLETE_LISTING)
+    assert absence.proves_absence is True
+    assert absence.reasons == ()
+    assert absence.launch_authorized is False
+
+    consumer = consume_contract_decision(
+        decision,
+        plan_result=plan_result,
+        runtime_proofs=WorkerRuntimeProofs(absence, True),
+        expected_pin=pin,
+    )
+    assert consumer.ready_for_launch_gate is True
+    assert consumer.contract_status == "compatible"
+    assert consumer.reasons == ()
+    assert consumer.launch_authorized is False
+
+    for listing, expected_absence_reason in (
+        (replace(_COMPLETE_LISTING, limit=50), "limited-listing"),
+        (replace(_COMPLETE_LISTING, status_filter="running"), "filtered-listing"),
+    ):
+        unproved = listing_proves_absence(decision, listing)
+        assert unproved.proves_absence is False
+        assert expected_absence_reason in unproved.reasons
+        assert unproved.launch_authorized is False
+        blocked = consume_contract_decision(
+            decision,
+            plan_result=plan_result,
+            runtime_proofs=WorkerRuntimeProofs(unproved, True),
+            expected_pin=pin,
+        )
+        assert blocked.ready_for_launch_gate is False
+        assert blocked.contract_status == "compatible"
+        assert blocked.reasons == ("duplicate-check-unproved",)
+        assert blocked.launch_authorized is False
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected_tokens", "expected_rejected_flags"),
+    [
+        pytest.param(
+            lambda inp: replace(inp, help=replace(inp.help, send=_without_row(inp.help.send, "--stdin"))),
+            ("unproved-private-input",),
+            (),
+            id="stdin",
+        ),
+        pytest.param(
+            lambda inp: replace(inp, help=replace(inp.help, list_help=_without_row(inp.help.list_help, "--cursor"))),
+            ("unsupported-paging",),
+            (),
+            id="cursor",
+        ),
+        pytest.param(
+            lambda inp: replace(inp, help=replace(inp.help, cloud=_without_row(inp.help.cloud, "stop <id>"))),
+            ("missing-unattended-stop",),
+            (),
+            id="stop",
+        ),
+        pytest.param(
+            lambda inp: replace(inp, help=replace(inp.help, cloud=_without_row(inp.help.cloud, "  get "))),
+            ("missing-required-subcommand",),
+            (),
+            id="get-subcommand",
+        ),
+        pytest.param(
+            lambda inp: replace(inp, help=replace(inp.help, cloud=_without_row(inp.help.cloud, "  list "))),
+            ("missing-required-subcommand",),
+            (),
+            id="list-subcommand",
+        ),
+        pytest.param(
+            lambda inp: replace(inp, help=replace(inp.help, send=_without_row(inp.help.send, "--message"))),
+            ("missing-required-flags",),
+            (),
+            id="message",
+        ),
+        pytest.param(
+            lambda inp: replace(inp, help=replace(inp.help, send=_without_row(inp.help.send, "--model <model>"))),
+            ("missing-required-flags",),
+            (),
+            id="model",
+        ),
+        pytest.param(
+            lambda inp: replace(inp, help=replace(inp.help, send=_without_row(inp.help.send, "--format"))),
+            ("missing-required-flags",),
+            (),
+            id="format",
+        ),
+        pytest.param(
+            lambda inp: replace(inp, evidence=replace(inp.evidence, private_delivery=None)),
+            ("unproved-private-input",),
+            (),
+            id="evidence-private-delivery",
+        ),
+        pytest.param(
+            lambda inp: replace(inp, evidence=replace(inp.evidence, remote_terminal_confirmation=None)),
+            ("unproved-remote-terminal-confirmation",),
+            (),
+            id="evidence-remote-terminal",
+        ),
+        pytest.param(
+            lambda inp: replace(inp, evidence=replace(inp.evidence, safe_reply_interpretation=None)),
+            ("unproved-safe-reply-interpretation",),
+            (),
+            id="evidence-safe-reply",
+        ),
+        pytest.param(
+            lambda inp: replace(inp, evidence=replace(inp.evidence, paging=None)),
+            ("unsupported-paging",),
+            (),
+            id="evidence-paging",
+        ),
+        pytest.param(
+            lambda inp: replace(inp, help=replace(inp.help, send=_without_row(inp.help.send, "--effort"))),
+            ("incompatible-requested-flags", "unsupported-pin-or-param"),
+            ("--effort",),
+            id="requested-flag-support",
+        ),
+        pytest.param(
+            lambda inp: replace(inp, request=replace(inp.request, approved_models=frozenset())),
+            ("unsupported-pin-or-param",),
+            (),
+            id="approved-model",
+        ),
+        pytest.param(
+            lambda inp: replace(inp, expected_cli_version="0.0.1-synthetic"),
+            ("unverified-release",),
+            (),
+            id="release-version",
+        ),
+    ],
+)
+def test_consumer_one_missing_capability(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    mutate: Callable[[SyntheticCompatibleInputs], SyntheticCompatibleInputs],
+    expected_tokens: tuple[str, ...],
+    expected_rejected_flags: tuple[str, ...],
+) -> None:
+    pin = PinRequest("grok-4.7", effort="high", speed="fast")
+    base_inputs = synthetic_compatible_contract_inputs(pin=pin)
+    compatible_decision = evaluate_contract(**vars(base_inputs))
+    proved_absence = listing_proves_absence(compatible_decision, _COMPLETE_LISTING)
+    assert proved_absence.proves_absence is True
+
+    decision = evaluate_contract(**vars(mutate(base_inputs)))
+    assert decision.status != "compatible"
+    assert decision.launch_authorized is False
+    for token in expected_tokens:
+        assert token in decision.reasons
+    if expected_rejected_flags:
+        assert decision.rejected_flags == expected_rejected_flags
+
+    plan_result = grok_cli_plan.plan(
+        pin,
+        _proof(),
+        _target(),
+        NOW,
+        git_fixture,
+        profile_fixture,
+        {},
+        post_gates=(contract_plan_gate(decision, verified_pin=pin),),
+    )
+    assert plan_result == Refusal("contract-not-compatible", "contract")
+
+    decision_absence = listing_proves_absence(decision, _COMPLETE_LISTING)
+    assert decision_absence.proves_absence is False
+    assert decision_absence.launch_authorized is False
+
+    consumer = consume_contract_decision(
+        decision,
+        plan_result=plan_result,
+        runtime_proofs=WorkerRuntimeProofs(proved_absence, True),
+        expected_pin=pin,
+    )
+    assert consumer.ready_for_launch_gate is False
+    assert consumer.launch_authorized is False
+    assert consumer.contract_status == decision.status
+    assert consumer.reasons == tuple(sorted({"plan-refused", "contract-not-compatible", *decision.reasons}))
+
+
+@pytest.mark.parametrize(
+    ("pin", "proof_factory", "target_factory", "expected_refusal"),
+    [
+        pytest.param(
+            PinRequest("grok-4.7"),
+            lambda: _proof(personal=False),
+            _target,
+            Refusal("not-personal", "personal"),
+            id="not-personal",
+        ),
+        pytest.param(
+            PinRequest("grok-4.7"),
+            lambda: _proof(account="other"),
+            _target,
+            Refusal("wrong-account", "account"),
+            id="wrong-account",
+        ),
+        pytest.param(
+            PinRequest("grok-4.7"),
+            lambda: _proof(observed_at=NOW - 10**6),
+            _target,
+            Refusal("stale", "observed_at"),
+            id="stale",
+        ),
+        pytest.param(
+            PinRequest("grok-4.7"),
+            _proof,
+            lambda: _target(account=""),
+            Refusal("invalid-target", "account"),
+            id="invalid-target",
+        ),
+        pytest.param(
+            PinRequest("grok-4.7"),
+            _proof,
+            lambda: _target(approved=frozenset()),
+            Refusal("unknown", "model"),
+            id="unapproved-model",
+        ),
+        pytest.param(
+            PinRequest("grok-4.8"),
+            _proof,
+            lambda: _target(approved=frozenset({"grok-4.7", "grok-4.8"})),
+            Refusal("unknown", "model"),
+            id="model-not-in-listing",
+        ),
+    ],
+)
+def test_consumer_preserves_plan_refusals(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    pin: PinRequest,
+    proof_factory: Callable[[], dict[str, object]],
+    target_factory: Callable[[], grok_cli_plan.LaunchTarget],
+    expected_refusal: Refusal,
+) -> None:
+    proof = proof_factory()
+    target = target_factory()
+    expected = grok_cli_plan.plan(pin, proof, target, NOW, git_fixture, profile_fixture, {})
+    assert expected == expected_refusal
+
+    compatible = evaluate_contract(**vars(synthetic_compatible_contract_inputs(approved_model=pin.model, pin=pin)))
+    assert compatible.status == "compatible"
+    incompatible = evaluate_contract(
+        grok_cli_2_0_25_help(),
+        CommandRequest(pin=pin, approved_models=frozenset({pin.model})),
+        _safe_reply_evidence(),
+    )
+    assert incompatible.status == "incompatible"
+
+    for decision in (compatible, incompatible):
+        gated = grok_cli_plan.plan(
+            pin,
+            proof,
+            target,
+            NOW,
+            git_fixture,
+            profile_fixture,
+            {},
+            post_gates=(contract_plan_gate(decision, verified_pin=pin),),
+        )
+        assert gated == expected
+
+    calls = 0
+    inner_gate = contract_plan_gate(incompatible, verified_pin=pin)
+
+    def counting_gate(launch_plan: LaunchPlan) -> Refusal | None:
+        nonlocal calls
+        calls += 1
+        return inner_gate(launch_plan)
+
+    assert (
+        grok_cli_plan.plan(
+            pin, proof, target, NOW, git_fixture, profile_fixture, {}, post_gates=(counting_gate,)
+        )
+        == expected
+    )
+    assert calls == 0
+
+    absence = listing_proves_absence(compatible, _COMPLETE_LISTING)
+    consumer = consume_contract_decision(
+        compatible,
+        plan_result=expected,
+        runtime_proofs=WorkerRuntimeProofs(absence, True),
+        expected_pin=pin,
+    )
+    assert consumer.ready_for_launch_gate is False
+    assert consumer.contract_status == "compatible"
+    assert consumer.reasons == ("plan-refused",)
+    assert consumer.launch_authorized is False
+
+
+def test_consumer_gate_refuses_pin_mismatch(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+) -> None:
+    bare_pin = PinRequest("grok-4.7")
+    tuned_pin = PinRequest("grok-4.7", effort="high", speed="fast")
+    decision = evaluate_contract(**vars(synthetic_compatible_contract_inputs(pin=tuned_pin)))
+    assert decision.status == "compatible"
+
+    plan_result = grok_cli_plan.plan(
+        bare_pin,
+        _proof(),
+        _target(),
+        NOW,
+        git_fixture,
+        profile_fixture,
+        {},
+        post_gates=(contract_plan_gate(decision, verified_pin=tuned_pin),),
+    )
+    assert plan_result == Refusal("contract-pin-mismatch", "model_params")
+
+    absence = listing_proves_absence(decision, _COMPLETE_LISTING)
+    consumer = consume_contract_decision(
+        decision,
+        plan_result=plan_result,
+        runtime_proofs=WorkerRuntimeProofs(absence, True),
+        expected_pin=tuned_pin,
+    )
+    assert consumer.ready_for_launch_gate is False
+    assert consumer.contract_status == "compatible"
+    assert consumer.reasons == ("plan-refused",)
+    assert consumer.launch_authorized is False
+
+
+def test_consumer_integration_zero_raw_material(
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    pin = PinRequest("grok-4.7", effort="high", speed="fast")
+    inputs = synthetic_compatible_contract_inputs(pin=pin)
+    compatible = evaluate_contract(**vars(inputs))
+    missing_inputs = replace(inputs, help=replace(inputs.help, send=_without_row(inputs.help.send, "--stdin")))
+    missing_decision = evaluate_contract(**vars(missing_inputs))
+
+    with caplog.at_level(logging.DEBUG):
+        positive_plan = grok_cli_plan.plan(
+            pin,
+            _proof(),
+            _target(),
+            NOW,
+            git_fixture,
+            profile_fixture,
+            {},
+            post_gates=(contract_plan_gate(compatible, verified_pin=pin),),
+        )
+        assert type(positive_plan) is LaunchPlan
+        positive_absence = listing_proves_absence(compatible, _COMPLETE_LISTING)
+        positive_consumer = consume_contract_decision(
+            compatible,
+            plan_result=positive_plan,
+            runtime_proofs=WorkerRuntimeProofs(positive_absence, True),
+            expected_pin=pin,
+        )
+
+        missing_plan = grok_cli_plan.plan(
+            pin,
+            _proof(),
+            _target(),
+            NOW,
+            git_fixture,
+            profile_fixture,
+            {},
+            post_gates=(contract_plan_gate(missing_decision, verified_pin=pin),),
+        )
+        assert type(missing_plan) is Refusal
+        missing_absence = listing_proves_absence(missing_decision, _COMPLETE_LISTING)
+        missing_consumer = consume_contract_decision(
+            missing_decision,
+            plan_result=missing_plan,
+            runtime_proofs=WorkerRuntimeProofs(missing_absence, True),
+            expected_pin=pin,
+        )
+
+        refused_plan = grok_cli_plan.plan(
+            pin,
+            _proof(account="other"),
+            _target(),
+            NOW,
+            git_fixture,
+            profile_fixture,
+            {},
+            post_gates=(contract_plan_gate(compatible, verified_pin=pin),),
+        )
+        assert type(refused_plan) is Refusal
+        refused_consumer = consume_contract_decision(
+            compatible,
+            plan_result=refused_plan,
+            runtime_proofs=WorkerRuntimeProofs(positive_absence, True),
+            expected_pin=pin,
+        )
+
+    assert capsys.readouterr() == ("", "")
+    assert caplog.records == []
+
+    sensitive = (
+        ACCOUNT,
+        _target().brief,
+        str(git_fixture.checkout_dir),
+        git_fixture.head,
+        git_fixture.trusted_base,
+        str(profile_fixture.home),
+        str(profile_fixture.grok_home),
+        *(value for _, value in positive_plan.env),
+    )
+    assert all(sensitive)
+
+    for artifact in (
+        positive_consumer,
+        missing_consumer,
+        refused_consumer,
+        positive_absence,
+        missing_absence,
+        missing_plan,
+        refused_plan,
+    ):
+        if isinstance(artifact, (WorkerConsumerDecision, AbsenceDecision)):
+            assert artifact.launch_authorized is False
+        for text in (repr(artifact), str(artifact), json.dumps(asdict(artifact))):
+            for raw in sensitive:
+                assert raw not in text, (raw, text)
