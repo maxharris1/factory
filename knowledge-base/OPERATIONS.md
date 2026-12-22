@@ -63,16 +63,24 @@ and scopes keep the first recorded expiry, even across a restart. A change
 in reason or scope, or a runner move, starts a new record on the next requeue.
 
 After five consecutive failures, the [worker](../lib/qa_cloud.py) pauses only
-that repository and runner for an hour if the runner tagged every failure as
-project setup. Any untagged failure in the streak keeps the pause runner-wide.
-With `--as-of`, the explainer shows this project's setup pause beside the
-shared backoff, with its expiry, its cause and a fixed next step. The worker
-waits while either pause is active, so a shared pause still blocks every
-project. A snapshot from before project pauses shows `project setup pause
-unknown`. An operator reviews a refused workspace trust prompt by hand;
-Factory never accepts it. A passing run clears the pause. The
-[explainer tests](../tests/test_qa_routing_explain.py) check each answer
-against the worker.
+that repository and runner for an hour when every failure in the streak belongs
+to one project-scoped family: either runner-tagged project setup refusals or
+verified unattached `claude-cloud` `launch-unresolved:RunnerOutage` gaps with
+clean `LAUNCH_CALLED` milestone records. Mixing those families, any confirmed
+provider outage, accepted failure, mixed-lane outcome, other runner, or missing
+or contradictory milestone record keeps the pause runner-wide across all
+repositories. Both scopes persist in SQLite across worker restarts. When a
+project pause and a shared runner-wide backoff overlap, the worker waits until
+the later expiry (`requeue_decisions` reports the later scope, with `runner`
+winning ties). With `--as-of`, the explainer shows this project's pause beside
+the shared backoff without exposing private causes, other repository details or
+provider data (showing `cause: unknown` for an unresolved-launch pause alongside
+the dashboard circuit flag). A snapshot from before project pauses shows
+`project setup pause unknown`. An operator reviews a refused workspace trust
+prompt by hand; Factory never accepts it. A passing run clears the pause. The
+[explainer tests](../tests/test_qa_routing_explain.py) and
+[project-unresolved tests](../tests/test_qa_project_unresolved.py) check each
+answer against the worker.
 
 For one personal Cursor Cloud run, start with the primary direct-CLI
 [subscription check](../docs/qa-cursor-subscription.md) to verify preflight
@@ -300,6 +308,15 @@ record was not saved, so read it as `unknown`. Read the cause only for lanes the
 query lists: a lane that later adopted its session can still hold one. No cause
 shows that Claude Cloud accepted, refused or stopped the session.
 The [cause tests](../tests/test_qa_unresolved_launch_cause.py) cover each value.
+
+Five consecutive verified unattached `claude-cloud`
+`launch-unresolved:RunnerOutage` runs on one repository pause only that
+repository on `claude-cloud` for an hour (`launch-unresolved`) and raise a
+redacted circuit flag without repeating uncertain sends or exposing private
+causes; confirmed provider outages and unverified or mixed runs still apply a
+shared runner-wide cooldown. The
+[project-unresolved tests](../tests/test_qa_project_unresolved.py) verify
+isolation, overlap precedence and redacted diagnostics across restarts.
 
 ## Diagnose QA setup readiness and recover
 
