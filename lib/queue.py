@@ -1018,9 +1018,11 @@ class SQLiteJobQueue:
                     "CREATE INDEX IF NOT EXISTS idx_jobs_repo_ticket ON jobs(repo, ticket_id)"
                 )
                 # Most reads match lower(repo), which idx_jobs_repo_ticket cannot serve.
+                # ticket_id leads so a read of one repo's queued or running jobs
+                # keeps idx_jobs_state_recipient instead of walking the whole repo.
                 connection.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_jobs_lower_repo_ticket"
-                    " ON jobs(lower(repo), ticket_id)"
+                    "CREATE INDEX IF NOT EXISTS idx_jobs_ticket_lower_repo"
+                    " ON jobs(ticket_id, lower(repo))"
                 )
                 ensure_priority_table(connection)
                 exposure.ensure_table(connection)
