@@ -35,6 +35,8 @@ if TYPE_CHECKING:
     from lib.orch_yml import Approvals
 
 CPU_CAP = 4
+HEAD_CHECK_CPUS = 8
+HEAD_CHECK_WORKERS = 4
 TEST_WORKERS = 2
 
 SHARED_CACHE_ENV = "FACTORY_SHARED_CACHE"
@@ -81,6 +83,24 @@ def cpu_cap_env(cap: int = CPU_CAP) -> dict[str, str]:
     }
 
 
+def head_check_env(environ: Mapping[str, str]) -> dict[str, str]:
+    """Worker counts for a head check, for runners that count the host's CPUs
+    instead of the window's and for macOS, which has no window. Two overlapping
+    checks then fill the window once. VITEST_MAX_WORKERS (Vitest 4) is left alone:
+    it counts the window itself, and 4 workers made a lone check half again as slow. A count the caller already
+    set stays, a harness's own cap included, and with it that Vitest pool's other
+    bound: Vitest refuses a maximum below the minimum."""
+    workers = str(HEAD_CHECK_WORKERS)
+    caps = {} if "ORCH_CPU_CAP" in environ else {"ORCH_CPU_CAP": str(HEAD_CHECK_CPUS)}
+    if "PYTEST_XDIST_AUTO_NUM_WORKERS" not in environ:
+        caps["PYTEST_XDIST_AUTO_NUM_WORKERS"] = workers
+    for pool in ("THREADS", "FORKS"):
+        most, least = f"VITEST_MAX_{pool}", f"VITEST_MIN_{pool}"
+        if most not in environ and least not in environ:
+            caps |= {most: workers, least: "1"}
+    return caps
+
+
 def cpu_window(allowed: Iterable[int], cap: int, tag: str) -> frozenset[int] | None:
     """cap consecutive CPUs of allowed, starting where the run's tag points,
     so concurrent runs spread across the host; None when allowed fits the cap."""
@@ -89,6 +109,14 @@ def cpu_window(allowed: Iterable[int], cap: int, tag: str) -> frozenset[int] | N
         return None
     start = int(tag[:8], 16) % len(cpus)
     return frozenset(cpus[(start + i) % len(cpus)] for i in range(cap))
+
+
+def head_check_window(allowed: Iterable[int], cap: int = HEAD_CHECK_CPUS) -> frozenset[int] | None:
+    """The same cap CPUs for every head check on this host, so checks that
+    overlap share them instead of queueing or adding up to the whole host;
+    None when allowed fits the cap, as it does inside a harness's own window."""
+    cpus = sorted(allowed)
+    return None if len(cpus) <= cap else frozenset(cpus[-cap:])
 
 
 def shared_cache_root(environ: Mapping[str, str], platform: str = sys.platform) -> str:

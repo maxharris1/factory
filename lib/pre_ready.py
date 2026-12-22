@@ -10,13 +10,13 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from lib.factory_md import CheckCommand, FactoryConfig, no_ci_base
-from lib.harness_env import harness_environ
+from lib.harness_env import harness_environ, head_check_env, head_check_window
 from lib.job_token import PROOF_ENV
 from lib.queue import (
     LOCAL_GATE_FAILED,
@@ -105,7 +105,7 @@ def check_environ(environ: Mapping[str, str], approvals: Approvals | None) -> di
         for name, value in env.items()
         if name not in JOB_CONTROL_VARIABLES and not name.startswith(SECRET_ENV_PREFIXES)
     }
-    return {**kept, ORCH_INTERPRETER_ENV: sys.executable}
+    return {**kept, **head_check_env(kept), ORCH_INTERPRETER_ENV: sys.executable}
 
 
 def cut(text: str) -> str:
@@ -125,15 +125,16 @@ def run(spec: CheckCommand, cwd: Path, head: str, environ: Mapping[str, str]) ->
     if at is None or at != head or dirty is None or dirty:
         return PreReadyResult("failed", f"not at head {head}", "", head)
     try:
-        process = subprocess.Popen(
-            ["/bin/sh", "-c", spec.command],
-            cwd=cwd,
-            env=dict(environ),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        with _head_check_cpus():
+            process = subprocess.Popen(
+                ["/bin/sh", "-c", spec.command],
+                cwd=cwd,
+                env=dict(environ),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
     except OSError as exc:
         return PreReadyResult("unavailable", f"could not start: {type(exc).__name__}", "", head)
     try:
@@ -149,6 +150,27 @@ def run(spec: CheckCommand, cwd: Path, head: str, environ: Mapping[str, str]) ->
         return PreReadyResult("passed", "exit 0", _decoded(output), head)
     outcome = "unavailable" if process.returncode == UNAVAILABLE_EXIT else "failed"
     return PreReadyResult(outcome, f"exit {process.returncode}", _decoded(output), head)
+
+
+@contextmanager
+def _head_check_cpus() -> Iterator[None]:
+    """Start the check inside head_check_window. Affinity belongs to the calling
+    thread and a child inherits it, so the check never runs a moment uncapped
+    and this process gets its own CPUs back. No affinity API (macOS) or a
+    refusal leaves the check uncapped: the cap spares the host, it decides nothing."""
+    try:
+        allowed = os.sched_getaffinity(0)
+        window = head_check_window(allowed)
+        if window is not None:
+            os.sched_setaffinity(0, window)
+    except (AttributeError, OSError):
+        window = None
+    try:
+        yield
+    finally:
+        if window is not None:
+            with suppress(OSError):  # raising here would orphan a started check
+                os.sched_setaffinity(0, allowed)
 
 
 @contextmanager

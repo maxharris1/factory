@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import reap_home, sandbox_env
+from tests.loopback import port_of, reserved_port
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1136,9 +1137,9 @@ def test_install_copies_the_linear_service_and_the_profile_runs_its_ensure(
     assert installed.stat().st_mode & 0o777 == 0o755
     wrapper = tmp_path / ".local/bin/orch"
     wrapper.write_text("#!/bin/sh\nexec sleep 60\n", encoding="utf-8")
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
+    held = reserved_port()
+    sock = held.__enter__()
+    port = port_of(sock)
     env = {
         **_profile_env(tmp_path),
         "LINEAR_WEBHOOK_PORT": str(port),
@@ -1171,6 +1172,7 @@ def test_install_copies_the_linear_service_and_the_profile_runs_its_ensure(
             stopped = subprocess.run([str(installed), "stop"], env=env, text=True,
                                      capture_output=True, timeout=60, check=False)
         finally:
+            held.__exit__(None, None, None)
             reap_home(tmp_path)
     assert stopped.returncode == 0, stopped.stdout + stopped.stderr
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,9 +13,10 @@ from lib.brief import render_qa_brief
 from lib.brief.qa import WORKTREE, LaneFacts
 from lib.factory_md import QaLane, QaLanePrerequisites
 from lib.qa_cloud import rejection
+from tests.loopback import port_of, reserved_port
 from tests.regenerate_brief_snapshots import QA_FACTS
 from tests.test_qa_brief import (
-    _BOOT_FILE, GIT_ENV, RUNNERS, _git, _hand_over, _lane_row, _telemetry_receiver, brief_block, free_port, run_script,
+    _BOOT_FILE, GIT_ENV, RUNNERS, _git, _hand_over, _lane_row, _telemetry_receiver, brief_block, run_script,
 )
 
 SHELLS = {"bash": ("bash", False, False), "bash-errexit-pipefail": ("bash", True, True), "sh": ("sh", False, False)}
@@ -44,8 +45,16 @@ def _boot_script(clone: Path, path: str = _BOOT_FILE) -> None:
     (clone / path).write_text("touch ran-script\n")
 
 
-def _facts(sha: str, prerequisites: QaLanePrerequisites, *, boot: str = "touch booted", **changes: object) -> LaneFacts:
-    lane = QaLane(boot=boot, base_url=f"http://127.0.0.1:{free_port()}/", prerequisites=prerequisites)
+@pytest.fixture(autouse=True)
+def unused_base_url() -> Iterator[str]:
+    with reserved_port() as sock:
+        yield f"http://127.0.0.1:{port_of(sock)}/"
+
+
+def _facts(
+    sha: str, prerequisites: QaLanePrerequisites, *, boot: str = "touch booted", base_url: str, **changes: object
+) -> LaneFacts:
+    lane = QaLane(boot=boot, base_url=base_url, prerequisites=prerequisites)
     return replace(QA_FACTS, commit=sha, lane_config=lane, **changes)
 
 
@@ -125,12 +134,14 @@ def _no_tool_ran(tmp_path: Path) -> None:
 @pytest.mark.parametrize("runner", RUNNERS)
 @pytest.mark.parametrize("shell", SHELLS)
 @pytest.mark.parametrize("case", ["non-executable", "symlink-to-non-executable", "broken-symlink", "directory"])
-def test_non_executable_cli_blocks_handover_across_shells(tmp_path: Path, runner: str, shell: str, case: str) -> None:
+def test_non_executable_cli_blocks_handover_across_shells(
+    tmp_path: Path, runner: str, shell: str, case: str, unused_base_url: str,
+) -> None:
     clone, _, sha = _repo(tmp_path, _boot_script)
     tools, store, env = _tools_env(tmp_path)
     env["PATH"] = f"{tools}:/usr/bin:/bin"
     _unusable_cli(case, tools, store)
-    facts = _facts(sha, QaLanePrerequisites((CLI,), (_BOOT_FILE,)))
+    facts = _facts(sha, QaLanePrerequisites((CLI,), (_BOOT_FILE,)), base_url=unused_base_url)
     brief = render_qa_brief(facts, runner)
     assert brief == render_qa_brief(facts, "claude-cloud")
     worktree = tmp_path / "wt"
@@ -145,13 +156,17 @@ def test_non_executable_cli_blocks_handover_across_shells(tmp_path: Path, runner
 @pytest.mark.parametrize("case", [
     "executable", "absolute-symlink-shim", "relative-symlink-shim", "wrapper-shim", "shadowed-by-non-executable",
 ])
-def test_valid_executable_and_shims_pass_across_shells(tmp_path: Path, shell: str, case: str) -> None:
+def test_valid_executable_and_shims_pass_across_shells(
+    tmp_path: Path, shell: str, case: str, unused_base_url: str,
+) -> None:
     clone, _, sha = _repo(tmp_path, _boot_script)
     tools, store, env = _tools_env(tmp_path)
     if case != "shadowed-by-non-executable":
         env["PATH"] = f"{tools}:/usr/bin:/bin"
     _usable_cli(case, tools, store)
-    brief = render_qa_brief(_facts(sha, QaLanePrerequisites((CLI,), (_BOOT_FILE,))), "cursor-cloud")
+    brief = render_qa_brief(
+        _facts(sha, QaLanePrerequisites((CLI,), (_BOOT_FILE,)), base_url=unused_base_url), "cursor-cloud",
+    )
     worktree = tmp_path / "wt"
     run = _checkout(brief, clone, worktree, tmp_path / "swarm", env, shell)
     assert run.returncode == 0, run.stdout + run.stderr
@@ -193,14 +208,19 @@ def _escaping(case: str, outside: Path, sibling: Path) -> Callable[[Path], None]
 @pytest.mark.parametrize("case", [
     "symlink-out", "symlink-in", "parent-absolute", "parent-relative", "parent-sibling-prefix", "directory", "missing",
 ])
-def test_unusable_boot_file_fixtures_block_before_boot(tmp_path: Path, runner: str, shell: str, case: str) -> None:
+def test_unusable_boot_file_fixtures_block_before_boot(
+    tmp_path: Path, runner: str, shell: str, case: str, unused_base_url: str,
+) -> None:
     outside = tmp_path / "outside"
     _boot_script(outside, "boot-lane.sh")
     sibling = tmp_path / "wt-evil"
     _boot_script(sibling, _BOOT_FILE)
     clone, _, sha = _repo(tmp_path, _escaping(case, outside, sibling))
     env = {**GIT_ENV, "PATH": "/usr/bin:/bin", "CDPATH": str(tmp_path)}
-    facts = _facts(sha, QaLanePrerequisites(boot_files=(_BOOT_FILE,)), boot=f"bash {_BOOT_FILE} && touch booted")
+    facts = _facts(
+        sha, QaLanePrerequisites(boot_files=(_BOOT_FILE,)), boot=f"bash {_BOOT_FILE} && touch booted",
+        base_url=unused_base_url,
+    )
     brief = render_qa_brief(facts, runner)
     worktree = tmp_path / "wt"
     run = _checkout(brief, clone, worktree, tmp_path / "swarm", env, shell)
@@ -212,9 +232,9 @@ def test_unusable_boot_file_fixtures_block_before_boot(tmp_path: Path, runner: s
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
 @pytest.mark.parametrize("shell", SHELLS)
-def test_unreadable_boot_file_blocks(tmp_path: Path, shell: str) -> None:
+def test_unreadable_boot_file_blocks(tmp_path: Path, shell: str, unused_base_url: str) -> None:
     clone, _, sha = _repo(tmp_path, _boot_script)
-    facts = _facts(sha, QaLanePrerequisites(boot_files=(_BOOT_FILE,)))
+    facts = _facts(sha, QaLanePrerequisites(boot_files=(_BOOT_FILE,)), base_url=unused_base_url)
     brief = render_qa_brief(facts, "claude-cloud")
     block = brief_block(brief, "Exact commit")
     worktree = tmp_path / "wt"
@@ -233,7 +253,9 @@ def test_unreadable_boot_file_blocks(tmp_path: Path, shell: str) -> None:
 
 @pytest.mark.parametrize("shell", SHELLS)
 @pytest.mark.parametrize("case", ["nested", "root", "symlinked-ancestor", "in-tree-parent-symlink"])
-def test_readable_non_executable_boot_script_passes_and_boots(tmp_path: Path, shell: str, case: str) -> None:
+def test_readable_non_executable_boot_script_passes_and_boots(
+    tmp_path: Path, shell: str, case: str, unused_base_url: str,
+) -> None:
     path = "boot.sh" if case == "root" else _BOOT_FILE
 
     def build(clone: Path) -> None:
@@ -251,7 +273,7 @@ def test_readable_non_executable_boot_script_passes_and_boots(tmp_path: Path, sh
         root = tmp_path / "link"
         root.symlink_to(tmp_path / "real")
     worktree = root / "wt"
-    facts = _facts(sha, QaLanePrerequisites(boot_files=(path,)), boot=f"bash {path}")
+    facts = _facts(sha, QaLanePrerequisites(boot_files=(path,)), boot=f"bash {path}", base_url=unused_base_url)
     brief = render_qa_brief(facts, "claude-cloud")
     env = {**GIT_ENV, "PATH": "/usr/bin:/bin", "CDPATH": str(tmp_path)}
     run = _checkout(brief, clone, worktree, tmp_path / "swarm", env, shell)
@@ -265,7 +287,9 @@ def test_readable_non_executable_boot_script_passes_and_boots(tmp_path: Path, sh
 
 
 @pytest.mark.parametrize("runner", RUNNERS)
-def test_head_and_base_controls_check_their_own_tools_and_scripts(tmp_path: Path, runner: str) -> None:
+def test_head_and_base_controls_check_their_own_tools_and_scripts(
+    tmp_path: Path, runner: str, unused_base_url: str,
+) -> None:
     outside = tmp_path / "outside"
     _boot_script(outside, "boot-lane.sh")
 
@@ -282,7 +306,9 @@ def test_head_and_base_controls_check_their_own_tools_and_scripts(tmp_path: Path
     tools, _, env = _tools_env(tmp_path)
     _tool(tools / CLI, mode=0o644)
     for kind in ("head", "base-check", "regression"):
-        facts = _facts(sha, QaLanePrerequisites((CLI,), (_BOOT_FILE,)), base_commit=base, kind=kind)
+        facts = _facts(
+            sha, QaLanePrerequisites((CLI,), (_BOOT_FILE,)), base_commit=base, kind=kind, base_url=unused_base_url,
+        )
         brief = render_qa_brief(facts, runner)
         assert brief == render_qa_brief(facts, "claude-cloud")
         worktree, swarm = tmp_path / f"wt-{kind}", tmp_path / "swarm"

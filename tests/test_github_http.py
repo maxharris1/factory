@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import errno
 import gzip
 import http.client
 import http.server
 import json
+import os
 import socket
 import ssl
 import subprocess
@@ -172,10 +174,13 @@ def unresolvable(timeout: float) -> http.client.HTTPConnection:
     raise socket.gaierror(8, "nodename nor servname provided, or not known")
 
 
-def closed_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+class _Refused(http.client.HTTPConnection):
+    def connect(self) -> None:
+        raise ConnectionRefusedError(errno.ECONNREFUSED, os.strerror(errno.ECONNREFUSED))
+
+
+def refused(timeout: float) -> http.client.HTTPConnection:
+    return _Refused("127.0.0.1", 9, timeout=timeout)
 
 
 def test_sequential_reads_share_one_connection_and_one_login_lookup(server: Server) -> None:
@@ -566,7 +571,7 @@ def test_a_read_without_include_still_hands_back_the_rate_limit_headers(server: 
 
 
 def test_connection_refused_is_left_to_gh() -> None:
-    assert client(0, connect=local(closed_port())).run(["api", "repos/o/r"], None, 5) is None
+    assert client(0, connect=refused).run(["api", "repos/o/r"], None, 5) is None
 
 
 def test_dns_failure_prints_like_gh() -> None:

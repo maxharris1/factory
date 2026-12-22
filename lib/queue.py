@@ -1014,9 +1014,11 @@ class SQLiteJobQueue:
                     "CREATE INDEX IF NOT EXISTS idx_jobs_state_recipient ON jobs(state, recipient)"
                 )
                 connection.execute("CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at)")
+                ensure_finished_index(connection)
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS idx_jobs_repo_ticket ON jobs(repo, ticket_id)"
                 )
+                ensure_ticket_index(connection)
                 ensure_priority_table(connection)
                 exposure.ensure_table(connection)
                 ensure_verify_upkeep_tables(connection)
@@ -1586,6 +1588,23 @@ def _retire_pending_stuck_wakes(
         )
 
 
+def ensure_ticket_index(connection: sqlite3.Connection) -> None:
+    """Most reads of a ticket's jobs match lower(repo), which idx_jobs_repo_ticket
+    cannot serve. ticket_id leads so a read of one repo's queued or running jobs
+    keeps idx_jobs_state_recipient instead of walking the whole repo."""
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_jobs_ticket_lower_repo ON jobs(ticket_id, lower(repo))"
+    )
+
+
+def ensure_job_events_index(connection: sqlite3.Connection) -> None:
+    """Serves the per-job event reads, such as the poller's unverified-handoff
+    check, which would otherwise scan the whole table once for every done job."""
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_job_events_job_event ON job_events(job_id, event)"
+    )
+
+
 def _ensure_job_events(connection: sqlite3.Connection) -> None:
     """The dispatcher's job_events table (lib/dispatcher.py), for a database
     `orch job done` reaches before any poll made it."""
@@ -1604,6 +1623,12 @@ def _ensure_job_events(connection: sqlite3.Connection) -> None:
         )
         """
     )
+    ensure_job_events_index(connection)
+
+
+def ensure_finished_index(connection: sqlite3.Connection) -> None:
+    """Serves the poller's once-a-second read of jobs that just finished."""
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_jobs_finished_at ON jobs(finished_at)")
 
 
 def refuse_cancelled(connection: sqlite3.Connection, job_id: str) -> None:

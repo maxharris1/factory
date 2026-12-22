@@ -43,6 +43,8 @@ from lib.queue import Job, JobQueue, QueueError, SQLiteJobQueue
 from lib.schema import HARNESSES
 
 POLL_SECONDS = 1.0
+QUEUE_CHECK_SECONDS = 0.25
+IDLE_CLAIM_SECONDS = 15.0
 BUSY_TIMEOUT_SECONDS = 5.0
 LOCK_BACKOFF_SECONDS = 0.25
 LOCK_BACKOFF_MAX_SECONDS = 5.0
@@ -125,6 +127,56 @@ def open_queue(path: Path) -> ExistingJobQueue:
         raise WaitError(f"cannot open dispatcher database {str(path)!r}: {_one_line(exc)}") from exc
 
 
+class QueuedWork:
+    """Whether a claim is worth its write lock, from a plain read of the queue.
+
+    A claim takes the database's one write lock before it looks for work, so
+    idle waiters made the poller and each other wait for nothing. With nothing
+    queued for the recipient the claim is skipped, but still made every
+    IDLE_CLAIM_SECONDS: it also takes up machines.yml changes and reports that
+    this waiter has (lib/live_settings.py). A failed read counts as work, so
+    the claim itself meets and reports the fault.
+    """
+
+    def __init__(
+        self, queue: JobQueue, recipient: str, clock: Callable[[], float] = time.monotonic
+    ) -> None:
+        self._queue = queue
+        self._recipient = recipient
+        self._clock = clock
+        self._claim_due = float("-inf")
+        self._tried: frozenset[str] = frozenset()
+
+    def _queued(self) -> frozenset[str] | None:
+        if not isinstance(self._queue, SQLiteJobQueue):
+            return None
+        try:
+            with self._queue.connect() as connection:
+                return frozenset(
+                    str(row[0])
+                    for row in connection.execute(
+                        "SELECT id FROM jobs WHERE state = 'queued' AND recipient = ?", (self._recipient,)
+                    )
+                )
+        except (sqlite3.Error, OSError):
+            return None
+
+    def claim_now(self) -> bool:
+        """Asked before each claim. Remembers what was queued for `arrived`."""
+        queued = self._queued()
+        self._tried = queued or frozenset()
+        now = self._clock()
+        if queued is not None and not queued and now < self._claim_due:
+            return False
+        self._claim_due = now + IDLE_CLAIM_SECONDS
+        return True
+
+    def arrived(self) -> bool:
+        """A job is queued that was not there at the last claim. One that was,
+        and found no free slot, waits for the next full poll as before."""
+        return bool((self._queued() or frozenset()) - self._tried)
+
+
 def wait_for_job(
     queue: JobQueue,
     recipient: str,
@@ -146,7 +198,11 @@ def wait_for_job(
     """
     handlers = {signum: signal.getsignal(signum) for signum in GUARDED_SIGNALS}
     locked = 0
+    work = QueuedWork(queue, recipient)
     while True:
+        if not locked and not work.claim_now():
+            sleep(POLL_SECONDS)
+            continue
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, GUARDED_SIGNALS)
         leaving = True
         try:

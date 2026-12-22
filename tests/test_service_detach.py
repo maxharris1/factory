@@ -5,7 +5,8 @@ import signal
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from tests import test_linear_webhook_service as linear
 from tests import test_self_heal_sh as self_heal
 from tests import test_waiter_service as waiter
 from tests.fake_path import link_path_without
+from tests.loopback import port_of, reserved_port
 from tests.procs import alive
 from tests.test_runner_pool_sync import sync_loops
 
@@ -84,6 +86,7 @@ class Service:
     start: str = "start"
     pidfiles: tuple[str, ...] = ()
     autostart: Path | None = None
+    held: ExitStack = field(default_factory=ExitStack)
 
     def run(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run([*self.argv, *args], env=self.env, text=True,
@@ -160,7 +163,10 @@ def _linear(home: Path) -> Service:
                          (home / ".local/bin/ssh", linear.FAKE_SSH),
                          (home / "remote-bin/ss", linear.FAKE_SS)):
         _executable(path, source)
-    return Service(["bash", str(DEPLOY / "linear-webhook-service.sh")], linear._env(home), home,
+    held = ExitStack()
+    port = port_of(held.enter_context(reserved_port()))
+    return Service(["bash", str(DEPLOY / "linear-webhook-service.sh")],
+                   linear._env(home, port=str(port)), home, held=held,
                    pidfiles=("linear-webhook-listener.pid", "linear-webhook-tunnel.pid"))
 
 
@@ -198,8 +204,9 @@ def make(tmp_path: Path):
 
     yield build
     for service in made:
-        service.stop()
-        _wait_for(lambda: not service.pids(), "the service to stop")
+        with service.held:
+            service.stop()
+            _wait_for(lambda: not service.pids(), "the service to stop")
 
 
 def _run_in_killed_group(service: Service, verb: str, tmp_path: Path,

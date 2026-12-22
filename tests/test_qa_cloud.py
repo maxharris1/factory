@@ -87,7 +87,8 @@ from tests.qa_fakes import FakeRunner
 from tests.test_qa_gemini_trial import FakeTransport, _stop_proof, trial_env  # noqa: F401
 from tests.test_qa_mixed_policy import OPT_IN as MIXED_OPT_IN, QA as MIXED_QA, save_mix
 from tests.test_qa_runner_policy import NOW as MIXED_NOW, QUALIFIED, READERS, WORKERS
-from tests.test_qa_brief import _clone_without_remotes, _git, brief_block, free_port, recording_env, run_script
+from tests.loopback import bound_http_server, port_of, reserved_port
+from tests.test_qa_brief import _clone_without_remotes, _git, brief_block, recording_env, run_script
 from tests.test_qa_storage import _storage as _s3_storage
 from lib.poll_source import HTTPResult
 from lib.qa_storage import (
@@ -3804,28 +3805,6 @@ def _python_server(port: int, host: str = "127.0.0.1") -> str:
     return f"{shlex.quote(sys.executable)} -c {shlex.quote(_HTTP_SERVER)} {port} {host}"
 
 
-def _bound_boot_socket() -> socket.socket:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        fd_above_shell_redirects = fcntl.fcntl(sock, fcntl.F_DUPFD_CLOEXEC, 10)
-        return socket.socket(fileno=fd_above_shell_redirects)
-
-
-_BOUND_HTTP_SERVER = (
-    "import http.server, socket, sys\n"
-    "sock = socket.socket(fileno=int(sys.argv[1]))\n"
-    "server = http.server.HTTPServer(sock.getsockname(), http.server.SimpleHTTPRequestHandler, bind_and_activate=False)\n"
-    "server.socket.close()\n"
-    "server.socket = sock\n"
-    "server.server_activate()\n"
-    "server.serve_forever()\n"
-)
-
-
-def _reserved_port() -> socket.socket:
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    return sock
 
 
 @contextlib.contextmanager
@@ -3858,10 +3837,10 @@ def test_cloud_boot_reaches_doctor_and_reuses_its_healthy_instance(
 ) -> None:
     counter, pid = tmp_path / "boots", tmp_path / "server.pid"
     try:
-        with _bound_boot_socket() as sock:
-            port = sock.getsockname()[1]
+        with reserved_port(inheritable=True) as sock:
+            port = port_of(sock)
             url = f"http://127.0.0.1:{port}/"
-            server = shlex.join([sys.executable, "-c", _BOUND_HTTP_SERVER, str(sock.fileno())])
+            server = bound_http_server(sock)
             boot = _service_boot(service, port, counter, pid, server=server)
             brief = _startup_brief(tmp_path, runner, boot, url, ids=_LANES[lane])
             booted = _run_lane_block(brief, "Boot", tmp_path, pass_fds=(sock.fileno(),))
@@ -3909,29 +3888,29 @@ def test_unrelated_listener_cannot_satisfy_cloud_boot(tmp_path: Path, runner: st
 
 @pytest.mark.parametrize("lane", sorted(_LANES))
 def test_listener_that_binds_during_boot_cannot_satisfy_readiness(tmp_path: Path, lane: str) -> None:
-    reserved, pid = _reserved_port(), tmp_path / "boot.pid"
-    port = reserved.getsockname()[1]
-    url = f"http://127.0.0.1:{port}/"
-    brief = _startup_brief(tmp_path, "claude-cloud", f"echo $$ > {pid}; exec sleep 15", url, ids=_LANES[lane])
-    (tmp_path / "wt").mkdir()
-    paths = {"/tmp/swarm-833": tmp_path / "swarm", WORKTREE: tmp_path / "wt"}
-    script = brief_block(brief, "Boot")
-    for old, new in paths.items():
-        script = script.replace(old, str(new))
-    try:
-        boot = subprocess.Popen(
-            ["bash", "-c", script], cwd=tmp_path / "wt", env=recording_env(tmp_path), text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        for _ in range(100):
-            if pid.exists() and pid.read_text().strip():
-                break
-            time.sleep(0.05)
-        with _stranger(reserved):
-            out, err = boot.communicate(timeout=30)
-    finally:
-        reserved.close()
-        _kill(pid)
+    pid = tmp_path / "boot.pid"
+    with reserved_port() as reserved:
+        port = port_of(reserved)
+        url = f"http://127.0.0.1:{port}/"
+        brief = _startup_brief(tmp_path, "claude-cloud", f"echo $$ > {pid}; exec sleep 15", url, ids=_LANES[lane])
+        (tmp_path / "wt").mkdir()
+        paths = {"/tmp/swarm-833": tmp_path / "swarm", WORKTREE: tmp_path / "wt"}
+        script = brief_block(brief, "Boot")
+        for old, new in paths.items():
+            script = script.replace(old, str(new))
+        try:
+            boot = subprocess.Popen(
+                ["bash", "-c", script], cwd=tmp_path / "wt", env=recording_env(tmp_path), text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            for _ in range(100):
+                if pid.exists() and pid.read_text().strip():
+                    break
+                time.sleep(0.05)
+            with _stranger(reserved):
+                out, err = boot.communicate(timeout=30)
+        finally:
+            _kill(pid)
 
     assert boot.returncode != 0 and "did not start" in err, (out, err)
     assert "boot_seconds" not in out
@@ -3941,22 +3920,24 @@ def test_listener_that_binds_during_boot_cannot_satisfy_readiness(tmp_path: Path
 
 @pytest.mark.parametrize("lane", sorted(_LANES))
 def test_replayed_boot_never_reuses_a_listener_the_lane_did_not_start(tmp_path: Path, lane: str) -> None:
-    port, counter, pid = free_port(), tmp_path / "boots", tmp_path / "server.pid"
-    url = f"http://127.0.0.1:{port}/"
-    boot = f"echo booted >> {counter}; echo $$ > {pid}; exec {_python_server(port)}"
-    brief = _startup_brief(tmp_path, "claude-cloud", boot, url, ids=_LANES[lane])
-    try:
-        booted = _run_lane_block(brief, "Boot", tmp_path)
-        assert booted.returncode == 0, booted.stderr
-    finally:
-        _kill(pid)
-    for _ in range(50):
-        with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), timeout=0.2):
-            time.sleep(0.1)
-            continue
-        break
-    with _stranger(port):
-        replayed = _run_lane_block(brief, "Boot", tmp_path)
+    counter, pid = tmp_path / "boots", tmp_path / "server.pid"
+    with reserved_port(inheritable=True) as sock:
+        port = port_of(sock)
+        url = f"http://127.0.0.1:{port}/"
+        boot = f"echo booted >> {counter}; echo $$ > {pid}; exec {bound_http_server(sock)}"
+        brief = _startup_brief(tmp_path, "claude-cloud", boot, url, ids=_LANES[lane])
+        try:
+            booted = _run_lane_block(brief, "Boot", tmp_path, pass_fds=(sock.fileno(),))
+            assert booted.returncode == 0, booted.stderr
+        finally:
+            _kill(pid)
+        for _ in range(50):
+            with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                time.sleep(0.1)
+                continue
+            break
+        with _stranger(sock):
+            replayed = _run_lane_block(brief, "Boot", tmp_path)
 
     assert replayed.returncode != 0 and "reused" not in replayed.stdout, replayed.stdout
     assert "did not start already answers" in replayed.stderr
@@ -3977,7 +3958,7 @@ class _HealthyStranger(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def reserved_stranger() -> Iterator[socket.socket]:
-    with _reserved_port() as sock:
+    with reserved_port() as sock:
         try:
             socket.create_server(("127.0.0.2", sock.getsockname()[1])).close()
         except OSError:
@@ -4152,6 +4133,7 @@ class _Attempt:
         self.prefix = lane_prefix(REPO, self.run_id, 1)
         self.swarm, self.wt = tmp_path / "swarm", tmp_path / "wt"
         self.env = {**_GIT_ENV, "QA_SECRET_CANARY": _CANARY}
+        self.pass_fds: tuple[int, ...] = ()
 
     def run(
         self, section: str, index: int = 0, *, cwd: Path | None = None,
@@ -4160,7 +4142,10 @@ class _Attempt:
         block = brief_block(self.brief, section, index).replace(STORE, self.store.url)
         if rewrite is not None:
             block = rewrite(block)
-        return run_script(block, cwd or self.wt, {"/tmp/swarm-833": self.swarm, WORKTREE: self.wt}, env=self.env)
+        return run_script(
+            block, cwd or self.wt, {"/tmp/swarm-833": self.swarm, WORKTREE: self.wt},
+            env=self.env, pass_fds=self.pass_fds,
+        )
 
     def startup(self) -> None:
         for section, index, cwd in (
@@ -4249,12 +4234,17 @@ def _service_boot(service: str, port: int, counter: Path, pid: Path, *, server: 
 def test_launch_contract_carries_one_signed_attempt_from_checkout_to_bundle(
     tmp_path: Path, attempt: Callable[[str, str], _Attempt], service: str,
 ) -> None:
-    port, counter, pid = free_port(), tmp_path / "boots", tmp_path / "server.pid"
+    counter, pid = tmp_path / "boots", tmp_path / "server.pid"
+    held = contextlib.ExitStack()
+    sock = held.enter_context(reserved_port(inheritable=True))
+    port = port_of(sock)
     url = f"http://127.0.0.1:{port}/"
-    lane = attempt(_service_boot(service, port, counter, pid), url)
+    lane = attempt(_service_boot(service, port, counter, pid, server=bound_http_server(sock)), url)
+    lane.pass_fds = (sock.fileno(),)
     lab = lane.lab
     try:
         lane.startup()
+        held.close()
         assert _git("rev-parse", "HEAD", cwd=lane.wt) == lane.sha
         replayed = lane.run("Boot")
         assert replayed.returncode == 0 and "reused" in replayed.stdout, replayed.stderr
@@ -4273,6 +4263,7 @@ def test_launch_contract_carries_one_signed_attempt_from_checkout_to_bundle(
         lane.first_scenario_and_verdict(url)
         lane.hand_over()
     finally:
+        held.close()
         _kill(pid)
 
     after = [key.removeprefix(lane.prefix) for key in lane.store.uploads if STARTUP_DIR not in key]
@@ -4313,15 +4304,21 @@ def test_launch_contract_carries_one_signed_attempt_from_checkout_to_bundle(
 def test_launch_contract_stays_blocked_without_the_final_handoff(
     tmp_path: Path, attempt: Callable[[str, str], _Attempt], _qa_runner_backend: str, stop_after: str,
 ) -> None:
-    port, counter, pid = free_port(), tmp_path / "boots", tmp_path / "server.pid"
+    counter, pid = tmp_path / "boots", tmp_path / "server.pid"
+    held = contextlib.ExitStack()
+    sock = held.enter_context(reserved_port(inheritable=True))
+    port = port_of(sock)
     url = f"http://127.0.0.1:{port}/"
-    lane = attempt(_service_boot("long-lived", port, counter, pid), url)
+    lane = attempt(_service_boot("long-lived", port, counter, pid, server=bound_http_server(sock)), url)
+    lane.pass_fds = (sock.fileno(),)
     lab = lane.lab
     try:
         lane.startup()
+        held.close()
         if stop_after == "verdict":
             lane.first_scenario_and_verdict(url)
     finally:
+        held.close()
         _kill(pid)
     lane.assert_startup_receipts()
     assert not any(key.endswith((RESULT_NAME, BUNDLE_NAME)) for key in lab.storage.objects)
@@ -4396,13 +4393,18 @@ def test_launch_contract_refuses_readiness_from_an_unrelated_listener(
 def test_boot_refusal_positive_controls(
     tmp_path: Path, replay_root: Path, attempt: Callable[..., _Attempt], _qa_runner_backend: str,
 ) -> None:
-    port, counter, pid = free_port(), tmp_path / "boots", tmp_path / "server.pid"
-    url = f"http://127.0.0.1:{port}/"
+    counter, pid = tmp_path / "boots", tmp_path / "server.pid"
     env = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
-    lane = attempt(_service_boot("long-lived", port, counter, pid), url, environ=env)
+    held = contextlib.ExitStack()
+    sock = held.enter_context(reserved_port(inheritable=True))
+    port = port_of(sock)
+    url = f"http://127.0.0.1:{port}/"
+    lane = attempt(_service_boot("long-lived", port, counter, pid, server=bound_http_server(sock)), url, environ=env)
+    lane.pass_fds = (sock.fileno(),)
     lab = lane.lab
     try:
         lane.startup()
+        held.close()
         raw_boot = lab.storage.objects[f"{lane.prefix}{STARTUP_DIR}boot.json"]
         assert json.loads(raw_boot)["outcome"] == "ok"
         lab.worker.stream_activity()
@@ -4418,6 +4420,7 @@ def test_boot_refusal_positive_controls(
         assert json.loads(lab.storage.objects[f"{lane.prefix}{STARTUP_DIR}boot.json"])["outcome"] == "ok"
         _assert_private_startup(lab, _qa_runner_backend, replay_root)
     finally:
+        held.close()
         _kill(pid)
 
 
@@ -4440,21 +4443,30 @@ def test_boot_refusal_is_distinguishable_from_silence_after_checkout(
     lane_boots = case in ("stopped", "boot, later dropped", "conflicting")
     stranger = contextlib.nullcontext() if lane_boots else _stranger(0, _HealthyStranger)
     with stranger as held_port:
-        _boot_refusal_case(tmp_path, replay_root, attempt, _qa_runner_backend, case, held_port or free_port())
+        if held_port:
+            _boot_refusal_case(tmp_path, replay_root, attempt, _qa_runner_backend, case, held_port)
+            return
+        with reserved_port(inheritable=lane_boots and case != "stopped") as sock:
+            _boot_refusal_case(
+                tmp_path, replay_root, attempt, _qa_runner_backend, case, port_of(sock), sock=sock,
+            )
 
 
 def _boot_refusal_case(
     tmp_path: Path, replay_root: Path, attempt: Callable[..., _Attempt], _qa_runner_backend: str, case: str, port: int,
+    sock: socket.socket | None = None,
 ) -> None:
     counter, pid = tmp_path / "boots", tmp_path / "server.pid"
     url = f"http://127.0.0.1:{port}/"
     env = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
     boot_cmd = (
-        _service_boot("long-lived", port, counter, pid)
+        _service_boot("long-lived", port, counter, pid, server=bound_http_server(sock) if sock is not None else None)
         if case in ("boot, later dropped", "conflicting")
         else f"echo booted >> {counter}; echo ready"
     )
     lane = attempt(boot_cmd, url, environ=env)
+    if sock is not None and case in ("boot, later dropped", "conflicting"):
+        lane.pass_fds = (sock.fileno(),)
     lab = lane.lab
     try:
         if case == "refusal dropped":
@@ -4494,7 +4506,7 @@ def _boot_refusal_case(
                     continue
                 break
             (lane.swarm / "startup-1" / "owner").unlink()
-            with _stranger(port, _HealthyStranger):
+            with _stranger(sock if sock is not None else port, _HealthyStranger):
                 refused = lane.run("Boot")
             assert refused.returncode == 1 and "did not start already answers" in refused.stderr
             assert json.loads(lab.storage.objects[f"{lane.prefix}{STARTUP_DIR}boot.json"])["outcome"] == "refused"
@@ -4558,12 +4570,16 @@ def test_startup_fault_injection_preserves_handover_budget_evidence_and_pass_ver
     from lib import qa_cloud
 
     runner = _backend()
-    port, counter, pid = free_port(), tmp_path / "boots", tmp_path / "server.pid"
-    url = f"http://127.0.0.1:{port}/"
+    counter, pid = tmp_path / "boots", tmp_path / "server.pid"
     env = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
     if private:
         env["ORCH_QA_PROGRESS_ROOT"] = str(replay_root)
-    lane = attempt(_service_boot("long-lived", port, counter, pid), url, environ=env)
+    held = contextlib.ExitStack()
+    sock = held.enter_context(reserved_port(inheritable=True))
+    port = port_of(sock)
+    url = f"http://127.0.0.1:{port}/"
+    lane = attempt(_service_boot("long-lived", port, counter, pid, server=bound_http_server(sock)), url, environ=env)
+    lane.pass_fds = (sock.fileno(),)
     lab = lane.lab
     assert lane.brief.count("--connect-timeout 5 --max-time 10") == len(STARTUP_PHASES)
 
@@ -4585,6 +4601,7 @@ def test_startup_fault_injection_preserves_handover_budget_evidence_and_pass_ver
     try:
         assert lane.run("Exact commit", cwd=lane.clone).returncode == 0
         boot = lane.run("Boot", rewrite=lambda block: block.replace("--max-time 10", "--max-time 1"))
+        held.close()
         assert boot.returncode == 0, boot.stderr
         assert stalled.is_set()
         release_stall.set()
@@ -4602,6 +4619,7 @@ def test_startup_fault_injection_preserves_handover_budget_evidence_and_pass_ver
         lane.first_scenario_and_verdict(url)
         lane.hand_over()
     finally:
+        held.close()
         release_stall.set()
         _kill(pid)
 
@@ -10556,9 +10574,11 @@ def test_ordered_launch_refused_cursor_connection_is_attributed_as_an_outage_mov
     job_id = lab.enqueue(ids=1, runner=ORDERED_PRIMARY)
     endpoint: contextlib.AbstractContextManager[str]
     if setup == "refused":
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed:
-            closed.bind(("127.0.0.1", 0))
-            endpoint = contextlib.nullcontext(f"http://127.0.0.1:{closed.getsockname()[1]}")
+        def refuse(self: http.client.HTTPConnection) -> None:
+            raise ConnectionRefusedError(errno.ECONNREFUSED, os.strerror(errno.ECONNREFUSED))
+
+        monkeypatch.setattr(http.client.HTTPConnection, "connect", refuse)
+        endpoint = contextlib.nullcontext("http://127.0.0.1:9")
     elif setup == "tls-alert":
         endpoint = _tls_alert_endpoint()
     else:
@@ -21491,18 +21511,24 @@ def test_heartbeat_identifiers_stay_out_of_progress_and_logs(tmp_path: Path, rep
 def test_rendered_startup_upload_attempts_reach_lane_progress(
     tmp_path: Path, replay_root: Path, attempt: Callable[..., _Attempt], case: str,
 ) -> None:
-    port, counter, pid = free_port(), tmp_path / "boots", tmp_path / "server.pid"
-    url = f"http://127.0.0.1:{port}/"
+    counter, pid = tmp_path / "boots", tmp_path / "server.pid"
     env = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
-    lane = attempt(_service_boot("finite", port, counter, pid), url, environ=env)
+    held = contextlib.ExitStack()
+    sock = held.enter_context(reserved_port(inheritable=True))
+    port = port_of(sock)
+    url = f"http://127.0.0.1:{port}/"
+    lane = attempt(_service_boot("finite", port, counter, pid, server=bound_http_server(sock)), url, environ=env)
+    lane.pass_fds = (sock.fileno(),)
     lost = {"lost-boot": {"boot"}, "lost-after-checkout": {"boot", "ready", "doctor-passed"}, "success": set()}[case]
     lane.store.on_post = lambda key: 403 if any(key.endswith(f"/startup/{phase}.json") for phase in lost) else None
     try:
         lane.startup()
+        held.close()
         assert counter.read_text() == "booted\n"
         lane.lab.tick()
         lane.lab.worker.stream_activity()
     finally:
+        held.close()
         _kill(pid)
 
     saved = _saved_startup(lane.lab, lane.lane_row())
