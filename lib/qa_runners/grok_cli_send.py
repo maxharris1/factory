@@ -475,9 +475,9 @@ def _run_bounded(
 
 
 @contextmanager
-def _open_lanes(work_root: Path, cwd: Path) -> Iterator[int]:
+def _open_lanes(work_root: Path, cwd: Path | None, *, create: bool = True) -> Iterator[int]:
     path = _clean_abs_path(work_root)
-    if path is None or _paths_overlap(path, cwd):
+    if path is None or (cwd is not None and _paths_overlap(path, cwd)):
         raise _fail("work-root")
     with ExitStack() as dirs:
         try:
@@ -496,8 +496,9 @@ def _open_lanes(work_root: Path, cwd: Path) -> Iterator[int]:
             and stat.S_IMODE(st.st_mode) == 0o700
         ):
             raise _fail("work-root")
-        lanes = _open_dir_nofollow("lanes", dir_fd=fd, create=True)
-        assert lanes is not None
+        lanes = _open_dir_nofollow("lanes", dir_fd=fd, create=create)
+        if lanes is None:
+            raise _fail("work-root")
         dirs.callback(_close_state_fd, lanes)
         yield lanes
 
@@ -637,6 +638,10 @@ def _launched(
         raise _uncertain(error_code or ("receipt-unreadable" if adopted else "malformed-reply"))
     assert isinstance(run_id, str)
     return Launched(agent_id=run_id, url=url, adopted=adopted)
+
+
+def _receipt_stem(lane_id: str) -> str:
+    return hashlib.sha256(lane_id.encode()).hexdigest()[:24]
 
 
 def _binding(plan: LaunchPlan) -> dict[str, object]:
@@ -1142,6 +1147,25 @@ class GrokCliSender:
     def __repr__(self) -> str:
         return f"GrokCliSender(config={self._config!r})"
 
+    def saved_account(self, lane_id: str) -> str | None:
+        """Return the account on the lane's readable receipt, or None, without creating or locking anything.
+
+        It is a hint for planning. ``send`` and ``reconcile`` reread the receipt and check its whole binding.
+        """
+        try:
+            stem = _receipt_stem(lane_id)
+            with _open_lanes(Path(self._config.work_root), None, create=False) as lanes:
+                raw = _read_optional_state(lanes, f"{stem}.pending") or _read_optional_state(lanes, f"{stem}.json")
+            if raw is None:
+                return None
+            _parse_receipt(raw)
+        except (LaunchFailed, RunnerOutage, UnicodeEncodeError):
+            return None
+        receipt = _decode_json_bytes(raw)
+        assert isinstance(receipt, dict)
+        account = receipt["binding"].get("account")
+        return account if type(account) is str else None
+
     def probe_send_capabilities(self, plan: object, *, now: object = None) -> SendCapabilities:
         command = build_send(plan, self._config, now=time.time() if now is None else now)
         return probe_send_capabilities(command, self._config)
@@ -1152,7 +1176,7 @@ class GrokCliSender:
     ) -> Iterator[tuple[LaunchPlan, SendCommand, int, str, str, dict[str, object]]]:
         command = build_send(plan, self._config, now=time.time() if now is None else now, stdin_flag=stdin_flag)
         assert isinstance(plan, LaunchPlan)
-        stem = hashlib.sha256(plan.lane.lane_id.encode()).hexdigest()[:24]
+        stem = _receipt_stem(plan.lane.lane_id)
         name = f"{stem}.json"
         with (
             _open_lanes(Path(self._config.work_root), Path(command.cwd)) as lanes,

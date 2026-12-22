@@ -153,8 +153,11 @@ login, so a second registration of the same login adds no capacity and cannot
 stand in when the first fails. Each survivor needs a valid account state from
 the reader: a missing, malformed, paused, signed-out or exhausted state
 excludes it, with no healthy default. Spend-unprotected proofs fail binding.
-Survivors that plan cleanly rank by the account pool's headroom order. The
-result reports only exclusion codes and counts.
+Survivors that plan cleanly rank by the account pool's headroom order, after
+the account on the lane's saved send receipt. The
+[transport tests](../tests/test_qa_grok_cli_worker.py) recover a run after its
+own load lowers that account's rank. The result reports only exclusion codes
+and counts.
 
 The [account selector](../lib/qa_runners/grok_cli_accounts.py) accepts
 `whoami_gate(read)` as a post-gate. Use a fresh response for the exact profile
