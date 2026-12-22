@@ -309,6 +309,7 @@ class ProductionOptIn:
     capability_evidence: CapabilityEvidence | None = None
     proof_bundle: ProductionProofBundle | None = None
     max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS
+    base_checkout: CheckoutSpec | None = None
 
 
 def _is_explicit_pin(pin: object) -> bool:
@@ -632,14 +633,23 @@ def plan_production_launch(
         cli_params=cli_params & SUPPORTED_CLI_PARAMS,
     )
     fingerprint = environment_fingerprint(PROVIDER, lane.environment_name)
-    measured = inspect_checkout(opt_in.checkout, target, fingerprint)
+    checkout = opt_in.checkout
+    if opt_in.base_checkout is not None and type(checkout) is CheckoutSpec and lane.commits == (checkout.trusted_base,):
+        base = opt_in.base_checkout
+        if (
+            type(base) is not CheckoutSpec or base.head != checkout.trusted_base
+            or base.trusted_base != checkout.trusted_base or base.environment_name != checkout.environment_name
+        ):
+            return _refuse("revision-and-environment", "lane-commits-mismatch", pin, contract)
+        checkout = base
+    measured = inspect_checkout(checkout, target, fingerprint)
     if isinstance(measured, Refusal):
         return _refuse("revision-and-environment", measured.code, pin, contract)
     if lane.commits != tuple(dict.fromkeys((measured.head, measured.trusted_base))):
         return _refuse("revision-and-environment", "lane-commits-mismatch", pin, contract)
 
     selection = select(
-        opt_in.candidates, pin, target, now, opt_in.checkout, opt_in.environ,
+        opt_in.candidates, pin, target, now, checkout, opt_in.environ,
         evidence=opt_in.evidence,
         states=opt_in.states,
         max_age_seconds=opt_in.max_age_seconds,
