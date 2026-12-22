@@ -77,7 +77,7 @@ from lib.qa_lane_progress import (
 from lib.qa_runner_policy import MIXED_POLICY_SCHEME, mixed_lane, parse_assignment_record
 from lib.qa_runners import (
     AccountState, AccountStateReader, ActivityEntry, Lane, Launched, LaunchFailed, Runner, RunnerOutage, UsageLimit,
-    pools, submission_uncertain,
+    keeping_uncertain, pools, submission_uncertain,
 )
 from lib.qa_runners._claude_cloud_exec import _sanitize_error_text
 from lib.qa_runners.claude_cloud import (
@@ -1463,16 +1463,18 @@ def _assignment_receipt_line(
     runner: str,
     accepted_runner: str | None,
     move_reason: str | None,
+    unconfirmed: bool,
 ) -> str | None:
     if detail.assignment is None:
         return None
     assigned = detail.assignment.selected
     reason = move_reason if move_reason in MOVE_REASONS else None
     if accepted_runner is None:
+        accepted = "acceptance unconfirmed" if unconfirmed else "accepted none"
         if runner != assigned:
             suffix = f"attempted {runner}; moved: {reason}" if reason else f"attempted {runner}"
-            return f"Runner: assigned {assigned}, accepted none ({suffix})"
-        return f"Runner: assigned {assigned}, accepted none"
+            return f"Runner: assigned {assigned}, {accepted} ({suffix})"
+        return f"Runner: assigned {assigned}, {accepted}"
     if accepted_runner == assigned:
         return f"Runner: assigned {assigned}, accepted {accepted_runner}"
     if reason:
@@ -1492,6 +1494,7 @@ def render_comment(
     exploration: Sequence[str] = (),
     accepted_runner: str | None | object = _UNSET,
     move_reason: str | None = None,
+    unconfirmed: bool = False,
 ) -> str:
     fields = [
         "kind=qa", f"from={ORCHESTRATOR}", "role=qa", f"head={detail.head}", f"result={decision.result}",
@@ -1515,6 +1518,7 @@ def render_comment(
         runner=runner,
         accepted_runner=resolved_accepted if isinstance(resolved_accepted, str) else None,
         move_reason=move_reason,
+        unconfirmed=unconfirmed,
     )
     if receipt_line is not None:
         parts.append(receipt_line)
@@ -2506,6 +2510,7 @@ class QaWorker:
         runner = row.runner
         replayed = row.launch_called_at is not None
         recovered = replayed and runner != LOCAL_DOCKER_RUNNER
+        may_have_sent = recovered and runner != GEMINI_TRIAL_RUNNER
         with self.queue.connect() as connection:
             if self._yields(connection, job.id, runner, plan.qa, self.queue.now(), plan.detail.assignment) is not None:
                 return "deferred"
@@ -2536,7 +2541,9 @@ class QaWorker:
                         connection, job, plan, runner, self.queue.now(), spent=persistent_spent
                     )
                 # A replayed launch may already have an agent; moving it off an unusable runner would orphan it.
-                if replayed and unusable in ("backoff", "circuit-open", "shared-account-limit"):
+                if may_have_sent:
+                    unusable = None
+                elif replayed and unusable in ("backoff", "circuit-open", "shared-account-limit"):
                     holds = self._may_hold_agent(row, runner)
                     if holds is None:
                         return "deferred"
@@ -2568,14 +2575,14 @@ class QaWorker:
                     row = moved
                     runner = row.runner
                     build_role = "launch"
-                    replayed = recovered = False
+                    replayed = recovered = may_have_sent = False
                     continue
             try:
-                lane, links, startup_omitted = self._lane(plan, row, runner)
+                with keeping_uncertain(may_have_sent):
+                    lane, links, startup_omitted = self._lane(plan, row, runner)
+                    adapter = self.runners[runner]
                 self._attribute_build(row, build_role)
-                launched = self._trial_launch(plan, row, lane) if self._is_trial(runner) else (
-                    self.runners[runner].launch(lane)
-                )
+                launched = self._trial_launch(plan, row, lane) if self._is_trial(runner) else adapter.launch(lane)
             except _TrialRefused as exc:
                 self._withdraw_build(row)
                 code = exc.code
@@ -2596,7 +2603,7 @@ class QaWorker:
                 row = moved
                 runner = row.runner
                 build_role = "launch"
-                replayed = recovered = False
+                replayed = recovered = may_have_sent = False
                 continue
             except _TrialStopPending:
                 return "deferred"
@@ -2653,7 +2660,7 @@ class QaWorker:
                 row = moved
                 runner = row.runner
                 build_role = "launch"
-                replayed = recovered = False
+                replayed = recovered = may_have_sent = False
                 continue
             except Exception as exc:
                 self.log(
@@ -4627,6 +4634,9 @@ class QaWorker:
             plan, detail, outcome, runner=runner, attempt=job.request.attempt, lanes=lanes, evidence_url=evidence_url,
             exploration=self._exploration_blocks(plan, rows),
             accepted_runner=accepted_runner, move_reason=move_reason,
+            unconfirmed=any(
+                (row.reason or "").startswith("launch-unresolved:") and row.reason != UNRESOLVED_PRIOR for row in rows
+            ),
         )
         comment_id = self.post(job.request.repo, detail.pr, body, f"<!-- qa-run {detail.run_id} -->")
         if plan.factory.tickets == "linear":

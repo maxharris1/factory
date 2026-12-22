@@ -318,6 +318,32 @@ def _worker_lock_unusable(claude: _RealClaude) -> None:
     next((claude.root / "work" / "lanes").glob("*.lock")).chmod(0o400)
 
 
+def _worker_markers_read_only(claude: _RealClaude) -> None:
+    (claude.root / "work" / "lanes").chmod(0o555)
+
+
+def _bot_receipt_malformed(claude: _RealClaude) -> None:
+    [receipt] = (claude.root / "bot-work").rglob("launches/*.json")
+    receipt.write_text(
+        json.dumps(json.loads(receipt.read_text(encoding="utf-8")) | {"session_id": "../session"}), encoding="utf-8"
+    )
+
+
+def _lane_inputs_unavailable(claude: _RealClaude) -> None:
+    claude.lab.worker.environment_manifest = _refuse("environment manifest is unavailable")
+
+
+def _claude_unconfigured(claude: _RealClaude) -> None:
+    thread = claude.lab.run.thread
+    factory = thread.base.factory
+    runners = tuple(runner for runner in factory.qa.runners if runner.name != CLAUDE)
+    thread.base = replace(thread.base, factory=replace(factory, qa=replace(factory.qa, runners=runners)))
+
+
+def _claude_unregistered(claude: _RealClaude) -> None:
+    claude.lab.worker.runners = {CURSOR: claude.lab.fakes[CURSOR]}
+
+
 def _environment_unmapped(claude: _RealClaude) -> None:
     claude.runner.config = replace(claude.runner.config, environments={})
 
@@ -342,10 +368,16 @@ def _account_states_unreadable(claude: _RealClaude) -> None:
         pytest.param("helper", _timed_out, _helper_answers("invalid_request"), id="bot-request-refused"),
         pytest.param("helper", _timed_out, _helper_answers("some_new_kind"), id="bot-unknown-kind"),
         pytest.param("helper", _timed_out, _worker_lock_unusable, id="worker-lock"),
+        pytest.param("helper", _timed_out, _worker_markers_read_only, id="worker-markers"),
+        pytest.param("helper", None, _worker_markers_read_only, id="worker-markers-receipt-saved"),
         pytest.param("helper", _timed_out, _environment_unmapped, id="environment-unmapped"),
         pytest.param("helper", _timed_out, _bot_unconfigured, id="bot-unconfigured"),
         pytest.param("helper", _timed_out, _account_states_unreadable, id="account-states"),
         pytest.param("local", _timed_out, _worker_lock_unusable, id="local-worker-lock"),
+        pytest.param("helper", None, _bot_receipt_malformed, id="bot-receipt-malformed"),
+        pytest.param("helper", _timed_out, _lane_inputs_unavailable, id="lane-inputs"),
+        pytest.param("helper", _timed_out, _claude_unconfigured, id="claude-unconfigured"),
+        pytest.param("helper", _timed_out, _claude_unregistered, id="claude-unregistered"),
     ],
 )
 def test_a_replay_that_cannot_check_the_prior_send_stays_uncertain(
@@ -367,6 +399,7 @@ def test_a_replay_that_cannot_check_the_prior_send_stays_uncertain(
     claude.restart()
     block(claude)
     lab.tick(3)
+    (claude.root / "work" / "lanes").chmod(0o755)
 
     assert lab.run.rows(LANES, job) == [(CLAUDE, "gap", UNRESOLVED)]
     assert lab.run.rows(CALLED_AT, job) == [(launched_at,)]
@@ -378,6 +411,34 @@ def test_a_replay_that_cannot_check_the_prior_send_stays_uncertain(
     lab.tick(3)
     assert lab.run.rows(LANES, retry) == [(CURSOR, "gap", qa_cloud.UNRESOLVED_PRIOR)]
     assert (claude.sessions, len(lab.fakes[CURSOR].agents)) == (1, 0)
+
+
+@pytest.mark.parametrize("order", ["claude-first", "cursor-refused-first"])
+@pytest.mark.parametrize("block", [_worker_markers_read_only, _claude_unconfigured, _claude_unregistered])
+def test_a_weighted_replay_that_cannot_check_the_prior_send_stays_uncertain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block: Callable[[_RealClaude], None], order: str
+) -> None:
+    claude = _RealClaude(tmp_path, monkeypatch, "helper")
+    lab = claude.lab
+    assignment = CLAUDE_WEIGHTED if order == "claude-first" else WEIGHTED
+    if order == "cursor-refused-first":
+        lab.fakes[CURSOR].launch_errors.append(RunnerOutage("connection refused"))
+    claude.lose = _timed_out
+    job = lab.enqueue(ids=1, runner=assignment["selected"]["runner"], assignment=assignment)
+    launched_at = lab.run.now[0]
+    _crash_on(lab, "_close")
+
+    claude.lose = None
+    claude.restart()
+    block(claude)
+    lab.tick(3)
+    (claude.root / "work" / "lanes").chmod(0o755)
+
+    assert (claude.sessions, len(lab.fakes[CURSOR].agents)) == (1, 0)
+    assert lab.run.rows(LANES, job) == [(CLAUDE, "gap", UNRESOLVED)]
+    assert lab.run.rows(CALLED_AT, job) == [(launched_at,)]
+    [receipt] = [line for line in lab.only_comment().splitlines() if line.startswith("Runner: ")]
+    assert "acceptance unconfirmed" in receipt and "accepted none" not in receipt
 
 
 @pytest.mark.parametrize("sent", ["first-send", "replay"])

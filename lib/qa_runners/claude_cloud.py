@@ -80,6 +80,7 @@ from lib.qa_runners import (
     Runner,
     RunnerOutage,
     UsageLimit,
+    keeping_uncertain,
     register,
     submission_uncertain,
     uncertain_submission,
@@ -542,17 +543,6 @@ def _may_have_submitted(exc: LaunchError) -> bool:
         and not isinstance(exc, BriefTooLarge)
         and launch_failure_class(exc) in (LaunchFailureClass.NO_REPLY, LaunchFailureClass.UNKNOWN)
     )
-
-
-@contextmanager
-def _keeping_uncertain(may_have_sent: bool) -> Iterator[None]:
-    """A failure in this block cannot rule out a session that an earlier send may have started."""
-    try:
-        yield
-    except Exception as exc:
-        if not may_have_sent or submission_uncertain(exc):
-            raise
-        raise uncertain_submission(RunnerOutage(str(exc))) from None
 
 
 class ProjectSetupFailure(StrEnum):
@@ -1177,7 +1167,7 @@ class _RemoteHelper:
     def run(
         self, request: VersionRequest | LaunchRequest | StopRequest, *, timeout: float, sent_before: bool = False
     ) -> tuple[subprocess.CompletedProcess[str], Mapping[str, object]]:
-        with _keeping_uncertain(sent_before):
+        with keeping_uncertain(sent_before):
             argv = self.target.argv(_helper_script())
             payload = json.dumps(asdict(request) | {"op": _HELPER_OPS[type(request)]}).encode("utf-8")
             reply = _helper_reply(
@@ -1200,7 +1190,7 @@ class _RemoteHelper:
             )
             return proc, reply
         failure = _HELPER_FAILURES.get(kind, _helper_refused) if isinstance(kind, str) else _helper_refused
-        with _keeping_uncertain(sent_before and kind not in _AFTER_PRIOR_CHECK):
+        with keeping_uncertain(sent_before and kind not in _AFTER_PRIOR_CHECK):
             raise failure(self.target.label, reply)
 
 
@@ -1652,7 +1642,7 @@ class ClaudeCloudRunner:
 
     def launch(self, lane: Lane) -> Launched:
         with ExitStack() as held:
-            with _keeping_uncertain(lane.lane_id not in self._by_lane and self._sent_before(lane.lane_id)):
+            with keeping_uncertain(lane.lane_id not in self._by_lane and self._sent_before(lane.lane_id)):
                 _refuse_model_params(lane)
                 if lane.lane_id in self._by_lane:
                     return replace(self._by_lane[lane.lane_id], adopted=True)
@@ -1661,7 +1651,7 @@ class ClaudeCloudRunner:
                 return replace(self._by_lane[lane.lane_id], adopted=True)
 
             sent_before = self._sent_before(lane.lane_id)
-            with _keeping_uncertain(sent_before):
+            with keeping_uncertain(sent_before):
                 saved = self._saved_lane(lane.lane_id)
                 if saved is not None:
                     self._by_lane[lane.lane_id] = saved
@@ -1681,12 +1671,13 @@ class ClaudeCloudRunner:
                     _attributed(exc, LaunchFailureClass.CONFIG)
                     raise
                 labels = self._observed_labels(lane, accounts)
+                if helper is not None:
+                    _write_json_if_absent(dispatched, {"lane_id": lane.lane_id})
             attempted: list[AccountTarget[_Account]] = []
             with self._noting_refusal(lane, accounts, attempted):
                 if helper is None:
                     started = self._local_launch(lane, remote_url, accounts, labels, attempted)
                 else:
-                    _write_json_if_absent(dispatched, {"lane_id": lane.lane_id})
                     try:
                         started = self._remote_launch(
                             helper, lane, remote_url, accounts, labels, attempted, sent_before=sent_before
@@ -1696,7 +1687,7 @@ class ClaudeCloudRunner:
                             dispatched.unlink(missing_ok=True)
                         raise
             launched = replace(started.launched, served_by=started.pool_member, adopted=started.adopted)
-            with _keeping_uncertain(True):
+            with keeping_uncertain(True):
                 self._persist_markers(
                     lane,
                     launched,
@@ -1865,7 +1856,7 @@ class ClaudeCloudRunner:
         if isinstance(accounts, _Account):
             plan = AccountPlan((AccountTarget(lane.lane_id, accounts),), limited=False)
         else:
-            with _keeping_uncertain(sent_before):
+            with keeping_uncertain(sent_before):
                 plan = AccountPool(accounts, self._account_states).plan()
             attempted_members.extend(plan.order)
         launch_timeout = self.config.launch_timeout_seconds
@@ -1900,14 +1891,14 @@ class ClaudeCloudRunner:
         except _NoEligibleAccount:
             raise plan.exhausted(None) from None
         launch_config_dir = reply.get("config_dir", plan.order[0].target.config_dir if plan.order else None)
-        started = _started(
-            proc, _reply_text(reply, "checkout"), launch_config_dir if isinstance(launch_config_dir, str) else "",
-            first_account=_first_account(reply, len(plan.order)), helper_reply=reply,
-        )
+        adopted = reply.get("adopted") is True
+        with keeping_uncertain(adopted):
+            started = _started(
+                proc, _reply_text(reply, "checkout"), launch_config_dir if isinstance(launch_config_dir, str) else "",
+                first_account=_first_account(reply, len(plan.order)), helper_reply=reply,
+            )
         member = reply.get("member")
-        return replace(
-            started, pool_member=member if member in labels.values() else None, adopted=reply.get("adopted") is True
-        )
+        return replace(started, pool_member=member if member in labels.values() else None, adopted=adopted)
 
     def status(self, agent_id: str) -> AgentStatus:
         """Return the locally recorded session state.
