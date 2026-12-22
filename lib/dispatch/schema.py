@@ -20,6 +20,7 @@ from lib import (
 )
 from lib.dispatch.helpers import _matching_head, preserve_finished_own_closes
 from lib.intake_risk import INTAKE_RISK_SCHEMA
+from lib.queue import ensure_finished_index
 from lib.pr_title import SOURCES_TABLE
 from lib.queue import (
     ensure_job_events_index,
@@ -838,6 +839,8 @@ class StateSchema:
                 },
             )
             _widen_qa_runs_results(connection)
+            # `orch poll` opens an existing queue without making its indexes.
+            ensure_finished_index(connection)
             connection.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS qa_runs_live

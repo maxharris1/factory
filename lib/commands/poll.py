@@ -49,7 +49,7 @@ from lib.orch_yml import (
     approvals,
     load_orch_yml,
 )
-from lib.poll_nudge import NudgeReader
+from lib.poll_nudge import FinishedReader, NudgeReader
 from lib.poll_source import (
     FedPulls,
     GhCacheExpiries,
@@ -632,7 +632,8 @@ def _poll(argv: list[str]) -> int:
                 else:
                     stopper = StopAtBoundary()
                     loop = PollLoop(
-                        dispatcher, source, sleep=stopper.sleep, nudges=_nudge_reader(args.orch)
+                        dispatcher, source, sleep=stopper.sleep,
+                        nudges=_nudge_reader(args.orch), finished=FinishedReader(path),
                     )
                     # dashboard.push.live: watch orch.db for changes between and
                     # during cycles; stopped on the way out, so a stop starts no push.
