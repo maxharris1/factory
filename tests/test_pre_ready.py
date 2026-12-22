@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from lib.factory_md import CheckCommand
-from lib.harness_env import HEAD_CHECK_CPUS, head_check_window
+from lib.harness_env import HEAD_CHECK_CPUS, cpu_cap_env, head_check_window
 from lib.pre_ready import TAIL_CHARS, TAIL_LINES, check_environ, cut, run
 
 
@@ -104,10 +104,46 @@ def test_the_command_and_its_children_run_in_the_window_and_the_caller_does_not(
         pytest.skip("needs two CPUs")
     monkeypatch.setattr("lib.pre_ready.head_check_window", lambda allowed: head_check_window(allowed, 1))
 
-    result = run(CheckCommand(f"sh -c {shlex.quote(SHOW_CPUS)}", 10), repo, head, dict(os.environ))
+    try:
+        result = run(CheckCommand(f"sh -c {shlex.quote(SHOW_CPUS)}", 10), repo, head, dict(os.environ))
+        after = os.sched_getaffinity(0)
+    finally:
+        os.sched_setaffinity(0, before)
 
     assert (result.passed, result.tail) == (True, str([max(before)]))
-    assert os.sched_getaffinity(0) == before
+    assert after == before
+
+
+def test_a_check_that_started_is_waited_for_when_the_cpus_cannot_be_given_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, head = checkout(tmp_path)
+    calls: list[object] = []
+
+    def pin(pid: int, cpus: object) -> None:
+        calls.append(cpus)
+        if len(calls) == 2:
+            raise OSError("no")
+
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(64)), raising=False)
+    monkeypatch.setattr(os, "sched_setaffinity", pin, raising=False)
+    result = run(CheckCommand("echo fine", 10), repo, head, dict(os.environ))
+    assert (result.outcome, result.tail, len(calls)) == ("passed", "fine", 2)
+
+
+def test_a_head_check_caps_its_test_runners_unless_the_caller_did() -> None:
+    capped = {
+        "ORCH_CPU_CAP": "8", "PYTEST_XDIST_AUTO_NUM_WORKERS": "4",
+        "VITEST_MAX_THREADS": "4", "VITEST_MIN_THREADS": "1",
+        "VITEST_MAX_FORKS": "4", "VITEST_MIN_FORKS": "1",
+    }
+    env = check_environ({"PATH": "/bin"}, None)
+    assert {name: env.get(name) for name in capped} == capped
+    env = check_environ({"PATH": "/bin", "VITEST_MIN_THREADS": "6", "PYTEST_XDIST_AUTO_NUM_WORKERS": "1"}, None)
+    assert (env["VITEST_MIN_THREADS"], env["PYTEST_XDIST_AUTO_NUM_WORKERS"]) == ("6", "1")
+    assert "VITEST_MAX_THREADS" not in env and env["VITEST_MAX_FORKS"] == "4"
+    harness = cpu_cap_env()
+    assert {name: check_environ(harness, None)[name] for name in harness} == harness
 
 
 @pytest.mark.skipif(not hasattr(os, "sched_getaffinity"), reason="no affinity API")

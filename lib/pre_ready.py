@@ -10,13 +10,13 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from lib.factory_md import CheckCommand, FactoryConfig, no_ci_base
-from lib.harness_env import harness_environ, head_check_window
+from lib.harness_env import harness_environ, head_check_env, head_check_window
 from lib.job_token import PROOF_ENV
 from lib.queue import (
     LOCAL_GATE_FAILED,
@@ -105,7 +105,7 @@ def check_environ(environ: Mapping[str, str], approvals: Approvals | None) -> di
         for name, value in env.items()
         if name not in JOB_CONTROL_VARIABLES and not name.startswith(SECRET_ENV_PREFIXES)
     }
-    return {**kept, ORCH_INTERPRETER_ENV: sys.executable}
+    return {**kept, **head_check_env(kept), ORCH_INTERPRETER_ENV: sys.executable}
 
 
 def cut(text: str) -> str:
@@ -169,7 +169,8 @@ def _head_check_cpus() -> Iterator[None]:
         yield
     finally:
         if window is not None:
-            os.sched_setaffinity(0, allowed)
+            with suppress(OSError):  # raising here would orphan a started check
+                os.sched_setaffinity(0, allowed)
 
 
 @contextmanager
