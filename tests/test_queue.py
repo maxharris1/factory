@@ -3,7 +3,7 @@ import inspect
 import json
 import sqlite3
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -13,6 +13,8 @@ import pytest
 
 from lib import cli, dashboard, job_detail
 from lib.device_pool import DevicePool
+from lib.dispatch.constants import _UNVERIFIED_HANDOFF
+from lib.dispatch.schema import StateSchema
 from lib.dispatcher import Dispatcher
 from lib.handoff import STATES as WORKFLOW_STATES
 from lib.machines_yml import Device, MachinesConfig
@@ -825,6 +827,120 @@ def test_opening_a_database_twice_keeps_one_of_each_index(tmp_path: Path) -> Non
     make_queue(path, [10.0])
     make_queue(path, [20.0])
     assert _lookup_indexes(path) == _LOOKUP_INDEXES
+
+
+_HANDOFF_INDEXES = {
+    "idx_job_events_job_event": "CREATE INDEX idx_job_events_job_event ON job_events(job_id, event)",
+    "idx_jobs_ticket_lower_repo": "CREATE INDEX idx_jobs_ticket_lower_repo ON jobs(ticket_id, lower(repo))",
+}
+
+
+def _index_sql(path: Path, names: Iterable[str]) -> dict[str, str]:
+    """From sqlite_master: PRAGMA index_info gives an expression column no name."""
+    with sqlite3.connect(path) as connection:
+        rows = dict(connection.execute("SELECT name, sql FROM sqlite_master WHERE type = 'index'"))
+    return {name: rows[name] for name in names if name in rows}
+
+
+def _dispatch_queue(path: Path, fresh: bool) -> SQLiteJobQueue:
+    if not fresh:
+        _old_database(path)
+        with sqlite3.connect(path) as connection:
+            connection.execute(
+                "CREATE TABLE job_events (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                " job_id TEXT NOT NULL, repo TEXT NOT NULL, ticket_id TEXT NOT NULL,"
+                " action TEXT NOT NULL, recipient TEXT NOT NULL, event TEXT NOT NULL,"
+                " detail TEXT NOT NULL, recorded_at REAL NOT NULL)"
+            )
+    queue = make_queue(path, [20.0])
+    with queue.connect() as connection:
+        connection.execute("DROP INDEX idx_jobs_ticket_lower_repo")
+    for _ in range(2):
+        StateSchema(state_path=path, connect=queue.connect).initialize()
+    return queue
+
+
+def _plan(connection: sqlite3.Connection, where: str, values: tuple[object, ...]) -> str:
+    rows = connection.execute(f"EXPLAIN QUERY PLAN SELECT * FROM jobs WHERE {where}", values)
+    return "\n".join(str(row[3]) for row in rows)
+
+
+@pytest.mark.parametrize("fresh", [True, False], ids=["fresh", "old"])
+def test_the_dispatcher_schema_indexes_the_unverified_handoff_reads(tmp_path: Path, fresh: bool) -> None:
+    """The poller runs both every cycle: once over all done jobs, once per ticket."""
+    path = tmp_path / "queue.sqlite3"
+    queue = _dispatch_queue(path, fresh)
+    assert _index_sql(path, _HANDOFF_INDEXES) == _HANDOFF_INDEXES
+    with queue.connect() as connection:
+        every = _plan(connection, _UNVERIFIED_HANDOFF, (20.0,))
+        ticket = _plan(
+            connection, f"lower(repo) = ? AND ticket_id = ? AND {_UNVERIFIED_HANDOFF}", ("acme/app", "1", 20.0)
+        )
+    event_search = "SEARCH event USING COVERING INDEX idx_job_events_job_event (job_id=? AND event=?)"
+    assert event_search in every
+    assert event_search in ticket
+    assert "SEARCH jobs USING INDEX idx_jobs_ticket_lower_repo (ticket_id=? AND <expr>=?)" in ticket
+
+
+def test_job_done_before_any_poll_indexes_job_events(tmp_path: Path) -> None:
+    path = tmp_path / "queue.sqlite3"
+    queue = make_queue(path, [20.0])
+    with queue.connect() as connection:
+        queue_module._ensure_job_events(connection)
+        queue_module._ensure_job_events(connection)
+    assert _index_sql(path, _HANDOFF_INDEXES) == _HANDOFF_INDEXES
+
+
+def test_a_repos_active_jobs_are_still_read_by_state(tmp_path: Path) -> None:
+    """The feeder and the merge queue ask this with no ticket_id. An index led
+    by lower(repo) would win here and walk every job the repo ever had."""
+    path = tmp_path / "queue.sqlite3"
+    queue = _dispatch_queue(path, fresh=True)
+    with queue.connect() as connection:
+        connection.executemany(
+            """
+            INSERT INTO jobs (id, dedupe_key, repo, ticket_id, action, recipient, source_comment_id,
+                              timeout_seconds, generation, attempt, state, created_at, last_activity_at)
+            VALUES (?, ?, 'owner/repo', ?, 'build', 'claude', 'c', 5400, 1, 1, ?, 10.0, 10.0)
+            """,
+            [(f"job-{n}", f"key-{n}", str(n % 50), "done" if n > 2 else "running") for n in range(500)],
+        )
+        plan = _plan(connection, "lower(repo) = ? AND state IN ('queued', 'running')", ("owner/repo",))
+    assert "SEARCH jobs USING INDEX idx_jobs_state_recipient (state=?" in plan
+
+
+def test_the_handoff_indexes_change_no_rows(tmp_path: Path) -> None:
+    path = tmp_path / "queue.sqlite3"
+    queue = _dispatch_queue(path, fresh=True)
+    where = f"lower(repo) = ? AND ticket_id = ? AND {_UNVERIFIED_HANDOFF}"
+    with queue.connect() as connection:
+        for job, repo in (("open", "Owner/Repo"), ("verified", "Owner/Repo"), ("other", "owner/other")):
+            connection.execute(
+                """
+                INSERT INTO jobs (id, dedupe_key, repo, ticket_id, action, recipient, source_comment_id,
+                                  timeout_seconds, generation, attempt, state, created_at,
+                                  last_activity_at, finished_at, handoff_comment_id)
+                VALUES (?, ?, ?, '42', 'build', 'claude', 'c', 5400, 1, 1, 'done', 1.0, 1.0, 10.0, 'h')
+                """,
+                (job, job, repo),
+            )
+        connection.execute(
+            "INSERT INTO job_events (job_id, repo, ticket_id, action, recipient, event, detail, recorded_at)"
+            " VALUES ('verified', 'Owner/Repo', '42', 'build', 'claude', 'handoff-verified', '', 11.0)"
+        )
+
+        def found() -> tuple[list[str], list[str]]:
+            return (
+                [row["id"] for row in connection.execute(
+                    f"SELECT id FROM jobs WHERE {where} ORDER BY id", ("owner/repo", "42", 20.0))],
+                [row["id"] for row in connection.execute(
+                    f"SELECT id FROM jobs WHERE {_UNVERIFIED_HANDOFF} ORDER BY id", (20.0,))],
+            )
+
+        indexed = found()
+        for name in _HANDOFF_INDEXES:
+            connection.execute(f"DROP INDEX {name}")
+        assert indexed == found() == (["open"], ["open", "other"])
 
 
 @pytest.mark.parametrize("fresh", [True, False], ids=["fresh", "old"])
