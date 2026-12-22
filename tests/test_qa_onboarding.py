@@ -346,8 +346,6 @@ def probe_project(tmp_path: Path, **overrides: object) -> Path:
     subprocess.run(
         [
             "git",
-            "-c", "maintenance.auto=false",
-            "-c", "gc.auto=0",
             "-c", "user.name=qa",
             "-c", "user.email=qa@example.org",
             "commit", "-qm", "fixture",

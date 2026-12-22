@@ -35,6 +35,7 @@ from lib.job_cleanup import UNREADABLE, JobRow, Plan, ReplayHome, ReplayReport, 
 from lib.machines_yml import Device, MachinesConfig
 from lib.queue import SQLiteJobQueue
 from lib.remote import SSH_UNREACHABLE, Called, RemoteTarget
+from tests.conftest import GIT_MAINTENANCE_OFF_ENV
 from tests.job_times_support import storing_bad_times
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -828,10 +829,7 @@ GIT_ENV = {
     "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
     "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-    # A commit on git >= 2.47 starts a detached auto-maintenance that rewrites .git while age() walks it.
-    "GIT_CONFIG_COUNT": "2",
-    "GIT_CONFIG_KEY_0": "maintenance.auto", "GIT_CONFIG_VALUE_0": "false",
-    "GIT_CONFIG_KEY_1": "gc.auto", "GIT_CONFIG_VALUE_1": "0",
+    **GIT_MAINTENANCE_OFF_ENV,
 }
 TAG = f"0123456789abcdef{os.getpid():016x}"
 
@@ -955,6 +953,12 @@ def hold_lock(path: Path, seconds: float, then_touch: Path | None = None) -> sub
         stdout=subprocess.PIPE, text=True)
     assert holder.stdout.readline().strip() == "locked"
     return holder
+
+
+def test_device_shell_git_runs_without_auto_maintenance(tmp_path: Path) -> None:
+    done = subprocess.run(["sh", "-c", "git config --get gc.auto"], capture_output=True, text=True,
+                          env={"HOME": str(tmp_path), "PATH": device_path(), **GIT_ENV})
+    assert done.stdout.strip() == "0"
 
 
 def test_a_checkout_waits_while_cleanup_holds_the_job_lock(tmp_path: Path) -> None:
@@ -2047,8 +2051,7 @@ def test_a_nested_repository_with_its_own_work_keeps_the_folder(tmp_path: Path) 
     git_out(nested, "init", "-q")
     (nested / "work.txt").write_text("unique nested work\n")
     git_out(nested, "add", ".")
-    # A detached auto-maintenance would rewrite nested/.git while age() walks it.
-    git_out(nested, "-c", "maintenance.auto=false", "-c", "user.name=t",
+    git_out(nested, "-c", "user.name=t",
             "-c", "user.email=t@example.invalid", "commit", "-qm", "nested")
 
     report = collect_stale(tmp_path, root)

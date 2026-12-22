@@ -1127,7 +1127,7 @@ def test_a_rerun_that_cannot_reach_origin_keeps_borrowing_until_a_later_rerun_re
 
 
 def test_a_rerun_refetches_its_head_when_only_a_pull_ref_still_holds_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git_auto_maintenance: None,
 ) -> None:
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "gc.autoPackLimit")
@@ -1166,7 +1166,7 @@ def _visited_feature_then_mirror_lost_it(m: Mirrored, visit: tuple[str, ...]) ->
 
 @pytest.mark.parametrize("eager_maintenance", [False, True])
 def test_a_rerun_refetches_what_its_reflog_still_needs_before_it_stops_borrowing(
-    tmp_path: Path, eager_maintenance: bool,
+    tmp_path: Path, eager_maintenance: bool, git_auto_maintenance: None,
 ) -> None:
     m = Mirrored(tmp_path)
     main, feature = _visited_feature_then_mirror_lost_it(m, ("checkout", "-q", "--detach", "origin/feature"))

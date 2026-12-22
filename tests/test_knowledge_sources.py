@@ -53,7 +53,6 @@ def _approve(root: Path, message: str) -> None:
 @pytest.fixture
 def checkout(tmp_path):
     _git(tmp_path, "init", "-b", "main")
-    _git(tmp_path, "config", "maintenance.auto", "false")
     _git(tmp_path, "config", "user.name", "Test Author")
     _git(tmp_path, "config", "user.email", "author@example.com")
     _git(tmp_path, "remote", "add", "origin", "https://github.com/acme/shop.git")
