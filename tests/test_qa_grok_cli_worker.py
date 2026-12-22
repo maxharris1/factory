@@ -34,7 +34,7 @@ from lib.qa_runners.grok_cli import (
     resolve_pin,
     verify_proof_bundle,
 )
-from lib.qa_runners import grok_cli, grok_cli_observer
+from lib.qa_runners import grok_cli, grok_cli_observer, grok_cli_send
 from lib.qa_runners.grok_cli_accounts import EXCLUSION_CODES, REASONS, Candidate, ProfileKey, Selection, measure_profile
 from lib.qa_runners.grok_cli_contract import (
     PINNED_CLI_VERSION,
@@ -1755,6 +1755,66 @@ def test_sender_revision_gate_lists_own_binding(gated: Any, fake_cli: _FakeCli, 
     ]
     assert seen == [AbsenceDecision(proves_absence=True, reasons=())]
     assert len(fake_cli.invocations()) == 1
+
+
+@pytest.mark.parametrize(
+    ("key", "malformed"),
+    [
+        ("account", ()), ("lane_id", ()), ("environment", ()),
+        ("head", ("abc1234", "F" * 40)), ("repo", ("acme", "https://github.com/acme/app")),
+    ],
+)
+def test_sender_revision_gate_refuses_malformed_binding(
+    key: str, malformed: tuple[str, ...], gated: Any, fake_cli: _FakeCli, work_root: Path
+) -> None:
+    launch_plan, send = gated
+    other_key = "account" if key == "lane_id" else "lane_id"
+    for value in ("", " ", "a\nb", None, 7, *malformed):
+        for differs in ({}, {other_key: "other"}):
+            run = _match_record(launch_plan, **{key: value}, **differs)
+            fake_cli.configure({
+                "help": _CONTRACT_HELP, "stdout": json.dumps(_SEND_REPLY),
+                "list_pages": {"": json.dumps({"runs": [run], "next_cursor": None})},
+            })
+            with pytest.raises(RunnerOutage, match="^grok-send-reconcile-list-malformed$") as info:
+                send(_unreachable_gate)
+            assert submission_uncertain(info.value)
+            assert fake_cli.invocations() == []
+            assert _receipt_files(work_root) == []
+
+
+@pytest.mark.parametrize(
+    ("cursors", "reads"),
+    [
+        pytest.param(("p2", "p2", None), 2, id="same-cursor"),
+        pytest.param(("p2", "p3", "p2", None), 3, id="cycle"),
+        pytest.param(("p2", "p3", "p4", None), None, id="distinct"),
+    ],
+)
+def test_sender_revision_gate_refuses_repeated_cursor(
+    cursors: tuple[str | None, ...], reads: int | None, gated: Any, fake_cli: _FakeCli, work_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _launch_plan, send = gated
+    fake_cli.configure({"help": _CONTRACT_HELP, "stdout": json.dumps(_SEND_REPLY)})
+    pages = iter([{"runs": [], "next_cursor": cursor} for cursor in cursors])
+    listed: list[object] = []
+
+    def next_page(argv: object, *_args: object) -> object:
+        listed.append(argv)
+        return next(pages)
+
+    monkeypatch.setattr(grok_cli_send, "_run_reconcile_cmd", next_page)
+    if reads is None:
+        assert send(lambda _absence: None).agent_id == _SEND_REPLY["id"]
+        assert len(listed) == len(cursors)
+        return
+    with pytest.raises(RunnerOutage, match="^grok-send-reconcile-list-malformed$") as info:
+        send(_unreachable_gate)
+    assert submission_uncertain(info.value)
+    assert len(listed) == reads
+    assert fake_cli.invocations() == []
+    assert _receipt_files(work_root) == []
 
 
 @pytest.mark.parametrize("exit_code", [0, 1], ids=["launched", "submitting"])

@@ -80,6 +80,7 @@ __all__ = [
 ]
 
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
+_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.{1,2}$)[A-Za-z0-9_.-]+")
 _HTTPS_URL_RE = re.compile(
     r"\Ahttps://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+"
@@ -1006,8 +1007,16 @@ def _record_matches(record: dict[str, object], expected: Mapping[str, str]) -> b
     return all(type(record.get(key)) is str and record[key] == value for key, value in expected.items())
 
 
+def _valid_binding_value(key: str, value: object) -> bool:
+    pattern = {"head": _SHA_RE, "repo": _REPO_RE}.get(key)
+    return isinstance(value, str) and _header_value(value) and (pattern is None or bool(pattern.fullmatch(value)))
+
+
 def _not_ruled_out(record: dict[str, object], expected: Mapping[str, str]) -> bool:
-    return all(type(record.get(key)) is not str or record[key] == value for key, value in expected.items())
+    """Only a valid field that differs rules a run out. A missing field does not, and an invalid one is malformed."""
+    if not all(_valid_binding_value(key, record[key]) for key in expected if key in record):
+        raise _uncertain("reconcile-list-malformed")
+    return all(record.get(key, value) == value for key, value in expected.items())
 
 
 def _own_binding(plan: LaunchPlan) -> dict[str, str]:
@@ -1047,6 +1056,7 @@ def _list_matching_runs(
     duplicate_ids: set[str] = set()
     conflicting = False
     cursor: str | None = None
+    seen_cursors: set[str] = set()
     pages = total_items = 0
     while True:
         argv = (config.cli_binary, *CLI_COMMANDS["list"], *CLI_FORMAT_ARGS)
@@ -1065,6 +1075,7 @@ def _list_matching_runs(
                 and bool(next_cursor.strip())
                 and not next_cursor.startswith("-")
                 and _single_line(next_cursor)
+                and next_cursor not in seen_cursors
             )
         ):
             raise _uncertain("reconcile-list-malformed")
@@ -1093,6 +1104,7 @@ def _list_matching_runs(
         if pages >= _MAX_RECONCILE_PAGES:
             raise _uncertain("reconcile-list-truncated")
         cursor = next_cursor
+        seen_cursors.add(cursor)
 
 
 def _prove_own_absence(
