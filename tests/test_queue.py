@@ -853,6 +853,8 @@ def _dispatch_queue(path: Path, fresh: bool) -> SQLiteJobQueue:
                 " detail TEXT NOT NULL, recorded_at REAL NOT NULL)"
             )
     queue = make_queue(path, [20.0])
+    with queue.connect() as connection:
+        connection.execute("DROP INDEX idx_jobs_ticket_lower_repo")
     for _ in range(2):
         StateSchema(state_path=path, connect=queue.connect).initialize()
     return queue

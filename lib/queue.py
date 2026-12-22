@@ -1017,13 +1017,7 @@ class SQLiteJobQueue:
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS idx_jobs_repo_ticket ON jobs(repo, ticket_id)"
                 )
-                # Most reads match lower(repo), which idx_jobs_repo_ticket cannot serve.
-                # ticket_id leads so a read of one repo's queued or running jobs
-                # keeps idx_jobs_state_recipient instead of walking the whole repo.
-                connection.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_jobs_ticket_lower_repo"
-                    " ON jobs(ticket_id, lower(repo))"
-                )
+                ensure_ticket_index(connection)
                 ensure_priority_table(connection)
                 exposure.ensure_table(connection)
                 ensure_verify_upkeep_tables(connection)
@@ -1591,6 +1585,15 @@ def _retire_pending_stuck_wakes(
             """,
             (repo, ticket_id),
         )
+
+
+def ensure_ticket_index(connection: sqlite3.Connection) -> None:
+    """Most reads of a ticket's jobs match lower(repo), which idx_jobs_repo_ticket
+    cannot serve. ticket_id leads so a read of one repo's queued or running jobs
+    keeps idx_jobs_state_recipient instead of walking the whole repo."""
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_jobs_ticket_lower_repo ON jobs(ticket_id, lower(repo))"
+    )
 
 
 def ensure_job_events_index(connection: sqlite3.Connection) -> None:
