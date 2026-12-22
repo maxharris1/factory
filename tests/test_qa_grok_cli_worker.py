@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import ast
+import fcntl
+import hashlib
 import json
 import socket
 import subprocess
 import time
 import urllib.request
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -36,7 +39,8 @@ from lib.qa_runners.grok_cli import (
     resolve_pin,
     verify_proof_bundle,
 )
-from lib.qa_runners import grok_cli, grok_cli_observer, grok_cli_send
+from lib.qa_runners import cursor_cloud, grok_cli, grok_cli_observer, grok_cli_send
+from lib.qa_runners.cursor_cloud import CursorCloudRunner
 from lib.qa_runners.grok_cli_accounts import EXCLUSION_CODES, REASONS, Candidate, ProfileKey, Selection, measure_profile
 from lib.qa_runners.grok_cli_contract import (
     PINNED_CLI_VERSION,
@@ -2624,3 +2628,289 @@ def test_profile_swapped_between_binding_check_and_login_is_refused(
     seen = observed.transport().observe(AGENT_ID)
     assert (seen.reason, seen.terminal_observed) == ("absent-binding", False)
     assert observed.status_reads == [] and observed.cli_calls() == []
+
+
+_CLOUD_REPLY = {"id": "bc-7525", "url": "https://grok.x.ai/runs/bc-7525"}
+
+
+class _CloudWorker:
+    def __init__(self, tmp_path: Path, fake_cli: _FakeCli, work_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.cli, self.cli_root, self.rest_root = fake_cli, work_root, tmp_path / "rest-root"
+        self.patch, self.tmp_path = monkeypatch, tmp_path
+        self.state, self.login = AccountState(), _SIGNED_IN
+        self.sender = GrokCliSender(_config(fake_cli.binary, work_root))
+        self.use_lifecycle({"help": _raw(STOP_HELP)})
+        monkeypatch.setenv(cursor_cloud.WORK_ROOT_ENV, str(self.rest_root))
+        monkeypatch.setenv(cursor_cloud.DEFAULT_KEY_ENV, "test-cursor-key")
+        self.switch("on")
+
+    def use_lifecycle(self, scenario: dict[str, Any]) -> None:
+        self.lifecycle, self.lifecycle_log, _ = _make_lifecycle(
+            self.tmp_path, scenario, bind=False, work_root=self.cli_root
+        )
+
+    def switch(self, value: str | None) -> None:
+        if value is None:
+            self.patch.delenv(grok_cli.PERSONAL_CLI_ENV, raising=False)
+        else:
+            self.patch.setenv(grok_cli.PERSONAL_CLI_ENV, value)
+
+    def runner(self, opt_in: object, **source: Any) -> CursorCloudRunner:
+        fields = {
+            "sender": self.sender, "read_status": lambda _key: self.login, "lifecycle": self.lifecycle,
+            "clock": lambda: NOW, **source,
+        }
+        self.patch.setattr(cursor_cloud, "PERSONAL_CLI_SOURCE", grok_cli.PersonalCliSource(opt_in, **fields))
+        built = qa_runners.create_for_host("cursor-cloud", MachinesConfig(), lambda _names: {ACCOUNT: self.state})
+        assert isinstance(built, CursorCloudRunner) and built._allow_new_api_launches is False
+        return built
+
+    def refuses(self, opt_in: object, lane: Lane, code: str, *, uncertain: bool = False) -> None:
+        calls = (self.cli.reads(), self.cli.invocations(), _receipts(self.cli_root))
+        with pytest.raises(RunnerOutage, match=f"^grok-{code}$") as info:
+            self.runner(opt_in).launch(lane)
+        assert submission_uncertain(info.value) is uncertain
+        assert (self.cli.reads(), self.cli.invocations(), _receipts(self.cli_root)) == calls
+
+
+@pytest.fixture
+def cloud_worker(
+    tmp_path: Path, fake_cli: _FakeCli, work_root: Path, no_rest: None, monkeypatch: pytest.MonkeyPatch
+) -> _CloudWorker:
+    def refuse(_self: object, method: str, path: str, **_kwargs: object) -> None:
+        raise AssertionError(f"unexpected REST call: {method} {path}")
+
+    monkeypatch.setattr(CursorCloudRunner, "_request", refuse)
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    fake_cli.configure({"help": _LIVE_HELP, "stdout": json.dumps(_CLOUD_REPLY)})
+    return _CloudWorker(tmp_path, fake_cli, work_root, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    ("model", "operator_pin"), [("grok-4.7", None), (None, OPERATOR_PIN)], ids=["project-pin", "operator-pin"]
+)
+def test_cursor_cloud_worker_sends_once_with_a_verified_pin(
+    ready: Any, cloud_worker: _CloudWorker, model: str | None, operator_pin: PinRequest | None
+) -> None:
+    lane, opt_in = ready(model, operator_pin=operator_pin)
+    launched = cloud_worker.runner(opt_in).launch(lane)
+    assert launched == Launched(_CLOUD_REPLY["id"], _CLOUD_REPLY["url"]) and launched.adopted is False
+    again = cloud_worker.runner(opt_in).launch(lane)
+    assert again == launched and again.adopted is True
+    [send] = cloud_worker.cli.invocations()
+    assert "--stdin" in send["argv"] and _READY_BRIEF in send["stdin"]
+    assert not any(_READY_BRIEF in value for value in (*send["argv"], *send["env"].values()))
+    assert not list(cloud_worker.rest_root.glob("lanes/*.json"))
+    if operator_pin is not None:
+        cloud_worker.refuses(replace(opt_in, operator_pin=None), replace(lane, lane_id="other"), "transport-missing-pin")
+    cloud_worker.patch.setattr(subprocess, "Popen", _POPEN_WITHOUT_SENDER_GUARD)
+    assert cloud_worker.runner(opt_in).ping() == f"grok-cli-{opt_in.cli_version}"
+
+
+@pytest.mark.parametrize(("gate", "remove", "code"), _REMOVALS, ids=[gate for gate, _, _ in _REMOVALS])
+def test_cursor_cloud_worker_blocks_each_removed_proof(
+    ready: Any, cloud_worker: _CloudWorker, gate: str, remove: Any, code: str
+) -> None:
+    lane, opt_in = ready()
+    refused_lane, refused = remove(lane, opt_in)
+    cloud_worker.refuses(refused, refused_lane, f"transport-{code}")
+    assert _cli_calls(cloud_worker.cli) == (0, 0, 0) and _receipts(cloud_worker.cli_root) == []
+    assert cloud_worker.runner(opt_in).launch(lane).adopted is False
+
+
+@pytest.mark.parametrize(
+    ("help_fixtures", "model_params", "reasons", "rejected"),
+    [
+        *(
+            pytest.param(shape, params, reasons, rejected, id=f"{name}-{pin}")
+            for name, shape in (("clap", _clap_help()), ("legacy", grok_cli_2_0_25_help()))
+            for pin, params, reasons, rejected in (
+                ("bare-pin", (), _HELP_ONLY_REASONS, ()),
+                (
+                    "pinned-params", _PINNED_PARAMS,
+                    tuple(sorted((*_HELP_ONLY_REASONS, "incompatible-requested-flags", "unsupported-pin-or-param"))),
+                    ("--effort", "--speed"),
+                ),
+            )
+        ),
+        *(pytest.param(*case.values, (), ("ambiguous-help",), (), id=f"malformed-{case.id}")
+          for case in MALFORMED_2_0_25_HELP),
+    ],
+)
+def test_cursor_cloud_worker_never_submits_from_2_0_25_help(
+    ready: Any, cloud_worker: _CloudWorker, monkeypatch: pytest.MonkeyPatch,
+    help_fixtures: HelpFixtures, model_params: Any, reasons: tuple[str, ...], rejected: tuple[str, ...],
+) -> None:
+    decisions: list[ContractDecision] = []
+    evaluate = grok_cli.evaluate_versioned_contract
+
+    def spy(*args: Any, **kwargs: Any) -> ContractDecision:
+        decisions.append(evaluate(*args, **kwargs))
+        return decisions[-1]
+
+    monkeypatch.setattr(grok_cli, "evaluate_versioned_contract", spy)
+    lane, opt_in = ready(model_params=model_params)
+    cloud_worker.refuses(_with_2_0_25_help(opt_in, help_fixtures), lane, "transport-contract-unverified")
+    [decision] = decisions
+    assert (decision.status, decision.reasons, decision.rejected_flags) == ("unverified", reasons, rejected)
+    assert _cli_calls(cloud_worker.cli) == (0, 0, 0) and _receipts(cloud_worker.cli_root) == []
+
+
+def test_cursor_cloud_worker_refuses_pilot_pass_and_env_alone(ready: Any, cloud_worker: _CloudWorker) -> None:
+    lane, opt_in = ready()
+    pilot_only = replace(opt_in, proof_bundle=ProductionProofBundle(pilot_report=_PILOT_AUDIT))
+    for refused in (_PILOT_AUDIT, pilot_only):
+        cloud_worker.refuses(refused, lane, "transport-pilot-pass-only")
+    cloud_worker.refuses(replace(opt_in, candidates=iter(opt_in.candidates)), lane, "transport-invalid-opt-in")
+    cloud_worker.patch.setattr(cursor_cloud, "PERSONAL_CLI_SOURCE", None)
+    unconfigured = qa_runners.create_for_host("cursor-cloud", MachinesConfig(), lambda _names: {ACCOUNT: AccountState()})
+    for act in (lambda: unconfigured.launch(lane), unconfigured.ping):
+        with pytest.raises(RunnerOutage, match=f"^{cursor_cloud.METERED_API_LAUNCH_DISABLED_REASON}$"):
+            act()
+    assert _cli_calls(cloud_worker.cli) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("value", [None, "", "off", "ON", "1", "on "])
+def test_cursor_cloud_worker_rollback_keeps_control_of_sent_runs(
+    ready: Any, cloud_worker: _CloudWorker, value: str | None
+) -> None:
+    lane, opt_in = ready()
+    agent = cloud_worker.runner(opt_in).launch(lane).agent_id
+    cloud_worker.switch(value)
+    cloud_worker.refuses(opt_in, replace(lane, lane_id="fresh"), "transport-opt-in-disabled")
+    cloud_worker.refuses(opt_in, lane, "transport-opt-in-disabled", uncertain=True)
+
+    cloud_worker.patch.setattr(subprocess, "Popen", _POPEN_WITHOUT_SENDER_GUARD)
+
+    def observation(status: str) -> dict[str, Any]:
+        row = _item(agent, ACCOUNT, status, machine="worker-1", cli_version="1.4.0")
+        return {"get": _j(row), "list": _j(_page([row]))}
+
+    cloud_worker.use_lifecycle(_stop_scenario(
+        [observation("running"), observation("stopped")],
+        stop=_j({"id": agent, "account": ACCOUNT, "acknowledged": True}),
+    ))
+    rolled_back = cloud_worker.runner(opt_in)
+    with pytest.raises(RunnerOutage, match="^grok-transport-opt-in-disabled$"):
+        rolled_back.ping()
+    assert rolled_back.status(agent) == "running" and rolled_back.activity(agent) == []
+    rolled_back.stop(agent)
+    saved = cloud_worker.lifecycle.load_state(agent)
+    assert saved and saved.stop and saved.stop.status == "confirmed"
+    assert rolled_back.describe(agent) == AgentInfo("worker-1", "grok-cli-1.4.0")
+
+
+def test_cursor_cloud_worker_holds_a_lane_with_any_cli_receipt(ready: Any, cloud_worker: _CloudWorker) -> None:
+    lane, opt_in = ready()
+    cloud_worker.cli.configure({"help": _LIVE_HELP, "exit_code": 1})
+    with pytest.raises(RunnerOutage, match="^grok-send-cli-failed$") as info:
+        cloud_worker.runner(opt_in).launch(lane)
+    assert submission_uncertain(info.value)
+    unproved = replace(opt_in, proof_bundle=None)
+    cloud_worker.refuses(unproved, lane, "transport-missing-proof", uncertain=True)
+    [receipt] = _receipts(cloud_worker.cli_root)
+    receipt.write_text("{", encoding="utf-8")
+    cloud_worker.refuses(unproved, lane, "transport-missing-proof", uncertain=True)
+    receipt.rename(receipt.with_suffix(".pending"))
+    cloud_worker.refuses(unproved, lane, "transport-missing-proof", uncertain=True)
+    assert len(cloud_worker.cli.invocations()) == 1
+
+
+def test_cursor_cloud_worker_uses_live_policy_login_and_cli(
+    ready: Any, cloud_worker: _CloudWorker, tmp_path: Path
+) -> None:
+    lane, opt_in = ready()
+    for state, login, code in (
+        (AccountState(paused=True), _SIGNED_IN, "paused"),
+        (AccountState(limited=True), _SIGNED_IN, "exhausted"),
+        (AccountState(), _SIGNED_OUT, "signed-out"),
+    ):
+        cloud_worker.state, cloud_worker.login = state, login
+        cloud_worker.refuses(opt_in, lane, f"transport-{code}")
+    cloud_worker.state, cloud_worker.login = AccountState(), _SIGNED_IN
+    for changes, code in (
+        ({"recorded_at": NOW - _BOUND_MAX_AGE - 1}, "stale-proof"), ({"head": "wrong-head"}, "scope-mismatch"),
+    ):
+        cloud_worker.refuses(_with_proof(opt_in, "billing", **changes), lane, f"transport-{code}")
+    other = _candidate(tmp_path / "other", "personal-other")
+    swapped = replace(opt_in, candidates=(replace(opt_in.candidates[0], profile=other.profile),))
+    opt_in.evidence.enroll(other, "login-other")
+    cloud_worker.refuses(swapped, lane, "transport-swapped-profile")
+    assert _cli_calls(cloud_worker.cli) == (0, 0, 0)
+    cloud_worker.cli.configure({"help": _send_help(_LEGACY_MESSAGE_ROW), "stdout": json.dumps(_CLOUD_REPLY)})
+    cloud_worker.refuses(opt_in, lane, "send-private-delivery-unavailable")
+    assert len(cloud_worker.cli.probes()) == 1
+
+
+def test_cursor_cloud_worker_refuses_unsafe_composition(
+    ready: Any, cloud_worker: _CloudWorker, tmp_path: Path, work_root: Path
+) -> None:
+    _, opt_in = ready()
+
+    def refused(act: Callable[[], object]) -> None:
+        with pytest.raises(LaunchFailed, match="^grok-transport-config$"):
+            act()
+
+    transport = cloud_worker.runner(opt_in)._personal_cli
+    refused(lambda: CursorCloudRunner(allow_new_api_launches=True, personal_cli=transport))
+    refused(lambda: CursorCloudRunner(allow_new_api_launches=False, personal_cli=object()))  # type: ignore[arg-type]
+    refused(lambda: cloud_worker.runner(opt_in, read_status=None))
+    refused(lambda: cloud_worker.runner(opt_in, lifecycle=None))
+    in_memory, _, _ = _make_lifecycle(tmp_path, {}, bind=False)
+    refused(lambda: cloud_worker.runner(opt_in, lifecycle=in_memory))
+    separate, _, _ = _make_lifecycle(tmp_path, {}, bind=False, work_root=tmp_path / "runs-root")
+    for rest_root in (work_root, work_root.parent, work_root / "rest", tmp_path / "runs-root"):
+        cloud_worker.patch.setenv(cursor_cloud.WORK_ROOT_ENV, str(rest_root))
+        refused(lambda: cloud_worker.runner(opt_in, lifecycle=separate))
+
+
+def test_cursor_cloud_worker_adopts_rest_receipts_and_frees_the_rest_lock(
+    ready: Any, cloud_worker: _CloudWorker
+) -> None:
+    lane, opt_in = ready()
+    lanes = cloud_worker.rest_root / "lanes"
+    lanes.mkdir(parents=True)
+    stem = hashlib.sha256(lane.lane_id.encode()).hexdigest()[:24]
+    receipt = {"lane_id": lane.lane_id, "agent_id": "bc-rest", "url": "https://cursor.com/agents/bc-rest"}
+    (lanes / f"{stem}.json").write_text(json.dumps(receipt), encoding="utf-8")
+    runner = cloud_worker.runner(opt_in)
+    assert runner.launch(lane) == Launched("bc-rest", receipt["url"]) and _cli_calls(cloud_worker.cli) == (0, 0, 0)
+    for act in (runner.status, runner.stop, runner.activity):
+        with pytest.raises(AssertionError, match="^unexpected REST call: GET "):
+            act("bc-rest")
+    (lanes / f"{stem}.json").unlink()
+
+    cloud_worker.cli.configure({
+        "help": _LIVE_HELP, "stdout": json.dumps(_CLOUD_REPLY), "hold_dir": str(cloud_worker.cli.dir),
+        "hold_send_only": True,
+    })
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        sent = pool.submit(runner.launch, lane)
+        deadline = time.monotonic() + 10
+        while not (held := list(cloud_worker.cli.dir.glob("send-*.pid"))):
+            assert not sent.done() and time.monotonic() < deadline
+            time.sleep(0.01)
+        try:
+            with (lanes / f"{stem}.lock").open() as rest_lock:
+                fcntl.flock(rest_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert not cursor_cloud._thread_lock_for(lanes / f"{stem}.lock").locked()
+            with (cloud_worker.cli_root / "lanes" / f"{stem}.lock").open() as cli_lock:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(cli_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            held[0].with_suffix(".release").touch()
+        assert sent.result() == Launched(_CLOUD_REPLY["id"], _CLOUD_REPLY["url"])
+
+
+def test_transport_owns_only_its_saved_runs(observed: _Observed, tmp_path: Path) -> None:
+    transport = observed.transport()
+    assert transport.owns(AGENT_ID) and not transport.owns("bc-other")
+    assert not any(transport.owns(bad) for bad in ("", " ", "../v1\n", None))  # type: ignore[arg-type]
+    [state] = observed.root.rglob("runs/*.json")
+    state.write_text("{", encoding="utf-8")
+    with pytest.raises(RunnerOutage, match="^grok-cli state: malformed$"):
+        transport.owns(AGENT_ID)
+    observed.wiring["lifecycle"], _, _ = _make_lifecycle(tmp_path, {}, bind=False, work_root=tmp_path / "empty")
+    assert observed.transport().owns(AGENT_ID)
+    observed.wiring["attempts"] = _raises
+    assert not observed.transport().owns(AGENT_ID)

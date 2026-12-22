@@ -222,6 +222,15 @@ runner must leave those attempts unresolved without polling, stopping or
 resubmitting them. A pending or unreadable receipt blocks the lane as `launch-unresolved`
 without retry or fallback. Preserve it for reconciliation.
 
+The runner can instead send through the [personal CLI transport](../lib/qa_runners/grok_cli.py).
+This needs a source attached by trusted host code, an enabled opt-in inside it and
+`ORCH_QA_GROK_CLI=on`. No source is attached by default, so the variable alone
+changes nothing. Any other value stops new sends at the next worker start and
+keeps status and stop for runs already sent. A refused lane can move to another
+runner only if it has no CLI receipt. With one, it stays `launch-unresolved`.
+Keep the CLI and REST work roots separate. The [worker tests](../tests/test_qa_grok_cli_worker.py)
+cover each missing proof, rollback and old REST receipts.
+
 To check the rollout without starting work, record the worker cutover time in
 Unix seconds. Bind that number to `:DEPLOY_TS` on a read-only SQLite snapshot.
 Expect zero new accepted Cursor launches. Adoption can update `started_at`

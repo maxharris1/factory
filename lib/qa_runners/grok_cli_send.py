@@ -1214,6 +1214,19 @@ class GrokCliSender:
         account = receipt["binding"].get("account")
         return account if type(account) is str else None
 
+    def may_have_sent(self, lane_id: str) -> bool:
+        """Report whether the lane has a receipt, readable or not, without creating or locking anything."""
+        path = Path(self._config.work_root) / "lanes" / _receipt_stem(lane_id)
+        for suffix in (".pending", ".json"):
+            try:
+                os.lstat(path.with_suffix(suffix))
+            except FileNotFoundError:
+                continue
+            except OSError:
+                pass
+            return True
+        return False
+
     def probe_send_capabilities(self, plan: object, *, now: object = None) -> SendCapabilities:
         command = build_send(plan, self._config, now=time.time() if now is None else now)
         return probe_send_capabilities(command, self._config)

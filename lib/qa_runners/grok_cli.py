@@ -4,6 +4,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from math import isfinite
+from pathlib import Path
 from time import time
 from typing import TYPE_CHECKING
 
@@ -80,6 +81,8 @@ __all__ = [
     "GrokCliTransport",
     "LaunchPreparation",
     "OneSendRecoveryProof",
+    "PERSONAL_CLI_ENV",
+    "PersonalCliSource",
     "PrivateCollectionProof",
     "ProductionOptIn",
     "ProductionProofBundle",
@@ -93,6 +96,7 @@ __all__ = [
     "evaluate_production_readiness",
     "evaluate_versioned_contract",
     "for_host_factory",
+    "load_personal_transport",
     "observe_bound_attempt",
     "observe_versioned_records",
     "plan_production_launch",
@@ -122,6 +126,7 @@ _BUNDLE_PROOFS = FIRST_MISSING_PROOF_ORDER[5:]
 _BUNDLE_PROOF_SET = frozenset(_BUNDLE_PROOFS)
 _FIRST_BUNDLE_PROOF = _BUNDLE_PROOFS[0]
 _UNSELECTED_ACCOUNT = "unselected"
+PERSONAL_CLI_ENV = "ORCH_QA_GROK_CLI"
 
 
 def _validate_model(model: object, approved_models: frozenset[str]) -> Refusal | None:
@@ -808,6 +813,32 @@ class GrokCliTransport:
         self._clock = clock
         self._revision_control = revision_control
 
+    @property
+    def work_roots(self) -> tuple[Path | None, ...]:
+        """The send receipt root and the run state root; None means runs are not saved across a restart."""
+        runs = None if self._lifecycle is None else self._lifecycle.work_root
+        return Path(self._sender.config.work_root), runs
+
+    def owns(self, agent_id: str) -> bool:
+        """Report whether this transport saved ``agent_id``. An unreadable run state file raises."""
+        if type(agent_id) is not str or not agent_id.strip():
+            return False
+        if self._lifecycle is not None:
+            try:
+                if self._lifecycle.load_state(agent_id) is not None:
+                    return True
+            except ValueError:
+                return False
+        if self._attempts is None:
+            return False
+        try:
+            return _attempt_issue(self._attempts(agent_id), agent_id) is None
+        except Exception:
+            return False
+
+    def may_have_sent(self, lane_id: str) -> bool:
+        return self._sender.may_have_sent(lane_id)
+
     def _requested_profile(self, pin: PinRequest) -> RequestedProfile | None:
         if self._lifecycle is None:
             return None
@@ -945,6 +976,44 @@ class GrokCliTransport:
         if not assessment.unattended_capable:
             raise LaunchFailed(f"grok-transport-ping-refused: {', '.join(assessment.refusal_reasons)}")
         return f"grok-cli-{self._opt_in.cli_version}"
+
+
+@dataclass(frozen=True, repr=False)
+class PersonalCliSource:
+    """The operator's trusted inputs for one QA worker. Lane and project data never supply them."""
+
+    opt_in: object
+    sender: GrokCliSender
+    read_status: Callable[[ProfileKey], tuple[int, bytes]]
+    lifecycle: GrokCliLifecycle | None = None
+    attempts: Callable[[str], SavedAttempt | None] | None = None
+    clock: Callable[[], int | float] = time
+    revision_control: RevisionControl | None = None
+
+
+def load_personal_transport(
+    environ: Mapping[str, str],
+    source: PersonalCliSource,
+    *,
+    bind: Callable[[ProductionOptIn, Callable[[ProfileKey], tuple[int, bytes]]], ProductionOptIn],
+) -> GrokCliTransport:
+    """Build the worker's transport. Only ``ORCH_QA_GROK_CLI=on`` keeps an enabled opt-in enabled.
+
+    Any other value refuses new launches and still controls runs already sent. ``bind`` replaces the
+    opt-in's account states with the worker's live ones.
+    """
+    if type(source) is not PersonalCliSource or not callable(source.read_status):
+        raise LaunchFailed("grok-transport-config")
+    opt_in = source.opt_in
+    if type(opt_in) is ProductionOptIn:
+        opt_in = replace(opt_in, enabled=opt_in.enabled is True and environ.get(PERSONAL_CLI_ENV) == "on")
+        if type(opt_in.candidates) in (tuple, list):
+            opt_in = bind(opt_in, source.read_status)
+    return GrokCliTransport(
+        opt_in,  # type: ignore[arg-type]
+        source.sender, lifecycle=source.lifecycle, attempts=source.attempts,
+        read_status=source.read_status, clock=source.clock, revision_control=source.revision_control,
+    )
 
 
 def for_host_factory(
