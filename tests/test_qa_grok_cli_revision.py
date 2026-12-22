@@ -1,21 +1,45 @@
 """Use two published commits on a local bare remote. No provider work."""
 
+import json
+import time
+from copy import deepcopy
 from dataclasses import fields, replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from lib.qa_runners.grok_cli import ReadinessDecision, evaluate_production_readiness
-from lib.qa_runners.grok_cli_qualification import (
-    ControlVerification, QualifiedRevision, evaluate_revision, help_digest,
+from lib.qa_runners import Launched, LaunchFailed, RunnerOutage, grok_cli_send, submission_uncertain
+from lib.qa_runners.grok_cli import (
+    GrokCliTransport, LaunchPreparation, ReadinessDecision, evaluate_production_readiness, plan_production_launch,
 )
+from lib.qa_runners.grok_cli_contract import AbsenceDecision, grok_cli_2_0_25_help
+from lib.qa_runners.grok_cli_plan import CheckoutSpec
+from lib.qa_runners.grok_cli_qualification import (
+    ControlVerification, QualifiedRevision, RevisionControl, evaluate_revision, help_digest,
+    revision_submission_gate, verify_control,
+)
+from lib.qa_runners.grok_cli_send import GrokCliSender
 from lib.qa_runners.pool import AccountState
 from tests.test_qa_grok_cli_accounts import Evidence
-from tests.test_qa_grok_cli_plan import NOW, _git, git_fixture as git_fixture
+from tests.test_qa_grok_cli_help import CLAP_SEND_HELP
+from tests.test_qa_grok_cli_plan import ACCOUNT, NOW, _git, git_fixture as git_fixture
 from tests.test_qa_grok_cli_qualification import (
     POLICY, Authority, _authorize, control as control, no_send_or_fallback as no_send_or_fallback,
 )
-from tests.test_qa_grok_cli_worker import ready as ready
+from tests.test_qa_grok_cli_send import _config, fake_cli as fake_cli, work_root as work_root
+from tests.test_qa_grok_cli_worker import (
+    _BOUND_MAX_AGE, _EMPTY_LISTING, _LIVE_HELP, _clap_help, _cli_calls, _receipts, _with_2_0_25_help,
+    no_rest as no_rest, ready as ready,
+)
+
+_SENDER_CALLS = [
+    (owner, name, getattr(owner, name))
+    for owner, name in (
+        (grok_cli_send, "build_send"), (grok_cli_send, "probe_send_capabilities"),
+        (GrokCliSender, "send"), (GrokCliSender, "reconcile"),
+    )
+]
 
 
 @pytest.fixture
@@ -119,3 +143,313 @@ def test_independently_refreshed_subscription(revisions, change, expected):
     evidence.enroll(renewed, "login-7439")
     opt = replace(opt, candidates=(renewed,), evidence=evidence)
     assert isinstance(_decision((lane, opt, record, auth)), QualifiedRevision) is expected
+
+
+def _reply(run_id):
+    return {"id": run_id, "url": f"https://grok.x.ai/runs/{run_id}"}
+
+
+def _listing(*runs):
+    return {"": json.dumps({"runs": runs, "next_cursor": None})}
+
+
+def _run(lane, run_id):
+    return {
+        **_reply(run_id), "account": ACCOUNT, "lane_id": lane.lane_id, "environment": lane.environment_name,
+        "head": lane.commits[0], "repo": lane.repo,
+    }
+
+
+@pytest.fixture
+def unpublished(control, fake_cli, work_root, no_rest, tmp_path, monkeypatch):
+    for owner, name, original in _SENDER_CALLS:
+        monkeypatch.setattr(owner, name, original)
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    lane_a, opt_a, prepared, record = control
+    base = opt_a.checkout.trusted_base
+    authority = Authority(_authorize(
+        prepared, login_digest=prepared.scope.login_digest,
+        subscription_scope_digest=prepared.scope.subscription_scope_digest,
+        help_digest=help_digest(opt_a.help_fixtures),
+    ))
+
+    def configure(run_id="run-b", **changes):
+        fake_cli.configure({
+            "help": _LIVE_HELP, "list_pages": _EMPTY_LISTING, "stdout": json.dumps(_reply(run_id)), **changes,
+        })
+
+    def transport(opt_in, control=None, clock=lambda: NOW):
+        return GrokCliTransport(
+            opt_in, GrokCliSender(_config(fake_cli.binary, work_root)), revision_control=control, clock=clock
+        )
+
+    def publish():
+        remote = _git(Path(opt_a.checkout.checkout_dir), "remote", "get-url", "origin")
+        second = tmp_path / "second-checkout"
+        _git(tmp_path, "clone", remote, str(second))
+        _git(second, "switch", "qa/disposable-1")
+        (second / "file").write_text("B")
+        _git(second, "commit", "-am", "B")
+        _git(second, "push")
+        head = _git(second, "rev-parse", "HEAD")
+        rig.lane_b = replace(lane_a, lane_id="lane-b", brief="REVISION_B_BRIEF", commits=(head, base))
+        rig.opt_b = replace(opt_a, checkout=CheckoutSpec(second, base, head, "factory-qa"), proof_bundle=None)
+
+    configure()
+    rig = SimpleNamespace(
+        lane_a=lane_a, opt_a=opt_a, prepared_a=prepared, record=record, authority=authority,
+        control=RevisionControl(record, authority, POLICY),
+        cli=fake_cli, work_root=work_root, configure=configure, transport=transport, publish=publish,
+    )
+    return rig
+
+
+@pytest.fixture
+def rig(unpublished):
+    unpublished.publish()
+    return unpublished
+
+
+def test_transport_sends_b_once_with_its_own_lane_and_receipt(unpublished):
+    rig = unpublished
+    rig.configure("run-a")
+    assert rig.transport(rig.opt_a).launch(rig.lane_a).agent_id == "run-a"
+    [receipt_a] = _receipts(rig.work_root)
+    saved_a, bundle_a = receipt_a.read_bytes(), deepcopy(rig.record.bundle)
+
+    def verify_a():
+        return verify_control(
+            rig.record, rig.authority, rig.prepared_a.contract_decision, approval_policy_id=POLICY, now=NOW,
+            max_age_seconds=_BOUND_MAX_AGE,
+        )
+
+    verdict_a = verify_a()
+    assert verdict_a.verified
+
+    rig.publish()
+    rig.configure("run-b", list_pages=_listing(_run(rig.lane_a, "run-a")))
+    launched = rig.transport(rig.opt_b, rig.control).launch(rig.lane_b)
+    assert launched == Launched(agent_id="run-b", url=_reply("run-b")["url"]) and launched.adopted is False
+    send_a, send_b = rig.cli.invocations()
+    assert (send_a["cwd"], send_b["cwd"]) == (str(rig.opt_a.checkout.checkout_dir), str(rig.opt_b.checkout.checkout_dir))
+    assert rig.lane_b.brief in send_b["stdin"] and rig.opt_b.checkout.head in send_b["stdin"]
+    assert rig.lane_a.brief not in send_b["stdin"] and rig.opt_a.checkout.head not in send_b["stdin"]
+    assert not any(rig.lane_b.brief in value for value in (*send_b["argv"], *send_b["env"].values()))
+
+    [receipt_b] = set(_receipts(rig.work_root)) - {receipt_a}
+    saved_b = json.loads(receipt_b.read_bytes())
+    assert (saved_b["state"], saved_b["agent_id"]) == ("launched", "run-b")
+    assert (saved_b["binding"]["lane_id"], saved_b["binding"]["head"]) == ("lane-b", rig.opt_b.checkout.head)
+
+    assert receipt_a.read_bytes() == saved_a and rig.record.bundle == bundle_a and verify_a() == verdict_a
+    for bundle, code in ((None, "missing-proof"), (rig.record.bundle, "scope-mismatch")):
+        credit = evaluate_production_readiness(rig.lane_b, replace(rig.opt_b, proof_bundle=bundle), now=NOW)
+        assert (credit.allowed, credit.first_missing_proof, credit.refusal_code) == (
+            False, "settled-zero-paid-billing", code
+        )
+
+    calls = _cli_calls(rig.cli)
+    again = rig.transport(rig.opt_b, rig.control).launch(rig.lane_b)
+    assert again == launched and again.adopted is True
+    assert _cli_calls(rig.cli) == calls
+
+
+def test_transport_with_control_and_unrelated_bundle_still_needs_the_control(rig):
+    opt_in = replace(rig.opt_b, proof_bundle=rig.record.bundle)
+    rig.authority.revoked = True
+    with pytest.raises(LaunchFailed, match="^grok-transport-qualification-revoked$"):
+        rig.transport(opt_in, rig.control).launch(rig.lane_b)
+    assert _cli_calls(rig.cli) == (0, 0, 0)
+    rig.authority.revoked = False
+    assert rig.transport(opt_in, rig.control).launch(rig.lane_b).agent_id == "run-b"
+    assert _cli_calls(rig.cli) == (1, 1, 1)
+
+
+def test_transport_without_control_keeps_exact_head(unpublished):
+    rig = unpublished
+    rig.configure("run-a")
+    assert rig.transport(rig.opt_a).launch(rig.lane_a).agent_id == "run-a"
+    assert _cli_calls(rig.cli) == (1, 0, 1)
+    receipts = _receipts(rig.work_root)
+
+    rig.publish()
+    for bundle, code in ((None, "missing-proof"), (rig.record.bundle, "scope-mismatch")):
+        with pytest.raises(LaunchFailed, match=f"^grok-transport-{code}$"):
+            rig.transport(replace(rig.opt_b, proof_bundle=bundle)).launch(rig.lane_b)
+    for invalid in (rig.record, rig.authority, {"record": rig.record}, True):
+        with pytest.raises(LaunchFailed, match="^grok-transport-config$"):
+            rig.transport(rig.opt_b, invalid)
+    assert _cli_calls(rig.cli) == (1, 0, 1) and _receipts(rig.work_root) == receipts
+
+
+def _revoke(rig, live):
+    rig.authority.revoked = True
+
+
+def _expire(rig, live):
+    live["now"] = rig.authority.auth.expires_at
+
+
+def _lose_protection(rig, live):
+    [candidate] = rig.opt_b.candidates
+    candidate.proof["paid_credits_blocked"] = False
+    rig.opt_b.evidence.enroll(candidate, "login-7439")
+
+
+def _exhaust(rig, live):
+    live["state"] = AccountState(limited=True)
+
+
+def _change_login(rig, live):
+    rig.opt_b.evidence.enroll(rig.opt_b.candidates[0], "login-changed")
+
+
+def _commit_newer(rig, live):
+    checkout = Path(rig.opt_b.checkout.checkout_dir)
+    (checkout / "file").write_text("C")
+    _git(checkout, "commit", "-am", "C")
+
+
+def _move_branch(rig, live):
+    _git(Path(rig.opt_b.checkout.checkout_dir), "switch", "-c", "qa/disposable-2")
+    _git(Path(rig.opt_b.checkout.checkout_dir), "push", "-u", "origin", "HEAD")
+
+
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [
+        pytest.param(_revoke, "qualification-revoked", id="revoked"),
+        pytest.param(_expire, "qualification-expired", id="expired"),
+        pytest.param(_lose_protection, "spend-unprotected", id="subscription-protection-lost"),
+        pytest.param(_exhaust, "exhausted", id="quota-exhausted"),
+        pytest.param(_change_login, "qualification-scope-mismatch", id="login-changed"),
+        pytest.param(_commit_newer, "checkout-mismatched", id="checkout-moved"),
+        pytest.param(_move_branch, "plan-drift", id="branch-changed"),
+        pytest.param(None, None, id="unchanged"),
+    ],
+)
+def test_changed_state_at_submission_prevents_send(rig, change, code):
+    live = {"now": NOW, "state": AccountState()}
+    ticks = []
+
+    def clock():
+        ticks.append(_cli_calls(rig.cli))
+        if len(ticks) == 2 and change is not None:
+            [receipt] = _receipts(rig.work_root)
+            assert json.loads(receipt.read_bytes())["state"] == "submitting"
+            change(rig, live)
+        return live["now"]
+
+    opt_in = replace(rig.opt_b, states=lambda names: {name: live["state"] for name in names})
+    transport = rig.transport(opt_in, rig.control, clock)
+    if change is None:
+        assert transport.launch(rig.lane_b).agent_id == "run-b"
+        assert len(rig.cli.invocations()) == 1
+    else:
+        with pytest.raises(LaunchFailed, match=f"^grok-transport-{code}$") as info:
+            transport.launch(rig.lane_b)
+        assert not submission_uncertain(info.value)
+        assert rig.cli.invocations() == [] and _receipts(rig.work_root) == []
+    assert ticks == [(0, 0, 0), (1, 1, 0)]
+
+
+def test_actual_2_0_25_help_never_sends(rig):
+    for fixtures in (_clap_help(), grok_cli_2_0_25_help()):
+        with pytest.raises(LaunchFailed, match="^grok-transport-contract-unverified$"):
+            rig.transport(_with_2_0_25_help(rig.opt_b, fixtures), rig.control).launch(rig.lane_b)
+    assert _cli_calls(rig.cli) == (0, 0, 0)
+
+    qualified = evaluate_revision(
+        rig.lane_b, rig.opt_b, now=NOW, control=rig.record, authority=rig.authority, approval_policy_id=POLICY
+    )
+    assert isinstance(qualified, QualifiedRevision)
+    for probes, live_help in enumerate((CLAP_SEND_HELP, grok_cli_2_0_25_help().send), start=1):
+        rig.configure(help=live_help)
+        with pytest.raises(LaunchFailed, match="^grok-send-private-delivery-unavailable$"):
+            rig.transport(rig.opt_b, rig.control).launch(rig.lane_b)
+        assert _cli_calls(rig.cli) == (probes, 0, 0)
+    assert _receipts(rig.work_root) == []
+
+
+def test_b_duplicate_check_is_its_own_and_survives_restart(rig):
+    run_b = _run(rig.lane_b, "run-b")
+    endless = {
+        cursor: json.dumps({"runs": [], "next_cursor": f"page-{index}"})
+        for index, cursor in enumerate(["", *(f"page-{index}" for index in range(10))])
+    }
+
+    def launch(control=rig.control, opt=rig.opt_b):
+        return rig.transport(opt, control).launch(rig.lane_b)
+
+    for pages, code in ((_listing(run_b), "duplicate-listed"), (endless, "reconcile-list-truncated")):
+        rig.configure(list_pages=pages)
+        with pytest.raises(RunnerOutage, match=f"^grok-send-{code}$"):
+            launch()
+
+    calls = _cli_calls(rig.cli)
+    rig.configure()
+    no_stop_proof = replace(rig.record, bundle=replace(rig.record.bundle, unattended_cancellation=None))
+    help_a = rig.opt_b.help_fixtures
+    no_stop_help = replace(help_a, cloud=help_a.cloud.replace("  stop <id>  end a cloud task\n", ""))
+    assert no_stop_help != help_a
+    for changes, code in (
+        ({"control": replace(rig.control, record=no_stop_proof)}, "control-proof-refused"),
+        ({"opt": replace(rig.opt_b, help_fixtures=no_stop_help)}, "contract-(incompatible|unverified)"),
+    ):
+        with pytest.raises(LaunchFailed, match=f"^grok-transport-{code}$"):
+            launch(**changes)
+    assert _cli_calls(rig.cli) == calls
+    assert rig.cli.invocations() == [] and _receipts(rig.work_root) == []
+
+    rig.configure(exit_code=1)
+    with pytest.raises(RunnerOutage, match="^grok-send-cli-failed$") as info:
+        launch()
+    assert submission_uncertain(info.value)
+    [receipt] = _receipts(rig.work_root)
+    calls = _cli_calls(rig.cli)
+    assert calls[2] == 1
+
+    rig.configure("run-second", list_pages=_listing(_run(rig.lane_a, "run-a"), run_b), get=json.dumps(run_b))
+    with pytest.raises(RunnerOutage, match="^grok-send-submission-unresolved$") as info:
+        launch()
+    assert submission_uncertain(info.value)
+    assert _cli_calls(rig.cli) == calls and json.loads(receipt.read_bytes())["state"] == "submitting"
+
+    rig.authority.revoked = True
+    adopted = rig.transport(rig.opt_b, rig.control).reconcile(rig.lane_b)
+    assert adopted == Launched(agent_id="run-b", url=run_b["url"]) and adopted.adopted is True
+    rig.authority.revoked = False
+    assert launch() == adopted
+    assert len(rig.cli.invocations()) == 1
+
+
+def test_submission_gate_refuses_what_it_did_not_plan(rig):
+    prepared = plan_production_launch(rig.lane_b, rig.opt_b, now=NOW)
+    assert isinstance(prepared, LaunchPreparation)
+    good = dict(
+        control=rig.control, plan=prepared.launch_plan, contract=prepared.contract_decision,
+        expected_pin=prepared.resolved_pin, absence=AbsenceDecision(True, ()),
+    )
+
+    def gate(**changes):
+        given = {**good, **changes}
+        return revision_submission_gate(
+            given["control"], rig.lane_b, rig.opt_b, given["plan"], given["contract"], given["expected_pin"],
+            given["absence"], now=NOW,
+        )
+
+    assert gate() is None
+    gate(plan=replace(prepared.launch_plan, observed_at=prepared.launch_plan.observed_at - 1))
+    for changes, code in (
+        ({"control": rig.record}, "invalid-control"),
+        ({"plan": None}, "plan-drift"),
+        ({"plan": replace(prepared.launch_plan, cwd=str(rig.opt_a.checkout.checkout_dir))}, "plan-drift"),
+        ({"plan": replace(prepared.launch_plan, spend_start_before=NOW + 1)}, "plan-drift"),
+        ({"contract": None}, "plan-drift"),
+        ({"expected_pin": replace(prepared.resolved_pin, effort="high")}, "plan-drift"),
+        ({"absence": None}, "consumer-gate-refused"),
+        ({"absence": AbsenceDecision(False, ("truncated-listing",))}, "consumer-gate-refused"),
+    ):
+        with pytest.raises(LaunchFailed, match=f"^grok-transport-{code}$"):
+            gate(**changes)
+    assert repr(rig.control).startswith("<") and POLICY not in repr(rig.control)

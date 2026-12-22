@@ -9,16 +9,19 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass, field, fields
+from collections.abc import Callable
+from dataclasses import dataclass, field, fields, replace
 from math import isfinite
 from typing import Protocol, TypeGuard
 
-from lib.qa_runners import Lane
+from lib.qa_runners import Lane, LaunchFailed
 from lib.qa_runners.grok_cli import (
     LaunchPreparation, ProductionOptIn, ProductionProofBundle, ProofBundleVerdict, ReadinessDecision,
     evaluate_production_readiness, plan_production_launch, verify_proof_bundle,
 )
-from lib.qa_runners.grok_cli_contract import AbsenceDecision, ContractDecision, HelpFixtures
+from lib.qa_runners.grok_cli_contract import (
+    AbsenceDecision, ContractDecision, HelpFixtures, WorkerRuntimeProofs, consume_contract_decision,
+)
 from lib.qa_runners.grok_cli_plan import SUPPORTED_CLI_PARAMS, LaunchPlan
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 
@@ -29,9 +32,12 @@ __all__ = [
     "ControlVerification",
     "QualificationAuthority",
     "QualifiedRevision",
+    "RevisionControl",
     "control_fixture_digest",
     "evaluate_revision",
     "help_digest",
+    "qualify_preparation",
+    "revision_submission_gate",
     "verify_control",
 ]
 
@@ -82,6 +88,15 @@ class ControlRecord:
     qualification_id: str
     launch_plan: LaunchPlan
     bundle: ProductionProofBundle
+
+
+@dataclass(frozen=True, repr=False)
+class RevisionControl:
+    """An untrusted record with the operator's trusted authority. Never build it from lane, PR or opt-in data."""
+
+    record: ControlRecord
+    authority: QualificationAuthority
+    approval_policy_id: str
 
 
 @dataclass(frozen=True)
@@ -250,18 +265,36 @@ def evaluate_revision(
     control: ControlRecord | None = None,
     authority: QualificationAuthority | None = None,
     approval_policy_id: str | None = None,
+    saved_account: Callable[[str], str | None] | None = None,
 ) -> QualifiedRevision | ReadinessDecision | ControlVerification:
     """Repeat live selection on B and verify A using a separately supplied trusted authority.
 
     The caller must still check B's own launch receipt and revalidate at dispatch.
     Absence of a control preserves the original same-revision decision exactly.
+    ``saved_account`` works as in ``plan_production_launch``.
     """
     if control is None:
-        return evaluate_production_readiness(lane, opt_in, now=now)
-    candidate = plan_production_launch(lane, opt_in, now=now)
+        return evaluate_production_readiness(lane, opt_in, now=now, saved_account=saved_account)
+    candidate = plan_production_launch(lane, opt_in, now=now, saved_account=saved_account)
     if isinstance(candidate, ReadinessDecision):
         return candidate
-    assert isinstance(opt_in, ProductionOptIn)
+    return qualify_preparation(
+        candidate, opt_in, now=now, control=control, authority=authority, approval_policy_id=approval_policy_id
+    )
+
+
+def qualify_preparation(
+    candidate: object,
+    opt_in: object,
+    *,
+    now: object,
+    control: object,
+    authority: object,
+    approval_policy_id: object,
+) -> QualifiedRevision | ControlVerification:
+    """Verify A and its scope for B's existing plan. ``candidate`` must come from ``plan_production_launch``."""
+    if type(candidate) is not LaunchPreparation or type(opt_in) is not ProductionOptIn:
+        return _refuse("invalid-control")
     result = verify_control(
         control, authority, candidate.contract_decision, approval_policy_id=approval_policy_id,
         now=now, max_age_seconds=opt_in.max_age_seconds,
@@ -269,7 +302,7 @@ def evaluate_revision(
     if not result.verified:
         return result
     auth = result.authorization
-    assert auth is not None
+    assert auth is not None and isinstance(control, ControlRecord)
     plan = candidate.launch_plan
     assert isinstance(now, (float, int))
     if not 0 <= now - plan.observed_at <= opt_in.max_age_seconds:
@@ -290,3 +323,49 @@ def evaluate_revision(
     ):
         return _refuse("qualification-scope-mismatch")
     return QualifiedRevision(candidate)
+
+
+def revision_submission_gate(
+    control: object,
+    lane: object,
+    opt_in: object,
+    plan: object,
+    contract: object,
+    expected_pin: object,
+    absence: object,
+    *,
+    now: object,
+) -> None:
+    """Requalify B just before its send, raising ``LaunchFailed`` unless everything still holds.
+
+    ``absence`` is B's own duplicate check; the control's never substitutes for it. Saved receipts are ignored
+    because B's submitting receipt already exists here and would relax the spend cutoff for a new send.
+    """
+    if type(control) is not RevisionControl:
+        raise LaunchFailed("grok-transport-invalid-control")
+    fresh = evaluate_revision(
+        lane, opt_in, now=now, control=control.record, authority=control.authority,
+        approval_policy_id=control.approval_policy_id, saved_account=None,
+    )
+    if not isinstance(fresh, QualifiedRevision):
+        raise LaunchFailed(f"grok-transport-{fresh.refusal_code}")
+    current = fresh.preparation
+    if (
+        type(plan) is not LaunchPlan
+        or replace(current.launch_plan, observed_at=plan.observed_at) != plan
+        or current.contract_decision != contract
+        or current.resolved_pin != expected_pin
+    ):
+        raise LaunchFailed("grok-transport-plan-drift")
+    # Requalifying verified the control's unattended cancellation under this same CLI version and help.
+    matrix = current.contract_decision.matrix
+    consumer = consume_contract_decision(
+        contract,
+        plan_result=plan,
+        runtime_proofs=WorkerRuntimeProofs(
+            no_duplicate=absence, stop_ready=matrix is not None and matrix.stop_subcommand
+        ),
+        expected_pin=expected_pin,
+    )
+    if not consumer.ready_for_launch_gate:
+        raise LaunchFailed("grok-transport-consumer-gate-refused")

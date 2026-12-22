@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from math import isfinite
 from time import time
+from typing import TYPE_CHECKING
 
 from lib.qa_runners import AgentStatus, Lane, Launched, LaunchFailed
 from lib.qa_runners.grok_cli_accounts import (
@@ -61,6 +62,9 @@ from lib.qa_runners.grok_cli_send import GrokCliSender
 from lib.qa_runners.pool import AccountStateReader
 from lib.qa_trial_profiles import OMITTED, PIN, BoundProfile, ExecutionReceipt, environment_fingerprint, qualify_attempt
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
+
+if TYPE_CHECKING:
+    from lib.qa_runners.grok_cli_qualification import RevisionControl
 
 __all__ = [
     "BillingProof",
@@ -648,6 +652,12 @@ def evaluate_production_readiness(
     if isinstance(prepared, ReadinessDecision):
         return prepared
     assert isinstance(opt_in, ProductionOptIn)
+    return _evaluate_prepared_readiness(prepared, opt_in, now=now)
+
+
+def _evaluate_prepared_readiness(
+    prepared: LaunchPreparation, opt_in: ProductionOptIn, *, now: object
+) -> ReadinessDecision:
     pin, contract, launch_plan = prepared.resolved_pin, prepared.contract_decision, prepared.launch_plan
 
     verdict = verify_proof_bundle(
@@ -735,7 +745,8 @@ class GrokCliTransport:
 
     ``clock`` dates the readiness decision only; the sender rechecks each new send against the wall clock.
     ``lifecycle``, ``attempts`` and ``read_status`` serve observation only. Without all three, no run is
-    ever reported as ended.
+    ever reported as ended. ``revision_control`` applies when the opt-in has no passing proof bundle for the
+    lane's own revision: the control must then qualify at planning and again at submission.
     """
 
     def __init__(
@@ -747,11 +758,15 @@ class GrokCliTransport:
         attempts: Callable[[str], SavedAttempt | None] | None = None,
         read_status: Callable[[ProfileKey], tuple[int, bytes]] | None = None,
         clock: Callable[[], int | float] = time,
+        revision_control: RevisionControl | None = None,
     ) -> None:
+        from lib.qa_runners.grok_cli_qualification import RevisionControl
+
         if (
             type(sender) is not GrokCliSender
             or not callable(clock)
             or type(lifecycle) not in (GrokCliLifecycle, type(None))
+            or type(revision_control) not in (RevisionControl, type(None))
             or not all(reader is None or callable(reader) for reader in (attempts, read_status))
         ):
             raise LaunchFailed("grok-transport-config")
@@ -761,14 +776,38 @@ class GrokCliTransport:
         self._attempts = attempts
         self._read_status = read_status
         self._clock = clock
+        self._revision_control = revision_control
 
     def launch(self, lane: Lane) -> Launched:
-        decision = evaluate_production_readiness(
-            lane, self._opt_in, now=self._clock(), saved_account=self._sender.saved_account
+        from lib.qa_runners.grok_cli_qualification import (
+            QualifiedRevision, qualify_preparation, revision_submission_gate,
         )
-        if not decision.allowed:
-            raise LaunchFailed(f"grok-transport-{decision.refusal_code}")
-        return self._sender.send(decision.launch_plan, contract=decision.contract_decision)
+
+        now, control = self._clock(), self._revision_control
+        prepared = plan_production_launch(lane, self._opt_in, now=now, saved_account=self._sender.saved_account)
+        if isinstance(prepared, ReadinessDecision):
+            raise LaunchFailed(f"grok-transport-{prepared.refusal_code}")
+        pin, contract, plan = prepared.resolved_pin, prepared.contract_decision, prepared.launch_plan
+        if control is None or self._opt_in.proof_bundle is not None:
+            decision = _evaluate_prepared_readiness(prepared, self._opt_in, now=now)
+            if decision.allowed:
+                return self._sender.send(plan, contract=contract)
+            if control is None:
+                raise LaunchFailed(f"grok-transport-{decision.refusal_code}")
+        assert control is not None
+        qualified = qualify_preparation(
+            prepared, self._opt_in, now=now, control=control.record, authority=control.authority,
+            approval_policy_id=control.approval_policy_id,
+        )
+        if not isinstance(qualified, QualifiedRevision):
+            raise LaunchFailed(f"grok-transport-{qualified.refusal_code}")
+        return self._sender.send(
+            plan,
+            contract=contract,
+            revision_gate=lambda absence: revision_submission_gate(
+                control, lane, self._opt_in, plan, contract, pin, absence, now=self._clock()
+            ),
+        )
 
     def reconcile(self, lane: Lane) -> Launched:
         """Adopt an already submitted run. It never sends, so it needs no launch proof bundle."""
