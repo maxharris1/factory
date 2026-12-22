@@ -433,3 +433,113 @@ def _renders(tmp_path: Path, page: str, how: str) -> int:
 def test_a_session_that_settles_without_an_answer_does_not_repaint_the_page(
         tmp_path: Path, page: str, how: str) -> None:
     assert _renders(tmp_path, page, how) == _renders(tmp_path, page, "pending")
+
+
+@needs_node
+def test_a_direct_route_keeps_the_compact_runner_fact(tmp_path: Path) -> None:
+    direct = {
+        **GRADED,
+        "route": {
+            "primary": QA_RUN["runner"], "serving": QA_RUN["runner"],
+            "moves": [], "start": "started", "refusal": None, "executed": 4,
+        },
+    }
+    (strip,) = _qa_cell(tmp_path, {"/api/session": QA_SESSION, f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": direct}})
+    assert f"{QA_RUN['runner']} · {QA_RUN['scope']} · 2 lanes" in strip["view"]
+    for phrase in ("first", "fallback", "refused", "No tests ran", "→"):
+        assert phrase not in strip["view"], phrase
+
+
+@needs_node
+def test_fallback_route_and_pre_acceptance_refusal_render_in_order_and_drop_on_switch(tmp_path: Path) -> None:
+    blocked_id = "b" * 32
+    blocked_snap = {
+        **QA_RUN, "run": [blocked_id[:16], blocked_id[16:]], "runner": "claude-cloud",
+        "result": "BLOCKED", "passed": 0, "total": 4, "lanes": 2, "lane_nos": [1, 2], "elapsed_seconds": 30,
+    }
+    blocked_detail = {
+        **GRADED, "run_id": blocked_id, "verdict": "BLOCKED", "reason": None,
+        "scenarios": [{**s, "result": None} for s in GRADED["scenarios"]],
+        "lanes": [
+            {"lane_no": 1, "kind": "head", "state": "gap", "reason": "launch-failed:LaunchFailed"},
+            {"lane_no": 2, "kind": "base-check", "state": "gap", "reason": "launch-failed:LaunchFailed"},
+        ],
+        "route": {
+            "primary": "cursor-cloud", "serving": "claude-cloud",
+            "moves": [{"from": "cursor-cloud", "to": "claude-cloud", "reason": "usage-limit",
+                       "stage": "launch", "lane_no": 1, "attempt": 1}],
+            "start": "not-started", "refusal": "workspace", "executed": 0,
+        },
+    }
+    direct_detail = {
+        **GRADED,
+        "route": {"primary": QA_RUN["runner"], "serving": QA_RUN["runner"],
+                  "moves": [], "start": "started", "refusal": None, "executed": 4},
+    }
+    blocked_view, failed_view = _qa_cell(
+        tmp_path,
+        {
+            "/api/session": QA_SESSION,
+            f"/api/qa/runs/{blocked_id}": {"status": 200, "body": blocked_detail},
+            f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": direct_detail},
+        },
+        qa=[QA_RUN, blocked_snap],
+        tail=f"&qa={blocked_id}",
+        then=(["hashchange", HASH + f"&qa={RUN_ID}"],),
+        same_hash=False,
+    )
+    ordered = [
+        "Cursor first · usage limit · Claude fallback",
+        "Claude refused the workspace before accepting the run. No tests ran (0 scenarios executed).",
+        "1 · this change · gap · Cursor → Claude · usage limit",
+    ]
+    positions = [blocked_view["view"].index(part) for part in ordered]
+    assert positions == sorted(positions), (positions, blocked_view["view"])
+    assert blocked_view["view"].count("Cursor → Claude") == 1
+    assert "2 · before it · gap" in blocked_view["view"]
+    assert blocked_view["rows"] == []
+
+    assert "FAIL" in failed_view["view"] and "2 of 4 verified" in failed_view["view"]
+    assert f"{QA_RUN['runner']} · {QA_RUN['scope']} · 2 lanes" in failed_view["view"]
+    for leaked in ("Cursor first", "usage limit", "Claude fallback", "refused", "No tests ran",
+                   "0 scenarios executed", "Cursor → Claude"):
+        assert leaked not in failed_view["view"], leaked
+
+
+@needs_node
+@pytest.mark.parametrize(("route", "want_header", "want_note", "forbid"), [
+    (
+        {"primary": "cursor-cloud", "serving": "claude-cloud",
+         "moves": [{"from": "cursor-cloud", "to": "claude-cloud", "reason": "unknown",
+                    "stage": None, "lane_no": None, "attempt": None}],
+         "start": "started", "refusal": None, "executed": 4},
+        "Cursor first · cause unavailable · Claude fallback",
+        None,
+        ("No tests ran", "refused"),
+    ),
+    (
+        {"primary": "claude-cloud", "serving": "claude-cloud", "moves": [],
+         "start": "not-started", "refusal": "setup", "executed": 0},
+        f"{QA_RUN['runner']} · {QA_RUN['scope']} · 2 lanes",
+        "Claude refused setup before accepting the run. No tests ran (0 scenarios executed).",
+        ("first", "fallback"),
+    ),
+    (
+        {"primary": "cursor-cloud", "serving": "claude-cloud",
+         "moves": [{"from": "cursor-cloud", "to": "claude-cloud", "reason": "busy",
+                    "stage": "claim", "lane_no": 1, "attempt": 1}],
+         "start": "not-started", "refusal": "launch", "executed": 0},
+        "Cursor first · busy · Claude fallback",
+        "Claude could not accept the run. No tests ran (0 scenarios executed).",
+        ("refused",),
+    ),
+], ids=["accepted-unknown-reason", "direct-setup-refusal", "fallback-launch-refusal"])
+def test_route_variants_render_bounded_reasons_and_refusals(
+        tmp_path: Path, route: dict, want_header: str, want_note: str | None, forbid: tuple[str, ...]) -> None:
+    detail = {**GRADED, "route": route}
+    (strip,) = _qa_cell(tmp_path, {"/api/session": QA_SESSION, f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": detail}})
+    assert want_header in strip["view"]
+    if want_note is not None:
+        assert want_note in strip["view"]
+    for text in forbid:
+        assert text not in strip["view"], text

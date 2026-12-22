@@ -490,6 +490,7 @@ def _qa_runtime(path: Path, config: OrchConfig, orch_path: Path | None = None) -
         max_cloud_lanes=config.qa.max_cloud_lanes,
         shares_usage_with=config.qa.shares_usage_with,
         serving=serving_accounts_for(runners),
+        pool_machines=machines_now,
         recipient_serving=recipient_serving(machines_now),
         log=lambda line: print(f"orch qa-worker: {line}", file=sys.stderr, flush=True),
         evidence={p.repo.lower(): p.qa_storage for p in config.projects if p.qa_storage},

@@ -1571,3 +1571,19 @@ def test_secrets_never_leak(
         assert "sekret-key-7240" not in text
 
     assert isinstance(child_env(profile, {"GIT_CONFIG_GLOBAL": str(cfg)}, checkout_cwd=accepted.cwd), tuple)
+
+
+@pytest.mark.parametrize("fields, code", [
+    ({"spend_blocked_until": NOW + 3600}, "invalid-proof"),
+    ({"max_billable_seconds": 600}, "invalid-proof"),
+    ({"spend_blocked_until": NOW + 3600, "max_billable_seconds": False}, "invalid-proof"),
+    ({"spend_blocked_until": NOW + 3600, "max_billable_seconds": 0}, "invalid-proof"),
+    ({"spend_blocked_until": (NOW + 3600) * 1000, "max_billable_seconds": 600}, "invalid-proof"),
+    ({"spend_blocked_until": NOW + 600, "max_billable_seconds": 600}, "spend-unprotected"),
+    ({"spend_blocked_until": NOW + 599, "max_billable_seconds": 600}, "spend-unprotected"),
+    ({"spend_blocked_until": NOW + 601, "max_billable_seconds": 600, "paid_credits_blocked": False},
+     "spend-unprotected"),
+])
+def test_temporary_spend_block_must_cover_the_entire_run(fields, code, git_fixture, profile_fixture):
+    result = plan(PinRequest("grok-4.7"), _proof(**fields), _target(), NOW, git_fixture, profile_fixture, {})
+    assert isinstance(result, Refusal) and result.code == code

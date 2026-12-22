@@ -1,0 +1,978 @@
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from math import isfinite
+from time import time
+from typing import TYPE_CHECKING
+
+from lib.qa_runners import AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, keeping_uncertain
+from lib.qa_runners.grok_cli_accounts import (
+    EXCLUSION_CODES,
+    REASONS,
+    Candidate,
+    NoSelection,
+    ProfileKey,
+    SelectedScope,
+    TrustedEvidence,
+    measure_profile,
+    select,
+    whoami_gate,
+    worker_states,
+)
+from lib.qa_runners.grok_cli_contract import (
+    PINNED_CLI_VERSION,
+    AbsenceDecision,
+    CapabilityEvidence,
+    CapabilityMatrix,
+    CommandRequest,
+    ContractDecision,
+    HelpFixtures,
+    ListingObservation,
+    WorkerConsumerDecision,
+    WorkerRuntimeProofs,
+    capability_matrix,
+    consume_contract_decision,
+    contract_plan_gate,
+    evaluate_contract,
+    listing_proves_absence,
+)
+from lib.qa_runners.grok_cli_help import capability_matrix_from_help
+from lib.qa_runners.grok_cli_lifecycle import (
+    AttendedStopReceipt,
+    BoundRun,
+    GrokCliLifecycle,
+    RequestedProfile,
+    assess_capability,
+)
+from lib.qa_runners.grok_cli_plan import (
+    PROVIDER,
+    SUPPORTED_CLI_PARAMS,
+    CheckoutSpec,
+    ChildProfile,
+    LaunchPlan,
+    LaunchTarget,
+    PinRequest,
+    Refusal,
+    inspect_checkout,
+)
+from lib.qa_runners.grok_cli_observer import observe_bound_attempt
+from lib.qa_runners.grok_cli_records import (
+    AttemptBinding,
+    RecordObservation,
+    TrustedProfile,
+    observe_versioned_records,
+    valid_attempt_binding,
+)
+from lib.qa_runners.grok_cli_send import GrokCliSender
+from lib.qa_runners.pool import AccountStateReader
+from lib.qa_trial_profiles import OMITTED, PIN, BoundProfile, ExecutionReceipt, environment_fingerprint, qualify_attempt
+from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
+
+if TYPE_CHECKING:
+    from lib.machines_yml import MachinesConfig
+    from lib.qa_runners.grok_cli_qualification import RevisionControl
+
+__all__ = [
+    "BillingProof",
+    "FIRST_MISSING_PROOF_ORDER",
+    "GrokCliTransport",
+    "LaunchPreparation",
+    "OneSendRecoveryProof",
+    "PrivateCollectionProof",
+    "ProductionOptIn",
+    "ProductionProofBundle",
+    "ProofBundleVerdict",
+    "ProofScope",
+    "READINESS_REFUSAL_CODES",
+    "ReadinessDecision",
+    "SavedAttempt",
+    "ServedProfileProof",
+    "UnattendedCancellationProof",
+    "evaluate_production_readiness",
+    "evaluate_versioned_contract",
+    "for_host_factory",
+    "observe_bound_attempt",
+    "observe_versioned_records",
+    "plan_production_launch",
+    "resolve_pin",
+    "verify_proof_bundle",
+]
+
+FIRST_MISSING_PROOF_ORDER: tuple[str, ...] = (
+    "trusted-opt-in", "explicit-grok-pin", "cli-contract", "revision-and-environment",
+    "included-only-protection", "settled-zero-paid-billing", "served-grok-profile",
+    "private-collection", "one-send-recovery", "unattended-cancellation",
+)
+READINESS_REFUSAL_CODES: frozenset[str] = EXCLUSION_CODES | REASONS | frozenset({
+    "opt-in-disabled", "pilot-pass-only", "invalid-opt-in", "invalid-clock",
+    "contract-unverified", "contract-incompatible", "lane-commits-mismatch", "plan-drift",
+    "missing-proof", "scope-mismatch", "stale-proof", "billing-not-settled-zero",
+    "profile-not-qualified", "collection-unverified", "recovery-unverified",
+    "absence-unproved", "cancellation-unverified", "consumer-gate-refused",
+})
+
+# Copies of the grok_cli_plan pin rules: lib/ may not add private cross-module imports.
+_AUTO_SEGMENTS = frozenset({"auto", "default", "latest"})
+_GROK_PIN_RE = re.compile(r"\Agrok-[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
+_PARAM_VALUE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
+_SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_BUNDLE_PROOFS = FIRST_MISSING_PROOF_ORDER[5:]
+_BUNDLE_PROOF_SET = frozenset(_BUNDLE_PROOFS)
+_FIRST_BUNDLE_PROOF = _BUNDLE_PROOFS[0]
+_UNSELECTED_ACCOUNT = "unselected"
+
+
+def _validate_model(model: object, approved_models: frozenset[str]) -> Refusal | None:
+    if type(model) is not str or not model.strip():
+        return Refusal("missing-pin", "model")
+    segments = set(re.split(r"[^a-z0-9]+", model.lower()))
+    if segments & _AUTO_SEGMENTS:
+        return Refusal("auto", "model")
+    if "unknown" in segments:
+        return Refusal("unknown", "model")
+    if not model.startswith("grok-"):
+        return Refusal("non-grok", "model")
+    if _GROK_PIN_RE.fullmatch(model) is None or model not in approved_models:
+        return Refusal("unknown", "model")
+    return None
+
+
+def _valid_param_value(value: object) -> bool:
+    return type(value) is str and _PARAM_VALUE_RE.fullmatch(value) is not None
+
+
+def _lane_params(model_params: object) -> dict[str, str] | Refusal:
+    if type(model_params) is not tuple:
+        return Refusal("unrepresentable", "model_params")
+    params: dict[str, str] = {}
+    for entry in model_params:
+        if type(entry) is not tuple or len(entry) != 2:
+            return Refusal("unrepresentable", "model_params")
+        key, value = entry
+        if type(key) is not str or key not in SUPPORTED_CLI_PARAMS:
+            return Refusal("unrepresentable", "model_params")
+        if key in params or not _valid_param_value(value):
+            return Refusal("unrepresentable", key)
+        params[key] = value
+    return params
+
+
+def resolve_pin(lane: object, *, approved_models: object, operator_pin: object = None) -> PinRequest | Refusal:
+    """Resolve the lane's explicit Grok pin; fall back to ``operator_pin`` only for a lane with no model or params."""
+    if type(lane) is not Lane:
+        return Refusal("invalid-target", "lane")
+    if type(approved_models) is not frozenset or not all(type(item) is str for item in approved_models):
+        return Refusal("invalid-target", "approved_models")
+
+    if lane.model is None:
+        if type(lane.model_params) is not tuple:
+            return Refusal("unrepresentable", "model_params")
+        if lane.model_params:
+            return Refusal("missing-pin", "model")
+        if type(operator_pin) is not PinRequest:
+            return Refusal("missing-pin", "model")
+        refusal = _validate_model(operator_pin.model, approved_models)
+        if refusal is not None:
+            return refusal
+        for name in sorted(SUPPORTED_CLI_PARAMS):
+            value = getattr(operator_pin, name)
+            if value is not None and not _valid_param_value(value):
+                return Refusal("unrepresentable", name)
+        return PinRequest(model=operator_pin.model, effort=operator_pin.effort, speed=operator_pin.speed)
+
+    refusal = _validate_model(lane.model, approved_models)
+    if refusal is not None:
+        return refusal
+    params = _lane_params(lane.model_params)
+    if isinstance(params, Refusal):
+        return params
+    return PinRequest(model=lane.model, effort=params.get("effort"), speed=params.get("speed"))
+
+
+def _legacy_options(usage: str, flags: frozenset[str], value_flags: frozenset[str]) -> str:
+    rows = [f"  {flag} <value>  d" if flag in value_flags else f"  {flag}  d" for flag in sorted(flags)]
+    # The non-allowlisted help row keeps the Options: section non-empty when no allowlisted flag survives.
+    return "\n".join([usage, "", "Options:", *rows, "  -h, --help  d"]) + "\n"
+
+
+def _canonical_legacy_help(matrix: CapabilityMatrix) -> HelpFixtures:
+    commands = [f"  {cmd}  d" for cmd in sorted(matrix.subcommands)]
+    canonical = HelpFixtures(
+        cli_version=PINNED_CLI_VERSION,
+        cloud="\n".join(["Usage: grok cloud [options] [command]", "", "Commands:", *commands, "  help  d"]) + "\n",
+        send=_legacy_options("Usage: grok cloud send [options]", matrix.send_flags, matrix.send_value_flags),
+        get=_legacy_options("Usage: grok cloud get [options] <id>", matrix.get_flags, matrix.get_value_flags),
+        list_help=_legacy_options("Usage: grok cloud list [options]", matrix.list_flags, matrix.list_value_flags),
+    )
+    if capability_matrix(canonical) != matrix:
+        raise RuntimeError("canonical legacy help does not round-trip the capability matrix")
+    return canonical
+
+
+def evaluate_versioned_contract(
+    help_fixtures: HelpFixtures,
+    request: CommandRequest,
+    evidence: CapabilityEvidence | None = None,
+    *,
+    expected_cli_version: str | None = None,
+) -> ContractDecision:
+    """Evaluate 2.0.25 help in either clap or legacy layout; other releases go to evaluate_contract() unchanged."""
+    if (
+        isinstance(help_fixtures, HelpFixtures)
+        and type(help_fixtures.cli_version) is str
+        and help_fixtures.cli_version == PINNED_CLI_VERSION
+    ):
+        matrix = capability_matrix_from_help(help_fixtures)
+        if matrix is None:
+            help_fixtures = HelpFixtures(cli_version=PINNED_CLI_VERSION, cloud="", send="", get="", list_help="")
+        else:
+            help_fixtures = _canonical_legacy_help(matrix)
+    return evaluate_contract(help_fixtures, request, evidence, expected_cli_version=expected_cli_version)
+
+
+@dataclass(frozen=True, repr=False)
+class ProofScope:
+    account: str
+    head: str
+    environment_fingerprint: str
+    recorded_at: int
+
+
+@dataclass(frozen=True, repr=False)
+class BillingProof(ProofScope):
+    attempt_id: str | None = field(default=None, kw_only=True)
+    final: bool
+    category: str
+    paid_credit_debit: int
+    new_charges: int
+
+
+@dataclass(frozen=True, repr=False)
+class ServedProfileProof(ProofScope):
+    attempt_id: str
+    started_at: int | float
+    receipts: tuple[ExecutionReceipt, ...]
+
+
+@dataclass(frozen=True, repr=False)
+class PrivateCollectionProof(ProofScope):
+    attempt_id: str | None = field(default=None, kw_only=True)
+    archive_sha256: str
+    retained_archive_sha256: str
+    summary_verified: bool
+    private_export_verified: bool
+
+
+@dataclass(frozen=True, repr=False)
+class OneSendRecoveryProof(ProofScope):
+    duplicate_send: bool
+    auto_retry: bool
+    reconcile_verified: bool
+    listing: ListingObservation
+
+
+@dataclass(frozen=True, repr=False)
+class UnattendedCancellationProof(ProofScope):
+    unattended_stop_verified: bool
+    remote_terminal_confirmed: bool
+    attended_only: bool
+
+
+@dataclass(frozen=True, repr=False)
+class ProductionProofBundle:
+    billing: BillingProof | None = None
+    served_profile: ServedProfileProof | None = None
+    private_collection: PrivateCollectionProof | None = None
+    one_send_recovery: OneSendRecoveryProof | None = None
+    unattended_cancellation: UnattendedCancellationProof | None = None
+    pilot_report: object = None
+
+
+@dataclass(frozen=True, repr=False)
+class ProductionOptIn:
+    enabled: bool
+    approved_models: frozenset[str]
+    cli_version: str
+    help_fixtures: HelpFixtures
+    candidates: Sequence[Candidate]
+    checkout: CheckoutSpec | None
+    environ: Mapping[str, str] | None
+    evidence: TrustedEvidence | None
+    states: AccountStateReader | None
+    operator_pin: PinRequest | None = None
+    capability_evidence: CapabilityEvidence | None = None
+    proof_bundle: ProductionProofBundle | None = None
+    max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS
+
+
+def _is_explicit_pin(pin: object) -> bool:
+    return (
+        type(pin) is PinRequest
+        and type(pin.model) is str
+        and _validate_model(pin.model, frozenset({pin.model})) is None
+        and all(value is None or _valid_param_value(value) for value in (pin.effort, pin.speed))
+    )
+
+
+@dataclass(frozen=True)
+class ReadinessDecision:
+    """Whether a lane may use the production transport. It never sends or registers anything."""
+
+    allowed: bool
+    first_missing_proof: str | None = None
+    refusal_code: str | None = None
+    resolved_pin: PinRequest | None = None
+    contract_decision: ContractDecision | None = None
+    consumer_decision: WorkerConsumerDecision | None = None
+    launch_plan: LaunchPlan | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        contract, consumer = self.contract_decision, self.consumer_decision
+        if (
+            type(self.allowed) is not bool
+            or (self.resolved_pin is not None and not _is_explicit_pin(self.resolved_pin))
+            or type(contract) not in (ContractDecision, type(None))
+            or type(consumer) not in (WorkerConsumerDecision, type(None))
+        ):
+            raise ValueError("a readiness decision holds a field outside its closed types")
+        if self.allowed:
+            if self.first_missing_proof is not None or self.refusal_code is not None or self.resolved_pin is None:
+                raise ValueError("an allowed decision requires a resolved pin and no missing proof or refusal code")
+            if contract is None or contract.status != "compatible":
+                raise ValueError("an allowed decision requires a compatible contract decision")
+            if consumer is None or not consumer.ready_for_launch_gate or type(self.launch_plan) is not LaunchPlan:
+                raise ValueError("an allowed decision requires a ready consumer decision and a launch plan")
+            return
+        if type(self.first_missing_proof) is not str or self.first_missing_proof not in FIRST_MISSING_PROOF_ORDER:
+            raise ValueError("a refused decision requires a first missing proof from the closed order")
+        if type(self.refusal_code) is not str or self.refusal_code not in READINESS_REFUSAL_CODES:
+            raise ValueError("a refused decision requires a refusal code from the closed vocabulary")
+        if self.launch_plan is not None:
+            raise ValueError("a refused decision cannot carry a launch plan")
+
+
+@dataclass(frozen=True)
+class ProofBundleVerdict:
+    first_missing_proof: str | None
+    refusal_code: str | None
+    absence: AbsenceDecision | None
+
+    def __post_init__(self) -> None:
+        if self.first_missing_proof is None and self.refusal_code is None:
+            if type(self.absence) is not AbsenceDecision or self.absence.proves_absence is not True:
+                raise ValueError("a passed proof bundle verdict requires an absence decision that proves absence")
+            return
+        if type(self.first_missing_proof) is not str or self.first_missing_proof not in _BUNDLE_PROOF_SET:
+            raise ValueError("a refused proof bundle verdict requires a bundle proof from the closed order")
+        if type(self.refusal_code) is not str or self.refusal_code not in READINESS_REFUSAL_CODES:
+            raise ValueError("a refused proof bundle verdict requires a refusal code from the closed vocabulary")
+        if self.absence is not None:
+            raise ValueError("a refused proof bundle verdict cannot carry an absence decision")
+
+
+def _is_finite_number(value: object) -> bool:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _matches_scope(proof: ProofScope, launch_plan: LaunchPlan) -> bool:
+    for attr in ("account", "head", "environment_fingerprint"):
+        proof_val, plan_val = getattr(proof, attr), getattr(launch_plan, attr)
+        if type(proof_val) is not str or type(plan_val) is not str or not plan_val.strip() or proof_val != plan_val:
+            return False
+    return True
+
+
+def _is_fresh(recorded_at: object, now: int | float, max_age_seconds: int | float) -> bool:
+    if type(recorded_at) is not int:
+        return False
+    try:
+        age = now - recorded_at
+    except OverflowError:
+        return False
+    return 0 <= age <= max_age_seconds
+
+
+def _matches_execution(proof: BillingProof | PrivateCollectionProof, served: ServedProfileProof | None) -> bool:
+    """The bill and archive must belong to the same executed control as the model receipt."""
+    if type(proof.attempt_id) is not str or not proof.attempt_id.strip():
+        return False
+    # Report missing or malformed served proof in its own position in the checklist.
+    if type(served) is not ServedProfileProof:
+        return True
+    return (
+        type(served.attempt_id) is str and proof.attempt_id == served.attempt_id
+        and _is_finite_number(served.started_at) and proof.recorded_at >= served.started_at
+    )
+
+
+def _check_billing(proof: BillingProof, *_: object) -> str | None:
+    ok = (
+        proof.final is True and type(proof.category) is str and proof.category == "included"
+        and type(proof.paid_credit_debit) is int and proof.paid_credit_debit == 0
+        and type(proof.new_charges) is int and proof.new_charges == 0
+    )
+    return None if ok else "billing-not-settled-zero"
+
+
+def _check_served_profile(
+    proof: ServedProfileProof, launch_plan: LaunchPlan, _contract: object, now: int | float, max_age: int | float
+) -> str | None:
+    lane = launch_plan.lane
+    if type(lane) is not Lane or type(lane.model) is not str:
+        return "profile-not-qualified"
+    if _validate_model(lane.model, frozenset({lane.model})) is not None:
+        return "profile-not-qualified"
+    params_map = _lane_params(lane.model_params)
+    if isinstance(params_map, Refusal):
+        return "profile-not-qualified"
+    sorted_params = tuple(sorted(params_map.items()))
+    effort = ",".join(f"{key}={value}" for key, value in sorted_params) if sorted_params else None
+    effort_kind = PIN if sorted_params else OMITTED
+    bound = BoundProfile(
+        provider="cursor-cloud",
+        model=lane.model,
+        model_kind=PIN,
+        effort=effort,
+        effort_kind=effort_kind,
+        environment_fingerprint=launch_plan.environment_fingerprint,
+        params=sorted_params,
+    )
+    verdict = qualify_attempt(
+        bound, proof.attempt_id, proof.started_at, True, proof.receipts, now=now, max_age_seconds=max_age
+    )
+    ok = (
+        verdict.platform_attributed is True and verdict.model_attributed is True and verdict.refusals == ()
+        and (effort_kind != PIN or verdict.profile_attributed is True)
+    )
+    return None if ok else "profile-not-qualified"
+
+
+def _check_private_collection(proof: PrivateCollectionProof, *_: object) -> str | None:
+    ok = (
+        type(proof.archive_sha256) is str and type(proof.retained_archive_sha256) is str
+        and _SHA256_RE.fullmatch(proof.archive_sha256) is not None
+        and proof.archive_sha256 == proof.retained_archive_sha256
+        and proof.summary_verified is True and proof.private_export_verified is True
+    )
+    return None if ok else "collection-unverified"
+
+
+def _check_one_send_recovery(
+    proof: OneSendRecoveryProof, _plan: LaunchPlan, contract: object, *_: object
+) -> str | AbsenceDecision:
+    if not (proof.duplicate_send is False and proof.auto_retry is False and proof.reconcile_verified is True):
+        return "recovery-unverified"
+    absence = listing_proves_absence(contract, proof.listing)
+    return absence if absence.proves_absence else "absence-unproved"
+
+
+def _check_unattended_cancellation(proof: UnattendedCancellationProof, *_: object) -> str | None:
+    ok = (
+        proof.unattended_stop_verified is True
+        and proof.remote_terminal_confirmed is True
+        and proof.attended_only is False
+    )
+    return None if ok else "cancellation-unverified"
+
+
+_ProofDomainCheck = Callable[..., str | AbsenceDecision | None]
+_BUNDLE_PROOF_CHECKS: tuple[tuple[str, str, type[ProofScope], _ProofDomainCheck], ...] = (
+    ("settled-zero-paid-billing", "billing", BillingProof, _check_billing),
+    ("served-grok-profile", "served_profile", ServedProfileProof, _check_served_profile),
+    ("private-collection", "private_collection", PrivateCollectionProof, _check_private_collection),
+    ("one-send-recovery", "one_send_recovery", OneSendRecoveryProof, _check_one_send_recovery),
+    ("unattended-cancellation", "unattended_cancellation", UnattendedCancellationProof, _check_unattended_cancellation),
+)
+assert tuple(name for name, _, _, _ in _BUNDLE_PROOF_CHECKS) == _BUNDLE_PROOFS
+
+
+def verify_proof_bundle(
+    bundle: object,
+    launch_plan: object,
+    contract_decision: object,
+    *,
+    now: object,
+    max_age_seconds: object,
+) -> ProofBundleVerdict:
+    """Verify the five bound production proofs against launch_plan in FIRST_MISSING_PROOF_ORDER."""
+    if not _is_finite_number(now) or not _is_finite_number(max_age_seconds) or max_age_seconds < 0:
+        return ProofBundleVerdict(_FIRST_BUNDLE_PROOF, "invalid-clock", None)
+    if type(launch_plan) is not LaunchPlan:
+        return ProofBundleVerdict(_FIRST_BUNDLE_PROOF, "scope-mismatch", None)
+    if type(bundle) is not ProductionProofBundle:
+        code = "pilot-pass-only" if isinstance(bundle, Mapping) and "pilot" in bundle else "missing-proof"
+        return ProofBundleVerdict(_FIRST_BUNDLE_PROOF, code, None)
+    if all(getattr(bundle, slot) is None for _, slot, _, _ in _BUNDLE_PROOF_CHECKS):
+        code = "pilot-pass-only" if bundle.pilot_report is not None else "missing-proof"
+        return ProofBundleVerdict(_FIRST_BUNDLE_PROOF, code, None)
+
+    absence: AbsenceDecision | None = None
+    for proof_name, slot, proof_cls, domain_check in _BUNDLE_PROOF_CHECKS:
+        proof = getattr(bundle, slot)
+        if type(proof) is not proof_cls:
+            return ProofBundleVerdict(proof_name, "missing-proof", None)
+        if not _matches_scope(proof, launch_plan):
+            return ProofBundleVerdict(proof_name, "scope-mismatch", None)
+        if not _is_fresh(proof.recorded_at, now, max_age_seconds):
+            return ProofBundleVerdict(proof_name, "stale-proof", None)
+        if isinstance(proof, (BillingProof, PrivateCollectionProof)) and not _matches_execution(
+            proof, bundle.served_profile
+        ):
+            return ProofBundleVerdict(proof_name, "scope-mismatch", None)
+        outcome = domain_check(proof, launch_plan, contract_decision, now, max_age_seconds)
+        if isinstance(outcome, str):
+            return ProofBundleVerdict(proof_name, outcome, None)
+        if isinstance(outcome, AbsenceDecision):
+            absence = outcome
+    return ProofBundleVerdict(None, None, absence)
+
+
+def _refuse(
+    step: str, code: str, pin: PinRequest | None = None, contract: ContractDecision | None = None,
+    consumer: WorkerConsumerDecision | None = None,
+) -> ReadinessDecision:
+    return ReadinessDecision(
+        False, first_missing_proof=step, refusal_code=code, resolved_pin=pin, contract_decision=contract,
+        consumer_decision=consumer,
+    )
+
+
+def _opt_in_issue(opt_in: object, now: object) -> str | None:
+    if type(opt_in) is not ProductionOptIn:
+        return "pilot-pass-only" if isinstance(opt_in, Mapping) and "pilot" in opt_in else "invalid-opt-in"
+    if (
+        type(opt_in.candidates) not in (tuple, list)
+        or not (opt_in.environ is None or isinstance(opt_in.environ, Mapping))
+        or type(opt_in.cli_version) is not str
+    ):
+        return "invalid-opt-in"
+    for value in (now, opt_in.max_age_seconds):
+        if not _is_finite_number(value) or value < 0:  # type: ignore[operator]
+            return "invalid-clock"
+    return None if opt_in.enabled is True else "opt-in-disabled"
+
+
+@dataclass(frozen=True)
+class LaunchPreparation:
+    """A planned launch for the measured checkout head; it carries no proof that this head ever ran."""
+
+    resolved_pin: PinRequest
+    contract_decision: ContractDecision
+    launch_plan: LaunchPlan = field(repr=False)
+    scope: SelectedScope = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if (
+            not _is_explicit_pin(self.resolved_pin)
+            or type(self.contract_decision) is not ContractDecision
+            or self.contract_decision.status != "compatible"
+            or type(self.launch_plan) is not LaunchPlan
+        ):
+            raise ValueError("a launch preparation requires an explicit pin, a compatible contract and a launch plan")
+
+
+def _pin_contract(opt_in: ProductionOptIn, pin: PinRequest) -> ContractDecision:
+    return evaluate_versioned_contract(
+        opt_in.help_fixtures,
+        CommandRequest(pin, opt_in.approved_models),
+        opt_in.capability_evidence,
+        expected_cli_version=opt_in.cli_version,
+    )
+
+
+def plan_production_launch(
+    lane: object, opt_in: object, *, now: object, saved_account: Callable[[str], str | None] | None = None
+) -> LaunchPreparation | ReadinessDecision:
+    """Run the readiness steps before the proof bundle, refusing at the first missing one.
+
+    It never reads ``opt_in.proof_bundle``; its only side effects are read-only git calls on the checkout.
+    ``saved_account`` names the account on the lane's send receipt. While eligible, that account ranks first
+    and its plan survives a closed ``spend_start_before``, so use it only with a sender that rechecks the
+    cutoff before each new send.
+    """
+    code = _opt_in_issue(opt_in, now)
+    if code is not None:
+        return _refuse("trusted-opt-in", code)
+    assert isinstance(opt_in, ProductionOptIn) and isinstance(now, (int, float))
+
+    pin = resolve_pin(lane, approved_models=opt_in.approved_models, operator_pin=opt_in.operator_pin)
+    if isinstance(pin, Refusal):
+        return _refuse("explicit-grok-pin", pin.code)
+    assert isinstance(lane, Lane)
+
+    contract = _pin_contract(opt_in, pin)
+    if contract.status != "compatible" or contract.matrix is None:
+        return _refuse("cli-contract", f"contract-{contract.status}", pin, contract)
+
+    if not all(
+        type(value) is str and value.strip()
+        for value in (lane.lane_id, lane.brief, lane.repo, lane.base_ref, lane.environment_name)
+    ):
+        return _refuse("revision-and-environment", "invalid-target", pin, contract)
+    cli_params = frozenset(flag.removeprefix("--") for flag in contract.matrix.send_value_flags)
+    target = LaunchTarget(
+        lane_id=lane.lane_id,
+        brief=lane.brief,
+        repo=lane.repo,
+        base_ref=lane.base_ref,
+        account=_UNSELECTED_ACCOUNT,
+        environment_name=lane.environment_name,
+        approved=opt_in.approved_models,
+        cli_params=cli_params & SUPPORTED_CLI_PARAMS,
+    )
+    fingerprint = environment_fingerprint(PROVIDER, lane.environment_name)
+    measured = inspect_checkout(opt_in.checkout, target, fingerprint)
+    if isinstance(measured, Refusal):
+        return _refuse("revision-and-environment", measured.code, pin, contract)
+    if lane.commits != tuple(dict.fromkeys((measured.head, measured.trusted_base))):
+        return _refuse("revision-and-environment", "lane-commits-mismatch", pin, contract)
+
+    selection = select(
+        opt_in.candidates, pin, target, now, opt_in.checkout, opt_in.environ,
+        evidence=opt_in.evidence,
+        states=opt_in.states,
+        max_age_seconds=opt_in.max_age_seconds,
+        post_gates=(contract_plan_gate(contract, verified_pin=pin),),
+        saved_account=None if saved_account is None else saved_account(lane.lane_id),
+    )
+    if isinstance(selection, NoSelection):
+        code = selection.excluded[0][0] if len(selection.excluded) == 1 else selection.reason
+        return _refuse("included-only-protection", code, pin, contract)
+    launch_plan = selection.plan
+    if (launch_plan.head, launch_plan.trusted_base, launch_plan.environment_fingerprint) != (
+        measured.head, measured.trusted_base, fingerprint
+    ):
+        return _refuse("included-only-protection", "plan-drift", pin, contract)
+    return LaunchPreparation(pin, contract, launch_plan, selection.scope)
+
+
+def evaluate_production_readiness(
+    lane: object, opt_in: object, *, now: object, saved_account: Callable[[str], str | None] | None = None
+) -> ReadinessDecision:
+    """Decide whether ``lane`` may use the personal Grok CLI transport, refusing at the first missing proof.
+
+    It never sends, registers or launches anything; its only side effects are read-only git calls on the checkout.
+    ``saved_account`` works as in ``plan_production_launch``.
+    """
+    prepared = plan_production_launch(lane, opt_in, now=now, saved_account=saved_account)
+    if isinstance(prepared, ReadinessDecision):
+        return prepared
+    assert isinstance(opt_in, ProductionOptIn)
+    return _evaluate_prepared_readiness(prepared, opt_in, now=now)
+
+
+def _evaluate_prepared_readiness(
+    prepared: LaunchPreparation, opt_in: ProductionOptIn, *, now: object
+) -> ReadinessDecision:
+    pin, contract, launch_plan = prepared.resolved_pin, prepared.contract_decision, prepared.launch_plan
+
+    verdict = verify_proof_bundle(
+        opt_in.proof_bundle, launch_plan, contract, now=now, max_age_seconds=opt_in.max_age_seconds
+    )
+    if verdict.first_missing_proof is not None and verdict.refusal_code is not None:
+        return _refuse(verdict.first_missing_proof, verdict.refusal_code, pin, contract)
+
+    # stop_ready=True only because verify_proof_bundle accepted this plan's UnattendedCancellationProof.
+    consumer = consume_contract_decision(
+        contract,
+        plan_result=launch_plan,
+        runtime_proofs=WorkerRuntimeProofs(no_duplicate=verdict.absence, stop_ready=True),
+        expected_pin=pin,
+    )
+    if not consumer.ready_for_launch_gate:
+        return _refuse("unattended-cancellation", "consumer-gate-refused", pin, contract, consumer)
+    return ReadinessDecision(
+        True, resolved_pin=pin, contract_decision=contract, consumer_decision=consumer, launch_plan=launch_plan
+    )
+
+
+@dataclass(frozen=True, repr=False)
+class SavedAttempt:
+    """What the worker recorded at launch, independently of anything the CLI later reports."""
+
+    binding: AttemptBinding
+    profile: TrustedProfile
+    profile_key: ProfileKey
+    plan: LaunchPlan
+    cli_version: str = PINNED_CLI_VERSION
+
+
+def _plan_profile_key(launch_plan: LaunchPlan) -> ProfileKey | None:
+    if type(launch_plan.env) is not tuple:
+        return None
+    env: dict[str, str] = {}
+    for entry in launch_plan.env:
+        if type(entry) is not tuple or len(entry) != 2 or not all(type(item) is str for item in entry):
+            return None
+        name, value = entry
+        if name in env:
+            return None
+        env[name] = value
+    if "HOME" not in env or "GROK_HOME" not in env:
+        return None
+    key = measure_profile(ChildProfile(env["HOME"], env["GROK_HOME"]))
+    return key if type(key) is ProfileKey else None
+
+
+def _attempt_issue(saved: object, agent_id: str) -> str | None:
+    if type(saved) is not SavedAttempt:
+        return "absent-binding"
+    try:
+        if type(saved.cli_version) is not str or saved.cli_version != PINNED_CLI_VERSION:
+            return "unsupported-cli-version"
+        binding, profile, launch_plan = saved.binding, saved.profile, saved.plan
+        if not (
+            valid_attempt_binding(binding)
+            and type(binding.profile) is type(profile) is TrustedProfile
+            and type(saved.profile_key) is ProfileKey
+            and type(launch_plan) is LaunchPlan
+            and type(launch_plan.lane) is Lane
+        ):
+            return "absent-binding"
+        lane = launch_plan.lane
+        pin = resolve_pin(lane, approved_models=frozenset({lane.model}))
+        matches = (
+            type(pin) is PinRequest
+            and (pin.model, pin.effort) == (profile.requested_model, profile.requested_effort)
+            and binding.attempt_id == agent_id
+            and binding.profile == profile
+            and launch_plan.account == profile.account
+            and lane.environment_name == profile.environment_name
+            and launch_plan.environment_fingerprint == environment_fingerprint(PROVIDER, profile.environment_name)
+            and _plan_profile_key(launch_plan) == saved.profile_key
+        )
+    except (AttributeError, TypeError, ValueError):
+        return "absent-binding"
+    return None if matches else "absent-binding"
+
+
+def _ping_pin(opt_in: ProductionOptIn) -> PinRequest:
+    approved = opt_in.approved_models
+    if opt_in.operator_pin is not None:
+        pin = resolve_pin(
+            Lane(lane_id="ping", brief="", repo="", base_ref="", environment_name="", model=None),
+            approved_models=approved, operator_pin=opt_in.operator_pin,
+        )
+        if isinstance(pin, Refusal):
+            raise LaunchFailed(f"grok-transport-{pin.code}")
+        return pin
+    if type(approved) is frozenset and all(type(model) is str for model in approved):
+        for model in sorted(approved):
+            if _validate_model(model, approved) is None:
+                return PinRequest(model)
+    raise LaunchFailed("grok-transport-missing-pin")
+
+
+class GrokCliTransport:
+    """Launch and reconcile lanes only with a trusted opt-in. Disabling launches still permits stops.
+
+    A configured lifecycle binds launched and adopted runs for ``describe`` and ``stop``. ``ping`` checks
+    the contract and live stop support. Only an independent observation can make ``status`` report an end.
+    The sender rechecks each new send against the wall clock. Without a passing proof bundle for the
+    lane's own revision, ``revision_control`` must qualify at planning and again at submission.
+    """
+
+    def __init__(
+        self,
+        opt_in: ProductionOptIn,
+        sender: GrokCliSender,
+        *,
+        lifecycle: GrokCliLifecycle | None = None,
+        attempts: Callable[[str], SavedAttempt | None] | None = None,
+        read_status: Callable[[ProfileKey], tuple[int, bytes]] | None = None,
+        clock: Callable[[], int | float] = time,
+        revision_control: RevisionControl | None = None,
+    ) -> None:
+        from lib.qa_runners.grok_cli_qualification import RevisionControl
+
+        if (
+            type(sender) is not GrokCliSender
+            or not callable(clock)
+            or type(lifecycle) not in (GrokCliLifecycle, type(None))
+            or type(revision_control) not in (RevisionControl, type(None))
+            or not all(reader is None or callable(reader) for reader in (attempts, read_status))
+        ):
+            raise LaunchFailed("grok-transport-config")
+        self._opt_in = opt_in
+        self._sender = sender
+        self._lifecycle = lifecycle
+        self._attempts = attempts
+        self._read_status = read_status
+        self._clock = clock
+        self._revision_control = revision_control
+
+    def _requested_profile(self, pin: PinRequest) -> RequestedProfile | None:
+        if self._lifecycle is None:
+            return None
+        try:
+            return RequestedProfile(model=pin.model, effort=pin.effort)
+        except ValueError:
+            raise LaunchFailed("grok-transport-invalid-binding") from None
+
+    def _register_bound(self, launched: Launched, plan: LaunchPlan, requested: RequestedProfile | None) -> Launched:
+        if self._lifecycle is None or requested is None:
+            return launched
+        agent_id = launched.agent_id
+        with keeping_uncertain(True):
+            if self._lifecycle.load_state(agent_id) is None:
+                self._lifecycle.register_run(BoundRun(agent_id, agent_id, plan.account, requested))
+        return launched
+
+    def launch(self, lane: Lane) -> Launched:
+        from lib.qa_runners.grok_cli_qualification import (
+            QualifiedRevision, qualify_preparation, revision_submission_gate,
+        )
+
+        now, control = self._clock(), self._revision_control
+        prepared = plan_production_launch(lane, self._opt_in, now=now, saved_account=self._sender.saved_account)
+        if isinstance(prepared, ReadinessDecision):
+            raise LaunchFailed(f"grok-transport-{prepared.refusal_code}")
+        pin, contract, plan = prepared.resolved_pin, prepared.contract_decision, prepared.launch_plan
+        requested = self._requested_profile(pin)
+        if control is None or self._opt_in.proof_bundle is not None:
+            decision = _evaluate_prepared_readiness(prepared, self._opt_in, now=now)
+            if decision.allowed:
+                return self._register_bound(self._sender.send(plan, contract=contract), plan, requested)
+            if control is None:
+                raise LaunchFailed(f"grok-transport-{decision.refusal_code}")
+        assert control is not None
+        qualified = qualify_preparation(
+            prepared, self._opt_in, now=now, control=control.record, authority=control.authority,
+            approval_policy_id=control.approval_policy_id,
+        )
+        if not isinstance(qualified, QualifiedRevision):
+            raise LaunchFailed(f"grok-transport-{qualified.refusal_code}")
+        launched = self._sender.send(
+            plan,
+            contract=contract,
+            revision_gate=lambda absence: revision_submission_gate(
+                control, lane, self._opt_in, plan, contract, pin, absence,
+                self._sender.probe_stop_command(plan), clock=self._clock,
+            ),
+        )
+        return self._register_bound(launched, plan, requested)
+
+    def reconcile(self, lane: Lane) -> Launched:
+        """Adopt an already submitted run. It never sends, so it needs no launch proof bundle."""
+        prepared = plan_production_launch(
+            lane, self._opt_in, now=self._clock(), saved_account=self._sender.saved_account
+        )
+        if isinstance(prepared, ReadinessDecision):
+            raise LaunchFailed(f"grok-transport-{prepared.refusal_code}")
+        requested = self._requested_profile(prepared.resolved_pin)
+        plan = prepared.launch_plan
+        return self._register_bound(self._sender.reconcile(plan), plan, requested)
+
+    def observe(self, agent_id: str) -> RecordObservation:
+        """Read a saved attempt's remote record, the same way for a poll and after a restart. It never sends."""
+        absent = RecordObservation(PINNED_CLI_VERSION, "unknown", "absent-binding")
+        if type(agent_id) is not str or not agent_id.strip() or self._lifecycle is None or self._attempts is None:
+            return absent
+        try:
+            saved = self._attempts(agent_id)
+        except Exception:
+            return absent
+        issue = _attempt_issue(saved, agent_id)
+        if issue == "unsupported-cli-version":
+            return RecordObservation("unknown", "unknown", issue)
+        if issue is not None:
+            return absent
+        assert isinstance(saved, SavedAttempt)
+        issue = self._login_issue(saved)
+        if issue is not None:
+            return RecordObservation(PINNED_CLI_VERSION, "unknown", issue)
+        return observe_bound_attempt(
+            self._lifecycle, saved.binding, attempt_id=agent_id, profile=saved.profile, profile_key=saved.profile_key
+        )
+
+    def _login_issue(self, saved: SavedAttempt) -> str | None:
+        read_status = self._read_status
+        if read_status is None:
+            return "auth-failed"
+
+        def read_saved_profile(key: ProfileKey) -> tuple[int, bytes]:
+            if key != saved.profile_key:
+                raise LaunchFailed("grok-transport-swapped-profile")
+            return read_status(key)
+
+        refusal = whoami_gate(read_saved_profile)(saved.plan)
+        if _plan_profile_key(saved.plan) != saved.profile_key:
+            return "absent-binding"
+        if refusal is None:
+            return None
+        return "auth-failed" if refusal.code in ("signed-out", "invalid-state") else "absent-binding"
+
+    def status(self, agent_id: str) -> AgentStatus:
+        return "ended" if self.observe(agent_id).terminal_observed is True else "running"
+
+    def stop(self, agent_id: str, *, attended_receipt: AttendedStopReceipt | None = None) -> None:
+        if type(attended_receipt) not in (AttendedStopReceipt, type(None)):
+            raise LaunchFailed("grok-transport-config")
+        if type(agent_id) is not str or not agent_id.strip():
+            raise LaunchFailed("grok-transport-invalid-agent-id")
+        if self._lifecycle is None:
+            raise LaunchFailed("grok-transport-stop-unconfigured")
+        self._lifecycle.stop(agent_id, attended_receipt=attended_receipt)
+
+    def describe(self, agent_id: str) -> AgentInfo:
+        if self._lifecycle is not None and type(agent_id) is str and agent_id.strip():
+            try:
+                return self._lifecycle.describe(agent_id)
+            except (LaunchFailed, RunnerOutage, ValueError):
+                pass
+        version = self._opt_in.cli_version if type(self._opt_in) is ProductionOptIn else None
+        if type(version) is not str or not version.strip():
+            version = "unknown"
+        return AgentInfo("unknown", f"grok-cli-{version}")
+
+    def ping(self) -> str:
+        code = _opt_in_issue(self._opt_in, self._clock())
+        if code is not None:
+            raise LaunchFailed(f"grok-transport-{code}")
+        if self._lifecycle is None:
+            raise LaunchFailed("grok-transport-stop-unconfigured")
+        contract = _pin_contract(self._opt_in, _ping_pin(self._opt_in))
+        if contract.status != "compatible":
+            raise LaunchFailed(f"grok-transport-contract-{contract.status}")
+        assessment = assess_capability(self._lifecycle.probe_capabilities())
+        if not assessment.unattended_capable:
+            raise LaunchFailed(f"grok-transport-ping-refused: {', '.join(assessment.refusal_reasons)}")
+        return f"grok-cli-{self._opt_in.cli_version}"
+
+
+def for_host_factory(
+    opt_in: ProductionOptIn,
+    sender: GrokCliSender,
+    *,
+    lifecycle: GrokCliLifecycle | None = None,
+    attempts: Callable[[str], SavedAttempt | None] | None = None,
+    read_status: Callable[[ProfileKey], tuple[int, bytes]] | None = None,
+    clock: Callable[[], int | float] = time,
+    revision_control: RevisionControl | None = None,
+) -> Callable[[MachinesConfig | None, AccountStateReader | None], GrokCliTransport]:
+    def build(inputs: ProductionOptIn) -> GrokCliTransport:
+        return GrokCliTransport(
+            inputs, sender, lifecycle=lifecycle, attempts=attempts, read_status=read_status,
+            clock=clock, revision_control=revision_control,
+        )
+
+    template = build(opt_in)
+
+    def for_host(_machines: MachinesConfig | None, account_states: AccountStateReader | None = None) -> GrokCliTransport:
+        if account_states is not None and not callable(account_states):
+            raise LaunchFailed("grok-transport-config")
+        if account_states is None or type(opt_in) is not ProductionOptIn:
+            return template
+        states = account_states
+        if read_status is not None and type(opt_in.candidates) in (tuple, list):
+            states = worker_states(tuple(opt_in.candidates), account_states, read_status)
+        return build(replace(opt_in, states=states))
+
+    return for_host

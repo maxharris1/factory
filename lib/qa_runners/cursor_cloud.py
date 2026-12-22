@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -43,7 +44,12 @@ from lib.qa_runners import (
     submission_uncertain,
     uncertain_submission,
 )
+from lib.qa_runners.pool import AccountStateReader
 from lib.redact import redact
+
+if TYPE_CHECKING:
+    from lib.qa_runners.grok_cli import ProductionOptIn
+    from lib.qa_runners.grok_cli_accounts import ProfileKey
 
 RUNNER_NAME = "cursor-cloud"
 METERED_API_LAUNCH_DISABLED_REASON = (
@@ -496,11 +502,18 @@ def _lock(lock_path: Path) -> Iterator[None]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _receipt_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("ambiguous launch receipt")
+    return fields
+
+
 def _read_receipt(path: Path) -> dict[str, object] | None:
     if path.is_symlink():
         raise LaunchFailed(f"refusing to read symlink marker: {path.name}")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_receipt_fields)
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -633,14 +646,26 @@ class CursorCloudRunner:
         *,
         environ: Mapping[str, str] | None = None,
         allow_new_api_launches: bool = True,
+        account_states: AccountStateReader | None = None,
     ) -> None:
         if not isinstance(allow_new_api_launches, bool):
             raise LaunchFailed("allow_new_api_launches must be a boolean")
         self._allow_new_api_launches = allow_new_api_launches
+        self._account_states = account_states
         env = os.environ if environ is None else environ
         self.config = config if config is not None else CursorCloudConfig.from_env(env)
         self._env = _RedactedEnv(env)
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
+
+    def subscription_inputs(
+        self, opt_in: ProductionOptIn, read_status: Callable[[ProfileKey], tuple[int, bytes]],
+    ) -> ProductionOptIn:
+        """Bind a lane's readiness inputs to the worker's live account policy, never the caller's."""
+        from lib.qa_runners.grok_cli_accounts import worker_states
+
+        candidates = tuple(opt_in.candidates)
+        states = worker_states(candidates, self._account_states, read_status)
+        return replace(opt_in, candidates=candidates, states=states)
 
     def _read_api_key(self) -> str:
         raw = self._env.get(self.config.key_env)
@@ -753,9 +778,12 @@ class CursorCloudRunner:
         with _lock(lanes / f"{stem}.lock"):
             recorded = _read_receipt(marker)
             if recorded is not None:
-                replayed = _launched(recorded.get("agent_id"), recorded.get("url"))
-                if replayed is not None:
-                    return replace(replayed, adopted=True)
+                # Personal CLI receipts can also contain a bc- identifier and HTTPS URL.
+                # Only an unambiguous, completed REST receipt belongs to this transport.
+                if recorded.keys() == {"lane_id", "agent_id", "url"} and recorded["lane_id"] == lane.lane_id:
+                    replayed = _launched(recorded["agent_id"], recorded["url"])
+                    if replayed is not None:
+                        return replace(replayed, adopted=True)
                 if recorded.get("state") == "submitting":
                     raise uncertain_submission(
                         RunnerOutage(f"{RUNNER_NAME} POST /v1/agents previous launch submission is unresolved")
@@ -872,12 +900,12 @@ class CursorCloudRunner:
         return _activity_entries(reply, key)
 
 
-def _create_for_worker() -> CursorCloudRunner:
-    return CursorCloudRunner(allow_new_api_launches=False)
+def _create_for_worker(account_states: AccountStateReader | None = None) -> CursorCloudRunner:
+    return CursorCloudRunner(allow_new_api_launches=False, account_states=account_states)
 
 
-def _for_host(_machines: object, _account_states: object = None) -> CursorCloudRunner:
-    return _create_for_worker()
+def _for_host(_machines: object, account_states: AccountStateReader | None = None) -> CursorCloudRunner:
+    return _create_for_worker(account_states)
 
 
-register(RUNNER_NAME, _create_for_worker, for_host=_for_host)
+register(RUNNER_NAME, _create_for_worker, accepts_account_states=True, for_host=_for_host)

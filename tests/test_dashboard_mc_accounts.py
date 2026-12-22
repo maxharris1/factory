@@ -2803,7 +2803,7 @@ def test_ordered_pool_save_preserves_overlay_and_name(tmp_path):
     effort = _ordered_ctl("plan", "claude", **{"data-field": "effort"})
     out = _drive_mix(tmp_path / "node", snapshot, [
         ["click", MORE_CODEX], _ordered_role("plan"), ["read", effort],
-        live_editor._set(model, value="claude-sonnet-5-5"), live_editor._set(effort, value="max"),
+        live_editor._set(model, value="claude-sonnet-5-6"), live_editor._set(effort, value="max"),
         ["click", _ordered_ctl("plan", "codex", **{"data-move": "up"})],
         SAVE_MIX, SETTLE,
     ])
@@ -2814,7 +2814,7 @@ def test_ordered_pool_save_preserves_overlay_and_name(tmp_path):
         "gemini": {"difficulty": "easy", "build": 25, "review": 0, "orchestrate": 0},
     }
     pools = {**saved["pools"], "plan": [
-        saved["pools"]["plan"][1], {"harness": "claude", "model": "claude-sonnet-5-5", "effort": "max"},
+        saved["pools"]["plan"][1], {"harness": "claude", "model": "claude-sonnet-5-6", "effort": "max"},
     ]}
     expected = {"target": "routing", "op": "save", "expect": 1,
                 "value": shares, "pools": pools, "name": saved["name"]}
@@ -2845,13 +2845,13 @@ def test_pool_edit_rebases_onto_changed_membership_before_save(tmp_path, role, d
     assert snapshot["routing_editor"]["version"] is after["routing_editor"]["version"] is None
     model = _ordered_ctl(role, "claude", **{"data-field": "model"})
     out = _drive_mix(tmp_path / "node", snapshot, [
-        _ordered_role(role), live_editor._set(model, value="claude-sonnet-5-5"),
+        _ordered_role(role), live_editor._set(model, value="claude-sonnet-5-6"),
         *([["click", {"attr": {"data-role": role, "data-harness": "claude", "data-move": "down"}}]] if moves else []),
         ["poll", after], ["grab", "routing"], SAVE_MIX, SETTLE,
     ])
     shown = [r["harness"] for r in _parse_routing_detail(next(s["grab"] for s in out["steps"] if "grab" in s))["rows"]
              if r["model_select"]]
-    rebased = [{**c, "model": "claude-sonnet-5-5"} if c["harness"] == "claude" else c for c in _pool_of(after, role)]
+    rebased = [{**c, "model": "claude-sonnet-5-6"} if c["harness"] == "claude" else c for c in _pool_of(after, role)]
     if moves:
         rebased.reverse()
     (post,) = live_editor._posts(out)
@@ -2880,20 +2880,20 @@ def test_review_model_and_effort_save_with_shares_and_read_back(tmp_path):
     effort = _ordered_ctl("review", "claude", **{"data-field": "effort"})
     out = _drive_mix(tmp_path / "node", snapshot, [
         _ordered_role("review"), ["read", model], ["read", effort],
-        live_editor._set(model, value="claude-sonnet-5-5"), live_editor._set(effort, value="low"),
+        live_editor._set(model, value="claude-sonnet-5-6"), live_editor._set(effort, value="low"),
         ["click", {"attr": {"aria-label": "5 more in 100 for codex review"}}],
         SAVE_MIX, SETTLE,
     ])
     model_read, effort_read = live_editor._reads(out)
     assert (model_read["value"], model_read["text"]) == (
-        "claude-opus-5-5", "claude-haiku-5-5claude-opus-5-5claude-sonnet-5-5")
+        "claude-opus-5-6", "claude-haiku-5-5claude-opus-5-6claude-sonnet-5-6")
     assert (effort_read["value"], effort_read["text"]) == ("medium", "maxxhighhighmediumlow")
     shares = {
         "claude": {"difficulty": "hard", "build": 50, "review": 45, "plan": 100, "orchestrate": 100, "qa": 100},
         "codex": {"difficulty": "any", "build": 25, "review": 55, "plan": 0, "orchestrate": 0},
         "gemini": {"difficulty": "easy", "build": 25, "review": 0, "orchestrate": 0},
     }
-    review = [{"harness": "claude", "model": "claude-sonnet-5-5", "effort": "low"} if c["harness"] == "claude"
+    review = [{"harness": "claude", "model": "claude-sonnet-5-6", "effort": "low"} if c["harness"] == "claude"
               else c for c in _pool_of(snapshot, "review") if c["harness"] != "cursor"]
     pools = {**saved["pools"], "review": review}
     assert live_editor._posts(out) == [{
@@ -2913,7 +2913,7 @@ def test_review_model_and_effort_save_with_shares_and_read_back(tmp_path):
     assert (editor["version"], editor["pools"], editor["name"]) == (2, pools, saved["name"])
     assert _pool_of(updated, "review") == review
     seats = {row["harness"]: row["review"] for row in editor["rows"]}
-    assert seats["claude"]["model"] == "claude-sonnet-5-5"
+    assert seats["claude"]["model"] == "claude-sonnet-5-6"
     assert sum(seat["share"] or 0 for seat in seats.values()) == 100
     assert {h for h, s in seats.items() if s["listed"] and s["on"]} == {
         row["harness"] for row in snapshot["routing_editor"]["rows"] if row["review"]["listed"] and row["review"]["on"]}
@@ -2921,13 +2921,13 @@ def test_review_model_and_effort_save_with_shares_and_read_back(tmp_path):
         _ordered_role("review"), ["read", model], ["read", effort], ["grab", "routing"],
     ])
     assert [(r["value"], r["disabled"]) for r in live_editor._reads(reloaded)] == [
-        ("claude-sonnet-5-5", False), ("low", False)]
+        ("claude-sonnet-5-6", False), ("low", False)]
     signed_in = _parse_routing_detail(next(step["grab"] for step in reloaded["steps"] if "grab" in step))
     assert [(r["harness"], r["value"]) for r in signed_in["rows"] if r["seat"] in ("share", "fallback")] == [
         ("codex", "55%"), ("claude", "45%"), ("gemini", "0%")]
     ssr = accounts.routing_panel(accounts.routing_model(updated), "review")
     claude_ssr = re.search(r'mc-a-rt-seat-share" data-harness="claude">(.*?)</div>', ssr, re.S)
-    assert claude_ssr and ">claude-sonnet-5-5<" in claude_ssr.group(1) and ">low<" in claude_ssr.group(1)
+    assert claude_ssr and ">claude-sonnet-5-6<" in claude_ssr.group(1) and ">low<" in claude_ssr.group(1)
     ssr = _inner(accounts.main(updated), "routing")
     assert _parse_role_buttons(ssr)["review"]["summary"] == "codex 55 · claude 45"
 
@@ -2980,7 +2980,7 @@ def _apply(db, yml, body, request_id="req-2"):
 
 
 BUILD_POOL = [
-    {"harness": "claude", "model": "claude-opus-5-5", "effort": "medium"},
+    {"harness": "claude", "model": "claude-opus-5-6", "effort": "medium"},
     {"harness": "codex", "model": "gpt-6.2-astra", "effort": "high"},
     {"harness": "cursor", "model": "grok-4.7-xhigh", "effort": "high"},
 ]
@@ -2994,14 +2994,14 @@ def test_build_model_and_effort_save_with_shares_and_read_back(tmp_path):
     out = _drive_mix(tmp_path / "node", snapshot, [
         _ordered_role("build"), ["read", model], ["read", effort],
         ["read", _ordered_ctl("build", "cursor", **{"data-field": "model"})],
-        live_editor._set(model, value="claude-sonnet-5-5"), live_editor._set(effort, value="low"),
+        live_editor._set(model, value="claude-sonnet-5-6"), live_editor._set(effort, value="low"),
         live_editor._set(CLAUDE_LEAN, value="easy"),
         ["click", {"attr": {"aria-label": "5 more in 100 for cursor build"}}], ["grab", "routing"],
         SAVE_MIX, SETTLE,
     ])
     model_read, effort_read, cursor_model = live_editor._reads(out)
     assert (model_read["value"], model_read["text"]) == (
-        "claude-opus-5-5", "claude-haiku-5-5claude-opus-5-5claude-sonnet-5-5")
+        "claude-opus-5-6", "claude-haiku-5-5claude-opus-5-6claude-sonnet-5-6")
     assert (effort_read["value"], effort_read["text"]) == ("medium", "maxxhighhighmediumlow")
     assert (cursor_model["value"], cursor_model["text"]) == ("grok-4.7-xhigh", "grok-4.7-xhigh")
     drafted = _parse_routing_detail(next(step["grab"] for step in out["steps"] if "grab" in step))
@@ -3016,7 +3016,7 @@ def test_build_model_and_effort_save_with_shares_and_read_back(tmp_path):
         "cursor": {"difficulty": "any", "build": 30},
         "gemini": {"difficulty": "easy", "review": 0, "plan": 0, "orchestrate": 0},
     }
-    build = [{"harness": "claude", "model": "claude-sonnet-5-5", "effort": "low"}, BUILD_POOL[2]]
+    build = [{"harness": "claude", "model": "claude-sonnet-5-6", "effort": "low"}, BUILD_POOL[2]]
     pools = {**BUILD_SAVED["pools"], "build": build}
     assert live_editor._posts(out) == [{
         "url": "/api/settings", "method": "POST", "csrf": SIGNED_IN["csrf"],
@@ -3036,13 +3036,13 @@ def test_build_model_and_effort_save_with_shares_and_read_back(tmp_path):
         _ordered_role("build"), ["read", model], ["read", effort], ["grab", "routing"],
     ])
     assert [(r["value"], r["disabled"]) for r in live_editor._reads(reloaded)] == [
-        ("claude-sonnet-5-5", False), ("low", False)]
+        ("claude-sonnet-5-6", False), ("low", False)]
     signed_in = _parse_routing_detail(next(step["grab"] for step in reloaded["steps"] if "grab" in step))
     assert [(r["harness"], r["seat"], r["value"]) for r in signed_in["rows"]] == [
         ("claude", "share", "70%"), ("cursor", "share", "30%")]
     ssr = accounts.routing_panel(accounts.routing_model(updated), "build")
     claude_ssr = re.search(r'mc-a-rt-seat-share" data-harness="claude">(.*?)</div>', ssr, re.S)
-    assert claude_ssr and ">claude-sonnet-5-5<" in claude_ssr.group(1) and ">low<" in claude_ssr.group(1)
+    assert claude_ssr and ">claude-sonnet-5-6<" in claude_ssr.group(1) and ">low<" in claude_ssr.group(1)
 
 
 @needs_node
@@ -3114,10 +3114,10 @@ def test_review_pool_edit_rebases_onto_reordered_tracked_pool(tmp_path):
         c["harness"] for c in _pool_of(snapshot, "review")][1::-1]
     model = _ordered_ctl("review", "claude", **{"data-field": "model"})
     out = _drive_mix(tmp_path / "node", snapshot, [
-        _ordered_role("review"), live_editor._set(model, value="claude-sonnet-5-5"),
+        _ordered_role("review"), live_editor._set(model, value="claude-sonnet-5-6"),
         ["poll", after], ["grab", "routing"], SAVE_MIX, SETTLE,
     ])
-    rebased = [{**c, "model": "claude-sonnet-5-5"} if c["harness"] == "claude" else c
+    rebased = [{**c, "model": "claude-sonnet-5-6"} if c["harness"] == "claude" else c
                for c in _pool_of(after, "review")]
     (post,) = live_editor._posts(out)
     assert post["body"]["pools"] == {"review": rebased}
@@ -3288,7 +3288,7 @@ def test_pool_edit_that_cannot_rebase_is_discarded_not_saved(tmp_path, role, mut
     assert snapshot["routing_editor"]["version"] is after["routing_editor"]["version"] is None
     model = _ordered_ctl(role, "claude", **{"data-field": "model"})
     out = _drive_mix(tmp_path / "node", snapshot, [
-        _ordered_role(role), live_editor._set(model, value="claude-sonnet-5-5"),
+        _ordered_role(role), live_editor._set(model, value="claude-sonnet-5-6"),
         *([["click", {"attr": {"data-role": role, "data-harness": move, "data-move": "up"}}]] if move else []),
         ["poll", after], ["grab", "routing"], READ_STATUS, ["read", live_editor.SAVE], SAVE_MIX, SETTLE,
     ])
@@ -3675,7 +3675,7 @@ def test_ordered_add_save_matches_request_and_reads_back(tmp_path):
         SAVE_MIX, SETTLE,
     ])
     plan = [
-        {"harness": "claude", "model": "claude-opus-5-5", "effort": "high"},
+        {"harness": "claude", "model": "claude-opus-5-6", "effort": "high"},
         {"harness": "codex", "model": "gpt-6.2-astra", "effort": "high"},
         {"harness": "cursor", "model": "grok-4.7-xhigh", "effort": "low"},
         {"harness": "gemini", "model": "gemini-4-neon", "effort": "high"},
@@ -3788,7 +3788,7 @@ def test_review_add_survives_a_dirty_poll(tmp_path, saved, poll, bump):
     later["generated_at_epoch"] += 5
     review = next(r for r in later["routing"]["roles"] if r["role"] == "review")
     if poll == "changed":
-        review["candidates"][1]["model"] = "claude-sonnet-5-5"
+        review["candidates"][1]["model"] = "claude-sonnet-5-6"
         if not saved:
             seats = {row["harness"]: row["review"] for row in later["routing_editor"]["rows"]}
             seats["codex"]["share"], seats["claude"]["share"] = 40, 60
@@ -3804,7 +3804,7 @@ def test_review_add_survives_a_dirty_poll(tmp_path, saved, poll, bump):
     assert (_parse_routing_detail(after)["buttons"]["review"]["summary"]
             == _parse_routing_detail(before)["buttons"]["review"]["summary"])
     claude = next(r for r in rows_after if r["harness"] == "claude")
-    assert claude["model_select"]["value"] == ("claude-sonnet-5-5" if poll == "changed" else "claude-opus-5-5")
+    assert claude["model_select"]["value"] == ("claude-sonnet-5-6" if poll == "changed" else "claude-opus-5-6")
     (save,) = live_editor._reads(out)
     assert not save["disabled"]
 
@@ -4045,9 +4045,9 @@ def test_build_add_survives_a_dirty_poll(tmp_path, saved, poll, bump):
             if role["role"].split(":")[0] == "build":
                 for cand in role["candidates"]:
                     if cand["harness"] == "claude":
-                        cand["model"] = "claude-sonnet-5-5"
+                        cand["model"] = "claude-sonnet-5-6"
         seats = {row["harness"]: row["build"] for row in later["routing_editor"]["rows"]}
-        seats["claude"]["model"] = "claude-sonnet-5-5"
+        seats["claude"]["model"] = "claude-sonnet-5-6"
         if not saved:
             seats["claude"]["share"], seats["codex"]["share"] = 40, 35
     out = _drive_mix(tmp_path / "node", snapshot, [
@@ -4064,7 +4064,7 @@ def test_build_add_survives_a_dirty_poll(tmp_path, saved, poll, bump):
     assert (_parse_routing_detail(after)["buttons"]["build"]["summary"]
             == _parse_routing_detail(before)["buttons"]["build"]["summary"])
     claude = _row_of(after, "claude")
-    assert claude["model_select"]["value"] == ("claude-sonnet-5-5" if poll == "changed" else "claude-opus-5-5")
+    assert claude["model_select"]["value"] == ("claude-sonnet-5-6" if poll == "changed" else "claude-opus-5-6")
     (save,) = live_editor._reads(out)
     assert not save["disabled"]
 
@@ -6495,7 +6495,7 @@ def test_catalog_model_removal_blocks_in_use_and_removes_unused(tmp_path):
     yml = live_editor._yml(tmp_path)
     routing_settings.add_model(db, "claude", "claude-unused-test")
     snapshot = live_editor.routing_snapshot(db, log, yml)
-    in_use_btn = {"attr": {"data-op": "remove-model", "data-harness": "claude", "data-model": "claude-opus-5-5"}}
+    in_use_btn = {"attr": {"data-op": "remove-model", "data-harness": "claude", "data-model": "claude-opus-5-6"}}
     unused_btn = {"attr": {"data-op": "remove-model", "data-harness": "claude", "data-model": "claude-unused-test"}}
     applied = live_editor._with_results(snapshot, live_editor._result_row(
         "remove-req", op="remove-model", previous="defaults", new="defaults"))

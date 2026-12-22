@@ -81,6 +81,91 @@ def test_test_isolation_guard_present() -> None:
     assert inv.check_test_isolation(ROOT) == []
 
 
+def test_git_maintenance_disable_holds_for_repo() -> None:
+    assert inv.check_git_maintenance_disabled(ROOT) == []
+
+
+def test_git_config_list_omits_suite_maintenance_keys(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    listed = subprocess.check_output(
+        ["git", "config", "--name-only", "--list"], cwd=tmp_path, text=True,
+    ).splitlines()
+    assert "maintenance" + ".auto" not in listed
+    assert "gc.auto" not in listed
+
+
+def _system_git() -> str:
+    return subprocess.run(["sh", "-c", "command -v git"], capture_output=True, text=True,
+                          env={"PATH": "/usr/local/bin:/usr/bin:/bin"}).stdout.strip()
+
+
+def test_git_commands_except_config_disable_auto_maintenance(tmp_path: Path) -> None:
+    from conftest import git_with_maintenance_off
+
+    rewritten = git_with_maintenance_off([_system_git(), "commit", "-qm", "fixture"])
+    assert rewritten[1:5] == ["-c", "maintenance" + ".auto=false", "-c", "gc.auto=0"]
+    assert git_with_maintenance_off(["git", "config", "--list"]) == ["git", "config", "--list"]
+    fake = tmp_path / "git"
+    fake.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake.chmod(0o755)
+    assert git_with_maintenance_off([str(fake), "clone", "dest"]) == [str(fake), "clone", "dest"]
+    assert git_with_maintenance_off(["git", "clone", "dest"], {"PATH": str(tmp_path)}) == [
+        "git", "clone", "dest",
+    ]
+
+
+_PROBE = ["-c", "alias.probe=!echo \"$(git config --get gc.auto)\"; echo \"$GIT_CONFIG_PARAMETERS\"",
+          "probe"]
+
+
+def _probe(argv: list[str], **kwargs) -> tuple[str, int]:
+    out = subprocess.run([*argv, *_PROBE], capture_output=True, text=True, **kwargs).stdout
+    return out.split("\n", 1)[0], out.count("'gc.auto'")
+
+
+def test_every_route_to_the_real_git_disables_auto_maintenance_once(tmp_path: Path) -> None:
+    real = _system_git()
+    routes = {
+        "bare": (["git"], {}),
+        "absolute": ([real], {}),
+        "stripped PATH": (["git"], {"env": {"PATH": os.path.dirname(real)}}),
+        "no PATH": (["git"], {"env": {}}),
+        "shell": (["sh", "-c", 'git "$@"', "sh"], {}),
+    }
+    seen = {name: _probe(argv, cwd=tmp_path, **kwargs) for name, (argv, kwargs) in routes.items()}
+    assert seen == dict.fromkeys(routes, ("0", 1))
+
+
+def test_git_auto_maintenance_fixture_runs_git_as_written(
+    tmp_path: Path, git_auto_maintenance: None,
+) -> None:
+    assert _probe(["git"], cwd=tmp_path) == ("", 0)
+    assert _probe(["sh", "-c", 'git "$@"', "sh"], cwd=tmp_path) == ("", 0)
+
+
+def test_suite_git_guard_leaves_non_git_popen_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    assert subprocess.run(["true"]).returncode == 0
+    assert subprocess.run(Path("/bin/true")).returncode == 0
+
+
+def test_git_maintenance_lint_catches_a_local_patch(tmp_path: Path) -> None:
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "conftest.py").write_text("ORCH_DB = 1\n", encoding="utf-8")
+    token = "maintenance" + ".auto"
+    (tests / "test_cleanup.py").write_text(
+        f'subprocess.run(["git", "-c", "{token}=false", "commit"])\n',
+        encoding="utf-8",
+    )
+    errors = inv.check_git_maintenance_disabled(tmp_path)
+    joined = "\n".join(errors)
+    assert "tests/conftest.py: disable git auto-maintenance" in joined
+    assert "tests/test_cleanup.py: git auto-maintenance is already disabled" in joined
+
+
 def test_handoff_and_route_request_contracts_are_frozen() -> None:
     assert inv.check_handoff_and_route_contract(ROOT) == []
 

@@ -8206,7 +8206,7 @@ def test_gemini_trial_worker_reconstructs_mid_attempt(
     assert diagnose(_saved_startup(lab, row)).stage == stage
 
 
-_MIXED_TICKETS = {"cursor-cloud": "1", GEMINI_TRIAL: "2", "claude-cloud": "3"}
+_MIXED_TICKETS = {"cursor-cloud": "1", GEMINI_TRIAL: "3", "claude-cloud": "2"}
 
 
 def _mixed_record(tmp_path: Path, runner: str, **selected: object) -> dict:
@@ -8243,7 +8243,7 @@ def _assigned_job(lab: Lab, job_id: str) -> dict:
     ("_qa_runner_backend", "runner", "selected", "expected"),
     [
         ("cursor-cloud", "cursor-cloud", {}, ("web", "grok-4.7-xhigh", (("effort", "high"),))),
-        ("claude-cloud", "claude-cloud", {"environment": "full-stack"}, ("full-stack", "claude-opus-5-5", ())),
+        ("claude-cloud", "claude-cloud", {"environment": "full-stack"}, ("full-stack", "claude-opus-5-6", ())),
         ("fake", GEMINI_TRIAL, {}, ("ci", NEON_LOW, ())),
     ],
     indirect=["_qa_runner_backend"],
@@ -8384,7 +8384,7 @@ def test_activate_1_rebuilt_worker_keeps_mixed_assignment(tmp_path: Path, case: 
     ("configured", "ticket", "runner", "expected"),
     [
         ("claude-cloud", "1", "cursor-cloud", ("web", "grok-4.7-xhigh", (("effort", "high"),))),
-        ("cursor-cloud", "6", "claude-cloud", ("ci", "claude-opus-5-5", ())),
+        ("cursor-cloud", "8", "claude-cloud", ("ci", "claude-opus-5-6", ())),
     ],
     ids=["cursor-on-claude-project", "claude-on-cursor-project"],
 )
@@ -8454,11 +8454,11 @@ def test_activate_1_mixed_record_keeps_trial_behind_approval(
         mix=QaMix(7, (("claude-cloud", "ci"), ("cursor-cloud", "web"), ("gemini-cloud", "ci"))),
     )
     record = resolve_activation(
-        repo=REPO, ticket="3", qa=qa, saved_mix=save_mix(tmp_path / "mix.db"), opt_in=MIXED_OPT_IN,
+        repo=REPO, ticket="2", qa=qa, saved_mix=save_mix(tmp_path / "mix.db"), opt_in=MIXED_OPT_IN,
         readiness=QUALIFIED, readers=READERS, workers=WORKERS, now=MIXED_NOW,
     ).assignment_record
     assert record is not None and record["selected"]["runner"] == GEMINI_TRIAL
-    job_id = _enqueue_assigned(lab, "3", GEMINI_TRIAL, "claude-cloud", model=NEON_LOW)
+    job_id = _enqueue_assigned(lab, "2", GEMINI_TRIAL, "claude-cloud", model=NEON_LOW)
     _set_assignment(lab, job_id, record)
     lab.tick(3)
 
@@ -10274,18 +10274,18 @@ def test_unresolved_cursor_hold_covers_a_retry_claimed_on_the_backup(tmp_path: P
 def test_an_interrupted_hold_check_never_resubmits_after_restart(tmp_path: Path, cancel: bool) -> None:
     lab = _ordered_lab(tmp_path)
     opener, _ = _unresolved_first_run(lab, tmp_path)
-    check = qa_cloud._unresolved_cursor_launch
+    check = qa_cloud._unresolved_prior_launch
 
     def crash(*_args: Any) -> bool:
         raise _Crash("worker died inside the hold check")
 
     retry = lab.enqueue(ids=1, runner=ORDERED_PRIMARY, run_id="run-784-retry")
-    qa_cloud._unresolved_cursor_launch = crash  # type: ignore[assignment]
+    qa_cloud._unresolved_prior_launch = crash  # type: ignore[assignment]
     try:
         with pytest.raises(_Crash):
             lab.tick()
     finally:
-        qa_cloud._unresolved_cursor_launch = check  # type: ignore[assignment]
+        qa_cloud._unresolved_prior_launch = check  # type: ignore[assignment]
     assert lab.run.rows("SELECT state, launch_called_at FROM qa_lanes WHERE job_id = ?", retry) == [
         ("launching", None)
     ]

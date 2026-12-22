@@ -80,12 +80,63 @@ controls and checkout boundaries, distinguish `preflight`,
 `uncertain-acceptance`, `hosted-completion` and `confirmed-remote-stop`,
 enforce reconciliation before further action without duplicate sends or retries,
 and reconcile transport-bound execution, settled included-only billing and
-retained browser proof for that same run. Legacy automation packets remain
+retained browser proof for that same run. Each direct CLI
+snapshot must separately confirm that overages, paid credit use and automatic
+top-ups are blocked on the same account. Legacy automation packets remain
 readable as `automation` without upgrading to direct-CLI proof, and the
 [offline tests](../tests/test_qa_cursor_subscription.py) keep a verified pilot
 separate from automatic cutover, production authorization and model judgment.
 
+Temporary spending blocks require both the provider cutoff (`spend_blocked_until`
+in Unix seconds) and a confirmed upper bound on time through final billing
+(`max_billable_seconds`). Omit both only for durable blocks. A local timeout
+does not establish a hosted billing bound. All three spending checks still
+apply. The [planner](../lib/qa_runners/grok_cli_plan.py) reserves the full
+interval. The [sender](../lib/qa_runners/grok_cli_send.py) checks again before
+submission and can still [recognize an existing run](../tests/test_qa_grok_cli_send.py)
+after its start window closes.
+
+For [production proof verification](../lib/qa_runners/grok_cli.py), the included bill
+and privately retained evidence must name the same control attempt as the
+served-model receipt. Neither may predate that attempt. The
+[offline tests](../tests/test_qa_grok_cli_worker.py) exercise simultaneous
+controls on one revision. Recovery and cancellation can use separate controls.
+
+The [offline revision check](../lib/qa_runners/grok_cli_qualification.py)
+can prepare a different published head with a new lane ID. It requires a
+separately authorized, unrevoked control and fresh selection under the same
+login, subscription, repository, base branch, environment, CLI, policy and
+model settings. Only the observation timestamp can change in a refreshed
+[subscription snapshot](../lib/qa_runners/grok_cli_accounts.py).
+The [two-revision tests](../tests/test_qa_grok_cli_revision.py) verify that
+the new plan receives no earlier pass, bill or evidence.
+
+The [transport](../lib/qa_runners/grok_cli.py) can submit that revision when its
+operator supplies the control and its authority separately. Lane, pull request
+and opt-in data never supply them. Just before the send it checks the control,
+login, subscription, quota and checkout again, and refuses if the authorization
+or any dated evidence expired during those checks. It also requires a complete
+listing without the new attempt. The installed CLI must still offer the exact
+cancellation command the control proved. A refused check leaves no receipt. A
+saved receipt is adopted or reconciled after a restart, never sent again. Without a control, the transport still needs
+proofs from the exact revision. This path grants no live opt-in.
+
+## Claude QA account availability
+
+The [worker](../lib/qa_cloud.py) checks sign-in and pause state for the
+configured Claude environment before claiming fresh pooled work or moving
+a lane to that pool. If every member is signed out or paused, the job can
+wait for the next poll. A worker recovering an existing launch still consults
+the runner for its receipt. [Queue tests](../tests/test_qa_claude_pool_wait.py)
+cover account recovery, fallback and adoption after restart.
+
 ## Grok CLI checkout inspection
+
+On Linux, Grok 2.0.25 can print a required `<ID>` with no description in
+`cloud get --help`. The [help adapter](../lib/qa_runners/grok_cli_help.py)
+accepts that row only in the matching get screen. A parsed screen grants no
+launch permission. The [regression tests](../tests/test_qa_grok_cli_help.py)
+check the capability set and reject missing, extra or repeated arguments.
 
 The [launch planner](../lib/qa_runners/grok_cli_plan.py) accepts a clean
 linked worktree on a published disposable branch. It refuses indexed gitlinks
@@ -111,8 +162,27 @@ login, so a second registration of the same login adds no capacity and cannot
 stand in when the first fails. Each survivor needs a valid account state from
 the reader: a missing, malformed, paused, signed-out or exhausted state
 excludes it, with no healthy default. Spend-unprotected proofs fail binding.
-Survivors that plan cleanly rank by the account pool's headroom order. The
-result reports only exclusion codes and counts.
+Survivors that plan cleanly rank by the account pool's headroom order, after
+the account on the lane's saved send receipt. The
+[transport tests](../tests/test_qa_grok_cli_worker.py) recover a run after its
+own load lowers that account's rank. The result reports only exclusion codes
+and counts.
+
+The [account selector](../lib/qa_runners/grok_cli_accounts.py) accepts
+`whoami_gate(read)` as a post-gate. Use a fresh response for the exact profile
+at selection and again immediately before sending. The
+[account tests](../tests/test_qa_grok_cli_accounts.py) cover a zero exit with
+a signed-out status, a changed directory and a healthy second account. A
+positive status alone cannot establish identity or spending protection.
+
+For the [registered worker](../lib/qa_runners/cursor_cloud.py), call
+`subscription_inputs(opt_in, read_status)` for each new selection. This returns
+a copy of the production inputs with the dispatcher's live account reader
+in place of any supplied scores. An eligible account also needs a fresh
+response from its original CLI profile. The [worker tests](../tests/test_qa_cursor_worker_accounts.py)
+show that a signed-out first choice can yield to a healthy sibling, and that
+a new quota hold takes effect on the next read. Selection alone cannot send
+a job or move an accepted attempt to another login.
 
 ## Grok CLI run state
 
@@ -124,6 +194,17 @@ failure points. A failed file sync or replacement leaves the previous bytes
 intact. If the directory sync fails after replacement, the new bytes are
 visible but may not survive a crash.
 
+For a known 2.0.25 attempt, the [read-only observer](../lib/qa_runners/grok_cli_observer.py)
+checks the worker profile and independent launch binding against the saved run.
+Supply the original [measured directory identities](../lib/qa_runners/grok_cli_accounts.py)
+and explicit Grok home. Reconfirm the login separately, since an account can
+change within an unchanged directory. The observer reads one flat get reply and up to 20 list rows across all statuses, then
+[checks the identifiers and status](../lib/qa_runners/grok_cli_records.py).
+A match can confirm termination only. A missing row leaves the run unresolved.
+The [offline replays](../tests/test_qa_grok_cli_observer.py) cover restarts and
+receipt replacement during either read. No result permits a resend or proves
+billing, QA success or cancellation.
+
 ## Cursor QA metered API launch refusal
 
 The [registered Cursor runner](../lib/qa_runners/cursor_cloud.py) refuses new
@@ -134,8 +215,11 @@ approved alternative or reporting an unserved route. If all routes are
 unavailable, work stays queued. Separate opt-in tools remain unchanged.
 
 Keep the original REST transport and receipts available. After restart the
-worker adopts completed launch receipts and can observe and stop existing
-agents. A pending or unreadable receipt blocks the lane as `launch-unresolved`
+worker adopts only a completed REST receipt for the same lane. Both transports
+can return a `bc-` identifier and an HTTPS URL. The [restart tests](../tests/test_qa_cursor_cloud.py)
+cover personal CLI receipts, mismatched lanes and ambiguous records. The REST
+runner must leave those attempts unresolved without polling, stopping or
+resubmitting them. A pending or unreadable receipt blocks the lane as `launch-unresolved`
 without retry or fallback. Preserve it for reconciliation.
 
 To check the rollout without starting work, record the worker cutover time in
@@ -155,6 +239,30 @@ For naturally arriving work, check `job_events` for `launch-outage` in
 `qa-runner-moved` or `qa-unserved` and `cursor-cloud:RunnerOutage` on Cursor
 requeues. A `UsageLimit` from a new Cursor launch or a fresh receipt warrants
 investigation. Missing snapshots or receipt history leave the count unverified.
+
+## Reconcile an uncertain Claude Cloud launch
+
+When the CLI times out awaiting output or a launch drops after SSH connects, Claude Cloud
+may have accepted the session. The [worker](../lib/qa_cloud.py) closes that lane
+as `launch-unresolved` on `claude-cloud`, keeps its `launch_called_at` and reports
+BLOCKED. It does not infer a stop. The [adapter](../lib/qa_runners/claude_cloud.py)
+and its SSH helper write a `.submitting` marker before each CLI call. After a
+restart, a saved receipt is adopted; a marker without one stays unresolved and is
+never sent again. A replay that fails before the helper can check stays unresolved
+too. Examples are a lock, marker or configuration error, a lane the worker cannot
+rebuild and a runner removed since the send. Until the original job's timeout after that launch, a retry for
+the same repo, ticket, head and arm closes as `launch-unresolved:prior` on any
+runner. A cancelled lane whose launch stays unresolved closes at that timeout too.
+Git preparation timeouts still use normal fallback and requeue. The [offline tests](../tests/test_qa_claude_launch_uncertain.py)
+cover the hold, restarts and isolation.
+
+To list launches that need reconciling, run this on a read-only SQLite snapshot:
+
+```sql
+SELECT runner, job_id, lane_no, launch_called_at FROM qa_lanes
+WHERE reason LIKE 'launch-unresolved:%' AND launch_called_at IS NOT NULL
+ORDER BY launch_called_at;
+```
 
 ## Diagnose QA setup readiness and recover
 
@@ -226,7 +334,10 @@ explicit requirement to sign in to claude.ai. Check that the selected profile
 (`CLAUDE_CONFIG_DIR` for the lane’s environment) is signed in on the matching
 host as the QA OS user. The attempt remains `possibly-submitted`. Check for an
 existing session before considering another launch. This diagnosis grants no
-automatic retry or fallback.
+automatic retry or fallback. For a pooled SSH launch the
+[helper](../lib/qa_runners/_claude_cloud_exec.py) records whether the CLI
+exited on the first account. A sign-in refusal after a usage limit stays
+generic, as covered by the [pool tests](../tests/test_qa_claude_cloud.py).
 
 Factory never accepts a Claude workspace trust prompt automatically; it ends the
 PTY and fails closed with `workspace-refused`. Only the authorized host
@@ -240,15 +351,47 @@ or automated trust action.
 
 - `machines.yml` and `machines.local.yml` disagree on `orch_host`, user, or
   `workdir_root`, or contain placeholders.
-- A pooled `ORCH_QA_CLAUDE_ENVIRONMENTS` entry has multiple accounts and you
-  cannot confirm which profile hit the refusal (a trust prompt after usage-limit
-  failover is intentionally classified `unknown`, not `workspace-refused`).
+- A pooled `ORCH_QA_CLAUDE_ENVIRONMENTS` entry has multiple accounts and
+  `refused-profile` below prints `unknown` for the refused attempt. A trust
+  prompt after usage-limit failover is intentionally classified `unknown`, not
+  `workspace-refused`. Never infer the profile from list order or a new ranking.
 - The checkout path is missing, a symlink, overlaps a protected host directory,
   or has an unexpected `origin` URL or branch.
 - The readout reports `binding=changed` or `binding=unknown`, `pause=unknown`
   (`no-history` or `window-overwritten`), or any `unavailable` reader.
 - `qa-cloud.env` or `orch.local.yml` changed without a worker restart (the
   running worker loads them once at startup).
+
+#### Identify the refused profile in a pool
+
+With `ORCH_QA_CLAUDE_POOL_OBSERVATION=1`, a workspace refusal on the first
+attempted account leaves a mode-`0600` record of keyed digests under
+`<ORCH_QA_CLAUDE_WORK_ROOT>/refusals/` on the QA worker host, including for SSH
+launches. With observation off nothing is recorded or resolved.
+
+1. On the worker host, as the worker's own OS user and from its deployed factory
+   checkout, run the following with the refused attempt's `lane_id` from
+   `qa_lanes`, and the repo, base branch and `qa.claude_cloud.environment` from
+   trusted `factory.md`:
+
+   ```sh
+   python3 -m lib.qa_env --optional-env ~/.config/factory/orch-poll.env exec -- \
+     python3 -W ignore -m lib.qa_runners.claude_cloud refused-profile \
+     --lane LANE_ID --repo owner/repo --base main --environment ENVIRONMENT
+   ```
+
+   It reads the checkout's `machines.yml` with its local overlay, as the worker
+   does. Pass `--machines PATH` for another file.
+2. If it prints an account ID, find that account's `target` in
+   `ORCH_QA_CLAUDE_ENVIRONMENTS` and follow the attended trust procedure above
+   for that profile and checkout only.
+3. If it prints `unknown` (exit 1), stop. The record is missing or conflicting,
+   the attempt has a session, or the pool, profile, host or checkout changed.
+
+Keep the output on the host terminal. Never paste it into GitHub, logs or the
+dashboard. The command reads local files only and starts no launch or trust
+action. The [pool tests](../tests/test_qa_claude_cloud.py) cover local and SSH
+launches and each `unknown` case.
 
 ### Usage refusal: wait for a confirmed reset vs owner spending decision
 
@@ -295,7 +438,10 @@ the slow-lane triage table below rather than repeating setup or trust recovery.
 
 Open the ticket card to see the [newest running or queued primary QA run](../tests/test_dashboard_ticket_view.py)
 on the current head. A running or queued non-QA job takes precedence.
-Use the run strip to inspect an earlier report. Polling keeps that selection.
+Use the run strip to inspect an earlier report. On a phone, open the
+[runs menu](../tests/test_dashboard_qa_run_phone.py) beside the ticket breadcrumb.
+Choose by state when two runs share a round. Polling keeps that selection.
+Tap the ticket breadcrumb to return to the active run.
 
 | Observed fact | Check next |
 | --- | --- |

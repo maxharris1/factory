@@ -4337,6 +4337,24 @@ def test_pool_member_label_names_only_the_accepting_member(tmp_path: Path, kind:
 
 @pytest.mark.parametrize("kind", ["local", "remote"])
 @pytest.mark.parametrize("limited", [False, True], ids=["first", "after-limit"])
+def test_pooled_signin_refusal_preserves_attempt_history(tmp_path: Path, kind: str, limited: bool) -> None:
+    a, b = tmp_path / "a", tmp_path / "b"
+    runner, state = _observing_runner(tmp_path, kind, _pool(acct_a=a, acct_b=b))
+    (state / "mode.json").write_text(json.dumps({
+        "limited_config_dirs": [str(a)] if limited else [],
+        "launch_error": {"text": "Cloud sessions require a claude.ai sign-in"},
+    }))
+    with pytest.raises(LaunchFailed) as caught:
+        runner.launch(_lane(environment="qa-pool"))
+    assert _launch_accounts(state) == ([str(a), str(b)] if limited else [str(a)])
+    failure = claude_cloud.launch_failure_class(caught.value)
+    assert failure == ("cli-rejected" if limited else "signin-refused")
+    assert LAUNCH_FAILURE_PHASE[failure] == "possibly-submitted"
+    assert claude_cloud.project_setup_failure(caught.value) is None
+
+
+@pytest.mark.parametrize("kind", ["local", "remote"])
+@pytest.mark.parametrize("limited", [False, True], ids=["first", "after-limit"])
 def test_pooled_trust_prompt_attribution(tmp_path: Path, kind: str, limited: bool) -> None:
     a, b = tmp_path / "a", tmp_path / "b"
     runner, state = _observing_runner(tmp_path, kind, _pool(acct_a=a, acct_b=b))
@@ -4881,3 +4899,299 @@ def test_launch_failure_class_never_claims_pre_invocation_after_the_provider_ran
     assert len(_calls(state)) == 1
     failure = claude_cloud.launch_failure_class(caught.value)
     assert LAUNCH_FAILURE_PHASE[failure] != "pre-invocation"
+
+
+def _refusing_runner(
+    tmp_path: Path, kind: str, *, prefix: str = "syn",
+) -> tuple[ClaudeCloudRunner, Path, tuple[Path, Path]]:
+    a, b = tmp_path / f"{prefix}-dir-a", tmp_path / f"{prefix}-dir-b"
+    pool = _pool(**{f"{prefix}_a": a, f"{prefix}_b": b})
+    states = _states(**{f"{prefix}_a": B_FIRST["syn_a"], f"{prefix}_b": B_FIRST["syn_b"]})
+    runner, state = _observing_runner(tmp_path, kind, pool, states)
+    _refuse_workspace(state)
+    return runner, state, (a, b)
+
+
+def _refuse_workspace(state: Path, *limited: Path) -> None:
+    mode = {"limited_config_dirs": [str(path) for path in limited], "launch_error": {"text": PACKED_TRUST_PROMPT}}
+    (state / "mode.json").write_text(json.dumps(mode), encoding="utf-8")
+
+
+def _refuse(runner: ClaudeCloudRunner, lane_id: str = "lane-1", expected: str | None = "workspace-refused") -> LaunchFailed:
+    with pytest.raises(LaunchFailed, match="workspace trust") as caught:
+        _fresh(runner).launch(_lane(lane_id, environment="qa-pool"))
+    assert claude_cloud.project_setup_failure(caught.value) == expected
+    return caught.value
+
+
+def _refused_profile(runner: ClaudeCloudRunner, lane_id: str = "lane-1", **changed: str) -> str | None:
+    asked = {"repo": "acme/widgets", "base_ref": "main", "environment": "qa-pool", **changed}
+    return _fresh(runner).refused_profile(lane_id, **asked)
+
+
+@pytest.mark.parametrize("kind", ["local", "remote"])
+def test_refused_profile_names_the_attempted_member_after_restart(tmp_path: Path, kind: str) -> None:
+    runner, state, (_, b) = _refusing_runner(tmp_path, kind)
+    _refuse(runner)
+    assert _launch_accounts(state) == [str(b)]
+
+    def reranked(_accounts: Sequence[str]) -> Mapping[str, AccountState]:
+        raise AssertionError("the diagnostic must not read the ranking")
+
+    runner._account_states = reranked
+    assert _refused_profile(runner) == "syn-b"
+    pool = runner.config.environments["qa-pool"]
+    runner.config = replace(runner.config, environments={"qa-pool": tuple(reversed(pool))})
+    assert _refused_profile(runner) == "syn-b"
+
+    runner._account_states = _states(**B_FIRST)
+    _refuse(runner)
+    assert _refused_profile(runner) == "syn-b"
+
+
+def _refused_profile_args(machines: Path, lane_id: str) -> list[str]:
+    return [
+        "refused-profile", "--lane", lane_id, "--repo", "acme/widgets", "--base", "main",
+        "--environment", "qa-pool", "--machines", str(machines),
+    ]
+
+
+def _observing_env(work_root: Path, dirs: tuple[Path, Path]) -> dict[str, str]:
+    pool = [{"account": name, "target": str(path)} for name, path in zip(("syn-a", "syn-b"), dirs)]
+    return {
+        WORK_ROOT_ENV: str(work_root),
+        claude_cloud.POOL_OBSERVATION_ENV: "1",
+        ENVIRONMENTS_ENV: json.dumps({"qa-pool": pool}),
+    }
+
+
+def test_refused_profile_operator_command(tmp_path: Path) -> None:
+    runner, _, dirs = _refusing_runner(tmp_path, "local")
+    _refuse(runner)
+    _local_machines(tmp_path)
+    machines, env_file = tmp_path / "machines.yml", tmp_path / "qa-cloud.env"
+    values = _observing_env(tmp_path / "work", dirs)
+    env_file.write_text("".join(f"{name}={value}\n" for name, value in values.items()), encoding="utf-8")
+    env_file.chmod(0o600)
+
+    def ask(lane_id: str) -> tuple[int, str, str]:
+        proc = subprocess.run(
+            [
+                sys.executable, "-m", "lib.qa_env", "exec", "--env-file", str(env_file), "--",
+                sys.executable, "-W", "ignore", "-m", "lib.qa_runners.claude_cloud",
+                *_refused_profile_args(machines, lane_id),
+            ],
+            cwd=Path(__file__).resolve().parents[1],
+            env={"PATH": os.environ["PATH"], "HOME": str(tmp_path / "home")},
+            capture_output=True,
+            text=True,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+
+    assert ask("lane-1") == (0, "syn-b\n", "")
+    assert ask("lane-other") == (1, "unknown\n", "")
+    machines.write_text("orch_host: [", encoding="utf-8")
+    assert ask("lane-1") == (1, "unknown\n", "")
+
+
+def test_refused_profile_operator_command_resolves_the_ssh_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runner, _, dirs = _refusing_runner(tmp_path, "remote")
+    machines = tmp_path / "machines.yml"
+    text = MACHINES_PC.format(harnesses="      claude: claude-bot", alias="pc-wsl-{bot}")
+    machines.write_text(text.replace("/home/{bot}/factory-work", str(tmp_path / "bot-work")), encoding="utf-8")
+    _refuse(runner)
+    for name, value in {**_observing_env(tmp_path / "work", dirs), "HOME": str(tmp_path / "home")}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(claude_cloud.pwd, "getpwuid", lambda _uid: mock.Mock(pw_name="factory"))
+
+    assert claude_cloud.main(_refused_profile_args(machines, "lane-1")) == 0
+    assert claude_cloud.main(_refused_profile_args(machines, "lane-other")) == 1
+    _local_machines(tmp_path)
+    assert claude_cloud.main(_refused_profile_args(machines, "lane-1")) == 1
+    assert capsys.readouterr().out.split() == ["syn-b", "unknown", "unknown"]
+
+
+REFUSED_PROFILE_AMBIGUITIES = (
+    "retargeted", "unmapped", "single-target", "member-removed", "member-added", "other-repo", "other-base",
+    "other-host", "other-work-root", "key-lost", "missing", "malformed", "oversized", "symlink", "refused-on-both",
+    "refused-then-unclear", "accepted", "session-marker", "after-usage-limit", "other-attempt", "copied-record",
+)
+
+
+@pytest.mark.parametrize("kind", ["local", "remote"])
+@pytest.mark.parametrize("case", REFUSED_PROFILE_AMBIGUITIES)
+def test_refused_profile_stays_unknown_when_ambiguous(tmp_path: Path, kind: str, case: str) -> None:
+    runner, state, (a, b) = _refusing_runner(tmp_path, kind)
+    if case == "after-usage-limit":
+        _refuse_workspace(state, b)
+        _refuse(runner, expected=None)
+        assert _launch_accounts(state) == [str(b), str(a)]
+        assert _refused_profile(runner) is None
+        return
+    _refuse(runner)
+    assert _refused_profile(runner) == "syn-b"
+    [record] = (tmp_path / "work" / "refusals").iterdir()
+    lane_id, changed, environments = "lane-1", {}, None
+    if case == "retargeted":
+        environments = _pool(syn_a=a, syn_b=tmp_path / "elsewhere")
+    elif case == "unmapped":
+        environments = {}
+    elif case == "single-target":
+        environments = {"qa-pool": str(b)}
+    elif case == "member-removed":
+        environments = _pool(syn_a=a)
+    elif case == "member-added":
+        environments = _pool(syn_a=a, syn_b=b, syn_c=tmp_path / "c")
+    elif case == "other-repo":
+        changed = {"repo": "acme/gadgets"}
+    elif case == "other-base":
+        changed = {"base_ref": "dev"}
+    elif case == "other-host":
+        other = None if kind == "remote" else _bot_target(tmp_path)
+        runner._remote = lambda: other
+    elif case == "other-work-root":
+        if kind == "local":
+            shutil.copytree(tmp_path / "work", tmp_path / "moved")
+            runner.config = replace(runner.config, work_root=tmp_path / "moved")
+        else:
+            moved = replace(_bot_target(tmp_path), workdir_root=str(tmp_path / "moved"))
+            runner._remote = lambda: moved
+    elif case == "key-lost":
+        (tmp_path / "work" / "pool-observation.key").unlink()
+    elif case == "missing":
+        record.unlink()
+    elif case == "malformed":
+        record.write_text("{", encoding="utf-8")
+    elif case == "oversized":
+        record.write_text(record.read_text(encoding="utf-8") + " " * 4096, encoding="utf-8")
+    elif case == "symlink":
+        record.rename(tmp_path / "record.json")
+        record.symlink_to(tmp_path / "record.json")
+    elif case == "refused-on-both":
+        runner._account_states = _states(**A_FIRST)
+        _refuse(runner)
+        assert _launch_accounts(state) == [str(b), str(a)]
+        assert _refused_profile(runner) is None
+        runner._account_states = _states(**B_FIRST)
+        _refuse(runner)
+    elif case == "refused-then-unclear":
+        _refuse_workspace(state, b)
+        _refuse(runner, expected=None)
+    elif case in ("accepted", "session-marker"):
+        (state / "mode.json").unlink()
+        _fresh(runner).launch(_lane(environment="qa-pool"))
+        if case == "session-marker":
+            runner._lane_marker("lane-1").unlink()
+    elif case == "other-attempt":
+        lane_id = "lane-2"
+    elif case == "copied-record":
+        lane_id = "lane-2"
+        shutil.copy(record, record.with_name(claude_cloud._lane_marker_name(lane_id)))
+    if environments is not None:
+        runner.config = replace(runner.config, environments=environments)
+
+    assert _refused_profile(runner, lane_id, **changed) is None
+    if case == "key-lost":
+        assert not (tmp_path / "work" / "pool-observation.key").exists()
+
+
+@pytest.mark.parametrize("kind", ["local", "remote"])
+def test_refused_profile_respects_observation_off(tmp_path: Path, kind: str) -> None:
+    observing, _, _ = _refusing_runner(tmp_path, kind)
+    off = _fresh(observing)
+    off.config = replace(off.config, pool_observation=False)
+    _refuse(off)
+    assert _refused_profile(off) is None
+    assert not (tmp_path / "work" / "refusals").exists()
+    assert not (tmp_path / "work" / "pool-observation.key").exists()
+
+    _refuse(observing)
+    assert _refused_profile(observing) == "syn-b"
+    assert _refused_profile(off) is None
+
+
+def _host_files(work: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(work)): path.read_bytes()
+        for path in work.rglob("*")
+        if path.is_file() and path.relative_to(work).parts[0] != "checkouts"
+    }
+
+
+@pytest.mark.parametrize("kind", ["local", "remote"])
+def test_refusal_record_is_private_and_changes_nothing_else(
+    tmp_path: Path, kind: str, capfd: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    lane_id, work = "CANARY-lane-7f3e", tmp_path / "work"
+    observing, state, (_, b) = _refusing_runner(tmp_path, kind, prefix="CANARY")
+    states = observing._account_states
+    assert states is not None
+    reads: list[Sequence[str]] = []
+
+    def counted(accounts: Sequence[str]) -> Mapping[str, AccountState]:
+        reads.append(accounts)
+        return states(accounts)
+
+    observing._account_states = counted
+    off = _fresh(observing)
+    off.config = replace(off.config, pool_observation=False)
+
+    def outcome(runner: ClaudeCloudRunner) -> tuple[object, ...]:
+        exc = _refuse(runner, lane_id)
+        return type(exc), str(exc), vars(exc)
+
+    unobserved, files_before = outcome(off), _host_files(work)
+    assert outcome(observing) == unobserved
+    assert len(reads) == 2
+    assert _launch_accounts(state) == [str(b), str(b)]
+
+    files = _host_files(work)
+    name = f"refusals/{claude_cloud._lane_marker_name(lane_id)}"
+    assert files.keys() - files_before.keys() == {"pool-observation.key", name}
+    assert {path: files[path] for path in files_before} == files_before
+    assert not list((work / "lanes").glob("*.json")) and not (work / "sessions").exists()
+    assert (work / name).stat().st_mode & 0o777 == 0o600
+    record = json.loads(files[name])
+    assert record.pop("v") == 1
+    assert record.keys() == {"attempt", "scope", "member", "binding"}
+    assert all(re.fullmatch(r"[0-9a-f]{64}", value) for value in record.values())
+    out, err = capfd.readouterr()
+    for text in (files[name].decode(), out, err, caplog.text):
+        assert "CANARY" not in text and str(tmp_path) not in text
+    assert _refused_profile(observing, lane_id) == "CANARY-b"
+
+
+@pytest.mark.parametrize("kind", ["local", "remote"])
+@pytest.mark.parametrize("fault", ["blocked-directory", "disk-full", "unencodable-binding"])
+def test_failed_refusal_record_keeps_the_original_refusal(tmp_path: Path, kind: str, fault: str) -> None:
+    runner, _, (a, b) = _refusing_runner(tmp_path, kind)
+    off = _fresh(runner)
+    off.config = replace(off.config, pool_observation=False)
+    original = _refuse(off)
+    write = claude_cloud._write_json_if_absent
+
+    def disk_full(path: Path, data: Mapping[str, object]) -> bool:
+        if path.parent.name == "refusals":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return write(path, data)
+
+    if fault == "blocked-directory":
+        (tmp_path / "work" / "refusals").write_text("", encoding="utf-8")
+    elif fault == "unencodable-binding":
+        runner.config = replace(runner.config, environments=_pool(syn_a=a, syn_b=f"{b}\udcff"))
+    with mock.patch.object(claude_cloud, "_write_json_if_absent", disk_full if fault == "disk-full" else write):
+        failed = _refuse(runner)
+    assert (type(failed), str(failed), vars(failed)) == (type(original), str(original), vars(original))
+    assert _refused_profile(runner) is None
+
+
+def test_failed_conflict_record_never_leaves_the_earlier_profile(tmp_path: Path) -> None:
+    runner, _, _ = _refusing_runner(tmp_path, "local")
+    _refuse(runner)
+    assert _refused_profile(runner) == "syn-b"
+    runner._account_states = _states(**A_FIRST)
+    with mock.patch.object(claude_cloud, "_write_json_if_absent", side_effect=OSError(errno.ENOSPC, "disk full")):
+        _refuse(runner)
+    assert _refused_profile(runner) is None

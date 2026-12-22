@@ -218,6 +218,21 @@ def test_negative_capabilities() -> None:
         assert all(isinstance(value, str) for value in values)
 
 
+def test_linux_get_without_id_description() -> None:
+    clap = _clap_2_0_25_help()
+    # Linux 2.0.25 emits a whitespace-only description after the required ID.
+    prefix, options = clap.get.split("Arguments:")[0], clap.get.split("Options:", 1)[1]
+    bare = prefix + "Arguments:\n  <ID>\n          \n\nOptions:" + options
+    observed = replace(clap, get=bare)
+    expected = capability_matrix(grok_cli_2_0_25_help())
+    assert expected is not None
+    assert capability_matrix_from_help(observed) == expected
+    assert capability_matrix_from_help(replace(observed, cli_version="2.0.26")) is None
+    for row in ("", "  <OTHER>", "  <ID>\n  <ID>", "  <ID>\n  <EXTRA>", "  <ID>\n  --stdin"):
+        assert capability_matrix_from_help(replace(observed, get=bare.replace("  <ID>\n", row + "\n"))) is None
+    assert capability_matrix_from_help(replace(observed, get=bare.split("Options:")[0])) is None
+
+
 def test_legacy_screens_pass_through() -> None:
     legacy = grok_cli_2_0_25_help()
     assert capability_matrix_from_help(legacy) == capability_matrix(legacy)

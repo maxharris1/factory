@@ -7,7 +7,8 @@ environment_name is the name of the vendor's QA environment, never its contents.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol
 
@@ -69,6 +70,17 @@ def uncertain_submission(exc: RunnerOutage) -> RunnerOutage:
 
 def submission_uncertain(exc: Exception) -> bool:
     return isinstance(exc, RunnerOutage) and getattr(exc, "_submission_uncertain", False) is True
+
+
+@contextmanager
+def keeping_uncertain(may_have_sent: bool) -> Iterator[None]:
+    """A failure in this block cannot rule out a session that an earlier send may have started."""
+    try:
+        yield
+    except Exception as exc:
+        if not may_have_sent or submission_uncertain(exc):
+            raise
+        raise uncertain_submission(RunnerOutage(str(exc) or type(exc).__name__)) from None
 
 
 class UsageLimit(LaunchError):

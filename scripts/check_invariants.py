@@ -254,6 +254,29 @@ def check_test_isolation(root: Path = ROOT) -> list[str]:
     return []
 
 
+def check_git_maintenance_disabled(root: Path = ROOT) -> list[str]:
+    """Suite-owned git maintenance disable; local test patches recreate the race."""
+    errors: list[str] = []
+    conftest = root / "tests" / "conftest.py"
+    text = conftest.read_text(encoding="utf-8") if conftest.is_file() else ""
+    if "maintenance.auto" not in text or "gc.auto" not in text:
+        errors.append(
+            "tests/conftest.py: disable git auto-maintenance for the suite; "
+            "a commit otherwise starts maintenance that races tests"
+        )
+    tests = root / "tests"
+    if tests.is_dir():
+        for path in sorted(tests.rglob("*.py")):
+            if path == conftest:
+                continue
+            if "maintenance.auto" in path.read_text(encoding="utf-8"):
+                rel = path.relative_to(root).as_posix()
+                errors.append(
+                    f"{rel}: git auto-maintenance is already disabled in tests/conftest.py"
+                )
+    return errors
+
+
 def check_handoff_and_route_contract(root: Path = ROOT) -> list[str]:
     """Freeze RouteRequest required fields and orch:v1 KEYS via AST inspection."""
     errors: list[str] = []
@@ -1618,6 +1641,7 @@ def run_all(root: Path = ROOT, *, check_prose: bool = False) -> list[str]:
     errors.extend(check_dispatch_isolation(root, cache=cache))
     errors.extend(check_no_secret_literals(root))
     errors.extend(check_test_isolation(root))
+    errors.extend(check_git_maintenance_disabled(root))
     errors.extend(check_handoff_and_route_contract(root))
     errors.extend(check_trust_prompt_detector(root, cache=cache))
     errors.extend(check_dashboard_node_harness(root, cache=cache))

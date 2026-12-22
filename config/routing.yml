@@ -30,7 +30,7 @@ shares:
 roles:
   orchestrate:
     - harness: claude
-      model: claude-opus-5-5
+      model: claude-opus-5-6
       effort: medium
     - harness: gemini
       model: gemini-4-neon
@@ -41,7 +41,7 @@ roles:
 
   plan:
     - harness: claude
-      model: claude-opus-5-5
+      model: claude-opus-5-6
       effort: high
     - harness: codex
       model: gpt-6.2-astra
@@ -52,7 +52,7 @@ roles:
 
   plan:light:
     - harness: claude
-      model: claude-opus-5-5
+      model: claude-opus-5-6
       effort: medium
     - harness: codex
       model: gpt-6.2-astra
@@ -63,7 +63,7 @@ roles:
 
   build:
     - harness: claude
-      model: claude-opus-5-5
+      model: claude-opus-5-6
       effort: medium
     - harness: codex
       model: gpt-6.2-astra
@@ -77,7 +77,7 @@ roles:
 
   build:feature:
     - harness: claude
-      model: claude-opus-5-5
+      model: claude-opus-5-6
       effort: medium
     - harness: codex
       model: gpt-6.2-astra
@@ -88,7 +88,7 @@ roles:
 
   build:bug:
     - harness: claude
-      model: claude-opus-5-5
+      model: claude-opus-5-6
       effort: medium
     - harness: codex
       model: gpt-6.2-astra
@@ -99,7 +99,7 @@ roles:
 
   build:refactor:
     - harness: claude
-      model: claude-opus-5-5
+      model: claude-opus-5-6
       effort: medium
     - harness: codex
       model: gpt-6.2-astra
@@ -113,7 +113,7 @@ roles:
       model: gpt-6.2-astra
       effort: high
     - harness: claude
-      model: claude-opus-5-5
+      model: claude-opus-5-6
       effort: medium
     - harness: gemini
       model: gemini-4-neon
@@ -124,7 +124,7 @@ roles:
       model: gpt-6.2-sol
       effort: high
     - harness: claude
-      model: claude-opus-5-5
+      model: claude-opus-5-6
       effort: medium
     - harness: gemini
       model: gemini-4-neon
@@ -135,7 +135,7 @@ roles:
 
   qa:
     - harness: claude
-      model: claude-opus-5-5
+      model: claude-opus-5-6
       effort: medium
     - harness: codex
       model: gpt-6.2-astra
@@ -146,7 +146,7 @@ roles:
 
   helper:deep:
     - harness: claude
-      model: claude-opus-5-5
+      model: claude-opus-5-6
       effort: medium
     - harness: codex
       model: gpt-6.2-astra
@@ -154,7 +154,7 @@ roles:
 
   helper:standard:
     - harness: claude
-      model: claude-sonnet-5-5
+      model: claude-sonnet-5-6
       effort: medium
     - harness: codex
       model: gpt-6.2-sol
@@ -178,7 +178,7 @@ budget_overrides:
   unlimited:
     orchestrate:
       - harness: claude
-        model: claude-opus-5-5
+        model: claude-opus-5-6
         effort: max
       - harness: gemini
         model: gemini-4-neon
@@ -188,7 +188,7 @@ budget_overrides:
         effort: xhigh
     plan:
       - harness: claude
-        model: claude-opus-5-5
+        model: claude-opus-5-6
         effort: max
       - harness: codex
         model: gpt-6.2-astra
@@ -198,7 +198,7 @@ budget_overrides:
         model: gpt-6.2-sol
         effort: xhigh
       - harness: claude
-        model: claude-opus-5-5
+        model: claude-opus-5-6
         effort: max
       - harness: gemini
         model: gemini-4-neon
@@ -207,7 +207,7 @@ budget_overrides:
   small:
     build:
       - harness: claude
-        model: claude-sonnet-5-5
+        model: claude-sonnet-5-6
         effort: medium
       - harness: gemini
         model: gemini-4-neon
@@ -220,7 +220,7 @@ budget_overrides:
         model: gpt-6-luna
         effort: medium
       - harness: claude
-        model: claude-sonnet-5-5
+        model: claude-sonnet-5-6
         effort: medium
       - harness: gemini
         model: gemini-4-neon

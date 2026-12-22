@@ -24,6 +24,7 @@ from lib.qa_runners.grok_cli_plan import (
     _pin_issue,
     _proof_issue,
     _target_issue,
+    parse_proof_json,
     plan,
 )
 from lib.qa_runners.pool import AccountState, AccountStateReader, _rank, _valid_account
@@ -92,6 +93,7 @@ class BoundCandidate:
     profile_key: ProfileKey
     login: str = field(repr=False)
     scope_digest: str = field(repr=False)
+    observed_at: int
 
 
 @dataclass(frozen=True)
@@ -215,7 +217,7 @@ def _collect_login_bindings(
 
 def _collect_bindings(
     evidence: TrustedEvidence | None, key: ProfileKey, now: float, max_age: float, logins: dict[str, set[str]],
-) -> Sequence[LoginBinding] | Refusal:
+) -> tuple[int, Sequence[LoginBinding]] | Refusal:
     try:
         login_for = getattr(evidence, "login_for", None)
         bindings_for = getattr(evidence, "bindings_for", None)
@@ -264,7 +266,10 @@ def _collect_bindings(
             _collect_login_bindings(bindings_for, login, now, max_age, logins)
         return login_refusal
 
-    return _collect_login_bindings(bindings_for, records[0].login, now, max_age, logins)
+    bindings = _collect_login_bindings(bindings_for, records[0].login, now, max_age, logins)
+    if isinstance(bindings, Refusal):
+        return bindings
+    return min(item.observed_at for item in records), bindings
 
 
 def _candidate_scope(
@@ -285,7 +290,7 @@ def _candidate_scope(
 
 def _bind_one(
     candidate: Candidate, request: PinRequest, target: LaunchTarget, evidence: TrustedEvidence | None,
-    now: float, max_age: float, logins: dict[str, set[str]],
+    now: float, max_age: float, logins: dict[str, set[str]], saved_account: str | None,
 ) -> BoundCandidate | Refusal:
     if not isinstance(candidate, Candidate):
         return Refusal("invalid-candidate")
@@ -298,12 +303,13 @@ def _bind_one(
     if not _finite(now) or not _finite(max_age) or max_age < 0:
         return Refusal("stale-binding")
     scope = _candidate_scope(candidate, request, target)
-    bindings = _collect_bindings(evidence, key, now, max_age, logins)
+    collected = _collect_bindings(evidence, key, now, max_age, logins)
     if isinstance(scope, Refusal):
         return scope
-    if isinstance(bindings, Refusal):
-        return bindings
+    if isinstance(collected, Refusal):
+        return collected
     snapshot, digest = scope
+    login_observed_at, bindings = collected
     if len({b.account for b in bindings}) != 1:
         return Refusal("ambiguous-alias")
     if bindings[0].account != candidate.account:
@@ -314,7 +320,7 @@ def _bind_one(
     if not all(_fresh(item.observed_at, now, max_age) for item in matching):
         return Refusal("stale-binding")
     try:
-        proof = _proof_issue(snapshot, target, now)
+        proof = _proof_issue(snapshot, target, now, saved_account)
     except OverflowError:
         return Refusal("stale")
     if isinstance(proof, Refusal):
@@ -322,7 +328,8 @@ def _bind_one(
     pin = _pin_issue(request, proof.listing_by_name, target)
     if isinstance(pin, Refusal):
         return pin
-    return BoundCandidate(replace(candidate, proof=snapshot), key, bindings[0].login, digest)
+    observed_at = min(login_observed_at, *(item.observed_at for item in matching))
+    return BoundCandidate(replace(candidate, proof=snapshot), key, bindings[0].login, digest, observed_at)
 
 
 def bind(
@@ -333,12 +340,13 @@ def bind(
     now: int | float,
     *,
     max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
+    saved_account: str | None = None,
 ) -> BindResult:
     excluded: Counter[str] = Counter()
     verified = []
     logins: dict[str, set[str]] = defaultdict(set)
     for candidate in candidates:
-        result = _bind_one(candidate, request, target, evidence, now, max_age_seconds, logins)
+        result = _bind_one(candidate, request, target, evidence, now, max_age_seconds, logins, saved_account)
         if isinstance(result, Refusal):
             excluded[_bounded(result.code)] += 1
         else:
@@ -353,10 +361,37 @@ def bind(
     return BindResult(tuple(admitted), tuple(sorted(excluded.items())))
 
 
+@dataclass(frozen=True, repr=False)
+class SelectedScope:
+    """``login_observed_at`` is the oldest login or binding observation the selection relied on."""
+
+    login_digest: str
+    subscription_scope_digest: str
+    login_observed_at: int
+
+
+def _selected_scope(bound: BoundCandidate, launch: LaunchPlan) -> SelectedScope:
+    # bind() already authenticated the entire snapshot including observed_at.
+    # Only the observation clock can advance without changing this qualification.
+    proof = dict(bound.candidate.proof)
+    proof.pop("observed_at")
+    lane = launch.lane
+    assert lane.model is not None
+    return SelectedScope(
+        hashlib.sha256(json.dumps(bound.login).encode()).hexdigest(),
+        scope_digest(
+            {"base_ref": lane.base_ref, "subscription": proof}, repo=lane.repo,
+            environment_name=lane.environment_name, model=lane.model,
+        ),
+        bound.observed_at,
+    )
+
+
 @dataclass(frozen=True)
 class Selection:
     plan: LaunchPlan
     order: tuple[LaunchPlan, ...] = field(repr=False)
+    scope: SelectedScope = field(repr=False)
     excluded: tuple[tuple[str, int], ...] = ()
 
 
@@ -403,6 +438,89 @@ def _planned_profile(launch: LaunchPlan) -> ProfileKey | Refusal:
     return measure_profile(ChildProfile(env["HOME"], env["GROK_HOME"]))
 
 
+def whoami_gate(read: Callable[[ProfileKey], tuple[int, bytes]]) -> Gate:
+    """Veto an unavailable CLI login without granting identity, spend or launch authority.
+
+    The caller supplies a fresh exit code and bounded JSON stdout from the
+    isolated profile. Use the gate during selection and again before sending.
+    """
+    def check(launch: LaunchPlan) -> Refusal | None:
+        key = _planned_profile(launch)
+        if isinstance(key, Refusal):
+            return key
+        try:
+            code, raw = read(key)
+        except Exception:
+            return Refusal("invalid-state")
+        if _planned_profile(launch) != key:
+            return Refusal("swapped-profile")
+        return _status_issue(code, raw)
+    return check
+
+
+def _status_issue(code: int, raw: bytes) -> Refusal | None:
+    if type(code) is not int or code != 0 or type(raw) is not bytes or len(raw) > 65536:
+        return Refusal("invalid-state")
+    try:
+        data = parse_proof_json(raw.decode("utf-8"))
+        if isinstance(data, Refusal):
+            return Refusal("invalid-state")
+        # The standard decoder also accepts non-finite numbers in extra fields.
+        json.dumps(data, allow_nan=False)
+    except (ValueError, RecursionError):
+        return Refusal("invalid-state")
+    status, active = data.get("status"), data.get("isAuthenticated")
+    if status == "unauthenticated" and active is False:
+        return Refusal("signed-out")
+    if status != "authenticated" or active is not True:
+        return Refusal("invalid-state")
+    return None
+
+
+def worker_states(
+    candidates: Sequence[Candidate],
+    states: AccountStateReader | None,
+    read_status: Callable[[ProfileKey], tuple[int, bytes]],
+) -> AccountStateReader:
+    """Use worker policy and a fresh CLI status for each otherwise eligible subscription."""
+    profiles: dict[str, ChildProfile] = {}
+    expected: dict[str, ProfileKey | Refusal] = {}
+    for item in candidates:
+        if item.account in expected:
+            expected[item.account] = Refusal("ambiguous-alias")
+            continue
+        profiles[item.account] = item.profile
+        expected[item.account] = measure_profile(item.profile)
+
+    def read(accounts: Sequence[str]) -> Mapping[str, AccountState]:
+        names = [name for name in accounts if isinstance(expected.get(name), ProfileKey)]
+        current = _read_states(states, names) if names else {}
+        result: dict[str, AccountState] = {}
+        for name in names:
+            state = current.get(name)
+            if not isinstance(state, AccountState):
+                continue
+            if _state_issue(state):
+                result[name] = state
+                continue
+            key = expected[name]
+            if not isinstance(key, ProfileKey) or measure_profile(profiles[name]) != key:
+                continue
+            try:
+                issue = _status_issue(*read_status(key))
+            except Exception:
+                continue
+            if measure_profile(profiles[name]) != key:
+                continue
+            if issue is None:
+                result[name] = state
+            elif issue.code == "signed-out":
+                result[name] = replace(state, signed_in=False)
+        return result
+
+    return read
+
+
 def select(
     candidates: Sequence[Candidate],
     request: PinRequest,
@@ -415,10 +533,13 @@ def select(
     states: AccountStateReader | None,
     max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
     post_gates: Sequence[Gate] = (),
+    saved_account: str | None = None,
 ) -> Selection | NoSelection:
     if not candidates:
         return NoSelection("no-candidates", ())
-    bound = bind(candidates, request, target, evidence, now, max_age_seconds=max_age_seconds)
+    bound = bind(
+        candidates, request, target, evidence, now, max_age_seconds=max_age_seconds, saved_account=saved_account
+    )
     excluded = Counter(dict(bound.excluded))
 
     unique: dict[str, BoundCandidate] = {}
@@ -439,22 +560,24 @@ def select(
             continue
         result = plan(
             request, candidate.proof, replace(target, account=candidate.account), now, checkout,
-            candidate.profile, environ, post_gates=post_gates,
+            candidate.profile, environ, post_gates=post_gates, saved_account=saved_account,
         )
         if isinstance(result, Refusal):
             excluded[_bounded(result.code)] += 1
         else:
-            planned.append((_rank(state, index), result, item.profile_key))
+            planned.append((_rank(state, index), result, item))
 
     ranked = []
-    for rank, result, key in planned:
-        if _planned_profile(result) != key:
+    for rank, result, bound_item in planned:
+        if _planned_profile(result) != bound_item.profile_key:
             excluded["swapped-profile"] += 1
         else:
-            ranked.append((rank, result))
+            ranked.append((rank, result, bound_item))
 
     summary = tuple(sorted(excluded.items()))
     if not ranked:
         return NoSelection("no-eligible-candidate", summary)
-    order = tuple(launch for _, launch in sorted(ranked, key=lambda pair: pair[0]))
-    return Selection(order[0], order, summary)
+    # Only the account that already sent can match the lane's receipt, whatever its load is now.
+    ranked.sort(key=lambda entry: (entry[1].account != saved_account, entry[0]))
+    order = tuple(launch for _, launch, _ in ranked)
+    return Selection(order[0], order, _selected_scope(ranked[0][2], order[0]), summary)

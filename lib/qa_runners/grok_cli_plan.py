@@ -46,6 +46,8 @@ PROOF_KEYS: frozenset[str] = frozenset(
         "paid_credits_blocked",
         "topups_blocked",
         "overages_blocked",
+        "spend_blocked_until",
+        "max_billable_seconds",
         "listing",
     }
 )
@@ -132,6 +134,7 @@ class LaunchPlan:
     head: str
     trusted_base: str
     env: tuple[tuple[str, str], ...]
+    spend_start_before: int | None = None
 
 
 @dataclass(frozen=True)
@@ -213,6 +216,7 @@ class _ListingRow:
 class _ValidatedProof:
     observed_at: int
     listing_by_name: dict[str, _ListingRow]
+    spend_start_before: int | None
 
 
 def _parse_listing_row(row: object) -> _ListingRow | None:
@@ -248,6 +252,7 @@ def _proof_issue(
     proof: object,
     target: LaunchTarget,
     now: int | float,
+    saved_account: str | None = None,
 ) -> _ValidatedProof | Refusal:
     if type(now) not in (int, float) or not math.isfinite(now):
         return Refusal("invalid-proof", "now")
@@ -280,6 +285,21 @@ def _proof_issue(
         if proof.get(field_name) is not True:
             return Refusal(code, field_name)
 
+    # A temporary block must cover the whole hosted billing window, including
+    # startup and settlement. A local process timeout cannot establish that bound.
+    start_before = None
+    if "spend_blocked_until" in proof or "max_billable_seconds" in proof:
+        until = proof.get("spend_blocked_until")
+        bound = proof.get("max_billable_seconds")
+        if type(until) is not int or not 0 < until <= 253402300799:
+            return Refusal("invalid-proof", "spend_blocked_until")
+        if type(bound) is not int or bound <= 0:
+            return Refusal("invalid-proof", "max_billable_seconds")
+        start_before = until - bound
+        # The cutoff bars new sends. The account that already sent must stay recoverable.
+        if now >= start_before and target.account != saved_account:
+            return Refusal("spend-unprotected", "spend_blocked_until")
+
     by_name: dict[str, _ListingRow] = {}
     for row in parsed_rows:
         if row.model in by_name:
@@ -287,7 +307,7 @@ def _proof_issue(
         if row.included and row.kind != PIN:
             return Refusal("contradictory", "listing")
         by_name[row.model] = row
-    return _ValidatedProof(observed_at=observed_at, listing_by_name=by_name)
+    return _ValidatedProof(observed_at=observed_at, listing_by_name=by_name, spend_start_before=start_before)
 
 
 def _pin_issue(
@@ -694,12 +714,13 @@ def plan(
     environ: Mapping[str, str] | None = None,
     *,
     post_gates: Sequence[Gate] = (),
+    saved_account: str | None = None,
 ) -> LaunchPlan | Refusal:
     target_refusal = _target_issue(target)
     if target_refusal is not None:
         return target_refusal
 
-    validated_proof = _proof_issue(proof, target, now)
+    validated_proof = _proof_issue(proof, target, now, saved_account)
     if isinstance(validated_proof, Refusal):
         return validated_proof
 
@@ -730,6 +751,7 @@ def plan(
         ),
         account=target.account,
         observed_at=validated_proof.observed_at,
+        spend_start_before=validated_proof.spend_start_before,
         environment_fingerprint=fingerprint,
         cwd=measured.cwd,
         branch=measured.branch,

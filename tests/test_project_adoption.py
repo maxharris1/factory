@@ -53,7 +53,6 @@ def _git(root: Path, *args: str) -> str:
     return subprocess.check_output(
         [
             "git", "-C", root,
-            "-c", "maintenance.auto=false", "-c", "gc.auto=0",
             "-c", "user.name=Test", "-c", "user.email=test@example.com",
             *args,
         ],

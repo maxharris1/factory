@@ -141,7 +141,7 @@ def test_an_unloadable_routing_yml_raises_a_config_error(tmp_path: Path, text: s
 def test_shipped_planning_slots_resolve_on_each_harness(slot: str, effort: str) -> None:
     routing, findings = load_routing_yml(ROOT / ROUTING_PATH)
     assert routing is not None and not findings
-    candidates = [("claude", "claude-opus-5-5"), ("codex", "gpt-6.2-astra"), ("gemini", "gemini-4-neon")]
+    candidates = [("claude", "claude-opus-5-6"), ("codex", "gpt-6.2-astra"), ("gemini", "gemini-4-neon")]
     pool, _ = slot_pool(slot, routing=routing)
     assert [(cand.harness, cand.model) for cand in pool] == candidates
     for harness, model in candidates:
@@ -327,8 +327,14 @@ def test_budget_ladder_overrides_and_effort_clamping() -> None:
     assert (unlim_rev.harness, unlim_rev.model, unlim_rev.effort) == ("codex", "gpt-6.2-sol", "xhigh")
 
     small_build = resolve_slot("build", routing=cfg, budget="small")
-    assert small_build.model == "claude-sonnet-5-5"
+    assert small_build.model == "claude-sonnet-5-6"
     assert small_build.effort == "medium"
+
+    small_review = resolve_slot("review", routing=cfg, budget="small", built_by=("codex", "gpt-6-luna"))
+    assert (small_review.harness, small_review.model, small_review.effort) == ("claude", "claude-sonnet-5-6", "medium")
+
+    helper = resolve_slot("helper:standard", routing=cfg)
+    assert (helper.harness, helper.model, helper.effort) == ("claude", "claude-sonnet-5-6", "medium")
 
     # Clamping applies when a slot has no explicit budget_override at that tier.
     small_plan = resolve_slot("plan", routing=cfg, budget="small")
@@ -927,10 +933,32 @@ def test_a_review_job_through_codex_review_harness_gets_the_routed_reviewer_pick
 def test_build_and_fix_jobs_through_claude_harness_get_the_routed_build_pick(
     action: str, pinned: list[str]
 ) -> None:
-    routing = json.loads(_build_detail("claude", "claude-opus-5-5", "medium"))["routing"]
+    routing = json.loads(_build_detail("claude", "claude-opus-5-6", "medium"))["routing"]
     detail = json.dumps({"action": action, "routing": routing})
     assert routing_argv_for_detail(["claude-harness", "-p", *pinned], harness="claude", detail=detail) == [
-        "claude-harness", "-p", "--model", "claude-opus-5-5", "--effort", "medium",
+        "claude-harness", "-p", "--model", "claude-opus-5-6", "--effort", "medium",
+    ]
+
+
+@pytest.mark.parametrize("action", ["build", "fix", "review"])
+@pytest.mark.parametrize(
+    "pinned", [[], ["--model", "claude-sonnet-5-5", "--effort", "high"], ["-m", "sonnet", "--effort=low"]]
+)
+def test_sonnet_5_6_jobs_through_claude_harness_get_explicit_model_and_effort(
+    action: str, pinned: list[str]
+) -> None:
+    if action == "review":
+        routing = {
+            "builder": "codex",
+            "reviewer": "claude",
+            "reviewer_model": "claude-sonnet-5-6",
+            "reviewer_effort": "medium",
+        }
+    else:
+        routing = json.loads(_build_detail("claude", "claude-sonnet-5-6", "medium"))["routing"]
+    detail = json.dumps({"action": action, "routing": routing})
+    assert routing_argv_for_detail(["claude-harness", "-p", *pinned], harness="claude", detail=detail) == [
+        "claude-harness", "-p", "--model", "claude-sonnet-5-6", "--effort", "medium",
     ]
 
 

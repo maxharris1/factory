@@ -180,6 +180,11 @@ digest to keep commands and identifiers private.
 [Selection and identity tests](../tests/test_qa_lane_profiles.py)
 cover these outputs and the default fallback for exploratory runs and mixed requirements.
 
+At [fresh QA dispatch](../lib/dispatch/qa.py), projects with lane profiles store the
+`qa-lane-audit/v1` record in `jobs.detail["lane_policy"]` for each arm, including
+default fallbacks. [Dispatch tests](../tests/test_qa_lane_selection.py) verify that
+projects without profiles omit the field and keep their existing runner assignments.
+
 With `qa.allocation`, [the runner policy](../lib/qa_runner_policy.py) selects one
 primary per repository and ticket. Dispatch stores the original draw in
 `jobs.detail.assignment`. The worker traverses `assignment.order` intersected with
@@ -195,7 +200,11 @@ The signed-in [run detail](../lib/qa_run_detail.py) reads the primary from
 change without a recorded cause stays unknown. The [worker](../lib/qa_cloud.py)
 sets `started_at` on reservation, so the [route tests](../tests/test_qa_run_detail.py)
 distinguish acceptance from a refused launch using agent and lane state. The
-executed count includes only head scenarios with a recorded result.
+executed count includes only head scenarios with a recorded result. The
+[QA run view](../lib/dashboard_static/js/qa_run.js) renders `route` only from
+signed-in detail (header route summary, pre-acceptance refusal line, and moved
+lane rows), keeping direct runs compact, verified in
+[dashboard QA run tests](../tests/test_dashboard_qa_run.py).
 
 `reconcile_assignments` in [the worker](../lib/qa_cloud.py) is a read-only audit that puts
 every assigned primary QA job in exactly one of terminal, active, explicit unserved or

@@ -334,7 +334,8 @@ def test_factory_7_card_opens_checkpoints_and_its_failed_cell_keeps_proof_after_
     messages = [["message", json.loads(line)] for line in stream.read_text().splitlines()]
     records = tickets_json(snapshot)
     visits = json.loads(records)["tickets"]["maxharris1/factory#7"]["visits"]
-    job = next(j for v in visits for j in v.get("jobs", []) if j["action"] == "qa")
+    job = next(j for v in visits for j in v.get("jobs", [])
+               if j["action"] == "qa" and (j.get("qa") or {}).get("result") == "FAIL")
     prior = address + "&job=" + "".join(job["job_parts"])
     actions = [["settle", None], *messages, LOOK, ["hashchange", prior], ["settle", None], LOOK, ["poll", {}], LOOK]
     out = run_harness(tmp_path, LANE_HARNESS, script, snapshot, "story", STORY_IDS, actions, address, records, api)

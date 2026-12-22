@@ -798,3 +798,65 @@ def test_incomplete_evidence_sequence_cannot_establish_eligibility(pair, git_fix
     assert isinstance(result, Selection)
     assert _accounts(result) == [ACCOUNT]
     assert result.excluded == ()
+
+
+_SIGNED_IN = b'{"status":"authenticated","isAuthenticated":true,"extra":"private-value"}'
+_SIGNED_OUT = b'{"status":"unauthenticated","isAuthenticated":false}'
+
+
+@pytest.mark.parametrize(("first", "reason"), [
+    ((0, _SIGNED_OUT), "signed-out"),
+    ((1, _SIGNED_IN), "invalid-state"),
+    ((False, _SIGNED_IN), "invalid-state"),
+    ((0, b'{"status":"authenticated","isAuthenticated":false}'), "invalid-state"),
+    ((0, b'{"status":"unauthenticated","isAuthenticated":true}'), "invalid-state"),
+    ((0, b'{"isAuthenticated":true}'), "invalid-state"),
+    ((0, b'{"status":"authenticated","isAuthenticated":1}'), "invalid-state"),
+    ((0, b'{"status":"authenticated","isAuthenticated":false,"isAuthenticated":true}'), "invalid-state"),
+    ((0, b'{"status":"authenticated","isAuthenticated":true,"extra":NaN}'), "invalid-state"),
+    ((0, _SIGNED_IN + b" " * 65536), "invalid-state"),
+    ((0, b"private-value"), "invalid-state"),
+    ((0, b"\xff"), "invalid-state"),
+    (None, "invalid-state"),
+])
+def test_cli_status_excludes_only_the_unavailable_profile(pair, git_fixture, first, reason):
+    a, b, evidence = pair
+    states = _reader(**{a.account: AccountState(score=8), b.account: AccountState(score=1)})
+    results = {measure_profile(b.profile): (0, _SIGNED_IN)}
+    if first:
+        results[measure_profile(a.profile)] = first
+    result = _select([a, b], evidence, states, git_fixture, post_gates=(accounts.whoami_gate(results.__getitem__),))
+    assert _accounts(result) == [b.account]
+    assert result.excluded == ((reason, 1),)
+    assert "private-value" not in repr(result)
+
+
+def test_cli_status_rechecked_before_send_and_cannot_replace_binding_or_spend_proof(pair, git_fixture):
+    a, b, evidence = pair
+    states = _reader(**{a.account: AccountState(score=8), b.account: AccountState(score=1)})
+    replies = {measure_profile(p.profile): (0, _SIGNED_IN) for p in (a, b)}
+    check = accounts.whoami_gate(replies.__getitem__)
+    result = _select([a, b], evidence, states, git_fixture, post_gates=(check,))
+    assert _accounts(result) == [a.account, b.account]
+    replies[measure_profile(a.profile)] = (0, _SIGNED_OUT)
+    assert check(result.plan) == Refusal("signed-out")
+    declined = replace(b, proof=_proof(account=b.account, paid_credits_blocked=False))
+    evidence.enroll(declined, "login-b")
+    none = _select([a, declined], evidence, states, git_fixture, post_gates=(check,))
+    assert none == NoSelection("no-eligible-candidate", (("signed-out", 1), ("spend-unprotected", 1)))
+    assert isinstance(_select([b], None, states, git_fixture, post_gates=(check,)), NoSelection)
+
+
+def test_cli_status_reader_error_and_profile_change_do_not_admit_either_account(pair, git_fixture, tmp_path):
+    a, b, evidence = pair
+    states = _reader(**{a.account: AccountState(), b.account: AccountState()})
+
+    def status(key):
+        if key == measure_profile(a.profile):
+            raise OSError("private-value")
+        b.profile.grok_home.rename(tmp_path / "original-grok")
+        b.profile.grok_home.mkdir()
+        return 0, _SIGNED_IN
+
+    result = _select([a, b], evidence, states, git_fixture, post_gates=(accounts.whoami_gate(status),))
+    assert result == NoSelection("no-eligible-candidate", (("invalid-state", 1), ("swapped-profile", 1)))

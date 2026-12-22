@@ -542,7 +542,7 @@ def test_record_over_the_serialized_limit_is_refused(monkeypatch: pytest.MonkeyP
 QUALIFIED = tuple(replace(r, qualification=f"hq-{r.provider}-1") for r in READY)
 READERS = tuple(ReaderSupport(name, frozenset(ASSIGNMENT_SCHEMES)) for name in ("dispatch", "qa-worker", "explainer"))
 WORKERS = (
-    WorkerSupport("claude-cloud", frozenset({("claude-opus-5-5", None)})),
+    WorkerSupport("claude-cloud", frozenset({("claude-opus-5-6", None)})),
     WorkerSupport("cursor-cloud", frozenset({("grok-4.7-xhigh", "high")})),
     WorkerSupport("gemini-trial", frozenset({("gemini-4-neon-low", None)})),
 )
@@ -553,8 +553,8 @@ _REQUESTED = [
 ]
 _LANES = {
     "claude-cloud": (
-        {"provider": "claude-cloud", "harness": "claude", "model": "claude-opus-5-5", "effort": "medium"},
-        {"runner": "claude-cloud", "environment": "ci", "model": "claude-opus-5-5", "effort": None,
+        {"provider": "claude-cloud", "harness": "claude", "model": "claude-opus-5-6", "effort": "medium"},
+        {"runner": "claude-cloud", "environment": "ci", "model": "claude-opus-5-6", "effort": None,
          "effort_kind": "omitted"},
         [{"runner": "cursor-cloud", "environment": "web", "model": None}],
     ),
@@ -587,17 +587,17 @@ def _resolve(inputs, ticket="1", **changes):
 
 
 @pytest.mark.parametrize(("ticket", "provider", "draw", "assignment_id"), [
-    ("1", "cursor-cloud", "a32fbb263eb6833d", "9be61156e8ac20f9"),
-    ("2", "gemini-cloud", "c679cdad684cc951", "66028d7d6c4ab9b0"),
-    ("3", "claude-cloud", "1bae1a2d20a1ac35", "6f1986108be61091"),
-    ("APP-29", "claude-cloud", "2fdc00a8cdd0fad1", "345ff56843e7d0d8"),
+    ("1", "cursor-cloud", "502bd5f1bea776f6", "a46e09aeb0478a01"),
+    ("2", "claude-cloud", "2061bb8cce78d37f", "1883900d1e99bf0d"),
+    ("3", "gemini-cloud", "bd0fe175932fc3f2", "bf7f9960dd5960ef"),
+    ("APP-29", "claude-cloud", "2f30a7b88fbf4236", "f35e1ffc45d3805e"),
 ])
 def test_activate_1_resolve_activation_fixed_vectors(activation, ticket, provider, draw, assignment_id):
     result = _resolve(activation, f" {ticket} ")
     profile, selected, fallbacks = _LANES[provider]
     assert result.assignment_record == {
         "scheme": "qa-mixed-alloc/v1",
-        "policy_version": "qa-mixed-alloc/v1:s1:r7:0a7f97812f695ffd",
+        "policy_version": "qa-mixed-alloc/v1:s1:r7:6963473003d3123a",
         "assignment_id": assignment_id,
         "unit": f"org/repo#{ticket}",
         "draw": draw,
@@ -670,7 +670,7 @@ def test_activate_1_legacy_record_reads_unchanged(qa):
 
 
 def _gemini_record(activation):
-    return _resolve(activation, "2").assignment_record
+    return _resolve(activation, "3").assignment_record
 
 
 def _legacy_record():
@@ -685,7 +685,7 @@ def test_mixed_lane_maps_each_effort_kind(activation):
     assert lanes == {
         "cursor-cloud": ("sent", ("web", "grok-4.7-xhigh", (("effort", "high"),))),
         "gemini-trial": ("pinned", ("ci", "gemini-4-neon-low", ())),
-        "claude-cloud": ("omitted", ("ci", "claude-opus-5-5", ())),
+        "claude-cloud": ("omitted", ("ci", "claude-opus-5-6", ())),
     }
     cursor = json.loads(json.dumps(_resolve(activation, "1").assignment_record))
     cursor["selected"].update(effort=None, effort_kind="omitted")
@@ -694,10 +694,10 @@ def test_mixed_lane_maps_each_effort_kind(activation):
 
 
 @pytest.mark.parametrize(("ticket", "selected"), [
-    ("3", {"effort": "high", "effort_kind": "sent"}),
-    ("3", {"effort_kind": "pinned"}),
-    ("2", {"effort_kind": "omitted"}),
-    ("2", {"effort": "low", "effort_kind": "sent"}),
+    ("2", {"effort": "high", "effort_kind": "sent"}),
+    ("2", {"effort_kind": "pinned"}),
+    ("3", {"effort_kind": "omitted"}),
+    ("3", {"effort": "low", "effort_kind": "sent"}),
     ("1", {"effort": None, "effort_kind": "pinned"}),
 ], ids=["claude-sent", "claude-pinned", "gemini-omitted", "gemini-sent", "cursor-pinned"])
 def test_mixed_lane_refuses_an_unexpressible_effort_kind(activation, ticket, selected):
@@ -715,7 +715,7 @@ def test_mixed_lane_refuses_an_unexpressible_effort_kind(activation, ticket, sel
     lambda r: r["selected"].update(effort="low"),
     lambda r: r["selected"].update(runner="claude-cloud"),
     lambda r: r["profile"].update(provider="codex-cloud"),
-    lambda r: r.update(unit="Org/Repo#2"),
+    lambda r: r.update(unit="Org/Repo#3"),
     lambda r: r.update(draw="xyz"),
     lambda r: r["fallbacks"].append({"runner": "gemini-trial", "environment": "ci", "model": None}),
     lambda r: r["fallbacks"][0].update(environment="e" * 1000),

@@ -154,7 +154,7 @@ def test_refuses_without_scratch(tmp_path):
     }
 
 
-def test_checkout_starts_no_git_maintenance(tmp_path, monkeypatch):
+def test_checkout_starts_no_git_maintenance(tmp_path, monkeypatch, git_auto_maintenance):
     trace = tmp_path / "git-trace"
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))

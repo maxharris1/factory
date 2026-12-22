@@ -20,6 +20,7 @@ from lib.qa_env_manifest import MANIFEST_ORIGINS, valid_scratch_path
 from lib.qa_storage import (
     HEARTBEAT_CAP,
     HEARTBEAT_ENTRIES,
+    CHECKS_PHASE,
     PASS_OUTPUT,
     STARTUP_PHASES,
     STARTUP_RECEIPT_CAP,
@@ -67,6 +68,7 @@ _RUN_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 _REPO_PATH = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$")
 _BLOB = re.compile(r"^[0-9a-f]{4,40}$")
+_SETTING = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 
 
 @dataclass(frozen=True)
@@ -112,6 +114,7 @@ class LaneFacts:
     knowledge: KnowledgeContext | None = None
     post_boot: PostBoot | None = None
     attempt: int = 1
+    required_setting: str | None = None
 
 
 def design_ref_ok(ref: str) -> bool:
@@ -223,6 +226,9 @@ def _check(facts: LaneFacts, runner: str) -> None:
         raise BriefError("attempt must be a whole number of at least 1")
     if facts.verify is not None and not _SKILL.fullmatch(facts.verify):
         raise BriefError("verify must be a skill name")
+    setting = facts.required_setting
+    if setting is not None and (type(setting) is not str or not _SETTING.fullmatch(setting)):
+        raise BriefError("required_setting must be an uppercase name of 1 to 64 letters, digits or underscores")
     if errors := validate_qa_prerequisites(facts.lane_config.prerequisites):
         raise BriefError(errors[0])
     if facts.evidence.video not in _VIDEO or facts.evidence.trace not in _TRACE:
@@ -378,8 +384,12 @@ def _check_links(facts: LaneFacts) -> None:
         raise BriefError("checkpoint links must name each of the lane's scenarios once, in order")
     if not all(_URL.fullmatch(link.url) for c in checkpoints for link in (c.image, c.note)):
         raise BriefError("each checkpoint upload needs an https:// link")
-    if links.startup and tuple(s.phase for s in links.startup) != STARTUP_PHASES:
-        raise BriefError(f"startup links must name {', '.join(STARTUP_PHASES)} once each, in that order")
+    phases = tuple(s.phase for s in links.startup)
+    if links.startup and phases != STARTUP_PHASES:
+        if phases != (*STARTUP_PHASES, CHECKS_PHASE):
+            raise BriefError(f"startup links must name {', '.join(STARTUP_PHASES)} once each, in that order")
+        if not _has_prerequisites(facts):
+            raise BriefError("only a lane that declares prerequisites takes a checks receipt link")
     if not all(_URL.fullmatch(s.link.url) for s in links.startup):
         raise BriefError("each startup receipt upload needs an https:// link")
     if links.heartbeat and not _URL.fullmatch(links.heartbeat.url):
@@ -589,20 +599,63 @@ def _has_prerequisites(facts: LaneFacts) -> bool:
     return bool(required.executables or required.boot_files)
 
 
+def _has_checks_link(facts: LaneFacts) -> bool:
+    return any(s.phase == CHECKS_PHASE for s in facts.links.startup)
+
+
+def _checks_receipt(facts: LaneFacts, kind: _Kind) -> str:
+    required = facts.lane_config.prerequisites
+
+    def payload(outcome: str, tools: str, files: str, deps: str, setting: str) -> str:
+        return json.dumps({
+            **json.loads(_receipt_payload(facts, kind, CHECKS_PHASE, outcome)),
+            "tools": tools, "files": files, "deps": deps, "setting": setting,
+        }, separators=(",", ":"))
+
+    longest = payload("blocked", "1" * len(required.executables), "1" * len(required.boot_files), "unchecked",
+                      "unknown")
+    if len(longest.encode()) + 1 > STARTUP_RECEIPT_CAP:
+        raise BriefError(f"the {CHECKS_PHASE} receipt is over {STARTUP_RECEIPT_CAP} bytes")
+    if "%" in longest or "\\" in longest:
+        raise BriefError("the checks receipt cannot contain format characters")
+    folder = _startup_folder(facts)
+    fmt = shlex.quote(payload("%s", "%s", "%s", "%s", "%s") + "\\n")
+    return (
+        f'mkdir -p {folder} && printf {fmt} "$_co" "$_ct" "$_cf" "$_cd" "$_cs" > {folder}/{CHECKS_PHASE}.json && '
+        f"{_startup_post(facts, CHECKS_PHASE)} || true"
+    )
+
+
 def _prerequisite_check(facts: LaneFacts, kind: _Kind) -> str:
     required = facts.lane_config.prerequisites
     folder = _folder(facts)
-    checks = []
+    receipt = _has_checks_link(facts)
+
+    def loop(var: str, names: tuple[str, ...], test: str, bits: str) -> str:
+        if not receipt:
+            return f'for {var} in {shlex.join(names)}; do {test} "${var}" || _missing "${var}"; done'
+        return (f'for {var} in {shlex.join(names)}; do if {test} "${var}"; then {bits}="${{{bits}}}1"; '
+                f'else {bits}="${{{bits}}}0"; _missing "${var}"; fi; done')
+
+    checks = ["_ct= _cf= _cd=unchecked _cs=unknown"] if receipt else []
     if required.executables:
         checks.append(r'_exe() { _p=$(command -v "$1" 2>/dev/null) || return 1; '
                       r'case "$_p" in */*) [ -f "$_p" ] && [ -x "$_p" ] ;; *) return 1 ;; esac; }')
-        checks.append(f'for name in {shlex.join(required.executables)}; do _exe "$name" || _missing "$name"; done')
+        checks.append(loop("name", required.executables, "_exe", "_ct"))
     if required.boot_files:
         checks.append(f"_w=$(cd -P {WORKTREE} 2>/dev/null && pwd -P) || exit 1")
         checks.append(r'_file() { case "$1" in */*) _d=$(cd -P "$_w/${1%/*}" 2>/dev/null && pwd -P) || return 1 ;; '
                       r'*) _d=$_w ;; esac; case "$_d/" in "$_w/"*) ;; *) return 1 ;; esac; '
                       r'_f=$_d/${1##*/}; [ ! -L "$_f" ] && [ -f "$_f" ] && [ -r "$_f" ]; }')
-        checks.append(f'for path in {shlex.join(required.boot_files)}; do _file "$path" || _missing "$path"; done')
+        checks.append(loop("path", required.boot_files, "_file", "_cf"))
+    if receipt:
+        if "package.json" in required.boot_files:
+            checks.append(r'_cd=absent; _nm=$(cd -P "$_w/node_modules" 2>/dev/null && pwd -P) && '
+                          r'case "$_nm/" in "$_w/"*) _cd=present ;; esac')
+        if facts.required_setting is not None:
+            checks.append(f'_cs=false; [ -z "${{{facts.required_setting}:+x}}" ] || _cs=true')
+        checks.append('_co=ok; [ -z "$names" ] || _co=blocked')
+        checks.append(_checks_receipt(facts, kind))
     blocked = {
         **_result_identity(facts, kind),
         "method": facts.verify or "fallback-control-ui",
@@ -1208,7 +1261,7 @@ def _startup_post(facts: LaneFacts, phase: str) -> str:
         f"c=$(curl -fsS --connect-timeout {STARTUP_CONNECT_TIMEOUT} --max-time {STARTUP_MAX_TIME} "
         f"-o /dev/null -w '%{{http_code}}'{fields} -F {shlex.quote('file=@' + path)} {shlex.quote(link.url)})"
     )
-    if facts.links.heartbeat:
+    if facts.links.heartbeat and phase in UPLOAD_TARGETS:
         report = _heartbeat_call(facts, _attempt_args(phase, link, path) + ' "$at" "$x" "$c"')
         return f'( at=$(date +%s) || at=; x=0; {post} || x=$?; {report} )'
     return post + " && printf '%s\\n' \"$c\" | grep -qx '2[0-9][0-9]'"

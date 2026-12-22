@@ -104,6 +104,19 @@ POOL_MEMBER = re.compile(r"^[0-9a-f]{10}\.[0-9a-f]{10}$")
 START_KEYS: frozenset[str] = frozenset({
     "heartbeat_at", "uploads", "provider_state", "provider_state_at", "startup_offer",
 })
+CHECKS_KEYS: frozenset[str] = frozenset({"checks", "checks_receipt"})
+CHECKS_RECEIPT_KEYS: frozenset[str] = frozenset({"outcome", "tools", "files", "deps", "setting"})
+CHECKS_MAX_ITEMS = 16
+_CHECKS_BITS = re.compile(r"[01]{0,16}")
+
+ChecksState = Literal["recorded", "absent", "malformed", "unavailable", "not-offered", "unknown"]
+CHECKS_STATES: tuple[ChecksState, ...] = get_args(ChecksState)
+ChecksOutcome = Literal["ok", "blocked"]
+CHECKS_OUTCOMES: tuple[ChecksOutcome, ...] = get_args(ChecksOutcome)
+ChecksDeps = Literal["present", "absent", "unchecked"]
+CHECKS_DEPS: tuple[ChecksDeps, ...] = get_args(ChecksDeps)
+ChecksSetting = Literal["true", "false", "unknown"]
+CHECKS_SETTINGS: tuple[ChecksSetting, ...] = get_args(ChecksSetting)
 
 ProviderStateName = Literal["queued", "running", "finished", "failed", "not-started"]
 PROVIDER_STATES: tuple[ProviderStateName, ...] = get_args(ProviderStateName)
@@ -202,6 +215,39 @@ class Upload:
 
 
 @dataclass(frozen=True)
+class CheckoutChecks:
+    outcome: ChecksOutcome
+    tools: str
+    files: str
+    deps: ChecksDeps
+    setting: ChecksSetting
+
+    def __post_init__(self) -> None:
+        if type(self.outcome) is not str or self.outcome not in CHECKS_OUTCOMES:
+            raise ValueError("invalid checks outcome")
+        if type(self.tools) is not str or not _CHECKS_BITS.fullmatch(self.tools):
+            raise ValueError("invalid checks tools")
+        if type(self.files) is not str or not _CHECKS_BITS.fullmatch(self.files):
+            raise ValueError("invalid checks files")
+        if len(self.tools) + len(self.files) > CHECKS_MAX_ITEMS:
+            raise ValueError("checks items exceed bound")
+        if type(self.deps) is not str or self.deps not in CHECKS_DEPS:
+            raise ValueError("invalid checks deps")
+        if type(self.setting) is not str or self.setting not in CHECKS_SETTINGS:
+            raise ValueError("invalid checks setting")
+
+
+def _validate_checks(checks: object, receipt: object) -> None:
+    if type(checks) is not str or checks not in CHECKS_STATES:
+        raise ValueError("invalid checks state")
+    if checks == "recorded":
+        if not isinstance(receipt, CheckoutChecks):
+            raise ValueError("recorded checks require CheckoutChecks payload")
+    elif receipt is not None:
+        raise ValueError("checks receipt requires recorded state")
+
+
+@dataclass(frozen=True)
 class LaneProgress:
     attempt: Attempt
     reached: Milestone | None = None
@@ -215,6 +261,8 @@ class LaneProgress:
     uploads: Mapping[str, Upload] = field(default_factory=lambda: MappingProxyType({}))
     provider: ProviderState | None = None
     startup_offer: StartupOffer = "unknown"
+    checks: ChecksState = "unknown"
+    checks_receipt: CheckoutChecks | None = None
 
     def __post_init__(self) -> None:
         if self.startup_offer not in STARTUP_OFFERS:
@@ -237,6 +285,7 @@ class LaneProgress:
             object.__setattr__(self, "uploads", MappingProxyType(dict(self.uploads)))
         if self.provider is not None and not isinstance(self.provider, ProviderState):
             raise ValueError(f"invalid provider state: {self.provider!r}")
+        _validate_checks(self.checks, self.checks_receipt)
 
 
 @dataclass(frozen=True)
@@ -328,7 +377,7 @@ def parse_observer_field(raw: Mapping[str, object]) -> tuple[ObserverState | Non
         if not isinstance(failure, str) or failure not in LAUNCH_FAILURE_PHASE:
             return None, "invalid launch failure class"
         keys.remove("launch_failure")
-    keys -= START_KEYS
+    keys -= START_KEYS | CHECKS_KEYS
     if keys in (SERIALIZED_KEYS, _POOL_MEMBER_KEYS, _STOP_SERIALIZED_KEYS, _POOL_MEMBER_STOP_KEYS):
         if not isinstance(raw["activity_observable"], bool):
             return None, "invalid activity observability"
@@ -411,6 +460,20 @@ def observe_heartbeat(progress: LaneProgress, attempt: Attempt, heartbeat: Heart
         if current is None or upload.at > current.at:
             uploads[target] = upload
     return replace(progress, heartbeat_at=max(times, default=None), uploads=uploads)
+
+
+def observe_checks(
+    progress: LaneProgress,
+    attempt: Attempt,
+    state: ChecksState,
+    receipt: CheckoutChecks | None = None,
+) -> LaneProgress:
+    _validate_checks(state, receipt)
+    if attempt != progress.attempt:
+        return progress
+    if progress.checks == "recorded" or state == "unknown":
+        return progress
+    return replace(progress, checks=state, checks_receipt=receipt)
 
 
 def start_class(progress: LaneProgress) -> StartClass:
@@ -584,6 +647,10 @@ def _serialize(progress: LaneProgress) -> dict[str, object]:
         payload["provider_state_at"] = progress.provider.observed_at
     if progress.startup_offer != "unknown":
         payload["startup_offer"] = progress.startup_offer
+    if progress.checks != "unknown":
+        payload["checks"] = progress.checks
+    if progress.checks_receipt is not None:
+        payload["checks_receipt"] = asdict(progress.checks_receipt)
     return payload
 
 
@@ -667,6 +734,7 @@ def _parse_payload(
     if reached is not None and reached != max(observed):
         return None, "reached does not match highest observed milestone"
 
+    checks, checks_receipt = _parse_checks(raw)
     return (
         LaneProgress(
             attempt=attempt,
@@ -681,6 +749,8 @@ def _parse_payload(
             uploads=_parse_uploads(raw.get("uploads")),
             provider=provider_state(raw.get("provider_state"), raw.get("provider_state_at")),
             startup_offer=_parse_startup_offer(raw.get("startup_offer")),
+            checks=checks,
+            checks_receipt=checks_receipt,
         ),
         None,
     )
@@ -688,6 +758,31 @@ def _parse_payload(
 
 def _parse_startup_offer(raw: object) -> StartupOffer:
     return raw if isinstance(raw, str) and raw in STARTUP_OFFERS else "unknown"
+
+
+def _parse_checks(raw: Mapping[str, object]) -> tuple[ChecksState, CheckoutChecks | None]:
+    if "checks" not in raw:
+        return "unknown", None
+    raw_checks = raw["checks"]
+    if type(raw_checks) is not str or raw_checks not in CHECKS_STATES:
+        return "unknown", None
+    if raw_checks != "recorded":
+        if "checks_receipt" in raw:
+            return "unknown", None
+        return raw_checks, None
+    raw_receipt = raw.get("checks_receipt")
+    if not isinstance(raw_receipt, dict) or set(raw_receipt) != CHECKS_RECEIPT_KEYS:
+        return "unknown", None
+    try:
+        return "recorded", CheckoutChecks(
+            outcome=raw_receipt["outcome"],
+            tools=raw_receipt["tools"],
+            files=raw_receipt["files"],
+            deps=raw_receipt["deps"],
+            setting=raw_receipt["setting"],
+        )
+    except ValueError:
+        return "unknown", None
 
 
 def _parse_retained_timeline(raw: object, attempt: Attempt) -> LaneProgress:
@@ -701,6 +796,11 @@ def _parse_retained_timeline(raw: object, attempt: Attempt) -> LaneProgress:
         or (raw.get("heartbeat_at") is not None and progress.heartbeat_at is None)
         or ("uploads" in raw and (not isinstance(raw["uploads"], dict) or len(progress.uploads) != len(raw["uploads"])))
         or ((raw.get("provider_state") is not None or raw.get("provider_state_at") is not None) and progress.provider is None)
+        or ("checks" in raw and progress.checks != raw["checks"])
+        or (
+            "checks_receipt" in raw
+            and (progress.checks_receipt is None or raw["checks_receipt"] != asdict(progress.checks_receipt))
+        )
     ):
         raise ValueError("start fact did not survive parsing")
     return progress
@@ -1298,6 +1398,8 @@ def _changed(disk: LaneProgress | None, updated: LaneProgress) -> bool:
         or updated.uploads != disk.uploads
         or updated.provider != disk.provider
         or updated.startup_offer != disk.startup_offer
+        or updated.checks != disk.checks
+        or updated.checks_receipt != disk.checks_receipt
     )
 
 
@@ -1670,6 +1772,29 @@ class ProgressRecorder:
         return self._update(
             attempt,
             lambda progress: progress if offer == "unknown" else replace(progress, startup_offer=offer),
+            activity_observable=activity_observable,
+            observer=observer,
+            launch_called_at=launch_called_at,
+            started_at=started_at,
+            agent_id=agent_id,
+        )
+
+    def record_checks(
+        self,
+        attempt: Attempt,
+        state: ChecksState,
+        receipt: CheckoutChecks | None = None,
+        *,
+        activity_observable: bool = True,
+        observer: ObserverState | None = "available",
+        launch_called_at: float | None = None,
+        started_at: float | None = None,
+        agent_id: str | None = None,
+    ) -> LaneProgress:
+        _validate_checks(state, receipt)
+        return self._update(
+            attempt,
+            lambda progress: observe_checks(progress, attempt, state, receipt),
             activity_observable=activity_observable,
             observer=observer,
             launch_called_at=launch_called_at,

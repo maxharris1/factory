@@ -54,7 +54,7 @@ from lib.brief.qa import (
 from lib.dispatch.constants import ORCHESTRATOR
 from lib.dispatch.qa import record_runner_moved, record_stale
 from lib.dispatch.schema import ensure_qa_lanes
-from lib.factory_md import QA_RUNNERS, FactoryConfig, QaConfig
+from lib.factory_md import QA_RUNNERS, FactoryConfig, QaConfig, QaLanePrerequisites
 from lib.health import LOADED_VERSION
 from lib.job_state import has_job_events, record_job_event
 from lib.linear_upload import UPLOAD_CAP_BYTES, LinearClient, LinearError, render, subset
@@ -69,14 +69,15 @@ from lib.qa_evidence import (
     record_evidence_dir, recycle, run_dir, stored, verdict_checkpoint,
 )
 from lib.qa_lane_progress import (
-    BRIEF_REFUSED, CONFIRMED_STOP_REPLY_CLASSES, POLL_MISSED, Attempt, BuildRole, ClosingStatus, FinalOutcome,
-    HeartbeatOffer, HeartbeatRead, LaneProgress, LaunchFailureClass, Milestone, ObservationRecord, ProgressRecorder, ProviderState, ReadTally,
+    BRIEF_REFUSED, CHECKS_RECEIPT_KEYS, CONFIRMED_STOP_REPLY_CLASSES, POLL_MISSED, Attempt, BuildRole,
+    CheckoutChecks, ChecksState, ClosingStatus, FinalOutcome, HeartbeatOffer, HeartbeatRead, LaneProgress,
+    LaunchFailureClass, Milestone, ObservationRecord, ProgressRecorder, ProviderState, ReadTally,
     StartupOffer, StopReply, diagnose, fold_read, last_evidence_at, provider_state, start_class, startup_evidence,
 )
 from lib.qa_runner_policy import MIXED_POLICY_SCHEME, mixed_lane, parse_assignment_record
 from lib.qa_runners import (
     AccountState, AccountStateReader, ActivityEntry, Lane, Launched, LaunchFailed, Runner, RunnerOutage, UsageLimit,
-    pools, submission_uncertain,
+    keeping_uncertain, pools, submission_uncertain,
 )
 from lib.qa_runners._claude_cloud_exec import _sanitize_error_text
 from lib.qa_runners.claude_cloud import (
@@ -88,9 +89,9 @@ from lib.qa_runners.gemini_trial import (
     NEON_LOW, PROVIDER as GEMINI_TRIAL_RUNNER, GeminiTrialRunner, stop_profile, teardown_refusal,
 )
 from lib.qa_storage import (
-    BUNDLE_NAME, CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, HEARTBEAT_CAP, HEARTBEAT_DIR, LIVE_DIR, RESULT_NAME,
-    STARTUP_DIR, STARTUP_PHASES, STARTUP_RECEIPT_CAP, UPLOAD_LAUNCH_ALLOWANCE, Heartbeat, LaneLinks, Storage,
-    StorageError, StoredObject, lane_prefix, links_for_lane, pack_key, parse_heartbeat, run_prefix,
+    BUNDLE_NAME, CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, CHECKS_PHASE, HEARTBEAT_CAP, HEARTBEAT_DIR, LIVE_DIR,
+    RESULT_NAME, STARTUP_DIR, STARTUP_PHASES, STARTUP_RECEIPT_CAP, UPLOAD_LAUNCH_ALLOWANCE, Heartbeat, LaneLinks,
+    Storage, StorageError, StoredObject, lane_prefix, links_for_lane, pack_key, parse_heartbeat, run_prefix,
 )
 from lib.role_context import KnowledgeContext, read_knowledge
 
@@ -1349,7 +1350,8 @@ def decide(rows: Sequence[LaneRow], detail: Detail) -> Decision:
         if row.state in GAPS:
             gap = f"lane {row.lane_no} ({row.kind}): {row.state}, {row.reason}"
             if row.reason and row.reason.startswith("launch-unresolved:"):
-                gap += " (Cursor may have started an agent; it was not confirmed stopped)"
+                source = "an earlier launch" if row.reason == UNRESOLVED_PRIOR else row.runner
+                gap += f" ({source} may have started an agent; it was not confirmed stopped)"
             if row.reason in ("handover-ended", "handover-timeout"):
                 missing = ("result uploaded, evidence bundle missing" if row.result is not None
                            else "verdict checkpoint uploaded, result missing")
@@ -1461,16 +1463,18 @@ def _assignment_receipt_line(
     runner: str,
     accepted_runner: str | None,
     move_reason: str | None,
+    unconfirmed: bool,
 ) -> str | None:
     if detail.assignment is None:
         return None
     assigned = detail.assignment.selected
     reason = move_reason if move_reason in MOVE_REASONS else None
     if accepted_runner is None:
+        accepted = "acceptance unconfirmed" if unconfirmed else "accepted none"
         if runner != assigned:
             suffix = f"attempted {runner}; moved: {reason}" if reason else f"attempted {runner}"
-            return f"Runner: assigned {assigned}, accepted none ({suffix})"
-        return f"Runner: assigned {assigned}, accepted none"
+            return f"Runner: assigned {assigned}, {accepted} ({suffix})"
+        return f"Runner: assigned {assigned}, {accepted}"
     if accepted_runner == assigned:
         return f"Runner: assigned {assigned}, accepted {accepted_runner}"
     if reason:
@@ -1490,6 +1494,7 @@ def render_comment(
     exploration: Sequence[str] = (),
     accepted_runner: str | None | object = _UNSET,
     move_reason: str | None = None,
+    unconfirmed: bool = False,
 ) -> str:
     fields = [
         "kind=qa", f"from={ORCHESTRATOR}", "role=qa", f"head={detail.head}", f"result={decision.result}",
@@ -1513,6 +1518,7 @@ def render_comment(
         runner=runner,
         accepted_runner=resolved_accepted if isinstance(resolved_accepted, str) else None,
         move_reason=move_reason,
+        unconfirmed=unconfirmed,
     )
     if receipt_line is not None:
         parts.append(receipt_line)
@@ -1764,6 +1770,7 @@ class QaWorker:
     linear: LinearClient | None = None
     upload_cap: int = UPLOAD_CAP_BYTES
     place: Callable[[sqlite3.Connection, str, str], bool] = lambda connection, job_id, repo: True
+    pool_machines: MachinesSource | None = field(default=None, repr=False)
     _plans: dict[str, RunPlan] = field(default_factory=dict)
     _telemetry: dict[str, _LocalLaneTelemetry] = field(default_factory=dict, repr=False)
     _telemetry_failed: set[str] = field(default_factory=set)
@@ -1884,6 +1891,7 @@ class QaWorker:
         stop_reply: StopReply | None = None, stop_reply_repeat: bool = False,
         launch_failure: LaunchFailureClass | None = None, provider: ProviderState | None = None,
         heartbeat: Heartbeat | None = None, startup_offer: StartupOffer | None = None,
+        checks: ChecksState | None = None, checks_receipt: CheckoutChecks | None = None,
     ) -> LaneProgress | None:
         attempt = Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
         if milestone is not None and now is None:
@@ -1905,6 +1913,8 @@ class QaWorker:
                     attempt, startup_offer, activity_observable=observable, observer=observer,
                     launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
                 )
+            elif checks is not None:
+                result = recorder.record_checks(attempt, checks, checks_receipt, activity_observable=observable)
             elif heartbeat is not None:
                 result = recorder.record_heartbeat(
                     attempt, heartbeat, activity_observable=observable, observer=observer,
@@ -1955,6 +1965,7 @@ class QaWorker:
         stop_reply: StopReply | None = None, stop_reply_repeat: bool = False,
         launch_failure: LaunchFailureClass | None = None, provider: ProviderState | None = None,
         heartbeat: Heartbeat | None = None, startup_offer: StartupOffer | None = None,
+        checks: ChecksState | None = None, checks_receipt: CheckoutChecks | None = None,
     ) -> LaneProgress | None:
         recorder = self.progress
         if row.runner == LOCAL_DOCKER_RUNNER or recorder is None or isinstance(recorder, _ProgressDefault):
@@ -1964,6 +1975,7 @@ class QaWorker:
                 recorder, row, milestone, now, unavailable=unavailable, pool_member=pool_member,
                 stop_reply=stop_reply, stop_reply_repeat=stop_reply_repeat,
                 launch_failure=launch_failure, provider=provider, heartbeat=heartbeat, startup_offer=startup_offer,
+                checks=checks, checks_receipt=checks_receipt,
             )
 
     def _load_observation(self, row: LaneRow) -> ObservationRecord | None:
@@ -1988,6 +2000,7 @@ class QaWorker:
         evidence = last_evidence_at(progress)
         intervals += f" start={start_class(progress)} last_evidence={'unknown' if evidence is None else _utc(evidence)}"
         observation = self._load_observation(row)
+        intervals += f" {_checks_summary(progress, self._plans.get(row.run_id))}"
         intervals += f" evidence={startup_evidence(progress, observation)} startup={progress.startup_offer}"
         self.log(
             f"qa lane {row.lane_no} of {row.run_id} attempt {row.attempt}: stalled at {diagnosis.stage}; {intervals}"
@@ -2233,6 +2246,8 @@ class QaWorker:
                 continue
             with self.queue.connect() as connection:
                 reason = self._yields(connection, job.id, runner, plan.qa, now)
+                if reason is None and plan.slices and self._pool_unavailable(connection, runner, plan.qa, now):
+                    reason = "claude: no signed-in unpaused QA account"
                 if reason is not None:
                     _restart_wait(connection, job.id, now)
                     if _note_yield(connection, job, reason, now):
@@ -2495,18 +2510,24 @@ class QaWorker:
         runner = row.runner
         replayed = row.launch_called_at is not None
         recovered = replayed and runner != LOCAL_DOCKER_RUNNER
+        may_have_sent = recovered and runner != GEMINI_TRIAL_RUNNER
         with self.queue.connect() as connection:
             if self._yields(connection, job.id, runner, plan.qa, self.queue.now(), plan.detail.assignment) is not None:
                 return "deferred"
+            # A prior launch may already have a remote receipt. Always let its runner reconcile.
+            if first and not replayed and self._pool_unavailable(
+                connection, runner, plan.qa, self.queue.now(), plan.detail.assignment,
+            ):
+                return "deferred"
             # Checked before launch intent is stored, so an interrupted check never looks like a submitted lane.
-            held = not recovered and _unresolved_cursor_launch(connection, job, plan.detail, self.queue.now())
-            if not recovered and not held:
+            prior = None if recovered else _unresolved_prior_launch(connection, job, plan.detail, self.queue.now())
+            if not recovered and prior is None:
                 row = replace(row, launch_called_at=self.queue.now())
                 connection.execute(
                     "UPDATE qa_lanes SET launch_called_at = ? WHERE lane_id = ?", (row.launch_called_at, row.lane_id)
                 )
-        if held:
-            self.log(f"qa lane {row.lane_no} of {row.run_id}: {UNRESOLVED_PRIOR} on {runner}")
+        if prior is not None:
+            self.log(f"qa lane {row.lane_no} of {row.run_id}: {UNRESOLVED_PRIOR} on {runner} (prior on {prior})")
             self._close(row, "gap", UNRESOLVED_PRIOR)
             return "gap"
         limited: list[str] = []
@@ -2520,7 +2541,9 @@ class QaWorker:
                         connection, job, plan, runner, self.queue.now(), spent=persistent_spent
                     )
                 # A replayed launch may already have an agent; moving it off an unusable runner would orphan it.
-                if replayed and unusable in ("backoff", "circuit-open", "shared-account-limit"):
+                if may_have_sent:
+                    unusable = None
+                elif replayed and unusable in ("backoff", "circuit-open", "shared-account-limit"):
                     holds = self._may_hold_agent(row, runner)
                     if holds is None:
                         return "deferred"
@@ -2552,14 +2575,14 @@ class QaWorker:
                     row = moved
                     runner = row.runner
                     build_role = "launch"
-                    replayed = recovered = False
+                    replayed = recovered = may_have_sent = False
                     continue
             try:
-                lane, links, startup_omitted = self._lane(plan, row, runner)
+                with keeping_uncertain(may_have_sent):
+                    lane, links, startup_omitted = self._lane(plan, row, runner)
+                    adapter = self.runners[runner]
                 self._attribute_build(row, build_role)
-                launched = self._trial_launch(plan, row, lane) if self._is_trial(runner) else (
-                    self.runners[runner].launch(lane)
-                )
+                launched = self._trial_launch(plan, row, lane) if self._is_trial(runner) else adapter.launch(lane)
             except _TrialRefused as exc:
                 self._withdraw_build(row)
                 code = exc.code
@@ -2580,7 +2603,7 @@ class QaWorker:
                 row = moved
                 runner = row.runner
                 build_role = "launch"
-                replayed = recovered = False
+                replayed = recovered = may_have_sent = False
                 continue
             except _TrialStopPending:
                 return "deferred"
@@ -2595,7 +2618,7 @@ class QaWorker:
                 self._close(replace(row, launch_called_at=None), "gap", BRIEF_REFUSED)
                 return "gap"
             except (RunnerOutage, UsageLimit) as exc:
-                unresolved = submission_uncertain(exc) and runner == CURSOR_CLOUD_RUNNER
+                unresolved = submission_uncertain(exc) and not self._is_trial(runner)
                 if not first or unresolved:
                     outcome = "launch-unresolved" if unresolved else "launch-failed"
                     self.log(
@@ -2637,7 +2660,7 @@ class QaWorker:
                 row = moved
                 runner = row.runner
                 build_role = "launch"
-                replayed = recovered = False
+                replayed = recovered = may_have_sent = False
                 continue
             except Exception as exc:
                 self.log(
@@ -2683,6 +2706,8 @@ class QaWorker:
             if recovered and not adopted:
                 self._attribute_build(row, "launch")
             startup = "unknown" if adopted else _startup_observation(runner, links, omitted_for_cap=startup_omitted)
+            if not adopted and _checks_participating(plan, runner) and not _has_checks_link(links):
+                self._progress(row, checks="not-offered")
             self._progress(row, startup_offer=startup)
             offer = "unknown" if adopted else _heartbeat_offer(runner, links)
             self._save_observation(row, lambda recorder, attempt: recorder.record_heartbeat_offer(attempt, offer))
@@ -2891,11 +2916,13 @@ class QaWorker:
     def _lane(self, plan: RunPlan, row: LaneRow, runner: str) -> tuple[Lane, LaneLinks, bool]:
         exploration = qa_exploration.config(plan.detail.exploration)
         scenarios, manifest, offer = self._lane_inputs(plan, row, runner, exploration)
+        include_checks = _checks_participating(plan, runner)
         links = links_for_lane(
             row.run_id, row.lane_no, pack_ids(scenarios), plan.qa.timeout_minutes * 60,
             storage=self.storage(plan.repo), repo=plan.repo,
             scenario_ids=() if runner == LOCAL_DOCKER_RUNNER else [s.id for s in scenarios],
             include_startup=runner != LOCAL_DOCKER_RUNNER,
+            include_checks=include_checks,
             attempt=row.attempt if runner == CLAUDE_CLOUD_RUNNER else None,
         )
         facts = LaneFacts(
@@ -2929,14 +2956,19 @@ class QaWorker:
         brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
         startup_omitted = False
         if runner == CLAUDE_CLOUD_RUNNER:
-            for fallback in ({"heartbeat": None}, {"heartbeat": None, "startup": ()}):
+            without_checks = replace(links, startup=tuple(s for s in links.startup if s.phase != CHECKS_PHASE))
+            for smaller in (
+                *((without_checks,) if include_checks else ()),
+                replace(without_checks, heartbeat=None),
+                replace(without_checks, heartbeat=None, startup=()),
+            ):
                 try:
                     check_brief(brief)
                     break
                 except BriefTooLarge:
-                    if "startup" in fallback and links.startup:
+                    if links.startup and not smaller.startup:
                         startup_omitted = True
-                    links = replace(links, **fallback)
+                    links = smaller
                     facts = replace(facts, links=links)
                     brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
         return Lane(
@@ -3022,6 +3054,83 @@ class QaWorker:
             return False
         self._record_stop_reply(row, before, self._read_stop_reply(row))
         return True
+
+    def _pending_checks(self, recorder: ProgressRecorder, row: LaneRow) -> LaneProgress | None:
+        try:
+            progress = recorder.load(Attempt(row.lane_id, row.run_id, row.attempt, row.runner))
+        except Exception as exc:
+            self._note_progress_error(row, exc)
+            return None
+        if progress.checks in ("recorded", "not-offered") or progress.startup_offer in (
+            "omitted:argument-cap", "not-offered",
+        ):
+            return None
+        return progress
+
+    def _checks_read(
+        self, row: LaneRow, repo: str,
+    ) -> tuple[ProgressRecorder, Callable[[], tuple[ChecksState, CheckoutChecks | None]]] | None:
+        plan = self._plans.get(row.run_id)
+        recorder, storage = self.progress, self.storage
+        if plan is None or not _checks_participating(plan, row.runner):
+            return None
+        if storage is None or not isinstance(recorder, ProgressRecorder):
+            return None
+        with self._progress_lock:
+            if self._pending_checks(recorder, row) is None:
+                return None
+        return recorder, lambda: _fetch_checks(storage, repo, row, plan.qa.lane.prerequisites)
+
+    def _read_checks(self, row: LaneRow, repo: str) -> None:
+        read = self._checks_read(row, repo)
+        if read is None:
+            return
+        recorder, fetch = read
+        with self._closing_lock:
+            if self._closed_at(row) is not None:
+                return
+        state, receipt = fetch()
+        with self._closing_lock:
+            if self._closed_at(row) is None:
+                self._save_checks(recorder, row, state, receipt)
+
+    def _start_final_checks(self, row: LaneRow, repo: str, deadline: float) -> Callable[[], None] | None:
+        read = self._checks_read(row, repo)
+        if read is None:
+            return None
+        recorder, fetch = read
+        future: Future[tuple[ChecksState, CheckoutChecks | None]] = Future()
+
+        def finish() -> None:
+            result = fetch()
+            future.set_result(result if time.monotonic() <= deadline else ("unavailable", None))
+
+        try:
+            threading.Thread(target=finish, daemon=True).start()
+        except RuntimeError:
+            future.set_result(("unavailable", None))
+
+        def save() -> None:
+            try:
+                state, receipt = future.result(timeout=max(0.0, deadline - time.monotonic()))
+            except TimeoutError:
+                state, receipt = "unavailable", None
+            self._save_checks(recorder, row, state, receipt)
+
+        return save
+
+    def _save_checks(
+        self, recorder: ProgressRecorder, row: LaneRow, state: ChecksState, receipt: CheckoutChecks | None,
+    ) -> None:
+        with self._progress_lock:
+            current = self._pending_checks(recorder, row)
+            if current is None or current.checks == state:
+                return
+            if current.checks == "malformed" and state != "recorded":
+                return
+            if state == "absent" and current.startup_offer != "requested":
+                return
+            self._progress_locked(recorder, row, checks=state, checks_receipt=receipt)
 
     def _read_heartbeat(self, row: LaneRow, repo: str, *, streaming: bool = False) -> None:
         if row.runner != CLAUDE_CLOUD_RUNNER:
@@ -3610,6 +3719,7 @@ class QaWorker:
                 final.future.set_result(observation)
 
         started: list[tuple[LaneRow, bool]] = []
+        checks: dict[str, Callable[[], None]] = {}
         for row, repo in pending:
             if row.lane_id not in self._closing and self._closed_at(row) is not None:
                 continue
@@ -3619,6 +3729,8 @@ class QaWorker:
             if private and history is None and _in_final_intake(row.reason):
                 continue
             started.append((row, history is not None))
+            if save := self._start_final_checks(row, repo, deadline):
+                checks[row.lane_id] = save
             try:
                 final = _FinalProbe()
                 thread = threading.Thread(target=probe, args=(row, repo, final), daemon=True)
@@ -3648,6 +3760,9 @@ class QaWorker:
             if not milestones and not failed:
                 milestones = [Milestone.RUNNER_ACCEPTED]
             self._record_milestones(row, milestones, failed, observed_at)
+            # A final marker stops later probes, so the checks outcome is saved before it.
+            if save := checks.get(row.lane_id):
+                save()
             if writable and outcome is not None:
                 self._save_observation(
                     row, lambda recorder, attempt: recorder.record_final(attempt, observed_at, outcome),
@@ -3872,6 +3987,7 @@ class QaWorker:
                 polled, whole = self._poll(row, repo, target, activity, times)
                 if not closed:
                     self._read_heartbeat(row, repo, streaming=True)
+                    self._read_checks(row, repo)
             finish = closed and polled > 0 and whole
             if finish:
                 self._end_stream(row)
@@ -4518,6 +4634,9 @@ class QaWorker:
             plan, detail, outcome, runner=runner, attempt=job.request.attempt, lanes=lanes, evidence_url=evidence_url,
             exploration=self._exploration_blocks(plan, rows),
             accepted_runner=accepted_runner, move_reason=move_reason,
+            unconfirmed=any(
+                (row.reason or "").startswith("launch-unresolved:") and row.reason != UNRESOLVED_PRIOR for row in rows
+            ),
         )
         comment_id = self.post(job.request.repo, detail.pr, body, f"<!-- qa-run {detail.run_id} -->")
         if plan.factory.tickets == "linear":
@@ -4672,6 +4791,14 @@ class QaWorker:
             self._finish_telemetry(row)
             runner.stop(agent_id)
         except Exception as exc:
+            called_at = row.launch_called_at
+            if (
+                row.agent_id is None and submission_uncertain(exc) and called_at is not None
+                and self.queue.now() >= called_at + job.request.timeout_seconds
+            ):
+                self.log(f"qa lane {row.lane_id}: launch-unresolved on {row.runner}; not confirmed stopped")
+                self._close(row, "gap", f"launch-unresolved:{type(exc).__name__}")
+                return False
             self.log(f"qa lane {row.lane_id}: stop failed: {type(exc).__name__}; retrying")
             return False
         return True
@@ -4823,6 +4950,8 @@ class QaWorker:
         limit = self._paused(connection, runner, qa, now)
         if limit is not None:
             return _Refusal("paused", RequeueGate(scope="account", until=limit.until))
+        if self._pool_unavailable(connection, runner, qa, now):
+            return _Refusal("paused", RequeueGate(scope="account", until=None))
         if recipient is not None and self._behind_queued(connection, job.id, recipient, now):
             return _Refusal("shared-account-limit", RequeueGate(scope="account", until=None))
         if _open_count(connection, runner) >= self.max_cloud_lanes:
@@ -4912,12 +5041,33 @@ class QaWorker:
             return pre
         if self._paused(connection, runner, qa, now, assignment) is not None:
             return "paused"
+        if self._pool_unavailable(connection, runner, qa, now, assignment):
+            return "paused"
         recipient = self.shares_usage_with.get(runner)
         if recipient is not None and self._behind_queued(connection, job.id, recipient, now):
             return "shared-account-limit"
         if _open_count(connection, runner) >= (1 if self._is_trial(runner) else self.max_cloud_lanes):
             return "capacity"
         return None
+
+    def _pool_unavailable(
+        self, connection: sqlite3.Connection, runner: str, qa: QaConfig, now: float,
+        assignment: Assignment | None = None,
+    ) -> bool:
+        """Consult the launcher's live login holds before reserving fresh pooled work."""
+        if runner != CLAUDE_CLOUD_RUNNER or self.pool_machines is None:
+            return False
+        mixed = _mixed_target(assignment, runner)
+        environment = (
+            mixed[0] if mixed is not None
+            else next((item.environment for item in qa.runners if item.name == runner), None)
+        )
+        accounts = self.serving.get(runner, {}).get(environment)
+        if not accounts:
+            return False
+        states = read_account_states(connection, self.pool_machines(), sorted(accounts), now)
+        # Usage holds already have their own expiry and backoff accounting.
+        return all(states[name].paused or not states[name].signed_in for name in accounts)
 
     def _paused(
         self, connection: sqlite3.Connection, runner: str, qa: QaConfig, now: float,
@@ -5249,26 +5399,53 @@ _STARTUP_RECEIPT_PHASES: Mapping[str, tuple[str, Mapping[str, Milestone]]] = {
 }
 
 
-def _startup_receipt(data: bytes | None, row: LaneRow, phase: str) -> Milestone | None:
-    if not data or len(data) > STARTUP_RECEIPT_CAP or phase not in _STARTUP_RECEIPT_PHASES:
+def _receipt_object(data: bytes | None, row: LaneRow, step: str, fields: frozenset[str]) -> dict | None:
+    if not data or len(data) > STARTUP_RECEIPT_CAP:
         return None
-    step, outcomes = _STARTUP_RECEIPT_PHASES[phase]
-    expected = {
+    identity = {
         "schema": 1, "run_id": row.run_id, "lane": row.lane_no, "attempt": row.attempt,
-        "commit": row.commit, "phase": step, "outcome": None,
+        "commit": row.commit, "phase": step,
     }
+    expected = identity.keys() | fields
     try:
         payload = json.loads(
             data.decode("utf-8"), object_pairs_hook=lambda pairs: dict(pairs) if len(pairs) == len(expected) else None,
         )
     except (ValueError, RecursionError):
         return None
-    outcome = payload.get("outcome") if isinstance(payload, dict) else None
-    if type(outcome) is not str or outcome not in outcomes or payload != expected | {"outcome": outcome}:
+    if not isinstance(payload, dict) or payload.keys() != expected or type(payload["outcome"]) is not str:
         return None
     if any(type(payload[k]) is not int for k in ("schema", "lane", "attempt")):
         return None
-    return outcomes[outcome]
+    return payload if all(payload[k] == v for k, v in identity.items()) else None
+
+
+def _startup_receipt(data: bytes | None, row: LaneRow, phase: str) -> Milestone | None:
+    if phase not in _STARTUP_RECEIPT_PHASES:
+        return None
+    step, outcomes = _STARTUP_RECEIPT_PHASES[phase]
+    payload = _receipt_object(data, row, step, frozenset({"outcome"}))
+    return outcomes.get(payload["outcome"]) if payload is not None else None
+
+
+def _checks_receipt(data: bytes, row: LaneRow, declared: QaLanePrerequisites) -> CheckoutChecks | None:
+    if not (declared.executables or declared.boot_files):
+        return None
+    payload = _receipt_object(data, row, CHECKS_PHASE, CHECKS_RECEIPT_KEYS)
+    if payload is None:
+        return None
+    try:
+        receipt = CheckoutChecks(**{key: payload[key] for key in CHECKS_RECEIPT_KEYS})
+    except ValueError:
+        return None
+    if len(receipt.tools) != len(declared.executables) or len(receipt.files) != len(declared.boot_files):
+        return None
+    if (receipt.outcome == "blocked") != ("0" in receipt.tools or "0" in receipt.files):
+        return None
+    if (receipt.deps == "unchecked") != ("package.json" not in declared.boot_files):
+        return None
+    # _lane selects no required-setting check, so no lane can vouch for a boolean.
+    return receipt if receipt.setting == "unknown" else None
 
 
 def _oversized_fetch(exc: Exception, key: str, cap: int) -> bool:
@@ -5276,6 +5453,22 @@ def _oversized_fetch(exc: Exception, key: str, cap: int) -> bool:
         f"fetch {key}: more than {cap} bytes",
         f"fetch {key}: over {cap} bytes",
     )
+
+
+def _fetch_checks(
+    storage: Callable[[str], Storage], repo: str, row: LaneRow, declared: QaLanePrerequisites,
+) -> tuple[ChecksState, CheckoutChecks | None]:
+    key = f"{lane_prefix(repo, row.run_id, row.lane_no)}{STARTUP_DIR}{CHECKS_PHASE}.json"
+    try:
+        data = _fetch(storage(repo), key, STARTUP_RECEIPT_CAP)
+    except Exception as exc:
+        if _oversized_fetch(exc, key, STARTUP_RECEIPT_CAP):
+            return "malformed", None
+        return "unavailable", None
+    if data is None:
+        return "absent", None
+    receipt = _checks_receipt(data, row, declared)
+    return ("recorded", receipt) if receipt is not None else ("malformed", None)
 
 
 def _startup_milestones(
@@ -5899,6 +6092,28 @@ def _startup_observation(runner: str, links: LaneLinks, *, omitted_for_cap: bool
     return "omitted:argument-cap" if omitted_for_cap else "not-offered"
 
 
+def _checks_participating(plan: RunPlan, runner: str) -> bool:
+    required = plan.qa.lane.prerequisites
+    return runner != LOCAL_DOCKER_RUNNER and bool(required.executables or required.boot_files)
+
+
+def _has_checks_link(links: LaneLinks) -> bool:
+    return any(link.phase == CHECKS_PHASE for link in links.startup)
+
+
+def _checks_summary(progress: LaneProgress, plan: RunPlan | None) -> str:
+    receipt = progress.checks_receipt
+    if receipt is not None:
+        return (
+            f"checks=recorded outcome={receipt.outcome} tools={receipt.tools} files={receipt.files}"
+            f" deps={receipt.deps} setting={receipt.setting}"
+        )
+    never_offered = progress.startup_offer in ("omitted:argument-cap", "not-offered") or (
+        plan is not None and not _checks_participating(plan, progress.attempt.runner)
+    )
+    return f"checks={'not-offered' if progress.checks == 'unknown' and never_offered else progress.checks}"
+
+
 def _heartbeat_offer(runner: str, links: LaneLinks) -> HeartbeatOffer:
     if links.heartbeat is not None:
         return "requested"
@@ -6319,22 +6534,20 @@ def _refused_before_launch(rows: Sequence[LaneRow]) -> bool:
     return bool(gaps) and gaps <= {BRIEF_REFUSED, UNRESOLVED_PRIOR}
 
 
-def _unresolved_cursor_launch(connection: sqlite3.Connection, job: Job, detail: Detail, now: float) -> bool:
+def _unresolved_prior_launch(connection: sqlite3.Connection, job: Job, detail: Detail, now: float) -> str | None:
     # Only an earlier run of the same arm is a retry; a parallel shootout arm runs independently.
-    return connection.execute(
+    prior = connection.execute(
         """
-        SELECT 1 FROM qa_lanes JOIN jobs ON jobs.id = qa_lanes.job_id
-        WHERE qa_lanes.runner = ? AND qa_lanes.reason LIKE 'launch-unresolved:%'
+        SELECT qa_lanes.runner FROM qa_lanes JOIN jobs ON jobs.id = qa_lanes.job_id
+        WHERE qa_lanes.reason LIKE 'launch-unresolved:%'
             AND qa_lanes.launch_called_at IS NOT NULL AND qa_lanes.launch_called_at + jobs.timeout_seconds > ?
             AND qa_lanes.run_id != ? AND lower(jobs.repo) = ? AND jobs.ticket_id = ? AND jobs.head = ?
             AND coalesce(json_extract(jobs.detail, '$.arm'), 'primary') = ?
         LIMIT 1
         """,
-        (
-            CURSOR_CLOUD_RUNNER, now, detail.run_id, job.request.repo.lower(), job.request.ticket_id,
-            job.request.head, detail.arm,
-        ),
-    ).fetchone() is not None
+        (now, detail.run_id, job.request.repo.lower(), job.request.ticket_id, job.request.head, detail.arm),
+    ).fetchone()
+    return None if prior is None else prior[0]
 
 
 def _setup_failure(rows: Sequence[LaneRow], runner: str) -> str | None:
