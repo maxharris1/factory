@@ -51,6 +51,7 @@ from lib.followups import (
     OpenTicketRef,
 )
 from lib.github_actions import (
+    CheckFacts,
     GhResult,
     GitHubReviewActions,
     LinearReviewActions,
@@ -58,6 +59,7 @@ from lib.github_actions import (
     PULL_FILES_LIMIT,
     PartialPullStates,
     Runner,
+    _matches_required,
     _route,
     rate_limited,
     run_gh,
@@ -379,6 +381,24 @@ class _OrderedReads:
     def close(self) -> None:
         if self._pool is not None:
             self._pool.shutdown(cancel_futures=True)
+
+
+def _rollup_checks(
+    snapshot: PullSnapshot | None, required_checks: Sequence[str], *, main_fix: bool
+) -> CheckFacts | None:
+    """The PR rollup's checks, or None when CI must be read from the commit.
+
+    GitHub leaves workflow_dispatch runs out of a PR's rollup, so a recorded
+    main repair's proof can be on the commit while the rollup never changes (#7535).
+    """
+    if snapshot is None:
+        return None
+    names = [str(run.get("name")) for run in snapshot.checks.runs]
+    if main_fix and not all(
+        any(_matches_required(name, (glob,)) for name in names) for glob in required_checks
+    ):
+        return None
+    return snapshot.checks
 
 
 class LivePollSource:
@@ -2338,6 +2358,8 @@ class LivePollSource:
                 raise _TerminalTicket()
         if last is not None:
             comments, ci, hold_inputs, reviews = last.comments, last.ci, last.hold_inputs, last.reviews
+            if _rollup_checks(snapshot, last.required_checks, main_fix=main_fix) is None:
+                ci = self.github.ci_status(project.repo, head, required_checks=last.required_checks)
         else:
             if comments is None:
                 comments = (
@@ -2353,7 +2375,7 @@ class LivePollSource:
                 project.repo,
                 head,
                 required_checks=required_checks,
-                facts=None if snapshot is None else snapshot.checks,
+                facts=_rollup_checks(snapshot, required_checks, main_fix=main_fix),
             )
             reviews = self._reviews(project.repo, number, factory)
             if not fresh and None not in hold_inputs.values():
@@ -2776,11 +2798,12 @@ class LivePollSource:
                 )
             pr_title = _open_title(pull)
             main_fix = self.fed_pulls.main_fix(project.repo, identifier)
+            required_checks = _required_checks_for(factory, pull, main_fix=main_fix)
             raw = self.github.ci_status(
                 project.repo,
                 head,
-                required_checks=_required_checks_for(factory, pull, main_fix=main_fix),
-                facts=None if snapshot is None else snapshot.checks,
+                required_checks=required_checks,
+                facts=_rollup_checks(snapshot, required_checks, main_fix=main_fix),
             )
             ci[head] = self._gated_ci(
                 project.repo, identifier, pr_number, factory, pull, raw, {}, fresh=fresh

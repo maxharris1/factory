@@ -7,14 +7,17 @@ import threading
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import pytest
 
 from lib.dispatcher import TicketRef, TrackedTicket
 from lib.github_actions import GhResult
 from lib.orch_yml import OrchConfig, Project
-from lib.poll_source import POLL_READ_WORKERS, LivePollSource
-from tests.test_live_poll import FACTORY
+from lib.poll_source import POLL_READ_WORKERS, FedPulls, HTTPResult, LivePollSource
+from tests.test_ci_rerun import RerunBoard, feed_main_fix
+from tests.test_ci_workflow_dispatch import check_run, wf_run
+from tests.test_live_poll import FACTORY, config as live_config, linear_issue
 
 REPO = "acme/widgets"
 HELD_FACTORY = FACTORY.format(tickets="github", ship="merge").replace(
@@ -190,15 +193,43 @@ class Pull:
         }
 
 
+@dataclass
+class DispatchedRuns:
+    check_runs: list[dict]
+    workflow_runs: list[dict]
+    unlisted: int = 0
+
+
+def dispatched_shards(head: str, run_id: int = 200, **conclusions: str | None) -> DispatchedRuns:
+    shards = [
+        check_run(
+            run_id + shard,
+            f"test ({shard}/8)",
+            conclusions.get(f"shard_{shard}", "success"),
+            "2026-11-25T01:40:00Z",
+            run_id,
+        )
+        for shard in range(1, 9)
+    ]
+    for shard in shards:
+        shard["head_sha"] = head
+        shard["details_url"] = f"https://github.com/{REPO}/actions/runs/{run_id}/job/{shard['id']}"
+    running = any(shard["conclusion"] is None for shard in shards)
+    workflow = wf_run(run_id, "workflow_dispatch", ".github/workflows/main.yml", "2026-11-25T01:39:55Z")
+    workflow |= {"head_sha": head, "status": "in_progress" if running else "completed"}
+    return DispatchedRuns(shards, [workflow])
+
+
 class GitHub:
-    def __init__(self, *pulls: Pull):
+    def __init__(self, *pulls: Pull, factory: str = HELD_FACTORY):
+        self.dispatched: dict[str, DispatchedRuns] = {}
         self.pulls = {str(pull.number): pull for pull in pulls}
         self.calls: Counter[tuple[str, str]] = Counter()
         self.calls_lock = threading.Lock()
         self.probe_down = False
         self.unprobed: set[str] = set()
         self.errors: list[dict] = []
-        encoded = base64.b64encode(HELD_FACTORY.encode()).decode()
+        encoded = base64.b64encode(factory.encode()).decode()
         self.factory = {"encoding": "base64", "content": encoded}
 
     def reads(self, number: str) -> dict[str, int]:
@@ -213,6 +244,8 @@ class GitHub:
         match path:
             case ["contents", "factory.md"]:
                 route, number, value = "factory", "-", self.factory
+            case ["pulls"]:
+                route, number, value = "branch-pulls", "-", []
             case ["pulls", number]:
                 route, value = "pull", self.pulls[number].rest()
             case ["pulls", number, "files"]:
@@ -226,9 +259,17 @@ class GitHub:
             case ["commits", sha, "check-runs"]:
                 number = self._at_head(sha)
                 route, value = "check-runs", self.pulls[number].check_runs_page()
+                if (runs := self.dispatched.get(sha)) is not None:
+                    listed = value["check_runs"] + runs.check_runs
+                    value = {"total_count": len(listed) + runs.unlisted, "check_runs": listed}
             case ["commits", sha, "status"]:
                 number = self._at_head(sha)
                 route, value = "status", self.pulls[number].combined_status()
+            case ["actions", "runs"]:
+                sha = re.search(r"head_sha=(\w+)", endpoint).group(1)
+                number = self._at_head(sha)
+                runs = self.dispatched[sha].workflow_runs
+                route, value = "workflow-runs", {"total_count": len(runs), "workflow_runs": runs}
             case _:
                 raise AssertionError(f"unexpected gh call {call}")
         with self.calls_lock:
@@ -281,6 +322,7 @@ class Poller:
         *numbers: str,
         allow_merged: bool = False,
         read_workers: int = POLL_READ_WORKERS,
+        fed_pulls: FedPulls | None = None,
     ):
         self.github = github
         self.refs = tuple(
@@ -303,6 +345,7 @@ class Poller:
                 (repo, number, reason)
             ),
             read_workers=read_workers,
+            fed_pulls=fed_pulls,
         )
 
     def cycle(self, at: float | None = None) -> dict[str, TrackedTicket]:
@@ -774,3 +817,150 @@ def test_a_push_seen_by_the_probe_is_never_served_from_ghs_cache() -> None:
 
     assert poller.cycle(at=50)["12"].current_head == "d" * 40
     assert poller.cycle(at=80)["12"].current_head == "d" * 40
+
+
+REPAIR_FACTORY = HELD_FACTORY.replace(
+    "skills: []\n", "skills: []\nfeeder:\n  required_checks: ['test (*)']\n"
+)
+CI_READ = {**NO_READ, "check-runs": 1, "status": 1}
+SHARDS = [f"test ({shard}/8)" for shard in range(1, 9)]
+
+
+def repair_pull(number: int, head: str) -> Pull:
+    return Pull(
+        number,
+        head=head,
+        check_runs=[
+            {"id": 1, "name": "plan", "status": "completed", "conclusion": "success"},
+            {"id": 2, "name": "ci", "status": "completed", "conclusion": "success"},
+        ],
+    )
+
+
+def green_shards(ticket: TrackedTicket) -> list[str]:
+    rows = ticket.ci[ticket.current_head].checks
+    return sorted(row.name for row in rows if row.name in SHARDS and row.conclusion == "success")
+
+
+def test_a_main_repair_sees_dispatched_shards_its_rollup_omits_on_the_next_tracked_read(
+    tmp_path: Path,
+) -> None:
+    board = RerunBoard(tmp_path)
+    feed_main_fix(board, tmp_path, "12", repo=REPO)
+    github = GitHub(
+        repair_pull(12, "a" * 40), repair_pull(13, "b" * 40), factory=REPAIR_FACTORY
+    )
+    poller = Poller(github, "12", "13", fed_pulls=FedPulls(board.queue.path))
+    poller.cycle()
+    poller.cycle()
+    for _ in range(2):
+        waiting = poller.cycle()["12"]
+        assert green_shards(waiting) == []
+        assert github.reads("12") == CI_READ
+        assert github.reads("13") == NO_READ
+
+    github.dispatched["a" * 40] = dispatched_shards("a" * 40, shard_8=None)
+    running = poller.cycle()["12"]
+    assert running.ci["a" * 40].status == "pending"
+    assert green_shards(running) == SHARDS[:7]
+
+    github.dispatched["a" * 40] = dispatched_shards("a" * 40)
+    proved = poller.cycle()["12"]
+    assert proved.ci["a" * 40].status == "success"
+    assert green_shards(proved) == SHARDS
+    assert github.reads("12") == CI_READ
+    assert github.calls["workflow-runs", "12"] == 1
+    assert github.reads("13") == NO_READ
+
+
+def test_a_main_repair_returns_to_batched_reads_once_its_rollup_shows_every_required_check(
+    tmp_path: Path,
+) -> None:
+    board = RerunBoard(tmp_path)
+    feed_main_fix(board, tmp_path, "12", repo=REPO)
+    pull = repair_pull(12, "a" * 40)
+    pull.check_runs.append(
+        {"id": 3, "name": "test (1/1)", "status": "completed", "conclusion": "success"}
+    )
+    github = GitHub(pull, factory=REPAIR_FACTORY)
+    github.dispatched["a" * 40] = DispatchedRuns([], [])
+    poller = Poller(github, "12", fed_pulls=FedPulls(board.queue.path))
+    poller.cycle()
+    poller.cycle()
+
+    poller.cycle()
+
+    assert github.reads("12") == NO_READ
+
+
+@pytest.mark.parametrize("case", ["label-only", "no-ci-base"])
+def test_label_only_and_no_ci_base_repairs_keep_rollup_reads(tmp_path: Path, case: str) -> None:
+    board = RerunBoard(tmp_path)
+    pull = repair_pull(12, "a" * 40)
+    factory = REPAIR_FACTORY
+    if case == "label-only":
+        pull.labels.append("main-fix")
+    else:
+        feed_main_fix(board, tmp_path, "12", repo=REPO)
+        factory = factory.replace("skills: []\n", "skills: []\nci:\n  branches: [release]\n")
+    github = GitHub(pull, factory=factory)
+    poller = Poller(github, "12", fed_pulls=FedPulls(board.queue.path))
+    poller.cycle()
+
+    poller.cycle()
+    assert github.reads("12") == SNAPSHOT_READ
+    for _ in range(2):
+        poller.cycle()
+        assert github.reads("12") == NO_READ
+
+
+def test_a_linear_main_repair_sees_dispatched_shards_its_rollup_omits_on_the_next_tracked_read(
+    tmp_path: Path,
+) -> None:
+    board = RerunBoard(tmp_path)
+    feed_main_fix(board, tmp_path, "AUT-42", repo=REPO, tracker="linear", pr_number="12")
+    github = GitHub(
+        repair_pull(12, "a" * 40),
+        repair_pull(13, "b" * 40),
+        factory=REPAIR_FACTORY.replace("tickets: github", "tickets: linear"),
+    )
+
+    def transport(url, headers, body, timeout) -> HTTPResult:
+        identifier = json.loads(body)["variables"]["id"]
+        return HTTPResult(200, json.dumps({"data": {"issue": linear_issue(identifier=identifier)}}))
+
+    now = [0.0]
+    source = LivePollSource(
+        live_config(linear=True),
+        environ={"LINEAR_KEY": "secret-linear-key"},
+        gh_runner=github,
+        linear_transport=transport,
+        clock=lambda: now[0],
+        fed_pulls=FedPulls(board.queue.path),
+    )
+    refs = (
+        TicketRef(REPO, "AUT-42", "linear", pr_number="12"),
+        TicketRef(REPO, "AUT-43", "linear", pr_number="13"),
+    )
+
+    def cycle() -> TrackedTicket:
+        now[0] += 60
+        github.calls.clear()
+        source.begin_cycle()
+        tickets = {ticket.ticket_id: ticket for ticket in source.tracked_tickets(refs)}
+        source.end_cycle()
+        assert set(tickets) == {"AUT-42", "AUT-43"}
+        return tickets["AUT-42"]
+
+    cycle()
+    for _ in range(2):
+        assert green_shards(cycle()) == []
+        assert github.calls["probe", "-"] == 1
+        assert github.reads("13")["check-runs"] == 0
+
+    github.dispatched["a" * 40] = dispatched_shards("a" * 40)
+    proved = cycle()
+
+    assert proved.ci["a" * 40].status == "success"
+    assert green_shards(proved) == SHARDS
+    assert github.reads("13")["check-runs"] == 0

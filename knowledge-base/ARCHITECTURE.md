@@ -12,6 +12,16 @@
 | Independent checks | Review verdict and QA scenario outcomes for the correct revision and scope | [Review](../lib/brief/review.py), [QA packet](../lib/brief/qa.py), [gate decision](../lib/dispatch/qa.py) |
 | Integration | Effective head, required checks, holds and queue position after base movement | [Transitions](../lib/dispatch/transitions.py), [merge queue](../lib/dispatch/merge_queue.py), [project rules](../factory.md) |
 
+The [poller](../lib/poll/source.py) takes CI from a batched PR summary and reuses
+an unchanged PR's last read. A main repair the feeder recorded is the exception.
+GitHub leaves `workflow_dispatch` runs out of that summary, so a dispatched proof
+can finish on the commit without changing it. While the summary shows no run for
+one of the repair's required checks, each tracked read takes CI from the commit.
+This adds two or three GitHub calls per read, and nothing else about the PR is
+read again. PRs with only a `main-fix` label and bases without CI keep the batched
+read ([read cost tests](../tests/test_poll_tracked_read_cost.py),
+[ready replay](../tests/test_ready_ci_gate.py)).
+
 When one outcome spans several parts, the [planner](../lib/brief/plan.py) assigns
 the full pass test to the integrating part, which depends on every prerequisite.
 Each prerequisite keeps the source criterion ID and requirement tag and names a
