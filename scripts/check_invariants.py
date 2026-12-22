@@ -1588,6 +1588,11 @@ def check_held_loopback_ports(root: Path = ROOT, *, cache: _RepoCache | None = N
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef) and node.name in _PORT_HELPER_NAMES:
                 errors.append(f"{rel}:{node.lineno}: `{node.name}` releases a loopback port; {_RESERVED_PORT_FIX}")
+            if isinstance(node, ast.ImportFrom):
+                errors.extend(
+                    f"{rel}:{node.lineno}: `{alias.name}` releases a loopback port; {_RESERVED_PORT_FIX}"
+                    for alias in node.names if alias.name in _PORT_HELPER_NAMES
+                )
             if isinstance(node, ast.Call):
                 func = node.func
                 name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
@@ -1605,12 +1610,6 @@ def check_held_loopback_ports(root: Path = ROOT, *, cache: _RepoCache | None = N
                 if socket_with and _releases_bound_port(node, parents):
                     errors.append(
                         f"{rel}:{node.lineno}: bind-and-close picks a loopback port; {_RESERVED_PORT_FIX}"
-                    )
-        if rel == "tests/test_qa_cloud.py":
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom) and any(alias.name == "free_port" for alias in node.names):
-                    errors.append(
-                        f"{rel}:{node.lineno}: `free_port` releases a loopback port; {_RESERVED_PORT_FIX}"
                     )
     return errors
 

@@ -880,6 +880,24 @@ def test_held_loopback_port_lint_catches_bind_and_close(tmp_path: Path) -> None:
     assert "tests.loopback.reserved_port()" in joined
 
 
+def test_held_loopback_port_lint_catches_a_helper_import_in_any_test_file(tmp_path: Path) -> None:
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_qa_checkout_receipt.py").write_text(
+        "from tests.test_qa_brief import free_port as pick, run_script\n"
+        "from tests.test_dashboard_http_service import _free_port\n"
+        "from tests.loopback import reserved_port\n"
+        "def test_boot():\n"
+        "    run_script(pick())\n",
+        encoding="utf-8",
+    )
+    fix = "hold the socket with tests.loopback.reserved_port() until the listener owns the port"
+    assert inv.check_held_loopback_ports(tmp_path) == [
+        f"tests/test_qa_checkout_receipt.py:1: `free_port` releases a loopback port; {fix}",
+        f"tests/test_qa_checkout_receipt.py:2: `_free_port` releases a loopback port; {fix}",
+    ]
+
+
 def test_held_loopback_port_lint_catches_an_explicit_close_before_reuse(tmp_path: Path) -> None:
     tests = tmp_path / "tests"
     tests.mkdir()
