@@ -31,7 +31,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from queue import Empty, SimpleQueue
-from typing import IO, Literal, NamedTuple, Protocol, TypedDict, cast, get_args
+from typing import IO, Any, Literal, NamedTuple, Protocol, TypedDict, cast, get_args
 
 from lib import (
     attention,
@@ -54,7 +54,7 @@ from lib.brief.qa import (
 from lib.dispatch.constants import ORCHESTRATOR
 from lib.dispatch.qa import record_runner_moved, record_stale
 from lib.dispatch.schema import ensure_qa_lanes
-from lib.factory_md import QA_RUNNERS, FactoryConfig, QaConfig, QaLanePrerequisites
+from lib.factory_md import QA_RUNNERS, FactoryConfig, QaConfig, QaLane, QaLanePrerequisites
 from lib.health import LOADED_VERSION
 from lib.job_state import has_job_events, record_job_event
 from lib.linear_upload import UPLOAD_CAP_BYTES, LinearClient, LinearError, render, subset
@@ -68,6 +68,7 @@ from lib.qa_evidence import (
     CLOSED_STATES, MANIFEST_NAME, Arrival, EvidenceRefused, PendingBundle, collect, judge_arrivals, lane_dir,
     record_evidence_dir, recycle, run_dir, stored, verdict_checkpoint,
 )
+from lib.qa_lane_profiles import LaneSelection, ReasonCode, policy_identity
 from lib.qa_lane_progress import (
     BRIEF_REFUSED, CHECKS_RECEIPT_KEYS, CONFIRMED_STOP_REPLY_CLASSES, POLL_MISSED, Attempt, BuildRole,
     CheckoutChecks, ChecksState, ClosingStatus, FinalOutcome, HeartbeatOffer, HeartbeatRead, LaneProgress,
@@ -1039,6 +1040,46 @@ class Detail:
 
 
 @dataclass(frozen=True)
+class _LanePin:
+    lane: QaLane
+    cause: Literal["recorded", "unbound", "invalid_record", "policy_drift", "unknown_lane"]
+    record: dict[str, str | bool]
+
+
+def _valid_lane_record(qa: QaConfig, record: Any) -> bool:
+    try:
+        expected = LaneSelection(qa.lane, None, record["default"], record["reason"], record["policy"]).audit_record()
+        well_formed = record == {**expected, "lane": record["lane"]}
+    except (KeyError, TypeError, ValueError):
+        return False
+    return well_formed and (record["reason"] == "variant_selected") is not record["default"]
+
+
+def _pin_lane(qa: QaConfig, detail: Mapping) -> _LanePin | None:
+    if "lane_policy" not in detail and qa.lane_profiles == ():
+        return None
+    identity = policy_identity(qa)
+
+    def default(
+        cause: Literal["unbound", "invalid_record", "policy_drift", "unknown_lane"], reason: ReasonCode,
+    ) -> _LanePin:
+        return _LanePin(qa.lane, cause, LaneSelection(qa.lane, None, True, reason, identity).audit_record())
+
+    if "lane_policy" not in detail:
+        return default("unbound", "missing_binding")
+    record = detail["lane_policy"]
+    if not _valid_lane_record(qa, record):
+        return default("invalid_record", "untrusted_binding")
+    if record["policy"] != identity:
+        return default("policy_drift", "invalid_policy")
+    lanes = (qa.lane,) if record["default"] else tuple(profile.lane for profile in qa.lane_profiles)
+    for lane in lanes:
+        if LaneSelection(lane, None, record["default"], record["reason"], identity).audit_record() == record:
+            return _LanePin(lane, "recorded", record)
+    return default("invalid_record" if record["default"] else "unknown_lane", "untrusted_binding")
+
+
+@dataclass(frozen=True)
 class RunPlan:
     repo: str
     ticket: str
@@ -1048,6 +1089,7 @@ class RunPlan:
     evidence_root: Path
     base_commit: str
     slices: tuple[Slice, ...]
+    lane_pin: _LanePin | None = None
 
     @property
     def ordered_primary(self) -> str | None:
@@ -5115,14 +5157,18 @@ class QaWorker:
         }
 
     def _plan(self, job: Job) -> RunPlan:
-        detail = Detail.of(json.loads(job.request.detail or "{}"))
+        raw = json.loads(job.request.detail or "{}")
+        detail = Detail.of(raw)
         plan = self._plans.get(detail.run_id)
         if plan is not None:
             return plan
         factory = self.factory(job.request.repo)
         if factory.qa is None:
             raise ValueError("factory.md has no qa block")
-        qa = replace(factory.qa, timeout_minutes=job.request.timeout_seconds // 60)
+        pin = _pin_lane(factory.qa, raw)
+        qa = replace(
+            factory.qa, timeout_minutes=job.request.timeout_seconds // 60, lane=pin.lane if pin else factory.qa.lane,
+        )
         entry = self._storage(job)
         rows = self._lanes(detail.run_id)
         base = (
@@ -5139,6 +5185,7 @@ class QaWorker:
             evidence_root=entry.evidence_root.resolve(),
             base_commit=base,
             slices=plan_slices(detail.ids, detail.regression, qa.lanes),
+            lane_pin=pin,
         )
         self._plans[detail.run_id] = plan
         return plan
@@ -6707,6 +6754,17 @@ def _note_yield(connection: sqlite3.Connection, job: Job, reason: str, now: floa
     ).rowcount == 1
 
 
+def _record_lane_policy(connection: sqlite3.Connection, job_id: str, pin: _LanePin, now: float) -> None:
+    if not has_job_events(connection) or connection.execute(
+        "SELECT 1 FROM job_events WHERE job_id = ? AND event = 'qa-lane-policy'", (job_id,)
+    ).fetchone():
+        return
+    detail = {"cause": pin.cause, **{key: value for key, value in pin.record.items() if key != "schema"}}
+    record_job_event(
+        connection, job_id, "qa-lane-policy", json.dumps(detail, separators=(",", ":"), sort_keys=True), now,
+    )
+
+
 def _take(connection: sqlite3.Connection, job_id: str, now: float) -> bool:
     return connection.execute(
         "UPDATE jobs SET state = 'running', last_activity_at = ? WHERE id = ? AND state = 'queued'",
@@ -6727,6 +6785,8 @@ def _reserve(
     commit = plan.base_commit if item.kind in _ON_BASE else plan.detail.head
     _insert(connection, (plan.detail.run_id, job.id, item.index, item.kind, json.dumps(list(item.ids)),
                          commit, plan.base_commit, runner), attempt=attempt, now=now)
+    if plan.lane_pin is not None:
+        _record_lane_policy(connection, job.id, plan.lane_pin, now)
 
 
 def _relaunch(connection: sqlite3.Connection, row: LaneRow, now: float) -> None:
