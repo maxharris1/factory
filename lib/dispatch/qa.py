@@ -744,6 +744,24 @@ def _carried(
     return _configured_runner((chosen, *fallback_names, runner), qa), assignment
 
 
+def _prior_detail(connection: sqlite3.Connection, row: sqlite3.Row, key: str) -> dict[str, object] | None:
+    inline = job_detail.as_object(row["detail"])
+    if inline is None:
+        return None
+    spilled = inline.get(job_detail.MARKER, [])
+    if not isinstance(spilled, list) or not all(isinstance(name, str) for name in spilled):
+        return None
+    if key not in spilled:
+        return inline
+    if key in inline:
+        return None
+    try:
+        detail = job_detail.as_object(job_detail.load_row(connection, row["job_id"], row["detail"]))
+    except (OSError, ValueError):
+        return None
+    return detail if detail is not None and key in detail else None
+
+
 def _first_dispatch(connection: sqlite3.Connection, ticket: TrackedTicket) -> dict[str, object] | None:
     row = connection.execute(
         """
@@ -755,8 +773,7 @@ def _first_dispatch(connection: sqlite3.Connection, ticket: TrackedTicket) -> di
     ).fetchone()
     if row is None:
         return None
-    detail = json.loads(job_detail.load_row(connection, row["job_id"], row["detail"]))
-    return detail if isinstance(detail, dict) else {}
+    return _prior_detail(connection, row, "assignment") or {}
 
 
 @dataclass(frozen=True)
@@ -843,10 +860,13 @@ def _default_lane_record(qa: QaConfig, reason: ReasonCode, identity: str) -> dic
     return LaneSelection(qa.lane, None, True, reason, identity).audit_record()
 
 
-def _lane_covers(
-    qa: QaConfig, prior: dict[str, str | bool] | None, current: dict[str, str | bool],
-) -> bool:
+_PriorLane = dict[str, str | bool] | Literal["unbound"] | None
+
+
+def _lane_covers(qa: QaConfig, prior: _PriorLane, current: dict[str, str | bool]) -> bool:
     if prior is None:
+        return False
+    if prior == "unbound":
         return current["default"] is True
     if prior["policy"] != current["policy"]:
         return False
@@ -1443,7 +1463,7 @@ class QaCoordinator:
         )
         return job
 
-    def _reused_lane(self, run_id: str) -> dict[str, str | bool] | None:
+    def _reused_lane(self, run_id: str) -> _PriorLane:
         with self.connect() as connection:
             row = connection.execute(
                 """
@@ -1454,10 +1474,12 @@ class QaCoordinator:
             ).fetchone()
             if row and row["scope"] == "none":
                 row = self._carried_source(run_id, row["reason"] or "")
-            if row is None:
+            if row is None or row["scope"] == "none":
                 return None
-            detail = job_detail.load_row(connection, row["job_id"], row["detail"])
-            return _recorded_lane(job_detail.as_object(detail) or {})
+            detail = _prior_detail(connection, row, "lane_policy")
+            if detail is None:
+                return None
+            return _recorded_lane(detail) if "lane_policy" in detail else "unbound"
 
     def _unpassed(
         self, ticket: TrackedTicket, live_ids: tuple[str, ...], covers: Callable[[str, Run], bool] | None = None,

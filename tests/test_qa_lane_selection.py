@@ -39,9 +39,13 @@ def _run(path, *names, qa=QA, source=lambda ticket: FEATURES, new=False, **kwarg
     return run
 
 
-def _dispatch(run, body="", *, head=HEAD_A):
+def _enqueue(run, body="", *, head=HEAD_A):
     comment = run.post(f"ready-{head}", ready(head, body=body), head=head)
     run.dispatcher.qa.enqueue(run.thread.snapshot(), comment, head=head, review_round=1)
+
+
+def _dispatch(run, body="", *, head=HEAD_A):
+    _enqueue(run, body, head=head)
     return run.qa_jobs()
 
 
@@ -452,6 +456,85 @@ def test_reuse_prior_verdict(tmp_path, flow, case):
             _assert_policy(jobs[-1], "untrusted_binding", qa=qa)
         else:
             _assert_policy(jobs[-1], "variant_selected", qa.lane_profiles[0], qa)
+
+
+@pytest.mark.parametrize(("flow", "reason", "corruption"), [
+    ("same_patch", "untrusted_binding", {"schema": "qa-lane-audit/v2"}),
+    ("untouched", "mixed_requirements", {"reason": "future_reason"}),
+    ("targeted", "exploratory_run", {"schema": "qa-lane-audit/v2"}),
+])
+def test_reuse_default_refuses_unknown_variant(tmp_path, flow, reason, corruption):
+    names = ("view",) if flow == "same_patch" else ("view", "edit")
+    run, _ = _reuse_setup(tmp_path, flow, *names)
+    old_policy = "qa-lane-policy:v1:" + "0" * 16
+    record = LaneSelection(READ.lane, READ.id, False, "variant_selected", old_policy).audit_record()
+    _edit_last_detail(run, lambda d: d.update(lane_policy={**record, **corruption}))
+
+    factory = run.thread.base.factory
+    qa = factory.qa
+    if flow == "same_patch":
+        brief = replace(run.thread.base.brief_comment, edited_at=5)
+        run.thread.base = replace(run.thread.base, brief_comment=brief)
+    elif flow == "targeted":
+        qa = replace(qa, exploration=QaExploration(("view",), 2, 3), fixtures_load="make seed")
+        run.thread.base = replace(run.thread.base, factory=replace(factory, qa=qa))
+
+    jobs = _dispatch(run, head=HEAD_B)
+    scope = "targeted" if flow == "targeted" else "full"
+    assert _at_b(run)[0] == [(scope, ["qa-1"] if flow == "same_patch" else ["qa-1", "qa-2"])]
+    _assert_policy(jobs[-1], reason, qa=qa)
+
+
+@pytest.mark.parametrize("case", ["null", "contradiction", "extra", "missing_job", "broken"])
+def test_reuse_default_refuses_unresolved_policy(tmp_path, case):
+    run, _ = _reuse_setup(tmp_path, "same_patch", "view", "edit")
+    if case == "null":
+        _edit_last_detail(run, lambda d: d.update(lane_policy=None))
+    elif case == "contradiction":
+        _edit_last_detail(run, lambda d: d["lane_policy"].update(reason="variant_selected"))
+    elif case == "extra":
+        _edit_last_detail(run, lambda d: d["lane_policy"].update(extra=1))
+    else:
+        with run.queue.connect() as connection:
+            if case == "broken":
+                connection.execute("UPDATE qa_runs SET scope='none', job_id=NULL, reason='carried:missing'")
+            else:
+                connection.execute("UPDATE qa_runs SET job_id='missing'")
+            connection.commit()
+
+    _dispatch(run, head=HEAD_B)
+    assert _at_b(run)[0] == [("full", ["qa-1", "qa-2"])]
+
+
+@pytest.mark.parametrize("raw", [
+    pytest.param("not JSON", id="bad_json"),
+    pytest.param('{"spilled":["lane_policy"]}', id="missing_spill"),
+    pytest.param('{"spilled":"lane_policy"}', id="bad_marker"),
+])
+def test_reuse_default_refuses_unreadable_detail(tmp_path, raw):
+    run, _ = _reuse_setup(tmp_path, "same_patch", "view", "edit")
+    with run.queue.connect() as connection:
+        connection.execute("UPDATE jobs SET detail=? WHERE action='qa'", (raw,))
+        connection.commit()
+
+    _enqueue(run, head=HEAD_B)
+    assert run.rows("SELECT scope, state FROM qa_runs WHERE head=?", HEAD_B) == [("full", "queued")]
+
+
+def test_reuse_default_refuses_cyclic_carry(tmp_path):
+    run, diff = _reuse_setup(tmp_path, "same_patch", "view", "edit")
+    _dispatch(run, head=HEAD_B)
+    assert _at_b(run)[1] == [("none", "reported", "PASS", f"carried:{_run_id(run, HEAD_A)}")]
+    with run.queue.connect() as connection:
+        connection.execute(
+            "UPDATE qa_runs SET scope='none', job_id=NULL, reason=? WHERE head=?",
+            (f"carried:{_run_id(run, HEAD_B)}", HEAD_A),
+        )
+        connection.commit()
+    diff.diffs[HEAD_B, HEAD_C] = HeadDiff("p1", SRC)
+    job = _dispatch(run, head=HEAD_C)[-1]
+    assert (job["head"], job["scope"]) == (HEAD_C, "full")
+    _assert_policy(job, "mixed_requirements")
 
 
 def test_reuse_chain_checks_executed_lane(tmp_path, monkeypatch):
