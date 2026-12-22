@@ -108,6 +108,109 @@ and before/after PNGs are readable. Use the summary from that copy. A local
 rehearsal cannot stand in for a hosted receipt. The [matrix](architecture/qa-matched-browser.md)
 tests the environment. Scripted seeded failures never score Grok's judgment.
 
+## Trusted host worker startup
+
+`orch qa-worker` never launches through a personal Cursor sign-in. A trusted host
+that has qualified one starts the same worker from its own launcher and passes a
+typed `PersonalCliSource` to `run_trusted_qa_worker`:
+
+```text
+sys.exit(run_trusted_qa_worker(sys.argv[1:], personal_cli=build_source()))
+```
+
+Keep the launcher and `build_source` on the host, outside this repository and
+every project checkout. No flag, environment variable, `orch.yml` or `factory.md`
+key, job payload or module path can name a source. The entry point takes the
+arguments of `orch qa-worker` and keeps its database lock and account checks. It
+exits 1 if the source has another type or saves no run state. Stop the plain worker
+first, because one database takes one worker.
+
+These prerequisites stay external. Nothing here creates or relaxes them:
+
+- the installed, signed-in personal CLI and its approved stop command
+- the operator's opt-in with a fresh proof bundle for the exact account, revision
+  and environment, including settled billing at zero paid cost
+- the account declared in `machines.yml`, signed in on the orch host, not paused
+  and under its limits
+- `ORCH_QA_GROK_CLI=on` in the worker's environment. Any other value refuses new
+  launches.
+
+A missing, stale or mismatched proof refuses the launch with a `grok-transport-*`
+code. The worker never falls back to the metered API. The help-only 2.0.25
+contract cannot qualify.
+
+This example starts one worker tick against a scratch database. Its source has no
+opt-in and names a CLI that does not exist, so it cannot send. Save it outside the
+checkout and run it with `PYTHONPATH=<factory-checkout> python3 <example>.py`. Expect
+`worker exit status: 0`. Any worker also logs `qa linear: OperationalError` on a
+database this new.
+
+```python
+import tempfile
+import time
+from pathlib import Path
+
+from lib.commands.qa import run_trusted_qa_worker
+from lib.qa_runners.grok_cli import PersonalCliSource
+from lib.qa_runners.grok_cli_lifecycle import GrokCliLifecycle, GrokCliLifecycleConfig
+from lib.qa_runners.grok_cli_send import GrokCliSendConfig, GrokCliSender
+from lib.queue import SQLiteJobQueue
+
+
+def build_source(scratch: Path) -> PersonalCliSource:
+    cli, runs = str(scratch / "no-cli"), scratch / "runs"
+    return PersonalCliSource(
+        opt_in=None,
+        sender=GrokCliSender(GrokCliSendConfig(cli, work_root=runs)),
+        read_status=lambda _profile: (1, b""),
+        lifecycle=GrokCliLifecycle(GrokCliLifecycleConfig(cli, home=scratch, work_root=runs)),
+    )
+
+
+with tempfile.TemporaryDirectory() as folder:
+    scratch = Path(folder).resolve()
+    database, config = scratch / "orch.db", scratch / "orch.yml"
+    SQLiteJobQueue(database, clock=time.time)
+    config.write_text("poll_seconds: 60\ntrusted_logins:\n  owner: [bot]\nprojects:\n  - repo: owner/repo\n")
+    argv = ["--db", str(database), "--orch", str(config), "--once"]
+    print("worker exit status:", run_trusted_qa_worker(argv, personal_cli=build_source(scratch)))
+```
+
+### Roll back with a pending receipt
+
+Keep the source attached until every run it sent is reconciled. The plain worker
+cannot read these receipts. It can move an open lane to another runner while the
+personal run is still active, which duplicates the work. For a run whose agent ID
+is already saved, it calls the metered API instead of the personal CLI.
+
+1. Stop the trusted worker. Do not start the plain one.
+2. Read the receipts in `lanes/` under the sender's `work_root`, without changing
+   them. The `binding` names the lane. A `.pending` file overrides the `.json` file
+   with the same name.
+   - `"state": "launched"` has a saved agent ID. Go to step 4.
+   - `"state": "submitting"` has none, because the reply was lost. Do step 3 first.
+3. For each `submitting` receipt, find its lane in `qa_lanes`.
+   - If the lane is `launching`, cancel its QA run before any restart. A restart
+     first closes the lane as `launch-unresolved`, and a later cancellation skips
+     it and leaves the remote run active. A reviewer's BLOCKED verdict cancels an
+     open run when `qa.gate` is `block`. So does sending a held PR back for changes.
+     `orch job cancel` refuses a running job.
+   - If the lane is already closed or you cannot cancel its run, stop the remote run
+     from the attended hosted control and confirm the end in its history.
+4. Unset `ORCH_QA_GROK_CLI` and restart the same launcher with the same source and
+   work roots. New launches stop. The worker adopts each open lane with a `launched`
+   receipt. For a cancelled run with a `submitting` receipt, it looks up the remote
+   run and stops it without sending again. That lookup needs the original opt-in, a
+   fresh login record and an account that is signed in, not paused and under its
+   limits. It retries until the job times out, then closes the lane as
+   `launch-unresolved`. Use the attended control for that run.
+5. Let the remaining runs finish or cancel them, and confirm each remote end. Never
+   delete a receipt or resend its lane.
+6. Return to plain `orch qa-worker` only when no receipt has an unconfirmed run.
+
+The [worker tests](../tests/test_qa_grok_cli_worker.py) cover both cancellation
+orders and an early return to the plain worker.
+
 ## Redacted inputs
 
 Keep the originals and the mapping outside Git. Use distinct, stable 16-character

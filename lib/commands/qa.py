@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, get_args
+from typing import TYPE_CHECKING, Any, get_args
 
 from lib import health, qa_exploration, qa_fixture_db, qa_lane_investigation, qa_lane_measure, worktrees
 from lib import qa_runners, qa_smoke, verify_upkeep
@@ -31,6 +31,7 @@ from lib.qa_charter import Probe
 from lib.qa_cloud import QaWorker, _scenario, db_account_reader, latest_machines, recipient_serving, serving_accounts_for
 from lib.qa_lane_investigation import Declined, Investigated, InvestigationRequest, ProbeRunner
 from lib.qa_lane_measure import DeadlineExceeded, LaneBinding, LaneProbes, LaneTarget, ScratchOwner
+from lib.qa_runners import cursor_cloud
 from lib.qa_storage import S3Storage, StorageError, check_id, sweep
 from lib.queue import QueueError
 from lib.update_check import merge_base
@@ -39,12 +40,28 @@ from lib.commands.common import (
     _Parser, _db_path, _device_pool, _exit_on_term, _machines_config, _machines_path, _runtime_config,
 )
 
+if TYPE_CHECKING:
+    from lib.qa_runners.grok_cli import PersonalCliSource
+
 _SCRATCH = Path("/tmp")
 _SELECTION = qa_lane_investigation._SELECTION
 _REAL_MONOTONIC = time.monotonic
 
 
-def _qa_worker(argv: list[str]) -> int:
+def run_trusted_qa_worker(argv: list[str], *, personal_cli: PersonalCliSource) -> int:
+    """Run ``orch qa-worker`` with the personal Cursor transport of the host's own launcher.
+
+    See docs/qa-cursor-subscription.md, "Trusted host worker startup".
+    """
+    from lib.qa_runners.grok_cli import PersonalCliSource
+
+    if type(personal_cli) is not PersonalCliSource:
+        print("orch qa-worker: personal_cli must be a PersonalCliSource", file=sys.stderr)
+        return 1
+    return _qa_worker(argv, personal_cli=personal_cli)
+
+
+def _qa_worker(argv: list[str], *, personal_cli: PersonalCliSource | None = None) -> int:
     parser = _Parser(prog="orch qa-worker", add_help=True)
     parser.add_argument("--db", type=Path)
     parser.add_argument("--orch", type=Path)
@@ -60,7 +77,7 @@ def _qa_worker(argv: list[str]) -> int:
             except BlockingIOError:
                 print("orch qa-worker: another qa worker holds this database", file=sys.stderr)
                 return 1
-            worker = _qa_runtime(path, config, args.orch)
+            worker = _qa_runtime(path, config, args.orch, personal_cli=personal_cli)
             machines = health.load_machines(None)
             signal.signal(signal.SIGTERM, _exit_on_term)
             with health.Beater(path, health.QA_WORKER, devices=[orch_host(machines)],
@@ -91,7 +108,7 @@ def _qa_worker(argv: list[str]) -> int:
                     stop.set()
                     for thread in threads:
                         thread.join(timeout=5)
-    except (QueueError, WaitError, OSError, sqlite3.Error, ValueError) as exc:
+    except (QueueError, WaitError, qa_runners.LaunchFailed, OSError, sqlite3.Error, ValueError) as exc:
         print(f"orch qa-worker: {' '.join(str(exc).split())}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
@@ -449,7 +466,9 @@ def _qa_sweep(args: argparse.Namespace) -> int:
     return 0
 
 
-def _qa_runtime(path: Path, config: OrchConfig, orch_path: Path | None = None) -> QaWorker:
+def _qa_runtime(
+    path: Path, config: OrchConfig, orch_path: Path | None = None, *, personal_cli: PersonalCliSource | None = None
+) -> QaWorker:
     source = LivePollSource(config)
     queue = open_queue(path)
     machines = _machines_config(None, required=False)
@@ -474,11 +493,14 @@ def _qa_runtime(path: Path, config: OrchConfig, orch_path: Path | None = None) -
 
     linear_key = os.environ.get(config.linear.api_key_env) if config.linear else None
     machines_now = latest_machines(_machines_path(None), machines)
+    accounts = db_account_reader(queue, machines_now)
     runners = {
-        name: qa_runners.create_for_host(name, machines, db_account_reader(queue, machines_now))
+        name: qa_runners.create_for_host(name, machines, accounts)
         for name in QA_RUNNERS
         if name in qa_runners.registered()
     }
+    if personal_cli is not None:
+        runners[cursor_cloud.RUNNER_NAME] = cursor_cloud.create_for_worker(accounts, personal_cli=personal_cli)
     return QaWorker(
         queue,
         runners=runners,

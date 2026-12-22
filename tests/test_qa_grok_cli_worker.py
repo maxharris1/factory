@@ -4,8 +4,11 @@ import ast
 import fcntl
 import hashlib
 import json
+import os
+import re
 import socket
 import subprocess
+import sys
 import time
 import urllib.request
 from collections.abc import Callable
@@ -16,8 +19,10 @@ from typing import Any
 
 import pytest
 
-from lib import qa_runners
-from lib.machines_yml import MachinesConfig
+from lib import cli, lane_limit, qa_runners
+from lib.commands import qa as qa_command
+from lib.machines_yml import Account, Device, MachinesConfig
+from lib.qa_cloud import QaWorker
 from lib.qa_runners import AgentInfo, Lane, Launched, LaunchFailed, RunnerOutage, registered, submission_uncertain
 from lib.qa_runners.grok_cli import (
     FIRST_MISSING_PROOF_ORDER,
@@ -72,6 +77,7 @@ from lib.qa_runners.grok_cli_send import GrokCliSender
 from lib.qa_trial_profiles import ExecutionReceipt, environment_fingerprint
 from lib.qa_runners.pool import AccountState
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
+from lib.queue import JobRequest, SQLiteJobQueue
 from tests.test_qa_cloud import Lab
 from tests.test_qa_grok_cli_accounts import Evidence, _candidate, _reader
 from tests.test_qa_grok_cli_help import CLAP_CLOUD_HELP, CLAP_GET_HELP, CLAP_LIST_HELP, CLAP_SEND_HELP
@@ -2674,14 +2680,18 @@ class _CloudWorker:
         else:
             self.patch.setenv(grok_cli.PERSONAL_CLI_ENV, value)
 
-    def runner(self, opt_in: object, **source: Any) -> CursorCloudRunner:
+    def source(self, opt_in: object, **changes: Any) -> grok_cli.PersonalCliSource:
         fields = {
             "sender": self.sender, "read_status": lambda _key: self.login, "lifecycle": self.lifecycle,
-            "clock": lambda: NOW, **source,
+            "clock": lambda: NOW, **changes,
         }
-        self.patch.setattr(cursor_cloud, "PERSONAL_CLI_SOURCE", grok_cli.PersonalCliSource(opt_in, **fields))
-        built = qa_runners.create_for_host("cursor-cloud", MachinesConfig(), lambda _names: self.accounts or {ACCOUNT: self.state})
-        assert isinstance(built, CursorCloudRunner) and built._allow_new_api_launches is False
+        return grok_cli.PersonalCliSource(opt_in, **fields)
+
+    def runner(self, opt_in: object, **source: Any) -> CursorCloudRunner:
+        built = cursor_cloud.create_for_worker(
+            lambda _names: self.accounts or {ACCOUNT: self.state}, personal_cli=self.source(opt_in, **source)
+        )
+        assert built._allow_new_api_launches is False
         return built
 
     def refuses(self, opt_in: object, lane: Lane, code: str, *, uncertain: bool = False) -> None:
@@ -2782,7 +2792,6 @@ def test_cursor_cloud_worker_refuses_pilot_pass_and_env_alone(ready: Any, cloud_
     for refused in (_PILOT_AUDIT, pilot_only):
         cloud_worker.refuses(refused, lane, "transport-pilot-pass-only")
     cloud_worker.refuses(replace(opt_in, candidates=iter(opt_in.candidates)), lane, "transport-invalid-opt-in")
-    cloud_worker.patch.setattr(cursor_cloud, "PERSONAL_CLI_SOURCE", None)
     unconfigured = qa_runners.create_for_host("cursor-cloud", MachinesConfig(), lambda _names: {ACCOUNT: AccountState()})
     for act in (lambda: unconfigured.launch(lane), unconfigured.ping):
         with pytest.raises(RunnerOutage, match=f"^{cursor_cloud.METERED_API_LAUNCH_DISABLED_REASON}$"):
@@ -3081,15 +3090,19 @@ class _Killed(BaseException):
 
 
 class _QueuedLane:
-    def __init__(self, tmp_path: Path, worker: _CloudWorker, lane: Lane, opt_in: ProductionOptIn) -> None:
+    def __init__(
+        self, tmp_path: Path, worker: _CloudWorker, lane: Lane, opt_in: ProductionOptIn,
+        runners: tuple[str, ...] = ("cursor-cloud",),
+    ) -> None:
         self.worker, self.lane, self.opt_in = worker, lane, opt_in
-        self.lab = Lab(tmp_path / "lab", lanes=1, runners=("cursor-cloud",), gate="block")
+        self.lab = Lab(tmp_path / "lab", lanes=1, runners=runners, gate="block")
         self.job = self.lab.enqueue(ids=1, runner="cursor-cloud")
         self.lab.silent.add((0, 1))
         self.restart()
 
-    def restart(self) -> None:
-        self.lab.fakes["cursor-cloud"] = _VerifiedLane(self.worker.runner(self.opt_in), self.lane)  # type: ignore[assignment]
+    def restart(self, runner: CursorCloudRunner | None = None) -> None:
+        built = runner or self.worker.runner(self.opt_in)
+        self.lab.fakes["cursor-cloud"] = _VerifiedLane(built, self.lane)  # type: ignore[assignment]
         self.lab.worker = self.lab.new_worker()
 
     def crash(self) -> None:
@@ -3099,6 +3112,16 @@ class _QueuedLane:
     def cancel(self) -> None:
         with self.lab.run.queue.connect() as connection:
             connection.execute("UPDATE jobs SET state = 'cancelled' WHERE id = ?", (self.job,))
+
+    def cancel_run(self) -> None:
+        """Cancel the QA run as a BLOCKED verdict does, leaving its job running."""
+        with self.lab.run.queue.connect() as connection:
+            connection.execute(
+                "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, started_at)"
+                " SELECT DISTINCT run_id, lower(jobs.repo), jobs.ticket_id, jobs.head, 1, 'full', runner, 'primary',"
+                " jobs.id, 'cancelled', launch_called_at FROM qa_lanes JOIN jobs ON jobs.id = job_id WHERE job_id = ?",
+                (self.job,),
+            )
 
     def row(self) -> tuple[Any, ...]:
         [row] = self.lab.run.rows("SELECT state, reason, agent_id FROM qa_lanes WHERE job_id = ?", self.job)
@@ -3168,16 +3191,27 @@ def test_cancelling_after_the_receipt_stops_the_submitted_run(queued: _QueuedLan
     assert len(queued.worker.cli.invocations()) == 1
 
 
-def test_cancelling_during_rollback_finds_a_run_whose_reply_was_lost(queued: _QueuedLane) -> None:
+def _crash_before_reply(queued: _QueuedLane) -> dict[str, Any]:
+    """Send the lane, lose the reply and return the remote run's record."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(grok_cli_send, "_commit_receipt", _kill)
         queued.crash()
     [receipt] = _receipts(queued.worker.cli_root)
-    binding = json.loads(receipt.read_bytes())["binding"]
-    run = {
+    saved = json.loads(receipt.read_bytes())
+    assert saved["state"] == "submitting" and queued.row() == ("launching", None, None)
+    binding = saved["binding"]
+    return {
         **_CLOUD_REPLY, "account": ACCOUNT, "lane_id": binding["lane_id"], "head": binding["head"],
         "environment": queued.lane.environment_name, "repo": binding["repo"],
     }
+
+
+def _listed(run: dict[str, Any]) -> dict[str, Any]:
+    return {"help": _LIVE_HELP, "get": json.dumps(run), "list_stdout": json.dumps({"runs": [run], "next_cursor": None})}
+
+
+def test_cancelling_during_rollback_finds_a_run_whose_reply_was_lost(queued: _QueuedLane) -> None:
+    run = _crash_before_reply(queued)
     queued.can_stop(run["id"])
     queued.cancel()
     queued.worker.switch("off")
@@ -3185,9 +3219,7 @@ def test_cancelling_during_rollback_finds_a_run_whose_reply_was_lost(queued: _Qu
     queued.restart()
     queued.lab.tick()
     assert queued.row() == ("launching", None, None)
-    queued.worker.cli.configure({
-        "help": _LIVE_HELP, "get": json.dumps(run), "list_stdout": json.dumps({"runs": [run], "next_cursor": None}),
-    })
+    queued.worker.cli.configure(_listed(run))
     queued.lab.tick()
     assert _confirmed_stop(queued, run["id"]) and queued.row() == ("cancelled", None, run["id"])
     assert len(queued.worker.cli.invocations()) == 1
@@ -3247,7 +3279,276 @@ def test_cursor_cloud_worker_adopts_only_the_same_model_after_a_refusal(
 def test_recover_holds_the_lane_when_the_cli_source_is_detached(ready: Any, cloud_worker: _CloudWorker) -> None:
     lane, opt_in = ready()
     cloud_worker.runner(opt_in).launch(lane)
-    cloud_worker.patch.setattr(cursor_cloud, "PERSONAL_CLI_SOURCE", None)
     detached = qa_runners.create_for_host("cursor-cloud", MachinesConfig(), lambda _names: {})
     with pytest.raises(RunnerOutage, match=f"^{cursor_cloud.METERED_API_LAUNCH_DISABLED_REASON}$"):
         detached.recover(lane)  # type: ignore[attr-defined]
+
+
+class _TrustedHost:
+    def __init__(self, tmp_path: Path, worker: _CloudWorker) -> None:
+        self.worker, self.db, self.orch = worker, tmp_path / "orch.db", tmp_path / "orch.yml"
+        self.argv = ["--db", str(self.db), "--orch", str(self.orch), "--once"]
+        self.queue = SQLiteJobQueue(self.db, clock=lambda: NOW)
+        self.orch.write_text("poll_seconds: 60\ntrusted_logins:\n  owner: [bot]\nprojects:\n  - repo: owner/repo\n", encoding="utf-8")
+        self.machines: MachinesConfig | None = None
+        self.built: list[QaWorker] = []
+        host = self
+
+        class Recorded(QaWorker):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                host.built.append(self)
+
+        worker.patch.setattr(qa_command, "QaWorker", Recorded)
+        worker.patch.setattr(qa_command, "_machines_config", lambda _path, *, required: self.machines)
+
+    def _started(self, start: Callable[[], int]) -> CursorCloudRunner:
+        count = len(self.built)
+        assert start() == 0 and len(self.built) == count + 1
+        runner = self.built[-1].runners["cursor-cloud"]
+        assert isinstance(runner, CursorCloudRunner)
+        return runner
+
+    def trusted(self, opt_in: object) -> CursorCloudRunner:
+        source = self.worker.source(opt_in)
+        return self._started(lambda: qa_command.run_trusted_qa_worker(self.argv, personal_cli=source))
+
+    def plain(self) -> CursorCloudRunner:
+        return self._started(lambda: cli.main(["qa-worker", *self.argv]))
+
+    def refuses(self, opt_in: object, lane: Lane, code: str) -> None:
+        calls = _cli_calls(self.worker.cli)
+        with pytest.raises(RunnerOutage, match=f"^grok-transport-{code}$") as info:
+            self.trusted(opt_in).launch(lane)
+        assert not submission_uncertain(info.value) and _cli_calls(self.worker.cli) == calls
+
+
+@pytest.fixture
+def host(tmp_path: Path, cloud_worker: _CloudWorker) -> _TrustedHost:
+    return _TrustedHost(tmp_path, cloud_worker)
+
+
+def _refuses_as_metered(runner: CursorCloudRunner, lane: Lane) -> None:
+    for act in (lambda: runner.launch(lane), runner.ping):
+        with pytest.raises(RunnerOutage, match=f"^{cursor_cloud.METERED_API_LAUNCH_DISABLED_REASON}$"):
+            act()
+
+
+def test_trusted_worker_entry_sends_once_and_reuses_its_receipt(ready: Any, host: _TrustedHost) -> None:
+    lane, opt_in = ready()
+    module, registry, for_host = dict(vars(cursor_cloud)), dict(qa_runners._REGISTRY), dict(qa_runners._FOR_HOST)
+
+    launched = host.trusted(opt_in).launch(lane)
+    assert launched == Launched(_CLOUD_REPLY["id"], _CLOUD_REPLY["url"]) and launched.adopted is False
+    again = host.trusted(opt_in).launch(lane)
+    assert again == launched and again.adopted is True
+    _refuses_as_metered(host.plain(), replace(lane, lane_id="second-worker"))
+
+    assert len(host.worker.cli.invocations()) == 1 and len(_receipts(host.worker.cli_root)) == 1
+    assert not list(host.worker.rest_root.glob("lanes/*.json"))
+    assert (vars(cursor_cloud), qa_runners._REGISTRY, qa_runners._FOR_HOST) == (module, registry, for_host)
+
+
+def test_trusted_worker_entry_keeps_the_worker_lock(
+    ready: Any, host: _TrustedHost, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, opt_in = ready()
+    with open(f"{host.db}.qa-worker.lock", "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert qa_command.run_trusted_qa_worker(host.argv, personal_cli=host.worker.source(opt_in)) == 1
+    assert capsys.readouterr().err == "orch qa-worker: another qa worker holds this database\n"
+    assert host.built == [] and _cli_calls(host.worker.cli) == (0, 0, 0)
+    assert host.trusted(opt_in) is host.built[0].runners["cursor-cloud"]
+
+
+def test_trusted_worker_entry_keeps_the_account_checks(ready: Any, host: _TrustedHost) -> None:
+    lane, opt_in = ready()
+
+    def declare(**account: Any) -> None:
+        device = Device("pc", 4, {"cursor": "cursor-bot"}, accounts={"cursor": ACCOUNT})
+        host.machines = MachinesConfig(
+            devices=(device,), orch_host="pc", accounts=(Account(ACCOUNT, "cursor", **account),)
+        )
+
+    declare(paused=True)
+    host.refuses(opt_in, lane, "paused")
+    host.machines = MachinesConfig(devices=host.machines.devices, orch_host="pc")
+    host.refuses(opt_in, lane, "paused")
+
+    declare()
+    job = host.queue.enqueue(
+        JobRequest("acme/app", "9", "build", "cursor", "go-9", 60), dedupe_key="build:9"
+    ).id
+    with host.queue.connect() as connection:
+        lane_limit.record(
+            connection, job_id=job, harness="cursor", bot="cursor-bot", account=ACCOUNT,
+            limit=lane_limit.UsageLimit(int(NOW) + 600), now=NOW,
+        )
+    host.refuses(opt_in, lane, "exhausted")
+    with host.queue.connect() as connection:
+        connection.execute(f"DELETE FROM {lane_limit.ACCOUNT_TABLE}")
+    assert _cli_calls(host.worker.cli) == (0, 0, 0) and _receipts(host.worker.cli_root) == []
+    assert host.trusted(opt_in).launch(lane).adopted is False
+
+
+def _swapped_profile(opt_in: ProductionOptIn, tmp_path: Path) -> ProductionOptIn:
+    other = _candidate(tmp_path / "other", "personal-other")
+    opt_in.evidence.enroll(other, "login-other")
+    return replace(opt_in, candidates=(replace(opt_in.candidates[0], profile=other.profile),))
+
+
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [
+        pytest.param(lambda o, _: _without_proof("billing")(None, o)[1], "missing-proof", id="billing-absent"),
+        pytest.param(
+            lambda o, _: _with_proof(o, "billing", recorded_at=NOW - _BOUND_MAX_AGE - 1), "stale-proof",
+            id="billing-stale",
+        ),
+        pytest.param(lambda o, _: _with_proof(o, "billing", head="other"), "scope-mismatch", id="changed-head"),
+        pytest.param(lambda o, _: _with_proof(o, "billing", account="other"), "scope-mismatch", id="changed-account"),
+        pytest.param(_swapped_profile, "swapped-profile", id="changed-profile"),
+        pytest.param(lambda o, _: _with_2_0_25_help(o, _clap_help()), "contract-unverified", id="2.0.25-clap"),
+        pytest.param(
+            lambda o, _: _with_2_0_25_help(o, grok_cli_2_0_25_help()), "contract-unverified", id="2.0.25-legacy"
+        ),
+    ],
+)
+def test_trusted_worker_entry_refusal_matrix(
+    ready: Any, host: _TrustedHost, tmp_path: Path, change: Callable[[ProductionOptIn, Path], ProductionOptIn], code: str
+) -> None:
+    lane, opt_in = ready()
+    host.refuses(change(opt_in, tmp_path), lane, code)
+    assert _cli_calls(host.worker.cli) == (0, 0, 0) and _receipts(host.worker.cli_root) == []
+    assert not list(host.worker.rest_root.glob("lanes/*.json"))
+
+
+@pytest.mark.parametrize("value", [None, "off", "ON"])
+def test_trusted_worker_entry_opt_out_keeps_receipts_reconcilable(
+    ready: Any, host: _TrustedHost, value: str | None
+) -> None:
+    lane, opt_in = ready()
+    agent = host.trusted(opt_in).launch(lane).agent_id
+    host.worker.switch(value)
+    host.refuses(opt_in, replace(lane, lane_id="fresh"), "opt-in-disabled")
+
+    host.worker.patch.setattr(subprocess, "Popen", _POPEN_WITHOUT_SENDER_GUARD)
+    host.worker.use_lifecycle(_stop_scenario(
+        [_status_reply(agent, "running"), _status_reply(agent, "stopped")],
+        stop=_j({"id": agent, "account": ACCOUNT, "acknowledged": True}),
+    ))
+    rolled_back = host.trusted(opt_in)
+    adopted = rolled_back.launch(lane)
+    assert adopted.agent_id == agent and adopted.adopted is True
+    assert rolled_back.status(agent) == "running"
+    rolled_back.stop(agent)
+    saved = host.worker.lifecycle.load_state(agent)
+    assert saved and saved.stop and saved.stop.status == "confirmed"
+    assert len(host.worker.cli.invocations()) == 1
+
+
+@pytest.mark.parametrize("cancelled_first", [True, False], ids=["cancel-then-restart", "restart-then-cancel"])
+def test_rollback_stops_a_lost_reply_run_only_if_cancelled_before_the_restart(
+    queued: _QueuedLane, host: _TrustedHost, cancelled_first: bool
+) -> None:
+    run = _crash_before_reply(queued)
+    queued.can_stop(run["id"])
+    queued.worker.cli.configure(_listed(run))
+    queued.worker.switch(None)
+
+    def restart() -> None:
+        queued.restart(host.trusted(queued.opt_in))
+        queued.lab.tick()
+
+    for step in (queued.cancel_run, restart) if cancelled_first else (restart, queued.cancel_run, restart):
+        step()
+    expected = ("cancelled", None, run["id"]) if cancelled_first else ("gap", "launch-unresolved:RunnerOutage", None)
+    assert queued.row() == expected and _confirmed_stop(queued, run["id"]) is cancelled_first
+    assert len(queued.worker.cli.invocations()) == 1
+
+
+@pytest.mark.parametrize("attached", [True, False], ids=["source-attached", "source-detached"])
+def test_detaching_the_source_early_duplicates_a_submitted_lane(
+    tmp_path: Path, ready: Any, host: _TrustedHost, attached: bool
+) -> None:
+    (tmp_path / "lab").mkdir()
+    queued = _QueuedLane(tmp_path, host.worker, *ready(), runners=("cursor-cloud", "claude-cloud"))
+    _crash_after_receipt(queued)
+    host.worker.switch(None)
+    queued.restart(host.trusted(queued.opt_in) if attached else host.plain())
+    queued.lab.tick()
+    [lane] = queued.lab.run.rows("SELECT runner, state, agent_id FROM qa_lanes")
+    expected = ("cursor-cloud", _CLOUD_REPLY["id"]) if attached else ("claude-cloud", "claude-cloud-1")
+    assert tuple(lane) == (expected[0], "running", expected[1])
+    [receipt] = _receipts(host.worker.cli_root)
+    assert json.loads(receipt.read_bytes())["state"] == "launched"
+
+
+def test_a_plain_worker_reads_a_saved_personal_run_through_the_metered_api(ready: Any, host: _TrustedHost) -> None:
+    lane, opt_in = ready()
+    agent = host.trusted(opt_in).launch(lane).agent_id
+    plain = host.plain()
+    for act in (plain.status, plain.stop):
+        with pytest.raises(AssertionError, match="^unexpected REST call: GET "):
+            act(agent)
+
+
+def test_trusted_worker_entry_accepts_only_a_typed_source(
+    ready: Any, host: _TrustedHost, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, opt_in = ready()
+
+    class Subclass(grok_cli.PersonalCliSource):
+        pass
+
+    source = host.worker.source(opt_in)
+    for refused in (None, dict(vars(source)), opt_in, _PILOT_AUDIT, "host:source", Subclass(**vars(source))):
+        assert qa_command.run_trusted_qa_worker(host.argv, personal_cli=refused) == 1  # type: ignore[arg-type]
+        assert capsys.readouterr().err == "orch qa-worker: personal_cli must be a PersonalCliSource\n"
+    unsaved = replace(source, lifecycle=None)
+    assert qa_command.run_trusted_qa_worker(host.argv, personal_cli=unsaved) == 1
+    assert capsys.readouterr().err == "orch qa-worker: grok-transport-config\n"
+    assert host.built == [] and _cli_calls(host.worker.cli) == (0, 0, 0)
+
+
+def test_no_argument_project_or_job_payload_supplies_a_source(
+    host: _TrustedHost, queued: _QueuedLane, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["qa-worker", *host.argv, "--personal-cli", "host:source"]) == 2
+    config = host.orch.read_text(encoding="utf-8")
+    host.orch.write_text(f"{config}personal_cli: host:source\n", encoding="utf-8")
+    assert cli.main(["qa-worker", *host.argv]) == 1
+    assert "unknown field 'personal_cli'" in capsys.readouterr().err and host.built == []
+    host.orch.write_text(config, encoding="utf-8")
+
+    plain = host.plain()
+    _refuses_as_metered(plain, queued.lane)
+    queued.lab.fakes["cursor-cloud"] = _VerifiedLane(plain, queued.lane)  # type: ignore[assignment]
+    queued.lab.worker = queued.lab.new_worker()
+    with queued.lab.run.queue.connect() as connection:
+        [(detail,)] = connection.execute("SELECT detail FROM jobs WHERE id = ?", (queued.job,)).fetchall()
+        claims = {"personal_cli": "host:source", "opt_in": {"enabled": True}, "ready": True}
+        connection.execute(
+            "UPDATE jobs SET detail = ? WHERE id = ?", (json.dumps({**json.loads(detail), **claims}), queued.job)
+        )
+    queued.lab.tick()
+    assert cursor_cloud.METERED_API_LAUNCH_DISABLED_REASON in " ".join(queued.lab.logs)
+    assert _cli_calls(host.worker.cli) == (0, 0, 0) and _receipts(host.worker.cli_root) == []
+
+
+def test_trusted_host_runbook_example_runs_offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runbook = (ROOT / "docs/qa-cursor-subscription.md").read_text(encoding="utf-8")
+    [section] = re.findall(r"^## Trusted host worker startup\n(.*?)(?=^## )", runbook, re.M | re.S)
+    [example] = re.findall(r"^```python\n(.*?)^```$", section, re.M | re.S)
+    script = tmp_path / "example.py"
+    script.write_text(example, encoding="utf-8")
+    monkeypatch.setattr(subprocess, "Popen", _POPEN_WITHOUT_SENDER_GUARD)
+    env = {
+        "PATH": os.environ["PATH"], "HOME": str(tmp_path), "TMPDIR": str(tmp_path), "PYTHONPATH": str(ROOT),
+        grok_cli.PERSONAL_CLI_ENV: "on",
+    }
+    ran = subprocess.run(
+        [sys.executable, str(script)], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60, check=False
+    )
+    assert (ran.returncode, ran.stdout) == (0, "worker exit status: 0\n"), ran.stderr
+    assert "run_trusted_qa_worker" in example and not re.search(r"/Users/|/home/|@|personal-", section)
