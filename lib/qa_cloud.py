@@ -77,7 +77,7 @@ from lib.qa_lane_progress import (
 from lib.qa_runner_policy import MIXED_POLICY_SCHEME, mixed_lane, parse_assignment_record
 from lib.qa_runners import (
     AccountState, AccountStateReader, ActivityEntry, Lane, Launched, LaunchFailed, Runner, RunnerOutage, UsageLimit,
-    pools, submission_uncertain,
+    keeping_uncertain, pools, submission_uncertain,
 )
 from lib.qa_runners._claude_cloud_exec import _sanitize_error_text
 from lib.qa_runners.claude_cloud import (
@@ -1350,7 +1350,8 @@ def decide(rows: Sequence[LaneRow], detail: Detail) -> Decision:
         if row.state in GAPS:
             gap = f"lane {row.lane_no} ({row.kind}): {row.state}, {row.reason}"
             if row.reason and row.reason.startswith("launch-unresolved:"):
-                gap += " (Cursor may have started an agent; it was not confirmed stopped)"
+                source = "an earlier launch" if row.reason == UNRESOLVED_PRIOR else row.runner
+                gap += f" ({source} may have started an agent; it was not confirmed stopped)"
             if row.reason in ("handover-ended", "handover-timeout"):
                 missing = ("result uploaded, evidence bundle missing" if row.result is not None
                            else "verdict checkpoint uploaded, result missing")
@@ -1462,16 +1463,18 @@ def _assignment_receipt_line(
     runner: str,
     accepted_runner: str | None,
     move_reason: str | None,
+    unconfirmed: bool,
 ) -> str | None:
     if detail.assignment is None:
         return None
     assigned = detail.assignment.selected
     reason = move_reason if move_reason in MOVE_REASONS else None
     if accepted_runner is None:
+        accepted = "acceptance unconfirmed" if unconfirmed else "accepted none"
         if runner != assigned:
             suffix = f"attempted {runner}; moved: {reason}" if reason else f"attempted {runner}"
-            return f"Runner: assigned {assigned}, accepted none ({suffix})"
-        return f"Runner: assigned {assigned}, accepted none"
+            return f"Runner: assigned {assigned}, {accepted} ({suffix})"
+        return f"Runner: assigned {assigned}, {accepted}"
     if accepted_runner == assigned:
         return f"Runner: assigned {assigned}, accepted {accepted_runner}"
     if reason:
@@ -1491,6 +1494,7 @@ def render_comment(
     exploration: Sequence[str] = (),
     accepted_runner: str | None | object = _UNSET,
     move_reason: str | None = None,
+    unconfirmed: bool = False,
 ) -> str:
     fields = [
         "kind=qa", f"from={ORCHESTRATOR}", "role=qa", f"head={detail.head}", f"result={decision.result}",
@@ -1514,6 +1518,7 @@ def render_comment(
         runner=runner,
         accepted_runner=resolved_accepted if isinstance(resolved_accepted, str) else None,
         move_reason=move_reason,
+        unconfirmed=unconfirmed,
     )
     if receipt_line is not None:
         parts.append(receipt_line)
@@ -2505,6 +2510,7 @@ class QaWorker:
         runner = row.runner
         replayed = row.launch_called_at is not None
         recovered = replayed and runner != LOCAL_DOCKER_RUNNER
+        may_have_sent = recovered and runner != GEMINI_TRIAL_RUNNER
         with self.queue.connect() as connection:
             if self._yields(connection, job.id, runner, plan.qa, self.queue.now(), plan.detail.assignment) is not None:
                 return "deferred"
@@ -2514,14 +2520,14 @@ class QaWorker:
             ):
                 return "deferred"
             # Checked before launch intent is stored, so an interrupted check never looks like a submitted lane.
-            held = not recovered and _unresolved_cursor_launch(connection, job, plan.detail, self.queue.now())
-            if not recovered and not held:
+            prior = None if recovered else _unresolved_prior_launch(connection, job, plan.detail, self.queue.now())
+            if not recovered and prior is None:
                 row = replace(row, launch_called_at=self.queue.now())
                 connection.execute(
                     "UPDATE qa_lanes SET launch_called_at = ? WHERE lane_id = ?", (row.launch_called_at, row.lane_id)
                 )
-        if held:
-            self.log(f"qa lane {row.lane_no} of {row.run_id}: {UNRESOLVED_PRIOR} on {runner}")
+        if prior is not None:
+            self.log(f"qa lane {row.lane_no} of {row.run_id}: {UNRESOLVED_PRIOR} on {runner} (prior on {prior})")
             self._close(row, "gap", UNRESOLVED_PRIOR)
             return "gap"
         limited: list[str] = []
@@ -2535,7 +2541,9 @@ class QaWorker:
                         connection, job, plan, runner, self.queue.now(), spent=persistent_spent
                     )
                 # A replayed launch may already have an agent; moving it off an unusable runner would orphan it.
-                if replayed and unusable in ("backoff", "circuit-open", "shared-account-limit"):
+                if may_have_sent:
+                    unusable = None
+                elif replayed and unusable in ("backoff", "circuit-open", "shared-account-limit"):
                     holds = self._may_hold_agent(row, runner)
                     if holds is None:
                         return "deferred"
@@ -2567,14 +2575,14 @@ class QaWorker:
                     row = moved
                     runner = row.runner
                     build_role = "launch"
-                    replayed = recovered = False
+                    replayed = recovered = may_have_sent = False
                     continue
             try:
-                lane, links, startup_omitted = self._lane(plan, row, runner)
+                with keeping_uncertain(may_have_sent):
+                    lane, links, startup_omitted = self._lane(plan, row, runner)
+                    adapter = self.runners[runner]
                 self._attribute_build(row, build_role)
-                launched = self._trial_launch(plan, row, lane) if self._is_trial(runner) else (
-                    self.runners[runner].launch(lane)
-                )
+                launched = self._trial_launch(plan, row, lane) if self._is_trial(runner) else adapter.launch(lane)
             except _TrialRefused as exc:
                 self._withdraw_build(row)
                 code = exc.code
@@ -2595,7 +2603,7 @@ class QaWorker:
                 row = moved
                 runner = row.runner
                 build_role = "launch"
-                replayed = recovered = False
+                replayed = recovered = may_have_sent = False
                 continue
             except _TrialStopPending:
                 return "deferred"
@@ -2610,7 +2618,7 @@ class QaWorker:
                 self._close(replace(row, launch_called_at=None), "gap", BRIEF_REFUSED)
                 return "gap"
             except (RunnerOutage, UsageLimit) as exc:
-                unresolved = submission_uncertain(exc) and runner == CURSOR_CLOUD_RUNNER
+                unresolved = submission_uncertain(exc) and not self._is_trial(runner)
                 if not first or unresolved:
                     outcome = "launch-unresolved" if unresolved else "launch-failed"
                     self.log(
@@ -2652,7 +2660,7 @@ class QaWorker:
                 row = moved
                 runner = row.runner
                 build_role = "launch"
-                replayed = recovered = False
+                replayed = recovered = may_have_sent = False
                 continue
             except Exception as exc:
                 self.log(
@@ -4626,6 +4634,9 @@ class QaWorker:
             plan, detail, outcome, runner=runner, attempt=job.request.attempt, lanes=lanes, evidence_url=evidence_url,
             exploration=self._exploration_blocks(plan, rows),
             accepted_runner=accepted_runner, move_reason=move_reason,
+            unconfirmed=any(
+                (row.reason or "").startswith("launch-unresolved:") and row.reason != UNRESOLVED_PRIOR for row in rows
+            ),
         )
         comment_id = self.post(job.request.repo, detail.pr, body, f"<!-- qa-run {detail.run_id} -->")
         if plan.factory.tickets == "linear":
@@ -4780,6 +4791,14 @@ class QaWorker:
             self._finish_telemetry(row)
             runner.stop(agent_id)
         except Exception as exc:
+            called_at = row.launch_called_at
+            if (
+                row.agent_id is None and submission_uncertain(exc) and called_at is not None
+                and self.queue.now() >= called_at + job.request.timeout_seconds
+            ):
+                self.log(f"qa lane {row.lane_id}: launch-unresolved on {row.runner}; not confirmed stopped")
+                self._close(row, "gap", f"launch-unresolved:{type(exc).__name__}")
+                return False
             self.log(f"qa lane {row.lane_id}: stop failed: {type(exc).__name__}; retrying")
             return False
         return True
@@ -6515,22 +6534,20 @@ def _refused_before_launch(rows: Sequence[LaneRow]) -> bool:
     return bool(gaps) and gaps <= {BRIEF_REFUSED, UNRESOLVED_PRIOR}
 
 
-def _unresolved_cursor_launch(connection: sqlite3.Connection, job: Job, detail: Detail, now: float) -> bool:
+def _unresolved_prior_launch(connection: sqlite3.Connection, job: Job, detail: Detail, now: float) -> str | None:
     # Only an earlier run of the same arm is a retry; a parallel shootout arm runs independently.
-    return connection.execute(
+    prior = connection.execute(
         """
-        SELECT 1 FROM qa_lanes JOIN jobs ON jobs.id = qa_lanes.job_id
-        WHERE qa_lanes.runner = ? AND qa_lanes.reason LIKE 'launch-unresolved:%'
+        SELECT qa_lanes.runner FROM qa_lanes JOIN jobs ON jobs.id = qa_lanes.job_id
+        WHERE qa_lanes.reason LIKE 'launch-unresolved:%'
             AND qa_lanes.launch_called_at IS NOT NULL AND qa_lanes.launch_called_at + jobs.timeout_seconds > ?
             AND qa_lanes.run_id != ? AND lower(jobs.repo) = ? AND jobs.ticket_id = ? AND jobs.head = ?
             AND coalesce(json_extract(jobs.detail, '$.arm'), 'primary') = ?
         LIMIT 1
         """,
-        (
-            CURSOR_CLOUD_RUNNER, now, detail.run_id, job.request.repo.lower(), job.request.ticket_id,
-            job.request.head, detail.arm,
-        ),
-    ).fetchone() is not None
+        (now, detail.run_id, job.request.repo.lower(), job.request.ticket_id, job.request.head, detail.arm),
+    ).fetchone()
+    return None if prior is None else prior[0]
 
 
 def _setup_failure(rows: Sequence[LaneRow], runner: str) -> str | None:

@@ -56,7 +56,7 @@ import termios
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -80,7 +80,9 @@ from lib.qa_runners import (
     Runner,
     RunnerOutage,
     UsageLimit,
+    keeping_uncertain,
     register,
+    submission_uncertain,
     uncertain_submission,
 )
 from lib.qa_runners import _claude_cloud_exec
@@ -533,6 +535,14 @@ def _refuse_model_params(lane: Lane) -> None:
 def launch_failure_class(exc: Exception) -> LaunchFailureClass:
     failure = getattr(exc, "_launch_failure", None) if isinstance(exc, LaunchFailed) else None
     return failure if isinstance(failure, LaunchFailureClass) else LaunchFailureClass.UNKNOWN
+
+
+def _may_have_submitted(exc: LaunchError) -> bool:
+    return submission_uncertain(exc) or (
+        isinstance(exc, LaunchFailed)
+        and not isinstance(exc, BriefTooLarge)
+        and launch_failure_class(exc) in (LaunchFailureClass.NO_REPLY, LaunchFailureClass.UNKNOWN)
+    )
 
 
 class ProjectSetupFailure(StrEnum):
@@ -1039,7 +1049,7 @@ def _helper_outage(label: str, reply: Mapping[str, object]) -> Exception:
         if snippet:
             detail = f"{detail}; output: {snippet}"
     outage = RunnerOutage(f"claude helper on {label} failed ({reply.get('kind')}): {detail}")
-    return uncertain_submission(outage) if reply.get("kind") == "timeout" else outage
+    return uncertain_submission(outage) if reply.get("kind") in ("timeout", "unresolved") else outage
 
 
 def _helper_refused(label: str, reply: Mapping[str, object]) -> Exception:
@@ -1076,11 +1086,18 @@ _HELPER_FAILURES: dict[str, Callable[[str, Mapping[str, object]], Exception]] = 
     "brief_too_large": _helper_brief_too_large,
     "no_account": _helper_no_account,
     "timeout": _helper_outage,
+    "unresolved": _helper_outage,
     "not_found": _helper_outage,
     "os_error": _helper_outage,
     "git_timeout": _helper_outage,
     "git_error": _helper_git_error,
 }
+
+
+# The helper raises these only after it has checked for an earlier send of the lane.
+_AFTER_PRIOR_CHECK = (
+    "brief_too_large", "no_account", "not_found", "git_error", "git_timeout", "git_not_found", "git_os_error",
+)
 
 
 def _reply_text(reply: Mapping[str, object], key: str) -> str:
@@ -1148,14 +1165,15 @@ class _RemoteHelper:
     transport: ByteTransport
 
     def run(
-        self, request: VersionRequest | LaunchRequest | StopRequest, *, timeout: float
+        self, request: VersionRequest | LaunchRequest | StopRequest, *, timeout: float, sent_before: bool = False
     ) -> tuple[subprocess.CompletedProcess[str], Mapping[str, object]]:
-        argv = self.target.argv(_helper_script())
-        payload = json.dumps(asdict(request) | {"op": _HELPER_OPS[type(request)]}).encode("utf-8")
-        reply = _helper_reply(
-            self.target.label, self.transport.exchange(argv, timeout=timeout, input=payload),
-            launch=isinstance(request, LaunchRequest),
-        )
+        with keeping_uncertain(sent_before):
+            argv = self.target.argv(_helper_script())
+            payload = json.dumps(asdict(request) | {"op": _HELPER_OPS[type(request)]}).encode("utf-8")
+            reply = _helper_reply(
+                self.target.label, self.transport.exchange(argv, timeout=timeout, input=payload),
+                launch=isinstance(request, LaunchRequest),
+            )
         if reply.get("ok") is True:
             return subprocess.CompletedProcess(argv, 0, _reply_stdout(reply), _reply_text(reply, "stderr")), reply
         kind = reply.get("kind")
@@ -1172,7 +1190,8 @@ class _RemoteHelper:
             )
             return proc, reply
         failure = _HELPER_FAILURES.get(kind, _helper_refused) if isinstance(kind, str) else _helper_refused
-        raise failure(self.target.label, reply)
+        with keeping_uncertain(sent_before and kind not in _AFTER_PRIOR_CHECK):
+            raise failure(self.target.label, reply)
 
 
 @dataclass(frozen=True)
@@ -1273,6 +1292,35 @@ class ClaudeCloudRunner:
             self._work_root() / "lanes" / f"{_lane_marker_stem(lane_id)}.dispatched",
             home=self._home,
         )
+
+    def _submission_marker(self, lane_id: str) -> Path:
+        return _assert_safe_host_path(
+            self._work_root() / "lanes" / f"{_lane_marker_stem(lane_id)}.submitting",
+            home=self._home,
+        )
+
+    def _sent_before(self, lane_id: str) -> bool:
+        for marker in (self._dispatch_marker(lane_id), self._submission_marker(lane_id)):
+            try:
+                marker.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                return True
+            return True
+        return False
+
+    @contextmanager
+    def _submitting(self, lane_id: str) -> Iterator[None]:
+        """Leave a marker behind unless the CLI definitely refused, so a replay never submits the lane again."""
+        marker = self._submission_marker(lane_id)
+        marker.touch()
+        try:
+            yield
+        except LaunchError as exc:
+            if not _may_have_submitted(exc):
+                marker.unlink(missing_ok=True)
+            raise
 
     def _sessions_dir(self) -> Path:
         return _assert_safe_host_path(self._work_root() / "sessions", home=self._home)
@@ -1593,50 +1641,61 @@ class ClaudeCloudRunner:
         _write_json_atomic(self._lane_marker(lane.lane_id), _lane_record(record))
 
     def launch(self, lane: Lane) -> Launched:
-        _refuse_model_params(lane)
-        if lane.lane_id in self._by_lane:
-            return replace(self._by_lane[lane.lane_id], adopted=True)
-
-        with self._lock(self._lane_lock(lane.lane_id)):
+        with ExitStack() as held:
+            with keeping_uncertain(lane.lane_id not in self._by_lane and self._sent_before(lane.lane_id)):
+                _refuse_model_params(lane)
+                if lane.lane_id in self._by_lane:
+                    return replace(self._by_lane[lane.lane_id], adopted=True)
+                held.enter_context(self._lock(self._lane_lock(lane.lane_id)))
             if lane.lane_id in self._by_lane:
                 return replace(self._by_lane[lane.lane_id], adopted=True)
-            saved = self._saved_lane(lane.lane_id)
-            if saved is not None:
-                self._by_lane[lane.lane_id] = saved
-                return saved
 
-            helper = self._helper()
-            dispatched = self._dispatch_marker(lane.lane_id)
-            # Only a lane sent to the helper before can hold a receipt the helper adopts ahead of its size check.
-            if helper is None or not dispatched.exists():
-                check_brief(lane.brief)
-            try:
-                remote_url = self._validate_lane(lane)
-                accounts = self._resolve_environment(lane)
-            except LaunchFailed as exc:
-                _attributed(exc, LaunchFailureClass.CONFIG)
-                raise
-            labels = self._observed_labels(lane, accounts)
+            sent_before = self._sent_before(lane.lane_id)
+            with keeping_uncertain(sent_before):
+                saved = self._saved_lane(lane.lane_id)
+                if saved is not None:
+                    self._by_lane[lane.lane_id] = saved
+                    return saved
+
+                helper = self._helper()
+                dispatched = self._dispatch_marker(lane.lane_id)
+                if sent_before and (helper is None or self._submission_marker(lane.lane_id).exists()):
+                    raise uncertain_submission(RunnerOutage("claude --cloud previous launch submission is unresolved"))
+                # Only a lane sent to the helper before can hold a receipt the helper adopts ahead of its size check.
+                if not sent_before:
+                    check_brief(lane.brief)
+                try:
+                    remote_url = self._validate_lane(lane)
+                    accounts = self._resolve_environment(lane)
+                except LaunchFailed as exc:
+                    _attributed(exc, LaunchFailureClass.CONFIG)
+                    raise
+                labels = self._observed_labels(lane, accounts)
+                if helper is not None:
+                    _write_json_if_absent(dispatched, {"lane_id": lane.lane_id})
             attempted: list[AccountTarget[_Account]] = []
             with self._noting_refusal(lane, accounts, attempted):
                 if helper is None:
                     started = self._local_launch(lane, remote_url, accounts, labels, attempted)
                 else:
-                    _write_json_if_absent(dispatched, {"lane_id": lane.lane_id})
                     try:
-                        started = self._remote_launch(helper, lane, remote_url, accounts, labels, attempted)
-                    except BriefTooLarge:
-                        dispatched.unlink(missing_ok=True)
+                        started = self._remote_launch(
+                            helper, lane, remote_url, accounts, labels, attempted, sent_before=sent_before
+                        )
+                    except LaunchError as exc:
+                        if not _may_have_submitted(exc):
+                            dispatched.unlink(missing_ok=True)
                         raise
             launched = replace(started.launched, served_by=started.pool_member, adopted=started.adopted)
-            self._persist_markers(
-                lane,
-                launched,
-                checkout=started.checkout,
-                machine=started.machine,
-                config_dir=started.config_dir,
-                host=None if helper is None else helper.target.label,
-            )
+            with keeping_uncertain(True):
+                self._persist_markers(
+                    lane,
+                    launched,
+                    checkout=started.checkout,
+                    machine=started.machine,
+                    config_dir=started.config_dir,
+                    host=None if helper is None else helper.target.label,
+                )
             self._by_lane[lane.lane_id] = launched
             return launched
 
@@ -1751,25 +1810,26 @@ class ClaudeCloudRunner:
                 self._prepare_checkout(lane, remote_url)
             argv = self.build_launch_argv(lane, cli_environment=account.cli_environment)
             attempted = True
-            try:
-                proc = self._run_pty(
-                    argv,
-                    cwd=checkout,
-                    env=cli_env,
-                    timeout=self.config.launch_timeout_seconds,
-                )
-            except _TrustPromptError as exc:
-                raise _workspace_refusal(str(checkout), str(exc), first_account=first_account) from None
-            except FileNotFoundError:
-                raise RunnerOutage("claude binary is not installed") from None
-            except subprocess.TimeoutExpired as exc:
-                raw_out = exc.output.decode("utf-8", "replace") if isinstance(exc.output, bytes) else (exc.output or "")
-                snippet = _sanitize_error_text(raw_out)
-                msg = f"claude --cloud launch timed out; output: {snippet}" if snippet else "claude --cloud launch timed out"
-                raise uncertain_submission(RunnerOutage(msg)) from None
-            except OSError as exc:
-                raise RunnerOutage(f"claude invocation failed: {exc}") from None
-            return _started(proc, str(checkout), account.config_dir, first_account=first_account)
+            with self._submitting(lane.lane_id):
+                try:
+                    proc = self._run_pty(
+                        argv,
+                        cwd=checkout,
+                        env=cli_env,
+                        timeout=self.config.launch_timeout_seconds,
+                    )
+                except _TrustPromptError as exc:
+                    raise _workspace_refusal(str(checkout), str(exc), first_account=first_account) from None
+                except FileNotFoundError:
+                    raise RunnerOutage("claude binary is not installed") from None
+                except subprocess.TimeoutExpired as exc:
+                    raw_out = exc.output.decode("utf-8", "replace") if isinstance(exc.output, bytes) else (exc.output or "")
+                    snippet = _sanitize_error_text(raw_out)
+                    msg = f"claude --cloud launch timed out; output: {snippet}" if snippet else "claude --cloud launch timed out"
+                    raise uncertain_submission(RunnerOutage(msg)) from None
+                except OSError as exc:
+                    raise RunnerOutage(f"claude invocation failed: {exc}") from None
+                return _started(proc, str(checkout), account.config_dir, first_account=first_account)
 
         with self._lock(checkout_lock):
             if isinstance(accounts, _Account):
@@ -1790,11 +1850,14 @@ class ClaudeCloudRunner:
         accounts: _Account | tuple[AccountTarget[_Account], ...],
         labels: Mapping[str, str],
         attempted_members: list[AccountTarget[_Account]],
+        *,
+        sent_before: bool,
     ) -> _Started:
         if isinstance(accounts, _Account):
             plan = AccountPlan((AccountTarget(lane.lane_id, accounts),), limited=False)
         else:
-            plan = AccountPool(accounts, self._account_states).plan()
+            with keeping_uncertain(sent_before):
+                plan = AccountPool(accounts, self._account_states).plan()
             attempted_members.extend(plan.order)
         launch_timeout = self.config.launch_timeout_seconds
         try:
@@ -1823,18 +1886,19 @@ class ClaudeCloudRunner:
                 timeout=max(len(plan.order), 1) * launch_timeout
                 + (_LAUNCH_GIT_STEPS + 2 * len(lane.commits)) * DEFAULT_GIT_TIMEOUT_SECONDS
                 + _SSH_SLACK_SECONDS,
+                sent_before=sent_before,
             )
         except _NoEligibleAccount:
             raise plan.exhausted(None) from None
         launch_config_dir = reply.get("config_dir", plan.order[0].target.config_dir if plan.order else None)
-        started = _started(
-            proc, _reply_text(reply, "checkout"), launch_config_dir if isinstance(launch_config_dir, str) else "",
-            first_account=_first_account(reply, len(plan.order)), helper_reply=reply,
-        )
+        adopted = reply.get("adopted") is True
+        with keeping_uncertain(adopted):
+            started = _started(
+                proc, _reply_text(reply, "checkout"), launch_config_dir if isinstance(launch_config_dir, str) else "",
+                first_account=_first_account(reply, len(plan.order)), helper_reply=reply,
+            )
         member = reply.get("member")
-        return replace(
-            started, pool_member=member if member in labels.values() else None, adopted=reply.get("adopted") is True
-        )
+        return replace(started, pool_member=member if member in labels.values() else None, adopted=adopted)
 
     def status(self, agent_id: str) -> AgentStatus:
         """Return the locally recorded session state.
