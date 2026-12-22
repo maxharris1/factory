@@ -82,7 +82,7 @@ SHIPPED_DEFAULT_ROWS = [
 
 
 SHIPPED_MODELS = {
-    "claude": ["claude-haiku-5-5", "claude-opus-5-6", "claude-sonnet-5-5"],
+    "claude": ["claude-haiku-5-5", "claude-opus-5-6", "claude-sonnet-5-6"],
     "codex": ["gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol"],
     "cursor": ["grok-4.7-xhigh"],
     "gemini": ["gemini-4-hydrogen", "gemini-4-neon"],
