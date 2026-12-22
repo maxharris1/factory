@@ -256,17 +256,17 @@ runner. A cancelled lane whose launch stays unresolved closes at that timeout to
 Git preparation timeouts still use normal fallback and requeue. The [offline tests](../tests/test_qa_claude_launch_uncertain.py)
 cover the hold, restarts and isolation.
 
-To list launches that need reconciling, run this on a read-only SQLite snapshot:
+To list Claude Cloud launches that need reconciling, run this on a read-only SQLite snapshot:
 
 ```sql
-SELECT runner, job_id, lane_no, launch_called_at FROM qa_lanes
-WHERE reason LIKE 'launch-unresolved:%' AND launch_called_at IS NOT NULL
+SELECT lane_id, attempt, job_id, lane_no, launch_called_at FROM qa_lanes
+WHERE runner = 'claude-cloud' AND reason LIKE 'launch-unresolved:%' AND launch_called_at IS NOT NULL
 ORDER BY launch_called_at;
 ```
 
 The queue host keeps a private cause for each of these lanes in the `qa-progress`
-directory beside its queue database. List it there, matching `lane_id` to the
-query, and do not copy it into comments or reports:
+directory beside its queue database. List it there, matching `lane_id` and
+`attempt` to the query, and do not copy it into comments or reports:
 
 ```sh
 jq -c 'select(.unresolved_cause) | {lane_id, attempt, launched_at: .observed.LAUNCH_CALLED, unresolved_cause}' \

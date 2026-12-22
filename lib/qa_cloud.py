@@ -4800,17 +4800,16 @@ class QaWorker:
             runner.stop(agent_id)
         except Exception as exc:
             called_at = row.launch_called_at
-            if (
-                row.agent_id is None and submission_uncertain(exc) and called_at is not None
-                and self.queue.now() >= called_at + job.request.timeout_seconds
-            ):
-                self.log(f"qa lane {row.lane_id}: launch-unresolved on {row.runner}; not confirmed stopped")
+            if row.agent_id is None and submission_uncertain(exc) and called_at is not None:
+                # Save the first cause before the deadline: a later replay sees only the marker this send left.
                 if row.runner == CLAUDE_CLOUD_RUNNER:
                     self._progress(
                         row, Milestone.LAUNCH_CALLED, called_at, unresolved_cause=claude_unresolved_cause(exc),
                     )
-                self._close(row, "gap", f"launch-unresolved:{type(exc).__name__}")
-                return False
+                if self.queue.now() >= called_at + job.request.timeout_seconds:
+                    self.log(f"qa lane {row.lane_id}: launch-unresolved on {row.runner}; not confirmed stopped")
+                    self._close(row, "gap", f"launch-unresolved:{type(exc).__name__}")
+                    return False
             self.log(f"qa lane {row.lane_id}: stop failed: {type(exc).__name__}; retrying")
             return False
         return True
