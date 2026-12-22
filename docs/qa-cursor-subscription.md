@@ -176,15 +176,40 @@ with tempfile.TemporaryDirectory() as folder:
     print("worker exit status:", run_trusted_qa_worker(argv, personal_cli=build_source(scratch)))
 ```
 
-To roll back while a receipt is pending:
+### Roll back with a pending receipt
 
-1. Unset `ORCH_QA_GROK_CLI` and restart the same launcher with the same source and
-   work roots. New launches stop. The worker still adopts, checks and stops the
-   runs it already sent.
-2. Let each saved run finish or cancel its job, and confirm the remote end. Never
+Keep the source attached until every run it sent is reconciled. The plain worker
+cannot read these receipts. It can move an open lane to another runner while the
+personal run is still active, which duplicates the work. For a run whose agent ID
+is already saved, it calls the metered API instead of the personal CLI.
+
+1. Stop the trusted worker. Do not start the plain one.
+2. Read the receipts in `lanes/` under the sender's `work_root`, without changing
+   them. The `binding` names the lane. A `.pending` file overrides the `.json` file
+   with the same name.
+   - `"state": "launched"` has a saved agent ID. Go to step 4.
+   - `"state": "submitting"` has none, because the reply was lost. Do step 3 first.
+3. For each `submitting` receipt, find its lane in `qa_lanes`.
+   - If the lane is `launching`, cancel its QA run before any restart. A restart
+     first closes the lane as `launch-unresolved`, and a later cancellation skips
+     it and leaves the remote run active. A reviewer's BLOCKED verdict cancels an
+     open run when `qa.gate` is `block`. So does sending a held PR back for changes.
+     `orch job cancel` refuses a running job.
+   - If the lane is already closed or you cannot cancel its run, stop the remote run
+     from the attended hosted control and confirm the end in its history.
+4. Unset `ORCH_QA_GROK_CLI` and restart the same launcher with the same source and
+   work roots. New launches stop. The worker adopts each open lane with a `launched`
+   receipt. For a cancelled run with a `submitting` receipt, it looks up the remote
+   run and stops it without sending again. That lookup needs the original opt-in, a
+   fresh login record and an account that is signed in, not paused and under its
+   limits. It retries until the job times out, then closes the lane as
+   `launch-unresolved`. Use the attended control for that run.
+5. Let the remaining runs finish or cancel them, and confirm each remote end. Never
    delete a receipt or resend its lane.
-3. Return to plain `orch qa-worker` only when no saved run is pending. Without the
-   source it cannot recover or stop a personal run, and it holds that lane.
+6. Return to plain `orch qa-worker` only when no receipt has an unconfirmed run.
+
+The [worker tests](../tests/test_qa_grok_cli_worker.py) cover both cancellation
+orders and an early return to the plain worker.
 
 ## Redacted inputs
 

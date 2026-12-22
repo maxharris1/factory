@@ -2050,7 +2050,7 @@ def qa_worker(monkeypatch: pytest.MonkeyPatch):
 
     def run(db: Path, worker: ActiveWorker, *argv: str) -> int:
         monkeypatch.setattr(qa_command, "_runtime_config", lambda path: None)
-        monkeypatch.setattr(qa_command, "_qa_runtime", lambda path, config, orch=None: worker)
+        monkeypatch.setattr(qa_command, "_qa_runtime", lambda path, config, orch=None, *, personal_cli=None: worker)
         return qa_command._qa_worker(["--db", str(db), *argv])
 
     previous = signal.getsignal(signal.SIGTERM)

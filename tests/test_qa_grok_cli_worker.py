@@ -3090,15 +3090,19 @@ class _Killed(BaseException):
 
 
 class _QueuedLane:
-    def __init__(self, tmp_path: Path, worker: _CloudWorker, lane: Lane, opt_in: ProductionOptIn) -> None:
+    def __init__(
+        self, tmp_path: Path, worker: _CloudWorker, lane: Lane, opt_in: ProductionOptIn,
+        runners: tuple[str, ...] = ("cursor-cloud",),
+    ) -> None:
         self.worker, self.lane, self.opt_in = worker, lane, opt_in
-        self.lab = Lab(tmp_path / "lab", lanes=1, runners=("cursor-cloud",), gate="block")
+        self.lab = Lab(tmp_path / "lab", lanes=1, runners=runners, gate="block")
         self.job = self.lab.enqueue(ids=1, runner="cursor-cloud")
         self.lab.silent.add((0, 1))
         self.restart()
 
-    def restart(self) -> None:
-        self.lab.fakes["cursor-cloud"] = _VerifiedLane(self.worker.runner(self.opt_in), self.lane)  # type: ignore[assignment]
+    def restart(self, runner: CursorCloudRunner | None = None) -> None:
+        built = runner or self.worker.runner(self.opt_in)
+        self.lab.fakes["cursor-cloud"] = _VerifiedLane(built, self.lane)  # type: ignore[assignment]
         self.lab.worker = self.lab.new_worker()
 
     def crash(self) -> None:
@@ -3108,6 +3112,16 @@ class _QueuedLane:
     def cancel(self) -> None:
         with self.lab.run.queue.connect() as connection:
             connection.execute("UPDATE jobs SET state = 'cancelled' WHERE id = ?", (self.job,))
+
+    def cancel_run(self) -> None:
+        """Cancel the QA run as a BLOCKED verdict does, leaving its job running."""
+        with self.lab.run.queue.connect() as connection:
+            connection.execute(
+                "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, started_at)"
+                " SELECT DISTINCT run_id, lower(jobs.repo), jobs.ticket_id, jobs.head, 1, 'full', runner, 'primary',"
+                " jobs.id, 'cancelled', launch_called_at FROM qa_lanes JOIN jobs ON jobs.id = job_id WHERE job_id = ?",
+                (self.job,),
+            )
 
     def row(self) -> tuple[Any, ...]:
         [row] = self.lab.run.rows("SELECT state, reason, agent_id FROM qa_lanes WHERE job_id = ?", self.job)
@@ -3177,16 +3191,27 @@ def test_cancelling_after_the_receipt_stops_the_submitted_run(queued: _QueuedLan
     assert len(queued.worker.cli.invocations()) == 1
 
 
-def test_cancelling_during_rollback_finds_a_run_whose_reply_was_lost(queued: _QueuedLane) -> None:
+def _crash_before_reply(queued: _QueuedLane) -> dict[str, Any]:
+    """Send the lane, lose the reply and return the remote run's record."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(grok_cli_send, "_commit_receipt", _kill)
         queued.crash()
     [receipt] = _receipts(queued.worker.cli_root)
-    binding = json.loads(receipt.read_bytes())["binding"]
-    run = {
+    saved = json.loads(receipt.read_bytes())
+    assert saved["state"] == "submitting" and queued.row() == ("launching", None, None)
+    binding = saved["binding"]
+    return {
         **_CLOUD_REPLY, "account": ACCOUNT, "lane_id": binding["lane_id"], "head": binding["head"],
         "environment": queued.lane.environment_name, "repo": binding["repo"],
     }
+
+
+def _listed(run: dict[str, Any]) -> dict[str, Any]:
+    return {"help": _LIVE_HELP, "get": json.dumps(run), "list_stdout": json.dumps({"runs": [run], "next_cursor": None})}
+
+
+def test_cancelling_during_rollback_finds_a_run_whose_reply_was_lost(queued: _QueuedLane) -> None:
+    run = _crash_before_reply(queued)
     queued.can_stop(run["id"])
     queued.cancel()
     queued.worker.switch("off")
@@ -3194,9 +3219,7 @@ def test_cancelling_during_rollback_finds_a_run_whose_reply_was_lost(queued: _Qu
     queued.restart()
     queued.lab.tick()
     assert queued.row() == ("launching", None, None)
-    queued.worker.cli.configure({
-        "help": _LIVE_HELP, "get": json.dumps(run), "list_stdout": json.dumps({"runs": [run], "next_cursor": None}),
-    })
+    queued.worker.cli.configure(_listed(run))
     queued.lab.tick()
     assert _confirmed_stop(queued, run["id"]) and queued.row() == ("cancelled", None, run["id"])
     assert len(queued.worker.cli.invocations()) == 1
@@ -3422,6 +3445,52 @@ def test_trusted_worker_entry_opt_out_keeps_receipts_reconcilable(
     saved = host.worker.lifecycle.load_state(agent)
     assert saved and saved.stop and saved.stop.status == "confirmed"
     assert len(host.worker.cli.invocations()) == 1
+
+
+@pytest.mark.parametrize("cancelled_first", [True, False], ids=["cancel-then-restart", "restart-then-cancel"])
+def test_rollback_stops_a_lost_reply_run_only_if_cancelled_before_the_restart(
+    queued: _QueuedLane, host: _TrustedHost, cancelled_first: bool
+) -> None:
+    run = _crash_before_reply(queued)
+    queued.can_stop(run["id"])
+    queued.worker.cli.configure(_listed(run))
+    queued.worker.switch(None)
+
+    def restart() -> None:
+        queued.restart(host.trusted(queued.opt_in))
+        queued.lab.tick()
+
+    for step in (queued.cancel_run, restart) if cancelled_first else (restart, queued.cancel_run, restart):
+        step()
+    expected = ("cancelled", None, run["id"]) if cancelled_first else ("gap", "launch-unresolved:RunnerOutage", None)
+    assert queued.row() == expected and _confirmed_stop(queued, run["id"]) is cancelled_first
+    assert len(queued.worker.cli.invocations()) == 1
+
+
+@pytest.mark.parametrize("attached", [True, False], ids=["source-attached", "source-detached"])
+def test_detaching_the_source_early_duplicates_a_submitted_lane(
+    tmp_path: Path, ready: Any, host: _TrustedHost, attached: bool
+) -> None:
+    (tmp_path / "lab").mkdir()
+    queued = _QueuedLane(tmp_path, host.worker, *ready(), runners=("cursor-cloud", "claude-cloud"))
+    _crash_after_receipt(queued)
+    host.worker.switch(None)
+    queued.restart(host.trusted(queued.opt_in) if attached else host.plain())
+    queued.lab.tick()
+    [lane] = queued.lab.run.rows("SELECT runner, state, agent_id FROM qa_lanes")
+    expected = ("cursor-cloud", _CLOUD_REPLY["id"]) if attached else ("claude-cloud", "claude-cloud-1")
+    assert tuple(lane) == (expected[0], "running", expected[1])
+    [receipt] = _receipts(host.worker.cli_root)
+    assert json.loads(receipt.read_bytes())["state"] == "launched"
+
+
+def test_a_plain_worker_reads_a_saved_personal_run_through_the_metered_api(ready: Any, host: _TrustedHost) -> None:
+    lane, opt_in = ready()
+    agent = host.trusted(opt_in).launch(lane).agent_id
+    plain = host.plain()
+    for act in (plain.status, plain.stop):
+        with pytest.raises(AssertionError, match="^unexpected REST call: GET "):
+            act(agent)
 
 
 def test_trusted_worker_entry_accepts_only_a_typed_source(
