@@ -239,12 +239,13 @@ binding, live policy and dated proofs. It also needs the approved stop command
 in both the sending and the lifecycle CLI.
 
 Any other value stops new sends at the next worker start and keeps status and
-stop for runs already sent. Leave the source attached until those runs end,
-because a worker without it can move a submitted lane to another runner and
-duplicate the work. With the source attached, a refused lane can move only if it
-has no CLI receipt. A completed receipt is adopted. An unresolved one closes the
-lane as `launch-unresolved` on restart, unless its QA run was cancelled first.
-Cancelling an open lane looks up its earlier launch and never sends one. Follow the
+stop for runs already sent. Preserve the common Cursor work root and the
+original CLI source. The [runner](../lib/qa_runners/cursor_cloud.py) records
+personal ownership before sending and before returning an agent ID. Missing
+personal receipts block fallback, and a plain worker cannot use REST to
+control a marked personal run. With the source attached, a unique match can
+recover a lost reply during rollback. An unresolved launch needs operator
+reconciliation. Confirm every remote stop before detaching. Follow the
 [rollback steps](../docs/qa-cursor-subscription.md#roll-back-with-a-pending-receipt).
 Keep the CLI and REST work roots separate. The [worker tests](../tests/test_qa_grok_cli_worker.py)
 cover each missing proof, rollback, cancellation and old REST receipts.

@@ -3448,7 +3448,7 @@ def test_trusted_worker_entry_opt_out_keeps_receipts_reconcilable(
 
 
 @pytest.mark.parametrize("cancelled_first", [True, False], ids=["cancel-then-restart", "restart-then-cancel"])
-def test_rollback_stops_a_lost_reply_run_only_if_cancelled_before_the_restart(
+def test_rollback_stops_a_lost_reply_run_in_either_order(
     queued: _QueuedLane, host: _TrustedHost, cancelled_first: bool
 ) -> None:
     run = _crash_before_reply(queued)
@@ -3462,35 +3462,139 @@ def test_rollback_stops_a_lost_reply_run_only_if_cancelled_before_the_restart(
 
     for step in (queued.cancel_run, restart) if cancelled_first else (restart, queued.cancel_run, restart):
         step()
-    expected = ("cancelled", None, run["id"]) if cancelled_first else ("gap", "launch-unresolved:RunnerOutage", None)
-    assert queued.row() == expected and _confirmed_stop(queued, run["id"]) is cancelled_first
+    assert queued.row() == ("cancelled", None, run["id"])
+    assert _confirmed_stop(queued, run["id"])
     assert len(queued.worker.cli.invocations()) == 1
 
 
 @pytest.mark.parametrize("attached", [True, False], ids=["source-attached", "source-detached"])
-def test_detaching_the_source_early_duplicates_a_submitted_lane(
-    tmp_path: Path, ready: Any, host: _TrustedHost, attached: bool
+@pytest.mark.parametrize("boundary", ["lost-reply", "saved-receipt"])
+def test_rollback_never_hands_a_submitted_lane_to_another_provider(
+    tmp_path: Path, ready: Any, host: _TrustedHost, attached: bool, boundary: str
 ) -> None:
     (tmp_path / "lab").mkdir()
-    queued = _QueuedLane(tmp_path, host.worker, *ready(), runners=("cursor-cloud", "claude-cloud"))
-    _crash_after_receipt(queued)
+    prepared, opt_in = ready()
+    queued = _QueuedLane(tmp_path, host.worker, prepared, opt_in, runners=("cursor-cloud", "claude-cloud"))
+    if boundary == "saved-receipt":
+        _crash_after_receipt(queued)
+    else:
+        _crash_before_reply(queued)
     host.worker.switch(None)
     queued.restart(host.trusted(queued.opt_in) if attached else host.plain())
     queued.lab.tick()
-    [lane] = queued.lab.run.rows("SELECT runner, state, agent_id FROM qa_lanes")
-    expected = ("cursor-cloud", _CLOUD_REPLY["id"]) if attached else ("claude-cloud", "claude-cloud-1")
-    assert tuple(lane) == (expected[0], "running", expected[1])
+    [lane] = queued.lab.run.rows("SELECT runner, state, reason, agent_id FROM qa_lanes")
+    if attached and boundary == "saved-receipt":
+        assert tuple(lane) == ("cursor-cloud", "running", None, _CLOUD_REPLY["id"])
+    else:
+        assert tuple(lane) == ("cursor-cloud", "gap", "launch-unresolved:RunnerOutage", None)
+    assert len(host.worker.cli.invocations()) == 1
     [receipt] = _receipts(host.worker.cli_root)
-    assert json.loads(receipt.read_bytes())["state"] == "launched"
+    assert json.loads(receipt.read_bytes())["state"] == ("launched" if boundary == "saved-receipt" else "submitting")
 
 
-def test_a_plain_worker_reads_a_saved_personal_run_through_the_metered_api(ready: Any, host: _TrustedHost) -> None:
+def test_plain_worker_still_falls_back_before_first_send(tmp_path: Path, ready: Any, host: _TrustedHost) -> None:
+    (tmp_path / "lab").mkdir()
+    prepared, opt_in = ready()
+    queued = _QueuedLane(tmp_path, host.worker, prepared, opt_in, runners=("cursor-cloud", "claude-cloud"))
+    host.worker.switch(None)
+    queued.restart(host.plain())
+    queued.lab.tick()
+    [lane] = queued.lab.run.rows("SELECT runner, state FROM qa_lanes")
+    assert tuple(lane) == ("claude-cloud", "running")
+    assert not host.worker.cli.invocations()
+
+
+def test_detached_personal_run_never_uses_rest(ready: Any, host: _TrustedHost) -> None:
     lane, opt_in = ready()
     agent = host.trusted(opt_in).launch(lane).agent_id
     plain = host.plain()
-    for act in (plain.status, plain.stop):
-        with pytest.raises(AssertionError, match="^unexpected REST call: GET "):
+    for act in (plain.status, plain.stop, plain.activity, plain.describe):
+        with pytest.raises(RunnerOutage):
             act(agent)
+    # Existing legacy REST agents still use their original transport.
+    with pytest.raises(AssertionError, match="^unexpected REST call: GET "):
+        plain.status("bc-legacy")
+
+
+def test_missing_personal_receipt_cannot_resubmit_or_fall_back(ready: Any, host: _TrustedHost) -> None:
+    lane, opt_in = ready()
+    agent = host.trusted(opt_in).launch(lane).agent_id
+    [receipt] = _receipts(host.worker.cli_root)
+    receipt.unlink()
+    restarted = host.trusted(opt_in)
+    for act in (restarted.launch, restarted.recover, host.plain().launch):
+        with pytest.raises(RunnerOutage) as exc:
+            act(lane)
+        assert submission_uncertain(exc.value)
+    assert len(host.worker.cli.invocations()) == 1
+    assert agent == _CLOUD_REPLY["id"]
+
+
+def test_rejected_preflight_leaves_no_false_submission(ready: Any, host: _TrustedHost) -> None:
+    lane, opt_in = ready()
+    host.worker.switch(None)
+    host.refuses(opt_in, lane, "opt-in-disabled")
+    host.worker.switch("on")
+    assert host.trusted(opt_in).launch(lane).adopted is False
+    assert len(host.worker.cli.invocations()) == 1
+
+
+def test_live_cli_run_survives_unconfirmed_stop_and_plain_restart(queued: _QueuedLane, host: _TrustedHost) -> None:
+    queued.lab.tick()
+    agent = _CLOUD_REPLY["id"]
+    assert queued.row() == ("running", None, agent)
+    queued.worker.switch(None)
+    queued.cancel_run()
+    queued.worker.use_lifecycle(_stop_scenario(
+        [_status_reply(agent, "running")] * 5,
+        stop=_j({"id": agent, "account": ACCOUNT, "acknowledged": True}),
+    ))
+    queued.restart(host.trusted(queued.opt_in))
+    queued.lab.tick()
+    saved = queued.worker.lifecycle.load_state(agent)
+    assert saved and saved.stop and saved.stop.status == "unconfirmed"
+    queued.restart(host.plain())
+    queued.lab.tick()
+    assert queued.row() == ("running", None, agent) and not _confirmed_stop(queued, agent)
+    queued.can_stop(agent)
+    queued.restart(host.trusted(queued.opt_in))
+    queued.lab.tick()
+    ended = queued.worker.lifecycle.load_state(agent)
+    assert ended and ended.stop and ended.stop.confirmed
+    assert queued.row() == ("cancelled", None, agent)
+    assert len(queued.worker.cli.invocations()) == 1
+
+
+def test_legacy_receipt_stays_on_rest_during_cli_rollback(queued: _QueuedLane, host: _TrustedHost) -> None:
+    host.worker.patch.setattr(queued.lab.fakes["cursor-cloud"], "launch", _kill)
+    queued.crash()
+    [(lane_id,)] = queued.lab.run.rows("SELECT lane_id FROM qa_lanes")
+    stem = hashlib.sha256(lane_id.encode()).hexdigest()[:24]
+    lanes = host.worker.rest_root / "lanes"
+    lanes.mkdir(parents=True, exist_ok=True)
+    receipt = {"lane_id": lane_id, "agent_id": "bc-legacy", "url": "https://cursor.com/agents/bc-legacy"}
+    (lanes / f"{stem}.json").write_text(json.dumps(receipt), encoding="utf-8")
+    calls = []
+
+    def request(_self: object, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        calls.append((method, path))
+        assert path.startswith("/v1/agents/bc-legacy")
+        if method == "GET":
+            return {"latestRunId": "run-1", "status": "RUNNING"}
+        assert method == "POST" and path.endswith("/runs/run-1/cancel")
+        return {}
+
+    host.worker.patch.setattr(CursorCloudRunner, "_request", request)
+    queued.restart(host.trusted(queued.opt_in))
+    queued.lab.tick()
+    assert queued.row() == ("running", None, "bc-legacy")
+    host.worker.switch(None)
+    queued.cancel_run()
+    queued.restart(host.trusted(queued.opt_in))
+    queued.lab.tick()
+    assert queued.row() == ("cancelled", None, "bc-legacy")
+    assert [path for method, path in calls if method == "POST"] == ["/v1/agents/bc-legacy/runs/run-1/cancel"]
+    assert not host.worker.cli.invocations()
 
 
 def test_trusted_worker_entry_accepts_only_a_typed_source(
