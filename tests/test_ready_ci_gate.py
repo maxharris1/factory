@@ -47,6 +47,15 @@ from tests.test_dispatcher import RETRY, TRUSTED_LOGINS, FakeGrokDelivery
 from tests.test_github_actions import HEAD
 from tests.test_hold_merge_queue import APPROVER, OK, relabel
 from tests.test_live_poll import FACTORY, config as live_config, linear_issue
+from tests.test_poll_tracked_read_cost import (
+    REPAIR_FACTORY,
+    REPO as POLLED_REPO,
+    DispatchedRuns,
+    GitHub,
+    Poller,
+    dispatched_shards,
+    repair_pull,
+)
 from tests.test_ready_after_approve import approved_on_red_ci
 from tests.test_review_before_ci import (
     board_with,
@@ -1078,6 +1087,147 @@ def test_main_repair_dispatches_proof_once_holds_pending_and_delivers_evidence_b
     assert len(board.actions.notices) == 1
     assert dispatches == [(FACTORY_REPO, 555, "factory/issue-900", pr.head)]
     assert len(board.jobs("review")) == 1
+
+
+class WarmRepair:
+    def __init__(self, tmp_path: Path):
+        self.board = RerunBoard(tmp_path)
+        self.board.factory = replace(
+            self.board.factory, start_before_ci=True, required_checks=("test (*)",)
+        )
+        self.pr = self.board.open("42", HEAD, repo=POLLED_REPO)
+        self.board.go(self.pr, "go")
+        self.board.poll()
+        self.board.finish("claude")
+        feed_main_fix(self.board, tmp_path, repo=POLLED_REPO, ticket_id="42", issue=900)
+        self.dispatches = _wire_proof_dispatch(self.board)
+        self.github = GitHub(repair_pull(42, HEAD), factory=REPAIR_FACTORY)
+        self.poller = Poller(self.github, "42", fed_pulls=FedPulls(self.board.queue.path))
+
+    def push(self, head: str) -> None:
+        self.github.pulls["42"].head = head
+        self.pr.head = head
+
+    def poll(self, times: int = 1) -> None:
+        for _ in range(times):
+            self.pr.ci = self.poller.cycle()["42"].ci
+            self.board.poll()
+
+
+def test_main_repair_ready_replay_through_a_warm_rollup_posts_proof_and_review_once(
+    tmp_path: Path,
+) -> None:
+    repair = WarmRepair(tmp_path)
+    board, pr = repair.board, repair.pr
+    review_jobs_at_comment: list[int] = []
+    comment_once = board.actions.comment_once
+
+    def spy_comment_once(ticket, body, marker):
+        review_jobs_at_comment.append(len(board.jobs("review")))
+        return comment_once(ticket, body, marker)
+
+    board.actions.comment_once = spy_comment_once
+    ready = board.ready(pr, HEAD)
+    repair.poll(times=4)
+
+    assert repair.dispatches == [(POLLED_REPO, 555, "factory/issue-900", HEAD)]
+    assert board.ci_wait() == ["ci-pending"]
+    assert board.outcome(ready) is None
+    assert board.jobs("review") == []
+
+    repair.github.dispatched[HEAD] = dispatched_shards(HEAD)
+    repair.poll()
+
+    assert review_jobs_at_comment == [0]
+    assert board.outcome(ready) == "queued-review"
+    [review] = board.jobs("review")
+    assert review["head"] == HEAD
+    assert json.loads(review["detail"])["round"] == "1/3"
+    [notice] = board.actions.notices
+    for shard in range(1, 9):
+        assert f"test ({shard}/8)" in notice
+        assert f"https://github.com/{POLLED_REPO}/actions/runs/200/job/{200 + shard}" in notice
+
+    repair.poll(times=3)
+
+    assert board.actions.notices == [notice]
+    assert len(board.jobs("review")) == 1
+    assert repair.dispatches == [(POLLED_REPO, 555, "factory/issue-900", HEAD)]
+
+
+def _two_half_runs(head: str) -> DispatchedRuns:
+    first, second = dispatched_shards(head), dispatched_shards(head, run_id=300)
+    return DispatchedRuns(
+        first.check_runs[:4] + second.check_runs[4:], first.workflow_runs + second.workflow_runs
+    )
+
+
+@pytest.mark.parametrize(
+    "proof",
+    [
+        lambda head: dispatched_shards(head, shard_8=None),
+        lambda head: replace(dispatched_shards(head), unlisted=1),
+        lambda head: DispatchedRuns([], []),
+        _two_half_runs,
+    ],
+    ids=["pending-shard", "short-read", "missing-proof", "two-half-runs"],
+)
+def test_main_repair_hidden_shards_never_false_succeed(tmp_path: Path, proof) -> None:
+    repair = WarmRepair(tmp_path)
+    board = repair.board
+    ready = board.ready(repair.pr, HEAD)
+    repair.poll(times=3)
+
+    repair.github.dispatched[HEAD] = proof(HEAD)
+    repair.poll(times=3)
+
+    assert board.outcome(ready) is None
+    assert board.ci_wait() == ["ci-pending"]
+    assert board.jobs("review") == []
+    assert board.actions.notices == []
+    assert repair.dispatches == [(POLLED_REPO, 555, "factory/issue-900", HEAD)]
+
+
+def test_main_repair_hidden_red_shard_is_rerun_once_then_reaches_ci_repair(tmp_path: Path) -> None:
+    repair = WarmRepair(tmp_path)
+    board = repair.board
+    ready = board.ready(repair.pr, HEAD)
+    repair.poll(times=3)
+
+    repair.github.dispatched[HEAD] = red = dispatched_shards(HEAD, shard_3="failure")
+    repair.poll(times=2)
+    assert board.outcome(ready) is None
+    assert board.reruns == [(POLLED_REPO, "200")]
+
+    job_url = f"https://github.com/{POLLED_REPO}/actions/runs/200/job/213"
+    red.check_runs[2] |= {"id": 213, "details_url": job_url}
+    repair.poll(times=2)
+
+    assert board.outcome(ready) == "queued-ci-fix"
+    assert board.reruns == [(POLLED_REPO, "200")]
+    assert board.jobs("review") == []
+    assert board.actions.notices == []
+    assert repair.dispatches == [(POLLED_REPO, 555, "factory/issue-900", HEAD)]
+
+
+def test_main_repair_proof_on_a_stale_revision_does_not_cover_the_new_head(tmp_path: Path) -> None:
+    repair = WarmRepair(tmp_path)
+    board, pr = repair.board, repair.pr
+    board.ready(pr, HEAD)
+    repair.poll(times=3)
+
+    repair.github.dispatched[HEAD] = dispatched_shards(HEAD)
+    repair.push(sha(2))
+    ready = board.ready(pr, sha(2))
+    repair.poll(times=4)
+
+    assert board.outcome(ready) is None
+    assert board.jobs("review") == []
+    assert board.actions.notices == []
+    assert repair.dispatches == [
+        (POLLED_REPO, 555, "factory/issue-900", HEAD),
+        (POLLED_REPO, 555, "factory/issue-900", sha(2)),
+    ]
 
 
 def test_main_repair_with_running_shard_holds_review_without_dispatching(tmp_path: Path) -> None:
