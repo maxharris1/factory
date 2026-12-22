@@ -95,6 +95,9 @@ class Runner(Protocol):
     def launch(self, lane: Lane) -> Launched:
         """Launching the same lane_id twice returns the first agent."""
 
+    # Optional: recover(lane) -> Launched | None finds an earlier launch of the lane for cleanup and never sends.
+    # None means nothing was submitted.
+
     def status(self, agent_id: str) -> AgentStatus: ...
 
     def stop(self, agent_id: str) -> None:

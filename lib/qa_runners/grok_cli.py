@@ -4,6 +4,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from math import isfinite
+from pathlib import Path
 from time import time
 from typing import TYPE_CHECKING
 
@@ -65,7 +66,7 @@ from lib.qa_runners.grok_cli_records import (
     observe_versioned_records,
     valid_attempt_binding,
 )
-from lib.qa_runners.grok_cli_send import GrokCliSender
+from lib.qa_runners.grok_cli_send import GrokCliSender, SavedRun
 from lib.qa_runners.pool import AccountStateReader
 from lib.qa_trial_profiles import OMITTED, PIN, BoundProfile, ExecutionReceipt, environment_fingerprint, qualify_attempt
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
@@ -79,6 +80,8 @@ __all__ = [
     "GrokCliTransport",
     "LaunchPreparation",
     "OneSendRecoveryProof",
+    "PERSONAL_CLI_ENV",
+    "PersonalCliSource",
     "PrivateCollectionProof",
     "ProductionOptIn",
     "ProductionProofBundle",
@@ -92,6 +95,7 @@ __all__ = [
     "evaluate_production_readiness",
     "evaluate_versioned_contract",
     "for_host_factory",
+    "load_personal_transport",
     "observe_bound_attempt",
     "observe_versioned_records",
     "plan_production_launch",
@@ -121,6 +125,7 @@ _BUNDLE_PROOFS = FIRST_MISSING_PROOF_ORDER[5:]
 _BUNDLE_PROOF_SET = frozenset(_BUNDLE_PROOFS)
 _FIRST_BUNDLE_PROOF = _BUNDLE_PROOFS[0]
 _UNSELECTED_ACCOUNT = "unselected"
+PERSONAL_CLI_ENV = "ORCH_QA_GROK_CLI"
 
 
 def _validate_model(model: object, approved_models: frozenset[str]) -> Refusal | None:
@@ -668,7 +673,7 @@ def evaluate_production_readiness(
 
 
 def _evaluate_prepared_readiness(
-    prepared: LaunchPreparation, opt_in: ProductionOptIn, *, now: object
+    prepared: LaunchPreparation, opt_in: ProductionOptIn, *, now: object, stop_ready: bool = True
 ) -> ReadinessDecision:
     pin, contract, launch_plan = prepared.resolved_pin, prepared.contract_decision, prepared.launch_plan
 
@@ -678,11 +683,12 @@ def _evaluate_prepared_readiness(
     if verdict.first_missing_proof is not None and verdict.refusal_code is not None:
         return _refuse(verdict.first_missing_proof, verdict.refusal_code, pin, contract)
 
-    # stop_ready=True only because verify_proof_bundle accepted this plan's UnattendedCancellationProof.
+    # verify_proof_bundle accepted this plan's UnattendedCancellationProof. Only a caller that also probed the
+    # installed CLI can pass stop_ready=False.
     consumer = consume_contract_decision(
         contract,
         plan_result=launch_plan,
-        runtime_proofs=WorkerRuntimeProofs(no_duplicate=verdict.absence, stop_ready=True),
+        runtime_proofs=WorkerRuntimeProofs(no_duplicate=verdict.absence, stop_ready=stop_ready),
         expected_pin=pin,
     )
     if not consumer.ready_for_launch_gate:
@@ -775,7 +781,8 @@ class GrokCliTransport:
     A configured lifecycle binds launched and adopted runs for ``describe`` and ``stop``. ``ping`` checks
     the contract and live stop support. Only an independent observation can make ``status`` report an end.
     The sender rechecks each new send against the wall clock. Without a passing proof bundle for the
-    lane's own revision, ``revision_control`` must qualify at planning and again at submission.
+    lane's own revision, ``revision_control`` must qualify at planning and again at submission. Every new send
+    also needs the approved stop command in the installed CLI.
     """
 
     def __init__(
@@ -807,6 +814,32 @@ class GrokCliTransport:
         self._clock = clock
         self._revision_control = revision_control
 
+    @property
+    def work_roots(self) -> tuple[Path | None, ...]:
+        """The send receipt root and the run state root; None means runs are not saved across a restart."""
+        runs = None if self._lifecycle is None else self._lifecycle.work_root
+        return Path(self._sender.config.work_root), runs
+
+    def owns(self, agent_id: str) -> bool:
+        """Report whether this transport saved ``agent_id``. An unreadable run state file raises."""
+        if type(agent_id) is not str or not agent_id.strip():
+            return False
+        if self._lifecycle is not None:
+            try:
+                if self._lifecycle.load_state(agent_id) is not None:
+                    return True
+            except ValueError:
+                return False
+        if self._attempts is None:
+            return False
+        try:
+            return _attempt_issue(self._attempts(agent_id), agent_id) is None
+        except Exception:
+            return False
+
+    def may_have_sent(self, lane_id: str) -> bool:
+        return self._sender.may_have_sent(lane_id)
+
     def _requested_profile(self, pin: PinRequest) -> RequestedProfile | None:
         if self._lifecycle is None:
             return None
@@ -815,14 +848,71 @@ class GrokCliTransport:
         except ValueError:
             raise LaunchFailed("grok-transport-invalid-binding") from None
 
-    def _register_bound(self, launched: Launched, plan: LaunchPlan, requested: RequestedProfile | None) -> Launched:
+    def _register_bound(self, launched: Launched, account: str, requested: RequestedProfile | None) -> Launched:
         if self._lifecycle is None or requested is None:
             return launched
         agent_id = launched.agent_id
         with keeping_uncertain(True):
             if self._lifecycle.load_state(agent_id) is None:
-                self._lifecycle.register_run(BoundRun(agent_id, agent_id, plan.account, requested))
+                self._lifecycle.register_run(BoundRun(agent_id, agent_id, account, requested))
         return launched
+
+    def _register_saved(self, saved: SavedRun, launched: Launched) -> Launched:
+        with keeping_uncertain(True):
+            pin = resolve_pin(saved.lane, approved_models=frozenset({saved.lane.model}))
+            if isinstance(pin, Refusal):
+                raise LaunchFailed("grok-transport-invalid-binding")
+            return self._register_bound(launched, saved.account, self._requested_profile(pin))
+
+    def _adopt_or_refuse(self, lane: object, code: str | None) -> Launched:
+        """Return the lane's completed launch despite a refusal, so rollback or stale proof never loses its run."""
+        saved = None
+        if type(lane) is Lane:
+            try:
+                saved = self._sender.saved_run(lane)
+            except RunnerOutage:
+                pass
+        if saved is None or saved.launched is None:
+            raise LaunchFailed(f"grok-transport-{code}")
+        assert isinstance(lane, Lane)
+        approved = frozenset({saved.lane.model})
+        if lane.model is not None and resolve_pin(lane, approved_models=approved) != resolve_pin(
+            saved.lane, approved_models=approved
+        ):
+            raise LaunchFailed(f"grok-transport-{code}")
+        return self._register_saved(saved, saved.launched)
+
+    def _live_stop_command(self, plan: LaunchPlan) -> tuple[str, ...] | None:
+        """Return the stop command both the launch profile and the lifecycle's CLI offer now, or None."""
+        offered = self._sender.probe_stop_command(plan)
+        if offered is None or self._lifecycle is None:
+            return offered
+        assessment = assess_capability(self._lifecycle.probe_capabilities())
+        return offered if assessment.unattended_capable and assessment.stop_command == offered else None
+
+    def _recheck_submission(self, lane: Lane, prepared: LaunchPreparation) -> None:
+        """Refuse a new send unless the planned account, live policy and dated proofs still hold after the probes."""
+        opt_in, plan = self._opt_in, prepared.launch_plan
+        assert opt_in.capability_evidence is not None
+        proven = opt_in.capability_evidence.remote_terminal_confirmation
+        stop_ready = proven is not None and self._live_stop_command(plan) == ("cloud", proven.stop_subcommand)
+        # Keep the planned account first if load changed. The sender rechecks the spend cutoff this relaxes.
+        current = plan_production_launch(lane, opt_in, now=self._clock(), saved_account=lambda _lane_id: plan.account)
+        if isinstance(current, ReadinessDecision):
+            raise LaunchFailed(f"grok-transport-{current.refusal_code}")
+        same = replace(
+            current,
+            launch_plan=replace(current.launch_plan, observed_at=plan.observed_at),
+            scope=replace(current.scope, login_observed_at=prepared.scope.login_observed_at),
+        )
+        if same != prepared:
+            raise LaunchFailed("grok-transport-plan-drift")
+        now = self._clock()
+        if not _is_fresh(current.scope.login_observed_at, now, opt_in.max_age_seconds):
+            raise LaunchFailed("grok-transport-stale-binding")
+        decision = _evaluate_prepared_readiness(current, opt_in, now=now, stop_ready=stop_ready)
+        if not decision.allowed:
+            raise LaunchFailed(f"grok-transport-{decision.refusal_code}")
 
     def launch(self, lane: Lane) -> Launched:
         from lib.qa_runners.grok_cli_qualification import (
@@ -832,42 +922,62 @@ class GrokCliTransport:
         now, control = self._clock(), self._revision_control
         prepared = plan_production_launch(lane, self._opt_in, now=now, saved_account=self._sender.saved_account)
         if isinstance(prepared, ReadinessDecision):
-            raise LaunchFailed(f"grok-transport-{prepared.refusal_code}")
+            return self._adopt_or_refuse(lane, prepared.refusal_code)
         pin, contract, plan = prepared.resolved_pin, prepared.contract_decision, prepared.launch_plan
         requested = self._requested_profile(pin)
         if control is None or self._opt_in.proof_bundle is not None:
             decision = _evaluate_prepared_readiness(prepared, self._opt_in, now=now)
             if decision.allowed:
-                return self._register_bound(self._sender.send(plan, contract=contract), plan, requested)
+                launched = self._sender.send(
+                    plan, contract=contract, submission_gate=lambda: self._recheck_submission(lane, prepared)
+                )
+                return self._register_bound(launched, plan.account, requested)
             if control is None:
-                raise LaunchFailed(f"grok-transport-{decision.refusal_code}")
+                return self._adopt_or_refuse(lane, decision.refusal_code)
         assert control is not None
         qualified = qualify_preparation(
             prepared, self._opt_in, now=now, control=control.record, authority=control.authority,
             approval_policy_id=control.approval_policy_id,
         )
         if not isinstance(qualified, QualifiedRevision):
-            raise LaunchFailed(f"grok-transport-{qualified.refusal_code}")
+            return self._adopt_or_refuse(lane, qualified.refusal_code)
         launched = self._sender.send(
             plan,
             contract=contract,
             revision_gate=lambda absence: revision_submission_gate(
                 control, lane, self._opt_in, plan, contract, pin, absence,
-                self._sender.probe_stop_command(plan), clock=self._clock,
+                self._live_stop_command(plan), clock=self._clock,
             ),
         )
-        return self._register_bound(launched, plan, requested)
+        return self._register_bound(launched, plan.account, requested)
+
+    def recover(self, lane: Lane) -> Launched | None:
+        """Find the lane's submitted run so it can be stopped, or return None when nothing was submitted.
+
+        It never sends, and it works while launches are disabled. A completed receipt needs no live policy.
+        """
+        saved = self._sender.saved_run(lane)
+        if saved is None:
+            return None
+        if saved.launched is not None:
+            return self._register_saved(saved, saved.launched)
+        opt_in = self._opt_in
+        if type(opt_in) is ProductionOptIn:
+            opt_in = replace(opt_in, enabled=True)
+        with keeping_uncertain(True):
+            return self._reconcile(lane, opt_in)
 
     def reconcile(self, lane: Lane) -> Launched:
         """Adopt an already submitted run. It never sends, so it needs no launch proof bundle."""
-        prepared = plan_production_launch(
-            lane, self._opt_in, now=self._clock(), saved_account=self._sender.saved_account
-        )
+        return self._reconcile(lane, self._opt_in)
+
+    def _reconcile(self, lane: Lane, opt_in: ProductionOptIn) -> Launched:
+        prepared = plan_production_launch(lane, opt_in, now=self._clock(), saved_account=self._sender.saved_account)
         if isinstance(prepared, ReadinessDecision):
             raise LaunchFailed(f"grok-transport-{prepared.refusal_code}")
         requested = self._requested_profile(prepared.resolved_pin)
         plan = prepared.launch_plan
-        return self._register_bound(self._sender.reconcile(plan), plan, requested)
+        return self._register_bound(self._sender.reconcile(plan), plan.account, requested)
 
     def observe(self, agent_id: str) -> RecordObservation:
         """Read a saved attempt's remote record, the same way for a poll and after a restart. It never sends."""
@@ -944,6 +1054,44 @@ class GrokCliTransport:
         if not assessment.unattended_capable:
             raise LaunchFailed(f"grok-transport-ping-refused: {', '.join(assessment.refusal_reasons)}")
         return f"grok-cli-{self._opt_in.cli_version}"
+
+
+@dataclass(frozen=True, repr=False)
+class PersonalCliSource:
+    """The operator's trusted inputs for one QA worker. Lane and project data never supply them."""
+
+    opt_in: object
+    sender: GrokCliSender
+    read_status: Callable[[ProfileKey], tuple[int, bytes]]
+    lifecycle: GrokCliLifecycle | None = None
+    attempts: Callable[[str], SavedAttempt | None] | None = None
+    clock: Callable[[], int | float] = time
+    revision_control: RevisionControl | None = None
+
+
+def load_personal_transport(
+    environ: Mapping[str, str],
+    source: PersonalCliSource,
+    *,
+    bind: Callable[[ProductionOptIn, Callable[[ProfileKey], tuple[int, bytes]]], ProductionOptIn],
+) -> GrokCliTransport:
+    """Build the worker's transport. Only ``ORCH_QA_GROK_CLI=on`` keeps an enabled opt-in enabled.
+
+    Any other value refuses new launches and still controls runs already sent. ``bind`` replaces the
+    opt-in's account states with the worker's live ones.
+    """
+    if type(source) is not PersonalCliSource or not callable(source.read_status):
+        raise LaunchFailed("grok-transport-config")
+    opt_in = source.opt_in
+    if type(opt_in) is ProductionOptIn:
+        opt_in = replace(opt_in, enabled=opt_in.enabled is True and environ.get(PERSONAL_CLI_ENV) == "on")
+        if type(opt_in.candidates) in (tuple, list):
+            opt_in = bind(opt_in, source.read_status)
+    return GrokCliTransport(
+        opt_in,  # type: ignore[arg-type]
+        source.sender, lifecycle=source.lifecycle, attempts=source.attempts,
+        read_status=source.read_status, clock=source.clock, revision_control=source.revision_control,
+    )
 
 
 def for_host_factory(

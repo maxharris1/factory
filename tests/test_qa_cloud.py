@@ -438,6 +438,9 @@ class CursorCloudApiAdapter:
             self.launched.append(lane)
         return launched
 
+    def recover(self, lane: Lane) -> Launched | None:
+        return self._runner.recover(lane)
+
     def status(self, agent_id: str) -> AgentStatus:
         return self._runner.status(agent_id)
 
@@ -11253,6 +11256,24 @@ def test_cancel_stops_an_agent_launched_before_a_crash_saved_its_id(tmp_path: Pa
     assert [row[3] for row in lab.lanes()] == ["cancelled"]
     assert fake.stopped == [lab.agent_id(1)]
     assert len(fake.launched) == 1
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["cursor-cloud"], indirect=True)
+def test_cancel_never_launches_a_cursor_lane_that_was_not_submitted(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("cursor-cloud",), gate="block")
+    job = lab.enqueue(ids=1, runner="cursor-cloud")
+    fake = lab.fakes["cursor-cloud"]
+    fake.launch_errors.append(_Crash("worker died before the send"))
+    with pytest.raises(_Crash):
+        lab.tick()
+    with lab.run.queue.connect() as connection:
+        connection.execute("UPDATE jobs SET state = 'cancelled' WHERE id = ?", (job,))
+    lab.worker = lab.new_worker()
+    lab.tick()
+
+    assert [row[3] for row in lab.lanes()] == ["cancelled"]
+    assert fake.launched == []
+    assert [request for request in fake._api.requests if request.method == "POST"] == []
 
 
 def test_cancel_by_merge_only_ready_stops_old_lane_and_launches_new_head(tmp_path: Path) -> None:

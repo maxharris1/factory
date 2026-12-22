@@ -1477,6 +1477,10 @@ class GrokCliLifecycle:
         self._described: dict[str, AgentInfo] = {}
         self._binding_versions: dict[str, int] = {}
 
+    @property
+    def work_root(self) -> Path | None:
+        return self._config.work_root
+
     def register_run(self, bound: BoundRun) -> None:
         if not isinstance(bound, BoundRun):
             raise ValueError("bound must be a BoundRun")

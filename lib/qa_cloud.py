@@ -4777,9 +4777,13 @@ class QaWorker:
                     return True
             if agent_id is None:
                 lane, links, _ = self._lane(self._plan(job), row, row.runner)
+                # launch() can start a lane that was never sent, so a runner that can look one up does that instead.
+                find = getattr(runner, "recover", runner.launch)
                 try:
-                    launched = runner.launch(lane)
+                    launched = find(lane)
                 except BriefTooLarge:
+                    return True
+                if launched is None:
                     return True
                 agent_id = launched.agent_id
                 with self.queue.connect() as connection:

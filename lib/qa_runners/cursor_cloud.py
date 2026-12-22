@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -48,7 +48,7 @@ from lib.qa_runners.pool import AccountStateReader
 from lib.redact import redact
 
 if TYPE_CHECKING:
-    from lib.qa_runners.grok_cli import ProductionOptIn
+    from lib.qa_runners.grok_cli import GrokCliTransport, PersonalCliSource, ProductionOptIn
     from lib.qa_runners.grok_cli_accounts import ProfileKey
 
 RUNNER_NAME = "cursor-cloud"
@@ -60,6 +60,7 @@ KEY_ENV_VAR = "ORCH_QA_CURSOR_API_KEY_ENV"
 DEFAULT_KEY_ENV = "CURSOR_API_KEY"
 WORK_ROOT_ENV = "ORCH_QA_CURSOR_WORK_ROOT"
 DEFAULT_WORK_ROOT = Path("/tmp") / "factory-qa-cursor"
+PERSONAL_CLI_SOURCE: PersonalCliSource | None = None
 API_VERSION = "cursor-api-v1"
 DEFAULT_TIMEOUT_SECONDS = 10.0
 DEFAULT_LAUNCH_TIMEOUT_SECONDS = 30.0
@@ -639,6 +640,31 @@ class _RedactedEnv:
         return "_RedactedEnv(<redacted>)"
 
 
+_T = TypeVar("_T")
+
+
+def _refusal_as_outage(call: Callable[[], _T], may_have_sent: Callable[[], bool] = lambda: False) -> _T:
+    try:
+        return call()
+    except (LaunchFailed, RunnerOutage) as exc:
+        if submission_uncertain(exc):
+            raise
+        outage = RunnerOutage(str(exc))
+        raise (uncertain_submission(outage) if may_have_sent() else outage) from None
+
+
+def _check_personal_cli(transport: object, rest_root: Path, allow_new_api_launches: bool) -> None:
+    from lib.qa_runners.grok_cli import GrokCliTransport
+
+    roots = transport.work_roots if isinstance(transport, GrokCliTransport) else (None,)
+    rest = rest_root.resolve()
+    for root in roots:
+        # Without saved run state, a restart would poll a personal run through the REST API.
+        saved = None if root is None else root.resolve()
+        if allow_new_api_launches or saved is None or rest.is_relative_to(saved) or saved.is_relative_to(rest):
+            raise LaunchFailed("grok-transport-config")
+
+
 class CursorCloudRunner:
     def __init__(
         self,
@@ -647,6 +673,7 @@ class CursorCloudRunner:
         environ: Mapping[str, str] | None = None,
         allow_new_api_launches: bool = True,
         account_states: AccountStateReader | None = None,
+        personal_cli: GrokCliTransport | None = None,
     ) -> None:
         if not isinstance(allow_new_api_launches, bool):
             raise LaunchFailed("allow_new_api_launches must be a boolean")
@@ -656,6 +683,9 @@ class CursorCloudRunner:
         self.config = config if config is not None else CursorCloudConfig.from_env(env)
         self._env = _RedactedEnv(env)
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
+        if personal_cli is not None:
+            _check_personal_cli(personal_cli, self.config.work_root, allow_new_api_launches)
+        self._personal_cli = personal_cli
 
     def subscription_inputs(
         self, opt_in: ProductionOptIn, read_status: Callable[[ProfileKey], tuple[int, bytes]],
@@ -764,33 +794,68 @@ class CursorCloudRunner:
             raise _BadPayload(f"{RUNNER_NAME} {method} {template} returned unexpected JSON payload") from None
         return parsed
 
+    def _owner(self, agent_id: str) -> GrokCliTransport | None:
+        cli = self._personal_cli
+        return cli if cli is not None and cli.owns(agent_id) else None
+
     def ping(self) -> str:
+        if self._personal_cli is not None:
+            return _refusal_as_outage(self._personal_cli.ping)
         if not self._allow_new_api_launches:
             raise RunnerOutage(METERED_API_LAUNCH_DISABLED_REASON)
         self._request("GET", "/v1/environments", path_template="/v1/environments")
         return API_VERSION
+
+    def _adopt(self, marker: Path, lane: Lane) -> Launched | None:
+        recorded = _read_receipt(marker)
+        if recorded is None:
+            return None
+        # Personal CLI receipts can also contain a bc- identifier and HTTPS URL.
+        # Only an unambiguous, completed REST receipt belongs to this transport.
+        if recorded.keys() == {"lane_id", "agent_id", "url"} and recorded["lane_id"] == lane.lane_id:
+            replayed = _launched(recorded["agent_id"], recorded["url"])
+            if replayed is not None:
+                return replace(replayed, adopted=True)
+        if recorded.get("state") == "submitting":
+            raise uncertain_submission(
+                RunnerOutage(f"{RUNNER_NAME} POST /v1/agents previous launch submission is unresolved")
+            )
+        raise uncertain_submission(RunnerOutage(f"{RUNNER_NAME} POST /v1/agents launch receipt is unreadable"))
+
+    def recover(self, lane: Lane) -> Launched | None:
+        """Find this lane's earlier launch so it can be stopped. It never sends.
+
+        None means nothing was submitted.
+        """
+        _validate_lane(lane)
+        stem = hashlib.sha256(lane.lane_id.encode("utf-8")).hexdigest()[:24]
+        lanes = self.config.work_root / "lanes"
+        with _lock(lanes / f"{stem}.lock"):
+            adopted = self._adopt(lanes / f"{stem}.json", lane)
+        cli = self._personal_cli
+        if adopted is not None or (cli is None and self._allow_new_api_launches):
+            return adopted
+        if cli is None:
+            # A CLI source detached since then may have sent this lane, so no REST receipt proves nothing.
+            raise RunnerOutage(METERED_API_LAUNCH_DISABLED_REASON)
+        return _refusal_as_outage(lambda: cli.recover(lane), lambda: cli.may_have_sent(lane.lane_id))
 
     def launch(self, lane: Lane) -> Launched:
         _validate_lane(lane)
         stem = hashlib.sha256(lane.lane_id.encode("utf-8")).hexdigest()[:24]
         lanes = self.config.work_root / "lanes"
         marker = lanes / f"{stem}.json"
+        cli = self._personal_cli
+        if cli is not None:
+            with _lock(lanes / f"{stem}.lock"):
+                adopted = self._adopt(marker, lane)
+            return adopted or _refusal_as_outage(
+                lambda: cli.launch(lane), lambda: cli.may_have_sent(lane.lane_id)
+            )
         with _lock(lanes / f"{stem}.lock"):
-            recorded = _read_receipt(marker)
-            if recorded is not None:
-                # Personal CLI receipts can also contain a bc- identifier and HTTPS URL.
-                # Only an unambiguous, completed REST receipt belongs to this transport.
-                if recorded.keys() == {"lane_id", "agent_id", "url"} and recorded["lane_id"] == lane.lane_id:
-                    replayed = _launched(recorded["agent_id"], recorded["url"])
-                    if replayed is not None:
-                        return replace(replayed, adopted=True)
-                if recorded.get("state") == "submitting":
-                    raise uncertain_submission(
-                        RunnerOutage(f"{RUNNER_NAME} POST /v1/agents previous launch submission is unresolved")
-                    )
-                raise uncertain_submission(
-                    RunnerOutage(f"{RUNNER_NAME} POST /v1/agents launch receipt is unreadable")
-                )
+            adopted = self._adopt(marker, lane)
+            if adopted is not None:
+                return adopted
             if not self._allow_new_api_launches:
                 raise RunnerOutage(METERED_API_LAUNCH_DISABLED_REASON)
             key = self._read_api_key()
@@ -848,6 +913,8 @@ class CursorCloudRunner:
         return _checked_id(run_id, _RUN_ID_PATTERN, "run id")
 
     def status(self, agent_id: str) -> AgentStatus:
+        if (cli := self._owner(agent_id)) is not None:
+            return cli.status(agent_id)
         try:
             run_id = self._latest_run_id(self._agent(agent_id))
             if run_id is None:
@@ -862,6 +929,8 @@ class CursorCloudRunner:
         return "ended" if run.get("status") in _ENDED_RUN_STATUSES else "running"
 
     def stop(self, agent_id: str) -> None:
+        if (cli := self._owner(agent_id)) is not None:
+            return cli.stop(agent_id)
         try:
             run_id = self._latest_run_id(self._agent(agent_id))
             if run_id is None:
@@ -876,6 +945,8 @@ class CursorCloudRunner:
             return
 
     def describe(self, agent_id: str) -> AgentInfo:
+        if (cli := self._owner(agent_id)) is not None:
+            return cli.describe(agent_id)
         try:
             agent = self._agent(agent_id)
         except LaunchError:
@@ -885,6 +956,8 @@ class CursorCloudRunner:
         return AgentInfo(machine if isinstance(machine, str) and machine else "unknown", API_VERSION)
 
     def activity(self, agent_id: str) -> list[ActivityEntry]:
+        if self._owner(agent_id) is not None:
+            return []
         checked = _checked_id(agent_id, _AGENT_ID_PATTERN, "agent id")
         key = self._read_api_key()
         try:
@@ -901,7 +974,15 @@ class CursorCloudRunner:
 
 
 def _create_for_worker(account_states: AccountStateReader | None = None) -> CursorCloudRunner:
-    return CursorCloudRunner(allow_new_api_launches=False, account_states=account_states)
+    runner = CursorCloudRunner(allow_new_api_launches=False, account_states=account_states)
+    if PERSONAL_CLI_SOURCE is None:
+        return runner
+    from lib.qa_runners.grok_cli import load_personal_transport
+
+    transport = load_personal_transport(os.environ, PERSONAL_CLI_SOURCE, bind=runner.subscription_inputs)
+    return CursorCloudRunner(
+        runner.config, allow_new_api_launches=False, account_states=account_states, personal_cli=transport
+    )
 
 
 def _for_host(_machines: object, account_states: AccountStateReader | None = None) -> CursorCloudRunner:

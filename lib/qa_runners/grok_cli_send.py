@@ -14,10 +14,12 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from lib.qa_runners import Lane, Launched, LaunchFailed, RunnerOutage, submission_uncertain, uncertain_submission
+from lib.qa_runners import (
+    Lane, Launched, LaunchFailed, RunnerOutage, keeping_uncertain, submission_uncertain, uncertain_submission,
+)
 from lib.qa_runners.grok_cli_contract import (
     AbsenceDecision,
     ContractDecision,
@@ -1182,6 +1184,15 @@ def _verify_get_match(
     return launched
 
 
+@dataclass(frozen=True, repr=False)
+class SavedRun:
+    """A lane's receipt. ``launched`` is None while its submission is unresolved."""
+
+    lane: Lane
+    account: str
+    launched: Launched | None
+
+
 class GrokCliSender:
     def __init__(self, config: GrokCliSendConfig) -> None:
         if not isinstance(config, GrokCliSendConfig):
@@ -1213,6 +1224,56 @@ class GrokCliSender:
         assert isinstance(receipt, dict)
         account = receipt["binding"].get("account")
         return account if type(account) is str else None
+
+    def may_have_sent(self, lane_id: str) -> bool:
+        """Report whether the lane has a receipt, readable or not, without creating or locking anything."""
+        path = Path(self._config.work_root) / "lanes" / _receipt_stem(lane_id)
+        for suffix in (".pending", ".json"):
+            try:
+                os.lstat(path.with_suffix(suffix))
+            except FileNotFoundError:
+                continue
+            except OSError:
+                pass
+            return True
+        return False
+
+    def saved_run(self, lane: Lane) -> SavedRun | None:
+        """Read the lane's receipt without any live policy, or return None when nothing was submitted.
+
+        ``SavedRun.lane`` carries the submitted model. A receipt that is unreadable, or bound to another repo,
+        environment or commits, raises an uncertain outage.
+        """
+        if not self.may_have_sent(lane.lane_id):
+            return None
+        stem = _receipt_stem(lane.lane_id)
+        with (
+            keeping_uncertain(True),
+            _open_lanes(Path(self._config.work_root), None, create=False) as lanes,
+            _locked_run_file(lanes, f"{stem}.lock"),
+        ):
+            raw = _read_optional_state(lanes, f"{stem}.pending") or _read_optional_state(lanes, f"{stem}.json")
+            if raw is None:
+                return None
+            _parse_receipt(raw)
+            receipt = _decode_json_bytes(raw)
+            assert isinstance(receipt, dict)
+            binding = receipt["binding"]
+            expected = {
+                "lane_id": lane.lane_id, "provider": PROVIDER, "repo": lane.repo,
+                "environment_fingerprint": environment_fingerprint(PROVIDER, lane.environment_name),
+            }
+            if (
+                any(binding.get(key) != value for key, value in expected.items())
+                or tuple(dict.fromkeys((binding.get("head"), binding.get("trusted_base")))) != lane.commits
+            ):
+                raise _fail("receipt-binding-mismatch")
+            _, launched = _read_receipt(lanes, stem, binding)
+            model, account = binding.get("model"), binding.get("account")
+            if type(model) is not str or type(account) is not str:
+                raise _fail("receipt-unreadable")
+            params = tuple((name, value) for name, value in binding["model_params"])
+            return SavedRun(replace(lane, model=model, model_params=params), account, launched)
 
     def probe_send_capabilities(self, plan: object, *, now: object = None) -> SendCapabilities:
         command = build_send(plan, self._config, now=time.time() if now is None else now)
@@ -1253,11 +1314,12 @@ class GrokCliSender:
         contract: object = _NO_CONTRACT,
         now: object = None,
         revision_gate: Callable[[AbsenceDecision], None] | None = None,
+        submission_gate: Callable[[], None] | None = None,
     ) -> Launched:
         """Send once per lane receipt.
 
-        ``revision_gate`` runs after the live probe, a complete listing without this binding and the submitting
-        receipt, and before the CLI send. It refuses by raising ``LaunchFailed``.
+        Both gates run after the live probe and the submitting receipt, and before the CLI send. They refuse by
+        raising ``LaunchFailed``. ``revision_gate`` also needs a complete listing without this binding.
         """
         stdin_flag = contract is not _NO_CONTRACT or revision_gate is not None
         if stdin_flag:
@@ -1278,6 +1340,8 @@ class GrokCliSender:
             try:
                 if revision_gate is not None and absence is not None:
                     revision_gate(absence)
+                if submission_gate is not None:
+                    submission_gate()
                 _check_new_send(validated, now)
             except LaunchFailed:
                 # The receipt is ours and no submission was attempted.

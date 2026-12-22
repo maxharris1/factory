@@ -22,15 +22,16 @@ from lib.qa_runners.grok_cli_qualification import (
 from lib.qa_runners.grok_cli_send import GrokCliSender
 from lib.qa_runners.pool import AccountState
 from tests.test_qa_grok_cli_accounts import Evidence
-from tests.test_qa_grok_cli_help import CLAP_SEND_HELP
+from tests.test_qa_grok_cli_help import CLAP_CLOUD_HELP, CLAP_SEND_HELP
+from tests.test_qa_grok_cli_lifecycle import CANCEL_HELP, STOP_HELP, _make_lifecycle, _raw
 from tests.test_qa_grok_cli_plan import ACCOUNT, NOW, _git, git_fixture as git_fixture
 from tests.test_qa_grok_cli_qualification import (
     POLICY, Authority, _authorize, control as control, no_send_or_fallback as no_send_or_fallback,
 )
 from tests.test_qa_grok_cli_send import _config, fake_cli as fake_cli, work_root as work_root
 from tests.test_qa_grok_cli_worker import (
-    _BOUND_MAX_AGE, _EMPTY_LISTING, _LIVE_HELP, _clap_help, _cli_calls, _receipts, _with_2_0_25_help,
-    no_rest as no_rest, ready as ready,
+    _BOUND_MAX_AGE, _EMPTY_LISTING, _LIVE_HELP, _allow_lifecycle_cli, _clap_help, _cli_calls, _receipts,
+    _with_2_0_25_help, no_rest as no_rest, ready as ready,
 )
 
 _SENDER_CALLS = [
@@ -178,9 +179,10 @@ def unpublished(control, fake_cli, work_root, no_rest, tmp_path, monkeypatch):
             "help": _LIVE_HELP, "list_pages": _EMPTY_LISTING, "stdout": json.dumps(_reply(run_id)), **changes,
         })
 
-    def transport(opt_in, control=None, clock=lambda: NOW):
+    def transport(opt_in, control=None, clock=lambda: NOW, lifecycle=None):
         return GrokCliTransport(
-            opt_in, GrokCliSender(_config(fake_cli.binary, work_root)), revision_control=control, clock=clock
+            opt_in, GrokCliSender(_config(fake_cli.binary, work_root)), revision_control=control, clock=clock,
+            lifecycle=lifecycle,
         )
 
     def publish():
@@ -480,6 +482,20 @@ def test_live_cli_must_offer_the_verified_stop_command(rig, rows, changes, sends
         with pytest.raises(LaunchFailed, match="^grok-transport-consumer-gate-refused$") as info:
             transport.launch(rig.lane_b)
         assert not submission_uncertain(info.value)
+        assert _receipts(rig.work_root) == []
+    assert len(rig.cli.invocations()) == sends
+
+
+@pytest.mark.parametrize(("cloud_help", "sends"), [(CANCEL_HELP, 0), (CLAP_CLOUD_HELP, 0), (STOP_HELP, 1)])
+def test_lifecycle_cli_must_offer_the_verified_stop_command(rig, tmp_path, monkeypatch, cloud_help, sends):
+    _allow_lifecycle_cli(monkeypatch)
+    lifecycle, _, _ = _make_lifecycle(tmp_path, {"help": _raw(cloud_help)}, bind=False, work_root=rig.work_root)
+    transport = rig.transport(rig.opt_b, rig.control, lifecycle=lifecycle)
+    if sends:
+        assert transport.launch(rig.lane_b).agent_id == "run-b"
+    else:
+        with pytest.raises(LaunchFailed, match="^grok-transport-consumer-gate-refused$"):
+            transport.launch(rig.lane_b)
         assert _receipts(rig.work_root) == []
     assert len(rig.cli.invocations()) == sends
 
