@@ -6,8 +6,19 @@ from dataclasses import dataclass, field
 from math import isfinite
 from time import time
 
-from lib.qa_runners import Lane, Launched, LaunchFailed
-from lib.qa_runners.grok_cli_accounts import EXCLUSION_CODES, REASONS, Candidate, NoSelection, SelectedScope, TrustedEvidence, select
+from lib.qa_runners import AgentStatus, Lane, Launched, LaunchFailed
+from lib.qa_runners.grok_cli_accounts import (
+    EXCLUSION_CODES,
+    REASONS,
+    Candidate,
+    NoSelection,
+    ProfileKey,
+    SelectedScope,
+    TrustedEvidence,
+    measure_profile,
+    select,
+    whoami_gate,
+)
 from lib.qa_runners.grok_cli_contract import (
     PINNED_CLI_VERSION,
     AbsenceDecision,
@@ -26,10 +37,12 @@ from lib.qa_runners.grok_cli_contract import (
     listing_proves_absence,
 )
 from lib.qa_runners.grok_cli_help import capability_matrix_from_help
+from lib.qa_runners.grok_cli_lifecycle import GrokCliLifecycle
 from lib.qa_runners.grok_cli_plan import (
     PROVIDER,
     SUPPORTED_CLI_PARAMS,
     CheckoutSpec,
+    ChildProfile,
     LaunchPlan,
     LaunchTarget,
     PinRequest,
@@ -37,7 +50,13 @@ from lib.qa_runners.grok_cli_plan import (
     inspect_checkout,
 )
 from lib.qa_runners.grok_cli_observer import observe_bound_attempt
-from lib.qa_runners.grok_cli_records import observe_versioned_records
+from lib.qa_runners.grok_cli_records import (
+    AttemptBinding,
+    RecordObservation,
+    TrustedProfile,
+    observe_versioned_records,
+    valid_attempt_binding,
+)
 from lib.qa_runners.grok_cli_send import GrokCliSender
 from lib.qa_runners.pool import AccountStateReader
 from lib.qa_trial_profiles import OMITTED, PIN, BoundProfile, ExecutionReceipt, environment_fingerprint, qualify_attempt
@@ -56,6 +75,7 @@ __all__ = [
     "ProofScope",
     "READINESS_REFUSAL_CODES",
     "ReadinessDecision",
+    "SavedAttempt",
     "ServedProfileProof",
     "UnattendedCancellationProof",
     "evaluate_production_readiness",
@@ -650,19 +670,96 @@ def evaluate_production_readiness(
     )
 
 
+@dataclass(frozen=True, repr=False)
+class SavedAttempt:
+    """What the worker recorded at launch, independently of anything the CLI later reports."""
+
+    binding: AttemptBinding
+    profile: TrustedProfile
+    profile_key: ProfileKey
+    plan: LaunchPlan
+    cli_version: str = PINNED_CLI_VERSION
+
+
+def _plan_profile_key(launch_plan: LaunchPlan) -> ProfileKey | None:
+    if type(launch_plan.env) is not tuple:
+        return None
+    env: dict[str, str] = {}
+    for entry in launch_plan.env:
+        if type(entry) is not tuple or len(entry) != 2 or not all(type(item) is str for item in entry):
+            return None
+        name, value = entry
+        if name in env:
+            return None
+        env[name] = value
+    if "HOME" not in env or "GROK_HOME" not in env:
+        return None
+    key = measure_profile(ChildProfile(env["HOME"], env["GROK_HOME"]))
+    return key if type(key) is ProfileKey else None
+
+
+def _attempt_issue(saved: object, agent_id: str) -> str | None:
+    if type(saved) is not SavedAttempt:
+        return "absent-binding"
+    try:
+        if type(saved.cli_version) is not str or saved.cli_version != PINNED_CLI_VERSION:
+            return "unsupported-cli-version"
+        binding, profile, launch_plan = saved.binding, saved.profile, saved.plan
+        if not (
+            valid_attempt_binding(binding)
+            and type(binding.profile) is type(profile) is TrustedProfile
+            and type(saved.profile_key) is ProfileKey
+            and type(launch_plan) is LaunchPlan
+            and type(launch_plan.lane) is Lane
+        ):
+            return "absent-binding"
+        lane = launch_plan.lane
+        pin = resolve_pin(lane, approved_models=frozenset({lane.model}))
+        matches = (
+            type(pin) is PinRequest
+            and (pin.model, pin.effort) == (profile.requested_model, profile.requested_effort)
+            and binding.attempt_id == agent_id
+            and binding.profile == profile
+            and launch_plan.account == profile.account
+            and lane.environment_name == profile.environment_name
+            and launch_plan.environment_fingerprint == environment_fingerprint(PROVIDER, profile.environment_name)
+            and _plan_profile_key(launch_plan) == saved.profile_key
+        )
+    except (AttributeError, TypeError, ValueError):
+        return "absent-binding"
+    return None if matches else "absent-binding"
+
+
 class GrokCliTransport:
     """Launch and reconcile lanes through a sender, only when the trusted opt-in allows it.
 
     ``clock`` dates the readiness decision only; the sender rechecks each new send against the wall clock.
+    ``lifecycle``, ``attempts`` and ``read_status`` serve observation only. Without all three, no run is
+    ever reported as ended.
     """
 
     def __init__(
-        self, opt_in: ProductionOptIn, sender: GrokCliSender, *, clock: Callable[[], int | float] = time
+        self,
+        opt_in: ProductionOptIn,
+        sender: GrokCliSender,
+        *,
+        lifecycle: GrokCliLifecycle | None = None,
+        attempts: Callable[[str], SavedAttempt | None] | None = None,
+        read_status: Callable[[ProfileKey], tuple[int, bytes]] | None = None,
+        clock: Callable[[], int | float] = time,
     ) -> None:
-        if type(sender) is not GrokCliSender or not callable(clock):
+        if (
+            type(sender) is not GrokCliSender
+            or not callable(clock)
+            or type(lifecycle) not in (GrokCliLifecycle, type(None))
+            or not all(reader is None or callable(reader) for reader in (attempts, read_status))
+        ):
             raise LaunchFailed("grok-transport-config")
         self._opt_in = opt_in
         self._sender = sender
+        self._lifecycle = lifecycle
+        self._attempts = attempts
+        self._read_status = read_status
         self._clock = clock
 
     def launch(self, lane: Lane) -> Launched:
@@ -681,3 +778,45 @@ class GrokCliTransport:
         if isinstance(prepared, ReadinessDecision):
             raise LaunchFailed(f"grok-transport-{prepared.refusal_code}")
         return self._sender.reconcile(prepared.launch_plan)
+
+    def observe(self, agent_id: str) -> RecordObservation:
+        """Read a saved attempt's remote record, the same way for a poll and after a restart. It never sends."""
+        absent = RecordObservation(PINNED_CLI_VERSION, "unknown", "absent-binding")
+        if type(agent_id) is not str or not agent_id.strip() or self._lifecycle is None or self._attempts is None:
+            return absent
+        try:
+            saved = self._attempts(agent_id)
+        except Exception:
+            return absent
+        issue = _attempt_issue(saved, agent_id)
+        if issue == "unsupported-cli-version":
+            return RecordObservation("unknown", "unknown", issue)
+        if issue is not None:
+            return absent
+        assert isinstance(saved, SavedAttempt)
+        issue = self._login_issue(saved)
+        if issue is not None:
+            return RecordObservation(PINNED_CLI_VERSION, "unknown", issue)
+        return observe_bound_attempt(
+            self._lifecycle, saved.binding, attempt_id=agent_id, profile=saved.profile, profile_key=saved.profile_key
+        )
+
+    def _login_issue(self, saved: SavedAttempt) -> str | None:
+        read_status = self._read_status
+        if read_status is None:
+            return "auth-failed"
+
+        def read_saved_profile(key: ProfileKey) -> tuple[int, bytes]:
+            if key != saved.profile_key:
+                raise LaunchFailed("grok-transport-swapped-profile")
+            return read_status(key)
+
+        refusal = whoami_gate(read_saved_profile)(saved.plan)
+        if _plan_profile_key(saved.plan) != saved.profile_key:
+            return "absent-binding"
+        if refusal is None:
+            return None
+        return "auth-failed" if refusal.code in ("signed-out", "invalid-state") else "absent-binding"
+
+    def status(self, agent_id: str) -> AgentStatus:
+        return "ended" if self.observe(agent_id).terminal_observed is True else "running"

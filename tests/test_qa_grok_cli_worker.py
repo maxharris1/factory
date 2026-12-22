@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import json
 import socket
+import subprocess
 import time
 import urllib.request
 from collections.abc import Callable
@@ -25,6 +26,7 @@ from lib.qa_runners.grok_cli import (
     ProofBundleVerdict,
     ProofScope,
     ReadinessDecision,
+    SavedAttempt,
     ServedProfileProof,
     UnattendedCancellationProof,
     evaluate_production_readiness,
@@ -32,8 +34,8 @@ from lib.qa_runners.grok_cli import (
     resolve_pin,
     verify_proof_bundle,
 )
-from lib.qa_runners import grok_cli
-from lib.qa_runners.grok_cli_accounts import EXCLUSION_CODES, REASONS, Candidate, Selection
+from lib.qa_runners import grok_cli, grok_cli_observer
+from lib.qa_runners.grok_cli_accounts import EXCLUSION_CODES, REASONS, Candidate, ProfileKey, Selection, measure_profile
 from lib.qa_runners.grok_cli_contract import (
     PINNED_CLI_VERSION,
     SAFE_REPLY_METHODS,
@@ -55,16 +57,22 @@ from lib.qa_runners.grok_cli_contract import (
     synthetic_compatible_contract_inputs,
 )
 from lib.qa_runners.grok_cli_help import capability_matrix_from_help
-from lib.qa_runners.grok_cli_plan import CheckoutSpec, ChildProfile, LaunchPlan, PinRequest, Refusal
+from lib.qa_runners.grok_cli_lifecycle import GrokCliLifecycle, RequestedProfile
+from lib.qa_runners.grok_cli_plan import PROVIDER, CheckoutSpec, ChildProfile, LaunchPlan, PinRequest, Refusal
+from lib.qa_runners.grok_cli_records import AttemptBinding, DownstreamClaims, TrustedProfile
 from lib.qa_runners.grok_cli_send import GrokCliSender
 from lib.qa_trial_profiles import ExecutionReceipt, environment_fingerprint
 from lib.qa_runners.pool import AccountState
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 from tests.test_qa_grok_cli_accounts import Evidence, _candidate, _reader
 from tests.test_qa_grok_cli_help import CLAP_CLOUD_HELP, CLAP_GET_HELP, CLAP_LIST_HELP, CLAP_SEND_HELP
+from tests.test_qa_grok_cli_lifecycle import AGENT_ID, _raw
+from tests.test_qa_grok_cli_observer import BOUND
+from tests.test_qa_grok_cli_observer import _reader as _bound_reader
 from tests.test_qa_grok_cli_plan import ACCOUNT, NOW, _proof, _row
 from tests.test_qa_grok_cli_plan import git_fixture as git_fixture
 from tests.test_qa_grok_cli_plan import profile_fixture as profile_fixture
+from tests.test_qa_grok_cli_records import BC_ID, BINDING, GET, LIST, PROFILE, SESSION_ID, WORKFLOW_ID
 from tests.test_qa_grok_cli_send import _config, _FakeCli, _plan
 from tests.test_qa_grok_cli_send import fake_cli as fake_cli
 from tests.test_qa_grok_cli_send import git_calls as git_calls
@@ -1911,3 +1919,309 @@ def test_transport_recovers_on_the_receipt_account_after_load_changes(
     assert adopted == Launched(agent_id=run["id"], url=run["url"]) and adopted.adopted is True
     assert transport(busy).launch(lane) == adopted
     assert len(fake_cli.reads()) == 2 and len(fake_cli.probes()) == len(fake_cli.invocations()) == 1
+
+
+_POPEN_WITHOUT_SENDER_GUARD = subprocess.Popen
+_SIGNED_IN = (0, b'{"status": "authenticated", "isAuthenticated": true}')
+_SIGNED_OUT = (0, b'{"status": "unauthenticated", "isAuthenticated": false}')
+
+
+class _Observed:
+    def __init__(self, root: Path, sender: GrokCliSender) -> None:
+        root.mkdir()
+        self.root, self.sender = root, sender
+        self.lifecycle, self.log = _bound_reader(root)
+        self.lifecycle.register_run(BOUND)
+        home, grok_home = str(root / "isolated-home"), str(root / "cli-home")
+        key = measure_profile(ChildProfile(home, grok_home))
+        assert isinstance(key, ProfileKey)
+        lane = replace(
+            _lane(PROFILE.requested_model, (("effort", PROFILE.requested_effort),)),
+            environment_name=PROFILE.environment_name,
+        )
+        plan = replace(
+            _launch_plan(), lane=lane, account=PROFILE.account,
+            environment_fingerprint=environment_fingerprint(PROVIDER, PROFILE.environment_name),
+            env=(("HOME", home), ("GROK_HOME", grok_home)),
+        )
+        self.saved: Any = SavedAttempt(BINDING, PROFILE, key, plan)
+        self.agent_id: Any = AGENT_ID
+        self.status_result: Any = _SIGNED_IN
+        self.status_reads: list[ProfileKey] = []
+        self.wiring: dict[str, Any] = {
+            "lifecycle": self.lifecycle, "attempts": lambda _agent_id: self.saved, "read_status": self.read_status,
+        }
+
+    def read_status(self, key: ProfileKey) -> tuple[int, bytes]:
+        self.status_reads.append(key)
+        return self.status_result
+
+    def replies(self, **replies: str) -> None:
+        self.wiring["lifecycle"], _ = _bound_reader(self.root, **{k: _raw(v) for k, v in replies.items()})
+
+    def change_plan(self, **changes: Any) -> None:
+        self.saved = replace(self.saved, plan=replace(self.saved.plan, **changes))
+
+    def swap_grok_home(self) -> None:
+        (self.root / "cli-home").rename(self.root / "moved")
+        (self.root / "cli-home").mkdir()
+
+    def transport(self) -> GrokCliTransport:
+        return GrokCliTransport(None, self.sender, **self.wiring)  # type: ignore[arg-type]
+
+    def cli_calls(self) -> list[list[str]]:
+        return [json.loads(row)["argv"] for row in self.log.read_text().splitlines()] if self.log.exists() else []
+
+
+@pytest.fixture
+def observed(
+    tmp_path: Path, fake_cli: _FakeCli, work_root: Path, no_rest: None, monkeypatch: pytest.MonkeyPatch
+) -> _Observed:
+    monkeypatch.setattr(subprocess, "Popen", _POPEN_WITHOUT_SENDER_GUARD)
+    return _Observed(tmp_path / "observed", GrokCliSender(_config(fake_cli.binary, work_root)))
+
+
+_READ_PAIR = [
+    ["cloud", "get", BC_ID, "--format", "json"],
+    ["cloud", "list", "--limit", "20", "--status", "all", "--format", "json"],
+]
+
+
+def test_status_and_restart_share_versioned_decoder(observed: _Observed, monkeypatch: pytest.MonkeyPatch) -> None:
+    decoded: list[object] = []
+    decode = grok_cli_observer.observe_versioned_records
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        decoded.append((args, kwargs))
+        return decode(*args, **kwargs)
+
+    monkeypatch.setattr(grok_cli_observer, "observe_versioned_records", spy)
+    saved_state = observed.lifecycle.load_state(AGENT_ID)
+
+    polled = observed.transport().observe(AGENT_ID)
+    observed.wiring["lifecycle"] = GrokCliLifecycle(observed.lifecycle._config)
+    restarted = observed.transport()
+
+    assert restarted.observe(AGENT_ID) == polled
+    assert (polled.state, polled.reason, polled.terminal_observed) == ("ended", "matched-terminal", True)
+    assert len(decoded) == 2 and decoded[0] == decoded[1]
+    assert restarted.status(AGENT_ID) == "ended"
+    assert observed.cli_calls() == _READ_PAIR * 3
+    assert observed.status_reads == [observed.saved.profile_key] * 3
+    assert saved_state is not None and observed.wiring["lifecycle"].load_state(AGENT_ID) == saved_state
+
+    assert polled.absence_proven is False and polled.claims == DownstreamClaims()
+    assert polled.attribution.served.model_status == "unknown"
+    private = (AGENT_ID, BC_ID, WORKFLOW_ID, SESSION_ID, PROFILE.account, "secret brief", str(observed.root))
+    assert not any(value in repr(shown) for value in private for shown in (polled, observed.saved))
+    assert "grok-cli" not in registered()
+
+
+def _bypassed(cls: type, **values: object) -> Any:
+    made = object.__new__(cls)
+    for name, value in values.items():
+        object.__setattr__(made, name, value)
+    return made
+
+
+class _SubProfile(TrustedProfile):
+    pass
+
+
+def _set(name: str, value: object) -> Callable[[_Observed], None]:
+    return lambda observed: setattr(observed, name, value)
+
+
+def _wire(**changes: Any) -> Callable[[_Observed], None]:
+    return lambda observed: observed.wiring.update(changes)
+
+
+def _save(**changes: Any) -> Callable[[_Observed], None]:
+    return lambda observed: setattr(observed, "saved", replace(observed.saved, **changes))
+
+
+def _plan_with(**changes: Any) -> Callable[[_Observed], None]:
+    return lambda observed: observed.change_plan(**changes)
+
+
+def _lane_with(**changes: Any) -> Callable[[_Observed], None]:
+    return lambda observed: observed.change_plan(lane=replace(observed.saved.plan.lane, **changes))
+
+
+def _env_with(edit: Callable[[tuple[Any, ...]], Any]) -> Callable[[_Observed], None]:
+    return lambda observed: observed.change_plan(env=edit(observed.saved.plan.env))
+
+
+def _replies(**replies: str) -> Callable[[_Observed], None]:
+    return lambda observed: observed.replies(**replies)
+
+
+def _lifecycle_with(**changes: Any) -> Callable[[_Observed], None]:
+    return lambda observed: observed.wiring.update(
+        lifecycle=GrokCliLifecycle(replace(observed.lifecycle._config, **changes))
+    )
+
+
+def _raises(*_args: object) -> Any:
+    raise RuntimeError("unreadable")
+
+
+def _other_directory(observed: _Observed) -> str:
+    other = observed.root / "other"
+    other.mkdir()
+    return str(other)
+
+
+def _wrong_directory(observed: _Observed) -> None:
+    home, _ = observed.saved.plan.env
+    observed.change_plan(env=(home, ("GROK_HOME", _other_directory(observed))))
+
+
+def _wrong_lifecycle_profile(observed: _Observed) -> None:
+    _lifecycle_with(extra_env={"GROK_HOME": _other_directory(observed)})(observed)
+
+
+def _swap_during_login(observed: _Observed) -> None:
+    def read(_key: ProfileKey) -> tuple[int, bytes]:
+        observed.swap_grok_home()
+        return _SIGNED_IN
+
+    observed.wiring["read_status"] = read
+
+
+def _drop_receipt(observed: _Observed) -> None:
+    _lifecycle_with(work_root=observed.root / "empty")(observed)
+
+
+def _change_receipt(**changes: Any) -> Callable[[_Observed], None]:
+    return lambda observed: observed.lifecycle.register_run(replace(BOUND, **changes))
+
+
+_NO_IO, _LOGIN_ONLY, _GET_ONLY, _BOTH = (0, 0), (1, 0), (1, 1), (1, 2)
+_ROWS = LIST.splitlines(keepends=True)
+_OTHER_ROWS = "".join(row for row in _ROWS if BC_ID not in row)
+
+
+@pytest.mark.parametrize(
+    ("arrange", "reason", "io"),
+    [
+        pytest.param(lambda _observed: None, "matched-terminal", _BOTH, id="valid"),
+        pytest.param(_wire(lifecycle=None), "absent-binding", _NO_IO, id="no-lifecycle"),
+        pytest.param(_wire(attempts=None), "absent-binding", _NO_IO, id="no-attempts"),
+        pytest.param(_wire(attempts=_raises), "absent-binding", _NO_IO, id="attempts-raises"),
+        pytest.param(_set("agent_id", " "), "absent-binding", _NO_IO, id="blank-agent"),
+        pytest.param(_set("agent_id", 7), "absent-binding", _NO_IO, id="non-str-agent"),
+        pytest.param(_set("agent_id", "agent-other"), "absent-binding", _NO_IO, id="other-agent"),
+        pytest.param(_set("saved", None), "absent-binding", _NO_IO, id="no-attempt"),
+        pytest.param(_set("saved", _bypassed(SavedAttempt)), "absent-binding", _NO_IO, id="bypassed-attempt"),
+        pytest.param(_save(cli_version="2.0.26"), "unsupported-cli-version", _NO_IO, id="attempt-version"),
+        pytest.param(_save(cli_version=None), "unsupported-cli-version", _NO_IO, id="attempt-version-type"),
+        pytest.param(_save(binding=None), "absent-binding", _NO_IO, id="no-binding"),
+        pytest.param(
+            _save(binding=_bypassed(AttemptBinding, attempt_id=AGENT_ID)), "absent-binding", _NO_IO,
+            id="bypassed-binding",
+        ),
+        pytest.param(
+            _save(binding=replace(BINDING, attempt_id="changed")), "absent-binding", _NO_IO, id="binding-attempt"
+        ),
+        pytest.param(
+            _save(profile=replace(PROFILE, environment_name="other")), "absent-binding", _NO_IO, id="profile-drift"
+        ),
+        pytest.param(
+            _save(binding=replace(BINDING, profile=replace(PROFILE, environment_name="other"))),
+            "absent-binding", _NO_IO, id="binding-profile-drift",
+        ),
+        pytest.param(
+            _save(profile=_SubProfile(**vars(PROFILE)), binding=replace(BINDING, profile=_SubProfile(**vars(PROFILE)))),
+            "absent-binding", _NO_IO, id="profile-subclass",
+        ),
+        pytest.param(_save(profile=_bypassed(TrustedProfile)), "absent-binding", _NO_IO, id="bypassed-profile"),
+        pytest.param(_save(profile_key=None), "absent-binding", _NO_IO, id="no-profile-key"),
+        pytest.param(_save(profile_key=ProfileKey((1, 1), (2, 2))), "absent-binding", _NO_IO, id="wrong-profile-key"),
+        pytest.param(_save(plan=None), "absent-binding", _NO_IO, id="no-plan"),
+        pytest.param(_save(plan=_bypassed(LaunchPlan)), "absent-binding", _NO_IO, id="bypassed-plan"),
+        pytest.param(_plan_with(lane=None), "absent-binding", _NO_IO, id="no-lane"),
+        pytest.param(_plan_with(account="other"), "absent-binding", _NO_IO, id="plan-account"),
+        pytest.param(_plan_with(environment_fingerprint="other"), "absent-binding", _NO_IO, id="plan-fingerprint"),
+        pytest.param(_lane_with(environment_name="other"), "absent-binding", _NO_IO, id="plan-environment"),
+        pytest.param(_lane_with(model="grok-4.7"), "absent-binding", _NO_IO, id="plan-model"),
+        pytest.param(_lane_with(model=None), "absent-binding", _NO_IO, id="plan-no-model"),
+        pytest.param(_lane_with(model_params=(("effort", "low"),)), "absent-binding", _NO_IO, id="plan-effort"),
+        pytest.param(_lane_with(model_params=()), "absent-binding", _NO_IO, id="plan-no-effort"),
+        pytest.param(_lane_with(model_params=(("effort",),)), "absent-binding", _NO_IO, id="plan-bad-params"),
+        pytest.param(_env_with(list), "absent-binding", _NO_IO, id="env-not-tuple"),
+        pytest.param(_env_with(lambda env: env[:1]), "absent-binding", _NO_IO, id="env-no-grok-home"),
+        pytest.param(_env_with(lambda env: env[1:]), "absent-binding", _NO_IO, id="env-no-home"),
+        pytest.param(_env_with(lambda env: (*env, env[0])), "absent-binding", _NO_IO, id="env-duplicate"),
+        pytest.param(_env_with(lambda env: (*env, ("A",))), "absent-binding", _NO_IO, id="env-short-entry"),
+        pytest.param(_env_with(lambda env: (*env, ("A", 1))), "absent-binding", _NO_IO, id="env-non-str"),
+        pytest.param(_wrong_directory, "absent-binding", _NO_IO, id="env-wrong-directory"),
+        pytest.param(_Observed.swap_grok_home, "absent-binding", _NO_IO, id="swapped-before-login"),
+        pytest.param(_wire(read_status=None), "auth-failed", _NO_IO, id="no-login-reader"),
+        pytest.param(_wire(read_status=_raises), "auth-failed", _NO_IO, id="login-raises"),
+        pytest.param(_set("status_result", _SIGNED_OUT), "auth-failed", _LOGIN_ONLY, id="signed-out"),
+        pytest.param(_set("status_result", (1, b"")), "auth-failed", _LOGIN_ONLY, id="login-fails"),
+        pytest.param(_swap_during_login, "absent-binding", _NO_IO, id="swapped-during-login"),
+        pytest.param(_wrong_lifecycle_profile, "absent-binding", _LOGIN_ONLY, id="lifecycle-profile"),
+        pytest.param(
+            _lifecycle_with(cli_version="2.0.26"), "unsupported-cli-version", _LOGIN_ONLY, id="lifecycle-version"
+        ),
+        pytest.param(_drop_receipt, "absent-binding", _LOGIN_ONLY, id="no-receipt"),
+        pytest.param(_change_receipt(run_id="another"), "absent-binding", _LOGIN_ONLY, id="receipt-run"),
+        pytest.param(_change_receipt(account="another"), "absent-binding", _LOGIN_ONLY, id="receipt-account"),
+        pytest.param(
+            _change_receipt(requested=RequestedProfile()), "absent-binding", _LOGIN_ONLY, id="receipt-profile"
+        ),
+        pytest.param(_replies(get="{"), "malformed", _BOTH, id="malformed-get"),
+        pytest.param(_replies(listing="\n"), "no-remote-evidence", _BOTH, id="empty-list"),
+        pytest.param(_replies(listing=_OTHER_ROWS), "not-listed", _BOTH, id="not-listed"),
+        pytest.param(
+            _replies(get=GET.replace("FINISHED", "RUNNING"), listing=GET.replace("FINISHED", "RUNNING")),
+            "unrecognized-status", _BOTH, id="running",
+        ),
+        pytest.param(
+            _replies(get=GET.replace("FINISHED", "RUNNING")), "conflicting-status", _BOTH, id="conflicting-status"
+        ),
+        *(
+            pytest.param(
+                _replies(get=GET.replace(f'"{flag}": false', f'"{flag}": true')), "contradictory-flags", _BOTH, id=flag
+            )
+            for flag in ("isKilled", "isArchived")
+        ),
+    ],
+)
+def test_terminal_only_with_valid_bindings(
+    observed: _Observed, arrange: Callable[[_Observed], None], reason: str, io: tuple[int, int]
+) -> None:
+    arrange(observed)
+    transport = observed.transport()
+
+    seen = transport.observe(observed.agent_id)
+
+    assert (len(observed.status_reads), len(observed.cli_calls())) == io
+    terminal = reason == "matched-terminal"
+    assert (seen.reason, seen.terminal_observed, seen.state == "ended") == (reason, terminal, terminal)
+    assert seen.absence_proven is False and seen.claims == DownstreamClaims()
+    assert transport.status(observed.agent_id) == ("ended" if terminal else "running")
+
+
+@pytest.mark.parametrize("name", ["lifecycle", "attempts", "read_status", "clock"])
+def test_transport_refuses_invalid_observation_wiring(observed: _Observed, name: str) -> None:
+    observed.wiring[name] = object()
+    with pytest.raises(LaunchFailed, match="^grok-transport-config$"):
+        observed.transport()
+
+
+def test_profile_swapped_between_binding_check_and_login_is_refused(
+    observed: _Observed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = grok_cli.whoami_gate
+
+    def swap_then_gate(read: Any) -> Any:
+        observed.swap_grok_home()
+        return gate(read)
+
+    monkeypatch.setattr(grok_cli, "whoami_gate", swap_then_gate)
+    seen = observed.transport().observe(AGENT_ID)
+    assert (seen.reason, seen.terminal_observed) == ("absent-binding", False)
+    assert observed.status_reads == [] and observed.cli_calls() == []
