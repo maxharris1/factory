@@ -137,6 +137,7 @@ GAPS = ("gap", "timed-out")
 FINAL_INTAKE = ("timeout-final-intake", "timeout-no-result-intake", "ended-final-intake")
 TIMEOUT_STOP_UNCONFIRMED_PREFIX = "timeout-stop-unconfirmed:"
 UNRESOLVED_PRIOR = "launch-unresolved:prior"
+UNRESOLVED_LAUNCH_PAUSE = "launch-unresolved"
 FALLBACK_METHODS = ("fallback-playwright", "fallback-control-ui")
 SCENARIO_RESULTS = ("verified", "failed", "inconclusive", "needs-human")
 LANE_STATUSES = ("PASS", "ISSUES", "BLOCKED")
@@ -4654,6 +4655,50 @@ class QaWorker:
                 self.log(f"qa exploration {row.run_id} lane {row.lane_no}: {type(exc).__name__}")
         return tuple(blocks)
 
+    def _unresolved_claude_launch(self, rows: Sequence[LaneRow], runner: str) -> bool:
+        if runner != CLAUDE_CLOUD_RUNNER or not rows or not isinstance(self.progress, ProgressRecorder):
+            return False
+        recorder = self.progress
+        for row in rows:
+            if (
+                row.runner != CLAUDE_CLOUD_RUNNER
+                or row.state != "gap"
+                or row.reason != "launch-unresolved:RunnerOutage"
+                or row.agent_id is not None
+                or row.launch_called_at is None
+                or row.setup_failure is not None
+            ):
+                return False
+            attempt = Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
+            with self._progress_lock:
+                if (row.lane_id, row.attempt) in self._incomplete_milestone_progress:
+                    return False
+                try:
+                    saved = recorder.load(attempt)
+                    late = recorder.load_late(attempt)
+                    late_file = (recorder.root / "late" / recorder.path_for(attempt).name).exists()
+                except Exception:
+                    return False
+            if (
+                saved.reached != Milestone.LAUNCH_CALLED
+                or set(saved.observed) != {Milestone.LAUNCH_CALLED}
+                or saved.observed.get(Milestone.LAUNCH_CALLED) != row.launch_called_at
+                or saved.launch_failure is not None
+                or saved.stop is not None
+                or saved.heartbeat_at is not None
+                or saved.uploads
+                or saved.provider is not None
+                or late
+                or late_file
+            ):
+                return False
+        return True
+
+    def _project_pause_tag(self, rows: Sequence[LaneRow], runner: str) -> str | None:
+        if (setup := _setup_failure(rows, runner)) is not None:
+            return setup
+        return UNRESOLVED_LAUNCH_PAUSE if self._unresolved_claude_launch(rows, runner) else None
+
     def _finish(self, job: Job, plan: RunPlan, rows: Sequence[LaneRow]) -> None:
         detail = plan.detail
         decision = decide(rows, detail)
@@ -4698,7 +4743,7 @@ class QaWorker:
                 if not _refused_before_launch(rows):
                     _runner_failed(
                         connection, job.request.repo, runner, _launch_error(rows), self.queue.now(),
-                        setup_failure=_setup_failure(rows, runner),
+                        setup_failure=self._project_pause_tag(rows, runner),
                     )
             else:
                 _runner_recovered(connection, job.request.repo, runner, self.queue.now())
@@ -6195,11 +6240,16 @@ def _open_count(connection: sqlite3.Connection, runner: str) -> int:
 def _backoff_gate(connection: sqlite3.Connection, repo: str, runner: str, now: float) -> RequeueGate | None:
     row = connection.execute(
         """
-        SELECT 'project', paused_until FROM qa_runner_failures WHERE repo = ? AND runner = ? AND paused_until > ?
-        UNION ALL
-        SELECT 'runner', until FROM qa_runner_backoff WHERE runner = ? AND until > ?
+        SELECT scope, until FROM (
+            SELECT 'runner' AS scope, until, 0 AS priority FROM qa_runner_backoff WHERE runner = ? AND until > ?
+            UNION ALL
+            SELECT 'project' AS scope, paused_until AS until, 1 AS priority
+            FROM qa_runner_failures WHERE repo = ? AND runner = ? AND paused_until > ?
+        )
+        ORDER BY until DESC, priority ASC
+        LIMIT 1
         """,
-        (repo.lower(), runner, now, runner, now),
+        (runner, now, repo.lower(), runner, now),
     ).fetchone()
     return RequeueGate(scope=row[0], until=epoch.cell(row[1])) if row is not None else None
 
@@ -6631,11 +6681,15 @@ def _runner_failed(
         INSERT INTO qa_runner_failures (repo, runner, failures, last_error, setup_failure) VALUES (?, ?, 1, ?, ?)
         ON CONFLICT(repo, runner) DO UPDATE SET
             failures = failures + 1, last_error = excluded.last_error,
-            setup_failure = CASE WHEN setup_failure IS NOT NULL THEN excluded.setup_failure END,
+            setup_failure = CASE
+                WHEN setup_failure IS NOT NULL AND excluded.setup_failure IS NOT NULL
+                 AND (setup_failure = ?) = (excluded.setup_failure = ?)
+                THEN excluded.setup_failure
+            END,
             paused_until = NULL
         RETURNING failures, setup_failure
         """,
-        (repo, runner, error, setup_failure),
+        (repo, runner, error, setup_failure, UNRESOLVED_LAUNCH_PAUSE, UNRESOLVED_LAUNCH_PAUSE),
     ).fetchone()
     if failures < CIRCUIT_THRESHOLD:
         return
@@ -6704,7 +6758,13 @@ def _sync_runner_attention(connection: sqlite3.Connection, repo: str, runner: st
     tag = None
     if circuit:
         failures, error, tag = circuit
-        if tag is not None:
+        if tag == UNRESOLVED_LAUNCH_PAUSE:
+            details.append(
+                "QA launches for this project are paused on this runner after repeated unresolved launches "
+                f"({UNRESOLVED_LAUNCH_PAUSE}). Reconcile unresolved launches before retrying. "
+                "A passing run clears the pause."
+            )
+        elif tag is not None:
             details.append(
                 "QA launches for this project are paused on this runner after repeated project setup failures "
                 f"({ProjectSetupFailure(tag)}). Fix the project's QA setup. A passing run clears the pause."

@@ -22,6 +22,7 @@ from lib.qa_setup_readout import (
     Launch,
     LimitRefusal,
     SUPPORTED_RUNNERS,
+    UNRESOLVED_LAUNCH_PAUSE,
     limit_readout,
     load_evidence,
     pause_scope,
@@ -90,6 +91,11 @@ _ACTIONS: Mapping[str, tuple[OwnerRole, str]] = {
         "product-owner",
         "Usage refusal without a confirmed provider reset, window, and account scope: verify trusted usage telemetry "
         "on the host or make an owner spending decision; do not probe or treat an expired worker retry as cleared.",
+    ),
+    "reconcile-unresolved-launches": (
+        "host-operator",
+        "Project-scoped pause is active after repeated unresolved launches; reconcile unresolved launches on the "
+        "host before retrying without repeating uncertain sends, or wait for expiry.",
     ),
     "check-shared-pause": (
         "host-operator",
@@ -528,6 +534,8 @@ def _select_next_action(
             return _action("wait-confirmed-reset")
         return _action("verify-usage-reset-or-spending")
 
+    if pause["scope"] in ("project", "both") and pause["cause"] == UNRESOLVED_LAUNCH_PAUSE:
+        return _action("reconcile-unresolved-launches")
     if pause["scope"] in ("shared", "both"):
         return _action("check-shared-pause")
     if unknown_readers or evidence_quality["status"] == "unknown" or service["eligible"] == "unknown":
