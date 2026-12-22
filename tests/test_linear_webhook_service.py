@@ -104,10 +104,7 @@ print(line)
 MODES = ("_listener-loop", "_tunnel-loop")
 
 
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+from tests.loopback import port_of, reserved_port
 
 
 def _environ(pid: int) -> dict[str, str]:
@@ -216,8 +213,13 @@ def home(tmp_path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source, encoding="utf-8")
         path.chmod(0o755)
-    yield home
-    _service(home, "stop")
+    with reserved_port(inheritable=True) as sock:
+        (home / "port").write_text(str(port_of(sock)))
+        (home / "listen.fd").write_text(str(sock.fileno()))
+        try:
+            yield home
+        finally:
+            _service(home, "stop")
     deadline = time.monotonic() + 10
     while (survivors := _processes_of(home)) and time.monotonic() < deadline:
         for pid in survivors:
@@ -229,33 +231,42 @@ def home(tmp_path: Path):
 
 
 def _env(home: Path, **extra: str) -> dict[str, str]:
-    return {
+    port = str(extra.pop("port", "") or _port_of(home))
+    env = {
         "HOME": str(home),
         "PATH": "/usr/bin:/bin",
-        "LINEAR_WEBHOOK_PORT": str(extra.pop("port", "") or _port_of(home)),
+        "LINEAR_WEBHOOK_PORT": port,
         "LINEAR_WEBHOOK_TUNNEL_HOST": "test-host",
         "LINEAR_WEBHOOK_START_WAIT": "10",
         "LINEAR_WEBHOOK_STOP_WAIT": "10",
         "ORCH_CRONTAB": str(home / "no-such-crontab"),
         **extra,
     }
+    listen_fd = home / "listen.fd"
+    if listen_fd.exists() and port == (home / "port").read_text():
+        env["LINEAR_WEBHOOK_LISTEN_FD"] = listen_fd.read_text()
+    return env
 
 
 def _port_of(home: Path) -> int:
-    path = home / "port"
-    if not path.exists():
-        path.write_text(str(_free_port()))
-    return int(path.read_text())
+    return int((home / "port").read_text())
+
+
+def _listen_fds(env: dict[str, str]) -> tuple[int, ...]:
+    listen_fd = env.get("LINEAR_WEBHOOK_LISTEN_FD")
+    return (int(listen_fd),) if listen_fd else ()
 
 
 def _service(home: Path, *args: str, **extra: str) -> subprocess.CompletedProcess:
+    env = _env(home, **extra)
     return subprocess.run(
         ["bash", str(SERVICE), *args],
-        env=_env(home, **extra),
+        env=env,
         text=True,
         capture_output=True,
         timeout=60,
         check=False,
+        pass_fds=_listen_fds(env),
     )
 
 
@@ -338,10 +349,9 @@ def test_a_starting_loop_outlasts_a_momentary_hold_of_its_lock(home: Path) -> No
 
 
 def test_listener_never_starts_serve_while_the_port_has_a_listener(home: Path) -> None:
-    with socket.socket() as busy:
-        busy.bind(("127.0.0.1", 0))
+    with reserved_port() as busy:
         busy.listen()
-        port = busy.getsockname()[1]
+        port = port_of(busy)
         result = _service(
             home, "ensure", port=str(port), LINEAR_WEBHOOK_TUNNEL_HOST="",
             LINEAR_WEBHOOK_RETRY_SEC="0.2", LINEAR_WEBHOOK_RETRY_MAX_SEC="0.4",
@@ -692,17 +702,20 @@ def _children(home: Path) -> dict[str, int]:
     return found
 
 
-def _port_owner(port: int, home: Path) -> subprocess.Popen:
+def _port_owner(home: Path) -> subprocess.Popen:
+    held = reserved_port(inheritable=True)
+    sock = held.__enter__()
     script = (
-        "import socket, time\n"
-        f"s = socket.socket(); s.bind(('127.0.0.1', {port})); s.listen()\n"
+        "import socket, time, sys\n"
+        "s = socket.socket(fileno=int(sys.argv[1])); s.listen()\n"
         "print('ready', flush=True)\n"
         "time.sleep(300)\n"
     )
     owner = subprocess.Popen(
-        [sys.executable, "-c", script], env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
-        stdout=subprocess.PIPE, text=True,
+        [sys.executable, "-c", script, str(sock.fileno())], env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+        stdout=subprocess.PIPE, text=True, pass_fds=(sock.fileno(),),
     )
+    owner.held = held
     assert owner.stdout.readline() == "ready\n"
     return owner
 
@@ -727,7 +740,7 @@ def test_restart_and_stop_end_children_orphaned_by_a_killed_loop(
 
     unrelated_home = tmp_path / "unrelated"
     unrelated_home.mkdir()
-    unrelated = _port_owner(_free_port(), unrelated_home)
+    unrelated = _port_owner(unrelated_home)
     try:
         result = _service(home, command)
         assert result.returncode == 0, result.stdout + result.stderr
@@ -736,6 +749,7 @@ def test_restart_and_stop_end_children_orphaned_by_a_killed_loop(
     finally:
         unrelated.kill()
         unrelated.wait()
+        unrelated.held.__exit__(None, None, None)
     if command == "restart":
         _wait_for(lambda: set(_children(home)) == {"serve", "ssh"}, what="new serve and ssh")
         assert not set(_children(home).values()) & set(orphans.values())
@@ -1004,18 +1018,19 @@ def test_a_tunnel_on_another_port_drops_the_held_record(home: Path) -> None:
 
 
 def test_the_device_port_file_sets_both_ends_of_the_tunnel_and_the_listener(home: Path) -> None:
-    port = _free_port()
-    config = home / ".config" / "factory"
-    config.mkdir(parents=True)
-    (config / "linear-webhook.port").write_text(f"{port}\n")
-    env = _env(home)
-    del env["LINEAR_WEBHOOK_PORT"]
-    result = subprocess.run(["bash", str(SERVICE), "ensure"], env=env, text=True,
-                            capture_output=True, timeout=60, check=False)
-    assert result.returncode == 0, result.stdout + result.stderr
-    _wait_for(lambda: _calls(home, "ssh") and _calls(home, "orch"), what="ssh and serve")
-    assert f"-R 127.0.0.1:{port}:127.0.0.1:{port} test-host" in _calls(home, "ssh")[0]
-    assert _calls(home, "orch")[0] == f"linear-webhook serve --bind 127.0.0.1:{port}"
+    with reserved_port() as sock:
+        port = port_of(sock)
+        config = home / ".config" / "factory"
+        config.mkdir(parents=True)
+        (config / "linear-webhook.port").write_text(f"{port}\n")
+        env = _env(home)
+        del env["LINEAR_WEBHOOK_PORT"]
+        result = subprocess.run(["bash", str(SERVICE), "ensure"], env=env, text=True,
+                                capture_output=True, timeout=60, check=False)
+        assert result.returncode == 0, result.stdout + result.stderr
+        _wait_for(lambda: _calls(home, "ssh") and _calls(home, "orch"), what="ssh and serve")
+        assert f"-R 127.0.0.1:{port}:127.0.0.1:{port} test-host" in _calls(home, "ssh")[0]
+        assert _calls(home, "orch")[0] == f"linear-webhook serve --bind 127.0.0.1:{port}"
 
 
 def test_the_held_record_lands_where_health_reads_it_under_an_orch_db_override(

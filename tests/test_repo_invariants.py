@@ -7,6 +7,7 @@ import importlib
 import os
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -849,6 +850,224 @@ def test_private_import_ratchet_holds_for_repo() -> None:
     assert inv.check_private_import_ratchet(ROOT) == []
 
 
+def test_held_loopback_ports_hold_for_repo() -> None:
+    assert inv.check_held_loopback_ports(ROOT) == []
+
+
+def test_held_loopback_port_lint_catches_bind_and_close(tmp_path: Path) -> None:
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_boot.py").write_text(
+        "import socket\n"
+        "def free_port():\n"
+        "    with socket.socket() as sock:\n"
+        "        sock.bind(('127.0.0.1', 0))\n"
+        "        return sock.getsockname()[1]\n",
+        encoding="utf-8",
+    )
+    (tests / "test_health.py").write_text(
+        "import socket\n"
+        "def test_the_linear_listener_passes_its_public_url():\n"
+        "    with socket.socket() as free:\n"
+        "        free.bind(('127.0.0.1', 0))\n"
+        "        port = free.getsockname()[1]\n"
+        "    bind = f'127.0.0.1:{port}'\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_held_loopback_ports(tmp_path)
+    joined = "\n".join(errors)
+    assert "free_port" in joined
+    assert "bind-and-close picks a loopback port" in joined
+    assert "tests.loopback.reserved_port()" in joined
+
+
+def test_held_loopback_port_lint_catches_a_helper_import_in_any_test_file(tmp_path: Path) -> None:
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_qa_checkout_receipt.py").write_text(
+        "from tests.test_qa_brief import free_port as pick, run_script\n"
+        "from tests.test_dashboard_http_service import _free_port\n"
+        "from tests.loopback import reserved_port\n"
+        "def test_boot():\n"
+        "    run_script(pick())\n",
+        encoding="utf-8",
+    )
+    fix = "hold the socket with tests.loopback.reserved_port() until the listener owns the port"
+    assert inv.check_held_loopback_ports(tmp_path) == [
+        f"tests/test_qa_checkout_receipt.py:1: `free_port` releases a loopback port; {fix}",
+        f"tests/test_qa_checkout_receipt.py:2: `_free_port` releases a loopback port; {fix}",
+    ]
+
+
+def test_held_loopback_port_lint_catches_an_explicit_close_before_reuse(tmp_path: Path) -> None:
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_boot.py").write_text(
+        "import socket\n"
+        "def test_rebinds():\n"
+        "    s = socket.socket()\n"
+        "    s.bind(('127.0.0.1', 0))\n"
+        "    port = s.getsockname()[1]\n"
+        "    s.close()\n"
+        "    socket.socket().bind(('127.0.0.1', port))\n"
+        "def test_holds():\n"
+        "    s = socket.socket()\n"
+        "    s.bind(('127.0.0.1', 0))\n"
+        "    port = s.getsockname()[1]\n"
+        "    socket.socket().connect(('127.0.0.1', port))\n"
+        "    s.close()\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_held_loopback_ports(tmp_path)
+    assert errors == [
+        "tests/test_boot.py:6: `s.close()` releases a loopback port before it is reused; "
+        "hold the socket with tests.loopback.reserved_port() until the listener owns the port"
+    ]
+
+
+_EXPLICIT_BIND = "s = socket.socket()\ns.bind(('127.0.0.1', 0))\n"
+_CONTEXT_BIND = "with socket.socket() as s:\n    s.bind(('127.0.0.1', 0))\n"
+_RESERVED = "with reserved_port() as s:\n"
+
+
+def _loopback_errors(tmp_path: Path, body: str) -> list[str]:
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_boot.py").write_text(
+        "import contextlib, socket\ndef test_boot():\n" + textwrap.indent(body, "    ") + "\n",
+        encoding="utf-8",
+    )
+    return inv.check_held_loopback_ports(tmp_path)
+
+
+@pytest.mark.parametrize("body", [
+    pytest.param(_EXPLICIT_BIND + "host, port = s.getsockname()\ns.close()\nboot(host, port)", id="tuple"),
+    pytest.param(_EXPLICIT_BIND + "host, port = s.getsockname()[:2]\ns.close()\nboot(port)", id="sliced-tuple"),
+    pytest.param(_EXPLICIT_BIND + "port: int = s.getsockname()[1]\ns.close()\nboot(port)", id="annotated"),
+    pytest.param(_EXPLICIT_BIND + "check(port := s.getsockname()[1])\ns.close()\nboot(port)", id="walrus"),
+    pytest.param(_EXPLICIT_BIND + "url = f'http://[::1]:{s.getsockname()[1]}'\ns.close()\nboot(url)", id="url"),
+    pytest.param(
+        _EXPLICIT_BIND + "port = s.getsockname()[1]\nurl = f'http://[::1]:{port}'\ns.close()\nboot(url)",
+        id="url-from-port",
+    ),
+    pytest.param(
+        "s = socket.socket()\ntry:\n    s.bind(('127.0.0.1', 0))\n    return s.getsockname()[1]\n"
+        "finally:\n    s.close()",
+        id="return-before-finally",
+    ),
+    pytest.param(_CONTEXT_BIND + "    host, port = s.getsockname()\nboot(port)", id="context-tuple"),
+    pytest.param(_CONTEXT_BIND + "    port: int = s.getsockname()[1]\nboot(port)", id="context-annotated"),
+    pytest.param(_CONTEXT_BIND + "    url = f'http://[::1]:{s.getsockname()[1]}'\nboot(url)", id="context-url"),
+    pytest.param(
+        _CONTEXT_BIND.replace("socket.socket()", "contextlib.closing(socket.socket())")
+        + "    port = s.getsockname()[1]\nboot(port)",
+        id="context-closing",
+    ),
+    pytest.param(_CONTEXT_BIND + "    port, = s.getsockname()[1:]\nboot(port)", id="tail-slice"),
+    pytest.param(_CONTEXT_BIND + "    port = s.getsockname()[1:][0]\nboot(port)", id="tail-slice-index"),
+    pytest.param(_EXPLICIT_BIND + "tail = s.getsockname()[1:]\nport = tail[0]\ns.close()\nboot(port)", id="named-tail"),
+    pytest.param(_EXPLICIT_BIND + "port, host = s.getsockname()[::-1]\ns.close()\nboot(port)", id="reversed-slice"),
+    pytest.param(_EXPLICIT_BIND + "*_, port = s.getsockname()\ns.close()\nboot(port)", id="starred"),
+    pytest.param(_EXPLICIT_BIND + "host, *rest = s.getsockname()\ns.close()\nboot(rest[0])", id="starred-rest"),
+    pytest.param(_EXPLICIT_BIND + "port, fd = s.getsockname()[1], 3\ns.close()\nboot(port)", id="port-first-in-a-tuple"),
+    pytest.param(_EXPLICIT_BIND + "port = port_of(s)\ns.close()\nboot(port)", id="port-of-explicit"),
+    pytest.param(_EXPLICIT_BIND + "port = loopback.port_of(s)\ns.close()\nboot(port)", id="port-of-attribute"),
+    pytest.param(_CONTEXT_BIND + "    port = port_of(s)\nboot(port)", id="port-of-context"),
+    pytest.param(_CONTEXT_BIND + "    return port_of(s)", id="port-of-return"),
+    pytest.param(_RESERVED + "    port = port_of(s)\nboot(port)", id="reservation"),
+    pytest.param(_RESERVED + "    host, port = s.getsockname()\nboot(port)", id="reservation-getsockname"),
+    pytest.param(_RESERVED + "    return port_of(s)", id="reservation-return"),
+    pytest.param(_RESERVED + "    port = port_of(s)\n    s.close()\n    boot(port)", id="reservation-closed-inside"),
+    pytest.param(
+        "with loopback.reserved_port() as s:\n    port = port_of(s)\nboot(port)", id="reservation-attribute",
+    ),
+    pytest.param(
+        "from tests.loopback import port_of as number, reserved_port as hold\n"
+        "with hold() as s:\n    port = number(s)\nboot(port)",
+        id="reservation-import-alias",
+    ),
+    pytest.param(
+        "held = reserved_port()\ns = held.__enter__()\nport = port_of(s)\nheld.__exit__(None, None, None)\nboot(port)",
+        id="reservation-exit",
+    ),
+    pytest.param("held = reserved_port()\nwith held as s:\n    port = port_of(s)\nboot(port)", id="reservation-named"),
+    pytest.param(
+        "with contextlib.ExitStack() as held:\n    s = held.enter_context(reserved_port())\n    port = port_of(s)\nboot(port)",
+        id="reservation-exit-stack",
+    ),
+    pytest.param(
+        "held = contextlib.ExitStack()\ns = held.enter_context(reserved_port())\nport = port_of(s)\nheld.close()\nboot(port)",
+        id="reservation-exit-stack-close",
+    ),
+    pytest.param(
+        "with reserved_port(inheritable=True) as s:\n    port = port_of(s)\nboot(port)", id="inheritable-never-handed-over",
+    ),
+    pytest.param(
+        "s = socket.create_server(('127.0.0.1', 0))\nport = port_of(s)\ns.close()\nboot(port)", id="create-server",
+    ),
+    pytest.param(_EXPLICIT_BIND + "with s:\n    port = port_of(s)\nboot(port)", id="socket-named-before-with"),
+    pytest.param(_EXPLICIT_BIND + "self.port = port_of(s)\ns.close()\nboot(self.port)", id="attribute-target"),
+    pytest.param(_RESERVED + "    ports.append(port_of(s))\nboot(ports[0])", id="appended"),
+    pytest.param(
+        _RESERVED + "    ports = [80, port_of(s)]\nports[0] = 81\nboot(ports)", id="other-element-replaced",
+    ),
+    pytest.param(_RESERVED + "    port = port_of(s)\nassert connect(port)", id="assertion-that-connects"),
+    pytest.param(_RESERVED + "    port = port_of(s)\nif retry:\n    port = 80\nboot(port)", id="sometimes-rebound"),
+])
+def test_held_loopback_port_lint_catches_each_way_to_keep_a_released_port(tmp_path: Path, body: str) -> None:
+    errors = _loopback_errors(tmp_path, body)
+    assert len(errors) == 1
+    assert "hold the socket with tests.loopback.reserved_port() until the listener owns the port" in errors[0]
+
+
+@pytest.mark.parametrize("body", [
+    pytest.param(_EXPLICIT_BIND + "host, port = s.getsockname()\nboot(host, port)\ns.close()", id="held"),
+    pytest.param(
+        _EXPLICIT_BIND + "host, port = s.getsockname()\nother = socket.socket()\nother.bind(('127.0.0.1', 0))\n"
+        "other.close()\nboot(port)\ns.close()",
+        id="another-socket-closed",
+    ),
+    pytest.param(_EXPLICIT_BIND + "host, port = s.getsockname()\ns.close()\nboot(host)", id="host-only"),
+    pytest.param(_EXPLICIT_BIND + "body = fetch(s.getsockname())\ns.close()\ncheck(body)", id="client-result"),
+    pytest.param(
+        "s = socket.socket()\ntry:\n    s.bind(('127.0.0.1', 0))\n    return fetch(s.getsockname()[1])\n"
+        "finally:\n    s.close()",
+        id="client-result-before-finally",
+    ),
+    pytest.param(_EXPLICIT_BIND + "addr = s.getsockname()\nhost = addr[0]\ns.close()\nboot(host)", id="named-host-only"),
+    pytest.param(_EXPLICIT_BIND + "host, = s.getsockname()[:1]\ns.close()\nboot(host)", id="sliced-host-only"),
+    pytest.param(_EXPLICIT_BIND + "port, fd = port_of(s), 3\ns.close()\nboot(fd)", id="tuple-neighbour"),
+    pytest.param(_RESERVED + "    port = port_of(s)\n    boot(port)", id="reservation-held"),
+    pytest.param(_RESERVED + "    host, port = s.getsockname()\nboot(host)", id="reservation-host-only"),
+    pytest.param(_RESERVED + "    body = fetch(port_of(s))\ncheck(body)", id="reservation-client-result"),
+    pytest.param(_RESERVED + "    return fetch(port_of(s))", id="reservation-client-return"),
+    pytest.param(_RESERVED + "    yield port_of(s)", id="reservation-yield"),
+    pytest.param(_RESERVED + "    port = port_of(other)\nboot(port)", id="reservation-unrelated-socket"),
+    pytest.param(
+        (_RESERVED + "    port = port_of(s)\n    boot(port)\n") * 2, id="two-reservations-in-turn",
+    ),
+    pytest.param(
+        "held = reserved_port()\ns = held.__enter__()\nport = port_of(s)\nboot(port)\nheld.__exit__(None, None, None)",
+        id="reservation-held-until-exit",
+    ),
+    pytest.param(
+        "held = reserved_port(inheritable=True)\ns = held.__enter__()\nport = port_of(s)\nboot(s.fileno())\n"
+        "held.__exit__(None, None, None)\nfetch(port)",
+        id="reservation-handed-to-a-child",
+    ),
+    pytest.param(
+        _RESERVED + "    port = port_of(s)\n    log = boot(port)\nassert f'no answer on {port}' in log",
+        id="reservation-asserted-text",
+    ),
+    pytest.param(
+        _EXPLICIT_BIND + "port = port_of(s)\nif refused:\n    s.close()\n    pytest.skip('no IPv6')\nboot(port)",
+        id="closed-only-to-skip",
+    ),
+])
+def test_held_loopback_port_lint_allows_a_port_used_while_held(tmp_path: Path, body: str) -> None:
+    assert _loopback_errors(tmp_path, body) == []
+
+
 def test_knowledge_scope_sql_is_written_once() -> None:
     assert inv.check_knowledge_scope_sql(ROOT) == []
 
@@ -887,6 +1106,20 @@ def _scope_sql_repo(tmp_path: Path, retrieval: str) -> list[str]:
     )
     (lib / "knowledge_retrieval.py").write_text(retrieval, encoding="utf-8")
     return inv.check_knowledge_scope_sql(tmp_path)
+
+
+def test_knowledge_scope_sql_lint_reports_a_module_level_copy_in_the_owner(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "knowledge_store.py").write_text(
+        "CLAUSE = \"scope_kind = 'project'\"\n"
+        "def scope_filter_clauses(project, query):\n"
+        "    return \"scope_kind = 'project'\"\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_knowledge_scope_sql(tmp_path)
+    assert len(errors) == 1
+    assert errors[0].startswith("lib/knowledge_store.py:1:")
 
 
 def test_knowledge_scope_sql_lint_ignores_spacing(tmp_path: Path) -> None:

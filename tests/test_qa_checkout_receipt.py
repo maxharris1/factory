@@ -51,7 +51,9 @@ from lib.qa_storage import (
 )
 from tests.qa_support import STORE, FakeStorage
 from tests.regenerate_brief_snapshots import QA_CASES, UPLOADS, render_qa_snapshot, upload_link
-from tests.test_qa_brief import GIT_ENV, RUNNERS, _git, _telemetry_receiver, brief_block, free_port, run_script
+from tests.test_qa_brief import (
+    GIT_ENV, RUNNERS, _git, _telemetry_receiver, brief_block, run_script, unused_base_url,
+)
 from tests.test_qa_cloud import (
     Lab, _crash_after_launch, _first_live_key, _heartbeat_record, _observation, _poll_at, _private_poll,
     _private_signed_lab, _restart, _restart_with_longer_boot, _saved_startup, _sweep_startup_run,
@@ -59,7 +61,7 @@ from tests.test_qa_cloud import (
 )
 from tests.test_qa_prerequisite_readiness import SHELLS, SWARM, _assert_blocked_handover, _facts, _tool
 
-__all__ = ["replay_root"]
+__all__ = ["replay_root", "unused_base_url"]
 
 NPM = QaLanePrerequisites(("node", "npm", "npx"), ("package.json",))
 _UTILITIES = ("bash", "curl", "git", "grep", "mkdir", "sh", "sleep", "touch")
@@ -169,11 +171,13 @@ def _stored_progress(lab: Lab) -> dict[str, Any]:
 
 @pytest.mark.parametrize("runner", RUNNERS)
 @pytest.mark.parametrize("shell", SHELLS)
-def test_npm_lane_records_three_tools_boot_file_and_dependencies(tmp_path: Path, runner: str, shell: str) -> None:
+def test_npm_lane_records_three_tools_boot_file_and_dependencies(
+    tmp_path: Path, runner: str, shell: str, unused_base_url: str,
+) -> None:
     clone, base, head = _repo(tmp_path, _npm_project())
     env = _tools(tmp_path)
     for kind in ("head", "base-check", "regression"):
-        facts = _with_checks(_facts(head, NPM, base_commit=base, kind=kind))
+        facts = _with_checks(_facts(head, NPM, base_commit=base, kind=kind, base_url=unused_base_url))
         brief = render_qa_brief(facts, runner)
         assert brief == render_qa_brief(facts, "claude-cloud")
         with _telemetry_receiver() as (url, hits):
@@ -209,11 +213,13 @@ DISTINCT = {
 
 @pytest.mark.parametrize("shell", SHELLS)
 @pytest.mark.parametrize("case", sorted(DISTINCT))
-def test_tool_failure_file_failure_and_cold_worktree_are_distinct(tmp_path: Path, shell: str, case: str) -> None:
+def test_tool_failure_file_failure_and_cold_worktree_are_distinct(
+    tmp_path: Path, shell: str, case: str, unused_base_url: str,
+) -> None:
     tools, project, required, expected = DISTINCT[case]
     env = _tools(tmp_path, **tools)
     clone, _, head = _repo(tmp_path, _npm_project(**project))
-    brief = render_qa_brief(_with_checks(_facts(head, required)), "cursor-cloud")
+    brief = render_qa_brief(_with_checks(_facts(head, required, base_url=unused_base_url)), "cursor-cloud")
     with _telemetry_receiver() as (url, hits):
         run = _checkout(brief, clone, tmp_path, env, url, shell)
     assert {key: _checks(hits)[key] for key in expected} == expected
@@ -235,14 +241,14 @@ exit 2
 """
 
 
-def test_interrupted_check_leaves_checkout_without_checks_receipt(tmp_path: Path) -> None:
+def test_interrupted_check_leaves_checkout_without_checks_receipt(tmp_path: Path, unused_base_url: str) -> None:
     clone, _, head = _repo(tmp_path, _npm_project())
     env = _tools(tmp_path)
     (tmp_path / "bin/curl").write_text(_STALLING_CURL)
     (tmp_path / "bin/curl").chmod(0o755)
     stalled, posted = tmp_path / "stalled", tmp_path / "posted"
     env.update(STALLED=str(stalled), POSTED=str(posted))
-    brief = render_qa_brief(_with_checks(_facts(head, NPM)), "claude-cloud")
+    brief = render_qa_brief(_with_checks(_facts(head, NPM, base_url=unused_base_url)), "claude-cloud")
     block = brief_block(brief, "Exact commit")
     for old, new in {WORKTREE: tmp_path / "wt", SWARM: tmp_path / "swarm"}.items():
         block = block.replace(old, str(new))
@@ -262,10 +268,10 @@ def test_interrupted_check_leaves_checkout_without_checks_receipt(tmp_path: Path
     assert not (tmp_path / "swarm/worker-1/result.json").exists()
 
 
-def test_checkout_block_never_installs(tmp_path: Path) -> None:
+def test_checkout_block_never_installs(tmp_path: Path, unused_base_url: str) -> None:
     clone, _, head = _repo(tmp_path, _npm_project(deps="none"))
     env = _tools(tmp_path)
-    brief = render_qa_brief(_with_checks(_facts(head, NPM)), "claude-cloud")
+    brief = render_qa_brief(_with_checks(_facts(head, NPM, base_url=unused_base_url)), "claude-cloud")
     block = brief_block(brief, "Exact commit")
     assert not any(word in block for word in ("npm install", "npm ci", "pnpm", "yarn", "pip"))
     with _telemetry_receiver() as (url, hits):
@@ -277,7 +283,7 @@ def test_checkout_block_never_installs(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("case", sorted(QA_CASES))
-def test_nonparticipating_lane_brief_and_links_unchanged(case: str) -> None:
+def test_nonparticipating_lane_brief_and_links_unchanged(case: str, unused_base_url: str) -> None:
     facts = QA_CASES[case]
     assert render_qa_brief(facts, "cursor-cloud") == render_qa_snapshot(case)
     for heartbeat in (False, True):
@@ -294,7 +300,7 @@ def test_nonparticipating_lane_brief_and_links_unchanged(case: str) -> None:
     assert sign(include_startup=True) == sign(include_startup=True, include_checks=False)
     assert CHECKS_PHASE not in STARTUP_PHASES and CHECKS_PHASE not in UPLOAD_TARGETS
 
-    declared = _with_checks(_facts("a" * 40, NPM), heartbeat=True)
+    declared = _with_checks(_facts("a" * 40, NPM, base_url=unused_base_url), heartbeat=True)
     assert "checks.json" in render_qa_brief(declared, "claude-cloud")
     fallback = replace(declared, links=replace(declared.links, heartbeat=None, startup=()))
     assert "checks.json" not in render_qa_brief(fallback, "claude-cloud")
@@ -809,11 +815,10 @@ def test_poll_checks_read_changes_no_other_progress_fact(tmp_path: Path, replay_
 
 
 @pytest.mark.parametrize("runner", RUNNERS)
-def test_healthy_npm_lane_boots(tmp_path: Path, runner: str) -> None:
+def test_healthy_npm_lane_boots(tmp_path: Path, runner: str, unused_base_url: str) -> None:
     clone, base, head = _repo(tmp_path, _npm_project())
     lab = Lab(tmp_path / "lab", lanes=1, runners=(runner,))
-    _set_lane(lab, QaLane(boot="sh scripts/qa/boot-lane.sh", base_url=f"http://127.0.0.1:{free_port()}/",
-                          prerequisites=NPM))
+    _set_lane(lab, QaLane(boot="sh scripts/qa/boot-lane.sh", base_url=unused_base_url, prerequisites=NPM))
     lab.worker.base_commit = lambda *_: base
     lab.current_head = head
     row = _launch(lab, runner, head=head)
@@ -842,9 +847,9 @@ def test_healthy_npm_lane_boots(tmp_path: Path, runner: str) -> None:
 
 
 @pytest.mark.parametrize("runner", RUNNERS)
-def test_declared_failure_still_blocked_handover(tmp_path: Path, runner: str) -> None:
+def test_declared_failure_still_blocked_handover(tmp_path: Path, runner: str, unused_base_url: str) -> None:
     clone, _, head = _repo(tmp_path, _npm_project())
-    facts = _facts(head, NPM)
+    facts = _facts(head, NPM, base_url=unused_base_url)
     outputs = []
     for checks in (False, True):
         root = tmp_path / f"checks-{checks}"
@@ -860,8 +865,8 @@ def test_declared_failure_still_blocked_handover(tmp_path: Path, runner: str) ->
     assert outputs[0] == outputs[1]
 
 
-def test_checks_post_uses_existing_time_limits(monkeypatch: pytest.MonkeyPatch) -> None:
-    facts = _with_checks(_facts("a" * 40, NPM), heartbeat=True)
+def test_checks_post_uses_existing_time_limits(monkeypatch: pytest.MonkeyPatch, unused_base_url: str) -> None:
+    facts = _with_checks(_facts("a" * 40, NPM, base_url=unused_base_url), heartbeat=True)
     block = brief_block(render_qa_brief(facts, "claude-cloud"), "Exact commit")
     (line,) = [line for line in block.splitlines() if "checks.json" in line]
     assert f"--connect-timeout {STARTUP_CONNECT_TIMEOUT} --max-time {STARTUP_MAX_TIME} " in line
@@ -1195,9 +1200,9 @@ def _setting_leaks(run: subprocess.CompletedProcess[str], hits: list, tmp_path: 
 
 
 @pytest.mark.parametrize("shell", SHELLS)
-def test_required_setting_configured_vs_absent_sentinel(tmp_path: Path, shell: str) -> None:
+def test_required_setting_configured_vs_absent_sentinel(tmp_path: Path, shell: str, unused_base_url: str) -> None:
     clone, _, head = _repo(tmp_path, _npm_project())
-    facts = _with_checks(_facts(head, NPM, required_setting=SETTING))
+    facts = _with_checks(_facts(head, NPM, required_setting=SETTING, base_url=unused_base_url))
     brief = render_qa_brief(facts, "claude-cloud")
     assert brief == render_qa_brief(facts, "cursor-cloud")
     cases = {"configured": ({SETTING: SENTINEL}, "", "true"), "empty": ({SETTING: ""}, "", "false"),
@@ -1219,10 +1224,10 @@ def test_required_setting_configured_vs_absent_sentinel(tmp_path: Path, shell: s
         _no_tool_ran(root)
 
 
-def test_setting_unknown_without_trusted_check(tmp_path: Path) -> None:
+def test_setting_unknown_without_trusted_check(tmp_path: Path, unused_base_url: str) -> None:
     assert LaneFacts.__dataclass_fields__["required_setting"].default is None
     clone, _, head = _repo(tmp_path, _npm_project())
-    facts = _with_checks(_facts(head, NPM))
+    facts = _with_checks(_facts(head, NPM, base_url=unused_base_url))
     assert facts.required_setting is None
     brief = render_qa_brief(facts, "claude-cloud")
     assert SETTING not in brief
@@ -1235,7 +1240,8 @@ def test_setting_unknown_without_trusted_check(tmp_path: Path) -> None:
 
     opted = replace(facts, required_setting=SETTING)
     for dropped in (_with_checks(opted, checks=False), replace(opted, links=replace(opted.links, startup=())),
-                    _with_checks(_facts(head, QaLanePrerequisites((), ()), required_setting=SETTING), checks=False)):
+                    _with_checks(_facts(head, QaLanePrerequisites((), ()), required_setting=SETTING,
+                                        base_url=unused_base_url), checks=False)):
         assert SETTING not in render_qa_brief(dropped, "claude-cloud")
 
 
@@ -1313,15 +1319,16 @@ UNSAFE_SETTINGS = (
 
 
 @pytest.mark.parametrize("name", UNSAFE_SETTINGS, ids=repr)
-def test_unsafe_setting_name_rejected(name: object) -> None:
-    for facts in (_with_checks(_facts("a" * 40, NPM)), QA_CASES[sorted(QA_CASES)[0]]):
+def test_unsafe_setting_name_rejected(name: object, unused_base_url: str) -> None:
+    for facts in (_with_checks(_facts("a" * 40, NPM, base_url=unused_base_url)), QA_CASES[sorted(QA_CASES)[0]]):
         with pytest.raises(BriefError, match="required_setting"):
             render_qa_brief(replace(facts, required_setting=name), "claude-cloud")
 
 
 @pytest.mark.parametrize("name", ("A", "A" * 64, "FOO_1"))
-def test_safe_setting_names_accepted(name: str) -> None:
-    brief = render_qa_brief(_with_checks(_facts("a" * 40, NPM, required_setting=name)), "claude-cloud")
+def test_safe_setting_names_accepted(name: str, unused_base_url: str) -> None:
+    facts = _with_checks(_facts("a" * 40, NPM, required_setting=name, base_url=unused_base_url))
+    brief = render_qa_brief(facts, "claude-cloud")
     assert f'"${{{name}:+x}}"' in brief_block(brief, "Exact commit")
 
 
@@ -1330,9 +1337,9 @@ ENUMERATION = re.compile(r"\b(env|printenv|export|declare|typeset|compgen|enviro
 
 
 @pytest.mark.parametrize("shell", ("bash-errexit-pipefail", "sh"))
-def test_brief_never_enumerates_environment(tmp_path: Path, shell: str) -> None:
+def test_brief_never_enumerates_environment(tmp_path: Path, shell: str, unused_base_url: str) -> None:
     clone, _, head = _repo(tmp_path, _npm_project())
-    plain = _with_checks(_facts(head, NPM), heartbeat=True)
+    plain = _with_checks(_facts(head, NPM, base_url=unused_base_url), heartbeat=True)
     for facts in (plain, replace(plain, required_setting=SETTING)):
         brief = render_qa_brief(facts, "claude-cloud")
         assert not ENUMERATION.search(brief_block(brief, "Exact commit"))

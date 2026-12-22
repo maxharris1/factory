@@ -39,6 +39,7 @@ from scripts.qa_startup_rehearsal import (
     compare_case, compare_stages, heartbeat_comparison, heartbeat_wire, main, measure_heartbeat, measure_sizes,
     render_candidate_brief, run_baseline, run_candidate_startup, summarize_seconds,
 )
+from tests.loopback import LISTEN_FD_ENV, bound_http_server, port_of, reserved_port
 from tests.procs import alive as running
 from tests.regenerate_brief_snapshots import QA_FACTS
 
@@ -58,10 +59,21 @@ def stop_owned_boot(tmp_path):
             pass
 
 
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+_UNUSED_PORT = None
+
+
+@pytest.fixture(autouse=True)
+def hold_unused_loopback_port():
+    global _UNUSED_PORT
+    with reserved_port() as sock:
+        _UNUSED_PORT = port_of(sock)
+        yield
+        _UNUSED_PORT = None
+
+
+def unused_port():
+    assert _UNUSED_PORT is not None
+    return _UNUSED_PORT
 
 
 def answers(port):
@@ -72,8 +84,8 @@ def answers(port):
         return False
 
 
-def server_boot(port, *, before_exec=""):
-    return f"echo $$ >> count; {before_exec}exec {shlex.quote(sys.executable)} -m http.server {port} --bind 127.0.0.1"
+def server_boot(sock, *, before_exec=""):
+    return f"echo $$ >> count; {before_exec}exec {bound_http_server(sock)}"
 
 
 def upload(url, data):
@@ -173,7 +185,7 @@ def write_spec(tmp_path, revision, urls, **changes):
     spec = dict(clone_dir=str(tmp_path / "clone"), worktree_dir=str(tmp_path / "worktree"),
                 startup_dir=str(tmp_path / "startup"), run_id="run", lane_no=1, attempt=1, receipt_urls=urls,
                 deadline_epoch=2_000_000_000, commit=revision,
-                lane=dict(boot="true", base_url=f"http://127.0.0.1:{free_port()}", doctor=["true"],
+                lane=dict(boot="true", base_url=f"http://127.0.0.1:{unused_port()}", doctor=["true"],
                           outputs=list(LANE_OUTPUTS)))
     spec["lane"] |= changes.pop("lane", {})
     path.write_text(json.dumps(spec | changes))
@@ -586,9 +598,10 @@ def test_invalid_spec(tmp_path, change):
         StartupSpec.load(write_spec(tmp_path, MISSING, {}, **change))
 
 
-def boot_spec(tmp_path, collector_or_urls, target, **lane):
+def boot_spec(tmp_path, collector_or_urls, target, *, listen_fd=None, **lane):
     urls = collector_or_urls if isinstance(collector_or_urls, dict) else collector_or_urls.urls()
-    return StartupSpec.load(write_spec(tmp_path, target, urls, lane=lane))
+    spec = StartupSpec.load(write_spec(tmp_path, target, urls, lane=lane))
+    return spec if listen_fd is None else replace(spec, listen_fd=listen_fd)
 
 
 def lines(path):
@@ -596,9 +609,10 @@ def lines(path):
 
 
 def test_long_running_boot_is_ready_and_owned(tmp_path):
-    target, port = make_repo(tmp_path), free_port()
-    with FakeUploadCollector("run", 1, 1, target) as collector:
-        spec = boot_spec(tmp_path, collector, target, boot=server_boot(port),
+    target = make_repo(tmp_path)
+    with reserved_port(inheritable=True) as sock, FakeUploadCollector("run", 1, 1, target) as collector:
+        port = port_of(sock)
+        spec = boot_spec(tmp_path, collector, target, listen_fd=sock.fileno(), boot=server_boot(sock),
                          base_url=f"http://127.0.0.1:{port}/version")
         result = run_candidate_startup(spec)
         assert result.status == "READY" and result.reached == ("checkout", "boot", "ready", "doctor")
@@ -618,9 +632,11 @@ def test_finite_boot_is_ready_when_command_exits_zero(tmp_path):
 
 
 def test_healthy_reuse_reports_zero_boot_seconds_and_one_process(tmp_path):
-    target, port = make_repo(tmp_path), free_port()
-    with FakeUploadCollector("run", 1, 1, target) as collector:
-        spec = boot_spec(tmp_path, collector, target, boot=server_boot(port), base_url=f"http://127.0.0.1:{port}")
+    target = make_repo(tmp_path)
+    with reserved_port(inheritable=True) as sock, FakeUploadCollector("run", 1, 1, target) as collector:
+        port = port_of(sock)
+        spec = boot_spec(tmp_path, collector, target, listen_fd=sock.fileno(), boot=server_boot(sock),
+                         base_url=f"http://127.0.0.1:{port}")
         assert run_candidate_startup(spec).status == "READY"
         first = len(collector.observed())
         result = run_candidate_startup(spec)
@@ -640,8 +656,11 @@ def test_unrelated_listener_is_refused_and_left_running(tmp_path):
     port = stranger.server_port
     try:
         with FakeUploadCollector("run", 1, 1, target) as collector:
-            spec = boot_spec(tmp_path, collector, target, boot="touch booted; " + server_boot(port),
-                             base_url=f"http://127.0.0.1:{port}")
+            spec = boot_spec(
+                tmp_path, collector, target,
+                boot=f"touch booted; exec {shlex.quote(sys.executable)} -m http.server {port} --bind 127.0.0.1",
+                base_url=f"http://127.0.0.1:{port}",
+            )
             result = run_candidate_startup(spec)
             assert (result.status, result.failure_class, result.stage) == ("BLOCKED", "setup", "boot")
             assert "did not start" in result.detail and result.boot_refused
@@ -689,16 +708,13 @@ def test_doctor_passes_after_one_recovery(tmp_path):
 _FOREIGN = """\
 import socket, sys, time
 from pathlib import Path
-go, port = Path(sys.argv[1]), int(sys.argv[2])
+go = Path(sys.argv[1])
 while not go.exists():
     time.sleep(0.02)
-listener = socket.socket()
-listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-listener.bind(("127.0.0.1", port))
+listener = socket.socket(fileno=int(sys.argv[2]))
 listener.listen(1)
 conn, _ = listener.accept()
 conn.recv(65536)
-listener.close()
 conn.sendall(b"HTTP/1.0 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nok")
 Path(sys.argv[3]).touch()
 conn.close()
@@ -708,40 +724,45 @@ _SILENT = "import socket, sys, time; s = socket.socket(); s.bind((sys.argv[1], i
 
 
 def test_answer_from_a_foreign_process_is_not_owned_even_when_boot_listens_on_the_port(tmp_path):
-    target, port = make_repo(tmp_path), free_port()
+    target = make_repo(tmp_path)
     (tmp_path / "foreign.py").write_text(_FOREIGN)
     go, served = tmp_path / "go", tmp_path / "served"
-    foreign = subprocess.Popen([sys.executable, tmp_path / "foreign.py", go, str(port), served])
-    try:
-        spec = boot_spec(tmp_path, {}, target, base_url=f"http://127.0.0.1:{port}/", doctor=["true"],
-                         boot=f"touch {go}; exec {shlex.quote(sys.executable)} -c {shlex.quote(_SILENT)} 127.0.0.2 {port}")
-        result = run_candidate_startup(spec)
-        foreign.wait(timeout=10)
-    finally:
-        foreign.kill()
-    assert served.exists()
-    assert (result.status, result.stage) == ("BLOCKED", "ready") and "did not start" in result.detail
-    assert not (spec.startup_dir / "owner").exists()
+    with reserved_port(inheritable=True) as sock:
+        port = port_of(sock)
+        foreign = subprocess.Popen(
+            [sys.executable, tmp_path / "foreign.py", go, str(sock.fileno()), served],
+            pass_fds=(sock.fileno(),),
+        )
+        try:
+            spec = boot_spec(tmp_path, {}, target, base_url=f"http://127.0.0.1:{port}/", doctor=["true"],
+                             boot=f"touch {go}; exec {shlex.quote(sys.executable)} -c {shlex.quote(_SILENT)} 127.0.0.2 {port}")
+            result = run_candidate_startup(spec)
+            foreign.wait(timeout=10)
+        finally:
+            foreign.kill()
+        assert served.exists()
+        assert (result.status, result.stage) == ("BLOCKED", "ready") and "did not start" in result.detail
+        assert not (spec.startup_dir / "owner").exists()
 
 
 def test_boot_answering_is_owned_while_a_stranger_listens_on_another_address(tmp_path):
-    target, port = make_repo(tmp_path), free_port()
-    with socket.socket(socket.AF_INET6) as stranger:
+    target = make_repo(tmp_path)
+    with reserved_port(inheritable=True) as sock, socket.socket(socket.AF_INET6) as stranger:
+        port = port_of(sock)
         try:
             stranger.bind(("::1", port))
         except OSError:
             pytest.skip("no IPv6 loopback here")
         stranger.listen()
-        spec = boot_spec(tmp_path, {}, target, boot=server_boot(port), base_url=f"http://127.0.0.1:{port}/")
+        spec = boot_spec(tmp_path, {}, target, listen_fd=sock.fileno(), boot=server_boot(sock),
+                         base_url=f"http://127.0.0.1:{port}/")
         result = run_candidate_startup(spec)
     assert result.status == "READY" and result.reached == ("checkout", "boot", "ready", "doctor"), result
 
 
 _TRUNCATED = """\
 import socket, sys
-s = socket.socket()
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("127.0.0.1", int(sys.argv[1])))
+s = socket.socket(fileno=int(sys.argv[1]))
 s.listen(8)
 while True:
     c, _ = s.accept()
@@ -753,12 +774,15 @@ while True:
 
 @pytest.mark.parametrize("sent, ready", [(0, False), (64, True)])
 def test_default_health_check_needs_the_whole_declared_body(tmp_path, sent, ready):
-    target, port = make_repo(tmp_path), free_port()
+    target = make_repo(tmp_path)
     (tmp_path / "lane.py").write_text(_TRUNCATED)
-    boot = f"exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {port} 64 {sent}"
-    spec = StartupSpec.load(write_spec(tmp_path, target, {}, deadline_epoch=budget_deadline(3),
-                                       lane=dict(boot=boot, doctor=[], base_url=f"http://127.0.0.1:{port}/")))
-    result = run_candidate_startup(spec)
+    with reserved_port(inheritable=True) as sock:
+        port, fd = port_of(sock), sock.fileno()
+        boot = f"exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {fd} 64 {sent}"
+        spec = replace(StartupSpec.load(write_spec(tmp_path, target, {}, deadline_epoch=budget_deadline(3),
+                                                   lane=dict(boot=boot, doctor=[], base_url=f"http://127.0.0.1:{port}/"))),
+                       listen_fd=fd)
+        result = run_candidate_startup(spec)
     assert (result.status == "READY") is ready, result
     if not ready:
         assert result.stage == "ready" and "doctor" not in result.reached
@@ -791,9 +815,7 @@ def test_cli_recovers_once_when_doctor_prints_undecodable_bytes(tmp_path):
 
 _CANNED = """\
 import socket, sys
-s = socket.socket()
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("127.0.0.1", int(sys.argv[1])))
+s = socket.socket(fileno=int(sys.argv[1]))
 s.listen(8)
 responses = [bytes.fromhex(h) for h in sys.argv[2:]]
 for n in range(10 ** 6):
@@ -821,12 +843,14 @@ for n in range(10 ** 6):
     (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA;x=1\r\n0123456789\r\n0\r\nX-T: 1\r\n\r\n", True),
 ])
 def test_default_health_check_needs_complete_headers_and_final_response(tmp_path, response, ready):
-    target, port = make_repo(tmp_path), free_port()
+    target = make_repo(tmp_path)
     (tmp_path / "lane.py").write_text(_CANNED)
-    boot = f"exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {port} {response.hex()}"
-    with FakeUploadCollector("run", 1, 1, target) as collector:
-        spec = StartupSpec.load(write_spec(tmp_path, target, collector.urls(), deadline_epoch=budget_deadline(3),
-                                           lane=dict(boot=boot, doctor=[], base_url=f"http://127.0.0.1:{port}/")))
+    with reserved_port(inheritable=True) as sock, FakeUploadCollector("run", 1, 1, target) as collector:
+        port, fd = port_of(sock), sock.fileno()
+        boot = f"exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {fd} {response.hex()}"
+        spec = replace(StartupSpec.load(write_spec(tmp_path, target, collector.urls(), deadline_epoch=budget_deadline(3),
+                                                   lane=dict(boot=boot, doctor=[], base_url=f"http://127.0.0.1:{port}/"))),
+                       listen_fd=fd)
         result = run_candidate_startup(spec)
         accepted = [r.phase for r in collector.observed() if r.accepted]
     assert (result.status == "READY") is ready, result
@@ -836,10 +860,8 @@ def test_default_health_check_needs_complete_headers_and_final_response(tmp_path
 _RETRIED = """\
 import socket, sys, threading, time
 from pathlib import Path
-port, retried, gap = int(sys.argv[1]), Path(sys.argv[2]), float(sys.argv[3])
-s = socket.socket()
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("127.0.0.1", port))
+retried, gap = Path(sys.argv[2]), float(sys.argv[3])
+s = socket.socket(fileno=int(sys.argv[1]))
 s.listen(8)
 def serve(c, first):
     c.recv(65536)
@@ -863,15 +885,17 @@ while True:
 
 @pytest.mark.parametrize("gap, ready", [(1.0, False), (0.0, True)])
 def test_default_health_recheck_is_bounded_by_the_deadline(tmp_path, gap, ready):
-    target, port = make_repo(tmp_path), free_port()
+    target = make_repo(tmp_path)
     (tmp_path / "lane.py").write_text(_RETRIED)
     retried = tmp_path / "worktree" / "retried"
-    boot = f"exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {port} {retried} {gap}"
     started = time.time()
-    with FakeUploadCollector("run", 1, 1, target) as collector:
-        spec = StartupSpec.load(write_spec(tmp_path, target, collector.urls(), deadline_epoch=budget_deadline(2),
-                                           lane=dict(boot=boot, doctor=[], recover="touch retried",
-                                                     base_url=f"http://127.0.0.1:{port}/")))
+    with reserved_port(inheritable=True) as sock, FakeUploadCollector("run", 1, 1, target) as collector:
+        port, fd = port_of(sock), sock.fileno()
+        boot = f"exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {fd} {retried} {gap}"
+        spec = replace(StartupSpec.load(write_spec(tmp_path, target, collector.urls(), deadline_epoch=budget_deadline(2),
+                                                   lane=dict(boot=boot, doctor=[], recover="touch retried",
+                                                             base_url=f"http://127.0.0.1:{port}/"))),
+                       listen_fd=fd)
         result = run_candidate_startup(spec)
         accepted = [r.phase for r in collector.observed() if r.accepted]
     elapsed = time.time() - started
@@ -883,15 +907,17 @@ def test_default_health_recheck_is_bounded_by_the_deadline(tmp_path, gap, ready)
 
 
 def test_default_doctor_needs_a_whole_chunked_body_after_a_whole_ready_answer(tmp_path):
-    target, port = make_repo(tmp_path), free_port()
+    target = make_repo(tmp_path)
     (tmp_path / "lane.py").write_text(_CANNED)
     whole = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
     cut = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhe"
-    boot = f"exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {port} {whole.hex()} {cut.hex()}"
-    with FakeUploadCollector("run", 1, 1, target) as collector:
-        spec = StartupSpec.load(write_spec(tmp_path, target, collector.urls(), deadline_epoch=budget_deadline(3),
-                                           lane=dict(boot=boot, doctor=[], recover="true",
-                                                     base_url=f"http://127.0.0.1:{port}/")))
+    with reserved_port(inheritable=True) as sock, FakeUploadCollector("run", 1, 1, target) as collector:
+        port, fd = port_of(sock), sock.fileno()
+        boot = f"exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {fd} {whole.hex()} {cut.hex()}"
+        spec = replace(StartupSpec.load(write_spec(tmp_path, target, collector.urls(), deadline_epoch=budget_deadline(3),
+                                                   lane=dict(boot=boot, doctor=[], recover="true",
+                                                             base_url=f"http://127.0.0.1:{port}/"))),
+                       listen_fd=fd)
         result = run_candidate_startup(spec)
         accepted = [r.phase for r in collector.observed() if r.accepted]
     assert (result.status, result.stage, result.recovery_attempts) == ("BLOCKED", "doctor", 1), result
@@ -900,10 +926,7 @@ def test_default_doctor_needs_a_whole_chunked_body_after_a_whole_ready_answer(tm
 
 _SLOW_DOCTOR = """\
 import socket, sys, threading, time
-port = int(sys.argv[1])
-s = socket.socket()
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("127.0.0.1", port))
+s = socket.socket(fileno=int(sys.argv[1]))
 s.listen(8)
 def serve(c, delay):
     c.recv(65536)
@@ -918,44 +941,48 @@ for n in range(10 ** 6):
 
 @pytest.mark.parametrize("slow", ["probe", "doctor"])
 def test_reuse_cutoff_preserves_owned_server(tmp_path, slow):
-    target, port = make_repo(tmp_path), free_port()
-    if slow == "probe":
-        (tmp_path / "lane.py").write_text(_SLOW_DOCTOR)
-        boot = f"echo $$ >> count; exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {port}"
-    else:
-        boot = server_boot(port, before_exec="trap '' TERM; ")
-    spec = boot_spec(tmp_path, {}, target, boot=boot, base_url=f"http://127.0.0.1:{port}")
-    owner = spec.startup_dir / "owner"
-    try:
-        assert run_candidate_startup(spec).status == "READY"
-        recorded = lines(owner)
-        pid = int(recorded[1])
-        lane = replace(spec.lane, doctor=("touch checking; sleep 30",)) if slow == "doctor" else spec.lane
-        blocked = run_candidate_startup(replace(spec, lane=lane, deadline_epoch=budget_deadline(1.5)))
-        assert (blocked.status, blocked.failure_class, blocked.stage) == ("BLOCKED", "setup", "reserve")
-        assert blocked.reached == ("checkout",)
-        if slow == "doctor":
-            assert (spec.worktree_dir / "checking").exists()
-        preserved = lines(owner)
-        retry = run_candidate_startup(spec)
-        assert (preserved, running(pid)) == (recorded, True)
-        assert retry.status == "READY" and retry.instance_reused
-        assert lines(spec.worktree_dir / "count") == [str(pid)]
-    finally:
-        if not owner.exists():
-            stop_test_groups(spec.worktree_dir)
+    target = make_repo(tmp_path)
+    with reserved_port(inheritable=True) as sock:
+        port, fd = port_of(sock), sock.fileno()
+        if slow == "probe":
+            (tmp_path / "lane.py").write_text(_SLOW_DOCTOR)
+            boot = f"echo $$ >> count; exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {fd}"
+        else:
+            boot = server_boot(sock, before_exec="trap '' TERM; ")
+        spec = boot_spec(tmp_path, {}, target, listen_fd=fd, boot=boot, base_url=f"http://127.0.0.1:{port}")
+        owner = spec.startup_dir / "owner"
+        try:
+            assert run_candidate_startup(spec).status == "READY"
+            recorded = lines(owner)
+            pid = int(recorded[1])
+            lane = replace(spec.lane, doctor=("touch checking; sleep 30",)) if slow == "doctor" else spec.lane
+            blocked = run_candidate_startup(replace(spec, lane=lane, deadline_epoch=budget_deadline(1.5)))
+            assert (blocked.status, blocked.failure_class, blocked.stage) == ("BLOCKED", "setup", "reserve")
+            assert blocked.reached == ("checkout",)
+            if slow == "doctor":
+                assert (spec.worktree_dir / "checking").exists()
+            preserved = lines(owner)
+            retry = run_candidate_startup(spec)
+            assert (preserved, running(pid)) == (recorded, True)
+            assert retry.status == "READY" and retry.instance_reused
+            assert lines(spec.worktree_dir / "count") == [str(pid)]
+        finally:
+            if not owner.exists():
+                stop_test_groups(spec.worktree_dir)
 
 
 def test_recovery_is_not_started_once_the_deadline_has_passed(tmp_path):
-    target, port = make_repo(tmp_path), free_port()
+    target = make_repo(tmp_path)
     (tmp_path / "lane.py").write_text(_SLOW_DOCTOR)
     retried = tmp_path / "worktree" / "retried"
-    boot = f"exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {port}"
     started = time.time()
-    with FakeUploadCollector("run", 1, 1, target) as collector:
-        spec = StartupSpec.load(write_spec(tmp_path, target, collector.urls(), deadline_epoch=budget_deadline(2),
-                                           lane=dict(boot=boot, doctor=[], recover="echo x >> retried",
-                                                     base_url=f"http://127.0.0.1:{port}/")))
+    with reserved_port(inheritable=True) as sock, FakeUploadCollector("run", 1, 1, target) as collector:
+        port, fd = port_of(sock), sock.fileno()
+        boot = f"exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {fd}"
+        spec = replace(StartupSpec.load(write_spec(tmp_path, target, collector.urls(), deadline_epoch=budget_deadline(2),
+                                                   lane=dict(boot=boot, doctor=[], recover="echo x >> retried",
+                                                             base_url=f"http://127.0.0.1:{port}/"))),
+                       listen_fd=fd)
         result = run_candidate_startup(spec)
         accepted = [r.phase for r in collector.observed() if r.accepted]
     elapsed = time.time() - started
@@ -1103,9 +1130,11 @@ def test_boot_launch_failure_emits_no_boot_receipt(tmp_path):
 
 
 @contextmanager
-def start_cli(path):
+def start_cli(path, *, listen_fd=None):
+    env = None if listen_fd is None else {**os.environ, LISTEN_FD_ENV: str(listen_fd)}
     proc = subprocess.Popen([sys.executable, SCRIPT, "startup", "--spec", path],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            env=env, pass_fds=() if listen_fd is None else (listen_fd,))
     try:
         yield proc
     finally:
@@ -1151,46 +1180,52 @@ def test_interrupted_fetch_stops_git_descendants(tmp_path, interrupt):
 
 @pytest.mark.parametrize("stage", ["ready", "doctor"])
 def test_sigterm_stops_owned_group_only_and_blocks_setup(tmp_path, stage):
-    target, port = make_repo(tmp_path), free_port()
+    target = make_repo(tmp_path)
     group = "echo $$ > leader; sleep 30 & echo $! > child; wait"
-    lane = dict(boot=group) if stage == "ready" else dict(
-        boot=server_boot(port), base_url=f"http://127.0.0.1:{port}", doctor=[group],
-    )
-    tree = tmp_path / "worktree"
-    owner = tmp_path / "startup" / "owner"
-    with FakeUploadCollector("run", 1, 1, target) as collector:
-        path = write_spec(tmp_path, target, collector.urls(), lane=lane)
-        foreign = subprocess.Popen(["sleep", "120"], start_new_session=True)
-        owner.parent.mkdir()
-        owner.write_text(f"other 1 1 {target}\n{foreign.pid}\n")
-        with ExitStack() as stack:
-            stack.callback(owner.unlink, missing_ok=True)
-            stack.callback(foreign.wait)
-            stack.callback(foreign.kill)
-            cli = stack.enter_context(start_cli(path))
-            stack.callback(stop_test_groups, tree)
-            leader = wait_for_pid(tree / "leader", cli)
-            child = wait_for_pid(tree / "child", cli)
-            assert os.getpgid(child) == leader and running(leader)
-            deadline = time.monotonic() + 5
-            while "boot" not in [r.phase for r in collector.observed()]:
-                assert time.monotonic() < deadline
-                time.sleep(0.02)
-            cli.terminate()
-            stdout, stderr = cli.communicate(timeout=8)
-            assert cli.returncode == 1, (stdout, stderr)
-            raw, line = stdout.splitlines()
-            result = json.loads(raw)
-            assert (result["status"], result["failure_class"], result["stage"]) == ("BLOCKED", "setup", stage)
-            assert line.startswith("BLOCKED failure_class=setup")
-            assert not result["doctor_failed"] and "doctor" not in result["reached"]
-            assert not running(leader) and not running(child)
-            assert foreign.poll() is None
-            if stage == "doctor":
-                assert not owner.exists() and not running(int((tree / "count").read_text()))
-            else:
-                assert lines(owner) == [f"other 1 1 {target}", str(foreign.pid)]
-            assert [r.phase for r in collector.observed()] == list(FULL[:3 if stage == "ready" else 4])
+    held = reserved_port(inheritable=True) if stage == "doctor" else None
+    sock = None if held is None else held.__enter__()
+    try:
+        lane = dict(boot=group) if sock is None else dict(
+            boot=server_boot(sock), base_url=f"http://127.0.0.1:{port_of(sock)}", doctor=[group],
+        )
+        tree = tmp_path / "worktree"
+        owner = tmp_path / "startup" / "owner"
+        with FakeUploadCollector("run", 1, 1, target) as collector:
+            path = write_spec(tmp_path, target, collector.urls(), lane=lane)
+            foreign = subprocess.Popen(["sleep", "120"], start_new_session=True)
+            owner.parent.mkdir()
+            owner.write_text(f"other 1 1 {target}\n{foreign.pid}\n")
+            with ExitStack() as stack:
+                stack.callback(owner.unlink, missing_ok=True)
+                stack.callback(foreign.wait)
+                stack.callback(foreign.kill)
+                cli = stack.enter_context(start_cli(path, listen_fd=None if sock is None else sock.fileno()))
+                stack.callback(stop_test_groups, tree)
+                leader = wait_for_pid(tree / "leader", cli)
+                child = wait_for_pid(tree / "child", cli)
+                assert os.getpgid(child) == leader and running(leader)
+                deadline = time.monotonic() + 5
+                while "boot" not in [r.phase for r in collector.observed()]:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.02)
+                cli.terminate()
+                stdout, stderr = cli.communicate(timeout=8)
+                assert cli.returncode == 1, (stdout, stderr)
+                raw, line = stdout.splitlines()
+                result = json.loads(raw)
+                assert (result["status"], result["failure_class"], result["stage"]) == ("BLOCKED", "setup", stage)
+                assert line.startswith("BLOCKED failure_class=setup")
+                assert not result["doctor_failed"] and "doctor" not in result["reached"]
+                assert not running(leader) and not running(child)
+                assert foreign.poll() is None
+                if stage == "doctor":
+                    assert not owner.exists() and not running(int((tree / "count").read_text()))
+                else:
+                    assert lines(owner) == [f"other 1 1 {target}", str(foreign.pid)]
+                assert [r.phase for r in collector.observed()] == list(FULL[:3 if stage == "ready" else 4])
+    finally:
+        if held is not None:
+            held.__exit__(None, None, None)
 
 
 def stop_test_groups(tree):
@@ -1200,27 +1235,29 @@ def stop_test_groups(tree):
 
 
 def test_overlapping_startups_serialize_and_launch_once(tmp_path):
-    target, port = make_repo(tmp_path), free_port()
+    target = make_repo(tmp_path)
     tree = tmp_path / "worktree"
-    boot = server_boot(port, before_exec="until test -e go; do sleep 0.05; done; ")
-    path = write_spec(tmp_path, target, {}, lane=dict(boot=boot, base_url=f"http://127.0.0.1:{port}"))
-    with ExitStack() as stack:
-        stack.callback(stop_test_groups, tree)
-        procs = [stack.enter_context(start_cli(path)) for _ in range(2)]
-        wait_for_pid(tree / "count", *procs)
-        with (tmp_path / "startup" / "startup.lock").open("a") as lock:
-            with pytest.raises(BlockingIOError):
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        (tree / "go").touch()
-        results = []
-        for proc in procs:
-            stdout, stderr = proc.communicate(timeout=30)
-            assert proc.returncode == 0, (stdout, stderr)
-            results.append(json.loads(stdout))
-        assert all(result["status"] == "READY" for result in results)
-        assert sorted(result["instance_reused"] for result in results) == [False, True]
-        assert next(result for result in results if result["instance_reused"])["boot_seconds"] == 0.0
-        assert len(lines(tree / "count")) == 1 and answers(port)
+    with reserved_port(inheritable=True) as sock:
+        port = port_of(sock)
+        boot = server_boot(sock, before_exec="until test -e go; do sleep 0.05; done; ")
+        path = write_spec(tmp_path, target, {}, lane=dict(boot=boot, base_url=f"http://127.0.0.1:{port}"))
+        with ExitStack() as stack:
+            stack.callback(stop_test_groups, tree)
+            procs = [stack.enter_context(start_cli(path, listen_fd=sock.fileno())) for _ in range(2)]
+            wait_for_pid(tree / "count", *procs)
+            with (tmp_path / "startup" / "startup.lock").open("a") as lock:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            (tree / "go").touch()
+            results = []
+            for proc in procs:
+                stdout, stderr = proc.communicate(timeout=30)
+                assert proc.returncode == 0, (stdout, stderr)
+                results.append(json.loads(stdout))
+            assert all(result["status"] == "READY" for result in results)
+            assert sorted(result["instance_reused"] for result in results) == [False, True]
+            assert next(result for result in results if result["instance_reused"])["boot_seconds"] == 0.0
+            assert len(lines(tree / "count")) == 1 and answers(port)
 
 
 def test_matching_stale_owner_does_not_authorize_stopping_an_unrelated_group(tmp_path):
@@ -1350,8 +1387,8 @@ def test_collector_accepts_only_heartbeats_bound_to_its_attempt():
 
 def test_baseline_executor_follows_rendered_recovery_prose(tmp_path):
     target = make_repo(tmp_path)
-    recover_lane = QaLane("echo $$ >> launches", f"http://127.0.0.1:{free_port()}/", ("test -f healed",), "touch healed")
-    reboot_lane = QaLane("echo $$ >> launches", f"http://127.0.0.1:{free_port()}/", ("false",), None)
+    recover_lane = QaLane("echo $$ >> launches", f"http://127.0.0.1:{unused_port()}/", ("test -f healed",), "touch healed")
+    reboot_lane = QaLane("echo $$ >> launches", f"http://127.0.0.1:{unused_port()}/", ("false",), None)
     with_recover = anchor_facts("https://uploads.rehearsal.invalid", commit=target, lane_config=recover_lane)
     without_recover = anchor_facts("https://uploads.rehearsal.invalid", commit=target, lane_config=reboot_lane)
     health_recover = _brief_sections(render_qa_brief(with_recover, "claude-cloud"))["Health check"]
@@ -1587,11 +1624,16 @@ def test_counts_are_separate_and_payload_free(case, executed, accepted, dropped)
 
 
 def test_wrong_attempt_counts_rejections_without_losing_actual_refusal(tmp_path):
-    target, port = make_repo(tmp_path), free_port()
-    lane = CASES["stranger"].lane_config(port)
-    with _stranger_server(port), FakeUploadCollector("run", 1, 2, target) as collector:
-        facts = anchor_facts(collector.root, lane_config=lane, commit=target, run_id="run", lane=1, attempt=1)
-        arm = run_baseline(facts, "cursor-cloud", tmp_path / "clone", tmp_path / "baseline", collector=collector)
+    target = make_repo(tmp_path)
+    with reserved_port(inheritable=True) as sock:
+        port = port_of(sock)
+        lane = CASES["stranger"].lane_config(port, sock.fileno())
+        with _stranger_server(sock), FakeUploadCollector("run", 1, 2, target) as collector:
+            facts = anchor_facts(collector.root, lane_config=lane, commit=target, run_id="run", lane=1, attempt=1)
+            arm = run_baseline(
+                facts, "cursor-cloud", tmp_path / "clone", tmp_path / "baseline", collector=collector,
+                listen_fd=sock.fileno(),
+            )
     assert arm.launches == 0 and arm.accepted_phases == ()
     assert arm.stages[1] == StageCheck("boot", "refused", "none", "unobserved")
     assert asdict(arm.counts) == dict(executed=2, accepted=0, rejected=3, dropped=0, missing=2)

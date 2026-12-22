@@ -35,8 +35,7 @@ from tests.test_github_http import (
     Reply,
     Server,
     client,
-    closed_port,
-    local,
+    refused,
     server,
     unresolvable,
 )
@@ -416,7 +415,7 @@ CASES = {
     "502": http_case(502, "<html>Bad Gateway</html>", "gh: HTTP 502\n", content_type="text/html"),
     "timeout": Case(Reply(body="x", trickle=True), gh_times_out, timeout=0.1),
     "unresolved": Case(None, gh_cannot_connect, connect=unresolvable),
-    "refused": Case(None, gh_cannot_connect, connect=lambda timeout: local(closed_port())(timeout), served=False),
+    "refused": Case(None, gh_cannot_connect, connect=refused, served=False),
 }
 
 

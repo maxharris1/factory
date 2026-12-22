@@ -1,0 +1,22 @@
+import fcntl
+import http.server
+import socket
+import sys
+
+sock = socket.socket(fileno=int(sys.argv[1]))
+lock_file = open(sys.argv[2], "a+b")
+try:
+    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    raise SystemExit(1)
+handler = http.server.SimpleHTTPRequestHandler
+if len(sys.argv) > 3:
+    directory = sys.argv[3]
+    handler = lambda *args, **kwargs: http.server.SimpleHTTPRequestHandler(
+        *args, directory=directory, **kwargs
+    )
+server = http.server.HTTPServer(sock.getsockname(), handler, bind_and_activate=False)
+server.socket.close()
+server.socket = sock
+server.server_activate()
+server.serve_forever()

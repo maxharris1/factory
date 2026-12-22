@@ -47,11 +47,7 @@ from tests.cursor_api_fake import (
 from tests.test_qa_cloud import Lab, _Crash, _assignment_events, _enqueue_assigned, _set_backoff
 
 
-def _closed_local_base_url() -> str:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    return f"http://127.0.0.1:{port}"
+from tests.loopback import port_of, reserved_port
 
 
 def _make_runner(
@@ -206,10 +202,11 @@ def test_ping_maps_400_usage_messages_to_usage_limit(body: str | Mapping[str, An
 
 
 def test_ping_maps_closed_port_to_runner_outage() -> None:
-    runner = _make_runner(_closed_local_base_url())
-    with pytest.raises(RunnerOutage) as exc_info:
-        runner.ping()
-    assert isinstance(exc_info.value, LaunchError)
+    with reserved_port() as sock:
+        runner = _make_runner(f"http://127.0.0.1:{port_of(sock)}")
+        with pytest.raises(RunnerOutage) as exc_info:
+            runner.ping()
+        assert isinstance(exc_info.value, LaunchError)
 
 
 def test_ping_maps_socket_timeout_to_runner_outage() -> None:
@@ -294,51 +291,54 @@ def test_failed_call_leaks_no_key_or_authorization_header(
         primary.queue_redirect(307, f"{redirect_target.base_url}/steal-307")
 
         runner = _make_runner(primary.base_url, env={DEFAULT_KEY_ENV: sentinel}, work_root=tmp_path)
-        closed_runner = _make_runner(_closed_local_base_url(), env={DEFAULT_KEY_ENV: sentinel})
-
-        primary.queue_response(
-            401,
-            {"code": "unauthorized", "message": f"Rejected Authorization: Bearer {sentinel}"},
-        )
-        primary.queue_redirect(302, f"{redirect_target.base_url}/steal-activity")
-        primary.queue_response(
-            400,
-            {"error": {"code": "usage_limit_exceeded", "message": f"Rejected Authorization: Bearer {sentinel}"}},
-        )
-
-        scenarios: list[tuple[Callable[[], object], type[LaunchError]]] = [
-            (runner.ping, LaunchFailed),
-            (runner.ping, LaunchFailed),
-            (runner.ping, RunnerOutage),
-            (runner.ping, UsageLimit),
-            (runner.ping, LaunchFailed),
-            (runner.ping, LaunchFailed),
-            (closed_runner.ping, RunnerOutage),
-            (lambda: runner.activity("bc-1"), LaunchFailed),
-            (lambda: runner.activity("bc-1"), LaunchFailed),
-            (lambda: runner.launch(_lane()), UsageLimit),
-        ]
-
-        for call, expected_exc in scenarios:
-            exc = _capture_error(call)
-            assert isinstance(exc, expected_exc)
-            captured = capsys.readouterr()
-            surfaces = (
-                str(exc),
-                repr(exc),
-                "".join(traceback.format_exception(exc)),
-                caplog.text,
-                captured.out,
-                captured.err,
+        with reserved_port() as closed_sock:
+            closed_runner = _make_runner(
+                f"http://127.0.0.1:{port_of(closed_sock)}", env={DEFAULT_KEY_ENV: sentinel},
             )
-            for surface in surfaces:
-                assert sentinel not in surface
-                assert "authorization" not in surface.lower()
 
-        assert len(primary.requests) == 9
-        for recorded in primary.requests:
-            assert recorded.header("Authorization") == f"Bearer {sentinel}"
-        assert redirect_target.requests == []
+            primary.queue_response(
+                401,
+                {"code": "unauthorized", "message": f"Rejected Authorization: Bearer {sentinel}"},
+            )
+            primary.queue_redirect(302, f"{redirect_target.base_url}/steal-activity")
+            primary.queue_response(
+                400,
+                {"error": {"code": "usage_limit_exceeded", "message": f"Rejected Authorization: Bearer {sentinel}"}},
+            )
+
+            scenarios: list[tuple[Callable[[], object], type[LaunchError]]] = [
+                (runner.ping, LaunchFailed),
+                (runner.ping, LaunchFailed),
+                (runner.ping, RunnerOutage),
+                (runner.ping, UsageLimit),
+                (runner.ping, LaunchFailed),
+                (runner.ping, LaunchFailed),
+                (closed_runner.ping, RunnerOutage),
+                (lambda: runner.activity("bc-1"), LaunchFailed),
+                (lambda: runner.activity("bc-1"), LaunchFailed),
+                (lambda: runner.launch(_lane()), UsageLimit),
+            ]
+
+            for call, expected_exc in scenarios:
+                exc = _capture_error(call)
+                assert isinstance(exc, expected_exc)
+                captured = capsys.readouterr()
+                surfaces = (
+                    str(exc),
+                    repr(exc),
+                    "".join(traceback.format_exception(exc)),
+                    caplog.text,
+                    captured.out,
+                    captured.err,
+                )
+                for surface in surfaces:
+                    assert sentinel not in surface
+                    assert "authorization" not in surface.lower()
+
+            assert len(primary.requests) == 9
+            for recorded in primary.requests:
+                assert recorded.header("Authorization") == f"Bearer {sentinel}"
+            assert redirect_target.requests == []
 
 
 def test_key_is_read_at_call_time() -> None:
@@ -680,12 +680,14 @@ def test_launch_timeout_after_submission_stays_an_outage(tmp_path: Path) -> None
         with pytest.raises(RunnerOutage) as unavailable:
             runner.launch(_lane(lane_id="run-1:slice-2:1"))
         assert not submission_uncertain(unavailable.value)
-    with pytest.raises(RunnerOutage) as unreachable:
-        _make_runner(_closed_local_base_url()).ping()
-    assert not submission_uncertain(unreachable.value)
-    with pytest.raises(RunnerOutage) as refused:
-        _make_runner(_closed_local_base_url(), work_root=tmp_path / "refused").launch(_lane())
-    assert type(refused.value) is RunnerOutage and not submission_uncertain(refused.value)
+    with reserved_port() as sock:
+        closed_url = f"http://127.0.0.1:{port_of(sock)}"
+        with pytest.raises(RunnerOutage) as unreachable:
+            _make_runner(closed_url).ping()
+        assert not submission_uncertain(unreachable.value)
+        with pytest.raises(RunnerOutage) as refused:
+            _make_runner(closed_url, work_root=tmp_path / "refused").launch(_lane())
+        assert type(refused.value) is RunnerOutage and not submission_uncertain(refused.value)
 
 
 @pytest.mark.parametrize("stage", ["connect", "getresponse"])

@@ -16,6 +16,7 @@ import tokenize
 from collections import deque
 from collections.abc import Iterator
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -1413,6 +1414,418 @@ def check_knowledge_scope_sql(root: Path = ROOT, *, cache: _RepoCache | None = N
     return errors
 
 
+_PORT_HELPER_NAMES = frozenset({
+    "free_port", "_free_port", "closed_port", "_closed_port_url",
+    "_closed_loopback_port", "_closed_local_base_url",
+})
+_RESERVED_PORT_FIX = (
+    "hold the socket with tests.loopback.reserved_port() until the listener owns the port"
+)
+
+
+_PORT = "port"
+# getsockname() for AF_INET and AF_INET6. Each entry says whether that position holds the port.
+_SOCKET_ADDRESSES = ((None, _PORT), (None, _PORT, None, None))
+
+
+def _parent_map(tree: ast.AST) -> dict[ast.AST, ast.AST]:
+    parents: dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[child] = parent
+    return parents
+
+
+def _enclosing_scope(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> ast.AST:
+    current = node
+    while current in parents:
+        current = parents[current]
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
+            return current
+    return current
+
+
+def _dotted_name(node: ast.AST | None) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute) and (base := _dotted_name(node.value)):
+        return f"{base}.{node.attr}"
+    return None
+
+
+def _call_name(node: ast.AST, imported: dict[str, str]) -> str | None:
+    if not isinstance(node, ast.Call):
+        return None
+    if isinstance(node.func, ast.Attribute):
+        return node.func.attr
+    return imported.get(node.func.id, node.func.id) if isinstance(node.func, ast.Name) else None
+
+
+def _method_owner(node: ast.AST, *methods: str) -> str | None:
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in methods:
+        return _dotted_name(node.func.value)
+    return None
+
+
+def _has_ephemeral_address(call: ast.Call) -> bool:
+    address = call.args[0] if call.args else None
+    if not isinstance(address, ast.Tuple) or len(address.elts) < 2:
+        return False
+    port = address.elts[1]
+    return isinstance(port, ast.Constant) and port.value == 0
+
+
+def _carries_port(shape: object) -> bool:
+    return shape == _PORT or (isinstance(shape, tuple) and any(map(_carries_port, shape)))
+
+
+def _element_shape(shape: object, index: ast.AST) -> object:
+    if not isinstance(shape, tuple):
+        return shape
+    try:
+        if isinstance(index, ast.Slice):
+            bounds = (index.lower, index.upper, index.step)
+            return shape[slice(*(None if bound is None else ast.literal_eval(bound) for bound in bounds))]
+        return shape[ast.literal_eval(index)]
+    except IndexError:
+        return None
+    except (TypeError, ValueError):
+        return _PORT if _carries_port(shape) else None
+
+
+def _target_shapes(target: ast.AST, shape: object) -> Iterator[tuple[str, object]]:
+    """Each name an assignment gives the port to, with the port's position inside its value."""
+    if not _carries_port(shape):
+        return
+    if isinstance(target, ast.Starred):
+        yield from _target_shapes(target.value, shape)
+    elif isinstance(target, ast.Subscript):
+        yield from _target_shapes(target.value, _PORT)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        parts: list[object] = [_PORT] * len(target.elts)
+        if isinstance(shape, tuple):
+            star = next((i for i, elt in enumerate(target.elts) if isinstance(elt, ast.Starred)), None)
+            parts = list(shape)
+            if star is not None:
+                end = max(star, len(shape) - (len(target.elts) - star - 1))
+                parts = [*shape[:star], shape[star:end], *shape[end:]]
+        for elt, part in zip(target.elts, parts, strict=False):
+            yield from _target_shapes(elt, part)
+    elif name := _dotted_name(target):
+        yield name, shape
+
+
+class _Kept(NamedTuple):
+    """The names that hold the port of `sockets`, given the shape `address` of getsockname()."""
+
+    sockets: set[str]
+    address: tuple
+    names: dict[str, object]
+
+
+class _LoopbackScope:
+    """Finds sockets one function (or module) binds to port 0, releases, and then uses the port of."""
+
+    def __init__(self, scope: ast.AST, parents: dict[ast.AST, ast.AST], imported: dict[str, str]) -> None:
+        self.scope = scope
+        self.parents = parents
+        self.imported = imported
+
+    def _call_name(self, node: ast.AST) -> str | None:
+        return _call_name(node, self.imported)
+
+    def _context(self, node: ast.AST) -> ast.AST:
+        """The context manager behind `closing(...)` or `stack.enter_context(...)`."""
+        while self._call_name(node) in {"closing", "enter_context"} and node.args:
+            node = node.args[0]
+        return node
+
+    @staticmethod
+    def _bindings(region: ast.AST) -> Iterator[tuple[ast.AST, ast.AST, ast.AST]]:
+        """(statement, target, value) for each assignment and `with ... as`."""
+        for node in ast.walk(region):
+            if isinstance(node, ast.Assign):
+                yield from ((node, target, node.value) for target in node.targets)
+            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+                yield node, node.target, node.value
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                yield from ((node, item.optional_vars, item.context_expr) for item in node.items if item.optional_vars)
+
+    def _sockets(self, region: ast.AST, owners: set[str]) -> set[str]:
+        """The owners, their aliases, and what `held.__enter__()` or `held.enter_context(...)` gave out."""
+        sockets = set(owners)
+        while True:
+            found = {
+                name
+                for _, target, value in self._bindings(region)
+                if (name := _dotted_name(target)) and (
+                    _dotted_name(self._context(value)) in sockets
+                    or _method_owner(value, "__enter__", "enter_context") in sockets
+                )
+            }
+            if found <= sockets:
+                return sockets
+            sockets |= found
+
+    def _reservations(self, region: ast.AST, sockets: set[str]) -> list[ast.Call]:
+        return [
+            context
+            for _, target, value in self._bindings(region)
+            if _dotted_name(target) in sockets
+            and isinstance(context := self._context(value), ast.Call)
+            and self._call_name(context) == "reserved_port"
+        ]
+
+    def _binds_port_zero(self, region: ast.AST, sockets: set[str]) -> bool:
+        return any(
+            isinstance(node, ast.Call) and _method_owner(node, "bind") in sockets and _has_ephemeral_address(node)
+            for node in ast.walk(region)
+        ) or any(
+            _dotted_name(target) in sockets
+            and isinstance(context := self._context(value), ast.Call)
+            and self._call_name(context) == "create_server"
+            and _has_ephemeral_address(context)
+            for _, target, value in self._bindings(region)
+        )
+
+    def _handed_over(self, reservations: list[ast.Call], sockets: set[str], released: tuple[int, int]) -> bool:
+        """An inheritable reservation may close once a child has its descriptor: the child owns the port."""
+        inheritable = any(
+            keyword.arg == "inheritable" and not (isinstance(keyword.value, ast.Constant) and not keyword.value.value)
+            for call in reservations for keyword in call.keywords
+        )
+        return inheritable and any(
+            isinstance(node, ast.Call)
+            and (node.lineno, node.col_offset) < released
+            and self._call_name(node) != "port_of"
+            and (
+                _method_owner(node, "fileno") in sockets
+                or any(_dotted_name(arg) in sockets for arg in [*node.args, *(kw.value for kw in node.keywords)])
+            )
+            for node in ast.walk(self.scope)
+        )
+
+    def _shape(self, node: ast.AST, kept: _Kept) -> object:
+        """Where the value holds the port: `_PORT`, a tuple of element shapes, or None. A client's result has none."""
+        def shape(child: ast.AST) -> object:
+            return self._shape(child, kept)
+
+        if name := _dotted_name(node):
+            return kept.names.get(name)
+        if _method_owner(node, "getsockname") in kept.sockets:
+            return kept.address
+        if isinstance(node, ast.Subscript):
+            return _element_shape(shape(node.value), node.slice)
+        if isinstance(node, (ast.NamedExpr, ast.Starred)):
+            return shape(node.value)
+        if isinstance(node, (ast.Tuple, ast.List)) and not any(isinstance(elt, ast.Starred) for elt in node.elts):
+            return tuple(map(shape, node.elts))
+        if isinstance(node, ast.Call):
+            values = [*node.args, *(keyword.value for keyword in node.keywords)]
+            called = self._call_name(node)
+            if called == "port_of":
+                return _PORT if any(_dotted_name(value) in kept.sockets for value in values) else None
+            if called in {"list", "tuple"} and len(values) == 1:
+                return shape(values[0])
+            keeps = called == "format" or (isinstance(node.func, ast.Name) and called in {"int", "str"})
+            return _PORT if keeps and any(_carries_port(shape(value)) for value in values) else None
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            return _PORT if _carries_port(shape(node.elt)) else None
+        if isinstance(node, (
+            ast.JoinedStr, ast.FormattedValue, ast.BinOp, ast.Tuple, ast.List, ast.Set, ast.Dict, ast.IfExp, ast.BoolOp,
+        )):
+            return _PORT if any(_carries_port(shape(child)) for child in ast.iter_child_nodes(node)) else None
+        return None
+
+    def _kept_ports(self, region: ast.AST, sockets: set[str], address: tuple) -> _Kept:
+        stores = [(target, value) for _, target, value in self._bindings(region)]
+        for node in ast.walk(region):
+            if isinstance(node, ast.AugAssign):
+                stores.append((node.target, node.value))
+            elif _method_owner(node, "append", "add", "extend"):
+                stores.extend((node.func.value, ast.List([arg], ast.Load())) for arg in node.args)
+        names: dict[str, object] = {}
+        kept = _Kept(sockets, address, names)
+        while True:
+            before = dict(names)
+            for target, value in stores:
+                for name, shape in _target_shapes(target, self._shape(value, kept)):
+                    names[name] = shape if names.get(name, shape) == shape else _PORT
+            if names == before:
+                return kept
+
+    def _mentions_port(self, node: ast.AST, kept: _Kept) -> bool:
+        if _carries_port(self._shape(node, kept)):
+            return True
+        if isinstance(node, ast.Subscript) and _carries_port(self._shape(node.value, kept)):
+            return False
+        return any(self._mentions_port(child, kept) for child in ast.iter_child_nodes(node))
+
+    def _ancestors(self, node: ast.AST) -> Iterator[ast.AST]:
+        while node in self.parents and node is not self.scope:
+            node = self.parents[node]
+            yield node
+
+    def _block(self, statement: ast.AST) -> list[ast.stmt]:
+        fields = ast.iter_fields(self.parents[statement])
+        return next((block for _, block in fields if isinstance(block, list) and statement in block), [])
+
+    def _only_asserted(self, use: ast.AST) -> bool:
+        """An assertion that compares the port with recorded text does not reuse it. One that calls out with it does."""
+        for ancestor in self._ancestors(use):
+            if isinstance(ancestor, ast.Assert):
+                return True
+            if isinstance(ancestor, ast.stmt) or (
+                isinstance(ancestor, ast.Call) and self._call_name(ancestor) not in {"str", "int", "format", "replace"}
+            ):
+                return False
+        return False
+
+    def _last_position(self, release: ast.AST) -> tuple[float, float]:
+        """Where control leaves the function after the release, as in `s.close(); pytest.skip(...)`."""
+        statement = next(node for node in (release, *self._ancestors(release)) if isinstance(node, ast.stmt))
+        for later in self._block(statement):
+            leaves = isinstance(later, (ast.Return, ast.Raise)) or (
+                isinstance(later, ast.Expr) and self._call_name(later.value) in {"skip", "fail"}
+            )
+            if leaves and later.lineno >= statement.end_lineno:
+                return (later.end_lineno, later.end_col_offset)
+        return (float("inf"), 0)
+
+    def _rebound(self, name: str, released: tuple[int, int], use: ast.AST) -> bool:
+        """True when every path from the release to the use gives the name a new value first."""
+        path = [use, *self._ancestors(use)]
+        for statement, target, _ in self._bindings(self.scope):
+            stored = {_dotted_name(node) for node in ast.walk(target) if isinstance(getattr(node, "ctx", None), ast.Store)}
+            if isinstance(statement, ast.NamedExpr) or name not in stored:
+                continue
+            end = target if isinstance(statement, (ast.With, ast.AsyncWith)) else statement
+            if not released < (end.end_lineno, end.end_col_offset) <= (use.lineno, use.col_offset):
+                continue
+            while isinstance(self.parents.get(statement), (ast.With, ast.AsyncWith)):
+                statement = self.parents[statement]
+            block = self._block(statement)
+            if any(node in block for node in path):
+                return True
+        return False
+
+    def _used_after(self, release: ast.AST, kept: _Kept) -> bool:
+        released, last = (release.end_lineno, release.end_col_offset), self._last_position(release)
+        for node in ast.walk(self.scope):
+            name = _dotted_name(node)
+            if name not in kept.names or not isinstance(node.ctx, ast.Load):
+                continue
+            if not released <= (node.lineno, node.col_offset) < last:
+                continue
+            value = node
+            while isinstance(parent := self.parents[value], ast.Subscript) and parent.value is value:
+                value = parent
+            if (
+                _carries_port(self._shape(value, kept))
+                and not self._only_asserted(value)
+                and not self._rebound(name, released, node)
+            ):
+                return True
+        return False
+
+    def _returned(self, block: ast.AST, kept: _Kept, *, wrapped: bool) -> bool:
+        return any(
+            isinstance(node, ast.Return) and node.value is not None
+            and _enclosing_scope(node, self.parents) is self.scope
+            and (self._mentions_port(node.value, kept) if wrapped else _carries_port(self._shape(node.value, kept)))
+            for node in ast.walk(block)
+        )
+
+    def _releases_port(
+        self, release: ast.AST, region: ast.AST, owners: set[str], returning: ast.AST | None,
+    ) -> bool:
+        sockets = self._sockets(region, owners)
+        reservations = self._reservations(region, sockets)
+        if not reservations and not self._binds_port_zero(region, sockets):
+            return False
+        if self._handed_over(reservations, sockets, (release.end_lineno, release.end_col_offset)):
+            return False
+        # A raw socket's block also rejects a port returned inside another value, such as `Endpoint(port)`.
+        wrapped = not reservations and release is returning
+        return any(
+            self._used_after(release, kept)
+            or (returning is not None and self._returned(returning, kept, wrapped=wrapped))
+            for kept in (self._kept_ports(region, sockets, address) for address in _SOCKET_ADDRESSES)
+        )
+
+    def exit_releases_port(self, node: ast.With | ast.AsyncWith) -> bool:
+        for item in node.items:
+            entered = _dotted_name(self._context(item.context_expr))
+            owners = {name for name in (entered, _dotted_name(item.optional_vars)) if name}
+            if owners and self._releases_port(node, self.scope if entered else node, owners, node):
+                return True
+        return False
+
+    def close_releases_port(self, node: ast.Call) -> bool:
+        owner = _method_owner(node, "close", "__exit__")
+        if owner is None:
+            return False
+        path = [node, *self._ancestors(node)]
+        returning = next((
+            parent for child, parent in zip(path, path[1:], strict=False)
+            if isinstance(parent, ast.Try) and child in parent.finalbody
+        ), None)
+        return self._releases_port(node, self.scope, {owner}, returning)
+
+
+def check_held_loopback_ports(root: Path = ROOT, *, cache: _RepoCache | None = None) -> list[str]:
+    """Tests must not bind port 0, close the socket, then reuse the released port number."""
+    repo_cache = cache if cache is not None else _RepoCache(root)
+    errors: list[str] = []
+    files = [
+        *repo_cache.files("tests"),
+        *[
+            (path.relative_to(root).as_posix(), path)
+            for path in sorted((root / "scripts").glob("*.py"))
+        ],
+    ]
+    for rel, path in files:
+        if rel == "tests/loopback.py":
+            continue
+        tree = repo_cache.tree(path, rel)
+        if tree is None:
+            continue
+        nodes = list(ast.walk(tree))
+        imported = {
+            alias.asname: alias.name
+            for node in nodes if isinstance(node, ast.ImportFrom)
+            for alias in node.names if alias.asname
+        }
+        reads_port = any(_call_name(node, imported) in {"getsockname", "port_of"} for node in nodes)
+        parents = _parent_map(tree) if reads_port else {}
+        for node in nodes:
+            if isinstance(node, ast.FunctionDef) and node.name in _PORT_HELPER_NAMES:
+                errors.append(f"{rel}:{node.lineno}: `{node.name}` releases a loopback port; {_RESERVED_PORT_FIX}")
+            if isinstance(node, ast.ImportFrom):
+                errors.extend(
+                    f"{rel}:{node.lineno}: `{alias.name}` releases a loopback port; {_RESERVED_PORT_FIX}"
+                    for alias in node.names if alias.name in _PORT_HELPER_NAMES
+                )
+            if isinstance(node, ast.Call):
+                func = node.func
+                name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
+                if name in _PORT_HELPER_NAMES:
+                    errors.append(f"{rel}:{node.lineno}: `{name}()` releases a loopback port; {_RESERVED_PORT_FIX}")
+                scope = _LoopbackScope(_enclosing_scope(node, parents), parents, imported)
+                if reads_port and scope.close_releases_port(node):
+                    errors.append(
+                        f"{rel}:{node.lineno}: `{ast.unparse(func)}()` releases a loopback port "
+                        f"before it is reused; {_RESERVED_PORT_FIX}"
+                    )
+            if reads_port and isinstance(node, (ast.With, ast.AsyncWith)):
+                scope = _LoopbackScope(_enclosing_scope(node, parents), parents, imported)
+                if scope.exit_releases_port(node):
+                    errors.append(
+                        f"{rel}:{node.lineno}: bind-and-close picks a loopback port; {_RESERVED_PORT_FIX}"
+                    )
+    return errors
+
+
 def check_private_import_ratchet(
     root: Path = ROOT, *, cache: _RepoCache | None = None, baseline: int = PRIVATE_IMPORT_BASELINE
 ) -> list[str]:
@@ -1449,6 +1862,7 @@ def run_all(root: Path = ROOT, *, check_prose: bool = False) -> list[str]:
     errors.extend(check_layer_boundaries(root, cache=cache))
     errors.extend(check_dependency_manifest(root, cache=cache))
     errors.extend(check_private_import_ratchet(root, cache=cache))
+    errors.extend(check_held_loopback_ports(root, cache=cache))
     errors.extend(check_gate_line_visibility(root, cache=cache))
     errors.extend(check_knowledge_scope_sql(root, cache=cache))
     if check_prose:

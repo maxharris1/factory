@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import dataclasses
 import json
 import math
@@ -1380,10 +1381,7 @@ def _demonstrate_pair(tmp_path: Path) -> tuple[dict[str, ArmReadinessReceipt], d
     return receipts, pages
 
 
-def _closed_loopback_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+from tests.loopback import port_of, reserved_port
 
 
 def test_demonstrated_pair_is_fixture_ready(tmp_path: Path) -> None:
@@ -1475,20 +1473,22 @@ def test_demonstration_failure_leaves_pair_disabled(
 
     if failure_kind == "goto_raises":
         cursor_page = _FakePage(goto_error=RuntimeError("browser navigation failed"))
-    elif failure_kind == "doctor_cannot_connect":
-        real_probe = readiness._probe_healthz
-        closed_url = f"http://127.0.0.1:{_closed_loopback_port()}/healthz"
-        monkeypatch.setattr(
-            readiness, "_probe_healthz", lambda _url, *, timeout: real_probe(closed_url, timeout=timeout)
-        )
-    elif failure_kind == "production_workspace_state_dir":
-        cursor_env = {"ORCH_STATE_DIR": str(cursor_ws)}
-    elif failure_kind == "production_workspace_orch_db":
-        cursor_env = {"ORCH_DB": str(cursor_ws / "orch.db")}
-    elif failure_kind == "existing_evidence_root":
-        (cursor_ws / f"{CURSOR}-readiness" / "evidence").mkdir(parents=True)
+    held = reserved_port() if failure_kind == "doctor_cannot_connect" else contextlib.nullcontext()
+    with held as closed_sock:
+        if closed_sock is not None:
+            real_probe = readiness._probe_healthz
+            closed_url = f"http://127.0.0.1:{port_of(closed_sock)}/healthz"
+            monkeypatch.setattr(
+                readiness, "_probe_healthz", lambda _url, *, timeout: real_probe(closed_url, timeout=timeout)
+            )
+        elif failure_kind == "production_workspace_state_dir":
+            cursor_env = {"ORCH_STATE_DIR": str(cursor_ws)}
+        elif failure_kind == "production_workspace_orch_db":
+            cursor_env = {"ORCH_DB": str(cursor_ws / "orch.db")}
+        elif failure_kind == "existing_evidence_root":
+            (cursor_ws / f"{CURSOR}-readiness" / "evidence").mkdir(parents=True)
 
-    cursor_receipt = _demonstrate(CURSOR, cursor_ws, page=cursor_page, env=cursor_env)
+        cursor_receipt = _demonstrate(CURSOR, cursor_ws, page=cursor_page, env=cursor_env)
 
     if failure_kind.startswith("production_workspace"):
         assert not cursor_ws.exists()

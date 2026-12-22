@@ -1734,28 +1734,28 @@ def test_the_linear_listener_passes_its_public_url(tmp_path: Path, monkeypatch) 
         def __exit__(self, *exc):
             return False
 
-    import socket
+    from tests.loopback import port_of, reserved_port
 
-    with socket.socket() as free:
-        free.bind(("127.0.0.1", 0))
-        port = free.getsockname()[1]
-    db, _ = make_db(tmp_path)
-    secret = tmp_path / "secret"
-    secret.write_text("s" * 40)
-    secret.chmod(0o600)
-    config = tmp_path / "orch.yml"
-    config.write_text(
-        "poll_seconds: 60\nlinear:\n  api_key_env: LINEAR_KEY\n"
-        "grok:\n  webhook_url_env: U\n  webhook_key_env: K\n"
-        "trusted_linear_users:\n  user-1: [grok-bot]\n"
-        "projects:\n  - repo: owner/repo\n    factory_ref: main\n"
-        "    linear_project_id: p1\n"
-        f"linear_webhook:\n  bind: 127.0.0.1:{port}\n"
-        f"  secret_file: {secret}\n"
-        "  public_url: https://box.example.ts.net/linear-webhook\n"
-    )
-    monkeypatch.setattr(health, "listener_beats", Beats)
-    code = cli_module.main(["linear-webhook", "serve", "--db", str(db), "--orch", str(config)])
+    with reserved_port(inheritable=True) as sock:
+        port = port_of(sock)
+        db, _ = make_db(tmp_path)
+        secret = tmp_path / "secret"
+        secret.write_text("s" * 40)
+        secret.chmod(0o600)
+        config = tmp_path / "orch.yml"
+        config.write_text(
+            "poll_seconds: 60\nlinear:\n  api_key_env: LINEAR_KEY\n"
+            "grok:\n  webhook_url_env: U\n  webhook_key_env: K\n"
+            "trusted_linear_users:\n  user-1: [grok-bot]\n"
+            "projects:\n  - repo: owner/repo\n    factory_ref: main\n"
+            "    linear_project_id: p1\n"
+            f"linear_webhook:\n  bind: 127.0.0.1:{port}\n"
+            f"  secret_file: {secret}\n"
+            "  public_url: https://box.example.ts.net/linear-webhook\n"
+        )
+        monkeypatch.setattr(health, "listener_beats", Beats)
+        monkeypatch.setenv("LINEAR_WEBHOOK_LISTEN_FD", str(sock.fileno()))
+        code = cli_module.main(["linear-webhook", "serve", "--db", str(db), "--orch", str(config)])
     assert (code, seen) == (130, ["https://box.example.ts.net/linear-webhook"])
 
 

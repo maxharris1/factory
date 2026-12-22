@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import socket
+import shlex
 import shutil
 import stat
 import subprocess
@@ -223,10 +224,7 @@ def _addr(server: HTTPServer) -> str:
     return f"127.0.0.1:{server.server_address[1]}"
 
 
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+from tests.loopback import bound_http_server, port_of, reserved_port
 
 
 def _live(units: Units) -> None:
@@ -282,11 +280,12 @@ def test_status_is_3_when_the_static_server_answers(units: Units, static_server:
 
 def test_status_is_3_when_nothing_listens(units: Units) -> None:
     _live(units)
-    addr = f"127.0.0.1:{_free_port()}"
-    result = _run(units, "status", DASHBOARD_PROBE_ADDR=addr)
-    assert result.returncode == 3
-    assert result.stdout.startswith("not live: ")
-    assert addr in result.stdout
+    with reserved_port() as sock:
+        addr = f"127.0.0.1:{port_of(sock)}"
+        result = _run(units, "status", DASHBOARD_PROBE_ADDR=addr)
+        assert result.returncode == 3
+        assert result.stdout.startswith("not live: ")
+        assert addr in result.stdout
 
 
 def test_status_reads_only_the_address_from_the_env_file(
@@ -321,9 +320,10 @@ def test_status_reads_the_address_as_systemd_environmentfile_does(
         tmp_path: Path, units: Units, app: HTTPServer, template: str) -> None:
     _live(units)
     env_file = tmp_path / "http.env"
-    env_file.write_text(template.format(port=app.server_address[1], dead=_free_port()),
-                        encoding="utf-8")
-    result = _run(units, "status", DASHBOARD_ENV_FILE=str(env_file))
+    with reserved_port() as sock:
+        env_file.write_text(template.format(port=app.server_address[1], dead=port_of(sock)),
+                            encoding="utf-8")
+        result = _run(units, "status", DASHBOARD_ENV_FILE=str(env_file))
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"serves {_addr(app)}" in result.stdout
 
@@ -652,23 +652,25 @@ def test_verify_is_read_only_no_secrets_no_account_or_unit_changes(
 
 @pytest.fixture
 def real_static_server(node: Node):
-    port = _free_port()
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "http.server", "--bind", "127.0.0.1", str(port),
-         "--directory", str(node.dashboard)],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    deadline = time.monotonic() + 10
-    while True:
+    with reserved_port(inheritable=True) as sock:
+        port = port_of(sock)
+        proc = subprocess.Popen(
+            shlex.split(bound_http_server(sock, str(node.dashboard))),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=(sock.fileno(),))
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                break
+            except OSError:
+                assert proc.poll() is None, "bound HTTP server exited before it listened"
+                assert time.monotonic() < deadline, "bound HTTP server never listened"
+                time.sleep(0.05)
         try:
-            socket.create_connection(("127.0.0.1", port), timeout=1).close()
-            break
-        except OSError:
-            assert proc.poll() is None, "python3 -m http.server exited before it listened"
-            assert time.monotonic() < deadline, "python3 -m http.server never listened"
-            time.sleep(0.05)
-    yield port
-    proc.terminate()
-    proc.wait(timeout=10)
+            yield port
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
 
 
 def _changes(units: Units) -> list[str]:
@@ -1633,8 +1635,9 @@ def test_rollback_is_3_when_nothing_listens(node: Node, real_static_server: int)
     node.write_env(real_static_server)
     _live(node.units)
     node.write_static_unit()
-    addr = f"127.0.0.1:{_free_port()}"
-    result = node.rollback(DASHBOARD_PROBE_ADDR=addr, DASHBOARD_START_WAIT="1")
+    with reserved_port() as sock:
+        addr = f"127.0.0.1:{port_of(sock)}"
+        result = node.rollback(DASHBOARD_PROBE_ADDR=addr, DASHBOARD_START_WAIT="1")
     assert result.returncode == 3, result.stdout + result.stderr
     assert result.stdout.startswith("not rolled back: "), result.stdout
     assert f"nothing answers at {addr}" in result.stdout
