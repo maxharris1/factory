@@ -73,7 +73,7 @@ from tests.test_qa_grok_cli_plan import ACCOUNT, NOW, _proof, _row
 from tests.test_qa_grok_cli_plan import git_fixture as git_fixture
 from tests.test_qa_grok_cli_plan import profile_fixture as profile_fixture
 from tests.test_qa_grok_cli_records import BC_ID, BINDING, GET, LIST, PROFILE, SESSION_ID, WORKFLOW_ID
-from tests.test_qa_grok_cli_send import _config, _FakeCli, _plan
+from tests.test_qa_grok_cli_send import _config, _FakeCli, _match_record, _plan
 from tests.test_qa_grok_cli_send import fake_cli as fake_cli
 from tests.test_qa_grok_cli_send import git_calls as git_calls
 from tests.test_qa_grok_cli_send import work_root as work_root
@@ -1622,6 +1622,162 @@ def test_sender_contract_send_refuses_unverified_contract(
 
 
 _LIVE_HELP = _send_help(_LEGACY_MESSAGE_ROW, _STDIN_ROW)
+_EMPTY_LISTING = {"": json.dumps({"runs": [], "next_cursor": None})}
+_CONTRACT_HELP = synthetic_compatible_contract_inputs(pin=_SEND_PIN).help.send
+
+
+def _receipt_files(work_root: Path) -> list[Path]:
+    return [path for path in (work_root / "lanes").iterdir() if path.suffix in {".json", ".pending"}]
+
+
+def _cli_calls(fake_cli: _FakeCli) -> tuple[int, int, int]:
+    return len(fake_cli.probes()), len(fake_cli.reads()), len(fake_cli.invocations())
+
+
+def _unreachable_gate(_absence: AbsenceDecision) -> None:
+    raise AssertionError("the revision gate must not run")
+
+
+@pytest.fixture
+def gated(
+    git_fixture: CheckoutSpec, profile_fixture: ChildProfile, fake_cli: _FakeCli, work_root: Path, no_rest: None
+) -> tuple[LaunchPlan, Callable[..., Launched]]:
+    launch_plan = _plan(git_fixture, profile_fixture, _SEND_PIN, brief=_SEND_MARKER)
+
+    def send(gate: object, **changes: Any) -> Launched:
+        kwargs = {"contract": _compatible_contract(), "now": NOW, "revision_gate": gate, **changes}
+        return GrokCliSender(_config(fake_cli.binary, work_root)).send(launch_plan, **kwargs)
+
+    return launch_plan, send
+
+
+def test_sender_revision_gate_blocks_send(gated: Any, fake_cli: _FakeCli, work_root: Path) -> None:
+    launch_plan, send = gated
+    fake_cli.configure({"help": _CONTRACT_HELP, "list_pages": _EMPTY_LISTING, "stdout": json.dumps(_SEND_REPLY)})
+
+    with pytest.raises(LaunchFailed, match="^grok-send-contract-unverified$"):
+        GrokCliSender(_config(fake_cli.binary, work_root)).send(launch_plan, now=NOW, revision_gate=_unreachable_gate)
+    assert _cli_calls(fake_cli) == (0, 0, 0)
+
+    seen: list[AbsenceDecision] = []
+
+    def gate(absence: AbsenceDecision) -> None:
+        assert _cli_calls(fake_cli) == (1 + len(seen), 1 + len(seen), 0)
+        assert _receipt_state(work_root) == "submitting"
+        seen.append(absence)
+        if len(seen) == 1:
+            raise LaunchFailed("grok-transport-revoked")
+
+    with pytest.raises(LaunchFailed, match="^grok-transport-revoked$") as info:
+        send(gate)
+    assert not submission_uncertain(info.value)
+    assert _cli_calls(fake_cli) == (1, 1, 0)
+    assert _receipt_files(work_root) == []
+
+    assert send(gate) == Launched(agent_id=_SEND_REPLY["id"], url=_SEND_REPLY["url"])
+    assert seen == [AbsenceDecision(proves_absence=True, reasons=())] * 2
+    assert _cli_calls(fake_cli) == (2, 2, 1)
+    assert _receipt_state(work_root) == "launched"
+
+
+def test_sender_without_revision_gate_never_lists(gated: Any, fake_cli: _FakeCli) -> None:
+    _launch_plan, send = gated
+    fake_cli.configure({"help": _CONTRACT_HELP, "stdout": json.dumps(_SEND_REPLY)})
+    assert send(None).agent_id == _SEND_REPLY["id"]
+    assert _cli_calls(fake_cli) == (1, 0, 1)
+
+
+@pytest.mark.parametrize(
+    "live_help",
+    [
+        pytest.param(CLAP_SEND_HELP, id="clap-send-help"),
+        pytest.param(grok_cli_2_0_25_help().send, id="contract-2-0-25-help"),
+    ],
+)
+def test_sender_revision_gate_2_0_25_help_never_sends(
+    live_help: str, gated: Any, fake_cli: _FakeCli, work_root: Path
+) -> None:
+    _launch_plan, send = gated
+    fake_cli.configure({"help": live_help, "list_pages": _EMPTY_LISTING})
+    with pytest.raises(LaunchFailed, match="^grok-send-private-delivery-unavailable$") as info:
+        send(_unreachable_gate)
+    assert not submission_uncertain(info.value)
+    assert _cli_calls(fake_cli) == (1, 0, 0)
+    assert _receipt_files(work_root) == []
+
+
+def test_sender_revision_gate_lists_own_binding(gated: Any, fake_cli: _FakeCli, work_root: Path) -> None:
+    launch_plan, send = gated
+    own = _match_record(launch_plan)
+    others = [
+        _match_record(launch_plan, f"run-other-{key}", **{key: value})
+        for key, value in (
+            ("lane_id", "lane-other"), ("head", "f" * 40), ("account", "acct-other"),
+            ("environment", "env-other"), ("repo", "acme/other"),
+        )
+    ]
+    unattributed = {key: value for key, value in own.items() if key != "lane_id"}
+
+    def pages(*last_page: object) -> dict[str, str]:
+        return {
+            "": json.dumps({"runs": others[:2], "next_cursor": "page-2"}),
+            "page-2": json.dumps({"runs": [*others[2:], *last_page], "next_cursor": None}),
+        }
+
+    endless = {
+        cursor: json.dumps({"runs": [], "next_cursor": f"page-{index + 1}"})
+        for index, cursor in enumerate(["", *(f"page-{index}" for index in range(1, 10))])
+    }
+    matrix = _compatible_contract().matrix
+    assert matrix is not None
+    unpaged = replace(_compatible_contract(), matrix=replace(matrix, list_value_flags=matrix.list_value_flags - {"--cursor"}))
+    for list_pages, changes, error, code in (
+        (pages(own), {}, RunnerOutage, "duplicate-listed"),
+        (pages(unattributed), {}, RunnerOutage, "duplicate-listed"),
+        (endless, {}, RunnerOutage, "reconcile-list-truncated"),
+        ({**pages(), "page-2": "{broken"}, {}, RunnerOutage, "reconcile-list-malformed"),
+        (pages(), {"contract": unpaged}, LaunchFailed, "absence-unproved"),
+    ):
+        fake_cli.configure({"help": _CONTRACT_HELP, "list_pages": list_pages, "stdout": json.dumps(_SEND_REPLY)})
+        with pytest.raises(error, match=f"^grok-send-{code}$") as info:
+            send(_unreachable_gate, **changes)
+        assert submission_uncertain(info.value) is (error is RunnerOutage)
+        assert fake_cli.invocations() == []
+        assert _receipt_files(work_root) == []
+
+    fake_cli.configure({"help": _CONTRACT_HELP, "list_pages": pages(), "stdout": json.dumps(_SEND_REPLY)})
+    earlier_reads = len(fake_cli.reads())
+    seen: list[AbsenceDecision] = []
+    assert send(seen.append).agent_id == _SEND_REPLY["id"]
+    assert [read["argv"][1:] for read in fake_cli.reads()[earlier_reads:]] == [
+        ["cloud", "list", "--format", "json"],
+        ["cloud", "list", "--format", "json", "--cursor", "page-2"],
+    ]
+    assert seen == [AbsenceDecision(proves_absence=True, reasons=())]
+    assert len(fake_cli.invocations()) == 1
+
+
+@pytest.mark.parametrize("exit_code", [0, 1], ids=["launched", "submitting"])
+def test_sender_revision_gate_receipt_first(
+    exit_code: int, gated: Any, fake_cli: _FakeCli, work_root: Path
+) -> None:
+    _launch_plan, send = gated
+    fake_cli.configure({
+        "help": _CONTRACT_HELP, "list_pages": _EMPTY_LISTING,
+        "stdout": json.dumps(_SEND_REPLY), "exit_code": exit_code,
+    })
+    if exit_code:
+        with pytest.raises(RunnerOutage):
+            send(lambda _absence: None)
+        assert _receipt_state(work_root) == "submitting"
+        with pytest.raises(RunnerOutage, match="^grok-send-submission-unresolved$") as info:
+            send(_unreachable_gate)
+        assert submission_uncertain(info.value)
+    else:
+        first = send(lambda _absence: None)
+        assert _receipt_state(work_root) == "launched"
+        assert send(_unreachable_gate) == replace(first, adopted=True)
+    assert _cli_calls(fake_cli) == (1, 1, 1)
 
 
 @pytest.fixture
