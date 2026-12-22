@@ -1426,9 +1426,10 @@ def _is_socket_constructor(node: ast.AST) -> bool:
     if not isinstance(node, ast.Call):
         return False
     func = node.func
-    if isinstance(func, ast.Attribute) and func.attr == "socket":
-        return True
-    return isinstance(func, ast.Name) and func.id == "socket"
+    name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else None
+    if name == "closing" and node.args:
+        return _is_socket_constructor(node.args[0])
+    return name == "socket"
 
 
 def _binds_ephemeral_port(node: ast.AST) -> bool:
@@ -1459,19 +1460,49 @@ def _port_from_getsockname(node: ast.AST) -> bool:
     return _getsockname_call(node)
 
 
-def _assigned_port_names(node: ast.AST) -> set[str]:
+def _carries_port(node: ast.AST, names: set[str], sock: str | None) -> bool:
+    """True when the value holds the port of `sock` (None: any socket). Another call's result does not."""
+    if isinstance(node, ast.Name):
+        return node.id in names
+    if _getsockname_call(node):
+        return sock is None or _method_call_on(node, "getsockname") == sock
+    if isinstance(node, ast.Subscript):
+        host_only = isinstance(node.slice, ast.Constant) and node.slice.value == 0
+        return not host_only and _carries_port(node.value, names, sock)
+    if isinstance(node, ast.Call):
+        converts = isinstance(node.func, ast.Name) and node.func.id in {"int", "str"}
+        return converts and any(_carries_port(arg, names, sock) for arg in node.args)
+    if isinstance(node, (ast.JoinedStr, ast.FormattedValue, ast.BinOp, ast.Tuple, ast.List, ast.Dict)):
+        return any(_carries_port(child, names, sock) for child in ast.iter_child_nodes(node))
+    return False
+
+
+def _target_port_names(target: ast.AST) -> set[str]:
+    if isinstance(target, ast.Name):
+        return {target.id}
+    if isinstance(target, (ast.Tuple, ast.List)):
+        # getsockname() puts the host first, and a host is safe to reuse.
+        return {child.id for elt in target.elts[1:] for child in ast.walk(elt) if isinstance(child, ast.Name)}
+    return set()
+
+
+def _assigned_port_names(node: ast.AST, sock: str | None = None) -> set[str]:
+    assignments = [
+        (child.targets if isinstance(child, ast.Assign) else [child.target], child.value)
+        for child in ast.walk(node)
+        if isinstance(child, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and child.value is not None
+    ]
     names: set[str] = set()
-    for child in ast.walk(node):
-        if isinstance(child, ast.Assign) and _port_from_getsockname(child.value):
-            for target in child.targets:
-                if isinstance(target, ast.Name):
-                    names.add(target.id)
-                elif isinstance(target, ast.Tuple):
-                    names.update(elt.id for elt in target.elts if isinstance(elt, ast.Name))
-        if isinstance(child, ast.AnnAssign) and child.value is not None and _port_from_getsockname(child.value):
-            if isinstance(child.target, ast.Name):
-                names.add(child.target.id)
-    return names
+    while True:
+        found = {
+            name
+            for targets, value in assignments if _carries_port(value, names, sock)
+            for target in targets
+            for name in _target_port_names(target)
+        }
+        if found <= names:
+            return names
+        names |= found
 
 
 def _returns_released_port(node: ast.With) -> bool:
@@ -1506,7 +1537,7 @@ def _parent_map(tree: ast.AST) -> dict[ast.AST, ast.AST]:
     return parents
 
 
-def _enclosing_function(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> ast.AST:
+def _enclosing_scope(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> ast.AST:
     current = node
     while current in parents:
         current = parents[current]
@@ -1533,7 +1564,7 @@ def _releases_bound_port(node: ast.With, parents: dict[ast.AST, ast.AST]) -> boo
         return False
     if _returns_released_port(node):
         return True
-    scope = _enclosing_function(node, parents)
+    scope = _enclosing_scope(node, parents)
     return _name_used_after(scope, assigned, node.end_lineno or node.lineno)
 
 
@@ -1548,23 +1579,31 @@ def _method_call_on(node: ast.AST, method: str) -> str | None:
     return None
 
 
+def _returned_before_close(close: ast.Call, ports: set[str], sock: str, parents: dict[ast.AST, ast.AST]) -> bool:
+    child: ast.AST = close
+    while child in parents:
+        parent = parents[child]
+        if isinstance(parent, ast.Try) and child in parent.finalbody:
+            return any(
+                isinstance(sub, ast.Return) and sub.value is not None and _carries_port(sub.value, ports, sock)
+                for sub in ast.walk(parent)
+            )
+        child = parent
+    return False
+
+
 def _closes_before_reuse(node: ast.Call, parents: dict[ast.AST, ast.AST]) -> bool:
     name = _method_call_on(node, "close")
     if name is None:
         return False
-    scope = _enclosing_function(node, parents)
+    scope = _enclosing_scope(node, parents)
     binds_zero = any(
         _method_call_on(child, "bind") == name and _binds_ephemeral_port(child) for child in ast.walk(scope)
     )
     if not binds_zero:
         return False
-    ports: set[str] = set()
-    for child in ast.walk(scope):
-        if isinstance(child, ast.Assign) and _port_from_getsockname(child.value):
-            call = child.value.value if isinstance(child.value, ast.Subscript) else child.value
-            if _method_call_on(call, "getsockname") == name:
-                ports.update(target.id for target in child.targets if isinstance(target, ast.Name))
-    return _name_used_after(scope, ports, node.lineno)
+    ports = _assigned_port_names(scope, name)
+    return _name_used_after(scope, ports, node.lineno) or _returned_before_close(node, ports, name, parents)
 
 
 def check_held_loopback_ports(root: Path = ROOT, *, cache: _RepoCache | None = None) -> list[str]:

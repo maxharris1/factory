@@ -7,6 +7,7 @@ import importlib
 import os
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -924,6 +925,69 @@ def test_held_loopback_port_lint_catches_an_explicit_close_before_reuse(tmp_path
     ]
 
 
+_EXPLICIT_BIND = "s = socket.socket()\ns.bind(('127.0.0.1', 0))\n"
+_CONTEXT_BIND = "with socket.socket() as s:\n    s.bind(('127.0.0.1', 0))\n"
+
+
+def _loopback_errors(tmp_path: Path, body: str) -> list[str]:
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_boot.py").write_text(
+        "import contextlib, socket\ndef test_boot():\n" + textwrap.indent(body, "    ") + "\n",
+        encoding="utf-8",
+    )
+    return inv.check_held_loopback_ports(tmp_path)
+
+
+@pytest.mark.parametrize("body", [
+    pytest.param(_EXPLICIT_BIND + "host, port = s.getsockname()\ns.close()\nboot(host, port)", id="tuple"),
+    pytest.param(_EXPLICIT_BIND + "host, port = s.getsockname()[:2]\ns.close()\nboot(port)", id="sliced-tuple"),
+    pytest.param(_EXPLICIT_BIND + "port: int = s.getsockname()[1]\ns.close()\nboot(port)", id="annotated"),
+    pytest.param(_EXPLICIT_BIND + "check(port := s.getsockname()[1])\ns.close()\nboot(port)", id="walrus"),
+    pytest.param(_EXPLICIT_BIND + "url = f'http://[::1]:{s.getsockname()[1]}'\ns.close()\nboot(url)", id="url"),
+    pytest.param(
+        _EXPLICIT_BIND + "port = s.getsockname()[1]\nurl = f'http://[::1]:{port}'\ns.close()\nboot(url)",
+        id="url-from-port",
+    ),
+    pytest.param(
+        "s = socket.socket()\ntry:\n    s.bind(('127.0.0.1', 0))\n    return s.getsockname()[1]\n"
+        "finally:\n    s.close()",
+        id="return-before-finally",
+    ),
+    pytest.param(_CONTEXT_BIND + "    host, port = s.getsockname()\nboot(port)", id="context-tuple"),
+    pytest.param(_CONTEXT_BIND + "    port: int = s.getsockname()[1]\nboot(port)", id="context-annotated"),
+    pytest.param(_CONTEXT_BIND + "    url = f'http://[::1]:{s.getsockname()[1]}'\nboot(url)", id="context-url"),
+    pytest.param(
+        _CONTEXT_BIND.replace("socket.socket()", "contextlib.closing(socket.socket())")
+        + "    port = s.getsockname()[1]\nboot(port)",
+        id="context-closing",
+    ),
+])
+def test_held_loopback_port_lint_catches_each_way_to_keep_a_released_port(tmp_path: Path, body: str) -> None:
+    errors = _loopback_errors(tmp_path, body)
+    assert len(errors) == 1
+    assert "hold the socket with tests.loopback.reserved_port() until the listener owns the port" in errors[0]
+
+
+@pytest.mark.parametrize("body", [
+    pytest.param(_EXPLICIT_BIND + "host, port = s.getsockname()\nboot(host, port)\ns.close()", id="held"),
+    pytest.param(
+        _EXPLICIT_BIND + "host, port = s.getsockname()\nother = socket.socket()\nother.bind(('127.0.0.1', 0))\n"
+        "other.close()\nboot(port)\ns.close()",
+        id="another-socket-closed",
+    ),
+    pytest.param(_EXPLICIT_BIND + "host, port = s.getsockname()\ns.close()\nboot(host)", id="host-only"),
+    pytest.param(_EXPLICIT_BIND + "body = fetch(s.getsockname())\ns.close()\ncheck(body)", id="client-result"),
+    pytest.param(
+        "s = socket.socket()\ntry:\n    s.bind(('127.0.0.1', 0))\n    return fetch(s.getsockname()[1])\n"
+        "finally:\n    s.close()",
+        id="client-result-before-finally",
+    ),
+])
+def test_held_loopback_port_lint_allows_a_port_used_while_held(tmp_path: Path, body: str) -> None:
+    assert _loopback_errors(tmp_path, body) == []
+
+
 def test_knowledge_scope_sql_is_written_once() -> None:
     assert inv.check_knowledge_scope_sql(ROOT) == []
 
@@ -962,6 +1026,20 @@ def _scope_sql_repo(tmp_path: Path, retrieval: str) -> list[str]:
     )
     (lib / "knowledge_retrieval.py").write_text(retrieval, encoding="utf-8")
     return inv.check_knowledge_scope_sql(tmp_path)
+
+
+def test_knowledge_scope_sql_lint_reports_a_module_level_copy_in_the_owner(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "knowledge_store.py").write_text(
+        "CLAUSE = \"scope_kind = 'project'\"\n"
+        "def scope_filter_clauses(project, query):\n"
+        "    return \"scope_kind = 'project'\"\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_knowledge_scope_sql(tmp_path)
+    assert len(errors) == 1
+    assert errors[0].startswith("lib/knowledge_store.py:1:")
 
 
 def test_knowledge_scope_sql_lint_ignores_spacing(tmp_path: Path) -> None:
