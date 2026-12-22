@@ -93,6 +93,7 @@ class BoundCandidate:
     profile_key: ProfileKey
     login: str = field(repr=False)
     scope_digest: str = field(repr=False)
+    observed_at: int
 
 
 @dataclass(frozen=True)
@@ -216,7 +217,7 @@ def _collect_login_bindings(
 
 def _collect_bindings(
     evidence: TrustedEvidence | None, key: ProfileKey, now: float, max_age: float, logins: dict[str, set[str]],
-) -> Sequence[LoginBinding] | Refusal:
+) -> tuple[int, Sequence[LoginBinding]] | Refusal:
     try:
         login_for = getattr(evidence, "login_for", None)
         bindings_for = getattr(evidence, "bindings_for", None)
@@ -265,7 +266,10 @@ def _collect_bindings(
             _collect_login_bindings(bindings_for, login, now, max_age, logins)
         return login_refusal
 
-    return _collect_login_bindings(bindings_for, records[0].login, now, max_age, logins)
+    bindings = _collect_login_bindings(bindings_for, records[0].login, now, max_age, logins)
+    if isinstance(bindings, Refusal):
+        return bindings
+    return min(item.observed_at for item in records), bindings
 
 
 def _candidate_scope(
@@ -299,12 +303,13 @@ def _bind_one(
     if not _finite(now) or not _finite(max_age) or max_age < 0:
         return Refusal("stale-binding")
     scope = _candidate_scope(candidate, request, target)
-    bindings = _collect_bindings(evidence, key, now, max_age, logins)
+    collected = _collect_bindings(evidence, key, now, max_age, logins)
     if isinstance(scope, Refusal):
         return scope
-    if isinstance(bindings, Refusal):
-        return bindings
+    if isinstance(collected, Refusal):
+        return collected
     snapshot, digest = scope
+    login_observed_at, bindings = collected
     if len({b.account for b in bindings}) != 1:
         return Refusal("ambiguous-alias")
     if bindings[0].account != candidate.account:
@@ -323,7 +328,8 @@ def _bind_one(
     pin = _pin_issue(request, proof.listing_by_name, target)
     if isinstance(pin, Refusal):
         return pin
-    return BoundCandidate(replace(candidate, proof=snapshot), key, bindings[0].login, digest)
+    observed_at = min(login_observed_at, *(item.observed_at for item in matching))
+    return BoundCandidate(replace(candidate, proof=snapshot), key, bindings[0].login, digest, observed_at)
 
 
 def bind(
@@ -357,8 +363,11 @@ def bind(
 
 @dataclass(frozen=True, repr=False)
 class SelectedScope:
+    """``login_observed_at`` is the oldest login or binding observation the selection relied on."""
+
     login_digest: str
     subscription_scope_digest: str
+    login_observed_at: int
 
 
 def _selected_scope(bound: BoundCandidate, launch: LaunchPlan) -> SelectedScope:
@@ -374,6 +383,7 @@ def _selected_scope(bound: BoundCandidate, launch: LaunchPlan) -> SelectedScope:
             {"base_ref": lane.base_ref, "subscription": proof}, repo=lane.repo,
             environment_name=lane.environment_name, model=lane.model,
         ),
+        bound.observed_at,
     )
 
 

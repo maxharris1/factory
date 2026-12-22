@@ -28,6 +28,7 @@ from lib.qa_runners.grok_cli_lifecycle import (
     CLI_COMMANDS,
     CLI_CURSOR_FLAG,
     CLI_FORMAT_ARGS,
+    CLI_HELP_ARGS,
     MAX_STATE_BYTES,
     SCHEMA_ACCOUNT_KEY,
     SCHEMA_LIST_NEXT_CURSOR_KEY,
@@ -40,10 +41,12 @@ from lib.qa_runners.grok_cli_lifecycle import (
     _locked_run_file,
     _lstat_regular,
     _open_dir_nofollow,
+    _parse_cloud_help,
     _read_state_bytes,
     _terminate_process,
     _thread_lock_for,
     _write_state_bytes,
+    assess_capability,
 )
 from lib.qa_runners.grok_cli_plan import (
     _API_KEY_OVERRIDE_RE,
@@ -1214,6 +1217,20 @@ class GrokCliSender:
     def probe_send_capabilities(self, plan: object, *, now: object = None) -> SendCapabilities:
         command = build_send(plan, self._config, now=time.time() if now is None else now)
         return probe_send_capabilities(command, self._config)
+
+    def probe_stop_command(self, plan: object, *, now: object = None) -> tuple[str, ...] | None:
+        """Return the unattended stop command the executable offers in this launch's own environment, or None.
+
+        It is the command ``GrokCliLifecycle`` would pick from the same help. It reads help only and stops nothing.
+        """
+        command = build_send(plan, self._config, now=time.time() if now is None else now)
+        status, raw = _run_bounded(
+            (self._config.cli_binary, *CLI_HELP_ARGS), command.cwd, command.env, b"", self._config
+        )
+        if status != "ok":
+            return None
+        assessment = assess_capability(_parse_cloud_help(raw.decode("utf-8", errors="replace")))
+        return assessment.stop_command if assessment.unattended_capable else None
 
     @contextmanager
     def _lane_session(

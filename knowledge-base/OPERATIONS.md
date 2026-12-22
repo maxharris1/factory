@@ -109,8 +109,17 @@ login, subscription, repository, base branch, environment, CLI, policy and
 model settings. Only the observation timestamp can change in a refreshed
 [subscription snapshot](../lib/qa_runners/grok_cli_accounts.py).
 The [two-revision tests](../tests/test_qa_grok_cli_revision.py) verify that
-the new plan receives no earlier pass, bill or evidence. The worker must still
-check for duplicate work on the new attempt. This check grants no live opt-in.
+the new plan receives no earlier pass, bill or evidence.
+
+The [transport](../lib/qa_runners/grok_cli.py) can submit that revision when its
+operator supplies the control and its authority separately. Lane, pull request
+and opt-in data never supply them. Just before the send it checks the control,
+login, subscription, quota and checkout again, and refuses if the authorization
+or any dated evidence expired during those checks. It also requires a complete
+listing without the new attempt. The installed CLI must still offer the exact
+cancellation command the control proved. A refused check leaves no receipt. A
+saved receipt is adopted or reconciled after a restart, never sent again. Without a control, the transport still needs
+proofs from the exact revision. This path grants no live opt-in.
 
 ## Claude QA account availability
 
