@@ -359,8 +359,8 @@ def revision_submission_gate(
 
     ``absence`` is B's own duplicate check and ``stop_command`` is what B's executable offers now; the control's
     never substitute for them. Saved receipts are ignored because B's submitting receipt already exists here and
-    would relax the spend cutoff for a new send. ``clock`` is read again after each group of slow reads, so an
-    authorization that expires during them refuses the send.
+    would relax the spend cutoff for a new send. ``clock`` is read once more after every slow read, and all dated
+    evidence must still hold at that time.
     """
     if type(control) is not RevisionControl:
         raise LaunchFailed("grok-transport-invalid-control")
@@ -393,6 +393,29 @@ def revision_submission_gate(
     )
     if not consumer.ready_for_launch_gate:
         raise LaunchFailed("grok-transport-consumer-gate-refused")
-    assert verification.authorization is not None
-    if clock() >= verification.authorization.expires_at:
-        raise LaunchFailed("grok-transport-qualification-expired")
+    code = _expiry_issue(current, opt_in, control.record, verification.authorization, now=clock())
+    if code is not None:
+        raise LaunchFailed(f"grok-transport-{code}")
+
+
+def _expiry_issue(
+    current: LaunchPreparation,
+    opt_in: ProductionOptIn,
+    record: ControlRecord,
+    auth: ControlAuthorization | None,
+    *,
+    now: int | float,
+) -> str | None:
+    """Recheck everything dated in an already qualified revision, without any external read."""
+    max_age = opt_in.max_age_seconds
+    if (
+        auth is None or not auth.issued_at <= now < auth.expires_at
+        or not 0 <= now - current.launch_plan.observed_at <= max_age
+    ):
+        return "qualification-expired"
+    if not 0 <= now - current.scope.login_observed_at <= max_age:
+        return "stale-binding"
+    verdict = verify_proof_bundle(
+        record.bundle, record.launch_plan, current.contract_decision, now=now, max_age_seconds=max_age
+    )
+    return None if verdict.first_missing_proof is None else "control-proof-refused"

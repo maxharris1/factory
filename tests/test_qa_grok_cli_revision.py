@@ -385,6 +385,73 @@ def test_authority_expiring_during_submission_reads_prevents_send(rig, monkeypat
     assert live["now"] == rig.authority.auth.expires_at - remaining
 
 
+def _date_control(rig, slot, when):
+    served = replace(rig.record.bundle.served_profile, started_at=when - 1)
+    if slot == "receipt":
+        served = replace(served, receipts=(replace(served.receipts[0], recorded_at=when),))
+    bundle = replace(rig.record.bundle, served_profile=served)
+    if slot != "receipt":
+        bundle = replace(bundle, **{slot: replace(getattr(bundle, slot), recorded_at=when)})
+    rig.record = replace(rig.record, bundle=bundle)
+    rig.control = replace(rig.control, record=rig.record)
+
+
+def _date_login(rig, table, when):
+    records = getattr(rig.opt_b.evidence, table)
+    for key, [record] in records.items():
+        records[key] = [replace(record, observed_at=when)]
+
+
+def _date_subscription(rig, _name, when):
+    [candidate] = rig.opt_b.candidates
+    candidate.proof["observed_at"] = when
+    rig.opt_b.evidence.enroll(candidate, "login-7439")
+
+
+@pytest.mark.parametrize("age", [_BOUND_MAX_AGE, _BOUND_MAX_AGE - 1], ids=["goes-stale", "still-fresh"])
+@pytest.mark.parametrize(
+    ("date", "name", "code"),
+    [
+        *(
+            pytest.param(_date_control, slot, "control-proof-refused", id=slot)
+            for slot in (
+                "billing", "served_profile", "receipt", "private_collection", "one_send_recovery",
+                "unattended_cancellation",
+            )
+        ),
+        pytest.param(_date_login, "logins", "stale-binding", id="login"),
+        pytest.param(_date_login, "bindings", "stale-binding", id="login-binding"),
+        pytest.param(_date_subscription, None, "qualification-expired", id="subscription"),
+    ],
+)
+def test_evidence_going_stale_during_the_authority_read_prevents_send(rig, monkeypatch, date, name, code, age):
+    live, reads = {"now": NOW}, []
+    monkeypatch.setattr(time, "time", lambda: live["now"])
+
+    def is_revoked(_qualification_id):
+        reads.append(live["now"])
+        if len(reads) == 2:
+            live["now"] += 1
+        return False
+
+    monkeypatch.setattr(rig.authority, "is_revoked", is_revoked)
+    date(rig, name, NOW - age)
+    transport = rig.transport(rig.opt_b, rig.control, lambda: live["now"])
+    if age < _BOUND_MAX_AGE:
+        assert transport.launch(rig.lane_b).agent_id == "run-b"
+        assert len(rig.cli.invocations()) == 1
+    else:
+        with pytest.raises(LaunchFailed, match=f"^grok-transport-{code}$") as info:
+            transport.launch(rig.lane_b)
+        assert not submission_uncertain(info.value)
+        assert rig.cli.invocations() == [] and _receipts(rig.work_root) == []
+    assert reads == [NOW, NOW] and live["now"] == NOW + 1
+    fresh_check = evaluate_revision(
+        rig.lane_b, rig.opt_b, now=live["now"], control=rig.record, authority=rig.authority, approval_policy_id=POLICY
+    )
+    assert isinstance(fresh_check, QualifiedRevision) is (age < _BOUND_MAX_AGE)
+
+
 _STOP_ROW = "  stop <id>  end a cloud task\n"
 _CANCEL_ROW = "  cancel <id>  end a cloud task\n"
 
