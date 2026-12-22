@@ -580,12 +580,16 @@ def test_the_qa_coordinator_is_a_collaborator_that_reaches_the_dispatcher_only_t
 
     signature = inspect.signature(QaCoordinator.__init__, eval_str=True)
     fields = list(signature.parameters.values())[1:]
-    assert [field.name for field in fields] == ["queue", "connect", "qa_diff", "qa_targets", "port", "qa_mix"]
-    assert [field.kind for field in fields] == [inspect.Parameter.KEYWORD_ONLY] * 6
+    assert [field.name for field in fields] == [
+        "queue", "connect", "qa_diff", "qa_targets", "port", "qa_mix", "qa_feature_map",
+    ]
+    assert [field.kind for field in fields] == [inspect.Parameter.KEYWORD_ONLY] * 7
     assert all(field.annotation is not inspect.Parameter.empty for field in fields)
     assert signature.parameters["port"].annotation is QaPort
     assert signature.parameters["qa_mix"].default is None
     assert dispatcher.qa.qa_mix is None
+    assert signature.parameters["qa_feature_map"].default is None
+    assert dispatcher.qa.qa_feature_map is None
 
     tree = ast.parse(Path(qa.__file__).read_text())
     classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}

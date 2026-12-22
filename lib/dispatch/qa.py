@@ -36,8 +36,9 @@ from lib.dispatch.types import Comment, QaDiff, QaTargets, RouteError, TrackedTi
 from lib.factory_md import QA_RUNNERS, QaConfig, QaMix
 from lib.feeder_gates import path_matches
 from lib.handoff import HandoffError, matching_head, parse_comment
-from lib.journeys import ID as JOURNEY_ID, Journey
+from lib.journeys import ID as JOURNEY_ID, FeatureMap, Journey, QaPlan
 from lib.markdown_items import MARKDOWN
+from lib.qa_lane_profiles import select_qa_lane
 from lib.qa_lane_progress import Attempt, LaunchFailureClass, Milestone, ProgressRecorder
 from lib.qa_evidence import MANIFEST_NAME, has_visual_evidence
 from lib.qa_mixed_policy import (
@@ -750,6 +751,52 @@ def _first_dispatch(connection: sqlite3.Connection, ticket: TrackedTicket) -> di
     return detail if isinstance(detail, dict) else {}
 
 
+@dataclass(frozen=True)
+class _FreshDispatch:
+    exploration: dict[str, object] | None
+    lane_policy: dict[str, str | bool] | None
+
+
+def _has_lane_policy(qa: QaConfig) -> bool:
+    return not (type(qa.lane_profiles) is tuple and not qa.lane_profiles)
+
+
+def _select_lane(
+    ticket: TrackedTicket,
+    qa: QaConfig,
+    run: Run,
+    live: LiveScenarios | None,
+    *,
+    feature_map: FeatureMap | None,
+    exploratory: bool,
+) -> dict[str, str | bool] | None:
+    if not _has_lane_policy(qa):
+        return None
+    from lib.evidence.criteria import issue_criteria
+    from lib.evidence.scenarios import from_plan
+
+    brief = ticket.brief_comment
+    plan = QaPlan.parse(brief.body) if brief is not None else None
+    trusted = brief is None or brief.edited_at is None
+    live_by_id = {scenario.id: scenario for scenario in live.scenarios} if live else {}
+    if plan is not None:
+        criteria = issue_criteria(ticket.issue_body)
+        planned = {scenario.id: scenario for scenario in from_plan(plan).scenarios}
+        trusted = (
+            trusted
+            and live is not None
+            and (criteria is None or plan.edited((item.id, item.text) for item in criteria) is None)
+            and all(
+                sid in planned and live_by_id.get(sid) in (planned[sid], replace(planned[sid], journeys=()))
+                for sid in run.scenario_ids
+            )
+        )
+    checks = [live_by_id[sid].criterion for sid in run.scenario_ids if sid in live_by_id]
+    return select_qa_lane(
+        qa, plan=plan, feature_map=feature_map, selected_checks=checks, trusted=trusted, exploratory=exploratory,
+    ).audit_record()
+
+
 def _exploration_request(
     ticket: TrackedTicket,
     qa: QaConfig,
@@ -775,7 +822,6 @@ def _exploration_request(
         return None
     from lib.evidence.criteria import issue_criteria
     from lib.evidence.scenarios import from_plan
-    from lib.journeys import QaPlan
 
     plan = QaPlan.parse(ticket.brief_comment.body)
     if plan is None or not plan.checks:
@@ -922,6 +968,10 @@ class QaMixSource(Protocol):
     def __call__(self, ticket: TrackedTicket) -> MixActivationInputs: ...
 
 
+class QaFeatureMapSource(Protocol):
+    def __call__(self, ticket: TrackedTicket) -> FeatureMap | None: ...
+
+
 def _opt_in(mix: QaMix) -> ProjectMixOptIn:
     return ProjectMixOptIn(
         enabled=True,
@@ -941,6 +991,7 @@ class QaCoordinator:
         qa_targets: QaTargets | None,
         port: QaPort,
         qa_mix: QaMixSource | None = None,
+        qa_feature_map: QaFeatureMapSource | None = None,
     ) -> None:
         self.queue = queue
         self.connect = connect
@@ -948,6 +999,7 @@ class QaCoordinator:
         self.qa_targets = qa_targets
         self.port = port
         self.qa_mix = qa_mix
+        self.qa_feature_map = qa_feature_map
 
     def enqueue(
         self,
@@ -1018,6 +1070,7 @@ class QaCoordinator:
             else ({}, ())
         )
         primary, assignment = self._primary(qa, ticket)
+        feature_map = self._feature_map(fresh) if isinstance(decision, Run) and _has_lane_policy(qa) else None
         generation = self.port._generation(ticket.repo, ticket.ticket_id)
         now = self.queue.now()
         with self.connect() as connection:
@@ -1040,14 +1093,27 @@ class QaCoordinator:
                 )
             else:
                 for runner, arm in _arms(qa, primary):
+                    exploration = _exploration_request(fresh, qa, decision, live, arm)
+                    lane_policy = _select_lane(
+                        fresh, qa, decision, live, feature_map=feature_map, exploratory=exploration is not None,
+                    )
                     self._queue_run(
                         connection, ticket, qa, comment, head, patch_id, review_round,
                         generation, decision, runner, arm, live, base_commit=base_commit,
                         targets=targets, visual_gaps=visual_gaps,
-                        exploration_ticket=fresh,
+                        fresh_dispatch=_FreshDispatch(exploration, lane_policy),
                         assignment=assignment if arm == "primary" else None,
                     )
             connection.commit()
+
+    def _feature_map(self, ticket: TrackedTicket) -> FeatureMap | None:
+        if self.qa_feature_map is None:
+            return None
+        try:
+            return self.qa_feature_map(ticket)
+        except Exception as exc:
+            self.port.record_poll_error(ticket.repo, ticket.ticket_id, f"qa-feature-map:{type(exc).__name__}")
+            return None
 
     def _primary(
         self, qa: QaConfig, ticket: TrackedTicket, connection: sqlite3.Connection | None = None
@@ -1150,6 +1216,7 @@ class QaCoordinator:
         targets: Mapping[str, dict] | None = None,
         visual_gaps: Sequence[dict] = (),
         exploration_ticket: TrackedTicket | None = None,
+        fresh_dispatch: _FreshDispatch | None = None,
         assignment: Mapping[str, object] | None = None,
         recovery: bool = False,
     ) -> Job:
@@ -1194,11 +1261,13 @@ class QaCoordinator:
             from lib.role_context import knowledge_record
 
             payload["knowledge"] = knowledge_record(knowledge)
-        if (
-            exploration := _exploration_request(
-                exploration_ticket or ticket, qa, run, live, arm
-            )
-        ) is not None:
+        if fresh_dispatch is None:
+            exploration = _exploration_request(exploration_ticket or ticket, qa, run, live, arm)
+        else:
+            exploration = fresh_dispatch.exploration
+            if fresh_dispatch.lane_policy is not None:
+                payload["lane_policy"] = fresh_dispatch.lane_policy
+        if exploration is not None:
             payload["exploration"] = exploration
         job = self.queue.enqueue_in_transaction(
             connection,
@@ -1263,7 +1332,6 @@ class QaCoordinator:
     def _live(self, ticket: TrackedTicket) -> LiveScenarios | None:
         from lib.evidence.criteria import issue_criteria
         from lib.evidence.scenarios import LiveScenarios, NotLive, qa_scenarios
-        from lib.journeys import QaPlan
 
         criteria = issue_criteria(ticket.issue_body)
         found = qa_scenarios(
