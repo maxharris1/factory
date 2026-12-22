@@ -9,6 +9,7 @@ from lib import wait
 from lib.queue import JobRequest, SQLiteJobQueue
 from lib.wait import IDLE_CLAIM_SECONDS, QueuedWork
 from lib.waiter import Waiter
+from tests.test_waiter_drain import draining_waiter
 
 
 @pytest.fixture
@@ -122,3 +123,33 @@ def test_orch_wait_skips_the_claim_while_nothing_is_queued(
     with pytest.raises(Done):
         wait.wait_for_job(queue, "claude", None, sleep=sleep)
     assert (claims, rests) == (["claude"] * 2, [wait.POLL_SECONDS] * 4)
+
+
+def test_a_draining_waiter_is_not_woken_by_the_jobs_it_leaves_queued(tmp_path: Path) -> None:
+    _, queue, spawn, waiter = draining_waiter(tmp_path, [])
+    waiter.drain.write_text("bbbbbbbbbbbb\n")
+    add(queue, "left")
+    stop = _Stop()
+    stop.is_set = lambda: len(stop.waits) == 3
+    waiter.serve(stop)
+    assert (stop.waits, spawn.calls) == ([wait.POLL_SECONDS] * 3, [])
+
+
+def test_jobs_seen_while_the_database_was_locked_do_not_count_as_new(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, queue, _, waiter = draining_waiter(tmp_path, [])
+    answers = iter([wait.Locked("busy"), None])
+
+    def claim(*_args, **_options):
+        answer = next(answers)
+        if answer is not None:
+            raise answer
+        return None
+
+    monkeypatch.setattr("lib.waiter.claim_once", claim)
+    add(queue, "one")
+    assert waiter.step() is None and waiter._locked == 1
+    add(queue, "two")
+    assert waiter.step() is None and waiter._locked == 0
+    assert not waiter._work.arrived()

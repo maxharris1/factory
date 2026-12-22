@@ -768,7 +768,7 @@ class Waiter:
         if self._draining():
             return None
         self._retry_waiting_gates()
-        if not self._locked and not self._work.claim_now():
+        if not self._work.claim_now() and not self._locked:
             return None
         try:
             claimed = claim_once(
@@ -1020,6 +1020,8 @@ class Waiter:
                 continue
             if self._locked:
                 stop.wait(lock_backoff(self._locked))
+            elif self._draining_for is not None:  # claims nothing, so new work must not wake it
+                stop.wait(poll)
             else:
                 self._rest(stop, poll)
         self._reap()
