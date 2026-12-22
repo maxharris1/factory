@@ -1587,11 +1587,6 @@ def _retire_pending_stuck_wakes(
         )
 
 
-def ensure_finished_index(connection: sqlite3.Connection) -> None:
-    """Serves the poller's once-a-second read of jobs that just finished."""
-    connection.execute("CREATE INDEX IF NOT EXISTS idx_jobs_finished_at ON jobs(finished_at)")
-
-
 def _ensure_job_events(connection: sqlite3.Connection) -> None:
     """The dispatcher's job_events table (lib/dispatcher.py), for a database
     `orch job done` reaches before any poll made it."""
@@ -1610,6 +1605,11 @@ def _ensure_job_events(connection: sqlite3.Connection) -> None:
         )
         """
     )
+
+
+def ensure_finished_index(connection: sqlite3.Connection) -> None:
+    """Serves the poller's once-a-second read of jobs that just finished."""
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_jobs_finished_at ON jobs(finished_at)")
 
 
 def refuse_cancelled(connection: sqlite3.Connection, job_id: str) -> None:
