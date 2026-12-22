@@ -1014,6 +1014,7 @@ class SQLiteJobQueue:
                     "CREATE INDEX IF NOT EXISTS idx_jobs_state_recipient ON jobs(state, recipient)"
                 )
                 connection.execute("CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at)")
+                connection.execute("CREATE INDEX IF NOT EXISTS idx_jobs_finished_at ON jobs(finished_at)")
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS idx_jobs_repo_ticket ON jobs(repo, ticket_id)"
                 )

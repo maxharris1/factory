@@ -70,7 +70,7 @@ from lib.wait import is_locked
 
 if TYPE_CHECKING:
     from lib.dispatcher import Dispatcher
-    from lib.poll_nudge import NudgeKey, NudgeReader
+    from lib.poll_nudge import FinishedReader, NudgeKey, NudgeReader
 
 
 class PollMixin:
@@ -209,9 +209,19 @@ class PollMixin:
         if self._cycle_failures:
             raise PollCycleFailed(failed)
 
-    def poll_nudged(self, source: PollSource, keys: Collection[tuple[str, str]]) -> None:
+    def poll_nudged(
+        self,
+        source: PollSource,
+        keys: Collection[tuple[str, str]],
+        finished: Collection[tuple[str, str]] = (),
+    ) -> None:
         """Fresh reads, because the source's per-cycle cache still holds the
-        pre-act ticket. Stopped tickets are read too: the act is what un-stops them."""
+        pre-act ticket. Stopped tickets are read too: the act is what un-stops them.
+
+        `finished` are the keys here only because a job of theirs is done. The
+        tracker can list comments a moment behind the job, so one whose handoff
+        comment is not on the read yet is left to the next full cycle.
+        """
         self._reset_cycle_state(source)
         tracked: list[TrackedTicket] = []
         with self._phase("tracked-read"):
@@ -224,16 +234,36 @@ class PollMixin:
                 except Exception as exc:
                     self.record_poll_exception(ref.repo, ref.ticket_id, exc, prefix="nudge:")
                     continue
-                if ticket is not None:
-                    tracked.append(ticket)
+                if ticket is None:
+                    continue
+                if (ref.repo.lower(), ref.ticket_id) in finished and not self._handoffs_listed(ticket, read_at):
+                    continue
+                tracked.append(ticket)
             self._settle_reads(refs, tracked, read_at)
         try:
             with self._phase("process"):
                 self._process_tickets(tracked)
             with self._phase("linear-moves"):
                 self.linear_states.apply_moves(only=self._polled)
+            if finished:
+                with self._phase("verify-handoffs"):
+                    self._verify_ticket_handoffs(
+                        {key: ticket for key, ticket in self._polled.items() if key in finished}, read_at
+                    )
         finally:
             self._read_started = None
+
+    def _handoffs_listed(self, ticket: TrackedTicket, read_at: float) -> bool:
+        listed = {comment.id for comment in ticket.comments}
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT handoff_comment_id FROM jobs
+                WHERE lower(repo) = ? AND ticket_id = ? AND {_UNVERIFIED_HANDOFF}
+                """,
+                (ticket.repo.lower(), ticket.ticket_id, read_at),
+            ).fetchall()
+        return all(row["handoff_comment_id"] in listed for row in rows)
 
     def _reset_cycle_state(self, source: PollSource) -> None:
         self._polled = {}
@@ -356,15 +386,7 @@ class PollMixin:
         ticket that left the poll loop (shipped, abandoned) is read here,
         newest job first, only while it has a job to verify.
         """
-        with self._connect() as connection:
-            parked = {
-                (str(row["repo"]), str(row["ticket_id"]))
-                for row in connection.execute(
-                    "SELECT repo, ticket_id FROM ticket_state WHERE workflow_state = ?",
-                    (HANDED_OFF_EXTERNALLY,),
-                )
-            }
-        tickets = {key: ticket for key, ticket in self._polled.items() if key not in parked}
+        tickets = dict(self._polled)
         unread = self._unpolled_handoff_refs(read_from)
         if unread:
             try:
@@ -373,7 +395,22 @@ class PollMixin:
             except Exception as exc:
                 self.record_poll_error("verify", "-", type(exc).__name__)
                 self._cycle_failures.append(f"verify: {type(exc).__name__}")
+        self._verify_ticket_handoffs(tickets, read_from)
+
+    def _verify_ticket_handoffs(
+        self, tickets: Mapping[tuple[str, str], TrackedTicket], read_from: float
+    ) -> None:
+        with self._connect() as connection:
+            parked = {
+                (str(row["repo"]), str(row["ticket_id"]))
+                for row in connection.execute(
+                    "SELECT repo, ticket_id FROM ticket_state WHERE workflow_state = ?",
+                    (HANDED_OFF_EXTERNALLY,),
+                )
+            }
         for (repo, ticket_id), ticket in tickets.items():
+            if (repo, ticket_id) in parked:
+                continue
             with self._connect() as connection:
                 rows = connection.execute(
                     f"""
@@ -998,11 +1035,13 @@ class PollLoop:
         sleep: Callable[..., None] | None = None,
         interval_seconds: float | None = None,
         nudges: NudgeReader | None = None,
+        finished: FinishedReader | None = None,
     ):
         self.dispatcher = dispatcher
         self.source = source
         self.sleep = sleep_on_either_clock if sleep is None else sleep
         self.nudges = nudges
+        self.finished = finished
         if interval_seconds is None:
             # orch.yml poll_seconds (30 or 60) when the source carries it.
             config = getattr(source, "config", None)
@@ -1073,17 +1112,23 @@ class PollLoop:
                 asked = paced.interval_seconds
                 if paced.reason != "normal":
                     print(f"orch poll: pacing {paced.reason}, next cycle in {asked:g}s", flush=True)
-            if self.nudges is None:
+            if self.nudges is None and self.finished is None:
                 self.sleep(asked)
             else:
-                self._rest(self.nudges, asked, after_poll)
+                self._rest(asked, after_poll)
 
-    def _rest(self, reader: NudgeReader, seconds: float, after_poll: Callable[[], None] | None) -> None:
+    def _rest(self, seconds: float, after_poll: Callable[[], None] | None) -> None:
+        """Sleep, but re-read a ticket at once when the dashboard acts on it or
+        a job of its finishes. What finished during the cycle is read first."""
         deadline = time.monotonic() + seconds
         pending: list[NudgeKey] = []
+        acted: set[NudgeKey] = set()
 
         def woken() -> bool:
-            pending.extend(key for key in reader.take() if key not in pending)
+            acts = () if self.nudges is None else self.nudges.take()
+            done = () if self.finished is None else self.finished.take()
+            acted.update(acts)
+            pending.extend(key for key in dict.fromkeys((*acts, *done)) if key not in pending)
             return bool(pending)
 
         while (left := deadline - time.monotonic()) > 0:
@@ -1093,8 +1138,13 @@ class PollLoop:
                     return
             keys, pending[:] = pending[:NUDGE_KEYS], pending[NUDGE_KEYS:]
             print(f"orch poll: nudge re-read {', '.join(f'{repo}#{ticket}' for repo, ticket in keys)}", flush=True)
+            finished = frozenset(keys) - acted
+            acted.difference_update(keys)
             try:
-                self.dispatcher.poll_nudged(self.source, keys)
+                if finished:
+                    self.dispatcher.poll_nudged(self.source, keys, finished)
+                else:
+                    self.dispatcher.poll_nudged(self.source, keys)
             except Exception as exc:
                 self.dispatcher.record_poll_exception("nudge", "-", exc)
             if after_poll is not None:
