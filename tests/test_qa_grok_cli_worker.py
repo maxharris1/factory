@@ -13,7 +13,9 @@ from typing import Any
 
 import pytest
 
-from lib.qa_runners import Lane, Launched, LaunchFailed, RunnerOutage, registered, submission_uncertain
+from lib import qa_runners
+from lib.machines_yml import MachinesConfig
+from lib.qa_runners import AgentInfo, Lane, Launched, LaunchFailed, RunnerOutage, registered, submission_uncertain
 from lib.qa_runners.grok_cli import (
     FIRST_MISSING_PROOF_ORDER,
     READINESS_REFUSAL_CODES,
@@ -57,7 +59,9 @@ from lib.qa_runners.grok_cli_contract import (
     synthetic_compatible_contract_inputs,
 )
 from lib.qa_runners.grok_cli_help import capability_matrix_from_help
-from lib.qa_runners.grok_cli_lifecycle import GrokCliLifecycle, RequestedProfile
+from lib.qa_runners.grok_cli_lifecycle import (
+    AttendedStopReceipt, BoundRun, GrokCliLifecycle, PersistedRunState, RequestedProfile,
+)
 from lib.qa_runners.grok_cli_plan import PROVIDER, CheckoutSpec, ChildProfile, LaunchPlan, PinRequest, Refusal
 from lib.qa_runners.grok_cli_records import AttemptBinding, DownstreamClaims, TrustedProfile
 from lib.qa_runners.grok_cli_send import GrokCliSender
@@ -66,7 +70,9 @@ from lib.qa_runners.pool import AccountState
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 from tests.test_qa_grok_cli_accounts import Evidence, _candidate, _reader
 from tests.test_qa_grok_cli_help import CLAP_CLOUD_HELP, CLAP_GET_HELP, CLAP_LIST_HELP, CLAP_SEND_HELP
-from tests.test_qa_grok_cli_lifecycle import AGENT_ID, _raw
+from tests.test_qa_grok_cli_lifecycle import (
+    AGENT_ID, STOP_HELP, _argvs, _item, _j, _make_lifecycle, _page, _raw, _stop_scenario,
+)
 from tests.test_qa_grok_cli_observer import BOUND
 from tests.test_qa_grok_cli_observer import _reader as _bound_reader
 from tests.test_qa_grok_cli_plan import ACCOUNT, NOW, _proof, _row
@@ -1843,12 +1849,14 @@ def test_sender_revision_gate_receipt_first(
 @pytest.fixture
 def transport(
     fake_cli: _FakeCli, work_root: Path, no_rest: None, monkeypatch: pytest.MonkeyPatch
-) -> Callable[[ProductionOptIn], GrokCliTransport]:
+) -> Callable[..., GrokCliTransport]:
     monkeypatch.setattr(time, "time", lambda: NOW)
     fake_cli.configure({"help": _LIVE_HELP, "stdout": json.dumps(_SEND_REPLY)})
 
-    def build(opt_in: ProductionOptIn) -> GrokCliTransport:
-        return GrokCliTransport(opt_in, GrokCliSender(_config(fake_cli.binary, work_root)), clock=lambda: NOW)
+    def build(opt_in: ProductionOptIn, lifecycle: GrokCliLifecycle | None = None) -> GrokCliTransport:
+        return GrokCliTransport(
+            opt_in, GrokCliSender(_config(fake_cli.binary, work_root)), lifecycle=lifecycle, clock=lambda: NOW
+        )
 
     return build
 
@@ -1930,10 +1938,14 @@ def test_transport_rejects_mismatched_receipt(
     assert (fake_cli.probes(), fake_cli.invocations()) == calls and fake_cli.reads() == []
 
 
+@pytest.mark.parametrize("with_lifecycle", [False, True])
 def test_transport_preserves_submitting_receipt_and_reconciles_once(
-    ready: Any, transport: Any, fake_cli: _FakeCli, work_root: Path
+    ready: Any, transport: Any, fake_cli: _FakeCli, work_root: Path, tmp_path: Path, with_lifecycle: bool
 ) -> None:
     lane, opt_in = ready()
+    lifecycle = None
+    if with_lifecycle:
+        lifecycle, _, _ = _make_lifecycle(tmp_path, {}, bind=False, work_root=work_root)
 
     def refuse_uncertain(act: Any, code: str) -> None:
         with pytest.raises(RunnerOutage, match=f"^{code}$") as info:
@@ -1942,8 +1954,8 @@ def test_transport_preserves_submitting_receipt_and_reconciles_once(
         assert _receipt_state(work_root) == "submitting"
 
     fake_cli.configure({"help": _LIVE_HELP, "exit_code": 1})
-    refuse_uncertain(transport(opt_in).launch, "grok-send-cli-failed")
-    refuse_uncertain(transport(opt_in).launch, "grok-send-submission-unresolved")
+    refuse_uncertain(transport(opt_in, lifecycle).launch, "grok-send-cli-failed")
+    refuse_uncertain(transport(opt_in, lifecycle).launch, "grok-send-submission-unresolved")
     assert len(fake_cli.probes()) == 1
 
     run = {
@@ -1959,17 +1971,22 @@ def test_transport_preserves_submitting_receipt_and_reconciles_once(
 
     unproved = replace(opt_in, proof_bundle=None)
     listed()
-    refuse_uncertain(transport(unproved).reconcile, "grok-send-reconcile-not-listed")
+    refuse_uncertain(transport(unproved, lifecycle).reconcile, "grok-send-reconcile-not-listed")
     listed(run, {**run, "id": "run-other"})
-    refuse_uncertain(transport(unproved).reconcile, "grok-send-reconcile-ambiguous")
+    refuse_uncertain(transport(unproved, lifecycle).reconcile, "grok-send-reconcile-ambiguous")
+    if lifecycle is not None:
+        assert lifecycle.load_state(run["id"]) is None
     listed(run)
     reads = len(fake_cli.reads())
     with pytest.raises(LaunchFailed, match="^grok-transport-opt-in-disabled$"):
         transport(replace(opt_in, enabled=False)).reconcile(lane)
     assert _receipt_state(work_root) == "submitting" and len(fake_cli.reads()) == reads
 
-    adopted = transport(unproved).reconcile(lane)
+    adopted = transport(unproved, lifecycle).reconcile(lane)
     assert adopted == Launched(agent_id=run["id"], url=run["url"]) and adopted.adopted is True
+    if lifecycle is not None:
+        bound = BoundRun(run["id"], run["id"], ACCOUNT, RequestedProfile(lane.model))
+        assert lifecycle.load_state(run["id"]) == PersistedRunState(bound)
     [path] = _receipts(work_root)
     receipt = json.loads(path.read_bytes())
     assert (receipt["state"], receipt["agent_id"], receipt["reconciled"]) == ("launched", run["id"], True)
@@ -2140,6 +2157,172 @@ def test_transport_recovers_on_the_receipt_account_after_load_changes(
 _POPEN_WITHOUT_SENDER_GUARD = subprocess.Popen
 _SIGNED_IN = (0, b'{"status": "authenticated", "isAuthenticated": true}')
 _SIGNED_OUT = (0, b'{"status": "unauthenticated", "isAuthenticated": false}')
+
+
+def test_transport_rejects_invalid_binding_before_send(
+    ready: Any, transport: Any, tmp_path: Path, work_root: Path, fake_cli: _FakeCli
+) -> None:
+    lane, opt_in = ready(model_params=(("effort", "extra"),), proof=_proof(listing=[_row(efforts=["extra"])]))
+    lifecycle, _, _ = _make_lifecycle(tmp_path, {}, bind=False, work_root=work_root)
+    runner = transport(opt_in, lifecycle)
+    for act in (runner.launch, runner.reconcile):
+        with pytest.raises(LaunchFailed, match="^grok-transport-invalid-binding$"):
+            act(lane)
+    assert _cli_calls(fake_cli) == (0, 0, 0) and _receipts(work_root) == []
+
+
+def test_transport_recovers_after_binding_write_failure(
+    ready: Any, transport: Any, tmp_path: Path, work_root: Path, fake_cli: _FakeCli
+) -> None:
+    lane, opt_in = ready()
+    lifecycle, _, _ = _make_lifecycle(tmp_path, {}, bind=False, work_root=work_root)
+    runner = transport(opt_in, lifecycle)
+    blocked = work_root / "runs"
+    blocked.touch()
+    with pytest.raises(RunnerOutage) as exc:
+        runner.launch(lane)
+    assert submission_uncertain(exc.value) and _receipt_state(work_root) == "launched"
+    assert runner.describe(_SEND_REPLY["id"]) == AgentInfo("unknown", f"grok-cli-{opt_in.cli_version}")
+    blocked.unlink()
+    adopted = runner.launch(lane)
+    assert adopted.adopted is True and lifecycle.load_state(adopted.agent_id) is not None
+    assert len(fake_cli.invocations()) == 1
+
+
+def test_transport_stop_never_reports_unconfirmed_end(
+    ready: Any, transport: Any, tmp_path: Path, work_root: Path, fake_cli: _FakeCli, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane, opt_in = ready(model_params=_PINNED_PARAMS)
+    agent = _SEND_REPLY["id"]
+    lifecycle, log, _ = _make_lifecycle(tmp_path, {"help": _raw(CLAP_CLOUD_HELP)}, bind=False, work_root=work_root)
+    runner = transport(opt_in, lifecycle)
+    assert runner.launch(lane).agent_id == agent
+    expected = BoundRun(agent, agent, ACCOUNT, RequestedProfile(lane.model, "high"))
+    assert lifecycle.load_state(agent) == PersistedRunState(expected)
+
+    monkeypatch.setattr(subprocess, "Popen", _POPEN_WITHOUT_SENDER_GUARD)
+    for receipt in (None, AttendedStopReceipt(agent, ACCOUNT, True)):
+        with pytest.raises(LaunchFailed, match="^unattended-stop-refused: "):
+            runner.stop(agent, attended_receipt=receipt)
+        refused = lifecycle.load_state(agent)
+        assert refused and refused.stop and refused.stop.status == "refused"
+        assert runner.status(agent) == "running"
+    with pytest.raises(LaunchFailed, match="^grok-transport-ping-refused: "):
+        runner.ping()
+    assert _argvs(log) == [["cloud", "--help"]] * 3
+
+    def observation(status: str) -> dict[str, Any]:
+        row = _item(agent, ACCOUNT, status, machine="worker-1", cli_version="1.4.0")
+        return {"get": _j(row), "list": _j(_page([row]))}
+
+    active = observation("running")
+    scenario = _stop_scenario(
+        [active, active, active, observation("stopped")],
+        stop=_j({"id": agent, "account": ACCOUNT, "acknowledged": True}),
+    )
+    lifecycle, _, _ = _make_lifecycle(tmp_path, scenario, bind=False, work_root=work_root)
+    runner = transport(opt_in, lifecycle)
+    with pytest.raises(RunnerOutage, match="^stop-unconfirmed: unbound-run$"):
+        runner.stop("missing")
+    with pytest.raises(RunnerOutage, match="^stop-unconfirmed: acknowledged-still-active$"):
+        runner.stop(agent)
+    saved = lifecycle.load_state(agent)
+    assert saved and saved.stop and saved.stop.status == "unconfirmed"
+    assert saved.observation and saved.observation.state == "active"
+    assert runner.status(agent) == "running"
+    for adopt in (runner.launch, runner.reconcile):
+        assert adopt(lane).adopted is True
+        assert lifecycle.load_state(agent) == saved
+    assert len(fake_cli.invocations()) == 1
+
+    disabled = transport(replace(opt_in, enabled=False), lifecycle)
+    assert disabled.stop(agent) is None
+    confirmed = lifecycle.load_state(agent)
+    assert confirmed and confirmed.stop and confirmed.stop.status == "confirmed"
+    restarted, _, _ = _make_lifecycle(tmp_path, {}, bind=False, work_root=work_root)
+    fresh = transport(opt_in, restarted)
+    assert fresh.describe(agent) == AgentInfo("worker-1", "grok-cli-1.4.0")
+    assert fresh.status(agent) == "running"
+
+
+def test_transport_validates_stop_and_ping_before_cli(
+    ready: Any, transport: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane, opt_in = ready()
+    monkeypatch.setattr(subprocess, "Popen", _POPEN_WITHOUT_SENDER_GUARD)
+    lifecycle, log, _ = _make_lifecycle(tmp_path, {"help": _raw(STOP_HELP)}, bind=False)
+    version = f"grok-cli-{opt_in.cli_version}"
+    bare = transport(opt_in)
+    assert bare.describe(AGENT_ID) == AgentInfo("unknown", version)
+    with pytest.raises(LaunchFailed, match="^grok-transport-stop-unconfigured$"):
+        bare.stop(AGENT_ID)
+    with pytest.raises(LaunchFailed, match="^grok-transport-stop-unconfigured$"):
+        bare.ping()
+    assert bare.status(AGENT_ID) == "running"
+    runner = transport(opt_in, lifecycle)
+    for bad in (" ", None, 7):
+        with pytest.raises(LaunchFailed, match="^grok-transport-invalid-agent-id$"):
+            runner.stop(bad)
+        assert runner.describe(bad) == AgentInfo("unknown", version)
+    with pytest.raises(LaunchFailed, match="^grok-transport-config$"):
+        runner.stop(AGENT_ID, attended_receipt=True)
+    for invalid, code in (
+        (None, "invalid-opt-in"),
+        (replace(opt_in, approved_models=frozenset()), "missing-pin"),
+        (replace(opt_in, operator_pin=PinRequest("auto")), "auto"),
+    ):
+        with pytest.raises(LaunchFailed, match=f"^grok-transport-{code}$"):
+            transport(invalid, lifecycle).ping()
+    assert not log.exists()
+    assert runner.ping() == version
+    assert transport(replace(opt_in, operator_pin=PinRequest(lane.model)), lifecycle).ping() == version
+    assert _argvs(log) == [["cloud", "--help"]] * 2
+
+
+def test_for_host_factory_builds_transport_without_enabling(
+    ready: Any, tmp_path: Path, work_root: Path, fake_cli: _FakeCli, no_rest: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane, opt_in = ready()
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    fake_cli.configure({"help": _LIVE_HELP, "stdout": json.dumps(_SEND_REPLY)})
+    sender = GrokCliSender(_config(fake_cli.binary, work_root))
+    lifecycle, log, _ = _make_lifecycle(tmp_path, {}, bind=False, work_root=work_root)
+    machines = MachinesConfig()
+    invalid_reader: Any = object()
+    with pytest.raises(LaunchFailed, match="^grok-transport-config$"):
+        grok_cli.for_host_factory(opt_in, sender, clock=invalid_reader)
+    for refused, code in (
+        (replace(opt_in, enabled=False), "opt-in-disabled"),
+        (_with_2_0_25_help(opt_in, _clap_help()), "contract-unverified"),
+    ):
+        build = grok_cli.for_host_factory(refused, sender, lifecycle=lifecycle, clock=lambda: NOW)
+        blocked = build(machines, None)
+        with pytest.raises(LaunchFailed, match=f"^grok-transport-{code}$"):
+            blocked.launch(lane)
+        with pytest.raises(LaunchFailed, match=f"^grok-transport-{code}$"):
+            blocked.ping()
+    assert not log.exists()
+    state, login = AccountState(paused=True), _SIGNED_OUT
+    factory = grok_cli.for_host_factory(
+        opt_in, sender, lifecycle=lifecycle, read_status=lambda key: login, clock=lambda: NOW
+    )
+    with pytest.raises(LaunchFailed, match="^grok-transport-config$"):
+        factory(machines, invalid_reader)
+    assert "grok-cli" not in registered() and "grok-cli" not in qa_runners._FOR_HOST
+    monkeypatch.setitem(qa_runners._FOR_HOST, "grok-cli", factory)
+    runner = qa_runners.create_for_host("grok-cli", machines, lambda accounts: {ACCOUNT: state})
+    assert isinstance(runner, GrokCliTransport)
+    with pytest.raises(LaunchFailed, match="^grok-transport-paused$"):
+        runner.launch(lane)
+    state = AccountState()
+    with pytest.raises(LaunchFailed, match="^grok-transport-signed-out$"):
+        runner.launch(lane)
+    assert _cli_calls(fake_cli) == (0, 0, 0)
+    login = _SIGNED_IN
+    agent = runner.launch(lane).agent_id
+    bound = BoundRun(agent, agent, ACCOUNT, RequestedProfile(lane.model))
+    assert lifecycle.load_state(agent) == PersistedRunState(bound)
+    assert len(fake_cli.invocations()) == 1 and "grok-cli" not in registered()
 
 
 class _Observed:
