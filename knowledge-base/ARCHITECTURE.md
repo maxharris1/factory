@@ -184,6 +184,15 @@ At [fresh QA dispatch](../lib/dispatch/qa.py), projects with lane profiles store
 `qa-lane-audit/v1` record in `jobs.detail["lane_policy"]` for each arm, including
 default fallbacks. [Dispatch tests](../tests/test_qa_lane_selection.py) verify that
 projects without profiles omit the field and keep their existing runner assignments.
+Retries, resumes, reruns and primary recovery retain a variant only when the
+saved policy and scope still match. Otherwise they use the full default lane.
+Before carrying a same-patch pass or an untouched baseline, dispatch follows
+the carry chain to the job that ran. It checks each targeted `Verified` row
+against its reporting job in the same way. Under the same policy, the default
+lane covers any selection and a variant covers only itself. A readable job
+that never recorded a policy covers only the default lane. An invalid record,
+missing policy sidecar or unresolved job covers neither
+([continuity and reuse tests](../tests/test_qa_lane_selection.py)).
 
 With `qa.allocation`, [the runner policy](../lib/qa_runner_policy.py) selects one
 primary per repository and ticket. Dispatch stores the original draw in
