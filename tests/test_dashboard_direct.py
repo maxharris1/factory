@@ -834,3 +834,50 @@ def test_a_rollup_is_kept_for_a_minute_and_for_its_key_only() -> None:
     assert ask("v1", 160.0) == 1
     assert ask("v2", 161.0) == 2
     assert ask("v2", 150.0) == 3  # the clock went back
+
+
+def test_a_newly_recorded_ship_is_in_the_next_builds_outcomes(tmp_path: Path, fixed_uptime: None) -> None:
+    where = state(tmp_path)
+    cache = dashboard.BuildCache()
+
+    def collect(now: float, cache: dashboard.BuildCache | None) -> dict:
+        return dashboard_cli.collect(
+            where.db, now=now, log=where.log, evals_dir=where.evals, refresh_seconds=20, cache=cache,
+        )
+
+    before = collect(NOW, cache)["measures"]
+    with contextlib.closing(sqlite3.connect(where.db)) as connection:
+        columns = [row[1] for row in connection.execute("PRAGMA table_info(ticket_transitions)")]
+        values = {"repo": "acme/new", "ticket_id": "77", "to_state": "merged", "at": NOW - 8 * 86400, "source": "test"}
+        used = [name for name in columns if name in values]
+        connection.execute(
+            f"INSERT INTO ticket_transitions ({', '.join(used)}) VALUES ({', '.join('?' * len(used))})",
+            [values[name] for name in used],
+        )
+        connection.commit()
+    after = collect(NOW + 1, cache)["measures"]
+    assert after == collect(NOW + 1, None)["measures"]
+    held = [measures["shipped_hold"]["last_7_days"]["tickets"] for measures in (before, after)]
+    assert held[1] == held[0] + 1
+
+
+def test_the_harness_week_starts_where_its_kept_rows_start(tmp_path: Path, fixed_uptime: None) -> None:
+    where = state(tmp_path)
+    cache = dashboard.BuildCache()
+    since = [
+        dashboard_cli.collect(
+            where.db, now=now, log=where.log, evals_dir=where.evals, refresh_seconds=20, cache=cache,
+        )["harness_report"]["last_7_days"]["since"]
+        for now in (NOW, NOW + 59, NOW + 60)
+    ]
+    week = dashboard.HARNESS_REPORT_WINDOW
+    assert since == [NOW - week, NOW - week, NOW + 60 - week]
+
+
+def test_tickets_json_refuses_a_layout_it_cannot_join(monkeypatch: pytest.MonkeyPatch) -> None:
+    texts = dashboard.BuildCache().record_texts({"a": {"title": "one"}})
+    snapshot = {"generated_at_epoch": NOW, dashboard.RECORDS: texts}
+    assert json.loads(dashboard.tickets_json(snapshot))["tickets"] == {"a": {"title": "one"}}
+    monkeypatch.setattr(dashboard, "_compact_json", lambda *_: '{"tickets":{},"z":1}\n')
+    with pytest.raises(dashboard.DashboardError):
+        dashboard.tickets_json(snapshot)

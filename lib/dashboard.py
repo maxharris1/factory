@@ -984,16 +984,17 @@ def collect_snapshot(
         mix = routing_settings.mix(connection)
         version = "defaults" if mix["version"] is None else mix["version"]
 
-        def harness_windows() -> list[list[harness_report.Row]]:
-            return harness_report.windowed(
+        def harness_windows() -> tuple[float, list[list[harness_report.Row]]]:
+            since = now - HARNESS_REPORT_WINDOW
+            return since, harness_report.windowed(
                 connection,
                 [
-                    harness_report.Window(since=now - HARNESS_REPORT_WINDOW),
+                    harness_report.Window(since=since),
                     harness_report.Window(since=mix["saved_at"], mix=version),
                 ],
             )
 
-        week, current = (
+        week_since, (week, current) = (
             harness_windows()
             if cache is None
             else cache.rollup("harness report", (version, mix["saved_at"]), now, harness_windows)
@@ -1005,7 +1006,7 @@ def collect_snapshot(
             connection,
             now,
             total_slots=total_slots or None,
-            reuse=None if cache is None else lambda compute: cache.rollup("outcomes", None, now, compute),
+            reuse=None if cache is None else lambda ships, compute: cache.rollup("outcomes", ships, now, compute),
         )
         open_faults = fault_wake.read_open_faults(connection, lambda: self_deploy.own_repo(ROOT))
         knowledge = dashboard_knowledge.ticket_knowledge(
@@ -1162,7 +1163,7 @@ def collect_snapshot(
         "mix": mix,
         "harness_report": {
             "last_7_days": {
-                "since": now - HARNESS_REPORT_WINDOW,
+                "since": week_since,
                 "rows": [harness_report.as_json(row) for row in week],
             },
             "since_mix": {
@@ -4223,7 +4224,10 @@ def tickets_json(snapshot: dict) -> str:
     records = snapshot.get(RECORDS, {})
     if not isinstance(records, RecordTexts):
         return _compact_json(TICKETS_SCHEMA, snapshot, records)
-    head = _compact_json(TICKETS_SCHEMA, snapshot, {}).removesuffix("{}}\n")
+    empty = _compact_json(TICKETS_SCHEMA, snapshot, {})
+    head = empty.removesuffix("{}}\n")
+    if head == empty:
+        raise DashboardError("tickets.json must end with its tickets")
     tickets = ",".join(f"{_compact(name)}:{records[name]}" for name in sorted(records))
     return f"{head}{{{tickets}}}}}\n"
 

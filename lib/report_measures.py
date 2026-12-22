@@ -57,9 +57,10 @@ def measures(
     now: float,
     *,
     total_slots: int | None = None,
-    reuse: Callable[[Callable[[], list[post_ship.Outcome]]], list[post_ship.Outcome]] | None = None,
+    reuse: Callable[[object, Callable[[], list[post_ship.Outcome]]], list[post_ship.Outcome]] | None = None,
 ) -> dict[str, object]:
-    """`reuse` may answer the post-ship outcomes, most of the work here, from an earlier call."""
+    """`reuse` may answer the post-ship outcomes, most of the work here, from an earlier call with
+    the same ships."""
     epoch.register(connection)
     schema = snapshot_schema(connection)
     moves = ticket_moves(connection, schema)
@@ -85,7 +86,7 @@ def measures(
     def shipped() -> list[post_ship.Outcome]:
         return post_ship.outcomes(connection, schema, ships)
 
-    outcomes = shipped() if reuse is None else reuse(shipped)
+    outcomes = shipped() if reuse is None else reuse(ships, shipped)
     shipped_hold = {
         name: post_ship.hold_window(outcomes, untimed, now - span, now) for name, span in WINDOWS
     }

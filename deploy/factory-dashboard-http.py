@@ -4926,7 +4926,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             return
         if path in JSON_READS:
             headers = {**SECURITY_HEADERS, "Vary": "Accept-Encoding"}
-            if accepts_gzip(self.headers.get("Accept-Encoding") or ""):
+            if accepts_gzip(",".join(self.headers.get_all("Accept-Encoding") or ())):
                 data = self.server.packed.read(name, data)  # type: ignore[attr-defined]
                 headers["Content-Encoding"] = "gzip"
             self._send(200, data, CONTENT_TYPES[name], body=body, headers=headers)
@@ -5024,26 +5024,47 @@ SIGNIN_ROUTES = {
 def accepts_gzip(header: str) -> bool:
     for part in header.lower().split(","):
         coding, *parameters = (piece.strip() for piece in part.split(";"))
-        if coding == "gzip":
+        if coding in ("gzip", "x-gzip"):
             return not any(re.fullmatch(r"q\s*=\s*0(\.0*)?", piece) for piece in parameters)
     return False
 
 
+PACKED_IDLE_SECONDS = 30.0
+
+
+class _Packed:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.asked = 0.0
+        self.data: bytes | None = None
+        self.packed = b""
+
+
 class PackedReads:
     """The gzip form of each JSON read, made when first asked for and kept until
-    the body changes. Only JSON is packed: a page may carry session state, and
-    a compressed secret can be guessed from response sizes."""
+    the body changes or nobody has asked for PACKED_IDLE_SECONDS, so a body the
+    snapshot has replaced is let go. Each name packs under its own lock: a large
+    one never holds up another. Only JSON is packed: a page may carry session
+    state, and a compressed secret can be guessed from response sizes."""
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
         self._lock = threading.Lock()
-        self._held: dict[str, tuple[bytes, bytes]] = {}
+        self._held: dict[str, _Packed] = {}
 
     def read(self, name: str, data: bytes) -> bytes:
         with self._lock:
-            held = self._held.get(name)
-            if held is None or held[0] != data:
-                held = self._held[name] = (data, gzip.compress(data, compresslevel=1, mtime=0))
-            return held[1]
+            now = self._clock()
+            self._held = {
+                key: item for key, item in self._held.items() if now - item.asked < PACKED_IDLE_SECONDS
+            }
+            entry = self._held.setdefault(name, _Packed())
+            entry.asked = now
+        with entry.lock:
+            if entry.data != data:
+                entry.packed = gzip.compress(data, compresslevel=1, mtime=0)
+                entry.data = data
+            return entry.packed
 
 
 class SnapshotServer(ThreadingHTTPServer):
