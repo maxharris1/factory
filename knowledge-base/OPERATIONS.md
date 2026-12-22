@@ -335,7 +335,13 @@ The command diagnoses every runner in the configured route order using the
 reports the ordered route position, historical refusal category, current
 evidence quality, pause and account scope, next retry (keeping the worker's
 5-minute retry separate from a provider reset), separately known recovery, and
-the next owner action. Missing or later-only records stay `unknown`. An
+the next owner action. Persisted pause rows and replayed run ends accept
+`launch-unresolved` alongside project setup tags, keep unresolved-launch and
+setup-refusal streaks separate like `_runner_failed`, and report a
+project-scoped pause (`reconcile-unresolved-launches`) without exposing private
+causes ([readout tests](../tests/test_qa_setup_readout.py),
+[project-unresolved tests](../tests/test_qa_project_unresolved.py)). Missing or
+later-only records stay `unknown`. An
 `unavailable` reader (`pause`, `usage`, or `progress`) downgrades evidence
 quality and eligibility so it can never be silently interpreted as healthy. The
 command never reads `$ORCH_DB`, runs a provider probe, writes files, or executes

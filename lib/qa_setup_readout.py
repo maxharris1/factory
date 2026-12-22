@@ -11,12 +11,14 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from typing import Literal, get_args
 
 from lib.factory_md import QA_MIX_RUNNERS, QA_RUNNERS
-from lib.qa_cloud import BACKOFF_SECONDS, CIRCUIT_BACKOFF_SECONDS, CIRCUIT_THRESHOLD
+from lib.qa_cloud import BACKOFF_SECONDS, CIRCUIT_BACKOFF_SECONDS, CIRCUIT_THRESHOLD, UNRESOLVED_LAUNCH_PAUSE
 from lib.qa_lane_progress import LAUNCH_FAILURE_PHASE, LaunchFailureClass, Milestone
 from lib.qa_runners.claude_cloud import ProjectSetupFailure
 
 Scope = Literal["project", "shared", "both", "none", "unknown"]
-PauseCause = Literal["environment-unmapped", "base-missing", "workspace-refused", "untagged-failure", "unknown"]
+PauseCause = Literal[
+    "environment-unmapped", "base-missing", "workspace-refused", "launch-unresolved", "untagged-failure", "unknown",
+]
 UnknownReason = Literal["no-history", "window-overwritten"]
 LimitKind = Literal["monthly-usage", "rate-limit", "unclassified"]
 ResetWindow = Literal["five-hour", "weekly", "monthly"]
@@ -38,7 +40,7 @@ class RunEnd:
     repo: str
     runner: str
     blocked: bool
-    setup_failure: ProjectSetupFailure | None = None
+    setup_failure: ProjectSetupFailure | Literal["launch-unresolved"] | None = None
     outage: bool = False
 
 
@@ -139,10 +141,21 @@ class ServiceReadout:
 
 
 _UNKNOWN_PAUSE = {"scope": "unknown", "cause": None, "project_until": None, "shared_until": None}
+_PROJECT_PAUSE_TAGS: frozenset[str] = frozenset(ProjectSetupFailure) | frozenset({UNRESOLVED_LAUNCH_PAUSE})
 
 
 def _setup_cause(tag: str | None) -> PauseCause:
-    return tag if tag in set(ProjectSetupFailure) else "unknown"
+    return tag if tag in _PROJECT_PAUSE_TAGS else "unknown"
+
+
+def _same_pause_family(existing: str | None, incoming: str | None) -> str | None:
+    if (
+        existing is not None
+        and incoming is not None
+        and (existing == UNRESOLVED_LAUNCH_PAUSE) == (incoming == UNRESOLVED_LAUNCH_PAUSE)
+    ):
+        return incoming
+    return None
 
 
 def _scope(project_until: float | None, shared_until: float | None, cutoff: float) -> Scope:
@@ -196,7 +209,7 @@ def _replay(
                 project_until = None
             continue
         failures, tag = streaks.get(key, (0, run.setup_failure))
-        tag = run.setup_failure if tag is not None else None
+        tag = _same_pause_family(tag, run.setup_failure)
         streaks[key] = (failures + 1, tag)
         if key == repo:
             project_until = None
@@ -452,7 +465,13 @@ def _runner(value: object) -> str:
 
 
 _SETUP = [tag.value for tag in ProjectSetupFailure]
+_PAUSE_TAGS = (*_SETUP, UNRESOLVED_LAUNCH_PAUSE)
 _FAILURE = [failure.value for failure in LaunchFailureClass]
+
+
+def _pause_tag(value: object) -> ProjectSetupFailure | str:
+    tag = _choice(value, _PAUSE_TAGS, "setup_failure")
+    return UNRESOLVED_LAUNCH_PAUSE if tag == UNRESOLVED_LAUNCH_PAUSE else ProjectSetupFailure(tag)
 
 
 def load_evidence(payload: Mapping) -> Evidence:
@@ -474,7 +493,7 @@ def load_evidence(payload: Mapping) -> Evidence:
         RunEnd(
             _time(row["at"], "at"), _text(row["repo"], "repo"), _runner(row["runner"]),
             _flag(row["blocked"], "blocked"),
-            _optional(row.get("setup_failure"), lambda v: ProjectSetupFailure(_choice(v, _SETUP, "setup_failure"))),
+            _optional(row.get("setup_failure"), _pause_tag),
             _flag(row.get("outage", False), "outage"),
         )
         for row in (_record(item, {"at", "repo", "runner", "blocked", "setup_failure", "outage"}, "run")
@@ -484,7 +503,7 @@ def load_evidence(payload: Mapping) -> Evidence:
         PersistedPause(
             _time(row["observed_at"], "observed_at"), _text(row["repo"], "repo"), _runner(row["runner"]),
             _optional(row.get("failures"), lambda v: int(_time(v, "failures"))),
-            _optional(row.get("setup_failure"), _choice, _SETUP, "setup_failure"),
+            _optional(row.get("setup_failure"), _choice, _PAUSE_TAGS, "setup_failure"),
             _optional(row.get("paused_until"), _time, "paused_until"),
             _optional(row.get("backoff_until"), _time, "backoff_until"),
         )

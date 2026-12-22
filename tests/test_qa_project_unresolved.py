@@ -114,6 +114,28 @@ def _explain(factory: Path, db: Path, repo: str, ticket: str, as_of: float, fmt:
     return result.stdout
 
 
+def _setup_readout(evidence: Path, repo: str, as_of: float, fmt: str) -> str:
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/qa_setup_readout.py"),
+            "--evidence",
+            str(evidence),
+            "--project",
+            repo,
+            "--as-of",
+            _utc(as_of),
+            "--format",
+            fmt,
+        ],
+        text=True,
+        capture_output=True,
+        cwd=evidence.parent,
+        check=True,
+    )
+    return result.stdout
+
+
 def test_isolation_unresolved_claude_pauses_only_affected_project_across_restart(tmp_path: Path) -> None:
     lab = _two_projects(tmp_path, lanes=1)
     timeout_seconds = CIRCUIT_BACKOFF_SECONDS + 600
@@ -515,6 +537,51 @@ def test_operator_diagnostics_redacted_after_restart(tmp_path: Path) -> None:
     assert other_active["tickets"][0]["queue"]["backoff"] == "missing"
     assert other_active["tickets"][0]["queue"]["project_pause"] == {"state": "missing"}
 
+    [(row_repo, row_runner, row_failures, row_tag, row_paused_until)] = lab.run.rows(
+        "SELECT repo, runner, failures, setup_failure, paused_until FROM qa_runner_failures"
+    )
+    readout_as_of = at + 1
+    persisted_fixture = tmp_path / "setup-readout-persisted.json"
+    persisted_fixture.write_text(
+        json.dumps(
+            {
+                "configured": {REPO: [CLAUDE], OTHER: [CLAUDE]},
+                "complete_from": at - 3600,
+                "persisted": [
+                    {
+                        "observed_at": readout_as_of,
+                        "repo": row_repo,
+                        "runner": row_runner,
+                        "failures": row_failures,
+                        "setup_failure": row_tag,
+                        "paused_until": row_paused_until,
+                        "backoff_until": None,
+                    }
+                ],
+                "readers": [
+                    {"at": readout_as_of, "runner": CLAUDE, "reader": kind, "status": "available"}
+                    for kind in ("pause", "usage", "progress")
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    readout_repo_json = _setup_readout(persisted_fixture, REPO, readout_as_of, "json")
+    readout_repo_text = _setup_readout(persisted_fixture, REPO, readout_as_of, "text")
+    readout_other_json = _setup_readout(persisted_fixture, OTHER, readout_as_of, "json")
+    readout_other_text = _setup_readout(persisted_fixture, OTHER, readout_as_of, "text")
+
+    readout_repo = json.loads(readout_repo_json)["runners"][CLAUDE]
+    assert readout_repo["scope"] == {"pause": "project", "cause": "launch-unresolved", "account": None}
+    assert readout_repo["service"]["eligible"] == "no"
+    assert readout_repo["next_retry"]["project_pause_until"] == _utc(until)
+    assert readout_repo["next_action"]["code"] == "reconcile-unresolved-launches"
+
+    readout_other = json.loads(readout_other_json)["runners"][CLAUDE]
+    assert readout_other["scope"] == {"pause": "none", "cause": None, "account": None}
+    assert readout_other["service"]["eligible"] == "yes"
+    assert readout_other["next_action"]["code"] == "await-natural-run"
+
     longer_shared = until + 600
     with lab.run.queue.connect() as connection:
         connection.execute(
@@ -540,6 +607,39 @@ def test_operator_diagnostics_redacted_after_restart(tmp_path: Path) -> None:
     assert both_queue["project_pause"]["state"] == "active"
     assert both_queue["project_pause"]["until"] == _utc(until)
 
+    both_readout_fixture = tmp_path / "setup-readout-both.json"
+    both_readout_fixture.write_text(
+        json.dumps(
+            {
+                "configured": {REPO: [CLAUDE], OTHER: [CLAUDE]},
+                "complete_from": at - 3600,
+                "persisted": [
+                    {
+                        "observed_at": readout_as_of,
+                        "repo": row_repo,
+                        "runner": row_runner,
+                        "failures": row_failures,
+                        "setup_failure": row_tag,
+                        "paused_until": row_paused_until,
+                        "backoff_until": longer_shared,
+                    }
+                ],
+                "readers": [
+                    {"at": readout_as_of, "runner": CLAUDE, "reader": kind, "status": "available"}
+                    for kind in ("pause", "usage", "progress")
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    readout_both_json = _setup_readout(both_readout_fixture, REPO, readout_as_of, "json")
+    readout_both = json.loads(readout_both_json)["runners"][CLAUDE]
+    assert readout_both["scope"] == {"pause": "both", "cause": "launch-unresolved", "account": None}
+    assert readout_both["service"]["eligible"] == "no"
+    assert readout_both["next_retry"]["project_pause_until"] == _utc(until)
+    assert readout_both["next_retry"]["shared_pause_until"] == _utc(longer_shared)
+    assert readout_both["next_retry"]["earliest_eligible_at"] == _utc(longer_shared)
+
     forbidden = (PRIVATE, *(cause.value for cause in PRIVATE_CAUSES))
     for surface in (
         detail,
@@ -551,9 +651,16 @@ def test_operator_diagnostics_redacted_after_restart(tmp_path: Path) -> None:
         other_active_text,
         both_json,
         both_text,
+        readout_repo_json,
+        readout_repo_text,
+        readout_other_json,
+        readout_other_text,
+        readout_both_json,
     ):
         for secret in forbidden:
             assert secret not in surface
     assert OTHER not in detail
     assert OTHER not in repo_active_json and OTHER not in repo_active_text
     assert REPO not in other_active_json and REPO not in other_active_text
+    for readout_surface in (readout_repo_json, readout_repo_text, readout_other_json, readout_other_text, readout_both_json):
+        assert OTHER not in readout_surface and REPO not in readout_surface
