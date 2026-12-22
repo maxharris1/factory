@@ -21,7 +21,7 @@ from lib import (
 from lib.dispatch.helpers import _matching_head, preserve_finished_own_closes
 from lib.intake_risk import INTAKE_RISK_SCHEMA
 from lib.pr_title import SOURCES_TABLE
-from lib.queue import ensure_ticket_state_table, ensure_verify_upkeep_tables
+from lib.queue import ensure_finished_index, ensure_ticket_state_table, ensure_verify_upkeep_tables
 
 
 class StateSchema:
@@ -813,6 +813,8 @@ class StateSchema:
                 )
                 """
             )
+            # `orch poll` opens an existing queue without making its indexes.
+            ensure_finished_index(connection)
             connection.execute(_qa_runs_table("qa_runs"))
             _add_missing_columns(
                 connection,

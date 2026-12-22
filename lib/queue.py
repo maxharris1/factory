@@ -1014,7 +1014,7 @@ class SQLiteJobQueue:
                     "CREATE INDEX IF NOT EXISTS idx_jobs_state_recipient ON jobs(state, recipient)"
                 )
                 connection.execute("CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at)")
-                connection.execute("CREATE INDEX IF NOT EXISTS idx_jobs_finished_at ON jobs(finished_at)")
+                ensure_finished_index(connection)
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS idx_jobs_repo_ticket ON jobs(repo, ticket_id)"
                 )
@@ -1585,6 +1585,11 @@ def _retire_pending_stuck_wakes(
             """,
             (repo, ticket_id),
         )
+
+
+def ensure_finished_index(connection: sqlite3.Connection) -> None:
+    """Serves the poller's once-a-second read of jobs that just finished."""
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_jobs_finished_at ON jobs(finished_at)")
 
 
 def _ensure_job_events(connection: sqlite3.Connection) -> None:

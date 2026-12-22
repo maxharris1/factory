@@ -194,10 +194,7 @@ class PollMixin:
             self._queue_change_classifications(cycle_tickets)
         self.eval_log.export()
         self._prune_poll_errors()
-        if not self._send_attention(None):
-            self.lock_ledger.missed("attention")
-        if self.lock_ledger.misses and self.log is not None:
-            self.log(f"lock misses: {self.lock_ledger.summary()}")
+        self._flush_pass()
         failed = "poll cycle failed: " + ", ".join(self._cycle_failures)
         try:
             if end is not None:
@@ -209,6 +206,12 @@ class PollMixin:
         if self._cycle_failures:
             raise PollCycleFailed(failed)
 
+    def _flush_pass(self) -> None:
+        if not self._send_attention(None):
+            self.lock_ledger.missed("attention")
+        if self.lock_ledger.misses and self.log is not None:
+            self.log(f"lock misses: {self.lock_ledger.summary()}")
+
     def poll_nudged(
         self,
         source: PollSource,
@@ -219,8 +222,9 @@ class PollMixin:
         pre-act ticket. Stopped tickets are read too: the act is what un-stops them.
 
         `finished` are the keys here only because a job of theirs is done. The
-        tracker can list comments a moment behind the job, so one whose handoff
-        comment is not on the read yet is left to the next full cycle.
+        tracker can show comments and the PR head a moment behind the job, so one
+        whose read does not have both yet is left to the next full cycle, and so
+        is one whose read fails.
         """
         self._reset_cycle_state(source)
         tracked: list[TrackedTicket] = []
@@ -232,7 +236,12 @@ class PollMixin:
                 try:
                     ticket = source.fresh_ticket(ref)
                 except Exception as exc:
-                    self.record_poll_exception(ref.repo, ref.ticket_id, exc, prefix="nudge:")
+                    if (ref.repo.lower(), ref.ticket_id) not in finished:
+                        self.record_poll_exception(ref.repo, ref.ticket_id, exc, prefix="nudge:")
+                    elif self.log is not None:
+                        self.log(
+                            f"{ref.repo}#{ref.ticket_id}: finished job left to the next cycle: {type(exc).__name__}"
+                        )
                     continue
                 if ticket is None:
                     continue
@@ -252,9 +261,13 @@ class PollMixin:
                     )
         finally:
             self._read_started = None
+        self._flush_pass()
 
     def _handoffs_listed(self, ticket: TrackedTicket, read_at: float) -> bool:
-        listed = {comment.id for comment in ticket.comments}
+        """Every unverified handoff is on this read, and the PR head it names is
+        the read's head. _ready settles a ready at any other head for good as
+        stale-ready-head, so a head that lags the push must not reach it."""
+        listed = {comment.id: comment for comment in ticket.comments}
         with self._connect() as connection:
             rows = connection.execute(
                 f"""
@@ -263,7 +276,17 @@ class PollMixin:
                 """,
                 (ticket.repo.lower(), ticket.ticket_id, read_at),
             ).fetchall()
-        return all(row["handoff_comment_id"] in listed for row in rows)
+        for row in rows:
+            found = listed.get(row["handoff_comment_id"])
+            if found is None:
+                return False
+            try:
+                head = parse_comment(found.body).as_dict().get("head")
+            except HandoffError:
+                continue
+            if head is not None and _matching_head(head, ticket.current_head) is None:
+                return False
+        return True
 
     def _reset_cycle_state(self, source: PollSource) -> None:
         self._polled = {}
@@ -1076,6 +1099,7 @@ class PollLoop:
         if hasattr(after_poll, "cycle_clock"):
             after_poll.cycle_clock = self.clock
         asked = self.interval_seconds
+        rest_calls = 0
         while True:
             slow = self.clock.between(asked)
             if slow is not None:
@@ -1102,31 +1126,38 @@ class PollLoop:
             polls += 1
             if max_polls is not None and polls >= max_polls:
                 return
+            wake_on_finish = True
             pacing = getattr(self.source, "pacing", None)
             if pacing is not None:
                 paced = pacing(
                     self.interval_seconds,
-                    self.clock.billed_calls,
+                    self.clock.billed_calls + rest_calls,
                     self.clock.last_cycle_seconds or 0.0,
                 )
                 asked = paced.interval_seconds
+                wake_on_finish = not paced.shed_low_priority
                 if paced.reason != "normal":
                     print(f"orch poll: pacing {paced.reason}, next cycle in {asked:g}s", flush=True)
             if self.nudges is None and self.finished is None:
                 self.sleep(asked)
             else:
-                self._rest(asked, after_poll)
+                cycle_calls = self.clock.billed_calls
+                self._rest(asked, after_poll, wake_on_finish)
+                rest_calls = self.clock.billed_calls - cycle_calls
 
-    def _rest(self, seconds: float, after_poll: Callable[[], None] | None) -> None:
+    def _rest(self, seconds: float, after_poll: Callable[[], None] | None, wake_on_finish: bool) -> None:
         """Sleep, but re-read a ticket at once when the dashboard acts on it or
-        a job of its finishes. What finished during the cycle is read first."""
+        a job of its finishes. What finished during the cycle is read first.
+        While GitHub quota is short (`wake_on_finish` False) finished jobs
+        wait for the full cycle; Max's own acts still wake it."""
+        self.sleep(0)  # A stop asked for during the cycle exits here, before any re-read.
         deadline = time.monotonic() + seconds
         pending: list[NudgeKey] = []
         acted: set[NudgeKey] = set()
 
         def woken() -> bool:
             acts = () if self.nudges is None else self.nudges.take()
-            done = () if self.finished is None else self.finished.take()
+            done = () if self.finished is None or not wake_on_finish else self.finished.take()
             acted.update(acts)
             pending.extend(key for key in dict.fromkeys((*acts, *done)) if key not in pending)
             return bool(pending)
