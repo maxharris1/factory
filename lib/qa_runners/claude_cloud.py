@@ -68,7 +68,9 @@ from lib.factory_md import QaConfig
 from lib.harness_env import account_environ
 from lib.machines_yml import MachinesConfig, is_placeholder, load_machines_yml
 from lib.qa_capabilities import APP_SERVICES, DATASTORE, UNAVAILABLE, Capability
-from lib.qa_lane_progress import CONFIRMED_STOP_REPLY_CLASSES, LaunchFailureClass, StopReply, StopReplyClass
+from lib.qa_lane_progress import (
+    CONFIRMED_STOP_REPLY_CLASSES, LaunchFailureClass, StopReply, StopReplyClass, UnresolvedCause,
+)
 from lib.qa_observations import DETAIL_CAP, Observations, ProbeJob, needs_docker, read_observations
 from lib.qa_runners import (
     AgentInfo,
@@ -535,6 +537,16 @@ def _refuse_model_params(lane: Lane) -> None:
 def launch_failure_class(exc: Exception) -> LaunchFailureClass:
     failure = getattr(exc, "_launch_failure", None) if isinstance(exc, LaunchFailed) else None
     return failure if isinstance(failure, LaunchFailureClass) else LaunchFailureClass.UNKNOWN
+
+
+def _unresolved(exc: RunnerOutage, cause: UnresolvedCause) -> RunnerOutage:
+    vars(exc)["_unresolved_cause"] = cause
+    return uncertain_submission(exc)
+
+
+def unresolved_cause(exc: Exception) -> UnresolvedCause:
+    cause = getattr(exc, "_unresolved_cause", None) if submission_uncertain(exc) else None
+    return cause if isinstance(cause, UnresolvedCause) else UnresolvedCause.UNKNOWN
 
 
 def _may_have_submitted(exc: LaunchError) -> bool:
@@ -1042,6 +1054,12 @@ def _helper_script() -> str:
     return script
 
 
+_HELPER_UNRESOLVED: Mapping[object, UnresolvedCause] = MappingProxyType({
+    "timeout": UnresolvedCause.CLI_TIMEOUT,
+    "unresolved": UnresolvedCause.SUBMISSION_UNRESOLVED,
+})
+
+
 def _helper_outage(label: str, reply: Mapping[str, object]) -> Exception:
     detail = _reply_error(reply)
     if reply.get("kind") == "timeout":
@@ -1049,7 +1067,8 @@ def _helper_outage(label: str, reply: Mapping[str, object]) -> Exception:
         if snippet:
             detail = f"{detail}; output: {snippet}"
     outage = RunnerOutage(f"claude helper on {label} failed ({reply.get('kind')}): {detail}")
-    return uncertain_submission(outage) if reply.get("kind") in ("timeout", "unresolved") else outage
+    cause = _HELPER_UNRESOLVED.get(reply.get("kind"))
+    return outage if cause is None else _unresolved(outage, cause)
 
 
 def _helper_refused(label: str, reply: Mapping[str, object]) -> Exception:
@@ -1140,7 +1159,7 @@ def _helper_reply(label: str, result: Exchanged, *, launch: bool) -> Mapping[str
         outage = RunnerOutage(f"cannot reach {label} over ssh: {detail}")
         # A launch exchange that dropped after connecting may already have started the session.
         if launch and (result.timed_out or not _SSH_NEVER_CONNECTED.search(result.stderr)):
-            raise uncertain_submission(outage)
+            raise _unresolved(outage, UnresolvedCause.TRANSPORT_LOST)
         raise outage
     if result.code != 0:
         raise _attributed(
@@ -1660,7 +1679,10 @@ class ClaudeCloudRunner:
                 helper = self._helper()
                 dispatched = self._dispatch_marker(lane.lane_id)
                 if sent_before and (helper is None or self._submission_marker(lane.lane_id).exists()):
-                    raise uncertain_submission(RunnerOutage("claude --cloud previous launch submission is unresolved"))
+                    raise _unresolved(
+                        RunnerOutage("claude --cloud previous launch submission is unresolved"),
+                        UnresolvedCause.SUBMISSION_UNRESOLVED,
+                    )
                 # Only a lane sent to the helper before can hold a receipt the helper adopts ahead of its size check.
                 if not sent_before:
                     check_brief(lane.brief)
@@ -1826,7 +1848,7 @@ class ClaudeCloudRunner:
                     raw_out = exc.output.decode("utf-8", "replace") if isinstance(exc.output, bytes) else (exc.output or "")
                     snippet = _sanitize_error_text(raw_out)
                     msg = f"claude --cloud launch timed out; output: {snippet}" if snippet else "claude --cloud launch timed out"
-                    raise uncertain_submission(RunnerOutage(msg)) from None
+                    raise _unresolved(RunnerOutage(msg), UnresolvedCause.CLI_TIMEOUT) from None
                 except OSError as exc:
                     raise RunnerOutage(f"claude invocation failed: {exc}") from None
                 return _started(proc, str(checkout), account.config_dir, first_account=first_account)

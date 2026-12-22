@@ -271,13 +271,35 @@ runner. A cancelled lane whose launch stays unresolved closes at that timeout to
 Git preparation timeouts still use normal fallback and requeue. The [offline tests](../tests/test_qa_claude_launch_uncertain.py)
 cover the hold, restarts and isolation.
 
-To list launches that need reconciling, run this on a read-only SQLite snapshot:
+To list Claude Cloud launches that need reconciling, run this on a read-only SQLite snapshot:
 
 ```sql
-SELECT runner, job_id, lane_no, launch_called_at FROM qa_lanes
-WHERE reason LIKE 'launch-unresolved:%' AND launch_called_at IS NOT NULL
+SELECT lane_id, attempt, job_id, lane_no, launch_called_at FROM qa_lanes
+WHERE runner = 'claude-cloud' AND reason LIKE 'launch-unresolved:%' AND launch_called_at IS NOT NULL
 ORDER BY launch_called_at;
 ```
+
+The queue host keeps a private cause for each of these lanes in the `qa-progress`
+directory beside its queue database. List it there, matching `lane_id` and
+`attempt` to the query, and do not copy it into comments or reports:
+
+```sh
+jq -c 'select(.unresolved_cause) | {lane_id, attempt, launched_at: .observed.LAUNCH_CALLED, unresolved_cause}' \
+  qa-progress/*.json
+```
+
+| Cause | What the worker saw first |
+| --- | --- |
+| `cli-timeout` | The Claude CLI ran past its launch timeout, on this host or in the SSH helper |
+| `transport-lost` | The SSH launch exchange timed out or dropped after connecting |
+| `submission-unresolved` | An earlier send left a marker without a receipt, or the helper could not read or save the receipt |
+| `unknown` | A failure the adapter did not classify |
+
+A replay keeps the first cause. A lane without the key predates it or its private
+record was not saved, so read it as `unknown`. Read the cause only for lanes the
+query lists: a lane that later adopted its session can still hold one. No cause
+shows that Claude Cloud accepted, refused or stopped the session.
+The [cause tests](../tests/test_qa_unresolved_launch_cause.py) cover each value.
 
 ## Diagnose QA setup readiness and recover
 

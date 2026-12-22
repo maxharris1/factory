@@ -73,7 +73,8 @@ from lib.qa_lane_progress import (
     BRIEF_REFUSED, CHECKS_RECEIPT_KEYS, CONFIRMED_STOP_REPLY_CLASSES, POLL_MISSED, Attempt, BuildRole,
     CheckoutChecks, ChecksState, ClosingStatus, FinalOutcome, HeartbeatOffer, HeartbeatRead, LaneProgress,
     LaunchFailureClass, Milestone, ObservationRecord, ProgressRecorder, ProviderState, ReadTally,
-    StartupOffer, StopReply, diagnose, fold_read, last_evidence_at, provider_state, start_class, startup_evidence,
+    StartupOffer, StopReply, UnresolvedCause, diagnose, fold_read, last_evidence_at, provider_state, start_class,
+    startup_evidence,
 )
 from lib.qa_runner_policy import MIXED_POLICY_SCHEME, mixed_lane, parse_assignment_record
 from lib.qa_runners import (
@@ -83,7 +84,7 @@ from lib.qa_runners import (
 from lib.qa_runners._claude_cloud_exec import _sanitize_error_text
 from lib.qa_runners.claude_cloud import (
     RUNNER_NAME as CLAUDE_CLOUD_RUNNER, BriefTooLarge, ClaudeCloudRunner, ProjectSetupFailure, check_brief,
-    launch_failure_class, project_setup_failure,
+    launch_failure_class, project_setup_failure, unresolved_cause as claude_unresolved_cause,
 )
 from lib.qa_runners.cursor_cloud import RUNNER_NAME as CURSOR_CLOUD_RUNNER
 from lib.qa_runners.gemini_trial import (
@@ -1931,7 +1932,8 @@ class QaWorker:
         self, recorder: ProgressRecorder, row: LaneRow, milestone: Milestone | None = None,
         now: float | None = None, *, unavailable: bool = False, pool_member: str | None = None,
         stop_reply: StopReply | None = None, stop_reply_repeat: bool = False,
-        launch_failure: LaunchFailureClass | None = None, provider: ProviderState | None = None,
+        launch_failure: LaunchFailureClass | None = None, unresolved_cause: UnresolvedCause | None = None,
+        provider: ProviderState | None = None,
         heartbeat: Heartbeat | None = None, startup_offer: StartupOffer | None = None,
         checks: ChecksState | None = None, checks_receipt: CheckoutChecks | None = None,
     ) -> LaneProgress | None:
@@ -1982,7 +1984,7 @@ class QaWorker:
                 result = recorder.record(
                     attempt, milestone, now, activity_observable=observable, observer=observer,
                     launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
-                    pool_member=pool_member, launch_failure=launch_failure,
+                    pool_member=pool_member, launch_failure=launch_failure, unresolved_cause=unresolved_cause,
                 )
             if not isinstance(result, LaneProgress):
                 raise TypeError(f"expected LaneProgress, got {type(result).__name__}")
@@ -2005,7 +2007,8 @@ class QaWorker:
         self, row: LaneRow, milestone: Milestone | None = None, now: float | None = None,
         *, unavailable: bool = False, pool_member: str | None = None,
         stop_reply: StopReply | None = None, stop_reply_repeat: bool = False,
-        launch_failure: LaunchFailureClass | None = None, provider: ProviderState | None = None,
+        launch_failure: LaunchFailureClass | None = None, unresolved_cause: UnresolvedCause | None = None,
+        provider: ProviderState | None = None,
         heartbeat: Heartbeat | None = None, startup_offer: StartupOffer | None = None,
         checks: ChecksState | None = None, checks_receipt: CheckoutChecks | None = None,
     ) -> LaneProgress | None:
@@ -2016,8 +2019,8 @@ class QaWorker:
             return self._progress_locked(
                 recorder, row, milestone, now, unavailable=unavailable, pool_member=pool_member,
                 stop_reply=stop_reply, stop_reply_repeat=stop_reply_repeat,
-                launch_failure=launch_failure, provider=provider, heartbeat=heartbeat, startup_offer=startup_offer,
-                checks=checks, checks_receipt=checks_receipt,
+                launch_failure=launch_failure, unresolved_cause=unresolved_cause, provider=provider,
+                heartbeat=heartbeat, startup_offer=startup_offer, checks=checks, checks_receipt=checks_receipt,
             )
 
     def _load_observation(self, row: LaneRow) -> ObservationRecord | None:
@@ -2667,7 +2670,12 @@ class QaWorker:
                         f"qa lane {row.lane_no} of {row.run_id}: {outcome} on {runner}: "
                         f"{type(exc).__name__}: {_safe_log_detail(exc)}"
                     )
-                    self._progress(row, Milestone.LAUNCH_CALLED, row.launch_called_at)
+                    self._progress(
+                        row, Milestone.LAUNCH_CALLED, row.launch_called_at,
+                        unresolved_cause=(
+                            claude_unresolved_cause(exc) if unresolved and runner == CLAUDE_CLOUD_RUNNER else None
+                        ),
+                    )
                     self._close(row, "gap", f"{outcome}:{type(exc).__name__}")
                     return "gap"
                 now = self.queue.now()
@@ -4838,13 +4846,16 @@ class QaWorker:
             runner.stop(agent_id)
         except Exception as exc:
             called_at = row.launch_called_at
-            if (
-                row.agent_id is None and submission_uncertain(exc) and called_at is not None
-                and self.queue.now() >= called_at + job.request.timeout_seconds
-            ):
-                self.log(f"qa lane {row.lane_id}: launch-unresolved on {row.runner}; not confirmed stopped")
-                self._close(row, "gap", f"launch-unresolved:{type(exc).__name__}")
-                return False
+            if row.agent_id is None and submission_uncertain(exc) and called_at is not None:
+                # Save the first cause before the deadline: a later replay sees only the marker this send left.
+                if row.runner == CLAUDE_CLOUD_RUNNER:
+                    self._progress(
+                        row, Milestone.LAUNCH_CALLED, called_at, unresolved_cause=claude_unresolved_cause(exc),
+                    )
+                if self.queue.now() >= called_at + job.request.timeout_seconds:
+                    self.log(f"qa lane {row.lane_id}: launch-unresolved on {row.runner}; not confirmed stopped")
+                    self._close(row, "gap", f"launch-unresolved:{type(exc).__name__}")
+                    return False
             self.log(f"qa lane {row.lane_id}: stop failed: {type(exc).__name__}; retrying")
             return False
         return True

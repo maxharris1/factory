@@ -71,6 +71,14 @@ LAUNCH_FAILURE_PHASE = MappingProxyType({
     LaunchFailureClass.UNKNOWN: "unknown",
 })
 
+
+class UnresolvedCause(StrEnum):
+    CLI_TIMEOUT = "cli-timeout"
+    TRANSPORT_LOST = "transport-lost"
+    SUBMISSION_UNRESOLVED = "submission-unresolved"
+    UNKNOWN = "unknown"
+
+
 StopReplyClass = Literal["acknowledged", "already-ended", "missing-session", "refused", "unknown"]
 STOP_REPLY_CLASSES: tuple[StopReplyClass, ...] = (
     "acknowledged",
@@ -257,6 +265,7 @@ class LaneProgress:
     pool_member: str | None = None
     stop: StopReply | None = None
     launch_failure: LaunchFailureClass | None = None
+    unresolved_cause: UnresolvedCause | None = None
     heartbeat_at: float | None = None
     uploads: Mapping[str, Upload] = field(default_factory=lambda: MappingProxyType({}))
     provider: ProviderState | None = None
@@ -273,6 +282,8 @@ class LaneProgress:
             raise ValueError(f"invalid stop reply: {self.stop!r}")
         if self.launch_failure is not None:
             object.__setattr__(self, "launch_failure", LaunchFailureClass(self.launch_failure))
+        if self.unresolved_cause is not None:
+            object.__setattr__(self, "unresolved_cause", UnresolvedCause(self.unresolved_cause))
         if not isinstance(self.observed, MappingProxyType):
             object.__setattr__(self, "observed", MappingProxyType(dict(self.observed)))
         object.__setattr__(self, "pool_member", _sanitize_pool_member(self.pool_member))
@@ -377,6 +388,11 @@ def parse_observer_field(raw: Mapping[str, object]) -> tuple[ObserverState | Non
         if not isinstance(failure, str) or failure not in LAUNCH_FAILURE_PHASE:
             return None, "invalid launch failure class"
         keys.remove("launch_failure")
+    if "unresolved_cause" in keys:
+        cause = raw["unresolved_cause"]
+        if not isinstance(cause, str) or cause not in tuple(UnresolvedCause):
+            return None, "invalid unresolved cause"
+        keys.remove("unresolved_cause")
     keys -= START_KEYS | CHECKS_KEYS
     if keys in (SERIALIZED_KEYS, _POOL_MEMBER_KEYS, _STOP_SERIALIZED_KEYS, _POOL_MEMBER_STOP_KEYS):
         if not isinstance(raw["activity_observable"], bool):
@@ -633,6 +649,8 @@ def _serialize(progress: LaneProgress) -> dict[str, object]:
     }
     if progress.launch_failure is not None:
         payload["launch_failure"] = progress.launch_failure.value
+    if progress.unresolved_cause is not None:
+        payload["unresolved_cause"] = progress.unresolved_cause.value
     if progress.pool_member is not None:
         payload["pool_member"] = progress.pool_member
     if progress.stop is not None:
@@ -745,6 +763,7 @@ def _parse_payload(
             pool_member=_sanitize_pool_member(raw.get("pool_member")),
             stop=stop,
             launch_failure=raw.get("launch_failure"),
+            unresolved_cause=raw.get("unresolved_cause"),
             heartbeat_at=_parse_heartbeat_at(raw),
             uploads=_parse_uploads(raw.get("uploads")),
             provider=provider_state(raw.get("provider_state"), raw.get("provider_state_at")),
@@ -1394,6 +1413,7 @@ def _changed(disk: LaneProgress | None, updated: LaneProgress) -> bool:
         or updated.pool_member != disk.pool_member
         or updated.stop != disk.stop
         or updated.launch_failure != disk.launch_failure
+        or updated.unresolved_cause != disk.unresolved_cause
         or updated.heartbeat_at != disk.heartbeat_at
         or updated.uploads != disk.uploads
         or updated.provider != disk.provider
@@ -1857,6 +1877,7 @@ class ProgressRecorder:
         agent_id: str | None = None,
         pool_member: str | None = None,
         launch_failure: LaunchFailureClass | None = None,
+        unresolved_cause: UnresolvedCause | None = None,
     ) -> LaneProgress:
         disk, base = self._prepare_base(
             attempt,
@@ -1875,6 +1896,8 @@ class ProgressRecorder:
             if updated.launch_failure not in (None, launch_failure):
                 launch_failure = LaunchFailureClass.UNKNOWN
             updated = replace(updated, launch_failure=launch_failure)
+        if updated.unresolved_cause is None:
+            updated = replace(updated, unresolved_cause=unresolved_cause)
         if _changed(disk, updated):
             self.save(updated)
         return updated
