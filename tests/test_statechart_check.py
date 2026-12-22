@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -120,10 +121,14 @@ FAKE_STATECHART = """#!/bin/sh
 while [ $# -gt 0 ]; do
   case $1 in
     --config) cfg=$(basename "$2"); shift 2 ;;
+    --view) view=$2; shift 2 ;;
     --out) out=$2; shift 2 ;;
     *) shift ;;
   esac
 done
+if [ -n "${{STATECHART_VIEW_LOG_DIR:-}}" ]; then
+  printf '%s\\n' "$view" >> "$STATECHART_VIEW_LOG_DIR/$cfg"
+fi
 chart={chart}
 breaks() {{
   printf '## %s breaks\\nThe shortest path has 2 steps:\\n0. intake\\n' "$1" > "$out/report.md"
@@ -207,7 +212,7 @@ def fixture_breaks(**override: str) -> dict[str, str]:
     cases["ci_resume"] = CI_PROBE_HOLDS
     cases["liveness"] = LIVENESS_HOLDS
     cases["no_fairness"] = NO_FAIRNESS_BREAKS
-    cases["external_wait"] = "breaks ExternalWaitEnds '1. waiting-external'"
+    cases["external_wait"] = "breaks ExternalWaitEnds '1. waiting-external, 0 declined'"
     cases.update(override)
     return {"stack_rules": STACK_RULES, **cases}
 
@@ -901,19 +906,259 @@ def test_check_sh_fails_when_the_liveness_check_does_not_hold(
 
 
 @pytest.mark.parametrize(
-    ("fixture", "rule"),
-    [("no-fairness", "NoSilentStall"), ("external-wait", "ExternalWaitEnds")],
+    ("fixture", "case", "message"),
+    [
+        (
+            "no-fairness",
+            "printf '## Rules that hold\\nNoSilentStall\\n' > \"$out/report.md\"",
+            "no-fairness exited 0, expected 1",
+        ),
+        (
+            "external-wait",
+            "printf '## Rules that hold\\nExternalWaitEnds\\n' > \"$out/report.md\"",
+            "external-wait exited 0, expected 1",
+        ),
+        (
+            "external-wait",
+            "exit 2",
+            "external-wait exited 2, expected 1",
+        ),
+        (
+            "external-wait",
+            "echo 'tool warning' >&2; breaks ExternalWaitEnds '1. waiting-external, 0 declined'",
+            "external-wait wrote to stderr",
+        ),
+        (
+            "external-wait",
+            "breaks NoSilentStall '1. waiting-external, 0 declined'",
+            "external-wait did not break ExternalWaitEnds",
+        ),
+        (
+            "external-wait",
+            "breaks ExternalWaitEnds '1. building'",
+            "external-wait counterexample has no external wait",
+        ),
+        (
+            "external-wait",
+            "breaks ExternalWaitEnds '1. building\n## Other\n1. waiting-external, 0 declined'",
+            "external-wait counterexample has no external wait",
+        ),
+    ],
+    ids=[
+        "no-fairness-holds",
+        "external-wait-holds",
+        "external-wait-exit-2",
+        "external-wait-stderr",
+        "external-wait-wrong-heading",
+        "external-wait-no-external-wait",
+        "external-wait-in-other-section",
+    ],
 )
 def test_check_sh_fails_when_a_liveness_fixture_does_not_break(
-    tmp_path: Path, fixture: str, rule: str
+    tmp_path: Path, fixture: str, case: str, message: str
 ) -> None:
-    holds = f"printf '## Rules that hold\\n{rule}\\n' > \"$out/report.md\""
-    env = passing_env(tmp_path, **{fixture.replace("-", "_"): holds})
+    env = passing_env(tmp_path, **{fixture.replace("-", "_"): case})
 
     result = run_check(env, "liveness")
 
     assert result.returncode != 0
-    assert f"{fixture} exited 0, expected 1" in result.stderr
+    assert message in result.stderr
+
+
+def test_check_sh_uses_external_wait_view_only_for_step_23(tmp_path: Path) -> None:
+    env = passing_env(tmp_path)
+    view_dir = tmp_path / "views"
+    view_dir.mkdir()
+    env["STATECHART_VIEW_LOG_DIR"] = str(view_dir)
+
+    result = run_check(env)
+
+    assert result.returncode == 0, result.stderr
+    entries = [
+        (path.name, line)
+        for path in sorted(view_dir.iterdir())
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(entries) == 22
+    by_cfg = dict(entries)
+    assert by_cfg["external-wait.cfg"] == str(ROOT / "model" / "fixtures" / "external-wait.mjs")
+    ordinary_view = str(ROOT / "model" / "view.mjs")
+    for cfg, used_view in entries:
+        if cfg != "external-wait.cfg":
+            assert used_view == ordinary_view, f"{cfg} used {used_view}"
+
+
+def _node_for_statechart() -> str | None:
+    node = shutil.which("node")
+    if not node:
+        return None
+    proc = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=10)
+    if proc.returncode != 0:
+        return None
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", proc.stdout)
+    if not match:
+        return None
+    major, minor, _patch = (int(part) for part in match.groups())
+    if major > 23 or (major == 23 and minor >= 6) or (major == 22 and minor >= 18):
+        return node
+    return None
+
+
+@pytest.mark.parametrize(
+    ("view_kind", "loop_declines", "impossible_exit", "expected_loop_state", "expected_error"),
+    [
+        ("model", 0, False, None, "3rd decline out of waiting-external"),
+        ("model", 2, False, None, "declined out of waiting-external"),
+        ("fixture", 0, False, "waiting-external, 0 declined", None),
+        ("fixture", 2, False, "waiting-external, 2 declined", None),
+        (
+            "fixture",
+            0,
+            True,
+            None,
+            "OK names the previewed SHA out of waiting-external, 0 declined",
+        ),
+    ],
+    ids=[
+        "model-view-loop-0-declines",
+        "model-view-loop-2-declines",
+        "fixture-view-loop-0-declines",
+        "fixture-view-loop-2-declines",
+        "fixture-view-impossible-exit",
+    ],
+)
+def test_external_wait_view_separates_prior_declines(
+    tmp_path: Path,
+    view_kind: str,
+    loop_declines: int,
+    impossible_exit: bool,
+    expected_loop_state: str | None,
+    expected_error: str | None,
+) -> None:
+    node = _node_for_statechart()
+    if node is None:
+        pytest.skip("requires Node >=22.18 (excluding 23.0-23.5) to run vendored TypeScript")
+
+    scripts_dir = ROOT / "skills" / "pstack" / "skills" / "statechart" / "scripts"
+    view_path = (
+        ROOT / "model" / "view.mjs"
+        if view_kind == "model"
+        else ROOT / "model" / "fixtures" / "external-wait.mjs"
+    )
+    driver = tmp_path / "driver.ts"
+    driver.write_text(
+        f"""
+import {{ pathToFileURL }} from "node:url";
+import {{ inspect }} from "node:util";
+import {{ checkView }} from {json.dumps((scripts_dir / "frontends" / "view.ts").as_uri())};
+import {{ compile }} from {json.dumps((scripts_dir / "pipeline.ts").as_uri())};
+
+const rec = (fields: Record<string, unknown>) => ({{
+  kind: "function" as const,
+  printedAs: "record" as const,
+  keys: Object.keys(fields),
+  values: Object.values(fields),
+}});
+
+const mkState = (state: string, declines: number, start = false) => ({{
+  vars: {{ state, counts: rec({{ declines }}) }},
+  start,
+  breaks: [],
+}});
+
+const states = new Map([
+  ["w0", mkState("waiting-external", 0, true)],
+  ["fix1", mkState("fixing", 1)],
+  ["w2", mkState("waiting-external", 2)],
+  ["stuck", mkState("stuck", 3)],
+]);
+
+const steps = [
+  {{ from: "w0", to: "fix1", action: "T8Decline" }},
+  {{ from: "fix1", to: "w2", action: "T4ShipAfter" }},
+  {{ from: "w2", to: "stuck", action: "T8DeclineStuck" }},
+];
+
+if ({json.dumps(impossible_exit)}) {{
+  states.set("w0_alt", mkState("waiting-external", 0, true));
+  states.set("merged", mkState("merged", 0));
+  steps.push({{ from: "w0_alt", to: "merged", action: "T8Ok" }});
+}}
+
+const loopDeclines = {loop_declines};
+const bug =
+  loopDeclines === 0
+    ? {{ start: "w0", path: [], loop: 0, stutters: true }}
+    : {{
+        start: "w0",
+        path: [
+          {{ action: "T8Decline", state: "fix1", step: steps[0] }},
+          {{ action: "T4ShipAfter", state: "w2", step: steps[1] }},
+        ],
+        loop: 2,
+        stutters: true,
+      }};
+
+const rule = {{ kind: "property" as const, name: "ExternalWaitEnds" }};
+const result = {{
+  spec: {{
+    module: "Orchestrator",
+    folder: {json.dumps(str(ROOT / "model"))},
+    variables: ["state", "counts"],
+    invariants: [],
+    properties: ["ExternalWaitEnds"],
+    deadlock: false,
+    written: [],
+  }},
+  graph: {{ states, steps }},
+  paths: undefined,
+  rules: [],
+  properties: [
+    {{ rule, outcome: "broken" as const, messages: undefined, bug, initialOnly: false }},
+  ],
+  exit: 1 as const,
+  stop: undefined,
+  drawing: undefined,
+  states: {{ distinct: states.size, initial: 1, complete: true, cut: false }},
+  messages: [],
+}};
+
+const mod = await import(pathToFileURL({json.dumps(str(view_path))}).href);
+const checked = checkView(mod, inspect);
+const compiled = compile(result, checked);
+const chart = [...(compiled.files.get("chart.mmd") ?? [])].join("");
+console.log(JSON.stringify({{ exit: compiled.exit, report: compiled.report, chart }}));
+""",
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(
+        [node, "--disable-warning=ExperimentalWarning", str(driver)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    if expected_error is not None:
+        assert proc.returncode != 0
+        assert f"The chart draws the step {expected_error}" in proc.stderr
+        assert "but the ExternalWaitEnds loop cannot take it there." in proc.stderr
+        return
+
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["exit"] == 1
+    assert "## ExternalWaitEnds breaks" in payload["report"]
+    assert f'The run stops in "{expected_loop_state}" forever.' in payload["report"]
+    labels = dict(re.findall(r"^  (s\d+): (.+)$", payload["chart"], re.MULTILINE))
+    edges = {
+        (labels[src], labels[dst]): label
+        for src, dst, label in re.findall(
+            r"^  (s\d+) --> (s\d+): (.+)$", payload["chart"], re.MULTILINE
+        )
+    }
+    assert edges[("waiting-external, 0 declined", "fixing")] == "declined"
+    assert edges[("waiting-external, 2 declined", "stuck")] == "3rd decline"
 
 
 def steps_run(stdout: str) -> list[int]:

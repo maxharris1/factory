@@ -155,6 +155,19 @@ break_end() {
   ' "$2"
 }
 
+break_has_state() {
+  awk -v head="## $1 breaks" -v state="$2" '
+    $0 == head { on = 1; next }
+    on && /^## / { exit }
+    on && /^[0-9]+\. / {
+      n = split($0, parts, ": ")
+      sub(/^[0-9]+\. /, "", parts[n])
+      if (parts[n] == state || index(parts[n], state ", ") == 1) found = 1
+    }
+    END { exit(found ? 0 : 1) }
+  ' "$3"
+}
+
 expect_break() {
   name=$1
   rule=$2
@@ -171,7 +184,7 @@ run_statechart() {
   RUN_LOG=$(mktemp)
   RUN_ERR=$(mktemp)
   set +e
-  "$STATECHART" "${2:-$spec}" --config "$cfg" --view "$view" --out "$RUN_OUT" >"$RUN_LOG" 2>"$RUN_ERR"
+  "$STATECHART" "${2:-$spec}" --config "$cfg" --view "${3:-$view}" --out "$RUN_OUT" >"$RUN_LOG" 2>"$RUN_ERR"
   RUN_CODE=$?
   set -e
 }
@@ -484,9 +497,11 @@ check_liveness() {
   grep -q '^## NoSilentStall breaks$' "$RUN_OUT/report.md" || fail "no-fairness did not break NoSilentStall"
 
   echo "23/23 fixture waiting on an external approver"
-  run_statechart "$root/model/fixtures/external-wait.cfg"
+  run_statechart "$root/model/fixtures/external-wait.cfg" "$spec" "$root/model/fixtures/external-wait.mjs"
   expect_clean external-wait 1
   grep -q '^## ExternalWaitEnds breaks$' "$RUN_OUT/report.md" || fail "external-wait did not break ExternalWaitEnds"
+  break_has_state ExternalWaitEnds waiting-external "$RUN_OUT/report.md" ||
+    fail "external-wait counterexample has no external wait"
 }
 
 if [ "$part" != liveness ]; then
