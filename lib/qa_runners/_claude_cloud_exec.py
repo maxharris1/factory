@@ -1353,7 +1353,7 @@ def _read_launch_receipt(path: Path, lane_id: str) -> dict[str, str | None] | No
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as exc:
-        raise _ExecError("os_error", f"cannot read launch receipt {path.name}: {exc}") from None
+        raise _ExecError("unresolved", f"cannot read launch receipt {path.name}: {exc}") from None
     fields = ("lane_id", "session_id", "url", "machine", "checkout")
     if not isinstance(data, dict) or data.get("lane_id") != lane_id:
         return None
@@ -1395,6 +1395,7 @@ def _op_launch(req: LaunchRequest, environ: Mapping[str, str], home: Path) -> di
     work_root = assert_safe_host_path(req.work_root, home=home)
     stem = _lane_stem(req.lane_id)
     receipt_path = assert_safe_host_path(work_root / "launches" / f"{stem}.json", home=home)
+    submitting = assert_safe_host_path(work_root / "launches" / f"{stem}.submitting", home=home)
     lane_lock = assert_safe_host_path(work_root / "launches" / f"{stem}.lock", home=home)
     with _file_lock(lane_lock):
         receipt = _read_launch_receipt(receipt_path, req.lane_id)
@@ -1411,33 +1412,45 @@ def _op_launch(req: LaunchRequest, environ: Mapping[str, str], home: Path) -> di
                 "member": receipt["member"],
                 "adopted": True,
             }
+        if submitting.exists():
+            raise _ExecError("unresolved", "previous launch submission is unresolved")
         too_large = brief_too_large(req.brief)
         if too_large is not None:
             raise _ExecError("brief_too_large", too_large)
         if not req.accounts:
             raise _ExecError("no_account", "no account is eligible to launch this lane")
-        reply, account = _launch_session(req, environ, home, work_root)
+        try:
+            reply, account = _launch_session(req, environ, home, work_root, submitting)
+        except _ExecError as exc:
+            if exc.kind != "timeout":
+                submitting.unlink(missing_ok=True)
+            raise
         launch_output = str(reply["output"])
         session_id, view_url, machine = launch_fields(launch_output)
         failed = launch_payload_error(launch_output) is not None or _looks_like_trust_prompt(launch_output)
-        if session_id and view_url and not failed:
-            _write_launch_receipt(
-                receipt_path,
-                {
-                    "lane_id": req.lane_id,
-                    "session_id": session_id,
-                    "url": view_url,
-                    "machine": machine,
-                    "checkout": str(reply["checkout"]),
-                    "config_dir": account.config_dir,
-                    "member": account.member,
-                },
-            )
+        if failed:
+            submitting.unlink(missing_ok=True)
+        elif session_id and view_url:
+            try:
+                _write_launch_receipt(
+                    receipt_path,
+                    {
+                        "lane_id": req.lane_id,
+                        "session_id": session_id,
+                        "url": view_url,
+                        "machine": machine,
+                        "checkout": str(reply["checkout"]),
+                        "config_dir": account.config_dir,
+                        "member": account.member,
+                    },
+                )
+            except _ExecError as exc:
+                raise _ExecError("unresolved", exc.error) from None
         return {**reply, "config_dir": account.config_dir, "member": account.member}
 
 
 def _launch_session(
-    req: LaunchRequest, environ: Mapping[str, str], home: Path, work_root: Path
+    req: LaunchRequest, environ: Mapping[str, str], home: Path, work_root: Path, submitting: Path
 ) -> tuple[dict[str, object], LaunchAccount]:
     cache_root = assert_safe_host_path(req.repo_cache, home=home)
     _assert_safe_source(req.remote_url, home=home)
@@ -1460,6 +1473,7 @@ def _launch_session(
             env=environ,
             home=home,
         )
+        _write_launch_receipt(submitting, {"lane_id": req.lane_id})
         last = len(req.accounts) - 1
         for index, account in enumerate(req.accounts):
             proc = _launch_claude(req, account, checkout, environ, home, first_account=index == 0)

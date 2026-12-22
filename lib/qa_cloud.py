@@ -4781,6 +4781,14 @@ class QaWorker:
             self._finish_telemetry(row)
             runner.stop(agent_id)
         except Exception as exc:
+            called_at = row.launch_called_at
+            if (
+                row.agent_id is None and submission_uncertain(exc) and called_at is not None
+                and self.queue.now() >= called_at + job.request.timeout_seconds
+            ):
+                self.log(f"qa lane {row.lane_id}: launch-unresolved on {row.runner}; not confirmed stopped")
+                self._close(row, "gap", f"launch-unresolved:{type(exc).__name__}")
+                return False
             self.log(f"qa lane {row.lane_id}: stop failed: {type(exc).__name__}; retrying")
             return False
         return True

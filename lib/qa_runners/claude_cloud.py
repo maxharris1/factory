@@ -81,6 +81,7 @@ from lib.qa_runners import (
     RunnerOutage,
     UsageLimit,
     register,
+    submission_uncertain,
     uncertain_submission,
 )
 from lib.qa_runners import _claude_cloud_exec
@@ -533,6 +534,14 @@ def _refuse_model_params(lane: Lane) -> None:
 def launch_failure_class(exc: Exception) -> LaunchFailureClass:
     failure = getattr(exc, "_launch_failure", None) if isinstance(exc, LaunchFailed) else None
     return failure if isinstance(failure, LaunchFailureClass) else LaunchFailureClass.UNKNOWN
+
+
+def _may_have_submitted(exc: LaunchError) -> bool:
+    return submission_uncertain(exc) or (
+        isinstance(exc, LaunchFailed)
+        and not isinstance(exc, BriefTooLarge)
+        and launch_failure_class(exc) in (LaunchFailureClass.NO_REPLY, LaunchFailureClass.UNKNOWN)
+    )
 
 
 class ProjectSetupFailure(StrEnum):
@@ -1039,7 +1048,7 @@ def _helper_outage(label: str, reply: Mapping[str, object]) -> Exception:
         if snippet:
             detail = f"{detail}; output: {snippet}"
     outage = RunnerOutage(f"claude helper on {label} failed ({reply.get('kind')}): {detail}")
-    return uncertain_submission(outage) if reply.get("kind") == "timeout" else outage
+    return uncertain_submission(outage) if reply.get("kind") in ("timeout", "unresolved") else outage
 
 
 def _helper_refused(label: str, reply: Mapping[str, object]) -> Exception:
@@ -1076,6 +1085,7 @@ _HELPER_FAILURES: dict[str, Callable[[str, Mapping[str, object]], Exception]] = 
     "brief_too_large": _helper_brief_too_large,
     "no_account": _helper_no_account,
     "timeout": _helper_outage,
+    "unresolved": _helper_outage,
     "not_found": _helper_outage,
     "os_error": _helper_outage,
     "git_timeout": _helper_outage,
@@ -1148,14 +1158,20 @@ class _RemoteHelper:
     transport: ByteTransport
 
     def run(
-        self, request: VersionRequest | LaunchRequest | StopRequest, *, timeout: float
+        self, request: VersionRequest | LaunchRequest | StopRequest, *, timeout: float, sent_before: bool = False
     ) -> tuple[subprocess.CompletedProcess[str], Mapping[str, object]]:
         argv = self.target.argv(_helper_script())
         payload = json.dumps(asdict(request) | {"op": _HELPER_OPS[type(request)]}).encode("utf-8")
-        reply = _helper_reply(
-            self.target.label, self.transport.exchange(argv, timeout=timeout, input=payload),
-            launch=isinstance(request, LaunchRequest),
-        )
+        try:
+            reply = _helper_reply(
+                self.target.label, self.transport.exchange(argv, timeout=timeout, input=payload),
+                launch=isinstance(request, LaunchRequest),
+            )
+        except LaunchError as exc:
+            if not sent_before:
+                raise
+            # Only the helper can tell whether the earlier send started a session.
+            raise uncertain_submission(RunnerOutage(str(exc))) from None
         if reply.get("ok") is True:
             return subprocess.CompletedProcess(argv, 0, _reply_stdout(reply), _reply_text(reply, "stderr")), reply
         kind = reply.get("kind")
@@ -1273,6 +1289,24 @@ class ClaudeCloudRunner:
             self._work_root() / "lanes" / f"{_lane_marker_stem(lane_id)}.dispatched",
             home=self._home,
         )
+
+    def _submission_marker(self, lane_id: str) -> Path:
+        return _assert_safe_host_path(
+            self._work_root() / "lanes" / f"{_lane_marker_stem(lane_id)}.submitting",
+            home=self._home,
+        )
+
+    @contextmanager
+    def _submitting(self, lane_id: str) -> Iterator[None]:
+        """Leave a marker behind unless the CLI definitely refused, so a replay never submits the lane again."""
+        marker = self._submission_marker(lane_id)
+        marker.touch()
+        try:
+            yield
+        except LaunchError as exc:
+            if not _may_have_submitted(exc):
+                marker.unlink(missing_ok=True)
+            raise
 
     def _sessions_dir(self) -> Path:
         return _assert_safe_host_path(self._work_root() / "sessions", home=self._home)
@@ -1607,8 +1641,11 @@ class ClaudeCloudRunner:
 
             helper = self._helper()
             dispatched = self._dispatch_marker(lane.lane_id)
+            sent_before = dispatched.exists()
+            if self._submission_marker(lane.lane_id).exists() or (helper is None and sent_before):
+                raise uncertain_submission(RunnerOutage("claude --cloud previous launch submission is unresolved"))
             # Only a lane sent to the helper before can hold a receipt the helper adopts ahead of its size check.
-            if helper is None or not dispatched.exists():
+            if not sent_before:
                 check_brief(lane.brief)
             try:
                 remote_url = self._validate_lane(lane)
@@ -1624,9 +1661,12 @@ class ClaudeCloudRunner:
                 else:
                     _write_json_if_absent(dispatched, {"lane_id": lane.lane_id})
                     try:
-                        started = self._remote_launch(helper, lane, remote_url, accounts, labels, attempted)
-                    except BriefTooLarge:
-                        dispatched.unlink(missing_ok=True)
+                        started = self._remote_launch(
+                            helper, lane, remote_url, accounts, labels, attempted, sent_before=sent_before
+                        )
+                    except LaunchError as exc:
+                        if not _may_have_submitted(exc):
+                            dispatched.unlink(missing_ok=True)
                         raise
             launched = replace(started.launched, served_by=started.pool_member, adopted=started.adopted)
             self._persist_markers(
@@ -1751,25 +1791,26 @@ class ClaudeCloudRunner:
                 self._prepare_checkout(lane, remote_url)
             argv = self.build_launch_argv(lane, cli_environment=account.cli_environment)
             attempted = True
-            try:
-                proc = self._run_pty(
-                    argv,
-                    cwd=checkout,
-                    env=cli_env,
-                    timeout=self.config.launch_timeout_seconds,
-                )
-            except _TrustPromptError as exc:
-                raise _workspace_refusal(str(checkout), str(exc), first_account=first_account) from None
-            except FileNotFoundError:
-                raise RunnerOutage("claude binary is not installed") from None
-            except subprocess.TimeoutExpired as exc:
-                raw_out = exc.output.decode("utf-8", "replace") if isinstance(exc.output, bytes) else (exc.output or "")
-                snippet = _sanitize_error_text(raw_out)
-                msg = f"claude --cloud launch timed out; output: {snippet}" if snippet else "claude --cloud launch timed out"
-                raise uncertain_submission(RunnerOutage(msg)) from None
-            except OSError as exc:
-                raise RunnerOutage(f"claude invocation failed: {exc}") from None
-            return _started(proc, str(checkout), account.config_dir, first_account=first_account)
+            with self._submitting(lane.lane_id):
+                try:
+                    proc = self._run_pty(
+                        argv,
+                        cwd=checkout,
+                        env=cli_env,
+                        timeout=self.config.launch_timeout_seconds,
+                    )
+                except _TrustPromptError as exc:
+                    raise _workspace_refusal(str(checkout), str(exc), first_account=first_account) from None
+                except FileNotFoundError:
+                    raise RunnerOutage("claude binary is not installed") from None
+                except subprocess.TimeoutExpired as exc:
+                    raw_out = exc.output.decode("utf-8", "replace") if isinstance(exc.output, bytes) else (exc.output or "")
+                    snippet = _sanitize_error_text(raw_out)
+                    msg = f"claude --cloud launch timed out; output: {snippet}" if snippet else "claude --cloud launch timed out"
+                    raise uncertain_submission(RunnerOutage(msg)) from None
+                except OSError as exc:
+                    raise RunnerOutage(f"claude invocation failed: {exc}") from None
+                return _started(proc, str(checkout), account.config_dir, first_account=first_account)
 
         with self._lock(checkout_lock):
             if isinstance(accounts, _Account):
@@ -1790,6 +1831,8 @@ class ClaudeCloudRunner:
         accounts: _Account | tuple[AccountTarget[_Account], ...],
         labels: Mapping[str, str],
         attempted_members: list[AccountTarget[_Account]],
+        *,
+        sent_before: bool,
     ) -> _Started:
         if isinstance(accounts, _Account):
             plan = AccountPlan((AccountTarget(lane.lane_id, accounts),), limited=False)
@@ -1823,6 +1866,7 @@ class ClaudeCloudRunner:
                 timeout=max(len(plan.order), 1) * launch_timeout
                 + (_LAUNCH_GIT_STEPS + 2 * len(lane.commits)) * DEFAULT_GIT_TIMEOUT_SECONDS
                 + _SSH_SLACK_SECONDS,
+                sent_before=sent_before,
             )
         except _NoEligibleAccount:
             raise plan.exhausted(None) from None

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import shutil
 import subprocess
 from collections.abc import Callable
 from dataclasses import replace
@@ -13,8 +15,13 @@ from lib.dispatch import qa as qa_dispatch
 from lib.handoff import parse_comment
 from lib.qa_cloud import BACKOFF_SECONDS
 from lib.qa_runners import Lane, Launched, RunnerOutage, submission_uncertain, uncertain_submission
-from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
+from lib.qa_runners import _claude_cloud_exec
+from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner, _default_run_pty
+from lib.remote import Exchanged
 from tests.qa_support import HEAD_A, HEAD_B
+from tests.test_qa_claude_cloud import (
+    _bot_transport, _calls, _lane, _runner, _runner_ignoring_synthetic_commits, _ssh_runner,
+)
 from tests.test_qa_cloud import (
     PRIVATE, WEIGHTED, Lab, _assert_never_claims_stopped, _assert_no_private_detail, _assignment_events,
     _blocked_comments, _Crash,
@@ -30,16 +37,31 @@ CALLED_AT = "SELECT launch_called_at FROM qa_lanes WHERE job_id = ?"
 
 
 def _lose_claude_reply(lab: Lab) -> None:
+    """Like the adapter, a lane submitted before is adopted from its receipt or stays uncertain."""
     fake = lab.fakes[CLAUDE]
     submit = fake.launch
+    submitted: set[str] = set()
 
     def lost(lane: Lane) -> Launched:
+        if lane.lane_id in submitted and lane.lane_id not in fake._by_lane:
+            raise uncertain_submission(RunnerOutage(PRIVATE))
+        submitted.add(lane.lane_id)
         launched = submit(lane)
         if launched.adopted:
             return launched
         raise uncertain_submission(RunnerOutage(PRIVATE))
 
     fake.launch = lost  # type: ignore[method-assign]
+
+
+def _crash_on(lab: Lab, method: str) -> None:
+    def crash(*_args: Any, **_kwargs: Any) -> None:
+        raise _Crash(f"worker died in {method}")
+
+    setattr(lab.worker, method, crash)
+    with pytest.raises(_Crash):
+        lab.tick()
+    lab.worker = lab.new_worker()
 
 
 def _acceptances(lab: Lab) -> dict[str, int]:
@@ -56,7 +78,7 @@ def _unresolved_claude_run(tmp_path: Path) -> tuple[Lab, float]:
     return lab, called_at
 
 
-@pytest.mark.parametrize("recovery", ["same-worker", "new-worker", "crash-before-close"])
+@pytest.mark.parametrize("recovery", ["same-worker", "new-worker", "crash-before-close", "crash-without-receipt"])
 @pytest.mark.parametrize("order", ["claude-first", "cursor-refused-first"])
 def test_lost_claude_reply_holds_one_acceptance_and_names_claude(tmp_path: Path, order: str, recovery: str) -> None:
     runners = (CLAUDE, CURSOR) if order == "claude-first" else (CURSOR, CLAUDE)
@@ -67,15 +89,12 @@ def test_lost_claude_reply_holds_one_acceptance_and_names_claude(tmp_path: Path,
     job = lab.enqueue(ids=1, runner=runners[0])
     launched_at = lab.run.now[0]
 
+    if recovery == "crash-without-receipt":
+        _crash_on(lab, "_close")
+        lab.fakes[CLAUDE]._by_lane.clear()
     if recovery == "crash-before-close":
-        def crash(*_args: Any, **_kwargs: Any) -> None:
-            raise _Crash("worker died before closing the lane")
-
         lab.silent.add((0, 1))
-        lab.worker._close = crash  # type: ignore[method-assign]
-        with pytest.raises(_Crash):
-            lab.tick()
-        lab.worker = lab.new_worker()
+        _crash_on(lab, "_close")
         lab.tick(3)
         assert lab.run.rows("SELECT runner, state, agent_id, launch_called_at FROM qa_lanes WHERE job_id = ?", job) == [
             (CLAUDE, "running", f"{CLAUDE}-1", launched_at)
@@ -156,6 +175,192 @@ def test_unresolved_claude_prior_isolates_other_work(tmp_path: Path, other: dict
     assert lab.run.now[0] < called_at + 300
     assert _acceptances(lab) == {CLAUDE: 1, CURSOR: 1}
     assert [(runner, reason) for runner, _, reason in lab.run.rows(LANES, job)] == [(CURSOR, None)]
+
+
+class _RealClaude:
+    """The real adapter over the offline CLI, rebuilt on every restart; `sessions` counts what the CLI accepted."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+        self.root, self.path = tmp_path / "claude", path
+        self.lose: Callable[[list[str]], BaseException] | None = None
+        self.drop: Exchanged | None = None
+        self.reached = True
+        self.transport, bot_state = _bot_transport(self.root)
+        self.state = self.root / "cli-state" if path == "local" else bot_state
+        self.state.mkdir(parents=True, exist_ok=True)
+        dispatch = self.transport.exchange
+        run_pty = _claude_cloud_exec._run_pty
+        self.lab = Lab(tmp_path / "lab", lanes=1, runners=(CLAUDE, CURSOR), gate="block")
+
+        def exchange(argv: Any, *, timeout: float, input: bytes = b"") -> Exchanged:
+            if not self.reached:
+                assert self.drop is not None
+                return self.drop
+            reply = dispatch(argv, timeout=timeout, input=input)
+            return self.drop or reply
+
+        def remote_pty(argv: Any, **kwargs: Any) -> Any:
+            return self._answer(argv, run_pty(argv, **kwargs))
+
+        monkeypatch.setattr(self.transport, "exchange", exchange)
+        monkeypatch.setattr(_claude_cloud_exec, "_run_pty", remote_pty)
+        self.restart()
+
+    def _answer(self, argv: Any, proc: Any) -> Any:
+        if self.lose is not None:
+            raise self.lose(argv)
+        return proc
+
+    def restart(self) -> None:
+        environments = {"full-stack": "ccpool_full_stack"}
+        if self.path == "local":
+            runner, _ = _runner(
+                self.root, environments=environments,
+                run_pty=lambda argv, **kwargs: self._answer(argv, _default_run_pty(argv, **kwargs)),
+            )
+        else:
+            runner = _ssh_runner(self.root, self.transport, environments=environments)
+        self.lab.fakes[CLAUDE] = _runner_ignoring_synthetic_commits(runner)  # type: ignore[assignment]
+        self.lab.worker = self.lab.new_worker()
+
+    @property
+    def sessions(self) -> int:
+        counter = self.state / "counter"
+        return int(counter.read_text(encoding="utf-8")) if counter.exists() else 0
+
+
+def _timed_out(argv: list[str]) -> BaseException:
+    return subprocess.TimeoutExpired(argv, 1, output="")
+
+
+def _killed(_argv: list[str]) -> BaseException:
+    return _Crash("worker died while the CLI ran")
+
+
+DROPPED = Exchanged(255, b"", "Connection closed")
+UNREACHABLE = Exchanged(255, b"", "ssh: connect to host bot.example port 22: Connection refused")
+AUTH_REFUSED = Exchanged(255, b"", "Permission denied (publickey).")
+
+
+@pytest.mark.parametrize(
+    ("path", "lose", "drop", "replay"),
+    [
+        ("local", _timed_out, None, None),
+        ("local", _killed, None, None),
+        ("helper", _timed_out, None, None),
+        ("helper", _killed, None, None),
+        ("helper", None, DROPPED, UNREACHABLE),
+        ("helper", None, DROPPED, AUTH_REFUSED),
+        ("helper", None, DROPPED, None),
+    ],
+    ids=[
+        "local-timeout", "local-killed", "helper-timeout", "helper-killed", "replay-unreachable",
+        "replay-auth-refused", "receipt-saved",
+    ],
+)
+def test_interrupted_claude_launch_never_submits_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, lose: Any, drop: Exchanged | None,
+    replay: Exchanged | None,
+) -> None:
+    claude = _RealClaude(tmp_path, monkeypatch, path)
+    lab = claude.lab
+    lab.silent.add((0, 1))
+    claude.lose, claude.drop = lose, drop
+    job = lab.enqueue(ids=1)
+    launched_at = lab.run.now[0]
+    _crash_on(lab, "_close")
+    assert claude.sessions == 1
+    assert lab.run.rows("SELECT state, launch_called_at FROM qa_lanes") == [("launching", launched_at)]
+
+    claude.lose, claude.drop, claude.reached = None, replay, replay is None
+    claude.restart()
+    lab.tick(3)
+
+    assert (claude.sessions, len(lab.fakes[CURSOR].agents)) == (1, 0)
+    assert lab.run.rows(CALLED_AT, job) == [(launched_at,)]
+    if drop is DROPPED and replay is None:
+        assert lab.run.rows("SELECT runner, state, agent_id FROM qa_lanes") == [
+            (CLAUDE, "running", "session_01TestClaude0001")
+        ]
+        return
+    assert lab.run.rows(LANES, job) == [(CLAUDE, "gap", UNRESOLVED)]
+    assert (lab.header()["result"], lab.header()["runner"]) == ("BLOCKED", CLAUDE)
+    _assert_never_claims_stopped(lab.only_comment(), "\n".join(lab.logs))
+
+
+@pytest.mark.parametrize("path", ["local", "helper", "unreachable"])
+def test_a_refused_claude_launch_still_retries_after_a_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    claude = _RealClaude(tmp_path, monkeypatch, path)
+    lab = claude.lab
+    mode = claude.state / "mode.json"
+    if path == "unreachable":
+        claude.drop, claude.reached = UNREACHABLE, False
+    else:
+        mode.write_text(json.dumps({"launch_error": {"text": "Error: 503 service unavailable"}}), encoding="utf-8")
+    job = lab.enqueue(ids=1)
+    _crash_on(lab, "_move_to_next")
+    assert claude.sessions == 0
+
+    mode.unlink(missing_ok=True)
+    claude.restart()
+    lab.run.now[0] += BACKOFF_SECONDS
+    lab.tick(3)
+
+    served = CURSOR if path == "unreachable" else CLAUDE
+    assert (claude.sessions, len(lab.fakes[CURSOR].agents)) == ((0, 1) if path == "unreachable" else (1, 0))
+    assert [row[0] for row in lab.run.rows(LANES, job)] == [served]
+
+
+def test_cancelled_uncertain_claude_launch_is_released_at_the_job_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    claude = _RealClaude(tmp_path, monkeypatch, "local")
+    lab = claude.lab
+    claude.lose = _timed_out
+    job = lab.enqueue(ids=1)
+    launched_at = lab.run.now[0]
+    _crash_on(lab, "_close")
+    claude.lose = None
+    claude.restart()
+    with lab.run.queue.connect() as connection:
+        connection.execute("UPDATE jobs SET state = 'cancelled' WHERE id = ?", (job,))
+
+    lab.tick()
+    assert lab.run.rows(LANES, job) == [(CLAUDE, "launching", None)]
+    lab.run.now[0] = launched_at + 300
+    lab.tick()
+
+    assert lab.run.rows(LANES, job) == [(CLAUDE, "gap", UNRESOLVED)]
+    assert claude.sessions == 1
+    assert [call for call in _calls(claude.state) if "-p" in call["argv"]] == []
+
+
+@pytest.mark.parametrize("damage", ["unreadable", "unwritable"])
+def test_a_damaged_helper_receipt_stays_uncertain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    transport, state = _bot_transport(tmp_path)
+    if damage == "unreadable":
+        _ssh_runner(tmp_path, transport).launch(_lane())
+        [receipt] = (tmp_path / "bot-work").rglob("launches/*.json")
+        receipt.write_text("{", encoding="utf-8")
+        shutil.rmtree(tmp_path / "work")
+    else:
+        write = _claude_cloud_exec._write_launch_receipt
+
+        def full_disk(path: Path, receipt: Any) -> None:
+            if "session_id" in receipt:
+                raise _claude_cloud_exec._ExecError("os_error", "cannot write launch receipt")
+            write(path, receipt)
+
+        monkeypatch.setattr(_claude_cloud_exec, "_write_launch_receipt", full_disk)
+    for _ in range(2):
+        with pytest.raises(RunnerOutage) as caught:
+            _ssh_runner(tmp_path, transport).launch(_lane())
+        assert submission_uncertain(caught.value)
+    assert len(_calls(state)) == 1
 
 
 def _git_timeout(tmp_path: Path) -> RunnerOutage:
