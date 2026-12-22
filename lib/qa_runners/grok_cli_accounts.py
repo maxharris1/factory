@@ -567,6 +567,7 @@ def select(
     summary = tuple(sorted(excluded.items()))
     if not ranked:
         return NoSelection("no-eligible-candidate", summary)
-    ranked.sort(key=lambda entry: entry[0])
+    # Only the account that already sent can match the lane's receipt, whatever its load is now.
+    ranked.sort(key=lambda entry: (entry[1].account != saved_account, entry[0]))
     order = tuple(launch for _, launch, _ in ranked)
     return Selection(order[0], order, _selected_scope(ranked[0][2], order[0]), summary)

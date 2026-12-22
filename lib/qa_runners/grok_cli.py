@@ -551,8 +551,9 @@ def plan_production_launch(
     """Run the readiness steps before the proof bundle, refusing at the first missing one.
 
     It never reads ``opt_in.proof_bundle``; its only side effects are read-only git calls on the checkout.
-    ``saved_account`` names the account on the lane's send receipt. That account's plan survives a closed
-    ``spend_start_before``, so use it only with a sender that rechecks the cutoff before each new send.
+    ``saved_account`` names the account on the lane's send receipt. While eligible, that account ranks first
+    and its plan survives a closed ``spend_start_before``, so use it only with a sender that rechecks the
+    cutoff before each new send.
     """
     code = _opt_in_issue(opt_in, now)
     if code is not None:

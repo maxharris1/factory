@@ -1842,19 +1842,23 @@ def test_transport_refuses_new_send_after_spend_cutoff(
     assert len(fake_cli.probes()) == len(fake_cli.invocations()) == 1 and fake_cli.reads() == []
 
 
+def _with_other_account(opt_in: ProductionOptIn, tmp_path: Path) -> ProductionOptIn:
+    other = _candidate(tmp_path / "other", "account-other")
+    opt_in.evidence.enroll(other, "login-other")
+    return replace(
+        opt_in, candidates=(*opt_in.candidates, other),
+        states=_reader(**{ACCOUNT: AccountState(), "account-other": AccountState()}),
+    )
+
+
 @pytest.mark.parametrize("closed_account_sent", [True, False])
 def test_transport_spend_cutoff_keeps_the_receipt_account(
     closed_account_sent: bool, ready: Any, transport: Any, fake_cli: _FakeCli, work_root: Path, tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     lane, opt_in = ready(proof=_proof(spend_blocked_until=NOW + 601, max_billable_seconds=600))
-    other = _candidate(tmp_path / "other", "account-other")
-    opt_in.evidence.enroll(other, "login-other")
-    both = replace(
-        opt_in, candidates=(*opt_in.candidates, other),
-        states=_reader(**{ACCOUNT: AccountState(), "account-other": AccountState()}),
-    )
-    sent = opt_in if closed_account_sent else replace(both, candidates=(other,))
+    both = _with_other_account(opt_in, tmp_path)
+    sent = opt_in if closed_account_sent else replace(both, candidates=both.candidates[1:])
     prepared = grok_cli.plan_production_launch(lane, sent, now=NOW)
     assert isinstance(prepared, grok_cli.LaunchPreparation)
     launched = GrokCliSender(_config(fake_cli.binary, work_root)).send(
@@ -1864,3 +1868,46 @@ def test_transport_spend_cutoff_keeps_the_receipt_account(
 
     assert transport(both).reconcile(lane) == launched
     assert len(fake_cli.invocations()) == 1 and fake_cli.reads() == []
+
+
+@pytest.mark.parametrize("at_cutoff", [False, True])
+def test_transport_recovers_on_the_receipt_account_after_load_changes(
+    at_cutoff: bool, ready: Any, transport: Any, fake_cli: _FakeCli, work_root: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lane, opt_in = ready(proof=_proof(spend_blocked_until=NOW + 601, max_billable_seconds=600))
+    both = _with_other_account(opt_in, tmp_path)
+    fake_cli.configure({"help": _LIVE_HELP, "exit_code": 1})
+    with pytest.raises(RunnerOutage, match="^grok-send-cli-failed$"):
+        transport(both).launch(lane)
+
+    def loaded(state: AccountState) -> ProductionOptIn:
+        return replace(both, states=_reader(**{ACCOUNT: state, "account-other": AccountState()}))
+
+    busy = loaded(AccountState(running=1))
+    saved_account = GrokCliSender(_config(fake_cli.binary, work_root)).saved_account
+    unsent = grok_cli.plan_production_launch(
+        replace(lane, lane_id="lane-other"), busy, now=NOW, saved_account=saved_account
+    )
+    assert isinstance(unsent, grok_cli.LaunchPreparation) and unsent.launch_plan.account == "account-other"
+
+    if at_cutoff:
+        monkeypatch.setitem(globals(), "NOW", NOW + 1)
+    run = {
+        "id": "run-7481", "account": ACCOUNT, "lane_id": lane.lane_id, "environment": lane.environment_name,
+        "head": lane.commits[0], "repo": lane.repo, "url": "https://grok.x.ai/runs/run-7481",
+    }
+    with pytest.raises(RunnerOutage, match="^grok-send-submission-unresolved$"):
+        transport(busy).launch(lane)
+    fake_cli.configure({
+        "help": _LIVE_HELP, "stdout": json.dumps(_SEND_REPLY), "get": json.dumps(run),
+        "list_stdout": json.dumps({"runs": [run], "next_cursor": None}),
+    })
+    with pytest.raises(LaunchFailed, match="^grok-send-receipt-binding-mismatch$"):
+        transport(loaded(AccountState(paused=True))).reconcile(lane)
+    assert fake_cli.reads() == [] and _receipt_state(work_root) == "submitting"
+
+    adopted = transport(busy).reconcile(lane)
+    assert adopted == Launched(agent_id=run["id"], url=run["url"]) and adopted.adopted is True
+    assert transport(busy).launch(lane) == adopted
+    assert len(fake_cli.reads()) == 2 and len(fake_cli.probes()) == len(fake_cli.invocations()) == 1
