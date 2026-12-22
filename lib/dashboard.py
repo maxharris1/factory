@@ -388,6 +388,7 @@ import ipaddress
 import json
 import math
 import os
+import pickle
 import re
 import sqlite3
 import shutil
@@ -396,7 +397,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import NamedTuple, cast
+from typing import NamedTuple, TypeVar, cast
 from urllib.parse import unquote, urlsplit
 
 import yaml
@@ -701,6 +702,83 @@ def _scrub(value: object) -> object:
     return value
 
 
+# --- reuse between builds -----------------------------------------------------
+
+ROLLUP_SECONDS = 60.0
+T = TypeVar("T")
+
+
+_AGE_MARK = -7_310_946_285_013
+
+
+def _without_ages(record: dict) -> tuple[dict, list[int]]:
+    """The record with a mark for each age that grows while its ticket stands
+    still (even a finished one's), and those ages in the order JSON sorts them."""
+    ages: list[int] = []
+    still = dict(record)
+    if type(record.get("state_age_seconds")) is int:
+        ages.append(record["state_age_seconds"])
+        still["state_age_seconds"] = _AGE_MARK
+    visits = []
+    for visit in record.get("visits", ()):
+        if visit["current"] and type(visit["duration_seconds"]) is int:
+            ages.append(visit["duration_seconds"])
+            visit = {**visit, "duration_seconds": _AGE_MARK}
+        visits.append(visit)
+    if visits:
+        still["visits"] = visits
+    return still, ages
+
+
+class RecordTexts(dict[str, str]):
+    """Each ticket record as the scrubbed JSON text tickets.json carries."""
+
+
+class BuildCache:
+    """What one long-lived process carries from one snapshot build to the next.
+
+    A ticket record is scrubbed and encoded again only when its raw value
+    changed, its ticking ages aside (_without_ages): those are numbers, which
+    _scrub never alters, and are written into the kept text. The raw value is
+    compared by a digest of its pickle, which keeps str apart from the str types
+    _scrub leaves alone, so text is reused only for a record _scrub would treat
+    the same way. Week-long rollups are kept for ROLLUP_SECONDS. One build runs
+    at a time, so nothing here locks.
+    """
+
+    def __init__(self) -> None:
+        self._records: dict[str, tuple[bytes, list[str]]] = {}
+        self._rollups: dict[str, tuple[object, float, object]] = {}
+
+    def record_texts(self, records: Mapping[str, dict]) -> RecordTexts:
+        held: dict[str, tuple[bytes, list[str]]] = {}
+        texts = RecordTexts()
+        for name, record in records.items():
+            still, ages = _without_ages(record)
+            digest = hashlib.blake2b(pickle.dumps(still, protocol=5), digest_size=32).digest()
+            before = self._records.get(name)
+            if before is None or before[0] != digest:
+                before = (digest, _compact(_scrub(still)).split(str(_AGE_MARK)))
+            pieces = before[1]
+            if len(pieces) != len(ages) + 1:  # the mark's own digits are in the record
+                texts[name] = _compact(_scrub(record))
+                continue
+            held[name] = before
+            texts[name] = pieces[0] + "".join(
+                json.dumps(age) + piece for age, piece in zip(ages, pieces[1:])
+            )
+        self._records = held
+        return texts
+
+    def rollup(self, name: str, key: object, now: float, compute: Callable[[], T]) -> T:
+        held = self._rollups.get(name)
+        if held is not None and held[0] == key and 0 <= now - held[1] < ROLLUP_SECONDS:
+            return cast(T, held[2])
+        value = compute()
+        self._rollups[name] = (key, now, value)
+        return value
+
+
 # --- reading ------------------------------------------------------------------
 
 
@@ -834,6 +912,7 @@ def collect_snapshot(
     routing_path: Path = ROOT / ROUTING_PATH,
     inbox_waits: dict[tuple[str, str], tuple[str, str]] | None = None,
     project_registry: ProjectIdentityRegistry | None = None,
+    cache: BuildCache | None = None,
 ) -> dict:
     """Read everything once. `last_cycle_at` is when the poller's last cycle
     ended (the live push passes it); without it poll health is "unknown".
@@ -854,7 +933,8 @@ def collect_snapshot(
     routing panel shows what a new job runs; None looks at no waiter.
     `inbox_waits`, when given, is filled with each waiting ticket's stored
     (casefolded repo, ticket id) mapped to its raw wait key and its INBOX
-    record."""
+    record. With a `cache`, RECORDS holds RecordTexts and the harness report
+    and post-ship outcomes may be ROLLUP_SECONDS old."""
     from lib import fault_wake, self_deploy
 
     if (
@@ -903,17 +983,30 @@ def collect_snapshot(
         pause = intake_pause.read(connection)
         mix = routing_settings.mix(connection)
         version = "defaults" if mix["version"] is None else mix["version"]
-        week, current = harness_report.windowed(
-            connection,
-            [
-                harness_report.Window(since=now - HARNESS_REPORT_WINDOW),
-                harness_report.Window(since=mix["saved_at"], mix=version),
-            ],
+
+        def harness_windows() -> list[list[harness_report.Row]]:
+            return harness_report.windowed(
+                connection,
+                [
+                    harness_report.Window(since=now - HARNESS_REPORT_WINDOW),
+                    harness_report.Window(since=mix["saved_at"], mix=version),
+                ],
+            )
+
+        week, current = (
+            harness_windows()
+            if cache is None
+            else cache.rollup("harness report", (version, mix["saved_at"]), now, harness_windows)
         )
         total_slots = sum(
             max(0, _slot_max(item) or 0) for item in machine_items if item.get("enabled", True) is True
         )
-        measures = report_measures.measures(connection, now, total_slots=total_slots or None)
+        measures = report_measures.measures(
+            connection,
+            now,
+            total_slots=total_slots or None,
+            reuse=None if cache is None else lambda compute: cache.rollup("outcomes", None, now, compute),
+        )
         open_faults = fault_wake.read_open_faults(connection, lambda: self_deploy.own_repo(ROOT))
         knowledge = dashboard_knowledge.ticket_knowledge(
             connection,
@@ -1083,7 +1176,11 @@ def collect_snapshot(
         INBOX: inbox_packets(db["tickets"], db["inbox_history"], db["inbox_substance"], db["inbox_briefs"]),
     }
     snapshot["ci_lane"] = ci_lane(snapshot)
+    if cache is not None:
+        del snapshot[RECORDS]
     snapshot = cast(dict, _scrub(snapshot))
+    if cache is not None:
+        snapshot[RECORDS] = cache.record_texts(records)
     snapshot["machine_faults"] = []
     for fault in machine.needs_model(snapshot).faults:
         row = {"kind": fault.kind, "device": fault.device, "title": fault.title}
@@ -4123,7 +4220,12 @@ def snapshot_text(snapshot: dict, name: str) -> str:
 
 
 def tickets_json(snapshot: dict) -> str:
-    return _compact_json(TICKETS_SCHEMA, snapshot, snapshot.get(RECORDS, {}))
+    records = snapshot.get(RECORDS, {})
+    if not isinstance(records, RecordTexts):
+        return _compact_json(TICKETS_SCHEMA, snapshot, records)
+    head = _compact_json(TICKETS_SCHEMA, snapshot, {}).removesuffix("{}}\n")
+    tickets = ",".join(f"{_compact(name)}:{records[name]}" for name in sorted(records))
+    return f"{head}{{{tickets}}}}}\n"
 
 
 def inbox_json(snapshot: dict) -> str:
@@ -4131,19 +4233,18 @@ def inbox_json(snapshot: dict) -> str:
 
 
 def _compact_json(schema: int, snapshot: dict, tickets: dict) -> str:
+    return _compact({
+        "schema": schema,
+        "generated_at_epoch": snapshot.get("generated_at_epoch"),
+        "tickets": tickets,
+    }) + "\n"
+
+
+def _compact(value: object) -> str:
     """Compact JSON with sorted keys, and <, > and & written as JSON escapes
     so no markup survives in the file even outside a JSON parser."""
-    text = json.dumps(
-        {
-            "schema": schema,
-            "generated_at_epoch": snapshot.get("generated_at_epoch"),
-            "tickets": tickets,
-        },
-        separators=(",", ":"),
-        sort_keys=True,
-        allow_nan=False,
-    )
-    return text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026") + "\n"
+    text = json.dumps(value, separators=(",", ":"), sort_keys=True, allow_nan=False)
+    return text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
 def _temp_name(path: Path, temps: list[str], *, suffix: str = ".tmp") -> str:

@@ -43,6 +43,7 @@ from pathlib import Path
 from lib import health
 from lib.dashboard import (
     EVALS,
+    BuildCache,
     DashboardError,
     collect_snapshot,
     waiter_argv,
@@ -268,6 +269,7 @@ def collect(
     poll_seconds: int = POLL_SECONDS,
     orch: OrchConfig | None = None,
     publish_seconds: float | None = None,
+    cache: BuildCache | None = None,
 ) -> dict:
     """A None path takes the default the module docstring names."""
     snapshot = collect_snapshot(
@@ -283,6 +285,7 @@ def collect(
         orch=orch,
         publish_seconds=publish_seconds,
         waiters=waiter_argv(),
+        cache=cache,
     )
     state = _env_path("ORCH_STATE_DIR") or Path.home() / ".local/state/factory"
     snapshot[EVALS] = collect_weekly(evals_dir if evals_dir is not None else state / "evals", now)

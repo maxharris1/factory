@@ -12,7 +12,8 @@ after it ends, and a read never waits on a rebuild: the first reader past the
 TTL starts one background refresh, and every reader keeps serving the last
 build until the refresh swaps in the new one. A failed build logs one line and
 keeps serving the last good build until the next attempt, one TTL later; with
-no good build yet, `read` raises `SnapshotUnavailable`.
+no good build yet, `read` raises `SnapshotUnavailable`. Builds share a
+`BuildCache`, so only ticket records that changed are redacted and encoded again.
 
 `warm` starts the first build in a background thread, so readers that arrive
 during it wait on the lock and reuse it instead of paying for their own.
@@ -37,7 +38,14 @@ from pathlib import Path
 from typing import BinaryIO
 
 from lib import qa_run_detail
-from lib.dashboard import RAW_LINE_LIMIT, SNAPSHOT_FILES, DashboardError, open_readonly, snapshot_text
+from lib.dashboard import (
+    RAW_LINE_LIMIT,
+    SNAPSHOT_FILES,
+    BuildCache,
+    DashboardError,
+    open_readonly,
+    snapshot_text,
+)
 from lib.dashboard_cli import collect, load_config, poll_log
 from lib.health import et
 
@@ -355,6 +363,7 @@ class DirectSnapshot:
         self._error = "no build yet"
         self._due = float("-inf")
         self._marker: NewestCycleEnd | None = None
+        self._cache = BuildCache()
         self._refresher: threading.Thread | None = None
         self._closed = False
 
@@ -469,4 +478,5 @@ class DirectSnapshot:
             job_states=job_states,
             poll_seconds=poll_seconds,
             orch=orch,
+            cache=self._cache,
         )

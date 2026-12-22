@@ -1,6 +1,7 @@
 import sqlite3
 from bisect import bisect_left
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import NamedTuple
 
@@ -52,8 +53,13 @@ _TABLES = (
 
 
 def measures(
-    connection: sqlite3.Connection, now: float, *, total_slots: int | None = None
+    connection: sqlite3.Connection,
+    now: float,
+    *,
+    total_slots: int | None = None,
+    reuse: Callable[[Callable[[], list[post_ship.Outcome]]], list[post_ship.Outcome]] | None = None,
 ) -> dict[str, object]:
+    """`reuse` may answer the post-ship outcomes, most of the work here, from an earlier call."""
     epoch.register(connection)
     schema = snapshot_schema(connection)
     moves = ticket_moves(connection, schema)
@@ -75,7 +81,11 @@ def measures(
     }
     jobs = _ci_jobs(connection, schema)
     ci = {name: _ci_window(jobs, set(moves), now - span, now) for name, span in WINDOWS}
-    outcomes = post_ship.outcomes(connection, schema, ships)
+
+    def shipped() -> list[post_ship.Outcome]:
+        return post_ship.outcomes(connection, schema, ships)
+
+    outcomes = shipped() if reuse is None else reuse(shipped)
     shipped_hold = {
         name: post_ship.hold_window(outcomes, untimed, now - span, now) for name, span in WINDOWS
     }

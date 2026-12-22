@@ -23,6 +23,7 @@ empty. This server:
   bundle), the files `orch dashboard push` writes. Every other path, including the weekly-*.json reports, dot-files
   such as the push's temp files and anything with `..` or an encoded slash, is
   404, and no directory is ever listed;
+- gzips the four JSON files for a client that accepts it, and never a page;
 - answers GET and HEAD for the retired pages (REDIRECTS) with a
   301 to their Mission Control page, before any auth check, with a relative
   Location that keeps the query, so it resolves under a mount prefix too;
@@ -289,6 +290,7 @@ from __future__ import annotations
 import base64
 import collections
 import contextlib
+import gzip
 import hashlib
 import hmac
 import http.client
@@ -4922,6 +4924,13 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         if name is None or data is None:
             self._send(404, b"not found\n", "text/plain; charset=utf-8", body=body)
             return
+        if path in JSON_READS:
+            headers = {**SECURITY_HEADERS, "Vary": "Accept-Encoding"}
+            if accepts_gzip(self.headers.get("Accept-Encoding") or ""):
+                data = self.server.packed.read(name, data)  # type: ignore[attr-defined]
+                headers["Content-Encoding"] = "gzip"
+            self._send(200, data, CONTENT_TYPES[name], body=body, headers=headers)
+            return
         self._send(200, data, CONTENT_TYPES[name], body=body)
 
     def _serve_static(self, name: str, *, body: bool) -> None:
@@ -4971,8 +4980,10 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             self.wfile.write(chunk)
             remaining -= len(chunk)
 
-    def _send(self, code: int, data: bytes, content_type: str, *, body: bool) -> None:
-        self._send_head(code, content_type, len(data), SECURITY_HEADERS)
+    def _send(
+        self, code: int, data: bytes, content_type: str, *, body: bool, headers: dict[str, str] = SECURITY_HEADERS
+    ) -> None:
+        self._send_head(code, content_type, len(data), headers)
         if body:
             self.wfile.write(data)
 
@@ -5010,6 +5021,31 @@ SIGNIN_ROUTES = {
 }
 
 
+def accepts_gzip(header: str) -> bool:
+    for part in header.lower().split(","):
+        coding, *parameters = (piece.strip() for piece in part.split(";"))
+        if coding == "gzip":
+            return not any(re.fullmatch(r"q\s*=\s*0(\.0*)?", piece) for piece in parameters)
+    return False
+
+
+class PackedReads:
+    """The gzip form of each JSON read, made when first asked for and kept until
+    the body changes. Only JSON is packed: a page may carry session state, and
+    a compressed secret can be guessed from response sizes."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._held: dict[str, tuple[bytes, bytes]] = {}
+
+    def read(self, name: str, data: bytes) -> bytes:
+        with self._lock:
+            held = self._held.get(name)
+            if held is None or held[0] != data:
+                held = self._held[name] = (data, gzip.compress(data, compresslevel=1, mtime=0))
+            return held[1]
+
+
 class SnapshotServer(ThreadingHTTPServer):
     block_on_close = False
 
@@ -5024,6 +5060,7 @@ class SnapshotServer(ThreadingHTTPServer):
         self._reads: set[socket.socket] = set()
         self._mutations: set[socket.socket] = set()
         self.draining = threading.Event()
+        self.packed = PackedReads()
         self.root = root
         self.session_store: SessionStore | None = None
         self.actions: Actions | None = None

@@ -753,3 +753,84 @@ def test_qa_run_details_cache_revalidates_expiry_retention_pruning_and_supersess
         assert after_prune["evidence"]["scenarios"][0]["after"]["status"] == "pruned"
     finally:
         cache_prune.close()
+
+
+def test_a_reused_cache_gives_the_bodies_a_fresh_build_gives(tmp_path: Path, fixed_uptime: None) -> None:
+    """The same process across a quiet build, then a job added to one ticket."""
+    where = state(tmp_path)
+    kept = direct(where, ttl=0)
+    for change in (None, None, "added-job"):
+        if change is not None:
+            with contextlib.closing(sqlite3.connect(where.db)) as connection:
+                add_job(connection, change)
+                connection.commit()
+        kept._rebuild()
+        fresh = direct(where)
+        fresh._rebuild()
+        assert kept._bodies is not None and fresh._bodies is not None
+        for name in SNAPSHOT_FILES:
+            assert kept._bodies[name] == fresh._bodies[name], name
+        plain = dashboard_cli.collect(
+            where.db, now=NOW, log=where.log, evals_dir=where.evals, refresh_seconds=20,
+        )
+        assert json.loads(kept._bodies["tickets.json"]) == json.loads(dashboard.tickets_json(plain))
+        assert kept._bodies["tickets.json"].decode() == dashboard.tickets_json(plain)
+
+
+def test_only_a_changed_record_is_scrubbed_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = dashboard.BuildCache()
+    scrubbed: list[object] = []
+    real = dashboard._scrub
+    monkeypatch.setattr(dashboard, "_scrub", lambda value: scrubbed.append(value) or real(value))
+    secret = "ghp_" + "a" * 36
+    records = {"a": {"title": f"<b> {secret}"}, "b": {"title": "two"}, "gone": {"title": "x"}}
+    first = cache.record_texts(records)
+    assert secret not in first["a"] and "<" not in first["a"]
+    scrubbed.clear()
+    changed = {"a": dict(records["a"]), "b": {"title": f"two {secret}"}}
+    second = cache.record_texts(changed)
+    assert [item for item in scrubbed if isinstance(item, dict)] == [changed["b"]]
+    assert second["a"] == first["a"] and secret not in second["b"] and set(second) == {"a", "b"}
+
+
+def test_a_record_whose_ages_alone_grew_is_not_scrubbed_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    def record(age: int, title: str = "one") -> dict:
+        return {
+            "state_age_seconds": age,
+            "title": title,
+            "visits": [
+                {"state": "building", "current": False, "duration_seconds": 5},
+                {"state": "shipped", "current": True, "duration_seconds": age + 1},
+            ],
+        }
+
+    cache = dashboard.BuildCache()
+    cache.record_texts({"a": record(10)})
+    real = dashboard._scrub
+    monkeypatch.setattr(dashboard, "_scrub", lambda value: pytest.fail("scrubbed an unchanged record"))
+    assert json.loads(cache.record_texts({"a": record(900)})["a"]) == record(900)
+    monkeypatch.setattr(dashboard, "_scrub", real)
+    digits = str(dashboard._AGE_MARK)
+    for age in (1, 2):
+        assert json.loads(cache.record_texts({"a": record(age, digits)})["a"]) == record(age, digits)
+
+
+def test_text_kept_for_a_trusted_type_is_not_reused_for_plain_text() -> None:
+    """_scrub leaves a CommentId alone, so the same characters as str must be redacted."""
+    cache = dashboard.BuildCache()
+    secret = "ghp_" + "a" * 36
+    assert secret in cache.record_texts({"a": {"id": dashboard.max_actions.CommentId(secret)}})["a"]
+    assert secret not in cache.record_texts({"a": {"id": secret}})["a"]
+
+
+def test_a_rollup_is_kept_for_a_minute_and_for_its_key_only() -> None:
+    cache = dashboard.BuildCache()
+    made = iter(range(10))
+
+    def ask(key: object, now: float) -> int:
+        return cache.rollup("report", key, now, lambda: next(made))
+
+    assert [ask("v1", 100.0), ask("v1", 159.0)] == [0, 0]
+    assert ask("v1", 160.0) == 1
+    assert ask("v2", 161.0) == 2
+    assert ask("v2", 150.0) == 3  # the clock went back

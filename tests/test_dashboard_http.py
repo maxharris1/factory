@@ -7,6 +7,7 @@ are served, never anything outside the directory, never a listing.
 """
 
 import contextlib
+import gzip
 import http.client
 import importlib.util
 import io
@@ -104,6 +105,56 @@ def test_serves_the_ticket_page(site: Path, get) -> None:
     assert body.decode() == "<!doctype html><title>ticket</title>"
     assert headers["content-type"] == "text/html; charset=utf-8"
     assert get("/ticket.html/x")[0] == 404
+
+
+def _raw_get(port: int, path: str, accept: str | None, method: str = "GET") -> tuple[dict[str, str], bytes]:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.request(method, path, headers={} if accept is None else {"Accept-Encoding": accept})
+        response = connection.getresponse()
+        assert response.status == 200
+        return {key.lower(): value for key, value in response.getheaders()}, response.read()
+    finally:
+        connection.close()
+
+
+@pytest.fixture
+def port(site: Path):
+    server = server_module.make_server("127.0.0.1", 0, site)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server.server_address[1]
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=5)
+
+
+def test_json_reads_are_gzipped_for_a_client_that_takes_it(site: Path, port: int) -> None:
+    for text in ('{"n": 1}', '{"n": 2}'):
+        (site / "status.json").write_text(text, encoding="utf-8")
+        plain, body = _raw_get(port, "/status.json", None)
+        assert (body.decode(), "content-encoding" in plain) == (text, False)
+        packed, body = _raw_get(port, "/status.json", "br, gzip;q=0.5")
+        assert packed["content-encoding"] == "gzip"
+        assert gzip.decompress(body).decode() == text
+        assert packed["content-length"] == str(len(body))
+        assert plain["vary"] == packed["vary"] == "Accept-Encoding"
+        for name, value in server_module.SECURITY_HEADERS.items():
+            assert plain[name.lower()] == packed[name.lower()] == value
+        head, empty = _raw_get(port, "/status.json", "gzip", "HEAD")
+        assert (head["content-length"], empty) == (packed["content-length"], b"")
+
+
+@pytest.mark.parametrize("accept", ["", "br", "gzip;q=0", "gzip; q=0.000", "x-gzip2"])
+def test_a_client_that_refuses_gzip_gets_plain_json(site: Path, port: int, accept: str) -> None:
+    (site / "status.json").write_text("{}", encoding="utf-8")
+    headers, body = _raw_get(port, "/status.json", accept)
+    assert ("content-encoding" in headers, body) == (False, b"{}")
+
+
+def test_pages_are_never_gzipped(port: int) -> None:
+    headers, body = _raw_get(port, "/index.html", "gzip")
+    assert ("content-encoding" in headers, body.decode()) == (False, INDEX)
 
 
 RETIRED = {
