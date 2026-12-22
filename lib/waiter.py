@@ -202,7 +202,9 @@ from lib.telemetry import STATE_DIR_ENV
 from lib.wait import (
     OWNING_BOTS,
     POLL_SECONDS,
+    QUEUE_CHECK_SECONDS,
     Locked,
+    QueuedWork,
     claim_once,
     lock_backoff,
     retry_locked,
@@ -733,6 +735,7 @@ class Waiter:
         self._container_lines: set[str] = set()
         self._leftover_tries: dict[str, dict[str, int]] = {}
         self._locked = 0
+        self._work = QueuedWork(queue, self.recipient, clock)
         self._recovered = False
         self._claimer = (os.getpid(), process_start(os.getpid()))
         self.drain = drain
@@ -765,6 +768,8 @@ class Waiter:
         if self._draining():
             return None
         self._retry_waiting_gates()
+        if not self._work.claim_now() and not self._locked:
+            return None
         try:
             claimed = claim_once(
                 self.queue, self.recipient, self.pool, autostart=self._claimer
@@ -1013,13 +1018,26 @@ class Waiter:
         while not stop.is_set():
             if self.step() is not None:
                 continue
-            stop.wait(lock_backoff(self._locked) if self._locked else poll)
+            if self._locked:
+                stop.wait(lock_backoff(self._locked))
+            elif self._draining_for is not None:  # claims nothing, so new work must not wake it
+                stop.wait(poll)
+            else:
+                self._rest(stop, poll)
         self._reap()
         if self._children:
             self.log(
                 f"stopping; leaving {len(self._children)} running jobs to their orch job run"
             )
         return 0
+
+    def _rest(self, stop: Stop, poll: float) -> None:
+        """Wait `poll` seconds, or until a new job is queued for this waiter."""
+        left = poll
+        while left > 0 and not stop.wait(min(QUEUE_CHECK_SECONDS, left)):
+            left -= QUEUE_CHECK_SECONDS
+            if left > 0 and self._work.arrived():
+                return
 
     def _box_held(self) -> device_sync.Row | None:
         try:
