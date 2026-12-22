@@ -8,6 +8,7 @@ import re
 import threading
 from collections.abc import Callable
 from datetime import date, timedelta
+from email.message import Message
 from html import escape as html_escape, unescape as html_unescape
 from pathlib import Path
 from types import SimpleNamespace
@@ -706,6 +707,7 @@ def test_evals_json_is_401_json_when_signed_out_like_the_other_snapshot_json(sit
         source=server_module.DirSource(server_module.open_root(site)),
     )
     handler.client_address = ("127.0.0.1", 0)
+    handler.headers = Message()
     handler._action_client = lambda: "127.0.0.1"
     handler._cookie = lambda _: None
     out: list[tuple[int, str, bytes]] = []
