@@ -519,6 +519,10 @@ def test_launch_real_git_clean_checkout_recovery_and_advancing_tip(tmp_path: Pat
     assert not nested.exists()
     assert (checkout / "README.md").read_text(encoding="utf-8") == "updated upstream\n"
 
+    assert _git("for-each-ref", "--format=%(refname) %(objecttype) %(objectname)", "refs/tags", cwd=checkout) == (
+        f"{mod.repository_binding_tag('ACME/App')} commit {second_sha}"
+    )
+
     bare = repo_cache / "acme__app.git"
     assert _git("for-each-ref", "refs/factory-qa/", cwd=bare) == ""
 

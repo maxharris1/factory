@@ -31,7 +31,7 @@ from lib.brief import qa as qa_brief
 from lib.brief.qa import WORKTREE, LaneFacts, Scenario, pack_ids
 from lib.factory_md import QaLane, QaLanePrerequisites
 from lib.qa_cloud import LaneRow, qa_id, rejection, s_id
-from lib.qa_runners._claude_cloud_exec import LAUNCH_ARGUMENT_CAP
+from lib.qa_runners._claude_cloud_exec import LAUNCH_ARGUMENT_CAP, repository_binding_tag
 from lib.qa_runners.claude_cloud import BriefTooLarge, check_brief
 from lib.qa_storage import (
     HEARTBEAT_CAP, HEARTBEAT_ENTRIES, STARTUP_PHASES, STARTUP_RECEIPT_CAP, CheckpointLinks, DownloadLink,
@@ -70,6 +70,8 @@ HEADINGS = [
     "What a lane never does",
 ]
 NAMES = ("cleffy", "acme", "claude", "cursor", "anthropic", "openai", "codex", "grok")
+ORIGIN = f"https://github.com/{QA_FACTS.repo}.git"
+FORK = "https://x-access-token:origin-secret@github.com/someone-else/fork.git"
 
 
 def sections(brief: str) -> dict[str, str]:
@@ -112,7 +114,7 @@ def test_environment_manifest_labels_dispatched_and_rehearsal_distinctly() -> No
         facts = replace(QA_FACTS, environment_manifest=manifest)
         brief = render_qa_brief(facts, "claude-cloud")
         assert brief == render_qa_brief(facts, "cursor-cloud")
-        assert not any(name in brief.lower() for name in NAMES)
+        assert not any(name in brief.replace(QA_FACTS.repo, "").lower() for name in NAMES)
         found = sections(brief)
         block = found.pop("Environment manifest")
         assert block.splitlines()[1] == label
@@ -246,12 +248,20 @@ def run_script(
     )
 
 
-def run_exact_commit(clone: Path, sha: str, worktree: Path, *, timeout: float = 20) -> subprocess.CompletedProcess[str]:
-    brief = render_qa_brief(replace(QA_FACTS, commit=sha), "claude-cloud")
+def run_exact_commit(
+    clone: Path, sha: str, worktree: Path, *, repo: str = QA_FACTS.repo, timeout: float = 20,
+) -> subprocess.CompletedProcess[str]:
+    brief = render_qa_brief(replace(QA_FACTS, repo=repo, commit=sha), "claude-cloud")
     return run_brief_block(brief, "Exact commit", clone, {WORKTREE: worktree}, timeout=timeout)
 
 
-def _clone_without_remotes(tmp_path: Path, *, tag_pr: bool) -> tuple[Path, str]:
+def bind_clone(clone: Path, repo: str = QA_FACTS.repo) -> None:
+    _git("update-ref", repository_binding_tag(repo), "HEAD", cwd=clone)
+
+
+def _clone_without_remotes(
+    tmp_path: Path, *, tag_pr: bool, bind: str | None = QA_FACTS.repo,
+) -> tuple[Path, str]:
     clone = tmp_path / "clone"
     _git("init", "-b", "main", clone, cwd=tmp_path)
     (clone / "README.md").write_text("base\n", encoding="utf-8")
@@ -264,6 +274,8 @@ def _clone_without_remotes(tmp_path: Path, *, tag_pr: bool) -> tuple[Path, str]:
     _git("checkout", "main", cwd=clone)
     if tag_pr:
         _git("tag", f"factory-qa/{sha}", sha, cwd=clone)
+    if bind:
+        bind_clone(clone, bind)
     _git("branch", "-D", "pr", cwd=clone)
     if not tag_pr:
         _git("reflog", "expire", "--expire=now", "--all", cwd=clone)
@@ -295,6 +307,225 @@ def test_exact_commit_never_waits_on_a_human_and_blocks_on_a_failed_checkout() -
         "never adds a remote", "never asks to attach a repository", "never waits for a reply",
         "status `BLOCKED`", "the git output", "Hand-over",
     ))
+
+
+def _start_lane(
+    cwd: Path, facts: LaneFacts, tmp_path: Path, *, runner: str = "claude-cloud", boot: bool = True, **options: object,
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    brief = render_qa_brief(facts, runner)
+    blocks = [brief_block(brief, "Exact commit")]
+    if boot:
+        blocks += [f"cd {WORKTREE}", brief_block(brief, "Boot")]
+    trace = tmp_path / "git-trace"
+    env = {**GIT_ENV, "GIT_TRACE": str(trace), "GIT_CEILING_DIRECTORIES": str(tmp_path), "GIT_ALLOW_PROTOCOL": "file"}
+    proc = run_script(
+        "\n".join(blocks), cwd, {WORKTREE: tmp_path / "wt", "/tmp/swarm-42": tmp_path / "swarm"}, env=env, **options,
+    )
+    return proc, trace.read_text()
+
+
+def _assert_setup_blocked(
+    proc: subprocess.CompletedProcess[str], trace: str, facts: LaneFacts, tmp_path: Path, *, setup: str,
+    runner: str = "claude-cloud", secrets: tuple[str, ...] = (),
+) -> dict[str, object]:
+    printed, observed = {
+        "repository-mismatch": ("mismatch", "not run: repository mismatch"),
+        "repository-unverified": ("unverified", "not run: repository identity unverified"),
+    }[setup]
+    assert proc.returncode != 0
+    assert proc.stdout == f"Repository check failed: {printed}\n"
+    assert not re.search(r"git (fetch|worktree)", trace)
+    assert not (tmp_path / "wt").exists() and not (tmp_path / "booted").exists()
+    result = (tmp_path / "swarm" / f"worker-{facts.lane}" / "result.json").read_text()
+    for leak in (str(tmp_path), "fatal", "github", *secrets):
+        assert leak not in proc.stdout + proc.stderr + result
+    blocked = json.loads(result)
+    assert (blocked["status"], blocked["setup"]) == ("BLOCKED", setup)
+    assert [(s["id"], s["criterion"], s["result"], s["cause"], s["observed"]) for s in blocked["scenarios"]] == [
+        (s.id, s.criterion, "inconclusive", None, observed) for s in facts.scenarios
+    ]
+    assert rejection(_lane_row(facts, runner), blocked, facts.verify) is None
+    return blocked
+
+
+def _identity_facts(sha: str, tmp_path: Path, **changes: object) -> LaneFacts:
+    lane = replace(QA_FACTS.lane_config, boot=f"touch {tmp_path / 'booted'}", doctor=(), recover=None)
+    return replace(QA_FACTS, commit=sha, base_commit=sha, lane_config=lane, **changes)
+
+
+@pytest.mark.parametrize("kind", ["head", "base-check"])
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_brief_names_the_trusted_repository_and_commit(runner: str, kind: str) -> None:
+    facts = replace(QA_FACTS, kind=kind)
+    brief = render_qa_brief(facts, runner)
+    sha = HEAD if kind == "head" else BASE_COMMIT
+    for text in (brief.split("\n## ")[0], sections(brief)["Exact commit"].split("````")[0]):
+        assert f"`{facts.repo}`" in text and f"`{sha}`" in text
+    assert "Repository check failed:" in sections(brief)["Exact commit"]
+    assert "the repository check failed" in sections(brief)["Result file"]
+    assert render_qa_brief(replace(facts, repo="someone/else"), runner) != brief
+
+
+@pytest.mark.parametrize("shell", ["bash", "sh"])
+@pytest.mark.parametrize("present", [True, False], ids=["present", "absent"])
+@pytest.mark.parametrize("kind", ["head", "base-check"])
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_wrong_origin_blocks_before_fetch_or_worktree(
+    tmp_path: Path, runner: str, kind: str, present: bool, shell: str,
+) -> None:
+    clone, sha = _clone_without_remotes(tmp_path, tag_pr=present, bind=None)
+    _git("remote", "add", "origin", FORK, cwd=clone)
+    facts = _identity_facts(sha, tmp_path, kind=kind)
+    proc, trace = _start_lane(clone, facts, tmp_path, runner=runner, shell=shell)
+    _assert_setup_blocked(
+        proc, trace, facts, tmp_path, setup="repository-mismatch", runner=runner,
+        secrets=("someone-else", "origin-secret"),
+    )
+
+
+def test_repository_check_never_traces_the_origin(tmp_path: Path) -> None:
+    clone, sha = _clone_without_remotes(tmp_path, tag_pr=True, bind=None)
+    _git("remote", "add", "origin", FORK, cwd=clone)
+    proc, _ = _start_lane(clone, _identity_facts(sha, tmp_path), tmp_path, boot=False, xtrace=True)
+    assert proc.stdout == "Repository check failed: mismatch\n"
+    assert "someone-else" not in proc.stderr and "origin-secret" not in proc.stderr
+
+
+@pytest.mark.parametrize("origin", [
+    "https://github.com/acme/cleffy",
+    "https://github.com/acme/cleffy.git",
+    "https://github.com/acme/cleffy/",
+    "https://github.com/acme/cleffy.git/",
+    "https://GitHub.com/Acme/CLEFFY.git",
+    "https://github.com:443/acme/cleffy.git",
+    "https://x-access-token:ghs_a1@github.com/acme/cleffy.git",
+    "ssh://git@github.com/acme/cleffy.git",
+    "ssh://git@github.com:22/Acme/cleffy",
+    "git@github.com:acme/cleffy.git",
+    "github.com:Acme/Cleffy",
+    "http://local_proxy@127.0.0.1:41873/git/acme/cleffy",
+])
+@pytest.mark.parametrize("shell", ["bash", "sh"])
+def test_matching_origins_check_out_the_exact_commit(tmp_path: Path, origin: str, shell: str) -> None:
+    clone, sha = _clone_without_remotes(tmp_path, tag_pr=True, bind=None)
+    _git("remote", "add", "origin", origin, cwd=clone)
+    proc, trace = _start_lane(clone, _identity_facts(sha, tmp_path), tmp_path, boot=False, shell=shell)
+    assert proc.returncode == 0, proc.stderr
+    assert "Repository check failed" not in proc.stdout
+    assert _git("rev-parse", "HEAD", cwd=tmp_path / "wt") == sha
+    assert "git fetch" not in trace
+    assert not (tmp_path / "swarm" / "worker-1").exists()
+
+
+def test_bound_clone_fetches_a_missing_commit_from_its_prepared_origin(tmp_path: Path) -> None:
+    clone, _ = _clone_without_remotes(tmp_path, tag_pr=False)
+    source = tmp_path / "source"
+    _git("clone", "-q", clone, source, cwd=tmp_path)
+    _git("commit", "-q", "--allow-empty", "-m", "pr", cwd=source)
+    sha = _git("rev-parse", "HEAD", cwd=source)
+    _git("remote", "add", "origin", source, cwd=clone)
+    proc, trace = _start_lane(clone, _identity_facts(sha, tmp_path), tmp_path, boot=False)
+    assert proc.returncode == 0, proc.stderr
+    assert f"git fetch origin {sha}" in trace
+    assert _git("rev-parse", "HEAD", cwd=tmp_path / "wt") == sha
+
+
+@pytest.mark.parametrize(("urls", "bind", "rewrite"), [
+    pytest.param((), None, None, id="no-remote-and-no-tag"),
+    pytest.param(("/workspace",), None, None, id="local-path"),
+    pytest.param(("/srv/github.com/acme/cleffy",), None, None, id="path-that-reads-like-the-repository"),
+    pytest.param(("https://git.example.test/acme/cleffy.git",), None, None, id="other-host"),
+    pytest.param(("https://github.com.example.test/acme/cleffy",), None, None, id="host-suffix"),
+    pytest.param(("https://github.com@example.test/acme/cleffy",), None, None, id="host-in-userinfo"),
+    pytest.param(("https://example.test\\@github.com/acme/cleffy",), None, None, id="backslash-host"),
+    pytest.param(("https://github.com/acme/cleffy/extra",), None, None, id="extra-path"),
+    pytest.param(("http://github.com/acme/cleffy",), None, None, id="plain-http"),
+    pytest.param((ORIGIN, FORK), None, None, id="two-origins"),
+    pytest.param((ORIGIN, FORK), QA_FACTS.repo, None, id="two-origins-with-tag"),
+    pytest.param((ORIGIN,), None, "https://example.test/", id="instead-of"),
+    pytest.param((ORIGIN,), QA_FACTS.repo, "https://example.test/", id="instead-of-with-tag"),
+])
+def test_unverifiable_identity_blocks(
+    tmp_path: Path, urls: tuple[str, ...], bind: str | None, rewrite: str | None,
+) -> None:
+    built, sha = _clone_without_remotes(tmp_path, tag_pr=True, bind=bind)
+    clone = tmp_path / QA_FACTS.repo
+    clone.parent.mkdir()
+    built.rename(clone)
+    for url in urls:
+        _git("config", "--add", "remote.origin.url", url, cwd=clone)
+    if rewrite:
+        _git("config", f"url.{rewrite}.insteadOf", "https://github.com/", cwd=clone)
+    facts = _identity_facts(sha, tmp_path)
+    proc, trace = _start_lane(clone, facts, tmp_path)
+    _assert_setup_blocked(
+        proc, trace, facts, tmp_path, setup="repository-unverified", secrets=("example.test", "origin-secret"),
+    )
+
+
+@pytest.mark.parametrize(("bind", "origin", "setup"), [
+    (("someone-else/fork",), None, "repository-mismatch"),
+    (("someone-else/fork",), ORIGIN, "repository-mismatch"),
+    ((QA_FACTS.repo,), FORK, "repository-mismatch"),
+    ((QA_FACTS.repo, "someone-else/fork"), None, "repository-unverified"),
+], ids=["foreign-tag", "foreign-tag-with-matching-origin", "matching-tag-with-foreign-origin", "two-tags"])
+def test_binding_tags_must_agree(tmp_path: Path, bind: tuple[str, ...], origin: str | None, setup: str) -> None:
+    clone, sha = _clone_without_remotes(tmp_path, tag_pr=True, bind=None)
+    for repo in bind:
+        bind_clone(clone, repo)
+    if origin:
+        _git("remote", "add", "origin", origin, cwd=clone)
+    facts = _identity_facts(sha, tmp_path)
+    proc, trace = _start_lane(clone, facts, tmp_path)
+    _assert_setup_blocked(proc, trace, facts, tmp_path, setup=setup, secrets=("someone-else",))
+
+
+def test_wrong_starting_directory_never_selects_a_sibling(tmp_path: Path) -> None:
+    built, sha = _clone_without_remotes(tmp_path, tag_pr=True)
+    root = tmp_path / "projects"
+    intended, fork = root / "cleffy", root / "fork"
+    root.mkdir()
+    built.rename(intended)
+    shutil.copytree(intended, fork)
+    _git("update-ref", "-d", repository_binding_tag(QA_FACTS.repo), cwd=fork)
+    _git("remote", "add", "origin", FORK, cwd=fork)
+    facts = _identity_facts(sha, tmp_path)
+
+    def state() -> dict[str, bytes]:
+        return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    before = state()
+    for start, setup in ((fork, "repository-mismatch"), (root, "repository-unverified")):
+        proc, trace = _start_lane(start, facts, tmp_path)
+        _assert_setup_blocked(proc, trace, facts, tmp_path, setup=setup, secrets=("someone-else",))
+        assert state() == before
+
+    proc, _ = _start_lane(intended, facts, tmp_path, boot=False)
+    assert proc.returncode == 0, proc.stderr
+    assert _git("rev-parse", "HEAD", cwd=tmp_path / "wt") == sha
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_repository_block_hands_over(tmp_path: Path, runner: str) -> None:
+    clone, sha = _clone_without_remotes(tmp_path, tag_pr=True, bind=None)
+    _git("remote", "add", "origin", FORK, cwd=clone)
+    facts = _identity_facts(sha, tmp_path)
+    facts = replace(facts, links=replace(_with_startup(facts).links, heartbeat=_HEARTBEAT))
+    brief = render_qa_brief(facts, runner)
+    with _telemetry_receiver() as (url, hits):
+        proc = run_script(brief_block(brief, "Exact commit"), clone, {
+            WORKTREE: tmp_path / "wt", "/tmp/swarm-42": tmp_path / "swarm", UPLOADS: url,
+        })
+        (post,), _ = _hand_over(brief, tmp_path, url)
+    assert proc.returncode != 0 and proc.stdout == "Repository check failed: mismatch\n"
+    assert post.returncode == 0 and _last_line(post) == "Hand-over complete", post.stderr
+    assert any(hit.key == _HEARTBEAT.key for hit in hits)
+    assert [(hit.name, hit.status) for hit in hits if hit.key != _HEARTBEAT.key] == [
+        ("checkout-start.json", 204), ("result.json", 204), ("bundle-1.tar.gz", 204),
+    ]
+    blocked = json.loads(next(hit.body for hit in hits if hit.name == "result.json"))
+    assert blocked["setup"] == "repository-mismatch"
+    assert rejection(_lane_row(facts, runner), blocked, facts.verify) is None
 
 
 def test_brief_carries_every_point() -> None:
@@ -654,7 +885,7 @@ def test_no_doctor_and_no_recover_fall_back_to_base_url_and_boot() -> None:
 def test_brief_is_vendor_and_project_neutral(case: str) -> None:
     for_one = render_qa_brief(QA_CASES[case], "claude-cloud")
     assert for_one.encode("utf-8") == render_qa_brief(QA_CASES[case], "cursor-cloud").encode("utf-8")
-    lowered = for_one.lower()
+    lowered = for_one.replace(QA_CASES[case].repo, "").lower()
     assert [name for name in NAMES if name in lowered] == []
 
 
@@ -3296,6 +3527,7 @@ def test_head_and_base_check_validate_their_own_worktrees(
     head_sha = _git("rev-parse", "HEAD", cwd=clone)
     _git("checkout", "main", cwd=clone)
     _git("tag", f"factory-qa/{head_sha}", head_sha, cwd=clone)
+    bind_clone(clone)
     _git("branch", "-D", "pr", cwd=clone)
 
     env = _write_fake_tools(tmp_path / "bin")
