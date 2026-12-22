@@ -56,7 +56,7 @@ import termios
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -542,6 +542,17 @@ def _may_have_submitted(exc: LaunchError) -> bool:
         and not isinstance(exc, BriefTooLarge)
         and launch_failure_class(exc) in (LaunchFailureClass.NO_REPLY, LaunchFailureClass.UNKNOWN)
     )
+
+
+@contextmanager
+def _keeping_uncertain(may_have_sent: bool) -> Iterator[None]:
+    """A failure in this block cannot rule out a session that an earlier send may have started."""
+    try:
+        yield
+    except Exception as exc:
+        if not may_have_sent or submission_uncertain(exc):
+            raise
+        raise uncertain_submission(RunnerOutage(str(exc))) from None
 
 
 class ProjectSetupFailure(StrEnum):
@@ -1093,6 +1104,12 @@ _HELPER_FAILURES: dict[str, Callable[[str, Mapping[str, object]], Exception]] = 
 }
 
 
+# The helper raises these only after it has checked for an earlier send of the lane.
+_AFTER_PRIOR_CHECK = (
+    "brief_too_large", "no_account", "not_found", "git_error", "git_timeout", "git_not_found", "git_os_error",
+)
+
+
 def _reply_text(reply: Mapping[str, object], key: str) -> str:
     value = reply.get(key)
     return value if isinstance(value, str) else ""
@@ -1160,18 +1177,13 @@ class _RemoteHelper:
     def run(
         self, request: VersionRequest | LaunchRequest | StopRequest, *, timeout: float, sent_before: bool = False
     ) -> tuple[subprocess.CompletedProcess[str], Mapping[str, object]]:
-        argv = self.target.argv(_helper_script())
-        payload = json.dumps(asdict(request) | {"op": _HELPER_OPS[type(request)]}).encode("utf-8")
-        try:
+        with _keeping_uncertain(sent_before):
+            argv = self.target.argv(_helper_script())
+            payload = json.dumps(asdict(request) | {"op": _HELPER_OPS[type(request)]}).encode("utf-8")
             reply = _helper_reply(
                 self.target.label, self.transport.exchange(argv, timeout=timeout, input=payload),
                 launch=isinstance(request, LaunchRequest),
             )
-        except LaunchError as exc:
-            if not sent_before:
-                raise
-            # Only the helper can tell whether the earlier send started a session.
-            raise uncertain_submission(RunnerOutage(str(exc))) from None
         if reply.get("ok") is True:
             return subprocess.CompletedProcess(argv, 0, _reply_stdout(reply), _reply_text(reply, "stderr")), reply
         kind = reply.get("kind")
@@ -1188,7 +1200,8 @@ class _RemoteHelper:
             )
             return proc, reply
         failure = _HELPER_FAILURES.get(kind, _helper_refused) if isinstance(kind, str) else _helper_refused
-        raise failure(self.target.label, reply)
+        with _keeping_uncertain(sent_before and kind not in _AFTER_PRIOR_CHECK):
+            raise failure(self.target.label, reply)
 
 
 @dataclass(frozen=True)
@@ -1295,6 +1308,17 @@ class ClaudeCloudRunner:
             self._work_root() / "lanes" / f"{_lane_marker_stem(lane_id)}.submitting",
             home=self._home,
         )
+
+    def _sent_before(self, lane_id: str) -> bool:
+        for marker in (self._dispatch_marker(lane_id), self._submission_marker(lane_id)):
+            try:
+                marker.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                return True
+            return True
+        return False
 
     @contextmanager
     def _submitting(self, lane_id: str) -> Iterator[None]:
@@ -1627,33 +1651,36 @@ class ClaudeCloudRunner:
         _write_json_atomic(self._lane_marker(lane.lane_id), _lane_record(record))
 
     def launch(self, lane: Lane) -> Launched:
-        _refuse_model_params(lane)
-        if lane.lane_id in self._by_lane:
-            return replace(self._by_lane[lane.lane_id], adopted=True)
-
-        with self._lock(self._lane_lock(lane.lane_id)):
+        with ExitStack() as held:
+            with _keeping_uncertain(lane.lane_id not in self._by_lane and self._sent_before(lane.lane_id)):
+                _refuse_model_params(lane)
+                if lane.lane_id in self._by_lane:
+                    return replace(self._by_lane[lane.lane_id], adopted=True)
+                held.enter_context(self._lock(self._lane_lock(lane.lane_id)))
             if lane.lane_id in self._by_lane:
                 return replace(self._by_lane[lane.lane_id], adopted=True)
-            saved = self._saved_lane(lane.lane_id)
-            if saved is not None:
-                self._by_lane[lane.lane_id] = saved
-                return saved
 
-            helper = self._helper()
-            dispatched = self._dispatch_marker(lane.lane_id)
-            sent_before = dispatched.exists()
-            if self._submission_marker(lane.lane_id).exists() or (helper is None and sent_before):
-                raise uncertain_submission(RunnerOutage("claude --cloud previous launch submission is unresolved"))
-            # Only a lane sent to the helper before can hold a receipt the helper adopts ahead of its size check.
-            if not sent_before:
-                check_brief(lane.brief)
-            try:
-                remote_url = self._validate_lane(lane)
-                accounts = self._resolve_environment(lane)
-            except LaunchFailed as exc:
-                _attributed(exc, LaunchFailureClass.CONFIG)
-                raise
-            labels = self._observed_labels(lane, accounts)
+            sent_before = self._sent_before(lane.lane_id)
+            with _keeping_uncertain(sent_before):
+                saved = self._saved_lane(lane.lane_id)
+                if saved is not None:
+                    self._by_lane[lane.lane_id] = saved
+                    return saved
+
+                helper = self._helper()
+                dispatched = self._dispatch_marker(lane.lane_id)
+                if sent_before and (helper is None or self._submission_marker(lane.lane_id).exists()):
+                    raise uncertain_submission(RunnerOutage("claude --cloud previous launch submission is unresolved"))
+                # Only a lane sent to the helper before can hold a receipt the helper adopts ahead of its size check.
+                if not sent_before:
+                    check_brief(lane.brief)
+                try:
+                    remote_url = self._validate_lane(lane)
+                    accounts = self._resolve_environment(lane)
+                except LaunchFailed as exc:
+                    _attributed(exc, LaunchFailureClass.CONFIG)
+                    raise
+                labels = self._observed_labels(lane, accounts)
             attempted: list[AccountTarget[_Account]] = []
             with self._noting_refusal(lane, accounts, attempted):
                 if helper is None:
@@ -1669,14 +1696,15 @@ class ClaudeCloudRunner:
                             dispatched.unlink(missing_ok=True)
                         raise
             launched = replace(started.launched, served_by=started.pool_member, adopted=started.adopted)
-            self._persist_markers(
-                lane,
-                launched,
-                checkout=started.checkout,
-                machine=started.machine,
-                config_dir=started.config_dir,
-                host=None if helper is None else helper.target.label,
-            )
+            with _keeping_uncertain(True):
+                self._persist_markers(
+                    lane,
+                    launched,
+                    checkout=started.checkout,
+                    machine=started.machine,
+                    config_dir=started.config_dir,
+                    host=None if helper is None else helper.target.label,
+                )
             self._by_lane[lane.lane_id] = launched
             return launched
 
@@ -1837,7 +1865,8 @@ class ClaudeCloudRunner:
         if isinstance(accounts, _Account):
             plan = AccountPlan((AccountTarget(lane.lane_id, accounts),), limited=False)
         else:
-            plan = AccountPool(accounts, self._account_states).plan()
+            with _keeping_uncertain(sent_before):
+                plan = AccountPool(accounts, self._account_states).plan()
             attempted_members.extend(plan.order)
         launch_timeout = self.config.launch_timeout_seconds
         try:

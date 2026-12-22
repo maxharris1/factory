@@ -239,7 +239,8 @@ as `launch-unresolved` on `claude-cloud`, keeps its `launch_called_at` and repor
 BLOCKED. It does not infer a stop. The [adapter](../lib/qa_runners/claude_cloud.py)
 and its SSH helper write a `.submitting` marker before each CLI call. After a
 restart, a saved receipt is adopted; a marker without one stays unresolved and is
-never sent again. Until the original job's timeout after that launch, a retry for
+never sent again. A replay that fails before the helper can check, such as on a lock
+or configuration error, stays unresolved too. Until the original job's timeout after that launch, a retry for
 the same repo, ticket, head and arm closes as `launch-unresolved:prior` on any
 runner. A cancelled lane whose launch stays unresolved closes at that timeout too.
 Git preparation timeouts still use normal fallback and requeue. The [offline tests](../tests/test_qa_claude_launch_uncertain.py)

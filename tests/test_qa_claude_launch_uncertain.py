@@ -14,7 +14,9 @@ from lib import qa_cloud
 from lib.dispatch import qa as qa_dispatch
 from lib.handoff import parse_comment
 from lib.qa_cloud import BACKOFF_SECONDS
-from lib.qa_runners import Lane, Launched, RunnerOutage, submission_uncertain, uncertain_submission
+from lib.qa_runners import (
+    AccountTarget, Lane, Launched, LaunchFailed, RunnerOutage, submission_uncertain, uncertain_submission,
+)
 from lib.qa_runners import _claude_cloud_exec
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner, _default_run_pty
 from lib.remote import Exchanged
@@ -180,7 +182,10 @@ def test_unresolved_claude_prior_isolates_other_work(tmp_path: Path, other: dict
 class _RealClaude:
     """The real adapter over the offline CLI, rebuilt on every restart; `sessions` counts what the CLI accepted."""
 
-    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    def __init__(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str,
+        runners: tuple[str, ...] = (CLAUDE, CURSOR),
+    ) -> None:
         self.root, self.path = tmp_path / "claude", path
         self.lose: Callable[[list[str]], BaseException] | None = None
         self.drop: Exchanged | None = None
@@ -190,7 +195,7 @@ class _RealClaude:
         self.state.mkdir(parents=True, exist_ok=True)
         dispatch = self.transport.exchange
         run_pty = _claude_cloud_exec._run_pty
-        self.lab = Lab(tmp_path / "lab", lanes=1, runners=(CLAUDE, CURSOR), gate="block")
+        self.lab = Lab(tmp_path / "lab", lanes=1, runners=runners, gate="block")
 
         def exchange(argv: Any, *, timeout: float, input: bytes = b"") -> Exchanged:
             if not self.reached:
@@ -220,6 +225,7 @@ class _RealClaude:
             )
         else:
             runner = _ssh_runner(self.root, self.transport, environments=environments)
+        self.runner = runner
         self.lab.fakes[CLAUDE] = _runner_ignoring_synthetic_commits(runner)  # type: ignore[assignment]
         self.lab.worker = self.lab.new_worker()
 
@@ -286,6 +292,139 @@ def test_interrupted_claude_launch_never_submits_twice(
     assert lab.run.rows(LANES, job) == [(CLAUDE, "gap", UNRESOLVED)]
     assert (lab.header()["result"], lab.header()["runner"]) == ("BLOCKED", CLAUDE)
     _assert_never_claims_stopped(lab.only_comment(), "\n".join(lab.logs))
+
+
+def _refuse(message: str) -> Callable[..., Any]:
+    def refuse(*_args: Any, **_kwargs: Any) -> Any:
+        raise LaunchFailed(message)
+
+    return refuse
+
+
+def _helper_answers(kind: str) -> Callable[[_RealClaude], None]:
+    reply = Exchanged(0, json.dumps({"ok": False, "kind": kind, "error": "refused"}).encode(), "")
+
+    def block(claude: _RealClaude) -> None:
+        claude.drop, claude.reached = reply, False
+
+    return block
+
+
+def _bot_lock_unusable(claude: _RealClaude) -> None:
+    next((claude.root / "bot-work").rglob("launches/*.lock")).chmod(0o400)
+
+
+def _worker_lock_unusable(claude: _RealClaude) -> None:
+    next((claude.root / "work" / "lanes").glob("*.lock")).chmod(0o400)
+
+
+def _environment_unmapped(claude: _RealClaude) -> None:
+    claude.runner.config = replace(claude.runner.config, environments={})
+
+
+def _bot_unconfigured(claude: _RealClaude) -> None:
+    claude.runner._remote = _refuse("machines.yml device has no usable ssh_alias")
+
+
+def _account_states_unreadable(claude: _RealClaude) -> None:
+    pool = (AccountTarget("acct", "ccpool_full_stack"),)
+    claude.runner.config = replace(claude.runner.config, environments={"full-stack": pool})
+    claude.runner._account_states = _refuse("account states are unreadable")
+
+
+@pytest.mark.parametrize("order", ["claude-first", "cursor-refused-first"])
+@pytest.mark.parametrize(
+    ("path", "lose", "block"),
+    [
+        pytest.param("helper", _timed_out, _bot_lock_unusable, id="bot-lock"),
+        pytest.param("helper", None, _bot_lock_unusable, id="bot-lock-receipt-saved"),
+        pytest.param("helper", _timed_out, _helper_answers("protected_path"), id="bot-path-refused"),
+        pytest.param("helper", _timed_out, _helper_answers("invalid_request"), id="bot-request-refused"),
+        pytest.param("helper", _timed_out, _helper_answers("some_new_kind"), id="bot-unknown-kind"),
+        pytest.param("helper", _timed_out, _worker_lock_unusable, id="worker-lock"),
+        pytest.param("helper", _timed_out, _environment_unmapped, id="environment-unmapped"),
+        pytest.param("helper", _timed_out, _bot_unconfigured, id="bot-unconfigured"),
+        pytest.param("helper", _timed_out, _account_states_unreadable, id="account-states"),
+        pytest.param("local", _timed_out, _worker_lock_unusable, id="local-worker-lock"),
+    ],
+)
+def test_a_replay_that_cannot_check_the_prior_send_stays_uncertain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, lose: Any, block: Callable[[_RealClaude], None],
+    order: str,
+) -> None:
+    runners = (CLAUDE, CURSOR) if order == "claude-first" else (CURSOR, CLAUDE)
+    claude = _RealClaude(tmp_path, monkeypatch, path, runners)
+    lab = claude.lab
+    if order == "cursor-refused-first":
+        lab.fakes[CURSOR].launch_errors.append(RunnerOutage("connection refused"))
+    claude.lose, claude.drop = lose, None if lose else DROPPED
+    job = lab.enqueue(ids=1, runner=runners[0], timeout_seconds=1800)
+    launched_at = lab.run.now[0]
+    _crash_on(lab, "_close")
+    assert claude.sessions == 1
+
+    claude.lose = claude.drop = None
+    claude.restart()
+    block(claude)
+    lab.tick(3)
+
+    assert lab.run.rows(LANES, job) == [(CLAUDE, "gap", UNRESOLVED)]
+    assert lab.run.rows(CALLED_AT, job) == [(launched_at,)]
+    assert (lab.header()["result"], lab.header()["runner"]) == ("BLOCKED", CLAUDE)
+    _assert_never_claims_stopped(lab.only_comment(), "\n".join(lab.logs))
+
+    lab.run.now[0] = launched_at + BACKOFF_SECONDS + 1
+    retry = lab.enqueue(ids=1, runner=CURSOR, run_id="run-784-retry")
+    lab.tick(3)
+    assert lab.run.rows(LANES, retry) == [(CURSOR, "gap", qa_cloud.UNRESOLVED_PRIOR)]
+    assert (claude.sessions, len(lab.fakes[CURSOR].agents)) == (1, 0)
+
+
+@pytest.mark.parametrize("sent", ["first-send", "replay"])
+def test_a_definite_helper_outage_still_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sent: str
+) -> None:
+    claude = _RealClaude(tmp_path, monkeypatch, "helper")
+    lab = claude.lab
+    job = lab.enqueue(ids=1)
+    if sent == "first-send":
+        launches = claude.root / "bot-work" / "qa-claude" / "launches"
+        launches.parent.mkdir(parents=True)
+        launches.write_text("", encoding="utf-8")
+    else:
+        claude.drop, claude.reached = DROPPED, False
+        _crash_on(lab, "_close")
+        claude.drop, claude.reached = None, True
+        claude.restart()
+
+        def git_timeout(*_args: Any, **_kwargs: Any) -> Any:
+            raise _claude_cloud_exec._ExecError("git_timeout", "git fetch timed out", subcommand="fetch")
+
+        monkeypatch.setattr(_claude_cloud_exec, "_prepare_checkout", git_timeout)
+    lab.tick(3)
+
+    assert (claude.sessions, len(lab.fakes[CURSOR].agents)) == (0, 1)
+    assert lab.run.rows(LANES, job) == [(CURSOR, "reported", None)]
+    moves = [(move["from"], move["to"], move["reason"]) for move in _assignment_events(lab, job, "qa-runner-moved")]
+    assert moves == [(CLAUDE, CURSOR, "launch-outage")]
+
+
+@pytest.mark.parametrize("path", ["local", "helper"])
+def test_an_accepted_session_the_worker_cannot_record_stays_uncertain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    claude = _RealClaude(tmp_path, monkeypatch, path)
+    lab = claude.lab
+
+    def full_disk(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(claude.runner, "_persist_markers", full_disk)
+    job = lab.enqueue(ids=1)
+    lab.tick(3)
+
+    assert (claude.sessions, len(lab.fakes[CURSOR].agents)) == (1, 0)
+    assert lab.run.rows(LANES, job) == [(CLAUDE, "gap", UNRESOLVED)]
 
 
 @pytest.mark.parametrize("path", ["local", "helper", "unreachable"])
