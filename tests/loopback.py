@@ -5,17 +5,23 @@ import fcntl
 import shlex
 import socket
 import sys
-from collections.abc import Iterator
+import tempfile
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 _BOUND_HTTP_SERVER = Path(__file__).with_name("bound_http_server.py")
 
 
 @contextlib.contextmanager
-def reserved_port(*, inheritable: bool = False) -> Iterator[socket.socket]:
-    sock = socket.socket()
+def reserved_port(
+    *, inheritable: bool = False, family: socket.AddressFamily = socket.AF_INET, host: str = "127.0.0.1",
+    options: Sequence[tuple[int, int, int]] = (),
+) -> Iterator[socket.socket]:
+    sock = socket.socket(family)
     try:
-        sock.bind(("127.0.0.1", 0))
+        for level, option, value in options:
+            sock.setsockopt(level, option, value)
+        sock.bind((host, 0))
         if inheritable:
             fd = fcntl.fcntl(sock.fileno(), fcntl.F_DUPFD_CLOEXEC, 10)
             sock.close()
@@ -30,7 +36,11 @@ def port_of(sock: socket.socket) -> int:
 
 
 def bound_http_server_fd(fd: int, directory: str | None = None) -> str:
-    command = [sys.executable, str(_BOUND_HTTP_SERVER), str(fd)]
+    with socket.socket(fileno=fd) as view:
+        port = port_of(view)
+        view.detach()
+    lock = Path(tempfile.gettempdir()) / f"factory-loopback-{port}.lock"
+    command = [sys.executable, str(_BOUND_HTTP_SERVER), str(fd), str(lock)]
     if directory is not None:
         command.append(directory)
     return shlex.join(command)

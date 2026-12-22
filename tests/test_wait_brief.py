@@ -1,6 +1,7 @@
 import contextlib
 import copy
 import dataclasses
+import errno
 import json
 import math
 import os
@@ -1326,7 +1327,8 @@ def _poll_source_error():
     return PollSourceError("Linear request failed: URLError")
 
 
-from tests.loopback import port_of, reserved_port
+def _refuse(self):
+    raise ConnectionRefusedError(errno.ECONNREFUSED, os.strerror(errno.ECONNREFUSED))
 
 
 @pytest.mark.parametrize(
@@ -1344,15 +1346,11 @@ from tests.loopback import port_of, reserved_port
     ],
 )
 def test_generate_handles_429_503_transport_and_refused_without_leaking_url_or_key(send, reason):
-    held = reserved_port() if send is None else contextlib.nullcontext()
-    with held as sock:
-        endpoint = (
-            f"http://127.0.0.1:{port_of(sock)}/v1/chat/completions" if sock is not None else "https://api.example/v1"
-        )
-        config = WaitBriefConfig(endpoint, "WAIT_BRIEF_KEY", "gpt-5")
+    endpoint = "http://127.0.0.1:9/v1/chat/completions" if send is None else "https://api.example/v1"
+    config = WaitBriefConfig(endpoint, "WAIT_BRIEF_KEY", "gpt-5")
 
-        with patch("urllib.request.getproxies", return_value={}):
-            result = generate(config, ENV, INPUT, QUESTION, send)
+    with patch("urllib.request.getproxies", return_value={}), patch("http.client.HTTPConnection.connect", _refuse):
+        result = generate(config, ENV, INPUT, QUESTION, send)
 
     assert result == Failed(reason)
     assert endpoint not in result.reason and KEY not in result.reason

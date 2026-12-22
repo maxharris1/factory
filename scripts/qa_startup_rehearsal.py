@@ -102,7 +102,7 @@ class StartupSpec:
     receipt_urls: Mapping[str, str]
     deadline_epoch: float
     lane_outputs: tuple[str, ...] = ()
-    listen_fd: int | None = None
+    listen_fd: int | None = None  # a socket the rehearsal holds for the lane, so nothing else answers there before boot
 
     def __post_init__(self):
         if not isinstance(self.commit, str) or not re.fullmatch("[0-9a-f]{40}", self.commit):
@@ -860,7 +860,7 @@ def _boot(run: _Run) -> None:
                 if owned and loopback:
                     _stop(pgid)
                 owner.unlink()
-    if loopback and _answers(spec):
+    if loopback and spec.listen_fd is None and _answers(spec):
         run.boot_refused = True
         run.post("boot", "refused")
         raise _Blocked("boot", f"something this lane did not start already answers at {lane.base_url}")
@@ -1514,7 +1514,7 @@ def _canonical_phases(observed: Sequence[ObservedReceipt]) -> tuple[str, ...]:
 
 @contextmanager
 def _lane_port(case: ComparisonCase) -> Iterator[socket.socket]:
-    with reserved_port(inheritable=case.long_running or case.stranger) as sock:
+    with reserved_port(inheritable=case.long_running) as sock:
         yield sock
 
 
@@ -1866,7 +1866,7 @@ def compare_case(case_name: str, runner: str, *, work_root: Path | None = None) 
         clone, target = _make_disposable_repo(root, env, poisoned=case.poisoned)
         sock = stack.enter_context(_lane_port(case))
         port = port_of(sock)
-        listen_fd = sock.fileno() if case.long_running or case.stranger else None
+        listen_fd = sock.fileno() if case.long_running else None
         commit = _MISSING_COMMIT if case.revision == "missing" else target
         lane = case.lane_config(port, listen_fd)
         stranger_url = f"http://127.0.0.1:{port}/" if case.stranger else None

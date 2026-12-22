@@ -10570,22 +10570,22 @@ def test_ordered_launch_refused_cursor_connection_is_attributed_as_an_outage_mov
     lab = _ordered_lab(tmp_path)
     job_id = lab.enqueue(ids=1, runner=ORDERED_PRIMARY)
     endpoint: contextlib.AbstractContextManager[str]
-    with contextlib.ExitStack() as held:
-        if setup == "refused":
-            closed = held.enter_context(reserved_port())
-            endpoint: contextlib.AbstractContextManager[str] = contextlib.nullcontext(
-                f"http://127.0.0.1:{port_of(closed)}"
-            )
-        elif setup == "tls-alert":
-            endpoint = _tls_alert_endpoint()
-        else:
-            def unverified(self: http.client.HTTPSConnection) -> None:
-                raise ssl.SSLCertVerificationError(1, "certificate verify failed: self-signed certificate")
+    if setup == "refused":
+        def refuse(self: http.client.HTTPConnection) -> None:
+            raise ConnectionRefusedError(errno.ECONNREFUSED, os.strerror(errno.ECONNREFUSED))
 
-            monkeypatch.setattr(http.client.HTTPSConnection, "connect", unverified)
-            endpoint = contextlib.nullcontext("https://127.0.0.1:9")
-        with endpoint as api_base:
-            _run_ordered_cursor_launch(lab, tmp_path, api_base)
+        monkeypatch.setattr(http.client.HTTPConnection, "connect", refuse)
+        endpoint = contextlib.nullcontext("http://127.0.0.1:9")
+    elif setup == "tls-alert":
+        endpoint = _tls_alert_endpoint()
+    else:
+        def unverified(self: http.client.HTTPSConnection) -> None:
+            raise ssl.SSLCertVerificationError(1, "certificate verify failed: self-signed certificate")
+
+        monkeypatch.setattr(http.client.HTTPSConnection, "connect", unverified)
+        endpoint = contextlib.nullcontext("https://127.0.0.1:9")
+    with endpoint as api_base:
+        _run_ordered_cursor_launch(lab, tmp_path, api_base)
 
     assert _assignment_events(lab, job_id, "qa-runner-moved") == [_ordered_move("launch-outage")]
     assert lab.fakes[ORDERED_BACKUP].launched == []

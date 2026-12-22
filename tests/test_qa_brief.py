@@ -1664,10 +1664,7 @@ _ACCEPT_REQUEST = (
 )
 _V6_LANE = (
     "import socket, sys\n"
-    "s = socket.socket(socket.AF_INET6)\n"
-    "s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)\n"
-    "for o in (socket.SO_REUSEADDR, socket.SO_REUSEPORT): s.setsockopt(socket.SOL_SOCKET, o, 1)\n"
-    "s.bind(('::', int(sys.argv[1]))); s.listen(8)\n"
+    "s = socket.socket(fileno=int(sys.argv[1])); s.listen(8)\n"
     "while True:\n"
     f"{_ACCEPT_REQUEST}"
     "    open(sys.argv[2], 'a').write('hit\\n')\n"
@@ -1731,24 +1728,22 @@ class _TransientStranger:
 
 
 @contextmanager
-def _transient(tmp_path: Path) -> Iterator[tuple[_TransientStranger, LaneFacts, dict[str, str]]]:
+def _transient(tmp_path: Path) -> Iterator[tuple[_TransientStranger, LaneFacts, dict[str, str], tuple[int, ...]]]:
     if not (shutil.which("ss") or shutil.which("lsof")):
         pytest.skip("needs a listener backend")
-    held = reserved_port()
-    reserved = held.__enter__()
-    port = port_of(reserved)
+    options = [(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)]
+    options += [(socket.SOL_SOCKET, option, 1) for option in _REUSE if option is not None]
+    held = reserved_port(inheritable=True, family=socket.AF_INET6, host="::", options=options)
+    try:
+        lane_sock = held.__enter__()
+    except OSError:
+        pytest.skip("no IPv6 wildcard here")
+    port = port_of(lane_sock)
     stranger = _TransientStranger(tmp_path, port)
     try:
-        lane_probe = socket.socket(socket.AF_INET6)
-        lane_probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-        for option in _REUSE:
-            if option is not None:
-                lane_probe.setsockopt(socket.SOL_SOCKET, option, 1)
-        lane_probe.bind(("::", port))
-        lane_probe.listen(1)
         stranger._listen().close()
-        lane_probe.close()
-    except (OSError, AttributeError):
+    except OSError:
+        held.__exit__(None, None, None)
         pytest.skip("this host cannot share an IPv6 port between a wildcard and a ::1 listener")
     fake = tmp_path / "fake"
     fake.mkdir()
@@ -1758,7 +1753,7 @@ def _transient(tmp_path: Path) -> Iterator[tuple[_TransientStranger, LaneFacts, 
     pid = tmp_path / "lane.pid"
     facts = _with_startup(verify=None, lane_config=replace(
         QA_FACTS.lane_config, recover=None, doctor=(), base_url=f"http://[::1]:{port}/",
-        boot=f"echo $$ > {pid}; exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {port} {tmp_path / 'hits'}",
+        boot=f"echo $$ > {pid}; exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {lane_sock.fileno()} {tmp_path / 'hits'}",
     ))
     recording = recording_env(tmp_path)
     env = {
@@ -1768,7 +1763,7 @@ def _transient(tmp_path: Path) -> Iterator[tuple[_TransientStranger, LaneFacts, 
     }
     stranger.thread.start()
     try:
-        yield stranger, facts, env
+        yield stranger, facts, env, (lane_sock.fileno(),)
     finally:
         stranger.done.set()
         stranger.thread.join(10)
@@ -1783,11 +1778,13 @@ def _hits(root: Path) -> int:
 
 @pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
 def test_boot_refuses_a_stranger_whose_listener_exists_only_during_the_probe(tmp_path: Path, runner: str) -> None:
-    with _transient(tmp_path) as (stranger, facts, env):
+    with _transient(tmp_path) as (stranger, facts, env, fds):
         block = brief_block(render_qa_brief(facts, runner), "Boot").replace(
             "launch sh -c", f"touch {tmp_path / 'armed'}; launch sh -c", 1,
         )
-        booted = run_script(block, tmp_path, {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"}, env=env, timeout=60)
+        booted = run_script(
+            block, tmp_path, {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"}, env=env, timeout=60, pass_fds=fds,
+        )
 
         assert stranger.served >= 1 and _hits(tmp_path) == 0
         assert booted.returncode == 1 and "did not start answers" in booted.stderr, booted
@@ -1798,15 +1795,15 @@ def test_boot_refuses_a_stranger_whose_listener_exists_only_during_the_probe(tmp
 
 @pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
 def test_replay_refuses_a_stranger_whose_listener_exists_only_during_the_probe(tmp_path: Path, runner: str) -> None:
-    with _transient(tmp_path) as (stranger, facts, env):
+    with _transient(tmp_path) as (stranger, facts, env, fds):
         block = brief_block(render_qa_brief(facts, runner), "Boot")
         paths = {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"}
-        booted = run_script(block, tmp_path, paths, env=env, timeout=60)
+        booted = run_script(block, tmp_path, paths, env=env, timeout=60, pass_fds=fds)
         assert booted.returncode == 0 and stranger.served == 0, booted.stderr
         lane_hits = _hits(tmp_path)
 
         (tmp_path / "armed").touch()
-        again = run_script(block, tmp_path, paths, env=env, timeout=60)
+        again = run_script(block, tmp_path, paths, env=env, timeout=60, pass_fds=fds)
 
         assert stranger.served >= 1 and _hits(tmp_path) == lane_hits
         assert again.returncode == 1 and "reused" not in again.stdout, again

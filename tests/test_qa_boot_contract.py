@@ -155,10 +155,11 @@ class ReportedFixture:
 
 
 def make_reported_fixture(
-    tmp_path: Path, *, kind: LaneKind = "head", port: int | None = None,
+    tmp_path: Path, *, kind: LaneKind = "head", port: int | None = None, shared: bool = False,
 ) -> ReportedFixture:
     clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
-    listen_hold = None if port is not None else reserved_port(inheritable=True)
+    options = [(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)] if shared else []
+    listen_hold = None if port is not None else reserved_port(inheritable=True, options=options)
     listen_sock = None if listen_hold is None else listen_hold.__enter__()
     listen_port = port if port is not None else port_of(listen_sock)
     base_url = f"http://127.0.0.1:{listen_port}/"
@@ -227,16 +228,25 @@ def test_reported_fixture_boot_needs_no_deletion(kind: LaneKind) -> None:
     assert expected_probe in claude
 
 
-@pytest.fixture
-def replay(tmp_path: Path) -> Iterator[ReportedFixture]:
+def _replay(tmp_path: Path, *, shared: bool = False) -> Iterator[ReportedFixture]:
     if not (shutil.which("ss") or shutil.which("lsof")):
         pytest.skip("no listener backend here")
-    fixture = make_reported_fixture(tmp_path)
+    fixture = make_reported_fixture(tmp_path, shared=shared)
     fixture.worktree.mkdir()
     try:
         yield fixture
     finally:
         fixture.cleanup_server()
+
+
+@pytest.fixture
+def replay(tmp_path: Path) -> Iterator[ReportedFixture]:
+    yield from _replay(tmp_path)
+
+
+@pytest.fixture
+def shared_replay(tmp_path: Path) -> Iterator[ReportedFixture]:
+    yield from _replay(tmp_path, shared=True)
 
 
 def test_repeated_starts_claim_fresh_bounded_slots(replay: ReportedFixture) -> None:
@@ -263,7 +273,8 @@ def test_repeated_starts_claim_fresh_bounded_slots(replay: ReportedFixture) -> N
     assert Path(replay.env["LOG"]).read_text().splitlines() == ["boot", "ready"]
 
 
-def test_interrupted_probe_never_feeds_a_later_start(replay: ReportedFixture) -> None:
+def test_interrupted_probe_never_feeds_a_later_start(shared_replay: ReportedFixture) -> None:
+    replay = shared_replay
     block = brief_block(render_qa_brief(replay.facts, "claude-cloud"), "Boot")
     for old, new in replay.paths.items():
         block = block.replace(old, str(new))
@@ -271,34 +282,36 @@ def test_interrupted_probe_never_feeds_a_later_start(replay: ReportedFixture) ->
     abandoned = replay.probe_dir() / "0" / "answer"
     fresh = replay.probe_dir() / "1" / "answer"
     late = b"HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\nlate"
-    listener = replay.listen_sock
-    assert listener is not None
-    listener.listen(1)
-    listener.settimeout(10)
-    with subprocess.Popen(
-        ["bash", "-c", subshell_body], cwd=replay.worktree, env=replay.env, start_new_session=True,
-        pass_fds=replay.listen_fds(),
-    ) as shell:
-        try:
-            conn, _ = listener.accept()
-            with conn, conn.makefile("rb") as request:
-                conn.settimeout(10)
-                assert request.readline() == b"GET / HTTP/1.0\r\n"
-                shell.kill()
-                assert shell.wait(timeout=5) == -signal.SIGKILL
-                assert not replay.npm_log.exists() and not Path(replay.env["LOG"]).exists()
+    assert replay.listen_sock is not None
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        listener.bind(("127.0.0.1", port_of(replay.listen_sock)))
+        listener.listen(1)
+        listener.settimeout(10)
+        with subprocess.Popen(
+            ["bash", "-c", subshell_body], cwd=replay.worktree, env=replay.env, start_new_session=True,
+        ) as shell:
+            try:
+                conn, _ = listener.accept()
+                with conn, conn.makefile("rb") as request:
+                    listener.close()
+                    conn.settimeout(10)
+                    assert request.readline() == b"GET / HTTP/1.0\r\n"
+                    shell.kill()
+                    assert shell.wait(timeout=5) == -signal.SIGKILL
+                    assert not replay.npm_log.exists() and not Path(replay.env["LOG"]).exists()
 
-                retry = replay.boot()
-                assert retry.returncode == 0 and "reused" not in retry.stdout, retry
-                assert abandoned.read_bytes() == b""
-                answer = fresh.read_bytes()
-                assert answer.endswith(b"\r\n\r\nok")
-                conn.sendall(late)
-                conn.shutdown(socket.SHUT_WR)
-                request.read()
-        finally:
-            with suppress(ProcessLookupError):
-                os.killpg(shell.pid, signal.SIGKILL)
+                    retry = replay.boot()
+                    assert retry.returncode == 0 and "reused" not in retry.stdout, retry
+                    assert abandoned.read_bytes() == b""
+                    answer = fresh.read_bytes()
+                    assert answer.endswith(b"\r\n\r\nok")
+                    conn.sendall(late)
+                    conn.shutdown(socket.SHUT_WR)
+                    request.read()
+            finally:
+                with suppress(ProcessLookupError):
+                    os.killpg(shell.pid, signal.SIGKILL)
 
     assert abandoned.read_bytes() == late
     assert fresh.read_bytes() == answer

@@ -1514,6 +1514,36 @@ def _releases_bound_port(node: ast.With, parents: dict[ast.AST, ast.AST]) -> boo
     return _name_used_after(scope, assigned, node.end_lineno or node.lineno)
 
 
+def _method_call_on(node: ast.AST, method: str) -> str | None:
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == method
+        and isinstance(node.func.value, ast.Name)
+    ):
+        return node.func.value.id
+    return None
+
+
+def _closes_before_reuse(node: ast.Call, parents: dict[ast.AST, ast.AST]) -> bool:
+    name = _method_call_on(node, "close")
+    if name is None:
+        return False
+    scope = _enclosing_function(node, parents)
+    binds_zero = any(
+        _method_call_on(child, "bind") == name and _binds_ephemeral_port(child) for child in ast.walk(scope)
+    )
+    if not binds_zero:
+        return False
+    ports: set[str] = set()
+    for child in ast.walk(scope):
+        if isinstance(child, ast.Assign) and _port_from_getsockname(child.value):
+            call = child.value.value if isinstance(child.value, ast.Subscript) else child.value
+            if _method_call_on(call, "getsockname") == name:
+                ports.update(target.id for target in child.targets if isinstance(target, ast.Name))
+    return _name_used_after(scope, ports, node.lineno)
+
+
 def check_held_loopback_ports(root: Path = ROOT, *, cache: _RepoCache | None = None) -> list[str]:
     """Tests must not bind port 0, close the socket, then reuse the released port number."""
     repo_cache = cache if cache is not None else _RepoCache(root)
@@ -1540,6 +1570,11 @@ def check_held_loopback_ports(root: Path = ROOT, *, cache: _RepoCache | None = N
                 name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
                 if name in _PORT_HELPER_NAMES:
                     errors.append(f"{rel}:{node.lineno}: `{name}()` releases a loopback port; {_RESERVED_PORT_FIX}")
+                if _closes_before_reuse(node, parents):
+                    errors.append(
+                        f"{rel}:{node.lineno}: `{_method_call_on(node, 'close')}.close()` releases a loopback port "
+                        f"before it is reused; {_RESERVED_PORT_FIX}"
+                    )
             if isinstance(node, ast.With):
                 socket_with = any(
                     _is_socket_constructor(item.context_expr) for item in node.items

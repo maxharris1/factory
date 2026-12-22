@@ -2,19 +2,16 @@ import fcntl
 import http.server
 import socket
 import sys
-import tempfile
-from pathlib import Path
 
 sock = socket.socket(fileno=int(sys.argv[1]))
-port = sock.getsockname()[1]
-lock_file = open(Path(tempfile.gettempdir()) / f"factory-loopback-{port}.lock", "a+b")
+lock_file = open(sys.argv[2], "a+b")
 try:
     fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
     raise SystemExit(1)
 handler = http.server.SimpleHTTPRequestHandler
-if len(sys.argv) > 2:
-    directory = sys.argv[2]
+if len(sys.argv) > 3:
+    directory = sys.argv[3]
     handler = lambda *args, **kwargs: http.server.SimpleHTTPRequestHandler(
         *args, directory=directory, **kwargs
     )

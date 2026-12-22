@@ -795,6 +795,32 @@ def test_held_loopback_port_lint_catches_bind_and_close(tmp_path: Path) -> None:
     assert "tests.loopback.reserved_port()" in joined
 
 
+def test_held_loopback_port_lint_catches_an_explicit_close_before_reuse(tmp_path: Path) -> None:
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_boot.py").write_text(
+        "import socket\n"
+        "def test_rebinds():\n"
+        "    s = socket.socket()\n"
+        "    s.bind(('127.0.0.1', 0))\n"
+        "    port = s.getsockname()[1]\n"
+        "    s.close()\n"
+        "    socket.socket().bind(('127.0.0.1', port))\n"
+        "def test_holds():\n"
+        "    s = socket.socket()\n"
+        "    s.bind(('127.0.0.1', 0))\n"
+        "    port = s.getsockname()[1]\n"
+        "    socket.socket().connect(('127.0.0.1', port))\n"
+        "    s.close()\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_held_loopback_ports(tmp_path)
+    assert errors == [
+        "tests/test_boot.py:6: `s.close()` releases a loopback port before it is reused; "
+        "hold the socket with tests.loopback.reserved_port() until the listener owns the port"
+    ]
+
+
 def test_knowledge_scope_sql_is_written_once() -> None:
     assert inv.check_knowledge_scope_sql(ROOT) == []
 
