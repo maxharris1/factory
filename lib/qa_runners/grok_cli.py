@@ -71,7 +71,6 @@ from lib.qa_trial_profiles import OMITTED, PIN, BoundProfile, ExecutionReceipt, 
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 
 if TYPE_CHECKING:
-    from lib.machines_yml import MachinesConfig
     from lib.qa_runners.grok_cli_qualification import RevisionControl
 
 __all__ = [
@@ -956,7 +955,7 @@ def for_host_factory(
     read_status: Callable[[ProfileKey], tuple[int, bytes]] | None = None,
     clock: Callable[[], int | float] = time,
     revision_control: RevisionControl | None = None,
-) -> Callable[[MachinesConfig | None, AccountStateReader | None], GrokCliTransport]:
+) -> Callable[[object, AccountStateReader | None], GrokCliTransport]:
     def build(inputs: ProductionOptIn) -> GrokCliTransport:
         return GrokCliTransport(
             inputs, sender, lifecycle=lifecycle, attempts=attempts, read_status=read_status,
@@ -965,7 +964,7 @@ def for_host_factory(
 
     template = build(opt_in)
 
-    def for_host(_machines: MachinesConfig | None, account_states: AccountStateReader | None = None) -> GrokCliTransport:
+    def for_host(_machines: object, account_states: AccountStateReader | None = None) -> GrokCliTransport:
         if account_states is not None and not callable(account_states):
             raise LaunchFailed("grok-transport-config")
         if account_states is None or type(opt_in) is not ProductionOptIn:
