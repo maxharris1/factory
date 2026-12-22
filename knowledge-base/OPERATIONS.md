@@ -231,6 +231,25 @@ For naturally arriving work, check `job_events` for `launch-outage` in
 requeues. A `UsageLimit` from a new Cursor launch or a fresh receipt warrants
 investigation. Missing snapshots or receipt history leave the count unverified.
 
+## Reconcile an uncertain Claude Cloud launch
+
+When the CLI times out awaiting output or a launch drops after SSH connects, Claude Cloud
+may have accepted the session. The [worker](../lib/qa_cloud.py) closes that lane
+as `launch-unresolved` on `claude-cloud`, keeps its `launch_called_at` and reports
+BLOCKED. It does not infer a stop. Until the original job's timeout after that
+launch, a retry for the same repo, ticket, head and arm closes as
+`launch-unresolved:prior` on any runner. Git preparation timeouts still use normal
+fallback and requeue. The [offline tests](../tests/test_qa_claude_launch_uncertain.py)
+cover the hold, restarts and isolation.
+
+To list launches that need reconciling, run this on a read-only SQLite snapshot:
+
+```sql
+SELECT runner, job_id, lane_no, launch_called_at FROM qa_lanes
+WHERE reason LIKE 'launch-unresolved:%' AND launch_called_at IS NOT NULL
+ORDER BY launch_called_at;
+```
+
 ## Diagnose QA setup readiness and recover
 
 Before launching another QA attempt or guessing from the latest pause, run the

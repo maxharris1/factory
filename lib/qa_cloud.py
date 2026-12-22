@@ -1350,7 +1350,8 @@ def decide(rows: Sequence[LaneRow], detail: Detail) -> Decision:
         if row.state in GAPS:
             gap = f"lane {row.lane_no} ({row.kind}): {row.state}, {row.reason}"
             if row.reason and row.reason.startswith("launch-unresolved:"):
-                gap += " (Cursor may have started an agent; it was not confirmed stopped)"
+                source = "an earlier launch" if row.reason == UNRESOLVED_PRIOR else row.runner
+                gap += f" ({source} may have started an agent; it was not confirmed stopped)"
             if row.reason in ("handover-ended", "handover-timeout"):
                 missing = ("result uploaded, evidence bundle missing" if row.result is not None
                            else "verdict checkpoint uploaded, result missing")
@@ -2514,14 +2515,14 @@ class QaWorker:
             ):
                 return "deferred"
             # Checked before launch intent is stored, so an interrupted check never looks like a submitted lane.
-            held = not recovered and _unresolved_cursor_launch(connection, job, plan.detail, self.queue.now())
-            if not recovered and not held:
+            prior = None if recovered else _unresolved_prior_launch(connection, job, plan.detail, self.queue.now())
+            if not recovered and prior is None:
                 row = replace(row, launch_called_at=self.queue.now())
                 connection.execute(
                     "UPDATE qa_lanes SET launch_called_at = ? WHERE lane_id = ?", (row.launch_called_at, row.lane_id)
                 )
-        if held:
-            self.log(f"qa lane {row.lane_no} of {row.run_id}: {UNRESOLVED_PRIOR} on {runner}")
+        if prior is not None:
+            self.log(f"qa lane {row.lane_no} of {row.run_id}: {UNRESOLVED_PRIOR} on {runner} (prior on {prior})")
             self._close(row, "gap", UNRESOLVED_PRIOR)
             return "gap"
         limited: list[str] = []
@@ -2610,7 +2611,7 @@ class QaWorker:
                 self._close(replace(row, launch_called_at=None), "gap", BRIEF_REFUSED)
                 return "gap"
             except (RunnerOutage, UsageLimit) as exc:
-                unresolved = submission_uncertain(exc) and runner == CURSOR_CLOUD_RUNNER
+                unresolved = submission_uncertain(exc) and not self._is_trial(runner)
                 if not first or unresolved:
                     outcome = "launch-unresolved" if unresolved else "launch-failed"
                     self.log(
@@ -6515,22 +6516,20 @@ def _refused_before_launch(rows: Sequence[LaneRow]) -> bool:
     return bool(gaps) and gaps <= {BRIEF_REFUSED, UNRESOLVED_PRIOR}
 
 
-def _unresolved_cursor_launch(connection: sqlite3.Connection, job: Job, detail: Detail, now: float) -> bool:
+def _unresolved_prior_launch(connection: sqlite3.Connection, job: Job, detail: Detail, now: float) -> str | None:
     # Only an earlier run of the same arm is a retry; a parallel shootout arm runs independently.
-    return connection.execute(
+    prior = connection.execute(
         """
-        SELECT 1 FROM qa_lanes JOIN jobs ON jobs.id = qa_lanes.job_id
-        WHERE qa_lanes.runner = ? AND qa_lanes.reason LIKE 'launch-unresolved:%'
+        SELECT qa_lanes.runner FROM qa_lanes JOIN jobs ON jobs.id = qa_lanes.job_id
+        WHERE qa_lanes.reason LIKE 'launch-unresolved:%'
             AND qa_lanes.launch_called_at IS NOT NULL AND qa_lanes.launch_called_at + jobs.timeout_seconds > ?
             AND qa_lanes.run_id != ? AND lower(jobs.repo) = ? AND jobs.ticket_id = ? AND jobs.head = ?
             AND coalesce(json_extract(jobs.detail, '$.arm'), 'primary') = ?
         LIMIT 1
         """,
-        (
-            CURSOR_CLOUD_RUNNER, now, detail.run_id, job.request.repo.lower(), job.request.ticket_id,
-            job.request.head, detail.arm,
-        ),
-    ).fetchone() is not None
+        (now, detail.run_id, job.request.repo.lower(), job.request.ticket_id, job.request.head, detail.arm),
+    ).fetchone()
+    return None if prior is None else prior[0]
 
 
 def _setup_failure(rows: Sequence[LaneRow], runner: str) -> str | None:

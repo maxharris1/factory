@@ -10256,18 +10256,18 @@ def test_unresolved_cursor_hold_covers_a_retry_claimed_on_the_backup(tmp_path: P
 def test_an_interrupted_hold_check_never_resubmits_after_restart(tmp_path: Path, cancel: bool) -> None:
     lab = _ordered_lab(tmp_path)
     opener, _ = _unresolved_first_run(lab, tmp_path)
-    check = qa_cloud._unresolved_cursor_launch
+    check = qa_cloud._unresolved_prior_launch
 
     def crash(*_args: Any) -> bool:
         raise _Crash("worker died inside the hold check")
 
     retry = lab.enqueue(ids=1, runner=ORDERED_PRIMARY, run_id="run-784-retry")
-    qa_cloud._unresolved_cursor_launch = crash  # type: ignore[assignment]
+    qa_cloud._unresolved_prior_launch = crash  # type: ignore[assignment]
     try:
         with pytest.raises(_Crash):
             lab.tick()
     finally:
-        qa_cloud._unresolved_cursor_launch = check  # type: ignore[assignment]
+        qa_cloud._unresolved_prior_launch = check  # type: ignore[assignment]
     assert lab.run.rows("SELECT state, launch_called_at FROM qa_lanes WHERE job_id = ?", retry) == [
         ("launching", None)
     ]
