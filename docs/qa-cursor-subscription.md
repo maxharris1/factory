@@ -108,6 +108,84 @@ and before/after PNGs are readable. Use the summary from that copy. A local
 rehearsal cannot stand in for a hosted receipt. The [matrix](architecture/qa-matched-browser.md)
 tests the environment. Scripted seeded failures never score Grok's judgment.
 
+## Trusted host worker startup
+
+`orch qa-worker` never launches through a personal Cursor sign-in. A trusted host
+that has qualified one starts the same worker from its own launcher and passes a
+typed `PersonalCliSource` to `run_trusted_qa_worker`:
+
+```text
+sys.exit(run_trusted_qa_worker(sys.argv[1:], personal_cli=build_source()))
+```
+
+Keep the launcher and `build_source` on the host, outside this repository and
+every project checkout. No flag, environment variable, `orch.yml` or `factory.md`
+key, job payload or module path can name a source. The entry point takes the
+arguments of `orch qa-worker` and keeps its database lock and account checks. It
+exits 1 if the source has another type or saves no run state. Stop the plain worker
+first, because one database takes one worker.
+
+These prerequisites stay external. Nothing here creates or relaxes them:
+
+- the installed, signed-in personal CLI and its approved stop command
+- the operator's opt-in with a fresh proof bundle for the exact account, revision
+  and environment, including settled billing at zero paid cost
+- the account declared in `machines.yml`, signed in on the orch host, not paused
+  and under its limits
+- `ORCH_QA_GROK_CLI=on` in the worker's environment. Any other value refuses new
+  launches.
+
+A missing, stale or mismatched proof refuses the launch with a `grok-transport-*`
+code. The worker never falls back to the metered API. The help-only 2.0.25
+contract cannot qualify.
+
+This example starts one worker tick against a scratch database. Its source has no
+opt-in and names a CLI that does not exist, so it cannot send. Save it outside the
+checkout and run it with `PYTHONPATH=<factory-checkout> python3 <example>.py`. Expect
+`worker exit status: 0`. Any worker also logs `qa linear: OperationalError` on a
+database this new.
+
+```python
+import tempfile
+import time
+from pathlib import Path
+
+from lib.commands.qa import run_trusted_qa_worker
+from lib.qa_runners.grok_cli import PersonalCliSource
+from lib.qa_runners.grok_cli_lifecycle import GrokCliLifecycle, GrokCliLifecycleConfig
+from lib.qa_runners.grok_cli_send import GrokCliSendConfig, GrokCliSender
+from lib.queue import SQLiteJobQueue
+
+
+def build_source(scratch: Path) -> PersonalCliSource:
+    cli, runs = str(scratch / "no-cli"), scratch / "runs"
+    return PersonalCliSource(
+        opt_in=None,
+        sender=GrokCliSender(GrokCliSendConfig(cli, work_root=runs)),
+        read_status=lambda _profile: (1, b""),
+        lifecycle=GrokCliLifecycle(GrokCliLifecycleConfig(cli, home=scratch, work_root=runs)),
+    )
+
+
+with tempfile.TemporaryDirectory() as folder:
+    scratch = Path(folder).resolve()
+    database, config = scratch / "orch.db", scratch / "orch.yml"
+    SQLiteJobQueue(database, clock=time.time)
+    config.write_text("poll_seconds: 60\ntrusted_logins:\n  owner: [bot]\nprojects:\n  - repo: owner/repo\n")
+    argv = ["--db", str(database), "--orch", str(config), "--once"]
+    print("worker exit status:", run_trusted_qa_worker(argv, personal_cli=build_source(scratch)))
+```
+
+To roll back while a receipt is pending:
+
+1. Unset `ORCH_QA_GROK_CLI` and restart the same launcher with the same source and
+   work roots. New launches stop. The worker still adopts, checks and stops the
+   runs it already sent.
+2. Let each saved run finish or cancel its job, and confirm the remote end. Never
+   delete a receipt or resend its lane.
+3. Return to plain `orch qa-worker` only when no saved run is pending. Without the
+   source it cannot recover or stop a personal run, and it holds that lane.
+
 ## Redacted inputs
 
 Keep the originals and the mapping outside Git. Use distinct, stable 16-character
