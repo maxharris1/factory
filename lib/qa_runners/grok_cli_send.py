@@ -12,13 +12,18 @@ import stat
 import subprocess
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from lib.qa_runners import Lane, Launched, LaunchFailed, RunnerOutage, submission_uncertain, uncertain_submission
-from lib.qa_runners.grok_cli_contract import ContractDecision
+from lib.qa_runners.grok_cli_contract import (
+    AbsenceDecision,
+    ContractDecision,
+    ListingObservation,
+    listing_proves_absence,
+)
 from lib.qa_runners.grok_cli_lifecycle import (
     CLI_COMMANDS,
     CLI_CURSOR_FLAG,
@@ -75,6 +80,7 @@ __all__ = [
 ]
 
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
+_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.{1,2}$)[A-Za-z0-9_.-]+")
 _HTTPS_URL_RE = re.compile(
     r"\Ahttps://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+"
@@ -1001,6 +1007,28 @@ def _record_matches(record: dict[str, object], expected: Mapping[str, str]) -> b
     return all(type(record.get(key)) is str and record[key] == value for key, value in expected.items())
 
 
+def _valid_binding_value(key: str, value: object) -> bool:
+    pattern = {"head": _SHA_RE, "repo": _REPO_RE}.get(key)
+    return isinstance(value, str) and _header_value(value) and (pattern is None or bool(pattern.fullmatch(value)))
+
+
+def _not_ruled_out(record: dict[str, object], expected: Mapping[str, str]) -> bool:
+    """Only a valid field that differs rules a run out. A missing field does not, and an invalid one is malformed."""
+    if not all(_valid_binding_value(key, record[key]) for key in expected if key in record):
+        raise _uncertain("reconcile-list-malformed")
+    return all(record.get(key, value) == value for key, value in expected.items())
+
+
+def _own_binding(plan: LaunchPlan) -> dict[str, str]:
+    return {
+        SCHEMA_ACCOUNT_KEY: plan.account,
+        "lane_id": plan.lane.lane_id,
+        "environment": plan.lane.environment_name,
+        "head": plan.head,
+        "repo": plan.lane.repo,
+    }
+
+
 def _run_reconcile_cmd(
     argv: tuple[str, ...], command: SendCommand, config: GrokCliSendConfig, phase: str
 ) -> object:
@@ -1018,13 +1046,17 @@ def _run_reconcile_cmd(
 
 
 def _list_matching_runs(
-    command: SendCommand, expected: Mapping[str, str], config: GrokCliSendConfig
+    command: SendCommand,
+    expected: Mapping[str, str],
+    config: GrokCliSendConfig,
+    is_match: Callable[[dict[str, object], Mapping[str, str]], bool] = _record_matches,
 ) -> list[dict[str, object]]:
     matches: list[dict[str, object]] = []
     seen_by_id: dict[str, str] = {}
     duplicate_ids: set[str] = set()
     conflicting = False
     cursor: str | None = None
+    seen_cursors: set[str] = set()
     pages = total_items = 0
     while True:
         argv = (config.cli_binary, *CLI_COMMANDS["list"], *CLI_FORMAT_ARGS)
@@ -1043,6 +1075,7 @@ def _list_matching_runs(
                 and bool(next_cursor.strip())
                 and not next_cursor.startswith("-")
                 and _single_line(next_cursor)
+                and next_cursor not in seen_cursors
             )
         ):
             raise _uncertain("reconcile-list-malformed")
@@ -1062,7 +1095,7 @@ def _list_matching_runs(
                 duplicate_ids.add(run_id)
                 if canonical != prior:
                     conflicting = True
-            if _record_matches(item, expected):
+            if is_match(item, expected):
                 matches.append(item)
         if next_cursor is None:
             if conflicting or any(item[SCHEMA_RUN_ID_KEY] in duplicate_ids for item in matches):
@@ -1071,6 +1104,18 @@ def _list_matching_runs(
         if pages >= _MAX_RECONCILE_PAGES:
             raise _uncertain("reconcile-list-truncated")
         cursor = next_cursor
+        seen_cursors.add(cursor)
+
+
+def _prove_own_absence(
+    command: SendCommand, plan: LaunchPlan, contract: object, config: GrokCliSendConfig
+) -> AbsenceDecision:
+    if _list_matching_runs(command, _own_binding(plan), config, _not_ruled_out):
+        raise _uncertain("duplicate-listed")
+    absence = listing_proves_absence(contract, ListingObservation(truncated=False, paged=True, exhausted=True))
+    if not absence.proves_absence:
+        raise _fail("absence-unproved")
+    return absence
 
 
 def _read_sibling_receipt(lanes: int, entry: str) -> tuple[str, Launched | None] | None:
@@ -1184,8 +1229,20 @@ class GrokCliSender:
         ):
             yield plan, command, lanes, stem, name, _binding(plan)
 
-    def send(self, plan: object, *, contract: object = _NO_CONTRACT, now: object = None) -> Launched:
-        stdin_flag = contract is not _NO_CONTRACT
+    def send(
+        self,
+        plan: object,
+        *,
+        contract: object = _NO_CONTRACT,
+        now: object = None,
+        revision_gate: Callable[[AbsenceDecision], None] | None = None,
+    ) -> Launched:
+        """Send once per lane receipt.
+
+        ``revision_gate`` runs after the live probe, a complete listing without this binding and the submitting
+        receipt, and before the CLI send. It refuses by raising ``LaunchFailed``.
+        """
+        stdin_flag = contract is not _NO_CONTRACT or revision_gate is not None
         if stdin_flag:
             _check_contract(contract, plan)
         with self._lane_session(plan, now, stdin_flag=stdin_flag) as (validated, command, lanes, stem, name, binding):
@@ -1196,9 +1253,14 @@ class GrokCliSender:
                 return adopted
             _check_new_send(validated, now)
             _require_private_delivery(probe_send_capabilities(command, self._config), command.argv)
+            absence = (
+                None if revision_gate is None else _prove_own_absence(command, validated, contract, self._config)
+            )
             _check_new_send(validated, now)
             _write_receipt(lanes, stem, binding)
             try:
+                if revision_gate is not None and absence is not None:
+                    revision_gate(absence)
                 _check_new_send(validated, now)
             except LaunchFailed:
                 # The receipt is ours and no submission was attempted.
@@ -1218,13 +1280,7 @@ class GrokCliSender:
                 raise _fail("nothing-to-reconcile")
             if adopted is not None:
                 return adopted
-            expected = {
-                SCHEMA_ACCOUNT_KEY: validated.account,
-                "lane_id": validated.lane.lane_id,
-                "environment": validated.lane.environment_name,
-                "head": validated.head,
-                "repo": validated.lane.repo,
-            }
+            expected = _own_binding(validated)
             matches = _list_matching_runs(command, expected, self._config)
             with _locked_lanes_dir(lanes):
                 bound_ids = _bound_sibling_agent_ids(lanes, stem)
