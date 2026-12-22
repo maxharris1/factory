@@ -225,11 +225,17 @@ without retry or fallback. Preserve it for reconciliation.
 The runner can instead send through the [personal CLI transport](../lib/qa_runners/grok_cli.py).
 This needs a source attached by trusted host code, an enabled opt-in inside it and
 `ORCH_QA_GROK_CLI=on`. No source is attached by default, so the variable alone
-changes nothing. Any other value stops new sends at the next worker start and
-keeps status and stop for runs already sent. A refused lane can move to another
-runner only if it has no CLI receipt. With one, it stays `launch-unresolved`.
+changes nothing. Just before each new send, the worker rechecks the account
+binding, live policy and dated proofs. It also needs the approved stop command
+in both the sending and the lifecycle CLI.
+
+Any other value stops new sends at the next worker start and keeps status and
+stop for runs already sent. Leave the source attached until those runs end. A
+refused lane can move to another runner only if it has no CLI receipt. A
+completed receipt is adopted, and an unresolved one stays `launch-unresolved`.
+Cancelling a lane looks up its earlier launch and never sends one.
 Keep the CLI and REST work roots separate. The [worker tests](../tests/test_qa_grok_cli_worker.py)
-cover each missing proof, rollback and old REST receipts.
+cover each missing proof, rollback, cancellation and old REST receipts.
 
 To check the rollout without starting work, record the worker cutover time in
 Unix seconds. Bind that number to `:DEPLOY_TS` on a read-only SQLite snapshot.

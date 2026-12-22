@@ -822,6 +822,24 @@ class CursorCloudRunner:
             )
         raise uncertain_submission(RunnerOutage(f"{RUNNER_NAME} POST /v1/agents launch receipt is unreadable"))
 
+    def recover(self, lane: Lane) -> Launched | None:
+        """Find this lane's earlier launch so it can be stopped. It never sends.
+
+        None means nothing was submitted.
+        """
+        _validate_lane(lane)
+        stem = hashlib.sha256(lane.lane_id.encode("utf-8")).hexdigest()[:24]
+        lanes = self.config.work_root / "lanes"
+        with _lock(lanes / f"{stem}.lock"):
+            adopted = self._adopt(lanes / f"{stem}.json", lane)
+        cli = self._personal_cli
+        if adopted is not None or (cli is None and self._allow_new_api_launches):
+            return adopted
+        if cli is None:
+            # A CLI source detached since then may have sent this lane, so no REST receipt proves nothing.
+            raise RunnerOutage(METERED_API_LAUNCH_DISABLED_REASON)
+        return _refusal_as_outage(lambda: cli.recover(lane), lambda: cli.may_have_sent(lane.lane_id))
+
     def launch(self, lane: Lane) -> Launched:
         _validate_lane(lane)
         stem = hashlib.sha256(lane.lane_id.encode("utf-8")).hexdigest()[:24]
