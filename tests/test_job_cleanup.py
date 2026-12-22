@@ -35,6 +35,7 @@ from lib.job_cleanup import UNREADABLE, JobRow, Plan, ReplayHome, ReplayReport, 
 from lib.machines_yml import Device, MachinesConfig
 from lib.queue import SQLiteJobQueue
 from lib.remote import SSH_UNREACHABLE, Called, RemoteTarget
+from tests.conftest import GIT_MAINTENANCE_OFF_ENV
 from tests.job_times_support import storing_bad_times
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -828,6 +829,7 @@ GIT_ENV = {
     "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
     "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+    **GIT_MAINTENANCE_OFF_ENV,
 }
 TAG = f"0123456789abcdef{os.getpid():016x}"
 
@@ -951,6 +953,12 @@ def hold_lock(path: Path, seconds: float, then_touch: Path | None = None) -> sub
         stdout=subprocess.PIPE, text=True)
     assert holder.stdout.readline().strip() == "locked"
     return holder
+
+
+def test_device_shell_git_runs_without_auto_maintenance(tmp_path: Path) -> None:
+    done = subprocess.run(["sh", "-c", "git config --get gc.auto"], capture_output=True, text=True,
+                          env={"HOME": str(tmp_path), "PATH": device_path(), **GIT_ENV})
+    assert done.stdout.strip() == "0"
 
 
 def test_a_checkout_waits_while_cleanup_holds_the_job_lock(tmp_path: Path) -> None:
