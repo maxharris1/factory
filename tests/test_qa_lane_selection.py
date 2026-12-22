@@ -4,13 +4,15 @@ from dataclasses import replace
 
 import pytest
 
+from lib import job_detail
 from lib.dispatch.qa import Wait, decide_gate
+from lib.evidence.scenarios import from_plan
 from lib.factory_md import QaExploration, QaLane, QaLaneProfile
-from lib.journeys import FeatureJourney, FeatureMap, Journey
+from lib.journeys import FeatureJourney, FeatureMap, Journey, QaPlan
 from lib.qa_cloud import Detail
 from lib.qa_lane_profiles import LaneSelection, policy_identity
-from tests.qa_support import HEAD_A, Harness, qa_config, ready, scenarios
-from tests.test_dispatch_qa import CURSOR_ONLY, MIX, MixSource
+from tests.qa_support import HEAD_A, HEAD_B, Harness, qa_config, qa_report, ready, scenarios
+from tests.test_dispatch_qa import CURSOR_ONLY, MIX, MixSource, _outcome, _recover, _refused_hold
 from tests.test_qa_exploration_dispatch import _brief_and_issue
 from tests.test_qa_scope_table import TABLE, _fixed, _small_fix
 
@@ -197,3 +199,199 @@ def test_compatibility_dispatch_and_holds(tmp_path, monkeypatch, routing):
     original = snapshot("original", legacy, None)
     assert snapshot("legacy", legacy, lambda ticket: pytest.fail("unexpected map read")) == original
     assert snapshot("profiles", qa, lambda ticket: FEATURES) == original
+
+
+def _fail_map(ticket):
+    pytest.fail("unexpected map read")
+
+
+def _edit_last_detail(run, mutate):
+    with run.queue.connect() as connection:
+        job_id, raw = connection.execute(
+            "SELECT id, detail FROM jobs WHERE action = 'qa' ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+        detail = json.loads(job_detail.load_row(connection, job_id, raw))
+        mutate(detail)
+        inline, spill = job_detail.split(json.dumps(detail, separators=(",", ":"), sort_keys=True))
+        if spill:
+            job_detail.write(job_detail.root(connection), job_id, spill)
+        connection.execute("UPDATE jobs SET detail = ? WHERE id = ?", (inline, job_id))
+        connection.commit()
+
+
+def _continuity_setup(path, *names, qa=QA, source=lambda ticket: FEATURES):
+    run = _run(path, *names, qa=qa, source=source)
+    _dispatch(run)
+    run.dispatcher.qa.qa_feature_map = _fail_map
+    run.post("q1", qa_report(HEAD_A, "BLOCKED"))
+    run.poll()
+    approve = run.post("v1", "approve")
+    return run, approve
+
+
+def _continuity_step(run, approve, kind, *, head=HEAD_A, comment_id="rerun-1"):
+    if kind == "retry":
+        run.dispatcher.qa.retry(run.thread.snapshot(), approve, head)
+        return run.qa_jobs()[-1]
+    with run.queue.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("UPDATE qa_runs SET state = 'cancelled', reason = 'job-failed' WHERE state = 'queued'")
+        if kind == "resume":
+            run.dispatcher.qa.resume_in_transaction(
+                connection, run.thread.snapshot(), approve, head, 1, f"resume-{comment_id}",
+            )
+        else:
+            ticket = replace(run.thread.snapshot(), current_head=head)
+            outcome, _, _ = run.dispatcher.qa.rerun_hold_in_transaction(
+                connection, ticket, replace(approve, id=comment_id), {"generation": 1, "review_round": 1},
+            )
+            assert outcome == "queued-rerun-qa"
+        connection.commit()
+    return run.qa_jobs()[-1]
+
+
+@pytest.mark.parametrize("kind", ["retry", "resume", "rerun"])
+def test_continuity_carries_variant(tmp_path, kind):
+    run, approve = _continuity_setup(tmp_path, "view")
+    first = run.qa_jobs()[0]
+    _assert_policy(first, "variant_selected", READ)
+    carried = _continuity_step(run, approve, kind)
+    _assert_policy(carried, "variant_selected", READ)
+    assert carried["lane_policy"] == first["lane_policy"]
+
+
+def test_continuity_primary_recovery_carries_variant(tmp_path):
+    lab, failed_run = _refused_hold(tmp_path)
+    run = lab.run
+    run.dispatcher.qa.qa_feature_map = _fail_map
+    brief, issue = _brief_and_issue((Journey("view"),), (("ac-1", "qa(view): Check view"),))
+    plan = QaPlan.parse(brief.body)
+    assert plan is not None
+    live = from_plan(plan)
+    factory = run.thread.base.factory
+    qa = replace(factory.qa, verify=FEATURES.verify, lane_profiles=(READ, WRITE))
+    run.thread.base = replace(
+        run.thread.base, factory=replace(factory, qa=qa), brief_comment=brief, issue_body=issue,
+    )
+    expected = LaneSelection(READ.lane, READ.id, False, "variant_selected", policy_identity(qa)).audit_record()
+
+    def attach(detail):
+        detail["scenarios"] = [live.scenarios[0].id]
+        detail["live"] = [
+            {
+                "id": s.id,
+                "criterion": s.criterion,
+                "steps": s.steps,
+                "passes": s.passes,
+                "pack": s.pack,
+                "saves": list(s.saves),
+                "journeys": [{"id": j.id, "new": j.new} for j in s.journeys],
+            }
+            for s in live.scenarios
+        ]
+        detail["regression"] = list(live.regression)
+        detail["new"] = list(live.new)
+        detail["lane_policy"] = expected
+
+    _edit_last_detail(run, attach)
+    run.post("rc-1", _recover(HEAD_A, failed_run))
+    run.poll()
+    assert _outcome(run, "rc-1") == "queued-primary-recovery"
+    recovered = run.qa_jobs()[-1]
+    assert recovered["runner"] == "cursor-cloud"
+    _assert_policy(recovered, "variant_selected", READ, qa)
+
+
+@pytest.mark.parametrize("case", ["policy", "scope", "issue_edit", "exploratory", "wrong_lane", "other_head"])
+def test_continuity_drift(tmp_path, case):
+    run, approve = _continuity_setup(tmp_path, "view")
+    qa = QA
+    if case == "policy":
+        edited_read = replace(READ, lane=replace(READ.lane, boot="make private-boot-v2"))
+        qa = replace(QA, lane_profiles=(edited_read, WRITE))
+        run.thread.base = replace(run.thread.base, factory=replace(run.thread.base.factory, qa=qa))
+        job = _continuity_step(run, approve, "retry")
+        _assert_policy(job, "invalid_policy", qa=qa)
+    elif case == "scope":
+        brief = replace(run.thread.base.brief_comment, edited_at=5)
+        run.thread.base = replace(run.thread.base, brief_comment=brief)
+        job = _continuity_step(run, approve, "resume")
+        _assert_policy(job, "untrusted_binding", qa=qa)
+    elif case == "issue_edit":
+        edited = run.thread.base.issue_body.replace("qa(view)", "qa(edit)")
+        run.thread.base = replace(run.thread.base, issue_body=edited)
+        job = _continuity_step(run, approve, "resume")
+        _assert_policy(job, "untrusted_binding", qa=qa)
+    elif case == "exploratory":
+        qa = replace(QA, exploration=QaExploration(("view",), 2, 3), fixtures_load="make seed")
+        run.thread.base = replace(run.thread.base, factory=replace(run.thread.base.factory, qa=qa))
+        job = _continuity_step(run, approve, "retry")
+        assert "exploration" in job
+        _assert_policy(job, "untrusted_binding", qa=qa)
+    elif case == "wrong_lane":
+        wrong = LaneSelection(WRITE.lane, WRITE.id, False, "variant_selected", policy_identity(qa)).audit_record()
+        _edit_last_detail(run, lambda d: d.__setitem__("lane_policy", wrong))
+        job = _continuity_step(run, approve, "retry")
+        _assert_policy(job, "untrusted_binding", qa=qa)
+    else:
+        job = _continuity_step(run, approve, "rerun", head=HEAD_B, comment_id="rerun-b")
+        assert job["head"] == HEAD_B
+        _assert_policy(job, "missing_binding", qa=qa)
+
+
+@pytest.mark.parametrize(
+    "case", ["missing", "malformed", "unknown_reason", "extra_key", "bad_default_reason", "bad_default_lane", "mixed"],
+)
+def test_continuity_full_contract(tmp_path, case):
+    if case == "mixed":
+        run, approve = _continuity_setup(tmp_path, "view", "edit")
+        _assert_policy(run.qa_jobs()[0], "mixed_requirements")
+        for kind, head in (("retry", HEAD_A), ("resume", HEAD_A), ("rerun", HEAD_A), ("rerun", HEAD_B)):
+            job = _continuity_step(run, approve, kind, head=head, comment_id=f"{kind}-{head[:4]}")
+            _assert_policy(job, "mixed_requirements")
+        return
+
+    run, approve = _continuity_setup(tmp_path, "view")
+    if case == "missing":
+        _edit_last_detail(run, lambda d: d.pop("lane_policy", None))
+    elif case == "malformed":
+        _edit_last_detail(run, lambda d: d.__setitem__("lane_policy", "bad"))
+    elif case == "unknown_reason":
+        _edit_last_detail(run, lambda d: d["lane_policy"].__setitem__("reason", "future_reason"))
+    elif case == "extra_key":
+        _edit_last_detail(run, lambda d: d["lane_policy"].__setitem__("extra", 1))
+    elif case == "bad_default_reason":
+        _edit_last_detail(run, lambda d: d["lane_policy"].__setitem__("default", True))
+    else:
+        mixed = LaneSelection(READ.lane, None, True, "mixed_requirements", policy_identity(QA)).audit_record()
+        _edit_last_detail(run, lambda d: d.__setitem__("lane_policy", mixed))
+    job = _continuity_step(run, approve, "retry")
+    assert "lane_policy" not in job
+
+
+def test_continuity_legacy_unchanged(tmp_path, monkeypatch):
+    legacy = replace(QA, lane_profiles=())
+
+    def snapshot(name, source):
+        ids = iter(range(1, 200))
+        monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=next(ids)))
+        run, approve = _continuity_setup(tmp_path / name, "view", qa=legacy, source=source)
+        _continuity_step(run, approve, "retry")
+        _continuity_step(run, approve, "resume")
+        _continuity_step(run, approve, "rerun", head=HEAD_A, comment_id="rerun-a")
+        _continuity_step(run, approve, "rerun", head=HEAD_B, comment_id="rerun-b")
+        jobs = run.qa_jobs()
+        assert len(jobs) == 5 and all("lane_policy" not in job for job in jobs)
+        return (
+            run.rows("SELECT detail, timeout_seconds, dedupe_key FROM jobs WHERE action='qa' ORDER BY rowid"),
+            run.rows("SELECT * FROM qa_runs ORDER BY rowid"),
+        )
+
+    assert snapshot("with-guard", _fail_map) == snapshot("baseline", None)
+
+    lab, failed_run = _refused_hold(tmp_path / "recovery")
+    lab.run.dispatcher.qa.qa_feature_map = _fail_map
+    lab.run.post("rc-1", _recover(HEAD_A, failed_run))
+    lab.run.poll()
+    assert _outcome(lab.run, "rc-1") == "queued-primary-recovery"
+    assert "lane_policy" not in lab.run.qa_jobs()[-1]
