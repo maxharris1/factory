@@ -805,7 +805,8 @@ class GrokCliTransport:
             plan,
             contract=contract,
             revision_gate=lambda absence: revision_submission_gate(
-                control, lane, self._opt_in, plan, contract, pin, absence, now=self._clock()
+                control, lane, self._opt_in, plan, contract, pin, absence,
+                self._sender.probe_stop_command(plan), clock=self._clock,
             ),
         )
 

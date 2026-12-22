@@ -293,6 +293,24 @@ def qualify_preparation(
     approval_policy_id: object,
 ) -> QualifiedRevision | ControlVerification:
     """Verify A and its scope for B's existing plan. ``candidate`` must come from ``plan_production_launch``."""
+    result = _verify_for_candidate(
+        candidate, opt_in, now=now, control=control, authority=authority, approval_policy_id=approval_policy_id
+    )
+    if not result.verified:
+        return result
+    assert isinstance(candidate, LaunchPreparation)
+    return QualifiedRevision(candidate)
+
+
+def _verify_for_candidate(
+    candidate: object,
+    opt_in: object,
+    *,
+    now: object,
+    control: object,
+    authority: object,
+    approval_policy_id: object,
+) -> ControlVerification:
     if type(candidate) is not LaunchPreparation or type(opt_in) is not ProductionOptIn:
         return _refuse("invalid-control")
     result = verify_control(
@@ -322,7 +340,7 @@ def qualify_preparation(
         or tuple(sorted(plan.lane.model_params)) != auth.model_params
     ):
         return _refuse("qualification-scope-mismatch")
-    return QualifiedRevision(candidate)
+    return result
 
 
 def revision_submission_gate(
@@ -333,23 +351,28 @@ def revision_submission_gate(
     contract: object,
     expected_pin: object,
     absence: object,
+    stop_command: object,
     *,
-    now: object,
+    clock: Callable[[], int | float],
 ) -> None:
     """Requalify B just before its send, raising ``LaunchFailed`` unless everything still holds.
 
-    ``absence`` is B's own duplicate check; the control's never substitutes for it. Saved receipts are ignored
-    because B's submitting receipt already exists here and would relax the spend cutoff for a new send.
+    ``absence`` is B's own duplicate check and ``stop_command`` is what B's executable offers now; the control's
+    never substitute for them. Saved receipts are ignored because B's submitting receipt already exists here and
+    would relax the spend cutoff for a new send. ``clock`` is read again after each group of slow reads, so an
+    authorization that expires during them refuses the send.
     """
     if type(control) is not RevisionControl:
         raise LaunchFailed("grok-transport-invalid-control")
-    fresh = evaluate_revision(
-        lane, opt_in, now=now, control=control.record, authority=control.authority,
-        approval_policy_id=control.approval_policy_id, saved_account=None,
+    current = plan_production_launch(lane, opt_in, now=clock())
+    if isinstance(current, ReadinessDecision):
+        raise LaunchFailed(f"grok-transport-{current.refusal_code}")
+    verification = _verify_for_candidate(
+        current, opt_in, now=clock(), control=control.record, authority=control.authority,
+        approval_policy_id=control.approval_policy_id,
     )
-    if not isinstance(fresh, QualifiedRevision):
-        raise LaunchFailed(f"grok-transport-{fresh.refusal_code}")
-    current = fresh.preparation
+    if not verification.verified:
+        raise LaunchFailed(f"grok-transport-{verification.refusal_code}")
     if (
         type(plan) is not LaunchPlan
         or replace(current.launch_plan, observed_at=plan.observed_at) != plan
@@ -357,15 +380,19 @@ def revision_submission_gate(
         or current.resolved_pin != expected_pin
     ):
         raise LaunchFailed("grok-transport-plan-drift")
-    # Requalifying verified the control's unattended cancellation under this same CLI version and help.
-    matrix = current.contract_decision.matrix
+    # The control proved unattended cancellation with this one command.
+    assert isinstance(opt_in, ProductionOptIn) and opt_in.capability_evidence is not None
+    proven = opt_in.capability_evidence.remote_terminal_confirmation
     consumer = consume_contract_decision(
         contract,
         plan_result=plan,
         runtime_proofs=WorkerRuntimeProofs(
-            no_duplicate=absence, stop_ready=matrix is not None and matrix.stop_subcommand
+            no_duplicate=absence, stop_ready=proven is not None and stop_command == ("cloud", proven.stop_subcommand)
         ),
         expected_pin=expected_pin,
     )
     if not consumer.ready_for_launch_gate:
         raise LaunchFailed("grok-transport-consumer-gate-refused")
+    assert verification.authorization is not None
+    if clock() >= verification.authorization.expires_at:
+        raise LaunchFailed("grok-transport-qualification-expired")

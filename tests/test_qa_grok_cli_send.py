@@ -25,6 +25,7 @@ import pytest
 
 from lib.qa_cloud import _TRIAL_CODE
 from lib.qa_runners import Launched, LaunchFailed, RunnerOutage, registered, submission_uncertain
+from lib.qa_runners.grok_cli_contract import synthetic_compatible_contract_inputs
 from lib.qa_runners.grok_cli_lifecycle import MAX_STATE_BYTES
 from lib.qa_runners.grok_cli_plan import PROVIDER, CheckoutSpec, ChildProfile, LaunchPlan, PinRequest, plan
 from lib.qa_runners.grok_cli_send import GrokCliSendConfig, GrokCliSender, SendCapabilities, SendCommand, build_send
@@ -57,6 +58,7 @@ Options:
       --format <FORMAT>    Output format [possible values: text, json]
   -h, --help               Print help
 """
+_DEFAULT_CLOUD_HELP = synthetic_compatible_contract_inputs().help.cloud
 
 
 @pytest.fixture(autouse=True)
@@ -124,6 +126,9 @@ class _FakeCli:
     def probes(self) -> list[dict[str, Any]]:
         return _read_jsonl(self.log_path.with_name("fake-grok-probes.jsonl"))
 
+    def cloud_probes(self) -> list[dict[str, Any]]:
+        return _read_jsonl(self.log_path.with_name("fake-grok-cloud-probes.jsonl"))
+
     def reads(self) -> list[dict[str, Any]]:
         return _read_jsonl(self.log_path.with_name("fake-grok-reads.jsonl"))
 
@@ -185,6 +190,13 @@ if sys.argv[1:] == ["cloud", "send", "--help"]:
         sys.stdout.buffer.write(str(cfg.get("help", {_DEFAULT_HELP!r})).encode("utf-8") * int(cfg.get("help_repeat", 1)))
     sys.stdout.buffer.flush()
     raise SystemExit(int(cfg.get("help_exit", 0)))
+
+if sys.argv[1:] == ["cloud", "--help"]:
+    with LOG.with_name("fake-grok-cloud-probes.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({{"argv": sys.argv, "cwd": os.getcwd(), "env": dict(os.environ)}}) + "\\n")
+    sys.stdout.buffer.write(str(cfg.get("cloud_help", {_DEFAULT_CLOUD_HELP!r})).encode("utf-8"))
+    sys.stdout.buffer.flush()
+    raise SystemExit(int(cfg.get("cloud_help_exit", 0)))
 
 if sys.argv[1:3] == ["cloud", "list"]:
     with READS.open("a", encoding="utf-8") as handle:

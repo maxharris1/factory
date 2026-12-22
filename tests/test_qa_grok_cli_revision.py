@@ -350,7 +350,71 @@ def test_changed_state_at_submission_prevents_send(rig, change, code):
             transport.launch(rig.lane_b)
         assert not submission_uncertain(info.value)
         assert rig.cli.invocations() == [] and _receipts(rig.work_root) == []
-    assert ticks == [(0, 0, 0), (1, 1, 0)]
+    assert ticks[0] == (0, 0, 0) and set(ticks[1:]) == {(1, 1, 0)}
+
+
+@pytest.mark.parametrize("read", ["states", "is_revoked"])
+@pytest.mark.parametrize("remaining", [0, 1], ids=["expired", "still-valid"])
+def test_authority_expiring_during_submission_reads_prevents_send(rig, monkeypatch, read, remaining):
+    live, calls = {"now": NOW}, []
+    monkeypatch.setattr(time, "time", lambda: live["now"])
+
+    def advance(name):
+        calls.append(name)
+        if calls.count(read) == 2:
+            live["now"] = rig.authority.auth.expires_at - remaining
+
+    def states(names):
+        advance("states")
+        return {name: AccountState() for name in names}
+
+    def is_revoked(_qualification_id):
+        advance("is_revoked")
+        return False
+
+    monkeypatch.setattr(rig.authority, "is_revoked", is_revoked)
+    transport = rig.transport(replace(rig.opt_b, states=states), rig.control, lambda: live["now"])
+    if remaining:
+        assert transport.launch(rig.lane_b).agent_id == "run-b"
+        assert len(rig.cli.invocations()) == 1
+    else:
+        with pytest.raises(LaunchFailed, match="^grok-transport-qualification-expired$") as info:
+            transport.launch(rig.lane_b)
+        assert not submission_uncertain(info.value)
+        assert rig.cli.invocations() == [] and _receipts(rig.work_root) == []
+    assert live["now"] == rig.authority.auth.expires_at - remaining
+
+
+_STOP_ROW = "  stop <id>  end a cloud task\n"
+_CANCEL_ROW = "  cancel <id>  end a cloud task\n"
+
+
+@pytest.mark.parametrize(
+    ("rows", "changes", "sends"),
+    [
+        pytest.param("", {}, 0, id="no-stop-command"),
+        pytest.param(_CANCEL_ROW, {}, 0, id="only-an-unverified-command"),
+        pytest.param(_STOP_ROW, {"cloud_help_exit": 2}, 0, id="probe-failed"),
+        pytest.param(_STOP_ROW, {}, 1, id="verified-command"),
+        pytest.param(_CANCEL_ROW + _STOP_ROW, {}, 1, id="verified-command-beside-another"),
+    ],
+)
+def test_live_cli_must_offer_the_verified_stop_command(rig, rows, changes, sends):
+    approved = rig.opt_b.help_fixtures.cloud
+    assert _STOP_ROW in approved
+    rig.configure(cloud_help=approved.replace(_STOP_ROW, rows), **changes)
+    transport = rig.transport(rig.opt_b, rig.control)
+    if sends:
+        assert transport.launch(rig.lane_b).agent_id == "run-b"
+        [sent] = rig.cli.invocations()
+        [probe] = rig.cli.cloud_probes()
+        assert all(probe[key] == sent[key] for key in ("cwd", "env")) and probe["argv"][0] == sent["argv"][0]
+    else:
+        with pytest.raises(LaunchFailed, match="^grok-transport-consumer-gate-refused$") as info:
+            transport.launch(rig.lane_b)
+        assert not submission_uncertain(info.value)
+        assert _receipts(rig.work_root) == []
+    assert len(rig.cli.invocations()) == sends
 
 
 def test_actual_2_0_25_help_never_sends(rig):
@@ -428,14 +492,14 @@ def test_submission_gate_refuses_what_it_did_not_plan(rig):
     assert isinstance(prepared, LaunchPreparation)
     good = dict(
         control=rig.control, plan=prepared.launch_plan, contract=prepared.contract_decision,
-        expected_pin=prepared.resolved_pin, absence=AbsenceDecision(True, ()),
+        expected_pin=prepared.resolved_pin, absence=AbsenceDecision(True, ()), stop_command=("cloud", "stop"),
     )
 
     def gate(**changes):
         given = {**good, **changes}
         return revision_submission_gate(
             given["control"], rig.lane_b, rig.opt_b, given["plan"], given["contract"], given["expected_pin"],
-            given["absence"], now=NOW,
+            given["absence"], given["stop_command"], clock=lambda: NOW,
         )
 
     assert gate() is None
@@ -449,6 +513,8 @@ def test_submission_gate_refuses_what_it_did_not_plan(rig):
         ({"expected_pin": replace(prepared.resolved_pin, effort="high")}, "plan-drift"),
         ({"absence": None}, "consumer-gate-refused"),
         ({"absence": AbsenceDecision(False, ("truncated-listing",))}, "consumer-gate-refused"),
+        ({"stop_command": None}, "consumer-gate-refused"),
+        ({"stop_command": ("cloud", "cancel")}, "consumer-gate-refused"),
     ):
         with pytest.raises(LaunchFailed, match=f"^grok-transport-{code}$"):
             gate(**changes)
