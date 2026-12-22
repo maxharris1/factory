@@ -147,9 +147,10 @@ def test_git_auto_maintenance_fixture_runs_git_as_written(
 def test_suite_git_guard_leaves_non_git_popen_alone(monkeypatch: pytest.MonkeyPatch) -> None:
     import shutil
 
+    true = Path(shutil.which("true"))
     monkeypatch.setattr(shutil, "which", lambda name: None)
     assert subprocess.run(["true"]).returncode == 0
-    assert subprocess.run(Path("/bin/true")).returncode == 0
+    assert subprocess.run(true).returncode == 0
 
 
 def test_git_maintenance_lint_catches_a_local_patch(tmp_path: Path) -> None:
