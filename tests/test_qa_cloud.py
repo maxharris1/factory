@@ -4133,7 +4133,7 @@ class _Attempt:
         self.prefix = lane_prefix(REPO, self.run_id, 1)
         self.swarm, self.wt = tmp_path / "swarm", tmp_path / "wt"
         self.env = {**_GIT_ENV, "QA_SECRET_CANARY": _CANARY}
-        self.pass_fds: tuple[int, ...] = ()
+        self.listener: socket.socket | None = None
 
     def run(
         self, section: str, index: int = 0, *, cwd: Path | None = None,
@@ -4142,9 +4142,10 @@ class _Attempt:
         block = brief_block(self.brief, section, index).replace(STORE, self.store.url)
         if rewrite is not None:
             block = rewrite(block)
+        listening = self.listener is not None and self.listener.fileno() != -1
         return run_script(
             block, cwd or self.wt, {"/tmp/swarm-833": self.swarm, WORKTREE: self.wt},
-            env=self.env, pass_fds=self.pass_fds,
+            env=self.env, pass_fds=(self.listener.fileno(),) if listening else (),
         )
 
     def startup(self) -> None:
@@ -4229,6 +4230,18 @@ def _service_boot(service: str, port: int, counter: Path, pid: Path, *, server: 
     )
 
 
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+def test_attempt_passes_its_listener_to_a_block_only_while_it_is_open(attempt: Callable[..., _Attempt]) -> None:
+    with reserved_port() as sock:
+        unreused_fd = fcntl.fcntl(sock.fileno(), fcntl.F_DUPFD_CLOEXEC, 200)
+    with socket.socket(fileno=unreused_fd) as listener:
+        lane = attempt("true", f"http://127.0.0.1:{port_of(listener)}/")
+        lane.listener = listener
+        inherited = lambda block: f"test -e /dev/fd/{unreused_fd}"
+        assert lane.run("Exact commit", cwd=lane.clone, rewrite=inherited).returncode == 0
+    assert lane.run("Exact commit", cwd=lane.clone, rewrite=inherited).returncode == 1
+
+
 @pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
 @pytest.mark.parametrize("service", ["long-lived", "finite"])
 def test_launch_contract_carries_one_signed_attempt_from_checkout_to_bundle(
@@ -4240,7 +4253,7 @@ def test_launch_contract_carries_one_signed_attempt_from_checkout_to_bundle(
     port = port_of(sock)
     url = f"http://127.0.0.1:{port}/"
     lane = attempt(_service_boot(service, port, counter, pid, server=bound_http_server(sock)), url)
-    lane.pass_fds = (sock.fileno(),)
+    lane.listener = sock
     lab = lane.lab
     try:
         lane.startup()
@@ -4310,7 +4323,7 @@ def test_launch_contract_stays_blocked_without_the_final_handoff(
     port = port_of(sock)
     url = f"http://127.0.0.1:{port}/"
     lane = attempt(_service_boot("long-lived", port, counter, pid, server=bound_http_server(sock)), url)
-    lane.pass_fds = (sock.fileno(),)
+    lane.listener = sock
     lab = lane.lab
     try:
         lane.startup()
@@ -4400,7 +4413,7 @@ def test_boot_refusal_positive_controls(
     port = port_of(sock)
     url = f"http://127.0.0.1:{port}/"
     lane = attempt(_service_boot("long-lived", port, counter, pid, server=bound_http_server(sock)), url, environ=env)
-    lane.pass_fds = (sock.fileno(),)
+    lane.listener = sock
     lab = lane.lab
     try:
         lane.startup()
@@ -4466,7 +4479,7 @@ def _boot_refusal_case(
     )
     lane = attempt(boot_cmd, url, environ=env)
     if sock is not None and case in ("boot, later dropped", "conflicting"):
-        lane.pass_fds = (sock.fileno(),)
+        lane.listener = sock
     lab = lane.lab
     try:
         if case == "refusal dropped":
@@ -4579,7 +4592,7 @@ def test_startup_fault_injection_preserves_handover_budget_evidence_and_pass_ver
     port = port_of(sock)
     url = f"http://127.0.0.1:{port}/"
     lane = attempt(_service_boot("long-lived", port, counter, pid, server=bound_http_server(sock)), url, environ=env)
-    lane.pass_fds = (sock.fileno(),)
+    lane.listener = sock
     lab = lane.lab
     assert lane.brief.count("--connect-timeout 5 --max-time 10") == len(STARTUP_PHASES)
 
@@ -21518,7 +21531,7 @@ def test_rendered_startup_upload_attempts_reach_lane_progress(
     port = port_of(sock)
     url = f"http://127.0.0.1:{port}/"
     lane = attempt(_service_boot("finite", port, counter, pid, server=bound_http_server(sock)), url, environ=env)
-    lane.pass_fds = (sock.fileno(),)
+    lane.listener = sock
     lost = {"lost-boot": {"boot"}, "lost-after-checkout": {"boot", "ready", "doctor-passed"}, "success": set()}[case]
     lane.store.on_post = lambda key: 403 if any(key.endswith(f"/startup/{phase}.json") for phase in lost) else None
     try:
