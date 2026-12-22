@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from lib.orch_yml import Approvals
 
 CPU_CAP = 4
+HEAD_CHECK_CPUS = 8
 TEST_WORKERS = 2
 
 SHARED_CACHE_ENV = "FACTORY_SHARED_CACHE"
@@ -89,6 +90,14 @@ def cpu_window(allowed: Iterable[int], cap: int, tag: str) -> frozenset[int] | N
         return None
     start = int(tag[:8], 16) % len(cpus)
     return frozenset(cpus[(start + i) % len(cpus)] for i in range(cap))
+
+
+def head_check_window(allowed: Iterable[int], cap: int = HEAD_CHECK_CPUS) -> frozenset[int] | None:
+    """The same cap CPUs for every head check on this host, so checks that
+    overlap share them instead of queueing or adding up to the whole host;
+    None when allowed fits the cap, as it does inside a harness's own window."""
+    cpus = sorted(allowed)
+    return None if len(cpus) <= cap else frozenset(cpus[-cap:])
 
 
 def shared_cache_root(environ: Mapping[str, str], platform: str = sys.platform) -> str:
