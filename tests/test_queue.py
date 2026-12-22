@@ -13,6 +13,7 @@ import pytest
 
 from lib import cli, dashboard, job_detail
 from lib.device_pool import DevicePool
+from lib.dispatch.constants import _UNVERIFIED_HANDOFF
 from lib.dispatcher import Dispatcher
 from lib.handoff import STATES as WORKFLOW_STATES
 from lib.machines_yml import Device, MachinesConfig
@@ -825,6 +826,38 @@ def test_opening_a_database_twice_keeps_one_of_each_index(tmp_path: Path) -> Non
     make_queue(path, [10.0])
     make_queue(path, [20.0])
     assert _lookup_indexes(path) == _LOOKUP_INDEXES
+
+
+@pytest.mark.parametrize("fresh", [True, False], ids=["fresh", "old"])
+def test_the_unverified_handoff_reads_search_indexes(tmp_path: Path, fresh: bool) -> None:
+    """The poller runs both every cycle: once over all done jobs, once per ticket."""
+    path = tmp_path / "queue.sqlite3"
+    if not fresh:
+        _old_database(path)
+        with sqlite3.connect(path) as connection:
+            connection.execute(
+                "CREATE TABLE job_events (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                " job_id TEXT NOT NULL, repo TEXT NOT NULL, ticket_id TEXT NOT NULL,"
+                " action TEXT NOT NULL, recipient TEXT NOT NULL, event TEXT NOT NULL,"
+                " detail TEXT NOT NULL, recorded_at REAL NOT NULL)"
+            )
+    queue = make_queue(path, [20.0])
+    with queue.connect() as connection:
+        queue_module._ensure_job_events(connection)
+        queue_module._ensure_job_events(connection)
+
+        def plan(where: str, values: tuple[object, ...]) -> str:
+            rows = connection.execute(
+                f"EXPLAIN QUERY PLAN SELECT * FROM jobs WHERE {where} {_UNVERIFIED_HANDOFF}", values
+            )
+            return "\n".join(str(row[3]) for row in rows)
+
+        every = plan("", (20.0,))
+        ticket = plan("lower(repo) = ? AND ticket_id = ? AND", ("acme/app", "1", 20.0))
+    event_search = "SEARCH event USING COVERING INDEX idx_job_events_job_event (job_id=? AND event=?)"
+    assert event_search in every
+    assert event_search in ticket
+    assert "SEARCH jobs USING INDEX idx_jobs_lower_repo_ticket (<expr>=? AND ticket_id=?)" in ticket
 
 
 @pytest.mark.parametrize("fresh", [True, False], ids=["fresh", "old"])
