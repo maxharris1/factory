@@ -11,10 +11,11 @@ from lib.factory_md import QaExploration, QaLane, QaLaneProfile
 from lib.journeys import FeatureJourney, FeatureMap, Journey, QaPlan
 from lib.qa_cloud import Detail
 from lib.qa_lane_profiles import LaneSelection, policy_identity
-from tests.qa_support import HEAD_A, HEAD_B, Harness, qa_config, qa_report, ready, scenarios
+from lib.update_check import HeadDiff
+from tests.qa_support import HEAD_A, HEAD_B, HEAD_C, Harness, qa_config, qa_report, ready, scenarios
 from tests.test_dispatch_qa import CURSOR_ONLY, MIX, MixSource, _outcome, _recover, _refused_hold
 from tests.test_qa_exploration_dispatch import _brief_and_issue
-from tests.test_qa_scope_table import TABLE, _fixed, _small_fix
+from tests.test_qa_scope_table import SRC, TABLE, _at_b, _fixed, _run_id, _small_fix
 
 FEATURES = FeatureMap(
     "verify-factory", "skills/verify-factory",
@@ -38,9 +39,9 @@ def _run(path, *names, qa=QA, source=lambda ticket: FEATURES, new=False, **kwarg
     return run
 
 
-def _dispatch(run, body=""):
-    comment = run.post("ready", ready(HEAD_A, body=body), head=HEAD_A)
-    run.dispatcher.qa.enqueue(run.thread.snapshot(), comment, head=HEAD_A, review_round=1)
+def _dispatch(run, body="", *, head=HEAD_A):
+    comment = run.post(f"ready-{head}", ready(head, body=body), head=head)
+    run.dispatcher.qa.enqueue(run.thread.snapshot(), comment, head=head, review_round=1)
     return run.qa_jobs()
 
 
@@ -219,6 +220,14 @@ def _edit_last_detail(run, mutate):
         connection.commit()
 
 
+def _change_policy(run):
+    edited = replace(READ, lane=replace(READ.lane, boot="make private-boot-v2"))
+    factory = run.thread.base.factory
+    qa = replace(factory.qa, lane_profiles=(edited, WRITE))
+    run.thread.base = replace(run.thread.base, factory=replace(factory, qa=qa))
+    return qa
+
+
 def _continuity_setup(path, *names, qa=QA, source=lambda ticket: FEATURES):
     run = _run(path, *names, qa=qa, source=source)
     _dispatch(run)
@@ -307,9 +316,7 @@ def test_continuity_drift(tmp_path, case):
     run, approve = _continuity_setup(tmp_path, "view")
     qa = QA
     if case == "policy":
-        edited_read = replace(READ, lane=replace(READ.lane, boot="make private-boot-v2"))
-        qa = replace(QA, lane_profiles=(edited_read, WRITE))
-        run.thread.base = replace(run.thread.base, factory=replace(run.thread.base.factory, qa=qa))
+        qa = _change_policy(run)
         job = _continuity_step(run, approve, "retry")
         _assert_policy(job, "invalid_policy", qa=qa)
     elif case == "scope":
@@ -395,3 +402,127 @@ def test_continuity_legacy_unchanged(tmp_path, monkeypatch):
     lab.run.poll()
     assert _outcome(lab.run, "rc-1") == "queued-primary-recovery"
     assert "lane_policy" not in lab.run.qa_jobs()[-1]
+
+
+def _reuse_setup(path, flow, *names, qa=QA, source=lambda ticket: FEATURES):
+    diff = _small_fix()
+    if flow == "same_patch":
+        diff.diffs[HEAD_A, HEAD_B] = HeadDiff("p1", SRC)
+        qa = replace(qa, full_rerun_lines=5)
+    elif flow == "untouched":
+        diff.diffs[HEAD_A, HEAD_B] = HeadDiff("p2", (("docs/x.md", 4),))
+    run = _run(path, *names, qa=replace(qa, paths=("src/",)), source=source, qa_diff=diff)
+    _dispatch(run)
+    if flow == "targeted":
+        report = TABLE + "| qa-1 | ac-1 | Verified | video |\n| qa-2 | ac-2 | Failed | video |\n"
+        run.post("q1", qa_report(HEAD_A, "FAIL", body=report))
+    else:
+        run.post("q1", qa_report(HEAD_A, "PASS"))
+    run.dispatcher.qa.record_unhandled(run.thread.snapshot())
+    assert run.qa_runs()[0][4] == "reported"
+    return run, diff
+
+
+@pytest.mark.parametrize("flow", ["same_patch", "untouched"])
+@pytest.mark.parametrize(
+    "case", ["compatible", "policy", "scope", "unbound", "unbound_default", "unknown", "bad_default"],
+)
+def test_reuse_prior_verdict(tmp_path, flow, case):
+    names = ("view", "edit") if case == "unbound_default" else ("view",)
+    run, _ = _reuse_setup(tmp_path, flow, *names)
+    qa = run.thread.base.factory.qa
+    if case == "policy":
+        qa = _change_policy(run)
+    elif case == "scope":
+        brief = replace(run.thread.base.brief_comment, edited_at=5)
+        run.thread.base = replace(run.thread.base, brief_comment=brief)
+    elif case.startswith("unbound"):
+        _edit_last_detail(run, lambda d: d.pop("lane_policy"))
+    elif case == "unknown":
+        _edit_last_detail(run, lambda d: d["lane_policy"].update(reason="future_reason"))
+    elif case == "bad_default":
+        _edit_last_detail(run, lambda d: d["lane_policy"].update(default=True, reason="mixed_requirements"))
+
+    jobs = _dispatch(run, head=HEAD_B)
+    if case in ("compatible", "unbound_default"):
+        assert _at_b(run) == ([], [("none", "reported", "PASS", f"carried:{_run_id(run, HEAD_A)}")])
+    else:
+        assert _at_b(run)[0] == [("full", ["qa-1"])]
+        if case == "scope":
+            _assert_policy(jobs[-1], "untrusted_binding", qa=qa)
+        else:
+            _assert_policy(jobs[-1], "variant_selected", qa.lane_profiles[0], qa)
+
+
+def test_reuse_chain_checks_executed_lane(tmp_path, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(job_detail, "SPILLED", (*job_detail.SPILLED, "lane_policy"))
+        run, diff = _reuse_setup(tmp_path, "same_patch", "view")
+    assert "lane_policy" in run.qa_jobs()[0]["spilled"]
+    head_d = "d" * 40
+    for previous, head in ((HEAD_A, HEAD_B), (HEAD_B, HEAD_C)):
+        diff.diffs[previous, head] = HeadDiff("p1", SRC)
+        assert len(_dispatch(run, head=head)) == 1
+        assert run.qa_runs()[-1][-1] == f"carried:{_run_id(run, previous)}"
+    qa = _change_policy(run)
+    diff.diffs[HEAD_C, head_d] = HeadDiff("p1", SRC)
+    _, job = _dispatch(run, head=head_d)
+    _assert_policy(job, "variant_selected", qa.lane_profiles[0], qa)
+
+
+@pytest.mark.parametrize("case", ["same_variant", "policy", "wrong_lane", "unbound", "unknown"])
+def test_reuse_unpassed_filters_verified(tmp_path, case):
+    run, _ = _reuse_setup(tmp_path, "targeted", "view", "edit")
+    qa = QA
+    if case == "policy":
+        qa = _change_policy(run)
+    elif case == "unbound":
+        _edit_last_detail(run, lambda d: d.pop("lane_policy"))
+    elif case == "unknown":
+        _edit_last_detail(run, lambda d: d["lane_policy"].update(schema="future"))
+    else:
+        lane = READ if case == "same_variant" else WRITE
+        record = LaneSelection(lane.lane, lane.id, False, "variant_selected", policy_identity(qa)).audit_record()
+        _edit_last_detail(run, lambda d: d.update(lane_policy=record))
+
+    _, job = _dispatch(run, head=HEAD_B)
+    assert job["scope"] == "targeted"
+    if case == "same_variant":
+        assert job["scenarios"] == ["qa-2"]
+        _assert_policy(job, "variant_selected", WRITE)
+    else:
+        assert job["scenarios"] == ["qa-1", "qa-2"]
+        _assert_policy(job, "mixed_requirements", qa=qa)
+
+
+def test_reuse_unpassed_checks_each_reporting_run(tmp_path):
+    run, diff = _reuse_setup(tmp_path, "targeted", "view", "edit")
+    first, second = _dispatch(run, head=HEAD_B)
+    _assert_policy(first, "mixed_requirements")
+    _assert_policy(second, "variant_selected", WRITE)
+    run.post("q2", qa_report(HEAD_B, "PASS", body=TABLE + "| qa-2 | ac-2 | Verified | video |\n"))
+    run.dispatcher.qa.record_unhandled(run.thread.snapshot())
+    assert run.qa_runs()[-1][4] == "reported"
+
+    diff.diffs[HEAD_B, HEAD_C] = HeadDiff("p3", SRC)
+    factory = run.thread.base.factory
+    qa = replace(factory.qa, exploration=QaExploration(("edit",), 2, 3), fixtures_load="make seed")
+    run.thread.base = replace(run.thread.base, factory=replace(factory, qa=qa))
+    job = _dispatch(run, head=HEAD_C)[-1]
+    assert (job["scope"], job["scenarios"]) == ("targeted", ["qa-2"])
+    _assert_policy(job, "exploratory_run", qa=qa)
+
+
+@pytest.mark.parametrize("flow", ["same_patch", "untouched", "targeted"])
+def test_reuse_legacy_unchanged(tmp_path, monkeypatch, flow):
+    def snapshot(name, source):
+        ids = iter(range(1, 100))
+        monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=next(ids)))
+        legacy = replace(QA, lane_profiles=())
+        run, _ = _reuse_setup(tmp_path / name, flow, "view", "edit", qa=legacy, source=source)
+        jobs = _dispatch(run, head=HEAD_B)
+        assert all("lane_policy" not in job for job in jobs)
+        assert _at_b(run)[0] == ([("targeted", ["qa-2"])] if flow == "targeted" else [])
+        return run.rows("SELECT * FROM jobs ORDER BY rowid"), run.rows("SELECT * FROM qa_runs ORDER BY rowid")
+
+    assert snapshot("with-guard", _fail_map) == snapshot("baseline", None)

@@ -14,6 +14,7 @@ import sqlite3
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, Protocol, Union, get_args, runtime_checkable
 
@@ -842,6 +843,18 @@ def _default_lane_record(qa: QaConfig, reason: ReasonCode, identity: str) -> dic
     return LaneSelection(qa.lane, None, True, reason, identity).audit_record()
 
 
+def _lane_covers(
+    qa: QaConfig, prior: dict[str, str | bool] | None, current: dict[str, str | bool],
+) -> bool:
+    if prior is None:
+        return current["default"] is True
+    if prior["policy"] != current["policy"]:
+        return False
+    if prior["default"]:
+        return prior["lane"] == _default_lane_record(qa, "no_variants", str(current["policy"]))["lane"]
+    return not current["default"] and prior["lane"] == current["lane"]
+
+
 def _carried_lane(
     ticket: TrackedTicket,
     qa: QaConfig,
@@ -1134,6 +1147,33 @@ class QaCoordinator:
         fresh = self.port._fresh_issue(ticket)
         live = self._live(fresh)
         live_ids = None if live is None else tuple(scenario.id for scenario in live.scenarios)
+        has_policy = _has_lane_policy(qa)
+        feature_map = self._feature_map(fresh) if has_policy and live_ids else None
+
+        @cache
+        def fresh_dispatch(run: Run, arm: str) -> _FreshDispatch:
+            exploration = _exploration_request(fresh, qa, run, live, arm)
+            lane_policy = _select_lane(
+                fresh, qa, run, live, feature_map=feature_map, exploratory=exploration is not None,
+            )
+            return _FreshDispatch(exploration, lane_policy)
+
+        reused_lane = cache(self._reused_lane)
+
+        def covers(run_id: str, run: Run) -> bool:
+            current = fresh_dispatch(run, "primary").lane_policy
+            assert current is not None
+            return _lane_covers(qa, reused_lane(run_id), current)
+
+        if has_policy and live_ids:
+            full = Run("full", live_ids)
+            if same_patch_pass and not covers(same_patch_pass.run_id, full):
+                same_patch_pass = None
+            if not same_patch_pass and baseline and not touched and not covers(baseline.run_id, full):
+                baseline = None
+        unpassed: tuple[str, ...] = ()
+        if live_ids and not same_patch_pass and baseline and touched:
+            unpassed = self._unpassed(ticket, live_ids, covers if has_policy else None)
         decision = decide_scope(
             ScopeInput(
                 live_ids=live_ids,
@@ -1142,7 +1182,7 @@ class QaCoordinator:
                 touched=touched,
                 lines=lines,
                 full_rerun_lines=qa.full_rerun_lines,
-                unpassed=self._unpassed(ticket, live_ids or ()),
+                unpassed=unpassed,
             )
         )
         base_commit = _base_commit(diff, ticket, head)
@@ -1152,7 +1192,6 @@ class QaCoordinator:
             else ({}, ())
         )
         primary, assignment = self._primary(qa, ticket)
-        feature_map = self._feature_map(fresh) if isinstance(decision, Run) and _has_lane_policy(qa) else None
         generation = self.port._generation(ticket.repo, ticket.ticket_id)
         now = self.queue.now()
         with self.connect() as connection:
@@ -1175,15 +1214,11 @@ class QaCoordinator:
                 )
             else:
                 for runner, arm in _arms(qa, primary):
-                    exploration = _exploration_request(fresh, qa, decision, live, arm)
-                    lane_policy = _select_lane(
-                        fresh, qa, decision, live, feature_map=feature_map, exploratory=exploration is not None,
-                    )
                     self._queue_run(
                         connection, ticket, qa, comment, head, patch_id, review_round,
                         generation, decision, runner, arm, live, base_commit=base_commit,
                         targets=targets, visual_gaps=visual_gaps,
-                        fresh_dispatch=_FreshDispatch(exploration, lane_policy),
+                        fresh_dispatch=fresh_dispatch(decision, arm),
                         assignment=assignment if arm == "primary" else None,
                     )
             connection.commit()
@@ -1408,26 +1443,44 @@ class QaCoordinator:
         )
         return job
 
-    def _unpassed(self, ticket: TrackedTicket, live_ids: tuple[str, ...]) -> tuple[str, ...]:
+    def _reused_lane(self, run_id: str) -> dict[str, str | bool] | None:
         with self.connect() as connection:
-            reported = [
-                row["comment_id"]
-                for row in connection.execute(
-                    """
-                    SELECT comment_id FROM qa_runs
-                    WHERE repo = ? AND ticket_id = ? AND arm = 'primary'
-                      AND state = 'reported' AND comment_id IS NOT NULL
-                    ORDER BY finished_at DESC, rowid DESC
-                    """,
-                    (ticket.repo.lower(), ticket.ticket_id),
-                )
-            ]
+            row = connection.execute(
+                """
+                SELECT r.scope, r.reason, r.job_id, j.detail FROM qa_runs r LEFT JOIN jobs j ON j.id = r.job_id
+                WHERE r.run_id = ?
+                """,
+                (run_id,),
+            ).fetchone()
+            if row and row["scope"] == "none":
+                row = self._carried_source(run_id, row["reason"] or "")
+            if row is None:
+                return None
+            detail = job_detail.load_row(connection, row["job_id"], row["detail"])
+            return _recorded_lane(job_detail.as_object(detail) or {})
+
+    def _unpassed(
+        self, ticket: TrackedTicket, live_ids: tuple[str, ...], covers: Callable[[str, Run], bool] | None = None,
+    ) -> tuple[str, ...]:
+        with self.connect() as connection:
+            reported = connection.execute(
+                """
+                SELECT run_id, comment_id FROM qa_runs
+                WHERE repo = ? AND ticket_id = ? AND arm = 'primary'
+                  AND state = 'reported' AND comment_id IS NOT NULL
+                ORDER BY finished_at DESC, rowid DESC
+                """,
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchall()
         bodies = {comment.id: comment.body for comment in ticket.comments}
-        latest: dict[str, str | None] = {}
-        for comment_id in reported:
+        latest: dict[str, bool] = {}
+        for run_id, comment_id in reported:
             for qa_id, word in _scenario_rows(bodies.get(comment_id, "")):
-                latest.setdefault(qa_id, word)
-        return tuple(qa_id for qa_id in live_ids if latest.get(qa_id) != "Verified")
+                if qa_id in live_ids and qa_id not in latest:
+                    latest[qa_id] = word == "Verified" and (
+                        covers is None or covers(run_id, Run("targeted", (qa_id,)))
+                    )
+        return tuple(qa_id for qa_id in live_ids if not latest.get(qa_id))
 
     def _live(self, ticket: TrackedTicket) -> LiveScenarios | None:
         from lib.evidence.criteria import issue_criteria
