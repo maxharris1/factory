@@ -3145,7 +3145,8 @@ class _QueuedLane:
     ) -> None:
         self.worker, self.lane, self.opt_in = worker, lane, opt_in
         self.lab = Lab(tmp_path / "lab", lanes=1, runners=runners, gate="block")
-        self.job = self.lab.enqueue(ids=1, runner="cursor-cloud")
+        self.lab.current_head = lane.commits[0]
+        self.job = self.lab.enqueue(ids=1, runner="cursor-cloud", head=lane.commits[0])
         self.lab.silent.add((0, 1))
         self.restart()
 
@@ -3153,6 +3154,7 @@ class _QueuedLane:
         built = runner or self.worker.runner(self.opt_in)
         self.lab.fakes["cursor-cloud"] = _VerifiedLane(built, self.lane)  # type: ignore[assignment]
         self.lab.worker = self.lab.new_worker()
+        self.lab.worker.base_commit = lambda *_: self.lane.commits[1]
 
     def crash(self) -> None:
         with pytest.raises(_Killed):

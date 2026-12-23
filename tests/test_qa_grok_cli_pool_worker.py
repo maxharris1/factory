@@ -7,6 +7,7 @@ import time
 import traceback
 from collections import defaultdict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -54,9 +55,9 @@ from tests.test_qa_grok_cli_send import (
 )
 from tests.test_qa_grok_cli_worker import (
     _BILLING, _CLOUD_REPLY, _COLLECTION, _LIVE_HELP, _PROTECTION, _READY_FP, _READY_STATUS, _REMOVALS, _REVISION,
-    _SEND_REPLY, _SIGNED_IN, _CloudWorker, _TrustedHost, _bound_bundle, _bound_plan, _cli_calls, _diagnosis, _hold,
-    _receipt_state, _receipts, _record_2_0_25, _replace_slot, _synthetic_reads, cloud_worker as cloud_worker,
-    host as host, no_rest as no_rest, ready as ready, transport as transport,
+    _SEND_REPLY, _SIGNED_IN, _CloudWorker, _QueuedLane, _TrustedHost, _bound_bundle, _bound_plan, _cli_calls,
+    _diagnosis, _hold, _kill, _receipt_state, _receipts, _record_2_0_25, _replace_slot, _synthetic_reads,
+    cloud_worker as cloud_worker, host as host, no_rest as no_rest, ready as ready, transport as transport,
 )
 
 B, C = "personal-b", "personal-c"
@@ -633,13 +634,16 @@ class _Owners:
         for log in self.logs.values():
             log.unlink(missing_ok=True)
 
-    def can_stop(self, account: str) -> None:
+    def can_stop(
+        self, account: str, statuses: tuple[str, ...] = ("running", "stopped"), *, acknowledged: bool = True
+    ) -> None:
         def reply(status: str) -> dict[str, Any]:
             row = _item(AGENT, account, status, machine=f"worker-{EVERYONE.index(account)}", cli_version="1.4.0")
             return {"get": _j(row), "list": _j(_page([row]))}
 
         self.control(account, _stop_scenario(
-            [reply("running"), reply("stopped")], stop=_j({"id": AGENT, "account": account, "acknowledged": True}),
+            [reply(status) for status in statuses],
+            stop=_j({"id": AGENT, "account": account, "acknowledged": acknowledged}),
         ))
 
     def sends(self) -> int:
@@ -1727,7 +1731,11 @@ def _rebill(duo: _PairWorker, account: str, **changes: Any) -> None:
 
 
 def _allow_paid_credits(duo: _PairWorker, account: str) -> None:
-    candidate = replace(duo.candidates[account], proof=_proof(account=account, paid_credits_blocked=False))
+    _replace_proof(duo, account, paid_credits_blocked=False)
+
+
+def _replace_proof(duo: _PairWorker, account: str, **fields: Any) -> None:
+    candidate = replace(duo.candidates[account], proof=_proof(account=account, **fields))
     evidence: Any = duo.opt_in.evidence
     evidence.enroll(candidate, f"login-{account}")
     duo.candidates[account] = candidate
@@ -1881,3 +1889,255 @@ def test_auth_matrix_positive_flag_alone_grants_nothing(
     else:
         printed += duo.refuses(pair_code)
     _assert_private(duo, printed + "".join(capfd.readouterr()))
+
+
+FRESH = "lane-next"
+UNRESOLVED = ("gap", "launch-unresolved:RunnerOutage", None)
+
+
+class _PairQueue(_QueuedLane):
+    def __init__(self, tmp_path: Path, duo: _PairWorker) -> None:
+        self.duo, self.owners = duo, duo.owners
+        super().__init__(tmp_path, duo.owners.worker, duo.lane, duo.opt_in)
+
+    def restart(self, runner: CursorCloudRunner | None = None) -> None:
+        super().restart(runner or self.duo.restart())
+
+    def _follow(self) -> None:
+        [(lane_id,)] = self.lab.run.rows("SELECT lane_id FROM qa_lanes")
+        self.duo.lane = self.owners.pool.lane = replace(self.lane, lane_id=lane_id)
+        assert self.owners.sends() == 1 and self.owners.receipt()["binding"]["account"] == B
+
+    def send(self) -> None:
+        self.lab.tick()
+        self._follow()
+        self.owners.save_attempt()
+        assert self.row() == ("running", None, AGENT) and self.owners.bound_only_to_b()
+
+    def lose_the_reply(self) -> None:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(grok_cli_send, "_commit_receipt", _kill)
+            self.crash()
+        self._follow()
+        assert self.owners.receipt()["state"] == "submitting" and self.row() == ("launching", None, None)
+        self.owners.list_runs(AGENT)
+
+    def tick_after_restart(self) -> None:
+        self.owners.forget_control_calls()
+        self.restart()
+        self.lab.tick()
+
+    def report(self) -> None:
+        self.lab.silent.clear()
+        self.lab.tick()
+        assert self.row() == ("reported", None, AGENT)
+        [(result,)] = self.lab.run.rows("SELECT result FROM qa_lanes")
+        reported, sent = json.loads(result), self.owners.receipt()["binding"]
+        assert (reported["commit"], reported["base_commit"]) == (sent["head"], sent["trusted_base"])
+
+
+@pytest.fixture
+def relay(tmp_path: Path, duo: _PairWorker) -> _PairQueue:
+    (tmp_path / "lab").mkdir()
+    return _PairQueue(tmp_path, duo)
+
+
+@pytest.mark.parametrize("cli_version", [SYNTHETIC_COMPATIBLE_CLI_VERSION, PINNED_CLI_VERSION])
+def test_restart_polls_collects_and_stops_on_the_original_login_after_a_new_ranking(
+    relay: _PairQueue, cli_version: str
+) -> None:
+    owners, duo = relay.owners, relay.duo
+    owners.cli_version = cli_version
+    relay.send()
+    duo.offer(ACCOUNT, B)
+    record = _record_2_0_25(AGENT, "wf-1", "sess-1", "RUNNING")
+    if cli_version == PINNED_CLI_VERSION:
+        owners.control(B, {"help": _raw(STOP_HELP), "get": _raw(record), "list": _raw(record + "\n")})
+    relay.tick_after_restart()
+    assert relay.row() == ("running", None, AGENT) and owners.states()[B].stop is None
+    assert set(owners.control_calls()) == ({B} if cli_version == PINNED_CLI_VERSION else set())
+
+    owners.can_stop(B)
+    owners.forget_control_calls()
+    relay.report()
+    calls = owners.control_calls()
+    assert list(calls) == [B] and calls[B].count(["cloud", "stop", AGENT, "--format", "json"]) == 1
+    assert owners.stop_confirmed() and owners.bound_only_to_b() and owners.sends() == 1
+    assert duo.sent_by(replace(duo.lane, lane_id=FRESH)) == ACCOUNT
+
+
+@pytest.mark.parametrize(("acknowledged", "statuses", "state"), [
+    pytest.param(True, ("running", "stopped"), "cancelled", id="acknowledged-and-ended"),
+    pytest.param(False, ("running", "stopped"), "cancelled", id="ended-without-acknowledgement"),
+    pytest.param(True, ("running",) * 5, "running", id="acknowledged-still-running"),
+])
+def test_restart_confirms_a_stop_by_the_run_outcome_not_the_acknowledgement(
+    relay: _PairQueue, acknowledged: bool, statuses: tuple[str, ...], state: str
+) -> None:
+    owners = relay.owners
+    relay.send()
+    relay.duo.offer(ACCOUNT, B)
+    relay.cancel_run()
+    owners.can_stop(B, statuses, acknowledged=acknowledged)
+    relay.tick_after_restart()
+    stop = owners.states()[B].stop
+    assert stop is not None and (stop.acknowledged, stop.confirmed) == (acknowledged, state == "cancelled")
+    assert relay.row() == (state, None, AGENT) and list(owners.control_calls()) == [B]
+
+    owners.can_stop(B)
+    relay.tick_after_restart()
+    assert relay.row() == ("cancelled", None, AGENT) and owners.stop_confirmed() and owners.sends() == 1
+
+
+def test_restart_confirms_an_outcome_without_any_stop(relay: _PairQueue) -> None:
+    owners = relay.owners
+    relay.send()
+    relay.duo.offer(ACCOUNT, B)
+    owners.remote_status = "completed"
+    owners.can_stop(B, ("stopped",))
+    relay.tick_after_restart()
+    stop = owners.states()[B].stop
+    assert stop is not None and (stop.status, stop.acknowledged, stop.stop_invoked) == ("already-ended", False, False)
+    assert relay.row() == ("gap", "ended-without-result", AGENT) and owners.sends() == 1
+
+
+def _keeps_the_first_send(launch: Callable[[Lane], Launched], lane: Lane) -> bool:
+    try:
+        return launch(lane).adopted is True
+    except RunnerOutage as exc:
+        return submission_uncertain(exc)
+
+
+def _claim_twice(duo: _PairWorker) -> None:
+    [path] = _receipts(duo.owners.worker.cli_root)
+    second = json.loads(path.read_bytes())
+    second["binding"]["account"] = ACCOUNT
+    copy = path.with_name(f"{'0' * 24}.json")
+    copy.write_text(json.dumps(second))
+    copy.chmod(0o600)
+
+
+@pytest.mark.parametrize("change", [
+    pytest.param(lambda duo: _forget_login(duo, B), id="missing-login"),
+    pytest.param(lambda duo: duo.owners.logins.update({B: _NOT_SIGNED_IN}), id="signed-out"),
+    pytest.param(lambda duo: _enroll_b(duo.owners, "new-login"), id="new-login"),
+    pytest.param(lambda duo: _reassign_account(duo.owners), id="reassigned-login"),
+    pytest.param(lambda duo: _swap_home(duo.owners), id="new-profile"),
+    pytest.param(_claim_twice, id="two-receipts"),
+    pytest.param(
+        lambda duo: duo.owners.lifecycle(ACCOUNT).register_run(replace(BOUND_TO_B, account=ACCOUNT)), id="two-owners",
+    ),
+])
+def test_restart_with_a_changed_binding_never_resends_or_controls_the_run(
+    relay: _PairQueue, change: Callable[[_PairWorker], None]
+) -> None:
+    owners = relay.owners
+    relay.send()
+    for account in PAIR:
+        owners.can_stop(account)
+    owners.remote_status = "completed"
+    relay.duo.offer(ACCOUNT, B)
+    change(relay.duo)
+    relay.tick_after_restart()
+    assert relay.row() == ("running", None, AGENT)
+    relay.cancel_run()
+    relay.lab.tick()
+    assert relay.row() == ("running", None, AGENT) and _keeps_the_first_send(relay.duo.restart().launch, relay.duo.lane)
+    assert owners.control_calls() == {} and owners.states()[B].stop is None and owners.sends() == 1
+
+
+@pytest.mark.parametrize(("listed", "row"), [
+    ((AGENT,), ("running", None, AGENT)), ((), UNRESOLVED), ((AGENT, "bc-other"), UNRESOLVED),
+], ids=["one-match", "no-match", "two-matches"])
+def test_restart_after_an_uncertain_send_only_looks_it_up_on_the_original_login(
+    relay: _PairQueue, listed: tuple[str, ...], row: tuple[object, ...]
+) -> None:
+    owners, duo = relay.owners, relay.duo
+    relay.lose_the_reply()
+    owners.list_runs(*listed)
+    duo.offer(ACCOUNT, B)
+    relay.tick_after_restart()
+    assert relay.row() == row and _keeps_the_first_send(duo.restart().launch, duo.lane) and owners.sends() == 1
+    assert {read["env"]["HOME"] for read in owners.worker.cli.reads()} == {owners.home(B)}
+    assert list(owners.states()) == ([B] if row != UNRESOLVED else [])
+
+
+def test_restart_during_a_send_cannot_send_the_same_lane_from_the_sibling(duo: _PairWorker) -> None:
+    first = duo.restart()
+    duo.offer(ACCOUNT, B)
+    second = duo.restart()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        late: list[Any] = []
+        launched = _hold(
+            duo.owners.worker, lambda: first.launch(duo.lane),
+            lambda: late.append(pool.submit(_keeps_the_first_send, second.launch, duo.lane)),
+        )
+        assert late[0].result() is True
+    assert launched.result().adopted is False and duo.owners.sends() == 1
+    assert duo.owners.receipt()["binding"]["account"] == B and list(duo.owners.states()) == [B]
+    assert duo.restart().launch(duo.lane).adopted is True and duo.owners.sends() == 1
+
+
+CUTOFF = int(NOW) + 1
+
+
+def _exhaust_after_a_lost_reply(relay: _PairQueue, sibling: bool, now: float) -> None:
+    _replace_proof(relay.duo, B, spend_blocked_until=CUTOFF + 600, max_billable_seconds=600)
+    relay.restart()
+    relay.lose_the_reply()
+    relay.duo.exhaust(B)
+    relay.duo.offer(*((ACCOUNT, B) if sibling else (B,)))
+    relay.owners.now = now
+    relay.worker.patch.setattr(time, "time", lambda: now)
+
+
+@pytest.mark.parametrize(("now", "refusal"), [(NOW, "exhausted"), (CUTOFF, "spend-unprotected")], ids=[
+    "before-cutoff", "at-cutoff",
+])
+@pytest.mark.parametrize("sibling", [True, False], ids=["eligible-sibling", "no-sibling"])
+def test_exhausted_receipt_is_reconciled_on_its_own_login_with_one_send(
+    relay: _PairQueue, sibling: bool, now: float, refusal: str
+) -> None:
+    owners, duo = relay.owners, relay.duo
+    _exhaust_after_a_lost_reply(relay, sibling, now)
+    relay.tick_after_restart()
+    receipt = owners.receipt()
+    assert (receipt["state"], receipt["reconciled"], receipt["binding"]["account"]) == ("launched", True, B)
+    assert relay.row() == ("running", None, AGENT) and owners.bound_only_to_b() and owners.sends() == 1
+    assert {read["env"]["HOME"] for read in owners.worker.cli.reads()} == {owners.home(B)}
+    owners.can_stop(B)
+    relay.report()
+    assert owners.stop_confirmed() and list(owners.control_calls()) == [B] and owners.sends() == 1
+
+    fresh = replace(duo.lane, lane_id=FRESH)
+    duo.offer(B)
+    duo.refuses(refusal, fresh)
+    if sibling:
+        duo.offer(B, ACCOUNT)
+        assert duo.sent_by(fresh) == ACCOUNT
+
+
+@pytest.mark.parametrize("now", [NOW, CUTOFF], ids=["before-cutoff", "at-cutoff"])
+@pytest.mark.parametrize("sibling", [True, False], ids=["eligible-sibling", "no-sibling"])
+@pytest.mark.parametrize("change", [
+    pytest.param(lambda duo: duo.declare(B), id="paused"),
+    pytest.param(lambda duo: duo.declare(signed_out=(B,)), id="signed-out"),
+    pytest.param(lambda duo: duo.owners.logins.update({B: _NOT_SIGNED_IN}), id="cli-signed-out"),
+    pytest.param(lambda duo: _forget_login(duo, B), id="unbound"),
+    pytest.param(lambda duo: _two_logins(duo.owners), id="two-logins"),
+    pytest.param(lambda duo: duo.owners.list_runs(), id="no-match"),
+    pytest.param(lambda duo: duo.owners.list_runs(AGENT, "bc-other"), id="two-matches"),
+])
+def test_exhausted_receipt_without_one_verified_match_stays_unresolved(
+    relay: _PairQueue, change: Callable[[_PairWorker], None], sibling: bool, now: float
+) -> None:
+    owners, duo = relay.owners, relay.duo
+    _exhaust_after_a_lost_reply(relay, sibling, now)
+    change(duo)
+    relay.tick_after_restart()
+    assert relay.row() == UNRESOLVED
+    for act in (duo.restart().launch, duo.restart().recover):
+        with pytest.raises(RunnerOutage) as info:
+            act(duo.lane)
+        assert submission_uncertain(info.value)
+    assert owners.receipt()["state"] == "submitting" and owners.states() == {} and owners.sends() == 1
