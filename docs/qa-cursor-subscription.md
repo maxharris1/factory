@@ -156,7 +156,8 @@ Proofs cover only their own commit. A later commit needs new ones or an approved
 ### Turn the route on
 
 1. Get separate authorization for this account and worker. Passing proofs do not
-   replace it.
+   replace it. For more than one account or project, complete the
+   [opt-in list](#opt-in-each-project-and-login) for each pair.
 2. Run the [route check](#check-the-route-without-private-data) with the worker's
    environment and continue only on `state='ready'`.
 3. Stop the plain worker and start the launcher below with `ORCH_QA_GROK_CLI=on`.
@@ -315,6 +316,100 @@ In the QA comment, each launched lane ends with a run line:
 `<release>` is a release number, or `unknown` for a version the worker will not publish.
 A verified run line identifies the transport only. It proves neither the served model
 nor the bill.
+
+## Run several personal subscriptions
+
+One worker can offer more than one personal sign-in. It uses the best-ranked account
+that qualifies for the lane, and that account keeps the run until it ends or its stop
+is confirmed. Adding an account never widens what another one may do.
+
+### Opt in each project and login
+
+Fill in one copy of this list for each pair of project and login, and get separate
+authorization for each. A login that qualifies for one project is not used for another.
+Leave a pair out until every line holds.
+
+| Check | What must be true |
+| --- | --- |
+| Profile | The login has its own `HOME` and `GROK_HOME`, shared with no other account. |
+| Sign-in | A fresh `grok whoami --format json` in that profile exits 0 and reports both `"status": "authenticated"` and `"isAuthenticated": true`. Exit 0 alone is not enough, because 2.0.25 also returns it when signed out. |
+| Binding | The sign-in evidence ties this login to one account and to this project's scope. |
+| Spend | The candidate's `proof` shows that overages, paid credits and top-ups are each blocked. |
+| Checkout | `checkouts` maps this repo to its own frozen checkout. |
+| Proofs | `proof_bundles` holds a fresh bundle for this account and this checkout. Two accounts cannot share one. |
+| Pin | The opt-in has an `operator_pin` if the project sets no model. |
+| Host | `machines.yml` declares the account, signed in on the orch host and not paused. |
+| Stop control | `lifecycles` has an entry for the account that uses the same profile and offers the approved stop command. Its work root is separate from the REST root and from every other account's. |
+
+### Read a refusal
+
+The worker log shows `grok-transport-<code>`. The [route check](#check-the-route-without-private-data)
+uses the same codes but reads no account state or sign-in, so it can say `ready` while
+every account is paused or signed out. Reasons are fixed codes. They never name an
+account, login, email, repo or path, so match a code to a login on the trusted host.
+`test_pool_inputs_and_results_are_redacted` and the `test_auth_matrix_*` tests in the
+[pool tests](../tests/test_qa_grok_cli_pool_worker.py) check this.
+
+| Code | Meaning |
+| --- | --- |
+| `no-candidates` | The opt-in offers no account. |
+| `no-eligible-candidate` | Every account was excluded, for different reasons. If they share one reason, its own code shows instead. |
+| `paused` | The account is paused in `machines.yml` or not declared there. |
+| `signed-out` | The host or the CLI reports no sign-in. |
+| `exhausted` | The account is at its usage limit. |
+| `missing-state` | The host has no state for the account, or the sign-in reply is missing, malformed or contradictory. |
+| `unbound` | No complete sign-in evidence exists for the profile. |
+| `changed-sign-in` | The login's account evidence is missing or incomplete. |
+| `swapped-profile` | The profile or login belongs to another account, or the profile changed. |
+| `proof-mismatch` | The login is not bound to this project's scope. |
+| `scope-mismatch` | No bundle covers this account, commit and environment. |
+| `stale-proof` | A proof is too old. |
+| `billing-not-settled-zero` | The control run's bill is not final, included and zero. |
+| `spend-unprotected` | A spend block is missing or ends too soon. |
+| `stop-unconfigured` | The account has no entry in `lifecycles`. |
+| `consumer-gate-refused` | The installed CLI does not offer the approved stop command in that profile. |
+| `plan-drift` | The account, login or plan changed just before the send. |
+
+If several accounts pass selection but fail a later proof, the code comes from the one
+that got furthest.
+
+### When no account qualifies
+
+Nothing is sent and nothing falls back to the metered API. The lane moves to its next
+allowed runner, or the QA job stays queued. The same holds on 2.0.25, whose help lacks a
+remote stop (`contract-unverified`), and for any installed CLI without the stop command
+(`consumer-gate-refused`). The worker does not try the next account after that last
+refusal. These [offline tests](../tests/test_qa_grok_cli_pool_worker.py) use two
+disposable accounts:
+
+- `test_zero_eligible_subscriptions_send_nothing_and_never_meter`
+- `test_2_0_25_help_sends_nothing_on_either_subscription`
+- `test_2_0_25_installed_without_a_stop_command_sends_nothing_on_either_subscription`
+
+### Withdraw one account
+
+This stops new work on one account and keeps its existing runs under control. To stop
+every account, [roll back](#roll-back-with-a-pending-receipt) instead.
+
+1. Inspect the sender's `lanes/` receipts without changing them. If a receipt for this
+   account is `submitting`, let the worker reconcile it before you go on. It cannot do
+   that for a paused account.
+2. Set `paused: true` on the account in `machines.yml`. The worker applies it after the
+   poller next reads the file. New lanes then go to another qualified account, or are
+   refused with `paused` if this was the only one.
+3. Leave its candidate, sign-in evidence, `lifecycles` entry, profile and work roots in
+   place. The worker still polls, collects and stops its launched runs through its own
+   login, including after a restart. Removing the entry leaves those runs unresolved, and
+   no other account takes them over.
+4. If a `submitting` receipt remains, use the attended hosted control to find and stop
+   the run. The worker never resends it, and clearing the pause later does not reopen a
+   lane that already closed as `launch-unresolved`.
+5. Remove the account from the source only after the hosted history shows that every one
+   of its runs has ended.
+
+To undo the withdrawal before step 5, clear `paused`. New lanes can then use the account
+again. The tests `test_withdrawn_subscription_keeps_its_run_and_gets_no_new_work` and
+`test_withdrawn_subscription_with_a_lost_reply_stays_unresolved` cover steps 2 to 4 offline.
 
 ## Redacted inputs
 
