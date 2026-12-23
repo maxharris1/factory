@@ -327,3 +327,40 @@ any confirmation for the pending reservation. If the caller supplies a
 until an independent observer confirms termination. The
 [ledger tests](../tests/test_qa_trial_limits.py) cover both launch APIs and
 replay after restart.
+
+## Cloud dev execution and venue routing
+
+Development jobs (`plan`, `build`, `fix`) resolve an orthogonal execution venue
+(`local` vs `cloud`) independently of model/harness routing through
+[venue routing](../lib/venue_routing.py). Defaults keep dev roles at `0%` cloud
+(`qa` stays `100%` cloud, `review` stays local until cross-family cloud review is
+enabled, and maintenance/rebase/local-only paths stay pinned local). Live fleet
+defaults, per-repository overrides, and per-ticket `auto`/`local`/`cloud`
+overrides persist in audited SQLite tables (`venue_settings_audit`,
+`venue_ticket_overrides`, `venue_override_audit`) applied live without restarts
+via [settings apply](../lib/settings_apply.py) and surfaced in Mission Control
+(`accounts.html` and `ticket.html`; [venue tests](../tests/test_venue_routing.py),
+[Mission Control tests](../tests/test_venue_mission_control.py)).
+
+At dispatch, [queue/dispatch helpers](../lib/dispatch/helpers.py) stamp
+`jobs.detail.venue` (with `cloud_held` when `cloud-only` has no cloud capacity).
+Local waiters filter out cloud and held jobs ([queue dispatch tests](../tests/test_venue_queue_dispatch.py)),
+while `orch cloud-dev-worker` ([cloud dev worker](../lib/cloud_dev.py),
+[CLI](../lib/commands/cloud_dev.py)) claims `venue="cloud"` jobs, launches
+zero-credential cloud sandboxes with scoped presigned S3 upload links and smart
+app-boot briefs ([cloud briefs](../lib/brief/cloud_dev.py)), and cleans up S3
+prefixes after completion ([worker tests](../tests/test_cloud_dev.py)).
+
+Rich visual context and commit-linked review packets publish through the
+tracker-pluggable [artifact store](../lib/artifact_store.py): GitHub public
+repositories enforce a fail-closed sanitization gate before publishing GitHub
+Issue/PR Artifacts, while Linear-backed repositories (`aut0-code/aut0`) publish
+issue-level visuals to Linear and commit-linked PR verification packets to
+private GitHub PR Artifacts ([artifact tests](../tests/test_artifact_store.py)).
+For cloud `build` and `fix` jobs, the host-side
+[bundle bridge](../lib/cloud_bundle.py) validates `changes.bundle` integrity,
+fast-forward ancestry, `handoff.md` head matching, and
+[secret scanning](../lib/secret_scan.py) BEFORE performing a non-force push and
+pinning PR Artifacts to the exact pushed commit SHA; UI `build`/`fix` `kind=ready`
+jobs require self-verification proof, while broken app environments fail cleanly
+via `kind=stuck` without a code bundle ([bundle tests](../tests/test_cloud_bundle.py)).

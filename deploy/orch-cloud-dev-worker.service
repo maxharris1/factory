@@ -1,0 +1,27 @@
+# Factory Cloud Dev worker (CDW-05..08): `orch cloud-dev-worker` claims queued
+# `venue="cloud"` dev jobs (`plan`, `build`, `fix`), launches zero-credential
+# cloud sandboxes through `lib/qa_runners/`, verifies and non-force pushes
+# `changes.bundle` on the trusted host via `lib/cloud_bundle.py`, publishes
+# tracker-native Issue/PR Artifacts, and posts compact `orch:v1` handoffs.
+#
+# Install as a user unit of the orch host's user beside the QA worker and
+# `orch-poll.service`; it reads the same `orch.db` through `ORCH_DB` and
+# shares `~/.config/factory/qa-cloud.env` (0600) for S3 and cloud runner config.
+#
+# Nothing in this repository installs, enables, or starts this unit.
+[Unit]
+Description=Factory Cloud Dev worker (coordinates cloud plan/build/fix sandboxes)
+
+[Service]
+Type=simple
+WorkingDirectory=%h/factory
+EnvironmentFile=-%h/.config/factory/orch-poll.env
+EnvironmentFile=-%h/.config/factory/qa-cloud.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.local/bin/orch cloud-dev-worker
+Restart=always
+RestartSec=5
+RestartPreventExitStatus=79
+
+[Install]
+WantedBy=default.target

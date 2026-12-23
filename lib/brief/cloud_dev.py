@@ -1,4 +1,4 @@
-"""Cloud dev sandbox brief renderer (`plan`, with shared scaffold for `build`/`fix`).
+"""Cloud dev sandbox brief renderer (`plan`, `build`, `fix`).
 
 Renders self-contained prompts for zero-credential cloud dev sandboxes:
 - Enforces the smart app-boot policy from `lib/artifact_store.py:decide_app_boot`:
@@ -6,13 +6,17 @@ Renders self-contained prompts for zero-credential cloud dev sandboxes:
   - UI `plan` jobs boot the live app (`qa.lane`) to capture clarifying visuals
     UNLESS complete pre-approved visual assets / design references are already
     present without unresolved gaps.
+  - UI `build` and `fix` jobs MUST boot the live app (`qa.lane`) to capture
+    self-verification proof attached to a commit-linked review packet, and MUST
+    report environment failures explicitly via `kind=stuck` instead of faking a
+    visual pass (`degrade_contract="report-env-failure-explicitly"`).
 - Reads ticket context from ALL canonical `jobs.detail` sources (`brief_text`,
   non-URL `brief`, and `evidence.criteria.text`) so standard `factory:ready`
   issues receive full criteria, `Touches:`, `qa:` criteria, and `### Design
   reference` sections.
 - Provides scoped presigned S3 upload commands (`handoff.md`, `manifest.json`,
-  `artifacts.tar.gz`, and optional `changes.bundle`) without exposing any
-  GitHub/Linear/S3 secrets or leaking presigned URLs in `repr`.
+  `artifacts.tar.gz`, and `changes.bundle` for `build`/`fix`) without exposing
+  any GitHub/Linear/S3 secrets or leaking presigned URLs in `repr`.
 - Caps the final UTF-8 brief cleanly below `MAX_CLOUD_BRIEF_BYTES` (leaving
   headroom beneath `claude --cloud`'s 131,072-byte `execve` argv ceiling).
 """
@@ -63,7 +67,12 @@ def _curl_post_cmd(link: UploadLink, local_path: str) -> str:
     return " ".join(shlex.quote(part) for part in parts)
 
 
-def render_upload_instructions(targets: CloudUploadTargets) -> str:
+def render_upload_instructions(
+    targets: CloudUploadTargets,
+    *,
+    default_artifact_name: str = "plan-visual-context",
+    default_artifact_type: str = "plan",
+) -> str:
     """Render exact shell upload instructions for the sandbox handoff outputs."""
     lines = [
         "## Output handover (zero-credential S3 upload)",
@@ -73,7 +82,7 @@ def render_upload_instructions(targets: CloudUploadTargets) -> str:
         "1. Write your `orch:v1` handoff comment to `./cloud-out/handoff.md` (UTF-8 Markdown).",
         "2. Write `./cloud-out/manifest.json` describing any sanitized visual artifacts you captured:",
         "   ```json",
-        '   {"artifact_name": "plan-visual-context", "artifact_type": "plan", "summary": "...", "attachments": [{"file": "screen.png", "alt": "Short descriptive alt text"}]}',
+        f'   {{"artifact_name": "{default_artifact_name}", "artifact_type": "{default_artifact_type}", "summary": "...", "attachments": [{{"file": "screen.png", "alt": "Short descriptive alt text"}}]}}',
         "   ```",
         "   If you captured no media attachments, omit `attachments` or set it to `[]`.",
         "3. If you captured media files under `./cloud-out/artifacts/`, pack them cleanly as a flat gzip tarball:",
@@ -90,7 +99,7 @@ def render_upload_instructions(targets: CloudUploadTargets) -> str:
     if targets.bundle is not None:
         lines.extend(
             [
-                "   # Required code bundle for build/fix:",
+                "   # Required code bundle for `kind=ready` (omit for `kind=questions` or `kind=stuck`):",
                 f"   {_curl_post_cmd(targets.bundle, './cloud-out/changes.bundle')}",
             ]
         )
@@ -283,3 +292,228 @@ def render_cloud_plan_brief(
         suffix,
     )
     return CloudBrief(text=text, boot_decision=boot_decision, truncated=truncated)
+
+
+def _build_app_boot_section(
+    role: str,
+    decision: AppBootDecision,
+    lane: QaLane | None,
+    *,
+    bot_name: str,
+    visibility: str,
+) -> str:
+    if decision.requirement == "skip":
+        if decision.reason == "repo-has-no-app-env":
+            return "\n".join(
+                [
+                    "## Live App Self-Verification: SKIP (no app lane configured)",
+                    "This repository has no live app boot lane configured. Verify your changes with targeted unit/integration tests.",
+                ]
+            )
+        return "\n".join(
+            [
+                "## Live App Self-Verification: SKIP (non-UI ticket)",
+                "This ticket does not touch UI paths or visual criteria. Do NOT boot the live app; verify with fast, targeted tests for the changed files.",
+            ]
+        )
+
+    boot_cmd = lane.boot if lane is not None else "<no boot command configured>"
+    base_url = lane.base_url if lane is not None else "<no base_url configured>"
+    vis_rule = (
+        "This repository is PUBLIC. Every screenshot, caption, and summary MUST use strictly synthetic fixture data with zero secrets, real emails/customer data, Tailscale URLs, or host filesystem paths."
+        if visibility == "public"
+        else "Keep every screenshot and caption clean of secrets, credentials, and host filesystem paths."
+    )
+    return "\n".join(
+        [
+            f"## Live App Self-Verification: REQUIRED (UI {role} review packet)",
+            f"You MUST boot the live app using `{boot_cmd}` (target URL `{base_url}`) and visually verify your changes before marking `kind=ready`.",
+            "- Exercise every changed UI state/flow and capture proof screenshots (`.png` or `.webp`) under `./cloud-out/artifacts/`.",
+            "- Write `./cloud-out/manifest.json` with `artifact_name: \"self-verify\"`, `artifact_type: \"generic\"`, a concise `summary` of what you verified, and every captured screenshot listed in `attachments` with clean descriptive `alt` text.",
+            "- The host attaches this packet as a commit-linked PR Artifact pinned to your exact pushed commit SHA.",
+            f"- {vis_rule}",
+            "- **Degraded-environment contract (`report-env-failure-explicitly`):** NEVER fake or skip UI self-verification when the app environment fails to boot. If startup or health-check fails, do NOT upload `changes.bundle` or claim `kind=ready`; instead write `./cloud-out/handoff.md` starting with:",
+            "  ```markdown",
+            f"  <!-- orch:v1 kind=stuck from={bot_name} role=builder -->",
+            "  ```",
+            "  and include the exact boot command and sanitized failure output under `## Environment failure`.",
+        ]
+    )
+
+
+def resolve_base_ref(job: Job, factory: FactoryConfig) -> str:
+    """Resolve the single canonical starting ref shared by runner checkout and bundle instructions."""
+    detail = json.loads(job.request.detail) if job.request.detail else {}
+    if isinstance(detail, dict):
+        start_head = detail.get("start_head")
+        if isinstance(job.request.head, str) and job.request.head.strip():
+            return job.request.head.strip()
+        if isinstance(start_head, str) and start_head.strip():
+            return start_head.strip()
+    elif isinstance(job.request.head, str) and job.request.head.strip():
+        return job.request.head.strip()
+    return factory.base_branch
+
+
+def _bundle_instructions(target_branch: str, base_ref: str) -> str:
+    return "\n".join(
+        [
+            "## Code Handover (zero-credential git bundle)",
+            f"- Target branch: `{target_branch}`",
+            f"- Starting base ref: `{base_ref}` (do NOT amend, rebase away, merge, or rewrite existing base commits; your final `HEAD` MUST be a strictly linear fast-forward descendant of `{base_ref}`).",
+            "- Before making your first commit, record the starting commit SHA and switch to the target branch so `BASE_SHA` never advances with your commits:",
+            "  ```bash",
+            '  BASE_SHA="$(git rev-parse HEAD)"',
+            f"  git checkout -B {shlex.quote(target_branch)}",
+            "  ```",
+            "- Never commit secrets, tokens, `.env` files, submodule gitlinks, or credentials — the host scans every introduced blob, diff, and commit message before pushing.",
+            "- When ready to hand off, create `./cloud-out/changes.bundle` from `${BASE_SHA}..HEAD` and record your exact 40-char `HEAD` SHA:",
+            "  ```bash",
+            "  mkdir -p ./cloud-out",
+            '  HEAD_SHA="$(git rev-parse HEAD)"',
+            '  git bundle create ./cloud-out/changes.bundle "${BASE_SHA}..HEAD"',
+            "  ```",
+            "- Put the exact 40-char `$HEAD_SHA` in line 1 of `./cloud-out/handoff.md` (`head=<40-char-sha>`).",
+            "- Do NOT run `git push` or `gh` inside the sandbox; upload `changes.bundle` via the scoped S3 command below and the host verifies and pushes it cleanly.",
+        ]
+    )
+
+
+def _build_body_context(detail: dict[str, object], ticket_body: str, *, action: str) -> str:
+    parts: list[str] = []
+    if ticket_body.strip():
+        parts.append(ticket_body.strip())
+    if action == "build":
+        plan_text = detail.get("plan_text")
+        if isinstance(plan_text, str) and plan_text.strip():
+            parts.append("## Approved Plan\n\n" + plan_text.strip())
+        answers = detail.get("answers")
+        if isinstance(answers, list) and answers:
+            rendered = "\n".join(f"- {a}" for a in answers if isinstance(a, str) and a.strip())
+            if rendered:
+                parts.append("## Operator Answers\n\n" + rendered)
+    else:
+        instruction = detail.get("instruction")
+        if isinstance(instruction, str) and instruction.strip():
+            parts.append("## Fix Instruction\n\n" + instruction.strip())
+        qa_findings = detail.get("qa_findings")
+        if qa_findings:
+            parts.append("## QA Findings\n\n```json\n" + json.dumps(qa_findings, indent=2, default=str) + "\n```")
+        evidence = detail.get("evidence")
+        if isinstance(evidence, dict):
+            findings = evidence.get("findings") or evidence.get("ci")
+            if findings:
+                parts.append(
+                    "## Review / CI Findings\n\n```json\n"
+                    + json.dumps(findings, indent=2, default=str)
+                    + "\n```"
+                )
+    return "\n\n".join(parts) or "(no brief text recorded; inspect repository context)"
+
+
+def _render_cloud_code_brief(
+    job: Job,
+    factory: FactoryConfig,
+    targets: CloudUploadTargets,
+    *,
+    action: str,
+    visibility: str = "public",
+) -> CloudBrief:
+    detail = json.loads(job.request.detail) if job.request.detail else {}
+    if not isinstance(detail, dict):
+        detail = {}
+    ticket_body, touched, has_qa_criteria = extract_ticket_context(detail, job.request.repo)
+    if detail.get("qa_findings"):
+        has_qa_criteria = True
+    bot_name = f"{job.request.recipient}-bot"
+    qa_paths = () if factory.qa is None else tuple(factory.qa.paths)
+    lane = None if factory.qa is None else factory.qa.lane
+    base_ref = resolve_base_ref(job, factory)
+    raw_branch = detail.get("gitBranchName")
+    if isinstance(raw_branch, str) and raw_branch.strip():
+        target_branch = raw_branch.strip()
+    else:
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(job.request.ticket_id).strip().lstrip("#")).strip(".-")
+        target_branch = f"factory/issue-{slug.lower() or 'work'}"
+    pr_num = detail.get("pr_number")
+    pr_line = f"- Pull request: `#{pr_num}`" if pr_num else "- Pull request: none yet (host opens PR after verifying your bundle)"
+
+    boot_decision = decide_app_boot(
+        AppBootInput(
+            role="build" if action == "build" else "fix",
+            touched_paths=touched,
+            qa_paths=qa_paths,
+            has_qa_criteria=has_qa_criteria,
+            has_app_env=lane is not None,
+            brief_body=ticket_body,
+        )
+    )
+
+    heading = "Cloud Build Job" if action == "build" else "Cloud Fix Job"
+    contract_extra = (
+        "1. Implement every `ac-<n>` acceptance criterion following the approved plan and repository conventions."
+        if action == "build"
+        else "1. Address every blocking review finding, CI failure, or QA defect cited below without introducing regressions."
+    )
+    prefix = "\n".join(
+        [
+            f"# {heading}: {job.request.repo}#{job.request.ticket_id}",
+            "",
+            f"- Action: `{action}`",
+            f"- Base branch: `{factory.base_branch}` (starting ref: `{base_ref}`)",
+            pr_line,
+            f"- Bot identity: `{bot_name}`",
+            f"- App boot decision: `{boot_decision.requirement}` (`{boot_decision.reason}`, degrade: `{boot_decision.degrade_contract}`)",
+            "",
+            _build_app_boot_section(action, boot_decision, lane, bot_name=bot_name, visibility=visibility),
+            "",
+            _bundle_instructions(target_branch, base_ref),
+            "",
+            "## Handoff Contract",
+            contract_extra,
+            "2. Run targeted tests for the files you touched and include exact commands and observed outputs under `## Proof` in `./cloud-out/handoff.md`.",
+            "3. Format `./cloud-out/handoff.md` starting with the exact `orch:v1` header on line 1:",
+            "   ```markdown",
+            f"   <!-- orch:v1 kind=ready from={bot_name} role=builder head=<40-char-HEAD-SHA> -->",
+            "   ```",
+            f"   - If blocked on an ambiguous product decision, emit `<!-- orch:v1 kind=questions from={bot_name} role=builder -->` (omit `changes.bundle`).",
+            f"   - If blocked on a broken app/build environment, emit `<!-- orch:v1 kind=stuck from={bot_name} role=builder -->` (omit `changes.bundle`).",
+            "",
+            "## Ticket & Task Context",
+            "",
+        ]
+    )
+    suffix = (
+        "\n\n"
+        + render_upload_instructions(
+            targets,
+            default_artifact_name="self-verify",
+            default_artifact_type="generic",
+        )
+        + "\n"
+    )
+    body = _build_body_context(detail, ticket_body, action=action)
+    text, truncated = _fit_brief(prefix, body, suffix)
+    return CloudBrief(text=text, boot_decision=boot_decision, truncated=truncated)
+
+
+def render_cloud_build_brief(
+    job: Job,
+    factory: FactoryConfig,
+    targets: CloudUploadTargets,
+    *,
+    visibility: str = "public",
+) -> CloudBrief:
+    """Render a zero-credential Cloud Builder brief with required UI self-verification."""
+    return _render_cloud_code_brief(job, factory, targets, action="build", visibility=visibility)
+
+
+def render_cloud_fix_brief(
+    job: Job,
+    factory: FactoryConfig,
+    targets: CloudUploadTargets,
+    *,
+    visibility: str = "public",
+) -> CloudBrief:
+    """Render a zero-credential Cloud Fixer brief with required UI self-verification."""
+    return _render_cloud_code_brief(job, factory, targets, action="fix", visibility=visibility)

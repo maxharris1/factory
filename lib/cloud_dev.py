@@ -21,7 +21,7 @@ import tarfile
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Literal, Protocol
 
@@ -30,7 +30,10 @@ from lib.brief.cloud_dev import (
     CloudBrief,
     CloudUploadTargets,
     expected_plan_round,
+    render_cloud_build_brief,
+    render_cloud_fix_brief,
     render_cloud_plan_brief,
+    resolve_base_ref,
 )
 from lib.factory_md import FactoryConfig
 from lib.github_actions import TOKEN_VARIABLES
@@ -290,7 +293,7 @@ class CommentPoster(Protocol):
 
 
 class BundleFinalizer(Protocol):
-    """Optional CDW-07/08 hook for verifying & pushing `changes.bundle` on build/fix jobs."""
+    """CDW-07/08 hook for verifying & pushing `changes.bundle` on build/fix jobs."""
 
     def finalize_bundle(
         self,
@@ -298,8 +301,8 @@ class BundleFinalizer(Protocol):
         factory: FactoryConfig,
         bundle_path: Path,
         handoff_text: str,
-    ) -> tuple[str, str]:
-        """Verify/push bundle and return (pushed_head_sha, updated_handoff_text)."""
+    ) -> object:
+        """Verify/push bundle and return `BundleResult` or `(pushed_head_sha, updated_handoff_text)`."""
 
 
 class BriefBuilder(Protocol):
@@ -583,6 +586,20 @@ class CloudJobWorker:
                 targets,
                 visibility=ctx.visibility,
             )
+        if job.request.action == "build":
+            return render_cloud_build_brief(
+                job,
+                ctx.factory,
+                targets,
+                visibility=ctx.visibility,
+            )
+        if job.request.action == "fix":
+            return render_cloud_fix_brief(
+                job,
+                ctx.factory,
+                targets,
+                visibility=ctx.visibility,
+            )
         raise ValueError(f"no cloud brief builder registered for action {job.request.action!r}")
 
     def _record_prelaunch(
@@ -711,7 +728,7 @@ class CloudJobWorker:
         if prefix:
             self._cleanup_prefix(job.request.repo, prefix)
 
-    def _publish_artifacts(
+    def _prepare_artifact_payload(
         self,
         job: Job,
         ctx: CloudRepoContext,
@@ -719,11 +736,15 @@ class CloudJobWorker:
         prefix: str,
         work_dir: Path,
         *,
-        commit_oid: str | None = None,
-    ) -> tuple[artifact_store.PublishedArtifact, ...]:
+        require_manifest: bool = False,
+    ) -> tuple[ArtifactManifest | None, tuple[artifact_store.MediaAttachment, ...], Path | None]:
         manifest_path = work_dir / MANIFEST_KEY_NAME
         if not storage.fetch(prefix + MANIFEST_KEY_NAME, manifest_path, MANIFEST_MAX_BYTES):
-            return ()
+            if require_manifest:
+                raise ArtifactArchiveError(
+                    f"UI {job.request.action} kind=ready requires self-verification manifest.json"
+                )
+            return None, (), None
         manifest = parse_manifest(manifest_path.read_bytes())
         attachments: list[artifact_store.MediaAttachment] = []
         extract_dir = work_dir / "extracted"
@@ -739,13 +760,59 @@ class CloudJobWorker:
                 if path is None:
                     raise ArtifactArchiveError(f"manifest attachment {item.file!r} missing from artifacts.tar.gz")
                 attachments.append(artifact_store.MediaAttachment(path=path, alt_text=item.alt))
-        body = manifest.summary or f"Cloud {job.request.action} artifact for {job.request.repo}#{job.request.ticket_id}."
+        if require_manifest and not attachments:
+            raise ArtifactArchiveError(
+                f"UI {job.request.action} self-verification manifest.json must attach at least one visual proof screenshot or video"
+            )
         if not attachments and not manifest.summary:
-            return ()
+            return None, (), None
+        # Pre-check safety before any git push so invalid/unsafe UI artifacts abort before pushing.
+        pr_target = pr_target_from_job(job)
+        if job.request.action in ("build", "fix") and pr_target is not None:
+            pre_draft = artifact_store.ArtifactDraft(
+                repo=job.request.repo,
+                target_id=pr_target,
+                scope="pull_request",
+                name=manifest.artifact_name,
+                body=manifest.summary or f"Cloud {job.request.action} artifact.",
+                artifact_type=manifest.artifact_type,
+                commit_oid="0" * 40,
+                attachments=tuple(attachments),
+                visibility=ctx.visibility,
+            )
+        else:
+            pre_draft = artifact_store.ArtifactDraft(
+                repo=job.request.repo,
+                target_id=issue_target_from_job(job, ctx.tracker),
+                scope="issue",
+                name=manifest.artifact_name,
+                body=manifest.summary or f"Cloud {job.request.action} artifact.",
+                artifact_type=manifest.artifact_type,
+                attachments=tuple(attachments),
+                visibility=ctx.visibility,
+            )
+        artifact_store.validate_and_check_safety(
+            pre_draft, attachment_root=extract_dir if attachments else None
+        )
+        return manifest, tuple(attachments), (extract_dir if attachments else None)
 
-        publisher = self.publisher_for(ctx.tracker)
+    def _publish_prepared_artifacts(
+        self,
+        job: Job,
+        ctx: CloudRepoContext,
+        manifest: ArtifactManifest | None,
+        attachments: tuple[artifact_store.MediaAttachment, ...],
+        extract_dir: Path | None,
+        *,
+        commit_oid: str | None = None,
+    ) -> tuple[artifact_store.PublishedArtifact, ...]:
+        if manifest is None:
+            return ()
+        body = manifest.summary or f"Cloud {job.request.action} artifact for {job.request.repo}#{job.request.ticket_id}."
         pr_target = pr_target_from_job(job)
         if job.request.action in ("build", "fix") and pr_target is not None and commit_oid:
+            # Commit-linked PR artifacts ALWAYS publish to GitHub PR Artifacts (including private aut0 PRs).
+            publisher = self.publisher_for("github")
             draft = artifact_store.ArtifactDraft(
                 repo=job.request.repo,
                 target_id=pr_target,
@@ -754,10 +821,11 @@ class CloudJobWorker:
                 body=body,
                 artifact_type=manifest.artifact_type,
                 commit_oid=commit_oid,
-                attachments=tuple(attachments),
+                attachments=attachments,
                 visibility=ctx.visibility,
             )
         else:
+            publisher = self.publisher_for(ctx.tracker)
             draft = artifact_store.ArtifactDraft(
                 repo=job.request.repo,
                 target_id=issue_target_from_job(job, ctx.tracker),
@@ -765,14 +833,36 @@ class CloudJobWorker:
                 name=manifest.artifact_name,
                 body=body,
                 artifact_type="plan" if job.request.action == "plan" else manifest.artifact_type,
-                attachments=tuple(attachments),
+                attachments=attachments,
                 visibility=ctx.visibility,
             )
-        artifact_store.validate_and_check_safety(
-            draft, attachment_root=extract_dir if attachments else None
-        )
+        artifact_store.validate_and_check_safety(draft, attachment_root=extract_dir)
         published = publisher.publish(draft)
         return (published,)
+
+    @staticmethod
+    def _unpack_bundle_result(res: object) -> tuple[str, str, str | None]:
+        if hasattr(res, "head_sha") and hasattr(res, "handoff_text"):
+            return (
+                str(getattr(res, "head_sha")),
+                str(getattr(res, "handoff_text")),
+                getattr(res, "pr_number", None),
+            )
+        if isinstance(res, tuple) and len(res) == 2:
+            return str(res[0]), str(res[1]), None
+        if isinstance(res, tuple) and len(res) == 3:
+            return str(res[0]), str(res[1]), (str(res[2]) if res[2] is not None else None)
+        raise ValueError(f"unsupported finalize_bundle return value: {type(res).__name__}")
+
+    @staticmethod
+    def _job_with_pr(job: Job, pr_number: str | None) -> Job:
+        if not pr_number or pr_target_from_job(job) == pr_number:
+            return job
+        detail = json.loads(job.request.detail) if job.request.detail else {}
+        if not isinstance(detail, dict):
+            detail = {}
+        detail["pr_number"] = int(pr_number) if pr_number.isdigit() else pr_number
+        return replace(job, request=replace(job.request, detail=json.dumps(detail)))
 
     def _collect_completed(self, run: sqlite3.Row, job: Job, now: float) -> Literal["done", "failed"]:
         ctx = self.repo_context(job.request.repo)
@@ -796,6 +886,21 @@ class CloudJobWorker:
                     visibility=ctx.visibility,
                 )
                 handoff_kind = parse_comment(handoff_text).as_dict().get("kind")
+                require_self_verify = (
+                    job.request.action in ("build", "fix")
+                    and handoff_kind == "ready"
+                    and bool(run["boot_app"])
+                )
+                # Validate artifacts (and required UI self-verification proof) BEFORE pushing code.
+                manifest, attachments, extract_dir = self._prepare_artifact_payload(
+                    job,
+                    ctx,
+                    storage,
+                    prefix,
+                    work_dir,
+                    require_manifest=require_self_verify,
+                )
+                effective_job = job
                 commit_oid: str | None = job.request.head
                 if job.request.action in ("build", "fix") and handoff_kind == "ready":
                     if self.bundle_finalizer is None:
@@ -812,20 +917,35 @@ class CloudJobWorker:
                             prefix=prefix,
                         )
                         return "failed"
-                    # P1 #7: Verify and push code bundle BEFORE publishing commit-linked PR artifacts.
-                    commit_oid, handoff_text = self.bundle_finalizer.finalize_bundle(
+                    # Verify and push code bundle BEFORE publishing commit-linked PR artifacts.
+                    raw_res = self.bundle_finalizer.finalize_bundle(
                         job, ctx.factory, bundle_path, handoff_text
                     )
-                    published = self._publish_artifacts(
-                        job, ctx, storage, prefix, work_dir, commit_oid=commit_oid
+                    commit_oid, handoff_text, resolved_pr = self._unpack_bundle_result(raw_res)
+                    effective_job = self._job_with_pr(job, resolved_pr)
+                    published = self._publish_prepared_artifacts(
+                        effective_job,
+                        ctx,
+                        manifest,
+                        attachments,
+                        extract_dir,
+                        commit_oid=commit_oid,
                     )
                 else:
-                    published = self._publish_artifacts(job, ctx, storage, prefix, work_dir)
+                    published = self._publish_prepared_artifacts(
+                        effective_job,
+                        ctx,
+                        manifest,
+                        attachments,
+                        extract_dir,
+                    )
 
                 handoff_text = _append_artifact_links(handoff_text, published)
-                handoff_text = _validate_handoff_text(job, handoff_text, visibility=ctx.visibility)
+                handoff_text = _validate_handoff_text(
+                    effective_job, handoff_text, visibility=ctx.visibility
+                )
                 marker = _handoff_marker(job.id)
-                comment_id = self.poster.post_comment(job, handoff_text, marker=marker)
+                comment_id = self.poster.post_comment(effective_job, handoff_text, marker=marker)
         except (
             ArtifactArchiveError,
             artifact_store.ArtifactRefused,
@@ -992,7 +1112,7 @@ class CloudJobWorker:
 
                 runner_name, environment, runner = picked
                 lane_id = f"dev-{job.id[:12]}"
-                base_ref = job.request.head or ctx.factory.base_branch
+                base_ref = resolve_base_ref(job, ctx.factory)
                 prefix: str | None = None
                 try:
                     storage = self._storage_for(job.request.repo)
