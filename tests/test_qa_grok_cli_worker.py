@@ -3525,6 +3525,46 @@ def test_plain_worker_still_falls_back_before_first_send(tmp_path: Path, ready: 
     assert not host.worker.cli.invocations()
 
 
+@pytest.mark.parametrize("attached", [True, False], ids=["source-attached", "source-detached"])
+def test_missing_personal_receipt_holds_the_lane_in_the_worker(
+    tmp_path: Path, ready: Any, host: _TrustedHost, attached: bool
+) -> None:
+    (tmp_path / "lab").mkdir()
+    prepared, opt_in = ready()
+    queued = _QueuedLane(tmp_path, host.worker, prepared, opt_in, runners=("cursor-cloud", "claude-cloud"))
+    _crash_after_receipt(queued)
+    [(lane_id,)] = queued.lab.run.rows("SELECT lane_id FROM qa_lanes")
+    [receipt] = _receipts(host.worker.cli_root)
+    receipt.unlink()
+    queued.restart(host.trusted(queued.opt_in) if attached else host.plain())
+    queued.lab.tick()
+    [lane] = queued.lab.run.rows("SELECT runner, state, reason, agent_id FROM qa_lanes")
+    assert tuple(lane) == ("cursor-cloud", "gap", "launch-unresolved:RunnerOutage", None)
+    assert len(host.worker.cli.invocations()) == 1
+    assert not _receipts(host.worker.cli_root)
+    assert not list(host.worker.rest_root.glob("lanes/*.json"))
+    marker = host.worker.rest_root / "personal" / "lanes" / hashlib.sha256(lane_id.encode("utf-8")).hexdigest()
+    assert marker.is_file()
+
+
+@pytest.mark.parametrize("value", [None, "off"], ids=["unset", "off"])
+def test_trusted_refusal_falls_back_before_first_send(
+    tmp_path: Path, ready: Any, host: _TrustedHost, value: str | None
+) -> None:
+    (tmp_path / "lab").mkdir()
+    prepared, opt_in = ready()
+    queued = _QueuedLane(tmp_path, host.worker, prepared, opt_in, runners=("cursor-cloud", "claude-cloud"))
+    host.worker.switch(value)
+    queued.restart(host.trusted(queued.opt_in))
+    queued.lab.tick()
+    [lane] = queued.lab.run.rows("SELECT runner, state, reason, agent_id FROM qa_lanes")
+    assert tuple(lane) == ("claude-cloud", "running", None, "claude-cloud-1")
+    assert not host.worker.cli.invocations()
+    assert not _receipts(host.worker.cli_root)
+    assert not list(host.worker.rest_root.glob("lanes/*.json"))
+    assert not list((host.worker.rest_root / "personal" / "lanes").glob("*"))
+
+
 def test_detached_personal_run_never_uses_rest(ready: Any, host: _TrustedHost) -> None:
     lane, opt_in = ready()
     agent = host.trusted(opt_in).launch(lane).agent_id
