@@ -126,8 +126,13 @@ _HTTPS_URL_RE = re.compile(r"^https://[^\s\x00-\x1f\x7f]+$")
 
 _JSON_ESCAPE_RE = re.compile(r"\\(?:u00([0-7][0-9A-Fa-f])|([/\"']))")
 _PRESIGNED_PARAM_RE = re.compile(
+    r"(?:"
     r"[?&#](?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|"
-    r"X-Goog-Signature|X-Goog-Credential|sig|signature|access_token|token)=",
+    r"X-Goog-Signature|X-Goog-Credential|AWSAccessKeyId|sig|signature|access_token|token)="
+    r"|\b(?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|"
+    r"X-Goog-Signature|X-Goog-Credential|AWSAccessKeyId)\s*[:=]\s*[^\s\"'`]+"
+    r"|\bpolicy\s*=\s*eyJ[A-Za-z0-9+/_-]{32,}=*"
+    r")",
     re.IGNORECASE,
 )
 _EXTRA_SECRET_RE = re.compile(

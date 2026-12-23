@@ -4,8 +4,8 @@ Claims `venue="cloud"` dev jobs from `orch.db`, runs them in zero-credential
 cloud sandboxes through the vendor-neutral `lib/qa_runners/` interface, pulls
 uploaded handoff/artifact payloads back over scoped presigned S3 links, runs
 sanitization + handoff validation, publishes tracker-native Issue/PR Artifacts
-via `lib/artifact_store.py`, posts compact `orch:v1` handoff comments, and
-finishes jobs cleanly.
+via `lib/artifact_store.py`, posts compact `orch:v1` handoff comments, cleans
+up temporary S3 prefixes, and finishes jobs cleanly.
 
 Kept strictly decoupled from `lib/qa_cloud.py` so cloud dev work evolves
 independently of the active QA worker stream.
@@ -24,7 +24,12 @@ from pathlib import Path, PurePosixPath
 from typing import Literal, Protocol
 
 from lib import artifact_store, epoch, lane_limit
-from lib.brief.cloud_dev import CloudBrief, CloudUploadTargets, render_cloud_plan_brief
+from lib.brief.cloud_dev import (
+    CloudBrief,
+    CloudUploadTargets,
+    expected_plan_round,
+    render_cloud_plan_brief,
+)
 from lib.factory_md import FactoryConfig
 from lib.handoff import HandoffError, parse_comment, plan_estimate
 from lib.qa_runners import (
@@ -37,7 +42,7 @@ from lib.qa_runners import (
     submission_uncertain,
 )
 from lib.qa_storage import Storage, StorageError, UploadLink, check_id
-from lib.queue import Job, SQLiteJobQueue, claim_order
+from lib.queue import Job, QueueError, SQLiteJobQueue, claim_order, job_from_row
 
 CLOUD_DEV_RUNNERS: tuple[str, ...] = ("claude-cloud", "cursor-cloud")
 DEV_RECIPIENTS: tuple[str, ...] = ("claude", "cursor", "codex")
@@ -51,13 +56,14 @@ MANIFEST_MAX_BYTES = 512 * 1024
 ARTIFACTS_ARCHIVE_MAX_BYTES = 100 * 1024 * 1024
 ARTIFACTS_EXTRACT_MAX_BYTES = 64 * 1024 * 1024
 ARTIFACTS_MAX_FILES = 64
+ARTIFACTS_MAX_MEMBERS = 256
 BUNDLE_MAX_BYTES = 50 * 1024 * 1024
 UPLOAD_ALLOWANCE_SECONDS = 300
 RUNNER_BACKOFF_SECONDS = 120.0
 DEFAULT_MAX_CONCURRENT = 4
 DEFAULT_SUPPORTED_ACTIONS: tuple[str, ...] = ("plan",)
 
-RunState = Literal["launched", "done", "failed"]
+RunState = Literal["launching", "launched", "done", "failed"]
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS cloud_dev_runs (
@@ -68,9 +74,11 @@ CREATE TABLE IF NOT EXISTS cloud_dev_runs (
     recipient TEXT NOT NULL,
     runner TEXT NOT NULL,
     environment TEXT NOT NULL,
-    agent_id TEXT NOT NULL,
+    lane_id TEXT NOT NULL DEFAULT '',
+    base_ref TEXT NOT NULL DEFAULT '',
+    agent_id TEXT NOT NULL DEFAULT '',
     agent_url TEXT NOT NULL DEFAULT '',
-    state TEXT NOT NULL CHECK (state IN ('launched', 'done', 'failed')),
+    state TEXT NOT NULL CHECK (state IN ('launching', 'launched', 'done', 'failed')),
     artifact_prefix TEXT NOT NULL,
     boot_app INTEGER NOT NULL DEFAULT 0,
     boot_reason TEXT NOT NULL DEFAULT '',
@@ -81,9 +89,23 @@ CREATE TABLE IF NOT EXISTS cloud_dev_runs (
 )
 """
 
+_BACKOFF_SCHEMA = """
+CREATE TABLE IF NOT EXISTS cloud_dev_backoff (
+    runner TEXT PRIMARY KEY,
+    until REAL NOT NULL,
+    reason TEXT NOT NULL DEFAULT ''
+)
+"""
+
 
 def ensure_tables(connection: sqlite3.Connection) -> None:
     connection.execute(_SCHEMA)
+    connection.execute(_BACKOFF_SCHEMA)
+    cols = {str(r[1]) for r in connection.execute("PRAGMA table_info(cloud_dev_runs)")}
+    if "lane_id" not in cols:
+        connection.execute("ALTER TABLE cloud_dev_runs ADD COLUMN lane_id TEXT NOT NULL DEFAULT ''")
+    if "base_ref" not in cols:
+        connection.execute("ALTER TABLE cloud_dev_runs ADD COLUMN base_ref TEXT NOT NULL DEFAULT ''")
 
 
 def dev_prefix(repo: str, job_id: str) -> str:
@@ -123,11 +145,13 @@ class ArtifactArchiveError(ValueError):
 
 
 def _safe_member_relpath(raw_name: str) -> PurePosixPath:
-    if not raw_name or "\x00" in raw_name or "\\" in raw_name:
+    if not raw_name or "\x00" in raw_name or "\\" in raw_name or ":" in raw_name:
         raise ArtifactArchiveError(f"forbidden archive member path: {raw_name!r}")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_name):
         raise ArtifactArchiveError(f"control character in archive member path: {raw_name!r}")
-    cleaned = raw_name.lstrip("./") if raw_name.startswith("./") else raw_name
+    cleaned = raw_name
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
     if cleaned.startswith("/") or not cleaned:
         raise ArtifactArchiveError(f"absolute or empty archive member path: {raw_name!r}")
     path = PurePosixPath(cleaned)
@@ -141,21 +165,28 @@ def extract_artifacts_safely(
     dest_dir: Path,
     *,
     max_files: int = ARTIFACTS_MAX_FILES,
+    max_members: int = ARTIFACTS_MAX_MEMBERS,
     max_total_bytes: int = ARTIFACTS_EXTRACT_MAX_BYTES,
 ) -> dict[str, Path]:
     """Safely extract regular files from a gzipped tar archive under `dest_dir`.
 
-    Rejects ZipSlip traversal, symlinks/hardlinks/devices/FIFOs, file-count
-    overflow, and decompression bombs (enforced while streaming bytes rather
-    than trusting header `member.size`).
+    Streams tar members (never `getmembers()`), capping total member headers
+    (including directories), extracted file count, and streamed uncompressed
+    bytes while rejecting ZipSlip traversal, symlinks/hardlinks/devices/FIFOs,
+    colon paths, and case-insensitive path collisions.
     """
     dest_root = dest_dir.resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
     extracted: dict[str, Path] = {}
+    seen_lower: set[str] = set()
+    member_count = 0
     total_bytes = 0
     try:
         with tarfile.open(archive, mode="r:gz") as tf:
-            for member in tf.getmembers():
+            for member in tf:
+                member_count += 1
+                if member_count > max_members:
+                    raise ArtifactArchiveError(f"archive exceeds max_members ({max_members})")
                 if member.isdir():
                     continue
                 if member.issym() or member.islnk() or not member.isfile():
@@ -166,8 +197,9 @@ def extract_artifacts_safely(
                     raise ArtifactArchiveError(f"negative member size: {member.name!r}")
                 rel = _safe_member_relpath(member.name)
                 key = rel.as_posix()
-                if key in extracted:
-                    raise ArtifactArchiveError(f"duplicate archive member: {key!r}")
+                lower_key = key.casefold()
+                if lower_key in seen_lower:
+                    raise ArtifactArchiveError(f"duplicate or colliding archive member: {key!r}")
                 if len(extracted) >= max_files:
                     raise ArtifactArchiveError(f"archive exceeds max_files ({max_files})")
                 target = (dest_root / Path(*rel.parts)).resolve()
@@ -188,6 +220,7 @@ def extract_artifacts_safely(
                                 f"archive exceeds max_total_bytes ({max_total_bytes})"
                             )
                         dst.write(chunk)
+                seen_lower.add(lower_key)
                 extracted[key] = target
     except ArtifactArchiveError:
         raise
@@ -222,9 +255,9 @@ def parse_manifest(raw: bytes) -> ArtifactManifest:
     if raw_type not in artifact_store.ARTIFACT_TYPES:
         raise ArtifactArchiveError(f"unsupported artifact_type in manifest.json: {raw_type!r}")
     summary = str(data.get("summary") or "").strip()
-    raw_att = data.get("attachments", ())
+    raw_att = data.get("attachments")
     if raw_att is None:
-        raw_att = ()
+        raw_att = []
     if not isinstance(raw_att, list):
         raise ArtifactArchiveError("manifest.json attachments must be a list")
     attachments: list[ManifestAttachment] = []
@@ -248,9 +281,9 @@ def parse_manifest(raw: bytes) -> ArtifactManifest:
 
 
 class CommentPoster(Protocol):
-    """Posts an `orch:v1` handoff comment and returns its platform comment ID."""
+    """Posts an `orch:v1` handoff comment idempotently and returns its platform comment ID."""
 
-    def post_comment(self, job: Job, body: str) -> str: ...
+    def post_comment(self, job: Job, body: str, *, marker: str) -> str: ...
 
 
 class BundleFinalizer(Protocol):
@@ -262,7 +295,6 @@ class BundleFinalizer(Protocol):
         factory: FactoryConfig,
         bundle_path: Path,
         handoff_text: str,
-        artifacts: Sequence[artifact_store.PublishedArtifact],
     ) -> tuple[str, str]:
         """Verify/push bundle and return (pushed_head_sha, updated_handoff_text)."""
 
@@ -295,6 +327,17 @@ class TickSummary:
     heartbeated: tuple[str, ...] = ()
 
 
+def _handoff_marker(job_id: str) -> str:
+    return f"<!-- cloud-dev-handoff {job_id} -->"
+
+
+def _round_number_of(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    head, _, _ = raw.partition("/")
+    return int(head) if head.isdigit() else None
+
+
 def _validate_handoff_text(
     job: Job,
     text: str,
@@ -304,7 +347,6 @@ def _validate_handoff_text(
     cleaned = text.strip()
     if not cleaned:
         raise ValueError("handoff.md is empty")
-    # Fail closed on leaked secrets, presigned URLs, tailnet URLs, or host paths before posting.
     artifact_store.validate_and_check_safety(
         artifact_store.ArtifactDraft(
             repo=job.request.repo,
@@ -323,15 +365,36 @@ def _validate_handoff_text(
 
     fields = parsed.as_dict()
     kind = fields.get("kind")
+    expected_from = f"{job.request.recipient}-bot"
+    if fields.get("from") != expected_from:
+        raise ValueError(
+            f"handoff from={fields.get('from')!r} does not match expected {expected_from!r}"
+        )
+    expected_role = "reviewer" if job.request.action == "review" else "builder"
+    if fields.get("role") != expected_role:
+        raise ValueError(
+            f"handoff role={fields.get('role')!r} does not match expected {expected_role!r}"
+        )
+
     if job.request.action == "plan":
         if kind not in ("plan", "questions"):
             raise ValueError(f"expected kind=plan or kind=questions, got kind={kind!r}")
-        if kind == "plan" and plan_estimate(parsed.body) is None:
-            raise ValueError("plan handoff is missing required `Estimate: <n>` line")
+        if kind == "plan":
+            detail = json.loads(job.request.detail) if job.request.detail else {}
+            exp_round = expected_plan_round(
+                detail if isinstance(detail, dict) else {}, job.request.detail
+            )
+            got_round = _round_number_of(fields.get("round"))
+            if got_round != exp_round:
+                raise ValueError(
+                    f"plan handoff round={fields.get('round')!r} does not match expected round {exp_round}/2"
+                )
+            if plan_estimate(parsed.body) is None:
+                raise ValueError("plan handoff is missing required `Estimate: <n>` line")
     elif job.request.action in ("build", "fix"):
-        if kind not in ("ready", "questions", "blocked"):
+        if kind not in ("ready", "questions", "stuck"):
             raise ValueError(
-                f"expected kind=ready/questions/blocked for {job.request.action}, got kind={kind!r}"
+                f"expected kind=ready/questions/stuck for {job.request.action}, got kind={kind!r}"
             )
     return cleaned
 
@@ -343,21 +406,28 @@ def _append_artifact_links(handoff_text: str, published: Sequence[artifact_store
     return f"{handoff_text.rstrip()}\n\n{block}\n"
 
 
-def _issue_target_from_job(job: Job, tracker: str) -> str:
+def issue_target_from_job(job: Job, tracker: str) -> str:
+    """Resolve the issue identifier for `job` (handling `#7565` strings and ints)."""
     detail = json.loads(job.request.detail) if job.request.detail else {}
     if isinstance(detail, dict) and tracker == "github":
         source_issue = detail.get("source_issue")
         if isinstance(source_issue, int) and not isinstance(source_issue, bool) and source_issue > 0:
             return str(source_issue)
-    return str(job.request.ticket_id)
+        if isinstance(source_issue, str):
+            stripped = source_issue.strip().lstrip("#")
+            if stripped.isdigit() and int(stripped) > 0:
+                return stripped
+    return str(job.request.ticket_id).strip().lstrip("#") if tracker == "github" else str(job.request.ticket_id)
 
 
-def _pr_target_from_job(job: Job) -> str | None:
+def pr_target_from_job(job: Job) -> str | None:
     detail = json.loads(job.request.detail) if job.request.detail else {}
     if isinstance(detail, dict):
         pr_num = detail.get("pr_number")
-        if pr_num is not None and str(pr_num).isdigit():
-            return str(pr_num)
+        if pr_num is not None:
+            s = str(pr_num).strip().lstrip("#")
+            if s.isdigit() and int(s) > 0:
+                return s
     return None
 
 
@@ -368,7 +438,7 @@ class CloudJobWorker:
         self,
         queue: SQLiteJobQueue,
         *,
-        storage: Storage,
+        storage: Storage | Callable[[str], Storage],
         runners: Mapping[str, Runner],
         repo_context: Callable[[str], CloudRepoContext | None],
         poster: CommentPoster,
@@ -383,12 +453,16 @@ class CloudJobWorker:
         log: Callable[[str], None] | None = None,
     ) -> None:
         self.queue = queue
-        self.storage = storage
+        self._storage_for: Callable[[str], Storage] = (
+            storage if callable(storage) else (lambda _repo: storage)
+        )
         self.runners = dict(runners)
         self.repo_context = repo_context
         self.poster = poster
         self.publisher_for = publisher_for or (lambda tracker: artifact_store.select_publisher(tracker))
-        self.shares_usage_with = dict(shares_usage_with or {"claude-cloud": "claude"})
+        self.shares_usage_with = (
+            {"claude-cloud": "claude"} if shares_usage_with is None else dict(shares_usage_with)
+        )
         self.supported_actions = frozenset(supported_actions)
         self.recipients = tuple(recipients)
         self.max_concurrent = max(1, int(max_concurrent))
@@ -396,7 +470,6 @@ class CloudJobWorker:
         self.bundle_finalizer = bundle_finalizer
         self.clock = clock
         self.log = log or (lambda _msg: None)
-        self._runner_backoff_until: dict[str, float] = {}
         with self.queue.connect() as conn:
             ensure_tables(conn)
             conn.commit()
@@ -405,7 +478,7 @@ class CloudJobWorker:
         with self.queue.connect() as conn:
             ensure_tables(conn)
             row = conn.execute(
-                "SELECT 1 FROM cloud_dev_runs WHERE state = 'launched' LIMIT 1"
+                "SELECT 1 FROM cloud_dev_runs WHERE state IN ('launching', 'launched') LIMIT 1"
             ).fetchone()
             return row is not None
 
@@ -414,17 +487,37 @@ class CloudJobWorker:
             ensure_tables(conn)
             return list(
                 conn.execute(
-                    "SELECT * FROM cloud_dev_runs WHERE state = 'launched' ORDER BY started_at, job_id"
+                    "SELECT * FROM cloud_dev_runs WHERE state IN ('launching', 'launched')"
+                    " ORDER BY started_at, job_id"
                 ).fetchall()
             )
+
+    def _runner_backed_off(self, connection: sqlite3.Connection, runner_name: str, now: float) -> bool:
+        row = connection.execute(
+            "SELECT until FROM cloud_dev_backoff WHERE runner = ?", (runner_name,)
+        ).fetchone()
+        if row is None:
+            return False
+        until = epoch.cell(row[0])
+        return until is not None and now < until
+
+    def _record_runner_backoff(self, runner_name: str, *, until: float, reason: str) -> None:
+        with self.queue.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ensure_tables(conn)
+            conn.execute(
+                "INSERT INTO cloud_dev_backoff (runner, until, reason) VALUES (?, ?, ?)"
+                " ON CONFLICT(runner) DO UPDATE SET until = max(cloud_dev_backoff.until, excluded.until),"
+                " reason = excluded.reason",
+                (runner_name, until, reason[:200]),
+            )
+            conn.commit()
 
     def _load_job(self, job_id: str) -> Job | None:
         with self.queue.connect() as conn:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             if row is None:
                 return None
-            from lib.queue import job_from_row
-
             return job_from_row(row, conn)
 
     def _select_runner(
@@ -441,7 +534,7 @@ class CloudJobWorker:
             runner = self.runners.get(spec.name)
             if runner is None:
                 continue
-            if now < self._runner_backoff_until.get(spec.name, 0.0):
+            if self._runner_backed_off(connection, spec.name, now):
                 continue
             shared_recipient = self.shares_usage_with.get(spec.name)
             if (
@@ -470,14 +563,14 @@ class CloudJobWorker:
             )
         raise ValueError(f"no cloud brief builder registered for action {job.request.action!r}")
 
-    def _record_launch(
+    def _record_prelaunch(
         self,
         job: Job,
         *,
         runner_name: str,
         environment: str,
-        agent_id: str,
-        agent_url: str,
+        lane_id: str,
+        base_ref: str,
         prefix: str,
         brief: CloudBrief,
         now: float,
@@ -489,9 +582,9 @@ class CloudJobWorker:
                 """
                 INSERT OR REPLACE INTO cloud_dev_runs (
                     job_id, repo, ticket_id, action, recipient, runner, environment,
-                    agent_id, agent_url, state, artifact_prefix, boot_app, boot_reason,
-                    started_at, updated_at, finished_at, error
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'launched', ?, ?, ?, ?, ?, NULL, NULL)
+                    lane_id, base_ref, agent_id, agent_url, state, artifact_prefix,
+                    boot_app, boot_reason, started_at, updated_at, finished_at, error
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 'launching', ?, ?, ?, ?, ?, NULL, NULL)
                 """,
                 (
                     job.id,
@@ -501,8 +594,8 @@ class CloudJobWorker:
                     job.request.recipient,
                     runner_name,
                     environment,
-                    agent_id,
-                    agent_url,
+                    lane_id,
+                    base_ref,
                     prefix,
                     1 if brief.boot_decision.requirement == "required" else 0,
                     brief.boot_decision.reason,
@@ -510,6 +603,34 @@ class CloudJobWorker:
                     now,
                 ),
             )
+            conn.commit()
+
+    def _mark_launched(
+        self,
+        job_id: str,
+        *,
+        agent_id: str,
+        agent_url: str,
+        now: float,
+    ) -> None:
+        with self.queue.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ensure_tables(conn)
+            conn.execute(
+                """
+                UPDATE cloud_dev_runs
+                SET agent_id = ?, agent_url = ?, state = 'launched', updated_at = ?, error = NULL
+                WHERE job_id = ?
+                """,
+                (agent_id, agent_url, now, job_id),
+            )
+            conn.commit()
+
+    def _delete_run_row(self, job_id: str) -> None:
+        with self.queue.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ensure_tables(conn)
+            conn.execute("DELETE FROM cloud_dev_runs WHERE job_id = ?", (job_id,))
             conn.commit()
 
     def _finish_run_row(
@@ -533,36 +654,60 @@ class CloudJobWorker:
             )
             conn.commit()
 
+    def _cleanup_prefix(self, repo: str, prefix: str) -> None:
+        try:
+            self._storage_for(repo).delete_prefix(prefix)
+        except Exception as exc:
+            self.log(f"cloud-dev cleanup {prefix}: {type(exc).__name__}: {exc}")
+
+    def _safe_finish_queue(
+        self, job: Job, *, handoff_comment_id: str | None
+    ) -> None:
+        latest = self._load_job(job.id)
+        if latest is None or latest.state != "running":
+            return
+        try:
+            self.queue.finish(
+                job.id,
+                owner=job.request.recipient,
+                handoff_comment_id=handoff_comment_id,
+            )
+        except QueueError as exc:
+            self.log(f"cloud-dev {job.id[:8]}: queue.finish skipped: {exc}")
+
     def _fail_job(
         self,
         job: Job,
         *,
         now: float,
         reason: str,
+        prefix: str | None = None,
     ) -> None:
         self.log(f"cloud-dev {job.id[:8]} {job.request.repo}#{job.request.ticket_id}: failed: {reason}")
         self._finish_run_row(job.id, state="failed", now=now, error=reason[:500])
-        if job.state == "running":
-            self.queue.finish(job.id, owner=job.request.recipient, handoff_comment_id=None)
+        self._safe_finish_queue(job, handoff_comment_id=None)
+        if prefix:
+            self._cleanup_prefix(job.request.repo, prefix)
 
     def _publish_artifacts(
         self,
         job: Job,
         ctx: CloudRepoContext,
+        storage: Storage,
         prefix: str,
         work_dir: Path,
         *,
         commit_oid: str | None = None,
     ) -> tuple[artifact_store.PublishedArtifact, ...]:
         manifest_path = work_dir / MANIFEST_KEY_NAME
-        if not self.storage.fetch(prefix + MANIFEST_KEY_NAME, manifest_path, MANIFEST_MAX_BYTES):
+        if not storage.fetch(prefix + MANIFEST_KEY_NAME, manifest_path, MANIFEST_MAX_BYTES):
             return ()
         manifest = parse_manifest(manifest_path.read_bytes())
         attachments: list[artifact_store.MediaAttachment] = []
         extract_dir = work_dir / "extracted"
         if manifest.attachments:
             archive_path = work_dir / ARTIFACTS_KEY_NAME
-            if not self.storage.fetch(
+            if not storage.fetch(
                 prefix + ARTIFACTS_KEY_NAME, archive_path, ARTIFACTS_ARCHIVE_MAX_BYTES
             ):
                 raise ArtifactArchiveError("manifest.json lists attachments but artifacts.tar.gz is missing")
@@ -577,7 +722,7 @@ class CloudJobWorker:
             return ()
 
         publisher = self.publisher_for(ctx.tracker)
-        pr_target = _pr_target_from_job(job)
+        pr_target = pr_target_from_job(job)
         if job.request.action in ("build", "fix") and pr_target is not None and commit_oid:
             draft = artifact_store.ArtifactDraft(
                 repo=job.request.repo,
@@ -593,7 +738,7 @@ class CloudJobWorker:
         else:
             draft = artifact_store.ArtifactDraft(
                 repo=job.request.repo,
-                target_id=_issue_target_from_job(job, ctx.tracker),
+                target_id=issue_target_from_job(job, ctx.tracker),
                 scope="issue",
                 name=manifest.artifact_name,
                 body=body,
@@ -601,7 +746,6 @@ class CloudJobWorker:
                 attachments=tuple(attachments),
                 visibility=ctx.visibility,
             )
-        # Validate attachment containment under extract_dir before handing to publisher.
         artifact_store.validate_and_check_safety(
             draft, attachment_root=extract_dir if attachments else None
         )
@@ -610,44 +754,56 @@ class CloudJobWorker:
 
     def _collect_completed(self, run: sqlite3.Row, job: Job, now: float) -> Literal["done", "failed"]:
         ctx = self.repo_context(job.request.repo)
-        if ctx is None:
-            self._fail_job(job, now=now, reason="repo context unavailable")
-            return "failed"
         prefix = str(run["artifact_prefix"])
+        if ctx is None:
+            self._fail_job(job, now=now, reason="repo context unavailable", prefix=prefix)
+            return "failed"
         try:
+            storage = self._storage_for(job.request.repo)
             with tempfile.TemporaryDirectory(prefix="cloud-dev-") as tmp:
                 work_dir = Path(tmp)
                 handoff_path = work_dir / HANDOFF_KEY_NAME
-                if not self.storage.fetch(prefix + HANDOFF_KEY_NAME, handoff_path, HANDOFF_MAX_BYTES):
-                    self._fail_job(job, now=now, reason="missing handoff.md in cloud storage")
+                if not storage.fetch(prefix + HANDOFF_KEY_NAME, handoff_path, HANDOFF_MAX_BYTES):
+                    self._fail_job(
+                        job, now=now, reason="missing handoff.md in cloud storage", prefix=prefix
+                    )
                     return "failed"
                 handoff_text = _validate_handoff_text(
                     job,
                     handoff_path.read_text(encoding="utf-8"),
                     visibility=ctx.visibility,
                 )
+                handoff_kind = parse_comment(handoff_text).as_dict().get("kind")
                 commit_oid: str | None = job.request.head
-                if job.request.action in ("build", "fix"):
+                if job.request.action in ("build", "fix") and handoff_kind == "ready":
                     if self.bundle_finalizer is None:
-                        self._fail_job(job, now=now, reason="bundle finalizer not configured")
+                        self._fail_job(
+                            job, now=now, reason="bundle finalizer not configured", prefix=prefix
+                        )
                         return "failed"
                     bundle_path = work_dir / BUNDLE_KEY_NAME
-                    if not self.storage.fetch(prefix + BUNDLE_KEY_NAME, bundle_path, BUNDLE_MAX_BYTES):
-                        self._fail_job(job, now=now, reason="missing changes.bundle in cloud storage")
+                    if not storage.fetch(prefix + BUNDLE_KEY_NAME, bundle_path, BUNDLE_MAX_BYTES):
+                        self._fail_job(
+                            job,
+                            now=now,
+                            reason="missing changes.bundle in cloud storage",
+                            prefix=prefix,
+                        )
                         return "failed"
-                    published = self._publish_artifacts(
-                        job, ctx, prefix, work_dir, commit_oid=commit_oid
-                    )
+                    # P1 #7: Verify and push code bundle BEFORE publishing commit-linked PR artifacts.
                     commit_oid, handoff_text = self.bundle_finalizer.finalize_bundle(
-                        job, ctx.factory, bundle_path, handoff_text, published
+                        job, ctx.factory, bundle_path, handoff_text
+                    )
+                    published = self._publish_artifacts(
+                        job, ctx, storage, prefix, work_dir, commit_oid=commit_oid
                     )
                 else:
-                    published = self._publish_artifacts(job, ctx, prefix, work_dir)
-                    handoff_text = _append_artifact_links(handoff_text, published)
+                    published = self._publish_artifacts(job, ctx, storage, prefix, work_dir)
 
-                # Re-validate final composed handoff before posting to tracker.
+                handoff_text = _append_artifact_links(handoff_text, published)
                 handoff_text = _validate_handoff_text(job, handoff_text, visibility=ctx.visibility)
-                comment_id = self.poster.post_comment(job, handoff_text)
+                marker = _handoff_marker(job.id)
+                comment_id = self.poster.post_comment(job, handoff_text, marker=marker)
         except (
             ArtifactArchiveError,
             artifact_store.ArtifactRefused,
@@ -656,12 +812,42 @@ class CloudJobWorker:
             OSError,
             RuntimeError,
         ) as exc:
-            self._fail_job(job, now=now, reason=f"{type(exc).__name__}: {exc}")
+            self._fail_job(job, now=now, reason=f"{type(exc).__name__}: {exc}", prefix=prefix)
             return "failed"
 
-        self.queue.finish(job.id, owner=job.request.recipient, handoff_comment_id=str(comment_id))
+        self._safe_finish_queue(job, handoff_comment_id=str(comment_id))
         self._finish_run_row(job.id, state="done", now=now)
+        self._cleanup_prefix(job.request.repo, prefix)
         return "done"
+
+    def _reconcile_launching(self, run: sqlite3.Row, job: Job, runner: Runner, now: float) -> bool:
+        """Recover a pre-launch row left behind by a worker crash between claim and launch."""
+        recover_fn = getattr(runner, "recover", None)
+        recovered = None
+        if callable(recover_fn):
+            lane = Lane(
+                lane_id=str(run["lane_id"]) or f"dev-{job.id[:12]}",
+                brief="",
+                repo=job.request.repo,
+                base_ref=str(run["base_ref"]) or job.request.head or "main",
+                environment_name=str(run["environment"]),
+                model=None,
+            )
+            try:
+                recovered = recover_fn(lane)
+            except Exception as exc:
+                self.log(f"cloud-dev {job.id[:8]}: recover error: {type(exc).__name__}: {exc}")
+                return False
+        if recovered is not None:
+            self._mark_launched(job.id, agent_id=recovered.agent_id, agent_url=recovered.url, now=now)
+            return True
+        self._fail_job(
+            job,
+            now=now,
+            reason="orphaned pre-launch cloud dev run could not be recovered",
+            prefix=str(run["artifact_prefix"]),
+        )
+        return False
 
     def _poll_active(
         self, now: float
@@ -674,18 +860,28 @@ class CloudJobWorker:
             job = self._load_job(job_id)
             runner = self.runners.get(str(run["runner"]))
             agent_id = str(run["agent_id"])
+            prefix = str(run["artifact_prefix"])
             if job is None or job.state != "running":
-                if runner is not None:
+                if runner is not None and agent_id:
                     try:
                         runner.stop(agent_id)
                     except Exception:
                         pass
                 self._finish_run_row(job_id, state="failed", now=now, error="job no longer running")
+                self._cleanup_prefix(str(run["repo"]), prefix)
                 failed.append(job_id)
                 continue
             if runner is None:
-                self._fail_job(job, now=now, reason=f"runner {run['runner']!r} not registered")
+                self._fail_job(
+                    job, now=now, reason=f"runner {run['runner']!r} not registered", prefix=prefix
+                )
                 failed.append(job_id)
+                continue
+            if run["state"] == "launching":
+                if self._reconcile_launching(run, job, runner, now):
+                    heartbeated.append(job_id)
+                else:
+                    failed.append(job_id)
                 continue
             started_at = epoch.cell(run["started_at"]) or now
             if now - started_at >= job.request.timeout_seconds:
@@ -693,7 +889,7 @@ class CloudJobWorker:
                     runner.stop(agent_id)
                 except Exception:
                     pass
-                self._fail_job(job, now=now, reason="cloud dev job timed out")
+                self._fail_job(job, now=now, reason="cloud dev job timed out", prefix=prefix)
                 failed.append(job_id)
                 continue
             try:
@@ -702,8 +898,12 @@ class CloudJobWorker:
                 self.log(f"cloud-dev {job_id[:8]}: status poll error: {type(exc).__name__}: {exc}")
                 continue
             if status == "running":
-                self.queue.heartbeat(job.id, owner=job.request.recipient)
-                heartbeated.append(job_id)
+                try:
+                    self.queue.heartbeat(job.id, owner=job.request.recipient)
+                except QueueError as exc:
+                    self.log(f"cloud-dev {job_id[:8]}: heartbeat skipped: {exc}")
+                else:
+                    heartbeated.append(job_id)
                 continue
             outcome = self._collect_completed(run, job, now)
             if outcome == "done":
@@ -745,6 +945,12 @@ class CloudJobWorker:
                 if job is None:
                     break
 
+                # P1 #6: Re-check supported_actions after claim to guard against concurrent enqueue race.
+                if job.request.action not in self.supported_actions:
+                    self.queue.release(job.id, owner=recipient)
+                    released.append(job.id)
+                    break
+
                 ctx = self.repo_context(job.request.repo)
                 with self.queue.connect() as conn:
                     picked = None if ctx is None else self._select_runner(conn, ctx.factory, now)
@@ -754,9 +960,13 @@ class CloudJobWorker:
                     break
 
                 runner_name, environment, runner = picked
+                lane_id = f"dev-{job.id[:12]}"
+                base_ref = job.request.head or ctx.factory.base_branch
+                prefix: str | None = None
                 try:
+                    storage = self._storage_for(job.request.repo)
                     prefix, targets = mint_upload_targets(
-                        self.storage,
+                        storage,
                         job.request.repo,
                         job.id,
                         timeout_seconds=job.request.timeout_seconds,
@@ -764,22 +974,38 @@ class CloudJobWorker:
                     )
                     brief = self._render_brief(job, ctx, targets)
                     lane = Lane(
-                        lane_id=f"dev-{job.id[:12]}",
+                        lane_id=lane_id,
                         brief=brief.text,
                         repo=job.request.repo,
-                        base_ref=job.request.head or ctx.factory.base_branch,
+                        base_ref=base_ref,
                         environment_name=environment,
                         model=None,
                     )
+                    # P1 #8: Persist 'launching' row before runner.launch so crash recovery finds it.
+                    self._record_prelaunch(
+                        job,
+                        runner_name=runner_name,
+                        environment=environment,
+                        lane_id=lane_id,
+                        base_ref=base_ref,
+                        prefix=prefix,
+                        brief=brief,
+                        now=now,
+                    )
                     result = runner.launch(lane)
                 except UsageLimit as exc:
-                    self._runner_backoff_until[runner_name] = now + RUNNER_BACKOFF_SECONDS
+                    self._record_runner_backoff(
+                        runner_name, until=now + RUNNER_BACKOFF_SECONDS, reason="usage-limit"
+                    )
                     self.log(f"cloud-dev {job.id[:8]}: usage limit on {runner_name}: {exc}")
+                    self._delete_run_row(job.id)
                     self.queue.release(job.id, owner=recipient)
                     released.append(job.id)
                     break
                 except RunnerOutage as exc:
-                    self._runner_backoff_until[runner_name] = now + RUNNER_BACKOFF_SECONDS
+                    self._record_runner_backoff(
+                        runner_name, until=now + RUNNER_BACKOFF_SECONDS, reason="runner-outage"
+                    )
                     if submission_uncertain(exc):
                         recovered = None
                         recover_fn = getattr(runner, "recover", None)
@@ -789,38 +1015,38 @@ class CloudJobWorker:
                             except Exception:
                                 recovered = None
                         if recovered is not None:
-                            self._record_launch(
-                                job,
-                                runner_name=runner_name,
-                                environment=environment,
+                            self._mark_launched(
+                                job.id,
                                 agent_id=recovered.agent_id,
                                 agent_url=recovered.url,
-                                prefix=prefix,
-                                brief=brief,
                                 now=now,
                             )
                             launched.append(job.id)
                             active_count += 1
                             continue
-                        self._fail_job(job, now=now, reason=f"uncertain launch outage on {runner_name}")
+                        self._fail_job(
+                            job,
+                            now=now,
+                            reason=f"uncertain launch outage on {runner_name}",
+                            prefix=prefix,
+                        )
                         failed.append(job.id)
                     else:
+                        self._delete_run_row(job.id)
                         self.queue.release(job.id, owner=recipient)
                         released.append(job.id)
                     break
                 except (LaunchFailed, LaunchError, StorageError, ValueError) as exc:
-                    self._fail_job(job, now=now, reason=f"{type(exc).__name__}: {exc}")
+                    self._fail_job(
+                        job, now=now, reason=f"{type(exc).__name__}: {exc}", prefix=prefix
+                    )
                     failed.append(job.id)
                     continue
 
-                self._record_launch(
-                    job,
-                    runner_name=runner_name,
-                    environment=environment,
+                self._mark_launched(
+                    job.id,
                     agent_id=result.agent_id,
                     agent_url=result.url,
-                    prefix=prefix,
-                    brief=brief,
                     now=now,
                 )
                 launched.append(job.id)

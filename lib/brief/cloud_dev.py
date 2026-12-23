@@ -6,6 +6,10 @@ Renders self-contained prompts for zero-credential cloud dev sandboxes:
   - UI `plan` jobs boot the live app (`qa.lane`) to capture clarifying visuals
     UNLESS complete pre-approved visual assets / design references are already
     present without unresolved gaps.
+- Reads ticket context from ALL canonical `jobs.detail` sources (`brief_text`,
+  non-URL `brief`, and `evidence.criteria.text`) so standard `factory:ready`
+  issues receive full criteria, `Touches:`, `qa:` criteria, and `### Design
+  reference` sections.
 - Provides scoped presigned S3 upload commands (`handoff.md`, `manifest.json`,
   `artifacts.tar.gz`, and optional `changes.bundle`) without exposing any
   GitHub/Linear/S3 secrets or leaking presigned URLs in `repr`.
@@ -16,17 +20,20 @@ Renders self-contained prompts for zero-credential cloud dev sandboxes:
 from __future__ import annotations
 
 import json
+import re
 import shlex
 from dataclasses import dataclass, field
 
 from lib.artifact_store import AppBootDecision, AppBootInput, decide_app_boot
 from lib.factory_md import FactoryConfig, QaLane
+from lib.feeder.template import parse_intake
 from lib.feeder_gates import parse_gate_lines
 from lib.qa_storage import UploadLink
-from lib.queue import Job
+from lib.queue import Job, plan_round as queue_plan_round
 
 MAX_CLOUD_BRIEF_BYTES = 120_000
 _TRUNCATION_MARKER = "\n\n[Ticket body truncated to fit cloud argv brief limit; inspect repository files directly.]\n"
+_URL_RE = re.compile(r"^https?://\S+$")
 
 
 @dataclass(frozen=True)
@@ -90,16 +97,51 @@ def render_upload_instructions(targets: CloudUploadTargets) -> str:
     lines.extend(
         [
             "   ```",
-            "5. NEVER echo, log, or copy any presigned upload URL, secret, Tailscale address, or host path into `handoff.md` or `manifest.json`.",
+            "5. NEVER echo, log, or copy any presigned upload URL, SigV4 field, secret, Tailscale address, or host path into `handoff.md` or `manifest.json`.",
         ]
     )
     return "\n".join(lines)
 
 
-def _extract_touches(repo: str, brief_text: str) -> tuple[str, ...]:
-    if not brief_text:
-        return ()
-    return tuple(sorted(parse_gate_lines(brief_text, repo).touches))
+def extract_ticket_context(
+    detail: dict[str, object], repo: str
+) -> tuple[str, tuple[str, ...], bool]:
+    """Extract canonical ticket text, `Touches:` paths, and structured QA criteria flag."""
+    sources: list[str] = []
+    brief_text = detail.get("brief_text")
+    if isinstance(brief_text, str) and brief_text.strip():
+        sources.append(brief_text)
+    raw_brief = detail.get("brief")
+    if (
+        isinstance(raw_brief, str)
+        and raw_brief.strip()
+        and _URL_RE.fullmatch(raw_brief.strip()) is None
+        and raw_brief not in sources
+    ):
+        sources.append(raw_brief)
+
+    evidence = detail.get("evidence")
+    criteria_block = evidence.get("criteria") if isinstance(evidence, dict) else None
+    criteria_text = criteria_block.get("text") if isinstance(criteria_block, dict) else None
+    if isinstance(criteria_text, str) and criteria_text.strip() and criteria_text not in sources:
+        sources.append(criteria_text)
+
+    touches: list[str] = []
+    has_qa_criteria = False
+    if isinstance(criteria_block, dict):
+        raw_qa = criteria_block.get("qa_criteria")
+        if isinstance(raw_qa, list) and any(isinstance(item, str) and item.strip() for item in raw_qa):
+            has_qa_criteria = True
+
+    for text in sources:
+        for path in parse_gate_lines(text, repo).touches:
+            if path not in touches:
+                touches.append(path)
+        if not has_qa_criteria and parse_intake(text, ()).qa_criteria:
+            has_qa_criteria = True
+
+    combined = "\n\n".join(sources)
+    return combined, tuple(touches), has_qa_criteria
 
 
 def _app_boot_section(
@@ -166,6 +208,13 @@ def _fit_brief(prefix: str, body: str, suffix: str) -> tuple[str, bool]:
     return f"{prefix}{clipped}{_TRUNCATION_MARKER}{suffix}", True
 
 
+def expected_plan_round(detail: dict[str, object], raw_detail: str | None) -> int:
+    raw_round = detail.get("plan_round")
+    if isinstance(raw_round, int) and not isinstance(raw_round, bool) and raw_round in (1, 2):
+        return raw_round
+    return queue_plan_round(raw_detail)
+
+
 def render_cloud_plan_brief(
     job: Job,
     factory: FactoryConfig,
@@ -180,15 +229,13 @@ def render_cloud_plan_brief(
     detail = json.loads(job.request.detail) if job.request.detail else {}
     if not isinstance(detail, dict):
         detail = {}
-    brief_text = str(detail.get("brief_text") or "")
+    ticket_body, touched, has_qa_criteria = extract_ticket_context(detail, job.request.repo)
     plan_mode = str(detail.get("plan_mode") or "full")
-    plan_round = detail.get("plan_round") or 1
+    plan_round = expected_plan_round(detail, job.request.detail)
     bot_name = f"{job.request.recipient}-bot"
     qa_paths = () if factory.qa is None else tuple(factory.qa.paths)
     lane = None if factory.qa is None else factory.qa.lane
 
-    touched = _extract_touches(job.request.repo, brief_text)
-    has_qa_criteria = "qa:" in brief_text.lower() or "qa(" in brief_text.lower()
     boot_decision = decide_app_boot(
         AppBootInput(
             role="plan",
@@ -196,7 +243,7 @@ def render_cloud_plan_brief(
             qa_paths=qa_paths,
             has_qa_criteria=has_qa_criteria,
             has_app_env=lane is not None,
-            brief_body=brief_text,
+            brief_body=ticket_body,
             design_refs=design_refs,
             unresolved_design_gaps=unresolved_design_gaps,
             explicit_live_inspection=explicit_live_inspection,
@@ -230,5 +277,9 @@ def render_cloud_plan_brief(
         ]
     )
     suffix = "\n\n" + render_upload_instructions(targets) + "\n"
-    text, truncated = _fit_brief(prefix, brief_text or "(no brief text recorded; inspect repository context)", suffix)
+    text, truncated = _fit_brief(
+        prefix,
+        ticket_body or "(no brief text recorded; inspect repository context)",
+        suffix,
+    )
     return CloudBrief(text=text, boot_decision=boot_decision, truncated=truncated)

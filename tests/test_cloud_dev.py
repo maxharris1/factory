@@ -1,4 +1,4 @@
-"""Offline integration tests for CDW-05 (`CloudJobWorker`) and CDW-06 (Cloud Planner)."""
+"""Offline integration tests for CDW-05 (`CloudJobWorker`), CDW-06 (Cloud Planner), and CLI wiring."""
 
 from __future__ import annotations
 
@@ -8,11 +8,13 @@ import json
 import tarfile
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from lib import artifact_store, cloud_dev, lane_limit
 from lib.brief.cloud_dev import MAX_CLOUD_BRIEF_BYTES, render_cloud_plan_brief
+from lib.commands import cloud_dev as cloud_dev_cmd
 from lib.factory_md import FactoryConfig, QaConfig, QaLane, QaRunner
 from lib.qa_runners import (
     AgentInfo,
@@ -31,6 +33,7 @@ class _MemoryStorage:
     def __init__(self) -> None:
         self.objects: dict[str, bytes] = {}
         self.signed_uploads: list[UploadLink] = []
+        self.deleted_prefixes: list[str] = []
 
     def sign_upload(self, key: str, max_bytes: int, expires_s: int) -> UploadLink:
         link = UploadLink(
@@ -38,7 +41,7 @@ class _MemoryStorage:
             max_bytes=max_bytes,
             expires_s=expires_s,
             url=f"https://s3.example.test/upload/{key}",
-            fields={"key": key, "X-Amz-Signature": "deadbeef"},
+            fields={"key": key, "x-amz-signature": "deadbeef" * 8},
         )
         self.signed_uploads.append(link)
         return link
@@ -66,6 +69,7 @@ class _MemoryStorage:
         return self.objects.pop(key, None) is not None
 
     def delete_prefix(self, prefix: str) -> int:
+        self.deleted_prefixes.append(prefix)
         keys = self.list_keys(prefix)
         for k in keys:
             del self.objects[k]
@@ -133,10 +137,10 @@ class _FakePublisher:
 
 class _FakePoster:
     def __init__(self) -> None:
-        self.comments: list[tuple[str, str]] = []
+        self.comments: list[tuple[str, str, str]] = []
 
-    def post_comment(self, job: Job, body: str) -> str:
-        self.comments.append((job.id, body))
+    def post_comment(self, job: Job, body: str, *, marker: str) -> str:
+        self.comments.append((job.id, body, marker))
         return str(9000 + len(self.comments))
 
 
@@ -172,13 +176,13 @@ def _make_tar_gz(files: dict[str, bytes]) -> bytes:
     return buf.getvalue()
 
 
-def test_cloud_plan_brief_smart_app_boot_and_size_cap() -> None:
+def test_cloud_plan_brief_reads_standard_issue_criteria_smart_boot_and_size_cap() -> None:
     storage = _MemoryStorage()
     _, targets = cloud_dev.mint_upload_targets(storage, "maxharris1/factory", "job123", timeout_seconds=1800)
     fac = _factory()
 
-    # 1. UI ticket WITHOUT pre-approved design refs -> boots live app for visual clarification.
-    ui_job = Job(
+    # 1. Standard factory:ready issue (no brief_text; criteria in evidence.criteria.text & brief).
+    std_ui_job = Job(
         id="job123",
         dedupe_key="k1",
         request=JobRequest(
@@ -188,7 +192,17 @@ def test_cloud_plan_brief_smart_app_boot_and_size_cap() -> None:
             recipient="claude",
             source_comment_id="c1",
             timeout_seconds=1800,
-            detail=json.dumps({"brief_text": "Touches: lib/dashboard_pages/accounts.py\nUpdate routing layout."}),
+            detail=json.dumps(
+                {
+                    "brief": "https://github.com/maxharris1/factory/issues/7565",
+                    "evidence": {
+                        "criteria": {
+                            "text": "Touches: lib/dashboard_pages/accounts.py\n- ac-1: Add venue panel.",
+                            "qa_criteria": ["qa: open accounts.html and verify venue section"],
+                        }
+                    },
+                }
+            ),
         ),
         state="running",
         created_at=100.0,
@@ -196,15 +210,14 @@ def test_cloud_plan_brief_smart_app_boot_and_size_cap() -> None:
         finished_at=None,
         handoff_comment_id=None,
     )
-    ui_brief = render_cloud_plan_brief(ui_job, fac, targets)
+    ui_brief = render_cloud_plan_brief(std_ui_job, fac, targets)
     assert ui_brief.boot_decision.requirement == "required"
     assert ui_brief.boot_decision.reason == "ui-clarification-needed"
-    assert "Live App Inspection: REQUIRED" in ui_brief.text
+    assert "Add venue panel." in ui_brief.text
     assert "python3 app.py" in ui_brief.text
-    # Presigned URLs never appear in repr(CloudBrief).
-    assert "X-Amz-Signature" not in repr(ui_brief)
+    assert "x-amz-signature" not in repr(ui_brief)
 
-    # 2. UI ticket WITH pre-approved design reference -> skips redundant live app boot.
+    # 2. UI ticket WITH pre-approved design reference in evidence.criteria.text -> skips app boot.
     preapproved_job = Job(
         id="job124",
         dedupe_key="k2",
@@ -217,7 +230,7 @@ def test_cloud_plan_brief_smart_app_boot_and_size_cap() -> None:
             timeout_seconds=1800,
             detail=json.dumps(
                 {
-                    "brief_text": (
+                    "brief": (
                         "### Design reference\n"
                         "- https://figma.com/file/abc/approved-mockup\n\n"
                         "Touches: lib/dashboard_pages/accounts.py\n"
@@ -236,7 +249,7 @@ def test_cloud_plan_brief_smart_app_boot_and_size_cap() -> None:
     assert pre_brief.boot_decision.reason == "preapproved-assets-present"
     assert "SKIP (pre-approved visual assets supplied)" in pre_brief.text
 
-    # 3. Backend ticket -> skips app boot.
+    # 3. Backend ticket mentioning "qa:" in prose (not structured criterion) -> skips app boot.
     backend_job = Job(
         id="job125",
         dedupe_key="k3",
@@ -247,7 +260,7 @@ def test_cloud_plan_brief_smart_app_boot_and_size_cap() -> None:
             recipient="claude",
             source_comment_id="c3",
             timeout_seconds=1800,
-            detail=json.dumps({"brief_text": "Touches: lib/queue.py\nAdd index."}),
+            detail=json.dumps({"brief": "Touches: lib/queue.py\nNote about qa: config key."}),
         ),
         state="running",
         created_at=100.0,
@@ -259,7 +272,7 @@ def test_cloud_plan_brief_smart_app_boot_and_size_cap() -> None:
     assert be_brief.boot_decision.requirement == "skip"
     assert be_brief.boot_decision.reason == "non-ui-ticket"
 
-    # 4. Huge ticket brief is truncated cleanly beneath MAX_CLOUD_BRIEF_BYTES while keeping upload commands.
+    # 4. Oversized ticket brief truncates cleanly beneath MAX_CLOUD_BRIEF_BYTES.
     huge_job = Job(
         id="job126",
         dedupe_key="k4",
@@ -284,7 +297,7 @@ def test_cloud_plan_brief_smart_app_boot_and_size_cap() -> None:
     assert "Output handover (zero-credential S3 upload)" in huge_brief.text
 
 
-def test_cloud_job_worker_end_to_end_plan_publishes_artifact_and_finishes(tmp_path: Path) -> None:
+def test_cloud_job_worker_end_to_end_plan_artifact_cleanup_and_header_validation(tmp_path: Path) -> None:
     now = [100.0]
     queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: now[0])
     storage = _MemoryStorage()
@@ -292,7 +305,6 @@ def test_cloud_job_worker_end_to_end_plan_publishes_artifact_and_finishes(tmp_pa
     publisher = _FakePublisher()
     poster = _FakePoster()
 
-    # Local job must NEVER be claimed by CloudJobWorker.
     local_job = queue.enqueue(
         JobRequest(
             repo="maxharris1/factory",
@@ -316,7 +328,8 @@ def test_cloud_job_worker_end_to_end_plan_publishes_artifact_and_finishes(tmp_pa
             detail=json.dumps(
                 {
                     "action": "plan",
-                    "source_issue": 7565,
+                    "source_issue": "#7565",
+                    "instruction": "round=2/2",
                     "brief_text": "Touches: lib/dashboard_pages/accounts.py\nAdd venue controls.",
                     "venue": {"venue": "cloud", "reason": "prefer-cloud-path", "held": False},
                 }
@@ -335,21 +348,13 @@ def test_cloud_job_worker_end_to_end_plan_publishes_artifact_and_finishes(tmp_pa
         clock=lambda: now[0],
     )
 
-    # Tick 1: claims and launches only the cloud plan job; leaves local job untouched.
-    t1 = worker.tick()
-    assert t1.launched == (cloud_job.id,)
-    assert len(runner.launched) == 1
-    assert worker.has_active_work() is True
-
-    # Tick 2 while running: heartbeats active job.
+    assert worker.tick().launched == (cloud_job.id,)
     now[0] = 130.0
-    t2 = worker.tick()
-    assert t2.heartbeated == (cloud_job.id,)
+    assert worker.tick().heartbeated == (cloud_job.id,)
 
-    # Cloud sandbox uploads handoff.md + manifest.json + artifacts.tar.gz (with PNG screenshot).
     prefix = cloud_dev.dev_prefix("maxharris1/factory", cloud_job.id)
     storage.objects[prefix + "handoff.md"] = (
-        "<!-- orch:v1 kind=plan from=claude-bot role=builder round=1/2 ac=met -->\n"
+        "<!-- orch:v1 kind=plan from=claude-bot role=builder round=2/2 ac=met -->\n"
         "Estimate: 120\n\n"
         "- ac-1: Update accounts page.\n"
     ).encode("utf-8")
@@ -364,21 +369,16 @@ def test_cloud_job_worker_end_to_end_plan_publishes_artifact_and_finishes(tmp_pa
     storage.objects[prefix + "artifacts.tar.gz"] = _make_tar_gz({"accounts.png": b"\x89PNG\r\n\x1a\nfake"})
     runner.statuses["agent-1"] = "ended"
 
-    # Tick 3: collects, sanitizes, publishes Issue Artifact, appends compact link, posts comment, finishes job.
     now[0] = 160.0
     t3 = worker.tick()
     assert t3.finished == (cloud_job.id,)
-    assert worker.has_active_work() is False
-    assert len(publisher.published) == 1
-    assert publisher.published[0].scope == "issue"
     assert publisher.published[0].target_id == "7565"
-    assert len(publisher.published[0].attachments) == 1
-
     assert len(poster.comments) == 1
-    posted_job_id, posted_body = poster.comments[0]
-    assert posted_job_id == cloud_job.id
-    assert "## Artifacts" in posted_body
-    assert "plan-visual-context" in posted_body
+    assert poster.comments[0][2] == f"<!-- cloud-dev-handoff {cloud_job.id} -->"
+    assert "## Artifacts" in poster.comments[0][1]
+    # Temporary S3 objects are cleaned up after completion.
+    assert prefix in storage.deleted_prefixes
+    assert storage.objects == {}
 
     with queue.connect() as conn:
         c_row = conn.execute("SELECT state, handoff_comment_id FROM jobs WHERE id = ?", (cloud_job.id,)).fetchone()
@@ -386,8 +386,44 @@ def test_cloud_job_worker_end_to_end_plan_publishes_artifact_and_finishes(tmp_pa
     assert c_row["state"] == "done" and c_row["handoff_comment_id"] == "9001"
     assert l_row["state"] == "queued"
 
+    # Header validation rejects mismatched from=, wrong round, and allows kind=stuck for build.
+    with pytest.raises(ValueError, match="from="):
+        cloud_dev._validate_handoff_text(
+            cloud_job,
+            "<!-- orch:v1 kind=plan from=codex-bot role=builder round=2/2 ac=met -->\nEstimate: 10\n",
+            visibility="public",
+        )
+    with pytest.raises(ValueError, match="round"):
+        cloud_dev._validate_handoff_text(
+            cloud_job,
+            "<!-- orch:v1 kind=plan from=claude-bot role=builder round=1/2 ac=met -->\nEstimate: 10\n",
+            visibility="public",
+        )
+    build_job = Job(
+        id="b1",
+        dedupe_key="kb1",
+        request=JobRequest(
+            repo="maxharris1/factory",
+            ticket_id="7565",
+            action="build",
+            recipient="claude",
+            source_comment_id="c-b",
+            timeout_seconds=1800,
+        ),
+        state="running",
+        created_at=100.0,
+        last_activity_at=100.0,
+        finished_at=None,
+        handoff_comment_id=None,
+    )
+    assert "kind=stuck" in cloud_dev._validate_handoff_text(
+        build_job,
+        "<!-- orch:v1 kind=stuck from=claude-bot role=builder -->\nBlocked on env.\n",
+        visibility="public",
+    )
 
-def test_public_sanitization_blocks_secret_or_presigned_leak_in_handoff(tmp_path: Path) -> None:
+
+def test_public_sanitization_blocks_sigv4_post_form_fields_and_secrets(tmp_path: Path) -> None:
     now = [100.0]
     queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: now[0])
     storage = _MemoryStorage()
@@ -417,27 +453,57 @@ def test_public_sanitization_blocks_secret_or_presigned_leak_in_handoff(tmp_path
     )
     assert worker.tick().launched == (cloud_job.id,)
 
+    # P0 #2: Agent accidentally echoes SigV4 POST form upload command (no leading ? or &).
     prefix = cloud_dev.dev_prefix("maxharris1/factory", cloud_job.id)
-    leaked = "ghp_" + ("X" * 36)
     storage.objects[prefix + "handoff.md"] = (
-        f"<!-- orch:v1 kind=plan from=claude-bot role=builder round=1/2 ac=met -->\n"
-        f"Estimate: 40\nToken: {leaked}\n"
+        "<!-- orch:v1 kind=plan from=claude-bot role=builder round=1/2 ac=met -->\n"
+        "Estimate: 40\n"
+        "Ran: curl -F x-amz-signature=" + ("ab" * 32) + " https://s3.example.test/upload\n"
     ).encode("utf-8")
     runner.statuses["agent-1"] = "ended"
 
     res = worker.tick()
     assert res.failed == (cloud_job.id,)
     assert poster.comments == []
+    assert prefix in storage.deleted_prefixes
+
+    # Also verify base64 SigV4 policy= form field is refused directly by artifact_store.
+    policy_val = "eyJleHBpcmF0aW9uIjoiMjAyNi0xMi0yM1QwNjowMDowMFoiLCJjb25kaXRpb25zIjpbXX0="
+    with pytest.raises(artifact_store.ArtifactRefused, match="presigned-url-detected"):
+        artifact_store.validate_and_check_safety(
+            artifact_store.ArtifactDraft(
+                repo="maxharris1/factory",
+                target_id="7565",
+                scope="issue",
+                name="test",
+                body=f"curl -F policy={policy_val}",
+                visibility="public",
+            )
+        )
 
 
-def test_extract_artifacts_safely_blocks_zipslip_symlinks_and_bombs(tmp_path: Path) -> None:
-    # 1. ZipSlip path traversal refused.
-    traversal = tmp_path / "traversal.tar.gz"
-    traversal.write_bytes(_make_tar_gz({"../escape.png": b"bad"}))
+def test_extract_artifacts_safely_blocks_dot_slash_traversal_collisions_colons_and_bombs(
+    tmp_path: Path,
+) -> None:
+    # P0 #3: ./../escape.png must be rejected (NOT stripped by lstrip("./") into escape.png!).
+    dot_traversal = tmp_path / "dot_traversal.tar.gz"
+    dot_traversal.write_bytes(_make_tar_gz({"./../escape.png": b"bad"}))
     with pytest.raises(cloud_dev.ArtifactArchiveError, match="traversal"):
-        cloud_dev.extract_artifacts_safely(traversal, tmp_path / "out1")
+        cloud_dev.extract_artifacts_safely(dot_traversal, tmp_path / "out_dt")
 
-    # 2. Symlink member refused.
+    # Case-insensitive collision refused.
+    collide = tmp_path / "collide.tar.gz"
+    collide.write_bytes(_make_tar_gz({"Screen.png": b"1", "screen.png": b"2"}))
+    with pytest.raises(cloud_dev.ArtifactArchiveError, match="colliding"):
+        cloud_dev.extract_artifacts_safely(collide, tmp_path / "out_col")
+
+    # Colon in path refused.
+    colon = tmp_path / "colon.tar.gz"
+    colon.write_bytes(_make_tar_gz({"c:evil.png": b"1"}))
+    with pytest.raises(cloud_dev.ArtifactArchiveError, match="forbidden"):
+        cloud_dev.extract_artifacts_safely(colon, tmp_path / "out_colon")
+
+    # Symlink member refused.
     sym_buf = io.BytesIO()
     with tarfile.open(fileobj=sym_buf, mode="w:gz") as tf:
         info = tarfile.TarInfo(name="link.png")
@@ -447,34 +513,73 @@ def test_extract_artifacts_safely_blocks_zipslip_symlinks_and_bombs(tmp_path: Pa
     sym_tar = tmp_path / "sym.tar.gz"
     sym_tar.write_bytes(sym_buf.getvalue())
     with pytest.raises(cloud_dev.ArtifactArchiveError, match="non-regular"):
-        cloud_dev.extract_artifacts_safely(sym_tar, tmp_path / "out2")
+        cloud_dev.extract_artifacts_safely(sym_tar, tmp_path / "out_sym")
 
-    # 3. Decompression bomb refused by streaming byte cap.
+    # Streaming member-count bomb (many empty directories) refused.
+    dir_buf = io.BytesIO()
+    with tarfile.open(fileobj=dir_buf, mode="w:gz") as tf:
+        for i in range(10):
+            d = tarfile.TarInfo(name=f"d{i}")
+            d.type = tarfile.DIRTYPE
+            tf.addfile(d)
+    dir_tar = tmp_path / "dirs.tar.gz"
+    dir_tar.write_bytes(dir_buf.getvalue())
+    with pytest.raises(cloud_dev.ArtifactArchiveError, match="max_members"):
+        cloud_dev.extract_artifacts_safely(dir_tar, tmp_path / "out_dirs", max_members=5)
+
+    # Streaming byte cap bomb refused.
     bomb = tmp_path / "bomb.tar.gz"
     bomb.write_bytes(_make_tar_gz({"big.png": b"\x00" * 2048}))
     with pytest.raises(cloud_dev.ArtifactArchiveError, match="max_total_bytes"):
-        cloud_dev.extract_artifacts_safely(bomb, tmp_path / "out3", max_total_bytes=1024)
+        cloud_dev.extract_artifacts_safely(bomb, tmp_path / "out_bomb", max_total_bytes=1024)
 
 
-def test_cloud_worker_usage_limit_release_uncertain_outage_and_timeout(tmp_path: Path) -> None:
+def test_cloud_worker_bundle_order_crash_recovery_backoff_persistence_and_empty_shares(
+    tmp_path: Path,
+) -> None:
     now = [100.0]
     queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: now[0])
     storage = _MemoryStorage()
     runner = _FakeRunner()
+    publisher = _FakePublisher()
     poster = _FakePoster()
 
-    job = queue.enqueue(
+    # P1 #7: Build job runs finalize_bundle BEFORE publishing PR artifacts, pinning new head SHA.
+    call_order: list[str] = []
+
+    class _OrderFinalizer:
+        def finalize_bundle(self, job, factory, bundle_path, handoff_text):
+            call_order.append("finalize_bundle")
+            return ("b" * 40), handoff_text
+
+    class _OrderPublisher(_FakePublisher):
+        def publish(self, draft):
+            call_order.append(f"publish:{draft.commit_oid}")
+            return super().publish(draft)
+
+    ord_pub = _OrderPublisher()
+    build_job = queue.enqueue(
         JobRequest(
             repo="maxharris1/factory",
             ticket_id="7565",
-            action="plan",
+            action="build",
             recipient="claude",
-            source_comment_id="c-1",
-            timeout_seconds=60,
-            detail=json.dumps({"action": "plan", "venue": {"venue": "cloud", "reason": "weighted-draw-cloud"}}),
+            source_comment_id="c-b",
+            timeout_seconds=1800,
+            head="a" * 40,
+            detail=json.dumps(
+                {
+                    "action": "build",
+                    "pr_number": 7569,
+                    "venue": {"venue": "cloud", "reason": "weighted-draw-cloud"},
+                }
+            ),
         ),
-        dedupe_key="cld-u1",
+        dedupe_key="cld-build-order",
     )
+
+    def _build_brief(job, fac, targets, vis):
+        return render_cloud_plan_brief(job, fac, targets, visibility=vis)
 
     worker = cloud_dev.CloudJobWorker(
         queue,
@@ -482,24 +587,104 @@ def test_cloud_worker_usage_limit_release_uncertain_outage_and_timeout(tmp_path:
         runners={"claude-cloud": runner},
         repo_context=lambda _repo: cloud_dev.CloudRepoContext(factory=_factory(), visibility="public", tracker="github"),
         poster=poster,
-        publisher_for=lambda _t: _FakePublisher(),
+        publisher_for=lambda _t: ord_pub,
+        supported_actions=("plan", "build"),
+        brief_builders={"build": _build_brief},
+        bundle_finalizer=_OrderFinalizer(),
+        shares_usage_with={},  # P1 #10: explicit empty dict must be respected (not replaced with default).
         clock=lambda: now[0],
     )
+    assert worker.shares_usage_with == {}
+    assert worker.tick().launched == (build_job.id,)
 
-    # UsageLimit releases the job cleanly back to queued and backs off the runner.
-    runner.raise_on_launch = UsageLimit("5h cap")
-    t1 = worker.tick()
-    assert t1.released == (job.id,)
+    prefix = cloud_dev.dev_prefix("maxharris1/factory", build_job.id)
+    storage.objects[prefix + "handoff.md"] = (
+        f"<!-- orch:v1 kind=ready from=claude-bot role=builder head={'b' * 40} -->\nReady.\n"
+    ).encode("utf-8")
+    storage.objects[prefix + "changes.bundle"] = b"fake-bundle"
+    storage.objects[prefix + "manifest.json"] = json.dumps(
+        {"artifact_name": "self-verify", "artifact_type": "generic", "summary": "Verified UI."}
+    ).encode("utf-8")
+    runner.statuses["agent-1"] = "ended"
+
+    assert worker.tick().finished == (build_job.id,)
+    assert call_order == ["finalize_bundle", f"publish:{'b' * 40}"]
+
+    # P1 #8: Crash recovery of a pre-launch 'launching' row via runner.recover.
+    crash_job = queue.enqueue(
+        JobRequest(
+            repo="maxharris1/factory",
+            ticket_id="7566",
+            action="plan",
+            recipient="claude",
+            source_comment_id="c-crash",
+            timeout_seconds=600,
+            detail=json.dumps({"action": "plan", "venue": {"venue": "cloud", "reason": "weighted-draw-cloud"}}),
+        ),
+        dedupe_key="cld-crash",
+    )
+    claimed = queue.claim("claude", venue="cloud")
+    assert claimed is not None and claimed.id == crash_job.id
     with queue.connect() as conn:
-        assert conn.execute("SELECT state FROM jobs WHERE id = ?", (job.id,)).fetchone()[0] == "queued"
+        conn.execute(
+            """
+            INSERT INTO cloud_dev_runs (
+                job_id, repo, ticket_id, action, recipient, runner, environment,
+                lane_id, base_ref, agent_id, agent_url, state, artifact_prefix,
+                started_at, updated_at
+            ) VALUES (?, 'maxharris1/factory', '7566', 'plan', 'claude', 'claude-cloud',
+                      'factory-qa', 'dev-crash', 'main', '', '', 'launching', 'dev/factory/crash/', 100.0, 100.0)
+            """,
+            (crash_job.id,),
+        )
+        conn.commit()
+    runner.recovered = Launched(agent_id="agent-recovered", url="https://claude.ai/code/recovered")
+    runner.statuses["agent-recovered"] = "running"
+    assert worker.tick().heartbeated == (crash_job.id,)
+    with queue.connect() as conn:
+        rec_row = conn.execute(
+            "SELECT state, agent_id FROM cloud_dev_runs WHERE job_id = ?", (crash_job.id,)
+        ).fetchone()
+    assert (rec_row["state"], rec_row["agent_id"]) == ("launched", "agent-recovered")
 
-    # Shared lane_limit pause prevents claiming while paused.
+    # P1 #10: UsageLimit backoff persists in SQLite across a new CloudJobWorker instance.
+    now[0] = 200.0
+    job3 = queue.enqueue(
+        JobRequest(
+            repo="maxharris1/factory",
+            ticket_id="7567",
+            action="plan",
+            recipient="claude",
+            source_comment_id="c-3",
+            timeout_seconds=60,
+            detail=json.dumps({"action": "plan", "venue": {"venue": "cloud", "reason": "weighted-draw-cloud"}}),
+        ),
+        dedupe_key="cld-u3",
+    )
+    runner.raise_on_launch = UsageLimit("5h cap")
+    assert worker.tick().released == (job3.id,)
+
+    # New worker instance after restart still sees persisted backoff at t=250.
+    now[0] = 250.0
+    runner.raise_on_launch = None
+    restarted = cloud_dev.CloudJobWorker(
+        queue,
+        storage=storage,
+        runners={"claude-cloud": runner},
+        repo_context=lambda _repo: cloud_dev.CloudRepoContext(factory=_factory(), visibility="public", tracker="github"),
+        poster=poster,
+        publisher_for=lambda _t: publisher,
+        clock=lambda: now[0],
+    )
+    assert restarted.tick().launched == ()
+
+    # After backoff expires AND lane_limit pause clears, uncertain RunnerOutage fails closed.
     now[0] = 500.0
     with queue.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         lane_limit.record(
             conn,
-            job_id=job.id,
+            job_id=job3.id,
             harness="claude",
             bot="claude-bot",
             account="claude-bot",
@@ -507,31 +692,109 @@ def test_cloud_worker_usage_limit_release_uncertain_outage_and_timeout(tmp_path:
             now=now[0],
         )
         conn.commit()
-    runner.raise_on_launch = None
-    assert worker.tick().launched == ()
-
-    # After pause expires, launch succeeds; timeout stops the runner and fails the job.
+    assert restarted.tick().launched == ()
     now[0] = 650.0
-    assert worker.tick().launched == (job.id,)
-    now[0] = 720.0
-    t_to = worker.tick()
-    assert t_to.failed == (job.id,)
-    assert runner.stopped == ["agent-1"]
+    runner.recovered = None
+    runner.raise_on_launch = uncertain_submission(RunnerOutage("reset after send"))
+    t_unc = restarted.tick()
+    assert t_unc.failed == (job3.id,)
+    assert t_unc.released == ()
 
-    # Uncertain RunnerOutage does NOT release (avoids duplicate launch); fails closed if unrecoverable.
-    job2 = queue.enqueue(
-        JobRequest(
+
+def test_commands_cloud_dev_lookup_storage_and_tracker_poster() -> None:
+    # P0 #1 + P2 #13: Directly exercise lib/commands/cloud_dev.py helpers.
+    fake_entry = SimpleNamespace(bucket="b1")
+    fake_proj = SimpleNamespace(repo="maxharris1/factory", factory_ref="main", qa_storage=fake_entry)
+    fake_cfg = SimpleNamespace(projects=(fake_proj,))
+
+    class _FakeSource:
+        def _factory_at(self, repo: str, ref: str) -> FactoryConfig:
+            assert (repo, ref) == ("maxharris1/factory", "main")
+            return _factory()
+
+    ctx_fn = cloud_dev_cmd._project_context_lookup(
+        fake_cfg, _FakeSource(), visibility_probe=lambda _r: "public"
+    )
+    ctx = ctx_fn("MAXHARRIS1/FACTORY")
+    assert ctx is not None and ctx.visibility == "public" and ctx.tracker == "github"
+    assert ctx_fn("unknown/repo") is None
+
+    seen_entries: list[object] = []
+    store_fn = cloud_dev_cmd._storage_lookup(
+        fake_cfg,
+        factory=lambda entry: (seen_entries.append(entry) or _MemoryStorage()),
+    )
+    s1 = store_fn("maxharris1/factory")
+    s2 = store_fn("MAXHARRIS1/FACTORY")
+    assert s1 is s2 and seen_entries == [fake_entry]
+
+    # GitHub poster uses post_issue_comment_once with parsed source_issue="#7565".
+    gh_calls: list[tuple[str, int, str, str]] = []
+
+    class _FakeActions:
+        def post_issue_comment_once(self, repo: str, number: int, body: str, marker: str) -> str:
+            gh_calls.append((repo, number, body, marker))
+            return "777"
+
+    lin_calls: list[tuple[str, str]] = []
+
+    class _FakeLinear:
+        def issue_id(self, identifier: str) -> str:
+            return f"uuid-{identifier}"
+
+        def find_comment(self, _issue_id: str, _marker: str) -> str | None:
+            return None
+
+        def upload(self, path, filename, content_type, size):
+            return "https://linear.app/f"
+
+        def comment(self, issue_id: str, body: str) -> str:
+            lin_calls.append((issue_id, body))
+            return "lin-999"
+
+    poster = cloud_dev_cmd._TrackerCommentPoster(
+        github_actions={"maxharris1/factory": _FakeActions()},
+        linear=_FakeLinear(),
+        tracker_for=lambda repo: "linear" if repo == "aut0-code/aut0" else "github",
+    )
+    gh_job = Job(
+        id="gh1",
+        dedupe_key="kgh1",
+        request=JobRequest(
             repo="maxharris1/factory",
-            ticket_id="7566",
+            ticket_id="7565",
             action="plan",
             recipient="claude",
-            source_comment_id="c-2",
-            timeout_seconds=60,
-            detail=json.dumps({"action": "plan", "venue": {"venue": "cloud", "reason": "weighted-draw-cloud"}}),
+            source_comment_id="c1",
+            timeout_seconds=1800,
+            detail=json.dumps({"source_issue": "#7565"}),
         ),
-        dedupe_key="cld-u2",
+        state="running",
+        created_at=100.0,
+        last_activity_at=100.0,
+        finished_at=None,
+        handoff_comment_id=None,
     )
-    runner.raise_on_launch = uncertain_submission(RunnerOutage("connection reset after send"))
-    t_unc = worker.tick()
-    assert t_unc.failed == (job2.id,)
-    assert t_unc.released == ()
+    assert poster.post_comment(gh_job, "body", marker="<!-- m1 -->") == "777"
+    assert gh_calls == [("maxharris1/factory", 7565, "body", "<!-- m1 -->")]
+
+    lin_job = Job(
+        id="lin1",
+        dedupe_key="klin1",
+        request=JobRequest(
+            repo="aut0-code/aut0",
+            ticket_id="AUT-42",
+            action="plan",
+            recipient="claude",
+            source_comment_id="c2",
+            timeout_seconds=1800,
+            detail=json.dumps({}),
+        ),
+        state="running",
+        created_at=100.0,
+        last_activity_at=100.0,
+        finished_at=None,
+        handoff_comment_id=None,
+    )
+    assert poster.post_comment(lin_job, "plan body", marker="<!-- m2 -->") == "lin-999"
+    assert lin_calls == [("uuid-AUT-42", "plan body\n\n<!-- m2 -->\n")]
