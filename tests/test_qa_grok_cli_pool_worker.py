@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+import traceback
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -12,6 +13,9 @@ from typing import Any
 
 import pytest
 
+from lib import lane_limit
+from lib.commands import qa as qa_command
+from lib.machines_yml import Account, Device, MachinesConfig
 from lib.qa_runners import (
     AgentInfo, Lane, Launched, LaunchFailed, RunnerOutage, grok_cli, grok_cli_lifecycle, grok_cli_send,
     submission_uncertain,
@@ -36,6 +40,7 @@ from lib.qa_runners.grok_cli_plan import CheckoutSpec
 from lib.qa_runners.grok_cli_records import AttemptBinding, SyntheticRunBinding, TrustedProfile
 from lib.qa_runners.grok_cli_send import GrokCliSender
 from lib.qa_runners.pool import AccountState
+from lib.queue import JobRequest
 from tests.test_qa_grok_cli_accounts import (
     _SIGNED_OUT, PIN, TARGET, Evidence, _accounts, _candidate, _digest, _reader, _select, pair as pair,
 )
@@ -48,10 +53,10 @@ from tests.test_qa_grok_cli_send import (
     _config, _FakeCli, fake_cli as fake_cli, git_calls as git_calls, work_root as work_root,
 )
 from tests.test_qa_grok_cli_worker import (
-    _BILLING, _CLOUD_REPLY, _COLLECTION, _LIVE_HELP, _PROTECTION, _READY_FP, _READY_STATUS, _REVISION, _SEND_REPLY,
-    _SIGNED_IN, _CloudWorker, _bound_bundle, _bound_plan, _cli_calls, _diagnosis, _receipt_state, _receipts,
-    _record_2_0_25, _replace_slot, _synthetic_reads, cloud_worker as cloud_worker, no_rest as no_rest, ready as ready,
-    transport as transport,
+    _BILLING, _CLOUD_REPLY, _COLLECTION, _LIVE_HELP, _PROTECTION, _READY_FP, _READY_STATUS, _REMOVALS, _REVISION,
+    _SEND_REPLY, _SIGNED_IN, _CloudWorker, _TrustedHost, _bound_bundle, _bound_plan, _cli_calls, _diagnosis, _hold,
+    _receipt_state, _receipts, _record_2_0_25, _replace_slot, _synthetic_reads, cloud_worker as cloud_worker,
+    host as host, no_rest as no_rest, ready as ready, transport as transport,
 )
 
 B, C = "personal-b", "personal-c"
@@ -578,14 +583,17 @@ class _Owners:
         assert key == self.key(binding.account)
         return _synthetic_reads(binding, self.remote_status)
 
-    def runner(self, **changes: Any) -> CursorCloudRunner:
+    def source_fields(self, **changes: Any) -> dict[str, Any]:
         fields = {
             "lifecycle": None, "read_status": self.read_status, "clock": lambda: self.now,
             "attempts": self.attempts.get if self.attempts else None, "read_synthetic": self.read_synthetic, **changes,
         }
         if "lifecycles" not in fields:
             fields["lifecycles"] = {account: self.lifecycle(account) for account in self.accounts}
-        return self.worker.runner(self.opt_in, **fields)
+        return fields
+
+    def runner(self, **changes: Any) -> CursorCloudRunner:
+        return self.worker.runner(self.opt_in, **self.source_fields(**changes))
 
     def transport(self) -> GrokCliTransport:
         transport = self.runner()._personal_cli
@@ -1600,3 +1608,276 @@ def test_lifecycle_without_saved_state_does_not_own_a_run_from_another_profile(o
     assert transport is not None
     with pytest.raises(RunnerOutage, match="^grok-transport-invalid-binding$"):
         transport.owns(AGENT)
+
+
+PAIR = (B, ACCOUNT)
+
+
+class _PairWorker:
+    def __init__(self, owners: _Owners, host: _TrustedHost) -> None:
+        self.owners, self.host, self.lane = owners, host, owners.pool.lane
+        self.candidates = {item.account: item for item in owners.opt_in.candidates}
+        owners.accounts = PAIR
+        self.offer(*PAIR)
+        self.declare()
+
+    def offer(self, *accounts: str) -> None:
+        """Equal live load leaves the first offered account preferred."""
+        self.opt_in = replace(
+            self.owners.pool.qualified(*accounts), candidates=tuple(self.candidates[name] for name in accounts)
+        )
+
+    def change(self, **fields: Any) -> None:
+        self.opt_in = replace(self.opt_in, **fields)
+
+    def declare(self, *paused: str, signed_out: tuple[str, ...] = (), known: tuple[str, ...] = PAIR) -> None:
+        device = Device("pc", 4, {"cursor": "cursor-bot"}, accounts={"cursor": "builder-login"}, home="/nonexistent")
+        self.host.machines = MachinesConfig(devices=(device,), orch_host="pc", accounts=(
+            Account("builder-login", "cursor"),
+            *(Account(name, "cursor", paused=name in paused,
+                      signed_in_on=frozenset() if name in signed_out else frozenset({"pc"})) for name in known),
+        ))
+
+    def exhaust(self, account: str) -> None:
+        job = self.host.queue.enqueue(JobRequest("acme/app", "9", "build", "cursor", "go-9", 60), dedupe_key="b:9").id
+        with self.host.queue.connect() as connection:
+            lane_limit.record(
+                connection, job_id=job, harness="cursor", bot="cursor-bot", account=account,
+                limit=lane_limit.UsageLimit(int(NOW) + 600), now=NOW,
+            )
+
+    def restart(self) -> CursorCloudRunner:
+        source = self.owners.worker.source(self.opt_in, **self.owners.source_fields())
+        return self.host._started(lambda: qa_command.run_trusted_qa_worker(self.host.argv, personal_cli=source))
+
+    def sent_by(self, lane: Lane | None = None) -> str:
+        """Launch on a restarted worker and return the one account that the send, receipt and run state name."""
+        lane, before = lane or self.lane, self.owners.sends()
+        reply = {"id": f"bc-{lane.lane_id}", "url": URL}
+        self.owners.worker.cli.configure({"help": _LIVE_HELP, "stdout": json.dumps(reply)})
+        launched = self.restart().launch(lane)
+        assert launched == Launched(reply["id"], URL) and launched.adopted is False
+        assert self.restart().launch(lane).adopted is True
+        [sent] = self.owners.worker.cli.invocations()[before:]
+        [account] = [name for name in PAIR if self.owners.home(name) == sent["env"]["HOME"]]
+        bindings = [json.loads(path.read_bytes())["binding"] for path in _receipts(self.owners.worker.cli_root)]
+        assert [item["account"] for item in bindings if item["lane_id"] == lane.lane_id] == [account]
+        assert [name for name in PAIR if self.owners.lifecycle(name).load_state(reply["id"])] == [account]
+        return account
+
+    def refuses(self, code: str, lane: Lane | None = None) -> str:
+        """Expect a refusal before any CLI call or receipt, and return its traceback and transport status."""
+        def effects() -> tuple[object, ...]:
+            return _cli_calls(self.owners.worker.cli), _receipts(self.owners.worker.cli_root)
+
+        runner, before = self.restart(), effects()
+        with pytest.raises(RunnerOutage, match=f"^grok-transport-{code}$") as info:
+            runner.launch(lane or self.lane)
+        assert not submission_uncertain(info.value) and effects() == before
+        return "".join(traceback.format_exception(info.value)) + repr(runner.transport_status(lane or self.lane))
+
+
+@pytest.fixture
+def duo(owners: _Owners, host: _TrustedHost) -> _PairWorker:
+    return _PairWorker(owners, host)
+
+
+@pytest.mark.parametrize(("first", "other"), [PAIR, PAIR[::-1]])
+def test_pair_worker_sends_a_fresh_lane_on_either_subscription(duo: _PairWorker, first: str, other: str) -> None:
+    duo.offer(first, other)
+    assert duo.sent_by() == first
+    duo.declare(first)
+    assert duo.sent_by(replace(duo.lane, lane_id="lane-next")) == other
+
+
+def _unbind_second_project(duo: _PairWorker) -> None:
+    bindings, login = _bindings_of_b(duo.owners)
+    bindings[login] = [item for item in bindings[login] if item.scope_digest != _digest(
+        duo.candidates[B].proof, repo=REPO_2
+    )]
+
+
+@pytest.mark.parametrize(("b_has_bundle", "unqualify", "code"), [
+    pytest.param(False, lambda duo: None, "scope-mismatch", id="no-project-proof"),
+    pytest.param(True, _unbind_second_project, "proof-mismatch", id="login-not-bound-to-project"),
+])
+def test_pair_login_eligible_for_one_project_is_not_used_for_another(
+    duo: _PairWorker, second: Any, git_fixture: CheckoutSpec, b_has_bundle: bool,
+    unqualify: Callable[[_PairWorker], None], code: str,
+) -> None:
+    lane, head, _ = second
+    bundles = duo.owners.pool.bundles
+    duo.change(
+        checkout=None, checkouts={REPO_1: git_fixture, REPO_2: head},
+        proof_bundles=(bundles[B], bundles[ACCOUNT], _bundle(ACCOUNT, head), *([_bundle(B, head)] * b_has_bundle)),
+    )
+    unqualify(duo)
+    assert duo.sent_by() == B
+    assert duo.sent_by(lane) == ACCOUNT
+
+    duo.change(candidates=(duo.candidates[B],))
+    duo.refuses(code, replace(lane, lane_id="lane-second-next"))
+    assert duo.sent_by(replace(duo.lane, lane_id="lane-next")) == B
+
+
+def _rebill(duo: _PairWorker, account: str, **changes: Any) -> None:
+    bundles = duo.owners.pool.bundles
+    [other] = [name for name in PAIR if name != account]
+    duo.change(proof_bundles=(_replace_slot(bundles[account], "billing", **changes), bundles[other]))
+
+
+def _allow_paid_credits(duo: _PairWorker, account: str) -> None:
+    candidate = replace(duo.candidates[account], proof=_proof(account=account, paid_credits_blocked=False))
+    evidence: Any = duo.opt_in.evidence
+    evidence.enroll(candidate, f"login-{account}")
+    duo.candidates[account] = candidate
+    duo.change(candidates=tuple(duo.candidates[item.account] for item in duo.opt_in.candidates))
+
+
+def _forget_login(duo: _PairWorker, account: str) -> None:
+    evidence: Any = duo.opt_in.evidence
+    del evidence.logins[duo.owners.key(account)]
+
+
+@pytest.mark.parametrize("account", PAIR)
+@pytest.mark.parametrize(("disqualify", "code"), [
+    pytest.param(lambda duo, name: duo.declare(name), "paused", id="held"),
+    pytest.param(lambda duo, name: duo.declare(known=tuple({*PAIR} - {name})), "paused", id="undeclared"),
+    pytest.param(lambda duo, name: duo.declare(signed_out=(name,)), "signed-out", id="signed-out"),
+    pytest.param(lambda duo, name: duo.exhaust(name), "exhausted", id="exhausted"),
+    pytest.param(lambda duo, name: _rebill(duo, name, new_charges=1), "billing-not-settled-zero", id="billed"),
+    pytest.param(lambda duo, name: _rebill(duo, name, recorded_at=NOW - 101), "stale-proof", id="stale-proof"),
+    pytest.param(_allow_paid_credits, "spend-unprotected", id="paid-credits"),
+    pytest.param(_forget_login, "unbound", id="unverified-login"),
+])
+def test_pair_never_picks_a_held_or_unqualified_subscription(
+    duo: _PairWorker, disqualify: Callable[[_PairWorker, str], None], code: str, account: str
+) -> None:
+    [sibling] = [name for name in PAIR if name != account]
+    duo.offer(account, sibling)
+    disqualify(duo, account)
+    both = duo.opt_in
+    duo.change(candidates=(duo.candidates[account],))
+    duo.refuses(code)
+    duo.opt_in = both
+    assert duo.sent_by() == sibling
+
+
+@pytest.mark.parametrize(("change", "next_sender"), [
+    pytest.param(lambda duo: _enroll_b(duo.owners, "new-login"), B, id="new-login"),
+    pytest.param(lambda duo: _two_logins(duo.owners), ACCOUNT, id="two-logins"),
+    pytest.param(lambda duo: _drop_account(duo.owners), ACCOUNT, id="account-removed"),
+    pytest.param(lambda duo: _swap_home(duo.owners), ACCOUNT, id="new-profile"),
+    pytest.param(lambda duo: duo.owners.logins.update({B: _NOT_SIGNED_IN}), ACCOUNT, id="cli-signed-out"),
+    pytest.param(lambda duo: None, None, id="unchanged"),
+])
+def test_pair_rechecks_the_binding_before_send_without_moving_to_the_sibling(
+    duo: _PairWorker, change: Callable[[_PairWorker], None], next_sender: str | None
+) -> None:
+    runner = duo.restart()
+    launched = _hold(duo.owners.worker, lambda: runner.launch(duo.lane), lambda: change(duo))
+    if next_sender is None:
+        assert launched.result().adopted is False and duo.owners.receipt()["binding"]["account"] == B
+        return
+    with pytest.raises(RunnerOutage, match="^grok-transport-plan-drift$") as info:
+        launched.result()
+    assert not submission_uncertain(info.value)
+    assert duo.owners.sends() == 0 and _receipts(duo.owners.worker.cli_root) == [] and duo.owners.states() == {}
+    assert duo.sent_by() == next_sender
+
+
+@pytest.mark.parametrize(("gate", "remove", "code"), _REMOVALS, ids=[gate for gate, _, _ in _REMOVALS])
+def test_pair_keeps_every_single_account_requirement(duo: _PairWorker, gate: str, remove: Any, code: str) -> None:
+    bundles, own_proof = duo.owners.pool.bundles, code == "missing-proof"
+    duo.change(proof_bundle=bundles[B], proof_bundles=(), candidates=(duo.candidates[B],))
+    lane, opt_in = remove(duo.lane, duo.opt_in)
+    duo.opt_in = opt_in
+    duo.refuses(code, lane)
+    duo.change(proof_bundles=(bundles[ACCOUNT],), candidates=tuple(duo.candidates[name] for name in PAIR))
+    if own_proof:
+        assert duo.sent_by(lane) == ACCOUNT
+    else:
+        duo.refuses(code, lane)
+
+
+IDENTITY = ("private-7584@example.test", "user_private7584")
+
+
+def _whoami(status: object, active: object, code: int = 0) -> tuple[int, bytes]:
+    fields = {"status": status, "isAuthenticated": active, "account": B, "email": IDENTITY[0], "userId": IDENTITY[1]}
+    return code, json.dumps({key: value for key, value in fields.items() if value is not None}).encode()
+
+
+def _assert_private(duo: _PairWorker, printed: str) -> None:
+    saved = {path: path.read_bytes() for path in duo.owners.tmp_path.rglob("*") if path.is_file()}
+    assert {duo.host.db, *_receipts(duo.owners.worker.cli_root)} <= saved.keys()
+    for marker in IDENTITY:
+        assert marker not in printed
+        assert [path for path, data in saved.items() if marker.encode() in data] == []
+
+
+@pytest.mark.parametrize(("reply", "code"), [
+    pytest.param(_whoami("unauthenticated", False), "signed-out", id="exit-0-unauthenticated"),
+    pytest.param(None, "missing-state", id="missing-reply"),
+    pytest.param((0, b""), "missing-state", id="missing-output"),
+    pytest.param(_whoami(None, None), "missing-state", id="missing-both-fields"),
+    pytest.param(_whoami(None, True), "missing-state", id="missing-status"),
+    pytest.param(_whoami("authenticated", None), "missing-state", id="missing-flag"),
+    pytest.param((0, " ".join(IDENTITY).encode()), "missing-state", id="malformed-text"),
+    pytest.param((0, _whoami("authenticated", True)[1][:-1]), "missing-state", id="malformed-truncated"),
+    pytest.param((0, b"[" + _whoami("authenticated", True)[1] + b"]"), "missing-state", id="malformed-list"),
+    pytest.param((0, _whoami("authenticated", True)[1] + b"\xff"), "missing-state", id="malformed-encoding"),
+    pytest.param(_whoami("authenticated", "true"), "missing-state", id="malformed-flag"),
+    pytest.param(_whoami("authenticated", False), "missing-state", id="contradictory-flag"),
+    pytest.param(_whoami("unauthenticated", True), "missing-state", id="contradictory-status"),
+    pytest.param(_whoami("authenticated", True, code=1), "missing-state", id="contradictory-exit"),
+    pytest.param(
+        (0, _whoami("authenticated", False)[1][:-1] + b', "isAuthenticated": true}'), "missing-state",
+        id="contradictory-repeated-flag",
+    ),
+])
+def test_auth_matrix_excludes_only_the_unverified_login_and_keeps_it_private(
+    duo: _PairWorker, reply: Any, code: str, capfd: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    duo.owners.logins[B] = reply
+    duo.change(candidates=(duo.candidates[B],))
+    printed = duo.refuses(code)
+    duo.offer(*PAIR)
+    assert duo.sent_by() == ACCOUNT
+    duo.owners.logins[B] = _SIGNED_IN
+    assert duo.sent_by(replace(duo.lane, lane_id="lane-next")) == B
+    _assert_private(duo, printed + "".join(capfd.readouterr()) + caplog.text)
+
+
+@pytest.mark.parametrize(("change", "code", "pair_code"), [
+    pytest.param(lambda duo: _forget_login(duo, B), "unbound", None, id="identity-unverified"),
+    pytest.param(lambda duo: _drop_account(duo.owners), "changed-sign-in", None, id="identity-without-account"),
+    pytest.param(
+        lambda duo: _reassign_account(duo.owners), "swapped-profile", "no-eligible-candidate",
+        id="identity-of-the-sibling",
+    ),
+    pytest.param(lambda duo: _allow_paid_credits(duo, B), "spend-unprotected", None, id="spend-unprotected"),
+    pytest.param(
+        lambda duo: duo.change(proof_bundles=(duo.owners.pool.bundles[ACCOUNT],)), "scope-mismatch", None,
+        id="no-launch-proof",
+    ),
+    pytest.param(lambda duo: duo.declare(B), "paused", None, id="held-by-the-host"),
+    pytest.param(
+        lambda duo: duo.owners.worker.switch("off"), "opt-in-disabled", "opt-in-disabled", id="launches-off",
+    ),
+])
+def test_auth_matrix_positive_flag_alone_grants_nothing(
+    duo: _PairWorker, change: Callable[[_PairWorker], None], code: str, pair_code: str | None,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    duo.owners.logins = dict.fromkeys(EVERYONE, _whoami("authenticated", True))
+    change(duo)
+    both = duo.opt_in
+    duo.change(candidates=(duo.candidates[B],))
+    printed = duo.refuses(code)
+    duo.opt_in = both
+    if pair_code is None:
+        assert duo.sent_by() == ACCOUNT
+    else:
+        printed += duo.refuses(pair_code)
+    _assert_private(duo, printed + "".join(capfd.readouterr()))
