@@ -949,3 +949,30 @@ def test_dispatcher_base_checkout_uses_distinct_checkout(tmp_path, rig, cloud_wo
     ]
     assert lab.header()["result"] == "FAIL" and lab.header()["cause"] == "product"
     assert not lab.logs
+
+
+@pytest.mark.parametrize("with_control", [True, False], ids=["control", "bundle"])
+def test_static_status_includes_a_base_when_only_it_is_eligible(unpublished, with_control):
+    rig = unpublished
+    rig.opt_b, rig.lane_b = rig.opt_a, rig.lane_a
+    base = _published_base(rig)
+    control, bundle = rig.control, None
+    if not with_control:
+        control = None
+        proof = rig.record.bundle
+        bundle = replace(proof, **{
+            field.name: replace(getattr(proof, field.name), head=base.head)
+            for field in fields(proof) if hasattr(getattr(proof, field.name), "head")
+        })
+    opt = replace(rig.opt_a, proof_bundle=bundle, base_checkout=base)
+    transport = rig.transport(opt, control)
+    lane = _base_lane(rig)
+    assert _refusal(transport) == _refusal(transport, lane) == _READY
+    assert _refusal(transport, rig.lane_a)[0] == "refused"
+    for bad in (replace(base, environment_name="other"), replace(base, checkout_dir=""), replace(base, head="0" * 40)):
+        assert _refusal(rig.transport(replace(opt, base_checkout=bad), control))[0] == "refused"
+    assert not rig.cli.invocations()
+    rig.configure("run-base")
+    assert transport.launch(lane).agent_id == "run-base"
+    assert _refusal(transport) == _READY
+    assert len(rig.cli.invocations()) == 1
