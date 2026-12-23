@@ -3690,7 +3690,7 @@ def _read_db(
         ]
 
     verdicts = None
-    handled: list[Mapping[str, Any]] = []
+    handled: list[Mapping[str, object]] = []
     if "handled_comments" in tables:
         handled = reuse("handled", None, lambda: [dict(row) for row in _handled(connection, tables)])
         verdicts = [_verdict_row(sources, row, now) for row in handled[:RECENT_VERDICTS]]
