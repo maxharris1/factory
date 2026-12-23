@@ -88,11 +88,15 @@ def _slot(row: dict, seed: int = 1) -> str:
     name = px_state(row)
     spec = TILE_STATE.get(name, TILE_STATE["unknown"])
     who = row["recipient"] if row["recipient"] in ("claude", "codex", "cursor", "grok") else "other"
+    is_cloud = row.get("venue") == "cloud" and row.get("recipient") != "qa"
+    cloud_runner = row.get("cloud_runner") if is_cloud and isinstance(row.get("cloud_runner"), str) else ""
     model = model_effort(row.get("exposure"))
+    cloud_note = f" · cloud ({cloud_runner})" if cloud_runner else (" · cloud" if is_cloud else "")
     title = (
         f"{_ticket(row, full=True)} · {row['action']}"
         + (f" · round {row['round']}" if row.get("round") else "")
         + (f" · {model}" if model else "")
+        + cloud_note
         + f" (job {row['job']})"
     )
     badge = _JOB_STATE.get(str(row.get("stale_cause"))) or (
@@ -103,8 +107,10 @@ def _slot(row: dict, seed: int = 1) -> str:
     attention = telemetry.get("attention") or {}
     chips = [(label, tone) for flag, label, tone in ATTENTION_CHIPS if attention.get(flag) is True]
     highlight = " attention-bad" if any(tone == "bad" for _, tone in chips) else " attention-warn" if chips else ""
+    cloud_chip = '<span class="chip cloud-chip">☁ cloud</span>' if is_cloud else ""
     line1 = (
-        _bot(row["recipient"]) + _span("ticket", _tile_label(row)) + (_chip(badge[0], badge[1]) if badge else "")
+        _bot(row["recipient"]) + _span("ticket", _tile_label(row)) + cloud_chip
+        + (_chip(badge[0], badge[1]) if badge else "")
         + "".join(_chip(label, tone) for label, tone in chips)
     )
     line2 = ""
@@ -149,7 +155,8 @@ def _slot(row: dict, seed: int = 1) -> str:
         f'<span class="hbt{level}">{_e(hb_text)}</span>'
     )
     return (
-        f'<a class="tile {who}{" bad" if spec.get("bad") else ""}{highlight}" href="{_e(href)}" '
+        f'<a class="tile {who}{" cloud" if is_cloud else ""}{" bad" if spec.get("bad") else ""}{highlight}" '
+        f'href="{_e(href)}" '
         f'title="{_e(title)}">{px_job_strip(row, 16)}<div class="tile-body">'
         f'<div class="tile-l1">{line1}</div><div class="tile-l2">{line2}</div>'
         f'<div class="tile-l3">{line3}</div><div class="tile-l4">{line4}</div></div></a>'
@@ -205,7 +212,7 @@ def lane_devices(snapshot: dict) -> tuple[list[dict], list[dict]]:
 
     wakes: list[dict] = []
     for row in snapshot["running"]:
-        if row["recipient"] == "qa":
+        if row["recipient"] == "qa" or row.get("venue") == "cloud":
             continue
         if row["device"] is None:
             wakes.append(row)
@@ -218,6 +225,87 @@ def lane_devices(snapshot: dict) -> tuple[list[dict], list[dict]]:
     for device in devices:
         device["used"] = max(device["held"], len(device["jobs"]))
     return devices, wakes
+
+
+def _is_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _pos_int(val: object) -> bool:
+    return _is_int(val) and val > 0
+
+
+def _cloud_dev_configured(snapshot: dict) -> bool:
+    editor = snapshot.get("venue_editor")
+    if not isinstance(editor, dict):
+        return False
+    overrides = editor.get("ticket_overrides")
+    if isinstance(overrides, list):
+        for ov in overrides:
+            if isinstance(ov, dict) and ov.get("override") == "cloud":
+                return True
+    fleet_policy = editor.get("policy") if isinstance(editor.get("policy"), str) else None
+    fleet_roles = editor.get("roles") if isinstance(editor.get("roles"), dict) else {}
+    if fleet_policy != "local-only":
+        for role in ("plan", "build", "fix"):
+            if _pos_int(fleet_roles.get(role)):
+                return True
+    repos = editor.get("repos")
+    if isinstance(repos, dict):
+        for cfg in repos.values():
+            if not isinstance(cfg, dict):
+                continue
+            repo_policy = cfg.get("policy") if isinstance(cfg.get("policy"), str) and cfg.get("policy") else None
+            eff_policy = repo_policy or fleet_policy
+            if eff_policy == "local-only":
+                continue
+            rroles = cfg.get("roles") if isinstance(cfg.get("roles"), dict) else {}
+            plan = rroles["plan"] if _is_int(rroles.get("plan")) else fleet_roles.get("plan")
+            build = rroles["build"] if _is_int(rroles.get("build")) else fleet_roles.get("build")
+            fix = (
+                rroles["fix"]
+                if _is_int(rroles.get("fix"))
+                else (fleet_roles["fix"] if _is_int(fleet_roles.get("fix")) else build)
+            )
+            if _pos_int(plan) or _pos_int(build) or _pos_int(fix):
+                return True
+    return False
+
+
+def cloud_dev_lane(snapshot: dict) -> dict | None:
+    """The Cloud dev working box on the Floor, mirroring cloudDevLane in mc_shell.js."""
+    jobs = [
+        row
+        for row in snapshot.get("running") or ()
+        if row.get("venue") == "cloud" and row.get("recipient") != "qa"
+    ]
+    queued = sum(
+        1
+        for row in snapshot.get("queued") or ()
+        if row.get("venue") == "cloud" and row.get("recipient") != "qa"
+    )
+    meta = snapshot.get("cloud_dev") if isinstance(snapshot.get("cloud_dev"), dict) else {}
+    if not jobs and not queued and not _cloud_dev_configured(snapshot):
+        return None
+    raw_cap = meta.get("cap")
+    cap = raw_cap if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap > 0 else 4
+    runners: list[str] = []
+    for r in meta.get("runners") or ():
+        if isinstance(r, str) and r and r not in runners:
+            runners.append(r)
+    for row in jobs:
+        rname = row.get("cloud_runner")
+        if isinstance(rname, str) and rname and rname not in runners:
+            runners.append(rname)
+    return {
+        "name": "cloud",
+        "slot_max": cap,
+        "used": len(jobs),
+        "queued": queued,
+        "runners": runners,
+        "enabled": True,
+        "jobs": jobs,
+    }
 
 
 def probe_down(snapshot: dict, name: str) -> bool:

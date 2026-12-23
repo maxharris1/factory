@@ -340,7 +340,12 @@ overrides persist in audited SQLite tables (`venue_settings_audit`,
 `venue_ticket_overrides`, `venue_override_audit`) applied live without restarts
 via [settings apply](../lib/settings_apply.py) and surfaced in Mission Control
 (`accounts.html` and `ticket.html`; [venue tests](../tests/test_venue_routing.py),
-[Mission Control tests](../tests/test_venue_mission_control.py)).
+[Mission Control tests](../tests/test_venue_mission_control.py)). On the Floor
+(`index.html`), cloud dev slots render in a separate `#fl-cloud` working box
+beside local machine boxes whenever cloud dev is active, queued, or enabled in
+venue settings (separate from the scenario-focused `QA` box), and cloud dev
+jobs display `☁ cloud` indicators on Floor tiles, Tickets (`tickets.html`), and
+Ticket Story (`ticket.html`; [cloud slots UI tests](../tests/test_cloud_slots_ui.py)).
 
 At dispatch, [queue/dispatch helpers](../lib/dispatch/helpers.py) stamp
 `jobs.detail.venue` (with `cloud_held` when `cloud-only` has no cloud capacity).

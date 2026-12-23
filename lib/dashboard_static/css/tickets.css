@@ -34,6 +34,7 @@
 .mc-tk-card:hover .mc-tk-id{color:var(--ok)}
 .mc-tk-pr{font-weight:400;font-size:12px;color:var(--muted)}
 .mc-tk-status{padding:0 10px;font-size:12px;color:var(--muted);min-width:0;overflow-wrap:anywhere}
+.mc-tk-cloud{align-self:flex-start;margin:0 10px;padding:1px 6px;font-size:11px;line-height:1.4;color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent)}
 .mc-tk-age{padding:0 10px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .mc-tk-qa{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:4px}
 .mc-tk-qa .qa-lane-link{margin-left:0;padding:1px 7px;font:500 11px/1.4 var(--mono);color:var(--text);background:var(--dim);text-decoration:none}
