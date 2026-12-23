@@ -28,7 +28,7 @@ from lib.poll_source import LivePollSource
 from lib.linear_upload import HttpLinear
 from lib.machines_yml import orch_host
 from lib.qa_charter import Probe
-from lib.qa_cloud import QaWorker, _scenario, db_account_reader, latest_machines, recipient_serving, serving_accounts_for
+from lib.qa_cloud import RECYCLE_INTERVAL_SECONDS, QaWorker, _scenario, db_account_reader, latest_machines, recipient_serving, serving_accounts_for
 from lib.qa_lane_investigation import Declined, Investigated, InvestigationRequest, ProbeRunner
 from lib.qa_lane_measure import DeadlineExceeded, LaneBinding, LaneProbes, LaneTarget, ScratchOwner
 from lib.qa_runners import cursor_cloud
