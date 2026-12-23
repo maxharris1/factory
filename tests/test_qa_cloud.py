@@ -3826,7 +3826,7 @@ def _stranger(
         server.server_close()
 
 
-_LANES = {"signed": 1, "receipts dropped": 35}
+_LANES = {"signed": 1, "receipts dropped": 37}
 
 
 @pytest.mark.parametrize("lane", sorted(_LANES))
@@ -4109,7 +4109,7 @@ class _Attempt:
         *, environ: dict[str, str] | None = None,
     ) -> None:
         self.tmp = tmp_path
-        self.clone, self.sha = _clone_without_remotes(tmp_path, tag_pr=True)
+        self.clone, self.sha = _clone_without_remotes(tmp_path, tag_pr=True, bind=REPO)
         self.lab = Lab(tmp_path / "lab", lanes=1, runners=(runner,))
         assert type(self.lab.fakes[runner]) is (
             ClaudeCloudCliAdapter if runner == "claude-cloud" else CursorCloudApiAdapter
@@ -4844,9 +4844,9 @@ def test_brief_cap_replay_refuses_when_still_too_large(tmp_path: Path, size: int
     _assert_redacted(lab, tmp_path)
 
 
-def test_brief_cap_replay_38_scenarios_never_launches(tmp_path: Path) -> None:
+def test_brief_cap_replay_40_scenarios_never_launches(tmp_path: Path) -> None:
     lab = _signed_lab(tmp_path)
-    lab.enqueue(ids=38)
+    lab.enqueue(ids=40)
     lab.tick(3)
 
     assert lab.launched() == []
@@ -4855,7 +4855,7 @@ def test_brief_cap_replay_38_scenarios_never_launches(tmp_path: Path) -> None:
     assert lab.run.rows("SELECT * FROM qa_runner_failures") == []
 
 
-def test_brief_cap_replay_38_scenarios_never_reaches_the_helper(
+def test_brief_cap_replay_40_scenarios_never_reaches_the_helper(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tests.test_qa_claude_cloud import _bot_transport, _requests, _ssh_runner
@@ -4873,7 +4873,7 @@ def test_brief_cap_replay_38_scenarios_never_reaches_the_helper(
         tmp_path / "helper", transport, environments={"full-stack": "ccpool_full_stack"}
     )
     lab.worker = lab.new_worker()
-    lab.enqueue(ids=38)
+    lab.enqueue(ids=40)
     lab.tick(14)
 
     assert _requests(transport, "launch") == []
@@ -5016,7 +5016,7 @@ def test_restart_after_a_crash_before_launch_reports_the_fresh_send(tmp_path: Pa
 
 def test_cancel_after_a_crash_before_an_oversized_launch_frees_the_lane(tmp_path: Path) -> None:
     lab = _signed_lab(tmp_path, gate="block")
-    lab.run.post("r1", ready(HEAD_A, body=scenarios(*(f"qa-{n}" for n in range(1, 39)), pack="demo")), head=HEAD_A)
+    lab.run.post("r1", ready(HEAD_A, body=scenarios(*(f"qa-{n}" for n in range(1, 41)), pack="demo")), head=HEAD_A)
     lab.run.poll()
 
     def crash(*_args):
@@ -5038,7 +5038,7 @@ def test_cancel_after_a_crash_before_an_oversized_launch_frees_the_lane(tmp_path
 
 def test_brief_refusal_beside_a_real_outage_charges_the_outage(tmp_path: Path) -> None:
     lab = _signed_lab(tmp_path, lanes=3)
-    lab.enqueue(ids=38, regression=tuple(f"qa-{n}" for n in range(1, 39)))
+    lab.enqueue(ids=40, regression=tuple(f"qa-{n}" for n in range(1, 41)))
     lab.tick()
     lab.fakes["claude-cloud"].launch_errors.append(RunnerOutage("upstream 503"))
     lab.tick(4)
@@ -22124,7 +22124,7 @@ def _build_files(lab: Lab) -> list[str]:
     return sorted(path.name for path in build.iterdir()) if build.is_dir() else []
 
 
-@pytest.mark.parametrize("ids", [37, 38])
+@pytest.mark.parametrize("ids", [37, 40])
 def test_build_attribution_never_claims_a_brief_refused_launch(tmp_path: Path, ids: int) -> None:
     lab = _signed_lab(tmp_path)
     lab.worker.version = _BUILD_A
@@ -22165,7 +22165,7 @@ def test_build_attribution_never_claims_a_trial_refused_launch(
     assert _build_record(lab, row) == (_BUILD_A, _BUILD_A, None)
 
 
-@pytest.mark.parametrize("ids", [37, 38])
+@pytest.mark.parametrize("ids", [37, 40])
 def test_build_attribution_recovered_brief_refusal_withdraws_the_stamp(tmp_path: Path, ids: int) -> None:
     lab = _signed_lab(tmp_path)
     lab.worker.version = _BUILD_A
