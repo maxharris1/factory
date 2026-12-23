@@ -2969,7 +2969,7 @@ def test_transport_owns_only_its_saved_runs(observed: _Observed, tmp_path: Path)
     state.write_text("{", encoding="utf-8")
     with pytest.raises(RunnerOutage, match="^grok-cli state: malformed$"):
         transport.owns(AGENT_ID)
-    observed.wiring["lifecycle"], _, _ = _make_lifecycle(tmp_path, {}, bind=False, work_root=tmp_path / "empty")
+    observed.wiring["lifecycle"] = GrokCliLifecycle(replace(observed.lifecycle._config, work_root=tmp_path / "empty"))
     assert observed.transport().owns(AGENT_ID)
     observed.wiring["attempts"] = _raises
     assert not observed.transport().owns(AGENT_ID)

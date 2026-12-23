@@ -1628,6 +1628,13 @@ class GrokCliLifecycle:
         except (LaunchFailed, RunnerOutage, ValueError):
             return None
 
+    def conflicts_with(self, expected: BoundRun) -> bool:
+        """Report whether the run is bound to anything other than ``expected``. An unbound run is no conflict."""
+        return self.is_bound(expected.agent_id) and self.bound_snapshot(expected) is None
+
+    def is_bound(self, agent_id: str) -> bool:
+        return self._resolve_binding(agent_id) is not None
+
     def read_bound_pair(self, expected: BoundRun, *, profile_key: ProfileKey) -> BoundRecordPair:
         """Read the pinned CLI's flat pair for an independently recorded attempt.
 
@@ -1714,15 +1721,19 @@ class GrokCliLifecycle:
 
     def stop_run(
         self, agent_id: str, *, attended_receipt: AttendedStopReceipt | None = None,
-        profile_key: ProfileKey | None = None,
+        profile_key: ProfileKey | None = None, expected: BoundRun | None = None,
+        login_unchanged: Callable[[], bool] = lambda: True,
     ) -> StopOutcome:
-        """Stop the bound run. With ``profile_key``, raise if the profile is or becomes a different one."""
+        """Stop the bound run, or only ``expected`` when given.
+
+        Raise if the profile is or becomes other than ``profile_key``, or its login changes.
+        """
         def check_profile() -> None:
-            if profile_key is not None and self.profile_key() != profile_key:
+            if (profile_key is not None and self.profile_key() != profile_key) or not login_unchanged():
                 raise RunnerOutage("stop-unconfirmed: changed-profile")
 
         check_profile()
-        target = self._resolve_binding(agent_id)
+        target = self._resolve_binding(agent_id) if expected is None else self._matching_target(expected)
         assessment = assess_capability(self.probe_capabilities(), attended_receipt=attended_receipt)
         if not assessment.unattended_capable or assessment.stop_command is None:
             outcome = StopOutcome("refused", False, False, ", ".join(assessment.refusal_reasons), None, False)
@@ -1763,9 +1774,13 @@ class GrokCliLifecycle:
 
     def stop(
         self, agent_id: str, *, attended_receipt: AttendedStopReceipt | None = None,
-        profile_key: ProfileKey | None = None,
+        profile_key: ProfileKey | None = None, expected: BoundRun | None = None,
+        login_unchanged: Callable[[], bool] = lambda: True,
     ) -> None:
-        outcome = self.stop_run(agent_id, attended_receipt=attended_receipt, profile_key=profile_key)
+        outcome = self.stop_run(
+            agent_id, attended_receipt=attended_receipt, profile_key=profile_key, expected=expected,
+            login_unchanged=login_unchanged,
+        )
         if outcome.status == "refused":
             raise LaunchFailed(f"unattended-stop-refused: {outcome.reason}")
         if not outcome.confirmed:

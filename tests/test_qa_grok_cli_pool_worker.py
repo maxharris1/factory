@@ -1084,7 +1084,7 @@ def test_lifecycle_stop_refuses_a_replaced_login_or_a_conflicting_profile_record
     owners.can_stop(B)
     owners.forget_control_calls()
     change(owners)
-    with pytest.raises(LaunchFailed, match="^grok-transport-invalid-binding$"):
+    with pytest.raises((LaunchFailed, RunnerOutage), match="^grok-transport-invalid-binding$"):
         owners.runner().stop(AGENT)
     assert owners.control_calls() == {}
 
@@ -1221,3 +1221,283 @@ def test_exhausted_owner_whose_profile_changes_during_the_lookup_stays_unresolve
     with pytest.raises(RunnerOutage, match="^grok-send-receipt-binding-mismatch$") as info:
         _recover(owners)
     assert submission_uncertain(info.value) and owners.receipt()["state"] == "submitting" and owners.states() == {}
+
+
+def _two_logins(owners: _Owners) -> None:
+    """The profile now has a new login, and evidence of the original one is still listed."""
+    logins: Any = owners.opt_in.evidence
+    [original] = logins.logins[owners.key(B)]
+    _enroll_b(owners, "new-login")
+    logins.logins[owners.key(B)].append(original)
+
+
+def _unreadable_logins(owners: _Owners) -> None:
+    class Broken(Evidence):
+        def login_for(self, profile: ProfileKey) -> Any:
+            raise OSError("unreadable")
+
+    owners.opt_in = replace(owners.opt_in, evidence=Broken())
+
+
+def _another_run(owners: _Owners) -> None:
+    owners.lifecycle(B).register_run(replace(BOUND_TO_B, run_id="bc-other"))
+
+
+_LOGIN_CHANGES = [
+    pytest.param(lambda owners: _enroll_b(owners, "new-login"), id="new-login"),
+    pytest.param(_two_logins, id="two-logins"),
+    pytest.param(_unreadable_logins, id="unreadable-logins"),
+    pytest.param(_unbind, id="unbound"),
+]
+
+
+@pytest.mark.parametrize("recorded", [True, False], ids=["with-attempt", "without-attempt"])
+@pytest.mark.parametrize("cli_version", [SYNTHETIC_COMPATIBLE_CLI_VERSION, PINNED_CLI_VERSION])
+@pytest.mark.parametrize("change", [
+    *_LOGIN_CHANGES,
+    pytest.param(_another_run, id="another-run"),
+    pytest.param(
+        lambda owners: owners.lifecycle(B).register_run(replace(BOUND_TO_B, requested=RequestedProfile("grok-4.6"))),
+        id="another-model",
+    ),
+])
+def test_lifecycle_refuses_every_operation_that_conflicts_with_the_send_receipt(
+    owners: _Owners, change: Callable[[_Owners], None], cli_version: str, recorded: bool
+) -> None:
+    owners.cli_version = cli_version
+    owners.runner().launch(owners.pool.lane)
+    if recorded:
+        owners.save_attempt()
+    owners.can_stop(B)
+    change(owners)
+    owners.forget_control_calls()
+    runner, transport = owners.runner(), owners.transport()
+    for act in (transport.owns, runner.status, runner.describe, runner.stop, transport.stop):
+        with pytest.raises((LaunchFailed, RunnerOutage), match="^grok-transport-invalid-binding$"):
+            act(AGENT)
+    assert transport.describe(AGENT).machine == "unknown" and transport.observe(AGENT).reason == "absent-binding"
+    assert owners.control_calls() == {} and owners.states()[B].stop is None and owners.sends() == 1
+
+
+def test_lifecycle_stop_never_targets_a_run_the_receipt_does_not_name(owners: _Owners) -> None:
+    owners.runner().launch(owners.pool.lane)
+    _another_run(owners)
+    rows = [_item("bc-other", B, status) for status in ("running", "stopped")]
+    owners.control(B, _stop_scenario(
+        [{"get": _j(row), "list": _j(_page([row]))} for row in rows],
+        stop=_j({"id": "bc-other", "account": B, "acknowledged": True}),
+    ))
+    owners.forget_control_calls()
+    with pytest.raises(RunnerOutage, match="^grok-transport-invalid-binding$"):
+        owners.runner().stop(AGENT)
+    assert owners.control_calls() == {} and owners.states()[B].stop is None
+
+
+@pytest.mark.parametrize("recorded", [True, False], ids=["with-attempt", "without-attempt"])
+@pytest.mark.parametrize("wire", [
+    pytest.param(lambda owners: _with_profile_of(owners, ACCOUNT), id="sibling-profile"),
+    pytest.param(_without_grok_home, id="no-grok-home"),
+    pytest.param(_swapped_dirs, id="replaced-directory"),
+])
+def test_lifecycle_in_another_profile_does_not_own_or_describe_the_run(
+    owners: _Owners, wire: Callable[[_Owners], dict[str, GrokCliLifecycle]], recorded: bool
+) -> None:
+    owners.cli_version = PINNED_CLI_VERSION
+    owners.runner().launch(owners.pool.lane)
+    if recorded:
+        owners.save_attempt()
+    owners.can_stop(B)
+    owners.runner().stop(AGENT)
+    assert owners.transport().owns(AGENT) and owners.runner().describe(AGENT).machine == "worker-1"
+
+    owners.forget_control_calls()
+    runner = owners.runner(lifecycles=wire(owners))
+    transport = runner._personal_cli
+    assert transport is not None
+    for act in (transport.owns, runner.describe, runner.status):
+        with pytest.raises(RunnerOutage, match="^grok-transport-invalid-binding$"):
+            act(AGENT)
+    assert transport.describe(AGENT).machine == "unknown" and transport.observe(AGENT).reason == "absent-binding"
+    assert owners.control_calls() == {}
+
+
+@pytest.mark.parametrize(("change_after", "stops"), [(1, 0), (3, 0), (4, 1), (6, 1)])
+def test_lifecycle_stop_is_unconfirmed_when_the_login_changes_during_it(
+    owners: _Owners, monkeypatch: pytest.MonkeyPatch, change_after: int, stops: int
+) -> None:
+    owners.runner().launch(owners.pool.lane)
+    owners.can_stop(B)
+    runner, calls, real = owners.runner(), [], grok_cli_lifecycle._run_cli
+
+    def run(config: Any, args: Any) -> Any:
+        result = real(config, args)
+        calls.append(list(args))
+        if len(calls) == change_after:
+            _enroll_b(owners, "new-login")
+        return result
+
+    monkeypatch.setattr(grok_cli_lifecycle, "_run_cli", run)
+    with pytest.raises(RunnerOutage, match="^stop-unconfirmed: changed-profile$"):
+        runner.stop(AGENT)
+    assert sum(call[:2] == ["cloud", "stop"] for call in calls) == stops
+    assert owners.states()[B].stop is None
+
+
+@pytest.mark.parametrize("change", _LOGIN_CHANGES[:2])
+@pytest.mark.parametrize("change_after", [0, 1, 2], ids=["before", "after-get", "after-list"])
+def test_lifecycle_poll_accepts_an_end_only_under_the_receipt_login(
+    owners: _Owners, monkeypatch: pytest.MonkeyPatch, change: Callable[[_Owners], None], change_after: int
+) -> None:
+    owners.cli_version = PINNED_CLI_VERSION
+    owners.runner().launch(owners.pool.lane)
+    owners.save_attempt()
+    record = _record_2_0_25(AGENT, "wf-1", "sess-1", "FINISHED")
+    owners.control(B, {"help": _raw(STOP_HELP), "get": _raw(record), "list": _raw(record + "\n")})
+    transport, calls, real = owners.transport(), [], grok_cli_lifecycle._run_cli
+    assert transport.status(AGENT) == "ended"
+
+    def run(config: Any, args: Any) -> Any:
+        result = real(config, args)
+        calls.append(list(args))
+        if len(calls) == change_after:
+            change(owners)
+        return result
+
+    monkeypatch.setattr(grok_cli_lifecycle, "_run_cli", run)
+    if change_after == 0:
+        change(owners)
+    assert transport.observe(AGENT).reason == "absent-binding"
+    assert (len(calls) == 0) == (change_after == 0)
+    assert transport.status(AGENT) == "running"
+
+
+def test_lifecycle_synthetic_poll_refuses_a_login_that_changes_during_the_read(owners: _Owners) -> None:
+    owners.runner().launch(owners.pool.lane)
+    owners.save_attempt()
+    owners.remote_status = "completed"
+    assert owners.runner().status(AGENT) == "ended"
+
+    def read(key: ProfileKey, binding: SyntheticRunBinding) -> Any:
+        _enroll_b(owners, "new-login")
+        return owners.read_synthetic(key, binding)
+
+    assert owners.runner(read_synthetic=read).status(AGENT) == "running"
+
+
+def _change_on_status_read(owners: _Owners, nth: int, change: Callable[[_Owners], object]) -> Callable[..., Any]:
+    reads = []
+
+    def read_status(key: ProfileKey) -> tuple[int, bytes]:
+        if key == owners.key(B):
+            reads.append(key)
+            if len(reads) == nth:
+                change(owners)
+        return owners.read_status(key)
+
+    return read_status
+
+
+@pytest.mark.parametrize(("act", "nth"), [
+    *(("launch", nth) for nth in (1, 2, 3, 4)), *((act, nth) for act in ("recover", "reconcile") for nth in (1, 2, 3)),
+])
+def test_exhausted_owner_whose_login_changes_during_verification_stays_unresolved(
+    owners: _Owners, act: str, nth: int
+) -> None:
+    owners.lose_the_reply()
+    owners.rank(ACCOUNT, b=EXHAUSTED)
+    changed = []
+
+    def change(_owners: _Owners) -> None:
+        changed.append(len(owners.worker.cli.reads()))
+        _enroll_b(owners, "new-login")
+
+    runner = owners.runner(read_status=_change_on_status_read(owners, nth, change))
+    target: Any = runner._personal_cli if act == "reconcile" else runner
+    with pytest.raises((LaunchFailed, RunnerOutage), match="^grok-send-receipt-binding-mismatch$"):
+        getattr(target, act)(owners.pool.lane)
+    assert len(changed) == 1 and owners.receipt()["state"] == "submitting" and owners.states() == {}
+    assert owners.sends() == 1 and (changed != [0] or owners.worker.cli.reads() == [])
+
+
+@pytest.mark.parametrize(("act", "state"), [
+    pytest.param(_launch, EXHAUSTED, id="launch-exhausted"), pytest.param(_recover, RANKED_LAST, id="recover-eligible"),
+    pytest.param(_reconcile, EXHAUSTED, id="reconcile-exhausted"),
+])
+@pytest.mark.parametrize("step", ["_list_matching_runs", "_verify_get_match"])
+@pytest.mark.parametrize("change", [
+    pytest.param(lambda owners: _enroll_b(owners, "new-login"), id="new-login"),
+    pytest.param(_two_logins, id="two-logins"),
+    pytest.param(lambda owners: owners.opt_in.evidence.logins.clear(), id="unbound"),
+    pytest.param(lambda owners: owners.logins.update({B: _NOT_SIGNED_IN}), id="cli-signed-out"),
+    pytest.param(
+        lambda owners: owners.worker.accounts.update({B: AccountState(limited=True, paused=True)}), id="paused",
+    ),
+])
+def test_exhausted_or_eligible_owner_that_changes_during_the_lookup_stays_unresolved(
+    owners: _Owners, monkeypatch: pytest.MonkeyPatch, change: Callable[[_Owners], object], step: str,
+    act: Callable[[_Owners], Launched | None], state: AccountState,
+) -> None:
+    owners.lose_the_reply()
+    owners.rank(ACCOUNT, b=state)
+    real, done = getattr(grok_cli_send, step), []
+
+    def run(*args: Any) -> Any:
+        result = real(*args)
+        done.append(step)
+        change(owners)
+        return result
+
+    monkeypatch.setattr(grok_cli_send, step, run)
+    with pytest.raises((LaunchFailed, RunnerOutage)):
+        act(owners)
+    assert done and owners.receipt()["state"] == "submitting" and owners.states() == {} and owners.sends() == 1
+
+
+def test_lifecycle_stop_does_not_follow_a_run_replaced_as_the_stop_begins(
+    owners: _Owners, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owners.runner().launch(owners.pool.lane)
+    owners.can_stop(B)
+    owners.forget_control_calls()
+    real = GrokCliLifecycle.stop_run
+
+    def stop_run(self: GrokCliLifecycle, *args: Any, **kwargs: Any) -> Any:
+        _another_run(owners)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(GrokCliLifecycle, "stop_run", stop_run)
+    with pytest.raises(RunnerOutage, match="^stop-unconfirmed: unbound-run$"):
+        owners.runner().stop(AGENT)
+    assert owners.control_calls() == {B: [["cloud", "--help"]]}
+
+
+@pytest.mark.parametrize("conflict", [{"account": C}, {"model": "grok-4.6"}, {"model_params": "unreadable"}])
+def test_lifecycle_refuses_a_run_that_two_send_receipts_claim(owners: _Owners, conflict: dict[str, Any]) -> None:
+    owners.runner().launch(owners.pool.lane)
+    owners.can_stop(B)
+    [path] = _receipts(owners.worker.cli_root)
+    second = json.loads(path.read_bytes())
+    path.with_name(f"{'0' * 24}.json").write_text(json.dumps(second))
+    path.with_name(f"{'0' * 24}.json").chmod(0o600)
+    assert owners.transport().owns(AGENT)
+
+    second["binding"].update(conflict)
+    path.with_name(f"{'0' * 24}.json").write_text(json.dumps(second))
+    owners.forget_control_calls()
+    transport = owners.transport()
+    for act in (transport.owns, transport.stop):
+        with pytest.raises(RunnerOutage, match="^grok-transport-invalid-binding$"):
+            act(AGENT)
+    assert owners.control_calls() == {}
+
+
+def test_lifecycle_without_saved_state_does_not_own_a_run_from_another_profile(owners: _Owners) -> None:
+    owners.runner().launch(owners.pool.lane)
+    owners.save_attempt()
+    [state] = (owners.root(B) / "state").rglob("*.json")
+    state.unlink()
+    assert owners.transport().owns(AGENT)
+    transport = owners.runner(lifecycles=_with_profile_of(owners, ACCOUNT))._personal_cli
+    assert transport is not None
+    with pytest.raises(RunnerOutage, match="^grok-transport-invalid-binding$"):
+        transport.owns(AGENT)

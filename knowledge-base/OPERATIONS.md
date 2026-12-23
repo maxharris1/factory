@@ -243,8 +243,11 @@ its own `GrokCliLifecycle`, each with a separate `work_root`. The account that
 sent a run stays responsible for reading and stopping it after a restart or a
 ranking change. A missing, changed or conflicting binding is refused without a
 resend. The send receipt records the login digest and the identity of the `HOME`
-and `GROK_HOME` directories. Recovery and stops need the same login and
-directories, so a lifecycle's `home` and `GROK_HOME` must be its account's own.
+and `GROK_HOME` directories. Ownership, description, polling, stops and recovery
+all need the same run, directories and login. Trusted evidence must name that
+login alone: a new, second, missing or unreadable one is refused. Polls, stops
+and recovery check again before they accept a result. A lifecycle's `home` and
+`GROK_HOME` must be its account's own.
 This also applies to a single `lifecycle`. The
 [pool worker tests](../tests/test_qa_grok_cli_pool_worker.py) cover this and the
 recovery of a lost reply on an exhausted account.

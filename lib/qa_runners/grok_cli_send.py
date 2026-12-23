@@ -39,6 +39,8 @@ from lib.qa_runners.grok_cli_lifecycle import (
     SCHEMA_RUN_ID_KEY,
     _RUN_ID_PATTERN,
     _STATE_FLAGS,
+    BoundRun,
+    RequestedProfile,
     _close_state_fd,
     _decode_json_bytes,
     _locked_run_file,
@@ -1248,6 +1250,22 @@ class SavedRun:
     launched: Launched | None
 
 
+@dataclass(frozen=True, repr=False)
+class SentRun:
+    """What a completed receipt says was submitted. ``owner`` is None on a receipt that predates it."""
+
+    bound: BoundRun
+    owner: SendOwner | None
+
+
+def _sent_run(receipt: dict[str, object], agent_id: str) -> SentRun:
+    binding = receipt["binding"]
+    assert isinstance(binding, dict)
+    params = dict(binding["model_params"])
+    requested = RequestedProfile(model=binding["model"], effort=params.get("effort"))
+    return SentRun(BoundRun(agent_id, agent_id, binding["account"], requested), _decode_owner(receipt.get("owner")))
+
+
 class GrokCliSender:
     def __init__(self, config: GrokCliSendConfig) -> None:
         if not isinstance(config, GrokCliSendConfig):
@@ -1276,9 +1294,9 @@ class GrokCliSender:
         account = binding.get("account") if isinstance(binding, dict) else None
         return account if type(account) is str else None
 
-    def saved_owner(self, agent_id: str) -> SendOwner | None:
-        """Return the login and profile that sent ``agent_id``, or None unless its readable receipts name exactly one."""
-        found: set[SendOwner | None] = set()
+    def sent_run(self, agent_id: str) -> SentRun | None:
+        """Return what the readable receipts say about ``agent_id``, or None without one. A conflict raises."""
+        receipts: list[dict[str, object]] = []
         try:
             with _open_lanes(Path(self._config.work_root), None, create=False) as lanes:
                 for entry in os.listdir(lanes):
@@ -1287,10 +1305,16 @@ class GrokCliSender:
                     with suppress(LaunchFailed, RunnerOutage):
                         receipt = _load_receipt(lanes, entry.removesuffix(".json"))
                         if receipt is not None and receipt.get("agent_id") == agent_id:
-                            found.add(_decode_owner(receipt.get("owner")))
+                            receipts.append(receipt)
         except (LaunchFailed, RunnerOutage, OSError):
             return None
-        return found.pop() if len(found) == 1 else None
+        try:
+            found = {_sent_run(receipt, agent_id) for receipt in receipts}
+        except (KeyError, TypeError, ValueError):
+            raise _fail("receipt-binding-mismatch") from None
+        if len(found) > 1:
+            raise _fail("receipt-binding-mismatch")
+        return found.pop() if found else None
 
     def may_have_sent(self, lane_id: str) -> bool:
         """Report whether the lane has a receipt, readable or not, without creating or locking anything."""
@@ -1437,17 +1461,31 @@ class GrokCliSender:
             _commit_receipt(lanes, stem, binding, launched, owner=owner)
             return launched
 
-    def reconcile(self, plan: object, *, now: object = None, login_digest: str | None = None) -> Launched:
-        """Look up a lost reply, only under the login and profile directories that the receipt names."""
+    def reconcile(
+        self, plan: object, *, now: object = None, login_digest: str | None = None,
+        login_gate: Callable[[], None] | None = None,
+    ) -> Launched:
+        """Look up a lost reply, only under the login and profile directories that the receipt names.
+
+        ``login_gate`` raises unless ``login_digest`` is still the trusted login. It runs before the lookup and
+        again before the result is saved.
+        """
         with self._lane_session(plan, now) as (validated, command, lanes, stem, _name, binding):
             state, adopted = _read_receipt(lanes, stem, binding)
             if state == "absent":
                 raise _fail("nothing-to-reconcile")
             if adopted is not None:
                 return adopted
-            receipt, owner = _load_receipt(lanes, stem), _measure_owner(command.env, login_digest)
-            if receipt is None or _decode_owner(receipt.get("owner")) != owner:
-                raise _fail("receipt-binding-mismatch")
+            receipt = _load_receipt(lanes, stem)
+            owner = None if receipt is None else _decode_owner(receipt.get("owner"))
+
+            def check_owner() -> None:
+                if login_gate is not None:
+                    login_gate()
+                if _measure_owner(command.env, login_digest) != owner:
+                    raise _fail("receipt-binding-mismatch")
+
+            check_owner()
             expected = _own_binding(validated)
             matches = _list_matching_runs(command, expected, self._config)
             with _locked_lanes_dir(lanes):
@@ -1458,7 +1496,6 @@ class GrokCliSender:
             if len(candidates) > 1:
                 raise _uncertain("reconcile-ambiguous")
             launched = _verify_get_match(command, candidates[0], expected, self._config)
-            if _measure_owner(command.env, login_digest) != owner:
-                raise _fail("receipt-binding-mismatch")
+            check_owner()
             _commit_receipt(lanes, stem, binding, launched, owner=owner, reconciled=True)
             return launched
