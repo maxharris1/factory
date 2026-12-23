@@ -253,7 +253,7 @@ MACHINE = r"""
   const one = s => box(document.querySelector(s));
   return {
     head: [...document.querySelector('.mc-m-head').children].map(box),
-    rows: ['.mc-m-head', '#mc-fix', '.mc-m-how', '#mc-devices', '.mc-m-pair'].map(one),
+    rows: ['.mc-m-head', '#mc-fix', '#mc-devices', '.mc-m-diag'].map(one),
     cards: [...document.querySelectorAll('.mc-m-card')].map(box),
     plumb: one('#mc-plumb'), log: one('#mc-log'),
   };
@@ -265,6 +265,7 @@ def test_machine_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
     with _chrome(tmp_path, snapshot=machine_test._faulty_machine(_snapshot(tmp_path))) as (chrome, site):
         chrome.send("Emulation.setScrollbarsHidden", chrome.session, hidden=True)
         _open(chrome, site, "machine.html")
+        chrome.run("const d = document.querySelector('.mc-m-diag'); if (d) d.open = true; true")
         page = chrome.run(MACHINE)
         scroll = chrome.run(SCROLL)
     head, rows, cards, plumb, log = page["head"], page["rows"], page["cards"], page["plumb"], page["log"]
@@ -283,6 +284,7 @@ def test_machine_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
 def test_machine_stacks_in_reading_order_at_390_without_horizontal_scroll(tmp_path: Path) -> None:
     with _chrome(tmp_path, width=390, snapshot=machine_test._faulty_machine(_snapshot(tmp_path))) as (chrome, site):
         _open(chrome, site, "machine.html")
+        chrome.run("const d = document.querySelector('.mc-m-diag'); if (d) d.open = true; true")
         page = chrome.run(MACHINE)
         scroll = chrome.run(SCROLL)
     rows, cards, plumb, log = page["rows"], page["cards"], page["plumb"], page["log"]
@@ -2943,7 +2945,7 @@ ACCOUNTS_ADD_LAYOUT = r"""
     const r = n.getBoundingClientRect();
     return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)];
   };
-  const visible = n => !n.closest('[hidden]');
+  const visible = n => !n.closest('[hidden]') && n.checkVisibility();
   const card = document.querySelector('#mc-accounts .mc-a-add');
   return {
     panels: ['.mc-m-head', '#mc-accounts', '#routing', '#rules'].map(s => box(document.querySelector(s))),
@@ -2970,6 +2972,7 @@ def test_accounts_add_card_matches_artboard_and_wraps(tmp_path: Path, width: int
         _open(chrome, site, "accounts.html")
         chrome.wait_for("document.querySelector('#mc-accounts .mc-a-add [data-field=id]')?.disabled === false",
                         "signed-in Add an account card")
+        chrome.run("document.querySelector('#mc-accounts .mc-a-add-toggle').click(); true")
         layout = chrome.run(ACCOUNTS_ADD_LAYOUT)
         scroll = chrome.run(SCROLL)
 
@@ -2980,7 +2983,7 @@ def test_accounts_add_card_matches_artboard_and_wraps(tmp_path: Path, width: int
     assert all(above[3] < below[1] for above, below in zip(panels, panels[1:])), panels
     assert card[0] == panels[1][0] + 16 and card[2] == panels[1][2] - 16, layout
     assert layout["rows"][-1][3] < card[1] < card[3] < panels[1][3], layout
-    assert len(form) == 6, layout
+    assert len(form) == 4, layout
     assert all(card[0] <= b[0] < b[2] <= card[2] and card[1] <= b[1] < b[3] <= card[3]
                for b in form + layout["labels"]), layout
     if width == 1440:
@@ -2997,6 +3000,7 @@ def test_accounts_add_posts_the_checked_devices_after_poll(tmp_path: Path) -> No
         _open(chrome, site, "accounts.html")
         chrome.wait_for("document.querySelector('.mc-a-add [data-field=id]')?.disabled === false",
                         "signed-in Add an account card")
+        chrome.run("document.querySelector('.mc-a-add-toggle').click(); true")
         selected = chrome.run("""[...document.querySelectorAll('.mc-a-add input[data-device]')]
             .filter(n => n.checked).map(n => n.dataset.device)""")
         assert selected == ["pc", "mac", "box", "mini"]
@@ -3011,14 +3015,14 @@ def test_accounts_add_posts_the_checked_devices_after_poll(tmp_path: Path) -> No
         _rerendered(chrome, site, "accounts.html")
         assert chrome.run("document.activeElement === document.querySelector('.mc-a-add [data-field=id]')")
         chrome.run("document.querySelector('.mc-a-add button[data-op=add]').click(); true")
-        chrome.wait_for("document.querySelector('.mc-a-add [role=status]').textContent.includes('Queued.')",
+        chrome.wait_for("document.querySelector('.mc-a-add [role=status]').textContent.includes('Queued')",
                         "account add queued")
         assert posted == [{"target": "account", "op": "add", "account": "claude-team", "harness": "claude",
                            "max_jobs": 3, "signed_in_on": ["pc", "box", "mini"]}]
         site.snapshot["settings"] = {"results": [{"id": "req-1", "target": "account", "field": "add",
                                                    "account": "claude-team", "result": "applied"}]}
         _rerendered(chrome, site, "accounts.html")
-        assert chrome.run("document.querySelector('.mc-a-add [role=status]').textContent") == "applied"
+        assert chrome.run("document.querySelector('.mc-a-add [role=status]').textContent") == "Saved"
         assert chrome.run(SCROLL) == {"page": 0, "wider": []}
 
 

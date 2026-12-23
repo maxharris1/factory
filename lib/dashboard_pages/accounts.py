@@ -1163,12 +1163,17 @@ def _add_account_html(devices: tuple[tuple[str, bool], ...], unavailable: bool) 
     auth_options = "".join(f'<option value="{k}">{_e(label)}</option>' for k, label in AUTH_MODES)
     scope_options = "".join(f'<option value="{k}">{_e(label)}</option>' for k, label in ENDPOINT_SCOPES)
     place_options = "".join(f'<option value="{k}">{_e(label)}</option>' for k, label in PLACEMENTS)
-    boxes = "".join(
-        f'<label{"" if enabled else " class=\"muted\""}>'
-        f'<input type="checkbox" data-device="{_e(name)}"{" checked=\"\"" if enabled else ""} disabled="">'
-        f'{_e(name)}{"" if enabled else " (off)"}</label>'
-        for name, enabled in devices
-    )
+    box_parts = []
+    for name, enabled in devices:
+        lbl_cls = "" if enabled else ' class="muted"'
+        chk_attr = ' checked=""' if enabled else ""
+        off_text = "" if enabled else " (off)"
+        box_parts.append(
+            f'<label{lbl_cls}>'
+            f'<input type="checkbox" data-device="{_e(name)}"{chk_attr} disabled="">'
+            f'{_e(name)}{off_text}</label>'
+        )
+    boxes = "".join(box_parts)
     if unavailable:
         boxes += _span("muted", UNAVAILABLE_DEVICES)
     elif not boxes:
