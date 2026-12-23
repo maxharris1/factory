@@ -3719,6 +3719,116 @@ def test_trusted_host_runbook_example_runs_offline(tmp_path: Path, monkeypatch: 
     assert "run_trusted_qa_worker" in example and not re.search(r"/Users/|/home/|@|personal-", section)
 
 
+def _runbook_section(title: str) -> str:
+    runbook = (ROOT / "docs/qa-cursor-subscription.md").read_text(encoding="utf-8")
+    [section] = re.findall(rf"^## {re.escape(title)}\n(.*?)(?=^## )", runbook, re.M | re.S)
+    return section
+
+
+def _table_rows(section: str) -> list[list[str]]:
+    rows = [[cell.strip() for cell in line.strip("|").split("|")] for line in section.splitlines() if line.startswith("| `")]
+    assert rows
+    return rows
+
+
+def _run_route_check(source: Callable[[], object], capsys: pytest.CaptureFixture[str]) -> str:
+    [command] = re.findall(r"^```python\n(.*?)^```$", _runbook_section("Check the route without private data"), re.M | re.S)
+    capsys.readouterr()
+    exec(compile(command, "runbook", "exec"), {"build_source": source})
+    return capsys.readouterr().out.strip()
+
+
+def test_runbook_covers_every_prerequisite_in_the_order_the_worker_checks() -> None:
+    section = _runbook_section("Prove the production prerequisites")
+    gates = re.findall(r"^\d+\. `([a-z0-9-]+)`", section, re.M)
+    rows = _table_rows(section)
+    assert (*gates, *(row[0].strip("`") for row in rows)) == FIRST_MISSING_PROOF_ORDER
+    assert len(gates) == 3 and len(rows) == 7
+    records = "ProductionOptIn", *(type(getattr(_bound_bundle(), slot)).__name__ for _, slot in _BOUND_SLOTS)
+    assert [name for name in records if f"`{name}`" not in section] == []
+    codes = set(re.findall(r"refuses\s+with\s+`([a-z0-9-]+)`", section))
+    assert {"pilot-pass-only", "cancellation-unverified"} <= codes <= TRANSPORT_REFUSAL_CODES
+
+
+@pytest.mark.parametrize(("gate", "remove", "code"), _REMOVALS, ids=[gate for gate, _, _ in _REMOVALS])
+def test_runbook_route_check_names_the_first_missing_proof(
+    ready: Any, cloud_worker: _CloudWorker, capsys: pytest.CaptureFixture[str], gate: str, remove: Any, code: str
+) -> None:
+    lane, opt_in = ready()
+    _, refused = remove(lane, opt_in)
+    if gate == "explicit-grok-pin":
+        refused = replace(opt_in, approved_models=frozenset())
+    printed = _run_route_check(lambda: cloud_worker.source(refused), capsys)
+    state = "rolled-back" if code == "opt-in-disabled" else "refused"
+    assert printed == repr(TransportStatus("grok-cli", f"grok-cli-{opt_in.cli_version}", state, gate, code))
+    [candidate] = opt_in.candidates
+    private = (ACCOUNT, lane.brief, opt_in.checkout.checkout_dir, opt_in.checkout.head, candidate.profile.home, "login-7439")
+    assert [value for value in private if str(value) in printed] == []
+    assert _cli_calls(cloud_worker.cli) == (0, 0, 0) and _receipts(cloud_worker.cli_root) == []
+    assert not cloud_worker.rest_root.exists()
+
+
+def test_runbook_route_table_covers_every_state(
+    ready: Any, host: _TrustedHost, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, opt_in = ready()
+
+    def source() -> object:
+        return host.worker.source(opt_in)
+
+    seen = [host.plain().transport_status()]
+    assert cursor_cloud.create_for_worker().transport_status() == seen[0]
+    assert _run_route_check(source, capsys).endswith("state='ready', first_missing_proof=None, refusal_code=None)")
+    seen.append(host.worker.runner(opt_in).transport_status())
+    seen.append(host.worker.runner(replace(opt_in, proof_bundle=None)).transport_status())
+    host.worker.switch(None)
+    assert _run_route_check(source, capsys) == repr(host.trusted(opt_in).transport_status())
+    seen.append(host.trusted(opt_in).transport_status())
+    documented = [
+        (transport.strip("`"), state.strip("`"))
+        for transport, state, *_ in _table_rows(_runbook_section("Check the route without private data"))
+        if state.strip("`") in TRANSPORT_STATES
+    ]
+    assert sorted(documented) == sorted((status.transport, status.state) for status in seen)
+    assert {state for _, state in documented} == TRANSPORT_STATES
+
+
+def test_runbook_run_table_tells_a_legacy_run_from_a_verified_cli_run(ready: Any, host: _TrustedHost) -> None:
+    lane, opt_in = ready()
+    verdicts = {
+        re.escape(line.strip("`")).replace("<name>", r"(?!unknown)[\w.+-]+").replace("<release>", r"(?:unknown|\d+\.\d+\.\d+)"):
+            meaning.split(".")[0]
+        for line, meaning, *_ in _table_rows(_runbook_section("Check the route without private data"))
+        if line.startswith("`(machine ")
+    }
+
+    def verdict(runner: CursorCloudRunner, agent: str) -> str:
+        worker: Any = SimpleNamespace(runners={"cursor-cloud": runner})
+        row: Any = SimpleNamespace(runner="cursor-cloud", agent_id=agent)
+        line = QaWorker._describe(worker, row)
+        [meaning] = [meaning for pattern, meaning in verdicts.items() if re.fullmatch(pattern, line)]
+        return meaning
+
+    agent = host.trusted(opt_in).launch(lane).agent_id
+    assert verdict(host.trusted(opt_in), agent) == "Unverified CLI run"
+    item = _item(agent, ACCOUNT, "running", machine="worker-1", cli_version="1.4.0")
+    host.worker.use_lifecycle({"get": _j(item), "list": _j(_page([item]))})
+    host.worker.lifecycle.observe_run(agent)
+    assert verdict(host.trusted(opt_in), agent) == "Verified CLI run"
+    assert verdict(host.plain(), agent) == "Personal run without its source"
+
+    def rest(_self: object, _method: str, path: str, **_kwargs: object) -> dict[str, object]:
+        if path != "/v1/agents/bc-legacy":
+            raise RunnerOutage("cursor-cloud GET /v1/agents/{id} failed")
+        return {"env": {"id": "0e477120-dca1-11f1-8120-06b44be262b7"}}
+
+    host.worker.patch.setattr(CursorCloudRunner, "_request", rest)
+    for runner in (host.trusted(opt_in), host.plain()):
+        assert verdict(runner, "bc-legacy") == "Legacy REST run"
+        assert verdict(runner, "bc-unreadable") == "Undecided"
+    assert len(verdicts) == 5
+
+
 _REST_STATUS = ("cursor-api-v1", "cursor-api-v1")
 _CLI_STATUS = ("grok-cli", "grok-cli-1.4.0")
 _ROLLED_BACK = ("rolled-back", "trusted-opt-in", "opt-in-disabled")
