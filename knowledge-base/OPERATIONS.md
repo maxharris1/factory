@@ -254,9 +254,19 @@ state and the first missing proof, using only [fixed codes](../lib/qa_runners/gr
 and a redacted CLI version. The state is `metered-disabled`, `rolled-back`, `refused`
 or `ready`. Pass a lane to repeat its launch checks without sending. Without one it
 returns the last refusal or a check of the opt-in and control record alone, so `ready`
-there does not clear any particular lane. A failed send or duplicate check stays as the
-last refusal at `one-send-recovery` until that lane's run is found or a new send succeeds.
-Neither form looks for an earlier submission of a lane.
+there does not clear any particular lane. A version outside the known release forms shows
+as `grok-cli-unknown`.
+
+Neither form looks for an earlier submission of a lane, which leaves two limits:
+
+- With a lane, `ready` does not promise a new send. A readable send receipt for that lane
+  keeps its account eligible after the spend cutoff, so a launch can find the earlier run.
+  The launch still refuses a new send after the cutoff. If the receipt is missing or
+  damaged, the same check reports `spend-unprotected`.
+- Without a lane, only the last refusal shows. A failed send or duplicate check stays at
+  `one-send-recovery` until that lane's run is found, any lane's new send succeeds or another
+  refusal replaces it. A lane refused for another reason can therefore hide an unrecovered
+  run. Recover each affected lane even after the status stops naming it.
 
 To check the rollout without starting work, record the worker cutover time in
 Unix seconds. Bind that number to `:DEPLOY_TS` on a read-only SQLite snapshot.

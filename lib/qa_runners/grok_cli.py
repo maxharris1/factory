@@ -17,7 +17,7 @@ from lib.qa_runners.grok_cli_accounts import (
     ProfileKey,
     SelectedScope,
     TrustedEvidence,
-    eligible_models,
+    eligible_pins,
     measure_profile,
     select,
     whoami_gate,
@@ -39,7 +39,6 @@ from lib.qa_runners.grok_cli_contract import (
     contract_plan_gate,
     evaluate_contract,
     listing_proves_absence,
-    valid_cli_version,
 )
 from lib.qa_runners.grok_cli_help import capability_matrix_from_help
 from lib.qa_runners.grok_cli_lifecycle import (
@@ -162,6 +161,8 @@ _UNSELECTED_ACCOUNT = "unselected"
 PERSONAL_CLI_ENV = "ORCH_QA_GROK_CLI"
 _UNKNOWN_LABEL = "unknown"
 _VERSION_PREFIX = "grok-cli-"
+# A CLI may report any text after a release number, so only these suffixes are published.
+_RELEASE_RE = re.compile(r"\A[0-9]{1,4}(?:\.[0-9]{1,4}){2}(?:-(?:alpha|beta|rc)(?:\.?[0-9]{1,3})?|-synthetic)?\Z")
 _LABEL_RE = re.compile(r"\A[A-Za-z0-9._+-]{1,64}\Z")
 _PRIVATE_LABEL_RE = re.compile(r"key|token|secret|passw|bearer|cred|xai-[a-z0-9_-]{20,}", re.IGNORECASE)
 
@@ -175,8 +176,7 @@ def publishable_label(value: object) -> str:
 
 def publishable_version(value: object) -> str:
     """Return a CLI release version that is safe to publish, or ``unknown``."""
-    label = publishable_label(value)
-    return label if valid_cli_version(label) else _UNKNOWN_LABEL
+    return value if type(value) is str and _RELEASE_RE.fullmatch(value) is not None else _UNKNOWN_LABEL
 
 
 @dataclass(frozen=True)
@@ -206,7 +206,7 @@ class TransportStatus:
         else:
             label = self.version.removeprefix(_VERSION_PREFIX)
             valid = self.version == f"{_VERSION_PREFIX}{publishable_version(label)}" and {
-                "ready": label != _UNKNOWN_LABEL and refusal == (None, None),
+                "ready": refusal == (None, None),
                 "rolled-back": refusal == ("trusted-opt-in", "opt-in-disabled"),
                 "refused": (
                     self.first_missing_proof in FIRST_MISSING_PROOF_ORDER
@@ -685,6 +685,11 @@ def _pin_contract(opt_in: ProductionOptIn, pin: PinRequest) -> ContractDecision:
     )
 
 
+def _contract_params(contract: ContractDecision) -> frozenset[str]:
+    assert contract.matrix is not None
+    return frozenset(flag.removeprefix("--") for flag in contract.matrix.send_value_flags) & SUPPORTED_CLI_PARAMS
+
+
 def plan_production_launch(
     lane: object, opt_in: object, *, now: object, saved_account: Callable[[str], str | None] | None = None
 ) -> LaunchPreparation | ReadinessDecision:
@@ -714,7 +719,6 @@ def plan_production_launch(
         for value in (lane.lane_id, lane.brief, lane.repo, lane.base_ref, lane.environment_name)
     ):
         return _refuse("revision-and-environment", "invalid-target", pin, contract)
-    cli_params = frozenset(flag.removeprefix("--") for flag in contract.matrix.send_value_flags)
     target = LaunchTarget(
         lane_id=lane.lane_id,
         brief=lane.brief,
@@ -723,7 +727,7 @@ def plan_production_launch(
         account=_UNSELECTED_ACCOUNT,
         environment_name=lane.environment_name,
         approved=opt_in.approved_models,
-        cli_params=cli_params & SUPPORTED_CLI_PARAMS,
+        cli_params=_contract_params(contract),
     )
     fingerprint = environment_fingerprint(PROVIDER, lane.environment_name)
     measured = inspect_checkout(opt_in.checkout, target, fingerprint)
@@ -915,13 +919,32 @@ def _check_ping_contract(opt_in: ProductionOptIn) -> ContractDecision:
     return contract
 
 
-def _static_accounts(opt_in: ProductionOptIn, now: int | float) -> dict[str, tuple[str, ...]]:
-    """Return the approved models each account's own proof includes, refusing as ``select`` would when none does."""
-    models = tuple(model for model in sorted(opt_in.approved_models) if _validate_model(model, opt_in.approved_models) is None)
-    accounts: dict[str, tuple[str, ...]] = {}
+def _static_pins(opt_in: ProductionOptIn) -> tuple[PinRequest, ...]:
+    """Return each approved model on its own and with every setting that a served receipt names."""
+    served = getattr(opt_in.proof_bundle, "served_profile", None)
+    receipts = served.receipts if type(served) is ServedProfileProof and type(served.receipts) in (tuple, list) else ()
+    efforts = {effort for receipt in receipts if type(effort := getattr(receipt, "effort", None)) is str}
+    settings: list[dict[str, str]] = [{}]
+    for effort in sorted(efforts):
+        params = _lane_params(tuple(tuple(part.split("=", 1)) for part in effort.split(",")))
+        if not isinstance(params, Refusal):
+            settings.append(params)
+    return tuple(
+        PinRequest(model, params.get("effort"), params.get("speed"))
+        for model in sorted(opt_in.approved_models) if _validate_model(model, opt_in.approved_models) is None
+        for params in settings
+    )
+
+
+def _static_accounts(
+    opt_in: ProductionOptIn, contract: ContractDecision, now: int | float
+) -> dict[str, tuple[PinRequest, ...]]:
+    """Return the pins each account's own proof includes, refusing as ``select`` would when none does."""
+    pins, cli_params = _static_pins(opt_in), _contract_params(contract)
+    accounts: dict[str, tuple[PinRequest, ...]] = {}
     codes = set()
     for candidate in opt_in.candidates:
-        eligible = eligible_models(candidate, models, now)
+        eligible = eligible_pins(candidate, pins, now, cli_params)
         if isinstance(eligible, Refusal):
             codes.add(eligible.code)
         else:
@@ -932,25 +955,21 @@ def _static_accounts(opt_in: ProductionOptIn, now: int | float) -> dict[str, tup
 
 
 def _static_bundle_verdict(
-    opt_in: ProductionOptIn, accounts: Mapping[str, tuple[str, ...]], contract: ContractDecision, now: int | float
+    opt_in: ProductionOptIn, accounts: Mapping[str, tuple[PinRequest, ...]], contract: ContractDecision, now: int | float
 ) -> ProofBundleVerdict:
     """Return the verdict of the lane that gets furthest through the bundle, of all the lanes the opt-in can serve."""
     checkout = opt_in.checkout
     assert checkout is not None
-    served = getattr(opt_in.proof_bundle, "served_profile", None)
-    receipts = served.receipts if type(served) is ServedProfileProof and type(served.receipts) in (tuple, list) else ()
-    # A lane's params qualify only when a receipt served exactly them.
-    efforts = {effort for receipt in receipts if type(effort := getattr(receipt, "effort", None)) is str}
-    params: list[tuple[tuple[str, ...], ...]] = [
-        (), *(tuple(tuple(part.split("=", 1)) for part in effort.split(",")) for effort in sorted(efforts))
-    ]
     verdicts = [
         verify_proof_bundle(
             opt_in.proof_bundle,
             LaunchPlan(
                 lane=Lane(
                     lane_id="", brief="", repo="", base_ref="", environment_name=checkout.environment_name,
-                    model=model, model_params=model_params,  # type: ignore[arg-type]
+                    model=pin.model,
+                    model_params=tuple(
+                        (name, value) for name, value in (("effort", pin.effort), ("speed", pin.speed)) if value is not None
+                    ),
                 ),
                 account=account, observed_at=0,
                 environment_fingerprint=environment_fingerprint(PROVIDER, checkout.environment_name),
@@ -958,11 +977,29 @@ def _static_bundle_verdict(
             ),
             contract, now=now, max_age_seconds=opt_in.max_age_seconds,
         )
-        for account, models in accounts.items() for model in models for model_params in params
+        for account, pins in accounts.items() for pin in pins
     ]
     return max(verdicts, key=lambda verdict: (
         len(_BUNDLE_PROOFS) if verdict.first_missing_proof is None else _BUNDLE_PROOFS.index(verdict.first_missing_proof)
     ))
+
+
+def _control_covers_a_lane(
+    opt_in: ProductionOptIn, plan: LaunchPlan, contract: ContractDecision, now: int | float
+) -> bool:
+    """Report whether the opt-in can serve another revision with the control's account, environment and full pin."""
+    checkout = opt_in.checkout
+    assert checkout is not None
+    pin = resolve_pin(plan.lane, approved_models=opt_in.approved_models)
+    return (
+        type(pin) is PinRequest and plan.head != checkout.head
+        and plan.environment_fingerprint == environment_fingerprint(PROVIDER, checkout.environment_name)
+        and any(
+            not isinstance(eligible_pins(candidate, (pin,), now, _contract_params(contract)), Refusal)
+            and candidate.account == plan.account
+            for candidate in opt_in.candidates
+        )
+    )
 
 
 def _check_static_proofs(opt_in: object, now: int | float, control: RevisionControl | None) -> None:
@@ -985,7 +1022,7 @@ def _check_static_proofs(opt_in: object, now: int | float, control: RevisionCont
     ):
         if absent:
             raise TransportRefused("included-only-protection", code)
-    accounts = _static_accounts(opt_in, now)
+    accounts = _static_accounts(opt_in, contract, now)
     if control is None or opt_in.proof_bundle is not None:
         verdict = _static_bundle_verdict(opt_in, accounts, contract, now)
         if verdict.first_missing_proof is None:
@@ -999,6 +1036,8 @@ def _check_static_proofs(opt_in: object, now: int | float, control: RevisionCont
     )
     if refused is not None:
         raise TransportRefused(refused.first_missing_proof, refused.refusal_code)
+    if not _control_covers_a_lane(opt_in, control.record.launch_plan, contract, now):
+        raise TransportRefused("settled-zero-paid-billing", "qualification-scope-mismatch")
 
 
 class GrokCliTransport:
@@ -1052,8 +1091,9 @@ class GrokCliTransport:
     def transport_status(self, lane: Lane | None = None) -> TransportStatus:
         """Report the first missing proof. It never sends or writes, and reads nothing without a ``lane``.
 
-        With a ``lane`` it repeats the launch checks. Otherwise it reports the last refusal, or the first
-        proof that the opt-in lacks for every lane. Neither looks for an earlier submission of the lane.
+        With a ``lane`` it repeats the launch checks. The lane's saved send receipt relaxes the spend cutoff
+        there, so ``ready`` does not promise a new send. Otherwise it reports the last refusal from any lane, or
+        the first proof that the opt-in lacks for every lane. Neither looks for an earlier submission of the lane.
         """
         refusal: tuple[str, str] | None = None
         try:
@@ -1066,8 +1106,6 @@ class GrokCliTransport:
         except LaunchFailed as exc:
             refusal = _refusal_of(exc)
         version = _cli_version(self._opt_in)
-        if refusal is None and version == f"{_VERSION_PREFIX}{_UNKNOWN_LABEL}":
-            refusal = ("cli-contract", "contract-unverified")
         if refusal is None:
             return TransportStatus("grok-cli", version, "ready")
         state = "rolled-back" if refusal[1] == "opt-in-disabled" else "refused"

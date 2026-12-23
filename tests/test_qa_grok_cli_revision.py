@@ -24,13 +24,13 @@ from lib.qa_runners.pool import AccountState
 from tests.test_qa_grok_cli_accounts import Evidence
 from tests.test_qa_grok_cli_help import CLAP_CLOUD_HELP, CLAP_SEND_HELP
 from tests.test_qa_grok_cli_lifecycle import CANCEL_HELP, STOP_HELP, _make_lifecycle, _raw
-from tests.test_qa_grok_cli_plan import ACCOUNT, NOW, _git, git_fixture as git_fixture
+from tests.test_qa_grok_cli_plan import ACCOUNT, NOW, _git, _row, git_fixture as git_fixture
 from tests.test_qa_grok_cli_qualification import (
     POLICY, Authority, _authorize, control as control, no_send_or_fallback as no_send_or_fallback,
 )
 from tests.test_qa_grok_cli_send import _config, fake_cli as fake_cli, work_root as work_root
 from tests.test_qa_grok_cli_worker import (
-    _BOUND_MAX_AGE, _EMPTY_LISTING, _LIVE_HELP, _allow_lifecycle_cli, _clap_help, _cli_calls, _receipts,
+    _BOUND_MAX_AGE, _EMPTY_LISTING, _LIVE_HELP, _PINNED_PARAMS, _allow_lifecycle_cli, _clap_help, _cli_calls, _receipts,
     _with_2_0_25_help, no_rest as no_rest, ready as ready,
 )
 
@@ -659,6 +659,56 @@ def test_opt_in_check_reads_the_control_record_without_its_authority(rig, monkey
     monkeypatch.setattr(rig.authority, "authorization_for", lambda _id: pytest.fail("read the authority"))
     assert _refusal(transport) == expected
     assert _refusal(rig.transport(rig.opt_b, rig.control)) == _READY
+
+
+def _pinned_control(rig):
+    """The same control, run with explicit settings that its receipt served."""
+    plan, bundle = rig.record.launch_plan, rig.record.bundle
+    [receipt] = bundle.served_profile.receipts
+    receipt = replace(receipt, effort="effort=high,speed=fast", source="independent")
+    record = replace(
+        rig.record, launch_plan=replace(plan, lane=replace(plan.lane, model_params=_PINNED_PARAMS)),
+        bundle=replace(bundle, served_profile=replace(bundle.served_profile, receipts=(receipt,))),
+    )
+    return RevisionControl(record, Authority(replace(rig.authority.auth, model_params=_PINNED_PARAMS)), POLICY)
+
+
+def _unlist_effort(rig):
+    [candidate] = rig.opt_b.candidates
+    changed = replace(candidate, proof={**candidate.proof, "listing": [_row(efforts=["low"])]})
+    rig.opt_b.evidence.enroll(changed, "login-7439")
+    return replace(rig.opt_b, candidates=(changed,))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(_unlist_effort, id="unlisted-settings"),
+        pytest.param(lambda rig: replace(rig.opt_a, proof_bundle=None), id="control-head"),
+    ],
+)
+def test_opt_in_check_needs_a_lane_the_control_can_cover(rig, change):
+    control, lane = _pinned_control(rig), replace(rig.lane_b, model_params=_PINNED_PARAMS)
+    allowed = rig.transport(rig.opt_b, control)
+    assert _refusal(allowed) == _refusal(allowed, lane) == _READY
+
+    opt_in = change(rig)
+    transport = rig.transport(opt_in, control)
+    assert _refusal(transport) == ("refused", "settled-zero-paid-billing", "qualification-scope-mismatch")
+    commits = (opt_in.checkout.head, opt_in.checkout.trusted_base)
+    for params in (_PINNED_PARAMS, (), (("effort", "low"),)):
+        assert _refusal(transport, replace(lane, commits=commits, model_params=params))[0] == "refused"
+
+
+def test_another_lanes_refusal_replaces_the_recovery_refusal(rig):
+    rig.configure(list_pages=_listing(_run(rig.lane_b, "run-b")))
+    transport = rig.transport(rig.opt_b, rig.control)
+    with pytest.raises(RunnerOutage, match="^grok-send-duplicate-listed$"):
+        transport.launch(rig.lane_b)
+    with pytest.raises(LaunchFailed, match="^grok-transport-missing-pin$"):
+        transport.launch(replace(rig.lane_b, lane_id="lane-other", model=None, model_params=()))
+    assert _refusal(transport) == ("refused", "explicit-grok-pin", "missing-pin")
+    assert rig.cli.invocations() == []
 
 
 def test_submission_gate_refuses_what_it_did_not_plan(rig):

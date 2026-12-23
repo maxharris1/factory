@@ -15,6 +15,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -2101,12 +2102,14 @@ def test_transport_refuses_new_send_after_spend_cutoff(
     monkeypatch.setitem(globals(), "NOW", opened + 1)
     [receipt] = _receipts(work_root)
     saved = receipt.read_bytes()
+    assert _diagnosis(transport(opt_in).transport_status(lane)) == _READY_STATUS
     with pytest.raises(LaunchFailed, match="^grok-transport-spend-unprotected$"):
         transport(opt_in).launch(replace(lane, lane_id="lane-other"))
     receipt.write_bytes(saved.replace(lane.commits[0].encode(), b"0" * 40))
     with pytest.raises(LaunchFailed, match="^grok-send-receipt-binding-mismatch$"):
         transport(opt_in).launch(lane)
     receipt.write_bytes(b"{}")
+    assert _diagnosis(transport(opt_in).transport_status(lane)) == ("refused", _PROTECTION, "spend-unprotected")
     with pytest.raises(LaunchFailed, match="^grok-transport-spend-unprotected$"):
         transport(opt_in).launch(lane)
     assert len(fake_cli.probes()) == len(fake_cli.invocations()) == 1 and fake_cli.reads() == []
@@ -3574,7 +3577,7 @@ def test_cursor_cloud_diagnostics_transport_status_invariants() -> None:
     assert TRANSPORT_STATES == {"metered-disabled", "rolled-back", "refused", "ready"}
     for fields in (
         (*_REST_STATUS, "ready"), (*_REST_STATUS, "metered-disabled"), (*_CLI_STATUS, "ready"),
-        (*_CLI_STATUS, *_ROLLED_BACK), ("grok-cli", "grok-cli-unknown", *_ROLLED_BACK),
+        ("grok-cli", "grok-cli-unknown", "ready"), (*_CLI_STATUS, *_ROLLED_BACK), ("grok-cli", "grok-cli-unknown", *_ROLLED_BACK),
         *((*_CLI_STATUS, "refused", FIRST_MISSING_PROOF_ORDER[0], code)
           for code in TRANSPORT_REFUSAL_CODES - {"opt-in-disabled"}),
         *((*_CLI_STATUS, "refused", step, "missing-proof") for step in FIRST_MISSING_PROOF_ORDER),
@@ -3587,7 +3590,7 @@ def test_cursor_cloud_diagnostics_transport_status_invariants() -> None:
     for invalid in (
         (marker, "cursor-api-v1", "ready"), ("cursor-api-v1", marker, "ready"), (*_REST_STATUS, marker),
         (*_REST_STATUS, "rolled-back"), (*_REST_STATUS, "metered-disabled", "cli-contract", "contract-unverified"),
-        (*_CLI_STATUS, "metered-disabled"), (*_CLI_STATUS, marker), ("grok-cli", "grok-cli-unknown", "ready"),
+        (*_CLI_STATUS, "metered-disabled"), (*_CLI_STATUS, marker), ("grok-cli", "grok-cli-1.4.0-login-7439", "ready"),
         ("grok-cli", "grok-cli-login-7439", "ready"), ("grok-cli", f"grok-cli-/{marker}", "ready"), ("grok-cli", f"grok-cli-token-{marker}", "ready"),
         ("grok-cli", f"grok-cli-xai-{marker}{'a' * 20}", "ready"), ("grok-cli", "1.4.0", "ready"),
         (*_CLI_STATUS, "ready", "cli-contract", "contract-unverified"), (*_CLI_STATUS, "refused"),
@@ -3703,17 +3706,25 @@ def test_cursor_cloud_diagnostics_distinguishes_rest_and_cli_runs(ready: Any, cl
 
 @pytest.mark.parametrize(
     ("observed", "published"),
-    [("login-7439", "unknown"), ("1.4", "unknown"), ("1.4.0", "1.4.0"), ("2.0.26-rc.1", "2.0.26-rc.1")],
+    [
+        ("login-7439", "unknown"), ("1.4", "unknown"), ("1.4.0", "1.4.0"), ("2.0.26-rc.1", "2.0.26-rc.1"),
+        ("2.0.26-beta", "2.0.26-beta"), ("1.4.0-login-7439", "unknown"), ("1.4.0-rc.login-7439", "unknown"),
+        ("1.4.0-rc.1-login-7439", "unknown"), ("1.4.0-rc.7439", "unknown"), ("1.4.0-7439", "unknown"),
+    ],
 )
 def test_cursor_cloud_diagnostics_publishes_only_release_versions(
     ready: Any, cloud_worker: _CloudWorker, observed: str, published: str
 ) -> None:
     lane, opt_in = ready()
     agent = cloud_worker.runner(opt_in).launch(lane).agent_id
-    row = _item(agent, ACCOUNT, "running", machine="worker-1", cli_version=observed)
-    cloud_worker.use_lifecycle({"get": _j(row), "list": _j(_page([row]))})
+    item = _item(agent, ACCOUNT, "running", machine="worker-1", cli_version=observed)
+    cloud_worker.use_lifecycle({"get": _j(item), "list": _j(_page([item]))})
     cloud_worker.lifecycle.observe_run(agent)
-    assert cloud_worker.runner(opt_in).describe(agent) == AgentInfo("worker-1", f"grok-cli-{published}")
+    runner = cloud_worker.runner(opt_in)
+    assert runner.describe(agent) == AgentInfo("worker-1", f"grok-cli-{published}")
+    worker: Any = SimpleNamespace(runners={"cursor-cloud": runner})
+    row: Any = SimpleNamespace(runner="cursor-cloud", agent_id=agent)
+    assert QaWorker._describe(worker, row) == f"(machine worker-1, agent grok-cli-{published})"
     configured = cloud_worker.runner(replace(opt_in, cli_version=observed)).transport_status()
     assert configured.version == f"grok-cli-{published}"
 
@@ -3766,6 +3777,40 @@ def test_cursor_cloud_diagnostics_opt_in_check_allows_any_lane_it_can_serve(
     ))
     assert _diagnosis(runner.transport_status()) == _READY_STATUS
     assert _diagnosis(cloud_worker.runner(opt_in).transport_status(lane)) == _READY_STATUS
+
+
+def test_cursor_cloud_diagnostics_unrecognized_release_stays_launchable(ready: Any, cloud_worker: _CloudWorker) -> None:
+    lane, opt_in = ready()
+    version = "1.4.0-login-7439"
+    opt_in = replace(
+        opt_in, cli_version=version, help_fixtures=replace(opt_in.help_fixtures, cli_version=version),
+        capability_evidence=_evidence_for(version),
+    )
+    runner = cloud_worker.runner(opt_in)
+    for named in (None, lane):
+        assert runner.transport_status(named) == TransportStatus("grok-cli", "grok-cli-unknown", "ready")
+    assert runner.launch(lane).adopted is False
+
+
+@pytest.mark.parametrize(
+    ("mutate", "code"),
+    [
+        pytest.param(_with_account_proof(listing=[_row(efforts=["low"], speeds=["standard"])]), "unrepresentable",
+                     id="unlisted-settings"),
+        pytest.param(_with_account_proof(listing=[_row(speeds=["standard"])]), "unrepresentable", id="unlisted-speed"),
+        pytest.param(_without_effort_flag, "contract-incompatible", id="no-effort-flag"),
+    ],
+)
+def test_cursor_cloud_diagnostics_opt_in_check_needs_a_receipt_some_lane_can_use(
+    ready: Any, cloud_worker: _CloudWorker, mutate: Any, code: str
+) -> None:
+    lane, opt_in = mutate(*ready(model_params=_PINNED_PARAMS))
+    runner = cloud_worker.runner(opt_in)
+    assert _diagnosis(runner.transport_status()) == ("refused", _SERVED, "profile-not-qualified")
+    assert _diagnosis(runner.transport_status(lane))[2] == code
+    for model_params in ((), (("effort", "low"),), (("speed", "standard"),), (("effort", "low"), ("speed", "standard"))):
+        assert _diagnosis(runner.transport_status(replace(lane, model_params=model_params)))[0] == "refused"
+    assert _cli_calls(cloud_worker.cli) == (0, 0, 0)
 
 
 def test_cursor_cloud_diagnostics_ping_refusals_and_redaction(ready: Any, cloud_worker: _CloudWorker) -> None:
