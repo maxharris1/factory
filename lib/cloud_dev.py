@@ -14,7 +14,9 @@ independently of the active QA worker stream.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import subprocess
 import tarfile
 import tempfile
 import time
@@ -31,6 +33,7 @@ from lib.brief.cloud_dev import (
     render_cloud_plan_brief,
 )
 from lib.factory_md import FactoryConfig
+from lib.github_actions import TOKEN_VARIABLES
 from lib.handoff import HandoffError, parse_comment, plan_estimate
 from lib.qa_runners import (
     Lane,
@@ -404,6 +407,25 @@ def _append_artifact_links(handoff_text: str, published: Sequence[artifact_store
     if not block:
         return handoff_text
     return f"{handoff_text.rstrip()}\n\n{block}\n"
+
+
+def repo_visibility(repo: str) -> artifact_store.ArtifactVisibility:
+    """Query GitHub visibility for `repo`, failing closed to `'public'` on error."""
+    env = {k: v for k, v in os.environ.items() if k not in TOKEN_VARIABLES}
+    proc = subprocess.run(
+        ["gh", "repo", "view", repo, "--json", "isPrivate"],
+        capture_output=True,
+        timeout=30,
+        env=env,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return "public"
+    try:
+        data = json.loads(proc.stdout.decode("utf-8"))
+    except ValueError:
+        return "public"
+    return "private" if data.get("isPrivate") is True else "public"
 
 
 def issue_target_from_job(job: Job, tracker: str) -> str:

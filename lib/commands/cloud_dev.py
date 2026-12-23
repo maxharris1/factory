@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import fcntl
-import json
 import os
 import signal
-import subprocess
 import sys
 import threading
 from collections.abc import Callable, Mapping
@@ -20,7 +18,6 @@ from lib.commands.common import (
     _machines_path,
     _runtime_config,
 )
-from lib.github_actions import TOKEN_VARIABLES
 from lib.linear_upload import HttpLinear, LinearClient
 from lib.orch_yml import OrchConfig, Project
 from lib.poll_source import LivePollSource
@@ -76,29 +73,11 @@ class _TrackerCommentPoster:
         )
 
 
-def _repo_visibility(repo: str) -> artifact_store.ArtifactVisibility:
-    env = {k: v for k, v in os.environ.items() if k not in TOKEN_VARIABLES}
-    proc = subprocess.run(
-        ["gh", "repo", "view", repo, "--json", "isPrivate"],
-        capture_output=True,
-        timeout=30,
-        env=env,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return "public"
-    try:
-        data = json.loads(proc.stdout.decode("utf-8"))
-    except ValueError:
-        return "public"
-    return "private" if data.get("isPrivate") is True else "public"
-
-
 def _project_context_lookup(
     config: OrchConfig,
     source: LivePollSource,
     *,
-    visibility_probe: Callable[[str], artifact_store.ArtifactVisibility] = _repo_visibility,
+    visibility_probe: Callable[[str], artifact_store.ArtifactVisibility] = cloud_dev.repo_visibility,
 ) -> Callable[[str], cloud_dev.CloudRepoContext | None]:
     projects: dict[str, Project] = {p.repo.lower(): p for p in config.projects}
     vis_cache: dict[str, artifact_store.ArtifactVisibility] = {}
