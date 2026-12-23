@@ -256,6 +256,25 @@ Cancelling an open lane looks up its earlier launch and never sends one. Follow 
 Keep the CLI and REST work roots separate. The [worker tests](../tests/test_qa_grok_cli_worker.py)
 cover each missing proof, rollback, cancellation and old REST receipts.
 
+`CursorCloudRunner.transport_status()` names the transport for new launches, its
+state and the first missing proof, using only [fixed codes](../lib/qa_runners/grok_cli.py)
+and a redacted CLI version. The state is `metered-disabled`, `rolled-back`, `refused`
+or `ready`. Pass a lane to repeat its launch checks without sending. Without one it
+returns the last refusal or a check of the opt-in and control record alone, so `ready`
+there does not clear any particular lane. A version outside the known release forms shows
+as `grok-cli-unknown`.
+
+Neither form looks for an earlier submission of a lane, which leaves two limits:
+
+- With a lane, `ready` does not promise a new send. A readable send receipt for that lane
+  keeps its account eligible after the spend cutoff, so a launch can find the earlier run.
+  The launch still refuses a new send after the cutoff. If the receipt is missing or
+  damaged, the same check reports `spend-unprotected`.
+- Without a lane, only the last refusal shows. A failed send or duplicate check stays at
+  `one-send-recovery` until that lane's run is found, any lane's new send succeeds or another
+  refusal replaces it. A lane refused for another reason can therefore hide an unrecovered
+  run. Recover each affected lane even after the status stops naming it.
+
 To check the rollout without starting work, record the worker cutover time in
 Unix seconds. Bind that number to `:DEPLOY_TS` on a read-only SQLite snapshot.
 Expect zero new accepted Cursor launches. Adoption can update `started_at`
@@ -328,6 +347,33 @@ causes; confirmed provider outages and unverified or mixed runs still apply a
 shared runner-wide cooldown. The
 [project-unresolved tests](../tests/test_qa_project_unresolved.py) verify
 isolation, overlap precedence and redacted diagnostics across restarts.
+
+## Recover a QA lane that started in the wrong repository
+
+Before any fetch or checkout, each [QA brief](../lib/brief/qa.py) checks that the
+starting clone belongs to the ticket's repository. It accepts a single GitHub
+`origin` for that repository or the binding tag the factory writes into the clones
+it prepares. A folder name or a commit SHA alone never counts. On failure the lane
+prints `Repository check failed:`, hands over a BLOCKED result and never boots.
+Read `setup` in that lane's `result.json`:
+
+- **`repository-mismatch`:** the clone names another repository. Correct the
+  repository mapping of the provider environment.
+- **`repository-unverified`:** nothing proved the repository. The clone has no
+  GitHub origin or binding tag, has two origin URLs or binding tags, or rewrites
+  its origin with `insteadOf`. Check the form of the clone's origin. For
+  `claude-cloud` and `local-docker`, also check that the prepared checkout on the
+  host has one `refs/tags/factory-qa/repo-*` tag. If the host has it and the lane
+  still reports this, the tag did not reach the provider's workspace.
+
+After the fix, let the normal requeue start a new lane. Never add a remote or a tag
+inside a lane's clone to pass the check. The result omits the origin URL, so inspect
+the origin on the host or in the provider's settings.
+
+The provider accepted and started this lane, and its `checkout-start` receipt can
+confirm that. A `launch-unresolved` lane has no acknowledgment and no result. For
+that, see [the section above](#reconcile-an-uncertain-claude-cloud-launch). The
+[brief tests](../tests/test_qa_brief.py) cover both outcomes and the hand-over.
 
 ## Diagnose QA setup readiness and recover
 

@@ -14,9 +14,10 @@ from dataclasses import dataclass, field, fields, replace
 from math import isfinite
 from typing import Protocol, TypeGuard
 
-from lib.qa_runners import Lane, LaunchFailed
+from lib.qa_runners import Lane
 from lib.qa_runners.grok_cli import (
-    LaunchPreparation, ProductionOptIn, ProductionProofBundle, ProofBundleVerdict, ReadinessDecision,
+    FIRST_MISSING_PROOF_ORDER, LaunchPreparation, ProductionOptIn, ProductionProofBundle, ProofBundleVerdict,
+    ReadinessDecision, TransportRefused,
     evaluate_production_readiness, plan_production_launch, verify_proof_bundle,
 )
 from lib.qa_runners.grok_cli_contract import (
@@ -33,6 +34,7 @@ __all__ = [
     "QualificationAuthority",
     "QualifiedRevision",
     "RevisionControl",
+    "check_control_record",
     "control_fixture_digest",
     "evaluate_revision",
     "help_digest",
@@ -47,6 +49,12 @@ CONTROL_REFUSAL_CODES: frozenset[str] = frozenset({
     "control-proof-refused", "qualification-scope-mismatch",
 })
 
+# The control stands in for the lane's proof bundle, so a refused control lacks the bundle's first proof.
+_PROTECTION, _BILLING = "included-only-protection", "settled-zero-paid-billing"
+_BUNDLE_STEPS = FIRST_MISSING_PROOF_ORDER[FIRST_MISSING_PROOF_ORDER.index(_BILLING):]
+_EARLIER_STEPS = {
+    "invalid-clock": "trusted-opt-in", "contract-unverified": "cli-contract", "contract-incompatible": "cli-contract",
+}
 _SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _COMMIT_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _DIGEST_FIELDS = ("control_fixture_digest", "login_digest", "subscription_scope_digest", "help_digest")
@@ -106,6 +114,7 @@ class ControlVerification:
     bundle_verdict: ProofBundleVerdict | None = None
     absence: AbsenceDecision | None = None
     authorization: ControlAuthorization | None = field(default=None, repr=False)
+    first_missing_proof: str | None = None
 
     def __post_init__(self) -> None:
         verdict = self.bundle_verdict
@@ -113,7 +122,7 @@ class ControlVerification:
             raise ValueError("a control verification holds a field outside its closed types")
         if self.verified:
             if (
-                self.refusal_code is not None
+                self.refusal_code is not None or self.first_missing_proof is not None
                 or verdict is None or verdict.first_missing_proof is not None
                 or type(self.absence) is not AbsenceDecision or self.absence.proves_absence is not True
                 or type(self.authorization) is not ControlAuthorization
@@ -122,6 +131,8 @@ class ControlVerification:
             return
         if type(self.refusal_code) is not str or self.refusal_code not in CONTROL_REFUSAL_CODES:
             raise ValueError("a refused control requires a refusal code from the closed vocabulary")
+        if self.first_missing_proof not in (None, *FIRST_MISSING_PROOF_ORDER):
+            raise ValueError("a refused control names a first missing proof outside the closed order")
         if self.absence is not None or self.authorization is not None:
             raise ValueError("a refused control cannot carry an absence decision or an authorization")
 
@@ -190,20 +201,14 @@ def _binds(auth: ControlAuthorization, approval_policy_id: str, plan: LaunchPlan
     )
 
 
-def _refuse(code: str, verdict: ProofBundleVerdict | None = None) -> ControlVerification:
-    return ControlVerification(False, refusal_code=code, bundle_verdict=verdict)
+def _refuse(code: str, verdict: ProofBundleVerdict | None = None, step: str | None = None) -> ControlVerification:
+    step = step or (verdict and verdict.first_missing_proof) or _EARLIER_STEPS.get(code, _BILLING)
+    return ControlVerification(False, refusal_code=code, bundle_verdict=verdict, first_missing_proof=step)
 
 
-def verify_control(
-    control: object,
-    authority: object,
-    contract_decision: object,
-    *,
-    approval_policy_id: object,
-    now: object,
-    max_age_seconds: object = DEFAULT_MAX_AGE_SECONDS,
-) -> ControlVerification:
-    """Verify an authorized control on its own revision. It never sends, launches or registers anything."""
+def _record_issue(
+    control: object, contract_decision: object, approval_policy_id: object, now: object, max_age_seconds: object
+) -> ControlVerification | None:
     if not (_is_number(now) and _is_number(max_age_seconds)) or not (
         now >= 0 and 0 <= max_age_seconds <= DEFAULT_MAX_AGE_SECONDS
     ):
@@ -216,6 +221,37 @@ def verify_control(
         return _refuse("invalid-control")
     if contract_decision.status != "compatible":
         return _refuse(f"contract-{contract_decision.status}")
+    return None
+
+
+def check_control_record(
+    control: object, contract_decision: object, *, approval_policy_id: object, now: object, max_age_seconds: object
+) -> ControlVerification | None:
+    """Return the refusal that the record earns on its own, without asking the authority about it."""
+    issue = _record_issue(control, contract_decision, approval_policy_id, now, max_age_seconds)
+    if issue is not None:
+        return issue
+    assert isinstance(control, ControlRecord)
+    verdict = verify_proof_bundle(
+        control.bundle, control.launch_plan, contract_decision, now=now, max_age_seconds=max_age_seconds
+    )
+    return None if verdict.first_missing_proof is None else _refuse("control-proof-refused", verdict)
+
+
+def verify_control(
+    control: object,
+    authority: object,
+    contract_decision: object,
+    *,
+    approval_policy_id: object,
+    now: object,
+    max_age_seconds: object = DEFAULT_MAX_AGE_SECONDS,
+) -> ControlVerification:
+    """Verify an authorized control on its own revision. It never sends, launches or registers anything."""
+    issue = _record_issue(control, contract_decision, approval_policy_id, now, max_age_seconds)
+    if issue is not None:
+        return issue
+    assert isinstance(control, ControlRecord) and isinstance(now, (float, int))
 
     qualification_id = control.qualification_id
     try:
@@ -238,7 +274,7 @@ def verify_control(
     )
     if verdict.first_missing_proof is not None:
         return _refuse("control-proof-refused", verdict)
-    assert isinstance(control.bundle, ProductionProofBundle)
+    assert isinstance(control.bundle, ProductionProofBundle) and isinstance(approval_policy_id, str)
     if not _binds(auth, approval_policy_id, control.launch_plan, control.bundle):
         return _refuse("qualification-scope-mismatch", verdict)
     return ControlVerification(True, bundle_verdict=verdict, absence=verdict.absence, authorization=auth)
@@ -317,14 +353,16 @@ def _verify_for_candidate(
         control, authority, candidate.contract_decision, approval_policy_id=approval_policy_id,
         now=now, max_age_seconds=opt_in.max_age_seconds,
     )
+    if not result.verified and result.first_missing_proof not in _BUNDLE_STEPS:
+        return result
+    plan = candidate.launch_plan
+    assert isinstance(now, (float, int))
+    if not 0 <= now - plan.observed_at <= opt_in.max_age_seconds:
+        return _refuse("qualification-expired", step=_PROTECTION)
     if not result.verified:
         return result
     auth = result.authorization
     assert auth is not None and isinstance(control, ControlRecord)
-    plan = candidate.launch_plan
-    assert isinstance(now, (float, int))
-    if not 0 <= now - plan.observed_at <= opt_in.max_age_seconds:
-        return _refuse("qualification-expired")
     if (
         plan.head == auth.control_head
         or plan.lane.lane_id in (control.launch_plan.lane.lane_id, auth.control_attempt_id)
@@ -355,7 +393,7 @@ def revision_submission_gate(
     *,
     clock: Callable[[], int | float],
 ) -> None:
-    """Requalify B just before its send, raising ``LaunchFailed`` unless everything still holds.
+    """Requalify B just before its send, raising ``TransportRefused`` unless everything still holds.
 
     ``absence`` is B's own duplicate check and ``stop_command`` is what B's executable offers now; the control's
     never substitute for them. Saved receipts are ignored because B's submitting receipt already exists here and
@@ -363,23 +401,23 @@ def revision_submission_gate(
     evidence must still hold at that time.
     """
     if type(control) is not RevisionControl:
-        raise LaunchFailed("grok-transport-invalid-control")
+        raise TransportRefused(_BILLING, "invalid-control")
     current = plan_production_launch(lane, opt_in, now=clock())
     if isinstance(current, ReadinessDecision):
-        raise LaunchFailed(f"grok-transport-{current.refusal_code}")
+        raise TransportRefused(current.first_missing_proof, current.refusal_code)
     verification = _verify_for_candidate(
         current, opt_in, now=clock(), control=control.record, authority=control.authority,
         approval_policy_id=control.approval_policy_id,
     )
     if not verification.verified:
-        raise LaunchFailed(f"grok-transport-{verification.refusal_code}")
+        raise TransportRefused(verification.first_missing_proof, verification.refusal_code)
     if (
         type(plan) is not LaunchPlan
         or replace(current.launch_plan, observed_at=plan.observed_at) != plan
         or current.contract_decision != contract
         or current.resolved_pin != expected_pin
     ):
-        raise LaunchFailed("grok-transport-plan-drift")
+        raise TransportRefused(_PROTECTION, "plan-drift")
     # The control proved unattended cancellation with this one command.
     assert isinstance(opt_in, ProductionOptIn) and opt_in.capability_evidence is not None
     proven = opt_in.capability_evidence.remote_terminal_confirmation
@@ -392,10 +430,10 @@ def revision_submission_gate(
         expected_pin=expected_pin,
     )
     if not consumer.ready_for_launch_gate:
-        raise LaunchFailed("grok-transport-consumer-gate-refused")
-    code = _expiry_issue(current, opt_in, control.record, verification.authorization, now=clock())
-    if code is not None:
-        raise LaunchFailed(f"grok-transport-{code}")
+        raise TransportRefused("unattended-cancellation", "consumer-gate-refused")
+    expired = _expiry_issue(current, opt_in, control.record, verification.authorization, now=clock())
+    if expired is not None:
+        raise TransportRefused(*expired)
 
 
 def _expiry_issue(
@@ -405,17 +443,16 @@ def _expiry_issue(
     auth: ControlAuthorization | None,
     *,
     now: int | float,
-) -> str | None:
-    """Recheck everything dated in an already qualified revision, without any external read."""
+) -> tuple[str, str] | None:
+    """Return the step and code of the first dated proof that expired after qualification, without any external read."""
     max_age = opt_in.max_age_seconds
-    if (
-        auth is None or not auth.issued_at <= now < auth.expires_at
-        or not 0 <= now - current.launch_plan.observed_at <= max_age
-    ):
-        return "qualification-expired"
+    if not 0 <= now - current.launch_plan.observed_at <= max_age:
+        return _PROTECTION, "qualification-expired"
     if not 0 <= now - current.scope.login_observed_at <= max_age:
-        return "stale-binding"
+        return _PROTECTION, "stale-binding"
+    if auth is None or not auth.issued_at <= now < auth.expires_at:
+        return _BILLING, "qualification-expired"
     verdict = verify_proof_bundle(
         record.bundle, record.launch_plan, current.contract_decision, now=now, max_age_seconds=max_age
     )
-    return None if verdict.first_missing_proof is None else "control-proof-refused"
+    return None if verdict.first_missing_proof is None else (verdict.first_missing_proof, "control-proof-refused")

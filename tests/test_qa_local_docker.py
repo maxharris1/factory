@@ -14,6 +14,7 @@ from lib import qa_evidence, qa_runners
 from lib.factory_md import QA_RUNNERS, QaRunner, parse_factory_md
 from lib.handoff import parse_comment
 from lib.qa_runners import Lane, LaunchFailed, RunnerOutage
+from lib.qa_runners._claude_cloud_exec import repository_binding_tag
 from lib.qa_runners.local_docker import (
     DEFAULT_IMAGE,
     RUNNER_NAME,
@@ -451,11 +452,15 @@ def test_lane_clone_serves_the_brief_commit_commands_without_the_host_cache(tmp_
     git("commit", "-am", "pr", cwd=source)
     head = git("rev-parse", "HEAD", cwd=source)
     git("checkout", "main", cwd=source)
+    git("tag", "factory-qa", "main", cwd=source)
     launched = _runner(tmp_path, FakeDocker()).launch(_lane("brief-commands", commits=(head, base)))
 
     worktree = tmp_path / "lanes" / launched.agent_id / "worktree"
     assert git("rev-parse", "HEAD", cwd=worktree) == base
     assert git("remote", "get-url", "origin", cwd=worktree) == "/workspace"
+    assert git("for-each-ref", "--format=%(refname) %(objectname)", "refs/tags", cwd=worktree) == (
+        f"{repository_binding_tag('MaxHarris1/Cleffy')} {base}"
+    )
     objects = [path for path in (worktree / ".git" / "objects").rglob("*") if path.is_file()]
     assert objects and all(path.stat().st_nlink == 1 for path in objects), "lane objects share no inode with the cache"
 

@@ -17,6 +17,7 @@ from lib.qa_runners.grok_cli_accounts import (
     ProfileKey,
     SelectedScope,
     TrustedEvidence,
+    eligible_pins,
     measure_profile,
     select,
     whoami_gate,
@@ -56,6 +57,8 @@ from lib.qa_runners.grok_cli_plan import (
     LaunchTarget,
     PinRequest,
     Refusal,
+    checkout_spec_issue,
+    child_env_issue,
     inspect_checkout,
 )
 from lib.qa_runners.grok_cli_observer import observe_bound_attempt
@@ -70,6 +73,7 @@ from lib.qa_runners.grok_cli_send import GrokCliSender, SavedRun
 from lib.qa_runners.pool import AccountStateReader
 from lib.qa_trial_profiles import OMITTED, PIN, BoundProfile, ExecutionReceipt, environment_fingerprint, qualify_attempt
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
+from lib.redact import redact
 
 if TYPE_CHECKING:
     from lib.qa_runners.grok_cli_qualification import RevisionControl
@@ -91,6 +95,11 @@ __all__ = [
     "ReadinessDecision",
     "SavedAttempt",
     "ServedProfileProof",
+    "TRANSPORT_NAMES",
+    "TRANSPORT_REFUSAL_CODES",
+    "TRANSPORT_STATES",
+    "TransportRefused",
+    "TransportStatus",
     "UnattendedCancellationProof",
     "evaluate_production_readiness",
     "evaluate_versioned_contract",
@@ -99,6 +108,8 @@ __all__ = [
     "observe_bound_attempt",
     "observe_versioned_records",
     "plan_production_launch",
+    "publishable_label",
+    "publishable_version",
     "resolve_pin",
     "verify_proof_bundle",
 ]
@@ -116,16 +127,96 @@ READINESS_REFUSAL_CODES: frozenset[str] = EXCLUSION_CODES | REASONS | frozenset(
     "absence-unproved", "cancellation-unverified", "consumer-gate-refused",
 })
 
+# grok_cli_qualification imports this module, so its codes are repeated here.
+_CONTROL_ONLY_REFUSAL_CODES = frozenset({
+    "invalid-control", "qualification-unauthorized", "qualification-revoked", "qualification-expired",
+    "control-proof-refused", "qualification-scope-mismatch",
+})
+_TRANSPORT_ONLY_REFUSAL_CODES = frozenset({
+    "config", "invalid-binding", "invalid-agent-id", "stop-unconfigured", "stale-binding", "swapped-profile",
+    "ping-refused",
+})
+# What GrokCliSender raises, without its prefix, when a lane's receipt, listing or send is in doubt.
+_RECOVERY_REFUSAL_CODES = frozenset({
+    "agent-already-bound", "cli-failed", "crash", "duplicate-listed", "malformed-reply", "oversize",
+    "receipt-binding-mismatch", "receipt-cleanup", "receipt-oversize", "receipt-unreadable", "receipt-write",
+    "reconcile-ambiguous", "reconcile-list-cli-failed", "reconcile-list-crash", "reconcile-list-malformed",
+    "reconcile-list-oversize", "reconcile-list-spawn", "reconcile-list-stdin-failed", "reconcile-list-timeout",
+    "reconcile-list-truncated", "stdin-failed", "submission-unresolved", "timeout",
+})
+TRANSPORT_NAMES: frozenset[str] = frozenset({"cursor-api-v1", "grok-cli"})
+TRANSPORT_STATES: frozenset[str] = frozenset({"metered-disabled", "rolled-back", "refused", "ready"})
+TRANSPORT_REFUSAL_CODES: frozenset[str] = (
+    READINESS_REFUSAL_CODES | _CONTROL_ONLY_REFUSAL_CODES | _TRANSPORT_ONLY_REFUSAL_CODES | _RECOVERY_REFUSAL_CODES
+)
+
 # Copies of the grok_cli_plan pin rules: lib/ may not add private cross-module imports.
 _AUTO_SEGMENTS = frozenset({"auto", "default", "latest"})
 _GROK_PIN_RE = re.compile(r"\Agrok-[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
 _PARAM_VALUE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
 _SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_COMMIT_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _BUNDLE_PROOFS = FIRST_MISSING_PROOF_ORDER[5:]
 _BUNDLE_PROOF_SET = frozenset(_BUNDLE_PROOFS)
 _FIRST_BUNDLE_PROOF = _BUNDLE_PROOFS[0]
 _UNSELECTED_ACCOUNT = "unselected"
 PERSONAL_CLI_ENV = "ORCH_QA_GROK_CLI"
+_UNKNOWN_LABEL = "unknown"
+_VERSION_PREFIX = "grok-cli-"
+# A CLI may report any text after a release number, so only these suffixes are published.
+_RELEASE_RE = re.compile(r"\A[0-9]{1,4}(?:\.[0-9]{1,4}){2}(?:-(?:alpha|beta|rc)(?:\.?[0-9]{1,3})?|-synthetic)?\Z")
+_LABEL_RE = re.compile(r"\A[A-Za-z0-9._+-]{1,64}\Z")
+_PRIVATE_LABEL_RE = re.compile(r"key|token|secret|passw|bearer|cred|xai-[a-z0-9_-]{20,}", re.IGNORECASE)
+
+
+def publishable_label(value: object) -> str:
+    """Return a machine label that is safe to publish, or ``unknown``."""
+    if type(value) is not str or _LABEL_RE.fullmatch(value) is None or _PRIVATE_LABEL_RE.search(value):
+        return _UNKNOWN_LABEL
+    return value if redact(value) == value else _UNKNOWN_LABEL
+
+
+def publishable_version(value: object) -> str:
+    """Return a CLI release version that is safe to publish, or ``unknown``."""
+    return value if type(value) is str and _RELEASE_RE.fullmatch(value) is not None else _UNKNOWN_LABEL
+
+
+@dataclass(frozen=True)
+class TransportStatus:
+    """Which transport a runner uses and the first proof it lacks. Every field comes from a closed vocabulary."""
+
+    transport: str
+    version: str
+    state: str
+    first_missing_proof: str | None = None
+    refusal_code: str | None = None
+
+    def __post_init__(self) -> None:
+        refusal = (self.first_missing_proof, self.refusal_code)
+        if (
+            any(type(value) is not str for value in (self.transport, self.version, self.state))
+            or any(type(value) not in (str, type(None)) for value in refusal)
+            or self.transport not in TRANSPORT_NAMES
+            or self.state not in TRANSPORT_STATES
+        ):
+            raise ValueError("a transport status holds a field outside its closed vocabulary")
+        if self.transport == "cursor-api-v1":
+            valid = (
+                self.version == self.transport and self.state in ("metered-disabled", "ready")
+                and refusal == (None, None)
+            )
+        else:
+            label = self.version.removeprefix(_VERSION_PREFIX)
+            valid = self.version == f"{_VERSION_PREFIX}{publishable_version(label)}" and {
+                "ready": refusal == (None, None),
+                "rolled-back": refusal == ("trusted-opt-in", "opt-in-disabled"),
+                "refused": (
+                    self.first_missing_proof in FIRST_MISSING_PROOF_ORDER
+                    and self.refusal_code in TRANSPORT_REFUSAL_CODES - {"opt-in-disabled"}
+                ),
+            }.get(self.state, False)
+        if not valid:
+            raise ValueError("a transport status holds a combination outside its closed vocabulary")
 
 
 def _validate_model(model: object, approved_models: frozenset[str]) -> Refusal | None:
@@ -498,6 +589,14 @@ _BUNDLE_PROOF_CHECKS: tuple[tuple[str, str, type[ProofScope], _ProofDomainCheck]
 assert tuple(name for name, _, _, _ in _BUNDLE_PROOF_CHECKS) == _BUNDLE_PROOFS
 
 
+def _bundle_issue(bundle: object) -> str | None:
+    if type(bundle) is not ProductionProofBundle:
+        return "pilot-pass-only" if isinstance(bundle, Mapping) and "pilot" in bundle else "missing-proof"
+    if all(getattr(bundle, slot) is None for _, slot, _, _ in _BUNDLE_PROOF_CHECKS):
+        return "pilot-pass-only" if bundle.pilot_report is not None else "missing-proof"
+    return None
+
+
 def verify_proof_bundle(
     bundle: object,
     launch_plan: object,
@@ -511,11 +610,8 @@ def verify_proof_bundle(
         return ProofBundleVerdict(_FIRST_BUNDLE_PROOF, "invalid-clock", None)
     if type(launch_plan) is not LaunchPlan:
         return ProofBundleVerdict(_FIRST_BUNDLE_PROOF, "scope-mismatch", None)
-    if type(bundle) is not ProductionProofBundle:
-        code = "pilot-pass-only" if isinstance(bundle, Mapping) and "pilot" in bundle else "missing-proof"
-        return ProofBundleVerdict(_FIRST_BUNDLE_PROOF, code, None)
-    if all(getattr(bundle, slot) is None for _, slot, _, _ in _BUNDLE_PROOF_CHECKS):
-        code = "pilot-pass-only" if bundle.pilot_report is not None else "missing-proof"
+    code = _bundle_issue(bundle)
+    if code is not None:
         return ProofBundleVerdict(_FIRST_BUNDLE_PROOF, code, None)
 
     absence: AbsenceDecision | None = None
@@ -592,6 +688,11 @@ def _pin_contract(opt_in: ProductionOptIn, pin: PinRequest) -> ContractDecision:
     )
 
 
+def _contract_params(contract: ContractDecision) -> frozenset[str]:
+    assert contract.matrix is not None
+    return frozenset(flag.removeprefix("--") for flag in contract.matrix.send_value_flags) & SUPPORTED_CLI_PARAMS
+
+
 def plan_production_launch(
     lane: object, opt_in: object, *, now: object, saved_account: Callable[[str], str | None] | None = None
 ) -> LaunchPreparation | ReadinessDecision:
@@ -621,7 +722,6 @@ def plan_production_launch(
         for value in (lane.lane_id, lane.brief, lane.repo, lane.base_ref, lane.environment_name)
     ):
         return _refuse("revision-and-environment", "invalid-target", pin, contract)
-    cli_params = frozenset(flag.removeprefix("--") for flag in contract.matrix.send_value_flags)
     target = LaunchTarget(
         lane_id=lane.lane_id,
         brief=lane.brief,
@@ -630,7 +730,7 @@ def plan_production_launch(
         account=_UNSELECTED_ACCOUNT,
         environment_name=lane.environment_name,
         approved=opt_in.approved_models,
-        cli_params=cli_params & SUPPORTED_CLI_PARAMS,
+        cli_params=_contract_params(contract),
     )
     fingerprint = environment_fingerprint(PROVIDER, lane.environment_name)
     checkout = opt_in.checkout
@@ -768,6 +868,45 @@ def _attempt_issue(saved: object, agent_id: str) -> str | None:
     return None if matches else "absent-binding"
 
 
+class TransportRefused(LaunchFailed):
+    """A refusal that names its step in ``FIRST_MISSING_PROOF_ORDER``."""
+
+    def __init__(self, step: str | None, code: str | None, detail: str = "") -> None:
+        assert step is not None and code is not None
+        super().__init__(f"grok-transport-{code}{detail}")
+        self.step, self.code = step, code
+
+
+_SEND_REFUSALS: Mapping[str, tuple[str, str]] = {
+    "contract-unverified": ("cli-contract", "contract-unverified"),
+    "spawn": ("cli-contract", "contract-unverified"),
+    "private-delivery-unavailable": ("cli-contract", "contract-incompatible"),
+    "send-flags-unavailable": ("cli-contract", "contract-incompatible"),
+    "stale": ("included-only-protection", "stale-binding"),
+    "spend-unprotected": ("included-only-protection", "spend-unprotected"),
+    "absence-unproved": ("one-send-recovery", "absence-unproved"),
+    "work-root": ("one-send-recovery", "recovery-unverified"),
+    **{code: ("one-send-recovery", code) for code in _RECOVERY_REFUSAL_CODES},
+}
+
+
+def _refusal_of(exc: LaunchFailed | RunnerOutage) -> tuple[str, str]:
+    if isinstance(exc, TransportRefused):
+        return exc.step, exc.code
+    token = str(exc)
+    code = token.removeprefix("grok-send-")
+    if code.startswith("probe-"):
+        return "cli-contract", "contract-unverified"
+    if code not in _SEND_REFUSALS and (isinstance(exc, RunnerOutage) or token.startswith("grok-cli state: ")):
+        return "one-send-recovery", "recovery-unverified"
+    return _SEND_REFUSALS.get(code, ("revision-and-environment", "invalid-target"))
+
+
+def _cli_version(opt_in: object) -> str:
+    label = opt_in.cli_version if type(opt_in) is ProductionOptIn else None
+    return f"{_VERSION_PREFIX}{publishable_version(label)}"
+
+
 def _ping_pin(opt_in: ProductionOptIn) -> PinRequest:
     approved = opt_in.approved_models
     if opt_in.operator_pin is not None:
@@ -776,13 +915,154 @@ def _ping_pin(opt_in: ProductionOptIn) -> PinRequest:
             approved_models=approved, operator_pin=opt_in.operator_pin,
         )
         if isinstance(pin, Refusal):
-            raise LaunchFailed(f"grok-transport-{pin.code}")
+            raise TransportRefused("explicit-grok-pin", pin.code)
         return pin
     if type(approved) is frozenset and all(type(model) is str for model in approved):
         for model in sorted(approved):
             if _validate_model(model, approved) is None:
                 return PinRequest(model)
-    raise LaunchFailed("grok-transport-missing-pin")
+    raise TransportRefused("explicit-grok-pin", "missing-pin")
+
+
+def _check_ping_contract(opt_in: ProductionOptIn) -> ContractDecision:
+    contract = _pin_contract(opt_in, _ping_pin(opt_in))
+    if contract.status != "compatible":
+        raise TransportRefused("cli-contract", f"contract-{contract.status}")
+    return contract
+
+
+def _static_pins(opt_in: ProductionOptIn) -> tuple[PinRequest, ...]:
+    """Return each approved model on its own and with every setting that a served receipt names."""
+    served = getattr(opt_in.proof_bundle, "served_profile", None)
+    receipts = served.receipts if type(served) is ServedProfileProof and type(served.receipts) in (tuple, list) else ()
+    efforts = {effort for receipt in receipts if type(effort := getattr(receipt, "effort", None)) is str}
+    settings: list[dict[str, str]] = [{}]
+    for effort in sorted(efforts):
+        params = _lane_params(tuple(tuple(part.split("=", 1)) for part in effort.split(",")))
+        if not isinstance(params, Refusal):
+            settings.append(params)
+    return tuple(
+        PinRequest(model, params.get("effort"), params.get("speed"))
+        for model in sorted(opt_in.approved_models) if _validate_model(model, opt_in.approved_models) is None
+        for params in settings
+    )
+
+
+def _static_candidates(
+    opt_in: ProductionOptIn, contract: ContractDecision, now: int | float
+) -> list[tuple[Candidate, tuple[PinRequest, ...]]]:
+    """Return each usable candidate with the pins its own proof includes, refusing as ``select`` would without one."""
+    pins, cli_params = _static_pins(opt_in), _contract_params(contract)
+    usable: list[tuple[Candidate, tuple[PinRequest, ...]]] = []
+    codes = set()
+    for candidate in opt_in.candidates:
+        eligible = eligible_pins(candidate, pins, now, cli_params)
+        if not isinstance(eligible, Refusal):
+            eligible = child_env_issue(candidate.profile, opt_in.environ) or eligible
+        if isinstance(eligible, Refusal):
+            codes.add(eligible.code)
+        else:
+            usable.append((candidate, eligible))
+    if not usable:
+        raise TransportRefused("included-only-protection", codes.pop() if len(codes) == 1 else "no-eligible-candidate")
+    return usable
+
+
+def _static_bundle_verdict(
+    opt_in: ProductionOptIn, usable: Sequence[tuple[Candidate, tuple[PinRequest, ...]]], contract: ContractDecision,
+    now: int | float,
+) -> ProofBundleVerdict:
+    """Return the verdict of the lane that gets furthest through the bundle, of all the lanes the opt-in can serve."""
+    checkout = opt_in.checkout
+    assert checkout is not None
+    verdicts = [
+        verify_proof_bundle(
+            opt_in.proof_bundle,
+            LaunchPlan(
+                lane=Lane(
+                    lane_id="", brief="", repo="", base_ref="", environment_name=checkout.environment_name,
+                    model=pin.model,
+                    model_params=tuple(
+                        (name, value) for name, value in (("effort", pin.effort), ("speed", pin.speed)) if value is not None
+                    ),
+                ),
+                account=candidate.account, observed_at=0,
+                environment_fingerprint=environment_fingerprint(PROVIDER, checkout.environment_name),
+                cwd="", branch="", head=checkout.head, trusted_base=checkout.trusted_base, env=(),
+            ),
+            contract, now=now, max_age_seconds=opt_in.max_age_seconds,
+        )
+        for candidate, pins in usable for pin in pins
+    ]
+    return max(verdicts, key=lambda verdict: (
+        len(_BUNDLE_PROOFS) if verdict.first_missing_proof is None else _BUNDLE_PROOFS.index(verdict.first_missing_proof)
+    ))
+
+
+def _control_covers_a_lane(
+    opt_in: ProductionOptIn, candidates: Sequence[Candidate], plan: LaunchPlan, contract: ContractDecision,
+    now: int | float,
+) -> bool:
+    """Report whether a candidate can serve another revision with the control's account, environment and full pin."""
+    checkout = opt_in.checkout
+    assert checkout is not None
+    pin = resolve_pin(plan.lane, approved_models=opt_in.approved_models)
+    lane = plan.lane
+    return (
+        type(pin) is PinRequest and plan.head != checkout.head
+        and all(type(sha) is str and _COMMIT_RE.fullmatch(sha) for sha in (plan.head, plan.trusted_base))
+        and all(type(name) is str and name.strip() for name in (lane.lane_id, lane.brief, lane.repo, lane.base_ref))
+        and plan.environment_fingerprint == environment_fingerprint(PROVIDER, checkout.environment_name)
+        and any(
+            not isinstance(eligible_pins(candidate, (pin,), now, _contract_params(contract)), Refusal)
+            and candidate.account == plan.account
+            for candidate in candidates
+        )
+    )
+
+
+def _check_static_proofs(opt_in: object, now: int | float, control: RevisionControl | None) -> None:
+    """Refuse at the first proof that no lane could pass, reading nothing outside the opt-in and the control record."""
+    from lib.qa_runners.grok_cli_qualification import check_control_record
+
+    code = _opt_in_issue(opt_in, now)
+    if code is not None:
+        raise TransportRefused("trusted-opt-in", code)
+    assert isinstance(opt_in, ProductionOptIn)
+    # A lane that names its own model never uses the operator pin, so a bad one does not stop every lane.
+    contract = _check_ping_contract(replace(opt_in, operator_pin=None))
+    checkout_issue = checkout_spec_issue(opt_in.checkout)
+    if checkout_issue is not None:
+        raise TransportRefused("revision-and-environment", checkout_issue.code)
+    bound = all(callable(getattr(opt_in.evidence, name, None)) for name in ("login_for", "bindings_for"))
+    for absent, code in (
+        (not opt_in.candidates, "no-candidates"), (not bound, "unbound"),
+        (not callable(opt_in.states), "missing-state"),
+    ):
+        if absent:
+            raise TransportRefused("included-only-protection", code)
+    usable = _static_candidates(opt_in, contract, now)
+    if control is None or opt_in.proof_bundle is not None:
+        verdict = _static_bundle_verdict(opt_in, usable, contract, now)
+        if verdict.first_missing_proof is None:
+            return
+        if control is None:
+            raise TransportRefused(verdict.first_missing_proof, verdict.refusal_code)
+    assert control is not None
+    # A control also holds the subscription to the opt-in's own age limit, before the control's proofs count.
+    fresh = [
+        candidate for candidate, _ in usable if _is_fresh(candidate.proof["observed_at"], now, opt_in.max_age_seconds)
+    ]
+    if not fresh:
+        raise TransportRefused("included-only-protection", "qualification-expired")
+    refused = check_control_record(
+        control.record, contract, approval_policy_id=control.approval_policy_id, now=now,
+        max_age_seconds=opt_in.max_age_seconds,
+    )
+    if refused is not None:
+        raise TransportRefused(refused.first_missing_proof, refused.refusal_code)
+    if not _control_covers_a_lane(opt_in, fresh, control.record.launch_plan, contract, now):
+        raise TransportRefused("settled-zero-paid-billing", "qualification-scope-mismatch")
 
 
 class GrokCliTransport:
@@ -823,6 +1103,38 @@ class GrokCliTransport:
         self._read_status = read_status
         self._clock = clock
         self._revision_control = revision_control
+        self._refusals: tuple[tuple[str, str, str], ...] = ()
+        self._unrecovered_lane: str | None = None
+
+    def _forget_refusal(self, source: str) -> None:
+        self._refusals = tuple(entry for entry in self._refusals if entry[0] != source)
+
+    def _record_refusal(self, source: str, exc: LaunchFailed | RunnerOutage) -> None:
+        self._forget_refusal(source)
+        self._refusals += ((source, *_refusal_of(exc)),)
+
+    def transport_status(self, lane: Lane | None = None) -> TransportStatus:
+        """Report the first missing proof. It never sends or writes, and reads nothing without a ``lane``.
+
+        With a ``lane`` it repeats the launch checks. The lane's saved send receipt relaxes the spend cutoff
+        there, so ``ready`` does not promise a new send. Otherwise it reports the last refusal from any lane, or
+        the first proof that the opt-in lacks for every lane. Neither looks for an earlier submission of the lane.
+        """
+        refusal: tuple[str, str] | None = None
+        try:
+            if lane is not None:
+                self._qualify_launch(lane)
+            elif self._refusals:
+                refusal = self._refusals[-1][1:]
+            else:
+                _check_static_proofs(self._opt_in, self._clock(), self._revision_control)
+        except LaunchFailed as exc:
+            refusal = _refusal_of(exc)
+        version = _cli_version(self._opt_in)
+        if refusal is None:
+            return TransportStatus("grok-cli", version, "ready")
+        state = "rolled-back" if refusal[1] == "opt-in-disabled" else "refused"
+        return TransportStatus("grok-cli", version, state, *refusal)
 
     @property
     def work_roots(self) -> tuple[Path | None, ...]:
@@ -856,7 +1168,7 @@ class GrokCliTransport:
         try:
             return RequestedProfile(model=pin.model, effort=pin.effort)
         except ValueError:
-            raise LaunchFailed("grok-transport-invalid-binding") from None
+            raise TransportRefused("explicit-grok-pin", "invalid-binding") from None
 
     def _register_bound(self, launched: Launched, account: str, requested: RequestedProfile | None) -> Launched:
         if self._lifecycle is None or requested is None:
@@ -874,7 +1186,7 @@ class GrokCliTransport:
                 raise LaunchFailed("grok-transport-invalid-binding")
             return self._register_bound(launched, saved.account, self._requested_profile(pin))
 
-    def _adopt_or_refuse(self, lane: object, code: str | None) -> Launched:
+    def _adopt_or_refuse(self, lane: object, refusal: TransportRefused) -> Launched:
         """Return the lane's completed launch despite a refusal, so rollback or stale proof never loses its run."""
         saved = None
         if type(lane) is Lane:
@@ -883,13 +1195,13 @@ class GrokCliTransport:
             except RunnerOutage:
                 pass
         if saved is None or saved.launched is None:
-            raise LaunchFailed(f"grok-transport-{code}")
+            raise refusal
         assert isinstance(lane, Lane)
         approved = frozenset({saved.lane.model})
         if lane.model is not None and resolve_pin(lane, approved_models=approved) != resolve_pin(
             saved.lane, approved_models=approved
         ):
-            raise LaunchFailed(f"grok-transport-{code}")
+            raise refusal
         return self._register_saved(saved, saved.launched)
 
     def _live_stop_command(self, plan: LaunchPlan) -> tuple[str, ...] | None:
@@ -909,56 +1221,86 @@ class GrokCliTransport:
         # Keep the planned account first if load changed. The sender rechecks the spend cutoff this relaxes.
         current = plan_production_launch(lane, opt_in, now=self._clock(), saved_account=lambda _lane_id: plan.account)
         if isinstance(current, ReadinessDecision):
-            raise LaunchFailed(f"grok-transport-{current.refusal_code}")
+            raise TransportRefused(current.first_missing_proof, current.refusal_code)
         same = replace(
             current,
             launch_plan=replace(current.launch_plan, observed_at=plan.observed_at),
             scope=replace(current.scope, login_observed_at=prepared.scope.login_observed_at),
         )
         if same != prepared:
-            raise LaunchFailed("grok-transport-plan-drift")
+            raise TransportRefused("included-only-protection", "plan-drift")
         now = self._clock()
         if not _is_fresh(current.scope.login_observed_at, now, opt_in.max_age_seconds):
-            raise LaunchFailed("grok-transport-stale-binding")
+            raise TransportRefused("included-only-protection", "stale-binding")
         decision = _evaluate_prepared_readiness(current, opt_in, now=now, stop_ready=stop_ready)
         if not decision.allowed:
-            raise LaunchFailed(f"grok-transport-{decision.refusal_code}")
+            raise TransportRefused(decision.first_missing_proof, decision.refusal_code)
 
-    def launch(self, lane: Lane) -> Launched:
-        from lib.qa_runners.grok_cli_qualification import (
-            QualifiedRevision, qualify_preparation, revision_submission_gate,
-        )
+    def _qualify_launch(
+        self, lane: Lane
+    ) -> tuple[LaunchPreparation, RequestedProfile | None, RevisionControl | None]:
+        """Plan the launch and check its proofs without sending. A returned control must qualify again at submission."""
+        from lib.qa_runners.grok_cli_qualification import QualifiedRevision, qualify_preparation
 
         now, control = self._clock(), self._revision_control
         prepared = plan_production_launch(lane, self._opt_in, now=now, saved_account=self._sender.saved_account)
         if isinstance(prepared, ReadinessDecision):
-            return self._adopt_or_refuse(lane, prepared.refusal_code)
-        pin, contract, plan = prepared.resolved_pin, prepared.contract_decision, prepared.launch_plan
-        requested = self._requested_profile(pin)
+            raise TransportRefused(prepared.first_missing_proof, prepared.refusal_code)
+        requested = self._requested_profile(prepared.resolved_pin)
         if control is None or self._opt_in.proof_bundle is not None:
             decision = _evaluate_prepared_readiness(prepared, self._opt_in, now=now)
             if decision.allowed:
-                launched = self._sender.send(
-                    plan, contract=contract, submission_gate=lambda: self._recheck_submission(lane, prepared)
-                )
-                return self._register_bound(launched, plan.account, requested)
+                return prepared, requested, None
             if control is None:
-                return self._adopt_or_refuse(lane, decision.refusal_code)
+                raise TransportRefused(decision.first_missing_proof, decision.refusal_code)
         assert control is not None
         qualified = qualify_preparation(
             prepared, self._opt_in, now=now, control=control.record, authority=control.authority,
             approval_policy_id=control.approval_policy_id,
         )
         if not isinstance(qualified, QualifiedRevision):
-            return self._adopt_or_refuse(lane, qualified.refusal_code)
-        launched = self._sender.send(
-            plan,
-            contract=contract,
-            revision_gate=lambda absence: revision_submission_gate(
-                control, lane, self._opt_in, plan, contract, pin, absence,
-                self._live_stop_command(plan), clock=self._clock,
-            ),
-        )
+            raise TransportRefused(qualified.first_missing_proof, qualified.refusal_code)
+        return prepared, requested, control
+
+    def launch(self, lane: Lane) -> Launched:
+        try:
+            launched = self._launch(lane)
+        except (LaunchFailed, RunnerOutage) as exc:
+            self._record_refusal("launch", exc)
+            self._unrecovered_lane = lane.lane_id if self._refusals[-1][1] == "one-send-recovery" else None
+            raise
+        if not launched.adopted:
+            self._refusals = ()
+        return self._recovered(lane, launched)
+
+    def _recovered(self, lane: Lane, launched: Launched) -> Launched:
+        """Drop the launch refusal that this lane's now identified run resolves."""
+        if lane.lane_id == self._unrecovered_lane:
+            self._forget_refusal("launch")
+            self._unrecovered_lane = None
+        return launched
+
+    def _launch(self, lane: Lane) -> Launched:
+        from lib.qa_runners.grok_cli_qualification import revision_submission_gate
+
+        try:
+            prepared, requested, control = self._qualify_launch(lane)
+        except TransportRefused as refusal:
+            return self._adopt_or_refuse(lane, refusal)
+        pin, contract, plan = prepared.resolved_pin, prepared.contract_decision, prepared.launch_plan
+        if control is None:
+            launched = self._sender.send(
+                plan, contract=contract, submission_gate=lambda: self._recheck_submission(lane, prepared)
+            )
+        else:
+            launched = self._sender.send(
+                plan,
+                contract=contract,
+                revision_gate=lambda absence: revision_submission_gate(
+                    control, lane, self._opt_in, plan, contract, pin, absence,
+                    self._live_stop_command(plan), clock=self._clock,
+                ),
+            )
         return self._register_bound(launched, plan.account, requested)
 
     def recover(self, lane: Lane) -> Launched | None:
@@ -970,7 +1312,7 @@ class GrokCliTransport:
         if saved is None:
             return None
         if saved.launched is not None:
-            return self._register_saved(saved, saved.launched)
+            return self._recovered(lane, self._register_saved(saved, saved.launched))
         opt_in = self._opt_in
         if type(opt_in) is ProductionOptIn:
             opt_in = replace(opt_in, enabled=True)
@@ -987,7 +1329,7 @@ class GrokCliTransport:
             raise LaunchFailed(f"grok-transport-{prepared.refusal_code}")
         requested = self._requested_profile(prepared.resolved_pin)
         plan = prepared.launch_plan
-        return self._register_bound(self._sender.reconcile(plan), plan.account, requested)
+        return self._recovered(lane, self._register_bound(self._sender.reconcile(plan), plan.account, requested))
 
     def observe(self, agent_id: str) -> RecordObservation:
         """Read a saved attempt's remote record, the same way for a poll and after a restart. It never sends."""
@@ -1043,27 +1385,33 @@ class GrokCliTransport:
     def describe(self, agent_id: str) -> AgentInfo:
         if self._lifecycle is not None and type(agent_id) is str and agent_id.strip():
             try:
-                return self._lifecycle.describe(agent_id)
+                info = self._lifecycle.describe(agent_id)
             except (LaunchFailed, RunnerOutage, ValueError):
                 pass
-        version = self._opt_in.cli_version if type(self._opt_in) is ProductionOptIn else None
-        if type(version) is not str or not version.strip():
-            version = "unknown"
-        return AgentInfo("unknown", f"grok-cli-{version}")
+            else:
+                label = publishable_version(info.version.removeprefix(_VERSION_PREFIX))
+                return AgentInfo(publishable_label(info.machine), f"{_VERSION_PREFIX}{label}")
+        return AgentInfo(_UNKNOWN_LABEL, _cli_version(self._opt_in))
 
     def ping(self) -> str:
+        try:
+            self._check_ping()
+        except LaunchFailed as exc:
+            self._record_refusal("ping", exc)
+            raise
+        self._forget_refusal("ping")
+        return _cli_version(self._opt_in)
+
+    def _check_ping(self) -> None:
         code = _opt_in_issue(self._opt_in, self._clock())
         if code is not None:
-            raise LaunchFailed(f"grok-transport-{code}")
+            raise TransportRefused("trusted-opt-in", code)
         if self._lifecycle is None:
-            raise LaunchFailed("grok-transport-stop-unconfigured")
-        contract = _pin_contract(self._opt_in, _ping_pin(self._opt_in))
-        if contract.status != "compatible":
-            raise LaunchFailed(f"grok-transport-contract-{contract.status}")
+            raise TransportRefused("unattended-cancellation", "stop-unconfigured")
+        _check_ping_contract(self._opt_in)
         assessment = assess_capability(self._lifecycle.probe_capabilities())
         if not assessment.unattended_capable:
-            raise LaunchFailed(f"grok-transport-ping-refused: {', '.join(assessment.refusal_reasons)}")
-        return f"grok-cli-{self._opt_in.cli_version}"
+            raise TransportRefused("unattended-cancellation", "ping-refused", f": {', '.join(assessment.refusal_reasons)}")
 
 
 @dataclass(frozen=True, repr=False)
