@@ -559,6 +559,7 @@ class TrackedTicket:
 
     changed_files_count: int | None = None
     brief_unread: bool = False
+    issue_refresh_failed: bool = False
 
     @property
     def no_ci_base(self) -> str | None:

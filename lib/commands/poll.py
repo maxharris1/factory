@@ -411,6 +411,7 @@ def _runtime(
         hold_carry=_hold_carry,
         qa_diff=_qa_diff,
         qa_targets=_qa_targets,
+        qa_feature_map=source.qa_feature_map,
         moved_head=_moved_head_probe,
         stack_bounds=_stack_bounds_probe,
         retarget_delta=_retarget_delta_probe,

@@ -436,27 +436,37 @@ def _worktree_issue(root: Path, repo: str) -> Refusal | None:
     return None
 
 
-def inspect_checkout(
-    checkout: object, target: LaunchTarget, expected_fingerprint: str
-) -> MeasuredCheckout | Refusal:
+def checkout_spec_issue(checkout: object) -> Refusal | None:
+    """Return the refusal that the checkout's own fields earn, without reading the directory."""
     if checkout is None:
         return Refusal("missing-checkout", "checkout")
     if not isinstance(checkout, CheckoutSpec):
         return Refusal("invalid-checkout", "checkout")
-    if (
-        checkout.environment_name != target.environment_name
-        or environment_fingerprint(PROVIDER, checkout.environment_name) != expected_fingerprint
-    ):
+    if not _non_empty_str(checkout.environment_name):
         return Refusal("environment-mismatch", "environment_name")
     for name in ("trusted_base", "head"):
         revision = getattr(checkout, name)
         if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
             return Refusal("invalid-checkout", name)
-    directory = checkout.checkout_dir
-    if not isinstance(directory, (Path, str)) or not directory:
+    if not isinstance(checkout.checkout_dir, (Path, str)) or not checkout.checkout_dir:
         return Refusal("checkout-missing", "checkout_dir")
+    return None
+
+
+def inspect_checkout(
+    checkout: object, target: LaunchTarget, expected_fingerprint: str
+) -> MeasuredCheckout | Refusal:
+    issue = checkout_spec_issue(checkout)
+    if issue is not None:
+        return issue
+    assert isinstance(checkout, CheckoutSpec)
+    if (
+        checkout.environment_name != target.environment_name
+        or environment_fingerprint(PROVIDER, checkout.environment_name) != expected_fingerprint
+    ):
+        return Refusal("environment-mismatch", "environment_name")
     try:
-        root = Path(directory).resolve(strict=True)
+        root = Path(checkout.checkout_dir).resolve(strict=True)
         if not root.is_dir():
             return Refusal("checkout-missing", "checkout_dir")
     except (OSError, ValueError, RuntimeError):
@@ -586,12 +596,8 @@ def _resolve_approved_git_config(
     return str(resolved_env)
 
 
-def child_env(
-    profile: object,
-    environ: object,
-    *,
-    checkout_cwd: Path | str | None = None,
-) -> tuple[tuple[str, str], ...] | Refusal:
+def child_env_issue(profile: object, environ: object) -> Refusal | None:
+    """Return the refusal that the profile and environment earn on their own, without reading any path."""
     if profile is None:
         return Refusal("missing-profile", "profile")
     if not isinstance(profile, ChildProfile):
@@ -616,8 +622,6 @@ def child_env(
         if _API_KEY_OVERRIDE_RE.search(key):
             return Refusal("api-key-override", "environ")
 
-    env_key_set = set(env_keys)
-
     if not isinstance(profile.approved_git_config, Mapping):
         return Refusal("invalid-profile", "approved_git_config")
 
@@ -625,14 +629,30 @@ def child_env(
         if isinstance(key, str) and _API_KEY_OVERRIDE_RE.search(key):
             return Refusal("api-key-override", "profile")
 
-    approved_paths: dict[str, Path] = {}
     for key, raw_path in profile.approved_git_config.items():
-        if not isinstance(key, str) or key not in APPROVED_GIT_CONFIG_VARS:
+        if not isinstance(key, str) or key not in APPROVED_GIT_CONFIG_VARS or _clean_abs_path(raw_path) is None:
             return Refusal("invalid-profile", "approved_git_config")
-        cleaned = _clean_abs_path(raw_path)
-        if cleaned is None:
-            return Refusal("invalid-profile", "approved_git_config")
-        approved_paths[key] = cleaned
+
+    for name in ("home", "grok_home"):
+        if _clean_abs_path(getattr(profile, name)) is None:
+            return Refusal("profile-not-isolated", name)
+    if _clean_abs_path(profile.home) == _clean_abs_path(profile.grok_home):
+        return Refusal("profile-not-isolated", "grok_home")
+    return None
+
+
+def child_env(
+    profile: object,
+    environ: object,
+    *,
+    checkout_cwd: Path | str | None = None,
+) -> tuple[tuple[str, str], ...] | Refusal:
+    issue = child_env_issue(profile, environ)
+    if issue is not None:
+        return issue
+    assert isinstance(profile, ChildProfile) and isinstance(environ, Mapping)
+    env_key_set = set(environ)
+    approved_paths = {key: Path(raw_path) for key, raw_path in profile.approved_git_config.items()}
 
     cwd_path: Path | None = None
     if checkout_cwd is not None:

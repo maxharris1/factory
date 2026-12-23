@@ -35,8 +35,11 @@ from lib.dispatch.helpers import (
     _resolve_plan_routing,
     _routing_payload,
     _scope,
+    VENUE_ACTION_ROLE,
     failed_checks,
+    local_has_capacity_on,
     plan_mode_of,
+    resolve_venue_payload,
 )
 from lib.dispatch.retry import _harness_job_active
 from lib.dispatch.types import Comment, TrackedTicket
@@ -697,6 +700,7 @@ class DetailMixin:
         return replace(
             ticket,
             issue_body=ticket.issue_body if body is None else body,
+            issue_refresh_failed=body is None,
             read_issue_body=None,
         )
 
@@ -980,6 +984,17 @@ class DetailMixin:
             context["plan_mode"] = resolved_mode
         if ticket.factory_md is not None or planner_pick is not None:
             context["routing"] = _routing_payload(ticket, planner=planner_pick)
+        if (
+            venue_payload := self._resolve_venue_payload(
+                ticket,
+                action=action,
+                connection=connection,
+                kind=kind,
+                is_rebase=(rebase_step is not None),
+                planner_harness=None if planner_pick is None else planner_pick.harness,
+            )
+        ) is not None:
+            context["venue"] = venue_payload
         if kind is not None:
             context["kind"] = kind
         if plan_round is not None:
@@ -1288,6 +1303,67 @@ class DetailMixin:
             detail["note"] = note
         self.followups.hold_done_wake(ticket, comment, detail)
         self.followups.park(ticket)
+
+    def _resolve_venue_payload(
+        self,
+        ticket: TrackedTicket,
+        *,
+        action: str,
+        connection: sqlite3.Connection | None,
+        kind: str | None = None,
+        is_rebase: bool = False,
+        planner_harness: str | None = None,
+    ) -> dict[str, object] | None:
+        if action not in VENUE_ACTION_ROLE:
+            return None
+        harness = (
+            ticket.factory.reviewer_harness
+            if action == "review"
+            else (
+                planner_harness or ticket.factory.builder_harness
+                if action == "plan"
+                else ticket.factory.builder_harness
+            )
+        )
+        pins_fn = getattr(self, "_pins", None)
+        pins = pins_fn() if callable(pins_fn) else None
+        head_fn = getattr(self, "_head", None)
+        head = head_fn() if callable(head_fn) else None
+        devices = getattr(self, "devices", None)
+        now = self.queue.now()
+
+        def _cap(conn: sqlite3.Connection) -> Callable[[], bool]:
+            return lambda: local_has_capacity_on(
+                conn,
+                devices,
+                ticket.repo,
+                harness,
+                now=now,
+                head=head,
+                pins=pins,
+            )
+
+        if connection is not None:
+            return resolve_venue_payload(
+                ticket,
+                action=action,
+                connection=connection,
+                kind=kind,
+                is_rebase=is_rebase,
+                local_has_capacity=_cap(connection),
+            )
+        try:
+            with self._connect() as conn:
+                return resolve_venue_payload(
+                    ticket,
+                    action=action,
+                    connection=conn,
+                    kind=kind,
+                    is_rebase=is_rebase,
+                    local_has_capacity=_cap(conn),
+                )
+        except sqlite3.Error:
+            return None
 
 
 _VERDICT_AUTHOR_REJECTIONS = frozenset(

@@ -9,12 +9,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from lib.commands import qa as qa_command
 from lib.qa_runners import Launched, LaunchFailed, RunnerOutage, grok_cli_send, submission_uncertain
+from lib.qa_runners.cursor_cloud import CursorCloudRunner
 from lib.qa_runners.grok_cli import (
     GrokCliTransport, LaunchPreparation, ReadinessDecision, evaluate_production_readiness, plan_production_launch,
 )
 from lib.qa_runners.grok_cli_contract import AbsenceDecision, grok_cli_2_0_25_help
-from lib.qa_runners.grok_cli_plan import CheckoutSpec
+from lib.qa_runners.grok_cli_lifecycle import GrokCliLifecycle
+from lib.qa_runners.grok_cli_plan import CheckoutSpec, PinRequest
 from lib.qa_runners.grok_cli_qualification import (
     ControlVerification, QualifiedRevision, RevisionControl, evaluate_revision, help_digest,
     revision_submission_gate, verify_control,
@@ -23,16 +26,20 @@ from lib.qa_runners.grok_cli_send import GrokCliSender
 from lib.qa_runners.pool import AccountState
 from tests.test_qa_grok_cli_accounts import Evidence
 from tests.test_qa_grok_cli_help import CLAP_CLOUD_HELP, CLAP_SEND_HELP
-from tests.test_qa_grok_cli_lifecycle import CANCEL_HELP, STOP_HELP, _make_lifecycle, _raw
-from tests.test_qa_grok_cli_plan import ACCOUNT, NOW, _git, git_fixture as git_fixture
+from tests.test_qa_grok_cli_lifecycle import CANCEL_HELP, STOP_HELP, _raw
+from tests.test_qa_grok_cli_plan import ACCOUNT, NOW, _git, _row, git_fixture as git_fixture
 from tests.test_qa_grok_cli_qualification import (
     POLICY, Authority, _authorize, control as control, no_send_or_fallback as no_send_or_fallback,
 )
 from tests.test_qa_grok_cli_send import _config, fake_cli as fake_cli, work_root as work_root
 from tests.test_qa_grok_cli_worker import (
-    _BOUND_MAX_AGE, _EMPTY_LISTING, _LIVE_HELP, _allow_lifecycle_cli, _clap_help, _cli_calls, _receipts,
+    cloud_worker as cloud_worker, _account_lifecycle, _status_reply, _TrustedHost,
+    _BOUND_MAX_AGE, _EMPTY_LISTING, _LIVE_HELP, _PINNED_PARAMS, _allow_lifecycle_cli, _clap_help, _cli_calls, _receipts,
     _with_2_0_25_help, no_rest as no_rest, ready as ready,
 )
+
+_REAL_LAUNCH = CursorCloudRunner.launch
+_REAL_LIFECYCLE = {name: getattr(GrokCliLifecycle, name) for name in ("stop", "stop_run", "observe_run")}
 
 _SENDER_CALLS = [
     (owner, name, getattr(owner, name))
@@ -318,19 +325,21 @@ def _move_branch(rig, live):
 
 
 @pytest.mark.parametrize(
-    ("change", "code"),
+    ("change", "code", "step"),
     [
-        pytest.param(_revoke, "qualification-revoked", id="revoked"),
-        pytest.param(_expire, "qualification-expired", id="expired"),
-        pytest.param(_lose_protection, "spend-unprotected", id="subscription-protection-lost"),
-        pytest.param(_exhaust, "exhausted", id="quota-exhausted"),
-        pytest.param(_change_login, "qualification-scope-mismatch", id="login-changed"),
-        pytest.param(_commit_newer, "checkout-mismatched", id="checkout-moved"),
-        pytest.param(_move_branch, "plan-drift", id="branch-changed"),
-        pytest.param(None, None, id="unchanged"),
+        pytest.param(_revoke, "qualification-revoked", "settled-zero-paid-billing", id="revoked"),
+        pytest.param(_expire, "qualification-expired", "settled-zero-paid-billing", id="expired"),
+        pytest.param(
+            _lose_protection, "spend-unprotected", "included-only-protection", id="subscription-protection-lost"
+        ),
+        pytest.param(_exhaust, "exhausted", "included-only-protection", id="quota-exhausted"),
+        pytest.param(_change_login, "qualification-scope-mismatch", "settled-zero-paid-billing", id="login-changed"),
+        pytest.param(_commit_newer, "checkout-mismatched", "revision-and-environment", id="checkout-moved"),
+        pytest.param(_move_branch, "plan-drift", "included-only-protection", id="branch-changed"),
+        pytest.param(None, None, None, id="unchanged"),
     ],
 )
-def test_changed_state_at_submission_prevents_send(rig, change, code):
+def test_changed_state_at_submission_prevents_send(rig, change, code, step):
     live = {"now": NOW, "state": AccountState()}
     ticks = []
 
@@ -351,6 +360,8 @@ def test_changed_state_at_submission_prevents_send(rig, change, code):
         with pytest.raises(LaunchFailed, match=f"^grok-transport-{code}$") as info:
             transport.launch(rig.lane_b)
         assert not submission_uncertain(info.value)
+        status = transport.transport_status()
+        assert (status.first_missing_proof, status.refusal_code) == (step, code)
         assert rig.cli.invocations() == [] and _receipts(rig.work_root) == []
     assert ticks[0] == (0, 0, 0) and set(ticks[1:]) == {(1, 1, 0)}
 
@@ -412,21 +423,22 @@ def _date_subscription(rig, _name, when):
 
 @pytest.mark.parametrize("age", [_BOUND_MAX_AGE, _BOUND_MAX_AGE - 1], ids=["goes-stale", "still-fresh"])
 @pytest.mark.parametrize(
-    ("date", "name", "code"),
+    ("date", "name", "code", "step"),
     [
         *(
-            pytest.param(_date_control, slot, "control-proof-refused", id=slot)
-            for slot in (
-                "billing", "served_profile", "receipt", "private_collection", "one_send_recovery",
-                "unattended_cancellation",
+            pytest.param(_date_control, slot, "control-proof-refused", step, id=slot)
+            for slot, step in (
+                ("billing", "settled-zero-paid-billing"), ("served_profile", "served-grok-profile"),
+                ("receipt", "served-grok-profile"), ("private_collection", "private-collection"),
+                ("one_send_recovery", "one-send-recovery"), ("unattended_cancellation", "unattended-cancellation"),
             )
         ),
-        pytest.param(_date_login, "logins", "stale-binding", id="login"),
-        pytest.param(_date_login, "bindings", "stale-binding", id="login-binding"),
-        pytest.param(_date_subscription, None, "qualification-expired", id="subscription"),
+        pytest.param(_date_login, "logins", "stale-binding", "included-only-protection", id="login"),
+        pytest.param(_date_login, "bindings", "stale-binding", "included-only-protection", id="login-binding"),
+        pytest.param(_date_subscription, None, "qualification-expired", "included-only-protection", id="subscription"),
     ],
 )
-def test_evidence_going_stale_during_the_authority_read_prevents_send(rig, monkeypatch, date, name, code, age):
+def test_evidence_going_stale_during_the_authority_read_prevents_send(rig, monkeypatch, date, name, code, step, age):
     live, reads = {"now": NOW}, []
     monkeypatch.setattr(time, "time", lambda: live["now"])
 
@@ -447,6 +459,10 @@ def test_evidence_going_stale_during_the_authority_read_prevents_send(rig, monke
             transport.launch(rig.lane_b)
         assert not submission_uncertain(info.value)
         assert rig.cli.invocations() == [] and _receipts(rig.work_root) == []
+        status = transport.transport_status()
+        assert (status.state, status.first_missing_proof, status.refusal_code) == ("refused", step, code)
+        assert transport.transport_status(rig.lane_b).first_missing_proof == step
+        del reads[2:]
     assert reads == [NOW, NOW] and live["now"] == NOW + 1
     fresh_check = evaluate_revision(
         rig.lane_b, rig.opt_b, now=live["now"], control=rig.record, authority=rig.authority, approval_policy_id=POLICY
@@ -489,7 +505,7 @@ def test_live_cli_must_offer_the_verified_stop_command(rig, rows, changes, sends
 @pytest.mark.parametrize(("cloud_help", "sends"), [(CANCEL_HELP, 0), (CLAP_CLOUD_HELP, 0), (STOP_HELP, 1)])
 def test_lifecycle_cli_must_offer_the_verified_stop_command(rig, tmp_path, monkeypatch, cloud_help, sends):
     _allow_lifecycle_cli(monkeypatch)
-    lifecycle, _, _ = _make_lifecycle(tmp_path, {"help": _raw(cloud_help)}, bind=False, work_root=rig.work_root)
+    lifecycle, _, _ = _account_lifecycle(tmp_path, {"help": _raw(cloud_help)}, rig.work_root)
     transport = rig.transport(rig.opt_b, rig.control, lifecycle=lifecycle)
     if sends:
         assert transport.launch(rig.lane_b).agent_id == "run-b"
@@ -570,6 +586,228 @@ def test_b_duplicate_check_is_its_own_and_survives_restart(rig):
     assert len(rig.cli.invocations()) == 1
 
 
+def _refusal(transport, lane=None):
+    status = transport.transport_status(lane)
+    return status.state, status.first_missing_proof, status.refusal_code
+
+
+_READY = ("ready", None, None)
+
+
+def test_recovery_refusal_stays_until_the_run_is_found(rig):
+    transport = rig.transport(rig.opt_b, rig.control)
+
+    def refuses(error, code, uncertain):
+        with pytest.raises(error, match=f"^grok-send-{code}$") as info:
+            transport.launch(rig.lane_b)
+        assert submission_uncertain(info.value) is uncertain
+        assert _refusal(transport) == ("refused", "one-send-recovery", code)
+
+    assert _refusal(transport) == _READY
+    run_b = _run(rig.lane_b, "run-b")
+    rig.configure(list_pages=_listing(run_b))
+    refuses(RunnerOutage, "duplicate-listed", True)
+    assert rig.cli.invocations() == []
+    rig.configure(list_pages=_listing(run_b, {**run_b, "url": None}))
+    refuses(RunnerOutage, "reconcile-ambiguous", True)
+    rig.configure(list_exit=1)
+    refuses(RunnerOutage, "reconcile-list-cli-failed", True)
+    rig.configure(exit_code=1)
+    refuses(RunnerOutage, "cli-failed", True)
+    refuses(RunnerOutage, "submission-unresolved", True)
+    assert len(rig.cli.invocations()) == 1
+
+    rig.configure(list_pages=_listing(run_b), get=json.dumps(run_b))
+    assert transport.reconcile(rig.lane_b).agent_id == "run-b"
+    assert _refusal(transport) == _READY
+
+    [receipt] = _receipts(rig.work_root)
+    saved = json.loads(receipt.read_bytes())
+    receipt.write_text(json.dumps({**saved, "binding": {**saved["binding"], "head": "0" * 40}}))
+    refuses(LaunchFailed, "receipt-binding-mismatch", False)
+    receipt.write_text("{")
+    refuses(RunnerOutage, "receipt-unreadable", True)
+    receipt.write_text(json.dumps(saved))
+    assert transport.launch(rig.lane_b).adopted is True
+    assert _refusal(transport) == _READY
+    assert len(rig.cli.invocations()) == 1
+
+
+def test_adopting_another_lane_keeps_the_recovery_refusal(unpublished):
+    rig = unpublished
+    rig.configure("run-a")
+    assert rig.transport(rig.opt_a).launch(rig.lane_a).agent_id == "run-a"
+    rig.publish()
+    rig.configure(list_pages=_listing(_run(rig.lane_b, "run-b")))
+    transport = rig.transport(rig.opt_b, rig.control)
+    with pytest.raises(RunnerOutage, match="^grok-send-duplicate-listed$"):
+        transport.launch(rig.lane_b)
+    assert transport.recover(rig.lane_a).agent_id == "run-a"
+    assert _refusal(transport) == ("refused", "one-send-recovery", "duplicate-listed")
+    rig.configure()
+    assert transport.launch(rig.lane_b).adopted is False
+    assert _refusal(transport) == _READY
+
+
+@pytest.mark.parametrize(
+    ("changes", "step"),
+    [
+        ({"billing": {"paid_credit_debit": 1}}, "settled-zero-paid-billing"),
+        ({"unattended_cancellation": {"attended_only": True}}, "unattended-cancellation"),
+    ],
+)
+def test_opt_in_check_reads_the_control_record_without_its_authority(rig, monkeypatch, changes, step):
+    bundle = replace(
+        rig.record.bundle, **{slot: replace(getattr(rig.record.bundle, slot), **new) for slot, new in changes.items()}
+    )
+    transport = rig.transport(rig.opt_b, replace(rig.control, record=replace(rig.record, bundle=bundle)))
+    expected = ("refused", step, "control-proof-refused")
+    assert _refusal(transport, rig.lane_b) == expected
+    monkeypatch.setattr(rig.authority, "authorization_for", lambda _id: pytest.fail("read the authority"))
+    assert _refusal(transport) == expected
+    assert _refusal(rig.transport(rig.opt_b, rig.control)) == _READY
+
+
+def _pinned_control(rig):
+    """The same control, run with explicit settings that its receipt served."""
+    plan, bundle = rig.record.launch_plan, rig.record.bundle
+    [receipt] = bundle.served_profile.receipts
+    receipt = replace(receipt, effort="effort=high,speed=fast", source="independent")
+    record = replace(
+        rig.record, launch_plan=replace(plan, lane=replace(plan.lane, model_params=_PINNED_PARAMS)),
+        bundle=replace(bundle, served_profile=replace(bundle.served_profile, receipts=(receipt,))),
+    )
+    return RevisionControl(record, Authority(replace(rig.authority.auth, model_params=_PINNED_PARAMS)), POLICY)
+
+
+def _unlist_effort(rig):
+    [candidate] = rig.opt_b.candidates
+    changed = replace(candidate, proof={**candidate.proof, "listing": [_row(efforts=["low"])]})
+    rig.opt_b.evidence.enroll(changed, "login-7439")
+    return replace(rig.opt_b, candidates=(changed,))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(_unlist_effort, id="unlisted-settings"),
+        pytest.param(lambda rig: replace(rig.opt_a, proof_bundle=None), id="control-head"),
+    ],
+)
+def test_opt_in_check_needs_a_lane_the_control_can_cover(rig, change):
+    control, lane = _pinned_control(rig), replace(rig.lane_b, model_params=_PINNED_PARAMS)
+    allowed = rig.transport(rig.opt_b, control)
+    assert _refusal(allowed) == _refusal(allowed, lane) == _READY
+
+    opt_in = change(rig)
+    transport = rig.transport(opt_in, control)
+    assert _refusal(transport) == ("refused", "settled-zero-paid-billing", "qualification-scope-mismatch")
+    commits = (opt_in.checkout.head, opt_in.checkout.trusted_base)
+    for params in (_PINNED_PARAMS, (), (("effort", "low"),)):
+        assert _refusal(transport, replace(lane, commits=commits, model_params=params))[0] == "refused"
+
+
+def _refused_unsent(rig, opt_in, control, expected):
+    transport = rig.transport(opt_in, control)
+    assert _refusal(transport) == ("refused", *expected)
+    for lane in (rig.lane_b, replace(rig.lane_b, lane_id="lane-other")):
+        assert _refusal(transport, lane) == ("refused", *expected)
+        with pytest.raises(LaunchFailed, match=f"^grok-transport-{expected[1]}$"):
+            transport.launch(lane)
+    assert rig.cli.invocations() == []
+
+
+@pytest.mark.parametrize("age", [_BOUND_MAX_AGE, _BOUND_MAX_AGE + 1])
+def test_opt_in_check_holds_the_subscription_to_the_opt_in_age_limit(rig, age):
+    _date_subscription(rig, None, NOW - age)
+    if age > _BOUND_MAX_AGE:
+        expired = ("included-only-protection", "qualification-expired")
+        _refused_unsent(rig, rig.opt_b, rig.control, expired)
+        unpaid = replace(rig.record.bundle, billing=None)
+        _refused_unsent(rig, rig.opt_b, replace(rig.control, record=replace(rig.record, bundle=unpaid)), expired)
+        return
+    transport = rig.transport(rig.opt_b, rig.control)
+    assert _refusal(transport) == _refusal(transport, rig.lane_b) == _READY
+    assert transport.launch(rig.lane_b).agent_id == "run-b"
+    assert len(rig.cli.invocations()) == 1
+
+
+def test_opt_in_check_needs_the_controls_own_account_in_date(rig):
+    [stale] = rig.opt_b.candidates
+    other = replace(stale, account="other-account", proof={**stale.proof, "account": "other-account"})
+    _date_subscription(rig, None, NOW - _BOUND_MAX_AGE - 1)
+    transport = rig.transport(replace(rig.opt_b, candidates=(stale, other)), rig.control)
+    assert _refusal(transport) == ("refused", "settled-zero-paid-billing", "qualification-scope-mismatch")
+    _date_subscription(rig, None, NOW)
+    assert _refusal(transport) == _READY
+
+
+def _with_profile(opt_in, **changes):
+    [candidate] = opt_in.candidates
+    return replace(opt_in, candidates=(replace(candidate, profile=replace(candidate.profile, **changes)),))
+
+
+@pytest.mark.parametrize(
+    ("change", "step", "code"),
+    [
+        *(
+            pytest.param(change, "included-only-protection", code, id=name)
+            for name, change, code in (
+                ("no-environ", lambda o: replace(o, environ=None), "missing-environ"),
+                ("api-key", lambda o: replace(o, environ={"XAI_API_KEY": "synthetic"}), "api-key-override"),
+                ("environ-name", lambda o: replace(o, environ={"A=B": "x"}), "invalid-environ"),
+                ("profile-type", lambda o: replace(o, candidates=(replace(o.candidates[0], profile="x"),)),
+                 "invalid-profile"),
+                ("git-config", lambda o: _with_profile(o, approved_git_config={"OTHER": "/x"}), "invalid-profile"),
+                ("relative-home", lambda o: _with_profile(o, home="home"), "profile-not-isolated"),
+                ("shared-home", lambda o: _with_profile(o, home=o.candidates[0].profile.grok_home),
+                 "profile-not-isolated"),
+                ("evidence-readers", lambda o: replace(o, evidence=object()), "unbound"),
+            )
+        ),
+        *(
+            pytest.param(change, "revision-and-environment", code, id=name)
+            for name, change, code in (
+                ("no-directory", lambda o: replace(o, checkout=replace(o.checkout, checkout_dir="")),
+                 "checkout-missing"),
+                ("no-environment", lambda o: replace(o, checkout=replace(o.checkout, environment_name="")),
+                 "environment-mismatch"),
+                ("checkout-type", lambda o: replace(o, checkout="checkout"), "invalid-checkout"),
+            )
+        ),
+    ],
+)
+def test_opt_in_check_reports_what_the_opt_in_alone_refuses(rig, change, step, code):
+    assert _refusal(rig.transport(rig.opt_b, rig.control)) == _READY
+    _refused_unsent(rig, change(rig.opt_b), rig.control, (step, code))
+
+
+@pytest.mark.parametrize("field", ["lane_id", "brief", "repo", "base_ref"])
+def test_opt_in_check_needs_a_control_that_names_its_lane(rig, field):
+    plan = rig.record.launch_plan
+    record = replace(rig.record, launch_plan=replace(plan, lane=replace(plan.lane, **{field: ""})))
+    expected = ("settled-zero-paid-billing", "qualification-scope-mismatch")
+    _refused_unsent(rig, rig.opt_b, replace(rig.control, record=record), expected)
+
+
+def test_opt_in_check_ignores_an_operator_pin_that_explicit_lanes_never_use(rig):
+    transport = rig.transport(replace(rig.opt_b, operator_pin=PinRequest("auto")), rig.control)
+    assert _refusal(transport) == _refusal(transport, rig.lane_b) == _READY
+    assert _refusal(transport, replace(rig.lane_b, model=None))[2] == "auto"
+    assert transport.launch(rig.lane_b).agent_id == "run-b"
+
+
+def test_another_lanes_refusal_replaces_the_recovery_refusal(rig):
+    rig.configure(list_pages=_listing(_run(rig.lane_b, "run-b")))
+    transport = rig.transport(rig.opt_b, rig.control)
+    with pytest.raises(RunnerOutage, match="^grok-send-duplicate-listed$"):
+        transport.launch(rig.lane_b)
+    with pytest.raises(LaunchFailed, match="^grok-transport-missing-pin$"):
+        transport.launch(replace(rig.lane_b, lane_id="lane-other", model=None, model_params=()))
+    assert _refusal(transport) == ("refused", "explicit-grok-pin", "missing-pin")
+    assert rig.cli.invocations() == []
+
+
 def test_submission_gate_refuses_what_it_did_not_plan(rig):
     prepared = plan_production_launch(rig.lane_b, rig.opt_b, now=NOW)
     assert isinstance(prepared, LaunchPreparation)
@@ -602,3 +840,175 @@ def test_submission_gate_refuses_what_it_did_not_plan(rig):
         with pytest.raises(LaunchFailed, match=f"^grok-transport-{code}$"):
             gate(**changes)
     assert repr(rig.control).startswith("<") and POLICY not in repr(rig.control)
+
+
+def _published_base(rig):
+    head = rig.opt_b.checkout
+    base = head.trusted_base
+    root = Path(head.checkout_dir)
+    folder = root.parent / "base-check"
+    _git(root, "worktree", "add", "-b", "qa/disposable-base", str(folder), base)
+    _git(folder, "push", "-u", "origin", "HEAD")
+    return replace(head, checkout_dir=folder, head=base)
+
+
+def _base_lane(rig):
+    return replace(rig.lane_b, lane_id="base-check", commits=(rig.opt_b.checkout.trusted_base,), brief="BASE_BRIEF")
+
+
+def test_one_transport_sends_and_adopts_distinct_head_and_base(rig):
+    base = _published_base(rig)
+    opt = replace(rig.opt_b, base_checkout=base)
+    transport = rig.transport(opt, rig.control)
+    base_lane = _base_lane(rig)
+    rig.configure("run-head")
+    assert transport.launch(rig.lane_b).agent_id == "run-head"
+    rig.configure("run-base", list_pages=_listing(_run(rig.lane_b, "run-head")))
+    assert transport.launch(base_lane).agent_id == "run-base"
+    head_send, base_send = rig.cli.invocations()
+    assert head_send["cwd"] == str(opt.checkout.checkout_dir)
+    assert base_send["cwd"] == str(base.checkout_dir)
+    assert f"tested commit: {opt.checkout.head}" in head_send["stdin"]
+    assert f"tested commit: {base.head}" in base_send["stdin"]
+    assert "kind: base" in base_send["stdin"] and rig.lane_b.brief not in base_send["stdin"]
+    assert len(_receipts(rig.work_root)) == 2
+    restarted = rig.transport(replace(opt, enabled=False), rig.control)
+    for lane, agent in ((rig.lane_b, "run-head"), (base_lane, "run-base")):
+        replay = restarted.launch(lane)
+        assert replay.agent_id == agent and replay.adopted is True
+    assert len(rig.cli.invocations()) == 2
+
+
+@pytest.mark.parametrize(("bad", "code"), [
+    ("absent", "lane-commits-mismatch"), ("wrong-head", "lane-commits-mismatch"),
+    ("wrong-base", "lane-commits-mismatch"), ("wrong-env", "lane-commits-mismatch"),
+    ("swapped-pair", "lane-commits-mismatch"), ("swapped-dir", "checkout-mismatched"),
+    ("dirty", "checkout-dirty"), ("no-control", "missing-proof"),
+])
+def test_base_checkout_cannot_bypass_production_checks(rig, bad, code):
+    spec = _published_base(rig)
+    lanes = [_base_lane(rig)]
+    if bad == "wrong-head":
+        spec = replace(spec, head=rig.opt_b.checkout.head)
+    elif bad == "wrong-base":
+        spec = replace(spec, trusted_base=rig.opt_b.checkout.head)
+    elif bad == "wrong-env":
+        spec = replace(spec, environment_name="other")
+    elif bad == "swapped-dir":
+        spec = replace(spec, checkout_dir=rig.opt_b.checkout.checkout_dir)
+    elif bad == "dirty":
+        (Path(spec.checkout_dir) / "file").write_text("uncommitted")
+    opt = replace(rig.opt_b, base_checkout=None if bad == "absent" else spec)
+    if bad == "swapped-pair":
+        opt = replace(opt, checkout=spec, base_checkout=rig.opt_b.checkout)
+        lanes.append(rig.lane_b)
+    transport = rig.transport(opt, None if bad == "no-control" else rig.control)
+    for lane in lanes:
+        with pytest.raises(LaunchFailed, match=f"^grok-transport-{code}$"):
+            transport.launch(lane)
+    assert not rig.cli.invocations() and not _receipts(rig.work_root)
+
+
+def test_dispatcher_base_checkout_uses_distinct_checkout(tmp_path, rig, cloud_worker, monkeypatch):
+    from tests import test_qa_cloud
+
+    # The qualification fixtures normally forbid runner calls. Use real runner
+    # methods here with the fake binaries only. no_rest still traps API calls.
+    _allow_lifecycle_cli(monkeypatch)
+    monkeypatch.setattr(CursorCloudRunner, "launch", _REAL_LAUNCH)
+    for name, method in _REAL_LIFECYCLE.items():
+        monkeypatch.setattr(GrokCliLifecycle, name, method)
+    base = _published_base(rig)
+    opt = replace(rig.opt_b, base_checkout=base)
+    monkeypatch.setattr(test_qa_cloud, "BASE", base.head)
+    lab = test_qa_cloud.Lab(tmp_path / "lab", lanes=1, runners=("cursor-cloud",), gate="block")
+    trusted = lab.run.thread.base
+    qa = trusted.factory.qa
+    config = replace(qa.runners[0], environment=base.environment_name, model="grok-4.7")
+    factory = replace(trusted.factory, qa=replace(qa, runners=(config,)))
+    lab.run.thread.base = replace(trusted, factory=factory)
+    lab.current_head = opt.checkout.head
+    lab.head_outcome["qa-1"] = "failed"
+
+    rig.configure("run-head")
+    cloud_worker.use_lifecycle({"help": _raw(STOP_HELP), **_status_reply("run-head", "stopped")})
+    host = _TrustedHost(tmp_path, cloud_worker)
+    source = cloud_worker.source(opt, revision_control=rig.control)
+    # Start with the Lab's initialized dispatch database, before enqueueing.
+    argv = ["--db", str(lab.run.queue.path), "--orch", str(host.orch), "--once"]
+    driver = host._started(lambda: qa_command.run_trusted_qa_worker(argv, personal_cli=source))
+    lab.worker.runners = {"cursor-cloud": driver}
+    lab.enqueue(ids=1, runner="cursor-cloud", head=lab.current_head)
+    lab.tick()
+    assert len(rig.cli.invocations()) == 1
+    [(lane_id,)] = lab.run.rows("SELECT lane_id FROM qa_lanes WHERE kind = 'head'")
+    first = replace(rig.lane_b, lane_id=lane_id)
+    rig.configure("run-base", list_pages=_listing(_run(first, "run-head")))
+    cloud_worker.use_lifecycle({"help": _raw(STOP_HELP), **_status_reply("run-base", "stopped")})
+    lab.tick(6)
+
+    head_send, base_send = rig.cli.invocations()
+    for sent, checkout, kind in ((head_send, opt.checkout, "head"), (base_send, base, "base")):
+        assert sent["cwd"] == str(checkout.checkout_dir)
+        assert f"kind: {kind}" in sent["stdin"]
+        assert f"tested commit: {checkout.head}" in sent["stdin"]
+        assert f"Test commit `{checkout.head}`" in sent["stdin"]
+    assert lab.lanes() == [
+        (0, "head", 1, "reported", None, "cursor-cloud"),
+        (1, "base-check", 1, "reported", None, "cursor-cloud"),
+    ]
+    assert lab.header()["result"] == "FAIL" and lab.header()["cause"] == "product"
+    assert not lab.logs
+
+
+@pytest.mark.parametrize("with_control", [True, False], ids=["control", "bundle"])
+def test_static_status_includes_a_base_when_only_it_is_eligible(unpublished, with_control):
+    rig = unpublished
+    rig.opt_b, rig.lane_b = rig.opt_a, rig.lane_a
+    base = _published_base(rig)
+    control, bundle = rig.control, None
+    if not with_control:
+        control = None
+        proof = rig.record.bundle
+        bundle = replace(proof, **{
+            field.name: replace(getattr(proof, field.name), head=base.head)
+            for field in fields(proof) if hasattr(getattr(proof, field.name), "head")
+        })
+    opt = replace(rig.opt_a, proof_bundle=bundle, base_checkout=base)
+    transport = rig.transport(opt, control)
+    lane = _base_lane(rig)
+    assert _refusal(transport) == _refusal(transport, lane) == _READY
+    assert _refusal(transport, rig.lane_a)[0] == "refused"
+    for bad in (replace(base, environment_name="other"), replace(base, checkout_dir=""), replace(base, head="0" * 40)):
+        assert _refusal(rig.transport(replace(opt, base_checkout=bad), control))[0] == "refused"
+    assert not rig.cli.invocations()
+    rig.configure("run-base")
+    assert transport.launch(lane).agent_id == "run-base"
+    assert _refusal(transport) == _READY
+    assert len(rig.cli.invocations()) == 1
+
+
+def test_personal_cli_source_positional_arguments_preserve_main_order(rig, cloud_worker):
+    from lib.qa_runners import cursor_cloud, grok_cli
+
+    clock = lambda: NOW
+    src = grok_cli.PersonalCliSource(
+        rig.opt_b, cloud_worker.sender, lambda _k: cloud_worker.login,
+        cloud_worker.lifecycle, None, clock, rig.control,
+    )
+    assert src.clock is clock
+    assert src.revision_control is rig.control
+    assert src.read_synthetic is None
+    runner = cursor_cloud.create_for_worker(lambda _: {ACCOUNT: AccountState()}, personal_cli=src)
+    assert isinstance(runner, CursorCloudRunner)
+
+    hook = lambda _key, _binding: None
+    with_hook = grok_cli.PersonalCliSource(
+        rig.opt_b, cloud_worker.sender, lambda _k: cloud_worker.login,
+        cloud_worker.lifecycle, None, clock, rig.control, read_synthetic=hook,
+    )
+    assert with_hook.read_synthetic is hook
+    assert isinstance(
+        cursor_cloud.create_for_worker(lambda _: {ACCOUNT: AccountState()}, personal_cli=with_hook),
+        CursorCloudRunner,
+    )

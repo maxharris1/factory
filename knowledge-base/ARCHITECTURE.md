@@ -190,6 +190,14 @@ digest to keep commands and identifiers private.
 [Selection and identity tests](../tests/test_qa_lane_profiles.py)
 cover these outputs and the default fallback for exploratory runs and mixed requirements.
 
+The [poll runtime](../lib/commands/poll.py) gives dispatch a
+[feature map reader](../lib/poll/source.py). It checks the configured base
+branch and reads the policy and journey filenames at one commit. When the
+policy has changed or the map cannot be read, dispatch uses the default lane.
+An environment retry checks the issue again before carrying a selection, even
+if no PR comment changed. A failed issue refresh keeps the full checks on
+both fresh dispatch and retry. See the [runtime and retry tests](../tests/test_qa_lane_selection.py).
+
 At [fresh QA dispatch](../lib/dispatch/qa.py), projects with lane profiles store the
 `qa-lane-audit/v1` record in `jobs.detail["lane_policy"]` for each arm, including
 default fallbacks. [Dispatch tests](../tests/test_qa_lane_selection.py) verify that
@@ -203,6 +211,21 @@ lane covers any selection and a variant covers only itself. A readable job
 that never recorded a policy covers only the default lane. An invalid record,
 missing policy sidecar or unresolved job covers neither
 ([continuity and reuse tests](../tests/test_qa_lane_selection.py)).
+
+The [QA worker](../lib/qa_cloud.py) checks the current policy at pickup,
+including after a capacity wait. It records the lane and verifier digests in
+`qa-lane-policy` when it reserves the first lane. A refused launch that leaves
+no lane rows releases that reservation and its event. Before reusing a verdict,
+[dispatch](../lib/dispatch/qa.py) checks the policy that ran, when recorded,
+as well as the original job detail.
+
+After a restart, base checks and retries keep the same lane and verifier even
+if another profile changed. A missing lane or changed verifier blocks a new
+launch. The worker reports whether an earlier submission may have started an
+agent and checks running agents' results against the original verifier. Older
+events without a verifier digest require the full policy to match. Runs with
+lane rows but no event keep the full default lane
+([replay matrix](../tests/test_qa_lane_selection.py)).
 
 With `qa.allocation`, [the runner policy](../lib/qa_runner_policy.py) selects one
 primary per repository and ticket. Dispatch stores the original draw in
@@ -224,6 +247,11 @@ executed count includes only head scenarios with a recorded result. The
 signed-in detail (header route summary, pre-acceptance refusal line, and moved
 lane rows), keeping direct runs compact, verified in
 [dashboard QA run tests](../tests/test_dashboard_qa_run.py).
+
+A reported lane delivered a result. The [floor](../tests/test_dashboard_floor.py)
+shows that state in a neutral color. The [lane header](../tests/test_dashboard_qa_lane.py)
+labels the overall QA verdict separately, including when a failed health check
+blocked every scenario.
 
 `reconcile_assignments` in [the worker](../lib/qa_cloud.py) is a read-only audit that puts
 every assigned primary QA job in exactly one of terminal, active, explicit unserved or
@@ -299,3 +327,40 @@ any confirmation for the pending reservation. If the caller supplies a
 until an independent observer confirms termination. The
 [ledger tests](../tests/test_qa_trial_limits.py) cover both launch APIs and
 replay after restart.
+
+## Cloud dev execution and venue routing
+
+Development jobs (`plan`, `build`, `fix`) resolve an orthogonal execution venue
+(`local` vs `cloud`) independently of model/harness routing through
+[venue routing](../lib/venue_routing.py). Defaults keep dev roles at `0%` cloud
+(`qa` stays `100%` cloud, `review` stays local until cross-family cloud review is
+enabled, and maintenance/rebase/local-only paths stay pinned local). Live fleet
+defaults, per-repository overrides, and per-ticket `auto`/`local`/`cloud`
+overrides persist in audited SQLite tables (`venue_settings_audit`,
+`venue_ticket_overrides`, `venue_override_audit`) applied live without restarts
+via [settings apply](../lib/settings_apply.py) and surfaced in Mission Control
+(`accounts.html` and `ticket.html`; [venue tests](../tests/test_venue_routing.py),
+[Mission Control tests](../tests/test_venue_mission_control.py)).
+
+At dispatch, [queue/dispatch helpers](../lib/dispatch/helpers.py) stamp
+`jobs.detail.venue` (with `cloud_held` when `cloud-only` has no cloud capacity).
+Local waiters filter out cloud and held jobs ([queue dispatch tests](../tests/test_venue_queue_dispatch.py)),
+while `orch cloud-dev-worker` ([cloud dev worker](../lib/cloud_dev.py),
+[CLI](../lib/commands/cloud_dev.py)) claims `venue="cloud"` jobs, launches
+zero-credential cloud sandboxes with scoped presigned S3 upload links and smart
+app-boot briefs ([cloud briefs](../lib/brief/cloud_dev.py)), and cleans up S3
+prefixes after completion ([worker tests](../tests/test_cloud_dev.py)).
+
+Rich visual context and commit-linked review packets publish through the
+tracker-pluggable [artifact store](../lib/artifact_store.py): GitHub public
+repositories enforce a fail-closed sanitization gate before publishing GitHub
+Issue/PR Artifacts, while Linear-backed repositories (`aut0-code/aut0`) publish
+issue-level visuals to Linear and commit-linked PR verification packets to
+private GitHub PR Artifacts ([artifact tests](../tests/test_artifact_store.py)).
+For cloud `build` and `fix` jobs, the host-side
+[bundle bridge](../lib/cloud_bundle.py) validates `changes.bundle` integrity,
+fast-forward ancestry, `handoff.md` head matching, and
+[secret scanning](../lib/secret_scan.py) BEFORE performing a non-force push and
+pinning PR Artifacts to the exact pushed commit SHA; UI `build`/`fix` `kind=ready`
+jobs require self-verification proof, while broken app environments fail cleanly
+via `kind=stuck` without a code bundle ([bundle tests](../tests/test_cloud_bundle.py)).

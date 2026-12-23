@@ -244,6 +244,7 @@ class JobQueue(Protocol):
         *,
         excluded_job_ids: Collection[str] = (),
         token_hash: str | None = None,
+        venue: Literal["local", "cloud"] | None = None,
     ) -> Job | None: ...
 
     def release(self, job_id: str, *, owner: str) -> Job: ...
@@ -426,19 +427,23 @@ class SQLiteJobQueue:
         *,
         excluded_job_ids: Collection[str] = (),
         token_hash: str | None = None,
+        venue: Literal["local", "cloud"] | None = None,
     ) -> Job | None:
         if recipient not in RECIPIENTS:
             raise QueueError(f"unknown recipient {recipient!r}")
+        if venue not in (None, "local", "cloud"):
+            raise QueueError(f"unknown venue {venue!r}")
         now = self.now()
         excluded = frozenset(excluded_job_ids)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            candidates = (
+                claim_order(connection, recipient, now=now)
+                if venue is None
+                else claim_order(connection, recipient, now=now, venue=venue)
+            )
             candidate = next(
-                (
-                    candidate
-                    for candidate in claim_order(connection, recipient, now=now)
-                    if candidate.id not in excluded
-                ),
+                (candidate for candidate in candidates if candidate.id not in excluded),
                 None,
             )
             if candidate is None:
@@ -1206,16 +1211,54 @@ def plan_round(detail: str | None) -> int:
     return 2 if str(value.get("instruction") or "").startswith("round=2/2") else 1
 
 
+def job_venue(detail: str | None) -> Literal["local", "cloud"]:
+    """Execution venue recorded in a job's inline detail JSON; unstamped jobs default to 'local'."""
+    if not detail:
+        return "local"
+    try:
+        parsed = json.loads(detail)
+    except ValueError:
+        return "local"
+    if not isinstance(parsed, dict):
+        return "local"
+    raw = parsed.get("venue")
+    if isinstance(raw, dict):
+        return "cloud" if raw.get("venue") == "cloud" else "local"
+    return "cloud" if raw == "cloud" else "local"
+
+
+def venue_held(detail: str | None) -> bool:
+    """True when a job's inline venue record marks it held (e.g. cloud-only while cloud is unavailable)."""
+    if not detail:
+        return False
+    try:
+        parsed = json.loads(detail)
+    except ValueError:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    raw = parsed.get("venue")
+    return isinstance(raw, dict) and raw.get("held") is True
+
+
 def claim_order(
     connection: sqlite3.Connection,
     recipient: str,
     *,
     now: float,
     serving: frozenset[str] | None = None,
+    venue: Literal["local", "cloud"] | None = None,
 ) -> list[Candidate]:
     """Queued jobs for recipient in claim order (see the module doc); none
     while recipient's lane is paused by usage limits (#367): every account
-    in `serving` is limited, or, with serving unknown (None), any is."""
+    in `serving` is limited, or, with serving unknown (None), any is.
+
+    When `venue` is set ('local' or 'cloud'), only queued jobs routed to that
+    venue and not marked held are returned. Unstamped legacy jobs default to
+    'local'.
+    """
+    if venue not in (None, "local", "cloud"):
+        raise QueueError(f"unknown venue {venue!r}")
     if lane_limit.recipient_paused(connection, recipient, now, serving) is not None:
         return []
     abandoned = (
@@ -1242,6 +1285,7 @@ def claim_order(
             """,
             (recipient,),
         )
+        if not venue_held(detail) and (venue is None or job_venue(detail) == venue)
     ]
     marks = priority_marks(connection) if candidates else {}
 

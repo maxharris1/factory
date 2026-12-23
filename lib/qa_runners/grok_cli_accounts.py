@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import stat
 from collections import Counter, defaultdict
@@ -272,6 +273,18 @@ def _collect_bindings(
     return min(item.observed_at for item in records), bindings
 
 
+def trusted_identity(evidence: TrustedEvidence | None, profile: ProfileKey) -> tuple[str, str] | None:
+    """Return the login digest and account that trusted evidence names for the profile, or None unless both are unique.
+
+    It is for control of a run already sent, so it accepts evidence of any age.
+    """
+    collected = _collect_bindings(evidence, profile, math.inf, math.inf, defaultdict(set))
+    if isinstance(collected, Refusal):
+        return None
+    identities = {(login_digest(item.login), item.account) for item in collected[1]}
+    return identities.pop() if len(identities) == 1 else None
+
+
 def _candidate_scope(
     candidate: Candidate, request: PinRequest, target: LaunchTarget,
 ) -> tuple[dict[str, object], str] | Refusal:
@@ -332,6 +345,24 @@ def _bind_one(
     return BoundCandidate(replace(candidate, proof=snapshot), key, bindings[0].login, digest, observed_at)
 
 
+def eligible_pins(
+    candidate: object, pins: Sequence[PinRequest], now: float, cli_params: frozenset[str]
+) -> tuple[PinRequest, ...] | Refusal:
+    """Return the pins the candidate's own proof includes, without reading its profile, login or account state."""
+    if not isinstance(candidate, Candidate) or not _valid_account(candidate.account):
+        return Refusal("invalid-candidate")
+    target = LaunchTarget("", "", "", "", candidate.account, "", frozenset(pin.model or "" for pin in pins), cli_params)
+    try:
+        proof = _proof_issue(candidate.proof, target, now)
+    except OverflowError:
+        return Refusal("stale")
+    if isinstance(proof, Refusal):
+        return proof
+    issues = {pin: _pin_issue(pin, proof.listing_by_name, target) for pin in pins}
+    eligible = tuple(pin for pin, issue in issues.items() if not isinstance(issue, Refusal))
+    return eligible or next((issue for issue in issues.values() if isinstance(issue, Refusal)), Refusal("missing-pin"))
+
+
 def bind(
     candidates: Sequence[Candidate],
     request: PinRequest,
@@ -370,6 +401,10 @@ class SelectedScope:
     login_observed_at: int
 
 
+def login_digest(login: str) -> str:
+    return hashlib.sha256(json.dumps(login).encode()).hexdigest()
+
+
 def _selected_scope(bound: BoundCandidate, launch: LaunchPlan) -> SelectedScope:
     # bind() already authenticated the entire snapshot including observed_at.
     # Only the observation clock can advance without changing this qualification.
@@ -378,7 +413,7 @@ def _selected_scope(bound: BoundCandidate, launch: LaunchPlan) -> SelectedScope:
     lane = launch.lane
     assert lane.model is not None
     return SelectedScope(
-        hashlib.sha256(json.dumps(bound.login).encode()).hexdigest(),
+        login_digest(bound.login),
         scope_digest(
             {"base_ref": lane.base_ref, "subscription": proof}, repo=lane.repo,
             environment_name=lane.environment_name, model=lane.model,
@@ -393,6 +428,7 @@ class Selection:
     order: tuple[LaunchPlan, ...] = field(repr=False)
     scope: SelectedScope = field(repr=False)
     excluded: tuple[tuple[str, int], ...] = ()
+    scopes: tuple[SelectedScope, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -534,7 +570,14 @@ def select(
     max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
     post_gates: Sequence[Gate] = (),
     saved_account: str | None = None,
+    allow_exhausted_saved: bool = False,
 ) -> Selection | NoSelection:
+    """Plan every eligible candidate and rank them, ``saved_account`` first.
+
+    ``allow_exhausted_saved`` keeps ``saved_account``, and no other account, eligible while it is exhausted. Set it
+    only to control a run that account already sent, never for a new send. ``worker_states`` does not read an
+    exhausted account's CLI login, so also pass ``whoami_gate`` in ``post_gates``.
+    """
     if not candidates:
         return NoSelection("no-candidates", ())
     bound = bind(
@@ -555,6 +598,8 @@ def select(
         candidate = item.candidate
         state = read.get(candidate.account)
         issue = _state_issue(state)
+        if issue == "exhausted" and allow_exhausted_saved is True and candidate.account == saved_account:
+            issue = None
         if issue:
             excluded[_bounded(issue)] += 1
             continue
@@ -580,4 +625,5 @@ def select(
     # Only the account that already sent can match the lane's receipt, whatever its load is now.
     ranked.sort(key=lambda entry: (entry[1].account != saved_account, entry[0]))
     order = tuple(launch for _, launch, _ in ranked)
-    return Selection(order[0], order, _selected_scope(ranked[0][2], order[0]), summary)
+    scopes = tuple(_selected_scope(item, launch) for _, launch, item in ranked)
+    return Selection(order[0], order, scopes[0], summary, scopes)

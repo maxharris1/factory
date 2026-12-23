@@ -404,7 +404,7 @@ import yaml
 
 from lib import account_doctor, attention, dashboard_tree, disk_wake, epoch, exposure, item_owner, maint_weekly, wait_brief
 from lib import health as component_health
-from lib import harness_report, intake_pause, live_settings, report_measures, routing_settings
+from lib import harness_report, intake_pause, live_settings, report_measures, routing_settings, venue_routing
 from lib.config_overlay import apply_overlay
 from lib.dashboard_accounts import identity_hash, read_accounts
 from lib.dashboard_config import REFRESH_DEFAULT, REFRESH_MAX, REFRESH_MIN
@@ -482,7 +482,7 @@ from lib.project_rules import read_rows as read_project_rules
 from lib.qa_cloud import SCENARIO_RESULTS, qa_id
 from lib.queue import (
     ACTIONS, HARNESS_ACTIONS, LOCAL_GATE_PASSED, RECIPIENTS, STATES, STOPPED_BY_APPROVER, PriorityMark,
-    passed_head, priority_marks, stored_timeout,
+    job_venue, passed_head, priority_marks, stored_timeout, venue_held,
 )
 from lib.role_router import ORCHESTRATOR_BOT, ROOT, ROUTING_PATH, role_matrix
 from lib.schema import TICKETS
@@ -980,6 +980,7 @@ def collect_snapshot(
         accounts = read_accounts(connection, now, machines)
         live = live_settings.peek(connection)
         routing_editor = routing_settings.editor(connection, routing_path, now=now)
+        venue_editor = venue_routing.editor_snapshot(connection)
         pause = intake_pause.read(connection)
         mix = routing_settings.mix(connection)
         version = "defaults" if mix["version"] is None else mix["version"]
@@ -1046,7 +1047,7 @@ def collect_snapshot(
     report = component_health.load_report(
         db_path,
         now,
-        queued=[(item["job"], item["recipient"]) for item in db["queued"]],
+        queued=db["local_queued"],
         machines=machines,
         orch=orch,
         uptime=uptime,
@@ -1058,7 +1059,10 @@ def collect_snapshot(
     }
     devices, box_max = _machines(machine_items, host, held, probes, now)
     box_running = db["unplaced_running"] + db["running_on"].get(host, 0)
+    local_queued_rows = db["local_queued_rows"]
     for item in db["queued"]:
+        if id(item) not in local_queued_rows:
+            continue
         flag = report.no_waiter_for(item["recipient"])
         if flag is not None:
             item["no_waiter"] = flag.harness
@@ -1154,6 +1158,7 @@ def collect_snapshot(
         "routing": role_matrix(routing_path, waiters=waiters, repos=repo_routing,
                                apply_pools=saved_mix.apply_pools if saved_mix is not None else None),
         "routing_editor": routing_editor,
+        "venue_editor": venue_editor,
         "intake": {
             "paused": pause is not None,
             "since": None if pause is None else pause.since,
@@ -3115,6 +3120,8 @@ def _read_db(
     slots = read_placements(connection) if "device_slots" in tables else {}
     running: list[dict] = []
     queued: list[dict] = []
+    local_queued: list[tuple[str, str]] = []
+    local_queued_rows: set[int] = set()
     overdue: list[dict] = []
     # Each running or queued job's ticket as stored, to find its history.
     active: list[tuple[dict, str, str]] = []
@@ -3125,7 +3132,7 @@ def _read_db(
         for row in connection.execute(
             f"""
             SELECT id, repo, ticket_id, action, recipient, state,
-                   timeout_seconds, created_at, last_activity_at, {_DETAIL_ROUND} AS round
+                   timeout_seconds, created_at, last_activity_at, detail, {_DETAIL_ROUND} AS round
             FROM jobs WHERE state IN ('queued', 'running')
             ORDER BY {epoch.sql('created_at')}, id
             """
@@ -3191,7 +3198,11 @@ def _read_db(
                 }
                 running.append(item)
                 active.append((item, str(row["repo"]), str(row["ticket_id"])))
-                if row["recipient"] in HARNESSES and str(row["id"]) not in placed:
+                if (
+                    row["recipient"] in HARNESSES
+                    and str(row["id"]) not in placed
+                    and job_venue(row["detail"]) != "cloud"
+                ):
                     unplaced_running += 1
                 elif placement is not None:
                     running_on[placement[0]] = running_on.get(placement[0], 0) + 1
@@ -3203,6 +3214,9 @@ def _read_db(
                 item = {**base, "round": _round(row["round"]), "age_seconds": age,
                         "tier": mark.tier, "own_tier": mark.own_tier}
                 queued.append(item)
+                if not venue_held(row["detail"]) and job_venue(row["detail"]) == "local":
+                    local_queued.append((item["job"], item["recipient"]))
+                    local_queued_rows.add(id(item))
                 active.append((item, str(row["repo"]), str(row["ticket_id"])))
             parts = _id_parts(str(row["id"]))
             item["job_parts"] = parts
@@ -3687,6 +3701,8 @@ def _read_db(
         },
         "running": running,
         "queued": queued,
+        "local_queued": local_queued,
+        "local_queued_rows": local_queued_rows,
         "ticket_records": ticket_records,
         "record_keys": record_keys,
         "waiting_keys": waiting_keys,

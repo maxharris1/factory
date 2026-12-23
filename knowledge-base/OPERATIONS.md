@@ -82,6 +82,16 @@ prompt by hand; Factory never accepts it. A passing run clears the pause. The
 [project-unresolved tests](../tests/test_qa_project_unresolved.py) check each
 answer against the worker.
 
+One refusal is left out of that count. When metered Cursor launches are disabled
+and no personal CLI is attached, the [runner](../lib/qa_runners/cursor_cloud.py)
+refuses a fresh launch locally, after its receipt checks rule out an earlier
+send, and raises `MeteredApiLaunchDisabled`. The worker keeps the usual
+five-minute backoff, fallback and `RunnerOutage` labels, but neither adds to nor
+clears the failure streak. Recovery refusals, uncertain submissions and genuine
+provider outages are handled as before. The
+[disabled launch tests](../tests/test_qa_cloud.py) cover five refusals in a row
+and a genuine streak on either side of them.
+
 For one personal Cursor Cloud run, start with the primary direct-CLI
 [subscription check](../docs/qa-cursor-subscription.md) to verify preflight
 controls and checkout boundaries, distinguish `preflight`,
@@ -183,6 +193,13 @@ at selection and again immediately before sending. The
 a signed-out status, a changed directory and a healthy second account. A
 positive status alone cannot establish identity or spending protection.
 
+For a base comparison, the trusted host may supply `ProductionOptIn.base_checkout`
+alongside the head checkout. Use a separate clean, published disposable branch
+at the trusted base in the same environment. The [planner](../lib/qa_runners/grok_cli.py)
+selects it only for a lane requesting that sole commit. Both lanes still need
+their own approval checks and launch receipts. The [offline revision tests](../tests/test_qa_grok_cli_revision.py)
+exercise both checkouts, a restart and refusals.
+
 For the [registered worker](../lib/qa_runners/cursor_cloud.py), call
 `subscription_inputs(opt_in, read_status)` for each new selection. This returns
 a copy of the production inputs with the dispatcher's live account reader
@@ -213,14 +230,50 @@ The [offline replays](../tests/test_qa_grok_cli_observer.py) cover restarts and
 receipt replacement during either read. No result permits a resend or proves
 billing, QA success or cancellation.
 
+Both ordinary polling and restart reconciliation in the
+[personal CLI transport](../lib/qa_runners/grok_cli.py) run through the single
+release-specific decoder (`observe_versioned_records`). Observing a
+`0.0.0-synthetic` attempt requires a trusted `read_synthetic` hook, a matching
+`SyntheticRunBinding`, and a matching lifecycle binding, full send receipt
+binding, and login both before and after the read; without them it stays
+non-terminal.
+
+With several subscriptions, `PersonalCliSource.lifecycles` maps each account to
+its own `GrokCliLifecycle`, each with a separate `work_root`. The account that
+sent a run stays responsible for reading and stopping it after a restart or a
+ranking change. A missing, changed or conflicting binding is refused without a
+resend. The send receipt records the login digest and the identity of the `HOME`
+and `GROK_HOME` directories. Ownership, description, polling, stops and recovery
+all need the same run, directories and login. Trusted evidence must name that
+login alone, and must bind it to the receipt's account alone: a new, second,
+missing or unreadable login or account is refused. So is a run whose receipt is
+missing, damaged or has no owner, because neither lifecycle state nor a launch
+attempt records the login. Polls, stops and recovery check again before they
+accept a result. A lifecycle's `home` and `GROK_HOME` must be its account's own.
+This also applies to a single `lifecycle`. The
+[pool worker tests](../tests/test_qa_grok_cli_pool_worker.py) cover this and the
+recovery of a lost reply on an exhausted account.
+
+[`cursor_cloud.for_host_factory`](../lib/qa_runners/cursor_cloud.py) builds a
+`_FOR_HOST` runner factory from a `PersonalCliSource` without mutating the
+global runner registry or enabling metered API launches. The
+[offline worker round-trip tests](../tests/test_qa_grok_cli_worker.py) exercise
+launch, polling, checkpoint, restart reconciliation, bundle validation, stop
+confirmation and reporting for both `head` and `base-check` lanes alongside
+`2.0.25` binding and mismatched-receipt checks.
+
 ## Cursor QA metered API launch refusal
 
 The [registered Cursor runner](../lib/qa_runners/cursor_cloud.py) refuses new
 QA launches and readiness probes before reading a key or calling the metered
 API. A model pin or cap reset cannot enable launches. The [worker](../lib/qa_cloud.py)
 treats this as `RunnerOutage` and records `launch-outage` when moving to an
-approved alternative or reporting an unserved route. If all routes are
-unavailable, work stays queued. Separate opt-in tools remain unchanged.
+approved alternative or reporting an unserved route. A fresh refusal backs
+Cursor off for five minutes without counting toward the five-failure pause. If
+all routes are unavailable, work stays queued. This covers a run's first lane. Once
+a runner has accepted a lane, a refused later lane
+[closes as a gap](../docs/qa-cursor-subscription.md#when-no-account-qualifies) instead.
+Separate opt-in tools remain unchanged.
 
 Keep the original REST transport and receipts available. After restart the
 worker adopts only a completed REST receipt for the same lane. Both transports
@@ -239,15 +292,36 @@ binding, live policy and dated proofs. It also needs the approved stop command
 in both the sending and the lifecycle CLI.
 
 Any other value stops new sends at the next worker start and keeps status and
-stop for runs already sent. Leave the source attached until those runs end,
-because a worker without it can move a submitted lane to another runner and
-duplicate the work. With the source attached, a refused lane can move only if it
-has no CLI receipt. A completed receipt is adopted. An unresolved one closes the
-lane as `launch-unresolved` on restart, unless its QA run was cancelled first.
-Cancelling an open lane looks up its earlier launch and never sends one. Follow the
+stop for runs already sent. Preserve the common Cursor work root and the
+original CLI source. The [runner](../lib/qa_runners/cursor_cloud.py) records
+personal ownership before sending and before returning an agent ID. Missing
+personal receipts block fallback, and a plain worker cannot use REST to
+control a marked personal run. With the source attached, a unique match can
+recover a lost reply during rollback. An unresolved launch needs operator
+reconciliation. Before detaching, confirm every remote stop and that the worker
+has closed each lane. Follow the
 [rollback steps](../docs/qa-cursor-subscription.md#roll-back-with-a-pending-receipt).
 Keep the CLI and REST work roots separate. The [worker tests](../tests/test_qa_grok_cli_worker.py)
 cover each missing proof, rollback, cancellation and old REST receipts.
+
+`CursorCloudRunner.transport_status()` names the transport for new launches, its
+state and the first missing proof, using only [fixed codes](../lib/qa_runners/grok_cli.py)
+and a redacted CLI version. The state is `metered-disabled`, `rolled-back`, `refused`
+or `ready`. Pass a lane to repeat its launch checks without sending. Without one it
+returns the last refusal or a check of the opt-in and control record alone, so `ready`
+there does not clear any particular lane. A version outside the known release forms shows
+as `grok-cli-unknown`.
+
+Neither form looks for an earlier submission of a lane, which leaves two limits:
+
+- With a lane, `ready` does not promise a new send. A readable send receipt for that lane
+  keeps its account eligible after the spend cutoff, so a launch can find the earlier run.
+  The launch still refuses a new send after the cutoff. If the receipt is missing or
+  damaged, the same check reports `spend-unprotected`.
+- Without a lane, only the last refusal shows. A failed send or duplicate check stays at
+  `one-send-recovery` until that lane's run is found, any lane's new send succeeds or another
+  refusal replaces it. A lane refused for another reason can therefore hide an unrecovered
+  run. Recover each affected lane even after the status stops naming it.
 
 To check the rollout without starting work, record the worker cutover time in
 Unix seconds. Bind that number to `:DEPLOY_TS` on a read-only SQLite snapshot.
