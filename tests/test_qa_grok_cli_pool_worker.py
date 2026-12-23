@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import traceback
 from collections import defaultdict
@@ -42,6 +43,7 @@ from lib.qa_runners.grok_cli_records import AttemptBinding, SyntheticRunBinding,
 from lib.qa_runners.grok_cli_send import GrokCliSender
 from lib.qa_runners.pool import AccountState
 from lib.queue import JobRequest
+from tests.test_qa_cloud import Lab
 from tests.test_qa_grok_cli_accounts import (
     _SIGNED_OUT, PIN, TARGET, Evidence, _accounts, _candidate, _digest, _reader, _select, pair as pair,
 )
@@ -56,8 +58,8 @@ from tests.test_qa_grok_cli_send import (
 from tests.test_qa_grok_cli_worker import (
     _BILLING, _CLOUD_REPLY, _COLLECTION, _LIVE_HELP, _PROTECTION, _READY_FP, _READY_STATUS, _REMOVALS, _REVISION,
     _SEND_REPLY, _SIGNED_IN, _CloudWorker, _QueuedLane, _TrustedHost, _bound_bundle, _bound_plan, _cli_calls,
-    _clap_help, _diagnosis, _hold, _kill, _receipt_state, _receipts, _record_2_0_25, _replace_slot, _synthetic_reads,
-    _with_2_0_25_help,
+    _clap_help, _diagnosis, _hold, _kill, _receipt_state, _receipts, _record_2_0_25, _replace_slot, _runbook_section,
+    _synthetic_reads, _with_2_0_25_help,
     cloud_worker as cloud_worker, host as host, no_rest as no_rest, ready as ready, transport as transport,
 )
 
@@ -2243,3 +2245,80 @@ def test_withdrawn_subscription_with_a_lost_reply_stays_unresolved(relay: _PairQ
     relay.tick_after_restart()
     assert relay.row() == UNRESOLVED and owners.receipt()["state"] == "submitting"
     assert owners.worker.cli.reads() == [] and owners.states() == {} and owners.sends() == 1
+
+
+def _open_cursor_lanes(relay: _PairQueue) -> list[str]:
+    """Run the runbook's own check for lanes that still need their account."""
+    [query] = re.findall(r"^ *```sql\n(.*?)^ *```$", _runbook_section("Run several personal subscriptions"), re.M | re.S)
+    return [lane_id for lane_id, *_ in relay.lab.run.rows(query)]
+
+
+def _remove_b(relay: _PairQueue) -> CursorCloudRunner:
+    relay.owners.accounts = (ACCOUNT,)
+    relay.duo.offer(ACCOUNT)
+    return relay.duo.restart()
+
+
+@pytest.mark.parametrize("detach", [
+    pytest.param(_remove_b, id="account-removed"), pytest.param(lambda relay: relay.duo.host.plain(), id="plain-worker"),
+])
+@pytest.mark.parametrize(("cancelled", "closed"), [
+    (True, ("cancelled", None, AGENT)), (False, ("gap", "ended-without-result", AGENT)),
+], ids=["cancelled", "not-cancelled"])
+def test_an_ended_run_still_needs_its_subscription_until_its_lane_closes(
+    relay: _PairQueue, cancelled: bool, closed: tuple[object, ...], detach: Callable[[_PairQueue], CursorCloudRunner]
+) -> None:
+    owners, duo = relay.owners, relay.duo
+    relay.send()
+    duo.declare(B)
+    owners.remote_status = "completed"
+    owners.can_stop(B, ("stopped",))
+    if cancelled:
+        relay.cancel_run()
+    assert _open_cursor_lanes(relay) == [duo.lane.lane_id]
+    relay.restart(detach(relay))
+    relay.lab.tick(3)
+    assert relay.row() == ("running", None, AGENT) and _open_cursor_lanes(relay) == [duo.lane.lane_id]
+
+    owners.accounts = PAIR
+    duo.offer(*PAIR)
+    relay.tick_after_restart()
+    assert relay.row() == closed and _open_cursor_lanes(relay) == []
+    relay.restart(detach(relay))
+    relay.lab.tick(3)
+    assert relay.row() == closed and owners.sends() == 1
+
+
+@pytest.mark.parametrize(("refuse", "code"), [
+    pytest.param(lambda duo: duo.declare(*PAIR), "paused", id="paused"),
+    pytest.param(lambda duo: duo.owners.worker.switch("off"), "opt-in-disabled", id="rolled-back"),
+])
+@pytest.mark.parametrize("base_check", [False, True], ids=["second-slice", "base-check"])
+def test_a_refused_later_lane_closes_as_a_gap_without_a_backup(
+    tmp_path: Path, duo: _PairWorker, base_check: bool, refuse: Callable[[_PairWorker], None], code: str
+) -> None:
+    (tmp_path / "lab").mkdir()
+    runners, ids = ("cursor-cloud", "claude-cloud"), 1 if base_check else 2
+    relay = _PairQueue(tmp_path, duo, runners)
+    lab = relay.lab = Lab(tmp_path / "later", lanes=ids, cap=1, runners=runners, gate="block")
+    lab.current_head = duo.lane.commits[0]
+    lab.enqueue(ids=ids, runner="cursor-cloud", head=duo.lane.commits[0])
+    lab.head_outcome = {"qa-1": "failed"} if base_check else {}
+    lab.silent.add((0, 1))
+    relay.restart()
+    lab.tick()
+    assert duo.owners.sends() == 1
+
+    refuse(duo)
+    duo.owners.can_stop(B)
+    relay.restart()
+    lab.silent.clear()
+    lab.tick(4)
+    gap = "launch-failed:RunnerOutage"
+    assert [tuple(row) for row in lab.run.rows("SELECT kind, state, reason, runner FROM qa_lanes ORDER BY slice")] == [
+        ("head", "reported", None, "cursor-cloud"),
+        ("base-check" if base_check else "head", "gap", gap, "cursor-cloud"),
+    ]
+    assert f"grok-transport-{code}" in " ".join(lab.logs)
+    assert lab.fakes["claude-cloud"].launched == [] and duo.owners.sends() == 1
+    assert f"`{gap}`" in _runbook_section("Run several personal subscriptions")

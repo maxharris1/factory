@@ -265,12 +265,14 @@ common root during rollback. Older runs may predate these markers.
    An acknowledgement alone leaves the stop unconfirmed. For a closed lane,
    a missing source, or an unresolved match, use the attended hosted control
    to check for outstanding runs and stop them before any retry.
-4. Return to plain `orch qa-worker` only after confirming all remote runs ended.
+4. Return to plain `orch qa-worker` only after confirming that all remote runs ended
+   and that [no lane is still open](#withdraw-one-account). The plain worker cannot
+   close the lane of a personal run, even one that has ended.
 
 Rollback never turns metered REST submissions back on. The
 [route check](#check-the-route-without-private-data) shows `rolled-back` after step 1
-and `metered-disabled` for the plain worker in step 4. In both states a new lane moves
-to its next allowed runner or stays queued.
+and `metered-disabled` for the plain worker in step 4. Both states refuse new lanes, with
+the [same outcome for the lane](#when-no-account-qualifies) as any other refusal.
 
 The [worker tests](../tests/test_qa_grok_cli_worker.py) cover both cancellation
 orders and an early return to the plain worker. They also verify that a missing
@@ -375,16 +377,24 @@ that got furthest.
 
 ### When no account qualifies
 
-Nothing is sent and nothing falls back to the metered API. The lane moves to its next
-allowed runner, or the QA job stays queued. The same holds on 2.0.25, whose help lacks a
-remote stop (`contract-unverified`), and for any installed CLI without the stop command
-(`consumer-gate-refused`). The worker does not try the next account after that last
-refusal. These [offline tests](../tests/test_qa_grok_cli_pool_worker.py) use two
-disposable accounts:
+Nothing is sent and nothing falls back to the metered API. What happens to the lane
+depends on whether its QA run has started:
+
+- The run's first lane, before any runner has accepted a lane, moves to its next allowed
+  runner. If none can take it, the QA job stays queued.
+- Any later lane, including a base check, closes as a gap with
+  `launch-failed:RunnerOutage`. It is not rerouted or requeued, so that run ends
+  without the lane's result.
+
+The same holds on 2.0.25, whose help lacks a remote stop (`contract-unverified`), and for
+any installed CLI without the stop command (`consumer-gate-refused`). The worker does not
+try the next account after that last refusal. These
+[offline tests](../tests/test_qa_grok_cli_pool_worker.py) use two disposable accounts:
 
 - `test_zero_eligible_subscriptions_send_nothing_and_never_meter`
 - `test_2_0_25_help_sends_nothing_on_either_subscription`
 - `test_2_0_25_installed_without_a_stop_command_sends_nothing_on_either_subscription`
+- `test_a_refused_later_lane_closes_as_a_gap_without_a_backup`
 
 ### Withdraw one account
 
@@ -396,7 +406,9 @@ every account, [roll back](#roll-back-with-a-pending-receipt) instead.
    that for a paused account.
 2. Set `paused: true` on the account in `machines.yml`. The worker applies it after the
    poller next reads the file. New lanes then go to another qualified account, or are
-   refused with `paused` if this was the only one.
+   refused with `paused` if this was the only one. In that case, a QA run that has already
+   started [loses the lanes it has not sent](#when-no-account-qualifies), so let it finish
+   first if you need them.
 3. Leave its candidate, sign-in evidence, `lifecycles` entry, profile and work roots in
    place. The worker still polls, collects and stops its launched runs through its own
    login, including after a restart. Removing the entry leaves those runs unresolved, and
@@ -404,12 +416,26 @@ every account, [roll back](#roll-back-with-a-pending-receipt) instead.
 4. If a `submitting` receipt remains, use the attended hosted control to find and stop
    the run. The worker never resends it, and clearing the pause later does not reopen a
    lane that already closed as `launch-unresolved`.
-5. Remove the account from the source only after the hosted history shows that every one
-   of its runs has ended.
+5. Remove the account and its `lifecycles` entry from the source only when both of these
+   hold for every one of its runs:
+   - The hosted history shows that the run has ended.
+   - The worker has closed its lane. A run can end before that, and the worker needs this
+     account to confirm the end. Without it the lane stays `running`. List the open lanes
+     in the orch database, and match each `lane_id` to the `binding` in the account's
+     receipts:
+
+     ```sql
+     SELECT lane_id, state, reason FROM qa_lanes
+     WHERE runner = 'cursor-cloud' AND state IN ('launching', 'running');
+     ```
+
+   If you removed it too early, put the same account, profile and work roots back and
+   restart the worker. It then closes the lane.
 
 To undo the withdrawal before step 5, clear `paused`. New lanes can then use the account
 again. The tests `test_withdrawn_subscription_keeps_its_run_and_gets_no_new_work` and
 `test_withdrawn_subscription_with_a_lost_reply_stays_unresolved` cover steps 2 to 4 offline.
+`test_an_ended_run_still_needs_its_subscription_until_its_lane_closes` covers step 5.
 
 ## Redacted inputs
 
