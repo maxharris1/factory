@@ -135,6 +135,23 @@ def _qa_owner(qa_criteria: tuple[str, ...] | None) -> str:
     )
 
 
+def _has_qa_report(facts: dict, role_ctx: RoleContext | None) -> bool:
+    target = role_ctx.review_target if role_ctx is not None else None
+    return facts.get("qa_report") is not None or (target is not None and target.qa_report is not None)
+
+
+def _qa_report_pending_note(facts: dict, role_ctx: RoleContext | None) -> str:
+    if facts.get("qa_gate") != "report" or not facts.get("qa_criteria") or _has_qa_report(facts, role_ctx):
+        return ""
+    return (
+        " Under `qa.gate: report`, live QA starts only after approval, and this brief carries no QA report. "
+        "For each listed criterion, judge the code and logic against its scenario, and say that this is code "
+        "review, not live proof. Mark it `met` only when the code and logic support the scenario. The missing "
+        "report or live run alone is not a reason for `unverified` or `REVISE`. A code defect or evidence of "
+        "failure still makes it `unmet`. The credentials rule above still applies to every `review` criterion."
+    )
+
+
 def filing_active(facts: dict) -> bool:
     return followups_active(followup_start(facts["followup_from"], facts["block_on"]), facts["round_number"] or 1)
 
@@ -396,7 +413,8 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
         "A criterion needing a live provider without credentials here is `unverified`, not "
         "`verdict=BLOCKED`: name what is missing and the builder's live-run evidence or a human check. Never "
         "read, request or look for credentials. Count `unverified` and `unsatisfiable` as unmet for `ac`."
-        + _qa_owner(facts["qa_criteria"]),
+        + _qa_owner(facts["qa_criteria"])
+        + _qa_report_pending_note(facts, role_ctx),
         *([_qa_gate_step(facts["qa_gate"], facts["qa_criteria"] is not None)] if facts["qa_gate"] else []),
         *(
             _update_steps(facts, base, head, update_unchanged)
