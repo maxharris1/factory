@@ -25,6 +25,7 @@ from lib.qa_runners.grok_cli_accounts import (
 )
 from lib.qa_runners.grok_cli_contract import (
     PINNED_CLI_VERSION,
+    SYNTHETIC_COMPATIBLE_CLI_VERSION,
     AbsenceDecision,
     CapabilityEvidence,
     CapabilityMatrix,
@@ -65,6 +66,7 @@ from lib.qa_runners.grok_cli_observer import observe_bound_attempt
 from lib.qa_runners.grok_cli_records import (
     AttemptBinding,
     RecordObservation,
+    SyntheticRunBinding,
     TrustedProfile,
     observe_versioned_records,
     valid_attempt_binding,
@@ -95,6 +97,7 @@ __all__ = [
     "ReadinessDecision",
     "SavedAttempt",
     "ServedProfileProof",
+    "SyntheticReads",
     "TRANSPORT_NAMES",
     "TRANSPORT_REFUSAL_CODES",
     "TRANSPORT_STATES",
@@ -826,10 +829,20 @@ def _evaluate_prepared_readiness(
 
 
 @dataclass(frozen=True, repr=False)
+class SyntheticReads:
+    """Trusted synthetic get/list replies with the contract and listing that authorize decoding them."""
+
+    get_raw: str
+    list_pages: str | tuple[tuple[str | None, str], ...]
+    contract: ContractDecision
+    listing: ListingObservation
+
+
+@dataclass(frozen=True, repr=False)
 class SavedAttempt:
     """What the worker recorded at launch, independently of anything the CLI later reports."""
 
-    binding: AttemptBinding
+    binding: AttemptBinding | SyntheticRunBinding
     profile: TrustedProfile
     profile_key: ProfileKey
     plan: LaunchPlan
@@ -857,12 +870,12 @@ def _attempt_issue(saved: object, agent_id: str) -> str | None:
     if type(saved) is not SavedAttempt:
         return "absent-binding"
     try:
-        if type(saved.cli_version) is not str or saved.cli_version != PINNED_CLI_VERSION:
+        version = saved.cli_version
+        if type(version) is not str or version not in (PINNED_CLI_VERSION, SYNTHETIC_COMPATIBLE_CLI_VERSION):
             return "unsupported-cli-version"
         binding, profile, launch_plan = saved.binding, saved.profile, saved.plan
         if not (
-            valid_attempt_binding(binding)
-            and type(binding.profile) is type(profile) is TrustedProfile
+            type(profile) is TrustedProfile
             and type(saved.profile_key) is ProfileKey
             and type(launch_plan) is LaunchPlan
             and type(launch_plan.lane) is Lane
@@ -870,16 +883,40 @@ def _attempt_issue(saved: object, agent_id: str) -> str | None:
             return "absent-binding"
         lane = launch_plan.lane
         pin = resolve_pin(lane, approved_models=frozenset({lane.model}))
-        matches = (
+        common = (
             type(pin) is PinRequest
+            and TrustedProfile(
+                profile.account, profile.environment_name, profile.requested_model, profile.requested_effort
+            ) == profile
             and (pin.model, pin.effort) == (profile.requested_model, profile.requested_effort)
-            and binding.attempt_id == agent_id
-            and binding.profile == profile
             and launch_plan.account == profile.account
             and lane.environment_name == profile.environment_name
             and launch_plan.environment_fingerprint == environment_fingerprint(PROVIDER, profile.environment_name)
             and _plan_profile_key(launch_plan) == saved.profile_key
         )
+        if version == PINNED_CLI_VERSION:
+            matches = (
+                common
+                and valid_attempt_binding(binding)
+                and type(binding.profile) is TrustedProfile
+                and binding.attempt_id == agent_id
+                and binding.profile == profile
+            )
+        else:
+            matches = (
+                common
+                and type(binding) is SyntheticRunBinding
+                and SyntheticRunBinding(
+                    binding.id, binding.account, binding.lane_id, binding.head, binding.repo, binding.environment
+                ) == binding
+                and binding.id == agent_id
+                and binding.account == launch_plan.account
+                and binding.lane_id == lane.lane_id
+                and binding.head == launch_plan.head
+                and lane.commits == tuple(dict.fromkeys((launch_plan.head, launch_plan.trusted_base)))
+                and binding.repo == lane.repo
+                and binding.environment == lane.environment_name
+            )
     except (AttributeError, TypeError, ValueError):
         return "absent-binding"
     return None if matches else "absent-binding"
@@ -1098,6 +1135,7 @@ class GrokCliTransport:
         lifecycle: GrokCliLifecycle | None = None,
         attempts: Callable[[str], SavedAttempt | None] | None = None,
         read_status: Callable[[ProfileKey], tuple[int, bytes]] | None = None,
+        read_synthetic: Callable[[ProfileKey, SyntheticRunBinding], SyntheticReads] | None = None,
         clock: Callable[[], int | float] = time,
         revision_control: RevisionControl | None = None,
     ) -> None:
@@ -1108,7 +1146,7 @@ class GrokCliTransport:
             or not callable(clock)
             or type(lifecycle) not in (GrokCliLifecycle, type(None))
             or type(revision_control) not in (RevisionControl, type(None))
-            or not all(reader is None or callable(reader) for reader in (attempts, read_status))
+            or not all(reader is None or callable(reader) for reader in (attempts, read_status, read_synthetic))
         ):
             raise LaunchFailed("grok-transport-config")
         self._opt_in = opt_in
@@ -1116,6 +1154,7 @@ class GrokCliTransport:
         self._lifecycle = lifecycle
         self._attempts = attempts
         self._read_status = read_status
+        self._read_synthetic = read_synthetic
         self._clock = clock
         self._revision_control = revision_control
         self._refusals: tuple[tuple[str, str, str], ...] = ()
@@ -1352,6 +1391,59 @@ class GrokCliTransport:
         plan = prepared.launch_plan
         return self._recovered(lane, self._register_bound(self._sender.reconcile(plan), plan.account, requested))
 
+    def _synthetic_receipt_matches(self, saved: SavedAttempt, agent_id: str) -> bool:
+        try:
+            launched = self._sender.saved_launch(saved.plan)
+        except (LaunchFailed, RunnerOutage, ValueError, TypeError):
+            return False
+        return launched is not None and launched.agent_id == agent_id
+
+    def _observe_synthetic(
+        self, saved: SavedAttempt, binding: SyntheticRunBinding, agent_id: str
+    ) -> RecordObservation:
+        version = SYNTHETIC_COMPATIBLE_CLI_VERSION
+        absent = RecordObservation(version, "unknown", "absent-binding")
+        read_synthetic = self._read_synthetic
+        if read_synthetic is None or self._lifecycle is None:
+            return absent
+        try:
+            expected_bound = BoundRun(
+                agent_id,
+                binding.id,
+                saved.profile.account,
+                RequestedProfile(saved.profile.requested_model, saved.profile.requested_effort),
+            )
+        except ValueError:
+            return absent
+        issue = self._login_issue(saved)
+        if issue is not None:
+            return RecordObservation(version, "unknown", issue)
+        bound_before = self._lifecycle.bound_snapshot(expected_bound)
+        if bound_before is None or not self._synthetic_receipt_matches(saved, agent_id):
+            return absent
+        try:
+            reads = read_synthetic(saved.profile_key, binding)
+        except Exception:
+            return RecordObservation(version, "unknown", "cli-failed")
+        if type(reads) is not SyntheticReads:
+            return absent
+        issue = self._login_issue(saved)
+        if issue is not None:
+            return RecordObservation(version, "unknown", issue)
+        if (
+            self._lifecycle.bound_snapshot(expected_bound) != bound_before
+            or not self._synthetic_receipt_matches(saved, agent_id)
+        ):
+            return absent
+        return observe_versioned_records(
+            version,
+            binding,
+            reads.get_raw,
+            reads.list_pages,
+            contract=reads.contract,
+            listing=reads.listing,
+        )
+
     def observe(self, agent_id: str) -> RecordObservation:
         """Read a saved attempt's remote record, the same way for a poll and after a restart. It never sends."""
         absent = RecordObservation(PINNED_CLI_VERSION, "unknown", "absent-binding")
@@ -1365,8 +1457,18 @@ class GrokCliTransport:
         if issue == "unsupported-cli-version":
             return RecordObservation("unknown", "unknown", issue)
         if issue is not None:
-            return absent
+            version = (
+                saved.cli_version
+                if type(saved) is SavedAttempt
+                and saved.cli_version in (PINNED_CLI_VERSION, SYNTHETIC_COMPATIBLE_CLI_VERSION)
+                else PINNED_CLI_VERSION
+            )
+            return RecordObservation(version, "unknown", issue)
         assert isinstance(saved, SavedAttempt)
+        if saved.cli_version == SYNTHETIC_COMPATIBLE_CLI_VERSION:
+            assert isinstance(saved.binding, SyntheticRunBinding)
+            return self._observe_synthetic(saved, saved.binding, agent_id)
+        assert isinstance(saved.binding, AttemptBinding)
         issue = self._login_issue(saved)
         if issue is not None:
             return RecordObservation(PINNED_CLI_VERSION, "unknown", issue)
@@ -1446,6 +1548,9 @@ class PersonalCliSource:
     attempts: Callable[[str], SavedAttempt | None] | None = None
     clock: Callable[[], int | float] = time
     revision_control: RevisionControl | None = None
+    read_synthetic: Callable[[ProfileKey, SyntheticRunBinding], SyntheticReads] | None = field(
+        default=None, kw_only=True
+    )
 
 
 def load_personal_transport(
@@ -1469,7 +1574,8 @@ def load_personal_transport(
     return GrokCliTransport(
         opt_in,  # type: ignore[arg-type]
         source.sender, lifecycle=source.lifecycle, attempts=source.attempts,
-        read_status=source.read_status, clock=source.clock, revision_control=source.revision_control,
+        read_status=source.read_status, read_synthetic=source.read_synthetic,
+        clock=source.clock, revision_control=source.revision_control,
     )
 
 
@@ -1480,13 +1586,14 @@ def for_host_factory(
     lifecycle: GrokCliLifecycle | None = None,
     attempts: Callable[[str], SavedAttempt | None] | None = None,
     read_status: Callable[[ProfileKey], tuple[int, bytes]] | None = None,
+    read_synthetic: Callable[[ProfileKey, SyntheticRunBinding], SyntheticReads] | None = None,
     clock: Callable[[], int | float] = time,
     revision_control: RevisionControl | None = None,
 ) -> Callable[[object, AccountStateReader | None], GrokCliTransport]:
     def build(inputs: ProductionOptIn) -> GrokCliTransport:
         return GrokCliTransport(
             inputs, sender, lifecycle=lifecycle, attempts=attempts, read_status=read_status,
-            clock=clock, revision_control=revision_control,
+            read_synthetic=read_synthetic, clock=clock, revision_control=revision_control,
         )
 
     template = build(opt_in)

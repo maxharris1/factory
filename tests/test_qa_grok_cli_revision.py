@@ -986,3 +986,29 @@ def test_static_status_includes_a_base_when_only_it_is_eligible(unpublished, wit
     assert transport.launch(lane).agent_id == "run-base"
     assert _refusal(transport) == _READY
     assert len(rig.cli.invocations()) == 1
+
+
+def test_personal_cli_source_positional_arguments_preserve_main_order(rig, cloud_worker):
+    from lib.qa_runners import cursor_cloud, grok_cli
+
+    clock = lambda: NOW
+    src = grok_cli.PersonalCliSource(
+        rig.opt_b, cloud_worker.sender, lambda _k: cloud_worker.login,
+        cloud_worker.lifecycle, None, clock, rig.control,
+    )
+    assert src.clock is clock
+    assert src.revision_control is rig.control
+    assert src.read_synthetic is None
+    runner = cursor_cloud.create_for_worker(lambda _: {ACCOUNT: AccountState()}, personal_cli=src)
+    assert isinstance(runner, CursorCloudRunner)
+
+    hook = lambda _key, _binding: None
+    with_hook = grok_cli.PersonalCliSource(
+        rig.opt_b, cloud_worker.sender, lambda _k: cloud_worker.login,
+        cloud_worker.lifecycle, None, clock, rig.control, read_synthetic=hook,
+    )
+    assert with_hook.read_synthetic is hook
+    assert isinstance(
+        cursor_cloud.create_for_worker(lambda _: {ACCOUNT: AccountState()}, personal_cli=with_hook),
+        CursorCloudRunner,
+    )

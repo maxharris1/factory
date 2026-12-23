@@ -1602,6 +1602,26 @@ class GrokCliLifecycle:
                 new_stamp = _stat_regular_stamp(runs_fd, state_name)
                 return None if new_stamp is None else _StateSnapshot(updated, new_stamp)
 
+    def _matching_target(self, expected: BoundRun) -> _BoundTarget | None:
+        target = self._resolve_binding(expected.agent_id)
+        if (
+            target is None
+            or target.bound.run_id != expected.run_id
+            or target.bound.requested != expected.requested
+            or not _account_matches(expected.account, target.bound, target.account_sha256)
+        ):
+            return None
+        return target
+
+    def bound_snapshot(self, expected: BoundRun) -> object | None:
+        """Return an opaque token for a matching lifecycle binding, or None on mismatch or read error."""
+        if type(expected) is not BoundRun:
+            return None
+        try:
+            return self._matching_target(expected)
+        except (LaunchFailed, RunnerOutage, ValueError):
+            return None
+
     def read_bound_pair(self, expected: BoundRun, *, profile_key: ProfileKey) -> BoundRecordPair:
         """Read the pinned CLI's flat pair for an independently recorded attempt.
 
@@ -1617,10 +1637,8 @@ class GrokCliLifecycle:
         profile = ChildProfile(self._config.home, grok_home)
         if measure_profile(profile) != profile_key:
             return BoundRecordPair("absent-binding")
-        target = self._resolve_binding(expected.agent_id)
-        if (target is None or target.bound.run_id != expected.run_id
-                or target.bound.requested != expected.requested
-                or not _account_matches(expected.account, target.bound, target.account_sha256)):
+        target = self._matching_target(expected)
+        if target is None:
             return BoundRecordPair("absent-binding")
         limit = min(20, self._config.max_list_items)
         get = _run_cli(self._config, (*CLI_COMMANDS["get"], target.bound.run_id, *CLI_FORMAT_ARGS))

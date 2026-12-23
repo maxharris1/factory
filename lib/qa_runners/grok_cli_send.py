@@ -1275,6 +1275,21 @@ class GrokCliSender:
             params = tuple((name, value) for name, value in binding["model_params"])
             return SavedRun(replace(lane, model=model, model_params=params), account, launched)
 
+    def saved_launch(self, plan: LaunchPlan) -> Launched | None:
+        """Read a completed launch receipt whose full binding matches ``plan``, without creating files."""
+        if type(plan) is not LaunchPlan or type(plan.lane) is not Lane or type(plan.lane.lane_id) is not str:
+            raise _fail("invalid-plan")
+        if not plan.lane.lane_id.strip() or not self.may_have_sent(plan.lane.lane_id):
+            return None
+        stem = _receipt_stem(plan.lane.lane_id)
+        with (
+            keeping_uncertain(True),
+            _open_lanes(Path(self._config.work_root), None, create=False) as lanes,
+            _locked_run_file(lanes, f"{stem}.lock"),
+        ):
+            _, launched = _read_receipt(lanes, stem, _binding(plan))
+            return launched
+
     def probe_send_capabilities(self, plan: object, *, now: object = None) -> SendCapabilities:
         command = build_send(plan, self._config, now=time.time() if now is None else now)
         return probe_send_capabilities(command, self._config)
