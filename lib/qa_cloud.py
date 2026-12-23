@@ -3070,8 +3070,7 @@ class QaWorker:
                     links = smaller
                     facts = replace(facts, links=links)
                     brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
-        # Personal Cursor treats commits[0] as the tested checkout. A base
-        # comparison must not run against the PR head a second time.
+        # Personal Cursor tests commits[0], so a base comparison must name the base there.
         tested = row.commit if runner == CURSOR_CLOUD_RUNNER else facts.commit
         return Lane(
             lane_id=row.lane_id,
