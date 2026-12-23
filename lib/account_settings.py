@@ -31,7 +31,6 @@ from typing import ClassVar, NamedTuple
 
 from lib import account_requests
 from lib.account_requests import ADD_REFUSED, COMMON_KEYS
-from lib.config_overlay import entry_keys
 from lib.device_pool import RunningPair
 from lib.load import is_strict_int
 from lib.machines_yml import (
