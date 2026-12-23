@@ -1441,10 +1441,8 @@ class GrokCliTransport:
         states = self._opt_in.states
         if states is None:
             return self._opt_in
-        # A reader may return more accounts than it was asked for.
-        return replace(
-            self._opt_in, states=lambda names: {name: states([name])[name] for name in names if name == account}
-        )
+        # A reader may return more accounts than it was asked for, or create a state for a missing one when indexed.
+        return replace(self._opt_in, states=lambda _names: {account: states([account]).get(account)})
 
     def launch(self, lane: Lane) -> Launched:
         try:

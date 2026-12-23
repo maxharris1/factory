@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -360,6 +361,22 @@ def test_control_account_held_after_the_probe_is_not_replaced(rig: Any, tmp_path
     with pytest.raises(LaunchFailed, match="^grok-transport-no-eligible-candidate$"):
         rig.transport(opt_in, rig.control).launch(rig.lane_b)
     assert rig.cli.invocations() == []
+
+
+@pytest.mark.parametrize("sibling", [False, True], ids=["one-account", "with-sibling"])
+def test_control_account_missing_after_the_probe_is_refused(rig: Any, tmp_path: Path, sibling: bool) -> None:
+    opt_in = _with_busier_control(rig, tmp_path) if sibling else rig.opt_b
+    # Indexing this snapshot would create a healthy state for a missing account.
+    snapshot = defaultdict(AccountState, {ACCOUNT: AccountState(score=1), B: AccountState(score=9)})
+
+    def states(_names: Any) -> Any:
+        if rig.cli.probes():
+            snapshot.pop(ACCOUNT, None)
+        return snapshot
+
+    with pytest.raises(LaunchFailed, match="^grok-transport-missing-state$"):
+        rig.transport(replace(opt_in, states=states), rig.control).launch(rig.lane_b)
+    assert rig.cli.invocations() == [] and _receipts(rig.work_root) == []
 
 
 def test_higher_ranked_control_beats_a_lower_ranked_bundle(rig: Any, tmp_path: Path) -> None:
