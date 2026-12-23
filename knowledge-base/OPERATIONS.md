@@ -270,8 +270,10 @@ API. A model pin or cap reset cannot enable launches. The [worker](../lib/qa_clo
 treats this as `RunnerOutage` and records `launch-outage` when moving to an
 approved alternative or reporting an unserved route. A fresh refusal backs
 Cursor off for five minutes without counting toward the five-failure pause. If
-all routes are unavailable, work stays queued. Separate opt-in tools remain
-unchanged.
+all routes are unavailable, work stays queued. This covers a run's first lane. Once
+a runner has accepted a lane, a refused later lane
+[closes as a gap](../docs/qa-cursor-subscription.md#when-no-account-qualifies) instead.
+Separate opt-in tools remain unchanged.
 
 Keep the original REST transport and receipts available. After restart the
 worker adopts only a completed REST receipt for the same lane. Both transports
@@ -296,7 +298,8 @@ personal ownership before sending and before returning an agent ID. Missing
 personal receipts block fallback, and a plain worker cannot use REST to
 control a marked personal run. With the source attached, a unique match can
 recover a lost reply during rollback. An unresolved launch needs operator
-reconciliation. Confirm every remote stop before detaching. Follow the
+reconciliation. Before detaching, confirm every remote stop and that the worker
+has closed each lane. Follow the
 [rollback steps](../docs/qa-cursor-subscription.md#roll-back-with-a-pending-receipt).
 Keep the CLI and REST work roots separate. The [worker tests](../tests/test_qa_grok_cli_worker.py)
 cover each missing proof, rollback, cancellation and old REST receipts.
