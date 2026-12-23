@@ -5,12 +5,14 @@ from dataclasses import replace
 import pytest
 
 from lib import job_detail
-from lib.dispatch.qa import Wait, decide_gate
+from lib.dispatch.qa import Wait, _lane_covers, decide_gate
 from lib.evidence.scenarios import from_plan
 from lib.factory_md import QaExploration, QaLane, QaLaneProfile
+from lib.job_state import record_job_event
 from lib.journeys import FeatureJourney, FeatureMap, Journey, QaPlan
-from lib.qa_cloud import Detail
+from lib.qa_cloud import BACKOFF_SECONDS, Detail
 from lib.qa_lane_profiles import LaneSelection, policy_identity
+from lib.qa_runners import UsageLimit
 from lib.update_check import HeadDiff
 from tests.qa_support import HEAD_A, HEAD_B, HEAD_C, Harness, qa_config, qa_report, ready, scenarios
 from tests.test_dispatch_qa import CURSOR_ONLY, MIX, MixSource, _outcome, _recover, _refused_hold
@@ -643,6 +645,10 @@ def _lane_events(lab):
     return [json.loads(raw) for raw, in lab.run.rows("SELECT detail FROM job_events WHERE event='qa-lane-policy'")]
 
 
+def _expected_event(record, cause):
+    return {"cause": cause, "verify": "e535578cc5c63246", **{k: v for k, v in record.items() if k != "schema"}}
+
+
 def _assert_rendered(brief, lane, qa):
     assert lane.boot in brief and lane.base_url in brief
     assert all(command in brief for command in lane.doctor)
@@ -658,8 +664,7 @@ def test_worker_parity_renders_selected_variant(tmp_path, cloud):
     [lane] = lab.launched()
     _assert_rendered(lane.brief, READ.lane, qa)
     assert _worker_plan(lab).qa.lane == READ.lane
-    expected = {key: value for key, value in _record(READ, qa).items() if key != "schema"}
-    assert _lane_events(lab) == [{**expected, "cause": "recorded"}]
+    assert _lane_events(lab) == [_expected_event(_record(READ, qa), "recorded")]
 
 
 _NO_LANE = "qa-lane:v1:" + "0" * 16
@@ -701,8 +706,7 @@ def test_worker_parity_fallbacks_render_default(tmp_path, cloud, make, cause, re
     [lane] = lab.launched()
     _assert_rendered(lane.brief, qa.lane, qa)
     assert _worker_plan(lab).qa.lane == qa.lane
-    expected = {key: value for key, value in _record(None, qa, reason).items() if key != "schema"}
-    assert _lane_events(lab) == [{**expected, "cause": cause}]
+    assert _lane_events(lab) == [_expected_event(_record(None, qa, reason), cause)]
 
 
 def test_worker_parity_event_is_idempotent(tmp_path, cloud):
@@ -713,7 +717,7 @@ def test_worker_parity_event_is_idempotent(tmp_path, cloud):
     lab.tick(5)
     assert [row[1:4:2] for row in lab.lanes()] == [("head", "reported"), ("base-check", "reported")]
     [event] = _lane_events(lab)
-    assert set(event) == {"cause", "default", "lane", "policy", "reason"}
+    assert set(event) == {"cause", "default", "lane", "policy", "reason", "verify"}
     assert event["policy"] == policy_identity(qa)
     assert all("private-" not in str(row) for row in lab.run.rows("SELECT detail FROM job_events"))
 
@@ -738,6 +742,253 @@ def test_worker_parity_restart_reconstructs_plan(tmp_path, cloud, next_lane):
     assert lab.lanes()[1][1:3] == (("head", 2) if next_lane == "retry" else ("base-check", 1))
     for lane in lab.launched():
         _assert_rendered(lane.brief, READ.lane, qa)
+
+
+def _apply_replay_policy(lab, case):
+    thread = lab.run.thread
+    factory = thread.base.factory
+    current = _replay_policy(factory.qa, case)
+    thread.base = replace(thread.base, factory=replace(factory, qa=current))
+    return current
+
+
+def _replay_policy(qa, case):
+    if case == "verify-removed":
+        return replace(qa, verify=None)
+    if case == "verify-renamed":
+        return replace(qa, verify="verify-other")
+    if case == "scope":
+        return replace(qa, lane_profiles=(replace(READ, journeys=("list",)), WRITE))
+    if case == "unrelated":
+        write = replace(WRITE, lane=replace(WRITE.lane, doctor=("make edit-doctor",)))
+        return replace(qa, lane_profiles=(READ, write))
+    if case == "edited":
+        read = replace(READ, lane=replace(READ.lane, boot="make changed-read"))
+        return replace(qa, lane_profiles=(read, WRITE))
+    if case == "removed":
+        return replace(qa, lane_profiles=(WRITE,))
+    if case == "default-edited":
+        return replace(qa, lane=replace(qa.lane, boot="make changed-default"))
+    return qa
+
+
+def _pre_upgrade_run(lab, qa):
+    _edit_last_detail(lab.run, lambda detail: detail.update(lane_policy=_record(READ, qa)))
+    with lab.run.queue.connect() as connection:
+        connection.execute("DELETE FROM job_events WHERE event='qa-lane-policy'")
+
+
+@pytest.mark.parametrize("phase", ["base", "retry", "restart-before-base", "restart-before-retry", "restart-replayed"])
+@pytest.mark.parametrize("case", [
+    "unchanged", "unrelated", "edited", "removed", "default-edited", "unbound", "mixed", "unknown", "invalid",
+    "pre-upgrade", "verify-removed", "verify-renamed",
+])
+def test_worker_continuity_replay_matrix(tmp_path, cloud, phase, case):
+    variant = {"unchanged", "unrelated", "edited", "removed", "verify-removed", "verify-renamed"}
+    profile = READ if case in variant else None
+    records = {
+        "unbound": None,
+        "pre-upgrade": None,
+        "unknown": lambda qa: {**_record(READ, qa), "lane": _NO_LANE},
+        "invalid": lambda qa: {**_record(READ, qa), "schema": "future"},
+    }
+    lab, qa = _worker_lab(tmp_path, cloud, records.get(case, lambda qa: _record(profile, qa)))
+    retry = phase.endswith("retry")
+    restart = phase.startswith("restart")
+    replayed = phase == "restart-replayed"
+    if retry:
+        lab.broken[(0, 1)] = lambda result: result.pop("commit")
+    else:
+        lab.head_outcome["qa-1"] = "failed"
+    if case == "pre-upgrade" and not restart:
+        lab.silent.add((0, 1))
+    lab.tick()
+    [head] = lab.launched()
+    expected = profile.lane if profile else qa.lane
+    _assert_rendered(head.brief, expected, qa)
+    [event] = _lane_events(lab)
+    assert event["lane"] == _record(profile, qa)["lane"]
+    if case == "pre-upgrade":
+        _pre_upgrade_run(lab, qa)
+        if not restart:
+            _restart(lab)
+            lab.silent.clear()
+            lab.tick()
+            assert _lane_events(lab) == [event]
+    assert lab.lanes()[1][1:4] == (("head", 2, "launching") if retry else ("base-check", 1, "launching"))
+    if replayed:
+        lab.fakes[cloud].launch_errors.append(SystemExit("crash during submission"))
+        with pytest.raises(SystemExit, match="crash during submission"):
+            lab.tick()
+    current = _apply_replay_policy(lab, case)
+    if restart:
+        _restart(lab)
+    lab.tick()
+
+    if restart and case in {"edited", "removed", "default-edited", "verify-removed", "verify-renamed"}:
+        reason = "launch-unresolved:lane-policy-drift" if replayed else "lane-policy-drift"
+        assert lab.header()["result"] == "BLOCKED"
+        assert lab.lanes()[1][3:5] == ("gap", reason)
+        assert lab.launched() == [head]
+        assert ("may have started an agent" in lab.only_comment()) == replayed
+        if not replayed:
+            assert lab.run.rows("SELECT failures FROM qa_runner_failures") == []
+    else:
+        _, second = lab.launched()
+        _assert_rendered(second.brief, expected, qa)
+        assert f"verify skill `{qa.verify}` has its own doctor" in second.brief
+        assert lab.header()["result"] == ("PASS" if retry else "FAIL")
+    assert _lane_events(lab) == [event]
+    prior = lab.run.qa_jobs()[0].get("lane_policy")
+    if current != qa:
+        fresh = next((p for p in current.lane_profiles if "view" in p.journeys), None) if profile else None
+        assert not _lane_covers(current, prior, _record(fresh, current))
+    elif profile:
+        assert _lane_covers(qa, prior, _record(READ, qa))
+        assert not _lane_covers(qa, prior, _record(WRITE, qa))
+        assert not _lane_covers(qa, prior, _record(None, qa))
+
+
+@pytest.mark.parametrize("wait", ["requeue", "capacity", "old-requeue"])
+@pytest.mark.parametrize("case", ["unchanged", "scope", "verify-removed", "edited"])
+def test_worker_continuity_first_launch_after_wait(tmp_path, wait, case):
+    lab, qa = _worker_lab(tmp_path, "claude-cloud", lambda qa: _record(READ, qa))
+    if wait == "capacity":
+        lab.worker.max_cloud_lanes = 0
+    else:
+        lab.fakes["claude-cloud"].launch_errors.append(UsageLimit("at limit"))
+    lab.tick()
+    assert lab.run.rows("SELECT state FROM jobs WHERE action='qa'") == [("queued",)]
+    assert lab.lanes() == lab.launched() == []
+    if wait == "old-requeue":
+        event = _expected_event(_record(READ, qa), "recorded")
+        del event["verify"]
+        with lab.run.queue.connect() as connection:
+            job_id, = connection.execute("SELECT id FROM jobs WHERE action='qa'").fetchone()
+            assert record_job_event(connection, job_id, "qa-lane-policy", json.dumps(event), lab.run.now[0])
+        _restart(lab)
+    else:
+        assert _lane_events(lab) == []
+    current = _apply_replay_policy(lab, case)
+    lab.worker.max_cloud_lanes = 1
+    lab.run.now[0] += BACKOFF_SECONDS
+    lab.tick()
+    assert lab.header()["result"] == "PASS"
+    [head] = lab.launched()
+    _assert_rendered(head.brief, READ.lane if case == "unchanged" else current.lane, current)
+    assert ("has its own doctor" in head.brief) == (current.verify is not None)
+    [event] = _lane_events(lab)
+    assert event["policy"] == policy_identity(current)
+
+
+@pytest.mark.parametrize("case", ["unchanged", "verify-removed"])
+def test_worker_continuity_older_pin_requires_same_policy(tmp_path, case):
+    lab, _ = _worker_lab(tmp_path, "claude-cloud", lambda qa: _record(READ, qa))
+    lab.broken[(0, 1)] = lambda result: result.pop("commit")
+    lab.tick()
+    [event] = _lane_events(lab)
+    del event["verify"]
+    with lab.run.queue.connect() as connection:
+        connection.execute("UPDATE job_events SET detail=? WHERE event='qa-lane-policy'", (json.dumps(event),))
+    _apply_replay_policy(lab, case)
+    _restart(lab)
+    lab.tick()
+    assert lab.header()["result"] == ("PASS" if case == "unchanged" else "BLOCKED")
+
+
+@pytest.mark.parametrize("case", ["unchanged", "verify-removed"])
+@pytest.mark.parametrize("unbound", [False, True])
+def test_worker_continuity_reuse_after_policy_revert(tmp_path, case, unbound):
+    diff = _small_fix()
+    diff.diffs[HEAD_A, HEAD_B] = HeadDiff("p1", SRC)
+    lab = Lab(tmp_path)
+    journeys = ("view", "edit") if unbound else ("view",)
+    lab.run = _run(tmp_path, *journeys, qa=replace(QA, paths=("src/",), full_rerun_lines=5), qa_diff=diff)
+    lab.worker = lab.new_worker()
+    run = lab.run
+    [job] = _dispatch(run)
+    if unbound:
+        _edit_last_detail(run, lambda detail: detail.pop("lane_policy"))
+    else:
+        _assert_policy(job, "variant_selected", READ)
+    original = run.thread.base
+    _apply_replay_policy(lab, case)
+    lab.tick()
+    assert lab.header()["result"] == "PASS"
+    run.post("q1", lab.only_comment())
+    run.dispatcher.qa.record_unhandled(run.thread.snapshot())
+    assert run.qa_runs()[0][4] == "reported"
+    run.thread.base = original
+    _dispatch(run, head=HEAD_B)
+    if case == "unchanged":
+        assert _at_b(run) == ([], [("none", "reported", "PASS", f"carried:{_run_id(run, HEAD_A)}")])
+    else:
+        assert _at_b(run)[0] == [("full", job["scenarios"])]
+
+
+@pytest.mark.parametrize("method", [FEATURES.verify, "verify-other"])
+@pytest.mark.parametrize("deadline", [False, True])
+def test_worker_continuity_running_result_uses_original_verifier(tmp_path, method, deadline):
+    lab, qa = _worker_lab(tmp_path, "claude-cloud", lambda qa: _record(READ, qa))
+    lab.silent.add((0, 1))
+    lab.tick()
+    _apply_replay_policy(lab, "verify-renamed")
+    _restart(lab)
+    lab.silent.clear()
+    lab.broken[(0, 1)] = lambda result: result.update(method=method)
+    if deadline:
+        lab.storage._upload("qa/factory/run-784-claude-cloud/lane-1")
+        lab.run.now[0] += 300
+    lab.tick(2)
+    assert lab.header()["result"] == ("PASS" if method == qa.verify else "BLOCKED")
+    assert len(lab.launched()) == 1
+
+
+def test_worker_continuity_pickup_fallback_survives_policy_revert(tmp_path, cloud):
+    lab, qa = _worker_lab(tmp_path, cloud, lambda qa: _record(READ, qa))
+    original = lab.run.thread.base
+    _change_policy(lab.run)
+    lab.head_outcome["qa-1"] = "failed"
+    lab.tick()
+    [event] = _lane_events(lab)
+    assert (event["cause"], event["lane"]) == ("policy_drift", _record(None, qa)["lane"])
+    lab.run.thread.base = original
+    _restart(lab)
+    lab.tick()
+    head, base = lab.launched()
+    for lane in (head, base):
+        _assert_rendered(lane.brief, qa.lane, qa)
+    assert _lane_events(lab) == [event]
+
+
+@pytest.mark.parametrize("raw", ["bad json", "null", '{"cause":"recorded"}', "contradiction"])
+def test_worker_continuity_unreadable_pin_blocks_retry(tmp_path, raw):
+    lab, _ = _worker_lab(tmp_path, "claude-cloud", lambda qa: _record(READ, qa))
+    lab.broken[(0, 1)] = lambda result: result.pop("commit")
+    lab.tick()
+    if raw == "contradiction":
+        raw = json.dumps({**_lane_events(lab)[0], "cause": "unbound"})
+    with lab.run.queue.connect() as connection:
+        connection.execute("UPDATE job_events SET detail=? WHERE event='qa-lane-policy'", (raw,))
+    _restart(lab)
+    lab.tick()
+    assert lab.lanes()[1][3:5] == ("gap", "lane-policy-drift")
+    assert len(lab.launched()) == 1
+    assert lab.header()["result"] == "BLOCKED"
+
+
+def test_worker_continuity_cancel_does_not_submit_drifted_lane(tmp_path):
+    lab, _ = _worker_lab(tmp_path, "claude-cloud", lambda qa: _record(READ, qa))
+    lab.fakes["claude-cloud"].launch_errors.append(SystemExit("before send"))
+    with pytest.raises(SystemExit, match="before send"):
+        lab.tick()
+    with lab.run.queue.connect() as connection:
+        connection.execute("UPDATE jobs SET state='cancelled' WHERE action='qa'")
+    _change_policy(lab.run)
+    _restart(lab)
+    lab.tick()
+    assert lab.launched() == []
+    assert lab.lanes()[0][3:5] == ("gap", "launch-unresolved:lane-policy-drift")
 
 
 def _seeded_run(path, monkeypatch, cloud, record, **options):

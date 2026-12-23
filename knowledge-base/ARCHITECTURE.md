@@ -204,6 +204,21 @@ that never recorded a policy covers only the default lane. An invalid record,
 missing policy sidecar or unresolved job covers neither
 ([continuity and reuse tests](../tests/test_qa_lane_selection.py)).
 
+The [QA worker](../lib/qa_cloud.py) checks the current policy at pickup,
+including after a capacity wait. It records the lane and verifier digests in
+`qa-lane-policy` when it reserves the first lane. A refused launch that leaves
+no lane rows releases that reservation and its event. Before reusing a verdict,
+[dispatch](../lib/dispatch/qa.py) checks the policy that ran, when recorded,
+as well as the original job detail.
+
+After a restart, base checks and retries keep the same lane and verifier even
+if another profile changed. A missing lane or changed verifier blocks a new
+launch. The worker reports whether an earlier submission may have started an
+agent and checks running agents' results against the original verifier. Older
+events without a verifier digest require the full policy to match. Runs with
+lane rows but no event keep the full default lane
+([replay matrix](../tests/test_qa_lane_selection.py)).
+
 With `qa.allocation`, [the runner policy](../lib/qa_runner_policy.py) selects one
 primary per repository and ticket. Dispatch stores the original draw in
 `jobs.detail.assignment`. The worker traverses `assignment.order` intersected with
