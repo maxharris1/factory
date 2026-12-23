@@ -1053,6 +1053,10 @@ def _verify_clean_checkout(
             )
 
 
+def repository_binding_tag(repo: str) -> str:
+    return f"refs/tags/factory-qa/repo-{hashlib.sha256(repo.lower().encode()).hexdigest()[:16]}"
+
+
 def _prepare_checkout(
     req: LaunchRequest,
     *,
@@ -1156,6 +1160,7 @@ def _prepare_checkout(
                     "fetch", "--no-tags", "--no-recurse-submodules", str(repo_cache),
                     f"+{ref}:refs/tags/factory-qa/{sha}", cwd=checkout,
                 )
+            git_ok("update-ref", repository_binding_tag(req.repo), base_sha, cwd=checkout)
         finally:
             for ref in (temp_ref, *commit_refs):
                 try:

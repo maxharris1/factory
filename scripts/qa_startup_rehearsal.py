@@ -1436,6 +1436,9 @@ def _run_git(cwd: Path, env: Mapping[str, str], *args: str) -> str:
 
 
 def _make_disposable_repo(root: Path, env: Mapping[str, str], *, poisoned: bool = False) -> tuple[Path, str]:
+    from lib.qa_runners._claude_cloud_exec import repository_binding_tag
+    from tests.regenerate_brief_snapshots import QA_FACTS
+
     origin, clone = root / "origin", root / "clone"
     for repo in (origin, clone):
         repo.mkdir(parents=True)
@@ -1444,6 +1447,7 @@ def _make_disposable_repo(root: Path, env: Mapping[str, str], *, poisoned: bool 
     _run_git(clone, env, "remote", "add", "origin", origin.as_uri())
     _run_git(clone, env, "fetch", "origin", "main")
     _run_git(clone, env, "checkout", "-b", "base", "FETCH_HEAD")
+    _run_git(clone, env, "update-ref", repository_binding_tag(QA_FACTS.repo), "HEAD")
     (origin / "version").write_text("target", encoding="utf-8")
     (origin / ".gitignore").write_text("".join(f"/{name}\n" for name in _CASE_OUTPUTS), encoding="utf-8")
     _run_git(origin, env, "add", "version", ".gitignore")

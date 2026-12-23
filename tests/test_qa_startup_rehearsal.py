@@ -42,6 +42,7 @@ from scripts.qa_startup_rehearsal import (
 from tests.loopback import LISTEN_FD_ENV, bound_http_server, port_of, reserved_port
 from tests.procs import alive as running
 from tests.regenerate_brief_snapshots import QA_FACTS
+from tests.test_qa_brief import bind_clone
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/qa_startup_rehearsal.py"
 MISSING = "a" * 40
@@ -173,6 +174,7 @@ def make_repo(tmp_path):
     git(origin, "commit", "-m", "target")
     target = git(origin, "rev-parse", "HEAD")
     git(origin, "commit", "--allow-empty", "-m", "later")
+    bind_clone(clone)
     return target
 
 

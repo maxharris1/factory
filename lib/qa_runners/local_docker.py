@@ -26,6 +26,7 @@ from lib.qa_runners import (
     RunnerOutage,
     register,
 )
+from lib.qa_runners._claude_cloud_exec import repository_binding_tag
 
 RUNNER_NAME = "local-docker"
 DEFAULT_IMAGE = "mcr.microsoft.com/playwright:v1.52.0-noble"
@@ -435,6 +436,9 @@ class LocalDockerRunner:
                 self._git("update-ref", "-d", ref, cwd=repo_cache)
         for sha in dict.fromkeys((base, *lane.commits)):
             self._git_ok("update-ref", f"refs/qa/{sha}", sha, cwd=worktree)
+        for tag in self._git_ok("for-each-ref", "--format=%(refname)", "refs/tags/factory-qa", cwd=worktree).split():
+            self._git_ok("update-ref", "-d", tag, cwd=worktree)
+        self._git_ok("update-ref", repository_binding_tag(lane.repo), base, cwd=worktree)
         self._git_ok("checkout", "--quiet", "--detach", base, cwd=worktree)
         self._git_ok("remote", "set-url", "origin", WORKSPACE, cwd=worktree)
         return repo_cache, worktree

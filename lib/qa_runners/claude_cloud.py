@@ -96,6 +96,7 @@ from lib.qa_runners._claude_cloud_exec import (
     VersionRequest,
     _sanitize_error_text as _shared_sanitize_error_text,
     is_usage_limit,
+    repository_binding_tag,
 )
 from lib.qa_runners.pool import (
     AccountPlan,
@@ -160,7 +161,7 @@ _HELPER_SOURCE = Path(_claude_cloud_exec.__file__)
 _HELPER_OPS: dict[type, str] = {VersionRequest: "version", LaunchRequest: "launch", StopRequest: "stop"}
 _SSH_JOB_ID = "qa-claude"
 _SSH_SLACK_SECONDS = 15
-_LAUNCH_GIT_STEPS = 3
+_LAUNCH_GIT_STEPS = 4
 _SSH_AUTH_REFUSED = re.compile(
     r"permission denied|host key verification failed|remote host identification has changed|"
     r"too many authentication failures|no supported authentication methods",
@@ -1556,6 +1557,7 @@ class ClaudeCloudRunner:
                     self._git_ok(
                         "fetch", "--no-tags", str(repo_cache), f"+{ref}:refs/tags/factory-qa/{sha}", cwd=checkout
                     )
+                self._git_ok("update-ref", repository_binding_tag(lane.repo), base_sha, cwd=checkout)
             finally:
                 for ref in (temp_ref, *commit_refs):
                     self._git("update-ref", "-d", ref, cwd=repo_cache)
