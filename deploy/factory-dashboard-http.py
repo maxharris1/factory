@@ -4642,15 +4642,18 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         row = account_row(status, name)
         if row is None and op != "add":
             raise ApiError(404, "not-in-snapshot")
+        if op in ("add", "set", "remove"):
+            if name in DEFAULT_ACCOUNT_IDS or (row or {}).get("read_only") is not None or (
+                op == "add" and payload["harness"] == "external"
+            ):
+                raise ApiError(403, "read-only")
+        elif (row or {}).get("read_only") == "external" or (row or {}).get("harness") == "external":
+            raise ApiError(403, "read-only")
         for device in ACCOUNT_DEVICES[op](payload):
             device_row(status, device)
         view = account_view(row) if row is not None else {}
         if "device" in payload and payload["device"] not in view["signed_in_on"]:
             raise ApiError(404, "not-in-snapshot")
-        if name in DEFAULT_ACCOUNT_IDS or (row or {}).get("read_only") is not None or (
-            op == "add" and payload["harness"] == "external"
-        ):
-            raise ApiError(403, "read-only")
         if op == "add" and row is not None:
             raise ApiError(409, "exists")
         claimed = {field: payload["expect"]} if op == "set" else payload.get("expect", {})
@@ -4878,7 +4881,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         row = account_row(status, name)
         if row is None or device not in account_view(row)["signed_in_on"]:
             raise ApiError(404, "not-in-snapshot")
-        if name in DEFAULT_ACCOUNT_IDS or row.get("read_only") is not None:
+        if row.get("read_only") == "external" or row.get("harness") == "external":
             raise ApiError(403, "read-only")
         harness = row.get("harness")
         if not isinstance(harness, str) or harness not in SIGNIN_URLS:
@@ -4956,7 +4959,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             raise ApiError(404, "not-in-snapshot")
         if device != "*" and device not in account_view(row)["signed_in_on"]:
             raise ApiError(404, "not-in-snapshot")
-        if name in DEFAULT_ACCOUNT_IDS or row.get("read_only") is not None:
+        if row.get("read_only") == "external" or row.get("harness") == "external":
             raise ApiError(403, "read-only")
         rid = secrets.token_urlsafe(16)
         relay: RelayDir = self.server.relay  # type: ignore[attr-defined]

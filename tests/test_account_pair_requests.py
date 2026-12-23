@@ -107,17 +107,14 @@ def test_prepare_runs_orch_over_ssh_as_the_bot_with_machines_on_stdin_then_the_d
     box.untouched()
 
 
-def test_doctor_prepares_the_pair_before_the_doctor_and_records_its_status(box: Box) -> None:
+def test_doctor_probes_the_pair_without_preparing_and_records_its_status(box: Box) -> None:
     rid = box.request("doctor")
 
     (entry,) = box.run()
 
     calls = box.world.ssh.calls()
-    (call,) = box.prepare_calls()
-    assert calls[0] == call and len(calls) > 1, "one prepare over ssh, then the doctor's probes"
-    assert (call["alias"], call["user"]) == ("pc-claude-bot", "claude-bot")
-    assert f"{ROOT}/bin/orch {PREPARE}" in call["script"]
-    assert (box.world.device_home / ".factory-accounts" / "claude-c").is_dir()
+    assert box.prepare_calls() == [], "doctor is read-only and does not run prepare over ssh"
+    assert len(calls) >= 1, "doctor ran probes over ssh"
     assert (entry.id, entry.field, entry.previous, entry.new, entry.result, entry.error) == (
         rid, "doctor", None, "signed-out", "applied", None)
     assert len(box.audit()) == 1
@@ -130,7 +127,7 @@ def test_doctor_records_the_pairs_status_before_and_after(box: Box) -> None:
 
     first, second = box.run()
 
-    assert len(box.prepare_calls()) == 2
+    assert box.prepare_calls() == []
     assert (first.field, first.previous, first.new, first.result) == ("doctor", None, "ok", "applied")
     assert (second.previous, second.new) == ("ok", "ok")
     assert len(box.audit()) == 2
@@ -169,7 +166,7 @@ def test_a_prepare_that_cannot_reach_the_device_records_its_unreachable_status(b
     (entry,) = box.run()
 
     assert (entry.result, entry.new) == ("failed", "unreachable")
-    assert entry.error.startswith("prepare exited 255"), entry.error
+    assert entry.error == "unreachable", entry.error
     box.untouched()
 
 
@@ -270,15 +267,19 @@ LOGOUT_ARGV = {"claude": "auth logout", "codex": "logout"}
 LOGOUT_FAKE = """\
 #!/bin/sh
 home=${{{home_variable}:-default}}
+case "$home" in
+  /*) marker="$home.logged-out" ;;
+  *) marker="{tmp}/$home.logged-out" ;;
+esac
 if [ "$*" = "{argv}" ]; then
   printf '%s|%s|%s\\n' "$*" "$home" "$(env | cut -d= -f1 | tr '\\n' ' ')" >> {log}
   echo "logout said sk-logout-output for $home"
   echo "logout stderr sk-logout-stderr" >&2
   code=$(cat {code} 2>/dev/null || echo 0)
-  [ "$code" = 0 ] && [ ! -e {stick} ] && touch "$home.logged-out"
+  [ "$code" = 0 ] && [ ! -e {stick} ] && touch "$marker"
   exit "$code"
 fi
-if [ -e "$home.logged-out" ]; then
+if [ -e "$marker" ]; then
   {signed_out}
 fi
 exec {real} "$@"
@@ -299,6 +300,7 @@ class Logout:
         fake.write_text(LOGOUT_FAKE.format(
             home_variable=HOME_VARIABLE[harness], argv=LOGOUT_ARGV[harness], log=self.log,
             code=self.code, stick=self.stick, signed_out=SIGNED_OUT_REPLY[harness], real=real,
+            tmp=box.world.tmp,
         ), encoding="utf-8")
         fake.chmod(0o755)
         (box.world.device_home / ".factory-accounts").mkdir(exist_ok=True)
@@ -542,16 +544,19 @@ def test_a_signout_that_cannot_reach_the_device_records_failed_unreachable(box: 
     assert (line["new"], line["result"], line["error"]) == ("unreachable", "failed", "unreachable")
 
 
-def test_the_devices_own_login_account_is_never_signed_out(box: Box) -> None:
+def test_the_devices_own_login_account_can_sign_out_via_cli_but_never_reset_auth(box: Box) -> None:
     logout = Logout(box, "claude")
     box.request("signout", account="claude-default")
+    box.request("reset-auth", account="claude-default")
 
-    (entry,) = box.run()
+    signout_entry, reset_entry = box.run()
 
-    assert logout.calls() == []
-    assert box.world.ssh.calls() == []
-    line = _signout_line(box)
-    assert (line["field"], line["result"], line["error"]) == ("signout", "refused", "default-account")
+    assert signout_entry.result == "signed-out"
+    assert len(logout.calls()) == 1
+    argv, home, env_names = logout.calls()[0]
+    assert argv == "auth logout" and home == "default"
+    assert "CLAUDE_CONFIG_DIR" not in env_names and SECURE not in env_names
+    assert (reset_entry.field, reset_entry.result, reset_entry.error) == ("reset-auth", "refused", "default-account")
 
 
 @pytest.mark.parametrize("extra, error", [

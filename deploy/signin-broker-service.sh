@@ -143,6 +143,7 @@ launch() {
         return 0
     fi
     refuse_if_retired start
+    cd "$HOME" 2>/dev/null || cd /
     if command -v flock >/dev/null 2>&1; then
         factory_detach "$CONTAIN" signin-broker \
             bash -c 'exec 8>>"$1"; flock -n 8 || exit 75; shift; exec "$@"' _ "$RUN_LOCK" \

@@ -111,13 +111,15 @@ def _pair_eligibility(
     account_id: str,
 ) -> tuple[str | None, str | None]:
     accounts = config.accounts_on(device.name, harness)
-    if not accounts or account_id == accounts[0] or account_id in DEFAULT_ACCOUNT_IDS:
-        return "default-account", None
+    if not accounts or account_id not in accounts:
+        return "not-on-device", None
     if harness not in SUPPORTED_HARNESSES:
         return "no-signin", None
     blocked = account_doctor.no_ssh_path(device, harness)
     if blocked is not None:
         return blocked, None
+    if account_id == accounts[0]:
+        return None, None
     try:
         home = config.account_home(device.name, harness, account_id)
     except ValueError:
@@ -156,7 +158,7 @@ class Attempt:
     request: PairRequest
     harness: str
     device: Device
-    home: str
+    home: str | None
     previous: str | None
     config: MachinesConfig
 
@@ -357,7 +359,7 @@ class Broker:
 
     def _prepare(self, attempt: Attempt) -> str | None:
         request = attempt.request
-        if self._home_missing(attempt.device, attempt.harness, attempt.home):
+        if attempt.home is not None and self._home_missing(attempt.device, attempt.harness, attempt.home):
             self.relay.publish(request.id, {"state": "preparing"})
             error = prepare_pair(self.transport, self.machines, attempt.config, attempt.device,
                                  attempt.harness, request.account)
@@ -378,7 +380,6 @@ class Broker:
         blocked, home = _pair_eligibility(config, device, harness, request.account)
         if blocked is not None:
             raise Refused(blocked)
-        assert home is not None
         with self._lock:
             if _pair(request) in self._attempts:
                 raise Refused("attempt-live")

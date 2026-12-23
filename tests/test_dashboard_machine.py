@@ -178,7 +178,7 @@ def test_unknown_health_with_settings_down_shows_fault_and_unknown_note(base: di
     inner = _page_fix(_with_health(base, CASES["unknown-settings-down"]))
     assert _tree(inner).top == ["h2", "div", "p"]
     assert '<span class="count bad">1</span>' in inner
-    assert _faults(inner) == [["1 component down", "settings-apply on box", "2 failed passes in a row: spool unreadable"]]
+    assert _faults(inner) == [["1 service down", "settings-apply on box", "2 failed passes in a row: spool unreadable"]]
     assert '<p class="empty">Health is unknown.</p>' in inner
 
     unconfigured = _page_fix(_with_health(base, CASES["unknown-settings-unconfigured"]))
@@ -193,7 +193,7 @@ def test_down_components_are_listed_with_their_reasons(base: dict) -> None:
     assert _text(heading) == "Needs fixing2"
     assert re.search(r'<span class="count bad">2</span>', heading)
     body = _body(inner)
-    assert "2 components down" in _text(body)
+    assert "2 services down" in _text(body)
     facts = re.findall(r"<li>(.*?)</li>", body, flags=re.S)
     assert [re.findall(r">([^<]+)<", fact) for fact in facts] == [
         ["waiter · claude-bot on mac", "no heartbeat for 12m"],
@@ -204,8 +204,8 @@ def test_down_components_are_listed_with_their_reasons(base: dict) -> None:
 
 def test_one_down_component_reads_singular(base: dict) -> None:
     inner = _page_fix(_with_health(base, {"known": True, "components": DOWN[:1]}))
-    assert "1 component down" in _text(inner)
-    assert "1 components" not in _text(inner)
+    assert "1 service down" in _text(inner)
+    assert "1 services" not in _text(inner)
 
 
 @pytest.mark.parametrize("case", list(CASES))
@@ -220,16 +220,16 @@ def test_an_unreachable_device_heads_the_list(base: dict) -> None:
     inner = _page_fix(_unreachable(base))
     assert re.search(r'<span class="count bad">2</span>', re.match(r"<h2>(.*?)</h2>", inner).group(1))
     assert _faults(inner) == [
-        ["box cannot be reached", "2 slots out of the pool",
-         "Last try 40s ago", "tried every 1m 00s",
-         "Answered", "exited 124: timed out",
-         "Last answered", "2h 00m ago",
-         "Take box out of the pool"],
-        ["1 component down", "waiter · claude-bot on mac", "no heartbeat for 12m"],
+        ["box is offline", "2 slots unavailable",
+         "Last checked 40s ago", "checks every 1m 00s",
+         "Error", "exited 124: timed out",
+         "Last online", "2h 00m ago",
+         "Turn off box"],
+        ["1 service down", "waiter · claude-bot on mac", "no heartbeat for 12m"],
     ]
-    assert '<p class="mc-m-chips"><span class="chip bad">2 slots out of the pool</span></p>' in inner
+    assert '<p class="mc-m-chips"><span class="chip bad">2 slots unavailable</span></p>' in inner
     assert ('<button class="mc-m-btn mc-m-warn" type="button" data-device="box" data-field="enabled" disabled="">'
-            'Take box out of the pool</button>') in inner
+            'Turn off box</button>') in inner
 
 
 def test_an_unprobed_device_is_not_out_of_reach(base: dict) -> None:
@@ -246,8 +246,8 @@ def test_a_down_component_on_an_unreachable_device_is_counted_once(base: dict) -
     ])
     inner = _page_fix(snapshot)
     assert re.search(r'<span class="count bad">1</span>', re.match(r"<h2>(.*?)</h2>", inner).group(1))
-    assert [fault[:3] for fault in _faults(inner)] == [["box cannot be reached", "2 components down",
-                                                        "1 slot out of the pool"]]
+    assert [fault[:3] for fault in _faults(inner)] == [["box is offline", "2 services down",
+                                                        "1 slot unavailable"]]
     assert "waiter" not in inner and "relay" not in inner
 
 
@@ -256,10 +256,10 @@ def test_a_device_that_never_answered_says_so(base: dict) -> None:
     snapshot = _with_devices(base, [_device("box", _failed_probe(now, error=None, answered_ago=None),
                                             enabled=False)], [])
     assert _faults(_page_fix(snapshot)) == [[
-        "box cannot be reached",
-        "Last try 40s ago", "interval unknown",
-        "Answered", "no answer recorded",
-        "Last answered", "never",
+        "box is offline",
+        "Last checked 40s ago", "interval unknown",
+        "Error", "no answer recorded",
+        "Last online", "never",
     ]]
     assert "mc-m-chips" not in _page_fix(snapshot)
 
@@ -287,8 +287,8 @@ def test_old_code_shows_each_self_heal_reason_or_unknown(base: dict) -> None:
     inner = _page_fix(_old_code(base))
     assert re.search(r'<span class="count bad">4</span>', re.match(r"<h2>(.*?)</h2>", inner).group(1))
     assert _faults(inner) == [[
-        "4 components on old code",
-        "Checkout", "abc1234",
+        "4 services on older software",
+        "Latest version", "abc1234",
         "waiter · claude-bot on mac runs old1111", "3 restarts in 30m, backing off, next try in 30m 00s",
         "listener · claude-bot on box runs old1111", "stale code, waiting for the waiter to stop claiming",
         "relay · claude-bot on box runs old1111", "unknown: no self-heal pass on box owns orch-relay",
@@ -315,8 +315,8 @@ def test_a_down_or_unreachable_component_is_not_on_old_code(base: dict) -> None:
     inner = _page_fix(_old_code_out_of_service(base))
     assert re.search(r'<span class="count bad">3</span>', re.match(r"<h2>(.*?)</h2>", inner).group(1))
     assert [fault[0] for fault in _faults(inner)] == [
-        "box cannot be reached", "1 component down", "1 component on old code"]
-    assert _faults(inner)[2] == ["1 component on old code", "Checkout", "abc1234",
+        "box is offline", "1 service down", "1 service on older software"]
+    assert _faults(inner)[2] == ["1 service on older software", "Latest version", "abc1234",
                                  "dashboard on mac runs old1111", "unknown"]
 
 
@@ -351,7 +351,7 @@ def _every_fault(base: dict) -> dict:
 
 def test_faults_run_down_then_old_code_then_ci_pool(base: dict) -> None:
     assert [fault[0] for fault in _faults(_page_fix(_every_fault(base)))] == [
-        "1 component down", "1 component on old code", "CI runner pool: 1 read failing"]
+        "1 service down", "1 service on older software", "CI runner pool: 1 read failing"]
 
 
 def test_machine_frame_has_its_heading_and_sub_nav(base: dict) -> None:
@@ -423,7 +423,7 @@ def test_the_panel_clears_on_the_next_poll(tmp_path: Path, base: dict) -> None:
     down = _with_health(base, CASES["down"])
     healthy = _with_health(base, CASES["healthy"])
     healthy["generated_at_epoch"] += 2
-    assert "2 components down" in _text(_script_fix(tmp_path / "before", down))
+    assert "2 services down" in _text(_script_fix(tmp_path / "before", down))
     inner = _script_fix(tmp_path / "after", down, [["poll", healthy]])
     assert _tree(inner).top == ["h2", "p"]
     assert _text(_body(inner)) == "Nothing needs fixing."
@@ -437,7 +437,7 @@ def test_an_unreachable_device_clears_on_the_next_poll(tmp_path: Path, base: dic
     back["slots"]["devices"][0]["probe"] = {**out["slots"]["devices"][1]["probe"]}
     back["health"]["components"] = UP
     back["generated_at_epoch"] += 2
-    assert "box cannot be reached" in _text(_script_fix(tmp_path / "before", out))
+    assert "box is offline" in _text(_script_fix(tmp_path / "before", out))
     inner = _script_fix(tmp_path / "after", out, [["poll", back]])
     assert _text(_body(inner)) == "Nothing needs fixing."
 
@@ -454,10 +454,10 @@ def _collected(tmp_path: Path) -> dict:
 
 
 def _failed_probe_first(inner: str) -> None:
-    assert _faults(inner)[0][0] == "mac cannot be reached"
-    assert "box cannot be reached" not in inner
+    assert _faults(inner)[0][0] == "mac is offline"
+    assert "box is offline" not in inner
     assert "device-probe on box" in inner
-    assert "Last try 40s ago" in inner and "tried every 1m 00s" in inner
+    assert "Last checked 40s ago" in inner and "checks every 1m 00s" in inner
     assert "— ago" not in inner
 
 
@@ -555,7 +555,7 @@ def test_every_machine_page_row_spans_the_full_grid(base: dict, case: str) -> No
     parser = _HudChildren()
     parser.feed(_no_script(render_pages(snapshot)["machine.html"]))
     css = render_static_assets(snapshot)["app.css"]
-    assert [tag for tag, _, _ in parser.children] == ["div", "section", "p", "section", "div"]
+    assert [tag for tag, _, _ in parser.children] == ["div", "section", "section", "details"]
     for tag, ident, classes in parser.children:
         assert _grid_column(css, tag, ident, classes) == "1/-1", (tag, ident, sorted(classes))
 
@@ -572,7 +572,7 @@ def _page_devices(snapshot: dict) -> str:
 
 
 def _card(markup: str, device: str) -> str:
-    pattern = rf'<article class="mc-m-card(?: bad)?" data-device="{re.escape(device)}">.*?</article>'
+    pattern = rf'<article class="mc-m-card[^"]*" data-device="{re.escape(device)}">.*?</article>'
     match = re.search(pattern, markup, flags=re.S)
     assert match, f"missing device card for {device}"
     return match.group(0)
@@ -712,30 +712,28 @@ def _rich_snapshot(base: dict) -> dict:
 
 def test_devices_panel_draws_each_device_card_with_components_and_latest_result(base: dict) -> None:
     inner = _page_devices(_rich_snapshot(base))
-    assert '<span class="count">3 devices · 9 slots · 4 components</span>' in inner
+    assert '<span class="count">2 active devices of 3 · 5 job slots</span>' in inner
     pc, box, mac = _card(inner, "pc"), _card(inner, "box"), _card(inner, "mac")
 
-    assert '<span class="chip muted">local · orch host</span>' in pc
-    assert '<span class="chip ok">reachable</span>' in pc
-    assert '<span class="chip warn">draining</span>' in pc
-    assert '<span class="mc-m-held">2 of 3 slots held</span>' in pc
+    assert '<span class="chip muted">Main host</span>' in pc
+    assert '<span class="chip warn">Finishing jobs</span>' in pc
+    assert '<span class="mc-m-held">2 / 3 jobs</span>' in pc
     assert '<span class="mc-m-comp ok"><span class="mc-m-sq" aria-hidden="true"></span>poller</span>' in pc
     assert '<span class="mc-m-comp warn"><span class="mc-m-sq" aria-hidden="true"></span>waiter · codex-bot</span>' in pc
     assert "spare" not in pc
-    assert "1 of 2 up · last change applied: slot_max 2 → 3 · 2026-11-17T10:01:00Z" in pc
+    assert "Last change (applied): max jobs 2 → 3" in pc
     assert "maxharris1" not in inner
     assert "doctor" not in pc and "v2" not in pc
 
     assert '<article class="mc-m-card bad" data-device="box">' in box
-    assert '<span class="chip bad">out of reach</span>' in box
-    assert "0 of 2 up · last change refused: enabled true → false · 2026-11-17T11:01:00Z · box holds 2 running job(s); drain it first" in box
+    assert '<span class="chip bad">Offline</span>' in box
+    assert "Last change (refused): power true → false · Finish running jobs first (click Finish jobs), then turn off." in box
 
-    assert '<span class="chip muted">not probed</span>' in mac
-    assert '<span class="chip warn">disabled</span>' in mac
-    assert '<span class="chip ok">drained</span>' in mac
-    assert "no components · no changes yet" in mac
-    assert 'aria-pressed="false" disabled="">Enable</button>' in mac
-    assert 'aria-pressed="true" disabled="">Stop draining</button>' in mac
+    assert '<article class="mc-m-card is-off" data-device="mac">' in mac
+    assert '<span class="chip muted">Off</span>' in mac
+    assert "No recent changes" in mac
+    assert 'aria-pressed="false" disabled="">Turn on</button>' in mac
+    assert 'aria-pressed="true" disabled="">Resume jobs</button>' in mac
 
     empty = _with_devices(base, [], [])
     empty["slots"]["machines_yml"] = "absent"
@@ -829,9 +827,9 @@ def test_apply_posts_the_settings_body_and_shows_queued(tmp_path: Path, base: di
         "post": "/api/settings", "method": "POST", "csrf": "csrf-value",
         "body": {"device": "box", "field": "slot_max", "expect": 3, "value": 3},
     }
-    assert '<div class="mc-m-out ok" role="status">Queued. Applies within about 2 minutes.</div>' in _card(
+    assert '<div class="mc-m-out ok" role="status">Queued — usually applies within a minute.</div>' in _card(
         machine_out["html"]["mc-devices"], "box")
-    assert "Queued." not in _card(machine_out["html"]["mc-devices"], "pc")
+    assert "Queued" not in _card(machine_out["html"]["mc-devices"], "pc")
 
 
 @needs_node
@@ -846,14 +844,18 @@ def test_invalid_slots_input_shows_error_without_posting(tmp_path: Path, base: d
         ],
     )
     assert [step for step in out["steps"] if "post" in step] == []
-    assert '<div class="mc-m-out bad" role="status">error: bad-value</div>' in _card(out["html"]["mc-devices"], "pc")
+    assert '<div class="mc-m-out bad" role="status">Enter a whole number between 1 and 64.</div>' in _card(
+        out["html"]["mc-devices"], "pc")
 
 
 @needs_node
-@pytest.mark.parametrize(("status", "error"), [
-    (409, "changed"), (403, "not-approver"), (429, "busy"), (400, "bad-value"),
+@pytest.mark.parametrize(("status", "error", "msg"), [
+    (409, "changed", "Settings changed elsewhere — please try again."),
+    (403, "not-approver", "Only the factory approver can change device settings."),
+    (429, "busy", "Other changes are still applying — wait a moment and try again."),
+    (400, "bad-value", "Enter a whole number between 1 and 64."),
 ])
-def test_a_settings_error_shows_inline_on_its_card(tmp_path: Path, base: dict, status: int, error: str) -> None:
+def test_a_settings_error_shows_inline_on_its_card(tmp_path: Path, base: dict, status: int, error: str, msg: str) -> None:
     snapshot = _rich_snapshot(base)
     out = _run_machine(
         tmp_path, snapshot, session=SIGNED_IN, reply={"status": status, "body": {"error": error}},
@@ -864,8 +866,8 @@ def test_a_settings_error_shows_inline_on_its_card(tmp_path: Path, base: dict, s
         "post": "/api/settings", "method": "POST", "csrf": "csrf-value",
         "body": {"device": "pc", "field": "drain", "expect": True, "value": False},
     }
-    assert f'<div class="mc-m-out bad" role="status">error: {error}</div>' in _card(out["html"]["mc-devices"], "pc")
-    assert f"error: {error}" not in _card(out["html"]["mc-devices"], "box")
+    assert f'<div class="mc-m-out bad" role="status">{msg}</div>' in _card(out["html"]["mc-devices"], "pc")
+    assert msg not in _card(out["html"]["mc-devices"], "box")
 
 
 @needs_node
@@ -904,13 +906,13 @@ def test_the_result_replaces_queued_when_its_id_lands(tmp_path: Path, base: dict
     post = next(step for step in out["steps"] if "post" in step)
     assert post["body"] == {"device": "pc", "field": "slot_max", "expect": 3, "value": 6}
     queued = next(step for step in out["steps"] if step.get("read") == "queued")
-    assert "Queued. Applies within about 2 minutes." in _card(queued["dev_html"], "pc")
+    assert "Queued — usually applies within a minute." in _card(queued["dev_html"], "pc")
     pending = next(step for step in out["steps"] if step.get("read") == "pending")
-    assert '<div class="mc-m-out warn" role="status">pending: waiting for the poller&#x27;s next cycle</div>' in _card(
+    assert '<div class="mc-m-out warn" role="status">Applying: waiting for the next check-in</div>' in _card(
         pending["dev_html"], "pc")
     final_pc = _card(out["html"]["mc-devices"], "pc")
-    assert '<div class="mc-m-out ok" role="status">applied</div>' in final_pc
-    assert "Queued." not in final_pc
+    assert '<div class="mc-m-out ok" role="status">Saved</div>' in final_pc
+    assert "Queued" not in final_pc
 
 
 @needs_node
@@ -942,11 +944,11 @@ def test_an_adopted_slot_change_reads_plain_applied_once_its_waiter_restarts(tmp
         ],
     )
     pending = next(step for step in out["steps"] if step.get("read") == "pending")
-    assert ('<div class="mc-m-out warn" role="status">pending: restart pending: waiter-codex-bot</div>'
+    assert ('<div class="mc-m-out warn" role="status">Applying: restarting waiter-codex-bot</div>'
             in _card(pending["dev_html"], "pc"))
     final_pc = _card(out["html"]["mc-devices"], "pc")
-    assert '<div class="mc-m-out ok" role="status">applied</div>' in final_pc
-    assert "restart pending" not in final_pc
+    assert '<div class="mc-m-out ok" role="status">Saved</div>' in final_pc
+    assert "restarting" not in final_pc
 
 
 def _override_snapshot(tmp_path: Path, monkeypatch) -> dict:
@@ -971,46 +973,29 @@ def _override_snapshot(tmp_path: Path, monkeypatch) -> dict:
 
 
 @needs_node
-def test_a_local_override_disables_its_lever_and_names_the_file(tmp_path: Path, monkeypatch) -> None:
+def test_a_local_override_stays_editable_from_the_dashboard(tmp_path: Path, monkeypatch) -> None:
     snapshot = _override_snapshot(tmp_path, monkeypatch)
 
     server_dev = _page_devices(snapshot)
-    server_fix = _page_fix(snapshot)
     server_box = _card(server_dev, "box")
     server_pc = _card(server_dev, "pc")
-    assert 'data-field="slot_max" aria-label="slot_max for box" value="5" disabled=""' in server_box
-    assert 'data-field="apply" disabled=""' in server_box
-    assert '<p class="mc-m-lock" data-locked="slot_max">slot_max is set in machines.local.yml</p>' in server_box
-    assert 'data-field="drain" aria-pressed="false" disabled="">Drain</button>' in server_box
-    assert 'data-locked="drain"' not in server_box
-    assert 'data-field="drain" aria-pressed="false" disabled=""' in server_pc
-    assert 'data-field="enabled" aria-pressed="true" disabled=""' in server_pc
-    assert '<p class="mc-m-lock" data-locked="drain">drain is set in machines.local.yml</p>' in server_pc
-    assert '<p class="mc-m-lock" data-locked="enabled">enabled is set in machines.local.yml</p>' in server_pc
-    assert 'data-device="pc" data-field="enabled" disabled="">Take pc out of the pool</button>' in server_fix
-    assert '<span class="mc-m-lock" data-locked="enabled">enabled is set in machines.local.yml</span>' in server_fix
+    assert 'data-field="slot_max" aria-label="Max jobs for box" value="5" disabled=""' in server_box
+    assert 'data-locked="slot_max"' not in server_box
+    assert 'data-locked="drain"' not in server_pc
+    assert 'data-locked="enabled"' not in server_pc
 
     out = _run_machine(
-        tmp_path / "js", snapshot, session=SIGNED_IN, reply={"status": 202, "body": {"id": "never"}},
+        tmp_path / "js", snapshot, session=SIGNED_IN, reply={"status": 202, "body": {"id": "req-local"}},
         actions=[
-            ["read", "locked"],
+            ["read", "unlocked"],
             ["click_in", {"panel": "mc-devices", "device": "box", "field": "apply"}],
-            ["click_in", {"panel": "mc-devices", "device": "pc", "field": "drain"}],
-            ["click_in", {"panel": "mc-devices", "device": "pc", "field": "enabled"}],
-            ["click_in", {"panel": "mc-fix", "device": "pc", "field": "enabled"}],
         ],
     )
-    assert [step for step in out["steps"] if "post" in step] == []
-    locked = next(step for step in out["steps"] if step.get("read") == "locked")
-    assert locked["slots"]["box"]["disabled"] is True and locked["slots"]["box"]["disabled_attr"] is True
-    assert locked["slots"]["pc"]["disabled"] is False and locked["slots"]["pc"]["disabled_attr"] is False
-    clicks = [step for step in out["steps"] if "clicked" in step]
-    assert len(clicks) == 4 and all(c["disabled"] and c["disabled_attr"] for c in clicks)
-    assert "slot_max is set in machines.local.yml" in _card(out["html"]["mc-devices"], "box")
-    assert 'data-field="drain" aria-pressed="false">Drain</button>' in _card(out["html"]["mc-devices"], "box")
-    assert "drain is set in machines.local.yml" in _card(out["html"]["mc-devices"], "pc")
-    assert "enabled is set in machines.local.yml" in _card(out["html"]["mc-devices"], "pc")
-    assert "enabled is set in machines.local.yml" in out["html"]["mc-fix"]
+    unlocked = next(step for step in out["steps"] if step.get("read") == "unlocked")
+    assert unlocked["slots"]["box"]["disabled"] is False
+    assert [step["body"] for step in out["steps"] if "post" in step] == [
+        {"device": "box", "field": "slot_max", "expect": 5, "value": 5},
+    ]
 
 
 @needs_node
@@ -1042,9 +1027,9 @@ def test_disable_on_a_busy_device_shows_the_refusal(tmp_path: Path, base: dict, 
         "body": {"device": "box", "field": "enabled", "expect": True, "value": False},
     }
     queued = next(step for step in out["steps"] if step.get("read") == "queued")
-    assert "Queued. Applies within about 2 minutes." in _card(queued["dev_html"], "box")
-    assert "Queued. Applies within about 2 minutes." in queued["fix_html"]
-    expected = f"refused: {refusal}"
+    assert "Queued — usually applies within a minute." in _card(queued["dev_html"], "box")
+    assert "Queued — usually applies within a minute." in queued["fix_html"]
+    expected = "Could not apply: Finish running jobs first (click Finish jobs), then turn off."
     assert f'<div class="mc-m-out bad" role="status">{expected}</div>' in _card(out["html"]["mc-devices"], "box")
     assert f'<span class="mc-m-out bad" role="status">{expected}</span>' in out["html"]["mc-fix"]
 
@@ -1113,22 +1098,23 @@ def test_overlapping_disable_and_drain_preserve_both_results_and_scope_fault_sta
          "body": {"device": "box", "field": "drain", "expect": False, "value": True}},
     ]
     after_disable = next(step for step in out["steps"] if step.get("read") == "after-disable")
-    assert "Queued. Applies within about 2 minutes." in after_disable["fix_html"]
+    assert "Queued — usually applies within a minute." in after_disable["fix_html"]
     after_drain = next(step for step in out["steps"] if step.get("read") == "after-drain")
-    assert "Queued. Applies within about 2 minutes." in after_drain["fix_html"]
+    assert "Queued — usually applies within a minute." in after_drain["fix_html"]
 
+    friendly_refusal = "Finish running jobs first (click Finish jobs), then turn off."
     after_poll_1 = next(step for step in out["steps"] if step.get("read") == "after-poll-1")
     box_poll_1 = _ctl(_card(after_poll_1["dev_html"], "box"))
-    assert f"enabled: refused: {refusal}" in box_poll_1
-    assert "drain: pending: restart pending: waiter-cursor-bot" in box_poll_1
-    assert f'<span class="mc-m-out bad" role="status">refused: {refusal}</span>' in after_poll_1["fix_html"]
-    assert "restart pending" not in after_poll_1["fix_html"]
+    assert f"power: Could not apply: {friendly_refusal}" in box_poll_1
+    assert "finish jobs: Applying: restarting waiter-cursor-bot" in box_poll_1
+    assert f'<span class="mc-m-out bad" role="status">Could not apply: {friendly_refusal}</span>' in after_poll_1["fix_html"]
+    assert "restarting" not in after_poll_1["fix_html"]
 
     box_poll_2 = _ctl(_card(out["html"]["mc-devices"], "box"))
-    assert f"enabled: refused: {refusal}" in box_poll_2
-    assert "drain: applied" in box_poll_2
-    assert f'<span class="mc-m-out bad" role="status">refused: {refusal}</span>' in out["html"]["mc-fix"]
-    assert "applied" not in out["html"]["mc-fix"]
+    assert f"power: Could not apply: {friendly_refusal}" in box_poll_2
+    assert "finish jobs: Saved" in box_poll_2
+    assert f'<span class="mc-m-out bad" role="status">Could not apply: {friendly_refusal}</span>' in out["html"]["mc-fix"]
+    assert "Saved" not in out["html"]["mc-fix"]
 
 
 @needs_node
@@ -1157,10 +1143,10 @@ def test_drain_slots_and_enable_feedback_never_label_the_disable_fault_action(tm
         ],
     )
     box_ctl = _ctl(_card(out1["html"]["mc-devices"], "box"))
-    assert "slot_max: applied" in box_ctl
-    assert "drain: pending: restart pending: waiter-cursor-bot" in box_ctl
+    assert "max jobs: Saved" in box_ctl
+    assert "finish jobs: Applying: restarting waiter-cursor-bot" in box_ctl
     assert '<span class="mc-m-out" role="status"></span>' in out1["html"]["mc-fix"]
-    assert "applied" not in out1["html"]["mc-fix"] and "restart pending" not in out1["html"]["mc-fix"]
+    assert "Saved" not in out1["html"]["mc-fix"] and "restarting" not in out1["html"]["mc-fix"]
 
     snap2 = _rich_snapshot(base)
     snap2["settings"]["results"] = []
@@ -1184,10 +1170,10 @@ def test_drain_slots_and_enable_feedback_never_label_the_disable_fault_action(tm
         {"post": "/api/settings", "method": "POST", "csrf": "csrf-value",
          "body": {"device": "box", "field": "enabled", "expect": False, "value": True}},
     ]
-    assert "Take box out of the pool" in out2["html"]["mc-fix"]
+    assert "Turn off box" in out2["html"]["mc-fix"]
     assert '<span class="mc-m-out" role="status"></span>' in out2["html"]["mc-fix"]
-    assert "applied" not in out2["html"]["mc-fix"]
-    assert "applied" in _ctl(_card(out2["html"]["mc-devices"], "box"))
+    assert "Saved" not in out2["html"]["mc-fix"]
+    assert "Saved" in _ctl(_card(out2["html"]["mc-devices"], "box"))
 
 
 @needs_node
@@ -1226,8 +1212,8 @@ def test_overlapping_same_field_and_errors_do_not_drop_accepted_request(tmp_path
          "body": {"device": "pc", "field": "slot_max", "expect": 3, "value": 5}},
     ]
     pc_ctl = _ctl(_card(out1["html"]["mc-devices"], "pc"))
-    assert "superseded by req-s2" in pc_ctl
-    assert "applied" in pc_ctl
+    assert "Replaced by a newer change" in pc_ctl
+    assert "Saved" in pc_ctl
 
     snap2 = _rich_snapshot(base)
     snap2["settings"]["results"] = []
@@ -1249,9 +1235,9 @@ def test_overlapping_same_field_and_errors_do_not_drop_accepted_request(tmp_path
         ],
     )
     box_ctl = _ctl(_card(out2["html"]["mc-devices"], "box"))
-    assert f"enabled: refused: {refusal}" in box_ctl
-    assert "drain: error: changed" in box_ctl
-    assert f'<span class="mc-m-out bad" role="status">refused: {refusal}</span>' in out2["html"]["mc-fix"]
+    assert "power: Could not apply: Finish running jobs first (click Finish jobs), then turn off." in box_ctl
+    assert "finish jobs: Settings changed elsewhere — please try again." in box_ctl
+    assert '<span class="mc-m-out bad" role="status">Could not apply: Finish running jobs first (click Finish jobs), then turn off.</span>' in out2["html"]["mc-fix"]
 
 
 @needs_node
@@ -1259,7 +1245,7 @@ def test_read_only_mode_disables_every_control_in_server_and_script_markup(tmp_p
     snapshot = _rich_snapshot(base)
     server_dev = _page_devices(snapshot)
     server_fix = _page_fix(snapshot)
-    assert "read-only: sign-in is not available here" in server_dev
+    assert "Sign in with GitHub to manage devices." in server_dev
     dev_controls = re.findall(r"<(?:input|button|select)\b[^>]*>", server_dev)
     fix_controls = re.findall(r"<(?:input|button|select)\b[^>]*>", server_fix)
     assert dev_controls and fix_controls
@@ -1277,7 +1263,7 @@ def test_read_only_mode_disables_every_control_in_server_and_script_markup(tmp_p
             ["click_in", {"panel": "mc-fix", "device": "box", "field": "enabled"}],
         ],
     )
-    assert "read-only: sign-in is not available here" in out["text"]["mc-devices"]
+    assert "Sign in with GitHub to manage devices." in out["text"]["mc-devices"]
     state = next(step for step in out["steps"] if step.get("read") == "ro")
     assert state["slots"] and all(info["disabled"] is True and info["disabled_attr"] is True for info in state["slots"].values())
     clicks = [step for step in out["steps"] if "clicked" in step]
@@ -1296,21 +1282,20 @@ def test_read_only_mode_disables_every_control_in_server_and_script_markup(tmp_p
 def test_each_device_card_offers_restart_and_update_code(base: dict) -> None:
     inner = _page_devices(_rich_snapshot(base))
     pc, box, mac = _card(inner, "pc"), _card(inner, "box"), _card(inner, "mac")
+    assert 'data-field="bootstrap" disabled="">Repair setup</button>' in pc
+    assert 'data-field="update-code" disabled="">Update software</button>' in pc
     assert (
-        '<div class="mc-m-levers"><label class="mc-m-slots">restart<select class="mc-m-in mc-m-pick" '
-        'data-field="component" aria-label="component to restart on pc" disabled="">'
-        '<option value="">a component…</option><option value="waiters">all waiters</option>'
+        '<select class="mc-m-in mc-m-pick" data-field="component" aria-label="Service to restart on pc" disabled="">'
+        '<option value="">Choose a service…</option><option value="waiters">All workers</option>'
         '<option value="poller">poller</option><option value="waiter:codex-bot">waiter · codex-bot</option>'
         '</select></label><button class="mc-m-btn" type="button" data-field="restart" disabled="">Restart</button>'
-        '<button class="mc-m-btn" type="button" data-field="update-code" disabled="">Update code</button>'
-        '<button class="mc-m-btn" type="button" data-field="bootstrap" disabled="">Bootstrap / Repair</button></div>'
     ) in pc
-    assert "out of reach." not in pc
-    assert ('<option value="">a component…</option><option value="waiters">all waiters</option>'
+    assert "must be online" not in pc
+    assert ('<option value="">Choose a service…</option><option value="waiters">All workers</option>'
             '<option value="waiter:claude-bot">waiter · claude-bot</option></select>') in box
     assert ('<div class="mc-m-locks"><p class="mc-m-lock" data-locked="restart">'
-            'Not possible while box is out of reach.</p></div>') in box
-    assert '<option value="">a component…</option></select>' in mac
+            'box must be online to run repair, update, or restart.</p></div>') in box
+    assert '<option value="">Choose a service…</option></select>' in mac
 
 
 def _device_result(req_id: str, target: str, result: str, **extra) -> dict:
@@ -1340,29 +1325,29 @@ def test_a_device_out_of_reach_cannot_restart_or_update_code(tmp_path: Path, bas
     clicks = [step for step in out["steps"] if "clicked" in step]
     assert len(clicks) == 2 and all(c["disabled"] and c["disabled_attr"] for c in clicks)
     box = _card(out["html"]["mc-devices"], "box")
-    assert '<p class="mc-m-lock" data-locked="restart">Not possible while box is out of reach.</p>' in box
+    assert '<p class="mc-m-lock" data-locked="restart">box must be online to run repair, update, or restart.</p>' in box
     assert '<div class="mc-m-out" role="status"></div>' in box
 
 
 DEVICE_OUTCOMES = {
     "restart": [
-        ({"result": "applied", "restarted": ["waiter-claude-bot"]}, "ok", "applied · restarted waiter-claude-bot"),
+        ({"result": "applied", "restarted": ["waiter-claude-bot"]}, "ok", "Done · restarted waiter-claude-bot"),
         ({"result": "pending", "pending": ["waiter-codex-bot owned by codex-1"]}, "warn",
-         "pending: waiter-codex-bot owned by codex-1"),
+         "Applying: waiter-codex-bot owned by codex-1"),
         ({"result": "refused", "error": "waiter-claude-bot held stopped"}, "bad",
-         "refused: waiter-claude-bot held stopped"),
+         "Could not apply: waiter-claude-bot held stopped"),
     ],
     "update-code": [
-        ({"result": "applied", "previous": "abc1234", "new": "def5678"}, "ok", "applied · at def5678"),
+        ({"result": "applied", "previous": "abc1234", "new": "def5678"}, "ok", "Done · updated to def5678"),
         ({"result": "applied", "previous": "abc1234", "new": "def5678", "pending": ["waiter-codex-bot"]}, "ok",
-         "applied · at def5678"),
+         "Done · updated to def5678"),
         ({"result": "pending", "error": "a device deploy pass is running"}, "warn",
-         "pending: a device deploy pass is running"),
+         "Applying: a device deploy pass is running"),
         ({"result": "refused", "error": "conflict: local changes in lib/heal.py"}, "bad",
-         "refused: conflict: local changes in lib/heal.py"),
+         "Could not apply: conflict: local changes in lib/heal.py"),
         ({"result": "failed", "new": "def5678", "pending": ["waiter-codex-bot"],
           "error": "restart waiter-claude-bot exited 1"}, "bad",
-         "failed: restart pending: waiter-codex-bot · restart waiter-claude-bot exited 1"),
+         "Could not apply: restarting waiter-codex-bot · restart waiter-claude-bot exited 1"),
     ],
 }
 DEVICE_POSTS = {
@@ -1396,7 +1381,7 @@ def test_restart_and_update_code_post_then_show_their_result(
     posts = [step for step in out["steps"] if "post" in step]
     assert posts == [{"post": "/api/settings", "method": "POST", "csrf": "csrf-value", "body": DEVICE_POSTS[target]}]
     queued = next(step for step in out["steps"] if step.get("read") == "queued")
-    assert ('<div class="mc-m-out ok" role="status">Queued. Applies within about 2 minutes.</div>'
+    assert ('<div class="mc-m-out ok" role="status">Queued — usually applies within a minute.</div>'
             in _card(queued["dev_html"], "pc"))
     result = next(step for step in out["steps"] if step.get("read") == "result")
     assert result["ctl"]["pc"]["component"]["value"] == "waiters", "the chosen component survives a poll"
@@ -1411,15 +1396,19 @@ def test_restart_without_a_component_says_so_and_posts_nothing(tmp_path: Path, b
         actions=[["click_in", {"panel": "mc-devices", "device": "pc", "field": "restart"}]],
     )
     assert [step for step in out["steps"] if "post" in step] == []
-    assert ('<div class="mc-m-out bad" role="status">error: choose what to restart</div>'
+    assert ('<div class="mc-m-out bad" role="status">Choose a service to restart first.</div>'
             in _card(out["html"]["mc-devices"], "pc"))
 
 
 @needs_node
 @pytest.mark.parametrize("target", sorted(DEVICE_POSTS))
-@pytest.mark.parametrize(("status", "error"), [(400, "bad-value"), (403, "not-approver"), (404, "not-in-snapshot")])
+@pytest.mark.parametrize(("status", "error", "msg"), [
+    (400, "bad-value", "Enter a whole number between 1 and 64."),
+    (403, "not-approver", "Only the factory approver can change device settings."),
+    (404, "not-in-snapshot", "not-in-snapshot"),
+])
 def test_a_restart_or_update_code_error_shows_inline(
-    tmp_path: Path, base: dict, target: str, status: int, error: str,
+    tmp_path: Path, base: dict, target: str, status: int, error: str, msg: str,
 ) -> None:
     out = _run_machine(
         tmp_path, _rich_snapshot(base), session=SIGNED_IN, reply={"status": status, "body": {"error": error}},
@@ -1429,19 +1418,19 @@ def test_a_restart_or_update_code_error_shows_inline(
         ],
     )
     assert [step["body"] for step in out["steps"] if "post" in step] == [DEVICE_POSTS[target]]
-    assert f'<div class="mc-m-out bad" role="status">error: {error}</div>' in _card(out["html"]["mc-devices"], "pc")
+    assert f'<div class="mc-m-out bad" role="status">{msg}</div>' in _card(out["html"]["mc-devices"], "pc")
 
 
-RESTART_PENDING = '<div class="mc-m-out warn" role="status">pending: waiter-codex-bot owned by codex-1</div>'
+RESTART_PENDING = '<div class="mc-m-out warn" role="status">Applying: waiter-codex-bot owned by codex-1</div>'
 
 
 @needs_node
 @pytest.mark.parametrize(("later", "note"), [
-    ([], "last change applied: slot_max 2 → 3 · 2026-11-17T10:01:00Z"),
+    ([], "Last change (applied): max jobs 2 → 3"),
     ([{"id": "d" * 16, "actor": "maxharris1", "requested_at": "2026-11-17T12:05:00Z",
        "applied_at": "2026-11-17T12:05:30Z", "device": "pc", "field": "drain", "previous": False, "new": True,
        "result": "applied", "error": None, "target": None, "account": None}],
-     "last change applied: drain false → true · 2026-11-17T12:05:30Z"),
+     "Last change (applied): finish jobs false → true"),
 ])
 def test_a_reload_shows_the_latest_restart_answer_beside_the_lever_note(
     tmp_path: Path, base: dict, later: list[dict], note: str,
@@ -1453,7 +1442,7 @@ def test_a_reload_shows_the_latest_restart_answer_beside_the_lever_note(
     server = _page_devices(snapshot)
     signed_in = _run_machine(tmp_path / "in", snapshot, session=SIGNED_IN)["html"]["mc-devices"]
     for pc in (_card(server, "pc"), _card(signed_in, "pc")):
-        assert f'<p class="mc-m-card-note">1 of 2 up · {note}</p>' in pc
+        assert f'<p class="mc-m-card-note">{note}</p>' in pc
         assert RESTART_PENDING in pc
     assert _run_machine(tmp_path / "out", snapshot)["html"]["mc-devices"] == server
 
@@ -1469,17 +1458,17 @@ def _applier_row(tmp_path: Path, **host: object) -> dict:
 @needs_node
 @pytest.mark.parametrize(("host", "tone", "text"), [
     ({"held": frozenset({"waiter:claude-bot"})}, "ok",
-     "applied · restarted waiter-codex-bot · waiter-claude-bot held stopped"),
+     "Done · restarted waiter-codex-bot · waiter-claude-bot held stopped"),
     ({"owned": frozenset({"waiter:claude-bot"}), "held": frozenset({"waiter:claude-bot"})}, "warn",
-     "pending: waiter-codex-bot owned by another account (no self-heal pass names it)"
+     "Applying: waiter-codex-bot owned by another account (no self-heal pass names it)"
      " · waiter-claude-bot held stopped"),
     ({"owned": frozenset({"waiter:claude-bot"})}, "warn",
-     "pending: restarted waiter-claude-bot"
+     "Applying: restarted waiter-claude-bot"
      " · waiter-codex-bot owned by another account (no self-heal pass names it)"),
     ({"codes": [1, 0]}, "bad",
-     "failed: restarted waiter-claude-bot, waiter-codex-bot · restart waiter-claude-bot exited 1"),
+     "Could not apply: restarted waiter-claude-bot, waiter-codex-bot · restart waiter-claude-bot exited 1"),
     ({"owned": frozenset({"waiter:claude-bot"}), "codes": [1]}, "bad",
-     "failed: restarted waiter-claude-bot"
+     "Could not apply: restarted waiter-claude-bot"
      " · waiter-codex-bot owned by another account (no self-heal pass names it)"
      " · restart waiter-claude-bot exited 1"),
 ])
@@ -1720,8 +1709,8 @@ def _handoff_snapshot(base: dict) -> dict:
     snapshot["machine_faults"] = [
         {"kind": kind, "device": device, "title": title}
         for (kind, device), title in zip(FAULT_SELECTORS + [("unreachable", "all")], [
-            "box cannot be reached", "1 component down", "1 component on old code",
-            "CI runner pool: 1 read failing", "all cannot be reached",
+            "box is offline", "1 service down", "1 service on older software",
+            "CI runner pool: 1 read failing", "all is offline",
         ])
     ]
     snapshot["settings"]["results"] = []
@@ -1774,11 +1763,11 @@ def test_fault_handoff_posts_and_shows_result(
     clicks = [step for step in out["steps"] if "clicked" in step]
     assert [step["disabled"] for step in clicks] == [False, True, True]
     for step in [step for step in out["steps"] if "read" in step]:
-        assert "Queued. Applies within about 2 minutes." in _handoff_box(step["fix_html"], snapshot, kind, device)
-        assert step["fix_html"].count("Queued. Applies within about 2 minutes.") == 1
-        assert "Queued. Applies within about 2 minutes." not in step["dev_html"]
+        assert "Queued — usually applies within a minute." in _handoff_box(step["fix_html"], snapshot, kind, device)
+        assert step["fix_html"].count("Queued — usually applies within a minute.") == 1
+        assert "Queued — usually applies within a minute." not in step["dev_html"]
     html = out["html"]["mc-fix"]
-    text = result + (f": {error}" if error else "")
+    text = "Saved" if result == "applied" else f"Could not apply: {error}"
     assert f'<span class="mc-m-out {tone}" role="status">{text}</span>' in _handoff_box(html, snapshot, kind, device)
     assert text not in out["html"]["mc-devices"]
     assert html.count(f'>{text}</span>') == 1
@@ -1811,11 +1800,12 @@ def test_fault_handoff_is_scoped_and_requires_sign_in(tmp_path: Path, base: dict
         {"device": "box", "field": "enabled", "expect": True, "value": False},
     ]
     refused = next(step for step in out["steps"] if step.get("read") == "refused")
-    assert 'error: not-approver' in _handoff_box(refused["fix_html"], snapshot, "unreachable", "box")
-    assert 'error: not-approver' not in _handoff_box(refused["fix_html"], snapshot, "unreachable", "all")
-    assert 'error: not-approver' not in refused["dev_html"]
+    err_msg = "Only the factory approver can change device settings."
+    assert err_msg in _handoff_box(refused["fix_html"], snapshot, "unreachable", "box")
+    assert err_msg not in _handoff_box(refused["fix_html"], snapshot, "unreachable", "all")
+    assert err_msg not in refused["dev_html"]
     html = out["html"]["mc-fix"]
-    assert "1 component on old code" in html
+    assert "1 service on older software" in html
     assert html.count(HANDOFF_BUTTON) == len(snapshot["machine_faults"])
     assert 'data-fault="old-code"' not in html
     assert [step["disabled"] for step in out["steps"] if "clicked" in step] == [False] * 4
@@ -1837,7 +1827,7 @@ def test_open_fault_handoff_hides_button_until_closed(tmp_path: Path, base: dict
     assert HANDOFF_BUTTON not in _handoff_box(reloaded, snapshot, "unreachable", "box")
     box = _handoff_box(server, snapshot, "unreachable", "box")
     assert f"Driver has it since {HANDED_AT}" in box and HANDOFF_BUTTON not in box
-    assert 'Take box out of the pool' in box
+    assert 'Turn off box' in box
     assert HANDOFF_BUTTON in _handoff_box(server, snapshot, "unreachable", "all")
     closed = copy.deepcopy(snapshot)
     closed["generated_at_epoch"] += 4
@@ -1847,11 +1837,12 @@ def test_open_fault_handoff_hides_button_until_closed(tmp_path: Path, base: dict
                        reply={"status": 202, "body": {"id": "mine"}},
                        actions=[click, ["read", "queued"], ["poll", opened], ["read", "open"], ["poll", closed]])
     queued = next(step for step in out["steps"] if step.get("read") == "queued")
-    assert "Queued. Applies within about 2 minutes." in _handoff_box(queued["fix_html"], snapshot, "unreachable", "box")
+    assert "Queued — usually applies within a minute." in _handoff_box(queued["fix_html"], snapshot, "unreachable", "box")
     live = next(step for step in out["steps"] if step.get("read") == "open")
     box = _handoff_box(live["fix_html"], snapshot, "unreachable", "box")
     assert f"Driver has it since {HANDED_AT}" in box and HANDOFF_BUTTON not in box
-    assert f'>{result + (f": {error}" if error else "")}</span>' in box
+    expected_msg = "Saved" if result == "applied" else f"Could not apply: {error}"
+    assert f'>{expected_msg}</span>' in box
     assert HANDOFF_BUTTON in _handoff_box(live["fix_html"], snapshot, "unreachable", "all")
     box = _handoff_box(out["html"]["mc-fix"], snapshot, "unreachable", "box")
     assert HANDOFF_BUTTON in box and "Driver has it since" not in box
@@ -1871,10 +1862,10 @@ def test_fault_handoff_audit_can_arrive_before_post_response(tmp_path: Path, bas
     assert [step["disabled"] for step in out["steps"] if "clicked" in step] == [False, True]
     assert len([step for step in out["steps"] if "post" in step]) == 1
     sending = next(step for step in out["steps"] if step.get("read") == "sending")
-    assert "sending…" in _handoff_box(sending["fix_html"], snapshot, "unreachable", "box")
+    assert "Sending request…" in _handoff_box(sending["fix_html"], snapshot, "unreachable", "box")
     box = _handoff_box(out["html"]["mc-fix"], snapshot, "unreachable", "box")
     assert f"Driver has it since {HANDED_AT}" in box
-    assert '<span class="mc-m-out ok" role="status">applied</span>' in box
+    assert '<span class="mc-m-out ok" role="status">Saved</span>' in box
     assert HANDOFF_BUTTON not in box
 
 
@@ -1889,7 +1880,7 @@ def test_fault_handoff_network_error_retries_and_sign_out_ignores_late_response(
     assert [step["disabled"] for step in out["steps"] if "clicked" in step] == [False, False, True]
     assert len([step for step in out["steps"] if "post" in step]) == 2
     network = next(step for step in out["steps"] if step.get("read") == "network")
-    assert '<span class="mc-m-out bad" role="status">error: network</span>' in _handoff_box(
+    assert '<span class="mc-m-out bad" role="status">Could not reach the dashboard server.</span>' in _handoff_box(
         network["fix_html"], snapshot, "down", None)
     signed_out = next(step for step in out["steps"] if step.get("read") == "signed-out")
     assert signed_out["fix_html"] == out["html"]["mc-fix"] == _page_fix(snapshot)

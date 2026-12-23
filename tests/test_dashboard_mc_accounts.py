@@ -81,7 +81,7 @@ def test_accounts_frame_has_the_machine_head_with_accounts_current(base: dict) -
     assert re.findall(r'<section class="panel" id="([^"]+)"', html) == [
         "mc-accounts", "routing", "mc-a-scorecard", "rules"]
     assert _text(_section(html, "mc-accounts")).startswith(
-        "Accounts0 accounts · each one belongs on every device that runs its harnessAdd an account")
+        "Accounts0 accounts · click any device to inspect or sign in+ Add account")
 
 
 def test_the_accounts_count_reads_the_snapshot(base: dict) -> None:
@@ -117,12 +117,12 @@ def test_accounts_alert_rows_show_only_the_pair_status_and_valid_action(accounts
     panel = _section(html, "mc-accounts")
     rows = re.findall(r"<li\b[^>]*>(.*?)</li>", panel)
     assert [[unescape(text) for text in re.findall(r">([^<>]+)<", row)] for row in rows] == [
-        ["claude-b@mac", "signed-out", "Sign in"],
-        ["claude-b@pc", "held", "Sign in"],
-        ["codex-b@pc", "signed-out"],
-        ["codex-b@<box>", "held"],
-        ["codex-b@runner", "held"],
-        ["codex-b@laptop", "held"],
+        ["claude-b@mac", "signed out", "Sign in"],
+        ["claude-b@pc", "needs attention", "Sign in"],
+        ["codex-b@pc", "signed out"],
+        ["codex-b@<box>", "needs attention"],
+        ["codex-b@runner", "needs attention"],
+        ["codex-b@laptop", "needs attention"],
     ]
     assert re.findall(r'href="([^"]*)"', rows[0]) == ["accounts.html#signin=claude-b@mac"]
     assert re.findall(r'href="([^"]*)"', rows[1]) == ["accounts.html#signin=claude-b@pc"]
@@ -4997,8 +4997,8 @@ def test_one_square_per_device_that_runs_the_harness(base: dict) -> None:
     )
     assert parsed == [
         ("ok", "alpha", "ok", "alpha", ", signed in"),
-        ("warn", "beta", "mismatch", "beta", ", signed in to another login"),
-        ("bad", "delta", "signed-out", "delta", ", signed out"),
+        ("warn", "beta", "mismatch", "beta · wrong login", ", signed in to another login"),
+        ("bad", "delta", "signed-out", "delta · sign in", ", signed out"),
         ("bad", "epsilon", "unreachable", "epsilon", ", out of reach"),
         ("muted", "zeta", "unchecked", "zeta", ", not checked yet"),
         ("muted", "eta", "absent", "eta", ", not on this device"),
@@ -5062,12 +5062,12 @@ def test_account_rows_show_headroom_windows_and_read_only_chips(base: dict) -> N
     assert rows["acc-untracked"].read_only == "external"
     assert "not tracked: no local header" in rows["acc-untracked"].windows
     assert rows["acc-noread"].room.left == "unknown" and "no reading · never read" in rows["acc-noread"].windows
-    assert rows["acc-missing"].room == accounts.Room("n/a", "muted", 0, "")
+    assert rows["acc-missing"].room == accounts.Room("—", "muted", 0, "")
     assert rows["acc-missing"].windows == "team · not tracked: manual"
 
     panel_html = _section(accounts.main(snap), "mc-accounts")
-    assert "read-only: a device&#x27;s own login" in panel_html
-    assert "read-only: external account" in panel_html
+    assert ">device default<" in panel_html
+    assert ">external<" in panel_html
     assert panel_html.count('<span class="mc-a-ro">') == 2
 
 
@@ -5388,7 +5388,10 @@ def test_redacted_device_names_keep_distinct_account_squares_and_states(tmp_path
     assert dev1 not in serialized and dev2 not in serialized
 
     (row,) = accounts.accounts_model(snap)
-    assert row.squares == (accounts.Square("[redacted]", "ok"), accounts.Square("[redacted]", "signed-out"))
+    assert row.squares == (
+        accounts.Square("[redacted]", "ok"),
+        accounts.Square("[redacted]", "signed-out"),
+    )
     ssr = _inner(accounts.main(snap), "mc-accounts")
     js = _script(repro_dir / "node", snap, "accounts", ["mc-accounts"])["mc-accounts"]
     assert js == ssr
@@ -5420,7 +5423,10 @@ def test_redacted_device_names_keep_distinct_account_squares_and_states(tmp_path
     ).checked(health.DEVICE_PROBE, dev2, pid=101)
     down_snap = collect_snapshot(down_db, down_dir / "poll.log", now=now, machines_path=down_machines)
     (down_row,) = accounts.accounts_model(down_snap)
-    assert down_row.squares == (accounts.Square("[redacted]", "ok"), accounts.Square("[redacted]", "unreachable"))
+    assert down_row.squares == (
+        accounts.Square("[redacted]", "ok"),
+        accounts.Square("[redacted]", "unreachable"),
+    )
     down_ssr = _inner(accounts.main(down_snap), "mc-accounts")
     down_js = _script(down_dir / "node", down_snap, "accounts", ["mc-accounts"])["mc-accounts"]
     assert down_js == down_ssr
@@ -5599,11 +5605,12 @@ def test_check_sign_in_checks_declared_devices_and_tracks_each_receipt(tmp_path,
     assert all(p["method"] == "POST" and p["csrf"] == SIGNED_IN["csrf"] for p in posts)
     before, queued, partial, done, after = live_editor._reads(out)
     assert before["text"] == "Check sign-in" and not before["disabled"]
-    assert queued["text"].count("Queued. Applies within about 2 minutes.") == 3
+    assert queued["text"].count("Queued — usually applies within a minute.") == 3
     assert "mini: signed in to another login" in partial["text"]
-    assert partial["text"].count("Queued. Applies within about 2 minutes.") == 2
+    assert partial["text"].count("Queued — usually applies within a minute.") == 2
     assert "mini: signed in to another login" in done["text"]
-    assert "box: refused: not-approver" in done["text"] and "pc: failed: doctor-db" in done["text"]
+    assert "box: Could not apply: Only the factory approver can change device settings." in done["text"]
+    assert "pc: Could not apply: doctor-db" in done["text"]
     assert not after["disabled"]
 
 
@@ -5625,7 +5632,8 @@ def test_check_sign_in_respects_read_only_rows_and_signed_out_server_markup(tmp_
     assert "Sign in with GitHub" in html
     without_auth = re.sub(r'<div class="mc-m-auth">.*?</div>', "", html).replace("</input>", "")
     assert without_auth == _inner(accounts.main(snap), "mc-accounts")
-    assert html.count(">Check sign-in</button>") == 1
+    # team, host (default), and codex-default can all check sign-in; external, redacted, and display-only cannot.
+    assert html.count(">Check sign-in</button>") == 3
     assert live_editor._reads(out)[0]["disabled"] and not live_editor._posts(out)
 
 
@@ -5720,7 +5728,7 @@ def test_one_device_sign_in_without_broker_has_only_at_device_text(tmp_path, bas
 @needs_node
 @pytest.mark.parametrize("case,count", [
     ("one", 1), ("two", 2), ("cursor", 1), ("gemini", 1), ("no-relay", 0),
-    ("healthy", 0), ("unsupported", 0), ("invalid", 0), ("read-only", 0), ("unchecked", 0),
+    ("healthy", 0), ("unsupported", 0), ("invalid", 0), ("read-only", 1), ("external", 0), ("unchecked", 0),
 ])
 def test_sign_in_everywhere_button_only_when_a_broker_device_is_missing(tmp_path, base, case, count):
     snap = _signin_snapshot(base, case if case in ("cursor", "gemini") else "claude", single=case != "two")
@@ -5734,6 +5742,8 @@ def test_sign_in_everywhere_button_only_when_a_broker_device_is_missing(tmp_path
         pc["device"] = "[redacted]"
     elif case == "read-only":
         account["read_only"] = "default"
+    elif case == "external":
+        account["read_only"] = "external"
     elif case == "unchecked":
         pc["status"] = None
     out = _drive_signin(tmp_path, snap, relay=case != "no-relay")
@@ -5741,7 +5751,7 @@ def test_sign_in_everywhere_button_only_when_a_broker_device_is_missing(tmp_path
     assert html.count('data-op="signin-everywhere"') == bool(count)
     assert 'data-op="signin"' not in html
     assert "runner: sign in at the device" in html
-    assert ("pc: sign in at the device" in html) == (case in ("no-relay", "unsupported", "read-only"))
+    assert ("pc: sign in at the device" in html) == (case in ("no-relay", "unsupported", "external"))
     assert ("mac: sign in at the device" in html) is False
     if count:
         assert f'Sign in on {count} device{"s" if count != 1 else ""}' in html
@@ -6067,9 +6077,9 @@ def test_add_account_defaults_to_all_devices_and_tracks_receipt(tmp_path, base):
     assert live_editor._exists(out) == [False]
     first_box, first_mac, queued_button, queued, unrelated, done = live_editor._reads(out)
     assert first_box["checked"] and first_mac["checked"]
-    assert queued_button["disabled"] and "Queued." in queued["text"]
+    assert queued_button["disabled"] and "Queued" in queued["text"]
     assert unrelated["text"] == queued["text"]
-    assert done["text"] == "applied"
+    assert done["text"] == "Saved"
 
 
 @needs_node
@@ -6138,8 +6148,8 @@ def test_add_account_reports_the_refusal_of_its_request_and_can_retry(tmp_path, 
         live_editor._set(account_id, value="another-team"), ["click", button], SETTLE, ["read", status],
     ], [{"status": 202, "body": {"id": "request-1"}}, {"status": 202, "body": {"id": "request-2"}}])
     refused_status, retry, queued = live_editor._reads(out)
-    assert refused_status["text"] == "refused: exists"
-    assert not retry["disabled"] and "Queued." in queued["text"]
+    assert refused_status["text"] == "Could not apply: exists"
+    assert not retry["disabled"] and "Queued" in queued["text"]
     assert [post["body"]["account"] for post in live_editor._posts(out)] == ["team", "another-team"]
 
 
@@ -6397,7 +6407,7 @@ def test_add_signin_without_selected_devices_creates_no_walk(tmp_path, base, has
     for stage in ("applied", "added", "followup"):
         panel = legacy._snap(out, stage)
         assert 'data-op="add" disabled=""' not in panel
-        assert ">applied</" in panel
+        assert ">Saved</" in panel
 
 
 @needs_node

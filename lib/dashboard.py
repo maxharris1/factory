@@ -405,7 +405,7 @@ import yaml
 from lib import account_doctor, attention, dashboard_tree, disk_wake, epoch, exposure, item_owner, maint_weekly, wait_brief
 from lib import health as component_health
 from lib import cloud_dev, harness_report, intake_pause, live_settings, report_measures, routing_settings, venue_routing
-from lib.config_overlay import apply_overlay, entry_keys
+from lib.config_overlay import apply_overlay
 from lib.dashboard_accounts import identity_hash, read_accounts
 from lib.dashboard_config import REFRESH_DEFAULT, REFRESH_MAX, REFRESH_MIN
 from lib.dashboard_evals import evals_json
@@ -1057,8 +1057,7 @@ def collect_snapshot(
         for c in report.components
         if c.component == component_health.DEVICE_PROBE and c.configured
     }
-    overrides = entry_keys(machines_path, "devices") if machines_path is not None else {}
-    devices, box_max = _machines(machine_items, host, held, probes, overrides, now)
+    devices, box_max = _machines(machine_items, host, held, probes, now)
     box_running = db["unplaced_running"] + db["running_on"].get(host, 0)
     local_queued_rows = db["local_queued_rows"]
     for item in db["queued"]:
@@ -4054,7 +4053,6 @@ def _machines(
     host: str,
     held: dict[str, int],
     probes: Mapping[str, component_health.Component],
-    overrides: Mapping[str, frozenset[str]],
     now: float,
 ) -> tuple[list[dict], int | None]:
     devices: list[dict] = []
@@ -4081,7 +4079,7 @@ def _machines(
                     {str(name) for name in names if str(name) in HARNESSES}
                 ),
                 "probe": None if probe is None else _probe(probe, now),
-                "local_overrides": sorted(_LIVE_FIELDS & overrides.get(item["name"], frozenset())),
+                "local_overrides": [],
             }
         )
         if item["name"] == host:

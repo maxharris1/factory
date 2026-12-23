@@ -612,7 +612,7 @@ def test_a_down_component_shows_as_a_down_fault_on_the_machine_page(tmp_path: Pa
     assert items[0]["component"] == "waiter codex-bot @ box"
     assert data["attention"]["count"] >= 1
     fix = _mc_fix(render_pages(data)["machine.html"])
-    assert "1 component down" in fix
+    assert "1 service down" in fix
     assert "waiter · codex-bot on box" in fix
 
 
@@ -2255,13 +2255,13 @@ def test_the_machine_page_shows_stale_code_as_an_old_code_fault(tmp_path: Path, 
     assert components["waiter"]["stale_code"] is False
     assert data["attention"]["count"] == 0
     fix = _mc_fix(render_pages(data)["machine.html"])
-    assert "1 component on old code" in fix
+    assert "1 service on older software" in fix
     assert "poller on box runs 0123456789ab" in fix
     if NODE is None:
         return
     (tmp_path / "machine").mkdir()
     rendered = _run_page(tmp_path / "machine", data, "machine", MC_IDS)
-    assert "1 component on old code" in rendered["text"]["mc-fix"]
+    assert "1 service on older software" in rendered["text"]["mc-fix"]
     assert "poller on box runs 0123456789ab" in rendered["text"]["mc-fix"]
     assert "· 1 behind" in rendered["text"]["statusline"]
 # --- #106: dashboard push failures -------------------------------------------------------

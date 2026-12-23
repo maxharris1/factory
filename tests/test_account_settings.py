@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from lib import account_settings, dashboard, heal, live_settings, settings_apply
+from lib.machines_yml import load_machines_yml
 from lib.live_settings import AccountSwitch
 from lib.queue import SQLiteJobQueue
 from lib.settings_apply import Applier, LocalSpool, run_pass
@@ -335,17 +336,18 @@ def test_a_declared_default_account_is_still_read_only(tmp_path: Path) -> None:
     box.unchanged()
 
 
-def test_a_key_machines_local_yml_sets_is_refused(tmp_path: Path, monkeypatch) -> None:
+def test_a_key_machines_local_yml_sets_edits_local_overlay(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY", raising=False)
     box = Box(tmp_path)
-    (box.machines.parent / "machines.local.yml").write_text(
-        "accounts:\n  - id: work\n    max_jobs: 3\n", encoding="utf-8")
-    box.request(expect=3)
+    local = box.machines.parent / "machines.local.yml"
+    local.write_text("accounts:\n  - id: work\n    max_jobs: 3\n", encoding="utf-8")
+    box.request(expect=3, value=4)
 
     (entry,) = box.run()
 
-    assert (entry.result, entry.error) == ("refused", "max_jobs is set in machines.local.yml")
-    box.unchanged()
+    assert (entry.result, entry.error) == ("pending", None)
+    assert "max_jobs: 4" in local.read_text(encoding="utf-8")
+    assert box.machines.read_bytes() == box.original
 
 
 def test_a_key_the_overlay_leaves_alone_still_applies(tmp_path: Path, monkeypatch) -> None:
@@ -419,7 +421,7 @@ def test_an_edit_that_touches_a_device_is_refused(tmp_path: Path, monkeypatch) -
     box.unchanged()
 
 
-def test_an_account_written_as_a_flow_mapping_is_refused_not_mangled(tmp_path: Path) -> None:
+def test_an_account_written_as_a_flow_mapping_is_edited_cleanly(tmp_path: Path) -> None:
     box = Box(tmp_path)
     text = MACHINES.replace("  - id: api\n    harness: external\n    max_jobs: 4\n",
                             "  - {id: api2, harness: claude, signed_in_on: [pc], max_jobs: 4}\n")
@@ -429,8 +431,48 @@ def test_an_account_written_as_a_flow_mapping_is_refused_not_mangled(tmp_path: P
 
     (entry,) = box.run()
 
-    assert (entry.result, entry.error) == ("refused", "cannot edit the account's block"), entry
-    box.unchanged()
+    assert (entry.result, entry.error) == ("pending", None), entry
+    updated = box.machines.read_text(encoding="utf-8")
+    assert "max_jobs: 5" in updated
+    config, findings = load_machines_yml(box.machines)
+    assert config is not None and not [f for f in findings if f.severity == "error"]
+    assert config.account("api2").max_jobs == 5
+
+
+def test_set_signed_in_on_handles_inline_primary_device_without_duplicating_in_yaml(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    text = (
+        "orch_host: box\n"
+        "accounts:\n"
+        "  - {id: claude-max-2, harness: claude, max_jobs: 4, signed_in_on: [box]}\n"
+        "devices:\n"
+        "  - name: box\n"
+        "    local: true\n"
+        "    slot_max: 2\n"
+        "    home: /home/{bot}\n"
+        "    harnesses: {claude: claude-bot}\n"
+        "  - name: pc\n"
+        "    tailscale_name: pc.example.ts.net\n"
+        "    slot_max: 3\n"
+        "    home: /home/{bot}\n"
+        "    harnesses:\n"
+        "      claude: {bot: claude-bot, account: claude-max-2}\n"
+        "    workdir_root: '/srv/work/{bot}'\n"
+        "    ssh_alias: 'pc-{bot}'\n"
+        "    factory_root: /srv/factory\n"
+    )
+    box.machines.write_text(text, encoding="utf-8")
+    box.original = box.machines.read_bytes()
+    # Dashboard sends effective signed_in_on including inline primary 'pc'; removing 'box' keeps only inline 'pc'.
+    box.request(account="claude-max-2", field="signed_in_on", expect=["box", "pc"], value=["pc"])
+
+    (entry,) = box.run()
+
+    assert (entry.result, entry.error) == ("pending", None), entry
+    config, findings = load_machines_yml(box.machines)
+    assert config is not None and not [f for f in findings if f.severity == "error"]
+    assert config.account("claude-max-2").signed_in_on == frozenset()
+    assert config.accounts_on("pc", "claude") == ("claude-max-2",)
 
 
 def test_a_failed_restart_restores_the_backup_and_records_failed(tmp_path: Path) -> None:

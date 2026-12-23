@@ -181,12 +181,12 @@ _LOGIN: dict[Harness, str] = {name: spec.login_command for name, spec in _SPECS.
 _LOGOUT: dict[Harness, str] = {name: spec.logout_command for name, spec in _SPECS.items()}
 
 
-def login_script(harness: Harness, home: str) -> str:
+def login_script(harness: Harness, home: str | None) -> str:
     group = "printf '\\nORCH-SIGNIN-PGID %s\\n' \"$(ps -o pgid= -p $$ | tr -d ' ')\"; "
     return _account_cli(harness, home, _LOGIN[harness], "orch-accounts-login", group)
 
 
-def logout_script(harness: Harness, home: str) -> str:
+def logout_script(harness: Harness, home: str | None) -> str:
     return _account_cli(harness, home, f"{_LOGOUT[harness]} </dev/null >/dev/null 2>&1", "orch-accounts-logout")
 
 
@@ -206,13 +206,26 @@ def first_process_group(output: bytes) -> int | None:
     return None if found is None or int(found[1]) < 2 else int(found[1])
 
 
-def _account_cli(harness: Harness, home: str, command: str, name: str, before: str = "") -> str:
-    home_env = account_home_env(harness, home)
+def _account_cli(harness: Harness, home: str | None, command: str, name: str, before: str = "") -> str:
+    home_env = account_home_env(harness, home) if home is not None else {}
     assigns = " ".join(f"{key}={shlex.quote(val)}" for key, val in sorted(home_env.items()))
-    extra_unset = [
-        var for var in account_unset(harness, home)
-        if var not in ACCOUNT_TOKEN_VARIABLES and var != "CLAUDE_SECURESTORAGE_CONFIG_DIR" and var not in home_env
-    ]
-    unset_list = " ".join((_TOKENS, "CLAUDE_SECURESTORAGE_CONFIG_DIR", *extra_unset))
-    inner = f"{_UNTRACE}{before}unset {unset_list}; exec env {assigns} {command}"
+    extra_unset: list[str] = []
+    if home is not None:
+        extra_unset.extend(account_unset(harness, home))
+    else:
+        driver = harnesses.find(harness)
+        isolation = None if driver is None else driver.account_isolation()
+        if isolation is not None:
+            extra_unset.append(isolation.home)
+            extra_unset.extend(isolation.tokens)
+        if driver is not None:
+            extra_unset.extend(driver.dropped_account_env())
+    dedup = list(dict.fromkeys([
+        *ACCOUNT_TOKEN_VARIABLES,
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+        *(var for var in extra_unset if var not in home_env),
+    ]))
+    unset_list = " ".join(dedup)
+    exec_part = f"exec env {assigns} {command}" if assigns else f"exec {command}"
+    inner = f"{_UNTRACE}{before}unset {unset_list}; {exec_part}"
     return _login(inner, name, ())
