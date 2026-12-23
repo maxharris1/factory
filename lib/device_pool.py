@@ -743,7 +743,7 @@ class DevicePool:
                 connection.commit()
                 return None
             for candidate in claim_order(
-                connection, harness, now=now, serving=config.serving(harness)
+                connection, harness, now=now, serving=config.serving(harness), venue="local"
             ):
                 if candidate.id in excluded:
                     continue

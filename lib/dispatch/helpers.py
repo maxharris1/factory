@@ -12,6 +12,8 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import Literal
 
+from lib import live_settings, venue_routing
+from lib.device_pool import free_slots, placement_blocked, slots_in_use
 from lib.dispatch.constants import (
     OWN_CLOSE_SETTLE_SECONDS,
     _FENCE_OPEN,
@@ -31,7 +33,7 @@ from lib.dispatch.types import (
 from lib.factory_md import FactoryConfig, family_findings
 from lib.feeder_gates import parse_gate_lines
 from lib.handoff import HandoffError, matching_head as _matching_head, parse_comment, repeat_id
-from lib.queue import RECIPIENTS, Job
+from lib.queue import RECIPIENTS, Job, job_venue
 from lib.role_router import (
     Candidate,
     Draw,
@@ -1792,3 +1794,159 @@ def verdict_blocking(comment: Comment, qa_failed: Iterable[str] = ()) -> frozens
         return frozenset(qa_failed)
     named = repeat_id(handoff)
     return frozenset(blocking_ids(handoff.body) | frozenset(qa_failed) | ({named} if named else set()))
+
+
+VENUE_ACTION_ROLE: dict[str, venue_routing.VenueRole] = {
+    "plan": "plan",
+    "build": "build",
+    "fix": "fix",
+    "review": "review",
+    "update-from-main": "build",
+}
+_CLOUD_DEV_RUNNERS: frozenset[str] = frozenset({"claude-cloud", "cursor-cloud"})
+
+
+def prior_build_venue(
+    connection: sqlite3.Connection, repo: str, ticket_id: str
+) -> venue_routing.Venue | None:
+    try:
+        row = connection.execute(
+            """
+            SELECT detail FROM jobs
+            WHERE lower(repo) = ? AND ticket_id = ? AND action = 'build' AND state != 'cancelled'
+            ORDER BY created_at DESC, id DESC LIMIT 1
+            """,
+            (repo.lower(), ticket_id),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    return job_venue(row[0] if isinstance(row[0], str) else None)
+
+
+def local_has_capacity_on(
+    connection: sqlite3.Connection,
+    devices: object,
+    repo: str,
+    harness: str,
+    *,
+    now: float,
+    head: str | None = None,
+    pins: Mapping[str, frozenset[str]] | None = None,
+) -> bool:
+    """Read-only local slot capacity check on an already-open connection.
+
+    Never opens a second SQLite connection or starts BEGIN IMMEDIATE, so it is
+    safe to call inside a caller's open write transaction.
+    """
+    pool = getattr(devices, "pool", None)
+    if pool is not None:
+        base_config = getattr(pool, "config", None)
+        if base_config is None:
+            return True
+        if getattr(pool, "machines_path", None) is not None:
+            live = live_settings.peek(connection)
+            config = live.placement_config(base_config) if live is not None else base_config
+        else:
+            config = base_config
+        if pins is None:
+            pool_pins = pool.pins() if callable(getattr(pool, "pins", None)) else None
+            pins = pool_pins or {}
+        if head is None and callable(getattr(pool, "head", None)):
+            head = pool.head()
+    else:
+        config = getattr(devices, "config", None)
+        if config is None:
+            return True
+    try:
+        used = slots_in_use(connection, config)
+        blocked = placement_blocked(connection, now, config, head)
+    except sqlite3.Error:
+        return True
+    allowed = None if pins is None else pins.get(repo.lower())
+    return free_slots(config, harness, used, blocked, allowed=allowed) > 0
+
+
+def _ticket_touched_paths(ticket: TrackedTicket) -> tuple[str, ...]:
+    from lib.evidence.criteria import quoted_ticket
+
+    paths: list[str] = []
+    sources: list[str] = []
+    if ticket.brief_comment is not None and ticket.brief_comment.body:
+        raw_brief = ticket.brief_comment.body
+        try:
+            body = parse_comment(raw_brief).body
+        except HandoffError:
+            body = raw_brief
+        sources.append(body)
+        quoted = quoted_ticket(body)
+        if quoted and quoted != body:
+            sources.append(quoted)
+    for extra in (ticket.issue_body, getattr(ticket, "pr_body", None)):
+        if extra:
+            sources.append(extra)
+    for text in sources:
+        for item in parse_gate_lines(text, ticket.repo).touches:
+            if item not in paths:
+                paths.append(item)
+    for changed in getattr(ticket, "changed_files", ()) or ():
+        if isinstance(changed, str) and changed and changed not in paths:
+            paths.append(changed)
+    return tuple(paths)
+
+
+def resolve_venue_payload(
+    ticket: TrackedTicket,
+    *,
+    action: str,
+    connection: sqlite3.Connection,
+    kind: str | None = None,
+    is_rebase: bool = False,
+    local_has_capacity: bool | Callable[[], bool] = True,
+) -> dict[str, object] | None:
+    if action not in VENUE_ACTION_ROLE:
+        return None
+    settings = venue_routing.live_settings(connection)
+    override = venue_routing.read_ticket_override(connection, ticket.repo, ticket.ticket_id)
+    if settings.version is None and override == "auto":
+        return None
+    effective_action = (
+        "rebase"
+        if is_rebase or kind == "rebase"
+        else ("merge-only" if kind == "merge-only" else action)
+    )
+    qa = ticket.factory.qa
+    repo_cloud_ready = bool(qa is not None and any(r.name in _CLOUD_DEV_RUNNERS for r in qa.runners))
+    prefer_cloud_paths = () if qa is None else tuple(qa.paths)
+    prior_build = (
+        prior_build_venue(connection, ticket.repo, ticket.ticket_id)
+        if action == "fix" and effective_action == "fix"
+        else None
+    )
+    has_cap = (
+        (
+            local_has_capacity()
+            if settings.effective_policy(ticket.repo) == "local-first-cloud-overflow"
+            else True
+        )
+        if callable(local_has_capacity)
+        else local_has_capacity
+    )
+    decision = venue_routing.resolve_venue(
+        venue_routing.VenueRequest(
+            repo=ticket.repo,
+            ticket_id=ticket.ticket_id,
+            role=VENUE_ACTION_ROLE[action],
+            action=effective_action,
+            touched_paths=_ticket_touched_paths(ticket),
+            repo_cloud_ready=repo_cloud_ready,
+            cross_family_cloud_review_ready=False,
+            local_has_capacity=has_cap,
+            prefer_cloud_paths=prefer_cloud_paths,
+            prior_build_venue=prior_build,
+        ),
+        settings,
+        ticket_override=override,
+    )
+    return decision.to_job_detail()
