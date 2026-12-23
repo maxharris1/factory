@@ -68,7 +68,7 @@ def _events(records: list[dict]) -> bytes:
 
 @contextlib.contextmanager
 def _lane_page(tmp_path: Path, width: int, height: int, detail: dict | list[dict], records: list[dict],
-               held: list[dict] = [], gate: threading.Event | None = None, hash: str = LANE_HASH,
+               held: list[dict] | None = None, gate: threading.Event | None = None, hash: str = LANE_HASH,
                ticket: dict | None = None):
     snapshot = _with_ids(_live_snapshot(tmp_path, LIVE_ROW))
     next(t for t in snapshot["tickets"] if t["ticket_id"] == "40").update(ticket or {})
@@ -81,7 +81,7 @@ def _lane_page(tmp_path: Path, width: int, height: int, detail: dict | list[dict
     publish_assets(root, snapshot)
     (root / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
     (root / "tickets.json").write_text(json.dumps(tickets), encoding="utf-8")
-    handler = functools.partial(_handler(detail, records, held, gate), directory=str(root))
+    handler = functools.partial(_handler(detail, records, [] if held is None else held, gate), directory=str(root))
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     chrome = _Chrome(tmp_path / "profile")
@@ -426,7 +426,8 @@ return {
           style(state).fontWeight],
   headings: heading.length, size: style(heading[0]).fontSize, text: heading[0].textContent,
   id: [id.textContent, style(id).fontSize, style(id).fontFamily.includes('Mono'), id === heading[0].firstChild],
-  chips: view.querySelectorAll('.ql-head-replay .chip.bad').length,
+  chips: view.querySelectorAll('.ql-heading .chip.bad').length,
+  verdict: head.querySelector('.ql-top .chip').textContent,
   bar: [...head.querySelectorAll('.ql-bar span')].map(s => style(s).backgroundColor),
   right: head.querySelector('.ql-head-right').textContent,
   plan: plan.querySelector('.ql-panel-h').textContent,
@@ -455,6 +456,7 @@ def test_reported_replay_header_and_side_column_match_the_board(tmp_path: Path) 
     assert seen["headings"] == 1 and seen["size"] == "22px", seen
     assert seen["text"] == "qa-3The arrow key turns the page" and not seen["passes"], seen
     assert seen["id"] == ["qa-3", "13px", True, True] and seen["chips"] == 0, seen
+    assert seen["verdict"] == "QA FAIL", seen
     assert seen["bar"] == [GREEN, RED, GREEN, AMBER], seen
     assert "verdicts arrive" not in seen["right"] and "41s" in seen["right"], seen
     assert seen["plan"] == "Plan4 of 4 done", seen
@@ -612,3 +614,19 @@ def test_embedded_lane_keeps_the_run_line_layout(tmp_path: Path, width: int, hei
         assert embedded[key] == summary[key], (key, summary, embedded)
     assert embedded["below"] == int(embedded["viewGap"].removesuffix("px")) > 0, embedded
     assert embedded["kidGaps"] and all(g >= 8 for g in embedded["kidGaps"]), embedded
+
+
+@pytest.mark.parametrize("width", [390, 1280])
+def test_blocked_lane_is_not_green_after_reporting(tmp_path: Path, width: int) -> None:
+    rows = [{**REPLAY["scenarios"][0], "result": "inconclusive"}]
+    detail = {**REPLAY, "verdict": "BLOCKED", "lanes": [LANE], "scenarios": rows}
+    with _lane_page(tmp_path, width, 844, detail, []) as chrome:
+        _ready(chrome, "!!document.querySelector('.ql-head .ql-top .chip')")
+        seen = chrome.run("""(() => {
+          const h = document.querySelector('.ql-head'), tag = h.querySelector('.ql-top .chip');
+          const strip = h.querySelector('canvas.px');
+          return [tag.textContent, tag.classList.contains('warn'), tag.checkVisibility(),
+                  strip.getAttribute('data-tint'), strip.hasAttribute('data-done'),
+                  document.documentElement.scrollWidth <= window.innerWidth];
+        })()""")
+    assert seen == ["QA BLOCKED", True, True, "#8b93b8", False, True], seen

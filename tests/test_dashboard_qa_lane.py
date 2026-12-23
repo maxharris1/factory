@@ -35,6 +35,7 @@ LANE_HARNESS = _patched(HARNESS, [
      "        view: host.textContent, asks: asks.slice(), sources: sources.map(s => [s.url, s.readyState]),\n"
      "        back: find(host, n => n.tagName === 'a' && n.textContent.startsWith('Back to qa '))?.attrs.href,\n"
      "        heading: (find(host, n => n.tagName === 'h2') || {}).textContent,\n"
+     "        laneFacts: pick({cls: 'ql-top'})?.html(), laneStrip: pick({cls: 'ql-strip'})?.html(),\n"
      "        stage: pick({cls: 'ql-stage'})?.html(), shots: pick({cls: 'ql-shots'})?.html(),\n"
      "        ticks: pick({cls: 'ql-ticks'})?.children.map(t => t.title),\n"
      "        range: (s => s && [s.value, s.attrs.max, s.disabled])(pick({attr: {type: 'range'}})),"),
@@ -479,3 +480,23 @@ def test_a_run_cancelled_before_it_reported_settles_to_the_terminal_fallback(tmp
     assert live["sources"] == [[STREAM, 0]]
     assert ended["sources"] == [[STREAM, 2]] and ended["rereads"] == 0
     assert "The QA job was cancelled before it reported." in ended["view"] and ended["rows"] == []
+
+
+@needs_node
+@pytest.mark.parametrize("feed", ["replay", "checkpoints"])
+@pytest.mark.parametrize(("verdict", "tone"), [
+    ("BLOCKED", "warn"), ("FAIL", "bad"), ("PASS", "ok"), ("PARTIAL", "muted"), (None, None),
+])
+def test_report_delivery_is_neutral_and_only_the_run_verdict_can_signal_success(
+    tmp_path: Path, feed: str, verdict: str | None, tone: str | None,
+) -> None:
+    lane = {**LANE, "state": "reported", "feed": feed}
+    detail = {**REPLAY, "state": "reported" if verdict else "running", "verdict": verdict, "lanes": [lane]}
+    (shown,) = _lane(tmp_path, [LOOK], detail=detail)
+    facts = shown["laneFacts"]
+    assert "REPORTED" in facts
+    assert "#9ece6a" not in shown["laneStrip"] and "data-done" not in shown["laneStrip"]
+    if verdict:
+        assert f"QA {verdict}" in facts and f"chip {tone}" in facts
+    if verdict != "PASS":
+        assert "chip ok" not in facts

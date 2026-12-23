@@ -214,7 +214,7 @@ def full_job_id(parts: object) -> str | None:
 QA_LANE_TONES = {
     "launching": "accent",
     "running": "accent",
-    "reported": "ok",
+    "reported": "muted",
     "dropped": "bad",
     "gap": "warn",
     "cancelled": "muted",
