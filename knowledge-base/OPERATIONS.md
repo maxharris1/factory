@@ -224,8 +224,9 @@ Both ordinary polling and restart reconciliation in the
 [personal CLI transport](../lib/qa_runners/grok_cli.py) run through the single
 release-specific decoder (`observe_versioned_records`). Observing a
 `0.0.0-synthetic` attempt requires a trusted `read_synthetic` hook, a matching
-`SyntheticRunBinding`, and a matching send receipt and login both before and
-after the read; without them it stays non-terminal.
+`SyntheticRunBinding`, and a matching lifecycle binding, full send receipt
+binding, and login both before and after the read; without them it stays
+non-terminal.
 [`cursor_cloud.for_host_factory`](../lib/qa_runners/cursor_cloud.py) builds a
 `_FOR_HOST` runner factory from a `PersonalCliSource` without mutating the
 global runner registry or enabling metered API launches. The

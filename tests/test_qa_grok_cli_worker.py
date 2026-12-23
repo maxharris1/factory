@@ -4187,6 +4187,18 @@ def test_synthetic_observation_rejects_mismatched_receipt(
             json.dumps({**receipt_data, "binding": {**receipt_data["binding"], "account": "other-acct"}}),
             encoding="utf-8",
         ),
+        lambda: receipt_path.write_text(
+            json.dumps({**receipt_data, "binding": {**receipt_data["binding"], "branch": "qa/other"}}),
+            encoding="utf-8",
+        ),
+        lambda: receipt_path.write_text(
+            json.dumps({**receipt_data, "binding": {**receipt_data["binding"], "trusted_base": "0" * 40}}),
+            encoding="utf-8",
+        ),
+        lambda: receipt_path.write_text(
+            json.dumps({**receipt_data, "binding": {**receipt_data["binding"], "extra": "unexpected"}}),
+            encoding="utf-8",
+        ),
         lambda: receipt_path.unlink(),
     ):
         mutate()
@@ -4198,12 +4210,63 @@ def test_synthetic_observation_rejects_mismatched_receipt(
         assert reads_called == before
         receipt_path.write_bytes(original_receipt)
 
-    side_effect.append(
-        lambda: receipt_path.write_text(json.dumps({**receipt_data, "agent_id": "bc-other"}), encoding="utf-8")
-    )
-    obs = make_transport().observe(agent_id)
-    assert (obs.reason, obs.terminal_observed) == ("absent-binding", False)
-    receipt_path.write_bytes(original_receipt)
+    other_head = "b" * 40
+    for mismatched_plan_attempt in (
+        replace(saved, binding=replace(binding, head=other_head), plan=replace(plan, head=other_head)),
+        replace(
+            saved,
+            binding=replace(binding, head=other_head),
+            plan=replace(plan, head=other_head, lane=replace(plan.lane, commits=(other_head, plan.trusted_base))),
+        ),
+    ):
+        plan_reads = 0
+
+        def read_other_head(key: ProfileKey, seen_binding: SyntheticRunBinding) -> Any:
+            nonlocal plan_reads
+            plan_reads += 1
+            assert key == profile_key
+            return _synthetic_reads(seen_binding, "completed")
+
+        mismatched_plan_transport = make_transport(attempt=mismatched_plan_attempt, hook=read_other_head)
+        obs = mismatched_plan_transport.observe(agent_id)
+        assert (obs.reason, obs.terminal_observed) == ("absent-binding", False)
+        assert mismatched_plan_transport.status(agent_id) == "running"
+        assert plan_reads == 0
+
+    for hook_mutation in (
+        lambda: receipt_path.write_text(json.dumps({**receipt_data, "agent_id": "bc-other"}), encoding="utf-8"),
+        lambda: receipt_path.write_text(
+            json.dumps({**receipt_data, "binding": {**receipt_data["binding"], "branch": "qa/other"}}),
+            encoding="utf-8",
+        ),
+    ):
+        side_effect.append(hook_mutation)
+        obs = make_transport().observe(agent_id)
+        assert (obs.reason, obs.terminal_observed) == ("absent-binding", False)
+        receipt_path.write_bytes(original_receipt)
+
+    expected_bound = BoundRun(agent_id, agent_id, ACCOUNT, RequestedProfile(lane.model))
+    for bad_bound in (
+        replace(expected_bound, run_id="bc-other"),
+        replace(expected_bound, account="other-acct"),
+        replace(expected_bound, requested=RequestedProfile("grok-4.6")),
+        replace(expected_bound, requested=RequestedProfile(lane.model, "high")),
+    ):
+        cloud_worker.lifecycle.register_run(bad_bound)
+        before = reads_called
+        transport = make_transport()
+        obs = transport.observe(agent_id)
+        assert (obs.reason, obs.terminal_observed) == ("absent-binding", False)
+        assert transport.status(agent_id) == "running"
+        assert reads_called == before
+        cloud_worker.lifecycle.register_run(expected_bound)
+
+        side_effect.append(lambda target=bad_bound: cloud_worker.lifecycle.register_run(target))
+        obs = make_transport().observe(agent_id)
+        assert (obs.reason, obs.terminal_observed) == ("absent-binding", False)
+        cloud_worker.lifecycle.register_run(expected_bound)
+
+    assert make_transport().status(agent_id) == "ended"
 
     side_effect.append(lambda: setattr(cloud_worker, "login", _SIGNED_OUT))
     obs = make_transport().observe(agent_id)
@@ -4525,3 +4588,120 @@ def test_worker_round_trips_head_and_base_check(
     assert not list(cloud_worker.rest_root.glob("lanes/*.json"))
     assert "grok-cli" not in registered()
     assert not lab.logs
+
+
+def test_worker_synthetic_keeps_mismatched_stop_target_unresolved(
+    ready: Any, cloud_worker: _CloudWorker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane_a, opt_a = ready()
+    prepared_a = grok_cli.plan_production_launch(lane_a, opt_a, now=NOW)
+    assert isinstance(prepared_a, grok_cli.LaunchPreparation)
+    candidate = opt_a.candidates[0]
+    profile_key = measure_profile(candidate.profile)
+    assert isinstance(profile_key, ProfileKey)
+    profile = TrustedProfile(ACCOUNT, "factory-qa", "grok-4.7")
+
+    base_sha = opt_a.checkout.trusted_base
+    head_sha = opt_a.checkout.head
+    monkeypatch.setattr(test_qa_cloud, "BASE", base_sha)
+    lab = Lab(tmp_path / "lab", lanes=1, runners=("cursor-cloud",), gate="block")
+    trusted = lab.run.thread.base
+    qa_cfg = trusted.factory.qa
+    runner_cfg = replace(qa_cfg.runners[0], environment="factory-qa", model="grok-4.7")
+    lab.run.thread.base = replace(trusted, factory=replace(trusted.factory, qa=replace(qa_cfg, runners=(runner_cfg,))))
+    lab.current_head = head_sha
+
+    lc_dir = tmp_path / "lifecycle-cli"
+    lc_dir.mkdir()
+    base_lc, _, _ = _make_lifecycle(
+        lc_dir, {"help": _raw(STOP_HELP)}, bind=False, cli_version=SYNTHETIC_COMPATIBLE_CLI_VERSION,
+        max_output_bytes=65536, work_root=cloud_worker.cli_root,
+    )
+    lc_config = replace(
+        base_lc._config,
+        home=Path(candidate.profile.home),
+        extra_env={"GROK_HOME": str(candidate.profile.grok_home)},
+        cli_version=SYNTHETIC_COMPATIBLE_CLI_VERSION,
+    )
+    active_lc = GrokCliLifecycle(lc_config)
+    attempts: dict[str, SavedAttempt] = {}
+    remote_status: dict[str, str] = {}
+    synth_contract = _compatible_contract()
+
+    def set_lifecycle_scenario(scenario: dict[str, Any]) -> None:
+        (lc_dir / "scenario.json").write_text(json.dumps(scenario), encoding="utf-8")
+        (lc_dir / "state.json").unlink(missing_ok=True)
+
+    def read_synthetic(key: ProfileKey, binding: SyntheticRunBinding) -> Any:
+        assert key == profile_key
+        return _synthetic_reads(binding, remote_status[binding.id], synth_contract)
+
+    with pytest.MonkeyPatch.context() as patch:
+        source = cloud_worker.source(
+            opt_a, lifecycle=active_lc, attempts=attempts.get, read_synthetic=read_synthetic,
+        )
+        patch.setitem(qa_runners._FOR_HOST, "cursor-cloud", cursor_cloud.for_host_factory(source))
+        runner = qa_runners.create_for_host("cursor-cloud", MachinesConfig(), lambda _names: {ACCOUNT: AccountState()})
+        assert isinstance(runner, CursorCloudRunner)
+        lab.worker = lab.new_worker()
+        lab.worker.runners = {"cursor-cloud": runner}
+        lab.enqueue(ids=1, runner="cursor-cloud", head=head_sha)
+
+        head_agent = "bc-head-1"
+        cloud_worker.cli.configure({
+            "help": _LIVE_HELP, "list_pages": _EMPTY_LISTING,
+            "stdout": json.dumps({"id": head_agent, "url": f"https://grok.x.ai/runs/{head_agent}"}),
+        })
+        set_lifecycle_scenario({"help": _raw(STOP_HELP)})
+        lab.silent.add((0, 1))
+        lab.tick()
+        [(head_lane_id,)] = lab.run.rows("SELECT lane_id FROM qa_lanes WHERE kind = 'head'")
+        stub_lane = Lane(
+            lane_id=head_lane_id, brief="stub", repo=REPO, base_ref="main",
+            environment_name="factory-qa", model="grok-4.7", commits=(head_sha, base_sha),
+        )
+        plan = grok_cli.plan_production_launch(stub_lane, opt_a, now=NOW)
+        assert isinstance(plan, grok_cli.LaunchPreparation)
+        binding = SyntheticRunBinding(head_agent, ACCOUNT, head_lane_id, plan.launch_plan.head, REPO, "factory-qa")
+        attempts[head_agent] = SavedAttempt(
+            binding, profile, profile_key, plan.launch_plan, cli_version=SYNTHETIC_COMPATIBLE_CLI_VERSION
+        )
+
+        loaded = active_lc.load_state(head_agent)
+        assert loaded is not None
+        active_lc.register_run(replace(loaded.bound, run_id="bc-other"))
+        remote_status[head_agent] = "completed"
+        set_lifecycle_scenario({
+            "help": _raw(STOP_HELP),
+            "stop:bc-other": _j({"id": "bc-other", "account": ACCOUNT, "acknowledged": True}),
+            "get:bc-other": [
+                _j(_item("bc-other", ACCOUNT, "running", machine="worker-1", cli_version=SYNTHETIC_COMPATIBLE_CLI_VERSION)),
+                _j(_item("bc-other", ACCOUNT, "stopped", machine="worker-1", cli_version=SYNTHETIC_COMPATIBLE_CLI_VERSION)),
+            ],
+            "list": [
+                _j(_page([_item("bc-other", ACCOUNT, "running", machine="worker-1", cli_version=SYNTHETIC_COMPATIBLE_CLI_VERSION)])),
+                _j(_page([_item("bc-other", ACCOUNT, "stopped", machine="worker-1", cli_version=SYNTHETIC_COMPATIBLE_CLI_VERSION)])),
+            ],
+        })
+        lab.tick()
+        mismatched_state = active_lc.load_state(head_agent)
+        assert mismatched_state is not None and mismatched_state.stop is None
+        assert lab.lanes() == [(0, "head", 1, "running", None, "cursor-cloud")]
+
+        active_lc.register_run(BoundRun(head_agent, head_agent, ACCOUNT, RequestedProfile("grok-4.7")))
+        set_lifecycle_scenario({
+            "help": _raw(STOP_HELP),
+            f"stop:{head_agent}": _j({"id": head_agent, "account": ACCOUNT, "acknowledged": True}),
+            f"get:{head_agent}": [
+                _j(_item(head_agent, ACCOUNT, "running", machine="worker-1", cli_version=SYNTHETIC_COMPATIBLE_CLI_VERSION)),
+                _j(_item(head_agent, ACCOUNT, "stopped", machine="worker-1", cli_version=SYNTHETIC_COMPATIBLE_CLI_VERSION)),
+            ],
+            "list": [
+                _j(_page([_item(head_agent, ACCOUNT, "running", machine="worker-1", cli_version=SYNTHETIC_COMPATIBLE_CLI_VERSION)])),
+                _j(_page([_item(head_agent, ACCOUNT, "stopped", machine="worker-1", cli_version=SYNTHETIC_COMPATIBLE_CLI_VERSION)])),
+            ],
+        })
+        lab.tick()
+        restored_state = active_lc.load_state(head_agent)
+        assert restored_state is not None and restored_state.stop is not None and restored_state.stop.confirmed is True
+        assert restored_state.bound.run_id == head_agent
