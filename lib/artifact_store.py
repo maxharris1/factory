@@ -132,8 +132,7 @@ _PRESIGNED_PARAM_RE = re.compile(
 )
 _EXTRA_SECRET_RE = re.compile(
     r"(?:"
-    r"(?:(?:Proxy-)?Authorization|Cookie|Set-Cookie|X-Api-Key)[\"']?\s*[:=]\s*[^\r\n]+"
-    r"|\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}"
+    r"\b(?:(?:Proxy-)?Authorization|Cookie|Set-Cookie|X-Api-Key)[\"']?\s*[:=]\s*[^\r\n]+"
     r"|\bFACTORY_WEBHOOK_[A-Z0-9_]*\b"
     r"|\blin_oauth_[A-Za-z0-9_]{16,}"
     r"|\bglpat-[A-Za-z0-9_-]{16,}"
@@ -141,6 +140,7 @@ _EXTRA_SECRET_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_AUTH_SCHEME_RE = re.compile(r"\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{6,})", re.IGNORECASE)
 _KEY_BLOCK_RE = re.compile(r"-----\s*BEGIN [A-Z0-9 ]{1,60}-----")
 _TAILNET_HOST_RE = re.compile(r"(?i)(?:^|[^A-Za-z0-9.-])[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.ts\.net\b")
 _IPV4_RE = re.compile(r"(?<![0-9.])(\d{1,3}(?:\.\d{1,3}){3})(?![0-9.])")
@@ -267,6 +267,17 @@ def _has_tailscale_cgnat(text: str) -> bool:
     return False
 
 
+def _has_auth_scheme_token(text: str) -> bool:
+    for match in _AUTH_SCHEME_RE.finditer(text):
+        scheme, value = match.group(1).lower(), match.group(2)
+        token_like = any(ch.isdigit() or ch in "=+/_" for ch in value) or len(value) >= 16
+        if scheme == "bearer" and (token_like or match.group(1) == "Bearer" and value.lower() not in ("token", "tokens", "auth", "header")):
+            return True
+        if scheme == "basic" and token_like:
+            return True
+    return False
+
+
 def _scan_text(text: str, *, field_name: str, visibility: ArtifactVisibility) -> None:
     decoded, settled = _decode_for_scan(text)
     if not settled:
@@ -279,7 +290,7 @@ def _scan_text(text: str, *, field_name: str, visibility: ArtifactVisibility) ->
         for pattern_name, pattern in SECRET_PATTERNS:
             if pattern.search(encoded):
                 raise ArtifactRefused("secret-detected", f"secret pattern {pattern_name} matched in {field_name}")
-        if _EXTRA_SECRET_RE.search(variant):
+        if _EXTRA_SECRET_RE.search(variant) or _has_auth_scheme_token(variant):
             raise ArtifactRefused("secret-detected", f"credential or webhook secret detected in {field_name}")
         if _PRESIGNED_PARAM_RE.search(variant):
             raise ArtifactRefused("presigned-url-detected", f"presigned query parameter in {field_name}")
@@ -290,19 +301,41 @@ def _scan_text(text: str, *, field_name: str, visibility: ArtifactVisibility) ->
                 raise ArtifactRefused("private-host-path-detected", f"host path in {field_name}")
 
 
-def _has_symlink_component(path: Path) -> bool:
-    # Check leaf and every ancestor directory for symlinks.
-    current = path
-    while True:
-        if current.is_symlink():
-            return True
-        parent = current.parent
-        if parent == current:
-            return False
-        current = parent
+def _has_symlink_component(path: Path, *, root: Path | None = None) -> bool:
+    # Always refuse a symlink leaf; only walk intermediate components below an explicit root
+    # (or across relative path segments) so OS mount symlinks like macOS /var -> /private/var work.
+    if path.is_symlink():
+        return True
+    if root is not None:
+        resolved_root = root.resolve()
+        try:
+            rel = path.relative_to(root)
+        except ValueError:
+            try:
+                rel = path.resolve().relative_to(resolved_root)
+            except ValueError:
+                return True
+        current = root
+        for part in rel.parts:
+            current = current / part
+            if current.is_symlink():
+                return True
+        return not path.resolve().is_relative_to(resolved_root)
+    if not path.is_absolute():
+        current = Path()
+        for part in path.parts:
+            current = current / part
+            if current.is_symlink():
+                return True
+    return False
 
 
-def _validate_attachment(item: MediaAttachment, *, visibility: ArtifactVisibility) -> tuple[Path, str, str, int, str]:
+def _validate_attachment(
+    item: MediaAttachment,
+    *,
+    visibility: ArtifactVisibility,
+    attachment_root: Path | None = None,
+) -> tuple[Path, str, str, int, str]:
     if not isinstance(item, MediaAttachment) or not isinstance(item.path, Path):
         raise ArtifactRefused("bad-attachment", "attachment path must be a Path")
     raw_path = str(item.path)
@@ -332,8 +365,8 @@ def _validate_attachment(item: MediaAttachment, *, visibility: ArtifactVisibilit
     _scan_text(alt, field_name="attachment.alt_text", visibility=visibility)
 
     try:
-        if _has_symlink_component(item.path):
-            raise ArtifactRefused("bad-attachment", f"symlink component refused: {item.path.name}")
+        if _has_symlink_component(item.path, root=attachment_root):
+            raise ArtifactRefused("bad-attachment", f"symlink or out-of-root path refused: {item.path.name}")
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(item.path, flags)
         try:
@@ -359,7 +392,11 @@ def _validate_attachment(item: MediaAttachment, *, visibility: ArtifactVisibilit
     return item.path, alt, expected_ct, size, hasher.hexdigest()
 
 
-def validate_and_check_safety(draft: ArtifactDraft) -> tuple[str, tuple[tuple[Path, str, str, int, str], ...]]:
+def validate_and_check_safety(
+    draft: ArtifactDraft,
+    *,
+    attachment_root: Path | None = None,
+) -> tuple[str, tuple[tuple[Path, str, str, int, str], ...]]:
     """Validate structure and fail closed on secret/private-host leaks before publish."""
     if type(draft.repo) is not str or not _REPO_RE.fullmatch(draft.repo) or ".." in draft.repo:
         raise ArtifactRefused("bad-repo", "repo must be owner/name")
@@ -405,7 +442,8 @@ def validate_and_check_safety(draft: ArtifactDraft) -> tuple[str, tuple[tuple[Pa
     _scan_text(draft.name, field_name="name", visibility=draft.visibility)
     _scan_text(body, field_name="body", visibility=draft.visibility)
     validated_attachments = tuple(
-        _validate_attachment(attachment, visibility=draft.visibility) for attachment in draft.attachments
+        _validate_attachment(attachment, visibility=draft.visibility, attachment_root=attachment_root)
+        for attachment in draft.attachments
     )
     return body, validated_attachments
 
