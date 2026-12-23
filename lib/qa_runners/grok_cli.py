@@ -1184,13 +1184,19 @@ class GrokCliTransport:
                 saved = self._sender.saved_run(lane)
             except RunnerOutage:
                 pass
-        if saved is None or saved.launched is None:
+        if saved is None:
             raise refusal
         assert isinstance(lane, Lane)
         approved = frozenset({saved.lane.model})
         if lane.model is not None and resolve_pin(lane, approved_models=approved) != resolve_pin(
             saved.lane, approved_models=approved
         ):
+            raise refusal
+        if saved.launched is None:
+            # A rollback can race a lost send reply. Only look up the original
+            # submission. An ambiguous or missing match must remain unresolved.
+            if refusal.code == "opt-in-disabled" and (recovered := self.recover(lane)) is not None:
+                return recovered
             raise refusal
         return self._register_saved(saved, saved.launched)
 

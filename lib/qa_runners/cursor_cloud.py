@@ -40,6 +40,7 @@ from lib.qa_runners import (
     Runner,
     RunnerOutage,
     UsageLimit,
+    keeping_uncertain,
     register,
     submission_uncertain,
     uncertain_submission,
@@ -795,9 +796,35 @@ class CursorCloudRunner:
             raise _BadPayload(f"{RUNNER_NAME} {method} {template} returned unexpected JSON payload") from None
         return parsed
 
+    def _personal_marker(self, kind: str, key: str) -> Path:
+        # Stable across worker configurations. A marker can block a transport
+        # change, never authorize a send or supply a run ID.
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        return self.config.work_root / "personal" / kind / digest
+
     def _owner(self, agent_id: str) -> GrokCliTransport | None:
         cli = self._personal_cli
-        return cli if cli is not None and cli.owns(agent_id) else None
+        if cli is not None and cli.owns(agent_id):
+            return cli
+        if isinstance(agent_id, str) and _read_receipt(self._personal_marker("runs", agent_id)) is not None:
+            raise RunnerOutage("grok-transport-original-source-required")
+        return None
+
+    def _remember_run(self, launched: Launched) -> Launched:
+        with keeping_uncertain(True):
+            _write_json_atomic(self._personal_marker("runs", launched.agent_id), {"personal": True})
+        return launched
+
+    def _prior_personal(self, lane: Lane, adopted: Launched | None) -> bool:
+        """Called under the shared lane lock, including on a plain worker."""
+        if _read_receipt(self._personal_marker("lanes", lane.lane_id)) is None:
+            return False
+        cli = self._personal_cli
+        if cli is None:
+            raise uncertain_submission(RunnerOutage(METERED_API_LAUNCH_DISABLED_REASON))
+        if adopted is not None or not cli.may_have_sent(lane.lane_id):
+            raise uncertain_submission(RunnerOutage("grok-transport-original-source-required"))
+        return True
 
     def transport_status(self, lane: Lane | None = None) -> TransportStatus:
         """Name the transport for new launches and the first proof it lacks, without sending or private text."""
@@ -842,13 +869,15 @@ class CursorCloudRunner:
         lanes = self.config.work_root / "lanes"
         with _lock(lanes / f"{stem}.lock"):
             adopted = self._adopt(lanes / f"{stem}.json", lane)
+            self._prior_personal(lane, adopted)
         cli = self._personal_cli
         if adopted is not None or (cli is None and self._allow_new_api_launches):
             return adopted
         if cli is None:
             # A CLI source detached since then may have sent this lane, so no REST receipt proves nothing.
             raise RunnerOutage(METERED_API_LAUNCH_DISABLED_REASON)
-        return _refusal_as_outage(lambda: cli.recover(lane), lambda: cli.may_have_sent(lane.lane_id))
+        saved = _refusal_as_outage(lambda: cli.recover(lane), lambda: cli.may_have_sent(lane.lane_id))
+        return self._remember_run(saved) if saved is not None else None
 
     def launch(self, lane: Lane) -> Launched:
         _validate_lane(lane)
@@ -857,13 +886,35 @@ class CursorCloudRunner:
         marker = lanes / f"{stem}.json"
         cli = self._personal_cli
         if cli is not None:
+            owner = self._personal_marker("lanes", lane.lane_id)
             with _lock(lanes / f"{stem}.lock"):
                 adopted = self._adopt(marker, lane)
-            return adopted or _refusal_as_outage(
-                lambda: cli.launch(lane), lambda: cli.may_have_sent(lane.lane_id)
-            )
+                prior = self._prior_personal(lane, adopted)
+                if adopted is not None:
+                    return adopted
+                if not prior:
+                    _write_json_atomic(owner, {"personal": True})
+            # The CLI takes its own lock. Never hold the REST lock while sending.
+            try:
+                launched = _refusal_as_outage(
+                    lambda: cli.launch(lane), lambda: cli.may_have_sent(lane.lane_id)
+                )
+            except (RunnerOutage, UsageLimit) as exc:
+                # The sender verified the original binding under its receipt lock.
+                # Only a prior, unresolved submission can be looked up here. Never
+                # retry a fresh failed send, or reconcile an unrelated refusal.
+                if prior and submission_uncertain(exc) and str(exc) == "grok-send-submission-unresolved":
+                    with keeping_uncertain(True):
+                        recovered = _refusal_as_outage(lambda: cli.recover(lane))
+                        if recovered is not None:
+                            return self._remember_run(recovered)
+                if not prior and not submission_uncertain(exc) and not cli.may_have_sent(lane.lane_id):
+                    owner.unlink()
+                raise
+            return self._remember_run(launched)
         with _lock(lanes / f"{stem}.lock"):
             adopted = self._adopt(marker, lane)
+            self._prior_personal(lane, adopted)
             if adopted is not None:
                 return adopted
             if not self._allow_new_api_launches:
