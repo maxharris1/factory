@@ -248,6 +248,11 @@ signed-in detail (header route summary, pre-acceptance refusal line, and moved
 lane rows), keeping direct runs compact, verified in
 [dashboard QA run tests](../tests/test_dashboard_qa_run.py).
 
+A reported lane delivered a result. The [floor](../tests/test_dashboard_floor.py)
+shows that state in a neutral color. The [lane header](../tests/test_dashboard_qa_lane.py)
+labels the overall QA verdict separately, including when a failed health check
+blocked every scenario.
+
 `reconcile_assignments` in [the worker](../lib/qa_cloud.py) is a read-only audit that puts
 every assigned primary QA job in exactly one of terminal, active, explicit unserved or
 unreconciled, and counts retries and base-check lanes apart from new assignments

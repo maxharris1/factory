@@ -636,6 +636,16 @@ QA_BAD = _qa_lane(5, ["BADHEX0000000000", JOB_W[16:]])
 
 
 @needs_node
+def test_reported_qa_lane_does_not_promise_a_pass_on_the_floor(tmp_path: Path, seeded: dict) -> None:
+    snapshot = {**seeded, "qa": {"lanes": [{**QA_TICKET, "state": "reported"}]}}
+    server = _work(render_pages(snapshot)[FLOOR_PAGE])
+    script = _run_page(tmp_path / "page", snapshot, "floor", ["fl-work"])["html"]["fl-work"]
+    for work in (server, script):
+        row = _block(work, QA_ROW)
+        assert "reported" in row and 'class="chip muted"' in row and 'class="chip ok"' not in row
+
+
+@needs_node
 @pytest.mark.parametrize(("lanes", "row"), [
     ([QA_TICKET, QA_ORPHAN, QA_BAD], True),
     ([], False),
