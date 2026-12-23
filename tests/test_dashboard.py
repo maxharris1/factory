@@ -709,6 +709,7 @@ def test_snapshot_shape(tmp_path: Path) -> None:
         "ci_pool",
         "ci_attention",
         "qa",  # QA runs, lanes and queued qa jobs (#790)
+        "cloud_dev",
         "ci_lane",
         "machine_faults",
         "attention",

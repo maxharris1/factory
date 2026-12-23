@@ -228,6 +228,7 @@ class TicketsCard(NamedTuple):
     tone: str
     strip: str
     qa_lanes: tuple[dict, ...] = ()
+    cloud: bool = False
 
 
 class TicketsRow(NamedTuple):
@@ -377,6 +378,10 @@ def _card_model(card: dict, qa_lanes: tuple[dict, ...] = ()) -> TicketsCard:
     else:
         status, tone, age_prefix, age_seconds = (ticket["state"], "muted", "", ticket.get("state_age_seconds"))
     label, pr = _id_parts(ticket)
+    is_cloud = bool(
+        (live and live.get("venue") == "cloud" and live.get("recipient") != "qa")
+        or (not live and queued and queued.get("venue") == "cloud" and queued.get("recipient") != "qa")
+    )
     return TicketsCard(
         key=_key(ticket),
         label=label,
@@ -388,6 +393,7 @@ def _card_model(card: dict, qa_lanes: tuple[dict, ...] = ()) -> TicketsCard:
         tone=tone,
         strip=_strip(card),
         qa_lanes=qa_lanes,
+        cloud=is_cloud,
     )
 
 
@@ -413,10 +419,16 @@ def _row_model(card: dict, card_model: TicketsCard) -> TicketsRow:
         else:
             where = "stuck" if ticket["stuck"] else ticket["state"]
     elif live:
-        dev = f" on {live['device']}" if live.get("device") else ""
-        where = f"{ticket['state']} · {live['recipient']}{dev}"
+        if live.get("venue") == "cloud" and live.get("recipient") != "qa":
+            where = f"{ticket['state']} · {live['recipient']} in ☁ cloud"
+        else:
+            dev = f" on {live['device']}" if live.get("device") else ""
+            where = f"{ticket['state']} · {live['recipient']}{dev}"
     elif kind == "queued":
-        where = f"{ticket['state']} · queued"
+        if queued and queued.get("venue") == "cloud" and queued.get("recipient") != "qa":
+            where = f"{ticket['state']} · queued (☁ cloud)"
+        else:
+            where = f"{ticket['state']} · queued"
     elif ticket.get("ci_wait"):
         where = f"{ticket['state']} · {checks_named(ticket['ci_wait'])}"
     else:
@@ -709,12 +721,13 @@ def _qa_html(lanes: tuple[dict, ...]) -> str:
 
 
 def _card_html(card: TicketsCard) -> str:
+    cloud = '<span class="mc-tk-cloud">☁ cloud</span>' if card.cloud else ""
     return (
         f'<div class="mc-tk-item" data-card="{_e(card.key)}">'
         f'<a class="mc-tk-card mc-tk-{_e(card.tone)}" href="{_e(card.href)}" data-ticket="{_e(card.key)}">'
         f'<span class="mc-tk-strip" aria-hidden="true">{card.strip}</span>'
         f'<span class="mc-tk-id">{_id_html(card.label, card.pr)}</span>'
-        f'<span class="mc-tk-status">{_e(card.status)}</span>{_age_html(card)}</a>'
+        f'<span class="mc-tk-status">{_e(card.status)}</span>{cloud}{_age_html(card)}</a>'
         f'{_qa_html(card.qa_lanes)}</div>'
     )
 

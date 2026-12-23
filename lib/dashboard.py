@@ -404,7 +404,7 @@ import yaml
 
 from lib import account_doctor, attention, dashboard_tree, disk_wake, epoch, exposure, item_owner, maint_weekly, wait_brief
 from lib import health as component_health
-from lib import harness_report, intake_pause, live_settings, report_measures, routing_settings, venue_routing
+from lib import cloud_dev, harness_report, intake_pause, live_settings, report_measures, routing_settings, venue_routing
 from lib.config_overlay import apply_overlay, entry_keys
 from lib.dashboard_accounts import identity_hash, read_accounts
 from lib.dashboard_config import REFRESH_DEFAULT, REFRESH_MAX, REFRESH_MIN
@@ -1133,6 +1133,7 @@ def collect_snapshot(
         "ci_pool": db["ci_pool"],
         "ci_attention": db["ci_attention"],
         "qa": {**db["qa"], "cap": orch.qa.max_cloud_lanes if orch is not None else None},
+        "cloud_dev": db["cloud_dev"],
         "attention": {
             **_attention(
                 db["stuck_tickets"], db["overdue_jobs"], db["paused"], db["attention_flags"],
@@ -3119,6 +3120,16 @@ def _read_db(
             held[str(row["device"])] = held.get(str(row["device"]), 0) + int(row["n"])
 
     slots = read_placements(connection) if "device_slots" in tables else {}
+    active_cloud_runs: dict[str, dict[str, object]] = {}
+    if "cloud_dev_runs" in tables:
+        for crow in connection.execute(
+            "SELECT job_id, runner, started_at FROM cloud_dev_runs "
+            "WHERE state IN ('launching', 'launched')"
+        ):
+            active_cloud_runs[str(crow["job_id"])] = {
+                "runner": str(crow["runner"] or ""),
+                "started_at": epoch.read(crow["started_at"]),
+            }
     running: list[dict] = []
     queued: list[dict] = []
     local_queued: list[tuple[str, str]] = []
@@ -3127,6 +3138,9 @@ def _read_db(
     # Each running or queued job's ticket as stored, to find its history.
     active: list[tuple[dict, str, str]] = []
     unplaced_running = 0
+    cloud_dev_active = 0
+    cloud_dev_queued = 0
+    cloud_dev_runners: set[str] = set()
     marks = priority_marks(connection)
     running_on: dict[str, int] = {}  # running jobs per device they are placed on
     if jobs:
@@ -3145,13 +3159,19 @@ def _read_db(
                 "recipient": _enum(row["recipient"], RECIPIENTS),
             }
             timeout = stored_timeout(row["action"], row["timeout_seconds"])
+            is_cloud = job_venue(row["detail"]) == "cloud" and row["recipient"] != "qa"
             job_state: str | None = None
             cause: str | None = None
             if row["state"] == "running":
                 age = _age(now, row["last_activity_at"]) or 0
                 placement = placements.get(str(row["id"]))
-                if placement is not None:
-                    device: str | None = _clean(placement[0], DEVICE_NAME_LIMIT)
+                cloud_run = active_cloud_runs.get(str(row["id"])) if is_cloud else None
+                if is_cloud:
+                    device: str | None = None
+                    started = cloud_run["started_at"] if cloud_run is not None else None
+                    elapsed_from = "placed" if started is not None else "queued"
+                elif placement is not None:
+                    device = _clean(placement[0], DEVICE_NAME_LIMIT)
                     started = placement[1]
                     elapsed_from = "placed"
                 else:
@@ -3197,15 +3217,22 @@ def _read_db(
                         ),
                     ),
                 }
+                if is_cloud:
+                    item["venue"] = "cloud"
+                    cloud_dev_active += 1
+                    if cloud_run is not None and cloud_run["runner"]:
+                        runner_name = _clean(str(cloud_run["runner"]), 32)
+                        item["cloud_runner"] = runner_name
+                        cloud_dev_runners.add(runner_name)
                 running.append(item)
                 active.append((item, str(row["repo"]), str(row["ticket_id"])))
                 if (
                     row["recipient"] in HARNESSES
                     and str(row["id"]) not in placed
-                    and job_venue(row["detail"]) != "cloud"
+                    and not is_cloud
                 ):
                     unplaced_running += 1
-                elif placement is not None:
+                elif placement is not None and not is_cloud:
                     running_on[placement[0]] = running_on.get(placement[0], 0) + 1
             else:
                 # The poller's queue-wait clock: since it was queued, or
@@ -3214,6 +3241,11 @@ def _read_db(
                 mark = marks.get((str(row["repo"]).lower(), str(row["ticket_id"])), PriorityMark())
                 item = {**base, "round": _round(row["round"]), "age_seconds": age,
                         "tier": mark.tier, "own_tier": mark.own_tier}
+                if is_cloud:
+                    item["venue"] = "cloud"
+                    if venue_held(row["detail"]):
+                        item["venue_held"] = True
+                    cloud_dev_queued += 1
                 queued.append(item)
                 if not venue_held(row["detail"]) and job_venue(row["detail"]) == "local":
                     local_queued.append((item["job"], item["recipient"]))
@@ -3730,6 +3762,12 @@ def _read_db(
         "ci_runs": ci_runs,
         "ci_pool": ci_pool,
         "qa": _qa(connection, tables, qa_runs.current, now),
+        "cloud_dev": {
+            "cap": cloud_dev.DEFAULT_MAX_CONCURRENT,
+            "runners": sorted(cloud_dev_runners),
+            "active": cloud_dev_active,
+            "queued": cloud_dev_queued,
+        },
         "inbox_history": inbox_history,
         "inbox_substance": inbox_substance,
         "inbox_briefs": inbox_briefs,
