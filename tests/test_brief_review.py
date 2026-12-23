@@ -9,14 +9,19 @@ from pathlib import Path
 import pytest
 
 import tests.regenerate_brief_snapshots as snapshots
+from lib import role_context
 from lib.brief import render_brief
 from lib.brief.common import detail_of, facts_of
 from lib.brief.review import lead as review_lead, review_mode
+from lib.dispatch.qa import QaEvidence
 from lib.dispatcher import Comment
+from lib.evidence import CriteriaEvidence, Criterion
 from lib.evidence.findings import blocking_ids, brief_owned_ids, findings_evidence
 from lib.factory_md import parse_factory_context, parse_factory_md
 from lib.followups import followup_findings
 from lib.handoff import parse_header_line
+from lib.intent_snapshot import freeze
+from lib.role_context import CanonicalFacts, ReviewTarget
 
 
 def review_brief(round_text: str, **detail: object) -> str:
@@ -392,6 +397,114 @@ def test_coverage_dispute_keeps_the_gate_and_qa_owner(gate: str, outcome: str) -
     assert f"that is not under the brief's `### QA criteria` is {outcome}" in method
     assert "Save must show a receipt" in method and "cite the id and list for the orchestrator" in method
     assert "Distinguish missing coverage from broken code. Never waive the gate." in method
+
+
+PENDING_QA_MODES = {
+    "full": {"round": "1/3", "risk": "high"},
+    "light": {"round": "1/3", "risk": "low", "changed_lines": 20},
+    "fix-check": {"round": "2/3", "risk": "high"},
+    "update-check": {"round": "1/3", "risk": "high", **snapshots.UPDATE},
+}
+PENDING_QA = "this brief carries no QA report"
+
+
+def listed_qa_first_step(
+    gate: str = "report", mode: str = "light", evidence: dict[str, object] | None = None, **detail: object
+) -> str:
+    factory_md = snapshots.with_qa(gate)
+    if mode == "fix-check":
+        factory_md = factory_md.replace("review:\n", USER_IMPACT)
+    context, findings = parse_factory_context(factory_md)
+    assert context is not None, findings
+    extra = {**PENDING_QA_MODES[mode], "evidence": {**snapshots.QA_EVIDENCE, **(evidence or {})}, **detail}
+    job = snapshots._job("review", "codex", 1, snapshots.HEAD, extra)
+    brief = render_brief(
+        job, bot="codex-bot", context=context, context_ref="dev", factory_root=snapshots.BOX_FACTORY_ROOT
+    )
+    assert f"Mode: `{mode}`." in task(brief)
+    return steps(brief)[0]
+
+
+@pytest.mark.parametrize("mode", list(PENDING_QA_MODES))
+def test_report_only_qa_is_judged_from_code_before_the_report_exists(mode: str) -> None:
+    first = listed_qa_first_step(mode=mode)
+    assert "The brief lists `ac-2` under `### QA criteria`" in first
+    pending = first.split("Do not reassign it.", 1)[1]
+    assert "live QA starts only after approval" in pending and PENDING_QA in pending
+    assert "judge the code and logic against its scenario" in pending
+    assert "say that this is code review, not live proof" in pending
+    assert "missing report or live run alone is not a reason for `unverified` or `REVISE`" in pending
+    assert "A code defect or evidence of failure still makes it `unmet`" in pending
+    assert "`met` only when the code and logic support the scenario" in pending
+
+
+def test_pending_qa_keeps_the_credentials_rule_for_review_criteria() -> None:
+    first = listed_qa_first_step()
+    assert LIVE_PROVIDER in first
+    assert "Count `unverified` and `unsatisfiable` as unmet for `ac`." in first
+    assert "The credentials rule above still applies to every `review` criterion." in first
+
+
+def test_blocking_qa_gets_no_pending_report_note() -> None:
+    assert PENDING_QA not in listed_qa_first_step("block")
+
+
+@pytest.mark.parametrize("qa_criteria", [None, []], ids=["no-plan", "none-listed"])
+def test_an_uncovered_ui_criterion_gets_no_pending_report_note(qa_criteria: list[str] | None) -> None:
+    criteria = {**snapshots.QA_EVIDENCE["criteria"], "qa_criteria": qa_criteria}
+    assert PENDING_QA not in listed_qa_first_step(evidence={"criteria": criteria})
+
+
+@pytest.mark.parametrize("result", ["PASS", "FAIL"])
+def test_a_supplied_qa_report_gets_no_pending_report_note(result: str) -> None:
+    assert PENDING_QA not in listed_qa_first_step(evidence={"qa": {**QA_REPORT, "result": result}})
+
+
+@pytest.mark.parametrize("supplied", [False, True])
+def test_a_qa_report_in_the_role_context_gets_no_pending_report_note(supplied: bool) -> None:
+    intent = freeze(
+        CriteriaEvidence(
+            issue_key="42",
+            issue_url=None,
+            source="issue",
+            source_url=None,
+            text="Save shows a receipt.",
+            criteria=(Criterion("ac-2", "Save shows a receipt."),),
+            cut=None,
+            qa_criteria=("ac-2",),
+        )
+    )
+    target = ReviewTarget(head=snapshots.HEAD, base_branch="dev", round="1/3")
+    packet = role_context.build_role_context("review", CanonicalFacts(intent=intent, review_target=target))
+    if supplied:
+        packet = role_context.attach_evidence(packet, qa=QaEvidence(**QA_REPORT))
+    first = listed_qa_first_step(role_context=role_context.to_record(packet))
+    assert (PENDING_QA not in first) is supplied
+
+
+@pytest.mark.parametrize("gate", ["block", "report"])
+@pytest.mark.parametrize(
+    "qa, expected",
+    [
+        ({**QA_REPORT, "result": "PASS"}, "`unverified` (`ac=unmet`, `REVISE`)"),
+        (QA_REPORT, "`unmet` when it shows a failure"),
+        ({**QA_REPORT, "evidence_url": None}, "The report links no evidence."),
+        ({**QA_REPORT, "report_url": "http://github.com/owner/repo/pull/42"}, "`verdict=BLOCKED`"),
+        (None, "`verdict=BLOCKED`"),
+    ],
+    ids=["pass", "fail", "no-evidence-link", "malformed", "missing"],
+)
+def test_an_evidence_check_never_excuses_missing_evidence(gate: str, qa: object, expected: str) -> None:
+    action, recipient, attempt, head, extra = EVIDENCE_CHECK_JOB
+    evidence = snapshots.QA_EVIDENCE if qa is None else {**snapshots.QA_EVIDENCE, "qa": qa}
+    job = snapshots._job(action, recipient, attempt, head, {**extra, "evidence": evidence})
+    context, findings = parse_factory_context(snapshots.with_qa(gate))
+    assert context is not None, findings
+    method = task(render_brief(
+        job, bot="codex-bot", context=context, context_ref="dev", factory_root=snapshots.BOX_FACTORY_ROOT
+    ))
+    assert "The brief lists `ac-2`" in method and expected in method
+    assert PENDING_QA not in method
 
 
 def test_unproven_qa_requires_evidence_without_claiming_a_regression() -> None:
