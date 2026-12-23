@@ -32,6 +32,9 @@
 .fl-work h2{flex-wrap:wrap;gap:4px 12px;margin-bottom:4px}
 .fl-work h2 .count{font-variant-numeric:tabular-nums}
 .fl-dev{display:flex;flex-wrap:wrap;gap:10px 16px;padding:12px;background:var(--bg);box-shadow:0 0 0 1px var(--line)}
+.fl-cloud{box-shadow:0 0 0 1px color-mix(in srgb,var(--accent) 45%,transparent)}
+.fl-cloud-icon{color:var(--accent);font-size:14px;line-height:1}
+.fl-cloud-chip{color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent)}
 .fl-dhead{flex:0 0 150px;min-width:0;display:flex;flex-direction:column;gap:4px;font:12px/1.5 var(--mono);color:var(--muted)}
 .fl-dname{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
 .fl-dname b{min-width:0;overflow-wrap:anywhere;font-size:14px;color:var(--text)}

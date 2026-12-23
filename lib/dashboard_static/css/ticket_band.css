@@ -77,3 +77,4 @@
 .tb-controls .st-comment>summary{min-height:44px}
 }
 .tb-merge{color:var(--accent);white-space:normal;overflow-wrap:anywhere}
+.tb-cloud{color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent)}

@@ -302,9 +302,54 @@ def qa_row(snapshot: dict) -> str:
     )
 
 
+def _cloud_row(cloud: dict) -> str:
+    cap = cloud["slot_max"]
+    used = cloud["used"]
+    slot_count = max(1, cap, used)
+    meter = px_strip(
+        "meter-cloud",
+        effect="meter",
+        tint="#7aa2f7",
+        used=used,
+        slots=slot_count,
+        seed=29,
+        cell=2,
+        height=8,
+        still=False,
+    )
+    runners = (
+        f'<span class="fl-harnesses">{_e(" · ".join(cloud["runners"]))}</span>'
+        if cloud["runners"]
+        else ""
+    )
+    idle = max(0, cap - used)
+    rail = (
+        f'<span class="fl-rail"><span class="fl-rail-n">· {idle} idle</span>'
+        f'<span class="fl-rail-sqs" aria-label="{idle} idle slots">{"<i></i>" * idle}</span></span>'
+    ) if idle else ""
+    queued = f" · {cloud['queued']} queued" if cloud.get("queued") else ""
+    tiles = [slots._slot(row, seed) for seed, row in enumerate(cloud["jobs"], 1)]
+    seed = len(tiles)
+    for _ in range(idle):
+        seed += 1
+        tiles.append(slots._idle_tile(f"slot-cloud-{seed}", False, seed))
+    return (
+        '<div class="fl-dev fl-cloud" id="fl-cloud" data-device="cloud">'
+        '<div class="fl-dhead"><span class="fl-dname">'
+        '<span class="fl-cloud-icon" aria-hidden="true">☁</span><b>Cloud</b>'
+        f'{_chip("CLOUD", "fl-cloud-chip")}'
+        f'<span class="fl-meter" aria-hidden="true" style="width:{6 * slot_count}px">{meter}</span></span>'
+        f'<span>{used} / {cap} slots{queued}</span>{runners}{rail}</div>'
+        f'<div class="fl-tgrid">{"".join(tiles)}</div></div>'
+    )
+
+
 def working_now(snapshot: dict) -> str:
     devices, wakes = slots.lane_devices(snapshot)
+    cloud = slots.cloud_dev_lane(snapshot)
     rows = [_device_row(snapshot, device, index) for index, device in enumerate(devices)]
+    if cloud is not None:
+        rows.append(_cloud_row(cloud))
     if wakes:
         rows.append(
             '<div class="fl-dev" data-device="grok-wakes"><div class="fl-dhead"><span class="fl-dname">'
@@ -316,6 +361,8 @@ def working_now(snapshot: dict) -> str:
     held = sum(device["used"] - len(device["jobs"]) for device in devices)
     idle = sum(_free(device) for device in devices
                if device["enabled"] and not _out_of_reach(snapshot, device["name"]))
+    if cloud is not None:
+        idle += max(0, cloud["slot_max"] - cloud["used"])
     warn = ' class="warn"' if held else ""
     count = (
         f'<a href="tickets.html#merge-queue">Merge queue ({len(tickets.merge_rows(snapshot))}) →</a> · '

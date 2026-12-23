@@ -340,13 +340,21 @@ overrides persist in audited SQLite tables (`venue_settings_audit`,
 `venue_ticket_overrides`, `venue_override_audit`) applied live without restarts
 via [settings apply](../lib/settings_apply.py) and surfaced in Mission Control
 (`accounts.html` and `ticket.html`; [venue tests](../tests/test_venue_routing.py),
-[Mission Control tests](../tests/test_venue_mission_control.py)).
+[Mission Control tests](../tests/test_venue_mission_control.py)). On the Floor
+(`index.html`), cloud dev slots render in a separate `#fl-cloud` working box
+beside local machine boxes whenever cloud dev is active, queued, or enabled in
+venue settings (separate from the scenario-focused `QA` box), and cloud dev
+jobs display `☁ cloud` indicators on Floor tiles, Tickets (`tickets.html`), and
+Ticket Story (`ticket.html`; [cloud slots UI tests](../tests/test_cloud_slots_ui.py)).
 
 At dispatch, [queue/dispatch helpers](../lib/dispatch/helpers.py) stamp
 `jobs.detail.venue` (with `cloud_held` when `cloud-only` has no cloud capacity).
 Local waiters filter out cloud and held jobs ([queue dispatch tests](../tests/test_venue_queue_dispatch.py)),
 while `orch cloud-dev-worker` ([cloud dev worker](../lib/cloud_dev.py),
-[CLI](../lib/commands/cloud_dev.py)) claims `venue="cloud"` jobs, launches
+[CLI](../lib/commands/cloud_dev.py), supervised via
+[cloud-dev-worker-service.sh](../deploy/cloud-dev-worker-service.sh) on non-systemd
+hosts such as WSL; [supervisor tests](../tests/test_cloud_dev_worker_service.py)) claims
+`venue="cloud"` jobs, launches
 zero-credential cloud sandboxes with scoped presigned S3 upload links and smart
 app-boot briefs ([cloud briefs](../lib/brief/cloud_dev.py)), and cleans up S3
 prefixes after completion ([worker tests](../tests/test_cloud_dev.py)).
