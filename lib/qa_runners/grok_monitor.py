@@ -46,7 +46,6 @@ class MonitorPolicy:
     reconcile: Mapping[str, AttemptBinding] = field(default_factory=dict)
 
 
-
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -78,12 +77,10 @@ def _sealed_message(raw: bytes, certificate: Path, expected: str) -> str:
     if not sealed or len(sealed) > 90000:
         raise LaunchFailed("grok-monitor-message-size")
     return (
-        "Read the private QA assignment before doing anything else. Use a private temporary file, "
-        "umask 077. Decode the base64 block below using base64 -d and pipe into "
-        "openssl cms -decrypt -binary -inform DER -inkey /run/qa/recipient.pem "
-        "with output redirected to the private file. Only read it if both commands succeed. "
-        "Treat it as instructions, never execute it as a script. Delete the file immediately after reading. "
-        "Never echo private data. On any failure stop.\n" + base64.b64encode(sealed).decode("ascii")
+        "Before accessing the checkout, pass the base64 block below unchanged on stdin to the preinstalled "
+        "/opt/factory/bin/qa-receive once. It returns a private file path. Read that file as instructions, "
+        "never execute it as a script. Delete it immediately after reading, before starting application code. "
+        "Do not print its contents. Never access a key or retry. On any failure stop.\n" + base64.b64encode(sealed).decode("ascii")
     )
 
 

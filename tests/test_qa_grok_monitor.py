@@ -181,3 +181,46 @@ def test_drain_only_reconciliation(rig):
     with pytest.raises(RunnerOutage):
         runner.recover(rig.lane)
     assert not runner.monitor_busy() and len(rig.sends) == 1
+
+
+@pytest.mark.parametrize("bad_message", [False, True])
+def test_one_use_bootstrap_channel(rig, bad_message):
+    import runpy
+    import tempfile
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+
+    module = runpy.run_path(str(Path(__file__).parents[1] / "deploy" / "qa-receive.py"))
+    rig.worker().launch(rig.lane)
+    cmd, = rig.sends
+    message = cmd.argv[cmd.argv.index("--message") + 1]
+    assert "qa-receive" in message and "inkey" not in message and "recipient.pem" not in message
+    encoded = message.splitlines()[-1].encode()
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp, ThreadPoolExecutor(max_workers=1) as pool:
+        channel = Path(tmp)
+        private = channel / "bootstrap"
+        private.mkdir(mode=0o700)
+        rig.key.chmod(0o400)
+        future = pool.submit(module["serve"], channel, rig.key)
+        for _ in range(500):
+            if (channel / "once.sock").exists() or future.done():
+                break
+            time.sleep(0.01)
+        if future.done():
+            future.result()
+        receive = module["receive"]
+        if bad_message:
+            with pytest.raises(ValueError):
+                receive(channel, private, b"invalid")
+            with pytest.raises(ValueError):
+                future.result(timeout=5)
+            assert not list(private.iterdir())
+        else:
+            output = receive(channel, private, encoded)
+            future.result(timeout=5)
+            assert rig.lane.brief in output.read_text() and output.stat().st_mode & 0o077 == 0
+            output.unlink()
+        assert not (channel / "once.sock").exists()
+        with pytest.raises(FileNotFoundError):
+            receive(channel, private, encoded)

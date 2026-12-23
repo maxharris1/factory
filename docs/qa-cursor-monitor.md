@@ -26,9 +26,10 @@ Check these items separately for each personal subscription.
    submission. Do not send a second control to investigate a lost reply.
 3. For private delivery, use an approved, isolated receiver per account and
    environment. The host holds only a pinned public PEM certificate. The
-   hosted bootstrap must provide the corresponding private key at
-   `/run/qa/recipient.pem` exclusively to the trusted receiver, inaccessible
-   to application code, then remove access before executing checkout code.
+   [receiver](../deploy/qa-receive.py) runs outside the checkout with a
+   separate mount and process namespace and no checkout or network access.
+   Only this receiver can access the private key. See the installation
+   boundary below.
    Never use account keys, pass plaintext in argv, or commit a key. If this
    separation is unavailable, keep the transport off. Verify the actual
    hosted agent can read an encrypted canary of representative length,
@@ -107,3 +108,35 @@ name (`monitor-` plus the lane ID's SHA-256), with an `AttemptBinding`
 containing that lane ID, the three remote IDs and original profile. The
 monitor checks an exact get and drains only. It never adopts this result
 or sends again. If the match is uncertain keep the reservation and escalate.
+
+
+## Isolated private delivery
+
+Use two separate execution environments. A shell in the checkout, even
+under another user, is insufficient. If the provider cannot enforce this
+boundary, leave monitoring attached for existing runs and new sends off.
+
+- Provision the receiver as a disposable, unprivileged, checkout-free
+  sandbox with no repository mount, host socket, network or access to
+  other processes. Use a reviewed Python 3.11+ and OpenSSL 3 image.
+  Install the reviewed `deploy/qa-receive.py` as `/opt/factory/bin/qa-receive`
+  in both images, owned by the administrator and executable. Only the
+  receiver gets the dedicated read-only key at
+  `/run/credentials/factory-qa/recipient.pem` (mode 0400 owned by its user).
+  Keep the key out of the client, checkout, agent environment and CLI.
+- Share only a new empty directory `/run/factory-qa-channel` with the
+  trusted pre-checkout bootstrap. Both endpoints use the same dedicated
+  non-root numeric UID and mode 0700 on that directory. They verify peer
+  UID. Give only the trusted bootstrap a private 0700 tmpfs directory at
+  `/run/factory-qa-private`. Never expose either directory to the app.
+- Before the assignment, start `/opt/factory/bin/qa-receive --serve`
+  inside that isolated receiver. The bootstrap uses the client without
+  arguments. It accepts one line of ciphertext on stdin, prints only the
+  private file name and fails closed on an incomplete delivery. The
+  socket unlinks on the first connection. Destroy the receiver, remove
+  the private file and unmount both directories before any repository
+  programs run. Destroy the whole sandbox on errors or timeout.
+- Verify the provider enforces this separation with a disposable canary.
+  Record only the result. Neither the helper nor local tests can verify
+  hosted mount isolation. The helper never provisions a key or initiates
+  a provider request.
