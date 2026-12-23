@@ -57,6 +57,8 @@ from lib.qa_runners.grok_cli_plan import (
     LaunchTarget,
     PinRequest,
     Refusal,
+    checkout_spec_issue,
+    child_env_issue,
     inspect_checkout,
 )
 from lib.qa_runners.grok_cli_observer import observe_bound_attempt
@@ -936,26 +938,29 @@ def _static_pins(opt_in: ProductionOptIn) -> tuple[PinRequest, ...]:
     )
 
 
-def _static_accounts(
+def _static_candidates(
     opt_in: ProductionOptIn, contract: ContractDecision, now: int | float
-) -> dict[str, tuple[PinRequest, ...]]:
-    """Return the pins each account's own proof includes, refusing as ``select`` would when none does."""
+) -> list[tuple[Candidate, tuple[PinRequest, ...]]]:
+    """Return each usable candidate with the pins its own proof includes, refusing as ``select`` would without one."""
     pins, cli_params = _static_pins(opt_in), _contract_params(contract)
-    accounts: dict[str, tuple[PinRequest, ...]] = {}
+    usable: list[tuple[Candidate, tuple[PinRequest, ...]]] = []
     codes = set()
     for candidate in opt_in.candidates:
         eligible = eligible_pins(candidate, pins, now, cli_params)
+        if not isinstance(eligible, Refusal):
+            eligible = child_env_issue(candidate.profile, opt_in.environ) or eligible
         if isinstance(eligible, Refusal):
             codes.add(eligible.code)
         else:
-            accounts[candidate.account] = accounts.get(candidate.account, ()) + eligible
-    if not accounts:
+            usable.append((candidate, eligible))
+    if not usable:
         raise TransportRefused("included-only-protection", codes.pop() if len(codes) == 1 else "no-eligible-candidate")
-    return accounts
+    return usable
 
 
 def _static_bundle_verdict(
-    opt_in: ProductionOptIn, accounts: Mapping[str, tuple[PinRequest, ...]], contract: ContractDecision, now: int | float
+    opt_in: ProductionOptIn, usable: Sequence[tuple[Candidate, tuple[PinRequest, ...]]], contract: ContractDecision,
+    now: int | float,
 ) -> ProofBundleVerdict:
     """Return the verdict of the lane that gets furthest through the bundle, of all the lanes the opt-in can serve."""
     checkout = opt_in.checkout
@@ -971,13 +976,13 @@ def _static_bundle_verdict(
                         (name, value) for name, value in (("effort", pin.effort), ("speed", pin.speed)) if value is not None
                     ),
                 ),
-                account=account, observed_at=0,
+                account=candidate.account, observed_at=0,
                 environment_fingerprint=environment_fingerprint(PROVIDER, checkout.environment_name),
                 cwd="", branch="", head=checkout.head, trusted_base=checkout.trusted_base, env=(),
             ),
             contract, now=now, max_age_seconds=opt_in.max_age_seconds,
         )
-        for account, pins in accounts.items() for pin in pins
+        for candidate, pins in usable for pin in pins
     ]
     return max(verdicts, key=lambda verdict: (
         len(_BUNDLE_PROOFS) if verdict.first_missing_proof is None else _BUNDLE_PROOFS.index(verdict.first_missing_proof)
@@ -985,19 +990,23 @@ def _static_bundle_verdict(
 
 
 def _control_covers_a_lane(
-    opt_in: ProductionOptIn, plan: LaunchPlan, contract: ContractDecision, now: int | float
+    opt_in: ProductionOptIn, candidates: Sequence[Candidate], plan: LaunchPlan, contract: ContractDecision,
+    now: int | float,
 ) -> bool:
-    """Report whether the opt-in can serve another revision with the control's account, environment and full pin."""
+    """Report whether a candidate can serve another revision with the control's account, environment and full pin."""
     checkout = opt_in.checkout
     assert checkout is not None
     pin = resolve_pin(plan.lane, approved_models=opt_in.approved_models)
+    lane = plan.lane
     return (
         type(pin) is PinRequest and plan.head != checkout.head
+        and all(type(sha) is str and _COMMIT_RE.fullmatch(sha) for sha in (plan.head, plan.trusted_base))
+        and all(type(name) is str and name.strip() for name in (lane.lane_id, lane.brief, lane.repo, lane.base_ref))
         and plan.environment_fingerprint == environment_fingerprint(PROVIDER, checkout.environment_name)
         and any(
             not isinstance(eligible_pins(candidate, (pin,), now, _contract_params(contract)), Refusal)
             and candidate.account == plan.account
-            for candidate in opt_in.candidates
+            for candidate in candidates
         )
     )
 
@@ -1010,33 +1019,39 @@ def _check_static_proofs(opt_in: object, now: int | float, control: RevisionCont
     if code is not None:
         raise TransportRefused("trusted-opt-in", code)
     assert isinstance(opt_in, ProductionOptIn)
-    contract = _check_ping_contract(opt_in)
-    checkout = opt_in.checkout
-    if type(checkout) is not CheckoutSpec:
-        raise TransportRefused("revision-and-environment", "missing-checkout")
-    if not all(type(sha) is str and _COMMIT_RE.fullmatch(sha) for sha in (checkout.head, checkout.trusted_base)):
-        raise TransportRefused("revision-and-environment", "invalid-checkout")
+    # A lane that names its own model never uses the operator pin, so a bad one does not stop every lane.
+    contract = _check_ping_contract(replace(opt_in, operator_pin=None))
+    checkout_issue = checkout_spec_issue(opt_in.checkout)
+    if checkout_issue is not None:
+        raise TransportRefused("revision-and-environment", checkout_issue.code)
+    bound = all(callable(getattr(opt_in.evidence, name, None)) for name in ("login_for", "bindings_for"))
     for absent, code in (
-        (not opt_in.candidates, "no-candidates"), (opt_in.evidence is None, "unbound"),
+        (not opt_in.candidates, "no-candidates"), (not bound, "unbound"),
         (not callable(opt_in.states), "missing-state"),
     ):
         if absent:
             raise TransportRefused("included-only-protection", code)
-    accounts = _static_accounts(opt_in, contract, now)
+    usable = _static_candidates(opt_in, contract, now)
     if control is None or opt_in.proof_bundle is not None:
-        verdict = _static_bundle_verdict(opt_in, accounts, contract, now)
+        verdict = _static_bundle_verdict(opt_in, usable, contract, now)
         if verdict.first_missing_proof is None:
             return
         if control is None:
             raise TransportRefused(verdict.first_missing_proof, verdict.refusal_code)
     assert control is not None
+    # A control also holds the subscription to the opt-in's own age limit, before the control's proofs count.
+    fresh = [
+        candidate for candidate, _ in usable if _is_fresh(candidate.proof["observed_at"], now, opt_in.max_age_seconds)
+    ]
+    if not fresh:
+        raise TransportRefused("included-only-protection", "qualification-expired")
     refused = check_control_record(
         control.record, contract, approval_policy_id=control.approval_policy_id, now=now,
         max_age_seconds=opt_in.max_age_seconds,
     )
     if refused is not None:
         raise TransportRefused(refused.first_missing_proof, refused.refusal_code)
-    if not _control_covers_a_lane(opt_in, control.record.launch_plan, contract, now):
+    if not _control_covers_a_lane(opt_in, fresh, control.record.launch_plan, contract, now):
         raise TransportRefused("settled-zero-paid-billing", "qualification-scope-mismatch")
 
 

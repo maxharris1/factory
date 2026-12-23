@@ -14,7 +14,7 @@ from lib.qa_runners.grok_cli import (
     GrokCliTransport, LaunchPreparation, ReadinessDecision, evaluate_production_readiness, plan_production_launch,
 )
 from lib.qa_runners.grok_cli_contract import AbsenceDecision, grok_cli_2_0_25_help
-from lib.qa_runners.grok_cli_plan import CheckoutSpec
+from lib.qa_runners.grok_cli_plan import CheckoutSpec, PinRequest
 from lib.qa_runners.grok_cli_qualification import (
     ControlVerification, QualifiedRevision, RevisionControl, evaluate_revision, help_digest,
     revision_submission_gate, verify_control,
@@ -698,6 +698,96 @@ def test_opt_in_check_needs_a_lane_the_control_can_cover(rig, change):
     commits = (opt_in.checkout.head, opt_in.checkout.trusted_base)
     for params in (_PINNED_PARAMS, (), (("effort", "low"),)):
         assert _refusal(transport, replace(lane, commits=commits, model_params=params))[0] == "refused"
+
+
+def _refused_unsent(rig, opt_in, control, expected):
+    transport = rig.transport(opt_in, control)
+    assert _refusal(transport) == ("refused", *expected)
+    for lane in (rig.lane_b, replace(rig.lane_b, lane_id="lane-other")):
+        assert _refusal(transport, lane) == ("refused", *expected)
+        with pytest.raises(LaunchFailed, match=f"^grok-transport-{expected[1]}$"):
+            transport.launch(lane)
+    assert rig.cli.invocations() == []
+
+
+@pytest.mark.parametrize("age", [_BOUND_MAX_AGE, _BOUND_MAX_AGE + 1])
+def test_opt_in_check_holds_the_subscription_to_the_opt_in_age_limit(rig, age):
+    _date_subscription(rig, None, NOW - age)
+    if age > _BOUND_MAX_AGE:
+        expired = ("included-only-protection", "qualification-expired")
+        _refused_unsent(rig, rig.opt_b, rig.control, expired)
+        unpaid = replace(rig.record.bundle, billing=None)
+        _refused_unsent(rig, rig.opt_b, replace(rig.control, record=replace(rig.record, bundle=unpaid)), expired)
+        return
+    transport = rig.transport(rig.opt_b, rig.control)
+    assert _refusal(transport) == _refusal(transport, rig.lane_b) == _READY
+    assert transport.launch(rig.lane_b).agent_id == "run-b"
+    assert len(rig.cli.invocations()) == 1
+
+
+def test_opt_in_check_needs_the_controls_own_account_in_date(rig):
+    [stale] = rig.opt_b.candidates
+    other = replace(stale, account="other-account", proof={**stale.proof, "account": "other-account"})
+    _date_subscription(rig, None, NOW - _BOUND_MAX_AGE - 1)
+    transport = rig.transport(replace(rig.opt_b, candidates=(stale, other)), rig.control)
+    assert _refusal(transport) == ("refused", "settled-zero-paid-billing", "qualification-scope-mismatch")
+    _date_subscription(rig, None, NOW)
+    assert _refusal(transport) == _READY
+
+
+def _with_profile(opt_in, **changes):
+    [candidate] = opt_in.candidates
+    return replace(opt_in, candidates=(replace(candidate, profile=replace(candidate.profile, **changes)),))
+
+
+@pytest.mark.parametrize(
+    ("change", "step", "code"),
+    [
+        *(
+            pytest.param(change, "included-only-protection", code, id=name)
+            for name, change, code in (
+                ("no-environ", lambda o: replace(o, environ=None), "missing-environ"),
+                ("api-key", lambda o: replace(o, environ={"XAI_API_KEY": "synthetic"}), "api-key-override"),
+                ("environ-name", lambda o: replace(o, environ={"A=B": "x"}), "invalid-environ"),
+                ("profile-type", lambda o: replace(o, candidates=(replace(o.candidates[0], profile="x"),)),
+                 "invalid-profile"),
+                ("git-config", lambda o: _with_profile(o, approved_git_config={"OTHER": "/x"}), "invalid-profile"),
+                ("relative-home", lambda o: _with_profile(o, home="home"), "profile-not-isolated"),
+                ("shared-home", lambda o: _with_profile(o, home=o.candidates[0].profile.grok_home),
+                 "profile-not-isolated"),
+                ("evidence-readers", lambda o: replace(o, evidence=object()), "unbound"),
+            )
+        ),
+        *(
+            pytest.param(change, "revision-and-environment", code, id=name)
+            for name, change, code in (
+                ("no-directory", lambda o: replace(o, checkout=replace(o.checkout, checkout_dir="")),
+                 "checkout-missing"),
+                ("no-environment", lambda o: replace(o, checkout=replace(o.checkout, environment_name="")),
+                 "environment-mismatch"),
+                ("checkout-type", lambda o: replace(o, checkout="checkout"), "invalid-checkout"),
+            )
+        ),
+    ],
+)
+def test_opt_in_check_reports_what_the_opt_in_alone_refuses(rig, change, step, code):
+    assert _refusal(rig.transport(rig.opt_b, rig.control)) == _READY
+    _refused_unsent(rig, change(rig.opt_b), rig.control, (step, code))
+
+
+@pytest.mark.parametrize("field", ["lane_id", "brief", "repo", "base_ref"])
+def test_opt_in_check_needs_a_control_that_names_its_lane(rig, field):
+    plan = rig.record.launch_plan
+    record = replace(rig.record, launch_plan=replace(plan, lane=replace(plan.lane, **{field: ""})))
+    expected = ("settled-zero-paid-billing", "qualification-scope-mismatch")
+    _refused_unsent(rig, rig.opt_b, replace(rig.control, record=record), expected)
+
+
+def test_opt_in_check_ignores_an_operator_pin_that_explicit_lanes_never_use(rig):
+    transport = rig.transport(replace(rig.opt_b, operator_pin=PinRequest("auto")), rig.control)
+    assert _refusal(transport) == _refusal(transport, rig.lane_b) == _READY
+    assert _refusal(transport, replace(rig.lane_b, model=None))[2] == "auto"
+    assert transport.launch(rig.lane_b).agent_id == "run-b"
 
 
 def test_another_lanes_refusal_replaces_the_recovery_refusal(rig):
