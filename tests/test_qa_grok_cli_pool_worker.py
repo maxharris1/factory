@@ -1931,6 +1931,9 @@ class _PairQueue(_QueuedLane):
         self.lab.silent.clear()
         self.lab.tick()
         assert self.row() == ("reported", None, AGENT)
+        [(result,)] = self.lab.run.rows("SELECT result FROM qa_lanes")
+        reported, sent = json.loads(result), self.owners.receipt()["binding"]
+        assert (reported["commit"], reported["base_commit"]) == (sent["head"], sent["trusted_base"])
 
 
 @pytest.fixture
