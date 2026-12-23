@@ -124,6 +124,7 @@ __all__ = [
     "observe_bound_attempt",
     "observe_versioned_records",
     "plan_production_launch",
+    "profile_status_reader",
     "publishable_label",
     "publishable_version",
     "resolve_pin",
@@ -1902,6 +1903,26 @@ class GrokCliTransport:
                 raise TransportRefused(
                     "unattended-cancellation", "ping-refused", f": {', '.join(assessment.refusal_reasons)}"
                 )
+
+
+def profile_status_reader(
+    lifecycles: Mapping[str, GrokCliLifecycle],
+) -> Callable[[ProfileKey], tuple[int, bytes]]:
+    """Bind a trusted worker's read_status callback to the same isolated profiles as get/list."""
+    readers: dict[ProfileKey, GrokCliLifecycle] = {}
+    directories: set[tuple[int, int]] = set()
+    for lifecycle in _checked_lifecycles(lifecycles).values():
+        key = lifecycle.profile_key()
+        if key is None or key.home in directories or key.grok_home in directories:
+            raise LaunchFailed("grok-transport-config")
+        directories.update((key.home, key.grok_home))
+        readers[key] = lifecycle
+
+    def read(key: ProfileKey) -> tuple[int, bytes]:
+        lifecycle = readers.get(key)
+        return (1, b"") if lifecycle is None else lifecycle.read_signin(key)
+
+    return read
 
 
 @dataclass(frozen=True, repr=False)

@@ -501,6 +501,16 @@ def _qa_runtime(
     }
     if personal_cli is not None:
         runners[cursor_cloud.RUNNER_NAME] = cursor_cloud.create_for_worker(accounts, personal_cli=personal_cli)
+    cursor = runners.get(cursor_cloud.RUNNER_NAME)
+    if isinstance(cursor, cursor_cloud.CursorCloudRunner):
+        try:
+            status = cursor.transport_status()
+            line = f"cursor transport={status.transport} state={status.state}"
+            if status.first_missing_proof:
+                line += f" step={status.first_missing_proof} reason={status.refusal_code}"
+        except Exception:
+            line = "cursor transport=unknown state=unknown"
+        print(f"orch qa-worker: {line}", file=sys.stderr, flush=True)
     return QaWorker(
         queue,
         runners=runners,

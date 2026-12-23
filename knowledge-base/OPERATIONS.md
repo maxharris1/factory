@@ -82,14 +82,27 @@ prompt by hand; Factory never accepts it. A passing run clears the pause. The
 [project-unresolved tests](../tests/test_qa_project_unresolved.py) check each
 answer against the worker.
 
-One refusal is left out of that count. When metered Cursor launches are disabled
-and no personal CLI is attached, the [runner](../lib/qa_runners/cursor_cloud.py)
+The count excludes local Cursor refusals. When metered Cursor launches
+are disabled and no personal CLI is attached, the [runner](../lib/qa_runners/cursor_cloud.py)
 refuses a fresh launch locally, after its receipt checks rule out an earlier
 send, and raises `MeteredApiLaunchDisabled`. The worker keeps the usual
 five-minute backoff, fallback and `RunnerOutage` labels, but neither adds to nor
 clears the failure streak. Recovery refusals, uncertain submissions and genuine
-provider outages are handled as before. The
-[disabled launch tests](../tests/test_qa_cloud.py) cover five refusals in a row
+provider outages are handled as before.
+
+A personal CLI preflight refusal on a fresh launch also preserves the streak
+when the sender has no record of a possible submission. This includes a local
+quota hold, missing billing proof, disabled opt-in or incompatible CLI contract.
+At startup the [worker](../lib/commands/qa.py) logs the selected Cursor transport
+and any missing static prerequisite. A ready transport still checks each lane.
+The [trusted launcher](../lib/qa_runners/grok_cli.py) can pass
+`read_status=profile_status_reader(lifecycles)` to `PersonalCliSource` with the
+same per-account lifecycle map. On 2.0.25 the [reader](../lib/qa_runners/grok_cli_lifecycle.py)
+runs only `grok whoami --format json` in the matching isolated profile.
+It returns sign-in flags only. Identity bindings and included-only spend
+protection still need independent proof.
+See the [subscription worker tests](../tests/test_qa_grok_cli_worker.py).
+The [disabled launch tests](../tests/test_qa_cloud.py) cover five refusals in a row
 and a genuine streak on either side of them.
 
 For one personal Cursor Cloud run, start with the primary direct-CLI

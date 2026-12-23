@@ -4926,3 +4926,102 @@ def test_worker_synthetic_keeps_mismatched_stop_target_unresolved(
         restored_state = active_lc.load_state(head_agent)
         assert restored_state is not None and restored_state.stop is not None and restored_state.stop.confirmed is True
         assert restored_state.bound.run_id == head_agent
+
+
+@pytest.mark.parametrize("reason", ["disabled", "exhausted", "billing", "incompatible"])
+def test_personal_preflight_refusal_preserves_worker_streak(
+    tmp_path: Path, ready: Any, host: _TrustedHost, reason: str
+) -> None:
+    (tmp_path / "lab").mkdir()
+    prepared, opt_in = ready()
+    queued = _QueuedLane(tmp_path, host.worker, prepared, opt_in, runners=("cursor-cloud", "claude-cloud"))
+    if reason == "disabled":
+        host.worker.switch(None)
+    elif reason == "exhausted":
+        host.worker.state = AccountState(limited=True)
+    elif reason == "billing":
+        opt_in = replace(opt_in, proof_bundle=ProductionProofBundle(pilot_report=_PILOT_AUDIT))
+    else:
+        opt_in = _with_2_0_25_help(opt_in, _clap_help())
+    queued.restart(host.worker.runner(opt_in))
+    with queued.lab.run.queue.connect() as db:
+        db.execute(
+            "INSERT INTO qa_runner_failures (repo, runner, failures, last_error) "
+            "SELECT lower(repo), 'cursor-cloud', 4, 'RunnerOutage' FROM jobs WHERE id = ?", (queued.job,)
+        )
+    queued.lab.tick()
+    assert tuple(queued.lab.run.rows("SELECT runner, state FROM qa_lanes")[0]) == ("claude-cloud", "running")
+    assert not host.worker.cli.invocations()
+    assert not _receipts(host.worker.cli_root)
+    assert queued.lab.run.rows("SELECT until FROM qa_runner_backoff WHERE runner = 'cursor-cloud'")
+    assert [tuple(row) for row in queued.lab.run.rows(
+        "SELECT failures, last_error FROM qa_runner_failures WHERE runner = 'cursor-cloud'"
+    )] == [(4, "RunnerOutage")]
+
+
+def test_worker_announces_subscription_transport_without_account_data(
+    ready: Any, host: _TrustedHost, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, opt_in = ready()
+    host.plain()
+    host.trusted(opt_in)
+    host.trusted(_with_2_0_25_help(opt_in, _clap_help()))
+    lines = [line for line in capsys.readouterr().err.splitlines() if "cursor transport=" in line]
+    assert lines == [
+        "orch qa-worker: cursor transport=cursor-api-v1 state=metered-disabled",
+        "orch qa-worker: cursor transport=grok-cli state=ready",
+        "orch qa-worker: cursor transport=grok-cli state=refused step=cli-contract reason=contract-unverified",
+    ]
+    assert _cli_calls(host.worker.cli) == (0, 0, 0)
+
+
+def test_trusted_reader_uses_the_bound_cli_profile_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lib.qa_runners.grok_cli_lifecycle import GrokCliLifecycleConfig
+
+    binary = tmp_path / "grok"
+    binary.write_text("""#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+assert sys.argv[1:] == ['whoami', '--format', 'json']
+assert Path.cwd() == Path.home()
+assert 'CURSOR_API_KEY' not in os.environ
+assert 'GROK_API_KEY' not in os.environ
+login = Path(os.environ['GROK_HOME'])
+(Path.home() / 'called').touch()
+print((login / 'fixture.json').read_text())
+""")
+    binary.chmod(0o700)
+    monkeypatch.setenv("CURSOR_API_KEY", "unused")
+    monkeypatch.setenv("GROK_API_KEY", "unused")
+
+    def lifecycle(name: str, raw: str) -> GrokCliLifecycle:
+        root = tmp_path / name
+        (root / "home").mkdir(parents=True)
+        (root / "grok").mkdir()
+        (root / "grok/fixture.json").write_text(raw)
+        return GrokCliLifecycle(GrokCliLifecycleConfig(
+            str(binary), root / "home", extra_env={"GROK_HOME": str(root / "grok")},
+            cli_version="2.0.25", work_root=root / "runs",
+        ))
+
+    first = lifecycle("first", '{"status":"unauthenticated","isAuthenticated":false}')
+    second = lifecycle("second", '{"status":"authenticated","isAuthenticated":true,"name":"private"}')
+    key1, key2 = first.profile_key(), second.profile_key()
+    assert key1 is not None and key2 is not None
+    read = grok_cli.profile_status_reader({"first": first, "second": second})
+    assert read(key2) == (0, b'{"status":"authenticated","isAuthenticated":true}')
+    assert not (tmp_path / "first/home/called").exists()
+    assert read(key1) == (0, b'{"status":"unauthenticated","isAuthenticated":false}')
+    (tmp_path / "first/grok/fixture.json").write_text('{"status":"authenticated","isAuthenticated":1}')
+    assert read(key1) == (1, b"")
+    other = GrokCliLifecycle(replace(second._config, work_root=tmp_path / "separate"))
+    with pytest.raises(LaunchFailed, match="grok-transport-config"):
+        grok_cli.profile_status_reader({"one": second, "two": other})
+    (tmp_path / "second/home/called").unlink()
+    old = GrokCliLifecycle(replace(second._config, cli_version="unknown"))
+    assert old.read_signin(key2) == (1, b"")
+    (tmp_path / "second/grok").rename(tmp_path / "moved")
+    (tmp_path / "second/grok").mkdir()
+    assert read(key2) == (1, b"")
+    assert read(second.profile_key()) == (1, b"")
+    assert not (tmp_path / "second/home/called").exists()
