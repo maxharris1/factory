@@ -334,11 +334,32 @@ def _with_busier_control(rig: Any, tmp_path: Path) -> ProductionOptIn:
     )
 
 
-def test_control_qualifies_its_own_lower_ranked_subscription(rig: Any, tmp_path: Path) -> None:
+def _whole_pool(opt_in: ProductionOptIn, **late: AccountState) -> Callable[..., Any]:
+    """Return a reader that ignores the names it is asked for, as a pool snapshot does."""
+    assert opt_in.states is not None
+    everyone = opt_in.states([ACCOUNT, B])
+    return lambda _names: {**everyone, **late}
+
+
+@pytest.mark.parametrize("whole_pool", [False, True], ids=["asked-names-only", "whole-pool"])
+def test_control_qualifies_its_own_lower_ranked_subscription(rig: Any, tmp_path: Path, whole_pool: bool) -> None:
     opt_in = _with_busier_control(rig, tmp_path)
-    assert rig.transport(opt_in, rig.control).launch(rig.lane_b).agent_id == "run-b"
+    if whole_pool:
+        opt_in = replace(opt_in, states=_whole_pool(opt_in))
+    transport = rig.transport(opt_in, rig.control)
+    assert _diagnosis(transport.transport_status(rig.lane_b)) == _READY_STATUS
+    assert transport.launch(rig.lane_b).agent_id == "run-b"
     [sent] = rig.cli.invocations()
     assert sent["env"]["HOME"] == str(Path(rig.opt_b.candidates[0].profile.home).resolve())
+
+
+def test_control_account_held_after_the_probe_is_not_replaced(rig: Any, tmp_path: Path) -> None:
+    opt_in = _with_busier_control(rig, tmp_path)
+    before, after = _whole_pool(opt_in), _whole_pool(opt_in, **{ACCOUNT: PAUSED})
+    opt_in = replace(opt_in, states=lambda names: (after if rig.cli.probes() else before)(names))
+    with pytest.raises(LaunchFailed, match="^grok-transport-no-eligible-candidate$"):
+        rig.transport(opt_in, rig.control).launch(rig.lane_b)
+    assert rig.cli.invocations() == []
 
 
 def test_higher_ranked_control_beats_a_lower_ranked_bundle(rig: Any, tmp_path: Path) -> None:
