@@ -33,8 +33,12 @@
 .fl-work h2 .count{font-variant-numeric:tabular-nums}
 .fl-dev{display:flex;flex-wrap:wrap;gap:10px 16px;padding:12px;background:var(--bg);box-shadow:0 0 0 1px var(--line)}
 .fl-cloud{box-shadow:0 0 0 1px color-mix(in srgb,var(--accent) 45%,transparent)}
+.fl-cloud-standby-row{box-shadow:0 0 0 1px var(--line);opacity:.9}
 .fl-cloud-icon{color:var(--accent);font-size:14px;line-height:1}
 .fl-cloud-chip{color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent)}
+.fl-cloud-standby{flex:1 1 280px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 16px;padding:10px 14px;border:1px dashed var(--line-hi);font:13px/1.5 var(--sans);color:var(--text-2)}
+.fl-cloud-link{font:600 12px/1.4 var(--mono);color:var(--accent);text-decoration:none;white-space:nowrap}
+.fl-cloud-link:hover{text-decoration:underline;text-underline-offset:3px}
 .fl-dhead{flex:0 0 150px;min-width:0;display:flex;flex-direction:column;gap:4px;font:12px/1.5 var(--mono);color:var(--muted)}
 .fl-dname{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
 .fl-dname b{min-width:0;overflow-wrap:anywhere;font-size:14px;color:var(--text)}
