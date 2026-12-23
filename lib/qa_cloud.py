@@ -3039,6 +3039,7 @@ class QaWorker:
             design_refs=plan.detail.design_refs,
             environment_manifest=manifest.lane_view() if manifest is not None else None,
             knowledge=plan.detail.knowledge,
+            lane_policy=plan.lane_pin.record if plan.lane_pin is not None else None,
             attempt=row.attempt,
         )
         assignment = plan.detail.assignment
