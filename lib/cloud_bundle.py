@@ -1,0 +1,648 @@
+"""Host-side git bundle verification, secret scanning, and push bridge (CDW-07).
+
+Cloud dev sandboxes (`build`/`fix`) run with zero GitHub/Linear/SSH push
+credentials. Instead of pushing directly from the cloud sandbox, they upload a
+`git bundle` (`changes.bundle`) to a scoped presigned S3 object alongside
+`handoff.md` and self-verification artifacts.
+
+This module runs exclusively on the trusted host inside `CloudJobWorker`:
+1. Fetches the repository's trusted base branch (and existing PR branch, if any)
+   into an isolated temporary bare git directory (never mutating live worktrees).
+2. Validates bundle size, single-tip ref structure (rejecting multi-tip or
+   tag-smuggling bundles), and full cryptographic object/prerequisite integrity
+   via `git bundle verify`.
+3. Enforces strict fast-forward ancestry from both the expected base commit and
+   any existing remote PR branch tip (refusing rewrites/force-pushes, empty
+   diffs, commits targeting protected base branches, and oversized diffs).
+4. Runs `lib.secret_scan.scan_added` across the full added diff AND scans commit
+   messages — failing closed BEFORE pushing a single commit if any secret or
+   size-limit overflow is detected.
+5. Runs an optional host-side `pre_push_check` callback if configured.
+6. Performs a strictly non-force `git push origin <sha>:refs/heads/<branch>`.
+7. Optionally ensures a PR exists for fresh `build` branches via `ensure_pr`,
+   and rewrites the `orch:v1` `kind=ready` header line with the exact 40-char
+   verified `head=<pushed_head_sha>`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from lib import handoff, secret_scan, worktrees
+from lib.factory_md import FactoryConfig
+from lib.github_actions import TOKEN_VARIABLES
+from lib.queue import Job
+
+MAX_BUNDLE_BYTES = 25 * 1024 * 1024
+DEFAULT_MAX_COMMITS = 50
+DEFAULT_MAX_FILES = 200
+DEFAULT_GIT_TIMEOUT_SECONDS = 180.0
+
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+_SAFE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
+_PROTECTED_BRANCHES = frozenset({"main", "master"})
+
+
+class BundleError(RuntimeError):
+    """Base error for rejected or failed cloud bundle finalization."""
+
+
+class BundleValidationError(BundleError):
+    """Raised when a bundle fails format, ancestry, bounds, or policy checks."""
+
+
+class BundleSecretError(BundleError):
+    """Raised when secret scanning blocks a bundle before pushing."""
+
+
+@dataclass(frozen=True)
+class BundleResult:
+    """Verified push outcome returned by `CloudBundleFinalizer.finalize_bundle`."""
+
+    head_sha: str
+    handoff_text: str
+    branch: str
+    pr_number: str | None = None
+
+
+PrePushCheck = Callable[[Job, FactoryConfig, Path, str, str], None]
+EnsurePrHook = Callable[[Job, FactoryConfig, str, str], str | None]
+
+
+def validate_branch_name(branch: str, *, base_branch: str) -> str:
+    """Validate that `branch` is a safe non-protected branch name."""
+    cleaned = branch.strip()
+    if not cleaned:
+        raise BundleValidationError("target git branch name is empty")
+    if cleaned.startswith("refs/heads/"):
+        cleaned = cleaned[len("refs/heads/") :]
+    if cleaned.startswith("refs/") or cleaned == "HEAD":
+        raise BundleValidationError(f"forbidden target branch name: {branch!r}")
+    if cleaned.lower() in _PROTECTED_BRANCHES or cleaned == base_branch.strip():
+        raise BundleValidationError(
+            f"cloud bundle push may not target protected/base branch {cleaned!r}"
+        )
+    if (
+        not _SAFE_REF_RE.fullmatch(cleaned)
+        or ".." in cleaned
+        or "//" in cleaned
+        or "@{" in cleaned
+        or cleaned.startswith((".", "/", "-"))
+        or cleaned.endswith((".", "/", ".lock"))
+        or any(seg in ("", ".", "..") or seg.endswith(".lock") for seg in cleaned.split("/"))
+    ):
+        raise BundleValidationError(f"unsafe target branch name: {branch!r}")
+    return cleaned
+
+
+def validate_base_ref(ref: str) -> str:
+    """Validate a base branch name or commit SHA passed to git."""
+    cleaned = ref.strip()
+    if not cleaned or cleaned.startswith("-") or ".." in cleaned or "@{" in cleaned:
+        raise BundleValidationError(f"unsafe base ref: {ref!r}")
+    if not _SAFE_REF_RE.fullmatch(cleaned):
+        raise BundleValidationError(f"invalid base ref: {ref!r}")
+    return cleaned
+
+
+def target_branch_from_job(job: Job, factory: FactoryConfig) -> str:
+    """Resolve and validate the target branch for a cloud `build`/`fix` job."""
+    detail = json.loads(job.request.detail) if job.request.detail else {}
+    if isinstance(detail, dict):
+        raw = detail.get("gitBranchName")
+        if isinstance(raw, str) and raw.strip():
+            return validate_branch_name(raw, base_branch=factory.base_branch)
+    # Fallback for fresh GitHub/Linear tickets without a pre-created PR branch.
+    raw_id = str(job.request.ticket_id).strip().lstrip("#")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_id).strip(".-")
+    if not slug:
+        raise BundleValidationError("cannot derive target branch name from empty ticket_id")
+    candidate = f"factory/issue-{slug.lower()}"
+    return validate_branch_name(candidate, base_branch=factory.base_branch)
+
+
+def _pr_number_from_detail(detail: dict[str, object]) -> str | None:
+    raw = detail.get("pr_number")
+    if raw is None or isinstance(raw, bool):
+        return None
+    s = str(raw).strip().lstrip("#")
+    return s if s.isdigit() and int(s) > 0 else None
+
+
+def _expected_start_sha(job: Job, detail: dict[str, object]) -> str | None:
+    for candidate in (job.request.head, detail.get("start_head"), detail.get("head")):
+        if isinstance(candidate, str) and _SHA40_RE.fullmatch(candidate.strip()):
+            return candidate.strip()
+    return None
+
+
+def _git_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_LFS_SKIP_SMUDGE"] = "1"
+    return env
+
+
+def _run_git(
+    args: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout: float = DEFAULT_GIT_TIMEOUT_SECONDS,
+) -> subprocess.CompletedProcess[bytes]:
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd) if cwd is not None else None,
+            capture_output=True,
+            timeout=timeout,
+            env=_git_env(),
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BundleError(f"git {args[0]} timed out after {timeout:.0f}s") from exc
+    except OSError as exc:
+        raise BundleError(f"git invocation failed: {exc}") from exc
+    return proc
+
+
+def _parse_bundle_heads(raw: bytes) -> tuple[str, str]:
+    """Validate `git bundle list-heads` output and return `(tip_sha, ref_to_fetch)`."""
+    lines = [line.strip() for line in raw.decode("utf-8", errors="replace").splitlines() if line.strip()]
+    if not lines:
+        raise BundleValidationError("git bundle contains no refs")
+    refs: list[tuple[str, str]] = []
+    for line in lines:
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            raise BundleValidationError(f"malformed bundle head line: {line!r}")
+        sha, ref = parts[0].strip(), parts[1].strip()
+        if not _SHA40_RE.fullmatch(sha):
+            raise BundleValidationError(f"invalid commit SHA in bundle: {sha!r}")
+        if ref.startswith("refs/tags/") or ref.startswith("refs/notes/"):
+            raise BundleValidationError(f"bundle may not carry tag or note refs: {ref!r}")
+        if ref != "HEAD" and not ref.startswith("refs/heads/"):
+            raise BundleValidationError(f"unsupported ref in bundle: {ref!r}")
+        refs.append((sha, ref))
+    distinct_shas = {sha for sha, _ in refs}
+    if len(distinct_shas) != 1:
+        raise BundleValidationError(
+            f"bundle must point to exactly one commit tip, found {len(distinct_shas)}"
+        )
+    tip_sha = next(iter(distinct_shas))
+    chosen_ref = next((ref for _, ref in refs if ref == "HEAD"), refs[0][1])
+    return tip_sha, chosen_ref
+
+
+def _scan_commit_messages(bare_dir: Path, diff_base: str, tip_sha: str) -> None:
+    proc = _run_git(["log", "--format=%B", f"{diff_base}..{tip_sha}"], cwd=bare_dir)
+    if proc.returncode != 0:
+        raise BundleError(f"git log failed: {proc.stderr.decode('utf-8', errors='replace').strip()}")
+    for name, pattern in secret_scan.PATTERNS:
+        if pattern.search(proc.stdout):
+            raise BundleSecretError(f"secret scan blocked push: commit message matched {name}")
+
+
+def _rewrite_ready_head(
+    handoff_text: str,
+    pushed_head_sha: str,
+    *,
+    require_match: bool = True,
+) -> str:
+    """Ensure `handoff.md` carries `kind=ready` with canonical `head=<pushed_head_sha>`."""
+    try:
+        parsed = handoff.parse_comment(handoff_text)
+    except handoff.HandoffError as exc:
+        raise BundleValidationError(f"invalid orch:v1 handoff before bundle push: {exc}") from None
+    fields = parsed.as_dict()
+    if fields.get("kind") != "ready":
+        raise BundleValidationError(
+            f"bundle push requires kind=ready handoff, got kind={fields.get('kind')!r}"
+        )
+    if require_match:
+        reported = fields.get("head", "")
+        if handoff.matching_head(reported, pushed_head_sha) is None:
+            raise BundleValidationError(
+                f"handoff.md head={reported!r} does not match bundled commit tip {pushed_head_sha}"
+            )
+    first = handoff.first_line(handoff_text).strip()
+    visible = first.startswith("`") and first.endswith("`")
+    updated_fields = dict(fields)
+    updated_fields["head"] = pushed_head_sha
+    header_line = handoff.format_header(updated_fields, visible=visible)
+    body = parsed.body
+    if body and not body.startswith("\n"):
+        return f"{header_line}\n{body}"
+    return f"{header_line}\n{body.lstrip(chr(10))}"
+
+
+def ensure_github_pr(
+    job: Job,
+    factory: FactoryConfig,
+    branch: str,
+    head_sha: str,
+) -> str | None:
+    """Find an existing open PR for `branch` on GitHub or create one on the trusted host."""
+    env = {k: v for k, v in os.environ.items() if k not in TOKEN_VARIABLES}
+    list_proc = subprocess.run(
+        [
+            "gh",
+            "pr",
+            "list",
+            "--repo",
+            job.request.repo,
+            "--head",
+            branch,
+            "--state",
+            "open",
+            "--json",
+            "number",
+        ],
+        capture_output=True,
+        timeout=30,
+        env=env,
+        check=False,
+    )
+    if list_proc.returncode == 0:
+        try:
+            items = json.loads(list_proc.stdout.decode("utf-8"))
+        except ValueError:
+            items = []
+        if isinstance(items, list) and items and isinstance(items[0], dict):
+            num = items[0].get("number")
+            if isinstance(num, int) and not isinstance(num, bool) and num > 0:
+                return str(num)
+
+    detail = json.loads(job.request.detail) if job.request.detail else {}
+    issue_num = str(job.request.ticket_id).strip().lstrip("#")
+    if isinstance(detail, dict):
+        src = detail.get("source_issue")
+        if isinstance(src, int) and not isinstance(src, bool) and src > 0:
+            issue_num = str(src)
+        elif isinstance(src, str) and src.strip().lstrip("#").isdigit():
+            issue_num = src.strip().lstrip("#")
+
+    title = f"#{issue_num}: cloud build ({branch})" if issue_num.isdigit() else f"{issue_num}: cloud build"
+    body_lines = [
+        f"Cloud-built changes verified and pushed from scoped bundle at `{head_sha[:12]}`.",
+    ]
+    if factory.tickets == "github" and issue_num.isdigit():
+        body_lines.append("")
+        body_lines.append(f"Closes #{issue_num}")
+    create_proc = subprocess.run(
+        [
+            "gh",
+            "pr",
+            "create",
+            "--repo",
+            job.request.repo,
+            "--base",
+            factory.base_branch,
+            "--head",
+            branch,
+            "--title",
+            title,
+            "--body",
+            "\n".join(body_lines),
+        ],
+        capture_output=True,
+        timeout=60,
+        env=env,
+        check=False,
+    )
+    if create_proc.returncode != 0:
+        stderr = create_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise BundleError(f"gh pr create failed for {job.request.repo} ({branch}): {stderr[:300]}")
+    url = create_proc.stdout.decode("utf-8", errors="replace").strip()
+    match = re.search(r"/pull/([1-9][0-9]*)\b", url)
+    if match is None:
+        raise BundleError(f"gh pr create returned unexpected output: {url[:200]!r}")
+    return match.group(1)
+
+
+class CloudBundleFinalizer:
+    """Verifies, secret-scans, and non-force pushes cloud `changes.bundle` files."""
+
+    def __init__(
+        self,
+        *,
+        remote_url_for: Callable[[str], str] | None = None,
+        pre_push_check: PrePushCheck | None = None,
+        ensure_pr: EnsurePrHook | None = None,
+        max_bundle_bytes: int = MAX_BUNDLE_BYTES,
+        max_commits: int = DEFAULT_MAX_COMMITS,
+        max_files: int = DEFAULT_MAX_FILES,
+        git_timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS,
+    ) -> None:
+        self._remote_url_for = remote_url_for or (
+            lambda repo: worktrees.url_template(None).format(repo=repo)
+        )
+        self._pre_push_check = pre_push_check
+        self._ensure_pr = ensure_pr
+        self.max_bundle_bytes = max(1024, int(max_bundle_bytes))
+        self.max_commits = max(1, int(max_commits))
+        self.max_files = max(1, int(max_files))
+        self.git_timeout_seconds = max(10.0, float(git_timeout_seconds))
+
+    def _remote_url(self, repo: str) -> str:
+        url = self._remote_url_for(repo).strip()
+        if not url:
+            raise BundleValidationError(f"empty remote git URL for {repo!r}")
+        try:
+            worktrees.check_remote_url(url)
+        except worktrees.WorktreeError as exc:
+            raise BundleValidationError(str(exc)) from None
+        return url
+
+    def finalize_bundle(
+        self,
+        job: Job,
+        factory: FactoryConfig,
+        bundle_path: Path,
+        handoff_text: str,
+    ) -> BundleResult:
+        if not bundle_path.is_file():
+            raise BundleValidationError(f"bundle file missing: {bundle_path}")
+        size = bundle_path.stat().st_size
+        if size <= 0:
+            raise BundleValidationError("changes.bundle is empty")
+        if size > self.max_bundle_bytes:
+            raise BundleValidationError(
+                f"changes.bundle ({size} bytes) exceeds limit ({self.max_bundle_bytes} bytes)"
+            )
+
+        # Validate handoff shape early before spending network I/O on git fetch/push.
+        _rewrite_ready_head(handoff_text, "0" * 40, require_match=False)
+
+        detail = json.loads(job.request.detail) if job.request.detail else {}
+        if not isinstance(detail, dict):
+            detail = {}
+        base_branch = validate_base_ref(factory.base_branch)
+        target_branch = target_branch_from_job(job, factory)
+        expected_sha = _expected_start_sha(job, detail)
+        remote_url = self._remote_url(job.request.repo)
+
+        # Validate branch ref format using git itself.
+        chk = _run_git(["check-ref-format", "--branch", target_branch], timeout=self.git_timeout_seconds)
+        if chk.returncode != 0:
+            raise BundleValidationError(f"git rejected branch name {target_branch!r}")
+
+        heads_proc = _run_git(
+            ["bundle", "list-heads", str(bundle_path.resolve())],
+            timeout=self.git_timeout_seconds,
+        )
+        if heads_proc.returncode != 0:
+            err = heads_proc.stderr.decode("utf-8", errors="replace").strip()
+            raise BundleValidationError(f"git bundle list-heads failed: {err[:300]}")
+        expected_tip_sha, bundle_ref = _parse_bundle_heads(heads_proc.stdout)
+
+        with tempfile.TemporaryDirectory(prefix="cloud-bundle-") as tmp:
+            tmp_path = Path(tmp)
+            bare_dir = tmp_path / "repo.git"
+            init_proc = _run_git(["init", "--bare", str(bare_dir)], timeout=self.git_timeout_seconds)
+            if init_proc.returncode != 0:
+                raise BundleError("git init --bare failed")
+            rem_proc = _run_git(
+                ["remote", "add", "origin", remote_url],
+                cwd=bare_dir,
+                timeout=self.git_timeout_seconds,
+            )
+            if rem_proc.returncode != 0:
+                raise BundleError("git remote add origin failed")
+
+            # Fetch base branch from origin.
+            fetch_base = _run_git(
+                [
+                    "fetch",
+                    "--no-tags",
+                    "origin",
+                    f"refs/heads/{base_branch}:refs/remotes/origin/{base_branch}",
+                ],
+                cwd=bare_dir,
+                timeout=self.git_timeout_seconds,
+            )
+            if fetch_base.returncode != 0:
+                err = fetch_base.stderr.decode("utf-8", errors="replace").strip()
+                raise BundleError(f"failed to fetch base branch {base_branch!r}: {err[:300]}")
+
+            base_branch_sha = _run_git(
+                ["rev-parse", f"refs/remotes/origin/{base_branch}"],
+                cwd=bare_dir,
+                timeout=self.git_timeout_seconds,
+            ).stdout.decode("utf-8").strip()
+
+            # Check whether target_branch already exists on origin and fetch its tip.
+            remote_branch_tip: str | None = None
+            ls_proc = _run_git(
+                ["ls-remote", "--heads", "origin", f"refs/heads/{target_branch}"],
+                cwd=bare_dir,
+                timeout=self.git_timeout_seconds,
+            )
+            if ls_proc.returncode != 0:
+                err = ls_proc.stderr.decode("utf-8", errors="replace").strip()
+                raise BundleError(f"git ls-remote failed: {err[:300]}")
+            ls_lines = [ln.strip() for ln in ls_proc.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+            if ls_lines:
+                fetch_tgt = _run_git(
+                    [
+                        "fetch",
+                        "--no-tags",
+                        "origin",
+                        f"refs/heads/{target_branch}:refs/remotes/origin/{target_branch}",
+                    ],
+                    cwd=bare_dir,
+                    timeout=self.git_timeout_seconds,
+                )
+                if fetch_tgt.returncode != 0:
+                    err = fetch_tgt.stderr.decode("utf-8", errors="replace").strip()
+                    raise BundleError(f"failed to fetch target branch {target_branch!r}: {err[:300]}")
+                remote_branch_tip = _run_git(
+                    ["rev-parse", f"refs/remotes/origin/{target_branch}"],
+                    cwd=bare_dir,
+                    timeout=self.git_timeout_seconds,
+                ).stdout.decode("utf-8").strip()
+
+            # Ensure pinned expected_sha exists in the object DB if it differs from fetched refs.
+            if expected_sha is not None:
+                has_sha = _run_git(
+                    ["cat-file", "-e", f"{expected_sha}^{{commit}}"],
+                    cwd=bare_dir,
+                    timeout=self.git_timeout_seconds,
+                )
+                if has_sha.returncode != 0:
+                    _run_git(
+                        ["fetch", "--no-tags", "origin", expected_sha],
+                        cwd=bare_dir,
+                        timeout=self.git_timeout_seconds,
+                    )
+                    has_sha = _run_git(
+                        ["cat-file", "-e", f"{expected_sha}^{{commit}}"],
+                        cwd=bare_dir,
+                        timeout=self.git_timeout_seconds,
+                    )
+                    if has_sha.returncode != 0:
+                        raise BundleValidationError(
+                            f"expected base commit {expected_sha[:12]} is not reachable on origin"
+                        )
+
+            expected_base_sha = expected_sha or remote_branch_tip or base_branch_sha
+
+            # Verify cryptographic integrity and prerequisites of the uploaded bundle.
+            verify_proc = _run_git(
+                ["bundle", "verify", str(bundle_path.resolve())],
+                cwd=bare_dir,
+                timeout=self.git_timeout_seconds,
+            )
+            if verify_proc.returncode != 0:
+                err = verify_proc.stderr.decode("utf-8", errors="replace").strip()
+                raise BundleValidationError(f"git bundle verify failed: {err[:300]}")
+
+            # Fetch only the verified single ref into an isolated namespace.
+            unbundle_proc = _run_git(
+                ["fetch", "--no-tags", str(bundle_path.resolve()), f"{bundle_ref}:refs/cloud-bundle/tip"],
+                cwd=bare_dir,
+                timeout=self.git_timeout_seconds,
+            )
+            if unbundle_proc.returncode != 0:
+                err = unbundle_proc.stderr.decode("utf-8", errors="replace").strip()
+                raise BundleValidationError(f"failed to unpack verified bundle: {err[:300]}")
+
+            bundle_head_sha = _run_git(
+                ["rev-parse", "refs/cloud-bundle/tip"],
+                cwd=bare_dir,
+                timeout=self.git_timeout_seconds,
+            ).stdout.decode("utf-8").strip()
+            if bundle_head_sha != expected_tip_sha or not _SHA40_RE.fullmatch(bundle_head_sha):
+                raise BundleValidationError("unpacked bundle tip SHA mismatch")
+
+            # Strict fast-forward ancestry checks.
+            anc_base = _run_git(
+                ["merge-base", "--is-ancestor", expected_base_sha, bundle_head_sha],
+                cwd=bare_dir,
+                timeout=self.git_timeout_seconds,
+            )
+            if anc_base.returncode != 0:
+                raise BundleValidationError(
+                    f"bundle head {bundle_head_sha[:12]} is not a fast-forward descendant of expected base {expected_base_sha[:12]}"
+                )
+            if remote_branch_tip is not None:
+                anc_remote = _run_git(
+                    ["merge-base", "--is-ancestor", remote_branch_tip, bundle_head_sha],
+                    cwd=bare_dir,
+                    timeout=self.git_timeout_seconds,
+                )
+                if anc_remote.returncode != 0:
+                    raise BundleValidationError(
+                        f"bundle head {bundle_head_sha[:12]} is not a fast-forward descendant of remote branch tip {remote_branch_tip[:12]}"
+                    )
+
+            diff_base = remote_branch_tip or expected_base_sha
+            if bundle_head_sha == diff_base:
+                raise BundleValidationError("bundle introduces no new commits")
+
+            # Bounds: commit count and changed file count.
+            count_proc = _run_git(
+                ["rev-list", "--count", f"{diff_base}..{bundle_head_sha}"],
+                cwd=bare_dir,
+                timeout=self.git_timeout_seconds,
+            )
+            if count_proc.returncode != 0:
+                raise BundleError("git rev-list --count failed")
+            commit_count = int(count_proc.stdout.decode("utf-8").strip() or "0")
+            if commit_count <= 0:
+                raise BundleValidationError("bundle contains zero new commits")
+            if commit_count > self.max_commits:
+                raise BundleValidationError(
+                    f"bundle commit count ({commit_count}) exceeds limit ({self.max_commits})"
+                )
+
+            files_proc = _run_git(
+                ["diff", "--name-only", f"{diff_base}..{bundle_head_sha}"],
+                cwd=bare_dir,
+                timeout=self.git_timeout_seconds,
+            )
+            if files_proc.returncode != 0:
+                raise BundleError("git diff --name-only failed")
+            changed_files = [
+                line.strip()
+                for line in files_proc.stdout.decode("utf-8", errors="replace").splitlines()
+                if line.strip()
+            ]
+            if not changed_files:
+                raise BundleValidationError("bundle diff is empty (no file changes)")
+            if len(changed_files) > self.max_files:
+                raise BundleValidationError(
+                    f"bundle changes {len(changed_files)} files (limit {self.max_files})"
+                )
+
+            # Mandatory fail-closed secret scan on full added diff and commit messages BEFORE push.
+            diff_proc = _run_git(
+                ["diff", "--no-color", "--no-ext-diff", f"{diff_base}..{bundle_head_sha}"],
+                cwd=bare_dir,
+                timeout=self.git_timeout_seconds,
+            )
+            if diff_proc.returncode != 0:
+                raise BundleError("git diff failed during secret scan")
+            scan = secret_scan.scan_added(diff_proc.stdout)
+            if scan.status == "too-large":
+                raise BundleValidationError(
+                    f"bundle diff ({len(diff_proc.stdout)} bytes) exceeds secret-scan limit ({secret_scan.MAX_DIFF_BYTES} bytes)"
+                )
+            if scan.status == "found":
+                summary = ", ".join(f"{hit.path}:{hit.pattern}" for hit in scan.hits[:8])
+                raise BundleSecretError(f"secret scan blocked push ({summary})")
+            _scan_commit_messages(bare_dir, diff_base, bundle_head_sha)
+
+            # Optional host-side pre-push verification hook on a clean materialized checkout.
+            if self._pre_push_check is not None:
+                checkout_dir = tmp_path / "checkout"
+                clone_proc = _run_git(
+                    ["clone", "--no-hardlinks", str(bare_dir), str(checkout_dir)],
+                    timeout=self.git_timeout_seconds,
+                )
+                if clone_proc.returncode != 0:
+                    raise BundleError("failed to materialize checkout for pre_push_check")
+                co_proc = _run_git(
+                    ["checkout", "--detach", bundle_head_sha],
+                    cwd=checkout_dir,
+                    timeout=self.git_timeout_seconds,
+                )
+                if co_proc.returncode != 0:
+                    raise BundleError("failed to checkout bundle head for pre_push_check")
+                self._pre_push_check(job, factory, checkout_dir, diff_base, bundle_head_sha)
+
+            # Verify handoff.md head matches the bundled tip BEFORE pushing any commit.
+            updated_handoff = _rewrite_ready_head(handoff_text, bundle_head_sha)
+
+            # Strictly non-force push (git atomically rejects concurrent non-FF updates).
+            push_proc = _run_git(
+                [
+                    "push",
+                    "--no-verify",
+                    "origin",
+                    f"{bundle_head_sha}:refs/heads/{target_branch}",
+                ],
+                cwd=bare_dir,
+                timeout=self.git_timeout_seconds,
+            )
+            if push_proc.returncode != 0:
+                err = push_proc.stderr.decode("utf-8", errors="replace").strip()
+                raise BundleError(f"non-force git push failed for {target_branch!r}: {err[:300]}")
+
+        pr_number = _pr_number_from_detail(detail)
+        if pr_number is None and self._ensure_pr is not None:
+            pr_number = self._ensure_pr(job, factory, target_branch, bundle_head_sha)
+
+        return BundleResult(
+            head_sha=bundle_head_sha,
+            handoff_text=updated_handoff,
+            branch=target_branch,
+            pr_number=pr_number,
+        )

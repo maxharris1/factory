@@ -10,7 +10,7 @@ import threading
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from lib import artifact_store, cloud_dev, qa_runners
+from lib import artifact_store, cloud_bundle, cloud_dev, qa_runners
 from lib.commands.common import (
     _Parser,
     _db_path,
@@ -171,6 +171,10 @@ def _build_worker(
         repo_context=context_fn,
         poster=poster,
         publisher_for=publisher_for,
+        supported_actions=("plan", "build", "fix"),
+        bundle_finalizer=cloud_bundle.CloudBundleFinalizer(
+            ensure_pr=cloud_bundle.ensure_github_pr,
+        ),
         shares_usage_with=dict(config.qa.shares_usage_with),
         max_concurrent=max_lanes,
         log=log,
