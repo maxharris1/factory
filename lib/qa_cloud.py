@@ -86,7 +86,7 @@ from lib.qa_runners.claude_cloud import (
     RUNNER_NAME as CLAUDE_CLOUD_RUNNER, BriefTooLarge, ClaudeCloudRunner, ProjectSetupFailure, check_brief,
     launch_failure_class, project_setup_failure, unresolved_cause as claude_unresolved_cause,
 )
-from lib.qa_runners.cursor_cloud import RUNNER_NAME as CURSOR_CLOUD_RUNNER, MeteredApiLaunchDisabled
+from lib.qa_runners.cursor_cloud import RUNNER_NAME as CURSOR_CLOUD_RUNNER, LocalCursorRefusal
 from lib.qa_runners.gemini_trial import (
     NEON_LOW, PROVIDER as GEMINI_TRIAL_RUNNER, GeminiTrialRunner, stop_profile, teardown_refusal,
 )
@@ -2735,8 +2735,8 @@ class QaWorker:
                 with self.queue.connect() as connection:
                     connection.execute("BEGIN IMMEDIATE")
                     _back_off(connection, runner, now + BACKOFF_SECONDS)
-                    disabled = runner == CURSOR_CLOUD_RUNNER and isinstance(exc, MeteredApiLaunchDisabled)
-                    if isinstance(exc, RunnerOutage) and not disabled:
+                    local_refusal = runner == CURSOR_CLOUD_RUNNER and isinstance(exc, LocalCursorRefusal)
+                    if isinstance(exc, RunnerOutage) and not local_refusal:
                         _runner_failed(connection, job.request.repo, runner, error, now)
                     gate = _backoff_gate(connection, job.request.repo, runner, now) if plan.ordered_primary else None
                 launch_reason: MoveReason = "launch-usage-limit" if isinstance(exc, UsageLimit) else "launch-outage"

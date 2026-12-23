@@ -58,7 +58,11 @@ METERED_API_LAUNCH_DISABLED_REASON = (
 )
 
 
-class MeteredApiLaunchDisabled(RunnerOutage):
+class LocalCursorRefusal(RunnerOutage):
+    """A fresh launch refused by local policy before submission."""
+
+
+class MeteredApiLaunchDisabled(LocalCursorRefusal):
     pass
 
 
@@ -651,14 +655,21 @@ class _RedactedEnv:
 _T = TypeVar("_T")
 
 
-def _refusal_as_outage(call: Callable[[], _T], may_have_sent: Callable[[], bool] = lambda: False) -> _T:
+def _refusal_as_outage(
+    call: Callable[[], _T], may_have_sent: Callable[[], bool] = lambda: False, *, fresh: bool = False
+) -> _T:
     try:
         return call()
     except (LaunchFailed, RunnerOutage) as exc:
         if submission_uncertain(exc):
             raise
-        outage = RunnerOutage(str(exc))
-        raise (uncertain_submission(outage) if may_have_sent() else outage) from None
+        from lib.qa_runners.grok_cli import TransportRefused
+
+        if may_have_sent():
+            raise uncertain_submission(RunnerOutage(str(exc))) from None
+        if fresh and isinstance(exc, TransportRefused) and exc.step != "one-send-recovery":
+            raise LocalCursorRefusal(str(exc)) from None
+        raise RunnerOutage(str(exc)) from None
 
 
 def _check_personal_cli(transport: object, rest_root: Path, allow_new_api_launches: bool) -> None:
@@ -903,7 +914,7 @@ class CursorCloudRunner:
             # The CLI takes its own lock. Never hold the REST lock while sending.
             try:
                 launched = _refusal_as_outage(
-                    lambda: cli.launch(lane), lambda: cli.may_have_sent(lane.lane_id)
+                    lambda: cli.launch(lane), lambda: cli.may_have_sent(lane.lane_id), fresh=not prior
                 )
             except (RunnerOutage, UsageLimit) as exc:
                 # The sender verified the original binding under its receipt lock.

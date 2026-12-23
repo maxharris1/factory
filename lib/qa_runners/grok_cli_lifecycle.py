@@ -37,6 +37,7 @@ _StatusClass = Literal["active", "ended", "unrecognized"]
 
 CLI_COMMANDS: Mapping[str, tuple[str, ...]] = MappingProxyType({"get": ("cloud", "get"), "list": ("cloud", "list")})
 CLI_HELP_ARGS: tuple[str, ...] = ("cloud", "--help")
+_WHOAMI_COMMAND = ("whoami", "--format", "json")
 _KNOWN_STOP_COMMANDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {"stop": ("cloud", "stop"), "cancel": ("cloud", "cancel")}
 )
@@ -1047,13 +1048,19 @@ def _terminate_process(proc: subprocess.Popen[bytes]) -> None:
 
 
 def _run_cli(config: GrokCliLifecycleConfig, args: Sequence[str]) -> _CliResult:
+    signin = tuple(args) == _WHOAMI_COMMAND
+    env = (
+        {"PATH": "/usr/bin:/bin", "HOME": str(config.home), "GROK_HOME": config.extra_env["GROK_HOME"]}
+        if signin else build_child_env(config)
+    )
     try:
         proc = subprocess.Popen(
             [config.cli_binary, *args],
+            cwd=config.home if signin else None,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env=build_child_env(config),
+            env=env,
             close_fds=True,
             start_new_session=True,
         )
@@ -1486,6 +1493,23 @@ class GrokCliLifecycle:
         grok_home = self._config.extra_env.get("GROK_HOME")
         key = measure_profile(ChildProfile(self._config.home, grok_home)) if grok_home else None
         return key if type(key) is ProfileKey else None
+
+    def read_signin(self, expected: ProfileKey) -> tuple[int, bytes]:
+        """Return only the sign-in flags for this exact profile. No identity or billing inference."""
+        refused = (1, b"")
+        if self._config.cli_version != "2.0.25" or type(expected) is not ProfileKey or self.profile_key() != expected:
+            return refused
+        config = replace(self._config, max_output_bytes=min(self._config.max_output_bytes, 65536))
+        result = _run_cli(config, _WHOAMI_COMMAND)
+        if not result.ok or self.profile_key() != expected:
+            return refused
+        data = _decode_json_bytes(result.stdout.encode("utf-8"))
+        if isinstance(data, dict):
+            if data.get("status") == "authenticated" and data.get("isAuthenticated") is True:
+                return 0, b'{"status":"authenticated","isAuthenticated":true}'
+            if data.get("status") == "unauthenticated" and data.get("isAuthenticated") is False:
+                return 0, b'{"status":"unauthenticated","isAuthenticated":false}'
+        return refused
 
     def register_run(self, bound: BoundRun) -> None:
         if not isinstance(bound, BoundRun):
