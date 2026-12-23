@@ -1223,7 +1223,9 @@ def test_activate_3_no_live_call(
             targets = node.targets if isinstance(node, ast.Assign) else [getattr(node, "target", None)]
             assignments += [(str(path), ast.unparse(t)) for t in targets
                             if isinstance(t, ast.Attribute) and t.attr == "qa_mix"]
-    assert coordinators == [("lib/dispatch/core.py", ["connect", "port", "qa_diff", "qa_targets", "queue"])]
+    assert coordinators == [
+        ("lib/dispatch/core.py", ["connect", "port", "qa_diff", "qa_feature_map", "qa_targets", "queue"]),
+    ]
     assert assignments == [("lib/dispatch/qa.py", "self.qa_mix")]
 
     lab = Lab(tmp_path / "lab", gate="block", runners=("claude-cloud", "cursor-cloud"))
