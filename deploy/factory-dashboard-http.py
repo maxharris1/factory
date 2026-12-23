@@ -3787,7 +3787,7 @@ MAX_SIGNINS = 8
 ATTEMPT_SECONDS = 20 * 60
 SWEEP_SECONDS = 5
 SIGNIN_URLS = {
-    "claude": re.compile(r"https://claude\.com/cai/oauth/authorize(?:\?[A-Za-z0-9._~%&=+-]*)?"),
+    "claude": re.compile(r"https://(?:claude\.com|claude\.ai)/(?:cai/)?oauth/authorize(?:\?[A-Za-z0-9._~%&=+-]*)?"),
     "codex": re.compile(r"https://auth\.openai\.com/codex/device"),
     "cursor": re.compile(
         r"https://(?:www\.)?(?:cursor\.com|authenticator\.cursor\.sh)"

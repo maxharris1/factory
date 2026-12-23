@@ -4720,9 +4720,13 @@ def test_account_signin_poll_answers_only_the_starting_session(signin_client: Cl
 @pytest.mark.parametrize("url,shown", [
     (CLAUDE_URL, CLAUDE_URL),
     ("https://claude.com/cai/oauth/authorize", "https://claude.com/cai/oauth/authorize"),
+    ("https://claude.ai/oauth/authorize?z-3jkM8JPaINxKLgegNEYNlWDI9HkbOC8PIfEd_W5Iksc",
+     "https://claude.ai/oauth/authorize?z-3jkM8JPaINxKLgegNEYNlWDI9HkbOC8PIfEd_W5Iksc"),
     ("https://claude.com.evil.example/cai/oauth/authorize", None),
+    ("https://claude.ai.evil.example/oauth/authorize", None),
     ("https://evil.example/x", None),
     ("https://claude.com/cai/oauth/authorize?next=<script>", None),
+    ("https://claude.ai/oauth/authorize?next=<script>", None),
     ("https://claude.com/cai/oauth/authorize\nhttps://evil.example", None),
     (CODEX_URL, None),
     (["https://claude.com/cai/oauth/authorize"], None),

@@ -17,6 +17,7 @@ CLAUDE_URL = ("https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c25
               "&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback"
               "&scope=user%3Aprofile+user%3Ainference&code_challenge=Zx1-_abc&code_challenge_method=S256"
               "&state=Qm9vX2Zvbw")
+CLAUDE_AI_URL = "https://claude.ai/oauth/authorize?z-3jkM8JPaINxKLgegNEYNlWDI9HkbOC8PIfEd_W5Iksc"
 CODEX_URL = "https://auth.openai.com/codex/device"
 EMAIL = "max@example.com"
 TOKEN = "sk-ant-oat01-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdEf"
@@ -31,6 +32,11 @@ def _hostile(*lines: str) -> bytes:
 
 @pytest.mark.parametrize(("harness", "output", "expected"), [
     ("claude", _hostile("Browser didn't open? Use the url below to sign in:", CLAUDE_URL), Prompt(CLAUDE_URL, None)),
+    ("claude", _hostile(
+        "If the browser didn't open, visit:",
+        f"\x1b]8;;{CLAUDE_AI_URL}\x07\x1b[94m{CLAUDE_AI_URL}\x1b[39m\x1b]8;;\x07",
+        "Paste code here if prompted > ",
+    ), Prompt(CLAUDE_AI_URL, None)),
     ("claude", _hostile(f"\x1b[2m{CLAUDE_URL}\x1b[0m"), Prompt(CLAUDE_URL, None)),
     ("claude", _hostile(f"\x1b]8;;{FOREIGN}\x1b\\{CLAUDE_URL}\x1b]8;;\x1b\\"), Prompt(CLAUDE_URL, None)),
     ("claude", _hostile("Paste code here if prompted >", "ABCD-EFGH"), None),
@@ -43,8 +49,11 @@ def _hostile(*lines: str) -> bytes:
     ("codex", _hostile(CODEX_URL, "abcd-efgh", "ABC-EFGH", "ABCD-EFGHIJ", f"{TOKEN}-ABCD-EFGH"), None),
     ("codex", _hostile(CLAUDE_URL, "ABCD-EFGH"), None),
     ("claude", _hostile(f"{CLAUDE_URL}@evil.example.net", "https://claude.com.evil.example.net/cai/oauth/authorize",
-                        "https://claude.com/cai/oauth/authorize/../../x", "http://claude.com/cai/oauth/authorize",
-                        "https://user@claude.com/cai/oauth/authorize", "https://claude.com:8443/cai/oauth/authorize",
+                        "https://claude.ai.evil.example.net/oauth/authorize",
+                        "https://claude.com/cai/oauth/authorize/../../x", "https://claude.ai/oauth/authorize/../../x",
+                        "http://claude.com/cai/oauth/authorize", "http://claude.ai/oauth/authorize",
+                        "https://user@claude.com/cai/oauth/authorize", "https://user@claude.ai/oauth/authorize",
+                        "https://claude.com:8443/cai/oauth/authorize", "https://claude.ai:8443/oauth/authorize",
                         f"{CLAUDE_URL}#{EMAIL}", f"{CLAUDE_URL}&hint={EMAIL}"), None),
     ("codex", _hostile(f"{CODEX_URL}?next={FOREIGN}", f"{CODEX_URL}/x", "ABCD-EFGH"), None),
     ("claude", b"\xff\xfe" + _hostile(CLAUDE_URL), Prompt(CLAUDE_URL, None)),
