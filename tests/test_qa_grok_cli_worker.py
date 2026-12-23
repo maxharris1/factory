@@ -27,6 +27,8 @@ from lib.qa_runners import AgentInfo, Lane, Launched, LaunchFailed, RunnerOutage
 from lib.qa_runners.grok_cli import (
     FIRST_MISSING_PROOF_ORDER,
     READINESS_REFUSAL_CODES,
+    TRANSPORT_REFUSAL_CODES,
+    TRANSPORT_STATES,
     BillingProof,
     GrokCliTransport,
     OneSendRecoveryProof,
@@ -38,6 +40,7 @@ from lib.qa_runners.grok_cli import (
     ReadinessDecision,
     SavedAttempt,
     ServedProfileProof,
+    TransportStatus,
     UnattendedCancellationProof,
     evaluate_production_readiness,
     evaluate_versioned_contract,
@@ -72,6 +75,7 @@ from lib.qa_runners.grok_cli_lifecycle import (
     AttendedStopReceipt, BoundRun, GrokCliLifecycle, PersistedRunState, RequestedProfile,
 )
 from lib.qa_runners.grok_cli_plan import PROVIDER, CheckoutSpec, ChildProfile, LaunchPlan, PinRequest, Refusal
+from lib.qa_runners.grok_cli_qualification import CONTROL_REFUSAL_CODES
 from lib.qa_runners.grok_cli_records import AttemptBinding, DownstreamClaims, TrustedProfile
 from lib.qa_runners.grok_cli_send import GrokCliSender
 from lib.qa_trial_profiles import ExecutionReceipt, environment_fingerprint
@@ -3552,3 +3556,197 @@ def test_trusted_host_runbook_example_runs_offline(tmp_path: Path, monkeypatch: 
     )
     assert (ran.returncode, ran.stdout) == (0, "worker exit status: 0\n"), ran.stderr
     assert "run_trusted_qa_worker" in example and not re.search(r"/Users/|/home/|@|personal-", section)
+
+
+_REST_STATUS = ("cursor-api-v1", "cursor-api-v1")
+_CLI_STATUS = ("grok-cli", "grok-cli-1.4.0")
+_ROLLED_BACK = ("rolled-back", "trusted-opt-in", "opt-in-disabled")
+_READY_STATUS = ("ready", None, None)
+
+
+def _diagnosis(status: TransportStatus) -> tuple[str, str | None, str | None]:
+    assert status.transport == "grok-cli"
+    return status.state, status.first_missing_proof, status.refusal_code
+
+
+def test_cursor_cloud_diagnostics_transport_status_invariants() -> None:
+    assert CONTROL_REFUSAL_CODES | READINESS_REFUSAL_CODES <= TRANSPORT_REFUSAL_CODES
+    assert TRANSPORT_STATES == {"metered-disabled", "rolled-back", "refused", "ready"}
+    for fields in (
+        (*_REST_STATUS, "ready"), (*_REST_STATUS, "metered-disabled"), (*_CLI_STATUS, "ready"),
+        (*_CLI_STATUS, *_ROLLED_BACK), ("grok-cli", "grok-cli-unknown", *_ROLLED_BACK),
+        *((*_CLI_STATUS, "refused", FIRST_MISSING_PROOF_ORDER[0], code)
+          for code in TRANSPORT_REFUSAL_CODES - {"opt-in-disabled"}),
+        *((*_CLI_STATUS, "refused", step, "missing-proof") for step in FIRST_MISSING_PROOF_ORDER),
+    ):
+        TransportStatus(*fields)
+
+    marker = "PRIVATE_MARKER_7526"
+    subclass = type("Label", (str,), {})
+    invalid: Any
+    for invalid in (
+        (marker, "cursor-api-v1", "ready"), ("cursor-api-v1", marker, "ready"), (*_REST_STATUS, marker),
+        (*_REST_STATUS, "rolled-back"), (*_REST_STATUS, "metered-disabled", "cli-contract", "contract-unverified"),
+        (*_CLI_STATUS, "metered-disabled"), (*_CLI_STATUS, marker), ("grok-cli", "grok-cli-unknown", "ready"),
+        ("grok-cli", f"grok-cli-/{marker}", "ready"), ("grok-cli", f"grok-cli-token-{marker}", "ready"),
+        ("grok-cli", f"grok-cli-xai-{marker}{'a' * 20}", "ready"), ("grok-cli", "1.4.0", "ready"),
+        (*_CLI_STATUS, "ready", "cli-contract", "contract-unverified"), (*_CLI_STATUS, "refused"),
+        (*_CLI_STATUS, "refused", marker, "missing-proof"), (*_CLI_STATUS, "refused", "cli-contract", marker),
+        (*_CLI_STATUS, "refused", "trusted-opt-in", "opt-in-disabled"),
+        (*_CLI_STATUS, "rolled-back", "cli-contract", "contract-unverified"),
+        (subclass("grok-cli"), "grok-cli-1.4.0", "ready"), ("grok-cli", subclass("grok-cli-1.4.0"), "ready"),
+        (*_CLI_STATUS, subclass("ready")), ([marker], "grok-cli-1.4.0", "ready"), (*_CLI_STATUS, [marker]),
+        (*_CLI_STATUS, "refused", [marker], "missing-proof"), (*_CLI_STATUS, "refused", "cli-contract", [marker]),
+    ):
+        with pytest.raises(ValueError, match="^a transport status holds ") as info:
+            TransportStatus(*invalid)
+        assert marker not in str(info.value)
+
+
+@pytest.mark.parametrize(("gate", "remove", "code"), _REMOVALS, ids=[gate for gate, _, _ in _REMOVALS])
+def test_cursor_cloud_diagnostics_status_matches_removal_matrix(
+    ready: Any, cloud_worker: _CloudWorker, gate: str, remove: Any, code: str
+) -> None:
+    lane, opt_in = ready()
+    refused_lane, refused = remove(lane, opt_in)
+    expected = _ROLLED_BACK if code == "opt-in-disabled" else ("refused", gate, code)
+    runner = cloud_worker.runner(refused)
+    assert _diagnosis(runner.transport_status(refused_lane)) == expected
+    assert _diagnosis(runner.transport_status()) == (_READY_STATUS if gate == "explicit-grok-pin" else expected)
+    with pytest.raises(RunnerOutage, match=f"^grok-transport-{code}$"):
+        runner.launch(refused_lane)
+    assert _diagnosis(runner.transport_status()) == expected
+    assert _cli_calls(cloud_worker.cli) == (0, 0, 0) and _receipts(cloud_worker.cli_root) == []
+
+
+def test_cursor_cloud_diagnostics_status_follows_the_worker(ready: Any, host: _TrustedHost) -> None:
+    lane, opt_in = ready()
+    worker = host.worker
+    for plain in (
+        qa_runners.create_for_host("cursor-cloud", MachinesConfig(), None), cursor_cloud.create_for_worker(),
+        host.plain(),
+    ):
+        assert isinstance(plain, CursorCloudRunner)
+        for named in (None, lane):
+            assert plain.transport_status(named) == TransportStatus(*_REST_STATUS, "metered-disabled")
+    assert CursorCloudRunner().transport_status() == TransportStatus(*_REST_STATUS, "ready")
+
+    runner = host.trusted(opt_in)
+    for named in (None, lane):
+        assert runner.transport_status(named) == TransportStatus("grok-cli", f"grok-cli-{opt_in.cli_version}", "ready")
+    assert _cli_calls(worker.cli) == (0, 0, 0) and _receipts(worker.cli_root) == []
+
+    for refused, expected in (
+        (_PILOT_AUDIT, ("trusted-opt-in", "pilot-pass-only")),
+        (replace(opt_in, proof_bundle=ProductionProofBundle(pilot_report=_PILOT_AUDIT)), (_BILLING, "pilot-pass-only")),
+        (_with_2_0_25_help(opt_in, _clap_help()), ("cli-contract", "contract-unverified")),
+        (_with_proof(opt_in, "private_collection", recorded_at=NOW - _BOUND_MAX_AGE - 1), (_COLLECTION, "stale-proof")),
+        (replace(opt_in, candidates=()), (_PROTECTION, "no-candidates")),
+        (replace(opt_in, approved_models=frozenset()), ("explicit-grok-pin", "missing-pin")),
+    ):
+        assert _diagnosis(worker.runner(refused).transport_status()) == ("refused", *expected)
+
+    worker.cli.configure({"help": _send_help(_LEGACY_MESSAGE_ROW), "stdout": json.dumps(_CLOUD_REPLY)})
+    with pytest.raises(RunnerOutage, match="^grok-send-private-delivery-unavailable$"):
+        runner.launch(lane)
+    assert _diagnosis(runner.transport_status()) == ("refused", "cli-contract", "contract-incompatible")
+    runner = worker.runner(opt_in)
+    launched = _hold(worker, lambda: runner.launch(lane), lambda: setattr(worker, "state", AccountState(paused=True)))
+    assert str(launched.exception()) == "grok-transport-paused"
+    assert _diagnosis(runner.transport_status()) == ("refused", _PROTECTION, "paused")
+    worker.state = AccountState()
+    assert runner.launch(lane).adopted is False
+    assert _diagnosis(runner.transport_status()) == _READY_STATUS
+
+    for value in ("off", None):
+        worker.switch(value)
+        rolled_back = worker.runner(opt_in)
+        assert _diagnosis(rolled_back.transport_status(lane)) == _ROLLED_BACK
+        assert rolled_back.launch(lane).adopted is True
+        assert _diagnosis(rolled_back.transport_status()) == _ROLLED_BACK
+
+
+def test_cursor_cloud_diagnostics_distinguishes_rest_and_cli_runs(ready: Any, cloud_worker: _CloudWorker) -> None:
+    lane, opt_in = ready()
+    agent = cloud_worker.runner(opt_in).launch(lane).agent_id
+    row = _item(agent, ACCOUNT, "running", machine="worker-1", cli_version="1.4.0")
+    cloud_worker.use_lifecycle({"get": _j(row), "list": _j(_page([row]))})
+    cloud_worker.lifecycle.observe_run(agent)
+    runner = cloud_worker.runner(opt_in)
+    machine = "0e477120-dca1-11f1-8120-06b44be262b7"
+    env: dict[str, object] = {"id": machine}
+
+    def rest(_self: object, method: str, path: str, **_kwargs: object) -> dict[str, object]:
+        assert (method, path) == ("GET", "/v1/agents/bc-legacy")
+        return {"env": env}
+
+    cloud_worker.patch.setattr(CursorCloudRunner, "_request", rest)
+    assert runner.describe("bc-legacy") == AgentInfo(machine, "cursor-api-v1")
+    assert runner.describe(agent) == AgentInfo("worker-1", "grok-cli-1.4.0")
+    for private in ("token-abc", "/Users/someone/checkout", f"xai-{'a' * 20}", "a" * 65, "line\nbreak", "", 7):
+        env["id"] = private
+        assert runner.describe("bc-legacy") == AgentInfo("unknown", "cursor-api-v1")
+
+    unsafe = AgentInfo("a b", "grok-cli-token-abc")
+    cloud_worker.patch.setattr(cloud_worker.lifecycle, "describe", lambda _agent: unsafe)
+    assert runner.describe(agent) == AgentInfo("unknown", "grok-cli-unknown")
+    for version in ("token-abc", machine, "/Users/someone/grok", None):
+        private_version = cloud_worker.runner(replace(opt_in, cli_version=version))
+        assert private_version.transport_status().version == "grok-cli-unknown"
+        assert private_version._personal_cli.describe("bc-unsaved") == AgentInfo("unknown", "grok-cli-unknown")
+
+    [state] = (cloud_worker.cli_root / "runs").glob("*.json")
+    state.write_text("{", encoding="utf-8")
+    with pytest.raises(RunnerOutage, match="^grok-cli state: malformed$"):
+        runner.describe(agent)
+
+
+def test_cursor_cloud_diagnostics_ping_refusals_and_redaction(ready: Any, cloud_worker: _CloudWorker) -> None:
+    lane, opt_in = ready()
+    [candidate] = opt_in.candidates
+    private = (
+        lane.brief, str(opt_in.checkout.checkout_dir), str(candidate.profile.home), str(candidate.profile.grok_home),
+        "login-7439", "test-cursor-key", "read message from stdin", _PILOT_MARKER,
+    )
+    rendered: list[object] = []
+
+    def refused(runner: CursorCloudRunner, act: Callable[[], object], token: str) -> TransportStatus:
+        with pytest.raises(RunnerOutage, match=f"^grok-transport-{token}$") as info:
+            act()
+        status = runner.transport_status()
+        unsaved = runner._personal_cli.describe("bc-unsaved")
+        rendered.extend((info.value, status, runner.transport_status(lane), unsaved))
+        return status
+
+    cloud_worker.patch.setattr(subprocess, "Popen", _POPEN_WITHOUT_SENDER_GUARD)
+    for changed, step, code in (
+        (_PILOT_AUDIT, "trusted-opt-in", "pilot-pass-only"),
+        (replace(opt_in, approved_models=frozenset()), "explicit-grok-pin", "missing-pin"),
+        (replace(opt_in, operator_pin=PinRequest("auto")), "explicit-grok-pin", "auto"),
+        (_with_2_0_25_help(opt_in, _clap_help()), "cli-contract", "contract-unverified"),
+    ):
+        runner = cloud_worker.runner(changed)
+        assert _diagnosis(refused(runner, runner.ping, code)) == ("refused", step, code)
+    bare = GrokCliTransport(opt_in, cloud_worker.sender, clock=lambda: NOW)
+    with pytest.raises(LaunchFailed, match="^grok-transport-stop-unconfigured$"):
+        bare.ping()
+    assert _diagnosis(bare.transport_status()) == ("refused", _CANCEL, "stop-unconfigured")
+
+    offered = cloud_worker.lifecycle.probe_capabilities()
+    live = {"capabilities": replace(offered, stop_command=None)}
+    cloud_worker.patch.setattr(cloud_worker.lifecycle, "probe_capabilities", lambda: live["capabilities"])
+    mismatched = ("refused", _BILLING, "scope-mismatch")
+    for changed, before_ping in ((opt_in, _READY_STATUS), (_with_proof(opt_in, "billing", head="other"), mismatched)):
+        runner = cloud_worker.runner(changed)
+        if before_ping == mismatched:
+            assert _diagnosis(refused(runner, lambda: runner.launch(lane), "scope-mismatch")) == mismatched
+        live["capabilities"] = replace(offered, stop_command=None)
+        status = refused(runner, runner.ping, "ping-refused: missing-remote-stop-command")
+        assert _diagnosis(status) == ("refused", _CANCEL, "ping-refused")
+        live["capabilities"] = offered
+        assert runner.ping() == f"grok-cli-{opt_in.cli_version}"
+        assert _diagnosis(runner.transport_status()) == before_ping
+
+    for value in rendered:
+        text = f"{value!r} {value}"
+        assert [marker for marker in private if marker in text] == [], text

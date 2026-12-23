@@ -48,7 +48,7 @@ from lib.qa_runners.pool import AccountStateReader
 from lib.redact import redact
 
 if TYPE_CHECKING:
-    from lib.qa_runners.grok_cli import GrokCliTransport, PersonalCliSource, ProductionOptIn
+    from lib.qa_runners.grok_cli import GrokCliTransport, PersonalCliSource, ProductionOptIn, TransportStatus
     from lib.qa_runners.grok_cli_accounts import ProfileKey
 
 RUNNER_NAME = "cursor-cloud"
@@ -87,6 +87,8 @@ _REPO_PATTERN = re.compile(r"\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z")
 _BASE_REF_PATTERN = re.compile(r"\A[A-Za-z0-9._/-]{1,128}\Z")
 _MODEL_PARAM_PATTERN = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
 _AGENT_ID_PATTERN = re.compile(r"\Abc-[A-Za-z0-9-]+\Z")
+# redact masks a UUID as an opaque token, but Cursor names its environments with one.
+_ENV_ID_PATTERN = re.compile(r"\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 _RUN_ID_PATTERN = re.compile(r"\Arun-[A-Za-z0-9-]+\Z")
 _ALIVE_RUN_STATUSES = frozenset({"CREATING", "RUNNING", "WAITING_FOR_BACKGROUND_WORK"})
 _ENDED_RUN_STATUSES = frozenset({"FINISHED", "ERROR", "CANCELLED", "EXPIRED"})
@@ -797,6 +799,15 @@ class CursorCloudRunner:
         cli = self._personal_cli
         return cli if cli is not None and cli.owns(agent_id) else None
 
+    def transport_status(self, lane: Lane | None = None) -> TransportStatus:
+        """Name the transport for new launches and the first proof it lacks, without sending or private text."""
+        if self._personal_cli is not None:
+            return self._personal_cli.transport_status(lane)
+        from lib.qa_runners.grok_cli import TransportStatus
+
+        state = "ready" if self._allow_new_api_launches else "metered-disabled"
+        return TransportStatus(API_VERSION, API_VERSION, state)
+
     def ping(self) -> str:
         if self._personal_cli is not None:
             return _refusal_as_outage(self._personal_cli.ping)
@@ -950,9 +961,13 @@ class CursorCloudRunner:
             agent = self._agent(agent_id)
         except LaunchError:
             return AgentInfo("unknown", API_VERSION)
+        from lib.qa_runners.grok_cli import publishable_label
+
         env = agent.get("env")
         machine = env.get("id") if isinstance(env, dict) else None
-        return AgentInfo(machine if isinstance(machine, str) and machine else "unknown", API_VERSION)
+        if not (isinstance(machine, str) and _ENV_ID_PATTERN.fullmatch(machine)):
+            machine = publishable_label(machine)
+        return AgentInfo(machine, API_VERSION)
 
     def activity(self, agent_id: str) -> list[ActivityEntry]:
         if self._owner(agent_id) is not None:

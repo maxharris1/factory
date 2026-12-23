@@ -249,6 +249,13 @@ Cancelling an open lane looks up its earlier launch and never sends one. Follow 
 Keep the CLI and REST work roots separate. The [worker tests](../tests/test_qa_grok_cli_worker.py)
 cover each missing proof, rollback, cancellation and old REST receipts.
 
+`CursorCloudRunner.transport_status()` names the transport for new launches, its
+state and the first missing proof, using only [fixed codes](../lib/qa_runners/grok_cli.py)
+and a redacted CLI version. The state is `metered-disabled`, `rolled-back`, `refused`
+or `ready`. Pass a lane to repeat its launch checks without sending. Without one it
+returns the last refusal or a check of the opt-in alone, so `ready` there does not
+clear any particular lane.
+
 To check the rollout without starting work, record the worker cutover time in
 Unix seconds. Bind that number to `:DEPLOY_TS` on a read-only SQLite snapshot.
 Expect zero new accepted Cursor launches. Adoption can update `started_at`

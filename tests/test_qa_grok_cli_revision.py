@@ -318,19 +318,21 @@ def _move_branch(rig, live):
 
 
 @pytest.mark.parametrize(
-    ("change", "code"),
+    ("change", "code", "step"),
     [
-        pytest.param(_revoke, "qualification-revoked", id="revoked"),
-        pytest.param(_expire, "qualification-expired", id="expired"),
-        pytest.param(_lose_protection, "spend-unprotected", id="subscription-protection-lost"),
-        pytest.param(_exhaust, "exhausted", id="quota-exhausted"),
-        pytest.param(_change_login, "qualification-scope-mismatch", id="login-changed"),
-        pytest.param(_commit_newer, "checkout-mismatched", id="checkout-moved"),
-        pytest.param(_move_branch, "plan-drift", id="branch-changed"),
-        pytest.param(None, None, id="unchanged"),
+        pytest.param(_revoke, "qualification-revoked", "settled-zero-paid-billing", id="revoked"),
+        pytest.param(_expire, "qualification-expired", "settled-zero-paid-billing", id="expired"),
+        pytest.param(
+            _lose_protection, "spend-unprotected", "included-only-protection", id="subscription-protection-lost"
+        ),
+        pytest.param(_exhaust, "exhausted", "included-only-protection", id="quota-exhausted"),
+        pytest.param(_change_login, "qualification-scope-mismatch", "settled-zero-paid-billing", id="login-changed"),
+        pytest.param(_commit_newer, "checkout-mismatched", "revision-and-environment", id="checkout-moved"),
+        pytest.param(_move_branch, "plan-drift", "included-only-protection", id="branch-changed"),
+        pytest.param(None, None, None, id="unchanged"),
     ],
 )
-def test_changed_state_at_submission_prevents_send(rig, change, code):
+def test_changed_state_at_submission_prevents_send(rig, change, code, step):
     live = {"now": NOW, "state": AccountState()}
     ticks = []
 
@@ -351,6 +353,8 @@ def test_changed_state_at_submission_prevents_send(rig, change, code):
         with pytest.raises(LaunchFailed, match=f"^grok-transport-{code}$") as info:
             transport.launch(rig.lane_b)
         assert not submission_uncertain(info.value)
+        status = transport.transport_status()
+        assert (status.first_missing_proof, status.refusal_code) == (step, code)
         assert rig.cli.invocations() == [] and _receipts(rig.work_root) == []
     assert ticks[0] == (0, 0, 0) and set(ticks[1:]) == {(1, 1, 0)}
 
