@@ -458,8 +458,10 @@ def test_accounts_venue_ui_focus_preserves_repo_qa_survives_routing_tab_and_keep
         ["focused", "data-vn-role-input"],
         ["type", "25"],
         ["focused", "data-vn-role-input"],
-        # P1 #4: Concurrent poll while dirty must NOT overwrite expect version (1) with 2.
+        # P1 #4: Concurrent poll while dirty must NOT overwrite expect version (1) with 2,
+        # and must preserve active input focus across the background poll redraw.
         ["poll", concurrent_snap],
+        ["focused", "data-vn-role-input"],
         ["press", ["data-op", "venue-save"]],
     ]
     out = run_harness(
@@ -481,9 +483,9 @@ def test_accounts_venue_ui_focus_preserves_repo_qa_survives_routing_tab_and_keep
     venue_html = routing_html.split('id="mc-venue"', 1)[1]
     assert "re-form" not in venue_html
 
-    # Focus stayed on plan input across all three keystrokes.
+    # Focus stayed on plan input across all three keystrokes AND across the concurrent poll.
     focused_steps = [step["focused"] for step in out["steps"] if "focused" in step]
-    assert focused_steps == [["input", "plan"], ["input", "plan"], ["input", "plan"]]
+    assert focused_steps == [["input", "plan"], ["input", "plan"], ["input", "plan"], ["input", "plan"]]
 
     posts = [step["post"] for step in out["steps"] if "post" in step]
     save_posts = [p for p in posts if p.get("target") == "venue" and p.get("op") == "save"]
