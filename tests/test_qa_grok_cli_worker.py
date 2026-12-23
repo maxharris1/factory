@@ -3588,7 +3588,7 @@ def test_cursor_cloud_diagnostics_transport_status_invariants() -> None:
         (marker, "cursor-api-v1", "ready"), ("cursor-api-v1", marker, "ready"), (*_REST_STATUS, marker),
         (*_REST_STATUS, "rolled-back"), (*_REST_STATUS, "metered-disabled", "cli-contract", "contract-unverified"),
         (*_CLI_STATUS, "metered-disabled"), (*_CLI_STATUS, marker), ("grok-cli", "grok-cli-unknown", "ready"),
-        ("grok-cli", f"grok-cli-/{marker}", "ready"), ("grok-cli", f"grok-cli-token-{marker}", "ready"),
+        ("grok-cli", "grok-cli-login-7439", "ready"), ("grok-cli", f"grok-cli-/{marker}", "ready"), ("grok-cli", f"grok-cli-token-{marker}", "ready"),
         ("grok-cli", f"grok-cli-xai-{marker}{'a' * 20}", "ready"), ("grok-cli", "1.4.0", "ready"),
         (*_CLI_STATUS, "ready", "cli-contract", "contract-unverified"), (*_CLI_STATUS, "refused"),
         (*_CLI_STATUS, "refused", marker, "missing-proof"), (*_CLI_STATUS, "refused", "cli-contract", marker),
@@ -3690,7 +3690,7 @@ def test_cursor_cloud_diagnostics_distinguishes_rest_and_cli_runs(ready: Any, cl
     unsafe = AgentInfo("a b", "grok-cli-token-abc")
     cloud_worker.patch.setattr(cloud_worker.lifecycle, "describe", lambda _agent: unsafe)
     assert runner.describe(agent) == AgentInfo("unknown", "grok-cli-unknown")
-    for version in ("token-abc", machine, "/Users/someone/grok", None):
+    for version in ("login-7439", "1.4", "1.4.0+login-7439", "token-abc", machine, "/Users/someone/grok", None):
         private_version = cloud_worker.runner(replace(opt_in, cli_version=version))
         assert private_version.transport_status().version == "grok-cli-unknown"
         assert private_version._personal_cli.describe("bc-unsaved") == AgentInfo("unknown", "grok-cli-unknown")
@@ -3699,6 +3699,73 @@ def test_cursor_cloud_diagnostics_distinguishes_rest_and_cli_runs(ready: Any, cl
     state.write_text("{", encoding="utf-8")
     with pytest.raises(RunnerOutage, match="^grok-cli state: malformed$"):
         runner.describe(agent)
+
+
+@pytest.mark.parametrize(
+    ("observed", "published"),
+    [("login-7439", "unknown"), ("1.4", "unknown"), ("1.4.0", "1.4.0"), ("2.0.26-rc.1", "2.0.26-rc.1")],
+)
+def test_cursor_cloud_diagnostics_publishes_only_release_versions(
+    ready: Any, cloud_worker: _CloudWorker, observed: str, published: str
+) -> None:
+    lane, opt_in = ready()
+    agent = cloud_worker.runner(opt_in).launch(lane).agent_id
+    row = _item(agent, ACCOUNT, "running", machine="worker-1", cli_version=observed)
+    cloud_worker.use_lifecycle({"get": _j(row), "list": _j(_page([row]))})
+    cloud_worker.lifecycle.observe_run(agent)
+    assert cloud_worker.runner(opt_in).describe(agent) == AgentInfo("worker-1", f"grok-cli-{published}")
+    configured = cloud_worker.runner(replace(opt_in, cli_version=observed)).transport_status()
+    assert configured.version == f"grok-cli-{published}"
+
+
+@pytest.mark.parametrize(
+    ("mutate", "step", "code"),
+    [
+        pytest.param(lambda o: _with_proof(o, "billing", paid_credit_debit=1), _BILLING, "billing-not-settled-zero",
+                     id="debit"),
+        pytest.param(lambda o: _without_proof("private_collection")(None, _with_proof(o, "billing", paid_credit_debit=1))[1],
+                     _BILLING, "billing-not-settled-zero", id="debit-before-missing-collection"),
+        pytest.param(lambda o: _with_proof(o, "billing", head="other"), _BILLING, "scope-mismatch", id="other-head"),
+        pytest.param(lambda o: _with_proof(o, "billing", account="other"), _BILLING, "scope-mismatch", id="other-account"),
+        pytest.param(lambda o: _with_proof(o, "billing", attempt_id="attempt-2"), _BILLING, "scope-mismatch",
+                     id="other-attempt"),
+        pytest.param(lambda o: _with_receipt(o, model="grok-4.6"), _SERVED, "profile-not-qualified", id="other-model"),
+        pytest.param(lambda o: _with_digests(o, "a" * 64, "b" * 64), _COLLECTION, "collection-unverified", id="archive"),
+        pytest.param(lambda o: _with_proof(o, "one_send_recovery", duplicate_send=True), _RECOVERY, "recovery-unverified",
+                     id="duplicate-send"),
+        pytest.param(lambda o: _with_listing(o, truncated=True), _RECOVERY, "absence-unproved", id="listing"),
+        pytest.param(lambda o: _with_proof(o, "unattended_cancellation", attended_only=True), _CANCEL,
+                     "cancellation-unverified", id="attended-stop"),
+        pytest.param(lambda o: _with_account_proof(paid_credits_blocked=False)(None, o)[1], _PROTECTION,
+                     "spend-unprotected", id="unprotected-account"),
+        pytest.param(lambda o: replace(o, checkout=replace(o.checkout, head="HEAD")), _REVISION, "invalid-checkout",
+                     id="unpinned-checkout"),
+    ],
+)
+def test_cursor_cloud_diagnostics_opt_in_check_finds_what_refuses_every_lane(
+    ready: Any, cloud_worker: _CloudWorker, mutate: Any, step: str, code: str
+) -> None:
+    lane, opt_in = ready()
+    runner = cloud_worker.runner(mutate(opt_in))
+    assert _diagnosis(runner.transport_status()) == ("refused", step, code)
+    assert _cli_calls(cloud_worker.cli) == (0, 0, 0)
+    assert _diagnosis(runner.transport_status(lane)) == ("refused", step, code)
+    with pytest.raises(RunnerOutage, match=f"^grok-transport-{code}$"):
+        runner.launch(lane)
+
+
+@pytest.mark.parametrize("model_params", [(), _PINNED_PARAMS], ids=["bare-pin", "pinned-params"])
+def test_cursor_cloud_diagnostics_opt_in_check_allows_any_lane_it_can_serve(
+    ready: Any, cloud_worker: _CloudWorker, model_params: Any
+) -> None:
+    lane, opt_in = ready(model_params=model_params)
+    [candidate] = opt_in.candidates
+    unusable = replace(candidate, proof={**candidate.proof, "paid_credits_blocked": False})
+    runner = cloud_worker.runner(replace(
+        opt_in, approved_models=opt_in.approved_models | {"grok-4.6"}, candidates=(unusable, candidate),
+    ))
+    assert _diagnosis(runner.transport_status()) == _READY_STATUS
+    assert _diagnosis(cloud_worker.runner(opt_in).transport_status(lane)) == _READY_STATUS
 
 
 def test_cursor_cloud_diagnostics_ping_refusals_and_redaction(ready: Any, cloud_worker: _CloudWorker) -> None:

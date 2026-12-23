@@ -332,6 +332,22 @@ def _bind_one(
     return BoundCandidate(replace(candidate, proof=snapshot), key, bindings[0].login, digest, observed_at)
 
 
+def eligible_models(candidate: object, models: Sequence[str], now: float) -> tuple[str, ...] | Refusal:
+    """Return the models the candidate's own proof includes, without reading its profile, login or account state."""
+    if not isinstance(candidate, Candidate) or not _valid_account(candidate.account):
+        return Refusal("invalid-candidate")
+    target = LaunchTarget("", "", "", "", candidate.account, "", frozenset(models))
+    try:
+        proof = _proof_issue(candidate.proof, target, now)
+    except OverflowError:
+        return Refusal("stale")
+    if isinstance(proof, Refusal):
+        return proof
+    issues = {model: _pin_issue(PinRequest(model), proof.listing_by_name, target) for model in models}
+    eligible = tuple(model for model, issue in issues.items() if not isinstance(issue, Refusal))
+    return eligible or next((issue for issue in issues.values() if isinstance(issue, Refusal)), Refusal("missing-pin"))
+
+
 def bind(
     candidates: Sequence[Candidate],
     request: PinRequest,

@@ -455,14 +455,14 @@ def capability_matrix(help: HelpFixtures) -> CapabilityMatrix | None:
     )
 
 
-def _valid_cli_version(version: object) -> bool:
+def valid_cli_version(version: object) -> bool:
     if type(version) is not str or len(version) > 64 or _CLI_VERSION_RE.fullmatch(version) is None:
         return False
     return not (set(re.split(r"[^a-z0-9]+", version.lower())) & _UNRESOLVED_SEGMENTS)
 
 
 def _version_matches(version: object, help_version: str, help_version_valid: bool) -> bool:
-    return help_version_valid and _valid_cli_version(version) and version == help_version
+    return help_version_valid and valid_cli_version(version) and version == help_version
 
 
 def verify_capability_evidence(
@@ -479,7 +479,7 @@ def verify_capability_evidence(
         reasons.add("ambiguous-help")
 
     help_version = help.cli_version
-    help_version_valid = _valid_cli_version(help_version)
+    help_version_valid = valid_cli_version(help_version)
     is_pinned = help_version_valid and help_version == PINNED_CLI_VERSION
     if not help_version_valid:
         reasons.add("unverified-release")

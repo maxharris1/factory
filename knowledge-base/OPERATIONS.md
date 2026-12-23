@@ -253,8 +253,10 @@ cover each missing proof, rollback, cancellation and old REST receipts.
 state and the first missing proof, using only [fixed codes](../lib/qa_runners/grok_cli.py)
 and a redacted CLI version. The state is `metered-disabled`, `rolled-back`, `refused`
 or `ready`. Pass a lane to repeat its launch checks without sending. Without one it
-returns the last refusal or a check of the opt-in alone, so `ready` there does not
-clear any particular lane.
+returns the last refusal or a check of the opt-in and control record alone, so `ready`
+there does not clear any particular lane. A failed send or duplicate check stays as the
+last refusal at `one-send-recovery` until that lane's run is found or a new send succeeds.
+Neither form looks for an earlier submission of a lane.
 
 To check the rollout without starting work, record the worker cutover time in
 Unix seconds. Bind that number to `:DEPLOY_TS` on a read-only SQLite snapshot.

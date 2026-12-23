@@ -416,21 +416,22 @@ def _date_subscription(rig, _name, when):
 
 @pytest.mark.parametrize("age", [_BOUND_MAX_AGE, _BOUND_MAX_AGE - 1], ids=["goes-stale", "still-fresh"])
 @pytest.mark.parametrize(
-    ("date", "name", "code"),
+    ("date", "name", "code", "step"),
     [
         *(
-            pytest.param(_date_control, slot, "control-proof-refused", id=slot)
-            for slot in (
-                "billing", "served_profile", "receipt", "private_collection", "one_send_recovery",
-                "unattended_cancellation",
+            pytest.param(_date_control, slot, "control-proof-refused", step, id=slot)
+            for slot, step in (
+                ("billing", "settled-zero-paid-billing"), ("served_profile", "served-grok-profile"),
+                ("receipt", "served-grok-profile"), ("private_collection", "private-collection"),
+                ("one_send_recovery", "one-send-recovery"), ("unattended_cancellation", "unattended-cancellation"),
             )
         ),
-        pytest.param(_date_login, "logins", "stale-binding", id="login"),
-        pytest.param(_date_login, "bindings", "stale-binding", id="login-binding"),
-        pytest.param(_date_subscription, None, "qualification-expired", id="subscription"),
+        pytest.param(_date_login, "logins", "stale-binding", "included-only-protection", id="login"),
+        pytest.param(_date_login, "bindings", "stale-binding", "included-only-protection", id="login-binding"),
+        pytest.param(_date_subscription, None, "qualification-expired", "included-only-protection", id="subscription"),
     ],
 )
-def test_evidence_going_stale_during_the_authority_read_prevents_send(rig, monkeypatch, date, name, code, age):
+def test_evidence_going_stale_during_the_authority_read_prevents_send(rig, monkeypatch, date, name, code, step, age):
     live, reads = {"now": NOW}, []
     monkeypatch.setattr(time, "time", lambda: live["now"])
 
@@ -451,6 +452,10 @@ def test_evidence_going_stale_during_the_authority_read_prevents_send(rig, monke
             transport.launch(rig.lane_b)
         assert not submission_uncertain(info.value)
         assert rig.cli.invocations() == [] and _receipts(rig.work_root) == []
+        status = transport.transport_status()
+        assert (status.state, status.first_missing_proof, status.refusal_code) == ("refused", step, code)
+        assert transport.transport_status(rig.lane_b).first_missing_proof == step
+        del reads[2:]
     assert reads == [NOW, NOW] and live["now"] == NOW + 1
     fresh_check = evaluate_revision(
         rig.lane_b, rig.opt_b, now=live["now"], control=rig.record, authority=rig.authority, approval_policy_id=POLICY
@@ -572,6 +577,88 @@ def test_b_duplicate_check_is_its_own_and_survives_restart(rig):
     rig.authority.revoked = False
     assert launch() == adopted
     assert len(rig.cli.invocations()) == 1
+
+
+def _refusal(transport, lane=None):
+    status = transport.transport_status(lane)
+    return status.state, status.first_missing_proof, status.refusal_code
+
+
+_READY = ("ready", None, None)
+
+
+def test_recovery_refusal_stays_until_the_run_is_found(rig):
+    transport = rig.transport(rig.opt_b, rig.control)
+
+    def refuses(error, code, uncertain):
+        with pytest.raises(error, match=f"^grok-send-{code}$") as info:
+            transport.launch(rig.lane_b)
+        assert submission_uncertain(info.value) is uncertain
+        assert _refusal(transport) == ("refused", "one-send-recovery", code)
+
+    assert _refusal(transport) == _READY
+    run_b = _run(rig.lane_b, "run-b")
+    rig.configure(list_pages=_listing(run_b))
+    refuses(RunnerOutage, "duplicate-listed", True)
+    assert rig.cli.invocations() == []
+    rig.configure(list_pages=_listing(run_b, {**run_b, "url": None}))
+    refuses(RunnerOutage, "reconcile-ambiguous", True)
+    rig.configure(list_exit=1)
+    refuses(RunnerOutage, "reconcile-list-cli-failed", True)
+    rig.configure(exit_code=1)
+    refuses(RunnerOutage, "cli-failed", True)
+    refuses(RunnerOutage, "submission-unresolved", True)
+    assert len(rig.cli.invocations()) == 1
+
+    rig.configure(list_pages=_listing(run_b), get=json.dumps(run_b))
+    assert transport.reconcile(rig.lane_b).agent_id == "run-b"
+    assert _refusal(transport) == _READY
+
+    [receipt] = _receipts(rig.work_root)
+    saved = json.loads(receipt.read_bytes())
+    receipt.write_text(json.dumps({**saved, "binding": {**saved["binding"], "head": "0" * 40}}))
+    refuses(LaunchFailed, "receipt-binding-mismatch", False)
+    receipt.write_text("{")
+    refuses(RunnerOutage, "receipt-unreadable", True)
+    receipt.write_text(json.dumps(saved))
+    assert transport.launch(rig.lane_b).adopted is True
+    assert _refusal(transport) == _READY
+    assert len(rig.cli.invocations()) == 1
+
+
+def test_adopting_another_lane_keeps_the_recovery_refusal(unpublished):
+    rig = unpublished
+    rig.configure("run-a")
+    assert rig.transport(rig.opt_a).launch(rig.lane_a).agent_id == "run-a"
+    rig.publish()
+    rig.configure(list_pages=_listing(_run(rig.lane_b, "run-b")))
+    transport = rig.transport(rig.opt_b, rig.control)
+    with pytest.raises(RunnerOutage, match="^grok-send-duplicate-listed$"):
+        transport.launch(rig.lane_b)
+    assert transport.recover(rig.lane_a).agent_id == "run-a"
+    assert _refusal(transport) == ("refused", "one-send-recovery", "duplicate-listed")
+    rig.configure()
+    assert transport.launch(rig.lane_b).adopted is False
+    assert _refusal(transport) == _READY
+
+
+@pytest.mark.parametrize(
+    ("changes", "step"),
+    [
+        ({"billing": {"paid_credit_debit": 1}}, "settled-zero-paid-billing"),
+        ({"unattended_cancellation": {"attended_only": True}}, "unattended-cancellation"),
+    ],
+)
+def test_opt_in_check_reads_the_control_record_without_its_authority(rig, monkeypatch, changes, step):
+    bundle = replace(
+        rig.record.bundle, **{slot: replace(getattr(rig.record.bundle, slot), **new) for slot, new in changes.items()}
+    )
+    transport = rig.transport(rig.opt_b, replace(rig.control, record=replace(rig.record, bundle=bundle)))
+    expected = ("refused", step, "control-proof-refused")
+    assert _refusal(transport, rig.lane_b) == expected
+    monkeypatch.setattr(rig.authority, "authorization_for", lambda _id: pytest.fail("read the authority"))
+    assert _refusal(transport) == expected
+    assert _refusal(rig.transport(rig.opt_b, rig.control)) == _READY
 
 
 def test_submission_gate_refuses_what_it_did_not_plan(rig):
