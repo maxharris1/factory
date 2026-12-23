@@ -2465,7 +2465,7 @@ VENUE_POLICIES = (
     "local-only",
 )
 VENUE_OVERRIDES = ("auto", "local", "cloud")
-VENUE_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+VENUE_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 VENUE_TICKET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 VENUE_OP_KEYS = {
     "save": frozenset({"target", "op", "expect", "value"}),
@@ -2495,7 +2495,7 @@ def _venue_roles_fault(raw: object) -> str | None:
 
 
 def _venue_value_fault(value: object) -> str | None:
-    if not isinstance(value, dict):
+    if not isinstance(value, dict) or not value:
         return "bad-shape"
     allowed = {"policy", "roles", "repos", "name"}
     if not set(value) <= allowed:
@@ -2516,7 +2516,7 @@ def _venue_value_fault(value: object) -> str | None:
             return "bad-shape"
         seen: set[str] = set()
         for repo, cfg in repos.items():
-            if not isinstance(repo, str) or VENUE_REPO_RE.fullmatch(repo) is None:
+            if not isinstance(repo, str) or ".." in repo or VENUE_REPO_RE.fullmatch(repo) is None:
                 return "bad-repo"
             key = repo.lower()
             if key in seen:
@@ -4792,7 +4792,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             repo = payload["repo"]
             ticket_id = payload["ticket_id"]
             override = payload["override"]
-            if not isinstance(repo, str) or VENUE_REPO_RE.fullmatch(repo) is None:
+            if not isinstance(repo, str) or ".." in repo or VENUE_REPO_RE.fullmatch(repo) is None:
                 raise ApiError(400, "bad-repo")
             if isinstance(ticket_id, bool) or not isinstance(ticket_id, (str, int)):
                 raise ApiError(400, "bad-ticket")

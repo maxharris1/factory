@@ -918,19 +918,35 @@ def _venue_ssr_html(editor: object) -> str:
         return ""
     ver = editor.get("version")
     policy = editor.get("policy") if isinstance(editor.get("policy"), str) else VENUE_CONFIG["defaultPolicy"]
-    status = f"venue v{ver} · {policy}" if isinstance(ver, int) and not isinstance(ver, bool) else f"defaults · 0% cloud dev · {policy}"
+    saved = _utc(editor.get("saved_at"))
+    base = (
+        f"venue v{ver}"
+        if isinstance(ver, int) and not isinstance(ver, bool)
+        else "defaults · 0% cloud dev"
+    )
+    status = f"{base} · {policy}" + (f" · saved {saved}" if saved else "")
     raw_roles = editor.get("roles") if isinstance(editor.get("roles"), dict) else {}
     items = []
     for role in VENUE_CONFIG["roles"]:
         val = raw_roles.get(role, VENUE_CONFIG["defaults"][role])
         label = "inherit build" if role == "fix" and val is None else f"{val}% cloud"
         items.append(f"<div><dt>{_e(role)}</dt><dd>{_e(label)}</dd></div>")
+    raw_overrides = editor.get("ticket_overrides")
+    overrides = [
+        o for o in raw_overrides
+        if isinstance(o, dict) and isinstance(o.get("repo"), str) and o.get("ticket_id") is not None
+    ] if isinstance(raw_overrides, list) else []
+    ov_html = ""
+    if overrides:
+        joined = ", ".join(f"{o['repo']}#{o['ticket_id']} ({o.get('override', 'auto')})" for o in overrides)
+        ov_html = f'<p class="mc-a-vn-note" data-vn-overrides="{len(overrides)}">{_e("Active ticket overrides: " + joined)}</p>'
     return (
         '<div class="mc-a-vn" id="mc-venue">'
         f'<div class="mc-a-vn-head"><b class="mc-a-vn-title">{_e(VENUE_CONFIG["title"])}</b>'
         f'<span class="mc-a-vn-meta">{_e(status)}</span></div>'
         f'<p class="mc-a-vn-lead">{_e(VENUE_CONFIG["text"]["lead"])}</p>'
         f'<dl class="mc-a-vn-summary">{"".join(items)}</dl>'
+        f"{ov_html}"
         "</div>"
     )
 

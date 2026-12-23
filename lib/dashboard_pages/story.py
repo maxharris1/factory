@@ -189,6 +189,18 @@ STORY_VENUE = {
     "labels": {"auto": "Auto", "local": "Local", "cloud": "Cloud"},
     "queued": "queued (applies within ~2 min)",
     "applied": "venue override saved",
+    "errors": {
+        "not-approver": "Only the approver can change venue overrides.",
+        "no-session": "Your sign-in session expired; sign in again.",
+        "csrf": "Session token did not match; reload and try again.",
+        "not-in-snapshot": "Venue settings were missing from this snapshot.",
+        "bad-repo": "Repository name was rejected.",
+        "bad-ticket": "Ticket id was rejected.",
+        "unknown-override": "Venue override must be auto, local or cloud.",
+        "no-orch-db": "Orchestrator database is unavailable.",
+        "venue-db": "Venue database could not be updated.",
+        "network": "The dashboard server did not answer.",
+    },
 }
 
 _CORE_DETAIL = {"VERBS": VERBS, "HB": HEARTBEAT_TONE, "TRACKERS": TRACKER_NAMES, "KINDS": TICKET_KINDS,

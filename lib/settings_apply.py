@@ -1466,22 +1466,14 @@ class Applier:
             return self._venue_entry(
                 request, now, actor=None, result=REFUSED, error="no-orch-db"
             )
-        if not isinstance(request.repo, str) or not isinstance(request.ticket_id, (str, int)):
-            return self._venue_entry(
-                request,
-                now,
-                actor=self.approver if is_approver(request.actor, self.approver) else "(other)",
-                result=REFUSED,
-                error="bad-repo" if not isinstance(request.repo, str) else "bad-ticket",
-            )
         try:
             outcome = venue_routing.set_ticket_override(
                 self.db,
                 request_id=request.id,
                 actor=request.actor,
                 approver=self.approver,
-                repo=request.repo,
-                ticket_id=request.ticket_id,
+                repo=request.repo,  # type: ignore[arg-type]
+                ticket_id=request.ticket_id,  # type: ignore[arg-type]
                 override=request.override,
                 now=now,
             )
@@ -2118,7 +2110,7 @@ def describe(entry: AuditEntry) -> str:
     subject = entry.device
     if entry.target == "account":
         subject = f"account {entry.account}" + (f"@{entry.device}" if entry.device else "")
-    elif entry.target in ("routing", "intake", "owner", "job", "linear-act", "qa-ruling"):
+    elif entry.target in ("routing", "venue", "intake", "owner", "job", "linear-act", "qa-ruling"):
         subject = entry.target
     text = (f"settings: {entry.id} {entry.result} {subject}.{entry.field} "
             f"{json.dumps(entry.previous)} -> {json.dumps(entry.new)}")

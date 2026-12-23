@@ -92,7 +92,7 @@
 .st-hold-out.ok{color:var(--ok)}
 .st-hold-out.bad{color:var(--bad)}
 @media (max-width:699.98px){
-.st-hold{min-height:44px}
+.st-hold,.st-venue-btn{min-height:44px}
 .st-page .st-dur{margin-left:auto}
 .st-page :is(.st-body,.st-facts){margin-left:0}
 .st-page .st-facts{display:block;word-break:break-word}
@@ -115,3 +115,6 @@
 .st-venue-label{color:var(--muted)}
 .st-venue-opts{display:inline-flex;gap:4px}
 .st-venue-btn[aria-pressed="true"]{border-color:var(--ok);color:var(--ok)}
+.st-venue-out{min-width:0;font:12px/1.5 var(--sans);color:var(--text-2)}
+.st-venue-out.ok{color:var(--ok)}
+.st-venue-out.bad{color:var(--bad)}

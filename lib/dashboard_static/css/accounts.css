@@ -228,3 +228,10 @@
 .mc-a-vn-summary>div{display:flex;gap:6px}
 .mc-a-vn-summary dt{color:var(--muted)}
 .mc-a-vn-summary dd{margin:0;color:var(--text)}
+.mc-a-vn-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
+.mc-a-vn-actions button{min-height:32px;padding:0 12px;border:1px solid var(--line-hi);background:var(--field);color:var(--text);font:12px/1.4 var(--mono);cursor:pointer}
+.mc-a-vn-actions button:disabled{opacity:.6;cursor:not-allowed}
+.mc-a-vn-confirm{display:inline-flex;flex-wrap:wrap;align-items:center;gap:8px;font:12px/1.4 var(--mono);color:var(--text-2)}
+.mc-a-vn-out{font:12px/1.4 var(--mono);color:var(--text-2)}
+.mc-a-vn-out.ok{color:var(--ok)}
+.mc-a-vn-out.bad{color:var(--bad)}
