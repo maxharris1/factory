@@ -1193,7 +1193,7 @@ class SweepingWorker:
 
 def qa_worker_with(monkeypatch: pytest.MonkeyPatch, worker: SweepingWorker) -> None:
     monkeypatch.setattr(qa_command, "_runtime_config", lambda path: None)
-    monkeypatch.setattr(qa_command, "_qa_runtime", lambda path, config, orch=None: worker)
+    monkeypatch.setattr(qa_command, "_qa_runtime", lambda path, config, orch=None, *, personal_cli=None: worker)
 
 
 def test_qa_worker_once_ticks_then_sweeps_the_bucket(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

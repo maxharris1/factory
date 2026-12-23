@@ -60,7 +60,6 @@ KEY_ENV_VAR = "ORCH_QA_CURSOR_API_KEY_ENV"
 DEFAULT_KEY_ENV = "CURSOR_API_KEY"
 WORK_ROOT_ENV = "ORCH_QA_CURSOR_WORK_ROOT"
 DEFAULT_WORK_ROOT = Path("/tmp") / "factory-qa-cursor"
-PERSONAL_CLI_SOURCE: PersonalCliSource | None = None
 API_VERSION = "cursor-api-v1"
 DEFAULT_TIMEOUT_SECONDS = 10.0
 DEFAULT_LAUNCH_TIMEOUT_SECONDS = 30.0
@@ -973,20 +972,22 @@ class CursorCloudRunner:
         return _activity_entries(reply, key)
 
 
-def _create_for_worker(account_states: AccountStateReader | None = None) -> CursorCloudRunner:
+def create_for_worker(
+    account_states: AccountStateReader | None = None, *, personal_cli: PersonalCliSource | None = None
+) -> CursorCloudRunner:
     runner = CursorCloudRunner(allow_new_api_launches=False, account_states=account_states)
-    if PERSONAL_CLI_SOURCE is None:
+    if personal_cli is None:
         return runner
     from lib.qa_runners.grok_cli import load_personal_transport
 
-    transport = load_personal_transport(os.environ, PERSONAL_CLI_SOURCE, bind=runner.subscription_inputs)
+    transport = load_personal_transport(os.environ, personal_cli, bind=runner.subscription_inputs)
     return CursorCloudRunner(
         runner.config, allow_new_api_launches=False, account_states=account_states, personal_cli=transport
     )
 
 
 def _for_host(_machines: object, account_states: AccountStateReader | None = None) -> CursorCloudRunner:
-    return _create_for_worker(account_states)
+    return create_for_worker(account_states)
 
 
-register(RUNNER_NAME, _create_for_worker, accepts_account_states=True, for_host=_for_host)
+register(RUNNER_NAME, create_for_worker, accepts_account_states=True, for_host=_for_host)

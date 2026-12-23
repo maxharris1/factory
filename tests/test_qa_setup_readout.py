@@ -12,7 +12,13 @@ from pathlib import Path
 import pytest
 
 from lib.dispatch.schema import StateSchema
-from lib.qa_cloud import BACKOFF_SECONDS, CIRCUIT_BACKOFF_SECONDS, CIRCUIT_THRESHOLD, _runner_failed
+from lib.qa_cloud import (
+    BACKOFF_SECONDS,
+    CIRCUIT_BACKOFF_SECONDS,
+    CIRCUIT_THRESHOLD,
+    UNRESOLVED_LAUNCH_PAUSE,
+    _runner_failed,
+)
 from lib.qa_lane_progress import LaunchFailureClass, Milestone
 from lib.qa_runners.claude_cloud import BotSshTarget, ClaudeCloudConfig, ClaudeCloudRunner, ProjectSetupFailure
 from lib.qa_setup_readout import (
@@ -67,10 +73,26 @@ def _worker_rows(tmp_path: Path, runs) -> tuple[tuple, tuple]:
     ("tags", "scope", "cause"),
     [
         ([REFUSED] * 10, "project", "workspace-refused"),
+        ([REFUSED] * 5 + [ProjectSetupFailure.BASE_MISSING] * 5, "project", "base-missing"),
+        ([UNRESOLVED_LAUNCH_PAUSE] * 10, "project", "launch-unresolved"),
+        ([UNRESOLVED_LAUNCH_PAUSE] * 9 + [REFUSED], "shared", "untagged-failure"),
+        ([REFUSED] * 9 + [UNRESOLVED_LAUNCH_PAUSE], "shared", "untagged-failure"),
         ([None] + [REFUSED] * 9, "shared", "untagged-failure"),
         ([REFUSED] * 9 + [None], "shared", "untagged-failure"),
+        ([None] + [UNRESOLVED_LAUNCH_PAUSE] * 9, "shared", "untagged-failure"),
+        ([UNRESOLVED_LAUNCH_PAUSE] * 9 + [None], "shared", "untagged-failure"),
     ],
-    ids=["nine-tagged-plus-one", "older-untagged", "newest-untagged"],
+    ids=[
+        "nine-tagged-plus-one",
+        "mixed-setup-tags-same-family",
+        "ten-unresolved",
+        "unresolved-then-setup",
+        "setup-then-unresolved",
+        "older-untagged",
+        "newest-untagged",
+        "older-untagged-before-unresolved",
+        "unresolved-then-untagged",
+    ],
 )
 def test_replay_matches_the_worker_circuit(tmp_path: Path, tags, scope, cause) -> None:
     runs = _streak(tags)
@@ -1505,3 +1527,196 @@ def test_f10_known_shared_pause_from_before_snapshot_blocks_settlement_at_after_
     assert replay_truncated["declared_recovered"] is False
     assert replay_truncated["checks"]["settlement"] is False
     assert replay_truncated["next_action"]["code"] == "check-shared-pause"
+
+
+def test_unresolved_launch_pause_readout_persisted_and_replayed(tmp_path: Path) -> None:
+    paused_at = T0 + (CIRCUIT_THRESHOLD - 1) * 60
+    until = paused_at + CIRCUIT_BACKOFF_SECONDS
+    cutoff = paused_at + 1
+    readers = [
+        {"at": cutoff, "runner": CLAUDE, "reader": kind, "status": "available"}
+        for kind in ("pause", "usage", "progress")
+    ]
+
+    persisted_fixture = _write_fixture(
+        tmp_path,
+        "unresolved-persisted.json",
+        {
+            "configured": {REPO: [CLAUDE], OTHER: [CLAUDE]},
+            "complete_from": T0 - 1,
+            "persisted": [
+                {
+                    "observed_at": cutoff,
+                    "repo": REPO,
+                    "runner": CLAUDE,
+                    "failures": CIRCUIT_THRESHOLD,
+                    "setup_failure": UNRESOLVED_LAUNCH_PAUSE,
+                    "paused_until": until,
+                    "backoff_until": None,
+                },
+            ],
+            "readers": readers,
+        },
+    )
+
+    mine_res = _run_cli(persisted_fixture, "--project", REPO, "--as-of", _utc(cutoff), "--format", "json")
+    assert mine_res.returncode == 0, mine_res.stderr
+    mine = json.loads(mine_res.stdout)["runners"][CLAUDE]
+    assert mine["scope"] == {"pause": "project", "cause": UNRESOLVED_LAUNCH_PAUSE, "account": None}
+    assert mine["pause"]["source"] == "persisted"
+    assert mine["service"]["eligible"] == "no"
+    assert mine["refusal"]["category"] == UNRESOLVED_LAUNCH_PAUSE
+    assert mine["evidence_quality"]["status"] == "complete"
+    assert mine["next_retry"]["project_pause_until"] == _utc(until)
+    assert mine["next_retry"]["shared_pause_until"] is None
+    assert mine["next_retry"]["earliest_eligible_at"] == _utc(until)
+    assert mine["next_action"]["code"] == "reconcile-unresolved-launches"
+    assert mine["next_action"]["owner"] == "host-operator"
+
+    other_res = _run_cli(persisted_fixture, "--project", OTHER, "--as-of", _utc(cutoff), "--format", "json")
+    assert other_res.returncode == 0, other_res.stderr
+    other = json.loads(other_res.stdout)["runners"][CLAUDE]
+    assert other["scope"] == {"pause": "none", "cause": None, "account": None}
+    assert other["service"]["eligible"] == "yes"
+    assert other["next_action"]["code"] == "await-natural-run"
+
+    expired_fixture = _write_fixture(
+        tmp_path,
+        "unresolved-expired.json",
+        {
+            "configured": {REPO: [CLAUDE]},
+            "persisted": [
+                {
+                    "observed_at": until,
+                    "repo": REPO,
+                    "runner": CLAUDE,
+                    "failures": CIRCUIT_THRESHOLD,
+                    "setup_failure": UNRESOLVED_LAUNCH_PAUSE,
+                    "paused_until": until,
+                    "backoff_until": None,
+                },
+            ],
+            "readers": [
+                {"at": until, "runner": CLAUDE, "reader": kind, "status": "available"}
+                for kind in ("pause", "usage", "progress")
+            ],
+        },
+    )
+    expired_res = _run_cli(expired_fixture, "--project", REPO, "--as-of", _utc(until), "--format", "json")
+    assert expired_res.returncode == 0, expired_res.stderr
+    expired = json.loads(expired_res.stdout)["runners"][CLAUDE]
+    assert expired["scope"] == {"pause": "none", "cause": None, "account": None}
+    assert expired["service"]["eligible"] == "yes"
+    assert expired["next_action"]["code"] == "await-natural-run"
+
+    replay_fixture = _write_fixture(
+        tmp_path,
+        "unresolved-replay.json",
+        {
+            "configured": {REPO: [CLAUDE], OTHER: [CLAUDE]},
+            "complete_from": T0 - 1,
+            "runs": [
+                {
+                    "at": T0 + n * 60,
+                    "repo": REPO,
+                    "runner": CLAUDE,
+                    "blocked": True,
+                    "setup_failure": UNRESOLVED_LAUNCH_PAUSE,
+                }
+                for n in range(CIRCUIT_THRESHOLD)
+            ],
+            "readers": readers,
+        },
+    )
+    replay_mine_res = _run_cli(replay_fixture, "--project", REPO, "--as-of", _utc(cutoff), "--format", "json")
+    assert replay_mine_res.returncode == 0, replay_mine_res.stderr
+    replay_mine = json.loads(replay_mine_res.stdout)["runners"][CLAUDE]
+    assert replay_mine["scope"] == {"pause": "project", "cause": UNRESOLVED_LAUNCH_PAUSE, "account": None}
+    assert replay_mine["pause"]["source"] == "replay"
+    assert replay_mine["service"]["eligible"] == "no"
+    assert replay_mine["next_action"]["code"] == "reconcile-unresolved-launches"
+
+    replay_other_res = _run_cli(replay_fixture, "--project", OTHER, "--as-of", _utc(cutoff), "--format", "json")
+    assert replay_other_res.returncode == 0, replay_other_res.stderr
+    replay_other = json.loads(replay_other_res.stdout)["runners"][CLAUDE]
+    assert replay_other["scope"] == {"pause": "none", "cause": None, "account": None}
+    assert replay_other["service"]["eligible"] == "yes"
+    assert replay_other["next_action"]["code"] == "await-natural-run"
+
+    mixed_fixture = _write_fixture(
+        tmp_path,
+        "unresolved-mixed.json",
+        {
+            "configured": {REPO: [CLAUDE], OTHER: [CLAUDE]},
+            "complete_from": T0 - 1,
+            "runs": [
+                {
+                    "at": T0 + n * 60,
+                    "repo": REPO,
+                    "runner": CLAUDE,
+                    "blocked": True,
+                    "setup_failure": UNRESOLVED_LAUNCH_PAUSE if n < CIRCUIT_THRESHOLD - 1 else REFUSED.value,
+                }
+                for n in range(CIRCUIT_THRESHOLD)
+            ],
+            "readers": readers,
+        },
+    )
+    mixed_mine = json.loads(
+        _run_cli(mixed_fixture, "--project", REPO, "--as-of", _utc(cutoff), "--format", "json").stdout
+    )["runners"][CLAUDE]
+    mixed_other = json.loads(
+        _run_cli(mixed_fixture, "--project", OTHER, "--as-of", _utc(cutoff), "--format", "json").stdout
+    )["runners"][CLAUDE]
+    assert mixed_mine["scope"] == {"pause": "shared", "cause": "untagged-failure", "account": None}
+    assert mixed_mine["next_action"]["code"] == "check-shared-pause"
+    assert mixed_other["scope"] == {"pause": "shared", "cause": "unknown", "account": None}
+    assert mixed_other["next_action"]["code"] == "check-shared-pause"
+
+    seed = PersistedPause(T0, REPO, CLAUDE, CIRCUIT_THRESHOLD - 1, UNRESOLVED_LAUNCH_PAUSE, None, None)
+    same_family = pause_scope(
+        Evidence(
+            persisted=(seed,),
+            runs=(RunEnd(T0 + 1, REPO, CLAUDE, blocked=True, setup_failure=UNRESOLVED_LAUNCH_PAUSE),),
+            complete_from=T0,
+        ),
+        REPO,
+        CLAUDE,
+        T0 + 2,
+    )
+    cross_family = pause_scope(
+        Evidence(
+            persisted=(seed,),
+            runs=(RunEnd(T0 + 1, REPO, CLAUDE, blocked=True, setup_failure=REFUSED),),
+            complete_from=T0,
+        ),
+        REPO,
+        CLAUDE,
+        T0 + 2,
+    )
+    assert (same_family.scope, same_family.cause, same_family.project_until) == (
+        "project",
+        UNRESOLVED_LAUNCH_PAUSE,
+        T0 + 1 + CIRCUIT_BACKOFF_SECONDS,
+    )
+    assert (cross_family.scope, cross_family.cause, cross_family.shared_until) == (
+        "shared",
+        "untagged-failure",
+        T0 + 1 + CIRCUIT_BACKOFF_SECONDS,
+    )
+
+    with pytest.raises(ValueError):
+        load_evidence(
+            {
+                "launches": [
+                    {
+                        "at": T0,
+                        "repo": REPO,
+                        "runner": CLAUDE,
+                        "binding": "b1",
+                        "failure": "no-reply",
+                        "setup_failure": UNRESOLVED_LAUNCH_PAUSE,
+                    }
+                ]
+            }
+        )
