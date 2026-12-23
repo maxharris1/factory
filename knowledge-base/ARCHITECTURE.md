@@ -190,6 +190,13 @@ digest to keep commands and identifiers private.
 [Selection and identity tests](../tests/test_qa_lane_profiles.py)
 cover these outputs and the default fallback for exploratory runs and mixed requirements.
 
+The [poll runtime](../lib/commands/poll.py) gives dispatch a
+[feature map reader](../lib/poll/source.py). It checks the configured base
+branch and reads the policy and journey filenames at one commit. When the
+policy has changed or the map cannot be read, dispatch uses the default lane.
+An environment retry checks the issue again before carrying a selection, even
+if no PR comment changed. See the [runtime and retry tests](../tests/test_qa_lane_selection.py).
+
 At [fresh QA dispatch](../lib/dispatch/qa.py), projects with lane profiles store the
 `qa-lane-audit/v1` record in `jobs.detail["lane_policy"]` for each arm, including
 default fallbacks. [Dispatch tests](../tests/test_qa_lane_selection.py) verify that

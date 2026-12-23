@@ -1751,7 +1751,7 @@ class QaCoordinator:
         qa = ticket.factory.qa
         assert qa is not None
         key = (ticket.repo.lower(), ticket.ticket_id)
-        fresh = self.port._fresh_issue(ticket) if qa.exploration is not None else ticket
+        fresh = self.port._fresh_issue(ticket) if qa.exploration is not None or _has_lane_policy(qa) else ticket
         generation = self.port._generation(ticket.repo, ticket.ticket_id)
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")

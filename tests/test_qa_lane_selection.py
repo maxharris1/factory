@@ -1540,3 +1540,46 @@ def test_health_default_and_legacy_snapshots_byte_identical(case, runner):
     default_policy = _policy_for_lane(facts.lane_config, default=True, reason="mixed_requirements")
     assert render_qa_brief(replace(facts, lane_policy=default_policy), runner).encode("utf-8") == expected
     assert _SCOPED_DOCTOR_NOTE not in expected.decode("utf-8")
+
+
+def test_poll_runtime_resolves_profile_from_configured_branch(tmp_path, monkeypatch):
+    from lib.commands import poll
+
+    run = _run(tmp_path, "view", source=None)
+    ticket = run.thread.snapshot()
+    path, orch = tmp_path / "orch.db", tmp_path / "orch.yml"
+    orch.write_text(
+        "poll_seconds: 60\ngrok:\n  webhook_url_env: U\n  webhook_key_env: K\n"
+        "trusted_logins:\n  grok-login: [grok-bot]\n"
+        f"projects:\n  - repo: {REPO}\n    factory_ref: {ticket.factory.base_branch}\n"
+    )
+    monkeypatch.setattr(poll, "_knowledge_sources", lambda *_: None)
+    poll._runtime(path, orch, create=True)
+    dispatcher, source = poll._runtime(path, orch, create=False)
+    assert dispatcher.qa.qa_feature_map is not None
+    scope = "skills/verify-factory"
+    calls = []
+    monkeypatch.setattr(source.github, "branch_sha", lambda *args: calls.append(args) or HEAD_B)
+    monkeypatch.setattr(source, "_factory_at", lambda *args: calls.append(args) or ticket.factory)
+    monkeypatch.setattr(source.github, "tree_paths", lambda *args: calls.append(args) or ((scope + "/SKILL.md",), False))
+    monkeypatch.setattr(source.github, "dir_names", lambda *args: calls.append(args) or ("view.md", "other/"))
+    dispatcher.qa.qa_diff = None
+    dispatcher.qa.qa_targets = None
+    comment = run.post("ready", ready(HEAD_A), head=HEAD_A)
+    dispatcher.qa.enqueue(run.thread.snapshot(), comment, head=HEAD_A, review_round=1)
+    [job] = run.qa_jobs()
+    _assert_policy(job, "variant_selected", READ)
+    assert calls == [
+        (REPO, ticket.factory.base_branch), (REPO, HEAD_B), (REPO, HEAD_B, ""), (REPO, scope + "/features", HEAD_B),
+    ]
+    policy = dispatcher.qa.qa_feature_map
+    assert policy(replace(ticket, repo="other/repo")) is None
+    monkeypatch.setattr(source, "_factory_at", lambda *_: replace(ticket.factory, qa=replace(QA, lane_profiles=())))
+    assert policy(ticket) is None
+
+
+def test_retry_rechecks_issue_even_if_poll_snapshot_did_not_change(tmp_path):
+    run, approve = _continuity_setup(tmp_path, "view")
+    edited = run.thread.base.issue_body.replace("qa(view)", "qa(edit)")
+    run.thread.base = replace(run.thread.base, read_issue_body=lambda: edited)
+    _assert_policy(_continuity_step(run, approve, "retry"), "untrusted_binding")

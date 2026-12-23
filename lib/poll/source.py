@@ -2142,6 +2142,30 @@ class LivePollSource:
         self._factory_cache[identity] = factory
         return factory
 
+    def qa_feature_map(self, ticket: TrackedTicket) -> journeys.FeatureMap | None:
+        """Resolve existing journey IDs from one revision of the configured base, never the PR."""
+        project = next((p for p in self.config.projects if p.repo.lower() == ticket.repo.lower()), None)
+        qa = ticket.factory.qa
+        if project is None or not project.factory_ref or qa is None or not qa.verify:
+            return None
+        repo, branch = project.repo, project.factory_ref
+        if ticket.factory.base_branch != branch:
+            return None
+        revision = self.github.branch_sha(repo, branch)
+        if not revision or not BLOB_SHA.fullmatch(revision):
+            return None
+        factory = self._factory_at(repo, revision)
+        if factory.base_branch != branch or factory.qa != qa:
+            return None
+        folder = resolve_verify_dir(self.github, repo, qa.verify, revision)
+        names = self.github.dir_names(repo, f"{folder}/features", revision)
+        # Selection uses membership only. Reading every journey body would add
+        # one network round trip per file to dispatch.
+        return journeys.FeatureMap(qa.verify, folder, tuple(
+            journeys.FeatureJourney(name, f"{folder}/features/{name}.md")
+            for name in sorted(journeys.map_ids(names))
+        ))
+
     def upkeep_scope(self, project: Project) -> UpkeepScope | None:
         base = project.factory_ref
         if base is None:
