@@ -12,7 +12,8 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import Literal
 
-from lib import venue_routing
+from lib import live_settings, venue_routing
+from lib.device_pool import free_slots, placement_blocked, slots_in_use
 from lib.dispatch.constants import (
     OWN_CLOSE_SETTLE_SECONDS,
     _FENCE_OPEN,
@@ -1805,7 +1806,7 @@ VENUE_ACTION_ROLE: dict[str, venue_routing.VenueRole] = {
 _CLOUD_DEV_RUNNERS: frozenset[str] = frozenset({"claude-cloud", "cursor-cloud"})
 
 
-def _prior_build_venue(
+def prior_build_venue(
     connection: sqlite3.Connection, repo: str, ticket_id: str
 ) -> venue_routing.Venue | None:
     try:
@@ -1822,6 +1823,49 @@ def _prior_build_venue(
     if row is None:
         return None
     return job_venue(row[0] if isinstance(row[0], str) else None)
+
+
+def local_has_capacity_on(
+    connection: sqlite3.Connection,
+    devices: object,
+    repo: str,
+    harness: str,
+    *,
+    now: float,
+    head: str | None = None,
+    pins: Mapping[str, frozenset[str]] | None = None,
+) -> bool:
+    """Read-only local slot capacity check on an already-open connection.
+
+    Never opens a second SQLite connection or starts BEGIN IMMEDIATE, so it is
+    safe to call inside a caller's open write transaction.
+    """
+    pool = getattr(devices, "pool", None)
+    if pool is not None:
+        base_config = getattr(pool, "config", None)
+        if base_config is None:
+            return True
+        if getattr(pool, "machines_path", None) is not None:
+            live = live_settings.peek(connection)
+            config = live.placement_config(base_config) if live is not None else base_config
+        else:
+            config = base_config
+        if pins is None:
+            pool_pins = pool.pins() if callable(getattr(pool, "pins", None)) else None
+            pins = pool_pins or {}
+        if head is None and callable(getattr(pool, "head", None)):
+            head = pool.head()
+    else:
+        config = getattr(devices, "config", None)
+        if config is None:
+            return True
+    try:
+        used = slots_in_use(connection, config)
+        blocked = placement_blocked(connection, now, config, head)
+    except sqlite3.Error:
+        return True
+    allowed = None if pins is None else pins.get(repo.lower())
+    return free_slots(config, harness, used, blocked, allowed=allowed) > 0
 
 
 def _ticket_touched_paths(ticket: TrackedTicket) -> tuple[str, ...]:
@@ -1859,7 +1903,7 @@ def resolve_venue_payload(
     connection: sqlite3.Connection,
     kind: str | None = None,
     is_rebase: bool = False,
-    local_has_capacity: bool = True,
+    local_has_capacity: bool | Callable[[], bool] = True,
 ) -> dict[str, object] | None:
     if action not in VENUE_ACTION_ROLE:
         return None
@@ -1876,9 +1920,18 @@ def resolve_venue_payload(
     repo_cloud_ready = bool(qa is not None and any(r.name in _CLOUD_DEV_RUNNERS for r in qa.runners))
     prefer_cloud_paths = () if qa is None else tuple(qa.paths)
     prior_build = (
-        _prior_build_venue(connection, ticket.repo, ticket.ticket_id)
+        prior_build_venue(connection, ticket.repo, ticket.ticket_id)
         if action == "fix" and effective_action == "fix"
         else None
+    )
+    has_cap = (
+        (
+            local_has_capacity()
+            if settings.effective_policy(ticket.repo) == "local-first-cloud-overflow"
+            else True
+        )
+        if callable(local_has_capacity)
+        else local_has_capacity
     )
     decision = venue_routing.resolve_venue(
         venue_routing.VenueRequest(
@@ -1889,7 +1942,7 @@ def resolve_venue_payload(
             touched_paths=_ticket_touched_paths(ticket),
             repo_cloud_ready=repo_cloud_ready,
             cross_family_cloud_review_ready=False,
-            local_has_capacity=local_has_capacity,
+            local_has_capacity=has_cap,
             prefer_cloud_paths=prefer_cloud_paths,
             prior_build_venue=prior_build,
         ),

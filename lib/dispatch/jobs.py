@@ -66,6 +66,8 @@ from lib.dispatch.helpers import (
     _writer_pairs,
     VENUE_ACTION_ROLE,
     fallback_candidate,
+    local_has_capacity_on,
+    prior_build_venue,
     resolve_venue_payload,
     routing_after_failover,
 )
@@ -1000,7 +1002,21 @@ class JobsMixin:
         kind = raw_kind if isinstance(raw_kind, str) else None
         is_rebase = kind == "rebase"
         with self._connect() as connection:
-            has_cap = self._local_has_capacity(connection, request.repo, request.recipient)
+            pins = self._pins()
+            head = self._head()
+            now = self.queue.now()
+
+            def _has_cap() -> bool:
+                return local_has_capacity_on(
+                    connection,
+                    self.devices,
+                    request.repo,
+                    request.recipient,
+                    now=now,
+                    head=head,
+                    pins=pins,
+                )
+
             if polled is not None:
                 payload = resolve_venue_payload(
                     polled,
@@ -1008,7 +1024,7 @@ class JobsMixin:
                     connection=connection,
                     kind=kind,
                     is_rebase=is_rebase,
-                    local_has_capacity=has_cap,
+                    local_has_capacity=_has_cap,
                 )
             else:
                 settings = venue_routing.live_settings(connection)
@@ -1023,6 +1039,11 @@ class JobsMixin:
                         if is_rebase
                         else ("merge-only" if kind == "merge-only" else request.action)
                     )
+                    has_cap = (
+                        _has_cap()
+                        if settings.effective_policy(request.repo) == "local-first-cloud-overflow"
+                        else True
+                    )
                     payload = venue_routing.resolve_venue(
                         venue_routing.VenueRequest(
                             repo=request.repo,
@@ -1033,7 +1054,7 @@ class JobsMixin:
                             cross_family_cloud_review_ready=False,
                             local_has_capacity=has_cap,
                             prior_build_venue=(
-                                job_venue(request.detail)
+                                prior_build_venue(connection, request.repo, request.ticket_id)
                                 if request.action == "fix" and effective_action == "fix"
                                 else None
                             ),

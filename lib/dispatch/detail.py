@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Literal, TypeVar
 
 from lib import job_detail
 from lib.attention import DEDUPE_DROPPED, DRIVER_WAKE_UNANSWERED
-from lib.device_pool import free_slots, placement_blocked, slots_in_use
 from lib.dispatch.constants import (
     APPROVE_REJECTION_NOTES,
     GROK_WAKE_REASONS,
@@ -38,6 +37,7 @@ from lib.dispatch.helpers import (
     _scope,
     VENUE_ACTION_ROLE,
     failed_checks,
+    local_has_capacity_on,
     plan_mode_of,
     resolve_venue_payload,
 )
@@ -1304,28 +1304,6 @@ class DetailMixin:
         self.followups.hold_done_wake(ticket, comment, detail)
         self.followups.park(ticket)
 
-    def _local_has_capacity(
-        self,
-        connection: sqlite3.Connection,
-        repo: str,
-        harness: str,
-    ) -> bool:
-        placement_fn = getattr(self, "_placement_config", None)
-        config = placement_fn() if callable(placement_fn) else None
-        if config is None:
-            return True
-        pins_fn = getattr(self, "_pins", None)
-        pins = pins_fn() if callable(pins_fn) else {}
-        head_fn = getattr(self, "_head", None)
-        head = head_fn() if callable(head_fn) else None
-        now = self.queue.now()
-        try:
-            used = slots_in_use(connection, config)
-            blocked = placement_blocked(connection, now, config, head)
-        except sqlite3.Error:
-            return True
-        return free_slots(config, harness, used, blocked, allowed=pins.get(repo.lower())) > 0
-
     def _resolve_venue_payload(
         self,
         ticket: TrackedTicket,
@@ -1347,6 +1325,24 @@ class DetailMixin:
                 else ticket.factory.builder_harness
             )
         )
+        pins_fn = getattr(self, "_pins", None)
+        pins = pins_fn() if callable(pins_fn) else None
+        head_fn = getattr(self, "_head", None)
+        head = head_fn() if callable(head_fn) else None
+        devices = getattr(self, "devices", None)
+        now = self.queue.now()
+
+        def _cap(conn: sqlite3.Connection) -> Callable[[], bool]:
+            return lambda: local_has_capacity_on(
+                conn,
+                devices,
+                ticket.repo,
+                harness,
+                now=now,
+                head=head,
+                pins=pins,
+            )
+
         if connection is not None:
             return resolve_venue_payload(
                 ticket,
@@ -1354,7 +1350,7 @@ class DetailMixin:
                 connection=connection,
                 kind=kind,
                 is_rebase=is_rebase,
-                local_has_capacity=self._local_has_capacity(connection, ticket.repo, harness),
+                local_has_capacity=_cap(connection),
             )
         try:
             with self._connect() as conn:
@@ -1364,7 +1360,7 @@ class DetailMixin:
                     connection=conn,
                     kind=kind,
                     is_rebase=is_rebase,
-                    local_has_capacity=self._local_has_capacity(conn, ticket.repo, harness),
+                    local_has_capacity=_cap(conn),
                 )
         except sqlite3.Error:
             return None

@@ -334,9 +334,9 @@ def test_job_detail_review_rebase_scope_and_local_first_overflow(tmp_path: Path)
     pool = DevicePool(queue, machines)
 
     class _DetailHarness(DetailMixin, JobsMixin, DispatcherBase):
-        def __init__(self, q: SQLiteJobQueue, m: MachinesConfig) -> None:
+        def __init__(self, q: SQLiteJobQueue, m: MachinesConfig, p: DevicePool) -> None:
             self.queue = q
-            self.devices = SimpleNamespace(pool=None, config=m)
+            self.devices = SimpleNamespace(pool=p, config=m)
             self.wake_routes = {}
             self.refused_harnesses = frozenset()
             self._polled = {}
@@ -357,7 +357,20 @@ def test_job_detail_review_rebase_scope_and_local_first_overflow(tmp_path: Path)
         def _add_role_context(self, *_args: object, **_kwargs: object) -> None:
             return None
 
-    harness = _DetailHarness(queue, machines)
+    harness = _DetailHarness(queue, machines, pool)
+    backend_ticket = _ticket(issue_body="Backend change.\n")
+
+    # P0 regression: calling _job_detail(..., connection=conn) inside an open BEGIN IMMEDIATE
+    # with a real DevicePool attached must NOT self-deadlock on a second connection (both at 0%
+    # default and under local-first-cloud-overflow).
+    with queue.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        default_detail = json.loads(
+            harness._job_detail(backend_ticket, action="build", head="a" * 40, connection=conn)
+        )
+        conn.commit()
+    assert "venue" not in default_detail
+
     saved = venue_routing.change_settings(
         db,
         request_id="save-overflow",
@@ -372,25 +385,34 @@ def test_job_detail_review_rebase_scope_and_local_first_overflow(tmp_path: Path)
 
     # P0 #1: action="review" with RebaseScope context is a review, NOT a maintenance rebase job.
     review_ticket = _ticket(issue_body="Backend change.\n")
-    review_raw = harness._job_detail(
-        review_ticket,
-        action="review",
-        head="a" * 40,
-        round_number=2,
-        cap=3,
-        rebase=RebaseScope(
-            last_reviewed_head="b" * 40,
-            reviewed_base="c" * 40,
-            base="d" * 40,
-        ),
-    )
+    with queue.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        review_raw = harness._job_detail(
+            review_ticket,
+            action="review",
+            head="a" * 40,
+            round_number=2,
+            cap=3,
+            rebase=RebaseScope(
+                last_reviewed_head="b" * 40,
+                reviewed_base="c" * 40,
+                base="d" * 40,
+            ),
+            connection=conn,
+        )
+        conn.commit()
     review_detail = json.loads(review_raw)
     assert review_detail["venue"]["venue"] == "local"
     assert review_detail["venue"]["reason"] == "review-cross-family-not-ready"
 
-    # P1 #4: local-first-cloud-overflow stays local while slots are free, overflows when saturated.
-    backend_ticket = _ticket(issue_body="Backend change.\n")
-    free_detail = json.loads(harness._job_detail(backend_ticket, action="build", head="a" * 40))
+    # P1 #4: local-first-cloud-overflow stays local while slots are free, overflows when saturated,
+    # even when called inside an open BEGIN IMMEDIATE transaction with a real DevicePool.
+    with queue.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        free_detail = json.loads(
+            harness._job_detail(backend_ticket, action="build", head="a" * 40, connection=conn)
+        )
+        conn.commit()
     assert free_detail["venue"]["venue"] == "local"
     assert free_detail["venue"]["reason"] == "local-capacity-available"
 
@@ -409,7 +431,12 @@ def test_job_detail_review_rebase_scope_and_local_first_overflow(tmp_path: Path)
     )
     assert pool.claim("claude") is not None
 
-    overflow_detail = json.loads(harness._job_detail(backend_ticket, action="build", head="a" * 40))
+    with queue.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        overflow_detail = json.loads(
+            harness._job_detail(backend_ticket, action="build", head="a" * 40, connection=conn)
+        )
+        conn.commit()
     assert overflow_detail["venue"]["venue"] == "cloud"
     assert overflow_detail["venue"]["reason"] == "local-overflow-cloud"
 
@@ -447,7 +474,7 @@ def test_local_dispatch_guards_and_t6_retry_venue_refresh(tmp_path: Path) -> Non
         dedupe_key="cloud-guard-1",
     )
 
-    class _DummyDispatcher(DetailMixin, JobsMixin, DispatcherBase):
+    class _DummyDispatcher(JobsMixin, DispatcherBase):
         def __init__(self, q: SQLiteJobQueue) -> None:
             self.queue = q
             self.devices = SimpleNamespace(pool=None, config=_machines())
