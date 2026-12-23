@@ -388,17 +388,47 @@ def test_a_stale_or_unknown_request_is_refused(tmp_path: Path, request_args: dic
     box.unchanged()
 
 
-def test_a_field_machines_local_yml_sets_is_refused(tmp_path: Path, monkeypatch) -> None:
+def test_a_field_machines_local_yml_sets_edits_local_overlay(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY", raising=False)
     box = Box(tmp_path)
-    (box.machines.parent / "machines.local.yml").write_text(
-        "devices:\n  - name: box\n    slot_max: 5\n", encoding="utf-8")
-    box.request(expect=5)
+    local = box.machines.parent / "machines.local.yml"
+    local.write_text("devices:\n  - name: box\n    slot_max: 5\n", encoding="utf-8")
+    box.request(expect=5, value=4)
 
     (entry,) = box.run()
 
-    assert (entry.result, entry.error) == ("refused", "slot_max is set in machines.local.yml")
-    box.unchanged()
+    assert (entry.result, entry.error) == ("pending", None)
+    assert "slot_max: 4" in local.read_text(encoding="utf-8")
+    assert box.machines.read_bytes() == box.original
+
+
+def test_bootstrap_and_refresh_gh_call_run_with_three_positional_args(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    box = Box(tmp_path)
+    deploy = tmp_path / "deploy"
+    deploy.mkdir(exist_ok=True)
+    installer = deploy / "app-token-service.sh"
+    installer.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    seen: list[tuple[list[str], dict[str, str], Path]] = []
+
+    def strict_run(argv: list[str], env: dict[str, str], log_path: Path) -> int:
+        seen.append((argv, env, log_path))
+        return 0
+
+    box.applier = replace(box.applier, deploy=deploy, run=strict_run, db=None)
+    req = settings_apply.parse_request(
+        json.dumps({
+            "id": "req-boot-0000001", "target": "bootstrap", "device": "box",
+            "actor": "maxharris1", "requested_at": "2027-01-15T07:59:00Z",
+        }).encode(),
+        "req-boot-0000001",
+    )
+    entry = box.applier.apply(req)
+    assert entry.result == "applied", entry
+    assert len(seen) == 1
+    assert seen[0][0] == [str(installer), "once"]
+    assert seen[0][2] == box.state / "app-token-service.log"
 
 
 def test_a_field_the_overlay_leaves_alone_still_applies(tmp_path: Path, monkeypatch) -> None:
@@ -4112,7 +4142,7 @@ def test_settings_only_down_report_preserves_heal_state_and_alerts_truthfully(
     assert mc_shell.pulse_model(snapshot).down == 1
     box_card = machine.devices_model(snapshot).cards[0]
     assert box_card.comps == ()
-    assert box_card.note.startswith("health unknown · ")
+    assert box_card.health_summary == "Checking service health…"
     comp_seg = next(seg for seg in mc_shell.status_segments(snapshot) if seg["key"] == "components")
     assert (comp_seg["text"], comp_seg["state"]) == ("components unknown", "bad")
     assert any(

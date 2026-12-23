@@ -437,7 +437,7 @@ def test_machine_ui_bootstrap_button_posts_and_tracks_result(tmp_path: Path, mc_
         ],
     )
     assert [step["body"] for step in out["steps"] if "post" in step] == [{"target": "bootstrap", "device": "pc"}]
-    assert "applied · gh+accounts ready" in _card(out["html"]["mc-devices"], "pc")
+    assert "Done · gh+accounts ready" in _card(out["html"]["mc-devices"], "pc")
 
 
 @needs_node
@@ -486,3 +486,90 @@ def test_pair_drawer_cursor_oauth_signin_stays_anchored_and_shows_clear_auto_app
     assert legacy.REMIND not in waiting
     # Sign-in card remains anchored inside the open pair drawer across snapshot polls.
     assert waiting.index('data-pair="cursor-ultra@pc"') < waiting.index('class="mc-a-signin"')
+
+
+@needs_node
+def test_pair_drawer_allows_explicit_resignin_on_ok_primary_and_manage_drawer_survives_polls(
+    tmp_path: Path, mc_base: dict
+) -> None:
+    snap = _with(
+        mc_base,
+        accounts=[
+            {
+                "id": "claude-max-2",
+                "label": "Claude Max 2",
+                "harness": "claude",
+                "max_jobs": 4,
+                "paused": False,
+                "read_only": None,
+                "signed_in_on": [
+                    {
+                        "device": "pc",
+                        "status": "ok",
+                        "signin_supported": True,
+                        "signin_flow": "paste_code",
+                        "primary": True,
+                        "device_enabled": True,
+                        "command": "ssh pc-claude-bot 'claude auth login'",
+                    },
+                    {
+                        "device": "box",
+                        "status": "signed-out",
+                        "signin_supported": True,
+                        "device_enabled": False,
+                    },
+                ],
+            }
+        ],
+        slots={
+            "devices": [
+                {**_device("pc", ["claude"]), "enabled": True},
+                {**_device("box", ["claude"]), "enabled": False},
+            ]
+        },
+    )
+    later = copy.deepcopy(snap)
+    later["generated_at_epoch"] += 5
+    row = {"attr": {"data-account": "claude-max-2"}}
+    drawer = {"attr": {"data-pair": "claude-max-2@pc"}}
+
+    # 1. Disabled device 'box' must NOT trigger an attention alert even when signed-out.
+    assert 'class="mc-a-alert"' not in mc_accounts.main(snap)
+
+    # 2. Clicking 'Re-sign in' on already-ok primary pair pc MUST post /api/accounts/signin (not skip!).
+    signin_out = _drive_signin(
+        tmp_path / "resignin",
+        snap,
+        [
+            ["click", {"attr": {"data-device": "pc"}, "within": row}],
+            ["snap", "drawer"],
+            ["click", {"attr": {"data-op": "pair-signin"}, "within": drawer}],
+            ["snap", "started"],
+        ],
+        [legacy.START],
+    )
+    drawer_html = legacy._snap(signin_out, "drawer")
+    assert "Re-sign in" in drawer_html
+    assert "ssh pc-claude-bot" in drawer_html
+    assert 'data-op="pair-reset-auth"' not in drawer_html
+    assert _signin_posts(signin_out) == [{"account": "claude-max-2", "device": "pc"}]
+
+    # 3. Manage drawer preserves typed max_jobs across live polls, and doctor skips disabled 'box'.
+    max_input = {"attr": {"data-field": "manage-max-jobs"}, "within": row}
+    manage_out = _drive_add(
+        tmp_path / "manage",
+        snap,
+        [
+            ["click", {"attr": {"data-op": "doctor"}, "within": row}],
+            SETTLE,
+            ["click", {"attr": {"data-op": "manage-account"}, "within": row}],
+            live_editor._set(max_input, value="7"),
+            ["poll", later],
+            ["read", max_input],
+        ],
+        [{"status": 202, "body": {"id": "doc-1"}}],
+    )
+    assert [p["body"] for p in live_editor._posts(manage_out)] == [
+        {"target": "account", "op": "doctor", "account": "claude-max-2", "device": "pc"},
+    ]
+    assert live_editor._reads(manage_out)[0]["value"] == "7"

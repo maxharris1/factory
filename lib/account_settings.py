@@ -54,10 +54,12 @@ from lib.settings_apply import (
     Refused,
     _blocks,
     _changes,
+    _flow_parts,
     _is_bool,
     _item,
     _key_lines,
     _render,
+    _render_flow_mapping,
     _set_key,
     _yaml_str,
 )
@@ -173,6 +175,18 @@ def edit_account_field(text: str, account: str, key: str, value: object) -> str 
         return None
     block, after = found
     if key == "paused" and value is False:
+        start, end, _ = block
+        if start == end:
+            raw = lines[start]
+            eol = raw[len(raw.rstrip("\r\n")):]
+            flow = _flow_parts(raw.rstrip("\r\n"))
+            if flow is not None:
+                dash, data, tail = flow
+                if key not in data:
+                    return None
+                data = {k: v for k, v in data.items() if k != key}
+                lines[start] = f"{dash}{_render_flow_mapping(data)}{tail}{eol}"
+                return "".join(lines)
         keys = _key_lines(lines, block, key)
         if len(keys) != 1 or keys[0][0] == block[0]:
             return None
@@ -282,20 +296,40 @@ def _shown(account: Account) -> dict[str, object]:
 Plan = tuple[tuple[Account, ...], object, Callable[[str], str | None]]
 
 
+def _inline_devices(old: MachinesConfig, account: Account) -> frozenset[str]:
+    return frozenset(d.name for d in old.devices if d.account_for(account.harness) == account.id)
+
+
 def _plan_set(request: AccountRequest, old: MachinesConfig, machines: Path) -> Plan:
     account = _declared(old, request.account)
     if request.field not in FIELDS:
         raise Refused("bad-field")
     value_ok, expect_ok, attr = FIELDS[request.field]
     current = getattr(account, request.field)
-    previous = sorted(current) if isinstance(current, frozenset) else current
+    inline = _inline_devices(old, account) if request.field == "signed_in_on" else frozenset()
+    effective = (current | inline) if request.field == "signed_in_on" else current
+    previous = sorted(effective) if isinstance(effective, frozenset) else effective
     if not value_ok(request.value) or not expect_ok(request.expect):
         raise Refused("bad-value", previous)
     if request.field == "signed_in_on":
         _check_devices(old, account.harness, request.value, previous)
-    if request.field in entry_keys(machines, "accounts").get(request.account, ()):
-        raise Refused(f"{request.field} is set in machines.local.yml", previous)
-    if attr(request.expect) != current:
+    expected = attr(request.expect)
+    if request.field == "signed_in_on":
+        if expected != current and expected != effective:
+            raise Refused("changed", previous)
+        requested_set = attr(request.value)
+        dropped_inline = sorted(inline - requested_set)
+        if dropped_inline and expected == effective:
+            raise Refused(f"primary login on {dropped_inline[0]} cannot be removed here", previous)
+        new_yaml_devices = sorted(requested_set - inline)
+        new_attr = frozenset(new_yaml_devices)
+        if new_attr == current:
+            raise Refused("no-change", previous)
+        changed = replace(account, signed_in_on=new_attr)
+        after = tuple(changed if item.id == account.id else item for item in old.accounts)
+        return after, previous, lambda text: edit_account_field(
+            text, request.account, request.field, new_yaml_devices)
+    if expected != current:
         raise Refused("changed", previous)
     if attr(request.value) == current:
         raise Refused("no-change", previous)
@@ -355,19 +389,22 @@ def _plan_add(request: AccountRequest, old: MachinesConfig, machines: Path) -> P
 
 def _plan_remove(request: AccountRequest, old: MachinesConfig, machines: Path) -> Plan:
     account = _declared(old, request.account)
+    inline = _inline_devices(old, account)
     previous = _shown(account)
+    effective_previous = {**previous, "signed_in_on": sorted(account.signed_in_on | inline)}
     expect = request.expect
     if not isinstance(expect, dict) or set(expect) != set(previous):
-        raise Refused("bad-value", previous)
+        raise Refused("bad-value", effective_previous)
     devices = expect["signed_in_on"]
-    if {**expect, "signed_in_on": sorted(devices) if _is_devices(devices) else devices} != previous:
-        raise Refused("changed", previous)
-    if request.account in entry_keys(machines, "accounts"):
-        raise Refused(f"{request.account} is set in machines.local.yml", previous)
+    normalized = {**expect, "signed_in_on": sorted(devices) if _is_devices(devices) else devices}
+    if normalized != previous and normalized != effective_previous:
+        raise Refused("changed", effective_previous)
+    if inline:
+        raise Refused(f"primary login on {sorted(inline)[0]} cannot be removed here", effective_previous)
     if not account.paused:
-        raise Refused("not-paused", previous)
+        raise Refused("not-paused", effective_previous)
     after = tuple(item for item in old.accounts if item.id != account.id)
-    return after, previous, lambda text: remove_account(text, request.account)
+    return after, effective_previous, lambda text: remove_account(text, request.account)
 
 
 class _Op(NamedTuple):

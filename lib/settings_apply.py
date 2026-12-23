@@ -798,9 +798,75 @@ def _render(value: object) -> str:
     return ("true" if value else "false") if isinstance(value, bool) else str(value)
 
 
+def _flow_parts(raw: str) -> tuple[str, dict, str] | None:
+    """Parse a single-line flow YAML list item `- {...} # optional` into (dash, dict, trail)."""
+    item = _ITEM.match(raw)
+    if item is None or not item["rest"].startswith("{"):
+        return None
+    dash, rest = item["dash"], item["rest"]
+    depth = 0
+    quote: str | None = None
+    escaped = False
+    end = -1
+    for i, ch in enumerate(rest):
+        if quote is not None:
+            if quote == '"' and escaped:
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end = i
+                break
+    if end < 0:
+        return None
+    tail = rest[end + 1:]
+    if tail and not re.fullmatch(r"[ \t]*(?:#.*)?", tail):
+        return None
+    try:
+        parsed = load_yaml(rest[:end + 1])
+    except yaml.YAMLError:
+        return None
+    return (dash, parsed, tail) if isinstance(parsed, dict) else None
+
+
+def _flow_scalar(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if value is None:
+        return "null"
+    if isinstance(value, list):
+        return f"[{', '.join(_flow_scalar(item) for item in value)}]"
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{k}: {_flow_scalar(v)}" for k, v in value.items()) + "}"
+    text = str(value)
+    if text and text[:1].isalpha() and not re.search(r"[\s,:\[\]{}#\"'\\]", text) and load_yaml(text) == text:
+        return text
+    return json.dumps(text)
+
+
+def _render_flow_mapping(data: Mapping[str, object]) -> str:
+    return "{" + ", ".join(f"{k}: {_flow_scalar(v)}" for k, v in data.items()) + "}"
+
+
 def _item(lines: Sequence[str], section: str, id_key: str,
           ident: str) -> tuple[tuple[int, int, int], int] | None:
     for block in _blocks(lines, section):
+        start, end, _ = block
+        if start == end:
+            flow = _flow_parts(lines[start].rstrip("\r\n"))
+            if flow is not None and flow[1].get(id_key) == ident:
+                return block, start
         found = _key_lines(lines, block, id_key)
         if len(found) != 1:
             continue
@@ -812,6 +878,17 @@ def _item(lines: Sequence[str], section: str, id_key: str,
 
 def _set_key(lines: list[str], block: tuple[int, int, int], after: int, key: str,
              value: object) -> str | None:
+    start, end, _ = block
+    if start == end:
+        raw = lines[start]
+        eol = raw[len(raw.rstrip("\r\n")):]
+        flow = _flow_parts(raw.rstrip("\r\n"))
+        if flow is not None:
+            dash, data, tail = flow
+            data = dict(data)
+            data[key] = value
+            lines[start] = f"{dash}{_render_flow_mapping(data)}{tail}{eol}"
+            return "".join(lines)
     found = _key_lines(lines, block, key)
     if len(found) > 1:
         return None
@@ -978,6 +1055,10 @@ def prepare_pair(transport: ByteTransport, machines: Path, config: MachinesConfi
             _login(f'{_UNTRACE}{PICK_PYTHON}exec "$py" {command}', "orch-accounts-prepare", ()),
         ),
         timeout=PROBE_TIMEOUT_SECONDS, input=_effective_machines_bytes(machines))
+    if exchanged.timed_out:
+        return "unreachable"
+    if exchanged.code == SSH_UNREACHABLE:
+        return "unreachable"
     if exchanged.code == 0:
         return None
     said = _orch_lines_only(exchanged.stderr)
@@ -1140,16 +1221,16 @@ class Applier:
             return self._apply_pair(request)
         try:
             with self.claims() as held:
-                old_bytes, new_text, previous = self._plan(request, held)
-                mode = stat.S_IMODE(os.stat(self.machines).st_mode)
-                backup = self._backup(old_bytes, mode)
-                _replace(self.machines, new_text.encode("utf-8"), mode)
+                target, old_bytes, new_text, previous = self._plan(request, held)
+                mode = stat.S_IMODE(os.stat(target).st_mode)
+                backup = self._backup(target, old_bytes, mode)
+                _replace(target, new_text.encode("utf-8"), mode)
                 version = held.commit_version(self.machines)
         except Refused as refusal:
             return self._entry(request, REFUSED, refusal.previous, refusal.error)
         except sqlite3.Error:
             return self._entry(request, REFUSED, None, "cannot read running jobs")
-        return self._restart_all(request, old_bytes, mode, backup, previous, version)
+        return self._restart_all(target, request, old_bytes, mode, backup, previous, version)
 
     def _apply_routing(self, request: RoutingRequest) -> AuditEntry:
         now = self.clock()
@@ -1410,24 +1491,40 @@ class Applier:
             account=_clip(request.account), **extra,
         )
 
+    def _target_file(self, request: SettingsRequest | AccountRequest) -> Path:
+        local = overlay_path(self.machines)
+        if not (overlay_enabled() and local.is_file()):
+            return self.machines
+        if request.target == "account":
+            if request.op == "add":
+                return local
+            if request.account in entry_keys(self.machines, "accounts"):
+                return local
+            return self.machines
+        if request.device in entry_keys(self.machines, "devices"):
+            return local
+        return self.machines
+
     def _plan(self, request: SettingsRequest | AccountRequest,
-              held: Held) -> tuple[bytes, str, object]:
+              held: Held) -> tuple[Path, bytes, str, object]:
         approve(request, self.approver)
-        old_bytes = self.machines.read_bytes()
         old, _ = load_machines_yml(self.machines)
         if old is None:
             raise Refused("machines.yml is invalid")
+        target = self._target_file(request)
+        old_bytes = target.read_bytes()
         text = old_bytes.decode("utf-8")
+        parse_target = functools.partial(self._parse, target=target)
         if request.target == "account":
             from lib import account_settings
 
             new_text, previous = account_settings.plan(request, old, text, self.machines,
-                                                       self._parse, held.pairs)
+                                                       parse_target, held.pairs)
         else:
-            new_text, previous = self._plan_device(request, old, text, held)
+            new_text, previous = self._plan_device(request, old, text, held, target=target)
         if _comments(new_text) != _comments(text):
             raise Refused("the edit changed a comment", previous)
-        return old_bytes, new_text, previous
+        return target, old_bytes, new_text, previous
 
     def _apply_pair(self, request: PairRequest) -> AuditEntry:
         try:
@@ -1439,7 +1536,8 @@ class Applier:
             with closing(sqlite3.connect(self.db, timeout=30, isolation_level=None)) as connection:
                 account_doctor.ensure_table(connection)
                 previous = _signin(connection, request)
-                error = prepare_pair(self.transport, self.machines, config, device, harness, request.account)
+                if request.op == "prepare":
+                    error = prepare_pair(self.transport, self.machines, config, device, harness, request.account)
                 account_doctor.run(
                     connection,
                     config,
@@ -1461,8 +1559,6 @@ class Applier:
             config, device, harness = resolve_pair(request, self.machines, self.approver, self.db)
         except Refused as refusal:
             return self._entry(request, REFUSED, None, refusal.error)
-        if request.account == config.accounts_on(device.name, harness)[0]:
-            return self._entry(request, REFUSED, None, "default-account")
         blocked = account_doctor.no_ssh_path(device, harness)
         previous = None
         try:
@@ -1645,12 +1741,15 @@ class Applier:
                         )
                         if ex.timed_out:
                             error = "gh-bootstrap-timeout"
+                        elif ex.code == SSH_UNREACHABLE:
+                            error = "unreachable"
                         elif ex.code != 0:
                             error = f"gh-bootstrap exited {ex.code}"
                     if error is None:
                         installer = self.deploy / "app-token-service.sh"
                         if installer.is_file():
-                            code = self.run([str(installer), "once"], env=dict(self.environ))
+                            code = self.run([str(installer), "once"], dict(self.environ),
+                                            self.state_dir / "app-token-service.log")
                             if code != 0:
                                 error = f"app-token refresh exited {code}"
                 account_doctor.run(
@@ -1688,6 +1787,13 @@ class Applier:
 
         if not is_approver(request.actor, self.approver):
             return entry(REFUSED, "not-approver")
+        if self.look is not None:
+            from lib import device_requests
+
+            host = self.look(now)
+            refusal = device_requests._refusal(request, host, self.approver, now)
+            if refusal is not None:
+                return entry(REFUSED, refusal)
         config, _ = load_machines_yml(self.machines)
         if config is None:
             return entry(REFUSED, "machines.yml is invalid")
@@ -1707,7 +1813,9 @@ class Applier:
                     account_doctor.ssh_argv(device, harness, github_app_token.bootstrap_gh_script(froot, token_dir)),
                     timeout=PROBE_TIMEOUT_SECONDS,
                 )
-                if ex.timed_out or ex.code != 0:
+                if ex.timed_out or ex.code == SSH_UNREACHABLE:
+                    errors.append(f"{harness} unreachable")
+                elif ex.code != 0:
                     errors.append(f"{harness} gh-bootstrap failed")
             for acct_id in config.accounts_on(device.name, harness)[1:]:
                 err = prepare_pair(self.transport, self.machines, config, device, harness, acct_id)
@@ -1717,7 +1825,8 @@ class Applier:
                     prepared += 1
         installer = self.deploy / "app-token-service.sh"
         if installer.is_file():
-            code = self.run([str(installer), "once"], env=dict(self.environ))
+            code = self.run([str(installer), "once"], dict(self.environ),
+                            self.state_dir / "app-token-service.log")
             if code != 0:
                 errors.append(f"app-token refresh exited {code}")
         vault_root = account_vault.vault_root_of(self.environ)
@@ -1728,7 +1837,8 @@ class Applier:
         if self.db is not None and _has_file(self.db):
             try:
                 with closing(sqlite3.connect(self.db, timeout=30, isolation_level=None)) as connection:
-                    account_doctor.run(connection, config, self.transport, self.clock(), self.repo)
+                    account_doctor.run(connection, config, self.transport, self.clock(), self.repo,
+                                       devices=(device.name,))
             except sqlite3.Error:
                 errors.append("doctor-db")
         summary = f"{prepared} prepared, {sum(fanout.values())} secrets synced"
@@ -1736,7 +1846,7 @@ class Applier:
             return entry(FAILED, "; ".join(errors[:4]), summary)
         return entry(APPLIED, None, summary)
 
-    def _logout(self, device: Device, harness: str, home: str) -> str | None:
+    def _logout(self, device: Device, harness: str, home: str | None) -> str | None:
         exchanged = self.transport.exchange(
             account_doctor.ssh_argv(device, harness, account_signin.logout_script(harness, home)),
             timeout=PROBE_TIMEOUT_SECONDS)
@@ -1747,7 +1857,7 @@ class Applier:
         return None if exchanged.code == 0 else "logout-exit"
 
     def _plan_device(self, request: SettingsRequest, old: MachinesConfig, text: str,
-                     held: Held) -> tuple[str, object]:
+                     held: Held, *, target: Path | None = None) -> tuple[str, object]:
         device = old.device(request.device)
         if device is None:
             raise Refused("unknown-device")
@@ -1757,8 +1867,6 @@ class Applier:
         previous = getattr(device, request.field)
         if not check(request.value) or not check(request.expect):
             raise Refused("bad-value", previous)
-        if request.field in entry_keys(self.machines, "devices").get(request.device, ()):
-            raise Refused(f"{request.field} is set in machines.local.yml", previous)
         if request.expect != previous:
             raise Refused("changed", previous)
         if request.value == previous:
@@ -1774,32 +1882,37 @@ class Applier:
         new_text = edit_device_field(text, request.device, request.field, request.value)
         if new_text is None:
             raise Refused("cannot edit the device's block", previous)
-        new = self._parse(new_text, previous)
+        new = self._parse(new_text, previous, target=target)
         if _changes(old, new) != [(request.device, request.field, request.value)]:
             raise Refused("the edit changed more than that field", previous)
         return new_text, previous
 
-    def _parse(self, text: str, previous: object) -> MachinesConfig:
+    def _parse(self, text: str, previous: object, *, target: Path | None = None) -> MachinesConfig:
+        target = self.machines if target is None else target
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / self.machines.name
-            probe.write_text(text, encoding="utf-8")
             local = overlay_path(self.machines)
-            if local.is_file():
-                shutil.copyfile(local, overlay_path(probe))
+            if target == local:
+                shutil.copyfile(self.machines, probe)
+                overlay_path(probe).write_text(text, encoding="utf-8")
+            else:
+                probe.write_text(text, encoding="utf-8")
+                if local.is_file():
+                    shutil.copyfile(local, overlay_path(probe))
             new, findings = load_machines_yml(probe)
         if new is None:
             error = next((f.message for f in findings if f.severity == "error"), "invalid")
             raise Refused(f"invalid after the edit: {error}"[:200], previous)
         return new
 
-    def _restart_all(self, request: SettingsRequest | AccountRequest, old_bytes: bytes, mode: int,
-                     backup: Path, previous: object, version: int | None) -> AuditEntry:
+    def _restart_all(self, target: Path, request: SettingsRequest | AccountRequest, old_bytes: bytes,
+                     mode: int, backup: Path, previous: object, version: int | None) -> AuditEntry:
         restarted, failure = self._restart(stop_on_failure=True)
         if failure is None:
             return self._entry(request, PENDING if self.pending else APPLIED, previous,
                                backup=backup.name, restarted=restarted, pending=self.pending,
                                version=version)
-        kept = self._restore(request, old_bytes, mode)
+        kept = self._restore(target, request, old_bytes, mode)
         again, refailure = self._restart(stop_on_failure=False)
         error = (f"{failure}; " + (kept or f"restored {backup.name}")
                  + (f"; then {refailure}" if refailure else ""))
@@ -1808,7 +1921,7 @@ class Applier:
                            restarted=tuple(dict.fromkeys(restarted + again)),
                            pending=self.pending)
 
-    def _restore(self, request: SettingsRequest | AccountRequest, old_bytes: bytes,
+    def _restore(self, target: Path, request: SettingsRequest | AccountRequest, old_bytes: bytes,
                  mode: int) -> str | None:
         try:
             with self.claims() as held:
@@ -1820,12 +1933,12 @@ class Applier:
                 if now is not None:
                     from lib import account_settings
 
-                    before = self._parse(old_bytes.decode("utf-8"), None)
+                    before = self._parse(old_bytes.decode("utf-8"), None, target=target)
                     reason = account_settings.running_job_blocker(now.accounts, before.accounts,
                                                               held.pairs(now))
                     if reason is not None:
                         return f"not restored: {reason}"
-                _replace(self.machines, old_bytes, mode)
+                _replace(target, old_bytes, mode)
                 held.commit_version(self.machines)
         except sqlite3.Error:
             return "not restored: cannot read running jobs"
@@ -1833,24 +1946,24 @@ class Applier:
             return f"not restored: {refusal.error}"
         return None
 
-    def _backup(self, data: bytes, mode: int) -> Path:
+    def _backup(self, target: Path, data: bytes, mode: int) -> Path:
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(self.clock()))
-        base = f"{self.machines.name}.bak-settings-{stamp}"
+        base = f"{target.name}.bak-settings-{stamp}"
         for suffix in ("", *(f"-{n}" for n in range(2, 100))):
-            path = self.machines.with_name(base + suffix)
+            path = target.with_name(base + suffix)
             try:
                 _write(path, data, mode, exclusive=True)
             except FileExistsError:
                 continue
-            self._prune_backups(preserve=path)
+            self._prune_backups(target, preserve=path)
             return path
         raise OSError("no free backup name")
 
-    def _prune_backups(self, keep: int = 20, *, preserve: Path | None = None) -> None:
-        prefix = f"{self.machines.name}.bak-settings-"
+    def _prune_backups(self, target: Path, keep: int = 20, *, preserve: Path | None = None) -> None:
+        prefix = f"{target.name}.bak-settings-"
         try:
             backups = sorted(
-                p for p in self.machines.parent.iterdir()
+                p for p in target.parent.iterdir()
                 if p.is_file() and not p.is_symlink() and p.name.startswith(prefix)
             )
         except OSError:

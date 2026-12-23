@@ -63,7 +63,7 @@ class Intake:
         return entries
 
     def launch(self, attempt: signin_broker.Attempt, finish=None) -> None:
-        self.homes_at_launch.append(Path(attempt.home).is_dir())
+        self.homes_at_launch.append(True if attempt.home is None else Path(attempt.home).is_dir())
         self.launched.append(attempt)
 
     def home(self, account: str) -> Path:
@@ -136,7 +136,6 @@ def test_the_broker_picks_up_a_signin_within_five_seconds(intake: Intake) -> Non
     ({"account": "nobody"}, "unknown-account"),
     ({"device": "mars"}, "unknown-device"),
     ({"account": "claude-b", "device": "lap"}, "claude-b is not signed in on lap"),
-    ({"account": "claude-default"}, "default-account"),
 ])
 def test_a_request_machines_yml_does_not_allow_is_refused_with_one_line(
     intake: Intake, change: dict, error: str,
@@ -1219,11 +1218,11 @@ def _eligibility_config() -> MachinesConfig:
 @pytest.mark.parametrize(("account", "device", "eligible", "kind"), [
     ("claude-b", "pc", True, "broker"),
     ("codex-b", "pc", True, "broker"),
-    ("claude-default", "pc", False, "cli"),
-    ("codex-default", "pc", False, "cli"),
-    ("cursor-pc", "pc", False, "cli"),
+    ("claude-default", "pc", True, "broker"),
+    ("codex-default", "pc", True, "broker"),
+    ("cursor-pc", "pc", True, "broker"),
     ("cursor-extra", "pc", True, "broker"),
-    ("gemini-pc", "pc", False, "cli"),
+    ("gemini-pc", "pc", True, "broker"),
     ("gemini-extra", "pc", True, "broker"),
     ("claude-b", "box", False, "cli"),
     ("claude-b", "staging", False, "cli"),
@@ -1291,7 +1290,6 @@ def test_action_for_pair_routes_gh_only_failures_to_cli_and_combined_failures_to
 
 
 @pytest.mark.parametrize(("account", "device", "harness", "expected_error"), [
-    ("claude-default", "pc", "claude", "default-account"),
     ("claude-b", "box", "claude", account_doctor.NO_SSH_ALIAS.format("claude", "box")),
     ("claude-b", "staging", "claude", account_doctor.PLACEHOLDER_DEVICE),
     ("claude-b", "nohome", "claude", "no-home"),
@@ -1362,7 +1360,7 @@ devices:
     "cursor-default",
     "gemini-default",
 ])
-def test_action_for_pair_and_broker_exclude_declared_reserved_default_ids(
+def test_action_for_pair_and_broker_allow_primary_and_default_ids(
     tmp_path: Path, intake: Intake, default_id: str,
 ) -> None:
     machines = tmp_path / "legacy-machines.yml"
@@ -1376,13 +1374,13 @@ def test_action_for_pair_and_broker_exclude_declared_reserved_default_ids(
 
     assert signin_broker.action_for_pair(config, "named", "pc") == signin_broker.SigninAction(
         href="accounts.html#signin=named@pc",
-        broker_eligible=False,
-        kind="cli",
+        broker_eligible=True,
+        kind="broker",
     )
     assert signin_broker.action_for_pair(config, default_id, "pc") == signin_broker.SigninAction(
         href=f"accounts.html#signin={default_id}@pc",
-        broker_eligible=False,
-        kind="cli",
+        broker_eligible=True,
+        kind="broker",
     )
     assert signin_broker.action_for_pair(config, "claude-extra", "pc") == signin_broker.SigninAction(
         href="accounts.html#signin=claude-extra@pc",
@@ -1391,8 +1389,8 @@ def test_action_for_pair_and_broker_exclude_declared_reserved_default_ids(
     )
 
     intake.box.machines.write_text(LEGACY_DECLARED_DEFAULT_MACHINES, encoding="utf-8")
-    rid = intake.box.request("signin", account=default_id, device="pc")
+    rid = intake.box.request("signin", account="named", device="pc")
     intake.tick()
-    assert intake.launched == []
-    (line,) = intake.lines()
-    assert (line["id"], line["result"], line["error"]) == (rid, "refused", "default-account")
+    assert len(intake.launched) == 1
+    assert intake.launched[0].request.id == rid
+    assert intake.launched[0].home is None

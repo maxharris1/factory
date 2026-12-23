@@ -94,9 +94,9 @@ def test_snapshot_publishes_machine_faults(tmp_path: Path, monkeypatch) -> None:
     log, machines = tmp_path / "poller.log", tmp_path / "machines.yml"
     snapshot = collect_snapshot(db, log, now=NOW, machines_path=machines)
     expected = [
-        {"kind": "unreachable", "device": "box", "title": "box cannot be reached"},
-        {"kind": "down", "device": None, "title": "1 component down"},
-        {"kind": "old-code", "device": None, "title": "1 component on old code"},
+        {"kind": "unreachable", "device": "box", "title": "box is offline"},
+        {"kind": "down", "device": None, "title": "1 service down"},
+        {"kind": "old-code", "device": None, "title": "1 service on older software"},
         {"kind": "ci-pool", "device": None, "title": "CI runner pool: 1 read failing"},
     ]
     assert snapshot["machine_faults"] == expected
@@ -166,22 +166,22 @@ def test_snapshot_handed_fault_matches_the_published_redacted_device(tmp_path: P
     assert faults() == [fault]
 
 
-def test_a_device_with_slot_max_in_machines_local_yml_lists_it(tmp_path: Path, monkeypatch) -> None:
+def test_a_device_with_slot_max_in_machines_local_yml_is_editable(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY", raising=False)
     (tmp_path / "machines.local.yml").write_text(
         "devices:\n  - name: pc\n    slot_max: 4\n    ssh_alias: pc-local\n", encoding="utf-8")
     rows = {row["name"]: row for row in _snapshot(tmp_path)["slots"]["devices"]}
     assert {name: row["local_overrides"] for name, row in rows.items()} == {
-        "box": [], "pc": ["slot_max"], "mac": []}
+        "box": [], "pc": [], "mac": []}
     assert rows["pc"]["slot_max"] == 4
 
 
-def test_local_overrides_name_every_field_settings_apply_refuses(tmp_path: Path, monkeypatch) -> None:
+def test_local_overrides_are_empty_since_settings_apply_edits_local_overlay(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY", raising=False)
     (tmp_path / "machines.local.yml").write_text(
         "devices:\n  - {name: pc, enabled: true, drain: false, slot_max: 4}\n", encoding="utf-8")
     rows = {row["name"]: row for row in _snapshot(tmp_path)["slots"]["devices"]}
-    assert rows["pc"]["local_overrides"] == sorted(FIELDS)
+    assert rows["pc"]["local_overrides"] == []
 
 
 def test_settings_results_keep_only_audit_keys_oldest_first(tmp_path: Path) -> None:
@@ -230,47 +230,44 @@ def _pc_note(snapshot: dict) -> str:
 
 def test_each_card_shows_its_device(tmp_path: Path) -> None:
     page = _devices(_snapshot(tmp_path))
-    assert "3 devices" in page
+    assert "2 active devices of 3" in page
     expect = {
-        "box": ("local · orch host", "3 of 3", "3", "true", ("draining",), ("disabled", "drained")),
-        "pc": ("remote", "0 of 2", "2", "true", (), ("disabled", "draining", "drained")),
-        "mac": ("remote", "0 of 2", "2", "false", ("disabled",), ("draining", "drained")),
+        "box": ("Main host", "3 / 3 jobs", "3", "true", "Finishing jobs", "warn"),
+        "pc": ("Worker", "0 / 2 jobs", "2", "true", "Ready", "muted"),
+        "mac": ("Worker", "0 jobs", "2", "false", "Off", "muted"),
     }
-    for device, (role, held, slot_max, enabled, warns, absent) in expect.items():
+    for device, (role, held, slot_max, enabled, status, tone) in expect.items():
         card = _mc_card(page, device)
         assert f'<span class="chip muted">{role}</span>' in card, device
-        assert f'<span class="mc-m-held">{held} slots held</span>' in card, device
-        assert f'data-field="slot_max" aria-label="slot_max for {device}" value="{slot_max}"' in card, device
+        assert f'<span class="mc-m-held">{held}</span>' in card, device
+        assert f'data-field="slot_max" aria-label="Max jobs for {device}" value="{slot_max}"' in card, device
         assert f'data-field="enabled" aria-pressed="{enabled}"' in card, device
-        for chip in warns:
-            assert f'<span class="chip warn">{chip}</span>' in card, (device, chip)
-        for chip in absent:
-            assert f'">{chip}</span>' not in card, (device, chip)
-    assert "orch host" not in _mc_card(page, "pc")
+        assert f'<span class="chip {tone}">{status}</span>' in card, (device, status)
+    assert "Main host" not in _mc_card(page, "pc")
 
 
-def test_a_drained_device_reads_drained(tmp_path: Path) -> None:
+def test_a_drained_device_reads_paused(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
     snapshot["slots"]["devices"][0]["held"] = 0
     box = _mc_card(_devices(snapshot), "box")
-    assert '<span class="chip ok">drained</span>' in box
-    assert '<span class="mc-m-held">0 of 3 slots held</span>' in box
-    assert '<span class="chip warn">draining</span>' not in box
+    assert '<span class="chip ok">Paused</span>' in box
+    assert '<span class="mc-m-held">0 / 3 jobs</span>' in box
+    assert '<span class="chip warn">Finishing jobs</span>' not in box
 
 
 def test_each_result_sits_on_its_own_card(tmp_path: Path) -> None:
     page = _devices(_snapshot(tmp_path))
     mac = _mc_note(_mc_card(page, "mac"))
-    assert "last change refused: enabled false → true" in mac and "expect does not match" in mac
+    assert "Last change (refused): power false → true" in mac and "expect does not match" in mac
     pc = _mc_note(_mc_card(page, "pc"))
-    assert "last change applied: slot_max 1 → 2" in pc and "refused" not in pc
-    assert "last change failed: drain false → true" in _mc_note(_mc_card(page, "box"))
+    assert "Last change (applied): max jobs 1 → 2" in pc and "refused" not in pc
+    assert "Last change (failed): finish jobs false → true" in _mc_note(_mc_card(page, "box"))
 
 
 def test_a_pending_result_names_the_waiter_left_to_restart(tmp_path: Path) -> None:
     note = _pc_note(_snapshot(tmp_path, [PENDING]))
-    assert "last change pending:" in note
-    assert "restart pending: waiter-codex-bot" in note
+    assert "Last change (pending):" in note
+    assert "restarting waiter-codex-bot" in note
 
 
 VERSIONED = {**AUDIT[0], "id": "e" * 16, "result": "applied", "version": 1}
@@ -283,8 +280,8 @@ def test_a_versioned_change_is_pending_until_the_poller_adopts_it(tmp_path: Path
     assert (old["result"], "waiting" in old) == ("applied", False), "a line with no version keeps its result"
     assert (versioned["result"], versioned["waiting"]) == ("pending", True)
     note = _pc_note(snapshot)
-    assert "last change pending:" in note
-    assert "waiting for the poller&#x27;s next cycle" in note
+    assert "Last change (pending):" in note
+    assert "waiting for the next check-in" in note
 
 
 def test_a_versioned_change_is_applied_once_the_poller_adopts_it(tmp_path: Path) -> None:
@@ -292,8 +289,8 @@ def test_a_versioned_change_is_applied_once_the_poller_adopts_it(tmp_path: Path)
     (versioned,) = snapshot["settings"]["results"]
     assert (versioned["result"], versioned["waiting"]) == ("applied", False)
     note = _pc_note(snapshot)
-    assert "last change applied:" in note
-    assert "waiting" not in note and "pending" not in note
+    assert "Last change (applied):" in note
+    assert "waiting for the next check-in" not in note and "pending" not in note
 
 
 @pytest.mark.parametrize("entry", [VERSIONED, {**PENDING, "pending": ["poller"], "version": 1}],
@@ -308,8 +305,8 @@ def test_a_pending_change_stays_pending_once_the_poller_adopts_it(tmp_path: Path
     (row,) = snapshot["settings"]["results"]
     assert (row["result"], row.get("waiting")) == ("pending", None)
     note = _pc_note(snapshot)
-    assert "last change pending:" in note
-    assert "restart pending: waiter-codex-bot" in note
+    assert "Last change (pending):" in note
+    assert "restarting waiter-codex-bot" in note
 
 
 @pytest.mark.parametrize("seen", [{"codex": 1}, {"codex": 2}])
@@ -318,7 +315,7 @@ def test_a_pending_change_is_applied_once_the_waiter_places_by_it(tmp_path: Path
     (row,) = snapshot["settings"]["results"]
     assert row["result"] == "applied"
     note = _pc_note(snapshot)
-    assert "last change applied:" in note
+    assert "Last change (applied):" in note
     assert "pending" not in note
 
 
@@ -373,7 +370,7 @@ def test_a_device_card_drops_account_lines(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path, [entry])
     pc = _mc_card(_devices(snapshot), "pc")
     assert "doctor" not in pc
-    assert "no changes yet" in _mc_note(pc)
+    assert "No recent changes" in _mc_note(pc)
 
 
 def _landed(id_: str, version: int | None, **extra: object) -> dict:
@@ -484,8 +481,8 @@ def test_a_superseded_slot_max_never_keeps_restart_pending(tmp_path: Path) -> No
         first, second = snapshot["settings"]["results"]
         assert (first["result"], first["superseded_by"]) == ("superseded", "2" * 16)
         note = _pc_note(snapshot)
-        assert f"last change {second['result']}: slot_max 1 → 4" in note
-        assert note.count("restart pending") == (1 if second["result"] == "pending" else 0)
+        assert f"Last change ({second['result']}): max jobs 1 → 4" in note
+        assert note.count("restarting ") == (1 if second["result"] == "pending" else 0)
     assert second_adopted["settings"]["results"][1]["result"] == "pending"
     assert waiter_restarted["settings"]["results"][1]["result"] == "applied"
-    assert "restart pending" not in _pc_note(waiter_restarted)
+    assert "restarting " not in _pc_note(waiter_restarted)

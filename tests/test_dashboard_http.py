@@ -3195,8 +3195,8 @@ REFUSED = [
     ("set", "api-key", {"field": "paused", "expect": False, "value": True}, 403, "read-only"),
     ("remove", "claude-default", {"expect": {"harness": "claude", "max_jobs": None, "paused": False,
                                              "signed_in_on": ["box"]}}, 403, "read-only"),
-    ("doctor", "claude-default", {"device": "box"}, 403, "read-only"),
-    ("signout", "claude-default", {"device": "box"}, 403, "read-only"),
+    ("doctor", "api-key", {"device": "box"}, 403, "read-only"),
+    ("signout", "api-key", {"device": "box"}, 403, "read-only"),
     ("signout", "claude-max", {"device": "laptop"}, 404, "not-in-snapshot"),
     ("signout", "claude-max", {"device": ["box"]}, 400, "bad-value"),
     ("add", "claude-default", {"harness": "claude", "max_jobs": 3, "signed_in_on": []}, 403, "read-only"),
@@ -3251,17 +3251,29 @@ DECLARED_DEFAULT_VIEW = {"harness": "claude", "max_jobs": 2, "paused": False,
     ("set", {"field": "paused", "expect": False, "value": True}),
     ("set", {"field": "signed_in_on", "expect": ["box"], "value": []}),
     ("remove", {"expect": DECLARED_DEFAULT_VIEW}),
-    ("prepare", {"device": "box"}),
-    ("doctor", {"device": "box"}),
-    ("signout", {"device": "box"}),
 ])
-def test_a_declared_default_account_is_refused_and_writes_nothing(
+def test_a_declared_default_account_refuses_config_edits_and_writes_nothing(
     account_client: Client, actions_site: Path, spool: Path, op, fields
 ) -> None:
     snapshot = {**SNAPSHOT, "accounts": [DECLARED_DEFAULT]}
     (actions_site / "status.json").write_text(json.dumps(snapshot))
     assert account(account_client, op, "claude-default", **fields) == (403, {"error": "read-only"})
     assert list(spool.iterdir()) == []
+
+
+@pytest.mark.parametrize("op,fields", [
+    ("prepare", {"device": "box"}),
+    ("doctor", {"device": "box"}),
+    ("signout", {"device": "box"}),
+])
+def test_a_declared_default_account_allows_pair_ops(
+    account_client: Client, actions_site: Path, spool: Path, op, fields
+) -> None:
+    snapshot = {**SNAPSHOT, "accounts": [DECLARED_DEFAULT]}
+    (actions_site / "status.json").write_text(json.dumps(snapshot))
+    status, answer = account(account_client, op, "claude-default", **fields)
+    assert status == 202 and set(answer) == {"id"}
+    assert [path.name for path in spool.iterdir()] == [f"{answer['id']}.json"]
 
 
 @pytest.mark.parametrize("op,name,fields,status,code", REFUSED)
@@ -4627,7 +4639,6 @@ SIGNIN_REFUSED = [
                  id="undeclared-device"),
     pytest.param(None, {}, "codex-pro", "pc-wsl-bots", 404, "not-in-snapshot",
                  id="device-of-another-account"),
-    pytest.param(None, {}, "claude-default", "box", 403, "read-only", id="default-account"),
     pytest.param(None, {}, "api-key", "box", 403, "read-only", id="external-account"),
     pytest.param(None, {}, "claude-max", "box", 409, "running-job", id="running-job"),
     pytest.param(None, {}, "has space", "box", 400, "bad-value", id="bad-account"),

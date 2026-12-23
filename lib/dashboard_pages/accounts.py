@@ -15,16 +15,14 @@ from lib.schema import EFFORTS, HARNESSES, MODEL_TOKEN
 
 SELF_HEAL = (f"every {heal.PASS_SECONDS // 60} minutes; at most {heal.MAX_ATTEMPTS} restarts of a component "
              f"in {heal.WINDOW_SECONDS // 60} minutes; never overrides an operator's stop")
-ACCOUNTS_NOTE = "each one belongs on every device that runs its harness"
-ADD_NOTE = ("All devices that run the harness are selected by default. Untick any exceptions. "
-            "Adding an account declares it on these devices; it does not sign in.")
-CHECK_NOTE = ("Check sign-in is today's Run doctor: it asks the harness on each declared device whether the account is signed in "
-              "and on which plan. It changes nothing.")
+ACCOUNTS_NOTE = "click any device to inspect or sign in"
+ADD_NOTE = "Choose which devices should use this account. You can sign in right after adding it."
+CHECK_NOTE = "Checking sign-in verifies each online device without changing anything."
 UNAVAILABLE_DEVICES = "Some device names are unavailable here. Add those devices in machines.yml."
-CALLBACK_REMIND = ("After signing in, paste the localhost redirect URL from your browser address bar "
-                   "(never share it with anyone).")
-SECRET_HINT = "Write-only: stored on orch_host (0600) and pushed to devices over SSH stdin."
-AUTH_MODES = (("oauth", "OAuth"), ("api_key", "API key"), ("endpoint", "Local endpoint"))
+CALLBACK_REMIND = ("After signing in, your browser may show a localhost page that can't be reached — that's normal. "
+                   "Copy the full URL from your address bar and paste it here (never share it with anyone).")
+SECRET_HINT = "Stored securely on the orchestrator (0600) and synced to devices over SSH."
+AUTH_MODES = (("oauth", "Browser sign-in"), ("api_key", "API key"), ("endpoint", "Local endpoint"))
 ENDPOINT_SCOPES = (("local", "Local"), ("tailnet", "Tailnet"))
 PLACEMENTS = (("explicit", "Choose devices"), ("all", "All devices"), ("shard", "Shard across K"))
 SCORECARD_TITLE = "RSI Outcome Scorecard"
@@ -39,8 +37,8 @@ SIGN_STATES: dict[str, tuple[str, str]] = {
 }
 NEEDS_SIGN_IN = ("signed-out", "mismatch")
 READ_ONLY_TEXT: dict[str, str] = {
-    "default": "read-only: a device's own login",
-    "external": "read-only: external account",
+    "default": "device default",
+    "external": "external",
 }
 
 ROLES = ("build", "review", "plan", "orchestrate", "qa")
@@ -285,6 +283,8 @@ SCRIPT = (
 class Square(NamedTuple):
     device: str
     state: str
+    enabled: bool = True
+    primary: bool = False
 
 
 class Room(NamedTuple):
@@ -308,6 +308,8 @@ class AccountRow(NamedTuple):
     paused: bool = False
     placement: str = "explicit"
     shard_count: int | None = None
+    label: str | None = None
+    can_manage: bool = False
 
 
 class Rule(NamedTuple):
@@ -976,16 +978,26 @@ def _identity_key(raw_hash: object, fallback: str) -> str:
 def squares(account: dict, snapshot: dict) -> tuple[Square, ...]:
     devices = (snapshot.get("slots") or {}).get("devices") or []
     harness = str(account.get("harness") or "")
-    declared: dict[str, tuple[str, object]] = {}
+    declared: dict[str, tuple[str, object, bool, bool]] = {}
     for entry in account.get("signed_in_on") or ():
         if isinstance(entry, dict) and entry.get("device"):
             dev_name = str(entry["device"])
-            declared[_identity_key(entry.get("device_hash"), dev_name)] = (dev_name, entry.get("status"))
-    probe_down = {
-        _identity_key(d.get("device_hash"), str(d["name"]))
-        for d in devices
-        if isinstance(d, dict) and d.get("name") and _reach(d.get("probe"))[0] == "out of reach"
-    }
+            declared[_identity_key(entry.get("device_hash"), dev_name)] = (
+                dev_name,
+                entry.get("status"),
+                entry.get("device_enabled") is not False,
+                entry.get("primary") is True,
+            )
+    probe_down: set[str] = set()
+    disabled_devices: set[str] = set()
+    for d in devices:
+        if not isinstance(d, dict) or not d.get("name"):
+            continue
+        key = _identity_key(d.get("device_hash"), str(d["name"]))
+        if _reach(d.get("probe"))[0] == "out of reach":
+            probe_down.add(key)
+        if d.get("enabled") is False:
+            disabled_devices.add(key)
     ordered: list[tuple[str, str]] = []
     seen: set[str] = set()
     for d in devices:
@@ -996,23 +1008,26 @@ def squares(account: dict, snapshot: dict) -> tuple[Square, ...]:
         if ((harness and harness in (d.get("harnesses") or ())) or key in declared) and key not in seen:
             seen.add(key)
             ordered.append((key, name))
-    for key, (dev_name, _) in declared.items():
+    for key, (dev_name, _, _, _) in declared.items():
         if key not in seen:
             seen.add(key)
             ordered.append((key, dev_name))
     result: list[Square] = []
     for key, name in ordered:
-        if key not in declared:
+        pair = declared.get(key)
+        dev_enabled = (key not in disabled_devices) and (pair is None or pair[2])
+        primary = bool(pair and pair[3])
+        if pair is None:
             state = "absent"
         elif key in probe_down:
             state = "unreachable"
         else:
-            status = declared[key][1]
+            status = pair[1]
             if status in SIGN_STATES and status != "absent":
                 state = str(status)
             else:
                 state = "unchecked"
-        result.append(Square(name, state))
+        result.append(Square(name, state, dev_enabled, primary))
     return tuple(result)
 
 
@@ -1028,6 +1043,7 @@ def accounts_model(snapshot: dict) -> tuple[AccountRow, ...]:
         if not isinstance(account, dict):
             continue
         acc_id = str(account.get("id") or account.get("name") or "")
+        acc_label = _non_empty(account.get("label"))
         acc_hash = _non_empty(account.get("account_hash"))
         harness = str(account.get("harness") or "")
         plan = _non_empty(account.get("plan"))
@@ -1036,7 +1052,7 @@ def accounts_model(snapshot: dict) -> tuple[AccountRow, ...]:
             fr = _floor()._room(usage_entry, now)
             room = Room(fr.left, fr.tone, fr.lit, fr.note)
         else:
-            room = Room("n/a", "muted", 0, "")
+            room = Room("—", "muted", 0, "")
         not_tracked = _non_empty(account.get("not_tracked"))
         detail = room.note or (f"not tracked: {not_tracked}" if not_tracked else "")
         windows = " · ".join(part for part in (plan, detail) if part)
@@ -1044,15 +1060,18 @@ def accounts_model(snapshot: dict) -> tuple[AccountRow, ...]:
         read_only = ro if isinstance(ro, str) and ro in READ_ONLY_TEXT else None
         strip_key = f"head-{harness}-{acc_hash or acc_id}"
         raw_id = account.get("id")
-        can_check = (ro is None and harness != EXTERNAL and isinstance(raw_id, str)
-                     and ACCOUNT_ID.fullmatch(raw_id) is not None and raw_id not in DEFAULT_ACCOUNT_IDS)
+        valid_id = isinstance(raw_id, str) and ACCOUNT_ID.fullmatch(raw_id) is not None
+        can_check = ro != "external" and harness != EXTERNAL and valid_id
+        can_manage = ro is None and harness != EXTERNAL and valid_id and raw_id not in DEFAULT_ACCOUNT_IDS
         auth_mode = _non_empty(account.get("auth_mode")) or "oauth"
         paused = bool(account.get("paused"))
         placement = _non_empty(account.get("placement")) or "explicit"
         raw_shards = account.get("shard_count")
         shard_count = raw_shards if type(raw_shards) is int else None
-        rows.append(AccountRow(acc_id, harness, plan, room, windows, squares(account, snapshot), read_only,
-                               strip_key, can_check, auth_mode, paused, placement, shard_count))
+        rows.append(AccountRow(
+            acc_id, harness, plan, room, windows, squares(account, snapshot), read_only,
+            strip_key, can_check, auth_mode, paused, placement, shard_count, acc_label, can_manage,
+        ))
     return tuple(rows)
 
 
@@ -1068,12 +1087,18 @@ def _account_row_html(row: AccountRow) -> str:
         cell=2,
         height=8,
     )
-    devs = "".join(
-        f'<span class="mc-a-dv {SIGN_STATES[sq.state][0]}" data-device="{_e(sq.device)}" data-state="{_e(sq.state)}">'
-        f'<span class="mc-a-sq" aria-hidden="true"></span>{_e(sq.device)}{_span("vh", ", " + SIGN_STATES[sq.state][1])}'
-        "</span>"
-        for sq in row.squares
-    )
+    devs_parts = []
+    for sq in row.squares:
+        tone, label = SIGN_STATES[sq.state]
+        cls = "mc-a-dv muted is-off" if not sq.enabled else f"mc-a-dv {tone}"
+        suffix = " · off" if not sq.enabled else (" · sign in" if sq.state == "signed-out" else (" · wrong login" if sq.state == "mismatch" else ""))
+        sr_label = "device off" if not sq.enabled else label
+        devs_parts.append(
+            f'<span class="{cls}" data-device="{_e(sq.device)}" data-state="{_e(sq.state)}">'
+            f'<span class="mc-a-sq" aria-hidden="true"></span>{_e(sq.device)}{_e(suffix)}{_span("vh", ", " + sr_label)}'
+            "</span>"
+        )
+    devs = "".join(devs_parts)
     ro = (
         f'<span class="mc-a-ro">{_chip(READ_ONLY_TEXT[row.read_only], "muted")}</span>'
         if row.read_only in READ_ONLY_TEXT else ""
@@ -1083,7 +1108,9 @@ def _account_row_html(row: AccountRow) -> str:
         '<span class="mc-m-out" role="status"></span>' if row.can_check else ""
     )
     signin = "".join(
-        _span("muted", f"{sq.device}: sign in at the device") for sq in row.squares if sq.state in NEEDS_SIGN_IN
+        _span("muted", f"{sq.device}: sign in at the device")
+        for sq in row.squares
+        if sq.enabled and sq.state in NEEDS_SIGN_IN
     )
     badges = ""
     if row.auth_mode == "api_key":
@@ -1096,10 +1123,12 @@ def _account_row_html(row: AccountRow) -> str:
         badges += _chip("all devices", "muted")
     if row.paused:
         badges += _chip("paused", "warn")
+    title = row.label or row.id
+    sub_id = _span("mc-a-subid", row.id) if row.label and row.label != row.id else ""
     return (
         f'<div class="mc-a-row" data-account="{_e(row.id)}" data-harness="{_e(row.harness)}">'
         f'<span class="mc-a-who"><span class="mc-a-chip mc-a-rt-h-{_harness_cls(row.harness)}">{_e(row.harness)}</span>'
-        f'<b class="mc-a-id">{_e(row.id)}</b>{badges}</span>'
+        f'<span class="mc-a-name"><b class="mc-a-id">{_e(title)}</b>{sub_id}</span>{badges}</span>'
         f'<span class="mc-a-room"><span class="mc-a-meter" aria-hidden="true">{meter}</span>'
         f'<b class="mc-a-left {row.room.tone}">{_e(row.room.left)}</b></span>'
         f'<span class="mc-a-win">{_e(row.windows)}</span>'
@@ -1109,51 +1138,67 @@ def _account_row_html(row: AccountRow) -> str:
     )
 
 
-def _add_devices(snapshot: dict, harness: str) -> tuple[tuple[str, ...], bool]:
-    names = tuple(
-        device.get("name") for device in (snapshot.get("slots") or {}).get("devices") or ()
+def _add_devices(snapshot: dict, harness: str) -> tuple[tuple[tuple[str, bool], ...], bool]:
+    raw = [
+        (device.get("name"), device.get("enabled") is not False)
+        for device in (snapshot.get("slots") or {}).get("devices") or ()
         if isinstance(device, dict) and harness in (device.get("harnesses") or ())
+    ]
+    valid: list[tuple[str, bool]] = []
+    seen: set[str] = set()
+    for name, enabled in raw:
+        if isinstance(name, str) and DEVICE_NAME.fullmatch(name) and name != EXTERNAL:
+            if name not in seen:
+                seen.add(name)
+                valid.append((name, enabled))
+    valid_count = sum(
+        1 for name, _ in raw
+        if isinstance(name, str) and DEVICE_NAME.fullmatch(name) and name != EXTERNAL
     )
-    valid = tuple(name for name in names
-                  if isinstance(name, str) and DEVICE_NAME.fullmatch(name) and name != EXTERNAL)
-    return tuple(dict.fromkeys(valid)), len(valid) != len(names)
+    return tuple(valid), valid_count != len(raw)
 
 
-def _add_account_html(devices: tuple[str, ...], unavailable: bool) -> str:
+def _add_account_html(devices: tuple[tuple[str, bool], ...], unavailable: bool) -> str:
     options = "".join(f'<option value="{h}">{h}</option>' for h in SIGNIN_HARNESSES)
     auth_options = "".join(f'<option value="{k}">{_e(label)}</option>' for k, label in AUTH_MODES)
     scope_options = "".join(f'<option value="{k}">{_e(label)}</option>' for k, label in ENDPOINT_SCOPES)
     place_options = "".join(f'<option value="{k}">{_e(label)}</option>' for k, label in PLACEMENTS)
     boxes = "".join(
-        f'<label><input type="checkbox" data-device="{_e(name)}" checked="" disabled="">{_e(name)}</label>'
-        for name in devices
+        f'<label{"" if enabled else " class=\"muted\""}>'
+        f'<input type="checkbox" data-device="{_e(name)}"{" checked=\"\"" if enabled else ""} disabled="">'
+        f'{_e(name)}{"" if enabled else " (off)"}</label>'
+        for name, enabled in devices
     )
     if unavailable:
         boxes += _span("muted", UNAVAILABLE_DEVICES)
     elif not boxes:
         boxes = '<span class="muted">No devices run this harness.</span>'
     return (
-        '<div class="mc-a-add"><b>Add an account</b><div class="mc-a-add-fields">'
-        '<label>id<input type="text" data-field="id" placeholder="account id" disabled=""></label>'
-        '<label>harness<select data-field="harness" disabled="">' + options + '</select></label>'
-        '<label>max jobs<input type="number" data-field="max_jobs" min="1" max="64" '
+        '<details class="mc-a-add-details"><summary class="mc-a-add-toggle">+ Add account</summary>'
+        '<div class="mc-a-add"><div class="mc-a-add-fields">'
+        '<label>Account name<input type="text" data-field="id" placeholder="e.g. claude-work" disabled=""></label>'
+        '<label>Provider<select data-field="harness" disabled="">' + options + '</select></label>'
+        '<label>Max jobs<input type="number" data-field="max_jobs" min="1" max="64" '
         'placeholder="1–64" disabled=""></label>'
-        '<label>auth<select data-field="auth_mode" disabled="">' + auth_options + '</select></label>'
-        '<label>placement<select data-field="placement" disabled="">' + place_options + '</select></label>'
         '<button class="mc-a-rt-btn" type="button" data-op="add" disabled="">Add account</button></div>'
-        '<div class="mc-a-add-extra" hidden>'
-        '<label hidden>endpoint<input type="url" data-field="endpoint" placeholder="local or tailnet URL" disabled=""></label>'
-        '<label hidden>scope<select data-field="endpoint_scope" disabled="">' + scope_options + '</select></label>'
-        '<label hidden>shards<input type="number" data-field="shard_count" min="1" max="64" placeholder="1–64" disabled=""></label>'
-        '<label hidden>api key<input type="password" data-field="api_key" autocomplete="off" placeholder="write-only" disabled=""></label>'
-        '</div>'
         '<div class="mc-a-add-devices" role="group" aria-label="Devices">' + boxes + '</div>'
+        '<details class="mc-a-add-adv"><summary>Advanced options (API key, local endpoint, sharding)</summary>'
+        '<div class="mc-a-add-fields">'
+        '<label>Auth<select data-field="auth_mode" disabled="">' + auth_options + '</select></label>'
+        '<label>Placement<select data-field="placement" disabled="">' + place_options + '</select></label>'
+        '</div>'
+        '<div class="mc-a-add-extra" hidden>'
+        '<label hidden>Endpoint<input type="url" data-field="endpoint" placeholder="local or tailnet URL" disabled=""></label>'
+        '<label hidden>Scope<select data-field="endpoint_scope" disabled="">' + scope_options + '</select></label>'
+        '<label hidden>Shards<input type="number" data-field="shard_count" min="1" max="64" placeholder="1–64" disabled=""></label>'
+        '<label hidden>API key<input type="password" data-field="api_key" autocomplete="off" placeholder="write-only" disabled=""></label>'
+        '</div></details>'
         '<span class="mc-m-out" role="status"></span>'
-        f'<p>{_e(ADD_NOTE)}</p><p class="muted">{_e(CHECK_NOTE)}</p></div>'
+        f'<p>{_e(ADD_NOTE)}</p></div></details>'
     )
 
 
-def accounts_panel(rows: tuple[AccountRow, ...], devices: tuple[tuple[str, ...], bool], alerts: str = "") -> str:
+def accounts_panel(rows: tuple[AccountRow, ...], devices: tuple[tuple[tuple[str, bool], ...], bool], alerts: str = "") -> str:
     count = f"{_plural(len(rows), 'account')} · {ACCOUNTS_NOTE}"
     inner = '<div class="mc-a-rows">' + "".join(_account_row_html(row) for row in rows) + "</div>" if rows else ""
     return _panel("mc-accounts", "Accounts", alerts + inner + _add_account_html(*devices), count=count)
@@ -1163,9 +1208,9 @@ def _attention_list(pairs: list[dict[str, object]]) -> str:
     rows = []
     for pair in pairs:
         label = f"{pair['account']}@{pair['device']}"
-        status = "held" if pair["held"] else "signed-out"
+        status = "needs attention" if pair["held"] else "signed out"
         href = pair["signin_href"]
-        action = f'<a href="{_e(href)}">Sign in</a>' if href else ""
+        action = f'<a class="mc-a-alert-btn" href="{_e(href)}">Sign in</a>' if href else ""
         rows.append(
             f'<li class="mc-a-alert">{_span("mc-a-pair", label)}'
             f'{_span("mc-a-status", status)}{action}</li>'

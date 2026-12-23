@@ -179,6 +179,8 @@ def _signed_in_on(
         entries.append({
             "device": device.name,
             "device_hash": identity_hash(device.name),
+            "device_enabled": bool(device.enabled),
+            "primary": device.account_for(account.harness) == account.id,
             "status": status,
             "auth_method": method if method in methods else None,
             "subscription_type": subscription
@@ -269,6 +271,7 @@ def read_accounts(
             "id": account.id,
             "account_hash": identity_hash(account.id),
             "harness": account.harness,
+            "label": safe_text(account.label),
             "plan": safe_text(account.plan),
             "auth_mode": account.auth_mode,
             "endpoint": account.endpoint,
@@ -292,6 +295,8 @@ def read_accounts(
 
 
 def needs_pair_attention(entry: Mapping[str, object]) -> bool:
+    if entry.get("device_enabled") is False:
+        return False
     return bool(entry.get("held")) or entry.get("status") == "signed-out"
 
 
