@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import stat
 from collections import Counter, defaultdict
@@ -270,6 +271,18 @@ def _collect_bindings(
     if isinstance(bindings, Refusal):
         return bindings
     return min(item.observed_at for item in records), bindings
+
+
+def trusted_identity(evidence: TrustedEvidence | None, profile: ProfileKey) -> tuple[str, str] | None:
+    """Return the login digest and account that trusted evidence names for the profile, or None unless both are unique.
+
+    It is for control of a run already sent, so it accepts evidence of any age.
+    """
+    collected = _collect_bindings(evidence, profile, math.inf, math.inf, defaultdict(set))
+    if isinstance(collected, Refusal):
+        return None
+    identities = {(login_digest(item.login), item.account) for item in collected[1]}
+    return identities.pop() if len(identities) == 1 else None
 
 
 def _candidate_scope(

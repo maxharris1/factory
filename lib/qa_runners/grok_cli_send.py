@@ -1295,7 +1295,8 @@ class GrokCliSender:
         return account if type(account) is str else None
 
     def sent_run(self, agent_id: str) -> SentRun | None:
-        """Return what the readable receipts say about ``agent_id``, or None without one. A conflict raises."""
+        """Return what the receipts say about ``agent_id``, or None without one. A conflicting or damaged one raises."""
+        named = 0
         receipts: list[dict[str, object]] = []
         try:
             with _open_lanes(Path(self._config.work_root), None, create=False) as lanes:
@@ -1303,6 +1304,10 @@ class GrokCliSender:
                     if entry.startswith(".") or not entry.endswith(".json"):
                         continue
                     with suppress(LaunchFailed, RunnerOutage):
+                        raw = _decode_json_bytes(_read_optional_state(lanes, entry) or b"")
+                        if type(raw) is not dict or raw.get("agent_id") != agent_id:
+                            continue
+                        named += 1
                         receipt = _load_receipt(lanes, entry.removesuffix(".json"))
                         if receipt is not None and receipt.get("agent_id") == agent_id:
                             receipts.append(receipt)
@@ -1312,7 +1317,7 @@ class GrokCliSender:
             found = {_sent_run(receipt, agent_id) for receipt in receipts}
         except (KeyError, TypeError, ValueError):
             raise _fail("receipt-binding-mismatch") from None
-        if len(found) > 1:
+        if len(found) > 1 or named != len(receipts):
             raise _fail("receipt-binding-mismatch")
         return found.pop() if found else None
 

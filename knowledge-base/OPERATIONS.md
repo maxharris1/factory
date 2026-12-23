@@ -245,9 +245,11 @@ ranking change. A missing, changed or conflicting binding is refused without a
 resend. The send receipt records the login digest and the identity of the `HOME`
 and `GROK_HOME` directories. Ownership, description, polling, stops and recovery
 all need the same run, directories and login. Trusted evidence must name that
-login alone: a new, second, missing or unreadable one is refused. Polls, stops
-and recovery check again before they accept a result. A lifecycle's `home` and
-`GROK_HOME` must be its account's own.
+login alone, and must bind it to the receipt's account alone: a new, second,
+missing or unreadable login or account is refused. So is a run whose receipt is
+missing, damaged or has no owner, because neither lifecycle state nor a launch
+attempt records the login. Polls, stops and recovery check again before they
+accept a result. A lifecycle's `home` and `GROK_HOME` must be its account's own.
 This also applies to a single `lifecycle`. The
 [pool worker tests](../tests/test_qa_grok_cli_pool_worker.py) cover this and the
 recovery of a lost reply on an exhausted account.

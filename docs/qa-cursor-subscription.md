@@ -258,7 +258,8 @@ common root during rollback. Older runs may predate these markers.
      a fresh check. A paused, signed-out or unbound account does not. It never
      resends.
    - A receipt without an `owner` predates this check. The worker cannot reconcile
-     it, and can stop its run only with a saved launch attempt.
+     it or control its run, even with a saved launch attempt. The same is true
+     when the receipt is missing or unreadable. Use the attended control below.
 3. Let remaining runs finish or cancel them. Check the remote terminal state.
    An acknowledgement alone leaves the stop unconfirmed. For a closed lane,
    a missing source, or an unresolved match, use the attended hosted control
