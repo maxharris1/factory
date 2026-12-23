@@ -183,6 +183,13 @@ at selection and again immediately before sending. The
 a signed-out status, a changed directory and a healthy second account. A
 positive status alone cannot establish identity or spending protection.
 
+For a base comparison, the trusted host may supply `ProductionOptIn.base_checkout`
+alongside the head checkout. Use a separate clean, published disposable branch
+at the trusted base in the same environment. The [planner](../lib/qa_runners/grok_cli.py)
+selects it only for a lane requesting that sole commit. Both lanes still need
+their own approval checks and launch receipts. The [offline revision tests](../tests/test_qa_grok_cli_revision.py)
+exercise both checkouts, a restart and refusals.
+
 For the [registered worker](../lib/qa_runners/cursor_cloud.py), call
 `subscription_inputs(opt_in, read_status)` for each new selection. This returns
 a copy of the production inputs with the dispatcher's live account reader

@@ -9,11 +9,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from lib.commands import qa as qa_command
 from lib.qa_runners import Launched, LaunchFailed, RunnerOutage, grok_cli_send, submission_uncertain
+from lib.qa_runners.cursor_cloud import CursorCloudRunner
 from lib.qa_runners.grok_cli import (
     GrokCliTransport, LaunchPreparation, ReadinessDecision, evaluate_production_readiness, plan_production_launch,
 )
 from lib.qa_runners.grok_cli_contract import AbsenceDecision, grok_cli_2_0_25_help
+from lib.qa_runners.grok_cli_lifecycle import GrokCliLifecycle
 from lib.qa_runners.grok_cli_plan import CheckoutSpec, PinRequest
 from lib.qa_runners.grok_cli_qualification import (
     ControlVerification, QualifiedRevision, RevisionControl, evaluate_revision, help_digest,
@@ -30,9 +33,13 @@ from tests.test_qa_grok_cli_qualification import (
 )
 from tests.test_qa_grok_cli_send import _config, fake_cli as fake_cli, work_root as work_root
 from tests.test_qa_grok_cli_worker import (
+    cloud_worker as cloud_worker, _status_reply, _TrustedHost,
     _BOUND_MAX_AGE, _EMPTY_LISTING, _LIVE_HELP, _PINNED_PARAMS, _allow_lifecycle_cli, _clap_help, _cli_calls, _receipts,
     _with_2_0_25_help, no_rest as no_rest, ready as ready,
 )
+
+_REAL_LAUNCH = CursorCloudRunner.launch
+_REAL_LIFECYCLE = {name: getattr(GrokCliLifecycle, name) for name in ("stop", "stop_run", "observe_run")}
 
 _SENDER_CALLS = [
     (owner, name, getattr(owner, name))
@@ -833,3 +840,139 @@ def test_submission_gate_refuses_what_it_did_not_plan(rig):
         with pytest.raises(LaunchFailed, match=f"^grok-transport-{code}$"):
             gate(**changes)
     assert repr(rig.control).startswith("<") and POLICY not in repr(rig.control)
+
+
+def _published_base(rig):
+    head = rig.opt_b.checkout
+    base = head.trusted_base
+    root = Path(head.checkout_dir)
+    folder = root.parent / "base-check"
+    _git(root, "worktree", "add", "-b", "qa/disposable-base", str(folder), base)
+    _git(folder, "push", "-u", "origin", "HEAD")
+    return replace(head, checkout_dir=folder, head=base)
+
+
+def _base_lane(rig):
+    return replace(rig.lane_b, lane_id="base-check", commits=(rig.opt_b.checkout.trusted_base,), brief="BASE_BRIEF")
+
+
+def test_one_transport_sends_and_adopts_distinct_head_and_base(rig):
+    base = _published_base(rig)
+    opt = replace(rig.opt_b, base_checkout=base)
+    transport = rig.transport(opt, rig.control)
+    base_lane = _base_lane(rig)
+    rig.configure("run-head")
+    assert transport.launch(rig.lane_b).agent_id == "run-head"
+    rig.configure("run-base", list_pages=_listing(_run(rig.lane_b, "run-head")))
+    assert transport.launch(base_lane).agent_id == "run-base"
+    head_send, base_send = rig.cli.invocations()
+    assert head_send["cwd"] == str(opt.checkout.checkout_dir)
+    assert base_send["cwd"] == str(base.checkout_dir)
+    assert f"tested commit: {opt.checkout.head}" in head_send["stdin"]
+    assert f"tested commit: {base.head}" in base_send["stdin"]
+    assert "kind: base" in base_send["stdin"] and rig.lane_b.brief not in base_send["stdin"]
+    assert len(_receipts(rig.work_root)) == 2
+    restarted = rig.transport(replace(opt, enabled=False), rig.control)
+    for lane, agent in ((rig.lane_b, "run-head"), (base_lane, "run-base")):
+        replay = restarted.launch(lane)
+        assert replay.agent_id == agent and replay.adopted is True
+    assert len(rig.cli.invocations()) == 2
+
+
+@pytest.mark.parametrize("bad", ["absent", "wrong-head", "wrong-base", "wrong-env", "swapped-dir", "dirty", "no-control"])
+def test_base_checkout_cannot_bypass_production_checks(rig, bad):
+    spec = _published_base(rig)
+    if bad == "wrong-head":
+        spec = replace(spec, head=rig.opt_b.checkout.head)
+    elif bad == "wrong-base":
+        spec = replace(spec, trusted_base=rig.opt_b.checkout.head)
+    elif bad == "wrong-env":
+        spec = replace(spec, environment_name="other")
+    elif bad == "swapped-dir":
+        spec = replace(spec, checkout_dir=rig.opt_b.checkout.checkout_dir)
+    elif bad == "dirty":
+        (Path(spec.checkout_dir) / "file").write_text("uncommitted")
+    opt = replace(rig.opt_b, base_checkout=None if bad == "absent" else spec)
+    control = None if bad == "no-control" else rig.control
+    with pytest.raises(LaunchFailed):
+        rig.transport(opt, control).launch(_base_lane(rig))
+    assert not rig.cli.invocations() and not _receipts(rig.work_root)
+
+
+def test_dispatcher_base_checkout_uses_distinct_checkout(tmp_path, rig, cloud_worker, monkeypatch):
+    from tests import test_qa_cloud
+
+    # The qualification fixtures normally forbid runner calls. Use real runner
+    # methods here with the fake binaries only. no_rest still traps API calls.
+    _allow_lifecycle_cli(monkeypatch)
+    monkeypatch.setattr(CursorCloudRunner, "launch", _REAL_LAUNCH)
+    for name, method in _REAL_LIFECYCLE.items():
+        monkeypatch.setattr(GrokCliLifecycle, name, method)
+    base = _published_base(rig)
+    opt = replace(rig.opt_b, base_checkout=base)
+    monkeypatch.setattr(test_qa_cloud, "BASE", base.head)
+    lab = test_qa_cloud.Lab(tmp_path / "lab", lanes=1, runners=("cursor-cloud",), gate="block")
+    trusted = lab.run.thread.base
+    qa = trusted.factory.qa
+    config = replace(qa.runners[0], environment=base.environment_name, model="grok-4.7")
+    factory = replace(trusted.factory, qa=replace(qa, runners=(config,)))
+    lab.run.thread.base = replace(trusted, factory=factory)
+    lab.current_head = opt.checkout.head
+    lab.head_outcome["qa-1"] = "failed"
+
+    rig.configure("run-head")
+    cloud_worker.use_lifecycle({"help": _raw(STOP_HELP), **_status_reply("run-head", "stopped")})
+    host = _TrustedHost(tmp_path, cloud_worker)
+    source = cloud_worker.source(opt, revision_control=rig.control)
+    # Start with the Lab's initialized dispatch database, before enqueueing.
+    argv = ["--db", str(lab.run.queue.path), "--orch", str(host.orch), "--once"]
+    driver = host._started(lambda: qa_command.run_trusted_qa_worker(argv, personal_cli=source))
+    lab.worker.runners = {"cursor-cloud": driver}
+    lab.enqueue(ids=1, runner="cursor-cloud", head=lab.current_head)
+    lab.tick()
+    assert len(rig.cli.invocations()) == 1
+    [(lane_id,)] = lab.run.rows("SELECT lane_id FROM qa_lanes WHERE kind = 'head'")
+    first = replace(rig.lane_b, lane_id=lane_id)
+    rig.configure("run-base", list_pages=_listing(_run(first, "run-head")))
+    cloud_worker.use_lifecycle({"help": _raw(STOP_HELP), **_status_reply("run-base", "stopped")})
+    lab.tick(6)
+
+    head_send, base_send = rig.cli.invocations()
+    for sent, checkout, kind in ((head_send, opt.checkout, "head"), (base_send, base, "base")):
+        assert sent["cwd"] == str(checkout.checkout_dir)
+        assert f"kind: {kind}" in sent["stdin"]
+        assert f"tested commit: {checkout.head}" in sent["stdin"]
+        assert f"Test commit `{checkout.head}`" in sent["stdin"]
+    assert lab.lanes() == [
+        (0, "head", 1, "reported", None, "cursor-cloud"),
+        (1, "base-check", 1, "reported", None, "cursor-cloud"),
+    ]
+    assert lab.header()["result"] == "FAIL" and lab.header()["cause"] == "product"
+    assert not lab.logs
+
+
+@pytest.mark.parametrize("with_control", [True, False], ids=["control", "bundle"])
+def test_static_status_includes_a_base_when_only_it_is_eligible(unpublished, with_control):
+    rig = unpublished
+    rig.opt_b, rig.lane_b = rig.opt_a, rig.lane_a
+    base = _published_base(rig)
+    control, bundle = rig.control, None
+    if not with_control:
+        control = None
+        proof = rig.record.bundle
+        bundle = replace(proof, **{
+            field.name: replace(getattr(proof, field.name), head=base.head)
+            for field in fields(proof) if hasattr(getattr(proof, field.name), "head")
+        })
+    opt = replace(rig.opt_a, proof_bundle=bundle, base_checkout=base)
+    transport = rig.transport(opt, control)
+    lane = _base_lane(rig)
+    assert _refusal(transport) == _refusal(transport, lane) == _READY
+    assert _refusal(transport, rig.lane_a)[0] == "refused"
+    for bad in (replace(base, environment_name="other"), replace(base, checkout_dir=""), replace(base, head="0" * 40)):
+        assert _refusal(rig.transport(replace(opt, base_checkout=bad), control))[0] == "refused"
+    assert not rig.cli.invocations()
+    rig.configure("run-base")
+    assert transport.launch(lane).agent_id == "run-base"
+    assert _refusal(transport) == _READY
+    assert len(rig.cli.invocations()) == 1

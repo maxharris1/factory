@@ -400,6 +400,7 @@ class ProductionOptIn:
     capability_evidence: CapabilityEvidence | None = None
     proof_bundle: ProductionProofBundle | None = None
     max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS
+    base_checkout: CheckoutSpec | None = None
 
 
 def _is_explicit_pin(pin: object) -> bool:
@@ -692,6 +693,26 @@ def _contract_params(contract: ContractDecision) -> frozenset[str]:
     return frozenset(flag.removeprefix("--") for flag in contract.matrix.send_value_flags) & SUPPORTED_CLI_PARAMS
 
 
+def _matching_base(checkout: CheckoutSpec, base: CheckoutSpec | None) -> bool:
+    return (
+        type(base) is CheckoutSpec and base.head == checkout.trusted_base
+        and base.trusted_base == checkout.trusted_base and base.environment_name == checkout.environment_name
+    )
+
+
+def _static_checkouts(opt_in: ProductionOptIn) -> tuple[CheckoutSpec, ...]:
+    """All structurally usable lane checkouts. No git reads or launch authorization."""
+    head, base = opt_in.checkout, opt_in.base_checkout
+    if not isinstance(head, CheckoutSpec):
+        return ()
+    choices = []
+    if checkout_spec_issue(head) is None and (base is None or head.head != head.trusted_base):
+        choices.append(head)
+    if type(head) is CheckoutSpec and base is not None and _matching_base(head, base) and checkout_spec_issue(base) is None:
+        choices.append(base)
+    return tuple(choices)
+
+
 def plan_production_launch(
     lane: object, opt_in: object, *, now: object, saved_account: Callable[[str], str | None] | None = None
 ) -> LaunchPreparation | ReadinessDecision:
@@ -732,14 +753,20 @@ def plan_production_launch(
         cli_params=_contract_params(contract),
     )
     fingerprint = environment_fingerprint(PROVIDER, lane.environment_name)
-    measured = inspect_checkout(opt_in.checkout, target, fingerprint)
+    checkout = opt_in.checkout
+    if opt_in.base_checkout is not None and type(checkout) is CheckoutSpec and lane.commits == (checkout.trusted_base,):
+        base = opt_in.base_checkout
+        if not _matching_base(checkout, base):
+            return _refuse("revision-and-environment", "lane-commits-mismatch", pin, contract)
+        checkout = base
+    measured = inspect_checkout(checkout, target, fingerprint)
     if isinstance(measured, Refusal):
         return _refuse("revision-and-environment", measured.code, pin, contract)
     if lane.commits != tuple(dict.fromkeys((measured.head, measured.trusted_base))):
         return _refuse("revision-and-environment", "lane-commits-mismatch", pin, contract)
 
     selection = select(
-        opt_in.candidates, pin, target, now, opt_in.checkout, opt_in.environ,
+        opt_in.candidates, pin, target, now, checkout, opt_in.environ,
         evidence=opt_in.evidence,
         states=opt_in.states,
         max_age_seconds=opt_in.max_age_seconds,
@@ -963,8 +990,6 @@ def _static_bundle_verdict(
     now: int | float,
 ) -> ProofBundleVerdict:
     """Return the verdict of the lane that gets furthest through the bundle, of all the lanes the opt-in can serve."""
-    checkout = opt_in.checkout
-    assert checkout is not None
     verdicts = [
         verify_proof_bundle(
             opt_in.proof_bundle,
@@ -982,7 +1007,7 @@ def _static_bundle_verdict(
             ),
             contract, now=now, max_age_seconds=opt_in.max_age_seconds,
         )
-        for candidate, pins in usable for pin in pins
+        for checkout in _static_checkouts(opt_in) for candidate, pins in usable for pin in pins
     ]
     return max(verdicts, key=lambda verdict: (
         len(_BUNDLE_PROOFS) if verdict.first_missing_proof is None else _BUNDLE_PROOFS.index(verdict.first_missing_proof)
@@ -999,7 +1024,7 @@ def _control_covers_a_lane(
     pin = resolve_pin(plan.lane, approved_models=opt_in.approved_models)
     lane = plan.lane
     return (
-        type(pin) is PinRequest and plan.head != checkout.head
+        type(pin) is PinRequest and any(plan.head != spec.head for spec in _static_checkouts(opt_in))
         and all(type(sha) is str and _COMMIT_RE.fullmatch(sha) for sha in (plan.head, plan.trusted_base))
         and all(type(name) is str and name.strip() for name in (lane.lane_id, lane.brief, lane.repo, lane.base_ref))
         and plan.environment_fingerprint == environment_fingerprint(PROVIDER, checkout.environment_name)
@@ -1021,9 +1046,9 @@ def _check_static_proofs(opt_in: object, now: int | float, control: RevisionCont
     assert isinstance(opt_in, ProductionOptIn)
     # A lane that names its own model never uses the operator pin, so a bad one does not stop every lane.
     contract = _check_ping_contract(replace(opt_in, operator_pin=None))
-    checkout_issue = checkout_spec_issue(opt_in.checkout)
-    if checkout_issue is not None:
-        raise TransportRefused("revision-and-environment", checkout_issue.code)
+    if not _static_checkouts(opt_in):
+        issue = checkout_spec_issue(opt_in.checkout) or checkout_spec_issue(opt_in.base_checkout)
+        raise TransportRefused("revision-and-environment", issue.code if issue else "lane-commits-mismatch")
     bound = all(callable(getattr(opt_in.evidence, name, None)) for name in ("login_for", "bindings_for"))
     for absent, code in (
         (not opt_in.candidates, "no-candidates"), (not bound, "unbound"),

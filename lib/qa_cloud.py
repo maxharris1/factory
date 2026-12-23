@@ -3070,6 +3070,9 @@ class QaWorker:
                     links = smaller
                     facts = replace(facts, links=links)
                     brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
+        # Personal Cursor treats commits[0] as the tested checkout. A base
+        # comparison must not run against the PR head a second time.
+        tested = row.commit if runner == CURSOR_CLOUD_RUNNER else facts.commit
         return Lane(
             lane_id=row.lane_id,
             brief=brief,
@@ -3077,7 +3080,7 @@ class QaWorker:
             base_ref=plan.factory.base_branch,
             environment_name=environment,
             model=model,
-            commits=tuple(dict.fromkeys(sha for sha in (facts.commit, facts.base_commit) if sha)),
+            commits=tuple(dict.fromkeys(sha for sha in (tested, facts.base_commit) if sha)),
             model_params=params,
         ), links, startup_omitted
 
