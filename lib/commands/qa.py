@@ -89,13 +89,18 @@ def _qa_worker(argv: list[str], *, personal_cli: PersonalCliSource | None = None
                     worker.stream_activity()
                     worker.sweep_bucket()
                     return 0
+                worker.recycle_interval = RECYCLE_INTERVAL_SECONDS
                 stop = threading.Event()
                 threads: list[threading.Thread] = []
                 try:
-                    for name, task in (("qa-sweep", worker.sweep_bucket), ("qa-stream", worker.stream_activity)):
+                    sweep_seconds = max(args.tick_seconds, BUCKET_SWEEP_SECONDS)
+                    for name, task, interval in (
+                        ("qa-sweep", worker.sweep_bucket, sweep_seconds),
+                        ("qa-stream", worker.stream_activity, args.tick_seconds),
+                    ):
                         thread = threading.Thread(
                             target=_until_stopped,
-                            args=(task, args.tick_seconds, stop),
+                            args=(task, interval, stop),
                             name=name,
                             daemon=True,
                         )
@@ -113,6 +118,9 @@ def _qa_worker(argv: list[str], *, personal_cli: PersonalCliSource | None = None
         return 1
     except KeyboardInterrupt:
         return 130
+
+
+BUCKET_SWEEP_SECONDS = 300
 
 
 def _until_stopped(task: Callable[[], None], seconds: int, stop: threading.Event) -> None:

@@ -26,6 +26,7 @@ from lib.queue import (
     ensure_job_events_index,
     ensure_ticket_index,
     ensure_ticket_state_table,
+    ensure_ticket_transitions_lower_index,
     ensure_verify_upkeep_tables,
 )
 
@@ -205,6 +206,7 @@ class StateSchema:
                 ON ticket_transitions (repo, ticket_id, at, id)
                 """
             )
+            ensure_ticket_transitions_lower_index(connection)
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ci_events (

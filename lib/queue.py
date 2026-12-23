@@ -1532,6 +1532,23 @@ def ensure_ticket_state_table(connection: sqlite3.Connection) -> None:
     for name, declaration in _TICKET_STATE_EXTRA_COLUMNS:
         if name not in present:
             connection.execute(f"ALTER TABLE ticket_state ADD COLUMN {name} {declaration}")
+    ensure_ticket_state_lower_index(connection)
+
+
+def ensure_ticket_state_lower_index(connection: sqlite3.Connection) -> None:
+    """Serves lower(repo) + ticket_id joins from qa_runs (sweep_bucket, recycle)."""
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ticket_state_ticket_lower_repo "
+        "ON ticket_state(ticket_id, lower(repo))"
+    )
+
+
+def ensure_ticket_transitions_lower_index(connection: sqlite3.Connection) -> None:
+    """Serves lower(repo) + ticket_id lookups from qa_evidence.recycle."""
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ticket_transitions_ticket_lower_repo "
+        "ON ticket_transitions(ticket_id, lower(repo))"
+    )
 
 
 def is_stopped_by_approver(
