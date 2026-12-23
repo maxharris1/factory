@@ -50,12 +50,12 @@ from lib.qa_storage import (
     links_for_lane,
 )
 from tests.qa_support import STORE, FakeStorage
-from tests.regenerate_brief_snapshots import QA_CASES, UPLOADS, render_qa_snapshot, upload_link
+from tests.regenerate_brief_snapshots import QA_CASES, QA_FACTS, UPLOADS, render_qa_snapshot, upload_link
 from tests.test_qa_brief import (
-    GIT_ENV, RUNNERS, _git, _telemetry_receiver, brief_block, run_script, unused_base_url,
+    GIT_ENV, RUNNERS, _git, _telemetry_receiver, bind_clone, brief_block, run_script, unused_base_url,
 )
 from tests.test_qa_cloud import (
-    Lab, _crash_after_launch, _first_live_key, _heartbeat_record, _observation, _poll_at, _private_poll,
+    REPO, Lab, _crash_after_launch, _first_live_key, _heartbeat_record, _observation, _poll_at, _private_poll,
     _private_signed_lab, _restart, _restart_with_longer_boot, _saved_startup, _sweep_startup_run,
     replay_root,
 )
@@ -68,7 +68,9 @@ _UTILITIES = ("bash", "curl", "git", "grep", "mkdir", "sh", "sleep", "touch")
 _HEARTBEAT = upload_link("live/heartbeat/attempt-1.txt")
 
 
-def _repo(tmp_path: Path, build: Callable[[Path], None]) -> tuple[Path, str, str]:
+def _repo(
+    tmp_path: Path, build: Callable[[Path], None], *, repo: str = QA_FACTS.repo,
+) -> tuple[Path, str, str]:
     clone = tmp_path / "clone"
     _git("init", "-b", "main", clone, cwd=tmp_path)
     build(clone)
@@ -78,6 +80,7 @@ def _repo(tmp_path: Path, build: Callable[[Path], None]) -> tuple[Path, str, str
     (clone / "README.md").write_text("head\n")
     _git("add", "-A", cwd=clone)
     _git("commit", "-m", "head", cwd=clone)
+    bind_clone(clone, repo)
     return clone, base, _git("rev-parse", "HEAD", cwd=clone)
 
 
@@ -816,7 +819,7 @@ def test_poll_checks_read_changes_no_other_progress_fact(tmp_path: Path, replay_
 
 @pytest.mark.parametrize("runner", RUNNERS)
 def test_healthy_npm_lane_boots(tmp_path: Path, runner: str, unused_base_url: str) -> None:
-    clone, base, head = _repo(tmp_path, _npm_project())
+    clone, base, head = _repo(tmp_path, _npm_project(), repo=REPO)
     lab = Lab(tmp_path / "lab", lanes=1, runners=(runner,))
     _set_lane(lab, QaLane(boot="sh scripts/qa/boot-lane.sh", base_url=unused_base_url, prerequisites=NPM))
     lab.worker.base_commit = lambda *_: base
@@ -1249,7 +1252,7 @@ def test_setting_unknown_without_trusted_check(tmp_path: Path, unused_base_url: 
 def test_worker_lane_never_selects_a_required_setting(
     tmp_path: Path, runner: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    clone, base, head = _repo(tmp_path, _npm_project())
+    clone, base, head = _repo(tmp_path, _npm_project(), repo=REPO)
     rendered: list[LaneFacts] = []
 
     def capture(facts: LaneFacts, *args: Any, **kwargs: Any) -> str:

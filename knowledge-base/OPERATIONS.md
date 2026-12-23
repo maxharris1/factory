@@ -322,6 +322,33 @@ shared runner-wide cooldown. The
 [project-unresolved tests](../tests/test_qa_project_unresolved.py) verify
 isolation, overlap precedence and redacted diagnostics across restarts.
 
+## Recover a QA lane that started in the wrong repository
+
+Before any fetch or checkout, each [QA brief](../lib/brief/qa.py) checks that the
+starting clone belongs to the ticket's repository. It accepts a single GitHub
+`origin` for that repository or the binding tag the factory writes into the clones
+it prepares. A folder name or a commit SHA alone never counts. On failure the lane
+prints `Repository check failed:`, hands over a BLOCKED result and never boots.
+Read `setup` in that lane's `result.json`:
+
+- **`repository-mismatch`:** the clone names another repository. Correct the
+  repository mapping of the provider environment.
+- **`repository-unverified`:** nothing proved the repository. The clone has no
+  GitHub origin or binding tag, has two origin URLs or binding tags, or rewrites
+  its origin with `insteadOf`. Check the form of the clone's origin. For
+  `claude-cloud` and `local-docker`, also check that the prepared checkout on the
+  host has one `refs/tags/factory-qa/repo-*` tag. If the host has it and the lane
+  still reports this, the tag did not reach the provider's workspace.
+
+After the fix, let the normal requeue start a new lane. Never add a remote or a tag
+inside a lane's clone to pass the check. The result omits the origin URL, so inspect
+the origin on the host or in the provider's settings.
+
+The provider accepted and started this lane, and its `checkout-start` receipt can
+confirm that. A `launch-unresolved` lane has no acknowledgment and no result. For
+that, see [the section above](#reconcile-an-uncertain-claude-cloud-launch). The
+[brief tests](../tests/test_qa_brief.py) cover both outcomes and the hand-over.
+
 ## Diagnose QA setup readiness and recover
 
 Before launching another QA attempt or guessing from the latest pause, run the

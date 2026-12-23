@@ -16,7 +16,8 @@ from lib.qa_cloud import rejection
 from tests.loopback import port_of, reserved_port
 from tests.regenerate_brief_snapshots import QA_FACTS
 from tests.test_qa_brief import (
-    _BOOT_FILE, GIT_ENV, RUNNERS, _git, _hand_over, _lane_row, _telemetry_receiver, brief_block, run_script,
+    _BOOT_FILE, GIT_ENV, RUNNERS, _git, _hand_over, _lane_row, _telemetry_receiver, bind_clone, brief_block,
+    run_script,
 )
 
 SHELLS = {"bash": ("bash", False, False), "bash-errexit-pipefail": ("bash", True, True), "sh": ("sh", False, False)}
@@ -37,6 +38,7 @@ def _repo(tmp_path: Path, build: Callable[[Path], None]) -> tuple[Path, str, str
     _git("commit", "-m", "head", cwd=clone)
     head = _git("rev-parse", "HEAD", cwd=clone)
     _git("checkout", "main", cwd=clone)
+    bind_clone(clone)
     return clone, base, head
 
 
@@ -244,7 +246,7 @@ def test_unreadable_boot_file_blocks(tmp_path: Path, shell: str, unused_base_url
     script.chmod(0)
     try:
         name, errexit, pipefail = SHELLS[shell]
-        run = run_script(block[block.rindex("\n(\n") + 1:], clone, {WORKTREE: worktree, SWARM: tmp_path / "swarm"},
+        run = run_script(block[block.rindex("\n(\n") + 1:].removesuffix("\n)"), clone, {WORKTREE: worktree, SWARM: tmp_path / "swarm"},
                          env=env, shell=name, errexit=errexit, pipefail=pipefail)
     finally:
         script.chmod(0o644)

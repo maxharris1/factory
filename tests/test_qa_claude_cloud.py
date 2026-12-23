@@ -54,7 +54,7 @@ from lib.qa_runners import (
     UsageLimit,
 )
 from lib.qa_runners import _claude_cloud_exec, claude_cloud, submission_uncertain
-from lib.qa_runners._claude_cloud_exec import _looks_like_trust_prompt
+from lib.qa_runners._claude_cloud_exec import _looks_like_trust_prompt, repository_binding_tag
 from lib.qa_runners.claude_cloud import (
     BINARY_ENV,
     CONFIG_DIR_ENV,
@@ -4059,6 +4059,14 @@ def _pr_commit(source: Path, branch: str) -> str:
     return sha
 
 
+WIDGETS_TAG = repository_binding_tag("Acme/Widgets")
+
+
+def _export_tags(checkout: Path) -> dict[str, str]:
+    refs = _git("for-each-ref", "--format=%(refname) %(objectname)", "refs/tags/factory-qa", cwd=checkout)
+    return dict(line.split() for line in refs.splitlines())
+
+
 def _cloud_workspace(checkout: Path, dest: Path) -> Path:
     bundle = dest.with_suffix(".bundle")
     _git("bundle", "create", bundle, "--glob=refs/heads/*", "--glob=refs/tags/*", "HEAD", cwd=checkout)
@@ -4081,17 +4089,18 @@ def test_cloud_workspace_without_origin_checks_out_the_lane_commit_from_the_brie
 
     runner.launch(replace(_lane("lane-1"), commits=(first,)))
     workspace = _cloud_workspace(checkout, tmp_path / "workspace-1")
-    proc = run_exact_commit(workspace, first, tmp_path / "lane-worktree-1")
+    proc = run_exact_commit(workspace, first, tmp_path / "lane-worktree-1", repo="acme/widgets")
     assert proc.returncode == 0, proc.stderr
     assert _git("rev-parse", "HEAD", cwd=tmp_path / "lane-worktree-1") == first
     assert _git("rev-parse", "--abbrev-ref", "HEAD", cwd=checkout) == "main"
 
     runner.launch(replace(_lane("lane-2"), commits=(second,)))
-    assert _git("for-each-ref", "--format=%(refname)", "refs/tags/factory-qa/", cwd=checkout) == (
-        f"refs/tags/factory-qa/{second}"
-    )
-    assert run_exact_commit(_cloud_workspace(checkout, tmp_path / "workspace-2"), first, tmp_path / "wt").returncode
-    proc = run_exact_commit(tmp_path / "workspace-2", second, tmp_path / "lane-worktree-2")
+    assert _export_tags(checkout) == {
+        f"refs/tags/factory-qa/{second}": second, WIDGETS_TAG: _git("rev-parse", "main", cwd=source),
+    }
+    workspace = _cloud_workspace(checkout, tmp_path / "workspace-2")
+    assert run_exact_commit(workspace, first, tmp_path / "wt", repo="acme/widgets").returncode
+    proc = run_exact_commit(workspace, second, tmp_path / "lane-worktree-2", repo="ACME/Widgets")
     assert proc.returncode == 0, proc.stderr
     assert _git("rev-parse", "HEAD", cwd=tmp_path / "lane-worktree-2") == second
 
@@ -4110,21 +4119,20 @@ def test_project_tags_in_the_factory_qa_namespace_never_block_or_leak_into_the_e
         runner = _ssh_runner(tmp_path, transport)
         checkout = tmp_path / "bot-work" / "qa-claude" / "checkouts" / "acme__widgets" / "main"
 
-    def export_tags() -> str:
-        return _git("for-each-ref", "--format=%(refname)", "refs/tags/factory-qa", cwd=checkout)
-
+    base = _git("rev-parse", "main", cwd=source)
     runner.launch(replace(_lane("lane-1"), commits=(first,)))
     _git("tag", "factory-qa", "main", cwd=source)
     runner.launch(replace(_lane("lane-2"), commits=(second,)))
-    assert export_tags() == f"refs/tags/factory-qa/{second}"
+    assert _export_tags(checkout) == {f"refs/tags/factory-qa/{second}": second, WIDGETS_TAG: base}
 
     _git("tag", "-d", "factory-qa", cwd=source)
     _git("tag", "factory-qa/old-tag", "main", cwd=source)
     _git("tag", "factory-qa/pr-tag", first, cwd=source)
+    _git("update-ref", repository_binding_tag("someone-else/fork"), "main", cwd=source)
     runner.launch(replace(_lane("lane-3"), commits=(first,)))
-    assert export_tags() == f"refs/tags/factory-qa/{first}"
+    assert _export_tags(checkout) == {f"refs/tags/factory-qa/{first}": first, WIDGETS_TAG: base}
     workspace = _cloud_workspace(checkout, tmp_path / "workspace")
-    proc = run_exact_commit(workspace, first, tmp_path / "lane-worktree")
+    proc = run_exact_commit(workspace, first, tmp_path / "lane-worktree", repo="acme/widgets")
     assert proc.returncode == 0, proc.stderr
     assert _git("rev-parse", "HEAD", cwd=tmp_path / "lane-worktree") == first
 
