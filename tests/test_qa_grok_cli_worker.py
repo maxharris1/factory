@@ -3793,21 +3793,28 @@ def test_runbook_route_table_covers_every_state(
     assert {state for _, state in documented} == TRANSPORT_STATES
 
 
-def test_runbook_run_table_tells_a_legacy_run_from_a_verified_cli_run(ready: Any, host: _TrustedHost) -> None:
-    lane, opt_in = ready()
-    verdicts = {
+def _run_line_meanings() -> dict[str, str]:
+    return {
         re.escape(line.strip("`")).replace("<name>", r"(?!unknown)[\w.+-]+").replace("<release>", r"(?:unknown|\d+\.\d+\.\d+)"):
-            meaning.split(".")[0]
+            meaning
         for line, meaning, *_ in _table_rows(_runbook_section("Check the route without private data"))
         if line.startswith("`(machine ")
     }
 
+
+def _run_line_meaning(runner: CursorCloudRunner, agent: str) -> str:
+    worker: Any = SimpleNamespace(runners={"cursor-cloud": runner})
+    row: Any = SimpleNamespace(runner="cursor-cloud", agent_id=agent)
+    line = QaWorker._describe(worker, row)
+    [meaning] = [meaning for pattern, meaning in _run_line_meanings().items() if re.fullmatch(pattern, line)]
+    return meaning
+
+
+def test_runbook_run_table_tells_a_legacy_run_from_a_verified_cli_run(ready: Any, host: _TrustedHost) -> None:
+    lane, opt_in = ready()
+
     def verdict(runner: CursorCloudRunner, agent: str) -> str:
-        worker: Any = SimpleNamespace(runners={"cursor-cloud": runner})
-        row: Any = SimpleNamespace(runner="cursor-cloud", agent_id=agent)
-        line = QaWorker._describe(worker, row)
-        [meaning] = [meaning for pattern, meaning in verdicts.items() if re.fullmatch(pattern, line)]
-        return meaning
+        return _run_line_meaning(runner, agent).split(".")[0]
 
     agent = host.trusted(opt_in).launch(lane).agent_id
     assert verdict(host.trusted(opt_in), agent) == "Unverified CLI run"
@@ -3826,7 +3833,40 @@ def test_runbook_run_table_tells_a_legacy_run_from_a_verified_cli_run(ready: Any
     for runner in (host.trusted(opt_in), host.plain()):
         assert verdict(runner, "bc-legacy") == "Legacy REST run"
         assert verdict(runner, "bc-unreadable") == "Undecided"
-    assert len(verdicts) == 5
+    assert len(_run_line_meanings()) == 5
+
+
+@pytest.mark.parametrize(("cause", "get_label", "list_label"), [
+    ("missing", {}, {}),
+    ("withheld", {"machine": "QA Worker 1"}, {"machine": "QA Worker 1"}),
+    ("conflicting", {"machine": "worker-1"}, {"machine": "worker-2"}),
+])
+def test_runbook_unverified_line_allows_for_a_matched_run(
+    ready: Any, host: _TrustedHost, cause: str, get_label: dict[str, str], list_label: dict[str, str]
+) -> None:
+    lane, opt_in = ready()
+    agent = host.trusted(opt_in).launch(lane).agent_id
+
+    def observe(status: str, get_label: dict[str, str], list_label: dict[str, str]) -> str:
+        got, listed = (_item(agent, ACCOUNT, status, cli_version="1.4.0", **label) for label in (get_label, list_label))
+        host.worker.use_lifecycle({"get": _j(got), "list": _j(_page([listed]))})
+        assert host.worker.lifecycle.observe_run(agent).reason == "matched"
+        return _run_line_meaning(host.trusted(opt_in), agent)
+
+    named = {"machine": "worker-1"}
+    assert observe("running", named, named).startswith("Verified CLI run.")
+    meaning = observe("completed", get_label, list_label)
+    assert meaning.startswith("Unverified CLI run. This line alone cannot verify the run.")
+    assert cause in meaning
+
+
+@pytest.mark.parametrize(("cause", "env"), [("missing", {}), ("withheld", {"id": "QA Worker 1"})])
+def test_runbook_undecided_line_allows_for_a_successful_rest_lookup(
+    host: _TrustedHost, cause: str, env: dict[str, str]
+) -> None:
+    host.worker.patch.setattr(CursorCloudRunner, "_request", lambda *_args, **_kwargs: {"env": env})
+    meaning = _run_line_meaning(host.plain(), "bc-legacy")
+    assert meaning.startswith("Undecided.") and cause in meaning
 
 
 _REST_STATUS = ("cursor-api-v1", "cursor-api-v1")

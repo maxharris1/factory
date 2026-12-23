@@ -301,8 +301,8 @@ In the QA comment, each launched lane ends with a run line:
 | --- | --- |
 | `(machine <name>, agent cursor-api-v1)` | Legacy REST run. It stays on REST until it ends. |
 | `(machine <name>, agent grok-cli-<release>)` | Verified CLI run. The provider's record matched the saved run and account. |
-| `(machine unknown, agent grok-cli-<release>)` | Unverified CLI run. No matching record has named a machine, and the release may be only the configured one. |
-| `(machine unknown, agent cursor-api-v1)` | Undecided. The REST lookup failed or its machine name was withheld. A personal run older than the ownership markers can look the same. |
+| `(machine unknown, agent grok-cli-<release>)` | Unverified CLI run. This line alone cannot verify the run. Either no record has matched yet, or the latest match had a missing, withheld or conflicting machine name. The release may be only the configured one. |
+| `(machine unknown, agent cursor-api-v1)` | Undecided. The REST lookup failed, or its machine name was missing or withheld. A personal run older than the ownership markers can look the same. |
 | `(machine unknown: RunnerOutage)` | Personal run without its source. Unreadable run state looks the same. Restart the original launcher before acting on it. |
 
 `<release>` is a release number, or `unknown` for a version the worker will not publish.
