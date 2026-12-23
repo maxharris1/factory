@@ -411,6 +411,7 @@ class Selection:
     order: tuple[LaunchPlan, ...] = field(repr=False)
     scope: SelectedScope = field(repr=False)
     excluded: tuple[tuple[str, int], ...] = ()
+    scopes: tuple[SelectedScope, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -552,7 +553,14 @@ def select(
     max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
     post_gates: Sequence[Gate] = (),
     saved_account: str | None = None,
+    allow_exhausted_saved: bool = False,
 ) -> Selection | NoSelection:
+    """Plan every eligible candidate and rank them, ``saved_account`` first.
+
+    ``allow_exhausted_saved`` keeps ``saved_account``, and no other account, eligible while it is exhausted. Set it
+    only to control a run that account already sent, never for a new send. ``worker_states`` does not read an
+    exhausted account's CLI login, so also pass ``whoami_gate`` in ``post_gates``.
+    """
     if not candidates:
         return NoSelection("no-candidates", ())
     bound = bind(
@@ -573,6 +581,8 @@ def select(
         candidate = item.candidate
         state = read.get(candidate.account)
         issue = _state_issue(state)
+        if issue == "exhausted" and allow_exhausted_saved is True and candidate.account == saved_account:
+            issue = None
         if issue:
             excluded[_bounded(issue)] += 1
             continue
@@ -598,4 +608,5 @@ def select(
     # Only the account that already sent can match the lane's receipt, whatever its load is now.
     ranked.sort(key=lambda entry: (entry[1].account != saved_account, entry[0]))
     order = tuple(launch for _, launch, _ in ranked)
-    return Selection(order[0], order, _selected_scope(ranked[0][2], order[0]), summary)
+    scopes = tuple(_selected_scope(item, launch) for _, launch, item in ranked)
+    return Selection(order[0], order, scopes[0], summary, scopes)

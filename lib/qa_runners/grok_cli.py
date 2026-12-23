@@ -78,7 +78,7 @@ from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 from lib.redact import redact
 
 if TYPE_CHECKING:
-    from lib.qa_runners.grok_cli_qualification import RevisionControl
+    from lib.qa_runners.grok_cli_qualification import ControlVerification, RevisionControl
 
 __all__ = [
     "BillingProof",
@@ -390,6 +390,13 @@ class ProductionProofBundle:
 
 @dataclass(frozen=True, repr=False)
 class ProductionOptIn:
+    """The operator's launch policy.
+
+    A lane may use any bundle in ``proof_bundle`` and ``proof_bundles`` that proves its own plan. ``checkouts`` maps
+    each repo to its head checkout, or to a head and base pair. When set, it replaces ``checkout`` and
+    ``base_checkout``.
+    """
+
     enabled: bool
     approved_models: frozenset[str]
     cli_version: str
@@ -404,6 +411,8 @@ class ProductionOptIn:
     proof_bundle: ProductionProofBundle | None = None
     max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS
     base_checkout: CheckoutSpec | None = None
+    proof_bundles: Sequence[ProductionProofBundle] = ()
+    checkouts: Mapping[str, CheckoutSpec | tuple[CheckoutSpec, CheckoutSpec | None]] = field(default_factory=dict)
 
 
 def _is_explicit_pin(pin: object) -> bool:
@@ -638,6 +647,32 @@ def verify_proof_bundle(
     return ProofBundleVerdict(None, None, absence)
 
 
+def _opt_in_bundles(opt_in: ProductionOptIn) -> tuple[object, ...]:
+    single = () if opt_in.proof_bundle is None else (opt_in.proof_bundle,)
+    return (*single, *opt_in.proof_bundles)
+
+
+def _verdict_rank(verdict: ProofBundleVerdict) -> tuple[int, int]:
+    step, code = verdict.first_missing_proof, verdict.refusal_code
+    if step is None:
+        return len(_BUNDLE_PROOFS), 0
+    checks = {"invalid-clock": 0, "pilot-pass-only": 0, "missing-proof": 0, "scope-mismatch": 1, "stale-proof": 2}
+    return _BUNDLE_PROOFS.index(step), checks.get(code or "", 3)
+
+
+def _best_bundle_verdict(
+    opt_in: ProductionOptIn, launch_plan: LaunchPlan, contract: ContractDecision, now: object
+) -> ProofBundleVerdict:
+    """Verify each bundle on its own, never combining them, and return a passing verdict or the latest refusal."""
+    return max(
+        (
+            verify_proof_bundle(bundle, launch_plan, contract, now=now, max_age_seconds=opt_in.max_age_seconds)
+            for bundle in _opt_in_bundles(opt_in) or (None,)
+        ),
+        key=_verdict_rank,
+    )
+
+
 def _refuse(
     step: str, code: str, pin: PinRequest | None = None, contract: ContractDecision | None = None,
     consumer: WorkerConsumerDecision | None = None,
@@ -655,6 +690,9 @@ def _opt_in_issue(opt_in: object, now: object) -> str | None:
         type(opt_in.candidates) not in (tuple, list)
         or not (opt_in.environ is None or isinstance(opt_in.environ, Mapping))
         or type(opt_in.cli_version) is not str
+        or type(opt_in.proof_bundles) not in (tuple, list)
+        or not isinstance(opt_in.checkouts, Mapping)
+        or not all(type(repo) is str and repo.strip() for repo in opt_in.checkouts)
     ):
         return "invalid-opt-in"
     for value in (now, opt_in.max_age_seconds):
@@ -703,29 +741,61 @@ def _matching_base(checkout: CheckoutSpec, base: CheckoutSpec | None) -> bool:
     )
 
 
-def _static_checkouts(opt_in: ProductionOptIn) -> tuple[CheckoutSpec, ...]:
+_CheckoutPair = tuple[CheckoutSpec | None, CheckoutSpec | None]
+
+
+def _checkout_pair(opt_in: ProductionOptIn, repo: str) -> _CheckoutPair:
+    if not opt_in.checkouts:
+        return opt_in.checkout, opt_in.base_checkout
+    entry = opt_in.checkouts.get(repo)
+    if type(entry) is tuple and len(entry) == 2:
+        return entry
+    return entry, None  # type: ignore[return-value]
+
+
+def _checkout_pairs(opt_in: ProductionOptIn) -> tuple[_CheckoutPair, ...]:
+    if not opt_in.checkouts:
+        return ((opt_in.checkout, opt_in.base_checkout),)
+    return tuple(_checkout_pair(opt_in, repo) for repo in opt_in.checkouts)
+
+
+def _static_checkouts(pairs: Sequence[_CheckoutPair]) -> tuple[CheckoutSpec, ...]:
     """All structurally usable lane checkouts. No git reads or launch authorization."""
-    head, base = opt_in.checkout, opt_in.base_checkout
-    if not isinstance(head, CheckoutSpec):
-        return ()
     choices = []
-    if checkout_spec_issue(head) is None and (base is None or head.head != head.trusted_base):
-        choices.append(head)
-    if type(head) is CheckoutSpec and base is not None and _matching_base(head, base) and checkout_spec_issue(base) is None:
-        choices.append(base)
+    for head, base in pairs:
+        if not isinstance(head, CheckoutSpec):
+            continue
+        if checkout_spec_issue(head) is None and (base is None or head.head != head.trusted_base):
+            choices.append(head)
+        if type(head) is CheckoutSpec and base is not None and _matching_base(head, base) and checkout_spec_issue(base) is None:
+            choices.append(base)
     return tuple(choices)
+
+
+@dataclass(frozen=True)
+class _PlannedCandidates:
+    preparations: tuple[LaunchPreparation, ...]
+    owner: str | None = field(repr=False)
+    excluded: tuple[tuple[str, int], ...]
 
 
 def plan_production_launch(
     lane: object, opt_in: object, *, now: object, saved_account: Callable[[str], str | None] | None = None
 ) -> LaunchPreparation | ReadinessDecision:
-    """Run the readiness steps before the proof bundle, refusing at the first missing one.
+    """Run the readiness steps before the proof bundle for the first ranked account, refusing at the first missing one.
 
-    It never reads ``opt_in.proof_bundle``; its only side effects are read-only git calls on the checkout.
+    It never reads a proof bundle; its only side effects are read-only git calls on the lane's checkout.
     ``saved_account`` names the account on the lane's send receipt. While eligible, that account ranks first
     and its plan survives a closed ``spend_start_before``, so use it only with a sender that rechecks the
     cutoff before each new send.
     """
+    planned = _plan_candidates(lane, opt_in, now=now, saved_account=saved_account)
+    return planned if isinstance(planned, ReadinessDecision) else planned.preparations[0]
+
+
+def _plan_candidates(
+    lane: object, opt_in: object, *, now: object, saved_account: Callable[[str], str | None] | None
+) -> _PlannedCandidates | ReadinessDecision:
     code = _opt_in_issue(opt_in, now)
     if code is not None:
         return _refuse("trusted-opt-in", code)
@@ -756,9 +826,8 @@ def plan_production_launch(
         cli_params=_contract_params(contract),
     )
     fingerprint = environment_fingerprint(PROVIDER, lane.environment_name)
-    checkout = opt_in.checkout
-    if opt_in.base_checkout is not None and type(checkout) is CheckoutSpec and lane.commits == (checkout.trusted_base,):
-        base = opt_in.base_checkout
+    checkout, base = _checkout_pair(opt_in, lane.repo)
+    if base is not None and type(checkout) is CheckoutSpec and lane.commits == (checkout.trusted_base,):
         if not _matching_base(checkout, base):
             return _refuse("revision-and-environment", "lane-commits-mismatch", pin, contract)
         checkout = base
@@ -768,23 +837,53 @@ def plan_production_launch(
     if lane.commits != tuple(dict.fromkeys((measured.head, measured.trusted_base))):
         return _refuse("revision-and-environment", "lane-commits-mismatch", pin, contract)
 
+    owner = None if saved_account is None else saved_account(lane.lane_id)
     selection = select(
         opt_in.candidates, pin, target, now, checkout, opt_in.environ,
         evidence=opt_in.evidence,
         states=opt_in.states,
         max_age_seconds=opt_in.max_age_seconds,
         post_gates=(contract_plan_gate(contract, verified_pin=pin),),
-        saved_account=None if saved_account is None else saved_account(lane.lane_id),
+        saved_account=owner,
     )
     if isinstance(selection, NoSelection):
         code = selection.excluded[0][0] if len(selection.excluded) == 1 else selection.reason
         return _refuse("included-only-protection", code, pin, contract)
-    launch_plan = selection.plan
-    if (launch_plan.head, launch_plan.trusted_base, launch_plan.environment_fingerprint) != (
-        measured.head, measured.trusted_base, fingerprint
+    preparations = (
+        LaunchPreparation(pin, contract, selection.plan, selection.scope),
+        *(
+            LaunchPreparation(pin, contract, launch_plan, scope)
+            for launch_plan, scope in zip(selection.order[1:], selection.scopes[1:], strict=True)
+        ),
+    )
+    if any(
+        (prepared.launch_plan.head, prepared.launch_plan.trusted_base, prepared.launch_plan.environment_fingerprint)
+        != (measured.head, measured.trusted_base, fingerprint)
+        for prepared in preparations
     ):
         return _refuse("included-only-protection", "plan-drift", pin, contract)
-    return LaunchPreparation(pin, contract, launch_plan, selection.scope)
+    return _PlannedCandidates(preparations, owner, selection.excluded)
+
+
+def _lane_preparations(
+    lane: object, opt_in: object, *, now: object, saved_account: Callable[[str], str | None] | None
+) -> tuple[LaunchPreparation, ...] | ReadinessDecision:
+    """Plan every account that may serve the lane in rank order, or only the one on its send receipt."""
+    planned = _plan_candidates(lane, opt_in, now=now, saved_account=saved_account)
+    if isinstance(planned, ReadinessDecision):
+        return planned
+    first = planned.preparations[0]
+    if planned.owner is None:
+        return planned.preparations
+    if first.launch_plan.account == planned.owner:
+        return (first,)
+    code = planned.excluded[0][0] if len(planned.excluded) == 1 else "no-eligible-candidate"
+    return _refuse("included-only-protection", code, first.resolved_pin, first.contract_decision)
+
+
+def _proof_step(refusal: ReadinessDecision | ControlVerification) -> int:
+    assert refusal.first_missing_proof is not None
+    return FIRST_MISSING_PROOF_ORDER.index(refusal.first_missing_proof)
 
 
 def evaluate_production_readiness(
@@ -792,14 +891,22 @@ def evaluate_production_readiness(
 ) -> ReadinessDecision:
     """Decide whether ``lane`` may use the personal Grok CLI transport, refusing at the first missing proof.
 
+    The first ranked account that passes serves the lane. If none does, the refusal names the latest proof that any
+    of them reached, from the higher ranked account on a tie.
     It never sends, registers or launches anything; its only side effects are read-only git calls on the checkout.
-    ``saved_account`` works as in ``plan_production_launch``.
+    ``saved_account`` works as in ``plan_production_launch``, but no other account can replace the one it names.
     """
-    prepared = plan_production_launch(lane, opt_in, now=now, saved_account=saved_account)
-    if isinstance(prepared, ReadinessDecision):
-        return prepared
+    preparations = _lane_preparations(lane, opt_in, now=now, saved_account=saved_account)
+    if isinstance(preparations, ReadinessDecision):
+        return preparations
     assert isinstance(opt_in, ProductionOptIn)
-    return _evaluate_prepared_readiness(prepared, opt_in, now=now)
+    refusals = []
+    for prepared in preparations:
+        decision = _evaluate_prepared_readiness(prepared, opt_in, now=now)
+        if decision.allowed:
+            return decision
+        refusals.append(decision)
+    return max(refusals, key=_proof_step)
 
 
 def _evaluate_prepared_readiness(
@@ -807,9 +914,7 @@ def _evaluate_prepared_readiness(
 ) -> ReadinessDecision:
     pin, contract, launch_plan = prepared.resolved_pin, prepared.contract_decision, prepared.launch_plan
 
-    verdict = verify_proof_bundle(
-        opt_in.proof_bundle, launch_plan, contract, now=now, max_age_seconds=opt_in.max_age_seconds
-    )
+    verdict = _best_bundle_verdict(opt_in, launch_plan, contract, now)
     if verdict.first_missing_proof is not None and verdict.refusal_code is not None:
         return _refuse(verdict.first_missing_proof, verdict.refusal_code, pin, contract)
 
@@ -987,9 +1092,13 @@ def _check_ping_contract(opt_in: ProductionOptIn) -> ContractDecision:
 
 def _static_pins(opt_in: ProductionOptIn) -> tuple[PinRequest, ...]:
     """Return each approved model on its own and with every setting that a served receipt names."""
-    served = getattr(opt_in.proof_bundle, "served_profile", None)
-    receipts = served.receipts if type(served) is ServedProfileProof and type(served.receipts) in (tuple, list) else ()
-    efforts = {effort for receipt in receipts if type(effort := getattr(receipt, "effort", None)) is str}
+    efforts: set[str] = set()
+    for bundle in _opt_in_bundles(opt_in):
+        served = getattr(bundle, "served_profile", None)
+        if type(served) is ServedProfileProof and type(served.receipts) in (tuple, list):
+            efforts.update(
+                effort for receipt in served.receipts if type(effort := getattr(receipt, "effort", None)) is str
+            )
     settings: list[dict[str, str]] = [{}]
     for effort in sorted(efforts):
         params = _lane_params(tuple(tuple(part.split("=", 1)) for part in effort.split(",")))
@@ -1028,8 +1137,8 @@ def _static_bundle_verdict(
 ) -> ProofBundleVerdict:
     """Return the verdict of the lane that gets furthest through the bundle, of all the lanes the opt-in can serve."""
     verdicts = [
-        verify_proof_bundle(
-            opt_in.proof_bundle,
+        _best_bundle_verdict(
+            opt_in,
             LaunchPlan(
                 lane=Lane(
                     lane_id="", brief="", repo="", base_ref="", environment_name=checkout.environment_name,
@@ -1042,13 +1151,11 @@ def _static_bundle_verdict(
                 environment_fingerprint=environment_fingerprint(PROVIDER, checkout.environment_name),
                 cwd="", branch="", head=checkout.head, trusted_base=checkout.trusted_base, env=(),
             ),
-            contract, now=now, max_age_seconds=opt_in.max_age_seconds,
+            contract, now,
         )
-        for checkout in _static_checkouts(opt_in) for candidate, pins in usable for pin in pins
+        for checkout in _static_checkouts(_checkout_pairs(opt_in)) for candidate, pins in usable for pin in pins
     ]
-    return max(verdicts, key=lambda verdict: (
-        len(_BUNDLE_PROOFS) if verdict.first_missing_proof is None else _BUNDLE_PROOFS.index(verdict.first_missing_proof)
-    ))
+    return max(verdicts, key=_verdict_rank)
 
 
 def _control_covers_a_lane(
@@ -1056,15 +1163,17 @@ def _control_covers_a_lane(
     now: int | float,
 ) -> bool:
     """Report whether a candidate can serve another revision with the control's account, environment and full pin."""
-    checkout = opt_in.checkout
-    assert checkout is not None
     pin = resolve_pin(plan.lane, approved_models=opt_in.approved_models)
     lane = plan.lane
     return (
-        type(pin) is PinRequest and any(plan.head != spec.head for spec in _static_checkouts(opt_in))
+        type(pin) is PinRequest
         and all(type(sha) is str and _COMMIT_RE.fullmatch(sha) for sha in (plan.head, plan.trusted_base))
         and all(type(name) is str and name.strip() for name in (lane.lane_id, lane.brief, lane.repo, lane.base_ref))
-        and plan.environment_fingerprint == environment_fingerprint(PROVIDER, checkout.environment_name)
+        and any(
+            plan.head != spec.head
+            and plan.environment_fingerprint == environment_fingerprint(PROVIDER, spec.environment_name)
+            for spec in _static_checkouts((_checkout_pair(opt_in, lane.repo),))
+        )
         and any(
             not isinstance(eligible_pins(candidate, (pin,), now, _contract_params(contract)), Refusal)
             and candidate.account == plan.account
@@ -1083,8 +1192,9 @@ def _check_static_proofs(opt_in: object, now: int | float, control: RevisionCont
     assert isinstance(opt_in, ProductionOptIn)
     # A lane that names its own model never uses the operator pin, so a bad one does not stop every lane.
     contract = _check_ping_contract(replace(opt_in, operator_pin=None))
-    if not _static_checkouts(opt_in):
-        issue = checkout_spec_issue(opt_in.checkout) or checkout_spec_issue(opt_in.base_checkout)
+    pairs = _checkout_pairs(opt_in)
+    if not _static_checkouts(pairs):
+        issue = next((issue for pair in pairs for spec in pair if (issue := checkout_spec_issue(spec))), None)
         raise TransportRefused("revision-and-environment", issue.code if issue else "lane-commits-mismatch")
     bound = all(callable(getattr(opt_in.evidence, name, None)) for name in ("login_for", "bindings_for"))
     for absent, code in (
@@ -1094,7 +1204,7 @@ def _check_static_proofs(opt_in: object, now: int | float, control: RevisionCont
         if absent:
             raise TransportRefused("included-only-protection", code)
     usable = _static_candidates(opt_in, contract, now)
-    if control is None or opt_in.proof_bundle is not None:
+    if control is None or _opt_in_bundles(opt_in):
         verdict = _static_bundle_verdict(opt_in, usable, contract, now)
         if verdict.first_missing_proof is None:
             return
@@ -1303,24 +1413,36 @@ class GrokCliTransport:
         from lib.qa_runners.grok_cli_qualification import QualifiedRevision, qualify_preparation
 
         now, control = self._clock(), self._revision_control
-        prepared = plan_production_launch(lane, self._opt_in, now=now, saved_account=self._sender.saved_account)
-        if isinstance(prepared, ReadinessDecision):
-            raise TransportRefused(prepared.first_missing_proof, prepared.refusal_code)
-        requested = self._requested_profile(prepared.resolved_pin)
-        if control is None or self._opt_in.proof_bundle is not None:
-            decision = _evaluate_prepared_readiness(prepared, self._opt_in, now=now)
-            if decision.allowed:
-                return prepared, requested, None
-            if control is None:
-                raise TransportRefused(decision.first_missing_proof, decision.refusal_code)
-        assert control is not None
-        qualified = qualify_preparation(
-            prepared, self._opt_in, now=now, control=control.record, authority=control.authority,
-            approval_policy_id=control.approval_policy_id,
-        )
-        if not isinstance(qualified, QualifiedRevision):
-            raise TransportRefused(qualified.first_missing_proof, qualified.refusal_code)
-        return prepared, requested, control
+        preparations = _lane_preparations(lane, self._opt_in, now=now, saved_account=self._sender.saved_account)
+        if isinstance(preparations, ReadinessDecision):
+            raise TransportRefused(preparations.first_missing_proof, preparations.refusal_code)
+        requested = self._requested_profile(preparations[0].resolved_pin)
+        refusals: list[ReadinessDecision | ControlVerification] = []
+        for prepared in preparations:
+            if control is None or _opt_in_bundles(self._opt_in):
+                decision = _evaluate_prepared_readiness(prepared, self._opt_in, now=now)
+                if decision.allowed:
+                    return prepared, requested, None
+                if control is None:
+                    refusals.append(decision)
+            if control is not None:
+                qualified = qualify_preparation(
+                    prepared, self._opt_in, now=now, control=control.record, authority=control.authority,
+                    approval_policy_id=control.approval_policy_id,
+                )
+                if isinstance(qualified, QualifiedRevision):
+                    return prepared, requested, control
+                refusals.append(qualified)
+        refused = max(refusals, key=_proof_step)
+        raise TransportRefused(refused.first_missing_proof, refused.refusal_code)
+
+    def _only_account(self, account: str) -> ProductionOptIn:
+        """Return the opt-in with live state for ``account`` alone, so a higher ranked sibling cannot take its place."""
+        states = self._opt_in.states
+        if states is None:
+            return self._opt_in
+        # A reader may return more accounts than it was asked for, or create a state for a missing one when indexed.
+        return replace(self._opt_in, states=lambda _names: {account: states([account]).get(account)})
 
     def launch(self, lane: Lane) -> Launched:
         try:
@@ -1357,7 +1479,7 @@ class GrokCliTransport:
                 plan,
                 contract=contract,
                 revision_gate=lambda absence: revision_submission_gate(
-                    control, lane, self._opt_in, plan, contract, pin, absence,
+                    control, lane, self._only_account(plan.account), plan, contract, pin, absence,
                     self._live_stop_command(plan), clock=self._clock,
                 ),
             )
