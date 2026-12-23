@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import sqlite3
+import fcntl
+import tempfile
+from typing import TypedDict
 import subprocess
 
 from lib.qa_runners import AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, uncertain_submission
@@ -98,6 +100,40 @@ def _send_id(raw: bytes) -> str:
     return value
 
 
+class _Receipt(TypedDict):
+    agent: str
+    binding: str
+    owner: str
+    profile: str
+    login: str
+    created: float
+    remote: str | None
+    pair: str | None
+    draining: bool
+    ended: bool
+
+
+def _validate(rows: dict[str, _Receipt]) -> None:
+    active = 0
+    remote_ids = set()
+    for name, row in rows.items():
+        if (row["agent"] != name or not re.fullmatch(r"monitor-[0-9a-f]{64}", name)
+                or type(row["ended"]) is not bool or type(row["draining"]) is not bool
+                or not all(type(x) is str and x for x in (row["binding"], row["owner"], row["profile"], row["login"]))):
+            raise ValueError
+        remote = row["remote"]
+        if remote is not None:
+            if not _ID.fullmatch(remote) or remote in remote_ids:
+                raise ValueError
+            remote_ids.add(remote)
+        if row["ended"] and (not remote or not row["pair"]):
+            raise ValueError
+        if not row["ended"]:
+            active += 1
+    if active > 1:
+        raise ValueError
+
+
 class MonitorTransport(GrokCliTransport):
     def __init__(
         self, opt: ProductionOptIn, sender: GrokCliSender, read: Callable[[ProfileKey], tuple[int, bytes]],
@@ -109,40 +145,58 @@ class MonitorTransport(GrokCliTransport):
         self.policy = policy
         self.read_login = read
         self.root = Path(sender.config.work_root) / "monitor-v1"
-        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.next_poll = 0.0
-        with self._store() as db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS runs (
-                    agent TEXT PRIMARY KEY, binding TEXT NOT NULL, owner TEXT NOT NULL,
-                    profile TEXT NOT NULL, login TEXT NOT NULL, created REAL NOT NULL,
-                    remote TEXT UNIQUE, pair TEXT, draining INTEGER NOT NULL DEFAULT 0,
-                    ended INTEGER NOT NULL DEFAULT 0
-                );
-                CREATE UNIQUE INDEX IF NOT EXISTS single_flight ON runs(ended) WHERE ended=0;
-            """)
+        try:
+            self.root.mkdir(mode=0o700, parents=True)
+        except FileExistsError:
+            with self._store():
+                pass
+        else:
+            with self._store(initialize=True):
+                pass
 
     @property
     def work_roots(self) -> tuple[Path, ...]:
         return (self.root.parent,)
 
     @contextmanager
-    def _store(self) -> Iterator[sqlite3.Connection]:
-        path = self.root / "runs.sqlite"
-        meta = self.root.stat()
-        if (meta.st_uid != os.geteuid() or meta.st_mode & 0o077
-                or self.root.resolve() != self.root or path.is_symlink()):
-            raise RunnerOutage("grok-monitor-storage")
-        with closing(sqlite3.connect(path, timeout=2)) as db, db:
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA synchronous=FULL")
-            yield db
+    def _store(self, *, initialize: bool = False) -> Iterator[dict[str, _Receipt]]:
+        """Serialize the reservation, never hold the directory lock across a CLI call."""
+        path = self.root / "runs.json"
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            meta = os.fstat(fd)
+            if (meta.st_uid != os.geteuid() or meta.st_mode & 0o077 or self.root.resolve() != self.root
+                    or path.is_symlink() or (initialize and path.exists())):
+                raise RunnerOutage("grok-monitor-storage")
+            raw = b"" if initialize else path.read_bytes()
+            rows: dict[str, _Receipt] = {} if initialize else json.loads(raw, object_pairs_hook=_object)
+            _validate(rows)
+            yield rows
+            _validate(rows)
+            data = json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
+            if raw != data:
+                with tempfile.NamedTemporaryFile(dir=self.root, delete=False) as output:
+                    temp = Path(output.name)
+                    try:
+                        output.write(data)
+                        output.flush()
+                        os.fsync(output.fileno())
+                        os.replace(temp, path)
+                        os.fsync(fd)
+                    finally:
+                        temp.unlink(missing_ok=True)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            raise RunnerOutage("grok-monitor-storage") from None
+        finally:
+            os.close(fd)
 
-    def _row(self, agent: str | None = None) -> sqlite3.Row | None:
-        with self._store() as db:
+    def _row(self, agent: str | None = None) -> _Receipt | None:
+        with self._store() as rows:
             if agent is None:
-                return db.execute("SELECT * FROM runs WHERE ended=0").fetchone()
-            return db.execute("SELECT * FROM runs WHERE agent=?", (agent,)).fetchone()
+                return next((r for r in rows.values() if not r["ended"]), None)
+            return rows.get(agent)
 
     def monitor_busy(self) -> bool:
         return self._row() is not None
@@ -217,14 +271,20 @@ class MonitorTransport(GrokCliTransport):
             profile = measure_profile(ChildProfile(cmd.env["HOME"], cmd.env["GROK_HOME"]))
             if not isinstance(profile, ProfileKey):
                 raise LaunchFailed("grok-monitor-profile")
-            with self._store() as db:
-                db.execute("INSERT INTO runs(agent,binding,owner,profile,login,created) VALUES(?,?,?,?,?,?)",
-                           (agent, _binding(lane), plan.account, repr(profile), login, self._clock()))
+            with self._store() as rows:
+                if agent in rows or any(not item["ended"] for item in rows.values()):
+                    raise RunnerOutage("grok-monitor-busy")
+                rows[agent] = _Receipt(
+                    agent=agent, binding=_binding(lane), owner=plan.account, profile=repr(profile),
+                    login=login, created=self._clock(), remote=None, pair=None, draining=False, ended=False,
+                )
             remote = _send_id(run_monitor_command(
                 replace(cmd, argv=argv, stdin=b""), config, plan=current, now=self._clock(),
             ))
-            with self._store() as db:
-                db.execute("UPDATE runs SET remote=? WHERE agent=?", (remote, agent))
+            with self._store() as rows:
+                if rows[agent]["remote"] is not None:
+                    raise RunnerOutage("grok-monitor-unresolved")
+                rows[agent]["remote"] = remote
             self._observe(agent)
             return Launched(agent, "", adopted=False)
         except Exception as exc:
@@ -253,7 +313,7 @@ class MonitorTransport(GrokCliTransport):
             raise RunnerOutage("grok-monitor-no-reservation")
         return found
 
-    def _get(self, row: sqlite3.Row) -> DecodedRecord:
+    def _get(self, row: _Receipt) -> DecodedRecord:
         candidate, = (c for c in self._opt_in.candidates if c.account == row["owner"])
         profile = measure_profile(candidate.profile)
         if (not isinstance(profile, ProfileKey) or repr(profile) != row["profile"]
@@ -263,7 +323,10 @@ class MonitorTransport(GrokCliTransport):
             raise RunnerOutage("grok-monitor-login")
         env = {"HOME": str(candidate.profile.home), "GROK_HOME": str(candidate.profile.grok_home),
                "PATH": "/usr/bin:/bin", "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1"}
-        cmd = SendCommand((self._binary(), "cloud", "get", row["remote"], "--format", "json"), "/", env, b"")
+        remote = row["remote"]
+        if not remote:
+            raise RunnerOutage("grok-monitor-unresolved")
+        cmd = SendCommand((self._binary(), "cloud", "get", remote, "--format", "json"), "/", env, b"")
         raw = run_monitor_command(cmd, replace(self._sender.config, timeout_seconds=8))
         record = decode_get_record(raw.decode("utf-8"), cli_version="2.0.25").record
         if (record is None or record.bc_id != row["remote"] or record.model_name != "grok-4.7"
@@ -279,16 +342,13 @@ class MonitorTransport(GrokCliTransport):
             return "ended"
         record = self._get(row)
         pair = _digest(json.dumps((record.workflow_id, record.agent_session_id)))
-        with self._store() as db:
-            changed = db.execute(
-                "UPDATE runs SET pair=?,ended=? WHERE agent=? AND ended=0 AND (pair IS NULL OR pair=?)",
-                (pair, int(record.status == "FINISHED"), agent, pair),
-            )
-            if not changed.rowcount:
-                if db.execute("SELECT 1 FROM runs WHERE agent=? AND pair=? AND ended=1", (agent, pair)).fetchone():
-                    return "ended"
+        with self._store() as rows:
+            current = rows[agent]
+            if current["remote"] != record.bc_id or current["pair"] not in (None, pair):
                 raise RunnerOutage("grok-monitor-identity")
-        return "ended" if record.status == "FINISHED" else "running"
+            current["pair"] = pair
+            current["ended"] = current["ended"] or record.status == "FINISHED"
+            return "ended" if current["ended"] else "running"
 
     def status(self, agent_id: str) -> AgentStatus:
         try:
@@ -297,23 +357,26 @@ class MonitorTransport(GrokCliTransport):
             raise RunnerOutage("grok-monitor-unresolved") from None
 
     def stop(self, agent_id: str, *, attended_receipt: AttendedStopReceipt | None = None) -> None:
-        with self._store() as db:
-            db.execute("UPDATE runs SET draining=1 WHERE agent=?", (agent_id,))
+        with self._store() as rows:
+            rows[agent_id]["draining"] = True
         if self.status(agent_id) != "ended":
             raise RunnerOutage("grok-monitor-draining")
 
     def describe(self, agent_id: str) -> AgentInfo:
         return AgentInfo("cursor-cloud", _VERSION)
 
-    def _reconcile_lost_reply(self, row: sqlite3.Row) -> None:
+    def _reconcile_lost_reply(self, row: _Receipt) -> None:
         binding = self.policy.reconcile.get(row["agent"])
         if (type(binding) is not AttemptBinding or _agent(binding.attempt_id) != row["agent"]
                 or binding.profile.account != row["owner"] or not _ID.fullmatch(binding.bc_id)):
             raise RunnerOutage("grok-monitor-unresolved")
         pair = _digest(json.dumps((binding.workflow_id, binding.agent_session_id)))
-        with self._store() as db:
-            db.execute("UPDATE runs SET draining=1,remote=?,pair=? WHERE agent=? AND remote IS NULL",
-                       (binding.bc_id, pair, row["agent"]))
+        with self._store() as rows:
+            current = rows[row["agent"]]
+            if current["remote"] is None:
+                current["draining"] = True
+                current["remote"] = binding.bc_id
+                current["pair"] = pair
 
     def poll_monitor(self) -> str | None:
         """Keep following the reservation even when the worker already closed the lane."""

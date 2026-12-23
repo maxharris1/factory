@@ -224,3 +224,33 @@ def test_one_use_bootstrap_channel(rig, bad_message):
         assert not (channel / "once.sock").exists()
         with pytest.raises(FileNotFoundError):
             receive(channel, private, encoded)
+
+
+def test_damaged_reservation_blocks_reentry(rig):
+    runner = rig.worker()
+    runner.launch(rig.lane)
+    receipt = runner.root / "runs.json"
+    assert rig.lane.brief not in receipt.read_text()
+    assert receipt.stat().st_mode & 0o077 == 0
+    receipt.write_text("{")
+    with pytest.raises(RunnerOutage, match="storage"):
+        rig.worker()
+    assert len(rig.sends) == 1
+
+
+def test_two_workers_compete_for_one_reservation(rig):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    workers = [rig.worker(), rig.worker()]
+    barrier = Barrier(2)
+    def launch(index):
+        barrier.wait(timeout=10)
+        try:
+            return workers[index].launch(replace(rig.lane, lane_id=f"lane-{index}"))
+        except RunnerOutage:
+            return None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(launch, (0, 1)))
+    assert sum(r is not None for r in results) == 1
+    assert len(rig.sends) == 1 and rig.worker().monitor_busy()

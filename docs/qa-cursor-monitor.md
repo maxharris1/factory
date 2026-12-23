@@ -90,7 +90,7 @@ billing separately. A remote FINISHED status alone earns no QA credit.
 ## Stop, recovery and rollback
 
 The [transport](../lib/qa_runners/grok_monitor.py) commits a reservation
-in `monitor-v1/runs.sqlite` before sending. Leave this directory in place
+in `monitor-v1/runs.json` before sending. Leave this directory in place
 across restarts. One unconfirmed run occupies the only Cursor slot. Other
 unstarted work may take normal fallback. Never use listing absence, an
 elapsed timer, an archived entry or a local process exit to free this slot.
