@@ -1035,3 +1035,101 @@ def test_direct_cli_runbook_check_rejects_broken_swapped_and_missing_examples():
 def test_direct_cli_runbook_check_rejects_invalid_variants(bad_template, expected_issue):
     _, issues = validate_cloud_send_example(bad_template, model=FIRST, message=MESSAGE)
     assert expected_issue in issues
+
+
+def test_monitor_only_is_explicit_and_never_proves_a_remote_stop(summary):
+    packet = direct_evidence(summary)
+    packet["cli"].update(monitor_only=True, remote_stop_attended=False)
+    report = pilot.audit(packet, NOW)
+    assert report["pilot"] == "verified"
+    assert report["automatic_cutover"] == "blocked"
+    packet["cli"]["remote_stop_attended"] = True
+    assert pilot.audit(packet, NOW)["pilot"] == "blocked"
+    stopped = direct_stop_evidence()
+    stopped["cli"].update(monitor_only=True, remote_stop_attended=False)
+    assert pilot.audit(stopped, NOW)["remote_stop"] == "failed"
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, 124])
+def test_subscription_control_one_reservation_even_on_uncertainty(monkeypatch, tmp_path, exit_code):
+    import hashlib
+    import os
+    from scripts import qa_cursor_once as control
+
+    home, grok_home, root, state = [tmp_path / name for name in ("profile", "grok_home", "checkout", "state")]
+    for directory in (home, grok_home, root):
+        directory.mkdir()
+    binary = tmp_path / "grok"
+    binary.write_text("#!/bin/sh\nexit 1\n")
+    binary.chmod(0o700)
+    for k in list(os.environ):
+        if control.planner._API_KEY_OVERRIDE_RE.search(k) or k == "GROK_HOME":
+            monkeypatch.delenv(k)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("UNRELATED", "do-not-copy")
+    packet = direct_preflight(int(time.time()))
+    tag = control.profile_tag(control.planner.ChildProfile(home, grok_home))
+    packet["account"] = packet["snapshot"]["account"] = tag
+    packet["cli"].update(remote_stop_attended=False, monitor_only=True)
+    packet["ranking"] = [control.MODEL]
+    packet["snapshot"]["options"] = [dict(model=control.MODEL, kind="pin", available=True, included=True)]
+    calls = []
+
+    def send(cmd, **kwargs):
+        calls.append(cmd)
+        assert kwargs["cwd"] == root
+        assert "UNRELATED" not in kwargs["env"]
+        assert kwargs["env"]["GROK_HOME"] == str(grok_home)
+        assert cmd == [str(binary), "cloud", "send", "--model", "grok-4.7", "--message",
+                       control.TASK.format(head=HEAD), "--format", "json"]
+        if exit_code == 124:
+            raise subprocess.TimeoutExpired(cmd, 120)
+        kwargs["stdout"].write(b'{"private":true}')
+        return subprocess.CompletedProcess(cmd, exit_code)
+
+    monkeypatch.setattr(control.subprocess, "run", send)
+    launch = lambda: control.once(packet, binary, home, grok_home, root, state)
+    for flag in ("paid_credits_blocked", "topups_blocked", "overage_blocked"):
+        packet["snapshot"][flag] = False
+        assert launch() == "preflight-refused"
+        packet["snapshot"][flag] = True
+    assert control.once(packet, binary, grok_home, home, root, state) == "profile-refused"
+    assert launch() == "binary-refused"
+    monkeypatch.setattr(control, "DIGEST", hashlib.sha256(binary.read_bytes()).hexdigest())
+    monkeypatch.setattr(control, "published", lambda *_: False)
+    assert launch() == "checkout-refused"
+    assert not state.exists() and not calls
+    monkeypatch.setattr(control, "published", lambda *_: True)
+    assert launch() == ("reconcile-reply" if exit_code == 0 else "reconcile-uncertain")
+    assert state.stat().st_mode & 0o777 == 0o700
+    assert launch() == "already-reserved"
+    assert len(calls) == 1
+
+
+def test_control_checkout_checks_real_local_branch_and_published_head(tmp_path, monkeypatch):
+    from scripts import qa_cursor_once as control
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
+
+    git("init", "-q", "-b", BRANCH)
+    git("remote", "add", "origin", "https://github.com/maxharris1/factory.git")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-q", "--allow-empty", "-m", "test")
+    head = git("rev-parse", "HEAD")
+    checkout = {"head": head, "branch": BRANCH}
+    reply = subprocess.CompletedProcess([], 0, stdout=f"{head}\trefs/heads/{BRANCH}\n".encode())
+    original = subprocess.run
+
+    def remote(cmd, **kwargs):
+        if "ls-remote" in cmd:
+            assert cmd[-2:] == ["origin", f"refs/heads/{BRANCH}"]
+            return reply
+        return original(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", remote)
+    assert control.published(tmp_path, checkout)
+    reply.stdout = b""
+    assert not control.published(tmp_path, checkout)
+    reply.stdout = f"{head}\trefs/heads/{BRANCH}\n".encode()
+    (tmp_path / "untracked").touch()
+    assert not control.published(tmp_path, checkout)

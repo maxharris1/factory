@@ -105,6 +105,12 @@ readable as `automation` without upgrading to direct-CLI proof, and the
 [offline tests](../tests/test_qa_cursor_subscription.py) keep a verified pilot
 separate from automatic cutover, production authorization and model judgment.
 
+The [one-shot browser control](../docs/qa-cursor-subscription.md#one-disposable-browser-control-with-monitoring)
+can follow a single personal CLI run without a remote stop when authorized.
+The [launcher](../scripts/qa_cursor_once.py) reserves one attempt across profiles
+under one PC user. Its [tests](../tests/test_qa_cursor_subscription.py) cover
+uncertain replies and refusal of a second send. It leaves dispatch unchanged.
+
 Temporary spending blocks require both the provider cutoff (`spend_blocked_until`
 in Unix seconds) and a confirmed upper bound on time through final billing
 (`max_billable_seconds`). Omit both only for durable blocks. A local timeout
