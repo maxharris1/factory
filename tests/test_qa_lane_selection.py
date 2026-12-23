@@ -1583,3 +1583,14 @@ def test_retry_rechecks_issue_even_if_poll_snapshot_did_not_change(tmp_path):
     edited = run.thread.base.issue_body.replace("qa(view)", "qa(edit)")
     run.thread.base = replace(run.thread.base, read_issue_body=lambda: edited)
     _assert_policy(_continuity_step(run, approve, "retry"), "untrusted_binding")
+
+
+@pytest.mark.parametrize("kind", ["fresh", "retry"])
+def test_refresh_failed_keeps_full_checks_despite_cached_criteria(tmp_path, kind):
+    if kind == "fresh":
+        run = _run(tmp_path, "view")
+    else:
+        run, approve = _continuity_setup(tmp_path, "view")
+    run.thread.base = replace(run.thread.base, read_issue_body=lambda: None)
+    job = _dispatch(run)[0] if kind == "fresh" else _continuity_step(run, approve, "retry")
+    _assert_policy(job, "untrusted_binding")

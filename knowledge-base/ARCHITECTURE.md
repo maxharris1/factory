@@ -195,7 +195,8 @@ The [poll runtime](../lib/commands/poll.py) gives dispatch a
 branch and reads the policy and journey filenames at one commit. When the
 policy has changed or the map cannot be read, dispatch uses the default lane.
 An environment retry checks the issue again before carrying a selection, even
-if no PR comment changed. See the [runtime and retry tests](../tests/test_qa_lane_selection.py).
+if no PR comment changed. A failed issue refresh keeps the full checks on
+both fresh dispatch and retry. See the [runtime and retry tests](../tests/test_qa_lane_selection.py).
 
 At [fresh QA dispatch](../lib/dispatch/qa.py), projects with lane profiles store the
 `qa-lane-audit/v1` record in `jobs.detail["lane_policy"]` for each arm, including

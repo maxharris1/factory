@@ -802,7 +802,7 @@ def _lane_inputs(
 
     brief = ticket.brief_comment
     plan = QaPlan.parse(brief.body) if brief is not None else None
-    trusted = brief is None or brief.edited_at is None
+    trusted = not ticket.issue_refresh_failed and (brief is None or brief.edited_at is None)
     live_by_id = {scenario.id: scenario for scenario in live.scenarios} if live else {}
     if plan is not None:
         criteria = issue_criteria(ticket.issue_body)

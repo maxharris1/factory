@@ -697,6 +697,7 @@ class DetailMixin:
         return replace(
             ticket,
             issue_body=ticket.issue_body if body is None else body,
+            issue_refresh_failed=body is None,
             read_issue_body=None,
         )
 
