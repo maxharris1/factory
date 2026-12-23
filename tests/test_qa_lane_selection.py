@@ -1,11 +1,14 @@
 import contextlib
+import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
 import sys
 import uuid
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
@@ -28,7 +31,7 @@ from tests.loopback import bound_http_server, port_of, reserved_port
 from tests.qa_support import HEAD_A, HEAD_B, HEAD_C, REPO, STORE, Harness, qa_config, qa_report, ready, scenarios
 from tests.regenerate_brief_snapshots import QA_CASES, QA_FACTS, QA_SNAPSHOTS
 from tests.test_dispatch_qa import CURSOR_ONLY, MIX, MixSource, _outcome, _recover, _refused_hold
-from tests.test_qa_brief import _git, bind_clone, brief_block, run_script, sections
+from tests.test_qa_brief import _git, bind_clone, brief_block, fenced_json, run_script, sections
 from tests.test_qa_cloud import (
     _GIT_ENV,
     Lab,
@@ -37,6 +40,7 @@ from tests.test_qa_cloud import (
     _upload_store,
     _use_runner_backend,
 )
+from tests.test_qa_cloud_checkpoints import png
 from tests.test_qa_exploration_dispatch import _brief_and_issue
 from tests.test_qa_scope_table import SRC, TABLE, _at_b, _fixed, _run_id, _small_fix
 
@@ -1078,12 +1082,17 @@ def _policy_for_lane(lane: QaLane, *, default: bool, reason: str) -> dict[str, s
     return LaneSelection(lane, None, default, reason, policy_identity(QA)).audit_record()
 
 
-def _replay_clone(path: Path, *, pr_factory_md: str | None = None) -> tuple[Path, str, str]:
+def _replay_clone(
+    path: Path, *, pr_factory_md: str | None = None, base_files: Mapping[str, str] | None = None,
+) -> tuple[Path, str, str]:
     path.mkdir(parents=True, exist_ok=True)
     clone = path / "clone"
     _git("init", "-b", "main", clone, cwd=path)
     (clone / "README.md").write_text("base\n", encoding="utf-8")
     (clone / "boot.txt").write_text("boot\n", encoding="utf-8")
+    for name, text in (base_files or {}).items():
+        (clone / name).parent.mkdir(parents=True, exist_ok=True)
+        (clone / name).write_text(text, encoding="utf-8")
     _git("add", ".", cwd=clone)
     _git("commit", "-m", "base", cwd=clone)
     base_sha = _git("rev-parse", "HEAD", cwd=clone)
@@ -1529,6 +1538,146 @@ def test_health_lane_policy_validation_and_scoped_doctor(tmp_path, cloud):
     drifted = replace(plan, qa=replace(plan.qa, lane=qa.lane))
     with pytest.raises(BriefError):
         lab.worker._lane(drifted, _lane_row(lab), cloud)
+
+
+_MODEL_SETTING = "QA_FULL_SERVICE_MODEL"
+_PAIRED_DOCTOR_RULE = re.compile(
+    r"The verify skill `([\w-]+)` has its own doctor: find it as Driving says, read its doctor steps, "
+    r"and run them after the check above\. The health check passes only when both pass"
+)
+
+
+def _skill_doctor(brief: str, clone: Path) -> str | None:
+    if _PAIRED_DOCTOR_RULE.search(sections(brief)["Health check"]) is None:
+        return None
+    lookup = re.search(r"`(git ls-files '[^']+/SKILL\.md')`", sections(brief)["Driving"])
+    found = run_script(lookup[1], clone, {}, env=_GIT_ENV)
+    [skill] = found.stdout.splitlines()
+    return re.search(r"## Doctor\n```bash\n(.*?)\n```", (clone / skill).read_text(encoding="utf-8"), re.S)[1]
+
+
+@pytest.mark.parametrize(("skill_check", "recovers"), [
+    pytest.param("curl -qfsS -o /dev/null {url}skill-ready", True, id="recovered"),
+    pytest.param("curl -qfsS -o /dev/null {url}skill-still-down", False, id="required_service_still_down"),
+    pytest.param(f'test -n "${_MODEL_SETTING}"', False, id="incompatible_full_service_check"),
+])
+def test_health_paired_doctors(tmp_path, cloud, skill_check, recovers):
+    served = tmp_path / "served"
+    served.mkdir()
+    (served / "ready").write_text("ok", encoding="utf-8")
+    env = {key: value for key, value in _GIT_ENV.items() if key != _MODEL_SETTING}
+
+    with contextlib.ExitStack() as stack:
+        sock = stack.enter_context(reserved_port(inheritable=True))
+        url = f"http://127.0.0.1:{port_of(sock)}/"
+        scoped_lane = QaLane(
+            boot=bound_http_server(sock, directory=str(served)),
+            base_url=url,
+            doctor=(f"curl -qfsS -o /dev/null {url}ready",),
+            recover=f"echo recovered >> {shlex.quote(str(served / 'skill-ready'))}",
+        )
+        full_lane = replace(scoped_lane, doctor=(*scoped_lane.doctor, f'test -n "${_MODEL_SETTING}"'))
+        scoped_profile = QaLaneProfile("private-read", ("list", "view"), scoped_lane)
+        qa = _qa_for_runner(cloud, lane=full_lane, lane_profiles=(scoped_profile,))
+        doctor = skill_check.format(url=url)
+        clone, base_sha, sha = _replay_clone(tmp_path / "repo", base_files={
+            f"skills/{qa.verify}/SKILL.md": f"# Verify\n\n## Doctor\n```bash\n{doctor}\n```\n",
+        })
+
+        lab = Lab(tmp_path / "lab", lanes=1, runners=(cloud,))
+        lab.run = _run(tmp_path / "run", "view", qa=qa)
+        lab.worker = lab.new_worker()
+        lab.worker.base_commit = lambda repo, branch, head: base_sha
+        lab.current_head = sha
+        lab.silent.add((0, 1))
+        store = stack.enter_context(_upload_store(lab.storage))
+        [job] = _dispatch(lab.run, head=sha)
+        _assert_policy(job, "variant_selected", scoped_profile, qa)
+        lab.tick()
+        [lane] = lab.launched()
+        brief, health = lane.brief, sections(lane.brief)["Health check"]
+        assert _SCOPED_DOCTOR_NOTE in health and _MODEL_SETTING not in brief
+
+        swarm, wt = tmp_path / "swarm", tmp_path / "wt"
+
+        def script(block, cwd=wt, env=env, **kwargs):
+            return run_script(
+                block.replace(STORE, store.url), cwd, {"/tmp/swarm-812": swarm, WORKTREE: wt}, env=env, **kwargs,
+            )
+
+        def run_ok(section, index=0, **kwargs):
+            done = script(brief_block(brief, section, index), **kwargs)
+            assert done.returncode == 0, (section, index, done.stdout, done.stderr)
+
+        def check_health():
+            run_ok("Health check")
+            skill_doctor = _skill_doctor(brief, clone)
+            return script(skill_doctor) if skill_doctor is not None else None
+
+        try:
+            run_ok("Exact commit", cwd=clone)
+            run_ok("Boot", pass_fds=(sock.fileno(),))
+            sock.close()
+            full_doctor = "\n".join(full_lane.doctor)
+            assert script(full_doctor).returncode != 0
+            assert script(full_doctor, env={**env, _MODEL_SETTING: "model"}).returncode == 0
+
+            first = check_health()
+            assert first is not None and first.returncode != 0
+            run_ok("Health check", 3)
+            run_ok("Health check", 1)
+            last = check_health()
+            assert (last.returncode == 0) is recovers, last.stderr
+            assert (served / "skill-ready").read_text(encoding="utf-8") == "recovered\n"
+            assert script(f"curl -qfsS -o /dev/null {url}").returncode == 0
+
+            worker = swarm / "worker-1"
+            result = fenced_json(sections(brief)["Result file"])
+            [asked] = result["scenarios"]
+            if recovers:
+                run_ok("Health check", 2)
+                status, outcome = "PASS", "verified"
+                (worker / asked["id"]).mkdir(parents=True)
+                (worker / asked["id"] / "after-screenshot.png").write_bytes(png())
+                (worker / asked["id"] / "pass-test-output.txt").write_text("Check 1 view: matched\n", encoding="utf-8")
+            else:
+                status = re.search(r"Then recheck\. If it still fails, stop and report `(\w+)`", health)[1]
+                outcome = re.search(r"mark each scenario not yet run `(\w+)`", health)[1]
+            artifacts = [
+                {
+                    "path": path.relative_to(worker).as_posix(),
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                    "size": path.stat().st_size,
+                }
+                for path in sorted(worker.glob(f"{asked['id']}/*"))
+            ]
+            asked.update(result=outcome, cause=None, repeats=0, artifacts=artifacts, observed="", findings=[])
+            result.update(
+                method=qa.verify, status=status, boot_seconds=1, cpus=1, memory=1,
+                doctor=f"skill doctor exited {last.returncode}",
+            )
+            worker.mkdir(parents=True, exist_ok=True)
+            (worker / "result.json").write_text(json.dumps(result), encoding="utf-8")
+            run_ok("Hand-over")
+        finally:
+            _stop_booted_server(swarm)
+
+        lab.tick(2)
+
+    receipts = {key.rsplit("/", 1)[-1] for key in store.uploads}
+    assert {"ready.json", "doctor-failed.json"} <= receipts
+    assert ("doctor-passed.json" in receipts) is recovers
+    [(_, _, _, state, *_)] = lab.lanes()
+    assert state == "reported"
+    stored = _lane_row(lab).result
+    settled = (stored["status"], [item["result"] for item in stored["scenarios"]], lab.header()["result"])
+    if recovers:
+        assert settled == ("PASS", ["verified"], "PASS")
+    else:
+        assert settled == ("BLOCKED", ["inconclusive"], "BLOCKED")
+        assert "lane 1 (head): reported BLOCKED" in lab.only_comment()
+        assert "inconclusive at the head commit" in lab.only_comment()
+
 
 
 @pytest.mark.parametrize("case", sorted(QA_CASES))
