@@ -437,14 +437,13 @@ class SQLiteJobQueue:
         excluded = frozenset(excluded_job_ids)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            candidates = (
+                claim_order(connection, recipient, now=now)
+                if venue is None
+                else claim_order(connection, recipient, now=now, venue=venue)
+            )
             candidate = next(
-                (
-                    candidate
-                    for candidate in claim_order(
-                        connection, recipient, now=now, venue=venue
-                    )
-                    if candidate.id not in excluded
-                ),
+                (candidate for candidate in candidates if candidate.id not in excluded),
                 None,
             )
             if candidate is None:
