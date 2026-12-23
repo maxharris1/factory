@@ -404,7 +404,7 @@ import yaml
 
 from lib import account_doctor, attention, dashboard_tree, disk_wake, epoch, exposure, item_owner, maint_weekly, wait_brief
 from lib import health as component_health
-from lib import harness_report, intake_pause, live_settings, report_measures, routing_settings
+from lib import harness_report, intake_pause, live_settings, report_measures, routing_settings, venue_routing
 from lib.config_overlay import apply_overlay, entry_keys
 from lib.dashboard_accounts import identity_hash, read_accounts
 from lib.dashboard_config import REFRESH_DEFAULT, REFRESH_MAX, REFRESH_MIN
@@ -980,6 +980,7 @@ def collect_snapshot(
         accounts = read_accounts(connection, now, machines)
         live = live_settings.peek(connection)
         routing_editor = routing_settings.editor(connection, routing_path, now=now)
+        venue_editor = venue_routing.editor_snapshot(connection)
         pause = intake_pause.read(connection)
         mix = routing_settings.mix(connection)
         version = "defaults" if mix["version"] is None else mix["version"]
@@ -1158,6 +1159,7 @@ def collect_snapshot(
         "routing": role_matrix(routing_path, waiters=waiters, repos=repo_routing,
                                apply_pools=saved_mix.apply_pools if saved_mix is not None else None),
         "routing_editor": routing_editor,
+        "venue_editor": venue_editor,
         "intake": {
             "paused": pause is not None,
             "since": None if pause is None else pause.since,

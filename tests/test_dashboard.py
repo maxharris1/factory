@@ -724,6 +724,7 @@ def test_snapshot_shape(tmp_path: Path) -> None:
         "accounts",
         "routing",
         "routing_editor",
+        "venue_editor",
         "intake",
         "mix",
         "harness_report",

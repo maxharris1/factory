@@ -111,3 +111,7 @@
 .st-ctx-facts .st-facts{margin-left:0}
 .st-page .st-ctx-snip{margin:0 0 4px;color:var(--text)}
 .st-ctx-left{color:var(--muted)}
+.st-venue{display:flex;flex-direction:row;flex-wrap:wrap;align-items:center;gap:8px}
+.st-venue-label{color:var(--muted)}
+.st-venue-opts{display:inline-flex;gap:4px}
+.st-venue-btn[aria-pressed="true"]{border-color:var(--ok);color:var(--ok)}

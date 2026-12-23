@@ -183,6 +183,14 @@ STORY_CONTEXT = {
     },
 }
 
+STORY_VENUE = {
+    "label": "Venue",
+    "options": ("auto", "local", "cloud"),
+    "labels": {"auto": "Auto", "local": "Local", "cloud": "Cloud"},
+    "queued": "queued (applies within ~2 min)",
+    "applied": "venue override saved",
+}
+
 _CORE_DETAIL = {"VERBS": VERBS, "HB": HEARTBEAT_TONE, "TRACKERS": TRACKER_NAMES, "KINDS": TICKET_KINDS,
                 "LIVEKINDS": LIVE_KINDS, "RECORDFLAGS": RECORD_FLAGS, "ROWFROMTICKET": ROW_FROM_TICKET,
                 "PANELS": PANELS, "ENDTINT": END_TINT, "HOW": HOW, "ENDPHASES": END_PHASES, "PHONE": PHONE,
@@ -198,6 +206,7 @@ CSS = read_asset("css/story.css") + read_asset("css/ticket_band.css") + read_ass
 SCRIPT = read_asset("js/story.js").replace("__STORY__", json.dumps({
     "tiles": STORY_TILES, "unread": STORY_UNREAD, "stoppedReason": STOPPED_BY_APPROVER,
     "hold": STORY_HOLD, "steerLines": STEER_LINES, "context": STORY_CONTEXT,
+    "venue": STORY_VENUE,
     "actionLabels": {name: spec.label for name, spec in ACTIONS.items()},
 })) + read_asset("js/ticket_band.js").replace("__BAND__", json.dumps({"lane": LANE, "then": BAND_THEN})) + read_asset(
     "js/ticket_view.js") + read_asset("js/live_thread.js") + read_asset("js/run_rail.js") + read_asset(

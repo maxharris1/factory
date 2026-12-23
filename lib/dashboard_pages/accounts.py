@@ -269,6 +269,64 @@ ROUTING_CONFIG = {
     },
 }
 
+VENUE_CONFIG = {
+    "title": "Execution venue: local vs. cloud",
+    "roles": ("plan", "build", "fix", "review", "qa"),
+    "editableRoles": ("plan", "build", "fix"),
+    "policies": (
+        "cloud-first-local-fallback",
+        "local-first-cloud-overflow",
+        "cloud-only",
+        "local-only",
+    ),
+    "policyLabels": {
+        "cloud-first-local-fallback": "Cloud-first, automatic local fallback",
+        "local-first-cloud-overflow": "Local-first, overflow to cloud",
+        "cloud-only": "Cloud-only (hold when unavailable)",
+        "local-only": "Local-only",
+    },
+    "defaultPolicy": "cloud-first-local-fallback",
+    "defaults": {"plan": 0, "build": 0, "fix": None, "review": 0, "qa": 100},
+    "targetRepos": ("maxharris1/factory", "maxharris1/Cleffy", "aut0-code/aut0"),
+    "reasons": {
+        "not-approver": "only the approver can change venue settings",
+        "changed": "another venue change was saved first",
+        "bad-shape": "venue settings payload was invalid",
+        "unknown-role": "unsupported role in venue settings",
+        "bad-share": "cloud share must be a whole number from 0 to 100",
+        "unknown-policy": "unsupported spillover policy",
+        "bad-repo": "repository must be owner/repo",
+        "bad-ticket": "ticket id was invalid",
+        "unknown-override": "override must be auto, local or cloud",
+        "bad-name": "setting name was invalid",
+    },
+    "errors": {
+        "not-approver": "only the approver can change venue settings",
+        "no-orch-db": "the orchestrator database is not available",
+        "venue-db": "the venue database could not be updated",
+        "no-session": "your sign-in session expired; sign in again",
+        "csrf": "session token did not match; reload and try again",
+        "origin": "request origin was not allowed",
+        "busy": "too many pending requests; wait a moment and try again",
+        "not-found": "settings endpoint is not enabled here",
+        "not-in-snapshot": "venue editor data was missing from the snapshot",
+        "spool": "could not queue the request on the dashboard host",
+        "bad-op": "unknown venue action",
+        "bad-keys": "request fields were rejected",
+        "bad-value": "request values were rejected",
+        "network": "could not reach the dashboard server",
+    },
+    "queued": ROUTING_QUEUED,
+    "text": {
+        "unavailable": "venue routing unavailable",
+        "defaults": "defaults · 0% cloud dev",
+        "versionPrefix": "venue v",
+        "lead": "Controls whether each role runs locally or in cloud sandboxes, independent of model routing. Changes apply live without restarts.",
+        "reviewNote": "local until cross-family cloud review is enabled",
+        "reposHead": "Per-repository overrides",
+    },
+}
+
 CSS = read_asset("css/accounts.css")
 SCRIPT = (
     read_asset("js/accounts.js").replace(
@@ -278,6 +336,10 @@ SCRIPT = (
     + read_asset("js/routing_mix.js").replace(
         "__MC_ROUTING__",
         json.dumps(ROUTING_CONFIG, separators=(",", ":")).replace("<", "\\u003c"),
+    )
+    + read_asset("js/venue_routing.js").replace(
+        "__MC_VENUE__",
+        json.dumps(VENUE_CONFIG, separators=(",", ":")).replace("<", "\\u003c"),
     )
 )
 
@@ -851,7 +913,29 @@ def _role_detail(rv: RoleView) -> str:
     )
 
 
-def routing_panel(view: RoutingView, selected: str = "build") -> str:
+def _venue_ssr_html(editor: object) -> str:
+    if not isinstance(editor, dict):
+        return ""
+    ver = editor.get("version")
+    policy = editor.get("policy") if isinstance(editor.get("policy"), str) else VENUE_CONFIG["defaultPolicy"]
+    status = f"venue v{ver} · {policy}" if isinstance(ver, int) and not isinstance(ver, bool) else f"defaults · 0% cloud dev · {policy}"
+    raw_roles = editor.get("roles") if isinstance(editor.get("roles"), dict) else {}
+    items = []
+    for role in VENUE_CONFIG["roles"]:
+        val = raw_roles.get(role, VENUE_CONFIG["defaults"][role])
+        label = "inherit build" if role == "fix" and val is None else f"{val}% cloud"
+        items.append(f"<div><dt>{_e(role)}</dt><dd>{_e(label)}</dd></div>")
+    return (
+        '<div class="mc-a-vn" id="mc-venue">'
+        f'<div class="mc-a-vn-head"><b class="mc-a-vn-title">{_e(VENUE_CONFIG["title"])}</b>'
+        f'<span class="mc-a-vn-meta">{_e(status)}</span></div>'
+        f'<p class="mc-a-vn-lead">{_e(VENUE_CONFIG["text"]["lead"])}</p>'
+        f'<dl class="mc-a-vn-summary">{"".join(items)}</dl>'
+        "</div>"
+    )
+
+
+def routing_panel(view: RoutingView, selected: str = "build", *, venue_editor: object = None) -> str:
     t = ROUTING_CONFIG["text"]
     cur = next((rv for rv in view.roles if rv.role == selected), view.roles[0])
     buttons = "".join(_role_button(rv, rv.role == cur.role) for rv in view.roles)
@@ -861,6 +945,7 @@ def routing_panel(view: RoutingView, selected: str = "build") -> str:
         f'<div class="mc-a-rt-roles" role="group" aria-label="{_e(t["rolesLabel"])}">{buttons}</div>'
         f"{_role_detail(cur)}"
         "</div>"
+        f"{_venue_ssr_html(venue_editor)}"
     )
     return _panel("routing", ROUTING_CONFIG["title"], inner, count=view.subtitle)
 
@@ -1178,7 +1263,7 @@ def main(snapshot: dict) -> str:
     return (
         head("accounts.html", len(pairs))
         + accounts_panel(accounts_model(snapshot), _add_devices(snapshot, SIGNIN_HARNESSES[0]), _attention_list(pairs))
-        + routing_panel(routing_model(snapshot))
+        + routing_panel(routing_model(snapshot), venue_editor=snapshot.get("venue_editor"))
         + scorecard_panel(report.scorecard_view(snapshot))
         + rules_panel(rules_model(snapshot))
     )

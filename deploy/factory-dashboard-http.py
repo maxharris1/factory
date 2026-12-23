@@ -2456,12 +2456,81 @@ ROUTING_FAMILY_PATTERNS = (
 )
 ROUTING_OTHER_MODEL_LINES = ("opus-mt", "gpt-j", "gpt-neo")
 ROUTING_HARNESS_FAMILIES = {"claude": "anthropic", "codex": "openai", "gemini": "google"}
+VENUE_OPS = ("save", "reset", "ticket-override")
+VENUE_ROLES = ("plan", "build", "fix", "review", "qa")
+VENUE_POLICIES = (
+    "cloud-first-local-fallback",
+    "local-first-cloud-overflow",
+    "cloud-only",
+    "local-only",
+)
+VENUE_OVERRIDES = ("auto", "local", "cloud")
+VENUE_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+VENUE_TICKET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+VENUE_OP_KEYS = {
+    "save": frozenset({"target", "op", "expect", "value"}),
+    "reset": frozenset({"target", "op", "expect"}),
+    "ticket-override": frozenset({"target", "op", "repo", "ticket_id", "override"}),
+}
+MAX_VENUE_REPOS = 64
 RESTART_COMPONENT = re.compile(r"waiters|poller|linear-webhook|signin-broker|qa-worker|waiter:[a-z0-9-]{1,39}")
 MAX_ROUTING_HARNESSES = 8
 
 
 def _is_routing_version(value: object) -> bool:
     return value is None or type(value) is int
+
+
+def _venue_roles_fault(raw: object) -> str | None:
+    if not isinstance(raw, dict):
+        return "bad-shape"
+    for role, share in raw.items():
+        if not isinstance(role, str) or role not in VENUE_ROLES:
+            return "unknown-role"
+        if role == "fix" and share is None:
+            continue
+        if not _is_share(share):
+            return "bad-share"
+    return None
+
+
+def _venue_value_fault(value: object) -> str | None:
+    if not isinstance(value, dict):
+        return "bad-shape"
+    allowed = {"policy", "roles", "repos", "name"}
+    if not set(value) <= allowed:
+        return "bad-shape"
+    if "policy" in value and (
+        not isinstance(value["policy"], str) or value["policy"] not in VENUE_POLICIES
+    ):
+        return "unknown-policy"
+    if "roles" in value and (fault := _venue_roles_fault(value["roles"])) is not None:
+        return fault
+    if "name" in value and value["name"] is not None:
+        name = value["name"]
+        if not isinstance(name, str) or len(name) > 120 or any(category(c) == "Cc" for c in name):
+            return "bad-name"
+    if "repos" in value:
+        repos = value["repos"]
+        if not isinstance(repos, dict) or len(repos) > MAX_VENUE_REPOS:
+            return "bad-shape"
+        seen: set[str] = set()
+        for repo, cfg in repos.items():
+            if not isinstance(repo, str) or VENUE_REPO_RE.fullmatch(repo) is None:
+                return "bad-repo"
+            key = repo.lower()
+            if key in seen:
+                return "bad-repo"
+            seen.add(key)
+            if not isinstance(cfg, dict) or not set(cfg) <= {"policy", "roles"}:
+                return "bad-shape"
+            if "policy" in cfg and cfg["policy"] is not None and (
+                not isinstance(cfg["policy"], str) or cfg["policy"] not in VENUE_POLICIES
+            ):
+                return "unknown-policy"
+            if "roles" in cfg and (fault := _venue_roles_fault(cfg["roles"])) is not None:
+                return fault
+    return None
 
 
 def _is_share(value: object) -> bool:
@@ -4526,6 +4595,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             return self._owner_settings(session, payload)
         if payload.get("target") == "routing":
             return self._routing_settings(session, payload)
+        if payload.get("target") == "venue":
+            return self._venue_settings(session, payload)
         if payload.get("target") == "intake":
             return self._intake_settings(session, payload)
         if payload.get("target") in ("restart", "update-code", "bootstrap"):
@@ -4702,6 +4773,56 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             "actor": session.login,
             **payload,
         }
+        self.server.spool.submit(request, applied_ids(status), MAX_REQUEST_BYTES)
+        return 202, {"id": request["id"]}, []
+
+    def _venue_settings(self, session: Session, payload: dict):
+        op = payload.get("op")
+        if not isinstance(op, str) or op not in VENUE_OPS:
+            raise ApiError(400, "bad-op")
+        if set(payload) != VENUE_OP_KEYS[op]:
+            raise ApiError(400, "bad-keys")
+        status = read_status(self.server.source)  # type: ignore[attr-defined]
+        editor = status.get("venue_editor")
+        if not isinstance(editor, dict) or "version" not in editor or not _is_routing_version(
+            editor["version"]
+        ):
+            raise ApiError(404, "not-in-snapshot")
+        if op == "ticket-override":
+            repo = payload["repo"]
+            ticket_id = payload["ticket_id"]
+            override = payload["override"]
+            if not isinstance(repo, str) or VENUE_REPO_RE.fullmatch(repo) is None:
+                raise ApiError(400, "bad-repo")
+            if isinstance(ticket_id, bool) or not isinstance(ticket_id, (str, int)):
+                raise ApiError(400, "bad-ticket")
+            ticket_str = str(ticket_id).strip()
+            if VENUE_TICKET_RE.fullmatch(ticket_str) is None:
+                raise ApiError(400, "bad-ticket")
+            if not isinstance(override, str) or override not in VENUE_OVERRIDES:
+                raise ApiError(400, "unknown-override")
+            request = {
+                "id": secrets.token_urlsafe(16),
+                "actor": session.login,
+                "target": "venue",
+                "op": "ticket-override",
+                "repo": repo.lower(),
+                "ticket_id": ticket_str,
+                "override": override,
+            }
+        else:
+            expect = payload["expect"]
+            if not _is_routing_version(expect):
+                raise ApiError(400, "bad-value")
+            if op == "save" and (fault := _venue_value_fault(payload["value"])) is not None:
+                raise ApiError(400, fault)
+            if type(expect) is not type(editor["version"]) or expect != editor["version"]:
+                raise ApiError(409, "changed")
+            request = {
+                "id": secrets.token_urlsafe(16),
+                "actor": session.login,
+                **payload,
+            }
         self.server.spool.submit(request, applied_ids(status), MAX_REQUEST_BYTES)
         return 202, {"id": request["id"]}, []
 

@@ -134,6 +134,7 @@ from lib import (
     live_settings,
     routing_settings,
     self_deploy,
+    venue_routing,
 )
 from lib.config_overlay import apply_overlay, entry_keys, overlay_enabled, overlay_path
 from lib.dashboard_config import PushConfig, SettingsConfig, is_approver
@@ -196,6 +197,15 @@ ROUTING_OP_KEYS: Mapping[str, frozenset[str]] = MappingProxyType({
     "remove-model": REMOVE_MODEL_KEYS,
 })
 _ROUTING_MIX_KEYS = ("pools", "name")
+VENUE_KEYS = frozenset({"id", "actor", "requested_at", "target", "op", "expect"})
+VENUE_OVERRIDE_KEYS = frozenset(
+    {"id", "actor", "requested_at", "target", "op", "repo", "ticket_id", "override"}
+)
+VENUE_OP_KEYS: Mapping[str, frozenset[str]] = MappingProxyType({
+    "save": VENUE_KEYS | {"value"},
+    "reset": VENUE_KEYS,
+    "ticket-override": VENUE_OVERRIDE_KEYS,
+})
 INTAKE_KEYS = frozenset({"id", "actor", "requested_at", "target", "expect", "value"})
 JOB_STOP_KEYS = frozenset({"id", "actor", "requested_at", "target", "op", "job_id"})
 QA_RULING_KEYS = frozenset({"id", "actor", "requested_at", "target", "run_id", "ruling"})
@@ -258,6 +268,27 @@ class RemoveModelRequest:
     requested_at: str
     harness: object
     model: object
+
+
+@dataclass(frozen=True)
+class VenueRequest:
+    id: str
+    actor: str
+    requested_at: str
+    op: venue_routing.EditAction
+    expect: object
+    value: object = None
+
+
+@dataclass(frozen=True)
+class VenueOverrideRequest:
+    op: ClassVar[Literal["ticket-override"]] = "ticket-override"
+    id: str
+    actor: str
+    requested_at: str
+    repo: object
+    ticket_id: object
+    override: object
 
 
 @dataclass(frozen=True)
@@ -370,6 +401,36 @@ def _parse_routing(data: dict, stem: str) -> RoutingRequest | AddModelRequest | 
     )
 
 
+def _parse_venue(data: dict, stem: str) -> VenueRequest | VenueOverrideRequest:
+    keys = frozenset(data)
+    op = data.get("op")
+    if isinstance(op, str) and op in VENUE_OP_KEYS:
+        if keys != VENUE_OP_KEYS[op]:
+            raise BadRequest("bad-keys")
+    elif keys not in VENUE_OP_KEYS.values():
+        raise BadRequest("bad-keys")
+    else:
+        raise BadRequest("bad-op")
+    _validate_envelope(data, stem)
+    if op == "ticket-override":
+        return VenueOverrideRequest(
+            id=data["id"],
+            actor=data["actor"],
+            requested_at=data["requested_at"],
+            repo=data["repo"],
+            ticket_id=data["ticket_id"],
+            override=data["override"],
+        )
+    return VenueRequest(
+        id=data["id"],
+        actor=data["actor"],
+        requested_at=data["requested_at"],
+        op=op,
+        expect=data["expect"],
+        value=data.get("value"),
+    )
+
+
 def parse_request(
     body: bytes, stem: str
 ) -> (
@@ -379,6 +440,8 @@ def parse_request(
     | RoutingRequest
     | AddModelRequest
     | RemoveModelRequest
+    | VenueRequest
+    | VenueOverrideRequest
     | IntakeRequest
     | JobStopRequest
     | QaRulingRequest
@@ -402,6 +465,8 @@ def parse_request(
             return account_settings.parse(data, stem)
         if data["target"] == "routing":
             return _parse_routing(data, stem)
+        if data["target"] == "venue":
+            return _parse_venue(data, stem)
         if data["target"] == "job":
             return _parse_job_stop(data, stem)
         if data["target"] == "intake":
@@ -1085,6 +1150,9 @@ class Applier:
             | PairRequest
             | RoutingRequest
             | AddModelRequest
+            | RemoveModelRequest
+            | VenueRequest
+            | VenueOverrideRequest
             | IntakeRequest
             | JobStopRequest
             | QaRulingRequest
@@ -1100,6 +1168,10 @@ class Applier:
             return self._apply_add_model(request)
         if isinstance(request, RemoveModelRequest):
             return self._apply_remove_model(request)
+        if isinstance(request, VenueRequest):
+            return self._apply_venue(request)
+        if isinstance(request, VenueOverrideRequest):
+            return self._apply_venue_override(request)
         if isinstance(request, JobStopRequest):
             return self._apply_job_stop(request)
         if isinstance(request, QaRulingRequest):
@@ -1330,6 +1402,105 @@ class Applier:
             result=result,
             error=error,
             target="routing",
+        )
+
+    def _venue_entry(
+        self,
+        request: VenueRequest | VenueOverrideRequest,
+        now: float,
+        *,
+        actor: str | None,
+        result: str,
+        previous: str | None = None,
+        new: str | None = None,
+        error: str | None = None,
+    ) -> AuditEntry:
+        return AuditEntry(
+            id=request.id,
+            actor=actor,
+            requested_at=request.requested_at,
+            applied_at=heal.stamp(now),
+            device=None,
+            field=request.op,
+            previous=previous,
+            new=new,
+            result=result,
+            error=error,
+            target="venue",
+        )
+
+    def _apply_venue(self, request: VenueRequest) -> AuditEntry:
+        now = self.clock()
+        if self.db is None or not _has_file(self.db):
+            return self._venue_entry(
+                request, now, actor=None, result=REFUSED, error="no-orch-db"
+            )
+        try:
+            outcome = venue_routing.change_settings(
+                self.db,
+                request_id=request.id,
+                actor=request.actor,
+                approver=self.approver,
+                action=request.op,
+                expect=request.expect,
+                value=request.value,
+                now=now,
+            )
+        except sqlite3.Error:
+            return self._venue_entry(
+                request, now, actor=None, result=FAILED, error="venue-db"
+            )
+        return self._venue_entry(
+            request,
+            now,
+            actor=outcome.actor,
+            result=outcome.result,
+            previous="defaults" if outcome.previous is None else f"v{outcome.previous}",
+            new="defaults" if outcome.new is None else f"v{outcome.new}",
+            error=outcome.error,
+        )
+
+    def _apply_venue_override(self, request: VenueOverrideRequest) -> AuditEntry:
+        now = self.clock()
+        if self.db is None or not _has_file(self.db):
+            return self._venue_entry(
+                request, now, actor=None, result=REFUSED, error="no-orch-db"
+            )
+        if not isinstance(request.repo, str) or not isinstance(request.ticket_id, (str, int)):
+            return self._venue_entry(
+                request,
+                now,
+                actor=self.approver if is_approver(request.actor, self.approver) else "(other)",
+                result=REFUSED,
+                error="bad-repo" if not isinstance(request.repo, str) else "bad-ticket",
+            )
+        try:
+            outcome = venue_routing.set_ticket_override(
+                self.db,
+                request_id=request.id,
+                actor=request.actor,
+                approver=self.approver,
+                repo=request.repo,
+                ticket_id=request.ticket_id,
+                override=request.override,
+                now=now,
+            )
+        except sqlite3.Error:
+            return self._venue_entry(
+                request, now, actor=None, result=FAILED, error="venue-db"
+            )
+        summary = (
+            f"{outcome.repo}#{outcome.ticket_id}={outcome.override}"
+            if outcome.result == APPLIED and outcome.repo and outcome.ticket_id
+            else None
+        )
+        return self._venue_entry(
+            request,
+            now,
+            actor=outcome.actor,
+            result=outcome.result,
+            new=summary,
+            error=outcome.error,
         )
 
     def _apply_owner(self, request: item_owner.OwnerRequest) -> AuditEntry:
