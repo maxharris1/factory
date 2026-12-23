@@ -431,6 +431,8 @@ class SQLiteJobQueue:
     ) -> Job | None:
         if recipient not in RECIPIENTS:
             raise QueueError(f"unknown recipient {recipient!r}")
+        if venue not in (None, "local", "cloud"):
+            raise QueueError(f"unknown venue {venue!r}")
         now = self.now()
         excluded = frozenset(excluded_job_ids)
         with self._connect() as connection:
@@ -1256,6 +1258,8 @@ def claim_order(
     venue and not marked held are returned. Unstamped legacy jobs default to
     'local'.
     """
+    if venue not in (None, "local", "cloud"):
+        raise QueueError(f"unknown venue {venue!r}")
     if lane_limit.recipient_paused(connection, recipient, now, serving) is not None:
         return []
     abandoned = (

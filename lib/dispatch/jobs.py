@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from lib import device_sync, job_detail, lane_limit, routing_settings, skill_preflight, usage_readings
+from lib import device_sync, job_detail, lane_limit, routing_settings, skill_preflight, usage_readings, venue_routing
 from lib.device_memory import MEMORY_WAIT
 from lib.device_sync import Blocked
 from lib.device_pool import (
@@ -64,7 +64,9 @@ from lib.dispatch.helpers import (
     _scope,
     _stored_plan_mode,
     _writer_pairs,
+    VENUE_ACTION_ROLE,
     fallback_candidate,
+    resolve_venue_payload,
     routing_after_failover,
 )
 from lib.dispatch.qa import _carried_report
@@ -985,6 +987,71 @@ class JobsMixin:
             ) if updated else None,
         )
 
+    def _refresh_retry_venue(
+        self, job: Job, request: JobRequest, polled: TrackedTicket | None
+    ) -> JobRequest:
+        """Re-evaluate execution venue for a T6 retry against live settings/overrides."""
+        if request.action not in VENUE_ACTION_ROLE or request.recipient == "grok":
+            return request
+        detail = job_detail.as_object(request.detail)
+        if detail is None:
+            return request
+        raw_kind = detail.get("kind")
+        kind = raw_kind if isinstance(raw_kind, str) else None
+        is_rebase = kind == "rebase"
+        with self._connect() as connection:
+            has_cap = self._local_has_capacity(connection, request.repo, request.recipient)
+            if polled is not None:
+                payload = resolve_venue_payload(
+                    polled,
+                    action=request.action,
+                    connection=connection,
+                    kind=kind,
+                    is_rebase=is_rebase,
+                    local_has_capacity=has_cap,
+                )
+            else:
+                settings = venue_routing.live_settings(connection)
+                override = venue_routing.read_ticket_override(
+                    connection, request.repo, request.ticket_id
+                )
+                if settings.version is None and override == "auto":
+                    payload = None
+                else:
+                    effective_action = (
+                        "rebase"
+                        if is_rebase
+                        else ("merge-only" if kind == "merge-only" else request.action)
+                    )
+                    payload = venue_routing.resolve_venue(
+                        venue_routing.VenueRequest(
+                            repo=request.repo,
+                            ticket_id=request.ticket_id,
+                            role=VENUE_ACTION_ROLE[request.action],
+                            action=effective_action,
+                            repo_cloud_ready=(job_venue(request.detail) == "cloud"),
+                            cross_family_cloud_review_ready=False,
+                            local_has_capacity=has_cap,
+                            prior_build_venue=(
+                                job_venue(request.detail)
+                                if request.action == "fix" and effective_action == "fix"
+                                else None
+                            ),
+                        ),
+                        settings,
+                        ticket_override=override,
+                    ).to_job_detail()
+        if payload is None:
+            if "venue" not in detail:
+                return request
+            updated = {key: value for key, value in detail.items() if key != "venue"}
+        else:
+            updated = {**detail, "venue": payload}
+        return replace(
+            request,
+            detail=json.dumps(updated, separators=(",", ":"), sort_keys=True),
+        )
+
     def _retarget_disabled_retry(
         self, job: Job, request: JobRequest, polled: TrackedTicket | None
     ) -> JobRequest | None:
@@ -1792,6 +1859,7 @@ class JobsMixin:
                 head=job.request.head,
                 detail=_retry_detail(job),
             )
+            request = self._refresh_retry_venue(job, request, polled)
             try:
                 request = self._retarget_disabled_retry(job, request, polled)
             except RoutingConfigError as error:

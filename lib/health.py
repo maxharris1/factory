@@ -182,6 +182,7 @@ from lib.checkout_sha import STARTED_SHA, checkout_sha
 from lib.dashboard_config import EVERY_MINUTES_MAX
 from lib.device_monitor import remote_target
 from lib.machines_yml import DEFAULT_ORCH_HOST, MachinesConfig, load_machines_yml, orch_host
+from lib.queue import job_venue, venue_held
 from lib.remote import ByteTransport, RemoteTarget, Transport, probe_device, ssh_argv
 from lib.wait import OWNING_BOTS
 
@@ -2651,9 +2652,10 @@ def _jobs(db: Path) -> tuple[list[tuple[str, str]], job_times.BadTimes]:
             return [], job_times.BadTimes()
         queued = [
             (str(job_id), str(recipient))
-            for job_id, recipient in connection.execute(
-                "SELECT id, recipient FROM jobs WHERE state = 'queued' ORDER BY created_at, id"
+            for job_id, recipient, detail in connection.execute(
+                "SELECT id, recipient, detail FROM jobs WHERE state = 'queued' ORDER BY created_at, id"
             )
+            if not venue_held(detail) and job_venue(detail) == "local"
         ]
         return queued, job_times.bad_times(connection, BAD_JOB_TIMES_SHOWN)
     finally:

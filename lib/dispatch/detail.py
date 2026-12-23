@@ -12,8 +12,9 @@ from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Literal, TypeVar
 
-from lib import job_detail, venue_routing
+from lib import job_detail
 from lib.attention import DEDUPE_DROPPED, DRIVER_WAKE_UNANSWERED
+from lib.device_pool import free_slots, placement_blocked, slots_in_use
 from lib.dispatch.constants import (
     APPROVE_REJECTION_NOTES,
     GROK_WAKE_REASONS,
@@ -35,8 +36,10 @@ from lib.dispatch.helpers import (
     _resolve_plan_routing,
     _routing_payload,
     _scope,
+    VENUE_ACTION_ROLE,
     failed_checks,
     plan_mode_of,
+    resolve_venue_payload,
 )
 from lib.dispatch.retry import _harness_job_active
 from lib.dispatch.types import Comment, TrackedTicket
@@ -52,7 +55,6 @@ from lib.queue import (
     QueueError,
     cancel_active_stuck_job,
     job_from_row,
-    job_venue,
     passed_head,
     stuck_wake_suppressed,
 )
@@ -988,7 +990,8 @@ class DetailMixin:
                 action=action,
                 connection=connection,
                 kind=kind,
-                is_rebase=(rebase is not None or rebase_step is not None),
+                is_rebase=(rebase_step is not None),
+                planner_harness=None if planner_pick is None else planner_pick.harness,
             )
         ) is not None:
             context["venue"] = venue_payload
@@ -1301,6 +1304,28 @@ class DetailMixin:
         self.followups.hold_done_wake(ticket, comment, detail)
         self.followups.park(ticket)
 
+    def _local_has_capacity(
+        self,
+        connection: sqlite3.Connection,
+        repo: str,
+        harness: str,
+    ) -> bool:
+        placement_fn = getattr(self, "_placement_config", None)
+        config = placement_fn() if callable(placement_fn) else None
+        if config is None:
+            return True
+        pins_fn = getattr(self, "_pins", None)
+        pins = pins_fn() if callable(pins_fn) else {}
+        head_fn = getattr(self, "_head", None)
+        head = head_fn() if callable(head_fn) else None
+        now = self.queue.now()
+        try:
+            used = slots_in_use(connection, config)
+            blocked = placement_blocked(connection, now, config, head)
+        except sqlite3.Error:
+            return True
+        return free_slots(config, harness, used, blocked, allowed=pins.get(repo.lower())) > 0
+
     def _resolve_venue_payload(
         self,
         ticket: TrackedTicket,
@@ -1309,9 +1334,19 @@ class DetailMixin:
         connection: sqlite3.Connection | None,
         kind: str | None = None,
         is_rebase: bool = False,
+        planner_harness: str | None = None,
     ) -> dict[str, object] | None:
-        if action not in _VENUE_ACTION_ROLE:
+        if action not in VENUE_ACTION_ROLE:
             return None
+        harness = (
+            ticket.factory.reviewer_harness
+            if action == "review"
+            else (
+                planner_harness or ticket.factory.builder_harness
+                if action == "plan"
+                else ticket.factory.builder_harness
+            )
+        )
         if connection is not None:
             return resolve_venue_payload(
                 ticket,
@@ -1319,6 +1354,7 @@ class DetailMixin:
                 connection=connection,
                 kind=kind,
                 is_rebase=is_rebase,
+                local_has_capacity=self._local_has_capacity(connection, ticket.repo, harness),
             )
         try:
             with self._connect() as conn:
@@ -1328,6 +1364,7 @@ class DetailMixin:
                     connection=conn,
                     kind=kind,
                     is_rebase=is_rebase,
+                    local_has_capacity=self._local_has_capacity(conn, ticket.repo, harness),
                 )
         except sqlite3.Error:
             return None
@@ -1459,105 +1496,6 @@ def _review_bases(details: list[str]) -> dict[int, str]:
         bases[number - 1] = str(rebase["reviewed_base"])
         bases[number] = str(rebase["base"])
     return bases
-
-
-_VENUE_ACTION_ROLE: dict[str, venue_routing.VenueRole] = {
-    "plan": "plan",
-    "build": "build",
-    "fix": "fix",
-    "review": "review",
-    "update-from-main": "build",
-}
-_CLOUD_DEV_RUNNERS: frozenset[str] = frozenset({"claude-cloud", "cursor-cloud"})
-
-
-def _prior_build_venue(
-    connection: sqlite3.Connection, repo: str, ticket_id: str
-) -> venue_routing.Venue | None:
-    try:
-        row = connection.execute(
-            """
-            SELECT detail FROM jobs
-            WHERE lower(repo) = ? AND ticket_id = ? AND action = 'build' AND state != 'cancelled'
-            ORDER BY created_at DESC, id DESC LIMIT 1
-            """,
-            (repo.lower(), ticket_id),
-        ).fetchone()
-    except sqlite3.Error:
-        return None
-    if row is None:
-        return None
-    return job_venue(row[0] if isinstance(row[0], str) else None)
-
-
-def _ticket_touched_paths(ticket: TrackedTicket) -> tuple[str, ...]:
-    from lib.evidence.criteria import quoted_ticket
-
-    paths: list[str] = []
-    sources: list[str] = []
-    if ticket.brief_comment is not None and ticket.brief_comment.body:
-        raw_brief = ticket.brief_comment.body
-        try:
-            body = parse_comment(raw_brief).body
-        except HandoffError:
-            body = raw_brief
-        sources.append(body)
-        quoted = quoted_ticket(body)
-        if quoted and quoted != body:
-            sources.append(quoted)
-    for extra in (ticket.issue_body, getattr(ticket, "pr_body", None)):
-        if extra:
-            sources.append(extra)
-    for text in sources:
-        for item in parse_gate_lines(text, ticket.repo).touches:
-            if item not in paths:
-                paths.append(item)
-    return tuple(paths)
-
-
-def resolve_venue_payload(
-    ticket: TrackedTicket,
-    *,
-    action: str,
-    connection: sqlite3.Connection,
-    kind: str | None = None,
-    is_rebase: bool = False,
-) -> dict[str, object] | None:
-    if action not in _VENUE_ACTION_ROLE:
-        return None
-    settings = venue_routing.live_settings(connection)
-    override = venue_routing.read_ticket_override(connection, ticket.repo, ticket.ticket_id)
-    if settings.version is None and override == "auto":
-        return None
-    effective_action = (
-        "rebase"
-        if is_rebase or kind == "rebase"
-        else ("merge-only" if kind == "merge-only" else action)
-    )
-    qa = ticket.factory.qa
-    repo_cloud_ready = bool(qa is not None and any(r.name in _CLOUD_DEV_RUNNERS for r in qa.runners))
-    prefer_cloud_paths = () if qa is None else tuple(qa.paths)
-    prior_build = (
-        _prior_build_venue(connection, ticket.repo, ticket.ticket_id)
-        if action == "fix" and effective_action == "fix"
-        else None
-    )
-    decision = venue_routing.resolve_venue(
-        venue_routing.VenueRequest(
-            repo=ticket.repo,
-            ticket_id=ticket.ticket_id,
-            role=_VENUE_ACTION_ROLE[action],
-            action=effective_action,
-            touched_paths=_ticket_touched_paths(ticket),
-            repo_cloud_ready=repo_cloud_ready,
-            cross_family_cloud_review_ready=False,
-            prefer_cloud_paths=prefer_cloud_paths,
-            prior_build_venue=prior_build,
-        ),
-        settings,
-        ticket_override=override,
-    )
-    return decision.to_job_detail()
 
 
 def _verify_skills(factory: FactoryConfig) -> set[str]:

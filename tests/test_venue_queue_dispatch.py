@@ -8,17 +8,21 @@ from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
-from lib import trace, venue_routing
+import pytest
+
+from lib import health, trace, venue_routing
 from lib.device_pool import DevicePool
 from lib.dispatch.core import DispatcherBase
-from lib.dispatch.detail import resolve_venue_payload
+from lib.dispatch.detail import DetailMixin, resolve_venue_payload
 from lib.dispatch.jobs import JobsMixin
 from lib.factory_md import FactoryConfig, QaConfig, QaLane, QaRunner
 from lib.machines_yml import Device, MachinesConfig
-from lib.queue import JobRequest, SQLiteJobQueue, claim_order, job_venue, venue_held
+from lib.queue import JobRequest, QueueError, SQLiteJobQueue, claim_order, job_venue, venue_held
+from lib.update_check import RebaseScope
+from lib.wait import QueuedWork
 
 
-def _machines() -> MachinesConfig:
+def _machines(*, slot_max: int = 4) -> MachinesConfig:
     return MachinesConfig(
         orch_host="pc",
         devices=(
@@ -26,7 +30,7 @@ def _machines() -> MachinesConfig:
                 name="pc",
                 local=True,
                 tailscale_name=None,
-                slot_max=4,
+                slot_max=slot_max,
                 harnesses={"claude": "claude-bot", "codex": "codex-bot"},
                 workdir_root="/home/{bot}/factory-work",
                 ssh_alias=None,
@@ -65,14 +69,32 @@ def _ticket(
     factory: FactoryConfig | None = None,
     issue_body: str = "Touches: lib/dashboard_pages/story.py\n",
     brief_comment: SimpleNamespace | None = None,
+    changed_files: tuple[str, ...] = (),
 ) -> SimpleNamespace:
     return SimpleNamespace(
         repo=repo,
         ticket_id=ticket_id,
+        ticket_url=f"https://github.com/{repo}/issues/{ticket_id}",
+        source_issue=int(ticket_id) if ticket_id.isdigit() else None,
+        brief=None,
         factory=factory if factory is not None else _cloud_factory(),
+        factory_md=None,
         brief_comment=brief_comment,
         issue_body=issue_body,
         pr_body=None,
+        pr_number=7569,
+        git_branch_name="feat/test",
+        risk="low",
+        grok_bot="grok-bot",
+        current_head="a" * 40,
+        changed_lines=10,
+        changed_files=changed_files,
+        comments=(),
+        brief_text=None,
+        brief_url=None,
+        stack=None,
+        stacked_on=None,
+        no_ci_base=None,
     )
 
 
@@ -90,7 +112,7 @@ def test_job_venue_and_venue_held_parse_inline_detail_safely() -> None:
     assert venue_held(json.dumps({"venue": {"venue": "cloud", "held": True}})) is True
 
 
-def test_claim_order_queue_claim_and_device_pool_separate_local_cloud_and_held_jobs(
+def test_claim_order_queue_claim_device_pool_and_queued_work_separate_venues(
     tmp_path: Path,
 ) -> None:
     db = tmp_path / "orch.db"
@@ -104,7 +126,12 @@ def test_claim_order_queue_claim_and_device_pool_separate_local_cloud_and_held_j
             recipient="claude",
             source_comment_id="c-1",
             timeout_seconds=3600,
-            detail=json.dumps({"venue": {"venue": "cloud", "reason": "weighted-draw-cloud", "held": False}}),
+            detail=json.dumps(
+                {
+                    "brief_text": "x" * 2048,
+                    "venue": {"venue": "cloud", "reason": "weighted-draw-cloud", "held": False},
+                }
+            ),
         ),
         dedupe_key="k-cloud",
     )
@@ -120,6 +147,26 @@ def test_claim_order_queue_claim_and_device_pool_separate_local_cloud_and_held_j
         ),
         dedupe_key="k-held",
     )
+
+    # P0 #2: QueuedWork must ignore cloud and held jobs so idle local waiters do not thrash writes.
+    now = [100.0]
+    work = QueuedWork(queue, "claude", clock=lambda: now[0])
+    assert work.claim_now() is True  # initial idle claim always runs once
+    now[0] = 101.0
+    assert work.claim_now() is False  # next 1s tick sees zero local queued jobs -> skips write lock
+    assert work.arrived() is False
+
+    # P2 #5: orch health._jobs must also exclude cloud and held jobs from local NoWaiter checks.
+    health_queued, _ = health._jobs(db)
+    assert health_queued == []
+
+    # Invalid venue arguments must raise QueueError rather than silently starving.
+    with pytest.raises(QueueError, match="unknown venue"):
+        queue.claim("claude", venue="Cloud")  # type: ignore[arg-type]
+    with queue.connect() as conn, pytest.raises(QueueError, match="unknown venue"):
+        claim_order(conn, "claude", now=100.0, venue="remote")  # type: ignore[arg-type]
+
+    # Enqueue a legacy local job (with spilled plan_text) and verify separation everywhere.
     legacy_local = queue.enqueue(
         JobRequest(
             repo="maxharris1/factory",
@@ -128,10 +175,14 @@ def test_claim_order_queue_claim_and_device_pool_separate_local_cloud_and_held_j
             recipient="claude",
             source_comment_id="c-3",
             timeout_seconds=3600,
-            detail=json.dumps({"action": "build"}),
+            detail=json.dumps({"action": "build", "plan_text": "y" * 2048}),
         ),
         dedupe_key="k-local",
     )
+    assert work.arrived() is True
+    assert work.claim_now() is True
+    health_queued_after, _ = health._jobs(db)
+    assert health_queued_after == [(legacy_local.id, "claude")]
 
     with queue.connect() as conn:
         local_ids = [c.id for c in claim_order(conn, "claude", now=100.0, venue="local")]
@@ -140,7 +191,6 @@ def test_claim_order_queue_claim_and_device_pool_separate_local_cloud_and_held_j
 
     assert local_ids == [legacy_local.id]
     assert cloud_ids == [cloud_job.id]
-    # Held jobs are never claimable regardless of venue filter.
     assert held_job.id not in local_ids
     assert held_job.id not in cloud_ids
     assert held_job.id not in all_ids
@@ -151,10 +201,9 @@ def test_claim_order_queue_claim_and_device_pool_separate_local_cloud_and_held_j
     claimed = pool.claim("claude")
     assert claimed is not None
     assert claimed[0].id == legacy_local.id
-    # Only cloud & held remain queued -> DevicePool claims nothing further.
     assert pool.claim("claude") is None
 
-    # Queue.claim(..., venue="cloud") claims only the cloud job and leaves the held job queued.
+    # Queue.claim(..., venue="cloud") claims only the cloud job (preserving spilled brief_text).
     cloud_claimed = queue.claim("claude", venue="cloud")
     assert cloud_claimed is not None
     assert cloud_claimed.id == cloud_job.id
@@ -162,7 +211,7 @@ def test_claim_order_queue_claim_and_device_pool_separate_local_cloud_and_held_j
     assert queue.claim("claude") is None
 
 
-def test_venue_payload_defaults_to_none_then_stamps_and_guards_maintenance(tmp_path: Path) -> None:
+def test_venue_payload_defaults_to_none_then_stamps_guards_and_overflows(tmp_path: Path) -> None:
     db = tmp_path / "orch.db"
     queue = SQLiteJobQueue(db, clock=lambda: 100.0)
     brief = SimpleNamespace(
@@ -178,7 +227,7 @@ def test_venue_payload_defaults_to_none_then_stamps_and_guards_maintenance(tmp_p
     with queue.connect() as conn:
         assert resolve_venue_payload(t, action="plan", connection=conn) is None
 
-    # Save 100% cloud for plan and build, plus 100% for review (which must still fail closed).
+    # Save 100% cloud for plan, build, and review (review must still fail closed).
     saved = venue_routing.change_settings(
         db,
         request_id="save-1",
@@ -196,6 +245,13 @@ def test_venue_payload_defaults_to_none_then_stamps_and_guards_maintenance(tmp_p
         assert plan_payload is not None
         assert plan_payload["venue"] == "cloud"
         assert plan_payload["reason"] == "prefer-cloud-path"
+
+        # P1 #4: ticket.changed_files also triggers prefer-cloud-path matching.
+        changed_only = _ticket(issue_body="", changed_files=("lib/dashboard_pages/story.py",))
+        changed_payload = resolve_venue_payload(changed_only, action="build", connection=conn)
+        assert changed_payload is not None
+        assert changed_payload["venue"] == "cloud"
+        assert changed_payload["reason"] == "prefer-cloud-path"
 
         # Maintenance actions always fail closed to local, including rebase & merge-only fixes.
         for kwargs in (
@@ -271,9 +327,106 @@ def test_venue_payload_defaults_to_none_then_stamps_and_guards_maintenance(tmp_p
         assert rebase_under_cloud_override["reason"] == "maintenance-local"
 
 
-def test_local_dispatch_guards_do_not_failover_or_retarget_cloud_jobs(tmp_path: Path) -> None:
+def test_job_detail_review_rebase_scope_and_local_first_overflow(tmp_path: Path) -> None:
     db = tmp_path / "orch.db"
     queue = SQLiteJobQueue(db, clock=lambda: 100.0)
+    machines = _machines(slot_max=1)
+    pool = DevicePool(queue, machines)
+
+    class _DetailHarness(DetailMixin, JobsMixin, DispatcherBase):
+        def __init__(self, q: SQLiteJobQueue, m: MachinesConfig) -> None:
+            self.queue = q
+            self.devices = SimpleNamespace(pool=None, config=m)
+            self.wake_routes = {}
+            self.refused_harnesses = frozenset()
+            self._polled = {}
+            self.log = None
+
+        def _connect(self) -> sqlite3.Connection:
+            return self.queue.connect()
+
+        def _head(self) -> str | None:
+            return None
+
+        def _break_glass(self, _ticket: SimpleNamespace) -> bool:
+            return False
+
+        def _decisions(self, _ticket: SimpleNamespace, _conn: sqlite3.Connection | None) -> list[dict]:
+            return []
+
+        def _add_role_context(self, *_args: object, **_kwargs: object) -> None:
+            return None
+
+    harness = _DetailHarness(queue, machines)
+    saved = venue_routing.change_settings(
+        db,
+        request_id="save-overflow",
+        actor="maxharris1",
+        approver="maxharris1",
+        action="save",
+        expect=None,
+        value={"policy": "local-first-cloud-overflow", "roles": {"build": 100, "review": 100}},
+        now=101.0,
+    )
+    assert saved.result == "applied"
+
+    # P0 #1: action="review" with RebaseScope context is a review, NOT a maintenance rebase job.
+    review_ticket = _ticket(issue_body="Backend change.\n")
+    review_raw = harness._job_detail(
+        review_ticket,
+        action="review",
+        head="a" * 40,
+        round_number=2,
+        cap=3,
+        rebase=RebaseScope(
+            last_reviewed_head="b" * 40,
+            reviewed_base="c" * 40,
+            base="d" * 40,
+        ),
+    )
+    review_detail = json.loads(review_raw)
+    assert review_detail["venue"]["venue"] == "local"
+    assert review_detail["venue"]["reason"] == "review-cross-family-not-ready"
+
+    # P1 #4: local-first-cloud-overflow stays local while slots are free, overflows when saturated.
+    backend_ticket = _ticket(issue_body="Backend change.\n")
+    free_detail = json.loads(harness._job_detail(backend_ticket, action="build", head="a" * 40))
+    assert free_detail["venue"]["venue"] == "local"
+    assert free_detail["venue"]["reason"] == "local-capacity-available"
+
+    # Saturate the single local slot.
+    queue.enqueue(
+        JobRequest(
+            repo="maxharris1/factory",
+            ticket_id="99",
+            action="build",
+            recipient="claude",
+            source_comment_id="c-fill",
+            timeout_seconds=3600,
+            detail=json.dumps({"action": "build"}),
+        ),
+        dedupe_key="fill-slot-1",
+    )
+    assert pool.claim("claude") is not None
+
+    overflow_detail = json.loads(harness._job_detail(backend_ticket, action="build", head="a" * 40))
+    assert overflow_detail["venue"]["venue"] == "cloud"
+    assert overflow_detail["venue"]["reason"] == "local-overflow-cloud"
+
+
+def test_local_dispatch_guards_and_t6_retry_venue_refresh(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    queue = SQLiteJobQueue(db, clock=lambda: 100.0)
+    venue_routing.change_settings(
+        db,
+        request_id="save-100",
+        actor="maxharris1",
+        approver="maxharris1",
+        action="save",
+        expect=None,
+        value={"roles": {"build": 100}},
+        now=100.0,
+    )
     cloud_detail = json.dumps(
         {
             "action": "build",
@@ -294,7 +447,7 @@ def test_local_dispatch_guards_do_not_failover_or_retarget_cloud_jobs(tmp_path: 
         dedupe_key="cloud-guard-1",
     )
 
-    class _DummyDispatcher(JobsMixin, DispatcherBase):
+    class _DummyDispatcher(DetailMixin, JobsMixin, DispatcherBase):
         def __init__(self, q: SQLiteJobQueue) -> None:
             self.queue = q
             self.devices = SimpleNamespace(pool=None, config=_machines())
@@ -337,8 +490,52 @@ def test_local_dispatch_guards_do_not_failover_or_retarget_cloud_jobs(tmp_path: 
     assert row is not None
     assert row["recipient"] == "claude"
 
+    # P1 #3: When operator dials build down to 0% or sets ticket_override="local",
+    # _refresh_retry_venue updates attempt 2 off stale attempt-1 venue="cloud" (both polled and unpolled).
+    venue_routing.change_settings(
+        db,
+        request_id="dial-zero",
+        actor="maxharris1",
+        approver="maxharris1",
+        action="save",
+        expect=1,
+        value={"roles": {"build": 0}},
+        now=101.0,
+    )
+    refreshed_unpolled = dummy._refresh_retry_venue(cloud_job, cloud_job.request, None)
+    assert job_venue(refreshed_unpolled.detail) == "local"
+    assert json.loads(refreshed_unpolled.detail or "{}")["venue"]["reason"] == "weighted-draw-local"
 
-def test_trace_attempts_reports_venue_and_reason(tmp_path: Path) -> None:
+    refreshed_polled = dummy._refresh_retry_venue(cloud_job, cloud_job.request, _ticket())
+    assert job_venue(refreshed_polled.detail) == "local"
+
+    # Even if build is dialed back to 100%, a per-ticket local override keeps retry local.
+    venue_routing.change_settings(
+        db,
+        request_id="dial-100-again",
+        actor="maxharris1",
+        approver="maxharris1",
+        action="save",
+        expect=2,
+        value={"roles": {"build": 100}},
+        now=102.0,
+    )
+    venue_routing.set_ticket_override(
+        db,
+        request_id="override-local-retry",
+        actor="maxharris1",
+        approver="maxharris1",
+        repo="maxharris1/factory",
+        ticket_id="7565",
+        override="local",
+        now=103.0,
+    )
+    refreshed_override = dummy._refresh_retry_venue(cloud_job, cloud_job.request, _ticket())
+    assert job_venue(refreshed_override.detail) == "local"
+    assert json.loads(refreshed_override.detail or "{}")["venue"]["reason"] == "ticket-override-local"
+
+
+def test_trace_attempts_reports_venue_and_reason_with_spilled_detail(tmp_path: Path) -> None:
     db = tmp_path / "orch.db"
     now = [100.0]
     queue = SQLiteJobQueue(db, clock=lambda: now[0])
@@ -350,7 +547,12 @@ def test_trace_attempts_reports_venue_and_reason(tmp_path: Path) -> None:
             recipient="claude",
             source_comment_id="c-p1",
             timeout_seconds=3600,
-            detail=json.dumps({"venue": {"venue": "cloud", "reason": "prefer-cloud-path"}}),
+            detail=json.dumps(
+                {
+                    "brief_text": "z" * 4096,
+                    "venue": {"venue": "cloud", "reason": "prefer-cloud-path"},
+                }
+            ),
         ),
         dedupe_key="plan-cloud",
     )

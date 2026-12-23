@@ -39,7 +39,7 @@ from typing import TextIO, TypeVar
 
 from lib import job_token
 from lib.device_pool import DevicePool, Placement
-from lib.queue import Job, JobQueue, QueueError, SQLiteJobQueue
+from lib.queue import Job, JobQueue, QueueError, SQLiteJobQueue, job_venue, venue_held
 from lib.schema import HARNESSES
 
 POLL_SECONDS = 1.0
@@ -155,8 +155,10 @@ class QueuedWork:
                 return frozenset(
                     str(row[0])
                     for row in connection.execute(
-                        "SELECT id FROM jobs WHERE state = 'queued' AND recipient = ?", (self._recipient,)
+                        "SELECT id, detail FROM jobs WHERE state = 'queued' AND recipient = ?",
+                        (self._recipient,),
                     )
+                    if not venue_held(row[1]) and job_venue(row[1]) == "local"
                 )
         except (sqlite3.Error, OSError):
             return None
