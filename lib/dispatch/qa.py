@@ -37,6 +37,7 @@ from lib.dispatch.types import Comment, QaDiff, QaTargets, RouteError, TrackedTi
 from lib.factory_md import QA_RUNNERS, QaConfig, QaMix
 from lib.feeder_gates import path_matches
 from lib.handoff import HandoffError, matching_head, parse_comment
+from lib.job_state import has_job_events
 from lib.journeys import ID as JOURNEY_ID, FeatureJourney, FeatureMap, Journey, QaPlan
 from lib.markdown_items import MARKDOWN
 from lib.qa_lane_profiles import REASON_CODES, LaneSelection, ReasonCode, policy_identity, select_qa_lane
@@ -836,6 +837,21 @@ def _select_lane(
     ).audit_record()
 
 
+def lane_policy_event(connection: sqlite3.Connection, job_id: str) -> dict | None:
+    if not has_job_events(connection):
+        return None
+    row = connection.execute(
+        "SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-lane-policy' ORDER BY id LIMIT 1", (job_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        event = json.loads(row["detail"])
+    except (TypeError, ValueError):
+        return {}
+    return event if isinstance(event, dict) else {}
+
+
 def _recorded_lane(detail: Mapping[str, object]) -> dict[str, str | bool] | None:
     record = detail.get("lane_policy")
     if (
@@ -1183,7 +1199,7 @@ class QaCoordinator:
         def covers(run_id: str, run: Run) -> bool:
             current = fresh_dispatch(run, "primary").lane_policy
             assert current is not None
-            return _lane_covers(qa, reused_lane(run_id), current)
+            return _lane_covers(qa, reused_lane(run_id, str(current["policy"])), current)
 
         if has_policy and live_ids:
             full = Run("full", live_ids)
@@ -1463,7 +1479,7 @@ class QaCoordinator:
         )
         return job
 
-    def _reused_lane(self, run_id: str) -> _PriorLane:
+    def _reused_lane(self, run_id: str, policy: str) -> _PriorLane:
         with self.connect() as connection:
             row = connection.execute(
                 """
@@ -1478,6 +1494,9 @@ class QaCoordinator:
                 return None
             detail = _prior_detail(connection, row, "lane_policy")
             if detail is None:
+                return None
+            executed = lane_policy_event(connection, row["job_id"])
+            if executed is not None and executed.get("policy") != policy:
                 return None
             return _recorded_lane(detail) if "lane_policy" in detail else "unbound"
 
