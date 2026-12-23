@@ -351,7 +351,10 @@ At dispatch, [queue/dispatch helpers](../lib/dispatch/helpers.py) stamp
 `jobs.detail.venue` (with `cloud_held` when `cloud-only` has no cloud capacity).
 Local waiters filter out cloud and held jobs ([queue dispatch tests](../tests/test_venue_queue_dispatch.py)),
 while `orch cloud-dev-worker` ([cloud dev worker](../lib/cloud_dev.py),
-[CLI](../lib/commands/cloud_dev.py)) claims `venue="cloud"` jobs, launches
+[CLI](../lib/commands/cloud_dev.py), supervised via
+[cloud-dev-worker-service.sh](../deploy/cloud-dev-worker-service.sh) on non-systemd
+hosts such as WSL; [supervisor tests](../tests/test_cloud_dev_worker_service.py)) claims
+`venue="cloud"` jobs, launches
 zero-credential cloud sandboxes with scoped presigned S3 upload links and smart
 app-boot briefs ([cloud briefs](../lib/brief/cloud_dev.py)), and cleans up S3
 prefixes after completion ([worker tests](../tests/test_cloud_dev.py)).

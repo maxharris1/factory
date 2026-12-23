@@ -7,6 +7,8 @@
 # Install as a user unit of the orch host's user beside the QA worker and
 # `orch-poll.service`; it reads the same `orch.db` through `ORCH_DB` and
 # shares `~/.config/factory/qa-cloud.env` (0600) for S3 and cloud runner config.
+# On hosts without a systemd user session (e.g. WSL), use
+# `deploy/cloud-dev-worker-service.sh` (`install-autostart` / `start`).
 #
 # Nothing in this repository installs, enables, or starts this unit.
 [Unit]
