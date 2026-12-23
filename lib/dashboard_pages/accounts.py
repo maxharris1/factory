@@ -319,7 +319,7 @@ VENUE_CONFIG = {
     "queued": ROUTING_QUEUED,
     "text": {
         "unavailable": "venue routing unavailable",
-        "defaults": "defaults · 0% cloud dev",
+        "defaults": "defaults · local dev",
         "versionPrefix": "venue v",
         "lead": "Controls whether each role runs locally or in cloud sandboxes, independent of model routing. Changes apply live without restarts.",
         "reviewNote": "local until cross-family cloud review is enabled",
@@ -922,14 +922,21 @@ def _venue_ssr_html(editor: object) -> str:
     base = (
         f"venue v{ver}"
         if isinstance(ver, int) and not isinstance(ver, bool)
-        else "defaults · 0% cloud dev"
+        else VENUE_CONFIG["text"]["defaults"]
     )
     status = f"{base} · {policy}" + (f" · saved {saved}" if saved else "")
     raw_roles = editor.get("roles") if isinstance(editor.get("roles"), dict) else {}
     items = []
     for role in VENUE_CONFIG["roles"]:
         val = raw_roles.get(role, VENUE_CONFIG["defaults"][role])
-        label = "inherit build" if role == "fix" and val is None else f"{val}% cloud"
+        if role == "fix" and val is None:
+            label = "inherit build"
+        elif val == 0:
+            label = "local only"
+        elif val == 100:
+            label = "cloud only"
+        else:
+            label = f"{val}% cloud"
         items.append(f"<div><dt>{_e(role)}</dt><dd>{_e(label)}</dd></div>")
     raw_overrides = editor.get("ticket_overrides")
     overrides = [
