@@ -1,0 +1,460 @@
+"""Choose among several personal subscriptions and projects. Every account, CLI and remote here is disposable."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from lib.qa_runners import Lane, Launched, LaunchFailed, RunnerOutage, submission_uncertain
+from lib.qa_runners.grok_cli import (
+    LaunchPreparation,
+    ProductionOptIn,
+    ProductionProofBundle,
+    ReadinessDecision,
+    evaluate_production_readiness,
+    plan_production_launch,
+)
+from lib.qa_runners.grok_cli_accounts import Candidate, LoginBinding, NoSelection, Selection, select, whoami_gate
+from lib.qa_runners.grok_cli_accounts import worker_states
+from lib.qa_runners.grok_cli_plan import CheckoutSpec
+from lib.qa_runners.grok_cli_send import GrokCliSender
+from lib.qa_runners.pool import AccountState
+from tests.test_qa_grok_cli_accounts import (
+    _SIGNED_OUT, PIN, TARGET, _accounts, _candidate, _digest, _reader, _select, pair as pair,
+)
+from tests.test_qa_grok_cli_plan import ACCOUNT, NOW, _git, git_fixture as git_fixture
+from tests.test_qa_grok_cli_qualification import control as control
+from tests.test_qa_grok_cli_revision import rig as rig, unpublished as unpublished
+from tests.test_qa_grok_cli_send import (
+    _config, _FakeCli, fake_cli as fake_cli, git_calls as git_calls, work_root as work_root,
+)
+from tests.test_qa_grok_cli_worker import (
+    _BILLING, _COLLECTION, _LIVE_HELP, _PROTECTION, _READY_FP, _READY_STATUS, _REVISION, _SEND_REPLY, _bound_bundle,
+    _bound_plan, _diagnosis, _receipt_state, _receipts, _replace_slot, no_rest as no_rest, ready as ready,
+    transport as transport,
+)
+
+B, C = "personal-b", "personal-c"
+REPO_1, REPO_2 = "maxharris1/factory", "maxharris1/second"
+
+
+def _bundle(account: str, checkout: CheckoutSpec) -> ProductionProofBundle:
+    scope = replace(_bound_plan(), account=account, head=checkout.head, environment_fingerprint=_READY_FP)
+    return _bound_bundle(scope, now=NOW)
+
+
+@dataclass
+class _Pool:
+    lane: Lane
+    opt_in: ProductionOptIn
+    bundles: dict[str, ProductionProofBundle]
+
+    def with_bundles(self, *bundles: object, **states: AccountState) -> ProductionOptIn:
+        """Rank ACCOUNT, B, C in that order unless ``states`` says otherwise."""
+        scores = {ACCOUNT: AccountState(score=9), B: AccountState(score=5), C: AccountState(score=1)}
+        return replace(
+            self.opt_in, proof_bundle=None, proof_bundles=bundles,
+            states=_reader(**{**scores, **{{"a": ACCOUNT, "b": B, "c": C}[key]: s for key, s in states.items()}}),
+        )
+
+    def qualified(self, *accounts: str, **states: AccountState) -> ProductionOptIn:
+        return self.with_bundles(*(self.bundles[account] for account in accounts), **states)
+
+
+@pytest.fixture
+def pool(ready: Any, tmp_path: Path, git_fixture: CheckoutSpec) -> _Pool:
+    lane, opt_in = ready()
+    others = [_candidate(tmp_path / name, name) for name in (B, C)]
+    for other in others:
+        opt_in.evidence.enroll(other, f"login-{other.account}")
+    opt_in = replace(opt_in, candidates=(*opt_in.candidates, *others))
+    return _Pool(lane, opt_in, {account: _bundle(account, git_fixture) for account in (ACCOUNT, B, C)})
+
+
+def _decide(pool: _Pool, opt_in: ProductionOptIn, saved: str | None = None) -> ReadinessDecision:
+    return evaluate_production_readiness(pool.lane, opt_in, now=NOW, saved_account=lambda _lane_id: saved)
+
+
+def _chosen(decision: ReadinessDecision) -> str | None:
+    return decision.launch_plan.account if decision.launch_plan is not None else None
+
+
+def _why(decision: ReadinessDecision) -> tuple[str | None, str | None]:
+    assert not decision.allowed
+    return decision.first_missing_proof, decision.refusal_code
+
+
+PAUSED = AccountState(score=99, paused=True)
+
+
+@pytest.mark.parametrize(("qualified", "states", "winner"), [
+    pytest.param((C, B, ACCOUNT), {}, ACCOUNT, id="rank-beats-bundle-order"),
+    pytest.param((ACCOUNT, B, C), {"b": AccountState(score=20)}, B, id="live-rank"),
+    pytest.param((ACCOUNT, B, C), {"a": PAUSED}, B, id="held"),
+    pytest.param((ACCOUNT, B, C), {"a": PAUSED, "b": AccountState(score=99, limited=True)}, C, id="held-and-exhausted"),
+    pytest.param((ACCOUNT, B, C), {"a": AccountState(score=99, signed_in=False)}, B, id="signed-out"),
+    pytest.param((B, C), {}, B, id="top-unqualified"),
+    pytest.param((C,), {}, C, id="only-last-qualified"),
+])
+def test_highest_ranked_qualified_subscription_wins(
+    pool: _Pool, qualified: tuple[str, ...], states: dict[str, AccountState], winner: str
+) -> None:
+    decision = _decide(pool, pool.qualified(*qualified, **states))
+    assert decision.allowed and _chosen(decision) == winner
+
+
+def test_stale_or_billed_proof_skips_to_the_next_subscription(pool: _Pool) -> None:
+    stale = _replace_slot(pool.bundles[ACCOUNT], "billing", recorded_at=NOW - 101)
+    billed = _replace_slot(pool.bundles[B], "billing", new_charges=1)
+    assert _chosen(_decide(pool, pool.with_bundles(stale, billed, pool.bundles[C]))) == C
+    assert _why(_decide(pool, pool.with_bundles(stale, billed))) == (_BILLING, "stale-proof")
+    assert _why(_decide(pool, pool.with_bundles(stale, billed, c=PAUSED, a=PAUSED))) == (
+        _BILLING, "billing-not-settled-zero"
+    )
+
+
+def test_refusal_names_the_subscription_that_got_furthest(pool: _Pool) -> None:
+    late = _replace_slot(pool.bundles[C], "private_collection", summary_verified=False)
+    assert _why(_decide(pool, pool.with_bundles(late))) == (_COLLECTION, "collection-unverified")
+    assert _why(_decide(pool, pool.with_bundles())) == (_BILLING, "missing-proof")
+
+
+def test_one_subscription_cannot_borrow_proofs_from_two_bundles(pool: _Pool) -> None:
+    whole = pool.bundles[ACCOUNT]
+    halves = (replace(whole, billing=None), ProductionProofBundle(billing=whole.billing))
+    assert _why(_decide(pool, pool.with_bundles(*halves))) == ("served-grok-profile", "missing-proof")
+
+
+def test_single_bundle_extends_and_equals_a_list_of_one(pool: _Pool) -> None:
+    single = replace(pool.opt_in, candidates=pool.opt_in.candidates[:1])
+    listed = replace(single, proof_bundle=None, proof_bundles=[pool.bundles[ACCOUNT]])
+    assert _decide(pool, single).allowed and _decide(pool, single) == _decide(pool, listed)
+
+    extended = replace(pool.qualified(B, a=PAUSED), proof_bundle=pool.bundles[ACCOUNT])
+    assert _chosen(_decide(pool, extended)) == B
+    assert _chosen(_decide(pool, replace(extended, states=pool.qualified().states))) == ACCOUNT
+
+
+@pytest.mark.parametrize("changes", [
+    {"proof_bundles": None}, {"proof_bundles": iter(())}, {"proof_bundles": {}},
+    {"checkouts": None}, {"checkouts": [(REPO_1, None)]}, {"checkouts": {"": None}}, {"checkouts": {" ": None}},
+    {"checkouts": {1: None}},
+])
+def test_malformed_pool_inputs_are_an_invalid_opt_in(
+    pool: _Pool, transport: Any, git_calls: list[list[str]], changes: dict[str, Any]
+) -> None:
+    opt_in = replace(pool.qualified(ACCOUNT), **changes)
+    git_calls.clear()
+    assert _why(_decide(pool, opt_in)) == ("trusted-opt-in", "invalid-opt-in")
+    assert _diagnosis(transport(opt_in).transport_status()) == ("refused", "trusted-opt-in", "invalid-opt-in")
+    assert git_calls == []
+
+
+@pytest.fixture
+def second(tmp_path: Path, pool: _Pool) -> tuple[Lane, CheckoutSpec, CheckoutSpec]:
+    remote = tmp_path / f"remote/{REPO_2}.git"
+    remote.mkdir(parents=True)
+    _git(remote, "init", "--bare", "-b", "main")
+    root, base_root = tmp_path / "second", tmp_path / "second-base"
+    _git(tmp_path, "clone", remote.as_uri(), str(root))
+    (root / "file").write_text("second base")
+    _git(root, "add", "file")
+    _git(root, "commit", "-m", "second base")
+    base = _git(root, "rev-parse", "HEAD")
+    _git(root, "switch", "-c", "qa/disposable-2")
+    (root / "file").write_text("second head")
+    _git(root, "commit", "-am", "second head")
+    _git(root, "push", "-u", "origin", "HEAD")
+    _git(root, "worktree", "add", "-b", "qa/disposable-base", str(base_root), base)
+    _git(base_root, "push", "-u", "origin", "HEAD")
+    head = _git(root, "rev-parse", "HEAD")
+    evidence: Any = pool.opt_in.evidence
+    for [login] in evidence.logins.values():
+        [binding] = evidence.bindings[login.login]
+        [candidate] = [item for item in pool.opt_in.candidates if item.account == binding.account]
+        evidence.bindings[login.login].append(
+            LoginBinding(login.login, binding.account, _digest(candidate.proof, repo=REPO_2), NOW)
+        )
+    lane = replace(pool.lane, lane_id="lane-second", repo=REPO_2, commits=(head, base))
+    return lane, CheckoutSpec(root, base, head, "factory-qa"), CheckoutSpec(base_root, base, base, "factory-qa")
+
+
+def test_each_project_uses_its_own_checkout_and_subscription(
+    pool: _Pool, second: Any, git_fixture: CheckoutSpec, git_calls: list[list[str]]
+) -> None:
+    lane, head, base = second
+    opt_in = replace(
+        pool.with_bundles(pool.bundles[B], _bundle(ACCOUNT, head), _bundle(C, base)),
+        checkout=None, checkouts={REPO_1: git_fixture, REPO_2: (head, base)},
+    )
+    base_lane = replace(lane, lane_id="lane-second-base", commits=(base.head,))
+    for asked, spec, account in ((pool.lane, git_fixture, B), (lane, head, ACCOUNT), (base_lane, base, C)):
+        plan = evaluate_production_readiness(asked, opt_in, now=NOW).launch_plan
+        assert plan is not None
+        assert (plan.account, plan.head, plan.cwd) == (account, spec.head, str(Path(spec.checkout_dir).resolve()))
+
+    swapped = replace(opt_in, checkouts={REPO_1: head, REPO_2: git_fixture})
+    assert _why(_decide(pool, swapped)) == (_REVISION, "wrong-repo")
+
+    git_calls.clear()
+    unlisted = replace(opt_in, checkout=git_fixture, checkouts={REPO_2: head})
+    assert _why(_decide(pool, unlisted)) == (_REVISION, "missing-checkout")
+    malformed = replace(opt_in, checkouts={REPO_1: (git_fixture, None, None)})
+    assert _why(_decide(pool, malformed)) == (_REVISION, "invalid-checkout")
+    assert git_calls == []
+
+
+def test_laneless_status_covers_every_project_and_bundle(
+    pool: _Pool, second: Any, transport: Any, git_fixture: CheckoutSpec, git_calls: list[list[str]]
+) -> None:
+    _, head, base = second
+    unready = replace(git_fixture, head="HEAD")
+    opt_in = replace(
+        pool.with_bundles(object(), _bundle(C, base)), checkout=None, checkouts={REPO_1: unready, REPO_2: (head, base)},
+    )
+    git_calls.clear()
+    assert _diagnosis(transport(opt_in).transport_status()) == _READY_STATUS
+    for changes, step, code in (
+        ({"checkouts": {REPO_1: unready}}, _REVISION, "invalid-checkout"),
+        ({"checkouts": {REPO_1: None}, "checkout": git_fixture}, _REVISION, "missing-checkout"),
+        ({"proof_bundles": (_bundle("other", head), _replace_slot(_bundle(B, head), "billing", new_charges=1))},
+         _BILLING, "billing-not-settled-zero"),
+    ):
+        assert _diagnosis(transport(replace(opt_in, **changes)).transport_status()) == ("refused", step, code)
+    assert git_calls == []
+
+
+@pytest.mark.parametrize(("qualified", "states", "expected"), [
+    pytest.param((ACCOUNT, B, C), {}, C, id="ranked-last"),
+    pytest.param((ACCOUNT, B), {}, (_BILLING, "scope-mismatch"), id="unqualified"),
+    pytest.param((ACCOUNT, B, C), {"c": PAUSED}, (_PROTECTION, "paused"), id="held"),
+    pytest.param((ACCOUNT, B, C), {"c": AccountState(limited=True)}, (_PROTECTION, "exhausted"), id="exhausted"),
+    pytest.param((ACCOUNT, B, C), {"c": PAUSED, "b": AccountState(signed_in=False)},
+                 (_PROTECTION, "no-eligible-candidate"), id="several-excluded"),
+])
+def test_saved_receipt_stays_with_its_subscription(
+    pool: _Pool, qualified: tuple[str, ...], states: dict[str, AccountState], expected: object
+) -> None:
+    decision = _decide(pool, pool.qualified(*qualified, **states), saved=C)
+    assert (_chosen(decision) if decision.allowed else _why(decision)) == expected
+
+
+def test_saved_subscription_removed_from_the_pool_is_not_replaced(pool: _Pool) -> None:
+    opt_in = pool.qualified(ACCOUNT, B, C)
+    removed = replace(opt_in, candidates=opt_in.candidates[:2])
+    assert _why(_decide(pool, removed, saved=C)) == (_PROTECTION, "no-eligible-candidate")
+
+
+def _drifting(real: Callable[..., Any]) -> Callable[..., Any]:
+    def drifted(*args: Any, **kwargs: Any) -> Selection:
+        chosen = real(*args, **kwargs)
+        return replace(chosen, order=(*chosen.order[:-1], replace(chosen.order[-1], head="c" * 40)))
+    return drifted
+
+
+def test_a_drifted_sibling_plan_is_refused(pool: _Pool, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lib.qa_runners import grok_cli
+
+    monkeypatch.setattr(grok_cli, "select", _drifting(grok_cli.select))
+    assert _why(_decide(pool, pool.qualified(ACCOUNT, B, C))) == (_PROTECTION, "plan-drift")
+
+
+def test_transport_sends_once_on_the_first_qualified_subscription(
+    pool: _Pool, transport: Any, fake_cli: _FakeCli, work_root: Path, tmp_path: Path
+) -> None:
+    opt_in = pool.qualified(B, C)
+    assert transport(opt_in).launch(pool.lane).agent_id == _SEND_REPLY["id"]
+    [sent] = fake_cli.invocations()
+    assert sent["env"]["HOME"] == str((tmp_path / B / "home").resolve())
+    assert GrokCliSender(_config(fake_cli.binary, work_root)).saved_account(pool.lane.lane_id) == B
+
+    for states in ({}, {"c": AccountState(score=99)}, {"b": PAUSED}):
+        adopted = transport(pool.qualified(ACCOUNT, B, C, **states)).launch(pool.lane)
+        assert adopted.agent_id == _SEND_REPLY["id"] and adopted.adopted is True
+    assert len(fake_cli.invocations()) == 1
+
+
+def test_unresolved_send_never_moves_to_another_subscription(
+    pool: _Pool, transport: Any, fake_cli: _FakeCli, work_root: Path
+) -> None:
+    fake_cli.configure({"help": _LIVE_HELP, "exit_code": 1})
+    with pytest.raises(RunnerOutage, match="^grok-send-cli-failed$"):
+        transport(pool.qualified(B)).launch(pool.lane)
+
+    everyone = (ACCOUNT, B, C)
+    with pytest.raises(RunnerOutage, match="^grok-send-submission-unresolved$") as info:
+        transport(pool.qualified(*everyone)).launch(pool.lane)
+    assert submission_uncertain(info.value)
+    held = transport(pool.qualified(*everyone, b=PAUSED))
+    assert _diagnosis(held.transport_status(pool.lane)) == ("refused", _PROTECTION, "paused")
+    with pytest.raises(LaunchFailed, match="^grok-transport-paused$"):
+        held.launch(pool.lane)
+    assert held.may_have_sent(pool.lane.lane_id) and _receipt_state(work_root) == "submitting"
+
+    run = {
+        **_SEND_REPLY, "account": B, "lane_id": pool.lane.lane_id, "environment": pool.lane.environment_name,
+        "head": pool.lane.commits[0], "repo": pool.lane.repo,
+    }
+    fake_cli.configure({
+        "help": _LIVE_HELP, "get": json.dumps(run), "list_stdout": json.dumps({"runs": [run], "next_cursor": None}),
+    })
+    assert transport(pool.qualified(*everyone)).reconcile(pool.lane) == Launched(run["id"], run["url"])
+    assert len(fake_cli.invocations()) == 1
+
+
+def test_lost_proof_after_the_probe_never_falls_through_to_a_sibling(
+    pool: _Pool, transport: Any, fake_cli: _FakeCli, work_root: Path
+) -> None:
+    opt_in = pool.qualified(B, C)
+    real = opt_in.states
+    assert real is not None
+
+    def states(names: Any) -> Any:
+        current = dict(real(names))
+        if fake_cli.probes():
+            current[B] = PAUSED
+        return current
+
+    with pytest.raises(LaunchFailed, match="^grok-transport-plan-drift$"):
+        transport(replace(opt_in, states=states)).launch(pool.lane)
+    assert fake_cli.invocations() == [] and _receipts(work_root) == []
+
+
+def _with_busier_control(rig: Any, tmp_path: Path) -> ProductionOptIn:
+    other = _candidate(tmp_path / B, B)
+    rig.opt_b.evidence.enroll(other, f"login-{B}")
+    return replace(
+        rig.opt_b, candidates=(other, *rig.opt_b.candidates),
+        states=_reader(**{ACCOUNT: AccountState(score=1), B: AccountState(score=9)}),
+    )
+
+
+def test_control_qualifies_its_own_lower_ranked_subscription(rig: Any, tmp_path: Path) -> None:
+    opt_in = _with_busier_control(rig, tmp_path)
+    assert rig.transport(opt_in, rig.control).launch(rig.lane_b).agent_id == "run-b"
+    [sent] = rig.cli.invocations()
+    assert sent["env"]["HOME"] == str(Path(rig.opt_b.candidates[0].profile.home).resolve())
+
+
+def test_higher_ranked_control_beats_a_lower_ranked_bundle(rig: Any, tmp_path: Path) -> None:
+    opt_in = replace(
+        _with_busier_control(rig, tmp_path), proof_bundles=(_bundle(B, rig.opt_b.checkout),),
+        states=_reader(**{ACCOUNT: AccountState(score=9), B: AccountState(score=1)}),
+    )
+    transport = rig.transport(opt_in, rig.control)
+    assert transport.launch(rig.lane_b).agent_id == "run-b"
+    [sent] = rig.cli.invocations()
+    assert sent["env"]["HOME"] == str(Path(rig.opt_b.candidates[0].profile.home).resolve())
+
+    rig.authority.revoked = True
+    rig.configure("run-c")
+    assert transport.launch(replace(rig.lane_b, lane_id="lane-c")).agent_id == "run-c"
+    assert rig.cli.invocations()[1]["env"]["HOME"] == str((tmp_path / B / "home").resolve())
+
+
+def test_laneless_status_matches_a_control_to_its_own_project(rig: Any) -> None:
+    spec = rig.opt_b.checkout
+    opt_in = replace(rig.opt_b, checkout=None, checkouts={REPO_1: spec})
+    assert _diagnosis(rig.transport(opt_in, rig.control).transport_status()) == _READY_STATUS
+    elsewhere = replace(opt_in, checkouts={REPO_2: spec})
+    assert _diagnosis(rig.transport(elsewhere, rig.control).transport_status()) == (
+        "refused", _BILLING, "qualification-scope-mismatch"
+    )
+
+
+def test_pool_inputs_and_results_are_redacted(pool: _Pool, git_fixture: CheckoutSpec, tmp_path: Path) -> None:
+    opt_in = replace(pool.qualified(ACCOUNT, B, C), checkouts={REPO_1: git_fixture})
+    prepared = plan_production_launch(pool.lane, opt_in, now=NOW)
+    assert isinstance(prepared, LaunchPreparation)
+    chosen = select(
+        opt_in.candidates, PIN, TARGET, NOW, git_fixture, {}, evidence=opt_in.evidence, states=opt_in.states
+    )
+    assert isinstance(chosen, Selection) and len(chosen.scopes) == len(chosen.order) == 3
+    assert chosen.scopes[0] == chosen.scope and len({scope.login_digest for scope in chosen.scopes}) == 3
+    private = (str(tmp_path), REPO_1, B, C, git_fixture.head, *(scope.login_digest for scope in chosen.scopes))
+    for value in (opt_in, prepared, _decide(pool, opt_in)):
+        assert not any(marker in repr(value) for marker in private)
+    assert not any(scope.login_digest in repr(chosen) for scope in chosen.scopes)
+
+
+EXHAUSTED = AccountState(limited=True)
+
+
+def _exhausted(pair: Any, checkout: CheckoutSpec, **kwargs: Any) -> Selection | NoSelection:
+    a, b, evidence = pair
+    states = _reader(**{ACCOUNT: kwargs.pop("state", EXHAUSTED), B: kwargs.pop("sibling", EXHAUSTED)})
+    return _select([a, b], evidence, states, checkout, **kwargs)
+
+
+def test_allow_exhausted_saved_admits_only_the_receipt_owner(pair: Any, git_fixture: CheckoutSpec) -> None:
+    owner = _exhausted(pair, git_fixture, allow_exhausted_saved=True, saved_account=ACCOUNT)
+    assert _accounts(owner) == [ACCOUNT] and owner.excluded == (("exhausted", 1),)
+    both = _exhausted(
+        pair, git_fixture, allow_exhausted_saved=True, saved_account=ACCOUNT, sibling=AccountState(score=9)
+    )
+    assert _accounts(both) == [ACCOUNT, B] and both.excluded == ()
+
+
+@pytest.mark.parametrize("kwargs", [
+    {}, {"saved_account": ACCOUNT}, {"allow_exhausted_saved": True},
+    {"allow_exhausted_saved": True, "saved_account": "other"},
+    {"allow_exhausted_saved": 1, "saved_account": ACCOUNT},
+])
+def test_allow_exhausted_saved_keeps_fresh_sends_refused(
+    pair: Any, git_fixture: CheckoutSpec, kwargs: dict[str, Any]
+) -> None:
+    assert _exhausted(pair, git_fixture, **kwargs) == NoSelection("no-eligible-candidate", (("exhausted", 2),))
+
+
+def test_allow_exhausted_saved_is_off_for_readiness(pool: _Pool) -> None:
+    opt_in = pool.qualified(ACCOUNT, a=EXHAUSTED, b=EXHAUSTED, c=EXHAUSTED)
+    for saved in (None, ACCOUNT):
+        assert _why(_decide(pool, opt_in, saved=saved)) == (_PROTECTION, "exhausted")
+
+
+@pytest.mark.parametrize(("state", "code"), [
+    (AccountState(limited=True, paused=True), "paused"),
+    (AccountState(limited=True, signed_in=False), "signed-out"),
+    (AccountState(limited=True, score=float("nan")), "invalid-state"),
+    (None, "missing-state"),
+])
+def test_allow_exhausted_saved_keeps_other_holds(
+    pair: Any, git_fixture: CheckoutSpec, state: object, code: str
+) -> None:
+    result = _exhausted(pair, git_fixture, allow_exhausted_saved=True, saved_account=ACCOUNT, state=state)
+    assert result == NoSelection("no-eligible-candidate", tuple(sorted(((code, 1), ("exhausted", 1)))))
+
+
+def test_allow_exhausted_saved_keeps_identity_checks(pair: Any, git_fixture: CheckoutSpec, tmp_path: Path) -> None:
+    a, b, evidence = pair
+    asked: dict[str, Any] = {"allow_exhausted_saved": True, "saved_account": ACCOUNT}
+    states = _reader(**{ACCOUNT: EXHAUSTED, B: EXHAUSTED})
+
+    def refused(*candidates: Candidate) -> tuple[tuple[str, int], ...]:
+        result = _select(list(candidates), evidence, states, git_fixture, **asked)
+        assert isinstance(result, NoSelection)
+        return result.excluded
+
+    assert refused(replace(a, profile=b.profile)) == (("swapped-profile", 1),)
+    second_login = _candidate(tmp_path / "a2", ACCOUNT)
+    evidence.enroll(second_login, "login-a2")
+    assert refused(a, second_login) == (("ambiguous-alias", 2),)
+    evidence.logins.clear()
+    assert refused(a) == (("unbound", 1),)
+
+
+def test_allow_exhausted_saved_needs_the_login_gate_for_a_live_sign_in(
+    pair: Any, git_fixture: CheckoutSpec
+) -> None:
+    a, _, evidence = pair
+    states = worker_states([a], _reader(**{ACCOUNT: EXHAUSTED}), lambda _key: pytest.fail("read an exhausted login"))
+    result = _select(
+        [a], evidence, states, git_fixture, allow_exhausted_saved=True, saved_account=ACCOUNT,
+        post_gates=(whoami_gate(lambda _key: (0, _SIGNED_OUT)),),
+    )
+    assert result == NoSelection("no-eligible-candidate", (("signed-out", 1),))
