@@ -82,6 +82,16 @@ prompt by hand; Factory never accepts it. A passing run clears the pause. The
 [project-unresolved tests](../tests/test_qa_project_unresolved.py) check each
 answer against the worker.
 
+One refusal is left out of that count. When metered Cursor launches are disabled
+and no personal CLI is attached, the [runner](../lib/qa_runners/cursor_cloud.py)
+refuses a fresh launch locally, after its receipt checks rule out an earlier
+send, and raises `MeteredApiLaunchDisabled`. The worker keeps the usual
+five-minute backoff, fallback and `RunnerOutage` labels, but neither adds to nor
+clears the failure streak. Recovery refusals, uncertain submissions and genuine
+provider outages are handled as before. The
+[disabled launch tests](../tests/test_qa_cloud.py) cover five refusals in a row
+and a genuine streak on either side of them.
+
 For one personal Cursor Cloud run, start with the primary direct-CLI
 [subscription check](../docs/qa-cursor-subscription.md) to verify preflight
 controls and checkout boundaries, distinguish `preflight`,
@@ -241,8 +251,10 @@ The [registered Cursor runner](../lib/qa_runners/cursor_cloud.py) refuses new
 QA launches and readiness probes before reading a key or calling the metered
 API. A model pin or cap reset cannot enable launches. The [worker](../lib/qa_cloud.py)
 treats this as `RunnerOutage` and records `launch-outage` when moving to an
-approved alternative or reporting an unserved route. If all routes are
-unavailable, work stays queued. Separate opt-in tools remain unchanged.
+approved alternative or reporting an unserved route. A fresh refusal backs
+Cursor off for five minutes without counting toward the five-failure pause. If
+all routes are unavailable, work stays queued. Separate opt-in tools remain
+unchanged.
 
 Keep the original REST transport and receipts available. After restart the
 worker adopts only a completed REST receipt for the same lane. Both transports

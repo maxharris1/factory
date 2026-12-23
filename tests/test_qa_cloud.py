@@ -10488,6 +10488,128 @@ def test_definite_cursor_refusal_falls_back_once(
     _assert_no_private_detail(lab)
 
 
+class _NoCallOpener:
+    def __init__(self) -> None:
+        self.requests: list[str] = []
+
+    def open(self, req: urllib.request.Request, timeout: float | None = None) -> NoReturn:
+        self.requests.append(req.full_url)
+        raise AssertionError("a disabled Cursor launch reached the provider")
+
+
+def _disabled_cursor(tmp_path: Path) -> tuple[CursorCloudRunner, _NoCallOpener]:
+    cursor = CursorCloudRunner(
+        CursorCloudConfig(work_root=tmp_path / "cursor-disabled"),
+        environ={DEFAULT_KEY_ENV: "test-cursor-key"},
+        allow_new_api_launches=False,
+    )
+    opener = _NoCallOpener()
+    cursor._opener = opener  # type: ignore[assignment]
+    return cursor, opener
+
+
+def _seed_cursor_failures(lab: Lab, failures: int) -> list[tuple]:
+    if failures:
+        with lab.run.queue.connect() as connection:
+            connection.execute(
+                "INSERT INTO qa_runner_failures (repo, runner, failures, last_error) VALUES (?, ?, ?, 'RunnerOutage')",
+                (REPO.lower(), ORDERED_PRIMARY, failures),
+            )
+    return _cursor_failures(lab)
+
+
+def _cursor_failures(lab: Lab) -> list[tuple]:
+    return lab.run.rows("SELECT * FROM qa_runner_failures WHERE runner = ?", ORDERED_PRIMARY)
+
+
+def _cursor_backoff_until(lab: Lab) -> float:
+    [(until,)] = lab.run.rows("SELECT until FROM qa_runner_backoff WHERE runner = ?", ORDERED_PRIMARY)
+    return until
+
+
+def _five_disabled_cursor_refusals(lab: Lab, tmp_path: Path) -> None:
+    fake = lab.fakes[ORDERED_PRIMARY]
+    working = fake.launch
+    cursor, opener = _disabled_cursor(tmp_path)
+    fake.launch = cursor.launch  # type: ignore[method-assign]
+    streak = _cursor_failures(lab)
+    for n in range(5):
+        job_id = lab.enqueue(ids=1, runner=ORDERED_PRIMARY, ticket=str(900 + n))
+        at = lab.run.now[0]
+        lab.tick(3)
+        assert _assignment_events(lab, job_id, "qa-runner-moved") == [_ordered_move("launch-outage")]
+        assert len(lab.fakes[ORDERED_BACKUP].launched) == n + 1
+        assert _cursor_backoff_until(lab) == at + BACKOFF_SECONDS
+        assert _cursor_failures(lab) == streak
+        assert _circuit_flags(lab) == []
+        if n < 4:
+            lab.run.now[0] = at + BACKOFF_SECONDS + 1
+    assert opener.requests == []
+    assert list(cursor.config.work_root.rglob("*.json")) == []
+    fake.launch = working  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("failures", [0, 1, 4])
+def test_disabled_cursor_launches_leave_cursor_ready_after_the_short_backoff(tmp_path: Path, failures: int) -> None:
+    lab = _ordered_lab(tmp_path)
+    streak = _seed_cursor_failures(lab, failures)
+    _five_disabled_cursor_refusals(lab, tmp_path)
+    lab.worker = lab.new_worker()
+
+    lab.enqueue(ids=1, runner=ORDERED_PRIMARY, ticket="905")
+    lab.tick(3)
+    assert lab.run.now[0] < _cursor_backoff_until(lab)
+    assert lab.fakes[ORDERED_PRIMARY].launched == []
+    assert _cursor_failures(lab) == streak
+
+    lab.run.now[0] = _cursor_backoff_until(lab) + 1
+    lab.tick(3)
+    assert len(lab.fakes[ORDERED_PRIMARY].launched) == 1
+    assert len(lab.fakes[ORDERED_BACKUP].launched) == 5
+    _assert_no_private_detail(lab)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("failures", [0, 4])
+def test_disabled_cursor_launches_do_not_stop_genuine_outages_opening_the_circuit(
+    tmp_path: Path, failures: int
+) -> None:
+    lab = _ordered_lab(tmp_path)
+    _seed_cursor_failures(lab, failures)
+    _five_disabled_cursor_refusals(lab, tmp_path)
+    opener = _LostReplyOpener(lab.fakes[ORDERED_PRIMARY], "503")
+    _cursor_launch_through(lab, tmp_path, opener)
+
+    for n in range(failures, CIRCUIT_THRESHOLD):
+        assert _circuit_flags(lab) == []
+        at = lab.run.now[0] = _cursor_backoff_until(lab) + 1
+        lab.enqueue(ids=1, runner=ORDERED_PRIMARY, ticket=str(910 + n))
+        lab.tick(3)
+    assert opener.posts == CIRCUIT_THRESHOLD - failures
+    [(_, _, detail, _)] = _circuit_flags(lab)
+    assert "cursor-cloud failed 5 consecutive" in detail and "RunnerOutage" in detail
+    assert _cursor_backoff_until(lab) == at + CIRCUIT_BACKOFF_SECONDS
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_disabled_cursor_launch_keeps_a_longer_backoff_set_meanwhile(tmp_path: Path) -> None:
+    lab = _ordered_lab(tmp_path)
+    cursor, opener = _disabled_cursor(tmp_path)
+    until = lab.run.now[0] + CIRCUIT_BACKOFF_SECONDS
+
+    def refuse_after_another_worker_backs_off(lane: Lane) -> Launched:
+        _set_backoff(lab, ORDERED_PRIMARY, CIRCUIT_BACKOFF_SECONDS)
+        return cursor.launch(lane)
+
+    lab.fakes[ORDERED_PRIMARY].launch = refuse_after_another_worker_backs_off  # type: ignore[method-assign]
+    lab.enqueue(ids=1, runner=ORDERED_PRIMARY)
+    lab.tick(3)
+    assert len(lab.fakes[ORDERED_BACKUP].launched) == 1
+    assert _cursor_backoff_until(lab) == until
+    assert _cursor_failures(lab) == [] and opener.requests == []
+
+
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
 @pytest.mark.parametrize("gate", ["report", "block"])
 @pytest.mark.parametrize("case", ["lost-after-201", "missing-agent-url", "invalid-json", "receipt-write-failed"])

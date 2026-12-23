@@ -86,7 +86,7 @@ from lib.qa_runners.claude_cloud import (
     RUNNER_NAME as CLAUDE_CLOUD_RUNNER, BriefTooLarge, ClaudeCloudRunner, ProjectSetupFailure, check_brief,
     launch_failure_class, project_setup_failure, unresolved_cause as claude_unresolved_cause,
 )
-from lib.qa_runners.cursor_cloud import RUNNER_NAME as CURSOR_CLOUD_RUNNER
+from lib.qa_runners.cursor_cloud import RUNNER_NAME as CURSOR_CLOUD_RUNNER, MeteredApiLaunchDisabled
 from lib.qa_runners.gemini_trial import (
     NEON_LOW, PROVIDER as GEMINI_TRIAL_RUNNER, GeminiTrialRunner, stop_profile, teardown_refusal,
 )
@@ -213,6 +213,10 @@ _TRIAL_CODE = re.compile(r"[a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*")
 
 def _redact_trial(text: str) -> str:
     return _TRIAL_ATTEMPT.sub(f"{GEMINI_TRIAL_RUNNER}-<attempt>", text)
+
+
+def _launch_error_name(exc: Exception) -> str:
+    return RunnerOutage.__name__ if isinstance(exc, RunnerOutage) else type(exc).__name__
 
 
 def _trial_failure(exc: Exception) -> str:
@@ -2711,12 +2715,13 @@ class QaWorker:
                 self._close(replace(row, launch_called_at=None), "gap", BRIEF_REFUSED)
                 return "gap"
             except (RunnerOutage, UsageLimit) as exc:
+                error = _launch_error_name(exc)
                 unresolved = submission_uncertain(exc) and not self._is_trial(runner)
                 if not first or unresolved:
                     outcome = "launch-unresolved" if unresolved else "launch-failed"
                     self.log(
                         f"qa lane {row.lane_no} of {row.run_id}: {outcome} on {runner}: "
-                        f"{type(exc).__name__}: {_safe_log_detail(exc)}"
+                        f"{error}: {_safe_log_detail(exc)}"
                     )
                     self._progress(
                         row, Milestone.LAUNCH_CALLED, row.launch_called_at,
@@ -2724,14 +2729,15 @@ class QaWorker:
                             claude_unresolved_cause(exc) if unresolved and runner == CLAUDE_CLOUD_RUNNER else None
                         ),
                     )
-                    self._close(row, "gap", f"{outcome}:{type(exc).__name__}")
+                    self._close(row, "gap", f"{outcome}:{error}")
                     return "gap"
                 now = self.queue.now()
                 with self.queue.connect() as connection:
                     connection.execute("BEGIN IMMEDIATE")
                     _back_off(connection, runner, now + BACKOFF_SECONDS)
-                    if isinstance(exc, RunnerOutage):
-                        _runner_failed(connection, job.request.repo, runner, type(exc).__name__, now)
+                    disabled = runner == CURSOR_CLOUD_RUNNER and isinstance(exc, MeteredApiLaunchDisabled)
+                    if isinstance(exc, RunnerOutage) and not disabled:
+                        _runner_failed(connection, job.request.repo, runner, error, now)
                     gate = _backoff_gate(connection, job.request.repo, runner, now) if plan.ordered_primary else None
                 launch_reason: MoveReason = "launch-usage-limit" if isinstance(exc, UsageLimit) else "launch-outage"
                 launch_refusals[runner] = _Refusal(launch_reason, gate)
@@ -2752,7 +2758,7 @@ class QaWorker:
                     )
                     return "requeued"
                 self.log(
-                    f"qa lane {row.lane_no} of {row.run_id}: {runner} {type(exc).__name__} "
+                    f"qa lane {row.lane_no} of {row.run_id}: {runner} {error} "
                     f"({_safe_log_detail(exc)}); moving to {moved.runner}"
                 )
                 row = moved
@@ -4994,7 +5000,7 @@ class QaWorker:
                     """,
                     (
                         job.id, job.request.repo.lower(), job.request.ticket_id, job.request.action,
-                        QA_RECIPIENT, ",".join([*causes, f"{runner}:{type(exc).__name__}"]), now,
+                        QA_RECIPIENT, ",".join([*causes, f"{runner}:{_launch_error_name(exc)}"]), now,
                     ),
                 )
                 unserved_reasons = {name: refusal.reason for name, refusal in refusals.items()}
@@ -5020,7 +5026,7 @@ class QaWorker:
                     noted_unserved = _format_unserved_reasons(unserved_reasons, gates)
             connection.commit()
         if changed:
-            self.log(f"qa job {job.id}: requeued {runner}: {type(exc).__name__}: {_safe_log_detail(exc)}")
+            self.log(f"qa job {job.id}: requeued {runner}: {_launch_error_name(exc)}: {_safe_log_detail(exc)}")
             if noted_unserved is not None:
                 self.log(f"qa job {job.id}: unserved (assigned {primary}, {noted_unserved})")
         self._plans.pop(plan.detail.run_id, None)

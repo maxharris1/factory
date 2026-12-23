@@ -56,6 +56,12 @@ RUNNER_NAME = "cursor-cloud"
 METERED_API_LAUNCH_DISABLED_REASON = (
     "cursor-cloud metered API launches are disabled; no personal CLI transport is configured"
 )
+
+
+class MeteredApiLaunchDisabled(RunnerOutage):
+    pass
+
+
 DEFAULT_API_BASE = "https://api.cursor.com"
 KEY_ENV_VAR = "ORCH_QA_CURSOR_API_KEY_ENV"
 DEFAULT_KEY_ENV = "CURSOR_API_KEY"
@@ -918,7 +924,7 @@ class CursorCloudRunner:
             if adopted is not None:
                 return adopted
             if not self._allow_new_api_launches:
-                raise RunnerOutage(METERED_API_LAUNCH_DISABLED_REASON)
+                raise MeteredApiLaunchDisabled(METERED_API_LAUNCH_DISABLED_REASON)
             key = self._read_api_key()
             payload: dict[str, object] = {
                 "prompt": {"text": lane.brief},
