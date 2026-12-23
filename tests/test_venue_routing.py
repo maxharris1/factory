@@ -87,43 +87,62 @@ def test_local_first_overflow_uses_cloud_only_when_local_full() -> None:
     assert overflow.venue == "cloud"
     assert overflow.reason == "local-overflow-cloud"
 
+    zero_share = parse_settings({"policy": "local-first-cloud-overflow", "roles": {"build": 0}})
+    disabled = resolve_venue(_req(local_has_capacity=False), zero_share)
+    assert disabled.venue == "local"
+    assert disabled.reason == "weighted-draw-local"
 
-def test_guardrails_pin_maintenance_unready_repo_and_local_only_paths() -> None:
-    settings = parse_settings({"roles": {"build": 100, "plan": 100}})
+
+def test_guardrails_pin_maintenance_unready_repo_review_and_directory_local_only_paths() -> None:
+    settings = parse_settings({"roles": {"build": 100, "plan": 100, "review": 100}})
 
     for action in ("update-from-main", "rebase", "merge-only"):
-        dec = resolve_venue(_req(action=action), settings)
+        dec = resolve_venue(_req(action=action), settings, ticket_override="cloud")
         assert dec.venue == "local"
         assert dec.reason == "maintenance-local"
+
+    # Cross-family cloud review fails closed even under ticket_override="cloud" until ready.
+    unready_review = resolve_venue(
+        _req(role="review", action="review", cross_family_cloud_review_ready=False),
+        settings,
+        ticket_override="cloud",
+    )
+    assert unready_review.venue == "local"
+    assert unready_review.reason == "review-cross-family-not-ready"
+
+    ready_review = resolve_venue(
+        _req(role="review", action="review", cross_family_cloud_review_ready=True),
+        settings,
+    )
+    assert ready_review.venue == "cloud"
 
     unready = resolve_venue(_req(repo_cloud_ready=False), settings)
     assert unready.venue == "local"
     assert unready.reason == "repo-not-cloud-ready"
 
-    docker_only = resolve_venue(
-        _req(
-            touched_paths=("supabase/migrations/20261222_init.sql",),
-            local_only_paths=("supabase/migrations/**",),
-        ),
-        settings,
-    )
-    assert docker_only.venue == "local"
-    assert docker_only.reason == "local-only-path"
+    for touched in ("supabase/migrations/20261222_init.sql", "supabase/migrations/", "supabase/"):
+        docker_only = resolve_venue(
+            _req(touched_paths=(touched,), local_only_paths=("supabase/migrations/**",)),
+            settings,
+        )
+        assert docker_only.venue == "local"
+        assert docker_only.reason == "local-only-path"
 
 
-def test_prefer_cloud_paths_promotes_ui_tickets_when_share_nonzero() -> None:
+def test_prefer_cloud_paths_promotes_ui_tickets_including_directory_touches() -> None:
     partial = parse_settings({"roles": {"plan": 10}})
-    ui_decision = resolve_venue(
-        _req(
-            role="plan",
-            action="plan",
-            touched_paths=("lib/dashboard_pages/story.py",),
-            prefer_cloud_paths=("lib/dashboard_pages/**",),
-        ),
-        partial,
-    )
-    assert ui_decision.venue == "cloud"
-    assert ui_decision.reason == "prefer-cloud-path"
+    for touched in ("lib/dashboard_pages/story.py", "lib/dashboard_pages/"):
+        ui_decision = resolve_venue(
+            _req(
+                role="plan",
+                action="plan",
+                touched_paths=(touched,),
+                prefer_cloud_paths=("lib/dashboard_pages/**",),
+            ),
+            partial,
+        )
+        assert ui_decision.venue == "cloud"
+        assert ui_decision.reason == "prefer-cloud-path"
 
     zero_share = parse_settings({"roles": {"plan": 0}})
     still_local = resolve_venue(
@@ -139,20 +158,62 @@ def test_prefer_cloud_paths_promotes_ui_tickets_when_share_nonzero() -> None:
     assert still_local.reason == "weighted-draw-local"
 
 
-def test_fix_inherits_prior_build_venue_when_unset() -> None:
-    settings = parse_settings({"roles": {"build": 0, "fix": None}})
-    cloud_fix = resolve_venue(_req(role="fix", action="fix", prior_build_venue="cloud"), settings)
+def test_fix_inherits_prior_build_venue_respects_killswitch_cloud_only_and_correlates_draw() -> None:
+    # build == 0 acts as a kill-switch even when prior_build_venue was cloud.
+    killswitch = parse_settings({"roles": {"build": 0, "fix": None}})
+    halted = resolve_venue(_req(role="fix", action="fix", prior_build_venue="cloud"), killswitch)
+    assert halted.venue == "local"
+    assert halted.reason == "weighted-draw-local"
+
+    # Active build share lets fix inherit prior build venue cleanly.
+    active = parse_settings({"roles": {"build": 50, "fix": None}})
+    cloud_fix = resolve_venue(_req(role="fix", action="fix", prior_build_venue="cloud"), active)
     assert cloud_fix.venue == "cloud"
     assert cloud_fix.reason == "inherited-build-venue"
 
-    local_fix = resolve_venue(_req(role="fix", action="fix", prior_build_venue="local"), settings)
+    local_fix = resolve_venue(_req(role="fix", action="fix", prior_build_venue="local"), active)
     assert local_fix.venue == "local"
     assert local_fix.reason == "inherited-build-venue"
+
+    # Under cloud-only + build == 100, fix does not stay stuck local even if prior build fell back local.
+    cloud_only = parse_settings({"policy": "cloud-only", "roles": {"build": 100, "fix": None}})
+    promoted = resolve_venue(_req(role="fix", action="fix", prior_build_venue="local"), cloud_only)
+    assert promoted.venue == "cloud"
+    assert promoted.reason == "weighted-draw-cloud"
+
+    # When prior_build_venue is None, fix correlates with the exact same draw as build.
+    for tid in ("1", "2", "42", "99"):
+        b_dec = resolve_venue(_req(role="build", action="build", ticket_id=tid), active)
+        f_dec = resolve_venue(_req(role="fix", action="fix", ticket_id=tid, prior_build_venue=None), active)
+        assert f_dec.venue == b_dec.venue
+        assert f_dec.draw == b_dec.draw
 
     explicit_fix = parse_settings({"roles": {"build": 0, "fix": 100}})
     forced_fix = resolve_venue(_req(role="fix", action="fix", prior_build_venue="local"), explicit_fix)
     assert forced_fix.venue == "cloud"
     assert forced_fix.reason == "weighted-draw-cloud"
+
+
+def test_monotonic_ramp_and_duplicate_repo_rejection() -> None:
+    low = VenueSettings(roles={"plan": 0, "build": 25, "fix": None, "review": 0, "qa": 100}, version=1)
+    high = VenueSettings(roles={"plan": 0, "build": 50, "fix": None, "review": 0, "qa": 100}, version=2)
+    for i in range(200):
+        d_low = resolve_venue(_req(ticket_id=str(i)), low)
+        d_high = resolve_venue(_req(ticket_id=str(i)), high)
+        assert d_low.draw == d_high.draw
+        if d_low.venue == "cloud":
+            assert d_high.venue == "cloud"
+
+    with pytest.raises(VenueSettingRefused) as exc_info:
+        parse_settings(
+            {
+                "repos": {
+                    "maxharris1/Cleffy": {"policy": "local-only"},
+                    "maxharris1/cleffy": {"roles": {"build": 100}},
+                }
+            }
+        )
+    assert exc_info.value.reason == "bad-repo"
 
 
 def test_deterministic_ticket_stickiness_and_repo_overrides() -> None:

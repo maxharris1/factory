@@ -33,7 +33,7 @@ from unicodedata import category
 
 from lib import epoch
 from lib.dashboard_config import is_approver
-from lib.feeder_gates import path_matches
+from lib.feeder_gates import matches_at_or_under
 
 Venue = Literal["local", "cloud"]
 VenueRole = Literal["plan", "build", "fix", "review", "qa"]
@@ -60,6 +60,7 @@ EditReason = Literal[
 VenueReason = Literal[
     "maintenance-local",
     "repo-not-cloud-ready",
+    "review-cross-family-not-ready",
     "local-only-path",
     "ticket-override-local",
     "ticket-override-cloud",
@@ -199,6 +200,7 @@ class VenueRequest:
     action: str | None = None
     touched_paths: tuple[str, ...] = ()
     repo_cloud_ready: bool = False
+    cross_family_cloud_review_ready: bool = False
     cloud_healthy: bool = True
     cloud_has_capacity: bool = True
     local_has_capacity: bool = True
@@ -335,8 +337,12 @@ def parse_settings(value: object, *, previous: VenueSettings | None = None) -> V
         if not isinstance(raw_repos, dict):
             raise VenueSettingRefused("bad-shape")
         repos = {}
+        seen_repos: set[str] = set()
         for raw_repo, raw_cfg in raw_repos.items():
             repo_key = _validate_repo(raw_repo)
+            if repo_key in seen_repos:
+                raise VenueSettingRefused("bad-repo")
+            seen_repos.add(repo_key)
             if not isinstance(raw_cfg, dict):
                 raise VenueSettingRefused("bad-shape")
             if set(raw_cfg) - {"policy", "roles"}:
@@ -626,12 +632,12 @@ def editor_snapshot(connection: sqlite3.Connection) -> dict[str, object]:
 
 
 def _matches_any(touched: Sequence[str], patterns: Sequence[str]) -> bool:
-    return bool(touched and patterns and any(path_matches(patterns, path) for path in touched))
+    return bool(touched and patterns and any(matches_at_or_under(patterns, path) for path in touched))
 
 
-def _ticket_draw(repo: str, ticket_id: str | int, role: VenueRole, version: int | None) -> float:
-    ver = "defaults" if version is None else f"v{version}"
-    seed = f"{normalize_repo(repo)}#{str(ticket_id).strip()}:venue:{role}:{ver}"
+def _ticket_draw(repo: str, ticket_id: str | int, role: VenueRole) -> float:
+    """Monotonic per-ticket draw seed (excludes global version so ramps never flap tickets)."""
+    seed = f"{normalize_repo(repo)}#{str(ticket_id).strip()}:venue:{role}"
     digest = hashlib.sha256(seed.encode("utf-8")).digest()
     return int.from_bytes(digest[:8], "big") / float(1 << 64)
 
@@ -690,17 +696,20 @@ def resolve_venue(
     policy = cfg.effective_policy(request.repo)
     cloud_available = request.cloud_healthy and request.cloud_has_capacity
 
-    # 1. Fast git maintenance jobs stay local unless explicitly forced to cloud.
-    if request.action in MAINTENANCE_ACTIONS and ticket_override != "cloud":
+    # 1. Fast git maintenance jobs always stay local fail-closed (cloud sandboxes have no git push/merge creds).
+    if request.action in MAINTENANCE_ACTIONS:
         return VenueDecision("local", "maintenance-local", False, policy, cfg.version)
 
     # 2. Explicit local ticket override wins immediately.
     if ticket_override == "local":
         return VenueDecision("local", "ticket-override-local", False, policy, cfg.version)
 
-    # 3. Fail closed to local when repo lacks a verified cloud environment or touches local-only paths.
+    # 3. Fail closed to local when repo lacks a verified cloud env, review lacks cross-family cloud support,
+    #    or touched paths intersect local-only paths (including directory touches).
     if not request.repo_cloud_ready:
         return VenueDecision("local", "repo-not-cloud-ready", False, policy, cfg.version)
+    if request.role == "review" and not request.cross_family_cloud_review_ready:
+        return VenueDecision("local", "review-cross-family-not-ready", False, policy, cfg.version)
     if _matches_any(request.touched_paths, request.local_only_paths):
         return VenueDecision("local", "local-only-path", False, policy, cfg.version)
 
@@ -719,9 +728,25 @@ def resolve_venue(
     if policy == "local-only":
         return VenueDecision("local", "policy-local-only", False, policy, cfg.version)
 
-    # 6. `fix` inherits the ticket's `build` venue when its dial is set to inherit (None).
+    # 6. `fix` inherits the ticket's `build` venue when its dial is set to inherit (None),
+    #    while still honoring `build == 0` kill-switches, `cloud-only` policy, and correlated draws.
+    draw_role: VenueRole = request.role
     share = cfg.effective_share(request.repo, request.role)
     if request.role == "fix" and share is None:
+        build_share = cfg.effective_share(request.repo, "build") or 0
+        if build_share == 0:
+            return VenueDecision("local", "weighted-draw-local", False, policy, cfg.version, share=0)
+        if policy == "cloud-only" and build_share == 100:
+            return _apply_cloud_availability(
+                policy=policy,
+                policy_version=cfg.version,
+                cloud_available=cloud_available,
+                primary_reason="weighted-draw-cloud",
+                fallback_reason="cloud-fallback-local",
+                held_reason="cloud-held-unavailable",
+                share=100,
+                draw=0.0,
+            )
         if request.prior_build_venue == "cloud":
             return _apply_cloud_availability(
                 policy=policy,
@@ -730,16 +755,22 @@ def resolve_venue(
                 primary_reason="inherited-build-venue",
                 fallback_reason="inherited-build-cloud-fallback",
                 held_reason="inherited-build-cloud-held",
+                share=build_share,
             )
         if request.prior_build_venue == "local":
-            return VenueDecision("local", "inherited-build-venue", False, policy, cfg.version)
-        share = cfg.effective_share(request.repo, "build") or 0
+            return VenueDecision("local", "inherited-build-venue", False, policy, cfg.version, share=build_share)
+        share = build_share
+        draw_role = "build"
 
     assert share is not None
 
-    # 7. Local-first overflow policy: keep local busy first, burst overflow to cloud when share > 0.
+    # 7. Zero share always resolves local across all spillover policies.
+    if share == 0:
+        return VenueDecision("local", "weighted-draw-local", False, policy, cfg.version, share=0)
+
+    # 8. Local-first overflow policy: keep local busy first, burst overflow to cloud when share > 0.
     if policy == "local-first-cloud-overflow":
-        if request.local_has_capacity or share == 0:
+        if request.local_has_capacity:
             return VenueDecision("local", "local-capacity-available", False, policy, cfg.version, share=share)
         return _apply_cloud_availability(
             policy=policy,
@@ -751,8 +782,8 @@ def resolve_venue(
             share=share,
         )
 
-    # 8. UI / prefer-cloud paths promote directly to cloud whenever cloud share is enabled (> 0).
-    if share > 0 and _matches_any(request.touched_paths, request.prefer_cloud_paths):
+    # 9. UI / prefer-cloud paths promote directly to cloud whenever cloud share is enabled (> 0).
+    if _matches_any(request.touched_paths, request.prefer_cloud_paths):
         return _apply_cloud_availability(
             policy=policy,
             policy_version=cfg.version,
@@ -763,9 +794,7 @@ def resolve_venue(
             share=share,
         )
 
-    # 9. Deterministic per-ticket weighted draw against 0..100% cloud share.
-    if share == 0:
-        return VenueDecision("local", "weighted-draw-local", False, policy, cfg.version, share=0)
+    # 10. Deterministic monotonic per-ticket weighted draw against 1..100% cloud share.
     if share == 100:
         return _apply_cloud_availability(
             policy=policy,
@@ -778,7 +807,7 @@ def resolve_venue(
             draw=0.0,
         )
 
-    value = _ticket_draw(request.repo, request.ticket_id, request.role, cfg.version)
+    value = _ticket_draw(request.repo, request.ticket_id, draw_role)
     if value < share / 100.0:
         return _apply_cloud_availability(
             policy=policy,
