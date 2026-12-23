@@ -108,6 +108,62 @@ and before/after PNGs are readable. Use the summary from that copy. A local
 rehearsal cannot stand in for a hosted receipt. The [matrix](architecture/qa-matched-browser.md)
 tests the environment. Scripted seeded failures never score Grok's judgment.
 
+## Prove the production prerequisites
+
+A pilot PASS does not authorize cutover. The checker always reports
+`automatic_cutover: blocked`, and an opt-in holding only its report refuses with
+`pilot-pass-only`. The launcher's [`ProductionOptIn`](../lib/qa_runners/grok_cli.py)
+needs a separate typed record for each proof below. Fill it in from what you
+observed, never from the plan or a request. If you could not observe something,
+leave its record out and keep the route off.
+
+Three gates come before the seven proofs and need no run:
+
+1. `trusted-opt-in`: set `enabled` in the launcher's own source. The worker also
+   needs `ORCH_QA_GROK_CLI=on`.
+2. `explicit-grok-pin`: approve the exact included Grok model. A project may set
+   no model, so give the opt-in an `operator_pin` for those lanes. Auto is refused.
+3. `cli-contract`: capture the installed release's four help screens and its
+   evidence for private stdin, paging, readable replies and a remote stop.
+   **Stop here on 2.0.25.** It has no `cloud stop` or `list --cursor` and
+   documents no private stdin, so no control run can qualify it.
+
+Use the [direct CLI run](#direct-cli-run-primary-only-with-separate-authorization)
+as the attended control, with the same account, commit and environment name as the
+opt-in. Watch it in the hosted history from start to finish. Each control run needs
+its own authorization. The worker checks the proofs in this order:
+
+| Proof | Attended control | Record |
+| --- | --- | --- |
+| `revision-and-environment` | Publish the frozen commit on a disposable branch with a clean checkout. In the hosted run, compare `git rev-parse HEAD` and the environment with the plan. | `checkout`, plus `base_checkout` for base-check lanes. The worker measures the checkout again before each send. |
+| `included-only-protection` | Reopen the account's effective settings. Confirm a personal, cloud-eligible account, no model substitution, the pin listed as included, and blocks on overages, paid credits and top-ups. | The candidate's `proof` and its sign-in evidence |
+| `settled-zero-paid-billing` | After the run ends, wait for its final itemized entry. It must be `included`, with zero paid credit and zero new charges. | `BillingProof` |
+| `served-grok-profile` | Read the complete list of served models from the execution history. Only the pin may appear. A pinned effort or speed needs an independent receipt. | `ServedProfileProof` |
+| `private-collection` | Export the archive to the private host. Recompute its SHA-256 there and check the summary from that copy. | `PrivateCollectionProof` |
+| `one-send-recovery` | Send once and set the local reply aside as if it were lost. Find the run through a complete, unfiltered listing and `cloud get`. Confirm exactly one run and never resend. | `OneSendRecoveryProof` |
+| `unattended-cancellation` | On a second control run, let the host issue the approved stop command while you only watch. Confirm the terminal state in the hosted history. | `UnattendedCancellationProof` |
+
+The bill, served model and archive must come from the same completed run, so a
+stopped run cannot supply them. If you had to use the hosted stop control yourself,
+record `attended_only=True`. The route then refuses with `cancellation-unverified`.
+A stop acknowledgement or a local exit status is not a terminal state.
+
+Proofs expire after `max_age_seconds`, one hour by default. Never redate a record or
+raise the limit to keep one. If billing settles too late, the set stays unproven.
+Proofs cover only their own commit. A later commit needs new ones or an approved
+[`RevisionControl`](../lib/qa_runners/grok_cli_qualification.py).
+
+### Turn the route on
+
+1. Get separate authorization for this account and worker. Passing proofs do not
+   replace it.
+2. Run the [route check](#check-the-route-without-private-data) with the worker's
+   environment and continue only on `state='ready'`.
+3. Stop the plain worker and start the launcher below with `ORCH_QA_GROK_CLI=on`.
+4. Watch the first lane. Its [run line](#check-the-route-without-private-data) in the
+   QA comment should show a verified CLI run. If it does not,
+   [roll back](#roll-back-with-a-pending-receipt).
+
 ## Trusted host worker startup
 
 `orch qa-worker` never launches through a personal Cursor sign-in. A trusted host
@@ -203,12 +259,55 @@ common root during rollback. Older runs may predate these markers.
    to check for outstanding runs and stop them before any retry.
 4. Return to plain `orch qa-worker` only after confirming all remote runs ended.
 
+Rollback never turns metered REST submissions back on. The
+[route check](#check-the-route-without-private-data) shows `rolled-back` after step 1
+and `metered-disabled` for the plain worker in step 4. In both states a new lane moves
+to its next allowed runner or stays queued.
+
 The [worker tests](../tests/test_qa_grok_cli_worker.py) cover both cancellation
 orders and an early return to the plain worker. They also verify that a missing
 CLI receipt holds the lane on `cursor-cloud` without fallback
 (`test_missing_personal_receipt_holds_the_lane_in_the_worker`) and that a fresh
 trusted refusal before first send falls back cleanly
 (`test_trusted_refusal_falls_back_before_first_send`).
+
+## Check the route without private data
+
+Run this on the trusted host next to `build_source`, with the worker's environment.
+It sends and writes nothing, calls no CLI or API and prints only fixed codes and a
+release number. Do not open receipts, prompts or account settings to answer these
+questions.
+
+```python
+from lib.qa_runners.cursor_cloud import create_for_worker
+
+print(create_for_worker(personal_cli=build_source()).transport_status())
+```
+
+| `transport` | `state` | Meaning |
+| --- | --- | --- |
+| `grok-cli` | `refused` | `first_missing_proof` names the step to prove next and `refusal_code` says why. Later steps are not reported. |
+| `grok-cli` | `rolled-back` | The opt-in or `ORCH_QA_GROK_CLI` is off. New sends are refused. |
+| `grok-cli` | `ready` | The opt-in passes every check that needs no lane. Each lane still has to pass its own pin, checkout and account checks. |
+| `cursor-api-v1` | `metered-disabled` | A plain worker, which `create_for_worker()` without a source also reports. New Cursor launches are refused. |
+
+The check starts fresh, so it does not know what a running worker last refused. The
+worker log shows that as `RunnerOutage` with `grok-transport-<code>`. Several proofs
+share codes such as `missing-proof`, so use the check to find the step.
+
+In the QA comment, each launched lane ends with a run line:
+
+| Run line | Meaning |
+| --- | --- |
+| `(machine <name>, agent cursor-api-v1)` | Legacy REST run. It stays on REST until it ends. |
+| `(machine <name>, agent grok-cli-<release>)` | Verified CLI run. The provider's record matched the saved run and account. |
+| `(machine unknown, agent grok-cli-<release>)` | Unverified CLI run. This line alone cannot verify the run. Either no record has matched yet, or the latest match had a missing, withheld or conflicting machine name. The release may be only the configured one. |
+| `(machine unknown, agent cursor-api-v1)` | Undecided. The REST lookup failed, or its machine name was missing or withheld. A personal run older than the ownership markers can look the same. |
+| `(machine unknown: RunnerOutage)` | Personal run without its source. Unreadable run state looks the same. Restart the original launcher before acting on it. |
+
+`<release>` is a release number, or `unknown` for a version the worker will not publish.
+A verified run line identifies the transport only. It proves neither the served model
+nor the bill.
 
 ## Redacted inputs
 
