@@ -39,6 +39,7 @@ from lib.commands.config import (
     _install_skills,
 )
 from lib.doctor_runtime import doctor_runtime
+from lib.commands.cloud_dev import _cloud_dev_worker
 from lib.commands.qa import (
     _qa,
     _qa_runtime,
@@ -119,6 +120,7 @@ commands:
   log-message      log one manual bot-to-bot message to dispatcher.log
   poll             poll configured trackers and dispatch work
   qa-worker        claim qa jobs and run their cloud QA lanes
+  cloud-dev-worker claim cloud-routed dev jobs and coordinate their sandboxes
   qa               check a QA runner, sweep expired evidence, or maintain a project's verification skill
   init-db          create and initialize the dispatcher database
   backup-db        back up the dispatcher database (orch poll does each cycle)
@@ -415,6 +417,10 @@ qa-worker [--db PATH] [--orch PATH] [--once] [--tick-seconds N]
   Holds no build slot and makes no model call. --once runs one tick.
   Only one worker may hold the database's qa-worker lock. With no QA runner
   registered it claims nothing.
+
+cloud-dev-worker [--db PATH] [--orch PATH] [--once] [--tick-seconds N] [--max-lanes N]
+  Claim cloud-routed dev jobs (venue="cloud") and coordinate their sandboxes.
+  Holds no local device slot and requires no credentials inside sandboxes.
 
 qa upkeep-request --repo OWNER/NAME --occurrence KEY [--orch PATH] [--db PATH]
   Request a verification maintenance pass. Supply the same key for retries
@@ -993,6 +999,8 @@ def main(argv: list[str] | None = None) -> int:
         return _call(_poll, argv[1:])
     if argv[0] == "qa-worker":
         return _call(_qa_worker, argv[1:])
+    if argv[0] == "cloud-dev-worker":
+        return _call(_cloud_dev_worker, argv[1:])
     if argv[0] == "qa":
         return _call(_qa, argv[1:])
     if argv[0] == "init-db":
