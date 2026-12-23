@@ -879,9 +879,15 @@ def test_one_transport_sends_and_adopts_distinct_head_and_base(rig):
     assert len(rig.cli.invocations()) == 2
 
 
-@pytest.mark.parametrize("bad", ["absent", "wrong-head", "wrong-base", "wrong-env", "swapped-dir", "dirty", "no-control"])
-def test_base_checkout_cannot_bypass_production_checks(rig, bad):
+@pytest.mark.parametrize(("bad", "code"), [
+    ("absent", "lane-commits-mismatch"), ("wrong-head", "lane-commits-mismatch"),
+    ("wrong-base", "lane-commits-mismatch"), ("wrong-env", "lane-commits-mismatch"),
+    ("swapped-pair", "lane-commits-mismatch"), ("swapped-dir", "checkout-mismatched"),
+    ("dirty", "checkout-dirty"), ("no-control", "missing-proof"),
+])
+def test_base_checkout_cannot_bypass_production_checks(rig, bad, code):
     spec = _published_base(rig)
+    lanes = [_base_lane(rig)]
     if bad == "wrong-head":
         spec = replace(spec, head=rig.opt_b.checkout.head)
     elif bad == "wrong-base":
@@ -893,9 +899,13 @@ def test_base_checkout_cannot_bypass_production_checks(rig, bad):
     elif bad == "dirty":
         (Path(spec.checkout_dir) / "file").write_text("uncommitted")
     opt = replace(rig.opt_b, base_checkout=None if bad == "absent" else spec)
-    control = None if bad == "no-control" else rig.control
-    with pytest.raises(LaunchFailed):
-        rig.transport(opt, control).launch(_base_lane(rig))
+    if bad == "swapped-pair":
+        opt = replace(opt, checkout=spec, base_checkout=rig.opt_b.checkout)
+        lanes.append(rig.lane_b)
+    transport = rig.transport(opt, None if bad == "no-control" else rig.control)
+    for lane in lanes:
+        with pytest.raises(LaunchFailed, match=f"^grok-transport-{code}$"):
+            transport.launch(lane)
     assert not rig.cli.invocations() and not _receipts(rig.work_root)
 
 
