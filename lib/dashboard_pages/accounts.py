@@ -268,60 +268,83 @@ ROUTING_CONFIG = {
 }
 
 VENUE_CONFIG = {
-    "title": "Execution venue: local vs. cloud",
+    "title": "Where jobs run",
+    "subtitle": "Local machines vs. Cloud",
     "roles": ("plan", "build", "fix", "review", "qa"),
     "editableRoles": ("plan", "build", "fix"),
+    "roleMeta": {
+        "plan": {"label": "Plan", "hint": "research & implementation plan"},
+        "build": {"label": "Build", "hint": "write code & self-verify"},
+        "fix": {"label": "Fix", "hint": "address review & CI feedback"},
+        "review": {"label": "Review", "hint": "code review"},
+        "qa": {"label": "QA", "hint": "end-to-end verification"},
+    },
+    "presets": (
+        {"id": "all-local", "label": "All Local", "plan": 0, "build": 0, "fix": None, "policy": "cloud-first-local-fallback"},
+        {"id": "plan-cloud", "label": "Plan in Cloud", "plan": 100, "build": 0, "fix": None, "policy": "cloud-first-local-fallback"},
+        {"id": "split-50", "label": "50 / 50 Split", "plan": 50, "build": 50, "fix": None, "policy": "cloud-first-local-fallback"},
+        {"id": "cloud-first", "label": "Cloud First", "plan": 100, "build": 100, "fix": None, "policy": "cloud-first-local-fallback"},
+    ),
     "policies": (
         "cloud-first-local-fallback",
-        "local-first-cloud-overflow",
         "cloud-only",
+        "local-first-cloud-overflow",
         "local-only",
     ),
     "policyLabels": {
-        "cloud-first-local-fallback": "Cloud-first, automatic local fallback",
-        "local-first-cloud-overflow": "Local-first, overflow to cloud",
-        "cloud-only": "Cloud-only (hold when unavailable)",
-        "local-only": "Local-only",
+        "cloud-first-local-fallback": "Fall back to local machines (Recommended)",
+        "cloud-only": "Wait in queue for a cloud slot",
+        "local-first-cloud-overflow": "Fill local machines first, then overflow to cloud",
+        "local-only": "Force everything local (pause all cloud dev)",
+    },
+    "repoPolicyLabels": {
+        "cloud-first-local-fallback": "Fall back to local",
+        "cloud-only": "Wait for cloud slot",
+        "local-first-cloud-overflow": "Fill local, overflow cloud",
+        "local-only": "Force local",
     },
     "defaultPolicy": "cloud-first-local-fallback",
     "defaults": {"plan": 0, "build": 0, "fix": None, "review": 0, "qa": 100},
     "targetRepos": ("maxharris1/factory", "maxharris1/Cleffy", "aut0-code/aut0"),
     "reasons": {
-        "not-approver": "only the approver can change venue settings",
-        "changed": "another venue change was saved first",
-        "bad-shape": "venue settings payload was invalid",
-        "unknown-role": "unsupported role in venue settings",
+        "not-approver": "only the approver can change cloud routing settings",
+        "changed": "another cloud routing change was saved first — reload and retry",
+        "bad-shape": "cloud routing payload was invalid",
+        "unknown-role": "unsupported role in cloud routing settings",
         "bad-share": "cloud share must be a whole number from 0 to 100",
-        "unknown-policy": "unsupported spillover policy",
+        "unknown-policy": "unsupported fallback option",
         "bad-repo": "repository must be owner/repo",
         "bad-ticket": "ticket id was invalid",
         "unknown-override": "override must be auto, local or cloud",
         "bad-name": "setting name was invalid",
     },
     "errors": {
-        "not-approver": "only the approver can change venue settings",
+        "not-approver": "only the approver can change cloud routing settings",
         "no-orch-db": "the orchestrator database is not available",
-        "venue-db": "the venue database could not be updated",
+        "venue-db": "the database could not be updated",
         "no-session": "your sign-in session expired; sign in again",
         "csrf": "session token did not match; reload and try again",
         "origin": "request origin was not allowed",
         "busy": "too many pending requests; wait a moment and try again",
         "not-found": "settings endpoint is not enabled here",
-        "not-in-snapshot": "venue editor data was missing from the snapshot",
+        "not-in-snapshot": "cloud routing data was missing from the snapshot",
         "spool": "could not queue the request on the dashboard host",
-        "bad-op": "unknown venue action",
+        "bad-op": "unknown settings action",
         "bad-keys": "request fields were rejected",
         "bad-value": "request values were rejected",
         "network": "could not reach the dashboard server",
     },
     "queued": ROUTING_QUEUED,
     "text": {
-        "unavailable": "venue routing unavailable",
-        "defaults": "defaults · local dev",
-        "versionPrefix": "venue v",
-        "lead": "Controls whether each role runs locally or in cloud sandboxes, independent of model routing. Changes apply live without restarts.",
-        "reviewNote": "local until cross-family cloud review is enabled",
-        "reposHead": "Per-repository overrides",
+        "unavailable": "cloud routing unavailable",
+        "defaults": "defaults",
+        "versionPrefix": "v",
+        "policyHeading": "If cloud slots are full or unavailable",
+        "reviewNote": "Local only (cloud review coming in Wave 4)",
+        "qaNote": "Always cloud",
+        "reposHead": "Per-project overrides",
+        "reposEmpty": "All projects follow the settings above",
+        "pausedBanner": "Cloud development is paused. Pick a quick mode above or switch the fallback rule to re-enable.",
     },
 }
 
@@ -914,31 +937,101 @@ def _role_detail(rv: RoleView) -> str:
     )
 
 
+def _venue_int(val: object, default: int) -> int:
+    return val if isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= 100 else default
+
+
+def _venue_pct_phrase(pct: int) -> str:
+    if pct == 0:
+        return "all local"
+    if pct == 100:
+        return "all cloud"
+    return f"{pct}% cloud / {100 - pct}% local"
+
+
+def _venue_mode_label(policy: str, roles: dict) -> str:
+    if policy == "local-only":
+        return "Paused (Local only)"
+    plan = _venue_int(roles.get("plan"), 0)
+    build = _venue_int(roles.get("build"), 0)
+    raw_fix = roles.get("fix")
+    fix = build if raw_fix is None else _venue_int(raw_fix, build)
+    if plan == 0 and build == 0 and fix == 0:
+        return "All Local"
+    if plan == 100 and build == 0 and fix == 0:
+        return "Plan in Cloud"
+    if plan == 50 and build == 50 and fix == 50:
+        return "50 / 50 Split"
+    if plan == 100 and build == 100 and fix == 100:
+        return "Cloud First"
+    return "Custom Mix"
+
+
+def _venue_plain_summary(policy: str, roles: dict) -> str:
+    if policy == "local-only":
+        return (
+            "All cloud development is paused — every dev job runs on your local machines. "
+            "QA still runs in the cloud."
+        )
+    plan = _venue_int(roles.get("plan"), 0)
+    build = _venue_int(roles.get("build"), 0)
+    raw_fix = roles.get("fix")
+    fix = build if raw_fix is None else _venue_int(raw_fix, build)
+    if plan == 0 and build == 0 and fix == 0:
+        return (
+            "All development runs on your local machines. QA runs in the cloud. "
+            "(You can still send a single ticket to the cloud from its ticket page.)"
+        )
+    fallback = {
+        "cloud-first-local-fallback": "If cloud slots are full or unavailable, jobs fall back to your local machines.",
+        "cloud-only": "If cloud slots are full, jobs wait in the cloud queue instead of running locally.",
+        "local-first-cloud-overflow": "Local machines fill first, then extra jobs overflow to the cloud.",
+    }.get(policy, "")
+    tail = f" {fallback}" if fallback else ""
+    if plan == 100 and build == 100 and fix == 100:
+        return f"All development (plan, build, fix) runs in the cloud.{tail}"
+    if plan == 100 and build == 0 and fix == 0:
+        return f"Planning runs in the cloud (100%). Building and fixing run on your local machines.{tail}"
+    if build == fix:
+        return f"Plan: {_venue_pct_phrase(plan)} · Build & Fix: {_venue_pct_phrase(build)}.{tail}"
+    return (
+        f"Plan: {_venue_pct_phrase(plan)} · Build: {_venue_pct_phrase(build)} · "
+        f"Fix: {_venue_pct_phrase(fix)}.{tail}"
+    )
+
+
 def _venue_ssr_html(editor: object) -> str:
     if not isinstance(editor, dict):
         return ""
     ver = editor.get("version")
     policy = editor.get("policy") if isinstance(editor.get("policy"), str) else VENUE_CONFIG["defaultPolicy"]
-    saved = _utc(editor.get("saved_at"))
-    base = (
-        f"venue v{ver}"
-        if isinstance(ver, int) and not isinstance(ver, bool)
-        else VENUE_CONFIG["text"]["defaults"]
-    )
-    status = f"{base} · {policy}" + (f" · saved {saved}" if saved else "")
     raw_roles = editor.get("roles") if isinstance(editor.get("roles"), dict) else {}
+    saved = _utc(editor.get("saved_at"))
+    mode = _venue_mode_label(policy, raw_roles)
+    base = (
+        f"{mode} · v{ver}"
+        if isinstance(ver, int) and not isinstance(ver, bool)
+        else f"{mode} · {VENUE_CONFIG['text']['defaults']}"
+    )
+    status = base + (f" · saved {saved}" if saved else "")
+    summary_text = _venue_plain_summary(policy, raw_roles)
     items = []
     for role in VENUE_CONFIG["roles"]:
+        meta = VENUE_CONFIG["roleMeta"][role]
         val = raw_roles.get(role, VENUE_CONFIG["defaults"][role])
-        if role == "fix" and val is None:
-            label = "inherit build"
+        if role == "review":
+            label = "Local only"
+        elif role == "qa" and val == 100:
+            label = "Always cloud"
+        elif role == "fix" and val is None:
+            label = "Same as Build"
         elif val == 0:
-            label = "local only"
+            label = "All local"
         elif val == 100:
-            label = "cloud only"
+            label = "All cloud"
         else:
             label = f"{val}% cloud"
-        items.append(f"<div><dt>{_e(role)}</dt><dd>{_e(label)}</dd></div>")
+        items.append(f"<div><dt>{_e(meta['label'])}</dt><dd>{_e(label)}</dd></div>")
     raw_overrides = editor.get("ticket_overrides")
     overrides = [
         o for o in raw_overrides
@@ -950,9 +1043,11 @@ def _venue_ssr_html(editor: object) -> str:
         ov_html = f'<p class="mc-a-vn-note" data-vn-overrides="{len(overrides)}">{_e("Active ticket overrides: " + joined)}</p>'
     return (
         '<div class="mc-a-vn" id="mc-venue">'
-        f'<div class="mc-a-vn-head"><b class="mc-a-vn-title">{_e(VENUE_CONFIG["title"])}</b>'
+        '<div class="mc-a-vn-head">'
+        f'<div class="mc-a-vn-heading"><b class="mc-a-vn-title">{_e(VENUE_CONFIG["title"])}</b>'
+        f'<span class="mc-a-vn-tag">{_e(VENUE_CONFIG["subtitle"])}</span></div>'
         f'<span class="mc-a-vn-meta">{_e(status)}</span></div>'
-        f'<p class="mc-a-vn-lead">{_e(VENUE_CONFIG["text"]["lead"])}</p>'
+        f'<p class="mc-a-vn-say">{_e(summary_text)}</p>'
         f'<dl class="mc-a-vn-summary">{"".join(items)}</dl>'
         f"{ov_html}"
         "</div>"

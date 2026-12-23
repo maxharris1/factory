@@ -272,8 +272,13 @@ def _cloud_dev_configured(snapshot: dict) -> bool:
     return False
 
 
-def cloud_dev_lane(snapshot: dict) -> dict | None:
-    """The Cloud dev working box on the Floor, mirroring cloudDevLane in mc_shell.js."""
+def cloud_dev_lane(snapshot: dict) -> dict:
+    """The Cloud dev working box on the Floor, mirroring cloudDevLane in mc_shell.js.
+
+    Always returned so the Floor shows where cloud dev jobs will run: active
+    when jobs are running/queued or cloud dev routing is enabled, and standby
+    at 0% / local-only defaults.
+    """
     jobs = [
         row
         for row in snapshot.get("running") or ()
@@ -285,10 +290,11 @@ def cloud_dev_lane(snapshot: dict) -> dict | None:
         if row.get("venue") == "cloud" and row.get("recipient") != "qa"
     )
     meta = snapshot.get("cloud_dev") if isinstance(snapshot.get("cloud_dev"), dict) else {}
-    if not jobs and not queued and not _cloud_dev_configured(snapshot):
-        return None
+    enabled = bool(jobs or queued or _cloud_dev_configured(snapshot))
+    editor = snapshot.get("venue_editor")
+    paused_local = isinstance(editor, dict) and editor.get("policy") == "local-only" and not enabled
     raw_cap = meta.get("cap")
-    cap = raw_cap if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap > 0 else 4
+    cap = raw_cap if _pos_int(raw_cap) else 4
     runners: list[str] = []
     for r in meta.get("runners") or ():
         if isinstance(r, str) and r and r not in runners:
@@ -303,7 +309,8 @@ def cloud_dev_lane(snapshot: dict) -> dict | None:
         "used": len(jobs),
         "queued": queued,
         "runners": runners,
-        "enabled": True,
+        "enabled": enabled,
+        "paused_local": paused_local,
         "jobs": jobs,
     }
 

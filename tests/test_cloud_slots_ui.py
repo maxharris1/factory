@@ -161,14 +161,21 @@ devices:
 
 @needs_node
 def test_floor_cloud_working_box_visibility_and_ssr_js_parity(tmp_path: Path) -> None:
-    # 1. Default 0% cloud share + zero cloud jobs -> NO #fl-cloud box on Floor.
+    # 1. Default 0% cloud share + zero cloud jobs -> #fl-cloud is STILL visible in STANDBY mode (no idle tile inflation).
     base = _snapshot(tmp_path)
     base_ssr = _work(render_pages(base)[FLOOR_PAGE])
     base_js = _run_page(tmp_path / "base", base, "floor", ["fl-work"])["html"]["fl-work"]
-    assert 'id="fl-cloud"' not in base_ssr and 'id="fl-cloud"' not in base_js
+    for work in (base_ssr, base_js):
+        assert 'id="fl-cloud"' in work
+        assert 'data-device="cloud"' in work
+        assert '<span class="chip muted">STANDBY</span>' in work
+        assert "<span>0 / 4 slots</span>" in work
+        assert 'href="accounts.html#mc-venue"' in work
+        cloud_chunk = work.split('id="fl-cloud"', 1)[1].split('<div class="fl-dev fl-ci"', 1)[0]
+        assert 'class="tile ' not in cloud_chunk
 
     # 2. Setting a per-ticket Cloud override, fleet dev role > 0%, or per-repo dev role > 0%
-    #    reveals the Cloud box with idle slots; qa=100% alone does NOT.
+    #    activates the Cloud box with dashed idle slots; qa=100% alone keeps it in STANDBY.
     qa_only = copy.deepcopy(base)
     qa_only["venue_editor"] = {
         "version": 1,
@@ -177,15 +184,15 @@ def test_floor_cloud_working_box_visibility_and_ssr_js_parity(tmp_path: Path) ->
         "repos": {},
         "ticket_overrides": [],
     }
-    assert slots.cloud_dev_lane(qa_only) is None
+    assert slots.cloud_dev_lane(qa_only)["enabled"] is False
 
     fleet_dialed = copy.deepcopy(qa_only)
     fleet_dialed["venue_editor"]["roles"]["build"] = 25
-    assert slots.cloud_dev_lane(fleet_dialed) is not None
+    assert slots.cloud_dev_lane(fleet_dialed)["enabled"] is True
 
     repo_dialed = copy.deepcopy(qa_only)
     repo_dialed["venue_editor"]["repos"] = {"maxharris1/factory": {"roles": {"plan": 50}}}
-    assert slots.cloud_dev_lane(repo_dialed) is not None
+    assert slots.cloud_dev_lane(repo_dialed)["enabled"] is True
 
     dialed = copy.deepcopy(qa_only)
     dialed["venue_editor"]["ticket_overrides"] = [
@@ -341,7 +348,7 @@ def test_tickets_board_table_and_story_render_cloud_badges_with_parity(tmp_path:
 def test_cloud_box_respects_local_only_killswitch_int_parity_css_order_and_qa_guard(tmp_path: Path) -> None:
     base = _snapshot(tmp_path)
 
-    # 1. Fleet policy="local-only" hides #fl-cloud even when dev roles > 0 (both SSR & JS).
+    # 1. Fleet policy="local-only" puts #fl-cloud in PAUSED standby even when dev roles > 0 (both SSR & JS).
     fleet_local = copy.deepcopy(base)
     fleet_local["venue_editor"] = {
         "version": 1,
@@ -350,11 +357,16 @@ def test_cloud_box_respects_local_only_killswitch_int_parity_css_order_and_qa_gu
         "repos": {},
         "ticket_overrides": [],
     }
-    assert slots.cloud_dev_lane(fleet_local) is None
-    assert 'id="fl-cloud"' not in _work(render_pages(fleet_local)[FLOOR_PAGE])
-    assert 'id="fl-cloud"' not in _run_page(tmp_path / "fl_local", fleet_local, "floor", ["fl-work"])["html"]["fl-work"]
+    assert slots.cloud_dev_lane(fleet_local)["enabled"] is False
+    assert slots.cloud_dev_lane(fleet_local)["paused_local"] is True
+    for work in (
+        _work(render_pages(fleet_local)[FLOOR_PAGE]),
+        _run_page(tmp_path / "fl_local", fleet_local, "floor", ["fl-work"])["html"]["fl-work"],
+    ):
+        assert '<span class="chip muted">PAUSED</span>' in work
+        assert 'class="tile empty free"' not in work.split('id="fl-cloud"', 1)[1].split('<div class="fl-dev fl-ci"', 1)[0]
 
-    # 2. Per-repo policy="local-only" hides #fl-cloud even when repo role > 0.
+    # 2. Per-repo policy="local-only" keeps #fl-cloud in STANDBY even when repo role > 0.
     repo_local = copy.deepcopy(base)
     repo_local["venue_editor"] = {
         "version": 1,
@@ -363,22 +375,22 @@ def test_cloud_box_respects_local_only_killswitch_int_parity_css_order_and_qa_gu
         "repos": {"maxharris1/factory": {"policy": "local-only", "roles": {"plan": 50}}},
         "ticket_overrides": [],
     }
-    assert slots.cloud_dev_lane(repo_local) is None
-    assert 'id="fl-cloud"' not in _run_page(tmp_path / "repo_local", repo_local, "floor", ["fl-work"])["html"]["fl-work"]
+    assert slots.cloud_dev_lane(repo_local)["enabled"] is False
+    assert '<span class="chip muted">STANDBY</span>' in _run_page(tmp_path / "repo_local", repo_local, "floor", ["fl-work"])["html"]["fl-work"]
 
-    # 3. Fleet policy="local-only" + repo overriding policy to cloud-first inherits fleet role > 0 -> shows #fl-cloud.
+    # 3. Fleet policy="local-only" + repo overriding policy to cloud-first inherits fleet role > 0 -> activates #fl-cloud.
     repo_unlock = copy.deepcopy(fleet_local)
     repo_unlock["venue_editor"]["repos"] = {"maxharris1/factory": {"policy": "cloud-first-local-fallback", "roles": {}}}
-    assert slots.cloud_dev_lane(repo_unlock) is not None
-    assert 'id="fl-cloud"' in _run_page(tmp_path / "repo_unlock", repo_unlock, "floor", ["fl-work"])["html"]["fl-work"]
+    assert slots.cloud_dev_lane(repo_unlock)["enabled"] is True
+    assert '<span class="chip fl-cloud-chip">CLOUD</span>' in _run_page(tmp_path / "repo_unlock", repo_unlock, "floor", ["fl-work"])["html"]["fl-work"]
 
     # 4. Explicit per-ticket override="cloud" beats fleet policy="local-only".
     ticket_unlock = copy.deepcopy(fleet_local)
     ticket_unlock["venue_editor"]["ticket_overrides"] = [
         {"repo": "maxharris1/factory", "ticket_id": "7610", "override": "cloud"}
     ]
-    assert slots.cloud_dev_lane(ticket_unlock) is not None
-    assert 'id="fl-cloud"' in _run_page(tmp_path / "tk_unlock", ticket_unlock, "floor", ["fl-work"])["html"]["fl-work"]
+    assert slots.cloud_dev_lane(ticket_unlock)["enabled"] is True
+    assert '<span class="chip fl-cloud-chip">CLOUD</span>' in _run_page(tmp_path / "tk_unlock", ticket_unlock, "floor", ["fl-work"])["html"]["fl-work"]
 
     # 5. Non-integer shares / caps behave identically in SSR & JS (strict safe ints).
     bad_nums = copy.deepcopy(base)
@@ -389,8 +401,8 @@ def test_cloud_box_respects_local_only_killswitch_int_parity_css_order_and_qa_gu
         "repos": {},
         "ticket_overrides": [],
     }
-    assert slots.cloud_dev_lane(bad_nums) is None
-    assert 'id="fl-cloud"' not in _run_page(tmp_path / "bad_share", bad_nums, "floor", ["fl-work"])["html"]["fl-work"]
+    assert slots.cloud_dev_lane(bad_nums)["enabled"] is False
+    assert '<span class="chip muted">STANDBY</span>' in _run_page(tmp_path / "bad_share", bad_nums, "floor", ["fl-work"])["html"]["fl-work"]
 
     bad_cap = copy.deepcopy(ticket_unlock)
     bad_cap["cloud_dev"] = {"cap": 2.9, "runners": [], "active": 0, "queued": 0}

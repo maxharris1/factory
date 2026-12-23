@@ -372,7 +372,9 @@ def test_collect_snapshot_publishes_scrubbed_venue_editor_and_ssr_parity(tmp_pat
 
     html = render_page(snapshot, "accounts.html")
     assert 'id="mc-venue"' in html
-    assert "Execution venue: local vs. cloud" in html
+    assert "Where jobs run" in html
+    assert "Local machines vs. Cloud" in html
+    assert "Plan: all cloud · Build &amp; Fix: 40% cloud / 60% local." in html
     assert "saved 2025-12-06 05:50 UTC" in html
     assert "Active ticket overrides: maxharris1/factory#7565 (local)" in html
     routing_section = re.search(
@@ -497,6 +499,80 @@ def test_accounts_venue_ui_focus_preserves_repo_qa_survives_routing_tab_and_keep
     # P0 #3: untouched per-repo qa: 0 override is preserved on save.
     assert post["value"]["repos"]["aut0-code/aut0"]["roles"]["qa"] == 0
     assert post["value"]["repos"]["aut0-code/aut0"]["roles"]["plan"] == 50
+    # Visible option labels stay plain English (no raw internal slugs shown as visible option text).
+    assert ">cloud-first-local-fallback<" not in venue_html
+    assert ">Fall back to local machines (Recommended)<" in venue_html
+    assert 'data-vn-preset="plan-cloud"' in venue_html
+    assert 'data-vn-range="plan"' in venue_html
+    assert 'data-vn-fix-follow="1"' in venue_html
+
+
+@needs_node
+def test_accounts_venue_quick_presets_update_summary_and_save_payload(tmp_path: Path) -> None:
+    snap = _snapshot(tmp_path)
+    snap["venue_editor"] = {
+        "version": None,
+        "policy": "local-only",
+        "name": None,
+        "roles": {"plan": 0, "build": 0, "fix": None, "review": 0, "qa": 100},
+        "repos": {},
+        "saved_by": None,
+        "saved_at": None,
+        "ticket_overrides": [],
+        "audit": [],
+    }
+    script = render_static_assets(snap)["app.js"]
+    api = {
+        "/api/session": {"status": 200, "body": {"signed_in": True, "login": "maxharris1", "csrf": "csrf-3"}},
+        "/api/settings": {"status": 202, "body": {"id": "req-preset-1"}},
+    }
+    actions = [
+        ["press", ["data-vn-preset", "plan-cloud"]],
+        ["press", ["data-op", "venue-save"]],
+    ]
+    out = run_harness(
+        tmp_path,
+        _accounts_harness(),
+        script,
+        snap,
+        "accounts",
+        [*BAR, "mc-accounts", "routing", "mc-a-scorecard", "rules"],
+        actions,
+        "",
+        tickets_json(snap),
+        api,
+    )
+    routing_html = out["html"]["routing"]
+    assert "Planning runs in the cloud (100%). Building and fixing run on your local machines." in routing_html
+    posts = [step["post"] for step in out["steps"] if "post" in step]
+    save_posts = [p for p in posts if p.get("target") == "venue" and p.get("op") == "save"]
+    assert len(save_posts) == 1
+    assert save_posts[0]["value"]["policy"] == "cloud-first-local-fallback"
+    assert save_posts[0]["value"]["roles"]["plan"] == 100
+    assert save_posts[0]["value"]["roles"]["build"] == 0
+    assert save_posts[0]["value"]["roles"]["fix"] is None
+
+    # Out-of-range value (999) shows an invalid-input prompt instead of negative local % and never leaks into Fix.
+    bad_out = run_harness(
+        tmp_path / "bad_input",
+        _accounts_harness(),
+        script,
+        snap,
+        "accounts",
+        [*BAR, "mc-accounts", "routing", "mc-a-scorecard", "rules"],
+        [
+            ["press", ["data-vn-preset", "all-local"]],
+            ["focus", ["data-vn-role-input", "plan"]],
+            ["type", "999"],
+        ],
+        "",
+        tickets_json(snap),
+        api,
+    )
+    bad_html = bad_out["html"]["routing"]
+    assert "Enter whole numbers from 0 to 100" in bad_html
+    assert "-899%" not in bad_html
+    assert "Invalid input" in bad_html
 
 
 @needs_node

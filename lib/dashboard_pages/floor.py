@@ -306,6 +306,25 @@ def _cloud_row(cloud: dict) -> str:
     cap = cloud["slot_max"]
     used = cloud["used"]
     slot_count = max(1, cap, used)
+    if not cloud.get("enabled"):
+        chip_label = "PAUSED" if cloud.get("paused_local") else "STANDBY"
+        note = (
+            "Cloud dev is paused (local only)."
+            if cloud.get("paused_local")
+            else "All dev runs locally right now."
+        )
+        return (
+            '<div class="fl-dev fl-cloud fl-cloud-standby-row" id="fl-cloud" data-device="cloud">'
+            '<div class="fl-dhead"><span class="fl-dname">'
+            '<span class="fl-cloud-icon" aria-hidden="true">☁</span><b>Cloud</b>'
+            f'{_chip(chip_label, "muted")}</span>'
+            f'<span>0 / {cap} slots</span>'
+            '<span class="fl-harnesses">0% cloud</span></div>'
+            '<div class="fl-cloud-standby">'
+            f'<span>{_e(note)} Cloud jobs will appear here when enabled.</span>'
+            '<a class="fl-cloud-link" href="accounts.html#mc-venue">Change in Where jobs run →</a>'
+            '</div></div>'
+        )
     meter = px_strip(
         "meter-cloud",
         effect="meter",
@@ -348,8 +367,7 @@ def working_now(snapshot: dict) -> str:
     devices, wakes = slots.lane_devices(snapshot)
     cloud = slots.cloud_dev_lane(snapshot)
     rows = [_device_row(snapshot, device, index) for index, device in enumerate(devices)]
-    if cloud is not None:
-        rows.append(_cloud_row(cloud))
+    rows.append(_cloud_row(cloud))
     if wakes:
         rows.append(
             '<div class="fl-dev" data-device="grok-wakes"><div class="fl-dhead"><span class="fl-dname">'
@@ -361,7 +379,7 @@ def working_now(snapshot: dict) -> str:
     held = sum(device["used"] - len(device["jobs"]) for device in devices)
     idle = sum(_free(device) for device in devices
                if device["enabled"] and not _out_of_reach(snapshot, device["name"]))
-    if cloud is not None:
+    if cloud.get("enabled"):
         idle += max(0, cloud["slot_max"] - cloud["used"])
     warn = ' class="warn"' if held else ""
     count = (
