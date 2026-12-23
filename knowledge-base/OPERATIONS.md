@@ -237,6 +237,14 @@ release-specific decoder (`observe_versioned_records`). Observing a
 `SyntheticRunBinding`, and a matching lifecycle binding, full send receipt
 binding, and login both before and after the read; without them it stays
 non-terminal.
+
+With several subscriptions, `PersonalCliSource.lifecycles` maps each account to
+its own `GrokCliLifecycle`, each with a separate `work_root`. The account that
+sent a run stays responsible for reading and stopping it after a restart or a
+ranking change. A missing, changed or conflicting binding is refused without a
+resend. The [pool worker tests](../tests/test_qa_grok_cli_pool_worker.py) cover
+this and the recovery of a lost reply on an exhausted account.
+
 [`cursor_cloud.for_host_factory`](../lib/qa_runners/cursor_cloud.py) builds a
 `_FOR_HOST` runner factory from a `PersonalCliSource` without mutating the
 global runner registry or enabling metered API launches. The
