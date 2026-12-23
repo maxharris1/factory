@@ -1481,6 +1481,12 @@ class GrokCliLifecycle:
     def work_root(self) -> Path | None:
         return self._config.work_root
 
+    def profile_key(self) -> ProfileKey | None:
+        """Measure the directories this lifecycle's commands use now, or None unless both are isolated."""
+        grok_home = self._config.extra_env.get("GROK_HOME")
+        key = measure_profile(ChildProfile(self._config.home, grok_home)) if grok_home else None
+        return key if type(key) is ProfileKey else None
+
     def register_run(self, bound: BoundRun) -> None:
         if not isinstance(bound, BoundRun):
             raise ValueError("bound must be a BoundRun")
@@ -1631,11 +1637,7 @@ class GrokCliLifecycle:
         if self._config.cli_version != "2.0.25":
             return BoundRecordPair("unsupported-cli-version")
         # Use the launch-time directory identities, never the current pool ranking.
-        grok_home = self._config.extra_env.get("GROK_HOME")
-        if not grok_home or type(profile_key) is not ProfileKey:
-            return BoundRecordPair("absent-binding")
-        profile = ChildProfile(self._config.home, grok_home)
-        if measure_profile(profile) != profile_key:
+        if type(profile_key) is not ProfileKey or self.profile_key() != profile_key:
             return BoundRecordPair("absent-binding")
         target = self._matching_target(expected)
         if target is None:
@@ -1644,14 +1646,14 @@ class GrokCliLifecycle:
         get = _run_cli(self._config, (*CLI_COMMANDS["get"], target.bound.run_id, *CLI_FORMAT_ARGS))
         if not get.ok:
             return BoundRecordPair(get.error_reason or "cli-failed")
-        if self._resolve_binding(expected.agent_id) != target or measure_profile(profile) != profile_key:
+        if self._resolve_binding(expected.agent_id) != target or self.profile_key() != profile_key:
             return BoundRecordPair("absent-binding")
         listing = _run_cli(self._config, (
             *CLI_COMMANDS["list"], "--limit", str(limit), "--status", "all", *CLI_FORMAT_ARGS,
         ))
         if not listing.ok:
             return BoundRecordPair(listing.error_reason or "cli-failed")
-        if self._resolve_binding(expected.agent_id) != target or measure_profile(profile) != profile_key:
+        if self._resolve_binding(expected.agent_id) != target or self.profile_key() != profile_key:
             return BoundRecordPair("absent-binding")
         return BoundRecordPair(limit=limit, get_raw=get.stdout, list_raw=listing.stdout)
 
@@ -1710,7 +1712,16 @@ class GrokCliLifecycle:
         if target.snapshot is not None:
             self._persist_bound(target.snapshot, lambda state: replace(state, stop=outcome))
 
-    def stop_run(self, agent_id: str, *, attended_receipt: AttendedStopReceipt | None = None) -> StopOutcome:
+    def stop_run(
+        self, agent_id: str, *, attended_receipt: AttendedStopReceipt | None = None,
+        profile_key: ProfileKey | None = None,
+    ) -> StopOutcome:
+        """Stop the bound run. With ``profile_key``, raise if the profile is or becomes a different one."""
+        def check_profile() -> None:
+            if profile_key is not None and self.profile_key() != profile_key:
+                raise RunnerOutage("stop-unconfirmed: changed-profile")
+
+        check_profile()
         target = self._resolve_binding(agent_id)
         assessment = assess_capability(self.probe_capabilities(), attended_receipt=attended_receipt)
         if not assessment.unattended_capable or assessment.stop_command is None:
@@ -1723,7 +1734,9 @@ class GrokCliLifecycle:
             unbound = RunObservation("unknown", "unbound-run", "", "", "unknown")
             return StopOutcome("unconfirmed", False, False, "unbound-run", unbound, False)
 
+        check_profile()
         pre, target = self._observe_binding(target)
+        check_profile()
         if pre.state == "ended":
             outcome = StopOutcome("already-ended", True, False, "already-ended", pre, False)
         elif pre.state == "conflicting" or pre.reason in _PRECHECK_SKIP_STOP_REASONS:
@@ -1738,6 +1751,7 @@ class GrokCliLifecycle:
                 post, target = self._observe_binding(target)
                 if post.state == "ended" or post.reason in _CONFIRM_STOP_EARLY_REASONS:
                     break
+            check_profile()
             if post.state == "ended":
                 outcome = StopOutcome("confirmed", True, ack.acknowledged, "confirmed", post, True)
             else:
@@ -1747,8 +1761,11 @@ class GrokCliLifecycle:
         self._persist_stop(target, outcome)
         return outcome
 
-    def stop(self, agent_id: str, *, attended_receipt: AttendedStopReceipt | None = None) -> None:
-        outcome = self.stop_run(agent_id, attended_receipt=attended_receipt)
+    def stop(
+        self, agent_id: str, *, attended_receipt: AttendedStopReceipt | None = None,
+        profile_key: ProfileKey | None = None,
+    ) -> None:
+        outcome = self.stop_run(agent_id, attended_receipt=attended_receipt, profile_key=profile_key)
         if outcome.status == "refused":
             raise LaunchFailed(f"unattended-stop-refused: {outcome.reason}")
         if not outcome.confirmed:

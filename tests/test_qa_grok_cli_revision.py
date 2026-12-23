@@ -26,14 +26,14 @@ from lib.qa_runners.grok_cli_send import GrokCliSender
 from lib.qa_runners.pool import AccountState
 from tests.test_qa_grok_cli_accounts import Evidence
 from tests.test_qa_grok_cli_help import CLAP_CLOUD_HELP, CLAP_SEND_HELP
-from tests.test_qa_grok_cli_lifecycle import CANCEL_HELP, STOP_HELP, _make_lifecycle, _raw
+from tests.test_qa_grok_cli_lifecycle import CANCEL_HELP, STOP_HELP, _raw
 from tests.test_qa_grok_cli_plan import ACCOUNT, NOW, _git, _row, git_fixture as git_fixture
 from tests.test_qa_grok_cli_qualification import (
     POLICY, Authority, _authorize, control as control, no_send_or_fallback as no_send_or_fallback,
 )
 from tests.test_qa_grok_cli_send import _config, fake_cli as fake_cli, work_root as work_root
 from tests.test_qa_grok_cli_worker import (
-    cloud_worker as cloud_worker, _status_reply, _TrustedHost,
+    cloud_worker as cloud_worker, _account_lifecycle, _status_reply, _TrustedHost,
     _BOUND_MAX_AGE, _EMPTY_LISTING, _LIVE_HELP, _PINNED_PARAMS, _allow_lifecycle_cli, _clap_help, _cli_calls, _receipts,
     _with_2_0_25_help, no_rest as no_rest, ready as ready,
 )
@@ -505,7 +505,7 @@ def test_live_cli_must_offer_the_verified_stop_command(rig, rows, changes, sends
 @pytest.mark.parametrize(("cloud_help", "sends"), [(CANCEL_HELP, 0), (CLAP_CLOUD_HELP, 0), (STOP_HELP, 1)])
 def test_lifecycle_cli_must_offer_the_verified_stop_command(rig, tmp_path, monkeypatch, cloud_help, sends):
     _allow_lifecycle_cli(monkeypatch)
-    lifecycle, _, _ = _make_lifecycle(tmp_path, {"help": _raw(cloud_help)}, bind=False, work_root=rig.work_root)
+    lifecycle, _, _ = _account_lifecycle(tmp_path, {"help": _raw(cloud_help)}, rig.work_root)
     transport = rig.transport(rig.opt_b, rig.control, lifecycle=lifecycle)
     if sends:
         assert transport.launch(rig.lane_b).agent_id == "run-b"

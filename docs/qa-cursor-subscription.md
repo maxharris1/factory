@@ -252,9 +252,13 @@ common root during rollback. Older runs may predate these markers.
    - For `launched`, the worker adopts the saved agent.
    - For `submitting`, the worker can reconcile a lost reply even if cancellation
      arrives after restart. This needs the original binding, an eligible account
-     and one matching remote run confirmed by list and get. An account that has
-     since run out of quota still counts if its CLI login passes a fresh check.
-     A paused, signed-out or unbound account does not. It never resends.
+     and one matching remote run confirmed by list and get. The receipt's `owner`
+     must also match the account's current login and profile directories. An
+     account that has since run out of quota still counts if its CLI login passes
+     a fresh check. A paused, signed-out or unbound account does not. It never
+     resends.
+   - A receipt without an `owner` predates this check. The worker cannot reconcile
+     it, and can stop its run only with a saved launch attempt.
 3. Let remaining runs finish or cancel them. Check the remote terminal state.
    An acknowledgement alone leaves the stop unconfirmed. For a closed lane,
    a missing source, or an unresolved match, use the attended hosted control

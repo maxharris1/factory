@@ -1677,6 +1677,11 @@ def test_unreadable_receipt_stays_uncertain(
         json.dumps({**valid, "reconciled": 1}).encode(),
         json.dumps({**valid, "extra": True}).encode(),
         json.dumps({"binding": valid["binding"], "state": "submitting", "extra": True}).encode(),
+        *(json.dumps({**valid, "owner": owner}).encode() for owner in (
+            None, {}, {"login_digest": "a", "home": [1, 2]}, {"login_digest": 1, "home": [1, 2], "grok_home": [1, 3]},
+            {"login_digest": "a", "home": [1], "grok_home": [1, 3]},
+            {"login_digest": "a", "home": [1, 2], "grok_home": [True, 3]},
+        )),
     ):
         path.write_bytes(invalid)
         with pytest.raises(RunnerOutage, match="grok-send-receipt-unreadable") as info:
@@ -2893,8 +2898,8 @@ def test_spend_reset_during_receipt_write(git_fixture, profile_fixture, fake_cli
     monkeypatch.setattr(send.time, "time", lambda: NOW)
     write_receipt = send._write_receipt
 
-    def delayed_write(*args):
-        write_receipt(*args)
+    def delayed_write(*args, **kwargs):
+        write_receipt(*args, **kwargs)
         monkeypatch.setattr(send.time, "time", lambda: NOW + 1)
 
     monkeypatch.setattr(send, "_write_receipt", delayed_write)

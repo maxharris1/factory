@@ -388,6 +388,10 @@ class SelectedScope:
     login_observed_at: int
 
 
+def login_digest(login: str) -> str:
+    return hashlib.sha256(json.dumps(login).encode()).hexdigest()
+
+
 def _selected_scope(bound: BoundCandidate, launch: LaunchPlan) -> SelectedScope:
     # bind() already authenticated the entire snapshot including observed_at.
     # Only the observation clock can advance without changing this qualification.
@@ -396,7 +400,7 @@ def _selected_scope(bound: BoundCandidate, launch: LaunchPlan) -> SelectedScope:
     lane = launch.lane
     assert lane.model is not None
     return SelectedScope(
-        hashlib.sha256(json.dumps(bound.login).encode()).hexdigest(),
+        login_digest(bound.login),
         scope_digest(
             {"base_ref": lane.base_ref, "subscription": proof}, repo=lane.repo,
             environment_name=lane.environment_name, model=lane.model,
