@@ -18,7 +18,7 @@ from scripts import qa_matched_browser as browser
 
 MAX_RANKS = 16
 TRANSPORTS = ("automation", "direct-cli")
-CLI_FIELDS = {"remote_stop_attended", "api_key_override", "substitution_blocked", "cloud_eligible"}
+CLI_FIELDS = {"monitor_only", "remote_stop_attended", "api_key_override", "substitution_blocked", "cloud_eligible"}
 CHECKOUT_FIELDS = {"head", "branch", "detached", "published", "remote_head", "dirty", "untracked"}
 LEGACY_PREFLIGHT = {"account", "head", "ranking", "snapshot"}
 PREFLIGHT = LEGACY_PREFLIGHT | {"transport", "cli", "checkout"}
@@ -73,6 +73,10 @@ def _direct_cli_issue(cli: object) -> str | None:
         return "substitution-risk"
     if cli.get("cloud_eligible") is not True:
         return "cloud-ineligible"
+    if "monitor_only" in cli:
+        if cli["monitor_only"] is True and cli.get("remote_stop_attended") is False:
+            return None
+        return "invalid-input"
     if cli.get("remote_stop_attended") is not True:
         return "stop-unattended"
     return None
@@ -320,7 +324,7 @@ def _audit_direct(packet: dict, now: int) -> dict:
 
     stop = packet.get("stop")
     stop_ok = (
-        run_bound and run["completed"] is False
+        run_bound and packet["cli"]["remote_stop_attended"] is True and run["completed"] is False
         and isinstance(stop, dict) and set(stop) == STOP_FIELDS
         and stop["transport"] == "direct-cli"
         and all(stop[k] == run[k] for k in BINDING)

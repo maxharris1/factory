@@ -89,6 +89,44 @@ or `checkout`).
 See the [automation guide](https://docs.grok.com/build/agents-window/cloud-agent/automations)
 for triggers, identity and model selection. Verify controls on the actual account.
 
+## One disposable browser control with monitoring
+
+With explicit monitor-only authorization for this control, use the same
+[redacted plan](#redacted-inputs) and subscription checks. Replace the
+attended-stop requirement with `"remote_stop_attended": false, "monitor_only": true`
+in `cli`. Require durable provider blocks on charges, credit use and top-ups
+for the entire run. Verify the personal login and included Grok 4.7 Cloud Agent
+eligibility on that profile. Check previous submissions and history first.
+Keep monitoring until the hosted record is terminal. A local timeout cannot
+cancel a remote job.
+
+Use a clean disposable Factory clone on a published branch with no tracking
+config (`git switch --no-track -c "$branch" "origin/$branch"`). Use the
+reviewed [launcher](../scripts/qa_cursor_once.py) in that clone. Set
+`binary` to the verified 2.0.25 executable and `profile` and `grok_home` to
+the isolated HOME and GROK_HOME from that login. Use the private output
+of the first command for both account fields in plan.json. The tag detects
+directory swaps. The operator still verifies the signed-in identity.
+Use only `grok-4.7` in ranking and options.
+
+```sh
+python3 -IB scripts/qa_cursor_once.py profile-tag "$profile" "$grok_home"
+python3 -IB scripts/qa_cursor_subscription.py select < "$private/plan.json" &&
+  python3 -IB scripts/qa_cursor_once.py send-once "$binary" "$profile" "$grok_home" < "$private/plan.json"
+```
+
+This replaces the manual send. Use the same PC user for both accounts.
+The launcher reserves `~/.factory-cursor-browser-once` before calling the CLI
+and stores the plan and reply there privately. Read the child exit code from
+`exit.json` when available. If the child timed out or its exit is missing,
+keep acceptance uncertain and record the wrapper exit as the local observation.
+Leave the reservation in place
+even on failure. Reconcile the reply against same-login get, list and billing
+history. Never repeat a send or switch accounts after possible submission.
+Only the fixed browser instructions and frozen commit enter the message.
+Retain the private archive and use the existing audit. This control cannot
+submit a private lane brief, authorize production or verify a PR.
+
 ## Hosted control
 
 Set `$private` to a fresh private directory outside each checkout. On the hosted machine,
@@ -503,7 +541,7 @@ both `cli` and `checkout`.
 
 | Object | Required fields and refusal categories |
 | --- | --- |
-| `cli` | Exact boolean keys: `api_key_override` (`false`, else `api-key-override`), `substitution_blocked` (`true`, else `substitution-risk`), `cloud_eligible` (`true`, else `cloud-ineligible`), `remote_stop_attended` (`true`, else `stop-unattended`). Unknown keys or missing `cli` return `invalid-input`. |
+| `cli` | Exact boolean keys: `api_key_override` (`false`, else `api-key-override`), `substitution_blocked` (`true`, else `substitution-risk`), `cloud_eligible` (`true`, else `cloud-ineligible`), `remote_stop_attended` (`true`, else `stop-unattended`). The monitor-only control instead requires both `monitor_only: true` and `remote_stop_attended: false`. Unknown keys or missing `cli` return `invalid-input`. |
 | `checkout` | Exact keys: `head` and `remote_head` (both equal to the frozen 40-char `head`), named `branch` (never empty, `HEAD` or `unknown`), `detached` (`false`), `published` (`true`), `dirty` (`false`) and `untracked` (`false`). Any dirty, unpushed, detached, wrong-revision, missing or unknown state returns `checkout-unsafe`; extra keys return `invalid-input`. |
 
 For direct-CLI `audit.json` (`"transport": "direct-cli"`), extend the unchanged
