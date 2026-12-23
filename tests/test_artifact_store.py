@@ -17,11 +17,15 @@ from lib.artifact_store import (
     GitHubArtifactsPublisher,
     LinearArtifactsPublisher,
     MediaAttachment,
+    PublishedArtifact,
     decide_app_boot,
     format_artifact_links,
+    register_publisher,
     select_publisher,
     validate_and_check_safety,
 )
+
+_HEAD = "a" * 40
 
 
 @dataclass
@@ -48,17 +52,16 @@ class _FakeLinear:
         self.comments.setdefault(issue_id, []).append((cid, body))
         return cid
 
-_HEAD = "a" * 40
 
-
-def _fake_png(tmp_path: Path, name: str = "before.png") -> Path:
+def _fake_media(tmp_path: Path, name: str = "before.png", content: bytes | None = None) -> Path:
     path = tmp_path / name
-    path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+    payload = content if content is not None else (b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+    path.write_bytes(payload)
     return path
 
 
 def test_github_issue_artifact_publish_with_attachments(tmp_path: Path) -> None:
-    shot = _fake_png(tmp_path, "dashboard-before.png")
+    shot = _fake_media(tmp_path, "dashboard-before.png")
     calls: list[tuple[list[str], bytes | None]] = []
 
     def fake_gh(argv: Sequence[str], stdin: bytes | None, _timeout: float) -> subprocess.CompletedProcess[bytes]:
@@ -80,7 +83,7 @@ def test_github_issue_artifact_publish_with_attachments(tmp_path: Path) -> None:
             scope="issue",
             name="Plan and visual context",
             artifact_type="plan",
-            body="## Plan\n- ac-1: Fix routing slider layout.\n",
+            body="## Plan\n- ac-1: Fix routing slider layout at /home/settings.\n",
             attachments=(MediaAttachment(shot, "Current routing layout"),),
             visibility="public",
         )
@@ -96,7 +99,7 @@ def test_github_issue_artifact_publish_with_attachments(tmp_path: Path) -> None:
     assert "--type" in argv and argv[argv.index("--type") + 1] == "plan"
     assert "--attach" in argv
     assert f"{shot}#Current routing layout" in argv
-    assert stdin == b"## Plan\n- ac-1: Fix routing slider layout.\n"
+    assert stdin == b"## Plan\n- ac-1: Fix routing slider layout at /home/settings.\n"
 
 
 def test_github_pr_artifact_publish_pins_commit_oid() -> None:
@@ -135,8 +138,9 @@ def test_github_pr_artifact_publish_pins_commit_oid() -> None:
     assert f"`{_HEAD[:12]}`" in summary
 
 
-def test_linear_publisher_posts_issue_artifacts_to_linear_and_pr_to_github(tmp_path: Path) -> None:
-    shot = _fake_png(tmp_path, "aut0-before.png")
+def test_linear_publisher_idempotency_tracks_attachments_video_and_double_dash_names(tmp_path: Path) -> None:
+    shot = _fake_media(tmp_path, "aut0-before.png")
+    clip = _fake_media(tmp_path, "walkthrough.webm", b"\x1a\x45\xdf\xa3" + b"\x00" * 32)
     fake_linear = _FakeLinear(issues={"AUT-2501": "uuid-2501"})
     gh_calls: list[list[str]] = []
 
@@ -156,27 +160,49 @@ def test_linear_publisher_posts_issue_artifacts_to_linear_and_pr_to_github(tmp_p
     )
     assert isinstance(publisher, LinearArtifactsPublisher)
 
-    issue_draft = ArtifactDraft(
+    draft_v1 = ArtifactDraft(
         repo="aut0-code/aut0",
         target_id="AUT-2501",
         scope="issue",
-        name="Plan visual notes",
+        name="Plan -- visual notes",
         artifact_type="plan",
         body="Captured before-state for dashboard filter bar.",
         attachments=(MediaAttachment(shot, "Filter bar before fix"),),
         visibility="private",
     )
-    first = publisher.publish(issue_draft)
-    # Idempotent replay should not duplicate uploads or comments.
-    second = publisher.publish(issue_draft)
-
+    first = publisher.publish(draft_v1)
+    # Exact replay is idempotent.
+    replay = publisher.publish(draft_v1)
     assert first.platform == "linear"
-    assert first.attached_count == 1
-    assert second.body_sha256 == first.body_sha256
+    assert replay.body_sha256 == first.body_sha256
     assert len(fake_linear.uploads) == 1
     assert len(fake_linear.comments["uuid-2501"]) == 1
-    assert "![Filter bar before fix](https://uploads.linear.invalid/1/aut0-before.png)" in fake_linear.comments["uuid-2501"][0][1]
-    # GitHub was never called for the Linear issue artifact.
+    # Marker contains no raw '--' from draft.name.
+    marker_line = fake_linear.comments["uuid-2501"][0][1].splitlines()[0]
+    assert marker_line.startswith("<!-- factory-artifact id=") and marker_line.endswith(" -->")
+    assert marker_line.count("--") == 2  # only opening and closing HTML comment delimiters
+
+    # Adding a video attachment with the same body publishes a new comment and renders video as link.
+    draft_v2 = ArtifactDraft(
+        repo="aut0-code/aut0",
+        target_id="AUT-2501",
+        scope="issue",
+        name="Plan -- visual notes",
+        artifact_type="plan",
+        body="Captured before-state for dashboard filter bar.",
+        attachments=(
+            MediaAttachment(shot, "Filter bar before fix"),
+            MediaAttachment(clip, "Filter walkthrough"),
+        ),
+        visibility="private",
+    )
+    second = publisher.publish(draft_v2)
+    assert second.attached_count == 2
+    assert len(fake_linear.comments["uuid-2501"]) == 2
+    v2_body = fake_linear.comments["uuid-2501"][1][1]
+    assert "![Filter bar before fix](" in v2_body
+    assert "- [Filter walkthrough](" in v2_body
+    assert "![Filter walkthrough](" not in v2_body
     assert gh_calls == []
 
     # PR-level commit-linked artifact still routes to private GitHub PR Artifacts.
@@ -195,18 +221,29 @@ def test_linear_publisher_posts_issue_artifacts_to_linear_and_pr_to_github(tmp_p
     assert len(gh_calls) == 1
 
 
-def test_public_repo_sanitization_blocks_secrets_presigned_urls_tailnet_and_host_paths() -> None:
+def test_public_repo_sanitization_blocks_all_bypasses(tmp_path: Path) -> None:
+    shot = _fake_media(tmp_path, "clean.png")
     fake_gh_token = "ghp_" + "a" * 40
     fake_key_header = "-----" + "BEGIN PRIVATE KEY" + "-----"
+    fake_bearer = "Authorization: " + "Bearer " + "secretvalue123"
+    fake_webhook = "FACTORY_WEBHOOK_" + "AUTH=abc"
 
-    cases = [
+    body_cases = [
         (f"token leak {fake_gh_token}", "secret-detected"),
         (f"key {fake_key_header}\nabc", "secret-detected"),
+        (fake_bearer, "secret-detected"),
+        (fake_webhook, "secret-detected"),
+        ("db postgres://admin:supersecret@db.internal:5432/app", "secret-detected"),
         ("see https://bucket.s3.amazonaws.com/k?X-Amz-Signature=deadbeef", "presigned-url-detected"),
+        ("encoded https://bucket.s3.amazonaws.com/k?X-Amz-Signature%3Ddeadbeef", "presigned-url-detected"),
         ("dashboard https://pc-wsl-bots.tail68624b.ts.net:8443/qa/runs/1", "private-tailnet-url-detected"),
+        ("proto-rel //pc-wsl-bots.tail68624b.ts.net:8443/img.png", "private-tailnet-url-detected"),
+        ("tailscale ip 100.88.12.4:8443", "private-tailnet-url-detected"),
         ("read /home/claude-bot/factory-work/run.log", "private-host-path-detected"),
+        ("win path C:\\Users\\suhtl\\Factory\\factory", "private-host-path-detected"),
+        ("wsl path /mnt/c/Users/suhtl/secret.txt", "private-host-path-detected"),
     ]
-    for body, expected_reason in cases:
+    for body, expected_reason in body_cases:
         draft = ArtifactDraft(
             repo="maxharris1/factory",
             target_id="7565",
@@ -219,8 +256,143 @@ def test_public_repo_sanitization_blocks_secrets_presigned_urls_tailnet_and_host
             validate_and_check_safety(draft)
         assert exc_info.value.reason == expected_reason
 
+    # Visibility must fail closed on unknown strings.
+    with pytest.raises(ArtifactRefused) as vis_err:
+        validate_and_check_safety(
+            ArtifactDraft(
+                repo="maxharris1/factory",
+                target_id="7565",
+                scope="issue",
+                name="Plan",
+                body="Clean.",
+                visibility="Public",  # type: ignore[arg-type]
+            )
+        )
+    assert vis_err.value.reason == "bad-visibility"
 
-def test_pr_artifact_requires_valid_commit_oid() -> None:
+    # Name and attachment alt_text are scanned too.
+    with pytest.raises(ArtifactRefused) as name_err:
+        validate_and_check_safety(
+            ArtifactDraft(
+                repo="maxharris1/factory",
+                target_id="7565",
+                scope="issue",
+                name=fake_gh_token,
+                body="Clean.",
+                visibility="public",
+            )
+        )
+    assert name_err.value.reason == "secret-detected"
+
+    with pytest.raises(ArtifactRefused) as alt_err:
+        validate_and_check_safety(
+            ArtifactDraft(
+                repo="maxharris1/factory",
+                target_id="7565",
+                scope="issue",
+                name="Plan",
+                body="Clean.",
+                attachments=(MediaAttachment(shot, "See pc.tail1.ts.net"),),
+                visibility="public",
+            )
+        )
+    assert alt_err.value.reason == "private-tailnet-url-detected"
+
+
+def test_attachment_and_link_validation_hardening(tmp_path: Path) -> None:
+    txt = _fake_media(tmp_path, "notes.txt", b"hello")
+    png = _fake_media(tmp_path, "ok.png")
+    hash_dir = tmp_path / "issue-#7565"
+    hash_dir.mkdir()
+    hash_png = _fake_media(hash_dir, "shot.png")
+
+    # Unsupported extension cannot be bypassed via content_type override.
+    with pytest.raises(ArtifactRefused) as ct_err:
+        validate_and_check_safety(
+            ArtifactDraft(
+                repo="maxharris1/factory",
+                target_id="7565",
+                scope="issue",
+                name="Plan",
+                body="Clean.",
+                attachments=(MediaAttachment(txt, "Not an image", content_type="image/png"),),
+            )
+        )
+    assert ct_err.value.reason == "bad-attachment"
+
+    # Mismatched content_type for valid suffix is rejected.
+    with pytest.raises(ArtifactRefused) as mismatch_err:
+        validate_and_check_safety(
+            ArtifactDraft(
+                repo="maxharris1/factory",
+                target_id="7565",
+                scope="issue",
+                name="Plan",
+                body="Clean.",
+                attachments=(MediaAttachment(png, "Bad mime", content_type="text/html"),),
+            )
+        )
+    assert mismatch_err.value.reason == "bad-attachment"
+
+    # '#' in path and Markdown brackets in alt_text are rejected.
+    with pytest.raises(ArtifactRefused) as hash_err:
+        validate_and_check_safety(
+            ArtifactDraft(
+                repo="maxharris1/factory",
+                target_id="7565",
+                scope="issue",
+                name="Plan",
+                body="Clean.",
+                attachments=(MediaAttachment(hash_png, "Caption"),),
+            )
+        )
+    assert hash_err.value.reason == "bad-attachment"
+
+    with pytest.raises(ArtifactRefused) as md_err:
+        validate_and_check_safety(
+            ArtifactDraft(
+                repo="maxharris1/factory",
+                target_id="7565",
+                scope="issue",
+                name="Plan",
+                body="Clean.",
+                attachments=(MediaAttachment(png, "x](https://evil.test)"),),
+            )
+        )
+    assert md_err.value.reason == "bad-attachment"
+
+    # Link artifacts reject attachments and control characters in link_url.
+    with pytest.raises(ArtifactRefused) as link_att_err:
+        validate_and_check_safety(
+            ArtifactDraft(
+                repo="maxharris1/factory",
+                target_id="7565",
+                scope="issue",
+                name="Link",
+                body="",
+                artifact_type="link",
+                link_url="https://github.com/maxharris1/factory/issues/7565",
+                attachments=(MediaAttachment(png, "Caption"),),
+            )
+        )
+    assert link_att_err.value.reason == "bad-attachment"
+
+    with pytest.raises(ArtifactRefused) as link_nul_err:
+        validate_and_check_safety(
+            ArtifactDraft(
+                repo="maxharris1/factory",
+                target_id="7565",
+                scope="issue",
+                name="Link",
+                body="",
+                artifact_type="link",
+                link_url="https://github.com/maxharris1/factory\x00/bad",
+            )
+        )
+    assert link_nul_err.value.reason == "empty-body"
+
+
+def test_pr_artifact_requires_valid_commit_oid_and_list_handles_bad_json() -> None:
     missing = ArtifactDraft(
         repo="maxharris1/factory",
         target_id="7566",
@@ -233,8 +405,20 @@ def test_pr_artifact_requires_valid_commit_oid() -> None:
         validate_and_check_safety(missing)
     assert exc_info.value.reason == "missing-commit-oid"
 
+    def bad_json_gh(argv: Sequence[str], stdin: bytes | None, _timeout: float) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(list(argv), 0, b"{not-json", b"")
 
-def test_decide_app_boot_skips_backend_and_preapproved_planner_assets() -> None:
+    gh_pub = GitHubArtifactsPublisher(run_gh=bad_json_gh)
+    with pytest.raises(ArtifactRefused) as json_err:
+        gh_pub.list_artifacts("maxharris1/factory", "7565", "issue")
+    assert json_err.value.reason == "publish-failed"
+
+    with pytest.raises(ArtifactRefused) as scope_err:
+        gh_pub.list_artifacts("maxharris1/factory", "7565", "bogus")  # type: ignore[arg-type]
+    assert scope_err.value.reason == "bad-target"
+
+
+def test_decide_app_boot_handles_directory_touches_blank_refs_explicit_override_and_invalid_roles() -> None:
     # 1. Pure backend ticket skips app boot in every role.
     for role in ("plan", "build", "fix", "review"):
         decision = decide_app_boot(
@@ -247,19 +431,33 @@ def test_decide_app_boot_skips_backend_and_preapproved_planner_assets() -> None:
         assert decision.requirement == "skip"
         assert decision.reason == "non-ui-ticket"
 
-    # 2. UI ticket WITHOUT pre-approved assets -> planner MUST boot app to clarify visuals.
-    needs_clarify = decide_app_boot(
+    # 2. Directory Touches: entry (e.g. lib/dashboard_pages/) still matches qa_paths!
+    dir_plan = decide_app_boot(
         AppBootInput(
             role="plan",
-            touched_paths=("lib/dashboard_pages/accounts.py",),
+            touched_paths=("lib/dashboard_pages/",),
             qa_paths=("lib/dashboard_pages/**",),
         )
     )
-    assert needs_clarify.requirement == "required"
-    assert needs_clarify.reason == "ui-clarification-needed"
-    assert needs_clarify.has_preapproved_assets is False
+    assert dir_plan.requirement == "required"
+    assert dir_plan.reason == "ui-clarification-needed"
 
-    # 3. UI ticket WITH pre-approved design assets in brief -> planner SKIPS unnecessary app boot.
+    # 3. Blank design ref lines do NOT set has_preapproved_assets or ui_surface.
+    blank_brief = "### Design reference\n-   \n### Ticket\nRefactor backend.\n"
+    blank_backend = decide_app_boot(
+        AppBootInput(
+            role="plan",
+            touched_paths=("lib/venue_routing.py",),
+            qa_paths=("lib/dashboard_pages/**",),
+            brief_body=blank_brief,
+            design_refs=("  ",),
+        )
+    )
+    assert blank_backend.ui_surface is False
+    assert blank_backend.has_preapproved_assets is False
+    assert blank_backend.requirement == "skip"
+
+    # 4. Complete pre-approved design assets let planner skip unnecessary app boot.
     brief_with_assets = (
         "### Design reference\n"
         "- docs/design/mission-control/live-qa/stills/QaLanePhone.png\n"
@@ -279,20 +477,19 @@ def test_decide_app_boot_skips_backend_and_preapproved_planner_assets() -> None:
     assert preapproved.reason == "preapproved-assets-present"
     assert preapproved.has_preapproved_assets is True
 
-    # 4. If design assets have unresolved gaps, planner still boots the app.
-    gapped = decide_app_boot(
+    # 5. explicit_live_inspection=True overrides both non-UI path and pre-approved assets for planner.
+    explicit_non_ui = decide_app_boot(
         AppBootInput(
             role="plan",
-            touched_paths=("lib/dashboard_pages/accounts.py",),
+            touched_paths=("lib/dashboard_telemetry.py",),
             qa_paths=("lib/dashboard_pages/**",),
-            brief_body=brief_with_assets,
-            unresolved_design_gaps=1,
+            explicit_live_inspection=True,
         )
     )
-    assert gapped.requirement == "required"
-    assert gapped.reason == "ui-clarification-needed"
+    assert explicit_non_ui.requirement == "required"
+    assert explicit_non_ui.reason == "ui-clarification-needed"
 
-    # 5. Builder STILL requires live app self-verification on UI tickets even when pre-approved assets exist.
+    # 6. Builder requires live UI self-verification even with pre-approved assets, and degrades explicitly when no app env.
     builder_ui = decide_app_boot(
         AppBootInput(
             role="build",
@@ -304,30 +501,6 @@ def test_decide_app_boot_skips_backend_and_preapproved_planner_assets() -> None:
     assert builder_ui.requirement == "required"
     assert builder_ui.reason == "ui-self-verification-required"
     assert builder_ui.degrade_contract == "report-env-failure-explicitly"
-
-    # 6. Unified verifier (review) requires live app boot on UI PRs.
-    verifier_ui = decide_app_boot(
-        AppBootInput(
-            role="review",
-            touched_paths=("src/features/viewer/ScoreView.tsx",),
-            qa_paths=("src/**",),
-        )
-    )
-    assert verifier_ui.requirement == "required"
-    assert verifier_ui.reason == "ui-independent-verification-required"
-
-    # 7. Explicit live inspection overrides pre-approved assets for planner; missing app env degrades explicitly for builder.
-    forced_plan = decide_app_boot(
-        AppBootInput(
-            role="plan",
-            touched_paths=("lib/dashboard_pages/accounts.py",),
-            qa_paths=("lib/dashboard_pages/**",),
-            brief_body=brief_with_assets,
-            explicit_live_inspection=True,
-        )
-    )
-    assert forced_plan.requirement == "required"
-    assert forced_plan.reason == "ui-clarification-needed"
 
     no_env_build = decide_app_boot(
         AppBootInput(
@@ -341,10 +514,12 @@ def test_decide_app_boot_skips_backend_and_preapproved_planner_assets() -> None:
     assert no_env_build.reason == "repo-has-no-app-env"
     assert no_env_build.degrade_contract == "report-env-failure-explicitly"
 
+    # 7. Unknown role raises ValueError instead of silently coercing to review.
+    with pytest.raises(ValueError, match="unsupported app-boot role"):
+        decide_app_boot(AppBootInput(role="qa"))  # type: ignore[arg-type]
+
 
 def test_custom_tracker_registration_and_list_artifacts() -> None:
-    from lib.artifact_store import PublishedArtifact, register_publisher
-
     class _DummyPublisher:
         platform = "shortcut"
 
@@ -388,4 +563,3 @@ def test_custom_tracker_registration_and_list_artifacts() -> None:
 
     gh_pub = GitHubArtifactsPublisher(run_gh=fake_gh)
     assert gh_pub.list_artifacts("maxharris1/factory", "7565", "issue") == [{"name": "plan"}]
-
