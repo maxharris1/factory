@@ -1052,6 +1052,23 @@ def create_for_worker(
     )
 
 
+def for_host_factory(
+    personal_cli: PersonalCliSource,
+) -> Callable[[object, AccountStateReader | None], CursorCloudRunner]:
+    """Return a ``_FOR_HOST`` builder bound to ``personal_cli`` without registering or enabling anything."""
+    from lib.qa_runners.grok_cli import PersonalCliSource as _PersonalCliSource
+
+    if type(personal_cli) is not _PersonalCliSource:
+        raise LaunchFailed("grok-transport-config")
+
+    def for_host(_machines: object, account_states: AccountStateReader | None = None) -> CursorCloudRunner:
+        if account_states is not None and not callable(account_states):
+            raise LaunchFailed("grok-transport-config")
+        return create_for_worker(account_states, personal_cli=personal_cli)
+
+    return for_host
+
+
 def _for_host(_machines: object, account_states: AccountStateReader | None = None) -> CursorCloudRunner:
     return create_for_worker(account_states)
 
