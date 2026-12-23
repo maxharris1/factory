@@ -18,8 +18,9 @@ from lib.qa_runners import Lane
 from lib.qa_runners.grok_cli import (
     FIRST_MISSING_PROOF_ORDER, LaunchPreparation, ProductionOptIn, ProductionProofBundle, ProofBundleVerdict,
     ReadinessDecision, TransportRefused,
-    evaluate_production_readiness, plan_production_launch, verify_proof_bundle,
+    evaluate_production_readiness, plan_production_launch, monitor_evidence_issue, verify_proof_bundle,
 )
+from lib.qa_runners.grok_cli_accounts import SelectedScope
 from lib.qa_runners.grok_cli_contract import (
     AbsenceDecision, ContractDecision, HelpFixtures, WorkerRuntimeProofs, consume_contract_decision,
 )
@@ -238,21 +239,9 @@ def check_control_record(
     return None if verdict.first_missing_proof is None else _refuse("control-proof-refused", verdict)
 
 
-def verify_control(
-    control: object,
-    authority: object,
-    contract_decision: object,
-    *,
-    approval_policy_id: object,
-    now: object,
-    max_age_seconds: object = DEFAULT_MAX_AGE_SECONDS,
-) -> ControlVerification:
-    """Verify an authorized control on its own revision. It never sends, launches or registers anything."""
-    issue = _record_issue(control, contract_decision, approval_policy_id, now, max_age_seconds)
-    if issue is not None:
-        return issue
-    assert isinstance(control, ControlRecord) and isinstance(now, (float, int))
-
+def _authorization(
+    control: ControlRecord, authority: object, now: int | float
+) -> ControlAuthorization | ControlVerification:
     qualification_id = control.qualification_id
     try:
         auth = getattr(authority, "authorization_for")(qualification_id)
@@ -269,6 +258,52 @@ def verify_control(
     if not auth.issued_at <= now < auth.expires_at:
         return _refuse("qualification-expired")
 
+    return auth
+
+
+def monitor_control_matches(
+    revision: RevisionControl, opt: ProductionOptIn, plan: LaunchPlan, scope: SelectedScope, now: float
+) -> bool:
+    """Only reuse a monitor-specific control with a matching current subscription and environment."""
+    control = revision.record
+    if type(control) is not ControlRecord or type(control.launch_plan) is not LaunchPlan:
+        return False
+    auth = _authorization(control, revision.authority, now)
+    if not isinstance(auth, ControlAuthorization) or type(control.bundle) is not ProductionProofBundle:
+        return False
+    if not _binds(auth, revision.approval_policy_id, control.launch_plan, control.bundle):
+        return False
+    return (
+        revision.approval_policy_id == "grok-monitor-only-v1"
+        and plan.lane.lane_id not in (auth.control_attempt_id, control.launch_plan.lane.lane_id)
+        and plan.lane.repo == auth.repo and plan.lane.base_ref == control.launch_plan.lane.base_ref
+        and plan.environment_fingerprint == auth.environment_fingerprint
+        and plan.account == auth.account and scope.login_digest == auth.login_digest
+        and scope.subscription_scope_digest == auth.subscription_scope_digest
+        and opt.cli_version == auth.cli_version and help_digest(opt.help_fixtures) == auth.help_digest
+        and plan.lane.model == auth.model and tuple(sorted(plan.lane.model_params)) == auth.model_params
+        and monitor_evidence_issue(control.bundle, control.launch_plan, now, opt.max_age_seconds) is None
+    )
+
+
+def verify_control(
+    control: object,
+    authority: object,
+    contract_decision: object,
+    *,
+    approval_policy_id: object,
+    now: object,
+    max_age_seconds: object = DEFAULT_MAX_AGE_SECONDS,
+) -> ControlVerification:
+    """Verify an authorized control on its own revision. It never sends, launches or registers anything."""
+    issue = _record_issue(control, contract_decision, approval_policy_id, now, max_age_seconds)
+    if issue is not None:
+        return issue
+    assert isinstance(control, ControlRecord) and isinstance(now, (float, int))
+
+    auth = _authorization(control, authority, now)
+    if isinstance(auth, ControlVerification):
+        return auth
     verdict = verify_proof_bundle(
         control.bundle, control.launch_plan, contract_decision, now=now, max_age_seconds=max_age_seconds
     )

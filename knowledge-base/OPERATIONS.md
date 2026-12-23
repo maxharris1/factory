@@ -866,3 +866,11 @@ expiry, supersession and project identity with the [knowledge store](../docs/arc
 Promote a durable lesson only after independent confirmation and appropriate review.
 Add a regression test where possible, then update the relevant guide page when the
 contract changes.
+
+### Cursor monitor-only operation
+
+The [monitor-only runbook](../docs/qa-cursor-monitor.md) covers the separate
+trusted-host opt-in for the personal 2.0.25 CLI. A stop request keeps the
+single Cursor slot occupied until a bound remote finish. The
+[worker tests](../tests/test_qa_grok_monitor.py) cover rollback, lost replies,
+private delivery and cancellation across a restart.

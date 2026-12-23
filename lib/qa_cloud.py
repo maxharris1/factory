@@ -2100,6 +2100,14 @@ class QaWorker:
         )
 
     def tick(self) -> None:
+        monitor = getattr(self.runners.get("cursor-cloud"), "poll_monitor", None)
+        if callable(monitor):
+            try:
+                notice = monitor()
+                if notice:
+                    self.log(f"qa cursor monitor: {notice}")
+            except Exception:
+                self.log("qa cursor monitor: terminal state unconfirmed, check hosted history")
         self._reconcile_terminal_telemetry()
         self._recycle()
         try:
@@ -2352,7 +2360,7 @@ class QaWorker:
                 continue
             with self.queue.connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
-                if _open_count(connection, runner) >= self.max_cloud_lanes:
+                if self._monitor_busy(runner) or _open_count(connection, runner) >= self.max_cloud_lanes:
                     waiting[runner] += 1
                     _restart_wait(connection, job.id, now)
                 elif not self.place(connection, job.id, job.request.repo):
@@ -2608,6 +2616,8 @@ class QaWorker:
         replayed = row.launch_called_at is not None
         recovered = replayed and runner != LOCAL_DOCKER_RUNNER
         may_have_sent = recovered and runner != GEMINI_TRIAL_RUNNER
+        if not first and not replayed and self._monitor_busy(runner):
+            return "deferred"
         with self.queue.connect() as connection:
             if self._yields(connection, job.id, runner, plan.qa, self.queue.now(), plan.detail.assignment) is not None:
                 return "deferred"
@@ -2822,12 +2832,20 @@ class QaWorker:
                 )
         return "launched"
 
+    def _monitor_busy(self, runner: str) -> bool:
+        if runner != CURSOR_CLOUD_RUNNER:
+            return False
+        probe = getattr(self.runners.get(runner), "monitor_busy", None)
+        return callable(probe) and probe() is True
+
     def _pre_launch_unusable(
         self, connection: sqlite3.Connection, job: Job, plan: RunPlan, runner: str, now: float, *,
         spent: frozenset[str],
     ) -> tuple[MoveReason | None, _Refusal | None]:
         """A refusal an earlier launch recorded this cycle must stop later launches: every claimable job
         is reserved before any launches."""
+        if self._monitor_busy(runner):
+            return "capacity", _Refusal("capacity")
         assignment = plan.detail.assignment
         if assignment is not None:
             if not self._configured(plan.qa, runner, assignment):
@@ -5117,7 +5135,7 @@ class QaWorker:
             return _Refusal("paused", RequeueGate(scope="account", until=None))
         if recipient is not None and self._behind_queued(connection, job.id, recipient, now):
             return _Refusal("shared-account-limit", RequeueGate(scope="account", until=None))
-        if _open_count(connection, runner) >= self.max_cloud_lanes:
+        if self._monitor_busy(runner) or _open_count(connection, runner) >= self.max_cloud_lanes:
             return _Refusal("capacity")
         return None
 
@@ -5209,7 +5227,7 @@ class QaWorker:
         recipient = self.shares_usage_with.get(runner)
         if recipient is not None and self._behind_queued(connection, job.id, recipient, now):
             return "shared-account-limit"
-        if _open_count(connection, runner) >= (1 if self._is_trial(runner) else self.max_cloud_lanes):
+        if self._monitor_busy(runner) or _open_count(connection, runner) >= (1 if self._is_trial(runner) else self.max_cloud_lanes):
             return "capacity"
         return None
 

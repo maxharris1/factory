@@ -370,6 +370,20 @@ def build_send(plan: object, config: object, *, now: object, stdin_flag: bool = 
     )
 
 
+def run_monitor_command(
+    command: SendCommand, config: GrokCliSendConfig, *, plan: LaunchPlan | None = None, now: object = None
+) -> bytes:
+    """Use the same process group, private pipes and limits for direct CLI monitor calls."""
+    if command.argv[1:3] == ("cloud", "send"):
+        if plan is None:
+            raise _fail("invalid-plan")
+        _check_new_send(plan, now)
+    result, raw = _run_bounded(command.argv, command.cwd, command.env, command.stdin, config)
+    if result != "ok":
+        raise _fail(result)
+    return raw
+
+
 def _run_bounded(
     argv: tuple[str, ...], cwd: str, env: Mapping[str, str], stdin: bytes, config: GrokCliSendConfig
 ) -> tuple[str, bytes]:

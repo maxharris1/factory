@@ -728,7 +728,7 @@ def plan(
     request: PinRequest,
     proof: Mapping[str, object] | None,
     target: LaunchTarget,
-    now: int,
+    now: int | float,
     checkout: CheckoutSpec | None = None,
     profile: ChildProfile | None = None,
     environ: Mapping[str, str] | None = None,
