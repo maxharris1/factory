@@ -130,8 +130,8 @@ _PRESIGNED_PARAM_RE = re.compile(
     r"[?&#](?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|"
     r"X-Goog-Signature|X-Goog-Credential|AWSAccessKeyId|sig|signature|access_token|token)="
     r"|\b(?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|"
-    r"X-Goog-Signature|X-Goog-Credential|AWSAccessKeyId)\s*[:=]\s*[^\s\"'`]+"
-    r"|\bpolicy\s*=\s*eyJ[A-Za-z0-9+/_-]{32,}=*"
+    r"X-Goog-Signature|X-Goog-Credential|AWSAccessKeyId)[\"']?\s*[:=]\s*[\"']?[^\s\"'`]+"
+    r"|\bpolicy[\"']?\s*[:=]\s*[\"']?eyJ[A-Za-z0-9+/_-]{32,}=*"
     r")",
     re.IGNORECASE,
 )

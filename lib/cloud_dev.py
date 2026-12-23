@@ -820,7 +820,9 @@ class CloudJobWorker:
         self._cleanup_prefix(job.request.repo, prefix)
         return "done"
 
-    def _reconcile_launching(self, run: sqlite3.Row, job: Job, runner: Runner, now: float) -> bool:
+    def _reconcile_launching(
+        self, run: sqlite3.Row, job: Job, runner: Runner, now: float
+    ) -> Literal["recovered", "retry", "failed"]:
         """Recover a pre-launch row left behind by a worker crash between claim and launch."""
         recover_fn = getattr(runner, "recover", None)
         recovered = None
@@ -837,17 +839,17 @@ class CloudJobWorker:
                 recovered = recover_fn(lane)
             except Exception as exc:
                 self.log(f"cloud-dev {job.id[:8]}: recover error: {type(exc).__name__}: {exc}")
-                return False
+                return "retry"
         if recovered is not None:
             self._mark_launched(job.id, agent_id=recovered.agent_id, agent_url=recovered.url, now=now)
-            return True
+            return "recovered"
         self._fail_job(
             job,
             now=now,
             reason="orphaned pre-launch cloud dev run could not be recovered",
             prefix=str(run["artifact_prefix"]),
         )
-        return False
+        return "failed"
 
     def _poll_active(
         self, now: float
@@ -877,20 +879,27 @@ class CloudJobWorker:
                 )
                 failed.append(job_id)
                 continue
-            if run["state"] == "launching":
-                if self._reconcile_launching(run, job, runner, now):
-                    heartbeated.append(job_id)
-                else:
-                    failed.append(job_id)
-                continue
             started_at = epoch.cell(run["started_at"]) or now
             if now - started_at >= job.request.timeout_seconds:
-                try:
-                    runner.stop(agent_id)
-                except Exception:
-                    pass
+                if agent_id:
+                    try:
+                        runner.stop(agent_id)
+                    except Exception:
+                        pass
                 self._fail_job(job, now=now, reason="cloud dev job timed out", prefix=prefix)
                 failed.append(job_id)
+                continue
+            if run["state"] == "launching":
+                rec_state = self._reconcile_launching(run, job, runner, now)
+                if rec_state == "recovered":
+                    try:
+                        self.queue.heartbeat(job.id, owner=job.request.recipient)
+                    except QueueError as exc:
+                        self.log(f"cloud-dev {job_id[:8]}: heartbeat skipped: {exc}")
+                    else:
+                        heartbeated.append(job_id)
+                elif rec_state == "failed":
+                    failed.append(job_id)
                 continue
             try:
                 status = runner.status(agent_id)

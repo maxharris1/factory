@@ -467,19 +467,24 @@ def test_public_sanitization_blocks_sigv4_post_form_fields_and_secrets(tmp_path:
     assert poster.comments == []
     assert prefix in storage.deleted_prefixes
 
-    # Also verify base64 SigV4 policy= form field is refused directly by artifact_store.
+    # Also verify raw and JSON-quoted SigV4 fields are refused directly by artifact_store.
     policy_val = "eyJleHBpcmF0aW9uIjoiMjAyNi0xMi0yM1QwNjowMDowMFoiLCJjb25kaXRpb25zIjpbXX0="
-    with pytest.raises(artifact_store.ArtifactRefused, match="presigned-url-detected"):
-        artifact_store.validate_and_check_safety(
-            artifact_store.ArtifactDraft(
-                repo="maxharris1/factory",
-                target_id="7565",
-                scope="issue",
-                name="test",
-                body=f"curl -F policy={policy_val}",
-                visibility="public",
+    for bad_body in (
+        f"curl -F policy={policy_val}",
+        json.dumps({"x-amz-signature": "ab" * 32}),
+        json.dumps({"policy": policy_val}),
+    ):
+        with pytest.raises(artifact_store.ArtifactRefused, match="presigned-url-detected"):
+            artifact_store.validate_and_check_safety(
+                artifact_store.ArtifactDraft(
+                    repo="maxharris1/factory",
+                    target_id="7565",
+                    scope="issue",
+                    name="test",
+                    body=bad_body,
+                    visibility="public",
+                )
             )
-        )
 
 
 def test_extract_artifacts_safely_blocks_dot_slash_traversal_collisions_colons_and_bombs(
@@ -638,6 +643,14 @@ def test_cloud_worker_bundle_order_crash_recovery_backoff_persistence_and_empty_
             (crash_job.id,),
         )
         conn.commit()
+    # Transient recover() error retries without falsely failing, then recovers + heartbeats.
+    orig_recover = runner.recover
+    runner.recover = lambda _lane: (_ for _ in ()).throw(RuntimeError("transient api 502"))
+    t_retry = worker.tick()
+    assert t_retry.failed == () and t_retry.heartbeated == ()
+    runner.recover = orig_recover
+
+    now[0] = 150.0
     runner.recovered = Launched(agent_id="agent-recovered", url="https://claude.ai/code/recovered")
     runner.statuses["agent-recovered"] = "running"
     assert worker.tick().heartbeated == (crash_job.id,)
@@ -645,7 +658,44 @@ def test_cloud_worker_bundle_order_crash_recovery_backoff_persistence_and_empty_
         rec_row = conn.execute(
             "SELECT state, agent_id FROM cloud_dev_runs WHERE job_id = ?", (crash_job.id,)
         ).fetchone()
+        hb_row = conn.execute(
+            "SELECT last_activity_at FROM jobs WHERE id = ?", (crash_job.id,)
+        ).fetchone()
     assert (rec_row["state"], rec_row["agent_id"]) == ("launched", "agent-recovered")
+    assert float(hb_row["last_activity_at"]) == 150.0
+
+    # A stuck 'launching' row whose recover() keeps failing STILL enforces job timeout.
+    stuck_job = queue.enqueue(
+        JobRequest(
+            repo="maxharris1/factory",
+            ticket_id="75660",
+            action="plan",
+            recipient="claude",
+            source_comment_id="c-stuck-launch",
+            timeout_seconds=30,
+            detail=json.dumps({"action": "plan", "venue": {"venue": "cloud", "reason": "weighted-draw-cloud"}}),
+        ),
+        dedupe_key="cld-stuck-launch",
+    )
+    assert queue.claim("claude", venue="cloud") is not None
+    with queue.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO cloud_dev_runs (
+                job_id, repo, ticket_id, action, recipient, runner, environment,
+                lane_id, base_ref, agent_id, agent_url, state, artifact_prefix,
+                started_at, updated_at
+            ) VALUES (?, 'maxharris1/factory', '75660', 'plan', 'claude', 'claude-cloud',
+                      'factory-qa', 'dev-stuck', 'main', '', '', 'launching', 'dev/factory/stuck/', 150.0, 150.0)
+            """,
+            (stuck_job.id,),
+        )
+        conn.commit()
+    runner.recover = lambda _lane: (_ for _ in ()).throw(RuntimeError("still 502"))
+    now[0] = 190.0
+    t_to = worker.tick()
+    assert stuck_job.id in t_to.failed
+    runner.recover = orig_recover
 
     # P1 #10: UsageLimit backoff persists in SQLite across a new CloudJobWorker instance.
     now[0] = 200.0
@@ -776,7 +826,7 @@ def test_commands_cloud_dev_lookup_storage_and_tracker_poster() -> None:
         handoff_comment_id=None,
     )
     assert poster.post_comment(gh_job, "body", marker="<!-- m1 -->") == "777"
-    assert gh_calls == [("maxharris1/factory", 7565, "body", "<!-- m1 -->")]
+    assert gh_calls == [("maxharris1/factory", 7565, "body\n\n<!-- m1 -->\n", "<!-- m1 -->")]
 
     lin_job = Job(
         id="lin1",

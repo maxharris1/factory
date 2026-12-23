@@ -49,6 +49,7 @@ class _TrackerCommentPoster:
     def post_comment(self, job: Job, body: str, *, marker: str) -> str:
         tracker = self._tracker_for(job.request.repo)
         pr_target = cloud_dev.pr_target_from_job(job)
+        full_body = f"{body.rstrip()}\n\n{marker}\n" if marker not in body else body
         if tracker == "linear" and pr_target is None:
             if self._linear is None:
                 raise RuntimeError(
@@ -58,7 +59,6 @@ class _TrackerCommentPoster:
             existing = self._linear.find_comment(issue_uuid, marker)
             if existing is not None:
                 return str(existing)
-            full_body = f"{body.rstrip()}\n\n{marker}\n" if marker not in body else body
             return str(self._linear.comment(issue_uuid, full_body))
 
         actions = self._github_actions.get(job.request.repo.lower())
@@ -71,7 +71,7 @@ class _TrackerCommentPoster:
             )
         return str(
             actions.post_issue_comment_once(  # type: ignore[attr-defined]
-                job.request.repo, int(target_str), body, marker
+                job.request.repo, int(target_str), full_body, marker
             )
         )
 
