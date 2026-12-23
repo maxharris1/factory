@@ -238,6 +238,10 @@ failure points. A failed file sync or replacement leaves the previous bytes
 intact. If the directory sync fails after replacement, the new bytes are
 visible but may not survive a crash.
 
+The [send probe](../lib/qa_runners/grok_cli_send.py) recognizes the 2.0.25
+model option independently of private input. The [probe test](../tests/test_qa_grok_cli_send.py)
+checks that a text-only message option still refuses a private assignment.
+
 For a known 2.0.25 attempt, the [read-only observer](../lib/qa_runners/grok_cli_observer.py)
 checks the worker profile and independent launch binding against the saved run.
 Supply the original [measured directory identities](../lib/qa_runners/grok_cli_accounts.py)
