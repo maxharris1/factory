@@ -492,6 +492,39 @@ def test_cloud_worker_build_e2e_ui_self_verify_degraded_env_and_aut0_pr_routing(
     # Verify nothing was pushed when required UI self-verification manifest was omitted!
     assert _git(["branch", "--list", "factory/issue-7600"], origin) == ""
 
+    # 1b. UI build job with summary-only manifest (zero visual attachments) MUST also fail closed BEFORE pushing!
+    ui_no_att = queue.enqueue(
+        JobRequest(
+            repo="maxharris1/factory",
+            ticket_id="7600",
+            action="build",
+            recipient="claude",
+            source_comment_id="c-noatt",
+            timeout_seconds=1800,
+            head=base_sha,
+            detail=json.dumps(
+                {
+                    "action": "build",
+                    "brief_text": "Touches: lib/dashboard_pages/accounts.py\nUpdate UI button.",
+                    "venue": {"venue": "cloud", "reason": "weighted-draw-cloud"},
+                }
+            ),
+        ),
+        dedupe_key="ui-summary-only-manifest",
+    )
+    assert worker.tick().launched == (ui_no_att.id,)
+    p1b = cloud_dev.dev_prefix("maxharris1/factory", ui_no_att.id)
+    storage.objects[p1b + "handoff.md"] = (
+        f"<!-- orch:v1 kind=ready from=claude-bot role=builder head={pushed_sha} -->\nReady.\n"
+    ).encode("utf-8")
+    storage.objects[p1b + "changes.bundle"] = bundle_bytes
+    storage.objects[p1b + "manifest.json"] = json.dumps(
+        {"artifact_name": "self-verify", "artifact_type": "generic", "summary": "Claimed ok without screenshots."}
+    ).encode("utf-8")
+    runner.statuses["agent-2"] = "ended"
+    assert worker.tick().failed == (ui_no_att.id,)
+    assert _git(["branch", "--list", "factory/issue-7600"], origin) == ""
+
     # 2. UI build job hitting broken app env emits `kind=stuck` WITHOUT `changes.bundle` -> succeeds!
     ui_stuck = queue.enqueue(
         JobRequest(
@@ -518,7 +551,7 @@ def test_cloud_worker_build_e2e_ui_self_verify_degraded_env_and_aut0_pr_routing(
         "<!-- orch:v1 kind=stuck from=claude-bot role=builder -->\n"
         "## Environment failure\nApp boot exited 1 (port bind error).\n"
     ).encode("utf-8")
-    runner.statuses["agent-2"] = "ended"
+    runner.statuses["agent-3"] = "ended"
     assert worker.tick().finished == (ui_stuck.id,)
     assert len(poster.calls) == 1
     assert "kind=stuck" in poster.calls[0][1]
@@ -562,7 +595,7 @@ def test_cloud_worker_build_e2e_ui_self_verify_degraded_env_and_aut0_pr_routing(
         }
     ).encode("utf-8")
     storage.objects[p3 + "artifacts.tar.gz"] = _make_tar_gz({"after.png": _png_bytes()})
-    runner.statuses["agent-3"] = "ended"
+    runner.statuses["agent-4"] = "ended"
 
     assert worker.tick().finished == (aut0_job.id,)
     assert _git(["rev-parse", "refs/heads/factory/issue-7600"], origin) == pushed_sha
@@ -580,11 +613,119 @@ def test_cloud_worker_build_e2e_ui_self_verify_degraded_env_and_aut0_pr_routing(
     assert "self-verify" in posted_body
 
 
+def test_cloud_bundle_blocks_intermediate_secret_binary_nul_merge_and_retries_idempotently(
+    tmp_path: Path,
+) -> None:
+    origin, sandbox, base_sha = _init_origin_and_sandbox(tmp_path)
+    planted = "ghp_" + ("B" * 36)
+    finalizer = cloud_bundle.CloudBundleFinalizer(remote_url_for=lambda _repo: str(origin))
+
+    # 1. Intermediate add-then-delete secret commit (net diff is clean, history still has secret!).
+    _git(["checkout", "-b", "feat/add-del-secret"], sandbox)
+    (sandbox / "temp.py").write_text(f'KEY = "{planted}"\n', encoding="utf-8")
+    _git(["add", "temp.py"], sandbox)
+    _git(["commit", "-m", "commit 1 adds secret"], sandbox)
+    (sandbox / "temp.py").unlink()
+    (sandbox / "clean.py").write_text("CLEAN = 1\n", encoding="utf-8")
+    _git(["add", "-A"], sandbox)
+    _git(["commit", "-m", "commit 2 removes secret"], sandbox)
+    c2_sha = _git(["rev-parse", "HEAD"], sandbox)
+    b1 = tmp_path / "add_del.bundle"
+    _git(["bundle", "create", str(b1), f"{base_sha}..HEAD"], sandbox)
+
+    with pytest.raises(cloud_bundle.BundleSecretError) as exc1:
+        finalizer.finalize_bundle(
+            _job(head=base_sha, detail={"gitBranchName": "feat/add-del-secret"}),
+            _factory(),
+            b1,
+            f"<!-- orch:v1 kind=ready from=claude-bot role=builder head={c2_sha} -->\nReady.\n",
+        )
+    assert planted not in str(exc1.value)
+    assert _git(["branch", "--list", "feat/add-del-secret"], origin) == ""
+
+    # 2. Binary NUL-byte secret smuggling (git diff without --text omits binary content).
+    _git(["checkout", base_sha], sandbox)
+    _git(["checkout", "-b", "feat/bin-secret"], sandbox)
+    (sandbox / "payload.bin").write_bytes(b"\x00\x01\x02" + planted.encode("ascii") + b"\x00")
+    _git(["add", "payload.bin"], sandbox)
+    _git(["commit", "-m", "add binary blob"], sandbox)
+    bin_sha = _git(["rev-parse", "HEAD"], sandbox)
+    b2 = tmp_path / "bin_secret.bundle"
+    _git(["bundle", "create", str(b2), f"{base_sha}..HEAD"], sandbox)
+
+    with pytest.raises(cloud_bundle.BundleSecretError) as exc2:
+        finalizer.finalize_bundle(
+            _job(head=base_sha, detail={"gitBranchName": "feat/bin-secret"}),
+            _factory(),
+            b2,
+            f"<!-- orch:v1 kind=ready from=claude-bot role=builder head={bin_sha} -->\nReady.\n",
+        )
+    assert planted not in str(exc2.value)
+    assert _git(["branch", "--list", "feat/bin-secret"], origin) == ""
+
+    # 3. Evil `-s ours` merge smuggling blocked (non-linear merge commit rejected).
+    _git(["checkout", "--orphan", "orphan-side"], sandbox)
+    _git(["rm", "-rf", "."], sandbox)
+    (sandbox / "contraband.txt").write_text("smuggled\n", encoding="utf-8")
+    _git(["add", "contraband.txt"], sandbox)
+    _git(["commit", "-m", "orphan contraband"], sandbox)
+    _git(["checkout", base_sha], sandbox)
+    _git(["checkout", "-b", "feat/evil-merge"], sandbox)
+    _git(["merge", "-s", "ours", "--allow-unrelated-histories", "-m", "merge ours", "orphan-side"], sandbox)
+    (sandbox / "app.py").write_text("VALUE = 42\n", encoding="utf-8")
+    _git(["add", "app.py"], sandbox)
+    _git(["commit", "--amend", "--no-edit"], sandbox)
+    merge_sha = _git(["rev-parse", "HEAD"], sandbox)
+    b3 = tmp_path / "evil_merge.bundle"
+    _git(["bundle", "create", str(b3), f"{base_sha}..HEAD"], sandbox)
+
+    with pytest.raises(cloud_bundle.BundleValidationError, match="merge commit"):
+        finalizer.finalize_bundle(
+            _job(head=base_sha, detail={"gitBranchName": "feat/evil-merge"}),
+            _factory(),
+            b3,
+            f"<!-- orch:v1 kind=ready from=claude-bot role=builder head={merge_sha} -->\nReady.\n",
+        )
+    assert _git(["branch", "--list", "feat/evil-merge"], origin) == ""
+
+    # 4. Idempotent retry after git push already landed (e.g. crash before PR/comment step).
+    _git(["checkout", base_sha], sandbox)
+    _git(["checkout", "-b", "feat/idempotent-retry"], sandbox)
+    (sandbox / "app.py").write_text("VALUE = 7\n", encoding="utf-8")
+    _git(["add", "app.py"], sandbox)
+    _git(["commit", "-m", "clean change"], sandbox)
+    idem_sha = _git(["rev-parse", "HEAD"], sandbox)
+    b4 = tmp_path / "idem.bundle"
+    _git(["bundle", "create", str(b4), f"{base_sha}..HEAD"], sandbox)
+
+    calls = [0]
+
+    def _flaky_pr(_j: Job, _f: FactoryConfig, _b: str, _h: str) -> str:
+        calls[0] += 1
+        if calls[0] == 1:
+            raise cloud_bundle.BundleError("transient gh outage after push")
+        return "7699"
+
+    retry_fin = cloud_bundle.CloudBundleFinalizer(
+        remote_url_for=lambda _repo: str(origin),
+        ensure_pr=_flaky_pr,
+    )
+    job = _job(head=base_sha, detail={"gitBranchName": "feat/idempotent-retry"})
+    handoff_in = f"<!-- orch:v1 kind=ready from=claude-bot role=builder head={idem_sha} -->\nReady.\n"
+    with pytest.raises(cloud_bundle.BundleError, match="transient gh outage"):
+        retry_fin.finalize_bundle(job, _factory(), b4, handoff_in)
+    # Branch already landed on origin; second attempt succeeds idempotently and gets PR #7699!
+    assert _git(["rev-parse", "refs/heads/feat/idempotent-retry"], origin) == idem_sha
+    res = retry_fin.finalize_bundle(job, _factory(), b4, handoff_in)
+    assert res.head_sha == idem_sha and res.pr_number == "7699"
+
+
 def test_cloud_build_and_fix_briefs_ui_vs_backend_and_degrade_contract() -> None:
     ui_build_job = _job(
         action="build",
-        head="a" * 40,
+        head=None,
         detail={
+            "start_head": "a" * 40,
             "gitBranchName": "feat/ui-panel",
             "brief_text": "Touches: lib/dashboard_pages/accounts.py\nAdd venue dial.",
             "plan_text": "Step 1: edit accounts.py\nEstimate: 40",
@@ -595,10 +736,13 @@ def test_cloud_build_and_fix_briefs_ui_vs_backend_and_degrade_contract() -> None
     assert ui_brief.boot_decision.degrade_contract == "report-env-failure-explicitly"
     assert "Live App Self-Verification: REQUIRED" in ui_brief.text
     assert "kind=stuck" in ui_brief.text
-    assert "git bundle create ./cloud-out/changes.bundle" in ui_brief.text
+    assert 'BASE_SHA="$(git rev-parse HEAD)"' in ui_brief.text
+    assert "git checkout -B feat/ui-panel" in ui_brief.text
+    assert 'git bundle create ./cloud-out/changes.bundle "${BASE_SHA}..HEAD"' in ui_brief.text
     assert "Approved Plan" in ui_brief.text
     assert "sig123" not in repr(ui_brief)
 
+    # Pure backend CI/review fix (no UI paths, no qa_findings) skips live app boot.
     backend_fix_job = _job(
         action="fix",
         head="b" * 40,
@@ -607,7 +751,6 @@ def test_cloud_build_and_fix_briefs_ui_vs_backend_and_degrade_contract() -> None
             "gitBranchName": "feat/backend-fix",
             "brief_text": "Touches: lib/queue.py\nFix claim ordering.",
             "instruction": "Address review finding f-1.",
-            "qa_findings": [{"id": "f-1", "detail": "edge case"}],
         },
     )
     fix_brief = render_cloud_fix_brief(backend_fix_job, _factory(), _targets(), visibility="public")
@@ -615,5 +758,20 @@ def test_cloud_build_and_fix_briefs_ui_vs_backend_and_degrade_contract() -> None
     assert fix_brief.boot_decision.reason == "non-ui-ticket"
     assert "Live App Self-Verification: SKIP (non-UI ticket)" in fix_brief.text
     assert "Fix Instruction" in fix_brief.text
-    assert "QA Findings" in fix_brief.text
-    assert "PR" in fix_brief.text or "#7569" in fix_brief.text
+    assert "#7569" in fix_brief.text
+
+    # Fix job carrying `qa_findings` MUST require live app boot even without `Touches:` UI paths.
+    qa_fix_job = _job(
+        action="fix",
+        head="c" * 40,
+        detail={
+            "pr_number": 7569,
+            "gitBranchName": "feat/qa-fix",
+            "brief_text": "Fix broken dashboard rendering.",
+            "qa_findings": [{"id": "qa-1", "detail": "modal overlaps header"}],
+        },
+    )
+    qa_fix_brief = render_cloud_fix_brief(qa_fix_job, _factory(), _targets(), visibility="public")
+    assert qa_fix_brief.boot_decision.requirement == "required"
+    assert "Live App Self-Verification: REQUIRED" in qa_fix_brief.text
+    assert "QA Findings" in qa_fix_brief.text

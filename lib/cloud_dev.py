@@ -33,6 +33,7 @@ from lib.brief.cloud_dev import (
     render_cloud_build_brief,
     render_cloud_fix_brief,
     render_cloud_plan_brief,
+    resolve_base_ref,
 )
 from lib.factory_md import FactoryConfig
 from lib.github_actions import TOKEN_VARIABLES
@@ -759,9 +760,9 @@ class CloudJobWorker:
                 if path is None:
                     raise ArtifactArchiveError(f"manifest attachment {item.file!r} missing from artifacts.tar.gz")
                 attachments.append(artifact_store.MediaAttachment(path=path, alt_text=item.alt))
-        if require_manifest and not attachments and not manifest.summary:
+        if require_manifest and not attachments:
             raise ArtifactArchiveError(
-                f"UI {job.request.action} self-verification manifest.json must include proof summary or attachments"
+                f"UI {job.request.action} self-verification manifest.json must attach at least one visual proof screenshot or video"
             )
         if not attachments and not manifest.summary:
             return None, (), None
@@ -1111,7 +1112,7 @@ class CloudJobWorker:
 
                 runner_name, environment, runner = picked
                 lane_id = f"dev-{job.id[:12]}"
-                base_ref = job.request.head or ctx.factory.base_branch
+                base_ref = resolve_base_ref(job, ctx.factory)
                 prefix: str | None = None
                 try:
                     storage = self._storage_for(job.request.repo)

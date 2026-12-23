@@ -341,18 +341,37 @@ def _build_app_boot_section(
     )
 
 
+def resolve_base_ref(job: Job, factory: FactoryConfig) -> str:
+    """Resolve the single canonical starting ref shared by runner checkout and bundle instructions."""
+    detail = json.loads(job.request.detail) if job.request.detail else {}
+    if isinstance(detail, dict):
+        start_head = detail.get("start_head")
+        if isinstance(job.request.head, str) and job.request.head.strip():
+            return job.request.head.strip()
+        if isinstance(start_head, str) and start_head.strip():
+            return start_head.strip()
+    elif isinstance(job.request.head, str) and job.request.head.strip():
+        return job.request.head.strip()
+    return factory.base_branch
+
+
 def _bundle_instructions(target_branch: str, base_ref: str) -> str:
     return "\n".join(
         [
             "## Code Handover (zero-credential git bundle)",
             f"- Target branch: `{target_branch}`",
-            f"- Base ref: `{base_ref}` (do NOT amend, rebase away, or rewrite existing base commits; your final `HEAD` MUST be a strict fast-forward descendant of `{base_ref}`).",
-            "- Never commit secrets, tokens, `.env` files, or credentials — the host runs a fail-closed secret scan before pushing.",
-            "- When ready to hand off, create `./cloud-out/changes.bundle` and record your exact 40-char `HEAD` SHA:",
+            f"- Starting base ref: `{base_ref}` (do NOT amend, rebase away, merge, or rewrite existing base commits; your final `HEAD` MUST be a strictly linear fast-forward descendant of `{base_ref}`).",
+            "- Before making your first commit, record the starting commit SHA and switch to the target branch so `BASE_SHA` never advances with your commits:",
+            "  ```bash",
+            '  BASE_SHA="$(git rev-parse HEAD)"',
+            f"  git checkout -B {shlex.quote(target_branch)}",
+            "  ```",
+            "- Never commit secrets, tokens, `.env` files, submodule gitlinks, or credentials — the host scans every introduced blob, diff, and commit message before pushing.",
+            "- When ready to hand off, create `./cloud-out/changes.bundle` from `${BASE_SHA}..HEAD` and record your exact 40-char `HEAD` SHA:",
             "  ```bash",
             "  mkdir -p ./cloud-out",
             '  HEAD_SHA="$(git rev-parse HEAD)"',
-            f"  git bundle create ./cloud-out/changes.bundle {shlex.quote(base_ref)}..HEAD",
+            '  git bundle create ./cloud-out/changes.bundle "${BASE_SHA}..HEAD"',
             "  ```",
             "- Put the exact 40-char `$HEAD_SHA` in line 1 of `./cloud-out/handoff.md` (`head=<40-char-sha>`).",
             "- Do NOT run `git push` or `gh` inside the sandbox; upload `changes.bundle` via the scoped S3 command below and the host verifies and pushes it cleanly.",
@@ -404,10 +423,12 @@ def _render_cloud_code_brief(
     if not isinstance(detail, dict):
         detail = {}
     ticket_body, touched, has_qa_criteria = extract_ticket_context(detail, job.request.repo)
+    if detail.get("qa_findings"):
+        has_qa_criteria = True
     bot_name = f"{job.request.recipient}-bot"
     qa_paths = () if factory.qa is None else tuple(factory.qa.paths)
     lane = None if factory.qa is None else factory.qa.lane
-    base_ref = job.request.head or str(detail.get("start_head") or "") or factory.base_branch
+    base_ref = resolve_base_ref(job, factory)
     raw_branch = detail.get("gitBranchName")
     if isinstance(raw_branch, str) and raw_branch.strip():
         target_branch = raw_branch.strip()
