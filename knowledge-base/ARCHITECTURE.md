@@ -204,6 +204,14 @@ that never recorded a policy covers only the default lane. An invalid record,
 missing policy sidecar or unresolved job covers neither
 ([continuity and reuse tests](../tests/test_qa_lane_selection.py)).
 
+Within a job, the [QA worker](../lib/qa_cloud.py) records the resolved lane
+digest in the `qa-lane-policy` event when it reserves the first lane. After
+a restart, base checks and retries use that same lane even if another profile
+changed. If the digest no longer matches any configured lane, the worker
+blocks the new launch and reports whether an earlier submission may have
+started an agent. Runs that already have lane rows but no event keep the
+full default lane ([replay matrix](../tests/test_qa_lane_selection.py)).
+
 With `qa.allocation`, [the runner policy](../lib/qa_runner_policy.py) selects one
 primary per repository and ticket. Dispatch stores the original draw in
 `jobs.detail.assignment`. The worker traverses `assignment.order` intersected with

@@ -137,6 +137,7 @@ GAPS = ("gap", "timed-out")
 FINAL_INTAKE = ("timeout-final-intake", "timeout-no-result-intake", "ended-final-intake")
 TIMEOUT_STOP_UNCONFIRMED_PREFIX = "timeout-stop-unconfirmed:"
 UNRESOLVED_PRIOR = "launch-unresolved:prior"
+LANE_DRIFT = "lane-policy-drift"
 UNRESOLVED_LAUNCH_PAUSE = "launch-unresolved"
 FALLBACK_METHODS = ("fallback-playwright", "fallback-control-ui")
 SCENARIO_RESULTS = ("verified", "failed", "inconclusive", "needs-human")
@@ -1041,10 +1042,13 @@ class Detail:
         )
 
 
+_PinCause = Literal["recorded", "unbound", "invalid_record", "policy_drift", "unknown_lane"]
+
+
 @dataclass(frozen=True)
 class _LanePin:
     lane: QaLane
-    cause: Literal["recorded", "unbound", "invalid_record", "policy_drift", "unknown_lane"]
+    cause: _PinCause | Literal["lane_drift"]
     record: dict[str, str | bool]
 
 
@@ -1057,17 +1061,34 @@ def _valid_lane_record(qa: QaConfig, record: Any) -> bool:
     return well_formed and (record["reason"] == "variant_selected") is not record["default"]
 
 
-def _pin_lane(qa: QaConfig, detail: Mapping) -> _LanePin | None:
-    if "lane_policy" not in detail and qa.lane_profiles == ():
+def _matching_lane(lanes: Sequence[QaLane], record: Mapping) -> QaLane | None:
+    for lane in lanes:
+        selection = LaneSelection(lane, None, record["default"], record["reason"], record["policy"])
+        if selection.audit_record() == record:
+            return lane
+    return None
+
+
+def _pin_lane(qa: QaConfig, detail: Mapping, *, pinned: dict | None, started: bool) -> _LanePin | None:
+    if pinned is None and "lane_policy" not in detail and qa.lane_profiles == ():
         return None
     identity = policy_identity(qa)
 
     def default(
-        cause: Literal["unbound", "invalid_record", "policy_drift", "unknown_lane"], reason: ReasonCode,
+        cause: Literal["unbound", "invalid_record", "policy_drift", "unknown_lane", "lane_drift"], reason: ReasonCode,
     ) -> _LanePin:
         return _LanePin(qa.lane, cause, LaneSelection(qa.lane, None, True, reason, identity).audit_record())
 
-    if "lane_policy" not in detail:
+    if pinned is not None:
+        record = {"schema": "qa-lane-audit/v1", **pinned}
+        cause = record.pop("cause", None)
+        if cause in get_args(_PinCause) and _valid_lane_record(qa, record):
+            lanes = (qa.lane, *(profile.lane for profile in qa.lane_profiles))
+            lane = _matching_lane(lanes, record)
+            if lane is not None and (record["default"] or cause == "recorded"):
+                return _LanePin(lane, cause, record)
+        return default("lane_drift", "invalid_policy")
+    if started or "lane_policy" not in detail:
         return default("unbound", "missing_binding")
     record = detail["lane_policy"]
     if not _valid_lane_record(qa, record):
@@ -1075,9 +1096,9 @@ def _pin_lane(qa: QaConfig, detail: Mapping) -> _LanePin | None:
     if record["policy"] != identity:
         return default("policy_drift", "invalid_policy")
     lanes = (qa.lane,) if record["default"] else tuple(profile.lane for profile in qa.lane_profiles)
-    for lane in lanes:
-        if LaneSelection(lane, None, record["default"], record["reason"], identity).audit_record() == record:
-            return _LanePin(lane, "recorded", record)
+    lane = _matching_lane(lanes, record)
+    if lane is not None:
+        return _LanePin(lane, "recorded", record)
     return default("invalid_record" if record["default"] else "unknown_lane", "untrusted_binding")
 
 
@@ -1092,6 +1113,10 @@ class RunPlan:
     base_commit: str
     slices: tuple[Slice, ...]
     lane_pin: _LanePin | None = None
+
+    @property
+    def lane_drift(self) -> bool:
+        return self.lane_pin is not None and self.lane_pin.cause == "lane_drift"
 
     @property
     def ordered_primary(self) -> str | None:
@@ -2550,6 +2575,10 @@ class QaWorker:
         self._finish(job, plan, rows)
 
     def _launch(self, job: Job, plan: RunPlan, row: LaneRow) -> Literal["launched", "gap", "requeued", "deferred"]:
+        if plan.lane_drift:
+            reason = LANE_DRIFT if row.launch_called_at is None else f"launch-unresolved:{LANE_DRIFT}"
+            self._close(row, "gap", reason)
+            return "gap"
         first = row.slice == 0 and row.attempt == 1 and row.kind != "base-check" and not any(
             other.agent_id for other in self._lanes(row.run_id)
         )
@@ -4871,11 +4900,15 @@ class QaWorker:
                 if agent_id is None:
                     return True
             if agent_id is None:
-                lane, links, _ = self._lane(self._plan(job), row, row.runner)
+                plan = self._plan(job)
+                recover = getattr(runner, "recover", None)
+                if plan.lane_drift and recover is None:
+                    self._close(row, "gap", f"launch-unresolved:{LANE_DRIFT}")
+                    return False
+                lane, links, _ = self._lane(plan, row, row.runner)
                 # launch() can start a lane that was never sent, so a runner that can look one up does that instead.
-                find = getattr(runner, "recover", runner.launch)
                 try:
-                    launched = find(lane)
+                    launched = recover(lane) if recover is not None else runner.launch(lane)
                 except BriefTooLarge:
                     return True
                 if launched is None:
@@ -5225,15 +5258,21 @@ class QaWorker:
         factory = self.factory(job.request.repo)
         if factory.qa is None:
             raise ValueError("factory.md has no qa block")
-        pin = _pin_lane(factory.qa, raw)
+        with self.queue.connect() as connection:
+            first = connection.execute(
+                "SELECT base_commit FROM qa_lanes WHERE run_id = ? ORDER BY lane_no LIMIT 1", (detail.run_id,)
+            ).fetchone()
+            pinned = _lane_policy_event(connection, job.id)
+            pin = _pin_lane(factory.qa, raw, pinned=pinned, started=first is not None)
+            if first is not None and pinned is None and pin is not None:
+                _record_lane_policy(connection, job.id, pin, self.queue.now())
         qa = replace(
             factory.qa, timeout_minutes=job.request.timeout_seconds // 60, lane=pin.lane if pin else factory.qa.lane,
         )
         entry = self._storage(job)
-        rows = self._lanes(detail.run_id)
         base = (
-            rows[0].base_commit
-            if rows
+            first["base_commit"]
+            if first is not None
             else detail.base_commit or self.base_commit(job.request.repo, factory.base_branch, detail.head)
         )
         plan = RunPlan(
@@ -6643,7 +6682,7 @@ def _launch_error(rows: Sequence[LaneRow]) -> str:
 
 def _refused_before_launch(rows: Sequence[LaneRow]) -> bool:
     gaps = {row.reason for row in newest(rows).values() if row.state in GAPS}
-    return bool(gaps) and gaps <= {BRIEF_REFUSED, UNRESOLVED_PRIOR}
+    return bool(gaps) and gaps <= {BRIEF_REFUSED, UNRESOLVED_PRIOR, LANE_DRIFT}
 
 
 def _unresolved_prior_launch(connection: sqlite3.Connection, job: Job, detail: Detail, now: float) -> str | None:
@@ -6827,6 +6866,21 @@ def _note_yield(connection: sqlite3.Connection, job: Job, reason: str, now: floa
         (job.id, job.request.repo.lower(), job.request.ticket_id, job.request.action, QA_RECIPIENT, reason, now,
          job.id, reason),
     ).rowcount == 1
+
+
+def _lane_policy_event(connection: sqlite3.Connection, job_id: str) -> dict | None:
+    if not has_job_events(connection):
+        return None
+    row = connection.execute(
+        "SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-lane-policy' ORDER BY id LIMIT 1", (job_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        event = json.loads(row["detail"])
+    except (TypeError, ValueError):
+        return {}
+    return event if isinstance(event, dict) else {}
 
 
 def _record_lane_policy(connection: sqlite3.Connection, job_id: str, pin: _LanePin, now: float) -> None:
