@@ -37,6 +37,7 @@ from lib.qa_runners.cursor_cloud import (
     WORK_ROOT_ENV,
     CursorCloudConfig,
     CursorCloudRunner,
+    MeteredApiLaunchDisabled,
 )
 from tests.cursor_api_fake import (
     CursorApiFake,
@@ -438,16 +439,36 @@ def test_worker_created_cursor_runner_refuses_new_api_launches_before_and_after_
                 fake.queue_response(400, {"code": "usage_limit_exceeded"})
             runner = _worker_cursor(monkeypatch, tmp_path, fake, path=path, key=key, limited=limited)
             lane = _lane(lane_id=f"fresh-{limited}", model=model, model_params=params)
-            for call in (lambda: runner.launch(lane), runner.ping):
+            for call, kind in (
+                (lambda: runner.launch(lane), MeteredApiLaunchDisabled),
+                (runner.ping, RunnerOutage),
+                (lambda: runner.recover(lane), RunnerOutage),
+            ):
                 error = _capture_error(call)
+                assert type(error) is kind
                 assert [(r.method, r.path) for r in fake.requests] == []
-                assert isinstance(error, RunnerOutage) and not submission_uncertain(error)
+                assert not submission_uncertain(error)
                 reason = str(error)
                 assert reason == cursor_cloud.METERED_API_LAUNCH_DISABLED_REASON
                 assert 0 < len(reason) <= cursor_cloud._MAX_ERROR_DETAIL_CHARS
                 assert "test-cursor-key" not in reason and "authorization" not in reason.lower()
                 assert not cursor_cloud._USAGE_PATTERN.search(reason)
             assert not list((tmp_path / "lanes").glob("*.json"))
+
+
+def test_disabled_cursor_launch_with_a_prior_personal_send_stays_uncertain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with CursorApiFake() as fake:
+        runner = _worker_cursor(monkeypatch, tmp_path, fake)
+        lane = _lane(lane_id="sent-by-personal-cli")
+        owner = tmp_path / "personal" / "lanes" / hashlib.sha256(lane.lane_id.encode()).hexdigest()
+        owner.parent.mkdir(parents=True)
+        owner.write_text('{"personal": true}')
+        for call in (lambda: runner.launch(lane), lambda: runner.recover(lane)):
+            error = _capture_error(call)
+            assert type(error) is RunnerOutage and submission_uncertain(error)
+        assert fake.requests == []
 
 
 @pytest.mark.parametrize("restart", ["launching", "running"])
@@ -580,21 +601,17 @@ def test_worker_fresh_cursor_lanes_avoid_api_calls_and_quota_storm(
     with CursorApiFake() as fake:
         lab.worker.runners = {**lab.fakes, RUNNER_NAME: _worker_cursor(monkeypatch, tmp_path, fake)}
         start = lab.run.now[0]
-        for failures in range(1, 6):
-            now = start + (failures - 1) * 300
+        for refusal in range(6):
+            now = start + refusal * 300
             lab.run.now[0] = now
             lab.tick(3)
-            assert lab.run.rows("SELECT failures, last_error FROM qa_runner_failures") == [(failures, "RunnerOutage")]
-            assert lab.run.rows("SELECT until FROM qa_runner_backoff WHERE runner = ?", RUNNER_NAME) == [
-                (now + (3600 if failures == 5 else 300),)
-            ]
-        lab.run.now[0] += 300
-        lab.tick()
+            assert lab.run.rows("SELECT * FROM qa_runner_failures") == []
+            assert lab.run.rows("SELECT until FROM qa_runner_backoff WHERE runner = ?", RUNNER_NAME) == [(now + 300,)]
         assert fake.requests == []
     assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("queued",)]
     assert lab.run.rows("SELECT detail FROM job_events WHERE event = 'qa-requeued'") == [
         ("cursor-cloud:RunnerOutage",)
-    ] * 5
+    ] * 6
     reasons = _assignment_events(lab, job, "qa-unserved")[0]["reasons"]
     assert reasons[RUNNER_NAME] == "launch-outage"
     if backup:
