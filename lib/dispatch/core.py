@@ -111,7 +111,7 @@ from lib.dispatch.types import (
 from lib.handoff import HandoffError, parse_comment
 from lib.job_state import JobStateConfig
 from lib.orch_yml import Approvals, Project
-from lib.queue import QueueError, SQLiteJobQueue
+from lib.queue import QueueError, SQLiteJobQueue, job_venue
 
 if TYPE_CHECKING:
     from lib.role_context import KnowledgeSources
@@ -939,7 +939,7 @@ class DispatcherBase:
         with self._connect() as connection:
             candidates = connection.execute(
                 """
-                SELECT id, action, recipient FROM jobs
+                SELECT id, action, recipient, detail FROM jobs
                 WHERE lower(repo) = ? AND ticket_id = ? AND state = 'queued'
                   AND action IN ('plan', 'build', 'fix', 'update-from-main', 'review')
                 ORDER BY created_at, id
@@ -949,7 +949,8 @@ class DispatcherBase:
         mismatched = [
             row
             for row in candidates
-            if str(row["recipient"])
+            if job_venue(row["detail"]) != "cloud"
+            and str(row["recipient"])
             != (
                 ticket.factory.reviewer_harness
                 if str(row["action"]) == "review"
@@ -998,6 +999,8 @@ class DispatcherBase:
                 (ticket.repo.lower(), ticket.ticket_id),
             ).fetchall()
             for row in rows:
+                if job_venue(row["detail"]) == "cloud":
+                    continue
                 action = str(row["action"])
                 old = str(row["recipient"])
                 target = (

@@ -103,6 +103,8 @@ class Attempt:
     result: str
     reason: str
     queue: QueueWait
+    venue: str | None = None
+    venue_reason: str | None = None
 
 
 def attempts(db: Path, repo: str, ticket_id: str) -> list[Attempt]:
@@ -194,6 +196,7 @@ def attempts(db: Path, repo: str, ticket_id: str) -> list[Attempt]:
         code = _EXIT_CODE.search(detail)
         comment, linked_by = linked.get(job_id, (None, None))
         verdict, reason = _verdict(outcomes.get(comment), failed.get(comment), comment, job["state"])
+        venue_name, venue_why = _venue_fields(job["detail"])
         result.append(
             Attempt(
                 job_id=job_id,
@@ -212,6 +215,8 @@ def attempts(db: Path, repo: str, ticket_id: str) -> list[Attempt]:
                 result=verdict,
                 reason=reason,
                 queue=waits[job_id],
+                venue=venue_name,
+                venue_reason=venue_why,
             )
         )
     return result
@@ -303,6 +308,23 @@ def _queue_waits(
             )),
         )
     return result
+
+
+def _venue_fields(raw_detail: object) -> tuple[str | None, str | None]:
+    parsed = job_detail.as_object(raw_detail if isinstance(raw_detail, str) else None)
+    if parsed is None:
+        return None, None
+    venue = parsed.get("venue")
+    if isinstance(venue, dict):
+        name = venue.get("venue")
+        reason = venue.get("reason")
+        return (
+            name if name in ("local", "cloud") else None,
+            reason if isinstance(reason, str) else None,
+        )
+    if venue in ("local", "cloud"):
+        return venue, None
+    return None, None
 
 
 def _verdict(

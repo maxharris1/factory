@@ -128,9 +128,11 @@ from lib.queue import (
     JobRequest,
     QueueError,
     _job,
+    job_venue,
     plan_round,
     restored_claim,
     retire_requeued,
+    venue_held,
 )
 from lib.role_router import (
     KNOWN_HARNESSES, GuardFacts, HeadroomReading, RoutingConfigError, routing_deferred,
@@ -469,6 +471,8 @@ class JobsMixin:
         pins = self._pins()
 
         def full(job: Job) -> bool:
+            if job_venue(job.request.detail) == "cloud":
+                return False
             harness = job.request.recipient
             allowed = pins.get(job.request.repo.lower())
             return (
@@ -513,6 +517,8 @@ class JobsMixin:
         pins = self._pins()
 
         def held(job: Job) -> bool:
+            if job_venue(job.request.detail) == "cloud":
+                return False
             harness = job.request.recipient
             allowed = pins.get(job.request.repo.lower())
             pairs = {
@@ -768,7 +774,11 @@ class JobsMixin:
         self, job: Job, placement: MachinesConfig | None, now: float
     ) -> bool:
         request = job.request
-        if request.action not in ("plan", "build", "fix", "review") or request.recipient == "grok":
+        if (
+            request.action not in ("plan", "build", "fix", "review")
+            or request.recipient == "grok"
+            or job_venue(request.detail) == "cloud"
+        ):
             return False
         ticket = self._polled.get((request.repo.lower(), request.ticket_id))
         factory = None if ticket is None else ticket.factory_md or ticket.factory
@@ -982,7 +992,11 @@ class JobsMixin:
         live routing settings before enqueuing it, so a waiter for the disabled
         harness can never claim the retry. Returns None when no eligible harness
         remains; the retry waits."""
-        if request.action not in ("plan", "build", "fix", "review") or request.recipient == "grok":
+        if (
+            request.action not in ("plan", "build", "fix", "review")
+            or request.recipient == "grok"
+            or job_venue(request.detail) == "cloud"
+        ):
             return request
         detail = job_detail.as_object(request.detail)
         routing = _detail_routing(request.detail)
@@ -1086,7 +1100,11 @@ class JobsMixin:
                 # Without routing.yml its failover is unknown: it stays queued, untimed.
                 self._defer_routing_unavailable(error)
                 continue
-            if job.state == "queued" and (job.request.recipient in limited or account_held(job)):
+            if job.state == "queued" and (
+                venue_held(job.request.detail)
+                or job.request.recipient in limited
+                or account_held(job)
+            ):
                 self._restart_queue_wait(job, now)
                 continue
             # A queued job's last_activity_at is its queue-wait start: when
@@ -1103,6 +1121,7 @@ class JobsMixin:
                 self._restart_queue_wait(job, waited_since)
             if (
                 job.state == "queued"
+                and job_venue(job.request.detail) != "cloud"
                 and job.request.recipient in lag_blocked
                 and self._fail_lag_blocked_past_wait(job, now, paused.get(job.request.recipient, 0.0))
             ):

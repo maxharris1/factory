@@ -12,7 +12,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Literal, TypeVar
 
-from lib import job_detail
+from lib import job_detail, venue_routing
 from lib.attention import DEDUPE_DROPPED, DRIVER_WAKE_UNANSWERED
 from lib.dispatch.constants import (
     APPROVE_REJECTION_NOTES,
@@ -52,6 +52,7 @@ from lib.queue import (
     QueueError,
     cancel_active_stuck_job,
     job_from_row,
+    job_venue,
     passed_head,
     stuck_wake_suppressed,
 )
@@ -981,6 +982,16 @@ class DetailMixin:
             context["plan_mode"] = resolved_mode
         if ticket.factory_md is not None or planner_pick is not None:
             context["routing"] = _routing_payload(ticket, planner=planner_pick)
+        if (
+            venue_payload := self._resolve_venue_payload(
+                ticket,
+                action=action,
+                connection=connection,
+                kind=kind,
+                is_rebase=(rebase is not None or rebase_step is not None),
+            )
+        ) is not None:
+            context["venue"] = venue_payload
         if kind is not None:
             context["kind"] = kind
         if plan_round is not None:
@@ -1290,6 +1301,37 @@ class DetailMixin:
         self.followups.hold_done_wake(ticket, comment, detail)
         self.followups.park(ticket)
 
+    def _resolve_venue_payload(
+        self,
+        ticket: TrackedTicket,
+        *,
+        action: str,
+        connection: sqlite3.Connection | None,
+        kind: str | None = None,
+        is_rebase: bool = False,
+    ) -> dict[str, object] | None:
+        if action not in _VENUE_ACTION_ROLE:
+            return None
+        if connection is not None:
+            return resolve_venue_payload(
+                ticket,
+                action=action,
+                connection=connection,
+                kind=kind,
+                is_rebase=is_rebase,
+            )
+        try:
+            with self._connect() as conn:
+                return resolve_venue_payload(
+                    ticket,
+                    action=action,
+                    connection=conn,
+                    kind=kind,
+                    is_rebase=is_rebase,
+                )
+        except sqlite3.Error:
+            return None
+
 
 _VERDICT_AUTHOR_REJECTIONS = frozenset(
     {"rejected-approve-author", "rejected-revise-author", "rejected-blocked-author"}
@@ -1417,6 +1459,105 @@ def _review_bases(details: list[str]) -> dict[int, str]:
         bases[number - 1] = str(rebase["reviewed_base"])
         bases[number] = str(rebase["base"])
     return bases
+
+
+_VENUE_ACTION_ROLE: dict[str, venue_routing.VenueRole] = {
+    "plan": "plan",
+    "build": "build",
+    "fix": "fix",
+    "review": "review",
+    "update-from-main": "build",
+}
+_CLOUD_DEV_RUNNERS: frozenset[str] = frozenset({"claude-cloud", "cursor-cloud"})
+
+
+def _prior_build_venue(
+    connection: sqlite3.Connection, repo: str, ticket_id: str
+) -> venue_routing.Venue | None:
+    try:
+        row = connection.execute(
+            """
+            SELECT detail FROM jobs
+            WHERE lower(repo) = ? AND ticket_id = ? AND action = 'build' AND state != 'cancelled'
+            ORDER BY created_at DESC, id DESC LIMIT 1
+            """,
+            (repo.lower(), ticket_id),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    return job_venue(row[0] if isinstance(row[0], str) else None)
+
+
+def _ticket_touched_paths(ticket: TrackedTicket) -> tuple[str, ...]:
+    from lib.evidence.criteria import quoted_ticket
+
+    paths: list[str] = []
+    sources: list[str] = []
+    if ticket.brief_comment is not None and ticket.brief_comment.body:
+        raw_brief = ticket.brief_comment.body
+        try:
+            body = parse_comment(raw_brief).body
+        except HandoffError:
+            body = raw_brief
+        sources.append(body)
+        quoted = quoted_ticket(body)
+        if quoted and quoted != body:
+            sources.append(quoted)
+    for extra in (ticket.issue_body, getattr(ticket, "pr_body", None)):
+        if extra:
+            sources.append(extra)
+    for text in sources:
+        for item in parse_gate_lines(text, ticket.repo).touches:
+            if item not in paths:
+                paths.append(item)
+    return tuple(paths)
+
+
+def resolve_venue_payload(
+    ticket: TrackedTicket,
+    *,
+    action: str,
+    connection: sqlite3.Connection,
+    kind: str | None = None,
+    is_rebase: bool = False,
+) -> dict[str, object] | None:
+    if action not in _VENUE_ACTION_ROLE:
+        return None
+    settings = venue_routing.live_settings(connection)
+    override = venue_routing.read_ticket_override(connection, ticket.repo, ticket.ticket_id)
+    if settings.version is None and override == "auto":
+        return None
+    effective_action = (
+        "rebase"
+        if is_rebase or kind == "rebase"
+        else ("merge-only" if kind == "merge-only" else action)
+    )
+    qa = ticket.factory.qa
+    repo_cloud_ready = bool(qa is not None and any(r.name in _CLOUD_DEV_RUNNERS for r in qa.runners))
+    prefer_cloud_paths = () if qa is None else tuple(qa.paths)
+    prior_build = (
+        _prior_build_venue(connection, ticket.repo, ticket.ticket_id)
+        if action == "fix" and effective_action == "fix"
+        else None
+    )
+    decision = venue_routing.resolve_venue(
+        venue_routing.VenueRequest(
+            repo=ticket.repo,
+            ticket_id=ticket.ticket_id,
+            role=_VENUE_ACTION_ROLE[action],
+            action=effective_action,
+            touched_paths=_ticket_touched_paths(ticket),
+            repo_cloud_ready=repo_cloud_ready,
+            cross_family_cloud_review_ready=False,
+            prefer_cloud_paths=prefer_cloud_paths,
+            prior_build_venue=prior_build,
+        ),
+        settings,
+        ticket_override=override,
+    )
+    return decision.to_job_detail()
 
 
 def _verify_skills(factory: FactoryConfig) -> set[str]:
