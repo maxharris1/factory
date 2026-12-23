@@ -117,7 +117,10 @@ python3 -IB scripts/qa_cursor_subscription.py select < "$private/plan.json" &&
 
 This replaces the manual send. Use the same PC user for both accounts.
 The launcher reserves `~/.factory-cursor-browser-once` before calling the CLI
-and stores the plan and reply there privately. Leave the reservation in place
+and stores the plan and reply there privately. Read the child exit code from
+`exit.json` when available. If the child timed out or its exit is missing,
+keep acceptance uncertain and record the wrapper exit as the local observation.
+Leave the reservation in place
 even on failure. Reconcile the reply against same-login get, list and billing
 history. Never repeat a send or switch accounts after possible submission.
 Only the fixed browser instructions and frozen commit enter the message.
@@ -538,7 +541,7 @@ both `cli` and `checkout`.
 
 | Object | Required fields and refusal categories |
 | --- | --- |
-| `cli` | Exact boolean keys: `api_key_override` (`false`, else `api-key-override`), `substitution_blocked` (`true`, else `substitution-risk`), `cloud_eligible` (`true`, else `cloud-ineligible`), `remote_stop_attended` (`true`, else `stop-unattended`). Unknown keys or missing `cli` return `invalid-input`. |
+| `cli` | Exact boolean keys: `api_key_override` (`false`, else `api-key-override`), `substitution_blocked` (`true`, else `substitution-risk`), `cloud_eligible` (`true`, else `cloud-ineligible`), `remote_stop_attended` (`true`, else `stop-unattended`). The monitor-only control instead requires both `monitor_only: true` and `remote_stop_attended: false`. Unknown keys or missing `cli` return `invalid-input`. |
 | `checkout` | Exact keys: `head` and `remote_head` (both equal to the frozen 40-char `head`), named `branch` (never empty, `HEAD` or `unknown`), `detached` (`false`), `published` (`true`), `dirty` (`false`) and `untracked` (`false`). Any dirty, unpushed, detached, wrong-revision, missing or unknown state returns `checkout-unsafe`; extra keys return `invalid-input`. |
 
 For direct-CLI `audit.json` (`"transport": "direct-cli"`), extend the unchanged

@@ -93,10 +93,17 @@ def once(packet: dict, binary: Path, home: Path, grok_home: Path, root: Path, st
     except FileExistsError:
         return "already-reserved"
     try:
+        # Persist the reservation across a host restart before any possible send.
+        parent = os.open(state.parent, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
         (state / "plan.json").write_text(json.dumps(packet))
         with (state / "reply.json").open("xb") as out:
             result = subprocess.run(command, cwd=root, env=dict(env), stdin=subprocess.DEVNULL,
                                     stdout=out, stderr=subprocess.DEVNULL, timeout=120)
+        (state / "exit.json").write_text(json.dumps({"local_exit": result.returncode}))
         if result.returncode == 0:
             return "reconcile-reply"
     except (OSError, subprocess.SubprocessError):

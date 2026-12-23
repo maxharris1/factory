@@ -1102,6 +1102,10 @@ def test_subscription_control_one_reservation_even_on_uncertainty(monkeypatch, t
     monkeypatch.setattr(control, "published", lambda *_: True)
     assert launch() == ("reconcile-reply" if exit_code == 0 else "reconcile-uncertain")
     assert state.stat().st_mode & 0o777 == 0o700
+    if exit_code == 124:
+        assert not (state / "exit.json").exists()
+    else:
+        assert json.loads((state / "exit.json").read_text()) == {"local_exit": exit_code}
     assert launch() == "already-reserved"
     assert len(calls) == 1
 
