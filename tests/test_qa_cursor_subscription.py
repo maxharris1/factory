@@ -1050,8 +1050,9 @@ def test_monitor_only_is_explicit_and_never_proves_a_remote_stop(summary):
     assert pilot.audit(stopped, NOW)["remote_stop"] == "failed"
 
 
+@pytest.mark.parametrize("defer", [True, False])
 @pytest.mark.parametrize("exit_code", [0, 1, 124])
-def test_subscription_control_one_reservation_even_on_uncertainty(monkeypatch, tmp_path, exit_code):
+def test_subscription_control_one_reservation_even_on_uncertainty(monkeypatch, tmp_path, exit_code, defer):
     import hashlib
     import os
     from scripts import qa_cursor_once as control
@@ -1067,12 +1068,13 @@ def test_subscription_control_one_reservation_even_on_uncertainty(monkeypatch, t
             monkeypatch.delenv(k)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("UNRELATED", "do-not-copy")
-    packet = direct_preflight(int(time.time()))
+    packet = receipt_control(int(time.time())) if defer else direct_preflight(int(time.time()))
     tag = control.profile_tag(control.planner.ChildProfile(home, grok_home))
     packet["account"] = packet["snapshot"]["account"] = tag
-    packet["cli"].update(remote_stop_attended=False, monitor_only=True)
-    packet["ranking"] = [control.MODEL]
-    packet["snapshot"]["options"] = [dict(model=control.MODEL, kind="pin", available=True, included=True)]
+    if not defer:
+        packet["cli"].update(remote_stop_attended=False, monitor_only=True)
+        packet["ranking"] = [control.MODEL]
+        packet["snapshot"]["options"] = [dict(model=control.MODEL, kind="pin", available=True, included=True)]
     calls = []
 
     def send(cmd, **kwargs):
@@ -1148,3 +1150,56 @@ def test_control_checkout_checks_real_local_branch_and_published_head(tmp_path, 
     reply.stdout = f"{head}\trefs/heads/{BRANCH}\n".encode()
     (tmp_path / "untracked").touch()
     assert not control.published(tmp_path, checkout)
+
+
+def receipt_control(now=NOW):
+    packet = direct_preflight(now)
+    packet["cli"].update(monitor_only=True, remote_stop_attended=False,
+                         verify_after_run=True, substitution_blocked=None)
+    packet["ranking"] = ["grok-4.7"]
+    packet["snapshot"]["options"] = [dict(model="grok-4.7", kind="pin", available=True, included=None)]
+    return packet
+
+
+def test_receipt_control_requires_explicit_monitoring_and_one_pin():
+    assert pilot.select(receipt_control(), NOW).model == "grok-4.7"
+    for override in ({"verify_after_run": 1}, {"monitor_only": False}, {"remote_stop_attended": True},
+                     {"api_key_override": True}, {"cloud_eligible": False}, {"substitution_blocked": False}):
+        packet = receipt_control()
+        packet["cli"].update(override)
+        assert pilot.select(packet, NOW).model is None, override
+    for key in ("verify_after_run", "monitor_only", "substitution_blocked"):
+        packet = receipt_control()
+        del packet["cli"][key]
+        assert pilot.select(packet, NOW).model is None
+    for flag in ("paid_credits_blocked", "topups_blocked", "overage_blocked"):
+        packet = receipt_control()
+        packet["snapshot"][flag] = None
+        assert pilot.select(packet, NOW).model is None
+    for change in ({"available": False}, {"included": False}, {"kind": "alias"}, {"model": SECOND}):
+        packet = receipt_control()
+        packet["snapshot"]["options"][0].update(change)
+        packet["ranking"] = [packet["snapshot"]["options"][0]["model"]]
+        assert pilot.select(packet, NOW).model is None
+    packet = receipt_control()
+    packet["ranking"].append(SECOND)
+    assert pilot.select(packet, NOW).model is None
+    packet = receipt_control()
+    packet["snapshot"]["options"].append(dict(model=SECOND, kind="pin", available=True, included=True))
+    assert pilot.select(packet, NOW).model is None
+
+
+def test_receipt_control_qualifies_only_on_actual_execution_and_final_included_bill(summary):
+    packet = direct_evidence(summary) | receipt_control()
+    packet["serving"]["models"] = ["grok-4.7"]
+    packet["run"]["selected"] = packet["send"]["requested_model"] = "grok-4.7"
+    report = pilot.audit(packet, NOW)
+    assert report["pilot"] == "verified"
+    assert report["automatic_cutover"] == "blocked"
+    for section in ("serving", "billing", "retained"):
+        assert pilot.audit({k: v for k, v in packet.items() if k != section}, NOW)["pilot"] == "blocked"
+    for section, change in (("serving", {"models": ["auto"]}), ("serving", {"models": ["grok-4.7", SECOND]}),
+                            ("serving", {"source": "request"}), ("billing", {"final": False}),
+                            ("billing", {"paid_credit_debit": 1}), ("billing", {"new_charges": 1}),
+                            ("billing", {"category": "unknown"})):
+        assert pilot.audit(packet | {section: packet[section] | change}, NOW)["pilot"] == "blocked"

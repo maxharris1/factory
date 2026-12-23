@@ -18,7 +18,8 @@ from scripts import qa_matched_browser as browser
 
 MAX_RANKS = 16
 TRANSPORTS = ("automation", "direct-cli")
-CLI_FIELDS = {"monitor_only", "remote_stop_attended", "api_key_override", "substitution_blocked", "cloud_eligible"}
+CLI_FIELDS = {"verify_after_run", "monitor_only", "remote_stop_attended",
+              "api_key_override", "substitution_blocked", "cloud_eligible"}
 CHECKOUT_FIELDS = {"head", "branch", "detached", "published", "remote_head", "dirty", "untracked"}
 LEGACY_PREFLIGHT = {"account", "head", "ranking", "snapshot"}
 PREFLIGHT = LEGACY_PREFLIGHT | {"transport", "cli", "checkout"}
@@ -69,7 +70,13 @@ def _direct_cli_issue(cli: object) -> str | None:
         return "invalid-input"
     if cli.get("api_key_override") is not False:
         return "api-key-override"
-    if cli.get("substitution_blocked") is not True:
+    if "verify_after_run" in cli:
+        if cli["verify_after_run"] is not True or cli.get("monitor_only") is not True:
+            return "invalid-input"
+        # Only an explicitly unknown guarantee may defer to the execution receipt.
+        if cli.get("substitution_blocked", False) is not None:
+            return "substitution-risk"
+    elif cli.get("substitution_blocked") is not True:
         return "substitution-risk"
     if cli.get("cloud_eligible") is not True:
         return "cloud-ineligible"
@@ -148,6 +155,14 @@ def select(packet: dict, now: int) -> Selection:
         checkout_issue = _checkout_issue(packet.get("checkout"), head)
         if checkout_issue is not None:
             return Selection(checkout_issue, transport=transport)
+        if packet["cli"].get("verify_after_run") is True:
+            # The one-shot launcher sends this literal pin. No fallback or known paid option.
+            if ranking != ["grok-4.7"] or list(by_name) != ranking:
+                return Selection("no-eligible-model", transport=transport)
+            row = by_name[ranking[0]]
+            if row["kind"] == profiles.PIN and row["available"] is True and row["included"] is None:
+                return Selection("rank-1", ranking[0], transport)
+            return Selection("no-eligible-model", transport=transport)
     for rank, name in enumerate(ranking, 1):
         row = by_name.get(name, {})
         if (_grok_pin(name) and row.get("kind") == profiles.PIN

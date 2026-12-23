@@ -109,7 +109,10 @@ The [one-shot browser control](../docs/qa-cursor-subscription.md#one-disposable-
 can follow a single personal CLI run without a remote stop when authorized.
 The [launcher](../scripts/qa_cursor_once.py) reserves one attempt across profiles
 under one PC user. Its [tests](../tests/test_qa_cursor_subscription.py) cover
-uncertain replies and refusal of a second send. It leaves dispatch unchanged.
+uncertain replies and refusal of a second send. With separate authorization,
+`verify_after_run` defers model attribution and the final billing category to
+the audit for one pinned Grok 4.7 control. All three spend protections remain
+mandatory before launch. This option leaves dispatch unchanged.
 
 Temporary spending blocks require both the provider cutoff (`spend_blocked_until`
 in Unix seconds) and a confirmed upper bound on time through final billing

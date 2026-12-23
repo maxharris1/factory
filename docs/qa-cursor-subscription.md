@@ -100,6 +100,21 @@ eligibility on that profile. Check previous submissions and history first.
 Keep monitoring until the hosted record is terminal. A local timeout cannot
 cancel a remote job.
 
+For a separately authorized one-time test, when the provider cannot confirm
+the served model and final billing category in advance, set
+`cli.verify_after_run` to `true`, `cli.substitution_blocked` to `null` and the
+single option's `included` to `null`. Keep only `grok-4.7` in the ranking and
+options, with `kind` set to `pin` and `available` true. Use this only for
+unknowns. Never replace an explicit exclusion or known substitution with null.
+All three spending protections must still hold before sending. The
+[provider guide](https://docs.grok.com/build/agents-window/cloud-agent#billing)
+describes plan usage. Only a final itemized entry establishes this run's bill.
+
+Keep the original plan for the audit. Require execution evidence of the exact
+pin and a final included bill with zero paid credit debit and zero new charges
+for the same run, alongside the browser archive. Missing or conflicting proof
+leaves the test blocked. Never resend to obtain a missing receipt.
+
 Use a clean disposable Factory clone on a published branch with no tracking
 config (`git switch --no-track -c "$branch" "origin/$branch"`). Use the
 reviewed [launcher](../scripts/qa_cursor_once.py) in that clone. Set
@@ -541,7 +556,7 @@ both `cli` and `checkout`.
 
 | Object | Required fields and refusal categories |
 | --- | --- |
-| `cli` | Exact boolean keys: `api_key_override` (`false`, else `api-key-override`), `substitution_blocked` (`true`, else `substitution-risk`), `cloud_eligible` (`true`, else `cloud-ineligible`), `remote_stop_attended` (`true`, else `stop-unattended`). The monitor-only control instead requires both `monitor_only: true` and `remote_stop_attended: false`. Unknown keys or missing `cli` return `invalid-input`. |
+| `cli` | Exact boolean keys: `api_key_override` (`false`, else `api-key-override`), `substitution_blocked` (`true`, else `substitution-risk`), `cloud_eligible` (`true`, else `cloud-ineligible`), `remote_stop_attended` (`true`, else `stop-unattended`). The monitor-only control instead requires both `monitor_only: true` and `remote_stop_attended: false`. Only the [one-time control](#one-disposable-browser-control-with-monitoring) can use `verify_after_run: true` with explicit nulls. Unknown keys or missing `cli` return `invalid-input`. |
 | `checkout` | Exact keys: `head` and `remote_head` (both equal to the frozen 40-char `head`), named `branch` (never empty, `HEAD` or `unknown`), `detached` (`false`), `published` (`true`), `dirty` (`false`) and `untracked` (`false`). Any dirty, unpushed, detached, wrong-revision, missing or unknown state returns `checkout-unsafe`; extra keys return `invalid-input`. |
 
 For direct-CLI `audit.json` (`"transport": "direct-cli"`), extend the unchanged
