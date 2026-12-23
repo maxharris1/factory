@@ -17,6 +17,7 @@ from lib.factory_md import QA_RUNNERS, QaEvidence, QaLane, validate_qa_prerequis
 from lib.pstack_pin import FACTORY_DIR
 from lib.qa_capabilities import INAPPLICABLE, MEASURED, UNAVAILABLE, UNVERIFIED
 from lib.qa_env_manifest import MANIFEST_ORIGINS, valid_scratch_path
+from lib.qa_lane_profiles import LaneSelection
 from lib.qa_runners._claude_cloud_exec import repository_binding_tag
 from lib.qa_storage import (
     HEARTBEAT_CAP,
@@ -70,6 +71,7 @@ _FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 _REPO_PATH = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$")
 _BLOB = re.compile(r"^[0-9a-f]{4,40}$")
 _SETTING = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+_LANE_POLICY_KEYS = frozenset({"schema", "reason", "default", "policy", "lane"})
 _ORIGIN_REPO = (
     r"s#/$##;s#\.git$##;s#^("
     r"https://([a-z0-9_.~%+=:-]*@)?github\.com(:[0-9]+)?/|"
@@ -122,6 +124,7 @@ class LaneFacts:
     environment_manifest: Mapping[str, object] | None = None
     knowledge: KnowledgeContext | None = None
     post_boot: PostBoot | None = None
+    lane_policy: Mapping[str, object] | None = None
     attempt: int = 1
     required_setting: str | None = None
 
@@ -264,6 +267,8 @@ def _check(facts: LaneFacts, runner: str) -> None:
             raise BriefError(f"{ref!r} is not an https:// link or a safe repo-relative path")
     if facts.environment_manifest is not None:
         _check_manifest(facts.environment_manifest, facts.run_id)
+    if facts.lane_policy is not None:
+        _check_lane_policy(facts.lane_policy, facts.lane_config)
     if facts.post_boot is not None:
         _check_post_boot(facts, runner)
     _check_links(facts)
@@ -322,6 +327,24 @@ def _check_manifest(manifest: Mapping[str, object], run_id: str) -> None:
         raise BriefError("invalid manifest lane or scratch resources")
     if not all(valid_scratch_path(path, lane) for path in paths):
         raise BriefError("invalid manifest scratch path")
+
+
+def _check_lane_policy(policy: Mapping[str, object], lane: QaLane) -> None:
+    if not isinstance(policy, Mapping) or policy.keys() != _LANE_POLICY_KEYS:
+        raise BriefError("expected a QA lane policy audit record")
+    try:
+        expected = LaneSelection(lane, None, policy["default"], policy["reason"], policy["policy"]).audit_record()
+    except (TypeError, ValueError):
+        raise BriefError("invalid QA lane policy audit record") from None
+    if (policy["reason"] == "variant_selected") is not (not policy["default"]):
+        raise BriefError("QA lane policy default flag disagrees with reason")
+    if (
+        type(policy["schema"]) is not str
+        or type(policy["lane"]) is not str
+        or policy["schema"] != expected["schema"]
+        or policy["lane"] != expected["lane"]
+    ):
+        raise BriefError("QA lane policy does not match lane_config")
 
 
 def _reject_constant(name: str) -> object:
@@ -929,6 +952,11 @@ def _health(facts: LaneFacts) -> str:
             "read its doctor steps, and run them after the check above. The health check passes only "
             "when both pass (if the skill is missing or names no doctor, the check above suffices)."
         )
+        if facts.lane_policy is not None and not facts.lane_policy["default"]:
+            check += (
+                " Even on a scoped lane, never skip the verify skill's doctor: an app answering ready "
+                "and a passing lane doctor never excuse a failing skill doctor."
+            )
     if lane.recover is not None:
         recover = "If the health check fails, run the recover command once:\n\n" + fenced(lane.recover) + "\n\n"
     else:
