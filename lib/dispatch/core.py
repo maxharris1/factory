@@ -59,7 +59,7 @@ from lib.dispatch.holds import HoldCoordinator
 from lib.dispatch.inbox import InboxCoordinator
 from lib.dispatch.linear_states import LinearStates
 from lib.dispatch.plan import PlanCoordinator
-from lib.dispatch.qa import QaCoordinator
+from lib.dispatch.qa import QaCoordinator, QaFeatureMapSource
 from lib.dispatch.retry import RetryCoordinator
 from lib.dispatch.review import ReviewCoordinator
 from lib.dispatch.schema import StateSchema
@@ -155,6 +155,7 @@ class DispatcherBase:
         hold_carry: HoldCarry | None = None,
         qa_diff: QaDiff | None = None,
         qa_targets: QaTargets | None = None,
+        qa_feature_map: QaFeatureMapSource | None = None,
         moved_head: MovedHeadProbe | None = None,
         stack_bounds: StackBoundsProbe | None = None,
         retarget_delta: RetargetDeltaProbe | None = None,
@@ -252,7 +253,8 @@ class DispatcherBase:
         self._deferred_ships: dict[tuple[str, str], TrackedTicket] = {}
         self.review = ReviewCoordinator(queue=queue, connect=self._connect, port=self)
         self.qa = QaCoordinator(
-            queue=queue, connect=self._connect, qa_diff=qa_diff, qa_targets=qa_targets, port=self
+            queue=queue, connect=self._connect, qa_diff=qa_diff, qa_targets=qa_targets, port=self,
+            qa_feature_map=qa_feature_map,
         )
         self.holds = HoldCoordinator(
             queue=queue,
