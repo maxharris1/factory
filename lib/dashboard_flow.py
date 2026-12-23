@@ -574,6 +574,43 @@ def _visit_at(starts: Sequence[float | None], at: int, created_at: float) -> int
     return at if at >= 0 else len(starts) - 1
 
 
+def flow_age_since(
+    chart: dict | None,
+    history: Sequence[JobStep],
+    current: str | None,
+    transitions: Sequence[Transition] = (),
+) -> float | None:
+    """The timestamp `job_flow` measures `state_age_seconds` from, or None."""
+    if chart is not None and current is not None and current not in chart_facts(chart).names:
+        current = None
+    if current is None:
+        return None
+    if transitions and transitions[-1].to_state == current:
+        return transitions[-1].at
+    steps = [(JOB_STATES[step.action], step) for step in history if step.action in JOB_STATES]
+    if steps and steps[-1][0] == current:
+        index = len(steps) - 1
+        while index > 0 and steps[index - 1][0] == current:
+            index -= 1
+        return float(steps[index][1].created_at)
+    return None
+
+
+def retick_flow(flow: dict, age_since: float | None, now: float) -> dict:
+    """Return a copy of a cached `job_flow` dict with ticking ages updated for `now`."""
+    visits = [
+        {**visit, "duration_seconds": int(max(0.0, now - visit["started_at"]))}
+        if visit["current"] and visit["started_at"] is not None
+        else visit
+        for visit in flow["visits"]
+    ]
+    return {
+        **flow,
+        "state_age_seconds": None if age_since is None else int(max(0.0, now - age_since)),
+        "visits": visits,
+    }
+
+
 def job_flow(
     chart: dict | None,
     history: Sequence[JobStep],

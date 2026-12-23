@@ -413,7 +413,9 @@ from lib.dashboard_flow import (
     JobStep,
     Transition,
     anchor_close,
+    flow_age_since,
     job_flow,
+    retick_flow,
     load_chart,
     shipped_facts,
     stop_facts,
@@ -749,6 +751,7 @@ class BuildCache:
     def __init__(self) -> None:
         self._records: dict[str, tuple[bytes, list[str]]] = {}
         self._rollups: dict[str, tuple[object, float, object]] = {}
+        self._by_version: dict[str, tuple[object, object]] = {}
 
     def record_texts(self, records: Mapping[str, dict]) -> RecordTexts:
         held: dict[str, tuple[bytes, list[str]]] = {}
@@ -776,6 +779,17 @@ class BuildCache:
             return cast(T, held[2])
         value = compute()
         self._rollups[name] = (key, now, value)
+        return value
+
+    def by_version(self, name: str, version: object, compute: Callable[[], T]) -> T:
+        """Reuse a pure database read while `version` (bracketed PRAGMA data_version) is unchanged."""
+        if version is None:
+            return compute()
+        held = self._by_version.get(name)
+        if held is not None and held[0] == version:
+            return cast(T, held[1])
+        value = compute()
+        self._by_version[name] = (version, value)
         return value
 
 
@@ -913,6 +927,7 @@ def collect_snapshot(
     inbox_waits: dict[tuple[str, str], tuple[str, str]] | None = None,
     project_registry: ProjectIdentityRegistry | None = None,
     cache: BuildCache | None = None,
+    db_version: Callable[[], object] | None = None,
 ) -> dict:
     """Read everything once. `last_cycle_at` is when the poller's last cycle
     ended (the live push passes it); without it poll health is "unknown".
@@ -962,7 +977,11 @@ def collect_snapshot(
     machines_state, machine_items, host = _machines_yaml(machines_path)
     connection = open_readonly(db_path)
     try:
+        version_before = db_version() if (cache is not None and db_version is not None) else None
         connection.execute("BEGIN")
+        tables = _tables(connection)
+        version_after = db_version() if version_before is not None else None
+        pinned_version = version_before if (version_before is not None and version_before == version_after) else None
         db = _read_db(
             connection,
             now,
@@ -970,6 +989,9 @@ def collect_snapshot(
             job_states if job_states is not None else JobStateConfig(),
             alive,
             host,
+            tables=tables,
+            cache=cache,
+            db_version=pinned_version,
         )
         telemetry = read_telemetry(connection, now)  # issue #93
         rules = read_project_rules(connection)  # issue #152
@@ -1010,15 +1032,24 @@ def collect_snapshot(
             reuse=None if cache is None else lambda ships, compute: cache.rollup("outcomes", ships, now, compute),
         )
         open_faults = fault_wake.read_open_faults(connection, lambda: self_deploy.own_repo(ROOT))
-        knowledge = dashboard_knowledge.ticket_knowledge(
-            connection,
-            set(db["ticket_records"]),
-            db["tables"],
-            orch,
-            registry=project_registry,
-            actions=ACTIONS,
-            now=now,
-        )
+        def read_knowledge() -> dict[tuple[str, str], dict[str, object]]:
+            return dashboard_knowledge.ticket_knowledge(
+                connection,
+                set(db["ticket_records"]),
+                db["tables"],
+                orch,
+                registry=project_registry,
+                actions=ACTIONS,
+                now=now,
+            )
+
+        if cache is not None and pinned_version is not None:
+            resolved_reg = dashboard_knowledge._project_registry(orch, project_registry)
+            reg_key = None if resolved_reg is None else resolved_reg.projects
+            knowledge_key = (pinned_version, frozenset(db["ticket_records"]), reg_key)
+            knowledge = cache.rollup("ticket knowledge", knowledge_key, now, read_knowledge)
+        else:
+            knowledge = read_knowledge()
         connection.execute("COMMIT")
     except sqlite3.Error as exc:
         raise DashboardError(f"cannot read database: {exc}") from exc
@@ -3056,11 +3087,21 @@ def _read_db(
     job_states: JobStateConfig = JobStateConfig(),
     alive: Alive | None = pid_alive,
     host: str = DEFAULT_ORCH_HOST,
+    *,
+    tables: set[str] | None = None,
+    cache: BuildCache | None = None,
+    db_version: object = None,
 ) -> dict:
     epoch.register(connection)
-    tables = _tables(connection)
+    if tables is None:
+        tables = _tables(connection)
+
+    def reuse(name: str, key: object, compute: Callable[[], T]) -> T:
+        if cache is None or db_version is None:
+            return compute()
+        return cache.by_version(name, (db_version, key), compute)
     jobs = "jobs" in tables
-    exposures = exposure.read_all(connection)
+    exposures = reuse("exposures", None, lambda: exposure.read_all(connection))
     owners = _item_owners(connection, tables)
     qa_job_rows = _qa_job_rows(connection, tables)
     sources = read_sources(connection)
@@ -3287,7 +3328,7 @@ def _read_db(
         external_at = "state.external_at" if "external_at" in state_columns else "NULL"
         closed_at = "state.closed_at" if "closed_at" in state_columns else "NULL"
         linear = "linear_states" in tables
-        titles = _feeder_titles(connection, tables)
+        titles = reuse("feeder titles", None, lambda: _feeder_titles(connection, tables))
         for row in connection.execute(
             f"""
             SELECT tracked.repo, tracked.ticket_id, tracked.tracker,
@@ -3403,16 +3444,22 @@ def _read_db(
         _visual_qa_for_holds(connection, tables, ticket_rows, wait_facts)
         _open_questions_for_tickets(connection, tables, ticket_rows)
     qa_runs = _qa_runs(connection, now, tables, ticket_info, qa_job_rows)
-    flows, retries, tracked_at = _ticket_flows(
-        connection,
-        {*ticket_info, *((repo.casefold(), ticket_id) for _, repo, ticket_id in active)},
-        {key: info.state for key, info in ticket_info.items()},
-        chart,
-        now,
-        tables,
-        exposures,
-        qa_runs.jobs,
-    )
+    flow_keys = {*ticket_info, *((repo.casefold(), ticket_id) for _, repo, ticket_id in active)}
+    flow_states = {key: info.state for key, info in ticket_info.items()}
+    if cache is not None and db_version is not None:
+        chart_key = None if chart is None else json.dumps(chart, sort_keys=True)
+        cached_flows, retries, tracked_at = cache.by_version(
+            "ticket flows",
+            (db_version, chart_key, frozenset(flow_keys), qa_runs.jobs),
+            lambda: _ticket_flows_raw(
+                connection, flow_keys, flow_states, chart, now, tables, exposures, qa_runs.jobs
+            ),
+        )
+        flows = {key: retick_flow(flow, age_since, now) for key, (flow, age_since) in cached_flows.items()}
+    else:
+        flows, retries, tracked_at = _ticket_flows(
+            connection, flow_keys, flow_states, chart, now, tables, exposures, qa_runs.jobs
+        )
     for key, info in ticket_info.items():
         flows[key] = anchor_close(flows[key], info.closed_at, now)
     for row, key in ticket_rows:
@@ -3431,7 +3478,7 @@ def _read_db(
             item["retries"] = retries[key]
         if ci_cause := ci_waits.get(key, {}).get("cause"):
             item["ci_cause"] = ci_cause
-    spent = ticket_totals(connection)
+    spent = reuse("ticket totals", None, lambda: ticket_totals(connection))
     ticket_records = {
         key: _ticket_record(info, flows[key], tracked_at.get(key), spent.get(key), chart, qa_runs.history.get(key, []))
         for key, info in ticket_info.items()
@@ -3537,7 +3584,7 @@ def _read_db(
                 for item in items
             ],
         }
-    facts = _inbox_facts(connection, tables)
+    facts = reuse("inbox facts", None, lambda: _inbox_facts(connection, tables))
     blocks = _blocked_feeder_refs(feeder, labels)
     inbox_history = {
         record_keys[key]: {
@@ -3643,9 +3690,9 @@ def _read_db(
         ]
 
     verdicts = None
-    handled: list[sqlite3.Row] = []
+    handled: list[Mapping[str, Any]] = []
     if "handled_comments" in tables:
-        handled = _handled(connection, tables)
+        handled = reuse("handled", None, lambda: [dict(row) for row in _handled(connection, tables)])
         verdicts = [_verdict_row(sources, row, now) for row in handled[:RECENT_VERDICTS]]
         oks: dict[tuple[str, str], list[str]] = {}
         for row in handled:
@@ -3894,7 +3941,7 @@ def _end_reasons(connection: sqlite3.Connection, job_ids: list[str]) -> dict[str
     return reasons
 
 
-def _ticket_flows(
+def _ticket_flows_raw(
     connection: sqlite3.Connection,
     keys: set[tuple[str, str]],
     states: dict[tuple[str, str], str | None],
@@ -3998,10 +4045,29 @@ def _ticket_flows(
             if key in keys:
                 retries[key] = retries.get(key, 0) + int(row["n"])
     flows = {
-        key: job_flow(chart, histories[key], states.get(key), now, recorded[key], tracked_at.get(key))
+        key: (
+            job_flow(chart, histories[key], states.get(key), now, recorded[key], tracked_at.get(key)),
+            flow_age_since(chart, histories[key], states.get(key), recorded[key]),
+        )
         for key in keys
     }
     return flows, retries, tracked_at
+
+
+def _ticket_flows(
+    connection: sqlite3.Connection,
+    keys: set[tuple[str, str]],
+    states: dict[tuple[str, str], str | None],
+    chart: dict | None,
+    now: float,
+    tables: set[str],
+    exposures: dict[str, exposure.Exposure],
+    qa_jobs: dict[str, QaJob],
+) -> tuple[dict[tuple[str, str], dict], dict[tuple[str, str], int], dict[tuple[str, str], float]]:
+    raw, retries, tracked_at = _ticket_flows_raw(
+        connection, keys, states, chart, now, tables, exposures, qa_jobs
+    )
+    return {key: flow for key, (flow, _) in raw.items()}, retries, tracked_at
 
 
 def _has_placeholder(value: object) -> bool:

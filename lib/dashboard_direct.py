@@ -209,6 +209,54 @@ class _CachedQaDetail:
         return self.mono_expiry is not None and mono_now >= self.mono_expiry
 
 
+class _DbProbe:
+    """Long-lived read-only SQLite probe returning (file_id, gen, data_version).
+
+    PRAGMA data_version increments whenever another connection commits. Using a
+    SQLite connection instead of raw descriptor reads avoids releasing POSIX
+    read locks held by other connections in this process.
+    """
+
+    def __init__(self, db: Path) -> None:
+        self._db = db
+        self._lock = threading.Lock()
+        self._probe: tuple[tuple[int, int], sqlite3.Connection, int] | None = None
+        self._generation = 0
+
+    def version(self) -> tuple[tuple[int, int], int, int] | None:
+        try:
+            facts = os.stat(self._db)
+        except OSError:
+            return None
+        identity = (facts.st_dev, facts.st_ino)
+        with self._lock:
+            try:
+                if self._probe is None or self._probe[0] != identity:
+                    self._close_unlocked()
+                    real = self._db.resolve(strict=True)
+                    connection = sqlite3.connect(
+                        real.as_uri() + "?mode=ro", uri=True, check_same_thread=False
+                    )
+                    self._generation += 1
+                    self._probe = (identity, connection, self._generation)
+                    connection.execute("PRAGMA query_only = ON")
+                _, connection, generation = self._probe
+                (data_version,) = connection.execute("PRAGMA data_version").fetchone()
+            except (OSError, RuntimeError, sqlite3.Error):
+                self._close_unlocked()
+                return None
+        return identity, generation, data_version
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_unlocked()
+
+    def _close_unlocked(self) -> None:
+        if self._probe is not None:
+            self._probe[1].close()
+            self._probe = None
+
+
 class QaRunDetails:
     def __init__(self, db: Path, evidence_root: Path | None) -> None:
         self._db = db
@@ -216,9 +264,7 @@ class QaRunDetails:
         self._cache: dict[str, _CachedQaDetail] = {}
         self._cache_lock = threading.Lock()
         self._forgotten = 0
-        self._probe: tuple[tuple[int, int], sqlite3.Connection, int] | None = None
-        self._probe_generation = 0
-        self._probe_lock = threading.Lock()
+        self._probe = _DbProbe(db)
 
     def read(self, run_id: str) -> dict | None:
         now = time.monotonic()
@@ -292,45 +338,10 @@ class QaRunDetails:
         )
 
     def _db_version(self) -> tuple | None:
-        """The database file's identity and a long-lived probe connection's data_version.
-
-        data_version changes whenever another connection commits. The probe
-        is a SQLite connection rather than raw reads of the database, -wal
-        and -shm files: closing a raw descriptor drops every POSIX lock this
-        process holds on that file, including the read locks that keep other
-        connections' snapshots consistent while the poller checkpoints.
-        """
-        try:
-            facts = os.stat(self._db)
-        except OSError:
-            return None
-        identity = (facts.st_dev, facts.st_ino)
-        with self._probe_lock:
-            try:
-                if self._probe is None or self._probe[0] != identity:
-                    self._close_probe()
-                    real = self._db.resolve(strict=True)
-                    connection = sqlite3.connect(
-                        real.as_uri() + "?mode=ro", uri=True, check_same_thread=False
-                    )
-                    self._probe_generation += 1
-                    self._probe = (identity, connection, self._probe_generation)
-                    connection.execute("PRAGMA query_only = ON")
-                _, connection, generation = self._probe
-                (data_version,) = connection.execute("PRAGMA data_version").fetchone()
-            except (OSError, RuntimeError, sqlite3.Error):
-                self._close_probe()
-                return None
-        return identity, generation, data_version
+        return self._probe.version()
 
     def close(self) -> None:
-        with self._probe_lock:
-            self._close_probe()
-
-    def _close_probe(self) -> None:
-        if self._probe is not None:
-            self._probe[1].close()
-            self._probe = None
+        self._probe.close()
 
 
 class DirectSnapshot:
@@ -364,6 +375,7 @@ class DirectSnapshot:
         self._due = float("-inf")
         self._marker: NewestCycleEnd | None = None
         self._cache = BuildCache()
+        self._probe = _DbProbe(db)
         self._refresher: threading.Thread | None = None
         self._closed = False
 
@@ -383,6 +395,7 @@ class DirectSnapshot:
             refresher = self._refresher
         if refresher is not None:
             refresher.join()
+        self._probe.close()
 
     def read(self, name: str) -> bytes | None:
         """A SNAPSHOT_FILES body from the current build; None for any other name."""
@@ -479,4 +492,5 @@ class DirectSnapshot:
             poll_seconds=poll_seconds,
             orch=orch,
             cache=self._cache,
+            db_version=self._probe.version,
         )
