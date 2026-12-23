@@ -9,7 +9,8 @@ from lib.dashboard_pages.common import _chip, _e, _num, _panel, _span, duration
 from lib.health import CODE_COMPONENTS, COMPONENTS, DASHBOARD, DASHBOARD_PUSH, OWNING_BOTS, WAITER
 from lib.dashboard_static import read_asset
 
-QUEUED = "Queued — usually applies within a minute."
+QUEUED = "Queued. Applies within about 2 minutes."
+DEVICE_QUEUED = "Queued — usually applies within a minute."
 READ_ONLY = "Sign in with GitHub to manage devices."
 WAITING = "waiting for the next check-in"
 NO_CHANGES = "No recent changes"
@@ -34,7 +35,7 @@ FRIENDLY_ERRORS = {
 
 CSS = read_asset("css/machine.css")
 SCRIPT = read_asset("js/machine.js").replace("__MC_MACHINE__", json.dumps({
-    "queued": QUEUED,
+    "queued": DEVICE_QUEUED,
     "readOnly": READ_ONLY,
     "waiting": WAITING,
     "noChanges": NO_CHANGES,
@@ -549,7 +550,7 @@ def _card(card: Card) -> str:
     problems_html = (
         '<div class="mc-m-comps mc-m-problems">'
         + "".join(
-            f'<span class="mc-m-comp {tone}"><span class="mc-m-sq" aria-hidden="true"></span>{_e(label)}</span>'
+            f'<span class="mc-m-prob {tone}"><span class="mc-m-sq" aria-hidden="true"></span>{_e(label)}</span>'
             for label, tone in card.problems
         )
         + "</div>"

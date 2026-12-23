@@ -267,15 +267,19 @@ LOGOUT_ARGV = {"claude": "auth logout", "codex": "logout"}
 LOGOUT_FAKE = """\
 #!/bin/sh
 home=${{{home_variable}:-default}}
+case "$home" in
+  /*) marker="$home.logged-out" ;;
+  *) marker="{tmp}/$home.logged-out" ;;
+esac
 if [ "$*" = "{argv}" ]; then
   printf '%s|%s|%s\\n' "$*" "$home" "$(env | cut -d= -f1 | tr '\\n' ' ')" >> {log}
   echo "logout said sk-logout-output for $home"
   echo "logout stderr sk-logout-stderr" >&2
   code=$(cat {code} 2>/dev/null || echo 0)
-  [ "$code" = 0 ] && [ ! -e {stick} ] && touch "$home.logged-out"
+  [ "$code" = 0 ] && [ ! -e {stick} ] && touch "$marker"
   exit "$code"
 fi
-if [ -e "$home.logged-out" ]; then
+if [ -e "$marker" ]; then
   {signed_out}
 fi
 exec {real} "$@"
@@ -296,6 +300,7 @@ class Logout:
         fake.write_text(LOGOUT_FAKE.format(
             home_variable=HOME_VARIABLE[harness], argv=LOGOUT_ARGV[harness], log=self.log,
             code=self.code, stick=self.stick, signed_out=SIGNED_OUT_REPLY[harness], real=real,
+            tmp=box.world.tmp,
         ), encoding="utf-8")
         fake.chmod(0o755)
         (box.world.device_home / ".factory-accounts").mkdir(exist_ok=True)

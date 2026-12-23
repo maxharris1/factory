@@ -5185,7 +5185,7 @@ def test_long_valid_device_names_preserve_lossless_account_squares_and_down_prob
     config_of(repro_machines)
     repro_snap = collect_snapshot(repro_db, repro_dir / "poll.log", now=now, machines_path=repro_machines)
     (repro_row,) = accounts.accounts_model(repro_snap)
-    assert repro_row.squares == (accounts.Square(local_48, "unchecked", True, True),)
+    assert repro_row.squares == (accounts.Square(local_48, "unchecked"),)
     repro_js = _script(repro_dir / "node", repro_snap, "accounts", ["mc-accounts"])
     assert repro_js["mc-accounts"] == _inner(accounts.main(repro_snap), "mc-accounts")
     assert _parse_account_squares(repro_js["mc-accounts"], repro_row.id) == [(local_48, "unchecked")]
@@ -5389,8 +5389,8 @@ def test_redacted_device_names_keep_distinct_account_squares_and_states(tmp_path
 
     (row,) = accounts.accounts_model(snap)
     assert row.squares == (
-        accounts.Square("[redacted]", "ok", True, True),
-        accounts.Square("[redacted]", "signed-out", True, True),
+        accounts.Square("[redacted]", "ok"),
+        accounts.Square("[redacted]", "signed-out"),
     )
     ssr = _inner(accounts.main(snap), "mc-accounts")
     js = _script(repro_dir / "node", snap, "accounts", ["mc-accounts"])["mc-accounts"]
@@ -5424,8 +5424,8 @@ def test_redacted_device_names_keep_distinct_account_squares_and_states(tmp_path
     down_snap = collect_snapshot(down_db, down_dir / "poll.log", now=now, machines_path=down_machines)
     (down_row,) = accounts.accounts_model(down_snap)
     assert down_row.squares == (
-        accounts.Square("[redacted]", "ok", True, True),
-        accounts.Square("[redacted]", "unreachable", True, True),
+        accounts.Square("[redacted]", "ok"),
+        accounts.Square("[redacted]", "unreachable"),
     )
     down_ssr = _inner(accounts.main(down_snap), "mc-accounts")
     down_js = _script(down_dir / "node", down_snap, "accounts", ["mc-accounts"])["mc-accounts"]

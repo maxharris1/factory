@@ -196,8 +196,8 @@ def test_drain_from_the_page_is_applied_audited_and_shown(mission: Mission, max_
         "id": first, "actor": "maxharris1", "device": "box", "field": "drain", "previous": False,
         "new": True, "result": "pending"}
     card = _device(mission.page(), "box")
-    assert "last change pending: drain false → true" in card
-    assert "waiting for the poller&#x27;s next cycle" in card, "pending until the poller adopts it"
+    assert "Last change (pending): finish jobs false → true" in card
+    assert "waiting for the next check-in" in card, "pending until the poller adopts it"
 
     mission.poller_adopts()
     published = mission.publish()
@@ -206,10 +206,10 @@ def test_drain_from_the_page_is_applied_audited_and_shown(mission: Mission, max_
     rows = {row["name"]: row for row in published["slots"]["devices"]}
     assert (rows["box"]["drain"], rows["pc"]["drain"]) == (True, False)
     card = _device(mission.page(), "box")
-    assert '<span class="chip warn">draining</span>' in card
+    assert '<span class="chip warn">Finishing jobs</span>' in card
     assert 'data-field="drain" aria-pressed="true"' in card
-    assert "3 of 6 slots held" in card
-    assert "last change applied: drain false → true" in card
+    assert "3 / 6 jobs" in card
+    assert "Last change (applied): finish jobs false → true" in card
     assert "applied" not in _device(mission.page(), "pc")
 
     status, answer = change(max_on_settings, field="slot_max", expect=6, value=4)
@@ -243,7 +243,7 @@ def test_a_stale_request_after_a_hand_edit_is_refused_and_shown(
 
     mission.publish()
     card = _device(mission.page(), "box")
-    assert re.search(r"last change refused: slot_max 5 → 4 · .*? · changed", card)
+    assert re.search(r"Last change \(refused\): max jobs 5 → 4 · Settings changed elsewhere", card)
     assert re.search(r'data-field="slot_max"[^>]*value="5"', card)
     assert "refused" not in _device(mission.page(), "pc")
 

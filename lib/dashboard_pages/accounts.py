@@ -284,7 +284,6 @@ class Square(NamedTuple):
     device: str
     state: str
     enabled: bool = True
-    primary: bool = False
 
 
 class Room(NamedTuple):
@@ -978,7 +977,7 @@ def _identity_key(raw_hash: object, fallback: str) -> str:
 def squares(account: dict, snapshot: dict) -> tuple[Square, ...]:
     devices = (snapshot.get("slots") or {}).get("devices") or []
     harness = str(account.get("harness") or "")
-    declared: dict[str, tuple[str, object, bool, bool]] = {}
+    declared: dict[str, tuple[str, object, bool]] = {}
     for entry in account.get("signed_in_on") or ():
         if isinstance(entry, dict) and entry.get("device"):
             dev_name = str(entry["device"])
@@ -986,7 +985,6 @@ def squares(account: dict, snapshot: dict) -> tuple[Square, ...]:
                 dev_name,
                 entry.get("status"),
                 entry.get("device_enabled") is not False,
-                entry.get("primary") is True,
             )
     probe_down: set[str] = set()
     disabled_devices: set[str] = set()
@@ -1008,7 +1006,7 @@ def squares(account: dict, snapshot: dict) -> tuple[Square, ...]:
         if ((harness and harness in (d.get("harnesses") or ())) or key in declared) and key not in seen:
             seen.add(key)
             ordered.append((key, name))
-    for key, (dev_name, _, _, _) in declared.items():
+    for key, (dev_name, _, _) in declared.items():
         if key not in seen:
             seen.add(key)
             ordered.append((key, dev_name))
@@ -1016,7 +1014,6 @@ def squares(account: dict, snapshot: dict) -> tuple[Square, ...]:
     for key, name in ordered:
         pair = declared.get(key)
         dev_enabled = (key not in disabled_devices) and (pair is None or pair[2])
-        primary = bool(pair and pair[3])
         if pair is None:
             state = "absent"
         elif key in probe_down:
@@ -1027,7 +1024,7 @@ def squares(account: dict, snapshot: dict) -> tuple[Square, ...]:
                 state = str(status)
             else:
                 state = "unchecked"
-        result.append(Square(name, state, dev_enabled, primary))
+        result.append(Square(name, state, dev_enabled))
     return tuple(result)
 
 

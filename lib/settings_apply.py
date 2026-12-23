@@ -1223,7 +1223,7 @@ class Applier:
             with self.claims() as held:
                 target, old_bytes, new_text, previous = self._plan(request, held)
                 mode = stat.S_IMODE(os.stat(target).st_mode)
-                backup = self._backup(target, old_bytes, mode)
+                backup = self._backup(old_bytes, mode, target=target)
                 _replace(target, new_text.encode("utf-8"), mode)
                 version = held.commit_version(self.machines)
         except Refused as refusal:
@@ -1946,24 +1946,27 @@ class Applier:
             return f"not restored: {refusal.error}"
         return None
 
-    def _backup(self, target: Path, data: bytes, mode: int) -> Path:
+    def _backup(self, data: bytes, mode: int, *, target: Path | None = None) -> Path:
+        dest = self.machines if target is None else target
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(self.clock()))
-        base = f"{target.name}.bak-settings-{stamp}"
+        base = f"{dest.name}.bak-settings-{stamp}"
         for suffix in ("", *(f"-{n}" for n in range(2, 100))):
-            path = target.with_name(base + suffix)
+            path = dest.with_name(base + suffix)
             try:
                 _write(path, data, mode, exclusive=True)
             except FileExistsError:
                 continue
-            self._prune_backups(target, preserve=path)
+            self._prune_backups(preserve=path, target=dest)
             return path
         raise OSError("no free backup name")
 
-    def _prune_backups(self, target: Path, keep: int = 20, *, preserve: Path | None = None) -> None:
-        prefix = f"{target.name}.bak-settings-"
+    def _prune_backups(self, keep: int = 20, *, preserve: Path | None = None,
+                       target: Path | None = None) -> None:
+        dest = self.machines if target is None else target
+        prefix = f"{dest.name}.bak-settings-"
         try:
             backups = sorted(
-                p for p in target.parent.iterdir()
+                p for p in dest.parent.iterdir()
                 if p.is_file() and not p.is_symlink() and p.name.startswith(prefix)
             )
         except OSError:

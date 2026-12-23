@@ -398,8 +398,6 @@ def _plan_remove(request: AccountRequest, old: MachinesConfig, machines: Path) -
     normalized = {**expect, "signed_in_on": sorted(devices) if _is_devices(devices) else devices}
     if normalized != previous and normalized != effective_previous:
         raise Refused("changed", effective_previous)
-    if inline:
-        raise Refused(f"primary login on {sorted(inline)[0]} cannot be removed here", effective_previous)
     if not account.paused:
         raise Refused("not-paused", effective_previous)
     after = tuple(item for item in old.accounts if item.id != account.id)
@@ -443,6 +441,10 @@ def plan(request: AccountRequest, old: MachinesConfig, text: str, machines: Path
     reason = running_job_blocker(old.accounts, after, pairs(old))
     if reason is not None:
         raise Refused(reason, previous)
+    if request.op == "remove":
+        inline = _inline_devices(old, _declared(old, request.account))
+        if inline:
+            raise Refused(f"primary login on {sorted(inline)[0]} cannot be removed here", previous)
     new_text = edit(text)
     if new_text is None:
         raise Refused("cannot edit the account's block", previous)

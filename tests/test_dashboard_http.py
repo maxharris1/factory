@@ -4251,7 +4251,7 @@ def test_published_fault_settings_round_trip(
     http_status, body = settings_client.raw("GET", "/status.json")
     assert http_status == 200
     published = json.loads(body)
-    title = f"{selector} cannot be reached"
+    title = f"{selector} is offline"
     if name != selector:
         assert name.encode() not in body
         assert settings_client.post("/api/settings", {**OWNER_FAULT, "device": name}) == (
