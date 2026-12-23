@@ -204,7 +204,11 @@ common root during rollback. Older runs may predate these markers.
 4. Return to plain `orch qa-worker` only after confirming all remote runs ended.
 
 The [worker tests](../tests/test_qa_grok_cli_worker.py) cover both cancellation
-orders and an early return to the plain worker.
+orders and an early return to the plain worker. They also verify that a missing
+CLI receipt holds the lane on `cursor-cloud` without fallback
+(`test_missing_personal_receipt_holds_the_lane_in_the_worker`) and that a fresh
+trusted refusal before first send falls back cleanly
+(`test_trusted_refusal_falls_back_before_first_send`).
 
 ## Redacted inputs
 
