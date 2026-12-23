@@ -20,6 +20,7 @@ from pathlib import Path
 from lib.qa_runners import (
     Lane, Launched, LaunchFailed, RunnerOutage, keeping_uncertain, submission_uncertain, uncertain_submission,
 )
+from lib.qa_runners.grok_cli_accounts import ProfileKey, measure_profile
 from lib.qa_runners.grok_cli_contract import (
     AbsenceDecision,
     ContractDecision,
@@ -38,6 +39,8 @@ from lib.qa_runners.grok_cli_lifecycle import (
     SCHEMA_RUN_ID_KEY,
     _RUN_ID_PATTERN,
     _STATE_FLAGS,
+    BoundRun,
+    RequestedProfile,
     _close_state_fd,
     _decode_json_bytes,
     _locked_run_file,
@@ -59,6 +62,7 @@ from lib.qa_runners.grok_cli_plan import (
     PROVIDER,
     SUPPORTED_CLI_PARAMS,
     CheckoutSpec,
+    ChildProfile,
     LaunchPlan,
     LaunchTarget,
     MeasuredCheckout,
@@ -97,6 +101,7 @@ _MAX_RECONCILE_PAGES = 5
 _MAX_RECONCILE_ITEMS = 200
 _SUBMITTING_KEYS = frozenset({"binding", "state"})
 _LAUNCHED_KEYS = frozenset({"binding", "state", "agent_id", "url"})
+_OWNER_KEYS = frozenset({"login_digest", "home", "grok_home"})
 _LIST_PAGE_KEYS = frozenset({SCHEMA_LIST_RUNS_KEY, SCHEMA_LIST_NEXT_CURSOR_KEY})
 _BRIEF_SEPARATOR = "----- QA brief -----"
 _FIXED_ENV: Mapping[str, str] = {"PATH": "/usr/bin:/bin", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
@@ -670,6 +675,38 @@ def _binding(plan: LaunchPlan) -> dict[str, object]:
     }
 
 
+@dataclass(frozen=True, repr=False)
+class SendOwner:
+    """The login and profile directories behind a submission. An account label can outlive both."""
+
+    login_digest: str
+    profile: ProfileKey
+
+
+def _measure_owner(env: Mapping[str, str], login_digest: str | None) -> SendOwner | None:
+    if login_digest is None:
+        return None
+    key = measure_profile(ChildProfile(env["HOME"], env["GROK_HOME"]))
+    if not isinstance(key, ProfileKey):
+        raise _fail("profile-not-isolated")
+    return SendOwner(login_digest, key)
+
+
+def _directory_pair(value: object) -> tuple[int, int] | None:
+    if type(value) is not list or len(value) != 2 or not all(type(part) is int for part in value):
+        return None
+    return value[0], value[1]
+
+
+def _decode_owner(raw: object) -> SendOwner | None:
+    if type(raw) is not dict or raw.keys() != _OWNER_KEYS or type(raw["login_digest"]) is not str:
+        return None
+    home, grok_home = _directory_pair(raw["home"]), _directory_pair(raw["grok_home"])
+    if home is None or grok_home is None:
+        return None
+    return SendOwner(raw["login_digest"], ProfileKey(home, grok_home))
+
+
 def _parse_receipt(
     raw: bytes, expected_binding: dict[str, object] | None = None
 ) -> tuple[str, Launched | None]:
@@ -680,12 +717,15 @@ def _parse_receipt(
         raise _uncertain("receipt-unreadable")
     if expected_binding is not None and receipt["binding"] != expected_binding:
         raise _fail("receipt-binding-mismatch")
+    if "owner" in receipt and _decode_owner(receipt["owner"]) is None:
+        raise _uncertain("receipt-unreadable")
+    keys = receipt.keys() - {"owner"}
     state = receipt.get("state")
     if state == "submitting":
-        if receipt.keys() != _SUBMITTING_KEYS:
+        if keys != _SUBMITTING_KEYS:
             raise _uncertain("receipt-unreadable")
         return "submitting", None
-    extra = receipt.keys() - _LAUNCHED_KEYS
+    extra = keys - _LAUNCHED_KEYS
     if (
         state == "launched"
         and _LAUNCHED_KEYS <= receipt.keys()
@@ -717,6 +757,16 @@ def _check_optional_regular(lanes: int, name: str) -> None:
         raise _uncertain("receipt-unreadable")
 
 
+def _load_receipt(lanes: int, stem: str) -> dict[str, object] | None:
+    raw = _read_optional_state(lanes, f"{stem}.pending") or _read_optional_state(lanes, f"{stem}.json")
+    if raw is None:
+        return None
+    _parse_receipt(raw)
+    receipt = _decode_json_bytes(raw)
+    assert isinstance(receipt, dict)
+    return receipt
+
+
 def _read_receipt(lanes: int, stem: str, binding: dict[str, object]) -> tuple[str, Launched | None]:
     pending_raw = _read_optional_state(lanes, f"{stem}.pending")
     if pending_raw is not None:
@@ -733,9 +783,14 @@ def _receipt_bytes(
     binding: dict[str, object],
     launched: Launched | None = None,
     *,
+    owner: SendOwner | None = None,
     reconciled: bool = False,
 ) -> bytes:
     receipt: dict[str, object] = {"binding": binding, "state": "submitting"}
+    if owner is not None:
+        receipt["owner"] = {
+            "login_digest": owner.login_digest, "home": owner.profile.home, "grok_home": owner.profile.grok_home,
+        }
     if launched is not None:
         receipt.update(state="launched", agent_id=launched.agent_id, url=launched.url)
         if reconciled:
@@ -752,9 +807,10 @@ def _write_receipt(
     binding: dict[str, object],
     launched: Launched | None = None,
     *,
+    owner: SendOwner | None = None,
     reconciled: bool = False,
 ) -> None:
-    raw = _receipt_bytes(binding, launched, reconciled=reconciled)
+    raw = _receipt_bytes(binding, launched, owner=owner, reconciled=reconciled)
     _write_state_bytes(lanes, stem, f"{stem}.json", raw)
 
 
@@ -907,6 +963,7 @@ def _commit_receipt(
     binding: dict[str, object],
     launched: Launched,
     *,
+    owner: SendOwner | None = None,
     reconciled: bool = False,
 ) -> None:
     name = f"{stem}.json"
@@ -914,8 +971,8 @@ def _commit_receipt(
     submitting_raw: bytes | None = None
     launched_raw: bytes | None = None
     try:
-        submitting_raw = _receipt_bytes(binding)
-        launched_raw = _receipt_bytes(binding, launched, reconciled=reconciled)
+        submitting_raw = _receipt_bytes(binding, owner=owner)
+        launched_raw = _receipt_bytes(binding, launched, owner=owner, reconciled=reconciled)
     except Exception:
         submitting_raw = None
     if submitting_raw is None or launched_raw is None:
@@ -1193,6 +1250,22 @@ class SavedRun:
     launched: Launched | None
 
 
+@dataclass(frozen=True, repr=False)
+class SentRun:
+    """What a completed receipt says was submitted. ``owner`` is None on a receipt that predates it."""
+
+    bound: BoundRun
+    owner: SendOwner | None
+
+
+def _sent_run(receipt: dict[str, object], agent_id: str) -> SentRun:
+    binding = receipt["binding"]
+    assert isinstance(binding, dict)
+    params = dict(binding["model_params"])
+    requested = RequestedProfile(model=binding["model"], effort=params.get("effort"))
+    return SentRun(BoundRun(agent_id, agent_id, binding["account"], requested), _decode_owner(receipt.get("owner")))
+
+
 class GrokCliSender:
     def __init__(self, config: GrokCliSendConfig) -> None:
         if not isinstance(config, GrokCliSendConfig):
@@ -1214,16 +1287,39 @@ class GrokCliSender:
         try:
             stem = _receipt_stem(lane_id)
             with _open_lanes(Path(self._config.work_root), None, create=False) as lanes:
-                raw = _read_optional_state(lanes, f"{stem}.pending") or _read_optional_state(lanes, f"{stem}.json")
-            if raw is None:
-                return None
-            _parse_receipt(raw)
+                receipt = _load_receipt(lanes, stem)
         except (LaunchFailed, RunnerOutage, UnicodeEncodeError):
             return None
-        receipt = _decode_json_bytes(raw)
-        assert isinstance(receipt, dict)
-        account = receipt["binding"].get("account")
+        binding = None if receipt is None else receipt["binding"]
+        account = binding.get("account") if isinstance(binding, dict) else None
         return account if type(account) is str else None
+
+    def sent_run(self, agent_id: str) -> SentRun | None:
+        """Return what the receipts say about ``agent_id``, or None without one. A conflicting or damaged one raises."""
+        named = 0
+        receipts: list[dict[str, object]] = []
+        try:
+            with _open_lanes(Path(self._config.work_root), None, create=False) as lanes:
+                for entry in os.listdir(lanes):
+                    if entry.startswith(".") or not entry.endswith(".json"):
+                        continue
+                    with suppress(LaunchFailed, RunnerOutage):
+                        raw = _decode_json_bytes(_read_optional_state(lanes, entry) or b"")
+                        if type(raw) is not dict or raw.get("agent_id") != agent_id:
+                            continue
+                        named += 1
+                        receipt = _load_receipt(lanes, entry.removesuffix(".json"))
+                        if receipt is not None and receipt.get("agent_id") == agent_id:
+                            receipts.append(receipt)
+        except (LaunchFailed, RunnerOutage, OSError):
+            return None
+        try:
+            found = {_sent_run(receipt, agent_id) for receipt in receipts}
+        except (KeyError, TypeError, ValueError):
+            raise _fail("receipt-binding-mismatch") from None
+        if len(found) > 1 or named != len(receipts):
+            raise _fail("receipt-binding-mismatch")
+        return found.pop() if found else None
 
     def may_have_sent(self, lane_id: str) -> bool:
         """Report whether the lane has a receipt, readable or not, without creating or locking anything."""
@@ -1252,13 +1348,11 @@ class GrokCliSender:
             _open_lanes(Path(self._config.work_root), None, create=False) as lanes,
             _locked_run_file(lanes, f"{stem}.lock"),
         ):
-            raw = _read_optional_state(lanes, f"{stem}.pending") or _read_optional_state(lanes, f"{stem}.json")
-            if raw is None:
+            receipt = _load_receipt(lanes, stem)
+            if receipt is None:
                 return None
-            _parse_receipt(raw)
-            receipt = _decode_json_bytes(raw)
-            assert isinstance(receipt, dict)
             binding = receipt["binding"]
+            assert isinstance(binding, dict)
             expected = {
                 "lane_id": lane.lane_id, "provider": PROVIDER, "repo": lane.repo,
                 "environment_fingerprint": environment_fingerprint(PROVIDER, lane.environment_name),
@@ -1328,6 +1422,7 @@ class GrokCliSender:
         *,
         contract: object = _NO_CONTRACT,
         now: object = None,
+        login_digest: str | None = None,
         revision_gate: Callable[[AbsenceDecision], None] | None = None,
         submission_gate: Callable[[], None] | None = None,
     ) -> Launched:
@@ -1335,6 +1430,7 @@ class GrokCliSender:
 
         Both gates run after the live probe and the submitting receipt, and before the CLI send. They refuse by
         raising ``LaunchFailed``. ``revision_gate`` also needs a complete listing without this binding.
+        ``login_digest`` puts the login and its profile directories on the receipt, for ``reconcile`` to compare.
         """
         stdin_flag = contract is not _NO_CONTRACT or revision_gate is not None
         if stdin_flag:
@@ -1351,7 +1447,8 @@ class GrokCliSender:
                 None if revision_gate is None else _prove_own_absence(command, validated, contract, self._config)
             )
             _check_new_send(validated, now)
-            _write_receipt(lanes, stem, binding)
+            owner = _measure_owner(command.env, login_digest)
+            _write_receipt(lanes, stem, binding, owner=owner)
             try:
                 if revision_gate is not None and absence is not None:
                     revision_gate(absence)
@@ -1366,16 +1463,34 @@ class GrokCliSender:
                     raise _fail("receipt-cleanup") from None
                 raise
             launched = _run_send(command, self._config, lanes, name)
-            _commit_receipt(lanes, stem, binding, launched)
+            _commit_receipt(lanes, stem, binding, launched, owner=owner)
             return launched
 
-    def reconcile(self, plan: object, *, now: object = None) -> Launched:
+    def reconcile(
+        self, plan: object, *, now: object = None, login_digest: str | None = None,
+        login_gate: Callable[[], None] | None = None,
+    ) -> Launched:
+        """Look up a lost reply, only under the login and profile directories that the receipt names.
+
+        ``login_gate`` raises unless ``login_digest`` is still the trusted login. It runs before the lookup and
+        again before the result is saved.
+        """
         with self._lane_session(plan, now) as (validated, command, lanes, stem, _name, binding):
             state, adopted = _read_receipt(lanes, stem, binding)
             if state == "absent":
                 raise _fail("nothing-to-reconcile")
             if adopted is not None:
                 return adopted
+            receipt = _load_receipt(lanes, stem)
+            owner = None if receipt is None else _decode_owner(receipt.get("owner"))
+
+            def check_owner() -> None:
+                if login_gate is not None:
+                    login_gate()
+                if _measure_owner(command.env, login_digest) != owner:
+                    raise _fail("receipt-binding-mismatch")
+
+            check_owner()
             expected = _own_binding(validated)
             matches = _list_matching_runs(command, expected, self._config)
             with _locked_lanes_dir(lanes):
@@ -1386,5 +1501,6 @@ class GrokCliSender:
             if len(candidates) > 1:
                 raise _uncertain("reconcile-ambiguous")
             launched = _verify_get_match(command, candidates[0], expected, self._config)
-            _commit_receipt(lanes, stem, binding, launched, reconciled=True)
+            check_owner()
+            _commit_receipt(lanes, stem, binding, launched, owner=owner, reconciled=True)
             return launched

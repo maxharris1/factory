@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import stat
 from collections import Counter, defaultdict
@@ -272,6 +273,18 @@ def _collect_bindings(
     return min(item.observed_at for item in records), bindings
 
 
+def trusted_identity(evidence: TrustedEvidence | None, profile: ProfileKey) -> tuple[str, str] | None:
+    """Return the login digest and account that trusted evidence names for the profile, or None unless both are unique.
+
+    It is for control of a run already sent, so it accepts evidence of any age.
+    """
+    collected = _collect_bindings(evidence, profile, math.inf, math.inf, defaultdict(set))
+    if isinstance(collected, Refusal):
+        return None
+    identities = {(login_digest(item.login), item.account) for item in collected[1]}
+    return identities.pop() if len(identities) == 1 else None
+
+
 def _candidate_scope(
     candidate: Candidate, request: PinRequest, target: LaunchTarget,
 ) -> tuple[dict[str, object], str] | Refusal:
@@ -388,6 +401,10 @@ class SelectedScope:
     login_observed_at: int
 
 
+def login_digest(login: str) -> str:
+    return hashlib.sha256(json.dumps(login).encode()).hexdigest()
+
+
 def _selected_scope(bound: BoundCandidate, launch: LaunchPlan) -> SelectedScope:
     # bind() already authenticated the entire snapshot including observed_at.
     # Only the observation clock can advance without changing this qualification.
@@ -396,7 +413,7 @@ def _selected_scope(bound: BoundCandidate, launch: LaunchPlan) -> SelectedScope:
     lane = launch.lane
     assert lane.model is not None
     return SelectedScope(
-        hashlib.sha256(json.dumps(bound.login).encode()).hexdigest(),
+        login_digest(bound.login),
         scope_digest(
             {"base_ref": lane.base_ref, "subscription": proof}, repo=lane.repo,
             environment_name=lane.environment_name, model=lane.model,
