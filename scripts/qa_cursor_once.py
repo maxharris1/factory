@@ -41,10 +41,19 @@ def published(root: Path, checkout: dict) -> bool:
     ref = f"refs/heads/{branch}"
     if planner._git(root, "symbolic-ref", "-q", "HEAD") != ref or planner._git(root, "rev-parse", "HEAD") != head:
         return False
-    # Use the operator's normal Git access for this read only. Never pass it to Grok.
+    # Keep normal operator Git access for this read, without inherited repository
+    # overrides. Check URL rewrites under exactly the environment used for the fetch.
+    git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    git_env.update(GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="https:ssh", PATH="/usr/bin:/bin")
+    resolved = subprocess.run(
+        ["git", "ls-remote", "--get-url", "origin"], cwd=root, env=git_env, check=True,
+        timeout=10, stdin=subprocess.DEVNULL, capture_output=True,
+    )
+    if resolved.stdout != origin.encode() + b"\n":
+        return False
     remote = subprocess.run(
         ["git", "ls-remote", "--exit-code", "--heads", "origin", ref], cwd=root,
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, check=True, timeout=30,
+        env=git_env, check=True, timeout=30,
         stdin=subprocess.DEVNULL, capture_output=True,
     )
     return remote.stdout == f"{head}\t{ref}\n".encode()

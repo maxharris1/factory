@@ -1121,13 +1121,24 @@ def test_control_checkout_checks_real_local_branch_and_published_head(tmp_path, 
     original = subprocess.run
 
     def remote(cmd, **kwargs):
-        if "ls-remote" in cmd:
+        if "ls-remote" in cmd and "--get-url" not in cmd:
+            assert "GIT_DIR" not in kwargs["env"]
+            assert "GIT_CONFIG_COUNT" not in kwargs["env"]
             assert cmd[-2:] == ["origin", f"refs/heads/{BRANCH}"]
             return reply
         return original(cmd, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", remote)
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "absent"))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "invalid")
+    home = tmp_path.parent / (tmp_path.name + "-operator")
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
     assert control.published(tmp_path, checkout)
+    config = home / ".gitconfig"
+    config.write_text(f' [url "{tmp_path.as_uri()}/"]\n  insteadOf = https://github.com/\n')
+    assert not control.published(tmp_path, checkout)
+    config.unlink()
     reply.stdout = b""
     assert not control.published(tmp_path, checkout)
     reply.stdout = f"{head}\trefs/heads/{BRANCH}\n".encode()
