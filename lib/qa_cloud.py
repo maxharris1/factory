@@ -15,6 +15,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import stat
 import struct
@@ -1926,7 +1927,11 @@ class QaWorker:
             return
         with self._progress_lock:
             try:
-                recorder.attribute_build(Attempt(row.lane_id, row.run_id, row.attempt, row.runner), self.version, role)
+                # A container name can have exactly the format of a short Git revision.
+                version = self.version
+                if type(version) is str and version == socket.gethostname():
+                    version = None
+                recorder.attribute_build(Attempt(row.lane_id, row.run_id, row.attempt, row.runner), version, role)
             except Exception as exc:
                 self._note_progress_error(row, exc)
 

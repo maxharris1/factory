@@ -131,6 +131,9 @@ and how a failed observation is reproduced. Rehearsals earn no production credit
   `qa-progress/late/`, outside the [diagnosis](../tests/test_qa_lane_diagnosis.py).
   First visibility gives an upper bound on the event time. Its lower bound
   remains unknown even if the object was absent from the closing listing.
+  The [QA worker](../lib/qa_cloud.py) records an unknown revision if the
+  supplied build identifier matches its hostname, even on containers with
+  twelve hexadecimal characters in the hostname.
   The [cloud tests](../tests/test_qa_cloud.py) distinguish an absent object,
   an incomplete or failed listing and a restart that lost the listing.
   After bucket deletion, [run detail](../tests/test_qa_run_detail.py) and the

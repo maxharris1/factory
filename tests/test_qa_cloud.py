@@ -22150,12 +22150,17 @@ def test_build_attribution_new_attempt_by_b_is_separate(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "version", [None, "", "A" * 12, "a" * 40, "0a1b2c3d4e5", socket.gethostname(), "user@acct", 0xA1B2C3D4E5F6],
-    ids=["none", "empty", "upper", "full-sha", "short", "hostname", "account", "int"],
+    "version",
+    [None, "", "A" * 12, "a" * 40, "0a1b2c3d4e5", socket.gethostname(), "user@acct", 0xA1B2C3D4E5F6, "abc123def456"],
+    ids=["none", "empty", "upper", "full-sha", "short", "hostname", "account", "int", "hex-hostname"],
 )
-def test_build_attribution_rejects_malformed_versions(tmp_path: Path, version: object) -> None:
+def test_build_attribution_rejects_malformed_versions(
+    tmp_path: Path, version: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import getpass
 
+    if version == "abc123def456":
+        monkeypatch.setattr(socket, "gethostname", lambda: "abc123def456")
     lab = Lab(tmp_path, lanes=1)
     lab.worker.version = version  # type: ignore[assignment]
     lab.enqueue(ids=2)
