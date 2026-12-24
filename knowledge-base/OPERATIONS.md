@@ -314,6 +314,13 @@ changes nothing. Just before each new send, the worker rechecks the account
 binding, live policy and dated proofs. It also needs the approved stop command
 in both the sending and the lifecycle CLI.
 
+The optional [monitor-only worker](../docs/qa-grok-composer.md) uses a different
+contract for the pinned unified CLI. It tracks one active remote run and cannot
+cancel it from the PC. An unconfirmed send or stop holds the slot across restarts.
+Keep the original profile, worker source and private receipt directory available
+until the provider confirms completion. The worker never accepts a workspace trust
+prompt. The ordinary worker command leaves this option off.
+
 Any other value stops new sends at the next worker start and keeps status and
 stop for runs already sent. Preserve the common Cursor work root and the
 original CLI source. The [runner](../lib/qa_runners/cursor_cloud.py) records

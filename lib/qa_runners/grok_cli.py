@@ -7,7 +7,7 @@ from math import isfinite
 from pathlib import Path
 from time import time
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeGuard
 
 from lib.qa_runners import (
     AgentInfo,
@@ -91,6 +91,7 @@ from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 from lib.redact import redact
 
 if TYPE_CHECKING:
+    from lib.qa_runners.grok_monitor import MonitorPolicy
     from lib.qa_runners.grok_cli_qualification import ControlVerification, RevisionControl
 
 __all__ = [
@@ -150,7 +151,7 @@ _CONTROL_ONLY_REFUSAL_CODES = frozenset({
     "control-proof-refused", "qualification-scope-mismatch",
 })
 _TRANSPORT_ONLY_REFUSAL_CODES = frozenset({
-    "config", "invalid-binding", "invalid-agent-id", "stop-unconfigured", "stale-binding", "swapped-profile",
+    "config", "invalid-binding", "invalid-agent-id", "stop-unconfigured", "stale-binding", "swapped-profile", "lane-required",
     "ping-refused",
 })
 # What GrokCliSender raises, without its prefix, when a lane's receipt, listing or send is in doubt.
@@ -494,10 +495,11 @@ class ProofBundleVerdict:
             raise ValueError("a refused proof bundle verdict cannot carry an absence decision")
 
 
-def _is_finite_number(value: object) -> bool:
+def _is_finite_number(value: object) -> TypeGuard[int | float]:
     if type(value) not in (int, float):
         return False
     try:
+        assert isinstance(value, (int, float))
         return isfinite(value)
     except OverflowError:
         return False
@@ -632,6 +634,22 @@ def verify_proof_bundle(
     max_age_seconds: object,
 ) -> ProofBundleVerdict:
     """Verify the five bound production proofs against launch_plan in FIRST_MISSING_PROOF_ORDER."""
+    result = _verify_proofs(bundle, launch_plan, contract_decision, now, max_age_seconds, _BUNDLE_PROOF_CHECKS)
+    assert result is not None
+    return result
+
+
+def monitor_evidence_issue(
+    bundle: object, plan: LaunchPlan, now: int | float, max_age: float
+) -> ProofBundleVerdict | None:
+    """Billing, served profile and private evidence only. Never authorizes a conventional transport."""
+    return _verify_proofs(bundle, plan, None, now, max_age, _BUNDLE_PROOF_CHECKS[:3])
+
+
+def _verify_proofs(
+    bundle: object, launch_plan: object, contract_decision: object, now: object, max_age_seconds: object,
+    checks: tuple[tuple[str, str, type[ProofScope], _ProofDomainCheck], ...],
+) -> ProofBundleVerdict | None:
     if not _is_finite_number(now) or not _is_finite_number(max_age_seconds) or max_age_seconds < 0:
         return ProofBundleVerdict(_FIRST_BUNDLE_PROOF, "invalid-clock", None)
     if type(launch_plan) is not LaunchPlan:
@@ -640,8 +658,9 @@ def verify_proof_bundle(
     if code is not None:
         return ProofBundleVerdict(_FIRST_BUNDLE_PROOF, code, None)
 
+    assert isinstance(bundle, ProductionProofBundle)
     absence: AbsenceDecision | None = None
-    for proof_name, slot, proof_cls, domain_check in _BUNDLE_PROOF_CHECKS:
+    for proof_name, slot, proof_cls, domain_check in checks:
         proof = getattr(bundle, slot)
         if type(proof) is not proof_cls:
             return ProofBundleVerdict(proof_name, "missing-proof", None)
@@ -658,6 +677,8 @@ def verify_proof_bundle(
             return ProofBundleVerdict(proof_name, outcome, None)
         if isinstance(outcome, AbsenceDecision):
             absence = outcome
+    if contract_decision is None and checks is not _BUNDLE_PROOF_CHECKS:
+        return None
     return ProofBundleVerdict(None, None, absence)
 
 
@@ -805,6 +826,38 @@ def plan_production_launch(
     """
     planned = _plan_candidates(lane, opt_in, now=now, saved_account=saved_account)
     return planned if isinstance(planned, ReadinessDecision) else planned.preparations[0]
+
+
+def monitor_candidates(
+    lane: Lane, opt: ProductionOptIn, now: float, read: Callable[[ProfileKey], tuple[int, bytes]]
+) -> tuple[tuple[LaunchPlan, SelectedScope], ...]:
+    """Select only included, freshly authenticated profiles on the pinned message-only CLI."""
+    if _opt_in_issue(opt, now) or opt.cli_version != "2.0.25" or opt.max_age_seconds > DEFAULT_MAX_AGE_SECONDS:
+        raise LaunchFailed("grok-monitor-opt-in")
+    pin = resolve_pin(lane, approved_models=opt.approved_models, operator_pin=opt.operator_pin)
+    if pin != PinRequest("grok-4.7"):
+        raise LaunchFailed("grok-monitor-pin")
+    target = LaunchTarget(
+        lane_id=lane.lane_id, brief=lane.brief, repo=lane.repo, base_ref=lane.base_ref,
+        account=_UNSELECTED_ACCOUNT, environment_name=lane.environment_name,
+        approved=opt.approved_models, cli_params=frozenset(),
+    )
+    checkout, base = _checkout_pair(opt, lane.repo)
+    if base is not None and type(checkout) is CheckoutSpec and lane.commits == (checkout.trusted_base,):
+        if not _matching_base(checkout, base):
+            raise LaunchFailed("grok-monitor-base")
+        checkout = base
+    selection = select(
+        opt.candidates, pin, target, now, checkout, opt.environ,
+        evidence=opt.evidence, states=opt.states, max_age_seconds=opt.max_age_seconds,
+        post_gates=(whoami_gate(read),),
+    )
+    if isinstance(selection, NoSelection):
+        raise LaunchFailed("grok-monitor-ineligible")
+    return tuple(
+        (plan, scope) for plan, scope in zip(selection.order, selection.scopes, strict=True)
+        if lane.commits == tuple(dict.fromkeys((plan.head, plan.trusted_base)))
+    )
 
 
 def _plan_candidates(
@@ -1602,7 +1655,9 @@ class GrokCliTransport:
         if states is None:
             return self._opt_in
         # A reader may return more accounts than it was asked for, or create a state for a missing one when indexed.
-        return replace(self._opt_in, states=lambda _names: {account: states([account]).get(account)})
+        return replace(self._opt_in, states=lambda _names: {
+            name: state for name, state in states([account]).items() if name == account
+        })
 
     def launch(self, lane: Lane) -> Launched:
         try:
@@ -1940,6 +1995,7 @@ class PersonalCliSource:
         default=None, kw_only=True
     )
     lifecycles: Mapping[str, GrokCliLifecycle] | None = field(default=None, kw_only=True)
+    monitor: MonitorPolicy | None = field(default=None, kw_only=True)
 
 
 def load_personal_transport(
@@ -1960,6 +2016,12 @@ def load_personal_transport(
         opt_in = replace(opt_in, enabled=opt_in.enabled is True and environ.get(PERSONAL_CLI_ENV) == "on")
         if type(opt_in.candidates) in (tuple, list):
             opt_in = bind(opt_in, source.read_status)
+    if source.monitor is not None:
+        from lib.qa_runners.grok_monitor import MonitorTransport
+
+        if type(opt_in) is not ProductionOptIn or source.lifecycle is not None or source.lifecycles is not None:
+            raise LaunchFailed("grok-transport-config")
+        return MonitorTransport(opt_in, source.sender, source.read_status, source.clock, source.monitor)
     return GrokCliTransport(
         opt_in,  # type: ignore[arg-type]
         source.sender, lifecycle=source.lifecycle, lifecycles=source.lifecycles, attempts=source.attempts,
