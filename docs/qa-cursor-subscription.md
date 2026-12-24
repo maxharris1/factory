@@ -130,7 +130,14 @@ python3 -IB scripts/qa_cursor_subscription.py select < "$private/plan.json" &&
   python3 -IB scripts/qa_cursor_once.py send-once "$binary" "$profile" "$grok_home" < "$private/plan.json"
 ```
 
-This replaces the manual send. Use the same PC user for both accounts.
+To diagnose Git access independently, run
+`python3 -IB scripts/qa_cursor_once.py check-checkout "$profile" "$grok_home"`
+in the clean disposable clone. It compares branch visibility with the
+operator and isolated Git environments. It never invokes Grok, reads a
+reservation or submits anything. A mismatch today cannot establish the
+outcome of a past attempt. Keep any prior reservation intact.
+
+The launcher replaces the manual send. Use the same PC user for both accounts.
 The launcher reserves `~/.factory-cursor-browser-once` before calling the CLI
 and stores the plan and reply there privately. Read the child exit code from
 `exit.json` when available. If the child timed out or its exit is missing,

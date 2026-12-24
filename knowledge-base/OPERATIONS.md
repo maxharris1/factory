@@ -112,7 +112,9 @@ under one PC user. Its [tests](../tests/test_qa_cursor_subscription.py) cover
 uncertain replies and refusal of a second send. With separate authorization,
 `verify_after_run` defers model attribution and the final billing category to
 the audit for one pinned Grok 4.7 control. All three spend protections remain
-mandatory before launch. This option leaves dispatch unchanged.
+mandatory before launch. The launcher checks remote access with the same isolated
+environment as the send. A failed send records only a fixed category in
+`failure.json` and keeps the reservation. This option leaves dispatch unchanged.
 
 Temporary spending blocks require both the provider cutoff (`spend_blocked_until`
 in Unix seconds) and a confirmed upper bound on time through final billing

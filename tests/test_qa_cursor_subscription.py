@@ -1087,7 +1087,7 @@ def test_subscription_control_one_reservation_even_on_uncertainty(monkeypatch, t
         if exit_code == 124:
             raise subprocess.TimeoutExpired(cmd, 120)
         kwargs["stdout"].write(b'{"private":true}')
-        return subprocess.CompletedProcess(cmd, exit_code)
+        return subprocess.CompletedProcess(cmd, exit_code, stderr=b"repository not found PRIVATE-DATA")
 
     monkeypatch.setattr(control.subprocess, "run", send)
     launch = lambda: control.once(packet, binary, home, grok_home, root, state)
@@ -1098,6 +1098,14 @@ def test_subscription_control_one_reservation_even_on_uncertainty(monkeypatch, t
     assert control.once(packet, binary, grok_home, home, root, state) == "profile-refused"
     assert launch() == "binary-refused"
     monkeypatch.setattr(control, "DIGEST", hashlib.sha256(binary.read_bytes()).hexdigest())
+    def refuse_child(path, checkout, child):
+        assert child["HOME"] == str(home) and child["GROK_HOME"] == str(grok_home)
+        assert child["GIT_CONFIG_NOSYSTEM"] == "1" and "UNRELATED" not in child
+        raise subprocess.CalledProcessError(128, "git", stderr=b"could not read username PRIVATE-DATA")
+
+    monkeypatch.setattr(control, "published", refuse_child)
+    assert launch() == "checkout-refused-git-access"
+    assert not state.exists() and not calls
     monkeypatch.setattr(control, "published", lambda *_: False)
     assert launch() == "checkout-refused"
     assert not state.exists() and not calls
@@ -1108,6 +1116,11 @@ def test_subscription_control_one_reservation_even_on_uncertainty(monkeypatch, t
         assert not (state / "exit.json").exists()
     else:
         assert json.loads((state / "exit.json").read_text()) == {"local_exit": exit_code}
+    if exit_code:
+        category = "timeout" if exit_code == 124 else "git-access"
+        assert json.loads((state / "failure.json").read_text()) == {"category": category}
+    else:
+        assert not (state / "failure.json").exists()
     assert launch() == "already-reserved"
     assert len(calls) == 1
 
@@ -1203,3 +1216,18 @@ def test_receipt_control_qualifies_only_on_actual_execution_and_final_included_b
                             ("billing", {"paid_credit_debit": 1}), ("billing", {"new_charges": 1}),
                             ("billing", {"category": "unknown"})):
         assert pilot.audit(packet | {section: packet[section] | change}, NOW)["pilot"] == "blocked"
+
+
+def test_visibility_comparison_never_sends_or_prints_errors(tmp_path, monkeypatch):
+    from scripts import qa_cursor_once as control
+
+    monkeypatch.setattr(control.planner, "child_env", lambda *a, **k: (("HOME", "isolated"),))
+    monkeypatch.setattr(control.planner, "_git", lambda *a: "refs/heads/test")
+    def visibility(root, checkout, env):
+        if env is None:
+            return True
+        assert env == {"HOME": "isolated"}
+        raise subprocess.CalledProcessError(128, "git", stderr=b"PRIVATE could not read username")
+    monkeypatch.setattr(control, "published", visibility)
+    assert control.check_checkout(tmp_path, tmp_path, tmp_path) == "operator=ok isolated=git-access"
+    assert not list(tmp_path.iterdir())
