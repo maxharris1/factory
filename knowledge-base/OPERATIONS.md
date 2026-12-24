@@ -2,6 +2,15 @@
 
 [Guide](README.md) · Operator · Recheck when the deployment boundary or recovery process changes.
 
+## Service working directory
+
+The [detach helper](../deploy/host-pidns.sh) starts children in the service
+account's absolute home directory, or at the filesystem root if no absolute
+home is set. Use absolute paths for service arguments. Existing processes
+retain their original working directory until restarted. The
+[shell tests](../tests/test_host_pidns.py) check the child PID and directory
+and ensure the launcher's own directory is unchanged.
+
 ## Start a fresh investigation
 
 1. Identify the project, task, trusted revision, permitted actions and observation

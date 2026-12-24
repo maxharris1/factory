@@ -487,3 +487,28 @@ def test_wsl_boot_leaves_another_boot_command_for_a_person_to_merge(tmp_path: Pa
     assert BOOT_LINE in result.stderr
     assert "merge by hand: join both with ;" in result.stderr
     assert conf.read_bytes() == before
+
+
+@pytest.mark.parametrize("shell", ["bash", "sh"])
+def test_detach_leaves_temporary_caller_directory_without_moving_parent(tmp_path: Path, shell: str) -> None:
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    home = tmp_path / "service home"
+    home.mkdir()
+    launch = """
+        . "$1"
+        factory_detach sh -c 'pwd -P; echo "$$"' >"$2" </dev/null || exit 1
+        child=$!
+        wait "$child" || exit 1
+        pwd -P
+        echo "$child"
+    """
+    output = tmp_path / "result"
+    run = subprocess.run(
+        [shell, "-c", launch, "shell", str(HELPER), str(output)], cwd=caller,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(home)}, text=True,
+        capture_output=True, check=True, timeout=10,
+    )
+    parent_dir, pid = run.stdout.splitlines()
+    assert Path(parent_dir) == caller.resolve()
+    assert output.read_text().splitlines() == [str(home.resolve()), pid]

@@ -65,14 +65,25 @@ factory_host_pidns_or_refuse() {
 # A background child of a non-interactive shell does not lead its group, so
 # setsid and perl exec in place and $! stays the service pid.
 factory_detach() {
+    factory_detach_wait=1
     if command -v setsid >/dev/null 2>&1; then
-        setsid nohup "$@" &
+        set -- setsid nohup "$@"
     elif command -v perl >/dev/null 2>&1; then
-        nohup perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or exit 127' "$@" &
+        set -- nohup perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or exit 127' "$@"
     else
-        nohup "$@" &
-        return 0
+        set -- nohup "$@"
+        factory_detach_wait=0
     fi
+    # Leave a temporary operator checkout before starting a long-lived service.
+    # Only the background child moves. exec preserves the supervised PID.
+    (
+        case "${HOME:-}" in
+            /*) cd "$HOME" || exit 1 ;;
+            *) cd / || exit 1 ;;
+        esac
+        exec "$@"
+    ) &
+    [ "$factory_detach_wait" = 1 ] || return 0
     factory_detach_tries=0
     while [ "$factory_detach_tries" -lt 500 ]; do
         factory_detach_pgid="$(ps -o pgid= -p "$!" 2>/dev/null | tr -d ' ')"
