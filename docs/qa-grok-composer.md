@@ -78,3 +78,48 @@ operator reconciliation. Never delete a reservation or resend. A host may
 supply an independently matched attempt binding in MonitorPolicy.reconcile
 to drain a lost reply. This cannot restore a QA verdict. Only normal evidence
 collection and verification can do that.
+
+## Import a finished browser control
+
+Use [import_control](../lib/qa_runners/grok_control.py) from the trusted host
+only. Preserve the original monitor-only plan, the unmodified private
+control.tar, the full same-profile cloud get JSON and the independently
+matched cloud ID. Keep all of them outside project directories. Obtain the
+environment from verified hosted state. Neither the requested environment
+nor the model label on the welcome screen proves execution.
+
+The packet uses the [direct audit format](qa-cursor-subscription.md). Include
+the initial preflight fields plus send, run, serving, billing and browser.
+Omit retained, stop and production. The importer computes retained evidence
+itself. Set reconciled only after checking that the provider shows a single
+matching run. Use the original profile tag for the packet account, the first
+16 hex characters of SHA-256 over the exact UTF-8 cloud ID for run_id, and
+the cursor-cloud environment fingerprint for environment. The worker uses
+its configured account alias separately. An explicitly deferred model check
+from the control kit can be evaluated on a completed audit only. It cannot
+enable preflight selection for a production lane.
+
+Construct control_plan from the original control checkout, isolated profile,
+fixed browser assignment and measured host account. Preserve the actual
+control revision, trusted base, environment, branch and original observation
+times. Never substitute the live PR or advance any timestamp. The host must
+verify the account, source authenticity and private storage independently.
+
+```python
+from lib.qa_runners.grok_control import import_control
+from lib.qa_runners.grok_cli_qualification import RevisionControl
+
+record = import_control(
+    control_plan, qualification_id=approved_id, packet=packet,
+    expected_bc_id=matched_id, get_json=private_get, archive=private_archive, now=now,
+)
+revision = RevisionControl(record, authority, "grok-cloud-composer-v1")
+```
+
+Supply the revision in MonitorPolicy.controls. The separate authority
+still checks scope, expiration and revocation. A hosted launch or a verified
+archive alone cannot activate dispatch. The importer rechecks the local
+archive digest against the hosted export and regrades the recorded browser
+interactions and screenshot hashes against the fixed Factory fixture.
+The result only qualifies the scripted control. It cannot certify another
+repository, a PR verdict, remote cancellation or provider judgment.

@@ -318,7 +318,11 @@ The optional [monitor-only worker](../docs/qa-grok-composer.md) uses a different
 contract for the pinned unified CLI. It tracks one active remote run and cannot
 cancel it from the PC. An unconfirmed send or stop holds the slot across restarts.
 Keep the original profile, worker source and private receipt directory available
-until the provider confirms completion. The worker never accepts a workspace trust
+until the provider confirms completion. Use the
+[private control importer](../lib/qa_runners/grok_control.py) to check a
+completed control against its hosted identity, itemized billing and retained
+browser archive. [Control tests](../tests/test_qa_grok_control.py) cover
+mismatched runs, paid usage and damaged evidence. The worker never accepts a workspace trust
 prompt. The ordinary worker command leaves this option off.
 
 Any other value stops new sends at the next worker start and keeps status and
