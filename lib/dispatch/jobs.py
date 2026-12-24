@@ -128,6 +128,7 @@ from lib.queue import (
     RECIPIENTS,
     SLOTS_TABLE,
     STOPPED_BY_APPROVER,
+    SUBMITTED_INVALID,
     Job,
     JobRequest,
     QueueError,
@@ -2222,6 +2223,24 @@ class JobsMixin:
             return None
         return _HANDOFF_UNREAD if candidate.unread else candidate.comment
 
+    def _handoff_refused(self, ticket: TrackedTicket, comment_id: str) -> bool:
+        """`orch job done` refused this comment (submitted-invalid), so it settles
+        no job. Keyed on the comment: a T6 retry cannot settle with it either."""
+        prefix = f"handoff {comment_id}:"
+        with self._connect() as connection:
+            return (
+                connection.execute(
+                    """
+                    SELECT 1 FROM job_events
+                    WHERE repo = ? AND ticket_id = ? AND event = ?
+                      AND substr(detail, 1, ?) = ?
+                    LIMIT 1
+                    """,
+                    (ticket.repo.lower(), ticket.ticket_id, SUBMITTED_INVALID, len(prefix), prefix),
+                ).fetchone()
+                is not None
+            )
+
     def _handoff_candidate(
         self, job: Job, ticket: TrackedTicket | None = None, *, skip_unread: bool = False
     ) -> HandoffCandidate | None:
@@ -2269,6 +2288,8 @@ class JobsMixin:
                 continue
             outcome = self._handled_outcome(ticket, item.id)
             if outcome is None and item.edited_at is not None:
+                continue
+            if fields.get("verdict") not in ("REVISE", "BLOCKED") and self._handoff_refused(ticket, item.id):
                 continue
             if kind == "questions":
                 if (
