@@ -19,7 +19,10 @@ python3 -IB "$adapter/scripts/qa_cursor_composer_check.py" "$binary" "$profile" 
 
 The check uses a fresh private terminal under /usr/bin/tmux. It types only
 an ampersand at an empty prompt, expects the cloud composer and closes the
-terminal without pasting a task or pressing Return. A trust or login prompt
+terminal without pasting a task or pressing Return. The welcome screen must
+show Grok 4.7 (high), auto-review and Local. A welcome timeout means those
+markers were missing. A cloud timeout means the ampersand was typed but the
+cloud label never appeared. A trust or login prompt
 stops the check. The owner handles trust in the exact directory if appropriate.
 A successful check only proves that the composer label appeared.
 

@@ -39,6 +39,15 @@ def _check_screen(screen: bytes) -> None:
         raise LaunchFailed("grok-composer-prompt")
 
 
+def _local_ready(view: bytes) -> bool:
+    """The 2.0.25 welcome page shows the model and Local before any shortcuts."""
+    _check_screen(view)
+    if _CLOUD in view or _LINK.search(view) or _PASTED.search(view):
+        raise LaunchFailed("grok-composer-ambiguous")
+    return (view.count(b"Grok 4.7 (high)") == 1
+            and b"auto-review" in view and re.search(rb"\bLocal\b", view) is not None)
+
+
 def installed() -> bool:
     return os.path.isfile(_TMUX) and os.access(_TMUX, os.X_OK)
 
@@ -72,9 +81,9 @@ def _compose(command: SendCommand, timeout: float, reserve: Callable[[], None] |
                 raise LaunchFailed("grok-composer-terminal")
             return result.stdout
 
-        def screen() -> bytes:
+        def screen(timeout_code: str = "grok-composer-timeout") -> bytes:
             if time.monotonic() >= deadline:
-                raise LaunchFailed("grok-composer-timeout")
+                raise LaunchFailed(timeout_code)
             time.sleep(0.1)
             return tmux("capture-pane", "-p", "-J")
 
@@ -83,14 +92,11 @@ def _compose(command: SendCommand, timeout: float, reserve: Callable[[], None] |
                  "--", command.argv[0], "--model", "grok-4.7", "--no-memory")
             tmux("set-option", "-w", "remain-on-exit", "on")
             tmux("set-option", "-s", "set-clipboard", "off")
-            while True:
-                view = screen()
-                _check_screen(view)
-                if b"shortcuts" in view and b"send" in view and _CLOUD not in view:
-                    break
+            while not _local_ready(screen("grok-composer-welcome-timeout")):
+                pass
             tmux("send-keys", "-l", "&")
             while True:
-                view = screen()
+                view = screen("grok-composer-cloud-timeout")
                 _check_screen(view)
                 if view.count(_CLOUD) == 1:
                     break

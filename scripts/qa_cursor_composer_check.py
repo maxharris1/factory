@@ -34,7 +34,10 @@ def check(binary: Path, home: Path, grok_home: Path) -> str:
         return check_composer(SendCommand((str(binary),), str(root), dict(env), b""))
     except LaunchFailed as exc:
         category = str(exc)
-        if category in ("grok-composer-prompt", "grok-composer-terminal", "grok-composer-timeout"):
+        if category in (
+            "grok-composer-prompt", "grok-composer-terminal", "grok-composer-ambiguous",
+            "grok-composer-welcome-timeout", "grok-composer-cloud-timeout",
+        ):
             return category
         return "composer-unconfirmed"
 

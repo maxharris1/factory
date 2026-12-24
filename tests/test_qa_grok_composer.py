@@ -13,9 +13,9 @@ from pathlib import Path
 assert sys.argv[1:] == ["--model", "grok-4.7", "--no-memory"]
 assert "UNRELATED" not in os.environ
 tty.setraw(0)
-print("Enter :send Ctrl+x :shortcuts", flush=True)
+print("Grok 4.7 (high) · auto-review\r\nLocal", flush=True)
 assert os.read(0,1)==b"&"
-print(os.environ["LABEL"], flush=True)
+print("\x1b[2J\x1b[H" + os.environ["LABEL"] + "\r\nShift+Tab:mode │ Ctrl+x:shortcuts", flush=True)
 buf=b""
 while True:
     chunk=os.read(0,4096)
@@ -69,3 +69,17 @@ def test_private_terminal(tmp_path: Path, monkeypatch, label):
         assert not reserved.exists()
         assert composer.submit(command, reserve=reserve, timeout=6) == "bc-abc123"
         assert reserved.exists()
+
+
+def test_welcome_needs_local_pinned_model_and_no_pending_input():
+    welcome = "Grok 4.7 (high) · auto-review\nLocal".encode()
+    assert composer._local_ready(welcome)
+    assert not composer._local_ready(b"Enter :send Ctrl+x :shortcuts")
+    assert not composer._local_ready(welcome.replace(b"4.7", b"4.6"))
+    assert not composer._local_ready(welcome.replace(b"Local", b"Cloud"))
+    for prompt in (b"Do you trust the contents of this directory?", b"Sign in to continue"):
+        with pytest.raises(LaunchFailed, match="prompt"):
+            composer._local_ready(welcome + b"\n" + prompt)
+    for existing in (b"Send to cloud agent", b"[Pasted text]", b"https://cursor.com/agents/bc-ab"):
+        with pytest.raises(LaunchFailed, match="ambiguous"):
+            composer._local_ready(welcome + b"\n" + existing)
