@@ -645,6 +645,24 @@ def retrying(
     return read_again
 
 
+def turned_down(connection: sqlite3.Connection, job: Job, comment_id: str) -> str | None:
+    """Why a review cannot finish with a verdict the dispatcher already turned
+    down: it was judged once and is not read again, so the reviewer must post
+    its own. None for every other handoff."""
+    if job.request.action != "review":
+        return None
+    known = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'handled_comments'"
+    ).fetchone()
+    row = known and connection.execute(
+        "SELECT outcome FROM handled_comments WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
+        (job.request.repo.lower(), job.request.ticket_id, comment_id),
+    ).fetchone()
+    if row is None or row[0] not in ("rejected-approve-author", "rejected-unregistered-verdict"):
+        return None
+    return f"comment {comment_id} was already handled as {row[0]}: post a new verdict for this review"
+
+
 def problems(
     expected: Expected,
     comment_id: str,
