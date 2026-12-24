@@ -703,8 +703,11 @@ def start_script(
     With report_env, the start first prints the WORKER_ENV_MARK line, or
     writes it to env_file (mode 600) when one is given. Each name in unset
     is dropped after the profile, as TOKEN_VARIABLES are; one the profile
-    cannot drop refuses the start. TMPDIR, TMP and TEMP name this start's
-    own mode 700 temp_dir, made before the harness runs, whatever env says.
+    cannot drop refuses the start. secret_env is a variable and the device
+    file whose first line it is loaded from, before the report, so the
+    report names the value the harness gets and the box can scrub it.
+    TMPDIR, TMP and TEMP name this start's own mode 700 temp_dir, made
+    before the harness runs, whatever env says.
     On Linux (#1222) the start pins itself to cpu_cap CPUs before it execs,
     so the harness and its descendants inherit the pin; where it cannot, one
     line on stderr says so.
@@ -758,8 +761,8 @@ def start_script(
             f'IFS= read -r {sec_var} < {shlex.quote(sec_path)} || exit {START_REFUSED}; '
             f'export {sec_var}; fi; '
         )
-        never_report = (*dropped, sec_var)
         dropped_exec = tuple(name for name in dropped if name != sec_var)
+        never_report = dropped_exec
     else:
         secret_load = ""
         never_report = dropped if unset else ()
@@ -777,8 +780,8 @@ def start_script(
         + found.format("$1")
         + (found.format(f"${{@:$#-{tail - 1}:1}}") if runner else "")
         + f"echo {tag} > {shlex.quote(launch_record(target))} || exit {START_REFUSED}; "
-        + (_report_env(env_file, never_report) if report_env else "")
         + secret_load
+        + (_report_env(env_file, never_report) if report_env else "")
         + "exec /usr/bin/env "
         + "".join(f"-u {name} " for name in dropped_exec)
         + f'"${{@: -{count}}}" '
