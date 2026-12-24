@@ -135,6 +135,36 @@ def _build_reverse_graph(root: Path) -> tuple[dict[str, set[str]], dict[str, set
     return rev_mod, mod_to_tests, sorted(all_tests)
 
 
+# What decides a merge or an approval. The main suites for these files are past
+# the hub cut below, so a change to one always selects GATE_TESTS.
+GATE_PATHS = (
+    "lib/approve_rule.py",
+    "lib/approver_commands.py",
+    "lib/commands/job.py",
+    "lib/config_overlay.py",
+    "lib/dispatch/",
+    "lib/factory_md.py",
+    "lib/github_actions.py",
+    "lib/handoff.py",
+    "lib/handoff_check.py",
+    "lib/hold.py",
+    "lib/hook_t8.py",
+    "lib/orch_yml.py",
+    "lib/poll/",
+    "lib/rule_engine.py",
+    "lib/secret_scan.py",
+    "lib/update_check.py",
+)
+GATE_TESTS = (
+    "test_dispatcher.py",
+    "test_*merge_queue*.py",
+    "test_*hold*.py",
+    "test_*approv*.py",
+    "test_verdict_recovery.py",
+    "test_qa_evidence_check.py",
+    "test_empty_gate_answers.py",
+)
+
 HUB_TEST_THRESHOLD = 50
 SECOND_HOP_TEST_THRESHOLD = 15
 
@@ -208,6 +238,7 @@ def select_tests(
     all_test_set = set(all_tests)
     selected: set[str] = {f for f in ALWAYS_INCLUDE if f in all_test_set}
     seed_mods: set[str] = set()
+    gate_tests = {test for pattern in GATE_TESTS for test in _glob_tests(root, pattern)}
 
     for rel in cleaned:
         path = root / rel
@@ -254,6 +285,9 @@ def select_tests(
                 selected.update(_glob_tests(root, f"test_*{stem}*.py"))
             continue
 
+        if rel in ("factory.md", "orch.yml"):
+            selected.update(_glob_tests(root, "test_*hold*.py"))
+
         if rel.startswith("skills/") or rel.startswith("bots/") or rel in ("factory.md", "orch.yml", "machines.yml", "README.md") or rel.startswith("config/"):
             for pat in ("test_brief*.py", "test_grok_skill*.py", "test_pstack*.py", "test_*skill*.py", "test_verify*.py", "test_factory_md.py", "test_orch_yml.py", "test_machines_yml.py", "test_journeys.py", "test_gemini_driver.py", "test_block_on.py"):
                 selected.update(_glob_tests(root, pat))
@@ -284,6 +318,9 @@ def select_tests(
         if rel.startswith("lib/dispatch/"):
             selected.add("tests/test_dispatch_split.py")
             selected.add("tests/test_dispatcher_composition.py")
+
+        if rel.startswith(GATE_PATHS):
+            selected.update(gate_tests)
 
         for pkg_dir, facade in FACADE_PACKAGES.items():
             if rel.startswith(pkg_dir):
