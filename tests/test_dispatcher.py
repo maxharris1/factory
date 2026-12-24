@@ -9071,14 +9071,20 @@ def test_failed_rerouted_review_waits_for_t6_instead_of_rejecting(
     snapshot = reroute_ticket(REROUTE_READY, posted)
 
     dispatcher.process(snapshot)
+    if verdict == "APPROVE":
+        # Only the review job's own `done` can approve; T6 reviews again.
+        assert outcome_or_none(queue, "verdict-codex") == "rejected-approve-author"
+        dispatcher.reconcile_jobs()
+        dispatcher.process(snapshot)
+        assert actions.merges == []
+        assert [row["state"] for row in jobs_of(queue, "review")] == ["failed", "queued"]
+        return
     assert outcome_or_none(queue, "verdict-codex") is None
     dispatcher.reconcile_jobs()
     dispatcher.process(snapshot)
 
     assert not str(outcome_or_none(queue, "verdict-codex")).startswith("rejected-")
     assert [row["state"] for row in jobs_of(queue, "review")] == ["done"]
-    if verdict == "APPROVE":
-        assert len(actions.merges) == 1
 
 
 def cursor_review_pool() -> FactoryConfig:

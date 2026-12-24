@@ -1445,7 +1445,7 @@ class JobsMixin:
                     placement is not None
                     and facts.runner_alive is False
                     and facts.worker_gone is False
-                    and (handoff := self._handoff_candidate(job, skip_unread=True)) is not None
+                    and (handoff := self._handoff_candidate(job, skip_unread=True, posted=True)) is not None
                 ):
                     self._fail_with_leftovers(job, placement.runner_pid, handoff.comment, now)
                 elif state == DEAD:
@@ -1623,8 +1623,8 @@ class JobsMixin:
         self, job: Job, runner_pid: int | None, handoff: Comment, now: float
     ) -> None:
         """#1209: fail a job whose runner is gone and whose handoff is posted,
-        while leftovers keep its worker check RUNNING, so T6 settles it from
-        that handoff and the orphan sweep stops its scope."""
+        while leftovers keep its worker check RUNNING, so T6 settles or retries
+        it and the orphan sweep stops its scope."""
         kind = parse_comment(handoff.body).as_dict()["kind"]
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -2208,7 +2208,8 @@ class JobsMixin:
 
         A review's is a verdict from the job's recipient for the job's head
         (as a prefix, like every head compare) and round, or its questions; a
-        review job with no round or no head takes none. A builder's is from
+        review job with no round or no head takes none. A code review's APPROVE
+        needs its own job's `done`, so T6 runs that review again. A builder's is from
         the job's recipient. Questions count only when T5's _asks_questions
         finds questions in them. A plan
         counts only for the round the job posts, the one T1P accepts. A build
@@ -2242,8 +2243,15 @@ class JobsMixin:
             )
 
     def _handoff_candidate(
-        self, job: Job, ticket: TrackedTicket | None = None, *, skip_unread: bool = False
+        self,
+        job: Job,
+        ticket: TrackedTicket | None = None,
+        *,
+        skip_unread: bool = False,
+        posted: bool = False,
     ) -> HandoffCandidate | None:
+        """posted: also a handoff that cannot settle the job but shows its worker
+        answered, so a job whose runner is gone is failed and its slot freed."""
         if ticket is None:
             ticket = self._polled.get((job.request.repo.lower(), job.request.ticket_id))
         if ticket is None:
@@ -2289,7 +2297,11 @@ class JobsMixin:
             outcome = self._handled_outcome(ticket, item.id)
             if outcome is None and item.edited_at is not None:
                 continue
-            if fields.get("verdict") not in ("REVISE", "BLOCKED") and self._handoff_refused(ticket, item.id):
+            if (
+                not posted
+                and fields.get("verdict") not in ("REVISE", "BLOCKED")
+                and self._handoff_refused(ticket, item.id)
+            ):
                 continue
             if kind == "questions":
                 if (
@@ -2312,6 +2324,8 @@ class JobsMixin:
                 if is_evidence:
                     if not self._may_settle_evidence_check(ticket, job, item):
                         continue
+                elif not posted and fields.get("verdict") == "APPROVE":
+                    continue
                 elif self._is_evidence_job_handoff(ticket, item.id):
                     continue
             elif kind == "plan":
