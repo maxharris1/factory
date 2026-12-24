@@ -1349,7 +1349,7 @@ def test_accounts_loads_no_external_asset(base: dict) -> None:
                            ("SCRIPT", accounts.SCRIPT)):
             if name == "SCRIPT":
                 text = text.replace(
-                    r"/^https:\/\/(claude\.com|auth\.openai\.com|cursor\.com|authenticator\.cursor\.sh|accounts\.google\.com)\//",
+                    r"/^https:\/\/(claude\.com|claude\.ai|auth\.openai\.com|(?:www\.)?cursor\.com|authenticator\.cursor\.sh|accounts\.google\.com)\//",
                     "",
                 )
             for pattern in EXTERNAL:
@@ -6016,6 +6016,52 @@ def test_one_device_sign_in_rejects_foreign_provider_links(tmp_path, base):
     ], [legacy.START, legacy._view(url="https://claude.com.evil.example/")])
     html = out["html"]["mc-accounts"]
     assert "evil.example" not in html and 'data-op="signin-cancel"' in html
+    assert "Click the link above" not in html
+    assert "No valid Claude sign-in link was received" in html
+
+
+@needs_node
+def test_one_device_sign_in_renders_claude_ai_and_www_cursor_links(tmp_path, base):
+    claude_ai_url = "https://claude.ai/oauth/authorize?z-3jkM8JPaINxKLgegNEYNlWDI9HkbOC8PIfEd_W5Iksc"
+    out = _drive_signin(tmp_path, _signin_snapshot(base, single=True), [
+        ["click", _signin_button()], legacy.TICK,
+    ], [legacy.START, legacy._view(url=claude_ai_url)])
+    html = out["html"]["mc-accounts"]
+    assert f'href="{claude_ai_url}"' in html
+    assert "Open Claude sign-in" in html
+    assert "Click the link above" in html
+
+
+def test_signin_url_allowlists_stay_in_sync_across_broker_http_and_browser_js():
+    from lib import account_signin
+    from tests.test_dashboard_http import server_module
+
+    js_text = read_asset("js/accounts.js")
+    m = re.search(r"var mcSigninUrlRe = /((?:\\/|[^/\n])+)/;", js_text)
+    assert m, "mcSigninUrlRe missing from accounts.js"
+    js_re = re.compile(m.group(1).replace(r"\/", "/"))
+    samples = {
+        "claude": (
+            "https://claude.com/cai/oauth/authorize?code=true&state=abc",
+            "https://claude.ai/oauth/authorize?z-3jkM8JPaINxKLgegNEYNlWDI9HkbOC8PIfEd_W5Iksc",
+        ),
+        "codex": ("https://auth.openai.com/codex/device",),
+        "cursor": (
+            "https://cursor.com/loginDeepControl?challenge=abc",
+            "https://www.cursor.com/loginDeepControl?challenge=abc",
+            "https://authenticator.cursor.sh/authorize?client_id=abc",
+        ),
+        "gemini": (
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A8080",
+        ),
+    }
+    for harness, urls in samples.items():
+        for url in urls:
+            line = f"{url} ABCD-1234\n" if harness == "codex" else f"{url}\n"
+            parsed = account_signin.parse_output(harness, line.encode("utf-8"))
+            assert parsed is not None and parsed.url == url, f"broker rejected {harness}: {url}"
+            assert server_module.SIGNIN_URLS[harness].fullmatch(url) is not None, f"http rejected {harness}: {url}"
+            assert js_re.search(url) is not None, f"accounts.js rejected {harness}: {url}"
 
 
 @needs_node
