@@ -48,10 +48,10 @@ from lib.qa_runners import (
     submission_uncertain,
 )
 from lib.qa_storage import Storage, StorageError, UploadLink, check_id
-from lib.queue import Job, QueueError, SQLiteJobQueue, claim_order, job_from_row
+from lib.queue import CLOUD_DEV_RECIPIENTS, Job, QueueError, SQLiteJobQueue, claim_order, job_from_row
 
 CLOUD_DEV_RUNNERS: tuple[str, ...] = ("claude-cloud", "cursor-cloud")
-DEV_RECIPIENTS: tuple[str, ...] = ("claude", "cursor", "codex")
+DEV_RECIPIENTS: tuple[str, ...] = CLOUD_DEV_RECIPIENTS
 HANDOFF_KEY_NAME = "handoff.md"
 MANIFEST_KEY_NAME = "manifest.json"
 ARTIFACTS_KEY_NAME = "artifacts.tar.gz"

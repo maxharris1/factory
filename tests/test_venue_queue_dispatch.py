@@ -604,3 +604,65 @@ def test_trace_attempts_reports_venue_and_reason_with_spilled_detail(tmp_path: P
     assert len(rows) == 2
     assert (rows[plan_job.id].venue, rows[plan_job.id].venue_reason) == ("cloud", "prefer-cloud-path")
     assert (rows[review_job.id].venue, rows[review_job.id].venue_reason) == (None, None)
+
+
+@pytest.mark.parametrize("action", ["plan", "build", "fix"])
+@pytest.mark.parametrize("attempt", [1, 2])
+def test_unclaimed_cloud_recipient_reaches_local_waiter(tmp_path, action, attempt):
+    queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: 100.0)
+    # A retry may replay an old detail, even after the original planner changed.
+    venue = venue_routing.resolve_venue(
+        venue_routing.VenueRequest(
+            repo="team/repo", ticket_id="42", role=action, action=action, repo_cloud_ready=True,
+        ),
+        venue_routing.parse_settings({"roles": {action: 100}}),
+    ).to_job_detail()
+    assert venue["venue"] == "cloud"
+    request = JobRequest(
+        repo="team/repo", ticket_id="42", action=action, recipient="gemini",
+        source_comment_id="c-1", timeout_seconds=7200, attempt=attempt,
+        detail=json.dumps({"venue": venue, "plan_mode": "full", "resume": attempt == 2}),
+    )
+    job = queue.enqueue(request, dedupe_key="original")
+    assert queue.enqueue(request, dedupe_key="original").id == job.id
+    data = json.loads(job.request.detail)
+    assert data["plan_mode"] == "full" and data["resume"] == (attempt == 2)
+    assert data["venue"] == {
+        **venue, "venue": "local", "reason": "cloud-recipient-unsupported", "fallback_from": "cloud",
+    }
+    assert queue.claim("gemini", venue="cloud") is None
+    claimed = queue.claim("gemini", venue="local")
+    assert claimed and claimed.id == job.id and claimed.request.attempt == attempt
+    assert queue.claim("gemini", venue="local") is None
+
+
+@pytest.mark.parametrize("policy,held", [
+    ("cloud-only", False), ("cloud-first-local-fallback", True), ("unrecognized", False),
+])
+def test_unclaimed_cloud_recipient_respects_cloud_only_and_holds(tmp_path, policy, held):
+    queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: 100.0)
+    detail = json.dumps({"venue": {"venue": "cloud", "policy": policy, "held": held}})
+    job = queue.enqueue(JobRequest(
+        repo="team/repo", ticket_id="42", action="plan", recipient="gemini",
+        source_comment_id="c-1", timeout_seconds=7200, detail=detail,
+    ), dedupe_key="strict")
+    assert job_venue(job.request.detail) == "cloud" and venue_held(job.request.detail)
+    assert queue.claim("gemini", venue="local") is None
+    assert queue.claim("gemini", venue="cloud") is None
+
+
+@pytest.mark.parametrize("recipient", ["claude", "cursor", "codex"])
+def test_cloud_dev_worker_recipients_keep_existing_route(tmp_path, recipient):
+    from lib.cloud_dev import DEV_RECIPIENTS
+
+    assert recipient in DEV_RECIPIENTS
+    queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: 100.0)
+    detail = json.dumps({"venue": {"venue": "cloud", "policy": "cloud-first-local-fallback"}})
+    job = queue.enqueue(JobRequest(
+        repo="team/repo", ticket_id="42", action="plan", recipient=recipient,
+        source_comment_id="c-1", timeout_seconds=7200, detail=detail,
+    ), dedupe_key="supported")
+    assert job.request.detail == detail
+    assert queue.claim(recipient, venue="local") is None
+    claimed = queue.claim(recipient, venue="cloud")
+    assert claimed and claimed.id == job.id

@@ -93,6 +93,7 @@ PRESERVE_DEDUPE_DROPPED_ACTIONS = frozenset({"passed-to-driver"})
 STOPPED_BY_APPROVER = "stopped-by-approver"
 QA_RECIPIENT = "qa"
 RECIPIENTS = ("claude", "codex", "cursor", "gemini", "grok", QA_RECIPIENT)
+CLOUD_DEV_RECIPIENTS = ("claude", "cursor", "codex")
 STATES = ("queued", "running", "done", "failed", "cancelled")
 
 
@@ -355,7 +356,7 @@ class SQLiteJobQueue:
             raise QueueError("dedupe_key must not be empty")
         job_id = uuid.uuid4().hex
         now = self.now()
-        detail, spill = job_detail.split(request.detail)
+        detail, spill = job_detail.split(_claimable_detail(request))
         connection.execute(
             """
             INSERT OR IGNORE INTO jobs (
@@ -1209,6 +1210,29 @@ def plan_round(detail: str | None) -> int:
     if attempt in (1, 2):
         return int(attempt)
     return 2 if str(value.get("instruction") or "").startswith("round=2/2") else 1
+
+
+def _claimable_detail(request: JobRequest) -> str | None:
+    """Check the final recipient, including owner replays with an old venue stamp."""
+    if (request.action not in ("plan", "build", "fix")
+            or request.recipient in CLOUD_DEV_RECIPIENTS):
+        return request.detail
+    data = job_detail.as_object(request.detail)
+    if data is None:
+        return request.detail
+    stamp = data.get("venue")
+    if stamp == "cloud":
+        stamp = {"venue": "cloud"}
+    if not isinstance(stamp, dict) or stamp.get("venue") != "cloud" or stamp.get("held"):
+        return request.detail
+    # Keep explicit cloud-only and unrecognized policies closed. Do not change
+    # the harness or expose the work to a different model.
+    if stamp.get("policy") in ("cloud-first-local-fallback", "local-first-cloud-overflow", "local-only"):
+        stamp.update(venue="local", fallback_from="cloud", reason="cloud-recipient-unsupported")
+    else:
+        stamp.update(held=True, reason="cloud-recipient-unsupported")
+    data["venue"] = stamp
+    return json.dumps(data, separators=(",", ":"), sort_keys=True)
 
 
 def job_venue(detail: str | None) -> Literal["local", "cloud"]:
