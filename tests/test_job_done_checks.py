@@ -595,7 +595,7 @@ def test_a_ready_head_the_worktree_lacks_runs_nothing(
 
     assert done_with(db, job, orch) == 1
 
-    assert "pre_ready failed: not at head" in capsys.readouterr().err
+    assert "pre_ready failed: checkout not at head" in capsys.readouterr().err
     assert not (tmp_path / "base-command-ran").exists()
 
 

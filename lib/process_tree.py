@@ -45,9 +45,10 @@ class Process:
 
 
 def processes(
-    tag: str | None, strangers: Mapping[int, str] | None = None
+    tag: str | None, strangers: Mapping[int, str] | None = None, *, tag_env: str = RUN_TAG_ENV
 ) -> dict[int, Process]:
-    """This machine's live processes (zombies left out), and which carry `tag`.
+    """This machine's live processes (zombies left out), and which carry `tag`
+    as their `tag_env`.
 
     From /proc where there is one, else from `ps` (macOS: no tag is read,
     so only the process tree counts there). With no tag, none is tagged.
@@ -58,7 +59,7 @@ def processes(
     with no cgroup, without reading either.
     """
     if os.path.isdir("/proc/self"):
-        return _proc_processes(tag, strangers)
+        return _proc_processes(tag, strangers, tag_env)
     return _ps_processes()
 
 
@@ -75,9 +76,9 @@ def _read(path: str) -> bytes:
 
 
 def _proc_processes(
-    tag: str | None, strangers: Mapping[int, str] | None = None
+    tag: str | None, strangers: Mapping[int, str] | None = None, tag_env: str = RUN_TAG_ENV
 ) -> dict[int, Process]:
-    mark = None if tag is None else f"{RUN_TAG_ENV}={tag}".encode()
+    mark = None if tag is None else f"{tag_env}={tag}".encode()
     try:
         names = os.listdir("/proc")
     except OSError as exc:
