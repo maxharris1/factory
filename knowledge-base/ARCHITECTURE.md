@@ -350,6 +350,11 @@ while cloud dev jobs display `☁ cloud` indicators on Floor tiles, Tickets
 
 At dispatch, [queue/dispatch helpers](../lib/dispatch/helpers.py) stamp
 `jobs.detail.venue` (with `cloud_held` when `cloud-only` has no cloud capacity).
+On insertion the [queue](../lib/queue.py) checks the final plan, build or fix
+recipient against the cloud worker's supported recipients, including on replay.
+An unsupported recipient such as Gemini stays on the same harness and goes to
+its local waiter when policy permits. Cloud-only or unknown policy holds the
+job with reason `cloud-recipient-unsupported`. Existing holds are preserved.
 Local waiters filter out cloud and held jobs ([queue dispatch tests](../tests/test_venue_queue_dispatch.py)),
 while `orch cloud-dev-worker` ([cloud dev worker](../lib/cloud_dev.py),
 [CLI](../lib/commands/cloud_dev.py), supervised via
