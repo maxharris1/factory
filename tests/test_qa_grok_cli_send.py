@@ -2920,3 +2920,24 @@ def test_expired_spend_window_still_adopts_prior_send(git_fixture, profile_fixtu
     assert sender.send(launch_plan, now=NOW + 1).agent_id == launched.agent_id
     assert sender.reconcile(launch_plan, now=NOW + 1).agent_id == launched.agent_id
     assert len(fake_cli.invocations()) == 1
+
+
+def test_unified_2_0_25_explicit_model_is_independent_of_private_input() -> None:
+    from lib.qa_runners import grok_cli_send as send
+
+    help_text = """Options:
+  -m, --message <text>
+          Kickoff message for the cloud agent
+      --model <name>
+          Model for the cloud agent, or omit it to let the backend pick one
+      --format <format>
+          Output format
+          [default: text]
+          [possible values: text, json]
+"""
+    caps = send._parse_send_help(help_text, {})
+    assert caps == SendCapabilities(False, True, True)
+    with pytest.raises(LaunchFailed, match="private-delivery-unavailable"):
+        send._require_private_delivery(caps, ("--message", "-"))
+    ignored = help_text.replace("pick one", "pick one. Explicit values ignored")
+    assert not send._parse_send_help(ignored, {}).long_model

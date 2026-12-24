@@ -530,6 +530,8 @@ def _split_description(name: str, desc: str) -> tuple[str, frozenset[str] | None
                 return None
             choices = frozenset(values)
         desc = desc[: match.start()]
+    if name == "model" and desc == "Model for the cloud agent, or omit it to let the backend pick one":
+        return desc, choices
     grammar = {"message": _STDIN_DESCRIPTION_RE, "stdin": _STDIN_FLAG_DESCRIPTION_RE}.get(name, _FLAG_DESCRIPTION_RE)
     return (desc, choices) if not desc or grammar.fullmatch(desc) else None
 
