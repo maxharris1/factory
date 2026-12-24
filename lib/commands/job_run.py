@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import functools
 import os
@@ -47,7 +48,8 @@ from lib.dispatch.helpers import _retry_of
 from lib.handoff_check import ExpectedError, body_problems, resolve_expected
 from lib.harness_env import CPU_CAP, account_environ, harness_env, never_index, shared_cache_env
 from lib.harnesses import claude_steer, codex_steer, resume_steer
-from lib.job_state import record_job_event
+from lib.job_state import FAILED_UNSTARTED, record_job_event
+from lib.machines_yml import MachinesConfig
 from lib.queue import (
     SLOTS_TABLE,
     ClaimProofError,
@@ -554,7 +556,65 @@ def _job_run_command(argv: list[str]) -> int:
     except (QueueError, sqlite3.Error, OSError) as exc:
         print(f"{prog}: {' '.join(str(exc).split()) or type(exc).__name__}", file=sys.stderr)
         return 1
+    try:
+        return _run_placed(
+            args, command, placed, queue, machines, prog=prog, database=database, repo=repo, head=head,
+            timeout_seconds=timeout_seconds, detail=detail, interval=interval, owner=owner, log=log,
+            sessions=sessions, beat=beat, claim_proof=claim_proof, proof=proof,
+        )
+    except BaseException as exc:
+        code = _release_failed_launch(placed, exc, log)
+        if code is None or not isinstance(exc, Exception):
+            raise
+        return code
 
+
+def _release_failed_launch(
+    placed: placed_run.PlacedRun, exc: BaseException, log: Callable[[str], None]
+) -> int | None:
+    """Say what stopped a placed run and, when no worker of it started, free
+    its slot. The exit status, or None when the job was left as it was."""
+    job_id = placed.placement.job_id
+    text = telemetry.Scrubber(os.environ)(exc, 200)
+    reason = f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+    if placed.spawned or placed.requeued:
+        log(f"job {job_id}: orch job run stopped: {reason}")
+        return None
+    try:
+        result = placed.release_unstarted(
+            f"orch job run on {placed.device.name} failed before its command started ({reason})"
+        )
+    except (QueueError, sqlite3.Error, OSError) as error:
+        log(f"job {job_id} not started: {reason}; could not requeue it: {' '.join(str(error).split())}")
+        return None
+    if result is None:
+        log(f"job {job_id} not started: {reason}; it changed meanwhile, not requeued")
+        return None
+    log(f"job {job_id} not started, slot released; {result[0]}: {result[1]}")
+    return 1 if result[0] == FAILED_UNSTARTED else REQUEUED_EXIT
+
+
+def _run_placed(
+    args: argparse.Namespace,
+    command: list[str],
+    placed: placed_run.PlacedRun,
+    queue: SQLiteJobQueue,
+    machines: MachinesConfig,
+    *,
+    prog: str,
+    database: Path,
+    repo: str,
+    head: str | None,
+    timeout_seconds: int,
+    detail: str | None,
+    interval: float,
+    owner: str,
+    log: Callable[[str], None],
+    sessions: list[telemetry.Session],
+    beat: Callable[[], object],
+    claim_proof: Proof,
+    proof: str | None,
+) -> int:
     job_env = {
         "ORCH_JOB_ID": args.job_id,
         "ORCH_JOB_BOT": args.bot,
@@ -948,6 +1008,11 @@ def _job_run_command(argv: list[str]) -> int:
     except (QueueError, sqlite3.Error, OSError) as exc:
         print(f"{prog}: {' '.join(str(exc).split()) or type(exc).__name__}", file=sys.stderr)
         return 1
+    except Exception as exc:
+        released = None if placed.spawned else _release_failed_launch(placed, exc, log)
+        if released is None:
+            raise
+        return released
     finally:
         if budget.expired:
             _record_wall_clock(queue, args.job_id, budget, placed.device.name, log, claim_proof)

@@ -62,7 +62,9 @@ out holds one slot on one device. `orch job run` then:
   (lib/job_run.py's gate reports the exec), or the device answers that
   this start wrote no launch record (lib/remote.py `harness_launched`:
   the start refused, or the harness was not on the login PATH). A device
-  that cannot answer counts as started.
+  that cannot answer counts as started. Once `prepare` has returned, an error
+  or an interrupt before the start takes the same requeue (`release_unstarted`), naming
+  the error, unless a worker was recorded or another run holds the slot.
 """
 
 from __future__ import annotations
@@ -287,6 +289,21 @@ class PlacedRun:
         )
         self.requeued = bool(requeued)
         return self.requeued
+
+    def release_unstarted(self, reason: str) -> tuple[str, str] | None:
+        """Free the slot of a run that ended before any worker, and requeue its
+        job within the free-requeue budget (failed for T6 once it is spent).
+
+        Returns requeue_unstarted's (event, detail); None, with nothing
+        changed, when a worker is recorded or the slot is no longer this run's.
+        """
+        result = self._requeue_guarded(
+            reason,
+            "harness = ? AND runner_pid = ? AND worker_pid IS NULL "
+            "AND COALESCE(remote_started, 0) = 0",
+        )
+        self.requeued = result is not None
+        return result
 
     def follow(
         self,
@@ -649,6 +666,16 @@ class PlacedRun:
         else:
             reason = f"orch job run on {self.device.name} never started its command"
 
+        result = self._requeue_guarded(reason, "harness = ? AND runner_pid IS ?")
+        if result is None:
+            return False
+        self.requeued = True
+        self.log(f"released {self.device.name} slot of job {job_id}; {result[0]}: {result[1]}")
+        return True
+
+    def _requeue_guarded(self, reason: str, slot_guard: str) -> tuple[str, str] | None:
+        job_id = self.placement.job_id
+
         def write() -> tuple[str, str] | None:
             with self.pool.queue.connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
@@ -659,17 +686,13 @@ class PlacedRun:
                     now=self.pool.queue.now(),
                     event=REQUEUED_EARLY_EXIT,
                     reason=reason,
-                    slot_guard="harness = ? AND runner_pid IS ?",
+                    slot_guard=slot_guard,
                     slot_params=(self.owner, self.runner),
                 )
                 connection.commit()
                 return result
 
-        result = retry_locked(write)
-        if result is None:
-            return False
-        self.log(f"released {self.device.name} slot of job {job_id}; {result[0]}: {result[1]}")
-        return True
+        return retry_locked(write)
 
 
 def _held(settle: Callable[[], None] | None) -> bool:
