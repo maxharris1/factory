@@ -322,7 +322,9 @@ until the provider confirms completion. Use the
 [private control importer](../lib/qa_runners/grok_control.py) to check a
 completed control against its hosted identity, itemized billing and retained
 browser archive. [Control tests](../tests/test_qa_grok_control.py) cover
-mismatched runs, paid usage and damaged evidence. The worker never accepts a workspace trust
+mismatched runs, paid usage and damaged evidence. The importer checks the
+hosted `cursor-cloud` fingerprint and worker `grok-cli` fingerprint against
+the same environment name. The worker never accepts a workspace trust
 prompt. The ordinary worker command leaves this option off.
 
 Any other value stops new sends at the next worker start and keeps status and

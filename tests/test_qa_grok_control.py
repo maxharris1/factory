@@ -8,10 +8,12 @@ import tarfile
 import pytest
 
 from lib.qa_runners import Lane
-from lib.qa_runners.grok_cli_plan import ChildProfile, LaunchPlan
+from lib.qa_runners.grok_cli_plan import PROVIDER, ChildProfile, LaunchPlan
 from lib.qa_runners.grok_control import control, environment_fingerprint, import_control, pilot
 from tests.test_qa_matched_browser import write_run
 from tests.test_qa_cursor_subscription import HEAD, NOW, direct_evidence, summary as summary
+from tests.test_qa_grok_cli_worker import ready as ready
+from tests.test_qa_grok_cli_plan import git_fixture as git_fixture
 
 
 @pytest.fixture
@@ -66,7 +68,7 @@ def evidence(tmp_path, summary):
     packet["browser"]["archive_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
     plan = LaunchPlan(
         Lane("control", control.TASK.format(head=HEAD), control.REPO, "main", "test", control.MODEL),
-        "account", NOW - 100, env, str(tmp_path), packet["checkout"]["branch"], HEAD, "c" * 40,
+        "account", NOW - 100, environment_fingerprint(PROVIDER, "test"), str(tmp_path), packet["checkout"]["branch"], HEAD, "c" * 40,
         (("HOME", str(home)), ("GROK_HOME", str(grok))),
     )
     record = dict(bcId="bc-proof", workflowId="wf", agentSessionId="session", status="FINISHED",
@@ -131,5 +133,76 @@ def test_bad_source_cannot_qualify(evidence, change):
     if change == "project":
         plan = evidence["plan"]
         evidence["plan"] = replace(plan, lane=replace(plan.lane, repo="other/repo"))
+    with pytest.raises(ValueError, match="^grok-control-unverified$"):
+        import_control(**evidence)
+
+
+def test_import_to_host_worker_without_sending(evidence, ready, tmp_path, monkeypatch):
+    """Exercise the host reader, control authorization and real worker account binding together."""
+    from types import SimpleNamespace
+
+    from lib.qa_runners import cursor_cloud, grok_monitor
+    from lib.qa_runners.grok_cli import monitor_candidates
+    from lib.qa_runners.grok_cli_contract import grok_cli_2_0_25_help
+    from lib.qa_runners.grok_cli_qualification import RevisionControl, help_digest
+    from lib.qa_runners.pool import AccountState
+    from tests.test_qa_grok_cli_qualification import Authority, _authorize
+
+    binary = tmp_path / "offline-cli"
+    log = tmp_path / "offline-commands"
+    binary.write_text(
+        f'#!/bin/sh\necho "$@" >> "{log}"\n'
+        '[ "$*" = "whoami --format json" ] || exit 1\n'
+        'echo \'{"status":"authenticated","isAuthenticated":true}\'\n'
+    )
+    binary.chmod(0o700)
+    monkeypatch.setattr(grok_monitor, "_BINARY_SHA", hashlib.sha256(binary.read_bytes()).hexdigest())
+    monkeypatch.setattr(grok_monitor, "installed", lambda: True)
+    monkeypatch.setenv("ORCH_QA_GROK_CLI", "on")
+    lane, opt = ready()
+    opt = replace(opt, cli_version="2.0.25", help_fixtures=grok_cli_2_0_25_help(), proof_bundle=None)
+    (future, scope), = monitor_candidates(
+        lane, opt, NOW, lambda _: (0, b'{"status":"authenticated","isAuthenticated":true}')
+    )
+    plan = evidence["plan"]
+    plan = replace(plan, account=future.account, env=future.env, environment_fingerprint=future.environment_fingerprint,
+                   lane=replace(plan.lane, environment_name=lane.environment_name))
+    packet = evidence["packet"]
+    tag = control.profile_tag(opt.candidates[0].profile)
+    for part in (packet, packet["snapshot"], packet["run"], packet["serving"], packet["billing"], packet["browser"]):
+        part["account"] = tag
+        if "environment" in part:
+            part["environment"] = environment_fingerprint("cursor-cloud", lane.environment_name)
+    auth = _authorize(
+        SimpleNamespace(launch_plan=plan), approval_policy_id="grok-cloud-composer-v1",
+        login_digest=scope.login_digest, subscription_scope_digest=scope.subscription_scope_digest,
+        cli_version=opt.cli_version, help_digest=help_digest(opt.help_fixtures),
+        control_attempt_id=packet["run"]["run_id"],
+    )
+    record = import_control(**{**evidence, "plan": plan, "qualification_id": auth.qualification_id})
+    authority = Authority(auth)
+    revision = RevisionControl(record, authority, auth.approval_policy_id)
+    source = grok_monitor.build_source(
+        opt, grok_monitor.MonitorPolicy((revision,), cleared=lambda: True),
+        binary=binary, work_root=tmp_path / "worker",
+    )
+    runner = cursor_cloud.create_for_worker(
+        lambda accounts: {account: AccountState() for account in accounts},
+        personal_cli=replace(source, clock=lambda: NOW),
+    )
+    assert runner.transport_status(lane).state == "ready"
+    authority.revoked = True
+    assert runner.transport_status(lane).state == "refused"
+    commands = log.read_text().splitlines()
+    assert commands and set(commands) == {"whoami --format json"}
+
+@pytest.mark.parametrize("swap", ["packet", "worker", "serving", "browser"])
+def test_control_cannot_cross_environments(evidence, swap):
+    packet = evidence["packet"]
+    if swap == "worker":
+        evidence["plan"] = replace(evidence["plan"], environment_fingerprint=environment_fingerprint(PROVIDER, "other"))
+    else:
+        for part in (("run", "browser", "serving") if swap == "packet" else (swap,)):
+            packet[part]["environment"] = environment_fingerprint("cursor-cloud", "other")
     with pytest.raises(ValueError, match="^grok-control-unverified$"):
         import_control(**evidence)

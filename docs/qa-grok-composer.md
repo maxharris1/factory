@@ -94,8 +94,11 @@ Omit retained, stop and production. The importer computes retained evidence
 itself. Set reconciled only after checking that the provider shows a single
 matching run. Use the original profile tag for the packet account, the first
 16 hex characters of SHA-256 over the exact UTF-8 cloud ID for run_id, and
-the cursor-cloud environment fingerprint for environment. The worker uses
-its configured account alias separately. An explicitly deferred model check
+the cursor-cloud environment fingerprint for environment. The worker plan
+uses the grok-cli fingerprint of that same environment name. The importer
+checks each namespace against the name before binding receipts to the worker.
+Keep the original packet intact. The worker uses its configured account
+alias separately. An explicitly deferred model check
 from the control kit can be evaluated on a completed audit only. It cannot
 enable preflight selection for a production lane.
 

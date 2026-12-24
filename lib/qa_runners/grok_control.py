@@ -11,7 +11,7 @@ import tempfile
 from lib.qa_runners.grok_cli import (
     BillingProof, PrivateCollectionProof, ProductionProofBundle, ServedProfileProof, monitor_evidence_issue,
 )
-from lib.qa_runners.grok_cli_plan import ChildProfile, LaunchPlan
+from lib.qa_runners.grok_cli_plan import PROVIDER, ChildProfile, LaunchPlan
 from lib.qa_runners.grok_cli_qualification import ControlRecord
 from lib.qa_runners.grok_cli_records import decode_get_record
 from lib.qa_trial_profiles import ExecutionReceipt, environment_fingerprint
@@ -101,7 +101,7 @@ def import_control(
         lane = plan.lane
         if (not tag or packet["account"] != tag or run["run_id"] != attempt
                 or run["head"] != plan.head or packet["checkout"]["branch"] != plan.branch
-                or run["environment"] != plan.environment_fingerprint
+                or plan.environment_fingerprint != environment_fingerprint(PROVIDER, lane.environment_name)
                 or run["environment"] != environment_fingerprint("cursor-cloud", lane.environment_name)
                 or lane.model != control.MODEL or lane.model_params or lane.repo != control.REPO
                 or lane.brief != control.TASK.format(head=plan.head)
@@ -115,8 +115,10 @@ def import_control(
             raise ValueError
         billing, serving, browser = packet["billing"], packet["serving"], packet["browser"]
         scope = (plan.account, plan.head, plan.environment_fingerprint)
+        # The provider audit checks both receipts against the cursor-cloud
+        # fingerprint. Bind that same verified name to the worker's CLI scope.
         receipts = tuple(ExecutionReceipt(
-            "provider", attempt, "cursor-cloud", serving["environment"], model, None, serving["recorded_at"]
+            "provider", attempt, "cursor-cloud", plan.environment_fingerprint, model, None, serving["recorded_at"]
         ) for model in serving["models"])
         bundle = ProductionProofBundle(
             billing=BillingProof(*scope, billing["recorded_at"], billing["final"], billing["category"],
