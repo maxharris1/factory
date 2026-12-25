@@ -214,7 +214,25 @@ base, tracker, path = sys.argv[1:]
 
 
 class Loader(yaml.SafeLoader):
-    pass
+    # The same limit as Factory's own loader (lib/load.py) sets on repeated aliases.
+    def get_single_node(self):
+        top = super().get_single_node()
+        sizes = {}
+
+        def size(node):
+            if node not in sizes:
+                sizes[node] = 0
+                parts = node.value if isinstance(node, yaml.CollectionNode) else []
+                if isinstance(node, yaml.MappingNode):
+                    parts = [part for pair in parts for part in pair]
+                sizes[node] = 1 + sum(map(size, parts))
+            elif sizes[node] == 0:
+                raise yaml.YAMLError("an alias names a node that contains it")
+            return sizes[node]
+
+        if top is not None and size(top) > len(sizes) + 10_000:
+            raise yaml.YAMLError("aliases repeat too much of the document")
+        return top
 
 
 def mapping(loader, node, deep=False):

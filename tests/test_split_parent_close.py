@@ -5,6 +5,8 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+from markdown_it import MarkdownIt
+
 import lib.queue
 from lib.dispatch import bookkeeping
 from lib.dispatch.bookkeeping import LockLedger
@@ -110,6 +112,25 @@ def test_an_open_follow_up_keeps_the_parent_open_until_it_closes(tmp_path: Path)
     assert parent(github)["reason"] == "completed"
     [comment] = parent_comments(github)
     assert "#13" in comment
+
+
+def test_a_poll_reads_closed_issues_without_a_markdown_parse(tmp_path: Path, monkeypatch) -> None:
+    feeder, _, github, clock = board(tmp_path, {11: auto_part(1)})
+    github.filed[(REPO, 50)] = {
+        "title": "Unrelated", "body": "Unrelated.\n", "state": "open", "labels": (),
+    }
+    close(github, clock, 11)
+    close(github, clock, 50)
+
+    parsed: list[str] = []
+    parse = MarkdownIt.parse
+    monkeypatch.setattr(
+        MarkdownIt, "parse", lambda self, src, env=None: parsed.append(src) or parse(self, src, env)
+    )
+    poll(feeder, clock)
+
+    assert parent(github)["state"] == "closed"
+    assert not {auto_part(1), "Unrelated.\n"} & set(parsed)
 
 
 def test_a_part_closed_not_planned_keeps_the_parent_open(tmp_path: Path) -> None:
@@ -244,7 +265,7 @@ def test_a_parent_waiting_on_a_follow_up_is_searched_at_most_every_two_minutes(
 
 def done(number: int) -> dict:
     return {"number": number, "body": auto_part(number - 10), "state": "closed",
-            "state_reason": "completed"}
+            "state_reason": "completed", "user": {"login": "maxharris1"}}
 
 
 def test_an_open_follow_up_the_search_index_misses_keeps_the_parent_open(
@@ -260,7 +281,7 @@ def test_an_open_follow_up_the_search_index_misses_keeps_the_parent_open(
     gh.route(timeline(PARENT), ok([
         reference(11, auto_part(1), "closed", "completed"),
         reference(12, auto_part(2), "closed", "completed"),
-        reference(13, FOLLOW_UP),
+        reference(13, FOLLOW_UP, user={"login": "maxharris1"}),
     ]))
     github.split_children = GitHubIntakeClient(gh).split_children
     close(github, clock, 11)
@@ -553,5 +574,52 @@ def test_split_parent_recheck_breaks_on_quota_deferred_and_preserves_remaining(t
     assert kept == {201: 100.0, 202: 101.0, 203: 102.0}
 
 
+def outside(number: int, **changes: object) -> dict:
+    return {"title": f"Part {number}", "body": f"Split from #{PARENT}\n", "state": "open",
+            "labels": (), "author": "someone-else", **changes}
 
 
+def test_an_outside_authors_part_never_closes_the_parent(tmp_path: Path) -> None:
+    feeder, _, github, clock = board(tmp_path, {})
+    github.filed[(REPO, 11)] = outside(11)
+    close(github, clock, 11)
+    poll(feeder, clock)
+
+    assert parent(github)["state"] == "open"
+    assert parent_comments(github) == []
+    assert writes(github) == []
+
+
+def test_an_outside_authors_open_part_does_not_keep_the_parent_open(tmp_path: Path) -> None:
+    feeder, _, github, clock = board(tmp_path, {11: auto_part(1)})
+    github.filed[(REPO, 12)] = outside(12)
+    close(github, clock, 11)
+    poll(feeder, clock)
+
+    assert parent(github)["state"] == "closed"
+    [comment] = parent_comments(github)
+    assert "#11" in comment and "#12" not in comment
+
+
+def test_a_recorded_split_child_counts_whoever_filed_it(tmp_path: Path) -> None:
+    feeder, queue, github, clock = board(tmp_path, {})
+    github.filed[(REPO, 11)] = outside(11)
+    with queue.connect() as connection:
+        connection.execute(
+            "CREATE TABLE split_lineage (repo TEXT, child_issue INTEGER, parent_issue INTEGER, parent_pr INTEGER)"
+        )
+        connection.execute("INSERT INTO split_lineage VALUES (?, 11, ?, 9)", (REPO, PARENT))
+    close(github, clock, 11)
+    poll(feeder, clock)
+
+    assert parent(github)["state"] == "closed"
+
+
+def test_a_split_line_with_an_overlong_number_does_not_stop_the_feed(tmp_path: Path) -> None:
+    feeder, _, github, clock = board(tmp_path, {11: auto_part(1)})
+    github.filed[(REPO, 12)] = outside(12, body=f"Split from #{'9' * 5_000}\n")
+    close(github, clock, 11)
+    close(github, clock, 12)
+    poll(feeder, clock)
+
+    assert parent(github)["state"] == "closed"

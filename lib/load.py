@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import yaml
+from yaml.composer import ComposerError
 from yaml.constructor import ConstructorError
 
 
@@ -25,8 +26,39 @@ def is_strict_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+ALIAS_NODES_MAX = 10_000
+
+
 class UniqueKeyLoader(yaml.SafeLoader):
-    """SafeLoader that rejects duplicate mapping keys."""
+    """SafeLoader that rejects duplicate mapping keys and aliases that repeat too much of the document."""
+
+    def get_single_node(self) -> yaml.Node | None:
+        node = super().get_single_node()
+        if node is not None:
+            _check_aliases(node)
+        return node
+
+
+def _check_aliases(root: yaml.Node) -> None:
+    """Refuse a document whose aliases, written out in full, add over ALIAS_NODES_MAX nodes."""
+    sizes: dict[yaml.Node, int] = {}
+
+    def size(node: yaml.Node) -> int:
+        if node in sizes:
+            if sizes[node] == 0:
+                raise ComposerError(None, None, "an alias names a node that contains it", node.start_mark)
+            return sizes[node]
+        sizes[node] = 0
+        children: list[yaml.Node] = []
+        if isinstance(node, yaml.MappingNode):
+            children = [part for pair in node.value for part in pair]
+        elif isinstance(node, yaml.SequenceNode):
+            children = node.value
+        sizes[node] = 1 + sum(map(size, children))
+        return sizes[node]
+
+    if size(root) > len(sizes) + ALIAS_NODES_MAX:
+        raise ComposerError(None, None, "aliases repeat too much of the document", root.start_mark)
 
 
 def _construct_mapping(loader: yaml.SafeLoader, node: yaml.Node, deep: bool = False) -> dict:

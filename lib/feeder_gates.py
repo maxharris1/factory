@@ -49,6 +49,7 @@ from typing import Literal
 
 from markdown_it import MarkdownIt
 from markdown_it.common import html_re
+from markdown_it.rules_block import StateBlock, reference
 from markdown_it.rules_inline import StateInline, html_inline, image
 
 from lib.hold import glob_matches, glob_can_match_under
@@ -68,7 +69,26 @@ FILE_PATH = re.compile(
     r"sh|sql|ts|tsx|js|jsx|mjs|css|scss|html|go|rs|rb|java|kt|swift|tla|svg))(?![\w/-])"
 )
 
-_MARKDOWN = MarkdownIt("commonmark")
+LINK_REFERENCES_MAX = 20
+
+
+def _limited_reference(state: StateBlock, start_line: int, end_line: int, silent: bool) -> bool:
+    read = state.env.get("reference_count", 0)
+    if read >= LINK_REFERENCES_MAX or not reference(state, start_line, end_line, silent):
+        return False
+    state.env["reference_count"] = read + 1
+    return True
+
+
+def limit_references(markdown: MarkdownIt) -> MarkdownIt:
+    """Read a text's first LINK_REFERENCES_MAX link reference definitions and leave the
+    rest as prose: the parser rereads the whole paragraph for each one."""
+    markdown.block.ruler.at("reference", _limited_reference)
+    return markdown
+
+
+BLOCK_MARKDOWN = limit_references(MarkdownIt("commonmark"))
+BLOCK_MARKDOWN.core.ruler.disable("inline")
 _RAW_TEXT_ELEMENT = re.compile(
     r"<(script|style|textarea)(?:\s[^>]*)?>[\s\S]*?(?:</\1\s*>|$)",
     re.IGNORECASE,
@@ -77,7 +97,7 @@ _RAW_HTML_NON_COMMENT = re.compile(
     f"(?:{html_re.open_tag}|{html_re.close_tag}|{html_re.processing}|{html_re.declaration}|{html_re.cdata})"
 )
 _GATE_LINE = re.compile(
-    r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*"
+    r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:(?:\*\*|__)\s*)?"
     r"(?P<kind>blocked\s+by|depends\s+on|conflicts\s+with|touches)\b(?P<rest>.*)$",
     re.IGNORECASE,
 )
@@ -154,7 +174,7 @@ def stacked_lines(lines: GateLines, parent: frozenset[Ref]) -> GateLines | None:
 def _code_lines(text: str) -> set[int]:
     return {
         index
-        for token in _MARKDOWN.parse(text)
+        for token in BLOCK_MARKDOWN.parse(text)
         if token.type in ("fence", "code_block") and token.map
         for index in range(*token.map)
     }
@@ -189,7 +209,7 @@ def _offset_image_alt(state: StateInline, silent: bool) -> bool:
         state.env["base"] = base
 
 
-_INLINE_COMMENTS = MarkdownIt("commonmark")
+_INLINE_COMMENTS = MarkdownIt("commonmark").disable("emphasis")
 _INLINE_COMMENTS.inline.ruler.at("html_inline", _record_html_inline)
 _INLINE_COMMENTS.inline.ruler.at("image", _offset_image_alt)
 
@@ -339,7 +359,7 @@ def visible_gate_entries(body: str) -> Iterator[tuple[int | None, str, tuple[int
     text = re.sub(r"\r\n?", "\n", body or "")
     lines = text.split("\n")
     env: dict[str, object] = {}
-    tokens = _MARKDOWN.parse(text, env)
+    tokens = BLOCK_MARKDOWN.parse(text, env)
     references = env.get("references")
     in_comment = False
     blockquote_depth = 0

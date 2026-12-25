@@ -44,6 +44,9 @@ child's issue number and its parent issue and PR in `split_lineage`.
 `read_split_ancestors` follows these records within one
 repository, nearest parent first. Editing the child's `Split from` text cannot
 change its ancestry ([replay tests](../tests/test_dispatch_split.py)).
+A child holds or closes its split parent only when a trusted login wrote the
+child issue or `split_lineage` records it
+([close tests](../tests/test_split_parent_close.py)).
 
 The [feeder](../lib/feeder/runner.py) reads `split_lineage` once per poll.
 A `Conflicts with` edge that names a split parent's issue or PR then holds against

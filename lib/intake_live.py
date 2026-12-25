@@ -10,8 +10,8 @@ configured environment variable at request time.
 
 Reads:
 * ahead_commits, open_pull_commits and pull_commits: for the
-  stacked-branch hold (#205), a branch's commits past its base, every open
-  PR's first 100 commits, and all of one PR's commits;
+  stacked-branch hold (#205), a branch's commits past its base, the first 100
+  commits of every open PR whose head is in the repo, and all of one PR's commits;
 * github_intake: open issues carrying the label (`issues?labels=`), and for
   each, who applied the label: the actor of the latest `labeled` event for
   that label (`issues/<n>/events`). That lookup is cached on the issue's
@@ -146,7 +146,7 @@ OPEN_PULLS_MAX_PAGES = 20
 OPEN_PULL_COMMITS_QUERY = (
     "query($owner: String!, $name: String!, $after: String) "
     "{ repository(owner: $owner, name: $name) { pullRequests(states: OPEN, first: 50, after: $after) "
-    "{ nodes { number baseRefName headRefName headRefOid commits(first: 100) { totalCount nodes { commit { oid } } } } "
+    "{ nodes { number isCrossRepository baseRefName headRefName headRefOid commits(first: 100) { totalCount nodes { commit { oid } } } } "
     "pageInfo { hasNextPage endCursor } } } }"
 )
 OPEN_PULLS_TTL = 60.0
@@ -205,12 +205,14 @@ def _issue_items(pages: Sequence[object]) -> list[dict[str, Any]]:
 
 
 def _issue_record(item: dict[str, Any]) -> IssueRecord:
-    reason = item.get("state_reason")
+    reason, user = item.get("state_reason"), item.get("user")
+    author = user.get("login") if isinstance(user, dict) else None
     return IssueRecord(
         number=item["number"],
         state=_text(item.get("state")),
         reason=reason if isinstance(reason, str) else None,
         body=_text(item.get("body")),
+        author=author if isinstance(author, str) else None,
     )
 
 
@@ -596,7 +598,11 @@ class GitHubIntakeClient(GitHubReviewActions):
         listed = _graphql_repository(document).get("pullRequests")
         if not isinstance(listed, dict) or not isinstance(listed.get("nodes"), list):
             raise GitHubAdapterError("open pull request read returned no pull requests")
-        pulls = dict(_open_pull(node) for node in listed["nodes"])
+        # Only a branch of this repository can be part of a stack.
+        pulls = dict(
+            _open_pull(node) for node in listed["nodes"]
+            if not (isinstance(node, dict) and node.get("isCrossRepository") is True)
+        )
         page = listed.get("pageInfo")
         following = None
         if isinstance(page, dict) and page.get("hasNextPage") is True:

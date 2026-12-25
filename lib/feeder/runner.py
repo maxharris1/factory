@@ -8,8 +8,9 @@ import re
 import sqlite3
 import sys
 import uuid
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from typing import NamedTuple, Protocol, TypeVar
 
 from lib import attention, intake_pause, lane_limit, live_settings, merged_sources
@@ -794,12 +795,32 @@ class Feeder:
             label = github_intake_label(project, context.config.tickets)
             if label is None:
                 continue
-            errors += self._close_repo_split_parents(project.repo, label, now)
+            errors += self._close_repo_split_parents(project, label, now)
         return errors
 
-    def _close_repo_split_parents(self, repo: str, label: str, now: float) -> int:
+    def _trusted_parts(
+        self, project: Project, parent: int, children: Iterable[IssueRecord]
+    ) -> list[IssueRecord]:
+        """The children whose `Split from` line counts: a trusted login wrote the
+        issue, or split_lineage records the split."""
+        trusted = {
+            login.lower() for login in intake_trusted(self.config, project) | self.config.trusted_logins.keys()
+        }
+        with self.queue.connect() as connection:
+            return [
+                child for child in children
+                if (child.author or "").lower() in trusted
+                or any(
+                    ancestor.parent_issue == parent
+                    for ancestor in read_split_ancestors(connection, project.repo, child.number)[:1]
+                )
+            ]
+
+    def _close_repo_split_parents(self, project: Project, label: str, now: float) -> int:
         from lib.poll_source import QuotaDeferred
 
+        repo = project.repo
+        trusted_parts = partial(self._trusted_parts, project)
         key = repo.lower()
         with self.queue.connect() as connection:
             row = connection.execute(
@@ -829,7 +850,7 @@ class Feeder:
         triggers: dict[int, list[IssueRecord]] = {}
         for record in closed:
             parent = split_parent(record.body)
-            if record.reason == "completed" and parent is not None:
+            if record.reason == "completed" and parent is not None and trusted_parts(parent, (record,)):
                 triggers.setdefault(parent, []).append(record)
         noted: list[int] = []
         merged_parents: set[int] = set()
@@ -842,7 +863,7 @@ class Feeder:
                 continue
             noted.append(issue)
             parent = split_parent(record.body)
-            if parent is not None:
+            if parent is not None and trusted_parts(parent, (record,)):
                 merged_parents.add(parent)
         due_all = sorted((at, parent) for parent, at in pending.items() if now - at >= SPLIT_RECHECK_SECONDS)
         due = {parent for _, parent in due_all[:SPLIT_RECHECK_MAX_PER_CYCLE]}
@@ -854,7 +875,7 @@ class Feeder:
         for idx, parent in enumerate(ordered_check):
             try:
                 outcome = close_split_parent(
-                    self.github, repo, parent, triggers.get(parent, ()), merged, label
+                    self.github, repo, parent, triggers.get(parent, ()), merged, label, trusted_parts
                 )
             except QuotaDeferred as exc:
                 errors += 1
@@ -3162,7 +3183,7 @@ class Feeder:
     ) -> str | None:
         """The split evidence on a GitHub issue, its known PRs, and every PR of its branch."""
         repo = project.repo
-        children = self.github.split_children(repo, number)
+        children = self._trusted_parts(project, number, self.github.split_children(repo, number))
         comments = list(self.github.comments(repo, number))
         for pull in sorted(pulls | set(self.github.branch_pulls(repo, branch))):
             comments += self.github.comments(repo, pull)

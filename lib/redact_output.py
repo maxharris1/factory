@@ -10,24 +10,24 @@ def redact_output(text: str) -> str:
     from lib.redact import redact, redact_key_blocks
     from lib.dispatch.errors_text import _redact
 
-    spanned = _spanning_secret().sub(r"\1[redacted]", text)
+    spanned = _spanning_secret("\\\n" in text).sub(r"\1[redacted]", text)
     blocks = _scrub_credential_blocks(redact_key_blocks(spanned.splitlines()))
     return _redact(redact("\n".join(blocks)))
 
 
 @cache
-def _spanning_secret() -> re.Pattern[str]:
+def _spanning_secret(continued: bool) -> re.Pattern[str]:
     """A secret's value as a shell or a parser reads it: a quoted string
     through its closing quote, newlines included, or to the end when it
     never closes, a dangling escape included, and a bare value through
-    backslash-newline continuations."""
+    backslash-newline continuations, tried only when the text has one."""
     from lib.redact import SECRET_NAME
 
     return re.compile(
-        rf"(?i)\b({SECRET_NAME}[\"']?\s*[:=]\s*)"
+        rf"(?i)({SECRET_NAME}[\"']?\s*[:=]\s*)"
         r"(\$?\"(?:[^\"\\]|\\.?)*(?:\"|\Z)"
         r"|\$?'(?:[^'\\]|\\.?)*(?:'|\Z)"
-        r"|(?:[^\s\"'\\]|\\.)*\\\n(?:[^\s\\]|\\.)*)",
+        + (r"|(?:[^\s\"'\\]|\\.)*\\\n(?:[^\s\\]|\\.)*)" if continued else ")"),
         re.DOTALL,
     )
 

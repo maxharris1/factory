@@ -270,6 +270,18 @@ def test_a_ready_costs_two_reads_however_long_it_and_its_own_pr_are(n: int) -> N
     assert len(gh.calls) == 2
 
 
+def test_only_a_pr_from_the_repo_itself_makes_a_stack() -> None:
+    gh = RecordedGh()
+    gh.route(*ahead_of_main(D, [A, D]))
+    gh.route(OPEN_PULLS, open_pulls_page(
+        {**open_pull(113, [A], head=A), "isCrossRepository": False},
+        {**open_pull(114, [A, B], head=B), "isCrossRepository": True},
+    ))
+
+    assert stacked_pulls(GitHubIntakeClient(gh), HOME, "main", D, own=None) == (113,)
+    assert "isCrossRepository" in OPEN_PULL_COMMITS_QUERY
+
+
 def test_a_branch_with_nothing_ahead_never_reads_the_open_prs() -> None:
     gh = RecordedGh()
     gh.route(*ahead_of_main(D, []))
@@ -731,6 +743,31 @@ def test_a_linked_linear_pr_is_held_on_its_reviewed_head(tmp_path: Path, pull_re
 
     assert reviews(queue) == []
     assert [json.loads(wake["detail"])["pulls"] for wake in grok_wakes(tmp_path)] == [[113]]
+
+
+def test_a_pr_from_another_repo_never_holds_a_review(tmp_path: Path) -> None:
+    repo = "acme/widgets"
+    reads = RecordedGh()
+    reads.route((f"repos/{repo}/compare/main...{C}",),
+                ok({"total_commits": 1, "commits": [{"sha": C}]}))
+    reads.route((f"repos/{repo}/pulls/12",), ok({"base": {"ref": "main"}}))
+    reads.route(
+        ("graphql", "-f", f"query={OPEN_PULL_COMMITS_QUERY}", "-f", "owner=acme", "-f", "name=widgets"),
+        open_pulls_page({**open_pull(113, [C], head=C), "isCrossRepository": True}, open_pull(12, [C], head=C)),
+    )
+    feeder, queue, _, _ = make_feeder(tmp_path, orch=GITHUB_ORCH.replace("owner/app", repo))
+    feeder.github = GitHubIntakeClient(reads)
+    cfg = config()
+    project = replace(cfg.projects[0], ready_starts_review=True)
+    gh = FakeGh(FACTORY.format(tickets="github", ship="handoff"))
+    gh.head = C
+    source = LivePollSource(replace(cfg, projects=(project,)), gh_runner=gh)
+    source.begin_cycle()
+    ticket = source._github_ticket(project, source._factory(project), "12")
+    dispatcher_for(tmp_path, queue, feeder=feeder).process(replace(ticket, comments=(ready_for(C),)))
+
+    assert [job.request.head for job in reviews(queue)] == [C]
+    assert grok_wakes(tmp_path) == []
 
 
 def test_a_fork_pr_is_held_on_its_pinned_head_not_a_same_named_base_branch(tmp_path: Path) -> None:

@@ -796,12 +796,15 @@ def test_split_children_finds_a_follow_up_the_search_index_has_not_caught() -> N
 def test_issue_record_reads_one_issue() -> None:
     gh = RecordedGh()
     gh.route((f"{REPO}/issues/31",), ok(
-        {"number": 31, "body": "Split from #12", "state": "open", "state_reason": None}
+        {"number": 31, "body": "Split from #12", "state": "open", "state_reason": None,
+         "user": {"login": "maxharris1"}}
     ))
 
     found = GitHubIntakeClient(gh).issue_record("owner/app", 31)
 
-    assert found == IssueRecord(number=31, state="open", reason=None, body="Split from #12")
+    assert found == IssueRecord(
+        number=31, state="open", reason=None, body="Split from #12", author="maxharris1"
+    )
 
 
 def test_split_children_raises_on_incomplete_search_results() -> None:

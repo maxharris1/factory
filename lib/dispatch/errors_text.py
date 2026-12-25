@@ -13,11 +13,14 @@ from lib.dispatch.constants import (
 )
 
 
-_SECRET_URL = re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]*://\S*")
+_SECRET_URL = re.compile(
+    r"(?<![A-Za-z0-9+.-])(?=[A-Za-z0-9+.-]*://)([A-Za-z0-9+.-]*?)\b[A-Za-z][A-Za-z0-9+.-]*://\S*"
+)
 _SECRET_HOST_PATH = re.compile(
     r"\b(?:[A-Za-z0-9-]+\.)+(?:com|io|net|org|dev|app)(?:[:/]\S*)?",
     re.IGNORECASE,
 )
+_WORD_WITH_HOST = re.compile(r"(?<!\S)\S+\.(?:com|io|net|org|dev|app)\S*", re.IGNORECASE)
 _SECRET_TOKEN = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}"
     r"|lin_(?:api|oauth)_[A-Za-z0-9_]{8,}|xox[abprs]-[A-Za-z0-9-]{8,}"
@@ -28,14 +31,14 @@ _SECRET_NAME = (
     r"|api[_-]?key|[A-Za-z_]*(?:_TOKEN|_SECRET|_KEY|_AUTH))"
 )
 _SECRET_ASSIGNMENT = re.compile(
-    rf"(?i)(?<!<)(?:\b{_SECRET_NAME}\b\s*[:=]?\s*[\"']?)+\S+"
+    rf"(?i)(?<!<)(?:\b{_SECRET_NAME}\b\s*(?:[:=]\s*)?[\"']?)+\S+"
 )
 _NAME = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?")
 _PLAIN_MESSAGE = re.compile(r"[A-Za-z0-9_ .,:;()'/=+-]*")
 _REDACTED_MARKS = {"\ue000": "<url>", "\ue001": "<host>", "\ue002": "<secret>"}
 _PLAIN_REDACTED = re.compile(r"[A-Za-z0-9_ .,:;()'/=+\ue000-\ue002-]*")
 _CREDENTIAL_WORD = re.compile(
-    r"(?i)[A-Za-z0-9_-]*(?:token|secret|pass|pwd|key|auth|credential|session"
+    r"(?i)(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*(?:token|secret|pass|pwd|key|auth|credential|session"
     r"|cookie|signature|bearer|basic)"
 )
 
@@ -47,8 +50,8 @@ _POLL_ERROR_CONTEXT = "\nDuring handling of the above exception, another excepti
 def _redact_spans(
     text: str, url: str = "<url>", host: str = "<host>", secret: str = "<secret>"
 ) -> str:
-    text = _SECRET_URL.sub(url, text)
-    text = _SECRET_HOST_PATH.sub(host, text)
+    text = _SECRET_URL.sub(rf"\1{url}", text)
+    text = _WORD_WITH_HOST.sub(lambda word: _SECRET_HOST_PATH.sub(host, word[0]), text)
     return _SECRET_TOKEN.sub(secret, text)
 
 

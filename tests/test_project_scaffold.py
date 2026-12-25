@@ -237,6 +237,24 @@ def test_the_generated_check_compares_front_matter_values_literally(tmp_path):
     assert _check_exit(root) == 0
 
 
+def test_the_generated_check_limits_repeated_aliases(tmp_path):
+    write_skeleton(tmp_path, render_skeleton(_manifest()))
+    factory = tmp_path / FACTORY_MD
+    original = factory.read_text()
+
+    def with_levels(count: int) -> str:
+        lines = ["a0: &a0 !!set {k0, k1}"]
+        lines += [f"a{n}: &a{n} !!set {{<<: [{', '.join([f'*a{n - 1}'] * 10)}]}}" for n in range(1, count)]
+        return original.replace("---\n", "---\n" + "\n".join(lines) + "\n", 1)
+
+    factory.write_text(with_levels(2))
+    assert _check_exit(tmp_path) == 0
+    factory.write_text(with_levels(6))
+    assert _check_exit(tmp_path) != 0
+    factory.write_text(original.replace("---\n", "---\nloop: &loop [*loop]\n", 1))
+    assert _check_exit(tmp_path) != 0
+
+
 def _relinear(text: str) -> str:
     return text.replace("tickets: github", "tickets: linear") + "\n```yaml\ntickets: github\n```\n"
 

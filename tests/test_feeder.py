@@ -365,7 +365,7 @@ class FakeGitHub:
 
     def _record(self, number: int, item: dict) -> IssueRecord:
         return IssueRecord(number=number, state=item["state"], reason=item.get("reason"),
-                           body=item["body"])
+                           body=item["body"], author=item.get("author", "maxharris1"))
 
     def closed_issues_since(self, repo: str, since: float) -> tuple[IssueRecord, ...]:
         self._maybe_fail("closed_issues")

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -1766,3 +1767,10 @@ def test_lineage_rollout_leaves_pre_existing_work(tmp_path: Path) -> None:
     feed(feeder, github, child, business)
     assert (state_of(path, child)[0], state_of(path, business)[0]) == ("fed", "fed")
     assert (fed_pull(path, child), fed_pull(path, business)) == pulls
+
+
+def test_a_long_blank_run_is_read_promptly() -> None:
+    started = time.process_time()
+    lines = parse_gate_lines("a\n" + "\t" * 30_000 + "x\n\n- ** Blocked by: #7\n", HOME)
+    assert time.process_time() - started < 2
+    assert lines.blocked_by == {ref(7)}

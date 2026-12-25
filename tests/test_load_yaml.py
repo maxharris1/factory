@@ -1,7 +1,9 @@
 import pytest
 import yaml
 
-from lib.load import UniqueKeyLoader, load_yaml
+from lib import orch_yml
+from lib.factory_md import trust_front_matter_changed
+from lib.load import ALIAS_NODES_MAX, UniqueKeyLoader, load_yaml
 
 MALFORMED = [
     "broken: [\n",
@@ -44,3 +46,29 @@ def test_any_tag_on_any_junk_value_raises_only_yaml_error(tag: str, junk: str) -
 
 def test_well_formed_yaml_still_loads() -> None:
     assert load_yaml("a: [1, 2]\nb: {c: d}\n") == {"a": [1, 2], "b": {"c": "d"}}
+
+
+def repeated(levels: int, width: int = 10) -> str:
+    lines = ["l0: &l0 [1]"]
+    lines += [f"l{n}: &l{n} [{', '.join([f'*l{n - 1}'] * width)}]" for n in range(1, levels + 1)]
+    return "\n".join(lines) + "\n"
+
+
+def test_aliases_load_until_they_repeat_too_much_of_the_document() -> None:
+    assert load_yaml(repeated(2))["l2"] == [[[1]] * 10] * 10
+
+    with pytest.raises(yaml.YAMLError, match="aliases repeat too much"):
+        load_yaml(repeated(5))
+    with pytest.raises(yaml.YAMLError, match="contains it"):
+        load_yaml("a: &a [*a]\n")
+
+
+def test_a_large_document_without_aliases_loads() -> None:
+    assert len(load_yaml("- 1\n" * (ALIAS_NODES_MAX + 5))) == ALIAS_NODES_MAX + 5
+
+
+def test_a_trust_read_treats_refused_aliases_as_unreadable() -> None:
+    assert orch_yml.trust_values(repeated(5)) is None
+    assert orch_yml.trust_changed("projects: []\n", repeated(5)) is None
+    base = "---\nhold:\n  approver: max\n---\n"
+    assert trust_front_matter_changed(base, f"---\n{repeated(5)}---\n") is True

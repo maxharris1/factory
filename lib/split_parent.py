@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from lib.followups import split_record
@@ -58,11 +58,13 @@ def close_split_parent(
     triggers: Sequence[IssueRecord],
     merged: Collection[int],
     label: str,
+    trusted_parts: Callable[[int, Iterable[IssueRecord]], Sequence[IssueRecord]],
 ) -> Literal["already-closed", "no-parts", "parts-open", "closed"]:
     if github.issue_state(repo, parent) == "closed":
         return "already-closed"
     # A trigger wins over a search hit: the search index can lag a close.
-    siblings = {child.number: child for child in github.split_children(repo, parent)}
+    children = trusted_parts(parent, github.split_children(repo, parent))
+    siblings = {child.number: child for child in children}
     siblings.update((child.number, child) for child in triggers)
     if not siblings:
         return "no-parts"

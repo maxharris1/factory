@@ -250,6 +250,7 @@ SPLIT_PART = {
     "state": "closed",
     "state_reason": "completed",
     "closed_at": "2100-01-01T00:00:00Z",
+    "user": {"login": "maxharris1"},
     "body": "Split from #50 (plan https://github.com/owner/app/pull/1#issuecomment-7).\n",
     "labels": [],
 }

@@ -15,7 +15,8 @@ import pytest
 
 from lib.factory_md import parse_factory_context
 from lib.feeder import parse_intake, plan_mode_for
-from lib.feeder.template import _brief, parse_brief_design_refs, ui_surface_warnings
+from lib.feeder.template import IntakeTemplate, _brief, parse_brief_design_refs, ui_surface_warnings
+from lib.feeder_gates import LINK_REFERENCES_MAX
 from lib.handoff import parse_comment
 from lib.journeys import Journey, QaCheck, QaCriterion, QaPlan, skill_dir
 from tests.test_feeder import (
@@ -2167,3 +2168,25 @@ def test_a_fixed_brief_keeps_the_default_pair() -> None:
     head = _render_ui_brief(body()).split("### Ticket")[0]
     assert "\n- Builder: claude; reviewer: codex\n" in head
     assert "- Workers:" not in head
+
+
+def test_link_definitions_past_the_limit_are_prose() -> None:
+    definitions = "\n".join(f"[pr-{number}]: https://github.com/o/r/pull/{number}" for number in range(1, 26))
+
+    def named(number: int) -> set[str]:
+        text = f"## Acceptance criteria\n\n- Lands after [it][pr-{number}]\n\n{definitions}\n"
+        return codes(text)
+
+    assert "other-prs-criterion" in named(LINK_REFERENCES_MAX)
+    assert "other-prs-criterion" not in named(LINK_REFERENCES_MAX + 1)
+
+
+def test_a_long_run_of_blanks_reads_as_a_short_one() -> None:
+    def fields(gap: str) -> IntakeTemplate:
+        return parse_intake(
+            f"##{gap}Acceptance criteria\n\n- ac-1:{gap}x\n\n{gap[:3]}Risk:{gap}low{gap}\nDepends on: none{gap}\n", ()
+        )
+
+    long, short = fields(" " * 2_000), fields(" " * 40)
+    assert long == short
+    assert (long.risk, long.depends_on) == ("low", "none")
