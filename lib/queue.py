@@ -350,6 +350,7 @@ class _ReusedConnection(sqlite3.Connection):
         try:
             if self.in_transaction:
                 self.rollback()
+            self.set_trace_callback(None)
             self.row_factory = sqlite3.Row
             self.isolation_level = ""
             super().execute(f"PRAGMA busy_timeout = {self._timeout_ms}").close()
