@@ -731,16 +731,70 @@ def test_cloud_build_and_fix_briefs_ui_vs_backend_and_degrade_contract() -> None
             "plan_text": "Step 1: edit accounts.py\nEstimate: 40",
         },
     )
-    ui_brief = render_cloud_build_brief(ui_build_job, _factory(), _targets(), visibility="public")
+    ui_factory = _factory()
+    assert ui_factory.qa is not None
+    ui_factory = FactoryConfig(
+        **{
+            **ui_factory.__dict__,
+            "qa": QaConfig(
+                **{
+                    **ui_factory.qa.__dict__,
+                    "setup": "pip install -q -r requirements.lock",
+                    "fixtures_load": "python3 scripts/qa_dashboard_reset.py reset",
+                    "lane": QaLane(
+                        boot=ui_factory.qa.lane.boot,
+                        base_url=ui_factory.qa.lane.base_url,
+                        doctor=("curl -fsS -o /dev/null http://127.0.0.1:8787/status.json",),
+                    ),
+                }
+            ),
+        }
+    )
+    ui_brief = render_cloud_build_brief(ui_build_job, ui_factory, _targets(), visibility="public")
     assert ui_brief.boot_decision.requirement == "required"
     assert ui_brief.boot_decision.degrade_contract == "report-env-failure-explicitly"
     assert "Live App Self-Verification: REQUIRED" in ui_brief.text
+    # Canonical stage order: setup -> boot -> doctor -> fixtures_load (matching lib/qa_smoke.py).
+    i_setup = ui_brief.text.index("pip install -q -r requirements.lock")
+    i_boot = ui_brief.text.index(ui_factory.qa.lane.boot)
+    i_doctor = ui_brief.text.index("curl -fsS -o /dev/null http://127.0.0.1:8787/status.json")
+    i_fixtures = ui_brief.text.index("python3 scripts/qa_dashboard_reset.py reset")
+    assert i_setup < i_boot < i_doctor < i_fixtures
     assert "kind=stuck" in ui_brief.text
+    assert f"git cat-file -e '{'a' * 40}^{{commit}}' 2>/dev/null || git fetch --no-tags origin {'a' * 40}" in ui_brief.text
+    assert f"git checkout -B feat/ui-panel {'a' * 40}" in ui_brief.text
     assert 'BASE_SHA="$(git rev-parse HEAD)"' in ui_brief.text
-    assert "git checkout -B feat/ui-panel" in ui_brief.text
     assert 'git bundle create ./cloud-out/changes.bundle "${BASE_SHA}..HEAD"' in ui_brief.text
     assert "Approved Plan" in ui_brief.text
     assert "sig123" not in repr(ui_brief)
+
+    # Multi-line commands and inline backticks in qa.setup/boot/fixtures_load escape cleanly.
+    multiline_factory = FactoryConfig(
+        **{
+            **ui_factory.__dict__,
+            "qa": QaConfig(
+                **{
+                    **ui_factory.qa.__dict__,
+                    "setup": "echo `date`\npip install -q -r requirements.lock",
+                    "fixtures_load": "echo `whoami`",
+                    "lane": QaLane(
+                        boot="export PORT=8787\npython3 server.py &",
+                        base_url=ui_factory.qa.lane.base_url,
+                        doctor=ui_factory.qa.lane.doctor,
+                    ),
+                }
+            ),
+        }
+    )
+    ml_brief = render_cloud_build_brief(ui_build_job, multiline_factory, _targets(), visibility="public")
+    assert "  ```bash\n  echo `date`\n  pip install -q -r requirements.lock\n  ```\n" in ml_brief.text
+    assert "  ```bash\n  export PORT=8787\n  python3 server.py &\n  ```\n" in ml_brief.text
+    assert "``echo `whoami` ``" in ml_brief.text or "`` echo `whoami` ``" in ml_brief.text
+
+    # Leading-dash base_ref fails closed rather than injecting a git option flag.
+    bad_ref_job = _job(action="build", head="-f", detail={"gitBranchName": "feat/bad"})
+    with pytest.raises(ValueError, match="invalid starting base_ref"):
+        render_cloud_build_brief(bad_ref_job, ui_factory, _targets(), visibility="public")
 
     # Pure backend CI/review fix (no UI paths, no qa_findings) skips live app boot.
     backend_fix_job = _job(
