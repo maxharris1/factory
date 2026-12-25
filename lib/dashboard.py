@@ -546,7 +546,7 @@ WAIT_RECIPIENTS = ("claude", "codex", "cursor", "gemini")
 HARNESSES = ("claude", "codex", "cursor", "gemini")
 TRACKERS = ("github", "linear")
 ATTENTION_REASONS = (
-    "ship-failed", "dedupe-dropped", "edited-comment", "base-mismatch", "stack-retarget-failed",
+    "ship-failed", "dedupe-dropped", "edited-comment", "base-mismatch", "base-unread", "stack-retarget-failed",
     "stack-parent-closed", "deploy-conflict", "linear-reopen-failed", "linear-not-reopened",
     SLOW_CYCLE, LOCK_ERRORS, CI_INFRA_BLOCKED_REASON, CI_RERUN_REFUSED, CI_STALE_REASON, OK_WITHOUT_APPROVE,
     *FEEDER_ATTENTION_REASONS, account_doctor.REASON, attention.CLEANUP_FAILING,

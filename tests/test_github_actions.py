@@ -1,8 +1,10 @@
 import ast
 import json
 import os
+import random
 import re
 import subprocess
+import time
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -28,6 +30,8 @@ from lib.feeder.template import IntakeIssue, _pull_title, _start_commit_message
 from lib.followups import ISSUE_BODY_LIMIT
 from lib.github_actions import (
     GH,
+    SQUASH_CREDITS,
+    SQUASH_MESSAGE_LIMIT,
     AlreadyMergedError,
     GhResult,
     GitHubAdapterError,
@@ -41,6 +45,7 @@ from lib.evidence.ci import base_red, ci_evidence, main_red
 from lib import main_fix
 from lib.hook_t7 import T7Hook
 from lib.hook_t8 import T8Hook
+from lib.pr_title import TITLE_LIMIT
 from lib.queue import Job, SQLiteJobQueue
 from tests.github_skip_rules import default_squash, has_bracket_directive, skips_workflows
 from tests.test_hooks import (
@@ -118,6 +123,8 @@ MERGE = (
     "merge_method=squash",
     "-f",
     f"sha={HEAD}",
+    "-f",
+    "commit_title=Preview copy changes (#42)",
     "-f",
     f"commit_message={SQUASH_MESSAGE}",
 )
@@ -726,6 +733,29 @@ def test_a_gh_failure_raises_a_typed_adapter_error(
     assert isinstance(raised.value, ShipError)
 
 
+COMPARE = (f"{REPO}/compare/main...{HEAD}?per_page=1",)
+
+
+@pytest.mark.parametrize(("merge_base", "moved"), [(BASE, False), (HEAD, True)])
+def test_base_moved_compares_the_merge_base_with_the_base_tip_uncached(
+    merge_base: str, moved: bool
+) -> None:
+    gh = RecordedGh()
+    actions = GitHubReviewActions(gh, cache_ttl="60s")
+    body = {"base_commit": {"sha": BASE}, "merge_base_commit": {"sha": merge_base}}
+    gh.route(COMPARE, GhResult(0, json.dumps(body), ""))
+    assert actions.base_moved(pr(), base="main", head=HEAD) is moved
+    assert gh.keys() == [COMPARE]
+
+
+@pytest.mark.parametrize("body", [{}, {"base_commit": {"sha": BASE}}, {"base_commit": {"sha": BASE}, "merge_base_commit": None}])
+def test_base_moved_raises_on_an_incomplete_compare(body: dict[str, object]) -> None:
+    actions, gh = adapter()
+    gh.route(COMPARE, GhResult(0, json.dumps(body), ""))
+    with pytest.raises(GitHubAdapterError):
+        actions.base_moved(pr(), base="main", head=HEAD)
+
+
 def test_squash_merge_sends_squash_and_the_exact_head_sha() -> None:
     actions, gh = adapter()
     gh.route(PULL, served("pull-42-open.json"))
@@ -779,6 +809,140 @@ def test_squash_merge_message_never_skips_the_push_workflow_on_main() -> None:
         message,
         re.IGNORECASE,
     ) is None
+
+
+def _squash_text(title: str, *messages: str, **ticket: str) -> tuple[str, str, list[str]]:
+    actions, gh = adapter()
+    pull = json.loads(served("pull-42-open.json").stdout) | {"title": title}
+    commits = [{"commit": {"message": message}} for message in messages]
+    warnings: list[str] = []
+    actions.warning_sink = warnings.append
+
+    def run(argv: Sequence[str], timeout: float) -> GhResult:
+        if _key(list(argv))[:2] == ("-X", "PUT"):
+            gh.calls.append(list(argv))
+            return served("merge-squash-200.json")
+        return gh(argv, timeout)
+
+    gh.route(PULL, GhResult(0, json.dumps(pull), ""))
+    gh.route(PR_COMMITS, GhResult(0, json.dumps(commits), ""))
+    actions.runner = run
+    actions.merge(replace(pr("merge"), **ticket), squash=True, match_head_commit=HEAD)
+    sent = dict(arg.split("=", 1) for arg in gh.calls[-1] if "=" in arg)
+    return sent["commit_title"], sent["commit_message"], warnings
+
+
+CREDIT = "Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>"
+
+
+@pytest.mark.parametrize("directive", [
+    "[skip ci]", "[sk\u200bip ci]", "[skip [skip ci] ci]", "[CI SKIP]", "[no ci]", "[skip actions]",
+    "[actions skip]", "[skip  ci]", "[skip\tci]", "[skip\u00a0ci]", "[ci\u2003skip]", "[skip [no  ci] ci]",
+    "[skip" + " [skip ci]" * 3 + " ci]",
+])
+def test_squash_text_never_holds_a_live_skip_directive(directive: str) -> None:
+    title, message, _ = _squash_text(f"fix: x {directive}", f"fix: x {directive}\n\n{CREDIT}")
+    assert title == "fix: x (#42)"
+    assert message == f"* fix: x\n\n{CREDIT}"
+
+
+@pytest.mark.parametrize("trailer", ["skip-checks: true", "Skip-Checks:true", "skip-[skip  ci]checks: true"])
+def test_squash_text_never_holds_a_skip_checks_trailer(trailer: str) -> None:
+    title, message, _ = _squash_text(trailer, f"fix: x\n\n\n{trailer}")
+    assert (title, message) == ("Merge PR (#42)", "* fix: x")
+
+
+def test_random_directive_pieces_never_leave_a_live_directive() -> None:
+    pieces = ["[", "]", "skip", "ci", "no", "actions", " ", "  ", "\u00a0", "\t", "\u200b", "[skip ci]", "[no ci]", "\n"]
+    draw = random.Random(5)
+    for _ in range(300):
+        text = "".join(draw.choices(pieces, k=30))
+        title, message, _ = _squash_text(text, text)
+        assert not skips_workflows(title) and not skips_workflows(message), text
+
+
+@pytest.mark.parametrize("text", [
+    "[skip " * 5_000 + "[skip ci]" + "ci]" * 5_000,
+    "-eyJ" * 110_000,
+    ("-eyJ" * 1_000 + "\n") * 110,
+], ids=["nested", "one-line", "lines"])
+def test_hostile_squash_text_is_cut_before_it_is_cleaned(text: str) -> None:
+    start = time.process_time()
+    title, message, _ = _squash_text(text, text)
+    assert time.process_time() - start < 2
+    assert len(message) < SQUASH_MESSAGE_LIMIT + 200
+    assert not has_bracket_directive(title) and not has_bracket_directive(message)
+
+
+def test_the_widest_squash_text_fits_one_exec_argument() -> None:
+    wide = "\U0001f600"
+    credits = "\n".join(f"Co-authored-by: {n:02}" + wide * 198 for n in range(SQUASH_CREDITS + 5))
+    _, message, _ = _squash_text("fix: x", wide * (SQUASH_MESSAGE_LIMIT - 10) + "\n" + credits)
+    assert message.count("Co-authored-by") == SQUASH_CREDITS
+    assert len(f"commit_message={message}".encode()) < 128 * 1024 - 8 * 1024
+    subprocess.run(["true", f"commit_message={message}"], check=True)
+
+
+@pytest.mark.parametrize("lead", ["word ", "word:", "line\n"])
+@pytest.mark.parametrize("short", range(0, 45, 11))
+def test_a_secret_across_the_cut_is_not_published_in_part(lead: str, short: int) -> None:
+    token = "ghp_" + "a1B2" * 9
+    filler = ("x" * 9 + lead[-1]) * (SQUASH_MESSAGE_LIMIT // 10 + 1)
+    text = filler[: SQUASH_MESSAGE_LIMIT - len(lead) - short] + lead + token + " end\n\n" + CREDIT
+    title, message, _ = _squash_text(text[-4 * TITLE_LIMIT - short :], text)
+    assert "ghp_" not in message and "ghp_" not in title
+    assert message.endswith(CREDIT)
+
+
+def test_a_cut_inside_a_line_cannot_forge_a_credit() -> None:
+    text = "x " * (SQUASH_MESSAGE_LIMIT // 2 - 5) + "Co-authored-by: Else <else@example.com>\n" + CREDIT
+    _, message, _ = _squash_text("fix: x", text)
+    assert message.endswith(f"[shortened]\n\n{CREDIT}")
+    assert "else@example.com" not in message
+
+
+def test_squash_text_drops_invisible_characters_and_keeps_the_rest() -> None:
+    title, message, warnings = _squash_text(
+        "fix:\u202e caf\u00e9\n\x1b[31m \ud800\U0001f600",
+        "fix: a\u2066b\x00c\r\n\r\n\tcode",
+    )
+    assert title == "fix: caf\u00e9 [31m \U0001f600 (#42)"
+    assert message == "* fix: ab c\n\n\tcode"
+    assert warnings == []
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\x0b", "\x85", "\r"])
+def test_an_odd_separator_cannot_start_a_trailer(separator: str) -> None:
+    forged = "Co-authored-by: Someone Else <else@example.com>"
+    _, message, _ = _squash_text("fix: x", f"Start #1: title{separator}{forged}\n\n{CREDIT}")
+    assert message.splitlines() == [f"* Start #1: title {forged}", "", CREDIT]
+
+
+def test_runaway_squash_text_is_cut_and_keeps_its_credit() -> None:
+    title, message, _ = _squash_text("t" * 500, "fix: x\n\n" + "line\n" * 20_000 + CREDIT)
+    assert len(title) == TITLE_LIMIT and title.endswith("t (#42)")
+    assert len(message) < SQUASH_MESSAGE_LIMIT + 200
+    assert message.endswith(f"[shortened]\n\n{CREDIT}")
+
+
+@pytest.mark.parametrize("split", ["", "\u200b"])
+def test_a_secret_in_squash_text_is_neither_published_nor_logged(split: str) -> None:
+    token = "ghp_" + "a1B2" * 9
+    hidden = token[:10] + split + token[10:]
+    title, message, warnings = _squash_text(f"fix: {hidden}", "fix: x", f"use {hidden}", source_issue="#7")
+    assert title == "#7: merge (#42)"
+    assert message == "* fix: x\n\n* A commit message is left out for matching the github-token secret pattern."
+    assert warnings == [
+        "owner/repo#42: squash title replaced: it matches github-token",
+        "owner/repo#42: squash message replaced: it matches github-token",
+    ]
+    long = "fix: x\n\n" + "line\n" * 20_000 + f"Co-authored-by: {hidden}\n{CREDIT}"
+    _, message, warnings = _squash_text("fix: x", long)
+    assert message.endswith(f"line\n\n[shortened]\n\n{CREDIT}")
+    assert len(warnings) == 1
+    title, message, _ = _squash_text("fix: x (#42)", f"use {hidden}")
+    assert title == "fix: x (#42)"
+    assert _squash_text(hidden, "fix: x")[:2] == ("Merge PR (#42)", "* fix: x")
 
 
 _START_MATRIX_ISSUE = IntakeIssue(

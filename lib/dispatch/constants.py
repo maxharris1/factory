@@ -81,6 +81,11 @@ PAUSE_CLEARS = {
 # polled every cycle, until its PR merges or closes.
 WATCHED_STATES = ("merge-queue", "updating")
 UPDATE_FAILURES_TO_STOP = 2
+# Base updates one ticket may need since its last retry, because the base kept
+# moving, before it stops for its owner. Each costs a builder job and a CI run.
+STALE_UPDATES_TO_STOP = 5
+BASE_UNREAD_SECONDS = 1800.0
+BASE_UNREAD_REASON = "base-unread"
 UPDATE_READY_GRACE_SECONDS = 600.0
 UPDATE_CI_WAIT_SECONDS = 1800.0
 UPDATE_CI_WAIT_REASON = "update-ci-wait"

@@ -297,6 +297,7 @@ def test_review_actions_use_each_projects_linear_ready_flag() -> None:
     assert actions["aut0-code/aut0"].move_ready_for_review is True
     assert actions["aut0-code/aut0"].cache_ttl is None
     assert actions["aut0-code/aut0"].fresh_ticket == source.fresh_ticket
+    assert all(action.warning_sink == source.warn for action in actions.values())
     assert isinstance(actions["acme/linear"], LinearReviewActions)
     assert actions["acme/linear"].move_ready_for_review is False
     assert actions["acme/linear"].cache_ttl is None

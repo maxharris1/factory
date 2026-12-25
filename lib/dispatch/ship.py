@@ -1177,6 +1177,10 @@ class ReviewShipper:
             dispatcher._ask_local_gate(ticket, request.approve_comment_id, head)
             dispatcher._wait_for_local_gate(ticket, request.approve_comment_id, head)
             raise RetryableStateError(f"ci.local_gate has no pass at {head}")
+        if ticket.factory.finish_line == "merge" and not ticket.merged:
+            wait = dispatcher._stale_base_wait(ticket, head)
+            if wait is not None:
+                raise RetryableStateError(f"{head} waits: {wait.detail}")
         if not ticket.merged:
             self._check_stops(request, ticket, latest[0], ok)
         status, fresh = dispatcher.ship.prepare_external(request)

@@ -718,6 +718,10 @@ class ReviewActions(Protocol):
         """
         ...
 
+    def base_moved(self, ticket: TrackedTicket, *, base: str, head: str) -> bool:
+        """Whether head's merge base with base is not base's tip, read at call time."""
+        ...
+
     def merge(
         self,
         ticket: TrackedTicket,

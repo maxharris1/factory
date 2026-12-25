@@ -15,6 +15,8 @@ clone and no cache.
   so a ship's merge preflight gets the same one re-drive.
   True only when merged and head.sha is head.
 - branch_tip: GET git/ref/heads/<branch>. The full lowercase SHA, or raise.
+- base_moved: GET compare/<base>...<head>, uncached. One response holds both
+  the base branch's tip and the merge base, so the two cannot disagree.
 - fast_forward: PATCH git/refs/heads/<branch> with sha=<head> and
   force=false. GitHub's 422 "not a fast forward" raises
   NotFastForwardError. It never sends force=true, merges or squashes.
@@ -22,10 +24,12 @@ clone and no cache.
   draft the GraphQL markPullRequestReadyForReview; issue #83: GitHub
   refuses to merge a draft with HTTP 405; a PR that became a draft since
   the ticket was read is refused, retryable), then GET pulls/<n>/commits and
-  PUT pulls/<n>/merge with merge_method=squash, sha=<head> and a
-  commit_message of the PR's commit messages without any [skip ci]-style
-  directive or skip-checks trailer, so the push to the base branch starts
-  its workflows (#3709). sha=<head> is the API form of --squash
+  PUT pulls/<n>/merge with merge_method=squash, sha=<head>, a commit_title
+  of the PR's title and number, and a commit_message of its commit messages.
+  Neither holds a [skip ci]-style directive or skip-checks trailer, so the
+  push to the base branch starts its workflows (#3709), nor control or
+  invisible characters. Text matching a lib.secret_scan pattern is
+  replaced. sha=<head> is the API form of --squash
   --match-head-commit. GitHub's 409 head mismatch raises
   HeadMismatchError. A failure that may pass on a later try (405 not
   mergeable, a 5xx, a timeout, or a mark-ready that did not land) is
@@ -73,7 +77,8 @@ import re
 import signal
 import subprocess
 import threading
-from collections.abc import Callable, Mapping, Sequence
+import unicodedata
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
@@ -126,8 +131,9 @@ from lib.followups import (
 from lib.handoff import STATES
 from lib.hold import LabelEvent
 from lib.outbound import mask_fields
-from lib.pr_title import TITLE_LIMIT
+from lib.pr_title import SOURCE, TITLE_LIMIT
 from lib.schema import AUT0_REPO
+from lib.secret_scan import PATTERNS as SECRET_PATTERNS
 
 TOKEN_VARIABLES = (
     "GH_TOKEN",
@@ -143,6 +149,10 @@ GH_DRAIN_SECONDS = 2.0
 ANNOTATION_MEMO = 1024
 BASE_RUN_PAGES = 3
 BASE_READ_MEMO = 64
+# At four bytes a character this and SQUASH_CREDITS trailers still fit in one
+# exec argument, 128 KiB on Linux.
+SQUASH_MESSAGE_LIMIT = 25_000
+SQUASH_CREDITS = 20
 
 _OWNER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 _REPO_NAME = re.compile(r"[A-Za-z0-9._-]{1,100}")
@@ -158,7 +168,8 @@ _ISO_8601 = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
     r"(?:Z|[+-][0-9]{2}:[0-9]{2})"
 )
-CI_SKIP_DIRECTIVE = re.compile(r"\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]", re.IGNORECASE)
+CI_SKIP_DIRECTIVE = re.compile(r"\[(?:skip\s+ci|ci\s+skip|no\s+ci|skip\s+actions|actions\s+skip)\]", re.IGNORECASE)
+_CO_AUTHOR = re.compile(r"co-authored-by: .{1,200}", re.IGNORECASE)
 _SKIP_CHECKS = re.compile(r"^\s*skip-checks\s*:", re.IGNORECASE)
 _HTTP_STATUS = re.compile(r"\(HTTP ([0-9]{3})\)")
 _INCLUDED_STATUS = re.compile(r"^HTTP/\S+\s+([0-9]{3})\b")
@@ -437,7 +448,7 @@ class GitHubReviewActions:
         head = _sha(match_head_commit, "match_head_commit")
         endpoint = f"{_repo_path(ticket.repo)}/pulls/{_pr_number(ticket)}/merge"
         try:
-            self._mark_ready(ticket, head, undraft=ticket.draft is not False)
+            pull, _marked = self._ready_pull(ticket, head, undraft=ticket.draft is not False)
         except HeadMismatchError:
             raise
         except GitHubAdapterError as exc:
@@ -445,7 +456,7 @@ class GitHubReviewActions:
             exc.retryable = not _refusal(exc)
             raise
         try:
-            message = self._squash_message(ticket)
+            title, message = self._squash_text(ticket, pull)
         except GitHubAdapterError as exc:
             exc.retryable = _transient(exc)
             raise
@@ -459,6 +470,8 @@ class GitHubReviewActions:
                     "merge_method=squash",
                     "-f",
                     f"sha={head}",
+                    "-f",
+                    f"commit_title={title}",
                     "-f",
                     f"commit_message={message}",
                 )
@@ -474,9 +487,38 @@ class GitHubReviewActions:
         if result.get("merged") is not True:
             raise GitHubAdapterError(f"squash merge of {head} was not confirmed")
 
+    def _squash_text(self, ticket: TrackedTicket, pull: Mapping[str, Any]) -> tuple[str, str]:
+        """The squash commit's title and body, fit for a branch that may be public.
+
+        Text that matches a secret pattern is replaced, not held: the PR shows it
+        already, and only the copy on the base branch can still be prevented."""
+        number = _pr_number(ticket)
+        suffix = f" (#{number})"
+        source = ticket.source_issue
+        neutral = f"{source}: merge{suffix}" if source and SOURCE.fullmatch(source) else f"Merge PR{suffix}"
+        raw = pull.get("title")
+        # GitHub's own titles are shorter than this bound.
+        title = _cut(raw if isinstance(raw, str) else "", 4 * TITLE_LIMIT)[0]
+        title = _without_ci_skip(" ".join(_plain(title).split()))
+        if (name := _secret_in(title)) is not None:
+            self._warn_withheld(ticket, "title", name)
+            title = ""
+        subject = title.removesuffix(suffix)[: TITLE_LIMIT - len(suffix)].rstrip()
+        return (f"{subject}{suffix}" if subject else neutral), self._squash_message(ticket)
+
+    def _warn_withheld(self, ticket: TrackedTicket, part: str, pattern: str) -> None:
+        if self.warning_sink is not None:
+            self.warning_sink(
+                f"{ticket.repo}#{ticket.ticket_id}: squash {part} replaced: it matches {pattern}"
+            )
+
     def _squash_message(self, ticket: TrackedTicket) -> str:
+        """The commit messages, cut before they are cleaned (the cost grows faster
+        than the length) and scanned after, as they will be published."""
         endpoint = f"{_repo_path(ticket.repo)}/pulls/{_pr_number(ticket)}/commits?per_page=100"
-        messages: list[str] = []
+        parts: list[str] = []
+        credits: dict[str, None] = {}
+        room, shortened = SQUASH_MESSAGE_LIMIT, False
         for page in self._pages(endpoint, use_cache=False):
             if not isinstance(page, list):
                 raise GitHubAdapterError("commit page is not a list")
@@ -484,8 +526,24 @@ class GitHubReviewActions:
                 message = _object(_object(item).get("commit")).get("message")
                 if not isinstance(message, str):
                     raise GitHubAdapterError("pull request commit has no message")
-                messages.append(_without_ci_skip(message))
-        return "\n\n".join(f"* {message}" for message in messages if message)
+                kept, rest = _cut(message, room)
+                shortened = shortened or len(kept) < len(message)
+                room = max(0, room - len(kept) - len("* \n\n"))
+                if cleaned := _without_ci_skip(_plain(kept)):
+                    parts.append(self._withhold(ticket, f"* {cleaned}", "* A commit message is"))
+                credits |= dict.fromkeys(_credits(rest))
+        if shortened:
+            parts.append("[shortened]")
+            trailers = [self._withhold(ticket, line, "") for line in list(credits)[:SQUASH_CREDITS]]
+            parts.append("\n".join(filter(None, trailers)))
+        return self._withhold(ticket, "\n\n".join(parts).rstrip(), "The commit messages are")
+
+    def _withhold(self, ticket: TrackedTicket, text: str, instead: str) -> str:
+        name = _secret_in(text)
+        if name is None:
+            return text
+        self._warn_withheld(ticket, "message", name)
+        return f"{instead} left out for matching the {name} secret pattern." if instead else ""
 
     def fast_forward(
         self,
@@ -533,6 +591,13 @@ class GitHubReviewActions:
             raise GitHubAdapterError("the compare response has no ahead_by count")
         return ahead
 
+    def base_moved(self, ticket: TrackedTicket, *, base: str, head: str) -> bool:
+        base = quote(_branch(base), safe="/")
+        endpoint = f"{_repo_path(ticket.repo)}/compare/{base}...{_sha(head, 'head')}?per_page=1"
+        compare = _object(self._json(endpoint, use_cache=False))
+        tip = _sha(_object(compare.get("base_commit")).get("sha"), "base tip")
+        return _sha(_object(compare.get("merge_base_commit")).get("sha"), "merge base") != tip
+
     def reopen(self, ticket: TrackedTicket) -> None:
         self._call(
             "-X",
@@ -572,9 +637,15 @@ class GitHubReviewActions:
         del ticket
         return None
 
-    def _mark_ready(self, ticket: TrackedTicket, head: str, *, undraft: bool = True) -> bool:
-        """Mark the PR ready if it is a draft. True when this call confirmed it.
-        With undraft False a draft raises: it became one after the ticket's read.
+    def _mark_ready(self, ticket: TrackedTicket, head: str) -> bool:
+        return self._ready_pull(ticket, head)[1]
+
+    def _ready_pull(
+        self, ticket: TrackedTicket, head: str, *, undraft: bool = True
+    ) -> tuple[dict[str, Any], bool]:
+        """Mark the PR ready if it is a draft. The pull as read, and True when
+        this call confirmed it ready. With undraft False a draft raises: it
+        became one after the ticket's read.
 
         Every error raised before GitHub's response confirms isDraft=false
         has write_confirmed=False: nothing this call sent is known to have
@@ -595,7 +666,7 @@ class GitHubReviewActions:
                     "cannot hand off a pull request that is not open"
                 )
             if pull.get("draft") is not True:
-                return False
+                return pull, False
             if not undraft:
                 raise GitHubAdapterError("the pull request became a draft before the merge")
             node_id = pull.get("node_id")
@@ -636,7 +707,7 @@ class GitHubReviewActions:
             raise HeadMismatchError(
                 f"PR was marked ready at {ready.get('headRefOid')!r}, not {head}"
             )
-        return True
+        return pull, True
 
     def await_approver(
         self,
@@ -2694,12 +2765,63 @@ def _object(value: object) -> dict[str, Any]:
     return value
 
 
+def _plain(text: str) -> str:
+    """text without control, bidi, zero-width or surrogate characters, and with
+    one kind of space. Only a newline breaks a line, so no other separator can
+    start a trailer."""
+    kept = []
+    for char in text.replace("\r\n", "\n"):
+        category = unicodedata.category(char)
+        if category in ("Cf", "Cs"):
+            continue
+        kept.append(" " if category in ("Cc", "Zs", "Zl", "Zp") and char not in "\n\t" else char)
+    return "".join(kept)
+
+
+def _cut(text: str, room: int) -> tuple[str, str]:
+    """text up to room and the whole lines after it. The cut is at a line break,
+    or else a space, so it never leaves a part of a token no pattern matches."""
+    if len(text) <= room:
+        return text, ""
+    end = text.rfind("\n", 0, room + 1)
+    if end < 0:
+        words = text[:room].rsplit(None, 1)
+        end = len(words[0]) if len(words) == 2 else 0
+    return text[:end], text[end:].partition("\n")[2]
+
+
+def _credits(text: str) -> Iterator[str]:
+    for line in text.split("\n"):
+        # A longer line is no credit, cleaned or not.
+        if len(line) <= 1_000 and _CO_AUTHOR.fullmatch(line := _without_ci_skip(_plain(line))):
+            yield line
+
+
+def _secret_in(text: str) -> str | None:
+    data = text.encode()
+    return next((name for name, pattern in SECRET_PATTERNS if pattern.search(data)), None)
+
+
+def _without_directives(line: str) -> str:
+    """line, one space between words, without a directive or one that removing
+    another would build. One pass: a directive can only end at a bracket."""
+    kept: list[str] = []
+    for char in " ".join(line.split()):
+        if char == " " and kept[-1:] == [" "]:
+            continue
+        kept.append(char)
+        if char == "]" and (found := CI_SKIP_DIRECTIVE.search("".join(kept[-len("[skip actions]") :]))):
+            del kept[-len(found.group()) :]
+    return "".join(kept).strip()
+
+
 def _without_ci_skip(message: str) -> str:
-    lines = (
-        " ".join(CI_SKIP_DIRECTIVE.sub("", line).split()) if CI_SKIP_DIRECTIVE.search(line) else line
-        for line in message.splitlines()
-        if _SKIP_CHECKS.match(line) is None
-    )
+    lines = []
+    for line in message.splitlines():
+        if CI_SKIP_DIRECTIVE.search(line):
+            line = _without_directives(line)
+        if _SKIP_CHECKS.match(line) is None:
+            lines.append(line)
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
