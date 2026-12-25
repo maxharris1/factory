@@ -16,6 +16,7 @@ DEDUPE_DROPPED = "dedupe-dropped"
 DRIVER_WAKE_UNANSWERED = "driver-wake-unanswered"
 CLEANUP_FAILING = "cleanup-failing"
 QA_RUNNER_CIRCUIT_OPEN = "qa-runner-circuit-open"
+GATE_CONFIG_INVALID = "gate-config-invalid"
 
 Key = tuple[str, str, str]
 

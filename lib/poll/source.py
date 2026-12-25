@@ -486,6 +486,7 @@ class LivePollSource:
         self._last_good_context: dict[str, FactoryContext] = {}
         self._trusted_factory: dict[str, tuple[str, str]] = {}
         self._factory_warned: dict[str, str] = {}
+        self._gate_faults: dict[str, tuple[str, ...]] = {}
         self._ticket_cache: dict[tuple[str, str, str], TrackedTicket] = {}
         self.cycle_clock: CycleClock | None = None
         self._write_ticket: str | None = None
@@ -2163,6 +2164,10 @@ class LivePollSource:
         if fresh:
             self._last_good_factory[identity] = factory
             self._factory_warned.pop(identity, None)
+            if factory.gate_faults and self._gate_faults.get(identity) != factory.gate_faults:
+                fault = f"{project.repo} factory.md: {'; '.join(factory.gate_faults)}; nothing ships until it is fixed"
+                self._error(identity, "-", FactoryParseError(fault))
+            self._gate_faults[identity] = factory.gate_faults
         self._factory_cache[identity] = factory
         return factory
 

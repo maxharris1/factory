@@ -23,7 +23,11 @@ effect on eligibility, retries or priority.
 | --- | --- |
 | Green CI with a conflict or a branch behind base | The checks ran on the earlier head. Look for an update job and its builder, then fresh checks on the pushed commit. |
 | Waiting for a CI rerun | The dispatcher limits automatic retries per head. A matching failure on the base branch can hold the PR until the base recovers. |
+| Waiting for CI with no checks reported | Read the ticket's `ci-silent` note. A `base_branch` missing from `ci.branches` still waits for CI: run `orch check-config`, then list it, or set `ci.local_gate` if CI never runs there. With `ci.local_gate` set, a missing `base_branch`, a typo included, merges once the gate passes: nothing waits for CI to report, `ci.required_checks` is ignored (a check already reported still counts), and `orch check-config` only warns. |
 | Your ok on a held PR does nothing | `review.pre_ready` failed at this head, or a fix that may have pushed it has not finished (outcome `approve-pre-ready-unmet`). It ships once a ready passes the check. If the retry was cancelled, push a new commit. |
+| Local gate not passed | CI does not run on this base and `ci.local_gate` has no pass at this exact head. A waiter runs it after 10 minutes and a failure queues a fix. After 2 hours at one head the ticket needs attention: check that harness's waiter. A `ready-for-review` handoff waits the same way, in review. |
+| Local gate failed | The gate failed at this head on a PR that is held or waits for an approver, so no fix is queued. The ticket's `ci-stale` item gives the failure. Push a fix or ask for changes. |
+| Fix factory.md qa or hold | The repository's `gate-config-invalid` item names the invalid field. Nothing ships until `factory.md` is fixed on the base branch. |
 | Updating base for a long time | Inspect the builder's job and heartbeat in the ticket. A second failed update stops the ticket for attention. |
 | New commit needs review | Check that the approval covers the latest commit. A substantive conflict resolution needs another review. |
 | Approval on hold or waiting for an approver | Inspect the ticket's hold and the current head before acting. Green checks alone cannot release a hold. |

@@ -27,7 +27,7 @@ ship: merge
 #   max_criteria: 5
 #   padding_factor: 1.6  # estimate x factor, rounded up, must fit max_lines
 # ci:  # optional; the bases CI runs on. A PR into another base gets no CI wait, and briefs ask for local results
-#   branches: [main]
+#   branches: [main]  # must list base_branch; with local_gate set, a base not listed (a typo too) merges on that gate without waiting for CI
 #   local_checks: [pytest]
 #   silence_grace_minutes: 10
 #   required_checks: [ci-ok]  # optional; when set, only these checks decide PR CI. A merge still waits for every workflow run of the PR to finish, optional jobs too; a failed optional job does not block

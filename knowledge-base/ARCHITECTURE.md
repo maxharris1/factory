@@ -195,6 +195,15 @@ validation refuses invalid declarations or origin/policy changes, lenient
 parsing warns and falls back to the default `qa.lane`, and edits count as
 trust changes ([lane profile matrix](../tests/test_qa_lane_profiles.py)).
 
+A `qa` or `hold` block the [lenient parser](../lib/factory_md.py) must drop, or a
+near miss of a gate key such as `gates:`, sets `gate_faults`. The project still
+polls and builds, but no merge, handoff or approver's ok ships until the file is
+fixed, even after a restart. The poller records each distinct mistake once, naming
+the field. One `gate-config-invalid` attention item per project stays up until the
+file is fixed, and the merge queue shows it as the wait reason. Keys newer than the
+running code only warn, as does an unknown runner listed beside a known one
+([gate block tests](../tests/test_broken_gate_block.py)).
+
 The offline [`select_qa_lane` selector](../lib/qa_lane_profiles.py) returns a variant
 only when trusted bindings tie every selected check to existing journeys covered
 by one profile. Every selection carries a policy identity covering the verifier,

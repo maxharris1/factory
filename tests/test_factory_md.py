@@ -1884,8 +1884,9 @@ def test_gemini_cloud_runner_is_still_rejected(tmp_path: Path) -> None:
     assert config is None
     assert ("error", "qa.runners[1] must be claude-cloud, cursor-cloud or local-docker") in _pairs(findings)
     config, findings = parse_factory_md(qa_text(qa), strict=False)
-    assert config is not None and config.qa is None
-    assert findings[-1] == factory_md.Finding("warning", "qa is off: its block is invalid")
+    assert config is not None and config.qa is not None
+    assert [runner.name for runner in config.qa.runners] == ["claude-cloud"]
+    assert ("warning", "qa.runners[1] must be claude-cloud, cursor-cloud or local-docker") in _pairs(findings)
 
 
 def test_disabled_qa_mix_is_none() -> None:

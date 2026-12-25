@@ -27,6 +27,7 @@ STEP_AFTER_CI = {
     "ci-infra-wait": "review",
     "ci-base-red": "review",
     "local-gate-waiting": "review",
+    "local-gate-failed": "review",
     CI_BEHIND_BASE_WORKFLOW: "update",
 }
 CI_WAIT_CAUSE = {CI_BEHIND_BASE_WORKFLOW: "CI stale after a main workflow change; a new update is needed"}

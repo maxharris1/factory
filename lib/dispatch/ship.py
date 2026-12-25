@@ -98,6 +98,10 @@ class ShipPort(Protocol):
         self, ticket: TrackedTicket, comment: Comment, head: str, reported_round: int | None
     ) -> tuple[bool, str] | None: ...
 
+    def _approve_local_gate(
+        self, ticket: TrackedTicket, comment: Comment, head: str
+    ) -> tuple[bool, str] | None: ...
+
     def _owner_drafted(self, ticket: TrackedTicket) -> bool: ...
 
     def _wake_done(
@@ -482,6 +486,12 @@ class ShipCoordinator:
                 # head (a label put back after the OK, or an unread hold
                 # input) keeps the ship waiting; the re-drive is kept.
                 continue
+            if ticket.factory.finish_line != "merge":
+                gated = self.port._approve_local_gate(ticket, comment, head)
+                if gated is not None:
+                    if gated[0]:
+                        self._set_redrive(ticket, comment_id, "spent", "eligible")
+                    continue
             if ticket.factory.qa is not None and ticket.factory.qa.gate == "block":
                 self.port.qa.record_unhandled(ticket)
                 gated = self.port._approve_qa(
@@ -1159,6 +1169,14 @@ class ReviewShipper:
             if waits and result and result.wait_code == "ci":
                 raise RetryableStateError(f"CI on {head} is not green yet{waits}")
             raise ShipError(f"CI on {head} is not green{waits}")
+        if dispatcher._local_gate_missing(ticket, head):
+            if (failure := dispatcher._local_gate_failure(ticket, head)) is not None:
+                with dispatcher._connect() as connection:
+                    dispatcher._end_local_gate_wait(connection, (ticket.repo.lower(), ticket.ticket_id))
+                raise ShipError(f"ci.local_gate failed at {head}: {failure}")
+            dispatcher._ask_local_gate(ticket, request.approve_comment_id, head)
+            dispatcher._wait_for_local_gate(ticket, request.approve_comment_id, head)
+            raise RetryableStateError(f"ci.local_gate has no pass at {head}")
         if not ticket.merged:
             self._check_stops(request, ticket, latest[0], ok)
         status, fresh = dispatcher.ship.prepare_external(request)

@@ -20,6 +20,7 @@ from lib.factory_md import (
     CONTEXT_LIMIT,
     EXAMPLE_PATHS,
     FactoryContext,
+    ci_base_findings,
     load_factory_md,
     parse_factory_context,
 )
@@ -106,6 +107,8 @@ def _check_config(argv: list[str]) -> int:
         failed = _report(routing_path, routing_findings) or failed
     for repo, path in factory_paths:
         factory, findings = load_factory_md(path)
+        if factory is not None:
+            findings = findings + ci_base_findings(factory)
         if orch_config is not None and factory is not None:
             findings = (
                 findings

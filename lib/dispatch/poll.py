@@ -11,6 +11,7 @@ from itertools import islice
 from typing import TYPE_CHECKING
 
 from lib import (
+    attention,
     change_classifier,
     policy_tree,
     project_rules,
@@ -544,6 +545,12 @@ class PollMixin:
             cycle = reads()
             with self._connect() as connection:
                 project_rules.record_reads(connection, cycle, self.queue.now())
+                read = {item.repo.lower(): item.config for item in cycle if item.config is not None}
+                attention.sync(connection, (attention.GATE_CONFIG_INVALID,), read, {
+                    (repo, "factory.md", attention.GATE_CONFIG_INVALID):
+                        f"{'; '.join(config.gate_faults)}; nothing ships until it is fixed"
+                    for repo, config in read.items() if config.gate_faults
+                }, self.queue.now())
         except Exception as exc:
             self.record_poll_error("factory", "-", type(exc).__name__)
             return ()
