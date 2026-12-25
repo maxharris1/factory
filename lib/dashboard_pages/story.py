@@ -131,6 +131,7 @@ STORY_HOLD = {
     "signInAgain": "GitHub needs a new sign-in before the hold can be read.",
     "checking": "Checking hold state...",
     "saving": "Saving...",
+    "unsure": "No confirmation came back, so this may have gone through. The button catches up on the next update.",
     "ok": {
         "hold": {
             "labelled": "Held. The factory waits for your OK at ship.",

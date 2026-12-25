@@ -771,13 +771,13 @@ def test_a_second_click_while_saving_does_not_post_again(tmp_path: Path) -> None
 
 
 @needs_node
-def test_a_lost_label_request_keeps_hold_and_says_the_server_did_not_answer(tmp_path: Path) -> None:
+def test_a_lost_label_request_keeps_hold_and_says_it_may_have_gone_through(tmp_path: Path) -> None:
     out = _hold_run(tmp_path, _eligible(tmp_path), [
         ["defer-label", None], ["click", {"cls": "st-hold"}], ["reply-label", None],
     ], _state_api(False))
     markup = out["html"]["storyview"]
     assert HOLD_AT_SHIP in _hold_button(markup)
-    assert "The dashboard server did not answer. Nothing was changed." in markup
+    assert "No confirmation came back, so this may have gone through. The button catches up on the next update." in markup
 
 
 @needs_node
@@ -786,7 +786,7 @@ def test_a_lost_label_request_keeps_hold_and_says_the_server_did_not_answer(tmp_
      "This hold label does not exist in the GitHub repository. Nothing was changed."),
     (True, {"status": 502, "body": {"error": "github", "github_status": 403}},
      "GitHub answered 403. Nothing was changed."),
-    (False, None, "The dashboard server did not answer. Nothing was changed."),
+    (False, None, "No confirmation came back, so this may have gone through. The button catches up on the next update."),
 ])
 def test_a_refusal_survives_the_recheck_a_snapshot_starts(
     tmp_path: Path, on: bool, reply: dict | None, sentence: str,
