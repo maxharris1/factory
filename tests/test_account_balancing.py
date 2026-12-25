@@ -255,7 +255,9 @@ def _start_and_hit_usage_limit(
             limit=lane_limit.UsageLimit(int(clock[0]) + 10),
             now=clock[0],
         )
-        record_job_event(connection, job.id, USAGE_LIMIT, "usage limit", clock[0])
+        record_job_event(
+            connection, job.id, USAGE_LIMIT, f"usage limit until {int(clock[0]) + 10}", clock[0]
+        )
     assert dispatcher._usage_limit_handled(failed)
     clock[0] += 11
     with queue.connect() as connection:

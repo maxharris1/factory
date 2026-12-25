@@ -204,7 +204,7 @@ def test_a_run_that_never_signs_out_writes_no_hold(tmp_path: Path) -> None:
     queue = SQLiteJobQueue(db, clock=lambda: now[0])
     job = queue.enqueue(JobRequest("owner/repo", "7", "build", "claude", "c1", 3600), dedupe_key="build:7")
     session = _session(db, tmp_path, job.id, "claude", now)
-    _feed(session, {**CLAUDE_RESULT, "result": "API Error: 500"})
+    _feed(session, {**CLAUDE_RESULT, "result": "The tests still fail"})
     session.finish(1)
     assert _holds(db) == []
     with sqlite3.connect(db) as connection:
@@ -240,7 +240,7 @@ def test_a_signed_out_build_requeues_as_itself_and_never_sticks(tmp_path: Path) 
 
 def test_a_signed_out_second_attempt_never_sticks_job_failed_2(tmp_path: Path) -> None:
     now, delivery, dispatcher, queue, db = _build(tmp_path)
-    first = _run(tmp_path, now, queue, dispatcher, db, {**CLAUDE_RESULT, "result": "API Error: 500"})
+    first = _run(tmp_path, now, queue, dispatcher, db, {**CLAUDE_RESULT, "result": "The tests still fail"})
     (_, *first_state), (retry, *retry_state) = _jobs(db)
     assert (first_state, retry_state) == (["failed", 1], ["queued", 2])
 
@@ -252,14 +252,14 @@ def test_a_signed_out_second_attempt_never_sticks_job_failed_2(tmp_path: Path) -
 
 def test_a_plain_second_failure_still_sticks_job_failed_2(tmp_path: Path) -> None:
     now, delivery, dispatcher, queue, db = _build(tmp_path)
-    _run(tmp_path, now, queue, dispatcher, db, {**CLAUDE_RESULT, "result": "API Error: 500"})
-    _run(tmp_path, now, queue, dispatcher, db, {**CLAUDE_RESULT, "result": "API Error: 500"})
+    _run(tmp_path, now, queue, dispatcher, db, {**CLAUDE_RESULT, "result": "The tests still fail"})
+    _run(tmp_path, now, queue, dispatcher, db, {**CLAUDE_RESULT, "result": "The tests still fail"})
     assert delivery.jobs != [], "the job-failed-2 wake the signed-out run never sends"
 
 
 def test_a_plain_failure_after_a_signout_requeue_still_follows_t6(tmp_path: Path) -> None:
     now, _, dispatcher, queue, db = _build(tmp_path)
     first = _run(tmp_path, now, queue, dispatcher, db, CLAUDE_AUTH_FAILED, CLAUDE_RESULT)
-    _run(tmp_path, now, queue, dispatcher, db, {**CLAUDE_RESULT, "result": "API Error: 500"})
+    _run(tmp_path, now, queue, dispatcher, db, {**CLAUDE_RESULT, "result": "The tests still fail"})
     retry = queue.claim("claude")
     assert retry is not None and retry.id != first and retry.request.attempt == 2

@@ -95,6 +95,7 @@ from lib.job_state import (
     LINK_DROP_BACKOFF_SECONDS,
     MAX_LINK_DROP_REQUEUES,
     RELEASED_UNSTARTED,
+    REQUEUED_USAGE_LIMIT,
     RUN_DIED,
     STALE,
     LaggingEnd,
@@ -108,13 +109,16 @@ from lib.job_state import (
     link_drop_end,
     link_drop_requeues,
     link_drop_settled_at,
+    outage_end,
     read_placements,
     release_link_dropped,
     requeue_lagging,
     requeue_link_drop,
+    requeue_provider_outage,
     requeue_signed_out_run,
     requeue_unstarted,
     requeue_usage_limited,
+    requeues_for,
     signout_end,
     unstarted_too_long,
     usage_limit_end,
@@ -1863,6 +1867,8 @@ class JobsMixin:
             return
         if not queue_owned and self._usage_limit_handled(job):
             return
+        if not queue_owned and self._outage_handled(job):
+            return
         if not queue_owned and self._signout_handled(job):
             return
         link_drop = self._link_drop(job)
@@ -2027,15 +2033,20 @@ class JobsMixin:
         """#367: a run that hit its account's usage limit requeues the same
         row at once with nothing charged; placement skips that account's
         devices, and the lane gate in claim_order holds it while every
-        account serving the lane is limited (#772). True when T6 handled the job."""
+        account serving the lane is limited (#772). It does so at most
+        MAX_SAME_LIMIT_REQUEUES times for one reset time, or for limits with
+        none. True when T6 handled the job."""
         serving = self._serving().get(job.request.recipient)
         with self._connect() as connection:
             detail = usage_limit_end(connection, job.id)
             limit = lane_limit.recipient_paused(
                 connection, job.request.recipient, self.queue.now(), serving
             )
-        if detail is None:
-            return False
+            if detail is None:
+                return False
+            same = lane_limit.NO_RESET if detail.endswith(lane_limit.NO_RESET) else detail
+            if requeues_for(connection, job.id, REQUEUED_USAGE_LIMIT, same) >= lane_limit.MAX_SAME_LIMIT_REQUEUES:
+                return False
         if job.request.action == "review" and self._review_retry_waits(job):
             return True
         if limit is not None:
@@ -2046,6 +2057,25 @@ class JobsMixin:
             result = requeue_usage_limited(
                 connection, job.id, now=self.queue.now(), reason=detail
             )
+            connection.commit()
+        if result is not None:
+            self._log_job_event(job, *result)
+        return True
+
+    def _outage_handled(self, job: Job) -> bool:
+        """A run that ended on a provider outage requeues the same row with
+        nothing charged, MAX_OUTAGE_REQUEUES times at most; the hold on its
+        account paces it like a usage limit. True when T6 handled the job."""
+        with self._connect() as connection:
+            outage = outage_end(connection, job.id)
+        if outage is None or outage[1] >= lane_limit.MAX_OUTAGE_REQUEUES:
+            return False
+        if job.request.action == "review" and self._review_retry_waits(job):
+            return True
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            release_link_dropped(connection, job.id)
+            result = requeue_provider_outage(connection, job.id, now=self.queue.now(), reason=outage[0])
             connection.commit()
         if result is not None:
             self._log_job_event(job, *result)

@@ -187,7 +187,7 @@ from lib.codex_rollout import latest as rollout_latest
 from lib.codex_rollout import default_home as codex_home
 from lib import account_doctor, exposure, harnesses, lane_limit, suite_slot
 from lib.harnesses import StreamFlags
-from lib.job_state import SIGNED_OUT, USAGE_LIMIT, record_job_event
+from lib.job_state import PROVIDER_OUTAGE, SIGNED_OUT, USAGE_LIMIT, record_job_event
 from lib.machines_yml import DEFAULT_ORCH_HOST, default_account
 from lib.usage_readings import parse_codex, parse_rate_limit_event, store
 from lib.pricing import (  # noqa: F401
@@ -5339,6 +5339,7 @@ class Session:
         self._final_sent = True
         self._streaming = False
         self._worker_env = worker_env  # a remote start's environment report is still to come
+        self._remote = worker_env
         self._limit: lane_limit.UsageLimit | None = None
         self._limit_recorded = False
         self._signout = False
@@ -5482,11 +5483,11 @@ class Session:
                 if chunk.lstrip().startswith(b"{") and self.replay is not None:
                     with self._lock:
                         self.replay.invalidate_pending()
-                if not self.observe_only and self._limit is None:
+                if not self.observe_only and (self._limit is None or self._limit.outage):
                     self._limit = lane_limit.detect_line(
-                        self.harness, chunk.decode("utf-8", errors="replace"), self.clock()
-                    )
-                    if self._limit is not None:
+                        self.harness, chunk.decode("utf-8", errors="replace"), self.clock(), remote=self._remote
+                    ) or self._limit
+                    if self._limit is not None and not self._limit.outage:
                         with self._lock:
                             self._state_version += 1
                         self.flush()
@@ -5514,9 +5515,11 @@ class Session:
                 self.record_scenario(scenario_id, "end")
             immediate = False
             if not self.observe_only:
-                if self._limit is None:
-                    self._limit = lane_limit.detect(self.harness, event, self.clock())
-                    immediate = self._limit is not None
+                if self._limit is None or self._limit.outage:
+                    found = lane_limit.detect(self.harness, event, self.clock(), remote=self._remote)
+                    if found is not None or lane_limit.ends_turn(self.harness, event):
+                        self._limit = found
+                    immediate = found is not None and not found.outage
                 if not self._signout and account_doctor.detect_signout(self.harness, event):
                     self._signout = True
                     immediate = True
@@ -5646,7 +5649,7 @@ class Session:
         if lost is not None:
             cli_reason = f"wall-clock ({lost:.2f} slot-hours lost)"
         elif self._limit is not None:
-            cli_reason = lane_limit.USAGE_LIMIT_REASON
+            cli_reason = lane_limit.OUTAGE_REASON if self._limit.outage else lane_limit.USAGE_LIMIT_REASON
         data.update(
             {
                 "job_id": self.job_id,
@@ -5725,6 +5728,7 @@ class Session:
         at: float,
         code: int | None,
     ) -> None:
+        self._record_limit(connection, finished=True)
         if stored[5] is not None:
             return
         final_at = max(float(at), float(stored[4]))
@@ -5899,7 +5903,7 @@ class Session:
                     account=account,
                     own_login=own_login,
                 )
-            self._record_limit(connection)
+            self._record_limit(connection, finished=finished)
             self._record_signout(connection)
             was = None if model is None else exposure.replace_model(connection, self.job_id, model)
         with self._publish_lock:
@@ -6061,9 +6065,11 @@ class Session:
         except Exception as exc:
             self._warn("event-flush", f"telemetry: event flush skipped ({type(exc).__name__}: {exc})")
 
-    def _record_limit(self, connection: sqlite3.Connection) -> None:
+    def _record_limit(self, connection: sqlite3.Connection, *, finished: bool) -> None:
         if self.observe_only or self._limit is None or self._limit_recorded:
             return
+        if self._limit.outage and not finished:
+            return  # a later turn may still recover from it
         now = self.clock()
         held = lane_limit.record(
             connection,
@@ -6075,7 +6081,8 @@ class Session:
             now=now,
         )
         if held is not None:
-            record_job_event(connection, self.job_id, USAGE_LIMIT, lane_limit.label(held), now)
+            event = PROVIDER_OUTAGE if self._limit.outage else USAGE_LIMIT
+            record_job_event(connection, self.job_id, event, lane_limit.event_detail(held), now)
         self._limit_recorded = True
 
     def _record_signout(self, connection: sqlite3.Connection) -> None:

@@ -149,7 +149,7 @@ def test_detect_reads_claude_limit_results() -> None:
 
 def test_detect_ignores_ordinary_errors() -> None:
     assert lane_limit.detect("codex", {"type": "error", "message": "stream disconnected"}, START) is None
-    assert lane_limit.detect("claude", {**CLAUDE_LIMIT, "result": "API Error: 500"}, START) is None
+    assert lane_limit.detect("claude", {**CLAUDE_LIMIT, "result": "API Error: 400"}, START) is None
     assert lane_limit.detect("claude", {**CLAUDE_LIMIT, "is_error": False}, START) is None
     assert lane_limit.detect("cursor", {"type": "error", "message": "API Error: 500"}, START) is None
     assert lane_limit.detect("unknown", {"type": "error", "message": CODEX_INCIDENT}, START) is None
