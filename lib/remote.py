@@ -168,6 +168,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple, Protocol, runtime_checkable
 
+from lib import watchdog
 from lib.github_app_token import TOKEN_VARIABLES
 from lib.handoff_marker import MARKER_LINE_LIMIT, MARKER_PREFIX, MARKER_SEARCH_LINES, RUNNER_LOG_PREFIX
 from lib.harness_env import CPU_CAP, NEVER_INDEX, shared_cache_sh
@@ -1862,6 +1863,7 @@ class SshTransport:
             return completed
         finally:
             self.mux.settle(prepared, code)
+            watchdog.beat()
 
     def exchange(
         self, argv: Sequence[str], *, timeout: float, input: bytes = b""
