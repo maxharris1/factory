@@ -11,7 +11,7 @@ import sqlite3
 import stat
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import IO, Any
 
@@ -43,7 +43,11 @@ from lib.commands.common import (
     _device_pool,
     _machines_config,
 )
-from lib.device_pool import PREFLIGHT_BACKOFF_SECONDS
+from lib.device_pool import (
+    CHECKOUT_BACKOFF_SECONDS,
+    NOT_FOUND_BACKOFF_SECONDS,
+    PREFLIGHT_BACKOFF_SECONDS,
+)
 from lib.dispatch.helpers import _retry_of
 from lib.handoff_check import ExpectedError, body_problems, resolve_expected
 from lib.harness_env import CPU_CAP, account_environ, harness_env, never_index, shared_cache_env
@@ -59,7 +63,7 @@ from lib.queue import (
     require_latest_claim,
     require_proof,
 )
-from lib.remote import PreflightError, SshTransport
+from lib.remote import NotFoundError, PreflightError, RepoNetworkError, SshTransport, UnreachableError
 from lib.role_router import RoutingError, routing_argv_for_detail
 from lib.scratch import remove as remove_scratch
 from lib.wait import WaitError, open_queue, owned_job, recipient_for, retry_locked
@@ -314,7 +318,11 @@ def _job_row(queue: SQLiteJobQueue, job_id: str) -> tuple[str, str | None, int, 
     return str(row["repo"]), row["head"], int(row["timeout_seconds"]), row["detail"]
 
 
-class BriefTooLarge(placed_run.CheckoutError):
+class BriefOverLimit(placed_run.CheckoutError):
+    """The brief can never be sent, so requeueing the job cannot help."""
+
+
+class BriefTooLarge(BriefOverLimit):
     def __init__(self, message: str, head: bytes) -> None:
         super().__init__(message)
         self.head = head
@@ -359,7 +367,7 @@ def _read_brief(path: str | None) -> bytes | None:
             f"cannot read the brief {path}: {' '.join(str(exc).split()) or type(exc).__name__}"
         ) from exc
     if len(data) > MAX_BRIEF_BYTES:
-        raise placed_run.CheckoutError(f"the brief {path} is over {MAX_BRIEF_BYTES} bytes")
+        raise BriefOverLimit(f"the brief {path} is over {MAX_BRIEF_BYTES} bytes")
     return data
 
 
@@ -580,9 +588,28 @@ def _release_failed_launch(
     if placed.spawned or placed.requeued:
         log(f"job {job_id}: orch job run stopped: {reason}")
         return None
+    return _release_unstarted(
+        placed, reason, log,
+        detail=f"orch job run on {placed.device.name} failed before its command started ({reason})",
+    )
+
+
+def _release_unstarted(
+    placed: placed_run.PlacedRun,
+    reason: str,
+    log: Callable[[str], None],
+    *,
+    detail: str | None = None,
+    retry: bool = True,
+    backoff: Sequence[int] = (),
+    unreachable: bool = False,
+    repo_network: bool = False,
+) -> int | None:
+    job_id = placed.placement.job_id
     try:
         result = placed.release_unstarted(
-            f"orch job run on {placed.device.name} failed before its command started ({reason})"
+            detail or reason, retry=retry, backoff=backoff, unreachable=unreachable,
+            repo_network=repo_network,
         )
     except (QueueError, sqlite3.Error, OSError) as error:
         log(f"job {job_id} not started: {reason}; could not requeue it: {' '.join(str(error).split())}")
@@ -978,13 +1005,20 @@ def _run_placed(
         return code
     except placed_run.CheckoutError as exc:
         reason = " ".join(str(exc).split())
-        backoff_seconds = (
-            PREFLIGHT_BACKOFF_SECONDS
-            if isinstance(exc, PreflightError)
-            else None
-        )
+        if not isinstance(exc, PreflightError):
+            reason = telemetry.Scrubber(os.environ)(reason, 400)  # git's own words may name a login
+            retry = not isinstance(exc, BriefOverLimit)
+            backoff = (
+                NOT_FOUND_BACKOFF_SECONDS if isinstance(exc, NotFoundError) else CHECKOUT_BACKOFF_SECONDS
+            )
+            released = _release_unstarted(
+                placed, reason, log, retry=retry, backoff=backoff if retry else (),
+                unreachable=isinstance(exc, UnreachableError),
+                repo_network=isinstance(exc, RepoNetworkError),
+            )
+            return 1 if released is None else released
         try:
-            requeued = placed.requeue(reason, backoff_seconds=backoff_seconds)
+            requeued = placed.requeue(reason, backoff_seconds=PREFLIGHT_BACKOFF_SECONDS)
         except (QueueError, sqlite3.Error, OSError) as error:
             log(f"job {args.job_id} not started: {reason}; could not requeue it: "
                 f"{' '.join(str(error).split())}")
@@ -992,14 +1026,10 @@ def _run_placed(
         if not requeued:
             log(f"job {args.job_id} not started: {reason}; it changed meanwhile, not requeued")
             return 1
-        backoff_note = (
-            f"; {placed.device.name}/{placed.owner} backed off {int(backoff_seconds)}s"
-            if backoff_seconds is not None
-            else ""
-        )
         log(
             f"job {args.job_id} not started: {reason}; slot released and job requeued "
-            f"(no round or attempt charged){backoff_note}"
+            f"(no round or attempt charged); {placed.device.name}/{placed.owner} backed off "
+            f"{PREFLIGHT_BACKOFF_SECONDS}s"
         )
         return REQUEUED_EXIT
     except worktrees.WorktreeError as exc:

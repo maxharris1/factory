@@ -35,7 +35,12 @@ out holds one slot on one device. `orch job run` then:
   head (and branch), copying the brief beside it. Any failure there
   (a missing tool, an unreachable device, a failed clone) starts nothing:
   the job is requeued and its slot freed in one transaction, with no round
-  or attempt charged (`requeue`). The box keeps its git worktrees
+  or attempt charged, and the device is backed off. A missing tool, a
+  device that ssh cannot reach and, for the job's first two hours of it, a
+  repository host the network does not reach are not the job's fault and are
+  not counted (`requeue`, `release_unstarted`); any other
+  failure uses a free requeue, and past the budget the job is failed for T6,
+  as it is at once for a brief over the limit. The box keeps its git worktrees
   (lib/worktrees.py). Harnesses never build a remote command themselves;
 * when the command ends (done, failed or killed), releases the slot only
   once the worker is confirmed gone: a local command has exited; a remote
@@ -84,18 +89,29 @@ from typing import IO, BinaryIO
 from lib import harnesses, steer_control
 from lib.codex_sandbox import for_device
 from lib.device_monitor import remote_target
-from lib.device_pool import DevicePool, Placement, link_drop_detail, read_autostart, run_account
+from lib.device_pool import (
+    DevicePool,
+    Placement,
+    back_off,
+    link_drop_detail,
+    read_autostart,
+    run_account,
+)
 from lib.harness_env import account_unset
 from lib.harnesses import claude_steer, codex_steer
 from lib.harnesses.resume_steer import RESUME_SPECS
 from lib.job_run import OUTPUT_GRACE_SECONDS, Budget
 from lib.job_state import (
     LINK_DROP,
+    REPO_NETWORK_LIMIT_SECONDS,
     REQUEUED_EARLY_EXIT,
     RUN_DIED,
     RUN_EXITED,
     exit_reason,
+    free_requeues,
     record_job_event,
+    repo_network_down_since,
+    requeue_unreachable,
     requeue_unstarted,
 )
 from lib.machines_yml import Device, MachinesConfig
@@ -290,9 +306,24 @@ class PlacedRun:
         self.requeued = bool(requeued)
         return self.requeued
 
-    def release_unstarted(self, reason: str) -> tuple[str, str] | None:
+    def release_unstarted(
+        self,
+        reason: str,
+        *,
+        retry: bool = True,
+        backoff: Sequence[int] = (),
+        unreachable: bool = False,
+        repo_network: bool = False,
+    ) -> tuple[str, str] | None:
         """Free the slot of a run that ended before any worker, and requeue its
-        job within the free-requeue budget (failed for T6 once it is spent).
+        job within the free-requeue budget (failed for T6 once it is spent, or
+        at once without `retry`). `backoff` keeps new placements of this
+        harness off the device for its nth entry on the nth failure.
+        `unreachable` (ssh cannot reach the device) counts nothing and pauses
+        the whole device, as the waiter does (requeue_unreachable).
+        `repo_network` (the device cannot reach the repository's host) does
+        the same for this harness only, until the job has failed that way for
+        REPO_NETWORK_LIMIT_SECONDS; then it is counted as any other failure.
 
         Returns requeue_unstarted's (event, detail); None, with nothing
         changed, when a worker is recorded or the slot is no longer this run's.
@@ -301,6 +332,10 @@ class PlacedRun:
             reason,
             "harness = ? AND runner_pid = ? AND worker_pid IS NULL "
             "AND COALESCE(remote_started, 0) = 0",
+            retry=retry,
+            backoff=backoff,
+            unreachable=unreachable,
+            repo_network=repo_network,
         )
         self.requeued = result is not None
         return result
@@ -673,22 +708,54 @@ class PlacedRun:
         self.log(f"released {self.device.name} slot of job {job_id}; {result[0]}: {result[1]}")
         return True
 
-    def _requeue_guarded(self, reason: str, slot_guard: str) -> tuple[str, str] | None:
+    def _requeue_guarded(
+        self,
+        reason: str,
+        slot_guard: str,
+        *,
+        retry: bool = True,
+        backoff: Sequence[int] = (),
+        unreachable: bool = False,
+        repo_network: bool = False,
+    ) -> tuple[str, str] | None:
         job_id = self.placement.job_id
+        slot_params = (self.owner, self.runner)
 
         def write() -> tuple[str, str] | None:
             with self.pool.queue.connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 require_proof(connection, job_id, self.proof)
+                now = self.pool.queue.now()
+                uncounted = unreachable
+                if repo_network:
+                    since = repo_network_down_since(connection, job_id)
+                    uncounted = since is None or now - since < REPO_NETWORK_LIMIT_SECONDS
+                if uncounted:
+                    result = requeue_unreachable(
+                        connection, job_id, device=self.device.name, now=now, reason=reason,
+                        slot_guard=slot_guard, slot_params=slot_params,
+                        harness="" if unreachable else self.owner,
+                    )
+                    connection.commit()
+                    return result
+                seconds = 0
+                if backoff:
+                    seconds = backoff[min(free_requeues(connection, job_id), len(backoff) - 1)]
+                paused = f"; {self.device.name}/{self.owner} backed off {seconds}s" if seconds else ""
                 result = requeue_unstarted(
                     connection,
                     job_id,
-                    now=self.pool.queue.now(),
+                    now=now,
                     event=REQUEUED_EARLY_EXIT,
-                    reason=reason,
+                    reason=reason + paused,
                     slot_guard=slot_guard,
-                    slot_params=(self.owner, self.runner),
+                    slot_params=slot_params,
+                    retry=retry,
                 )
+                if result is not None and seconds:
+                    back_off(
+                        connection, self.device.name, until=now + seconds, reason=reason, harness=self.owner
+                    )
                 connection.commit()
                 return result
 
