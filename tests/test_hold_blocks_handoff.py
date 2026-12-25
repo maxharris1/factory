@@ -62,6 +62,18 @@ def assert_root_held(queue, actions: FakeReviewActions, head: str = HEAD) -> Non
 
 
 
+@pytest.mark.parametrize("files", [("skills/pstack/skills/x/SKILL.md", "skills/skills.lock"), ("factory.md", "skills/factory/SKILL.md")])
+def test_the_factory_repo_holds_a_skills_pr(tmp_path: Path, files: tuple[str, ...]) -> None:
+    config, _ = root_config()
+    dispatcher, queue, actions = setup(tmp_path)
+    ready(dispatcher, queue)
+
+    dispatcher.process(snapshot(approve(), factory=config, files=files, trust=False))
+
+    assert actions.handoffs == []
+    assert workflow_state(queue) == "awaiting-ok"
+
+
 def test_the_factory_repo_holds_a_trust_path_pr_without_a_ready_mark(
     tmp_path: Path,
 ) -> None:
@@ -83,13 +95,12 @@ def test_the_factory_repo_holds_a_trust_path_pr_without_a_ready_mark(
 @pytest.mark.parametrize(
     "files",
     [
-        ("skills/pstack/skills/x/SKILL.md", "skills/skills.lock"),
         ("grok/prompt.md", ".claude/skills/a/SKILL.md"),
-        ("factory.md", "skills/factory/SKILL.md"),
+        ("factory.md", "grok/prompt.md"),
     ],
-    ids=["skills", "grok", "factory-md-prose"],
+    ids=["grok", "factory-md-prose"],
 )
-def test_the_factory_repo_ships_a_skills_grok_or_prose_pr_without_an_ok(
+def test_the_factory_repo_ships_a_grok_or_prose_pr_without_an_ok(
     tmp_path: Path,
     files: tuple[str, ...],
 ) -> None:

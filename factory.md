@@ -64,14 +64,51 @@ hold:
   approver: maxharris1
   paths:
     - orch.yml
-    - lib/hold.py
-    - lib/orch_yml.py
-    - lib/harness_env.py
-    - lib/dispatch/holds.py
-    - lib/approver_commands.py
-    - lib/github_app_token.py
-    - .github/**
     - factory.md
+    - AGENTS.md
+    - CLAUDE.md
+    - .github/**
+    - skills/**
+    - bin/guard/**
+    - requirements*
+    - pytest.ini
+    - pyproject.toml
+    - scripts/check_invariants.py
+    - scripts/run_fast_tests.py
+    - scripts/select_tests.py
+    - scripts/shard_files.py
+    - tests/conftest.py
+    - tests/quarantine.py
+    - tests/quarantine.txt
+    - tests/test_factory_hold.py
+    - lib/approve_rule.py
+    - lib/approver_commands.py
+    - lib/config_overlay.py
+    - lib/dispatch/caps/**
+    - lib/dispatch/comments.py
+    - lib/dispatch/core.py
+    - lib/dispatch/helpers.py
+    - lib/dispatch/holds.py
+    - lib/dispatch/jobs.py
+    - lib/dispatch/merge_queue.py
+    - lib/dispatch/qa.py
+    - lib/dispatch/ship.py
+    - lib/dispatch/verdict/**
+    - lib/factory_md.py
+    - lib/github_actions.py
+    - lib/github_app_token.py
+    - lib/handoff.py
+    - lib/harness_env.py
+    - lib/hold.py
+    - lib/hook_t8.py
+    - lib/orch_yml.py
+    - lib/outbound.py
+    - lib/poll/source.py
+    - lib/pre_ready_ci.py
+    - lib/qa_cloud.py
+    - lib/rule_engine.py
+    - lib/secret_scan.py
+    - lib/update_check.py
 ---
 
 ## Context
