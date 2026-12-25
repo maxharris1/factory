@@ -71,7 +71,7 @@ from lib.github_actions import (
 from lib.github_app_token import BrokerError, owner_from_args, reads_prefix
 from lib.github_http import GitHubHttp, MAX_READ_WORKERS
 from lib.hold import FACTORY_MD, ORCH_YML, LabelEvent, glob_matches
-from lib.intake_live import GitHubIntakeClient
+from lib.intake_live import GitHubIntakeClient, assignee_logins
 from lib.linear_webhook import DirtyRow, missed_delivery
 from lib.orch_yml import LINEAR_POLL_SECONDS, OrchConfig, Project, resolve_job_timeout
 from lib.poll.cache import (
@@ -186,7 +186,6 @@ from lib.poll.linear import (
     LINEAR_REQUESTS_PER_HOUR,
     LINEAR_SEARCH_DEFERRAL,
     LINEAR_SEARCH_MAX_PAGES,
-    LINEAR_SEARCH_QUERY,
     LINEAR_SHARE,
     LINEAR_STATES_PAGE,
     LINEAR_STATES_QUERY,
@@ -196,6 +195,9 @@ from lib.poll.linear import (
     _MemoryLinearOpenInventoryStore,
     _closed_key,
     _hit_project,
+    issue_assignees,
+    issue_is_ours,
+    assigned_search,
     _iso_utc,
     _linear_candidate_key,
     _linear_closed,
@@ -534,6 +536,12 @@ class LivePollSource:
         self._read_budget = _ReadBudget()
         self._tracked_turns: dict[tuple[str, str], int] = {}
         self._tracked_turn = 0
+        # Discovery on a shared repo asks this before it reads a ticket:
+        # (repo lowercased, PR number or Linear identifier) -> is it ours.
+        # The repos of one cycle are read in parallel, so it may be called
+        # from several threads. None drops nothing.
+        self.owned: Callable[[str, str], bool] | None = None
+        self._issue_assignees: dict[str, dict[str, tuple[str, ...]]] = {}
         # Linear webhook mode (orch.yml linear_webhook). With no webhook
         # configured none of this is read and every cycle is as before.
         self.linear_dirty: DirtyQueue | None = None
@@ -826,6 +834,8 @@ class LivePollSource:
         exclude: frozenset[tuple[str, str]],
     ) -> list[TrackedTicket]:
         tickets: list[TrackedTicket] = []
+        with self._state_lock:
+            self._issue_assignees.pop(project.repo.lower(), None)
         try:
             factory = self._factory(project)
         except Exception as exc:
@@ -839,6 +849,16 @@ class LivePollSource:
         except Exception as exc:
             self._record(project.repo, "-", exc)
             return []
+        if project.shared_repo:
+            assignees = {
+                f"#{issue.get('number')}": logins
+                for page in pages
+                if isinstance(page, list)
+                for issue in page
+                if isinstance(issue, dict) and (logins := assignee_logins(issue)) is not None
+            }
+            with self._state_lock:
+                self._issue_assignees[project.repo.lower()] = assignees
         listed: set[str] = set()
         for item in pages:
             try:
@@ -858,7 +878,7 @@ class LivePollSource:
                         _positive_int(issue.get("number"), "issue number")
                     )
                     listed.add(number)
-                    if (project.repo.lower(), number) in exclude:
+                    if (project.repo.lower(), number) in exclude or not self._owns(project, number):
                         continue
                     comments = (
                         None
@@ -889,6 +909,11 @@ class LivePollSource:
                 if key[0] != project.repo.lower() or key[1] in listed
             }
         return tickets
+
+    def _owns(self, project: Project, ticket_id: str) -> bool:
+        if self.owned is None or not project.shared_repo:
+            return True
+        return self.owned(project.repo.lower(), ticket_id)
 
     def _comments_for(
         self, repo: str, number: str, issue: dict[str, Any]
@@ -921,6 +946,13 @@ class LivePollSource:
             min(count, LINEAR_TRACKED_RESERVE) + LINEAR_PROCESS_HEADROOM
         )
 
+    def _linear_projects(self) -> dict[str, Project]:
+        return {
+            project_id: project
+            for project in self.config.projects
+            for project_id in project.linear_project_ids
+        }
+
     @_in_linear_lane("discovery")
     def linear_candidates(
         self,
@@ -929,11 +961,7 @@ class LivePollSource:
         exclude: frozenset[str] = frozenset(),
         reserve: int = 0,
     ) -> tuple[TrackedTicket, ...]:
-        projects = {
-            project_id: project
-            for project in self.config.projects
-            for project_id in project.linear_project_ids
-        }
+        projects = self._linear_projects()
         if not projects or not self._linear_due:
             return ()
         if self.config.linear_webhook is None:
@@ -969,7 +997,10 @@ class LivePollSource:
         those, with or without a webhook, so its row is acked unread. An
         issue outside the configured projects, completed or canceled (the
         search's own filter), or deleted is dropped without an error and
-        still acked.
+        still acked. So is, before anything is read on GitHub, one a shared
+        repo's Factory does not take: by its assignee, known only from this
+        read, or by `owned`, which spares the read when every Linear project
+        belongs to a shared repo.
         """
         tracked_reserve = min(reserve, LINEAR_TRACKED_RESERVE)
         tracked_ids = {
@@ -996,6 +1027,9 @@ class LivePollSource:
                 and row.identifier in self._linear_issue_cache
             ):
                 continue
+            if row.identifier is not None and self._owned_nowhere(projects, row.identifier):
+                self._dirty_fetched[row.issue_id] = row
+                continue
             if not self._linear_request_available(
                 LINEAR_ISSUE_QUERY,
                 reserve=tracked_reserve + LINEAR_PROCESS_HEADROOM,
@@ -1008,7 +1042,9 @@ class LivePollSource:
                 if complete is None or complete.get("identifier") in exclude:
                     continue
                 project = _linear_project(complete, projects)
-                if project is None or _linear_closed(complete):
+                if project is None or _linear_closed(complete) or not issue_is_ours(complete, project):
+                    continue
+                if not self._owns(project, _ticket_hint(complete)):
                     continue
                 ticket = self._linear_ticket(project, complete)
                 if ticket.factory.tickets == "linear":
@@ -1017,6 +1053,15 @@ class LivePollSource:
                 repo = project.repo if project is not None else "linear"
                 self._record(repo, row.identifier or row.issue_id, exc)
         return tuple(tickets)
+
+    def _owned_nowhere(self, projects: Mapping[str, Project], identifier: str) -> bool:
+        """No shared repo owns the ticket, and it can belong to no other project."""
+        if not all(project.shared_repo for project in projects.values()):
+            return False
+        try:
+            return not any(self._owns(project, identifier) for project in projects.values())
+        except Exception:
+            return False  # read it: the check after the read reports the error
 
     def _searched_candidates(
         self,
@@ -1035,7 +1080,7 @@ class LivePollSource:
             try:
                 found = self._linear_issues(
                     term,
-                    project_ids=tuple(projects),
+                    projects=projects,
                     reserve=(
                         tracked_reserve
                         + LINEAR_PROCESS_HEADROOM
@@ -1054,8 +1099,19 @@ class LivePollSource:
                 issue_id = issue.get("id")
                 if isinstance(issue_id, str):
                     issues[issue_id] = issue
+        hits: dict[str, Project] = {}
+        for issue_id, issue in issues.items():
+            project = _hit_project(issue, projects, exclude)
+            if project is None or not issue_is_ours(issue, project):
+                continue
+            try:
+                if self._owns(project, _ticket_hint(issue)):
+                    hits[issue_id] = project
+            except Exception as exc:
+                self._record(project.repo, _ticket_hint(issue), exc)
+                complete_listing = False
         candidate_items = sorted(
-            issues.values(),
+            (issues[issue_id] for issue_id in hits),
             key=_linear_candidate_key,
         )
         candidate_keys = [_linear_candidate_key(issue) for issue in candidate_items]
@@ -1065,23 +1121,13 @@ class LivePollSource:
             else 0
         )
         ordered_candidates = candidate_items[start:] + candidate_items[:start]
-        listed = (
-            frozenset(
-                issue_id
-                for issue_id, issue in issues.items()
-                if issue_id and _hit_project(issue, projects, exclude) is not None
-            )
-            if complete_listing
-            else None
-        )
+        listed = frozenset(filter(None, hits)) if complete_listing else None
         for issue in ordered_candidates:
             ticket_id = _ticket_hint(issue)
-            project = _hit_project(issue, projects, exclude)
-            if project is None:
-                continue
+            issue_id = issue["id"]
+            project = hits[issue_id]
             try:
-                issue_id = issue.get("id")
-                if not isinstance(issue_id, str) or not issue_id:
+                if not issue_id:
                     raise PollSourceError("Linear search issue has no id")
                 if not self._linear_request_available(
                     LINEAR_ISSUE_QUERY,
@@ -1097,6 +1143,8 @@ class LivePollSource:
                     raise PollSourceError(
                         "Linear issue is not in its configured project"
                     )
+                if not issue_is_ours(complete, project):
+                    continue
                 ticket = self._linear_ticket(project, complete)
                 if ticket.factory.tickets == "linear":
                     tickets.append(ticket)
@@ -1840,34 +1888,32 @@ class LivePollSource:
         self,
         query: str,
         *,
-        project_ids: tuple[str, ...] | None = None,
+        projects: Mapping[str, Project] | None = None,
         reserve: int = 0,
     ) -> tuple[dict[str, Any], ...]:
+        search = assigned_search(self._linear_projects() if projects is None else projects)
+        if search is None:
+            return ()
+        document_query, scope = search
         issues: list[dict[str, Any]] = []
         after: str | None = None
         pages = 0
-        if project_ids is None:
-            project_ids = tuple(
-                project_id
-                for project in self.config.projects
-                for project_id in sorted(project.linear_project_ids)
-            )
         while True:
             self._check_linear_backoff()
             if not self._linear_request_available(
-                LINEAR_SEARCH_QUERY,
+                document_query,
                 reserve=reserve,
             ):
                 self._defer(LINEAR_SEARCH_DEFERRAL)
                 break
             document = self._linear_request(
                 {
-                    "query": LINEAR_SEARCH_QUERY,
+                    "query": document_query,
                     "variables": {
                         "term": query,
                         "first": 50,
                         "after": after,
-                        "projectIds": project_ids,
+                        **scope,
                         "includeComments": True,
                     },
                 }
@@ -2498,6 +2544,11 @@ class LivePollSource:
             ready_starts_review=project.ready_starts_review,
             intake_label=project.intake.label if project.intake else None,
             source_issue=source_issue,
+            assignees=(
+                None
+                if source_issue is None
+                else self._issue_assignees.get(project.repo.lower(), {}).get(source_issue)
+            ),
             pr_title=_open_title(pull),
             stack=stack,
             stacked_on=stacked_on,
@@ -3043,6 +3094,7 @@ class LivePollSource:
             linear_closed=_linear_closed(issue),
             ready_starts_review=project.ready_starts_review,
             source_issue=identifier if pr_number is not None and SOURCE.fullmatch(identifier) else None,
+            assignees=issue_assignees(issue),
             pr_title=pr_title,
             stack=stack,
             stacked_on=stacked_on,

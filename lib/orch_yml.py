@@ -173,6 +173,7 @@ _INTAKE_TRUST_KEYS = (
     "natural_linear_state",
     "trusted",
     "linear_assignees",
+    "github_assignees",
     "base_branches",
 )
 _INTAKE_KEYS = {
@@ -198,7 +199,8 @@ class Intake:
     project names the workflow state. trusted lists who may apply it (GitHub
     logins or Linear user ids); None means the keys of trusted_logins or
     trusted_linear_users. linear_assignees maps a Linear project id to the
-    only assignees whose tickets the feeder takes from that project.
+    only assignees whose tickets the feeder takes from that project;
+    github_assignees names them, lowercased, for a GitHub project.
     base_branches maps a Linear project id to the branch its tickets'
     PRs open on, review against and ship to, in place of factory_ref.
     capacity_share is the fraction of its builder's schedulable slots the
@@ -217,6 +219,7 @@ class Intake:
     linear_assignees: Mapping[str, frozenset[str]] = field(
         default_factory=lambda: MappingProxyType({})
     )
+    github_assignees: frozenset[str] = frozenset()
     base_branches: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
 
 
@@ -271,6 +274,22 @@ class Project:
         if self.intake is not None and linear_project_id in self.intake.base_branches:
             return self.intake.base_branches[linear_project_id]
         return self.factory_ref
+
+    def linear_takers(self, linear_project_id: object) -> frozenset[str] | None:
+        """Whose tickets this Factory takes from a Linear project, by Linear user id.
+
+        None is everyone's. A shared repo never returns None: a project
+        missing from linear_assignees is nobody's there."""
+        mapped = self.intake.linear_assignees if self.intake is not None else {}
+        if isinstance(linear_project_id, str) and linear_project_id in mapped:
+            return mapped[linear_project_id]
+        return frozenset() if self.shared_repo else None
+
+    @property
+    def github_takers(self) -> frozenset[str] | None:
+        """Whose GitHub issues this Factory takes, by lowercased login; None is everyone's."""
+        logins = self.intake.github_assignees if self.intake is not None else frozenset()
+        return logins if logins or self.shared_repo else None
 
 
 @dataclass(frozen=True)
@@ -1202,6 +1221,11 @@ def _projects(
         return None
     shared = {project.repo.lower() for project in projects if project.shared_repo}
     for index, project in enumerate(projects):
+        if (missing := _missing_assignees(project)) is not None:
+            findings.append(
+                Finding("error", f"projects[{index}] has shared_repo: true; set {missing}")
+            )
+            ok = False
         inbox = project.driver_inbox
         if inbox is not None and inbox.repo.lower() not in seen:
             findings.append(
@@ -1227,6 +1251,18 @@ def _projects(
     if not ok:
         return None
     return tuple(projects)
+
+
+def _missing_assignees(project: Project) -> str | None:
+    """The assignee setting a shared repo still needs, or None."""
+    if not project.shared_repo:
+        return None
+    if project.linear_project_ids:
+        unmapped = sorted(item for item in project.linear_project_ids if not project.linear_takers(item))
+        return f"intake.linear_assignees for {', '.join(unmapped)}" if unmapped else None
+    if project.intake is not None and not project.github_takers:
+        return "intake.github_assignees"
+    return None
 
 
 def _linear_project_ids(
@@ -1420,6 +1456,27 @@ def _intake(
             ok = False
         else:
             assignees = parsed
+    github_assignees: frozenset[str] = frozenset()
+    if "github_assignees" in value:
+        raw = value["github_assignees"]
+        if linear:
+            findings.append(
+                Finding(
+                    "error",
+                    f"{where}.github_assignees is for GitHub projects; a Linear project names linear_assignees",
+                )
+            )
+            ok = False
+        elif not isinstance(raw, list) or not raw or not all(
+            isinstance(entry, str) and _USER_LOGIN.fullmatch(entry) and not entry.startswith("REPLACE_WITH_")
+            for entry in raw
+        ):
+            findings.append(
+                Finding("error", f"{where}.github_assignees must be a non-empty list of GitHub logins")
+            )
+            ok = False
+        else:
+            github_assignees = frozenset(entry.lower() for entry in raw)
     base_branches: Mapping[str, str] = MappingProxyType({})
     if "base_branches" in value:
         branches = _base_branches(value["base_branches"], where, linear_project_ids, findings)
@@ -1440,6 +1497,7 @@ def _intake(
         critical_path_order=critical_path,
         capacity_share=None if share is None else float(share),
         linear_assignees=assignees,
+        github_assignees=github_assignees,
         base_branches=base_branches,
     )
 

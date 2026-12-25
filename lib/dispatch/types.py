@@ -622,6 +622,9 @@ class TrackedTicket:
     # Issue #115: the source issue (`#115`, or a Linear key) and the open
     # PR's title, so the poller can prefix a title that lacks it.
     source_issue: str | None = None
+    # Who the source issue is assigned to: Linear user ids, or GitHub logins,
+    # which only a shared repo reads. None means not read, () unassigned.
+    assignees: tuple[str, ...] | None = None
     pr_title: str | None = None
     # #108 (#42 N3): the PR is merged. A fresh read never records the merge
     # itself: its caller decides.

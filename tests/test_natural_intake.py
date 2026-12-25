@@ -110,7 +110,7 @@ class LabelAwareFakeGitHub(FakeGitHub):
         super().__init__()
         self.by_label: dict[tuple[str, str], list[IntakeIssue]] = {}
 
-    def github_intake(self, repo: str, label: str) -> list[IntakeIssue]:
+    def github_intake(self, repo: str, label: str, takes=None) -> list[IntakeIssue]:
         self.calls.append(f"intake:{repo}:{label}")
         self._maybe_fail(f"intake:{repo}")
         if (repo, label) in self.by_label:

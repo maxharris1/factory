@@ -117,6 +117,7 @@ def test_project_trust_edit_or_unknown_schema_holds(head: str) -> None:
     ("", "intake: {}"),
     ("intake: {}", "intake: {trusted: [alice]}"),
     ("intake: {linear_assignees: {abc: [alice]}}", "intake: {}"),
+    ("intake: {github_assignees: [alice]}", "intake: {github_assignees: [alice, bob]}"),
     ("intake: {base_branches: {abc: main}}", "intake: {base_branches: {abc: next}}"),
     ("intake: {label: ready}", "intake: {label: approved}"),
     ("intake: {}", "intake: {natural_label: idea}"),

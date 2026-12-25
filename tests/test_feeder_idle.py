@@ -236,10 +236,10 @@ def test_a_job_that_ends_during_the_first_alerting_poll_does_not_end_the_stall(
     build = _job(queue, "work", state="running")
     read = github.github_intake
 
-    def finish_during_read(repo: str, label: str):
+    def finish_during_read(repo: str, label: str, takes=None):
         clock[0] = 10_010.0
         queue.finish(build, owner="claude", handoff_comment_id="done")
-        return read(repo, label)
+        return read(repo, label, takes)
 
     github.github_intake = finish_during_read
     clock[0] = 10_000.0
