@@ -44,6 +44,8 @@ a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
 .scr::-webkit-scrollbar-thumb:hover{background:#5a6184}
 .scr::-webkit-scrollbar-button{display:none}
 @supports not selector(::-webkit-scrollbar){.scr{scrollbar-width:thin;scrollbar-color:#414868 transparent}}
+.nosb{scrollbar-width:none}
+.nosb::-webkit-scrollbar{display:none}
 </style>
 </helmet>
 <div style="height: 100vh; min-height: 720px; box-sizing: border-box; display: flex; flex-direction: column; overflow: hidden; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
@@ -67,12 +69,9 @@ a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
 <div class="scr" style="flex: 1 1 0; min-height: 0; overflow-y: auto; display: flex; flex-direction: column-reverse; padding: 0 22px">
 <div style="padding: 10px 0 16px">
 <p class="say" style="padding: 6px 0">Reviewing PR #2129 against the four acceptance criteria on issue #2045. I&#39;ll start with the pool module and its tests.</p>
-<button type="button" class="grp" style="margin-top: 4px"><b style="color: #c0caf5">14 actions</b><span>Read 9 · command 5</span><span style="margin-left: auto">2m 40s</span><span style="color: #8b93b8">show</span></button>
-<p class="say" style="padding: 14px 0 6px">ac-1 and ac-2 hold: each lane maps to one account and the mapping survives a restart. ac-3 does not hold. The cap check and the claim are two separate writes, so two lanes can both pass the check.</p>
-<button type="button" class="grp" style="margin-top: 4px"><b style="color: #c0caf5">8 actions</b><span>Read 5 · command 3</span><span style="margin-left: auto">3m 12s</span><span style="color: #8b93b8">show</span></button>
-<p class="say" style="padding: 14px 0 6px">Confirmed by running two claims in one process: a third lane opened on an account capped at 2. No test covers concurrent claims, which is why CI stayed green.</p>
-<button type="button" class="grp" style="margin-top: 4px"><b style="color: #c0caf5">8 actions</b><span>Read 4 · command 4</span><span style="margin-left: auto">3m 00s</span><span style="color: #8b93b8">show</span></button>
-<p class="say" style="padding: 14px 0 6px">Verdict: changes requested, with two blocking findings. Posting it to the pull request now.</p>
+<p class="say" style="padding: 6px 0">ac-1 and ac-2 hold: each lane maps to one account and the mapping survives a restart. ac-3 does not hold. The cap check and the claim are two separate writes, so two lanes can both pass the check.</p>
+<p class="say" style="padding: 6px 0">Confirmed by running two claims in one process: a third lane opened on an account capped at 2. No test covers concurrent claims, which is why CI stayed green.</p>
+<p class="say" style="padding: 6px 0">Verdict: changes requested, with two blocking findings. Posting it to the pull request now.</p>
 
 <div style="margin-top: 14px; padding: 14px 16px; background: #1a1b26; box-shadow: inset 0 0 0 1px #414868">
 <div class="m" style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; font-size: 12px; color: #8b93b8"><b style="font-size: 13px; color: #c0caf5">How this run ended</b><a href="https://github.com/maxharris1/factory/pull/2129" style="margin-left: auto; color: #7dcfff">verdict on the PR ↗</a></div>
@@ -91,13 +90,18 @@ a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
 
 <div class="scr" style="flex: 0 0 320px; min-width: 0; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; padding: 1px">
 <section class="pan">
+<h2 class="h2"><span><span class="sq" aria-hidden="true" style="background: #a9b1d6"></span>Activity</span><span class="sub">30 actions · final</span></h2>
+<div class="kv" style="border-top: 0"><span>Read</span><b>18</b></div>
+<div class="kv"><span>command</span><b>12</b></div>
+<button type="button" class="btn" style="width: 100%; margin-top: 10px">show activity log</button>
+</section>
+<section class="pan">
 <h2 class="h2"><span><span class="sq" aria-hidden="true" style="background: #a9b1d6"></span>This run</span><span class="sub">final</span></h2>
 <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px">
 <div class="tile"><span class="big">$0.31</span><span class="m" style="font-size: 12px; color: #8b93b8">cost</span></div>
 <div class="tile"><span class="big">96k</span><span class="m" style="font-size: 12px; color: #8b93b8">tokens in · 71% cached</span></div>
 </div>
 <div style="margin-top: 8px">
-<div class="kv"><span>tool calls</span><b>30</b></div>
 <div class="kv"><span>files touched</span><b>0</b></div>
 <div class="kv"><span>exit</span><b>ok</b></div>
 </div>
