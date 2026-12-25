@@ -304,6 +304,21 @@ def adopted(connection: sqlite3.Connection, machines: Path) -> tuple[Live, Machi
     return row.live(), config
 
 
+def renamed(connection: sqlite3.Connection, old: Path, new: Path) -> None:
+    """The settings file moved from `old` to `new` (lib/config_move.py); the
+    caller holds BEGIN IMMEDIATE. The entry keeps its switches and its pin.
+    Its key matches no file, so the next reader of `new` records it afresh."""
+    _create(connection)
+    row = _read(connection)
+    before, after = os.path.abspath(old), os.path.abspath(new)
+    if row is None or before not in row.sources:
+        return
+    sources = {name: item for name, item in row.sources.items() if name != before}
+    if after not in sources:
+        sources[after] = replace(row.sources[before], key="")
+    _write(connection, replace(row, sources=sources))
+
+
 def record_seen(connection: sqlite3.Connection, harness: str, adopted: int) -> None:
     connection.execute(
         f"""

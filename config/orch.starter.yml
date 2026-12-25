@@ -1,0 +1,19 @@
+# Your Factory settings. `orch config init` writes this file as
+# ~/.config/factory/orch.yml, outside the Git checkout, so an update never
+# touches it. Replace every REPLACE_WITH_ value, then run `orch check-config`.
+# config/orch.example.yml shows what else can be set.
+poll_seconds: 30
+# Who picks up a question an agent asks: pull waits for your own assistant.
+driver: pull
+# Your GitHub login. The bots after it may post handoffs through that login.
+trusted_logins:
+  REPLACE_WITH_YOUR_GITHUB_LOGIN: [claude-bot, codex-bot, cursor-bot, gemini-bot]
+# Who may approve work that is held. Give the agents a login of their own and
+# keep it off this list.
+approver_logins:
+  - REPLACE_WITH_YOUR_GITHUB_LOGIN
+projects:
+  - repo: REPLACE_WITH_OWNER/REPLACE_WITH_REPO
+    factory_ref: main
+    intake:
+      label: factory:ready

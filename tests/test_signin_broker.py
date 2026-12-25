@@ -917,6 +917,32 @@ def test_orch_accounts_signin_broker_serves_and_beats_until_sigterm(tmp_path: Pa
     assert beat.stopped_at is not None
 
 
+def test_the_broker_stops_once_the_settings_files_move(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                       capsys: pytest.CaptureFixture[str]) -> None:
+    attempts = Attempts(tmp_path, monkeypatch)
+    files = {"orch": _orch_yml(tmp_path, attempts.box.spool, attempts.relay), "machines": attempts.world.machines}
+    ticks: list[int] = []
+
+    def tick(self: signin_broker.Broker) -> list[object]:
+        ticks.append(1)
+        if len(ticks) == 2:
+            files["machines"] = tmp_path / "moved" / "machines.yml"
+        return []
+
+    monkeypatch.setattr(signin_broker, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(signin_broker.Broker, "tick", tick)
+    monkeypatch.setattr(signin_broker.config_home, "orch_yml", lambda given=None, *, root: files["orch"])
+    monkeypatch.setattr(signin_broker.config_home, "machines_yml", lambda given=None, *, root: files["machines"])
+    db = attempts.world.db
+
+    assert signin_broker.main(["--state", str(tmp_path), "--db", str(db)]) == 0
+
+    assert len(ticks) == 2
+    assert "the settings files moved" in capsys.readouterr().err
+    (beat,) = _brokers(db)
+    assert beat.stopped_at is not None
+
+
 def _alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)

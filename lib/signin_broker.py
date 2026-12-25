@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from lib import account_diagnostics, account_doctor, account_signin, account_vault, heal, health, self_deploy, settings_apply
+from lib import account_diagnostics, account_doctor, account_signin, account_vault, config_home, heal, health, self_deploy, settings_apply
 from lib.account_settings import PairRequest
 from lib.machines_yml import (
     ACCOUNT_ID,
@@ -219,7 +219,7 @@ class Broker:
         """End a live attempt with its one line; ValueError when it is not live."""
         return self._close(self._entry(attempt.request, result, attempt.previous, error, new), attempt)
 
-    def serve(self, stop: threading.Event) -> None:
+    def serve(self, stop: threading.Event, *, moved: Callable[[], bool] = lambda: False) -> None:
         wait = POLL_SECONDS
         remote = not isinstance(self.relay, LocalRelay)
         while not stop.is_set():
@@ -235,6 +235,10 @@ class Broker:
                         or self._activity_seq != before_seq
                     )
                 had_work = bool(entries) or active
+                if not had_work and moved():
+                    print("signin broker: the settings files moved; stopping to start on the new ones",
+                          file=sys.stderr)
+                    return
             except (SpoolError, OSError, sqlite3.Error) as exc:
                 detail = str(exc) if isinstance(exc, SpoolError) else type(exc).__name__
                 print(f"signin broker: {detail}", file=sys.stderr)
@@ -467,14 +471,20 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="orch accounts signin-broker")
     parser.add_argument("--state", type=Path)
     parser.add_argument("--db", type=Path)
-    parser.add_argument("--machines", type=Path, default=ROOT / "machines.yml")
-    parser.add_argument("--orch", type=Path, default=ROOT / "orch.yml")
+    parser.add_argument("--machines", type=Path)
+    parser.add_argument("--orch", type=Path)
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args(argv)
-    orch_config, findings = load_orch_yml(args.orch, allow_placeholders=True)
+
+    def files() -> tuple[Path, Path]:
+        return config_home.orch_yml(args.orch, root=ROOT), config_home.machines_yml(args.machines, root=ROOT)
+
+    started = files()
+    orch_path, machines_path = started
+    orch_config, findings = load_orch_yml(orch_path, allow_placeholders=True)
     if orch_config is None:
         error = next((f.message for f in findings if f.severity == "error"), "invalid")
-        print(f"signin broker: {args.orch.name}: {error}", file=sys.stderr)
+        print(f"signin broker: {orch_path.name}: {error}", file=sys.stderr)
         return 1
     settings = orch_config.dashboard.settings
     try:
@@ -491,11 +501,11 @@ def main(argv: list[str]) -> int:
     db = args.db or Path(os.environ.get("ORCH_DB") or state_dir / "orch.db")
     stop = threading.Event()
     repo = self_deploy.own_repo(ROOT)
-    runner = signin_attempt.Runner(relay=relay, machines=args.machines, db=db, repo=repo, stop=stop)
-    broker = Broker(relay, args.machines, db, state_dir, approver=settings.approver,
+    runner = signin_attempt.Runner(relay=relay, machines=machines_path, db=db, repo=repo, stop=stop)
+    broker = Broker(relay, machines_path, db, state_dir, approver=settings.approver,
                     owner=settings.spool_owner, repo=repo, launch=runner.run,
                     claims=settings_apply.claim_lock(db))
-    machines_config = health.load_machines(args.machines)
+    machines_config = health.load_machines(machines_path)
     beater = health.Beater(db, health.SIGNIN_BROKER, devices=[orch_host(machines_config)],
                            store=health.HealthStore(db, devices=health.known_devices(machines_config)))
     if threading.current_thread() is threading.main_thread():
@@ -512,6 +522,6 @@ def main(argv: list[str]) -> int:
                       file=sys.stderr)
                 code = 1
         else:
-            broker.serve(stop)
+            broker.serve(stop, moved=lambda: files() != started)
         broker.drain()
     return code

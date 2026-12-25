@@ -496,22 +496,24 @@ def effective_apps(github_app: object, bots: Iterable[str]) -> list["GitHubApp"]
 def _command_refresh(args: argparse.Namespace) -> int:
     from datetime import datetime as _dt
 
+    from lib import config_home
     from lib.machines_yml import load_machines_yml
     from lib.orch_yml import load_orch_yml
     from lib.wait import OWNING_BOTS
 
-    config, findings = load_orch_yml(Path(args.orch))
+    orch, machines_path = config_home.orch_yml(args.orch), config_home.machines_yml(args.machines)
+    config, findings = load_orch_yml(orch)
     if config is None:
         for finding in findings:
-            print(f"app-token: {finding.format(args.orch)}", file=sys.stderr)
+            print(f"app-token: {finding.format(str(orch))}", file=sys.stderr)
         return 1
     if config.github_app is None:
         return 0
-    machines, machine_findings = load_machines_yml(Path(args.machines))
+    machines, machine_findings = load_machines_yml(machines_path)
     devices = machines.devices if machines is not None else ()
     if machines is None:
         for finding in machine_findings:
-            print(f"app-token: {finding.format(args.machines)}; no remote device gets a token")
+            print(f"app-token: {finding.format(str(machines_path))}; no remote device gets a token")
     users: dict[str, str] = {}
     remotes: dict[str, list[Remote]] = {}
     for bot, harness in OWNING_BOTS.items():
@@ -738,8 +740,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="github_app_token", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     refresh_cmd = sub.add_parser("refresh", help="mint tokens due for renewal (box user)")
-    refresh_cmd.add_argument("--orch", required=True)
-    refresh_cmd.add_argument("--machines", required=True)
+    refresh_cmd.add_argument("--orch", type=Path)
+    refresh_cmd.add_argument("--machines", type=Path)
     refresh_cmd.add_argument("--token-root")
     cred = sub.add_parser("credential", help="git credential helper (harness user)")
     cred.add_argument("--dir", required=True)

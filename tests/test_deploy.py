@@ -34,6 +34,9 @@ elif len(args) >= 2 and args[0].endswith("/bin/orch") and args[1] == "init-db":
     with sqlite3.connect(database) as connection:
         connection.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT)")
         connection.execute("CREATE TABLE IF NOT EXISTS handled_comments (id TEXT)")
+elif len(args) >= 2 and args[0].endswith("/bin/orch") and args[1] == "config":
+    if args[2:] == ["path", "orch"]:
+        print(os.environ["ORCH_CONFIG"])
 else:
     raise SystemExit(f"unexpected venv python arguments: {args}")
 """
@@ -1387,3 +1390,120 @@ def test_profile_hook_ensures_the_signin_broker_when_its_autostart_is_on(tmp_pat
             time.sleep(0.1)
     finally:
         reap_home(tmp_path)
+
+
+# --- settings: ~/.config/factory, never the checkout (lib/config_home.py) -----------------------
+
+FAKE_VENV_RUNNING_ORCH = """#!/bin/sh
+case "$1" in */bin/orch) exec "$REAL_PYTHON" "$@" ;; esac
+"""
+
+
+class Checkout:
+    """A committed copy of this checkout and an empty home, for install.sh to run in."""
+
+    def __init__(self, tmp_path: Path):
+        self.home, self.root = tmp_path, tmp_path / "factory"
+        for name in ("bin", "config", "deploy", "lib"):
+            shutil.copytree(ROOT / name, self.root / name, ignore=shutil.ignore_patterns("__pycache__"))
+        for name in ("orch.yml", "machines.yml", "requirements.txt", "requirements.lock", ".gitignore"):
+            shutil.copy(ROOT / name, self.root)
+        self.git("init", "--quiet", "--initial-branch=main")
+        self.git("add", "-A")
+        self.git("commit", "--quiet", "-m", "seed")
+        self.env = _install_environment(tmp_path, "venv")
+        for name in ("ORCH_CONFIG", "ORCH_NO_LOCAL_OVERLAY", "ORCH_DB"):
+            self.env.pop(name, None)
+        self.env.update(FAKE_VENV_PYTHON=FAKE_VENV_RUNNING_ORCH, REAL_PYTHON=sys.executable)
+        self.folder = tmp_path / ".config/factory"
+        self.db = tmp_path / ".local/state/factory/orch.db"
+
+    def git(self, *args: str) -> None:
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", *args],
+                       cwd=self.root, check=True, capture_output=True)
+
+    def install(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["bash", str(self.root / "deploy/install.sh"), *args], cwd=self.root,
+                              env=self.env, text=True, capture_output=True, check=False)
+
+    def is_starter(self) -> bool:
+        return all((self.folder / f"{name}.yml").read_bytes()
+                   == (self.root / f"config/{name}.starter.yml").read_bytes() for name in ("orch", "machines"))
+
+
+@pytest.fixture
+def checkout(tmp_path: Path) -> Checkout:
+    return Checkout(tmp_path)
+
+
+def test_a_fresh_install_gets_starter_settings_not_the_checkouts(checkout: Checkout) -> None:
+    result = checkout.install()
+    assert result.returncode == 0, result.stderr
+    assert checkout.is_starter() and checkout.db.is_file()
+
+    again = checkout.install("--update")
+    assert again.returncode == 0, again.stderr
+    assert checkout.is_starter()
+
+
+def test_a_fresh_install_that_stopped_halfway_still_gets_a_starter(checkout: Checkout) -> None:
+    """The wrapper is in place before the settings are, so it does not mean settings exist."""
+    checkout.folder.mkdir(parents=True)
+    checkout.folder.chmod(0o755)
+    broken = checkout.root / "config/orch.starter.yml"
+    kept = broken.read_bytes()
+    broken.unlink()
+    assert checkout.install().returncode != 0
+    assert (checkout.home / ".local/bin/orch").exists() and not checkout.db.exists()
+    broken.write_bytes(kept)
+
+    result = checkout.install()
+
+    assert result.returncode == 0, result.stderr
+    assert checkout.is_starter()
+
+
+@pytest.mark.parametrize("evidence", ["db", "overlay", "edit", "autostart"])
+def test_a_known_install_moves_its_own_settings(checkout: Checkout, evidence: str) -> None:
+    if evidence == "db":
+        checkout.db.parent.mkdir(parents=True)
+        sqlite3.connect(checkout.db).close()
+    elif evidence == "overlay":
+        (checkout.root / "machines.local.yml").write_text(
+            "devices:\n  - {name: box, slot_max: 1}\n", encoding="utf-8")
+    elif evidence == "edit":
+        with (checkout.root / "machines.yml").open("a", encoding="utf-8") as out:
+            out.write("# mine\n")
+    else:
+        checkout.folder.mkdir(parents=True)
+        (checkout.folder / "self-heal-autostart").touch()
+
+    result = checkout.install("--update")
+
+    assert result.returncode == 0, result.stderr
+    names = ["orch.yml", "machines.yml"] + (["machines.local.yml"] if evidence == "overlay" else [])
+    for name in names:
+        assert (checkout.folder / name).read_bytes() == (checkout.root / name).read_bytes()
+
+
+def test_a_move_that_fails_warns_and_the_install_goes_on_with_the_checkouts_files(
+    checkout: Checkout,
+) -> None:
+    (checkout.root / "orch.local.yml").write_text("poll_seconds: 60\n", encoding="utf-8")
+    checkout.folder.mkdir(parents=True)
+    (checkout.folder / "orch.local.yml").write_text("poll_seconds: 30\n", encoding="utf-8")
+
+    result = checkout.install("--update")
+
+    assert result.returncode == 0, result.stderr
+    assert "warning: settings not all moved out of" in result.stderr
+    assert not (checkout.folder / "orch.yml").exists()
+    assert checkout.db.is_file()
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="giving a checkout to another account needs root")
+def test_an_account_that_does_not_own_the_checkout_writes_no_settings(checkout: Checkout) -> None:
+    os.chown(checkout.root, 65534, 65534)
+    result = checkout.install()
+    assert "the settings are those of the account that owns" in result.stderr
+    assert not (checkout.folder / "orch.yml").exists()

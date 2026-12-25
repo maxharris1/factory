@@ -12,7 +12,7 @@ import pytest
 from lib import health
 from lib.cli import StopAtBoundary, _AfterPoll
 from lib.dashboard_push import ROOT, PollPusher, PushError, SshTransport
-from lib.dispatch.cycle_clock import CycleClock
+from lib.dispatch.cycle_clock import AFTER_POLL_STEPS, CycleClock
 from lib.dispatch.poll import PollLoop, sleep_on_either_clock
 from tests.procs import alive
 from tests.test_health import make_db, machines_file
@@ -334,6 +334,25 @@ def test_a_slow_after_poll_step_is_named_on_the_cycle_end_line(capsys) -> None:
     assert end.endswith(
         "after-poll 12.3s [backup 0.0s, dashboard-push 12.3s, self-deploy 0.0s]"
     )
+
+
+def test_every_after_poll_step_runs_under_the_cycle_clock(capsys) -> None:
+    ran: list[str] = []
+    loop = PollLoop(Dispatcher(), object(), interval_seconds=30, sleep=lambda _: None)
+    after = _AfterPoll(
+        lambda: ran.append("backup"),
+        lambda: ran.append("dashboard-push"),
+        lambda: ran.append("self-deploy"),
+        briefs=lambda: ran.append("wait-briefs"),
+        security_scans=lambda: ran.append("security-scans"),
+        change_classifications=lambda: ran.append("change-classifications"),
+        settings=lambda: ran.append("settings"),
+    )
+
+    loop.run(max_polls=1, after_poll=after)
+
+    assert ran == list(AFTER_POLL_STEPS)
+    assert "dashboard push:" not in capsys.readouterr().err
 
 
 def test_a_term_during_a_sliced_sleep_exits_at_once() -> None:

@@ -32,13 +32,30 @@ from pathlib import Path
 
 import yaml
 
+from lib.config_home import local_enabled, overlay_of
 from lib.load import Finding, load_yaml
 
-DISABLE_ENV = "ORCH_NO_LOCAL_OVERLAY"
 GIT_TIMEOUT = 10
 KEYED_LISTS = {"projects": "repo", "devices": "name", "accounts": "id"}
 OPAQUE = frozenset({"trusted_logins", "trusted_linear_users", "linear_assignees", "base_branches"})
 SPELLINGS = {"linear_project_id": "linear_project_ids", "linear_project_ids": "linear_project_id"}
+
+
+TEMPLATE_KEY = "template"
+
+
+def template_findings(path: Path, data: dict, *, allowed: bool = False) -> list[Finding]:
+    """Refuse a file marked `template: true` (the checkout's neutral orch.yml
+    or machines.yml): it holds nobody's settings. The mark itself is dropped."""
+    mark = data.pop(TEMPLATE_KEY, False)
+    if not isinstance(mark, bool):
+        return [Finding("error", "template must be true or false")]
+    if not mark or allowed:
+        return []
+    name = Path(path).name
+    return [Finding("error", f"this file is only a template; put your own settings in "
+                             f"~/.config/factory/{name} (orch config init, or orch config move "
+                             "on an install that already had settings)")]
 
 
 class OverlayError(ValueError):
@@ -47,12 +64,11 @@ class OverlayError(ValueError):
 
 def overlay_path(path: Path) -> Path:
     """orch.yml -> orch.local.yml, in the same directory."""
-    path = Path(path)
-    return path.with_name(f"{path.stem}.local.yml")
+    return overlay_of(Path(path))
 
 
 def overlay_enabled(environ: Mapping[str, str] = os.environ) -> bool:
-    return environ.get(DISABLE_ENV, "") in ("", "0")
+    return local_enabled(environ)
 
 
 def read_overlay(path: Path) -> tuple[dict | None, list[Finding]]:

@@ -1,0 +1,10 @@
+# The computers your Factory may use. `orch config init` writes this file as
+# ~/.config/factory/machines.yml. As it stands, jobs run only on this computer.
+# config/machines.example.yml shows how to add another one.
+orch_host: main
+devices:
+  - name: main
+    local: true
+    slot_max: 1
+    harnesses:
+      claude: claude-bot
