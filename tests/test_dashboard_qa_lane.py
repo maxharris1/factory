@@ -64,7 +64,8 @@ def _lane(tmp_path: Path, actions: list, session: dict = QA_SESSION, detail: dic
     records = json.loads(tickets_json(snapshot))
     records["tickets"][RUNNING]["qa"] = [QA_RUN]
     reads = detail if isinstance(detail, list) else [detail]
-    api = {"/api/session": session, DETAIL: [d if "status" in d else {"status": 200, "body": d} for d in reads]}
+    api = {"/api/session": session, "/api/signout": {"status": 200, "body": {}},
+           DETAIL: [d if "status" in d else {"status": 200, "body": d} for d in reads]}
     if other:
         run_id = other["run_id"]
         records["tickets"][RUNNING]["qa"].append({**QA_RUN, "run": [run_id[:16], run_id[16:]]})

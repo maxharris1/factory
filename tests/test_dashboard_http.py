@@ -5698,7 +5698,7 @@ def test_session_store_never_writes_plaintext_token_csrf_or_cookie_key(
     assert not GITHUB_CREDENTIAL.search(content)
 
 
-def test_persistent_session_rejects_tampering_wrong_key_wrong_ip_symlink_and_expiry(
+def test_persistent_session_rejects_tampering_wrong_key_symlink_and_expiry(
     actions_site: Path, fake_github: FakeGitHub, session_store: Path, tmp_path: Path
 ) -> None:
     srv1, t1 = _start_persistent(actions_site, fake_github, session_store)
@@ -5715,12 +5715,10 @@ def test_persistent_session_rejects_tampering_wrong_key_wrong_ip_symlink_and_exp
     store = server_module.SessionStore(session_store)
     try:
         wrong_key = b"\x55" * 32
-        assert store.load(session_id, wrong_key, client_ip="127.0.0.1") is None
+        assert store.load(session_id, wrong_key) is None
 
         valid_key = server_module._b64d(key_b64)
         assert valid_key is not None
-        assert store.load(session_id, valid_key, client_ip="100.64.0.99") is None
-        assert store.load(session_id, valid_key, client_ip="") is None
 
         for field, bad_value in (
             ("expires_at", int(time.time()) + 999999999),
@@ -5731,19 +5729,21 @@ def test_persistent_session_rejects_tampering_wrong_key_wrong_ip_symlink_and_exp
             tampered = json.loads(original_bytes)
             tampered[field] = bad_value
             stored_file.write_text(json.dumps(tampered), encoding="utf-8")
-            assert store.load(session_id, valid_key, client_ip="127.0.0.1") is None
+            assert store.load(session_id, valid_key) is None
 
         outside = tmp_path / "outside.json"
         outside.write_bytes(original_bytes)
         stored_file.unlink()
         stored_file.symlink_to(outside)
-        assert store.load(session_id, valid_key, client_ip="127.0.0.1") is None
+        assert store.load(session_id, valid_key) is None
         stored_file.unlink()
 
         stored_file.write_bytes(original_bytes)
-        loaded = store.load(session_id, valid_key, client_ip="127.0.0.1")
+        loaded = store.load(session_id, valid_key)
         assert loaded is not None and loaded[1] == MAX_TOKEN
-        assert store.load(session_id, valid_key, client_ip="127.0.0.1", now=loaded[4] + 1) is None
+        assert store.load(session_id, valid_key, now=loaded[4] + 1) is None
+        assert stored_file.exists()  # the clock may be wrong; the next save prunes it
+        assert stored_file.stem in store._prune_locked(loaded[4] + 1, keep=set())
         assert not stored_file.exists()
     finally:
         store.close()
@@ -5761,12 +5761,12 @@ def test_persistent_session_mac_covers_every_envelope_metadata_key(
 
     store = server_module.SessionStore(session_store)
     try:
-        assert store.load(session_id, key, client_ip="127.0.0.1") is not None
+        assert store.load(session_id, key) is not None
         for field in sorted(set(original) - {"salt", "ct", "tag"}):
             value = original[field]
-            tampered = {**original, field: value + 1 if isinstance(value, int) else ""}
+            tampered = {**original, field: value + 1 if isinstance(value, int) else "x"}
             stored_file.write_text(json.dumps(tampered), encoding="utf-8")
-            assert store.load(session_id, key, client_ip="127.0.0.1") is None, field
+            assert store.load(session_id, key) is None, field
     finally:
         store.close()
 
@@ -5810,74 +5810,25 @@ def test_persistent_session_follows_a_device_across_tailnet_ipv4_and_ipv6(
 
 
 @pytest.mark.skipif(not HAS_TCP_TABLE, reason="needs /proc/net/tcp")
-def test_persistent_session_still_refuses_other_devices_over_either_family(
-    tailnet_proxy, fake_github: FakeGitHub
+@pytest.mark.parametrize("restart", [False, True])
+def test_a_session_follows_its_cookie_to_every_listed_address_and_to_no_other(
+    tailnet_proxy, fake_github: FakeGitHub, restart: bool
 ) -> None:
     device = tailnet_proxy()
     assert device.sign_in(fake_github, MAX_TOKEN, **_via(LISTED_V6)) == "signed-in"
-    device.port = tailnet_proxy().port
-    for other in (OTHER_LISTED, "fd7a:115c:a1e0::8"):
-        status, data = device.raw("GET", "/api/session", headers=_via(other))
-        assert (status, json.loads(data)["signed_in"]) == (200, False), other
-        assert device.raw("GET", "/", headers=_via(other))[0] == 401, other
+    if restart:
+        device.port = tailnet_proxy().port
+    # Unlisted first, so that no listed read has loaded the session yet.
     for unlisted in ("100.64.0.9", "fd7a:115c:a1e0::9", "fd7a:115c:a1e0::99"):
         assert device.raw("GET", "/api/session", headers=_via(unlisted))[0] == 404, unlisted
-        assert device.post("/api/signin", **_via(unlisted))[0] == 404, unlisted
-
-
-LEGACY_ID, LEGACY_KEY = "legacy-session-id-0123456789abcdefghij", b"\x42" * 32
-
-
-def _store_legacy_session(session_store: Path) -> str:
-    store = server_module.SessionStore(session_store)
-    try:
-        store.save(LEGACY_ID, LEGACY_KEY, login="maxharris1", token=MAX_TOKEN, csrf="legacy-csrf",
-                   client_ip=OWN, created_ns=time.time_ns(),
-                   expires_at=int(time.time()) + 86400)
-    finally:
-        store.close()
-    return f"{LEGACY_ID}.{server_module._b64e(LEGACY_KEY)}"
-
-
-@pytest.mark.skipif(not HAS_TCP_TABLE, reason="needs /proc/net/tcp")
-def test_a_session_stored_under_the_nodes_own_address_moves_to_its_only_listed_device(
-    tailnet_proxy, fake_github: FakeGitHub, session_store: Path
-) -> None:
-    device = tailnet_proxy(clients=(LISTED,))
-    device.cookies["factory_session"] = _store_legacy_session(session_store)
-    assert device.raw("GET", "/", headers=_via(LISTED_V6))[0] == 200
-    status, data = device.raw("GET", "/api/session", headers=_via(LISTED))
-    assert status == 200 and json.loads(data)["signed_in"] is True
-
-    device.port = tailnet_proxy().port
-    assert device.raw("GET", "/", headers=_via(OTHER_LISTED))[0] == 401
-    assert device.raw("GET", "/", headers=_via(LISTED_V6))[0] == 200
-    store = server_module.SessionStore(session_store)
-    try:
-        assert store.load(LEGACY_ID, LEGACY_KEY, client_ip=OWN) is None
-        assert store.load(LEGACY_ID, LEGACY_KEY, client_ip=LISTED) is not None
-    finally:
-        store.close()
-
-
-@pytest.mark.skipif(not HAS_TCP_TABLE, reason="needs /proc/net/tcp")
-def test_a_session_stored_under_the_nodes_own_address_stays_closed_when_several_devices_are_listed(
-    tailnet_proxy, fake_github: FakeGitHub, session_store: Path
-) -> None:
-    device = tailnet_proxy()
-    device.cookies["factory_session"] = _store_legacy_session(session_store)
-    for address in (OTHER_LISTED, "fd7a:115c:a1e0::8", LISTED, LISTED_V6):
-        status, data = device.raw("GET", "/api/session", headers=_via(address))
-        assert (status, json.loads(data)["signed_in"]) == (200, False), address
-        assert device.raw("GET", "/", headers=_via(address))[0] == 401, address
-
-    store = server_module.SessionStore(session_store)
-    try:
-        for listed in (LISTED, OTHER_LISTED):
-            assert store.load(LEGACY_ID, LEGACY_KEY, client_ip=listed) is None, listed
-        assert store.load(LEGACY_ID, LEGACY_KEY, client_ip=OWN) is not None
-    finally:
-        store.close()
+        assert device.raw("GET", "/", headers=_via(unlisted))[0] == 401, unlisted
+        assert device.raw("GET", "/status.json", headers=_via(unlisted))[0] == 401, unlisted
+        for path in ("/api/signin", "/api/signout", "/api/comment"):
+            assert device.post(path, **_via(unlisted))[0] == 404, (unlisted, path)
+    for listed in (OTHER_LISTED, "fd7a:115c:a1e0::8", LISTED):
+        status, data = device.raw("GET", "/api/session", headers=_via(listed))
+        assert (status, json.loads(data)["signed_in"]) == (200, True), listed
+        assert device.raw("GET", "/", headers=_via(listed))[0] == 200, listed
 
 
 def test_sign_out_removes_only_calling_device_and_sign_out_all_clears_store(

@@ -130,16 +130,21 @@ the tailnet IPv4 address tailscaled's LocalAPI whois gives for that node, so a
 device is the same client over either address family.
 Bot accounts are not root, so their forged X-Forwarded-For is ignored;
 X-Forwarded-For from any other peer is ignored too. Sign-in is
-GitHub's OAuth device flow; by default sessions stay in this process's memory
-and never touch disk. When DASHBOARD_SESSION_STORE is set (an absolute 0700
-directory owned by the server user, opened once at startup), each device's
+GitHub's OAuth device flow. Sessions persist in DASHBOARD_SESSION_STORE (an
+absolute 0700 directory owned by the server user, opened once at startup), else
+in the unit's StateDirectory (STATE_DIRECTORY). With neither they stay in this
+process's memory and end when it restarts. In a store, each device's
 session is persisted across restarts and reboots in a per-session file whose
 GitHub token and CSRF secret are authenticated-encrypted with a random 256-bit
-key held only in that device's HttpOnly cookie, bound to the device's tailnet
-IP, and renewed on a sliding window (DASHBOARD_SESSION_DAYS, default 90,
-1-365). Neither the browser nor disk ever holds both the ciphertext and the
-key, so no plaintext GitHub token is ever sent to a browser, written to disk or
-logged. Multiple allowed devices stay signed in concurrently (up to 16).
+key held only in that device's HttpOnly cookie, and renewed on a sliding window
+(DASHBOARD_SESSION_DAYS, default 90, 1-365). A session is not bound to one
+address: it follows its device to any address in DASHBOARD_ACTION_CLIENTS and is
+refused from every other. Neither the browser nor disk ever holds both the
+ciphertext and the key, so no plaintext GitHub token is ever sent to a browser,
+written to disk or logged. Multiple allowed devices stay signed in concurrently (up to 16).
+POST /api/signout ends this browser's session; {"all": true} ends every
+session, in memory and in the store, and every sign-in still under way. 500
+session-store means that a session file could not be removed.
 Comments and OKs go only to tickets in the served status.json. With actions
 off, /api/* is 404 and POST is refused exactly as before.
 
@@ -750,6 +755,7 @@ def check_actions(
     require_auth_reads = (
         environ.get("DASHBOARD_REQUIRE_AUTH_READS", "").strip().lower() in ("1", "true", "yes")
     )
+    session_store = session_store or environ.get("STATE_DIRECTORY", "")
     checked_store = check_session_store(session_store) if session_store else None
     session_seconds = check_session_days(session_days, persistent=checked_store is not None)
     return ActionsConfig(client_id, approver, frozenset(clients),
@@ -1376,7 +1382,6 @@ class Session(NamedTuple):
     token: str
     csrf: str
     expires_at: float
-    client_ip: str = ""
     key_digest: bytes | None = None
     created_ns: int = 0
     wall_expires_at: int = 0
@@ -1469,7 +1474,6 @@ class SessionStore:
         login: str,
         token: str,
         csrf: str,
-        client_ip: str,
         created_ns: int,
         expires_at: int,
         now: float | None = None,
@@ -1482,12 +1486,12 @@ class SessionStore:
         enc_key, mac_key = _derive_session_keys(cookie_key, salt)
         plaintext = json.dumps({"token": token, "csrf": csrf}, separators=(",", ":")).encode("utf-8")
         ciphertext = _xor_keystream(enc_key, plaintext)
-        aad = _session_aad(id_hash, login, client_ip, created_ns, expires_at)
+        aad = _session_aad(id_hash, login, "", created_ns, expires_at)
         tag = hmac.new(mac_key, aad + b"\x00" + salt + ciphertext, hashlib.sha256).digest()
         envelope = {
             "v": 1,
             "login": login,
-            "client_ip": client_ip,
+            "client_ip": "",  # older files name an address, and older servers need the key
             "created_ns": created_ns,
             "expires_at": expires_at,
             "salt": _b64e(salt),
@@ -1523,7 +1527,6 @@ class SessionStore:
         session_id: str,
         cookie_key: bytes,
         *,
-        client_ip: str,
         now: float | None = None,
     ) -> tuple[str, str, str, int, int] | None:
         if len(cookie_key) != 32:
@@ -1571,11 +1574,7 @@ class SessionStore:
             ):
                 return None
             if expires_at <= wall:
-                with contextlib.suppress(OSError):
-                    os.unlink(name, dir_fd=self.fd)
-                return None
-        if stored_ip and (not client_ip or not hmac.compare_digest(stored_ip, client_ip)):
-            return None
+                return None  # keep the file: the clock may be wrong. The next save prunes it
         id_hash = _session_id_hash(session_id)
         enc_key, mac_key = _derive_session_keys(cookie_key, salt)
         aad = _session_aad(id_hash, login, stored_ip, created_ns, expires_at)
@@ -1842,6 +1841,7 @@ class Actions:
         self.lock = threading.Lock()
         self.flows: dict[str, Flow] = {}
         self.sessions: dict[str, Session] = {}
+        self.sign_out_alls = 0
         self.asks = AskReads()
 
     @property
@@ -1862,16 +1862,11 @@ class Actions:
         except ValueError:
             return False
 
-    def _adopts_own_address_session(self, client_ip: str) -> bool:
-        """IPv6 devices used to resolve to this node's own address. Such a
-        record names no device, so only a sole listed client can own it."""
-        return bool(self.config.own_address) and len(self.config.clients) == 1 and self.allows(client_ip)
-
     def current_with_renewal(
         self, raw_cookie: str | None, client_ip: str = ""
     ) -> tuple[Session | None, bool]:
         parsed = _parse_session_cookie(raw_cookie)
-        if parsed is None:
+        if parsed is None or not self.allows(client_ip):
             return None, False
         session_id, cookie_key = parsed
         now_mono = time.monotonic()
@@ -1885,12 +1880,7 @@ class Actions:
                 self._discard_stored(session_id)
                 session = None
             if session is None and self.store is not None and cookie_key is not None:
-                loaded = self.store.load(session_id, cookie_key, client_ip=client_ip, now=now_wall)
-                legacy = loaded is None and self._adopts_own_address_session(client_ip)
-                if legacy:
-                    loaded = self.store.load(
-                        session_id, cookie_key, client_ip=self.config.own_address, now=now_wall
-                    )
+                loaded = self.store.load(session_id, cookie_key, now=now_wall)
                 if loaded is None:
                     return None, False
                 login, token, csrf, created_ns, wall_expires_at = loaded
@@ -1903,24 +1893,13 @@ class Actions:
                     return None, False
                 remaining = wall_expires_at - now_wall
                 if remaining <= 0:
-                    self._discard_stored(session_id)
                     return None, False
-                if legacy:
-                    try:
-                        self.store.save(
-                            session_id, cookie_key, login=login, token=token, csrf=csrf,
-                            client_ip=client_ip, created_ns=created_ns,
-                            expires_at=wall_expires_at, now=now_wall,
-                        )
-                    except OSError:
-                        sys.stderr.write("factory-dashboard-http: session store rebind failed\n")
                 session = Session(
                     session_id,
                     login,
                     token,
                     csrf,
                     now_mono + remaining,
-                    client_ip=client_ip,
                     key_digest=hashlib.sha256(cookie_key).digest(),
                     created_ns=created_ns,
                     wall_expires_at=wall_expires_at,
@@ -1931,8 +1910,6 @@ class Actions:
                 self.sessions[session_id] = session
 
         if session is None:
-            return None, False
-        if session.client_ip and (not client_ip or not hmac.compare_digest(session.client_ip, client_ip)):
             return None, False
         if session.key_digest is not None:
             if cookie_key is None or not hmac.compare_digest(
@@ -1960,7 +1937,6 @@ class Actions:
                         login=session.login,
                         token=session.token,
                         csrf=session.csrf,
-                        client_ip=session.client_ip or client_ip,
                         created_ns=session.created_ns,
                         expires_at=new_wall_expires,
                         now=now_wall,
@@ -1987,7 +1963,13 @@ class Actions:
         for sid in expired:
             self.sessions.pop(sid, None)
 
+    def has_active_flow(self) -> bool:
+        now = time.monotonic()
+        with self.lock:
+            return any(flow.expires_at > now for flow in self.flows.values())
+
     def start_flow(self) -> tuple[str, dict]:
+        before = self.sign_out_alls
         try:
             grant = self.github.device_code()
         except GitHubError:
@@ -2001,6 +1983,8 @@ class Actions:
         flow_id = secrets.token_urlsafe(32)
         now = time.monotonic()
         with self.lock:
+            if self.sign_out_alls != before:  # this sign-in was under way
+                raise ApiError(409, "signed-out")
             self.flows = {key: flow for key, flow in self.flows.items() if flow.expires_at > now}
             while len(self.flows) >= MAX_FLOWS:
                 self.flows.pop(next(iter(self.flows)))
@@ -2016,7 +2000,7 @@ class Actions:
         self,
         flow_id: str | None,
         *,
-        client_ip: str = "",
+        client_ip: str = "",  # not used: a session is not bound to an address
         previous_cookie: str | None = None,
     ) -> tuple[str, Session | None, str | None]:
         now = time.monotonic()
@@ -2038,7 +2022,7 @@ class Actions:
         cookie_value: str | None = None
         if isinstance(token, str) and token:
             state, session, cookie_value = self._sign_in(
-                token, client_ip=client_ip, previous_cookie=previous_cookie
+                token, flow_id=flow_id, previous_cookie=previous_cookie
             )
         else:
             state, session = DEVICE_ERRORS.get(str(answer.get("error")), "refused"), None
@@ -2055,7 +2039,7 @@ class Actions:
         self,
         token: str,
         *,
-        client_ip: str = "",
+        flow_id: str | None,
         previous_cookie: str | None = None,
     ) -> tuple[str, Session | None, str | None]:
         if OAUTH_APP_TOKEN.fullmatch(token) is None:
@@ -2081,40 +2065,41 @@ class Actions:
         cookie_key: bytes | None = None
         key_digest: bytes | None = None
         cookie_value = session_id
-        evicted_slots: set[str] = set()
         prev = _parse_session_cookie(previous_cookie)
         replaces = prev[0] if prev is not None and prev[0] != session_id else None
         if self.store is not None:
             cookie_key = secrets.token_bytes(32)
             key_digest = hashlib.sha256(cookie_key).digest()
             cookie_value = f"{session_id}.{_b64e(cookie_key)}"
-            try:
-                evicted_slots = self.store.save(
-                    session_id,
-                    cookie_key,
-                    login=login,
-                    token=token,
-                    csrf=csrf,
-                    client_ip=client_ip,
-                    created_ns=created_ns,
-                    expires_at=wall_expires_at,
-                    now=now_wall,
-                    replaces=replaces,
-                )
-            except OSError:
-                raise ApiError(500, "session-store") from None
         session = Session(
             session_id,
             login,
             token,
             csrf,
             now_mono + self.config.session_seconds,
-            client_ip=client_ip,
             key_digest=key_digest,
             created_ns=created_ns,
             wall_expires_at=wall_expires_at,
         )
-        with self.lock:
+        with self.lock:  # sign_out(all_sessions=True) runs wholly before or wholly after this
+            if flow_id not in self.flows:
+                return "expired", None, None
+            evicted_slots: set[str] = set()
+            if self.store is not None and cookie_key is not None:
+                try:
+                    evicted_slots = self.store.save(
+                        session_id,
+                        cookie_key,
+                        login=login,
+                        token=token,
+                        csrf=csrf,
+                        created_ns=created_ns,
+                        expires_at=wall_expires_at,
+                        now=now_wall,
+                        replaces=replaces,
+                    )
+                except OSError:
+                    raise ApiError(500, "session-store") from None
             if evicted_slots:
                 for sid in [k for k in self.sessions if _session_slot(k) in evicted_slots]:
                     self.sessions.pop(sid, None)
@@ -2131,6 +2116,8 @@ class Actions:
             try:
                 if all_sessions or session_id is None:
                     self.sessions.clear()
+                    self.flows.clear()
+                    self.sign_out_alls += 1
                     if self.store is not None:
                         self.store.clear()
                 else:
@@ -5253,7 +5240,9 @@ class SnapshotServer(ThreadingHTTPServer):
             self.source.warm()
 
     def has_active_signins(self) -> bool:
-        return self.signins.has_active(self.relay)
+        return self.signins.has_active(self.relay) or (
+            self.actions is not None and self.actions.has_active_flow()
+        )
 
     def _sweep(self, relay: RelayDir) -> None:
         while not self.sweep_stop.wait(SWEEP_SECONDS):
