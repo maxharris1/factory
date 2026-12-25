@@ -254,14 +254,14 @@ def test_not_approver_refusal_shows_message_and_drops_buttons(tmp_path: Path) ->
 
 
 @needs_node
-def test_session_ended_refusal_signs_out_and_drops_buttons(tmp_path: Path) -> None:
+def test_session_ended_refusal_signs_out_and_leaves_only_the_sign_in_button(tmp_path: Path) -> None:
     snap = _with_factory_hold(_held_snapshot(tmp_path))
     out = _run_band(tmp_path, snap, _query(HELD_ADDRESS),
                     [["click", {"cls": "tb-wait"}], ["click", {"button": "Close"}], ["settle", None]],
                     api={"/api/act": {"status": 401, "body": {"error": "no-session"}}})
     _, panel = _next_panel(out["html"]["storyview"])
     assert "Your GitHub sign-in has ended." in _text(panel)
-    assert _any_control(panel) == [] and _row_whens(panel)
+    assert _controls(panel) == ["Sign in with GitHub"] and _row_whens(panel)
 
 
 @needs_node

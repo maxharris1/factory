@@ -83,7 +83,8 @@ that seq, across the writer's rotation too. A running job is followed live.
 The server checks for new records at least once a second, follows the
 rotation, and sends a keepalive comment after 15 idle seconds. It sends
 `event: end` only after the job finishes. It closes without one on server
-drain or when the job's replay row vanishes or moves. Two rotations inside
+drain, when the session is signed out or replaced, or when the job's replay
+row vanishes or moves. Two rotations inside
 one check skip the middle file. The raw events.jsonl and host paths are
 never served. GET and HEAD /api/jobs/<job_id>/browser/frames/<frame_id>.jpg
 serve a job's retained browser JPEG frames (up to 2 MiB, Cache-Control:
@@ -142,9 +143,19 @@ address: it follows its device to any address in DASHBOARD_ACTION_CLIENTS and is
 refused from every other. Neither the browser nor disk ever holds both the
 ciphertext and the key, so no plaintext GitHub token is ever sent to a browser,
 written to disk or logged. Multiple allowed devices stay signed in concurrently (up to 16).
-POST /api/signout ends this browser's session; {"all": true} ends every
+POST /api/signout ends this browser's sessions; {"all": true} ends every
 session, in memory and in the store, and every sign-in still under way. 500
-session-store means that a session file could not be removed.
+session-store means that a session file could not be removed; {"all": true} has
+then still ended everything else.
+A GitHub 401 never ends a session. When GitHub refuses the token twice, the
+server forgets it, in the store too, and answers {error: github,
+github_status: 401} until the approver signs in again; a 401 that GitHub does
+not repeat adds retry: true. A comment that posts under another author does end
+the session. A browser can send several session cookies (paths / and /api): the
+one the request's X-Factory-CSRF belongs to is used, else the first whose
+session still holds a GitHub token, else the first that opens one. A new sign-in
+ends every session the browser sent, or fails with 500 session-store and sets no
+cookie. Signing in or out leaves no other session cookie on either path.
 Comments and OKs go only to tickets in the served status.json. With actions
 off, /api/* is 404 and POST is refused exactly as before.
 
@@ -194,9 +205,8 @@ request into the spool through lib.steer_control and answers 202 with
 the text as the approver's own comment on the job's PR, else its GitHub
 issue. pinned is true only when that comment posted, and the answer then adds
 pin_url. A pin that fails adds pin_error (no-text, no-target, the GitHub
-error, or session-store when a GitHub 401 could not end the session) and
-github_status when GitHub sent an HTTP status. A failed pin never undoes the
-queued request. Refusals are not-approver, bad-job-id, bad-keys, bad-op,
+error), github_status when GitHub sent an HTTP status, and retry as above. A
+failed pin never undoes the queued request. Refusals are not-approver, bad-job-id, bad-keys, bad-op,
 bad-text, reserved-body, bad-pin, bad-request, not-in-snapshot (404),
 job-not-running (409) and spool (500). Each request
 that reaches the handler appends one audit line with at, login, route,
@@ -1051,6 +1061,7 @@ def follow_replay(
     wfile: BinaryIO,
     connection: socket.socket,
     draining: threading.Event,
+    held: Callable[[], bool],
 ) -> None:
     tail: _Tail | None = None
 
@@ -1082,7 +1093,7 @@ def follow_replay(
         hangup = select.poll()
         hangup.register(connection, select.POLLIN)
         while not finished:
-            if hangup.poll(REPLAY_POLL_SECONDS * 1000) or draining.is_set():
+            if hangup.poll(REPLAY_POLL_SECONDS * 1000) or draining.is_set() or not held():
                 return
             metadata = source.lookup(job_id)
             if metadata is None or metadata[0] != replay.parts:
@@ -1309,6 +1320,7 @@ MAX_SESSION_DAYS = 365
 SESSION_RENEW_SECONDS = 24 * 3600
 MAX_SESSIONS = 16
 MAX_SESSION_FILE = 4096
+MAX_SENT_COOKIES = 24  # each one can cost a session file read
 MAX_WHOIS_BYTES = 1024 * 1024
 SESSION_FILE = re.compile(r"[0-9a-f]{32}\.json")
 MAX_FLOWS = 4
@@ -1334,11 +1346,11 @@ DEVICE_ERRORS = {
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, code: str, *, upstream: int | None = None, **extra: str | int):
+    def __init__(self, status: int, code: str, **extra: str | int):
         super().__init__(code)
         self.status = status
         self.body = {"error": code, **extra}
-        self.github_status = extra.get("github_status", upstream)
+        self.github_status = extra.get("github_status")
 
 
 class GitHubError(Exception):
@@ -1385,6 +1397,7 @@ class Session(NamedTuple):
     key_digest: bytes | None = None
     created_ns: int = 0
     wall_expires_at: int = 0
+    cookie_key: bytes | None = None  # only on the copy a request holds, never in Actions.sessions
 
 
 def _b64e(raw: bytes) -> str:
@@ -1477,10 +1490,10 @@ class SessionStore:
         created_ns: int,
         expires_at: int,
         now: float | None = None,
-        replaces: str | None = None,
+        replaces: Iterable[str] = (),
     ) -> set[str]:
         slot = _session_slot(session_id)
-        replaced = None if replaces is None else _session_slot(replaces)
+        replaced = {_session_slot(old) for old in replaces} - {slot}
         id_hash = _session_id_hash(session_id)
         salt = secrets.token_bytes(16)
         enc_key, mac_key = _derive_session_keys(cookie_key, salt)
@@ -1503,7 +1516,7 @@ class SessionStore:
         temp = f".{slot}.{secrets.token_hex(6)}.tmp"
         wall = time.time() if now is None else now
         with self.lock:
-            evicted = self._prune_locked(wall, keep={slot, replaced})
+            evicted = self._prune_locked(wall, keep={slot, *replaced})
             try:
                 flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW
                 with os.fdopen(os.open(temp, flags, 0o600, dir_fd=self.fd), "wb") as handle:
@@ -1517,9 +1530,19 @@ class SessionStore:
                 with contextlib.suppress(OSError):
                     os.unlink(temp, dir_fd=self.fd)
                 raise
-            if replaced is not None and replaced != slot:
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(f"{replaced}.json", dir_fd=self.fd)
+            failed: OSError | None = None
+            for old in replaced:
+                try:
+                    os.unlink(f"{old}.json", dir_fd=self.fd)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    failed = exc
+            if failed is not None:
+                # An old session is still usable, so the new one must not look like it replaced it.
+                with contextlib.suppress(OSError):
+                    os.unlink(final, dir_fd=self.fd)
+                raise failed
         return evicted
 
     def load(
@@ -1590,7 +1613,7 @@ class SessionStore:
             return None
         token = secret_box.get("token")
         csrf = secret_box.get("csrf")
-        if not isinstance(token, str) or not token or not isinstance(csrf, str) or not csrf:
+        if not isinstance(token, str) or not isinstance(csrf, str) or not csrf:
             return None
         return login, token, csrf, created_ns, expires_at
 
@@ -1615,7 +1638,7 @@ class SessionStore:
         if failed is not None:
             raise failed
 
-    def _prune_locked(self, now: float, *, keep: set[str | None]) -> set[str]:
+    def _prune_locked(self, now: float, *, keep: set[str]) -> set[str]:
         evicted: set[str] = set()
         entries: list[tuple[int, str]] = []
         for name in os.listdir(self.fd):
@@ -1680,6 +1703,8 @@ class GitHubClient:
             data = json.dumps(payload).encode()
             headers["Content-Type"] = "application/json"
         if token is not None:
+            if not token:  # a dropped token: see Actions._drop_token
+                raise GitHubError(401)
             headers["Authorization"] = f"Bearer {token}"
             headers["X-GitHub-Api-Version"] = "2022-11-28"
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -1842,6 +1867,7 @@ class Actions:
         self.flows: dict[str, Flow] = {}
         self.sessions: dict[str, Session] = {}
         self.sign_out_alls = 0
+        self.endings = 0  # goes up whenever a session may have ended before its time
         self.asks = AskReads()
 
     @property
@@ -1862,8 +1888,13 @@ class Actions:
         except ValueError:
             return False
 
+    def lookup_no_renew(self, raw_cookie: str | None, client_ip: str = "") -> Session | None:
+        """The session a cookie opens, to choose, end or replace it: no
+        renewal, no session file written and no cookie to send."""
+        return self.current_with_renewal(raw_cookie, client_ip, renew=False)[0]
+
     def current_with_renewal(
-        self, raw_cookie: str | None, client_ip: str = ""
+        self, raw_cookie: str | None, client_ip: str = "", *, renew: bool = True
     ) -> tuple[Session | None, bool]:
         parsed = _parse_session_cookie(raw_cookie)
         if parsed is None or not self.allows(client_ip):
@@ -1885,7 +1916,7 @@ class Actions:
                     return None, False
                 login, token, csrf, created_ns, wall_expires_at = loaded
                 if (
-                    OAUTH_APP_TOKEN.fullmatch(token) is None
+                    (token and OAUTH_APP_TOKEN.fullmatch(token) is None)
                     or login.casefold() != self.config.approver.casefold()
                     or is_bot_login(login)
                 ):
@@ -1917,7 +1948,7 @@ class Actions:
             ):
                 return None, False
 
-        if self.store is None or cookie_key is None:
+        if not renew or self.store is None or cookie_key is None:
             return session, False
         with self.lock:
             session = self.sessions.get(session_id)
@@ -1951,7 +1982,7 @@ class Actions:
                     self.sessions[session_id] = session
                     renewed = True
 
-        return session, renewed
+        return session._replace(cookie_key=cookie_key), renewed
 
     def _discard_stored(self, session_id: str) -> None:
         if self.store is not None:
@@ -1996,12 +2027,15 @@ class Actions:
             "expires_in": expires_in,
         }
 
+    def known_flow(self, presented: list[str]) -> str | None:
+        with self.lock:
+            return next((flow_id for flow_id in presented if flow_id in self.flows), None)
+
     def poll_flow(
         self,
         flow_id: str | None,
         *,
-        client_ip: str = "",  # not used: a session is not bound to an address
-        previous_cookie: str | None = None,
+        previous_cookies: Iterable[str] = (),
     ) -> tuple[str, Session | None, str | None]:
         now = time.monotonic()
         with self.lock:
@@ -2022,7 +2056,7 @@ class Actions:
         cookie_value: str | None = None
         if isinstance(token, str) and token:
             state, session, cookie_value = self._sign_in(
-                token, flow_id=flow_id, previous_cookie=previous_cookie
+                token, flow_id=flow_id, previous_cookies=previous_cookies
             )
         else:
             state, session = DEVICE_ERRORS.get(str(answer.get("error")), "refused"), None
@@ -2040,7 +2074,7 @@ class Actions:
         token: str,
         *,
         flow_id: str | None,
-        previous_cookie: str | None = None,
+        previous_cookies: Iterable[str] = (),
     ) -> tuple[str, Session | None, str | None]:
         if OAUTH_APP_TOKEN.fullmatch(token) is None:
             return "refused", None, None
@@ -2065,8 +2099,8 @@ class Actions:
         cookie_key: bytes | None = None
         key_digest: bytes | None = None
         cookie_value = session_id
-        prev = _parse_session_cookie(previous_cookie)
-        replaces = prev[0] if prev is not None and prev[0] != session_id else None
+        evicted_slots: set[str] = set()
+        replaces = {prev[0] for prev in map(_parse_session_cookie, previous_cookies) if prev is not None}
         if self.store is not None:
             cookie_key = secrets.token_bytes(32)
             key_digest = hashlib.sha256(cookie_key).digest()
@@ -2081,10 +2115,14 @@ class Actions:
             created_ns=created_ns,
             wall_expires_at=wall_expires_at,
         )
-        with self.lock:  # sign_out(all_sessions=True) runs wholly before or wholly after this
+        with self.lock:
+            # Over the file changes too: sign_out(all_sessions=True) runs wholly before or
+            # wholly after this, and a renewal must not write a replaced session back.
             if flow_id not in self.flows:
                 return "expired", None, None
-            evicted_slots: set[str] = set()
+            self.endings += 1
+            for sid in replaces:  # one whose file cannot be removed is read from it again
+                self.sessions.pop(sid, None)
             if self.store is not None and cookie_key is not None:
                 try:
                     evicted_slots = self.store.save(
@@ -2103,8 +2141,6 @@ class Actions:
             if evicted_slots:
                 for sid in [k for k in self.sessions if _session_slot(k) in evicted_slots]:
                     self.sessions.pop(sid, None)
-            if replaces is not None:
-                self.sessions.pop(replaces, None)
             self._prune_memory_locked(now_mono)
             while len(self.sessions) >= MAX_SESSIONS:
                 self.sessions.pop(next(iter(self.sessions)))
@@ -2113,6 +2149,7 @@ class Actions:
 
     def sign_out(self, session_id: str | None = None, *, all_sessions: bool = False) -> None:
         with self.lock:
+            self.endings += 1
             try:
                 if all_sessions or session_id is None:
                     self.sessions.clear()
@@ -2128,12 +2165,46 @@ class Actions:
                 raise ApiError(500, "session-store") from None
 
     def _github_failure(self, session: Session, exc: GitHubError) -> ApiError:
-        if exc.status == 401:
-            try:
-                self.sign_out(session.session_id)
-            except ApiError as cleanup:
-                return ApiError(cleanup.status, cleanup.body["error"], upstream=401)
-        return github_failure(exc)
+        failure = github_failure(exc)
+        if exc.status == 401 and not self._drop_token(session):
+            failure.body["retry"] = True
+        return failure
+
+    def _drop_token(self, session: Session) -> bool:
+        """After a GitHub 401: ask GitHub once more, since one 401 can be a
+        passing fault, and forget a token it refuses again. The dashboard
+        session stays. Only what needs GitHub waits for a new sign-in."""
+        try:
+            self.github.user(session.token)
+            return False
+        except GitHubError as exc:
+            if exc.status != 401:
+                return False
+        with self.lock:
+            held = self.sessions.get(session.session_id)
+            if held is not None:
+                if held.token not in ("", session.token):
+                    return False
+                self.sessions[session.session_id] = held._replace(token="")
+            self._drop_stored_token(session)
+        return True
+
+    def _drop_stored_token(self, session: Session) -> None:
+        """Seal the stored session again without its refused token. No file
+        means it was signed out, and it stays so. Runs under self.lock."""
+        if self.store is None or session.cookie_key is None:
+            return
+        stored = self.store.load(session.session_id, session.cookie_key)
+        if stored is None or not stored[1] or session.token not in ("", stored[1]):
+            return
+        login, _, csrf, created_ns, expires_at = stored
+        try:
+            self.store.save(
+                session.session_id, session.cookie_key, login=login, token="", csrf=csrf,
+                created_ns=created_ns, expires_at=expires_at,
+            )
+        except OSError:
+            sys.stderr.write("factory-dashboard-http: session store token drop failed\n")
 
     def post_as_approver(self, session: Session, target: Target, body: str) -> str:
         try:
@@ -3108,6 +3179,7 @@ class Pin(NamedTuple):
     url: str | None = None
     error: str | None = None
     github_status: int | None = None
+    retry: bool = False
 
 
 def format_steer_note(op: str, job_id: str, login: str, text: str) -> str:
@@ -3121,7 +3193,8 @@ def pin_fields(pin: Pin | None) -> tuple[dict, dict]:
     if pin.pinned:
         return {"pinned": True, "pin_url": pin.url}, {"pinned": True, "pin_result": "posted"}
     status = {} if pin.github_status is None else {"github_status": pin.github_status}
-    return ({"pinned": False, "pin_error": pin.error, **status},
+    retry = {"retry": True} if pin.retry else {}
+    return ({"pinned": False, "pin_error": pin.error, **status, **retry},
             {"pinned": False, "pin_result": pin.error, **status})
 
 
@@ -4029,10 +4102,23 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             return
         self._serve(body=False)
 
-    def _current(self, actions: Actions) -> Session | None:
-        raw_cookie = self._cookie("factory_session")
-        session, renewed = actions.current_with_renewal(raw_cookie, self._action_client())
-        if renewed and raw_cookie:
+    def _current(self, actions: Actions, *, renew: bool = True) -> Session | None:
+        client = self._action_client()
+        sent = self._cookies("factory_session")
+        if len(sent) > 1:
+            # The session this page was drawn for, then one with a live GitHub token, then the first.
+            csrf = self.headers.get("X-Factory-CSRF", "").encode()
+            opened = [(raw, found) for raw in sent if (found := actions.lookup_no_renew(raw, client))]
+            opened.sort(key=lambda item: (
+                not secrets.compare_digest(csrf, item[1].csrf.encode()), not item[1].token))
+            sent = [raw for raw, _ in opened]
+        if not sent:
+            return None
+        raw_cookie = sent[0]
+        if not renew:
+            return actions.lookup_no_renew(raw_cookie, client)
+        session, renewed = actions.current_with_renewal(raw_cookie, client)
+        if renewed:
             self._renewal_cookies.append(
                 cookie(
                     "factory_session",
@@ -4067,7 +4153,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         handler, needs_session = route
         try:
             payload = self._read_json()
-            session = self._session(actions) if needs_session else None
+            renew = handler is not SnapshotHandler._signout
+            session = self._session(actions, renew=renew) if needs_session else None
             if (handler not in (SnapshotHandler._head, SnapshotHandler._label_state)
                     and not self.server.admit_mutation(self.connection)):
                 return
@@ -4078,12 +4165,17 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         self._json(status, body, cookies)
 
     def _ended_session_cookies(self, actions: Actions, exc: ApiError) -> list[str]:
-        revoked = exc.body.get("error") == "github" and exc.body.get("github_status") == 401
-        if not revoked and exc.body.get("error") != "wrong-author":
+        if exc.body.get("error") != "wrong-author":
             return []
         self._renewal_cookies = []
-        session_path = "/" if actions.config.require_auth_reads else "/api"
-        return [cookie("factory_session", "", 0, secure=self._is_https(), path=session_path)]
+        return self._cleared_session_cookies()
+
+    def _cleared_session_cookies(self, keep: str | None = None) -> list[str]:
+        """A clearing cookie for each path a session cookie can have, but `keep`."""
+        return [
+            cookie("factory_session", "", 0, secure=self._is_https(), path=path)
+            for path in ("/", "/api") if path != keep
+        ]
 
     def _api_head(self) -> bool:
         assert isinstance(self.server, SnapshotServer)
@@ -4196,6 +4288,15 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         return 202, {"queued": True, "id": request["id"]}, []
 
     def _job_stream(self, actions: Actions, client_ip: str, job_id: str) -> None:
+        seen = actions.endings  # read before the session, so no sign-out falls in between
+
+        def held() -> bool:
+            nonlocal seen
+            if actions.endings == seen:
+                return True
+            seen = actions.endings
+            return self._current(actions, renew=False) is not None
+
         if not self._require_replay_approver(actions, client_ip):
             return
         last = self.headers.get("Last-Event-ID", "")
@@ -4213,7 +4314,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             follow_replay(self.server._replay_source, job_id, replay, after,  # type: ignore[attr-defined]
-                          self.wfile, self.connection, self.server.draining)  # type: ignore[attr-defined]
+                          self.wfile, self.connection, self.server.draining, held)  # type: ignore[attr-defined]
 
     def _job_browser_frame(
         self, actions: Actions, client_ip: str, job_id: str, frame_id: str, *, body: bool
@@ -4290,8 +4391,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             raise ApiError(400, "bad-json")
         return payload
 
-    def _session(self, actions: Actions) -> Session:
-        session = self._current(actions)
+    def _session(self, actions: Actions, *, renew: bool = True) -> Session:
+        session = self._current(actions, renew=renew)
         if session is None:
             raise ApiError(401, "no-session")
         sent = self.headers.get("X-Factory-CSRF", "")
@@ -4299,13 +4400,16 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             raise ApiError(403, "csrf")
         return session
 
-    def _cookie(self, name: str) -> str | None:
+    def _cookies(self, name: str) -> list[str]:
+        """Every value sent under the name. A browser sends a stale cookie
+        from another path beside the live one, in either order."""
+        found: dict[str, None] = {}
         for header in self.headers.get_all("Cookie") or []:
             for part in header.split(";"):
                 key, _, value = part.strip().partition("=")
                 if key == name and value:
-                    return value
-        return None
+                    found[value] = None
+        return list(found)[:MAX_SENT_COOKIES]
 
     def _signin(self, actions: Actions, session: Session | None, payload: dict):
         flow_id, grant = actions.start_flow()
@@ -4313,9 +4417,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
 
     def _signin_poll(self, actions: Actions, session: Session | None, payload: dict):
         state, signed, cookie_value = actions.poll_flow(
-            self._cookie("factory_flow"),
-            client_ip=self._action_client(),
-            previous_cookie=self._cookie("factory_session"),
+            actions.known_flow(self._cookies("factory_flow")),
+            previous_cookies=self._cookies("factory_session"),
         )
         if state == "pending":
             return 200, {"state": state}, []
@@ -4324,6 +4427,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         cookies = [cookie("factory_flow", "", 0, secure=secure)]
         if signed is None or cookie_value is None:
             return 200, {"state": state}, cookies
+        cookies += self._cleared_session_cookies(keep=session_path)
         cookies.append(
             cookie(
                 "factory_session",
@@ -4337,10 +4441,16 @@ class SnapshotHandler(BaseHTTPRequestHandler):
 
     def _signout(self, actions: Actions, session: Session | None, payload: dict):
         assert session is not None
-        actions.sign_out(session.session_id, all_sessions=payload.get("all") is True)
-        self._renewal_cookies = []
-        session_path = "/" if actions.config.require_auth_reads else "/api"
-        return 200, {}, [cookie("factory_session", "", 0, secure=self._is_https(), path=session_path)]
+        if payload.get("all") is True:
+            actions.sign_out(all_sessions=True)
+            return 200, {}, self._cleared_session_cookies()
+        client = self._action_client()
+        for raw_cookie in self._cookies("factory_session"):
+            presented = actions.lookup_no_renew(raw_cookie, client)
+            if presented is not None:
+                actions.sign_out(presented.session_id)
+        actions.sign_out(session.session_id)
+        return 200, {}, self._cleared_session_cookies()
 
     def _comment(self, actions: Actions, session: Session | None, payload: dict):
         assert session is not None
@@ -4434,7 +4544,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         try:
             return Pin(True, url=actions.post_as_approver(session, target, note)), []
         except ApiError as exc:
-            pin = Pin(False, error=exc.body["error"], github_status=exc.github_status or None)
+            pin = Pin(False, error=exc.body["error"], github_status=exc.github_status or None,
+                      retry=exc.body.get("retry") is True)
             return pin, self._ended_session_cookies(actions, exc)
 
     def _steer_request(self, actions: Actions, steer: SteerSpool, session: Session, job_id: str,

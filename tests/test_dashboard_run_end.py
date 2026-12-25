@@ -287,6 +287,37 @@ def test_comment_on_the_pr_posts_through_api_comment(tmp_path: Path) -> None:
     assert ended["foot"].endswith("posted https://github.com/maxharris1/cleffy/pull/40#issuecomment-1")
 
 
+GITHUB_401 = {"status": 502, "body": {"error": "github", "github_status": 401}}
+
+
+def test_a_pr_comment_github_refuses_twice_offers_a_sign_in_and_keeps_the_words(tmp_path: Path) -> None:
+    snapshot, build, _ = _fix_snapshot(tmp_path)
+    granted = {"/api/signin": {"status": 200, "body": {"user_code": "AB-12", "interval": 1}},
+               "/api/signin/poll": {"status": 200, "body": {"state": "signed-in", "login": "max", "csrf": "y"}}}
+    write = [["click", {"button": COMMENT}], ["type", "please add a test"],
+             ["click", {"button": "Post", "within": {"id": "run-composer"}}], ["settle", None]]
+    where = HASH + "&job=" + build
+    out = _ended(tmp_path, snapshot, where, write, SIGNED_IN | {"/api/comment": GITHUB_401})
+    page = out["html"]["storyview"]
+    assert "Sign in with GitHub" in page and "Your GitHub sign-in has ended." in page
+    out = _ended(tmp_path, snapshot, where, [
+        *write, ["click", {"button": "Sign in with GitHub"}], ["settle", None], ["poll", {}], ["settle", None], END,
+    ], SIGNED_IN | granted | {"/api/comment": GITHUB_401})
+    (ended,) = [s["ended"] for s in out["steps"] if "ended" in s]
+    assert ended["draft"] == "please add a test" and "Post" in ended["buttons"]
+
+
+def test_a_head_read_github_refuses_twice_offers_a_sign_in(tmp_path: Path) -> None:
+    snapshot = _ask_snapshot(tmp_path)
+    snapshot["tickets"][0].update(state="awaiting-ok", wait={"why": "awaiting-ok", "comment_id": "123"}, actions=["ok"])
+    out = _ended(tmp_path, snapshot, ASK_URL,
+                 [["click", {"button": "Merge OK", "cls": "re-open"}], ["settle", None]],
+                 SIGNED_IN | {"/api/head": GITHUB_401})
+    page = out["html"]["storyview"]
+    assert "Sign in with GitHub" in page and "Your GitHub sign-in has ended." in page
+    assert [s["post"] for s in out["steps"] if "post" in s] == [{"repo": "maxharris1/cleffy", "pr": 40}]
+
+
 def test_no_pr_no_comment_no_ask(tmp_path: Path) -> None:
     snapshot, build, _ = _fix_snapshot(tmp_path)
     for row in snapshot["running"] + snapshot["tickets"] + snapshot["relay"]["threads"]:

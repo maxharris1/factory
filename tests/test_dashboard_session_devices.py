@@ -192,9 +192,28 @@ def test_a_refused_sign_out_all_can_be_tried_again(
     with monkeypatch.context() as patch:
         patch.setattr(server_module.os, "unlink", unlink)
         assert laptop.post("/api/signout", {"all": True}) == (500, {"error": "session-store"})
+        assert not _signed_in(phone), "one file that stays must not keep the other devices signed in"
     assert _signed_in(laptop)
     assert laptop.post("/api/signout", {"all": True}) == (200, {})
     assert not _signed_in(laptop) and not _signed_in(phone)
+
+
+def test_a_sign_out_all_that_can_remove_no_file_still_cancels_a_sign_in_under_way(
+    serve_actions, fake_github, session_store: Path, monkeypatch
+) -> None:
+    laptop = serve_actions(session_store=session_store)
+    assert laptop.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    phone = Client(laptop.port)
+    assert phone.post("/api/signin")[0] == 200
+
+    def unlink(*args, **kwargs):
+        raise OSError(errno.EROFS, "Read-only file system")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server_module.os, "unlink", unlink)
+        assert laptop.post("/api/signout", {"all": True}) == (500, {"error": "session-store"})
+    fake_github.grant = MAX_TOKEN
+    assert phone.post("/api/signin/poll") == (401, {"error": "no-flow"})
 
 
 # The page. Every page draws the same row (common_github.js); the Machine page stands for them.

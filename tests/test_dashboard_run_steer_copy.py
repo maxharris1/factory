@@ -207,8 +207,8 @@ def test_stale_queued_status_clears_when_telemetry_or_stream_settles(tmp_path: P
 
 
 @pytest.mark.parametrize(("steerable", "actions", "expected_path"), [
-    (None, [["error", 2], READ, ["poll", {}], READ, STOP, CONFIRM, SETTLE], "/api/settings"),
-    (True, [["error", 2], READ, ["poll", {}], READ, STOP, CONFIRM, SETTLE], STEER),
+    (None, [["error", 2], SETTLE, READ, ["poll", {}], READ, STOP, CONFIRM, SETTLE], "/api/settings"),
+    (True, [["error", 2], SETTLE, READ, ["poll", {}], READ, STOP, CONFIRM, SETTLE], STEER),
 ])
 def test_running_job_with_404_stream_keeps_controls_and_replaces_composer(
     tmp_path: Path, steerable: bool | None, actions: list, expected_path: str,
