@@ -8,6 +8,7 @@ from html import unescape
 import json
 import re
 import sqlite3
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -1348,10 +1349,9 @@ def test_accounts_loads_no_external_asset(base: dict) -> None:
         for name, text in (("accounts.html", _page(snapshot)), ("main", accounts.main(snapshot)), ("CSS", accounts.CSS),
                            ("SCRIPT", accounts.SCRIPT)):
             if name == "SCRIPT":
-                text = text.replace(
-                    r"/^https:\/\/(claude\.com|claude\.ai|auth\.openai\.com|(?:www\.)?cursor\.com|authenticator\.cursor\.sh|accounts\.google\.com)\//",
-                    "",
-                )
+                urls = json.dumps(accounts.SIGNIN_URLS, separators=(",", ":")).replace("/", r"\/")
+                assert text.count(urls) == 1
+                text = text.replace(urls, "{}")
             for pattern in EXTERNAL:
                 assert not re.search(pattern, text), (name, pattern)
             if name != "accounts.html":
@@ -6032,36 +6032,85 @@ def test_one_device_sign_in_renders_claude_ai_and_www_cursor_links(tmp_path, bas
     assert "Click the link above" in html
 
 
-def test_signin_url_allowlists_stay_in_sync_across_broker_http_and_browser_js():
+CLAUDE_SHORT = "https://claude.ai/oauth/authorize?z-"
+CURSOR_LOGIN = "cursor.com/loginDeepControl?challenge=abc&uuid=b&mode=login&redirectTarget=cli"
+SIGNIN_LINKS = {
+    "claude": (
+        "https://claude.com/cai/oauth/authorize?code=true&state=abc",
+        "https://claude.ai/oauth/authorize?code=true&state=abc",
+        CLAUDE_SHORT + "3jkM8JPaINxKLgegNEYNlWDI9HkbOC8PIfEd_W5Iksc",
+        CLAUDE_SHORT + "a" * 32,
+        CLAUDE_SHORT + "_-" * 64,
+    ),
+    "codex": ("https://auth.openai.com/codex/device",),
+    "cursor": (
+        f"https://{CURSOR_LOGIN}",
+        f"https://www.{CURSOR_LOGIN}",
+        "https://authenticator.cursor.sh/authorize?client_id=abc",
+        "https://www.authenticator.cursor.sh/authorize?client_id=abc",
+    ),
+    "gemini": (
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A8080",
+    ),
+}
+_SHORT = CLAUDE_SHORT + "Ab0_-" * 8 + "xyz"
+NOT_SIGNIN_LINKS = {
+    "claude": (
+        CLAUDE_SHORT + "a" * 31, CLAUDE_SHORT + "a" * 129, f"{_SHORT}&next=x", f"{_SHORT}=x", f"{_SHORT}#x", f"{_SHORT}\n",
+        _SHORT.replace("https:", "http:"), _SHORT.replace("claude.ai", "claude.ai:8443"),
+        _SHORT.replace("claude.ai", "user@claude.ai"), _SHORT.replace("claude.ai", "claude.ai.evil.example"),
+        _SHORT.replace("claude.ai", "www.claude.ai"), _SHORT.replace("/oauth/authorize", "/settings"),
+        SIGNIN_LINKS["cursor"][1],
+    ),
+    "codex": ("https://auth.openai.com/codex/device?next=x", "https://auth.openai.com/log-out", _SHORT),
+    "cursor": (
+        f"http://www.{CURSOR_LOGIN}", f"https://www.{CURSOR_LOGIN}#x", f"https://user@www.{CURSOR_LOGIN}",
+        "https://www.cursor.com:8443/loginDeepControl", "https://www.cursor.com.evil.example/loginDeepControl",
+        "https://api.cursor.com/loginDeepControl", "https://www.cursor.com/", _SHORT,
+    ),
+    "gemini": ("https://accounts.google.com/Logout", SIGNIN_LINKS["codex"][0]),
+}
+
+
+@needs_node
+def test_broker_server_and_page_take_the_same_sign_in_links(tmp_path: Path):
     from lib import account_signin
     from tests.test_dashboard_http import server_module
 
-    js_text = read_asset("js/accounts.js")
-    m = re.search(r"var mcSigninUrlRe = /((?:\\/|[^/\n])+)/;", js_text)
-    assert m, "mcSigninUrlRe missing from accounts.js"
-    js_re = re.compile(m.group(1).replace(r"\/", "/"))
-    samples = {
-        "claude": (
-            "https://claude.com/cai/oauth/authorize?code=true&state=abc",
-            "https://claude.ai/oauth/authorize?z-3jkM8JPaINxKLgegNEYNlWDI9HkbOC8PIfEd_W5Iksc",
-        ),
-        "codex": ("https://auth.openai.com/codex/device",),
-        "cursor": (
-            "https://cursor.com/loginDeepControl?challenge=abc",
-            "https://www.cursor.com/loginDeepControl?challenge=abc",
-            "https://authenticator.cursor.sh/authorize?client_id=abc",
-        ),
-        "gemini": (
-            "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A8080",
-        ),
-    }
-    for harness, urls in samples.items():
-        for url in urls:
-            line = f"{url} ABCD-1234\n" if harness == "codex" else f"{url}\n"
-            parsed = account_signin.parse_output(harness, line.encode("utf-8"))
-            assert parsed is not None and parsed.url == url, f"broker rejected {harness}: {url}"
-            assert server_module.SIGNIN_URLS[harness].fullmatch(url) is not None, f"http rejected {harness}: {url}"
-            assert js_re.search(url) is not None, f"accounts.js rejected {harness}: {url}"
+    assert set(accounts.SIGNIN_URLS) == set(server_module.SIGNIN_URLS) == set(accounts.SIGNIN_HARNESSES)
+    cases = [(harness, url, kept) for kept, links in ((True, SIGNIN_LINKS), (False, NOT_SIGNIN_LINKS))
+             for harness, urls in links.items() for url in urls]
+    source = read_asset("js/accounts.js")
+    start = source.index("  function mcSigninLink(")
+    link = source[start:source.index("\n  }\n", start) + 5]
+    script = tmp_path / "links.js"
+    script.write_text(f"const MCA = {json.dumps(accounts.ACCOUNTS_CONFIG)};\n{link}\nconst cases = {json.dumps(cases)};\n"
+                      "console.log(JSON.stringify(cases.map(([harness, url]) => mcSigninLink(harness, url))));\n",
+                      encoding="utf-8")
+    page = json.loads(subprocess.run(["node", str(script)], check=True, capture_output=True, text=True).stdout)
+    for (harness, url, kept), shown in zip(cases, page, strict=True):
+        parsed = account_signin.parse_output(harness, f"{url} ABCD-1234\n".encode()) if "\n" not in url else None
+        assert (parsed is not None and parsed.url == url) is kept, f"broker, {harness}: {url!r}"
+        assert (server_module.SIGNIN_URLS[harness].fullmatch(url) is not None) is kept, f"server, {harness}: {url!r}"
+        assert shown is kept, f"page, {harness}: {url!r}"
+
+
+@needs_node
+@pytest.mark.parametrize("url", [SIGNIN_LINKS["cursor"][1], SIGNIN_LINKS["cursor"][3]])
+def test_one_device_sign_in_links_both_cursor_www_hosts(tmp_path, base, url):
+    out = _drive_signin(tmp_path, _signin_snapshot(base, "cursor", single=True), [
+        ["click", _signin_button()], legacy.TICK,
+    ], [legacy.START, legacy._view(url=url)])
+    assert f'href="{url}"' in unescape(out["html"]["mc-accounts"])
+
+
+@needs_node
+def test_one_device_sign_in_does_not_link_another_vendors_page(tmp_path, base):
+    out = _drive_signin(tmp_path, _signin_snapshot(base, single=True), [
+        ["click", _signin_button()], legacy.TICK,
+    ], [legacy.START, legacy._view(url=SIGNIN_LINKS["cursor"][1])])
+    html = out["html"]["mc-accounts"]
+    assert "mc-a-signin-open" not in html and "No valid Claude sign-in link was received" in html
 
 
 @needs_node
