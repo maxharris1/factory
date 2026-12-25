@@ -74,7 +74,7 @@ Brief counts exclude skill contents. Read names follow the [pinned inventory](ag
 | Intake and triage wake | orchestrator | 862 | 862 |
 | Fresh upkeep pass | maintenance | 1304 | 1658 |
 | Triage follow-up | none | 381 | 591 |
-| Skill | builder | 7127 | 7127 |
+| Skill | builder | 7127 | 7479 |
 | Skill | engineering | 3454 | 3190 |
 | Skill | plan | 1939 | 1962 |
 | Skill | tdd | 3143 | 3143 |

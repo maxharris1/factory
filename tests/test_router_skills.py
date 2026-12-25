@@ -1,4 +1,5 @@
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -227,6 +228,52 @@ def test_builder_states_the_owner_duties() -> None:
     ):
         assert phrase in text, f"builder does not say {phrase!r}"
     assert "<kit>/deslop/SKILL.md" not in text
+
+
+def test_a_worker_declared_lost_cannot_overwrite_its_replacement_with_the_builders_push(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+        monkeypatch.setenv(name, "t@example.invalid")
+
+    def git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
+
+    def commit(cwd: Path, name: str) -> str:
+        (cwd / name).write_text(name)
+        assert git(cwd, "add", name).returncode == 0
+        assert git(cwd, "commit", "-q", "-m", name).returncode == 0
+        return git(cwd, "rev-parse", "HEAD").stdout.strip()
+
+    origin, lost, replacement = (tmp_path / name for name in ("origin.git", "lost", "replacement"))
+    git(tmp_path, "init", "-q", "--bare", "-b", "ticket", str(origin))
+    git(tmp_path, "init", "-q", "-b", "ticket", str(lost))
+    git(lost, "remote", "add", "origin", str(origin))
+    start = commit(lost, "start")
+    assert git(lost, "push", "-q", "origin", "ticket").returncode == 0
+    assert git(tmp_path, "clone", "-q", str(origin), str(replacement)).returncode == 0
+
+    [push] = re.findall(r"`git (push --force-with-lease[^`]*)`", collapse(read(BUILDER)))
+    argv = push.replace("<branch>", "ticket").replace("<sha>", start).split()
+    assert git(replacement, "commit", "-q", "--amend", "-m", "rebased").returncode == 0
+    newer = commit(replacement, "newer")
+    assert git(replacement, *argv).returncode == 0
+
+    commit(lost, "older")
+    assert git(lost, "fetch", "-q", "origin").returncode == 0
+    lease = git(lost, *argv)
+    assert lease.returncode != 0 and "(stale info)" in lease.stderr
+    assert git(origin, "rev-parse", "ticket").stdout.strip() == newer
+
+    # A rejection for another reason does not mean that a replacement exists.
+    hook = origin / "hooks/pre-receive"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    commit(replacement, "refused")
+    refused = git(replacement, *push.replace("<branch>", "ticket").replace("<sha>", newer).split())
+    assert refused.returncode != 0 and "stale info" not in refused.stderr
+    assert "rejected as `stale info`" in collapse(read(BUILDER))
 
 
 def test_builder_routes_through_curated_headless_skills() -> None:
