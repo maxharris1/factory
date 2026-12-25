@@ -40,7 +40,10 @@ class ClaudeDriver:
             login_command="claude auth login --claudeai",
             logout_command="claude auth logout",
             flow="paste_code",
-            url_pattern=r"https://(?:claude\.com|claude\.ai)/(?:cai/)?oauth/authorize(?:\?[A-Za-z0-9._~%&=+-]*)?",
+            url_pattern=(
+                r"https://(?:claude\.com|claude\.ai)/(?:cai/)?oauth/authorize"
+                r"(?:\?(?:z-[A-Za-z0-9_-]{32,128}|(?!z-)[A-Za-z0-9._~%&=+-]*))?"
+            ),
         )
 
     def matches_binary(self, basename: str) -> bool:
