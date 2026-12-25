@@ -1351,3 +1351,50 @@ def test_an_accepted_placeholder_login_is_trusted_by_nobody(tmp_path: Path) -> N
     assert {item.severity for item in findings} == {"warning"}
     assert list(config.trusted_logins) == ["ada"]
     assert "REPLACE_WITH" not in repr((config.trusted_logins, config.approver_logins))
+
+
+@pytest.mark.parametrize("value", ["none", "Max", "-max", "", "a" * 32, "7", "[max]", "null"])
+def test_factory_owner_must_be_a_slug(tmp_path: Path, value: str) -> None:
+    path = tmp_path / "orch.yml"
+    path.write_text(f"{INBOX_BASE}factory_owner: {value}\n", encoding="utf-8")
+    config, findings = load_orch_yml(path)
+    assert config is None
+    assert [f.message for f in findings] == [
+        "factory_owner must be 1 to 31 lowercase letters, digits or dashes, and not 'none'"
+    ]
+
+
+def test_a_shared_repo_names_the_factory_that_works_in_it(tmp_path: Path) -> None:
+    keys = "    shared_repo: true\n"
+    config, findings = _inbox_config(tmp_path, aut0_keys=keys)
+    assert config is None
+    assert [f.message for f in findings] == [
+        "aut0-code/aut0 has shared_repo: true; set factory_owner"
+    ]
+    config, findings = _inbox_config(tmp_path, aut0_keys=f"{keys}factory_owner: max\n")
+    assert findings == [] and config is not None
+    assert config.factory_owner == "max"
+    assert [project.shared_repo for project in config.projects] == [False, True]
+
+
+def test_shared_repo_is_a_boolean(tmp_path: Path) -> None:
+    config, findings = _inbox_config(tmp_path, factory_keys="    shared_repo: sometimes\n")
+    assert config is None
+    assert [f.message for f in findings] == ["projects[0].shared_repo must be true or false"]
+
+
+@pytest.mark.parametrize(
+    "factory_keys,aut0_keys",
+    [
+        ("", "    shared_repo: true\n    driver_inbox: maxharris1/factory#7\n"),
+        ("    driver_inbox: aut0-code/aut0#7\n", "    shared_repo: true\n"),
+    ],
+)
+def test_a_shared_repo_has_no_driver_inbox(
+    tmp_path: Path, factory_keys: str, aut0_keys: str
+) -> None:
+    config, findings = _inbox_config(
+        tmp_path, factory_keys=factory_keys, aut0_keys=f"{aut0_keys}factory_owner: max\n"
+    )
+    assert config is None
+    assert any("driver_inbox cannot be used with shared_repo: true" in f.message for f in findings)

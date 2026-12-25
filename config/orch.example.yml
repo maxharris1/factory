@@ -15,6 +15,12 @@ projects:
     # machines.yml does not list; a disabled device is a warning. Placement
     # honours it once the placement part of #1082 lands.
     # devices: [pc]
+    # shared_repo: true when other people's Factories work in this repo too.
+    # This one then acts only on tickets it owns (docs/architecture/ownership.md)
+    # and needs factory_owner below. It cannot be combined with driver_inbox.
+    # shared_repo: true
+# Who this Factory belongs to: marks its pull requests in shared repos.
+# factory_owner: alice
 # Optional read-only dashboard push (README "Dashboard"); omit `dashboard`
 # to push nothing. `orch poll` pushes status.json and index.html to the
 # pc-wsl-bots node as cursor-bot after every poll cycle (add every_minutes: N
