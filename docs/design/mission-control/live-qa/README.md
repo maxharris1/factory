@@ -48,7 +48,7 @@ One page, `ticket.html`. The hash selects the view and the band stays:
 4. The band, the run header and the composer never scroll away.
 5. Buttons come from the row's `actions` and the flags on `GET /api/session`. The page never offers a control the server would refuse and never makes a request it knows will fail.
 6. Labels are the factory's own: `Merge OK`, `Request changes`, `Re-run QA`.
-7. Stop always works: by steer when the job is steerable, by the settings route when it is not. Pause is off when the job is not steerable.
+7. Stop always takes the settings route, steerable or not, because it also parks the ticket. A steer stop only ends the process, and the factory then starts a second attempt. Pause is off when the job is not steerable.
 
 ## Data
 

@@ -5,6 +5,7 @@
 .re-next{flex:999 1 240px;min-width:0;color:var(--text-2);font:13px/1.4 var(--mono)}
 .re-next b{color:var(--text)}
 .re-open{min-height:36px;padding:0 12px;border:1px solid var(--line-hi);background:var(--field);color:var(--text);font:500 12px var(--mono);cursor:pointer}
+.re-open:disabled{opacity:.5;cursor:not-allowed}
 .re-primary{border-color:var(--ok);color:var(--ok)}
 .re-form{flex:1 1 100%;display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .re-form[hidden]{display:none}

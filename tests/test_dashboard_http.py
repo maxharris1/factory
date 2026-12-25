@@ -2242,12 +2242,23 @@ def test_a_github_failure_reading_the_head_shows_its_status(
 ) -> None:
     fake_github.fail = 403
     assert act(act_client, "12", "ok", head=HEAD) == (
-        502, {"error": "github", "github_status": 403, "hint": HINT})
+        502, {"error": "github", "github_status": 403, "hint": HINT, "sent": False})
     assert fake_github.posts == []
     (line,) = audit_lines(audit)
     assert (line["result"], line["github_status"], line["head"], line["url"]) == (
         "github", 403, HEAD, None)
     assert_no_canary(act_client, audit)
+
+
+def test_only_an_ok_that_failed_at_the_head_says_it_was_not_sent(act_client: Client, fake_github) -> None:
+    lost = {"error": "github", "github_status": 200}
+    ok = {"repo": REPO, "pr": 34, "head": HEAD}
+    fake_github.cut = r"GET /repos/[^/]+/[^/]+/pulls/34"
+    assert act_client.post("/api/ok", ok) == (502, {**lost, "sent": False})
+    assert fake_github.posts == []
+    fake_github.cut = r"POST /repos/[^/]+/[^/]+/issues/34/comments"
+    assert act_client.post("/api/ok", ok) == (502, {**lost, "github_status": 201})
+    assert len(fake_github.posts) == 1
 
 
 @pytest.mark.parametrize("require_auth_reads,expected_path", [(False, "Path=/api"), (True, "Path=/;")])

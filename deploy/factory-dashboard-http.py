@@ -150,7 +150,10 @@ then still ended everything else.
 A GitHub 401 never ends a session. When GitHub refuses the token twice, the
 server forgets it, in the store too, and answers {error: github,
 github_status: 401} until the approver signs in again; a 401 that GitHub does
-not repeat adds retry: true. A comment that posts under another author does end
+not repeat adds retry: true. When GitHub fails at a read of the PR head, the
+issue or the repo labels, before anything was sent for it to write, the github
+error adds sent: false. Without that field a write may have reached GitHub.
+A comment that posts under another author does end
 the session. A browser can send several session cookies (paths / and /api): the
 one the request's X-Factory-CSRF belongs to is used, else the first whose
 session still holds a GitHub token, else the first that opens one. A new sign-in
@@ -2164,8 +2167,11 @@ class Actions:
             except OSError:
                 raise ApiError(500, "session-store") from None
 
-    def _github_failure(self, session: Session, exc: GitHubError) -> ApiError:
+    def _github_failure(self, session: Session, exc: GitHubError, *, unsent: bool = False) -> ApiError:
+        """unsent: GitHub failed at a read, before anything was sent for it to write."""
         failure = github_failure(exc)
+        if unsent:
+            failure.body["sent"] = False
         if exc.status == 401 and not self._drop_token(session):
             failure.body["retry"] = True
         return failure
@@ -2227,7 +2233,7 @@ class Actions:
         try:
             return self.github.pull_head(session.token, target.repo, target.number)
         except GitHubError as exc:
-            raise self._github_failure(session, exc) from None
+            raise self._github_failure(session, exc, unsent=True) from None
 
     def comment(self, session: Session, repo: str, comment_id: str) -> dict:
         try:
@@ -2247,6 +2253,7 @@ class Actions:
         return issue
 
     def apply_label(self, session: Session, plan: LabelPlan) -> str:
+        unsent = True
         try:
             issue = self._checked_issue(session, plan)
             present = label_named(label_names(issue.get("labels")), plan.digest, exact=plan.exact)
@@ -2254,12 +2261,14 @@ class Actions:
                 if present is not None:
                     return "already"
                 name = self._repo_label(session, plan.repo, plan.digest, exact=plan.exact)
+                unsent = False
                 after = self.github.add_label(session.token, plan.repo, plan.number, name)
                 if name not in label_names(after):
                     raise ApiError(502, "github")
                 return "labelled"
             if present is None:
                 return "already"
+            unsent = False
             try:
                 after = self.github.remove_label(session.token, plan.repo, plan.number, present)
             except GitHubError as exc:
@@ -2270,13 +2279,13 @@ class Actions:
                 raise ApiError(502, "github")
             return "removed"
         except GitHubError as exc:
-            raise self._github_failure(session, exc) from None
+            raise self._github_failure(session, exc, unsent=unsent) from None
 
     def label_state(self, session: Session, plan: LabelPlan) -> bool:
         try:
             issue = self._checked_issue(session, plan)
         except GitHubError as exc:
-            raise self._github_failure(session, exc) from None
+            raise self._github_failure(session, exc, unsent=True) from None
         return label_named(label_names(issue.get("labels")), plan.digest, exact=plan.exact) is not None
 
     def _repo_label(self, session: Session, repo: str, digest: str, *, exact: bool = True) -> str:

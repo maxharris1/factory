@@ -216,7 +216,7 @@ def test_waiting_for_the_runner_disables_input_and_pause(tmp_path: Path) -> None
     assert _posts(out)[0]["post"] == {"op": "nudge", "text": "Ready"}
 
 
-def test_pause_and_resume_follow_telemetry_and_stop_uses_steer(tmp_path: Path) -> None:
+def test_pause_and_resume_use_steer_and_stop_parks_the_ticket_through_settings(tmp_path: Path) -> None:
     snapshot = _job_snapshot(tmp_path)
     row = {**_running(snapshot), "stoppable": True, "steerable": True}
     row["telemetry"] = {**row["telemetry"], "attention": {"paused": True}}
@@ -227,8 +227,9 @@ def test_pause_and_resume_follow_telemetry_and_stop_uses_steer(tmp_path: Path) -
         (["Pause", "Stop"], "false"), (["Pause", "Stop"], "false"),
         (["Resume", "Stop"], "true"), (["Resume", "Stop"], "true"),
     ]
-    assert _posts(out) == [{"path": STEER, "method": "POST", "csrf": "x", "post": {"op": op}}
-                           for op in ("pause", "resume", "stop")]
+    steered = [{"path": STEER, "method": "POST", "csrf": "x", "post": {"op": op}} for op in ("pause", "resume")]
+    assert _posts(out) == [*steered, {"path": "/api/settings", "method": "POST", "csrf": "x",
+                                      "post": {"target": "job", "op": "stop", "job_id": JOB}}]
 
 
 def test_a_settled_nudge_after_a_quiet_gap_gets_the_divider_before_it(tmp_path: Path) -> None:

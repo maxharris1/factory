@@ -1397,7 +1397,7 @@ REFUSALS = [
     (403, {"error": "read-only"}, "This dashboard is read-only. Nothing was posted."),
     (502, {"error": "github", "github_status": 422}, "GitHub refused the comment (HTTP 422). Nothing was posted."),
     (500, {"error": "something-new"}, "The server refused the action. Nothing was posted."),
-    (None, None, "The dashboard did not answer. Nothing was posted."),
+    (None, None, "No confirmation came back, so this may have been posted. Check GitHub before you send it again."),
 ]
 
 
@@ -1758,7 +1758,7 @@ def test_signing_in_after_an_ended_head_read_reads_the_head_again(tmp_path: Path
     (401, {"error": "no-session"}),
     (403, {"error": "csrf"}),
     (502, {"error": "github", "github_status": 401}),
-    (403, {"error": "wrong-author"}),
+    (502, {"error": "wrong-author"}),
 ])
 def test_an_ended_sign_in_while_acting_offers_the_sign_in(tmp_path: Path, seeded: dict, status: int,
                                                           body: dict) -> None:
@@ -1774,7 +1774,9 @@ def test_an_ended_sign_in_while_acting_offers_the_sign_in(tmp_path: Path, seeded
     assert {"polls": 1, "pollSchedules": 1} in out["steps"]
     assert (out["fetches"], out["polls"], out["pollSchedules"], out["timers"], out["intervals"]) == (1, 1, 1, 0, 2)
     ended, flow = _snaps(out)
-    assert "Your GitHub sign-in has ended. Sign in again, then send. Nothing was posted." in ended["in-toast"]
+    posted_as_another = body["error"] == "wrong-author"
+    assert ("GitHub posted this, but not as you" in ended["in-toast"]) == posted_as_another
+    assert (ENDED in ended["in-toast"]) != posted_as_another
     assert SIGN_IN_BUTTON in ended["in-toast"]
     assert DEVICE_CODE in flow["in-toast"] and SIGN_IN_BUTTON not in flow["in-toast"]
     assert out["hidden"]["in-toast"] is True
@@ -2167,7 +2169,7 @@ def test_bulk_sends_one_act_per_ticket_in_order_and_shows_each_result(tmp_path: 
     assert out["maxInflight"] == 1
     card = out["html"]["in-card"]
     assert _results(card) == ["posted the comment ↗", "changed", "already answered", "not applicable",
-                              "refused: GitHub refused the comment (HTTP 502)."]
+                              "not confirmed: check GitHub before you send it again"]
     assert f'href="{COMMENT_URL}"' in card
     for code in ("already-answered", "not-applicable", "error"):
         assert code not in out["text"]["in-card"], code
@@ -2194,7 +2196,7 @@ def _shown(html: str, text: str) -> bool:
     pytest.param({"status": 401, "body": {"error": "no-session"}}, id="401"),
     pytest.param({"status": 403, "body": {"error": "csrf"}}, id="csrf"),
     pytest.param({"status": 502, "body": {"error": "github", "github_status": 401}}, id="github-401"),
-    pytest.param({"status": 403, "body": {"error": "wrong-author"}}, id="wrong-author"),
+    pytest.param({"status": 502, "body": {"error": "wrong-author"}}, id="wrong-author"),
 ])
 def test_bulk_stops_at_an_ended_sign_in_and_counts_what_was_not_sent(tmp_path: Path, repeats: dict,
                                                                      ended: dict) -> None:
@@ -2204,9 +2206,12 @@ def test_bulk_stops_at_an_ended_sign_in_and_counts_what_was_not_sent(tmp_path: P
                  ["snap", ["in-list", "in-card"]], ["poll", _bumped(repeats)], ["settle", None]])
     assert [post["body"]["ticket_id"] for post in out["posts"]] == ["R-1", "R-2"]
     (ended_snap,) = [step["snap"] for step in out["steps"] if "snap" in step]
+    result, unsent = ENDED_RESULT, "2 of 3 tickets were not sent."
+    if ended["body"]["error"] == "wrong-author":  # GitHub took this one
+        result, unsent = "posted, but not as you: check GitHub", "1 of 3 tickets was not sent."
     for card in (ended_snap["in-card"], out["html"]["in-card"]):
-        assert _results(card) == [BULK_POSTED, ENDED_RESULT, "not sent"]
-        assert _notice(card) == "Your GitHub sign-in has ended. 2 of 3 tickets were not sent."
+        assert _results(card) == [BULK_POSTED, result, "not sent"]
+        assert _notice(card) == f"Your GitHub sign-in has ended. {unsent}"
         assert SIGN_IN in card
         assert _shown(card, "Done") and not _shown(card, "Send to all 3") and not _shown(card, "Cancel")
     assert "in-bulk" not in out["html"]["in-list"]

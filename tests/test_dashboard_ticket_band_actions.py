@@ -50,10 +50,14 @@ def _held_snapshot(tmp_path: Path) -> dict:
     queue = lane.seed(run, time.time())
     lane.seed_held_qa(queue, run, time.time())
     config, job_states, poll_seconds, orch = dashboard_cli.load_config(None, "qa-lane")
-    return dashboard_cli.collect(
+    snapshot = dashboard_cli.collect(
         run / "orch.db", now=time.time(), evals_dir=run / "evals",
         refresh_seconds=config.refresh_seconds, job_states=job_states, poll_seconds=poll_seconds, orch=orch,
     )
+    held = next(row for row in snapshot["tickets"] if row["ticket_id"] == "7")
+    assert "".join(held["asked_head_parts"]) == lane.HELD_HEAD
+    held["asked_head_parts"] = [HEAD_SHA]
+    return snapshot
 
 
 def _run_band(
@@ -173,7 +177,7 @@ def test_request_changes_requires_words_and_posts_with_head(tmp_path: Path) -> N
 
 
 @needs_node
-def test_visual_qa_band_reads_qa_run_head_and_disables_on_head_changed(tmp_path: Path) -> None:
+def test_visual_qa_band_reads_qa_run_head_and_offers_the_new_one_on_head_changed(tmp_path: Path) -> None:
     snap = _held_snapshot(tmp_path)
     ticket = next(row for row in snap["tickets"] if row["ticket_id"] == "7")
     run_id = "".join(ticket["visual_qa"]["run"])
@@ -181,6 +185,7 @@ def test_visual_qa_band_reads_qa_run_head_and_disables_on_head_changed(tmp_path:
         ["click", {"cls": "tb-wait"}], ["settle", None], ["click", {"button": "Re-run QA"}], ["settle", None],
         ["click", {"button": "Merge OK"}], ["click", {"button": "Request changes…"}],
         ["click", {"button": "Re-run QA"}], ["settle", None],
+        ["click", {"button": f"Answer for {MOVED_SHA[:7]}"}], ["click", {"button": "Re-run QA"}], ["settle", None],
     ], api={
         "/api/session": {"status": 200, "body": {"signed_in": True, "login": "max", "csrf": "x", "qa_detail": True}},
         f"/api/qa/runs/{run_id}": {"status": 200, "body": {"run_id": run_id, "state": "reported",
@@ -190,12 +195,36 @@ def test_visual_qa_band_reads_qa_run_head_and_disables_on_head_changed(tmp_path:
                      {"status": 200, "body": {"url": "https://github.com/maxharris1/factory/pull/7#issuecomment-3"}}],
     })
     posts = [s for s in out["steps"] if "post" in s]
-    assert [p["path"] for p in posts] == ["/api/act"] and posts[0]["post"]["head"] == HEAD_SHA
+    assert [(p["path"], p["post"]["head"]) for p in posts] == [("/api/act", HEAD_SHA), ("/api/act", MOVED_SHA)]
     assert "/api/head" not in out["asks"]
     _, panel = _next_panel(out["html"]["storyview"])
-    assert "The head moved. Reload to see the new run." in panel
+    assert "Reload" not in panel and "Posted. The factory acts on its next poll" in panel
     for label in ("Merge OK", "Request changes…", "Re-run QA"):
         assert any(s.get("click") == {"button": label} and s.get("disabled") for s in out["steps"]), label
+
+
+@needs_node
+def test_a_push_while_words_are_typed_on_the_ticket_page_keeps_them(tmp_path: Path) -> None:
+    snap = _held_snapshot(tmp_path)
+    run_id = "".join(next(row for row in snap["tickets"] if row["ticket_id"] == "7")["visual_qa"]["run"])
+    send = ["click", {"button": "Send"}]
+    out = _run_band(tmp_path, snap, _query(HELD_ADDRESS), [
+        ["click", {"cls": "tb-wait"}], ["settle", None], ["click", {"button": "Request changes…"}],
+        ["type", {"target": {"cls": "tb-ask-box"}, "text": "Fix the footer."}], send, ["settle", None],
+        send, ["click", {"button": "Cancel"}], ["click", {"button": f"Answer for {MOVED_SHA[:7]}"}],
+        ["click", {"button": "Request changes…"}], send, ["settle", None],
+    ], api={
+        "/api/session": {"status": 200, "body": {"signed_in": True, "login": "max", "csrf": "x", "qa_detail": True}},
+        f"/api/qa/runs/{run_id}": {"status": 200, "body": {"run_id": run_id, "state": "reported",
+                                                           "head_parts": [HEAD_SHA[:20], HEAD_SHA[20:]]}},
+        "/api/act": [{"status": 409, "body": {"error": "head-changed", "head": MOVED_SHA}},
+                     {"status": 200, "body": {}}],
+    })
+    posts = [s["post"] for s in out["steps"] if "post" in s]
+    assert [(post["head"], post["words"]) for post in posts] == [(HEAD_SHA, "Fix the footer."),
+                                                                  (MOVED_SHA, "Fix the footer.")]
+    off = [s["click"]["button"] for s in out["steps"] if s.get("disabled")]
+    assert off == ["Send"], "Send waits for the new commit, and Cancel works"
 
 
 @needs_node
@@ -207,6 +236,7 @@ def test_only_an_explicit_qa_selection_changes_the_held_band_head(tmp_path: Path
     address = "#t=maxharris1%2Ffactory%237" + (f"&qa={active}" if explicit else "")
     out = _run_band(tmp_path, snap, address, [
         ["settle", None], ["click", {"cls": "tb-wait"}], ["settle", None],
+        *([["click", {"button": f"Answer for {MOVED_SHA[:7]}"}]] if explicit else []),
         ["click", {"attr": {"data-band-act": "rerun-qa"}}], ["settle", None],
     ], api={
         "/api/session": {"status": 200, "body": {"signed_in": True, "login": "max", "csrf": "x", "qa_detail": True}},
@@ -228,6 +258,7 @@ def test_non_qa_awaiting_ok_requires_review_after_head_changed(tmp_path: Path) -
             row.update({"wait": {"why": "awaiting-ok"}, "actions": ["ok", "close"]})
     out = _run_band(tmp_path, snap, _query(HELD_ADDRESS), [
         ["click", {"cls": "tb-wait"}], ["settle", None], ["click", {"button": "Merge OK"}], ["settle", None],
+        ["click", {"button": "Merge OK"}], ["click", {"button": f"Answer for {MOVED_SHA[:7]}"}],
         ["click", {"button": "Merge OK"}], ["settle", None],
     ], api={
         "/api/head": {"status": 200, "body": {"head": HEAD_SHA}},
@@ -237,6 +268,7 @@ def test_non_qa_awaiting_ok_requires_review_after_head_changed(tmp_path: Path) -
     posts = [s for s in out["steps"] if "post" in s]
     assert [p["path"] for p in posts] == ["/api/head", "/api/act", "/api/act"]
     assert [posts[1]["post"]["head"], posts[2]["post"]["head"]] == [HEAD_SHA, MOVED_SHA]
+    assert {"click": {"button": "Merge OK"}, "disabled": True} in out["steps"]
     _, panel = _next_panel(out["html"]["storyview"])
     assert f"Your answer is tied to head {MOVED_SHA[:12]}." in panel
     assert "Posted. The factory acts on its next poll" in panel
@@ -262,6 +294,24 @@ def test_session_ended_refusal_signs_out_and_leaves_only_the_sign_in_button(tmp_
     _, panel = _next_panel(out["html"]["storyview"])
     assert "Your GitHub sign-in has ended." in _text(panel)
     assert _controls(panel) == ["Sign in with GitHub"] and _row_whens(panel)
+
+
+@needs_node
+def test_a_head_read_github_refuses_twice_keeps_the_page_signed_in_and_offers_a_sign_in(tmp_path: Path) -> None:
+    snap = _with_factory_hold(_held_snapshot(tmp_path))
+    refused = {"status": 502, "body": {"error": "github", "github_status": 401}}
+    out = _run_band(tmp_path, snap, _query(HELD_ADDRESS),
+                    [["click", {"cls": "tb-wait"}], ["settle", None], ["poll", {}], ["settle", None],
+                     ["click", {"button": "Merge OK"}], ["click", {"button": "Close"}]],
+                    api={"/api/head": refused, "/api/label/state": refused})
+    _, panel = _next_panel(out["html"]["storyview"])
+    text = _text(panel)
+    assert "GitHub needs a new sign-in before you can answer from here." in text
+    assert "GitHub needs a new sign-in before the hold can be read." in text
+    assert "Sign in with GitHub" in text and "Nothing was posted" not in text and "then send" not in text
+    for label in ("Merge OK", "Close"):
+        assert {"click": {"button": label}, "disabled": True} in out["steps"]
+    assert out["asks"].count("/api/head") == out["asks"].count("/api/label/state") == 1
 
 
 @needs_node
