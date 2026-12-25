@@ -581,3 +581,103 @@ def test_old_database_gains_the_column(tmp_path: Path) -> None:
     with sqlite3.connect(path) as connection:
         columns = {row[1] for row in connection.execute("PRAGMA table_info(qa_runs)")}
     assert "evidence_dir" in columns
+
+
+def test_ticket_lower_indexes_serve_recycle_and_sweep_bucket_queries(tmp_path: Path) -> None:
+    from lib.dispatch.schema import StateSchema
+    from lib.qa_cloud import CLOSED_STATES, OPEN
+    from lib.queue import SQLiteJobQueue
+
+    db_path = tmp_path / "orch.db"
+    queue = SQLiteJobQueue(db_path, clock=lambda: NOW)
+    StateSchema(state_path=db_path, connect=queue.connect).initialize()
+
+    with queue.connect() as connection:
+        indexes = {
+            row[0]: row[1]
+            for row in connection.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND name IN (?, ?)",
+                ("idx_ticket_state_ticket_lower_repo", "idx_ticket_transitions_ticket_lower_repo"),
+            )
+        }
+        assert set(indexes) == {
+            "idx_ticket_state_ticket_lower_repo",
+            "idx_ticket_transitions_ticket_lower_repo",
+        }
+        closed = ", ".join(f"'{state}'" for state in CLOSED_STATES)
+        open_lanes = ", ".join(f"'{state}'" for state in OPEN)
+        sweep_plan = " | ".join(
+            row[3]
+            for row in connection.execute(
+                f"""
+                EXPLAIN QUERY PLAN
+                SELECT r.run_id, j.repo FROM qa_runs r JOIN jobs j ON j.id = r.job_id
+                WHERE r.repo = ? AND r.bucket_deleted_at IS NULL AND j.state NOT IN ('queued', 'running')
+                    AND NOT EXISTS (
+                        SELECT 1 FROM qa_lanes l WHERE l.run_id = r.run_id AND l.state IN ({open_lanes})
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM ticket_state s
+                        WHERE lower(s.repo) = r.repo AND s.ticket_id = r.ticket_id
+                            AND s.workflow_state IN ({closed})
+                    )
+                ORDER BY r.started_at, r.rowid LIMIT 5
+                """,
+                ("acme/app",),
+            )
+        )
+        assert "idx_ticket_state_ticket_lower_repo" in sweep_plan, sweep_plan
+
+        recycle_plan = " | ".join(
+            row[3]
+            for row in connection.execute(
+                f"""
+                EXPLAIN QUERY PLAN
+                SELECT r.run_id, r.evidence_dir, CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM ticket_state s
+                        WHERE lower(s.repo) = r.repo AND s.ticket_id = r.ticket_id
+                            AND s.workflow_state IN ({closed})
+                    ) AND (
+                        SELECT max(t.at) FROM ticket_transitions t
+                        WHERE lower(t.repo) = r.repo AND t.ticket_id = r.ticket_id
+                            AND t.to_state IN ({closed})
+                    ) <= :cutoff THEN 'expired'
+                    ELSE 'keep' END
+                FROM qa_runs r
+                WHERE r.repo = :repo AND r.evidence_dir IS NOT NULL
+                    AND r.state NOT IN ('queued', 'running')
+                ORDER BY r.started_at, r.rowid
+                """,
+                {"repo": "acme/app", "cutoff": NOW - 30 * DAY},
+            )
+        )
+        assert "idx_ticket_state_ticket_lower_repo" in recycle_plan, recycle_plan
+        assert "idx_ticket_transitions_ticket_lower_repo" in recycle_plan, recycle_plan
+
+
+def test_qa_worker_throttles_idle_recycle_until_interval_or_settle(tmp_path: Path) -> None:
+    from lib.qa_cloud import RECYCLE_INTERVAL_SECONDS, QaWorker
+    from lib.queue import SQLiteJobQueue
+
+    clock = [1000.0]
+    queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: clock[0])
+    worker = QaWorker(
+        queue=queue,
+        factory=lambda repo, ref: None,
+        base_commit=lambda repo, ref: "",
+        post=lambda repo, ticket, body: "",
+        runners={},
+        recycle_interval=RECYCLE_INTERVAL_SECONDS,
+    )
+    calls: list[float] = []
+    worker._recycle = lambda: calls.append(clock[0])  # type: ignore[method-assign]
+
+    worker._maybe_recycle()
+    assert calls == [1000.0]
+    clock[0] = 1000.0 + RECYCLE_INTERVAL_SECONDS - 1.0
+    worker._maybe_recycle()
+    assert calls == [1000.0]
+    clock[0] = 1000.0 + RECYCLE_INTERVAL_SECONDS
+    worker._maybe_recycle()
+    assert calls == [1000.0, 1000.0 + RECYCLE_INTERVAL_SECONDS]

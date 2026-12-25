@@ -148,6 +148,7 @@ CIRCUIT_THRESHOLD = 5
 CIRCUIT_BACKOFF_SECONDS = 3600
 BUCKET_BACKOFF_SECONDS = 900
 BUCKET_DELETES_PER_TICK = 20
+RECYCLE_INTERVAL_SECONDS = 300.0
 DEFAULT_MAX_CLOUD_LANES = 10
 LOCAL_DOCKER_RUNNER = "local-docker"
 CHECKOUT_STALL_SHADOW_ENV = "ORCH_QA_CHECKOUT_STALL_SHADOW"
@@ -1869,6 +1870,8 @@ class QaWorker:
     _skips_logged: set[tuple[str, str]] = field(default_factory=set)
     _no_linear_logged: set[str] = field(default_factory=set)
     _bucket_retry_at: dict[str, float] = field(default_factory=dict)
+    recycle_interval: float = 0.0
+    _next_recycle_at: float = field(default=float("-inf"), init=False, repr=False)
     _stop_retry_at: dict[str, float] = field(default_factory=dict, init=False, repr=False)
     environ: Mapping[str, str] = field(default_factory=lambda: os.environ, repr=False)
     _streams: dict[str, LaneStream] = field(default_factory=dict, repr=False)
@@ -2101,7 +2104,7 @@ class QaWorker:
 
     def tick(self) -> None:
         self._reconcile_terminal_telemetry()
-        self._recycle()
+        self._maybe_recycle()
         try:
             self._post_linear()
         except Exception as exc:
@@ -2143,9 +2146,18 @@ class QaWorker:
                 except Exception as exc:
                     self.log(f"qa run {job.id}: {type(exc).__name__}: {_redact_trial(str(exc))}")
         finally:
+            self._next_recycle_at = float("-inf")
             with self._closing_lock:
                 for lane in closing:
                     self._closing.pop(lane, None)
+
+    def _maybe_recycle(self) -> None:
+        if self.recycle_interval > 0:
+            now = self.queue.now()
+            if now < self._next_recycle_at:
+                return
+            self._next_recycle_at = now + self.recycle_interval
+        self._recycle()
 
     def _recycle(self) -> None:
         for repo, entry in self.evidence.items():
