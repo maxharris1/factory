@@ -57,6 +57,8 @@ class T4Mixin:
             return True, "rejected-unregistered-verdict"
         if registration is Registration.PENDING:
             return False, "verdict-awaiting-registration"
+        if self._wrote_reviewed_head(ticket, comment):
+            return True, "rejected-approve-writer"
         current_head = ticket.current_head
         if current_head is None:
             return False, "pr-head-unavailable"
@@ -233,6 +235,8 @@ class T4Mixin:
         if rejected is not None:
             return rejected
         assert job is not None
+        if self._wrote_reviewed_head(ticket, comment):
+            return True, "rejected-approve-writer"
         refusal = self._approve_refusal(comment, fields)
         if refusal is not None:
             return True, refusal.outcome
