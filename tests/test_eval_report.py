@@ -32,7 +32,7 @@ from lib.schema import AUT0_REPO
 from lib.factory_md import load_factory_md
 from lib.handoff import STATES, parse_comment
 from lib.orch_yml import load_orch_yml
-from tests.cli_support import run_orch
+from tests.cli_support import run_orch as run
 
 ROOT = Path(__file__).resolve().parents[1]
 WEEK = ROOT / "tests" / "fixtures" / "eval" / "week"
@@ -484,7 +484,7 @@ def test_any_directory_can_be_the_weekly_input(tmp_path: Path) -> None:
 
 
 def test_cli_week_window_flags() -> None:
-    result = run_orch(
+    result = run(
         [
             "eval-report",
             "--input",
@@ -713,7 +713,7 @@ def test_torn_log_lines_are_skipped_and_counted(tmp_path: Path) -> None:
             row("09:00:09", "end"),
         ),
     )
-    result = run_orch(["eval-report", "--input", str(tmp_path)])
+    result = run(["eval-report", "--input", str(tmp_path)])
     assert result.returncode == 0, result.stderr
     assert "runs: 1\nskipped dispatcher.log lines: 3\n" in result.stdout
     assert "wasted agent wakes\ncount: 1\n" in result.stdout
@@ -723,7 +723,7 @@ def test_torn_log_lines_are_skipped_and_counted(tmp_path: Path) -> None:
         "dispatcher.log:5: bad timestamp; line skipped",
         "dispatcher.log:6: bad timestamp; line skipped",
     ]
-    report = json.loads(run_orch(["eval-report", "--input", str(tmp_path), "--json"]).stdout)
+    report = json.loads(run(["eval-report", "--input", str(tmp_path), "--json"]).stdout)
     assert report["skipped_lines"] == 3
 
 
@@ -818,7 +818,7 @@ def test_impossible_date_is_bad_timestamp(
             path.read_text(encoding="utf-8").replace("2026-11-03", "2026-02-30"),
             encoding="utf-8",
         )
-    result = run_orch(["eval-report", "--input", str(root), *args])
+    result = run(["eval-report", "--input", str(root), *args])
     assert result.returncode == 1
     assert "bad timestamp '2026-02-30T" in result.stderr
     assert result.stdout == ""
@@ -834,7 +834,7 @@ def test_impossible_log_date_is_a_skipped_line(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    result = run_orch(["eval-report", "--input", str(root)])
+    result = run(["eval-report", "--input", str(root)])
     assert result.returncode == 0, result.stderr
     assert "skipped dispatcher.log lines: 1\n" in result.stdout
     assert "bad timestamp '2026-02-30T15:00:00Z'; line skipped" in result.stderr
@@ -949,7 +949,7 @@ def test_cli_refuses_a_bad_comment(tmp_path: Path) -> None:
         "2026-11-03T15:00:00Z repo=maxharris1/Cleffy ticket=1 comment path=comments/bad.txt\n",
         {"comments/bad.txt": "nope\n"},
     )
-    result = run_orch(["eval-report", "--input", str(tmp_path)])
+    result = run(["eval-report", "--input", str(tmp_path)])
     assert result.returncode == 1
     assert "not an orch:v1 header" in result.stderr
     assert result.stdout == ""
@@ -966,7 +966,7 @@ def test_unknown_model_warns_and_still_reports(tmp_path: Path) -> None:
         "2026-11-03T15:00:00Z repo=maxharris1/Cleffy ticket=1 end\n",
         factory=factory,
     )
-    result = run_orch(["eval-report", "--input", str(tmp_path)])
+    result = run(["eval-report", "--input", str(tmp_path)])
     assert result.returncode == 0, result.stderr
     assert "warning: unknown model name 'not-a-real-model'" in result.stderr
     assert "runs: 1\n" in result.stdout
@@ -996,7 +996,7 @@ def test_report_does_not_write_or_read_a_dotenv(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("command", ["correct", "reflect", "maintain", "blinded-eval"])
 def test_retired_self_improvement_commands_are_rejected(command: str) -> None:
-    result = run_orch([command])
+    result = run([command])
     assert result.returncode == 2
     assert f"unknown command: {command}" in result.stderr
     text = render(build_report(WEEK).report)
