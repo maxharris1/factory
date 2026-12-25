@@ -172,6 +172,7 @@ from lib.github_app_token import TOKEN_VARIABLES
 from lib.handoff_marker import MARKER_LINE_LIMIT, MARKER_PREFIX, MARKER_SEARCH_LINES, RUNNER_LOG_PREFIX
 from lib.harness_env import CPU_CAP, NEVER_INDEX, shared_cache_sh
 from lib.oom import raise_sh
+from lib.outbound import GUARD_MARK
 from lib.ssh_mux import Multiplexer
 
 SSH_BINARY = "ssh"
@@ -678,6 +679,18 @@ def _cap_cpus(tag: str, cap: int) -> str:
     )
 
 
+def _guard_sh(guard: str) -> str:
+    folder = shlex.quote(guard)
+    return (
+        f"if ! [ -e {folder}/{GUARD_MARK} ]; then echo 'orch: outbound guard: not on this device' >&2; "
+        "elif ! python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; then "
+        "echo 'orch: outbound guard: no python3 to run it' >&2; "
+        f"else PATH={folder}:$PATH; export PATH; "
+        f"[ ! -e .git ] || {folder}/install-hook . || "
+        "echo 'orch: outbound guard: no pre-push hook in the checkout' >&2; fi; "
+    )
+
+
 def start_script(
     target: RemoteTarget,
     command: Sequence[str],
@@ -692,6 +705,7 @@ def start_script(
     cpu_cap: int = CPU_CAP,
     secret_env: tuple[str, str] | None = None,
     runner: Sequence[str] = (),
+    outbound_guard: str | None = None,
 ) -> str:
     """The remote script that runs command as the job's tagged worker.
 
@@ -711,6 +725,9 @@ def start_script(
     A runner's words, when given, go before the command at exec; its program
     must be found too before the start is recorded as launched. The runner
     alone gets the login HOME, from before env applied, in LOGIN_HOME_ENV.
+    outbound_guard names the deployed checkout's bin/guard: it goes first on PATH and its
+    hook into the job's checkout (lib/outbound.py). A start that finds none there
+    says so on stderr and runs without.
     """
     tag = target.require_tag()
     if not command:
@@ -771,6 +788,7 @@ def start_script(
         + f"unset {' '.join(dropped)} || exit {START_REFUSED}; "
         + f'export "${{@:1:{count}}}" || exit {START_REFUSED}; '
         + shared_cache_sh()
+        + ("" if outbound_guard is None else _guard_sh(outbound_guard))
         + f'mkdir -m 700 -p -- "${{TMPDIR%/*}}" "$TMPDIR" || exit {START_REFUSED}; '
         + f'set -- "${{@:{count + 1}}}" "${{@:1:{count}}}"; '
         + (_GUARD_DIRS if guarded_dirs else "")

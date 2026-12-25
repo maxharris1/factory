@@ -386,3 +386,9 @@ fast-forward ancestry, `handoff.md` head matching, and
 pinning PR Artifacts to the exact pushed commit SHA; UI `build`/`fix` `kind=ready`
 jobs require self-verification proof, while broken app environments fail cleanly
 via `kind=stuck` without a code bundle ([bundle tests](../tests/test_cloud_bundle.py)).
+
+A box or device job finds `bin/guard` first on its PATH. Its `gh` and its
+pre-push hook [refuse text that reads as a secret](../lib/outbound.py) before it
+is sent, and what the control process posts to GitHub or Linear has such text
+masked ([outbound tests](../tests/test_outbound.py)). It stops a slip, not a
+program that calls the API itself.

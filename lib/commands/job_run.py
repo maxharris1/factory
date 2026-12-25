@@ -23,6 +23,7 @@ from lib import (
     job_run,
     job_token,
     oom,
+    outbound,
     placed_run,
     skill_preflight,
     steer_control,
@@ -569,6 +570,10 @@ def _job_run_command(argv: list[str]) -> int:
         # Not sent to a remote device: it would be on the ssh command line.
         environment[job_token.PROOF_ENV] = proof
     factory_root = skill_preflight.checkout_root(placed.device, owner, ROOT)
+    guard = None if placed.remote else outbound.guard_dir(factory_root) or outbound.guard_dir(str(ROOT))
+    if guard is not None:
+        environment[outbound.PYTHON_ENV] = sys.executable
+        environment["PATH"] = f"{guard}{os.pathsep}{environment.get('PATH', os.defpath)}"
     try:
         command = routing_argv_for_detail(command, harness=owner, detail=detail)
     except RoutingError as exc:
@@ -716,6 +721,8 @@ def _job_run_command(argv: list[str]) -> int:
             )
             checkout.append(made)
             environment["ORCH_JOB_WORKTREE"] = str(made.path)
+            if guard is not None:
+                outbound.install_hook(guard, made.path, log)
             if session is not None:
                 session.summary.checkout_root = made.path
             log(f"job worktree {made.path}")
@@ -807,6 +814,7 @@ def _job_run_command(argv: list[str]) -> int:
                     budget=budget,
                     secret_env=secret_binding,
                     steer=session is not None,
+                    guard=None if factory_root is None else f"{factory_root}/{outbound.GUARD_DIR}",
                 ),
                 beat=beat,
                 interval=interval,
