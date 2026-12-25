@@ -265,7 +265,7 @@ for a Linear project, 409 not-github for any other tracker). `hold` and
 named in status.json's `tickets` (404 not-in-snapshot; 409 linear-ticket for a
 Linear ticket or project, 409 not-github otherwise; 409 no-hold-rule without
 `projects[].hold`; 403 not-hold-approver unless the signed-in login matches
-`hold.approver_hash` casefolded). A Linear key ref is 400 linear-ref. Labels are
+`hold.approver_hash`, or one of `hold.approver_hashes`, casefolded). A Linear key ref is 400 linear-ref. Labels are
 matched by their 16-hex sha256 `label_hash` (exact for `ready`, casefolded for
 `urgent`, `hold`, `release`) across all repo label pages, and the hold approver
 by its 16-hex casefolded sha256 `approver_hash`, so values shown redacted in
@@ -3051,7 +3051,7 @@ class HoldRule(NamedTuple):
     repo: str
     label: str
     digest: str
-    approver_digest: str
+    approver_digests: frozenset[str]
 
 
 class LabelPlan(NamedTuple):
@@ -3098,7 +3098,13 @@ def hold_rule(status: dict, repo: str) -> HoldRule:
         and isinstance(hold.get("approver_hash"), str)
         and SHORT_HASH.fullmatch(hold["approver_hash"])
     ):
-        return HoldRule(row["repo"], hold["label"], hold["label_hash"], hold["approver_hash"])
+        several = hold.get("approver_hashes", [])
+        if isinstance(several, list) and all(
+            isinstance(item, str) and SHORT_HASH.fullmatch(item) for item in several
+        ):
+            return HoldRule(
+                row["repo"], hold["label"], hold["label_hash"], frozenset({hold["approver_hash"], *several})
+            )
     raise ApiError(409, "no-hold-rule")
 
 
@@ -3162,7 +3168,8 @@ def resolve_hold(
     hold = hold_rule(status, repo)
     if entry is not None:
         entry["label"] = hold.label
-    if not hmac.compare_digest(short_digest(login.casefold()), hold.approver_digest):
+    signed_in = short_digest(login.casefold())
+    if not any(hmac.compare_digest(signed_in, digest) for digest in hold.approver_digests):
         raise ApiError(403, "not-hold-approver")
     return LabelPlan(hold.repo, number, hold.label, hold.digest, exact=False, kind="pull", add=add)
 

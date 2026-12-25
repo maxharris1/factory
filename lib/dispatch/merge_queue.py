@@ -1530,7 +1530,7 @@ class MergeQueueMixin:
             return True
         hold = ticket.factory.hold if ticket.factory.configured_hold_applies else None
         return self.holds.may_approve(login) and (
-            hold is None or login.casefold() == hold.approver.casefold()
+            hold is None or login.casefold() in {name.casefold() for name in self.holds.hold_approvers(hold)}
         )
 
     def _drafted_by(self, ticket: TrackedTicket, login: str) -> DraftEvent | None:
@@ -1693,8 +1693,8 @@ class MergeQueueMixin:
             and (self.holds.may_approve(item.author) if after is None else after in self._trusted_bots(item))
         ]
         approvers = (
-            {self._queue_hold_config(ticket).approver}
-            if ticket.factory.configured_hold_applies
+            self.holds.hold_approvers(ticket.factory.hold)
+            if ticket.factory.configured_hold_applies and ticket.factory.hold is not None
             else {item.author for item in answers}
         )
         ok_at = _approver_ok(answers, approvers, lambda named: self._approval_covers(ticket, named, head))
@@ -1754,7 +1754,7 @@ class MergeQueueMixin:
         if ticket.factory.configured_hold_applies:
             hold = ticket.factory.hold
             assert hold is not None
-            return hold
+            return self.holds.addressed(hold)
         if ticket.factory.ship.startswith("after:"):
             return HoldConfig(approver=ticket.factory.ship.removeprefix("after:"))
         candidates = (

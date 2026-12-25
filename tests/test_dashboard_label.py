@@ -786,6 +786,30 @@ def _real_hold_snapshot(tmp_path: Path, approver: str, label_name: str = HOLD) -
 
 
 @pytest.mark.parametrize(
+    ("others", "status"),
+    [(["maxharris1", "alice"], 201), (["bob", "alice"], 403), ("maxharris1", 409), (["not-a-hash"], 409)],
+)
+def test_the_hold_button_accepts_every_login_that_may_clear_the_hold(
+    serve_actions, fake_github: FakeGitHub, actions_site: Path, audit: Path, monkeypatch, others, status: int,
+) -> None:
+    hashes = [
+        login if login == "not-a-hash" else hashlib.sha256(login.encode()).hexdigest()[:16] for login in others
+    ] if isinstance(others, list) else others
+    snapshot = {**LABEL_SNAPSHOT, "projects": [{
+        "repo": REPO, "tracker": "github", "ready": None,
+        "hold": {**hold_spec(approver="alice"), "approver_hashes": hashes},
+    }]}
+    (actions_site / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    monkeypatch.setattr(server_module, "clock", lambda: WINTER)
+    fake_github.repo_labels = {REPO: {HOLD}}
+    fake_github.issues = {(REPO, 34): open_issue(pull=True)}
+    client = serve_actions(audit=audit)
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+
+    assert label(client, f"{REPO}#34", op="hold")[0] == status
+
+
+@pytest.mark.parametrize(
     "factory_approver",
     [REDACTED_APPROVER, "Alex-Platform-Engineering-Team-2019"],
     ids=["exact", "mixed-case"],

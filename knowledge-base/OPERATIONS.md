@@ -25,9 +25,20 @@ authors. While it is unset no Linear go lifts a cap, and `orch check-config` war
 An ordinary go needs only trust for `grok-bot`. So do abandoning a ticket and
 answering an unmeetable criterion, and starting a ticket needs only a login the
 project's `intake.trusted` allows. `ship: after:<approver>` names its own approver:
-the ok must come from a login that `trusted_logins` maps to that name. The
-[approver rule tests](../tests/test_approver_rule.py) drive the dispatcher through
-each case.
+the ok must come from a login that `trusted_logins` maps to that name.
+
+A held PR's ok must also come from a login the project's `factory.md` lists:
+`hold.approver`, or one of `hold.approvers` when several Factories share the repo.
+Each Factory accepts only the listed logins its own `orch.yml` trusts, and
+`orch check-config` refuses a file that lists none of them; a listed login it does
+not trust approves nothing there and is a warning. The held PR asks the first listed
+login that counts. Without `approver_logins`, a login that `hold.approvers` adds and
+that carries a harness bot in `trusted_logins` does not count. The list is read from
+the base branch, never from the PR, and a change to it is a change to a trust section.
+Add `approvers` only after every Factory on the repo runs a version that knows it: an
+older one accepts `approver` alone. The [list tests](../tests/test_hold_approvers.py)
+cover each case, and the [approver rule tests](../tests/test_approver_rule.py) drive the dispatcher through
+the rest.
 
 At each start a waiter asks the operating system whether its account can read
 `hosts.yml` in `approver_gh_config_dir`, or, with that unset, in the profile `gh`
