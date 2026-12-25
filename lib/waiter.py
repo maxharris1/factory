@@ -167,6 +167,7 @@ from lib.handoff_check import (
     gh_reader,
     ready_at,
     retrying,
+    turned_down,
 )
 from lib.handoff_check import problems as handoff_problems
 from lib.handoff_marker import handoff_marker
@@ -1655,6 +1656,7 @@ class Waiter:
                 if row is None or row["state"] != "running":
                     return None
                 job = job_from_row(row, connection)
+                rejected = turned_down(connection, job, comment_id)
             config, findings = load_orch_yml(self.orch_yml, allow_placeholders=True)
             errors = [item.message for item in findings if item.severity == "error"]
             if config is None or errors:
@@ -1662,6 +1664,8 @@ class Waiter:
             expected = expected_for(job, self.bot)
             read = retrying(gh_reader(), lambda line: self.log(f"job {job_id}: {line}"))
             found = handoff_problems(expected, comment_id, read, config.trusted_logins)
+            if rejected is not None:
+                found.append(rejected)
             if not found:
                 return self._refused_by_head_checks(job_id, comment_id, proof, config, expected, read)
             detail = "; ".join(found)

@@ -46,10 +46,11 @@ clone and no cache.
   before any write.
 - stable_patch_id: GET pulls/<n> for base.ref, then compare/<base>...<head>
   as a diff (the three-dot form diffs head against its merge base, so it
-  is the PR's own diff), piped to `git patch-id --stable`. It raises, so
+  is the PR's own diff), piped to `git patch-id --verbatim`. It raises, so
   T4 queues a re-review, on any gh error, an empty diff, a diff naming a
   binary file (GitHub's diff omits binary content, so two heads differing
-  only there would match), or a git failure or timeout.
+  only there would match), a diff that is not UTF-8 (decoding replaced the
+  bytes), or a git failure or timeout.
 - file_repo_issue and comment_once (issue #259): GET issues?state=all&since=
   (the row's time less an hour, for clock skew) or the PR's comments, and
   return the earlier write when a body carries the marker line; only then
@@ -212,6 +213,10 @@ class GitHubAdapterError(ShipError, HttpAdapterError):
         self.rate_limited = rate_limited
 
 
+class PullFilesDisagree(GitHubAdapterError):
+    """GitHub answered, but its file list is not the PR's whole list."""
+
+
 class NotFastForwardError(GitHubAdapterError):
     pass
 
@@ -285,10 +290,11 @@ def _kill_group(process: subprocess.Popen[bytes]) -> None:
 
 
 def git_patch_id(diff: str, timeout: float) -> str:
-    """`git patch-id --stable` of diff. It needs no repository."""
+    """`git patch-id --verbatim` of diff: stable, and whitespace counts, since
+    indentation can change what the code does. It needs no repository."""
     try:
         completed = subprocess.run(
-            ["git", "patch-id", "--stable"],
+            ["git", "patch-id", "--verbatim"],
             input=diff,
             capture_output=True,
             text=True,
@@ -358,6 +364,8 @@ class GitHubReviewActions:
             raise GitHubAdapterError("the PR diff is empty")
         if _BINARY_DIFF.search(diff):
             raise GitHubAdapterError("the PR diff names a binary file")
+        if "\ufffd" in diff:
+            raise GitHubAdapterError("the PR diff is not UTF-8")
         return git_patch_id(diff, self.timeout_seconds)
 
     def is_merged(self, ticket: TrackedTicket, head: str) -> bool:
@@ -959,11 +967,21 @@ class GitHubReviewActions:
         pull = _object(self._json(f"{_repo_path(repo)}/pulls/{_number(number)}"))
         return _sha(_object(pull.get("head")).get("sha"), "pull request head")
 
-    def pull_files(self, repo: str, number: str) -> tuple[str, ...]:
+    def pull_files(self, repo: str, number: str, listed_count: object) -> tuple[str, ...]:
         """Every path the PR's diff against base touches, all pages, with a
-        rename's old path too (issue #86 hold paths). GitHub lists at most
-        3000 files; a PR at that limit is refused rather than read short."""
-        return self._pull_file_paths(repo, number, expected_count=None)
+        rename's old path too (issue #86 hold paths). listed_count is the PR's
+        own changed_files; a list that disagrees with it is refused. GitHub
+        lists at most 3000 files; a PR at that limit is refused rather than
+        read short."""
+        files, paths = self._pull_file_paths(repo, number, use_cache=True)
+        if files >= PULL_FILES_LIMIT:
+            raise PullFilesDisagree("pull request lists 3000 or more files")
+        if type(listed_count) is int and files != listed_count:
+            raise PullFilesDisagree(
+                "pull request file list disagrees with its changed_files",
+                safe_detail=f"pull request lists {files} files but reports {listed_count} changed",
+            )
+        return paths
 
     def merged_pull_files(
         self, repo: str, number: str, head: str, observed_count: int | None
@@ -974,13 +992,16 @@ class GitHubReviewActions:
         count = pull.get("changed_files")
         if type(count) is not int or count < 0 or (observed_count is not None and count != observed_count):
             raise GitHubAdapterError("merged pull request file count was not confirmed")
-        return self._pull_file_paths(repo, number, expected_count=count)
+        files, paths = self._pull_file_paths(repo, number, use_cache=False)
+        if files != count:
+            raise GitHubAdapterError("merged pull request file list is incomplete")
+        return paths
 
-    def _pull_file_paths(self, repo: str, number: str, expected_count: int | None) -> tuple[str, ...]:
+    def _pull_file_paths(self, repo: str, number: str, *, use_cache: bool) -> tuple[int, tuple[str, ...]]:
         endpoint = f"{_repo_path(repo)}/pulls/{_number(number)}/files?per_page=100"
         paths: set[str] = set()
         previous_paths: set[str] = set()
-        for page in self._pages(endpoint, use_cache=expected_count is None):
+        for page in self._pages(endpoint, use_cache=use_cache):
             if not isinstance(page, list):
                 raise GitHubAdapterError("pull request files page is not a list")
             for item in page:
@@ -994,11 +1015,7 @@ class GitHubReviewActions:
                     if not isinstance(previous, str) or not previous:
                         raise GitHubAdapterError("pull request file has no previous_filename")
                     previous_paths.add(previous)
-        if expected_count is None and len(paths) >= PULL_FILES_LIMIT:
-            raise GitHubAdapterError("pull request lists 3000 or more files")
-        if expected_count is not None and len(paths) != expected_count:
-            raise GitHubAdapterError("merged pull request file list is incomplete")
-        return tuple(sorted(paths | previous_paths))
+        return len(paths), tuple(sorted(paths | previous_paths))
 
     def label_events(self, repo: str, number: str) -> tuple[LabelEvent, ...]:
         """The PR's labeled and unlabeled events, all pages (issue #86)."""

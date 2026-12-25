@@ -21,6 +21,7 @@ from lib.qa_runners import (
     AgentStatus,
     Lane,
     Launched,
+    LaunchFailed,
     RunnerOutage,
     UsageLimit,
     uncertain_submission,
@@ -79,12 +80,14 @@ class _MemoryStorage:
 class _FakeRunner:
     def __init__(self) -> None:
         self.launched: list[Lane] = []
+        self.launch_attempts: int = 0
         self.statuses: dict[str, AgentStatus] = {}
         self.stopped: list[str] = []
         self.raise_on_launch: Exception | None = None
         self.recovered: Launched | None = None
 
     def launch(self, lane: Lane) -> Launched:
+        self.launch_attempts += 1
         if self.raise_on_launch is not None:
             raise self.raise_on_launch
         self.launched.append(lane)
@@ -848,3 +851,304 @@ def test_commands_cloud_dev_lookup_storage_and_tracker_poster() -> None:
     )
     assert poster.post_comment(lin_job, "plan body", marker="<!-- m2 -->") == "lin-999"
     assert lin_calls == [("uuid-AUT-42", "plan body\n\n<!-- m2 -->\n")]
+
+
+def test_pr_head_sha_launches_from_trusted_base_branch_with_commits(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    now = [100.0]
+    queue = SQLiteJobQueue(db, clock=lambda: now[0])
+    storage = _MemoryStorage()
+    runner = _FakeRunner()
+    poster = _FakePoster()
+    publisher = _FakePublisher()
+    pr_sha = "1be923bb1444f5f1a99ffcb58183848c1c5ec195"
+
+    job = queue.enqueue(
+        JobRequest(
+            repo="maxharris1/factory",
+            ticket_id="7605",
+            action="build",
+            recipient="claude",
+            source_comment_id="c-7607",
+            timeout_seconds=1800,
+            head=pr_sha,
+            detail=json.dumps(
+                {
+                    "action": "build",
+                    "pr_number": 7607,
+                    "gitBranchName": "factory/issue-7605",
+                    "brief_text": "Touches: lib/queue.py\nImplement change.",
+                    "venue": {"venue": "cloud", "reason": "ticket-override-cloud"},
+                }
+            ),
+        ),
+        dedupe_key="cld-pr-sha-1",
+    )
+
+    worker = cloud_dev.CloudJobWorker(
+        queue,
+        storage=storage,
+        runners={"claude-cloud": runner},
+        repo_context=lambda _r: cloud_dev.CloudRepoContext(
+            factory=_factory(), visibility="public", tracker="github"
+        ),
+        poster=poster,
+        publisher_for=lambda _t: publisher,
+        supported_actions=("plan", "build", "fix"),
+        clock=lambda: now[0],
+    )
+    tick = worker.tick()
+    assert tick.launched == (job.id,)
+    assert len(runner.launched) == 1
+    lane = runner.launched[0]
+    # Must launch from trusted base_branch ("main"), NOT a per-commit untrusted directory!
+    assert lane.base_ref == "main"
+    assert lane.commits == (pr_sha,)
+    assert f"git cat-file -e '{pr_sha}^{{commit}}' 2>/dev/null || git fetch --no-tags origin {pr_sha}" in lane.brief
+    assert f"git checkout -B factory/issue-7605 {pr_sha}" in lane.brief
+    assert 'BASE_SHA="$(git rev-parse HEAD)"' in lane.brief
+
+    with queue.connect() as conn:
+        row = conn.execute("SELECT base_ref FROM cloud_dev_runs WHERE job_id = ?", (job.id,)).fetchone()
+    assert row is not None and row["base_ref"] == "main"
+
+    # Crash recovery for a launching row also supplies base_ref="main" and commits=(pr_sha,).
+    recovered_lanes: list[Lane] = []
+    runner.statuses["rec-1"] = "running"
+    runner.recover = lambda l: (recovered_lanes.append(l) or Launched(agent_id="rec-1", url="https://claude.ai/code/rec-1"))  # type: ignore[method-assign]
+    with queue.connect() as conn:
+        conn.execute("UPDATE cloud_dev_runs SET state = 'launching', agent_id = '' WHERE job_id = ?", (job.id,))
+        conn.commit()
+    now[0] = 120.0
+    worker.tick()
+    assert len(recovered_lanes) == 1
+    assert recovered_lanes[0].base_ref == "main"
+    assert recovered_lanes[0].commits == (pr_sha,)
+
+    # Uppercase 40-char SHA normalizes to lowercase in Lane.commits and brief, still using base_ref="main".
+    upper_sha = pr_sha.upper()
+    job_upper = queue.enqueue(
+        JobRequest(
+            repo="maxharris1/factory",
+            ticket_id="7605",
+            action="build",
+            recipient="claude",
+            source_comment_id="c-7607-upper",
+            timeout_seconds=1800,
+            head=upper_sha,
+            detail=json.dumps(
+                {
+                    "action": "build",
+                    "pr_number": 7607,
+                    "gitBranchName": "factory/issue-7605",
+                    "brief_text": "Touches: lib/queue.py\nImplement change.",
+                    "venue": {"venue": "cloud", "reason": "ticket-override-cloud"},
+                }
+            ),
+        ),
+        dedupe_key="cld-pr-sha-upper",
+    )
+    # Non-base branch start_head also launches from trusted base_branch ("main") with commits=(),
+    # while the brief fetches and checks out origin/<start_head>.
+    job_branch = queue.enqueue(
+        JobRequest(
+            repo="maxharris1/factory",
+            ticket_id="7606",
+            action="build",
+            recipient="claude",
+            source_comment_id="c-7606-branch",
+            timeout_seconds=1800,
+            head=None,
+            detail=json.dumps(
+                {
+                    "action": "build",
+                    "start_head": "feat/custom",
+                    "gitBranchName": "factory/issue-7606",
+                    "brief_text": "Touches: lib/queue.py\nImplement change.",
+                    "venue": {"venue": "cloud", "reason": "ticket-override-cloud"},
+                }
+            ),
+        ),
+        dedupe_key="cld-pr-branch",
+    )
+    now[0] = 130.0
+    tick_more = worker.tick()
+    assert set(tick_more.launched) == {job_upper.id, job_branch.id}
+    lanes_by_branch = {
+        ("upper" if pr_sha in ln.brief else "branch"): ln for ln in runner.launched[1:]
+    }
+    assert lanes_by_branch["upper"].base_ref == "main"
+    assert lanes_by_branch["upper"].commits == (pr_sha,)
+    assert f"git cat-file -e '{pr_sha}^{{commit}}' 2>/dev/null || git fetch --no-tags origin {pr_sha}" in lanes_by_branch["upper"].brief
+    assert lanes_by_branch["branch"].base_ref == "main"
+    assert lanes_by_branch["branch"].commits == ()
+    assert "git fetch --no-tags origin +feat/custom:refs/remotes/origin/feat/custom 2>/dev/null || true" in lanes_by_branch["branch"].brief
+    assert "git checkout -B factory/issue-7606 refs/remotes/origin/feat/custom --" in lanes_by_branch["branch"].brief
+
+
+def test_runner_preference_and_same_tick_failover_past_disabled_cursor_cloud(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    now = [100.0]
+    queue = SQLiteJobQueue(db, clock=lambda: now[0])
+    storage = _MemoryStorage()
+    cursor_runner = _FakeRunner()
+    claude_runner = _FakeRunner()
+    poster = _FakePoster()
+    publisher = _FakePublisher()
+
+    base_factory = _factory()
+    assert base_factory.qa is not None
+    # Exact factory.md runner order: cursor-cloud first, claude-cloud second.
+    multi_factory = FactoryConfig(
+        **{
+            **base_factory.__dict__,
+            "qa": QaConfig(
+                **{
+                    **base_factory.qa.__dict__,
+                    "runners": (
+                        QaRunner(name="cursor-cloud", environment="factory-qa"),
+                        QaRunner(name="claude-cloud", environment="factory-qa"),
+                    ),
+                }
+            ),
+        }
+    )
+
+    worker = cloud_dev.CloudJobWorker(
+        queue,
+        storage=storage,
+        runners={"cursor-cloud": cursor_runner, "claude-cloud": claude_runner},
+        repo_context=lambda _r: cloud_dev.CloudRepoContext(
+            factory=multi_factory, visibility="public", tracker="github"
+        ),
+        poster=poster,
+        publisher_for=lambda _t: publisher,
+        supported_actions=("plan", "build", "fix"),
+        max_concurrent=10,
+        clock=lambda: now[0],
+    )
+
+    # 1. recipient="claude" prefers claude-cloud directly without touching cursor-cloud.
+    cursor_runner.raise_on_launch = RunnerOutage("metered API disabled")
+    j_claude = queue.enqueue(
+        JobRequest(
+            repo="maxharris1/factory",
+            ticket_id="7605",
+            action="build",
+            recipient="claude",
+            source_comment_id="c-1",
+            timeout_seconds=1800,
+            detail=json.dumps({"action": "build", "venue": {"venue": "cloud", "reason": "ticket-override-cloud"}}),
+        ),
+        dedupe_key="pref-claude",
+    )
+    t1 = worker.tick()
+    assert t1.launched == (j_claude.id,)
+    assert claude_runner.launch_attempts == 1
+    assert cursor_runner.launch_attempts == 0
+    with queue.connect() as conn:
+        backoff_row = conn.execute(
+            "SELECT * FROM cloud_dev_backoff WHERE runner = 'cursor-cloud'"
+        ).fetchone()
+    assert backoff_row is None
+
+    # 2. recipient="codex" tries cursor-cloud first, hits pre-submission RunnerOutage, backs it off,
+    #    and fails over to claude-cloud IN THE SAME TICK without releasing/failing the job.
+    j_codex = queue.enqueue(
+        JobRequest(
+            repo="maxharris1/factory",
+            ticket_id="7606",
+            action="build",
+            recipient="codex",
+            source_comment_id="c-2",
+            timeout_seconds=1800,
+            detail=json.dumps({"action": "build", "venue": {"venue": "cloud", "reason": "ticket-override-cloud"}}),
+        ),
+        dedupe_key="failover-codex",
+    )
+    t2 = worker.tick()
+    assert t2.launched == (j_codex.id,)
+    assert t2.released == ()
+    assert t2.failed == ()
+    assert cursor_runner.launch_attempts == 1
+    assert claude_runner.launch_attempts == 2
+
+    # 3. After backoff expires, LaunchFailed fails CLOSED without falling over to claude-cloud
+    #    (preventing duplicate launches if a session was created before the failure).
+    now[0] = 400.0
+    cursor_runner.raise_on_launch = LaunchFailed("NO_REPLY after submit")
+    j_cursor = queue.enqueue(
+        JobRequest(
+            repo="maxharris1/factory",
+            ticket_id="7608",
+            action="build",
+            recipient="cursor",
+            source_comment_id="c-3",
+            timeout_seconds=1800,
+            detail=json.dumps({"action": "build", "venue": {"venue": "cloud", "reason": "ticket-override-cloud"}}),
+        ),
+        dedupe_key="fail-closed-launch-failed",
+    )
+    t3 = worker.tick()
+    assert t3.launched == ()
+    assert t3.failed == (j_cursor.id,)
+    assert cursor_runner.launch_attempts == 2
+    assert claude_runner.launch_attempts == 2
+
+    # 4. When all runners raise UsageLimit / pre-submission RunnerOutage, the job is released
+    #    back to queued cleanly with no orphan cloud_dev_runs row left behind.
+    now[0] = 700.0
+    cursor_runner.raise_on_launch = RunnerOutage("metered API disabled")
+    claude_runner.raise_on_launch = UsageLimit("quota reached")
+    j_all_out = queue.enqueue(
+        JobRequest(
+            repo="maxharris1/factory",
+            ticket_id="7610",
+            action="build",
+            recipient="codex",
+            source_comment_id="c-4",
+            timeout_seconds=1800,
+            detail=json.dumps({"action": "build", "venue": {"venue": "cloud", "reason": "ticket-override-cloud"}}),
+        ),
+        dedupe_key="all-runners-out",
+    )
+    t4 = worker.tick()
+    assert t4.launched == ()
+    assert t4.released == (j_all_out.id,)
+    assert t4.failed == ()
+    assert cursor_runner.launch_attempts == 3
+    assert claude_runner.launch_attempts == 3
+    with queue.connect() as conn:
+        reloaded = conn.execute("SELECT state FROM jobs WHERE id = ?", (j_all_out.id,)).fetchone()
+        orphan = conn.execute(
+            "SELECT * FROM cloud_dev_runs WHERE job_id = ?", (j_all_out.id,)
+        ).fetchone()
+    assert reloaded is not None and reloaded["state"] == "queued"
+    assert orphan is None
+
+    # Clear j_all_out before testing step 5 in isolation.
+    with queue.connect() as conn:
+        conn.execute("UPDATE jobs SET state = 'done' WHERE id = ?", (j_all_out.id,))
+        conn.commit()
+
+    # 5. Uncertain RunnerOutage on the first runner NEVER duplicate-launches on fallback (fails closed).
+    now[0] = 1200.0
+    claude_runner.raise_on_launch = None
+    cursor_runner.raise_on_launch = uncertain_submission(RunnerOutage("reset mid-launch"))
+    cursor_runner.recovered = None
+    j_unc = queue.enqueue(
+        JobRequest(
+            repo="maxharris1/factory",
+            ticket_id="7609",
+            action="build",
+            recipient="cursor",
+            source_comment_id="c-5",
+            timeout_seconds=1800,
+            detail=json.dumps({"action": "build", "venue": {"venue": "cloud", "reason": "ticket-override-cloud"}}),
+        ),
+        dedupe_key="uncertain-no-dup",
+    )
+    t5 = worker.tick()
+    assert t5.failed == (j_unc.id,)
+    assert cursor_runner.launch_attempts == 4
+    assert claude_runner.launch_attempts == 3

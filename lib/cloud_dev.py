@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import tarfile
@@ -51,6 +52,11 @@ from lib.qa_storage import Storage, StorageError, UploadLink, check_id
 from lib.queue import CLOUD_DEV_RECIPIENTS, Job, QueueError, SQLiteJobQueue, claim_order, job_from_row
 
 CLOUD_DEV_RUNNERS: tuple[str, ...] = ("claude-cloud", "cursor-cloud")
+_RECIPIENT_PREFERRED_RUNNER: dict[str, str] = {
+    "claude": "claude-cloud",
+    "cursor": "cursor-cloud",
+}
+_SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 DEV_RECIPIENTS: tuple[str, ...] = CLOUD_DEV_RECIPIENTS
 HANDOFF_KEY_NAME = "handoff.md"
 MANIFEST_KEY_NAME = "manifest.json"
@@ -545,14 +551,17 @@ class CloudJobWorker:
                 return None
             return job_from_row(row, conn)
 
-    def _select_runner(
+    def _ordered_runners(
         self,
         connection: sqlite3.Connection,
         factory: FactoryConfig,
         now: float,
-    ) -> tuple[str, str, Runner] | None:
+        *,
+        recipient: str | None = None,
+    ) -> list[tuple[str, str, Runner]]:
         if factory.qa is None:
-            return None
+            return []
+        eligible: list[tuple[str, str, Runner]] = []
         for spec in factory.qa.runners:
             if spec.name not in CLOUD_DEV_RUNNERS:
                 continue
@@ -567,8 +576,37 @@ class CloudJobWorker:
                 and lane_limit.recipient_paused(connection, shared_recipient, now, None) is not None
             ):
                 continue
-            return spec.name, spec.environment, runner
-        return None
+            eligible.append((spec.name, spec.environment, runner))
+        preferred = _RECIPIENT_PREFERRED_RUNNER.get(recipient or "")
+        if preferred:
+            eligible.sort(key=lambda item: (0 if item[0] == preferred else 1))
+        return eligible
+
+    def _select_runner(
+        self,
+        connection: sqlite3.Connection,
+        factory: FactoryConfig,
+        now: float,
+        *,
+        recipient: str | None = None,
+    ) -> tuple[str, str, Runner] | None:
+        ordered = self._ordered_runners(connection, factory, now, recipient=recipient)
+        return ordered[0] if ordered else None
+
+    @staticmethod
+    def _lane_git_refs(job: Job, factory: FactoryConfig) -> tuple[str, tuple[str, ...]]:
+        """Always launch runners from the trusted `factory.base_branch` checkout.
+
+        Passing a per-PR commit SHA or feature branch as `Lane.base_ref` makes
+        `claude-cloud` create a fresh untrusted checkout directory per ticket/commit
+        and fail closed on workspace trust. Launching from `factory.base_branch`
+        reuses the operator-trusted checkout while pre-fetching 40-char PR SHAs
+        into `refs/tags/factory-qa/<sha>` via `Lane.commits`.
+        """
+        start_ref = resolve_base_ref(job, factory)
+        if _SHA40_RE.fullmatch(start_ref):
+            return factory.base_branch, (start_ref.lower(),)
+        return factory.base_branch, ()
 
     def _render_brief(
         self,
@@ -969,13 +1007,33 @@ class CloudJobWorker:
         recover_fn = getattr(runner, "recover", None)
         recovered = None
         if callable(recover_fn):
+            ctx = self.repo_context(job.request.repo)
+            fallback_ref = "main"
+            commits: tuple[str, ...] = ()
+            if ctx is not None:
+                try:
+                    fallback_ref, commits = self._lane_git_refs(job, ctx.factory)
+                except ValueError:
+                    fallback_ref = ctx.factory.base_branch
+            else:
+                raw_sha = job.request.head.strip() if isinstance(job.request.head, str) else ""
+                if not raw_sha and job.request.detail:
+                    try:
+                        parsed_detail = json.loads(job.request.detail)
+                    except ValueError:
+                        parsed_detail = None
+                    if isinstance(parsed_detail, dict) and isinstance(parsed_detail.get("start_head"), str):
+                        raw_sha = parsed_detail["start_head"].strip()
+                if _SHA40_RE.fullmatch(raw_sha):
+                    commits = (raw_sha.lower(),)
             lane = Lane(
                 lane_id=str(run["lane_id"]) or f"dev-{job.id[:12]}",
                 brief="",
                 repo=job.request.repo,
-                base_ref=str(run["base_ref"]) or job.request.head or "main",
+                base_ref=str(run["base_ref"]) or fallback_ref,
                 environment_name=str(run["environment"]),
                 model=None,
+                commits=commits,
             )
             try:
                 recovered = recover_fn(lane)
@@ -1083,7 +1141,7 @@ class CloudJobWorker:
                             excluded.add(cand.id)
                             continue
                         ctx = self.repo_context(cand.repo)
-                        if ctx is None or self._select_runner(conn, ctx.factory, now) is None:
+                        if ctx is None or self._select_runner(conn, ctx.factory, now, recipient=recipient) is None:
                             excluded.add(cand.id)
                     if len(excluded) == len(candidates):
                         break
@@ -1104,17 +1162,20 @@ class CloudJobWorker:
 
                 ctx = self.repo_context(job.request.repo)
                 with self.queue.connect() as conn:
-                    picked = None if ctx is None else self._select_runner(conn, ctx.factory, now)
-                if ctx is None or picked is None:
+                    runner_choices = (
+                        []
+                        if ctx is None
+                        else self._ordered_runners(conn, ctx.factory, now, recipient=recipient)
+                    )
+                if ctx is None or not runner_choices:
                     self.queue.release(job.id, owner=recipient)
                     released.append(job.id)
                     break
 
-                runner_name, environment, runner = picked
                 lane_id = f"dev-{job.id[:12]}"
-                base_ref = resolve_base_ref(job, ctx.factory)
                 prefix: str | None = None
                 try:
+                    lane_base_ref, lane_commits = self._lane_git_refs(job, ctx.factory)
                     storage = self._storage_for(job.request.repo)
                     prefix, targets = mint_upload_targets(
                         storage,
@@ -1124,84 +1185,112 @@ class CloudJobWorker:
                         include_bundle=job.request.action in ("build", "fix"),
                     )
                     brief = self._render_brief(job, ctx, targets)
-                    lane = Lane(
-                        lane_id=lane_id,
-                        brief=brief.text,
-                        repo=job.request.repo,
-                        base_ref=base_ref,
-                        environment_name=environment,
-                        model=None,
-                    )
-                    # P1 #8: Persist 'launching' row before runner.launch so crash recovery finds it.
-                    self._record_prelaunch(
-                        job,
-                        runner_name=runner_name,
-                        environment=environment,
-                        lane_id=lane_id,
-                        base_ref=base_ref,
-                        prefix=prefix,
-                        brief=brief,
-                        now=now,
-                    )
-                    result = runner.launch(lane)
-                except UsageLimit as exc:
-                    self._record_runner_backoff(
-                        runner_name, until=now + RUNNER_BACKOFF_SECONDS, reason="usage-limit"
-                    )
-                    self.log(f"cloud-dev {job.id[:8]}: usage limit on {runner_name}: {exc}")
-                    self._delete_run_row(job.id)
-                    self.queue.release(job.id, owner=recipient)
-                    released.append(job.id)
-                    break
-                except RunnerOutage as exc:
-                    self._record_runner_backoff(
-                        runner_name, until=now + RUNNER_BACKOFF_SECONDS, reason="runner-outage"
-                    )
-                    if submission_uncertain(exc):
-                        recovered = None
-                        recover_fn = getattr(runner, "recover", None)
-                        if callable(recover_fn):
-                            try:
-                                recovered = recover_fn(lane)
-                            except Exception:
-                                recovered = None
-                        if recovered is not None:
-                            self._mark_launched(
-                                job.id,
-                                agent_id=recovered.agent_id,
-                                agent_url=recovered.url,
-                                now=now,
-                            )
-                            launched.append(job.id)
-                            active_count += 1
-                            continue
-                        self._fail_job(
-                            job,
-                            now=now,
-                            reason=f"uncertain launch outage on {runner_name}",
-                            prefix=prefix,
-                        )
-                        failed.append(job.id)
-                    else:
-                        self._delete_run_row(job.id)
-                        self.queue.release(job.id, owner=recipient)
-                        released.append(job.id)
-                    break
-                except (LaunchFailed, LaunchError, StorageError, ValueError) as exc:
+                except (StorageError, ValueError) as exc:
                     self._fail_job(
                         job, now=now, reason=f"{type(exc).__name__}: {exc}", prefix=prefix
                     )
                     failed.append(job.id)
                     continue
 
-                self._mark_launched(
-                    job.id,
-                    agent_id=result.agent_id,
-                    agent_url=result.url,
-                    now=now,
-                )
-                launched.append(job.id)
-                active_count += 1
+                released_job = False
+                for idx, (runner_name, environment, runner) in enumerate(runner_choices):
+                    has_fallback = idx + 1 < len(runner_choices)
+                    lane = Lane(
+                        lane_id=lane_id,
+                        brief=brief.text,
+                        repo=job.request.repo,
+                        base_ref=lane_base_ref,
+                        environment_name=environment,
+                        model=None,
+                        commits=lane_commits,
+                    )
+                    try:
+                        # P1 #8: Persist 'launching' row before runner.launch so crash recovery finds it.
+                        self._record_prelaunch(
+                            job,
+                            runner_name=runner_name,
+                            environment=environment,
+                            lane_id=lane_id,
+                            base_ref=lane_base_ref,
+                            prefix=prefix,
+                            brief=brief,
+                            now=now,
+                        )
+                        result = runner.launch(lane)
+                    except UsageLimit as exc:
+                        self._record_runner_backoff(
+                            runner_name, until=now + RUNNER_BACKOFF_SECONDS, reason="usage-limit"
+                        )
+                        self.log(f"cloud-dev {job.id[:8]}: usage limit on {runner_name}: {exc}")
+                        self._delete_run_row(job.id)
+                        if has_fallback:
+                            continue
+                        self.queue.release(job.id, owner=recipient)
+                        released.append(job.id)
+                        released_job = True
+                        break
+                    except RunnerOutage as exc:
+                        self._record_runner_backoff(
+                            runner_name, until=now + RUNNER_BACKOFF_SECONDS, reason="runner-outage"
+                        )
+                        if submission_uncertain(exc):
+                            recovered = None
+                            recover_fn = getattr(runner, "recover", None)
+                            if callable(recover_fn):
+                                try:
+                                    recovered = recover_fn(lane)
+                                except Exception:
+                                    recovered = None
+                            if recovered is not None:
+                                self._mark_launched(
+                                    job.id,
+                                    agent_id=recovered.agent_id,
+                                    agent_url=recovered.url,
+                                    now=now,
+                                )
+                                launched.append(job.id)
+                                active_count += 1
+                                break
+                            self._fail_job(
+                                job,
+                                now=now,
+                                reason=f"uncertain launch outage on {runner_name}",
+                                prefix=prefix,
+                            )
+                            failed.append(job.id)
+                            break
+                        self.log(f"cloud-dev {job.id[:8]}: runner outage on {runner_name}: {exc}")
+                        self._delete_run_row(job.id)
+                        if has_fallback:
+                            continue
+                        self.queue.release(job.id, owner=recipient)
+                        released.append(job.id)
+                        released_job = True
+                        break
+                    except (LaunchFailed, LaunchError) as exc:
+                        # Fail closed on LaunchFailed/LaunchError (matching qa_cloud.py):
+                        # ClaudeCloudRunner raises LaunchFailed on post-submission errors where a
+                        # cloud session may already exist, so never duplicate-launch on a fallback.
+                        # Local policy refusals (e.g. MeteredApiLaunchDisabled) subclass RunnerOutage
+                        # and already fail over cleanly in the RunnerOutage branch above.
+                        self._fail_job(
+                            job, now=now, reason=f"{type(exc).__name__}: {exc}", prefix=prefix
+                        )
+                        failed.append(job.id)
+                        break
+
+                    self._mark_launched(
+                        job.id,
+                        agent_id=result.agent_id,
+                        agent_url=result.url,
+                        now=now,
+                    )
+                    launched.append(job.id)
+                    active_count += 1
+                    break
+
+                if released_job:
+                    break
         return launched, failed, released
 
     def tick(self) -> TickSummary:

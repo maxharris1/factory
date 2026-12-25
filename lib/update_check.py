@@ -274,7 +274,7 @@ def _patch_id(clone: Path, fork: str, head: str) -> str | None:
     diff = _run(clone, "diff", fork, head)
     if diff.returncode != 0 or not diff.stdout:
         return None
-    result = _run(clone, "patch-id", "--stable", stdin=diff.stdout)
+    result = _run(clone, "patch-id", "--verbatim", stdin=diff.stdout)
     words = result.stdout.split()
     return words[0].decode("ascii") if result.returncode == 0 and words else None
 

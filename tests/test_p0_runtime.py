@@ -163,9 +163,12 @@ def test_poll_source_close_closes_sqlite_stores(tmp_path: Path) -> None:
         fed_pulls=poll_source.FedPulls(db),
         gh_cache=poll_source.GhCacheExpiries(db),
         required_globs=poll_source.RequiredGlobs(db),
+        label_events_seen=poll_source.LabelEventsSeen(db),
     )
     source.close()
-    for store in (source.risks, source.fed_pulls, source.gh_cache, source.required_globs):
+    for store in (
+        source.risks, source.fed_pulls, source.gh_cache, source.required_globs, source.label_events_seen
+    ):
         with pytest.raises(sqlite3.ProgrammingError, match="closed"):
             store._connection.execute("SELECT 1")
 

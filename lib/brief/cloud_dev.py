@@ -29,7 +29,7 @@ import shlex
 from dataclasses import dataclass, field
 
 from lib.artifact_store import AppBootDecision, AppBootInput, decide_app_boot
-from lib.factory_md import FactoryConfig, QaLane
+from lib.factory_md import FactoryConfig, QaConfig, QaLane
 from lib.feeder.template import parse_intake
 from lib.feeder_gates import parse_gate_lines
 from lib.qa_storage import UploadLink
@@ -38,6 +38,7 @@ from lib.queue import Job, plan_round as queue_plan_round
 MAX_CLOUD_BRIEF_BYTES = 120_000
 _TRUNCATION_MARKER = "\n\n[Ticket body truncated to fit cloud argv brief limit; inspect repository files directly.]\n"
 _URL_RE = re.compile(r"^https?://\S+$")
+_SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
 @dataclass(frozen=True)
@@ -153,10 +154,43 @@ def extract_ticket_context(
     return combined, tuple(touches), has_qa_criteria
 
 
+def _md_cmd(cmd: str) -> str:
+    """Format a shell command safely in Markdown (handling backticks or newlines)."""
+    if "\n" in cmd or "\r" in cmd:
+        fence = "```"
+        while fence in cmd:
+            fence += "`"
+        return f"\n  {fence}bash\n  " + "\n  ".join(cmd.splitlines()) + f"\n  {fence}"
+    ticks = "`"
+    while ticks in cmd:
+        ticks += "`"
+    padded = f" {cmd} " if cmd.startswith("`") or cmd.endswith("`") else cmd
+    return f"{ticks}{padded}{ticks}"
+
+
+def _env_boot_steps(qa: QaConfig | None, lane: QaLane | None) -> list[str]:
+    """Render environment stages in Factory's canonical order: setup -> boot -> doctor -> fixtures."""
+    steps: list[str] = []
+    if qa is not None and qa.setup:
+        steps.append(f"- Run environment setup: {_md_cmd(qa.setup)}")
+    boot_cmd = lane.boot if lane is not None else "<no boot command configured>"
+    base_url = lane.base_url if lane is not None else "<no base_url configured>"
+    steps.append(
+        f"- Start the live app in the background (target URL `{base_url}`; redirect logs so it does not block subsequent checks): {_md_cmd(boot_cmd)}"
+    )
+    if lane is not None and lane.doctor:
+        for cmd in lane.doctor:
+            steps.append(f"- Wait for health check to pass: {_md_cmd(cmd)}")
+    if qa is not None and qa.fixtures_load:
+        steps.append(f"- After the server is healthy, load/reset synthetic fixtures: {_md_cmd(qa.fixtures_load)}")
+    return steps
+
+
 def _app_boot_section(
     decision: AppBootDecision,
     lane: QaLane | None,
     *,
+    qa: QaConfig | None = None,
     visibility: str,
 ) -> str:
     if decision.requirement == "skip":
@@ -183,8 +217,6 @@ def _app_boot_section(
             ]
         )
 
-    boot_cmd = lane.boot if lane is not None else "<no boot command configured>"
-    base_url = lane.base_url if lane is not None else "<no base_url configured>"
     vis_rule = (
         "This repository is PUBLIC. Every screenshot, caption, and plan summary MUST use strictly synthetic fixture data with zero secrets, real emails/customer data, Tailscale URLs, or host filesystem paths."
         if visibility == "public"
@@ -193,7 +225,7 @@ def _app_boot_section(
     return "\n".join(
         [
             "## Live App Inspection: REQUIRED (UI clarification packet)",
-            f"Boot the live app using `{boot_cmd}` (target URL `{base_url}`).",
+            *_env_boot_steps(qa, lane),
             "Inspect the current UI screens relevant to this ticket before finalizing your plan:",
             "- Capture concise clarifying screenshots (`.png` or `.webp`) under `./cloud-out/artifacts/` highlighting current layout, state, or visual ambiguities the builder must address.",
             "- List each screenshot in `./cloud-out/manifest.json` with clean descriptive `alt` text (no `#`, brackets, or parentheses).",
@@ -268,7 +300,7 @@ def render_cloud_plan_brief(
             f"- Bot identity: `{bot_name}`",
             f"- App boot decision: `{boot_decision.requirement}` (`{boot_decision.reason}`)",
             "",
-            _app_boot_section(boot_decision, lane, visibility=visibility),
+            _app_boot_section(boot_decision, lane, qa=factory.qa, visibility=visibility),
             "",
             "## Plan & Handoff Contract",
             "1. Map every `ac-<n>` criterion to concrete files, edits, and named proofs (tests, commands, or observations).",
@@ -299,6 +331,7 @@ def _build_app_boot_section(
     decision: AppBootDecision,
     lane: QaLane | None,
     *,
+    qa: QaConfig | None = None,
     bot_name: str,
     visibility: str,
 ) -> str:
@@ -317,8 +350,6 @@ def _build_app_boot_section(
             ]
         )
 
-    boot_cmd = lane.boot if lane is not None else "<no boot command configured>"
-    base_url = lane.base_url if lane is not None else "<no base_url configured>"
     vis_rule = (
         "This repository is PUBLIC. Every screenshot, caption, and summary MUST use strictly synthetic fixture data with zero secrets, real emails/customer data, Tailscale URLs, or host filesystem paths."
         if visibility == "public"
@@ -327,7 +358,8 @@ def _build_app_boot_section(
     return "\n".join(
         [
             f"## Live App Self-Verification: REQUIRED (UI {role} review packet)",
-            f"You MUST boot the live app using `{boot_cmd}` (target URL `{base_url}`) and visually verify your changes before marking `kind=ready`.",
+            "You MUST boot the live app and visually verify your changes before marking `kind=ready`:",
+            *_env_boot_steps(qa, lane),
             "- Exercise every changed UI state/flow and capture proof screenshots (`.png` or `.webp`) under `./cloud-out/artifacts/`.",
             "- Write `./cloud-out/manifest.json` with `artifact_name: \"self-verify\"`, `artifact_type: \"generic\"`, a concise `summary` of what you verified, and every captured screenshot listed in `attachments` with clean descriptive `alt` text.",
             "- The host attaches this packet as a commit-linked PR Artifact pinned to your exact pushed commit SHA.",
@@ -343,28 +375,54 @@ def _build_app_boot_section(
 
 def resolve_base_ref(job: Job, factory: FactoryConfig) -> str:
     """Resolve the single canonical starting ref shared by runner checkout and bundle instructions."""
-    detail = json.loads(job.request.detail) if job.request.detail else {}
-    if isinstance(detail, dict):
-        start_head = detail.get("start_head")
-        if isinstance(job.request.head, str) and job.request.head.strip():
-            return job.request.head.strip()
-        if isinstance(start_head, str) and start_head.strip():
-            return start_head.strip()
-    elif isinstance(job.request.head, str) and job.request.head.strip():
-        return job.request.head.strip()
+    candidate: str | None = None
+    if isinstance(job.request.head, str) and job.request.head.strip():
+        candidate = job.request.head.strip()
+    elif job.request.detail:
+        detail = json.loads(job.request.detail)
+        if isinstance(detail, dict):
+            start_head = detail.get("start_head")
+            if isinstance(start_head, str) and start_head.strip():
+                candidate = start_head.strip()
+    if candidate is not None:
+        return candidate.lower() if _SHA40_RE.fullmatch(candidate) else candidate
     return factory.base_branch
 
 
-def _bundle_instructions(target_branch: str, base_ref: str) -> str:
+def _bundle_instructions(target_branch: str, base_ref: str, *, base_branch: str | None = None) -> str:
+    if base_ref.startswith("-"):
+        raise ValueError(f"invalid starting base_ref: {base_ref!r}")
+    if _SHA40_RE.fullmatch(base_ref):
+        sha = base_ref.lower()
+        checkout_lines = [
+            f"  git cat-file -e '{sha}^{{commit}}' 2>/dev/null || git fetch --no-tags origin {sha}",
+            f"  git checkout -B {shlex.quote(target_branch)} {sha}",
+            '  BASE_SHA="$(git rev-parse HEAD)"',
+        ]
+    elif base_branch is not None and base_ref != base_branch:
+        qtarget = shlex.quote(target_branch)
+        remote_ref = base_ref[len("origin/"):] if base_ref.startswith("origin/") else base_ref
+        qfetch = shlex.quote(f"+{remote_ref}:refs/remotes/origin/{remote_ref}")
+        qremote = shlex.quote(f"refs/remotes/origin/{remote_ref}")
+        qref = shlex.quote(base_ref)
+        checkout_lines = [
+            f"  git fetch --no-tags origin {qfetch} 2>/dev/null || true",
+            f"  git checkout -B {qtarget} {qremote} -- 2>/dev/null || git checkout -B {qtarget} {qref} --",
+            '  BASE_SHA="$(git rev-parse HEAD)"',
+        ]
+    else:
+        checkout_lines = [
+            '  BASE_SHA="$(git rev-parse HEAD)"',
+            f"  git checkout -B {shlex.quote(target_branch)}",
+        ]
     return "\n".join(
         [
             "## Code Handover (zero-credential git bundle)",
             f"- Target branch: `{target_branch}`",
             f"- Starting base ref: `{base_ref}` (do NOT amend, rebase away, merge, or rewrite existing base commits; your final `HEAD` MUST be a strictly linear fast-forward descendant of `{base_ref}`).",
-            "- Before making your first commit, record the starting commit SHA and switch to the target branch so `BASE_SHA` never advances with your commits:",
+            "- Before making your first commit, switch to the target branch at the exact starting commit and record `BASE_SHA` so it never advances with your commits:",
             "  ```bash",
-            '  BASE_SHA="$(git rev-parse HEAD)"',
-            f"  git checkout -B {shlex.quote(target_branch)}",
+            *checkout_lines,
             "  ```",
             "- Never commit secrets, tokens, `.env` files, submodule gitlinks, or credentials — the host scans every introduced blob, diff, and commit message before pushing.",
             "- When ready to hand off, create `./cloud-out/changes.bundle` from `${BASE_SHA}..HEAD` and record your exact 40-char `HEAD` SHA:",
@@ -465,9 +523,9 @@ def _render_cloud_code_brief(
             f"- Bot identity: `{bot_name}`",
             f"- App boot decision: `{boot_decision.requirement}` (`{boot_decision.reason}`, degrade: `{boot_decision.degrade_contract}`)",
             "",
-            _build_app_boot_section(action, boot_decision, lane, bot_name=bot_name, visibility=visibility),
+            _build_app_boot_section(action, boot_decision, lane, qa=factory.qa, bot_name=bot_name, visibility=visibility),
             "",
-            _bundle_instructions(target_branch, base_ref),
+            _bundle_instructions(target_branch, base_ref, base_branch=factory.base_branch),
             "",
             "## Handoff Contract",
             contract_extra,
