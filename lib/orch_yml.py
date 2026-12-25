@@ -20,7 +20,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
@@ -69,7 +69,7 @@ LLM_BLOCK_TIMEOUT_MAX = 60
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _ISSUE_REF = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,9})$")
 _TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-_LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?$")
+_LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*(?:\[bot\])?$")
 OWNER_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
 NO_OWNER = "none"
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
@@ -100,7 +100,10 @@ TRUST_KEYS = (
     "security_scan",
     "change_classifier",
     "factory_owner",
+    "local_finish_line_cap",
 )
+# The one cap there is: this Factory stops at the handoff and never merges.
+READY_FOR_REVIEW = "ready-for-review"
 _TOP_KEYS = {*TRUST_KEYS, TEMPLATE_KEY, "poll_seconds", "job_timeout", "projects", "job_states", "qa"}
 _QA_KEYS = {"max_cloud_lanes", "shares_usage_with"}
 
@@ -137,7 +140,7 @@ _APP_KEYS = {"bot_login", "app_id", "installations", "private_key_file"}
 _MOVED_APP_KEYS = ("bot_login", "app_id", "installations", "private_key_file")
 Driver = Literal["grok", "claude", "pull"]
 APP_BOTS = ("grok-bot", "claude-bot", "codex-bot", "cursor-bot", "gemini-bot")
-_USER_LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
+_USER_LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _BOT_LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*\[bot\]$")
 _JOB_STATES_KEYS = {
     "stale_minutes", "release_claimed_minutes", "unreachable_lost_minutes", "driver_wake_minutes",
@@ -148,7 +151,7 @@ _LINEAR_WEBHOOK_KEYS = {
 _PROJECT_TRUST_KEYS = (
     "repo", "factory_ref", "linear_project_id", "linear_project_ids", "grok_bot",
     "ready_starts_review", "driver_inbox", "grok_webhook", "qa_storage", "devices",
-    "shared_repo",
+    "shared_repo", "local_finish_line_cap",
 )
 _PROJECT_KEYS = {
     *_PROJECT_TRUST_KEYS,
@@ -269,6 +272,9 @@ class Project:
     # Other people's Factories work in this repo too: this one acts only on
     # tickets lib/ownership.py records as its own.
     shared_repo: bool = False
+    # ready-for-review, set here or at the top level: whatever factory.md says,
+    # this Factory never merges in the repo (lib/factory_md.py capped).
+    local_finish_line_cap: str | None = None
 
     def base_for(self, linear_project_id: str | None) -> str | None:
         if self.intake is not None and linear_project_id in self.intake.base_branches:
@@ -636,7 +642,11 @@ def hold_approver_findings(config: OrchConfig, hold: HoldConfig | None) -> list[
         else f"no login in hold.approver and hold.approvers ({', '.join(hold.listed_approvers)}) is"
     )
     where = "in approver_logins" if config.approver_logins is not None else "a trusted_logins key"
-    findings.append(Finding("error", f"{names} {where}"))
+    if any(rule.may_approve_or_trusted(login, config.trusted_logins) for login in hold.listed_approvers):
+        # Trusted, but its login also carries a bot.
+        findings.append(Finding("error", "no listed login may clear a hold here; name one in approver_logins"))
+    else:
+        findings.append(Finding("error", f"{names} {where}"))
     return findings
 
 
@@ -889,6 +899,9 @@ def _validate(
     github_app = _github_app(data, findings)
     poller_reads_app = _poller_reads_app(data, github_app, findings)
     qa = _qa(data, findings)
+    cap = _finish_line_cap(data, "", findings)
+    if cap is not None and projects is not None:
+        projects = tuple(replace(project, local_finish_line_cap=cap) for project in projects)
     factory_owner = _factory_owner(data, projects, findings)
     if github_app is not None and github_app.enabled:
         _app_switch(github_app, approver_logins, trusted_logins, projects, findings)
@@ -1207,6 +1220,11 @@ def _projects(
             )
             ok = False
             continue
+        problems = len(findings)
+        cap = _finish_line_cap(item, f"projects[{index}].", findings)
+        if len(findings) > problems:
+            ok = False
+            continue
         qa_storage = None
         if "qa_storage" in item:
             qa_storage = _qa_storage(item["qa_storage"], f"projects[{index}].qa_storage", findings)
@@ -1247,6 +1265,7 @@ def _projects(
                 qa_storage=qa_storage,
                 devices=devices,
                 shared_repo=shared_repo,
+                local_finish_line_cap=cap,
             )
         )
     if not ok:
@@ -1791,6 +1810,16 @@ def _job_states(data: dict, findings: list[Finding]) -> JobStateConfig | None:
         unreachable_lost_seconds=minutes["unreachable_lost_minutes"] * 60.0,
         driver_wake_seconds=minutes["driver_wake_minutes"] * 60.0,
     )
+
+
+def _finish_line_cap(data: dict, prefix: str, findings: list[Finding]) -> str | None:
+    """local_finish_line_cap at the top level or on a project. Either one caps the project."""
+    if "local_finish_line_cap" not in data:
+        return None
+    if data["local_finish_line_cap"] != READY_FOR_REVIEW:
+        findings.append(Finding("error", f"{prefix}local_finish_line_cap must be {READY_FOR_REVIEW}"))
+        return None
+    return READY_FOR_REVIEW
 
 
 def _factory_owner(

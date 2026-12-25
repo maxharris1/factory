@@ -357,6 +357,10 @@ def test_a_shared_repo_with_every_assignee_setting_loads(tmp_path: Path) -> None
     assert errors(findings) == [] and config is not None
     assert config.projects[0].github_takers == {"alice", "alice-too"}
 
+    # A managed user's login ends in _<company>.
+    config, findings = read(tmp_path, SHARED_GITHUB + "      github_assignees: [alice_acme]\n")
+    assert errors(findings) == [] and config is not None
+
     config, findings = read(tmp_path, SHARED_GITHUB.split("    intake:\n")[0])
     assert errors(findings) == [] and config is not None
 

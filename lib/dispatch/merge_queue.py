@@ -1527,7 +1527,7 @@ class MergeQueueMixin:
         return _held_wait(held)
 
     def _counts_as_owner(self, ticket: TrackedTicket, login: str) -> bool:
-        ship = ticket.factory.ship
+        ship = ticket.factory.capped_from or ticket.factory.ship
         if ship.startswith("after:") and ship.removeprefix("after:") in trusted_bots(self.trusted_logins, login):
             return True
         hold = ticket.factory.hold if ticket.factory.configured_hold_applies else None
@@ -1561,6 +1561,16 @@ class MergeQueueMixin:
             and self._drafted_by(ticket, item.actor.casefold()) is not None
             for item in ticket.draft_events or ()
         )
+
+    def _owner_stopped(self, ticket: TrackedTicket, approve: Comment, head: str) -> bool:
+        """Whether the approver stopped a PR that is handed off instead of merged."""
+        row: QueueRow = {"approve_comment_id": approve.id, "approved_at": approve.created_at, "approved_head": head}
+        return self._owner_stop(self._reread_stops(ticket), row, head) is not None
+
+    def _objected_since(self, ticket: TrackedTicket, approve: Comment, head: str) -> bool:
+        """Whether a late objection would hold a PR that is handed off instead of merged."""
+        row: QueueRow = {"approve_comment_id": approve.id, "approved_at": approve.created_at, "approved_head": head}
+        return self._late_objection(ticket, row, head) is not None
 
     def _owner_stop(self, ticket: TrackedTicket, row: QueueRow, head: str) -> OwnerStop | None:
         """The newest stop from a person whose ok would clear a hold here: a
@@ -1686,7 +1696,8 @@ class MergeQueueMixin:
         if not objections:
             return None
         objection = max((item for item, _named in objections.values()), key=_changed_at)
-        after = ticket.factory.ship.removeprefix("after:") if ticket.factory.ship.startswith("after:") else None
+        ship = ticket.factory.capped_from or ticket.factory.ship
+        after = ship.removeprefix("after:") if ship.startswith("after:") else None
         # In the same second as the objection, the ok cannot be an answer to it.
         answers = [
             item
@@ -1696,7 +1707,7 @@ class MergeQueueMixin:
         ]
         approvers = (
             self.holds.hold_approvers(ticket.factory.hold)
-            if ticket.factory.configured_hold_applies and ticket.factory.hold is not None
+            if after is None and ticket.factory.configured_hold_applies and ticket.factory.hold is not None
             else {item.author for item in answers}
         )
         ok_at = _approver_ok(answers, approvers, lambda named: self._approval_covers(ticket, named, head))
