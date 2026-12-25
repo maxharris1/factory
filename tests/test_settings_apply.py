@@ -70,6 +70,8 @@ from tests.test_dashboard import add_ticket, make_db
 from tests.test_harness_report import Db
 from tests.test_dispatcher import TRUSTED_LOGINS, FakeGrokDelivery, FakeReviewActions
 
+pytestmark = pytest.mark.usefixtures("local_overlay")
+
 ROOT = Path(__file__).resolve().parents[1]
 OWNER = pwd.getpwuid(os.getuid()).pw_name
 NOW = 1_800_000_000.0
@@ -137,8 +139,10 @@ class Box:
                  codes: list[int] | None = None, environ: dict[str, str] | None = None,
                  db: Path | None = None, routing: Path | None = None):
         self.tmp = tmp_path
-        self.machines = tmp_path / "checkout" / "machines.yml"
-        self.machines.parent.mkdir(parents=True)
+        self.base = tmp_path / "checkout" / "machines.yml"
+        self.base.parent.mkdir(parents=True)
+        self.base.write_text("{}\n", encoding="utf-8")
+        self.machines = self.base.with_name("machines.local.yml")
         self.machines.write_text(MACHINES, encoding="utf-8")
         self.original = self.machines.read_bytes()
         self.state = tmp_path / "state"
@@ -150,7 +154,7 @@ class Box:
         self.runner = Runner(codes)
         extra = {} if routing is None else {"routing": routing}
         self.applier = Applier(
-            machines=self.machines, state_dir=self.state, deploy=self.deploy,
+            machines=self.base, state_dir=self.state, deploy=self.deploy,
             approver="maxharris1", environ=environ or {}, restart=ALL[:3],
             pending=("waiter-cursor-bot",), claims=holding(running or {}),
             run=self.runner, clock=lambda: NOW, db=db, **extra,
@@ -275,7 +279,7 @@ class Box:
         return [json.loads(line) for line in path.read_text().splitlines()]
 
     def backups(self) -> list[Path]:
-        return sorted(self.machines.parent.glob("machines.yml.bak-settings-*"))
+        return sorted(self.machines.parent.glob("machines.local.yml.bak-settings-*"))
 
     def unchanged(self) -> None:
         assert self.machines.read_bytes() == self.original, "machines.yml is byte-identical"
@@ -313,7 +317,7 @@ def test_the_approvers_request_is_applied_backed_up_audited_and_restarted(tmp_pa
     assert line["restarted"] == ["poller", "waiter-claude-bot", "waiter-codex-bot"]
     assert line["pending"] == ["waiter-cursor-bot"]
     (backup,) = box.backups()
-    assert backup.name == line["backup"] == "machines.yml.bak-settings-20270115T080000Z"
+    assert backup.name == line["backup"] == "machines.local.yml.bak-settings-20270115T080000Z"
     assert backup.parent == box.machines.parent
     assert backup.read_bytes() == box.original
     assert changed_lines(MACHINES, box.machines.read_text()) == [
@@ -388,18 +392,18 @@ def test_a_stale_or_unknown_request_is_refused(tmp_path: Path, request_args: dic
     box.unchanged()
 
 
-def test_a_field_machines_local_yml_sets_edits_local_overlay(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY", raising=False)
+def test_a_field_machines_local_yml_sets_edits_local_overlay(tmp_path: Path) -> None:
     box = Box(tmp_path)
-    local = box.machines.parent / "machines.local.yml"
+    box.base.write_text(MACHINES, encoding="utf-8")
+    local = box.machines
     local.write_text("devices:\n  - name: box\n    slot_max: 5\n", encoding="utf-8")
     box.request(expect=5, value=4)
 
     (entry,) = box.run()
 
     assert (entry.result, entry.error) == ("pending", None)
-    assert "slot_max: 4" in local.read_text(encoding="utf-8")
-    assert box.machines.read_bytes() == box.original
+    assert local.read_text(encoding="utf-8") == "devices:\n  - name: box\n    slot_max: 4\n"
+    assert box.base.read_text(encoding="utf-8") == MACHINES
 
 
 def test_bootstrap_and_refresh_gh_call_run_with_three_positional_args(tmp_path: Path) -> None:
@@ -431,13 +435,77 @@ def test_bootstrap_and_refresh_gh_call_run_with_three_positional_args(tmp_path: 
     assert seen[0][2] == box.state / "app-token-service.log"
 
 
-def test_a_field_the_overlay_leaves_alone_still_applies(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY", raising=False)
+def test_a_field_the_overlay_leaves_alone_still_applies(tmp_path: Path) -> None:
     box = Box(tmp_path)
-    (box.machines.parent / "machines.local.yml").write_text(
-        "devices:\n  - name: box\n    slot_max: 5\n", encoding="utf-8")
+    box.base.write_text(MACHINES, encoding="utf-8")
+    box.machines.write_text(
+        "# mine\ndevices:\n  - name: box\n    slot_max: 5\n", encoding="utf-8")
     box.request(field="drain", expect=False, value=True)
     assert box.run()[0].result == "pending"
+    assert box.machines.read_text(encoding="utf-8") == (
+        "# mine\ndevices:\n  - name: box\n    drain: true\n    slot_max: 5\n")
+    assert box.base.read_text(encoding="utf-8") == MACHINES
+
+
+@pytest.mark.parametrize("before", [None, "", "# nothing yet\n", "devices:\n  - name: pc\n    slot_max: 1\n"])
+def test_a_device_only_the_base_file_names_gets_a_minimal_overlay_entry(tmp_path: Path, before: str | None) -> None:
+    box = Box(tmp_path)
+    box.base.write_text(MACHINES, encoding="utf-8")
+    box.machines.unlink()
+    if before is not None:
+        box.machines.write_text(before, encoding="utf-8")
+    box.request(expect=6, value=4)
+
+    (entry,) = box.run()
+
+    assert (entry.result, entry.error) == ("pending", None)
+    assert box.base.read_text(encoding="utf-8") == MACHINES, "the base file is never written"
+    text = box.machines.read_text(encoding="utf-8")
+    assert text.startswith(before or "") and text.count("name: box") == 1
+    assert {"name": "box", "slot_max": 4} in yaml.safe_load(text)["devices"]
+
+
+def test_a_failed_restart_removes_an_overlay_it_made(tmp_path: Path) -> None:
+    box = Box(tmp_path, codes=[1])
+    box.base.write_text(MACHINES, encoding="utf-8")
+    box.machines.unlink()
+    box.request(expect=6, value=4)
+
+    (entry,) = box.run()
+
+    assert entry.result == "failed", entry
+    assert not box.machines.exists()
+    assert box.base.read_text(encoding="utf-8") == MACHINES
+
+
+def test_a_failed_restart_never_overwrites_a_later_edit(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    later = MACHINES + "# a hand edit during the restart\n"
+
+    def run(argv, env, log_path) -> int:
+        box.machines.write_text(later, encoding="utf-8")
+        return 1
+
+    box.applier = settings_apply.replace(box.applier, run=run)
+    box.request(expect=6, value=4)
+
+    (entry,) = box.run()
+
+    assert entry.result == "failed" and "edited since" in entry.error, entry
+    assert box.machines.read_text(encoding="utf-8") == later
+
+
+def test_a_write_waits_for_the_one_settings_lock_and_then_defers(tmp_path: Path, monkeypatch) -> None:
+    from lib import config_home, config_move
+
+    box = Box(tmp_path)
+    monkeypatch.setattr(config_move, "LOCK_SECONDS", 0.3)
+    rid = box.request(expect=6, value=4)
+    with config_move.settings_lock(config_home.folder(settings_apply.ROOT)):
+        assert box.run() == []
+        box.unchanged()
+    (entry,) = box.run()
+    assert (entry.id, entry.result) == (rid, "pending")
 
 
 def test_disabling_a_device_that_holds_a_running_job_is_refused(tmp_path: Path) -> None:
@@ -535,6 +603,45 @@ def test_a_second_pass_applies_nothing_again(tmp_path: Path) -> None:
     assert len(box.backups()) == 1
 
 
+def test_a_restart_killed_while_the_service_was_stopped_is_still_restarted_by_the_rollback(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    calls: list[list[str]] = []
+
+    def killed_once(argv, env, log):
+        calls.append(argv)
+        if len(calls) == 1:
+            (box.state / "poller.stopped").touch()
+            return 124
+        return 0
+
+    box.applier = dataclasses.replace(box.applier, run=killed_once)
+    box.request()
+    (entry,) = run_pass(box.applier, LocalSpool(box.spool), OWNER)
+    assert entry.result == "failed" and box.machines.read_bytes() == box.original
+    assert calls[1] == calls[0], "the poller comes back"
+
+
+@pytest.mark.parametrize("held, failing, tried", [("waiter-codex-bot", 1, 0), ("poller", 2, 1)])
+def test_a_rollback_leaves_a_service_the_operator_stopped_meanwhile(
+    tmp_path: Path, held: str, failing: int, tried: int
+) -> None:
+    box = Box(tmp_path)
+    calls: list[str] = []
+
+    def fails_once(argv, env, log):
+        calls.append(" ".join(argv))
+        if len(calls) != failing:
+            return 0
+        (box.state / f"{held}.stopped").touch()
+        return 1
+
+    box.applier = dataclasses.replace(box.applier, run=fails_once)
+    box.request()
+    (entry,) = run_pass(box.applier, LocalSpool(box.spool), OWNER)
+    assert entry.result == "failed"
+    assert sum(held.removeprefix("waiter-") in call for call in calls) == tried
+
+
 def test_a_failed_restart_restores_the_backup_restarts_again_and_records_failed(
     tmp_path: Path,
 ) -> None:
@@ -545,7 +652,7 @@ def test_a_failed_restart_restores_the_backup_restarts_again_and_records_failed(
 
     assert entry.result == "failed"
     assert entry.error == (
-        "restart waiter-claude-bot exited 1; restored machines.yml.bak-settings-20270115T080000Z")
+        "restart waiter-claude-bot exited 1; restored machines.local.yml.bak-settings-20270115T080000Z")
     assert box.machines.read_bytes() == box.original, "the old file is back"
     (backup,) = box.backups()
     assert backup.read_bytes() == box.original
@@ -679,7 +786,7 @@ def test_the_cli_applies_through_the_service_scripts_and_leaks_no_secret(
 
     code = settings_apply.main(
         ["apply", "--state", str(box.state), "--orch", str(_orch_yml(tmp_path, box.spool)),
-         "--machines", str(box.machines), "--deploy", str(box.deploy), "--config", str(config)],
+         "--machines", str(box.base), "--deploy", str(box.deploy), "--config", str(config)],
         environ=environ, clock=lambda: NOW)
 
     out = capsys.readouterr()
@@ -738,7 +845,7 @@ def test_a_real_waiter_restart_leaves_a_running_job_alive(tmp_path: Path) -> Non
     home = _make_home(tmp_path / "home")
     box = Box(tmp_path)
     applier = Applier(
-        machines=box.machines, state_dir=home / ".local/state/factory",
+        machines=box.base, state_dir=home / ".local/state/factory",
         deploy=ROOT / "deploy", approver="maxharris1", environ=_env(home),
         restart=("waiter:claude-bot",), pending=(), claims=holding({}),
         run=heal.run_service, clock=lambda: NOW,
@@ -1291,7 +1398,7 @@ def test_add_model_applies(tmp_path: Path, monkeypatch, missing: bool) -> None:
     assert _mix(db) == before
     assert (entry.id, entry.actor, entry.target, entry.field, entry.result, entry.previous, entry.new, entry.error) == (
         rid, "maxharris1", "routing", "add-model", "applied", "defaults", "defaults", None)
-    assert box.audit() == [json.loads(json.dumps(dataclasses.asdict(entry)))]
+    assert box.audit() == [json.loads(entry.line())]
     box.unchanged()
 
 
@@ -2742,7 +2849,7 @@ def test_fault_queues_one_redacted_driver_wake(tmp_path: Path, monkeypatch) -> N
     assert (entry.id, entry.actor, entry.result, entry.error, entry.target, entry.field,
             entry.previous, entry.new) == (rid, "maxharris1", "applied", None, "owner", "fault", None, None)
     (audit,) = box.audit()
-    assert audit == dataclasses.asdict(entry) | {"restarted": [], "pending": []}
+    assert audit == json.loads(entry.line())
     for sentinel in (TOKEN, "pc cannot be reached", "health: pc probe timed out", "unrelated failure"):
         assert sentinel not in json.dumps(audit) + settings_apply.describe(entry)
     box.unchanged()
@@ -3668,7 +3775,7 @@ def test_a_settings_apply_failure_stores_no_secret(tmp_path: Path, monkeypatch, 
                 "--orch",
                 str(orch_path),
                 "--machines",
-                str(box.machines),
+                str(box.base),
                 "--deploy",
                 str(box.deploy),
                 "--config",
@@ -3780,7 +3887,7 @@ def test_refusals_count_as_ok_and_failed_or_unexpected_exceptions_count_as_error
                 "--orch",
                 str(orch_path),
                 "--machines",
-                str(box.machines),
+                str(box.base),
                 "--deploy",
                 str(box.deploy),
                 "--config",
@@ -5694,7 +5801,7 @@ def _linear_main(tmp_path: Path, monkeypatch, linear, environ: dict[str, str]):
 
     monkeypatch.setattr(linear_upload, "HttpLinear", build)
     code = settings_apply.main(
-        ["apply", "--state", str(box.state), "--orch", str(orch), "--machines", str(box.machines),
+        ["apply", "--state", str(box.state), "--orch", str(orch), "--machines", str(box.base),
          "--deploy", str(box.deploy), "--config", str(tmp_path / "config")],
         environ={"HOME": str(tmp_path), "PATH": os.environ["PATH"], "ORCH_DB": str(db), **environ},
         clock=lambda: NOW)
@@ -5729,7 +5836,7 @@ def test_a_keyless_pass_leaves_a_configured_linear_act_for_a_keyed_pass(
 
     code = settings_apply.main(
         ["apply", "--state", str(box.state), "--orch", str(tmp_path / "orch.yml"),
-         "--machines", str(box.machines), "--deploy", str(box.deploy), "--config", str(tmp_path / "config")],
+         "--machines", str(box.base), "--deploy", str(box.deploy), "--config", str(tmp_path / "config")],
         environ={"HOME": str(tmp_path), "PATH": os.environ["PATH"], "ORCH_DB": str(db),
                  "TEST_LINEAR_KEY": "lin_api_TEST"},
         clock=lambda: NOW)

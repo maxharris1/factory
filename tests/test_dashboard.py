@@ -699,6 +699,7 @@ def test_snapshot_shape(tmp_path: Path) -> None:
         "queued",
         "slots",
         "settings",  # the settings audit results (#777)
+        "orch_settings",
         "stuck",
         "paused",
         "tickets",

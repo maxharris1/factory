@@ -7,6 +7,8 @@ from tests.test_repro_settings_adoption import page
 from tests.test_settings_apply import SignalTransport, loaded
 import pytest
 
+pytestmark = pytest.mark.usefixtures("local_overlay")
+
 
 @pytest.mark.parametrize('field,old,new', [('slot_max', 6, 1), ('enabled', False, True)])
 def test_stale_checkout_restart(tmp_path, field, old, new):

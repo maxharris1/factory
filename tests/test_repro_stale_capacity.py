@@ -6,6 +6,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from lib import settings_apply
 from lib.device_monitor import DeviceMonitor
 from lib.device_pool import DevicePool
@@ -13,6 +15,8 @@ from lib.queue import SQLiteJobQueue
 from lib.settings_apply import Applier, SettingsRequest
 from tests import test_remote_start as remote
 from tests.test_settings_apply import SignalTransport, loaded
+
+pytestmark = pytest.mark.usefixtures("local_overlay")
 
 BOX = """\
 devices:

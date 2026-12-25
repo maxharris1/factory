@@ -31,6 +31,8 @@ from tests.procs import alive
 from tests.test_heal import MACHINES_WITH_ACCOUNTS
 from tests.test_settings_apply import FAKE_SERVICE, NOW, OWNER, Box, _orch_yml, holding
 
+pytestmark = pytest.mark.usefixtures("local_overlay")
+
 WAITERS = frozenset({"waiter:claude-bot", "waiter:codex-bot"})
 
 
@@ -38,7 +40,7 @@ class Restarts:
     def __init__(self, tmp_path: Path, *, codes: list[int] | None = None,
                  owned: frozenset[str] = WAITERS | {"poller"}, **host: object):
         self.box = Box(tmp_path, codes=codes)
-        config = health.load_machines(self.box.machines)
+        config = health.load_machines(self.box.base)
         self.host = Host(
             device="box", devices=frozenset({"box", "pc"}),
             slots=health.expected_components(config, None).slots,
@@ -81,7 +83,7 @@ class Restarts:
         for flag in flags:
             (config / flag).touch()
         self.applier = dataclasses.replace(self.applier, look=functools.partial(
-            device_requests.host_for, self.box.machines, None, config, self.box.state,
+            device_requests.host_for, self.box.base, None, config, self.box.state,
             self.box.tmp / "orch.db"))
 
     def during_first_restart(self, effect: Callable[[], object]) -> None:
@@ -105,7 +107,7 @@ class Restarts:
         code = settings_apply.main(
             ["apply", "--state", str(self.box.state),
              "--orch", str(_orch_yml(self.box.tmp, self.box.spool)),
-             "--machines", str(self.box.machines), "--deploy", str(self.box.deploy),
+             "--machines", str(self.box.base), "--deploy", str(self.box.deploy),
              "--config", str(config)],
             environ={"HOME": str(self.box.tmp), "PATH": "/usr/bin:/bin",
                      "SERVICE_LOG": str(service_log),
@@ -191,12 +193,12 @@ def test_reach_comes_from_the_device_probe_in_the_health_file(tmp_path: Path) ->
                                uptime=lambda: None)
     store.checked(health.DEVICE_PROBE, "pc", pid=7, interval=health.PROBE_SECONDS)
 
-    host = device_requests.host_for(box.machines, None, tmp_path / "config", box.state, db, NOW)
+    host = device_requests.host_for(box.base, None, tmp_path / "config", box.state, db, NOW)
 
     assert host.reach("pc") == "pc is out of reach: never reached"
     assert host.reach("box") is None
     store.beat(health.DEVICE_PROBE, "pc", pid=7, interval=health.PROBE_SECONDS)
-    host = device_requests.host_for(box.machines, None, tmp_path / "config", box.state, db, NOW)
+    host = device_requests.host_for(box.base, None, tmp_path / "config", box.state, db, NOW)
     assert host.reach("pc") is None
 
 
@@ -251,7 +253,7 @@ def test_a_busy_qa_worker_is_refused_in_heals_words(tmp_path: Path, busy: str) -
     config = tmp_path / "config"
     config.mkdir()
     (config / "qa-worker-autostart").touch()
-    host = device_requests.host_for(r.box.machines, None, config, r.box.state, db, NOW)
+    host = device_requests.host_for(r.box.base, None, config, r.box.state, db, NOW)
     assert host.busy == {"qa-worker": heal.QA_BUSY}
     r.use(busy=host.busy)
     r.request("qa-worker")
@@ -267,7 +269,7 @@ def test_an_idle_qa_worker_is_not_busy(tmp_path: Path) -> None:
     db = tmp_path / "orch.db"
     health.HealthStore(db, devices={"box"}, clock=lambda: NOW).beat(
         health.QA_WORKER, "box", pid=1, active=False)
-    host = device_requests.host_for(box.machines, None, tmp_path / "config", box.state, db, NOW)
+    host = device_requests.host_for(box.base, None, tmp_path / "config", box.state, db, NOW)
     assert host.busy == {}
 
 
@@ -494,7 +496,7 @@ def test_a_real_waiter_restart_request_leaves_a_running_job_alive(tmp_path: Path
     state = home / ".local/state/factory"
     r = Restarts(tmp_path)
     r.applier = Applier(
-        machines=r.box.machines, state_dir=state, deploy=settings_apply.ROOT / "deploy",
+        machines=r.box.base, state_dir=state, deploy=settings_apply.ROOT / "deploy",
         approver="maxharris1", environ=_env(home), restart=(), pending=(), claims=holding({}),
         run=heal.run_service, clock=lambda: NOW,
         look=lambda now: dataclasses.replace(r.host, state=state / heal.STATE_NAME),

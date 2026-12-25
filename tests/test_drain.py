@@ -27,6 +27,8 @@ from tests.test_remote_start import (
     state,
 )
 
+pytestmark = pytest.mark.usefixtures("local_overlay")
+
 HARNESSES = ("claude", "codex", "cursor")
 SLEEPER = [sys.executable, "-c", "import time; time.sleep(120)"]
 

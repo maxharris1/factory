@@ -184,7 +184,10 @@ Both request shapes have the MAX_REQUEST_BYTES limit. The orch host judges
 routing policy and audits.
 A body with target "intake" ({target, expect, value}, both booleans) pauses
 or resumes the feeder's intake when expect is still intake.paused in
-status.json. A body with target "restart" ({target, device,
+status.json. A body with target "orch" ({target, field, expect, value,
+config}) changes one number listed in status.json orch_settings.fields, when
+expect and config, the fingerprint of the settings the page showed, are still
+the ones there. A body with target "restart" ({target, device,
 component}) asks the orch host to restart one service on a device shown in
 status.json, and one with target "update-code" ({target, device}) to bring
 that device's checkout up to date; the orch host judges reach and ownership.
@@ -4713,6 +4716,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             return self._venue_settings(session, payload)
         if payload.get("target") == "intake":
             return self._intake_settings(session, payload)
+        if payload.get("target") == "orch":
+            return self._orch_settings(session, payload)
         if payload.get("target") in ("restart", "update-code", "bootstrap"):
             return self._device_request(session, payload)
         field = payload.get("field")
@@ -4955,6 +4960,31 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             raise ApiError(404, "not-in-snapshot")
         if shown["paused"] != expect:
             raise ApiError(409, "changed")
+        request = {
+            "id": secrets.token_urlsafe(16),
+            "actor": session.login,
+            **payload,
+        }
+        self.server.spool.submit(request, applied_ids(status))  # type: ignore[attr-defined]
+        return 202, {"id": request["id"]}, []
+
+    def _orch_settings(self, session: Session, payload: dict):
+        if set(payload) != {"target", "field", "expect", "value", "config"}:
+            raise ApiError(400, "bad-keys")
+        status = read_status(self.server.source)  # type: ignore[attr-defined]
+        shown = status.get("orch_settings")
+        rows = shown.get("fields") if isinstance(shown, dict) else None
+        if not isinstance(rows, list):
+            raise ApiError(404, "not-in-snapshot")
+        row = next((item for item in rows if item["field"] == payload["field"]), None)
+        if row is None:
+            raise ApiError(400, "bad-field")
+        value = payload["value"]
+        if type(value) is not int or value not in range(row["min"], row["max"] + 1, row["step"]):
+            raise ApiError(400, "bad-value")
+        expect, now = payload["expect"], row["value"]
+        if payload["config"] != shown["config"] or type(expect) is not type(now) or expect != now:
+            raise ApiError(409, "changed", now="not set" if now is None else now)
         request = {
             "id": secrets.token_urlsafe(16),
             "actor": session.login,

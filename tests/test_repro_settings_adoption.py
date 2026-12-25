@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from lib import dashboard, live_settings, settings_apply
 from lib.device_monitor import DeviceMonitor
 from lib.device_pool import DevicePool
@@ -12,6 +14,8 @@ from lib.queue import SQLiteJobQueue
 from tests import test_feeder as intake
 from tests import test_remote_start as remote
 from tests.test_settings_apply import ENABLE_PC, SignalTransport, loaded
+
+pytestmark = pytest.mark.usefixtures("local_overlay")
 
 
 def enable(machines: Path, queue: SQLiteJobQueue, state: Path, device: str,

@@ -475,6 +475,12 @@ def _no_local_overlay():
         os.environ["ORCH_NO_LOCAL_OVERLAY"] = previous
 
 
+@pytest.fixture
+def local_overlay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Overlays on: the settings writer edits nothing but the overlay."""
+    monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY", raising=False)
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _no_real_db_backup(tmp_path_factory: pytest.TempPathFactory):
     """#66: `orch poll` backs up after every cycle; never to the real

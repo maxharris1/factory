@@ -22,6 +22,7 @@ from lib import (
     disk_wake,
     health,
     linear_webhook,
+    orch_settings,
     security_scan,
     usage_readings,
     usage_refresh,
@@ -163,6 +164,19 @@ def _settings_moved(started: tuple[Path, Path], orch_path: Path | None, machines
         return False
     _log_stderr("orch poll: the settings files moved; stopping to start on the new ones")
     return True
+
+
+def _record_settings(db_path: Path, orch_path: Path, started_with: str | None) -> None:
+    """Report the settings this poller runs on, for lib/orch_settings.py. An
+    edit while it was still reading them leaves it unsure which it has."""
+    sure = started_with is not None and orch_settings.fingerprint_of(orch_path) == started_with
+    if not sure:
+        _log_stderr(f"orch poll: {orch_path} changed while the poller was starting; restart it to be sure "
+                    "the change is in use")
+    try:
+        orch_settings.record_loaded(db_path, started_with if sure and started_with else "", time.time())
+    except sqlite3.Error as exc:
+        _log_stderr(f"orch poll: settings in use not recorded ({type(exc).__name__}: {exc})")
 
 
 def _merge_kick(dispatcher: Dispatcher, orch_path: Path | None) -> Callable[[], None]:
@@ -635,6 +649,7 @@ def _poll(argv: list[str]) -> int:
                 )
                 return 79
             started = (config_home.orch_yml(args.orch, root=ROOT), _machines_path(args.machines))
+            started_with = orch_settings.fingerprint_of(started[0])
             dispatcher, source = _runtime(
                 path,
                 args.orch,
@@ -693,6 +708,7 @@ def _poll(argv: list[str]) -> int:
                     settings_watcher = _settings_watcher(path, args.orch, args.machines)
                     if settings_watcher is not None:
                         settings_watcher.start()
+                    _record_settings(path, started[0], started_with)
                     signal.signal(signal.SIGTERM, stopper.on_term)
                     try:
                         loop.run(

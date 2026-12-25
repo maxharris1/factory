@@ -410,7 +410,7 @@ import yaml
 
 from lib import account_doctor, attention, dashboard_tree, disk_wake, epoch, exposure, item_owner, maint_weekly, wait_brief
 from lib import health as component_health
-from lib import cloud_dev, harness_report, intake_pause, live_settings, report_measures, routing_settings, venue_routing
+from lib import cloud_dev, harness_report, intake_pause, live_settings, orch_settings, report_measures, routing_settings, venue_routing
 from lib.config_overlay import apply_overlay, template_findings
 from lib.dashboard_accounts import identity_hash, read_accounts
 from lib.dashboard_config import REFRESH_DEFAULT, REFRESH_MAX, REFRESH_MIN
@@ -520,7 +520,7 @@ RELAY_STEPS = 40
 SETTINGS_AUDIT = "settings-audit.jsonl"
 SETTINGS_RESULTS = 50
 AUDIT_KEYS = ("id", "actor", "requested_at", "applied_at", "device", "field", "previous", "new",
-              "result", "error", "backup", "restarted", "pending", "version", "target", "account")
+              "result", "error", "backup", "restarted", "pending", "version", "target", "account", "config")
 AUDIT_RESULTS = ("applied", "pending", "ok", "signed-out", "mismatch", "expired", "cancelled", "failed", "refused")
 # The Linear share of the hourly API budget the poller allows itself
 # (lib/poll_source.py LINEAR_*_PER_HOUR * LINEAR_SHARE).
@@ -914,6 +914,7 @@ def collect_snapshot(
     alive: Alive | None = pid_alive,
     poll_seconds: int = POLL_SECONDS,
     orch: OrchConfig | None = None,
+    orch_path: Path | None = None,
     publish_seconds: float | None = None,
     uptime: component_health.Uptime | None = None,
     waiters: Mapping[str, Sequence[str] | None] | None = None,
@@ -931,7 +932,8 @@ def collect_snapshot(
     orch.yml's job_states (the stale threshold); `alive` checks a recorded
     runner pid on this host (lib/job_state.py), never over SSH. `orch` is
     the loaded orch.yml, which says whether the Linear listener and the
-    dashboard writer are expected to heartbeat (lib/health.py).
+    dashboard writer are expected to heartbeat (lib/health.py); `orch_path`
+    is its file, whose editable fields the Machine page shows.
     `publish_seconds` is how often a pushing writer publishes the snapshot
     (None for a one-off snapshot): the page keeps the component states it
     observed until a newer snapshot is overdue (lib/dashboard_page.py).
@@ -987,6 +989,7 @@ def collect_snapshot(
         usage = read_usage(connection, now, machines)  # issue #151
         accounts = read_accounts(connection, now, machines)
         live = live_settings.peek(connection)
+        loaded = (orch_settings.read_loaded(connection) or ("",))[0]
         routing_editor = routing_settings.editor(connection, routing_path, now=now)
         venue_editor = venue_routing.editor_snapshot(connection)
         pause = intake_pause.read(connection)
@@ -1103,7 +1106,8 @@ def collect_snapshot(
             "devices": devices,
             "held": {_clean(name, DEVICE_NAME_LIMIT): count for name, count in held.items() if count},
         },
-        "settings": _settings(db_path.parent / SETTINGS_AUDIT, live),
+        "settings": _settings(db_path.parent / SETTINGS_AUDIT, live, loaded),
+        "orch_settings": orch_settings.view(orch_path, loaded),
         "stuck": {
             "tickets": db["stuck_tickets"],
             "overdue_jobs": db["overdue_jobs"],
@@ -4165,20 +4169,20 @@ def _supersedes(later: dict, row: dict) -> bool:
             and isinstance(row["account"], str) and later["account"] == row["account"])
 
 
-def _settings(path: Path, live: live_settings.Live | None) -> dict:
+def _settings(path: Path, live: live_settings.Live | None, loaded: str) -> dict:
     start, end, lines = _log_tail(path, SETTINGS_RESULTS, RAW_LINE_LIMIT)
-    return {"results": _settings_rows(lines, live), "start": start, "end": end}
+    return {"results": _settings_rows(lines, live, loaded), "start": start, "end": end}
 
 
-def _settings_results(path: Path, live: live_settings.Live | None) -> list[dict]:
+def _settings_results(path: Path, live: live_settings.Live | None, loaded: str = "") -> list[dict]:
     """The last SETTINGS_RESULTS entries of the settings audit log (#777),
     oldest first, each cut to the AuditEntry keys with its strings clipped.
     A landed change that a later landed change replaced reads `superseded`
     (#990 f-2), so it never waits on a restart that can no longer finish it."""
-    return _settings_rows(read_log_tail(path, lines=SETTINGS_RESULTS), live)
+    return _settings_rows(read_log_tail(path, lines=SETTINGS_RESULTS), live, loaded)
 
 
-def _settings_rows(lines: list[str], live: live_settings.Live | None) -> list[dict]:
+def _settings_rows(lines: list[str], live: live_settings.Live | None, loaded: str) -> list[dict]:
     rows = []
     for line in lines:
         try:
@@ -4204,6 +4208,12 @@ def _settings_rows(lines: list[str], live: live_settings.Live | None) -> list[di
         elif row["result"] == "pending" and type(version) is int:
             if _every_service_uses(row["pending"], version, live) and _adopted_new(row, live):
                 row["result"] = "applied"
+    written = [r for r in rows if r["target"] == "orch" and r["result"] in ("applied", "pending")]
+    for row, later in zip(written, [*written[1:], None]):
+        if row["result"] == "pending" and later is not None:
+            row["result"], row["superseded_by"] = "superseded", later["id"]
+        elif row["result"] == "pending" and row["config"] == loaded:
+            row["result"] = "applied"
     return rows
 
 

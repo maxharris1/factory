@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from lib import live_settings
 from lib.device_monitor import DeviceMonitor
 from lib.device_pool import DevicePool
@@ -9,6 +11,8 @@ from lib.queue import SQLiteJobQueue
 from tests import test_remote_start as remote
 from tests.test_repro_settings_adoption import enable, page
 from tests.test_settings_apply import ENABLE_PC, SignalTransport, loaded
+
+pytestmark = pytest.mark.usefixtures("local_overlay")
 
 
 def separate_checkouts(tmp_path: Path):
@@ -50,7 +54,8 @@ def test_separate_checkout_false_ack(tmp_path: Path) -> None:
 def test_applied_once_the_waiters_own_file_holds_the_enable(tmp_path: Path) -> None:
     queue, audit, waiter, waiter_machines, shared_machines, _ = separate_checkouts(tmp_path)
     assert waiter.claim("claude") is None
-    waiter_machines.write_bytes(shared_machines.read_bytes())
+    waiter_machines.with_name("machines.local.yml").write_bytes(
+        shared_machines.with_name("machines.local.yml").read_bytes())
 
     claim = waiter.claim("claude")
 
