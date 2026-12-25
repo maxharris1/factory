@@ -171,8 +171,9 @@ def test_a_box_run_whose_key_file_is_not_text_starts_without_a_key(
     assert _shown(seen) == []
 
 
-def test_a_placed_run_publishes_no_part_of_its_accounts_key(tmp_path: Path) -> None:
-    seen = _placed_run(tmp_path, KEY.encode() + b"\n")
+@pytest.mark.parametrize("end", ["\n", ""])
+def test_a_placed_run_publishes_no_part_of_its_accounts_key(tmp_path: Path, end: str) -> None:
+    seen = _placed_run(tmp_path, f"{KEY}{end}".encode())
     raw = (tmp_path / "state" / "events.jsonl").read_text(encoding="utf-8")
     assert KEY in raw
     assert KEY.encode().hex() not in raw

@@ -758,7 +758,7 @@ def start_script(
             raise RemoteError(f"cannot bind secret environment name {sec_var!r}")
         secret_load = (
             f'if [ -s {shlex.quote(sec_path)} ]; then '
-            f'IFS= read -r {sec_var} < {shlex.quote(sec_path)} || exit {START_REFUSED}; '
+            f'{{ IFS= read -r {sec_var} < {shlex.quote(sec_path)} || [ -n "${sec_var}" ]; }} || exit {START_REFUSED}; '
             f'export {sec_var}; fi; '
         )
         dropped_exec = tuple(name for name in dropped if name != sec_var)
