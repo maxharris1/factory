@@ -128,6 +128,7 @@ STORY_HOLD = {
     "hold": "Hold at ship",
     "release": "Release the hold",
     "signIn": "Sign in as the approver to use this.",
+    "signInAgain": "GitHub needs a new sign-in before the hold can be read.",
     "checking": "Checking hold state...",
     "saving": "Saving...",
     "ok": {

@@ -18,6 +18,9 @@ COMMENT = "Comment on the PR\u2026"
 ENDED = _patched(HARNESS, [
     SCOPED_PICK,
     ("if (path === '/api/settings')", "if (path === '/api/act' || path === '/api/head')"),
+    ("    const answer = (evalsAnswer || {})[path] ||\n",
+     "    const raw = (evalsAnswer || {})[path];\n"
+     "    const answer = (Array.isArray(raw) ? (raw.length > 1 ? raw.shift() : raw[0]) : raw) ||\n"),
     ("    if (path !== '/api/session') asks.push(url);\n",
      "    if (path === '/api/comment') steps.push({comment: JSON.parse(opts.body), csrf: opts.headers['X-Factory-CSRF']});\n"
      "    if (path !== '/api/session') asks.push(url);\n"),
@@ -28,9 +31,10 @@ ENDED = _patched(HARNESS, [
       const last = thread.children[thread.children.length - 1];
       const inside = n => n ? n === thread || inside(n.parentNode) : false;
       const buttons = n => n.hidden ? [] : n.children.flatMap(c => c.tagName === 'button' ? [c.textContent] : buttons(c));
+      const off = n => n.children.flatMap(c => c.tagName === 'button' && c.disabled ? [c.textContent] : off(c));
       steps.push({ended: {last: last.textContent, heading: find(last, n => n.tagName === 'b')?.textContent,
         failures: last.children.filter(n => n.classList.contains('rv-fail')).map(n => n.textContent),
-        foot: foot.textContent, buttons: buttons(foot), pinned: !inside(foot), hash: location.hash,
+        foot: foot.textContent, buttons: buttons(foot), off: off(foot), pinned: !inside(foot), hash: location.hash,
         draft: find(foot, n => n.tagName === 'textarea')?.value}});
     } else if (kind === 'type') {
       document.activeElement.value = arg;
@@ -307,15 +311,54 @@ def test_a_pr_comment_github_refuses_twice_offers_a_sign_in_and_keeps_the_words(
     assert ended["draft"] == "please add a test" and "Post" in ended["buttons"]
 
 
-def test_a_head_read_github_refuses_twice_offers_a_sign_in(tmp_path: Path) -> None:
+GRANTED = {"/api/signin": {"status": 200, "body": {"user_code": "AB-12", "interval": 1}},
+           "/api/signin/poll": {"status": 200, "body": {"state": "signed-in", "login": "max", "csrf": "y"}}}
+SIGN_IN = ["click", {"button": "Sign in with GitHub"}]
+AGAIN = "GitHub needs a new sign-in before you can answer from here."
+
+
+def _head_reads(out: dict) -> int:
+    return out["asks"].count("/api/head")
+
+
+def _merge_ask(tmp_path: Path) -> dict:
+    tmp_path.mkdir(exist_ok=True)
     snapshot = _ask_snapshot(tmp_path)
-    snapshot["tickets"][0].update(state="awaiting-ok", wait={"why": "awaiting-ok", "comment_id": "123"}, actions=["ok"])
-    out = _ended(tmp_path, snapshot, ASK_URL,
-                 [["click", {"button": "Merge OK", "cls": "re-open"}], ["settle", None]],
+    snapshot["tickets"][0].update(state="awaiting-ok", wait={"why": "awaiting-ok", "comment_id": "123"}, actions=["ok", "close"])
+    return snapshot
+
+
+def test_a_head_read_github_refuses_twice_offers_a_sign_in_and_keeps_the_run_readable(tmp_path: Path) -> None:
+    out = _ended(tmp_path, _merge_ask(tmp_path), ASK_URL, [["settle", None], END, ["poll", {}], ["settle", None], END],
                  SIGNED_IN | {"/api/head": GITHUB_401})
+    for ended in [s["ended"] for s in out["steps"] if "ended" in s]:
+        assert AGAIN in ended["foot"]
+        assert ended["buttons"] == ["Merge OK", "Close", "Sign in with GitHub"] and ended["off"] == ["Merge OK", "Close"]
     page = out["html"]["storyview"]
-    assert "Sign in with GitHub" in page and "Your GitHub sign-in has ended." in page
-    assert [s["post"] for s in out["steps"] if "post" in s] == [{"repo": "maxharris1/cleffy", "pr": 40}]
+    assert "Sign in to read this run." not in page and "How this run ended" in page
+    assert "then send" not in page and "Nothing was posted" not in page
+    assert _head_reads(out) == 1, "a refused read is not repeated"
+
+
+def test_the_head_is_read_again_after_the_new_sign_in(tmp_path: Path) -> None:
+    out = _ended(tmp_path, _merge_ask(tmp_path), ASK_URL, [
+        ["settle", None], SIGN_IN, ["settle", None], END, ["poll", {}], ["settle", None], END,
+    ], SIGNED_IN | GRANTED | {"/api/head": [GITHUB_401, {"status": 200, "body": {"head": "a" * 40}}]})
+    waiting, back = [s["ended"] for s in out["steps"] if "ended" in s]
+    assert "AB-12" in waiting["foot"] and waiting["heading"] == "How this run ended", "the run stays readable meanwhile"
+    assert "Your answer is for commit aaaaaaa." in back["foot"] and AGAIN not in back["foot"]
+    assert back["buttons"] == ["Merge OK", "Close"] and back["off"] == []
+    assert _head_reads(out) == 2
+
+
+def test_a_head_read_that_finds_no_session_shows_the_page_as_signed_out(tmp_path: Path) -> None:
+    for status, body in ((401, {"error": "no-session"}), (403, {"error": "csrf"})):
+        out = _ended(tmp_path, _merge_ask(tmp_path / str(status)), ASK_URL, [["settle", None]],
+                     SIGNED_IN | {"/api/head": {"status": status, "body": body}})
+        page = out["html"]["storyview"]
+        assert "Sign in to read this run." in page and "Your GitHub sign-in has ended." in page
+        assert "then send" not in page and "Nothing was posted" not in page
+        assert _head_reads(out) == 1
 
 
 def test_no_pr_no_comment_no_ask(tmp_path: Path) -> None:

@@ -96,6 +96,12 @@ its qa_runs round, else "unknown". skill_paths is a list, or
 since a whole one reads as an opaque token and would be redacted; a value
 that is not a digest is one part.
 
+Asked commit: a `tickets` row waiting on awaiting-ok, visual-qa-review or
+qa-parked carries `asked_head_parts`, the full commit SHA its ship hold or QA
+pause was recorded for, as such a list. The row has no such key when no full
+SHA was recorded. The page compares it with the PR's live head, so an answer
+for a newer commit takes one more press.
+
 CI (#717): `ci_runs` is {runs, failures} from the ci_jobs table the poller
 writes. A run is one ticket head's jobs, from every workflow; its status
 is derived, never stored: any job in progress, or some done and some
@@ -2923,6 +2929,14 @@ def _digest(value: str) -> list[str]:
     return [value[i : i + 16] for i in range(0, len(value), 16)]
 
 
+_ASKED_HEAD = {"awaiting-ok": "hold_head", "visual-qa-review": "hold_head", "qa-parked": "paused_head"}
+
+
+def _asked_head(wait: max_actions.Wait | None, facts: dict[str, str | None]) -> dict[str, list[str]]:
+    head = facts.get(_ASKED_HEAD.get(wait.why, "")) if wait else None
+    return {"asked_head_parts": _digest(head)} if head and len(head) == 40 and _DIGEST.fullmatch(head) else {}
+
+
 def _qa_job_rows(connection: sqlite3.Connection, tables: set[str]) -> dict[str, sqlite3.Row]:
     if "qa_runs" not in tables:
         return {}
@@ -3374,6 +3388,7 @@ def _read_db(
                     **({"external_at": epoch.read(row["external_at"])} if row["external_at"] is not None else {}),
                     **({"linear_state": _clean(row["linear_state"], 64)} if row["linear_state"] else {}),
                     **acting,
+                    **_asked_head(wait, facts),
                     **({"owner": owner} if owner is not None else {}),
                 }
             )
