@@ -2,15 +2,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from scripts.select_tests import ALWAYS_INCLUDE, select_tests
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_isolated_lib_module_selects_small_targeted_set() -> None:
-    selected = select_tests(["lib/approve_rule.py"], root=ROOT)
+    selected = select_tests(["lib/account_migrate.py"], root=ROOT)
     assert selected is not None
-    assert "tests/test_approve_rule.py" in selected
+    assert "tests/test_account_migrate.py" in selected
     assert len(selected) < 40
     for core in ALWAYS_INCLUDE:
         assert core in selected
@@ -105,6 +107,24 @@ def test_dispatch_submodule_selects_split_and_composition_invariants() -> None:
     assert selected is not None
     assert "tests/test_dispatch_split.py" in selected
     assert "tests/test_dispatcher_composition.py" in selected
+
+
+@pytest.mark.parametrize("changed", ["lib/dispatch/verdict/t4.py", "lib/hold.py", "lib/hook_t8.py", "lib/rule_engine.py", "lib/commands/job.py"])
+def test_gate_change_selects_the_dispatcher_and_merge_queue_suites(changed: str) -> None:
+    selected = select_tests([changed], root=ROOT)
+    assert selected is not None
+    assert "tests/test_dispatcher.py" in selected
+    assert "tests/test_merge_queue.py" in selected
+    assert "tests/test_hold_merge_queue.py" in selected
+    assert "tests/test_ship_hold.py" in selected
+
+
+@pytest.mark.parametrize("changed", ["factory.md", "orch.yml"])
+def test_a_hold_config_change_selects_the_hold_suites(changed: str) -> None:
+    selected = select_tests([changed], root=ROOT)
+    assert selected is not None
+    assert "tests/test_hold_blocks_handoff.py" in selected
+    assert "tests/test_factory_hold.py" in selected
 
 
 def test_two_hop_non_hub_chain_selects_downstream_caller_tests() -> None:
