@@ -25,7 +25,10 @@ job whose folder is gone. A folder
 that is a dead owner's worktree has its uncommitted work saved as
 `jobs-kept/<job-id>/worktree.patch` and its unpushed commits pinned as
 `refs/orch-kept/<job-id>` just before that rename, and its `<job-id>.json`
-record is retired with the folder. A record with no folder whose owner is
+record is retired with the folder. A placed job's own checkout has both saved
+there as files, its commits as `unpushed.bundle` (lib/job_leftovers.py says how
+to restore them), and a folder whose work cannot be saved is put back and
+reported kept with the error. A record with no folder whose owner is
 gone is retired the same way. Once nothing else of a job is left under
 `jobs/`, its `.lock` is unlinked last, while still held, when the host's
 plan says `unlink_lock`; a holder that waited on it relocks the new file. A
@@ -58,7 +61,12 @@ the bot owns, so on a work root several bots share the device leaves the rest
 alone. It holds a flock on `cleanup-<bot>.lock` beside orch.db for the whole
 pass, and exits 75 at once when another pass for that bot holds it. A pass
 that exits non-zero ends its output with one `orch cleanup run: failed:` line
-naming the first failing target, or the exception after its traceback.
+naming the first failing target, or the exception after its traceback. A folder
+an error has kept STUCK_AFTER_SECONDS after its job finished fails the pass the
+same way, so the bot's waiter raises its `cleanup-failing` row (lib/waiter.py)
+naming the oldest such folder and the error, until the folder is dealt with. A
+pass in which every job it tried to clean up failed with an unexpected exception
+fails at once: the fault is likely the pass's own.
 
 `orch cleanup run --backlog --root [LOGIN@]DEVICE:PATH` (issue #1766) sweeps a
 work root DEVICE no longer lists in machines.yml with the same backlog plan,
@@ -160,6 +168,8 @@ from lib.wait import BUSY_TIMEOUT_SECONDS, OWNING_BOTS, is_locked
 DEFAULT_GRACE_HOURS = 6.0
 BOT_GRACE_MINUTES = 10
 TIMEOUT_SECONDS = 3600.0
+STUCK_AFTER_SECONDS = 3 * 24 * 3600.0
+UNEXPECTED = "error: unexpected "
 MARK = "orch-cleanup:"
 FINISHED = ("done", "failed", "cancelled")
 ACTIVE = ("queued", "running")
@@ -596,6 +606,7 @@ class Report:
     held: tuple[str, ...] = ()
     pruned: dict[str, int] = field(default_factory=dict)
     failed: str | None = None
+    stuck: str | None = None
 
     @property
     def bytes_freed(self) -> int:
@@ -603,7 +614,10 @@ class Report:
 
     def to_json(self) -> str:
         return json.dumps(
-            {"removed": self.removed, "kept": self.kept, "dry_run": self.dry_run,
+            {"removed": self.removed, "dry_run": self.dry_run,
+             # A file name that is not UTF-8 could not be printed by the host.
+             "kept": {job_id: reason.encode("utf-8", "backslashreplace").decode()
+                      for job_id, reason in self.kept.items()},
              "held": list(self.held), "pruned": self.pruned, "bytes_freed": self.bytes_freed}
         )
 
@@ -902,10 +916,16 @@ def _retire(root: Path, job_id: str, gone: Path, size: int, *, siblings: bool,
     try:
         job_leftovers.retire(root, job_id, gone, siblings=siblings, finished_at=finished_at,
                              removed_bytes=size)
-    except (OSError, worktrees.WorktreeError) as exc:
+    except Exception as exc:
         left = _deleted_bytes(gone) if os.path.lexists(gone) else 0
-        return max(size - left, 0), f"error: {exc}".splitlines()[0]
+        return max(size - left, 0), _error(exc)
     return size, None
+
+
+def _error(exc: Exception) -> str:
+    """The kept reason of one job, so that nothing its folder holds stops the pass for the others."""
+    expected = isinstance(exc, (OSError, worktrees.WorktreeError))
+    return (f"error: {exc}" if expected else f"{UNEXPECTED}{type(exc).__name__}: {exc}").splitlines()[0]
 
 
 def _put_back(aside: Path, job_id: str) -> str | None:
@@ -948,8 +968,8 @@ def _finish_crashed(root: Path, plan: Plan, locks: bool) -> tuple[dict[str, int]
                         job_leftovers.commit_record(root, job_id)
                     removed[job_id] = 0
                     _unlink_held_lock(jobs, job_id, plan, locked)
-        except (OSError, worktrees.WorktreeError) as exc:
-            kept[job_id] = f"error: {exc}".splitlines()[0]
+        except Exception as exc:
+            kept[job_id] = _error(exc)
     return removed, kept
 
 
@@ -979,8 +999,8 @@ def _orphan_records(root: Path, plan: Plan,
                     worktrees.retire_record(root, record)
                     _unlink_held_lock(jobs, job_id, plan, locked)
                 removed[job_id] = 0
-        except (OSError, worktrees.WorktreeError) as exc:
-            kept[job_id] = f"error: {exc}".splitlines()[0]
+        except Exception as exc:
+            kept[job_id] = _error(exc)
     return removed, kept
 
 
@@ -995,8 +1015,8 @@ def _unlink_stranded_locks(jobs: Path, plan: Plan) -> dict[str, str]:
         try:
             with _claim_lock(jobs, job_id, wait=False, create=False) as locked:
                 _unlink_held_lock(jobs, job_id, plan, locked)
-        except OSError as exc:
-            kept[job_id] = f"error: {exc}".splitlines()[0]
+        except Exception as exc:
+            kept[job_id] = _error(exc)
     return kept
 
 
@@ -1016,8 +1036,8 @@ def _orphan_temps(jobs: Path, plan: Plan) -> dict[str, str]:
                         kept[job_id] = f"error: {failed}".splitlines()[0]
                         continue
                     _unlink_held_lock(jobs, job_id, plan, locked)
-        except OSError as exc:
-            kept[job_id] = f"error: {exc}".splitlines()[0]
+        except Exception as exc:
+            kept[job_id] = _error(exc)
     return kept
 
 
@@ -1059,6 +1079,8 @@ def _hold(root: Path, plan: Plan, scan: Callable[[Path], set[str] | None]) -> Re
                     held.append(job_id)
         except OSError as exc:
             kept[job_id] = f"error: could not set aside {folder}: {exc}".splitlines()[0]
+        except Exception as exc:
+            kept[job_id] = _error(exc)
     return Report(removed, kept, plan.dry_run, tuple(sorted(held)))
 
 
@@ -1095,9 +1117,9 @@ def _finish(root: Path, plan: Plan, scan: Callable[[Path], set[str] | None]) -> 
                     continue
                 try:
                     job_leftovers.save_work(root, job_id, aside)
-                except (OSError, worktrees.WorktreeError) as exc:
+                except Exception as exc:
                     kept[job_id] = (_put_back(aside, job_id)
-                                    or f"error: {exc}".splitlines()[0])
+                                    or _error(exc).replace(str(aside), str(jobs / job_id)))
                     continue
                 size = _deleted_bytes(aside)
                 aside.rename(gone)
@@ -1109,8 +1131,8 @@ def _finish(root: Path, plan: Plan, scan: Callable[[Path], set[str] | None]) -> 
                     kept[job_id] = error
                     continue
                 _unlink_held_lock(jobs, job_id, plan, locked)
-        except (OSError, worktrees.WorktreeError) as exc:
-            kept[job_id] = f"error: {exc}".splitlines()[0]
+        except Exception as exc:
+            kept[job_id] = _error(exc)
     return Report(removed, kept, False)
 
 
@@ -1263,6 +1285,37 @@ def _device_call(transport: CaptureTransport, target: Target, plan: Plan, owner_
         return "device step printed an unreadable report"
 
 
+def _stuck(target: Target, plan: Plan, kept: Mapping[str, str], now: float) -> str | None:
+    """The folders an error has kept STUCK_AFTER_SECONDS after their jobs finished, on one line."""
+    held = sorted((plan.finished_at[job_id], job_id) for job_id, reason in kept.items()
+                  if reason.startswith("error") and job_id in plan.finished_at
+                  and plan.finished_at[job_id] < now - STUCK_AFTER_SECONDS)
+    if not held:
+        return None
+    oldest = held[0][1]
+    more = f" (and {len(held) - 1} more)" if held[1:] else ""
+    return (f"{target.remote.workdir_root}/jobs/{oldest}{more} not cleaned up "
+            f"{STUCK_AFTER_SECONDS / 86400:.0f} days after its job finished, save or delete it by hand: "
+            f"{kept[oldest].removeprefix('error: ')}")
+
+
+def _all_failed(outcomes: Iterable[tuple[Target, Report | str]]) -> str | None:
+    """The first job's error when every job the pass tried failed with an unexpected exception."""
+    first = None
+    for target, outcome in outcomes:
+        if isinstance(outcome, str):
+            continue
+        errors = {job_id: reason for job_id, reason in sorted(outcome.kept.items())
+                  if reason.startswith("error") and not job_id.startswith(f"{job_leftovers.KEPT_ROOT}/")}
+        if outcome.removed.keys() - errors.keys() or any(
+                not reason.startswith(UNEXPECTED) for reason in errors.values()):
+            return None
+        for job_id, reason in errors.items():
+            first = first or (f"{_label(target)}: every job this pass tried failed: "
+                              f"{job_id}: {reason.removeprefix('error: ')}")
+    return first
+
+
 def _set_aside_only(hold: Report, held: Report, cause: str) -> Report:
     stuck = {i: f"error: set aside as {i}{SET_ASIDE}, {FINISH} step did not finish"
              for i in hold.held}
@@ -1373,7 +1426,9 @@ def run(db: Path, machines, transport: CaptureTransport, *, now: float, grace_ho
             (t, clean_target(transport, t, db, plan, reasons, sweep is not None, script))
             for t in group],
             by_root.values())
-        return [pair for group in done for pair in group]
+        return [(target, outcome if isinstance(outcome, str)
+                 else replace(outcome, stuck=_stuck(target, plan, outcome.kept, now)))
+                for group in done for target, outcome in group]
 
 
 ALREADY_RUNNING = 75
@@ -1479,6 +1534,10 @@ def main(argv: list[str], *, clock: Callable[[], float] = time.time,
                    if isinstance(outcome, str) or outcome.failed), None)
     if failed is None and replay is not None and replay.failed:
         failed = f"replay: {replay.failed}"
+    failed = failed or _all_failed(outcomes)
+    if failed is None:  # last, so that a stuck folder does not hide a target that failed
+        failed = next((f"{target.label} {outcome.stuck}" for target, outcome in outcomes
+                       if not isinstance(outcome, str) and outcome.stuck), None)
     if failed is None:
         return 0
     print(f"orch cleanup run: failed: {failed}", flush=True)

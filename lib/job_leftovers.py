@@ -3,7 +3,8 @@
 The archive mirrors `jobs/`: the job folder's kept files go to
 `jobs-kept/<id>/<id>/`, and `<id>.run`, `<id>.brief.md` and `<id>.launched`
 to `jobs-kept/<id>/` under their own names. A folder keeps each top-level
-regular file that HEAD does not track, every `.orch-worker*` record, and the
+regular file that HEAD does not track, every `.orch-worker*` record, the work
+only its own checkout holds (worktrees.keep_placed_work), and the
 same one level down in a subfolder that is a checkout (the local layout's
 `repo/`). `venv/` and `interrogate-*` trees are scratch and never kept, even
 when they hold their own `.git`. Other trees, symlinks and the checkout itself
@@ -15,6 +16,22 @@ the siblings also deletes the job's temp dir `jobs/<id>.tmp`. A crash after the
 `.gone` rename leaves `jobs/<id>.gone` or a `kept.json.tmp` behind for the next
 pass to finish. `prune_kept` deletes every whole archive it owns that is older
 than KEPT_MAX_AGE_SECONDS, and all but the KEPT_KEEP newest of each bot's.
+
+To restore a placed job's work, in a clone of its repo that fetched origin
+(K is the archive, `<sha>` the first line of `worktree.patch`, or
+`refs/restored/orch-head/0` when there is no patch):
+
+    git fetch K/unpushed.bundle '+refs/*:refs/restored/*'   # if there is one
+    git checkout <sha> && git apply K/worktree.patch
+
+then copy what you need of its top-level files from `K/<id>/`. When the bundle
+lacks prerequisite commits, their branch is gone from origin: `git fetch origin
+<commit>` each first. `orch-head/0` is where the job's HEAD was, `orch-head/1`
+and on the HEADs of worktrees it added, `orch-stash/<n>` its stashes; one that
+origin holds is absent. `index.patch` is what was staged, when that differs.
+
+Not saved: ignored files, a bare repository among them, and, while the checkout
+has core.fileMode=false, a changed executable bit.
 """
 
 from __future__ import annotations
@@ -93,18 +110,32 @@ def _free(path: Path) -> Path:
     return candidate
 
 
+def _targets(dest: Path, job_id: str, folder: Path) -> list[tuple[Path, Path]]:
+    """Each kept entry of folder and its place in dest; raises when a symlink leads out of dest."""
+    moves = [(entry, dest / job_id / entry.relative_to(folder)) for entry in kept_entries(folder)]
+    for path in {dest, dest / job_id, *(target.parent for _, target in moves)}:
+        if path.is_symlink():
+            raise worktrees.WorktreeError(f"{path} is a symlink")
+    return moves
+
+
 def save_work(root: Path, job_id: str, folder: Path) -> None:
+    _targets(root / KEPT_ROOT / job_id, job_id, folder)
     record = root / "jobs" / f"{job_id}.json"
     if os.path.lexists(record):
         worktrees.keep_work(root, record, folder, root / KEPT_ROOT / job_id)
     elif (folder / ".git").is_file():
         raise worktrees.WorktreeError(f"{folder} is a worktree with no job record")
+    elif os.path.lexists(folder / ".git"):
+        worktrees.keep_placed_work(
+            folder, root / KEPT_ROOT / job_id, scratch=lambda name: _scratch(Path(name)),
+            moved=frozenset(entry.name for entry in _kept_files(folder)))
 
 
 def archive(root: Path, job_id: str, gone: Path, *, siblings: bool) -> None:
     jobs = root / "jobs"
     dest = root / KEPT_ROOT / job_id
-    moves = [(entry, dest / job_id / entry.relative_to(gone)) for entry in kept_entries(gone)]
+    moves = _targets(dest, job_id, gone)
     if siblings:
         moves += [(jobs / f"{job_id}{suffix}", dest / f"{job_id}{suffix}")
                   for suffix in ARCHIVED_SIBLINGS]
@@ -131,6 +162,7 @@ def retire(root: Path, job_id: str, gone: Path, *, siblings: bool, finished_at: 
         path.relative_to(dest).as_posix()
         for base, _, names in os.walk(dest) for path in (Path(base, name) for name in names)
         if path not in (record, pending) and not path.is_symlink() and path.is_file())
+    pending.unlink(missing_ok=True)
     pending.write_text(json.dumps({
         "id": job_id, "finished_at": finished_at, "archived": archived,
         "removed_bytes": removed_bytes, "at": time.time()}))
