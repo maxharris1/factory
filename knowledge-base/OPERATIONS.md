@@ -29,6 +29,12 @@ the ok must come from a login that `trusted_logins` maps to that name. The
 [approver rule tests](../tests/test_approver_rule.py) drive the dispatcher through
 each case.
 
+At each start a waiter asks the operating system whether its account can read
+`hosts.yml` in `approver_gh_config_dir`, or, with that unset, in the profile `gh`
+would use, and logs one `warning:` line when it can. It never opens the file and
+stops no job. The [profile check tests](../tests/test_approver_profile_check.py)
+cover each case.
+
 ## Compare a draft with a QA brief
 
 Run `orch check-ticket --repo owner/name --draft draft.md --existing-brief brief.md`
