@@ -124,6 +124,30 @@ def test_a_read_without_include_sets_the_end_lines_core_from_githubs_headers(ser
     assert source.cycle_clock.end().endswith("; core 4321/5000 resets 15m")
 
 
+def test_an_unchanged_main_ci_read_sends_its_etag_and_is_not_billed(server: Server) -> None:
+    runs = "/repos/acme/widgets/actions/runs?branch=main&event=push&status=completed&per_page=100&page=1"
+    jobs = "/repos/acme/widgets/actions/runs/7/jobs?filter=latest&per_page=100&page=1"
+    run = {"id": 7, "workflow_id": 1, "head_sha": SHA, "conclusion": "failure", "run_attempt": 1,
+           "updated_at": "2026-12-25T00:00:00Z"}
+    server.script(
+        runs,
+        Reply(body=json.dumps({"workflow_runs": [run]}), headers=(("Content-Type", JSON), ("ETag", 'W/"a"'))),
+        Reply(status=304),
+    )
+    server.script(jobs, Reply(body=json.dumps({"jobs": [{"id": 71, "name": "test", "conclusion": "failure"}]})))
+    source, _ = poller(Forks(), client(server.port))
+
+    first = source.github.base_checks(REPO, "main")
+    source.cycle_clock.end()
+    source.cycle_clock.start()
+    second = source.github.base_checks(REPO, "main")
+
+    assert first == second and first["test"].conclusion == "failure"
+    assert server.paths() == [runs, jobs, runs]
+    assert server.header(2, "If-None-Match") == ['W/"a"']
+    assert source.cycle_clock.billed_calls == 0
+
+
 def test_a_graphql_quota_leaves_the_core_quota_alone(server: Server) -> None:
     rate = (("X-RateLimit-Limit", "5000"), ("X-RateLimit-Reset", str(RESET)))
     core = (("Content-Type", JSON), ("X-RateLimit-Resource", "core"), ("X-RateLimit-Remaining", "3999"), *rate)
