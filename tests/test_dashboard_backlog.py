@@ -1378,3 +1378,20 @@ def test_the_backlog_page_is_served_under_the_strict_csp(pack: dict, tmp_path: P
     for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "fetch(",
                  "requestAnimationFrame(", "http", "//"):
         assert sink not in backlog.SCRIPT, sink
+
+
+@needs_node
+@pytest.mark.parametrize("retry", [False, True])
+def test_a_label_github_refuses_twice_offers_a_sign_in_on_that_row(pack: dict, tmp_path: Path, retry: bool) -> None:
+    snapshot = {**_snapshot(tmp_path / "seed"), **pack}
+    out = _label_harness(tmp_path, snapshot, [
+        ["session", {"signed_in": True, "login": "max", "csrf": "label-test"}],
+        ["press", ["data-action", "show-all"]], ["click-label", READY_BUTTON[0]],
+        ["reply", [502, {"error": "github", "github_status": 401, **({"retry": True} if retry else {})}]],
+        ["label-buttons", None],
+    ])
+    (buttons,) = out["steps"]
+    said = [b["ref"] for b in buttons if "GitHub returned HTTP 401 for this label request." in b["row"]]
+    offered = [b["ref"] for b in buttons if "Sign in with GitHub" in b["row"]]
+    assert said == [READY_BUTTON[0]] and offered == ([] if retry else said)
+    assert all(b["disabled"] is not retry for b in buttons)

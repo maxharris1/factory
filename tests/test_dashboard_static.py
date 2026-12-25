@@ -210,7 +210,7 @@ def test_require_auth_reads_allows_auth_js_only_before_signin(tmp_path: Path) ->
     )
     handler.client_address = ("127.0.0.1", 0)
     handler._action_client = lambda: "127.0.0.1"
-    handler._cookie = lambda _: None
+    handler._cookies = lambda _: []
     out: list[tuple[int, str, bytes]] = []
     handler._send = lambda code, data, ctype, **kw: out.append((code, ctype, data))
     handler._json = lambda code, data: out.append((code, "application/json", json.dumps(data).encode()))

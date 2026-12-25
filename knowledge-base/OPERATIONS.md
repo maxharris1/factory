@@ -880,7 +880,8 @@ and works from every address in `DASHBOARD_ACTION_CLIENTS`. `Sign out` ends it i
 that browser. `Sign out all devices` ends every session and every sign-in still
 under way. If the dashboard could not remove a session, the page says so.
 
-To cut off a lost device, use `Sign out all devices`.
+To cut off a lost device, use `Sign out all devices`. Revoking the GitHub grant stops
+its GitHub actions but [does not end its session](../tests/test_dashboard_github_token.py).
 If an address was removed from `DASHBOARD_ACTION_CLIENTS`, also sign out all devices
 before going back to an older server release.
 

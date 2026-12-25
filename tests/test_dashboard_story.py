@@ -459,6 +459,23 @@ def test_a_posted_comment_keeps_a_draft_typed_while_it_was_sending(tmp_path: Pat
     assert sent["draft"] == "unsent follow-up"
 
 
+@needs_node
+@pytest.mark.parametrize("retry", [False, True])
+def test_a_comment_github_refuses_twice_offers_a_sign_in(tmp_path: Path, retry: bool) -> None:
+    snapshot = _with_ci(_fixture(tmp_path), "601")
+    refused = json.dumps({"error": "github", "github_status": 401, **({"retry": True} if retry else {})})
+    harness = _patched(COMMENT_HARNESS, [(
+        "return Promise.resolve({status: 200, ok: true,\n      json: () => Promise.resolve({url: "
+        "'https://github.com/maxharris1/cleffy/pull/601#issuecomment-1'})});",
+        f"return Promise.resolve({{status: 502, ok: false, json: () => Promise.resolve({refused})}});")])
+    out = run_harness(tmp_path, harness, render_static_assets(snapshot)["app.js"], snapshot, "story", STORY_IDS,
+                      [["click", {"cls": "st-post"}], ["settle", None]], _query(RUNNING), tickets_json(snapshot))
+    markup = out["html"]["storyview"]
+    assert ("Sign in with GitHub" in markup) is not retry
+    assert ("Your GitHub sign-in has ended. Sign in again, then send. Nothing was posted." in markup) is not retry
+    assert ("error: github 401" in markup) is retry
+
+
 TICKET_SAMPLES = ("factory#2045", "#2045", "#2129", "3f715b63", "6450e951", "$2.21", "Pool claude-cloud", "14m 59s",
                   "19s ago", "claude-opus-5-5", "3.8M", "696eb5ac")
 

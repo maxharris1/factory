@@ -131,13 +131,18 @@ def test_composer_keeps_a_refused_message_and_shows_the_reason(tmp_path: Path) -
     assert out["steps"][-1]["run"]["rows"] == []
 
 
-def test_composer_requests_a_pin_and_refreshes_the_session_on_github_401(tmp_path: Path) -> None:
+@pytest.mark.parametrize("retry", [False, True])
+def test_a_pin_github_refuses_twice_offers_a_sign_in_and_a_passing_401_does_not(tmp_path: Path, retry: bool) -> None:
     out = _drive(tmp_path, [READ, *_send("Pin this", True), READ],
-                 answer={"status": "queued", "pinned": False, "pin_error": "github", "github_status": 401})
+                 answer={"status": "queued", "pinned": False, "pin_error": "github", "github_status": 401,
+                         **({"retry": True} if retry else {})})
     before, after = _read(out)
-    assert not before["disabled"] and "github" in after["output"]
+    assert not before["disabled"]
     assert _posts(out)[0]["post"] == {"op": "nudge", "text": "Pin this", "pin_to_pr": True}
-    assert out["asks"][-2:] == [STEER, "/api/session"]
+    page = out["html"]["storyview"]
+    assert ("Sign in with GitHub" in page) is not retry
+    assert ("The message is queued, but it was not pinned: your GitHub sign-in has ended." in page) is not retry
+    assert (after is not None and "Pin failed: github" in after["output"]) is retry
 
 
 def test_delivery_before_the_post_reply_keeps_the_next_draft_and_one_block(tmp_path: Path) -> None:
