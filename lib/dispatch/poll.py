@@ -90,6 +90,10 @@ class PollMixin:
             self.record_poll_exception(name, "-", exc)
 
     def poll_once(self, source: PollSource) -> None:
+        with self.queue.reuse_connections():
+            self._poll_once(source)
+
+    def _poll_once(self, source: PollSource) -> None:
         begin = getattr(source, "begin_cycle", None)
         end = getattr(source, "end_cycle", None)
         if hasattr(source, "cycle_clock"):
@@ -226,6 +230,15 @@ class PollMixin:
         whose read does not have both yet is left to the next full cycle, and so
         is one whose read fails.
         """
+        with self.queue.reuse_connections():
+            self._poll_nudged(source, keys, finished)
+
+    def _poll_nudged(
+        self,
+        source: PollSource,
+        keys: Collection[tuple[str, str]],
+        finished: Collection[tuple[str, str]],
+    ) -> None:
         self._reset_cycle_state(source)
         tracked: list[TrackedTicket] = []
         with self._phase("tracked-read"):

@@ -33,8 +33,11 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 import uuid
-from collections.abc import Collection
+import weakref
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal, Protocol
@@ -279,6 +282,93 @@ class _ClosingConnection(sqlite3.Connection):
                 advance_wal_close_mtime(path, prev_mtime_ns)
 
 
+class _Idle(list["_ReusedConnection"]):
+    """The connections one reuse_connections() block has open and nobody is using."""
+
+    ended = False
+
+
+class _ReusedConnection(sqlite3.Connection):
+    """A connection that goes back to its thread's idle list where another would close.
+
+    Leaving the outermost `with`, or close(), commits or rolls back as usual, then
+    closes the cursors it handed out (an unread one would hold an old snapshot)
+    and undoes the settings a borrower may have changed.
+    """
+
+    _db_path: Path | None = None
+    _idle: _Idle | None = None
+    _depth = 0
+
+    def _lend(self, idle: _Idle) -> None:
+        self._idle = idle
+        self._cursors: list[weakref.ref[sqlite3.Cursor]] = []
+        (self._timeout_ms,) = super().execute("PRAGMA busy_timeout").fetchone()
+
+    def _track(self, cursor: sqlite3.Cursor) -> sqlite3.Cursor:
+        self._cursors.append(weakref.ref(cursor))
+        return cursor
+
+    def cursor(self, *args, **kwargs):  # type: ignore[override]
+        return self._track(super().cursor(*args, **kwargs))
+
+    def execute(self, *args):  # type: ignore[override]
+        return self._track(super().execute(*args))
+
+    def executemany(self, *args):  # type: ignore[override]
+        return self._track(super().executemany(*args))
+
+    def __enter__(self):  # type: ignore[override]
+        if self._idle is not None and self in self._idle:
+            self._idle.remove(self)
+        self._depth += 1
+        return super().__enter__()
+
+    def __exit__(self, exc_type, exc_val, exc_tb):  # type: ignore[override]
+        self._depth -= 1
+        try:
+            return super().__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            if self._depth == 0:
+                self.close()
+
+    def close(self) -> None:
+        if self._idle is None:
+            super().close()
+            return
+        if self in self._idle:
+            return
+        if self._idle.ended:
+            self.retire()
+            return
+        self._depth = 0
+        for ref in self._cursors:
+            cursor = ref()
+            if cursor is not None:
+                cursor.close()
+        self._cursors.clear()
+        try:
+            if self.in_transaction:
+                self.rollback()
+            self.row_factory = sqlite3.Row
+            self.isolation_level = ""
+            super().execute(f"PRAGMA busy_timeout = {self._timeout_ms}").close()
+        except sqlite3.Error:
+            self.retire()
+            return
+        self._idle.append(self)
+
+    def retire(self) -> None:
+        """Close for good, moving the database's mtime on as _ClosingConnection does."""
+        path = self._db_path
+        self._idle = None
+        wrote = path is not None and self.total_changes > 0
+        prev_mtime_ns = db_mtime_ns(path) if wrote else None
+        super().close()
+        if wrote:
+            advance_wal_close_mtime(path, prev_mtime_ns)
+
+
 class SQLiteJobQueue:
     def __init__(
         self,
@@ -288,6 +378,7 @@ class SQLiteJobQueue:
     ):
         self.path = path
         self.clock = clock
+        self._reuse = threading.local()
         self._initialize()
 
     def now(self) -> float:
@@ -295,6 +386,28 @@ class SQLiteJobQueue:
 
     def connect(self) -> sqlite3.Connection:
         return self._connect()
+
+    @contextmanager
+    def reuse_connections(self) -> Iterator[None]:
+        """Within this block, connect() on this thread reuses connections instead of opening one each call.
+
+        A new connection parses the whole schema before its first statement, far
+        more work than most of the reads here. Nothing stays open after the block,
+        other threads are unaffected, and a connection still in use is never
+        shared: a nested connect() gets another one.
+        """
+        if getattr(self._reuse, "idle", None) is not None:
+            yield
+            return
+        idle = _Idle()
+        self._reuse.idle = idle
+        try:
+            yield
+        finally:
+            self._reuse.idle = None
+            idle.ended = True
+            for connection in tuple(idle):
+                connection.retire()
 
     def enqueue(
         self,
@@ -974,8 +1087,19 @@ class SQLiteJobQueue:
             raise QueueError("failure is missing or already handled")
 
     def _connect(self) -> sqlite3.Connection:
+        idle = getattr(self._reuse, "idle", None)
+        if idle is None:
+            return self._open()
+        if idle:
+            return idle.pop()
+        connection = self._open(_ReusedConnection)
+        connection._db_path = self.path
+        connection._lend(idle)
+        return connection
+
+    def _open(self, factory: type[sqlite3.Connection] | None = None) -> sqlite3.Connection:
         connection = sqlite3.connect(
-            self.path, timeout=BUSY_TIMEOUT_SECONDS, factory=_ClosingConnection
+            self.path, timeout=BUSY_TIMEOUT_SECONDS, factory=factory or _ClosingConnection
         )
         connection._db_path = self.path
         connection.row_factory = sqlite3.Row
