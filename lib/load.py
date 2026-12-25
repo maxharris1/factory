@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import pickle
 from dataclasses import dataclass
 
 import yaml
@@ -88,10 +90,19 @@ UniqueKeyLoader.add_constructor(
 )
 
 
+@functools.lru_cache(maxsize=32)
+def _packed(text: str) -> bytes:
+    return pickle.dumps(yaml.load(text, Loader=UniqueKeyLoader), pickle.HIGHEST_PROTOCOL)
+
+
 def load_yaml(text: str) -> object:
-    """The parsed document; any malformed text raises yaml.YAMLError."""
+    """The parsed document; any malformed text raises yaml.YAMLError.
+
+    The poller and dashboard read the same few files again and again, so the last
+    documents parsed are kept. Each call returns its own copy. Errors are not kept.
+    """
     try:
-        return yaml.load(text, Loader=UniqueKeyLoader)
+        return pickle.loads(_packed(text))
     except yaml.YAMLError:
         raise
     except Exception as exc:
