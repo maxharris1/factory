@@ -355,6 +355,8 @@ class T4Mixin:
         covered = self._approval_carries(ticket, approved_head, current_head)
         if not covered:
             return self._queue_patch_review(ticket, comment, current_head, accepted_ready=accepted_ready)
+        if self._pre_ready_unmet(ticket, current_head):
+            return False, "approve-pre-ready-unmet"
         if ship == "handoff" and _stack_wait(ticket, current_head) is not None:
             return False, "stacked-handoff-waits"
         gated = self._approve_qa(ticket, comment, current_head, reported_round, accepted_ready=accepted_ready)

@@ -30,7 +30,9 @@ from lib.dispatch.helpers import (
     _detail_field,
     _detail_round_number,
     _grok_logical_key,
+    _handoff_fields,
     _is_report_evidence_job,
+    _matching_head,
     _post_to,
     _resolve_plan_routing,
     _routing_payload,
@@ -49,6 +51,8 @@ from lib.handoff import HandoffError, parse_comment
 from lib.max_actions import wait_facts, wait_of
 from lib.queue import (
     LOCAL_GATE_PASSED,
+    PRE_READY_FAILED,
+    PRE_READY_PASSED,
     STOPPED_BY_APPROVER,
     Job,
     JobRequest,
@@ -1186,6 +1190,40 @@ class DetailMixin:
             (ticket.repo.lower(), ticket.ticket_id, LOCAL_GATE_PASSED),
         )
         return next((head for row in rows if (head := passed_head(row["detail"])) is not None), None)
+
+    def _pre_ready_unmet(self, ticket: TrackedTicket, head: str) -> bool:
+        """Whether head is a build's or fix's push that its pre_ready check refused
+        or has yet to see. A push by a person or by GitHub's update button gets no
+        such check, so a head with no result ships unless a fix that may have pushed
+        it is still open. A fix queued for its first attempt has pushed nothing."""
+        if ticket.factory.pre_ready is None:
+            return False
+        readies = {
+            item.id for item in ticket.comments
+            if item.edited_at is None
+            and (fields := _handoff_fields(item)).get("kind") == "ready"
+            and _matching_head(fields.get("head", ""), head) is not None
+        }
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        with self._connect() as connection:
+            results = connection.execute(
+                "SELECT event, detail FROM job_events WHERE repo = ? AND ticket_id = ? "
+                "AND event IN (?, ?) ORDER BY recorded_at DESC, id DESC",
+                (*key, PRE_READY_FAILED, PRE_READY_PASSED),
+            )
+            for row in results:
+                if row["event"] == PRE_READY_PASSED:
+                    if passed_head(row["detail"]) == head:
+                        return False
+                elif str(row["detail"]).removeprefix("handoff ").partition(":")[0] in readies:
+                    return True
+            fixes = connection.execute(
+                "SELECT head FROM jobs WHERE lower(repo) = ? AND ticket_id = ? AND action = 'fix' "
+                "AND (state = 'running' OR (state = 'queued' AND attempt > 1) "
+                "OR (state = 'failed' AND failure_handled = 0))",
+                key,
+            ).fetchall()
+        return any(_matching_head(str(row["head"] or ""), head) is None for row in fixes)
 
     def _answers(self, ticket: TrackedTicket) -> list[dict[str, str | None]]:
         answers: list[dict[str, str | None]] = []

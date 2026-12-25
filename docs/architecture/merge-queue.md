@@ -23,6 +23,7 @@ effect on eligibility, retries or priority.
 | --- | --- |
 | Green CI with a conflict or a branch behind base | The checks ran on the earlier head. Look for an update job and its builder, then fresh checks on the pushed commit. |
 | Waiting for a CI rerun | The dispatcher limits automatic retries per head. A matching failure on the base branch can hold the PR until the base recovers. |
+| Your ok on a held PR does nothing | `review.pre_ready` failed at this head, or a fix that may have pushed it has not finished (outcome `approve-pre-ready-unmet`). It ships once a ready passes the check. If the retry was cancelled, push a new commit. |
 | Updating base for a long time | Inspect the builder's job and heartbeat in the ticket. A second failed update stops the ticket for attention. |
 | New commit needs review | Check that the approval covers the latest commit. A substantive conflict resolution needs another review. |
 | Approval on hold or waiting for an approver | Inspect the ticket's hold and the current head before acting. Green checks alone cannot release a hold. |
