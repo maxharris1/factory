@@ -42,6 +42,10 @@ if [[ -f "$dir/fail.$verb${unit:+.$unit}" || -f "$once" ]]; then
     echo "Interactive authentication required." >&2
     exit 1
 fi
+# As systemd: a unit it has no file for is "not-found", and it cannot be disabled or enabled.
+known() {
+    [[ -e "$dir/enabled.$unit" || -e "$dir/active.$unit" || -e "${DASHBOARD_UNIT_DIR:-$dir}/$unit" ]]
+}
 start() {
     echo active >"$dir/active.$unit"
     case "$unit" in
@@ -70,10 +74,20 @@ case "$verb" in
         [[ "$state" == active ]]
         ;;
     is-enabled)
+        if ! known; then
+            echo not-found
+            exit 4
+        fi
         state="$(cat "$dir/enabled.$unit" 2>/dev/null || echo disabled)"
         echo "$state"
         [[ "$state" == enabled ]]
         ;;
+    enable | disable)
+        if ! known; then
+            echo "Failed to $verb unit: Unit file $unit does not exist." >&2
+            exit 1
+        fi
+        ;;&
     enable)
         echo enabled >"$dir/enabled.$unit"
         [[ -z "$now" ]] || start
@@ -151,6 +165,10 @@ class Units:
             (self.dir / f"active.{unit}").write_text(active + "\n", encoding="utf-8")
         if enabled is not None:
             (self.dir / f"enabled.{unit}").write_text(enabled + "\n", encoding="utf-8")
+
+    def forget(self, unit: str) -> None:
+        for kind in ("active", "enabled"):
+            (self.dir / f"{kind}.{unit}").unlink()
 
     def fail(self, *call: str) -> None:
         (self.dir / ".".join(("fail", *call))).touch()
@@ -677,8 +695,59 @@ def _changes(units: Units) -> list[str]:
     return [call for call in units.calls() if not call.startswith(("is-", "show "))]
 
 
+def test_install_works_on_a_host_that_never_had_the_static_unit(node: Node, app: HTTPServer) -> None:
+    node.write_env(app.server_address[1])
+    node.units.forget(STATIC_UNIT)
+    for _ in range(2):
+        result = node.install()
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "live: " in result.stdout
+    assert _changes(node.units) == ["daemon-reload", f"enable {HTTP_UNIT}", f"restart {HTTP_UNIT}"] * 2
+    assert node.units.state(HTTP_UNIT) == ("active", "enabled")
+
+
+@pytest.mark.parametrize("call", [("daemon-reload",), ("enable", HTTP_UNIT), ("restart", HTTP_UNIT)],
+                         ids=lambda call: call[0])
+def test_a_failed_install_without_a_static_unit_stops_the_http_unit_and_says_so(
+        node: Node, app: HTTPServer, call: tuple[str, ...]) -> None:
+    node.write_env(app.server_address[1])
+    node.units.forget(STATIC_UNIT)
+    node.units.fail(*call)
+    result = node.install()
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"systemctl {' '.join(call)} failed; stopping {HTTP_UNIT}, so nothing serves 8090" in result.stderr
+    assert "reverting" not in result.stderr
+    assert _changes(node.units)[-1] == f"disable --now {HTTP_UNIT}"
+    assert not [change for change in _changes(node.units) if STATIC_UNIT in change]
+    assert node.units.state(HTTP_UNIT) == ("inactive", "disabled")
+
+
+@pytest.mark.parametrize("active", ["active", "inactive"])
+def test_install_disables_a_static_unit_that_systemd_knows_from_another_directory(
+        node: Node, app: HTTPServer, active: str) -> None:
+    node.write_env(app.server_address[1])
+    node.units.set(STATIC_UNIT, active=active, enabled="enabled")
+    result = node.install()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "not installed" not in result.stdout
+    assert node.units.state(STATIC_UNIT) == ("inactive", "disabled")
+    assert node.units.state(HTTP_UNIT) == ("active", "enabled")
+
+
+def test_a_failed_install_goes_back_to_a_static_unit_from_another_directory(node: Node, app: HTTPServer) -> None:
+    node.write_env(app.server_address[1])
+    node.units.set(STATIC_UNIT, active="active", enabled="enabled")
+    node.units.fail("enable", HTTP_UNIT)
+    result = node.install()
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"reverting to {STATIC_UNIT}" in result.stderr and "nothing serves 8090" not in result.stderr
+    assert node.units.state(STATIC_UNIT) == ("active", "enabled")
+    assert node.units.state(HTTP_UNIT) == ("inactive", "disabled")
+
+
 def test_install_cuts_over_and_ends_live(node: Node, app: HTTPServer) -> None:
     node.write_env(app.server_address[1])
+    node.write_static_unit()
     result = node.install()
     assert result.returncode == 0, result.stdout + result.stderr
     assert "live: " in result.stdout
@@ -693,6 +762,7 @@ def test_install_cuts_over_and_ends_live(node: Node, app: HTTPServer) -> None:
 def test_install_reverts_to_the_static_unit_when_the_app_never_goes_live(
         node: Node, static_server: HTTPServer) -> None:
     node.write_env(static_server.server_address[1])
+    node.write_static_unit()
     result = node.install(DASHBOARD_START_WAIT="1")
     assert result.returncode == 1, result.stdout + result.stderr
     assert "SimpleHTTP/0.6" in result.stderr
@@ -703,6 +773,7 @@ def test_install_reverts_to_the_static_unit_when_the_app_never_goes_live(
 
 def test_install_reverts_when_systemctl_restart_fails(node: Node, app: HTTPServer) -> None:
     node.write_env(app.server_address[1])
+    node.write_static_unit()
     node.units.fail("restart", HTTP_UNIT)
     result = node.install()
     assert result.returncode == 1, result.stdout + result.stderr
@@ -716,6 +787,7 @@ def test_install_reverts_when_systemctl_restart_fails(node: Node, app: HTTPServe
 def test_install_rerun_fails_when_a_cutover_systemctl_call_fails(
         node: Node, app: HTTPServer, call: tuple[str, ...]) -> None:
     node.write_env(app.server_address[1])
+    node.write_static_unit()
     assert node.install().returncode == 0
     node.units.fail(*call)
     result = node.install()
