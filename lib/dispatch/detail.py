@@ -628,8 +628,12 @@ class DetailMixin:
     ) -> JobRequest:
         if (
             request.action == "review"
-            and request.recipient in self.refused_harnesses
+            and request.recipient != ticket.factory.reviewer_harness
             and ticket.factory.reviewer_harness not in self.refused_harnesses
+            and (
+                request.recipient in self.refused_harnesses
+                or request.recipient in {writer.harness for writer in self._started_writers(ticket)}
+            )
         ):
             return _review_for_reviewer_of_record(ticket, request)
         return request
