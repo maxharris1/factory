@@ -1759,7 +1759,12 @@ class Waiter:
                     "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' "
                     "AND name IN ('ci_waits', 'job_events')"
                 ).fetchone()[0]
-                rows = [] if tables < 2 else connection.execute(
+                if tables < 2 or connection.execute(
+                    "SELECT 1 FROM ci_waits WHERE reason = ? LIMIT 1",
+                    (LOCAL_GATE_WAITING,),
+                ).fetchone() is None:
+                    return
+                rows = connection.execute(
                     """
                     SELECT waits.comment_id, events.id, events.job_id, jobs.repo,
                         events.event, events.detail, events.recorded_at

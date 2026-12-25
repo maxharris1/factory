@@ -454,3 +454,36 @@ def test_a_newer_ready_that_queued_review_retires_the_older_wait(
 
     assert _actions(queue) == ["review"]
     assert _wait(queue) is None
+
+
+
+def test_retry_waiting_gates_skips_job_events_scan_when_no_local_gate_waits(
+    tmp_path: Path, origin: str
+) -> None:
+    waiter, db, _job_id, _log = remote_waiter(tmp_path, origin, _factory_text("exit 75"), FEATURE)
+    _waiting(db, COMMENT, origin)
+
+    for setup_sql in (
+        "DELETE FROM ci_waits",
+        "UPDATE ci_waits SET reason = 'ci-pending'",
+    ):
+        with sqlite3.connect(db) as connection:
+            connection.execute(setup_sql)
+            connection.commit()
+
+        statements: list[str] = []
+        real_connect = waiter.queue.connect
+
+        def tracing_connect() -> sqlite3.Connection:
+            conn = real_connect()
+            conn.set_trace_callback(statements.append)
+            return conn
+
+        waiter.queue.connect = tracing_connect  # type: ignore[method-assign]
+        try:
+            waiter._retry_waiting_gates()
+        finally:
+            waiter.queue.connect = real_connect  # type: ignore[method-assign]
+
+        assert statements, f"expected ci_waits check query for {setup_sql}"
+        assert not any("JOIN job_events" in s for s in statements), statements
