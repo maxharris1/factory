@@ -18,9 +18,11 @@ from lib.commands.common import (
     _machines_path,
     _runtime_config,
 )
+from lib.factory_md import FactoryConfig
 from lib.linear_upload import HttpLinear, LinearClient
 from lib.machines_yml import orch_host
 from lib.orch_yml import OrchConfig, Project
+from lib.poll.errors import FactoryVersionError
 from lib.poll_source import LivePollSource
 from lib.qa_runners import claude_cloud as _claude_cloud  # noqa: F401
 from lib.qa_runners import cursor_cloud as _cursor_cloud  # noqa: F401
@@ -82,13 +84,20 @@ def _project_context_lookup(
 ) -> Callable[[str], cloud_dev.CloudRepoContext | None]:
     projects: dict[str, Project] = {p.repo.lower(): p for p in config.projects}
     vis_cache: dict[str, artifact_store.ArtifactVisibility] = {}
+    last: dict[str, FactoryConfig] = {}
 
     def lookup(repo: str) -> cloud_dev.CloudRepoContext | None:
         project = projects.get(repo.lower())
         if project is None or project.factory_ref is None:
             return None
         try:
-            factory = source._factory_at(project.repo, project.factory_ref)
+            factory, held = source._factory_at(project.repo, project.factory_ref), False
+            last[repo.lower()] = factory
+        except FactoryVersionError:
+            # A held repo starts no new job, and one that runs here may finish.
+            if (known := last.get(repo.lower())) is None:
+                return None
+            factory, held = known, True
         except Exception:
             return None
         key = repo.lower()
@@ -98,6 +107,7 @@ def _project_context_lookup(
             factory=factory,
             visibility=vis_cache[key],
             tracker=factory.tickets,
+            held=held,
         )
 
     return lookup

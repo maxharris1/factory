@@ -149,6 +149,7 @@ from lib.queue import (
     JobRequest,
     QueueError,
     _job,
+    held_repos,
     job_venue,
     plan_round,
     restored_claim,
@@ -1252,6 +1253,7 @@ class JobsMixin:
                 if lane_limit.recipient_paused(connection, recipient, now, serving.get(recipient))
             }
             paused = lane_limit.paused_through(connection, now, serving)
+            held = held_repos(connection)
         backed_off = self._backed_off_through()
         outstanding = self.queue.outstanding()
         queued = {job.id: job.request.recipient for job in outstanding if job.state == "queued"}
@@ -1259,6 +1261,9 @@ class JobsMixin:
             if queued.get(job_id) != recipient:
                 del self._eligible_at[job_id]
         for job in outstanding:
+            if job.state == "queued" and job.request.repo.lower() in held:
+                self._restart_queue_wait(job, now)
+                continue
             try:
                 if job.state == "queued" and self._failover_exhausted(job, placement, now):
                     continue
@@ -1304,7 +1309,9 @@ class JobsMixin:
                 if not self.queue.mark_timed_out(job) and job.state == "running":
                     self._note_timeout_held(job, now)
         for job in self.queue.unhandled_failures():
-            self._t6(job)
+            # A held repo's failed job waits for the update: its retry could not start.
+            if job.request.repo.lower() not in held:
+                self._t6(job)
         self._ensure_all_stuck_wakes()
         self._deliver_grok_jobs(deferred_grok_jobs)
         self.inbox.drain()

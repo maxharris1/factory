@@ -17,7 +17,7 @@ from lib.dispatch.types import (
     TrackedTicket,
 )
 from lib.max_actions import past_go
-from lib.queue import SQLiteJobQueue
+from lib.queue import SQLiteJobQueue, held_repos
 
 LinearMove = Literal["hand-off", "resume", "done", "canceled"]
 
@@ -194,9 +194,11 @@ class LinearStates:
                 """,
                 tuple(sorted(TERMINAL_STATES)),
             ).fetchall()
+            held = held_repos(connection)
         return tuple(
             TicketRef(repo=str(row["repo"]), ticket_id=str(row["ticket_id"]), tracker="linear")
             for row in rows
+            if str(row["repo"]).lower() not in held
         )
 
     def apply_moves(self, only: Container[tuple[str, str]] | None = None) -> None:
