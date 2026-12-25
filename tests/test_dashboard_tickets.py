@@ -1142,7 +1142,7 @@ HELD_HARNESS = POLL_HARNESS.replace(
     "      steps.push({pressed: ids['mc-tk-projects'].children\n"
     "        .filter(b => b.attrs['aria-pressed'] === 'true').map(b => b.attrs['data-tk-project'])});\n"
     "      held.splice(0).forEach(fn => fn());\n"
-    "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+    "      await new Promise(resolve => realSetTimeout(resolve, 0));\n"
     "    } else if (kind === 'poll') {",
 )
 
@@ -1472,7 +1472,7 @@ HELD_DETAILS_HARNESS = POLL_HARNESS.replace(
     "      const beforeKey = beforeFold ? beforeFold.attrs['data-fold'] : null;\n"
     "      const openedInitial = !!(beforeFold && beforeFold.open);\n"
     "      held.splice(0).forEach(fn => fn());\n"
-    "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+    "      await new Promise(resolve => realSetTimeout(resolve, 0));\n"
     "      const afterFold = find(ids['mc-tk-log-body'], n => 'data-fold' in n.attrs);\n"
     "      const afterMore = find(ids['mc-tk-body'], n => n.attrs['data-more'] === 'Build');\n"
     "      const afterEarlier = find(ids['mc-tk-shipped-body'], n => n.attrs['data-earlier'] === '1');\n"

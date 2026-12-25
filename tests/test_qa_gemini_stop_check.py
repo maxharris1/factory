@@ -326,7 +326,7 @@ def _descendants(stopped: str) -> dict[str, str]:
 @linux
 @pytest.mark.parametrize("reaping,driver,cases,descendants", [
     ("prompt", None, PASSED, _descendants("none")),
-    ("delayed", None, UNCONFIRMED, _descendants("exited-unreaped")),
+    ("delayed", "plain", UNCONFIRMED, _descendants("exited-unreaped")),
     ("prompt", "live", UNCONFIRMED, _descendants("live")),
     ("prompt", "live+no-pidfd", UNCONFIRMED, _descendants("live")),
     ("prompt", "live-unobservable", UNCONFIRMED, _descendants("unobservable")),
@@ -334,7 +334,10 @@ def _descendants(stopped: str) -> dict[str, str]:
     ("prompt", "unobservable", PASSED, _descendants("none")),
 ])
 def test_supervisor_comparison(tmp_path, reaping, driver, cases, descendants):
+    started = time.monotonic()
     data, report = _supervised(tmp_path, reaping, driver)
+    assert time.monotonic() - started < 30
+    assert data["profile"]["kill_grace_seconds"] == 5
     assert data["cases"] == cases and data["descendants"] == descendants
     if cases == PASSED:
         assert data["status"] == "ready" and data["reason"] is None
@@ -343,28 +346,13 @@ def test_supervisor_comparison(tmp_path, reaping, driver, cases, descendants):
     assert len(report["reaped"]) == 2
     if driver is not None:
         assert report["confirm_gone"] == [1, 1, 1]
-
-
-@linux
-def test_keeps_original_deadline(tmp_path):
-    started = time.monotonic()
-    data, report = _supervised(tmp_path, "delayed", "plain")
-    assert time.monotonic() - started < 30
-    assert data["cases"] == UNCONFIRMED and data["descendants"] == _descendants("exited-unreaped")
-    assert data["profile"]["kill_grace_seconds"] == 5
-    assert report["confirm_gone"] == [1, 1, 1]
-    assert [entry["after_check"] for entry in report["reaped"]] == [True, True]
-
-
-@linux
-@pytest.mark.parametrize("driver,observed,code", [
-    ("live", "live", -signal.SIGKILL), ("live-unobservable", "unobservable", 0),
-])
-def test_cleans_only_owned_fixtures(tmp_path, driver, observed, code):
-    data, report = _supervised(tmp_path, "prompt", driver)
-    assert data["descendants"] == _descendants(observed)
-    assert report["decoys"] == [True, True]
-    assert [entry["code"] for entry in report["reaped"]] == [code, code]
+    if (reaping, driver) == ("delayed", "plain"):
+        assert [entry["after_check"] for entry in report["reaped"]] == [True, True]
+    # Cleanup kills only its own fixtures: a live one by signal, an unobservable one by its released hold.
+    if driver in ("live", "live-unobservable"):
+        assert report["decoys"] == [True, True]
+        code = -signal.SIGKILL if driver == "live" else 0
+        assert [entry["code"] for entry in report["reaped"]] == [code, code]
 
 
 @linux
