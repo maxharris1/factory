@@ -139,6 +139,17 @@ def test_the_handoff_rule_matches_the_box_for_text_and_events(
     assert done.stdout == (expected + "\n" if expected else "")
 
 
+def test_a_report_that_follows_relayed_output_starts_its_own_line(tmp_path: Path) -> None:
+    report = "ORCH-WORKER-ENV 41423d310000\n"
+    late = remote.Exchanged(0, b"end\n", f"{report}{remote.FOLLOW_MARK} 11 exited 0\n")
+    sink_path = tmp_path / "out"
+    with sink_path.open("wb") as sink:
+        follower(Script([launched(), polled(7, "running", b"profile"), late]), Clock(), sink).run(
+            "LAUNCH", b"", Stop()
+        )
+    assert sink_path.read_bytes() == b"profile\n" + report.encode() + b"end\n"
+
+
 def test_the_follower_relays_the_environment_report_once_before_the_log_and_removes_it(
     tmp_path: Path,
 ) -> None:

@@ -20,6 +20,7 @@ from lib.dispatch.helpers import (
     _ticket_block,
     plan_mode_of as plan_mode_of,
     plan_slot_for as plan_slot_for,
+    step_lineage,
 )
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import (
@@ -1961,19 +1962,10 @@ class PlanCoordinator:
 
     def latest_step(self, ticket: TrackedTicket) -> tuple[str, int] | None:
         with self.connect() as connection:
-            row = connection.execute(
-                """
-                SELECT recipient, generation FROM jobs
-                WHERE lower(repo) = ? AND ticket_id = ? AND action = 'plan'
-                  AND attempt = 1
-                ORDER BY created_at DESC, id DESC
-                LIMIT 1
-                """,
-                (ticket.repo.lower(), ticket.ticket_id),
-            ).fetchone()
-        if row is None:
+            lineage = step_lineage(connection, ticket.repo, ticket.ticket_id, ("plan",))
+        if not lineage:
             return None
-        return str(row["recipient"]), int(row["generation"])
+        return str(lineage[-1]["recipient"]), int(lineage[-1]["generation"])
 
 
 def gap_of(comment: Comment) -> tuple[str, str] | None:

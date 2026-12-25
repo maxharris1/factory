@@ -154,7 +154,11 @@ class FakeGh:
         elif endpoint.endswith("/reviews?per_page=100"):
             value = []
         elif "/pulls/" in endpoint:
-            value = {**self.pull, "head": {"sha": self.head, **self.pull.get("head", {})}}
+            value = {
+                "changed_files": len(self.files or ()),
+                **self.pull,
+                "head": {"sha": self.head, **self.pull.get("head", {})},
+            }
         elif endpoint.endswith("/comments?per_page=100"):
             value = self.comments
         elif endpoint.endswith("/check-runs?per_page=100"):

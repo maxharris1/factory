@@ -305,6 +305,25 @@ def test_a_ready_with_a_short_head_of_the_pr_completes(tmp_path: Path, store: Pa
     assert done(db, job, "1008") == 0
 
 
+@pytest.mark.parametrize("outcome", [None, "rejected-approve-author", "rejected-unregistered-verdict", "queued-external"])
+def test_a_review_cannot_finish_with_a_verdict_already_turned_down(
+    tmp_path: Path, store: Path, capsys, outcome: str | None
+) -> None:
+    db, queue, job = running_job(tmp_path, action="review", recipient="codex")
+    serve_handoff(store, job, "1009", verdict="APPROVE")
+    with queue.connect() as connection:
+        connection.execute(
+            "CREATE TABLE handled_comments (repo TEXT, ticket_id TEXT, comment_id TEXT, outcome TEXT)"
+        )
+        if outcome is not None:
+            connection.execute("INSERT INTO handled_comments VALUES (?, '42', '1009', ?)", (REPO, outcome))
+
+    turned_down = (outcome or "").startswith("rejected-")
+    assert done(db, job, "1009", "codex-bot") == int(turned_down)
+    assert row(db, job.id)["state"] == ("running" if turned_down else "done")
+    assert ("post a new verdict for this review" in capsys.readouterr().err) is turned_down
+
+
 def test_a_verdict_on_another_head_fails(tmp_path: Path, store: Path, capsys) -> None:
     db, _, job = running_job(tmp_path, action="review", recipient="codex")
     serve_handoff(store, job, "1009", head=OTHER_HEAD)
