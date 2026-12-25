@@ -176,8 +176,9 @@ from lib.heal import _webhook
 from lib.job_cleanup import ALREADY_RUNNING
 from lib.health import LOADED_VERSION, checkout_sha
 from lib.orch_yml import Approvals, OrchConfig, approvals, load_orch_yml
-from lib.pre_ready import ContextUnavailable, check_environ, checks_for, first_failure
+from lib.pre_ready import ContextUnavailable, HeadCheck, check_environ, checks_for, first_failure
 from lib.pre_ready import run as run_check
+from lib.pre_ready_ci import left_to_run
 from lib.pstack_pin import LOCK_PATH, ROOT as FACTORY_CHECKOUT
 from lib.queue import (
     LOCAL_GATE_EVENTS,
@@ -1705,12 +1706,25 @@ class Waiter:
     ) -> str | None:
         """#503, #1463: a fitting ready runs the base factory.md's head checks
         at the ready's head, in a throwaway worktree of the shared clone (the
-        remote run's checkout is on its device)."""
+        remote run's checkout is on its device). A check required CI already
+        proved there is recorded without a run."""
         ready = ready_at(expected, comment_id, read)
         if ready is None:
             return None
         source = GhContextSource(config, retry_log=lambda line: self.log(f"job {job_id}: {line}"))
-        checks = checks_for(source, expected.repo, ready.base)
+
+        def passed(check: HeadCheck, reason: str | None = None) -> None:
+            retry_locked(
+                lambda: self.queue.record_head_check(
+                    job_id, event=check.passed_event, comment_id=comment_id,
+                    head=ready.head, reason=reason, proof=proof,
+                )
+            )
+
+        checks = left_to_run(
+            checks_for(source, expected.repo, ready.base), expected.repo, ready, read, passed,
+            lambda line: self.log(f"job {job_id}: {line}"),
+        )
         if not checks:
             return None
         with detached_checkout(
@@ -1721,12 +1735,7 @@ class Waiter:
                 checkout,
                 ready.head,
                 check_environ(os.environ, approvals(config)),
-                lambda check: retry_locked(
-                    lambda: self.queue.record_head_check(
-                        job_id, event=check.passed_event, comment_id=comment_id,
-                        head=ready.head, proof=proof,
-                    )
-                ),
+                passed,
             )
         if failed is None:
             return None
