@@ -1638,6 +1638,23 @@ def test_p14_review_shipper_raises_unless_every_gate_holds(
         ).fetchone()[0] == 0
 
 
+def test_an_ok_waits_out_a_run_that_is_still_going_and_fails_on_one_that_needs_a_person(tmp_path: Path) -> None:
+    actions = FakeReviewActions()
+    _dispatcher, _queue, shipper, source, fresh = accepted(tmp_path, actions)
+
+    def reads(*unsettled: str) -> None:
+        ci = CIResult("pending", pending=unsettled, unsettled=unsettled)
+        source.tickets = (replace(fresh, ci={HEAD_A: ci}),)
+
+    reads("ci.yml (in_progress)")
+    with pytest.raises(RetryableStateError, match="not green yet"):
+        shipper.inner.ship(ship_request())
+    reads("ci.yml (startup_failure) needs a rerun")
+    with pytest.raises(ShipError, match="needs a rerun"):
+        shipper.inner.ship(ship_request())
+    assert actions.fast_forwards == [] and actions.merges == []
+
+
 class SnapshotThenFreshSource(FakeSource):
     """The poll reads the snapshot; every later read is the fresh ticket."""
 

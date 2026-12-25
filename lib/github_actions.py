@@ -83,7 +83,11 @@ from urllib.parse import quote
 
 from lib.dispatch.helpers import _base_mismatch
 from lib.dispatch.types import (
+    ACTIONS_READ_MISSING,
     CHECK_FAILED,
+    NEEDS_APPROVAL,
+    NEEDS_NAMING,
+    NEEDS_RERUN,
     BaseCheck,
     Cause,
     CheckRow,
@@ -1157,6 +1161,8 @@ class GitHubReviewActions:
         *,
         required_checks: Sequence[str] = (),
         facts: CheckFacts | None = None,
+        pull: PullHead | None = None,
+        settle: bool = False,
     ) -> CIResult:
         """Check runs and commit statuses on head.
 
@@ -1189,6 +1195,12 @@ class GitHubReviewActions:
         facts that concluded in CHECK_FAILED, even a superseded attempt,
         falls back to those reads because GitHub's rollup can omit runs
         from issues, issue_comment and dynamic events.
+
+        settle is for a read a merge acts on. It always reads the workflow
+        runs. Only this PR's own runs then clear CI: a pull_request or push
+        run on pull's branch, or another run there of a check required_checks
+        names. Other apps' checks and commit statuses count as before. What
+        those runs have not told yet is listed in unsettled.
         """
         head = _sha(head, "head")
         if facts is None or facts.head != head or any(
@@ -1199,7 +1211,9 @@ class GitHubReviewActions:
                 return CIResult("pending", observation_complete=False)
         if not facts.runs and not facts.combined["total_count"]:
             return CIResult("pending", reported=False)
-        return self._judge(repo, head, list(facts.runs), facts.combined, required_checks)
+        return self._judge(
+            repo, head, list(facts.runs), facts.combined, required_checks, pull=pull, settle=settle
+        )
 
     def _read_check_facts(self, repo: str, head: str) -> CheckFacts | None:
         commit = f"{_repo_path(repo)}/commits/{head}"
@@ -1246,6 +1260,9 @@ class GitHubReviewActions:
         runs: list[dict[str, Any]],
         combined: dict[str, Any],
         required_checks: Sequence[str],
+        *,
+        pull: PullHead | None = None,
+        settle: bool = False,
     ) -> CIResult:
         from lib.evidence.ci import classify_failure
 
@@ -1261,7 +1278,7 @@ class GitHubReviewActions:
             for run in runs
         )
         workflow_read: _WorkflowRunsRead | None = None
-        read_workflows = has_failed_suite or has_required_suite
+        read_workflows = settle or has_failed_suite or has_required_suite
         if read_workflows:
             workflow_read = self._head_workflow_runs(repo, head)
             if workflow_read.short_read:
@@ -1270,30 +1287,36 @@ class GitHubReviewActions:
                     checks=tuple(_check_row(run, gates=False) for run in runs),
                     observation_complete=False,
                     workflow_runs_error=workflow_read.error,
+                    unsettled=(WORKFLOW_RUNS_UNREAD,) if settle else (),
                 )
-            if has_failed_suite and workflow_read.runs:
-                keep = _filter_non_pr_runs(runs, workflow_read.runs, required_checks)
+            if (has_failed_suite or settle) and workflow_read.runs:
+                keep = _filter_non_pr_runs(runs, workflow_read.runs, required_checks, pull)
         workflow_map = workflow_read.runs if workflow_read is not None else None
         workflow_runs_error = workflow_read.error if workflow_read is not None else None
-        runs_by_id = (
-            {str(meta.run_id): meta for meta in workflow_map.values()}
-            if workflow_map is not None
-            else {}
-        )
+        metas = [_workflow_run_of(run, workflow_map or {}) for run in runs]
+        unsettled: tuple[str, ...] = ()
+        if settle and workflow_read is not None:
+            if workflow_map is None:
+                unsettled = (
+                    ACTIONS_READ_MISSING if workflow_read.forbidden else WORKFLOW_RUNS_UNREAD,
+                )
+            else:
+                keep = [
+                    gate and _may_clear(run, meta, required_checks)
+                    for run, meta, gate in zip(runs, metas, keep, strict=True)
+                ]
+                unsettled = _unsettled_runs(runs, metas, workflow_map, pull, required_checks)
         unread_workflows = read_workflows and workflow_map is None
         checks = tuple(
             _check_row(
                 run,
                 gate,
                 run_status=_workflow_run_status(
-                    run,
-                    workflow_map,
-                    runs_by_id,
-                    unread=unread_workflows,
-                    required_checks=required_checks,
+                    run, meta, unread=unread_workflows, required_checks=required_checks
                 ),
+                own_run=settle and _proves(meta, pull),
             )
-            for run, gate in zip(runs, keep, strict=True)
+            for run, meta, gate in zip(runs, metas, keep, strict=True)
         )
         statuses = _status_rows(combined)
         failed: list[FailedCheck] = []
@@ -1326,6 +1349,8 @@ class GitHubReviewActions:
                 passed = True
             else:
                 raise GitHubAdapterError(f"combined status is {state!r}")
+        if settle:
+            unsettled += _not_this_pr(runs, metas, keep, required_checks, passed, pull)
         if failed:
             return CIResult(
                 "failure",
@@ -1335,6 +1360,7 @@ class GitHubReviewActions:
                 checks=checks,
                 statuses=statuses,
                 workflow_runs_error=workflow_runs_error,
+                unsettled=unsettled,
             )
         return CIResult(
             "success" if passed and not pending else "pending",
@@ -1342,6 +1368,7 @@ class GitHubReviewActions:
             checks=checks,
             statuses=statuses,
             workflow_runs_error=workflow_runs_error,
+            unsettled=unsettled,
         )
 
     def _failure_texts(self, repo: str, run: dict[str, Any]) -> list[str]:
@@ -1369,11 +1396,15 @@ class GitHubReviewActions:
         return [*texts, *annotations]
 
     def _head_workflow_runs(self, repo: str, head: str) -> _WorkflowRunsRead:
-        """Workflow-run metadata for head by check suite id, fail-closed on adapter/shape errors (#1579)."""
+        """Workflow-run metadata for head by run id, fail-closed on adapter/shape errors (#1579)."""
         try:
             pages = self._pages(f"{_repo_path(repo)}/actions/runs?head_sha={head}&per_page=100")
         except GitHubAdapterError as exc:
-            return _WorkflowRunsRead(runs=None, error=_workflow_runs_error(exc))
+            return _WorkflowRunsRead(
+                runs=None,
+                error=_workflow_runs_error(exc),
+                forbidden=exc.http_status == 403 and not exc.rate_limited,
+            )
         raw_runs: list[dict[str, Any]] = []
         counted: set[int] = set()
         for page in pages:
@@ -1396,8 +1427,12 @@ class GitHubReviewActions:
             run_id = _int(item.get("id"))
             suite_id = _int(item.get("check_suite_id"))
             event = item.get("event")
-            if run_id is None or suite_id is None or not isinstance(event, str):
-                continue
+            if run_id is None or not isinstance(event, str):
+                return _WorkflowRunsRead(runs=None, error="workflow-runs response malformed")
+            if run_id in result:
+                return _WorkflowRunsRead(
+                    runs=None, short_read=True, error="workflow-runs response incomplete"
+                )
             item_head = item.get("head_sha")
             if isinstance(item_head, str) and item_head and item_head.lower() != head.lower():
                 continue
@@ -1412,13 +1447,20 @@ class GitHubReviewActions:
                 workflow = None
             status = item.get("status")
             conclusion = item.get("conclusion")
-            result[suite_id] = _WorkflowRunMeta(
+            branch = item.get("head_branch")
+            owner = item.get("head_repository")
+            full_name = owner.get("full_name") if isinstance(owner, dict) else None
+            result[run_id] = _WorkflowRunMeta(
                 run_id=run_id,
+                suite_id=suite_id,
                 run_number=-1 if run_number is None else run_number,
                 event=event,
                 workflow=workflow,
                 status=status if isinstance(status, str) and status else None,
                 conclusion=conclusion if isinstance(conclusion, str) and conclusion else None,
+                at_head=isinstance(item_head, str) and item_head.lower() == head.lower(),
+                branch=branch if isinstance(branch, str) else None,
+                repo=full_name if isinstance(full_name, str) else None,
             )
         return _WorkflowRunsRead(runs=result)
 
@@ -2010,6 +2052,18 @@ def check_facts_from_rollup(head: str, commit: Mapping[str, Any]) -> CheckFacts 
 
 
 _NON_PR_EVENTS = frozenset({"workflow_dispatch", "schedule"})
+_PR_EVENTS = frozenset({"pull_request", "pull_request_target", "push"})
+_BRANCH_EVENTS = _PR_EVENTS | _NON_PR_EVENTS | {"merge_group", "workflow_run"}
+_ACTIONS_APP_ID = 15368
+WORKFLOW_RUNS_UNREAD = "workflow runs (unread)"
+
+
+@dataclass(frozen=True)
+class PullHead:
+    """The branch a PR's own runs are on. None is unknown and matches any."""
+
+    branch: str | None = None
+    repo: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2017,6 +2071,7 @@ class _WorkflowRunsRead:
     runs: dict[int, _WorkflowRunMeta] | None
     short_read: bool = False
     error: str | None = None
+    forbidden: bool = False
 
 
 def _workflow_runs_error(exc: GitHubAdapterError) -> str:
@@ -2037,6 +2092,151 @@ class _WorkflowRunMeta:
     workflow: str | None
     status: str | None = None
     conclusion: str | None = None
+    suite_id: int | None = None
+    at_head: bool = False
+    branch: str | None = None
+    repo: str | None = None
+
+
+def _elsewhere(meta: _WorkflowRunMeta, pull: PullHead | None) -> bool:
+    """The run is another branch's, on the same commit."""
+    if pull is None or meta.event not in _BRANCH_EVENTS:
+        return False
+    return (None not in (meta.branch, pull.branch) and meta.branch != pull.branch) or (
+        meta.repo is not None and pull.repo is not None and meta.repo.lower() != pull.repo.lower()
+    )
+
+
+def _is_own(meta: _WorkflowRunMeta, pull: PullHead | None) -> bool:
+    return meta.event in _PR_EVENTS and not _elsewhere(meta, pull)
+
+
+def _proves(meta: _WorkflowRunMeta | None, pull: PullHead | None) -> bool:
+    """Known to be this PR's run at the head read; an unknown is a no, and so
+    is pull_request_target, which checks out the base by default."""
+    return (
+        meta is not None
+        and pull is not None
+        and None not in (meta.branch, meta.repo, pull.branch, pull.repo)
+        and meta.at_head
+        and meta.event != "pull_request_target"
+        and _is_own(meta, pull)
+    )
+
+
+def _workflow_run_of(
+    run: Mapping[str, Any], workflow_runs: Mapping[int, _WorkflowRunMeta]
+) -> _WorkflowRunMeta | None:
+    """The workflow run a check is in, by the run id its link names. Another
+    app's check can link to a run too, but is in a suite of its own."""
+    linked = _actions_run_id(run)
+    suite = _check_suite_id(run)
+    if linked is not None:
+        meta = workflow_runs.get(int(linked))
+        return meta if meta is None or suite is None or suite == meta.suite_id else None
+    if suite is None:
+        return None
+    return next((meta for meta in workflow_runs.values() if meta.suite_id == suite), None)
+
+
+def _from_actions(run: Mapping[str, Any]) -> bool:
+    app = run.get("app")
+    if isinstance(app, dict) and ("id" in app or "slug" in app):
+        return app.get("id") == _ACTIONS_APP_ID or app.get("slug") == "github-actions"
+    return _actions_run_id(run) is not None
+
+
+def _may_clear(
+    run: Mapping[str, Any], meta: _WorkflowRunMeta | None, required_checks: Sequence[str]
+) -> bool:
+    """Whether a check may count in a merge read. Only a success can be turned away."""
+    if run.get("conclusion") != "success":
+        return True
+    if meta is None:
+        return not _from_actions(run)
+    return meta.event in _PR_EVENTS or _matches_required(str(run.get("name")), required_checks)
+
+
+def _unsettled_runs(
+    runs: Sequence[Mapping[str, Any]],
+    metas: Sequence[_WorkflowRunMeta | None],
+    workflow_runs: Mapping[int, _WorkflowRunMeta],
+    pull: PullHead | None,
+    required_checks: Sequence[str],
+) -> tuple[str, ...]:
+    """This PR's workflow runs whose listed checks do not tell the result.
+
+    An unfinished run with no unfinished check has jobs to come. With
+    required_checks an unfinished check may be optional, and nothing tells
+    which run will create a required one, so any unfinished run waits. A run that
+    ended without success and lists no failed check never told why
+    (startup_failure, action_required). Its own checks explain a run, never
+    another run's, so a failed optional job does not block. A later run of the
+    same workflow replaces an ended one if it had the same event, or if the
+    ended one was cancelled. A check whose run is not listed means the list
+    lags.
+    """
+    found = [
+        f"workflow run {linked} (not listed)"
+        for run in runs
+        if _from_actions(run)
+        and (linked := _actions_run_id(run)) is not None
+        and int(linked) not in workflow_runs
+    ]
+    listed: dict[int, set[object]] = {}
+    for run, meta in zip(runs, metas, strict=True):
+        if meta is not None and _actions_run_id(run) is not None:
+            listed.setdefault(meta.run_id, set()).add(run.get("conclusion"))
+    own = [meta for meta in workflow_runs.values() if _is_own(meta, pull)]
+    for meta in own:
+        conclusions = listed.get(meta.run_id, set())
+        ended = meta.status == "completed" and meta.conclusion is not None
+        if not ended:
+            told = None in conclusions and not required_checks
+        else:
+            told = (
+                meta.conclusion in ("success", *_CHECK_NOT_RUN)
+                or not conclusions.isdisjoint(CHECK_FAILED)
+                or any(
+                    later.workflow == meta.workflow is not None
+                    and (later.run_number, later.run_id) > (meta.run_number, meta.run_id)
+                    and later.conclusion not in _CHECK_NOT_RUN
+                    and (later.event == meta.event or meta.conclusion == "cancelled")
+                    for later in own
+                )
+            )
+        if not told:
+            state = meta.conclusion if ended else meta.status or "status unknown"
+            needs = (
+                NEEDS_APPROVAL if state in ("action_required", "waiting") else NEEDS_RERUN if ended else ""
+            )
+            found.append(f"{meta.workflow or f'workflow run {meta.run_id}'} ({state}){needs}")
+    return tuple(dict.fromkeys(found))
+
+
+def _not_this_pr(
+    runs: Sequence[Mapping[str, Any]],
+    metas: Sequence[_WorkflowRunMeta | None],
+    keep: Sequence[bool],
+    required_checks: Sequence[str],
+    passed: bool,
+    pull: PullHead | None,
+) -> tuple[str, ...]:
+    """The green checks that would have cleared CI had they been this PR's,
+    and whether naming one in ci.required_checks would let it count."""
+    green = [
+        (str(run.get("name")), gate, meta is not None and not _elsewhere(meta, pull))
+        for run, meta, gate in zip(runs, metas, keep, strict=True)
+        if run.get("conclusion") == "success"
+    ]
+    names = [
+        f"{name} (not from this PR's CI){NEEDS_NAMING if here and not required_checks else ''}"
+        for glob in required_checks or (() if passed else ("*",))
+        if not any(gate and fnmatchcase(name, glob) for name, gate, _ in green)
+        for name, _, here in green
+        if fnmatchcase(name, glob)
+    ]
+    return tuple(dict.fromkeys(names))
 
 
 def _run_app_key(run: Mapping[str, Any]) -> str:
@@ -2068,10 +2268,12 @@ def _filter_non_pr_runs(
     runs: list[dict[str, Any]],
     workflow_runs: Mapping[int, _WorkflowRunMeta],
     required_checks: Sequence[str],
+    pull: PullHead | None = None,
 ) -> list[bool]:
     """Which runs gate CI, one flag per run (#1579).
 
-    A run belongs to the workflow run whose check suite it is in. Within
+    A run belongs to the workflow run its link names, else to the one whose
+    check suite it is in. A run on another branch than pull's never gates. Within
     the same workflow file and check name on the same head, any later
     workflow run (by run number, then id) that actually ran or is running
     supersedes earlier failed workflow_dispatch runs. Remaining
@@ -2080,12 +2282,9 @@ def _filter_non_pr_runs(
     workflow metadata is missing keep the existing #84 / #87 behavior.
     """
     latest_order: dict[tuple[str, str, str], tuple[int, int, int]] = {}
-    metas: list[_WorkflowRunMeta | None] = []
-    for run in runs:
-        suite_id = _check_suite_id(run)
-        meta = workflow_runs.get(suite_id) if suite_id is not None else None
-        metas.append(meta)
-        if meta is None or meta.workflow is None:
+    metas = [_workflow_run_of(run, workflow_runs) for run in runs]
+    for run, meta in zip(runs, metas, strict=True):
+        if meta is None or meta.workflow is None or _elsewhere(meta, pull):
             continue
         if run.get("conclusion") in _CHECK_NOT_RUN:
             continue
@@ -2096,7 +2295,7 @@ def _filter_non_pr_runs(
             latest_order[key] = order
 
     return [
-        _gates(run, meta, latest_order, required_checks)
+        (meta is None or not _elsewhere(meta, pull)) and _gates(run, meta, latest_order, required_checks)
         for run, meta in zip(runs, metas, strict=True)
     ]
 
@@ -2207,8 +2406,7 @@ def _actions_run_id(run: Mapping[str, Any]) -> str | None:
 
 def _workflow_run_status(
     run: Mapping[str, Any],
-    workflow_runs: Mapping[int, _WorkflowRunMeta] | None,
-    runs_by_id: Mapping[str, _WorkflowRunMeta],
+    meta: _WorkflowRunMeta | None,
     *,
     unread: bool,
     required_checks: Sequence[str],
@@ -2221,13 +2419,6 @@ def _workflow_run_status(
         ):
             return "unknown"
         return None
-    if workflow_runs is None:
-        return None
-    suite_id = _check_suite_id(run)
-    meta = workflow_runs.get(suite_id) if suite_id is not None else None
-    if meta is None:
-        run_id = _actions_run_id(run)
-        meta = runs_by_id.get(run_id) if run_id is not None else None
     if meta is None:
         return None
     if meta.conclusion is not None:
@@ -2236,7 +2427,7 @@ def _workflow_run_status(
 
 
 def _check_row(
-    run: dict[str, Any], gates: bool = True, *, run_status: str | None = None
+    run: dict[str, Any], gates: bool = True, *, run_status: str | None = None, own_run: bool = False
 ) -> CheckRow:
     conclusion = run.get("conclusion")
     status = _board_status(run.get("status"), conclusion)
@@ -2255,6 +2446,7 @@ def _check_row(
         workflow=_workflow_identity(run),
         gates=gates,
         run_status=run_status,
+        own_run=own_run,
     )
 
 

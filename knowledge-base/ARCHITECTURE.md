@@ -22,6 +22,19 @@ read again. PRs with only a `main-fix` label and bases without CI keep the batch
 read ([read cost tests](../tests/test_poll_tracked_read_cost.py),
 [ready replay](../tests/test_ready_ci_gate.py)).
 
+A read that a merge acts on also reads the head's workflow runs, one more call.
+A green Actions check counts there only if it comes from a `pull_request` or `push`
+run on the PR's own branch. A dispatched run on that branch counts only for a check
+`ci.required_checks` names, or a recorded main repair's proof. The merge waits while
+one of the PR's own runs is unfinished, or ended badly with no failed check listed.
+With `ci.required_checks` set that includes runs with only optional jobs left, since
+GitHub does not say which run will still create a required check. A failed optional
+job does not block. The merge also waits when the runs cannot be read. A
+403 shows as a missing `Actions: read` permission. That wait, and one for a run that
+needs a rerun or an approval, raises `ci-stale` after two hours. Commit statuses and
+other apps' checks count as before
+([run tests](../tests/test_ci_unlisted_runs.py)).
+
 When one outcome spans several parts, the [planner](../lib/brief/plan.py) assigns
 the full pass test to the integrating part, which depends on every prerequisite.
 Each prerequisite keeps the source criterion ID and requirement tag and names a
