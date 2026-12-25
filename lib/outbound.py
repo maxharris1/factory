@@ -48,7 +48,7 @@ from lib.secret_scan import PATTERNS
 GUARD_DIR = "bin/guard"
 GUARD_MARK = "FACTORY_GUARD"
 PYTHON_ENV = "FACTORY_GUARD_PYTHON"
-MAX_SPINS = 5
+MAX_SPINS = 20
 CHAIN_ENV = "FACTORY_GUARD_CHAIN"
 HOOK_MARK = b"factory outbound guard"
 MASK = "[redacted]"
@@ -60,7 +60,7 @@ PIECE_BYTES = 16 << 20
 PIECE_OVERLAP = 1 << 16
 _LOCAL_SUPABASE = b"sb_" b"secret_" b"N7UND0UgjKTVK-Uodkm0Hg_xSvEMPvz"
 _NOT_INPUT = ("/dev/stdout", "/dev/stderr")
-_WORDS = re.compile(rb"(?:sk|xai)(?:-(?:[a-z]{1,15}|[0-9]{1,4}|[a-z][0-9]{1,2}|[0-9][a-z]))+")
+_WORDS = re.compile(rb"(?:sk|xai)(?:-(?:[a-z]{1,15}[0-9]{0,2}|[0-9]{1,4}|[0-9][a-z]))+")
 _ZERO = re.compile(r"0+")
 _SECRET_NAME = re.compile(r"(?i)token|secret|passw|pwd|api_?key|_key$|credential|private|proof")
 _NOT_SECRET_NAME = re.compile(
@@ -68,7 +68,7 @@ _NOT_SECRET_NAME = re.compile(
     r"|(?:endpoint|registry|_name|_arn|(?<!secret)_id)$"
 )
 _PLAIN_URL = re.compile(r"https?://[^@\s]*")
-_GUARD_SETTING = re.compile(r"\s*'core\.hookspath(?:'=')?=?[^']*/bin/guard/hooks'$", re.IGNORECASE)
+_GUARD_SETTING = re.compile(r"\s*'core\.hookspath(?:'=')?=?[^']*/bin/guard/hooks'(?=\s|$)", re.IGNORECASE)
 _LOCAL_URL = re.compile(r"(?i)file://|(?![a-z][a-z0-9+.-]*://)(?![^/]*:)")
 # A key's header, what may stand between it and the key (line ends, quotes, comment
 # marks, PEM header lines), the key, and its footer when there is one. JSON may
@@ -426,7 +426,7 @@ def _already_out(text: bytes, published: Sequence[str]) -> bool:
 def _own_hook(remote: str, url: str, updates: bytes, environ: Mapping[str, str]) -> int:
     """Run the pre-push hook git would have run without the guard's hooksPath."""
     env = {name: value for name, value in environ.items() if name != CHAIN_ENV}
-    # The settings of the push itself, without the one bin/guard/git added.
+    # The settings of the push itself, without those bin/guard/git added.
     settings = _GUARD_SETTING.sub("", env.pop("GIT_CONFIG_PARAMETERS", ""))
     if settings:
         env["GIT_CONFIG_PARAMETERS"] = settings

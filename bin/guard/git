@@ -34,7 +34,8 @@ real=${behind_new:-$front_new}
 if [ -z "$real" ]; then
   real=${behind:-$front}
   tried=x${tried%%:*}:
-  case $tried in xxxxx*) real= ;; esac
+  spins=${tried%%:*}
+  [ "${#spins}" -lt 20 ] || real=
 fi
 [ -n "$real" ] || { echo "git: not found" >&2; exit 127; }
 first=
@@ -56,7 +57,9 @@ done
 
 # Rebuild the arguments: the guard's hooks folder goes last before `push`, so it
 # wins over any other; --no-verify then skips the repository's own hook only.
+# A push that came here before, through a wrapper, has the folder and keeps its answer.
 hooks=$(CDPATH= cd -P -- "$here/hooks" && pwd) || exit 1
+earlier=${FACTORY_GUARD_CHAIN:-1}
 FACTORY_GUARD_CHAIN=1
 state=options
 count=$#
@@ -68,6 +71,7 @@ while [ "$count" -gt 0 ]; do
     options)
       case $arg in
         -C | -c | --git-dir | --work-tree | --namespace | --config-env | --super-prefix | --attr-source)
+          case $1 in core.hooksPath=*/bin/guard/hooks) FACTORY_GUARD_CHAIN=$earlier ;; esac
           set -- "$@" "$arg" "$1"
           shift
           count=$((count - 1))

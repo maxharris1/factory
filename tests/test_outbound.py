@@ -152,6 +152,7 @@ def test_gh_reads_a_large_file_across_the_pieces_it_is_read_in(tmp_path, env) ->
     ("pr", "diff", "1", "--", "notes.py"),
     ("pr", "comment", "1", "--body", "xai-" + "grok-code-fast-1-0825"),
     ("pr", "create", "--head", "sk-" + "123-add-the-new-login-page"),
+    ("pr", "create", "--head", "sk-" + "1234-add-oauth2-login-flow"),
 ])
 def test_gh_may_name_a_file_it_does_not_send_and_a_model_or_branch(tmp_path, env, argv) -> None:
     (tmp_path / "notes.py").write_text(TOKEN)
@@ -389,6 +390,28 @@ def test_the_repositorys_own_hook_still_runs_and_no_verify_skips_only_it(tmp_pat
     assert own.startswith("origin\nrefs/heads/job ")
     assert push(env, repo, "job", "--no-verify").returncode == 0
     assert (tmp_path / "own").read_text() == own
+
+
+@pytest.mark.parametrize("folders", ["G:W:R", "G:W:G:R", "W:G:R"])
+def test_a_push_through_a_wrapper_runs_the_repositorys_hook_once(tmp_path, env, repo, folders) -> None:
+    script(tmp_path / "W/git", f'#!/bin/sh\nexec {GUARD}/git "$@"\n')
+    places = {"G": str(GUARD), "W": f"{tmp_path}/W", "R": env["PATH"].partition(":")[2]}
+    env = {**env, "PATH": ":".join(places[name] for name in folders.split(":"))}
+    script(repo / ".git/hooks/pre-push", f"#!/bin/sh\necho ran >> {tmp_path}/ran\n")
+    (repo / "a.txt").write_text("plain\n")
+    run(env, repo, "git", "add", ".")
+    run(env, repo, "git", "commit", "-qm", "one")
+    skipped = run(env, repo, "git", "push", "--no-verify", "origin", "HEAD:refs/heads/one")
+    assert (skipped.returncode, (tmp_path / "ran").exists()) == (0, False), skipped.stderr
+    pushed = run(env, repo, "git", "push", "origin", "HEAD:refs/heads/two")
+    assert (pushed.returncode, (tmp_path / "ran").read_text()) == (0, "ran\n"), pushed.stderr
+
+
+def test_the_box_starts_the_guard_with_its_own_python(tmp_path, env) -> None:
+    script(tmp_path / "old/python3", "#!/bin/sh\nexit 127\n")
+    env = {**env, "PATH": f"{GUARD}:{tmp_path}/old:{env['PATH'].partition(':')[2]}"}
+    assert run(env, tmp_path, "gh", "x").returncode == 127
+    assert run({**env, outbound.PYTHON_ENV: sys.executable}, tmp_path, "gh", "x").returncode == 7
 
 
 def test_git_passes_every_other_command_through(tmp_path, env, repo) -> None:
