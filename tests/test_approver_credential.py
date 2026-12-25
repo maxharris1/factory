@@ -560,15 +560,18 @@ def waiter_with(tmp_path, queue, db, approvals_value, environ):
     )
 
 
-def test_waiter_env_unchanged_with_the_switch_off(tmp_path: Path) -> None:
+def test_waiter_env_never_names_the_approver_profile_with_the_switch_off(tmp_path: Path) -> None:
     home = tmp_path / "claude-bot"
     profile = home / ".config" / "gh"
     environ = {"PATH": "/usr/bin", "HOME": str(home), "GH_CONFIG_DIR": str(profile)}
-    for value in (None, approvals_for(tmp_path, enabled=False, profile=str(profile)), approvals_for(tmp_path, enabled=None, profile=str(profile))):
-        assert harness_environ(environ, value) == environ
+    assert harness_environ(environ, None) == environ
+    assert harness_environ(environ, approvals_for(tmp_path, enabled=False)) == environ
+    kept = {"PATH": "/usr/bin", "HOME": str(home)}
+    for enabled in (False, None):
+        assert harness_environ(environ, approvals_for(tmp_path, enabled=enabled, profile=str(profile))) == kept
     db, queue = make_queue(tmp_path)
     off = approvals_for(tmp_path, enabled=False, profile=str(profile))
-    assert waiter_with(tmp_path, queue, db, off, environ).environ == environ
+    assert waiter_with(tmp_path, queue, db, off, environ).environ == kept
 
 
 def test_waiter_built_with_the_switch_on_spawns_without_the_profile(tmp_path: Path) -> None:
@@ -620,11 +623,14 @@ def test_approver_go_post_refuses_with_no_profile_when_the_switch_is_on(tmp_path
 
 
 @pytest.mark.parametrize("enabled", [None, False])
-def test_approver_go_post_with_the_switch_off_only_drops_tokens(tmp_path: Path, enabled: bool | None) -> None:
-    switch_off = approvals_for(tmp_path, enabled=enabled, profile=str(tmp_path / "gh-approver"))
+def test_approver_go_post_with_the_switch_off_uses_a_configured_profile(tmp_path: Path, enabled: bool | None) -> None:
+    profile = tmp_path / "gh-approver"
     environ = {"PATH": "/usr/bin", "GH_CONFIG_DIR": "/home/grok/.config/gh", **FAKE_TOKENS}
 
-    assert post_env(switch_off, environ) == {"PATH": "/usr/bin", "GH_CONFIG_DIR": "/home/grok/.config/gh"}
+    named = approvals_for(tmp_path, enabled=enabled, profile=str(profile))
+    assert post_env(named, environ) == {"PATH": "/usr/bin", "GH_CONFIG_DIR": str(profile)}
+    unnamed = approvals_for(tmp_path, enabled=enabled)
+    assert post_env(unnamed, environ) == {"PATH": "/usr/bin", "GH_CONFIG_DIR": "/home/grok/.config/gh"}
 
 
 # --- AC 5: a symlink to the approver profile is the profile ------------------------

@@ -852,9 +852,9 @@ def _approver_env(
     gh_config_dir: Path | None,
 ) -> dict[str, str]:
     env = {key: value for key, value in environ.items() if key not in APPROVAL_TOKEN_VARIABLES}
-    if not app_trust:
-        return env
     if gh_config_dir is None:
+        if not app_trust:
+            return env
         raise OrchestrateError(
             "no approver_gh_config_dir in orch.yml: post it from maxharris1 by hand"
         )
