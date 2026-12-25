@@ -1692,6 +1692,7 @@ class HoldGh:
         from tests.test_live_poll import FakeGh
 
         self.inner = FakeGh(factory_text)
+        self.inner.pull = {"changed_files": 2}
         self.fail = fail
         self.calls = self.inner.calls
 
@@ -1861,9 +1862,9 @@ class TrustGh(HoldGh):
     def __init__(self, base: str | None, head: str | None, *, path="factory.md", files=None):
         super().__init__(HOLD_FACTORY.format(ship="handoff", hold=TRUST_HOLD.replace("factory.md", path)))
         self.path = path
-        self.inner.pull = {"base": {"ref": "main", "sha": BASE_SHA}}
         self.texts = {BASE_SHA: base, self.inner.head: head}
         self.files = (path,) if files is None else files
+        self.inner.pull = {"base": {"ref": "main", "sha": BASE_SHA}, "changed_files": len(self.files)}
 
     def __call__(self, argv, timeout):
         from lib.github_actions import GhResult

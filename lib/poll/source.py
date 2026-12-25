@@ -54,6 +54,7 @@ from lib.github_actions import (
     CheckFacts,
     GhResult,
     GitHubReviewActions,
+    PullFilesDisagree,
     LinearReviewActions,
     PULL_BATCH_SIZE,
     PULL_FILES_LIMIT,
@@ -66,7 +67,7 @@ from lib.github_actions import (
 )
 from lib.github_app_token import BrokerError, owner_from_args, reads_prefix
 from lib.github_http import GitHubHttp, MAX_READ_WORKERS
-from lib.hold import FACTORY_MD, ORCH_YML, glob_matches
+from lib.hold import FACTORY_MD, ORCH_YML, LabelEvent, glob_matches
 from lib.intake_live import GitHubIntakeClient
 from lib.linear_webhook import DirtyRow, missed_delivery
 from lib.orch_yml import LINEAR_POLL_SECONDS, OrchConfig, Project, resolve_job_timeout
@@ -81,9 +82,11 @@ from lib.poll.cache import (
     GhCacheExpiries,
     HEAD_READ_IDLE_SECONDS,
     IntakeRisks,
+    HOLD_INPUT_UNREAD_SECONDS,
     LOGIN,
     LOGIN_ONLY_READ_ROUTES,
     LOW_PRIORITY_PHASES,
+    LabelEventsSeen,
     LastRead,
     POLL_READ_WORKERS,
     Pacing,
@@ -427,6 +430,7 @@ class LivePollSource:
         fed_pulls: FedPulls | None = None,
         gh_cache: GhCacheExpiries | None = None,
         required_globs: RequiredGlobs | None = None,
+        label_events_seen: LabelEventsSeen | None = None,
         github_http: GitHubHttp | None = None,
         read_workers: int = POLL_READ_WORKERS,
     ):
@@ -439,6 +443,8 @@ class LivePollSource:
         self.fed_pulls = FedPulls() if fed_pulls is None else fed_pulls
         self.gh_cache = GhCacheExpiries() if gh_cache is None else gh_cache
         self.required_globs = RequiredGlobs() if required_globs is None else required_globs
+        self._files_disagree: dict[tuple[str, str], tuple[str, float]] = {}
+        self.label_events_seen = LabelEventsSeen() if label_events_seen is None else label_events_seen
         self.environ = environ
         self.gh_runner = gh_runner
         self.linear_transport = linear_transport
@@ -604,7 +610,9 @@ class LivePollSource:
     def close(self) -> None:
         if self.github_http is not None:
             self.github_http.close()
-        for store in (self.risks, self.fed_pulls, self.gh_cache, self.required_globs):
+        for store in (
+            self.risks, self.fed_pulls, self.gh_cache, self.required_globs, self.label_events_seen
+        ):
             close = getattr(store, "close", None)
             if callable(close):
                 close()
@@ -2402,7 +2410,11 @@ class LivePollSource:
                 facts=_rollup_checks(snapshot, required_checks, main_fix=main_fix),
             )
             reviews = self._reviews(project.repo, number, factory)
-            if not fresh and None not in hold_inputs.values():
+            if (
+                not fresh
+                and None not in hold_inputs.values()
+                and (project.repo.lower(), number) not in self._files_disagree
+            ):
                 self._last_reads[(project.repo.lower(), number)] = LastRead(
                     probed,
                     read_at,
@@ -2548,14 +2560,13 @@ class LivePollSource:
             files = (
                 hold_inputs["changed_files"]
                 if "changed_files" in hold_inputs
-                else self._per_head(
-                    "files", repo, number, pull, lambda: self.github.pull_files(repo, number)
-                )
+                else self._hold_files(repo, number, factory, pull)
             )
             if files is None:
                 return unread
             head = _pr_head(pull, repo, number)
-            if any(
+            # A list GitHub kept contradicting may hide a workflow file, so it counts as one.
+            if (repo.lower(), number) in self._files_disagree or any(
                 glob_matches(pattern, path)
                 for pattern in factory.ci_force_rerun_paths
                 for path in files
@@ -2601,10 +2612,8 @@ class LivePollSource:
             return {}
         reads = {
             "labels": self.github.pull_labels if labels is None else lambda r, n: labels,
-            "changed_files": lambda r, n: self._per_head(
-                "files", r, n, pull, lambda: self.github.pull_files(r, n)
-            ),
-            "label_events": self.github.label_events,
+            "changed_files": lambda r, n: self._hold_files(r, n, factory, pull),
+            "label_events": lambda r, n: self._label_events(r, n, factory),
         }
         found: dict[str, Any] = {}
         for name, read in reads.items():
@@ -2620,6 +2629,57 @@ class LivePollSource:
             repo, number, pull, found["changed_files"]
         )
         return found
+
+    def _changed_files(
+        self, repo: str, number: str, factory: FactoryConfig, pull: Mapping[str, Any]
+    ) -> tuple[str, ...]:
+        count = pull.get("changed_files")
+        if factory.configured_hold_applies and factory.hold.paths and type(count) is not int:
+            raise PollSourceError("pull request has no changed_files count, so its hold paths are unread")
+        files: tuple[str, ...] = self._per_head(
+            "files", repo, number, pull, lambda: self.github.pull_files(repo, number, count), repr(count)
+        )
+        return files
+
+    def _hold_files(
+        self, repo: str, number: str, factory: FactoryConfig, pull: Mapping[str, Any]
+    ) -> tuple[str, ...]:
+        """The PR's files for its path hold. A list GitHub keeps contradicting
+        for HOLD_INPUT_UNREAD_SECONDS counts as no files listed, which holds the
+        PR until the approver's ok instead of leaving it unread for good."""
+        key = (repo.lower(), number)
+        try:
+            files = self._changed_files(repo, number, factory, pull)
+        except PullFilesDisagree as exc:
+            head = _pr_head(pull, repo, number)
+            seen_head, since = self._files_disagree.get(key, (head, self.wall()))
+            if seen_head != head:
+                since = self.wall()
+            self._files_disagree[key] = (head, since)
+            if self.wall() - since < HOLD_INPUT_UNREAD_SECONDS:
+                raise
+            self._record(repo, number, exc)
+            return ()
+        self._files_disagree.pop(key, None)
+        return files
+
+    def _label_events(
+        self, repo: str, number: str, factory: FactoryConfig
+    ) -> tuple[LabelEvent, ...]:
+        """The PR's label events. A list that lost a known event is unread, so
+        one bad answer waits out. After HOLD_INPUT_UNREAD_SECONDS it counts
+        as the hold label put on when the event went missing, which the
+        approver can clear with a later ok or by adding and removing the label."""
+        events = self.github.label_events(repo, number)
+        now = self.wall()
+        missing_since = self.label_events_seen.observe(repo, number, {event.id for event in events}, now)
+        if missing_since is None:
+            return events
+        if now - missing_since < HOLD_INPUT_UNREAD_SECONDS:
+            raise PollSourceError("GitHub label events lack one that was read before")
+        assert factory.hold is not None
+        lost = LabelEvent(f"missing-{missing_since:.0f}", "labeled", factory.hold.label, "", missing_since)
+        return (*events, lost)
 
     def _factory_md_trust_changed(
         self,
