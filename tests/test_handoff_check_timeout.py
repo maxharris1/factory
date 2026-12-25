@@ -10,7 +10,13 @@ import pytest
 import lib.handoff_check
 import lib.waiter
 import tests.test_pre_ready_remote as remote
-from lib.queue import PRE_READY_PASSED, SUBMITTED_INVALID
+from lib.queue import (
+    LOCAL_GATE_UNAVAILABLE,
+    PRE_READY_PASSED,
+    PRE_READY_UNAVAILABLE,
+    SUBMITTED_INVALID,
+    passed_detail,
+)
 from tests.test_pre_ready_remote import COMMENT, _events, _remote_ready, _row, origin
 
 __all__ = ["origin"]
@@ -58,7 +64,7 @@ def test_a_check_that_times_out_once_finishes_the_job_done(
     flaky_gh("stall", 1)
     db, job_id, log = _remote_ready(tmp_path, origin, "sh ok.sh")
     assert _row(db, job_id) == ("done", COMMENT)
-    assert _events(db, job_id) == [(PRE_READY_PASSED, f"handoff {COMMENT}: at {origin}")]
+    assert _events(db, job_id) == [(PRE_READY_PASSED, passed_detail(COMMENT, origin, "sh ok.sh"))]
     retries = _retries(log)
     assert len(retries) == 1
     assert job_id in retries[0] and "TimeoutExpired" in retries[0]
@@ -110,21 +116,21 @@ def test_a_factory_md_read_that_times_out_once_finishes_the_job_done(
     flaky_gh("stall", 1, only="contents/factory.md")
     db, job_id, log = _remote_ready(tmp_path, origin, "sh ok.sh")
     assert _row(db, job_id) == ("done", COMMENT)
-    assert _events(db, job_id) == [(PRE_READY_PASSED, f"handoff {COMMENT}: at {origin}")]
+    assert _events(db, job_id) == [(PRE_READY_PASSED, passed_detail(COMMENT, origin, "sh ok.sh"))]
     retries = _retries(log)
     assert len(retries) == 1
     assert "factory.md read" in retries[0] and "TimeoutExpired" in retries[0]
     assert "attempt 1 of 3" in retries[0]
 
 
-def test_a_factory_md_read_that_never_answers_fails_the_job_after_three_attempts(
+def test_a_factory_md_read_that_never_answers_leaves_the_ready_waiting_after_three_attempts(
     tmp_path: Path, origin: str, flaky_gh
 ) -> None:
     flaky_gh("stall", 3, only="contents/factory.md")
     db, job_id, log = _remote_ready(tmp_path, origin, "sh ok.sh")
-    assert _row(db, job_id) == ("failed", None)
+    assert _row(db, job_id) == ("done", COMMENT)
     assert len(_retries(log)) == 2
     assert any(
-        f"could not check handoff {COMMENT}" in line and "attempt 3 of 3" in line for line in log
+        f"pre_ready unavailable {COMMENT}" in line and "attempt 3 of 3" in line for line in log
     )
-    assert _events(db, job_id) == []
+    assert [event for event, _ in _events(db, job_id)] == [PRE_READY_UNAVAILABLE, LOCAL_GATE_UNAVAILABLE]

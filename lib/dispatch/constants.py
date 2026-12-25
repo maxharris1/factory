@@ -23,10 +23,13 @@ OK_COVERED_STATES = ("awaiting-ok", "merge-queue", "updating", "handed-off")
 OK_WITHOUT_APPROVE: Final = "ok-without-approve"
 LOCAL_GATE_WAITING: Final = "local-gate-waiting"
 LOCAL_GATE_UNFIXED: Final = "local-gate-failed"
+PRE_READY_WAITING: Final = "pre-ready-waiting"
+HEAD_CHECK_WAITS = {"pre_ready": PRE_READY_WAITING, "local_gate": LOCAL_GATE_WAITING}
+CHECK_UNAVAILABLE_REASON = "check-unavailable"
 CI_BEHIND_BASE_WORKFLOW: Final = "ci-behind-base-workflow"
 CI_WAIT_REASONS = (
     "ci-pending", "approved-ci-pending", CI_RERUN, CI_INFRA_WAIT, CI_BASE_RED, LOCAL_GATE_WAITING,
-    LOCAL_GATE_UNFIXED, CI_BEHIND_BASE_WORKFLOW,
+    LOCAL_GATE_UNFIXED, PRE_READY_WAITING, CI_BEHIND_BASE_WORKFLOW,
 )
 CI_RERUN_SETTLE_SECONDS = 900.0
 OWN_CLOSE_SETTLE_SECONDS = 60.0

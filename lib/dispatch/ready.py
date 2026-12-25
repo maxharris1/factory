@@ -26,6 +26,7 @@ from lib.dispatch.ci_recovery import (
 )
 from lib.dispatch.constants import (
     APPROVE_ROUND_STATES,
+    CHECK_UNAVAILABLE_REASON,
     CI_BASE_RED,
     CI_INFRA_BLOCKED_REASON,
     CI_INFRA_WAIT,
@@ -41,10 +42,12 @@ from lib.dispatch.constants import (
     CI_WAIT_REASONS,
     FIX_REPLAY_STATES,
     HARNESS_WORK,
+    HEAD_CHECK_WAITS,
     LOCAL_GATE_UNFIXED,
     LOCAL_GATE_WAITING,
     MAIN_FIX_PROOF_READ_ERROR_TRIGGER,
     MAIN_FIX_PROOF_UNAVAILABLE,
+    PRE_READY_WAITING,
     SHIP_ERROR_LIMIT,
     TERMINAL_STATES,
     UNANNOUNCED_AFTER_CAP,
@@ -61,6 +64,7 @@ from lib.dispatch.helpers import (
     _detail_project_bot,
     _detail_round_number,
     _evidence_check_dedupe_key,
+    _handoff_fields,
     _has_questions,
     _is_evidence_check_approve,
     _is_full_sha,
@@ -106,16 +110,17 @@ from lib.factory_md import padded_estimate
 from lib.handoff import HandoffError, parse_comment
 from lib.pre_ready import planned
 from lib.queue import (
-    LOCAL_GATE_FAILED,
-    LOCAL_GATE_PASSED,
-    LOCAL_GATE_UNAVAILABLE,
+    CHECK_MISSES_TO_TELL,
+    CHECK_PASSED_EVENTS,
+    CHECK_RETRY_DELAYS,
     JobRequest,
     _columns,
     _has_table,
     _job,
     cancel_queued,
+    check_head,
+    check_misses,
     passed_detail,
-    passed_head,
 )
 from lib.update_check import RebaseScope, RetargetDelta, UpdateScope
 
@@ -133,7 +138,21 @@ _NOTICE_HEAD = re.compile(r"\bhead ([0-9a-fA-F]{7,40})\b")
 MAIN_FIX_PROOF_TRIGGER = "main-fix-proof"
 _SHARD_FRACTION = re.compile(r"^(.*)\(([1-9][0-9]*)/([1-9][0-9]*)\)(.*)$")
 READY_TAKEOVERS = ("queued-review", "answered-review", "queued-ci-fix")
+# T2 ended these readies for the ticket's state, without reading their head checks.
+_CHECK_UNREAD = ("blocked-ready", "capped-ready", "ready-already-shipped", "ticket-stuck")
 _REENTERS_FROM = {"handoff": ("handed-off", "merge-queue"), "rebase": ("fixing",)}
+
+
+@dataclass(frozen=True)
+class HeadCheckHold:
+    """A head check that did not pass at a ready; `waiting` is the ready's
+    ci_waits reason while the check could not run, None once it failed."""
+
+    name: str
+    reason: str
+    misses: int
+    waiting: str | None
+    failed_at: float = 0.0
 
 
 class ReadyMixin:
@@ -149,6 +168,7 @@ class ReadyMixin:
             self._reject_route(ticket, error)
             return False, "ready-route-rejected"
         self._record_ci_wait(ticket, comment, fields["head"], outcome)
+        self._tell_unavailable_check(ticket, comment, outcome)
         key = (ticket.repo.lower(), ticket.ticket_id)
         if not handled and outcome in ("ci-pending", "approved-ci-pending", "retarget-carry-ci-pending"):
             current = self._polled.get(key, ticket).current_head
@@ -280,6 +300,7 @@ class ReadyMixin:
         rebase: RebaseStep | None = None
         rereview = False
         update: UpdateScope | None = None
+        unproven: HeadCheckHold | None = None
         if state == "updating":
             settled = self._settle_update(ticket, comment, reported_head)
             if isinstance(settled, tuple):
@@ -290,17 +311,33 @@ class ReadyMixin:
         elif state in ("handed-off", "merge-queue"):
             shipped = self._shipped_approval(ticket)
             approved = self._queue_row(ticket)["approved_head"]
-            if (shipped is not None and _matching_head(reported_head, shipped[0])) or (
-                approved is not None and _matching_head(reported_head, approved)
+            # The merge queue waits for an unproven ready, so none ends here before its check does.
+            if state == "merge-queue":
+                unproven = self._head_check_hold(
+                    ticket, comment.id, _matching_head(reported_head, ticket.current_head) or reported_head
+                )
+            # The queue itself asks for an approved head's local gate, and never edits a held PR for it.
+            queue_asks = unproven is not None and unproven.name == "local_gate" and (
+                self._local_gate_missing(ticket, ticket.current_head or reported_head)
+            )
+            if (unproven is None or queue_asks) and (
+                (shipped is not None and _matching_head(reported_head, shipped[0]))
+                or (approved is not None and _matching_head(reported_head, approved))
             ):
                 return True, "ready-already-shipped"
             reentry = self._completed_round(ticket)
-            if reentry + 1 > self._effective_cap(ticket):
+            if reentry + 1 > self._effective_cap(ticket) and (unproven is None or unproven.waiting is None):
                 self._flag_ready_after_cap(ticket, comment, reported_head)
                 return True, "ready-after-cap"
         elif state == "fixing" and (rebase := self._reviewed_rebase(ticket)) is not None:
             reentry = rebase.review_round - 1
-        if state == "awaiting-ok" and ticket.current_head is not None:
+        if (
+            state == "awaiting-ok"
+            and ticket.current_head is not None
+            and self._head_check_hold(
+                ticket, comment.id, _matching_head(reported_head, ticket.current_head) or reported_head
+            ) is None
+        ):
             held = self._red_ci_approval_covering(ticket, reported_head)
             if held is not None:
                 handled, shipped = self._ship_covered(ticket, *held, reported_head)
@@ -345,6 +382,7 @@ class ReadyMixin:
             ticket, comment, head, reentry if reentry is not None else review_round
         ):
             return False, "ready-awaiting-evidence-revise"
+        gate = unproven or self._head_check_hold(ticket, comment.id, head)
         answered = self._verdict_after(
             ticket,
             comment,
@@ -352,6 +390,11 @@ class ReadyMixin:
             reentry if reentry is not None else review_round,
             reentry=reentry is not None,
         )
+        if answered and gate is not None:
+            # An APPROVE waits for this ready's check; a REVISE brings a new ready.
+            latest = self._latest_review_verdict(ticket)
+            if latest is not None and latest[1].get("verdict") == "APPROVE":
+                answered = set()
         if answered:
             # #71: that review already ran. A ready posted after the verdict
             # (a fix that changed nothing) is still reviewed, as round N+1.
@@ -364,17 +407,18 @@ class ReadyMixin:
             return True, "stale-ready-verdict"
         if state == "waiting-max" and self._paused_for_qa_at(ticket, head):
             return False, "ready-waiting-max-qa"
-        if state in ("fixing", "awaiting-ok") and self._held_approve_covers(ticket, head):
+        if gate is None and state in ("fixing", "awaiting-ok") and self._held_approve_covers(ticket, head):
             return True, "held-ci-fix-ready"
-        gate = self._local_gate_hold(ticket, comment.id, head)
+        if gate is None:
+            gate = self._ask_unrun_gate(ticket, comment.id, head)
         if gate is not None and self._superseded_by_later_ready(ticket, comment):
             return True, "ready-superseded-by-ready"
-        if gate is not None and gate[0] == LOCAL_GATE_UNAVAILABLE:
-            return False, LOCAL_GATE_WAITING
+        if gate is not None and gate.waiting is not None:
+            return False, gate.waiting
         gate_red = None if gate is None else CIResult(
             "failure",
-            log=f"ci.local_gate failed at {head}: {gate[1]}",
-            failed=(FailedCheck("local_gate", cause="code"),),
+            log=f"{'ci' if gate.name == 'local_gate' else 'review'}.{gate.name} failed at {head}: {gate.reason}",
+            failed=(FailedCheck(gate.name, cause="code"),),
         )
         result = gate_red or ticket.ci.get(head) or ticket.ci.get(reported_head)
         pending = result is None or result.status == "pending"
@@ -434,6 +478,8 @@ class ReadyMixin:
             if pending or result.status == "not-run"
             else self._record_ci_result(ticket, head, result.status)
         )
+        if gate_red is not None:
+            recorded_status = "failure"  # CI may have been green at this head before
         generation = self._generation(ticket.repo, ticket.ticket_id)
         if covering is None and recorded_status in ("pending", "success", "not-run"):
             if proof_rows is not None:
@@ -512,34 +558,201 @@ class ReadyMixin:
             if later.id in handled
         )
 
-    def _local_gate_hold(
+    def _head_check_hold(
         self, ticket: TrackedTicket, comment_id: str, head: str
-    ) -> tuple[str, str] | None:
-        """#1464: None once the gate passed at this ready's head, since a pass is never undone.
-        With no result there a waiter is asked to run it. A ready on a ticket with no job
-        to ask through goes on to review: the merge queue asks through that job."""
-        if not any(check.name == "local_gate" for check in planned(ticket.factory, ticket.pr_base)):
+    ) -> HeadCheckHold | None:
+        """#1464: the first planned check that ran for this ready at its head and never
+        passed there. A pass is never undone by a later event, and while the check could
+        not run here, a pass of the same command at the same head for another
+        ready counts too."""
+        checks = planned(ticket.factory, ticket.pr_base)
+        if not checks:
             return None
-        prefix = passed_detail(comment_id, head)
+        prefix = f"handoff {comment_id}:"
         with self._connect() as connection:
             rows = connection.execute(
                 """
-                SELECT event, detail FROM job_events
-                WHERE repo = ? AND ticket_id = ? AND event IN (?, ?, ?)
-                  AND substr(detail, 1, ?) = ?
+                SELECT event, detail, recorded_at FROM job_events
+                WHERE repo = ? AND ticket_id = ? AND (substr(detail, 1, ?) = ? OR event IN (?, ?))
                 ORDER BY id
                 """,
-                (
-                    ticket.repo.lower(), ticket.ticket_id, LOCAL_GATE_PASSED, LOCAL_GATE_FAILED,
-                    LOCAL_GATE_UNAVAILABLE, len(prefix), prefix,
-                ),
+                (ticket.repo.lower(), ticket.ticket_id, len(prefix), prefix, *CHECK_PASSED_EVENTS),
             ).fetchall()
-        if any(row["event"] == LOCAL_GATE_PASSED and passed_head(row["detail"]) == head for row in rows):
+        # A refused hand-off names no head; every other result names the one it is for.
+        here = [
+            row for row in rows
+            if str(row["detail"]).startswith(prefix)
+            and check_head(row["detail"]) in (None, head)
+        ]
+        for check in checks:
+            known = (
+                check.passed_event, check.failed_event, check.unavailable_event, check.retry_event
+            )
+            tries = [row for row in here if row["event"] in known]
+            results = [row for row in tries if row["event"] != check.retry_event]
+            if not results or any(row["event"] == check.passed_event for row in results):
+                continue
+            last = results[-1]
+            if last["event"] != check.unavailable_event:
+                reason = str(last["detail"]).split(": ", 2)[-1]
+                return HeadCheckHold(check.name, reason, 0, None, float(last["recorded_at"]))
+            proof = passed_detail("", head, check.spec.command).removeprefix("handoff : ")
+            if any(
+                row["event"] == check.passed_event and str(row["detail"]).split(": ", 2)[1] == proof
+                for row in rows
+            ):
+                continue
+            misses = check_misses(
+                [(str(row["event"]), float(row["recorded_at"])) for row in tries],
+                check.unavailable_event, check.retry_event, self.queue.now(),
+            )
+            reason = (
+                str(last["detail"]).split(": ", 2)[-1] if tries[-1] is last
+                else "the try broke off before it had a result"
+            )
+            return HeadCheckHold(check.name, reason, misses, HEAD_CHECK_WAITS[check.name])
+        return None
+
+    def _ask_unrun_gate(
+        self, ticket: TrackedTicket, comment_id: str, head: str
+    ) -> HeadCheckHold | None:
+        """#1464: ci.local_gate has no result at this ready's head, so a waiter is asked
+        to run it. A ready on a ticket with no job to ask through goes on to review:
+        the merge queue asks through that job."""
+        if not self._local_gate_missing(ticket, head) or not self._ask_local_gate(ticket, comment_id, head):
             return None
-        if not rows:
-            asked = self._ask_local_gate(ticket, comment_id, head)
-            return (LOCAL_GATE_UNAVAILABLE, "no gate result at this head") if asked else None
-        return str(rows[-1]["event"]), str(rows[-1]["detail"]).split(": ", 2)[-1]
+        return HeadCheckHold("local_gate", "no gate result at this head", 1, LOCAL_GATE_WAITING)
+
+    def _newest_handed_over(self, ticket: TrackedTicket) -> Comment | None:
+        """The newest comment a build, fix or update job recorded as its handoff."""
+        with self._connect() as connection:
+            handed = {
+                row["handoff_comment_id"]
+                for row in connection.execute(
+                    """
+                    SELECT handoff_comment_id FROM jobs
+                    WHERE lower(repo) = ? AND ticket_id = ? AND handoff_comment_id IS NOT NULL
+                      AND action IN ('build', 'fix', 'update-from-main')
+                    """,
+                    (ticket.repo.lower(), ticket.ticket_id),
+                )
+            }
+        return max(
+            (item for item in ticket.comments if item.id in handed), key=_comment_order, default=None
+        )
+
+    def _checks_unproven(self, ticket: TrackedTicket, head: str) -> bool:
+        """The newest ready names this head and one of its head checks never passed.
+        T2 reads no handled ready again, so one that blocks here still gets its
+        retries, and T2 again once its check failed."""
+        ready = self._newest_handed_over(ticket)
+        if ready is None:
+            return False
+        named = _handoff_fields(ready).get("head", head)
+        if _matching_head(named, head) is None:
+            return False
+        hold = self._head_check_hold(ticket, ready.id, head)
+        if hold is None:
+            return False
+        outcome = self._handled_outcome(ticket, ready.id)
+        if outcome is None:
+            return True
+        if hold.waiting is not None:
+            self._record_ci_wait(ticket, ready, named, hold.waiting)
+            self._tell_unavailable_check(ticket, ready, hold.waiting)
+        else:
+            self._reread_failed_ready(ticket, ready, outcome, hold.failed_at)
+        return True
+
+    def _reread_failed_ready(
+        self, ticket: TrackedTicket, ready: Comment, outcome: str, failed_at: float
+    ) -> None:
+        """Let T2 answer a check that failed after the ready was handled. Once: the
+        outcome it then gets is newer than the failure."""
+        key = (ticket.repo.lower(), ticket.ticket_id, ready.id)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            handled = connection.execute(
+                "SELECT handled_at FROM handled_times WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
+                key,
+            ).fetchone()
+            if (
+                outcome in _CHECK_UNREAD
+                or outcome.startswith("ready-while-")
+                or handled is None
+                or float(handled["handled_at"]) <= failed_at
+            ):
+                for table in ("handled_comments", "handled_times"):
+                    connection.execute(
+                        f"DELETE FROM {table} WHERE repo = ? AND ticket_id = ? AND comment_id = ?", key
+                    )
+            connection.commit()
+
+    def _settle_handled_check_wait(self, ticket: TrackedTicket) -> None:
+        """End the wait _checks_unproven recorded for a handled ready: no T2 ends it."""
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT comment_id FROM ci_waits WHERE repo = ? AND ticket_id = ? AND reason IN (?, ?)",
+                (*key, *HEAD_CHECK_WAITS.values()),
+            ).fetchone()
+        if row is None or not self._is_handled(ticket, row["comment_id"]):
+            return
+        named = next(
+            (fields.get("head", "") for item in ticket.comments if item.id == row["comment_id"]
+             if (fields := _handoff_fields(item)).get("kind") == "ready"),
+            None,
+        )
+        if named is None:
+            return  # The gate an APPROVE waits for: _end_local_gate_wait ends it.
+        newest = self._newest_handed_over(ticket)
+        if newest is not None and newest.id == row["comment_id"]:
+            self._tell_unavailable_check(ticket, newest, "")
+            head = _matching_head(named, ticket.current_head)
+            hold = None if head is None else self._head_check_hold(ticket, newest.id, head)
+            latest = self._latest_review_verdict(ticket)
+            if ticket.current_head is None or hold is not None and hold.waiting is not None and (
+                latest is None or latest[1].get("verdict") == "APPROVE"
+            ):
+                return
+        with self._connect() as connection:
+            connection.execute(
+                "DELETE FROM ci_waits WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
+                (*key, row["comment_id"]),
+            )
+
+    def _tell_unavailable_check(self, ticket: TrackedTicket, comment: Comment, outcome: str) -> None:
+        """Raise check-unavailable once this ready's check could not run
+        CHECK_MISSES_TO_TELL times; only a pass, a failure or a newer ready clears
+        it, never a poll that ended early (an unread PR, mergeability pending).
+        Only the newest ready a job handed over decides."""
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        ticket = self._polled.get(key, ticket)
+        newest = self._newest_handed_over(ticket)
+        if newest is None or newest.id != comment.id:
+            return
+        named = _handoff_fields(newest).get("head", "")
+        hold = self._head_check_hold(
+            ticket, comment.id, _matching_head(named, ticket.current_head) or named
+        )
+        with self._connect() as connection:
+            if hold is None or hold.waiting is None or hold.misses < CHECK_MISSES_TO_TELL:
+                connection.execute(
+                    "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+                    (*key, CHECK_UNAVAILABLE_REASON),
+                )
+            elif outcome in HEAD_CHECK_WAITS.values():
+                # The reason comes last: a long one is cut, never what the owner can do.
+                self._flag_attention_once(
+                    connection,
+                    ticket.repo,
+                    ticket.ticket_id,
+                    CHECK_UNAVAILABLE_REASON,
+                    f"The check before review could not run {hold.misses} times. "
+                    f"Factory retries every {CHECK_RETRY_DELAYS[-1] // 60} minutes. "
+                    "Free disk or fix the tool on the machine, or change the check if it exits 75 itself. "
+                    f"Last reason: {hold.reason}.",
+                )
 
     def _ci_fix_finished(self, dedupe_key: str, comment: Comment) -> bool:
         with self._connect() as connection:
@@ -594,6 +807,10 @@ class ReadyMixin:
                 )
                 if outcome in READY_TAKEOVERS:
                     self._end_local_gate_wait(connection, key)
+                    connection.execute(
+                        "DELETE FROM ci_waits WHERE repo = ? AND ticket_id = ? AND reason = ?",
+                        (*key, PRE_READY_WAITING),
+                    )
                 return
             head = current or reported_head
             result = ticket.ci.get(head) or ticket.ci.get(reported_head)
@@ -618,6 +835,7 @@ class ReadyMixin:
                     outcome,
                     json.dumps(
                         ["gate unavailable"] if outcome == LOCAL_GATE_WAITING
+                        else ["check unavailable"] if outcome in HEAD_CHECK_WAITS.values()
                         else list(result.pending) if result is not None
                         else []
                     ),
@@ -978,8 +1196,13 @@ class ReadyMixin:
             ).fetchone()
             if wait is not None and (
                 wait["reason"] in (CI_INFRA_WAIT, CI_BASE_RED)
-                or wait["reason"] in (LOCAL_GATE_WAITING, LOCAL_GATE_UNFIXED) and wait["head"] == head
+                or wait["reason"] in (LOCAL_GATE_UNFIXED, *HEAD_CHECK_WAITS.values()) and wait["head"] == head
             ):
+                if wait["reason"] in HEAD_CHECK_WAITS.values() and connection.execute(
+                    "SELECT 1 FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+                    (*key, CHECK_UNAVAILABLE_REASON),
+                ).fetchone() is not None:
+                    return None  # Its retries already told the owner.
                 return str(wait["reason"])
             if (blocked := merge_queue_status.blocked_ci(connection, key, head)) is not None:
                 return blocked[0]

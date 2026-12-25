@@ -429,6 +429,7 @@ from lib.dashboard_telemetry import _maybe_count, read_telemetry, summaries, tic
 from lib.dashboard_usage import read_usage
 from lib import merge_queue_status
 from lib.dispatch.constants import (
+    CHECK_UNAVAILABLE_REASON,
     CI_BASE_RED,
     CI_INFRA_BLOCKED_REASON,
     CI_RERUN_REFUSED,
@@ -549,6 +550,7 @@ ATTENTION_REASONS = (
     "ship-failed", "dedupe-dropped", "edited-comment", "base-mismatch", "base-unread", "stack-retarget-failed",
     "stack-parent-closed", "deploy-conflict", "linear-reopen-failed", "linear-not-reopened",
     SLOW_CYCLE, LOCK_ERRORS, CI_INFRA_BLOCKED_REASON, CI_RERUN_REFUSED, CI_STALE_REASON, OK_WITHOUT_APPROVE,
+    CHECK_UNAVAILABLE_REASON,
     *FEEDER_ATTENTION_REASONS, account_doctor.REASON, attention.CLEANUP_FAILING,
     attention.DRIVER_WAKE_UNANSWERED, attention.QA_RUNNER_CIRCUIT_OPEN, attention.GATE_CONFIG_INVALID, disk_wake.DISK_USAGE_HIGH,
     maint_weekly.MAINT_WEEKLY_FAILED,

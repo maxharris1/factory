@@ -14,8 +14,8 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager, suppress
-from dataclasses import dataclass, replace
+from contextlib import AbstractContextManager, contextmanager, suppress
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Literal
@@ -28,9 +28,12 @@ from lib.process_tree import ProcessesUnknown, Tree, processes
 from lib.queue import (
     LOCAL_GATE_FAILED,
     LOCAL_GATE_PASSED,
+    LOCAL_GATE_RETRY,
     LOCAL_GATE_UNAVAILABLE,
     PRE_READY_FAILED,
     PRE_READY_PASSED,
+    PRE_READY_RETRY,
+    PRE_READY_UNAVAILABLE,
 )
 from lib.redact_output import redact_output
 from lib.worktrees import NO_CLONE_HOOKS, WorktreeError, clean_settings
@@ -67,6 +70,7 @@ class PreReadyResult:
     reason: str
     tail: str
     head: str
+    proven_by_ci: bool = False
 
     @property
     def passed(self) -> bool:
@@ -79,11 +83,24 @@ class HeadCheck:
     spec: CheckCommand
     passed_event: str
     failed_event: str
-    unavailable_event: str | None
+    unavailable_event: str
+    retry_event: str
     # Required CI that makes the check redundant once green at the head (lib/pre_ready_ci.py),
     # unless the PR touches a path that can change what that CI, or its green, means.
     required_ci: tuple[str, ...] = ()
     trusted_paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Unmet:
+    """The first head check that did not pass. `unavailable` holds every event to
+    record, with its reason, when it could not run: the checks after it did not
+    run either, and a ready settles only with an event for each planned check."""
+
+    name: str
+    result: PreReadyResult
+    failed_event: str
+    unavailable: tuple[tuple[str, str], ...]
 
 
 class ContextUnavailable(Exception):
@@ -106,7 +123,8 @@ def planned(factory: FactoryConfig, pr_base: str | None) -> tuple[HeadCheck, ...
                 factory.pre_ready,
                 PRE_READY_PASSED,
                 PRE_READY_FAILED,
-                None,
+                PRE_READY_UNAVAILABLE,
+                PRE_READY_RETRY,
                 required_ci=factory.ci_required_checks if ci_base else (),
                 trusted_paths=(
                     *CI_DEFINING_PATHS,
@@ -125,6 +143,7 @@ def planned(factory: FactoryConfig, pr_base: str | None) -> tuple[HeadCheck, ...
                 LOCAL_GATE_PASSED,
                 LOCAL_GATE_FAILED,
                 LOCAL_GATE_UNAVAILABLE,
+                LOCAL_GATE_RETRY,
             )
         )
     return tuple(checks)
@@ -295,21 +314,58 @@ def _settings_cleaned(worktree: Path) -> bool:
     return True
 
 
-def first_failure(
-    checks: tuple[HeadCheck, ...],
-    cwd: Path,
+def fault_reason(exc: BaseException) -> str:
+    """The class and redacted first line of what kept a check from running."""
+    line = next(iter(redact_output(str(exc)).strip().splitlines()), "")[:200]
+    return f"{type(exc).__name__}: {line}" if line else type(exc).__name__
+
+
+def first_unmet(
+    source: GhContextSource,
+    repo: str,
+    pr_base: str | None,
     head: str,
-    environ: Mapping[str, str],
+    checkout: Callable[[], AbstractContextManager[Path]],
+    approvals: Approvals | None,
     passed: Callable[[HeadCheck], None],
-) -> tuple[HeadCheck, PreReadyResult] | None:
-    for check in checks:
-        result = run(check.spec, cwd, head, environ)
-        if result.outcome == "unavailable" and check.unavailable_event is None:
-            return check, replace(result, outcome="failed")
-        if not result.passed:
-            return check, result
-        passed(check)
-    return None
+    left: Callable[[tuple[HeadCheck, ...]], tuple[HeadCheck, ...]],
+) -> Unmet | None:
+    """Run the head checks planned for an accepted ready that `left` leaves to run
+    (lib/pre_ready_ci.py); None when all passed or none is left. A factory.md that cannot be read or a checkout that cannot be
+    made says nothing about the change, so it leaves the checks unavailable."""
+    try:
+        planned_checks = checks_for(source, repo, pr_base)
+    except ContextUnavailable as exc:
+        reason = fault_reason(exc)
+        return Unmet(
+            "pre_ready", PreReadyResult("unavailable", reason, "", head), PRE_READY_FAILED,
+            ((PRE_READY_UNAVAILABLE, reason), (LOCAL_GATE_UNAVAILABLE, reason)),
+        )
+    checks = left(planned_checks)
+    if not checks:
+        return None
+    environ = check_environ(os.environ, approvals)
+    index, result = 0, None
+    try:
+        with checkout() as path:
+            for index, check in enumerate(checks):
+                result = run(check.spec, path, head, environ)
+                if not result.passed:
+                    break
+                passed(check)
+    except (WorktreeError, OSError) as exc:
+        if result is None or result.passed:
+            result = PreReadyResult("unavailable", fault_reason(exc), "", head)
+    if result is None or result.passed:
+        return None
+    unmet, later = checks[index], checks[index + 1:]
+    return Unmet(
+        unmet.name, result, unmet.failed_event,
+        (
+            (unmet.unavailable_event, result.reason),
+            *((check.unavailable_event, f"not run: {unmet.name} was unavailable") for check in later),
+        ),
+    )
 
 
 def _tail(output: IO[bytes]) -> str:

@@ -69,7 +69,7 @@ from lib.job_state import (
     read_placements,
 )
 from lib.pre_ready import planned
-from lib.queue import CHECK_FAILED_EVENTS, CHECK_PASSED_EVENTS, LOCAL_GATE_FAILED, JobRequest
+from lib.queue import CHECK_FAILED_EVENTS, CHECK_PASSED_EVENTS, LOCAL_GATE_FAILED, JobRequest, passed_head
 from lib.update_check import UpdateClass, UpdateScope
 
 
@@ -405,6 +405,10 @@ class MergeQueueMixin:
             return False, "update-mergeable-pending"
         if _behind_base_workflow(fresh):
             return True, self._base_workflow_anew(ticket, back_to)
+        # An update whose head checks did not pass never carries the approval.
+        hold = self._head_check_hold(fresh, comment.id, head)
+        if hold is not None:
+            return (False, hold.waiting) if hold.waiting is not None else None
         ci = fresh.ci.get(head)
         if ci is None or ci.status == "pending":
             return False, "ci-pending"
@@ -890,8 +894,8 @@ class MergeQueueMixin:
             if wait.code == "ci-failed" and head:
                 self._recover_queue_ci(ticket, row, head)
             if wait.code in (
-                "ci", "ci-unread", "ci-stuck", "local-gate", "local-gate-failed", "qa", "evidence",
-                BASE_UNREAD_REASON,
+                "ci", "ci-unread", "ci-stuck", "local-gate", "local-gate-failed", "head-check", "qa",
+                "evidence", BASE_UNREAD_REASON,
             ):
                 return "checks"
             if wait.code == "approval":
@@ -986,7 +990,7 @@ class MergeQueueMixin:
             return f"The update job pushed {head} but its {name} check failed: {detail}"
         for check in planned(ticket.factory, ticket.pr_base):
             if not any(
-                event == check.passed_event and f": at {head}:" in f"{detail}:"
+                event == check.passed_event and passed_head(detail) == head
                 for event, detail in events
             ):
                 return (
@@ -1505,6 +1509,8 @@ class MergeQueueMixin:
             if (failure := self._local_gate_failure(ticket, head)) is not None:
                 return QueueWait("local-gate-failed", f"ci.local_gate failed at {head[:12]}: {failure}")
             return QueueWait("local-gate", f"ci.local_gate has no pass at {head[:12]}")
+        if self._checks_unproven(ticket, head):
+            return QueueWait("head-check", f"a head check never passed at {head[:12]}")
         qa_wait = self._queue_qa_wait(ticket, row, head)
         if qa_wait is not None:
             return qa_wait

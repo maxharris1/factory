@@ -39,7 +39,8 @@ When a ready is posted, `review.pre_ready` is not run if every check in
 `ci.required_checks` already passed in the PR's own finished runs at that exact head.
 The `pre-ready-passed` event then ends in `not run, required CI passed: <checks>`.
 CI is read once and never waited for, so a ready posted right after a push still runs
-the check. It also runs for a PR into any base but `base_branch`, for one that ever changed
+the check. A check that could not run (exit 75, no checkout) leaves the ready waiting, and
+each later try reads CI again first. It also runs for a PR into any base but `base_branch`, for one that ever changed
 its base or shares its commit with a PR into another, while `factory.md` has a faulty `qa` or
 `hold` block, and for a PR that touches `.github/`, an `action.yml`, a `conftest.py`,
 pytest config (`pytest.ini`, `pyproject.toml` and the like), `factory.md`, `orch.yml`, `ci.force_rerun_paths` or a hold path. List any

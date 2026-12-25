@@ -115,6 +115,8 @@ class T4Mixin:
             return True, "stale-approve"
         if state == "waiting-max":
             return False, "approve-held-ci-fix-paused"
+        if self._checks_unproven(ticket, current_head):
+            return False, "approve-head-check-waits"
         if state == "awaiting-ok" or (
             held_fix and not self._open_job_at(ticket, current_head)
         ):
@@ -496,6 +498,8 @@ class T4Mixin:
         intent replay and failure handling kept on the APPROVE."""
         head = ticket.current_head
         assert head is not None
+        if self._checks_unproven(ticket, head):
+            return False, "approve-head-check-waits"
         accepted_ready = _matching_head(reported_head, head) is not None
         intent = self.ship.intent(ticket, approve.id)
         if accepted_ready and intent is not None and intent[:2] == (head, ticket.factory.ship):
