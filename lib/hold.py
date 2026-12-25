@@ -51,7 +51,7 @@ from lib.factory_md import HoldConfig
 from lib.handoff import HandoffError, parse_comment
 
 if TYPE_CHECKING:
-    from lib.dispatch.types import Comment
+    from lib.dispatch.types import Comment, OwnerStop
 
 FACTORY_MD = "factory.md"
 ORCH_YML = "orch.yml"
@@ -192,13 +192,14 @@ class HoldDecision:
     """reasons is empty when nothing holds the PR. unread names the input
     that could not be read (the caller retries next poll). cleared names
     how a hold was released: ok or label-removed. objection is the late
-    REVISE or BLOCKED that the merge queue adds."""
+    REVISE or BLOCKED, and stop the approver's stop, that the merge queue adds."""
 
     reasons: tuple[str, ...] = ()
     paths: tuple[str, ...] = ()
     unread: str | None = None
     cleared: str | None = None
     objection: Comment | None = None
+    stop: OwnerStop | None = None
 
     @property
     def blocks(self) -> bool:

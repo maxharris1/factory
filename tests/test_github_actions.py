@@ -739,6 +739,30 @@ def test_squash_merge_sends_squash_and_the_exact_head_sha() -> None:
     assert gh.keys() == [PULL, PR_COMMITS, MERGE]
 
 
+@pytest.mark.parametrize("read", [True, None], ids=["a-draft", "unread"])
+def test_squash_merge_marks_a_pr_read_as_a_draft_ready_first(read: bool | None) -> None:
+    actions, gh = adapter()
+    gh.route(PULL, draft_pull())
+    gh.route(MARK_READY, served("graphql-mark-ready.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
+    gh.route(MERGE, served("merge-squash-200.json"))
+
+    actions.merge(replace(pr("merge"), draft=read), squash=True, match_head_commit=HEAD)
+
+    assert gh.keys() == [PULL, MARK_READY, PR_COMMITS, MERGE]
+
+
+def test_squash_merge_refuses_a_pr_that_became_a_draft_after_its_read() -> None:
+    actions, gh = adapter()
+    gh.route(PULL, draft_pull())
+
+    with pytest.raises(GitHubAdapterError, match="became a draft") as raised:
+        actions.merge(replace(pr("merge"), draft=False), squash=True, match_head_commit=HEAD)
+
+    assert raised.value.retryable is True
+    assert gh.keys() == [PULL]
+
+
 def test_squash_merge_message_never_skips_the_push_workflow_on_main() -> None:
     actions, gh = adapter()
     gh.route(PULL, served("pull-42-open.json"))

@@ -85,7 +85,7 @@ Every action in `lib.dispatch.constants.GROK_WAKE_REASONS`, `clarify`, and `deta
 | `repeat-block` | `clarify` wake (`detail` starts `repeat-block:`, `stops=`, `for=`). Only authorized `/go` (GitHub `approver_logins`) or `kind=go` (GitHub: `approver_logins` when set or `github_app.enabled` on, else trusted `grok-bot`; Linear: `approver_linear_users`) releases it. | `for=factory`: run Stalled ticket. `for=max`: ask Max `detail.question` once with `stops=`. |
 | `criterion-unsatisfiable` | `clarify` wake (`criterion-unsatisfiable:`). | Challenge criterion per Stalled ticket; changed criterion is a product call (ask Max `detail.question` once, post `answers_comment`). |
 | `ship-failed` | Merge or merged-state write failed (`detail`). | Tell Max once; do not merge by hand. |
-| `awaiting-ok` | `hold:` or `qa.visual_hold` (`visual-qa-review`) holds PR. | Tell Max once it waits on `/ok <sha>` or Mission Control approval; for a factory change request on the held head, run the held-PR preflight in Stalled ticket. |
+| `awaiting-ok` | `hold:`, `qa.visual_hold` (`visual-qa-review`) or approver's stop (`owner-stop`). | Tell Max once it waits on `/ok <sha>` or Mission Control approval; for a factory change request on the held head, run the held-PR preflight in Stalled ticket. |
 | `qa-failed` | Primary QA `FAIL` with `[blocking]` at approved head. | Tell Max once; nothing waits on QA. |
 | `qa-env-failed` | Under `qa.gate: block`, QA env failed twice. | Tell Max once. |
 | `verify-upkeep` | Verification maintenance pass. | Resume `ticket_id` with `orch qa upkeep-show <id>`; check for marked correction PR first. |
@@ -138,6 +138,7 @@ pstack: "Keep only the fixes that block the program, and park the rest as follow
 
 - `/go`: GitHub-only, requires `approver_logins` (never `[bot]` or Linear user, regardless of `github_app.enabled`); otherwise emits `go-not-from-approver` and resumes nothing.
 - `/ok <sha>`: hold approver's 40-hex head approval.
+- Hold approver's `stop` or `do not merge` comment, Request changes or draft conversion holds the queue until undone or `/ok <sha>`.
 - `orch retry <owner/repo>#<n> --reason "..."`: GitHub-only (Linear exits 2); on Linear post `kind=retry` (`from=grok-bot`, `role=orchestrator`, `visible=True`) from `approver_linear_users`, or `trusted_linear_users` when that is unset. On GitHub requires `trusted_logins` (and `approver_logins` when set or `github_app.enabled` is on).
 - "Auto extra round k of n" needs no action.
 - An `orch-engine` notice needs no action.

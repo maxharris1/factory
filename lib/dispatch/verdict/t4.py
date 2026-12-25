@@ -374,6 +374,8 @@ class T4Mixin:
             if accepted_ready:
                 self._capture_upkeep(connection, ticket, current_head, merged=False)
             connection.commit()
+        watch = ticket.factory.finish_line == "merge"
+        owner_drafted = watch and ship == "handoff" and self._owner_drafted(ticket)
         intent_status, replay = self.ship.prepare_intent(
             ticket,
             comment.id,
@@ -391,7 +393,6 @@ class T4Mixin:
                 intent,
             )
         assert intent_status == "pending"
-        watch = ticket.factory.finish_line == "merge"
         if ship == "merge":
             actions = self._review_actions(ticket)
             if actions.is_merged(ticket, current_head):
@@ -407,6 +408,8 @@ class T4Mixin:
             self._wake_done(ticket, comment, "merged")
             return True, "merged"
         if ship == "handoff":
+            if owner_drafted:
+                return self._enter_merge_queue(ticket, comment, current_head)
             try:
                 note = self._review_actions(ticket).handoff(ticket, current_head)
             except AlreadyMergedShip:

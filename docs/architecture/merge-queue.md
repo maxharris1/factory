@@ -27,6 +27,7 @@ effect on eligibility, retries or priority.
 | Updating base for a long time | Inspect the builder's job and heartbeat in the ticket. A second failed update stops the ticket for attention. |
 | New commit needs review | Check that the approval covers the latest commit. A substantive conflict resolution needs another review. |
 | Approval on hold or waiting for an approver | Inspect the ticket's hold and the current head before acting. Green checks alone cannot release a hold. |
+| Held with `owner-stop` | An approver commented `stop` or `do not merge`, requested changes or turned the PR into a draft. It gets no new base update or QA until that person undoes it or posts a newer `/ok <sha>`; an update already running still finishes, with its QA. In an `after:` repo the stop also defers a ship already approved with an ok ([tests](../../tests/test_owner_stop.py)). |
 | Held for a label the PR does not show, or for paths on an empty diff | GitHub's label events say the label is on, an event read before has been missing for 10 minutes, or the PR lists no files or has disagreed with its own file count for 10 minutes. A new `/ok <sha>` from the approver releases it. |
 | Checking hold for a long time | The file list disagrees with the PR's own file count, or a label event read before is missing. The poll errors name which. |
 | Waiting for a turn | Check the first PR in this repository. A later PR may share files with it or another PR may already have merged this poll. |
