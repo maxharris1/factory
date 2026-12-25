@@ -207,6 +207,41 @@ def test_a_packed_read_nobody_asks_for_is_let_go() -> None:
     assert set(packed._held) == {"status.json"}
 
 
+def test_static_assets_are_gzipped_and_not_sent_again_until_they_change(site: Path, port: int) -> None:
+    def get(path: str, method: str = "GET", **headers: str) -> tuple[int, dict[str, str], bytes]:
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            connection.request(method, path, headers={k.replace("_", "-"): v for k, v in headers.items()})
+            response = connection.getresponse()
+            return response.status, {key.lower(): value for key, value in response.getheaders()}, response.read()
+        finally:
+            connection.close()
+
+    for name in ("app.css", "app.js", "auth.js"):
+        (site / name).write_text("one " * 500, encoding="utf-8")
+        _, plain, whole = get(f"/{name}")
+        code, packed, body = get(f"/{name}", Accept_Encoding="gzip")
+        assert (code, packed["content-encoding"], gzip.decompress(body)) == (200, "gzip", whole)
+        assert "content-encoding" not in plain and whole == b"one " * 500
+        etag = plain["etag"]
+        assert (packed["etag"], packed["vary"]) == (etag, "Accept-Encoding")
+        assert plain["cache-control"] == packed["cache-control"] == "private, no-cache"
+        for method in ("GET", "HEAD"):
+            code, same, body = get(f"/{name}", method, Accept_Encoding="gzip", If_None_Match=f'"old", {etag}')
+            assert (code, body, same["etag"]) == (304, b"", etag)
+            assert "content-length" not in same
+            for key, value in server_module.SECURITY_HEADERS.items():
+                assert key == "Cache-Control" or same[key.lower()] == value
+        (site / name).write_text("two", encoding="utf-8")
+        code, changed, body = get(f"/{name}", If_None_Match=etag)
+        assert (code, body) == (200, b"two") and changed["etag"] != etag
+    _, status, _ = get("/status.json")
+    assert status["cache-control"] == "no-store"
+    code, same, body = get("/status.json", If_None_Match=status["etag"])
+    assert (code, body, same["cache-control"]) == (304, b"", "no-store")
+    assert "etag" not in get("/index.html")[1]
+
+
 def test_pages_are_never_gzipped(port: int) -> None:
     headers, body = _raw_get(port, "/index.html", "gzip")
     assert ("content-encoding" in headers, body.decode()) == (False, INDEX)
