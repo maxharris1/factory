@@ -1707,6 +1707,13 @@ def ship_mode(policy: str) -> str:
     return "fast-forward" if policy.startswith("after:") else "squash"
 
 
+def _handoff_fields(comment: Comment) -> dict[str, str]:
+    try:
+        return parse_comment(comment.body).as_dict()
+    except HandoffError:
+        return {}
+
+
 def _comment_order(comment: Comment) -> tuple[float, int, int | str]:
     """(created_at, id) with numeric ids compared as integers, so 9 < 10."""
     if re.fullmatch(r"[0-9]+", comment.id):
