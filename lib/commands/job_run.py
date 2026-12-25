@@ -663,10 +663,12 @@ def _job_run_command(argv: list[str]) -> int:
         if local_secret.is_file() and not local_secret.is_symlink():
             try:
                 tok = local_secret.read_text(encoding="utf-8").strip()
-                if tok:
-                    environment[secret_binding[0]] = tok
-            except OSError:
-                pass
+            except (OSError, UnicodeError):
+                tok = ""
+            if tok:
+                if session is not None:
+                    session.scrub.learn({secret_binding[0]: tok})  # before the harness can print it
+                environment[secret_binding[0]] = tok
     remote_env = {
         **job_env,
         "ORCH_JOB_DEVICE": placed.device.name,

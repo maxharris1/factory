@@ -257,7 +257,9 @@ class Follower:
     def _relay_env(self, report: str) -> None:
         if not self._env_relayed:
             self._env_relayed = True
-            self.sink.write(report.encode("ascii", "replace") + b"\n")
+            # A line of its own, also after a login profile's unfinished one.
+            start = b"\n" if self.offset else b""
+            self.sink.write(start + report.encode("ascii", "replace") + b"\n")
             self.sink.flush()
         self.transport.run(
             ssh_argv(self.target, env_clear_script(self.target)), timeout=self.call_timeout
