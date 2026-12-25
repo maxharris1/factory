@@ -35,11 +35,11 @@ import re
 import subprocess
 import tempfile
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from lib import handoff, secret_scan, worktrees
+from lib import handoff, ownership, secret_scan, worktrees
 from lib.factory_md import FactoryConfig
 from lib.github_actions import TOKEN_VARIABLES
 from lib.queue import Job
@@ -520,8 +520,11 @@ def ensure_github_pr(
     factory: FactoryConfig,
     branch: str,
     head_sha: str,
+    owners: Mapping[str, str] | None = None,
 ) -> str | None:
-    """Find an existing open same-owner PR for `branch` on GitHub or create one on the trusted host."""
+    """Find an existing open same-owner PR for `branch` on GitHub or create one on the trusted host.
+
+    `owners` maps a shared repo (lowercased) to the slug its pull requests are marked with."""
     env = {k: v for k, v in os.environ.items() if k not in TOKEN_VARIABLES}
     existing = _find_open_github_pr(job.request.repo, branch, env)
     if existing is not None:
@@ -543,6 +546,8 @@ def ensure_github_pr(
     if factory.tickets == "github" and issue_num.isdigit():
         body_lines.append("")
         body_lines.append(f"Closes #{issue_num}")
+    if (owner := (owners or {}).get(job.request.repo.lower())) is not None:
+        body_lines += ["", ownership.marker_line(owner)]
     try:
         create_proc = subprocess.run(
             [

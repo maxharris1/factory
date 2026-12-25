@@ -339,8 +339,9 @@ def read(tmp_path: Path, text: str):
         (SHARED.split("    intake:\n")[0],
          "projects[0] has shared_repo: true; set intake.linear_assignees for proj-1, proj-2"),
         (SHARED_GITHUB, "projects[0] has shared_repo: true; set intake.github_assignees"),
+        (SHARED_GITHUB.split("    intake:\n")[0], "projects[0] has shared_repo: true; set intake.github_assignees"),
     ],
-    ids=["no-map", "one-project-missing", "no-intake", "github"],
+    ids=["no-map", "one-project-missing", "no-intake", "github", "github-no-intake"],
 )
 def test_a_shared_repo_names_whose_tickets_it_takes(tmp_path: Path, text: str, message: str) -> None:
     config, findings = read(tmp_path, text)
@@ -359,9 +360,6 @@ def test_a_shared_repo_with_every_assignee_setting_loads(tmp_path: Path) -> None
 
     # A managed user's login ends in _<company>.
     config, findings = read(tmp_path, SHARED_GITHUB + "      github_assignees: [alice_acme]\n")
-    assert errors(findings) == [] and config is not None
-
-    config, findings = read(tmp_path, SHARED_GITHUB.split("    intake:\n")[0])
     assert errors(findings) == [] and config is not None
 
 

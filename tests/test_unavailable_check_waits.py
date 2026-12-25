@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from lib import ownership
 from lib.dashboard import ATTENTION_REASONS
 from lib.factory_md import CheckCommand, HoldConfig
 from lib.pre_ready import PreReadyResult, fault_reason
@@ -21,6 +22,7 @@ from lib.queue import (
     PRE_READY_UNAVAILABLE,
     JobRequest,
     SQLiteJobQueue,
+    hold_repos,
     passed_detail,
     passed_head,
 )
@@ -136,6 +138,26 @@ def test_retries_at_30_60_120_300_600(
         waiter.step()
         assert _names(db, job_id).count(PRE_READY_UNAVAILABLE) == misses + 1
     assert _state(db, job_id) == ("done", COMMENT)
+
+
+@pytest.mark.parametrize("why", ["released ticket", "held repo", "neither"])
+def test_no_check_is_retried_for_work_this_factory_may_not_do(tmp_path: Path, origin: str, why: str) -> None:
+    waiter, db, job_id, _log = remote_waiter(
+        tmp_path, origin, _factory_text(None, pre_ready="exit 75"), "main"
+    )
+    _pre_ready_waits(db, origin)
+    with waiter.queue.connect() as connection:
+        (repo, ticket) = connection.execute("SELECT repo, ticket_id FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if why == "released ticket":
+            ownership.activate(connection, "alice", {repo: "github"}, 1.0)
+            ownership.put(connection, repo, "13", slug="alice", state=ownership.RELEASED, source="feeder",
+                          ticket_id=ticket, now=1.0)
+        elif why == "held repo":
+            hold_repos(connection, {repo: "needs a newer Factory"}, [repo])
+
+    _age_events(db, 31)
+    waiter.step()
+    assert _names(db, job_id).count(PRE_READY_UNAVAILABLE) == (2 if why == "neither" else 1)
 
 
 def test_a_retry_runs_only_the_check_the_ready_waits_for(tmp_path: Path, origin: str) -> None:

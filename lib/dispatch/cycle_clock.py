@@ -15,6 +15,7 @@ from lib.health import et
 
 PHASES = (
     "version-holds",
+    "ownership",
     "linear-states",
     "feed",
     "github-candidates",

@@ -9,8 +9,8 @@ prefix (`#115` or `AUT-2284`) everywhere it is stored or shown.
 A GitHub PR's source issue is a `#115:` prefix its title already has, else
 the first closing reference in its body to an issue in the PR's own repo
 (`Fixes #115`, `Fixes owner/repo#115` or the issue's URL), else the
-feeder's branch name (`factory/issue-115`). A Linear ticket's source is its
-identifier.
+feeder's branch name (`factory/issue-115`, or `factory/<owner>/issue-115` in
+a shared repo). A Linear ticket's source is its identifier.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ _CLOSING = re.compile(
     r"([1-9][0-9]{0,9})\b",
     re.IGNORECASE,
 )
-_FEEDER_BRANCH = re.compile(r"^factory/issue-([1-9][0-9]{0,9})$")
+_FEEDER_BRANCH = re.compile(r"^factory/(?:[a-z0-9][a-z0-9-]{0,30}/)?issue-([1-9][0-9]{0,9})$")
 _TITLE_ISSUE = re.compile(r"^#([1-9][0-9]{0,9}):")
 # The dispatcher's (repo, ticket) -> source issue and PR number, read by
 # `orch status` and the dashboard.

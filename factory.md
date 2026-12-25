@@ -84,6 +84,7 @@ hold:
     - tests/test_factory_hold.py
     - lib/approve_rule.py
     - lib/approver_commands.py
+    - lib/commands/ownership.py
     - lib/config_home.py
     - lib/config_move.py
     - lib/config_overlay.py
@@ -95,6 +96,7 @@ hold:
     - lib/dispatch/holds.py
     - lib/dispatch/jobs.py
     - lib/dispatch/merge_queue.py
+    - lib/dispatch/ownership.py
     - lib/dispatch/qa.py
     - lib/dispatch/ship.py
     - lib/dispatch/types.py
@@ -109,6 +111,7 @@ hold:
     - lib/orch_settings.py
     - lib/orch_yml.py
     - lib/outbound.py
+    - lib/ownership.py
     - lib/poll/source.py
     - lib/pre_ready.py
     - lib/pre_ready_ci.py
@@ -116,6 +119,8 @@ hold:
     - lib/rule_engine.py
     - lib/secret_scan.py
     - lib/update_check.py
+    - lib/version.py
+    - lib/write_gate.py
 ---
 
 ## Context

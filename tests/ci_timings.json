@@ -778,6 +778,7 @@
   "tests/test_ticket_type.py": 0.76,
   "tests/test_timeout_remote_worker.py": 0.5,
   "tests/test_trace.py": 0.98,
+  "tests/test_two_factories.py": 100.0,
   "tests/test_types.py": 0.5,
   "tests/test_unfinished_review_approve.py": 1.16,
   "tests/test_universal_accounts_e2e.py": 0.72,

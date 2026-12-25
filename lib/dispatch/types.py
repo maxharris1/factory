@@ -913,6 +913,12 @@ class ShipError(RuntimeError):
     safe_detail: str | None = None
 
 
+class ForeignTicketError(RetryableShipError, AlreadyDeferred):
+    """A write to a ticket of a shared repo that is not this Factory's, refused before it
+    was sent (lib/write_gate.py). It is no poll error and no failed ship: the next poll reads
+    the ticket again and stops working on it."""
+
+
 class AlreadyMergedShip(ShipError):
     """The PR was merged before the ship could hand it off (#108, #42 N3):
     the ship has nothing left to do, so it ends as merged, not failed."""

@@ -10,7 +10,16 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from lib import device_sync, job_detail, lane_limit, routing_settings, skill_preflight, usage_readings, venue_routing
+from lib import (
+    device_sync,
+    job_detail,
+    lane_limit,
+    ownership,
+    routing_settings,
+    skill_preflight,
+    usage_readings,
+    venue_routing,
+)
 from lib.device_memory import MEMORY_WAIT
 from lib.device_sync import Blocked
 from lib.device_pool import (
@@ -1254,6 +1263,7 @@ class JobsMixin:
             }
             paused = lane_limit.paused_through(connection, now, serving)
             held = held_repos(connection)
+            blocked = ownership.Blocked(connection)
         backed_off = self._backed_off_through()
         outstanding = self.queue.outstanding()
         queued = {job.id: job.request.recipient for job in outstanding if job.state == "queued"}
@@ -1261,7 +1271,9 @@ class JobsMixin:
             if queued.get(job_id) != recipient:
                 del self._eligible_at[job_id]
         for job in outstanding:
-            if job.state == "queued" and job.request.repo.lower() in held:
+            if job.state == "queued" and (
+                job.request.repo.lower() in held or blocked(job.request.repo, job.request.ticket_id)
+            ):
                 self._restart_queue_wait(job, now)
                 continue
             try:
@@ -1310,7 +1322,7 @@ class JobsMixin:
                     self._note_timeout_held(job, now)
         for job in self.queue.unhandled_failures():
             # A held repo's failed job waits for the update: its retry could not start.
-            if job.request.repo.lower() not in held:
+            if job.request.repo.lower() not in held and not blocked(job.request.repo, job.request.ticket_id):
                 self._t6(job)
         self._ensure_all_stuck_wakes()
         self._deliver_grok_jobs(deferred_grok_jobs)

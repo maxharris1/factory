@@ -43,7 +43,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal, Protocol
 
-from lib import attention, exposure, job_detail, job_times, job_token, lane_limit
+from lib import attention, exposure, job_detail, job_times, job_token, lane_limit, ownership
 from lib.handoff import STATES as WORKFLOW_STATES
 from lib.schema import HARNESSES
 from lib.state_backup import (
@@ -1547,6 +1547,7 @@ def claim_order(
         else ""
     )
     held = held_repos(connection)
+    blocked = ownership.Blocked(connection)
     candidates = [
         Candidate(
             str(job_id), str(repo), str(ticket_id), str(action), float(created_at), is_resume(detail)
@@ -1560,7 +1561,7 @@ def claim_order(
             (recipient,),
         )
         if not venue_held(detail) and (venue is None or job_venue(detail) == venue)
-        and str(repo).lower() not in held
+        and str(repo).lower() not in held and not blocked(str(repo), str(ticket_id))
     ]
     marks = priority_marks(connection) if candidates else {}
 
