@@ -18,7 +18,7 @@ with green CI does not ship while the PR is held:
 The hold clears on a comment from the approver, either kind=ok
 head=<40-char sha> or a first line of /ok <40-char sha>, whose
 head covers the current head by the ship rule (the same commit, or an
-equal git patch-id --stable), or, for a label-only hold, by the
+equal git patch-id --verbatim), or, for a label-only hold, by the
 approver removing the label. An ok also covers a head whose every later
 commit merges base in, when the PR owns no new file and no merge changes a
 hold-path file from git's own merge (ok_carries, issue #574); with

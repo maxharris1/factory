@@ -46,10 +46,11 @@ clone and no cache.
   before any write.
 - stable_patch_id: GET pulls/<n> for base.ref, then compare/<base>...<head>
   as a diff (the three-dot form diffs head against its merge base, so it
-  is the PR's own diff), piped to `git patch-id --stable`. It raises, so
+  is the PR's own diff), piped to `git patch-id --verbatim`. It raises, so
   T4 queues a re-review, on any gh error, an empty diff, a diff naming a
   binary file (GitHub's diff omits binary content, so two heads differing
-  only there would match), or a git failure or timeout.
+  only there would match), a diff that is not UTF-8 (decoding replaced the
+  bytes), or a git failure or timeout.
 - file_repo_issue and comment_once (issue #259): GET issues?state=all&since=
   (the row's time less an hour, for clock skew) or the PR's comments, and
   return the earlier write when a body carries the marker line; only then
@@ -285,10 +286,11 @@ def _kill_group(process: subprocess.Popen[bytes]) -> None:
 
 
 def git_patch_id(diff: str, timeout: float) -> str:
-    """`git patch-id --stable` of diff. It needs no repository."""
+    """`git patch-id --verbatim` of diff: stable, and whitespace counts, since
+    indentation can change what the code does. It needs no repository."""
     try:
         completed = subprocess.run(
-            ["git", "patch-id", "--stable"],
+            ["git", "patch-id", "--verbatim"],
             input=diff,
             capture_output=True,
             text=True,
@@ -358,6 +360,8 @@ class GitHubReviewActions:
             raise GitHubAdapterError("the PR diff is empty")
         if _BINARY_DIFF.search(diff):
             raise GitHubAdapterError("the PR diff names a binary file")
+        if "\ufffd" in diff:
+            raise GitHubAdapterError("the PR diff is not UTF-8")
         return git_patch_id(diff, self.timeout_seconds)
 
     def is_merged(self, ticket: TrackedTicket, head: str) -> bool:
