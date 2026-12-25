@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -332,9 +332,9 @@ class GitHubApps:
 @dataclass(frozen=True)
 class Approvals:
     """Who may give a capped-ticket go or a hold ok (#122), and which login
-    is which bot's App (#170). With app_trust off, the dispatcher keeps
-    today's trusted_logins rule. gh_config_dir is Max's approver gh profile,
-    a path only."""
+    is which bot's App (#170). logins alone decides on GitHub once it is set;
+    with none set and app_trust off, a trusted_logins key may approve.
+    gh_config_dir is Max's approver gh profile, a path only."""
 
     app_trust: bool = False
     logins: frozenset[str] = frozenset()
@@ -342,11 +342,22 @@ class Approvals:
     app_logins: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     linear_users: frozenset[str] | None = None
 
+    @property
+    def listed(self) -> bool:
+        """Whether logins, not trusted_logins, decides who may approve."""
+        return self.app_trust or bool(self.logins)
+
     def may_approve(self, login: str) -> bool:
-        return login.casefold() in self.logins
+        return not login.startswith("linear:") and login.casefold() in self.logins
+
+    def may_approve_or_trusted(self, login: str, trusted_logins: Iterable[str]) -> bool:
+        """may_approve, or with no approver listed, a trusted_logins key."""
+        if self.listed:
+            return self.may_approve(login)
+        return login.casefold() in {key.casefold() for key in trusted_logins}
 
     def may_approve_linear(self, author: str) -> bool:
-        return author in (self.linear_users or ())
+        return author.startswith("linear:") and author in (self.linear_users or ())
 
     def app_bot(self, login: str) -> str | None:
         """The bot whose App posts as login, when the switch is on."""
@@ -467,7 +478,11 @@ def linear_approver_findings(config: OrchConfig) -> list[Finding]:
     ):
         return []
     return [
-        Finding("warning", "approver_linear_users is unset: no Linear go lifts a cap")
+        Finding(
+            "warning",
+            "approver_linear_users is unset: no Linear go lifts a cap, and any trusted "
+            "Linear user can retry a ticket or send a held PR back",
+        )
     ]
 
 
@@ -508,7 +523,7 @@ def bot_approver_findings(config: OrchConfig) -> list[Finding]:
 
 def hold_approver_findings(config: OrchConfig, hold: HoldConfig | None) -> list[Finding]:
     """A hold whose approver can never clear it (#122): not in
-    approver_logins, or, with the switch off, not a trusted_logins key."""
+    approver_logins, or, with none set, not a trusted_logins key."""
     if hold is None:
         return []
     approver = hold.approver.casefold()
@@ -528,7 +543,7 @@ def hold_approver_findings(config: OrchConfig, hold: HoldConfig | None) -> list[
         findings.append(
             Finding("error", f"hold.approver {hold.approver} is not in approver_logins")
         )
-    if not approvals(config).app_trust and approver not in {
+    if not approvals(config).listed and approver not in {
         login.casefold() for login in config.trusted_logins
     }:
         findings.append(
@@ -1621,8 +1636,8 @@ def _job_states(data: dict, findings: list[Finding]) -> JobStateConfig | None:
 
 
 def _approver_logins(data: dict, findings: list[Finding]) -> frozenset[str] | None:
-    """GitHub user logins whose capped-ticket go or hold ok counts once the
-    app switch is on. An app's [bot] login can never approve."""
+    """GitHub user logins whose approvals count: once set, nobody else's do.
+    An app's [bot] login can never approve."""
     if "approver_logins" not in data:
         return None
     value = data["approver_logins"]

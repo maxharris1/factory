@@ -12,6 +12,23 @@
 3. Record evidence on the relevant revision, what it covers and what remains
    unknown. Reuse a previous measurement only when its inputs still match.
 
+## Check who may approve
+
+An approval is a go that lifts a cap or sends a held PR back, a hold ok, a retry,
+`from=approver` answers, or handed-off answers. While `approver_logins` is set in
+`orch.yml`, it alone decides who may give one on GitHub, with `github_app.enabled`
+on or off. A login that is only a `trusted_logins` key posts its bots' handoffs and
+approves nothing. With `approver_logins` unset and the switch off, any
+`trusted_logins` key may approve, except for the commands that always need the list
+(`/go`, `/qa`, handed-off answers). `approver_linear_users` is the list for Linear
+authors. While it is unset no Linear go lifts a cap, and `orch check-config` warns.
+An ordinary go needs only trust for `grok-bot`. So do abandoning a ticket and
+answering an unmeetable criterion, and starting a ticket needs only a login the
+project's `intake.trusted` allows. `ship: after:<approver>` names its own approver:
+the ok must come from a login that `trusted_logins` maps to that name. The
+[approver rule tests](../tests/test_approver_rule.py) drive the dispatcher through
+each case.
+
 ## Compare a draft with a QA brief
 
 Run `orch check-ticket --repo owner/name --draft draft.md --existing-brief brief.md`

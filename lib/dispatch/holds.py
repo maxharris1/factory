@@ -207,14 +207,13 @@ class HoldCoordinator:
             assert hold is not None
             return hold, (hold.approver,)
         assert ticket.factory.visual_hold_applies
-        if self.approvals.app_trust:
-            candidates = tuple(sorted(self.approvals.logins))
-        elif self.approvals.logins:
-            candidates = tuple(
-                sorted(login for login in self.approvals.logins if self._trusted_login(login))
+        candidates = tuple(
+            sorted(
+                self.approvals.logins
+                if self.approvals.listed
+                else self.trusted_logins.get("github", ())
             )
-        else:
-            candidates = tuple(sorted(self.trusted_logins.get("github", ())))
+        )
         primary = candidates[0] if candidates else DEFAULT_HOLD_APPROVER
         return HoldConfig(label=DEFAULT_HOLD_LABEL, approver=primary, paths=()), candidates
 
@@ -739,39 +738,30 @@ class HoldCoordinator:
             )
 
     def may_approve(self, login: str) -> bool:
-        """A Max-only approval (#122): a trusted_logins key while the
-        GitHub App switch is off, else a login in approver_logins."""
-        if self.approvals.app_trust:
-            return self.approvals.may_approve(login)
-        return self._trusted_login(login)
+        """A Max-only approval (#122): a login in approver_logins, or, with
+        none set and the GitHub App switch off, a trusted_logins key."""
+        return self.approvals.may_approve_or_trusted(login, self.trusted_logins.get("github", ()))
 
     def approver_go(self, comment: Comment, fields: Mapping[str, str]) -> bool:
-        """With the switch on, an approver's go may lift a cap even when the
-        approver is not trusted for grok-bot; it starts nothing else (#122)."""
+        """A listed approver's go may lift a cap even when the approver is not
+        trusted for grok-bot; it starts nothing else (#122)."""
         identity = (fields.get("from"), fields.get("role"))
         return (
-            self.approvals.app_trust
-            and identity in (("grok-bot", "orchestrator"), ("approver", "approver"))
+            identity in (("grok-bot", "orchestrator"), ("approver", "approver"))
             and self.approvals.may_approve(comment.author)
         )
 
     def may_approve_go(self, author: str) -> bool:
-        """A Linear author keeps today's rule: the app changes GitHub
-        identity only."""
-        if author.startswith("linear:") or not self.approvals.app_trust:
-            return True
-        return self.approvals.may_approve(author)
+        """Whether an author already trusted for the comment may also use it
+        as an approval. With no list for the author's tracker, trust is enough."""
+        if author.startswith("linear:"):
+            return self.approvals.linear_users is None or self.approvals.may_approve_linear(author)
+        return not self.approvals.listed or self.approvals.may_approve(author)
 
     def may_lift_cap(self, author: str) -> bool:
         if author.startswith("linear:"):
             return self.approvals.may_approve_linear(author)
         return self.may_approve_go(author)
-
-    def _trusted_login(self, login: str) -> bool:
-        wanted = login.casefold()
-        return any(
-            key.casefold() == wanted for key in self.trusted_logins.get("github", {})
-        )
 
     def ship_head(self, ticket: TrackedTicket, head: str) -> None:
         """Ship exactly head in the repo's ship_mode, or raise. No fallback."""
