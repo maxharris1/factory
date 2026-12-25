@@ -360,10 +360,15 @@ while `orch cloud-dev-worker` ([cloud dev worker](../lib/cloud_dev.py),
 [CLI](../lib/commands/cloud_dev.py), supervised via
 [cloud-dev-worker-service.sh](../deploy/cloud-dev-worker-service.sh) on non-systemd
 hosts such as WSL; [supervisor tests](../tests/test_cloud_dev_worker_service.py)) claims
-`venue="cloud"` jobs, launches
-zero-credential cloud sandboxes with scoped presigned S3 upload links and smart
-app-boot briefs ([cloud briefs](../lib/brief/cloud_dev.py)), and cleans up S3
-prefixes after completion ([worker tests](../tests/test_cloud_dev.py)).
+`venue="cloud"` jobs, launches zero-credential cloud sandboxes from the
+repository's pre-trusted `base_branch` checkout (passing PR starting commit SHAs
+via `Lane.commits` so workspace trust is preserved), prefers the recipient's
+matching runner with same-tick failover across eligible runners on `UsageLimit`
+and pre-submission `RunnerOutage` (failing closed on `LaunchFailed` and
+`submission_uncertain` to prevent duplicate launches), supplies scoped
+presigned S3 upload links and smart app-boot briefs in canonical stage order
+(`setup`, `boot`, `doctor`, `fixtures_load`; [cloud briefs](../lib/brief/cloud_dev.py)),
+and cleans up S3 prefixes after completion ([worker tests](../tests/test_cloud_dev.py)).
 
 Rich visual context and commit-linked review packets publish through the
 tracker-pluggable [artifact store](../lib/artifact_store.py): GitHub public
