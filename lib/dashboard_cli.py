@@ -270,6 +270,7 @@ def collect(
     orch: OrchConfig | None = None,
     publish_seconds: float | None = None,
     cache: BuildCache | None = None,
+    db_version: Callable[[], object] | None = None,
 ) -> dict:
     """A None path takes the default the module docstring names."""
     snapshot = collect_snapshot(
@@ -286,6 +287,7 @@ def collect(
         publish_seconds=publish_seconds,
         waiters=waiter_argv(),
         cache=cache,
+        db_version=db_version,
     )
     state = _env_path("ORCH_STATE_DIR") or Path.home() / ".local/state/factory"
     snapshot[EVALS] = collect_weekly(evals_dir if evals_dir is not None else state / "evals", now)

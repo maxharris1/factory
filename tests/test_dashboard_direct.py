@@ -881,3 +881,154 @@ def test_tickets_json_refuses_a_layout_it_cannot_join(monkeypatch: pytest.Monkey
     monkeypatch.setattr(dashboard, "_compact_json", lambda *_: '{"tickets":{},"z":1}\n')
     with pytest.raises(dashboard.DashboardError):
         dashboard.tickets_json(snapshot)
+
+
+def test_unchanged_db_version_reuses_flows_and_reticks_ages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fixed_uptime: None
+) -> None:
+    """When PRAGMA data_version has not changed, static reads reuse cached results while ages still tick."""
+    where = state(tmp_path)
+    wall = [NOW]
+    kept = DirectSnapshot(where.db, log=where.log, evals_dir=where.evals, wall=lambda: wall[0])
+    try:
+        kept._rebuild()
+        calls: list[str] = []
+        for attr in ("_ticket_flows_raw", "_handled", "ticket_totals", "_inbox_facts", "_feeder_titles"):
+            real = getattr(dashboard, attr)
+
+            def _wrap(name: str, fn: Callable):
+                def _wrapped(*args, **kwargs):
+                    calls.append(name)
+                    return fn(*args, **kwargs)
+                return _wrapped
+
+            monkeypatch.setattr(dashboard, attr, _wrap(attr, real))
+        real_exposures = dashboard.exposure.read_all
+        monkeypatch.setattr(
+            dashboard.exposure,
+            "read_all",
+            lambda *a, **kw: calls.append("exposures") or real_exposures(*a, **kw),
+        )
+        real_knowledge = dashboard.dashboard_knowledge.ticket_knowledge
+        monkeypatch.setattr(
+            dashboard.dashboard_knowledge,
+            "ticket_knowledge",
+            lambda *a, **kw: calls.append("knowledge") or real_knowledge(*a, **kw),
+        )
+
+        # Advance wall clock by 25s without modifying orch.db -> all versioned reads hit cache
+        wall[0] = NOW + 25
+        kept._rebuild()
+        assert calls == []
+
+        # Compare every rendered file byte-for-byte against a fresh uncached DirectSnapshot at NOW + 25
+        fresh = DirectSnapshot(where.db, log=where.log, evals_dir=where.evals, wall=lambda: NOW + 25)
+        try:
+            fresh._rebuild()
+            assert kept._bodies is not None and fresh._bodies is not None
+            for name in SNAPSHOT_FILES:
+                if name == "status.json":
+                    # harness_report.last_7_days.since stays pinned for 60s by design
+                    k_doc = json.loads(kept._bodies[name])
+                    f_doc = json.loads(fresh._bodies[name])
+                    k_doc.pop("harness_report", None)
+                    f_doc.pop("harness_report", None)
+                    assert k_doc == f_doc, name
+                else:
+                    assert kept._bodies[name] == fresh._bodies[name], name
+        finally:
+            fresh.close()
+
+        # Verify ages actually moved forward by 25s in tickets.json
+        tickets = json.loads(kept._bodies["tickets.json"])["tickets"]
+        fresh_0 = DirectSnapshot(where.db, log=where.log, evals_dir=where.evals, wall=lambda: NOW)
+        try:
+            fresh_0._rebuild()
+            tickets_0 = json.loads(fresh_0._bodies["tickets.json"])["tickets"]
+        finally:
+            fresh_0.close()
+        aged = [
+            key
+            for key, rec in tickets.items()
+            if rec.get("state_age_seconds") is not None
+            and tickets_0[key].get("state_age_seconds") is not None
+        ]
+        assert aged, "expected at least one ticket with a ticking state_age_seconds"
+        for key in aged:
+            assert tickets[key]["state_age_seconds"] == tickets_0[key]["state_age_seconds"] + 25
+    finally:
+        kept.close()
+
+
+def test_db_write_invalidates_versioned_cache_immediately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fixed_uptime: None
+) -> None:
+    """Any commit to orch.db bumps PRAGMA data_version and forces fresh reads on the next build."""
+    where = state(tmp_path)
+    kept = direct(where)
+    try:
+        kept._rebuild()
+        flow_calls = 0
+        real_flows = dashboard._ticket_flows_raw
+
+        def count_flows(*args, **kwargs):
+            nonlocal flow_calls
+            flow_calls += 1
+            return real_flows(*args, **kwargs)
+
+        monkeypatch.setattr(dashboard, "_ticket_flows_raw", count_flows)
+        kept._rebuild()
+        assert flow_calls == 0
+
+        with contextlib.closing(sqlite3.connect(where.db)) as connection:
+            add_job(connection, "j-version-bump", created_at=NOW + 1)
+            connection.commit()
+
+        kept._rebuild()
+        assert flow_calls == 1
+        fresh = direct(where)
+        try:
+            fresh._rebuild()
+            assert kept._bodies is not None and fresh._bodies is not None
+            for name in SNAPSHOT_FILES:
+                assert kept._bodies[name] == fresh._bodies[name], name
+        finally:
+            fresh.close()
+    finally:
+        kept.close()
+
+
+def test_version_change_during_begin_bypasses_and_does_not_poison_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fixed_uptime: None
+) -> None:
+    """If db_version changes between before-BEGIN and after-tables, by_version is skipped cleanly."""
+    where = state(tmp_path)
+    cache = dashboard.BuildCache()
+    # Warm cache at version "v1"
+    dashboard_cli.collect(
+        where.db, now=NOW, log=where.log, evals_dir=where.evals,
+        refresh_seconds=20, cache=cache, db_version=lambda: "v1",
+    )
+
+    # Simulate a write landing mid-snapshot: before-BEGIN returns "v1", after-tables returns "v2"
+    versions = iter(["v1", "v2"])
+    flow_calls = 0
+    real_flows = dashboard._ticket_flows_raw
+
+    def count_flows(*args, **kwargs):
+        nonlocal flow_calls
+        flow_calls += 1
+        return real_flows(*args, **kwargs)
+
+    monkeypatch.setattr(dashboard, "_ticket_flows_raw", count_flows)
+    dashboard_cli.collect(
+        where.db, now=NOW + 1, log=where.log, evals_dir=where.evals,
+        refresh_seconds=20, cache=cache, db_version=lambda: next(versions),
+    )
+    assert flow_calls == 1
+    # Cache must NOT have been populated under "v2" during the racing read
+    dashboard_cli.collect(
+        where.db, now=NOW + 2, log=where.log, evals_dir=where.evals,
+        refresh_seconds=20, cache=cache, db_version=lambda: "v2",
+    )
+    assert flow_calls == 2
