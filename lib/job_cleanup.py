@@ -20,7 +20,9 @@ its logs, results and worker records with the `.run/`, `.brief.md` and
 deletes `.claimed`, the `.tmp` temp dir and the folder, and writes
 `kept.json` last. Each HOLD and FINISH then prunes `jobs-kept/` to the
 KEPT_KEEP newest archives of each bot the plan names, none older than
-KEPT_MAX_AGE_SECONDS. A HOLD also deletes the `.tmp` temp dir of a finished
+KEPT_MAX_AGE_SECONDS, apart from archives that hold saved work, which stay
+WORK_MAX_AGE_SECONDS and have a cap of their own: a pass names each one that
+cap drops. A HOLD also deletes the `.tmp` temp dir of a finished
 job whose folder is gone. A folder
 that is a dead owner's worktree has its uncommitted work saved as
 `jobs-kept/<job-id>/worktree.patch` and its unpushed commits pinned as
@@ -606,11 +608,16 @@ class Report:
     held: tuple[str, ...] = ()
     pruned: dict[str, int] = field(default_factory=dict)
     failed: str | None = None
+    over_cap: tuple[str, ...] = ()
     stuck: str | None = None
 
     @property
     def bytes_freed(self) -> int:
         return sum(self.removed.values()) + sum(self.pruned.values())
+
+    def archive_name(self, job_id: str) -> str:
+        why = " (its saved work, over the limit)" if job_id in self.over_cap else ""
+        return f"{job_leftovers.KEPT_ROOT}/{job_id}{why}"
 
     def to_json(self) -> str:
         return json.dumps(
@@ -618,7 +625,8 @@ class Report:
              # A file name that is not UTF-8 could not be printed by the host.
              "kept": {job_id: reason.encode("utf-8", "backslashreplace").decode()
                       for job_id, reason in self.kept.items()},
-             "held": list(self.held), "pruned": self.pruned, "bytes_freed": self.bytes_freed}
+             "held": list(self.held), "pruned": self.pruned, "bytes_freed": self.bytes_freed,
+             "over_cap": list(self.over_cap)}
         )
 
     @classmethod
@@ -630,6 +638,7 @@ class Report:
             bool(data["dry_run"]),
             tuple(str(job_id) for job_id in data.get("held", ())),
             {str(k): int(v) for k, v in data.get("pruned", {}).items()},
+            over_cap=tuple(str(job_id) for job_id in data.get("over_cap", ())),
         )
 
 
@@ -1184,12 +1193,15 @@ def device_step(root: Path, plan: Plan, *, scan: Callable[[Path], set[str] | Non
     report = _finish(root, plan, scan) if plan.step == FINISH else _hold(root, plan, scan)
     pruned: dict[str, int] = {}
     errors: dict[str, str] = {}
+    over_cap: set[str] = set()
     if not owner_guard or _may_prune(root):
-        pruned, errors = job_leftovers.prune_kept(root, now=time.time(), owned=owned,
-                                                  bots=plan.bots, dry_run=plan.dry_run)
+        pruned, errors = job_leftovers.prune_kept(
+            root, now=time.time(), owned=owned, bots=plan.bots, dry_run=plan.dry_run,
+            saved=frozenset(report.removed), over_cap=over_cap)
     kept = {f"{job_leftovers.KEPT_ROOT}/{name}": f"error: {error}"
             for name, error in errors.items()}
-    return replace(report, kept={**report.kept, **kept, **foreign}, pruned=pruned)
+    return replace(report, kept={**report.kept, **kept, **foreign}, pruned=pruned,
+                   over_cap=tuple(sorted(over_cap)))
 
 
 def label_unnamed(report: Report, reasons: Mapping[str, str | None]) -> Report:
@@ -1197,7 +1209,8 @@ def label_unnamed(report: Report, reasons: Mapping[str, str | None]) -> Report:
         job_id: (reasons.get(job_id) or UNKNOWN) if reason == NOT_NAMED else reason
         for job_id, reason in report.kept.items()
     }
-    return Report(report.removed, kept, report.dry_run, pruned=report.pruned)
+    return Report(report.removed, kept, report.dry_run, pruned=report.pruned,
+                  over_cap=report.over_cap)
 
 
 def _gib(size: int) -> str:
@@ -1236,7 +1249,7 @@ def report_lines(target: Target, outcome: Report | str) -> list[str]:
     return [summary(target, outcome),
             *(f"{label}: {verb} {job_id} {size} bytes"
               for job_id, size in sorted(outcome.removed.items())),
-            *(f"{label}: {verb} {job_leftovers.KEPT_ROOT}/{job_id} {size} bytes"
+            *(f"{label}: {verb} {outcome.archive_name(job_id)} {size} bytes"
               for job_id, size in sorted(outcome.pruned.items())),
             *(f"{label}: kept {job_id} {reason}"
               for job_id, reason in sorted(outcome.kept.items()))]
@@ -1319,7 +1332,7 @@ def _all_failed(outcomes: Iterable[tuple[Target, Report | str]]) -> str | None:
 def _set_aside_only(hold: Report, held: Report, cause: str) -> Report:
     stuck = {i: f"error: set aside as {i}{SET_ASIDE}, {FINISH} step did not finish"
              for i in hold.held}
-    return Report(hold.removed, {**held.kept, **stuck}, False, pruned=hold.pruned,
+    return Report(hold.removed, {**held.kept, **stuck}, False, pruned=hold.pruned, over_cap=hold.over_cap,
                   failed=f"set aside {len(hold.held)} checkouts, then {cause}")
 
 
@@ -1349,7 +1362,8 @@ def clean_target(transport: CaptureTransport, target: Target, db: Path, plan: Pl
     return Report(removed,
                   {**held.kept, **taken_back, **label_unnamed(finish, reread).kept}, False,
                   pruned={name: hold.pruned.get(name, 0) + finish.pruned.get(name, 0)
-                          for name in hold.pruned | finish.pruned})
+                          for name in hold.pruned | finish.pruned},
+                  over_cap=(*hold.over_cap, *finish.over_cap))
 
 
 class BadRoot(ValueError):

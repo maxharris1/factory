@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -14,18 +15,24 @@ from pathlib import Path
 
 import pytest
 
-from lib import job_cleanup, job_leftovers, worktrees
+from lib import job_cleanup, job_leftovers, worktrees, wsl_prune
 from tests.test_job_cleanup import (
     GIT_ENV,
+    NOW,
+    OLD,
     InProcessTransport,
     Runner,
     ShellTransport,
     age,
     checkout_folder,
+    cleanup,
     database,
     files_under,
     git_out,
+    kept_archive,
+    kept_ids,
     machines,
+    recent_archives,
     wall_clock_days_ago,
     work_root,
 )
@@ -34,6 +41,9 @@ from tests.test_job_cleanup import (  # noqa: F401  (autouse in that module, nee
     flock_on_path,
     no_ambient_git_identity,
 )
+
+
+DAY = 24 * 3600.0
 
 
 class Placed:
@@ -693,6 +703,16 @@ def test_a_job_with_nothing_unpushed_archives_no_work(
 
     assert [name for name in files_under(placed.kept) if ".orch-worker" not in name] == [
         "j.launched", "j/handoff.md", "kept.json"]
+    assert json.loads((placed.kept / "kept.json").read_text())["loose_work"] is False
+
+
+def test_a_loose_file_beside_the_handoff_is_saved_work(placed: Placed) -> None:
+    placed.write("handoff.md", b"the handoff\n")
+    placed.write("handoff.md.notes", b"loose\n")
+
+    placed.removed()
+
+    assert json.loads((placed.kept / "kept.json").read_text())["loose_work"] is True
 
 
 def test_a_top_level_untracked_file_is_moved_once_and_not_copied_into_the_patch(placed: Placed) -> None:
@@ -1021,15 +1041,23 @@ def test_an_uninitialised_submodule_does_not_hold_the_folder(placed: Placed) -> 
     assert (placed.restore() / "README").read_bytes() == b"tracked edit\n"
 
 
-def test_saved_work_goes_with_its_archive_after_the_retention_time(placed: Placed) -> None:
+def test_saved_work_outlives_the_day_and_the_newest_fifteen_then_goes(placed: Placed) -> None:
     placed.commit("a.py")
     placed.removed()
+    logs = [f"later{n}" for n in range(job_leftovers.KEPT_KEEP + 1)]
+    recent_archives(placed.root, logs)
+    bot = (frozenset({"j", *logs}),)
+
+    now = time.time()
+    pruned, _ = job_leftovers.prune_kept(placed.root, now=now, bots=bot)
+    assert set(pruned) == {logs[0]}
+    job_leftovers.prune_kept(placed.root, now=now + job_leftovers.KEPT_MAX_AGE_SECONDS + 60, bots=bot)
+    assert kept_ids(placed.root) == ["j"]
+    job_leftovers.prune_kept(placed.root, now=now + 60, bots=bot, keep=0, max_age=0)
     assert (placed.kept / worktrees.BUNDLE).exists()
 
-    later = time.time() + job_leftovers.KEPT_MAX_AGE_SECONDS + 60
-    job_leftovers.prune_kept(placed.root, now=later)
-
-    assert not placed.kept.exists()
+    job_leftovers.prune_kept(placed.root, now=now + job_leftovers.WORK_MAX_AGE_SECONDS + 60, bots=bot)
+    assert kept_ids(placed.root) == []
 
 
 @pytest.mark.parametrize("setting", ["core.hooksPath", "core.fsmonitor", "diff.external", "gpg.program"])
@@ -1038,6 +1066,7 @@ def test_saving_a_jobs_work_runs_no_program_its_checkout_names(placed: Placed, s
     placed.write("README", b"stashed\n")
     placed.git("stash", "-q")
     placed.write("README", b"edited\n")
+    placed.write("new.py", b"never committed\n")
     ran, program = placed.tmp / "ran", placed.tmp / "program"
     program.write_text(f"#!/bin/sh\necho ran >> '{ran}'\n")
     program.chmod(0o755)
@@ -1055,6 +1084,211 @@ def test_saving_a_jobs_work_runs_no_program_its_checkout_names(placed: Placed, s
 
     assert not ran.exists()
     assert (placed.kept / worktrees.BUNDLE).exists() and (placed.kept / worktrees.PATCH).exists()
+
+
+def work_archive(root: Path, job_id: str, age_seconds: float, size: int = 0) -> Path:
+    archive = kept_archive(root, job_id, time.time() - age_seconds)
+    (archive / worktrees.BUNDLE).write_bytes(b"x" * (size or 1))
+    return archive
+
+
+def test_over_fifty_archives_with_saved_work_the_oldest_go_and_are_named(
+    placed: Placed, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = [f"w{n:02d}" for n in range(job_leftovers.WORK_KEEP + 1)]
+    for n, job_id in enumerate(reversed(ids)):
+        work_archive(placed.root, job_id, 60 * (n + 1))
+    kept_archive(placed.root, "log", time.time() - 7200)
+    work_archive(placed.root, "theirs", 6 * DAY)
+    placed.commit("a.py")
+    for path in (placed.root / "jobs").iterdir():
+        age(path, OLD - 60)
+    db = database(placed.tmp, [(job_id, "t1", "done", OLD) for job_id in ("j", "log", "theirs", *ids)],
+                  recipients={"theirs": "codex"})
+    monkeypatch.setattr(job_cleanup.health, "load_machines", lambda _: machines(placed.tmp, "pc"))
+
+    code, out = cleanup(["run", "--backlog", "--db", str(db)], ShellTransport(placed.tmp), capsys)
+
+    assert code == 0, out
+    assert kept_ids(placed.root) == sorted(["j", "log", "theirs", *ids[2:]]), out
+    for dropped in ids[:2]:
+        assert f"jobs-kept/{dropped} (its saved work, over the limit) " in out
+
+
+def loose_archive(root: Path, job_id: str, age_seconds: float, size: int = 0) -> None:
+    archive = kept_archive(root, job_id, time.time() - age_seconds)
+    (archive / "notes.bin").write_bytes(b"x" * size)
+    record = archive / "kept.json"
+    record.write_text(json.dumps({**json.loads(record.read_text()), "loose_work": True}))
+
+
+def test_archives_with_only_loose_files_go_before_an_older_one_with_a_bundle(tmp_path: Path) -> None:
+    work_archive(tmp_path, "bundle", 3 * DAY)
+    loose = [f"l{n:02d}" for n in range(job_leftovers.WORK_KEEP)]
+    for n, job_id in enumerate(loose):
+        loose_archive(tmp_path, job_id, 60 * (n + 1))
+
+    job_leftovers.prune_kept(tmp_path, now=time.time(), bots=(frozenset({"bundle", *loose}),))
+
+    assert kept_ids(tmp_path) == sorted(["bundle", *loose[:-1]])
+
+
+def test_the_newest_archive_stays_when_it_has_only_loose_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(job_leftovers, "WORK_MAX_BYTES", 250_000)
+    loose_archive(tmp_path, "newest", 60, size=50_000)
+    loose_archive(tmp_path, "loose", 120, size=50_000)
+    for n, job_id in enumerate(["bundle1", "bundle2"]):
+        work_archive(tmp_path, job_id, 180 + 60 * n, size=80_000)
+
+    job_leftovers.prune_kept(
+        tmp_path, now=time.time(), bots=(frozenset({"newest", "loose", "bundle1", "bundle2"}),))
+
+    assert kept_ids(tmp_path) == ["bundle1", "bundle2", "newest"]
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_a_handoff_in_a_patch_is_no_saved_work(placed: Placed, staged: bool) -> None:
+    placed.write("handoff.md", b"the handoff\ndiff --git a/x b/x\n")
+    if staged:
+        placed.git("add", "-A")
+    placed.removed()
+    assert (placed.kept / worktrees.PATCH).exists() is staged
+    assert not job_leftovers._holds_work(placed.kept)
+
+
+def test_a_patch_with_more_than_the_handoff_is_saved_work(placed: Placed) -> None:
+    placed.write("handoff.md", b"the handoff\n")
+    placed.write("README", b"an edit\n")
+    placed.git("add", "-A")
+    placed.removed()
+    assert job_leftovers._holds_work(placed.kept)
+
+
+def test_over_the_byte_limit_the_oldest_go_but_never_the_newest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for n, job_id in enumerate(["newest", "middle", "oldest"]):
+        work_archive(tmp_path, job_id, 60 * (n + 1), size=100_000)
+    bot = (frozenset({"newest", "middle", "oldest"}),)
+    dropped: set[str] = set()
+
+    monkeypatch.setattr(job_leftovers, "WORK_MAX_BYTES", 250_000)
+    dry, _ = job_leftovers.prune_kept(tmp_path, now=time.time(), bots=bot, dry_run=True)
+    assert set(dry) == {"oldest"} and len(kept_ids(tmp_path)) == 3
+    job_leftovers.prune_kept(tmp_path, now=time.time(), bots=bot, over_cap=dropped)
+    assert (kept_ids(tmp_path), dropped) == (["middle", "newest"], {"oldest"})
+
+    monkeypatch.setattr(job_leftovers, "WORK_MAX_BYTES", 1)
+    job_leftovers.prune_kept(tmp_path, now=time.time(), bots=bot, saved=frozenset({"middle", "newest"}))
+    assert kept_ids(tmp_path) == ["middle", "newest"], "one pass saved both"
+    job_leftovers.prune_kept(tmp_path, now=time.time(), owned=bot[0])
+    assert kept_ids(tmp_path) == ["newest"]
+
+
+def test_an_archive_over_the_limit_by_itself_does_not_push_out_the_small_ones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(job_leftovers, "WORK_MAX_BYTES", 250_000)
+    sizes = {"small1": 50_000, "huge1": 400_000, "small2": 50_000, "small3": 50_000}
+    for n, (job_id, size) in enumerate(sizes.items()):
+        work_archive(tmp_path, job_id, 60 * (n + 2), size=size)
+    bot = (frozenset({"huge0", *sizes}),)
+
+    assert set(job_leftovers.prune_kept(tmp_path, now=time.time(), bots=bot)[0]) == {"huge1"}
+    work_archive(tmp_path, "huge0", 60, size=400_000)
+    assert job_leftovers.prune_kept(tmp_path, now=time.time(), bots=bot) == ({}, {})
+    assert kept_ids(tmp_path) == ["huge0", "small1", "small2", "small3"]
+
+
+@pytest.mark.parametrize(("name", "days"), [("newmodule.py", 7), (".env", 1)])
+def test_a_new_top_level_file_git_does_not_ignore_is_kept_the_week(
+    placed: Placed, name: str, days: int
+) -> None:
+    ignore(placed, ".env")
+    placed.write(name, b"never committed\n")
+    placed.write(".orch-worker.pid", b"1\n")
+
+    placed.removed()
+
+    now = time.time()
+    job_leftovers.prune_kept(placed.root, now=now + days * DAY - 60)
+    assert (placed.kept / "j" / name).read_bytes() == b"never committed\n"
+    job_leftovers.prune_kept(placed.root, now=now + days * DAY + 60)
+    assert kept_ids(placed.root) == []
+
+
+def test_a_new_file_moved_by_a_pass_that_crashed_is_kept_the_week(
+    placed: Placed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    placed.write("newmodule.py", b"never committed\n")
+    real = job_leftovers.archive
+
+    def crash(*args: object, **kwargs: object) -> None:
+        real(*args, **kwargs)
+        raise OSError("the device went down")
+
+    monkeypatch.setattr(job_leftovers, "archive", crash)
+    assert "the device went down" in placed.clean_up().kept["j"]
+    monkeypatch.setattr(job_leftovers, "archive", real)
+    placed.clean_up()
+
+    job_leftovers.prune_kept(placed.root, now=time.time() + 2 * DAY)
+    assert (placed.kept / "j" / "newmodule.py").read_bytes() == b"never committed\n"
+
+
+@pytest.mark.parametrize("suffix", [".cleanup", ".gone"])
+def test_an_old_archive_a_rerun_is_being_saved_into_is_not_pruned(tmp_path: Path, suffix: str) -> None:
+    work_archive(tmp_path, "j", 8 * DAY)
+    (tmp_path / "jobs" / f"j{suffix}").mkdir(parents=True)
+
+    assert job_leftovers.prune_kept(tmp_path, now=time.time()) == ({}, {})
+    (tmp_path / "jobs" / f"j{suffix}").rmdir()
+    assert set(job_leftovers.prune_kept(tmp_path, now=time.time())[0]) == {"j"}
+
+
+SWEEPS = {
+    "bot": ["run", "--bot", "claude-bot"],
+    "backlog": ["run", "--backlog"],
+    "retired root": ["run", "--backlog", "--root", "pc:{old}"],
+    "daily prune": ["run", "--only", "job-checkouts"],
+}
+
+
+@pytest.mark.parametrize("sweep", SWEEPS)
+def test_every_sweep_keeps_saved_work_a_week_and_never_leaves_jobs_kept(
+    tmp_path: Path, sweep: str, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "old-root" if sweep == "retired root" else work_root(tmp_path)
+    (root / "jobs").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    work_archive(outside, "archive", 30 * DAY)
+    before = files_under(outside)
+    kept = root / "jobs-kept"
+    work_archive(root, "week", 6 * DAY)
+    expired = work_archive(root, "expired", 8 * DAY)
+    (expired / "folder").symlink_to(outside)
+    (expired / "file").symlink_to(outside / "jobs-kept" / "archive" / worktrees.BUNDLE)
+    kept_archive(root, "log", time.time() - 2 * DAY)
+    (kept / "linked").symlink_to(outside / "jobs-kept" / "archive")
+    fake = kept_archive(root, "fake", time.time() - 2 * DAY)
+    (fake / worktrees.BUNDLE).symlink_to(outside / "jobs-kept" / "archive" / worktrees.BUNDLE)
+    record = work_archive(root, "record", 0)
+    (record / job_leftovers.KEPT_JSON).unlink()
+    (record / job_leftovers.KEPT_JSON).symlink_to(outside / "jobs-kept" / "archive" / "kept.json")
+    ids = ["week", "expired", "log", "linked", "fake", "record"]
+    db = database(tmp_path, [(job_id, "t1", "done", OLD) for job_id in ids])
+    monkeypatch.setattr(job_cleanup.health, "load_machines", lambda _: machines(tmp_path, "pc"))
+    argv = [arg.format(old=root) for arg in SWEEPS[sweep]] + ["--db", str(db)]
+
+    main = wsl_prune.main if sweep == "daily prune" else job_cleanup.main
+    code = main(argv, clock=lambda: NOW, transport=ShellTransport(tmp_path))
+
+    assert code == 0, capsys.readouterr().out
+    assert sorted(path.name for path in kept.iterdir()) == ["linked", "record", "week"]
+    assert (kept / "linked").is_symlink()
+    assert files_under(outside) == before
 
 
 def _fetch_into(placed: Placed, sub: Path, start: str) -> None:
