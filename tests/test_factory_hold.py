@@ -145,7 +145,7 @@ def test_check_config_still_refuses_approver_max(
     output = captured.out + captured.err
     assert code == 1
     assert "hold.approver max is not in approver_logins" in output
-    assert "hold.approver max is not a trusted_logins key" in output
+    assert "is not a trusted_logins key" not in output
 
 
 def test_orch_yml_has_no_hold_block() -> None:

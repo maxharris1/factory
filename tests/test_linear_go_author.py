@@ -101,14 +101,14 @@ def test_unset_key_lifts_no_capped_linear_go(tmp_path: Path, enabled: bool | Non
     ("enabled", "author", "outcome"),
     [
         (None, MAX, "queued-fix"),
-        (None, APP_BOT, "queued-fix"),
+        (None, APP_BOT, "go-not-from-approver"),
         (False, MAX, "queued-fix"),
-        (False, APP_BOT, "queued-fix"),
+        (False, APP_BOT, "go-not-from-approver"),
         (True, MAX, "queued-fix"),
         (True, APP_BOT, "go-not-from-approver"),
     ],
 )
-def test_github_capped_go_is_unchanged_with_a_linear_approver_set(
+def test_github_capped_go_follows_approver_logins_with_a_linear_approver_set(
     tmp_path: Path, enabled: bool | None, author: str, outcome: str
 ) -> None:
     flow = LinearFlow(tmp_path, enabled=enabled)

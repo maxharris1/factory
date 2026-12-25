@@ -23,9 +23,10 @@ trusted_logins:
     - codex-bot
     - cursor-bot
     - gemini-bot
-# Who may give a capped-ticket go or a hold ok once github_app.enabled is
-# true (#122, docs/decisions/122-approver-credential.md). Until then
-# trusted_logins decides, as before. Each worker bot gets its own App (#170,
+# Who may approve on GitHub: a capped-ticket go, a hold ok, a retry (#122,
+# docs/decisions/122-approver-credential.md). While this is set it alone
+# decides, with github_app.enabled on or off; a trusted_logins key outside it
+# posts handoffs but approves nothing. Each worker bot gets its own App (#170,
 # #509, docs/decisions/509-worker-apps.md). Grok stays on Max's login. orch
 # never opens private_key_file. The numbers below are fake. To switch on,
 # Max creates the two Apps and fills in the real app_id, installations and

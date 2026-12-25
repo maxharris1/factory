@@ -988,7 +988,7 @@ def decide_stop_action(
         if stop == "stuck":
             eligible = (
                 [name for name in non_max_trusted if key(name) in gh_approver_keys]
-                if github_app_enabled
+                if github_app_enabled or approvers
                 else non_max_trusted
             )
             if eligible:
@@ -1002,7 +1002,7 @@ def decide_stop_action(
             return StopActionDecision(
                 "go", "/go", gh_approvers[0], False, "authorized non-Max GitHub approver"
             )
-        if not github_app_enabled and non_max_trusted:
+        if not (github_app_enabled or approvers) and non_max_trusted:
             return StopActionDecision(
                 "go", "kind=go", non_max_trusted[0], False, "authorized non-Max GitHub trusted sender"
             )
@@ -1010,15 +1010,20 @@ def decide_stop_action(
             "replan", None, None, False, "no authorized non-Max sender for GitHub go"
         )
 
+    approver_keys = {key(name) for name in non_max_approvers}
     if stop == "stuck":
-        if non_max_trusted:
+        eligible = (
+            [name for name in non_max_trusted if key(name) in approver_keys]
+            if approvers
+            else non_max_trusted
+        )
+        if eligible:
             return StopActionDecision(
-                "retry", "kind=retry", non_max_trusted[0], True, "authorized non-Max Linear retry sender"
+                "retry", "kind=retry", eligible[0], True, "authorized non-Max Linear retry sender"
             )
         return StopActionDecision(
             "replan", None, None, False, "no authorized non-Max sender for Linear stuck retry"
         )
-    approver_keys = {key(name) for name in non_max_approvers}
     eligible = [name for name in non_max_trusted if key(name) in approver_keys]
     if eligible:
         return StopActionDecision(
@@ -1126,7 +1131,7 @@ def _decide_held_action(
     non_max_approvers = [name for name in approvers if key(name) not in excluded]
 
     if tickets == "github":
-        if github_app_enabled:
+        if github_app_enabled or approvers:
             gh_approvers = [name for name in non_max_approvers if not _is_bot_login(name)]
             if gh_approvers:
                 return StopActionDecision(
@@ -1141,9 +1146,14 @@ def _decide_held_action(
             )
         return escalate(f"no authorized non-Max GitHub trusted sender for {origin_note}; do not post as owner")
 
-    if non_max_trusted:
+    eligible = (
+        [name for name in non_max_trusted if name in non_max_approvers]
+        if approvers
+        else non_max_trusted
+    )
+    if eligible:
         return StopActionDecision(
-            "go", "kind=go", non_max_trusted[0], True,
+            "go", "kind=go", eligible[0], True,
             f"authorized non-Max Linear trusted sender for {origin_note}",
         )
     return escalate(f"no authorized non-Max Linear trusted sender for {origin_note}; do not post as owner")

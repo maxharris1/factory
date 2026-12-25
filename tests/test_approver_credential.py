@@ -1,6 +1,6 @@
 """#122: a separate approval credential. The bots post as a GitHub App; a
-capped-ticket go and a hold ok count only from approver_logins once the
-switch (github_app.enabled) is on. Every app id, installation id, login and
+capped-ticket go and a hold ok count only from approver_logins once it is set,
+with the switch (github_app.enabled) on or off. Every app id, installation id, login and
 path here is fake; no key is read.
 """
 
@@ -55,8 +55,11 @@ trusted_logins:
 """
 
 
+APPROVER_LIST = "approver_logins:\n  - maxharris1\n"
+
+
 def orch_text(*, enabled: bool | None = True, extra: str = "", profile: str | None = None) -> str:
-    text = BASE.format(app_bot=APP_BOT) + "approver_logins:\n  - maxharris1\n"
+    text = BASE.format(app_bot=APP_BOT) + APPROVER_LIST
     if profile is not None:
         text += f"approver_gh_config_dir: {profile}\n"
     if enabled is not None:
@@ -282,19 +285,20 @@ def grok_wakes(flow: Flow, action: str) -> list[sqlite3.Row]:
 
 @pytest.mark.parametrize("enabled", [None, False])
 @pytest.mark.parametrize("author", [MAX, APP_BOT])
-def test_switch_off_capped_go_from_the_single_login_still_resumes(
+def test_switch_off_with_no_approver_list_a_trusted_capped_go_resumes(
     tmp_path: Path,
     enabled: bool | None,
     author: str,
 ) -> None:
-    flow = AppFlow(tmp_path, enabled=enabled)
+    flow = AppFlow(tmp_path, enabled=enabled, text=orch_text(enabled=enabled).replace(APPROVER_LIST, ""))
     flow.to_cap()
     assert flow.go("go-2", author=author) == "queued-fix"
     assert (flow.state()["workflow_state"], flow.state()["cap_extra"]) == ("fixing", 1)
 
 
-def test_switch_on_capped_go_from_the_app_bot_is_refused(tmp_path: Path) -> None:
-    flow = AppFlow(tmp_path, enabled=True)
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_capped_go_from_the_app_bot_is_refused(tmp_path: Path, enabled: bool | None) -> None:
+    flow = AppFlow(tmp_path, enabled=enabled)
     flow.to_cap()
     fixes = job_count(flow.queue, "fix")
 
@@ -307,8 +311,9 @@ def test_switch_on_capped_go_from_the_app_bot_is_refused(tmp_path: Path) -> None
     assert [row["source_comment_id"] for row in wakes] == ["go-2"]
 
 
-def test_switch_on_capped_go_from_the_approver_raises_cap_extra(tmp_path: Path) -> None:
-    flow = AppFlow(tmp_path, enabled=True)
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_capped_go_from_the_approver_raises_cap_extra(tmp_path: Path, enabled: bool | None) -> None:
+    flow = AppFlow(tmp_path, enabled=enabled)
     flow.to_cap()
     fixes = job_count(flow.queue, "fix")
 
@@ -348,8 +353,9 @@ def test_switch_on_go_from_an_approver_on_an_uncapped_ticket_needs_grok_trust(
 # --- AC 2, 3c, 3d: a hold ok ------------------------------------------------------
 
 
-def hold_dispatcher(tmp_path: Path, enabled: bool | None):
-    config, findings = load(tmp_path, orch_text(enabled=enabled))
+def hold_dispatcher(tmp_path: Path, enabled: bool | None, *, listed: bool = True):
+    text = orch_text(enabled=enabled)
+    config, findings = load(tmp_path, text if listed else text.replace(APPROVER_LIST, ""))
     assert config is not None, findings
     actions = FakeReviewActions()
     queue_path = tmp_path / "d.db"
@@ -373,12 +379,12 @@ def ok_from(author: str, head: str = HEAD, comment_id: str = "ok-1") -> Comment:
 
 @pytest.mark.parametrize("enabled", [None, False])
 @pytest.mark.parametrize("approver", [MAX, "max-login"])
-def test_switch_off_hold_ok_from_the_single_login_still_clears(
+def test_switch_off_with_no_approver_list_a_trusted_hold_ok_clears(
     tmp_path: Path,
     enabled: bool | None,
     approver: str,
 ) -> None:
-    dispatcher, queue, actions = hold_dispatcher(tmp_path, enabled)
+    dispatcher, queue, actions = hold_dispatcher(tmp_path, enabled, listed=False)
     ready(dispatcher, queue)
     factory = hold_factory(approver=approver)
 
@@ -402,11 +408,12 @@ def test_switch_on_hold_ok_from_the_app_bot_keeps_the_hold(tmp_path: Path, appro
     assert handled_outcome(queue, "ok-1") == "rejected-hold-ok-author"
 
 
-def test_switch_on_hold_ok_from_a_non_approver_keeps_the_hold(tmp_path: Path) -> None:
-    """max-login is a trusted_logins key (today it could clear) but not an approver."""
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_hold_ok_from_a_non_approver_keeps_the_hold(tmp_path: Path, enabled: bool | None) -> None:
+    """max-login is a trusted_logins key but not an approver."""
     from lib.hold import LabelEvent
 
-    dispatcher, queue, actions = hold_dispatcher(tmp_path, True)
+    dispatcher, queue, actions = hold_dispatcher(tmp_path, enabled)
     ready(dispatcher, queue)
     factory = hold_factory(approver="max-login")
     removed = (LabelEvent("1", "unlabeled", "factory:hold", "max-login", 15.0),)

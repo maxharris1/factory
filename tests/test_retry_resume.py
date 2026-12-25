@@ -2472,7 +2472,7 @@ def test_an_approvers_go_consumed_while_stuck_raises_the_cap_after_the_retry(
     fixes = job_count(flow.queue, "fix")
     assert flow.post("go-max", body, MAX) == "ticket-stuck"
 
-    assert flow.post("retry-1", REASON, "grok-login") == "retried-no-job"
+    assert flow.post("retry-1", REASON, MAX) == "retried-no-job"
     assert flow.dispatcher._handled_outcome(flow.snapshot(), "go-max") is None
     flow.dispatcher.process(flow.snapshot())
 
