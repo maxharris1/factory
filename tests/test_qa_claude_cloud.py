@@ -5203,3 +5203,36 @@ def test_failed_conflict_record_never_leaves_the_earlier_profile(tmp_path: Path)
     with mock.patch.object(claude_cloud, "_write_json_if_absent", side_effect=OSError(errno.ENOSPC, "disk full")):
         _refuse(runner)
     assert _refused_profile(runner) is None
+
+
+@pytest.mark.parametrize("kind", ["local", "remote"])
+@pytest.mark.parametrize("base", ["no-such-base", "fix/http503"])
+def test_a_missing_base_branch_is_named_wherever_the_launch_runs(tmp_path: Path, kind: str, base: str) -> None:
+    if kind == "remote":
+        transport, state = _bot_transport(tmp_path)
+        runner = _ssh_runner(tmp_path, transport)
+    else:
+        runner, state = _runner(tmp_path)
+    with pytest.raises(LaunchFailed, match="git fetch failed") as caught:
+        runner.launch(_lane(base_ref=base))
+    assert claude_cloud.project_setup_failure(caught.value) == "base-missing"
+    assert claude_cloud.launch_failure_class(caught.value) == "checkout"
+    assert _calls(state) == []
+
+
+@pytest.mark.parametrize(
+    "fields,error",
+    [
+        ({"subcommand": "rev-parse", "stderr": "fatal: couldn't find remote ref refs/heads/main"}, LaunchFailed),
+        ({"subcommand": "fetch", "stderr": "fatal: couldn't find remote ref refs/heads/other"}, LaunchFailed),
+        ({"subcommand": "fetch", "stderr": "fatal: couldn't find remote ref refs/heads/main\n"
+                                           "error: 503 Service Unavailable"}, RunnerOutage),
+    ],
+)
+def test_a_remote_git_error_that_does_not_prove_the_base_missing_is_untagged(
+    tmp_path: Path, fields: dict[str, str], error: type[Exception],
+) -> None:
+    runner, _ = _remote_runner(tmp_path, _FakeTransport(reply=_reply("git_error", **fields)))
+    with pytest.raises(error) as caught:
+        runner.launch(_lane(environment="ccpool_qa_prod_01"))
+    assert claude_cloud.project_setup_failure(caught.value) is None
