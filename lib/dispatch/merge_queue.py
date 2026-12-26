@@ -1287,16 +1287,12 @@ class MergeQueueMixin:
             hold = ticket.factory.hold
             assert hold is not None
             return hold
-        if self.approvals.app_trust:
-            candidates = tuple(sorted(self.approvals.logins))
-        elif self.approvals.logins:
-            trusted = {login.casefold() for login in self.trusted_logins.get("github", ())}
-            candidates = tuple(
-                sorted(login for login in self.approvals.logins if login.casefold() in trusted)
-            )
-        else:
-            candidates = tuple(sorted(self.trusted_logins.get("github", ())))
-        primary = candidates[0] if candidates else DEFAULT_HOLD_APPROVER
+        candidates = (
+            self.approvals.logins
+            if self.approvals.listed
+            else self.trusted_logins.get("github", ())
+        )
+        primary = min(candidates, default=DEFAULT_HOLD_APPROVER)
         return HoldConfig(label=DEFAULT_HOLD_LABEL, approver=primary, paths=())
 
     def _sync_queue_hold(

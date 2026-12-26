@@ -120,8 +120,8 @@ CORE_KINDS = ("go", "plan", "ready", "retry", "rebase")
 REJECTED_QA_NO_SCENARIOS: Final = "rejected-qa-no-scenarios"
 RETRY_REJECTION_NOTES = {
     "rejected-retry-author": (
-        "a retry must come from grok-bot as orchestrator"
-        " (with the GitHub App switch on, from an approver)"
+        "a retry must come from grok-bot as orchestrator, and from a listed approver"
+        " (approver_logins, or approver_linear_users on Linear) while that list is set"
     ),
     "rejected-retry-no-reason": "a retry needs Max's reason in the comment body",
     "rejected-retry-not-stuck": "the ticket is not stuck; nothing to retry",
@@ -155,8 +155,7 @@ RETRY_REJECTION_NOTES = {
 }
 REBASE_REJECTION_NOTES = {
     "rejected-rebase-author": (
-        "a rebase must come from grok-bot as orchestrator"
-        " (with the GitHub App switch on, from an approver)"
+        "a rebase must come from grok-bot as orchestrator or from a login in approver_logins"
     ),
     "rejected-rebase-no-pr": "the ticket has no PR head to rebase",
     "rejected-rebase-state": (

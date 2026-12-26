@@ -1,8 +1,8 @@
 """Per-PR human hold before a ship: merge or handoff (issues #86, #183, T4H).
 
 factory.md's optional hold: names a label (default factory:hold), an
-approver (default max, a GitHub login that must also be a trusted_logins
-key) and paths (globs). On a ship: merge or handoff repo, a covered APPROVE
+approver (default max, a GitHub login that may approve, below) and
+paths (globs). On a ship: merge or handoff repo, a covered APPROVE
 with green CI does not ship while the PR is held:
 
 - label: the PR carries the hold label, or the label has a labeled /
@@ -30,8 +30,8 @@ patch-id rule and ok_carries for any other head (issue #1311). An ok does not
 clear a label hold whose label was labeled at or after the latest
 covering ok: a label put back after the ok holds the PR again, and
 still holds it once someone other than the approver removes it. Neither
-clears unless the approver may approve: a trusted_logins key, or, once the
-GitHub App switch is on, a login in orch.yml's approver_logins (#122).
+clears unless the approver may approve: a login in orch.yml's
+approver_logins, or, with none set, a trusted_logins key (#122).
 Anything unread fails closed.
 
 Globs are matched against repo-relative paths: ``*`` and ``?`` never

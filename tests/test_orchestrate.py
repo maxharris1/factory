@@ -666,12 +666,16 @@ def test_stop_action_types_and_as_dict() -> None:
         (dict(stop="stuck", tickets="github", github_app_enabled=True, trusted_senders=("MaxHarris1", "factory-app[bot]"), approver_senders=("maxharris1", "factory-app[bot]"), max_senders=("maxharris1",)), ("replan", None, None, False)),
         (dict(stop="stuck", tickets="github", trusted_senders=("MaxHarris1", "grok-bot"), max_senders=("maxharris1",)), ("retry", "orch retry", "grok-bot", False)),
         (dict(stop="stuck", tickets="linear", github_app_enabled=True, trusted_senders=("linear:grok",)), ("retry", "kind=retry", "linear:grok", True)),
+        (dict(stop="stuck", tickets="github", trusted_senders=("grok-bot",), approver_senders=("maxharris1",), max_senders=("maxharris1",)), ("replan", None, None, False)),
+        (dict(stop="blocked", tickets="github", trusted_senders=("grok-bot",)), ("go", "kind=go", "grok-bot", False)),
+        (dict(stop="stuck", tickets="linear", trusted_senders=("linear:grok",), approver_senders=("linear:max",), max_senders=("linear:max",)), ("replan", None, None, False)),
+        (dict(stop="stuck", tickets="linear", trusted_senders=("linear:max", "linear:grok"), approver_senders=("linear:grok",)), ("retry", "kind=retry", "linear:grok", True)),
         (dict(stop="stuck", tickets="linear", trusted_senders=("linear:max",), max_senders=("linear:max",)), ("replan", None, None, False)),
         (dict(stop="stuck", tickets="linear", trusted_senders=("linear:Max",), max_senders=("linear:max",)), ("retry", "kind=retry", "linear:Max", True)),
         (dict(stop="blocked", tickets="github", github_app_enabled=True, approver_senders=("factory-approver",)), ("go", "/go", "factory-approver", False)),
-        (dict(stop="blocked", tickets="github", github_app_enabled=False, approver_senders=("MaxHarris1", "factory-app[bot]", "Factory-App[BOT]"), max_senders=("maxharris1",), trusted_senders=("grok-bot",)), ("go", "kind=go", "grok-bot", False)),
+        (dict(stop="blocked", tickets="github", github_app_enabled=False, approver_senders=("MaxHarris1", "factory-app[bot]", "Factory-App[BOT]"), max_senders=("maxharris1",), trusted_senders=("grok-bot",)), ("replan", None, None, False)),
         (dict(stop="blocked", tickets="github", github_app_enabled=True, approver_senders=("MaxHarris1", "factory-app[bot]", "Factory-App[BOT]"), max_senders=("maxharris1",), trusted_senders=("grok-bot",)), ("replan", None, None, False)),
-        (dict(stop="repeat-block", repeat_for="factory", tickets="github", github_app_enabled=False, approver_senders=("MaxHarris1", "factory-app[bot]"), max_senders=("maxharris1",), trusted_senders=("grok-bot",)), ("go", "kind=go", "grok-bot", False)),
+        (dict(stop="repeat-block", repeat_for="factory", tickets="github", github_app_enabled=False, approver_senders=("MaxHarris1", "factory-app[bot]"), max_senders=("maxharris1",), trusted_senders=("grok-bot",)), ("replan", None, None, False)),
         (dict(stop="repeat-block", repeat_for="factory", tickets="github", github_app_enabled=True, approver_senders=("MaxHarris1", "factory-app[bot]"), max_senders=("maxharris1",), trusted_senders=("grok-bot",)), ("replan", None, None, False)),
         (dict(stop="repeat-block", repeat_for="factory", tickets="github", approver_senders=("factory-approver",)), ("go", "/go", "factory-approver", False)),
         (dict(stop="blocked", tickets="linear", trusted_senders=("linear:max", "linear:grok"), approver_senders=("linear:max", "linear:grok"), max_senders=("linear:max",)), ("go", "kind=go", "linear:grok", True)),
@@ -726,7 +730,7 @@ def test_decide_stop_action_rejects_invalid_inputs(kwargs: dict[str, object]) ->
     ("argv", "expected"),
     [
         (["--stop", "stuck", "--tickets", "github", "--trusted-sender", "grok-bot"], ("retry", "orch retry", "grok-bot", False)),
-        (["--stop", "blocked", "--tickets", "github", "--approver-sender", "MaxHarris1", "--approver-sender", "factory-app[bot]", "--max-sender", "maxharris1", "--trusted-sender", "grok-bot"], ("go", "kind=go", "grok-bot", False)),
+        (["--stop", "blocked", "--tickets", "github", "--approver-sender", "MaxHarris1", "--approver-sender", "factory-app[bot]", "--max-sender", "maxharris1", "--trusted-sender", "grok-bot"], ("replan", None, None, False)),
         (["--stop", "blocked", "--tickets", "github", "--github-app-enabled", "--approver-sender", "MaxHarris1", "--approver-sender", "factory-app[bot]", "--max-sender", "maxharris1", "--trusted-sender", "grok-bot"], ("replan", None, None, False)),
         (["--stop", "blocked", "--tickets", "linear", "--trusted-sender", "linear:grok", "--approver-sender", "linear:grok"], ("go", "kind=go", "linear:grok", True)),
         (["--stop", "repeat-block", "--repeat-for", "max", "--tickets", "github"], ("escalate", None, None, False)),
@@ -821,7 +825,7 @@ def test_decide_stop_action_awaiting_ok_intent_and_auth() -> None:
 
     gh_legacy_go = decide_stop_action(
         stop="awaiting-ok", tickets="github", github_app_enabled=False,
-        trusted_senders=("MaxHarris1", "grok-bot"), approver_senders=("factory-approver",),
+        trusted_senders=("MaxHarris1", "grok-bot"),
         max_senders=("maxharris1",), held_intent="request-changes",
         request_origin="factory", held_head=HELD_HEAD, target_head=HELD_HEAD,
     )
@@ -839,6 +843,19 @@ def test_decide_stop_action_awaiting_ok_intent_and_auth() -> None:
         assert (lin_go.action, lin_go.command, lin_go.sender, lin_go.visible) == (
             "go", "kind=go", "linear:grok", True,
         )
+
+    for tickets, trusted, approvers, sender in (
+        ("github", ("grok-bot",), ("factory-approver",), "factory-approver"),
+        ("github", ("grok-bot",), ("maxharris1",), None),
+        ("linear", ("linear:grok", "linear:lead"), ("linear:lead",), "linear:lead"),
+        ("linear", ("linear:grok",), ("linear:max",), None),
+    ):
+        listed = decide_stop_action(
+            stop="awaiting-ok", tickets=tickets, trusted_senders=trusted, approver_senders=approvers,
+            max_senders=("maxharris1", "linear:max"), held_intent="request-changes",
+            request_origin="factory", held_head=HELD_HEAD, target_head=HELD_HEAD,
+        )
+        assert (listed.action, listed.sender) == ("escalate" if sender is None else "go", sender)
 
     for intent in (None, "approve", "overrule"):
         for origin in (None, "factory", "relayed-factory", "owner", "ambiguous"):
@@ -885,7 +902,7 @@ def test_decide_stop_action_awaiting_ok_rejects_invalid_inputs_without_leak(
         (dict(stop="awaiting-ok", tickets="github", github_app_enabled=False, trusted_senders=("MaxHarris1", "grok-bot"), max_senders=("maxharris1",), held_intent="request-changes", request_origin="relayed-factory", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("go", "kind=go", "grok-bot", False)),
         (dict(stop="awaiting-ok", tickets="linear", github_app_enabled=True, trusted_senders=("linear:max", "linear:grok"), max_senders=("linear:max",), held_intent="request-changes", request_origin="relayed-factory", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("go", "kind=go", "linear:grok", True)),
         (dict(stop="awaiting-ok", tickets="github", github_app_enabled=True, approver_senders=("MaxHarris1", "factory-app[bot]"), trusted_senders=("grok-bot",), max_senders=("maxharris1",), held_intent="request-changes", request_origin="relayed-factory", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("escalate", None, None, False)),
-        (dict(stop="awaiting-ok", tickets="github", github_app_enabled=False, trusted_senders=("MaxHarris1",), approver_senders=("factory-approver",), max_senders=("maxharris1",), held_intent="request-changes", request_origin="relayed-factory", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("escalate", None, None, False)),
+        (dict(stop="awaiting-ok", tickets="github", github_app_enabled=False, trusted_senders=("MaxHarris1",), max_senders=("maxharris1",), held_intent="request-changes", request_origin="relayed-factory", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("escalate", None, None, False)),
         (dict(stop="awaiting-ok", tickets="linear", github_app_enabled=False, trusted_senders=("linear:max",), max_senders=("linear:max",), held_intent="request-changes", request_origin="relayed-factory", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("escalate", None, None, False)),
         (dict(stop="awaiting-ok", tickets="linear", trusted_senders=("linear:Max",), max_senders=("linear:max",), held_intent="request-changes", request_origin="factory", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("go", "kind=go", "linear:Max", True)),
         (dict(stop="awaiting-ok", tickets="github", github_app_enabled=True, approver_senders=("factory-approver",), held_intent="request-changes", request_origin="ambiguous", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("escalate", None, None, False)),

@@ -1264,7 +1264,7 @@ class DetailMixin:
             and fields.get("from") in ("approver", ORCHESTRATOR)
             and (
                 ORCHESTRATOR in bots
-                or (self.approvals.app_trust and self.approvals.may_approve(comment.author))
+                or self.approvals.may_approve(comment.author)
             )
         )
         if not bots and not recovery_go:

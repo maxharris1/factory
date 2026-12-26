@@ -59,6 +59,11 @@ class T1Mixin:
             if resumed is not None:
                 self._polled[(ticket.repo.lower(), ticket.ticket_id)] = ticket
                 return resumed
+            if current == "awaiting-ok" and not self.holds.may_approve_go(comment.author):
+                self._wake_comment_problem(
+                    ticket, comment, "go-not-from-approver", "go-not-from-approver"
+                )
+                return True, "go-not-from-approver"
         if current == "handed-off":
             return True, "go-after-handoff"
         if not trusted:
