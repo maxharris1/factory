@@ -67,7 +67,7 @@ DEFER_SUMMARY = _patched(SUMMARY, [
     ("    } else if (kind === 'record') {",
      "    } else if (kind === 'release') {\n"
      "      (global.deferred || []).splice(0).forEach(fn => fn());\n"
-     "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
+     "      await new Promise(resolve => realSetTimeout(resolve, 0));\n"
      "    } else if (kind === 'record') {"),
 ])
 

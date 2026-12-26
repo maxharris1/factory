@@ -22,6 +22,7 @@ import shlex
 import shutil
 import signal
 import site
+import socketserver
 import stat
 import subprocess
 import sys
@@ -170,7 +171,12 @@ def git_auto_maintenance(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("PATH", _path_without_shim(os.environ.get("PATH", ""), _GIT_SHIM_DIR))
 
 
+# `shutdown()` waits for `serve_forever` to wake, 0.5 s by default, once per server a test stops.
+SERVER_POLL_SECONDS = 0.02
+
+
 def pytest_configure(config: pytest.Config) -> None:
+    socketserver.BaseServer.serve_forever.__defaults__ = (SERVER_POLL_SECONDS,)
     _unguarded_env.update(getattr(config, "workerinput", {}).get("unguarded_env", os.environ))
     _live_state_env.update({name: os.environ.pop(name) for name in list(os.environ)
                             if name.startswith(LIVE_STATE_ENV_PREFIXES)})

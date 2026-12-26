@@ -996,7 +996,7 @@ def test_steer_run_ends_claudes_process_group_on_signal_and_flushes_its_output(
 ) -> None:
     proc, reader, state, spool = _claude_steer_run(tmp_path, FAKE_HELPER="1", FAKE_RECORD_SIGNALS="1")
     try:
-        _wait(lambda: (state / "stdin.log").exists() and (state / "helpers").exists(), "the brief and the helper")
+        _wait(lambda: (state / "stdin.log").exists() and _lines(state / "helpers"), "the brief and the helper")
         if paused:
             _steer(spool, "pause")
         [claude] = [int(pid) for pid in _lines(state / "pids")]
@@ -1051,7 +1051,7 @@ def test_steer_run_ends_on_signal_while_a_detached_helper_holds_claudes_full_std
 ) -> None:
     proc, reader, state, spool = _claude_steer_run(tmp_path, FAKE_HOLD_STDIN="1")
     try:
-        _wait(lambda: (state / "stdin.log").exists() and (state / "helpers").exists(), "the brief and the holder")
+        _wait(lambda: (state / "stdin.log").exists() and _lines(state / "helpers"), "the brief and the holder")
         for _ in range(2):
             enqueue_request(spool, new_request(JOB, "nudge", "max", text="\U0001f600" * 4000))
         [claude] = [int(pid) for pid in _lines(state / "pids")]
@@ -1429,7 +1429,7 @@ def test_steer_run_ends_codexs_process_group_on_signal_and_flushes_its_output(
 ) -> None:
     proc, reader, state, spool = _codex_steer_run(tmp_path, FAKE_HELPER="1", FAKE_RECORD_SIGNALS="1")
     try:
-        _wait(lambda: b'"type":"turn.started"' in reader.data and (state / "helpers").exists(), "the turn and helper")
+        _wait(lambda: b'"type":"turn.started"' in reader.data and _lines(state / "helpers"), "the turn and helper")
         if paused:
             _steer(spool, "pause")
         [codex] = [int(pid) for pid in _lines(state / "pids")]

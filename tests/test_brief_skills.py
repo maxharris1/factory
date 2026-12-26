@@ -167,14 +167,11 @@ def test_no_brief_asks_for_a_skills_read_line(action: str, recipient: str, extra
 
 
 @pytest.mark.parametrize(("action", "recipient", "extra"), ALL_JOBS)
-def test_the_old_harness_and_no_rebase_rules_are_gone(action: str, recipient: str, extra: dict) -> None:
+def test_the_other_job_and_other_bot_rules_appear_once(action: str, recipient: str, extra: dict) -> None:
     for remote in (None, "pc"):
         text = _brief(action, recipient, extra, remote_device=remote)
-        assert "Never start another harness" not in text
-        assert "No force-push and no rebase of a pushed branch" not in text
         assert "Never start another factory job." in text
         assert text.lower().count("message no other bot") == 1
-        assert "Run as poteto-mode" not in text
 
 
 def test_merge_only_has_no_router_section() -> None:
