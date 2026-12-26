@@ -90,7 +90,10 @@ local_checks (a list of short check labels, default none). A head with no
 check run and no commit status on a PR whose base is not in branches is
 CI not-run: the CI gates do not wait, and the build, fix and review
 briefs ask for the local_checks results instead, or name local_gate when
-it is set. Absent, every base is treated as a CI base. required_checks
+it is set. Absent, every base is treated as a CI base. base_branch itself
+missing from branches (a typo) stays a CI base unless local_gate is set;
+then its PRs merge once local_gate passes, without waiting for CI to report
+and with required_checks ignored. check-config reports both. required_checks
 (issue #1278) is a list of job-name globs, default none. When set, it is the whole PR CI gate on a CI base
 (issue #1279). CI fails when a matching check run failed, clears when every
 glob matched a successful run and no matching run is still going, and is
@@ -141,8 +144,8 @@ claude-cloud, cursor-cloud and local-docker, each with a
 claude_cloud, cursor_cloud or local_docker block holding an environment and
 an optional model), a profile, lane.boot and lane.base_url. The other keys
 are optional. enabled: false still checks the values it holds. check-config
-refuses a bad block; with strict=False its problems are warnings and qa is
-off. Off is always FactoryConfig.qa None. qa.exploration is an optional
+refuses a bad block; with strict=False its problems are warnings, qa is off
+and nothing ships. Off is always FactoryConfig.qa None. qa.exploration is an optional
 advisory read-only exploration policy (issue #5562) with enabled, journeys,
 minutes (1 to 2) and actions (1 to 3), requiring qa.fixtures.load when
 enabled. Unknown keys inside qa.exploration always count as exploration
@@ -182,7 +185,12 @@ strict=False mix problems warn and disable only qa.mix.
 Unknown fields are errors by default, as check-config reads them. The
 poller, feeder and waiter read factory.md with strict=False (issue #288):
 an unknown field is a warning there, so a just-merged factory.md naming a
-field this code does not know yet still polls.
+field this code does not know yet still polls. A runner name this code does
+not know is a warning there too while qa.runners names one it does.
+
+A qa or hold block that strict=False has to drop, or an unknown key that
+nearly matches a missing gate key, is named in FactoryConfig.gate_faults.
+The project still polls and builds, and nothing ships until it is fixed.
 
 parse_factory_context keeps the prose after the front block (Review, Ship,
 Context) for the waiter's standard brief (#80): the brief appends it as an
@@ -199,6 +207,7 @@ import re
 import urllib.parse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from difflib import get_close_matches
 from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
@@ -489,10 +498,17 @@ class FactoryConfig:
     ci_local_gate: CheckCommand | None = None
     ci_silence_grace_minutes: int = DEFAULT_CI_SILENCE_GRACE_MINUTES
     qa: QaConfig | None = None
+    # Why a gate factory.md asks for is not in force: nothing ships while set.
+    gate_faults: tuple[str, ...] = ()
     rule_engine: str = "off"
     routing: FactoryRouting | None = None
+    # factory.md's own base_branch. A ticket's config replaces base_branch with
+    # its stack parent or Target branch and keeps this one.
+    project_base: str | None = None
 
     def __post_init__(self) -> None:
+        if self.project_base is None:
+            object.__setattr__(self, "project_base", self.base_branch)
         if self.finish_line is None:
             object.__setattr__(self, "finish_line", default_finish_line(self.ship))
 
@@ -506,7 +522,7 @@ class FactoryConfig:
 
     @property
     def hold_applies(self) -> bool:
-        return self.configured_hold_applies or self.visual_hold_applies
+        return bool(self.gate_faults) or self.configured_hold_applies or self.visual_hold_applies
 
     @property
     def effective_hold(self) -> HoldConfig | None:
@@ -520,7 +536,29 @@ class FactoryConfig:
 def no_ci_base(factory: FactoryConfig, pr_base: str | None) -> str | None:
     if factory.ci_branches is None or pr_base is None or pr_base in factory.ci_branches:
         return None
+    if pr_base == factory.project_base and factory.ci_local_gate is None:
+        return None
     return pr_base
+
+
+def ci_base_findings(factory: FactoryConfig) -> list[Finding]:
+    """check-config only: at run time an unlisted base_branch is still a CI base."""
+    base = factory.project_base
+    if factory.ci_branches is None or base in factory.ci_branches:
+        return []
+    listed = ", ".join(factory.ci_branches)
+    if factory.ci_local_gate is None:
+        return [Finding(
+            "error",
+            f"ci.branches [{listed}] does not list base_branch {base}: its PRs wait for CI "
+            "anyway; list it, or set ci.local_gate if CI never runs there",
+        )]
+    return [Finding(
+        "warning",
+        f"ci.branches [{listed}] does not list base_branch {base}: its PRs merge once "
+        "ci.local_gate passes, without waiting for CI to report and with ci.required_checks ignored; "
+        "list it if CI runs there",
+    )]
 
 
 def trust_front_matter_changed(base_text: str | None, head_text: str | None) -> bool:
@@ -646,7 +684,12 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
     ci_runner = _optional_token(data, "ci_runner", findings)
     github_issues = _optional_bool(data, "github_issues", findings)
     github_labels = _optional_bool(data, "github_labels", findings)
-    hold = _hold(data, findings, unknown)
+    hold_findings: list[Finding] = []
+    hold = _hold(data, hold_findings, unknown)
+    hold_errors = [item.message for item in hold_findings if item.severity == "error"]
+    if not strict:
+        hold_findings = [Finding("warning", item.message) for item in hold_findings]
+    findings.extend(hold_findings)
     finish_line = _finish_line(data, ship, findings)
     shared_paths = _path_list(data.get("shared_paths"), "shared_paths", findings)
     human_reviewers = _human_reviewers(data.get("human_reviewers"), findings)
@@ -751,6 +794,7 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
         ci_local_gate=ci_local_gate,
         ci_silence_grace_minutes=ci_silence_grace_minutes,
         qa=qa,
+        gate_faults=() if strict else _gate_faults(data, qa, qa_findings, hold_errors),
         rule_engine=rule_engine,
         routing=routing,
     )
@@ -1330,6 +1374,28 @@ def _ci_branches(value: dict, findings: list[Finding]) -> tuple[str, ...] | None
     return tuple(str(item) for item in branches)
 
 
+def _gate_faults(
+    data: dict, qa: QaConfig | None, qa_findings: list[Finding], hold_errors: list[str]
+) -> tuple[str, ...]:
+    faults = list(hold_errors)
+    block = data.get("qa")
+    turned_off = isinstance(block, dict) and block.get("enabled") is False
+    if "qa" in data and qa is None and not turned_off:
+        faults += [item.message for item in qa_findings]
+    for prefix, value, allowed, gates in (
+        ("", data, _TOP_KEYS, ("hold", "qa")),
+        ("hold.", data.get("hold"), _HOLD_KEYS, tuple(sorted(_HOLD_KEYS))),
+        ("qa.", None if turned_off else block, _QA_KEYS, ("gate",)),
+    ):
+        if not isinstance(value, dict):
+            continue
+        absent = [key for key in gates if key not in value]
+        for key in sorted(value.keys() - allowed, key=str):
+            for near in get_close_matches(str(key).lower(), absent, n=1, cutoff=0.7):
+                faults.append(f"unknown field '{prefix}{key}', did you mean '{prefix}{near}'?")
+    return tuple(faults)
+
+
 def _qa(data: dict, strict: bool) -> tuple[QaConfig | None, list[Finding]]:
     if "qa" not in data:
         return None, []
@@ -1440,6 +1506,8 @@ def _qa_config(
     elif not isinstance(enabled, bool):
         problems.append(Finding("error", "qa.enabled must be true or false"))
     required = enabled is True
+    if "gate" in value and value["gate"] is None:
+        problems.append(Finding("error", f"qa.gate must be {_either(QA_GATES)}"))
     gate = _qa_choice(value.get("gate"), "qa.gate", QA_GATES, problems) or "report"
     visual_hold = value.get("visual_hold", True)
     if not isinstance(visual_hold, bool):
@@ -1667,8 +1735,9 @@ def _qa_runners(
     else:
         for index, name in enumerate(raw):
             if name not in QA_RUNNERS:
+                severity = unknown if any(known in raw for known in QA_RUNNERS) else "error"
                 problems.append(
-                    Finding("error", f"qa.runners[{index}] must be {_either(QA_RUNNERS)}")
+                    Finding(severity, f"qa.runners[{index}] must be {_either(QA_RUNNERS)}")
                 )
             elif name in names:
                 problems.append(Finding("error", f"qa.runners names {name} twice"))

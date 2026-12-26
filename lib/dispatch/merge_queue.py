@@ -761,6 +761,7 @@ class MergeQueueMixin:
                     and not self._update_job_in_flight(repo)
                 ):
                     self._update_oldest_behind(behind, reads)
+        self._recover_queue_gates()
         self._record_queue_ci_waits()
 
     def _record_queue_ci_waits(self) -> None:
@@ -864,7 +865,9 @@ class MergeQueueMixin:
                 return "held"
             if wait.code == "ci-failed" and head:
                 self._recover_queue_ci(ticket, row, head)
-            if wait.code in ("ci", "ci-unread", "ci-stuck", "qa", "evidence"):
+            if wait.code in (
+                "ci", "ci-unread", "ci-stuck", "local-gate", "local-gate-failed", "qa", "evidence",
+            ):
                 return "checks"
             if wait.code == "approval":
                 return "approval"
@@ -966,6 +969,85 @@ class MergeQueueMixin:
                 )
         return None
 
+    def _recover_queue_gates(self) -> None:
+        """No ready will run ci.local_gate on a head that moved without one (a
+        branch update made on GitHub): a waiter runs it, and only a failure is fixed."""
+        for row in self._merge_queue_members():
+            key = (str(row["repo"]), str(row["ticket_id"]))
+            ticket = self._fresh_reads.get(key) or self._polled.get(key)
+            source_id = str(row["approve_comment_id"] or "")
+            try:
+                if ticket is None or (head := ticket.current_head) is None:
+                    continue
+                if self._queue_waits.get(key) not in ("local-gate", "local-gate-failed"):
+                    # Another wait may come and go: the gate's clock runs on at this head.
+                    with self._connect() as connection:
+                        wait = connection.execute(
+                            "SELECT head FROM ci_waits WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
+                            (*key, source_id),
+                        ).fetchone()
+                        if wait is not None and (
+                            wait["head"] != head or not self._local_gate_missing(ticket, head)
+                        ):
+                            self._end_local_gate_wait(connection, key)
+                    continue
+                with self._connect() as connection:
+                    if _harness_job_active(connection, key):
+                        continue
+                failure = self._local_gate_failure(ticket, head)
+                if failure is None:
+                    self._ask_local_gate(ticket, source_id, head)
+                    self._wait_for_local_gate(ticket, source_id, head)
+                elif row["workflow_state"] == "waiting-external":
+                    self._wait_for_local_gate(ticket, source_id, head, failure)
+                elif row["workflow_state"] == "merge-queue" and self._may_fix_local_gate(
+                    ticket, source_id, head, failure
+                ):
+                    self._queue_gate_fix(
+                        ticket, row, self._queue_comment(ticket, row), head,
+                        f"factory.md ci.local_gate failed at {head}: {failure}",
+                        dedupe_key=self._ci_fix_dedupe_key(ticket, head, int(row["generation"])),
+                    )
+                    with self._connect() as connection:
+                        self._end_local_gate_wait(connection, key)
+            except Exception as exc:
+                self._record_queue_error(row, exc)
+
+    def _queue_gate_fix(
+        self, ticket: TrackedTicket, row: sqlite3.Row, source: Comment, head: str, unmet: str,
+        *, dedupe_key: str | None = None,
+    ) -> None:
+        generation = int(row["generation"])
+        scope = _scope(ticket.repo, ticket.ticket_id)
+        self._enqueue_or_flag(
+            ticket,
+            source,
+            JobRequest(
+                repo=ticket.repo,
+                ticket_id=ticket.ticket_id,
+                action="fix",
+                recipient=ticket.factory.builder_harness,
+                source_comment_id=source.id,
+                timeout_seconds=ticket.job_timeout_minutes * 60,
+                generation=generation,
+                head=head,
+                detail=self._job_detail(
+                    ticket,
+                    action="fix",
+                    head=head,
+                    round_number=int(row["review_round"]) + 1,
+                    instruction=unmet,
+                ),
+            ),
+            dedupe_key=dedupe_key or f"t-update-gate:{scope}:{head}:g{generation}",
+        )
+        self._leave_merge_queue(ticket, "update-gate-unmet")
+        self._set_workflow_state(ticket, "fixing")
+        if self.log is not None:
+            self.log(
+                f"head checks unmet: {ticket.repo}#{ticket.ticket_id} at {head[:12]}: fix queued"
+            )
+
     def _settle_orphaned_update(self, ticket: TrackedTicket, row: sqlite3.Row, head: str) -> bool:
         """True once the ticket left the queue, so another may merge ahead of it (#660)."""
         approved = str(row["approved_head"])
@@ -975,36 +1057,7 @@ class MergeQueueMixin:
         if ci.clears:
             unmet = self._unmet_gate_instruction(ticket, row, head)
             if unmet is not None:
-                scope = _scope(ticket.repo, ticket.ticket_id)
-                self._enqueue_or_flag(
-                    ticket,
-                    source,
-                    JobRequest(
-                        repo=ticket.repo,
-                        ticket_id=ticket.ticket_id,
-                        action="fix",
-                        recipient=ticket.factory.builder_harness,
-                        source_comment_id=source.id,
-                        timeout_seconds=ticket.job_timeout_minutes * 60,
-                        generation=generation,
-                        head=head,
-                        detail=self._job_detail(
-                            ticket,
-                            action="fix",
-                            head=head,
-                            round_number=int(row["review_round"]) + 1,
-                            instruction=unmet,
-                        ),
-                    ),
-                    dedupe_key=f"t-update-gate:{scope}:{head}:g{generation}",
-                )
-                self._leave_merge_queue(ticket, "update-gate-unmet")
-                self._set_workflow_state(ticket, "fixing")
-                if self.log is not None:
-                    self.log(
-                        f"update head checks unmet: {ticket.repo}#{ticket.ticket_id} at "
-                        f"{head[:12]}, its update job gone: fix queued"
-                    )
+                self._queue_gate_fix(ticket, row, source, head, unmet)
                 return True
             verdict = self._classify_update(ticket, approved, head)
             if verdict.trivial:
@@ -1303,6 +1356,12 @@ class MergeQueueMixin:
         approved = str(row["approved_head"])
         if not self._approval_carries(ticket, approved, head):
             return QueueWait("approval", f"approval at {approved[:12]} does not cover {head[:12]}")
+        if ticket.factory.gate_faults:
+            return QueueWait("gate-config", f"factory.md: {'; '.join(ticket.factory.gate_faults)}")
+        if self._local_gate_missing(ticket, head):
+            if (failure := self._local_gate_failure(ticket, head)) is not None:
+                return QueueWait("local-gate-failed", f"ci.local_gate failed at {head[:12]}: {failure}")
+            return QueueWait("local-gate", f"ci.local_gate has no pass at {head[:12]}")
         qa_wait = self._queue_qa_wait(ticket, row, head)
         if qa_wait is not None:
             return qa_wait

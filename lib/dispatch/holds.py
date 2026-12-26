@@ -207,7 +207,7 @@ class HoldCoordinator:
             hold = ticket.factory.hold
             assert hold is not None
             return hold, (hold.approver,)
-        assert ticket.factory.visual_hold_applies
+        assert ticket.factory.hold_applies
         candidates = tuple(
             sorted(
                 self.approvals.logins
@@ -578,6 +578,8 @@ class HoldCoordinator:
     def _read_hold(
         self, ticket: TrackedTicket, head: str, ok_head: str | None = None
     ) -> tuple[HoldDecision, bool, bool]:
+        if ticket.factory.gate_faults:
+            return HoldDecision(unread=f"factory.md: {'; '.join(ticket.factory.gate_faults)}"), True, False
         hold, approvers = self._effective_hold_and_approvers(ticket)
         allowed_approvers = tuple(login for login in approvers if self.may_approve(login))
         visual = self.port.qa.visual_hold(ticket)
@@ -691,6 +693,8 @@ class HoldCoordinator:
     def read_ok(
         self, ticket: TrackedTicket, comment: Comment
     ) -> OkReading | Literal["unread"]:
+        if ticket.factory.gate_faults:
+            return OK_UNREAD
         _hold, approvers = self._effective_hold_and_approvers(ticket)
         if not (
             comment.author.casefold() in {login.casefold() for login in approvers}
