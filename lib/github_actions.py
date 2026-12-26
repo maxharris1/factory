@@ -119,6 +119,7 @@ from lib.followups import (
 )
 from lib.handoff import STATES
 from lib.hold import LabelEvent
+from lib.outbound import mask_fields
 from lib.pr_title import TITLE_LIMIT
 from lib.schema import AUT0_REPO
 
@@ -1677,7 +1678,8 @@ class GitHubReviewActions:
         partial_graphql: bool = False,
         use_cache: bool = True,
     ) -> str:
-        """One gh api call. cache_ttl caches this call even when it is a
+        """One gh api call; a secret in a title, body or message it writes is
+        masked. cache_ttl caches this call even when it is a
         GraphQL query (gh caches POSTs to graphql too), so pass it only for
         a read. partial_graphql returns GraphQL data that came back with
         errors (gh exits 1 then); the caller checks the errors."""
@@ -1686,7 +1688,7 @@ class GitHubReviewActions:
             argv.extend(("--cache", cache_ttl))
         elif use_cache and self.cache_ttl is not None and _is_read(args):
             argv.extend(("--cache", self.cache_ttl))
-        argv.extend(args)
+        argv.extend(mask_fields(args))
         return self._gh(argv, route=f"gh api {_route(args)}", partial_graphql=partial_graphql)
 
     def _gh(

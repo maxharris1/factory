@@ -74,6 +74,7 @@ from lib.github_actions import (
     _repo_path,
     _status,
 )
+from lib.outbound import mask
 from lib.update_check import StackUnbounded
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -1072,7 +1073,7 @@ class LinearIntakeClient:
         ]
 
     def post_linear_comment(self, issue_id: str, body: str) -> str:
-        data = self._request(LINEAR_COMMENT_MUTATION, {"issue": issue_id, "body": body})
+        data = self._request(LINEAR_COMMENT_MUTATION, {"issue": issue_id, "body": mask(body)})
         made = data.get("commentCreate") or {}
         comment = made.get("comment") or {}
         if made.get("success") is not True or not isinstance(comment.get("id"), str):

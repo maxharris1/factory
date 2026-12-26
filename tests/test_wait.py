@@ -579,7 +579,7 @@ def test_job_run_execs_exactly_the_bots_command_and_only_git_besides(
     # #52 F1.9: the literal scan above cannot see an absolute harness path or
     # a harness added on one path only. Every process `orch job run` starts
     # is recorded: the bot's own argv, unchanged, exactly once, and otherwise
-    # only the git operations a job worktree needs.
+    # only the git operations a job worktree needs and the pre-push hook's install.
     for key, value in {
         "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
         "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
@@ -637,6 +637,9 @@ def test_job_run_execs_exactly_the_bots_command_and_only_git_besides(
 
     probes = [argv for argv in started if argv[:2] == ["/bin/sh", "-c"] and argv[3] == exposure.SHELL_NAME]
     started = [argv for argv in started if argv not in probes]
+    installs = [argv for argv in started if argv[0] == str(ROOT / "bin/guard/install-hook")]
+    assert [Path(checkout).parent for _, checkout in installs] == [tmp_path / "work" / "jobs"] * worktree
+    started = [argv for argv in started if argv not in installs]
     harness_probes = [argv for argv in probes if command[0] in argv[4:]]
     assert len(harness_probes) == 1, probes
     script, args = harness_probes[0][2], harness_probes[0][4:]

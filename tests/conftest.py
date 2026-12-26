@@ -125,7 +125,11 @@ class _MaintenanceOffPopen(_REAL_POPEN):
 
 
 def _path_without_shim(path: str, shim: Path) -> str:
-    return os.pathsep.join(part for part in path.split(os.pathsep) if part != str(shim))
+    """Without the outbound guard's folder either, which a job has on its PATH."""
+    return os.pathsep.join(
+        part for part in path.split(os.pathsep)
+        if part != str(shim) and not os.path.exists(os.path.join(part, "FACTORY_GUARD"))
+    )
 
 
 def _install_git_maintenance_shim() -> None:

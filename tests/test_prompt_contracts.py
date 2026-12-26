@@ -546,6 +546,7 @@ GUIDANCE: dict[str, Callable[[], None]] = {
     "rule-containers": wording("rule-containers"),
     "rule-load": wording("rule-load"),
     "rule-suite-slot": wording("rule-suite-slot"),
+    "rule-outbound": wording("rule-outbound"),
     "rule-no-follow-up-fixes": wording_no_follow_up_fixes,
     "rule-job-text": wording("rule-job-text"),
 }

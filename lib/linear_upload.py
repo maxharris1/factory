@@ -12,6 +12,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from lib.brief.qa import AFTER_SCREENSHOT
+from lib.outbound import mask
 from lib.poll_source import LINEAR_ENDPOINT, LinearTransport, post_json
 from lib.qa_evidence import MANIFEST_NAME, advisory, kind, lane_scenario_ids
 
@@ -87,7 +88,7 @@ class HttpLinear:
         return asset
 
     def comment(self, issue_id: str, body: str) -> str:
-        return self._graphql("commentCreate", _COMMENT_CREATE, {"issueId": issue_id, "body": body}, _created)
+        return self._graphql("commentCreate", _COMMENT_CREATE, {"issueId": issue_id, "body": mask(body)}, _created)
 
     def _graphql(self, operation: str, query: str, variables: dict[str, Any], read: Callable[[dict], T]) -> T:
         payload = json.dumps({"query": query, "variables": variables}).encode("utf-8")
