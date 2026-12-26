@@ -30,40 +30,120 @@ ORCH_YML = ROOT / "orch.yml"
 
 EXPECTED_PATHS = (
     "orch.yml",
-    "lib/hold.py",
-    "lib/orch_yml.py",
-    "lib/harness_env.py",
-    "lib/dispatch/holds.py",
-    "lib/approver_commands.py",
-    "lib/github_app_token.py",
-    ".github/**",
     "factory.md",
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".github/**",
+    "skills/**",
+    "bin/guard/**",
+    "requirements*",
+    "pytest.ini",
+    "pyproject.toml",
+    "scripts/check_invariants.py",
+    "scripts/run_fast_tests.py",
+    "scripts/select_tests.py",
+    "scripts/shard_files.py",
+    "tests/conftest.py",
+    "tests/quarantine.py",
+    "tests/quarantine.txt",
+    "tests/test_factory_hold.py",
+    "lib/approve_rule.py",
+    "lib/approver_commands.py",
+    "lib/config_overlay.py",
+    "lib/dispatch/caps/**",
+    "lib/dispatch/comments.py",
+    "lib/dispatch/core.py",
+    "lib/dispatch/helpers.py",
+    "lib/dispatch/holds.py",
+    "lib/dispatch/jobs.py",
+    "lib/dispatch/merge_queue.py",
+    "lib/dispatch/qa.py",
+    "lib/dispatch/ship.py",
+    "lib/dispatch/verdict/**",
+    "lib/factory_md.py",
+    "lib/github_actions.py",
+    "lib/github_app_token.py",
+    "lib/handoff.py",
+    "lib/harness_env.py",
+    "lib/hold.py",
+    "lib/hook_t8.py",
+    "lib/orch_yml.py",
+    "lib/outbound.py",
+    "lib/poll/source.py",
+    "lib/pre_ready_ci.py",
+    "lib/qa_cloud.py",
+    "lib/rule_engine.py",
+    "lib/secret_scan.py",
+    "lib/update_check.py",
 )
+
+# Held before the change that adds them lands.
+COMING = {"lib/pre_ready_ci.py"}
 
 HELD = (
     "orch.yml",
-    "lib/hold.py",
-    "lib/orch_yml.py",
-    "lib/harness_env.py",
-    "lib/dispatch/holds.py",
-    "lib/approver_commands.py",
-    "lib/github_app_token.py",
+    "factory.md",
+    "AGENTS.md",
+    "CLAUDE.md",
     ".github/workflows/ci.yml",
     ".github/workflows/new.yml",
-    "factory.md",
+    "skills/skills.lock",
+    "skills/factory/SKILL.md",
+    "skills/pstack/x/y.md",
+    "requirements.txt",
+    "requirements-dev.lock",
+    "pytest.ini",
+    "pyproject.toml",
+    "scripts/check_invariants.py",
+    "scripts/run_fast_tests.py",
+    "scripts/select_tests.py",
+    "scripts/shard_files.py",
+    "tests/conftest.py",
+    "tests/quarantine.py",
+    "tests/test_factory_hold.py",
+    "lib/approve_rule.py",
+    "lib/approver_commands.py",
+    "lib/config_overlay.py",
+    "lib/dispatch/caps/resume.py",
+    "lib/dispatch/comments.py",
+    "lib/dispatch/holds.py",
+    "lib/dispatch/merge_queue.py",
+    "lib/dispatch/qa.py",
+    "lib/dispatch/ship.py",
+    "lib/dispatch/verdict/t4.py",
+    "lib/factory_md.py",
+    "lib/github_actions.py",
+    "lib/github_app_token.py",
+    "lib/handoff.py",
+    "lib/harness_env.py",
+    "lib/hold.py",
+    "lib/orch_yml.py",
+    "lib/qa_cloud.py",
+    "lib/rule_engine.py",
+    "lib/secret_scan.py",
+    "lib/update_check.py",
+    "bin/guard/gh",
+    "tests/quarantine.txt",
+    "lib/dispatch/core.py",
+    "lib/dispatch/helpers.py",
+    "lib/dispatch/jobs.py",
+    "lib/hook_t8.py",
+    "lib/outbound.py",
+    "lib/poll/source.py",
+    "lib/pre_ready_ci.py",
 )
 
 NOT_HELD = (
     "lib/dispatcher.py",
-    "lib/dispatch/comments.py",
+    "lib/dispatch/poll.py",
     "lib/hold_extra.py",
-    "skills/other/x.md",
-    "skills/factory/SKILL.md",
-    "skills/pstack/x/y.md",
-    "skills/skills.lock",
+    "lib/dashboard.py",
+    "tests/test_dispatcher.py",
+    "docs/skills/x.md",
     "grok/prompt.md",
     ".claude/skills/a/SKILL.md",
     "examples/cleffy/factory.md",
+    "examples/cleffy/AGENTS.md",
     "docs/orch.yml",
 )
 
@@ -211,25 +291,31 @@ def root_decision(files, trust):
     )
 
 
-def test_no_hold_glob_reaches_skills_grok_or_the_lock() -> None:
+def test_no_hold_glob_reaches_grok_or_installed_skills() -> None:
     config, _ = root_config()
 
     for pattern in config.hold.paths:
-        for prefix in ("skills/", "grok/", ".claude/skills/"):
+        for prefix in ("grok/", ".claude/skills/"):
             assert not glob_can_match_under(pattern, prefix), (pattern, prefix)
-        assert not glob_matches(pattern, "skills/skills.lock"), pattern
+
+
+def test_every_hold_glob_matches_a_file_in_the_repo() -> None:
+    config, _ = root_config()
+    files = [path.relative_to(ROOT).as_posix() for path in ROOT.rglob("*") if path.is_file()]
+
+    for pattern in set(config.hold.paths) - COMING:
+        assert any(glob_matches(pattern, file) for file in files), pattern
 
 
 @pytest.mark.parametrize(
     "files",
     [
-        ("skills/pstack/x.md",),
         ("grok/prompt.md",),
-        ("skills/skills.lock", ".claude/skills/a/SKILL.md"),
-        ("factory.md", "skills/factory/SKILL.md"),
+        (".claude/skills/a/SKILL.md",),
+        ("factory.md", "grok/prompt.md"),
     ],
 )
-def test_skills_grok_and_factory_md_prose_are_not_path_held(files) -> None:
+def test_grok_and_factory_md_prose_are_not_path_held(files) -> None:
     decision = root_decision(files, trust=False)
 
     assert decision.reasons == ()
