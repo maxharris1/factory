@@ -88,9 +88,9 @@ dashboard:
 # Optional approval credential (#122, docs/decisions/122-approver-credential.md)
 # and per-bot GitHub Apps (#170, docs/decisions/170-four-github-apps.md).
 # Each worker bot posts as its own App (#509); any bot may still have one.
-# A capped-ticket go and a hold ok then count
-# only from approver_logins. enabled: false (the default) keeps today's
-# trusted_logins trust. With enabled: true, each App's bot_login must be a
+# A capped-ticket go, a hold ok and a retry count only from approver_logins
+# once it is set, with enabled true or false. With it unset, enabled: false
+# (the default) lets any trusted_logins key approve. With enabled: true, each App's bot_login must be a
 # trusted_logins key for its own bot alone, and every App needs an
 # installation for each project owner. orch never opens private_key_file.
 # The numbers below are fake.

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterable
+from dataclasses import replace
 from typing import NamedTuple
 
 from lib import job_detail, merge_queue_status
@@ -22,6 +24,7 @@ from lib.dispatch.errors_text import safe_ship_error
 from lib.dispatch.helpers import (
     _base_update_key,
     _comment_order,
+    _is_nonblocking_evidence_verdict,
     _matching_head,
     _merge_only,
     _queue_state,
@@ -36,6 +39,7 @@ from lib.dispatch.types import (
     BaseMismatch,
     CIResult,
     Comment,
+    Registration,
     RetryableStateError,
     RouteError,
     ShipError,
@@ -43,7 +47,7 @@ from lib.dispatch.types import (
 )
 from lib.factory_md import DEFAULT_HOLD_APPROVER, DEFAULT_HOLD_LABEL, HoldConfig
 from lib.handoff import HandoffError, parse_comment
-from lib.hold import VISUAL_QA_REASON, HoldDecision
+from lib.hold import VISUAL_QA_REASON, HoldDecision, _approver_ok
 from lib.job_state import (
     FAILED_UNSTARTED,
     JOB_EVENTS_TABLE,
@@ -61,6 +65,8 @@ from lib.update_check import UpdateClass, UpdateScope
 
 
 MERGES_BEFORE_OVERLAP_WAITS = 1
+
+LATE_VERDICT_REASON = "late-verdict"
 
 
 class QueueWait(NamedTuple):
@@ -477,7 +483,8 @@ class MergeQueueMixin:
                 self._capture_upkeep(connection, ticket, head, merged=False)
             row = (
                 connection.execute(
-                    "SELECT approve_comment_id, review_round FROM ticket_state WHERE repo = ? AND ticket_id = ?",
+                    "SELECT approve_comment_id, approved_at, review_round FROM ticket_state"
+                    " WHERE repo = ? AND ticket_id = ?",
                     (ticket.repo.lower(), ticket.ticket_id),
                 ).fetchone()
                 if carried
@@ -1268,35 +1275,153 @@ class MergeQueueMixin:
         qa_wait = self._queue_qa_wait(ticket, row, head)
         if qa_wait is not None:
             return qa_wait
+        held = self._queue_hold(ticket, row, head)
         ship = ticket.factory.ship
         if ship.startswith("after:"):
             # The approver's ok still ships it (ReviewShipper).
-            return QueueWait("external", f"ship {ship} waits for the approver's ok")
-        held = self.holds.held(ticket, head)
+            return QueueWait("external", f"ship {ship} waits for the approver's ok", held)
         if held is not None:
             parts = [",".join(held.reasons)] if held.reasons else []
             if held.paths:
                 parts.append("paths: " + ", ".join(held.paths[:3]))
+            if held.objection is not None:
+                parts.append(f"verdict: {held.objection.id}")
             if held.unread is not None:
                 parts.append(f"unread: {held.unread}")
             return QueueWait("hold-unread" if held.unread is not None else "held", f"held ({', '.join(parts)})", held)
         return None
+
+    def _queue_hold(self, ticket: TrackedTicket, row: sqlite3.Row, head: str) -> HoldDecision | None:
+        """Everything that holds head: the per-PR hold and a late objection together."""
+        held = self.holds.held(ticket, head)
+        objection = self._late_objection(ticket, row, head)
+        if objection is None:
+            return held
+        held = held or HoldDecision()
+        return replace(held, reasons=(*held.reasons, LATE_VERDICT_REASON), objection=objection)
+
+    def _late_objection(self, ticket: TrackedTicket, row: sqlite3.Row, head: str) -> Comment | None:
+        """The REVISE or BLOCKED posted since the queue's APPROVE that no later
+        APPROVE or approver ok answers. It only ever stops a merge, so it needs
+        a trusted author, not a registered job, and it counts at any head not
+        already superseded before that APPROVE. Editing or deleting a recorded
+        one does not withdraw it."""
+        approve = self._queue_comment(ticket, row)
+        approve_known = approve in ticket.comments
+        live = [head, str(row["approved_head"]), _handoff_fields(approve).get("head", "")]
+        superseded: list[str] = []
+        recorded = self._recorded_objections(ticket)
+        thread = {comment.id: comment for comment, _head in recorded.values()}
+        thread |= {item.id: item for item in ticket.comments}
+        objections: dict[str | None, tuple[Comment, str]] = {}
+        for item in sorted(thread.values(), key=_comment_order):
+            fields = _handoff_fields(item)
+            named = recorded[item.id][1] if item.id in recorded else fields.get("head", "")
+            if _comment_order(item) < _comment_order(approve):
+                superseded.append(named)
+                continue
+            if not _names(named, live) and (not approve_known or _names(named, superseded)):
+                continue
+            if item.id not in recorded:
+                if fields.get("kind") != "verdict" or _is_nonblocking_evidence_verdict(ticket, fields):
+                    continue
+                if fields["verdict"] == "APPROVE":
+                    # An evidence check answers only an evidence check.
+                    answered = objections.get(fields.get("check"))
+                    if (
+                        answered is not None
+                        and item.id != approve.id
+                        and item.created_at >= _changed_at(answered[0])
+                        and _names(named, (head, answered[1]))
+                        and self._answers_objection(ticket, item, fields)
+                    ):
+                        del objections[fields.get("check")]
+                    continue
+                if not (self._trusted_session(ticket, item, fields) or self.holds.may_approve(item.author)):
+                    continue
+            objections[fields.get("check")] = (item, named)
+        if not objections:
+            return None
+        objection = max((item for item, _named in objections.values()), key=_changed_at)
+        after = ticket.factory.ship.removeprefix("after:") if ticket.factory.ship.startswith("after:") else None
+        # In the same second as the objection, the ok cannot be an answer to it.
+        answers = [
+            item
+            for item in ticket.comments
+            if item.created_at > _changed_at(objection)
+            and (self.holds.may_approve(item.author) if after is None else after in self._trusted_bots(item))
+        ]
+        approvers = (
+            {self._queue_hold_config(ticket).approver}
+            if ticket.factory.configured_hold_applies
+            else {item.author for item in answers}
+        )
+        ok_at = _approver_ok(answers, approvers, lambda named: self._approval_covers(ticket, named, head))
+        return objection if ok_at is None else None
+
+    def _standing_approve(
+        self, ticket: TrackedTicket, *, declining: bool = False
+    ) -> tuple[Comment, dict[str, str]] | None:
+        """The APPROVE an after: approver's ok may ship: the latest verdict, or
+        the queue's own once the approver answered every objection after it.
+        None while a late objection stands. A decline agrees with an objection,
+        so it always gets the queue's own."""
+        latest = self._latest_review_verdict(ticket)
+        head = ticket.current_head
+        row = next(
+            (item for item in self._merge_queue_members(ticket.repo) if item["ticket_id"] == ticket.ticket_id),
+            None,
+        )
+        if row is None or head is None:
+            return latest
+        if not declining and self._late_objection(ticket, row, head) is not None:
+            return None
+        approve = self._queue_comment(ticket, row)
+        fields = _handoff_fields(approve)
+        if fields.get("verdict") != "APPROVE" or (
+            not declining and latest is not None and latest[1].get("verdict") == "APPROVE"
+        ):
+            return latest
+        return approve, fields
+
+    def _answers_objection(self, ticket: TrackedTicket, item: Comment, fields: dict[str, str]) -> bool:
+        return (
+            item.edited_at is None
+            and self._counted_verdict(ticket, item, fields)
+            and self._registration(ticket, item, "verdict") is Registration.REGISTERED
+            and self._approve_refusal(item, fields) is None
+        )
+
+    def _recorded_objections(self, ticket: TrackedTicket) -> dict[str, tuple[Comment, str]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT comment_id, head, posted_at FROM verdict_heads
+                WHERE repo = ? AND ticket_id = ? AND verdict IN ('REVISE', 'BLOCKED')
+                """,
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchall()
+        return {
+            str(row["comment_id"]): (
+                Comment(str(row["comment_id"]), author="", body="", created_at=float(row["posted_at"] or 0)),
+                str(row["head"]),
+            )
+            for row in rows
+        }
 
     def _queue_hold_config(self, ticket: TrackedTicket) -> HoldConfig:
         if ticket.factory.configured_hold_applies:
             hold = ticket.factory.hold
             assert hold is not None
             return hold
-        if self.approvals.app_trust:
-            candidates = tuple(sorted(self.approvals.logins))
-        elif self.approvals.logins:
-            trusted = {login.casefold() for login in self.trusted_logins.get("github", ())}
-            candidates = tuple(
-                sorted(login for login in self.approvals.logins if login.casefold() in trusted)
-            )
-        else:
-            candidates = tuple(sorted(self.trusted_logins.get("github", ())))
-        primary = candidates[0] if candidates else DEFAULT_HOLD_APPROVER
+        if ticket.factory.ship.startswith("after:"):
+            return HoldConfig(approver=ticket.factory.ship.removeprefix("after:"))
+        candidates = (
+            self.approvals.logins
+            if self.approvals.listed
+            else self.trusted_logins.get("github", ())
+        )
+        primary = min(candidates, default=DEFAULT_HOLD_APPROVER)
         return HoldConfig(label=DEFAULT_HOLD_LABEL, approver=primary, paths=())
 
     def _sync_queue_hold(
@@ -1309,7 +1434,7 @@ class MergeQueueMixin:
         if held is None:
             if row["queue_hold_head"] is None or head is None:
                 return
-            held = self.holds.held(ticket, head)
+            held = self._queue_hold(ticket, row, head)
             if held is None:
                 self._clear_queue_hold(ticket)
                 return
@@ -1323,41 +1448,55 @@ class MergeQueueMixin:
         hold: HoldConfig,
         decision: HoldDecision,
     ) -> str:
+        """A key that is new only when some cause was in no earlier wake at head."""
+        causes = [reason for reason in decision.reasons if reason != LATE_VERDICT_REASON]
         wanted = hold.label.casefold()
         labeled = [
             event
             for event in (ticket.label_events or ())
             if event.action == "labeled" and event.label.casefold() == wanted
         ]
-        if "label" not in decision.reasons or not labeled:
-            return self._existing_hold_wake_key(ticket, head)
-        latest = max(
-            labeled,
-            key=lambda event: (
-                event.created_at,
-                0 if event.id.isdigit() else 1,
-                int(event.id) if event.id.isdigit() else event.id,
-            ),
-        )
-        return f"{head}:label:{latest.id}"
+        if "label" in causes and labeled:
+            latest = max(
+                labeled,
+                key=lambda event: (
+                    event.created_at,
+                    0 if event.id.isdigit() else 1,
+                    int(event.id) if event.id.isdigit() else event.id,
+                ),
+            )
+            causes[causes.index("label")] = f"label:{latest.id}"
+        objection = decision.objection
+        if objection is not None:
+            edited = "" if objection.edited_at is None else f"@{objection.edited_at:.0f}"
+            causes.append(f"verdict:{objection.id}{edited}")
+        told = self._told_hold_causes(ticket, head)
+        if told and all(
+            any(f":{cause}:" in f"{earlier}:" for earlier in told.values()) for cause in causes
+        ):
+            return head + next(iter(told))
+        if not told and all(":" not in cause for cause in causes):
+            return head
+        return ":".join((head, *causes))
 
-    def _existing_hold_wake_key(self, ticket: TrackedTicket, head: str) -> str:
-        prefix = f"t7:{_scope(ticket.repo, ticket.ticket_id)}:awaiting-ok:"
-        exact = prefix + head
-        labeled = exact + ":label:"
+    def _told_hold_causes(self, ticket: TrackedTicket, head: str) -> dict[str, str]:
+        """The causes each earlier wake at head told, by its key's end. A key of
+        the head alone names none: its job's detail does, and a skipped wake
+        counts as having told every cause without an id."""
+        exact = f"t7:{_scope(ticket.repo, ticket.ticket_id)}:awaiting-ok:{head}"
         with self._connect() as connection:
             found = connection.execute(
                 """
-                SELECT dedupe_key FROM jobs
+                SELECT dedupe_key, detail FROM jobs
                 WHERE dedupe_key = ? OR substr(dedupe_key, 1, ?) = ?
-                UNION ALL
-                SELECT dedupe_key FROM skipped_wakes
+                UNION
+                SELECT dedupe_key, NULL FROM skipped_wakes
                 WHERE dedupe_key = ? OR substr(dedupe_key, 1, ?) = ?
-                LIMIT 1
                 """,
-                (exact, len(labeled), labeled) * 2,
-            ).fetchone()
-        return head if found is None else str(found[0])[len(prefix):]
+                (exact, len(exact) + 1, f"{exact}:") * 2,
+            ).fetchall()
+        told = {str(row[0])[len(exact):]: row[1] for row in found}
+        return {end: end or _told_reasons(detail) for end, detail in told.items()}
 
     def _record_queue_hold(
         self,
@@ -1423,11 +1562,20 @@ class MergeQueueMixin:
                 )
             ),
         }
+        if ticket.factory.ship.startswith("after:"):
+            detail["clears_with"] = (
+                f"<!-- orch:v1 kind=ok from={hold.approver} role=approver head={head} -->"
+            )
+        elif not ticket.factory.hold_applies:
+            detail["clears_with"] = f"/ok {head} from {hold.approver}"
+        if decision.objection is not None:
+            detail["verdict"] = decision.objection.url or decision.objection.id
         if ticket.factory.qa is not None:
             qa = self.qa.held(ticket, head, VISUAL_QA_REASON in decision.reasons)
-            if qa is None:
+            if qa is not None:
+                detail["qa"] = qa
+            elif decision.reasons != (LATE_VERDICT_REASON,):
                 return
-            detail["qa"] = qa
         self.wake_grok_once(
             ticket,
             reason="awaiting-ok",
@@ -1591,7 +1739,7 @@ class MergeQueueMixin:
         comment_id = str(row["approve_comment_id"])
         return next(
             (item for item in ticket.comments if item.id == comment_id),
-            Comment(id=comment_id, author="", body="", created_at=0),
+            Comment(id=comment_id, author="", body="", created_at=float(row["approved_at"] or 0)),
         )
 
     def _abandon_closed(self, ticket: TrackedTicket) -> None:
@@ -1938,6 +2086,29 @@ class MergeQueueMixin:
             ):
                 return True
         return False
+
+
+def _handoff_fields(comment: Comment) -> dict[str, str]:
+    try:
+        return parse_comment(comment.body).as_dict()
+    except HandoffError:
+        return {}
+
+
+def _told_reasons(detail: str | None) -> str:
+    try:
+        reasons = json.loads(detail or "")["reasons"]
+    except (ValueError, KeyError, TypeError):
+        reasons = ("label", "paths", VISUAL_QA_REASON)
+    return "".join(f":{reason}" for reason in reasons if reason != LATE_VERDICT_REASON)
+
+
+def _names(named: str, heads: Iterable[str]) -> bool:
+    return any(_matching_head(named, known) is not None for known in heads)
+
+
+def _changed_at(comment: Comment) -> float:
+    return max(comment.created_at, comment.edited_at or 0)
 
 
 def _may_share_files(head: TrackedTicket | None, entry: TrackedTicket) -> bool:

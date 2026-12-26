@@ -157,6 +157,7 @@ from lib.machines_yml import Device, MachinesConfig, orch_host
 from lib import account_doctor, attention, codex_sandbox, containers, device_deploy, job_token, leftovers
 from lib import eval_prompt_cost, stacks
 from lib.device_monitor import remote_target
+from lib import harness_env
 from lib.harness_env import ApproverProfileExposed, harness_environ
 from lib.handoff_check import (
     SERVER_ERROR,
@@ -724,6 +725,13 @@ class Waiter:
             )
         except ApproverProfileExposed as exc:
             raise WaiterError(str(exc)) from exc
+        readable = (
+            None if approvals is None else harness_env.readable_gh_profile(self.environ, approvals)
+        )
+        if approvals is not None and readable is not None:
+            if harness_env.REFUSE_READABLE_PROFILE and approvals.gh_config_dir is not None:
+                raise WaiterError(readable)
+            self.log(f"warning: {readable}")
         self.alive = alive
         self.gone = gone
         self._children: dict[str, tuple[Child, Proof | None]] = {}

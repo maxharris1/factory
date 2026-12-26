@@ -1115,7 +1115,7 @@ class ReviewShipper:
         ):
             raise ShipError(f"no completed {policy} ship intent for {head}")
         ticket = self._ticket(request)
-        latest = dispatcher._latest_review_verdict(ticket)
+        latest = dispatcher._standing_approve(ticket)
         if (
             latest is None
             or latest[0].id != request.approve_comment_id
