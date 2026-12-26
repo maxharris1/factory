@@ -1937,7 +1937,7 @@ class MergeQueueMixin:
 
 
 def _may_share_files(head: TrackedTicket | None, entry: TrackedTicket) -> bool:
-    if head is None or head.changed_files is None or entry.changed_files is None:
+    if head is None or not head.changed_files or not entry.changed_files:
         return True
     return not set(head.changed_files).isdisjoint(entry.changed_files)
 

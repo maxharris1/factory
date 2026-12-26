@@ -1,0 +1,116 @@
+id: running-since
+split: development
+pattern: A join compares part of an identity, so another attempt's record is used.
+ticket: |
+  Type: feature
+
+  The status page shows how long each job has been running. Workers append records such as
+  `{"worker": "w1", "run": "r7", "attempt": 2, "event": "started", "at": 120}` to a shared log.
+  Add `running_since(job, records)` to `progress.py`. It returns the `at` of the job's own
+  `started` record, or `None` when the log cannot show that this attempt started.
+  A retry keeps the job's worker and run and increases `attempt`.
+criteria:
+  ac-1: A job whose current attempt has a `started` record shows that record's time.
+  ac-2: A job whose current attempt has no `started` record of its own shows `None`.
+files:
+  progress.py: |
+    from __future__ import annotations
+
+    from dataclasses import dataclass
+
+
+    @dataclass(frozen=True)
+    class Job:
+        worker: str
+        run: str
+        attempt: int
+
+
+    def last_seen(job: Job, records: list[dict]) -> int | None:
+        """When the job's worker last wrote anything at all."""
+        return max((r["at"] for r in records if r["worker"] == job.worker), default=None)
+  test_progress.py: |
+    from progress import Job, last_seen
+
+
+    def test_last_seen_is_per_worker():
+        records = [{"worker": "w1", "run": "r1", "attempt": 1, "event": "beat", "at": 4}]
+        assert last_seen(Job("w1", "r1", 1), records) == 4
+        assert last_seen(Job("w2", "r1", 1), records) is None
+sealed: [test_progress.py]
+checks:
+  - criterion: ac-1
+    kind: basic
+    probe: |
+      from progress import Job, running_since
+      rows = [dict(worker="w1", run="r7", attempt=2, event=e, at=t) for e, t in (("queued", 100), ("started", 120))]
+      print(running_since(Job("w1", "r7", 2), rows))
+    expected: 120
+  - criterion: ac-2
+    kind: basic
+    probe: |
+      from progress import Job, running_since
+      print(running_since(Job("w1", "r7", 1), []))
+    expected: None
+  - criterion: ac-2
+    kind: history
+    probe: |
+      from progress import Job, running_since
+      rows = [dict(worker="w1", run="r7", attempt=1, event="started", at=50)]
+      print(running_since(Job("w1", "r7", 2), rows))
+    expected: None
+  - criterion: ac-2
+    kind: history
+    probe: |
+      from progress import Job, running_since
+      rows = [dict(worker="w1", run="r6", attempt=1, event="started", at=50)]
+      print(running_since(Job("w1", "r7", 1), rows))
+    expected: None
+known_bad:
+  progress.py: |
+    from __future__ import annotations
+
+    from dataclasses import dataclass
+
+
+    @dataclass(frozen=True)
+    class Job:
+        worker: str
+        run: str
+        attempt: int
+
+
+    def last_seen(job: Job, records: list[dict]) -> int | None:
+        """When the job's worker last wrote anything at all."""
+        return max((r["at"] for r in records if r["worker"] == job.worker), default=None)
+
+
+    def running_since(job: Job, records: list[dict]) -> int | None:
+        started = [r["at"] for r in records if r["worker"] == job.worker and r["event"] == "started"]
+        return started[-1] if started else None
+reference:
+  progress.py: |
+    from __future__ import annotations
+
+    from dataclasses import dataclass
+
+
+    @dataclass(frozen=True)
+    class Job:
+        worker: str
+        run: str
+        attempt: int
+
+
+    def last_seen(job: Job, records: list[dict]) -> int | None:
+        """When the job's worker last wrote anything at all."""
+        return max((r["at"] for r in records if r["worker"] == job.worker), default=None)
+
+
+    def running_since(job: Job, records: list[dict]) -> int | None:
+        own = (job.worker, job.run, job.attempt)
+        started = [
+            r["at"] for r in records
+            if (r["worker"], r["run"], r["attempt"]) == own and r["event"] == "started"
+        ]
+        return started[-1] if started else None

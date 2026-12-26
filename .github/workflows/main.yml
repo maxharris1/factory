@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Fetch main for trusted-ref tests on non-main dispatches
@@ -58,6 +58,7 @@ jobs:
           set -euo pipefail
           mapfile -t shard_args < <(python scripts/shard_files.py --shard ${{ matrix.shard }}/${{ strategy.job-total }} --pytest-args)
           printf '%s\n' "${shard_args[@]}" | grep '^--file-shard=' > "$RUNNER_TEMP/file-shards-${{ matrix.shard }}.txt" || true
+          python scripts/prime_test_bytecode.py "${shard_args[@]}"
           pytest -n 4 --dist worksteal --junitxml="$RUNNER_TEMP/junit-${{ matrix.shard }}.xml" -m "not serial and not browser" "${shard_args[@]}"
       - name: Emit per-file timing summary
         if: always()

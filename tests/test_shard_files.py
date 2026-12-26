@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -210,10 +213,6 @@ def test_emit_timings_scales_split_file_shard_duration(tmp_path: Path) -> None:
 
 
 def test_pytest_file_shard_option_partitions_single_file_disjointly(tmp_path: Path) -> None:
-    import os
-    import subprocess
-    import sys
-
     case = tmp_path / "tests"
     case.mkdir()
     (case / "test_big.py").write_text(
@@ -244,3 +243,47 @@ def test_pytest_file_shard_option_partitions_single_file_disjointly(tmp_path: Pa
 
     assert len(collected_big) == 12
     assert len(set(collected_big)) == 12
+
+
+def _collect(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "-p", "tests.shard", *args],
+        cwd=root,
+        env={**os.environ, "PYTHONPATH": str(ROOT)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def test_the_emitted_pytest_args_collect_the_shard_in_one_pass(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    nested = tmp_path / "tests" / "golden"
+    nested.mkdir(parents=True)
+    # Collecting the other shard's file would fail the run.
+    (tmp_path / "tests" / "test_other.py").write_text("raise RuntimeError('collected')\n", encoding="utf-8")
+    for path in (tmp_path / "tests" / "test_a.py", nested / "test_b.py"):
+        path.write_text("def test_one(): pass\n", encoding="utf-8")
+    listed = tmp_path / "files.txt"
+    listed.write_text("tests/golden/test_b.py\ntests/test_a.py\n", encoding="utf-8")
+
+    assert main(["--root", str(tmp_path), "--files-from", str(listed), "--shard", "1/1", "--pytest-args"]) == 0
+    args = capsys.readouterr().out.split()
+    # One path argument: pytest walks `tests/` again for every file argument.
+    assert [arg for arg in args if not arg.startswith("--")] == ["tests"]
+
+    proc = _collect(tmp_path, *args)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert [line for line in proc.stdout.splitlines() if "::" in line] == [
+        "tests/golden/test_b.py::test_one",
+        "tests/test_a.py::test_one",
+    ]
+
+
+def test_only_file_refuses_a_file_that_does_not_exist(tmp_path: Path) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_a.py").write_text("def test_one(): pass\n", encoding="utf-8")
+    proc = _collect(tmp_path, "--only-file=tests/test_a.py", "--only-file=tests/test_gone.py", "tests")
+    assert proc.returncode == pytest.ExitCode.USAGE_ERROR
+    assert "no such file: tests/test_gone.py" in proc.stderr

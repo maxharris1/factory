@@ -34,6 +34,8 @@ def test_every_gate_step_runs_on_the_install_interpreter() -> None:
     assert all(step.startswith('"$ORCH_PYTHON" ') for step in steps), steps
 
 
+# The invariant check alone takes about a minute, so a busy runner goes past the suite's 120 seconds.
+@pytest.mark.timeout(330)
 def test_the_gate_passes_when_path_python3_is_not_the_install_venv(tmp_path: Path) -> None:
     config, _ = load_factory_md(ROOT / "factory.md")
     assert config is not None and config.pre_ready is not None

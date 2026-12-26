@@ -3181,6 +3181,15 @@ ROOT_REFUSALS = {
                      "orch cleanup run: --root: here is the local device"),
     "relative path": (["--backlog", "--root", "pc:old/work"],
                       "orch cleanup run: --root: 'old/work' is not an absolute path"),
+    "a second @ in the login": (["--backlog", "--root", "a@b@pc:/old/work"],
+                                "orch cleanup run: --root: bot user 'a@b' is not a user name"),
+    "a space in the login": (["--backlog", "--root", "bad user@pc:/old/work"],
+                             "orch cleanup run: --root: bot user 'bad user' is not a user name"),
+    "a newline in the login": (["--backlog", "--root", "ops\ninjected@pc:/old/work"],
+                               "orch cleanup run: --root: bot user 'ops\\ninjected' is not a user name"),
+    "a listed work root after a double slash": (
+        ["--backlog", "--root", "pc:/{tmp}/pc/codex-bot/work"],
+        "orch cleanup run: --root: {tmp}/pc/codex-bot/work is a work root pc lists today"),
     "a listed work root": (["--backlog", "--root", "pc:{tmp}/pc/codex-bot/work/"],
                            ("orch cleanup run: --root: {tmp}/pc/codex-bot/work"
                             " is a work root pc lists today")),
@@ -3256,6 +3265,41 @@ def test_the_owner_guard_prunes_old_archives_only_in_a_jobs_kept_this_user_owns(
 
     assert not kept_mine.exists(), "an old archive in this user's jobs-kept is pruned"
     assert kept_theirs.is_dir(), "an old archive in another user's jobs-kept stays"
+
+
+def test_the_owner_guard_does_not_prune_through_a_symlinked_jobs_kept(tmp_path: Path) -> None:
+    other, root = work_root(tmp_path, "other"), work_root(tmp_path, "mine")
+    kept = old_archive(other, "old1")
+    (root / "jobs").mkdir(parents=True)
+    (root / "jobs-kept").symlink_to(other / "jobs-kept")
+
+    job_cleanup.device_step(root, Plan(frozenset(), NOW, False), scan=no_process_holds, owner_guard=True)
+
+    assert kept.is_dir()
+
+
+@pytest.mark.parametrize("step", [job_cleanup.HOLD, job_cleanup.FINISH])
+def test_the_owner_guard_names_only_jobs_the_step_would_look_at(
+    tmp_path: Path, monkeypatch, step: str
+) -> None:
+    root = work_root(tmp_path)
+    jobs = root / "jobs"
+    for name in ("plain1", "aside1.cleanup", "crashed1.gone", "old backup"):
+        (jobs / name).mkdir(parents=True)
+    (jobs / ".DS_Store").touch()
+    (jobs / "done1.brief.md").touch()
+    (jobs / "record1.json").touch()
+    (jobs / "sym1").symlink_to(tmp_path)
+    foreign(monkeypatch, *jobs.iterdir())
+    plan = Plan(frozenset({"done1", "record1"}), NOW, False, step)
+    before = tree(root)
+
+    report = job_cleanup.device_step(root, plan, scan=no_process_holds, owner_guard=True)
+
+    seen = ({"aside1"} if step == job_cleanup.FINISH
+            else {"plain1", "aside1", "crashed1", "record1"})
+    assert report.kept == dict.fromkeys(seen, "not-owner"), report
+    assert report.removed == {} and tree(root) == before
 
 
 OLDER_DEVICE_ORCH = """import argparse, sys

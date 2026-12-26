@@ -46,7 +46,7 @@ def test_activity_requires_a_recorded_stream(tmp_path: Path) -> None:
     _running(snapshot)["telemetry"]["has_stream"] = False
     _, out = _threads(tmp_path, snapshot, SIGNED_IN, actions=[RUN])
     assert next(step["follow"] for step in out["steps"] if "run" in step)["activity"] is None
-    (gone,) = _view(tmp_path / "gone", [["error", 2], RUN])
+    (gone,) = _view(tmp_path / "gone", [["error", 2], ["settle", None], RUN])
     assert gone["activity"] is None
 
 

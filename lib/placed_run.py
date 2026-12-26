@@ -300,6 +300,7 @@ class PlacedRun:
         budget: Budget | None = None,
         secret_env: tuple[str, str] | None = None,
         steer: bool = True,
+        guard: str | None = None,
     ) -> int:
         """Launch the command detached on the device and follow it (#128).
 
@@ -320,6 +321,7 @@ class PlacedRun:
         Without `steer`, it never starts the command under `orch steer-run`
         and the follower rejects the job's steer requests: pass it only when
         `output` applies the run's `orch_steer` budget lines (#4358).
+        `guard` is start_script's.
         """
         assert self.target is not None
         # Factory, Nov 13: the waiter config is shared by every device, so a
@@ -341,6 +343,7 @@ class PlacedRun:
             unset=account_unset(self.owner, self.account_home),
             secret_env=secret_env,
             runner=runner,
+            outbound_guard=guard,
         )
         limits: dict[str, int] = {}
         if budget is not None:

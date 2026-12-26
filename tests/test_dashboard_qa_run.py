@@ -250,7 +250,7 @@ def test_a_reported_run_is_graded_with_scenarios_not_live_rows_and_lanes(tmp_pat
     assert picked["asks"] == [f"/api/qa/runs/{RUN_ID}"]
 
 
-SIGN_IN = {"/api/session": QA_SESSION,
+SIGN_IN = {"/api/session": QA_SESSION, "/api/signout": {"status": 200, "body": {}},
            "/api/signin": {"status": 200, "body": {"user_code": "ABCD-1234",
                                                    "verification_uri": "https://github.com/login/device", "interval": 1}},
            "/api/signin/poll": {"status": 200, "body": {"state": "signed-in", "login": "max", "csrf": "y"}}}

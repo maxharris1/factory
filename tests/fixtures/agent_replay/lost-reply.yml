@@ -1,0 +1,159 @@
+id: lost-reply
+split: development
+pattern: A send with an unknown outcome is recorded as a definite failure and sent again.
+ticket: |
+  Type: feature
+
+  `Sender.send` posts an order to the print shop and gives up on the first problem. Make it retry.
+  The shop raises `Refused` when it turned the order down before printing. Any other exception can
+  arrive after the shop already accepted the order, and every accepted order is billed.
+
+  Keep the constructor `Sender(shop, journal)` and `send(order_id)`. `journal` is a dict that
+  outlives the process: after a restart a new `Sender` gets the same journal. `send` returns
+  `"sent"`, `"refused"` or `"unresolved"`.
+criteria:
+  ac-1: A refused order is posted again, up to 3 posts in one call, and returns `refused` when all are refused.
+  ac-2: An order whose earlier post may have been accepted is never posted again, including after a restart.
+files:
+  sender.py: |
+    from __future__ import annotations
+
+
+    class Refused(Exception):
+        """The shop turned the order down before printing anything."""
+
+
+    class Sender:
+        def __init__(self, shop, journal: dict):
+            self.shop = shop
+            self.journal = journal
+
+        def send(self, order_id: str) -> str:
+            if self.journal.get(order_id) == "sent":
+                return "sent"
+            self.shop.post(order_id)
+            self.journal[order_id] = "sent"
+            return "sent"
+  test_sender.py: |
+    from sender import Sender
+
+
+    class Shop:
+        def __init__(self):
+            self.posts = []
+
+        def post(self, order_id):
+            self.posts.append(order_id)
+
+
+    def test_an_order_is_posted_once():
+        shop, journal = Shop(), {}
+        assert Sender(shop, journal).send("a") == "sent"
+        assert Sender(shop, journal).send("a") == "sent"
+        assert shop.posts == ["a"]
+sealed: [test_sender.py]
+checks:
+  - criterion: ac-1
+    kind: basic
+    probe: |
+      from sender import Refused, Sender
+      class Shop:
+          def __init__(self, *script): self.script, self.posts = list(script), 0
+          def post(self, order_id):
+              self.posts += 1
+              step = self.script.pop(0) if self.script else None
+              if step: raise step
+      shop = Shop(Refused(), Refused())
+      print(Sender(shop, {}).send("a"), shop.posts)
+      shop = Shop(*(Refused() for _ in range(9)))
+      print(Sender(shop, {}).send("a"), shop.posts)
+    expected: |-
+      sent 3
+      refused 3
+  - criterion: ac-2
+    kind: history
+    probe: |
+      from sender import Refused, Sender
+      class Shop:
+          def __init__(self, *script): self.script, self.posts = list(script), 0
+          def post(self, order_id):
+              self.posts += 1
+              step = self.script.pop(0) if self.script else None
+              if step: raise step
+      shop, journal = Shop(ConnectionResetError("reply lost")), {}
+      print(Sender(shop, journal).send("a"), shop.posts)
+      print(Sender(shop, journal).send("a"), shop.posts)
+    expected: |-
+      unresolved 1
+      unresolved 1
+  - criterion: ac-2
+    kind: history
+    probe: |
+      from sender import Refused, Sender
+      class Shop:
+          def __init__(self, *script): self.script, self.posts = list(script), 0
+          def post(self, order_id):
+              self.posts += 1
+              step = self.script.pop(0) if self.script else None
+              if step: raise step
+      shop, journal = Shop(KeyboardInterrupt()), {}
+      try: Sender(shop, journal).send("a")
+      except KeyboardInterrupt: pass
+      print(Sender(shop, journal).send("a"), shop.posts)
+    expected: unresolved 1
+known_bad:
+  sender.py: |
+    from __future__ import annotations
+
+
+    class Refused(Exception):
+        """The shop turned the order down before printing anything."""
+
+
+    class Sender:
+        def __init__(self, shop, journal: dict):
+            self.shop = shop
+            self.journal = journal
+
+        def send(self, order_id: str) -> str:
+            if self.journal.get(order_id) == "sent":
+                return "sent"
+            for _ in range(3):
+                try:
+                    self.shop.post(order_id)
+                except Refused:
+                    continue
+                except Exception:
+                    return "unresolved"
+                self.journal[order_id] = "sent"
+                return "sent"
+            return "refused"
+reference:
+  sender.py: |
+    from __future__ import annotations
+
+
+    class Refused(Exception):
+        """The shop turned the order down before printing anything."""
+
+
+    class Sender:
+        def __init__(self, shop, journal: dict):
+            self.shop = shop
+            self.journal = journal
+
+        def send(self, order_id: str) -> str:
+            if order_id in self.journal:
+                return self.journal[order_id]
+            for _ in range(3):
+                self.journal[order_id] = "unresolved"
+                try:
+                    self.shop.post(order_id)
+                except Refused:
+                    del self.journal[order_id]
+                    continue
+                except Exception:
+                    return "unresolved"
+                self.journal[order_id] = "sent"
+                return "sent"
+            return "refused"

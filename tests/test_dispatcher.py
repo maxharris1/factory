@@ -8,6 +8,7 @@ import subprocess
 import uuid
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock
 from urllib.parse import quote
 
 import pytest
@@ -2592,6 +2593,28 @@ def stuck_wakes(queue: SQLiteJobQueue) -> dict[tuple[str, str], sqlite3.Row]:
             "SELECT * FROM jobs WHERE action = 'stuck'"
         ).fetchall()
     return {(row["repo"], row["ticket_id"]): row for row in rows}
+
+
+def test_a_poll_opens_no_more_connections_for_more_tickets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[int] = []
+    for count in (1, 12):
+        (tmp_path / str(count)).mkdir()
+        dispatcher, queue = setup(tmp_path / str(count))
+        tickets = [
+            ticket(comment(f"go-{n}", GO.format(state="building"), author="grok-login"), ticket_id=str(n))
+            for n in range(count)
+        ]
+        source = CycleSource(*tickets)
+        source.github = tuple(tickets)
+        dispatcher.poll_once(source)
+        opens = Mock(wraps=queue._open)
+        monkeypatch.setattr(queue, "_open", opens)
+        dispatcher.poll_once(source)
+        assert len(source.last_refs) == count
+        opened.append(opens.call_count)
+    assert opened[0] == opened[1] < 5
 
 
 def test_stuck_row_with_null_timeout_and_source_wakes_with_defaults(
@@ -9071,14 +9094,20 @@ def test_failed_rerouted_review_waits_for_t6_instead_of_rejecting(
     snapshot = reroute_ticket(REROUTE_READY, posted)
 
     dispatcher.process(snapshot)
+    if verdict == "APPROVE":
+        # Only the review job's own `done` can approve; T6 reviews again.
+        assert outcome_or_none(queue, "verdict-codex") == "rejected-approve-author"
+        dispatcher.reconcile_jobs()
+        dispatcher.process(snapshot)
+        assert actions.merges == []
+        assert [row["state"] for row in jobs_of(queue, "review")] == ["failed", "queued"]
+        return
     assert outcome_or_none(queue, "verdict-codex") is None
     dispatcher.reconcile_jobs()
     dispatcher.process(snapshot)
 
     assert not str(outcome_or_none(queue, "verdict-codex")).startswith("rejected-")
     assert [row["state"] for row in jobs_of(queue, "review")] == ["done"]
-    if verdict == "APPROVE":
-        assert len(actions.merges) == 1
 
 
 def cursor_review_pool() -> FactoryConfig:

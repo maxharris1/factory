@@ -172,6 +172,7 @@ from lib.github_app_token import TOKEN_VARIABLES
 from lib.handoff_marker import MARKER_LINE_LIMIT, MARKER_PREFIX, MARKER_SEARCH_LINES, RUNNER_LOG_PREFIX
 from lib.harness_env import CPU_CAP, NEVER_INDEX, shared_cache_sh
 from lib.oom import raise_sh
+from lib.outbound import GUARD_MARK
 from lib.ssh_mux import Multiplexer
 
 SSH_BINARY = "ssh"
@@ -271,6 +272,7 @@ _SHA = re.compile(r"^[0-9a-f]{7,64}$")
 _BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
 _REPO_PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}")
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+_USER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 _TAG = re.compile(r"^[0-9a-f]{32}$")
 CGROUP_ROOT = "/sys/fs/cgroup"
 WRAPPER_KILL_ROUNDS = 30
@@ -603,7 +605,7 @@ class RemoteTarget:
             raise RemoteError("worker tag is not 32 lowercase hex digits")
         if not self.alias or self.alias.startswith("-") or "@" in self.alias:
             raise RemoteError(f"ssh alias {self.alias!r} is not a bare Host alias")
-        if not self.user or self.user.startswith("-"):
+        if not _USER.fullmatch(self.user):
             raise RemoteError(f"bot user {self.user!r} is not a user name")
         if not self.workdir_root.startswith("/"):
             raise RemoteError("workdir_root must be absolute")
@@ -678,6 +680,18 @@ def _cap_cpus(tag: str, cap: int) -> str:
     )
 
 
+def _guard_sh(guard: str) -> str:
+    folder = shlex.quote(guard)
+    return (
+        f"if ! [ -e {folder}/{GUARD_MARK} ]; then echo 'orch: outbound guard: not on this device' >&2; "
+        "elif ! python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; then "
+        "echo 'orch: outbound guard: no python3 to run it' >&2; "
+        f"else PATH={folder}:$PATH; export PATH; "
+        f"[ ! -e .git ] || {folder}/install-hook . || "
+        "echo 'orch: outbound guard: no pre-push hook in the checkout' >&2; fi; "
+    )
+
+
 def start_script(
     target: RemoteTarget,
     command: Sequence[str],
@@ -692,6 +706,7 @@ def start_script(
     cpu_cap: int = CPU_CAP,
     secret_env: tuple[str, str] | None = None,
     runner: Sequence[str] = (),
+    outbound_guard: str | None = None,
 ) -> str:
     """The remote script that runs command as the job's tagged worker.
 
@@ -703,14 +718,20 @@ def start_script(
     With report_env, the start first prints the WORKER_ENV_MARK line, or
     writes it to env_file (mode 600) when one is given. Each name in unset
     is dropped after the profile, as TOKEN_VARIABLES are; one the profile
-    cannot drop refuses the start. TMPDIR, TMP and TEMP name this start's
-    own mode 700 temp_dir, made before the harness runs, whatever env says.
+    cannot drop refuses the start. secret_env is a variable and the device
+    file whose first line it is loaded from, before the report, so the
+    report names the value the harness gets and the box can scrub it.
+    TMPDIR, TMP and TEMP name this start's own mode 700 temp_dir, made
+    before the harness runs, whatever env says.
     On Linux (#1222) the start pins itself to cpu_cap CPUs before it execs,
     so the harness and its descendants inherit the pin; where it cannot, one
     line on stderr says so.
     A runner's words, when given, go before the command at exec; its program
     must be found too before the start is recorded as launched. The runner
     alone gets the login HOME, from before env applied, in LOGIN_HOME_ENV.
+    outbound_guard names the deployed checkout's bin/guard: it goes first on PATH and its
+    hook into the job's checkout (lib/outbound.py). A start that finds none there
+    says so on stderr and runs without.
     """
     tag = target.require_tag()
     if not command:
@@ -755,11 +776,11 @@ def start_script(
             raise RemoteError(f"cannot bind secret environment name {sec_var!r}")
         secret_load = (
             f'if [ -s {shlex.quote(sec_path)} ]; then '
-            f'IFS= read -r {sec_var} < {shlex.quote(sec_path)} || exit {START_REFUSED}; '
+            f'{{ IFS= read -r {sec_var} < {shlex.quote(sec_path)} || [ -n "${sec_var}" ]; }} || exit {START_REFUSED}; '
             f'export {sec_var}; fi; '
         )
-        never_report = (*dropped, sec_var)
         dropped_exec = tuple(name for name in dropped if name != sec_var)
+        never_report = dropped_exec
     else:
         secret_load = ""
         never_report = dropped if unset else ()
@@ -771,14 +792,15 @@ def start_script(
         + f"unset {' '.join(dropped)} || exit {START_REFUSED}; "
         + f'export "${{@:1:{count}}}" || exit {START_REFUSED}; '
         + shared_cache_sh()
+        + ("" if outbound_guard is None else _guard_sh(outbound_guard))
         + f'mkdir -m 700 -p -- "${{TMPDIR%/*}}" "$TMPDIR" || exit {START_REFUSED}; '
         + f'set -- "${{@:{count + 1}}}" "${{@:1:{count}}}"; '
         + (_GUARD_DIRS if guarded_dirs else "")
         + found.format("$1")
         + (found.format(f"${{@:$#-{tail - 1}:1}}") if runner else "")
         + f"echo {tag} > {shlex.quote(launch_record(target))} || exit {START_REFUSED}; "
-        + (_report_env(env_file, never_report) if report_env else "")
         + secret_load
+        + (_report_env(env_file, never_report) if report_env else "")
         + "exec /usr/bin/env "
         + "".join(f"-u {name} " for name in dropped_exec)
         + f'"${{@: -{count}}}" '

@@ -26,6 +26,7 @@ from lib.queue import (
     PRE_READY_PASSED,
 )
 from lib.redact_output import redact_output
+from lib.worktrees import NO_CLONE_HOOKS, WorktreeError, clean_settings
 
 if TYPE_CHECKING:
     from lib.orch_yml import Approvals
@@ -174,16 +175,28 @@ def _head_check_cpus() -> Iterator[None]:
 
 
 @contextmanager
-def committed_checkout(worktree: Path, head: str) -> Iterator[Path]:
+def committed_checkout(worktree: Path, head: str, *, factory_made: bool = False) -> Iterator[Path]:
     """A throwaway detached worktree of head made from the job's worktree, so
-    a check sees the committed source and nothing the builder left uncommitted."""
+    a check sees the committed source and nothing the builder left uncommitted.
+    The settings of a factory_made worktree are cleaned first."""
     with tempfile.TemporaryDirectory(prefix="orch-checkout-") as scratch:
         path = Path(scratch) / "checkout"
-        _git(worktree, "worktree", "add", "--detach", "--quiet", str(path), head)
+        if not factory_made or _settings_cleaned(worktree):
+            _git(worktree, "worktree", "add", "--detach", "--quiet", str(path), head)
         try:
             yield path
         finally:
-            _git(worktree, "worktree", "remove", "--force", str(path))
+            if not factory_made or _settings_cleaned(worktree):
+                _git(worktree, "worktree", "remove", "--force", str(path))
+
+
+def _settings_cleaned(worktree: Path) -> bool:
+    """False when the settings cannot be cleaned; run then finds no checkout at head."""
+    try:
+        clean_settings(worktree)
+    except WorktreeError:
+        return False
+    return True
 
 
 def first_failure(
@@ -230,7 +243,8 @@ def _kill_group(pid: int) -> None:
 def _git(cwd: Path, *args: str) -> str | None:
     try:
         done = subprocess.run(
-            ["git", *args], cwd=cwd, capture_output=True, text=True, timeout=30, check=False
+            ["git", *NO_CLONE_HOOKS, *args],
+            cwd=cwd, capture_output=True, text=True, timeout=30, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None

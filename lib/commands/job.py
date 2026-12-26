@@ -38,6 +38,7 @@ from lib.handoff_check import (
     gh_reader,
     problems as handoff_problems,
     ready_at,
+    turned_down,
 )
 from lib.pre_ready import (
     ContextUnavailable,
@@ -173,6 +174,7 @@ def _check_handoff(
             if row is None or row["state"] != "running":
                 return None
             job = job_from_row(row, connection)
+            rejected = turned_down(connection, job, args.handoff)
         config_path = args.orch if args.orch is not None else ROOT / "orch.yml"
         config, findings = load_orch_yml(config_path, allow_placeholders=True)
         errors = [item.message for item in findings if item.severity == "error"]
@@ -181,6 +183,8 @@ def _check_handoff(
         expected = expected_for(job, args.bot)
         read = gh_reader()
         found = handoff_problems(expected, args.handoff, read, config.trusted_logins)
+        if rejected is not None:
+            found.append(rejected)
         event, checked = SUBMITTED_INVALID, None
         if not found:
             failed = _head_check_failure(queue, args, proof, config, expected, read)
@@ -254,8 +258,8 @@ def _head_check_failure(
     checks = checks_for(waiter.GhContextSource(config), expected.repo, ready.base)
     if not checks:
         return None
-    worktree = Path(os.environ.get("ORCH_JOB_WORKTREE") or os.getcwd())
-    with committed_checkout(worktree, ready.head) as checkout:
+    made = os.environ.get("ORCH_JOB_WORKTREE")
+    with committed_checkout(Path(made or os.getcwd()), ready.head, factory_made=bool(made)) as checkout:
         return first_failure(
             checks,
             checkout,

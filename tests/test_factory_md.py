@@ -30,6 +30,7 @@ from lib.factory_md import (
     validate_qa_prerequisites,
 )
 from lib.schema import AUT0_REPO, HARNESSES
+from tests.cli_support import run_orch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -723,13 +724,7 @@ def test_pre_ready_refuses_bad_values(tmp_path: Path, value: object, message: st
 
 def test_check_config_refuses_a_pre_ready_timeout_over_900(tmp_path: Path) -> None:
     path = write_factory(tmp_path, with_pre_ready({"command": "make", "timeout_seconds": 901}))
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "bin" / "orch"), "check-config", "--factory", str(path)],
-        capture_output=True,
-        text=True,
-        cwd=ROOT,
-        check=False,
-    )
+    result = run_orch(["check-config", "--factory", str(path)])
 
     assert result.returncode != 0
     assert "review.pre_ready.timeout_seconds must be an integer from 1 to 900" in (
@@ -846,13 +841,7 @@ def test_check_config_refuses_a_zero_plan_line(tmp_path: Path) -> None:
     data = copy.deepcopy(VALID)
     data["plan"] = {"max_lines": 0}
     path = write_factory(tmp_path, data)
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "bin/orch"), "check-config", "--factory", str(path)],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=ROOT,
-    )
+    result = run_orch(["check-config", "--factory", str(path)])
     assert result.returncode != 0
     assert "plan.max_lines must be a positive integer" in result.stdout + result.stderr
 
@@ -1087,14 +1076,7 @@ def test_unknown_ci_keys_are_errors_when_strict_and_warnings_when_lenient(
 def test_check_config_refuses_an_empty_ci_branch_list(tmp_path: Path) -> None:
     data = copy.deepcopy(VALID)
     data["ci"] = {"branches": []}
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "bin/orch"), "check-config", "--factory",
-         str(write_factory(tmp_path, data))],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=ROOT,
-    )
+    result = run_orch(["check-config", "--factory", str(write_factory(tmp_path, data))])
     assert result.returncode != 0
     assert "ci.branches must be a non-empty list" in result.stdout + result.stderr
 
@@ -1123,14 +1105,7 @@ def test_check_config_reads_ci_required_checks(
     data = copy.deepcopy(VALID)
     if ci is not None:
         data["ci"] = ci
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "bin/orch"), "check-config", "--allow-placeholders",
-         "--factory", str(write_factory(tmp_path, data))],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=ROOT,
-    )
+    result = run_orch(["check-config", "--allow-placeholders", "--factory", str(write_factory(tmp_path, data))])
     output = result.stdout + result.stderr
     if message is None:
         assert result.returncode == 0, output
@@ -1595,13 +1570,7 @@ def test_bad_qa_block_is_refused(tmp_path: Path, changes: dict, message: str) ->
 
 def test_check_config_refuses_a_bad_qa_block(tmp_path: Path) -> None:
     path = write_factory(tmp_path, with_qa({**MIN_QA, "lanes": 4}))
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "bin/orch"), "check-config", "--factory", str(path)],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=ROOT,
-    )
+    result = run_orch(["check-config", "--factory", str(path)])
     assert result.returncode != 0
     assert "qa.lanes must be an integer from 1 to 3" in result.stdout + result.stderr
 
@@ -2057,12 +2026,7 @@ def test_stop_on_refuses_anything_else(value: object) -> None:
 def test_check_config_refuses_an_unknown_stop_on(tmp_path: Path) -> None:
     path = tmp_path / "factory.md"
     path.write_text(_stop_on("always"), encoding="utf-8")
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "bin/orch"), "check-config", "--factory", str(path)],
-        capture_output=True,
-        text=True,
-        cwd=ROOT,
-    )
+    result = run_orch(["check-config", "--factory", str(path)])
     assert result.returncode != 0
     assert STOP_ON_MESSAGE in result.stdout + result.stderr
 
@@ -2119,13 +2083,7 @@ def test_a_lenient_read_of_a_bad_rule_engine_warns_and_stays_off() -> None:
 def test_check_config_refuses_a_bad_rule_engine(tmp_path: Path) -> None:
     path = tmp_path / "factory.md"
     path.write_text(factory_text("rule_engine: maybe\n"), encoding="utf-8")
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "bin" / "orch"), "check-config", "--factory", str(path)],
-        capture_output=True,
-        text=True,
-        cwd=ROOT,
-        check=False,
-    )
+    result = run_orch(["check-config", "--factory", str(path)])
 
     assert result.returncode != 0
     assert "rule_engine must be on or off" in result.stdout + result.stderr
@@ -2301,13 +2259,7 @@ def test_ci_local_gate_refuses_bad_shapes(tmp_path: Path, value: object, message
 @pytest.mark.parametrize(("value", "message"), BAD_LOCAL_GATES)
 def test_check_config_refuses_a_bad_ci_local_gate(tmp_path: Path, value: object, message: str) -> None:
     path = write_factory(tmp_path, with_local_gate(value))
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "bin/orch"), "check-config", "--factory", str(path)],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=ROOT,
-    )
+    result = run_orch(["check-config", "--factory", str(path)])
 
     assert result.returncode != 0
     assert message in result.stdout + result.stderr

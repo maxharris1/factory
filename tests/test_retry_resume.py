@@ -614,6 +614,31 @@ def test_a_dead_reviewer_with_tagged_leftovers_settles_from_its_posted_verdict(
 
 
 @pytest.mark.job_bound
+@pytest.mark.parametrize("refused", [False, True], ids=["unfinished", "refused"])
+def test_a_dead_reviewer_with_tagged_leftovers_frees_its_slot_after_an_approve(
+    tmp_path: Path, refused: bool
+) -> None:
+    b = Board(tmp_path)
+    p, pool, transport, review = _review_running_with_leftovers(b, tmp_path)
+    approve = b.approve(p)
+    if refused:
+        b.queue.record_invalid_handoff(
+            review.id, owner="codex", comment_id=approve, detail="wrong round"
+        )
+    b.poll()
+
+    assert _job_state(b, review.id) == "failed"
+    assert pool.placement(review.id) is None
+    assert _orphans(b) == [(review.id, "pc")]
+
+    b.poll()
+
+    assert [row["state"] for row in b.jobs("review")] == ["failed", "queued"]
+    assert _stops(transport) >= 1
+    assert b.actions.merges == []
+
+
+@pytest.mark.job_bound
 def test_a_dead_runner_with_tagged_leftovers_and_no_handoff_stays_running(
     tmp_path: Path,
 ) -> None:

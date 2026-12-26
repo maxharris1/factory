@@ -3,8 +3,9 @@
 #
 #   dashboard-http-service.sh install   copy the app and unit, write the
 #                                       BindPaths drop-in, move 8090 from
-#                                       factory-dashboard.service to the HTTP
-#                                       unit; revert if it does not go live
+#                                       factory-dashboard.service, if it is
+#                                       installed, to the HTTP unit; revert if
+#                                       it does not go live
 #   dashboard-http-service.sh status    is factory-dashboard-http.py the live
 #                                       8090 server
 #   dashboard-http-service.sh verify    check liveness, installed release and
@@ -262,6 +263,14 @@ live_reason() {
     read -r product _ <<<"$header" || true
     [[ "${product:-}" == factory-dashboard ]] ||
         echo "${addr} answers Server: ${header:-(none)}, not factory-dashboard"
+}
+
+# Whether systemd has a file for the unit in any of its directories.
+unit_known() {
+    local enabled
+    [[ ! -e "${UNIT_DIR}/$1" ]] || return 0
+    enabled="$("$SYSTEMCTL" is-enabled "$1" 2>/dev/null || true)"
+    [[ -n "$enabled" && "$enabled" != not-found ]]
 }
 
 wait_live() {
@@ -1110,7 +1119,7 @@ direct_binds() {
 }
 
 install_service() {
-    local conf dashboard_dir signin_relay drop_in tmp reason
+    local conf dashboard_dir signin_relay drop_in tmp reason static=
     conf="$(paths_conf)" || return
     dashboard_dir="$(env_value DASHBOARD_DIR)"
     signin_relay="$(env_value DASHBOARD_SIGNIN_RELAY)"
@@ -1134,10 +1143,15 @@ install_service() {
     chmod 0644 "$tmp"
     mv -f "$tmp" "${drop_in}/paths.conf"
 
-    say "moving 8090 from ${STATIC_UNIT} to ${HTTP_UNIT}"
+    if unit_known "$STATIC_UNIT"; then
+        static=1
+        say "moving 8090 from ${STATIC_UNIT} to ${HTTP_UNIT}"
+    else
+        say "starting ${HTTP_UNIT} on 8090; ${STATIC_UNIT} is not installed"
+    fi
     if ! "$SYSTEMCTL" daemon-reload; then
         reason="systemctl daemon-reload failed"
-    elif ! "$SYSTEMCTL" disable "$STATIC_UNIT"; then
+    elif [[ -n "$static" ]] && ! "$SYSTEMCTL" disable "$STATIC_UNIT"; then
         reason="systemctl disable ${STATIC_UNIT} failed"
     elif ! "$SYSTEMCTL" enable "$HTTP_UNIT"; then
         reason="systemctl enable ${HTTP_UNIT} failed"
@@ -1151,10 +1165,15 @@ install_service() {
         status
         return
     fi
-    say "cutover failed: ${reason}; reverting to ${STATIC_UNIT}" >&2
+    if [[ -n "$static" ]]; then
+        say "cutover failed: ${reason}; reverting to ${STATIC_UNIT}" >&2
+    else
+        say "install failed: ${reason}; stopping ${HTTP_UNIT}, so nothing serves 8090" >&2
+    fi
     "$SYSTEMCTL" disable --now "$HTTP_UNIT" || true
-    "$SYSTEMCTL" enable --now "$STATIC_UNIT" ||
+    if [[ -n "$static" ]] && ! "$SYSTEMCTL" enable --now "$STATIC_UNIT"; then
         say "systemctl enable --now ${STATIC_UNIT} failed; 8090 may be down" >&2
+    fi
     if command -v journalctl >/dev/null; then
         journalctl -u "$HTTP_UNIT" -n 50 --no-pager >&2 || true
     fi

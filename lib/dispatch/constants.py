@@ -32,6 +32,7 @@ OWN_CLOSE_SETTLE_SECONDS = 60.0
 CI_INFRA_WAIT_SECONDS = 1800.0
 CI_STALE_SECONDS = 7200.0
 CI_STALE_REASON = "ci-stale"
+REVIEW_HELD_SECONDS = 21600.0
 STACK_PARENT_CLOSED = "stack-parent-closed"
 CI_INFRA_BLOCKED_REASON = "ci-infra-blocked"
 # #615: how long a ready on a CI base waits with no check run and no commit
@@ -173,6 +174,10 @@ APPROVE_REJECTION_NOTES = {
     "rejected-approve-ac-unmet": (
         "verdict=APPROVE with ac=unmet; the review is given back so the reviewer"
         " can post verdict=REVISE with ac=unmet"
+    ),
+    "rejected-approve-writer": (
+        "the approving harness started writing this ticket before it reviewed it, so its"
+        " approval does not count; the review goes to a harness that has not"
     ),
     "rejected-approve-open-blocking": (
         "verdict=APPROVE lists an open [blocking] item; the review is given back"

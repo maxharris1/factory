@@ -83,7 +83,7 @@ def test_main_workflow_coalesces_pushes_and_runs_full_sharded_suite() -> None:
     jobs = workflow["jobs"]
     assert set(jobs) == {"test", "checks"}
     test = jobs["test"]
-    assert test["strategy"]["matrix"]["shard"] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert test["strategy"]["matrix"]["shard"] == list(range(1, 13))
     assert any(
         "scripts/shard_files.py --shard ${{ matrix.shard }}/${{ strategy.job-total }}" in step.get("run", "")
         and "--dist worksteal" in step.get("run", "")

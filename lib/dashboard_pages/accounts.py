@@ -5,7 +5,7 @@ import math
 from datetime import datetime, timezone
 from typing import NamedTuple
 
-from lib import dashboard_accounts, heal
+from lib import dashboard_accounts, harnesses, heal
 from lib.dashboard_pages import report
 from lib.dashboard_pages.common import _chip, _e, _panel, _span, duration, px_strip
 from lib.dashboard_pages.machine import _plural, _reach, head
@@ -58,6 +58,12 @@ WINDOW_NAMES = {"five_hour": "5-hour", "seven_day": "7-day"}
 SIGNIN_HARNESSES = ("claude", "codex", "cursor", "gemini")
 SIGNIN_REMIND = "Paste a code only from a sign-in you just started here. Never paste a code someone sent you."
 
+# The page shows exactly the links the drivers extract, which the server checks too.
+SIGNIN_URLS = {
+    name: f"^(?:{spec.url_pattern})$"
+    for name in SIGNIN_HARNESSES if (spec := harnesses.signin_spec_for(name)) is not None
+}
+
 ACCOUNTS_CONFIG = {
     "selfHeal": SELF_HEAL,
     "note": ACCOUNTS_NOTE,
@@ -69,6 +75,7 @@ ACCOUNTS_CONFIG = {
     "signStates": SIGN_STATES,
     "needsSignIn": NEEDS_SIGN_IN,
     "signinHarnesses": SIGNIN_HARNESSES,
+    "signinUrls": SIGNIN_URLS,
     "signinRemind": SIGNIN_REMIND,
     "callbackRemind": CALLBACK_REMIND,
     "secretHint": SECRET_HINT,
@@ -352,7 +359,7 @@ CSS = read_asset("css/accounts.css")
 SCRIPT = (
     read_asset("js/accounts.js").replace(
         "__MC_ACCOUNTS__",
-        json.dumps(ACCOUNTS_CONFIG, separators=(",", ":")).replace("<", "\\u003c"),
+        json.dumps(ACCOUNTS_CONFIG, separators=(",", ":")).replace("<", "\\u003c").replace("/", "\\/"),
     )
     + read_asset("js/routing_mix.js").replace(
         "__MC_ROUTING__",
