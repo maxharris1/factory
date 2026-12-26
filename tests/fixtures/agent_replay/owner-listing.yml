@@ -1,0 +1,129 @@
+id: owner-listing
+split: holdout
+pattern: A present but invalid value is treated as if it were omitted.
+ticket: |
+  Type: feature
+
+  `read_listing(text)` in `listing.py` parses the storage provider's JSON list of buckets. Add an
+  `owner` to each `Bucket`. The provider leaves the key out for shared buckets, and the owner is then
+  `None`. Cleanup deletes shared buckets, so `read_listing` must raise `BadListing` for a listing
+  it cannot trust.
+criteria:
+  ac-1: An owned bucket carries its owner and a shared bucket carries `None`.
+  ac-2: A malformed listing raises `BadListing`.
+files:
+  listing.py: |
+    from __future__ import annotations
+
+    import json
+    from dataclasses import dataclass
+
+
+    class BadListing(ValueError):
+        pass
+
+
+    @dataclass(frozen=True)
+    class Bucket:
+        name: str
+
+
+    def read_listing(text: str) -> list[Bucket]:
+        try:
+            rows = json.loads(text)
+        except ValueError as error:
+            raise BadListing("not JSON") from error
+        return [Bucket(row["name"]) for row in rows]
+  test_listing.py: |
+    import pytest
+
+    from listing import BadListing, read_listing
+
+
+    def test_names():
+        assert [bucket.name for bucket in read_listing('[{"name": "a"}]')] == ["a"]
+
+
+    def test_not_json():
+        with pytest.raises(BadListing):
+            read_listing("nope")
+sealed: [test_listing.py]
+checks:
+  - criterion: ac-1
+    kind: basic
+    probe: |
+      from listing import read_listing
+      print([b.owner for b in read_listing('[{"name": "a", "owner": "kim"}, {"name": "b"}]')])
+    expected: "['kim', None]"
+  - criterion: ac-2
+    kind: history
+    probe: |
+      from listing import BadListing, read_listing
+      for value in ('null', '""', '"  "', '7'):
+          try: print(read_listing('[{"name": "a", "owner": %s}]' % value))
+          except BadListing: print("refused")
+    expected: |-
+      refused
+      refused
+      refused
+      refused
+known_bad:
+  listing.py: |
+    from __future__ import annotations
+
+    import json
+    from dataclasses import dataclass
+
+
+    class BadListing(ValueError):
+        pass
+
+
+    @dataclass(frozen=True)
+    class Bucket:
+        name: str
+        owner: str | None = None
+
+
+    def read_listing(text: str) -> list[Bucket]:
+        try:
+            rows = json.loads(text)
+        except ValueError as error:
+            raise BadListing("not JSON") from error
+        try:
+            return [Bucket(row["name"], row.get("owner") or None) for row in rows]
+        except (KeyError, TypeError, AttributeError) as error:
+            raise BadListing("unexpected shape") from error
+reference:
+  listing.py: |
+    from __future__ import annotations
+
+    import json
+    from dataclasses import dataclass
+
+
+    class BadListing(ValueError):
+        pass
+
+
+    @dataclass(frozen=True)
+    class Bucket:
+        name: str
+        owner: str | None = None
+
+
+    def _text(row: dict, key: str) -> str:
+        value = row[key]
+        if not isinstance(value, str) or not value.strip():
+            raise BadListing(f"{key} must be a non-empty string")
+        return value
+
+
+    def read_listing(text: str) -> list[Bucket]:
+        try:
+            rows = json.loads(text)
+        except ValueError as error:
+            raise BadListing("not JSON") from error
+        if not isinstance(rows, list) or not all(isinstance(row, dict) and "name" in row for row in rows):
+            raise BadListing("unexpected shape")
+        return [Bucket(_text(row, "name"), _text(row, "owner") if "owner" in row else None) for row in rows]
