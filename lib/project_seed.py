@@ -16,13 +16,14 @@ from lib.knowledge_claims import (
     ClaimScope,
     ClaimSource,
     ClaimState,
+    DuplicateClaimError,
     EvidenceKind,
     KnowledgeClaim,
     KnowledgeClaimError,
     WithheldReason,
     claim_id,
 )
-from lib.knowledge_store import KnowledgeStore
+from lib.knowledge_store import KnowledgeStore, claim_fingerprint
 from lib.markdown_fences import non_fenced_lines
 from lib.project_identity import ProjectId, ProjectIdentityError, normalize_repo
 from lib.project_manifest import MANIFEST_VERSION, ProjectManifest, TrustedSettings, recheck_manifest
@@ -306,12 +307,22 @@ def seed_project(
     if conflicts:
         raise SeedConflictError(conflicts)
 
-    recorded: list[ClaimId] = []
+    # store.record commits claim by claim, so refuse a changed claim before the first write.
+    pending: list[KnowledgeClaim] = []
     skipped: list[ClaimId] = []
     for claim in claims:
         prior = existing.get(claim.claim_id)
-        if prior is not None and replace(prior, state=ClaimState.ACTIVE, superseded_by=None) == claim:
-            skipped.append(claim.claim_id)
+        if prior is None:
+            pending.append(claim)
             continue
+        original = replace(prior, state=ClaimState.ACTIVE, superseded_by=None)
+        if claim_fingerprint(original) != claim_fingerprint(claim):
+            raise DuplicateClaimError(
+                f"claim_id {claim.claim_id!r} already exists with a different fingerprint"
+            )
+        skipped.append(claim.claim_id)
+
+    recorded: list[ClaimId] = []
+    for claim in pending:
         (recorded if store.record(claim) else skipped).append(claim.claim_id)
     return SeedResult(plan.project_id, tuple(recorded), tuple(skipped))

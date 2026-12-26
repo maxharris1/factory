@@ -483,8 +483,10 @@ restore-db [--db PATH] [--backup PATH]
   whole number. backup-db takes one by hand.
   restore-db restores a missing database from the backup after an
   integrity check: exit 0 restored, 3 no backup, 1 when the database
-  already exists or the backup is bad. deploy/poller-service.sh start and
-  ensure run it when the database is missing.
+  already exists or the backup is bad. A -wal, -shm or -journal the missing
+  database left behind is renamed to <name>.stale-<ns> (deleted when empty),
+  so SQLite cannot replay it over the backup. deploy/poller-service.sh start
+  and ensure run it when the database is missing.
 
 move-db drained --db PATH
 move-db manifest --db PATH --out PATH --source-host HOST --to HOST

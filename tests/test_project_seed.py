@@ -261,6 +261,20 @@ def test_repeat_rejects_same_id_with_different_provenance(store, record):
         seed_project(store, record, replace(approval, approved_at=WHEN + timedelta(days=1)), TRUSTED)
 
 
+@pytest.mark.parametrize("change", ["amended-record", "later-approval"])
+def test_changed_provenance_writes_nothing(store, record, change):
+    seed_project(store, record, approve(record), TRUSTED)
+    amended = replace(record, record_text=TEXT.replace("Members vote monthly.", "Members vote biweekly."))
+    approval = approve(amended)
+    if change == "later-approval":
+        amended = record
+        approval = replace(approve(record), approved_at=WHEN + timedelta(days=1))
+    rows = store.all_claims()
+    with pytest.raises(DuplicateClaimError):
+        seed_project(store, amended, approval, TRUSTED)
+    assert store.all_claims() == rows
+
+
 def test_provisional_observations_stay_separate(store, record):
     text = TEXT.replace("Users:", "behavior: Voting is weekly.\nUsers:")
     record = replace(record, record_text=text + "behavior: Ties currently fail.\n")
