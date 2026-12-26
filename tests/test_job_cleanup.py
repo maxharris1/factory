@@ -3668,7 +3668,9 @@ def test_a_pass_that_archives_a_job_leaves_the_bots_newest_fifteen(tmp_path: Pat
     root = work_root(tmp_path)
     ids = [f"a{n:02d}" for n in range(16)]
     recent_archives(root, ids[:15])
-    job_folder(root, ids[15])
+    folder = job_folder(root, ids[15])
+    for new_file in ("top-file", "repo/README"):  # an archive with a job's new files is not one of the 15
+        (folder / new_file).unlink()
     db = database(tmp_path, [(job_id, "t1", "done", OLD) for job_id in ids])
 
     [(_, report)] = job_cleanup.run(db, machines(tmp_path, "pc"), InProcessTransport(root),

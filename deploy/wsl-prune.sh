@@ -13,7 +13,9 @@
 #   job-checkouts  `orch cleanup run --backlog` (#928): finished jobs past a
 #                  6 h grace lose their checkout; logs and handoffs move to
 #                  jobs-kept/<id>/, and jobs-kept/ keeps each bot's
-#                  newest 15 archives, none older than 1 d. Replay streams
+#                  newest 15 archives, none older than 1 d; those that hold
+#                  unpushed work stay 7 d, up to 50 and 3 GiB per bot, and
+#                  each one dropped over that is named. Replay streams
 #                  of finished jobs and orchestrator wakes past 14 d
 #                  (ORCH_REPLAY_RETENTION_DAYS) go too, as `replay: <id>`;
 #                  a queued, claimed or acked wake stays wake-active.

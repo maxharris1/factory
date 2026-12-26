@@ -10,7 +10,8 @@ Each class in `CLASSES` sweeps one kind of leftover under its own caps:
   another, and a `not-owner` another login on that root removed or kept is
   not reported. Finished jobs past a 6 h grace lose their checkout; their
   logs and handoffs move to `jobs-kept/<id>/`, and `jobs-kept/` keeps each
-  bot's newest 15 archives, none older than 1 d; the pruned archives count in
+  bot's newest 15 archives, none older than 1 d, and those with saved work
+  7 d, up to 50 and 3 GiB per bot; the pruned archives count in
   the class. Live, retry-held and recent jobs stay. Then
   `job_cleanup.expire_replays` expires every bot's replay and each finished
   orchestrator wake attempt past `ORCH_REPLAY_RETENTION_DAYS` (default 14),
@@ -126,7 +127,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-from lib import health, job_cleanup, job_leftovers, state_backup
+from lib import health, job_cleanup, state_backup
 from lib.device_deploy import Target, targets
 from lib.machines_yml import orch_host
 from lib.qa_runners import _claude_cloud_exec as claude_exec
@@ -263,7 +264,7 @@ def _job_checkouts(ctx: HostContext) -> ClassResult:
             errors.append(f"{label}: {outcome.failed}")
         others = claimed[(target.device, target.remote.workdir_root)]
         removed.update({f"{label}: {job_id}": size for job_id, size in outcome.removed.items()})
-        removed.update({f"{label}: {job_leftovers.KEPT_ROOT}/{job_id}": size
+        removed.update({f"{label}: {outcome.archive_name(job_id)}": size
                         for job_id, size in outcome.pruned.items()})
         kept.update({f"{label}: {job_id}": reason for job_id, reason in outcome.kept.items()
                      if reason != job_cleanup.NOT_OWNER or job_id not in others})
