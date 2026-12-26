@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Literal
 
 from lib.factory_md import CheckCommand, FactoryConfig, no_ci_base
 from lib.harness_env import harness_environ, head_check_env, head_check_window
+from lib.hold import FACTORY_MD, ORCH_YML
 from lib.job_token import PROOF_ENV
 from lib.queue import (
     LOCAL_GATE_FAILED,
@@ -39,6 +40,12 @@ JOB_CONTROL_VARIABLES = frozenset({PROOF_ENV, "ORCH_DB", "LINEAR_API_KEY"})
 SECRET_ENV_PREFIXES = ("FACTORY_WEBHOOK_", "FACTORY_CLAUDE_FIRE_", "QA_S3_")
 ORCH_INTERPRETER_ENV = "ORCH_PYTHON"
 UNAVAILABLE_EXIT = os.EX_TEMPFAIL
+# Files that commonly decide what a green CI ran. A repository's other CI
+# scripts and configs belong in its ci.force_rerun_paths.
+CI_DEFINING_PATHS = (
+    ".github/**", "**/action.yml", "**/action.yaml", "**/conftest.py", "**/pytest.ini",
+    "**/.pytest.ini", "**/pytest.toml", "**/.pytest.toml", "**/pyproject.toml", "**/setup.cfg", "**/tox.ini",
+)
 
 
 @dataclass(frozen=True)
@@ -60,6 +67,10 @@ class HeadCheck:
     passed_event: str
     failed_event: str
     unavailable_event: str | None
+    # Required CI that makes the check redundant once green at the head (lib/pre_ready_ci.py),
+    # unless the PR touches a path that can change what that CI, or its green, means.
+    required_ci: tuple[str, ...] = ()
+    trusted_paths: tuple[str, ...] = ()
 
 
 class ContextUnavailable(Exception):
@@ -69,8 +80,29 @@ class ContextUnavailable(Exception):
 def planned(factory: FactoryConfig, pr_base: str | None) -> tuple[HeadCheck, ...]:
     checks: list[HeadCheck] = []
     if factory.pre_ready is not None:
+        # A stacked base may hold a parent PR's unreviewed workflow edits.
+        # A faulty hold block names no paths, so nothing says what to protect.
+        ci_base = (
+            pr_base == factory.project_base
+            and no_ci_base(factory, pr_base) is None
+            and not factory.gate_faults
+        )
         checks.append(
-            HeadCheck("pre_ready", factory.pre_ready, PRE_READY_PASSED, PRE_READY_FAILED, None)
+            HeadCheck(
+                "pre_ready",
+                factory.pre_ready,
+                PRE_READY_PASSED,
+                PRE_READY_FAILED,
+                None,
+                required_ci=factory.ci_required_checks if ci_base else (),
+                trusted_paths=(
+                    *CI_DEFINING_PATHS,
+                    FACTORY_MD,
+                    ORCH_YML,
+                    *factory.ci_force_rerun_paths,
+                    *(factory.hold.paths if factory.hold is not None else ()),
+                ),
+            )
         )
     if factory.ci_local_gate is not None and no_ci_base(factory, pr_base) is not None:
         checks.append(

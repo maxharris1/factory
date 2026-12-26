@@ -35,6 +35,18 @@ needs a rerun or an approval, raises `ci-stale` after two hours. Commit statuses
 other apps' checks count as before
 ([run tests](../tests/test_ci_unlisted_runs.py)).
 
+When a ready is posted, `review.pre_ready` is not run if every check in
+`ci.required_checks` already passed in the PR's own finished runs at that exact head.
+The `pre-ready-passed` event then ends in `not run, required CI passed: <checks>`.
+CI is read once and never waited for, so a ready posted right after a push still runs
+the check. It also runs for a PR into any base but `base_branch`, for one that ever changed
+its base or shares its commit with a PR into another, while `factory.md` has a faulty `qa` or
+`hold` block, and for a PR that touches `.github/`, an `action.yml`, a `conftest.py`,
+pytest config (`pytest.ini`, `pyproject.toml` and the like), `factory.md`, `orch.yml`, `ci.force_rerun_paths` or a hold path. List any
+other script or config your CI uses in `ci.force_rerun_paths`: a PR that weakens an unlisted one
+can turn its own CI green and skip the check.
+`ci.local_gate` always runs ([skip tests](../tests/test_pre_ready_ci.py)).
+
 When one outcome spans several parts, the [planner](../lib/brief/plan.py) assigns
 the full pass test to the integrating part, which depends on every prerequisite.
 Each prerequisite keeps the source criterion ID and requirement tag and names a

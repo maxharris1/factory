@@ -363,6 +363,10 @@ def git_patch_id(diff: str, timeout: float) -> str:
     return fields[0]
 
 
+# The second is GitHub moving a stacked PR whose parent branch was deleted.
+BASE_CHANGE_EVENTS = ("base_ref_changed", "automatic_base_change_succeeded")
+
+
 class GitHubReviewActions:
     def __init__(
         self,
@@ -1188,6 +1192,27 @@ class GitHubReviewActions:
                     )
                 )
         return tuple(events)
+
+    def only_ran_into(self, repo: str, number: str, head: str, base: str) -> bool:
+        """Whether every workflow run at head can only have tested a merge into
+        base: the PR never changed its base, and no run names a PR into another.
+        A green from before a retarget is still listed at the same head."""
+        for page in self._pages(f"{_repo_path(repo)}/issues/{_number(number)}/events?per_page=100"):
+            if not isinstance(page, list):
+                raise GitHubAdapterError("issue events page is not a list")
+            if any(_object(raw).get("event") in BASE_CHANGE_EVENTS for raw in page):
+                return False
+        for page in self._pages(f"{_repo_path(repo)}/actions/runs?head_sha={head}&per_page=100"):
+            runs = _object(page).get("workflow_runs")
+            if not isinstance(runs, list):
+                raise GitHubAdapterError("workflow-runs response malformed")
+            for run in map(_object, runs):
+                pulls = run.get("pull_requests") or []
+                if not isinstance(pulls, list):
+                    raise GitHubAdapterError("workflow-runs response malformed")
+                if any(_object(_object(pull).get("base")).get("ref") != base for pull in pulls):
+                    return False
+        return True
 
     def base_workflow_commits(
         self, repo: str, branch: str, paths: Sequence[str]

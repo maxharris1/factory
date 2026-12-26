@@ -934,6 +934,7 @@ def _bots_for(trusted_logins: Mapping[str, frozenset[str]], login: str) -> froze
 class ReadyAt:
     head: str
     base: str | None
+    number: int | None = None
 
 
 def ready_at(expected: Expected, comment_id: str, read: Read) -> ReadyAt | None:
@@ -955,7 +956,8 @@ def ready_at(expected: Expected, comment_id: str, read: Read) -> ReadyAt | None:
     named = str(fields.get("head") or "")
     if pull is None:
         return ReadyAt(named, None)
-    return ReadyAt(pull.sha if _same_head(named, pull.sha) else named, pull.base)
+    head = pull.sha if _same_head(named, pull.sha) else named
+    return ReadyAt(head, pull.base, int(match.group(2)))
 
 
 def delta_to_record(delta: HandoffDelta) -> dict[str, object]:

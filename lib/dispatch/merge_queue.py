@@ -986,7 +986,7 @@ class MergeQueueMixin:
             return f"The update job pushed {head} but its {name} check failed: {detail}"
         for check in planned(ticket.factory, ticket.pr_base):
             if not any(
-                event == check.passed_event and str(detail).endswith(f": at {head}")
+                event == check.passed_event and f": at {head}:" in f"{detail}:"
                 for event, detail in events
             ):
                 return (

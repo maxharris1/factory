@@ -78,7 +78,7 @@ EXPECTED_PATHS = (
 )
 
 # Held before the change that adds them lands.
-COMING = {"lib/pre_ready_ci.py"}
+COMING: set[str] = set()
 
 HELD = (
     "orch.yml",

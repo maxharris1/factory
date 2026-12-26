@@ -49,6 +49,7 @@ from lib.pre_ready import (
     committed_checkout,
     first_failure,
 )
+from lib.pre_ready_ci import left_to_run
 from lib.queue import (
     MAX_INVALID_HANDOFFS,
     SUBMITTED_INVALID,
@@ -250,12 +251,25 @@ def _head_check_failure(
 ) -> tuple[HeadCheck, PreReadyResult] | None:
     """#503, #1463: a fitting ready runs the base factory.md's head checks in
     a throwaway checkout of the ready's head made from the job's worktree,
-    recording each pass. None when
-    every check passed or there is nothing to run."""
+    recording each pass. A check required CI already proved there is recorded
+    without a run. None when every check passed or there is nothing to run."""
     ready = ready_at(expected, args.handoff, read)
     if ready is None:
         return None
-    checks = checks_for(waiter.GhContextSource(config), expected.repo, ready.base)
+
+    def passed(check: HeadCheck, reason: str | None = None) -> None:
+        retry_locked(
+            lambda: queue.record_head_check(
+                args.job_id, event=check.passed_event, comment_id=args.handoff,
+                head=ready.head, reason=reason, proof=proof,
+            )
+        )
+
+    checks = left_to_run(
+        checks_for(waiter.GhContextSource(config), expected.repo, ready.base),
+        expected.repo, ready, read, passed,
+        lambda line: print(f"orch job done: {line}", file=sys.stderr),
+    )
     if not checks:
         return None
     made = os.environ.get("ORCH_JOB_WORKTREE")
@@ -265,12 +279,7 @@ def _head_check_failure(
             checkout,
             ready.head,
             check_environ(os.environ, approvals(config)),
-            lambda check: retry_locked(
-                lambda: queue.record_head_check(
-                    args.job_id, event=check.passed_event, comment_id=args.handoff,
-                    head=ready.head, proof=proof,
-                )
-            ),
+            passed,
         )
 
 
