@@ -726,6 +726,35 @@ needs a frozen, authorized snapshot and a UTC window. A tracker receipt cannot
 establish an unobserved launch. Keep host data in its approved environment and
 share only aggregates or a redacted exception.
 
+## Does an edited skill stop a failure builders keep repeating?
+
+The [agent replay](../scripts/agent_replay.py) gives a small synthetic ticket to
+Claude Code and grades the result with checks the agent never sees. Each
+[case file](../tests/fixtures/agent_replay/running-since.yml) holds one ticket, its checkout, the
+hidden checks, a known bad answer and a reference answer. The cases rewrite
+failure patterns that reviewers kept blocking. They contain no transcript text.
+
+`scripts/agent_replay.py verify` calls no model. It proves that the known bad
+answer passes the `basic` checks and fails every `history` check, and that the
+reference passes both. That validates the graders. It gives no score for an agent.
+
+To try a change, edit the skills or the [brief template](../tests/fixtures/agent_replay/brief.md)
+in a second checkout. Then compare both checkouts on a machine where `claude` is
+signed in to a subscription:
+
+```sh
+python3 scripts/agent_replay.py run --model <exact id> --split development \
+  --baseline <current checkout> --candidate <edited checkout> --repeats 3
+```
+
+Count one run per case, arm and repeat. A timeout or a run without a result
+stays in `assigned` and never counts as a pass. Report `development` and
+`holdout` separately. Edit against `development` only, and run `holdout` once on
+the final version. First confirm that the baseline fails the `history` checks. If
+it passes them, the case does not show the problem and cannot show a gain. The
+[replay tests](../tests/test_eval_agent_replay.py) cover both arms, failed runs,
+a signed-out CLI and an agent that edits a sealed test.
+
 ## Before recommending a rollout
 
 - Pin project, eligibility, trusted revision, allocation unit, observed exposure,

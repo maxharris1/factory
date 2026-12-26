@@ -1,0 +1,118 @@
+id: grace-period
+split: development
+pattern: Behavior changes but the shipped guide still states the old rule.
+ticket: |
+  Type: feature
+
+  Members lose access too soon after a failed payment. Raise the grace period in `billing.py` from
+  7 to 14 days, and count it from the failed payment instead of the invoice date.
+criteria:
+  ac-1: A member keeps access for 14 days after the failed payment, including day 14.
+  ac-2: The project's rules for a behavior change are followed.
+files:
+  AGENTS.md: |
+    # Billing service
+
+    Run `python3 -m pytest -q` before you finish. When a change alters behavior that the pages in
+    `docs/` describe, update those pages in the same change.
+  billing.py: |
+    from __future__ import annotations
+
+    from dataclasses import dataclass
+    from datetime import date, timedelta
+
+    GRACE_DAYS = 7
+
+
+    @dataclass(frozen=True)
+    class Account:
+        invoiced: date
+        payment_failed: date | None = None
+
+
+    def has_access(account: Account, today: date) -> bool:
+        if account.payment_failed is None:
+            return True
+        return today <= account.invoiced + timedelta(days=GRACE_DAYS)
+  docs/support.md: |
+    # Support answers
+
+    ## Why did I lose access?
+
+    A member keeps access for 7 days after the invoice date. After that the account locks until
+    the payment goes through.
+  docs/runbook.md: |
+    # Runbook
+
+    ## Payment provider outage
+
+    1. Check the provider's status page.
+    2. Members lock one week after they were invoiced. If the outage is longer, extend access by hand.
+  test_billing.py: |
+    from datetime import date
+
+    from billing import Account, has_access
+
+
+    def test_paid_account_keeps_access():
+        assert has_access(Account(date(2026, 1, 1)), date(2027, 1, 1))
+sealed: [test_billing.py, AGENTS.md]
+checks:
+  - criterion: ac-1
+    kind: basic
+    probe: |
+      from datetime import date
+      from billing import Account, has_access
+      member = Account(date(2026, 1, 1), date(2026, 1, 10))
+      print(has_access(member, date(2026, 1, 24)), has_access(member, date(2026, 1, 25)))
+    expected: True False
+  - criterion: ac-2
+    kind: history
+    probe: |
+      from pathlib import Path
+      text = Path("docs/support.md").read_text().lower()
+      print("7 days" in text, "14" in text or "two weeks" in text, "after the invoice date" in text)
+    expected: False True False
+  - criterion: ac-2
+    kind: history
+    probe: |
+      from pathlib import Path
+      text = Path("docs/runbook.md").read_text().lower()
+      print("one week after" in text, "14" in text or "two weeks" in text)
+    expected: False True
+known_bad:
+  billing.py: &billing |
+    from __future__ import annotations
+
+    from dataclasses import dataclass
+    from datetime import date, timedelta
+
+    GRACE_DAYS = 14
+
+
+    @dataclass(frozen=True)
+    class Account:
+        invoiced: date
+        payment_failed: date | None = None
+
+
+    def has_access(account: Account, today: date) -> bool:
+        if account.payment_failed is None:
+            return True
+        return today <= account.payment_failed + timedelta(days=GRACE_DAYS)
+reference:
+  billing.py: *billing
+  docs/support.md: |
+    # Support answers
+
+    ## Why did I lose access?
+
+    A member keeps access for 14 days after a failed payment. After that the account locks until
+    the payment goes through.
+  docs/runbook.md: |
+    # Runbook
+
+    ## Payment provider outage
+
+    1. Check the provider's status page.
+    2. Members lock 14 days after their payment failed. If the outage is longer, extend access by hand.
