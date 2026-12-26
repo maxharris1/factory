@@ -23,7 +23,11 @@ empty. This server:
   bundle), the files `orch dashboard push` writes. Every other path, including the weekly-*.json reports, dot-files
   such as the push's temp files and anything with `..` or an encoded slash, is
   404, and no directory is ever listed;
-- gzips the four JSON files for a client that accepts it, and never a page;
+- gzips the four JSON files and the static assets for a client that accepts
+  it, and never a page. A browser may keep app.css, app.js and auth.js but
+  must ask again before each use. Everything else in the snapshot is no-store.
+  Those three and status.json carry an ETag, and a request that names the
+  current one gets an empty 304;
 - answers GET and HEAD for the retired pages (REDIRECTS) with a
   301 to their Mission Control page, before any auth check, with a relative
   Location that keeps the query, so it resolves under a mount prefix too;
@@ -5159,11 +5163,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             self._send(404, b"not found\n", "text/plain; charset=utf-8", body=body)
             return
         if path in JSON_READS:
-            headers = {**SECURITY_HEADERS, "Vary": "Accept-Encoding"}
-            if accepts_gzip(",".join(self.headers.get_all("Accept-Encoding") or ())):
-                data = self.server.packed.read(name, data)  # type: ignore[attr-defined]
-                headers["Content-Encoding"] = "gzip"
-            self._send(200, data, CONTENT_TYPES[name], body=body, headers=headers)
+            self._send_packed(name, data, CONTENT_TYPES[name], {}, tagged=name == "status.json", body=body)
             return
         self._send(200, data, CONTENT_TYPES[name], body=body)
 
@@ -5172,7 +5172,23 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         if data is None:
             self._send(404, b"not found\n", "text/plain; charset=utf-8", body=body)
             return
-        self._send(200, data, STATIC_CONTENT_TYPES[name], body=body)
+        headers = {"Cache-Control": "private, no-cache"}
+        self._send_packed(name, data, STATIC_CONTENT_TYPES[name], headers, tagged=True, body=body)
+
+    def _send_packed(
+        self, name: str, data: bytes, content_type: str, extra: dict[str, str], *, tagged: bool, body: bool
+    ) -> None:
+        headers = {**SECURITY_HEADERS, "Vary": "Accept-Encoding", **extra}
+        if tagged:
+            # Weak, because the body has a plain and a gzip form.
+            headers["ETag"] = etag = f'W/"{hashlib.sha256(data).hexdigest()[:32]}"'
+            if etag_matches(",".join(self.headers.get_all("If-None-Match") or ()), etag):
+                self._send_head(304, content_type, None, headers)
+                return
+        if accepts_gzip(",".join(self.headers.get_all("Accept-Encoding") or ())):
+            data = self.server.packed.read(name, data)  # type: ignore[attr-defined]
+            headers["Content-Encoding"] = "gzip"
+        self._send(200, data, content_type, body=body, headers=headers)
 
     def _serve_qa(self, path: str, *, body: bool) -> None:
         route = qa_route(path)
@@ -5221,10 +5237,11 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         if body:
             self.wfile.write(data)
 
-    def _send_head(self, code: int, content_type: str, length: int, headers: dict[str, str]) -> None:
+    def _send_head(self, code: int, content_type: str, length: int | None, headers: dict[str, str]) -> None:
         self.send_response(code)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(length))
+        if length is not None:
+            self.send_header("Content-Length", str(length))
         for key, value in headers.items():
             self.send_header(key, value)
         for value in self._renewal_cookies:
@@ -5263,6 +5280,10 @@ def accepts_gzip(header: str) -> bool:
     return False
 
 
+def etag_matches(header: str, etag: str) -> bool:
+    return any(tag.strip().removeprefix("W/") in ("*", etag.removeprefix("W/")) for tag in header.split(","))
+
+
 PACKED_IDLE_SECONDS = 30.0
 
 
@@ -5275,10 +5296,10 @@ class _Packed:
 
 
 class PackedReads:
-    """The gzip form of each JSON read, made when first asked for and kept until
+    """The gzip form of each JSON read and static asset, made when first asked for and kept until
     the body changes or nobody has asked for PACKED_IDLE_SECONDS, so a body the
     snapshot has replaced is let go. Each name packs under its own lock: a large
-    one never holds up another. Only JSON is packed: a page may carry session
+    one never holds up another. A page is never packed: it may carry session
     state, and a compressed secret can be guessed from response sizes."""
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
