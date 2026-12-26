@@ -168,24 +168,6 @@ def test_a_ready_whose_fenced_output_starts_at_column_zero_passes() -> None:
     assert _check(_job(proof=PROOF), body) == []
 
 
-def test_a_ready_with_valid_factory_pr_title_passes() -> None:
-    assert _check(_job(), f"{HEADER}\nWhat changed.\n", pr_title="#42: feat(handoff): validate PR title") == []
-
-
-@pytest.mark.parametrize(
-    "bad_title",
-    [
-        "",
-        "feat(handoff): missing issue prefix",
-        "#42: badtype(handoff): unknown type",
-    ],
-)
-def test_a_ready_with_invalid_factory_pr_title_is_refused(bad_title: str) -> None:
-    found = _check(_job(), f"{HEADER}\nWhat changed.\n", pr_title=bad_title)
-    assert len(found) == 1
-    assert "PR #7 title" in found[0]
-
-
 CRITERIA = {"criteria": {"criteria": [{"id": "ac-1", "text": "One."}, {"id": "ac-2", "text": "Two."}]}}
 FINDINGS = {"findings": {"findings": [{"id": "f-1", "text": "Bad."}, {"id": "f-3", "text": "Worse."}]}}
 

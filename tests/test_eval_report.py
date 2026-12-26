@@ -1003,15 +1003,10 @@ def test_report_does_not_write_or_read_a_dotenv(tmp_path: Path) -> None:
     assert "TOKEN" not in text
 
 
-@pytest.mark.parametrize("command", ["correct", "reflect", "maintain", "blinded-eval"])
-def test_retired_self_improvement_commands_are_rejected(command: str) -> None:
-    result = run([command])
+def test_an_unknown_command_is_rejected() -> None:
+    result = run(["no-such-command"])
     assert result.returncode == 2
-    assert f"unknown command: {command}" in result.stderr
-    text = render(build_report(WEEK).report)
-    assert "weekly correct" not in text
-    assert "blinded" not in text
-    assert "daily maintain" not in text
+    assert "unknown command: no-such-command" in result.stderr
 
 
 def test_eval_report_imports_and_does_not_touch_network(

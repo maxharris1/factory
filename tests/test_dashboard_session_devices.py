@@ -240,7 +240,7 @@ def _page(tmp_path: Path, base: dict, replies: list, clicks: list) -> list[dict]
         f"        const node = find({row}, n => n.tagName === 'button' && n.textContent === arg);\n"
         "        if (!node) throw new Error('no button: ' + arg);\n"
         "        fire(node, 'click');\n"
-        "        await new Promise(resolve => realSetTimeout(resolve, 30));\n"
+        "        await new Promise(resolve => realSetTimeout(resolve, 0));\n"
         "      }\n"
         f"      steps.push({{row: {row}.children.map(n => n.textContent), sent: [...(global.sent || [])],\n"
         "        focus: document.activeElement ? document.activeElement.textContent : null});\n") + marker)

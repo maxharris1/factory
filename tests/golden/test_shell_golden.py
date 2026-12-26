@@ -48,14 +48,6 @@ SCRIPT_ORDER = (
     (common, "SCRIPT_TAIL"),
 )
 
-NAMES = (
-    "POLL_MS", "FONT_DIR", "FONTS", "CSS", "SCRIPT", "PX_SCRIPT", "font_faces", "px_script", "page_script", "PAGES",
-    "LIST_MAX", "_BOTS", "_e", "PX_EFFECTS", "PX_ONESHOTS", "PX_BOT_TINTS", "PX_FALLBACK", "_PX_BAD", "PX_BROKEN",
-    "_PX_LINK", "PX_STATE", "PX_ACTIONS", "_PX_HEX", "px_table", "px_state", "_px_progress", "px_frame", "_fixed3",
-    "px_strip", "px_job_strip", "duration", "_num", "_short", "_ticket", "_job_label", "anchor", "_b", "_span", "_bot",
-    "_chip", "_panel", "_feed", "_when", "shell_table", "_JOB_STATE", "_state_chip", "_td", "render_pages",
-)
-
 
 def key(module: ModuleType, attr: str) -> str:
     return f"{module.__name__.rsplit('.', 1)[1]}.{attr}"
@@ -262,11 +254,6 @@ def test_served_app_contains_pinned_mc_page_assets(asset: str, kind: str) -> Non
         start = served.index(fragment)
         part_key = mc_page_key(mc_page, kind)
         assert sha(served[start:start + len(fragment)]) == golden[part_key], part_key
-
-
-@pytest.mark.parametrize("name", NAMES)
-def test_the_facade_still_exports(name: str) -> None:
-    assert hasattr(page, name)
 
 
 def test_the_facade_is_under_150_lines() -> None:

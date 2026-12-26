@@ -1,12 +1,23 @@
 from __future__ import annotations
 
+import functools
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
+from scripts import select_tests as selector
 from scripts.select_tests import ALWAYS_INCLUDE, select_tests
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _parse_each_file_once() -> Iterator[None]:
+    """Every call here reads the same checkout, and parsing all of its imports takes about 20 seconds."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(selector, "_parse_imports", functools.cache(selector._parse_imports))
+        yield
 
 
 def test_isolated_lib_module_selects_small_targeted_set() -> None:

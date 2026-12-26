@@ -61,7 +61,7 @@ SIGN_HARNESS = _patched(HARNESS, [
     ("    } else if (kind === 'record') {",
      "    } else if (kind === 'release') {\n"
      "      (global.deferred || []).splice(0).forEach(fn => fn());\n"
-     "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
+     "      await new Promise(resolve => realSetTimeout(resolve, 0));\n"
      "    } else if (kind === 'record') {"),
     ("    if (path === '/api/settings')",
      "    if (path === '/api/act') (global.posts = global.posts || []).push({method: opts.method,"
