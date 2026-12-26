@@ -28,6 +28,7 @@ from lib.dispatch.constants import (
     OFF_LOOP_VERIFY_READS,
     POLL_ERROR_RETENTION_SECONDS,
     POLL_ERROR_STREAK,
+    PR_DIFF_RETRY_SECONDS,
     SHIP_ERROR_LIMIT,
     _UNVERIFIED_HANDOFF,
 )
@@ -296,6 +297,7 @@ class PollMixin:
         self._ci_step_failures = set()
         self._base_checks = {}
         self._base_checks_errors = {}
+        self._pr_diffs = {}
         self.holds.clear_moved_heads()
         self._read_started = None
         self._merged_repos = set()
@@ -616,41 +618,89 @@ class PollMixin:
             "wait_briefs", "wait-briefs", lambda connection: wait_brief.enqueue(connection, tickets.values(), now)
         )
 
-    def _queue_security_scans(self, tickets: Mapping[tuple[str, str], TrackedTicket]) -> None:
-        if not self.security_scans:
-            return
-        scans = [
-            (ticket.repo, ticket.ticket_id, ticket.current_head, ticket.pr_title or "", ticket.changed_files)
+    def _unqueued_diffs(
+        self, table: str, label: str, tickets: Mapping[tuple[str, str], TrackedTicket]
+    ) -> list[tuple[TrackedTicket, str, tuple[str, ...], str]]:
+        """Each open PR whose head has no row in `table`, with its changed files and diff.
+
+        A PR whose diff cannot be read is left out, not queued without one: a head is
+        queued once, so an empty diff would stand as its result."""
+        ready = [
+            (ticket, ticket.current_head, tuple(ticket.changed_files))
             for ticket in tickets.values()
             if not ticket.merged and not ticket.closed and not ticket.draft and ticket.current_head and ticket.changed_files
         ]
+        if not ready:
+            return []
+        try:
+            with self._connect() as connection:
+                # A non-fresh read of a merged PR reports neither merged nor closed; the recorded merge does.
+                ready = [
+                    (ticket, head, files)
+                    for ticket, head, files in ready
+                    if connection.execute(
+                        f"SELECT 1 FROM {table} WHERE repo = ? AND ticket_id = ? AND head = ? UNION ALL "
+                        "SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ? AND workflow_state = 'merged'",
+                        (ticket.repo, ticket.ticket_id, head, ticket.repo.lower(), ticket.ticket_id),
+                    ).fetchone() is None
+                ]
+        except sqlite3.Error as exc:
+            if is_locked(exc):
+                self.lock_ledger.missed(table)
+            if self.log is not None:
+                self.log(f"{label}: {_queue_error(exc)}")
+            return []
+        found = []
+        for ticket, head, files in ready:
+            diff = self._read_pr_diff(ticket, head, label)
+            if diff is not None:
+                found.append((ticket, head, files, diff))
+        return found
+
+    def _read_pr_diff(self, ticket: TrackedTicket, head: str, label: str) -> str | None:
+        if self.pr_diff is None:
+            return ""
+        key = (ticket.repo.lower(), head)
+        if key in self._pr_diffs:
+            return self._pr_diffs[key]
+        now = self.queue.now()
+        if now < self._pr_diff_retry_at.get(key, now):
+            return None
+        try:
+            diff = self.pr_diff(ticket.repo, ticket.pr_base or ticket.factory.base_branch, head)
+        except Exception as exc:
+            self._pr_diff_retry_at[key] = now + PR_DIFF_RETRY_SECONDS
+            if self.log is not None:
+                self.log(f"{label}: {ticket.repo}#{ticket.ticket_id} diff unread: {_queue_error(exc)}")
+            return None
+        self._pr_diff_retry_at.pop(key, None)
+        self._pr_diffs[key] = diff
+        return diff
+
+    def _queue_security_scans(self, tickets: Mapping[tuple[str, str], TrackedTicket]) -> None:
+        if not self.security_scans:
+            return
+        scans = self._unqueued_diffs("security_scans", "security-scans", tickets)
         if not scans:
             return
         now = self.queue.now()
 
         def work(connection: sqlite3.Connection) -> None:
-            for repo, ticket_id, head, title, files in scans:
-                # A non-fresh read of a merged PR reports neither merged nor closed; the recorded merge does.
-                if connection.execute(
-                    "SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ? AND workflow_state = 'merged'",
-                    (repo.lower(), ticket_id),
-                ).fetchone() is None:
-                    security_scan.enqueue(connection, repo, ticket_id, head, title, files, "", now)
+            for ticket, head, files, diff in scans:
+                security_scan.enqueue(
+                    connection, ticket.repo, ticket.ticket_id, head, ticket.pr_title or "", files, diff, now
+                )
 
         self._queue_write("security_scans", "security-scans", work)
 
     def _queue_change_classifications(self, tickets: Mapping[tuple[str, str], TrackedTicket]) -> None:
         if not self.change_classifications:
             return
-        eligible = [
-            (ticket, ticket.current_head, tuple(ticket.changed_files))
-            for ticket in tickets.values()
-            if not ticket.merged and not ticket.closed and not ticket.draft and ticket.current_head and ticket.changed_files
-        ]
+        eligible = self._unqueued_diffs("change_classifications", "change-classifications", tickets)
         if not eligible:
             return
         items: list[tuple[change_classifier.ClassifierInput, tuple[str, ...]]] = []
-        for ticket, head, files in eligible:
+        for ticket, head, files, diff in eligible:
             goal, criteria = wait_brief.goal_and_criteria(ticket, extra=(ticket.pr_body,))
             ctx = policy_tree.PolicyContext()
             if (root := self.policy_roots.get(ticket.repo.lower())) is not None:
@@ -669,7 +719,7 @@ class PollMixin:
                         criteria=criteria,
                         policy_text=ctx.text,
                         changed_files=files,
-                        diff_summary="",
+                        diff_summary=diff,
                     ),
                     ctx.sources,
                 )
@@ -678,11 +728,7 @@ class PollMixin:
 
         def work(connection: sqlite3.Connection) -> None:
             for inp, sources in items:
-                if connection.execute(
-                    "SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ? AND workflow_state = 'merged'",
-                    (inp.repo.lower(), inp.ticket_id),
-                ).fetchone() is None:
-                    change_classifier.enqueue(connection, inp, sources, now)
+                change_classifier.enqueue(connection, inp, sources, now)
 
         self._queue_write("change_classifications", "change-classifications", work)
 
