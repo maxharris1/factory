@@ -891,6 +891,23 @@ identity even for older handlers without QA detail. It replaces the saved
 file only after verification succeeds. The [service tests](../tests/test_dashboard_http_service.py)
 cover both recovery paths.
 
+## Dashboard sign-ins
+
+A dashboard sign-in [survives a restart](../tests/test_dashboard_session_default_store.py)
+and lasts 90 days from its last use. The session files live in the unit's
+state directory, or in `DASHBOARD_SESSION_STORE` when that is set. `refresh`
+replaces the handler but not the unit, so only `install` adds the state directory.
+
+A session [belongs to its browser cookie](../tests/test_dashboard_session_devices.py)
+and works from every address in `DASHBOARD_ACTION_CLIENTS`. `Sign out` ends it in
+that browser. `Sign out all devices` ends every session and every sign-in still
+under way. If the dashboard could not remove a session, the page says so.
+
+To cut off a lost device, use `Sign out all devices`. Revoking the GitHub grant stops
+its GitHub actions but [does not end its session](../tests/test_dashboard_github_token.py).
+If an address was removed from `DASHBOARD_ACTION_CLIENTS`, also sign out all devices
+before going back to an older server release.
+
 ## Hand off without losing evidence
 
 The coordinator maintains intent, comparisons and decisions. A host operator

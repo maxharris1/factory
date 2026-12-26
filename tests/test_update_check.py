@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -747,3 +749,172 @@ def test_763_a_clone_setting_never_changes_the_qa_paths(repo: Repo, setting: str
     CLONE_SETTINGS[setting](repo)
 
     assert diff(repo, ok, head).files == expected
+
+
+def _attributes(repo: Repo, text: str) -> None:
+    (repo.gitdir / "info").mkdir(exist_ok=True)
+    (repo.gitdir / "info" / "attributes").write_text(text)
+
+
+def _partial(repo: Repo, url: str, *settings: tuple[str, str]) -> None:
+    """A partial clone that lacks the merge base's app.py, so git would fetch it from url."""
+    oid = repo.git("rev-parse", f"{repo.base}:app.py")
+    (repo.gitdir / "objects" / oid[:2] / oid[2:]).unlink()
+    for name, value in (
+        ("core.repositoryformatversion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.url", url),
+        *settings,
+    ):
+        repo.git("config", name, value)
+
+
+def _included(repo: Repo, program: str) -> None:
+    (repo.gitdir / "more").write_text(f"[diff]\n\texternal = {program}\n")
+    repo.git("config", "include.path", "more")
+
+
+def _common_dir(repo: Repo, program: str) -> None:
+    other = repo.root.parent / "other.git"
+    shutil.copytree(repo.gitdir, other)
+    (other / "config").write_text(f"[core]\n\tbare = true\n[diff]\n\texternal = {program}\n")
+    (repo.gitdir / "commondir").write_text(f"{other}\n")
+
+
+def _named_driver(kind: str, setting: str):
+    def plant(repo: Repo, program: str) -> None:
+        _attributes(repo, f"* {kind}=anything\n")
+        repo.git("config", f"{kind}.anything.{setting}", program)
+
+    return plant
+
+
+def _signature_check(repo: Repo, program: str) -> None:
+    repo.git("config", "log.showSignature", "true")
+    repo.git("config", "gpg.program", program)
+
+
+CLONE_PROGRAMS = {
+    "diff.external": lambda r, p: r.git("config", "diff.external", p),
+    "diff driver command": _named_driver("diff", "command"),
+    "diff driver textconv": _named_driver("diff", "textconv"),
+    "merge driver": _named_driver("merge", "driver"),
+    "include.path": _included,
+    "commondir": _common_dir,
+    "gpg.program": _signature_check,
+}
+CLONE_TRANSPORTS = {
+    "ext remote": lambda r, p: _partial(r, f"ext::{p}", ("protocol.ext.allow", "always")),
+    "core.sshCommand": lambda r, p: _partial(r, "ssh://host.invalid/x", ("core.sshCommand", p)),
+    "core.gitProxy": lambda r, p: _partial(r, "git://host.invalid/x", ("core.gitProxy", p)),
+    "remote uploadpack": lambda r, p: _partial(r, str(r.root), ("remote.origin.uploadpack", p)),
+}
+
+
+@pytest.fixture
+def program(tmp_path: Path) -> Path:
+    """A program that leaves `ran` beside itself."""
+    path = tmp_path / "program"
+    path.write_text(f"#!/bin/sh\necho ran >> '{tmp_path}/ran'\nexit 1\n")
+    path.chmod(0o755)
+    return path
+
+
+def _signed_conflict_merge(repo: Repo) -> tuple[str, str]:
+    approved, _ = repo.branches(
+        [("app.py", "line 5\n", "line 5 pr\n")], [("app.py", "line 5\n", "line 5 main\n")]
+    )
+    merge = repo.merge_main(lambda r: r.git("checkout", "--ours", "app.py"))
+    headers, _, message = repo.git("cat-file", "commit", merge).partition("\n\n")
+    signed = repo.root.parent / "signed"
+    signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n x\n -----END PGP SIGNATURE-----"
+    signed.write_text(f"{headers}\n{signature}\n\n{message}\n")
+    return approved, repo.git("hash-object", "-t", "commit", "-w", str(signed))
+
+
+def _reads(repo: Repo, approved: str, head: str) -> list[object]:
+    base = "refs/heads/main"
+    reads = (
+        lambda: run(repo, approved, head),
+        lambda: diff(repo, None, approved),
+        lambda: diff(repo, approved, head),
+        lambda: moved(repo, approved, head),
+        lambda: merge_update(repo.gitdir, approved, head, base),
+        lambda: update_check.own_files(repo.gitdir, head, base),
+        lambda: update_check.retarget_delta(
+            repo.gitdir, repo.base, approved, base, head, base
+        ),
+    )
+    answers: list[object] = []
+    for read in reads:
+        try:
+            answers.append(read())
+        except ValueError as exc:
+            answers.append(str(exc))
+    return answers
+
+
+@pytest.mark.parametrize("setting", CLONE_PROGRAMS)
+def test_git_reads_no_settings_from_the_clone(repo: Repo, program: Path, setting: str) -> None:
+    approved, head = _signed_conflict_merge(repo)
+    expected = _reads(repo, approved, head)
+    assert expected[0].trivial and expected[1].patch_id
+
+    CLONE_PROGRAMS[setting](repo, str(program))
+
+    assert _reads(repo, approved, head) == expected
+    assert not (program.parent / "ran").exists()
+
+
+@pytest.mark.parametrize("setting", CLONE_TRANSPORTS)
+def test_a_missing_object_is_an_error_and_never_fetched(
+    repo: Repo, program: Path, setting: str
+) -> None:
+    approved, head = _signed_conflict_merge(repo)
+
+    CLONE_TRANSPORTS[setting](repo, str(program))
+
+    assert not run(repo, approved, head).trivial
+    _reads(repo, approved, head)
+    assert not (program.parent / "ran").exists()
+
+
+@pytest.mark.parametrize("object_format", ["sha1", "sha256"])
+def test_a_bare_clone_answers_from_its_packed_refs_and_borrowed_objects(
+    tmp_path: Path, object_format: str, monkeypatch
+) -> None:
+    monkeypatch.setenv("GIT_DEFAULT_HASH", object_format)
+    repo = Repo(tmp_path / "r")
+    approved, head = _signed_conflict_merge(repo)
+    repo.git("update-ref", "refs/heads/signed", head)
+    expected = _reads(repo, approved, head)
+    assert len(head) == (40 if object_format == "sha1" else 64)
+    assert expected[0].trivial and expected[1].patch_id
+    clone = tmp_path / "clone.git"
+    repo.git("clone", "-q", "--bare", "--shared", str(repo.root), str(clone))
+    refs = repo.git("--git-dir", str(clone), "for-each-ref")
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "elsewhere"))
+    monkeypatch.setattr(Repo, "gitdir", clone)
+
+    assert _reads(repo, approved, head) == expected
+
+    monkeypatch.delenv("GIT_DIR")
+    assert repo.git("--git-dir", str(clone), "for-each-ref") == refs
+
+
+def test_the_private_git_dir_holds_a_link_to_the_clones_objects(repo: Repo) -> None:
+    """A program that stands in for git may look for `objects` in the git dir itself."""
+    clone = repo.root / ".git"
+    with update_check._private_git_dir(clone) as git_dir:
+        assert (git_dir / "objects").samefile(clone / "objects")
+
+
+@pytest.mark.parametrize("plant", [os.mkfifo, os.mkdir])
+def test_a_clone_config_that_is_no_regular_file_is_not_read(repo: Repo, plant) -> None:
+    approved, head = _signed_conflict_merge(repo)
+    expected = _reads(repo, approved, head)
+    (repo.gitdir / "config").unlink()
+    plant(repo.gitdir / "config")
+
+    assert _reads(repo, approved, head) == expected

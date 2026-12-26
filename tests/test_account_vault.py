@@ -142,7 +142,7 @@ def test_endpoint_env_and_reset_auth_script() -> None:
     assert ".credentials.json" in script and "auth.json" in script and "oauth_creds.json" in script
 
 
-def test_remote_start_script_injects_secret_from_file_without_reporting_it() -> None:
+def test_remote_start_script_loads_the_secret_from_its_file() -> None:
     target = remote.RemoteTarget(
         device="pc",
         alias="pc-codex-bot",

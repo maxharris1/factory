@@ -568,7 +568,7 @@ def test_job_run_only_runs_the_command_its_owning_bot_passes(tmp_path: Path) -> 
 
 JOB_RUN_GIT_SUBCOMMANDS = {
     "init", "remote", "fetch", "rev-parse", "worktree", "cat-file", "status", "rev-list",
-    "ls-files",
+    "ls-files", "ls-tree", "config",
 }
 
 
@@ -579,7 +579,7 @@ def test_job_run_execs_exactly_the_bots_command_and_only_git_besides(
     # #52 F1.9: the literal scan above cannot see an absolute harness path or
     # a harness added on one path only. Every process `orch job run` starts
     # is recorded: the bot's own argv, unchanged, exactly once, and otherwise
-    # only the git operations a job worktree needs.
+    # only the git operations a job worktree needs and the pre-push hook's install.
     for key, value in {
         "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
         "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
@@ -633,10 +633,13 @@ def test_job_run_execs_exactly_the_bots_command_and_only_git_besides(
 
     # The command is spawned behind lib/job_run.py's fixed gate (Codex r1
     # F1.4: it waits until its pid is recorded, then execs the argv as is).
-    from lib import containers, exposure, job_run
+    from lib import containers, exposure, job_run, worktrees
 
     probes = [argv for argv in started if argv[:2] == ["/bin/sh", "-c"] and argv[3] == exposure.SHELL_NAME]
     started = [argv for argv in started if argv not in probes]
+    installs = [argv for argv in started if argv[0] == str(ROOT / "bin/guard/install-hook")]
+    assert [Path(checkout).parent for _, checkout in installs] == [tmp_path / "work" / "jobs"] * worktree
+    started = [argv for argv in started if argv not in installs]
     harness_probes = [argv for argv in probes if command[0] in argv[4:]]
     assert len(harness_probes) == 1, probes
     script, args = harness_probes[0][2], harness_probes[0][4:]
@@ -671,7 +674,20 @@ def test_job_run_execs_exactly_the_bots_command_and_only_git_besides(
     assert code == 0
     git_calls = [argv for argv in started if argv[0] == "git"]
     assert bool(git_calls) == worktree
-    assert {argv[1] for argv in git_calls} <= JOB_RUN_GIT_SUBCOMMANDS
+    options = list(worktrees.NO_CLONE_HOOKS)
+    # Reading or cleaning a settings file, and listing a checkout, add these.
+    settings = [argv for argv in git_calls if argv[1:3] == ["config", "--file"]]
+    assert all(argv[4] in ("--list", "--unset-all") for argv in settings), settings
+    subcommands = set()
+    for argv in git_calls:
+        if argv in settings:
+            continue
+        assert argv[1] in JOB_RUN_GIT_SUBCOMMANDS or argv[1:1 + len(options)] == options, argv
+        rest = argv[1:]
+        while rest[0] == "-c" or rest[0].startswith(("--git-dir=", "--work-tree=")):
+            rest = rest[2:] if rest[0] == "-c" else rest[1:]
+        subcommands.add(rest[0])
+    assert subcommands <= JOB_RUN_GIT_SUBCOMMANDS
 
 
 

@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -22,6 +23,7 @@ from lib.dashboard_flow import load_chart
 from lib.dashboard_page import PAGES, app_css, page_script
 from lib.dashboard_static import STATIC_DIR, auth_script, read_asset
 from tests import dashboard_test_support
+from tests.dashboard_test_support import Browser, needs_chrome
 from tests.test_dashboard import snapshot_for
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -145,7 +147,7 @@ def test_static_routes_serve_assets_and_block_traversals_and_links(tmp_path: Pat
                 assert code == 200, route
                 assert hdrs["content-type"] == ctype
                 assert hdrs["x-content-type-options"] == "nosniff"
-                assert hdrs["cache-control"] == "no-store"
+                assert hdrs["cache-control"] == "private, no-cache"
                 assert "script-src 'self';" in hdrs["content-security-policy"]
                 assert body.decode("utf-8") == assets[name]
                 hcode, hhdrs, hbody = req(route, method="HEAD")
@@ -209,8 +211,9 @@ def test_require_auth_reads_allows_auth_js_only_before_signin(tmp_path: Path) ->
         source=mod.DirSource(mod.open_root(site)),
     )
     handler.client_address = ("127.0.0.1", 0)
+    handler.headers = http.client.HTTPMessage()
     handler._action_client = lambda: "127.0.0.1"
-    handler._cookie = lambda _: None
+    handler._cookies = lambda _: []
     out: list[tuple[int, str, bytes]] = []
     handler._send = lambda code, data, ctype, **kw: out.append((code, ctype, data))
     handler._json = lambda code, data: out.append((code, "application/json", json.dumps(data).encode()))
@@ -322,3 +325,51 @@ def test_dashboard_test_support_serve_serves_every_referenced_asset(tmp_path: Pa
     urls = sorted({url for page in root.rglob("*.html") for url in asset.findall(page.read_text(encoding="utf-8"))})
     assert urls, "the served pages load no stylesheet or script"
     assert {url: _handler_status(handler, url) for url in urls} == dict.fromkeys(urls, 200)
+
+
+@needs_chrome
+def test_an_open_page_asks_again_but_unchanged_files_are_not_sent_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = tmp_path / "site"
+    snap = snapshot_for(tmp_path)
+    write_snapshot_pages(site, snap)
+    (site / "status.json").write_text(json.dumps(snap), encoding="utf-8")
+    mod, server, thread, _ = _serve(site)
+    sent: list[tuple[str, int]] = []
+    real = mod.SnapshotHandler._send_head
+
+    def record(self, code: int, *args: object) -> None:
+        sent.append((self.path, code))
+        real(self, code, *args)
+
+    monkeypatch.setattr(mod.SnapshotHandler, "_send_head", record)
+
+    def codes(path: str, count: int) -> list[int]:
+        deadline = time.monotonic() + 20
+        while len(found := [code for asked, code in sent if asked == path]) < count and time.monotonic() < deadline:
+            browser.eval("1")
+            time.sleep(0.05)
+        return found[:count]
+
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    browser = Browser()
+    try:
+        browser.call("Page.navigate", url=f"{url}/index.html")
+        assert codes("/status.json", 3) == [200, 304, 304]
+        assert browser.eval("document.body.getAttribute('data-fresh')") in ("live", "stale")
+        assert codes("/app.js", 1) == codes("/app.css", 1) == [200]
+
+        sent.clear()
+        (site / "status.json").write_text(json.dumps({**snap, "refresh_seconds": 61}), encoding="utf-8")
+        assert 200 in codes("/status.json", 2)
+
+        sent.clear()
+        browser.call("Page.navigate", url=f"{url}/machine.html")
+        assert codes("/status.json", 1) == [200]
+        assert codes("/app.js", 1) == codes("/app.css", 1) == [304]
+    finally:
+        browser.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

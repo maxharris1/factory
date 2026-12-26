@@ -95,7 +95,7 @@ def test_no_retry_starts_while_process_discovery_fails_after_the_budget(
         real_end(tree, log)
 
     monkeypatch.delenv("ORCH_DB", raising=False)
-    monkeypatch.setattr(process_tree, "_proc_processes", lambda _tag: process_tree._ps_processes())
+    monkeypatch.setattr(process_tree, "_proc_processes", lambda *_: process_tree._ps_processes())
     monkeypatch.setattr(process_tree.subprocess, "Popen", ps_denied_while_ending)
     monkeypatch.setattr(process_tree.Tree, "end", end)
     try:
@@ -367,6 +367,84 @@ def test_a_process_scope_is_the_last_component_of_its_cgroup_v2_path() -> None:
 
     assert process_tree.processes(None)[os.getpid()].scope == expected
     assert process_tree.scope_of(os.getpid()) == expected
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="reads /proc")
+def test_repeated_looks_stop_rereading_strangers_and_a_kill_round_reads_them_all(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeper = [sys.executable, "-c", "import time; time.sleep(600)"]
+    tag = "f" * 32
+    stranger = subprocess.Popen(sleeper)
+    root = subprocess.Popen(sleeper, env={**os.environ, process_tree.RUN_TAG_ENV: tag})
+    environs: list[int] = []
+    real_read = process_tree._read
+    marked: set[int] = set()
+
+    def read(path: str) -> bytes:
+        _, _, pid, name = path.split("/")
+        if name != "environ":
+            return real_read(path)
+        environs.append(int(pid))
+        if int(pid) in marked:
+            return f"{process_tree.RUN_TAG_ENV}={tag}".encode()
+        return real_read(path)
+
+    monkeypatch.setattr(process_tree, "_read", read)
+    tree = process_tree.Tree(root.pid, tag)
+    try:
+        tree.track_if_listable()
+        tree.track_if_listable()
+        assert environs.count(stranger.pid) == 2
+        environs.clear()
+        tree.track_if_listable()
+        assert stranger.pid not in environs
+        assert root.pid in environs
+        assert root.pid in tree.known and stranger.pid not in tree.known
+
+        marked.add(stranger.pid)
+        tree.track_if_listable()
+        assert stranger.pid not in tree.known
+        assert stranger.pid in tree.track(), "a full look reads a stranger's tag again"
+    finally:
+        for child in (stranger, root):
+            child.kill()
+            child.wait()
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="reads /proc")
+def test_a_reused_pid_is_not_taken_for_the_stranger_that_had_it() -> None:
+    tag = "e" * 32
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; print(flush=True); time.sleep(600)"],
+        env={**os.environ, process_tree.RUN_TAG_ENV: tag}, stdout=subprocess.PIPE,
+    )
+    assert child.stdout is not None
+    try:
+        child.stdout.readline()
+        start = process_tree.processes(tag)[child.pid].start
+        assert not process_tree.processes(tag, {child.pid: start})[child.pid].tagged
+        assert process_tree.processes(tag, {child.pid: f"{start}0"})[child.pid].tagged
+    finally:
+        child.kill()
+        child.wait()
+        child.stdout.close()
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="reads /proc")
+@pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="reads /proc")
+def test_a_stranger_whose_parent_joins_the_run_joins_it_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    listing = {10: process_tree.Process(10, 1, "r", False), 11: process_tree.Process(11, 1, "c", False)}
+    monkeypatch.setattr(process_tree, "_proc_processes", lambda *_: dict(listing))
+    tree = process_tree.Tree(10, "tag")
+    tree.track_if_listable()
+    tree.track_if_listable()
+    assert tree._strangers == {11: "c"}
+
+    listing[11] = process_tree.Process(11, 10, "c", False)
+    tree.track_if_listable()
+    assert set(tree.known) == {10, 11}
+    assert tree._strangers == {}
 
 
 def test_cleanup_holds_while_responsibility_cannot_be_read() -> None:

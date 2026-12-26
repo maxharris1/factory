@@ -293,6 +293,12 @@ restart, using the highest floor across recorded sources ([live settings tests](
 [Its tests](../tests/test_trace.py) check that the examples match real trace output and that the
 `queue` object holds no ids, machine details or raw provider text.
 
+The dispatcher reads from the ticket's jobs every harness that started writing it, a stopped cloud
+run included. No writer's model family reviews it: routing picks another reviewer even when a `go`
+named that one, an APPROVE from a writer is refused, and a finished build with no reviewer left goes stuck
+naming the writers. A review that usage limits hold for six hours wakes Grok once. A replacement's
+ready counts on a first or second attempt ([failover author tests](../tests/test_failover_author.py)).
+
 ## Manual QA trials
 
 The [readiness checks](../lib/qa_trial_readiness.py) use the supplied environment
@@ -386,3 +392,9 @@ fast-forward ancestry, `handoff.md` head matching, and
 pinning PR Artifacts to the exact pushed commit SHA; UI `build`/`fix` `kind=ready`
 jobs require self-verification proof, while broken app environments fail cleanly
 via `kind=stuck` without a code bundle ([bundle tests](../tests/test_cloud_bundle.py)).
+
+A box or device job finds `bin/guard` first on its PATH. Its `gh` and its
+pre-push hook [refuse text that reads as a secret](../lib/outbound.py) before it
+is sent, and what the control process posts to GitHub or Linear has such text
+masked ([outbound tests](../tests/test_outbound.py)). It stops a slip, not a
+program that calls the API itself.

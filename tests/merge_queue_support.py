@@ -208,7 +208,7 @@ class Board:
 
     # Driving the board.
     def open(self, number: str, head: str, *, repo: str = REPO) -> PR:
-        pr = PR(repo=repo, number=number, head=head, ci={head: "success"})
+        pr = PR(repo=repo, number=number, head=head, ci={head: "success"}, changed_files=(f"docs/{number}.md",))
         self.prs[(repo.lower(), number)] = pr
         with self.queue.connect() as connection:
             connection.execute(

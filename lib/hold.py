@@ -5,20 +5,22 @@ approver (default max, a GitHub login that may approve, below) and
 paths (globs). On a ship: merge or handoff repo, a covered APPROVE
 with green CI does not ship while the PR is held:
 
-- label: the PR carries the hold label, or the label's latest labeled /
-  unlabeled event is a removal by someone other than the approver (a
-  removal the approver did not make never clears the hold);
+- label: the PR carries the hold label, or the label has a labeled /
+  unlabeled event and the latest is not a removal by the approver (a
+  removal the approver did not make never clears the hold, nor does a
+  label list that lacks a label its events say is on);
 - paths: the PR's diff against base touches a hold.paths glob, read at
   the current head on every poll, so a PR that grows into those files
   gets held. A matched repo-root factory.md holds only when its
   factory_md.TRUST_KEYS front matter differs from base (issue #564).
   A matched repo-root orch.yml holds on changes to trust settings
-  or an unknown schema (issue #4601).
+  or an unknown schema (issue #4601). A diff that lists no file at all
+  holds too: that is no proof that no held path is touched.
 
 The hold clears on a comment from the approver, either kind=ok
 head=<40-char sha> or a first line of /ok <40-char sha>, whose
 head covers the current head by the ship rule (the same commit, or an
-equal git patch-id --stable), or, for a label-only hold, by the
+equal git patch-id --verbatim), or, for a label-only hold, by the
 approver removing the label. An ok also covers a head whose every later
 commit merges base in, when the PR owns no new file and no merge changes a
 hold-path file from git's own merge (ok_carries, issue #574); with
@@ -252,7 +254,7 @@ def decide(
         and latest.action == "unlabeled"
         and latest.actor.casefold() == approver
     )
-    label_hold = on_pr or (latest is not None and latest.action == "unlabeled" and not removed_by_approver)
+    label_hold = on_pr or (latest is not None and not removed_by_approver)
     paths = held_paths(hold.paths, changed_files)
     for config, changed in ((FACTORY_MD, factory_md_trust_changed), (ORCH_YML, orch_yml_trust_changed)):
         if config not in paths:
@@ -265,7 +267,7 @@ def decide(
         name
         for name, active in (
             ("label", label_hold),
-            ("paths", bool(paths)),
+            ("paths", bool(paths) or bool(hold.paths) and not changed_files),
             (VISUAL_QA_REASON, visual_qa_hold),
         )
         if active

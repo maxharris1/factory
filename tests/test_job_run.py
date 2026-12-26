@@ -1265,8 +1265,9 @@ def test_cli_job_run_worktree_runs_in_a_worktree_and_cleans_it_up(
     work = tmp_path / "work"
     seen = tmp_path / "seen.json"
     script = (
-        "import json, os, pathlib, subprocess; "
+        "import json, os, pathlib, shutil, subprocess; "
         f"json.dump({{'cwd': os.getcwd(), 'env': os.environ['ORCH_JOB_WORKTREE'], "
+        "'found': [shutil.which('gh'), shutil.which('git')], "
         "'git': subprocess.run(['git', 'rev-parse', '--git-common-dir'], capture_output=True, text=True).stdout.strip()}, "
         f"open({str(seen)!r}, 'w')); "
         + ("pathlib.Path('scratch.txt').write_text('wip')" if dirty else "pass")
@@ -1284,6 +1285,9 @@ def test_cli_job_run_worktree_runs_in_a_worktree_and_cleans_it_up(
     observed = json.loads(seen.read_text())
     assert observed["cwd"] == observed["env"] == str(checkout)
     assert Path(observed["git"]) == work / "clones" / "acme" / "widgets.git"
+    guard = ROOT / "bin" / "guard"
+    assert observed["found"] == [str(guard / "gh"), str(guard / "git")]
+    assert str(guard) in (Path(observed["git"]) / "hooks" / "pre-push").read_text()
     if dirty:
         assert checkout.is_dir()
         assert f"kept job worktree {checkout}: uncommitted changes" in stderr

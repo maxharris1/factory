@@ -224,7 +224,7 @@ setTimeout(() => {
     html: Object.fromEntries(Object.entries(ids).map(([k, v]) => [k, v.children.map(c => c.html()).join('')])),
     hidden: Object.fromEntries(Object.entries(ids).map(([k, v]) => [k, !!v.hidden])),
     dump: Object.fromEntries(Object.entries(ids).map(([k, v]) => [k, v.dump(0)]))}), () => process.exit(0));
-}, 200);
+}, 0);
 """
 
 NODE = shutil.which("node")
@@ -607,7 +607,7 @@ POLL_HARNESS = (
         "    } else if (kind === 'poll') {\n"
         "      status = arg;\n"
         "      polls.splice(0).forEach(fn => fn());\n"
-        "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+        "      await new Promise(resolve => realSetTimeout(resolve, 0));\n"
         "    } else if (kind === 'press') {",
     )
     .replace("setTimeout(() => {\n  act(JSON.parse(actionsText));",
@@ -828,7 +828,7 @@ def _run_series(tmp_path: Path, snapshots: list[dict], page: str, ids: list[str]
         "return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(status)}); };",
         "const s = series[Math.min(polled++, series.length - 1)]; status = s;"
         " return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(s)}); };",
-    ).replace("}, 200);\n", "}, 2500 * " + str(len(snapshots)) + ");\n").replace(
+    ).replace("}, 0);\n", "}, 2500 * " + str(len(snapshots)) + ");\n").replace(
         "  createElement: (tag) => new Node(tag),",
         "  createElement: (tag) => new Node(tag),\n  querySelectorAll: (sel) => { const out = [];"
         " (function walk(n) { if (n.tagName === 'canvas') out.push(n); n.children.forEach(walk); })(body);"
@@ -984,12 +984,12 @@ POLLING = (
         "    } else if (kind === 'poll') {\n"
         "      Object.assign(status, arg);\n"
         "      polls.splice(0).forEach(fn => fn());\n"
-        "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
+        "      await new Promise(resolve => realSetTimeout(resolve, 0));\n"
         "    } else if (kind === 'serve') {\n"
         "      evalsServed = arg;\n"
         "    } else if (kind === 'drop' || kind === 'release') {\n"
         "      heldEvals.splice(0).forEach(held => held[kind]());\n"
-        "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
+        "      await new Promise(resolve => realSetTimeout(resolve, 0));\n"
         "    } else if (kind === 'record') {",
     )
     .replace("setTimeout(() => {\n  act(JSON.parse(actionsText));",
@@ -1916,7 +1916,7 @@ READ_ACTION = (
     "    } else if (kind === 'exists') {\n"
     "      steps.push({exists: !!pick(arg)});\n"
     "    } else if (kind === 'settle') {\n"
-    "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
+    "      await new Promise(resolve => realSetTimeout(resolve, 0));\n"
     "    } else if (kind === 'fetched') {\n"
     "      steps.push({fetched: fetched.slice()});\n"
     "    } else if (kind === 'page') {\n"

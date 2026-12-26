@@ -710,8 +710,34 @@ def _lstat(path: Path) -> os.stat_result | None:
         return None
 
 
-def restore(backup_path: Path, db: Path) -> datetime:
+def _set_aside_sidecars(db: Path) -> list[Path]:
+    """Move the -wal, -shm and -journal a lost db left behind out of SQLite's reach.
+
+    SQLite would replay them over the restored file. A -wal can hold the only
+    copy of the last commits, so each is renamed, not deleted; an empty one
+    holds nothing and is deleted. Returns the new paths.
+    """
+    stamp = time.time_ns()
+    moved = []
+    for suffix in _SIDECARS:
+        sidecar = Path(f"{db}{suffix}")
+        info = _lstat(sidecar)
+        if info is None:
+            continue
+        if stat.S_ISREG(info.st_mode) and info.st_size == 0:
+            sidecar.unlink()
+            continue
+        moved.append(sidecar.rename(f"{sidecar}.stale-{stamp}"))
+    return moved
+
+
+def restore(
+    backup_path: Path, db: Path, on_set_aside: Callable[[Path], None] | None = None
+) -> datetime:
     """Restore a missing db from backup_path; returns when the backup was taken.
+
+    A -wal, -shm or -journal left beside the missing db is set aside first,
+    and on_set_aside is called with each new path.
 
     Refuses an existing db, a missing backup (FileNotFoundError) and a
     backup that fails PRAGMA integrity_check. Queued harness steps arrive
@@ -731,6 +757,9 @@ def restore(backup_path: Path, db: Path) -> datetime:
         raise BackupError(f"backup {backup_path} is not a valid database: {exc}") from exc
     if check is None or check[0] != "ok":
         raise BackupError(f"backup {backup_path} failed integrity_check")
+    for path in _set_aside_sidecars(db):
+        if on_set_aside is not None:
+            on_set_aside(path)
     _copy(backup_path, db, _hold_steps)
     try:
         _sync_job_detail(backup_path, db, incremental=False)

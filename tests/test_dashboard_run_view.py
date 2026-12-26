@@ -60,6 +60,8 @@ HARNESS = _patched(STORY_HARNESS, [
      "      Object.assign(thread, arg); fire(thread, 'scroll');\n"
      "    } else if (kind === 'reopen') {\n"
      "      const src = source(-1); src.readyState = 1; src.emit('open', {});\n"
+     "    } else if (kind === 'signed-out') {\n"
+     "      evalsAnswer['/api/session'] = {status: 200, body: {signed_in: false}};\n"
      "    } else if (kind === 'end') {\n"
      "      source(-1).emit('end', {data: ''});\n"
      "    } else if (kind === 'error') {\n"
@@ -465,3 +467,14 @@ def test_pause_resume_and_stop_render_as_one_line_markers_and_a_nudge_keeps_its_
         ["rv-marker rv-marker-pause"],
         ["rv-steer-box rv-steer-muted"],
     ]
+
+
+@needs_node
+def test_a_stream_closed_by_a_sign_out_elsewhere_asks_for_a_sign_in_and_does_not_end_the_run(tmp_path: Path) -> None:
+    _, out = _threads(tmp_path, _job_snapshot(tmp_path), SIGNED_IN, actions=[
+        ["frame", SAY], RUN, ["signed-out", None], ["error", 2], ["settle", None], RUN])
+    live, closed = [step["run"] for step in out["steps"] if "run" in step]
+    thread = [step["thread"] for step in out["steps"] if "thread" in step][-1]
+    assert (live["badge"], closed["badge"]) == ("LIVE", "LIVE")
+    assert "Sign in to read this run." in thread["text"] and "Your sign-in has ended." in thread["text"]
+    assert "How this run ended" not in thread["text"]

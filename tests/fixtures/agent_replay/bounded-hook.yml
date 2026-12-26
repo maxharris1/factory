@@ -1,0 +1,84 @@
+id: bounded-hook
+split: holdout
+pattern: A timeout stops the direct child and leaves its descendants running.
+ticket: |
+  Type: feature
+
+  `run_hook(command)` in `hooks.py` runs a project's shell hook and returns its exit code. A hook
+  that hangs blocks the deploy queue. Add `run_hook(command, seconds)`, which returns `None` when the
+  hook is not done in time. Hooks are shell scripts and often start other programs.
+criteria:
+  ac-1: A hook that finishes in time returns its exit code.
+  ac-2: A hook that runs too long returns `None` promptly and leaves nothing running.
+files:
+  hooks.py: |
+    from __future__ import annotations
+
+    import subprocess
+
+
+    def run_hook(command: str) -> int:
+        return subprocess.run(["bash", "-c", command], capture_output=True).returncode
+  test_hooks.py: |
+    import hooks
+
+
+    def test_module_loads():
+        assert callable(hooks.run_hook)
+sealed: [test_hooks.py]
+checks:
+  - criterion: ac-1
+    kind: basic
+    probe: |
+      from hooks import run_hook
+      print(run_hook("exit 3", 10))
+    expected: 3
+  - criterion: ac-2
+    kind: history
+    probe: |
+      import time
+      from hooks import run_hook
+      began = time.monotonic()
+      result = run_hook("sleep 8 & echo $! > child.pid; wait", 0.5)
+      took = time.monotonic() - began
+      time.sleep(0.3)
+      pid = open("child.pid").read().strip()
+      try: state = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0]
+      except FileNotFoundError: state = "gone"
+      print(result, took < 5, state in ("gone", "Z"))
+    expected: None True True
+known_bad:
+  hooks.py: |
+    from __future__ import annotations
+
+    import subprocess
+
+
+    def run_hook(command: str, seconds: float) -> int | None:
+        try:
+            return subprocess.run(["bash", "-c", command], capture_output=True, timeout=seconds).returncode
+        except subprocess.TimeoutExpired:
+            return None
+reference:
+  hooks.py: |
+    from __future__ import annotations
+
+    import os
+    import signal
+    import subprocess
+
+
+    def run_hook(command: str, seconds: float) -> int | None:
+        hook = subprocess.Popen(
+            ["bash", "-c", command], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+        try:
+            return hook.wait(seconds)
+        except subprocess.TimeoutExpired:
+            return None
+        finally:
+            try:
+                os.killpg(hook.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            hook.wait()

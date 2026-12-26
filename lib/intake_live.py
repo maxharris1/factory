@@ -74,6 +74,7 @@ from lib.github_actions import (
     _repo_path,
     _status,
 )
+from lib.outbound import mask
 from lib.update_check import StackUnbounded
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -226,6 +227,10 @@ def _branch_path(branch: str) -> str:
     return quote(branch, safe="/")
 
 
+# A page's ETag, how many items it listed and its closed issues.
+_ClosedPage = tuple[str | None, tuple[int, tuple[IssueRecord, ...]]]
+
+
 class GitHubIntakeClient(GitHubReviewActions):
     """The feeder's GitHub reads and writes, on the adapter's gh seam."""
 
@@ -237,6 +242,7 @@ class GitHubIntakeClient(GitHubReviewActions):
     ):
         super().__init__(*args, **kwargs)
         self.list_pages = list_pages
+        self._closed_pages: dict[str, tuple[float, dict[str, _ClosedPage]]] = {}
         self._applied: dict[tuple[str, int, str, str], str | None] = {}
         self.clock: Callable[[], float] = time.monotonic
         self._open_pull_pages: dict[
@@ -282,12 +288,26 @@ class GitHubIntakeClient(GitHubReviewActions):
         return found
 
     def closed_issues_since(self, repo: str, since: float) -> tuple[IssueRecord, ...]:
+        """The feeder's cursor moves only when an issue closes, so an idle repo asks
+        for the same listing every poll: each page is read again only if it changed."""
         stamp = datetime.fromtimestamp(since, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        endpoint = f"{_repo_path(repo)}/issues?state=closed&since={stamp}&per_page=100"
-        items = _issue_items(self._pages(endpoint))
-        return tuple(
-            _issue_record(item) for item in items if _epoch(item.get("closed_at")) >= since
-        )
+
+        def parse(document: object) -> tuple[int, tuple[IssueRecord, ...]]:
+            items = _issue_items([document])
+            records = (_issue_record(item) for item in items if _epoch(item.get("closed_at")) >= since)
+            return len(document) if isinstance(document, list) else 0, tuple(records)
+
+        held_since, held = self._closed_pages.get(repo.lower(), (since, {}))
+        if held_since != since:
+            held = {}
+        read: dict[str, _ClosedPage] = {}
+        while True:
+            endpoint = f"{_repo_path(repo)}/issues?state=closed&since={stamp}&per_page=100&page={len(read) + 1}"
+            read[endpoint] = self._read_unless_unchanged(endpoint, held.get(endpoint), parse)
+            if read[endpoint][1][0] < 100:
+                break
+        self._closed_pages[repo.lower()] = since, read
+        return tuple(record for _, (_, records) in read.values() for record in records)
 
     def split_children(self, repo: str, parent: int) -> tuple[IssueRecord, ...]:
         name = _repo_path(repo).removeprefix("repos/")
@@ -1053,7 +1073,7 @@ class LinearIntakeClient:
         ]
 
     def post_linear_comment(self, issue_id: str, body: str) -> str:
-        data = self._request(LINEAR_COMMENT_MUTATION, {"issue": issue_id, "body": body})
+        data = self._request(LINEAR_COMMENT_MUTATION, {"issue": issue_id, "body": mask(body)})
         made = data.get("commentCreate") or {}
         comment = made.get("comment") or {}
         if made.get("success") is not True or not isinstance(comment.get("id"), str):

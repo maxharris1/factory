@@ -33,6 +33,7 @@ from lib.device_pool import (
 )
 from lib.dispatch.constants import (
     HANDED_OFF_EXTERNALLY,
+    REVIEW_HELD_SECONDS,
     SETTLE_CLEARS,
     STACK_PARENT_CLOSED,
     STUCK_WAKE_FAILURE_LIMIT,
@@ -65,11 +66,13 @@ from lib.dispatch.helpers import (
     _stored_plan_mode,
     _writer_pairs,
     VENUE_ACTION_ROLE,
+    add_started_writers,
     fallback_candidate,
     local_has_capacity_on,
     prior_build_venue,
     resolve_venue_payload,
     routing_after_failover,
+    writers_note,
 )
 from lib.dispatch.qa import _carried_report
 from lib.dispatch.retry import _cancelled_slot_held, _harness_job_active, _has_running_job
@@ -855,9 +858,11 @@ class JobsMixin:
                 return False
 
             detail = job_detail.as_object(request.detail)
-            routing = _detail_routing(request.detail)
-            if detail is None or routing is None:
+            if detail is None or _detail_routing(request.detail) is None:
                 return False
+            add_started_writers(connection, request.repo, request.ticket_id, detail["routing"])
+            routing = _detail_routing(json.dumps(detail))
+            assert routing is not None
             used = (
                 frozenset({request.recipient})
                 if disabled
@@ -927,7 +932,8 @@ class JobsMixin:
             if candidate is None:
                 recorded = decision("wait")
                 if disabled:
-                    self._park_off_harness_in_transaction(connection, locked)
+                    note = writers_note(picks.writers) if picks is not None and request.action == "review" else ""
+                    self._park_off_harness_in_transaction(connection, locked, note)
                 try:
                     connection.commit()
                 except sqlite3.Error as error:
@@ -961,7 +967,9 @@ class JobsMixin:
                 self._log_job_event(locked, "queue-decision", recorded)
             return True
 
-    def _park_off_harness_in_transaction(self, connection: sqlite3.Connection, job: Job) -> None:
+    def _park_off_harness_in_transaction(
+        self, connection: sqlite3.Connection, job: Job, note: str = ""
+    ) -> None:
         """Cancel a queued job whose every eligible harness is off, and stick the ticket."""
         request = job.request
         reason = _no_eligible(request.action)
@@ -982,7 +990,7 @@ class JobsMixin:
                 {
                     "project_bot": _detail_project_bot(request.detail),
                     "detail": f"{request.action} on {request.recipient}, which live routing turned off, "
-                    "has no eligible independent harness",
+                    f"has no eligible independent harness{note}",
                     "job_id": job.id,
                 },
                 separators=(",", ":"),
@@ -1115,6 +1123,9 @@ class JobsMixin:
             if request.recipient not in live_off:
                 return request
             placeable = self._harness_placeability(connection, placement, now)
+            add_started_writers(connection, request.repo, request.ticket_id, detail["routing"])
+            routing = _detail_routing(json.dumps(detail))
+            assert routing is not None
             builder, reviewer, picks = routing
             factory = None if polled is None else polled.factory_md or polled.factory
             kwargs = dict(
@@ -1141,7 +1152,8 @@ class JobsMixin:
             self._record_job_event_once(
                 job, f"retry-{_no_eligible(request.action)}",
                 f"{request.recipient} is turned off in live routing and no eligible "
-                "independent harness can take the T6 retry; it waits",
+                "independent harness can take the T6 retry; it waits"
+                + (writers_note(picks.writers) if picks is not None and request.action == "review" else ""),
             )
             return None
         updated = routing_after_failover(detail, request.action, candidate, job.id)
@@ -1195,6 +1207,7 @@ class JobsMixin:
                 or account_held(job)
             ):
                 self._restart_queue_wait(job, now)
+                self._tell_review_held(job, now)
                 continue
             # A queued job's last_activity_at is its queue-wait start: when
             # it was queued, or when a claim that never started was released
@@ -1230,6 +1243,32 @@ class JobsMixin:
         self._ensure_all_stuck_wakes()
         self._deliver_grok_jobs(deferred_grok_jobs)
         self.inbox.drain()
+
+    def _tell_review_held(self, job: Job, now: float) -> None:
+        """Wake Grok once for a review that usage limits held past REVIEW_HELD_SECONDS:
+        its queue wait restarts every poll, so it never times out."""
+        request = job.request
+        ticket = self._polled.get((request.repo.lower(), request.ticket_id))
+        if (
+            request.action != "review"
+            or ticket is None
+            or now - job.created_at < REVIEW_HELD_SECONDS
+            or venue_held(request.detail)
+        ):
+            return
+        self.wake_grok_once(
+            ticket,
+            reason="blocked",
+            source_comment_id=request.source_comment_id,
+            detail=self._project_wake_detail(
+                ticket,
+                f"the review queued for {request.recipient} has waited {(now - job.created_at) / 3600:.0f} hours: "
+                "it is usage-limited and no other eligible harness can take it"
+                f"{writers_note(self._started_writers(ticket))}",
+            ),
+            head=request.head,
+            once_key=f"review-held:{job.id}",
+        )
 
     def _close_abandoned_jobs(self) -> None:
         """#109: a queued job on an abandoned ticket never starts.

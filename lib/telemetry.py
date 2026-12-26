@@ -113,7 +113,9 @@ short label; a text longer than SCRUB_LIMIT is hidden whole. A remote
 run's tool names come from the worker, so its scrubber also learns the
 harness's own environment there (after the login profile): the
 start prints it as one report line before the harness (lib/remote.py
-WORKER_ENV_MARK), which is never logged or copied. The profile's own stdout
+WORKER_ENV_MARK), which is never logged or copied. An API-key account's
+key is in that report too; a box run's scrubber learns it from `orch job run`
+before it enters the harness's environment. The profile's own stdout
 goes to stderr, so the report starts the stream; text before the mark on
 its line is kept, the report itself never. Until a whole report is read
 the scrubber is blind and every tool name and live run text is stored as
