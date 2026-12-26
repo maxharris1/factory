@@ -29,6 +29,8 @@ from tests.test_pair_placement import enqueue
 from tests.test_settings_apply import NOW, OWNER, ROOT
 from tests.test_signin_attempt import Attempts
 
+REPO = "owner/factory"
+
 
 class Intake:
     def __init__(self, box: Box, tmp_path: Path):
@@ -45,6 +47,7 @@ class Intake:
         settings = dict(
             relay=signin_relay.LocalRelay(self.box.spool, self.relay), machines=self.box.machines,
             db=self.box.world.db, state_dir=self.box.state, approver="maxharris1", owner=OWNER,
+            repo=REPO,
             launch=self.launch, claims=settings_apply.claim_lock(self.box.world.db),
             transport=SshTransport(), clock=lambda: NOW, spawn=self.spawn,
         )
@@ -1394,3 +1397,22 @@ def test_action_for_pair_and_broker_allow_primary_and_default_ids(
     assert len(intake.launched) == 1
     assert intake.launched[0].request.id == rid
     assert intake.launched[0].home is None
+
+
+def test_a_pushed_secret_probes_and_files_under_the_factory_repo(
+    intake: Intake, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probed: list[object] = []
+    monkeypatch.setattr(signin_broker.account_vault, "store_secret", lambda *_a: tmp_path)
+    monkeypatch.setattr(signin_broker.account_vault, "fanout_account", lambda *_a, **_kw: {"pc": True})
+    monkeypatch.setattr(signin_broker.account_doctor, "run", lambda *args, **_kw: probed.append(args[4]))
+    rid = intake.box.request("push-secret")
+    secret = intake.relay / f"{rid}.secret"
+    secret.write_bytes(b"synthetic")
+    secret.chmod(0o600)
+    sqlite3.connect(intake.box.world.db).close()
+
+    (entry,) = intake.tick()
+
+    assert (entry.result, entry.error) == ("ok", None)
+    assert probed == [REPO]

@@ -1021,5 +1021,9 @@ class QaDiff(Protocol):
     def __call__(self, repo: str, base: str, since: str | None, head: str) -> HeadDiff: ...
 
 
+class PrDiff(Protocol):
+    def __call__(self, repo: str, base: str, head: str) -> str: ...
+
+
 class QaTargets(Protocol):
     def __call__(self, repo: str, head: str, manifests: tuple[str, ...]) -> tuple[Resolution, ...]: ...

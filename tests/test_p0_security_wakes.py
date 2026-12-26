@@ -27,7 +27,7 @@ from lib.dispatcher import Dispatcher
 from lib.job_state import JobStateConfig
 from lib.orch_yml import Approvals
 from lib.queue import JobRequest, SQLiteJobQueue
-from tests.test_dispatcher import FakeReviewActions
+from tests.test_dispatcher import FakeGrokDelivery, FakeReviewActions, ticket
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -441,3 +441,50 @@ setImmediate(()=>{
 """.replace("SOURCE", json.dumps(page_script(None)))
     proc = subprocess.run([node], input=script, text=True, capture_output=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_an_undelivered_wake_keeps_its_first_flag_while_its_ticket_is_polled(tmp_path: Path) -> None:
+    now = [1_000.0]
+    lines: list[str] = []
+    db = tmp_path / "orch.db"
+    queue = SQLiteJobQueue(db, clock=lambda: now[0])
+    dispatcher = Dispatcher(
+        db, queue,
+        trusted_logins={"github": {"grok-login": frozenset({"grok-bot"})}},
+        review_actions=FakeReviewActions(),
+        grok_delivery=FakeGrokDelivery(),
+        job_states=JobStateConfig(driver_wake_seconds=300.0),
+        log=lines.append,
+    )
+    polled = ticket(ticket_id="1")
+    job = queue.enqueue(
+        JobRequest(
+            repo=polled.repo, ticket_id="1", action="stuck", recipient="grok",
+            source_comment_id="c1", timeout_seconds=3600, generation=1,
+        ),
+        dedupe_key="stuck-1",
+    )
+    dispatcher._polled = {(polled.repo.lower(), "1"): polled}
+
+    def flags() -> list[tuple[float, str]]:
+        with queue.connect() as connection:
+            return [tuple(row) for row in connection.execute(
+                "SELECT raised_at, detail FROM needs_attention WHERE reason = ?", (DRIVER_WAKE_UNANSWERED,)
+            )]
+
+    for at in (1_400.0, 2_600.0, 3_000.0):
+        now[0] = at
+        dispatcher._backstop_driver_wakes()
+        assert flags() == [(1_400.0, f"stuck wake {job.id} undelivered for 6 min")]
+    assert len([line for line in lines if line.startswith("needs attention:")]) == 1
+
+    # A flag about another wake does not stand in for this one.
+    with queue.connect() as connection:
+        connection.execute("UPDATE needs_attention SET detail = 'clarify wake old at head - unanswered for 9 min'")
+        connection.commit()
+    dispatcher._backstop_driver_wakes()
+    assert flags() == [(3_000.0, f"stuck wake {job.id} undelivered for 33 min")]
+
+    queue.cancel(job.id, "delivered-elsewhere")
+    dispatcher._backstop_driver_wakes()
+    assert flags() == []

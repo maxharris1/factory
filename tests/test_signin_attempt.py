@@ -133,6 +133,7 @@ class Attempts:
         self.broker = signin_broker.Broker(
             relay=signin_relay.LocalRelay(self.box.spool, self.relay), machines=self.world.machines,
             db=self.world.db, state_dir=tmp_path, approver="maxharris1", owner=OWNER,
+            repo="owner/factory",
             launch=lambda attempt, finish: self.runner.run(attempt, finish),
             claims=settings_apply.claim_lock(self.world.db), transport=SshTransport(),
             clock=lambda: NOW, spawn=self.spawn)

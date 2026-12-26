@@ -2190,3 +2190,16 @@ def test_a_long_run_of_blanks_reads_as_a_short_one() -> None:
     long, short = fields(" " * 2_000), fields(" " * 40)
     assert long == short
     assert (long.risk, long.depends_on) == ("low", "none")
+
+
+@pytest.mark.parametrize("mark", ["\u2028", "\u2029", "\x0c", "\x0b", "\x1c", "\x85"])
+def test_a_character_markdown_does_not_end_a_line_at_keeps_fenced_fields_out(mark: str) -> None:
+    fenced = f"One{mark * 3}two\n\n```\nRisk: low\n```\n"
+    assert parse_intake(fenced, ()).risk is None
+    assert parse_intake(f"{fenced}\nRisk: high\n", ()).risk == "high"
+
+
+@pytest.mark.parametrize("end", ["\r\n", "\r"])
+def test_a_carriage_return_ends_a_line_inside_and_outside_a_fence(end: str) -> None:
+    text = "Intro\n\n```\nRisk: low\n```\n\nRisk: high\n".replace("\n", end)
+    assert parse_intake(text, ()).risk == "high"

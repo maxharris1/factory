@@ -277,25 +277,40 @@ class DetailMixin:
                 )
         self._backstop_undelivered_critical_wakes()
 
-    def _backstop_undelivered_critical_wakes(self) -> None:
-        """Raise needs_attention if any critical driver wake stays undelivered
-        (queued past driver_wake_seconds) due to webhook/429/network outages."""
+    def _undelivered_critical_wakes(self, connection: sqlite3.Connection) -> list[sqlite3.Row]:
         cutoff = self.queue.now() - self.job_states.driver_wake_seconds
         actions = sorted(CRITICAL_WAKE_ACTIONS)
         marks = ", ".join("?" for _ in actions)
+        return connection.execute(
+            f"""
+            SELECT id, repo, ticket_id, action, created_at
+            FROM jobs
+            WHERE recipient = 'grok' AND state = 'queued'
+              AND action IN ({marks}) AND created_at <= ?
+            ORDER BY created_at, id
+            """,
+            (*actions, cutoff),
+        ).fetchall()
+
+    def _flag_names_undelivered_wake(self, connection: sqlite3.Connection, repo: str, ticket_id: str) -> bool:
+        flag = connection.execute(
+            "SELECT detail FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+            (repo.lower(), ticket_id, DRIVER_WAKE_UNANSWERED),
+        ).fetchone()
+        return flag is not None and any(
+            str(row["repo"]).lower() == repo.lower()
+            and str(row["ticket_id"]) == ticket_id
+            and str(flag["detail"]).startswith(_undelivered_wake(row))
+            for row in self._undelivered_critical_wakes(connection)
+        )
+
+    def _backstop_undelivered_critical_wakes(self) -> None:
+        """Raise needs_attention if any critical driver wake stays undelivered
+        (queued past driver_wake_seconds) due to webhook/429/network outages."""
         try:
             with self._connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
-                rows = connection.execute(
-                    f"""
-                    SELECT id, repo, ticket_id, action, created_at
-                    FROM jobs
-                    WHERE recipient = 'grok' AND state = 'queued'
-                      AND action IN ({marks}) AND created_at <= ?
-                    ORDER BY created_at, id
-                    """,
-                    (*actions, cutoff),
-                ).fetchall()
+                rows = self._undelivered_critical_wakes(connection)
                 now = self.queue.now()
                 for row in rows:
                     minutes = int((now - float(row["created_at"])) // 60)
@@ -304,7 +319,7 @@ class DetailMixin:
                         str(row["repo"]),
                         str(row["ticket_id"]),
                         DRIVER_WAKE_UNANSWERED,
-                        f"{row['action']} wake {row['id']} undelivered for {minutes} min",
+                        f"{_undelivered_wake(row)} for {minutes} min",
                     )
                 connection.commit()
         except Exception as exc:
@@ -315,9 +330,10 @@ class DetailMixin:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if question_id is None:
-                self.clear_attention(
-                    repo, ticket_id, DRIVER_WAKE_UNANSWERED, connection=connection
-                )
+                if not self._flag_names_undelivered_wake(connection, repo, ticket_id):
+                    self.clear_attention(
+                        repo, ticket_id, DRIVER_WAKE_UNANSWERED, connection=connection
+                    )
                 connection.commit()
                 return
             head = ticket.current_head or "-"
@@ -1414,6 +1430,10 @@ _VERDICT_AUTHOR_REJECTIONS = frozenset(
 
 
 _GH_PULL_URL = re.compile(r"^(https://[^/]+)/([^/]+/[^/]+)/pull/[1-9][0-9]*(?:[/?#].*)?$")
+
+
+def _undelivered_wake(row: sqlite3.Row) -> str:
+    return f"{row['action']} wake {row['id']} undelivered"
 
 
 def _source_issue_url(ticket: TrackedTicket) -> str | None:

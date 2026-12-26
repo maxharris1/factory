@@ -74,6 +74,7 @@ from lib.update_check import (
     head_diff,
     merge_update,
     moved_head_probe,
+    pr_diff,
     rebase_scope,
     retarget_delta,
     stack_bounds,
@@ -422,6 +423,7 @@ def _runtime(
         wait_briefs=False if create else wait_brief.enabled(config.wait_brief, os.environ),
         security_scans=False if create else security_scan.enabled(config.security_scan, os.environ),
         change_classifications=classify,
+        pr_diff=_pr_diff,
         policy_roots=policy_roots,
         knowledge=None if create else _knowledge_sources(config, source, path),
     )
@@ -500,6 +502,13 @@ def _qa_diff(repo: str, base: str, since: str | None, head: str) -> HeadDiff:
         worktrees.work_root(None), repo, heads, worktrees.url_template(None)
     )
     return head_diff(clone, since, head, f"refs/remotes/origin/{base}")
+
+
+def _pr_diff(repo: str, base: str, head: str) -> str:
+    clone = worktrees.fetched_clone(
+        worktrees.work_root(None), repo, (head,), worktrees.url_template(None)
+    )
+    return pr_diff(clone, head, f"refs/remotes/origin/{base}")
 
 
 def _qa_targets(repo: str, head: str, manifests: tuple[str, ...]) -> tuple[Resolution, ...]:

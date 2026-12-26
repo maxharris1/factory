@@ -22,6 +22,7 @@ from lib.feeder_gates import (
     is_main_fix,
     limit_references,
     path_matches,
+    unfenced_lines,
 )
 from lib.github_actions import CI_SKIP_DIRECTIVE
 from lib.handoff import Handoff, HandoffError, format_comment, parse_comment
@@ -141,13 +142,7 @@ class IntakeTemplate:
 
 
 def _unfenced(body: str) -> list[str]:
-    code = {
-        index
-        for token in BLOCK_MARKDOWN.parse(body or "")
-        if token.type in ("code_block", "fence") and token.map
-        for index in range(*token.map)
-    }
-    return [line for index, line in enumerate((body or "").splitlines()) if index not in code]
+    return list(unfenced_lines(body))
 
 
 def _heading_text(inline: Token) -> str:

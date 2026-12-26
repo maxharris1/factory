@@ -181,6 +181,7 @@ class Broker:
     state_dir: Path
     approver: str
     owner: str
+    repo: str | None
     launch: Callable[[Attempt, Callable[[Attempt, str, str | None, object], AuditEntry]], None]
     claims: ClaimLock
     transport: ByteTransport = field(default_factory=SshTransport)
@@ -315,7 +316,7 @@ class Broker:
         if self.db.is_file():
             try:
                 with closing(sqlite3.connect(self.db, timeout=30, isolation_level=None)) as connection:
-                    account_doctor.run(connection, config, self.transport, self.clock(), self.owner)
+                    account_doctor.run(connection, config, self.transport, self.clock(), self.repo)
                     for dev, ok in pushed.items():
                         account_diagnostics.record(
                             connection, account=account.id, device=dev, now=self.clock(),
@@ -489,10 +490,10 @@ def main(argv: list[str]) -> int:
     state_dir.mkdir(parents=True, exist_ok=True)
     db = args.db or Path(os.environ.get("ORCH_DB") or state_dir / "orch.db")
     stop = threading.Event()
-    runner = signin_attempt.Runner(relay=relay, machines=args.machines, db=db,
-                                   repo=self_deploy.own_repo(ROOT), stop=stop)
+    repo = self_deploy.own_repo(ROOT)
+    runner = signin_attempt.Runner(relay=relay, machines=args.machines, db=db, repo=repo, stop=stop)
     broker = Broker(relay, args.machines, db, state_dir, approver=settings.approver,
-                    owner=settings.spool_owner, launch=runner.run,
+                    owner=settings.spool_owner, repo=repo, launch=runner.run,
                     claims=settings_apply.claim_lock(db))
     machines_config = health.load_machines(args.machines)
     beater = health.Beater(db, health.SIGNIN_BROKER, devices=[orch_host(machines_config)],
