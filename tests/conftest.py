@@ -54,6 +54,7 @@ FAST_TEST_FILES: frozenset[str] = frozenset({
 })
 
 
+@functools.cache
 def _fast_test_key(path: Path) -> str:
     resolved = path.resolve()
     if resolved.is_relative_to(_TESTS_DIR):
@@ -188,6 +189,30 @@ def pytest_configure(config: pytest.Config) -> None:
 @pytest.hookimpl(optionalhook=True)
 def pytest_configure_node(node) -> None:
     node.workerinput["unguarded_env"] = dict(_unguarded_env)
+
+
+_only_files = pytest.StashKey[frozenset[str] | None]()
+
+
+def _files_named(config: pytest.Config) -> frozenset[str] | None:
+    """The files a command line names, None when it names anything else."""
+    if config.option.pyargs:
+        return None
+    files = {os.path.abspath(os.path.join(config.invocation_params.dir, arg.partition("[")[0].split("::")[0]))
+             for arg in config.args}
+    return frozenset(files) if files and all(map(os.path.isfile, files)) else None
+
+
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    """Skip test files the command line does not name, when it names only files.
+
+    For each file named, pytest otherwise builds a collector for every file in `tests/` again."""
+    if _only_files not in config.stash:
+        config.stash[_only_files] = _files_named(config)
+    named = config.stash[_only_files]
+    if named is None or str(collection_path) in named or collection_path.is_dir():
+        return None
+    return True
 
 
 def unguarded_env() -> dict[str, str]:
