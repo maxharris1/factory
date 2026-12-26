@@ -20,6 +20,7 @@ def gated_source(factory, raw, head, *, changes=None, github=None, base_sha=None
     source.fed_pulls = FedPulls()
     source.wall = lambda: 2000000000.0
     source._record = lambda *args: None
+    source._files_disagree = {}
     pull = {"head": {"sha": head}, "base": {"ref": "main", **({"sha": base_sha} if base_sha else {})}}
     return source._gated_ci(
         "owner/repo", "42", "42", factory, pull, raw, {"changed_files": []}, fresh=True

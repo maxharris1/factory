@@ -46,10 +46,11 @@ clone and no cache.
   before any write.
 - stable_patch_id: GET pulls/<n> for base.ref, then compare/<base>...<head>
   as a diff (the three-dot form diffs head against its merge base, so it
-  is the PR's own diff), piped to `git patch-id --stable`. It raises, so
+  is the PR's own diff), piped to `git patch-id --verbatim`. It raises, so
   T4 queues a re-review, on any gh error, an empty diff, a diff naming a
   binary file (GitHub's diff omits binary content, so two heads differing
-  only there would match), or a git failure or timeout.
+  only there would match), a diff that is not UTF-8 (decoding replaced the
+  bytes), or a git failure or timeout.
 - file_repo_issue and comment_once (issue #259): GET issues?state=all&since=
   (the row's time less an hour, for clock skew) or the PR's comments, and
   return the earlier write when a body carries the marker line; only then
@@ -76,7 +77,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from itertools import compress
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import quote
 
 from lib.dispatch.helpers import _base_mismatch
@@ -118,6 +119,7 @@ from lib.followups import (
 )
 from lib.handoff import STATES
 from lib.hold import LabelEvent
+from lib.outbound import mask_fields
 from lib.pr_title import TITLE_LIMIT
 from lib.schema import AUT0_REPO
 
@@ -134,6 +136,7 @@ PULL_FILES_LIMIT = 3000
 GH_DRAIN_SECONDS = 2.0
 ANNOTATION_MEMO = 1024
 BASE_RUN_PAGES = 3
+BASE_READ_MEMO = 64
 
 _OWNER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 _REPO_NAME = re.compile(r"[A-Za-z0-9._-]{1,100}")
@@ -212,6 +215,10 @@ class GitHubAdapterError(ShipError, HttpAdapterError):
         self.rate_limited = rate_limited
 
 
+class PullFilesDisagree(GitHubAdapterError):
+    """GitHub answered, but its file list is not the PR's whole list."""
+
+
 class NotFastForwardError(GitHubAdapterError):
     pass
 
@@ -248,6 +255,39 @@ class GhResult:
 
 
 Runner = Callable[[Sequence[str], float], GhResult]
+_Parsed = TypeVar("_Parsed")
+
+
+@dataclass(frozen=True)
+class _BaseRun:
+    run_id: int
+    workflow: object
+    head: str
+    cancelled: bool
+    attempt: object
+    updated_at: object
+
+    @property
+    def settled(self) -> bool:
+        """A rerun changes both fields, so jobs read under them stay true."""
+        return isinstance(self.attempt, int) and isinstance(self.updated_at, str)
+
+
+def _base_run(run: Mapping[str, Any]) -> _BaseRun:
+    run_id = run.get("id")
+    if isinstance(run_id, bool) or not isinstance(run_id, int):
+        raise GitHubAdapterError("workflow run has no numeric id")
+    head = run.get("head_sha")
+    if not isinstance(head, str):
+        raise GitHubAdapterError("workflow run has no head sha")
+    return _BaseRun(
+        run_id,
+        run.get("workflow_id"),
+        head,
+        run.get("conclusion") == "cancelled",
+        run.get("run_attempt"),
+        run.get("updated_at"),
+    )
 
 
 def run_gh(argv: Sequence[str], timeout: float) -> GhResult:
@@ -285,10 +325,11 @@ def _kill_group(process: subprocess.Popen[bytes]) -> None:
 
 
 def git_patch_id(diff: str, timeout: float) -> str:
-    """`git patch-id --stable` of diff. It needs no repository."""
+    """`git patch-id --verbatim` of diff: stable, and whitespace counts, since
+    indentation can change what the code does. It needs no repository."""
     try:
         completed = subprocess.run(
-            ["git", "patch-id", "--stable"],
+            ["git", "patch-id", "--verbatim"],
             input=diff,
             capture_output=True,
             text=True,
@@ -328,6 +369,8 @@ class GitHubReviewActions:
         self.warning_sink: Callable[[str], None] | None = None
         self._contradictions_logged: set[tuple[str, str, int | str]] = set()
         self._completed_run_annotations: dict[tuple[str, int], tuple[str, ...]] = {}
+        self._base_run_pages: dict[str, tuple[str | None, tuple[_BaseRun, ...]]] = {}
+        self._base_run_jobs: dict[tuple[str, str], dict[_BaseRun, tuple[dict[str, Any], ...]]] = {}
         self._memo_lock = threading.Lock()
 
     def set_state(self, ticket: TrackedTicket, state: str) -> None:
@@ -358,6 +401,8 @@ class GitHubReviewActions:
             raise GitHubAdapterError("the PR diff is empty")
         if _BINARY_DIFF.search(diff):
             raise GitHubAdapterError("the PR diff names a binary file")
+        if "\ufffd" in diff:
+            raise GitHubAdapterError("the PR diff is not UTF-8")
         return git_patch_id(diff, self.timeout_seconds)
 
     def is_merged(self, ticket: TrackedTicket, head: str) -> bool:
@@ -959,11 +1004,21 @@ class GitHubReviewActions:
         pull = _object(self._json(f"{_repo_path(repo)}/pulls/{_number(number)}"))
         return _sha(_object(pull.get("head")).get("sha"), "pull request head")
 
-    def pull_files(self, repo: str, number: str) -> tuple[str, ...]:
+    def pull_files(self, repo: str, number: str, listed_count: object) -> tuple[str, ...]:
         """Every path the PR's diff against base touches, all pages, with a
-        rename's old path too (issue #86 hold paths). GitHub lists at most
-        3000 files; a PR at that limit is refused rather than read short."""
-        return self._pull_file_paths(repo, number, expected_count=None)
+        rename's old path too (issue #86 hold paths). listed_count is the PR's
+        own changed_files; a list that disagrees with it is refused. GitHub
+        lists at most 3000 files; a PR at that limit is refused rather than
+        read short."""
+        files, paths = self._pull_file_paths(repo, number, use_cache=True)
+        if files >= PULL_FILES_LIMIT:
+            raise PullFilesDisagree("pull request lists 3000 or more files")
+        if type(listed_count) is int and files != listed_count:
+            raise PullFilesDisagree(
+                "pull request file list disagrees with its changed_files",
+                safe_detail=f"pull request lists {files} files but reports {listed_count} changed",
+            )
+        return paths
 
     def merged_pull_files(
         self, repo: str, number: str, head: str, observed_count: int | None
@@ -974,13 +1029,16 @@ class GitHubReviewActions:
         count = pull.get("changed_files")
         if type(count) is not int or count < 0 or (observed_count is not None and count != observed_count):
             raise GitHubAdapterError("merged pull request file count was not confirmed")
-        return self._pull_file_paths(repo, number, expected_count=count)
+        files, paths = self._pull_file_paths(repo, number, use_cache=False)
+        if files != count:
+            raise GitHubAdapterError("merged pull request file list is incomplete")
+        return paths
 
-    def _pull_file_paths(self, repo: str, number: str, expected_count: int | None) -> tuple[str, ...]:
+    def _pull_file_paths(self, repo: str, number: str, *, use_cache: bool) -> tuple[int, tuple[str, ...]]:
         endpoint = f"{_repo_path(repo)}/pulls/{_number(number)}/files?per_page=100"
         paths: set[str] = set()
         previous_paths: set[str] = set()
-        for page in self._pages(endpoint, use_cache=expected_count is None):
+        for page in self._pages(endpoint, use_cache=use_cache):
             if not isinstance(page, list):
                 raise GitHubAdapterError("pull request files page is not a list")
             for item in page:
@@ -994,11 +1052,7 @@ class GitHubReviewActions:
                     if not isinstance(previous, str) or not previous:
                         raise GitHubAdapterError("pull request file has no previous_filename")
                     previous_paths.add(previous)
-        if expected_count is None and len(paths) >= PULL_FILES_LIMIT:
-            raise GitHubAdapterError("pull request lists 3000 or more files")
-        if expected_count is not None and len(paths) != expected_count:
-            raise GitHubAdapterError("merged pull request file list is incomplete")
-        return tuple(sorted(paths | previous_paths))
+        return len(paths), tuple(sorted(paths | previous_paths))
 
     def label_events(self, repo: str, number: str) -> tuple[LabelEvent, ...]:
         """The PR's labeled and unlabeled events, all pages (issue #86)."""
@@ -1414,60 +1468,102 @@ class GitHubReviewActions:
         )
 
     def base_checks(self, repo: str, branch: str) -> dict[str, BaseCheck]:
+        """Each check's latest result on branch, from its completed push runs.
+
+        The poller asks every cycle, and the answer changes only when a run
+        completes. So each page of runs is a conditional read, which GitHub does
+        not bill when it answers 304, and a finished run's jobs are kept until
+        the run's attempt or updated_at changes.
+        """
         path = _repo_path(repo)
-        runs_by_workflow: dict[object, list[tuple[int, str, bool]]] = {}
+        runs_by_workflow: dict[object, list[_BaseRun]] = {}
         for number in range(1, BASE_RUN_PAGES + 1):
-            page = _object(
-                self._json(
-                    f"{path}/actions/runs?branch={quote(_branch(branch), safe='')}"
-                    f"&event=push&status=completed&per_page=100&page={number}"
-                )
+            runs = self._base_runs(
+                f"{path}/actions/runs?branch={quote(_branch(branch), safe='')}"
+                f"&event=push&status=completed&per_page=100&page={number}"
             )
-            runs = page.get("workflow_runs")
-            if not isinstance(runs, list):
-                raise GitHubAdapterError("workflow runs page has no workflow_runs list")
-            for run in map(_object, runs):
-                run_id = run.get("id")
-                if isinstance(run_id, bool) or not isinstance(run_id, int):
-                    raise GitHubAdapterError("workflow run has no numeric id")
-                head = run.get("head_sha")
-                if not isinstance(head, str):
-                    raise GitHubAdapterError("workflow run has no head sha")
-                cancelled = run.get("conclusion") == "cancelled"
-                runs_by_workflow.setdefault(run.get("workflow_id"), []).append(
-                    (run_id, head, cancelled)
-                )
+            for run in runs:
+                runs_by_workflow.setdefault(run.workflow, []).append(run)
             if len(runs) < 100:
                 break
-        read: list[tuple[int, str, bool, object]] = []
-        for workflow, workflow_runs in runs_by_workflow.items():
-            for run_id, head, cancelled in sorted(workflow_runs, reverse=True):
-                read.append((run_id, head, cancelled, workflow))
-                if not cancelled:
+        read: list[_BaseRun] = []
+        for workflow_runs in runs_by_workflow.values():
+            for run in sorted(workflow_runs, key=lambda run: run.run_id, reverse=True):
+                read.append(run)
+                if not run.cancelled:
                     break
+        held = self._base_run_jobs.get((path.lower(), branch), {})
+        kept: dict[_BaseRun, tuple[dict[str, Any], ...]] = {}
         checks: dict[str, BaseCheck] = {}
         inventories: dict[object, set[str]] = {}
-        for run_id, head, cancelled, workflow in sorted(read, key=lambda run: run[0], reverse=True):
-            jobs = list(map(_object, self._run_jobs(f"{path}/actions/runs/{run_id}/jobs")))
-            inventory = inventories.get(workflow) or {str(job.get("name")) for job in jobs}
-            inventories[workflow] = inventory
+        for run in sorted(read, key=lambda run: run.run_id, reverse=True):
+            jobs = held.get(run)
+            if jobs is None:
+                jobs = tuple(map(_object, self._run_jobs(f"{path}/actions/runs/{run.run_id}/jobs")))
+            if run.settled and jobs and all(isinstance(job.get("conclusion"), str) for job in jobs):
+                kept[run] = tuple({key: job.get(key) for key in ("id", "name", "conclusion")} for job in jobs)
+            inventory = inventories.get(run.workflow) or {str(job.get("name")) for job in jobs}
+            inventories[run.workflow] = inventory
             for job in jobs:
                 job_id, name, conclusion = job.get("id"), str(job.get("name")), job.get("conclusion")
                 if isinstance(job_id, bool) or not isinstance(job_id, int):
                     raise GitHubAdapterError("run job has no numeric id")
-                if cancelled and conclusion == "cancelled" or inventory and name not in inventory:
+                if run.cancelled and conclusion == "cancelled" or inventory and name not in inventory:
                     continue
                 checks.setdefault(
                     name,
                     BaseCheck(
                         name,
                         conclusion if isinstance(conclusion, str) else None,
-                        str(run_id),
+                        str(run.run_id),
                         str(job_id),
-                        head,
+                        run.head,
                     ),
                 )
+        self._hold(self._base_run_jobs, (path.lower(), branch), kept)
         return checks
+
+    def _base_runs(self, endpoint: str) -> tuple[_BaseRun, ...]:
+        def parse(document: object) -> tuple[_BaseRun, ...]:
+            listed = _object(document).get("workflow_runs")
+            if not isinstance(listed, list):
+                raise GitHubAdapterError("workflow runs page has no workflow_runs list")
+            return tuple(_base_run(_object(run)) for run in listed)
+
+        etag, runs = self._read_unless_unchanged(endpoint, self._base_run_pages.get(endpoint), parse)
+        self._hold(self._base_run_pages, endpoint, (etag, runs))
+        return runs
+
+    def _read_unless_unchanged(
+        self, endpoint: str, held: tuple[str | None, _Parsed] | None, parse: Callable[[object], _Parsed]
+    ) -> tuple[str | None, _Parsed]:
+        """endpoint's (ETag, parsed answer), or held when GitHub answers its ETag with 304.
+
+        GitHub does not bill a 304. Any other failure is raised, never answered from held.
+        """
+        args = ["api", "--include", endpoint]
+        if held is not None and held[0] is not None:
+            args[2:2] = ["-H", f"If-None-Match: {held[0]}"]
+        result: list[GhResult] = []
+        try:
+            text = self._gh(args, route=f"gh api {_route((endpoint,))}", seen=result.append)
+        except GitHubAdapterError:
+            if held is not None and result and _included_status(result[0].stdout) == 304:
+                return held
+            raise
+        try:
+            document = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise GitHubAdapterError(f"gh returned malformed JSON: {exc}") from exc
+        return _included_etag(result[0].stdout), parse(document)
+
+    def _hold(self, memo: dict[Any, Any], key: object, value: object) -> None:
+        """Keep value as the newest entry, dropping the oldest past BASE_READ_MEMO."""
+        with self._memo_lock:
+            memo.pop(key, None)
+            memo[key] = value
+            if len(memo) > BASE_READ_MEMO:
+                del memo[next(iter(memo))]
 
     def _run_jobs(self, endpoint: str) -> list[object]:
         jobs: list[object] = []
@@ -1582,7 +1678,8 @@ class GitHubReviewActions:
         partial_graphql: bool = False,
         use_cache: bool = True,
     ) -> str:
-        """One gh api call. cache_ttl caches this call even when it is a
+        """One gh api call; a secret in a title, body or message it writes is
+        masked. cache_ttl caches this call even when it is a
         GraphQL query (gh caches POSTs to graphql too), so pass it only for
         a read. partial_graphql returns GraphQL data that came back with
         errors (gh exits 1 then); the caller checks the errors."""
@@ -1591,10 +1688,18 @@ class GitHubReviewActions:
             argv.extend(("--cache", cache_ttl))
         elif use_cache and self.cache_ttl is not None and _is_read(args):
             argv.extend(("--cache", self.cache_ttl))
-        argv.extend(args)
+        argv.extend(mask_fields(args))
         return self._gh(argv, route=f"gh api {_route(args)}", partial_graphql=partial_graphql)
 
-    def _gh(self, args: Sequence[str], *, route: str, partial_graphql: bool = False) -> str:
+    def _gh(
+        self,
+        args: Sequence[str],
+        *,
+        route: str,
+        partial_graphql: bool = False,
+        seen: Callable[[GhResult], None] | None = None,
+    ) -> str:
+        """seen gets the raw result, headers and all, before a failure is raised."""
         try:
             result = self.runner([*self.gh, *args], self.timeout_seconds)
         except subprocess.TimeoutExpired as exc:
@@ -1609,6 +1714,8 @@ class GitHubReviewActions:
                 f"gh could not run: {type(exc).__name__}",
                 safe_detail=f"{route} could not run: {type(exc).__name__}",
             ) from exc
+        if seen is not None:
+            seen(result)
         if result.returncode != 0 and partial_graphql and _has_graphql_data(result.stdout):
             return result.stdout
         included = "--include" in args or "-i" in args
@@ -2425,6 +2532,13 @@ def rate_limited(status: int | None, stdout: str, stderr: str) -> bool:
 def _included_status(stdout: str) -> int | None:
     found = _INCLUDED_STATUS.match(stdout)
     return int(found.group(1)) if found is not None else None
+
+
+def _included_etag(stdout: str) -> str | None:
+    if not stdout.startswith("HTTP/"):
+        return None
+    found = re.search(r"(?im)^etag:[ \t]*(\S[^\r\n]*?)[ \t]*\r?$", _header_block(stdout))
+    return found.group(1) if found is not None else None
 
 
 def _header_block(stdout: str) -> str:

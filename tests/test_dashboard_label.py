@@ -293,19 +293,20 @@ def test_a_github_failure_shows_its_status_and_is_audited(
 ) -> None:
     del fake_github.issues[(REPO, 7)]
     assert label(label_client, f"{REPO}#7") == (
-        502, {"error": "github", "github_status": 404, "hint": server_module.GITHUB_HINT})
+        502, {"error": "github", "github_status": 404, "hint": server_module.GITHUB_HINT, "sent": False})
     assert audit_lines(audit) == [{**audit_line(f"{REPO}#7", READY, "github"), "github_status": 404}]
 
 
-@pytest.mark.parametrize("cut,written", [
-    (rf"GET /repos/{REPO}/issues/7", []),
-    (rf"POST /repos/{REPO}/issues/7/labels", [READY]),
+@pytest.mark.parametrize("cut,written,unsent", [
+    (rf"GET /repos/{REPO}/issues/7", [], {"sent": False}),
+    (rf"GET /repos/{REPO}/labels.*", [], {"sent": False}),
+    (rf"POST /repos/{REPO}/issues/7/labels", [READY], {}),
 ])
 def test_a_github_connection_cut_mid_reply_is_audited(
-    label_client: Client, fake_github: FakeGitHub, audit: Path, cut: str, written: list[str]
+    label_client: Client, fake_github: FakeGitHub, audit: Path, cut: str, written: list[str], unsent: dict
 ) -> None:
     fake_github.cut = cut
-    assert label(label_client, f"{REPO}#7") == (502, {"error": "github", "github_status": 200})
+    assert label(label_client, f"{REPO}#7") == (502, {"error": "github", "github_status": 200, **unsent})
     assert fake_github.issues[(REPO, 7)]["labels"] == written
     assert audit_lines(audit) == [{**audit_line(f"{REPO}#7", READY, "github"), "github_status": 200}]
 
@@ -629,7 +630,7 @@ def test_label_state_refusals_write_no_audit(
     assert not audit.exists() or audit.read_text(encoding="utf-8") == ""
 
 
-def test_label_state_auth_csrf_non_approver_and_github_401_signout(
+def test_label_state_auth_csrf_non_approver_and_github_401(
     label_client: Client, fake_github: FakeGitHub, audit: Path
 ) -> None:
     assert label_client.post("/api/label/state", {"ref": f"{REPO}#34"},
@@ -638,10 +639,11 @@ def test_label_state_auth_csrf_non_approver_and_github_401_signout(
     assert label_state(label_client, f"{REPO}#34") == (403, {"error": "not-approver"})
     assert label_client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
     fake_github.fail = 401
-    assert label_state(label_client, f"{REPO}#34") == (502, {"error": "github", "github_status": 401})
+    assert label_state(label_client, f"{REPO}#34") == (
+        502, {"error": "github", "github_status": 401, "retry": True, "sent": False})
     fake_github.fail = None
-    assert label_client.session()["signed_in"] is False
-    assert label_state(label_client, f"{REPO}#34") == (401, {"error": "no-session"})
+    assert label_client.session()["signed_in"] is True
+    assert label_state(label_client, f"{REPO}#34")[0] == 200
     assert not audit.exists() or audit.read_text(encoding="utf-8") == ""
 
 
@@ -650,13 +652,14 @@ def test_label_state_auth_csrf_non_approver_and_github_401_signout(
     ("hold", f"{REPO}#34", HOLD),
     ("release", f"{REPO}#34", HOLD),
 ])
-def test_github_401_signs_out_and_is_audited_for_new_ops(
+def test_github_401_keeps_the_session_and_is_audited_for_new_ops(
     label_client: Client, fake_github: FakeGitHub, audit: Path, op: str, ref: str, shown: str
 ) -> None:
     fake_github.fail = 401
-    assert label(label_client, ref, op=op) == (502, {"error": "github", "github_status": 401})
+    assert label(label_client, ref, op=op) == (
+        502, {"error": "github", "github_status": 401, "retry": True, "sent": False})
     fake_github.fail = None
-    assert label_client.session()["signed_in"] is False
+    assert label_client.session()["signed_in"] is True
     assert audit_lines(audit) == [{**audit_line(ref, shown, "github", op=op), "github_status": 401}]
 
 

@@ -4,7 +4,14 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from lib.dispatch.constants import HARNESS_WORK, TERMINAL_STATES, WATCHED_STATES
-from lib.dispatch.helpers import _planner_harness, _route_go, _scope
+from lib.dispatch.helpers import (
+    _comment_link,
+    _planner_harness,
+    _route_go,
+    _scope,
+    writer_conflicts,
+    writers_note,
+)
 from lib.dispatch.retry import _harness_job_active
 from lib.dispatch.types import Comment, TrackedTicket
 from lib.queue import JobRequest
@@ -132,6 +139,21 @@ class T1Mixin:
         if job.request.source_comment_id != comment.id:
             return True, f"deduped-{action}"
         self._polled[(ticket.repo.lower(), ticket.ticket_id)] = ticket
+        reviewer = ticket.factory.reviewer_harness
+        writers = self._started_writers(ticket) if "reviewer" in fields else ()
+        if writer_conflicts(writers, reviewer, ticket.factory.reviewer_model):
+            self.wake_grok_once(
+                ticket,
+                reason="blocked",
+                source_comment_id=comment.id,
+                detail=self._project_wake_detail(
+                    ticket,
+                    f"go {_comment_link(comment)} names {reviewer} as reviewer{writers_note(writers)}; "
+                    "the build goes on and an independent harness reviews it,"
+                    " or the ticket goes stuck after the build when none is available",
+                ),
+                once_key=f"go-reviewer:{comment.id}",
+            )
         self._set_workflow_state(ticket, state)
         return True, f"answered-{action}" if answered else f"queued-{action}"
 

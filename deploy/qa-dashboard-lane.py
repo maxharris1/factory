@@ -1233,7 +1233,7 @@ class SignInLane:
             if path == lane.prefix or path.startswith(f"{lane.prefix}/"):
                 lane.control(handler, path)
                 return
-            if handler._cookie(LANE_COOKIE) != lane.name:
+            if lane.name not in handler._cookies(LANE_COOKIE):
                 getattr(base, method)(handler)
                 return
             real, handler.server = handler.server, lane.server

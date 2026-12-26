@@ -63,9 +63,10 @@ naming the first failing target, or the exception after its traceback.
 `orch cleanup run --backlog --root [LOGIN@]DEVICE:PATH` (issue #1766) sweeps a
 work root DEVICE no longer lists in machines.yml with the same backlog plan,
 once per ssh login the device lists (or once as LOGIN). Its device steps get
-`--owner-guard`: a job with any entry under `jobs/` another user owns is kept
-`not-owner`, and old `jobs-kept/` archives are pruned only when this user owns
-that folder. A root without `jobs/` fails that target.
+`--owner-guard`: a job with any entry under `jobs/` another user owns is left
+alone, and kept `not-owner` when the step would otherwise look at it. Old
+`jobs-kept/` archives are pruned only when that folder is no symlink and this
+user owns it. A root without `jobs/` fails that target.
 
 `expire_replays` names each bot replay (a `job_telemetry` row with a
 `replay_dir` and no `parent_job_id`) whose row and job finished before
@@ -1117,6 +1118,17 @@ def _owner(path: Path) -> int:
     return path.lstat().st_uid
 
 
+def _inspected(root: Path, plan: Plan) -> set[str]:
+    """The job ids this step acts on or reports, whoever owns their entries."""
+    jobs = root / "jobs"
+    if plan.step == FINISH:
+        return set(filter(plan.owns, _job_folders(jobs, SET_ASIDE)))
+    ids = {job_id for mark in ("", SET_ASIDE, GONE) for job_id in _job_folders(jobs, mark)}
+    ids.update(filter(_JOB_ID.fullmatch, job_leftovers.pending(root)))
+    leftovers = {record.stem for record in jobs.glob("*.json")}.union(_job_folders(jobs, remote.JOB_TMP))
+    return set(filter(plan.owns, ids | (leftovers & plan.finished)))
+
+
 def _guarded(root: Path, plan: Plan) -> tuple[Plan, dict[str, str]]:
     me = os.getuid()
     jobs = root / "jobs"
@@ -1131,16 +1143,14 @@ def _guarded(root: Path, plan: Plan) -> tuple[Plan, dict[str, str]]:
             continue
         owners.setdefault(job_id, set()).add(uid)
     foreign = {job_id for job_id, uids in owners.items() if uids != {me}}
-    kept = {job_id: NOT_OWNER for job_id in sorted(foreign) if plan.owns(job_id) and (
-        job_id in plan.finished or any(
-            (jobs / f"{job_id}{mark}").is_dir() for mark in ("", SET_ASIDE, GONE)))}
+    kept = {job_id: NOT_OWNER for job_id in sorted(foreign & _inspected(root, plan))}
     owned = frozenset(filter(plan.owns, owners)) - foreign
     return replace(plan, owned=owned), kept
 
 
 def _may_prune(root: Path) -> bool:
     archive = root / job_leftovers.KEPT_ROOT
-    return archive.is_dir() and _owner(archive) == os.getuid()
+    return archive.is_dir() and not archive.is_symlink() and _owner(archive) == os.getuid()
 
 
 def device_step(root: Path, plan: Plan, *, scan: Callable[[Path], set[str] | None] = jobs_held_open,
@@ -1306,7 +1316,7 @@ def root_targets(machines, spec: str) -> list[Target]:
         raise BadRoot(f"{name} is the local device")
     if not path.startswith("/"):
         raise BadRoot(f"{path!r} is not an absolute path")
-    path = posixpath.normpath(path)
+    path = "/" + posixpath.normpath(path).lstrip("/")  # normpath keeps a leading "//"
     if any(posixpath.normpath(root) == path
            for root in map(device.workdir_for, device.harnesses) if root):
         raise BadRoot(f"{path} is a work root {name} lists today")

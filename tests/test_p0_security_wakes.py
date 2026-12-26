@@ -394,7 +394,7 @@ def test_require_auth_reads_protects_html_and_qa_routes_without_exposing_snapsho
     )
     handler.client_address = ("127.0.0.1", 0)
     handler._action_client = lambda: "127.0.0.1"
-    handler._cookie = lambda _: None
+    handler._cookies = lambda _: []
     out: list[tuple[int, bytes]] = []
     handler._send = lambda code, data, *a, **kw: out.append((code, data))
     handler._json = lambda code, data: out.append((code, json.dumps(data).encode()))

@@ -207,6 +207,41 @@ def test_a_packed_read_nobody_asks_for_is_let_go() -> None:
     assert set(packed._held) == {"status.json"}
 
 
+def test_static_assets_are_gzipped_and_not_sent_again_until_they_change(site: Path, port: int) -> None:
+    def get(path: str, method: str = "GET", **headers: str) -> tuple[int, dict[str, str], bytes]:
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            connection.request(method, path, headers={k.replace("_", "-"): v for k, v in headers.items()})
+            response = connection.getresponse()
+            return response.status, {key.lower(): value for key, value in response.getheaders()}, response.read()
+        finally:
+            connection.close()
+
+    for name in ("app.css", "app.js", "auth.js"):
+        (site / name).write_text("one " * 500, encoding="utf-8")
+        _, plain, whole = get(f"/{name}")
+        code, packed, body = get(f"/{name}", Accept_Encoding="gzip")
+        assert (code, packed["content-encoding"], gzip.decompress(body)) == (200, "gzip", whole)
+        assert "content-encoding" not in plain and whole == b"one " * 500
+        etag = plain["etag"]
+        assert (packed["etag"], packed["vary"]) == (etag, "Accept-Encoding")
+        assert plain["cache-control"] == packed["cache-control"] == "private, no-cache"
+        for method in ("GET", "HEAD"):
+            code, same, body = get(f"/{name}", method, Accept_Encoding="gzip", If_None_Match=f'"old", {etag}')
+            assert (code, body, same["etag"]) == (304, b"", etag)
+            assert "content-length" not in same
+            for key, value in server_module.SECURITY_HEADERS.items():
+                assert key == "Cache-Control" or same[key.lower()] == value
+        (site / name).write_text("two", encoding="utf-8")
+        code, changed, body = get(f"/{name}", If_None_Match=etag)
+        assert (code, body) == (200, b"two") and changed["etag"] != etag
+    _, status, _ = get("/status.json")
+    assert status["cache-control"] == "no-store"
+    code, same, body = get("/status.json", If_None_Match=status["etag"])
+    assert (code, body, same["cache-control"]) == (304, b"", "no-store")
+    assert "etag" not in get("/index.html")[1]
+
+
 def test_pages_are_never_gzipped(port: int) -> None:
     headers, body = _raw_get(port, "/index.html", "gzip")
     assert ("content-encoding" in headers, body.decode()) == (False, INDEX)
@@ -2225,7 +2260,7 @@ def test_a_github_failure_shows_its_status_and_never_its_body(
 ) -> None:
     fake_github.fail = status
     status = status or 200
-    hint = {"hint": HINT} if status in (403, 404) else {}
+    hint = {"hint": HINT} if status in (403, 404) else {"retry": True} if status == 401 else {}
     assert act(act_client, "42", "another-round") == (
         502, {"error": "github", "github_status": status, **hint})
     assert fake_github.posts == []
@@ -2242,7 +2277,7 @@ def test_a_github_failure_reading_the_head_shows_its_status(
 ) -> None:
     fake_github.fail = 403
     assert act(act_client, "12", "ok", head=HEAD) == (
-        502, {"error": "github", "github_status": 403, "hint": HINT})
+        502, {"error": "github", "github_status": 403, "hint": HINT, "sent": False})
     assert fake_github.posts == []
     (line,) = audit_lines(audit)
     assert (line["result"], line["github_status"], line["head"], line["url"]) == (
@@ -2250,17 +2285,26 @@ def test_a_github_failure_reading_the_head_shows_its_status(
     assert_no_canary(act_client, audit)
 
 
+def test_only_an_ok_that_failed_at_the_head_says_it_was_not_sent(act_client: Client, fake_github) -> None:
+    lost = {"error": "github", "github_status": 200}
+    ok = {"repo": REPO, "pr": 34, "head": HEAD}
+    fake_github.cut = r"GET /repos/[^/]+/[^/]+/pulls/34"
+    assert act_client.post("/api/ok", ok) == (502, {**lost, "sent": False})
+    assert fake_github.posts == []
+    fake_github.cut = r"POST /repos/[^/]+/[^/]+/issues/34/comments"
+    assert act_client.post("/api/ok", ok) == (502, {**lost, "github_status": 201})
+    assert len(fake_github.posts) == 1
+
+
 @pytest.mark.parametrize("require_auth_reads,expected_path", [(False, "Path=/api"), (True, "Path=/;")])
-def test_github_401_on_head_clears_session_cookie_and_signs_out(
+def test_a_post_by_another_author_clears_the_session_cookie_and_signs_out(
     serve_actions, fake_github, require_auth_reads: bool, expected_path: str
 ) -> None:
     client = serve_actions(require_auth_reads=require_auth_reads)
-    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    assert client.sign_in(fake_github, OAUTH_VIA_APP_TOKEN) == "signed-in"
     assert "factory_session" in client.cookies
 
-    fake_github.fail = 401
-    status, data = client.post("/api/head", {"repo": REPO, "pr": 34})
-    assert (status, data) == (502, {"error": "github", "github_status": 401})
+    assert comment(client) == (502, {"error": "wrong-author"})
     set_cookies = [value for key, value in client.seen[-1][1] if key.lower() == "set-cookie"]
     assert any(
         c.startswith("factory_session=;") and "Max-Age=0" in c and expected_path in c
@@ -2642,22 +2686,17 @@ def test_a_github_answer_cut_after_its_status_reading_a_comment_shows_that_statu
     assert ask(ask_client) == (502, {"error": "github", "github_status": 200})
 
 
-@pytest.mark.parametrize("require_auth_reads,expected_path", [(False, "Path=/api"), (True, "Path=/;")])
-def test_github_401_reading_a_comment_ends_the_session_and_clears_the_cookie(
-    serve_actions, fake_github, actions_site: Path, require_auth_reads: bool, expected_path: str
+@pytest.mark.parametrize("require_auth_reads", [False, True])
+def test_github_401_reading_a_comment_keeps_the_session_and_the_cookie(
+    serve_actions, fake_github, actions_site: Path, require_auth_reads: bool
 ) -> None:
     (actions_site / "status.json").write_text(json.dumps(ACT_SNAPSHOT), encoding="utf-8")
     client = serve_actions(require_auth_reads=require_auth_reads)
     assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
     fake_github.fail = 401
-    assert ask(client) == (502, {"error": "github", "github_status": 401})
-    set_cookies = [value for key, value in client.seen[-1][1] if key.lower() == "set-cookie"]
-    assert any(
-        c.startswith("factory_session=;") and "Max-Age=0" in c and expected_path in c
-        for c in set_cookies
-    ), set_cookies
-    assert "factory_session" not in client.cookies
-    assert client.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
+    assert ask(client) == (502, {"error": "github", "github_status": 401, "retry": True})
+    assert not [value for key, value in client.seen[-1][1] if key.lower() == "set-cookie"]
+    assert client.session()["signed_in"] is True
 
 
 def test_ask_caches_a_comment_for_60_seconds(
@@ -4722,6 +4761,9 @@ def test_account_signin_poll_answers_only_the_starting_session(signin_client: Cl
     ("https://claude.com/cai/oauth/authorize", "https://claude.com/cai/oauth/authorize"),
     ("https://claude.ai/oauth/authorize?z-3jkM8JPaINxKLgegNEYNlWDI9HkbOC8PIfEd_W5Iksc",
      "https://claude.ai/oauth/authorize?z-3jkM8JPaINxKLgegNEYNlWDI9HkbOC8PIfEd_W5Iksc"),
+    ("https://claude.ai/oauth/authorize?z-" + "a" * 128, "https://claude.ai/oauth/authorize?z-" + "a" * 128),
+    ("https://claude.ai/oauth/authorize?z-" + "a" * 129, None),
+    ("https://claude.ai/oauth/authorize?z-" + "a" * 43 + "&next=x", None),
     ("https://claude.com.evil.example/cai/oauth/authorize", None),
     ("https://claude.ai.evil.example/oauth/authorize", None),
     ("https://evil.example/x", None),
@@ -5448,15 +5490,15 @@ def test_steer_pin_reports_a_github_failure_after_queueing(
     status, answer = steer(steer_client, payload={**NUDGE, "pin_to_pr": True})
     assert status == 202
     assert answer == {"id": answer["id"], "job_id": STEER_RUNNING_JOB, "op": "nudge", "status": "queued",
-                      "pinned": False, "pin_error": "github", "github_status": code}
+                      "pinned": False, "pin_error": "github", "github_status": code,
+                      **({"retry": True} if code == 401 else {})}
     assert len(_spooled(steer_spool, STEER_RUNNING_JOB)) == 1
     line = _queued_line(audit)
     assert (line["pinned"], line["pin_result"], line["github_status"]) == (False, "github", code)
     set_cookies = [value for key, value in steer_client.seen[-1][1] if key.lower() == "set-cookie"]
-    cleared = any(c.startswith("factory_session=;") and "Max-Age=0" in c for c in set_cookies)
-    assert cleared is (code == 401), set_cookies
+    assert set_cookies == []
     fake_github.fail = None
-    assert steer_client.session()["signed_in"] is (code != 401)
+    assert steer_client.session()["signed_in"] is True
 
 
 def test_steer_pin_without_a_github_http_status_reports_none(
@@ -5504,7 +5546,7 @@ def _read_only_session_files(monkeypatch) -> None:
     monkeypatch.setattr(server_module.os, "unlink", read_only_unlink)
 
 
-def test_steer_pin_keeps_the_github_401_when_session_cleanup_fails(
+def test_steer_pin_keeps_the_github_401_when_the_session_store_is_read_only(
     serve_actions, fake_github, actions_site: Path, audit: Path, steer_spool: Path,
     session_store: Path, monkeypatch
 ) -> None:
@@ -5516,27 +5558,25 @@ def test_steer_pin_keeps_the_github_401_when_session_cleanup_fails(
     status, answer = steer(client, payload={**NUDGE, "pin_to_pr": True})
     assert status == 202
     assert answer == {"id": answer["id"], "job_id": STEER_RUNNING_JOB, "op": "nudge", "status": "queued",
-                      "pinned": False, "pin_error": "session-store", "github_status": 401}
+                      "pinned": False, "pin_error": "github", "github_status": 401, "retry": True}
     assert len(_spooled(steer_spool, STEER_RUNNING_JOB)) == 1
     line = _queued_line(audit)
-    assert (line["pin_result"], line["github_status"]) == ("session-store", 401)
+    assert (line["pin_result"], line["github_status"]) == ("github", 401)
     set_cookies = [value for key, value in client.seen[-1][1] if key.lower() == "set-cookie"]
     assert not any(c.startswith("factory_session=;") for c in set_cookies), set_cookies
     assert len(list(session_store.iterdir())) == 1
 
 
-def test_a_failed_session_cleanup_after_github_401_keeps_the_session_on_existing_routes(
+def test_a_failed_session_cleanup_after_a_wrong_author_keeps_the_session_on_existing_routes(
     serve_actions, fake_github, session_store: Path, monkeypatch
 ) -> None:
     client = serve_actions(session_store=session_store)
-    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    assert client.sign_in(fake_github, OAUTH_VIA_APP_TOKEN) == "signed-in"
     _read_only_session_files(monkeypatch)
-    fake_github.fail = 401
     assert comment(client) == (500, {"error": "session-store"})
     set_cookies = [value for key, value in client.seen[-1][1] if key.lower() == "set-cookie"]
     assert not any(c.startswith("factory_session=;") for c in set_cookies), set_cookies
     assert len(list(session_store.iterdir())) == 1
-    fake_github.fail = None
     assert client.session()["signed_in"] is True
 
 
@@ -5698,7 +5738,7 @@ def test_session_store_never_writes_plaintext_token_csrf_or_cookie_key(
     assert not GITHUB_CREDENTIAL.search(content)
 
 
-def test_persistent_session_rejects_tampering_wrong_key_wrong_ip_symlink_and_expiry(
+def test_persistent_session_rejects_tampering_wrong_key_symlink_and_expiry(
     actions_site: Path, fake_github: FakeGitHub, session_store: Path, tmp_path: Path
 ) -> None:
     srv1, t1 = _start_persistent(actions_site, fake_github, session_store)
@@ -5715,12 +5755,10 @@ def test_persistent_session_rejects_tampering_wrong_key_wrong_ip_symlink_and_exp
     store = server_module.SessionStore(session_store)
     try:
         wrong_key = b"\x55" * 32
-        assert store.load(session_id, wrong_key, client_ip="127.0.0.1") is None
+        assert store.load(session_id, wrong_key) is None
 
         valid_key = server_module._b64d(key_b64)
         assert valid_key is not None
-        assert store.load(session_id, valid_key, client_ip="100.64.0.99") is None
-        assert store.load(session_id, valid_key, client_ip="") is None
 
         for field, bad_value in (
             ("expires_at", int(time.time()) + 999999999),
@@ -5731,19 +5769,21 @@ def test_persistent_session_rejects_tampering_wrong_key_wrong_ip_symlink_and_exp
             tampered = json.loads(original_bytes)
             tampered[field] = bad_value
             stored_file.write_text(json.dumps(tampered), encoding="utf-8")
-            assert store.load(session_id, valid_key, client_ip="127.0.0.1") is None
+            assert store.load(session_id, valid_key) is None
 
         outside = tmp_path / "outside.json"
         outside.write_bytes(original_bytes)
         stored_file.unlink()
         stored_file.symlink_to(outside)
-        assert store.load(session_id, valid_key, client_ip="127.0.0.1") is None
+        assert store.load(session_id, valid_key) is None
         stored_file.unlink()
 
         stored_file.write_bytes(original_bytes)
-        loaded = store.load(session_id, valid_key, client_ip="127.0.0.1")
+        loaded = store.load(session_id, valid_key)
         assert loaded is not None and loaded[1] == MAX_TOKEN
-        assert store.load(session_id, valid_key, client_ip="127.0.0.1", now=loaded[4] + 1) is None
+        assert store.load(session_id, valid_key, now=loaded[4] + 1) is None
+        assert stored_file.exists()  # the clock may be wrong; the next save prunes it
+        assert stored_file.stem in store._prune_locked(loaded[4] + 1, keep=set())
         assert not stored_file.exists()
     finally:
         store.close()
@@ -5761,12 +5801,12 @@ def test_persistent_session_mac_covers_every_envelope_metadata_key(
 
     store = server_module.SessionStore(session_store)
     try:
-        assert store.load(session_id, key, client_ip="127.0.0.1") is not None
+        assert store.load(session_id, key) is not None
         for field in sorted(set(original) - {"salt", "ct", "tag"}):
             value = original[field]
-            tampered = {**original, field: value + 1 if isinstance(value, int) else ""}
+            tampered = {**original, field: value + 1 if isinstance(value, int) else "x"}
             stored_file.write_text(json.dumps(tampered), encoding="utf-8")
-            assert store.load(session_id, key, client_ip="127.0.0.1") is None, field
+            assert store.load(session_id, key) is None, field
     finally:
         store.close()
 
@@ -5810,74 +5850,25 @@ def test_persistent_session_follows_a_device_across_tailnet_ipv4_and_ipv6(
 
 
 @pytest.mark.skipif(not HAS_TCP_TABLE, reason="needs /proc/net/tcp")
-def test_persistent_session_still_refuses_other_devices_over_either_family(
-    tailnet_proxy, fake_github: FakeGitHub
+@pytest.mark.parametrize("restart", [False, True])
+def test_a_session_follows_its_cookie_to_every_listed_address_and_to_no_other(
+    tailnet_proxy, fake_github: FakeGitHub, restart: bool
 ) -> None:
     device = tailnet_proxy()
     assert device.sign_in(fake_github, MAX_TOKEN, **_via(LISTED_V6)) == "signed-in"
-    device.port = tailnet_proxy().port
-    for other in (OTHER_LISTED, "fd7a:115c:a1e0::8"):
-        status, data = device.raw("GET", "/api/session", headers=_via(other))
-        assert (status, json.loads(data)["signed_in"]) == (200, False), other
-        assert device.raw("GET", "/", headers=_via(other))[0] == 401, other
+    if restart:
+        device.port = tailnet_proxy().port
+    # Unlisted first, so that no listed read has loaded the session yet.
     for unlisted in ("100.64.0.9", "fd7a:115c:a1e0::9", "fd7a:115c:a1e0::99"):
         assert device.raw("GET", "/api/session", headers=_via(unlisted))[0] == 404, unlisted
-        assert device.post("/api/signin", **_via(unlisted))[0] == 404, unlisted
-
-
-LEGACY_ID, LEGACY_KEY = "legacy-session-id-0123456789abcdefghij", b"\x42" * 32
-
-
-def _store_legacy_session(session_store: Path) -> str:
-    store = server_module.SessionStore(session_store)
-    try:
-        store.save(LEGACY_ID, LEGACY_KEY, login="maxharris1", token=MAX_TOKEN, csrf="legacy-csrf",
-                   client_ip=OWN, created_ns=time.time_ns(),
-                   expires_at=int(time.time()) + 86400)
-    finally:
-        store.close()
-    return f"{LEGACY_ID}.{server_module._b64e(LEGACY_KEY)}"
-
-
-@pytest.mark.skipif(not HAS_TCP_TABLE, reason="needs /proc/net/tcp")
-def test_a_session_stored_under_the_nodes_own_address_moves_to_its_only_listed_device(
-    tailnet_proxy, fake_github: FakeGitHub, session_store: Path
-) -> None:
-    device = tailnet_proxy(clients=(LISTED,))
-    device.cookies["factory_session"] = _store_legacy_session(session_store)
-    assert device.raw("GET", "/", headers=_via(LISTED_V6))[0] == 200
-    status, data = device.raw("GET", "/api/session", headers=_via(LISTED))
-    assert status == 200 and json.loads(data)["signed_in"] is True
-
-    device.port = tailnet_proxy().port
-    assert device.raw("GET", "/", headers=_via(OTHER_LISTED))[0] == 401
-    assert device.raw("GET", "/", headers=_via(LISTED_V6))[0] == 200
-    store = server_module.SessionStore(session_store)
-    try:
-        assert store.load(LEGACY_ID, LEGACY_KEY, client_ip=OWN) is None
-        assert store.load(LEGACY_ID, LEGACY_KEY, client_ip=LISTED) is not None
-    finally:
-        store.close()
-
-
-@pytest.mark.skipif(not HAS_TCP_TABLE, reason="needs /proc/net/tcp")
-def test_a_session_stored_under_the_nodes_own_address_stays_closed_when_several_devices_are_listed(
-    tailnet_proxy, fake_github: FakeGitHub, session_store: Path
-) -> None:
-    device = tailnet_proxy()
-    device.cookies["factory_session"] = _store_legacy_session(session_store)
-    for address in (OTHER_LISTED, "fd7a:115c:a1e0::8", LISTED, LISTED_V6):
-        status, data = device.raw("GET", "/api/session", headers=_via(address))
-        assert (status, json.loads(data)["signed_in"]) == (200, False), address
-        assert device.raw("GET", "/", headers=_via(address))[0] == 401, address
-
-    store = server_module.SessionStore(session_store)
-    try:
-        for listed in (LISTED, OTHER_LISTED):
-            assert store.load(LEGACY_ID, LEGACY_KEY, client_ip=listed) is None, listed
-        assert store.load(LEGACY_ID, LEGACY_KEY, client_ip=OWN) is not None
-    finally:
-        store.close()
+        assert device.raw("GET", "/", headers=_via(unlisted))[0] == 401, unlisted
+        assert device.raw("GET", "/status.json", headers=_via(unlisted))[0] == 401, unlisted
+        for path in ("/api/signin", "/api/signout", "/api/comment"):
+            assert device.post(path, **_via(unlisted))[0] == 404, (unlisted, path)
+    for listed in (OTHER_LISTED, "fd7a:115c:a1e0::8", LISTED):
+        status, data = device.raw("GET", "/api/session", headers=_via(listed))
+        assert (status, json.loads(data)["signed_in"]) == (200, True), listed
+        assert device.raw("GET", "/", headers=_via(listed))[0] == 200, listed
 
 
 def test_sign_out_removes_only_calling_device_and_sign_out_all_clears_store(
@@ -5948,7 +5939,7 @@ def test_persistent_session_renews_sliding_expiry_after_24h_with_fresh_salt(
     assert f"Max-Age={90 * 86400}" in refreshed_cookies[0]
 
 
-def test_revoked_github_token_401_clears_persisted_session(
+def test_revoked_github_token_401_keeps_the_persisted_session(
     serve_actions, fake_github: FakeGitHub, session_store: Path
 ) -> None:
     client = serve_actions(session_store=session_store)
@@ -5959,8 +5950,8 @@ def test_revoked_github_token_401_clears_persisted_session(
     cur = client.server.actions.sessions[sid]
     client.server.actions.sessions[sid] = cur._replace(token="gho_revoked_token")
     assert comment(client) == (502, {"error": "github", "github_status": 401})
-    assert client.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
-    assert list(session_store.iterdir()) == []
+    assert client.session()["signed_in"] is True
+    assert len(list(session_store.iterdir())) == 1
 
 
 def test_session_store_evicts_oldest_beyond_max_sessions(
@@ -6089,8 +6080,9 @@ def test_sign_out_due_for_renewal_only_clears_the_cookie(
 
     seen = len(client.seen)
     assert client.post("/api/signout") == (200, {})
-    (cleared,) = _session_set_cookies(client, seen)
-    assert cleared.startswith("factory_session=;") and "Max-Age=0" in cleared
+    cleared = _session_set_cookies(client, seen)
+    assert len(cleared) == 2  # one for each path a session cookie can have
+    assert all(value.startswith("factory_session=;") and "Max-Age=0" in value for value in cleared)
 
 
 @pytest.mark.parametrize("scope", ["all-from-another-device", "own-device"])

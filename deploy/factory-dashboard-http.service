@@ -14,8 +14,8 @@
 #   DASHBOARD_SETTINGS_SPOOL=<absolute path of the settings request spool>
 #   DASHBOARD_SIGNIN_RELAY=<absolute path of the account sign-in relay>
 #   DASHBOARD_STEER_SPOOL=<absolute directory shared with the waiter via ORCH_STEER_SPOOL>
-#   DASHBOARD_SESSION_STORE=<absolute 0700 dir owned by factory-dash for persistent per-device sessions>
-#   DASHBOARD_SESSION_DAYS=<optional 1-365; default 90 with DASHBOARD_SESSION_STORE, 12 hours without>
+#   DASHBOARD_SESSION_STORE=<optional absolute 0700 dir owned by factory-dash; default this unit's StateDirectory>
+#   DASHBOARD_SESSION_DAYS=<optional 1-365; default 90>
 #
 # The optional steer spool requires GitHub actions and DASHBOARD_ACTIONS_AUDIT.
 # The installed service imports lib.steer_control from the direct-mode checkout.
@@ -69,6 +69,8 @@ RestartSec=30
 NoNewPrivileges=yes
 PrivateUsers=yes
 ProtectSystem=strict
+StateDirectory=factory-dashboard-sessions
+StateDirectoryMode=0700
 ProtectHome=tmpfs
 BindReadOnlyPaths=/home/cursor-bot/factory-dashboard
 PrivateTmp=yes

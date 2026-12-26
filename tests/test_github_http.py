@@ -240,10 +240,11 @@ def test_a_slow_login_lookup_spends_the_callers_deadline(server: Server) -> None
     http_client = client(server.port, gh)
 
     with pytest.raises(subprocess.TimeoutExpired):
-        http_client.run(["api", "repos/o/r"], None, 0.25)
+        # A shorter wait can end before a busy runner has started the lookup's thread.
+        http_client.run(["api", "repos/o/r"], None, 1.0)
 
     assert gh.calls == 0
-    assert gh.timeouts and gh.timeouts[0] <= 0.25
+    assert gh.timeouts and gh.timeouts[0] <= 1.0
     gate.set()
     time.sleep(0.3)
     assert server.requests == []

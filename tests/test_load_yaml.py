@@ -72,3 +72,20 @@ def test_a_trust_read_treats_refused_aliases_as_unreadable() -> None:
     assert orch_yml.trust_changed("projects: []\n", repeated(5)) is None
     base = "---\nhold:\n  approver: max\n---\n"
     assert trust_front_matter_changed(base, f"---\n{repeated(5)}---\n") is True
+
+
+def test_a_repeated_text_is_parsed_once_and_each_caller_gets_its_own_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    parses: list[str] = []
+    real = yaml.load
+    monkeypatch.setattr(yaml, "load", lambda text, Loader: parses.append(text) or real(text, Loader=Loader))
+    text = "once: &x {a: [1], on: 2020-01-02}\nagain: *x\n"
+    first, second = load_yaml(text), load_yaml(text)
+    assert first == second and parses == [text]
+    assert first["once"] is first["again"]
+    first["once"]["a"].append(2)
+    assert second == load_yaml(text) == real(text, Loader=UniqueKeyLoader)
+
+    for _ in range(2):
+        with pytest.raises(yaml.YAMLError):
+            load_yaml("once: 1\nonce: 2\n")
+    assert parses[1:] == ["once: 1\nonce: 2\n"] * 2

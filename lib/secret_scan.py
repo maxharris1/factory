@@ -15,7 +15,7 @@ ScanStatus = Literal["clean", "found", "too-large"]
 MAX_DIFF_BYTES = 1 << 20
 
 PATTERNS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
-    ("private-key", re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("private-key", re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----")),
     (
         "github-token",
         re.compile(rb"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b"),
@@ -24,7 +24,10 @@ PATTERNS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
     ("slack-token", re.compile(rb"\bxox[abposr]-[A-Za-z0-9-]{10,}")),
     ("api-key", re.compile(rb"\bsk-[A-Za-z0-9_-]{20,}")),
     ("xai-api-key", re.compile(rb"\bxai-[A-Za-z0-9_-]{20,}")),
-    ("linear-api-key", re.compile(rb"\blin_api_[A-Za-z0-9]{20,}")),
+    ("linear-api-key", re.compile(rb"\blin_(?:api|oauth)_[A-Za-z0-9]{20,}")),
+    ("stripe-key", re.compile(rb"\b(?:[sr]k_live_|whsec_)[A-Za-z0-9]{20,}")),
+    ("supabase-token", re.compile(rb"\b(?:sbp_[A-Za-z0-9]{20,}|sb_secret_[A-Za-z0-9_-]{20,})")),
+    ("gitlab-token", re.compile(rb"\bglpat-[A-Za-z0-9_-]{20,}")),
     ("google-api-key", re.compile(rb"\bAIza[0-9A-Za-z_-]{35}\b")),
     (
         "jwt",

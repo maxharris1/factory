@@ -10,16 +10,19 @@ goes back to review.
 
 The check runs on a bare clone that already holds the three commits, with
 git plumbing only (`git merge-tree --write-tree`, git 2.38 or newer). It
-never reads or writes a worktree and never changes a ref.
+never reads or writes a worktree and never changes a ref. Git reads only
+the clone's objects and refs, never its settings: see `_private_git_dir`.
 """
 
 from __future__ import annotations
 
 import os
 import re
+import stat
 import subprocess
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,6 +33,8 @@ from lib.secret_scan import ScanResult, scan_added
 MARKER_SIZE = 61
 _MARKER_RUN = re.compile(rb"([<|=>])\1*")
 _LINE = re.compile(rb"[^\n]*\n|[^\n]+")
+_SHA256_FORMAT = re.compile(rb"^\s*objectformat\s*=\s*sha256\s*$", re.IGNORECASE | re.MULTILINE)
+_CONFIG_BYTES = 1 << 20
 TIMEOUT_SECONDS = 120.0
 _REGULAR_MODES = ("100644", "100755")
 _TREE_ID = re.compile(rb"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -274,7 +279,7 @@ def _patch_id(clone: Path, fork: str, head: str) -> str | None:
     diff = _run(clone, "diff", fork, head)
     if diff.returncode != 0 or not diff.stdout:
         return None
-    result = _run(clone, "patch-id", "--stable", stdin=diff.stdout)
+    result = _run(clone, "patch-id", "--verbatim", stdin=diff.stdout)
     words = result.stdout.split()
     return words[0].decode("ascii") if result.returncode == 0 and words else None
 
@@ -606,24 +611,61 @@ def merge_base(clone: Path, head: str, base_ref: str) -> str:
 
 
 def _run(clone: Path, *args: str, stdin: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
-        ["git", "--git-dir", str(clone), *args],
-        input=stdin,
-        env=_environment(),
-        capture_output=True,
-        timeout=TIMEOUT_SECONDS,
-        check=False,
-    )
+    with _private_git_dir(clone) as git_dir:
+        return subprocess.run(
+            ["git", "--git-dir", str(git_dir), *args],
+            input=stdin,
+            env=_environment(),
+            capture_output=True,
+            timeout=TIMEOUT_SECONDS,
+            check=False,
+        )
+
+
+@contextmanager
+def _private_git_dir(clone: Path) -> Iterator[Path]:
+    """A git dir of our own over the clone's objects and refs.
+
+    Git gets its own config, hooks and info/attributes, so an answer depends
+    on the clone's objects and refs only. HEAD names a
+    branch that does not exist: git 2.43 reads attributes from a bare
+    repository's HEAD."""
+    with tempfile.TemporaryDirectory(prefix="orch-git-") as scratch:
+        git_dir = Path(scratch)
+        config = "[core]\n\trepositoryformatversion = 0\n\tbare = true\n"
+        if _uses_sha256(clone):
+            config = config.replace("= 0", "= 1") + "[extensions]\n\tobjectformat = sha256\n"
+        (git_dir / "config").write_text(config, encoding="ascii")
+        (git_dir / "HEAD").write_text(f"ref: refs/heads/{git_dir.name}\n", encoding="ascii")
+        for name in ("objects", "refs", "packed-refs", "shallow"):
+            (git_dir / name).symlink_to(os.path.abspath(clone / name))
+        yield git_dir
+
+
+def _uses_sha256(clone: Path) -> bool:
+    """The one fact taken from the clone's config, read as text. Only a
+    regular file is read, so a pipe in its place cannot block."""
+    try:
+        descriptor = os.open(clone / "config", os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return False
+        return _SHA256_FORMAT.search(os.read(descriptor, _CONFIG_BYTES)) is not None
+    finally:
+        os.close(descriptor)
 
 
 def _environment() -> dict[str, str]:
     """No user or system git config: a conflict style or merge driver set
-    there must not change what the check sees. Every path is literal, so a
+    there must not change what the check sees. No inherited GIT_ variable
+    either, except where git's own programs are. Every path is literal, so a
     filename such as `:(literal)x` or `*.py` names only itself."""
     environment = {
         name: value
         for name, value in os.environ.items()
-        if name not in ("GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS")
+        if not name.startswith("GIT_") or name == "GIT_EXEC_PATH"
     }
     environment.update(
         GIT_CONFIG_NOSYSTEM="1",

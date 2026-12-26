@@ -985,7 +985,7 @@ def _floor_harness(session: dict | None, replies: list[dict]) -> str:
     marker = "  if (url !== 'status.json' || opts.cache !== 'no-store') throw new Error('bad fetch ' + url);"
     press = "    } else if (kind === 'press') {"
     snap = ("    } else if (kind === 'snap') {\n"
-            "      await new Promise(resolve => realSetTimeout(resolve, 30));\n"
+            "      await new Promise(resolve => realSetTimeout(resolve, 0));\n"
             "      steps.push({snap: arg, html: ids['fl-work'].children.map(c => c.html()).join('')});\n")
     harness = (POLL_HARNESS.replace(marker, stubs + marker)
                .replace("global.fetch = (url, opts) => {", "let posts = 0;\nglobal.fetch = (url, opts) => {", 1)

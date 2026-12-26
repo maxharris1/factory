@@ -48,7 +48,8 @@ def _tracked(folder: Path) -> frozenset[str]:
     try:
         listed = subprocess.run(
             ["git", f"--git-dir={folder / '.git'}", "ls-tree", "-z", "--name-only", "HEAD"],
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False)
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False,
+            env={**os.environ, "GIT_ALLOW_PROTOCOL": ""})  # never fetches a missing object
     except (OSError, subprocess.TimeoutExpired):
         return frozenset()
     if listed.returncode != 0:

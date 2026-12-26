@@ -13,7 +13,8 @@ from lib.dispatch.types import CIResult, Comment, FailedCheck
 from lib.factory_md import HoldConfig, QaLane, parse_factory_context
 from lib.handoff import parse_comment
 from lib.handoff_check import body_problems, expected_for, expected_from_brief, expected_from_db
-from lib.queue import JobRequest
+from lib.queue import JobRequest, Proof
+from tests.pool_helpers import CLAIM_PROOF
 from tests.qa_support import (
     EVIDENCE_CHECK_FACTORY_MD,
     HEAD_A,
@@ -598,6 +599,24 @@ def test_retried_evidence_check_job_releases_waiting_approve(tmp_path: Path) -> 
 
     assert _outcome(run, "e1") == "evidence-check-approved"
     assert run.actions.handoffs == [HEAD_A]
+
+
+@pytest.mark.job_bound
+def test_a_refused_evidence_approve_is_not_adopted_when_its_check_fails(tmp_path: Path) -> None:
+    run, _approve = _waiting_approve(tmp_path)
+    _qa_passes(run, "q1")
+    run.poll(2)
+    check = run.queue.claim("codex")
+    assert check is not None
+    run.post("e-lost", _evidence_approve(HEAD_A, "1/3"))
+    run.queue.record_invalid_handoff(
+        check.id, owner="codex", comment_id="e-lost", detail="no round line", proof=Proof(CLAIM_PROOF)
+    )
+    run.queue.finish(check.id, owner="codex", handoff_comment_id=None)
+    run.poll(3)
+
+    assert run.actions.handoffs == []
+    assert [row[2] for row in _evidence_checks(run)] == ["failed", "queued"]
 
 
 def test_a_later_review_reusing_the_approve_id_does_not_carry_its_report_for_the_approve(

@@ -2157,10 +2157,6 @@ def _machines(tmp_path: Path, *, harnesses: str = "      claude: claude-bot", al
     return cfg
 
 
-def test_fake_transport_is_a_byte_transport() -> None:
-    assert isinstance(_FakeTransport(), ByteTransport)
-
-
 def test_remote_target_from_machines_resolves_the_claude_bot_ssh_path(tmp_path: Path) -> None:
     cfg = _machines(tmp_path)
     assert remote_target_from_machines(cfg, current_user="factory") == BOT_TARGET

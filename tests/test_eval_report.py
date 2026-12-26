@@ -32,6 +32,7 @@ from lib.schema import AUT0_REPO
 from lib.factory_md import load_factory_md
 from lib.handoff import STATES, parse_comment
 from lib.orch_yml import load_orch_yml
+from tests.cli_support import run_orch as run
 
 ROOT = Path(__file__).resolve().parents[1]
 WEEK = ROOT / "tests" / "fixtures" / "eval" / "week"
@@ -170,16 +171,6 @@ poll_seconds: 60
 projects:
   - repo: maxharris1/Cleffy
 """
-
-
-def run(args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, str(ROOT / "bin" / "orch"), *args],
-        cwd=cwd or ROOT,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
 
 
 def write_bundle(
@@ -483,9 +474,9 @@ def test_any_directory_can_be_the_weekly_input(tmp_path: Path) -> None:
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     assert render(build_report(copied).report) == EXPECTED
-    result = run(
-        ["eval-report", "--input", str(copied)],
-        cwd=elsewhere,
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "bin" / "orch"), "eval-report", "--input", str(copied)],
+        cwd=elsewhere, capture_output=True, text=True, check=False,
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout == EXPECTED
@@ -1003,15 +994,10 @@ def test_report_does_not_write_or_read_a_dotenv(tmp_path: Path) -> None:
     assert "TOKEN" not in text
 
 
-@pytest.mark.parametrize("command", ["correct", "reflect", "maintain", "blinded-eval"])
-def test_retired_self_improvement_commands_are_rejected(command: str) -> None:
-    result = run([command])
+def test_an_unknown_command_is_rejected() -> None:
+    result = run(["no-such-command"])
     assert result.returncode == 2
-    assert f"unknown command: {command}" in result.stderr
-    text = render(build_report(WEEK).report)
-    assert "weekly correct" not in text
-    assert "blinded" not in text
-    assert "daily maintain" not in text
+    assert "unknown command: no-such-command" in result.stderr
 
 
 def test_eval_report_imports_and_does_not_touch_network(

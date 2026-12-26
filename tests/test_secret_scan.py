@@ -15,6 +15,11 @@ TOKENS = {
     "aws-session-key": "AS" + "IA" + "IOSFODNN7EXAMPLE",
     "slack-token": "xo" + "xb-" + "1234567890-abcdefghij",
     "api-key": "s" + "k-" + "proj" + "Q" * 24,
+    "linear-oauth": "lin" + "_oauth_" + "A1b2C3d4E5" * 3,
+    "stripe-key": "s" + "k_live_" + "A1b2C3d4E5" * 3,
+    "supabase-token": "sb" + "p_" + "a1b2c3d4e5" * 4,
+    "supabase-secret": "sb" + "_secret_" + "a1b2-c3d4_" * 3,
+    "gitlab-token": "gl" + "pat-" + "A1b2C3d4E5" * 2,
     "anthropic-key": "s" + "k-" + "ant-" + "api03-" + "Z" * 30,
 }
 PATTERN_OF = {
@@ -25,6 +30,11 @@ PATTERN_OF = {
     "aws-session-key": "aws-access-key",
     "slack-token": "slack-token",
     "api-key": "api-key",
+    "linear-oauth": "linear-api-key",
+    "stripe-key": "stripe-key",
+    "supabase-token": "supabase-token",
+    "supabase-secret": "supabase-token",
+    "gitlab-token": "gitlab-token",
     "anthropic-key": "api-key",
 }
 
@@ -49,6 +59,9 @@ def test_the_table_covers_the_five_families() -> None:
         "google-api-key",
         "jwt",
         "orch-job-proof",
+        "stripe-key",
+        "supabase-token",
+        "gitlab-token",
     }
 
 
