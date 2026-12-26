@@ -177,7 +177,7 @@ from enum import StrEnum
 from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Literal, NamedTuple, TextIO, TypeVar
 
-from lib import device_sync, job_times, usage_refresh
+from lib import config_home, device_sync, job_times, usage_refresh
 from lib.checkout_sha import STARTED_SHA, checkout_sha
 from lib.dashboard_config import EVERY_MINUTES_MAX
 from lib.device_monitor import remote_target
@@ -1098,8 +1098,8 @@ class TunnelProber:
 
 
 def load_machines(path: Path | None) -> MachinesConfig | None:
-    """machines.yml (default: the checkout's) or None when absent or invalid."""
-    machines_path = path if path is not None else ROOT / "machines.yml"
+    """machines.yml (default: lib/config_home.py's) or None when absent or invalid."""
+    machines_path = config_home.machines_yml(path, root=ROOT)
     try:
         config, findings = load_machines_yml(machines_path)
     except (OSError, ValueError):
@@ -2730,11 +2730,11 @@ def _report(argv: list[str], out: TextIO, clock: Callable[[], float],
 
 
 def _orch(path: Path | None) -> OrchConfig | None:
-    """orch.yml (default: the checkout's, when present); an explicit one must load."""
+    """orch.yml (default: lib/config_home.py's, when present); an explicit one must load."""
     from lib.orch_yml import load_orch_yml
 
-    orch_path = path if path is not None else ROOT / "orch.yml"
-    if path is None and not orch_path.is_file():
+    orch_path = config_home.orch_yml(path, root=ROOT)
+    if path is None and not config_home.present(orch_path):
         return None
     config, findings = load_orch_yml(orch_path, allow_placeholders=True)
     if config is None or any(item.severity == "error" for item in findings):

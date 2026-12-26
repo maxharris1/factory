@@ -1,8 +1,10 @@
 import os
+import sqlite3
 from pathlib import Path
 
 import pytest
 
+from lib import dashboard, health, live_settings
 from lib.harness_env import ACCOUNT_ISOLATION
 from lib.machines_yml import DEFAULT_ORCH_HOST, load_machines_yml, orch_host
 from tests.pool_helpers import write_target_machines
@@ -1135,3 +1137,30 @@ LEGACY_PREREQUISITE = (
 )
 
 
+@pytest.mark.parametrize("mark, message", [
+    ("true", "this file is only a template"), ("'yes'", "template must be true or false"),
+])
+def test_a_template_is_refused(tmp_path: Path, mark: str, message: str) -> None:
+    body = "orch_host: pc\ndevices:\n" + remote()
+    path = write(tmp_path, f"template: {mark}\n{body}")
+    config, findings = load_machines_yml(path)
+    assert config is None
+    assert [item.startswith(message) for item in errors(findings)] == [True]
+
+
+def test_every_reader_of_a_template_machines_yml_sees_no_computers(tmp_path: Path) -> None:
+    path = write(tmp_path, "template: true\norch_host: pc\ndevices:\n" + remote())
+    assert health.load_machines(path) is None
+    assert dashboard._machines_yaml(path)[:2] == ("absent", [])
+    with sqlite3.connect(tmp_path / "orch.db", isolation_level=None) as connection:
+        with pytest.raises(ValueError, match="only a template"):
+            live_settings.adopted(connection, path)
+        assert live_settings.recorded(connection, path).switches == {}
+    connection.close()
+
+
+def test_a_template_or_a_false_mark_loads_where_it_may(tmp_path: Path) -> None:
+    body = "orch_host: pc\ndevices:\n" + remote()
+    marked = load_machines_yml(write(tmp_path, "template: true\n" + body), allow_template=True)
+    assert marked == load_machines_yml(write(tmp_path, "template: false\n" + body))
+    assert marked[0] is not None

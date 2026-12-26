@@ -119,7 +119,7 @@
 #   LINEAR_WEBHOOK_RETRY_SEC, LINEAR_WEBHOOK_RETRY_MAX_SEC   backoff (above)
 #   ORCH_STATE_DIR               state directory (default ~/.local/state/factory)
 #   ORCH_DB                      default: the state directory's orch.db
-#   ORCH_CONFIG                  orch.yml for serve (default: the checkout's)
+#   ORCH_CONFIG                  orch.yml for serve (default: see lib/config_home.py)
 #
 # Files in the state directory: linear-webhook-{listener,tunnel}.{lock,pid,log},
 # linear-webhook-{listener,tunnel}-child.{lock,pid},

@@ -154,7 +154,7 @@ from lib.dispatch.constants import LOCAL_GATE_WAITING, PRE_READY_WAITING
 from lib.factory_md import FactoryConfig, FactoryContext, parse_factory_context
 from lib.load import load_yaml
 from lib.machines_yml import Device, MachinesConfig, orch_host
-from lib import account_doctor, attention, codex_sandbox, containers, device_deploy, job_token, leftovers
+from lib import account_doctor, attention, codex_sandbox, config_home, containers, device_deploy, job_token, leftovers
 from lib import eval_prompt_cost, stacks
 from lib.device_monitor import remote_target
 from lib import harness_env
@@ -707,13 +707,14 @@ class Waiter:
         approvals: Approvals | None = None,
         drain: Path | None = None,
         version: str = LOADED_VERSION,
-        orch_yml: Path = FACTORY_CHECKOUT / "orch.yml",
+        orch_yml: Path | None = None,
         home: Path | None = None,
         clock: Callable[[], float] = time.monotonic,
         transport: WaiterTransport | None = None,
         sweep_cleanup: bool = False,
         cleanup_spawn: Callable[..., Child] | None = None,
         cleanup_alert_after: int = CLEANUP_ALERT_AFTER,
+        settings_moved: Callable[[], bool] = lambda: False,
     ):
         if bot not in OWNING_BOTS:
             raise WaiterError(f"{bot!r} is not a harness bot")
@@ -761,7 +762,7 @@ class Waiter:
         self._claimer = (os.getpid(), process_start(os.getpid()))
         self.drain = drain
         self.version = version
-        self.orch_yml = Path(orch_yml)
+        self.orch_yml = config_home.orch_yml(orch_yml, root=FACTORY_CHECKOUT)
         self._draining_for: str | None = None
         self.home = home
         self.clock = clock
@@ -772,6 +773,7 @@ class Waiter:
         self._cleanup: Child | None = None
         self._cleanup_started_at: float | None = None
         self.cleanup_alert_after = cleanup_alert_after
+        self.settings_moved = settings_moved
         self._cleanup_alert_due: float | None = clock()
 
     def running(self) -> set[str]:
@@ -1037,6 +1039,9 @@ class Waiter:
             f"`orch job run ... -- {' '.join(self.harness.command)}`"
         )
         while not stop.is_set():
+            if self.settings_moved():
+                self.log("the settings files moved; stopping to start on the new ones")
+                break
             if self.step() is not None:
                 continue
             if self._locked:

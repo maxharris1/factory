@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import FrameType
 
-from lib import health, waiter
+from lib import config_home, health, waiter
 from lib.dispatch.poll import sleep_on_either_clock
 from lib.device_pool import DevicePool
 from lib.doctor_runtime import DB_ENV
@@ -36,7 +36,7 @@ class _Parser(argparse.ArgumentParser):
 def _machines_config(path: Path | None, *, required: bool) -> MachinesConfig | None:
     """machines.yml for scheduling: placeholders allowed (never scheduled).
 
-    With no --machines the checkout's machines.yml is used. A missing file
+    With no --machines lib/config_home.py names the file. A missing file
     is an error only when required; an invalid one always is.
     """
     machines_path = _machines_path(path)
@@ -51,7 +51,7 @@ def _machines_config(path: Path | None, *, required: bool) -> MachinesConfig | N
 
 
 def _machines_path(path: Path | None) -> Path:
-    return path if path is not None else ROOT / "machines.yml"
+    return config_home.machines_yml(path, root=ROOT)
 
 
 def _device_pool(
@@ -61,7 +61,7 @@ def _device_pool(
     *,
     orch: Path | None = None,
 ) -> DevicePool:
-    pins = ProjectPins(orch if orch is not None else ROOT / "orch.yml")
+    pins = ProjectPins(config_home.orch_yml(orch, root=ROOT))
     try:
         return retry_locked(
             lambda: DevicePool(
@@ -167,9 +167,9 @@ def _remove_own_pidfile(pidfile: Path) -> None:
         pass
 
 
-def _runtime_config(path: Path | None) -> OrchConfig:
-    config_path = path if path is not None else ROOT / "orch.yml"
-    config, findings = load_orch_yml(config_path)
+def _runtime_config(path: Path | None, *, allow_placeholders: bool = False) -> OrchConfig:
+    config_path = config_home.orch_yml(path, root=ROOT)
+    config, findings = load_orch_yml(config_path, allow_placeholders=allow_placeholders)
     errors = [item for item in findings if item.severity == "error"]
     if config is None or errors:
         detail = errors[0].message if errors else "invalid configuration"
@@ -184,10 +184,13 @@ def _exit_on_term(_signum: int, _frame: FrameType | None) -> None:
 class StopAtBoundary:
     """`orch poll`'s SIGTERM (#107): during a cycle it waits for the cycle to
     end, so no handoff or ship is cut in half; during the sleep between
-    cycles, or a second SIGTERM, exits at once. Either way the exit is 143."""
+    cycles, or a second SIGTERM, exits at once. Either way the exit is 143.
+    A cycle that ends with `due` true exits the same way."""
 
-    def __init__(self, sleep: Callable[..., None] = sleep_on_either_clock):
+    def __init__(self, sleep: Callable[..., None] = sleep_on_either_clock,
+                 due: Callable[[], bool] = lambda: False):
         self._sleep = sleep
+        self._due = due
         self.cycling = True
         self.requested = False
 
@@ -199,7 +202,7 @@ class StopAtBoundary:
 
     def sleep(self, seconds: float, wake: Callable[[], bool] | None = None) -> None:
         self.cycling = False
-        if self.requested:
+        if self.requested or self._due():
             raise SystemExit(143)
         if wake is None:
             self._sleep(seconds)

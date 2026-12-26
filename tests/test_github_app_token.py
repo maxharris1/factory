@@ -819,8 +819,7 @@ def test_without_systemd_each_self_heal_pass_runs_the_broker(tmp_path: Path) -> 
     assert heal.returncode == 0, heal.stderr
     state = tmp_path / "home/.local/state/factory"
     assert calls.read_text().split() == [
-        "-m", "lib.github_app_token", "refresh", "--orch", f"{ROOT}/orch.yml",
-        "--machines", f"{ROOT}/machines.yml", "--token-root", f"{state}/app-tokens",
+        "-m", "lib.github_app_token", "refresh", "--token-root", f"{state}/app-tokens",
     ]
     subprocess.run([str(SERVICE), "remove-autostart"], env=env, check=True, capture_output=True)
     assert not (tmp_path / "home/.config/factory/app-token-autostart").exists()

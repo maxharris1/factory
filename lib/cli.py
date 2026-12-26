@@ -106,6 +106,7 @@ usage: orch <command> [options]
 
 commands:
   check-config     validate orch.yml, machines.yml and factory.md
+  config           show where your settings are, start new ones, or move them out of the checkout
   check-handoff    validate a local handoff body against a job
   check-ticket     read-only preflight preview of a ticket draft against trusted settings
   install-skills   install the pinned pstack and router skills
@@ -459,7 +460,7 @@ poll [--db PATH] [--orch PATH] [--machines PATH] [--once] [--pidfile PATH]
   Each poll also releases device slots whose worker is confirmed gone and,
   for a remote device holding a slot, runs one SSH check; a device that
   fails every check for 60 minutes marks its running jobs stuck (F2-02).
-  --machines defaults to the checkout's machines.yml; without that file
+  --machines defaults to your machines.yml; without that file
   no device is checked.
   Only one poller may hold the database's lock. The holder writes its pid
   to --pidfile, else $ORCH_POLL_PIDFILE, else poller.pid beside the
@@ -628,7 +629,7 @@ db-spill-detail [--db PATH] [--dir PATH] [--dry-run | --vacuum]
 wait <bot> [--db PATH] [--machines PATH] [--orch PATH]
   <bot> is claude-bot, codex-bot, cursor-bot, or gemini-bot. Blocks until the
   dispatcher database has a queued job for that bot and a device in
-  machines.yml (--machines, default the checkout's) has a free slot for
+  machines.yml (--machines, default yours) has a free slot for
   its harness, claims both, prints one JSON line (with "device" and
   "remote"; a remote job also has "workdir"), and exits 0. Without
   --autostart it never starts a harness. --db defaults to $ORCH_DB.
@@ -642,7 +643,7 @@ wait <bot> --autostart [--db PATH] [--machines PATH] [--harness-config PATH]
   is the argv in --harness-config (default
   ~/.config/factory/waiter-<bot>.yml: `bot` and `command`, owned by this
   user, writable by no one else); nothing from a job is added to it.
-  --orch defaults to the checkout's orch.yml; --state-dir to
+  --orch defaults to your orch.yml; --state-dir to
   ~/.local/state/factory/waiter-<bot>. A job with no standard brief, or
   whose start fails, is failed for T6. SIGTERM exits 0 and leaves running
   jobs alone. Run it under deploy/waiter-service.sh or
@@ -883,7 +884,7 @@ usage record --account ID --window five_hour|seven_day|weekly --used FRACTION
   --observed-at defaults to now and may be at most 300 seconds ahead.
   A reading no newer than the stored one is not written: it prints
   "kept newer reading" and exits 0. --db defaults to $ORCH_DB, --machines
-  to the checkout's machines.yml. Exits 2 and writes nothing on an
+  to your machines.yml. Exits 2 and writes nothing on an
   unknown account or one with an automatic source, a bad value, an
   unknown option, or a usage_readings table without the account column
   (run orch usage migrate first); 1 when the database cannot be written.
@@ -901,7 +902,7 @@ usage refresh [--db PATH] [--machines PATH] [--json]
   credential file and signs nothing in; the Cursor reader reads the
   account's own login on its device and the token never leaves it. Run
   orch usage migrate first.
-  --db defaults to $ORCH_DB, --machines to the checkout's machines.yml.
+  --db defaults to $ORCH_DB, --machines to your machines.yml.
   Exits 0 after a pass whatever the statuses, 2 on a refused argument or
   a missing machines file, 1 when the database cannot be written.
 
@@ -919,8 +920,8 @@ accounts doctor [--db PATH] [--machines PATH] [--json]
   unset. Never reads a token or credential file and never signs in.
   Replaces the account_signins rows and prints one line per pair,
   <account>@<device> <status> <auth method or -> <detail>; --json prints
-  the rows as a JSON list. --db defaults to $ORCH_DB, --machines to the
-  checkout's machines.yml. Exits 0 after a pass whatever the statuses, 2
+  the rows as a JSON list. --db defaults to $ORCH_DB, --machines to
+  your machines.yml. Exits 0 after a pass whatever the statuses, 2
   on a config error, 1 when the database cannot be written.
 
 accounts signin-broker [--state DIR] [--db PATH] [--machines PATH] [--orch PATH] [--once]
@@ -973,6 +974,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if argv and argv[0] in ("-h", "--help") else 2
     if argv[0] == "check-config":
         return _call(_check_config, argv[1:])
+    if argv[0] == "config":
+        from lib import config_move
+
+        return config_move.main(argv[1:])
     if argv[0] == "check-handoff":
         return _call(check_handoff_command, argv[1:])
     if argv[0] == "check-ticket":

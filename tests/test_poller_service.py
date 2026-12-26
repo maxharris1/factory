@@ -1442,3 +1442,16 @@ def test_a_stalled_user_manager_still_starts_the_poller_uncontained(
     assert scope_units(log) == []
     poller_log = (home / ".local/state/factory/poller.log").read_text()
     assert "orch-poll: uncontained (no systemd user scope)" in poller_log
+
+
+def test_a_poller_whose_settings_moved_stops_after_the_cycle() -> None:
+    from lib.commands.common import StopAtBoundary
+
+    slept: list[float] = []
+    moved = False
+    stopper = StopAtBoundary(slept.append, due=lambda: moved)
+    stopper.sleep(30)
+    moved = True
+    with pytest.raises(SystemExit) as stopped:
+        stopper.sleep(30)
+    assert (stopped.value.code, slept) == (143, [30])

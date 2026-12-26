@@ -57,6 +57,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Literal
 
+from lib import config_home
 from lib.codex_sandbox import for_device
 from lib.device_monitor import remote_target
 from lib.harness_env import account_environ, account_tokens, harness_env
@@ -893,7 +894,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     run_p = sub.add_parser("run", help="start each harness once per style and record evidence")
     run_p.add_argument("--bot", required=True, choices=sorted(BOT_USERS.values()))
-    run_p.add_argument("--machines", type=Path, default=Path("machines.yml"))
+    run_p.add_argument("--machines", type=Path, default=config_home.machines_yml())
     run_p.add_argument("--config", type=Path, help="waiter config (default: the bot's own)")
     run_p.add_argument("--device", help="probe only this device")
     run_p.add_argument("--out", type=Path, help="result directory (must not exist)")

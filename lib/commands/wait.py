@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from lib import health, waiter
+from lib import config_home, health, waiter
 from lib.device_pool import DevicePool
 from lib.orch_yml import approvals, load_approvals, load_orch_yml
 from lib.queue import SQLiteJobQueue
@@ -344,7 +344,8 @@ def _wait_autostart(
     harness: waiter.HarnessCommand,
 ) -> int:
     """Claim, start the bot's harness under `orch job run`, wait again (#80)."""
-    orch_path = args.orch if args.orch is not None else ROOT / "orch.yml"
+    orch_path = config_home.orch_yml(args.orch, root=ROOT)
+    machines_path = config_home.machines_yml(args.machines, root=ROOT)
     config, findings = load_orch_yml(orch_path, allow_placeholders=True)
     errors = [item.message for item in findings if item.severity == "error"]
     note = None
@@ -377,13 +378,15 @@ def _wait_autostart(
             context=waiter.GhContextSource(config, note=note),
             state_dir=args.state_dir or waiter.default_state_dir(args.bot),
             db=_db_path(args.db),
-            machines=args.machines if args.machines is not None else ROOT / "machines.yml",
+            machines=machines_path,
             log=log,
             approvals=policy,
             drain=waiter.drain_marker(args.bot),
             orch_yml=orch_path,
             home=Path.home(),
             sweep_cleanup=True,
+            settings_moved=lambda: (orch_path, machines_path) != (
+                config_home.orch_yml(args.orch, root=ROOT), config_home.machines_yml(args.machines, root=ROOT)),
         )
     except (WaitError, waiter.WaiterError) as exc:
         print(f"orch wait: {exc}", file=sys.stderr)

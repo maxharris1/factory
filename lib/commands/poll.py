@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 from lib import (
     change_classifier,
+    config_home,
     design_contract,
     device_wake,
     disk_wake,
@@ -111,8 +112,10 @@ class _AfterPoll:
         briefs: Callable[[], None] | None = None,
         security_scans: Callable[[], None] | None = None,
         change_classifications: Callable[[], None] | None = None,
+        settings: Callable[[], None] | None = None,
     ) -> None:
         self.backup = backup
+        self.settings = settings
         self.pusher = pusher
         self.kick = kick
         self.briefs = briefs
@@ -123,6 +126,9 @@ class _AfterPoll:
     def __call__(self) -> None:
         with self._step("backup"):
             self.backup()
+        if self.settings is not None:
+            with self._step("settings"):
+                self.settings()
         if self.pusher is not None:
             with self._step("dashboard-push"):
                 self.pusher()
@@ -141,6 +147,22 @@ class _AfterPoll:
 
     def _step(self, name: str) -> AbstractContextManager[None]:
         return nullcontext() if self.cycle_clock is None else self.cycle_clock.step(name)
+
+
+def _publish_settings(db_path: Path, orch_path: Path | None, machines_path: Path | None) -> None:
+    """The settings files this poller reads, for the sandboxed dashboard server."""
+    try:
+        config_home.publish(db_path, config_home.orch_yml(orch_path, root=ROOT), _machines_path(machines_path))
+    except OSError as exc:
+        _log_stderr(f"orch poll: settings not copied for the dashboard ({type(exc).__name__}: {exc})")
+
+
+def _settings_moved(started: tuple[Path, Path], orch_path: Path | None, machines_path: Path | None) -> bool:
+    """The files this process started with are no longer the ones to read."""
+    if started == (config_home.orch_yml(orch_path, root=ROOT), _machines_path(machines_path)):
+        return False
+    _log_stderr("orch poll: the settings files moved; stopping to start on the new ones")
+    return True
 
 
 def _merge_kick(dispatcher: Dispatcher, orch_path: Path | None) -> Callable[[], None]:
@@ -167,7 +189,7 @@ def _dashboard_pusher(db_path: Path, orch_path: Path | None) -> tuple[PollPusher
     `_runtime` has already validated the file strictly; this reads only its
     dashboard section. Placeholders elsewhere do not matter here.
     """
-    config_path = orch_path if orch_path is not None else ROOT / "orch.yml"
+    config_path = config_home.orch_yml(orch_path, root=ROOT)
     config, findings = load_orch_yml(config_path, allow_placeholders=True)
     if config is None or any(item.severity == "error" for item in findings):
         return None, 0.0
@@ -246,7 +268,7 @@ def _drain_kick(
 
     The child gets only CHILD_ENV and the section's key, so the poller's
     overlay opt-out travels as --no-local-overlay instead of in its env."""
-    config_path = orch_path if orch_path is not None else ROOT / "orch.yml"
+    config_path = config_home.orch_yml(orch_path, root=ROOT)
     overlay = overlay_enabled(environ)
     config, findings = load_orch_yml(config_path, allow_placeholders=True, overlay=overlay)
     if config is None or any(item.severity == "error" for item in findings):
@@ -278,7 +300,7 @@ def _drain_kick(
 def _settings_watcher(
     db_path: Path, orch_path: Path | None, machines_path: Path | None
 ) -> SettingsWatcher | None:
-    config_path = orch_path if orch_path is not None else ROOT / "orch.yml"
+    config_path = config_home.orch_yml(orch_path, root=ROOT)
     config, findings = load_orch_yml(config_path, allow_placeholders=True)
     if config is None or any(item.severity == "error" for item in findings):
         return None
@@ -297,7 +319,7 @@ def _settings_watcher(
 
 def _nudge_reader(orch_path: Path | None) -> NudgeReader | None:
     """None under an ssh push: the dashboard and its hints live on another host."""
-    config, findings = load_orch_yml(orch_path if orch_path is not None else ROOT / "orch.yml",
+    config, findings = load_orch_yml(config_home.orch_yml(orch_path, root=ROOT),
                                      allow_placeholders=True)
     if config is None or any(item.severity == "error" for item in findings):
         return None
@@ -320,7 +342,8 @@ def _runtime(
     create: bool,
     machines_path: Path | None = None,
 ) -> tuple[Dispatcher, LivePollSource]:
-    config = _runtime_config(orch_path)
+    # init-db makes the database of an install whose settings are not filled in yet.
+    config = _runtime_config(orch_path, allow_placeholders=create)
     if not create and not config.trusted_logins:
         raise ValueError("trusted_logins is required for polling")
     if (
@@ -611,6 +634,7 @@ def _poll(argv: list[str]) -> int:
                     file=sys.stderr,
                 )
                 return 79
+            started = (config_home.orch_yml(args.orch, root=ROOT), _machines_path(args.machines))
             dispatcher, source = _runtime(
                 path,
                 args.orch,
@@ -627,6 +651,7 @@ def _poll(argv: list[str]) -> int:
                         "readings keep the harness-wide shape",
                         file=sys.stderr,
                     )
+                _publish_settings(path, args.orch, args.machines)
                 pusher, push_seconds = _dashboard_pusher(path, args.orch)
                 after_poll = _AfterPoll(
                     CycleBackup(
@@ -640,11 +665,12 @@ def _poll(argv: list[str]) -> int:
                     briefs=_wait_brief_kick(path, args.orch),
                     security_scans=_security_scan_kicker(path, args.orch),
                     change_classifications=_change_classifier_kicker(path, args.orch),
+                    settings=lambda: _publish_settings(path, args.orch, args.machines),
                 )
                 if args.once:
                     PollLoop(dispatcher, source).run(max_polls=1, after_poll=after_poll)
                 else:
-                    stopper = StopAtBoundary()
+                    stopper = StopAtBoundary(due=lambda: _settings_moved(started, args.orch, args.machines))
                     loop = PollLoop(
                         dispatcher, source, sleep=stopper.sleep,
                         nudges=_nudge_reader(args.orch), finished=FinishedReader(path),

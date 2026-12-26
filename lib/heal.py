@@ -120,7 +120,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import NamedTuple, TextIO
 
-from lib import account_doctor, health
+from lib import account_doctor, config_home, health
 from lib.grok_delivery import OK_STATUSES, GrokDeliveryError, WebhookResult, authorization, send_webhook
 from lib.linear_webhook import REQUEST_DEADLINE_SECONDS
 from lib.machines_yml import orch_host
@@ -927,8 +927,8 @@ def _read_row(db: Path | None, sql: str, args: Sequence = ()) -> tuple | None:
 def _webhook(orch_path: Path | None) -> Webhook:
     from lib.orch_yml import load_orch_yml
 
-    path = orch_path if orch_path is not None else ROOT / "orch.yml"
-    if not path.is_file():
+    path = config_home.orch_yml(orch_path, root=ROOT)
+    if not config_home.present(path):
         return Webhook()
     config, _ = load_orch_yml(path, allow_placeholders=True)
     if config is None:

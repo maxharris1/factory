@@ -737,3 +737,29 @@ def test_legacy_account_row_without_headroom_floor_keeps_process_floor(
 
     backfilled = narrow(db, machines)
     assert backfilled.headroom_floor == 0.05
+
+
+def test_a_renamed_file_keeps_its_pin_and_switches_until_the_new_path_is_read(tmp_path: Path, db) -> None:
+    old, new, stale = checkouts(tmp_path, "old", "new", "stale")
+    write(stale, text(box_slots=6))
+    write(old, text(box_slots=1))
+    request(db, old)
+
+    db.execute("BEGIN IMMEDIATE")
+    live_settings.renamed(db, old, new)
+    db.execute("COMMIT")
+
+    assert adopt(db, stale)[0].switches["box"].slot_max == 1, "still held before anyone reads the new file"
+    write(new, text(box_slots=4))
+    narrow(db, new)
+    assert adopt(db, stale)[0].switches["box"].slot_max == 4
+
+
+def test_renaming_a_file_nobody_recorded_changes_nothing(tmp_path: Path, db) -> None:
+    old, new, other = checkouts(tmp_path, "old", "new", "other")
+    write(other, text(box_slots=3))
+    live_settings.renamed(db, old, new)
+    assert live_settings.peek(db) is None
+    recorded = request(db, other)
+    live_settings.renamed(db, old, new)
+    assert request(db, other) == recorded

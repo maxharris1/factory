@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lib import dashboard, dashboard_cli, dashboard_direct, health
+from lib import config_home, dashboard, dashboard_cli, dashboard_direct, health
 from lib.dashboard import SNAPSHOT_FILES
 from lib.dashboard_direct import TTL_SECONDS, DirectSnapshot, SnapshotUnavailable, last_cycle_end
 from tests.test_dashboard import NOW, add_job, seeded
@@ -881,3 +881,36 @@ def test_tickets_json_refuses_a_layout_it_cannot_join(monkeypatch: pytest.Monkey
     monkeypatch.setattr(dashboard, "_compact_json", lambda *_: '{"tickets":{},"z":1}\n')
     with pytest.raises(dashboard.DashboardError):
         dashboard.tickets_json(snapshot)
+
+
+def test_the_sandboxed_server_reads_the_settings_the_poller_published(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The server sees no home, so with moved settings only the copies name the
+    computers. The next cycle's copy shows without a restart."""
+    for name in ("ORCH_NO_LOCAL_OVERLAY", "ORCH_CONFIG", "ORCH_MACHINES"):
+        monkeypatch.delenv(name, raising=False)
+    where = state(tmp_path)
+    machines, orch = tmp_path / "home/.config/factory/machines.yml", tmp_path / "home/.config/factory/orch.yml"
+    machines.parent.mkdir(parents=True)
+    orch.write_text("poll_seconds: 30\nprojects: [{repo: acme/app}]\ndashboard: {refresh_seconds: 25}\n",
+                    encoding="utf-8")
+    row = "devices:\n  - {{name: {}, local: true, slot_max: 1, harnesses: {{claude: claude-bot}}}}\n"
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    for name in config_home.NAMES:
+        (checkout / name).write_text("template: true\n", encoding="utf-8")
+    monkeypatch.setattr(config_home.resolve, "__kwdefaults__", {"root": checkout})
+    monkeypatch.setattr(config_home.published, "__kwdefaults__", {"root": checkout})
+    monkeypatch.setenv("HOME", str(tmp_path / "hidden"))
+
+    def devices() -> list[str]:
+        return [item["name"] for item in source._collect()["slots"]["devices"]]
+
+    source = direct(where)
+    machines.write_text(row.format("first"), encoding="utf-8")
+    config_home.publish(where.db, orch, machines)
+    assert devices() == ["first"]
+    machines.write_text(row.format("second"), encoding="utf-8")
+    config_home.publish(where.db, orch, machines)
+    assert devices() == ["second"]
