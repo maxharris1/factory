@@ -25,6 +25,7 @@ from lib import (
     usage_readings,
     usage_refresh,
     wait_brief,
+    watchdog,
     worktrees,
 )
 from lib.redact import redact
@@ -595,6 +596,7 @@ def _poll(argv: list[str]) -> int:
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--pidfile", type=Path)
     args = parser.parse_args(argv)
+    watchdog.arm()  # first: nothing started below may inherit systemd's names
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None:

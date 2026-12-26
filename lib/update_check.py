@@ -26,6 +26,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from lib import watchdog
 from lib.feeder_gates import path_matches
 from lib.hold import MergeStep, MergeUpdate
 from lib.secret_scan import MAX_DIFF_BYTES, ScanResult, scan_added
@@ -624,15 +625,18 @@ def merge_base(clone: Path, head: str, base_ref: str) -> str:
 
 
 def _run(clone: Path, *args: str, stdin: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
-    with _private_git_dir(clone) as git_dir:
-        return subprocess.run(
-            ["git", "--git-dir", str(git_dir), *args],
-            input=stdin,
-            env=_environment(),
-            capture_output=True,
-            timeout=TIMEOUT_SECONDS,
-            check=False,
-        )
+    try:
+        with _private_git_dir(clone) as git_dir:
+            return subprocess.run(
+                ["git", "--git-dir", str(git_dir), *args],
+                input=stdin,
+                env=_environment(),
+                capture_output=True,
+                timeout=TIMEOUT_SECONDS,
+                check=False,
+            )
+    finally:
+        watchdog.beat()
 
 
 @contextmanager

@@ -49,7 +49,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import NamedTuple
 
-from lib import scratch
+from lib import scratch, watchdog
 from lib.remote import JOB_TMP
 
 WORK_ROOT_ENV = "ORCH_WORK_ROOT"
@@ -1098,6 +1098,7 @@ def _flock(lock: Path) -> Iterator[None]:
                     break
                 except BlockingIOError:
                     if time.monotonic() >= deadline:
+                        watchdog.beat()
                         raise _LockTimeout(f"{lock} stayed locked for {wait:g}s") from None
                     time.sleep(0.1)
             try:
@@ -1105,6 +1106,7 @@ def _flock(lock: Path) -> Iterator[None]:
             except FileNotFoundError:
                 continue
             if os.path.samestat(current, os.fstat(handle.fileno())):
+                watchdog.beat()
                 yield
                 return
 
@@ -1175,6 +1177,8 @@ def _run_git(cwd: Path, args: tuple[str, ...], *, network: bool, env: dict[str, 
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise WorktreeError(f"git {args[0]} failed: {type(exc).__name__}") from exc
+    finally:
+        watchdog.beat()
     if result.returncode != 0:
         stderr = result.stderr if text else os.fsdecode(result.stderr)
         detail = " ".join(stderr.split())[:200] or f"exit {result.returncode}"

@@ -19,6 +19,7 @@ from lib import (
     security_scan,
     verify_upkeep,
     wait_brief,
+    watchdog,
 )
 from lib.dispatch import bookkeeping, ci_board
 from lib.dispatch.bookkeeping import LockLedger, bookkeeping_write
@@ -345,6 +346,7 @@ class PollMixin:
                     self._record_poll_error(ticket, exc)
                 else:
                     self._clear_poll_error_streak(ticket)
+                watchdog.beat()
         finally:
             self._ticket_pass = False
         for key, ticket in self._deferred_ships.items():
@@ -352,6 +354,7 @@ class PollMixin:
                 self.process(self._polled.get(key, ticket))
             except Exception as exc:
                 self._record_poll_error(ticket, exc)
+            watchdog.beat()
 
     def _request_upkeep(self, source: PollSource, reads: tuple[project_rules.FactoryRead, ...]) -> None:
         read_surface = getattr(source, "upkeep_surface", None)
@@ -1211,6 +1214,7 @@ class PollLoop:
                 cycle_calls = self.clock.billed_calls
                 self._rest(asked, after_poll, wake_on_finish)
                 rest_calls = self.clock.billed_calls - cycle_calls
+            watchdog.beat()
 
     def _rest(self, seconds: float, after_poll: Callable[[], None] | None, wake_on_finish: bool) -> None:
         """Sleep, but re-read a ticket at once when the dashboard acts on it or

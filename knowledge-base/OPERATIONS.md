@@ -888,6 +888,13 @@ keeps it parked rather than auto-releasing the gate.
   overrule and independent review with all holds intact
   ([recovery tests](../tests/test_qa_overrule_disposition.py)).
 
+## End a hung poller
+
+[orch-poll.service](../deploy/orch-poll.service) restarts a poller that finished no
+step for 30 minutes; `journalctl --user -u orch-poll` then shows the stack it hung in
+([beats](../lib/watchdog.py), [tests](../tests/test_watchdog.py)). A poller started by
+`deploy/poller-service.sh` has no such watchdog.
+
 ## Refresh a live dashboard handler
 
 For explicitly authorized maintenance, a host administrator can run

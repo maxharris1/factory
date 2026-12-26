@@ -21,7 +21,7 @@ from typing import Any, Final, Literal, NamedTuple, TypeVar, cast
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-from lib import journeys, orch_yml, verify_upkeep, worktrees
+from lib import journeys, orch_yml, verify_upkeep, watchdog, worktrees
 from lib.dispatch.cycle_clock import CallKind, CycleClock
 from lib.dispatch.types import (
     CIChange,
@@ -348,7 +348,9 @@ class _ReplayedClock:
 class _OrderedReads:
     def __init__(self, source: LivePollSource, workers: int) -> None:
         self._source = source
-        self._pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+        self._pool = (
+            ThreadPoolExecutor(max_workers=workers, initializer=watchdog.join_cycle) if workers > 1 else None
+        )
         self._free = threading.Semaphore(workers)
         self._pending: list[tuple[int, Future[tuple[Effects, Any]]]] = []
         self.outcomes: dict[int, Any] = {}
@@ -4009,6 +4011,8 @@ class Abandoning:
             ok, value = done.get(timeout=seconds)
         except queue.Empty:
             raise TimeoutError from None
+        finally:
+            watchdog.beat()
         if ok:
             return value
         raise value

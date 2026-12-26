@@ -86,6 +86,7 @@ from itertools import compress
 from typing import Any, TypeVar
 from urllib.parse import quote
 
+from lib import watchdog
 from lib.dispatch.helpers import _base_mismatch
 from lib.dispatch.types import (
     ACTIONS_READ_MISSING,
@@ -319,6 +320,8 @@ def run_gh(argv: Sequence[str], timeout: float) -> GhResult:
     except BaseException:
         _kill_group(process)
         raise
+    finally:
+        watchdog.beat()
     return GhResult(process.returncode, _text(stdout), _text(stderr))
 
 

@@ -19,6 +19,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+from lib import watchdog
 from lib.github_actions import GhResult
 from lib.github_app_token import select_token
 
@@ -444,6 +445,8 @@ class GitHubHttp:
         except TimeoutError:
             deadline.expire()
             raise subprocess.TimeoutExpired(cmd=["gh", "api", read.path], timeout=timeout) from None
+        finally:
+            watchdog.beat()
 
     def _settle(self, done: Future[GhResult | None], read: ApiRead, account: str | None, deadline: _Deadline) -> None:
         try:
