@@ -20,7 +20,8 @@ clone and no cache.
   NotFastForwardError. It never sends force=true, merges or squashes.
 - merge: first the handoff's mark-ready (GET pulls/<n>, and only for a
   draft the GraphQL markPullRequestReadyForReview; issue #83: GitHub
-  refuses to merge a draft with HTTP 405), then GET pulls/<n>/commits and
+  refuses to merge a draft with HTTP 405; a PR that became a draft since
+  the ticket was read is refused, retryable), then GET pulls/<n>/commits and
   PUT pulls/<n>/merge with merge_method=squash, sha=<head> and a
   commit_message of the PR's commit messages without any [skip ci]-style
   directive or skip-checks trailer, so the push to the base branch starts
@@ -88,6 +89,7 @@ from lib.dispatch.types import (
     CheckRow,
     CIJobStatus,
     DispatchOutcome,
+    DraftEvent,
     HttpAdapterError,
     PoolRunner,
     PullReview,
@@ -431,7 +433,7 @@ class GitHubReviewActions:
         head = _sha(match_head_commit, "match_head_commit")
         endpoint = f"{_repo_path(ticket.repo)}/pulls/{_pr_number(ticket)}/merge"
         try:
-            self._mark_ready(ticket, head)
+            self._mark_ready(ticket, head, undraft=ticket.draft is not False)
         except HeadMismatchError:
             raise
         except GitHubAdapterError as exc:
@@ -566,8 +568,9 @@ class GitHubReviewActions:
         del ticket
         return None
 
-    def _mark_ready(self, ticket: TrackedTicket, head: str) -> bool:
+    def _mark_ready(self, ticket: TrackedTicket, head: str, *, undraft: bool = True) -> bool:
         """Mark the PR ready if it is a draft. True when this call confirmed it.
+        With undraft False a draft raises: it became one after the ticket's read.
 
         Every error raised before GitHub's response confirms isDraft=false
         has write_confirmed=False: nothing this call sent is known to have
@@ -589,6 +592,8 @@ class GitHubReviewActions:
                 )
             if pull.get("draft") is not True:
                 return False
+            if not undraft:
+                raise GitHubAdapterError("the pull request became a draft before the merge")
             node_id = pull.get("node_id")
             if not isinstance(node_id, str) or _NODE_ID.fullmatch(node_id) is None:
                 raise GitHubAdapterError("pull request has no valid node_id")
@@ -1078,6 +1083,32 @@ class GitHubReviewActions:
                         action=str(action),
                         label=name,
                         actor=actor,
+                        created_at=_created_at(raw.get("created_at")),
+                    )
+                )
+        return tuple(events)
+
+    def draft_events(self, repo: str, number: str) -> tuple[DraftEvent, ...]:
+        """The PR's convert_to_draft and ready_for_review events, all pages. A PR
+        opened as a draft has none."""
+        endpoint = f"{_repo_path(repo)}/issues/{_number(number)}/events?per_page=100"
+        events: list[DraftEvent] = []
+        for page in self._pages(endpoint):
+            if not isinstance(page, list):
+                raise GitHubAdapterError("issue events page is not a list")
+            for raw in map(_object, page):
+                if raw.get("event") not in ("convert_to_draft", "ready_for_review"):
+                    continue
+                if raw.get("actor") is None:
+                    continue  # A deleted account.
+                actor = _object(raw["actor"]).get("login")
+                if not isinstance(actor, str) or _LOGIN.fullmatch(actor) is None:
+                    raise GitHubAdapterError("draft event has no valid actor login")
+                events.append(
+                    DraftEvent(
+                        id=str(_comment_id(raw.get("id"))),
+                        actor=actor,
+                        drafted=raw["event"] == "convert_to_draft",
                         created_at=_created_at(raw.get("created_at")),
                     )
                 )
@@ -2596,8 +2627,11 @@ def _created_at(value: object) -> float:
 
 
 def _review(item: object) -> PullReview | None:
-    """None for a review not yet submitted (PENDING has no submitted_at)."""
+    """None for a review not yet submitted (PENDING has no submitted_at) or
+    one whose author's account is deleted."""
     raw = _object(item)
+    if raw.get("user") is None:
+        return None
     review_id = _comment_id(raw.get("id"))
     login = _object(raw.get("user")).get("login")
     if not isinstance(login, str) or _LOGIN.fullmatch(login) is None:

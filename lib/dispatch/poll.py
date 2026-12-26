@@ -315,6 +315,7 @@ class PollMixin:
         self.merged_this_poll = set()
         self._routing_deferred = False
         self._fresh_reader = getattr(source, "fresh_ticket", None)
+        self._stop_reader = getattr(source, "reread_stops", None)
         self._cycle_failures: list[str] = []
         self.lock_ledger.reset()
         if self.feeder is not None:

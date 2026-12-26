@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from fnmatch import fnmatchcase
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
 
 from lib.design_contract import Resolution
 from lib.factory_md import FactoryConfig, no_ci_base
@@ -92,6 +92,34 @@ class PullReview:
     state: str
     submitted_at: float
     url: str | None = None
+
+
+@dataclass(frozen=True)
+class DraftEvent:
+    """A person or bot turned the PR into a draft (drafted) or marked it ready."""
+
+    id: str
+    actor: str
+    drafted: bool
+    created_at: float
+
+
+OK_WAITS_FOR_CI = "moved-head ci"
+
+
+class OwnerStop(NamedTuple):
+    """The approver's stop on a queued PR: a comment, a review or a draft event."""
+
+    at: float
+    id: str
+    url: str | None
+    by: str
+    doubt: str | None = None
+    """Why it is unknown whether a later ok of the same person covers the head."""
+
+    @property
+    def waits_for_ci(self) -> bool:
+        return self.doubt == OK_WAITS_FOR_CI
 
 
 @dataclass(frozen=True)
@@ -497,6 +525,8 @@ class TrackedTicket:
     git_branch_name: str | None = None
     pr_number: str | None = None
     reviews: tuple[PullReview, ...] = ()
+    # Read, like the reviews of a finish_line: merge PR, only on a fresh read.
+    draft_events: tuple[DraftEvent, ...] | None = None
     brief: str | None = None
     brief_text: str | None = None
     brief_url: str | None = None

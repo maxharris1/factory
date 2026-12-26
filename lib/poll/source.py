@@ -26,6 +26,7 @@ from lib.dispatch.cycle_clock import CallKind, CycleClock
 from lib.dispatch.types import (
     CIChange,
     CheckRow,
+    DraftEvent,
     LinearState,
     LinearStateRead,
     PullReview,
@@ -2409,7 +2410,7 @@ class LivePollSource:
                 required_checks=required_checks,
                 facts=_rollup_checks(snapshot, required_checks, main_fix=main_fix),
             )
-            reviews = self._reviews(project.repo, number, factory)
+            reviews = self._reviews(project.repo, number, factory, fresh=fresh)
             if (
                 not fresh
                 and None not in hold_inputs.values()
@@ -2443,6 +2444,7 @@ class LivePollSource:
                 )
             },
             reviews=reviews,
+            draft_events=self._draft_events(project.repo, number, factory, fresh=fresh),
             risk=self._intake_risk(project.repo, number, comments) or "high",
             job_timeout_minutes=resolve_job_timeout(self.config, project.repo),
             ticket_url=_optional_string(pull.get("html_url")),
@@ -2484,8 +2486,31 @@ class LivePollSource:
         sha = _optional_string(pull["base"].get("sha"))
         return None if sha is None else StackParent(*recorded, sha)
 
-    def _reviews(self, repo: str, number: str, factory: FactoryConfig) -> tuple[PullReview, ...]:
-        return self.github.list_reviews(repo, number) if factory.ship == "handoff" else ()
+    def _reviews(
+        self, repo: str, number: str, factory: FactoryConfig, *, fresh: bool
+    ) -> tuple[PullReview, ...]:
+        wanted = factory.ship == "handoff" or (fresh and factory.finish_line == "merge")
+        return self.github.list_reviews(repo, number) if wanted else ()
+
+    def _draft_events(
+        self, repo: str, number: str, factory: FactoryConfig, *, fresh: bool
+    ) -> tuple[DraftEvent, ...] | None:
+        wanted = fresh and factory.finish_line == "merge"
+        return self.github.draft_events(repo, number) if wanted else None
+
+    def reread_stops(self, ticket: TrackedTicket) -> TrackedTicket:
+        """ticket with what a person can stop its merge by read again: the PR's
+        comments, reviews and draft events."""
+        if ticket.pr_number is None:
+            return ticket
+        posted = self.github.list_comments(ticket.repo, ticket.pr_number)
+        known = {item.id: item for item in (*ticket.comments, *posted)}
+        return replace(
+            ticket,
+            comments=tuple(sorted(known.values(), key=lambda item: (item.created_at, item.id))),
+            reviews=self.github.list_reviews(ticket.repo, ticket.pr_number),
+            draft_events=self.github.draft_events(ticket.repo, ticket.pr_number),
+        )
 
     def _merged_ticket(
         self,
@@ -2857,6 +2882,7 @@ class LivePollSource:
         pull_facts: dict[str, Any] = {"merged": False}
         pull: Mapping[str, Any] = {}
         reviews: tuple[PullReview, ...] = ()
+        draft_events: tuple[DraftEvent, ...] | None = None
         stack = None
         if snapshot is not None and snapshot.number != pr_number:
             snapshot = None
@@ -2893,7 +2919,8 @@ class LivePollSource:
                 project.repo, identifier, pr_number, factory, pull, raw, {}, fresh=fresh
             )
             github_comments = self.github.list_comments(project.repo, pr_number)
-            reviews = self._reviews(project.repo, pr_number, factory)
+            reviews = self._reviews(project.repo, pr_number, factory, fresh=fresh)
+            draft_events = self._draft_events(project.repo, pr_number, factory, fresh=fresh)
             comments = tuple(
                 sorted(
                     (*linear_comments, *github_comments),
@@ -2926,6 +2953,7 @@ class LivePollSource:
             current_head=head,
             ci=ci,
             reviews=reviews,
+            draft_events=draft_events,
             risk=self._linear_risk(project.repo, identifier, issue, comments, pr_number, pull),
             job_timeout_minutes=resolve_job_timeout(self.config, project.repo),
             ticket_url=_optional_string(issue.get("url")),
