@@ -33,6 +33,7 @@ from lib.dispatch.types import (
     StackParent,
     StackedOn,
     ci_fresh,
+    ci_settled,
     pr_ci,
 )
 from lib.dispatcher import CIResult, Comment, ReviewActions, TicketRef, TrackedTicket
@@ -60,6 +61,7 @@ from lib.github_actions import (
     PULL_BATCH_SIZE,
     PULL_FILES_LIMIT,
     PartialPullStates,
+    PullHead,
     Runner,
     _matches_required,
     _route,
@@ -403,6 +405,19 @@ def _rollup_checks(
     ):
         return None
     return snapshot.checks
+
+
+def _pull_branch(pull: Mapping[str, Any]) -> PullHead:
+    head = _object(pull.get("head"), "GitHub pull request head")
+    repo = head.get("repo")
+    return PullHead(
+        _optional_string(head.get("ref")),
+        _optional_string(repo.get("full_name")) if isinstance(repo, Mapping) else None,
+    )
+
+
+def _factory_merges(factory: FactoryConfig) -> bool:
+    return factory.finish_line == "merge" or factory.ship != "handoff"
 
 
 class LivePollSource:
@@ -2392,7 +2407,9 @@ class LivePollSource:
         if last is not None:
             comments, ci, hold_inputs, reviews = last.comments, last.ci, last.hold_inputs, last.reviews
             if _rollup_checks(snapshot, last.required_checks, main_fix=main_fix) is None:
-                ci = self.github.ci_status(project.repo, head, required_checks=last.required_checks)
+                ci = self.github.ci_status(
+                    project.repo, head, required_checks=last.required_checks, pull=_pull_branch(pull)
+                )
         else:
             if comments is None:
                 comments = (
@@ -2409,6 +2426,8 @@ class LivePollSource:
                 head,
                 required_checks=required_checks,
                 facts=_rollup_checks(snapshot, required_checks, main_fix=main_fix),
+                pull=_pull_branch(pull),
+                settle=fresh and _factory_merges(factory),
             )
             reviews = self._reviews(project.repo, number, factory, fresh=fresh)
             if (
@@ -2567,6 +2586,23 @@ class LivePollSource:
         hold_inputs: Mapping[str, Any],
         *,
         fresh: bool = False,
+    ) -> CIResult:
+        return ci_settled(
+            self._changed_ci(repo, ticket_id, number, factory, pull, raw, hold_inputs, fresh=fresh),
+            raw.unsettled,
+        )
+
+    def _changed_ci(
+        self,
+        repo: str,
+        ticket_id: str,
+        number: str,
+        factory: FactoryConfig,
+        pull: Mapping[str, Any],
+        raw: CIResult,
+        hold_inputs: Mapping[str, Any],
+        *,
+        fresh: bool,
     ) -> CIResult:
         ci = pr_ci(raw, factory, _pr_base(pull))
         changes = list(
@@ -2914,6 +2950,8 @@ class LivePollSource:
                 head,
                 required_checks=required_checks,
                 facts=_rollup_checks(snapshot, required_checks, main_fix=main_fix),
+                pull=_pull_branch(pull),
+                settle=fresh and _factory_merges(factory),
             )
             ci[head] = self._gated_ci(
                 project.repo, identifier, pr_number, factory, pull, raw, {}, fresh=fresh

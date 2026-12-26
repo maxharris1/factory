@@ -94,13 +94,13 @@ Every action in `lib.dispatch.constants.GROK_WAKE_REASONS`, `clarify`, and `deta
 | `ci-rerun-refused` | Red CI rerun refused and charged. | Tell Max once. |
 | `main-fix-proof-unavailable` | Main-fix proof unavailable, refused, or silent (`detail.detail`). | Tell Max once with `detail.detail`. |
 | `stack-parent-closed` | Stacked child's parent closed unmerged (`detail.detail`). | Tell Max once: reopen parent, or retarget/close child. |
-| `ci-stale` | Two hours at one head in CI state `detail.detail`. | Run Stalled ticket. |
+| `ci-stale` | CI state `detail.detail` for 2 hours. | `ci-stuck`, `ci-unread`: tell Max once; else Stalled ticket. |
 | `update-ci-wait` | Update ready waited 30m on CI (`detail.detail`). | Run Stalled ticket. |
 | `account-signin` | Dropped device sign-in (`ticket_id` is `<account>@<device>`). | Tell Max once for wakes that arrive together to sign in from Settings. Never run a login or copy one from another device. |
 | `usage-record` | Cursor usage record >24h old (`usage-record:<account>`). | Tell Max once with `orch usage record` from `detail.detail`; never read Cursor auth/config. |
 | `device-unreachable` | SSH probe failed (`ticket_id` is `ssh@<device>`). | Tell Max once per wake to fix SSH to the device. Never run ssh, copy keys, or change Tailscale. |
 | `disk-usage-high` | `/` over 300 GiB (`ORCH_DISK_ALERT_GIB`; `disk@<host>`, at most one wake a day). | Tell Max once per wake with `detail.detail`. Never delete files, prune Docker, or clean worktrees. |
-| `maint-weekly-failed` | Weekly WSL VHDX shrink failed (`maint-weekly`, e.g. db-backup error; One wake per run). | Tell Max once with `detail.detail`. Never run shrink or `wsl --shutdown` by hand. |
+| `maint-weekly-failed` | WSL VHDX shrink failed (`maint-weekly`, db-backup; One wake per run). | Tell Max once with `detail.detail`. Never run shrink or `wsl --shutdown`. |
 | `passed-to-driver` | Max handed a waiting item to driver (`detail`: `subject`, `state`, `why`, `comment_id`, `note`, `by`). | Decide using `detail.note` and act through normal handoffs. |
 | `done` | Ticket finished (`detail.outcome`, `detail.followup_issue`). | Run Follow-up triage on `followup_issue`; handle `detail.note`. |
 | `fault-to-driver` | Machine fault (`fault`, `device`, `by`, `detail`, redacted `text`, up to 40 poll-log lines in `log`). | Diagnose the fault; tell Max once if needed. |

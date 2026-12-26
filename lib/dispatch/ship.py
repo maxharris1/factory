@@ -1155,7 +1155,10 @@ class ReviewShipper:
             raise RetryableStateError(f"{head} waits its turn in the merge queue")
         result = ticket.ci.get(head)
         if result is None or not result.clears:
-            raise ShipError(f"CI on {head} is not green")
+            waits = f" ({', '.join(result.unsettled)})" if result and result.unsettled else ""
+            if waits and result and result.wait_code == "ci":
+                raise RetryableStateError(f"CI on {head} is not green yet{waits}")
+            raise ShipError(f"CI on {head} is not green{waits}")
         if not ticket.merged:
             self._check_stops(request, ticket, latest[0], ok)
         status, fresh = dispatcher.ship.prepare_external(request)

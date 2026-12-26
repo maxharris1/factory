@@ -864,7 +864,7 @@ class MergeQueueMixin:
                 return "held"
             if wait.code == "ci-failed" and head:
                 self._recover_queue_ci(ticket, row, head)
-            if wait.code in ("ci", "qa", "evidence"):
+            if wait.code in ("ci", "ci-unread", "ci-stuck", "qa", "evidence"):
                 return "checks"
             if wait.code == "approval":
                 return "approval"
@@ -1295,8 +1295,11 @@ class MergeQueueMixin:
             return QueueWait("mergeability", f"not mergeable ({ticket.mergeable_state or 'pending'})")
         ci = ticket.ci.get(head)
         if ci is None or not ci.clears:
-            code = "ci-failed" if ci and ci.status == "failure" else "ci"
-            return QueueWait(code, f"CI {'missing' if ci is None else ci.status} at {head[:12]}")
+            code = "ci" if ci is None else "ci-failed" if ci.status == "failure" else ci.wait_code
+            detail = f"CI {'missing' if ci is None else ci.status} at {head[:12]}"
+            if ci is not None and ci.status == "pending" and ci.unsettled:
+                detail += ": " + ", ".join(ci.unsettled)
+            return QueueWait(code, detail)
         approved = str(row["approved_head"])
         if not self._approval_carries(ticket, approved, head):
             return QueueWait("approval", f"approval at {approved[:12]} does not cover {head[:12]}")
