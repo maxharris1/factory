@@ -64,12 +64,17 @@ def _branch(name: object) -> bool:
             and not any(part.startswith(".") or part.endswith(".lock") for part in name.split("/")))
 
 
-def _direct_cli_issue(cli: object) -> str | None:
-    if not isinstance(cli, dict) or set(cli) - CLI_FIELDS:
+def _direct_cli_issue(cli: object, *, completed_control: bool = False) -> str | None:
+    allowed = CLI_FIELDS | {"verify_after_run"} if completed_control else CLI_FIELDS
+    if not isinstance(cli, dict) or set(cli) - allowed:
         return "invalid-input"
     if cli.get("api_key_override") is not False:
         return "api-key-override"
-    if cli.get("substitution_blocked") is not True:
+    if "verify_after_run" in cli:
+        if (cli["verify_after_run"] is not True or cli.get("monitor_only") is not True
+                or cli.get("substitution_blocked", False) is not None):
+            return "substitution-risk"
+    elif cli.get("substitution_blocked") is not True:
         return "substitution-risk"
     if cli.get("cloud_eligible") is not True:
         return "cloud-ineligible"
@@ -99,6 +104,10 @@ def _checkout_issue(checkout: object, head: str) -> str | None:
 
 
 def select(packet: dict, now: int) -> Selection:
+    return _select(packet, now, completed_control=False)
+
+
+def _select(packet: dict, now: int, *, completed_control: bool) -> Selection:
     if not isinstance(packet, dict):
         return Selection("invalid-input")
     transport = _transport(packet)
@@ -123,7 +132,7 @@ def select(packet: dict, now: int) -> Selection:
         return Selection("spend-unprotected", transport=transport)
     fields = {"account", "observed_at", "personal", "overage_blocked", "options"}
     if transport == "direct-cli":
-        cli_issue = _direct_cli_issue(packet.get("cli"))
+        cli_issue = _direct_cli_issue(packet.get("cli"), completed_control=completed_control)
         if cli_issue is not None:
             return Selection(cli_issue, transport=transport)
         if snapshot.get("paid_credits_blocked") is not True:
@@ -148,6 +157,14 @@ def select(packet: dict, now: int) -> Selection:
         checkout_issue = _checkout_issue(packet.get("checkout"), head)
         if checkout_issue is not None:
             return Selection(checkout_issue, transport=transport)
+        # The disposable composer kit checked spending before launch and deferred
+        # model and included-category verification to the hosted receipts.
+        if completed_control and packet["cli"].get("verify_after_run") is True:
+            if ranking != ["grok-4.7"] or list(by_name) != ranking:
+                return Selection("no-eligible-model", transport=transport)
+            row = by_name["grok-4.7"]
+            if row["kind"] == profiles.PIN and row["available"] is True and row["included"] is None:
+                return Selection("rank-1", "grok-4.7", transport)
     for rank, name in enumerate(ranking, 1):
         row = by_name.get(name, {})
         if (_grok_pin(name) and row.get("kind") == profiles.PIN
@@ -272,7 +289,9 @@ def _blockers(packet: dict) -> dict[str, str]:
 def _audit_direct(packet: dict, now: int) -> dict:
     valid_keys = not (set(packet) - DIRECT_AUDIT)
     preflight_packet = {k: packet[k] for k in PREFLIGHT if k in packet}
-    selection = select(preflight_packet, now) if valid_keys else Selection("invalid-input", transport="direct-cli")
+    completed = {"send", "run", "serving", "billing", "browser", "retained"} <= packet.keys() and "stop" not in packet
+    selection = (_select(preflight_packet, now, completed_control=completed)
+                 if valid_keys else Selection("invalid-input", transport="direct-cli"))
     selected = selection.model
 
     has_post_send = bool((POST_PREFLIGHT - {"send"}) & packet.keys())

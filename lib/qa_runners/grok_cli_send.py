@@ -346,7 +346,10 @@ def _check_contract(contract: object, plan: object) -> None:
         raise _fail("contract-unverified")
 
 
-def build_send(plan: object, config: object, *, now: object, stdin_flag: bool = False) -> SendCommand:
+def build_send(
+    plan: object, config: object, *, now: object, stdin_flag: bool = False,
+    approved_profile: ChildProfile | None = None,
+) -> SendCommand:
     if not isinstance(config, GrokCliSendConfig):
         raise _fail("config")
     plan, lane, target, env = _validate_plan(plan, now)
@@ -355,7 +358,7 @@ def build_send(plan: object, config: object, *, now: object, stdin_flag: bool = 
     measured = inspect_checkout(
         CheckoutSpec(plan.cwd, plan.trusted_base, plan.head, lane.environment_name),
         target,
-        plan.environment_fingerprint,
+        plan.environment_fingerprint, profile=approved_profile, environ=env,
     )
     if isinstance(measured, Refusal):
         raise _fail(measured.code)
@@ -368,6 +371,19 @@ def build_send(plan: object, config: object, *, now: object, stdin_flag: bool = 
         env=env,
         stdin=stdin,
     )
+
+
+def read_monitor_run(command: SendCommand, config: GrokCliSendConfig) -> bytes:
+    """Bounded read of one personal CLI run. No sends or credential overrides."""
+    argv = command.argv
+    if (len(argv) != 6 or argv[:3] != (config.cli_binary, "cloud", "get")
+            or not re.fullmatch(r"bc-[a-z0-9-]+", argv[3]) or argv[4:] != ("--format", "json")
+            or command.stdin):
+        raise _fail("invalid-command")
+    result, raw = _run_bounded(argv, command.cwd, command.env, b"", config)
+    if result != "ok":
+        raise _fail(result)
+    return raw
 
 
 def _run_bounded(

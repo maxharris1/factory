@@ -843,6 +843,14 @@ class CursorCloudRunner:
             raise uncertain_submission(RunnerOutage("grok-transport-original-source-required"))
         return True
 
+    def monitor_busy(self) -> bool:
+        busy = getattr(self._personal_cli, "monitor_busy", None)
+        return callable(busy) and busy() is True
+
+    def poll_monitor(self) -> str | None:
+        poll = getattr(self._personal_cli, "poll_monitor", None)
+        return poll() if callable(poll) else None
+
     def transport_status(self, lane: Lane | None = None) -> TransportStatus:
         """Name the transport for new launches and the first proof it lacks, without sending or private text."""
         if self._personal_cli is not None:

@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
+from typing import TypeGuard
 
 from lib.qa_runners import Lane
 from lib.qa_trial_profiles import ALIAS, PIN, PROVIDER_DEFAULT, environment_fingerprint
@@ -453,8 +454,35 @@ def checkout_spec_issue(checkout: object) -> Refusal | None:
     return None
 
 
+def _visible_ref(root: Path, repo: str, ref: str, env: Mapping[str, str] | None) -> str | None:
+    # Only a host-approved Git config may be used to check a private GitHub ref.
+    # Local checkout inspection stays isolated from user settings and custom helpers.
+    if not env or "GIT_CONFIG_GLOBAL" not in env:
+        return _git(root, "ls-remote", "--", "origin", ref)
+    origin = _git(root, "config", "--local", "--get-all", "remote.origin.url")
+    if not origin or origin.removesuffix(".git") != f"https://github.com/{repo}":
+        return _git(root, "ls-remote", "--", "origin", ref)
+    path = env["GIT_CONFIG_GLOBAL"]
+    if _resolve_approved_git_config("GIT_CONFIG_GLOBAL", Path(path), path, root) != path:
+        return None
+    isolated = dict(env, GIT_ALLOW_PROTOCOL="https", GIT_TERMINAL_PROMPT="0")
+    def read(*args: str) -> str:
+        proc = subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "ls-remote", *args],
+            cwd=root, env=isolated, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=15,
+        )
+        return proc.stdout.decode().removesuffix("\n")
+    try:
+        if read("--get-url", "origin") != origin:
+            return None
+        return read("--", "origin", ref)
+    except (OSError, UnicodeDecodeError, subprocess.SubprocessError):
+        return None
+
+
 def inspect_checkout(
-    checkout: object, target: LaunchTarget, expected_fingerprint: str
+    checkout: object, target: LaunchTarget, expected_fingerprint: str, *,
+    profile: ChildProfile | None = None, environ: Mapping[str, str] | None = None,
 ) -> MeasuredCheckout | Refusal:
     issue = checkout_spec_issue(checkout)
     if issue is not None:
@@ -490,7 +518,13 @@ def inspect_checkout(
         return Refusal("checkout-mismatched", "head")
     if _git(root, "merge-base", "--is-ancestor", checkout.trusted_base, "HEAD") is None:
         return Refusal("checkout-base-mismatch", "trusted_base")
-    published = _git(root, "ls-remote", "--", "origin", ref)
+    approved_env = None
+    if isinstance(profile, ChildProfile) and profile.approved_git_config:
+        env = child_env(profile, environ, checkout_cwd=root)
+        if isinstance(env, Refusal):
+            return env
+        approved_env = dict(env)
+    published = _visible_ref(root, target.repo, ref, approved_env)
     if published == "":
         return Refusal("checkout-unpublished", "branch")
     if published != f"{head}\t{ref}":
@@ -500,7 +534,7 @@ def inspect_checkout(
     return MeasuredCheckout(str(root), branch, head, checkout.trusted_base)
 
 
-def _is_encodable_str(value: object) -> bool:
+def _is_encodable_str(value: object) -> TypeGuard[str]:
     if not isinstance(value, str):
         return False
     try:
@@ -728,7 +762,7 @@ def plan(
     request: PinRequest,
     proof: Mapping[str, object] | None,
     target: LaunchTarget,
-    now: int,
+    now: int | float,
     checkout: CheckoutSpec | None = None,
     profile: ChildProfile | None = None,
     environ: Mapping[str, str] | None = None,
@@ -749,7 +783,7 @@ def plan(
         return pin_or_refusal
 
     fingerprint = environment_fingerprint(PROVIDER, target.environment_name)
-    measured = inspect_checkout(checkout, target, fingerprint)
+    measured = inspect_checkout(checkout, target, fingerprint, profile=profile, environ=environ)
     if isinstance(measured, Refusal):
         return measured
 

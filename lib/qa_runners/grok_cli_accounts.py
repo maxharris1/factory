@@ -295,6 +295,7 @@ def _candidate_scope(
         return issue
     if not isinstance(request, PinRequest) or not _non_empty_str(request.model):
         return Refusal("missing-pin")
+    assert isinstance(request.model, str)
     try:
         return _scoped_proof(candidate.proof, target.repo, target.environment_name, request.model)
     except (TypeError, ValueError, RecursionError, LookupError):
@@ -494,6 +495,11 @@ def whoami_gate(read: Callable[[ProfileKey], tuple[int, bytes]]) -> Gate:
     return check
 
 
+def signed_in(code: int, raw: bytes) -> bool:
+    """Accept only a bounded authenticated status from the isolated CLI profile."""
+    return _status_issue(code, raw) is None
+
+
 def _status_issue(code: int, raw: bytes) -> Refusal | None:
     if type(code) is not int or code != 0 or type(raw) is not bytes or len(raw) > 65536:
         return Refusal("invalid-state")
@@ -603,6 +609,7 @@ def select(
         if issue:
             excluded[_bounded(issue)] += 1
             continue
+        assert isinstance(state, AccountState)
         result = plan(
             request, candidate.proof, replace(target, account=candidate.account), now, checkout,
             candidate.profile, environ, post_gates=post_gates, saved_account=saved_account,
