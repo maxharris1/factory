@@ -45,9 +45,13 @@ import re
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
 from lib.factory_md import HoldConfig
 from lib.handoff import HandoffError, parse_comment
+
+if TYPE_CHECKING:
+    from lib.dispatch.types import Comment
 
 FACTORY_MD = "factory.md"
 ORCH_YML = "orch.yml"
@@ -187,12 +191,14 @@ class LabelEvent:
 class HoldDecision:
     """reasons is empty when nothing holds the PR. unread names the input
     that could not be read (the caller retries next poll). cleared names
-    how a hold was released: ok or label-removed."""
+    how a hold was released: ok or label-removed. objection is the late
+    REVISE or BLOCKED that the merge queue adds."""
 
     reasons: tuple[str, ...] = ()
     paths: tuple[str, ...] = ()
     unread: str | None = None
     cleared: str | None = None
+    objection: Comment | None = None
 
     @property
     def blocks(self) -> bool:
