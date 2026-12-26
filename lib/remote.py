@@ -271,6 +271,7 @@ _SHA = re.compile(r"^[0-9a-f]{7,64}$")
 _BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
 _REPO_PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}")
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+_USER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 _TAG = re.compile(r"^[0-9a-f]{32}$")
 CGROUP_ROOT = "/sys/fs/cgroup"
 WRAPPER_KILL_ROUNDS = 30
@@ -603,7 +604,7 @@ class RemoteTarget:
             raise RemoteError("worker tag is not 32 lowercase hex digits")
         if not self.alias or self.alias.startswith("-") or "@" in self.alias:
             raise RemoteError(f"ssh alias {self.alias!r} is not a bare Host alias")
-        if not self.user or self.user.startswith("-"):
+        if not _USER.fullmatch(self.user):
             raise RemoteError(f"bot user {self.user!r} is not a user name")
         if not self.workdir_root.startswith("/"):
             raise RemoteError("workdir_root must be absolute")
