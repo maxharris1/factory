@@ -645,7 +645,7 @@ class LivePollSource:
         actions: dict[str, ReviewActions] = {}
         for project in self.config.projects:
             if not project.linear_project_ids:
-                action: ReviewActions = GitHubReviewActions(
+                action: GitHubReviewActions = GitHubReviewActions(
                     runner=self._write_runner,
                     timeout_seconds=self.timeout_seconds,
                     cleared_variables=cleared,
@@ -660,6 +660,7 @@ class LivePollSource:
                     timeout_seconds=self.timeout_seconds,
                     cleared_variables=cleared,
                 )
+            action.warning_sink = self.warn
             actions[project.repo.lower()] = self._ticket_scoped(action)
         return actions
 

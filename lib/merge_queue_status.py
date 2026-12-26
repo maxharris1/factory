@@ -42,6 +42,7 @@ WAITS = {
     "stack": "Waiting for stack retarget",
     "update": "Waiting for base update",
     "updating": "Updating base",
+    "base-unread": "Base branch unreadable · retrying",
     "mergeability": "Checking mergeability",
     "ci": "Waiting for CI",
     "ci-unread": "GitHub token needs Actions: read",

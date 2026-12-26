@@ -54,6 +54,7 @@ class PR:
     changed_files: tuple[str, ...] = ()
     orch_yml_trust_changed: bool | None = None
     label_events: tuple[LabelEvent, ...] = ()
+    base_at: int = 0
 
     def push(self, head: str, *, ci: str = "success", state: str = "clean") -> None:
         self.head = head
@@ -71,6 +72,8 @@ class BoardActions(FakeReviewActions):
         super().__init__()
         self.board = board
         self.pull_events: list[str] = []
+        self.base_reads: list[str] = []
+        self.base_error: Exception | None = None
 
     def close_pull(self, ticket: TrackedTicket) -> None:
         self.pull_events.append("close")
@@ -80,9 +83,20 @@ class BoardActions(FakeReviewActions):
         self.pull_events.append("reopen")
         self.board.pr(ticket.ticket_id, ticket.repo).closed = False
 
+    def base_moved(self, ticket: TrackedTicket, *, base: str, head: str) -> bool:
+        assert base == (ticket.pr_base or ticket.factory.base_branch)
+        self.base_reads.append(ticket.ticket_id)
+        if self.base_error is not None:
+            raise self.base_error
+        pr = self.board.pr(ticket.ticket_id, ticket.repo)
+        assert head == pr.head
+        return self.board.base_commits is not None and pr.base_at != self.board.base_commits
+
     def merge(self, ticket: TrackedTicket, *, squash: bool, match_head_commit: str) -> None:
         super().merge(ticket, squash=squash, match_head_commit=match_head_commit)
         self.board.pr(ticket.ticket_id, ticket.repo).merged = True
+        if self.board.base_commits is not None:
+            self.board.base_commits += 1
 
 
 class Board:
@@ -98,6 +112,8 @@ class Board:
         approvals: Approvals | None = None,
     ):
         self.now = [100.0]
+        # Commits on main, one more per merge; None leaves every PR on its tip.
+        self.base_commits: int | None = None
         self.actions = BoardActions(self)
         self.grok = FakeGrokDelivery()
         path = tmp_path / "d.db"

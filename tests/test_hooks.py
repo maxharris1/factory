@@ -106,6 +106,10 @@ class FakeReviewActions:
         self.events.append(f"is-merged:{head}")
         return head in self.merged_heads
 
+    def base_moved(self, ticket: TrackedTicket, *, base: str, head: str) -> bool:
+        del ticket, base, head
+        return False
+
     def merge(
         self,
         ticket: TrackedTicket,
