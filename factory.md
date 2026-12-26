@@ -80,6 +80,7 @@ hold:
     - tests/conftest.py
     - tests/quarantine.py
     - tests/quarantine.txt
+    - tests/shard.py
     - tests/test_factory_hold.py
     - lib/approve_rule.py
     - lib/approver_commands.py
@@ -87,12 +88,14 @@ hold:
     - lib/dispatch/caps/**
     - lib/dispatch/comments.py
     - lib/dispatch/core.py
+    - lib/dispatch/detail.py
     - lib/dispatch/helpers.py
     - lib/dispatch/holds.py
     - lib/dispatch/jobs.py
     - lib/dispatch/merge_queue.py
     - lib/dispatch/qa.py
     - lib/dispatch/ship.py
+    - lib/dispatch/types.py
     - lib/dispatch/verdict/**
     - lib/factory_md.py
     - lib/github_actions.py
@@ -104,6 +107,7 @@ hold:
     - lib/orch_yml.py
     - lib/outbound.py
     - lib/poll/source.py
+    - lib/pre_ready.py
     - lib/pre_ready_ci.py
     - lib/qa_cloud.py
     - lib/rule_engine.py
