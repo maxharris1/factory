@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING
 
-from lib import job_detail
+from lib import job_detail, merge_queue_status
 from lib.dispatch.bookkeeping import bookkeeping_write
 from lib.dispatch.ci_recovery import (
     INACTIVE_CI_STATES,
@@ -966,6 +966,8 @@ class ReadyMixin:
             ).fetchone()
             if wait is not None and wait["reason"] in (CI_INFRA_WAIT, CI_BASE_RED):
                 return str(wait["reason"])
+            if (blocked := merge_queue_status.blocked_ci(connection, key, head)) is not None:
+                return blocked[0]
             if result is None or result.status != "failure":
                 return None
             held = connection.execute(
@@ -1039,6 +1041,8 @@ class ReadyMixin:
             if waited < CI_STALE_SECONDS:
                 return
             text = f"CI {state} on {head[:12]} for {waited / 3600:.1f} hours with no progress"
+            if (blocked := merge_queue_status.blocked_ci(connection, key, ticket.current_head)) is not None:
+                text += f": {blocked[1]}"
             self._flag_attention_once(connection, ticket.repo, ticket.ticket_id, CI_STALE_REASON, text)
         source = self._latest_trusted_comment(ticket)
         self.wake_grok_once(

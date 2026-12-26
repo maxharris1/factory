@@ -30,6 +30,7 @@ from lib.dispatch.qa import HoldView, QaCoordinator
 from lib.dispatch.review import DecisionMeta, ReviewCoordinator
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import (
+    OK_WAITS_FOR_CI,
     Comment,
     HoldCarry,
     MovedHeadProbe,
@@ -207,14 +208,13 @@ class HoldCoordinator:
             assert hold is not None
             return hold, (hold.approver,)
         assert ticket.factory.visual_hold_applies
-        if self.approvals.app_trust:
-            candidates = tuple(sorted(self.approvals.logins))
-        elif self.approvals.logins:
-            candidates = tuple(
-                sorted(login for login in self.approvals.logins if self._trusted_login(login))
+        candidates = tuple(
+            sorted(
+                self.approvals.logins
+                if self.approvals.listed
+                else self.trusted_logins.get("github", ())
             )
-        else:
-            candidates = tuple(sorted(self.trusted_logins.get("github", ())))
+        )
         primary = candidates[0] if candidates else DEFAULT_HOLD_APPROVER
         return HoldConfig(label=DEFAULT_HOLD_LABEL, approver=primary, paths=()), candidates
 
@@ -543,12 +543,11 @@ class HoldCoordinator:
         except ValueError:
             return Escalate("bad-sha")
         hold = ticket.factory.effective_hold
-        assert hold is not None
         result = ticket.ci.get(head)
         ci = "unknown" if result is None else result.status
         moved = self.read_moved_head(ticket, ok, head)
         try:
-            held = tuple(git_path(pattern) for pattern in (*hold.paths, *ALWAYS_HELD))
+            held = tuple(git_path(pattern) for pattern in (*(hold.paths if hold else ()), *ALWAYS_HELD))
             probe = None if moved is None else HeadProbe(
                 parents=tuple(sha(parent) for parent in moved.parents),
                 second_parent_on_base=moved.second_parent_on_base,
@@ -588,22 +587,10 @@ class HoldCoordinator:
 
         def covers(ok_head: str) -> bool:
             nonlocal waited, coverage_unread
-            if ticket.factory.rule_engine != "on":
-                if self.port._approval_covers(ticket, ok_head, head):
-                    return True
-                carries = self._ok_carries(ticket, ok_head, head, carry_paths)
-                coverage_unread = coverage_unread or carries is None
-                return carries is True
-            if _matching_head(ok_head, head) is not None:
-                return True
-            outcome = self._rule_on_moved_head(ticket, ok_head, head)
-            waited = waited or isinstance(outcome, Wait)
-            coverage_unread = coverage_unread or (
-                outcome == Escalate("probe-unknown")
-                and self.moved_head is not None
-                and self.read_moved_head(ticket, ok_head, head) is None
-            )
-            return isinstance(outcome, Land)
+            covered, waits, unread = self._ok_coverage(ticket, ok_head, head, carry_paths)
+            waited = waited or waits
+            coverage_unread = coverage_unread or unread
+            return covered
 
         decision = decide(
             hold,
@@ -620,12 +607,42 @@ class HoldCoordinator:
             approvers=allowed_approvers,
         )
         if waited and decision.blocks and decision.unread is None:
-            decision = replace(decision, unread="moved-head ci")
+            decision = replace(decision, unread=OK_WAITS_FOR_CI)
         if ok_head is None or not decision.reasons:
             return decision, coverage_unread, False
         waited = False
         covered = covers(ok_head)
         return decision, coverage_unread or waited, covered
+
+    def ok_covers(self, ticket: TrackedTicket, ok_head: str, head: str) -> tuple[bool, str | None]:
+        """Whether an ok naming ok_head covers head, by the rule that clears a hold,
+        and what that still waits for. An ok that cannot be read covers nothing: it may
+        name a commit that does not exist, and only a new ok would settle it."""
+        hold = ticket.factory.effective_hold
+        paths = hold.paths if hold is not None else ()
+        if self.port.qa.visual_hold(ticket):
+            paths = (*paths, "**")
+        covered, waits, _unread = self._ok_coverage(ticket, ok_head, head, paths)
+        return covered, OK_WAITS_FOR_CI if waits else None
+
+    def _ok_coverage(
+        self, ticket: TrackedTicket, ok_head: str, head: str, paths: tuple[str, ...]
+    ) -> tuple[bool, bool, bool]:
+        """Whether the ok covers head, waits on head's CI, or could not be read."""
+        if ticket.factory.rule_engine != "on":
+            if self.port._approval_covers(ticket, ok_head, head):
+                return True, False, False
+            carries = self._ok_carries(ticket, ok_head, head, paths)
+            return carries is True, False, carries is None
+        if _matching_head(ok_head, head) is not None:
+            return True, False, False
+        outcome = self._rule_on_moved_head(ticket, ok_head, head)
+        unread = (
+            outcome == Escalate("probe-unknown")
+            and self.moved_head is not None
+            and self.read_moved_head(ticket, ok_head, head) is None
+        )
+        return isinstance(outcome, Land), isinstance(outcome, Wait), unread
 
     def _ok_carries(
         self, ticket: TrackedTicket, ok_head: str, head: str, paths: tuple[str, ...]
@@ -739,39 +756,30 @@ class HoldCoordinator:
             )
 
     def may_approve(self, login: str) -> bool:
-        """A Max-only approval (#122): a trusted_logins key while the
-        GitHub App switch is off, else a login in approver_logins."""
-        if self.approvals.app_trust:
-            return self.approvals.may_approve(login)
-        return self._trusted_login(login)
+        """A Max-only approval (#122): a login in approver_logins, or, with
+        none set and the GitHub App switch off, a trusted_logins key."""
+        return self.approvals.may_approve_or_trusted(login, self.trusted_logins.get("github", ()))
 
     def approver_go(self, comment: Comment, fields: Mapping[str, str]) -> bool:
-        """With the switch on, an approver's go may lift a cap even when the
-        approver is not trusted for grok-bot; it starts nothing else (#122)."""
+        """A listed approver's go may lift a cap even when the approver is not
+        trusted for grok-bot; it starts nothing else (#122)."""
         identity = (fields.get("from"), fields.get("role"))
         return (
-            self.approvals.app_trust
-            and identity in (("grok-bot", "orchestrator"), ("approver", "approver"))
+            identity in (("grok-bot", "orchestrator"), ("approver", "approver"))
             and self.approvals.may_approve(comment.author)
         )
 
     def may_approve_go(self, author: str) -> bool:
-        """A Linear author keeps today's rule: the app changes GitHub
-        identity only."""
-        if author.startswith("linear:") or not self.approvals.app_trust:
-            return True
-        return self.approvals.may_approve(author)
+        """Whether an author already trusted for the comment may also use it
+        as an approval. With no list for the author's tracker, trust is enough."""
+        if author.startswith("linear:"):
+            return self.approvals.linear_users is None or self.approvals.may_approve_linear(author)
+        return not self.approvals.listed or self.approvals.may_approve(author)
 
     def may_lift_cap(self, author: str) -> bool:
         if author.startswith("linear:"):
             return self.approvals.may_approve_linear(author)
         return self.may_approve_go(author)
-
-    def _trusted_login(self, login: str) -> bool:
-        wanted = login.casefold()
-        return any(
-            key.casefold() == wanted for key in self.trusted_logins.get("github", {})
-        )
 
     def ship_head(self, ticket: TrackedTicket, head: str) -> None:
         """Ship exactly head in the repo's ship_mode, or raise. No fallback."""

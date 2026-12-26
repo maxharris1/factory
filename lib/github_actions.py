@@ -20,7 +20,8 @@ clone and no cache.
   NotFastForwardError. It never sends force=true, merges or squashes.
 - merge: first the handoff's mark-ready (GET pulls/<n>, and only for a
   draft the GraphQL markPullRequestReadyForReview; issue #83: GitHub
-  refuses to merge a draft with HTTP 405), then GET pulls/<n>/commits and
+  refuses to merge a draft with HTTP 405; a PR that became a draft since
+  the ticket was read is refused, retryable), then GET pulls/<n>/commits and
   PUT pulls/<n>/merge with merge_method=squash, sha=<head> and a
   commit_message of the PR's commit messages without any [skip ci]-style
   directive or skip-checks trailer, so the push to the base branch starts
@@ -77,17 +78,22 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from itertools import compress
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import quote
 
 from lib.dispatch.helpers import _base_mismatch
 from lib.dispatch.types import (
+    ACTIONS_READ_MISSING,
     CHECK_FAILED,
+    NEEDS_APPROVAL,
+    NEEDS_NAMING,
+    NEEDS_RERUN,
     BaseCheck,
     Cause,
     CheckRow,
     CIJobStatus,
     DispatchOutcome,
+    DraftEvent,
     HttpAdapterError,
     PoolRunner,
     PullReview,
@@ -119,6 +125,7 @@ from lib.followups import (
 )
 from lib.handoff import STATES
 from lib.hold import LabelEvent
+from lib.outbound import mask_fields
 from lib.pr_title import TITLE_LIMIT
 from lib.schema import AUT0_REPO
 
@@ -135,6 +142,7 @@ PULL_FILES_LIMIT = 3000
 GH_DRAIN_SECONDS = 2.0
 ANNOTATION_MEMO = 1024
 BASE_RUN_PAGES = 3
+BASE_READ_MEMO = 64
 
 _OWNER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 _REPO_NAME = re.compile(r"[A-Za-z0-9._-]{1,100}")
@@ -253,6 +261,39 @@ class GhResult:
 
 
 Runner = Callable[[Sequence[str], float], GhResult]
+_Parsed = TypeVar("_Parsed")
+
+
+@dataclass(frozen=True)
+class _BaseRun:
+    run_id: int
+    workflow: object
+    head: str
+    cancelled: bool
+    attempt: object
+    updated_at: object
+
+    @property
+    def settled(self) -> bool:
+        """A rerun changes both fields, so jobs read under them stay true."""
+        return isinstance(self.attempt, int) and isinstance(self.updated_at, str)
+
+
+def _base_run(run: Mapping[str, Any]) -> _BaseRun:
+    run_id = run.get("id")
+    if isinstance(run_id, bool) or not isinstance(run_id, int):
+        raise GitHubAdapterError("workflow run has no numeric id")
+    head = run.get("head_sha")
+    if not isinstance(head, str):
+        raise GitHubAdapterError("workflow run has no head sha")
+    return _BaseRun(
+        run_id,
+        run.get("workflow_id"),
+        head,
+        run.get("conclusion") == "cancelled",
+        run.get("run_attempt"),
+        run.get("updated_at"),
+    )
 
 
 def run_gh(argv: Sequence[str], timeout: float) -> GhResult:
@@ -334,6 +375,8 @@ class GitHubReviewActions:
         self.warning_sink: Callable[[str], None] | None = None
         self._contradictions_logged: set[tuple[str, str, int | str]] = set()
         self._completed_run_annotations: dict[tuple[str, int], tuple[str, ...]] = {}
+        self._base_run_pages: dict[str, tuple[str | None, tuple[_BaseRun, ...]]] = {}
+        self._base_run_jobs: dict[tuple[str, str], dict[_BaseRun, tuple[dict[str, Any], ...]]] = {}
         self._memo_lock = threading.Lock()
 
     def set_state(self, ticket: TrackedTicket, state: str) -> None:
@@ -394,7 +437,7 @@ class GitHubReviewActions:
         head = _sha(match_head_commit, "match_head_commit")
         endpoint = f"{_repo_path(ticket.repo)}/pulls/{_pr_number(ticket)}/merge"
         try:
-            self._mark_ready(ticket, head)
+            self._mark_ready(ticket, head, undraft=ticket.draft is not False)
         except HeadMismatchError:
             raise
         except GitHubAdapterError as exc:
@@ -529,8 +572,9 @@ class GitHubReviewActions:
         del ticket
         return None
 
-    def _mark_ready(self, ticket: TrackedTicket, head: str) -> bool:
+    def _mark_ready(self, ticket: TrackedTicket, head: str, *, undraft: bool = True) -> bool:
         """Mark the PR ready if it is a draft. True when this call confirmed it.
+        With undraft False a draft raises: it became one after the ticket's read.
 
         Every error raised before GitHub's response confirms isDraft=false
         has write_confirmed=False: nothing this call sent is known to have
@@ -552,6 +596,8 @@ class GitHubReviewActions:
                 )
             if pull.get("draft") is not True:
                 return False
+            if not undraft:
+                raise GitHubAdapterError("the pull request became a draft before the merge")
             node_id = pull.get("node_id")
             if not isinstance(node_id, str) or _NODE_ID.fullmatch(node_id) is None:
                 raise GitHubAdapterError("pull request has no valid node_id")
@@ -1046,6 +1092,32 @@ class GitHubReviewActions:
                 )
         return tuple(events)
 
+    def draft_events(self, repo: str, number: str) -> tuple[DraftEvent, ...]:
+        """The PR's convert_to_draft and ready_for_review events, all pages. A PR
+        opened as a draft has none."""
+        endpoint = f"{_repo_path(repo)}/issues/{_number(number)}/events?per_page=100"
+        events: list[DraftEvent] = []
+        for page in self._pages(endpoint):
+            if not isinstance(page, list):
+                raise GitHubAdapterError("issue events page is not a list")
+            for raw in map(_object, page):
+                if raw.get("event") not in ("convert_to_draft", "ready_for_review"):
+                    continue
+                if raw.get("actor") is None:
+                    continue  # A deleted account.
+                actor = _object(raw["actor"]).get("login")
+                if not isinstance(actor, str) or _LOGIN.fullmatch(actor) is None:
+                    raise GitHubAdapterError("draft event has no valid actor login")
+                events.append(
+                    DraftEvent(
+                        id=str(_comment_id(raw.get("id"))),
+                        actor=actor,
+                        drafted=raw["event"] == "convert_to_draft",
+                        created_at=_created_at(raw.get("created_at")),
+                    )
+                )
+        return tuple(events)
+
     def base_workflow_commits(
         self, repo: str, branch: str, paths: Sequence[str]
     ) -> tuple[tuple[str, float], ...]:
@@ -1089,6 +1161,8 @@ class GitHubReviewActions:
         *,
         required_checks: Sequence[str] = (),
         facts: CheckFacts | None = None,
+        pull: PullHead | None = None,
+        settle: bool = False,
     ) -> CIResult:
         """Check runs and commit statuses on head.
 
@@ -1121,6 +1195,12 @@ class GitHubReviewActions:
         facts that concluded in CHECK_FAILED, even a superseded attempt,
         falls back to those reads because GitHub's rollup can omit runs
         from issues, issue_comment and dynamic events.
+
+        settle is for a read a merge acts on. It always reads the workflow
+        runs. Only this PR's own runs then clear CI: a pull_request or push
+        run on pull's branch, or another run there of a check required_checks
+        names. Other apps' checks and commit statuses count as before. What
+        those runs have not told yet is listed in unsettled.
         """
         head = _sha(head, "head")
         if facts is None or facts.head != head or any(
@@ -1131,7 +1211,9 @@ class GitHubReviewActions:
                 return CIResult("pending", observation_complete=False)
         if not facts.runs and not facts.combined["total_count"]:
             return CIResult("pending", reported=False)
-        return self._judge(repo, head, list(facts.runs), facts.combined, required_checks)
+        return self._judge(
+            repo, head, list(facts.runs), facts.combined, required_checks, pull=pull, settle=settle
+        )
 
     def _read_check_facts(self, repo: str, head: str) -> CheckFacts | None:
         commit = f"{_repo_path(repo)}/commits/{head}"
@@ -1178,6 +1260,9 @@ class GitHubReviewActions:
         runs: list[dict[str, Any]],
         combined: dict[str, Any],
         required_checks: Sequence[str],
+        *,
+        pull: PullHead | None = None,
+        settle: bool = False,
     ) -> CIResult:
         from lib.evidence.ci import classify_failure
 
@@ -1193,7 +1278,7 @@ class GitHubReviewActions:
             for run in runs
         )
         workflow_read: _WorkflowRunsRead | None = None
-        read_workflows = has_failed_suite or has_required_suite
+        read_workflows = settle or has_failed_suite or has_required_suite
         if read_workflows:
             workflow_read = self._head_workflow_runs(repo, head)
             if workflow_read.short_read:
@@ -1202,30 +1287,36 @@ class GitHubReviewActions:
                     checks=tuple(_check_row(run, gates=False) for run in runs),
                     observation_complete=False,
                     workflow_runs_error=workflow_read.error,
+                    unsettled=(WORKFLOW_RUNS_UNREAD,) if settle else (),
                 )
-            if has_failed_suite and workflow_read.runs:
-                keep = _filter_non_pr_runs(runs, workflow_read.runs, required_checks)
+            if (has_failed_suite or settle) and workflow_read.runs:
+                keep = _filter_non_pr_runs(runs, workflow_read.runs, required_checks, pull)
         workflow_map = workflow_read.runs if workflow_read is not None else None
         workflow_runs_error = workflow_read.error if workflow_read is not None else None
-        runs_by_id = (
-            {str(meta.run_id): meta for meta in workflow_map.values()}
-            if workflow_map is not None
-            else {}
-        )
+        metas = [_workflow_run_of(run, workflow_map or {}) for run in runs]
+        unsettled: tuple[str, ...] = ()
+        if settle and workflow_read is not None:
+            if workflow_map is None:
+                unsettled = (
+                    ACTIONS_READ_MISSING if workflow_read.forbidden else WORKFLOW_RUNS_UNREAD,
+                )
+            else:
+                keep = [
+                    gate and _may_clear(run, meta, required_checks)
+                    for run, meta, gate in zip(runs, metas, keep, strict=True)
+                ]
+                unsettled = _unsettled_runs(runs, metas, workflow_map, pull, required_checks)
         unread_workflows = read_workflows and workflow_map is None
         checks = tuple(
             _check_row(
                 run,
                 gate,
                 run_status=_workflow_run_status(
-                    run,
-                    workflow_map,
-                    runs_by_id,
-                    unread=unread_workflows,
-                    required_checks=required_checks,
+                    run, meta, unread=unread_workflows, required_checks=required_checks
                 ),
+                own_run=settle and _proves(meta, pull),
             )
-            for run, gate in zip(runs, keep, strict=True)
+            for run, meta, gate in zip(runs, metas, keep, strict=True)
         )
         statuses = _status_rows(combined)
         failed: list[FailedCheck] = []
@@ -1258,6 +1349,8 @@ class GitHubReviewActions:
                 passed = True
             else:
                 raise GitHubAdapterError(f"combined status is {state!r}")
+        if settle:
+            unsettled += _not_this_pr(runs, metas, keep, required_checks, passed, pull)
         if failed:
             return CIResult(
                 "failure",
@@ -1267,6 +1360,7 @@ class GitHubReviewActions:
                 checks=checks,
                 statuses=statuses,
                 workflow_runs_error=workflow_runs_error,
+                unsettled=unsettled,
             )
         return CIResult(
             "success" if passed and not pending else "pending",
@@ -1274,6 +1368,7 @@ class GitHubReviewActions:
             checks=checks,
             statuses=statuses,
             workflow_runs_error=workflow_runs_error,
+            unsettled=unsettled,
         )
 
     def _failure_texts(self, repo: str, run: dict[str, Any]) -> list[str]:
@@ -1301,11 +1396,15 @@ class GitHubReviewActions:
         return [*texts, *annotations]
 
     def _head_workflow_runs(self, repo: str, head: str) -> _WorkflowRunsRead:
-        """Workflow-run metadata for head by check suite id, fail-closed on adapter/shape errors (#1579)."""
+        """Workflow-run metadata for head by run id, fail-closed on adapter/shape errors (#1579)."""
         try:
             pages = self._pages(f"{_repo_path(repo)}/actions/runs?head_sha={head}&per_page=100")
         except GitHubAdapterError as exc:
-            return _WorkflowRunsRead(runs=None, error=_workflow_runs_error(exc))
+            return _WorkflowRunsRead(
+                runs=None,
+                error=_workflow_runs_error(exc),
+                forbidden=exc.http_status == 403 and not exc.rate_limited,
+            )
         raw_runs: list[dict[str, Any]] = []
         counted: set[int] = set()
         for page in pages:
@@ -1328,8 +1427,12 @@ class GitHubReviewActions:
             run_id = _int(item.get("id"))
             suite_id = _int(item.get("check_suite_id"))
             event = item.get("event")
-            if run_id is None or suite_id is None or not isinstance(event, str):
-                continue
+            if run_id is None or not isinstance(event, str):
+                return _WorkflowRunsRead(runs=None, error="workflow-runs response malformed")
+            if run_id in result:
+                return _WorkflowRunsRead(
+                    runs=None, short_read=True, error="workflow-runs response incomplete"
+                )
             item_head = item.get("head_sha")
             if isinstance(item_head, str) and item_head and item_head.lower() != head.lower():
                 continue
@@ -1344,13 +1447,20 @@ class GitHubReviewActions:
                 workflow = None
             status = item.get("status")
             conclusion = item.get("conclusion")
-            result[suite_id] = _WorkflowRunMeta(
+            branch = item.get("head_branch")
+            owner = item.get("head_repository")
+            full_name = owner.get("full_name") if isinstance(owner, dict) else None
+            result[run_id] = _WorkflowRunMeta(
                 run_id=run_id,
+                suite_id=suite_id,
                 run_number=-1 if run_number is None else run_number,
                 event=event,
                 workflow=workflow,
                 status=status if isinstance(status, str) and status else None,
                 conclusion=conclusion if isinstance(conclusion, str) and conclusion else None,
+                at_head=isinstance(item_head, str) and item_head.lower() == head.lower(),
+                branch=branch if isinstance(branch, str) else None,
+                repo=full_name if isinstance(full_name, str) else None,
             )
         return _WorkflowRunsRead(runs=result)
 
@@ -1431,60 +1541,102 @@ class GitHubReviewActions:
         )
 
     def base_checks(self, repo: str, branch: str) -> dict[str, BaseCheck]:
+        """Each check's latest result on branch, from its completed push runs.
+
+        The poller asks every cycle, and the answer changes only when a run
+        completes. So each page of runs is a conditional read, which GitHub does
+        not bill when it answers 304, and a finished run's jobs are kept until
+        the run's attempt or updated_at changes.
+        """
         path = _repo_path(repo)
-        runs_by_workflow: dict[object, list[tuple[int, str, bool]]] = {}
+        runs_by_workflow: dict[object, list[_BaseRun]] = {}
         for number in range(1, BASE_RUN_PAGES + 1):
-            page = _object(
-                self._json(
-                    f"{path}/actions/runs?branch={quote(_branch(branch), safe='')}"
-                    f"&event=push&status=completed&per_page=100&page={number}"
-                )
+            runs = self._base_runs(
+                f"{path}/actions/runs?branch={quote(_branch(branch), safe='')}"
+                f"&event=push&status=completed&per_page=100&page={number}"
             )
-            runs = page.get("workflow_runs")
-            if not isinstance(runs, list):
-                raise GitHubAdapterError("workflow runs page has no workflow_runs list")
-            for run in map(_object, runs):
-                run_id = run.get("id")
-                if isinstance(run_id, bool) or not isinstance(run_id, int):
-                    raise GitHubAdapterError("workflow run has no numeric id")
-                head = run.get("head_sha")
-                if not isinstance(head, str):
-                    raise GitHubAdapterError("workflow run has no head sha")
-                cancelled = run.get("conclusion") == "cancelled"
-                runs_by_workflow.setdefault(run.get("workflow_id"), []).append(
-                    (run_id, head, cancelled)
-                )
+            for run in runs:
+                runs_by_workflow.setdefault(run.workflow, []).append(run)
             if len(runs) < 100:
                 break
-        read: list[tuple[int, str, bool, object]] = []
-        for workflow, workflow_runs in runs_by_workflow.items():
-            for run_id, head, cancelled in sorted(workflow_runs, reverse=True):
-                read.append((run_id, head, cancelled, workflow))
-                if not cancelled:
+        read: list[_BaseRun] = []
+        for workflow_runs in runs_by_workflow.values():
+            for run in sorted(workflow_runs, key=lambda run: run.run_id, reverse=True):
+                read.append(run)
+                if not run.cancelled:
                     break
+        held = self._base_run_jobs.get((path.lower(), branch), {})
+        kept: dict[_BaseRun, tuple[dict[str, Any], ...]] = {}
         checks: dict[str, BaseCheck] = {}
         inventories: dict[object, set[str]] = {}
-        for run_id, head, cancelled, workflow in sorted(read, key=lambda run: run[0], reverse=True):
-            jobs = list(map(_object, self._run_jobs(f"{path}/actions/runs/{run_id}/jobs")))
-            inventory = inventories.get(workflow) or {str(job.get("name")) for job in jobs}
-            inventories[workflow] = inventory
+        for run in sorted(read, key=lambda run: run.run_id, reverse=True):
+            jobs = held.get(run)
+            if jobs is None:
+                jobs = tuple(map(_object, self._run_jobs(f"{path}/actions/runs/{run.run_id}/jobs")))
+            if run.settled and jobs and all(isinstance(job.get("conclusion"), str) for job in jobs):
+                kept[run] = tuple({key: job.get(key) for key in ("id", "name", "conclusion")} for job in jobs)
+            inventory = inventories.get(run.workflow) or {str(job.get("name")) for job in jobs}
+            inventories[run.workflow] = inventory
             for job in jobs:
                 job_id, name, conclusion = job.get("id"), str(job.get("name")), job.get("conclusion")
                 if isinstance(job_id, bool) or not isinstance(job_id, int):
                     raise GitHubAdapterError("run job has no numeric id")
-                if cancelled and conclusion == "cancelled" or inventory and name not in inventory:
+                if run.cancelled and conclusion == "cancelled" or inventory and name not in inventory:
                     continue
                 checks.setdefault(
                     name,
                     BaseCheck(
                         name,
                         conclusion if isinstance(conclusion, str) else None,
-                        str(run_id),
+                        str(run.run_id),
                         str(job_id),
-                        head,
+                        run.head,
                     ),
                 )
+        self._hold(self._base_run_jobs, (path.lower(), branch), kept)
         return checks
+
+    def _base_runs(self, endpoint: str) -> tuple[_BaseRun, ...]:
+        def parse(document: object) -> tuple[_BaseRun, ...]:
+            listed = _object(document).get("workflow_runs")
+            if not isinstance(listed, list):
+                raise GitHubAdapterError("workflow runs page has no workflow_runs list")
+            return tuple(_base_run(_object(run)) for run in listed)
+
+        etag, runs = self._read_unless_unchanged(endpoint, self._base_run_pages.get(endpoint), parse)
+        self._hold(self._base_run_pages, endpoint, (etag, runs))
+        return runs
+
+    def _read_unless_unchanged(
+        self, endpoint: str, held: tuple[str | None, _Parsed] | None, parse: Callable[[object], _Parsed]
+    ) -> tuple[str | None, _Parsed]:
+        """endpoint's (ETag, parsed answer), or held when GitHub answers its ETag with 304.
+
+        GitHub does not bill a 304. Any other failure is raised, never answered from held.
+        """
+        args = ["api", "--include", endpoint]
+        if held is not None and held[0] is not None:
+            args[2:2] = ["-H", f"If-None-Match: {held[0]}"]
+        result: list[GhResult] = []
+        try:
+            text = self._gh(args, route=f"gh api {_route((endpoint,))}", seen=result.append)
+        except GitHubAdapterError:
+            if held is not None and result and _included_status(result[0].stdout) == 304:
+                return held
+            raise
+        try:
+            document = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise GitHubAdapterError(f"gh returned malformed JSON: {exc}") from exc
+        return _included_etag(result[0].stdout), parse(document)
+
+    def _hold(self, memo: dict[Any, Any], key: object, value: object) -> None:
+        """Keep value as the newest entry, dropping the oldest past BASE_READ_MEMO."""
+        with self._memo_lock:
+            memo.pop(key, None)
+            memo[key] = value
+            if len(memo) > BASE_READ_MEMO:
+                del memo[next(iter(memo))]
 
     def _run_jobs(self, endpoint: str) -> list[object]:
         jobs: list[object] = []
@@ -1599,7 +1751,8 @@ class GitHubReviewActions:
         partial_graphql: bool = False,
         use_cache: bool = True,
     ) -> str:
-        """One gh api call. cache_ttl caches this call even when it is a
+        """One gh api call; a secret in a title, body or message it writes is
+        masked. cache_ttl caches this call even when it is a
         GraphQL query (gh caches POSTs to graphql too), so pass it only for
         a read. partial_graphql returns GraphQL data that came back with
         errors (gh exits 1 then); the caller checks the errors."""
@@ -1608,10 +1761,18 @@ class GitHubReviewActions:
             argv.extend(("--cache", cache_ttl))
         elif use_cache and self.cache_ttl is not None and _is_read(args):
             argv.extend(("--cache", self.cache_ttl))
-        argv.extend(args)
+        argv.extend(mask_fields(args))
         return self._gh(argv, route=f"gh api {_route(args)}", partial_graphql=partial_graphql)
 
-    def _gh(self, args: Sequence[str], *, route: str, partial_graphql: bool = False) -> str:
+    def _gh(
+        self,
+        args: Sequence[str],
+        *,
+        route: str,
+        partial_graphql: bool = False,
+        seen: Callable[[GhResult], None] | None = None,
+    ) -> str:
+        """seen gets the raw result, headers and all, before a failure is raised."""
         try:
             result = self.runner([*self.gh, *args], self.timeout_seconds)
         except subprocess.TimeoutExpired as exc:
@@ -1626,6 +1787,8 @@ class GitHubReviewActions:
                 f"gh could not run: {type(exc).__name__}",
                 safe_detail=f"{route} could not run: {type(exc).__name__}",
             ) from exc
+        if seen is not None:
+            seen(result)
         if result.returncode != 0 and partial_graphql and _has_graphql_data(result.stdout):
             return result.stdout
         included = "--include" in args or "-i" in args
@@ -1889,6 +2052,18 @@ def check_facts_from_rollup(head: str, commit: Mapping[str, Any]) -> CheckFacts 
 
 
 _NON_PR_EVENTS = frozenset({"workflow_dispatch", "schedule"})
+_PR_EVENTS = frozenset({"pull_request", "pull_request_target", "push"})
+_BRANCH_EVENTS = _PR_EVENTS | _NON_PR_EVENTS | {"merge_group", "workflow_run"}
+_ACTIONS_APP_ID = 15368
+WORKFLOW_RUNS_UNREAD = "workflow runs (unread)"
+
+
+@dataclass(frozen=True)
+class PullHead:
+    """The branch a PR's own runs are on. None is unknown and matches any."""
+
+    branch: str | None = None
+    repo: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1896,6 +2071,7 @@ class _WorkflowRunsRead:
     runs: dict[int, _WorkflowRunMeta] | None
     short_read: bool = False
     error: str | None = None
+    forbidden: bool = False
 
 
 def _workflow_runs_error(exc: GitHubAdapterError) -> str:
@@ -1916,6 +2092,151 @@ class _WorkflowRunMeta:
     workflow: str | None
     status: str | None = None
     conclusion: str | None = None
+    suite_id: int | None = None
+    at_head: bool = False
+    branch: str | None = None
+    repo: str | None = None
+
+
+def _elsewhere(meta: _WorkflowRunMeta, pull: PullHead | None) -> bool:
+    """The run is another branch's, on the same commit."""
+    if pull is None or meta.event not in _BRANCH_EVENTS:
+        return False
+    return (None not in (meta.branch, pull.branch) and meta.branch != pull.branch) or (
+        meta.repo is not None and pull.repo is not None and meta.repo.lower() != pull.repo.lower()
+    )
+
+
+def _is_own(meta: _WorkflowRunMeta, pull: PullHead | None) -> bool:
+    return meta.event in _PR_EVENTS and not _elsewhere(meta, pull)
+
+
+def _proves(meta: _WorkflowRunMeta | None, pull: PullHead | None) -> bool:
+    """Known to be this PR's run at the head read; an unknown is a no, and so
+    is pull_request_target, which checks out the base by default."""
+    return (
+        meta is not None
+        and pull is not None
+        and None not in (meta.branch, meta.repo, pull.branch, pull.repo)
+        and meta.at_head
+        and meta.event != "pull_request_target"
+        and _is_own(meta, pull)
+    )
+
+
+def _workflow_run_of(
+    run: Mapping[str, Any], workflow_runs: Mapping[int, _WorkflowRunMeta]
+) -> _WorkflowRunMeta | None:
+    """The workflow run a check is in, by the run id its link names. Another
+    app's check can link to a run too, but is in a suite of its own."""
+    linked = _actions_run_id(run)
+    suite = _check_suite_id(run)
+    if linked is not None:
+        meta = workflow_runs.get(int(linked))
+        return meta if meta is None or suite is None or suite == meta.suite_id else None
+    if suite is None:
+        return None
+    return next((meta for meta in workflow_runs.values() if meta.suite_id == suite), None)
+
+
+def _from_actions(run: Mapping[str, Any]) -> bool:
+    app = run.get("app")
+    if isinstance(app, dict) and ("id" in app or "slug" in app):
+        return app.get("id") == _ACTIONS_APP_ID or app.get("slug") == "github-actions"
+    return _actions_run_id(run) is not None
+
+
+def _may_clear(
+    run: Mapping[str, Any], meta: _WorkflowRunMeta | None, required_checks: Sequence[str]
+) -> bool:
+    """Whether a check may count in a merge read. Only a success can be turned away."""
+    if run.get("conclusion") != "success":
+        return True
+    if meta is None:
+        return not _from_actions(run)
+    return meta.event in _PR_EVENTS or _matches_required(str(run.get("name")), required_checks)
+
+
+def _unsettled_runs(
+    runs: Sequence[Mapping[str, Any]],
+    metas: Sequence[_WorkflowRunMeta | None],
+    workflow_runs: Mapping[int, _WorkflowRunMeta],
+    pull: PullHead | None,
+    required_checks: Sequence[str],
+) -> tuple[str, ...]:
+    """This PR's workflow runs whose listed checks do not tell the result.
+
+    An unfinished run with no unfinished check has jobs to come. With
+    required_checks an unfinished check may be optional, and nothing tells
+    which run will create a required one, so any unfinished run waits. A run that
+    ended without success and lists no failed check never told why
+    (startup_failure, action_required). Its own checks explain a run, never
+    another run's, so a failed optional job does not block. A later run of the
+    same workflow replaces an ended one if it had the same event, or if the
+    ended one was cancelled. A check whose run is not listed means the list
+    lags.
+    """
+    found = [
+        f"workflow run {linked} (not listed)"
+        for run in runs
+        if _from_actions(run)
+        and (linked := _actions_run_id(run)) is not None
+        and int(linked) not in workflow_runs
+    ]
+    listed: dict[int, set[object]] = {}
+    for run, meta in zip(runs, metas, strict=True):
+        if meta is not None and _actions_run_id(run) is not None:
+            listed.setdefault(meta.run_id, set()).add(run.get("conclusion"))
+    own = [meta for meta in workflow_runs.values() if _is_own(meta, pull)]
+    for meta in own:
+        conclusions = listed.get(meta.run_id, set())
+        ended = meta.status == "completed" and meta.conclusion is not None
+        if not ended:
+            told = None in conclusions and not required_checks
+        else:
+            told = (
+                meta.conclusion in ("success", *_CHECK_NOT_RUN)
+                or not conclusions.isdisjoint(CHECK_FAILED)
+                or any(
+                    later.workflow == meta.workflow is not None
+                    and (later.run_number, later.run_id) > (meta.run_number, meta.run_id)
+                    and later.conclusion not in _CHECK_NOT_RUN
+                    and (later.event == meta.event or meta.conclusion == "cancelled")
+                    for later in own
+                )
+            )
+        if not told:
+            state = meta.conclusion if ended else meta.status or "status unknown"
+            needs = (
+                NEEDS_APPROVAL if state in ("action_required", "waiting") else NEEDS_RERUN if ended else ""
+            )
+            found.append(f"{meta.workflow or f'workflow run {meta.run_id}'} ({state}){needs}")
+    return tuple(dict.fromkeys(found))
+
+
+def _not_this_pr(
+    runs: Sequence[Mapping[str, Any]],
+    metas: Sequence[_WorkflowRunMeta | None],
+    keep: Sequence[bool],
+    required_checks: Sequence[str],
+    passed: bool,
+    pull: PullHead | None,
+) -> tuple[str, ...]:
+    """The green checks that would have cleared CI had they been this PR's,
+    and whether naming one in ci.required_checks would let it count."""
+    green = [
+        (str(run.get("name")), gate, meta is not None and not _elsewhere(meta, pull))
+        for run, meta, gate in zip(runs, metas, keep, strict=True)
+        if run.get("conclusion") == "success"
+    ]
+    names = [
+        f"{name} (not from this PR's CI){NEEDS_NAMING if here and not required_checks else ''}"
+        for glob in required_checks or (() if passed else ("*",))
+        if not any(gate and fnmatchcase(name, glob) for name, gate, _ in green)
+        for name, _, here in green
+        if fnmatchcase(name, glob)
+    ]
+    return tuple(dict.fromkeys(names))
 
 
 def _run_app_key(run: Mapping[str, Any]) -> str:
@@ -1947,10 +2268,12 @@ def _filter_non_pr_runs(
     runs: list[dict[str, Any]],
     workflow_runs: Mapping[int, _WorkflowRunMeta],
     required_checks: Sequence[str],
+    pull: PullHead | None = None,
 ) -> list[bool]:
     """Which runs gate CI, one flag per run (#1579).
 
-    A run belongs to the workflow run whose check suite it is in. Within
+    A run belongs to the workflow run its link names, else to the one whose
+    check suite it is in. A run on another branch than pull's never gates. Within
     the same workflow file and check name on the same head, any later
     workflow run (by run number, then id) that actually ran or is running
     supersedes earlier failed workflow_dispatch runs. Remaining
@@ -1959,12 +2282,9 @@ def _filter_non_pr_runs(
     workflow metadata is missing keep the existing #84 / #87 behavior.
     """
     latest_order: dict[tuple[str, str, str], tuple[int, int, int]] = {}
-    metas: list[_WorkflowRunMeta | None] = []
-    for run in runs:
-        suite_id = _check_suite_id(run)
-        meta = workflow_runs.get(suite_id) if suite_id is not None else None
-        metas.append(meta)
-        if meta is None or meta.workflow is None:
+    metas = [_workflow_run_of(run, workflow_runs) for run in runs]
+    for run, meta in zip(runs, metas, strict=True):
+        if meta is None or meta.workflow is None or _elsewhere(meta, pull):
             continue
         if run.get("conclusion") in _CHECK_NOT_RUN:
             continue
@@ -1975,7 +2295,7 @@ def _filter_non_pr_runs(
             latest_order[key] = order
 
     return [
-        _gates(run, meta, latest_order, required_checks)
+        (meta is None or not _elsewhere(meta, pull)) and _gates(run, meta, latest_order, required_checks)
         for run, meta in zip(runs, metas, strict=True)
     ]
 
@@ -2086,8 +2406,7 @@ def _actions_run_id(run: Mapping[str, Any]) -> str | None:
 
 def _workflow_run_status(
     run: Mapping[str, Any],
-    workflow_runs: Mapping[int, _WorkflowRunMeta] | None,
-    runs_by_id: Mapping[str, _WorkflowRunMeta],
+    meta: _WorkflowRunMeta | None,
     *,
     unread: bool,
     required_checks: Sequence[str],
@@ -2100,13 +2419,6 @@ def _workflow_run_status(
         ):
             return "unknown"
         return None
-    if workflow_runs is None:
-        return None
-    suite_id = _check_suite_id(run)
-    meta = workflow_runs.get(suite_id) if suite_id is not None else None
-    if meta is None:
-        run_id = _actions_run_id(run)
-        meta = runs_by_id.get(run_id) if run_id is not None else None
     if meta is None:
         return None
     if meta.conclusion is not None:
@@ -2115,7 +2427,7 @@ def _workflow_run_status(
 
 
 def _check_row(
-    run: dict[str, Any], gates: bool = True, *, run_status: str | None = None
+    run: dict[str, Any], gates: bool = True, *, run_status: str | None = None, own_run: bool = False
 ) -> CheckRow:
     conclusion = run.get("conclusion")
     status = _board_status(run.get("status"), conclusion)
@@ -2134,6 +2446,7 @@ def _check_row(
         workflow=_workflow_identity(run),
         gates=gates,
         run_status=run_status,
+        own_run=own_run,
     )
 
 
@@ -2444,6 +2757,13 @@ def _included_status(stdout: str) -> int | None:
     return int(found.group(1)) if found is not None else None
 
 
+def _included_etag(stdout: str) -> str | None:
+    if not stdout.startswith("HTTP/"):
+        return None
+    found = re.search(r"(?im)^etag:[ \t]*(\S[^\r\n]*?)[ \t]*\r?$", _header_block(stdout))
+    return found.group(1) if found is not None else None
+
+
 def _header_block(stdout: str) -> str:
     if not stdout.startswith("HTTP/"):
         return stdout
@@ -2499,8 +2819,11 @@ def _created_at(value: object) -> float:
 
 
 def _review(item: object) -> PullReview | None:
-    """None for a review not yet submitted (PENDING has no submitted_at)."""
+    """None for a review not yet submitted (PENDING has no submitted_at) or
+    one whose author's account is deleted."""
     raw = _object(item)
+    if raw.get("user") is None:
+        return None
     review_id = _comment_id(raw.get("id"))
     login = _object(raw.get("user")).get("login")
     if not isinstance(login, str) or _LOGIN.fullmatch(login) is None:

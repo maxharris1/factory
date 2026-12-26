@@ -118,7 +118,7 @@ class T8Hook:
                 "ship has no recorded result; not shipping again",
             )
         # A concurrent decline can retire the preview. Read its claim last.
-        preview = _waiting_preview(dispatcher, ticket, comment)
+        preview = _waiting_preview(dispatcher, ticket, comment, declining=kind == "decline")
         with dispatcher.queue.connect() as connection:
             declines = _decline_ids(connection, ticket)
         if len(declines) >= DECLINES_TO_STUCK and not dispatcher.is_stuck(ticket):
@@ -360,8 +360,10 @@ def _waiting_preview(
     dispatcher: Dispatcher,
     ticket: TrackedTicket,
     comment: Comment,
+    *,
+    declining: bool,
 ) -> tuple[str, str] | None:
-    latest = dispatcher._latest_review_verdict(ticket)
+    latest = dispatcher._standing_approve(ticket, declining=declining)
     if latest is None:
         return None
     verdict, fields = latest

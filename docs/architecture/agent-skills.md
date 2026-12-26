@@ -44,7 +44,7 @@ The installer makes these skills available in each worker harness directory.
 | codex | `skills/factory/harness/codex.md` | 5196 | `7990a6deb215` | Map tools and helper fields to Codex. |
 | cursor | `skills/factory/harness/cursor.md` | 5013 | `6182e4578639` | Apply the headless Cursor tool rules. |
 | gemini | `skills/factory/harness/gemini.md` | 5219 | `ef5b8bdd7f11` | Map tools and fix rounds to Antigravity. |
-| orchestrator | `skills/factory/orchestrator/SKILL.md` | 18236 | `4e62125d73ef` | Route the wake and resume the maintenance pass. |
+| orchestrator | `skills/factory/orchestrator/SKILL.md` | 18499 | `9fe7d3b50da7` | Route the wake and resume the maintenance pass. |
 | maintenance | `skills/pstack/skills/maintain-verification-skill/SKILL.md` | 4922 | `515c0eaa054b` | Check the feature map against source and live behavior. |
 | QA reference | `skills/factory/factory-qa/SKILL.md` | 842 | `e5b632ada210` | Points to the lane renderer. No lane read required. |
 
@@ -72,6 +72,6 @@ Each nonempty row ends with the adapter named by its column. The totals include 
 | Stage | Required pins | Bytes |
 | --- | --- | ---: |
 | QA lane | none | 0 |
-| Upkeep wake | orchestrator | 18236 |
-| Upkeep including a fresh pass | orchestrator, maintenance | 23158 |
+| Upkeep wake | orchestrator | 18499 |
+| Upkeep including a fresh pass | orchestrator, maintenance | 23421 |
 | Remote completion alone | none | 0 |

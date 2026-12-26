@@ -38,6 +38,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -63,6 +64,33 @@ PATCH = "worktree.patch"
 INDEX_PATCH = "index.patch"
 BUNDLE = "unpushed.bundle"
 ORIGIN_TAGS = "refs/remotes/origin-tags/"
+# These commands use no hooks and no fsmonitor.
+NO_CLONE_HOOKS = ("-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false")
+_NO_SUBMODULES = ("-c", "submodule.recurse=false", "-c", "fetch.recurseSubmodules=false")
+# The settings these commands leave in a clone or checkout; any other is removed first.
+_KEPT_SETTING = re.compile(
+    r"core\.(?:repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|autocrlf"
+    r"|eol|safecrlf|longpaths|quotepath|hookspath|fsmonitor|untrackedcache|splitindex|sharedrepository|compression"
+    r"|abbrev|commentchar|excludesfile|attributesfile|preloadindex|checkstat|trustctime|multipackindex|commitgraph"
+    r"|whitespace|sparsecheckout|sparsecheckoutcone|bigfilethreshold)"
+    r"|remote\..*\.(?:url|pushurl|fetch|push|tagopt|prune|prunetags|gh-resolved)"
+    r"|extensions\.(?:worktreeconfig|objectformat|compatobjectformat|refstorage|relativeworktrees|preciousobjects)"
+    r"|gc\.(?:auto|autodetach|autopacklimit|pruneexpire|reflogexpire|reflogexpireunreachable|worktreepruneexpire)"
+    r"|submodule\..*\.(?:url|active|branch|ignore)|submodule\.active"
+    r"|lfs\.(?:repositoryformatversion|locksverify|.*\.access|.*\.locksverify)"
+    r"|fetch\.(?:prune|prunetags|parallel|writecommitgraph)|gpg\.format"
+    r"|(?:diff\.(?!external$)|merge\.)[a-z0-9]+"
+    r"|(?:user|author|committer|branch|push|pull|advice|color|rerere|rebase|commit|tag|status|index)\..*",
+    re.IGNORECASE | re.DOTALL,
+)
+_LFS_FILTER = re.compile(
+    r"filter\.lfs\.required\ntrue|filter\.lfs\.(?:"
+    r"clean\ngit-lfs clean -- %f|smudge\ngit-lfs smudge (?:--skip )?-- %f|process\ngit-lfs filter-process(?: --skip)?)"
+)
+_CONFIG_BYTES = 1 << 20
+_CONFIG_ATTEMPTS = 5
+_CLEAN_CONFIGS: set[tuple[str, int, int, int, int]] = set()
+_PATCH_DIFF = ("diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "HEAD")
 _SET_ASIDE = (".cleanup", ".gone")
 ARTIFACT_TREES = ("node_modules", ".next", ".nuxt", "dist", "build", ".turbo", ".supabase", ".venv",
                   "__pycache__", ".pytest_cache")
@@ -495,6 +523,7 @@ def keep_reason(path: Path, start: str | None = None, *, standalone: bool = Fals
             return "set aside by cleanup"
         return None
     try:
+        _clean_nested(path)
         status = _git(path, "status", "--porcelain", "--untracked-files=all")
     except WorktreeError:
         return "not a readable git worktree"
@@ -640,6 +669,9 @@ def keep_work(root: Path, record: Path, folder: Path, dest: Path) -> None:
         _require_checkout_of(folder, checkout)
         if _pending(fresh[1]):
             return
+        modules = folder / _git(folder, "rev-parse", "--git-dir").strip() / "modules"
+        if _clean_nested(folder) or os.path.lexists(modules):
+            raise WorktreeError(f"{folder} holds a nested git repository whose work no patch can save")
         unsavable = _unsavable_state(folder)
         if unsavable is not None:
             raise WorktreeError(f"{folder} has {unsavable}")
@@ -649,14 +681,21 @@ def keep_work(root: Path, record: Path, folder: Path, dest: Path) -> None:
             tracked = _git_bytes(folder, "ls-files", "-z")
             _git_bytes(folder, "update-index", "--add", "--remove", "--replace", "-z",
                        "--stdin", env=index, stdin=tracked)
+            others = _git_bytes(folder, "ls-files", "-z", "--others", "--exclude-standard", "--", ".",
+                                *_ARTIFACTS_EXCLUDED, env=index)
+            staged_now = _git_bytes(folder, "ls-files", "-z", "--stage", env=index).split(b"\0")
+            links = {os.fsdecode(entry.partition(b"\t")[2]) for entry in staged_now if entry.startswith(b"160000 ")}
+            if any(name.endswith(b"/") for name in others.split(b"\0")) or any(
+                    os.path.lexists(folder / name / ".git") for name in links):
+                raise WorktreeError(f"{folder} holds a nested git repository whose work no patch can save")
             _git(folder, "add", "-A", "--", ".", *_ARTIFACTS_EXCLUDED, env=index)
             _git(folder, "add", "-u", env=index)
             raw = _git(folder, "diff", "--cached", "--raw", "HEAD", env=index)
             if any(line.split()[1] == "160000" for line in raw.splitlines()):
                 raise WorktreeError(
                     f"{folder} holds a nested git repository whose work no patch can save")
-            patch = _git_bytes(folder, "diff", "--cached", "--binary", "HEAD", env=index)
-        staged = _git_bytes(folder, "diff", "--cached", "--binary", "HEAD")
+            patch = _git_bytes(folder, *_PATCH_DIFF, env=index)
+        staged = _git_bytes(folder, *_PATCH_DIFF)
         if patch:
             _save_kept(dest, PATCH, lambda pending: pending.write_bytes(patch))
         if staged and staged != patch:
@@ -745,7 +784,7 @@ def _pin_if_unpushed(clone: Path, job_id: str, head: str, start: str | None) -> 
 
 def _bundle_all(folder: Path, dest: Path) -> None:
     if _git(folder, "for-each-ref", "refs/stash"):
-        stashes = _git(folder, "log", "-g", "--format=%H", "refs/stash").split()
+        stashes = _git(folder, "log", "-g", "--no-show-signature", "--format=%H", "refs/stash").split()
         for n, stash in enumerate(stashes):
             _git(folder, "update-ref", f"refs/orch-stash/{n}", stash)
     _save_kept(dest, BUNDLE, lambda pending: _git(
@@ -860,7 +899,7 @@ def _ensure_clone(clone: Path, url: str) -> None:
         _git(clone, "init", "--bare", "--quiet")
         _git(clone, "remote", "add", "origin", url)
     else:
-        _git(clone, "remote", "set-url", "origin", url)
+        _git(clone, "config", "--replace-all", "remote.origin.url", url)
     _git(clone, "fetch", "--prune", "--quiet", "origin", network=True)
 
 
@@ -1110,10 +1149,22 @@ def _git_bytes(cwd: Path, *args: str, env: dict[str, str] | None = None,
 
 def _run_git(cwd: Path, args: tuple[str, ...], *, network: bool, env: dict[str, str] | None,
              text: bool, stdin: bytes | None = None) -> subprocess.CompletedProcess:
-    environment = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})}
+    environment = {
+        **os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CEILING_DIRECTORIES": str(cwd.absolute().parent), **(env or {}),
+    }
+    if args[0].startswith("--git-dir="):
+        clone = Path(args[0].removeprefix("--git-dir="))
+        if os.path.lexists(clone / ".git"):
+            raise WorktreeError(f"{clone} holds a checkout")
+        clean_settings(clone)
+    else:
+        clean_settings(cwd)
+    options = [*NO_CLONE_HOOKS, *_NO_SUBMODULES]
+    if os.path.lexists(cwd / ".git"):  # never read the folder itself as a bare repository
+        options += ["-c", "safe.bareRepository=explicit"]
     try:
         result = subprocess.run(
-            ["git", *args],
+            ["git", *options, *args],
             cwd=cwd,
             env=environment,
             text=text,
@@ -1131,6 +1182,165 @@ def _run_git(cwd: Path, args: tuple[str, ...], *, network: bool, env: dict[str, 
     return result
 
 
+def clean_settings(cwd: Path) -> None:
+    """Leave only _KEPT_SETTING in the repository git finds in cwd: a clone, a
+    worktree of one, or a checkout with a repository of its own."""
+    try:
+        for config in _config_files(cwd):
+            _clean_config(config)
+    except (OSError, ValueError) as exc:
+        raise WorktreeError(f"cannot read the settings of {cwd}: {type(exc).__name__}") from exc
+
+
+def _config_files(cwd: Path) -> tuple[Path, ...]:
+    dot_git = cwd / ".git"
+    for path in (cwd, dot_git):
+        if path.is_symlink():
+            raise WorktreeError(f"{path} is a link")
+    if dot_git.is_file():
+        git_dir = _named_git_dir(dot_git).resolve()
+        listed = git_dir / _line(git_dir / "gitdir")
+        renamed = [f"{listed.parent.name}{suffix}" for suffix in _SET_ASIDE]  # by cleanup, before it saves the work
+        if not (listed.samefile(dot_git) if listed.exists() else cwd.name in renamed):
+            raise WorktreeError(f"{cwd} is not the worktree its clone lists")
+        common = git_dir.parent.parent
+        if git_dir.parent.name != "worktrees" or _line(git_dir / "commondir") != "../..":
+            raise WorktreeError(f"{git_dir} does not belong to its clone")
+    elif dot_git.is_dir():
+        git_dir = common = dot_git
+    elif os.path.lexists(cwd / "HEAD"):
+        git_dir = common = cwd
+    else:
+        return ()
+    if os.path.lexists(common / "commondir"):
+        raise WorktreeError(f"{common} is not a repository of its own")
+    return tuple(dict.fromkeys((common / "config", common / "config.worktree", git_dir / "config.worktree")))
+
+
+def _clean_nested(folder: Path) -> set[str]:
+    """Clean each checked-out submodule of a job's checkout, because `git status`
+    runs git in it. Returns the paths of the checkout's own submodules."""
+    try:
+        return _clean_submodules(folder)
+    except (OSError, ValueError) as exc:
+        raise WorktreeError(f"cannot read the submodules of {folder}: {type(exc).__name__}") from exc
+
+
+def _clean_submodules(folder: Path) -> set[str]:
+    cleaned = set()
+    git_dir = (folder / _git(folder, "rev-parse", "--git-dir").strip()).resolve()
+    pending = [(folder, git_dir)]
+    while pending:
+        parent, parent_dir = pending.pop()
+        for entry in _git_listing(parent, parent_dir):
+            meta, _, name = entry.partition("\t")
+            nested = parent / name
+            dot_git = nested / ".git"
+            if not meta.startswith("160000 ") or not os.path.lexists(dot_git):
+                continue
+            nested_dir = dot_git
+            if dot_git.is_file():
+                nested_dir = _named_git_dir(dot_git)
+            if dot_git.is_symlink() or nested.resolve() != parent.resolve() / name or not nested_dir.resolve().is_relative_to(
+                    nested.resolve() if nested_dir == dot_git else git_dir / "modules"):
+                raise WorktreeError(f"{nested} is not a submodule of {folder}")
+            nested_dir = nested_dir.resolve()
+            if os.path.lexists(nested_dir / "commondir"):
+                raise WorktreeError(f"{nested_dir} is not a repository of its own")
+            for config in (nested_dir / "config", nested_dir / "config.worktree"):
+                _clean_config(config, submodule=nested)
+            pending.append((nested, nested_dir))
+            if parent == folder:
+                cleaned.add(name)
+    return cleaned
+
+
+def _git_listing(folder: Path, git_dir: Path) -> list[str]:
+    """What the index and HEAD of a checkout hold, as `mode ...<tab>path`."""
+    listed = []
+    for command in (("ls-files", "--stage", "-z"), ("ls-tree", "-r", "-z", "HEAD")):
+        try:
+            done = subprocess.run(
+                ["git", *NO_CLONE_HOOKS, f"--git-dir={git_dir}", "--work-tree=.", *command], cwd=folder,
+                capture_output=True, text=True, errors="surrogateescape", check=False, timeout=LOCAL_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise WorktreeError(f"git {command[0]} failed: {type(exc).__name__}") from exc
+        if done.returncode != 0 and command[0] == "ls-files":  # HEAD may name no commit yet
+            raise WorktreeError(f"git ls-files failed in {folder}: exit {done.returncode}")
+        listed += [entry for entry in done.stdout.split("\0") if entry]
+    return listed
+
+
+def _named_git_dir(dot_git: Path) -> Path:
+    line = _line(dot_git)
+    name = line.removeprefix("gitdir: ")
+    if name == line or name != name.strip():
+        raise WorktreeError(f"{dot_git} names no repository")
+    return dot_git.parent / name
+
+
+def _line(path: Path) -> str:
+    if not path.is_file():
+        raise WorktreeError(f"{path} is not a file")
+    return os.fsdecode(path.read_bytes()).removesuffix("\n")
+
+
+def _clean_config(config: Path, *, submodule: Path | None = None) -> None:
+    for attempt in range(_CONFIG_ATTEMPTS):
+        try:
+            found = config.lstat()
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(found.st_mode) or found.st_size > _CONFIG_BYTES:
+            raise WorktreeError(f"{config} is not a plain settings file")
+        seen = (str(config), found.st_ino, found.st_mtime_ns, found.st_ctime_ns, found.st_size)
+        if seen in _CLEAN_CONFIGS:
+            return
+        try:
+            extra = _extra_settings(config, submodule)
+            for name in extra:
+                _file_config(config, "--unset-all", name)
+        except WorktreeError:  # another process may hold the file's lock
+            if attempt == _CONFIG_ATTEMPTS - 1:
+                raise
+            time.sleep(0.2)
+            continue
+        if not extra:
+            if time.time_ns() - found.st_ctime_ns > 1_000_000_000:
+                _CLEAN_CONFIGS.add(seen)
+            return
+    raise WorktreeError(f"{config} keeps changing")
+
+
+def _extra_settings(config: Path, submodule: Path | None) -> list[str]:
+    names: dict[str, None] = {}
+    for entry in filter(None, _file_config(config, "--list", "-z").split("\0")):
+        name, _, value = entry.partition("\n")
+        kept: object = _KEPT_SETTING.fullmatch(name) or _LFS_FILTER.fullmatch(entry)
+        # A submodule's repository is outside its work tree and names it.
+        if name == "core.worktree" and submodule is not None:
+            kept = (config.parent / value).resolve() == submodule.resolve()
+        if config.name == "config.worktree" and name.startswith("remote."):
+            kept = None
+        if not kept:
+            names[name] = None
+    return list(names)
+
+
+def _file_config(config: Path, *args: str) -> str:
+    try:
+        done = subprocess.run(
+            ["git", "config", "--file", str(config), *args], cwd="/", capture_output=True, text=True,
+            errors="surrogateescape", check=False, timeout=LOCAL_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise WorktreeError(f"git config failed: {type(exc).__name__}") from exc
+    if done.returncode != 0:
+        raise WorktreeError(f"git config could not clean {config}: exit {done.returncode}")
+    return done.stdout
+
+
 def _one_line(exc: BaseException) -> str:
     return " ".join(str(exc).split()) or type(exc).__name__
 
@@ -1142,9 +1352,11 @@ __all__ = [
     "INDEX_PATCH",
     "JobCheckout",
     "KEPT_REF",
+    "NO_CLONE_HOOKS",
     "PATCH",
     "WorktreeError",
     "check_remote_url",
+    "clean_settings",
     "detached_checkout",
     "finish",
     "gc",

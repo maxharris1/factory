@@ -25,6 +25,7 @@ from lib.dispatch.helpers import (
     ship_mode,
 )
 from lib.dispatch.holds import HoldCoordinator
+from lib.dispatch.merge_queue import _changed_at
 from lib.dispatch.qa import QaCoordinator
 from lib.dispatch.transitions import record_handoff_approval, write_workflow_state
 from lib.dispatch.types import (
@@ -96,6 +97,8 @@ class ShipPort(Protocol):
     def _approve_qa(
         self, ticket: TrackedTicket, comment: Comment, head: str, reported_round: int | None
     ) -> tuple[bool, str] | None: ...
+
+    def _owner_drafted(self, ticket: TrackedTicket) -> bool: ...
 
     def _wake_done(
         self,
@@ -499,9 +502,12 @@ class ShipCoordinator:
                     review_round=_round_number(approve_in_force[1].get("round")) or 0,
                     trigger="approve",
                 )
+            to_queue = ticket.factory.finish_line == "merge" and (
+                policy == "merge" or self.port._owner_drafted(ticket)
+            )
             if not self._set_redrive(ticket, comment_id, "spent", "eligible"):
                 continue
-            if policy == "merge" and ticket.factory.finish_line == "merge":
+            if to_queue:
                 # #130: a watched ticket merges only through the queue.
                 self._complete_redrive(
                     ticket, comment_id, "merge-queue", approval=(head, comment)
@@ -1085,8 +1091,12 @@ class ReviewShipper:
     head says. The
     ticket is re-read from source, and in those fresh comments the latest
     trusted reviewer verdict must still be that APPROVE, before the ok.
-    A verdict posted between that read and the merge is not seen; that
-    gap is accepted. Then ship lands exactly that head in the repo's
+    Last, the comments, reviews and draft events are read again: an
+    approver's stop that its author has not lifted, or a late objection
+    newer than the ok, is recorded as a hold, wakes Grok once and raises
+    RetryableStateError, so the ok ships once it is lifted. What is posted
+    between that read and the merge is not seen; that gap is accepted.
+    Then ship lands exactly that head in the repo's
     ship_mode. An after: repo fast-forwards base_branch to it, raising if
     that is not a fast-forward, and counts as shipped only when
     base_branch's tip is exactly that head; a squash repo squash-merges it
@@ -1115,7 +1125,7 @@ class ReviewShipper:
         ):
             raise ShipError(f"no completed {policy} ship intent for {head}")
         ticket = self._ticket(request)
-        latest = dispatcher._latest_review_verdict(ticket)
+        latest = dispatcher._standing_approve(ticket)
         if (
             latest is None
             or latest[0].id != request.approve_comment_id
@@ -1145,7 +1155,12 @@ class ReviewShipper:
             raise RetryableStateError(f"{head} waits its turn in the merge queue")
         result = ticket.ci.get(head)
         if result is None or not result.clears:
-            raise ShipError(f"CI on {head} is not green")
+            waits = f" ({', '.join(result.unsettled)})" if result and result.unsettled else ""
+            if waits and result and result.wait_code == "ci":
+                raise RetryableStateError(f"CI on {head} is not green yet{waits}")
+            raise ShipError(f"CI on {head} is not green{waits}")
+        if not ticket.merged:
+            self._check_stops(request, ticket, latest[0], ok)
         status, fresh = dispatcher.ship.prepare_external(request)
         if status == "pending":
             if ship_mode(ticket.factory.ship) == "fast-forward":
@@ -1172,6 +1187,28 @@ class ReviewShipper:
         except Exception:
             # The completed write has committed; Dispatcher.process retries.
             pass
+
+    def _check_stops(
+        self, request: ShipRequest, ticket: TrackedTicket, approve: Comment, ok: Comment
+    ) -> None:
+        dispatcher = self.dispatcher
+        ticket = dispatcher._reread_stops(ticket)
+        row: dict[str, object] = {
+            "approve_comment_id": approve.id,
+            "approved_at": approve.created_at,
+            "approved_head": request.head,
+        }
+        held = dispatcher._queue_hold(ticket, row, request.head)
+        if held is None or (
+            held.stop is None
+            and held.unread is None
+            and held.objection is not None
+            and ok.created_at > _changed_at(held.objection)
+        ):
+            return
+        if held.unread is None:
+            dispatcher._record_queue_hold(ticket, row, request.head, held)
+        raise RetryableStateError(f"{request.head} is held: {', '.join(held.reasons) or held.unread}")
 
     def _fast_forward(
         self,

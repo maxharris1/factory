@@ -190,7 +190,8 @@ def _restore_db(argv: list[str]) -> int:
     try:
         path = _db_path(args.db)
         source = args.backup or default_backup_path()
-        taken = restore(source, path)
+        taken = restore(source, path, on_set_aside=lambda aside: print(
+            f"orch restore-db: set aside {aside}, left by the missing database", file=sys.stderr))
     except FileNotFoundError as exc:
         print(f"orch restore-db: {exc}", file=sys.stderr)
         return 3

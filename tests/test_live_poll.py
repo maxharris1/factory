@@ -174,6 +174,8 @@ class FakeGh:
             }
         elif endpoint.endswith("/status?per_page=100"):
             value = {"total_count": 0, "state": "pending", "statuses": []}
+        elif "/actions/runs?head_sha=" in endpoint:
+            value = {"total_count": 0, "workflow_runs": []}
         else:
             raise AssertionError(call)
         return GhResult(0, json.dumps(value), "")

@@ -60,11 +60,11 @@ STORY_HARNESS = _patched(HARNESS, [
      "      location.hash = arg;\n"
      "      windowListeners.hashchange.forEach(fn => fn());\n"
      "    } else if (kind === 'settle') {\n"
-     "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
+     "      await new Promise(resolve => realSetTimeout(resolve, 0));\n"
      "    } else if (kind === 'poll') {\n"
      "      status = {...status, ...arg, generated_at_epoch: status.generated_at_epoch + 1};\n"
      "      held.splice(0).forEach(t => t.fn());\n"
-     "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
+     "      await new Promise(resolve => realSetTimeout(resolve, 0));\n"
      "    } else if (kind === 'read-stop') {\n"
      "      const box = pick({cls: 'st-stop'}); steps.push({stop: box ? box.textContent : null});\n"
      "    } else if (kind === 'record') {"),
@@ -88,7 +88,7 @@ STORY_HARNESS = _patched(HARNESS, [
      "global.clearTimeout = (t) => { const i = held.indexOf(t); if (i >= 0) held.splice(i, 1); else realClearTimeout(t); };\n"),
     ("  act(JSON.parse(actionsText));\n  process.stdout.write(JSON.stringify({fetches, ",
      "  act(JSON.parse(actionsText)).then(() => process.stdout.write(JSON.stringify({asks, fetches, "),
-    (", () => process.exit(0));\n}, 200);", ", () => process.exit(0)));\n}, 200);"),
+    (", () => process.exit(0));\n}, 0);", ", () => process.exit(0)));\n}, 0);"),
 ])
 STORY_IDS = BAR + ["hud", "storyview"]
 RUNNING = "maxharris1/cleffy#40"
@@ -600,7 +600,7 @@ def _with_label_api(harness: str) -> str:
         "    } else if (kind === 'reply-state' || kind === 'reply-label') {\n"
         "      const reply = kind === 'reply-state' ? stateReply : labelReply;\n"
         "      if (reply) reply(arg);\n"
-        "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
+        "      await new Promise(resolve => realSetTimeout(resolve, 0));\n"
         "    } else if (kind === 'read-stop') {\n"
     )
     text = harness.replace(fetch, recorded, 1).replace("const asks = [];\n", prelude, 1).replace(

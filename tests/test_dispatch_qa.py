@@ -1606,7 +1606,7 @@ def test_primary_recovery_never_switches_ineligible_work(tmp_path: Path, policy)
 
 @pytest.mark.parametrize("author,identity,outcome", [
     ("untrusted", "from=approver role=approver", "rejected-retry-author"),
-    ("other", "from=approver role=approver", "rejected-recovery-author"),
+    ("other", "from=approver role=approver", "rejected-retry-author"),
     ("maxharris1", "from=grok-bot role=orchestrator", "rejected-recovery-author"),
 ])
 @pytest.mark.parametrize("refusals", [1, 2])

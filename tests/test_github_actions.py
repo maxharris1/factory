@@ -739,6 +739,30 @@ def test_squash_merge_sends_squash_and_the_exact_head_sha() -> None:
     assert gh.keys() == [PULL, PR_COMMITS, MERGE]
 
 
+@pytest.mark.parametrize("read", [True, None], ids=["a-draft", "unread"])
+def test_squash_merge_marks_a_pr_read_as_a_draft_ready_first(read: bool | None) -> None:
+    actions, gh = adapter()
+    gh.route(PULL, draft_pull())
+    gh.route(MARK_READY, served("graphql-mark-ready.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
+    gh.route(MERGE, served("merge-squash-200.json"))
+
+    actions.merge(replace(pr("merge"), draft=read), squash=True, match_head_commit=HEAD)
+
+    assert gh.keys() == [PULL, MARK_READY, PR_COMMITS, MERGE]
+
+
+def test_squash_merge_refuses_a_pr_that_became_a_draft_after_its_read() -> None:
+    actions, gh = adapter()
+    gh.route(PULL, draft_pull())
+
+    with pytest.raises(GitHubAdapterError, match="became a draft") as raised:
+        actions.merge(replace(pr("merge"), draft=False), squash=True, match_head_commit=HEAD)
+
+    assert raised.value.retryable is True
+    assert gh.keys() == [PULL]
+
+
 def test_squash_merge_message_never_skips_the_push_workflow_on_main() -> None:
     actions, gh = adapter()
     gh.route(PULL, served("pull-42-open.json"))
@@ -3226,6 +3250,7 @@ def test_a_failed_test_that_names_the_spending_limit_stays_code() -> None:
 
 def base_runs(page: int = 1) -> tuple[str, ...]:
     return (
+        "--include",
         f"{REPO}/actions/runs?branch=release%2F1&event=push&status=completed"
         f"&per_page=100&page={page}",
     )
@@ -3417,7 +3442,7 @@ def test_base_checks_stays_red_after_dispatch_on_a_branch() -> None:
     actions, gh = adapter()
     gh.route(BRANCH_TIP, branch_ref())
     gh.route(DISPATCH, GhResult(0, "", ""))
-    main_runs = (f"{REPO}/actions/runs?branch=main&event=push&status=completed&per_page=100&page=1",)
+    main_runs = ("--include", f"{REPO}/actions/runs?branch=main&event=push&status=completed&per_page=100&page=1")
     gh.route(main_runs, json_result({"workflow_runs": [base_run(503, 17)]}))
     gh.route(base_jobs(503), shards(503, "failure"))
 
@@ -3611,6 +3636,88 @@ def test_base_checks_never_reads_a_run_still_going_on_the_base_tip() -> None:
 
     assert checks == {"test (3/3)": BaseCheck("test (3/3)", "failure", "501", "9001", "sha501")}
     assert gh.keys() == [BASE_RUNS, base_jobs(501)]
+
+
+def etagged(etag: str, *runs: dict[str, object]) -> GhResult:
+    body = json.dumps({"workflow_runs": list(runs)})
+    return GhResult(0, f'HTTP/2.0 200 OK\r\nEtag: {etag}\r\nX-Other: 1\r\n\r\n{body}', "")
+
+
+NOT_MODIFIED = GhResult(1, "HTTP/2.0 304 Not Modified\r\nEtag: W/\"a\"\r\n\r\n", "gh: HTTP 304")
+
+
+def if_none_match(etag: str) -> tuple[str, ...]:
+    return ("--include", "-H", f"If-None-Match: {etag}", *BASE_RUNS[1:])
+
+
+def finished(run_id: int, attempt: int = 1, at: str = "2026-12-25T00:00:00Z") -> dict[str, object]:
+    return {**base_run(run_id), "run_attempt": attempt, "updated_at": at}
+
+
+def test_base_checks_reads_an_unchanged_base_with_one_conditional_call() -> None:
+    actions, gh = adapter()
+    gh.route(BASE_RUNS, etagged('W/"a"', finished(501)))
+    gh.route(base_jobs(501), shards(501, "failure"))
+    first = actions.base_checks("owner/repo", "release/1")
+    gh.calls.clear()
+    gh.route(if_none_match('W/"a"'), NOT_MODIFIED)
+
+    assert actions.base_checks("owner/repo", "release/1") == first
+    assert gh.keys() == [if_none_match('W/"a"')]
+
+
+def test_base_checks_reads_the_jobs_again_after_a_rerun_of_the_same_run() -> None:
+    actions, gh = adapter()
+    gh.route(BASE_RUNS, etagged('W/"a"', finished(501)))
+    gh.route(base_jobs(501), shards(501, "failure"), shards(501, "success"))
+    assert main_red(actions.base_checks("owner/repo", "release/1"), ["test (*)"]) is not None
+    gh.route(if_none_match('W/"a"'), etagged('W/"b"', finished(501, 2, "2026-12-25T01:00:00Z")))
+
+    assert main_red(actions.base_checks("owner/repo", "release/1"), ["test (*)"]) is None
+    assert gh.count(base_jobs(501)) == 2
+
+
+@pytest.mark.parametrize(
+    "jobs",
+    [[], [{"id": 5011, "name": "test (1/3)", "conclusion": None}]],
+    ids=["no jobs", "a job with no conclusion"],
+)
+def test_base_checks_reads_unsettled_jobs_again(jobs: list[dict[str, object]]) -> None:
+    actions, gh = adapter()
+    gh.route(BASE_RUNS, etagged('W/"a"', finished(501)))
+    gh.route(if_none_match('W/"a"'), NOT_MODIFIED)
+    gh.route(base_jobs(501), json_result({"jobs": jobs}), shards(501, "failure"))
+    actions.base_checks("owner/repo", "release/1")
+
+    checks = actions.base_checks("owner/repo", "release/1")
+
+    assert checks["test (1/3)"].conclusion == "failure"
+
+
+def test_base_checks_raises_a_failed_conditional_read_and_does_not_answer_from_memory() -> None:
+    actions, gh = adapter()
+    gh.route(BASE_RUNS, etagged('W/"a"', finished(501)))
+    gh.route(base_jobs(501), shards(501, "success"))
+    actions.base_checks("owner/repo", "release/1")
+    gh.route(
+        if_none_match('W/"a"'),
+        GhResult(1, 'HTTP/2.0 502 Bad Gateway\r\n\r\n{"message": "Server Error"}', "gh: HTTP 502"),
+    )
+
+    with pytest.raises(GitHubAdapterError, match="502"):
+        actions.base_checks("owner/repo", "release/1")
+
+
+def test_base_checks_keeps_a_bounded_number_of_bases() -> None:
+    from lib.github_actions import BASE_READ_MEMO
+
+    actions, gh = adapter()
+    for number in range(BASE_READ_MEMO + 5):
+        page = f"{REPO}/actions/runs?branch=b{number}&event=push&status=completed&per_page=100&page=1"
+        gh.route(("--include", page), etagged('W/"a"'))
+        actions.base_checks("owner/repo", f"b{number}")
+
+    assert len(actions._base_run_pages) == len(actions._base_run_jobs) == BASE_READ_MEMO
 
 
 def test_base_checks_refuses_a_branch_that_is_not_a_plain_name() -> None:
