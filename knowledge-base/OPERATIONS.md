@@ -645,6 +645,23 @@ reach boot, bundle, or settlement (including `blocked`), the checklist reports
 separately via [`scripts/qa_stage_watch.py`](../scripts/qa_stage_watch.py) and
 the slow-lane triage table below rather than repeating setup or trust recovery.
 
+## Read a paused account
+
+A pause named `usage limit until <time>` lasts until the reset the CLI printed,
+else until the account's full window resets, else one hour. A pause named
+`provider outage until <time>` follows a run that ended on an overloaded or
+unreachable provider. It lasts 5, 10, 20 and then 30 minutes while the outage goes
+on. Neither charges the job an attempt, but each job row is free only six times
+for the same thing: an outage, a limit held for the default hour, or a limit that
+names the same reset again because its pause was lifted early. Then the usual
+retry rule applies, and attempt 2 has six of its own. When one account serves the
+lane, that is about 5.6 hours of outage or 14 of a limit with no reset before the
+ticket is stuck; with more accounts it is less. A clock time without a zone or
+date from another device is not used as a reset. The [message
+list](../lib/lane_limit.py) covers Claude Code, Codex and Cursor. A Gemini outage
+still counts as a failed attempt. The [tests](../tests/test_provider_outage.py)
+hold the vendor texts and their dates.
+
 ## Triage a slow QA lane
 
 Open the ticket card to see the [newest running or queued primary QA run](../tests/test_dashboard_ticket_view.py)

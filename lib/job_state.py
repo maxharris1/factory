@@ -574,12 +574,12 @@ def link_drop_end(connection: sqlite3.Connection, job_id: str) -> tuple[str, flo
     row = connection.execute(
         f"""
         SELECT event, detail, recorded_at FROM {JOB_EVENTS_TABLE}
-        WHERE job_id = ? AND event IN (?, ?, ?, ?, ?, ?, ?)
+        WHERE job_id = ? AND event IN (?, ?, ?, ?, ?, ?, ?, ?)
         ORDER BY id DESC LIMIT 1
         """,
         (
             job_id, RUN_DIED, RUN_EXITED, LINK_DROP, DEVICE_LOST, REQUEUED_LINK_DROP,
-            REQUEUED_USAGE_LIMIT, REQUEUED_SIGNED_OUT,
+            REQUEUED_USAGE_LIMIT, REQUEUED_PROVIDER_OUTAGE, REQUEUED_SIGNED_OUT,
         ),
     ).fetchone()
     if row is None or row[0] not in (LINK_DROP, DEVICE_LOST):
@@ -771,7 +771,7 @@ def _lag_since_run(
     if not has_job_events(connection):
         return None
     ends = (PREFLIGHT_LAGGING, LAG_BLOCKED, REQUEUED_LAGGING, RUN_DIED, RUN_EXITED, LINK_DROP,
-            DEVICE_LOST, REQUEUED_LINK_DROP, REQUEUED_USAGE_LIMIT, REQUEUED_SIGNED_OUT)
+            DEVICE_LOST, REQUEUED_LINK_DROP, REQUEUED_USAGE_LIMIT, REQUEUED_PROVIDER_OUTAGE, REQUEUED_SIGNED_OUT)
     marks = ", ".join("?" for _ in ends)
     rows = connection.execute(
         f"""
@@ -803,10 +803,13 @@ def _lag_since_run(
 
 USAGE_LIMIT = "usage-limit"
 REQUEUED_USAGE_LIMIT = "requeued-usage-limit"
+PROVIDER_OUTAGE = "provider-outage"
+REQUEUED_PROVIDER_OUTAGE = "requeued-provider-outage"
 SIGNED_OUT = "signed-out"
 REQUEUED_SIGNED_OUT = "requeued-signed-out"
 _RUN_RESETS = (
     REQUEUED_USAGE_LIMIT,
+    REQUEUED_PROVIDER_OUTAGE,
     REQUEUED_SIGNED_OUT,
     REQUEUED_LAGGING,
     REQUEUED_LINK_DROP,
@@ -821,6 +824,21 @@ def usage_limit_end(connection: sqlite3.Connection, job_id: str) -> str | None:
     """The usage-limit detail when the row's latest run reported its
     account's usage limit, or None."""
     return _latest_end(connection, job_id, USAGE_LIMIT)
+
+
+def outage_end(connection: sqlite3.Connection, job_id: str) -> tuple[str, int] | None:
+    """When the row's latest run ended on a provider outage: its detail and
+    how many times the row was already requeued for one. Else None."""
+    detail = _latest_end(connection, job_id, PROVIDER_OUTAGE)
+    return None if detail is None else (detail, requeues_for(connection, job_id, REQUEUED_PROVIDER_OUTAGE))
+
+
+def requeues_for(connection: sqlite3.Connection, job_id: str, event: str, reason: str = "") -> int:
+    """How many times the row was requeued with event and reason in its detail."""
+    return int(connection.execute(
+        f"SELECT COUNT(*) FROM {JOB_EVENTS_TABLE} WHERE job_id = ? AND event = ? AND instr(detail, ?) > 0",
+        (job_id, event, reason),
+    ).fetchone()[0])
 
 
 def signout_end(connection: sqlite3.Connection, job_id: str) -> str | None:
@@ -858,6 +876,21 @@ def requeue_usage_limited(
         now=now,
         reason=reason,
         event=REQUEUED_USAGE_LIMIT,
+        detail=f"{reason}; requeued, no round or attempt charged",
+    )
+
+
+def requeue_provider_outage(
+    connection: sqlite3.Connection, job_id: str, *, now: float, reason: str
+) -> tuple[str, str] | None:
+    """Requeue a failed, unhandled row whose run ended on a provider outage
+    as itself in the caller's write transaction: no round or attempt charged."""
+    return _requeue_failed(
+        connection,
+        job_id,
+        now=now,
+        reason=reason,
+        event=REQUEUED_PROVIDER_OUTAGE,
         detail=f"{reason}; requeued, no round or attempt charged",
     )
 
