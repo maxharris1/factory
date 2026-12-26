@@ -1,6 +1,7 @@
 import fcntl
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -10,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import pre_ready, worktrees
+from lib import job_leftovers, pre_ready, worktrees
 from lib.factory_md import CheckCommand
 from lib.worktrees import WorktreeError
 
@@ -1344,3 +1345,365 @@ def test_a_rerun_after_finish_was_killed_mid_removal_gets_a_complete_checkout(
 
     assert (again.path / "README").read_text() == "one\n"
     assert git("status", "--porcelain", cwd=again.path) == ""
+
+
+@pytest.mark.parametrize("setting", ["hooks", "core.hooksPath", "core.fsmonitor", "diff.external"])
+def test_worktree_commands_run_no_hook_monitor_or_diff_program_of_the_clone(
+    tmp_path: Path, origin: dict, setting: str
+) -> None:
+    root = tmp_path / "work"
+    checkout = prepare(root, origin, 1, origin["main"])
+    program = tmp_path / "program"
+    program.write_text(f"#!/bin/sh\necho ran >> '{tmp_path}/ran'\n")
+    program.chmod(0o755)
+    if setting in ("hooks", "core.hooksPath"):
+        hooks = checkout.clone / ("hooks" if setting == "hooks" else "other-hooks")
+        hooks.mkdir(exist_ok=True)
+        for name in ("reference-transaction", "post-checkout", "post-index-change"):
+            (hooks / name).symlink_to(program)
+        if setting == "core.hooksPath":
+            git("config", "core.hooksPath", str(hooks), cwd=checkout.clone)
+    else:
+        git("config", setting, str(program), cwd=checkout.clone)
+
+    with worktrees.detached_checkout(root, "acme/widgets", origin["pr"], origin["template"]) as made:
+        ran = pre_ready.run(CheckCommand("true", 30), made, origin["pr"], dict(os.environ))
+    (checkout.path / "README").write_text("edited\n", encoding="utf-8")
+    assert worktrees.keep_reason(checkout.path, checkout.start) == "uncommitted changes"
+    worktrees.keep_work(root, checkout.record, checkout.path, tmp_path / "kept")
+
+    assert ran.passed, ran
+    assert "+edited" in (tmp_path / "kept" / worktrees.PATCH).read_text()
+    assert not (tmp_path / "ran").exists()
+
+
+def test_listing_a_jobs_tracked_files_never_fetches_a_missing_tree(
+    tmp_path: Path, origin: dict
+) -> None:
+    checkout = prepare(tmp_path / "work", origin, 1, origin["main"])
+    assert "README" in job_leftovers._tracked(checkout.path)
+    program = tmp_path / "program"
+    program.write_text(f"#!/bin/sh\necho ran >> '{tmp_path}/ran'\nexit 1\n")
+    program.chmod(0o755)
+    tree = git("rev-parse", "HEAD^{tree}", cwd=checkout.path)
+    (checkout.clone / "objects" / tree[:2] / tree[2:]).unlink()
+    for name, value in (
+        ("core.repositoryformatversion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.url", f"ext::{program}"),
+        ("protocol.ext.allow", "always"),
+    ):
+        git("config", name, value, cwd=checkout.clone)
+
+    assert job_leftovers._tracked(checkout.path) == frozenset()
+    assert not (tmp_path / "ran").exists()
+
+
+@pytest.mark.parametrize("setting", [
+    ("remote.origin.uploadpack", "{} git-upload-pack"), ("core.sshCommand", "{}"), ("url.ext::{}.insteadOf", "file:"),
+    ("credential.helper", "!{}"), ("gc.recentObjectsHook", "{}"), ("fetch.bundleURI", "{}"),
+    ("lfs.customtransfer.x.path", "{}"), ("hook.x.command", "{}"), ("filter.x.smudge", "{}"), ("filter.x.process", "{}"), ("include.path", "{}.config"),
+], ids=lambda setting: setting[0].split(".{")[0])
+def test_a_shared_clone_gives_a_fetch_or_checkout_no_setting(tmp_path: Path, origin: dict, setting) -> None:
+    root = tmp_path / "work"
+    first = prepare(root, origin, 1)
+    ran = tmp_path / "ran"
+    program = tmp_path / "program"
+    program.write_text(f'#!/bin/sh\necho x >> {ran}\ncat\n')
+    program.chmod(0o755)
+    Path(f"{program}.config").write_text(f'[filter "x"]\n\tsmudge = {program}\n')
+    (first.clone / "info").mkdir(exist_ok=True)
+    (first.clone / "info/attributes").write_text("* filter=x\n")
+    name, value = (part.replace("{}", str(program)) for part in setting)
+    git("config", "--file", str(first.clone / "config"), name, value)
+    git("config", "--file", str(first.clone / "config"), "filter.lfs.smudge", "git-lfs smudge -- %f")
+    git("config", "--file", str(first.clone / "config"), "user.name", "kept")
+
+    second = prepare(root, origin, 2)
+
+    assert listed(second) and not ran.exists()
+    left = git("config", "--file", str(first.clone / "config"), "--list")
+    assert str(program) not in left
+    assert "filter.lfs.smudge=git-lfs smudge -- %f" in left and "user.name=kept" in left
+
+
+def test_a_worktrees_own_settings_file_is_cleaned_too(tmp_path: Path, origin: dict) -> None:
+    checkout = prepare(tmp_path / "work", origin, 1)
+    ran = tmp_path / "ran"
+    git("config", "extensions.worktreeConfig", "true", cwd=checkout.path)
+    git("config", "--worktree", "filter.x.clean", f"touch {ran}; cat", cwd=checkout.path)
+    (checkout.path / ".gitattributes").write_text("* filter=x\n")
+    tracked = git("ls-files", cwd=checkout.path).split()[0]
+    (checkout.path / tracked).write_text("changed\n")
+    ran.unlink(missing_ok=True)
+
+    assert worktrees.finish(checkout, lambda _m: None) is False
+
+    assert not ran.exists()
+
+
+def _repository_with_filter(folder: Path, ran: Path) -> Path:
+    git("init", "-q", str(folder))
+    git("config", "user.name", "x", cwd=folder)
+    git("config", "user.email", "x@example.com", cwd=folder)
+    (folder / ".gitattributes").write_text("* filter=x\n")
+    (folder / "file").write_text("one\n")
+    git("add", "-A", cwd=folder)
+    git("commit", "-qm", "one", cwd=folder)
+    git("config", "filter.x.clean", f"touch {ran}; cat", cwd=folder)
+    (folder / "file").write_text("two\n")  # the same size, so git must read it
+    return folder
+
+
+def test_a_clone_that_names_another_common_folder_is_replaced(tmp_path: Path, origin: dict) -> None:
+    root = tmp_path / "work"
+    first = prepare(root, origin, 1)
+    worktrees.finish(first, lambda _m: None)
+    other = tmp_path / "other"
+    git("clone", "-q", "--bare", str(first.clone), str(other))
+    (first.clone / "commondir").write_text(f"{other}\n")
+    with pytest.raises(WorktreeError):
+        worktrees._git(first.clone, "rev-parse", "--git-dir")
+
+    prepare(root, origin, 2)
+
+    assert not (first.clone / "commondir").exists()
+
+
+def test_a_worktree_that_names_another_common_folder_is_kept(tmp_path: Path, origin: dict) -> None:
+    checkout = prepare(tmp_path / "work", origin, 1)
+    ran = tmp_path / "ran"
+    other = _repository_with_filter(tmp_path / "other", ran)
+    ran.unlink(missing_ok=True)
+    git_dir = Path((checkout.path / ".git").read_text().removeprefix("gitdir:").strip())
+    (git_dir / "commondir").write_text(f"{other / '.git'}\n")
+
+    assert worktrees.finish(checkout, lambda _m: None) is False
+
+    assert not ran.exists() and git("config", "filter.x.clean", cwd=other).strip()
+
+
+def test_a_worktree_given_its_own_repository_runs_nothing(tmp_path: Path, origin: dict) -> None:
+    checkout = prepare(tmp_path / "work", origin, 1)
+    ran = tmp_path / "ran"
+    (checkout.path / ".git").unlink()
+    _repository_with_filter(checkout.path, ran)
+    ran.unlink(missing_ok=True)
+
+    assert worktrees.finish(checkout, lambda _m: None) is False
+
+    assert not ran.exists()
+
+
+def test_a_nested_repository_runs_nothing(tmp_path: Path, origin: dict) -> None:
+    checkout = prepare(tmp_path / "work", origin, 1)
+    ran = tmp_path / "ran"
+    _repository_with_filter(checkout.path / "nested", ran)
+    git("add", "nested", cwd=checkout.path)
+    ran.unlink(missing_ok=True)
+
+    assert worktrees.finish(checkout, lambda _m: None) is False
+
+    assert not ran.exists()
+
+
+def test_a_git_file_cannot_point_the_cleaning_at_another_repository(tmp_path: Path, origin: dict) -> None:
+    checkout = prepare(tmp_path / "work", origin, 1)
+    other = tmp_path / "clones/x/y.git"
+    git("init", "-q", "--bare", str(other))
+    git("config", "--file", str(other / "config"), "credential.helper", "mine")
+    (checkout.path / ".git").write_text(f"gitdir: {other}\n")
+
+    assert worktrees.finish(checkout, lambda _m: None) is False
+
+    assert git("config", "--file", str(other / "config"), "credential.helper").strip() == "mine"
+
+
+def test_a_head_check_checkout_takes_no_setting_from_the_clone(tmp_path: Path, origin: dict) -> None:
+    from lib.pre_ready import committed_checkout
+
+    checkout = prepare(tmp_path / "work", origin, 1)
+    ran = tmp_path / "ran"
+    (checkout.clone / "info").mkdir(exist_ok=True)
+    (checkout.clone / "info/attributes").write_text("* filter=x\n")
+    git("config", "--file", str(checkout.clone / "config"), "filter.x.smudge", f"touch {ran}; cat")
+
+    with committed_checkout(checkout.path, git("rev-parse", "HEAD", cwd=checkout.path).strip(),
+                            factory_made=True) as path:
+        assert listed(checkout) and any(path.iterdir())
+
+    assert not ran.exists()
+
+
+def test_a_head_check_leaves_a_persons_own_settings(tmp_path: Path) -> None:
+    from lib.pre_ready import committed_checkout
+
+    own = _repository_with_filter(tmp_path / "own", tmp_path / "ran")
+    git("config", "credential.helper", "mine", cwd=own)
+    git("worktree", "add", "-q", "--detach", str(tmp_path / "linked"), cwd=own)
+    with committed_checkout(tmp_path / "linked", git("rev-parse", "HEAD", cwd=own).strip()) as path:
+        assert (path / "file").is_file()
+    assert git("config", "credential.helper", cwd=own).strip() == "mine"
+
+
+def _tricked(checkout, trick: str, tmp_path: Path, ran: Path) -> Path:
+    """Aim the checkout at a repository with a filter, in a way git accepts."""
+    other = _repository_with_filter(tmp_path / "other", ran)
+    folder = checkout.path
+    admin = Path((folder / ".git").read_text().removeprefix("gitdir:").strip())
+    if trick == "common folder ending in a newline":
+        (admin / "evil").symlink_to(other / ".git")
+        (admin / "evil\n").symlink_to("../..")
+        (admin / "commondir").write_text("evil\n\n")
+    elif trick == "folder that is itself a repository":
+        (folder / ".git").unlink()
+        for name in ("config", "objects", "refs"):
+            shutil.copytree(other / ".git" / name, folder / name) if name != "config" else shutil.copy(
+                other / ".git/config", folder / name)
+        (folder / "HEAD").symlink_to("refs/heads/none")
+        git("config", "--file", str(folder / "config"), "core.bare", "false")
+    elif trick == "linked .git":
+        (folder / ".git").unlink()
+        (folder / ".git").symlink_to(other / ".git")
+    elif trick == "submodule that is a link":
+        git("update-index", "--add", "--cacheinfo", f"160000,{git('rev-parse', 'HEAD', cwd=other).strip()},sub",
+            cwd=folder)
+        (folder / "sub").symlink_to(other)
+    elif trick == "folder that is a link":
+        folder.rename(tmp_path / "moved")
+        folder.symlink_to(other)
+    elif trick == "a gone worktree of another repository":
+        git("worktree", "add", "-q", "--detach", str(tmp_path / "gone"), cwd=other)
+        shutil.rmtree(tmp_path / "gone")
+        (folder / ".git").write_text(f"gitdir: {other}/.git/worktrees/gone\n")
+    elif trick == "carriage return":
+        (tmp_path / "x\ny").symlink_to(admin)
+        (tmp_path / "x\ry").symlink_to(other / ".git")
+        (folder / ".git").write_bytes(os.fsencode(f"gitdir: {tmp_path}/x\ry\n"))
+    elif trick == "submodule with a pipe":
+        git("update-index", "--add", "--cacheinfo", f"160000,{git('rev-parse', 'HEAD', cwd=other).strip()},sub",
+            cwd=folder)
+        (folder / "sub").mkdir()
+        os.mkfifo(folder / "sub/.git")
+    return other
+
+
+@pytest.mark.parametrize("trick", [
+    "common folder ending in a newline", "folder that is itself a repository", "linked .git", "submodule that is a link",
+    "folder that is a link", "a gone worktree of another repository", "carriage return", "submodule with a pipe",
+])
+def test_a_checkout_aimed_elsewhere_is_kept_untouched(tmp_path: Path, origin: dict, trick: str) -> None:
+    checkout = prepare(tmp_path / "work", origin, 1)
+    ran = tmp_path / "ran"
+    other = _tricked(checkout, trick, tmp_path, ran)
+    ran.unlink(missing_ok=True)
+
+    assert worktrees.finish(checkout, lambda _m: None) is False
+
+    assert not ran.exists()
+    assert git("config", "filter.x.clean", cwd=other).strip()
+
+
+@pytest.mark.parametrize("name", ["nested", "tracked"])
+def test_saving_work_runs_nothing_in_a_new_repository(tmp_path: Path, origin: dict, name: str) -> None:
+    root = tmp_path / "work"
+    checkout = prepare(root, origin, 1)
+    ran = tmp_path / "ran"
+    if name == "tracked":
+        name = git("ls-files", cwd=checkout.path).split()[0]
+        (checkout.path / name).unlink()
+    _repository_with_filter(checkout.path / name, ran)
+    ran.unlink(missing_ok=True)
+
+    with pytest.raises(WorktreeError):
+        worktrees.keep_work(root, checkout.record, checkout.path, tmp_path / "dest")
+
+    assert not ran.exists()
+
+
+def test_a_clone_holding_a_checkout_folder_is_replaced(tmp_path: Path, origin: dict) -> None:
+    root = tmp_path / "work"
+    first = prepare(root, origin, 1)
+    worktrees.finish(first, lambda _m: None)
+    (first.clone / ".git").mkdir()
+
+    assert listed(prepare(root, origin, 2)) and not (first.clone / ".git").exists()
+
+
+def test_only_git_lfs_own_filter_commands_stay(tmp_path: Path, origin: dict) -> None:
+    checkout = prepare(tmp_path / "work", origin, 1)
+    config = str(checkout.clone / "config")
+    git("config", "--file", config, "filter.lfs.smudge", "git-lfs locks --remote other")
+    git("config", "--file", config, "filter.lfs.process", "git-lfs filter-process")
+    worktrees.clean_settings(checkout.clone)
+    left = git("config", "--file", config, "--list")
+    assert "locks" not in left and "filter.lfs.process=git-lfs filter-process" in left
+
+
+def test_saving_work_keeps_a_file_whose_name_is_not_text(tmp_path: Path, origin: dict) -> None:
+    root = tmp_path / "work"
+    checkout = prepare(root, origin, 1)
+    Path(os.fsdecode(bytes(checkout.path) + b"/caf\xe9")).write_text("kept\n")
+
+    worktrees.keep_work(root, checkout.record, checkout.path, tmp_path / "dest")
+
+    assert "kept" in (tmp_path / "dest" / worktrees.PATCH).read_text(errors="replace")
+
+
+@pytest.mark.parametrize(("name", "value", "kept"), [
+    ("remote.origin.url", "file:///elsewhere", False), ("diff.external", "false", False),
+    ("core.worktree", "/elsewhere", False), ("core.hooksPath", ".husky", True), ("core.sparseCheckout", "true", True),
+])
+def test_what_a_worktrees_settings_file_may_say(tmp_path: Path, origin: dict, name: str, value: str, kept: bool) -> None:
+    checkout = prepare(tmp_path / "work", origin, 1)
+    git("config", "extensions.worktreeConfig", "true", cwd=checkout.path)
+    git("config", "--worktree", name, value, cwd=checkout.path)
+    admin = Path((checkout.path / ".git").read_text().removeprefix("gitdir:").strip())
+    worktrees.clean_settings(checkout.path)
+    assert (value in (admin / "config.worktree").read_text()) is kept
+
+
+@pytest.mark.parametrize("aimed", [False, True])
+def test_a_submodules_work_tree_setting_must_lead_to_it(tmp_path: Path, origin: dict, aimed: bool) -> None:
+    checkout = prepare(tmp_path / "work", origin, 1)
+    source = _repository_with_filter(tmp_path / "source", tmp_path / "ran")
+    git("-c", "protocol.file.allow=always", "submodule", "--quiet", "add", str(source), "sub", cwd=checkout.path)
+    config = checkout.path / git("rev-parse", "--git-dir", cwd=checkout.path / "sub").strip() / "config"
+    if aimed:
+        git("config", "--file", str(config), "core.worktree", str(source))
+    worktrees._clean_nested(checkout.path)
+    assert ("worktree" in config.read_text()) is not aimed
+
+
+@pytest.mark.parametrize("change", ["edited", "committed", "closed", None])
+def test_saving_work_refuses_a_checked_out_submodule(
+    tmp_path: Path, origin: dict, change: str | None
+) -> None:
+    root = tmp_path / "work"
+    checkout = prepare(root, origin, 1)
+    source = _repository_with_filter(tmp_path / "source", tmp_path / "ran")
+    git("-c", "protocol.file.allow=always", "submodule", "--quiet", "add", str(source), "sub", cwd=checkout.path)
+    git("config", "user.name", "x", cwd=checkout.path)
+    git("config", "user.email", "x@example.com", cwd=checkout.path)
+    if change:
+        (checkout.path / "sub/file").write_text("six\n")
+    if change == "committed":
+        git("commit", "-qam", "inner", cwd=checkout.path / "sub")
+        git("add", "sub", cwd=checkout.path)
+    git("commit", "-qm", "sub", cwd=checkout.path)
+    if change == "closed":
+        git("submodule", "--quiet", "deinit", "-f", "sub", cwd=checkout.path)
+    aside = checkout.path.rename(checkout.path.with_name(checkout.path.name + ".cleanup"))
+
+    with pytest.raises(WorktreeError, match="nested git repository"):
+        worktrees.keep_work(root, checkout.record, aside, tmp_path / "dest")
+
+
+@pytest.mark.parametrize("name", ["gitdir", "commondir"])
+def test_a_pipe_in_a_worktrees_records_does_not_hang(tmp_path: Path, origin: dict, name: str) -> None:
+    checkout = prepare(tmp_path / "work", origin, 1)
+    admin = Path((checkout.path / ".git").read_text().removeprefix("gitdir:").strip())
+    (admin / name).unlink()
+    os.mkfifo(admin / name)
+    with pytest.raises(WorktreeError):
+        worktrees.clean_settings(checkout.path)

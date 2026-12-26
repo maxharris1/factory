@@ -258,8 +258,8 @@ def _head_check_failure(
     checks = checks_for(waiter.GhContextSource(config), expected.repo, ready.base)
     if not checks:
         return None
-    worktree = Path(os.environ.get("ORCH_JOB_WORKTREE") or os.getcwd())
-    with committed_checkout(worktree, ready.head) as checkout:
+    made = os.environ.get("ORCH_JOB_WORKTREE")
+    with committed_checkout(Path(made or os.getcwd()), ready.head, factory_made=bool(made)) as checkout:
         return first_failure(
             checks,
             checkout,
