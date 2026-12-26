@@ -706,7 +706,7 @@ def test_linear_relation_pages_without_a_cursor_fail_the_read() -> None:
 
 
 SINCE = 1_795_000_000.0
-CLOSED = ("--paginate", f"{REPO}/issues?state=closed&since=2026-11-18T11:06:40Z&per_page=100")
+CLOSED = ("--include", f"{REPO}/issues?state=closed&since=2026-11-18T11:06:40Z&per_page=100&page=1")
 
 
 def test_closed_issues_since_lists_issues_closed_after_the_time() -> None:
@@ -728,6 +728,38 @@ def test_closed_issues_since_lists_issues_closed_after_the_time() -> None:
         IssueRecord(number=1264, state="closed", reason="completed", body="Split from #1259"),
         IssueRecord(number=1265, state="closed", reason="not_planned", body=""),
     )
+
+
+def closed_page(numbers: range, page: int = 1, etag: str = 'W/"a"') -> GhResult:
+    body = json.dumps([
+        {"number": number, "body": "", "state": "closed", "state_reason": "completed",
+         "closed_at": "2026-11-18T12:00:00Z"}
+        for number in numbers
+    ])
+    return GhResult(0, f"HTTP/2.0 200 OK\r\nEtag: {etag}\r\n\r\n{body}", "")
+
+
+def test_closed_issues_since_asks_again_for_an_unchanged_page_with_its_etag() -> None:
+    gh = RecordedGh()
+    second = (CLOSED[0], CLOSED[1].replace("&page=1", "&page=2"))
+    gh.route(CLOSED, closed_page(range(1, 101)))
+    gh.route(second, closed_page(range(101, 103), etag='W/"b"'))
+    client = GitHubIntakeClient(gh)
+    first = client.closed_issues_since("owner/app", SINCE)
+    gh.calls.clear()
+    not_modified = GhResult(1, "HTTP/2.0 304 Not Modified\r\n\r\n", "gh: HTTP 304")
+    conditional = [
+        ("--include", "-H", 'If-None-Match: W/"a"', CLOSED[1]),
+        ("--include", "-H", 'If-None-Match: W/"b"', second[1]),
+    ]
+    gh.route(conditional[0], not_modified)
+    gh.route(conditional[1], closed_page(range(101, 104), etag='W/"c"'))
+
+    again = client.closed_issues_since("owner/app", SINCE)
+
+    assert [record.number for record in first] == list(range(1, 103))
+    assert [record.number for record in again] == list(range(1, 104))
+    assert gh.keys() == conditional
 
 
 def search(parent: int) -> tuple[str, ...]:
