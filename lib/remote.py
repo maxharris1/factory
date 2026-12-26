@@ -1621,6 +1621,18 @@ class CheckoutError(Exception):
     """The job cannot start on its device: preflight or checkout failed. One line."""
 
 
+class UnreachableError(CheckoutError):
+    """ssh cannot reach the device: not this job's fault."""
+
+
+class RepoNetworkError(CheckoutError):
+    """The network between the device and the repository's host failed: at first not this job's fault."""
+
+
+class NotFoundError(CheckoutError):
+    """The repository or the commit does not exist: this job's fault, not the device's."""
+
+
 class PreflightError(CheckoutError):
     """Remote preflight failed on the device (missing tool/module, shell, or non-zero exit)."""
 
@@ -1713,8 +1725,34 @@ def _git_detail(text: str) -> str:
     for line in text.splitlines():
         line = line.strip()
         if line.startswith(("fatal:", "error:")):
-            return " ".join(line.split())[:200]
+            return " ".join(line.split())  # cut by the caller, once it is scrubbed
     return ""
+
+
+_FETCH_FAILED = ("git fetch failed", "cannot fetch ")
+_NOT_FOUND = re.compile(
+    r"(?i)repository (?:'[^']*' )?not found|does not appear to be a git repository"
+    r"|not our ref|couldn't find remote ref"
+)
+_NETWORK_DOWN = re.compile(
+    # only a line of git or ssh: a login profile's own output says nothing about the fetch
+    r"(?im)^\s*(?:fatal|error|ssh|remote|kex_exchange_identification):.*(?:could not resolve host|connection (?:refused|timed out|reset)"
+    r"|could(?: not|n't) connect to server|network is unreachable|no route to host|operation timed out"
+    r"|returned error: (?:429|5\d\d)\b|\bHTTP (?:429|5\d\d)\b|connection closed by remote host"
+    r"|empty reply from server|gnutls_handshake\(\) failed|ssl_error_syscall|ssl connection timeout"
+    r"|tls (?:connect error|handshake)|\brpc failed; curl (?:16|18|28|35|52|55|56|92)\b|\bearly eof\b)"
+)
+
+
+def _checkout_error(reason: str, stderr: str) -> type[CheckoutError]:
+    """Whose fault a failed checkout is, by git's own words. Unknown words are a plain CheckoutError."""
+    if reason.startswith("timed out after "):
+        return RepoNetworkError
+    if not reason.startswith(_FETCH_FAILED):
+        return CheckoutError
+    if _NOT_FOUND.search(stderr):
+        return NotFoundError
+    return RepoNetworkError if _NETWORK_DOWN.search(stderr) else CheckoutError
 
 
 def preflight(transport: CaptureTransport, target: RemoteTarget, harness: str) -> None:
@@ -1725,7 +1763,7 @@ def preflight(transport: CaptureTransport, target: RemoteTarget, harness: str) -
     if result.code == 0:
         return
     if result.code == SSH_UNREACHABLE:
-        raise CheckoutError(f"{target.device} is unreachable over ssh ({target.alias})")
+        raise UnreachableError(f"{target.device} is unreachable over ssh ({target.alias})")
     missing = _marked(result.stderr, _PREFLIGHT_MARK)
     if missing:
         raise PreflightError(f"missing under bash -lc on {target.device}: {missing}")
@@ -1759,11 +1797,11 @@ def checkout(
         if len(parts) in (3, 4) and parts[0] == "ok" and _SHA.fullmatch(parts[1]):
             return parts[1], parts[2] == "reused"
     if result.code == SSH_UNREACHABLE:
-        raise CheckoutError(f"{target.device} is unreachable over ssh ({target.alias})")
+        raise UnreachableError(f"{target.device} is unreachable over ssh ({target.alias})")
     reason = _marked(result.stderr, _CHECKOUT_MARK) or f"exited {result.code}"
     detail = _git_detail(result.stderr)
     suffix = f": {detail}" if detail else ""
-    raise CheckoutError(f"checkout failed on {target.device}: {reason}{suffix}")
+    raise _checkout_error(reason, result.stderr)(f"checkout failed on {target.device}: {reason}{suffix}")
 
 
 class Transport(Protocol):

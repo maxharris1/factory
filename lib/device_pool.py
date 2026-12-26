@@ -132,6 +132,10 @@ SKEW_THRESHOLD = 0.20
 SKEW_MIN_PLACEMENTS = 4
 UNREACHABLE_BACKOFF_SECONDS = 5 * 60
 PREFLIGHT_BACKOFF_SECONDS = 5 * 60
+# By the free requeues the job has used: a first failure costs the lane little.
+CHECKOUT_BACKOFF_SECONDS = (60, 120, 300)
+# A repository or commit that does not exist: other jobs on the lane can work.
+NOT_FOUND_BACKOFF_SECONDS = (60,)
 # Columns F2-02 added to the F2-01 slot table, added in place on an old database.
 _SLOT_COLUMNS = (
     ("runner_pid", "INTEGER"),

@@ -26,11 +26,12 @@ import sys
 import time
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from lib import remote
-from lib.device_pool import DevicePool
+from lib.device_pool import CHECKOUT_BACKOFF_SECONDS, DevicePool
 from lib.queue import JobRequest, SQLiteJobQueue
 from tests.test_remote_start import Ssh, config_of, machines_file
 
@@ -467,6 +468,8 @@ def test_requeued_job_can_be_claimed_again(tmp_path: Path) -> None:
         tmp_path, device, machines, job_id, template=f"file://{tmp_path}/missing/{{repo}}.git"
     )
     assert code == 75, err
+    assert pool.claim("codex") is None  # the only device is backed off first
+    queue.clock = lambda: time.time() + CHECKOUT_BACKOFF_SECONDS[0]
     claimed = pool.claim("codex")
     assert claimed is not None and claimed[0].id == job_id
 
@@ -497,6 +500,68 @@ def test_preflight_raises_preflight_error_for_remote_failures_only() -> None:
     with pytest.raises(remote.CheckoutError) as raised:
         remote.preflight(StubTransport(remote.Called(remote.SSH_UNREACHABLE, "", "")), target, "codex")
     assert not isinstance(raised.value, remote.PreflightError)
+
+
+@pytest.mark.parametrize(
+    ("code", "stderr", "kind"),
+    [
+        (255, "", "UnreachableError"),
+        (3, "fatal: unable to access 'https://h/r/': Could not resolve host: h\n", "RepoNetworkError"),
+        (3, "ssh: Could not resolve hostname h: Name or service not known\n"
+            "fatal: Could not read from remote repository.\n", "RepoNetworkError"),
+        (3, "ssh: connect to host h port 22: Connection refused\n", "RepoNetworkError"),
+        (3, "fatal: unable to access 'https://h/r/': Failed to connect to h port 443 after 0 ms: "
+            "Couldn't connect to server\n", "RepoNetworkError"),
+        (3, "ssh: connect to host h port 22: Connection timed out\n", "RepoNetworkError"),
+        (3, "fatal: unable to access 'https://h/r/': Recv failure: Connection reset by peer\n", "RepoNetworkError"),
+        (3, "fatal: unable to access 'https://h/r/': The requested URL returned error: 503\n", "RepoNetworkError"),
+        (3, "error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502\n", "RepoNetworkError"),
+        (3, "ssh: connect to host h port 22: Network is unreachable\n", "RepoNetworkError"),
+        (3, "ssh: connect to host h port 22: No route to host\n", "RepoNetworkError"),
+        (3, "ssh: connect to host h port 22: Operation timed out\n", "RepoNetworkError"),
+        (3, "remote: HTTP 503\n", "RepoNetworkError"),
+        (3, "agent.sh: connection refused\n"  # a login profile's line, not git's
+            "fatal: Authentication failed for 'https://h/r/'\n", "CheckoutError"),
+        (3, "agent.sh: connection refused\ngit@h: Permission denied (publickey).\n"
+            "fatal: Could not read from remote repository.\n", "CheckoutError"),
+        (3, "fatal: repository 'https://h/r/' not found\n", "NotFoundError"),
+        (3, "ERROR: Repository not found.\nfatal: Could not read from remote repository.\n", "NotFoundError"),
+        (3, "fatal: remote error: upload-pack: not our ref 0123\n", "NotFoundError"),
+        (3, "fatal: couldn't find remote ref main\n", "NotFoundError"),
+        (3, "ssh: connect to host h port 22: Connection refused\nfatal: repository 'https://h/r/' not found\n",
+         "NotFoundError"),
+        (3, "fatal: Authentication failed for 'https://h/r/'\n", "CheckoutError"),
+        (3, "fatal: unable to access 'https://h/r/': The requested URL returned error: 403\n", "CheckoutError"),
+        (3, "fatal: something new\n", "CheckoutError"),
+        (3, "", "CheckoutError"),
+        (3, "fatal: Could not resolve host: h\n"  # the mirror's fetch, then another failure
+            "orch-checkout: git checkout failed\n", "CheckoutError"),
+        (124, "orch-checkout: timed out after 900 seconds\n", "RepoNetworkError"),
+        (3, "fatal: unable to access 'https://h/r/': gnutls_handshake() failed: Error in the pull function.\n",
+         "RepoNetworkError"),
+        (3, "fatal: unable to access 'https://h/r/': OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to h:443\n",
+         "RepoNetworkError"),
+        (3, "fatal: unable to access 'https://h/r/': SSL connection timeout\n", "RepoNetworkError"),
+        (3, "fatal: unable to access 'https://h/r/': Empty reply from server\n", "RepoNetworkError"),
+        (3, "error: RPC failed; curl 56 Recv failure\nfatal: early EOF\n", "RepoNetworkError"),
+        (3, "error: RPC failed; curl 92 HTTP/2 stream 5 was not closed cleanly\n", "RepoNetworkError"),
+        (3, "fatal: unable to access 'https://h/r/': The requested URL returned error: 429\n", "RepoNetworkError"),
+        (3, "kex_exchange_identification: Connection closed by remote host\n", "RepoNetworkError"),
+        (3, "kex_exchange_identification: read: Connection reset by peer\n", "RepoNetworkError"),
+        (3, "fatal: unable to access 'https://h/r/': SSL certificate problem: self-signed certificate\n",
+         "CheckoutError"),
+    ],
+)
+def test_a_failed_checkout_says_whose_fault_it_is(code: int, stderr: str, kind: str) -> None:
+    target = remote.RemoteTarget("pc", "fakepc-codex-bot", "codex-bot", "/tmp/work", "job1")
+    if code == 3 and "orch-checkout" not in stderr:
+        stderr += "orch-checkout: git fetch failed\n"
+    transport = SimpleNamespace(call=lambda *_args, **_kwargs: remote.Called(code, "", stderr))
+    with pytest.raises(remote.CheckoutError) as raised:
+        remote.checkout(
+            transport, target, url="https://h/r", head=None, base_branch=None, branch=None, brief=None
+        )
+    assert type(raised.value).__name__ == kind
 
 
 def test_missing_binary_records_per_harness_backoff_and_fails_over_without_affecting_other_harnesses(

@@ -415,6 +415,7 @@ def requeue_unstarted(
     slot_guard: str,
     slot_params: tuple[object, ...],
     last_activity_at: float | None = None,
+    retry: bool = True,
 ) -> tuple[str, str] | None:
     """Requeue (or, budget spent, fail) a running job that never started, and
     free its slot, in the caller's open write transaction.
@@ -424,7 +425,8 @@ def requeue_unstarted(
     slot row, with slot_params). Requeued: the same job row goes back to
     queued with its queue-wait clock restarted, so no round and no T6
     attempt is charged. Once the row has used MAX_FREE_REQUEUES it is failed
-    instead, for T6. A finished ticket's job, or a restored claim, is
+    instead, for T6; without `retry` (a start that can never work) it is
+    failed at once. A finished ticket's job, or a restored claim, is
     cancelled, not requeued (retire_requeued, #108). Returns (event,
     detail), or None when the guard did not match and nothing changed.
     """
@@ -433,7 +435,7 @@ def requeue_unstarted(
     ):
         return None
     used = free_requeues(connection, job_id)
-    if used < MAX_FREE_REQUEUES:
+    if retry and used < MAX_FREE_REQUEUES:
         connection.execute(
             "UPDATE jobs SET state = 'queued', last_activity_at = ? WHERE id = ?",
             (now, job_id),
@@ -455,14 +457,36 @@ def requeue_unstarted(
             (now, now, job_id),
         )
         outcome = FAILED_UNSTARTED
-        detail = (
-            f"{reason}; already requeued {used} times without starting, failed for T6"
+        why = (
+            f"already requeued {used} times without starting" if retry
+            else "a requeue cannot help"
         )
+        detail = f"{reason}; {why}, failed for T6"
     record_job_event(connection, job_id, outcome, detail, now)
     return outcome, detail
 
 
 REQUEUED_UNREACHABLE = "requeued-unreachable"
+# A repository host that a job's fetches could not reach for this long may
+# never come back (a wrong name): from then on its failures are counted.
+REPO_NETWORK_LIMIT_SECONDS = 2 * 60 * 60
+
+
+def repo_network_down_since(connection: sqlite3.Connection, job_id: str) -> float | None:
+    """When the job's first uncounted checkout failure since its last run end
+    was recorded; None if there is none. A device that ssh could not reach
+    (the other REQUEUED_UNREACHABLE reasons) is not one."""
+    if not has_job_events(connection):
+        return None
+    row = connection.execute(
+        f"""
+        SELECT MIN(recorded_at) FROM {JOB_EVENTS_TABLE}
+        WHERE job_id = ? AND event = ? AND detail LIKE 'checkout failed on %' AND id > COALESCE(
+            (SELECT MAX(id) FROM {JOB_EVENTS_TABLE} WHERE job_id = ? AND event IN (?, ?, ?, ?)), 0)
+        """,
+        (job_id, REQUEUED_UNREACHABLE, job_id, RUN_DIED, RUN_EXITED, LINK_DROP, DEVICE_LOST),
+    ).fetchone()
+    return None if row[0] is None else float(row[0])
 
 
 def requeue_unreachable(
@@ -474,12 +498,15 @@ def requeue_unreachable(
     reason: str,
     slot_guard: str,
     slot_params: tuple[object, ...],
+    harness: str = "",
 ) -> tuple[str, str] | None:
-    """Back device off for UNREACHABLE_BACKOFF_SECONDS and requeue a running
-    job whose preflight could not reach it (#460), in the caller's write
-    transaction. Guarded as requeue_unstarted, but charges no free requeue,
+    """Back device off (only for harness, when given) for
+    UNREACHABLE_BACKOFF_SECONDS and requeue a running job whose preflight
+    could not reach it (#460), in the caller's write transaction. Guarded as requeue_unstarted, but charges no free requeue,
     round or attempt."""
-    back_off(connection, device, until=now + UNREACHABLE_BACKOFF_SECONDS, reason=reason)
+    back_off(
+        connection, device, until=now + UNREACHABLE_BACKOFF_SECONDS, reason=reason, harness=harness
+    )
     if not _free_unstarted_slot(connection, job_id, slot_guard, slot_params):
         return None
     connection.execute(

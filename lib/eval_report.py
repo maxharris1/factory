@@ -112,7 +112,8 @@ list. The rest are lifetime counts:
   prints unrecorded
 - helpers per job: #100's job_telemetry tool counts (Agent and Task) over
   Claude jobs. D25 sets no helper cap, so the max is printed too
-- preflight failures: requeued-unstarted job events whose reason is one
+- preflight failures: requeued-unstarted and requeued-unreachable
+  job events whose reason is one
   lib.remote.preflight raises (PREFLIGHT_FAILURE). An unreachable device
   counts: preflight is a job's first ssh call
 - slot-hours lost: telemetry elapsed time of failed and cancelled jobs
@@ -2533,7 +2534,8 @@ def _preflight_failures(
     return sum(
         1
         for (detail,) in connection.execute(
-            f"SELECT detail FROM job_events WHERE event = 'requeued-unstarted' AND {clause}",
+            "SELECT detail FROM job_events WHERE event IN "
+            f"('requeued-unstarted', 'requeued-unreachable') AND {clause}",
             bounds,
         )
         if PREFLIGHT_FAILURE.match(str(detail or ""))
