@@ -78,7 +78,7 @@ EXPECTED_PATHS = (
 )
 
 # Held before the change that adds them lands.
-COMING = {"bin/guard/**", "lib/outbound.py", "lib/pre_ready_ci.py"}
+COMING = {"lib/pre_ready_ci.py"}
 
 HELD = (
     "orch.yml",
