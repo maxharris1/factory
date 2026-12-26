@@ -181,6 +181,7 @@ jobs:
           fi
           printf '%s\n' "${shard_args[@]}" | grep '^--file-shard=' > "$RUNNER_TEMP/file-shards-${SHARD}.txt" || true
           echo "Running ${CI_MODE} shard ${SHARD}/${SHARD_COUNT}: ${#shard_args[@]} pytest args (shard1_overhead=${overhead}s)"
+          python scripts/prime_test_bytecode.py "${shard_args[@]}"
           pytest -n 4 --dist worksteal --junitxml="$RUNNER_TEMP/junit-${SHARD}.xml" -m "not serial and not browser" "${shard_args[@]}"
       - name: Emit per-file timing summary
         if: always() && needs.plan.outputs.mode == 'all'
