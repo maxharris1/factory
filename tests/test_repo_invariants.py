@@ -386,6 +386,34 @@ def test_moved_helper_import_lint_allows_a_name_another_module_reads(tmp_path: P
     assert inv.check_moved_helper_imports(tmp_path) == []
 
 
+def test_moved_helper_import_lint_allows_a_name_read_through_a_relative_import(tmp_path: Path) -> None:
+    dispatch = tmp_path / "lib" / "dispatch"
+    dispatch.mkdir(parents=True)
+    (dispatch / "rebase.py").write_text(
+        "from lib.dispatch.shared_rules import answers_rebase_review  # noqa: F401\n", encoding="utf-8",
+    )
+    (dispatch / "review.py").write_text("from .rebase import answers_rebase_review\n", encoding="utf-8")
+    assert inv.check_moved_helper_imports(tmp_path) == []
+
+
+def test_import_nodes_finds_every_import_a_full_walk_finds() -> None:
+    for path in sorted((ROOT / "lib").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        walked = {node for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))}
+        assert set(inv._import_nodes(tree)) == walked, path
+
+
+def test_import_nodes_looks_inside_every_compound_statement() -> None:
+    tree = ast.parse(
+        "try:\n    import a\nexcept E:\n    import b\nelse:\n    import c\nfinally:\n    import d\n"
+        "try:\n    pass\nexcept* E:\n    import e\n"
+        "match x:\n    case 1:\n        import f\n"
+        "async def g():\n    async with y:\n        import g\n    async for z in y:\n        pass\n    else:\n        import h\n"
+        "class C:\n    while x:\n        import i\n    else:\n        import j\n"
+    )
+    assert {alias.name for node in inv._import_nodes(tree) for alias in node.names} == set("abcdefghij")
+
+
 def test_moved_helper_import_lint_catches_an_unread_harness_symbol(tmp_path: Path) -> None:
     tests = tmp_path / "tests"
     tests.mkdir()
