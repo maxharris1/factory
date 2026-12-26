@@ -141,6 +141,8 @@ _BOOKKEEPING_EVENTS = frozenset({
     "memory-wait",
     "rerouted",
     "pre-ready-passed",
+    "pre-ready-unavailable",
+    "pre-ready-retry",
     "local-gate-passed",
     "local-gate-unavailable",
     "local-gate-retry",

@@ -52,6 +52,7 @@ WAITS = {
     "local-gate-failed": "Local gate failed",
     "ci-base-red": "CI failing on base",
     "ci-failed": "CI failed",
+    "head-check": "Waiting for the check before review",
     "approval": "New commit needs review",
     "qa": "Waiting for QA",
     "qa-blocked": "QA blocked",

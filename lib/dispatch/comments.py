@@ -897,6 +897,7 @@ class CommentsMixin:
         if only_ids is None:
             self._remember_verdicts(ticket, comments)
             self._drop_ci_wait_without_comment(ticket, comments)
+            self._settle_handled_check_wait(ticket)
         deferred: set[str] = set()
         for comment in comments:
             if only_ids is not None and comment.id not in only_ids:

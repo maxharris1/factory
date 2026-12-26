@@ -19,7 +19,7 @@ import yaml
 from lib.factory_md import CheckCommand
 from lib.github_actions import GitHubAdapterError, GitHubReviewActions
 from lib.pre_ready import planned
-from lib.queue import PRE_READY_FAILED, PRE_READY_PASSED
+from lib.queue import PRE_READY_FAILED, PRE_READY_PASSED, passed_detail
 from tests import test_pre_ready_remote as remote
 from tests.handoff_store import env_store, serve, serve_handoff
 from tests.merge_queue_support import sha
@@ -74,7 +74,8 @@ class CiBox(Box):
     """A ready on an open PR into main whose required CI is green at its head."""
 
     def green(self, ci: dict | None = REQUIRED, command: str = "", **front) -> None:
-        self.ready(factory_text(command or f"touch {self.base_ran}", ci, **front), base="main")
+        self.command = command or f"touch {self.base_ran}"
+        self.ready(factory_text(self.command, ci, **front), base="main")
         serve_pull(self.store, self.head)
         self.ci([shard(1), shard(2)], [mine(ok, 1)])
 
@@ -86,7 +87,7 @@ class CiBox(Box):
         assert self.done() == 0
         assert self.state() == ("done", COMMENT)
         ran = self.base_ran.exists()
-        detail = f"handoff {COMMENT}: at {self.head}" + ("" if ran else f": {NOT_RUN}")
+        detail = passed_detail(COMMENT, self.head, self.command) + ("" if ran else f": {NOT_RUN}")
         assert _events(self.db, self.job.id) == [(PRE_READY_PASSED, detail)]
         return ran
 
@@ -279,10 +280,42 @@ def test_a_remote_run_records_the_skip_too(tmp_path: Path, origin: str, monkeypa
     db, job_id, log = remote._remote_ready(tmp_path, origin, f"touch {ran}")
     assert remote._row(db, job_id) == ("done", remote.COMMENT)
     assert remote._events(db, job_id) == [
-        (PRE_READY_PASSED, f"handoff {remote.COMMENT}: at {origin}: {NOT_RUN}")
+        (PRE_READY_PASSED, f"{passed_detail(remote.COMMENT, origin, f'touch {ran}')}: {NOT_RUN}")
     ]
     assert not ran.exists()
     assert any(f"pre_ready at {origin}: {NOT_RUN}" in line for line in log)
+
+
+@pytest.mark.parametrize("green", [True, False])
+def test_a_waiting_check_ends_once_required_ci_passed(tmp_path: Path, origin: str, green: bool) -> None:
+    from tests import test_local_gate as gate
+    from tests.test_local_gate_unavailable import _age_events, _waiting
+
+    text = factory_text("exit 75", REQUIRED)
+    waiter, db, job_id, log = gate.remote_waiter(tmp_path, origin, text, "main")
+    assert [event for event, _ in _events(db, job_id)] == ["pre-ready-unavailable"]
+    _waiting(db, COMMENT, origin)
+    with waiter.queue.connect() as connection:
+        connection.execute("UPDATE ci_waits SET reason = 'pre-ready-waiting'")
+        detail = connection.execute("SELECT detail FROM jobs WHERE id = ?", (job_id,)).fetchone()[0]
+    number = int(json.loads(detail or "{}").get("pr_number") or 1)
+    store, pull = env_store(), f"repos/{REPO}/pulls/{number}"
+    serve(store, pull, {
+        "number": number, "state": "open", "base": {"ref": "main"}, "changed_files": 1,
+        "head": {"sha": origin, "ref": BRANCH, "repo": {"full_name": REPO}},
+    })
+    serve_ci(store, origin, [shard(1, "success" if green else "failure")], [mine(ok, 1)])
+    serve(store, f"repos/{REPO}/issues/{number}/events?per_page=100", [])
+    serve(store, f"{pull}/files?per_page=100", [{"filename": "a.py"}])
+
+    _age_events(db, 31)
+    waiter.step()
+
+    at = passed_detail(COMMENT, origin)
+    assert _events(db, job_id)[-1] == (
+        (PRE_READY_PASSED, f"{passed_detail(COMMENT, origin, 'exit 75')}: {NOT_RUN}") if green
+        else ("pre-ready-unavailable", f"{at}: exit 75")
+    ), log
 
 
 def _content(text: str) -> dict:

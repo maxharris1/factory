@@ -60,6 +60,7 @@ from lib.queue import (
     LOCAL_GATE_UNAVAILABLE,
     PRE_READY_FAILED,
     PRE_READY_PASSED,
+    PRE_READY_UNAVAILABLE,
     STOPPED_BY_APPROVER,
     Job,
     JobRequest,
@@ -1219,7 +1220,8 @@ class DetailMixin:
         """Whether head is a build's or fix's push that its pre_ready check refused
         or has yet to see. A push by a person or by GitHub's update button gets no
         such check, so a head with no result ships unless a fix that may have pushed
-        it is still open. A fix queued for its first attempt has pushed nothing."""
+        it is still open. A fix queued for its first attempt has pushed nothing.
+        A check that could not run is no pass, but takes none away."""
         if ticket.factory.pre_ready is None:
             return False
         readies = {
@@ -1232,15 +1234,20 @@ class DetailMixin:
         with self._connect() as connection:
             results = connection.execute(
                 "SELECT event, detail FROM job_events WHERE repo = ? AND ticket_id = ? "
-                "AND event IN (?, ?) ORDER BY recorded_at DESC, id DESC",
-                (*key, PRE_READY_FAILED, PRE_READY_PASSED),
+                "AND event IN (?, ?, ?) ORDER BY recorded_at DESC, id DESC",
+                (*key, PRE_READY_FAILED, PRE_READY_PASSED, PRE_READY_UNAVAILABLE),
             )
+            unproven = False
             for row in results:
                 if row["event"] == PRE_READY_PASSED:
                     if passed_head(row["detail"]) == head:
                         return False
                 elif str(row["detail"]).removeprefix("handoff ").partition(":")[0] in readies:
-                    return True
+                    if row["event"] == PRE_READY_FAILED:
+                        return True
+                    unproven = True
+            if unproven:
+                return True
             fixes = connection.execute(
                 "SELECT head FROM jobs WHERE lower(repo) = ? AND ticket_id = ? AND action = 'fix' "
                 "AND (state = 'running' OR (state = 'queued' AND attempt > 1) "
@@ -1275,11 +1282,30 @@ class DetailMixin:
                 return reason if row["event"] == LOCAL_GATE_FAILED else None
         return None
 
+    def _gate_comment(self, ticket: TrackedTicket, comment_id: str, head: str) -> str:
+        """The comment whose tries of the gate at head go on: the newest ready's when
+        they began there, so one head never has two rows of tries."""
+        ready = self._newest_handed_over(ticket)
+        if ready is None:
+            return comment_id
+        begun = passed_detail(ready.id, head)
+        with self._connect() as connection:
+            found = connection.execute(
+                f"""
+                SELECT 1 FROM job_events WHERE repo = ? AND ticket_id = ?
+                  AND event IN ({", ".join("?" * len(LOCAL_GATE_EVENTS))}) AND substr(detail, 1, ?) = ?
+                """,
+                (ticket.repo.lower(), ticket.ticket_id, *LOCAL_GATE_EVENTS, len(begun), begun),
+            ).fetchone()
+        return comment_id if found is None else ready.id
+
     def _wait_for_local_gate(
         self, ticket: TrackedTicket, comment_id: str, head: str, failure: str | None = None
     ) -> None:
         """Record the wait, whose clock runs while the head and reason stay. With
         failure, _watch_ci_stale shows it at once and no waiter runs the gate again."""
+        if failure is None:
+            comment_id = self._gate_comment(ticket, comment_id, head)
         with self._connect() as connection:
             connection.execute(
                 """
@@ -1298,6 +1324,9 @@ class DetailMixin:
                     json.dumps([failure or "gate unavailable"]), self.queue.now(),
                 ),
             )
+        source = next((item for item in ticket.comments if item.id == comment_id), None)
+        if failure is None and source is not None:
+            self._tell_unavailable_check(ticket, source, LOCAL_GATE_WAITING)
 
     def _end_local_gate_wait(self, connection: sqlite3.Connection, key: tuple[str, str]) -> None:
         connection.execute(
@@ -1322,6 +1351,7 @@ class DetailMixin:
         once per comment and head. The event sits on the job that posted the comment,
         else the ticket's newest finished one. False when no job can carry it."""
         key = (ticket.repo.lower(), ticket.ticket_id)
+        comment_id = self._gate_comment(ticket, comment_id, head)
         prefix = f"handoff {comment_id}:"
         with self._connect() as connection:
             job = connection.execute(

@@ -4,27 +4,36 @@ base CI never runs on (#1463)."""
 
 from __future__ import annotations
 
+import fcntl
 import os
+import re
+import secrets
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager, suppress
-from dataclasses import dataclass, replace
+from contextlib import AbstractContextManager, contextmanager, suppress
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import IO, TYPE_CHECKING, Literal
 
 from lib.factory_md import CheckCommand, FactoryConfig, no_ci_base
 from lib.harness_env import harness_environ, head_check_env, head_check_window
 from lib.hold import FACTORY_MD, ORCH_YML
 from lib.job_token import PROOF_ENV
+from lib.process_tree import ProcessesUnknown, Tree, processes
 from lib.queue import (
     LOCAL_GATE_FAILED,
     LOCAL_GATE_PASSED,
+    LOCAL_GATE_RETRY,
     LOCAL_GATE_UNAVAILABLE,
     PRE_READY_FAILED,
     PRE_READY_PASSED,
+    PRE_READY_RETRY,
+    PRE_READY_UNAVAILABLE,
 )
 from lib.redact_output import redact_output
 from lib.worktrees import NO_CLONE_HOOKS, WorktreeError, clean_settings
@@ -35,7 +44,14 @@ if TYPE_CHECKING:
 
 TAIL_LINES = 40
 TAIL_CHARS = 4000
-DRAIN_SECONDS = 1
+TAIL_BYTES = 16 * 1024
+OUTPUT_LIMIT = 50 * 1024 * 1024
+POLL_SECONDS = 0.5
+SIZE_POLL_SECONDS = 0.05
+END_SECONDS = 10.0
+# Every process of one check carries this in its environment. The job run
+# around the check keeps its own tag (lib/process_tree.py RUN_TAG_ENV).
+CHECK_TAG_ENV = "ORCH_CHECK_TAG"
 JOB_CONTROL_VARIABLES = frozenset({PROOF_ENV, "ORCH_DB", "LINEAR_API_KEY"})
 SECRET_ENV_PREFIXES = ("FACTORY_WEBHOOK_", "FACTORY_CLAUDE_FIRE_", "QA_S3_")
 ORCH_INTERPRETER_ENV = "ORCH_PYTHON"
@@ -54,6 +70,7 @@ class PreReadyResult:
     reason: str
     tail: str
     head: str
+    proven_by_ci: bool = False
 
     @property
     def passed(self) -> bool:
@@ -66,11 +83,24 @@ class HeadCheck:
     spec: CheckCommand
     passed_event: str
     failed_event: str
-    unavailable_event: str | None
+    unavailable_event: str
+    retry_event: str
     # Required CI that makes the check redundant once green at the head (lib/pre_ready_ci.py),
     # unless the PR touches a path that can change what that CI, or its green, means.
     required_ci: tuple[str, ...] = ()
     trusted_paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Unmet:
+    """The first head check that did not pass. `unavailable` holds every event to
+    record, with its reason, when it could not run: the checks after it did not
+    run either, and a ready settles only with an event for each planned check."""
+
+    name: str
+    result: PreReadyResult
+    failed_event: str
+    unavailable: tuple[tuple[str, str], ...]
 
 
 class ContextUnavailable(Exception):
@@ -93,7 +123,8 @@ def planned(factory: FactoryConfig, pr_base: str | None) -> tuple[HeadCheck, ...
                 factory.pre_ready,
                 PRE_READY_PASSED,
                 PRE_READY_FAILED,
-                None,
+                PRE_READY_UNAVAILABLE,
+                PRE_READY_RETRY,
                 required_ci=factory.ci_required_checks if ci_base else (),
                 trusted_paths=(
                     *CI_DEFINING_PATHS,
@@ -112,6 +143,7 @@ def planned(factory: FactoryConfig, pr_base: str | None) -> tuple[HeadCheck, ...
                 LOCAL_GATE_PASSED,
                 LOCAL_GATE_FAILED,
                 LOCAL_GATE_UNAVAILABLE,
+                LOCAL_GATE_RETRY,
             )
         )
     return tuple(checks)
@@ -141,48 +173,99 @@ def check_environ(environ: Mapping[str, str], approvals: Approvals | None) -> di
     return {**kept, **head_check_env(kept), ORCH_INTERPRETER_ENV: sys.executable}
 
 
-def cut(text: str) -> str:
+def cut(text: str, *, clipped: bool = False) -> str:
+    """text redacted and cut to its last lines; clipped says it already lost its start."""
     lines = redact_output(text).splitlines()
     kept = lines[-TAIL_LINES:]
     tail = "\n".join(kept)[-TAIL_CHARS:]
-    if len(kept) == len(lines) and len(tail) == len("\n".join(kept)):
+    if not clipped and len(kept) == len(lines) and len(tail) == len("\n".join(kept)):
         return tail
     count = len(tail.splitlines())
     return f"[pre_ready output cut to its last {count} lines]\n{tail}"
 
 
 def run(spec: CheckCommand, cwd: Path, head: str, environ: Mapping[str, str]) -> PreReadyResult:
-    """Run the check in cwd, which must be a clean checkout at head."""
+    """Run the check in cwd, which must be a clean checkout at head.
+
+    The check ends when its shell does, and the shell's exit code decides.
+    Its output goes to an unnamed file, so a process it leaves behind holds
+    nothing up. Every process that still carries the check's mark then, or
+    belongs to its process tree, is killed: also a daemon the check started
+    on purpose, such as a build server, even in a session of its own."""
     at = _git(cwd, "rev-parse", "HEAD")
     dirty = _git(cwd, "status", "--porcelain", "--untracked-files=no")
     if at is None or at != head or dirty is None or dirty:
-        return PreReadyResult("failed", f"not at head {head}", "", head)
+        return PreReadyResult("unavailable", f"checkout not at head {head}", "", head)
+    tag = secrets.token_hex(16)
     try:
-        with _head_check_cpus():
-            process = subprocess.Popen(
-                ["/bin/sh", "-c", spec.command],
-                cwd=cwd,
-                env=dict(environ),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
+        output = tempfile.TemporaryFile()
     except OSError as exc:
         return PreReadyResult("unavailable", f"could not start: {type(exc).__name__}", "", head)
-    try:
-        output, _ = process.communicate(timeout=spec.timeout_seconds)
-    except subprocess.TimeoutExpired:
-        _kill_group(process.pid)
-        output = _drain(process)
-        return PreReadyResult(
-            "failed", f"timeout after {spec.timeout_seconds}s", _decoded(output), head
-        )
-    _kill_group(process.pid)
+    with output:
+        try:
+            # A command that reopens and truncates /dev/stdout must not leave a hole.
+            fcntl.fcntl(output, fcntl.F_SETFL, fcntl.fcntl(output, fcntl.F_GETFL) | os.O_APPEND)
+            with _head_check_cpus():
+                process = subprocess.Popen(
+                    ["/bin/sh", "-c", spec.command],
+                    cwd=cwd,
+                    env={**environ, CHECK_TAG_ENV: tag},
+                    stdin=subprocess.DEVNULL,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+        except OSError as exc:
+            return PreReadyResult("unavailable", f"could not start: {type(exc).__name__}", "", head)
+        tree = Tree(process.pid, tag, scan=partial(processes, tag_env=CHECK_TAG_ENV))
+        try:
+            stopped = _stopped(process, tree, output, spec.timeout_seconds)
+        finally:
+            _kill_group(process.pid)
+            process.wait()
+            _end_leftovers(tree)
+        tail = _tail(output)
+    if stopped is not None:
+        return PreReadyResult("failed", stopped, tail, head)
     if process.returncode == 0:
-        return PreReadyResult("passed", "exit 0", _decoded(output), head)
+        return PreReadyResult("passed", "exit 0", tail, head)
     outcome = "unavailable" if process.returncode == UNAVAILABLE_EXIT else "failed"
-    return PreReadyResult(outcome, f"exit {process.returncode}", _decoded(output), head)
+    return PreReadyResult(outcome, f"exit {process.returncode}", tail, head)
+
+
+def _stopped(
+    process: subprocess.Popen[bytes], tree: Tree, output: IO[bytes], timeout_seconds: int
+) -> str | None:
+    """Wait for the shell: None once it exited, else why the check must be ended."""
+    deadline = time.monotonic() + timeout_seconds
+    look_at = 0.0
+    while True:
+        # The size is read more often than the processes: a fast writer fills gigabytes a second.
+        if time.monotonic() >= look_at:
+            tree.track_if_listable()
+            look_at = time.monotonic() + POLL_SECONDS
+        try:
+            process.wait(timeout=max(0.0, min(SIZE_POLL_SECONDS, deadline - time.monotonic())))
+            return None
+        except subprocess.TimeoutExpired:
+            pass
+        if os.fstat(output.fileno()).st_size > OUTPUT_LIMIT:
+            return f"output above {OUTPUT_LIMIT // (1024 * 1024)} MB"
+        if time.monotonic() >= deadline:
+            return f"timeout after {timeout_seconds}s"
+
+
+def _end_leftovers(tree: Tree) -> None:
+    """Kill what the check left running. It never changes the check's result."""
+    deadline = time.monotonic() + END_SECONDS
+    try:
+        while members := tree.kill_round():
+            if time.monotonic() >= deadline:
+                print(f"head check: processes {sorted(members)} still live after SIGKILL", file=sys.stderr)
+                return
+            time.sleep(0.05)
+    except ProcessesUnknown as exc:
+        print(f"head check: {exc}; its leftover processes were not looked for", file=sys.stderr)
 
 
 @contextmanager
@@ -231,38 +314,69 @@ def _settings_cleaned(worktree: Path) -> bool:
     return True
 
 
-def first_failure(
-    checks: tuple[HeadCheck, ...],
-    cwd: Path,
+def fault_reason(exc: BaseException) -> str:
+    """The class and redacted first line of what kept a check from running."""
+    line = next(iter(redact_output(str(exc)).strip().splitlines()), "")[:200]
+    return f"{type(exc).__name__}: {line}" if line else type(exc).__name__
+
+
+def first_unmet(
+    source: GhContextSource,
+    repo: str,
+    pr_base: str | None,
     head: str,
-    environ: Mapping[str, str],
+    checkout: Callable[[], AbstractContextManager[Path]],
+    approvals: Approvals | None,
     passed: Callable[[HeadCheck], None],
-) -> tuple[HeadCheck, PreReadyResult] | None:
-    for check in checks:
-        result = run(check.spec, cwd, head, environ)
-        if result.outcome == "unavailable" and check.unavailable_event is None:
-            return check, replace(result, outcome="failed")
-        if not result.passed:
-            return check, result
-        passed(check)
-    return None
-
-
-def _drain(process: subprocess.Popen[bytes]) -> bytes | None:
-    """What the killed check wrote, without waiting on a descendant that
-    left its group and still holds the pipe."""
+    left: Callable[[tuple[HeadCheck, ...]], tuple[HeadCheck, ...]],
+) -> Unmet | None:
+    """Run the head checks planned for an accepted ready that `left` leaves to run
+    (lib/pre_ready_ci.py); None when all passed or none is left. A factory.md that cannot be read or a checkout that cannot be
+    made says nothing about the change, so it leaves the checks unavailable."""
     try:
-        output, _ = process.communicate(timeout=DRAIN_SECONDS)
-    except subprocess.TimeoutExpired as exc:
-        output = exc.output
-        if process.stdout is not None:
-            process.stdout.close()
-        process.wait()
-    return output
+        planned_checks = checks_for(source, repo, pr_base)
+    except ContextUnavailable as exc:
+        reason = fault_reason(exc)
+        return Unmet(
+            "pre_ready", PreReadyResult("unavailable", reason, "", head), PRE_READY_FAILED,
+            ((PRE_READY_UNAVAILABLE, reason), (LOCAL_GATE_UNAVAILABLE, reason)),
+        )
+    checks = left(planned_checks)
+    if not checks:
+        return None
+    environ = check_environ(os.environ, approvals)
+    index, result = 0, None
+    try:
+        with checkout() as path:
+            for index, check in enumerate(checks):
+                result = run(check.spec, path, head, environ)
+                if not result.passed:
+                    break
+                passed(check)
+    except (WorktreeError, OSError) as exc:
+        if result is None or result.passed:
+            result = PreReadyResult("unavailable", fault_reason(exc), "", head)
+    if result is None or result.passed:
+        return None
+    unmet, later = checks[index], checks[index + 1:]
+    return Unmet(
+        unmet.name, result, unmet.failed_event,
+        (
+            (unmet.unavailable_event, result.reason),
+            *((check.unavailable_event, f"not run: {unmet.name} was unavailable") for check in later),
+        ),
+    )
 
 
-def _decoded(output: bytes | None) -> str:
-    return cut((output or b"").decode("utf-8", errors="replace"))
+def _tail(output: IO[bytes]) -> str:
+    """The end of the output. Its first line there may start inside a secret, so it
+    goes; only its first word when no other line follows it (progress on one line)."""
+    start = max(0, os.fstat(output.fileno()).st_size - TAIL_BYTES)
+    data = os.pread(output.fileno(), TAIL_BYTES, start)
+    if start:
+        rests = (re.split(cut_at, data, maxsplit=1)[1:] for cut_at in (rb"[\r\n]", rb"\s"))
+        data = next((rest[0] for rest in rests if rest and rest[0].strip()), b"")
+    return cut(data.decode("utf-8", errors="replace"), clipped=start > 0)
 
 
 def _kill_group(pid: int) -> None:

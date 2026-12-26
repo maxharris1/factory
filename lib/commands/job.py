@@ -40,15 +40,7 @@ from lib.handoff_check import (
     ready_at,
     turned_down,
 )
-from lib.pre_ready import (
-    ContextUnavailable,
-    HeadCheck,
-    PreReadyResult,
-    check_environ,
-    checks_for,
-    committed_checkout,
-    first_failure,
-)
+from lib.pre_ready import HeadCheck, Unmet, committed_checkout, first_unmet
 from lib.pre_ready_ci import left_to_run
 from lib.queue import (
     MAX_INVALID_HANDOFFS,
@@ -166,7 +158,7 @@ def _check_handoff(
     None when it does. A read that fails (GitHub, orch.yml) exits 1 and
     records nothing; a handoff that does not fit is submitted-invalid,
     exits 1, and the MAX_INVALID_HANDOFFS-th fails the job for T6. An
-    unavailable local_gate is recorded and the job is done (#1464)."""
+    head check that could not run is recorded and the job is done (#1464)."""
     if args.handoff is None:
         return None
     try:
@@ -191,23 +183,24 @@ def _check_handoff(
             failed = _head_check_failure(queue, args, proof, config, expected, read)
             if failed is None:
                 return None
-            check, checked = failed
+            checked = failed.result
             if checked.outcome == "unavailable":
-                retry_locked(
-                    lambda: queue.record_head_check(
-                        args.job_id, event=check.unavailable_event, comment_id=args.handoff,
-                        head=checked.head, reason=checked.reason, proof=proof,
+                for missed, why in failed.unavailable:
+                    retry_locked(
+                        lambda missed=missed, why=why: queue.record_head_check(
+                            args.job_id, event=missed, comment_id=args.handoff,
+                            head=checked.head, reason=why, proof=proof,
+                        )
                     )
-                )
                 print(
-                    f"{prog}: {check.name} unavailable {args.handoff}: {checked.reason}; "
+                    f"{prog}: {failed.name} unavailable {args.handoff}: {checked.reason}; "
                     "the ticket waits for a device that can run it",
                     file=sys.stderr,
                 )
                 if checked.tail:
                     print(checked.tail, file=sys.stderr)
                 return None
-            found, event = [f"{check.name} failed: {checked.reason}"], check.failed_event
+            found, event = [f"{failed.name} failed: {checked.reason}"], failed.failed_event
         count, job = retry_locked(
             lambda: queue.record_invalid_handoff(
                 args.job_id,
@@ -221,7 +214,7 @@ def _check_handoff(
     except ClaimProofError as exc:
         print(f"{prog}: {exc}", file=sys.stderr)
         return 2
-    except (ReadError, ContextUnavailable, ValueError, sqlite3.Error, OSError) as exc:
+    except (ReadError, ValueError, sqlite3.Error, OSError) as exc:
         print(f"{prog}: {' '.join(str(exc).split()) or type(exc).__name__}", file=sys.stderr)
         return 1
     print(f"{prog}: submitted-invalid {args.handoff}: {'; '.join(found)}", file=sys.stderr)
@@ -248,7 +241,7 @@ def _head_check_failure(
     config: OrchConfig,
     expected: Expected,
     read: Read,
-) -> tuple[HeadCheck, PreReadyResult] | None:
+) -> Unmet | None:
     """#503, #1463: a fitting ready runs the base factory.md's head checks in
     a throwaway checkout of the ready's head made from the job's worktree,
     recording each pass. A check required CI already proved there is recorded
@@ -261,26 +254,24 @@ def _head_check_failure(
         retry_locked(
             lambda: queue.record_head_check(
                 args.job_id, event=check.passed_event, comment_id=args.handoff,
-                head=ready.head, reason=reason, proof=proof,
+                head=ready.head, reason=reason, command=check.spec.command, proof=proof,
             )
         )
 
-    checks = left_to_run(
-        checks_for(waiter.GhContextSource(config), expected.repo, ready.base),
-        expected.repo, ready, read, passed,
-        lambda line: print(f"orch job done: {line}", file=sys.stderr),
-    )
-    if not checks:
-        return None
     made = os.environ.get("ORCH_JOB_WORKTREE")
-    with committed_checkout(Path(made or os.getcwd()), ready.head, factory_made=bool(made)) as checkout:
-        return first_failure(
-            checks,
-            checkout,
-            ready.head,
-            check_environ(os.environ, approvals(config)),
-            passed,
-        )
+    return first_unmet(
+        waiter.GhContextSource(config),
+        expected.repo,
+        ready.base,
+        ready.head,
+        lambda: committed_checkout(Path(made or os.getcwd()), ready.head, factory_made=bool(made)),
+        approvals(config),
+        passed,
+        lambda checks: left_to_run(
+            checks, expected.repo, ready, read, passed,
+            lambda line: print(f"orch job done: {line}", file=sys.stderr),
+        ),
+    )
 
 
 def _job_cancel(argv: list[str]) -> int:

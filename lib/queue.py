@@ -30,13 +30,14 @@ back, so callers pass the connection the row came from.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
 import threading
 import uuid
 import weakref
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -160,25 +161,57 @@ _TICKET_STATE_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
 SUBMITTED_INVALID = "submitted-invalid"
 PRE_READY_FAILED = "pre-ready-failed"
 PRE_READY_PASSED = "pre-ready-passed"
+PRE_READY_UNAVAILABLE = "pre-ready-unavailable"
+PRE_READY_RETRY = "pre-ready-retry"
 LOCAL_GATE_FAILED = "local-gate-failed"
 LOCAL_GATE_PASSED = "local-gate-passed"
 LOCAL_GATE_UNAVAILABLE = "local-gate-unavailable"
 LOCAL_GATE_RETRY = "local-gate-retry"
+# One head check's events, in this order: passed, failed, unavailable, retry.
+PRE_READY_EVENTS = (PRE_READY_PASSED, PRE_READY_FAILED, PRE_READY_UNAVAILABLE, PRE_READY_RETRY)
 LOCAL_GATE_EVENTS = (LOCAL_GATE_PASSED, LOCAL_GATE_FAILED, LOCAL_GATE_UNAVAILABLE, LOCAL_GATE_RETRY)
 CHECK_FAILED_EVENTS = (PRE_READY_FAILED, LOCAL_GATE_FAILED)
 CHECK_PASSED_EVENTS = (PRE_READY_PASSED, LOCAL_GATE_PASSED)
+CHECK_UNAVAILABLE_EVENTS = (PRE_READY_UNAVAILABLE, LOCAL_GATE_UNAVAILABLE)
+# Seconds before the next try, by the number of tries that could not run; the last repeats.
+CHECK_RETRY_DELAYS = (30, 60, 120, 300, 600)
+CHECK_MISSES_TO_TELL = 6
 INVALID_HANDOFF_EVENTS = (SUBMITTED_INVALID, *CHECK_FAILED_EVENTS)
-_PASSED_DETAIL = re.compile(r"handoff [^:]+: at ([0-9a-f]{40})(?:: .*)?")
+_PASSED_DETAIL = re.compile(r"handoff [^:]+: at ([0-9a-f]{40})(?: by [0-9a-f]{12})?(?:: .*)?", re.S)
 MAX_INVALID_HANDOFFS = 3
 
 
-def passed_detail(comment_id: str, head: str) -> str:
-    return f"handoff {comment_id}: at {head}"
+def passed_detail(comment_id: str, head: str, command: str | None = None) -> str:
+    """`by` names the command that ran, so a pass counts for another ready only
+    while factory.md still has that command."""
+    by = "" if command is None else f" by {hashlib.sha256(command.encode()).hexdigest()[:12]}"
+    return f"handoff {comment_id}: at {head}{by}"
 
 
-def passed_head(detail: object) -> str | None:
+def check_misses(tries: Sequence[tuple[str, float]], unavailable: str, retried: str, now: float) -> int:
+    """How many of one check's tries, as (event, recorded_at) in order, could not
+    run. A retry with no result after it broke off: the next retry shows it, or
+    the longest delay, which the waiter leaves it before it tries again."""
+    count = 0
+    for index, (event, at) in enumerate(tries):
+        if event == unavailable:
+            count += 1
+        elif event == retried:
+            count += (
+                tries[index + 1][0] == retried if index + 1 < len(tries)
+                else now - at >= CHECK_RETRY_DELAYS[-1]
+            )
+    return count
+
+
+def check_head(detail: object) -> str | None:
+    """The head a head check's event is for, None for a refused hand-off, which names none."""
     match = _PASSED_DETAIL.fullmatch(detail) if isinstance(detail, str) else None
     return match.group(1) if match else None
+
+
+# Of a pass, whatever its reason: required CI may have proved the head instead of a run.
+passed_head = check_head
 
 
 class QueueError(ValueError):
@@ -792,9 +825,10 @@ class SQLiteJobQueue:
         comment_id: str,
         head: str,
         reason: str | None = None,
+        command: str | None = None,
         proof: Proof | None = None,
     ) -> None:
-        detail = passed_detail(comment_id, head) + ("" if reason is None else f": {reason}")
+        detail = passed_detail(comment_id, head, command) + ("" if reason is None else f": {reason}")
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             require_proof(connection, job_id, proof)
@@ -812,7 +846,13 @@ class SQLiteJobQueue:
             connection.commit()
 
     def reserve_gate_retry(
-        self, job_id: str, *, comment_id: str, head: str, expected_newest_event_id: int
+        self,
+        job_id: str,
+        *,
+        comment_id: str,
+        head: str,
+        expected_newest_event_id: int,
+        events: tuple[str, str, str, str] = LOCAL_GATE_EVENTS,
     ) -> bool:
         prefix = f"handoff {comment_id}:"
         with self._connect() as connection:
@@ -822,10 +862,10 @@ class SQLiteJobQueue:
                 f"""
                 SELECT MAX(events.id) FROM job_events AS events
                 JOIN jobs ON lower(jobs.repo) = events.repo AND jobs.ticket_id = events.ticket_id
-                WHERE jobs.id = ? AND events.event IN ({", ".join("?" * len(LOCAL_GATE_EVENTS))})
+                WHERE jobs.id = ? AND events.event IN ({", ".join("?" * len(events))})
                   AND substr(events.detail, 1, ?) = ?
                 """,
-                (job_id, *LOCAL_GATE_EVENTS, len(prefix), prefix),
+                (job_id, *events, len(prefix), prefix),
             ).fetchone()[0]
             if newest != expected_newest_event_id:
                 connection.rollback()
@@ -838,7 +878,7 @@ class SQLiteJobQueue:
                 SELECT id, lower(repo), ticket_id, action, recipient, ?, ?, ?
                 FROM jobs WHERE id = ?
                 """,
-                (LOCAL_GATE_RETRY, f"{prefix} at {head}", self.now(), job_id),
+                (events[-1], f"{prefix} at {head}", self.now(), job_id),
             )
             connection.commit()
         return True
