@@ -902,7 +902,8 @@ def test_label_only_and_no_ci_base_repairs_keep_rollup_reads(tmp_path: Path, cas
         pull.labels.append("main-fix")
     else:
         feed_main_fix(board, tmp_path, "12", repo=REPO)
-        factory = factory.replace("skills: []\n", "skills: []\nci:\n  branches: [release]\n")
+        gate = "  local_gate: {command: make gate, timeout_seconds: 60}\n"
+        factory = factory.replace("skills: []\n", "skills: []\nci:\n  branches: [release]\n" + gate)
     github = GitHub(pull, factory=factory)
     poller = Poller(github, "12", fed_pulls=FedPulls(board.queue.path))
     poller.cycle()

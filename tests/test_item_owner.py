@@ -2258,3 +2258,19 @@ def test_pass_wake_falls_back_to_ticket_url_when_cause_comment_link_absent(tmp_p
             ).fetchone()
         assert row is not None
         assert json.loads(row["detail"])["link"] == expected_link
+
+
+def test_apply_pass_on_a_flag_leaves_an_unset_workflow_state_unset(tmp_path: Path) -> None:
+    db, _ = _init_db(tmp_path)
+    with _connect(db) as connection:
+        _seed_ticket(connection, "140", state=None)
+        attention.raise_flag(connection, (REPO, "140", "ship-failed"), "failed ship", NOW - 40)
+        _record_flag(connection, "140", "ship-failed", owner="approver", request_id="r-140")
+
+    outcome = item_owner.apply_pass(
+        db, _pass_request("pass-req-140", "140", subject="flag:ship-failed"), approver="maxharris1", now=NOW
+    )
+
+    assert outcome.result == "applied"
+    (job,) = _pass_jobs(db)
+    assert json.loads(job["detail"])["state"] is None

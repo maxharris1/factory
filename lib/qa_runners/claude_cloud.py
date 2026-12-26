@@ -1081,6 +1081,15 @@ def _first_account(reply: Mapping[str, object], account_count: int) -> bool:
     return reply.get("first_account", account_count == 1) is True
 
 
+def _missing_base(prefix: str, stdout: str, stderr: str, base_ref: str) -> LaunchFailed | None:
+    """The tagged failure when git's output says the base branch is not on the remote."""
+    combined = "\n".join(part for part in (stderr, stdout) if part)
+    if not _is_missing_remote_ref(combined, f"refs/heads/{base_ref}"):
+        return None
+    missing = LaunchFailed(f"{prefix}: {_sanitize_error_text(combined)}")
+    return _project_setup(_attributed(missing, LaunchFailureClass.CHECKOUT), ProjectSetupFailure.BASE_MISSING)
+
+
 def _helper_git_error(label: str, reply: Mapping[str, object]) -> Exception:
     return _git_failure(
         f"git {_reply_text(reply, 'subcommand')} failed on {label}",
@@ -1211,6 +1220,16 @@ class _RemoteHelper:
             return proc, reply
         failure = _HELPER_FAILURES.get(kind, _helper_refused) if isinstance(kind, str) else _helper_refused
         with keeping_uncertain(sent_before and kind not in _AFTER_PRIOR_CHECK):
+            if (
+                kind == "git_error"
+                and isinstance(request, LaunchRequest)
+                and _reply_text(reply, "subcommand") == "fetch"
+                and (missing := _missing_base(
+                    f"git fetch failed on {self.target.label}",
+                    _reply_text(reply, "stdout"), _reply_text(reply, "stderr"), request.base_ref,
+                )) is not None
+            ):
+                raise missing
             raise failure(self.target.label, reply)
 
 
@@ -1518,13 +1537,12 @@ class ClaudeCloudRunner:
                 branch_ref = f"refs/heads/{lane.base_ref}"
                 branch_proc = self._git("fetch", "origin", f"+{branch_ref}:{temp_ref}", cwd=repo_cache)
                 if branch_proc.returncode != 0:
-                    combined = "\n".join(part for part in (branch_proc.stderr, branch_proc.stdout) if part)
-                    if not _is_missing_remote_ref(combined, branch_ref):
-                        self._raise_git_failure("fetch", branch_proc)
-                    missing = LaunchFailed(f"git fetch failed: {_sanitize_error_text(combined)}")
-                    raise _project_setup(
-                        _attributed(missing, LaunchFailureClass.CHECKOUT), ProjectSetupFailure.BASE_MISSING
+                    missing = _missing_base(
+                        "git fetch failed", branch_proc.stdout or "", branch_proc.stderr or "", lane.base_ref
                     )
+                    if missing is None:
+                        self._raise_git_failure("fetch", branch_proc)
+                    raise missing
                 is_branch = True
             try:
                 for ref, sha in zip(commit_refs, lane.commits):

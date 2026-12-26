@@ -18,6 +18,8 @@ from lib.dispatch.constants import (
     APPROVE_REJECTION_NOTES,
     GROK_WAKE_REASONS,
     GROK_WAKE_SKIP,
+    LOCAL_GATE_UNFIXED,
+    LOCAL_GATE_WAITING,
     MAIN_FIX_PROOF_UNAVAILABLE,
     ORCHESTRATOR,
     ORCHESTRATOR_COMMAND_KINDS,
@@ -49,8 +51,13 @@ from lib.feeder_gates import MAIN_FIX_LABEL, parse_gate_lines
 from lib.grok_delivery import GrokDeliveryError, PullDriverDelivery, wake_body
 from lib.handoff import HandoffError, parse_comment
 from lib.max_actions import wait_facts, wait_of
+from lib.pre_ready import planned
 from lib.queue import (
+    HARNESS_ACTIONS,
+    LOCAL_GATE_EVENTS,
+    LOCAL_GATE_FAILED,
     LOCAL_GATE_PASSED,
+    LOCAL_GATE_UNAVAILABLE,
     PRE_READY_FAILED,
     PRE_READY_PASSED,
     STOPPED_BY_APPROVER,
@@ -59,6 +66,7 @@ from lib.queue import (
     QueueError,
     cancel_active_stuck_job,
     job_from_row,
+    passed_detail,
     passed_head,
     stuck_wake_suppressed,
 )
@@ -277,25 +285,40 @@ class DetailMixin:
                 )
         self._backstop_undelivered_critical_wakes()
 
-    def _backstop_undelivered_critical_wakes(self) -> None:
-        """Raise needs_attention if any critical driver wake stays undelivered
-        (queued past driver_wake_seconds) due to webhook/429/network outages."""
+    def _undelivered_critical_wakes(self, connection: sqlite3.Connection) -> list[sqlite3.Row]:
         cutoff = self.queue.now() - self.job_states.driver_wake_seconds
         actions = sorted(CRITICAL_WAKE_ACTIONS)
         marks = ", ".join("?" for _ in actions)
+        return connection.execute(
+            f"""
+            SELECT id, repo, ticket_id, action, created_at
+            FROM jobs
+            WHERE recipient = 'grok' AND state = 'queued'
+              AND action IN ({marks}) AND created_at <= ?
+            ORDER BY created_at, id
+            """,
+            (*actions, cutoff),
+        ).fetchall()
+
+    def _flag_names_undelivered_wake(self, connection: sqlite3.Connection, repo: str, ticket_id: str) -> bool:
+        flag = connection.execute(
+            "SELECT detail FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+            (repo.lower(), ticket_id, DRIVER_WAKE_UNANSWERED),
+        ).fetchone()
+        return flag is not None and any(
+            str(row["repo"]).lower() == repo.lower()
+            and str(row["ticket_id"]) == ticket_id
+            and str(flag["detail"]).startswith(_undelivered_wake(row))
+            for row in self._undelivered_critical_wakes(connection)
+        )
+
+    def _backstop_undelivered_critical_wakes(self) -> None:
+        """Raise needs_attention if any critical driver wake stays undelivered
+        (queued past driver_wake_seconds) due to webhook/429/network outages."""
         try:
             with self._connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
-                rows = connection.execute(
-                    f"""
-                    SELECT id, repo, ticket_id, action, created_at
-                    FROM jobs
-                    WHERE recipient = 'grok' AND state = 'queued'
-                      AND action IN ({marks}) AND created_at <= ?
-                    ORDER BY created_at, id
-                    """,
-                    (*actions, cutoff),
-                ).fetchall()
+                rows = self._undelivered_critical_wakes(connection)
                 now = self.queue.now()
                 for row in rows:
                     minutes = int((now - float(row["created_at"])) // 60)
@@ -304,7 +327,7 @@ class DetailMixin:
                         str(row["repo"]),
                         str(row["ticket_id"]),
                         DRIVER_WAKE_UNANSWERED,
-                        f"{row['action']} wake {row['id']} undelivered for {minutes} min",
+                        f"{_undelivered_wake(row)} for {minutes} min",
                     )
                 connection.commit()
         except Exception as exc:
@@ -315,9 +338,10 @@ class DetailMixin:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if question_id is None:
-                self.clear_attention(
-                    repo, ticket_id, DRIVER_WAKE_UNANSWERED, connection=connection
-                )
+                if not self._flag_names_undelivered_wake(connection, repo, ticket_id):
+                    self.clear_attention(
+                        repo, ticket_id, DRIVER_WAKE_UNANSWERED, connection=connection
+                    )
                 connection.commit()
                 return
             head = ticket.current_head or "-"
@@ -1225,6 +1249,107 @@ class DetailMixin:
             ).fetchall()
         return any(_matching_head(str(row["head"] or ""), head) is None for row in fixes)
 
+    def _local_gate_missing(self, ticket: TrackedTicket, head: str) -> bool:
+        """Whether ci.local_gate applies to this PR and has no pass at exactly head."""
+        if not any(check.name == "local_gate" for check in planned(ticket.factory, ticket.pr_base)):
+            return False
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT detail FROM job_events WHERE repo = ? AND ticket_id = ? AND event = ?",
+                (ticket.repo.lower(), ticket.ticket_id, LOCAL_GATE_PASSED),
+            ).fetchall()
+        return all(passed_head(row["detail"]) != head for row in rows)
+
+    def _local_gate_failure(self, ticket: TrackedTicket, head: str) -> str | None:
+        """The reason of the newest gate result at head, when that result is a failure."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT event, detail FROM job_events WHERE repo = ? AND ticket_id = ? "
+                "AND event IN (?, ?) ORDER BY id DESC",
+                (ticket.repo.lower(), ticket.ticket_id, LOCAL_GATE_FAILED, LOCAL_GATE_UNAVAILABLE),
+            ).fetchall()
+        for row in rows:
+            _handoff, _, result = str(row["detail"]).partition(": ")
+            at, _, reason = result.partition(": ")
+            if at == f"at {head}":
+                return reason if row["event"] == LOCAL_GATE_FAILED else None
+        return None
+
+    def _wait_for_local_gate(
+        self, ticket: TrackedTicket, comment_id: str, head: str, failure: str | None = None
+    ) -> None:
+        """Record the wait, whose clock runs while the head and reason stay. With
+        failure, _watch_ci_stale shows it at once and no waiter runs the gate again."""
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO ci_waits
+                    (repo, ticket_id, comment_id, head, reason, checks, since, next_round)
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+                ON CONFLICT (repo, ticket_id) DO UPDATE SET
+                    comment_id = excluded.comment_id, head = excluded.head,
+                    reason = excluded.reason, checks = excluded.checks, next_round = NULL,
+                    since = CASE WHEN ci_waits.head = excluded.head AND ci_waits.reason = excluded.reason
+                                 THEN ci_waits.since ELSE excluded.since END
+                """,
+                (
+                    ticket.repo.lower(), ticket.ticket_id, comment_id, head,
+                    LOCAL_GATE_WAITING if failure is None else LOCAL_GATE_UNFIXED,
+                    json.dumps([failure or "gate unavailable"]), self.queue.now(),
+                ),
+            )
+
+    def _end_local_gate_wait(self, connection: sqlite3.Connection, key: tuple[str, str]) -> None:
+        connection.execute(
+            "DELETE FROM ci_waits WHERE repo = ? AND ticket_id = ? AND reason IN (?, ?)",
+            (*key, LOCAL_GATE_WAITING, LOCAL_GATE_UNFIXED),
+        )
+
+    def _may_fix_local_gate(
+        self, ticket: TrackedTicket, comment_id: str, head: str, failure: str
+    ) -> bool:
+        """A held PR never becomes an automatic edit: its failure is shown
+        instead. An unread hold waits."""
+        if ticket.factory.hold_applies and self.holds.decision(ticket, head).unread is not None:
+            return False
+        if self.holds.in_play(ticket, head):
+            self._wait_for_local_gate(ticket, comment_id, head, failure)
+            return False
+        return True
+
+    def _ask_local_gate(self, ticket: TrackedTicket, comment_id: str, head: str) -> bool:
+        """Have a waiter run the gate at head (Waiter._retry_waiting_gates), asking
+        once per comment and head. The event sits on the job that posted the comment,
+        else the ticket's newest finished one. False when no job can carry it."""
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        prefix = f"handoff {comment_id}:"
+        with self._connect() as connection:
+            job = connection.execute(
+                f"""
+                SELECT id FROM jobs
+                WHERE lower(repo) = ? AND ticket_id = ? AND state NOT IN ('queued', 'running')
+                  AND action IN ({", ".join("?" * len(HARNESS_ACTIONS))})
+                ORDER BY handoff_comment_id IS ? DESC, created_at DESC, rowid DESC LIMIT 1
+                """,
+                (*key, *HARNESS_ACTIONS, comment_id),
+            ).fetchone()
+            if job is None:
+                return False
+            newest = connection.execute(
+                f"""
+                SELECT detail FROM job_events WHERE repo = ? AND ticket_id = ?
+                  AND event IN ({", ".join("?" * len(LOCAL_GATE_EVENTS))}) AND substr(detail, 1, ?) = ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (*key, *LOCAL_GATE_EVENTS, len(prefix), prefix),
+            ).fetchone()
+        if newest is None or not str(newest["detail"]).startswith(passed_detail(comment_id, head)):
+            self.queue.record_head_check(
+                job["id"], event=LOCAL_GATE_UNAVAILABLE, comment_id=comment_id, head=head,
+                reason="no gate result at this head",
+            )
+        return True
+
     def _answers(self, ticket: TrackedTicket) -> list[dict[str, str | None]]:
         answers: list[dict[str, str | None]] = []
         for comment in ticket.comments:
@@ -1414,6 +1539,10 @@ _VERDICT_AUTHOR_REJECTIONS = frozenset(
 
 
 _GH_PULL_URL = re.compile(r"^(https://[^/]+)/([^/]+/[^/]+)/pull/[1-9][0-9]*(?:[/?#].*)?$")
+
+
+def _undelivered_wake(row: sqlite3.Row) -> str:
+    return f"{row['action']} wake {row['id']} undelivered"
 
 
 def _source_issue_url(ticket: TrackedTicket) -> str | None:

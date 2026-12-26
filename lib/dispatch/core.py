@@ -95,6 +95,7 @@ from lib.dispatch.types import (
     HoldCarry,
     MovedHeadProbe,
     PoolRunner,
+    PrDiff,
     QaDiff,
     QaTargets,
     RebaseClassifier,
@@ -177,6 +178,7 @@ class DispatcherBase:
         wait_briefs: bool = False,
         security_scans: bool = False,
         change_classifications: bool = False,
+        pr_diff: PrDiff | None = None,
         policy_roots: Mapping[str, Path] | None = None,
         knowledge: Callable[[TrackedTicket], KnowledgeSources | None] | None = None,
     ):
@@ -220,6 +222,9 @@ class DispatcherBase:
         self.wait_briefs = wait_briefs
         self.security_scans = security_scans
         self.change_classifications = change_classifications
+        self.pr_diff = pr_diff
+        self._pr_diffs: dict[tuple[str, str], str] = {}
+        self._pr_diff_retry_at: dict[tuple[str, str], float] = {}
         self.policy_roots = {repo.lower(): path for repo, path in (policy_roots or {}).items()}
         self.knowledge = knowledge
         self.approvals = approvals if approvals is not None else Approvals()
@@ -250,9 +255,12 @@ class DispatcherBase:
         self._source_errors: dict[tuple[str, str], str] = {}
         # #105: the source's uncached read, for a ready naming a newer head.
         self._fresh_reader: Callable[[TicketRef], TrackedTicket | None] | None = None
+        self._stop_reader: Callable[[TrackedTicket], TrackedTicket] | None = None
         # Repos (lowercased) that merged a PR this poll: one merge each (#130).
         self._merged_repos: set[str] = set()
         self._queue_waits: dict[tuple[str, str], str] = {}
+        # PR heads whose merge base was no longer the base branch's tip.
+        self._stale_heads: dict[tuple[str, str], str] = {}
         self._eligible_at: dict[str, tuple[str, float]] = {}
         self._logged_queue_waits: dict[tuple[str, str], tuple[str | None, set[str]]] = {}
         # #219: repos (lowercased) with a ticket that entered merged this

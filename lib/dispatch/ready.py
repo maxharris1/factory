@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING
 
-from lib import job_detail
+from lib import job_detail, merge_queue_status
 from lib.dispatch.bookkeeping import bookkeeping_write
 from lib.dispatch.ci_recovery import (
     INACTIVE_CI_STATES,
@@ -41,6 +41,7 @@ from lib.dispatch.constants import (
     CI_WAIT_REASONS,
     FIX_REPLAY_STATES,
     HARNESS_WORK,
+    LOCAL_GATE_UNFIXED,
     LOCAL_GATE_WAITING,
     MAIN_FIX_PROOF_READ_ERROR_TRIGGER,
     MAIN_FIX_PROOF_UNAVAILABLE,
@@ -113,6 +114,8 @@ from lib.queue import (
     _has_table,
     _job,
     cancel_queued,
+    passed_detail,
+    passed_head,
 )
 from lib.update_check import RebaseScope, RetargetDelta, UpdateScope
 
@@ -363,7 +366,7 @@ class ReadyMixin:
             return False, "ready-waiting-max-qa"
         if state in ("fixing", "awaiting-ok") and self._held_approve_covers(ticket, head):
             return True, "held-ci-fix-ready"
-        gate = self._local_gate_hold(ticket, comment.id)
+        gate = self._local_gate_hold(ticket, comment.id, head)
         if gate is not None and self._superseded_by_later_ready(ticket, comment):
             return True, "ready-superseded-by-ready"
         if gate is not None and gate[0] == LOCAL_GATE_UNAVAILABLE:
@@ -509,11 +512,15 @@ class ReadyMixin:
             if later.id in handled
         )
 
-    def _local_gate_hold(self, ticket: TrackedTicket, comment_id: str) -> tuple[str, str] | None:
-        """#1464: None once the gate passed at this ready, since a pass is never undone."""
+    def _local_gate_hold(
+        self, ticket: TrackedTicket, comment_id: str, head: str
+    ) -> tuple[str, str] | None:
+        """#1464: None once the gate passed at this ready's head, since a pass is never undone.
+        With no result there a waiter is asked to run it. A ready on a ticket with no job
+        to ask through goes on to review: the merge queue asks through that job."""
         if not any(check.name == "local_gate" for check in planned(ticket.factory, ticket.pr_base)):
             return None
-        prefix = f"handoff {comment_id}:"
+        prefix = passed_detail(comment_id, head)
         with self._connect() as connection:
             rows = connection.execute(
                 """
@@ -527,8 +534,11 @@ class ReadyMixin:
                     LOCAL_GATE_UNAVAILABLE, len(prefix), prefix,
                 ),
             ).fetchall()
-        if not rows or any(row["event"] == LOCAL_GATE_PASSED for row in rows):
+        if any(row["event"] == LOCAL_GATE_PASSED and passed_head(row["detail"]) == head for row in rows):
             return None
+        if not rows:
+            asked = self._ask_local_gate(ticket, comment_id, head)
+            return (LOCAL_GATE_UNAVAILABLE, "no gate result at this head") if asked else None
         return str(rows[-1]["event"]), str(rows[-1]["detail"]).split(": ", 2)[-1]
 
     def _ci_fix_finished(self, dedupe_key: str, comment: Comment) -> bool:
@@ -583,10 +593,7 @@ class ReadyMixin:
                     (*key, comment.id),
                 )
                 if outcome in READY_TAKEOVERS:
-                    connection.execute(
-                        "DELETE FROM ci_waits WHERE repo = ? AND ticket_id = ? AND reason = ?",
-                        (*key, LOCAL_GATE_WAITING),
-                    )
+                    self._end_local_gate_wait(connection, key)
                 return
             head = current or reported_head
             result = ticket.ci.get(head) or ticket.ci.get(reported_head)
@@ -680,11 +687,16 @@ class ReadyMixin:
             want_row = (head, since)
         want_flag = None
         if want_row is not None and now - want_row[1] >= CI_SILENT_SECONDS:
-            where = (
-                f"on CI base {ticket.pr_base}"
-                if ticket.factory.ci_branches is not None
-                else f"on base {ticket.pr_base} (factory.md sets no ci.branches)"
-            )
+            branches = ticket.factory.ci_branches
+            if branches is None:
+                where = f"on base {ticket.pr_base} (factory.md sets no ci.branches)"
+            elif ticket.pr_base in branches:
+                where = f"on CI base {ticket.pr_base}"
+            else:
+                where = (
+                    f"on base_branch {ticket.pr_base}, which factory.md ci.branches does not list: "
+                    "list it, or set ci.local_gate if CI never runs there"
+                )
             want_flag = (
                 f"no check run or status on {head[:12]} after "
                 f"{CI_SILENT_SECONDS / 60:.0f} minutes {where}"
@@ -962,10 +974,15 @@ class ReadyMixin:
             if stuck is not None:
                 return "ci-red-3" if stuck["stuck_reason"] == "ci-red-3" else None
             wait = connection.execute(
-                "SELECT reason FROM ci_waits WHERE repo = ? AND ticket_id = ?", key
+                "SELECT reason, head FROM ci_waits WHERE repo = ? AND ticket_id = ?", key
             ).fetchone()
-            if wait is not None and wait["reason"] in (CI_INFRA_WAIT, CI_BASE_RED):
+            if wait is not None and (
+                wait["reason"] in (CI_INFRA_WAIT, CI_BASE_RED)
+                or wait["reason"] in (LOCAL_GATE_WAITING, LOCAL_GATE_UNFIXED) and wait["head"] == head
+            ):
                 return str(wait["reason"])
+            if (blocked := merge_queue_status.blocked_ci(connection, key, head)) is not None:
+                return blocked[0]
             if result is None or result.status != "failure":
                 return None
             held = connection.execute(
@@ -1008,6 +1025,7 @@ class ReadyMixin:
         ticket = self._polled.get(key, ticket)
         state = self._ci_stale_state(ticket)
         head = ticket.current_head or "-"
+        failure = self._local_gate_failure(ticket, head) if state == LOCAL_GATE_UNFIXED else None
         now = self.queue.now()
         with self._connect() as connection:
             if state is None:
@@ -1034,11 +1052,17 @@ class ReadyMixin:
                     "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
                     (*key, CI_STALE_REASON),
                 )
+                if failure is None:
+                    return
+            waited = 0.0 if prior is None else now - float(prior["since"])
+            if failure is not None:
+                text = f"ci.local_gate failed at {head[:12]}: {failure}"
+            elif waited < CI_STALE_SECONDS:
                 return
-            waited = now - float(prior["since"])
-            if waited < CI_STALE_SECONDS:
-                return
-            text = f"CI {state} on {head[:12]} for {waited / 3600:.1f} hours with no progress"
+            else:
+                text = f"CI {state} on {head[:12]} for {waited / 3600:.1f} hours with no progress"
+                if (blocked := merge_queue_status.blocked_ci(connection, key, ticket.current_head)) is not None:
+                    text += f": {blocked[1]}"
             self._flag_attention_once(connection, ticket.repo, ticket.ticket_id, CI_STALE_REASON, text)
         source = self._latest_trusted_comment(ticket)
         self.wake_grok_once(

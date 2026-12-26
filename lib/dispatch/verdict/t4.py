@@ -5,7 +5,7 @@ from collections.abc import Mapping
 
 from lib import job_detail
 from lib.approve_rule import ApproveRefusal, approve_refusal
-from lib.dispatch.constants import APPROVE_ROUND_STATES, MERGED_BEFORE_HANDOFF
+from lib.dispatch.constants import APPROVE_ROUND_STATES, LOCAL_GATE_WAITING, MERGED_BEFORE_HANDOFF
 from lib.dispatch.helpers import (
     _base_update_key,
     _comment_link,
@@ -31,6 +31,7 @@ from lib.dispatch.types import (
     AlreadyMergedShip,
     CIResult,
     Comment,
+    FailedCheck,
     Registration,
     RetryableShipError,
     RetryableStateError,
@@ -338,6 +339,45 @@ class T4Mixin:
                         )
         return None
 
+    def _approve_local_gate(
+        self, ticket: TrackedTicket, comment: Comment, head: str, *, accepted_ready: bool = False,
+    ) -> tuple[bool, str] | None:
+        """None once ci.local_gate passed at head or does not apply. Without a result a
+        waiter runs it; a failure becomes one fix, or on a held PR is shown."""
+        if not self._local_gate_missing(ticket, head):
+            with self._connect() as connection:
+                self._end_local_gate_wait(connection, (ticket.repo.lower(), ticket.ticket_id))
+            return None
+        failure = self._local_gate_failure(ticket, head)
+        if failure is None:
+            self._ask_local_gate(ticket, comment.id, head)
+            self._wait_for_local_gate(ticket, comment.id, head)
+            return False, LOCAL_GATE_WAITING
+        if not self._may_fix_local_gate(ticket, comment.id, head, failure):
+            return False, "approve-local-gate-failed"
+        _status, count = self._record_ci_result(ticket, head, "failure")
+        if self._mark_stuck_on_third_red(ticket, comment, head, count, accepted_ready=accepted_ready):
+            return True, "stuck-ci-red-3"
+        generation = self._generation(ticket.repo, ticket.ticket_id)
+        self._queue_ci_fix(
+            ticket,
+            comment,
+            head,
+            CIResult(
+                "failure",
+                log=f"ci.local_gate failed at {head}: {failure}",
+                failed=(FailedCheck("local_gate", cause="code"),),
+            ),
+            self._review_context(ticket)[1],
+            generation,
+            dedupe_key=self._ci_fix_dedupe_key(ticket, head, generation),
+            accepted_ready=accepted_ready,
+        )
+        with self._connect() as connection:
+            self._end_local_gate_wait(connection, (ticket.repo.lower(), ticket.ticket_id))
+        self._set_workflow_state(ticket, "fixing")
+        return True, "approve-ci-red-fix"
+
     def _ship_approval(
         self,
         ticket: TrackedTicket,
@@ -359,6 +399,11 @@ class T4Mixin:
             return False, "approve-pre-ready-unmet"
         if ship == "handoff" and _stack_wait(ticket, current_head) is not None:
             return False, "stacked-handoff-waits"
+        if ticket.factory.finish_line != "merge" and not ship.startswith("after:"):
+            # The merge queue and an approver's ok ask for the gate themselves.
+            gated = self._approve_local_gate(ticket, comment, current_head, accepted_ready=accepted_ready)
+            if gated is not None:
+                return gated
         gated = self._approve_qa(ticket, comment, current_head, reported_round, accepted_ready=accepted_ready)
         if gated is not None:
             return gated
@@ -374,6 +419,8 @@ class T4Mixin:
             if accepted_ready:
                 self._capture_upkeep(connection, ticket, current_head, merged=False)
             connection.commit()
+        watch = ticket.factory.finish_line == "merge"
+        owner_drafted = watch and ship == "handoff" and self._owner_drafted(ticket)
         intent_status, replay = self.ship.prepare_intent(
             ticket,
             comment.id,
@@ -391,7 +438,6 @@ class T4Mixin:
                 intent,
             )
         assert intent_status == "pending"
-        watch = ticket.factory.finish_line == "merge"
         if ship == "merge":
             actions = self._review_actions(ticket)
             if actions.is_merged(ticket, current_head):
@@ -407,6 +453,8 @@ class T4Mixin:
             self._wake_done(ticket, comment, "merged")
             return True, "merged"
         if ship == "handoff":
+            if owner_drafted:
+                return self._enter_merge_queue(ticket, comment, current_head)
             try:
                 note = self._review_actions(ticket).handoff(ticket, current_head)
             except AlreadyMergedShip:

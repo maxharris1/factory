@@ -367,3 +367,108 @@ def test_drain_child_uses_the_pollers_overlay_choice(tmp_path, monkeypatch, caps
 
     assert [call[0] for call in send.calls] == [endpoint]
     assert security_scan.has_pending(db) is False
+
+
+SHELL_DIFF = (
+    "diff --git a/lib/x.py b/lib/x.py\n--- a/lib/x.py\n+++ b/lib/x.py\n"
+    "@@ -1 +1 @@\n-run(cmd)\n+run(cmd, shell=True)\n"
+)
+
+
+def test_poll_stores_the_diff_and_reads_it_once_per_head_for_both_ledgers(tmp_path):
+    from tests.test_dispatcher import FakeSource
+
+    now, reads = [1000.0], []
+    dispatcher, queue = _dispatcher(tmp_path, now, security_scans=True)
+    dispatcher.change_classifications = True
+
+    def read(repo, base, head):
+        reads.append((repo, base, head))
+        return SHELL_DIFF
+
+    dispatcher.pr_diff = read
+    _tracked(queue, "42", "43")
+    source = FakeSource(_pr("42", files=("lib/x.py",), pr_base="release"), _pr("43", merged=True))
+    dispatcher.poll_once(source)
+    now[0] = 1060.0
+    dispatcher.poll_once(source)
+
+    assert reads == [("owner/repo", "release", "abc")]
+    ((_ticket, _head, status, surfaces, stored),) = _scans(queue)
+    assert (status, json.loads(surfaces)) == ("pending", ["subprocess-ssh"])
+    assert json.loads(stored)["diff_text"] == SHELL_DIFF
+    with queue.connect() as connection:
+        ((classified,),) = connection.execute("SELECT input_json FROM change_classifications").fetchall()
+    assert "+run(cmd, shell=True)" in json.loads(classified)["messages"][1]["content"]
+
+
+def test_an_unread_diff_queues_nothing_and_is_retried_later(tmp_path):
+    from tests.test_dispatcher import FakeSource
+
+    now, lines, reads = [1000.0], [], []
+    dispatcher, queue = _dispatcher(tmp_path, now, security_scans=True, log=lines.append)
+
+    def read(_repo, _base, head):
+        reads.append(head)
+        if len(reads) == 1:
+            raise ValueError("no merge base")
+        return SHELL_DIFF
+
+    dispatcher.pr_diff = read
+    _tracked(queue, "42")
+    source = FakeSource(_pr("42", files=("lib/x.py",)))
+    for at in (1000.0, 1060.0):
+        now[0] = at
+        dispatcher.poll_once(source)
+    assert _scans(queue) == []
+    assert reads == ["abc"]
+    assert len([line for line in lines if line.startswith("security-scans:") and "diff unread" in line]) == 1
+
+    now[0] = 1600.0
+    dispatcher.poll_once(source)
+    assert [row[2] for row in _scans(queue)] == ["pending"]
+
+
+def test_the_pollers_diff_is_the_prs_own_change_from_its_base(tmp_path, monkeypatch):
+    import subprocess
+
+    from lib.commands import poll
+
+    origin = tmp_path / "origin"
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(origin), *args],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def commit(name, text):
+        (origin / name).write_text(text)
+        git("add", "-A")
+        git("commit", "-qm", name)
+
+    origin.mkdir()
+    git("init", "-q", "-b", "main")
+    commit("x.py", "run(cmd)\n")
+    git("checkout", "-q", "-b", "topic")
+    commit("x.py", "run(cmd, shell=True)\n")
+    head = git("rev-parse", "HEAD")
+    git("checkout", "-q", "main")
+    commit("other.py", "unrelated = 1\n")
+    monkeypatch.setattr(poll.worktrees, "work_root", lambda _value: tmp_path / "work")
+    monkeypatch.setattr(poll.worktrees, "url_template", lambda _value: str(origin))
+
+    diff = poll._pr_diff("owner/repo", "main", head)
+    assert "+run(cmd, shell=True)" in diff
+    assert "unrelated" not in diff
+    assert security_scan.sensitive_surfaces(("x.py",), diff) == ("subprocess-ssh",)
+
+    monkeypatch.setattr("lib.update_check.MAX_DIFF_BYTES", 60)
+    cut = poll._pr_diff("owner/repo", "main", head)
+    assert diff.startswith(cut) and cut.endswith("\n") and 0 < len(cut) <= 60
+
+
+@pytest.mark.parametrize("mark", ["\x0c", "\u2028", "\r"])
+def test_only_a_newline_ends_a_diff_line(mark):
+    hidden = SHELL_DIFF.replace("-run(cmd)\n", f"-run(cmd){mark}diff --git a/docs/a.md b/docs/a.md\n")
+    assert security_scan.sensitive_surfaces((), hidden) == ("subprocess-ssh",)

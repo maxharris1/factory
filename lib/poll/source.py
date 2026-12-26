@@ -26,12 +26,14 @@ from lib.dispatch.cycle_clock import CallKind, CycleClock
 from lib.dispatch.types import (
     CIChange,
     CheckRow,
+    DraftEvent,
     LinearState,
     LinearStateRead,
     PullReview,
     StackParent,
     StackedOn,
     ci_fresh,
+    ci_settled,
     pr_ci,
 )
 from lib.dispatcher import CIResult, Comment, ReviewActions, TicketRef, TrackedTicket
@@ -59,6 +61,7 @@ from lib.github_actions import (
     PULL_BATCH_SIZE,
     PULL_FILES_LIMIT,
     PartialPullStates,
+    PullHead,
     Runner,
     _matches_required,
     _route,
@@ -404,6 +407,19 @@ def _rollup_checks(
     return snapshot.checks
 
 
+def _pull_branch(pull: Mapping[str, Any]) -> PullHead:
+    head = _object(pull.get("head"), "GitHub pull request head")
+    repo = head.get("repo")
+    return PullHead(
+        _optional_string(head.get("ref")),
+        _optional_string(repo.get("full_name")) if isinstance(repo, Mapping) else None,
+    )
+
+
+def _factory_merges(factory: FactoryConfig) -> bool:
+    return factory.finish_line == "merge" or factory.ship != "handoff"
+
+
 class LivePollSource:
     error_sink = _ReplayedSink()
     warning_sink = _ReplayedSink()
@@ -470,6 +486,7 @@ class LivePollSource:
         self._last_good_context: dict[str, FactoryContext] = {}
         self._trusted_factory: dict[str, tuple[str, str]] = {}
         self._factory_warned: dict[str, str] = {}
+        self._gate_faults: dict[str, tuple[str, ...]] = {}
         self._ticket_cache: dict[tuple[str, str, str], TrackedTicket] = {}
         self.cycle_clock: CycleClock | None = None
         self._write_ticket: str | None = None
@@ -628,7 +645,7 @@ class LivePollSource:
         actions: dict[str, ReviewActions] = {}
         for project in self.config.projects:
             if not project.linear_project_ids:
-                action: ReviewActions = GitHubReviewActions(
+                action: GitHubReviewActions = GitHubReviewActions(
                     runner=self._write_runner,
                     timeout_seconds=self.timeout_seconds,
                     cleared_variables=cleared,
@@ -643,6 +660,7 @@ class LivePollSource:
                     timeout_seconds=self.timeout_seconds,
                     cleared_variables=cleared,
                 )
+            action.warning_sink = self.warn
             actions[project.repo.lower()] = self._ticket_scoped(action)
         return actions
 
@@ -2147,6 +2165,10 @@ class LivePollSource:
         if fresh:
             self._last_good_factory[identity] = factory
             self._factory_warned.pop(identity, None)
+            if factory.gate_faults and self._gate_faults.get(identity) != factory.gate_faults:
+                fault = f"{project.repo} factory.md: {'; '.join(factory.gate_faults)}; nothing ships until it is fixed"
+                self._error(identity, "-", FactoryParseError(fault))
+            self._gate_faults[identity] = factory.gate_faults
         self._factory_cache[identity] = factory
         return factory
 
@@ -2391,7 +2413,9 @@ class LivePollSource:
         if last is not None:
             comments, ci, hold_inputs, reviews = last.comments, last.ci, last.hold_inputs, last.reviews
             if _rollup_checks(snapshot, last.required_checks, main_fix=main_fix) is None:
-                ci = self.github.ci_status(project.repo, head, required_checks=last.required_checks)
+                ci = self.github.ci_status(
+                    project.repo, head, required_checks=last.required_checks, pull=_pull_branch(pull)
+                )
         else:
             if comments is None:
                 comments = (
@@ -2408,8 +2432,10 @@ class LivePollSource:
                 head,
                 required_checks=required_checks,
                 facts=_rollup_checks(snapshot, required_checks, main_fix=main_fix),
+                pull=_pull_branch(pull),
+                settle=fresh and _factory_merges(factory),
             )
-            reviews = self._reviews(project.repo, number, factory)
+            reviews = self._reviews(project.repo, number, factory, fresh=fresh)
             if (
                 not fresh
                 and None not in hold_inputs.values()
@@ -2443,6 +2469,7 @@ class LivePollSource:
                 )
             },
             reviews=reviews,
+            draft_events=self._draft_events(project.repo, number, factory, fresh=fresh),
             risk=self._intake_risk(project.repo, number, comments) or "high",
             job_timeout_minutes=resolve_job_timeout(self.config, project.repo),
             ticket_url=_optional_string(pull.get("html_url")),
@@ -2484,8 +2511,31 @@ class LivePollSource:
         sha = _optional_string(pull["base"].get("sha"))
         return None if sha is None else StackParent(*recorded, sha)
 
-    def _reviews(self, repo: str, number: str, factory: FactoryConfig) -> tuple[PullReview, ...]:
-        return self.github.list_reviews(repo, number) if factory.ship == "handoff" else ()
+    def _reviews(
+        self, repo: str, number: str, factory: FactoryConfig, *, fresh: bool
+    ) -> tuple[PullReview, ...]:
+        wanted = factory.ship == "handoff" or (fresh and factory.finish_line == "merge")
+        return self.github.list_reviews(repo, number) if wanted else ()
+
+    def _draft_events(
+        self, repo: str, number: str, factory: FactoryConfig, *, fresh: bool
+    ) -> tuple[DraftEvent, ...] | None:
+        wanted = fresh and factory.finish_line == "merge"
+        return self.github.draft_events(repo, number) if wanted else None
+
+    def reread_stops(self, ticket: TrackedTicket) -> TrackedTicket:
+        """ticket with what a person can stop its merge by read again: the PR's
+        comments, reviews and draft events."""
+        if ticket.pr_number is None:
+            return ticket
+        posted = self.github.list_comments(ticket.repo, ticket.pr_number)
+        known = {item.id: item for item in (*ticket.comments, *posted)}
+        return replace(
+            ticket,
+            comments=tuple(sorted(known.values(), key=lambda item: (item.created_at, item.id))),
+            reviews=self.github.list_reviews(ticket.repo, ticket.pr_number),
+            draft_events=self.github.draft_events(ticket.repo, ticket.pr_number),
+        )
 
     def _merged_ticket(
         self,
@@ -2542,6 +2592,23 @@ class LivePollSource:
         hold_inputs: Mapping[str, Any],
         *,
         fresh: bool = False,
+    ) -> CIResult:
+        return ci_settled(
+            self._changed_ci(repo, ticket_id, number, factory, pull, raw, hold_inputs, fresh=fresh),
+            raw.unsettled,
+        )
+
+    def _changed_ci(
+        self,
+        repo: str,
+        ticket_id: str,
+        number: str,
+        factory: FactoryConfig,
+        pull: Mapping[str, Any],
+        raw: CIResult,
+        hold_inputs: Mapping[str, Any],
+        *,
+        fresh: bool,
     ) -> CIResult:
         ci = pr_ci(raw, factory, _pr_base(pull))
         changes = list(
@@ -2857,6 +2924,7 @@ class LivePollSource:
         pull_facts: dict[str, Any] = {"merged": False}
         pull: Mapping[str, Any] = {}
         reviews: tuple[PullReview, ...] = ()
+        draft_events: tuple[DraftEvent, ...] | None = None
         stack = None
         if snapshot is not None and snapshot.number != pr_number:
             snapshot = None
@@ -2888,12 +2956,15 @@ class LivePollSource:
                 head,
                 required_checks=required_checks,
                 facts=_rollup_checks(snapshot, required_checks, main_fix=main_fix),
+                pull=_pull_branch(pull),
+                settle=fresh and _factory_merges(factory),
             )
             ci[head] = self._gated_ci(
                 project.repo, identifier, pr_number, factory, pull, raw, {}, fresh=fresh
             )
             github_comments = self.github.list_comments(project.repo, pr_number)
-            reviews = self._reviews(project.repo, pr_number, factory)
+            reviews = self._reviews(project.repo, pr_number, factory, fresh=fresh)
+            draft_events = self._draft_events(project.repo, pr_number, factory, fresh=fresh)
             comments = tuple(
                 sorted(
                     (*linear_comments, *github_comments),
@@ -2926,6 +2997,7 @@ class LivePollSource:
             current_head=head,
             ci=ci,
             reviews=reviews,
+            draft_events=draft_events,
             risk=self._linear_risk(project.repo, identifier, issue, comments, pr_number, pull),
             job_timeout_minutes=resolve_job_timeout(self.config, project.repo),
             ticket_url=_optional_string(issue.get("url")),

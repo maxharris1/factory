@@ -121,7 +121,7 @@ from pathlib import Path
 from typing import NamedTuple, TextIO
 
 from lib import account_doctor, health
-from lib.grok_delivery import GrokDeliveryError, WebhookResult, authorization, send_webhook
+from lib.grok_delivery import OK_STATUSES, GrokDeliveryError, WebhookResult, authorization, send_webhook
 from lib.linear_webhook import REQUEST_DEADLINE_SECONDS
 from lib.machines_yml import orch_host
 from lib.queue import QA_RECIPIENT
@@ -703,7 +703,7 @@ def escalate(
         return f"escalation failed: {exc.detail}"
     except Exception as exc:
         return f"escalation failed: {type(exc).__name__}"
-    return "escalated" if result.status == 200 else f"escalation failed: HTTP-{result.status}"
+    return "escalated" if result.status in OK_STATUSES else f"escalation failed: HTTP-{result.status}"
 
 
 def heal(

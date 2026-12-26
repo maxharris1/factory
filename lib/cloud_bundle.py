@@ -758,7 +758,20 @@ class CloudBundleFinalizer:
                 and remote_branch_tip == bundle_head_sha
                 and bundle_head_sha != (expected_sha or base_branch_sha)
             )
-            scan_base = (expected_sha or base_branch_sha) if already_pushed else (remote_branch_tip or expected_base_sha)
+            if not already_pushed:
+                scan_base = remote_branch_tip or expected_base_sha
+            elif expected_sha:
+                scan_base = expected_sha
+            else:
+                # The base branch may have moved since the push; its own changes are not the bundle's.
+                fork = _run_git(
+                    ["merge-base", base_branch_sha, bundle_head_sha],
+                    cwd=bare_dir,
+                    timeout=self.git_timeout_seconds,
+                )
+                if fork.returncode != 0:
+                    raise BundleValidationError("bundle head shares no history with the base branch")
+                scan_base = fork.stdout.decode("ascii").strip()
             if bundle_head_sha == scan_base:
                 raise BundleValidationError("bundle introduces no new commits")
 

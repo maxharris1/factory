@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from fnmatch import fnmatchcase
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
 
 from lib.design_contract import Resolution
 from lib.factory_md import FactoryConfig, no_ci_base
@@ -95,6 +95,34 @@ class PullReview:
 
 
 @dataclass(frozen=True)
+class DraftEvent:
+    """A person or bot turned the PR into a draft (drafted) or marked it ready."""
+
+    id: str
+    actor: str
+    drafted: bool
+    created_at: float
+
+
+OK_WAITS_FOR_CI = "moved-head ci"
+
+
+class OwnerStop(NamedTuple):
+    """The approver's stop on a queued PR: a comment, a review or a draft event."""
+
+    at: float
+    id: str
+    url: str | None
+    by: str
+    doubt: str | None = None
+    """Why it is unknown whether a later ok of the same person covers the head."""
+
+    @property
+    def waits_for_ci(self) -> bool:
+        return self.doubt == OK_WAITS_FOR_CI
+
+
+@dataclass(frozen=True)
 class RouterPicks:
     builder: Candidate
     reviewer: Candidate
@@ -170,6 +198,8 @@ class CheckRow:
     run_created_at: float | None = None
     gates: bool = True
     run_status: str | None = None
+    # A merge read found this check in a workflow run of this PR at this head.
+    own_run: bool = False
 
 
 @dataclass(frozen=True)
@@ -208,6 +238,8 @@ class CIResult:
     stale: tuple[CIChange, ...] = field(default=(), compare=False)
     observation_complete: bool = True
     workflow_runs_error: str | None = field(default=None, compare=False)
+    # What a merge read still waits for besides the checks (ci_settled).
+    unsettled: tuple[str, ...] = field(default=(), compare=False)
 
     def __post_init__(self) -> None:
         if self.status not in CI_STATUSES:
@@ -226,6 +258,22 @@ class CIResult:
         if self.status != "failure":
             return None
         return result_cause(check.cause for check in self.failed)
+
+    @property
+    def wait_code(self) -> str:
+        """ci is a wait that can end by itself; the others need a person."""
+        if self.status != "pending" or not self.unsettled:
+            return "ci"
+        if ACTIONS_READ_MISSING in self.unsettled:
+            return "ci-unread"
+        needs = (NEEDS_RERUN, NEEDS_APPROVAL, NEEDS_NAMING)
+        return "ci-stuck" if all(item.endswith(needs) for item in self.pending) else "ci"
+
+
+ACTIONS_READ_MISSING = "workflow runs (GitHub token needs the Actions: read permission)"
+NEEDS_RERUN = " needs a rerun"
+NEEDS_APPROVAL = " needs approval on GitHub"
+NEEDS_NAMING = " counts if named in ci.required_checks"
 
 
 # #615: not-run is a head on a base CI never runs on (factory.md ci.branches)
@@ -298,6 +346,37 @@ def pr_ci(result: CIResult, factory: FactoryConfig, pr_base: str | None) -> CIRe
     if base is not None:
         return ci_on_base(result, base)
     return ci_required(result, factory.ci_required_checks)
+
+
+def ci_settled(result: CIResult, unsettled: tuple[str, ...]) -> CIResult:
+    """A merge read is not green while a run of this PR has yet to tell its result."""
+    if not unsettled or result.status not in ("success", "pending"):
+        return result
+    return replace(
+        result,
+        status="pending",
+        pending=tuple(dict.fromkeys((*result.pending, *unsettled))),
+        unsettled=unsettled,
+    )
+
+
+def required_ci_proven(result: CIResult | None, required: tuple[str, ...]) -> bool:
+    """The required CI checks ran and passed on exactly the head result was read at.
+
+    Stricter than a green CI gate. It needs required checks configured, a
+    settled merge read (LivePollSource.fresh_ticket), and for every glob at
+    least one check in a finished run of this PR at that head, each a success.
+    A dispatched or pull_request_target run, another app's check or a commit
+    status proves nothing.
+    """
+    if result is None or not required or result.status != "success" or not result.observation_complete:
+        return False
+    own = [row for row in result.gate_checks if row.own_run]
+    matched = [[row for row in own if fnmatchcase(row.name, glob)] for glob in required]
+    return not result.unsettled and all(
+        rows and all(row.conclusion == "success" and row.run_status == "completed" for row in rows)
+        for rows in matched
+    )
 
 
 CIChangeKind = Literal["head-workflow", "required-set", "base-workflow", "retarget"]
@@ -497,6 +576,8 @@ class TrackedTicket:
     git_branch_name: str | None = None
     pr_number: str | None = None
     reviews: tuple[PullReview, ...] = ()
+    # Read, like the reviews of a finish_line: merge PR, only on a fresh read.
+    draft_events: tuple[DraftEvent, ...] | None = None
     brief: str | None = None
     brief_text: str | None = None
     brief_url: str | None = None
@@ -635,6 +716,10 @@ class ReviewActions(Protocol):
         and merge-commit merges also count, so this never proves where the
         base branch points.
         """
+        ...
+
+    def base_moved(self, ticket: TrackedTicket, *, base: str, head: str) -> bool:
+        """Whether head's merge base with base is not base's tip, read at call time."""
         ...
 
     def merge(
@@ -938,6 +1023,10 @@ class RetargetDeltaProbe(Protocol):
 
 class QaDiff(Protocol):
     def __call__(self, repo: str, base: str, since: str | None, head: str) -> HeadDiff: ...
+
+
+class PrDiff(Protocol):
+    def __call__(self, repo: str, base: str, head: str) -> str: ...
 
 
 class QaTargets(Protocol):

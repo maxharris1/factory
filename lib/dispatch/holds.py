@@ -30,6 +30,7 @@ from lib.dispatch.qa import HoldView, QaCoordinator
 from lib.dispatch.review import DecisionMeta, ReviewCoordinator
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import (
+    OK_WAITS_FOR_CI,
     Comment,
     HoldCarry,
     MovedHeadProbe,
@@ -206,7 +207,7 @@ class HoldCoordinator:
             hold = ticket.factory.hold
             assert hold is not None
             return hold, (hold.approver,)
-        assert ticket.factory.visual_hold_applies
+        assert ticket.factory.hold_applies
         candidates = tuple(
             sorted(
                 self.approvals.logins
@@ -542,12 +543,11 @@ class HoldCoordinator:
         except ValueError:
             return Escalate("bad-sha")
         hold = ticket.factory.effective_hold
-        assert hold is not None
         result = ticket.ci.get(head)
         ci = "unknown" if result is None else result.status
         moved = self.read_moved_head(ticket, ok, head)
         try:
-            held = tuple(git_path(pattern) for pattern in (*hold.paths, *ALWAYS_HELD))
+            held = tuple(git_path(pattern) for pattern in (*(hold.paths if hold else ()), *ALWAYS_HELD))
             probe = None if moved is None else HeadProbe(
                 parents=tuple(sha(parent) for parent in moved.parents),
                 second_parent_on_base=moved.second_parent_on_base,
@@ -578,6 +578,8 @@ class HoldCoordinator:
     def _read_hold(
         self, ticket: TrackedTicket, head: str, ok_head: str | None = None
     ) -> tuple[HoldDecision, bool, bool]:
+        if ticket.factory.gate_faults:
+            return HoldDecision(unread=f"factory.md: {'; '.join(ticket.factory.gate_faults)}"), True, False
         hold, approvers = self._effective_hold_and_approvers(ticket)
         allowed_approvers = tuple(login for login in approvers if self.may_approve(login))
         visual = self.port.qa.visual_hold(ticket)
@@ -587,22 +589,10 @@ class HoldCoordinator:
 
         def covers(ok_head: str) -> bool:
             nonlocal waited, coverage_unread
-            if ticket.factory.rule_engine != "on":
-                if self.port._approval_covers(ticket, ok_head, head):
-                    return True
-                carries = self._ok_carries(ticket, ok_head, head, carry_paths)
-                coverage_unread = coverage_unread or carries is None
-                return carries is True
-            if _matching_head(ok_head, head) is not None:
-                return True
-            outcome = self._rule_on_moved_head(ticket, ok_head, head)
-            waited = waited or isinstance(outcome, Wait)
-            coverage_unread = coverage_unread or (
-                outcome == Escalate("probe-unknown")
-                and self.moved_head is not None
-                and self.read_moved_head(ticket, ok_head, head) is None
-            )
-            return isinstance(outcome, Land)
+            covered, waits, unread = self._ok_coverage(ticket, ok_head, head, carry_paths)
+            waited = waited or waits
+            coverage_unread = coverage_unread or unread
+            return covered
 
         decision = decide(
             hold,
@@ -619,12 +609,42 @@ class HoldCoordinator:
             approvers=allowed_approvers,
         )
         if waited and decision.blocks and decision.unread is None:
-            decision = replace(decision, unread="moved-head ci")
+            decision = replace(decision, unread=OK_WAITS_FOR_CI)
         if ok_head is None or not decision.reasons:
             return decision, coverage_unread, False
         waited = False
         covered = covers(ok_head)
         return decision, coverage_unread or waited, covered
+
+    def ok_covers(self, ticket: TrackedTicket, ok_head: str, head: str) -> tuple[bool, str | None]:
+        """Whether an ok naming ok_head covers head, by the rule that clears a hold,
+        and what that still waits for. An ok that cannot be read covers nothing: it may
+        name a commit that does not exist, and only a new ok would settle it."""
+        hold = ticket.factory.effective_hold
+        paths = hold.paths if hold is not None else ()
+        if self.port.qa.visual_hold(ticket):
+            paths = (*paths, "**")
+        covered, waits, _unread = self._ok_coverage(ticket, ok_head, head, paths)
+        return covered, OK_WAITS_FOR_CI if waits else None
+
+    def _ok_coverage(
+        self, ticket: TrackedTicket, ok_head: str, head: str, paths: tuple[str, ...]
+    ) -> tuple[bool, bool, bool]:
+        """Whether the ok covers head, waits on head's CI, or could not be read."""
+        if ticket.factory.rule_engine != "on":
+            if self.port._approval_covers(ticket, ok_head, head):
+                return True, False, False
+            carries = self._ok_carries(ticket, ok_head, head, paths)
+            return carries is True, False, carries is None
+        if _matching_head(ok_head, head) is not None:
+            return True, False, False
+        outcome = self._rule_on_moved_head(ticket, ok_head, head)
+        unread = (
+            outcome == Escalate("probe-unknown")
+            and self.moved_head is not None
+            and self.read_moved_head(ticket, ok_head, head) is None
+        )
+        return isinstance(outcome, Land), isinstance(outcome, Wait), unread
 
     def _ok_carries(
         self, ticket: TrackedTicket, ok_head: str, head: str, paths: tuple[str, ...]
@@ -673,6 +693,8 @@ class HoldCoordinator:
     def read_ok(
         self, ticket: TrackedTicket, comment: Comment
     ) -> OkReading | Literal["unread"]:
+        if ticket.factory.gate_faults:
+            return OK_UNREAD
         _hold, approvers = self._effective_hold_and_approvers(ticket)
         if not (
             comment.author.casefold() in {login.casefold() for login in approvers}

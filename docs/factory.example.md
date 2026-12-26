@@ -13,7 +13,7 @@ review:
   # followup_from_round: 4  # optional; from this round, variants of an earlier finding become a follow-up ticket
   # auto_extra_rounds: 0  # optional; the poller grants this many extra rounds at the cap itself
   # start_before_ci: true  # optional; review starts when the ready lands, ship still needs green CI
-  # pre_ready:  # optional; a check the factory runs before a builder's ready counts
+  # pre_ready:  # optional; a check the factory runs before a builder's ready counts, unless ci.required_checks already passed at that head
   #   command: pytest -q tests/fast
   #   timeout_seconds: 300
   # block_on: any-failure  # optional; user-impact uses pstack's blocking bar and files follow-ups from round 1
@@ -27,10 +27,10 @@ ship: merge
 #   max_criteria: 5
 #   padding_factor: 1.6  # estimate x factor, rounded up, must fit max_lines
 # ci:  # optional; the bases CI runs on. A PR into another base gets no CI wait, and briefs ask for local results
-#   branches: [main]
+#   branches: [main]  # must list base_branch; with local_gate set, a base not listed (a typo too) merges on that gate without waiting for CI
 #   local_checks: [pytest]
 #   silence_grace_minutes: 10
-#   required_checks: [ci-ok]  # optional; when set, only these checks decide PR CI
+#   required_checks: [ci-ok]  # optional; when set, only these checks decide PR CI. A merge still waits for every workflow run of the PR to finish, optional jobs too; a failed optional job does not block
 #   force_rerun_paths: [.github/workflows/**]  # optional; the default. A green head touching these waits for runs started after its commit; [] turns it off
 # qa:  # optional; what the QA lane must run. The dispatcher queues qa jobs from it (section 4.2.1)
 #   enabled: true

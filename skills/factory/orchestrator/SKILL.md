@@ -85,7 +85,7 @@ Every action in `lib.dispatch.constants.GROK_WAKE_REASONS`, `clarify`, and `deta
 | `repeat-block` | `clarify` wake (`detail` starts `repeat-block:`, `stops=`, `for=`). Only authorized `/go` (GitHub `approver_logins`) or `kind=go` (GitHub: `approver_logins` when set or `github_app.enabled` on, else trusted `grok-bot`; Linear: `approver_linear_users`) releases it. | `for=factory`: run Stalled ticket. `for=max`: ask Max `detail.question` once with `stops=`. |
 | `criterion-unsatisfiable` | `clarify` wake (`criterion-unsatisfiable:`). | Challenge criterion per Stalled ticket; changed criterion is a product call (ask Max `detail.question` once, post `answers_comment`). |
 | `ship-failed` | Merge or merged-state write failed (`detail`). | Tell Max once; do not merge by hand. |
-| `awaiting-ok` | `hold:` or `qa.visual_hold` (`visual-qa-review`) holds PR. | Tell Max once it waits on `/ok <sha>` or Mission Control approval; for a factory change request on the held head, run the held-PR preflight in Stalled ticket. |
+| `awaiting-ok` | `hold:`, `qa.visual_hold` (`visual-qa-review`) or approver's stop (`owner-stop`). | Tell Max once it waits on `/ok <sha>` or Mission Control approval; for a factory change request on the held head, run the held-PR preflight in Stalled ticket. |
 | `qa-failed` | Primary QA `FAIL` with `[blocking]` at approved head. | Tell Max once; nothing waits on QA. |
 | `qa-env-failed` | Under `qa.gate: block`, QA env failed twice. | Tell Max once. |
 | `verify-upkeep` | Verification maintenance pass. | Resume `ticket_id` with `orch qa upkeep-show <id>`; check for marked correction PR first. |
@@ -94,13 +94,13 @@ Every action in `lib.dispatch.constants.GROK_WAKE_REASONS`, `clarify`, and `deta
 | `ci-rerun-refused` | Red CI rerun refused and charged. | Tell Max once. |
 | `main-fix-proof-unavailable` | Main-fix proof unavailable, refused, or silent (`detail.detail`). | Tell Max once with `detail.detail`. |
 | `stack-parent-closed` | Stacked child's parent closed unmerged (`detail.detail`). | Tell Max once: reopen parent, or retarget/close child. |
-| `ci-stale` | Two hours at one head in CI state `detail.detail`. | Run Stalled ticket. |
+| `ci-stale` | CI state `detail.detail` for 2 hours. | `ci-stuck`, `ci-unread`: tell Max once; else Stalled ticket. |
 | `update-ci-wait` | Update ready waited 30m on CI (`detail.detail`). | Run Stalled ticket. |
 | `account-signin` | Dropped device sign-in (`ticket_id` is `<account>@<device>`). | Tell Max once for wakes that arrive together to sign in from Settings. Never run a login or copy one from another device. |
 | `usage-record` | Cursor usage record >24h old (`usage-record:<account>`). | Tell Max once with `orch usage record` from `detail.detail`; never read Cursor auth/config. |
 | `device-unreachable` | SSH probe failed (`ticket_id` is `ssh@<device>`). | Tell Max once per wake to fix SSH to the device. Never run ssh, copy keys, or change Tailscale. |
 | `disk-usage-high` | `/` over 300 GiB (`ORCH_DISK_ALERT_GIB`; `disk@<host>`, at most one wake a day). | Tell Max once per wake with `detail.detail`. Never delete files, prune Docker, or clean worktrees. |
-| `maint-weekly-failed` | Weekly WSL VHDX shrink failed (`maint-weekly`, e.g. db-backup error; One wake per run). | Tell Max once with `detail.detail`. Never run shrink or `wsl --shutdown` by hand. |
+| `maint-weekly-failed` | WSL VHDX shrink failed (`maint-weekly`, db-backup; One wake per run). | Tell Max once with `detail.detail`. Never run shrink or `wsl --shutdown`. |
 | `passed-to-driver` | Max handed a waiting item to driver (`detail`: `subject`, `state`, `why`, `comment_id`, `note`, `by`). | Decide using `detail.note` and act through normal handoffs. |
 | `done` | Ticket finished (`detail.outcome`, `detail.followup_issue`). | Run Follow-up triage on `followup_issue`; handle `detail.note`. |
 | `fault-to-driver` | Machine fault (`fault`, `device`, `by`, `detail`, redacted `text`, up to 40 poll-log lines in `log`). | Diagnose the fault; tell Max once if needed. |
@@ -138,6 +138,7 @@ pstack: "Keep only the fixes that block the program, and park the rest as follow
 
 - `/go`: GitHub-only, requires `approver_logins` (never `[bot]` or Linear user, regardless of `github_app.enabled`); otherwise emits `go-not-from-approver` and resumes nothing.
 - `/ok <sha>`: hold approver's 40-hex head approval.
+- Hold approver's `stop` or `do not merge` comment, Request changes or draft conversion holds the queue until undone or `/ok <sha>`.
 - `orch retry <owner/repo>#<n> --reason "..."`: GitHub-only (Linear exits 2); on Linear post `kind=retry` (`from=grok-bot`, `role=orchestrator`, `visible=True`) from `approver_linear_users`, or `trusted_linear_users` when that is unset. On GitHub requires `trusted_logins` (and `approver_logins` when set or `github_app.enabled` is on).
 - "Auto extra round k of n" needs no action.
 - An `orch-engine` notice needs no action.

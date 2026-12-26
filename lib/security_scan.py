@@ -174,7 +174,7 @@ def _header_path(text: str) -> str | None:
 
 
 def _changed_lines(diff_text: str) -> Iterable[tuple[str, str]]:
-    lines = diff_text.splitlines()
+    lines = diff_text.split("\n")
     path, in_header = "", False
     for line, following in zip(lines, [*lines[1:], ""]):
         if in_header:

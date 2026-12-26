@@ -22,10 +22,11 @@ OK_UNREAD: Final = "unread"
 OK_COVERED_STATES = ("awaiting-ok", "merge-queue", "updating", "handed-off")
 OK_WITHOUT_APPROVE: Final = "ok-without-approve"
 LOCAL_GATE_WAITING: Final = "local-gate-waiting"
+LOCAL_GATE_UNFIXED: Final = "local-gate-failed"
 CI_BEHIND_BASE_WORKFLOW: Final = "ci-behind-base-workflow"
 CI_WAIT_REASONS = (
     "ci-pending", "approved-ci-pending", CI_RERUN, CI_INFRA_WAIT, CI_BASE_RED, LOCAL_GATE_WAITING,
-    CI_BEHIND_BASE_WORKFLOW,
+    LOCAL_GATE_UNFIXED, CI_BEHIND_BASE_WORKFLOW,
 )
 CI_RERUN_SETTLE_SECONDS = 900.0
 OWN_CLOSE_SETTLE_SECONDS = 60.0
@@ -80,6 +81,11 @@ PAUSE_CLEARS = {
 # polled every cycle, until its PR merges or closes.
 WATCHED_STATES = ("merge-queue", "updating")
 UPDATE_FAILURES_TO_STOP = 2
+# Base updates one ticket may need since its last retry, because the base kept
+# moving, before it stops for its owner. Each costs a builder job and a CI run.
+STALE_UPDATES_TO_STOP = 5
+BASE_UNREAD_SECONDS = 1800.0
+BASE_UNREAD_REASON = "base-unread"
 UPDATE_READY_GRACE_SECONDS = 600.0
 UPDATE_CI_WAIT_SECONDS = 1800.0
 UPDATE_CI_WAIT_REASON = "update-ci-wait"
@@ -203,6 +209,7 @@ SHIP_ERROR_LIMIT = 240
 POLL_ERROR_LIMIT = 500
 POLL_ERROR_STREAK = 3
 POLL_ERROR_RETENTION_SECONDS = 7 * 86400
+PR_DIFF_RETRY_SECONDS = 600
 HARNESS_WORK = "recipient NOT IN ('grok', 'qa')"
 _UNVERIFIED_HANDOFF = f"""
     jobs.state = 'done' AND jobs.{HARNESS_WORK}

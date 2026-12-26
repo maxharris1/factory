@@ -28,7 +28,7 @@ from pathlib import Path
 
 from lib.feeder_gates import path_matches
 from lib.hold import MergeStep, MergeUpdate
-from lib.secret_scan import ScanResult, scan_added
+from lib.secret_scan import MAX_DIFF_BYTES, ScanResult, scan_added
 
 MARKER_SIZE = 61
 _MARKER_RUN = re.compile(rb"([<|=>])\1*")
@@ -273,6 +273,19 @@ def head_diff(clone: Path, since: str | None, head: str, base_ref: str) -> HeadD
         tuple(files),
         base_commit=None if fork == resolved else fork,
     )
+
+
+def pr_diff(clone: Path, head: str, base_ref: str) -> str:
+    """The unified diff of head's own change from base_ref. Past MAX_DIFF_BYTES it is
+    cut at a line end. Raises ValueError when the clone cannot answer."""
+    resolved = _resolve(clone, head)
+    diff = _output(
+        clone, "diff", *_PLAIN_DIFF, "--src-prefix=a/", "--dst-prefix=b/",
+        _merge_base(clone, resolved, base_ref), resolved,
+    )
+    if len(diff) > MAX_DIFF_BYTES:
+        diff = diff[: diff.rfind(b"\n", 0, MAX_DIFF_BYTES) + 1]
+    return diff.decode("utf-8", "replace")
 
 
 def _patch_id(clone: Path, fork: str, head: str) -> str | None:

@@ -594,6 +594,7 @@ class StateSchema:
                 )
                 """
             )
+            _add_missing_columns(connection, "merge_queue_observations", {"detail": "TEXT"})
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ci_waits (

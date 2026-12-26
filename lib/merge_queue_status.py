@@ -2,6 +2,7 @@
 
 Only ticket_state and needs_attention determine membership. Observations
 are disposable, never authorize a merge, and contain no log or comment text.
+detail names the workflow runs or checks a CI_BLOCKED wait needs a person for.
 """
 
 from __future__ import annotations
@@ -28,6 +29,9 @@ ORDER = "repo, approved_at, ticket_id"
 
 Key = tuple[str, str]
 
+CI_BLOCKED = ("ci-unread", "ci-stuck")
+DETAIL_LIMIT = 300
+
 # Codes from queue decisions, never the free text used for the poll log.
 WAITS = {
     "turn": "Waiting for a turn",
@@ -38,15 +42,21 @@ WAITS = {
     "stack": "Waiting for stack retarget",
     "update": "Waiting for base update",
     "updating": "Updating base",
+    "base-unread": "Base branch unreadable · retrying",
     "mergeability": "Checking mergeability",
     "ci": "Waiting for CI",
+    "ci-unread": "GitHub token needs Actions: read",
+    "ci-stuck": "CI needs a person",
     "ci-rerun": "Waiting for CI rerun",
+    "local-gate": "Local gate not passed",
+    "local-gate-failed": "Local gate failed",
     "ci-base-red": "CI failing on base",
     "ci-failed": "CI failed",
     "approval": "New commit needs review",
     "qa": "Waiting for QA",
     "qa-blocked": "QA blocked",
     "evidence": "Reviewing QA evidence",
+    "gate-config": "Fix factory.md qa or hold",
     "external": "Waiting for approver",
     "held": "Approval on hold",
     "hold-unread": "Checking hold",
@@ -107,13 +117,19 @@ def record(
                 reason = "ci"
             else:
                 reason = "turn"
+        detail = None
+        read = tickets[key].ci.get(head) if reason in CI_BLOCKED and head is not None else None
+        if read is not None:
+            waits_for = ", ".join(read.unsettled)
+            detail = "".join(char if char.isprintable() else " " for char in waits_for)[:DETAIL_LIMIT]
         updates.append((*key, row["approve_comment_id"], row["approved_head"], row["workflow_state"],
-                        head, ci, base, reason, now, now))
+                        head, ci, base, reason, now, now, detail))
     connection.executemany(
         """
         INSERT INTO merge_queue_observations
-            (repo, ticket_id, approval, approved, state, head, ci, base, reason, since, observed_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (repo, ticket_id, approval, approved, state, head, ci, base, reason, since, observed_at,
+             detail)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (repo, ticket_id) DO UPDATE SET
             approval = excluded.approval, approved = excluded.approved, state = excluded.state,
             head = excluded.head, ci = excluded.ci, base = excluded.base, reason = excluded.reason,
@@ -121,7 +137,7 @@ def record(
                          AND head IS excluded.head
                          AND reason = excluded.reason AND state = excluded.state
                          THEN since ELSE excluded.since END,
-            observed_at = excluded.observed_at
+            observed_at = excluded.observed_at, detail = excluded.detail
         """, updates,
     )
     connection.execute(f"""
@@ -130,6 +146,15 @@ def record(
             WHERE ticket_state.repo = obs.repo AND ticket_state.ticket_id = obs.ticket_id AND {MEMBER}
         )
     """)
+
+
+def blocked_ci(connection: sqlite3.Connection, key: Key, head: str | None) -> tuple[str, str] | None:
+    """The last queue read's CI wait that only a person can end, and what it needs."""
+    row = connection.execute(
+        "SELECT reason, detail FROM merge_queue_observations WHERE repo = ? AND ticket_id = ? AND head = ?",
+        (*key, head),
+    ).fetchone()
+    return (row["reason"], row["detail"] or "") if row is not None and row["reason"] in CI_BLOCKED else None
 
 
 def attach(
@@ -144,10 +169,8 @@ def attach(
     observations = {}
     if "merge_queue_observations" in tables:
         observations = {
-            (row["repo"], row["ticket_id"]): row for row in connection.execute("""
-                SELECT repo, ticket_id, approval, approved, state, ci, base, reason, since, observed_at
-                FROM merge_queue_observations
-            """)
+            (row["repo"], row["ticket_id"]): row
+            for row in connection.execute("SELECT * FROM merge_queue_observations")
         }
     rows = connection.execute(f"""
         SELECT repo, ticket_id, approved_head, approved_at, approve_comment_id, workflow_state, update_failures
@@ -179,6 +202,8 @@ def attach(
         label = WAITS[reason]
         if reason == "held" and ticket.get("waiting_on"):
             label = f"Waiting for {ticket['waiting_on']}"
+        if reason == "ci-stuck" and obs and obs["detail"]:
+            label = f"{label}: {obs['detail']}"
         if reason == "updating":
             job = updates.get(key)
             if job:

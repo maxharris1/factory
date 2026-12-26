@@ -1006,3 +1006,14 @@ def test_a_free_updates_process_change_is_not_flapping() -> None:
         heal.observe(report(component(pid=pid)), states, at)
         states[component()["label"]].restarted_at = at + 1
     assert states[component()["label"]].changes == []
+
+
+@pytest.mark.parametrize(("status", "outcome"), [
+    (200, "escalated"), (201, "escalated"), (202, "escalated"),
+    (204, "escalation failed: HTTP-204"), (500, "escalation failed: HTTP-500"),
+])
+def test_an_escalation_counts_every_status_a_delivery_accepts(status: int, outcome: str) -> None:
+    states = {DOWN["label"]: KeyState(attempts=[NOW - 1500, NOW - 900, NOW - 300])}
+    action = heal.decide(report(DOWN), states, facts(), NOW)[0]
+    assert heal.escalate([action], device="box", now=NOW, webhook=WEBHOOK, environ=SECRETS,
+                         post=Posts(status)) == outcome

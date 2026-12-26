@@ -829,3 +829,49 @@ def test_cloud_build_and_fix_briefs_ui_vs_backend_and_degrade_contract() -> None
     assert qa_fix_brief.boot_decision.requirement == "required"
     assert "Live App Self-Verification: REQUIRED" in qa_fix_brief.text
     assert "QA Findings" in qa_fix_brief.text
+
+
+def test_a_retry_after_the_push_judges_only_the_bundle_when_the_base_moved(tmp_path: Path) -> None:
+    origin, sandbox, base_sha = _init_origin_and_sandbox(tmp_path)
+    main = _git(["rev-parse", "--abbrev-ref", "HEAD"], origin)
+    planted = "ghp_" + ("C" * 36)
+    (sandbox / "old.py").write_text(f'KEY = "{planted}"\n', encoding="utf-8")
+    _git(["add", "old.py"], sandbox)
+    _git(["commit", "-m", "older line on the base"], sandbox)
+    _git(["push", str(origin), f"HEAD:refs/heads/{main}"], sandbox)
+    base_sha = _git(["rev-parse", "HEAD"], sandbox)
+
+    _git(["checkout", "-b", "feat/no-start-head"], sandbox)
+    (sandbox / "app.py").write_text("VALUE = 8\n", encoding="utf-8")
+    _git(["add", "app.py"], sandbox)
+    _git(["commit", "-m", "clean change"], sandbox)
+    head = _git(["rev-parse", "HEAD"], sandbox)
+    bundle = tmp_path / "retry.bundle"
+    _git(["bundle", "create", str(bundle), f"{base_sha}..HEAD"], sandbox)
+
+    calls: list[str] = []
+
+    def flaky_pr(_job: Job, _factory: FactoryConfig, _branch: str, pushed: str) -> str:
+        calls.append(pushed)
+        if len(calls) == 1:
+            raise cloud_bundle.BundleError("transient gh outage after push")
+        return "7700"
+
+    finalizer = cloud_bundle.CloudBundleFinalizer(
+        remote_url_for=lambda _repo: str(origin), ensure_pr=flaky_pr, max_files=3
+    )
+    job = _job(head=None, detail={"gitBranchName": "feat/no-start-head"})
+    handoff = f"<!-- orch:v1 kind=ready from=claude-bot role=builder head={head} -->\nReady.\n"
+    with pytest.raises(cloud_bundle.BundleError, match="transient gh outage"):
+        finalizer.finalize_bundle(job, _factory(), bundle, handoff)
+
+    _git(["checkout", base_sha], sandbox)
+    (sandbox / "old.py").unlink()
+    for index in range(5):
+        (sandbox / f"new{index}.py").write_text("X = 1\n", encoding="utf-8")
+    _git(["add", "-A"], sandbox)
+    _git(["commit", "-m", "the base moves on"], sandbox)
+    _git(["push", str(origin), f"HEAD:refs/heads/{main}"], sandbox)
+
+    result = finalizer.finalize_bundle(job, _factory(), bundle, handoff)
+    assert (result.head_sha, result.pr_number) == (head, "7700")
