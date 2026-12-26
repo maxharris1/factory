@@ -110,6 +110,7 @@ def test_signin_broker_idle_backoff_for_remote_relay_and_snap_back(tmp_path: Pat
         state_dir=tmp_path / "state",
         approver="max",
         owner="factory",
+        repo=None,
         launch=lambda *_args: None,
         claims=contextlib.nullcontext,
     )
@@ -131,6 +132,7 @@ def test_signin_broker_idle_backoff_for_remote_relay_and_snap_back(tmp_path: Pat
         state_dir=tmp_path / "state",
         approver="max",
         owner="factory",
+        repo=None,
         launch=lambda *_args: None,
         claims=contextlib.nullcontext,
     )
@@ -444,6 +446,7 @@ def test_signin_broker_resets_backoff_when_worker_finishes_within_tick(tmp_path:
         state_dir=state_dir,
         approver="max",
         owner="factory",
+        repo=None,
         launch=lambda attempt, finish: finish(attempt, "signed-in", None, None),
         claims=contextlib.nullcontext,  # type: ignore[arg-type]
         transport=object(),  # type: ignore[arg-type]
