@@ -285,6 +285,13 @@ AUTH_TOKEN = "gho_QaLaneApproverToken"
 AUTH_USER_CODE = "QALN-0001"
 DRAWER_JOBS = ("live", "missing", "none")
 DRAWER_REPLAY = "replay"
+DRAWER_THOUGHTS_TICKET = "10"
+DRAWER_THOUGHTS = (
+    {"kind": "thinking", "text": "Claude weighs the smallest fix first.", "duration_ms": 1234},
+    {"kind": "thinking", "text": "Codex plans the regression test.", "duration_ms": 2000},
+    {"kind": "thinking", "text": "Cursor checks who calls the parser.", "duration_ms": 3000},
+    {"kind": "thinking", "text": None, "duration_ms": None},
+)
 DRAWER_PAUSED = "none"
 DRAWER_PAUSED_ATTENTION = {"quiet_seconds": 0, "stuck": False, "looping": False, "tests_failing": False, "paused": True}
 DRAWER_REPLAY_STEER = {"kind": "steer", "actor": "qa-approver", "op": "pause", "text": None, "status": "queued",
@@ -630,6 +637,11 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
         timeout_seconds=600, detail=json.dumps({"live": list(DRAWER_QA_LIVE_SCENARIOS)}),
     ), dedupe_key="qa-lane-4-live-qa")
     live_qa = queue.claim("qa").id
+    queue.enqueue(JobRequest(
+        repo=REPO, ticket_id=DRAWER_THOUGHTS_TICKET, action="build", recipient="claude",
+        source_comment_id="qa-10-thoughts", timeout_seconds=600,
+    ), dedupe_key="qa-lane-10-thoughts")
+    jobs["thoughts"] = queue.claim("claude").id
     queue.finish(live_qa, owner="qa", handoff_comment_id=DRAWER_QA_LIVE_COMMENT)
     pool = DevicePool(queue, load_machines_yml(ROOT / "machines.yml", allow_template=True)[0])
     with queue.connect() as connection:
@@ -657,6 +669,7 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
             insert_telemetry(connection, jobs[name], recipient, now, None if name == "none" else directory,
                              attention=DRAWER_PAUSED_ATTENTION if name == DRAWER_PAUSED else None,
                              **DRAWER_TELEMETRY.get(name, {}))
+        insert_telemetry(connection, jobs["thoughts"], "claude", now, replay / jobs["thoughts"])
         jobs[DRAWER_REPLAY] = connection.execute(
             "SELECT id FROM jobs WHERE repo = ? AND ticket_id = '4' AND action = 'build' AND state = 'done'", (REPO,),
         ).fetchone()[0]
@@ -671,6 +684,8 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
     (run / "drawer.json").write_text(json.dumps(jobs), encoding="utf-8")
     for offset, record in DRAWER_TRANSCRIPT:
         emit(run, {"ts": now - 30 + offset, **record})
+    for record in DRAWER_THOUGHTS:
+        emit(run, record, name="thoughts")
     for _ in range(3):
         emit(run, name=DRAWER_REPLAY)
     emit(run, DRAWER_REPLAY_STEER, name=DRAWER_REPLAY)
