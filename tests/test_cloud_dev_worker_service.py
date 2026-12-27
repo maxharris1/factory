@@ -384,7 +384,7 @@ class _Ticks:
         self.count = 0
         self._on_tick = on_tick
 
-    def tick(self) -> None:
+    def tick(self, *, once: bool = False) -> None:
         self.count += 1
         self._on_tick()
 

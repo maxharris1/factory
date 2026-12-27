@@ -1388,6 +1388,7 @@ class _LaunchedRun:
         finalizer: cloud_dev.BundleFinalizer | None = None,
         recovery_dir: Path | None = None,
         telemetry_environ: Mapping[str, str] | None = None,
+        detail: Mapping[str, object] | None = None,
     ) -> None:
         self.now = 100.0
         self.logs: list[str] = []
@@ -1403,25 +1404,24 @@ class _LaunchedRun:
             factory,
             qa=replace(factory.qa, runners=(QaRunner(name=runner_name, environment="factory-qa"),)),
         )
-        self.job = self.queue.enqueue(
-            JobRequest(
-                repo="maxharris1/factory",
-                ticket_id="7672",
-                action=action,
-                recipient=recipient,
-                source_comment_id="c-7672",
-                timeout_seconds=1800,
-                detail=json.dumps(
-                    {
-                        "action": action,
-                        "pr_number": 7678,
-                        "brief_text": "Touches: lib/queue.py\nImplement change.",
-                        "venue": {"venue": "cloud", "reason": "weighted-draw-cloud"},
-                    }
-                ),
+        self.request = JobRequest(
+            repo="maxharris1/factory",
+            ticket_id="7672",
+            action=action,
+            recipient=recipient,
+            source_comment_id="c-7672",
+            timeout_seconds=1800,
+            detail=json.dumps(
+                {
+                    "action": action,
+                    "pr_number": 7678,
+                    "brief_text": "Touches: lib/queue.py\nImplement change.",
+                    "venue": {"venue": "cloud", "reason": "weighted-draw-cloud"},
+                    **(detail or {}),
+                }
             ),
-            dedupe_key="cld-7672",
         )
+        self.job = self.queue.enqueue(self.request, dedupe_key="cld-7672")
         self.factory = factory
         self.recovery_dir = recovery_dir
         self.runner_name = runner_name
@@ -1700,15 +1700,20 @@ def test_cursor_cloud_ended_status_collects_without_manifest(tmp_path: Path) -> 
 class _FollowedRun(_LaunchedRun):
     @property
     def prefix(self) -> str:
-        return telemetry_prefix(cloud_dev.dev_prefix("maxharris1/factory", self.job.id), 1)
+        return self.prefix_for(self.job.id)
+
+    @staticmethod
+    def prefix_for(job_id: str) -> str:
+        return telemetry_prefix(cloud_dev.dev_prefix("maxharris1/factory", job_id), 1)
 
     def restart(self, *, follow_in_background: bool = False) -> None:
         self.worker.close()
         self.worker = self.new_worker(follow_in_background=follow_in_background)
 
-    def say(self, seq: int, text: str) -> None:
+    def say(self, seq: int, text: str, job_id: str | None = None) -> None:
+        job_id = job_id or self.job.id
         header = {
-            "v": 1, "job_id": self.job.id, "attempt": 1, "harness": self.runner_name.removesuffix("-cloud"),
+            "v": 1, "job_id": job_id, "attempt": 1, "harness": self.runner_name.removesuffix("-cloud"),
             "source": "transcript", "batch": seq, "first_seq": seq, "last_seq": seq, "final": False,
         }
         event = {
@@ -1716,17 +1721,26 @@ class _FollowedRun(_LaunchedRun):
             "message": {"id": f"msg_{seq}", "content": [{"type": "text", "text": text}]},
         }
         rows = (header, {"seq": seq, "event": event})
-        self.storage.objects[batch_key(self.prefix, seq, seq)] = "".join(json.dumps(r) + "\n" for r in rows).encode()
+        key = batch_key(self.prefix_for(job_id), seq, seq)
+        self.storage.objects[key] = "".join(json.dumps(r) + "\n" for r in rows).encode()
 
-    def row(self) -> dict[str, object] | None:
+    def row(self, job_id: str | None = None) -> dict[str, object] | None:
         with self.queue.connect() as conn:
             if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'job_telemetry'").fetchone() is None:
                 return None
-            row = conn.execute("SELECT * FROM job_telemetry WHERE job_id = ?", (self.job.id,)).fetchone()
+            row = conn.execute("SELECT * FROM job_telemetry WHERE job_id = ?", (job_id or self.job.id,)).fetchone()
         return None if row is None else dict(row)
 
-    def events(self) -> object:
-        return (self.row() or {}).get("events")
+    def events(self, job_id: str | None = None) -> object:
+        return (self.row(job_id) or {}).get("events")
+
+    def once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.worker.close()
+        self.worker = self.new_worker(follow_in_background=True)
+        monkeypatch.setattr(cloud_dev_cmd, "_runtime_config", lambda _path: None)
+        monkeypatch.setattr(cloud_dev_cmd, "_build_worker", lambda *_args, **_kw: self.worker)
+        monkeypatch.setattr(cloud_dev_cmd.signal, "signal", lambda *_args: None)
+        assert cloud_dev_cmd._cloud_dev_worker(["--once", "--db", str(self.queue.path)]) == 0
 
     def replay(self) -> str:
         return "".join(path.read_text() for path in self.queue.path.parent.glob("telemetry-*/*/stream.jsonl"))
@@ -1785,6 +1799,106 @@ def test_worker_follows_running_job(tmp_path: Path, runner_name: str, recipient:
 
     run.worker.close()
     assert _wait_until(lambda: threading.active_count() <= baseline, 2.0)
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+@pytest.mark.parametrize("once", [False, True])
+def test_a_launch_tick_reads_what_the_run_already_uploaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, once: bool, uncertain: bool
+) -> None:
+    run = _FollowedRun(tmp_path)
+    second = run.queue.enqueue(run.request, dedupe_key="uploads-during-launch")
+    launch = run.runner.launch
+
+    def launch_and_upload(lane: Lane) -> Launched:
+        launched = launch(lane)
+        run.say(1, "already uploaded", second.id)
+        if uncertain:
+            run.runner.recovered = launched
+            raise uncertain_submission(RunnerOutage("connection reset"))
+        return launched
+
+    monkeypatch.setattr(run.runner, "launch", launch_and_upload)
+    if once:
+        run.once(monkeypatch)
+    else:
+        run.restart(follow_in_background=True)
+        assert run.tick().launched == (second.id,)
+    assert run.events(second.id) == 1
+    run.worker.close()
+
+
+@pytest.mark.parametrize("ending", ["running", "collected", "timed-out"])
+def test_once_reads_every_run_however_slow_the_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    class _SlowReads(_MemoryStorage):
+        def fetch(self, key: str, dest: Path, max_bytes: int) -> bool:
+            if "telemetry" in key:
+                time.sleep(0.06)
+            return super().fetch(key, dest, max_bytes)
+
+    run = _FollowedRun(tmp_path, storage=_SlowReads())
+    second = run.queue.enqueue(run.request, dedupe_key="second-run")
+    assert run.tick().launched == (second.id,)
+    for job_id in (run.job.id, second.id):
+        for seq in range(1, 11):
+            run.say(seq, f"line {seq}", job_id)
+    if ending == "collected":
+        prefix = cloud_dev.dev_prefix("maxharris1/factory", second.id)
+        run.storage.objects |= {prefix + "handoff.md": _PLAN_HANDOFF, prefix + "manifest.json": b"{}"}
+    elif ending == "timed-out":
+        run.now += 1800.0
+
+    def slow_status(_agent_id: str) -> AgentStatus:
+        time.sleep(0.6)
+        return "running"
+
+    monkeypatch.setattr(run.runner, "status", slow_status)
+    monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.5)
+    run.once(monkeypatch)
+    assert (run.events(), run.events(second.id)) == (10, 10)
+    run.worker.close()
+
+
+def test_once_gives_up_on_storage_that_never_answers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    released = threading.Event()
+
+    class _Stalled(_MemoryStorage):
+        def list_keys(self, prefix: str) -> list[str]:
+            if "telemetry" in prefix:
+                released.wait(30)
+            return super().list_keys(prefix)
+
+    monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.05)
+    run = _FollowedRun(tmp_path, storage=_Stalled())
+    started = time.monotonic()
+    try:
+        run.once(monkeypatch)
+        assert time.monotonic() - started < 10
+        assert run.states() == ("running", "launched")
+    finally:
+        released.set()
+        run.worker.close()
+
+
+@pytest.mark.parametrize(
+    ("action", "detail"),
+    [
+        ("plan", {"brief_text": "B" * 95_000 + "\nlast line"}),
+        ("build", {"brief_text": "B" * 50_000, "plan_text": "P" * 45_000, "answers": ["Use fleet region eu-west-1."]}),
+        ("fix", {"brief_text": "B" * 50_000, "instruction": "I" * 45_000 + "\nlast line"}),
+        ("build", {"brief_text": "B" * 50_000, "plan_text": "P" * 90_000}),
+    ],
+    ids=["plan", "build", "fix", "too-long-either-way"],
+)
+def test_telemetry_never_clips_the_task(tmp_path: Path, action: str, detail: dict[str, object]) -> None:
+    (tmp_path / "off").mkdir()
+    off = _FollowedRun(tmp_path / "off", action=action, detail=detail, telemetry_environ={"ORCH_TELEMETRY": "off"})
+    run = _FollowedRun(tmp_path, action=action, detail=detail)
+    expected = off.runner.launched[0].brief.replace(off.job.id, run.job.id)
+    assert run.runner.launched[0].brief == expected
+    run.assert_still_running()
 
 
 def test_worker_with_telemetry_off_follows_nothing(tmp_path: Path) -> None:

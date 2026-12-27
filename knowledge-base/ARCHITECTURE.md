@@ -439,12 +439,14 @@ them, stops the session and collects the run from those copies. A failed or shor
 download leaves the session and its uploads alone until the next tick.
 
 Unless `ORCH_TELEMETRY=off`, each launch also carries an upload form scoped to the
-attempt's telemetry prefix, and the worker keeps one
-[follower](../lib/cloud_telemetry.py) per launched run. It reads new batches every
-second into the same `job_telemetry` row and `stream.jsonl` a local run writes. Each
-tick also reads them before it returns, for at most 20 seconds, so slow storage cannot
-hold up heartbeats. A restarted worker resumes its runs. A telemetry failure never
-fails the job ([follower tests](../tests/test_cloud_dev.py)).
+attempt's telemetry prefix (left out when the collector would clip the task text), and
+the worker keeps one [follower](../lib/cloud_telemetry.py) per launched run. It reads
+new batches every second into the same `job_telemetry` row and `stream.jsonl` a local
+run writes. Each tick also reads them before it returns, for at most 20 seconds, so
+slow storage cannot hold up heartbeats. `--once` reads every run's uploads before it
+exits, and gives up on a run only after 20 seconds without a new batch. A restarted
+worker resumes its runs. A telemetry failure never fails the job
+([follower tests](../tests/test_cloud_dev.py)).
 
 The long-running worker writes a [health heartbeat](../lib/health.py) naming the
 commit it loaded, so [self-heal](../lib/heal.py) restarts it when the checkout moves
