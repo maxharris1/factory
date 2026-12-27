@@ -206,8 +206,12 @@ operator's next step. A qualified pair waiting for capacity needs no flag.
 Each such claim is an attempt in `qa_proof_attempts`, which is never pruned. A start
 rechecks the claimed pair as it records the worker, and a refused start launches
 nothing and requeues the job. A submitted attempt settles only when its worker is
-confirmed gone or its harness provably never ran; a link drop leaves it submitted
-([claim, start and timeout tests](../tests/test_qa_proof_placement.py)).
+confirmed gone or its harness provably never ran. A timeout cannot fail that job.
+After a link drop or device loss the same row can return to the queue with the
+attempt still submitted. While the requirement applies, that submission blocks
+claims, starts, retries and [failover](../lib/dispatch/jobs.py) for the same
+repository, ticket, action, source comment and head
+([placement and recovery tests](../tests/test_qa_proof_placement.py)).
 
 Follow the QA path from [configuration](../lib/factory_md.py) through
 [dispatch](../lib/dispatch/qa.py) to [collection](../lib/qa_cloud.py).
