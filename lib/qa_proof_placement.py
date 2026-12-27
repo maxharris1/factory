@@ -9,19 +9,22 @@ import re
 import shlex
 import sqlite3
 import subprocess
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
+from lib import attention
 from lib.account_doctor import no_ssh_path, ssh_argv
 from lib.harness_env import account_home_env, account_unset
 from lib.machines_yml import Device, MachinesConfig
 from lib.project_identity import normalize_repo
 from lib.qa_capabilities import MEASURED, UNAVAILABLE, UNVERIFIED
-from lib.queue import HARNESS_ACTIONS
+from lib.queue import HARNESS_ACTIONS, Candidate
 from lib.remote import PROBE_TIMEOUT_SECONDS, ByteTransport, _login
 from lib.schema import HARNESSES
 
+UNQUALIFIED = "qa-proof-unqualified"
+UNREADABLE = "Requirement unreadable. Next owner: operator. Next step: repair the stored requirement."
 REQUIREMENTS_TABLE = "qa_proof_requirements"
 RECEIPTS_TABLE = "qa_proof_receipts"
 MAX_AGE_LIMIT_SECONDS = 86400.0
@@ -307,14 +310,18 @@ def get_requirement(connection: sqlite3.Connection, repo: str, action: str) -> R
     return None if row is None else _requirement_from_row(row)
 
 
-def load_requirements(connection: sqlite3.Connection) -> dict[tuple[str, str], Requirement]:
-    if not _table_exists(connection, REQUIREMENTS_TABLE):
-        return {}
-    rows = connection.execute(
+def _requirement_rows(connection: sqlite3.Connection) -> list[sqlite3.Row]:
+    return connection.execute(
         f"SELECT repo, action, probes_json, probe_digest, max_age_seconds, set_by, set_at "
         f"FROM {REQUIREMENTS_TABLE} ORDER BY repo, action"
     ).fetchall()
-    return {(req.repo, req.action): req for req in (_requirement_from_row(row) for row in rows)}
+
+
+def load_requirements(connection: sqlite3.Connection) -> dict[tuple[str, str], Requirement]:
+    if not _table_exists(connection, REQUIREMENTS_TABLE):
+        return {}
+    requirements = map(_requirement_from_row, _requirement_rows(connection))
+    return {(req.repo, req.action): req for req in requirements}
 
 
 def store(connection: sqlite3.Connection, receipt: Receipt) -> bool:
@@ -410,6 +417,139 @@ def assess(
         reason = REASON_CAPABILITY_UNAVAILABLE if has_unavailable else REASON_CAPABILITY_UNVERIFIED
         return Verdict(False, missing=tuple(missing), reason=reason)
     return Verdict(True)
+
+
+def claim_requirements(connection: sqlite3.Connection) -> dict[tuple[str, str], Requirement | None]:
+    if not _table_exists(connection, REQUIREMENTS_TABLE):
+        return {}
+    requirements: dict[tuple[str, str], Requirement | None] = {}
+    for row in _requirement_rows(connection):
+        key = (row[0].lower(), row[1])
+        try:
+            requirements[key] = _requirement_from_row(row)
+        except (TypeError, ValueError):
+            requirements[key] = None
+    if _table_exists(connection, "needs_attention"):
+        connection.execute(
+            f"""
+            DELETE FROM needs_attention WHERE reason = ? AND NOT EXISTS (
+                SELECT 1 FROM jobs AS j JOIN {REQUIREMENTS_TABLE} AS r
+                  ON r.repo = lower(j.repo) AND r.action = j.action
+                WHERE j.state = 'queued' AND r.repo = needs_attention.repo
+                  AND j.ticket_id = needs_attention.ticket_id
+            )
+            """,
+            (UNQUALIFIED,),
+        )
+    return requirements
+
+
+def qualify(
+    connection: sqlite3.Connection,
+    config: MachinesConfig,
+    requirement: Requirement | None,
+    harness: str,
+    pairs: Iterable[tuple[str, Device]],
+    now: float,
+) -> tuple[set[tuple[str, str]], str | None]:
+    if requirement is None:
+        return set(), UNREADABLE
+    qualified = set()
+    failures = {}
+    for account, device in pairs:
+        key = (account, device.name)
+        try:
+            receipt = get_receipt(connection, requirement.repo, harness, account, device.name)
+            environment = environment_digest(config, device, harness, account)
+            verdict = assess(
+                requirement, receipt, harness=harness, account=account,
+                device=device.name, environment=environment, now=now,
+            )
+        except (TypeError, ValueError):
+            verdict = Verdict(False, reason="receipt or environment unreadable")
+        if verdict.ok:
+            qualified.add(key)
+        else:
+            failures[key] = verdict
+    if qualified:
+        return qualified, None
+    if not failures:
+        return qualified, _detail(
+            requirement.probes, f"no signed-in pair for {harness}",
+            f"sign an account in on a device serving {harness}",
+        )
+    account, name = min(failures, key=lambda pair: (len(failures[pair].missing or requirement.probes), pair))
+    failure = failures[account, name]
+    missing = failure.missing or requirement.probes
+    step = "run measure for this pair"
+    if failure.reason == REASON_CAPABILITY_UNAVAILABLE:
+        step = "enable the missing capabilities for this account, then measure"
+    elif failure.reason == REASON_CAPABILITY_UNVERIFIED:
+        step = "measure again because the probe was inconclusive"
+    return qualified, _detail(missing, f"{failure.reason} for {harness}/{account} on {name}", step)
+
+
+def _detail(capabilities: Iterable[str], reason: str, step: str) -> str:
+    remedy = f"Next owner: operator. Next step: {step}."
+    detail = f"{reason[:200]}. {remedy} Missing: {', '.join(capabilities)}"
+    return " ".join(detail.split())[:attention.DETAIL_LIMIT]
+
+
+def hold(connection: sqlite3.Connection, job: Candidate, detail: str | None, now: float) -> None:
+    connection.execute(
+        "UPDATE jobs SET last_activity_at = ? WHERE id = ? AND state = 'queued' "
+        "AND last_activity_at <= ? - min(30, timeout_seconds / 2.0)",
+        (now, job.id, now),
+    )
+    if detail is None:
+        return
+    key = (job.repo.lower(), job.ticket_id, UNQUALIFIED)
+    if _table_exists(connection, "needs_attention"):
+        current = connection.execute(
+            "SELECT detail FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?", key
+        ).fetchone()
+        if current is not None and current[0] == detail:
+            return
+    attention.raise_flag(connection, key, detail, now)
+
+
+def clear_hold(connection: sqlite3.Connection, job: Candidate) -> None:
+    if _table_exists(connection, "needs_attention"):
+        attention.clear_flag(connection, (job.repo, job.ticket_id, UNQUALIFIED))
+
+
+def no_qualification_hold(connection: sqlite3.Connection) -> str:
+    if not _table_exists(connection, REQUIREMENTS_TABLE) or not _table_exists(connection, "needs_attention"):
+        return ""
+    return f"""
+        AND NOT EXISTS (
+            SELECT 1 FROM needs_attention AS flag JOIN {REQUIREMENTS_TABLE} AS r ON r.repo = flag.repo
+            WHERE flag.reason = '{UNQUALIFIED}' AND flag.repo = lower(jobs.repo)
+              AND flag.ticket_id = jobs.ticket_id AND r.action = jobs.action
+        )
+    """
+
+
+def unplaced_candidates(
+    connection: sqlite3.Connection, candidates: list[Candidate], now: float, *, cloud: bool
+) -> list[Candidate]:
+    requirements = claim_requirements(connection)
+    if not requirements:
+        return candidates
+    eligible = []
+    for job in candidates:
+        key = (job.repo.lower(), job.action)
+        if key not in requirements:
+            eligible.append(job)
+            continue
+        requirement = requirements[key]
+        detail = UNREADABLE if requirement is None else _detail(
+            requirement.probes,
+            "cloud sandboxes carry no measured qualification" if cloud else "claim has no account and device",
+            "route to a qualified local pair or withdraw the requirement",
+        )
+        hold(connection, job, detail, now)
+    return eligible
 
 
 def _effective_user() -> str:

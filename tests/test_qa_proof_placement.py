@@ -10,10 +10,15 @@ from pathlib import Path
 
 import pytest
 
+from lib import account_doctor, cloud_dev
 from lib import qa_proof_placement as proof
+from lib.device_pool import DevicePool
 from lib.machines_yml import Account, Device, MachinesConfig
 from lib.qa_capabilities import MEASURED, UNAVAILABLE, UNVERIFIED
+from lib.queue import JobRequest, SQLiteJobQueue
 from lib.remote import SSH_UNREACHABLE, Exchanged
+from tests import test_cloud_dev as cloud
+from tests.test_pinned_placement import FREE, PINNED, dispatcher_for, enqueue, state
 
 
 def _config(
@@ -557,3 +562,241 @@ def test_measure_maps_local_failures_and_an_unknown_user() -> None:
         (OSError(), proof.CapabilityResult(UNVERIFIED)),
     ):
         assert capabilities(outcome) == {result}
+
+
+def _flags(queue: SQLiteJobQueue) -> list[tuple[str, str, str, float]]:
+    with queue.connect() as conn:
+        if "needs_attention" not in _tables(conn):
+            return []
+        return [tuple(row) for row in conn.execute(
+            "SELECT repo, ticket_id, detail, raised_at FROM needs_attention "
+            "WHERE reason = 'qa-proof-unqualified' ORDER BY ticket_id"
+        )]
+
+
+@pytest.fixture
+def placement(tmp_path: Path):
+    config, device = _config(accounts=())
+    queue = SQLiteJobQueue(tmp_path / "jobs.db", clock=lambda: 1000.0)
+    pool = DevicePool(queue, config)
+    with queue.connect() as conn:
+        req = proof.require(conn, FREE, "build", _probes(), 60, "operator", queue.now())
+    env = proof.environment_digest(config, device, "claude", "claude-default")
+    return pool, queue, _passing_receipt(req, env)
+
+
+@pytest.mark.parametrize("required", [False, True])
+def test_claim_takes_the_qualified_account_over_a_better_ranked_one(tmp_path: Path, required: bool):
+    config, device = _config()
+    queue = SQLiteJobQueue(tmp_path / "jobs.db", clock=lambda: 1000.0)
+    pool = DevicePool(queue, config)
+    enqueue(queue, "Owner/Free", "1")
+    if required:
+        with queue.connect() as conn:
+            req = proof.require(conn, FREE, "build", _probes(), 60, "operator", queue.now())
+            env = proof.environment_digest(config, device, "claude", "claude-default")
+            proof.store(conn, _passing_receipt(req, env))
+
+    _, placed = pool.claim("claude")
+    assert placed.account == ("claude-default" if required else "claude-b")
+    with queue.connect() as conn:
+        assert "needs_attention" not in _tables(conn)
+        if not required:
+            assert proof.REQUIREMENTS_TABLE not in _tables(conn)
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    (None, "no receipt"),
+    ({"observed_at": 939.0}, "stale"),
+    ({"observed_at": 1001.0}, "dated in the future"),
+    ({"probe_digest": "different"}, "probe changed"),
+    ({"account": "claude-b"}, "no receipt"),
+    ({"environment_digest": "different"}, "wrong environment"),
+    ({"capabilities": {}}, "capability unverified"),
+])
+def test_missing_or_stale_proof_never_places_opted_in_work(placement, change, reason):
+    pool, queue, receipt = placement
+    job = enqueue(queue, FREE, "1")
+    if change is not None:
+        with queue.connect() as conn:
+            proof.store(conn, replace(receipt, **change))
+
+    assert pool.claim("claude") is None
+    assert state(queue, job.id) == "queued"
+    (_, _, detail, _), = _flags(queue)
+    assert reason in detail and "browser" in detail and "measure" in detail
+
+
+def test_no_signed_in_account_gives_the_operator_a_next_step(placement):
+    pool, queue, _ = placement
+    enqueue(queue, FREE, "1")
+    with queue.connect() as conn:
+        account_doctor.hold(conn, "claude-default", "mac", "doctor", "signed out", queue.now())
+    assert pool.claim("claude") is None
+    (_, _, detail, _), = _flags(queue)
+    assert "browser" in detail and "sign an account in" in detail and "Next owner: operator" in detail
+
+
+def test_many_missing_capabilities_leave_room_for_the_owner_and_remedy(placement):
+    pool, queue, _ = placement
+    enqueue(queue, FREE, "1")
+    with queue.connect() as conn:
+        probes = {f"browser-{i}": ("check",) for i in range(100)}
+        proof.require(conn, FREE, "build", probes, 60, "operator", queue.now())
+    assert pool.claim("claude") is None
+    (_, _, detail, _), = _flags(queue)
+    assert "browser-0" in detail and "Next owner: operator" in detail and "measure" in detail
+
+
+def test_blocked_reason_names_capability_and_next_owner(placement):
+    pool, queue, receipt = placement
+    enqueue(queue, FREE, "1")
+    caps = {"browser": proof.CapabilityResult(UNAVAILABLE, 1), "docker": proof.CapabilityResult(MEASURED, 0)}
+    with queue.connect() as conn:
+        proof.store(conn, replace(receipt, capabilities=caps))
+
+    assert pool.claim("claude") is None
+    (_, _, detail, _), = _flags(queue)
+    assert "browser" in detail and "docker" not in detail
+    assert "capability unavailable" in detail and "claude/claude-default on mac" in detail
+    assert "Next owner: operator" in detail and "then measure" in detail
+
+
+def test_link_drop_reroute_keeps_the_qualification_check(tmp_path: Path):
+    _, pool, queue = dispatcher_for(tmp_path, [1000.0])
+    job = enqueue(queue, FREE, "1")
+    pc = pool.config.device("pc")
+    with queue.connect() as conn:
+        req = proof.require(conn, FREE, "build", _probes(), 60, "operator", queue.now())
+        env = proof.environment_digest(pool.config, pc, "claude", "claude-default")
+        proof.store(conn, _passing_receipt(req, env, device="pc"))
+        conn.execute(
+            "INSERT INTO job_events (job_id, repo, ticket_id, action, recipient, event, detail, recorded_at) "
+            "VALUES (?, ?, '1', 'build', 'claude', 'link-drop', 'pc: disconnected', 999)", (job.id, FREE)
+        )
+
+    assert pool.claim("claude")[1].device == "pc"
+
+
+def test_no_eligible_placement_stays_queued_past_its_timeout_with_one_flag(tmp_path: Path):
+    now = [0.0]
+    dispatcher, pool, queue = dispatcher_for(tmp_path, now)
+    job = enqueue(queue, PINNED, "1", timeout_seconds=60)
+    with queue.connect() as conn:
+        proof.require(conn, PINNED, "build", _probes(), 60, "operator", queue.now())
+    for now[0] in (0, 31, 62, 120):
+        assert pool.claim("claude") is None
+        dispatcher.reconcile_jobs()
+        assert state(queue, job.id) == "queued"
+        (repo, ticket, detail, raised), = _flags(queue)
+        assert (repo, ticket, raised) == (PINNED, "1", 0)
+        assert "on pc" in detail
+
+
+@pytest.mark.parametrize("corrupt", [None, "requirement", "receipt"])
+def test_blocked_job_does_not_stall_the_lane(placement, corrupt):
+    pool, queue, receipt = placement
+    blocked = enqueue(queue, FREE, "1")
+    with queue.connect() as conn:
+        if corrupt == "requirement":
+            conn.execute("UPDATE qa_proof_requirements SET probes_json = 'broken'")
+        if corrupt == "receipt":
+            proof.store(conn, receipt)
+            conn.execute("UPDATE qa_proof_receipts SET capabilities_json = 'broken'")
+    queue.clock = lambda: 1001.0
+    ordinary = enqueue(queue, FREE, "2", action="plan")
+    assert pool.claim("claude")[0].id == ordinary.id
+    assert state(queue, blocked.id) == "queued"
+    (_, _, detail, _), = _flags(queue)
+    if corrupt:
+        assert "unreadable" in detail
+
+
+@pytest.mark.parametrize("resolution", ["measure", "withdraw", "cancel"])
+def test_flag_clears_when_the_job_is_claimed_or_leaves_the_queue(placement, resolution):
+    pool, queue, receipt = placement
+    job = enqueue(queue, FREE, "1")
+    assert pool.claim("claude") is None
+    assert len(_flags(queue)) == 1
+    if resolution == "cancel":
+        queue.cancel(job.id, "withdrawn")
+        assert pool.claim("claude") is None
+    else:
+        with queue.connect() as conn:
+            if resolution == "measure":
+                proof.store(conn, receipt)
+            else:
+                proof.withdraw(conn, FREE, "build")
+        assert pool.claim("claude")[0].id == job.id
+    assert _flags(queue) == []
+
+
+def test_cloud_claim_holds_opted_in_work(tmp_path: Path):
+    now = [1000.0]
+    queue = SQLiteJobQueue(tmp_path / "jobs.db", clock=lambda: now[0])
+    runner = cloud._FakeRunner()
+    worker = cloud_dev.CloudJobWorker(
+        queue, storage=cloud._MemoryStorage(), runners={"claude-cloud": runner},
+        repo_context=lambda _: cloud_dev.CloudRepoContext(factory=cloud._factory(), visibility="public", tracker="github"),
+        poster=cloud._FakePoster(), clock=queue.now,
+    )
+    with queue.connect() as conn:
+        proof.require(conn, FREE, "plan", _probes(), 60, "operator", queue.now())
+
+    def plan(repo, key):
+        return queue.enqueue(JobRequest(
+            repo=repo, ticket_id=key, action="plan", recipient="claude", source_comment_id=key,
+            timeout_seconds=60, detail='{"venue":{"venue":"cloud"},"brief_text":"Plan offline"}',
+        ), dedupe_key=key)
+
+    blocked = plan(FREE, "1")
+    now[0] += 1
+    ordinary = plan(PINNED, "2")
+    assert worker.tick().launched == (ordinary.id,)
+    assert queue.claim("claude", venue="cloud") is None
+    assert state(queue, blocked.id) == "queued"
+    (_, _, detail, _), = _flags(queue)
+    assert "browser" in detail and "cloud" in detail and "Next owner: operator" in detail
+
+
+def test_timeout_before_next_claim_respects_the_flag_until_withdrawal(tmp_path: Path):
+    now = [0.0]
+    dispatcher, pool, queue = dispatcher_for(tmp_path, now)
+    job = enqueue(queue, FREE, "1", timeout_seconds=60)
+    with queue.connect() as conn:
+        proof.require(conn, FREE, "build", _probes(), 60, "operator", queue.now())
+    assert pool.claim("claude") is None
+    now[0] = 61.0
+    dispatcher.reconcile_jobs()
+    assert state(queue, job.id) == "queued"
+    with queue.connect() as conn:
+        proof.withdraw(conn, FREE, "build")
+    now[0] = 122.0
+    dispatcher.reconcile_jobs()
+    assert state(queue, job.id) == "failed"
+
+
+def test_busy_qualified_pair_clears_the_flag_without_placing_elsewhere(tmp_path: Path):
+    _, pool, queue = dispatcher_for(tmp_path, [1000.0])
+    enqueue(queue, PINNED, "1")
+    assert pool.claim("claude")[1].device == "pc"
+    waiting = enqueue(queue, FREE, "2")
+    with queue.connect() as conn:
+        req = proof.require(conn, FREE, "build", _probes(), 60, "operator", queue.now())
+    assert pool.claim("claude") is None
+    assert len(_flags(queue)) == 1
+    with queue.connect() as conn:
+        env = proof.environment_digest(pool.config, pool.config.device("pc"), "claude", "claude-default")
+        proof.store(conn, _passing_receipt(req, env, device="pc"))
+    assert pool.claim("claude") is None
+    assert state(queue, waiting.id) == "queued"
+    assert _flags(queue) == []
+
+
+def test_direct_claim_cannot_bypass_pair_selection(placement):
+    pool, queue, receipt = placement
+    job = enqueue(queue, FREE, "1")
+    with queue.connect() as conn:
+        proof.store(conn, receipt)
+    assert queue.claim("claude") is None
+    assert pool.claim("claude")[0].id == job.id

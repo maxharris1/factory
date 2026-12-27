@@ -45,6 +45,7 @@ from typing import Callable, Literal, Protocol
 
 from lib import attention, exposure, job_detail, job_times, job_token, lane_limit
 from lib.handoff import STATES as WORKFLOW_STATES
+from lib.schema import HARNESSES
 from lib.state_backup import (
     RESTORED,
     RESTORED_CLAIM,
@@ -590,6 +591,10 @@ class SQLiteJobQueue:
                 if venue is None
                 else claim_order(connection, recipient, now=now, venue=venue)
             )
+            if recipient in HARNESSES:
+                from lib.qa_proof_placement import unplaced_candidates
+
+                candidates = unplaced_candidates(connection, candidates, now, cloud=venue == "cloud")
             candidate = next(
                 (candidate for candidate in candidates if candidate.id not in excluded),
                 None,
@@ -1086,6 +1091,10 @@ class SQLiteJobQueue:
         with self._connect() as connection:
             if job.state == "running":
                 predicate += _no_remote_start(connection) + _not_claimed(connection)
+            elif job.request.recipient in HARNESSES:
+                from lib.qa_proof_placement import no_qualification_hold
+
+                predicate += no_qualification_hold(connection)
             changed = connection.execute(
                 f"""
                 UPDATE jobs
