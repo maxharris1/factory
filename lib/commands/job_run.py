@@ -1037,7 +1037,8 @@ def _run_placed(
         return 1
     except (QueueError, sqlite3.Error, OSError) as exc:
         print(f"{prog}: {' '.join(str(exc).split()) or type(exc).__name__}", file=sys.stderr)
-        return 1
+        released = None if placed.spawned else _release_failed_launch(placed, exc, log)
+        return 1 if released is None else released
     except Exception as exc:
         released = None if placed.spawned else _release_failed_launch(placed, exc, log)
         if released is None:

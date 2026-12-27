@@ -8,6 +8,7 @@ Every test uses a temp database, a temp machines.yml and no real host.
 
 from __future__ import annotations
 
+import sqlite3
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from lib import cli, remote
+from lib import qa_proof_placement as qa_proof
 from lib.commands import job_run as command
 from lib.device_pool import (
     CHECKOUT_BACKOFF_SECONDS,
@@ -31,7 +33,8 @@ from lib.job_state import (
     record_job_event,
     repo_network_down_since,
 )
-from lib.queue import JobRequest
+from lib.qa_capabilities import MEASURED
+from lib.queue import JobRequest, QueueError
 from lib.wait import ExistingJobQueue
 from tests.pool_helpers import CLAIM_HASH
 from tests.test_job_state import Poller
@@ -180,6 +183,84 @@ def test_an_error_after_the_worker_started_never_requeues_the_job(
     assert "ValueError: after the start" in capfd.readouterr().err
     assert poller.row(job_id)["state"] == "running"  # its run-died event sends it to T6
     assert [event for event, _detail in _details(poller)] == [RUN_DIED]
+
+
+def _offline_around(monkeypatch: pytest.MonkeyPatch, ssh: Ssh, error: Exception | None = None) -> None:
+    """Drop the link to pc as the start is recorded (or, with error, right after)."""
+    original = command.placed_run.PlacedRun.before_start
+
+    def before_start(placed) -> None:
+        try:
+            original(placed)
+            if error is not None:
+                raise error
+        finally:
+            ssh.offline("fakepc-codex-bot").touch()
+
+    monkeypatch.setattr(command.placed_run.PlacedRun, "before_start", before_start)
+
+
+def _ssh_poller(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Poller, Ssh, str]:
+    poller, ssh = Poller(tmp_path, now=time.time()), Ssh(tmp_path)
+    poller.queue.clock = lambda: poller.now[0]
+    for key, value in ssh.env().items():
+        monkeypatch.setenv(key, value)
+    return poller, ssh, poller.review(timeout=3600)
+
+
+def test_a_refused_start_falls_back_to_another_pair_while_its_device_is_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd
+) -> None:
+    poller, ssh, job_id = _ssh_poller(tmp_path, monkeypatch)
+    now = poller.now[0]
+    with poller.queue.connect() as connection:
+        required = qa_proof.require(
+            connection, "maxharris1/factory", "review", {"docker": ("docker", "info")}, 300, "max", now
+        )
+        for name, age in (("pc", 280), ("box", 0)):
+            qa_proof.store(connection, qa_proof.Receipt(
+                repo=required.repo, harness="codex", account="codex-default", device=name,
+                environment_digest=qa_proof.environment_digest(
+                    poller.config, poller.config.device(name), "codex", "codex-default"
+                ),
+                probe_digest=required.probe_digest,
+                capabilities={"docker": qa_proof.CapabilityResult(MEASURED, 0)},
+                observed_at=now - age,
+            ))
+    assert poller.claim().device == "pc"
+    poller.now[0] += 30
+    monkeypatch.setattr(
+        command, "open_queue", lambda path: ExistingJobQueue(path, clock=lambda: poller.now[0])
+    )
+    _offline_around(monkeypatch, ssh)
+
+    code = run(poller, job_id)
+
+    err = capfd.readouterr().err
+    assert "start refused: stale for codex/codex-default on pc" in err
+    assert (code, poller.row(job_id)["state"]) == (command.REQUEUED_EXIT, "queued"), err
+    assert poller.pool.placement(job_id) is None
+    assert poller.claim().device == "box"
+    with poller.queue.connect() as connection:
+        attempts = connection.execute(
+            f"SELECT device, state, submitted_at FROM {qa_proof.ATTEMPTS_TABLE} ORDER BY id"
+        ).fetchall()
+    assert [tuple(row) for row in attempts] == [("pc", "refused", None), ("box", "claimed", None)]
+
+
+@pytest.mark.parametrize("error", [QueueError("late"), sqlite3.OperationalError("late"), OSError("late")])
+def test_an_error_after_a_remote_start_is_recorded_holds_the_slot_while_the_device_is_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    poller, ssh, job_id = _ssh_poller(tmp_path, monkeypatch)
+    assert poller.claim().device == "pc"
+    _offline_around(monkeypatch, ssh, error)
+
+    assert run(poller, job_id) == 1
+
+    assert poller.row(job_id)["state"] == "running"
+    slot = poller.pool.placement(job_id)
+    assert slot is not None and slot.remote_started
 
 
 def test_the_reason_never_shows_a_secret_of_the_environment(

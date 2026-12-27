@@ -747,6 +747,7 @@ class DevicePool:
                 WHERE job_id IN (SELECT id FROM jobs WHERE state = 'queued')
                 """
             )
+            proof_placement.settle_unstarted(connection, now)
             blocked = placement_blocked(connection, now, config, self.head())
             used = _used(connection, config)
             loads = account_loads(connection, config, now)
@@ -848,6 +849,9 @@ class DevicePool:
                 f"DELETE FROM {PLACEMENTS_TABLE} WHERE placed_at < ?",
                 (now - BALANCE_WINDOW_SECONDS,),
             )
+            proof_placement.record_claim(
+                connection, candidate.id, harness, account, device.name, now, required=key in requirements
+            )
             updated = connection.execute(
                 "SELECT * FROM jobs WHERE id = ?",
                 (candidate.id,),
@@ -884,6 +888,7 @@ class DevicePool:
                 raise QueueError(
                     f"slot for job {job_id} belongs to {row['harness']}, not {owner}"
                 )
+            proof_placement.settle_released(connection, job_id, self.queue.now())
             connection.execute(
                 f"DELETE FROM {SLOTS_TABLE} WHERE job_id = ?",
                 (job_id,),
@@ -1053,6 +1058,9 @@ class DevicePool:
         given), before ssh is spawned, so a runner that dies mid-spawn still
         leaves the device to confirm the worker gone. Returns the tag.
 
+        An opted-in claim not yet submitted is rechecked in the same transaction:
+        when its pair no longer qualifies the start is refused.
+
         With `runner` (#70 F2.1), refused unless that runner still runs the
         slot and the slot names no worker yet: a worker's identity is never
         overwritten.
@@ -1072,6 +1080,11 @@ class DevicePool:
                     "it is never overwritten"
                 )
 
+        def recheck(connection: sqlite3.Connection) -> None:
+            proof_placement.submit(
+                connection, lambda: self._placement(connection)[0], job_id, self.queue.now()
+            )
+
         checked = guard if runner is not None else None
         if remote:
             worker_tag = tag if tag is not None else new_tag()
@@ -1081,6 +1094,7 @@ class DevicePool:
                 "remote_started = 1, worker_tag = ?",
                 (worker_tag,),
                 guard=checked,
+                within=recheck,
                 proof=proof,
                 refuse_if_cancelled=True,
             )
@@ -1091,6 +1105,7 @@ class DevicePool:
             "worker_pid = ?, worker_start = ?, run_tag = ?, run_scope = ?",
             (pid, start, run_tag, run_scope),
             guard=checked,
+            within=recheck,
             proof=proof,
             refuse_if_cancelled=True,
         )
@@ -1243,6 +1258,7 @@ class DevicePool:
         values: tuple[object, ...],
         *,
         guard: Callable[[sqlite3.Row], None] | None = None,
+        within: Callable[[sqlite3.Connection], None] | None = None,
         proof: Proof | None = None,
         refuse_if_cancelled: bool = False,
     ) -> sqlite3.Row:
@@ -1267,6 +1283,8 @@ class DevicePool:
                 refuse_cancelled(connection, job_id)
             if guard is not None:
                 guard(row)
+            if within is not None:
+                within(connection)
             connection.execute(
                 f"UPDATE {SLOTS_TABLE} SET {assignments} WHERE job_id = ?",
                 (*values, job_id),
