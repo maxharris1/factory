@@ -298,8 +298,9 @@ class _CannedTransport(_LocalShellTransport):
 
 def _target(home: Path | str, login: str = ME, **changes: object) -> tuple[MachinesConfig, Device]:
     _, device = _config(ssh_user=login, home=str(home))
-    device = replace(device, harnesses={"claude": "claude-bot", "gemini": "gemini-bot"}, **changes)
-    accounts = tuple(Account(f"{name}-b", name, signed_in_on=("mac",)) for name in ("claude", "gemini"))
+    names = ("claude", "codex", "cursor", "gemini")
+    device = replace(device, harnesses={name: f"{name}-bot" for name in names}, **changes)
+    accounts = tuple(Account(f"{name}-b", name, signed_in_on=("mac",)) for name in names)
     return MachinesConfig(devices=(device,), accounts=accounts), device
 
 
@@ -319,22 +320,26 @@ UNPROVEN = {name: proof.CapabilityResult(UNVERIFIED) for name in _probes()}
 def test_measure_runs_as_the_account_and_rejects_another_user(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    tokens = {"ANTHROPIC_API_KEY": "s3cret", "GEMINI_API_KEY": "s3cret", "GEMINI_CLI_HOME": "/elsewhere"}
+    claude_home, gemini_home = (f"{tmp_path}/.factory-accounts/{name}-b" for name in ("claude", "gemini"))
+    tokens = {
+        "ANTHROPIC_API_KEY": "s3cret",
+        "GEMINI_API_KEY": "s3cret",
+        "GEMINI_CLI_HOME": "/elsewhere",
+        "CLAUDE_CONFIG_DIR": claude_home,
+    }
     (tmp_path / ".bash_profile").write_text(
         "echo profile noise\n" + "".join(f"export {name}={value}\n" for name, value in tokens.items())
     )
     for name, value in tokens.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     seen = tmp_path / "seen"
     req = _requirement(_recording_probes(seen))
     measured = {"it's a browser": proof.CapabilityResult(MEASURED, 0), "docker": proof.CapabilityResult(UNAVAILABLE, 7)}
-    claude_home, gemini_home = (f"{tmp_path}/.factory-accounts/{name}-b" for name in ("claude", "gemini"))
     expected = {
         ("claude", "claude-b"): {"CLAUDE_CONFIG_DIR": claude_home, "ANTHROPIC_API_KEY": "unset", "HOME": str(tmp_path)},
         ("gemini", "gemini-b"): {"HOME": gemini_home, "GEMINI_API_KEY": "unset", "GEMINI_CLI_HOME": "unset"},
-        ("claude", "claude-default"): {"CLAUDE_CONFIG_DIR": "unset", "HOME": str(tmp_path)},
+        ("claude", "claude-default"): {"CLAUDE_CONFIG_DIR": "unset", "ANTHROPIC_API_KEY": "unset", "HOME": str(tmp_path)},
     }
 
     for route in ("ssh", "local"):
@@ -373,6 +378,74 @@ def test_measure_runs_as_the_account_and_rejects_another_user(
         assert verdict == proof.assess(
             passing, receipt, harness="claude", account=account, device="mac", environment=environment, now=1000.0
         )
+
+
+@pytest.mark.parametrize("route", ["ssh", "local"])
+@pytest.mark.parametrize(
+    ("harness", "leaked"),
+    [
+        ("claude", "CLAUDE_CONFIG_DIR"),
+        ("claude", "HOME"),
+        ("claude", "XDG_CONFIG_HOME"),
+        ("claude", "ANTHROPIC_API_KEY"),
+        ("codex", "CODEX_HOME"),
+        ("cursor", "CURSOR_CONFIG_DIR"),
+        ("gemini", "HOME"),
+        ("gemini", "GEMINI_CLI_HOME"),
+        ("gemini", "XDG_CONFIG_HOME"),
+    ],
+)
+def test_measure_never_credits_the_default_login_with_another_accounts_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, harness: str, leaked: str
+) -> None:
+    config, device = _target(tmp_path, **({"local": True, "ssh_alias": None} if route == "local" else {}))
+    other = Path(config.account_home("mac", harness, f"{harness}-b") or "")
+    other.mkdir(parents=True)
+    (other / "browser-ok").touch()
+    if route == "local":
+        monkeypatch.setenv(leaked, str(other))
+    else:
+        (tmp_path / ".bash_profile").write_text(f"export {leaked}='{other}'\n")
+    req = _requirement({"browser": ("/bin/sh", "-c", f'test -f "${{{leaked}:-$HOME}}/browser-ok"')})
+    account = f"{harness}-default"
+    environment = proof.environment_digest(config, device, harness, account)
+
+    def verdict() -> tuple[proof.CapabilityResult, bool]:
+        receipt = proof.measure(_LocalShellTransport(tmp_path), config, req, harness, account, device, 1000.0)
+        assessed = proof.assess(
+            req, receipt, harness=harness, account=account, device="mac", environment=environment, now=1000.0
+        )
+        return receipt.capabilities["browser"], assessed.ok
+
+    assert verdict() == (proof.CapabilityResult(UNAVAILABLE, 1), False)
+    (tmp_path / "browser-ok").touch()
+    assert verdict() == (proof.CapabilityResult(MEASURED, 0), True)
+
+
+@pytest.mark.parametrize("route", ["ssh", "local"])
+def test_measure_binds_each_account_to_its_own_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    config, device = _target(tmp_path, **({"local": True, "ssh_alias": None} if route == "local" else {}))
+    stray = tmp_path / ".factory-accounts" / "gemini-b"
+    stray.mkdir(parents=True)
+    if route == "local":
+        monkeypatch.setenv("HOME", str(stray))
+    else:
+        (tmp_path / ".bash_profile").write_text(f"export HOME='{stray}'\n")
+    seen = tmp_path / "seen"
+    record = 'echo "$HOME ${CLAUDE_CONFIG_DIR-unset}" > "$1"'
+    req = _requirement({"browser": ("/bin/sh", "-c", record, "x", str(seen))})
+    for account, bound in (("claude-default", "unset"), ("claude-b", f"{tmp_path}/.factory-accounts/claude-b")):
+        receipt = proof.measure(_LocalShellTransport(tmp_path), config, req, "claude", account, device, 1000.0)
+        assert receipt.capabilities == {"browser": proof.CapabilityResult(MEASURED, 0)}
+        assert seen.read_text() == f"{tmp_path} {bound}\n"
+
+    login_home = pwd.getpwuid(os.geteuid()).pw_dir
+    device = replace(device, home=None)
+    config = replace(config, devices=(device,))
+    proof.measure(_LocalShellTransport(tmp_path), config, req, "claude", "claude-default", device, 1000.0)
+    assert seen.read_text() == f"{login_home} unset\n"
 
 
 def test_measure_treats_awkward_probe_words_as_a_program_name(tmp_path: Path) -> None:
