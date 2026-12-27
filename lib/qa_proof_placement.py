@@ -1,0 +1,397 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import sqlite3
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from types import MappingProxyType
+
+from lib.machines_yml import Device, MachinesConfig
+from lib.project_identity import normalize_repo
+from lib.qa_capabilities import MEASURED, UNAVAILABLE, UNVERIFIED
+from lib.queue import HARNESS_ACTIONS
+from lib.schema import HARNESSES
+
+REQUIREMENTS_TABLE = "qa_proof_requirements"
+RECEIPTS_TABLE = "qa_proof_receipts"
+MAX_AGE_LIMIT_SECONDS = 86400.0
+VALID_STATUSES = frozenset({MEASURED, UNAVAILABLE, UNVERIFIED})
+
+REASON_NO_RECEIPT = "no receipt"
+REASON_WRONG_REPO = "wrong repo"
+REASON_WRONG_RUNNER = "wrong runner"
+REASON_WRONG_ACCOUNT = "wrong account"
+REASON_WRONG_ENVIRONMENT = "wrong environment"
+REASON_PROBE_CHANGED = "probe changed"
+REASON_DATED_IN_FUTURE = "dated in the future"
+REASON_STALE = "stale"
+REASON_CAPABILITY_UNAVAILABLE = "capability unavailable"
+REASON_CAPABILITY_UNVERIFIED = "capability unverified"
+
+
+def _require_text(value: object, field: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise ValueError(f"{field} must be a non-empty string without NUL bytes")
+    return value
+
+
+def _require_finite_float(
+    value: object, field: str, *, positive: bool = False, maximum: float | None = None
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{field} must be a finite number")
+    result = float(value)
+    if positive and result <= 0:
+        raise ValueError(f"{field} must be > 0")
+    if maximum is not None and result > maximum:
+        raise ValueError(f"{field} must be <= {maximum}")
+    return result
+
+
+def _require_member(value: object, allowed: Sequence[str], field: str) -> str:
+    if not isinstance(value, str) or value not in allowed:
+        raise ValueError(f"unknown {field} {value!r}")
+    return value
+
+
+def _normalize_probes(probes: Mapping[str, Sequence[str]]) -> dict[str, tuple[str, ...]]:
+    if not isinstance(probes, Mapping) or not probes:
+        raise ValueError("probes must be a non-empty mapping")
+    normalized: dict[str, tuple[str, ...]] = {}
+    for capability, argv in probes.items():
+        cap = _require_text(capability, "capability")
+        if isinstance(argv, (str, bytes, bytearray)) or not isinstance(argv, Sequence) or not argv:
+            raise ValueError(f"probe for {cap!r} must be a non-empty string sequence")
+        items: list[str] = []
+        for idx, arg in enumerate(argv):
+            if not isinstance(arg, str) or "\x00" in arg or (idx == 0 and not arg.strip()):
+                raise ValueError(f"probe for {cap!r} contains an invalid argument")
+            items.append(arg)
+        normalized[cap] = tuple(items)
+    return dict(sorted(normalized.items()))
+
+
+def _canonical_json(payload: object) -> str:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+def _canonical_sha256(payload: object) -> str:
+    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class CapabilityResult:
+    status: str
+    exit_code: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.status not in VALID_STATUSES:
+            raise ValueError(f"unknown capability status {self.status!r}")
+        if self.exit_code is not None and (
+            isinstance(self.exit_code, bool) or not isinstance(self.exit_code, int)
+        ):
+            raise ValueError("exit_code must be an integer or None")
+
+
+@dataclass(frozen=True)
+class Requirement:
+    repo: str
+    action: str
+    probes: Mapping[str, tuple[str, ...]]
+    max_age_seconds: float
+    set_by: str
+    set_at: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "repo", normalize_repo(self.repo))
+        object.__setattr__(self, "action", _require_member(self.action, HARNESS_ACTIONS, "action"))
+        object.__setattr__(self, "probes", MappingProxyType(_normalize_probes(self.probes)))
+        max_age = _require_finite_float(
+            self.max_age_seconds, "max_age_seconds", positive=True, maximum=MAX_AGE_LIMIT_SECONDS
+        )
+        object.__setattr__(self, "max_age_seconds", max_age)
+        _require_text(self.set_by, "set_by")
+        object.__setattr__(self, "set_at", _require_finite_float(self.set_at, "set_at"))
+
+    @property
+    def probe_digest(self) -> str:
+        return probe_digest(self.probes)
+
+
+@dataclass(frozen=True)
+class Receipt:
+    repo: str
+    harness: str
+    account: str
+    device: str
+    environment_digest: str
+    probe_digest: str
+    capabilities: Mapping[str, CapabilityResult]
+    observed_at: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "repo", normalize_repo(self.repo))
+        object.__setattr__(self, "harness", _require_member(self.harness, HARNESSES, "harness"))
+        for field in ("account", "device", "environment_digest", "probe_digest"):
+            _require_text(getattr(self, field), field)
+        if not isinstance(self.capabilities, Mapping):
+            raise ValueError("capabilities must be a mapping")
+        normalized: dict[str, CapabilityResult] = {}
+        for capability, result in self.capabilities.items():
+            cap = _require_text(capability, "capability")
+            if not isinstance(result, CapabilityResult):
+                raise ValueError(f"capability {cap!r} must map to CapabilityResult")
+            normalized[cap] = result
+        object.__setattr__(self, "capabilities", MappingProxyType(dict(sorted(normalized.items()))))
+        object.__setattr__(self, "observed_at", _require_finite_float(self.observed_at, "observed_at"))
+
+
+@dataclass(frozen=True)
+class Verdict:
+    ok: bool
+    missing: tuple[str, ...] = ()
+    reason: str = ""
+
+
+def probe_digest(probes: Mapping[str, Sequence[str]]) -> str:
+    return _canonical_sha256({name: list(argv) for name, argv in _normalize_probes(probes).items()})
+
+
+def environment_digest(config: MachinesConfig, device: Device, harness: str, account: str) -> str:
+    if not isinstance(config, MachinesConfig) or not isinstance(device, Device):
+        raise TypeError("config must be MachinesConfig and device must be Device")
+    _require_member(harness, HARNESSES, "harness")
+    if harness not in device.harnesses:
+        raise ValueError(f"harness {harness!r} is not configured on device {device.name!r}")
+    if config.device(device.name) != device:
+        raise ValueError(f"device {device.name!r} does not match MachinesConfig")
+    _require_text(account, "account")
+    account_home = config.account_home(device.name, harness, account)
+    return _canonical_sha256(
+        {
+            "device": device.name,
+            "local": device.local,
+            "ssh_alias": device.ssh_alias_for(harness),
+            "bot": device.harnesses[harness],
+            "login": device.login_for(harness),
+            "workdir_root": device.workdir_for(harness),
+            "factory_root": device.factory_root_for(harness),
+            "home": device.home_for(harness),
+            "account_home": account_home,
+        }
+    )
+
+
+def _table_exists(connection: sqlite3.Connection, table: str) -> bool:
+    row = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    ).fetchone()
+    return row is not None
+
+
+def _requirement_from_row(row: Sequence[object]) -> Requirement:
+    requirement = Requirement(
+        repo=str(row[0]),
+        action=str(row[1]),
+        probes=json.loads(str(row[2])),
+        max_age_seconds=float(row[4]),
+        set_by=str(row[5]),
+        set_at=float(row[6]),
+    )
+    if str(row[3]) != requirement.probe_digest:
+        raise ValueError("stored requirement probe_digest does not match probes_json")
+    return requirement
+
+
+def _receipt_from_row(row: Sequence[object]) -> Receipt:
+    raw_caps = json.loads(str(row[6]))
+    if not isinstance(raw_caps, Mapping):
+        raise ValueError("stored capabilities_json must be a JSON object")
+    capabilities: dict[str, CapabilityResult] = {}
+    for name, payload in raw_caps.items():
+        if not isinstance(payload, Mapping):
+            raise ValueError(f"stored capability {name!r} must be a JSON object")
+        status = payload.get("status")
+        if not isinstance(status, str):
+            raise ValueError(f"stored capability {name!r} missing string status")
+        capabilities[name] = CapabilityResult(status, payload.get("exit_code"))
+    return Receipt(
+        repo=str(row[0]),
+        harness=str(row[1]),
+        account=str(row[2]),
+        device=str(row[3]),
+        environment_digest=str(row[4]),
+        probe_digest=str(row[5]),
+        capabilities=capabilities,
+        observed_at=float(row[7]),
+    )
+
+
+def require(
+    connection: sqlite3.Connection,
+    repo: str,
+    action: str,
+    probes: Mapping[str, Sequence[str]],
+    max_age_seconds: float,
+    set_by: str,
+    set_at: float,
+) -> Requirement:
+    requirement = Requirement(repo, action, probes, max_age_seconds, set_by, set_at)
+    probes_json = _canonical_json({k: list(v) for k, v in requirement.probes.items()})
+    connection.execute(
+        f"CREATE TABLE IF NOT EXISTS {REQUIREMENTS_TABLE} ("
+        "repo TEXT NOT NULL, action TEXT NOT NULL, probes_json TEXT NOT NULL, "
+        "probe_digest TEXT NOT NULL, "
+        "max_age_seconds REAL NOT NULL CHECK (max_age_seconds > 0 AND max_age_seconds <= 86400), "
+        "set_by TEXT NOT NULL, set_at REAL NOT NULL, PRIMARY KEY (repo, action))"
+    )
+    connection.execute(
+        f"INSERT INTO {REQUIREMENTS_TABLE} "
+        "(repo, action, probes_json, probe_digest, max_age_seconds, set_by, set_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(repo, action) DO UPDATE SET "
+        "probes_json = excluded.probes_json, probe_digest = excluded.probe_digest, "
+        "max_age_seconds = excluded.max_age_seconds, set_by = excluded.set_by, set_at = excluded.set_at",
+        (
+            requirement.repo,
+            requirement.action,
+            probes_json,
+            requirement.probe_digest,
+            requirement.max_age_seconds,
+            requirement.set_by,
+            requirement.set_at,
+        ),
+    )
+    return requirement
+
+
+def withdraw(connection: sqlite3.Connection, repo: str, action: str) -> bool:
+    normalized_repo = normalize_repo(repo)
+    _require_member(action, HARNESS_ACTIONS, "action")
+    if not _table_exists(connection, REQUIREMENTS_TABLE):
+        return False
+    cur = connection.execute(
+        f"DELETE FROM {REQUIREMENTS_TABLE} WHERE repo = ? AND action = ?",
+        (normalized_repo, action),
+    )
+    return cur.rowcount > 0
+
+
+def get_requirement(connection: sqlite3.Connection, repo: str, action: str) -> Requirement | None:
+    normalized_repo = normalize_repo(repo)
+    _require_member(action, HARNESS_ACTIONS, "action")
+    if not _table_exists(connection, REQUIREMENTS_TABLE):
+        return None
+    row = connection.execute(
+        f"SELECT repo, action, probes_json, probe_digest, max_age_seconds, set_by, set_at "
+        f"FROM {REQUIREMENTS_TABLE} WHERE repo = ? AND action = ?",
+        (normalized_repo, action),
+    ).fetchone()
+    return None if row is None else _requirement_from_row(row)
+
+
+def load_requirements(connection: sqlite3.Connection) -> dict[tuple[str, str], Requirement]:
+    if not _table_exists(connection, REQUIREMENTS_TABLE):
+        return {}
+    rows = connection.execute(
+        f"SELECT repo, action, probes_json, probe_digest, max_age_seconds, set_by, set_at "
+        f"FROM {REQUIREMENTS_TABLE} ORDER BY repo, action"
+    ).fetchall()
+    return {(req.repo, req.action): req for req in (_requirement_from_row(row) for row in rows)}
+
+
+def store(connection: sqlite3.Connection, receipt: Receipt) -> bool:
+    if not isinstance(receipt, Receipt):
+        raise TypeError("receipt must be a Receipt")
+    capabilities_json = _canonical_json(
+        {k: {"status": v.status, "exit_code": v.exit_code} for k, v in receipt.capabilities.items()}
+    )
+    connection.execute(
+        f"CREATE TABLE IF NOT EXISTS {RECEIPTS_TABLE} ("
+        "repo TEXT NOT NULL, harness TEXT NOT NULL, account TEXT NOT NULL, device TEXT NOT NULL, "
+        "environment_digest TEXT NOT NULL, probe_digest TEXT NOT NULL, "
+        "capabilities_json TEXT NOT NULL, observed_at REAL NOT NULL, "
+        "PRIMARY KEY (repo, harness, account, device))"
+    )
+    cur = connection.execute(
+        f"INSERT INTO {RECEIPTS_TABLE} "
+        "(repo, harness, account, device, environment_digest, probe_digest, capabilities_json, observed_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(repo, harness, account, device) DO UPDATE SET "
+        "environment_digest = excluded.environment_digest, probe_digest = excluded.probe_digest, "
+        "capabilities_json = excluded.capabilities_json, observed_at = excluded.observed_at "
+        f"WHERE excluded.observed_at >= {RECEIPTS_TABLE}.observed_at",
+        (
+            receipt.repo,
+            receipt.harness,
+            receipt.account,
+            receipt.device,
+            receipt.environment_digest,
+            receipt.probe_digest,
+            capabilities_json,
+            receipt.observed_at,
+        ),
+    )
+    return cur.rowcount == 1
+
+
+def get_receipt(
+    connection: sqlite3.Connection, repo: str, harness: str, account: str, device: str
+) -> Receipt | None:
+    normalized_repo = normalize_repo(repo)
+    _require_member(harness, HARNESSES, "harness")
+    _require_text(account, "account")
+    _require_text(device, "device")
+    if not _table_exists(connection, RECEIPTS_TABLE):
+        return None
+    row = connection.execute(
+        f"SELECT repo, harness, account, device, environment_digest, probe_digest, capabilities_json, observed_at "
+        f"FROM {RECEIPTS_TABLE} WHERE repo = ? AND harness = ? AND account = ? AND device = ?",
+        (normalized_repo, harness, account, device),
+    ).fetchone()
+    return None if row is None else _receipt_from_row(row)
+
+
+def assess(
+    requirement: Requirement,
+    receipt: Receipt | None,
+    *,
+    harness: str,
+    account: str,
+    device: str,
+    environment: str,
+    now: float,
+) -> Verdict:
+    if receipt is None:
+        return Verdict(False, reason=REASON_NO_RECEIPT)
+    if receipt.repo != requirement.repo:
+        return Verdict(False, reason=REASON_WRONG_REPO)
+    if receipt.harness != harness:
+        return Verdict(False, reason=REASON_WRONG_RUNNER)
+    if receipt.account != account:
+        return Verdict(False, reason=REASON_WRONG_ACCOUNT)
+    if receipt.device != device or receipt.environment_digest != environment:
+        return Verdict(False, reason=REASON_WRONG_ENVIRONMENT)
+    if receipt.probe_digest != requirement.probe_digest:
+        return Verdict(False, reason=REASON_PROBE_CHANGED)
+    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
+        return Verdict(False, reason=REASON_DATED_IN_FUTURE)
+    if now < receipt.observed_at:
+        return Verdict(False, reason=REASON_DATED_IN_FUTURE)
+    if now - receipt.observed_at > requirement.max_age_seconds:
+        return Verdict(False, reason=REASON_STALE)
+    missing: list[str] = []
+    has_unavailable = False
+    for capability in sorted(requirement.probes):
+        result = receipt.capabilities.get(capability)
+        if result is not None and result.status == MEASURED:
+            continue
+        missing.append(capability)
+        if result is not None and result.status == UNAVAILABLE:
+            has_unavailable = True
+    if missing:
+        reason = REASON_CAPABILITY_UNAVAILABLE if has_unavailable else REASON_CAPABILITY_UNVERIFIED
+        return Verdict(False, missing=tuple(missing), reason=reason)
+    return Verdict(True)

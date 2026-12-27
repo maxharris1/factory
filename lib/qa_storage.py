@@ -417,6 +417,9 @@ class S3Storage:
                         failure = f"more than {max_bytes} bytes"
                         break
                     out.write(chunk)
+                # A bounded read() ends quietly when the connection drops early.
+                if failure is None and getattr(response, "length", None):
+                    failure = "body shorter than its Content-Length"
         except HTTPError as err:
             failure = err.code
             err.close()
