@@ -5334,6 +5334,7 @@ class Session:
         self._lock = threading.Lock()
         self._finished = False
         self._slot_hours_lost: float | None = None
+        self._finish_reason: str | None = None
         self._warned: set[str] = set()
         self._final: str | None = None  # the run's last final message (#87 handoff line)
         self._final_sent = True
@@ -5552,6 +5553,9 @@ class Session:
         if environ is None:
             self._warn("worker-env", "telemetry: unreadable worker environment report; tool names hidden")
             return
+        self.learn(environ)
+
+    def learn(self, environ: Mapping[str, str]) -> None:
         with self._lock:
             self.scrub.learn(environ)
 
@@ -5613,18 +5617,21 @@ class Session:
             self._slot_hours_lost = max(0.0, seconds) / 3600
             self._state_version += 1
 
-    def finish(self, code: int | None) -> None:
-        """Write the final summary with the exit status. Never raises."""
+    def finish(self, code: int | None, reason: str | None = None) -> None:
+        """Write the final summary with the exit status. Never raises.
+
+        `reason` replaces the end the CLI reported in `exit_reason`."""
         self._finish_requested = True
         with self._lock:
             if self._finished:
                 return
             self._finished = True
+            self._finish_reason = None if reason is None else self.scrub(reason)
             self._disarm_event_flush()
         try:
             self._flush_replay(drain_timeout=0.03 if self.observe_only else None)
             status = self._write(code, finished=True)
-            self._final_written = status in ("published", "refused")
+            self._final_written = status != "failed"
         finally:
             if self.raw_log is not None:
                 self.raw_log.close()
@@ -5639,7 +5646,7 @@ class Session:
         if now is None:
             now = self.clock()
         data = self.summary.row(now=now, started_at=self.started_at, finished=finished)
-        cli_reason = self.summary.cli_reason
+        cli_reason = self._finish_reason or self.summary.cli_reason
         data["replay_dir"] = (
             str(self.replay.log.path.parent.absolute())
             if self.replay is not None and self.replay.log.available else None
@@ -5743,7 +5750,7 @@ class Session:
                 final_at,
                 elapsed,
                 code,
-                exit_reason(code, None),
+                exit_reason(code, self._finish_reason),
                 clear_stuck_attention(stored[6]),
                 self.job_id,
             ),
@@ -5784,7 +5791,7 @@ class Session:
         if stored is not None and stored[0] != self.parent_job_id:
             return ("refused", stored[0] or "a worker", False, False, None, False, None, model, None)
         if (
-            (stored is not None and self.observe_only and stored[5] is not None and not finished)
+            (stored is not None and self.observe_only and stored[5] is not None)
             or self._final_row_stands(finished=finished)
         ):
             return ("skipped", None, False, False, None, False, None, model, None)
@@ -5883,9 +5890,6 @@ class Session:
         if superseded and finished and stored is not None:
             self._finalize_stored_row(connection, stored, at=at, code=code)
             return ("published", None, False, False, adopted_started_at, False, None, model, None)
-        if stored is not None and self.observe_only and finished and stored[5] is not None:
-            data["finished_at"] = float(stored[5])
-            data["elapsed_seconds"] = max(0.0, data["finished_at"] - float(data["started_at"]))
         connection.execute(
             f"INSERT OR REPLACE INTO {TABLE} ({', '.join(COLUMNS)}) VALUES ({marks})",
             tuple(data[name] for name in COLUMNS),
