@@ -10,12 +10,12 @@ from pathlib import Path
 
 import pytest
 
-from lib import account_doctor, cloud_dev
+from lib import account_doctor, cloud_dev, job_state
 from lib import qa_proof_placement as proof
 from lib.device_pool import DevicePool
 from lib.machines_yml import Account, Device, MachinesConfig
 from lib.qa_capabilities import MEASURED, UNAVAILABLE, UNVERIFIED
-from lib.queue import JobRequest, SQLiteJobQueue
+from lib.queue import JobRequest, QueueError, SQLiteJobQueue
 from lib.remote import SSH_UNREACHABLE, Exchanged
 from tests import test_cloud_dev as cloud
 from tests.test_pinned_placement import FREE, PINNED, dispatcher_for, enqueue, state
@@ -800,3 +800,168 @@ def test_direct_claim_cannot_bypass_pair_selection(placement):
         proof.store(conn, receipt)
     assert queue.claim("claude") is None
     assert pool.claim("claude")[0].id == job.id
+
+
+def _qualify_on(pool: DevicePool, *devices: str, repo: str = FREE) -> None:
+    with pool.queue.connect() as conn:
+        req = proof.require(conn, repo, "build", _probes(), 60, "operator", pool.queue.now())
+        for name in devices:
+            env = proof.environment_digest(pool.config, pool.config.device(name), "claude", "claude-default")
+            proof.store(conn, _passing_receipt(req, env, device=name, observed_at=pool.queue.now()))
+
+
+def _attempts(queue: SQLiteJobQueue) -> list[sqlite3.Row]:
+    with queue.connect() as conn:
+        return conn.execute(f"SELECT * FROM {proof.ATTEMPTS_TABLE} ORDER BY id").fetchall()
+
+
+def _states(queue: SQLiteJobQueue) -> list[str]:
+    return [row["state"] for row in _attempts(queue)]
+
+
+def _early_exit(queue: SQLiteJobQueue, job_id: str, **kwargs: object) -> None:
+    with queue.connect() as conn:
+        assert job_state.requeue_unstarted(
+            conn, job_id, now=queue.now(), event=job_state.REQUEUED_EARLY_EXIT, reason="never ran",
+            slot_guard="harness = ?", slot_params=("claude",), **kwargs,
+        ) is not None
+
+
+def _drop_link(queue: SQLiteJobQueue, job_id: str) -> None:
+    with queue.connect() as conn:
+        job_state.record_job_event(conn, job_id, job_state.LINK_DROP, "pc: disconnected", queue.now())
+        conn.execute("DELETE FROM device_slots WHERE job_id = ?", (job_id,))
+        conn.execute("UPDATE jobs SET state = 'queued' WHERE id = ?", (job_id,))
+
+
+@pytest.mark.parametrize("remote", [True, False])
+@pytest.mark.parametrize(("change", "reason"), [
+    ("stale", "stale"), ("environment", "wrong environment"),
+    ("requirement", "unreadable"), ("receipt", "unreadable"),
+])
+def test_start_rechecks_and_a_refused_start_moves_to_another_qualified_pair(
+    tmp_path: Path, change: str, reason: str, remote: bool
+):
+    now = [1000.0]
+    _, pool, queue = dispatcher_for(tmp_path, now)
+    job = enqueue(queue, FREE, "1")
+    _qualify_on(pool, "mac", "pc")
+    first = pool.claim("claude")[1].device
+    other = {"mac": "pc", "pc": "mac"}[first]
+    now[0] += 70 if change == "stale" else 1
+    with queue.connect() as conn:
+        good = proof.get_receipt(conn, FREE, "claude", "claude-default", other)
+        proof.store(conn, replace(good, observed_at=now[0]))
+        if change == "environment":
+            proof.store(conn, replace(good, device=first, environment_digest="moved", observed_at=now[0]))
+        if change == "requirement":
+            conn.execute(f"UPDATE {proof.REQUIREMENTS_TABLE} SET probe_digest = 'broken'")
+        if change == "receipt":
+            conn.execute(
+                f"UPDATE {proof.RECEIPTS_TABLE} SET capabilities_json = 'broken' WHERE device = ?", (first,)
+            )
+
+    def attach():
+        pool.attach_runner(job.id, owner="claude", pid=7, start="s", alive=lambda *_: True)
+        worker = {"remote": True} if remote else {"pid": os.getpid(), "start": "s"}
+        pool.attach_worker(job.id, owner="claude", runner=7, **worker)
+
+    with pytest.raises(QueueError, match=f"start refused: .*{reason}.* for claude/claude-default on {first}"):
+        attach()
+    slot = pool.placement(job.id)
+    assert (slot.worker_pid, slot.remote_started, slot.worker_tag) == (None, False, None)
+    (attempt,) = _attempts(queue)
+    assert (attempt["state"], attempt["submitted_at"]) == ("claimed", None)
+
+    if change == "requirement":
+        _qualify_on(pool, other)
+        with queue.connect() as conn:
+            conn.execute(f"DELETE FROM {proof.RECEIPTS_TABLE} WHERE device = ?", (first,))
+    assert pool.requeue_unstarted(job.id, owner="claude", runner=7, reason="start refused")
+    assert pool.claim("claude")[1].device == other
+    attach()
+    assert [(row["state"], row["device"]) for row in _attempts(queue)] == [
+        ("refused", first), ("submitted", other)
+    ]
+
+
+def test_release_ends_and_early_exit_refuses_a_submission(tmp_path: Path):
+    now = [1000.0]
+    _, pool, queue = dispatcher_for(tmp_path, now)
+
+    def start(key: str):
+        job = enqueue(queue, FREE, key)
+        assert pool.claim("claude")[0].id == job.id
+        pool.attach_worker(job.id, owner="claude", pid=os.getpid(), start="s")
+        return job
+
+    _qualify_on(pool, "box", "mac", "pc")
+    ended = start("1")
+    assert _states(queue) == ["submitted"]
+    queue.finish(ended.id, owner="claude", handoff_comment_id="ready-1")
+    assert pool.release(ended.id, owner="claude")
+    assert _states(queue) == ["ended"]
+
+    exited, failed = start("2"), start("3")
+    dropped = start("4")
+    identity = [tuple(row)[:11] for row in _attempts(queue)]
+    _early_exit(queue, exited.id)
+    _early_exit(queue, failed.id, retry=False)
+    with queue.connect() as conn:
+        job_state.record_job_event(conn, dropped.id, job_state.LINK_DROP, "pc: disconnected", now[0])
+        events = {row[0] for row in conn.execute("SELECT event FROM job_events")}
+    assert set(proof.UNSTARTED_EVENTS) == {job_state.REQUEUED_EARLY_EXIT, job_state.FAILED_UNSTARTED}
+    assert events == {*proof.UNSTARTED_EVENTS, job_state.LINK_DROP}
+
+    now[0] += 7 * 3600
+    _qualify_on(pool, "box", "mac", "pc")
+    assert pool.claim("claude")[0].id == exited.id
+    assert _states(queue) == ["ended", "refused", "refused", "submitted", "claimed"]
+    assert [tuple(row)[:11] for row in _attempts(queue)][:4] == identity
+    with queue.connect() as conn:
+        placed = [row[0] for row in conn.execute("SELECT job_id FROM account_placements")]
+    assert placed == [exited.id]
+
+
+@pytest.mark.parametrize("withdrawn", [False, True])
+@pytest.mark.parametrize("end", ["release", "early-exit"])
+def test_a_later_run_never_settles_an_unconfirmed_earlier_submission(tmp_path: Path, end: str, withdrawn: bool):
+    now = [1000.0]
+    _, pool, queue = dispatcher_for(tmp_path, now)
+    job = enqueue(queue, FREE, "1")
+    _qualify_on(pool, "mac", "pc")
+    pool.claim("claude")
+    pool.attach_worker(job.id, owner="claude", pid=os.getpid(), start="s")
+    _drop_link(queue, job.id)
+    if withdrawn:
+        with queue.connect() as conn:
+            proof.withdraw(conn, FREE, "build")
+
+    assert pool.claim("claude")[0].id == job.id
+    pool.attach_worker(job.id, owner="claude", pid=os.getpid(), start="s")
+    if end == "release":
+        assert pool.release(job.id, owner="claude")
+    else:
+        _early_exit(queue, job.id)
+        assert pool.claim("claude")[0].id == job.id
+    assert _states(queue)[:2] == ["submitted", "ended" if end == "release" else "refused"]
+
+
+def test_ordinary_claims_record_no_attempts(tmp_path: Path):
+    _, pool, queue = dispatcher_for(tmp_path, [1000.0])
+
+    def run(key: str, repo: str) -> None:
+        job = enqueue(queue, repo, key)
+        assert pool.claim("claude")[0].id == job.id
+        pool.attach_worker(job.id, owner="claude", pid=os.getpid(), start="s")
+        queue.finish(job.id, owner="claude", handoff_comment_id=f"ready-{key}")
+        assert pool.release(job.id, owner="claude")
+
+    run("1", FREE)
+    _qualify_on(pool, "pc", repo=PINNED)
+    run("2", FREE)
+    with queue.connect() as conn:
+        assert proof.ATTEMPTS_TABLE not in _tables(conn)
+    run("3", PINNED)
+    run("4", FREE)
+    assert [row["ticket_id"] for row in _attempts(queue)] == ["3"]

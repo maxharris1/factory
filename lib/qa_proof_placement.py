@@ -19,7 +19,7 @@ from lib.harness_env import account_home_env, account_unset
 from lib.machines_yml import Device, MachinesConfig
 from lib.project_identity import normalize_repo
 from lib.qa_capabilities import MEASURED, UNAVAILABLE, UNVERIFIED
-from lib.queue import HARNESS_ACTIONS, Candidate
+from lib.queue import HARNESS_ACTIONS, SLOTS_TABLE, Candidate, QueueError
 from lib.remote import PROBE_TIMEOUT_SECONDS, ByteTransport, _login
 from lib.schema import HARNESSES
 
@@ -27,6 +27,8 @@ UNQUALIFIED = "qa-proof-unqualified"
 UNREADABLE = "Requirement unreadable. Next owner: operator. Next step: repair the stored requirement."
 REQUIREMENTS_TABLE = "qa_proof_requirements"
 RECEIPTS_TABLE = "qa_proof_receipts"
+ATTEMPTS_TABLE = "qa_proof_attempts"
+UNSTARTED_EVENTS = ("requeued-early-exit", "failed-unstarted")
 MAX_AGE_LIMIT_SECONDS = 86400.0
 VALID_STATUSES = frozenset({MEASURED, UNAVAILABLE, UNVERIFIED})
 
@@ -444,6 +446,26 @@ def claim_requirements(connection: sqlite3.Connection) -> dict[tuple[str, str], 
     return requirements
 
 
+def _assess_pair(
+    connection: sqlite3.Connection,
+    config: MachinesConfig,
+    requirement: Requirement,
+    harness: str,
+    account: str,
+    device: Device,
+    now: float,
+) -> Verdict:
+    try:
+        receipt = get_receipt(connection, requirement.repo, harness, account, device.name)
+        environment = environment_digest(config, device, harness, account)
+        return assess(
+            requirement, receipt, harness=harness, account=account,
+            device=device.name, environment=environment, now=now,
+        )
+    except (TypeError, ValueError):
+        return Verdict(False, reason="receipt or environment unreadable")
+
+
 def qualify(
     connection: sqlite3.Connection,
     config: MachinesConfig,
@@ -458,15 +480,7 @@ def qualify(
     failures = {}
     for account, device in pairs:
         key = (account, device.name)
-        try:
-            receipt = get_receipt(connection, requirement.repo, harness, account, device.name)
-            environment = environment_digest(config, device, harness, account)
-            verdict = assess(
-                requirement, receipt, harness=harness, account=account,
-                device=device.name, environment=environment, now=now,
-            )
-        except (TypeError, ValueError):
-            verdict = Verdict(False, reason="receipt or environment unreadable")
+        verdict = _assess_pair(connection, config, requirement, harness, account, device, now)
         if verdict.ok:
             qualified.add(key)
         else:
@@ -550,6 +564,115 @@ def unplaced_candidates(
         )
         hold(connection, job, detail, now)
     return eligible
+
+
+def _latest_attempt(connection: sqlite3.Connection, job_id: str) -> sqlite3.Row | None:
+    if not _table_exists(connection, ATTEMPTS_TABLE):
+        return None
+    return connection.execute(
+        f"SELECT * FROM {ATTEMPTS_TABLE} WHERE job_id = ? ORDER BY id DESC LIMIT 1", (job_id,)
+    ).fetchone()
+
+
+def record_claim(
+    connection: sqlite3.Connection,
+    job_id: str,
+    harness: str,
+    account: str,
+    device: str,
+    now: float,
+    *,
+    required: bool,
+) -> None:
+    """A tracked job stays tracked once its requirement is withdrawn: its latest attempt is then always
+    its current claim, so a later run never settles an earlier submission."""
+    tracked = required or _latest_attempt(connection, job_id) is not None
+    if not tracked:
+        return
+    connection.execute(
+        f"CREATE TABLE IF NOT EXISTS {ATTEMPTS_TABLE} ("
+        "id INTEGER PRIMARY KEY, job_id TEXT NOT NULL, repo TEXT NOT NULL, ticket_id TEXT, action TEXT, "
+        "source_comment_id TEXT, head TEXT, harness TEXT NOT NULL, account TEXT NOT NULL, "
+        "device TEXT NOT NULL, claimed_at REAL NOT NULL, state TEXT NOT NULL DEFAULT 'claimed' "
+        "CHECK (state IN ('claimed', 'submitted', 'refused', 'ended')), "
+        "submitted_at REAL, settled_at REAL, events_seen INTEGER NOT NULL DEFAULT 0)"
+    )
+    connection.execute(
+        f"CREATE INDEX IF NOT EXISTS {ATTEMPTS_TABLE}_job ON {ATTEMPTS_TABLE} (job_id)"
+    )
+    connection.execute(
+        f"INSERT INTO {ATTEMPTS_TABLE} "
+        "(job_id, repo, ticket_id, action, source_comment_id, head, harness, account, device, claimed_at) "
+        "SELECT id, lower(repo), ticket_id, action, source_comment_id, head, ?, ?, ?, ? "
+        "FROM jobs WHERE id = ?",
+        (harness, account, device, now, job_id),
+    )
+
+
+def submit(
+    connection: sqlite3.Connection, config: Callable[[], MachinesConfig], job_id: str, now: float
+) -> None:
+    """Recheck the claimed pair and mark its attempt submitted, in the transaction that records the worker."""
+    attempt = _latest_attempt(connection, job_id)
+    if attempt is None or attempt["state"] != "claimed":
+        return
+    harness, account, name = attempt["harness"], attempt["account"], attempt["device"]
+    try:
+        requirement = get_requirement(connection, attempt["repo"], attempt["action"])
+    except (TypeError, ValueError):
+        raise QueueError(f"start refused: requirement unreadable for {harness}/{account} on {name}") from None
+    if requirement is not None:
+        placed = config()
+        device = placed.device(name)
+        verdict = (
+            Verdict(False, reason="device not configured") if device is None
+            else _assess_pair(connection, placed, requirement, harness, account, device, now)
+        )
+        if not verdict.ok:
+            raise QueueError(f"start refused: {verdict.reason} for {harness}/{account} on {name}")
+    events_seen = 0
+    if _table_exists(connection, "job_events"):
+        (events_seen,) = connection.execute("SELECT COALESCE(MAX(id), 0) FROM job_events").fetchone()
+    connection.execute(
+        f"UPDATE {ATTEMPTS_TABLE} SET state = 'submitted', submitted_at = ?, events_seen = ? WHERE id = ?",
+        (now, events_seen, attempt["id"]),
+    )
+
+
+def settle_released(connection: sqlite3.Connection, job_id: str, now: float) -> None:
+    """Settle the job's current attempt, its worker confirmed gone."""
+    attempt = _latest_attempt(connection, job_id)
+    if attempt is None:
+        return
+    connection.execute(
+        f"UPDATE {ATTEMPTS_TABLE} SET settled_at = ?, "
+        "state = CASE state WHEN 'claimed' THEN 'refused' ELSE 'ended' END "
+        "WHERE id = ? AND state IN ('claimed', 'submitted')",
+        (now, attempt["id"]),
+    )
+
+
+def settle_unstarted(connection: sqlite3.Connection, now: float) -> None:
+    """Refuse every attempt whose harness provably never ran.
+
+    A claimed attempt without a slot never recorded a worker, which every start does before it launches.
+    """
+    if not _table_exists(connection, ATTEMPTS_TABLE):
+        return
+    connection.execute(
+        f"UPDATE {ATTEMPTS_TABLE} SET state = 'refused', settled_at = ? WHERE state = 'claimed' "
+        f"AND NOT EXISTS (SELECT 1 FROM {SLOTS_TABLE} AS slot WHERE slot.job_id = {ATTEMPTS_TABLE}.job_id)",
+        (now,),
+    )
+    if not _table_exists(connection, "job_events"):
+        return
+    connection.execute(
+        f"UPDATE {ATTEMPTS_TABLE} SET state = 'refused', settled_at = ? WHERE state = 'submitted' "
+        f"AND id = (SELECT MAX(id) FROM {ATTEMPTS_TABLE} AS other WHERE other.job_id = {ATTEMPTS_TABLE}.job_id) "
+        f"AND EXISTS (SELECT 1 FROM job_events AS event WHERE event.job_id = {ATTEMPTS_TABLE}.job_id "
+        f"AND event.event IN (?, ?) AND event.id > {ATTEMPTS_TABLE}.events_seen)",
+        (now, *UNSTARTED_EVENTS),
+    )
 
 
 def _effective_user() -> str:
