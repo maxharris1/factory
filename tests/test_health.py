@@ -2176,6 +2176,48 @@ def test_qa_worker_expected_only_when_a_project_sets_qa_storage(
     assert worker not in report.down
 
 
+@pytest.mark.parametrize(
+    "last_seen, version, state, stale_code",
+    [
+        (NOW - 10, "0123456789ab", "up", False),
+        (NOW - 60, "0123456789ab", "stale", False),
+        (NOW - 600, "0123456789ab", "down", False),
+        (NOW - 10, "ba9876543210", "up", True),
+    ],
+)
+def test_build_report_classifies_cloud_dev_worker_and_flags_stale_code(
+    last_seen: float, version: str, state: str, stale_code: bool,
+) -> None:
+    beat = row(component="cloud-dev-worker", bot="", last_seen=last_seen, version=version)
+    report = health.build_report((beat,), NOW, checkout_version="0123456789ab")
+
+    (worker,) = [c for c in health.report_json(report, NOW)["components"]
+                 if c["component"] == "cloud-dev-worker"]
+    assert (worker["state"], worker["stale_code"]) == (state, stale_code)
+
+
+@pytest.mark.parametrize("qa_storage", [True, False])
+def test_cloud_dev_worker_expected_only_when_a_project_sets_qa_storage(
+    tmp_path: Path, qa_storage: bool,
+) -> None:
+    config = orch()
+    config.projects = (SimpleNamespace(qa_storage=SimpleNamespace() if qa_storage else None),)
+    registry = health.expected_components(machines_config(tmp_path), config)
+    db, _ = make_db(tmp_path)
+    store(db).beat("poller", "box", pid=1)
+
+    def workers() -> list[tuple]:
+        report = health.build_report(health.read_heartbeats(db) or (), NOW, expected=registry)
+        return [(c.device, c.state, c.reason, c.configured, c in report.down)
+                for c in report.components if c.component == "cloud-dev-worker"]
+
+    assert workers() == ([("box", "down", "never seen", True, True)] if qa_storage else [])
+
+    store(db).beat("cloud-dev-worker", "box", pid=2)
+    ((device, state, _, configured, needs_attention),) = workers()
+    assert (device, state, configured, needs_attention) == ("box", "up", qa_storage, False)
+
+
 def test_heartbeats_record_the_commit_the_process_loaded(tmp_path: Path) -> None:
     """#107 b: a beat names the HEAD loaded at import, not the HEAD at beat time."""
     db, _ = make_db(tmp_path)
@@ -2192,6 +2234,7 @@ def test_heartbeats_record_the_commit_the_process_loaded(tmp_path: Path) -> None
         ("poller", "0123456789ab", "ba9876543210", True),
         ("waiter", "0123456789ab", "ba9876543210", True),
         ("linear-listener", "0123456789ab", "ba9876543210", True),
+        ("cloud-dev-worker", "0123456789ab", "ba9876543210", True),
         ("poller", "0123456789ab", "0123456789ab", False),
         ("poller", "unknown", "ba9876543210", False),
         ("poller", "0123456789ab", "unknown", False),

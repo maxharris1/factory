@@ -642,7 +642,9 @@ def test_the_probe_gate_is_the_jobs_own_stream_flags(
     tmp_path: Path, command: list[str], bot: str, probed: bool
 ) -> None:
     session = _start(tmp_path, command, bot, {})
-    assert session.flags == stream_flags(command, telemetry.HARNESS_BY_BOT[bot])
+    harness = telemetry.HARNESS_BY_BOT[bot]
+    flags = stream_flags(command, harness)
+    assert session.flags == flags._replace(argv=telemetry.thought_flags(flags.argv, harness))
     assert (session.flags.harness == "claude") is probed
 
 

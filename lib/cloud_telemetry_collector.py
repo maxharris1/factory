@@ -4,6 +4,7 @@ A cloud brief ships this one file into the sandbox, so it imports only the stand
 lib/cloud_telemetry.py parses what it uploads. Every command exits 0 on a telemetry failure.
 
     python3 -I cloud_telemetry_collector.py start|run|stop --config CONFIG
+    python3 -I cloud_telemetry_collector.py hook EVENT --config CONFIG
 """
 from __future__ import annotations
 
@@ -47,8 +48,13 @@ _RUN_SECRETS = frozenset({"ORCH_JOB_PROOF", "ORCH_WORKER_TAG"})
 _FLAG_VALUES = frozenset({"0", "1", "true", "false", "yes", "no", "on", "off"})
 _OFF = frozenset({"0", "off", "no", "false"})
 _QUOTING = re.compile(r"""['"\\]""")
+# A `%` that opens a URL escape. Each further round of URL quoting writes it as `%25`.
+_PERCENT = "%(?:25){0,8}"
+_BACKSLASHES = rf"(?:\\|{_PERCENT}5[Cc])+"
+_AFTER_BACKSLASH = r"(?:(?<=\\)|(?<=5[Cc]))"
 # What quoting can put between two characters of a secret, as `'\''` or `%27`. `$` opens the shell's `$'...'`.
-_QUOTES_BETWEEN = r"""(?:['"\\]|\$(?=['"])|%(?:2[27]|5[Cc])|(?<=\\)(?:(?:u00|x)(?:2[27]|5[Cc])|042|047|134)){0,128}"""
+_QUOTES_BETWEEN = (rf"""(?:['"\\]|\$(?=['"])|{_PERCENT}(?:2[27]|5[Cc])"""
+                   rf"""|{_AFTER_BACKSLASH}(?:(?:u00|x)(?:2[27]|5[Cc])|042|047|134)){{0,128}}""")
 _QUOTES_IN_WORD = r"""['"\\]{0,128}"""
 _LETTER_ESCAPES = {"\n": "n", "\t": "t", "\r": "r", "\b": "b", "\f": "f", "\v": "v", "\a": "a", "\x1b": "[eE]"}
 MIN_SECRET_LINE = 8
@@ -72,6 +78,24 @@ _INPUT_KEYS = ("command", "file_path", "notebook_path", "skill", "taskId", "stat
                "subagent_type")
 _PROSE_INPUT_KEYS = ("description", "subject", "activeForm")
 _TODO_KEYS = ("content", "activeForm", "status")
+
+HOOK_SPOOL = "cursor-hooks.jsonl"
+HOOK_STDIN_MAX = 4 * 1024 * 1024
+HOOK_LINE_MAX = 64 * 1024
+HOOK_LOCK_SECONDS = 1.0
+HOOK_LOCK_POLL_SECONDS = 0.01
+_HOOK_EVENTS = frozenset({"preToolUse", "postToolUse", "postToolUseFailure", "afterShellExecution",
+                          "afterAgentThought", "afterAgentResponse", "subagentStart", "subagentStop"})
+_HOOK_ID_KEYS = ("tool_use_id", "generation_id", "conversation_id", "subagent_id", "tool_call_id",
+                 "parent_conversation_id", "tool_name", "subagent_type", "model")
+_HOOK_ID_MAX = 256
+_HOOK_PATH_KEYS = ("transcript_path", "agent_transcript_path")
+_HOOK_ENUMS = {"failure_type": ("error", "timeout", "permission_denied"), "status": ("completed", "error", "aborted")}
+_HOOK_NUMBER_KEYS = ("duration", "duration_ms", "message_count", "tool_call_count", "is_interrupt", "exit_code")
+_HOOK_INPUT_KEYS = ("path", "filePath", "merge")
+_HOOK_OUTPUT_KEYS = ("tool_output", "output", "error_message")
+_HOOK_PROSE_KEYS = ("text", "summary")
+_HOOK_FILES_MAX = 100
 
 
 @dataclass(frozen=True)
@@ -108,16 +132,18 @@ def _escaped_char(char: str) -> str:
     """A pattern for `char` as written, or as JSON, a shell, Python or a URL escapes it."""
     utf8, utf16 = char.encode("utf-8", "replace"), char.encode("utf-16-be", "surrogatepass").hex()
     escapes = [
-        r"\\+".join(f"u(?i:{utf16[at:at + 4]})" for at in range(0, len(utf16), 4)),
-        r"\\+".join(f"x(?i:{byte:02x})" for byte in utf8),
-        r"\\+".join(f"{byte:03o}" for byte in utf8),
+        _BACKSLASHES.join(f"u(?i:{utf16[at:at + 4]})" for at in range(0, len(utf16), 4)),
+        _BACKSLASHES.join(f"x(?i:{byte:02x})" for byte in utf8),
+        _BACKSLASHES.join(f"{byte:03o}" for byte in utf8),
     ]
     if len(utf8) > 1 and ord(char) < 256:
         escapes.append(f"x(?i:{ord(char):02x})")
     if char in _LETTER_ESCAPES:
         escapes.append(_LETTER_ESCAPES[char])
-    percent = "".join(f"%(?i:{byte:02x})" for byte in utf8)
-    return rf"(?:{re.escape(char)}|{percent}|(?<=\\)(?:{'|'.join(escapes)}))"
+    percent = "".join(f"{_PERCENT}(?i:{byte:02x})" for byte in utf8)
+    if char == " ":
+        percent += rf"|\+|{_PERCENT}2[Bb]"
+    return rf"(?:{re.escape(char)}|{percent}|{_AFTER_BACKSLASH}(?:{'|'.join(escapes)}))"
 
 
 def _quoted_secret(value: str) -> str:
@@ -169,11 +195,17 @@ def _counts_only(output: str) -> str:
     return "\n".join(" ".join(found) for line in output.splitlines() if (found := _COUNTS.findall(line)))
 
 
-def _tool_input(data: object, redact: Callable[[str], str], counters_only: bool) -> dict[str, Any]:
+def _runs_tests(command: object) -> bool:
+    return isinstance(command, str) and bool(_TEST_COMMAND.search(command) or _SUITE_SLOT.search(command))
+
+
+def _tool_input(
+    data: object, redact: Callable[[str], str], counters_only: bool, extra: tuple[str, ...] = (),
+) -> dict[str, Any]:
     if not isinstance(data, dict):
         return {}
     clean: dict[str, Any] = {}
-    for name in _INPUT_KEYS if counters_only else _INPUT_KEYS + _PROSE_INPUT_KEYS:
+    for name in _INPUT_KEYS + extra + (() if counters_only else _PROSE_INPUT_KEYS):
         value = data.get(name)
         if isinstance(value, str):
             clean[name] = redact(value)
@@ -236,6 +268,54 @@ def normalize_claude_record(
         usage = {name: message["usage"].get(name) for name in _USAGE_KEYS}
         event["usage"] = {name: value for name, value in usage.items() if type(value) is int}
     return {"type": "assistant", "message": event}
+
+
+def _hook_counts(output: str) -> str:
+    """`_counts_only` of a hook output, which Cursor may send as a JSON object of streams."""
+    try:
+        streams = json.loads(output)
+    except ValueError:
+        streams = None
+    if isinstance(streams, dict):
+        output = "\n".join(text for text in streams.values() if isinstance(text, str))
+    return _counts_only(output)
+
+
+def clean_hook_payload(
+    event: str, payload: object, redact: Callable[[str], str], counters_only: bool,
+) -> dict[str, Any]:
+    """The allowlisted fields of a payload. Text is redacted before it is clipped, as a cut secret no longer matches."""
+    if not isinstance(payload, dict):
+        return {"event": event, "dropped": True}
+
+    def clean(text: str) -> str:
+        return _clip(redact(text))
+
+    tool_input = payload.get("tool_input")
+    counted = _runs_tests((tool_input if isinstance(tool_input, dict) else payload).get("command"))
+    record: dict[str, Any] = {"event": event}
+    for name, value in payload.items():
+        if name == "tool_input":
+            record[name] = _tool_input(value, clean, counters_only, _HOOK_INPUT_KEYS)
+        elif name == "modified_files" and isinstance(value, list):
+            record[name] = [clean(path) for path in value[:_HOOK_FILES_MAX] if isinstance(path, str)]
+        elif name in _HOOK_ENUMS and value in _HOOK_ENUMS[name]:
+            record[name] = value
+        elif name in _HOOK_NUMBER_KEYS and isinstance(value, (int, float)) and abs(value) < 2**63:
+            record[name] = value
+        elif not isinstance(value, str):
+            continue
+        elif name in _HOOK_ID_KEYS and len(value) <= _HOOK_ID_MAX:
+            record[name] = redact(value)
+        elif name == "command" or name in _HOOK_PATH_KEYS:
+            record[name] = clean(value)
+        elif name in _HOOK_OUTPUT_KEYS and counters_only:
+            record[name] = _clip(_hook_counts(redact(value))) if counted else ""
+        elif name in _HOOK_PROSE_KEYS and counters_only:
+            record[name] = ""
+        elif name in _HOOK_OUTPUT_KEYS + _HOOK_PROSE_KEYS:
+            record[name] = clean(value)
+    return record
 
 
 def find_claude_transcript(config_dir: Path, cwd: str) -> Path | None:
@@ -311,8 +391,7 @@ class Collector:
         if self.config.counters_only:
             for block in event["message"]["content"]:
                 if block["type"] == "tool_use" and block["name"] == "Bash" and block["id"] not in counted:
-                    command = block["input"].get("command")
-                    if isinstance(command, str) and (_TEST_COMMAND.search(command) or _SUITE_SLOT.search(command)):
+                    if _runs_tests(block["input"].get("command")):
                         counted.append(block["id"])
         return json.dumps({"seq": seq, "event": event}, ensure_ascii=False).encode("utf-8", "replace") + b"\n"
 
@@ -496,7 +575,64 @@ def stop(config: Config) -> None:
         Collector(config, os.environ).finish(deadline)
 
 
+def _read_hook_payload(stdin: BinaryIO) -> object:
+    """The payload, or None if it is unusable. Reads stdin to its end, so Cursor never writes to a closed pipe."""
+    raw = stdin.read(HOOK_STDIN_MAX)
+    cut = False
+    while stdin.read(64 * 1024):
+        cut = True
+    try:
+        return None if cut else json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _hook_line(record: dict[str, Any]) -> bytes:
+    line = json.dumps(record, ensure_ascii=False).encode("utf-8", "replace") + b"\n"
+    if len(line) <= HOOK_LINE_MAX:
+        return line
+    return _hook_line({name: record[name] for name in ("event", *_HOOK_ID_KEYS) if name in record} | {"clipped": True})
+
+
+def _append_to_spool(state_dir: str, line: bytes) -> None:
+    Path(state_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open(Path(state_dir) / HOOK_SPOOL, "ab", buffering=0) as spool:
+        deadline = time.monotonic() + HOOK_LOCK_SECONDS
+        while not _locked(spool):
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(HOOK_LOCK_POLL_SECONDS)
+        end = spool.seek(0, os.SEEK_END)
+        written = 0
+        try:
+            written = spool.write(line)
+        finally:
+            if written != len(line):
+                spool.truncate(end)
+
+
+def hook_main(argv: list[str]) -> int:
+    """Spool one Cursor hook event. Cursor may block the agent on output or a non-zero exit, so there is neither."""
+    try:
+        os.umask(0o077)
+        payload = _read_hook_payload(sys.stdin.buffer)
+        mode = os.environ.get("ORCH_TELEMETRY", "").strip().lower()
+        event = argv[0]
+        if mode in _OFF or event not in _HOOK_EVENTS:
+            return 0
+        config = Config(**json.loads(Path(argv[argv.index("--config") + 1]).read_text(encoding="utf-8")))
+        redact = Redactor(config.url, config.fields, os.environ)
+        record = clean_hook_payload(event, payload, redact, config.counters_only or mode == "counters")
+        _append_to_spool(config.state_dir, _hook_line(record))
+    except BaseException:
+        pass
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["hook"]:
+        return hook_main(argv[1:])
     parser = argparse.ArgumentParser(description="Upload this session's transcript as telemetry batches.")
     parser.add_argument("command", choices=("start", "run", "stop"))
     parser.add_argument("--config", required=True, type=Path)
