@@ -1232,7 +1232,8 @@ def test_start_session_is_off_with_orch_telemetry_off(tmp_path: Path) -> None:
     assert not list(tmp_path.iterdir())
     session = start_session(environ={}, **kwargs)
     assert session is not None
-    assert session.flags.argv == ["codex", "exec", "--json", "-"] and session.harness == "codex"
+    assert session.flags.argv == ["codex", "exec", "--json", "-c", 'model_reasoning_summary="auto"', "-"]
+    assert session.harness == "codex"
     assert session.raw_log.path == tmp_path / "telemetry-codex-bot" / "j1" / "events.jsonl"
     session = start_session(environ={"ORCH_JOB_STATE_DIR": str(tmp_path / "w")}, **kwargs)
     assert session.raw_log.path == tmp_path / "w" / "events.jsonl"
@@ -1277,10 +1278,11 @@ def test_run_does_not_wait_forever_for_a_pipe_a_leftover_process_holds(monkeypat
 
 
 FAKE_CLAUDE = """#!{python}
-import json, sys, time
+import json, os, sys, time
 argv = sys.argv[1:]
 assert argv[:3] == ["--output-format", "stream-json", "--verbose"], argv
-assert argv[3:] == ["-p", "--dangerously-skip-permissions"], argv
+thoughts = [] if os.environ.get("ORCH_TELEMETRY") == "counters" else ["--thinking-display", "summarized"]
+assert argv[3:] == [*thoughts, "-p", "--dangerously-skip-permissions"], argv
 for line in open({fixture!r}, encoding="utf-8"):
     sys.stdout.write(line.replace("@@GH_TOKEN@@", {token!r}).replace("@@API_KEY@@", ""))
     sys.stdout.flush()
@@ -1443,7 +1445,8 @@ def test_cli_job_run_steers_local_claude_and_preserves_telemetry(
     done = run("ignored stdin" if brief_file else brief, wait_for_start=not brief_file)
     assert done.returncode == 0, done.stderr
     assert json.loads((state / "argv").read_text()) == [
-        "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "-p",
+        "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        "--thinking-display", "summarized", "-p",
     ]
     first, interrupt, nudge = map(json.loads, (state / "stdin").read_bytes().splitlines())
     assert [first["message"]["content"], nudge["message"]["content"]] == [brief, request.text]
@@ -1473,7 +1476,9 @@ def test_cli_job_run_keeps_one_shot_input_without_a_usable_spool(
         monkeypatch.setenv(steer_control.SPOOL_ENV, str(spool))
     done = run("plain stdin\n")
     assert done.returncode == 0, done.stderr
-    assert json.loads((state / "argv").read_text()) == ["--output-format", "stream-json", "--verbose", "-p"]
+    assert json.loads((state / "argv").read_text()) == [
+        "--output-format", "stream-json", "--verbose", "--thinking-display", "summarized", "-p",
+    ]
     assert (state / "stdin").read_bytes() == b"plain stdin\n"
     assert ("steer: off (" in done.stderr) == (spool_setting != "unset")
 
@@ -4406,6 +4411,41 @@ def test_replay_claude_thinking_precedes_the_same_messages_text_and_tools(tmp_pa
     serialized = json.dumps(events)
     for private in (ENV_SECRET, "OPAQUE_REDACTED_DATA", "SIGNATURE_BYTES"):
         assert private not in serialized
+
+
+def test_claude_thoughts_keep_their_reported_duration(tmp_path: Path) -> None:
+    def timed(text: str, reported: object, ident: str = "msg-1", *more: dict) -> dict:
+        return {**_claude_thinking(_thought(text), *more, ident=ident), "thinking_duration_ms": reported}
+
+    session, _, _, _ = _session(tmp_path, environ={"API_KEY": ENV_SECRET})
+    session.consume(io.BytesIO(_stream(
+        timed(f"first {ENV_SECRET}", 1234),
+        timed("second", 0),
+        *(timed("bad", reported, ident=f"bad-{at}") for at, reported in enumerate((-1, True, 1.5, "9", None))),
+        timed("one", 900, "msg-3", _thought("two")),
+    )))
+    session.finish(0)
+    events = _replay(tmp_path)
+    assert [(event["kind"], event["text"], event["duration_ms"]) for event in events] == [
+        ("thinking", "first [redacted-env]", 1234), ("thinking", "second", 0),
+        *[("thinking", "bad", None)] * 5,
+        ("thinking", "one", None), ("thinking", "two", None),
+    ]
+    serialized = json.dumps(events)
+    assert ENV_SECRET not in serialized and "SIGNATURE_BYTES" not in serialized
+
+
+def test_codex_exec_reasoning_gives_one_record(tmp_path: Path) -> None:
+    session, _, _, _ = _session(tmp_path, harness="codex", environ={"API_KEY": ENV_SECRET})
+    session.consume(io.BytesIO(_stream(
+        {"type": "turn.started"},
+        _reasoning("item.completed", f"**Plan** first\nwith {ENV_SECRET}", ident="item_1"),
+        {"type": "item.completed", "item": {"id": "item_2", "type": "agent_message", "text": "ok"}},
+    )))
+    session.finish(0)
+    assert [(event["kind"], event["text"]) for event in _replay(tmp_path)] == [
+        ("thinking", "**Plan** first with [redacted-env]"), ("assistant", "ok"),
+    ]
 
 
 def test_replay_codex_reasoning_emits_one_timed_thinking_record(tmp_path: Path) -> None:
