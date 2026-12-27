@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import tarfile
@@ -27,7 +28,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Literal, Protocol
 
-from lib import artifact_store, epoch, lane_limit
+from lib import artifact_store, cloud_bundle, epoch, lane_limit
 from lib.brief.cloud_dev import (
     CloudBrief,
     CloudUploadTargets,
@@ -485,6 +486,7 @@ class CloudJobWorker:
         max_concurrent: int = DEFAULT_MAX_CONCURRENT,
         brief_builders: Mapping[str, BriefBuilder] | None = None,
         bundle_finalizer: BundleFinalizer | None = None,
+        recovery_dir: Path | None = None,
         clock: Callable[[], float] = time.time,
         log: Callable[[str], None] | None = None,
     ) -> None:
@@ -504,6 +506,7 @@ class CloudJobWorker:
         self.max_concurrent = max(1, int(max_concurrent))
         self.brief_builders = dict(brief_builders or {})
         self.bundle_finalizer = bundle_finalizer
+        self.recovery_dir = (recovery_dir or queue.path.parent / "cloud-dev-recovery").absolute()
         self.clock = clock
         self.log = log or (lambda _msg: None)
         with self.queue.connect() as conn:
@@ -771,6 +774,57 @@ class CloudJobWorker:
         if prefix:
             self._cleanup_prefix(job.request.repo, prefix)
 
+    def _fail_secret_rejection(
+        self,
+        job: Job,
+        work_dir: Path,
+        *,
+        now: float,
+        prefix: str,
+        rejection: cloud_bundle.BundleSecretError,
+    ) -> None:
+        try:
+            saved = self._save_rejected_work(job, work_dir, now)
+        except OSError as exc:
+            self._fail_job(
+                job,
+                now=now,
+                reason=(
+                    f"rejected work kept in storage at {prefix} "
+                    f"(local save failed: {type(exc).__name__}): {rejection}"
+                ),
+            )
+            return
+        self._fail_job(
+            job,
+            now=now,
+            reason=(
+                f"rejected work saved to {saved} (to recover, run `git fetch {saved / BUNDLE_KEY_NAME} HEAD` "
+                f"in a checkout): {type(rejection).__name__}: {rejection}"
+            ),
+            prefix=prefix,
+        )
+
+    def _save_rejected_work(self, job: Job, work_dir: Path, now: float) -> Path:
+        self.recovery_dir.mkdir(parents=True, exist_ok=True)
+        self.recovery_dir.chmod(0o700)
+        saved = self.recovery_dir / f"{check_id(job.id, 'job_id')}-{int(now)}"
+        saved.mkdir(mode=0o700)
+        try:
+            saved.chmod(0o700)
+            for name in (HANDOFF_KEY_NAME, MANIFEST_KEY_NAME, ARTIFACTS_KEY_NAME, BUNDLE_KEY_NAME):
+                source = work_dir / name
+                if not source.exists():
+                    continue
+                fd = os.open(saved / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "wb") as dest, source.open("rb") as src:
+                    os.fchmod(fd, 0o600)
+                    shutil.copyfileobj(src, dest)
+        except OSError:
+            shutil.rmtree(saved, ignore_errors=True)
+            raise
+        return saved
+
     def _prepare_artifact_payload(
         self,
         job: Job,
@@ -963,9 +1017,13 @@ class CloudJobWorker:
                         )
                         return "failed"
                     # Verify and push code bundle BEFORE publishing commit-linked PR artifacts.
-                    raw_res = self.bundle_finalizer.finalize_bundle(
-                        job, ctx.factory, bundle_path, handoff_text
-                    )
+                    try:
+                        raw_res = self.bundle_finalizer.finalize_bundle(
+                            job, ctx.factory, bundle_path, handoff_text
+                        )
+                    except cloud_bundle.BundleSecretError as exc:
+                        self._fail_secret_rejection(job, work_dir, now=now, prefix=prefix, rejection=exc)
+                        return "failed"
                     commit_oid, handoff_text, resolved_pr = self._unpack_bundle_result(raw_res)
                     effective_job = self._job_with_pr(job, resolved_pr)
                     published = self._publish_prepared_artifacts(
