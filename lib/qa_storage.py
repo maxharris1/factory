@@ -151,6 +151,8 @@ class StoredObject:
 class Storage(Protocol):
     def sign_upload(self, key: str, max_bytes: int, expires_s: int) -> UploadLink: ...
 
+    def sign_upload_prefix(self, prefix: str, max_bytes: int, expires_s: int) -> UploadLink: ...
+
     def sign_download(self, key: str, expires_s: int) -> DownloadLink: ...
 
     def fetch(self, key: str, dest: Path, max_bytes: int) -> bool: ...
@@ -237,6 +239,13 @@ def _check_key(key: object) -> str:
             or ".." in key or key.startswith("/")):
         raise ValueError("storage key must match [A-Za-z0-9._/-]+, hold no .. and not start with /")
     return key
+
+
+def _check_prefix(prefix: object) -> str:
+    checked = _check_key(prefix)
+    if not checked.endswith("/"):
+        raise ValueError("prefix must end with /")
+    return checked
 
 
 def _check_expires(expires_s: object) -> int:
@@ -341,6 +350,15 @@ class S3Storage:
 
     def sign_upload(self, key: str, max_bytes: int, expires_s: int) -> UploadLink:
         _check_key(key)
+        return self._post_form(key, {"key": key}, {"key": key}, max_bytes, expires_s)
+
+    def sign_upload_prefix(self, prefix: str, max_bytes: int, expires_s: int) -> UploadLink:
+        """The returned form has no `key` field: the uploader adds one that starts with `prefix`."""
+        _check_prefix(prefix)
+        return self._post_form(prefix, ["starts-with", "$key", prefix], {}, max_bytes, expires_s)
+
+    def _post_form(self, key: str, key_condition: dict[str, str] | list[str], key_fields: dict[str, str],
+                   max_bytes: int, expires_s: int) -> UploadLink:
         _check_expires(expires_s)
         if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes < 0:
             raise ValueError("max_bytes must be a non-negative integer")
@@ -352,7 +370,7 @@ class S3Storage:
             "expiration": (when + timedelta(seconds=expires_s)).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "conditions": [
                 {"bucket": self.bucket},
-                {"key": key},
+                key_condition,
                 ["content-length-range", 0, max_bytes],
                 {"x-amz-algorithm": _ALGORITHM},
                 {"x-amz-credential": credential},
@@ -363,7 +381,7 @@ class S3Storage:
         signature = hmac.new(_signing_key(self._secret_key, date, self.region), encoded.encode(),
                              hashlib.sha256).hexdigest()
         fields = {
-            "key": key,
+            **key_fields,
             "policy": encoded,
             "x-amz-algorithm": _ALGORITHM,
             "x-amz-credential": credential,
@@ -448,9 +466,7 @@ class S3Storage:
             query = {**query, "continuation-token": token}
 
     def delete_prefix(self, prefix: str) -> int:
-        _check_key(prefix)
-        if not prefix.endswith("/"):
-            raise ValueError("prefix must end with /")
+        _check_prefix(prefix)
         return sum(self.delete(key) for key in self.list_keys(prefix))
 
     def delete(self, key: str) -> bool:

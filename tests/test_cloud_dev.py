@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import io
 import json
 import tarfile
@@ -26,7 +28,7 @@ from lib.qa_runners import (
     UsageLimit,
     uncertain_submission,
 )
-from lib.qa_storage import DownloadLink, StoredObject, UploadLink
+from lib.qa_storage import DownloadLink, S3Storage, Storage, StoredObject, UploadLink, _signing_key
 from lib.queue import Job, JobRequest, SQLiteJobQueue
 
 
@@ -43,6 +45,17 @@ class _MemoryStorage:
             expires_s=expires_s,
             url=f"https://s3.example.test/upload/{key}",
             fields={"key": key, "x-amz-signature": "deadbeef" * 8},
+        )
+        self.signed_uploads.append(link)
+        return link
+
+    def sign_upload_prefix(self, prefix: str, max_bytes: int, expires_s: int) -> UploadLink:
+        link = UploadLink(
+            key=prefix,
+            max_bytes=max_bytes,
+            expires_s=expires_s,
+            url=f"https://s3.example.test/upload/{prefix}",
+            fields={"x-amz-signature": "deadbeef" * 8},
         )
         self.signed_uploads.append(link)
         return link
@@ -1152,3 +1165,84 @@ def test_runner_preference_and_same_tick_failover_past_disabled_cursor_cloud(tmp
     assert t5.failed == (j_unc.id,)
     assert cursor_runner.launch_attempts == 4
     assert claude_runner.launch_attempts == 3
+
+
+TELEMETRY_PREFIX = cloud_dev.dev_prefix("maxharris1/widgets", "job-1") + "telemetry/attempt-1/"
+
+
+def _s3_storage() -> S3Storage:
+    return S3Storage(
+        bucket="dev-bucket",
+        region="us-east-1",
+        access_key_id="AKIDEXAMPLE",
+        secret_key="example",
+        now=lambda: datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc),
+    )
+
+
+def test_sign_upload_prefix_policy() -> None:
+    storage = _s3_storage()
+
+    form = storage.sign_upload_prefix(TELEMETRY_PREFIX, 65536, 3600)
+    exact = storage.sign_upload(TELEMETRY_PREFIX + "0001.jsonl", 65536, 3600)
+
+    assert (form.key, form.max_bytes, form.expires_s) == (TELEMETRY_PREFIX, 65536, 3600)
+    assert form.url == exact.url == "https://s3.us-east-1.amazonaws.com/dev-bucket"
+    credential = "AKIDEXAMPLE/20261227/us-east-1/s3/aws4_request"
+    policy = json.loads(base64.b64decode(form.fields["policy"]))
+    assert policy == {
+        "expiration": "2026-12-27T13:00:00Z",
+        "conditions": [
+            {"bucket": "dev-bucket"},
+            ["starts-with", "$key", "dev/widgets/job-1/telemetry/attempt-1/"],
+            ["content-length-range", 0, 65536],
+            {"x-amz-algorithm": "AWS4-HMAC-SHA256"},
+            {"x-amz-credential": credential},
+            {"x-amz-date": "20261227T120000Z"},
+        ],
+    }
+    signature = hmac.new(
+        _signing_key("example", "20261227", "us-east-1"), form.fields["policy"].encode(), hashlib.sha256
+    ).hexdigest()
+    assert form.fields == {
+        "policy": form.fields["policy"],
+        "x-amz-algorithm": "AWS4-HMAC-SHA256",
+        "x-amz-credential": credential,
+        "x-amz-date": "20261227T120000Z",
+        "x-amz-signature": signature,
+    }
+
+    exact_policy = json.loads(base64.b64decode(exact.fields["policy"]))
+    assert exact.fields["key"] == exact.key
+    assert exact_policy["conditions"][1] == {"key": exact.key}
+    assert "starts-with" not in json.dumps(exact_policy)
+
+
+@pytest.mark.parametrize(
+    "prefix", ["", "/", "/dev/x/", "../x/", "dev/../x/", "dev/a..b/", "dev/x", "dev/x y/", "dev/x/\n"]
+)
+def test_sign_upload_prefix_refuses_unsafe_prefix(prefix: str) -> None:
+    with pytest.raises(ValueError):
+        _s3_storage().sign_upload_prefix(prefix, 10, 60)
+
+
+@pytest.mark.parametrize(("max_bytes", "expires_s"), [(-1, 60), (True, 60), (10, 0), (10, 604801)])
+def test_sign_upload_prefix_refuses_bad_limits(max_bytes: int, expires_s: int) -> None:
+    with pytest.raises(ValueError):
+        _s3_storage().sign_upload_prefix(TELEMETRY_PREFIX, max_bytes, expires_s)
+
+
+def test_memory_storage_prefix_form() -> None:
+    memory = _MemoryStorage()
+    storage: Storage = memory
+    for name in (n for n in vars(Storage) if not n.startswith("_")):
+        assert callable(getattr(memory, name, None)), name
+        assert callable(getattr(S3Storage, name, None)), name
+    assert "sign_upload_prefix" in vars(Storage)
+
+    form = storage.sign_upload_prefix(TELEMETRY_PREFIX, 65536, 3600)
+
+    assert (form.key, form.max_bytes, form.expires_s) == (TELEMETRY_PREFIX, 65536, 3600)
+    assert memory.signed_uploads == [form]
+    assert form.url not in repr(form)
+    assert form.fields["x-amz-signature"] not in repr(form)
