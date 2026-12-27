@@ -11,7 +11,8 @@ service script with a fixed argv:
 * waiter: deploy/waiter-service.sh <bot> restart;
 * Linear listener and tunnel: deploy/linear-webhook-service.sh restart;
 * sign-in broker: deploy/signin-broker-service.sh restart;
-* QA worker: deploy/qa-worker-service.sh restart.
+* QA worker: deploy/qa-worker-service.sh restart;
+* cloud dev worker: deploy/cloud-dev-worker-service.sh restart.
 
 Self-heal never sends a signal itself. The waiter service stops only its
 supervisor and that bot's `orch wait --autostart`, and each job's
@@ -24,7 +25,8 @@ Per component (its health label), in order:
 1. Only a component on this device that the registry expects and whose
    service this account owns (an autostart flag in ~/.config/factory:
    poller-autostart, waiter-autostart-<bot>, linear-webhook-autostart,
-   signin-broker-autostart, qa-worker-autostart) is
+   signin-broker-autostart, qa-worker-autostart,
+   cloud-dev-worker-autostart) is
    considered, so one account never acts on another user's services.
 2. A component held stopped (its *.stopped marker) is skipped: self-heal
    never overrides an operator's stop.
@@ -41,8 +43,10 @@ Per component (its health label), in order:
    old code or new, admits a sign-in meanwhile), and the QA worker while
    its heartbeat is `active` or orch.db has a running `qa` job or a
    launching or running QA lane (rechecked as it restarts);
-   the poller (at its cycle boundary) and a waiter (outside a claim) stop
-   at a safe point themselves.
+   the poller (at its cycle boundary), a waiter (outside a claim) and the
+   cloud dev worker (between ticks) stop at a safe point themselves. The
+   cloud dev worker does not wait for its remote runs: they persist in
+   orch.db and the replacement worker adopts them.
 5. Backoff: a successful stale-code restart is a version update. It does
    not use the budget when the component was seen running the commit of
    its previous update; otherwise it counts. Down restarts, failed restart
@@ -134,6 +138,7 @@ SETTLE_SECONDS = 60
 FLAP_CHANGES = 3
 COMMAND_TIMEOUT = 900
 POLLER_STOP_WAIT = "300"
+CLOUD_DEV_STOP_WAIT = "300"
 LOG_NAME = "self-heal.log"
 STATE_NAME = "self-heal.state.json"
 
@@ -141,7 +146,13 @@ POLLER_SERVICE = "poller"
 LISTENER_SERVICE = "linear-webhook"
 SIGNIN_BROKER_SERVICE = "signin-broker"
 QA_WORKER_SERVICE = "qa-worker"
-HOST_SERVICES = (POLLER_SERVICE, LISTENER_SERVICE, SIGNIN_BROKER_SERVICE, QA_WORKER_SERVICE)
+CLOUD_DEV_WORKER_SERVICE = "cloud-dev-worker"
+HOST_SERVICES = (POLLER_SERVICE, LISTENER_SERVICE, SIGNIN_BROKER_SERVICE, QA_WORKER_SERVICE,
+                 CLOUD_DEV_WORKER_SERVICE)
+STOP_WAITS: Mapping[str, Mapping[str, str]] = {
+    POLLER_SERVICE: {"ORCH_POLL_STOP_WAIT": POLLER_STOP_WAIT},
+    CLOUD_DEV_WORKER_SERVICE: {"ORCH_CLOUD_DEV_WORKER_STOP_WAIT": CLOUD_DEV_STOP_WAIT},
+}
 
 RESTART = "restart"
 SKIP = "skip"
@@ -253,6 +264,7 @@ def service_of(component: str, bot: str) -> str | None:
         health.TUNNEL: LISTENER_SERVICE,
         health.SIGNIN_BROKER: SIGNIN_BROKER_SERVICE,
         health.QA_WORKER: QA_WORKER_SERVICE,
+        health.CLOUD_DEV_WORKER: CLOUD_DEV_WORKER_SERVICE,
     }.get(component)
 
 
@@ -261,6 +273,10 @@ def service_argv(service: str, deploy: Path) -> list[str]:
         return [str(deploy / f"{service}-service.sh"), "restart"]
     bot = service.split(":", 1)[1]
     return [str(deploy / "waiter-service.sh"), bot, "restart"]
+
+
+def service_env(service: str, environ: Mapping[str, str]) -> dict[str, str]:
+    return {**environ, **STOP_WAITS.get(service, {})}
 
 
 def service_log(service: str, state_dir: Path) -> Path:
@@ -773,9 +789,7 @@ def heal(
             note(actions[index], key)
             continue
         if action.service not in done:
-            env = dict(child_env)
-            if action.service == POLLER_SERVICE:
-                env["ORCH_POLL_STOP_WAIT"] = POLLER_STOP_WAIT
+            env = service_env(action.service, child_env)
             fenced = action.service == SIGNIN_BROKER_SERVICE and action.state != health.DOWN
             with (signin_fence(facts.db, facts.machines, now + clock() - begun) if fenced
                   else nullcontext(True)) as admitted:

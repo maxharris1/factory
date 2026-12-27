@@ -295,7 +295,8 @@ stop() {
         stop_orphans
         return
     fi
-    kill -TERM "$pid" 2>/dev/null || true
+    # $STOPPED makes the supervisor send its worker one SIGTERM. Signalling the supervisor
+    # sends two, which can deadlock a worker started before #7702.
     for ((i = 0; i < STOP_WAIT * 10; i++)); do
         if ! kill -0 "$pid" 2>/dev/null; then
             echo "stopped cloud dev worker supervisor (pid ${pid})"

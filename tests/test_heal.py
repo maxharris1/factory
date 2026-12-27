@@ -20,7 +20,8 @@ from tests.test_health import orch as orch_config
 
 NOW = 1_800_000_000.0
 CHECKOUT = "ba9876543210"
-OWNED = frozenset({"poller", "waiter:codex-bot", "linear-webhook", "signin-broker", "qa-worker"})
+OWNED = frozenset({"poller", "waiter:codex-bot", "linear-webhook", "signin-broker", "qa-worker",
+                   "cloud-dev-worker"})
 SECRETS = {
     "FACTORY_WEBHOOK_URL": "https://hooks.example.test/secret-path",
     "FACTORY_WEBHOOK_AUTH": "Bearer secret-auth-value",
@@ -78,6 +79,7 @@ def test_a_healthy_component_is_left_alone() -> None:
     ("linear-listener", "", "linear-webhook"),
     ("signin-broker", "", "signin-broker"),
     ("qa-worker", "", "qa-worker"),
+    ("cloud-dev-worker", "", "cloud-dev-worker"),
 ])
 def test_stale_code_restarts_an_idle_component(name: str, bot: str, service: str) -> None:
     (action,) = heal.decide(report(component(name, bot=bot, version="0123456789ab")), {},
@@ -666,6 +668,82 @@ def test_qa_worker_decisions_are_recorded_and_published(
     shown = heal.published(item, row, None, NOW)
     assert (shown["decision"], shown["code"], shown["reason"]) == (
         *recorded, heal.HEAL_REASONS[recorded[1]])
+
+
+STALE_CLOUD_DEV = component("cloud-dev-worker", bot="", version="0123456789ab")
+NEVER_SEEN_CLOUD_DEV = component("cloud-dev-worker", bot="", state="down", reason="never seen",
+                                 pid=None, version="unknown")
+
+
+def test_a_stale_cloud_dev_worker_restarts_with_its_own_service_script(tmp_path: Path) -> None:
+    _, runs, _ = run_heal(tmp_path, report(STALE_CLOUD_DEV))
+    ((argv, env, log_path),) = runs.calls
+    assert argv == ["/srv/factory/deploy/cloud-dev-worker-service.sh", "restart"]
+    assert log_path == tmp_path / "cloud-dev-worker-service.log"
+    assert env == {"PATH": "/usr/bin", "ORCH_CLOUD_DEV_WORKER_STOP_WAIT": "300"}
+
+
+def test_a_current_cloud_dev_worker_is_left_alone(tmp_path: Path) -> None:
+    actions, runs, _ = run_heal(tmp_path, report(component("cloud-dev-worker", bot="")))
+    assert (actions, runs.calls) == ([], [])
+
+
+@pytest.mark.parametrize("item", [STALE_CLOUD_DEV, NEVER_SEEN_CLOUD_DEV], ids=["stale", "never-seen"])
+def test_the_cloud_dev_worker_obeys_its_autostart_flag_and_stop_marker(
+        tmp_path: Path, item: dict) -> None:
+    config = tmp_path / "config"
+    state = tmp_path / "state"
+    config.mkdir()
+    state.mkdir()
+
+    def step() -> tuple[list, int]:
+        host = heal.facts_for("box", config, state, None, NOW)
+        actions, runs, _ = run_heal(state, report(item), host=host)
+        return [(a.kind, a.reason) for a in actions], len(runs.calls)
+
+    assert step() == ([], 0)
+    (config / "cloud-dev-worker-autostart").touch()
+    (state / "cloud-dev-worker.stopped").touch()
+    assert step() == ([(SKIP, heal.HELD_STOPPED)], 0)
+    (state / "cloud-dev-worker.stopped").unlink()
+    ((kind, _),), calls = step()
+    assert (kind, calls) == (RESTART, 1)
+
+
+def test_a_cloud_dev_worker_without_heartbeats_is_replaced_then_follows_each_deploy(
+        tmp_path: Path) -> None:
+    runs = Runs()
+    run_heal(tmp_path, report(NEVER_SEEN_CLOUD_DEV), runs=runs)
+    assert len(runs.calls) == 1
+
+    replacement = component("cloud-dev-worker", bot="", pid=5000, started_at=NOW + 5)
+    run_heal(tmp_path, report(replacement), now=NOW + 120, runs=runs)
+    assert len(runs.calls) == 1
+
+    commits = [f"{n:012x}" for n in range(1, 6)]
+    running = CHECKOUT
+    for step, commit in enumerate(commits, start=2):
+        stale = {**replacement, "version": running, "stale_code": True}
+        run_heal(tmp_path, {**report(stale), "code_version": commit}, now=NOW + step * 120, runs=runs)
+        running = commit
+    assert len(runs.calls) == 1 + len(commits)
+
+
+@pytest.mark.parametrize("item, host, recorded", [
+    (NEVER_SEEN_CLOUD_DEV, {}, ("restart", "restarted")),
+    (STALE_CLOUD_DEV, {}, ("restart", "restarted")),
+    (STALE_CLOUD_DEV, {"held": frozenset({"cloud-dev-worker"})}, ("skip", "held-stopped")),
+    (STALE_CLOUD_DEV, {"qa_busy": True}, ("restart", "restarted")),
+])
+def test_cloud_dev_worker_decisions_are_recorded_and_published(
+        tmp_path: Path, item: dict, host: dict, recorded: tuple[str, str]) -> None:
+    from tests.test_heal_publish import health_db
+
+    db = health_db(tmp_path)
+    run_heal(tmp_path, report(item), host=facts(db=db, **host))
+    row = heal.read_decisions(db)[("cloud-dev-worker", "box", "")]
+    shown = heal.published(item, row, None, NOW)
+    assert (shown["decision"], shown["code"]) == recorded
 
 
 def test_orch_heal_reads_the_report_from_stdin(tmp_path: Path, monkeypatch) -> None:
