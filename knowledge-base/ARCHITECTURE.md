@@ -213,6 +213,16 @@ claims, starts, retries and [failover](../lib/dispatch/jobs.py) for the same
 repository, ticket, action, source comment and head
 ([placement and recovery tests](../tests/test_qa_proof_placement.py)).
 
+Operators manage qualification through `python -m lib.qa_proof_placement`:
+`require` opts a repository and action in with explicit probes, a maximum receipt
+age (at most 24 hours) and the operator's name; `measure` runs those probes as
+the target account on a device and stores the resulting receipt; `status` opens
+the database read-only to list requirements, receipt verdicts with 12-character
+digest prefixes and active attempts; `settle --confirmed-gone` ends a `submitted`
+attempt once the operator has confirmed its worker is gone and records a
+`qa-proof-settled` job event; `withdraw` removes the requirement while keeping
+all recorded attempt history ([operator path tests](../tests/test_qa_proof_placement.py)).
+
 Follow the QA path from [configuration](../lib/factory_md.py) through
 [dispatch](../lib/dispatch/qa.py) to [collection](../lib/qa_cloud.py).
 The [poller](../lib/poll/source.py) reads `qa.lane.prerequisites` from the
