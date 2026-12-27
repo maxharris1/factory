@@ -2547,7 +2547,8 @@ VENUE_OP_KEYS = {
     "ticket-override": frozenset({"target", "op", "repo", "ticket_id", "override"}),
 }
 MAX_VENUE_REPOS = 64
-RESTART_COMPONENT = re.compile(r"waiters|poller|linear-webhook|signin-broker|qa-worker|waiter:[a-z0-9-]{1,39}")
+RESTART_COMPONENT = re.compile(
+    r"waiters|poller|linear-webhook|signin-broker|qa-worker|cloud-dev-worker|waiter:[a-z0-9-]{1,39}")
 MAX_ROUTING_HARNESSES = 8
 
 

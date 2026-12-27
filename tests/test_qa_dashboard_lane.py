@@ -1124,6 +1124,29 @@ def test_the_sign_in_lane_lists_the_live_drawer_job_as_steerable_on_its_floor_ti
     assert snapshot["slots"]["box"] == {"name": "pc", "running": len(rows), "slot_max": pc["slot_max"]}
 
 
+def test_the_sign_in_lane_seeds_a_running_thoughts_job_with_each_providers_thought(tmp_path: Path) -> None:
+    lane = _load_lane()
+    process = boot(tmp_path)
+    try:
+        origin = ready_url(process).rstrip("/")
+        browser = _signed_in_drawer(origin, lane)
+        page = browser.call(f"{lane.DRAWER_PREFIX}/")[1].decode()
+        status, body = browser.call("/status.json", address_bar=True)
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+    assert status == 200
+    run = tmp_path / "lane" / "run" / "session-drawer"
+    job = json.loads((run / "drawer.json").read_text())["thoughts"]
+    assert f"thoughts: {job}" in re.search(r'<p id="drawer-jobs">(.*?)</p>', page).group(1)
+    (row,) = [row for row in json.loads(body)["running"] if row["job"] == job[:8]]
+    assert row["telemetry"]["has_stream"] is True
+    records = _records(run, job)
+    assert [record["kind"] for record in records] == ["thinking"] * 4
+    *texts, empty = [record["text"] for record in records]
+    assert [text.split()[0] for text in texts] == ["Claude", "Codex", "Cursor"] and empty is None
+
+
 def test_the_sign_in_lane_seeds_rail_telemetry_for_the_live_none_and_replay_jobs(tmp_path: Path) -> None:
     lane = _load_lane()
     process = boot(tmp_path)

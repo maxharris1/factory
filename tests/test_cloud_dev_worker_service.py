@@ -11,13 +11,19 @@ import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
+from lib import cloud_dev, heal, health
+from lib.commands import cloud_dev as cloud_dev_cmd
+from lib.queue import JobRequest, SQLiteJobQueue
 from tests import procs
 from tests.conftest import reap_home, sandbox_env
 from tests.procs import alive
+from tests.test_cloud_dev import _factory, _FakePoster, _FakePublisher, _FakeRunner, _MemoryStorage
+from tests.test_heal import NEVER_SEEN_CLOUD_DEV, NOW, STALE_CLOUD_DEV, WEBHOOK, component, facts, report
 
 ROOT = Path(__file__).resolve().parents[1]
 UNIT = ROOT / "deploy" / "orch-cloud-dev-worker.service"
@@ -116,19 +122,22 @@ def _state(home: Path) -> Path:
     return home / ".local/state/factory"
 
 
-def _service(home: Path, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
+def _env(home: Path, **extra: str) -> dict[str, str]:
     env = sandbox_env(
         home,
         **{"PATH": "/usr/bin:/bin", "ORCH_CLOUD_DEV_WORKER_RESTART_SEC": "0.2", **extra},
     )
-    env = {
+    return {
         name: value
         for name, value in env.items()
         if value != "<unset>" and (name != "ORCH_DB" or name in extra)
     }
+
+
+def _service(home: Path, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
     done = subprocess.run(
         ["bash", str(SERVICE), *args],
-        env=env,
+        env=_env(home, **extra),
         text=True,
         capture_output=True,
         timeout=60,
@@ -356,3 +365,288 @@ def test_reboot_cron_line_reaches_ensure_after_custom_state_dir_removed(home: Pa
     )
     assert cron.returncode == 79, cron.stderr
     assert "refusing to ensure" in (_state(home) / "cloud-dev-worker-service.log").read_text()
+
+
+@pytest.fixture
+def run_worker(monkeypatch: pytest.MonkeyPatch):
+    def run(db: Path, worker: object, *argv: str) -> int:
+        monkeypatch.setattr(cloud_dev_cmd, "_runtime_config", lambda _path: None)
+        monkeypatch.setattr(cloud_dev_cmd, "_build_worker", lambda *_args, **_kw: worker)
+        return cloud_dev_cmd._cloud_dev_worker(["--db", str(db), *argv])
+
+    previous = signal.getsignal(signal.SIGTERM)
+    yield run
+    signal.signal(signal.SIGTERM, previous)
+
+
+class _Ticks:
+    def __init__(self, on_tick) -> None:
+        self.count = 0
+        self._on_tick = on_tick
+
+    def tick(self) -> None:
+        self.count += 1
+        self._on_tick()
+
+
+def _beats(db: Path) -> list[health.Heartbeat]:
+    return [row for row in health.read_heartbeats(db) or () if row.component == "cloud-dev-worker"]
+
+
+def test_long_running_worker_beats_its_loaded_commit_before_the_first_tick_ends(
+    tmp_path: Path, run_worker
+) -> None:
+    db = tmp_path / "orch.db"
+    SQLiteJobQueue(db, clock=time.time)
+    during: list[health.Heartbeat] = []
+
+    def tick() -> None:
+        during.extend(_beats(db))
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    assert run_worker(db, _Ticks(tick)) == 0
+
+    (beat,) = during
+    host = health.orch_host(health.load_machines(None))
+    assert (beat.device, beat.bot, beat.pid) == (host, "", os.getpid())
+    assert beat.version == health.LOADED_VERSION
+    assert beat.stopped_at is None
+    (last,) = _beats(db)
+    assert last.stopped_at is not None
+
+
+def test_once_runs_a_single_tick_and_writes_no_heartbeat(tmp_path: Path, run_worker) -> None:
+    db = tmp_path / "orch.db"
+    SQLiteJobQueue(db, clock=time.time)
+    worker = _Ticks(lambda: None)
+    assert run_worker(db, worker, "--once") == 0
+    assert (worker.count, _beats(db)) == (1, [])
+
+
+def test_sigterm_mid_launch_finishes_the_tick_and_the_replacement_adopts_the_run(
+    tmp_path: Path, run_worker
+) -> None:
+    db = tmp_path / "orch.db"
+    queue = SQLiteJobQueue(db, clock=time.time)
+    storage, publisher, poster = _MemoryStorage(), _FakePublisher(), _FakePoster()
+
+    class _TermedMidLaunch(_FakeRunner):
+        def launch(self, lane):
+            for _ in range(2):
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(0.01)
+            return super().launch(lane)
+
+    runner = _TermedMidLaunch()
+    job = queue.enqueue(
+        JobRequest(
+            repo="maxharris1/factory",
+            ticket_id="7702",
+            action="plan",
+            recipient="claude",
+            source_comment_id="c-1",
+            timeout_seconds=1800,
+            detail=json.dumps(
+                {
+                    "action": "plan",
+                    "source_issue": "#7702",
+                    "venue": {"venue": "cloud", "reason": "weighted-draw-cloud"},
+                }
+            ),
+        ),
+        dedupe_key="cld-restart",
+    )
+
+    def worker() -> cloud_dev.CloudJobWorker:
+        return cloud_dev.CloudJobWorker(
+            queue,
+            storage=storage,
+            runners={"claude-cloud": runner},
+            repo_context=lambda _repo: cloud_dev.CloudRepoContext(
+                factory=_factory(), visibility="public", tracker="github"
+            ),
+            poster=poster,
+            publisher_for=lambda _tracker: publisher,
+        )
+
+    def run_row() -> tuple[str, str]:
+        with queue.connect() as conn:
+            row = conn.execute(
+                "SELECT state, agent_id FROM cloud_dev_runs WHERE job_id = ?", (job.id,)
+            ).fetchone()
+        return row["state"], row["agent_id"]
+
+    assert run_worker(db, worker()) == 0
+    assert run_row() == ("launched", "agent-1")
+
+    prefix = cloud_dev.dev_prefix("maxharris1/factory", job.id)
+    storage.objects[prefix + "handoff.md"] = (
+        b"<!-- orch:v1 kind=plan from=claude-bot role=builder round=1/2 ac=met -->\nEstimate: 10\n\n- ac-1: Done.\n"
+    )
+    runner.statuses["agent-1"] = "ended"
+    assert run_worker(db, worker(), "--once") == 0
+
+    assert runner.launch_attempts == 1
+    assert [job_id for job_id, _, _ in poster.comments] == [job.id]
+    with queue.connect() as conn:
+        assert conn.execute("SELECT state FROM jobs WHERE id = ?", (job.id,)).fetchone()["state"] == "done"
+
+
+REAL_COMMAND_ORCH = """#!{python}
+import os, sys, time
+from pathlib import Path
+
+sys.path[:0] = {path!r}
+from lib.commands import cloud_dev
+
+home = Path(os.environ["HOME"])
+
+
+def note(line):
+    with (home / "ticks").open("a") as handle:
+        handle.write(f"{{line}} {{os.getpid()}}\\n")
+
+
+class Worker:
+    def tick(self):
+        note("begin")
+        while not (home / "release").exists():
+            time.sleep(0.02)
+        note("end")
+
+
+with (home / "starts").open("a") as handle:
+    handle.write(f"{{os.getpid()}} {{os.environ['ORCH_DB']}}\\n")
+cloud_dev._runtime_config = lambda _path: None
+cloud_dev._build_worker = lambda *_args, **_kw: Worker()
+sys.exit(cloud_dev._cloud_dev_worker(sys.argv[2:]))
+"""
+
+
+def _real_command(home: Path) -> Path:
+    orch = home / ".local/bin/orch"
+    orch.write_text(
+        REAL_COMMAND_ORCH.format(python=sys.executable, path=[str(ROOT), *filter(None, sys.path)]),
+        encoding="utf-8",
+    )
+    return orch
+
+
+@POSIX_ONLY
+def test_a_burst_of_sigterms_mid_tick_never_blocks_the_worker(home: Path) -> None:
+    ticks = home / "ticks"
+    _state(home).mkdir(parents=True)
+    env = sandbox_env(home, ORCH_DB=str(_state(home) / "orch.db"))
+    with subprocess.Popen([str(_real_command(home)), "cloud-dev-worker"], env=env) as worker:
+        try:
+            _wait_for(ticks.exists)
+            for _ in range(5000):
+                worker.send_signal(signal.SIGTERM)
+            (home / "release").touch()
+            assert worker.wait(timeout=20) == 0
+        finally:
+            worker.kill()
+    assert ticks.read_text().splitlines() == [f"begin {worker.pid}", f"end {worker.pid}"]
+
+
+@POSIX_ONLY
+def test_stop_sends_the_worker_a_single_sigterm(home: Path) -> None:
+    orch = home / ".local/bin/orch"
+    orch.write_text(
+        FAKE_ORCH.replace(
+            "def on_term(*_):\n    sys.exit(0)\n",
+            "def on_term(*_):\n"
+            "    with (Path(os.environ['HOME']) / 'terms').open('a') as handle:\n"
+            "        handle.write('term\\n')\n"
+            "    signal.setitimer(signal.ITIMER_REAL, 1)\n\n\n"
+            "signal.signal(signal.SIGALRM, lambda *_: sys.exit(0))\n",
+        ),
+        encoding="utf-8",
+    )
+    assert _service(home, "start").returncode == 0
+    (worker,) = _wait_for(lambda: _starts(home))
+    time.sleep(0.5)
+    assert _service(home, "stop").returncode == 0
+    assert not alive(worker)
+    assert (home / "terms").read_text().splitlines() == ["term"]
+
+
+@POSIX_ONLY
+def test_service_restart_waits_for_the_tick_in_flight_then_replaces_the_worker(home: Path) -> None:
+    _real_command(home)
+    ticks = home / "ticks"
+
+    def lines() -> list[str]:
+        return ticks.read_text().splitlines() if ticks.exists() else []
+
+    assert _service(home, "start").returncode == 0
+    _wait_for(lines)
+    (old,) = _starts(home)
+
+    with ThreadPoolExecutor(1) as pool:
+        restart = pool.submit(_service, home, "restart")
+        try:
+            _wait_for((_state(home) / "cloud-dev-worker.stopped").exists)
+            time.sleep(1)
+            assert alive(old) and not restart.done()
+            assert lines() == [f"begin {old}"]
+        finally:
+            (home / "release").touch()
+        assert restart.result().returncode == 0
+
+    new = _wait_for(lambda: _starts(home)[1:])[0]
+    _wait_for(lambda: f"end {new}" in lines())
+    assert lines()[:3] == [f"begin {old}", f"end {old}", f"begin {new}"]
+    beats = {beat.pid: beat for beat in _beats(_state(home) / "orch.db")}
+    assert (beats[new].version, beats[new].stopped_at) == (health.LOADED_VERSION, None)
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("item", [NEVER_SEEN_CLOUD_DEV, STALE_CLOUD_DEV], ids=["never-seen", "stale"])
+@pytest.mark.parametrize("stop_first", [True, False], ids=["stopped-meanwhile", "running"])
+def test_self_heal_keeps_a_worker_stopped_while_it_restarts_the_poller(
+    home: Path, item: dict, stop_first: bool
+) -> None:
+    assert _service(home, "start").returncode == 0
+    _wait_for(lambda: _starts(home))
+    marker = _state(home) / "cloud-dev-worker.stopped"
+
+    def run(argv, env, log_path) -> int:
+        if Path(argv[0]).name != "poller-service.sh":
+            return heal.run_service(argv, env, log_path)
+        if stop_first:
+            assert _service(home, "stop").returncode == 0
+            assert _service(home, "status").returncode == 3 and marker.exists()
+        return 0
+
+    actions = heal.heal(
+        report(component("poller", bot="", version="0123456789ab"), item),
+        facts=facts(), state_dir=_state(home), deploy=ROOT / "deploy", webhook=WEBHOOK,
+        environ=_env(home), now=NOW, run=run,
+    )
+
+    worker = heal.load_state(_state(home) / heal.STATE_NAME, print)[item["label"]]
+    if stop_first:
+        assert (_service(home, "status").returncode, marker.exists(), len(_starts(home))) == (3, True, 1)
+        assert (actions[-1].kind, actions[-1].reason) == (heal.SKIP, heal.HELD_STOPPED)
+        assert (worker.restarted_at, worker.attempts, worker.failures) == (None, [], [])
+    else:
+        _wait_for(lambda: len(_starts(home)) == 2)
+        assert (_service(home, "status").returncode, marker.exists()) == (0, False)
+        assert (actions[-1].kind, worker.restarted_at) == (heal.RESTART, NOW)
+
+
+@POSIX_ONLY
+def test_only_an_operator_restart_clears_a_stop(home: Path) -> None:
+    marker = _state(home) / "cloud-dev-worker.stopped"
+    assert _service(home, "stop").returncode == 0
+
+    held = _service(home, "restart", "--unless-held")
+    assert (held.returncode, marker.exists(), _starts(home)) == (heal.HELD_EXIT, True, [])
+    assert "held stopped" in held.stdout
+    assert _service(home, "restart", "--unless-hled").returncode == 2
+    assert marker.exists()
+
+    assert _service(home, "restart").returncode == 0
+    _wait_for(lambda: _starts(home))
+    assert not marker.exists()

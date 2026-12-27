@@ -423,11 +423,27 @@ and pre-submission `RunnerOutage` (failing closed on `LaunchFailed` and
 presigned S3 upload links and smart app-boot briefs in canonical stage order
 (`setup`, `boot`, `doctor`, `fixtures_load`; [cloud briefs](../lib/brief/cloud_dev.py)),
 and cleans up S3 prefixes after completion ([worker tests](../tests/test_cloud_dev.py)).
+When the bundle secret scan rejects a ready build, the worker pushes and publishes
+nothing. It copies the uploaded files to an owner-only directory under
+`cloud-dev-recovery/` beside the queue database and records that path in the run's
+error. If the copy fails, it keeps the S3 prefix instead
+([rejection test](../tests/test_cloud_bundle.py)).
 A `claude-cloud` session never reports that it ended, so while a runner says
 `running` the worker checks S3 each tick. Once `handoff.md`, `manifest.json`, any
 listed attachments and a ready build's `changes.bundle` are all uploaded, it downloads
 them, stops the session and collects the run from those copies. A failed or short
 download leaves the session and its uploads alone until the next tick.
+
+The long-running worker writes a [health heartbeat](../lib/health.py) naming the
+commit it loaded, so [self-heal](../lib/heal.py) restarts it when the checkout moves
+on or it is down. A project's `qa_storage` makes it an expected component, so a
+worker with no heartbeat yet reads as down and is replaced once. The
+[service script](../deploy/cloud-dev-worker-service.sh) rechecks the stop marker under
+its lock, so a worker an operator stopped during the pass stays stopped. On SIGTERM the
+[worker](../lib/commands/cloud_dev.py) finishes its tick before it exits. Its remote
+runs stay in `orch.db` for the replacement to collect
+([restart tests](../tests/test_cloud_dev_worker_service.py),
+[self-heal tests](../tests/test_heal.py)).
 
 Rich visual context and commit-linked review packets publish through the
 tracker-pluggable [artifact store](../lib/artifact_store.py): GitHub public
@@ -442,6 +458,10 @@ fast-forward ancestry, `handoff.md` head matching, and
 pinning PR Artifacts to the exact pushed commit SHA; UI `build`/`fix` `kind=ready`
 jobs require self-verification proof, while broken app environments fail cleanly
 via `kind=stuck` without a code bundle ([bundle tests](../tests/test_cloud_bundle.py)).
+The [bundle scanner](../lib/cloud_bundle.py) compares raw file contents in each
+commit with the same path at the scan base. An unrelated edit can leave an
+existing fixture intact. [Regression tests](../tests/test_cloud_bundle.py) cover
+changed private-key bodies, extra copies, moves and secrets removed before the tip.
 
 A box or device job finds `bin/guard` first on its PATH. Its `gh` and its
 pre-push hook [refuse text that reads as a secret](../lib/outbound.py) before it

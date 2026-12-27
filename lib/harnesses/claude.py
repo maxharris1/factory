@@ -10,6 +10,7 @@ from lib.harnesses import AccountIsolation, SignInSpec, StreamFlags, register
 
 CLAUDE_BG_WAIT_ENV = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
 CLAUDE_SECURE_STORAGE_ENV = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+THOUGHT_DISPLAY = "--thinking-display"
 CLAUDE_EVENTS = frozenset({"system", "assistant", "user", "result"})
 
 
@@ -72,6 +73,24 @@ class ClaudeDriver:
             True,
             "claude wrapper" if wrapper else "claude",
         )
+
+    def thought_flags(self, argv: Sequence[str]) -> list[str]:
+        cmd = list(argv)
+        options = cmd[: cmd.index("--")] if "--" in cmd else cmd
+        if "-p" not in options and "--print" not in options:
+            return cmd
+        if any(part.partition("=")[0] == THOUGHT_DISPLAY for part in options):
+            return cmd
+        pairs = list(zip(options, options[1:]))
+        if "--output-format=stream-json" in options:
+            at = options.index("--output-format=stream-json") + 1
+        elif ("--output-format", "stream-json") in pairs:
+            at = pairs.index(("--output-format", "stream-json")) + 2
+        else:
+            return cmd
+        if options[at : at + 1] == ["--verbose"]:
+            at += 1
+        return [*cmd[:at], THOUGHT_DISPLAY, "summarized", *cmd[at:]]
 
     def event_kind(self, event: Mapping[str, Any]) -> object:
         return event.get("type")
