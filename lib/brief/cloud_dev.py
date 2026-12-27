@@ -24,10 +24,13 @@ Renders self-contained prompts for zero-credential cloud dev sandboxes:
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 from dataclasses import dataclass, field
+from pathlib import Path
 
+from lib import cloud_telemetry_collector, telemetry
 from lib.artifact_store import AppBootDecision, AppBootInput, decide_app_boot
 from lib.factory_md import FactoryConfig, QaConfig, QaLane
 from lib.feeder.template import parse_intake
@@ -39,6 +42,21 @@ MAX_CLOUD_BRIEF_BYTES = 120_000
 _TRUNCATION_MARKER = "\n\n[Ticket body truncated to fit cloud argv brief limit; inspect repository files directly.]\n"
 _URL_RE = re.compile(r"^https?://\S+$")
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_COLLECTOR_EOF = "ORCH_COLLECTOR_EOF"
+_COLLECTOR_STOP = (
+    'python3 -I "$HOME/.orch-telemetry/collector.py" stop --config "$HOME/.orch-telemetry/config.json"'
+    " >/dev/null 2>&1 || true"
+)
+
+
+@dataclass(frozen=True)
+class CloudTelemetryForm:
+    """The prefix-scoped POST form one attempt's collector uploads to; `link.key` is the prefix."""
+
+    link: UploadLink
+    job_id: str
+    attempt: int
+    harness: str
 
 
 @dataclass(frozen=True)
@@ -49,6 +67,7 @@ class CloudUploadTargets:
     manifest: UploadLink
     artifacts: UploadLink
     bundle: UploadLink | None = None
+    telemetry: CloudTelemetryForm | None = None
 
 
 @dataclass(frozen=True)
@@ -66,6 +85,44 @@ def _curl_post_cmd(link: UploadLink, local_path: str) -> str:
         parts.extend(["-F", f"{key}={value}"])
     parts.extend(["-F", f"file=@{local_path}", link.url])
     return " ".join(shlex.quote(part) for part in parts)
+
+
+def _telemetry_start_section(targets: CloudUploadTargets) -> list[str]:
+    form = targets.telemetry
+    if form is None or not telemetry.enabled(os.environ):
+        return []
+    source = Path(cloud_telemetry_collector.__file__).read_text(encoding="utf-8")
+    if _COLLECTOR_EOF in source or "```" in source:
+        raise ValueError("the telemetry collector source would end its own heredoc or code block")
+    config = {
+        "url": form.link.url,
+        "fields": form.link.fields,
+        "prefix": form.link.key,
+        "job_id": form.job_id,
+        "attempt": form.attempt,
+        "harness": form.harness,
+        "counters_only": not telemetry.text_enabled(os.environ),
+    }
+    return [
+        "## Step 1: start the telemetry collector",
+        "Before anything else, run this block once, exactly as written, from the directory your session started in.",
+        "It prints nothing, works outside the repository and cannot fail the job. Do not debug or retry it.",
+        "```bash",
+        '( umask 077 && d="$HOME/.orch-telemetry" && mkdir -p "$d" &&',
+        f"cat > \"$d/collector.py\" <<'{_COLLECTOR_EOF}' &&",
+        source.removesuffix("\n"),
+        _COLLECTOR_EOF,
+        "python3 -I - \"$d\" <<'ORCH_CONFIG_EOF' &&",
+        "import json, os, sys",
+        f"config = {config!a}",
+        'config.update(cwd=os.getcwd(), state_dir=os.path.join(sys.argv[1], "state"))',
+        'with open(os.path.join(sys.argv[1], "config.json"), "w") as out:',
+        "    json.dump(config, out)",
+        "ORCH_CONFIG_EOF",
+        'python3 -I "$d/collector.py" start --config "$d/config.json" ) >/dev/null 2>&1 || true',
+        "```",
+        "",
+    ]
 
 
 def render_upload_instructions(
@@ -90,7 +147,20 @@ def render_upload_instructions(
         "   ```bash",
         "   tar -czf ./cloud-out/artifacts.tar.gz -C ./cloud-out/artifacts .",
         "   ```",
-        "4. Upload each file with these exact commands:",
+    ]
+    step = 4
+    if targets.telemetry is not None and telemetry.enabled(os.environ):
+        lines.extend(
+            [
+                "4. Stop the telemetry collector. It uploads its final batch within about 10 seconds:",
+                "   ```bash",
+                f"   {_COLLECTOR_STOP}",
+                "   ```",
+            ]
+        )
+        step = 5
+    lines += [
+        f"{step}. Upload each file with these exact commands:",
         "   ```bash",
         f"   {_curl_post_cmd(targets.handoff, './cloud-out/handoff.md')}",
         f"   {_curl_post_cmd(targets.manifest, './cloud-out/manifest.json')}",
@@ -107,7 +177,7 @@ def render_upload_instructions(
     lines.extend(
         [
             "   ```",
-            "5. NEVER echo, log, or copy any presigned upload URL, SigV4 field, secret, Tailscale address, or host path into `handoff.md` or `manifest.json`.",
+            f"{step + 1}. NEVER echo, log, or copy any presigned upload URL, SigV4 field, secret, Tailscale address, or host path into `handoff.md` or `manifest.json`.",
         ]
     )
     return "\n".join(lines)
@@ -300,6 +370,7 @@ def render_cloud_plan_brief(
             f"- Bot identity: `{bot_name}`",
             f"- App boot decision: `{boot_decision.requirement}` (`{boot_decision.reason}`)",
             "",
+            *_telemetry_start_section(targets),
             _app_boot_section(boot_decision, lane, qa=factory.qa, visibility=visibility),
             "",
             "## Plan & Handoff Contract",
@@ -523,6 +594,7 @@ def _render_cloud_code_brief(
             f"- Bot identity: `{bot_name}`",
             f"- App boot decision: `{boot_decision.requirement}` (`{boot_decision.reason}`, degrade: `{boot_decision.degrade_contract}`)",
             "",
+            *_telemetry_start_section(targets),
             _build_app_boot_section(action, boot_decision, lane, qa=factory.qa, bot_name=bot_name, visibility=visibility),
             "",
             _bundle_instructions(target_branch, base_ref, base_branch=factory.base_branch),
