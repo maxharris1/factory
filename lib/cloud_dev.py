@@ -1000,6 +1000,30 @@ class CloudJobWorker:
         self._cleanup_prefix(job.request.repo, prefix)
         return "done"
 
+    def _ready_to_collect(self, run: sqlite3.Row, job: Job) -> bool:
+        prefix = str(run["artifact_prefix"])
+        storage = self._storage_for(job.request.repo)
+        uploaded = {key.removeprefix(prefix) for key in storage.list_keys(prefix)}
+        if not {HANDOFF_KEY_NAME, MANIFEST_KEY_NAME} <= uploaded:
+            return False
+        with tempfile.TemporaryDirectory(prefix="cloud-dev-") as tmp:
+            handoff_path = Path(tmp) / HANDOFF_KEY_NAME
+            manifest_path = Path(tmp) / MANIFEST_KEY_NAME
+            if not (
+                storage.fetch(prefix + HANDOFF_KEY_NAME, handoff_path, HANDOFF_MAX_BYTES)
+                and storage.fetch(prefix + MANIFEST_KEY_NAME, manifest_path, MANIFEST_MAX_BYTES)
+            ):
+                return False
+            try:
+                kind = parse_comment(handoff_path.read_text(encoding="utf-8").strip()).as_dict().get("kind")
+                manifest = parse_manifest(manifest_path.read_bytes())
+            except ValueError:
+                return True
+        if manifest.attachments and ARTIFACTS_KEY_NAME not in uploaded:
+            return False
+        needs_bundle = job.request.action in ("build", "fix") and kind == "ready"
+        return not needs_bundle or BUNDLE_KEY_NAME in uploaded
+
     def _reconcile_launching(
         self, run: sqlite3.Row, job: Job, runner: Runner, now: float
     ) -> Literal["recovered", "retry", "failed"]:
@@ -1108,12 +1132,22 @@ class CloudJobWorker:
                 continue
             if status == "running":
                 try:
-                    self.queue.heartbeat(job.id, owner=job.request.recipient)
-                except QueueError as exc:
-                    self.log(f"cloud-dev {job_id[:8]}: heartbeat skipped: {exc}")
-                else:
-                    heartbeated.append(job_id)
-                continue
+                    ready = self._ready_to_collect(run, job)
+                except (StorageError, ValueError, OSError, RuntimeError) as exc:
+                    self.log(f"cloud-dev {job_id[:8]}: upload check error: {type(exc).__name__}: {exc}")
+                    ready = False
+                if not ready:
+                    try:
+                        self.queue.heartbeat(job.id, owner=job.request.recipient)
+                    except QueueError as exc:
+                        self.log(f"cloud-dev {job_id[:8]}: heartbeat skipped: {exc}")
+                    else:
+                        heartbeated.append(job_id)
+                    continue
+                try:
+                    runner.stop(agent_id)
+                except Exception as exc:
+                    self.log(f"cloud-dev {job_id[:8]}: stop after upload failed: {type(exc).__name__}: {exc}")
             outcome = self._collect_completed(run, job, now)
             if outcome == "done":
                 finished.append(job_id)
