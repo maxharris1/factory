@@ -2018,9 +2018,10 @@ def ticket_capabilities(ticket: TrackedTicket, *, action: str, kind: str | None 
     if action not in ("build", "fix") or kind in ("merge-only", "rebase"):
         return {}
     rules = ticket.factory.capabilities
-    declared = {name for lines in _ticket_gate_lines(ticket) for name in lines.requires}
-    diff_unread = ticket.pr_number is not None and ticket.changed_files is None
-    touched = _ticket_touched_paths(ticket) if rules else ()
+    gates = _ticket_gate_lines(ticket)
+    declared = {name for lines in gates for name in lines.requires}
+    diff_unread = ticket.pr_number is not None and ticket.capability_files is None
+    touched = {path for lines in gates for path in lines.touches}.union(ticket.capability_files or ())
     matched = {
         name
         for name, rule in rules.items()

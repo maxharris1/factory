@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from collections.abc import Callable, Collection, Mapping
@@ -975,6 +976,8 @@ class JobsMixin:
                     separators=(",", ":"), sort_keys=True,
                 ),
             )
+            if ticket is not None:
+                replacement = self._with_current_capabilities(connection, replacement, ticket)
             reason = "rerouted-disabled-harness" if disabled else "rerouted-exhausted-harness"
             recorded = decision("reroute", "unknown" if forced else placeable.basis(candidate.harness))
             self.queue.cancel(locked.id, reason, connection=connection)
@@ -1022,10 +1025,35 @@ class JobsMixin:
             ) if updated else None,
         )
 
-    def _refresh_retry_venue(
-        self, job: Job, request: JobRequest, polled: TrackedTicket | None
+    def _with_current_capabilities(
+        self, connection: sqlite3.Connection, request: JobRequest, ticket: TrackedTicket
     ) -> JobRequest:
-        """Re-evaluate execution venue for a T6 retry against live settings/overrides."""
+        """request, a copy of an earlier job's, with the host capabilities ticket needs now added to
+        its own. The venue is resolved again only when it needs one (#7728)."""
+        kind = _detail_field(request.detail, "kind")
+        if not job_capabilities(request.detail) and not ticket_capabilities(
+            ticket, action=request.action, kind=kind
+        ):
+            return request
+        return self._refresh_retry_venue(request, ticket, connection)
+
+    def _restamp_capabilities(
+        self, connection: sqlite3.Connection, job_id: str, ticket: TrackedTicket
+    ) -> None:
+        """Do the same in place for a job queued again, or moved to another harness, under its own id."""
+        row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        request = replace(_job(row, connection).request, detail=row["detail"])
+        current = self._with_current_capabilities(connection, request, ticket)
+        if current != request:
+            connection.execute("UPDATE jobs SET detail = ? WHERE id = ?", (current.detail, job_id))
+
+    def _refresh_retry_venue(
+        self,
+        request: JobRequest,
+        polled: TrackedTicket | None,
+        connection: sqlite3.Connection | None = None,
+    ) -> JobRequest:
+        """Re-evaluate execution venue for a retry against live settings/overrides."""
         if request.action not in VENUE_ACTION_ROLE or request.recipient == "grok":
             return request
         detail = job_detail.as_object(request.detail)
@@ -1039,7 +1067,7 @@ class JobsMixin:
             required = {**required, **ticket_capabilities(polled, action=request.action, kind=kind)}
         if required:
             detail[JOB_CAPABILITIES] = required
-        with self._connect() as connection:
+        with self._connect() if connection is None else contextlib.nullcontext(connection) as connection:
             pins = self._pins()
             head = self._head()
             now = self.queue.now()
@@ -1961,7 +1989,7 @@ class JobsMixin:
                 head=job.request.head,
                 detail=_retry_detail(job),
             )
-            request = self._refresh_retry_venue(job, request, polled)
+            request = self._refresh_retry_venue(request, polled)
             try:
                 request = self._retarget_disabled_retry(job, request, polled)
             except RoutingConfigError as error:

@@ -1207,6 +1207,8 @@ class QuestionsMixin:
                 for job, reason in unanswered
                 if self.queue.requeue(job.id, reason, connection=connection)
             ]
+            for job, _reason in requeued:
+                self._restamp_capabilities(connection, job.id, ticket)
             connection.commit()
         if self.log is not None:
             for job, reason in requeued:

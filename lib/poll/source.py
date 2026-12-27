@@ -2390,6 +2390,7 @@ class LivePollSource:
         if (
             not reusable(last, probed, read_at)
             or bool(last.hold_inputs) != factory.configured_hold_applies
+            or ("capability_files" in last.hold_inputs) != bool(factory.capabilities)
             or last.required_checks != _required_checks_for(factory, last.pull, main_fix=main_fix)
         ):
             last = None
@@ -2674,7 +2675,7 @@ class LivePollSource:
         """Issue #86: labels, diff paths and label events for a hold.
 
         Read only on a repo whose configured hold applies (FactoryConfig.configured_hold_applies),
-        except the diff paths, which a repo with host capability rules needs too (#7728).
+        except capability_files, read on a repo with host capability rules (#7728).
         Labels and label events are read every cycle, so a label from the
         last minute is seen. Diff paths change only with the head or base,
         so they are read once per head (#440). A read that fails is recorded
@@ -2682,9 +2683,10 @@ class LivePollSource:
         row still runs.
         """
         reads: dict[str, Callable[[str, str], Any]] = {}
-        if factory.configured_hold_applies or factory.capabilities:
-            reads["changed_files"] = lambda r, n: self._hold_files(r, n, factory, pull)
+        if factory.capabilities:
+            reads["capability_files"] = lambda r, n: self._capability_files(r, n, factory, pull)
         if factory.configured_hold_applies:
+            reads["changed_files"] = lambda r, n: self._hold_files(r, n, factory, pull)
             reads["labels"] = self.github.pull_labels if labels is None else lambda r, n: labels
             reads["label_events"] = lambda r, n: self._label_events(r, n, factory)
         found: dict[str, Any] = {}
@@ -2714,6 +2716,13 @@ class LivePollSource:
             "files", repo, number, pull, lambda: self.github.pull_files(repo, number, count), repr(count)
         )
         return files
+
+    def _capability_files(
+        self, repo: str, number: str, factory: FactoryConfig, pull: Mapping[str, Any]
+    ) -> tuple[str, ...]:
+        if type(pull.get("changed_files")) is not int:
+            raise PollSourceError("pull request has no changed_files count, so its capability paths are unread")
+        return self._changed_files(repo, number, factory, pull)
 
     def _hold_files(
         self, repo: str, number: str, factory: FactoryConfig, pull: Mapping[str, Any]

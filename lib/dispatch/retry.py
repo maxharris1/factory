@@ -1161,6 +1161,14 @@ class RetryPort(Protocol):
         question_id: str | None,
     ) -> dict[str, object] | None: ...
 
+    def _restamp_capabilities(
+        self, connection: sqlite3.Connection, job_id: str, ticket: TrackedTicket
+    ) -> None: ...
+
+    def _with_current_capabilities(
+        self, connection: sqlite3.Connection, request: JobRequest, ticket: TrackedTicket
+    ) -> JobRequest: ...
+
     def _trusted(
         self,
         ticket: TrackedTicket,
@@ -1411,6 +1419,7 @@ class RetryCoordinator:
                         detail_row["detail"], retry_context=retry_context_record(ctx)
                     )
                     connection.execute("UPDATE jobs SET detail = ? WHERE id = ?", (updated, job.id))
+                self.port._restamp_capabilities(connection, job.id, ticket)
             return record_retry(
                 connection, ticket, comment, reason, job, "queued-retry-stranded",
                 at=self.queue.now(),
@@ -2120,13 +2129,14 @@ class RetryCoordinator:
                     extra["head"] = current_head
             if (routing := self._replay_routing(ticket, target.request)) is not None:
                 extra["routing"] = routing
-            return replace(
+            replay = replace(
                 target.request,
                 generation=generation,
                 attempt=attempt,
                 head=head,
                 detail=_with_fields(target.request.detail, **extra),
             )
+            return self.port._with_current_capabilities(connection, replay, ticket)
         head = None
         round_number = int(row["review_round"]) + 1
         if step == "ci-fix":

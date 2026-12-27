@@ -208,15 +208,18 @@ operator's next step. A qualified pair waiting for capacity needs no flag
 A build or fix can also need a host capability, today only `docker`. The need
 comes from the trusted base's [`capabilities` rules](../lib/factory_md.py), matched
 against the ticket's `Touches:` paths and the PR's changed files, plus any
-[`Requires:` line](../lib/feeder_gates.py), which can only add one. Dispatch stamps
-it on the job, and retries and failovers keep it
+[`Requires:` line](../lib/feeder_gates.py), which can only add one. A changed-files
+list that is unread, or that contradicts GitHub's own count, counts as a match.
+Dispatch stamps the need on the job. Retries, replays and failovers keep it and add
+what the ticket needs by then
 ([dispatch tests](../tests/test_dispatch_capabilities.py)). While a project has a
 rule or a queued job has a need, the [device monitor](../lib/device_monitor.py)
 runs `docker info` as each account's bot user. The device pool places the job only
 on a pair where that passed recently, within the project's pins. An installed CLI
 that is refused the daemon does not count. With no such pair the job stays queued
 under a `capability-unqualified` flag and other jobs proceed
-([placement tests](../tests/test_device_pool.py)).
+([placement tests](../tests/test_device_pool.py),
+[live journey](../skills/factory/verify-factory/features/dashboard-inbox-capability.md)).
 [Venue routing](../lib/venue_routing.py) keeps such a job local, even under a cloud
 override, because no cloud environment is verified to offer Docker
 ([venue tests](../tests/test_venue_routing.py)).
