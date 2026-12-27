@@ -6,9 +6,11 @@ import os
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from lib.codex_sandbox import exec_index
+from lib.codex_sandbox import exec_index, exec_options
 from lib.harnesses import AccountIsolation, SignInSpec, StreamFlags, register
 
+REASONING_SUMMARY = "model_reasoning_summary"
+JSON_FLAGS = ("--json", "--experimental-json")
 CODEX_EVENTS = frozenset(
     {
         "thread.started",
@@ -65,7 +67,7 @@ class CodexDriver:
         options = rest[: rest.index("--")] if "--" in rest else rest
         if index is None:
             return StreamFlags(cmd, harness, False, "no exec subcommand")
-        if "--json" in options or "--experimental-json" in options:
+        if any(flag in options for flag in JSON_FLAGS):
             return StreamFlags(cmd, harness, False, "json already set")
         reason = "codex" if name == "codex" else "codex wrapper"
         return StreamFlags(
@@ -74,6 +76,23 @@ class CodexDriver:
             True,
             reason,
         )
+
+    def thought_flags(self, argv: Sequence[str]) -> list[str]:
+        cmd = list(argv)
+        index = exec_index(["codex", *cmd[1:]])
+        options = exec_options(cmd)
+        if index is None or not any(name in JSON_FLAGS for name, _ in options):
+            return cmd
+        if any(
+            name == "--reasoning-summary"
+            or (name in ("-c", "--config") and (value or "").partition("=")[0].strip() == REASONING_SUMMARY)
+            for name, value in options
+        ):
+            return cmd
+        at = index + 1
+        if at < len(cmd) and cmd[at] in JSON_FLAGS:
+            at += 1
+        return [*cmd[:at], "-c", f'{REASONING_SUMMARY}="auto"', *cmd[at:]]
 
     def event_kind(self, event: Mapping[str, Any]) -> object:
         return event.get("type")

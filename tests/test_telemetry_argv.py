@@ -26,6 +26,8 @@ from tests.pool_helpers import LOCAL_BOX_MACHINES
 from tests.test_telemetry import _orch, _row, _running_job, _session, fixture_lines
 
 CLAUDE_FLAGS = ["--output-format", "stream-json", "--verbose"]
+CLAUDE_THOUGHTS = ["--thinking-display", "summarized"]
+CODEX_THOUGHTS = ["-c", 'model_reasoning_summary="auto"']
 CLAUDE_BOT = ["-p", "--model", "opus", "--effort", "medium", "--dangerously-skip-permissions"]
 CODEX_BOT = ["--skip-git-repo-check", "--sandbox", "workspace-write", "-"]
 
@@ -98,9 +100,120 @@ def test_the_session_runs_the_flagged_wrapper_and_logs_one_line(tmp_path: Path, 
         device="pc" if worker_env else "box",
     )
     assert session is not None
-    assert session.flags.argv == ["claude-harness", *CLAUDE_FLAGS, *CLAUDE_BOT]
+    assert session.flags.argv == ["claude-harness", *CLAUDE_FLAGS, *CLAUDE_THOUGHTS, *CLAUDE_BOT]
     assert session.harness == "claude"
     assert messages == ["telemetry: stream flags added (claude wrapper)"]
+
+
+def _started_argv(tmp_path: Path, command: list[str], bot: str, mode: str = "", worker_env: bool = False) -> list[str]:
+    messages: list[str] = []
+    session = telemetry.start_session(
+        connect=lambda: sqlite3.connect(tmp_path / "orch.db"),
+        database=tmp_path / "orch.db",
+        job_id="job-abc",
+        bot=bot,
+        repo="acme/widgets",
+        command=command,
+        log=messages.append,
+        environ={"ORCH_TELEMETRY": mode},
+        stdout=io.BytesIO(),
+        worker_env=worker_env,
+    )
+    assert session is not None, messages
+    return session.flags.argv
+
+
+@pytest.mark.parametrize("worker_env", [False, True], ids=["box", "remote"])
+@pytest.mark.parametrize(
+    "command, bot, expected",
+    [
+        (["claude", "-p"], "claude-bot", ["claude", *CLAUDE_FLAGS, *CLAUDE_THOUGHTS, "-p"]),
+        (["my-claude", "-p"], "claude-bot", ["my-claude", *CLAUDE_FLAGS, *CLAUDE_THOUGHTS, "-p"]),
+        (
+            ["env", "claude", "--print", "--output-format", "stream-json", "--effort", "high"],
+            "claude-bot",
+            ["env", "claude", "--print", "--output-format", "stream-json", *CLAUDE_THOUGHTS, "--effort", "high"],
+        ),
+        (
+            ["claude", "-p", "--output-format=stream-json", "--verbose", "--", "--thinking-display"],
+            "claude-bot",
+            ["claude", "-p", "--output-format=stream-json", "--verbose", *CLAUDE_THOUGHTS, "--", "--thinking-display"],
+        ),
+        (["codex", "exec", "-"], "codex-bot", ["codex", "exec", "--json", *CODEX_THOUGHTS, "-"]),
+        (
+            ["codex-review-harness", "exec", *CODEX_BOT],
+            "codex-bot",
+            ["codex-review-harness", "exec", "--json", *CODEX_THOUGHTS, *CODEX_BOT],
+        ),
+        (
+            ["my-codex", "-m", "gpt-5", "exec", "-c", "model_reasoning_effort=xhigh", "--json", "-"],
+            "codex-bot",
+            ["my-codex", "-m", "gpt-5", "exec", *CODEX_THOUGHTS, "-c", "model_reasoning_effort=xhigh", "--json", "-"],
+        ),
+        (
+            ["codex", "exec", "--experimental-json", "resume", "--last"],
+            "codex-bot",
+            ["codex", "exec", "--experimental-json", *CODEX_THOUGHTS, "resume", "--last"],
+        ),
+    ],
+    ids=["claude", "claude-custom-wrapper", "claude-streaming", "claude-streaming-equals",
+         "codex", "codex-wrapper", "codex-custom-wrapper-streaming", "codex-resume"],
+)
+def test_full_telemetry_requests_readable_thoughts(
+    tmp_path: Path, command: list[str], bot: str, expected: list[str], worker_env: bool
+) -> None:
+    assert _started_argv(tmp_path, command, bot, worker_env=worker_env) == expected
+
+
+@pytest.mark.parametrize(
+    "command, bot",
+    [
+        (["claude-harness", *CLAUDE_BOT], "claude-bot"),
+        (["claude", "-p", "--output-format", "stream-json"], "claude-bot"),
+        (["codex-review-harness", "exec", *CODEX_BOT], "codex-bot"),
+        (["codex", "exec", "--json", "-"], "codex-bot"),
+    ],
+    ids=["claude", "claude-streaming", "codex", "codex-streaming"],
+)
+def test_off_and_counters_request_no_thoughts(tmp_path: Path, command: list[str], bot: str) -> None:
+    plain = stream_flags(command, telemetry.HARNESS_BY_BOT[bot]).argv
+    assert _started_argv(tmp_path, command, bot, mode="counters") == plain
+    assert telemetry.start_session(
+        connect=lambda: sqlite3.connect(tmp_path / "orch.db"), database=tmp_path / "orch.db", job_id="job-abc",
+        bot=bot, repo="acme/widgets", command=command, log=lambda _line: None, environ={"ORCH_TELEMETRY": "off"},
+    ) is None
+
+
+@pytest.mark.parametrize(
+    "command, bot",
+    [
+        (["claude", "-p", "--output-format", "stream-json", "--thinking-display", "omitted"], "claude-bot"),
+        (["claude", "-p", "--output-format", "stream-json", "--thinking-display=omitted"], "claude-bot"),
+        (["claude", "-p", "--output-format", "json"], "claude-bot"),
+        (["claude", "--output-format", "stream-json"], "claude-bot"),
+        (["codex", "exec", "--json", "-c", "model_reasoning_summary=none", "-"], "codex-bot"),
+        (["codex", "--config=model_reasoning_summary=none", "exec", "--json", "-"], "codex-bot"),
+        (["codex", "exec", "--json", "--reasoning-summary", "none", "-"], "codex-bot"),
+        (["codex", "resume", "--json"], "codex-bot"),
+    ],
+    ids=["claude", "claude-equals", "claude-json", "claude-interactive",
+         "codex", "codex-before-exec", "codex-flag", "codex-no-exec"],
+)
+def test_an_explicit_thought_setting_is_kept(tmp_path: Path, command: list[str], bot: str) -> None:
+    assert _started_argv(tmp_path, command, bot) == command
+
+
+@pytest.mark.parametrize(
+    "command, bot",
+    [
+        (["unknown-agent", "-p"], "unknown-bot"),
+        (["cursor-agent", "-p", "--output-format", "stream-json"], "cursor-bot"),
+        ([], "claude-bot"),
+    ],
+    ids=["unregistered", "cursor", "empty"],
+)
+def test_a_harness_without_a_thought_request_keeps_its_telemetry(tmp_path: Path, command: list[str], bot: str) -> None:
+    assert _started_argv(tmp_path, command, bot) == command
 
 
 # --- end to end: a wrapper on the box and on a remote device ---------------------------

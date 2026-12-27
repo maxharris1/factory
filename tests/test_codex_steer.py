@@ -23,6 +23,7 @@ from lib.harnesses.codex_steer import (
     launch,
 )
 from lib.queue import JobRequest, SQLiteJobQueue
+from lib.telemetry import start_session
 from tests.pool_helpers import LOCAL_BOX_MACHINES, pool_claim
 
 REPO = Path(__file__).resolve().parent.parent
@@ -213,6 +214,21 @@ def test_launch_keeps_routed_model_and_effort_in_order() -> None:
         "app-server", "--listen", "stdio://",
     )
     assert result.thread == {**DEFAULT_THREAD, "sandbox": "workspace-write"}
+
+
+@pytest.mark.parametrize("mode, carried", [("", ("-c", 'model_reasoning_summary="auto"')), ("counters", ())])
+def test_launch_carries_the_summary_request_to_the_app_server(
+    tmp_path: Path, mode: str, carried: tuple[str, ...]
+) -> None:
+    session = start_session(
+        connect=lambda: sqlite3.connect(tmp_path / "orch.db"), database=tmp_path / "orch.db", job_id="job-1",
+        bot="codex-bot", repo="acme/widgets", command=["codex", "exec", "-c", "model_reasoning_effort=xhigh", "-"],
+        log=lambda _line: None, environ={"ORCH_TELEMETRY": mode},
+    )
+    assert session is not None
+    result = launch(session.flags.argv, WORKTREE)
+    assert isinstance(result, AppServerLaunch), result
+    assert result.argv == ("codex", *carried, "-c", "model_reasoning_effort=xhigh", *APP_SERVER)
 
 
 @pytest.mark.parametrize(
@@ -1454,7 +1470,7 @@ OVERSIZE = "A" * (1024 * 1024 + 1) + "END"
     "spool_state,options,brief,runs,steer_log",
     [
         ("unset", [], "the brief", ["exec", "--json"], []),
-        ("set", [], "the brief", ["app-server", "--listen", "stdio://"], []),
+        ("set", [], "the brief", ["-c", 'model_reasoning_summary="auto"', "app-server", "--listen", "stdio://"], []),
         ("set", ["--add-dir", "/data"], "the brief", ["exec", "--json"],
          ["steer: off (--add-dir has no app-server form)"]),
         ("unset", [], OVERSIZE, ["exec", "--json"], []),
