@@ -753,3 +753,302 @@ def test_cursor_hook_honors_telemetry_mode(cursor):
         {"event": "subagentStop", "summary": ""},
         {"event": "afterAgentResponse", "text": ""},
     ]
+
+
+class CursorRun:
+    def __init__(self, *, counters_only=False, redact=str):
+        self.counters_only, self.redact, self.offset = counters_only, redact, 0
+        self.state = collect.CollectorState()
+        self.summary = telemetry.Summary("cursor", telemetry.Scrubber({}))
+
+    def feed(self, source, *args, **kwargs):
+        saved = json.dumps(collect.asdict(self.state))
+        self.state = collect.CollectorState(**json.loads(saved))
+        normalizer = collect.CursorNormalizer(self.state.cursor, self.redact, counters_only=self.counters_only)
+        events = getattr(normalizer, f"normalize_{source}")(*args, **kwargs)
+        for event in events:
+            self.summary.feed(event, float(self.summary.events))
+        return events
+
+    def hook(self, event, **payload):
+        payload = {"conversation_id": "conv", "generation_id": "gen", "user_email": "private"} | payload
+        record = collect.clean_hook_payload(event, payload, self.redact, self.counters_only)
+        return self.feed("hook", json.loads(collect._hook_line(record)))
+
+    def record(self, record, **more):
+        self.offset += 100
+        return self.feed("transcript", record, file_stem="chat", offset=self.offset, **more)
+
+    def wrote(self, *blocks, **message):
+        return self.record({"role": "assistant", "message": {"content": list(blocks), **message}})
+
+    def pre(self, ident, name, **data):
+        return self.hook("preToolUse", tool_use_id=ident, tool_name=name, tool_input=data)
+
+    def post(self, ident, name, output="", **data):
+        return self.hook("postToolUse", tool_use_id=ident, tool_name=name, tool_input=data, tool_output=output)
+
+    def row(self):
+        return self.summary.row()
+
+    def tools(self):
+        return json.loads(self.row()["tool_calls"])
+
+    def subagents(self):
+        return [(agent["kind"], agent["status"]) for agent in json.loads(self.row()["subagents"])]
+
+
+def called(name, **data):
+    return {"type": "tool_use", "name": name, "input": data}
+
+
+def tool_call(subtype, ident, key, args, **result):
+    body = {"args": args} | ({"result": result} if subtype == "completed" else {})
+    return {"type": "tool_call", "subtype": subtype, "call_id": ident, "tool_call": {key: body}}
+
+
+def replied(ident, *texts, **more):
+    return {"type": "assistant", "message": {
+        "role": "assistant", "id": ident, "content": [{"type": "text", "text": text} for text in texts], **more}}
+
+
+def test_collector_cursor_normalization():
+    run = CursorRun()
+    read = {"path": "/w/a.py"}
+    assert run.pre("c1", "Read", file_path="/w/a.py", secret_arg="private") == [
+        tool_call("started", "c1", "readToolCall", read)]
+    assert run.post("c1", "Read", "body", file_path="/w/a.py") == [
+        tool_call("completed", "c1", "readToolCall", read, success={"content": "body"})]
+    assert run.wrote(called("Read", path="/w/a.py", limit=5)) == []
+
+    edit = {"path": "/w/b.py"}
+    assert run.wrote({"type": "text", "text": "Editing"}, called("StrReplace", path="/w/b.py", old_string="private")) == [
+        replied("transcript-chat-200", "Editing"),
+        tool_call("started", "transcript-chat-200-1", "editToolCall", edit)]
+    assert run.pre("c2", "Write", file_path="/w/b.py", content="private") == []
+    assert run.post("c2", "Write", "ok", file_path="/w/b.py") == [
+        tool_call("completed", "transcript-chat-200-1", "editToolCall", edit, success={"content": "ok"})]
+    assert run.post("c2", "Write", "ok", file_path="/w/b.py") == []
+
+    for ident in ("c3", "c4"):
+        assert len(run.pre(ident, "Grep", path="/w")) == 1
+    assert run.wrote(called("Grep", path="/w"), called("Grep", path="/w")) == []
+    assert run.wrote(called("Grep", path="/w")) == [
+        tool_call("started", "transcript-chat-400-0", "grepToolCall", {"path": "/w"})]
+
+    assert run.post("late", "Delete", "gone", path="/w/c.py") == [
+        tool_call("started", "late", "deleteToolCall", {"path": "/w/c.py"}),
+        tool_call("completed", "late", "deleteToolCall", {"path": "/w/c.py"}, success={"content": "gone"})]
+    assert run.wrote(called("Delete", path="/w/c.py")) == []
+
+    assert run.pre("m1", "MCP:find_docs") == [tool_call("started", "m1", "mcpToolCall", {"toolName": "find_docs"})]
+    assert len(run.pre("m2", "MCP:write_docs")) == 1
+    assert run.wrote(called("CallMcpTool", toolName="write_docs", arguments={"q": "private"})) == []
+    assert run.pre("s1", "SemanticSearch")[0]["tool_call"] == {"semanticSearchToolCall": {"args": {}}}
+
+    assert run.tools() == {"read": 1, "edit": 1, "grep": 3, "delete": 1, "mcp": 2, "semanticSearch": 1}
+    assert run.summary.files_touched == 2
+
+    shell = {"command": "pytest -q"}
+    ran = json.dumps({"exitCode": 1, "stdout": "1 failed, 9 passed"})
+    assert run.pre("c5", "Shell", **shell) + run.post("c5", "Shell", ran, **shell) + run.hook(
+        "postToolUseFailure", tool_use_id="c6", tool_name="Read", tool_input=read, error_message="missing") == [
+        tool_call("started", "c5", "shellToolCall", shell),
+        tool_call("completed", "c5", "shellToolCall", shell, success={"stdout": "1 failed, 9 passed", "exitCode": 1}),
+        tool_call("started", "c6", "readToolCall", read),
+        tool_call("completed", "c6", "readToolCall", read, error={"message": "missing"})]
+    assert (run.summary.commands, run.summary.tests_passed, run.summary.tests_failed) == (1, 9, 1)
+
+    task = {"subagent_type": "explore", "run_in_background": False}
+    assert run.hook("subagentStart", subagent_id="sub", subagent_type="explore") == [
+        {"type": "assistant", "message": {"role": "assistant", "id": "transcript-chat-200",
+                                          "content": [tool_use("sub", "Task", **task)]}}]
+    assert run.subagents() == [("explore", "running")]
+    assert run.hook("subagentStop", subagent_type="explore", status="completed", summary="found") == [
+        {"type": "user", "message": {"role": "user", "content": [tool_result("sub", "found", is_error=False)]}}]
+    assert run.subagents() == [("explore", "finished")]
+
+    assert run.hook("afterAgentThought", text="plan it") == [
+        {"type": "thinking", "subtype": "completed", "text": "plan it"}]
+    assert run.hook("afterAgentResponse", text="Done") == [replied("hook-1", "Done")]
+    assert (run.summary.turns, run.row()["tokens_unknown"]) == (2, 1)
+    assert run.wrote({"type": "thinking", "thinking": "plan it"}, {"type": "text", "text": "Done"}, usage=USAGE) == [
+        replied("hook-1", usage=USAGE)]
+    assert (run.summary.turns, run.row()["tokens_unknown"], run.row()["tokens_in"]) == (2, 0, 23)
+
+    prompts = ({"role": "user", "message": {"content": [{"type": "text", "text": "private"}]}},
+               {"type": "assistant", "message": {"role": "user", "content": "private"}},
+               {"type": "system", "message": "private"}, {"role": "assistant", "message": 7}, "private", None)
+    assert [event for prompt in prompts for event in run.record(prompt)] == []
+    assert [event for record in ({"event": "subagentStop", "dropped": True}, {"event": []}, {}, None)
+            for event in run.feed("hook", record)] == []
+    assert "private" not in json.dumps(run.state.cursor)
+
+
+def test_collector_cursor_normalization_ends_shell_calls_with_exit_code_and_counts():
+    run = CursorRun()
+    args = {"command": "pytest -q"}
+    output = "x\n1 failed, 9 passed"
+    assert run.pre("c1", "Shell", command="pytest -q", description="Run tests", working_directory="/w") == [
+        tool_call("started", "c1", "shellToolCall", args)]
+    # Cursor's afterShellExecution has no exit code, so it cannot end the call.
+    assert run.hook("afterShellExecution", command="pytest -q", output=output) == []
+    assert run.summary.test_runs == 0
+    assert run.post("c1", "Shell", json.dumps({"exitCode": 1, "stdout": output}), command="pytest -q") == [
+        tool_call("completed", "c1", "shellToolCall", args, success={"stdout": output, "exitCode": 1})]
+    assert (run.summary.tests_passed, run.summary.tests_failed) == (9, 1)
+    assert run.summary.steps[-1]["status"] == "error"
+    assert run.hook("afterShellExecution", command="pytest -q", output=output) == []
+
+    long = "\n".join(["line"] * 9000) + "\n2 failed, 8 passed"
+    run.pre("c2", "Shell", command="pytest -q")
+    run.hook("afterShellExecution", command="pytest -q", output=long)
+    (ended,) = run.post("c2", "Shell", json.dumps({"exitCode": 2, "stdout": long}), command="pytest -q")
+    success = ended["tool_call"]["shellToolCall"]["result"]["success"]
+    assert success == {"stdout": collect._clip(long), "exitCode": 2}
+    assert (run.summary.tests_passed, run.summary.tests_failed) == (8, 2)
+
+    run.wrote(called("Shell", command="make lint", description="Lint"))
+    run.pre("c3", "Shell", command="make lint")
+    assert run.hook("afterShellExecution", command="make lint", output="bad", exit_code=3) == [
+        tool_call("completed", "transcript-chat-100-0", "shellToolCall", {"command": "make lint"},
+                  success={"stdout": "bad", "exitCode": 3})]
+    assert run.post("c3", "Shell", "{}", command="make lint") == []
+
+    run.pre("c4", "Shell", command="pytest -q")
+    run.hook("afterShellExecution", command="pytest -q", output="3 failed, 7 passed")
+    failed = run.hook("postToolUseFailure", tool_use_id="c4", tool_name="Shell", error_message="exit 1",
+                      failure_type="error")
+    assert failed == [tool_call("completed", "c4", "shellToolCall", args,
+                                error={"message": "exit 1\n3 failed, 7 passed"})]
+    assert (run.summary.tests_passed, run.summary.tests_failed) == (7, 3)
+
+    run.pre("c5", "Shell", command="true")
+    assert run.hook("postToolUseFailure", tool_use_id="c5", failure_type="timeout")[0]["tool_call"][
+        "shellToolCall"]["result"] == {"error": {"message": "timeout"}}
+    assert run.summary.commands == 5
+
+
+def test_collector_cursor_normalization_emits_prose_once_and_usage_only_from_its_source():
+    run = CursorRun()
+    thought = {"type": "thinking", "subtype": "completed", "text": "plan it"}
+    assert run.hook("afterAgentThought", text="plan it") == [thought]
+    assert run.hook("afterAgentResponse", text="First") == [replied("hook-1", "First")]
+    assert run.hook("afterAgentResponse", text="Second") == [replied("hook-2", "Second")]
+    assert run.summary.turns == 2
+    assert (run.summary.usage_seen, run.row()["tokens_unknown"]) == (False, 1)
+
+    blocks = {"type": "thinking", "thinking": "plan it"}, {"type": "text", "text": "First\n"}
+    unusable = {"input_tokens": True, "output_tokens": -1, "outputTokens": "9", "service_tier": "private"}
+    assert run.wrote(*blocks, usage=unusable) == []
+    assert (run.summary.usage_seen, run.row()["tokens_unknown"]) == (False, 1)
+
+    camel = {"inputTokens": 5, "cacheWriteTokens": 7, "cacheReadTokens": 11, "outputTokens": 13}
+    assert run.wrote({"type": "text", "text": "Second"}, usage=camel | {"other": 1}) == [replied("hook-2", usage=camel)]
+    assert run.record({"type": "assistant", "content": [{"type": "text", "text": "Third"}], "usage": USAGE}) == [
+        replied("transcript-chat-300", "Third", usage=USAGE)]
+    assert run.hook("afterAgentResponse", text="Third") == []
+    assert run.summary.turns == 3
+    row = run.row()
+    assert (row["tokens_unknown"], row["tokens_in"], row["tokens_cached"], row["tokens_out"]) == (0, 46, 22, 26)
+
+    nested = run.record({"role": "assistant", "message": {"content": [
+        {"type": "thinking", "thinking": "deeper"}, {"type": "text", "text": "Nested"}, called("Read", path="/w/n")]}},
+        parent_tool_use_id="child")
+    assert [event["type"] for event in nested] == ["thinking", "assistant", "tool_call"]
+    assert {event["parent_tool_use_id"] for event in nested} == {"child"}
+
+
+def test_collector_cursor_normalization_reports_a_subagent_as_one_call():
+    task = {"description": "Look around", "subagent_type": "explore"}
+    ended = {"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "c1", "is_error": False, "content": "found"}]}}
+
+    run = CursorRun()
+    (started,) = run.pre("c1", "Task", prompt="private", **task)
+    assert started["message"]["content"] == [tool_use("c1", "Task", run_in_background=False, **task)]
+    assert run.hook("subagentStart", subagent_id="sub", subagent_type="explore", tool_call_id="c1", task="private") == []
+    assert run.wrote(called("Task", prompt="private", **task)) == []
+    assert run.subagents() == [("explore", "running")]
+    assert run.hook("subagentStop", subagent_type="explore", status="completed", summary="found") == [ended]
+    assert run.post("c1", "Task", "found", **task) == []
+    assert (run.subagents(), run.tools()) == ([("explore", "finished")], {"Task": 1})
+    run.hook("afterAgentResponse", text="Done")
+    assert run.summary.turns == 1
+
+    run = CursorRun()
+    run.wrote(called("Task", run_in_background=True, **task))
+    assert run.pre("c1", "Task", run_in_background=True, **task) == []
+    run.hook("subagentStart", subagent_id="sub", subagent_type="explore", tool_call_id="c1")
+    assert run.post("c1", "Task", "launched", run_in_background=True, **task) == []
+    assert run.subagents() == [("explore", "running")]
+    run.hook("subagentStop", subagent_type="explore", status="error")
+    assert (run.subagents(), run.tools()) == ([("explore", "failed")], {"Task": 1})
+
+    run = CursorRun()
+    assert len(run.hook("subagentStart", subagent_id="sub", subagent_type="shell")) == 1
+    assert run.wrote(called("Task", subagent_type="shell", description="Look around")) == []
+    assert run.hook("subagentStop", subagent_type="explore", status="completed") == []
+    run.hook("subagentStop", subagent_type="shell", status="aborted")
+    assert (run.subagents(), run.tools()) == ([("shell", "failed")], {"Task": 1})
+
+
+def test_collector_cursor_normalization_merges_plans_without_todo_ids():
+    run = CursorRun()
+
+    def todo(content, status):
+        return {"id": "private", "content": content, "status": status}
+
+    first = {"merge": False, "todos": [todo("Read", "in_progress"), todo("Write", "pending")]}
+    run.pre("c1", "TodoWrite", **first)
+    run.post("c1", "TodoWrite", "ok", **first)
+    assert run.wrote(called("TodoWrite", **first)) == []
+    run.wrote(called("TodoWrite", merge=True, todos=[todo("Read", "completed")]))
+    assert json.loads(run.row()["plan"]) == [
+        {"text": "Read", "status": "done"}, {"text": "Write", "status": "pending"}]
+    assert run.tools() == {"updateTodos": 2}
+
+
+def test_collector_cursor_normalization_redacts_transcripts_as_the_hooks_were():
+    redact = collect.Redactor("http://127.0.0.1:9/bucket", FORM, SECRET_ENV)
+    run = CursorRun(redact=redact)
+    leaks = leaked("http://127.0.0.1:9/bucket")
+    command = f"echo {leaks}" + "y" * 40_000
+    events = run.pre("c1", "Shell", command=command)
+    assert run.wrote(called("Shell", command=command, description=leaks)) == []
+    events += run.wrote({"type": "thinking", "thinking": leaks}, {"type": "text", "text": leaks + "z" * 40_000},
+                        called(leaks), called("Read", path=leaks))
+    assert run.hook("afterAgentResponse", text=leaks + "z" * 40_000) == []
+    assert len(events) == 5
+    raw = json.dumps([events, run.state.cursor])
+    for part in LEAK_PARTS:
+        assert part not in raw
+
+
+def test_collector_cursor_normalization_counters_mode_counts_without_prose():
+    run = CursorRun(counters_only=True)
+    events = run.hook("afterAgentThought", text="Synthetic") + run.hook("afterAgentResponse", text="Synthetic")
+    events += run.pre("c1", "Shell", command="pytest -q", description="Synthetic")
+    output = json.dumps({"exitCode": 1, "stdout": "Synthetic\n1 failed, 9 passed"})
+    events += run.post("c1", "Shell", output, command="pytest -q")
+    events += run.wrote({"type": "thinking", "thinking": "Synthetic"}, {"type": "text", "text": "Synthetic"},
+                        called("Shell", command="pytest -q", description="Synthetic"),
+                        called("Task", subagent_type="explore", description="Synthetic"), usage=USAGE)
+    assert "Synthetic" not in json.dumps(events)
+    summary = run.summary
+    assert (summary.turns, summary.commands, summary.tests_passed, summary.tests_failed) == (1, 1, 9, 1)
+    assert run.row()["tokens_unknown"] == 0
+
+
+def test_collector_cursor_normalization_state_is_bounded_and_mirrors_the_host():
+    assert collect._call_identity("Shell", {"b": 1, "a": "é"}) == telemetry._call_identity("Shell", {"a": "é", "b": 1})
+    assert collect._CURSOR_USAGE_KEYS == telemetry.Summary._CURSOR_USAGE_KEYS
+    state = {}
+    normalizer = collect.CursorNormalizer(state, str)
+    for n in range(collect.CURSOR_STATE_CAP + 20):
+        record = {"tool_use_id": f"c{n}", "tool_name": "Read", "tool_input": {"path": f"/w/{n}"}}
+        normalizer.normalize_transcript({"role": "assistant", "content": [called("Read", path=f"/w/{n}")]},
+                                        file_stem="chat", offset=n)
+        normalizer.normalize_hook({"event": "postToolUse"} | record)
+        normalizer.normalize_hook({"event": "preToolUse"} | record | {"tool_use_id": f"open{n}"})
+    assert {len(kept) for kept in state.values() if isinstance(kept, (dict, list))} == {collect.CURSOR_STATE_CAP}

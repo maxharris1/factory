@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -97,6 +98,29 @@ _HOOK_OUTPUT_KEYS = ("tool_output", "output", "error_message")
 _HOOK_PROSE_KEYS = ("text", "summary")
 _HOOK_FILES_MAX = 100
 
+CURSOR_STATE_CAP = 256
+_CURSOR_USAGE_KEYS = ("inputTokens", "cacheWriteTokens", "cacheReadTokens", "cacheCreationInputTokens",
+                      "cacheReadInputTokens", "outputTokens")
+_SHELL_CALL, _EDIT_CALL, _TASK_CALL, _MCP_CALL = "shellToolCall", "editToolCall", "taskToolCall", "mcpToolCall"
+_CURSOR_CALLS = {name: key for key, names in {
+    _SHELL_CALL: "shell bash terminal runterminalcmd",
+    "readToolCall": "read readfile",
+    "writeToolCall": "write writefile",
+    _EDIT_CALL: "edit editfile strreplace multiedit notebookedit editnotebook",
+    "patchToolCall": "patch applypatch",
+    "deleteToolCall": "delete deletefile",
+    "grepToolCall": "grep ripgrep",
+    "globToolCall": "glob filesearch",
+    "lsToolCall": "ls listdir",
+    "updateTodosToolCall": "todowrite updatetodos",
+    "createPlanToolCall": "createplan",
+    _TASK_CALL: "task agent",
+    _MCP_CALL: "callmcptool",
+}.items() for name in names.split()}
+_CURSOR_ARG_KEYS = ("command", "merge", "skill", "status", "taskId", "run_in_background", "subagent_type")
+_CURSOR_PATH_KEYS = ("path", "file_path", "filePath", "notebook_path")
+_LEADING_EXIT_CODE = re.compile(r'\{\s*"exit_?[cC]ode"\s*:\s*(-?\d{1,9})\b')
+
 
 @dataclass(frozen=True)
 class Config:
@@ -126,6 +150,7 @@ class CollectorState:
     final_queued: bool = False
     counted_calls: list[str] = field(default_factory=list)
     outbox: dict[str, str] | None = None
+    cursor: dict[str, Any] = field(default_factory=dict)
 
 
 def _escaped_char(char: str) -> str:
@@ -316,6 +341,287 @@ def clean_hook_payload(
         elif name in _HOOK_OUTPUT_KEYS + _HOOK_PROSE_KEYS:
             record[name] = clean(value)
     return record
+
+
+def _call_identity(operation: object, operands: object) -> bytes:
+    return hashlib.sha256(json.dumps([operation, operands], sort_keys=True).encode()).digest()
+
+
+def _cursor_call(name: str, data: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    words = re.findall(r"[A-Za-z0-9]+", name.removesuffix("ToolCall"))
+    key = _CURSOR_CALLS.get("".join(words).lower())
+    if key == _MCP_CALL or name.lower().startswith("mcp"):
+        return _MCP_CALL, {"toolName": data.get("toolName") or name.removeprefix("MCP:")}
+    if key is None:
+        camel = "".join(word[0].upper() + word[1:] for word in words) or "unknown"
+        key = f"{camel[0].lower()}{camel[1:]}ToolCall"
+    args = {name: data[name] for name in _CURSOR_ARG_KEYS if name in data}
+    path = next((data[name] for name in _CURSOR_PATH_KEYS if data.get(name)), None)
+    if path is not None:
+        args["path"] = path
+    if key == _TASK_CALL and "description" in data:
+        args["description"] = data["description"]
+    if "todos" in data:
+        # The allowlist drops a todo's id, and the host merges todos by id.
+        args["todos"] = [
+            {name: todo[name] for name in ("content", "status") if name in todo}
+            | {"id": hashlib.sha256(todo.get("content", "").encode("utf-8", "replace")).hexdigest()[:16]}
+            for todo in data["todos"]
+        ]
+    return key, args
+
+
+def _cursor_identity(key: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """What pairs two reports of a call: Cursor's hooks name every edit `Write`, and subagentStart has only a type."""
+    if key == _TASK_CALL:
+        return key, {"subagent_type": args.get("subagent_type")}
+    return _EDIT_CALL if key == "writeToolCall" else key, args
+
+
+def _reported_usage(usage: object) -> dict[str, int]:
+    if not isinstance(usage, dict):
+        return {}
+    return {name: usage[name] for name in _USAGE_KEYS + _CURSOR_USAGE_KEYS
+            if type(usage.get(name)) is int and usage[name] >= 0}
+
+
+def _shell_success(raw: str, terminal: str) -> dict[str, Any]:
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        data = None
+    if isinstance(data, dict):
+        exit_code = data.get("exitCode", data.get("exit_code"))
+        raw = next((data[name] for name in ("stdout", "content", "output", "stderr")
+                    if isinstance(data.get(name), str) and data[name]), "")
+    else:
+        found = _LEADING_EXIT_CODE.match(raw)
+        exit_code = int(found.group(1)) if found else None
+    return {"stdout": terminal or raw} | ({"exitCode": exit_code} if type(exit_code) is int else {})
+
+
+def _string(record: Mapping[str, Any], name: str) -> str:
+    value = record.get(name)
+    return value if isinstance(value, str) else ""
+
+
+def _drop_oldest(kept: dict[str, Any]) -> None:
+    while len(kept) > CURSOR_STATE_CAP:
+        del kept[next(iter(kept))]
+
+
+class CursorNormalizer:
+    """Turns spooled Cursor hooks and transcript records into the stream-json events `cursor-agent` prints locally.
+
+    Both sources can report one call or message. The first report is emitted and the other is paired with it.
+    `state` is plain JSON, changed in place: feeding a record twice counts it twice."""
+
+    def __init__(self, state: dict[str, Any], redact: Callable[[str], str], *, counters_only: bool = False) -> None:
+        self._state = state
+        self._counters_only = counters_only
+        self._clean: Callable[[str], str] = lambda text: _clip(redact(text))
+        self._unpaired: list[list[str]] = state.setdefault("unpaired", [])
+        self._open: dict[str, dict[str, Any]] = state.setdefault("open", {})
+        self._aliases: dict[str, str] = state.setdefault("aliases", {})
+        self._closed: list[str] = state.setdefault("closed", [])
+
+    def normalize_hook(self, record: object) -> list[dict[str, Any]]:
+        if not isinstance(record, dict) or record.get("dropped"):
+            return []
+        event = record.get("event")
+        if event == "preToolUse":
+            return self._hook_started(record)
+        if event in ("postToolUse", "postToolUseFailure"):
+            return self._hook_finished(record, failed=event == "postToolUseFailure")
+        if event == "afterShellExecution":
+            return self._shell_ran(record)
+        if event == "afterAgentThought":
+            return self._thought("hook", record.get("text"))
+        if event == "afterAgentResponse":
+            return self._responded(record.get("text"))
+        if event == "subagentStart":
+            return self._subagent_started(record)
+        if event == "subagentStop":
+            return self._subagent_stopped(record)
+        return []
+
+    def normalize_transcript(
+        self, record: object, *, file_stem: str, offset: int, parent_tool_use_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if not isinstance(record, dict):
+            return []
+        message = record.get("message", record)
+        if not isinstance(message, dict):
+            return []
+        roles = (record.get("type"), record.get("role"), message.get("role"))
+        if "assistant" not in roles or "user" in roles:
+            return []
+        content = message.get("content")
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+        blocks = blocks if isinstance(blocks, list) else []
+        ident = f"transcript-{file_stem}-{offset}"
+        texts: list[str] = []
+        thoughts: list[dict[str, Any]] = []
+        calls: list[dict[str, Any]] = []
+        for at, block in enumerate(blocks):
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "text" and isinstance(block.get("text"), str):
+                texts.append(block["text"])
+            elif block.get("type") == "thinking" and isinstance(block.get("thinking"), str):
+                thoughts += self._thought("transcript", self._prose(block["thinking"]))
+            elif block.get("type") == "tool_use":
+                data = _tool_input(block.get("input"), self._clean, self._counters_only,
+                                   _HOOK_INPUT_KEYS + ("toolName",))
+                calls += self._started("transcript", f"{ident}-{at}",
+                                       *_cursor_call(self._clean(_string(block, "name")), data))
+        usage = _reported_usage(message.get("usage")) or _reported_usage(record.get("usage"))
+        said = self._said("transcript", self._prose("".join(texts)) if texts else None,
+                          self._clean(_string(message, "id")) or ident, usage)
+        events = [*thoughts, *said, *calls]
+        if parent_tool_use_id is not None:
+            events = [event | {"parent_tool_use_id": parent_tool_use_id} for event in events]
+        return events
+
+    def _prose(self, text: str) -> str:
+        return "" if self._counters_only else self._clean(text)
+
+    def _pair(self, source: str, operation: str, operands: object, ident: str) -> str | None:
+        """The id the other source reported this under, or None once `ident` waits for the other source."""
+        identity = _call_identity(operation, operands).hex()
+        for at, (known, reporter, other) in enumerate(self._unpaired):
+            if known == identity and reporter != source:
+                del self._unpaired[at]
+                return other
+        self._unpaired.append([identity, source, ident])
+        del self._unpaired[:-CURSOR_STATE_CAP]
+        return None
+
+    def _thought(self, source: str, text: object) -> list[dict[str, Any]]:
+        if not isinstance(text, str) or not (text.strip() or self._counters_only):
+            return []
+        if self._pair(source, "thinking", text.strip(), "") is not None:
+            return []
+        return [{"type": "thinking", "subtype": "completed", "text": text}]
+
+    def _responded(self, text: object) -> list[dict[str, Any]]:
+        # A generation_id spans every message of a prompt, and the host keeps one turn and one usage per message id.
+        said = self._said("hook", text, f"hook-{self._state.get('responses', 0) + 1}", {})
+        self._state["responses"] = self._state.get("responses", 0) + len(said)
+        return said
+
+    def _said(self, source: str, text: object, ident: str, usage: dict[str, int]) -> list[dict[str, Any]]:
+        content = []
+        if isinstance(text, str) and (text.strip() or self._counters_only):
+            other = self._pair(source, "text", text.strip(), ident)
+            if other is None:
+                content = [{"type": "text", "text": text}]
+            else:
+                ident = other
+        if not content and not usage:
+            return []
+        self._state["message_id"] = ident
+        message = {"role": "assistant", "id": ident, "content": content}
+        return [{"type": "assistant", "message": message | ({"usage": usage} if usage else {})}]
+
+    def _started(self, source: str, ident: str, key: str, args: dict[str, Any]) -> list[dict[str, Any]]:
+        other = self._pair(source, *_cursor_identity(key, args), ident)
+        if other is not None:
+            if source == "hook":
+                self._aliases[ident] = other
+                _drop_oldest(self._aliases)
+            return []
+        self._open[ident] = {"key": key, "args": args}
+        _drop_oldest(self._open)
+        if key != _TASK_CALL:
+            return [{"type": "tool_call", "subtype": "started", "call_id": ident, "tool_call": {key: {"args": args}}}]
+        # The host tracks subagents only from Claude's shape. Under the last message's id it adds no turn, and as a
+        # foreground call its tool_result ends the subagent.
+        block = {"type": "tool_use", "id": ident, "name": "Task", "input": args | {"run_in_background": False}}
+        return [{"type": "assistant", "message": {
+            "role": "assistant", "id": self._state.get("message_id", "hook-1"), "content": [block]}}]
+
+    def _hook_started(self, record: dict[str, Any]) -> list[dict[str, Any]]:
+        ident = _string(record, "tool_use_id")
+        if not ident or record.get("clipped") or self._known(ident):
+            return []
+        data = record.get("tool_input")
+        return self._started("hook", ident,
+                             *_cursor_call(_string(record, "tool_name"), data if isinstance(data, dict) else {}))
+
+    def _known(self, ident: str) -> bool:
+        return ident in self._open or ident in self._aliases or ident in self._closed
+
+    def _call_id(self, ident: str) -> str:
+        return self._aliases.get(ident, ident)
+
+    def _ended(self, call_id: str, result: dict[str, Any]) -> dict[str, Any]:
+        call = self._open.pop(call_id)
+        self._closed.append(call_id)
+        del self._closed[:-CURSOR_STATE_CAP]
+        if call["key"] != _TASK_CALL:
+            return {"type": "tool_call", "subtype": "completed", "call_id": call_id,
+                    "tool_call": {call["key"]: {"args": call["args"], "result": result}}}
+        output = result["error"]["message"] if "error" in result else result["success"]["content"]
+        return {"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": call_id, "is_error": "error" in result, "content": output}]}}
+
+    def _hook_finished(self, record: dict[str, Any], *, failed: bool) -> list[dict[str, Any]]:
+        events = self._hook_started(record)
+        call_id = self._call_id(_string(record, "tool_use_id"))
+        call = self._open.get(call_id)
+        if call is None:
+            return events
+        terminal = call.get("terminal", "")
+        if failed:
+            message = "\n".join(filter(None, (_string(record, "error_message"), terminal)))
+            result = {"error": {"message": message or _string(record, "failure_type") or "error"}}
+        elif call["key"] == _TASK_CALL and call["args"].get("run_in_background") is True:
+            return events
+        elif call["key"] == _SHELL_CALL:
+            result = {"success": _shell_success(_string(record, "tool_output"), terminal)}
+        else:
+            result = {"success": {"content": _string(record, "tool_output")}}
+        return [*events, self._ended(call_id, result)]
+
+    def _shell_ran(self, record: dict[str, Any]) -> list[dict[str, Any]]:
+        """Cursor documents no exit code or call id here, so the output waits for the postToolUse that has both."""
+        command = record.get("command")
+        call_id = next((ident for ident, call in self._open.items() if call["key"] == _SHELL_CALL
+                        and call["args"].get("command") == command and "terminal" not in call), None)
+        if command is None or call_id is None:
+            return []
+        output, exit_code = _string(record, "output"), record.get("exit_code")
+        if type(exit_code) is int:
+            return [self._ended(call_id, {"success": {"stdout": output, "exitCode": exit_code}})]
+        self._open[call_id]["terminal"] = output
+        return []
+
+    def _subagent_started(self, record: dict[str, Any]) -> list[dict[str, Any]]:
+        kind, events = _string(record, "subagent_type"), []
+        call_id = self._call_id(_string(record, "tool_call_id"))
+        if call_id not in self._open:
+            call_id = next((ident for ident, call in self._open.items() if call["key"] == _TASK_CALL
+                            and "subagent" not in call and call["args"].get("subagent_type") == kind), "")
+        if not call_id:
+            ident = _string(record, "tool_call_id") or _string(record, "subagent_id")
+            if not ident or self._known(ident):
+                return []
+            events = self._started("hook", ident, _TASK_CALL, {"subagent_type": kind})
+            call_id = self._call_id(ident)
+        if call_id in self._open:
+            self._open[call_id]["subagent"] = kind
+        return events
+
+    def _subagent_stopped(self, record: dict[str, Any]) -> list[dict[str, Any]]:
+        # Cursor documents no id here, so the oldest running subagent of the type ends.
+        kind = _string(record, "subagent_type")
+        call_id = next((ident for ident, call in self._open.items() if call.get("subagent") == kind), None)
+        if call_id is None:
+            return []
+        summary = _string(record, "summary")
+        failed = record.get("status") in ("error", "aborted")
+        return [self._ended(call_id, {"error": {"message": summary}} if failed else {"success": {"content": summary}})]
 
 
 def find_claude_transcript(config_dir: Path, cwd: str) -> Path | None:
