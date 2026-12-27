@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING
 
-from lib import job_detail, merge_queue_status
+from lib import draft_ci, job_detail, merge_queue_status
 from lib.dispatch.bookkeeping import bookkeeping_write
 from lib.dispatch.ci_recovery import (
     INACTIVE_CI_STATES,
@@ -1206,6 +1206,17 @@ class ReadyMixin:
                 return str(wait["reason"])
             if (blocked := merge_queue_status.blocked_ci(connection, key, head)) is not None:
                 return blocked[0]
+            deferred = self._silent_ci_waits.get(key)
+            if (
+                ticket.draft is True and not ticket.closed and not ticket.merged
+                and ticket.pr_base and ticket.no_ci_base is None and ticket.mergeable_state != "dirty"
+                and deferred is not None and deferred[0] == head
+                and wait is not None and wait["head"] == head and wait["reason"] == "ci-pending"
+                and self._review_context(ticket)[0] not in INACTIVE_CI_STATES
+                and result is not None and draft_ci.draft_wait_cause(result, ticket.factory.ci_required_checks)
+                and not _harness_job_active(connection, key)
+            ):
+                return draft_ci.DRAFT_WAIT
             if result is None or result.status != "failure":
                 return None
             held = connection.execute(
@@ -1280,6 +1291,15 @@ class ReadyMixin:
             waited = 0.0 if prior is None else now - float(prior["since"])
             if failure is not None:
                 text = f"ci.local_gate failed at {head[:12]}: {failure}"
+            elif state == draft_ci.DRAFT_WAIT:
+                if waited < CI_SILENT_SECONDS:
+                    return
+                cause = draft_ci.draft_wait_cause(ticket.ci[head], ticket.factory.ci_required_checks)
+                text = (
+                    f"{ticket.repo}#{action_pull_number(ticket)} draft at {head[:12]}: {cause}. "
+                    "Owner: repository maintainer. Enable required checks for draft PRs or mark "
+                    "this PR ready for review when appropriate, then confirm CI ran on this head."
+                )
             elif waited < CI_STALE_SECONDS:
                 return
             else:

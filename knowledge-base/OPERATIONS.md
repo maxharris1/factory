@@ -956,3 +956,13 @@ expiry, supersession and project identity with the [knowledge store](../docs/arc
 Promote a durable lesson only after independent confirmation and appropriate review.
 Add a regression test where possible, then update the relevant guide page when the
 contract changes.
+
+## Draft CI waits
+
+A builder handoff waiting ten minutes on a draft with only skipped or neutral
+checks can raise one `ci-stale` wake per head. With `ci.required_checks`, an
+unrelated green job cannot satisfy a missing required pattern. The repository
+maintainer should run the required checks on draft PRs or mark the reviewed
+handoff ready when appropriate. Factory retains the ordinary review and ship
+gates. Project drift checks warn about common all-job draft guards on the
+trusted ref before intake. See [regressions](../tests/test_draft_ci.py).
