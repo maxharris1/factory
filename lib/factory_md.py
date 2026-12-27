@@ -129,6 +129,14 @@ ship: handoff ticket handed off after an APPROVE, a CHANGES_REQUESTED PR
 review from one of them, or from an approver, reopens the ticket as an
 approver's go does. Absent, it is empty. It is a trust field.
 
+capabilities is optional (issue #7728): what the host of a build or fix job
+must be able to use. Its one key today, docker, takes paths (a non-empty list
+like shared_paths) and max_age_seconds (an integer from 1 to 86400, default
+1800). A build or fix whose Touches: paths or changed files match runs only
+where the job's own bot user passed `docker info` within that age. The poller
+measures every 10 minutes, or every 2 while a job is held. Absent, only a
+ticket's own Requires: line adds a need. It is a trust field.
+
 feeder is optional (issue #269): a mapping with max_holders_per_path (an
 integer of at least 1, default 2) and exclusive_paths (a list like
 shared_paths, default none). Up to max_holders_per_path tickets in flight
@@ -279,6 +287,7 @@ _TOP_KEYS = {
     "qa",
     "rule_engine",
     "routing",
+    "capabilities",
 }
 _CI_KEYS = {
     "branches",
@@ -295,8 +304,12 @@ DEFAULT_PLAN_MAX_LINES = 400
 DEFAULT_PLAN_PADDING_FACTOR = 1.6
 DEFAULT_PLAN_MAX_CRITERIA = 5
 _HOLD_KEYS = {"label", "approver", "paths"}
-TRUST_KEYS = ("hold", "ship", "finish_line", "builder", "reviewer", "ci", "qa", "rule_engine", "human_reviewers", "routing")
+TRUST_KEYS = ("hold", "ship", "finish_line", "builder", "reviewer", "ci", "qa", "rule_engine", "human_reviewers", "routing", "capabilities")
 _FEEDER_KEYS = {"max_holders_per_path", "exclusive_paths", "required_checks"}
+HOST_CAPABILITIES = ("docker",)
+DEFAULT_CAPABILITY_MAX_AGE_SECONDS = 1800
+MAX_CAPABILITY_AGE_SECONDS = 86400
+_CAPABILITY_KEYS = {"paths", "max_age_seconds"}
 DEFAULT_MAX_HOLDERS_PER_PATH = 2
 QA_RUNNERS = ("claude-cloud", "cursor-cloud", "local-docker")
 QA_ALLOCATION_MAX_REVISION = 10**9
@@ -456,6 +469,12 @@ class FactoryRouting:
 
 
 @dataclass(frozen=True)
+class HostCapabilityRule:
+    paths: tuple[str, ...]
+    max_age_seconds: int = DEFAULT_CAPABILITY_MAX_AGE_SECONDS
+
+
+@dataclass(frozen=True)
 class FactoryConfig:
     base_branch: str
     tickets: str
@@ -502,6 +521,7 @@ class FactoryConfig:
     gate_faults: tuple[str, ...] = ()
     rule_engine: str = "off"
     routing: FactoryRouting | None = None
+    capabilities: Mapping[str, HostCapabilityRule] = MappingProxyType({})
     # factory.md's own base_branch. A ticket's config replaces base_branch with
     # its stack parent or Target branch and keeps this one.
     project_base: str | None = None
@@ -707,6 +727,7 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
     findings.extend(qa_findings)
     rule_engine = _rule_engine(data, findings, unknown)
     routing = _routing(data, findings, unknown)
+    capabilities = _capabilities(data, findings, unknown)
 
     if builder_harness is not None and reviewer_harness is not None:
         findings.extend(
@@ -797,6 +818,7 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
         gate_faults=() if strict else _gate_faults(data, qa, qa_findings, hold_errors),
         rule_engine=rule_engine,
         routing=routing,
+        capabilities=capabilities,
     )
     return config, findings
 
@@ -1280,6 +1302,36 @@ def _feeder(
     exclusive = _path_list(value.get("exclusive_paths"), "feeder.exclusive_paths", findings)
     required = _glob_names(value.get("required_checks", []), "feeder.required_checks", findings)
     return int(limit), exclusive, required
+
+
+def _capabilities(
+    data: dict, findings: list[Finding], unknown: str
+) -> Mapping[str, HostCapabilityRule]:
+    value = data.get("capabilities", {})
+    if not isinstance(value, dict):
+        findings.append(Finding("error", "capabilities must be a mapping"))
+        return MappingProxyType({})
+    findings.extend(_unknown(value, set(HOST_CAPABILITIES), "capabilities", unknown))
+    rules: dict[str, HostCapabilityRule] = {}
+    for name in HOST_CAPABILITIES:
+        if name not in value:
+            continue
+        field, rule = f"capabilities.{name}", value[name]
+        if not isinstance(rule, dict):
+            findings.append(Finding("error", f"{field} must be a mapping"))
+            continue
+        findings.extend(_unknown(rule, _CAPABILITY_KEYS, field, unknown))
+        if not rule.get("paths"):
+            findings.append(Finding("error", f"{field}.paths must list at least one path"))
+        paths = _path_list(rule.get("paths"), f"{field}.paths", findings)
+        max_age = rule.get("max_age_seconds", DEFAULT_CAPABILITY_MAX_AGE_SECONDS)
+        if not is_strict_int(max_age) or not 1 <= max_age <= MAX_CAPABILITY_AGE_SECONDS:
+            findings.append(Finding(
+                "error", f"{field}.max_age_seconds must be an integer from 1 to {MAX_CAPABILITY_AGE_SECONDS}"
+            ))
+            continue
+        rules[name] = HostCapabilityRule(paths, int(max_age))
+    return MappingProxyType(rules)
 
 
 def _glob_names(value: object, field: str, findings: list[Finding]) -> tuple[str, ...]:

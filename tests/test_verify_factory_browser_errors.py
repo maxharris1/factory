@@ -230,6 +230,7 @@ CLASSIFIER_JOURNEYS: dict[str, tuple[bool, tuple[tuple[str, str, int], ...], boo
     "dashboard-tickets-tree.md": (True, (), False),
     "dashboard-mission-control.md": (True, (), False),
     "dashboard-inbox-acts.md": (False, (), False),
+    "dashboard-inbox-capability.md": (True, (), False),
     "dashboard-qa-run.md": (False, (("POST", "/api/act", 409),), False),
     "dashboard-ticket-run.md": (False, (), True),
     "dashboard-qa-lane.md": (False, (("GET", STREAM_404_PATH, 404),), True),

@@ -2296,3 +2296,56 @@ def test_is_repo_glob_accepts_repo_relative_paths_and_globs(value: str) -> None:
 )
 def test_is_repo_glob_rejects_unsafe_and_invalid_values(value: object) -> None:
     assert is_repo_glob(value) is False
+
+
+def test_capabilities_are_off_unless_a_repo_opts_in() -> None:
+    config, findings = parse_factory_md(f"---\n{yaml.safe_dump(VALID)}---\n")
+    assert findings == []
+    assert config is not None and config.capabilities == {}
+
+
+@pytest.mark.parametrize(("extra", "max_age"), [({}, 1800), ({"max_age_seconds": 900}, 900)])
+def test_capabilities_docker_reads_its_paths_and_age(extra: dict, max_age: int) -> None:
+    data = {**VALID, "capabilities": {"docker": {"paths": ["supabase/**", "db/"], **extra}}}
+    config, findings = parse_factory_md(f"---\n{yaml.safe_dump(data)}---\n")
+    assert findings == []
+    assert config is not None
+    assert config.capabilities == {
+        "docker": factory_md.HostCapabilityRule(paths=("supabase/**", "db/"), max_age_seconds=max_age)
+    }
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        (["docker"], "capabilities must be a mapping"),
+        ({"docker": ["supabase/**"]}, "capabilities.docker must be a mapping"),
+        ({"docker": {}}, "capabilities.docker.paths must list at least one path"),
+        ({"docker": {"paths": "supabase/**"}}, "capabilities.docker.paths must be a list"),
+        ({"docker": {"paths": ["/etc"]}}, "capabilities.docker.paths[0] must be a repo-relative path or glob"),
+        *(
+            (
+                {"docker": {"paths": ["supabase/**"], "max_age_seconds": bad}},
+                "capabilities.docker.max_age_seconds must be an integer from 1 to 86400",
+            )
+            for bad in (0, 86401, True, "1800")
+        ),
+        ({"docker": {"paths": ["supabase/**"], "path": []}}, "unknown field 'capabilities.docker.path'"),
+        ({"podman": {"paths": ["supabase/**"]}}, "unknown field 'capabilities.podman'"),
+    ],
+)
+def test_bad_capabilities_are_named(tmp_path: Path, value: object, message: str) -> None:
+    assert message in messages(write_factory(tmp_path, {**VALID, "capabilities": value}))
+
+
+def test_a_capability_newer_than_the_running_code_only_warns_the_poller() -> None:
+    text = f"---\n{yaml.safe_dump({**VALID, 'capabilities': {'podman': {'paths': ['a/**']}}})}---\n"
+    config, findings = parse_factory_md(text, strict=False)
+    assert config is not None and config.capabilities == {}
+    assert [finding.severity for finding in findings] == ["warning"]
+
+
+def test_a_pr_cannot_drop_a_capability_rule_without_a_trust_change() -> None:
+    base = f"---\n{yaml.safe_dump({**VALID, 'capabilities': {'docker': {'paths': ['supabase/**']}}})}---\n"
+    assert trust_front_matter_changed(base, f"---\n{yaml.safe_dump(VALID)}---\n") is True
+    assert trust_front_matter_changed(base, base + "New prose\n") is False

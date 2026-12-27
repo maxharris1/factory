@@ -63,6 +63,7 @@ from lib.poll_source import (
     RequiredGlobs,
     poller_http,
 )
+from lib.qa_proof_placement import measure_host_capabilities
 from lib.queue import QueueError, SQLiteJobQueue
 from lib.remote import SshTransport
 from lib.settings_apply import SettingsWatcher, settings_watcher_for
@@ -413,6 +414,8 @@ def _runtime(
                 sign_ins=functools.partial(usage_refresh.poll_pass, queue, SshTransport(), repo),
                 device_wake=functools.partial(device_wake.announce, queue, repo),
                 disk_wake=functools.partial(disk_wake.announce, queue, repo),
+                capability_rules=source.host_capabilities,
+                measure_capabilities=functools.partial(measure_host_capabilities, queue.connect, SshTransport()),
             )
     feeder = None
     if not create and any(project.intake is not None for project in config.projects):

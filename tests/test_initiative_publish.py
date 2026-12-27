@@ -441,6 +441,17 @@ def test_feeder_visible_header_the_rewriter_cannot_reach_is_refused_before_any_w
     assert fake.calls == []
 
 
+def test_a_draft_may_require_a_host_capability() -> None:
+    def needing_docker(draft: DraftTicket) -> DraftTicket:
+        return replace(draft, body=draft.body.rstrip("\n") + "\n\nRequires: docker\n")
+
+    fake = FakeGitHubTracker()
+    manifest = _stage((needing_docker(_staged("a", "a.py")),), fake)
+    stored = fake.tickets[APP, manifest.entries["a"].external_id].body
+    assert parse_gate_lines(stored, APP).requires == {"docker"}
+    assert _stage_linear((needing_docker(LINEAR[0]), *LINEAR[1:])).entries
+
+
 def test_a_draft_gate_inside_html_is_rewritten_on_the_line_the_feeder_reads() -> None:
     fake = FakeGitHubTracker()
     drafts = (

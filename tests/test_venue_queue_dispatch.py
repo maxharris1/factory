@@ -70,6 +70,7 @@ def _ticket(
     issue_body: str = "Touches: lib/dashboard_pages/story.py\n",
     brief_comment: SimpleNamespace | None = None,
     changed_files: tuple[str, ...] = (),
+    capability_files: tuple[str, ...] | None = (),
 ) -> SimpleNamespace:
     return SimpleNamespace(
         repo=repo,
@@ -89,6 +90,7 @@ def _ticket(
         current_head="a" * 40,
         changed_lines=10,
         changed_files=changed_files,
+        capability_files=capability_files,
         comments=(),
         brief_text=None,
         brief_url=None,
@@ -529,11 +531,11 @@ def test_local_dispatch_guards_and_t6_retry_venue_refresh(tmp_path: Path) -> Non
         value={"roles": {"build": 0}},
         now=101.0,
     )
-    refreshed_unpolled = dummy._refresh_retry_venue(cloud_job, cloud_job.request, None)
+    refreshed_unpolled = dummy._refresh_retry_venue(cloud_job.request, None)
     assert job_venue(refreshed_unpolled.detail) == "local"
     assert json.loads(refreshed_unpolled.detail or "{}")["venue"]["reason"] == "weighted-draw-local"
 
-    refreshed_polled = dummy._refresh_retry_venue(cloud_job, cloud_job.request, _ticket())
+    refreshed_polled = dummy._refresh_retry_venue(cloud_job.request, _ticket())
     assert job_venue(refreshed_polled.detail) == "local"
 
     # Even if build is dialed back to 100%, a per-ticket local override keeps retry local.
@@ -557,7 +559,7 @@ def test_local_dispatch_guards_and_t6_retry_venue_refresh(tmp_path: Path) -> Non
         override="local",
         now=103.0,
     )
-    refreshed_override = dummy._refresh_retry_venue(cloud_job, cloud_job.request, _ticket())
+    refreshed_override = dummy._refresh_retry_venue(cloud_job.request, _ticket())
     assert job_venue(refreshed_override.detail) == "local"
     assert json.loads(refreshed_override.detail or "{}")["venue"]["reason"] == "ticket-override-local"
 
