@@ -195,6 +195,16 @@ the draw fell inside an interval. [The route trace](../lib/eval_route_trace.py) 
 choice only on `picked: true` or `landed: true`. It reports a miss as `missed` with no harness
 and a guard reason without `landed` (an older sample) as `unclassified`. It never rebuilds
 eligibility from current settings ([tested](../tests/test_eval_route_trace.py)).
+
+For a repository and action with a [proof requirement](../lib/qa_proof_placement.py),
+the [device pool](../lib/device_pool.py) ranks only account and device pairs with
+fresh measurements for that harness, environment and probe set. A cloud claim
+has no measured pair. When qualification blocks placement, the [queue](../lib/queue.py)
+keeps the job pending past its timeout and other jobs can proceed. One
+`qa-proof-unqualified` flag per ticket names the missing capabilities and the
+operator's next step. A qualified pair waiting for capacity needs no flag
+([claim and timeout tests](../tests/test_qa_proof_placement.py)).
+
 Follow the QA path from [configuration](../lib/factory_md.py) through
 [dispatch](../lib/dispatch/qa.py) to [collection](../lib/qa_cloud.py).
 The [poller](../lib/poll/source.py) reads `qa.lane.prerequisites` from the
