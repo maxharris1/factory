@@ -609,6 +609,10 @@ class TrackedTicket:
     labels: tuple[str, ...] | None = None
     changed_files: tuple[str, ...] | None = None
     label_events: tuple[LabelEvent, ...] | None = None
+    # Issue #7728: the same paths, read only when factory.md has capabilities:
+    # and used only to match its rules. None while GitHub's list is unread or
+    # contradicts its own count, even once changed_files has given up on it.
+    capability_files: tuple[str, ...] | None = None
     factory_md_trust_changed: bool | None = None
     orch_yml_trust_changed: bool | None = None
     # Issue #206: factory.md's config when a go routed this ticket to other

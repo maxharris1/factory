@@ -9,11 +9,12 @@ import re
 import shlex
 import sqlite3
 import subprocess
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from lib import attention
+from lib import attention, job_detail
 from lib.account_doctor import no_ssh_path, ssh_argv
 from lib.harness_env import account_home_env, account_unset
 from lib.machines_yml import Device, MachinesConfig
@@ -24,6 +25,10 @@ from lib.remote import PROBE_TIMEOUT_SECONDS, ByteTransport, _login
 from lib.schema import HARNESSES
 
 UNQUALIFIED = "qa-proof-unqualified"
+CAPABILITY_UNQUALIFIED = "capability-unqualified"
+HOST_CAPABILITY_PROBES: Mapping[str, tuple[str, ...]] = MappingProxyType({"docker": ("docker", "info")})
+JOB_CAPABILITIES = "required_capabilities"
+PROBE_WORKERS = 16
 UNREADABLE = "Requirement unreadable. Next owner: operator. Next step: repair the stored requirement."
 REQUIREMENTS_TABLE = "qa_proof_requirements"
 RECEIPTS_TABLE = "qa_proof_receipts"
@@ -503,13 +508,85 @@ def qualify(
     return qualified, _detail(missing, f"{failure.reason} for {harness}/{account} on {name}", step)
 
 
+def host_requirement(capability: str, max_age_seconds: float) -> Requirement:
+    """Host receipts share the repo receipts' table: GitHub never issues an owner named `_host`."""
+    probes = {capability: HOST_CAPABILITY_PROBES[capability]}
+    return Requirement(f"_host/{capability}", "build", probes, max_age_seconds, "factory", 0.0)
+
+
+def job_capabilities(detail: str | None) -> dict[str, float]:
+    required = (job_detail.as_object(detail) or {}).get(JOB_CAPABILITIES)
+    return required if isinstance(required, dict) else {}
+
+
+_JOB_REQUIRES = (
+    f"json_extract(CASE WHEN json_valid(jobs.detail) THEN jobs.detail END, '$.{JOB_CAPABILITIES}') IS NOT NULL"
+)
+
+
+def queued_capabilities(connection: sqlite3.Connection) -> dict[str, dict[str, float]]:
+    return {
+        str(job_id): required
+        for job_id, detail in connection.execute(
+            f"SELECT id, detail FROM jobs WHERE state = 'queued' AND {_JOB_REQUIRES}"
+        )
+        if (required := job_capabilities(detail))
+    }
+
+
+def prune_capability_holds(connection: sqlite3.Connection) -> None:
+    if _table_exists(connection, "needs_attention"):
+        connection.execute(
+            f"""
+            DELETE FROM needs_attention WHERE reason = ? AND NOT EXISTS (
+                SELECT 1 FROM jobs WHERE state = 'queued' AND lower(jobs.repo) = needs_attention.repo
+                  AND jobs.ticket_id = needs_attention.ticket_id AND {_JOB_REQUIRES}
+            )
+            """,
+            (CAPABILITY_UNQUALIFIED,),
+        )
+
+
+def capability_held(connection: sqlite3.Connection) -> bool:
+    return _table_exists(connection, "needs_attention") and connection.execute(
+        "SELECT 1 FROM needs_attention WHERE reason = ? LIMIT 1", (CAPABILITY_UNQUALIFIED,)
+    ).fetchone() is not None
+
+
+def qualify_capabilities(
+    connection: sqlite3.Connection,
+    config: MachinesConfig,
+    required: Mapping[str, float],
+    harness: str,
+    pairs: Iterable[tuple[str, Device]],
+    now: float,
+) -> tuple[set[tuple[str, str]], str | None]:
+    """The pairs whose receipts prove every required capability, or none and why."""
+    remaining = list(pairs)
+    qualified: set[tuple[str, str]] = set()
+    for capability, max_age in sorted(required.items()):
+        try:
+            requirement = host_requirement(capability, max_age)
+        except (KeyError, TypeError, ValueError):
+            return set(), _detail(
+                [capability], "this factory cannot measure the capability", "correct the ticket's requirement"
+            )
+        qualified, detail = qualify(connection, config, requirement, harness, remaining, now)
+        if detail is not None:
+            return set(), detail
+        remaining = [(account, device) for account, device in remaining if (account, device.name) in qualified]
+    return qualified, None
+
+
 def _detail(capabilities: Iterable[str], reason: str, step: str) -> str:
     remedy = f"Next owner: operator. Next step: {step}."
     detail = f"{reason[:200]}. {remedy} Missing: {', '.join(capabilities)}"
     return " ".join(detail.split())[:attention.DETAIL_LIMIT]
 
 
-def hold(connection: sqlite3.Connection, job: Candidate, detail: str | None, now: float) -> None:
+def hold(
+    connection: sqlite3.Connection, job: Candidate, detail: str | None, now: float, reason: str = UNQUALIFIED
+) -> None:
     connection.execute(
         "UPDATE jobs SET last_activity_at = ? WHERE id = ? AND state = 'queued' "
         "AND last_activity_at <= ? - min(30, timeout_seconds / 2.0)",
@@ -517,7 +594,7 @@ def hold(connection: sqlite3.Connection, job: Candidate, detail: str | None, now
     )
     if detail is None:
         return
-    key = (job.repo.lower(), job.ticket_id, UNQUALIFIED)
+    key = (job.repo.lower(), job.ticket_id, reason)
     if _table_exists(connection, "needs_attention"):
         current = connection.execute(
             "SELECT detail FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?", key
@@ -527,15 +604,25 @@ def hold(connection: sqlite3.Connection, job: Candidate, detail: str | None, now
     attention.raise_flag(connection, key, detail, now)
 
 
-def clear_hold(connection: sqlite3.Connection, job: Candidate) -> None:
+def clear_hold(connection: sqlite3.Connection, job: Candidate, reason: str = UNQUALIFIED) -> None:
     if _table_exists(connection, "needs_attention"):
-        attention.clear_flag(connection, (job.repo, job.ticket_id, UNQUALIFIED))
+        attention.clear_flag(connection, (job.repo, job.ticket_id, reason))
 
 
 def no_qualification_hold(connection: sqlite3.Connection) -> str:
-    if not _table_exists(connection, REQUIREMENTS_TABLE) or not _table_exists(connection, "needs_attention"):
+    if not _table_exists(connection, "needs_attention"):
         return ""
-    return f"""
+    capability = f"""
+        AND NOT (
+            {_JOB_REQUIRES} AND EXISTS (
+                SELECT 1 FROM needs_attention AS flag WHERE flag.reason = '{CAPABILITY_UNQUALIFIED}'
+                  AND flag.repo = lower(jobs.repo) AND flag.ticket_id = jobs.ticket_id
+            )
+        )
+    """
+    if not _table_exists(connection, REQUIREMENTS_TABLE):
+        return capability
+    return capability + f"""
         AND NOT EXISTS (
             SELECT 1 FROM needs_attention AS flag JOIN {REQUIREMENTS_TABLE} AS r ON r.repo = flag.repo
             WHERE flag.reason = '{UNQUALIFIED}' AND flag.repo = lower(jobs.repo)
@@ -586,21 +673,23 @@ def unplaced_candidates(
     connection: sqlite3.Connection, candidates: list[Candidate], now: float, *, cloud: bool
 ) -> list[Candidate]:
     requirements = claim_requirements(connection)
-    if not requirements:
+    prune_capability_holds(connection)
+    capabilities = queued_capabilities(connection)
+    if not requirements and not capabilities:
         return candidates
+    cause = "cloud sandboxes carry no measured qualification" if cloud else "claim has no account and device"
+    step = "route to a qualified local pair or withdraw the requirement"
     eligible = []
     for job in candidates:
         key = (job.repo.lower(), job.action)
-        if key not in requirements:
+        if key in requirements:
+            requirement = requirements[key]
+            detail = UNREADABLE if requirement is None else _detail(requirement.probes, cause, step)
+            hold(connection, job, detail, now)
+        elif job.id in capabilities:
+            hold(connection, job, _detail(capabilities[job.id], cause, step), now, CAPABILITY_UNQUALIFIED)
+        else:
             eligible.append(job)
-            continue
-        requirement = requirements[key]
-        detail = UNREADABLE if requirement is None else _detail(
-            requirement.probes,
-            "cloud sandboxes carry no measured qualification" if cloud else "claim has no account and device",
-            "route to a qualified local pair or withdraw the requirement",
-        )
-        hold(connection, job, detail, now)
     return eligible
 
 
@@ -905,3 +994,37 @@ def measure(
         capabilities={name: results.get(name, CapabilityResult(UNVERIFIED)) for name in probes},
         observed_at=observed_at,
     )
+
+
+def measure_host_capabilities(
+    connect: Callable[[], sqlite3.Connection],
+    transport: ByteTransport | None,
+    config: MachinesConfig,
+    capabilities: Collection[str],
+    now: float,
+) -> None:
+    """Every probe ends before the write transaction opens, so a slow device never holds the database lock."""
+    targets = [
+        (host_requirement(capability, MAX_AGE_LIMIT_SECONDS), harness, account, device)
+        for capability in sorted(HOST_CAPABILITY_PROBES.keys() & set(capabilities))
+        for device in config.devices
+        for harness in device.harnesses
+        if device.takes_new(harness)
+        for account in dict.fromkeys(config.accounts_on(device.name, harness))
+    ]
+    if not targets:
+        return
+
+    def probe(target: tuple[Requirement, str, str, Device]) -> Receipt | None:
+        try:
+            return measure(transport, config, *target, now)
+        except ValueError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=min(len(targets), PROBE_WORKERS)) as pool:
+        receipts = [receipt for receipt in pool.map(probe, targets) if receipt is not None]
+    with connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        for receipt in receipts:
+            store(connection, receipt)
+        connection.commit()

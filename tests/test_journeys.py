@@ -465,6 +465,7 @@ def test_match_pr_surface_factory_cli_and_dashboard_source_paths() -> None:
         "cli-scratch-db",
         "dashboard-backlog-gates",
         "dashboard-inbox-acts",
+        "dashboard-inbox-capability",
         "dashboard-inbox-order",
         "dashboard-inbox-repos",
         "dashboard-mission-control",
