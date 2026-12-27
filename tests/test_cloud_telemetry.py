@@ -1,4 +1,5 @@
 import fcntl
+import itertools
 import json
 import os
 import re
@@ -778,7 +779,7 @@ class CursorRun:
 
     def record(self, record, **more):
         self.offset += 100
-        return self.feed("transcript", record, file_stem="chat", offset=self.offset, **more)
+        return self.feed("transcript", record, **{"file_stem": "chat", "offset": self.offset} | more)
 
     def wrote(self, *blocks, **message):
         return self.record({"role": "assistant", "message": {"content": list(blocks), **message}})
@@ -1434,6 +1435,98 @@ def test_collector_cursor_normalization_counts_a_message_that_only_launches_a_ta
     run.wrote(done, id="first", usage=usage)
     run.wrote(called("Task", subagent_type="shell"), id="first")
     assert (run.row()["turns"], run.row()["tokens_in"], len(run.subagents())) == (1, 100, 2)
+
+
+@pytest.mark.parametrize("counters_only", [False, True])
+def test_collector_cursor_normalization_keeps_what_every_possible_shell_report_agrees_on(counters_only):
+    def finish(reports, *posts):
+        run = CursorRun(counters_only=counters_only)
+        for ident, _ in posts:
+            run.pre(ident, "Shell", command="pytest -q")
+        ended = [event for output, exit_code in reports for event in run.hook(
+            "afterShellExecution", command="pytest -q", output=output, exit_code=exit_code)]
+        ended += [event for ident, output in posts
+                  for event in run.post(ident, "Shell", json.dumps(output), command="pytest -q")]
+        results = {event["call_id"]: event["tool_call"]["shellToolCall"]["result"]["success"] for event in ended}
+        assert len(ended) == len(results) == len(posts)
+        return [(results[ident]["stdout"], results[ident].get("exitCode")) for ident, _ in posts], [
+            step["status"] for step in run.summary.steps]
+
+    lost, passed = ("1 failed", 1), ("9 passed", 0)
+    assert finish([lost, lost], ("a", {}), ("b", {})) == ([lost, lost], ["error", "error"])
+    # A post with its own output can still lack the exit code.
+    assert finish([lost, lost], ("a", {"stdout": "1 failed"}), ("b", {"stdout": "1 failed"})) == (
+        [lost, lost], ["error", "error"])
+    assert finish([passed, lost], ("a", {"stdout": "1 failed"}), ("b", {})) == ([lost, passed], ["error", "ok"])
+
+    # The reports can agree on the exit code but not the output, or on the output but not the exit code.
+    assert finish([lost, ("2 failed", 1)], ("a", {}), ("b", {})) == ([("", 1), ("", 1)], ["error", "error"])
+    assert finish([lost, ("2 failed", 1)], ("a", {}), ("b", {"stdout": "2 failed"})) == (
+        [("", 1), ("2 failed", 1)], ["error", "error"])
+    assert finish([lost, ("1 failed", 2)], ("a", {}), ("b", {}))[0] == [("1 failed", None), ("1 failed", None)]
+    assert finish([passed, lost], ("a", {}), ("b", {}))[0] == [("", None), ("", None)]
+
+    # What the last post says of its call still tells the reports apart after another call ended without any.
+    for reports in ([lost, passed], [passed, lost]):
+        assert finish(reports, ("a", {}), ("b", {"exitCode": 1}))[0] == [("", None), lost]
+        assert finish(reports, ("a", {}), ("b", {"stdout": "1 failed"}))[0] == [("", None), lost]
+
+    # A report that fits an ended call better is not another call's.
+    zero = {"exitCode": 0, "stdout": "9 passed"}
+    assert finish([passed, lost, lost], ("a", zero), ("b", {}), ("c", {}))[0] == [passed, lost, lost]
+    assert finish([passed, lost, lost], ("a", {}), ("b", zero), ("c", {}))[0] == [("", None), passed, lost]
+
+
+@pytest.mark.parametrize("counters_only", [False, True])
+@pytest.mark.parametrize("usage", [{}, {"usage": {"input_tokens": 100}}])
+def test_collector_cursor_normalization_counts_a_split_message_once_in_any_order(counters_only, usage):
+    def texts(text):
+        return {"type": "text", "text": text}
+
+    task, tokens = called("Task", subagent_type="explore"), {"usage": {"input_tokens": 100}}
+    pre = ("pre", "t", "Task"), {"subagent_type": "explore"}
+
+    def turns(hooks, records):
+        """The turns and tokens of every order that keeps each source's own."""
+        seen = set()
+        for at in itertools.combinations(range(len(hooks) + len(records)), len(hooks)):
+            run, hook, record = CursorRun(counters_only=counters_only), iter(hooks), iter(records)
+            for step in range(len(hooks) + len(records)):
+                if step in at:
+                    (method, *args), data = next(hook)
+                    getattr(run, method)(*args, **data)
+                else:
+                    ident, block, more = next(record)
+                    run.wrote(block, id=ident, **more)
+            seen.add((run.row()["turns"], run.row()["tokens_in"], len(run.subagents())))
+        return seen
+
+    def response(text):
+        return ("hook", "afterAgentResponse"), {"text": text}
+
+    for hooks in ([pre, response("Looking")], [response("Looking"), pre]):
+        assert turns(hooks, [("first", task, usage), ("first", texts("Looking"), tokens)]) == {(1, 100, 1)}
+        assert turns(hooks, [("first", texts("Looking"), tokens), ("first", task, usage)]) == {(1, 100, 1)}
+        # The same hooks also come from two messages.
+        assert turns(hooks, [("first", task, usage), ("last", texts("Looking"), tokens)]) == {
+            (2, 200 if usage else 100, 1)}
+        assert turns([*hooks, response("Done")], [
+            ("first", task, usage), ("first", texts("Looking"), tokens), ("last", texts("Done"), tokens)]) == {(2, 200, 1)}
+
+    # Usage alone gives a message a turn, so a later text must join it.
+    read = called("Read", path="/w/a.py")
+    assert turns([response("Looking")], [("first", read, tokens), ("first", texts("Looking"), tokens)]) == {(1, 100, 0)}
+    # Without ids, the two records are two messages.
+    assert turns([response("Looking")], [(None, read, tokens), (None, texts("Looking"), {})]) == {(2, 100, 0)}
+
+    # A subagent's transcript can come between, and its message can take the turn of the other's text.
+    run = CursorRun(counters_only=counters_only)
+    run.hook("afterAgentResponse", text="Looking")
+    run.record({"role": "assistant", "message": {"id": "nested", "content": [task]}}, file_stem="child")
+    run.hook("afterAgentResponse", text="Nested")
+    run.record({"role": "assistant", "message": {"id": "nested", "content": [texts("Nested")]}}, file_stem="child")
+    run.wrote(texts("Looking"), id="first", **usage)
+    assert run.row()["turns"] == 2
 
 
 def test_collector_cursor_normalization_state_is_bounded_and_mirrors_the_host():

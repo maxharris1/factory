@@ -432,6 +432,28 @@ def _mismatch(done: dict[str, Any], report: dict[str, Any]) -> tuple[bool, bool,
             _text_id(report["text"]) != done["text_id"], differ)
 
 
+def _left_over(
+    held: list[dict[str, Any]], owed: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The held reports that the ended calls leave for the others, and every report that can be one of those."""
+    left, matched = list(held), []
+    for done in sorted(owed, key=lambda done: min(_mismatch(done, report) for report in held)):
+        best = min(left, key=lambda report: _mismatch(done, report))
+        left.remove(best)
+        matched.append((done, best))
+    possible = list(left)
+    for report in possible:  # grows: an ended call that fits this one as well can have left its own instead
+        possible += [best for done, best in matched
+                     if best not in possible and _mismatch(done, report) == _mismatch(done, best)]
+    return left, possible
+
+
+def _agreed(reports: list[dict[str, Any]]) -> dict[str, Any]:
+    """The text and the exit code, each only if all of `reports` have the same."""
+    return {name: reports[0][name] for name in ("text", "exit_code")
+            if reports and all(name in report and report[name] == reports[0][name] for report in reports)}
+
+
 def _drop_oldest(kept: dict[str, Any]) -> None:
     while len(kept) > CURSOR_STATE_CAP:
         del kept[next(iter(kept))]
@@ -502,16 +524,23 @@ class CursorNormalizer:
             elif block.get("type") == "thinking" and isinstance(block.get("thinking"), str):
                 thoughts += self._thought("transcript", *self._prose(self._clean(block["thinking"])))
         usage = _reported_usage(message.get("usage")) or _reported_usage(record.get("usage"))
-        counted = self._counted(self._state.pop("uncounted")) if "uncounted" in self._state else []
-        said = self._said("transcript", *self._prose(self._clean("".join(texts))),
-                          self._clean(_string(message, "id")) or ident, usage)
         used = [(f"{ident}-{at}", *_cursor_call(
             self._clean(_string(block, "name")),
             _tool_input(block.get("input"), self._clean, self._counters_only, _HOOK_INPUT_KEYS + ("toolName",)),
         )) for at, block in enumerate(blocks) if isinstance(block, dict) and block.get("type") == "tool_use"]
-        said += self._launched(self._clean(_string(message, "id")), ident,
-                               [args for _, key, args in used if key == _TASK_CALL])
-        events = [*counted, *thoughts, *said, *(event for call in used for event in self._started("transcript", *call))]
+        named = self._clean(_string(message, "id"))
+        counted = self._state.pop("uncounted", [])
+        text, text_id = self._prose(self._clean("".join(texts)))
+        said = self._said(file_stem, text, text_id, named or ident, usage,
+                          launches=any(key == _TASK_CALL for _, key, _ in used))
+        started = [event for call in used for event in self._started("transcript", *call)]
+        if said and not said[0]["message"]["content"] and not usage:
+            if any(event["type"] == "assistant" for event in started):
+                said = []  # The Task it launches already gives the message its turn.
+            elif not named and not text_id:
+                # Only the next record shows that this one was a whole message.
+                self._state["uncounted"], said = said, []
+        events = [*counted, *thoughts, *said, *started]
         if parent_tool_use_id is not None:
             events = [event | {"parent_tool_use_id": parent_tool_use_id} for event in events]
         return events
@@ -538,51 +567,62 @@ class CursorNormalizer:
 
     def _responded(self, text: str, text_id: str) -> list[dict[str, Any]]:
         # A generation_id spans every message of a prompt, and the host keeps one turn and one usage per message id.
-        said = self._said("hook", text, text_id, f"hook-{self._state.get('responses', 0) + 1}", {})
-        self._state["responses"] = self._state.get("responses", 0) + len(said)
-        return said
-
-    def _said(self, source: str, text: str, text_id: str, own: str, usage: dict[str, int]) -> list[dict[str, Any]]:
-        # A transcript message can span records, so its later ones keep the id its first was emitted under.
-        last, emitted = self._state.get("transcript_message", ("", ""))
-        ident = emitted if own == last else self._state.get("placeholder", own)
-        other = self._pair(source, "text", text_id, ident) if text_id else None
-        if other is not None and own != last:
-            ident = other
-        content = [{"type": "text", "text": text}] if text_id and other is None else []
-        if not content and not usage and other is None:
+        if not text_id:
             return []
-        self._state["message_id"] = ident
+        _, _, textless = self._state.get("textless", ("", "", ""))
+        ident = self._state.get("placeholder") or textless or f"hook-{self._state.get('responses', 0) + 1}"
+        other = self._pair("hook", "text", text_id, ident)
+        self._state["message_id"] = other or ident
+        if other is not None:
+            return []
         self._state.pop("placeholder", None)
-        if source == "transcript":
-            self._state["transcript_message"] = [own, ident]
-        if not content and not usage:
+        self._state.pop("textless", None)
+        self._state["responses"] = self._state.get("responses", 0) + 1
+        if ident != textless:
+            self._state["untaken"] = [*self._state.get("untaken", []), ident][-CURSOR_STATE_CAP:]
+        return self._message(ident, [text], {})
+
+    def _said(
+        self, file_stem: str, text: str, text_id: str, own: str, usage: dict[str, int], *, launches: bool,
+    ) -> list[dict[str, Any]]:
+        """Gives a transcript message one turn, however many records it spans.
+
+        Until its text comes, the message shares a turn with a hook's text that can be its own. If that text turns
+        out to be a later message's, the later one gets a turn then: a turn can be added but not taken back."""
+        messages: dict[str, str] = self._state.get("messages", {})
+        untaken: list[str] = self._state.get("untaken", [])
+        known = messages.get(own)
+        file, textless, _ = self._state.get("textless", ("", "", ""))
+        if file == file_stem and (text_id or own != textless):
+            self._state.pop("textless", None)
+        if not (text_id or usage or launches):
             return []
-        message = {"role": "assistant", "id": ident, "content": content}
+        ident = known or self._state.get("placeholder", own)
+        other = self._pair("transcript", "text", text_id, ident) if text_id else None
+        if other in untaken:
+            untaken.remove(other)
+            if known is None:
+                ident = other
+            else:
+                self._state["placeholder"] = other  # The next new message takes over the turn this one leaves.
+        elif not text_id and known is None:
+            if untaken and ident == own:
+                ident = untaken.pop(0)
+            else:
+                self._state["textless"] = [file_stem, own, ident]
+        if ident == self._state.get("placeholder"):
+            del self._state["placeholder"]
+        self._state["messages"] = messages | {own: ident}
+        _drop_oldest(self._state["messages"])
+        self._state["message_id"] = ident
+        unreported = [text] if text_id and other is None else []
+        if not unreported and not usage and (known is not None or ident != own):
+            return []
+        return self._message(ident, unreported, usage)
+
+    def _message(self, ident: str, texts: list[str], usage: dict[str, int]) -> list[dict[str, Any]]:
+        message = {"role": "assistant", "id": ident, "content": [{"type": "text", "text": text} for text in texts]}
         return [{"type": "assistant", "message": message | ({"usage": usage} if usage else {})}]
-
-    def _launched(self, named: str, ident: str, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Gives a transcript message that has Tasks but no text or usage a turn of its own."""
-        own = named or ident
-        if not tasks or own == self._state.get("transcript_message", ("", ""))[0]:
-            return []
-        hooked = {identity for identity, source, _ in self._unpaired if source == "hook"}
-        reported = [_call_identity(*_cursor_identity(_TASK_CALL, args)).hex() in hooked for args in tasks]
-        if not any(reported):
-            self._state |= {"message_id": own, "transcript_message": [own, own]}
-            return []
-        if named:
-            return self._counted(own)
-        self._state["uncounted"] = own  # Only the next record shows that this one was a whole message.
-        return []
-
-    def _counted(self, own: str) -> list[dict[str, Any]]:
-        """Counts a message whose Tasks the hooks reported, under the placeholder if no message has taken that."""
-        ident = self._state.pop("placeholder", own)
-        self._state |= {"message_id": ident, "transcript_message": [own, ident]}
-        if ident != own:
-            return []
-        return [{"type": "assistant", "message": {"role": "assistant", "id": own, "content": []}}]
 
     def _started(
         self, source: str, ident: str, key: str, args: dict[str, Any], *, finished: bool = False,
@@ -617,7 +657,7 @@ class CursorNormalizer:
         """Marks a call that a hook has named, and whether a postToolUse will end it."""
         if not finished:
             # The call only starts now, so what was reported before belongs to an earlier one.
-            call.pop("terminal", None)
+            call.pop("reports", None)
             _, owed, waiting = self._claims(call.get("group", ""))
             if not owed and not any("posts" in self._open[ident] for ident in waiting):
                 self._held[:] = [report for report in self._held if report["group"] != call.get("group")]
@@ -662,9 +702,9 @@ class CursorNormalizer:
         done = {"group": group, "call_id": call_id, "subagent_id": call.get("subagent_id"),
                 "failed": failed and call["key"] == _TASK_CALL, "exit_code": exit_code,
                 "text_id": _text_id(own) if own or _reports_streams(output) else None}
-        terminal = _string(call, "terminal")
-        if shell and "terminal" not in call and done["text_id"] is None:
-            terminal = self._printed(done)
+        printed = self._printed(done, call.get("reports")) if shell else {}
+        terminal = _string(printed, "text") if "reports" in call or done["text_id"] is None else ""
+        exit_code = printed.get("exit_code") if exit_code is None else exit_code
         refused, result = False, dict[str, dict[str, Any]]()
         if failed:
             message = "\n".join(filter(None, (_string(record, "error_message"), terminal)))
@@ -680,7 +720,7 @@ class CursorNormalizer:
                       | ({} if exit_code is None else {"exitCode": exit_code})}
         else:
             result = {"success": {"content": output}}
-        if group and "terminal" not in call and not refused:
+        if group and "reports" not in call and not refused:
             self._owed.append(done)
             del self._owed[:-CURSOR_STATE_CAP]
         return [*events, self._ended(call_id, result), *self._settle(group)]
@@ -700,7 +740,7 @@ class CursorNormalizer:
         call = self._open.get(call_id)
         if call is None:
             return self._settle(group)
-        return [*self._apply(call_id, report), *self._settle(call.get("group", group))]
+        return [*self._apply(call_id, report["failed"], [report]), *self._settle(call.get("group", group))]
 
     def _claims(self, group: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
         """The held reports of `group`, and the ended and the open calls that can have made them.
@@ -708,21 +748,20 @@ class CursorNormalizer:
         Hooks report in order, so a call that only the transcript shows counts only if no hook has named one."""
         held = [report for report in self._held if report["group"] == group]
         owed = [done for done in self._owed if done["group"] == group]
-        waiting = [ident for ident, call in self._open.items() if call.get("group") == group and "terminal" not in call]
+        waiting = [ident for ident, call in self._open.items() if call.get("group") == group and "reports" not in call]
         hooked = [ident for ident in waiting if "posts" in self._open[ident]]
         return held, owed, hooked or ([] if owed else waiting)
 
-    def _printed(self, done: dict[str, Any]) -> str:
-        """The held output of a shell call that is ending, or "" if another call can have printed it."""
-        held, owed, waiting = self._claims(done["group"])
-        if not held or len(held) < len(waiting) + len(owed):
-            return ""
-        best = min(held, key=lambda report: _mismatch(done, report))
-        fit = _mismatch(done, best)
+    def _printed(self, done: dict[str, Any], possible: list[dict[str, Any]] | None) -> dict[str, Any]:
+        """What is certain of a shell call that is ending, from the `possible` reports of it or else the held ones."""
+        if possible is None:
+            held, owed, waiting = self._claims(done["group"])
+            if not held or len(held) < len(waiting) + len(owed):
+                return {}
+            _, possible = _left_over(held, owed)
+        fit = min(_mismatch(done, report) for report in possible)
         _, contradicted, *_ = fit
-        if contradicted or any(report != best and _mismatch(done, report) == fit for report in held):
-            return ""
-        return _string(best, "text")
+        return {} if contradicted else _agreed([report for report in possible if _mismatch(done, report) == fit])
 
     def _settle(self, group: str) -> list[dict[str, Any]]:
         """Matches the held reports of `group` with its calls, once each call that can have made one is accounted for."""
@@ -733,26 +772,19 @@ class CursorNormalizer:
             return []
         self._held[:] = [report for report in self._held if report["group"] != group]
         self._owed[:] = [done for done in self._owed if done["group"] != group]
-        matched = []
-        for done in owed:
-            best = min(held, key=lambda report: _mismatch(done, report))
-            held.remove(best)
-            matched.append((done, best))
-        certain = len(waiting) < 2 and all(report == held[0] for report in held) and not any(
-            report != best and _mismatch(done, report) == _mismatch(done, best)
-            for done, best in matched for report in held)
-        if not certain:
-            held = [{"failed": report["failed"], "text": ""} for report in held]
-        return [event for ident, report in zip(waiting, held) for event in self._apply(ident, report)]
+        left, possible = _left_over(held, owed)
+        return [event for ident, report in zip(waiting, left)
+                for event in self._apply(ident, report["failed"], possible)]
 
-    def _apply(self, call_id: str, report: dict[str, Any]) -> list[dict[str, Any]]:
-        call, text = self._open[call_id], report["text"]
+    def _apply(self, call_id: str, failed: bool, possible: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Ends a call by the reports that can be its own, or leaves them for its postToolUse to choose from."""
+        call, agreed = self._open[call_id], _agreed(possible)
         if call["key"] == _TASK_CALL:
-            return [self._ended(call_id, {"error": {"message": text}} if report["failed"]
-                                else {"success": {"content": text}})]
-        if "exit_code" in report:
-            return [self._ended(call_id, {"success": {"stdout": text, "exitCode": report["exit_code"]}})]
-        call["terminal"] = text
+            text = _string(agreed, "text")
+            return [self._ended(call_id, {"error": {"message": text}} if failed else {"success": {"content": text}})]
+        if len(agreed) == 2:
+            return [self._ended(call_id, {"success": {"stdout": agreed["text"], "exitCode": agreed["exit_code"]}})]
+        call["reports"] = possible
         return []
 
     def _shell_ran(self, record: dict[str, Any]) -> list[dict[str, Any]]:
