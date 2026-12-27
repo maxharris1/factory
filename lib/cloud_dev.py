@@ -21,16 +21,19 @@ import sqlite3
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Literal, Protocol
 
-from lib import artifact_store, cloud_bundle, epoch, lane_limit
+from lib import artifact_store, cloud_bundle, epoch, lane_limit, telemetry
 from lib.brief.cloud_dev import (
     CloudBrief,
+    CloudTelemetryForm,
     CloudUploadTargets,
     expected_plan_round,
     render_cloud_build_brief,
@@ -38,6 +41,7 @@ from lib.brief.cloud_dev import (
     render_cloud_plan_brief,
     resolve_base_ref,
 )
+from lib.cloud_telemetry import BATCH_MAX_BYTES, CloudRunFollower, telemetry_prefix
 from lib.factory_md import FactoryConfig
 from lib.github_actions import TOKEN_VARIABLES
 from lib.handoff import HandoffError, parse_comment, plan_estimate
@@ -58,6 +62,7 @@ _RECIPIENT_PREFERRED_RUNNER: dict[str, str] = {
     "claude": "claude-cloud",
     "cursor": "cursor-cloud",
 }
+_RUNNER_HARNESS: dict[str, str] = {"claude-cloud": "claude", "cursor-cloud": "cursor"}
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 DEV_RECIPIENTS: tuple[str, ...] = CLOUD_DEV_RECIPIENTS
 HANDOFF_KEY_NAME = "handoff.md"
@@ -73,6 +78,7 @@ ARTIFACTS_MAX_FILES = 64
 ARTIFACTS_MAX_MEMBERS = 256
 BUNDLE_MAX_BYTES = 50 * 1024 * 1024
 UPLOAD_ALLOWANCE_SECONDS = 300
+TELEMETRY_DRAIN_SECONDS = 20.0
 RUNNER_BACKOFF_SECONDS = 120.0
 DEFAULT_MAX_CONCURRENT = 4
 DEFAULT_SUPPORTED_ACTIONS: tuple[str, ...] = ("plan",)
@@ -128,6 +134,10 @@ def dev_prefix(repo: str, job_id: str) -> str:
     return f"dev/{repo_name}/{clean_job}/"
 
 
+def _upload_expiry(timeout_seconds: int) -> int:
+    return max(300, int(timeout_seconds) + UPLOAD_ALLOWANCE_SECONDS)
+
+
 def mint_upload_targets(
     storage: Storage,
     repo: str,
@@ -137,7 +147,7 @@ def mint_upload_targets(
     include_bundle: bool = False,
 ) -> tuple[str, CloudUploadTargets]:
     prefix = dev_prefix(repo, job_id)
-    expires_s = max(300, int(timeout_seconds) + UPLOAD_ALLOWANCE_SECONDS)
+    expires_s = _upload_expiry(timeout_seconds)
     handoff = storage.sign_upload(prefix + HANDOFF_KEY_NAME, HANDOFF_MAX_BYTES, expires_s)
     manifest = storage.sign_upload(prefix + MANIFEST_KEY_NAME, MANIFEST_MAX_BYTES, expires_s)
     artifacts = storage.sign_upload(
@@ -468,6 +478,32 @@ def pr_target_from_job(job: Job) -> str | None:
     return None
 
 
+def _log_once(log: Callable[[str], None]) -> Callable[[str], None]:
+    seen: set[str] = set()
+
+    def emit(message: str) -> None:
+        if message not in seen:
+            seen.add(message)
+            log(message)
+
+    return emit
+
+
+def _close_follower(followers: dict[str, CloudRunFollower], job_id: str, log: Callable[[str], None]) -> None:
+    follower = followers.pop(job_id, None)
+    if follower is None:
+        return
+    try:
+        follower.close()
+    except Exception as exc:
+        log(f"cloud-dev {job_id[:8]}: telemetry follower not closed ({type(exc).__name__})")
+
+
+def _close_followers(followers: dict[str, CloudRunFollower], log: Callable[[str], None]) -> None:
+    for job_id in list(followers):
+        _close_follower(followers, job_id, log)
+
+
 class CloudJobWorker:
     """Poll-driven coordinator for cloud-routed dev jobs (`plan`, plus extensible `build`/`fix`)."""
 
@@ -489,6 +525,8 @@ class CloudJobWorker:
         recovery_dir: Path | None = None,
         clock: Callable[[], float] = time.time,
         log: Callable[[str], None] | None = None,
+        telemetry_environ: Mapping[str, str] | None = None,
+        follow_in_background: bool = True,
     ) -> None:
         self.queue = queue
         self._storage_for: Callable[[str], Storage] = (
@@ -509,9 +547,19 @@ class CloudJobWorker:
         self.recovery_dir = (recovery_dir or queue.path.parent / "cloud-dev-recovery").absolute()
         self.clock = clock
         self.log = log or (lambda _msg: None)
+        self._telemetry_environ = os.environ if telemetry_environ is None else telemetry_environ
+        self._follow_in_background = follow_in_background
+        self._telemetry_log = _log_once(self.log)
+        self._followers: dict[str, CloudRunFollower] = {}
+        # `--once` and SIGTERM exit without calling close().
+        weakref.finalize(self, _close_followers, self._followers, self._telemetry_log)
         with self.queue.connect() as conn:
             ensure_tables(conn)
             conn.commit()
+
+    def close(self) -> None:
+        """Stop following every run; a new worker on the same database resumes them."""
+        _close_followers(self._followers, self._telemetry_log)
 
     def has_active_work(self) -> bool:
         with self.queue.connect() as conn:
@@ -648,6 +696,97 @@ class CloudJobWorker:
             )
         raise ValueError(f"no cloud brief builder registered for action {job.request.action!r}")
 
+    def _mint_telemetry_form(self, storage: Storage, prefix: str, job: Job) -> UploadLink | None:
+        if not telemetry.enabled(self._telemetry_environ):
+            return None
+        try:
+            return storage.sign_upload_prefix(
+                telemetry_prefix(prefix, job.request.attempt),
+                BATCH_MAX_BYTES,
+                _upload_expiry(job.request.timeout_seconds),
+            )
+        except Exception as exc:
+            self._telemetry_log(f"cloud-dev {job.id[:8]}: telemetry form not signed ({type(exc).__name__})")
+            return None
+
+    def _render_briefs(
+        self,
+        job: Job,
+        ctx: CloudRepoContext,
+        targets: CloudUploadTargets,
+        form: UploadLink | None,
+        runner_names: Sequence[str],
+    ) -> dict[str, CloudBrief]:
+        if form is not None:
+            try:
+                return {
+                    name: self._render_brief(
+                        job,
+                        ctx,
+                        replace(
+                            targets,
+                            telemetry=CloudTelemetryForm(
+                                link=form, job_id=job.id, attempt=job.request.attempt, harness=_RUNNER_HARNESS[name]
+                            ),
+                        ),
+                    )
+                    for name in runner_names
+                }
+            except Exception as exc:
+                self._telemetry_log(f"cloud-dev {job.id[:8]}: brief without telemetry ({type(exc).__name__})")
+        return dict.fromkeys(runner_names, self._render_brief(job, ctx, targets))
+
+    def _ensure_follower(
+        self, job: Job, runner_name: str, prefix: str, upload_links: Sequence[UploadLink] = ()
+    ) -> CloudRunFollower | None:
+        if job.id in self._followers:
+            return self._followers[job.id]
+        if not telemetry.enabled(self._telemetry_environ):
+            return None
+        try:
+            follower = CloudRunFollower(
+                self._storage_for(job.request.repo),
+                connect=self.queue.connect,
+                database=self.queue.path,
+                job_id=job.id,
+                attempt=job.request.attempt,
+                bot=f"{job.request.recipient}-bot",
+                repo=job.request.repo,
+                harness=_RUNNER_HARNESS[runner_name],
+                artifact_prefix=prefix,
+                log=self._telemetry_log,
+                environ=self._telemetry_environ,
+                upload_links=upload_links,
+                background=self._follow_in_background,
+            )
+            if not follower.start():
+                return None
+        except Exception as exc:
+            self._telemetry_log(f"cloud-dev {job.id[:8]}: telemetry not followed ({type(exc).__name__})")
+            return None
+        self._followers[job.id] = follower
+        return follower
+
+    def _drain_telemetry(self, job: Job, runner_name: str, prefix: str, deadline: float) -> None:
+        """Ingest what the run has uploaded. Storage still busy at `deadline` must not hold up heartbeats."""
+        follower = self._ensure_follower(job, runner_name, prefix)
+        if follower is None:
+            return
+
+        def poll() -> None:
+            try:
+                follower.poll_once()
+            except Exception as exc:
+                self._telemetry_log(f"cloud-dev {job.id[:8]}: telemetry not read ({type(exc).__name__})")
+
+        try:
+            reader = threading.Thread(target=poll, daemon=True)
+            reader.start()
+        except RuntimeError as exc:
+            self._telemetry_log(f"cloud-dev {job.id[:8]}: telemetry not read ({type(exc).__name__})")
+            return
+        reader.join(max(0.0, deadline - time.monotonic()))
+
     def _record_prelaunch(
         self,
         job: Job,
@@ -726,6 +865,7 @@ class CloudJobWorker:
         now: float,
         error: str | None = None,
     ) -> None:
+        _close_follower(self._followers, job_id, self._telemetry_log)
         with self.queue.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             ensure_tables(conn)
@@ -1170,6 +1310,7 @@ class CloudJobWorker:
         finished: list[str] = []
         failed: list[str] = []
         heartbeated: list[str] = []
+        drain_deadline = time.monotonic() + TELEMETRY_DRAIN_SECONDS
         for run in self._active_runs():
             job_id = str(run["job_id"])
             job = self._load_job(job_id)
@@ -1211,9 +1352,11 @@ class CloudJobWorker:
                         self.log(f"cloud-dev {job_id[:8]}: heartbeat skipped: {exc}")
                     else:
                         heartbeated.append(job_id)
+                    self._drain_telemetry(job, str(run["runner"]), prefix, drain_deadline)
                 elif rec_state == "failed":
                     failed.append(job_id)
                 continue
+            self._drain_telemetry(job, str(run["runner"]), prefix, drain_deadline)
             try:
                 status = runner.status(agent_id)
             except Exception as exc:
@@ -1300,7 +1443,10 @@ class CloudJobWorker:
                         timeout_seconds=job.request.timeout_seconds,
                         include_bundle=job.request.action in ("build", "fix"),
                     )
-                    brief = self._render_brief(job, ctx, targets)
+                    telemetry_form = self._mint_telemetry_form(storage, prefix, job)
+                    briefs = self._render_briefs(
+                        job, ctx, targets, telemetry_form, [name for name, _, _ in runner_choices]
+                    )
                 except (StorageError, ValueError) as exc:
                     self._fail_job(
                         job, now=now, reason=f"{type(exc).__name__}: {exc}", prefix=prefix
@@ -1308,9 +1454,17 @@ class CloudJobWorker:
                     failed.append(job.id)
                     continue
 
+                upload_links = [
+                    link
+                    for link in (
+                        targets.handoff, targets.manifest, targets.artifacts, targets.bundle, telemetry_form
+                    )
+                    if link is not None
+                ]
                 released_job = False
                 for idx, (runner_name, environment, runner) in enumerate(runner_choices):
                     has_fallback = idx + 1 < len(runner_choices)
+                    brief = briefs[runner_name]
                     lane = Lane(
                         lane_id=lane_id,
                         brief=brief.text,
@@ -1364,6 +1518,7 @@ class CloudJobWorker:
                                     agent_url=recovered.url,
                                     now=now,
                                 )
+                                self._ensure_follower(job, runner_name, prefix, upload_links)
                                 launched.append(job.id)
                                 active_count += 1
                                 break
@@ -1401,6 +1556,7 @@ class CloudJobWorker:
                         agent_url=result.url,
                         now=now,
                     )
+                    self._ensure_follower(job, runner_name, prefix, upload_links)
                     launched.append(job.id)
                     active_count += 1
                     break
