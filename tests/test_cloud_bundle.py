@@ -875,3 +875,120 @@ def test_a_retry_after_the_push_judges_only_the_bundle_when_the_base_moved(tmp_p
 
     result = finalizer.finalize_bundle(job, _factory(), bundle, handoff)
     assert (result.head_sha, result.pr_number) == (head, "7700")
+
+
+_PEM = "-----BEGIN " + "RSA PRIVATE KEY-----\ndummy body\n-----END RSA PRIVATE KEY-----\n"
+_OPEN_KEY = _PEM.partition("-----END")[0]
+_TOKEN = "ghp_" + "D" * 36
+_BINARY_TOKEN = "\0\n" + _TOKEN + "\n"
+_FIXTURE = "tests/key fixture.py"
+
+
+def _seed_scan_base(tmp_path: Path, content: str) -> tuple[Path, Path, str]:
+    origin, sandbox, _ = _init_origin_and_sandbox(tmp_path)
+    (sandbox / "tests").mkdir()
+    (sandbox / _FIXTURE).write_text(content, encoding="utf-8")
+    (sandbox / ".gitattributes").write_text("*.dat -diff\n", encoding="utf-8")
+    _git(["add", "-A"], sandbox)
+    _git(["commit", "-m", "seed fixture"], sandbox)
+    _git(["push", "origin", "main"], sandbox)
+    _git(["checkout", "-b", "feat/scan"], sandbox)
+    return origin, sandbox, _git(["rev-parse", "HEAD"], sandbox)
+
+
+def _finalize_scan(
+    origin: Path, sandbox: Path, base: str, *, max_scan_bytes: int = cloud_bundle.DEFAULT_MAX_SCAN_BYTES
+) -> cloud_bundle.BundleResult:
+    _git(["add", "-A"], sandbox)
+    _git(["commit", "-m", "edit fixtures"], sandbox)
+    head = _git(["rev-parse", "HEAD"], sandbox)
+    bundle = sandbox.parent / "changes.bundle"
+    _git(["bundle", "create", str(bundle), f"{base}..HEAD"], sandbox)
+    finalizer = cloud_bundle.CloudBundleFinalizer(
+        remote_url_for=lambda _repo: str(origin), max_scan_bytes=max_scan_bytes
+    )
+    return finalizer.finalize_bundle(
+        _job(head=base, detail={"gitBranchName": "feat/scan"}),
+        _factory(),
+        bundle,
+        f"<!-- orch:v1 kind=ready from=claude-bot role=builder head={head} -->\nReady.\n",
+    )
+
+
+def test_unrelated_edit_beside_preexisting_private_key_fixture_passes(tmp_path: Path) -> None:
+    content = f'KEY = """{_PEM}"""\nESCAPED = {_PEM!r}\nTOKEN = "{_TOKEN}"\n'
+    origin, sandbox, base = _seed_scan_base(tmp_path, content)
+    (sandbox / _FIXTURE).write_text(content + "VALUE = 2\n", encoding="utf-8")
+
+    result = _finalize_scan(origin, sandbox, base)
+
+    head = _git(["rev-parse", "HEAD"], sandbox)
+    assert result.head_sha == head
+    assert _git(["rev-parse", "refs/heads/feat/scan"], origin) == head
+
+
+def _assert_scan_blocked(origin: Path, sandbox: Path, base: str, path: str, pattern: str) -> None:
+    with pytest.raises(cloud_bundle.BundleSecretError) as exc:
+        _finalize_scan(origin, sandbox, base)
+    assert str(exc.value) == f"secret scan blocked push ({path}:{pattern})"
+    assert _git(["branch", "--list", "feat/scan"], origin) == ""
+
+
+@pytest.mark.parametrize(
+    ("original", "changed", "pattern"),
+    [
+        pytest.param(_PEM, _PEM.replace("dummy", "changed"), "private-key", id="body"),
+        pytest.param(_OPEN_KEY, _OPEN_KEY.replace("dummy", "changed"), "private-key", id="unterminated"),
+        pytest.param(_BINARY_TOKEN, _BINARY_TOKEN.replace("D", "E"), "github-token", id="modified-token"),
+        pytest.param(_BINARY_TOKEN, _BINARY_TOKEN + _TOKEN + "\n", "github-token", id="duplicate"),
+    ],
+)
+def test_bundle_scan_blocks_changed_or_duplicate_secrets(
+    tmp_path: Path, original: str, changed: str, pattern: str
+) -> None:
+    origin, sandbox, base = _seed_scan_base(tmp_path, original)
+    (sandbox / _FIXTURE).write_text(changed, encoding="utf-8")
+    _assert_scan_blocked(origin, sandbox, base, _FIXTURE, pattern)
+
+
+@pytest.mark.parametrize("path", ["tests/new.py", "hidden.dat", "temporary.dat"])
+def test_bundle_scan_blocks_newly_introduced_secrets(tmp_path: Path, path: str) -> None:
+    origin, sandbox, base = _seed_scan_base(tmp_path, _PEM)
+    (sandbox / path).write_text(_TOKEN + "\n", encoding="utf-8")
+    if path == "temporary.dat":
+        _git(["add", path], sandbox)
+        _git(["commit", "-m", "temporary file"], sandbox)
+        (sandbox / path).unlink()
+        (sandbox / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    _assert_scan_blocked(origin, sandbox, base, path, "github-token")
+
+
+@pytest.mark.parametrize("change", ["copy", "move", "shared-blob"])
+def test_bundle_scan_blocks_secrets_at_another_path(tmp_path: Path, change: str) -> None:
+    origin, sandbox, base = _seed_scan_base(tmp_path, _PEM)
+    path = "tests/second.dat"
+    if change == "move":
+        _git(["mv", _FIXTURE, path], sandbox)
+    else:
+        source = sandbox / _FIXTURE
+        if change == "shared-blob":
+            source.write_text(_PEM + "\0\n", encoding="utf-8")
+        (sandbox / path).write_bytes(source.read_bytes())
+    _assert_scan_blocked(origin, sandbox, base, path, "private-key")
+
+
+def test_bundle_scan_enforces_max_scan_bytes_across_new_and_base_blobs(tmp_path: Path) -> None:
+    content = _PEM + "x" * 2048 + "\n"
+    origin, sandbox, base = _seed_scan_base(tmp_path, content)
+    (sandbox / _FIXTURE).write_text(content + "VALUE = 2\n", encoding="utf-8")
+
+    with pytest.raises(cloud_bundle.BundleValidationError, match="secret-scan byte limit"):
+        _finalize_scan(origin, sandbox, base, max_scan_bytes=4096)
+    assert _git(["branch", "--list", "feat/scan"], origin) == ""
+
+
+def test_bundle_scan_rejects_missing_and_non_blob_objects(tmp_path: Path) -> None:
+    origin, _, commit = _init_origin_and_sandbox(tmp_path)
+    for oid in (b"f" * 40, commit.encode("ascii")):
+        with pytest.raises(cloud_bundle.BundleError, match="missing or invalid blob"):
+            cloud_bundle._read_blobs(origin, [oid], remaining_bytes=4096, timeout=10)
