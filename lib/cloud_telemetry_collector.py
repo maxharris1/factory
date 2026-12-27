@@ -19,12 +19,11 @@ import sys
 import time
 import urllib.request
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from http.client import HTTPException
 from pathlib import Path
 from typing import Any, BinaryIO
-from urllib.parse import quote
 
 BATCH_VERSION = 1
 BATCH_MAX_BYTES = 512 * 1024
@@ -48,7 +47,20 @@ _RUN_SECRETS = frozenset({"ORCH_JOB_PROOF", "ORCH_WORKER_TAG"})
 _FLAG_VALUES = frozenset({"0", "1", "true", "false", "yes", "no", "on", "off"})
 _OFF = frozenset({"0", "off", "no", "false"})
 _QUOTING = re.compile(r"""['"\\]""")
+# What quoting can put between two characters of a secret, as `'\''` or `%27`. `$` opens the shell's `$'...'`.
+_QUOTES_BETWEEN = r"""(?:['"\\]|\$(?=['"])|%(?:2[27]|5[Cc])|(?<=\\)(?:(?:u00|x)(?:2[27]|5[Cc])|042|047|134)){0,128}"""
+_QUOTES_IN_WORD = r"""['"\\]{0,128}"""
+_LETTER_ESCAPES = {"\n": "n", "\t": "t", "\r": "r", "\b": "b", "\f": "f", "\v": "v", "\a": "a", "\x1b": "[eE]"}
 MIN_SECRET_LINE = 8
+_TEST_COMMAND = re.compile(
+    r"(?:^|[\s/;&|('\"])(?:pytest|py\.test|unittest|tox|nox|jest|vitest|mocha|rspec|phpunit"
+    r"|go test|cargo test|(?:npm|yarn|pnpm|bun)(?: run)? test|make (?:test|check))\b"
+)
+_SUITE_SLOT = re.compile(r"(?:^|[\s/;&|('\"])suite\-slot(?=[\s;&|)'\"]|$)")
+_COUNTS = re.compile(
+    r"test result: (?:ok|FAILED)\. \d+ passed; \d+ failed|\b\d+ (?:passed|failed|errors?)\b"
+    r"|^ORCH-SUITE-SLOT: waited \d+s, (?:running|busy)$"
+)
 _FORM_ASSIGNMENT = re.compile(
     r"""(?i)\b((?:x-amz-(?:signature|credential|security-token)|awsaccesskeyid|signature)(?:\\?["'])?\s*[:=]\s*"""
     r"""|policy(?:\s*=\s*|\\?["']\s*:\s*))"""
@@ -87,7 +99,33 @@ class CollectorState:
     files: dict[str, dict[str, int]] = field(default_factory=dict)
     dropped: int = 0
     missing_reported: bool = False
-    final_sent: bool = False
+    final_queued: bool = False
+    counted_calls: list[str] = field(default_factory=list)
+    outbox: dict[str, str] | None = None
+
+
+def _escaped_char(char: str) -> str:
+    """A pattern for `char` as written, or as JSON, a shell, Python or a URL escapes it."""
+    utf8, utf16 = char.encode("utf-8", "replace"), char.encode("utf-16-be", "surrogatepass").hex()
+    escapes = [
+        r"\\+".join(f"u(?i:{utf16[at:at + 4]})" for at in range(0, len(utf16), 4)),
+        r"\\+".join(f"x(?i:{byte:02x})" for byte in utf8),
+        r"\\+".join(f"{byte:03o}" for byte in utf8),
+    ]
+    if len(utf8) > 1 and ord(char) < 256:
+        escapes.append(f"x(?i:{ord(char):02x})")
+    if char in _LETTER_ESCAPES:
+        escapes.append(_LETTER_ESCAPES[char])
+    percent = "".join(f"%(?i:{byte:02x})" for byte in utf8)
+    return rf"(?:{re.escape(char)}|{percent}|(?<=\\)(?:{'|'.join(escapes)}))"
+
+
+def _quoted_secret(value: str) -> str:
+    """A pattern for `value` however it is quoted. ASCII letters and digits are matched only as written."""
+    words = re.split(r"([^A-Za-z0-9])", value)
+    parts = [_QUOTES_IN_WORD.join(word) if at % 2 == 0 else "" if _QUOTING.match(word) else _escaped_char(word)
+             for at, word in enumerate(words)]
+    return _QUOTES_BETWEEN.join(filter(None, parts))
 
 
 class Redactor:
@@ -105,14 +143,9 @@ class Redactor:
         whole = {value.strip() for value in found
                  if value.strip().lower() not in _FLAG_VALUES and _QUOTING.sub("", value).strip()}
         lines = {line.strip() for value in whole for line in value.splitlines()}
-        plain = whole | {line for line in lines if len(line) >= MIN_SECRET_LINE}
-        plain |= {_QUOTING.sub("", value) for value in plain}
-        values = {
-            variant for value in plain for variant in (
-                value, quote(value, safe=""), quote(value), value.replace("/", r"\/"), json.dumps(value)[1:-1],
-            )
-        }
-        self._values = re.compile("|".join(map(re.escape, sorted(values, key=len, reverse=True))))
+        plain = whole | {line for line in lines if len(line) >= MIN_SECRET_LINE and _QUOTING.sub("", line)}
+        longest_first = sorted(plain, key=lambda value: len(_QUOTING.sub("", value)), reverse=True)
+        self._values = re.compile("|".join(map(_quoted_secret, longest_first)))
 
     def __call__(self, text: str) -> str:
         return _FORM_ASSIGNMENT.sub(r"\1[redacted]", self._values.sub("[redacted]", text))
@@ -129,6 +162,11 @@ def _output_text(content: object) -> str:
         return "\n".join(block["text"] for block in content if isinstance(block, dict)
                          and block.get("type") == "text" and isinstance(block.get("text"), str))
     return content if isinstance(content, str) else ""
+
+
+def _counts_only(output: str) -> str:
+    """The test counts and suite-slot waits the host reads from `output`, and none of its other text."""
+    return "\n".join(" ".join(found) for line in output.splitlines() if (found := _COUNTS.findall(line)))
 
 
 def _tool_input(data: object, redact: Callable[[str], str], counters_only: bool) -> dict[str, Any]:
@@ -150,9 +188,11 @@ def _tool_input(data: object, redact: Callable[[str], str], counters_only: bool)
 
 
 def normalize_claude_record(
-    record: object, redact: Callable[[str], str], *, counters_only: bool = False,
+    record: object, redact: Callable[[str], str], *, counters_only: bool = False, counted_calls: Collection[str] = (),
 ) -> dict[str, Any] | None:
-    """The stream-json event of a transcript record, or None for one that is never uploaded."""
+    """The stream-json event of a transcript record, or None for one that is never uploaded.
+
+    With `counters_only`, a tool result keeps only its counts, and only for a call in `counted_calls`."""
     if not isinstance(record, dict) or not isinstance(message := record.get("message"), dict):
         return None
 
@@ -165,10 +205,12 @@ def normalize_claude_record(
     if kind == "user":
         for block in blocks:
             if block.get("type") == "tool_result":
+                ident, output = str(block.get("tool_use_id")), redact(_output_text(block.get("content")))
+                if counters_only:
+                    output = _counts_only(output) if ident in counted_calls else ""
                 kept.append({
-                    "type": "tool_result", "tool_use_id": str(block.get("tool_use_id")),
-                    "is_error": bool(block.get("is_error")),
-                    "content": _clip(redact(_output_text(block.get("content")))),
+                    "type": "tool_result", "tool_use_id": ident, "is_error": bool(block.get("is_error")),
+                    "content": _clip(output),
                 })
         return {"type": "user", "message": {"role": "user", "content": kept}} if kept else None
     if kind != "assistant":
@@ -183,7 +225,8 @@ def normalize_claude_record(
             kept.append({"type": "redacted_thinking"})
         elif shape == "tool_use":
             kept.append({
-                "type": "tool_use", "id": str(block.get("id") or ""), "name": str(block.get("name") or ""),
+                "type": "tool_use", "id": str(block.get("id") or ""),
+                "name": redact(str(block.get("name") or "")),
                 "input": _tool_input(block.get("input"), redact, counters_only),
             })
     event: dict[str, Any] = {"role": "assistant", "content": kept}
@@ -260,9 +303,17 @@ class Collector:
         os.replace(partial, self.state_path)
 
     def _event_line(self, line: bytes, seq: int) -> bytes | None:
-        event = normalize_claude_record(json.loads(line), self.redact, counters_only=self.config.counters_only)
+        counted = self.state.counted_calls
+        event = normalize_claude_record(json.loads(line), self.redact, counters_only=self.config.counters_only,
+                                        counted_calls=counted)
         if event is None:
             return None
+        if self.config.counters_only:
+            for block in event["message"]["content"]:
+                if block["type"] == "tool_use" and block["name"] == "Bash" and block["id"] not in counted:
+                    command = block["input"].get("command")
+                    if isinstance(command, str) and (_TEST_COMMAND.search(command) or _SUITE_SLOT.search(command)):
+                        counted.append(block["id"])
         return json.dumps({"seq": seq, "event": event}, ensure_ascii=False).encode("utf-8", "replace") + b"\n"
 
     def _read(self, path: str) -> _Chunk:
@@ -293,22 +344,32 @@ class Collector:
                 chunk.offset += len(line)
         return chunk
 
-    def _send(self, events: list[bytes], *, dropped: int = 0, final: bool = False) -> bool:
+    def _send(self, events: list[bytes], *, final: bool = False) -> bool:
         state = self.state
         first, last = (state.next_seq, state.next_seq + len(events) - 1) if events else (0, 0)
         header = {
             "v": BATCH_VERSION, "job_id": self.config.job_id, "attempt": self.config.attempt,
             "harness": self.config.harness, "source": "transcript" if state.active_path else "missing",
             "batch": state.next_batch, "first_seq": first, "last_seq": last, "final": final,
-            "dropped": state.dropped + dropped,
+            "dropped": state.dropped,
         }
-        timeout = max(POLL_SECONDS, min(POST_SECONDS, self.deadline - time.monotonic()))
-        if not post_multipart(self.config.url, self.config.fields, f"{self.config.prefix}{first:010d}-{last:010d}.jsonl",
-                              b"".join((json.dumps(header).encode(), b"\n", *events)), timeout):
-            return False
+        state.outbox = {"key": f"{self.config.prefix}{first:010d}-{last:010d}.jsonl",
+                        "body": b"".join((json.dumps(header).encode(), b"\n", *events)).decode()}
         state.next_seq += len(events)
         state.next_batch += 1
-        state.final_sent = final
+        state.final_queued = final
+        return self._flush()
+
+    def _flush(self) -> bool:
+        if self.state.outbox is None:
+            return True
+        self.save()  # A lost reply or a restart must resend these events under this key.
+        timeout = max(POLL_SECONDS, min(POST_SECONDS, self.deadline - time.monotonic()))
+        if not post_multipart(self.config.url, self.config.fields, self.state.outbox["key"],
+                              self.state.outbox["body"].encode(), timeout):
+            return False
+        self.state.outbox = None
+        self.save()
         return True
 
     def _interrupted(self) -> bool:
@@ -323,17 +384,20 @@ class Collector:
             if chunk.offset == mark["offset"]:
                 return True
             self.state.active_path = path
-            if chunk.events and not self._send(chunk.events, dropped=chunk.dropped, final=final and chunk.drained):
-                return False
             self.state.dropped += chunk.dropped
             mark["offset"] = chunk.offset
-            self.save()
+            if not chunk.events:
+                self.save()
+            elif not self._send(chunk.events, final=final and chunk.drained):
+                return False
             if chunk.drained:
                 return True
         return False
 
     def pump(self, *, final: bool = False) -> bool:
         try:
+            if not self._flush():
+                return False
             found = find_claude_transcript(self.claude_dir, self.config.cwd) if self.config.harness == "claude" else None
             newest = str(found) if found else None
             active = self.state.active_path
@@ -349,16 +413,13 @@ class Collector:
     def report_missing(self) -> bool:
         if self.state.active_path or self.state.missing_reported:
             return True
-        self.state.missing_reported = self._send([])
-        self.save()
-        return self.state.missing_reported
+        self.state.missing_reported = True
+        return self._send([])
 
     def finish(self, deadline: float) -> None:
         self.deadline = deadline
-        while not self.state.final_sent and time.monotonic() < deadline:
-            if self.pump(final=True) and (self.state.final_sent or self._send([], final=True)):
-                self.save()
-            else:
+        while (self.state.outbox or not self.state.final_queued) and time.monotonic() < deadline:
+            if not (self.pump(final=True) and (self.state.final_queued or self._send([], final=True))):
                 time.sleep(POLL_SECONDS)
 
 
@@ -384,7 +445,7 @@ def _claim(config: Config, lock: BinaryIO) -> bool:
         return False
     _stop_path(config).unlink(missing_ok=True)
     collector = Collector(config, os.environ)
-    collector.state.final_sent = False
+    collector.state.final_queued = False
     collector.save()
     return True
 

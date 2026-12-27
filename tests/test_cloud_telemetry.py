@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -14,7 +15,7 @@ import pytest
 
 from lib import cloud_telemetry as cloud
 from lib import cloud_telemetry_collector as collect
-from lib import telemetry
+from lib import suite_slot, telemetry
 from lib.qa_storage import UploadLink
 
 
@@ -150,7 +151,7 @@ class FakeS3(ThreadingHTTPServer):
     server_bind = TCPServer.server_bind  # HTTPServer's own looks the address up in DNS
 
     def __init__(self):
-        self.posts, self.refuse = [], 0
+        self.posts, self.refuse, self.lose_reply = [], 0, 0
         super().__init__(("127.0.0.1", 0), FakeS3Handler)
 
     @property
@@ -183,6 +184,10 @@ class FakeS3Handler(BaseHTTPRequestHandler):
             self.send_response(503)
         else:
             self.server.posts.append(({name: value.decode() for name, value in parts[:-1]}, parts[-1][1]))
+            if self.server.lose_reply:
+                self.server.lose_reply -= 1
+                self.close_connection = True
+                return
             self.send_response(204)
         self.end_headers()
 
@@ -405,6 +410,38 @@ def test_collector_resume_rotation_no_feedback(sandbox, s3):
     assert [item.header.batch for item in s3.batches()] == list(range(1, len(s3.posts) + 1))
 
 
+def test_collector_restart_after_a_lost_reply_keeps_each_seq(sandbox, s3):
+    sandbox.write(said("A"))
+    s3.lose_reply = 1
+    assert not sandbox.collector().pump()
+    sandbox.write(said("A2"))
+    sandbox.write(said("B"), session="two")
+    assert sandbox.collector().pump()
+
+    (first, raw), (again, raw_again), *_ = s3.posts
+    assert (first["key"], raw) == (again["key"], raw_again)
+    stored = {form["key"]: raw for form, raw in s3.posts}
+    assert len(stored) == len(s3.posts) - 1
+    assert texts(s3.batches()[1:]) == ["A", "A2", "B"]
+    assert s3.seqs()[1:] == [1, 2, 3]
+    assert [item.header.batch for item in s3.batches()[1:]] == [1, 2, 3]
+
+
+def test_collector_restart_after_a_lost_final_reply_still_ends_with_final(sandbox, s3):
+    sandbox.write(said("one"))
+    s3.lose_reply = 1
+    collector = sandbox.collector()
+    assert not collector.pump(final=True)
+    sandbox.command("start")
+    s3.wait_for(lambda batches: len(batches) == 2)
+    sandbox.write(said("two"))
+    sandbox.command("stop")
+    batches = s3.batches()
+    assert texts(batches[1:]) == ["one", "two"]
+    assert s3.posts[0] == s3.posts[1]
+    assert batches[-1].header.final
+
+
 def test_collector_redacts_before_upload(sandbox, s3):
     assert collect._SECRET_NAME.pattern == telemetry._SECRET_NAME.pattern
     assert collect._RUN_SECRETS == telemetry._RUN_SECRETS
@@ -442,3 +479,102 @@ def test_collector_redacts_before_upload(sandbox, s3):
     assert text["text"].endswith(kept) and results["content"][0]["content"].endswith(kept)
     assert bash["id"] == results["content"][0]["tool_use_id"] == ident
     assert todo["input"]["todos"][0]["status"] == "pending"
+
+
+def ansi_c(text):
+    """`text` as `printf %q` writes it in the C locale."""
+    named = {"'": "\\'", "\n": "\\n", "\t": "\\t", "\\": "\\\\"}
+    return "$'" + "".join(f"\\{byte:03o}" if byte > 126 else named.get(chr(byte), chr(byte))
+                          for byte in text.encode()) + "'"
+
+
+def hex_json(text):
+    """`text` as JSON with every ASCII symbol escaped, as HTML-safe encoders write it."""
+    return '"' + "".join(json.dumps(c)[1:-1] if c.isalnum() or not " " <= c <= "~" else f"\\u{ord(c):04x}"
+                         for c in text) + '"'
+
+
+@pytest.mark.parametrize("secret", [
+    "sample'canary-here", 'sample"canary-here', "sample\\canary-here", "sample canary$here", "sample$'canary-here",
+    "sample/canary+here", "samplé&canary\U0001f600here", "sample\ncanary\there", "'canary-here'",
+])
+@pytest.mark.parametrize("quoted", [
+    str, shlex.quote, lambda v: shlex.quote(shlex.quote(v)), lambda v: json.dumps(shlex.quote(v)),
+    lambda v: shlex.quote(json.dumps(v)), lambda v: json.dumps(json.dumps(v)), repr, ansi_c,
+    lambda v: "'" + v.replace("'", "'\\''") + "'", lambda v: re.sub(r"([^\w\n])", r"\\\1", v),
+    lambda v: quote(v, safe=""), lambda v: quote(v).lower(), hex_json,
+], ids=["raw", "shell", "shell-shell", "json-shell", "shell-json", "json-json", "repr", "ansi-c", "xtrace",
+        "backslash", "percent", "percent-lower", "json-hex"])
+def test_redactor_covers_quoted_secrets(secret, quoted):
+    redact = collect.Redactor("http://127.0.0.1/bucket", {}, {"DB_PASSWORD": secret})
+    text = redact(f"before {quoted(secret)} after")
+    assert not re.search("sampl|canary|here", text)
+    assert text.startswith("before ") and text.endswith(" after")
+
+
+def test_redactor_keeps_text_that_only_resembles_a_secret():
+    redact = collect.Redactor("http://127.0.0.1/bucket", {}, {"DB_PASSWORD": "sam'ple\nhere"})
+    for text in ("sam ple here", "'sam' 'ple' 'here'", "samplenhere", "it's \\n \"fine\" $'x' %27"):
+        assert redact(text) == text
+
+
+def test_redactor_stays_fast_on_long_quoting_runs_and_long_secrets():
+    environ = {f"KEY_{n}": f"{n}/+example" * 200 for n in range(5)}
+    began = time.monotonic()
+    redact = collect.Redactor("http://127.0.0.1/bucket", {}, environ)
+    for text in ("\\" * 200_000, "%27" * 50_000, "$'" * 100_000, "0/+example" * 20_000, "0" + "'" * 200_000):
+        redact(text)
+    assert time.monotonic() - began < 10
+
+
+def test_collector_redacts_tool_names(sandbox, s3):
+    environ = {"DEMO_SECRET": "canary_project"}
+    names = ("mcp__demo__canary_project", "mcp__demo__other", "Bash")
+    sandbox.write({"type": "assistant", "message": {"id": "msg_1", "content": [
+        tool_use(f"t{n}", name) for n, name in enumerate(names)]}})
+    assert sandbox.collector(environ).pump()
+    assert b"canary" not in s3.posts[0][1]
+    blocks = s3.batches()[0].events[0].event["message"]["content"]
+    assert [block["name"] for block in blocks] == ["mcp__demo__[redacted]", "mcp__demo__other", "Bash"]
+
+
+def test_collector_counters_mode_uploads_counts_without_tool_output(sandbox, s3):
+    assert collect._TEST_COMMAND.pattern == telemetry._TEST_COMMAND.pattern
+    assert collect._SUITE_SLOT.pattern == suite_slot._HELPER_RE.pattern
+    calls = [
+        ("Read", {"file_path": "/w/doc.md"}, "Synthetic document content from Read\n7 failed", False),
+        ("Bash", {"command": "cat doc.md"}, "Synthetic document content from cat\n8 failed", False),
+        ("mcp__demo__get", {}, [{"type": "text", "text": "Synthetic document content from mcp"}], True),
+        ("Bash", {"command": "pytest -q"}, "Synthetic traceback\n1 failed, 9 passed\n"
+                                           "== 2 failed, 5 passed, 1 error in 3s", True),
+        ("Bash", {"command": "cargo test"}, "Synthetic\ntest result: ok. 3 passed; 0 failed; 1 ignored\n"
+                                            "test result: FAILED. 4 passed; 2 failed; 0 ignored", True),
+        ("Bash", {"command": "bin/suite-slot make x"}, "ORCH-SUITE-SLOT: waited 12s, running\nSynthetic", False),
+    ]
+    environ = {"ORCH_TELEMETRY": "counters"}
+    records = []
+    for n, (name, data, output, error) in enumerate(calls):
+        records += [{"type": "assistant", "message": {"id": f"msg_{n}", "usage": USAGE, "content": [
+                        {"type": "text", "text": "Synthetic"}, tool_use(f"t{n}", name, **data)]}},
+                    {"type": "user", "message": {"content": [tool_result(f"t{n}", output, is_error=error)]}}]
+    for record in records:
+        sandbox.write(record)
+        assert sandbox.collector(environ).pump()
+
+    assert not any(b"Synthetic" in raw for _, raw in s3.posts)
+    events = [event.event for item in s3.batches() for event in item.events]
+    results = [event["message"]["content"][0] for event in events if event["type"] == "user"]
+    assert [(item["tool_use_id"], item["is_error"]) for item in results] == [
+        (f"t{n}", call[3]) for n, call in enumerate(calls)]
+    assert [item["content"] for item in results[:3]] == ["", "", ""]
+
+    def summary(stream):
+        found = telemetry.Summary("claude", telemetry.Scrubber({}))
+        for now, event in enumerate(stream):
+            found.feed(event, float(now))
+        return (found.turns, found.commands, found.test_runs, found.tests_passed, found.tests_failed,
+                found.suite_wait_seconds, found.tokens_out, dict(found.tool_calls))
+
+    for upto in range(2, len(records) + 1, 2):
+        assert summary(events[:upto]) == summary(records[:upto])
+    assert summary(events)[2:6] == (2, 7, 2, 12)
