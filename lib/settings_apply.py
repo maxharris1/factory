@@ -1119,10 +1119,8 @@ def stopped(service: str, state_dir: Path) -> bool:
 
 def restart_service(run: heal.Runner, service: str, deploy: Path, environ: Mapping[str, str],
                     state_dir: Path) -> int:
-    env = dict(environ)
-    if service == heal.POLLER_SERVICE:
-        env["ORCH_POLL_STOP_WAIT"] = heal.POLLER_STOP_WAIT
-    return run(heal.service_argv(service, deploy), env, heal.service_log(service, state_dir))
+    return run(heal.service_argv(service, deploy), heal.service_env(service, environ),
+               heal.service_log(service, state_dir))
 
 
 def services(config_dir: Path, state_dir: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:

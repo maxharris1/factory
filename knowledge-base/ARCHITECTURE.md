@@ -434,6 +434,17 @@ listed attachments and a ready build's `changes.bundle` are all uploaded, it dow
 them, stops the session and collects the run from those copies. A failed or short
 download leaves the session and its uploads alone until the next tick.
 
+The long-running worker writes a [health heartbeat](../lib/health.py) naming the
+commit it loaded, so [self-heal](../lib/heal.py) restarts it when the checkout moves
+on or it is down. A project's `qa_storage` makes it an expected component, so a
+worker with no heartbeat yet reads as down and is replaced once. The
+[service script](../deploy/cloud-dev-worker-service.sh) rechecks the stop marker under
+its lock, so a worker an operator stopped during the pass stays stopped. On SIGTERM the
+[worker](../lib/commands/cloud_dev.py) finishes its tick before it exits. Its remote
+runs stay in `orch.db` for the replacement to collect
+([restart tests](../tests/test_cloud_dev_worker_service.py),
+[self-heal tests](../tests/test_heal.py)).
+
 Rich visual context and commit-linked review packets publish through the
 tracker-pluggable [artifact store](../lib/artifact_store.py): GitHub public
 repositories enforce a fail-closed sanitization gate before publishing GitHub
