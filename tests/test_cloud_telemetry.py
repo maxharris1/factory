@@ -1,11 +1,14 @@
+import fcntl
 import json
 import os
 import re
+import resource
 import shlex
 import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from email import message_from_bytes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
@@ -442,6 +445,23 @@ def test_collector_restart_after_a_lost_final_reply_still_ends_with_final(sandbo
     assert batches[-1].header.final
 
 
+SECRET_ENV = {
+    "DEMO_TOKEN": "example/token+one", "db_passwd": "it's \"quoted\"", "ORCH_JOB_PROOF": "example-proof",
+    "SIGNING_PRIVATE": "example-line-one\nexample-line-two\n}", "EMPTY_KEY": "", "QUOTED_KEY": '""',
+    "USE_AUTH": "true", "XDG_SESSION_TYPE": "wayland", "PLAIN": "visible",
+}
+LEAK_PARTS = ("example", "quoted", "unlearned", "127.0.0.1")
+
+
+def leaked(url):
+    secrets = [url, FORM["policy"], FORM["x-amz-signature"], FORM["x-amz-credential"], "example-access",
+               "example/token+one", "it's \"quoted\"", "its quoted", "example-proof", "example-line-one",
+               "example-line-two"]
+    leaks = " ".join(variant for secret in secrets for variant in (
+        secret, quote(secret, safe=""), quote(secret), secret.replace("/", r"\/"), json.dumps(secret)))
+    return leaks + " x-amz-signature=unlearned 'policy': 'unlearned'"
+
+
 def test_collector_redacts_before_upload(sandbox, s3):
     assert collect._SECRET_NAME.pattern == telemetry._SECRET_NAME.pattern
     assert collect._RUN_SECRETS == telemetry._RUN_SECRETS
@@ -449,15 +469,8 @@ def test_collector_redacts_before_upload(sandbox, s3):
     assert collect._OFF == telemetry._OFF
     assert collect._FORM_ASSIGNMENT.pattern == cloud._FORM_ASSIGNMENT.pattern
 
-    environ = {"DEMO_TOKEN": "example/token+one", "db_passwd": "it's \"quoted\"", "ORCH_JOB_PROOF": "example-proof",
-               "SIGNING_PRIVATE": "example-line-one\nexample-line-two\n}", "EMPTY_KEY": "", "QUOTED_KEY": '""',
-               "USE_AUTH": "true", "XDG_SESSION_TYPE": "wayland", "PWD": str(sandbox.cwd), "PLAIN": "visible"}
-    secrets = [s3.url, FORM["policy"], FORM["x-amz-signature"], FORM["x-amz-credential"], "example-access",
-               "example/token+one", "it's \"quoted\"", "its quoted", "example-proof", "example-line-one",
-               "example-line-two"]
-    leaks = " ".join(variant for secret in secrets for variant in (
-        secret, quote(secret, safe=""), quote(secret), secret.replace("/", r"\/"), json.dumps(secret)))
-    leaks += " x-amz-signature=unlearned 'policy': 'unlearned'"
+    environ = SECRET_ENV | {"PWD": str(sandbox.cwd)}
+    leaks = leaked(s3.url)
     kept = f"true wayland visible {sandbox.cwd}/lib/a.py {{}} approval policy: ask"
     ident = "toolu_" + "ab12" * 10
     sandbox.write(
@@ -470,7 +483,7 @@ def test_collector_redacts_before_upload(sandbox, s3):
     assert sandbox.collector(environ).pump()
 
     raw = s3.posts[0][1].decode()
-    for part in ("example", "quoted", "unlearned", "127.0.0.1"):
+    for part in LEAK_PARTS:
         assert part not in raw
     assistant, results = (event.event["message"] for event in s3.batches()[0].events)
     assert (assistant["id"], assistant["usage"]) == ("msg_" + "cd34" * 10, USAGE)
@@ -578,3 +591,152 @@ def test_collector_counters_mode_uploads_counts_without_tool_output(sandbox, s3)
     for upto in range(2, len(records) + 1, 2):
         assert summary(events[:upto]) == summary(records[:upto])
     assert summary(events)[2:6] == (2, 7, 2, 12)
+
+
+class CursorHook:
+    def __init__(self, tmp_path):
+        self.config, self.state = tmp_path / "config.json", tmp_path / "state"
+        self.spool = self.state / "cursor-hooks.jsonl"
+        self.url = "http://127.0.0.1:9/bucket"
+        self.configure()
+
+    def configure(self, **changes):
+        self.config.write_text(json.dumps(dict(
+            url=self.url, fields=FORM, prefix=PREFIX, job_id="job", attempt=2, harness="cursor", cwd="/w",
+            state_dir=str(self.state)) | changes))
+
+    def run(self, payload, *argv, **env):
+        raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        done = subprocess.run([sys.executable, "-I", collect.__file__, "hook", *argv], input=raw,
+                              env=SECRET_ENV | env, capture_output=True, timeout=5)
+        assert (done.returncode, done.stdout, done.stderr) == (0, b"", b"")
+
+    def fire(self, event, payload, **env):
+        self.run(payload, event, "--config", str(self.config), **env)
+
+    def records(self):
+        return [json.loads(line) for line in self.spool.read_text().splitlines()]
+
+
+@pytest.fixture
+def cursor(tmp_path):
+    return CursorHook(tmp_path)
+
+
+def test_cursor_hook_never_blocks_and_redacts(cursor, tmp_path):
+    dropped = {"event": "postToolUse", "dropped": True}
+    unusable = (b"", b"{", b"\xff", b"[]", b"[" * 100_000, json.dumps({"tool_output": "x" * 5 * 2**20}).encode())
+    for payload in unusable:
+        cursor.fire("postToolUse", payload)
+    cursor.fire("postToolUse", {"tool_input": "x"})
+    assert cursor.records() == [dropped] * len(unusable) + [{"event": "postToolUse", "tool_input": {}}]
+    cursor.spool.unlink()
+
+    cursor.fire("beforeReadFile", {})
+    for argv in ((), ("postToolUse",), ("postToolUse", "--config"),
+                 ("postToolUse", "--config", str(tmp_path / "absent.json"))):
+        cursor.run({}, *argv)
+    cursor.configure(state_dir=str(cursor.config / "state"))
+    cursor.fire("postToolUse", {})
+    cursor.configure()
+    assert not cursor.spool.exists()
+
+    if os.path.exists("/dev/full"):
+        cursor.spool.symlink_to("/dev/full")
+        cursor.fire("postToolUse", {})
+        cursor.spool.unlink()
+
+    with cursor.spool.open("ab") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        cursor.fire("postToolUse", {})
+    assert cursor.spool.read_bytes() == b""
+
+    idents = [f"call_{n}" for n in range(8)]
+    with ThreadPoolExecutor(len(idents)) as pool:
+        list(pool.map(lambda ident: cursor.fire("postToolUse", {"tool_use_id": ident}), idents))
+    assert sorted(record["tool_use_id"] for record in cursor.records()) == idents
+    cursor.spool.unlink()
+
+    leaks, kept = leaked(cursor.url), "true wayland visible /w/lib/a.py"
+    common = {"conversation_id": "conv", "generation_id": "gen", "model": "demo", "user_email": "private",
+              "model_params": "private", "workspace_roots": ["private"], "unknown": "private"}
+    ids = {"conversation_id": "conv", "generation_id": "gen", "model": "demo"}
+    cursor.fire("postToolUse", common | {
+        "tool_name": "Shell", "tool_use_id": "call_1", "duration": 12.5, "cwd": "private", "agent_message": "private",
+        "tool_input": {"command": leaks + kept, "description": leaks + kept, "path": leaks + kept,
+                       "secret_arg": "private", "merge": True, "todos": [{"content": "t" * 30_000, "id": "private"}]},
+        "tool_output": "x" * 8180 + leaks + "y" * 30_000 + kept})
+    cursor.fire("subagentStart", common | {"subagent_id": "sub", "subagent_type": "explore", "task": "private"})
+    cursor.fire("subagentStop", common | {
+        "subagent_id": "sub", "status": "completed", "summary": leaks + kept, "message_count": 3,
+        "duration_ms": float("nan"), "modified_files": [leaks + kept, 7], "tool_call_count": "private",
+        "agent_transcript_path": "/t/sub.jsonl"})
+    cursor.fire("postToolUseFailure", {"tool_use_id": "i" * 257, "failure_type": "private", "is_interrupt": False,
+                                       "error_message": leaks + kept})
+    cursor.fire("afterAgentThought", common | {"text": leaks + kept})
+    cursor.fire("afterAgentThought", common | {"text": "\U0001f600" * 30_000})
+
+    raw = cursor.spool.read_text()
+    for part in (*LEAK_PARTS, "private"):
+        assert part not in raw
+    assert cursor.spool.stat().st_mode & 0o777 == 0o600
+    tool, started, stopped, failed, thought, wide = cursor.records()
+    marker = "\n...[truncated]...\n"
+    assert tool.pop("tool_output") == (
+        "x" * 8180 + "[redacted] [" + marker + ("y" * 30_000 + kept)[-collect.OUTPUT_TAIL:])
+    clean = thought["text"]
+    assert clean.startswith("[redacted] [redacted]") and clean.endswith(kept)
+    assert tool == ids | {
+        "event": "postToolUse", "tool_name": "Shell", "tool_use_id": "call_1", "duration": 12.5,
+        "tool_input": {"command": clean, "description": clean, "path": clean, "merge": True,
+                       "todos": [{"content": "t" * collect.OUTPUT_HEAD + marker + "t" * collect.OUTPUT_TAIL}]}}
+    assert started == ids | {"event": "subagentStart", "subagent_id": "sub", "subagent_type": "explore"}
+    assert stopped == ids | {
+        "event": "subagentStop", "subagent_id": "sub", "status": "completed", "summary": clean, "message_count": 3,
+        "modified_files": [clean], "agent_transcript_path": "/t/sub.jsonl"}
+    assert failed == {"event": "postToolUseFailure", "is_interrupt": False, "error_message": clean}
+    assert wide == ids | {"event": "afterAgentThought", "clipped": True}
+
+
+def test_cursor_hook_short_write_leaves_whole_lines(cursor):
+    cursor.fire("postToolUse", {"tool_use_id": "one"})
+    whole = cursor.spool.read_bytes()
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (len(whole) + 10, hard))
+    try:
+        cursor.fire("postToolUse", {"tool_use_id": "two"})
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    assert cursor.spool.read_bytes() == whole
+    cursor.fire("postToolUse", {"tool_use_id": "three"})
+    assert [record["tool_use_id"] for record in cursor.records()] == ["one", "three"]
+
+
+def test_cursor_hook_honors_telemetry_mode(cursor):
+    cursor.fire("postToolUse", {}, ORCH_TELEMETRY="off")
+    assert not cursor.state.exists()
+
+    output = "Synthetic\n1 failed, 9 passed"
+    calls = [
+        ("afterShellExecution", {"command": "pytest -q", "output": output}),
+        ("afterShellExecution", {"command": "cat doc.md", "output": output}),
+        ("postToolUse", {"tool_input": {"command": "pytest -q", "description": "Synthetic"},
+                         "tool_output": json.dumps({"exitCode": 1, "stdout": output})}),
+        ("postToolUse", {"tool_input": {"path": "/w/doc.md"}, "tool_output": output}),
+        ("afterAgentThought", {"text": "Synthetic"}),
+        ("subagentStop", {"summary": "Synthetic"}),
+    ]
+    for event, payload in calls:
+        cursor.fire(event, payload, ORCH_TELEMETRY="counters")
+    cursor.configure(counters_only=True)
+    cursor.fire("afterAgentResponse", {"text": "Synthetic"})
+    counts = "1 failed 9 passed"
+    assert cursor.records() == [
+        {"event": "afterShellExecution", "command": "pytest -q", "output": counts},
+        {"event": "afterShellExecution", "command": "cat doc.md", "output": ""},
+        {"event": "postToolUse", "tool_input": {"command": "pytest -q"}, "tool_output": counts},
+        {"event": "postToolUse", "tool_input": {"path": "/w/doc.md"}, "tool_output": ""},
+        {"event": "afterAgentThought", "text": ""},
+        {"event": "subagentStop", "summary": ""},
+        {"event": "afterAgentResponse", "text": ""},
+    ]
