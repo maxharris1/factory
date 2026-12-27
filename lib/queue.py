@@ -463,9 +463,13 @@ class SQLiteJobQueue:
         request: JobRequest,
         *,
         dedupe_key: str,
-    ) -> tuple[Job, bool]:
+    ) -> tuple[Job, bool] | None:
+        from lib.qa_proof_placement import open_submission
+
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if open_submission(connection, failed_job_id) is not None:
+                return None
             before = connection.total_changes
             job = self.enqueue_in_transaction(
                 connection,
@@ -1073,8 +1077,7 @@ class SQLiteJobQueue:
         and no heartbeat since its placement is never timed out either (#460):
         its waiter may still be in preflight, and the poller's claimed release
         requeues it with no attempt charged. The checks are in the same
-        UPDATE, so a start recorded after the sweep read the job wins. A box
-        job keeps the plain timeout.
+        UPDATE, so a start recorded after the sweep read the job wins.
         """
         now = self.now()
         # Guarded on the clock the sweep read: a queued job's last_activity_at
@@ -1089,11 +1092,12 @@ class SQLiteJobQueue:
         else:
             return False
         with self._connect() as connection:
+            from lib.qa_proof_placement import no_qualification_hold, no_submitted_attempt_for_job
+
+            predicate += no_submitted_attempt_for_job(connection)
             if job.state == "running":
                 predicate += _no_remote_start(connection) + _not_claimed(connection)
             elif job.request.recipient in HARNESSES:
-                from lib.qa_proof_placement import no_qualification_hold
-
                 predicate += no_qualification_hold(connection)
             changed = connection.execute(
                 f"""

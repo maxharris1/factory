@@ -12,13 +12,14 @@ import pytest
 
 from lib import account_doctor, cloud_dev, job_state
 from lib import qa_proof_placement as proof
-from lib.device_pool import DevicePool
+from lib.device_pool import DevicePool, link_drop_detail
 from lib.factory_md import HOST_CAPABILITIES
 from lib.machines_yml import Account, Device, MachinesConfig
 from lib.qa_capabilities import MEASURED, UNAVAILABLE, UNVERIFIED
 from lib.queue import JobRequest, QueueError, SQLiteJobQueue
 from lib.remote import SSH_UNREACHABLE, Exchanged
 from tests import test_cloud_dev as cloud
+from tests import test_dispatch_failover as failover
 from tests.test_pinned_placement import FREE, PINNED, dispatcher_for, enqueue, state
 
 
@@ -934,9 +935,9 @@ def test_a_capability_this_code_cannot_probe_holds_only_its_own_job(tmp_path: Pa
     assert [ticket_id for ticket_id, _ in _capability_flags(queue)] == ["1"]
 
 
-def _qualify_on(pool: DevicePool, *devices: str, repo: str = FREE) -> None:
+def _qualify_on(pool: DevicePool, *devices: str, repo: str = FREE, max_age: int = 60) -> None:
     with pool.queue.connect() as conn:
-        req = proof.require(conn, repo, "build", _probes(), 60, "operator", pool.queue.now())
+        req = proof.require(conn, repo, "build", _probes(), max_age, "operator", pool.queue.now())
         for name in devices:
             env = proof.environment_digest(pool.config, pool.config.device(name), "claude", "claude-default")
             proof.store(conn, _passing_receipt(req, env, device=name, observed_at=pool.queue.now()))
@@ -1055,9 +1056,8 @@ def test_release_ends_and_early_exit_refuses_a_submission(tmp_path: Path):
     assert placed == [exited.id]
 
 
-@pytest.mark.parametrize("withdrawn", [False, True])
 @pytest.mark.parametrize("end", ["release", "early-exit"])
-def test_a_later_run_never_settles_an_unconfirmed_earlier_submission(tmp_path: Path, end: str, withdrawn: bool):
+def test_a_later_run_never_settles_an_unconfirmed_earlier_submission(tmp_path: Path, end: str):
     now = [1000.0]
     _, pool, queue = dispatcher_for(tmp_path, now)
     job = enqueue(queue, FREE, "1")
@@ -1065,9 +1065,12 @@ def test_a_later_run_never_settles_an_unconfirmed_earlier_submission(tmp_path: P
     pool.claim("claude")
     pool.attach_worker(job.id, owner="claude", pid=os.getpid(), start="s")
     _drop_link(queue, job.id)
-    if withdrawn:
-        with queue.connect() as conn:
-            proof.withdraw(conn, FREE, "build")
+    assert pool.claim("claude") is None
+    assert _states(queue) == ["submitted"]
+    (_, _, detail, _), = _flags(queue)
+    assert "attempt unconfirmed" in detail
+    with queue.connect() as conn:
+        proof.withdraw(conn, FREE, "build")
 
     assert pool.claim("claude")[0].id == job.id
     pool.attach_worker(job.id, owner="claude", pid=os.getpid(), start="s")
@@ -1077,6 +1080,139 @@ def test_a_later_run_never_settles_an_unconfirmed_earlier_submission(tmp_path: P
         _early_exit(queue, job.id)
         assert pool.claim("claude")[0].id == job.id
     assert _states(queue)[:2] == ["submitted", "ended" if end == "release" else "refused"]
+
+
+def _submit_on_box(pool: DevicePool):
+    _qualify_on(pool, "box")
+    job = enqueue(pool.queue, "Owner/Free", "1")
+    assert pool.claim("claude")[0].id == job.id
+    pool.attach_worker(job.id, owner="claude", pid=os.getpid())
+    return job
+
+
+def test_a_retry_in_the_same_scope_waits_for_the_first_attempt_to_end(tmp_path: Path):
+    _, pool, queue = dispatcher_for(tmp_path, [1000.0])
+    job = _submit_on_box(pool)
+    first, = _attempts(queue)
+    retry = queue.enqueue(replace(job.request, repo=FREE, attempt=2, generation=2), dedupe_key="retry")
+
+    assert pool.claim("claude") is None
+    (_, _, detail, _), = _flags(queue)
+    assert "attempt unconfirmed" in detail and job.id[:8] in detail
+    assert "claude/claude-default on box" in detail and "Next owner: operator" in detail
+    assert _attempts(queue) == [first]
+    queue.finish(job.id, owner="claude", handoff_comment_id="ready-1")
+    assert pool.release(job.id, owner="claude")
+    assert pool.claim("claude")[0].id == retry.id
+    assert _flags(queue) == []
+    assert _states(queue) == ["ended", "claimed"]
+    assert tuple(_attempts(queue)[0])[:11] == tuple(first)[:11]
+
+
+def test_same_scope_claims_cannot_both_submit(tmp_path: Path):
+    _, pool, queue = dispatcher_for(tmp_path, [1000.0])
+    _qualify_on(pool, "box", "pc")
+    job = enqueue(queue, FREE, "1")
+    pool.claim("claude")
+    retry = queue.enqueue(replace(job.request, attempt=2, generation=2), dedupe_key="retry")
+    assert pool.claim("claude")[0].id == retry.id
+    pool.attach_worker(job.id, owner="claude", pid=os.getpid())
+    with pytest.raises(QueueError, match="start refused: .*attempt unconfirmed"):
+        pool.attach_worker(retry.id, owner="claude", remote=True)
+    assert not pool.placement(retry.id).remote_started
+    assert _states(queue) == ["submitted", "claimed"]
+
+
+@pytest.mark.parametrize("change", [{"source_comment_id": "other"}, {"head": "a" * 40}])
+def test_unconfirmed_submission_does_not_block_other_work(tmp_path: Path, change):
+    now = [1000.0]
+    _, pool, queue = dispatcher_for(tmp_path, now)
+    job = _submit_on_box(pool)
+    _drop_link(queue, job.id)
+    now[0] += 1
+    other = queue.enqueue(replace(job.request, **change), dedupe_key="other")
+    assert pool.claim("claude")[0].id == other.id
+    assert state(queue, job.id) == "queued"
+
+
+def test_unconfirmed_submission_prevents_a_failover_successor(tmp_path: Path, monkeypatch):
+    dispatcher, queue, now, _ = failover._rig(tmp_path, monkeypatch)
+    pool = DevicePool(queue, dispatcher.devices.config)
+    job = failover.enqueue(queue)
+    _qualify_on(pool, "claude", repo=job.request.repo)
+    pool.claim("claude")
+    pool.attach_worker(job.id, owner="claude", pid=os.getpid())
+    _drop_link(queue, job.id)
+    failover.exhaust(dispatcher, queue, job, "lane", now[0])
+    dispatcher.reconcile_jobs()
+    assert [(row.id, row.state) for row in failover.jobs(queue)] == [(job.id, "queued")]
+    assert _states(queue) == ["submitted"]
+
+
+def test_failure_waits_for_release_before_adding_a_retry(tmp_path: Path):
+    dispatcher, pool, queue = dispatcher_for(tmp_path, [1000.0])
+    job = _submit_on_box(pool)
+    queue.finish(job.id, owner="claude", handoff_comment_id=None)
+    dispatcher.reconcile_jobs()
+    assert [(row.id, row.state) for row in failover.jobs(queue)] == [(job.id, "failed")]
+    assert _states(queue) == ["submitted"]
+    assert pool.release(job.id, owner="claude")
+    dispatcher.reconcile_jobs()
+    retry, = queue.outstanding()
+    assert retry.request.attempt == 2
+    assert pool.claim("claude")[0].id == retry.id
+
+
+def test_unconfirmed_requeue_cannot_time_out_before_the_next_claim(tmp_path: Path):
+    now = [1000.0]
+    dispatcher, pool, queue = dispatcher_for(tmp_path, now)
+    _qualify_on(pool, "pc")
+    job = enqueue(queue, FREE, "1", timeout_seconds=60)
+    pool.claim("claude")
+    pool.attach_worker(job.id, owner="claude", remote=True)
+    _drop_link(queue, job.id)
+    now[0] += 120
+    dispatcher.reconcile_jobs()
+    assert state(queue, job.id) == "queued"
+    assert _states(queue) == ["submitted"]
+
+
+@pytest.mark.parametrize("event", ["box-timeout", "link-drop", "device-loss"])
+def test_ambiguous_launch_keeps_one_job_row_and_its_submitted_attempt(tmp_path: Path, event: str):
+    now = [1000.0]
+    dispatcher, pool, queue = dispatcher_for(tmp_path, now)
+    job = enqueue(queue, FREE, "1", timeout_seconds=60)
+    local = event == "box-timeout"
+    devices = ("box",) if local else ("mac", "pc")
+    _qualify_on(pool, *devices, max_age=3600)
+    device = pool.claim("claude")[1].device
+    if local:
+        pid = os.getpid()
+        pool.attach_runner(job.id, owner="claude", pid=pid, start=None, alive=lambda *_: True)
+        pool.attach_worker(job.id, owner="claude", runner=pid, pid=pid)
+    else:
+        tag = pool.attach_worker(job.id, owner="claude", remote=True)
+    first, = _attempts(queue)
+    assert first["state"] == "submitted"
+    if event == "device-loss":
+        dispatcher._device_lost(job.id, device, "unreachable")
+    elif event == "link-drop":
+        queue.finish(job.id, owner="claude", handoff_comment_id=None)
+        with queue.connect() as conn:
+            detail = link_drop_detail(device, "1m", tag)
+            job_state.record_job_event(conn, job.id, job_state.LINK_DROP, detail, now[0])
+
+    now[0] += 120 if local else job_state.LINK_DROP_BACKOFF_SECONDS[0] + 1
+    for _ in range(3):
+        dispatcher.reconcile_jobs()
+        only, = failover.jobs(queue)
+        assert (only.id, only.request.attempt, only.state) == (job.id, 1, "running" if local else "queued")
+        assert pool.claim("claude") is None
+        assert _attempts(queue) == [first]
+        if not local:
+            (_, _, detail, _), = _flags(queue)
+            assert "attempt unconfirmed" in detail
+        now[0] += 120
 
 
 def test_ordinary_claims_record_no_attempts(tmp_path: Path):

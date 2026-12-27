@@ -631,6 +631,44 @@ def no_qualification_hold(connection: sqlite3.Connection) -> str:
     """
 
 
+def no_submitted_attempt_for_job(connection: sqlite3.Connection) -> str:
+    if not _table_exists(connection, ATTEMPTS_TABLE):
+        return ""
+    return f"""
+        AND NOT EXISTS (
+            SELECT 1 FROM {ATTEMPTS_TABLE} AS attempt
+            WHERE attempt.job_id = jobs.id AND attempt.state = 'submitted'
+        )
+    """
+
+
+def open_submission(connection: sqlite3.Connection, job_id: str) -> sqlite3.Row | None:
+    if not _table_exists(connection, ATTEMPTS_TABLE):
+        return None
+    return connection.execute(
+        f"""
+        SELECT attempt.* FROM jobs AS j
+        JOIN {REQUIREMENTS_TABLE} AS r ON r.repo = lower(j.repo) AND r.action = j.action
+        JOIN {ATTEMPTS_TABLE} AS attempt
+          ON attempt.repo = r.repo AND attempt.action = r.action
+         AND attempt.ticket_id IS j.ticket_id AND attempt.source_comment_id IS j.source_comment_id
+         AND attempt.head IS j.head
+        WHERE j.id = ? AND attempt.state = 'submitted'
+        ORDER BY attempt.id DESC LIMIT 1
+        """,
+        (job_id,),
+    ).fetchone()
+
+
+def unconfirmed_detail(attempt: sqlite3.Row) -> str:
+    pair = f"{attempt['harness']}/{attempt['account']} on {attempt['device']}"
+    detail = (
+        f"attempt unconfirmed: job {attempt['job_id'][:8]} may still run as {pair[:200]}. "
+        "Next owner: operator. Next step: confirm all affected workers are gone before withdrawing the requirement."
+    )
+    return " ".join(detail.split())[:attention.DETAIL_LIMIT]
+
+
 def unplaced_candidates(
     connection: sqlite3.Connection, candidates: list[Candidate], now: float, *, cloud: bool
 ) -> list[Candidate]:
@@ -711,6 +749,9 @@ def submit(
     except (TypeError, ValueError):
         raise QueueError(f"start refused: requirement unreadable for {harness}/{account} on {name}") from None
     if requirement is not None:
+        pending = open_submission(connection, job_id)
+        if pending is not None:
+            raise QueueError(f"start refused: {unconfirmed_detail(pending)}")
         placed = config()
         device = placed.device(name)
         verdict = (

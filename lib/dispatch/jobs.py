@@ -129,7 +129,7 @@ from lib.machines_yml import Device, MachinesConfig, orch_host
 from lib.max_actions import may_hand_off
 from lib.orch_yml import DEFAULT_JOB_TIMEOUT_MINUTES
 from lib.pre_ready import planned
-from lib.qa_proof_placement import JOB_CAPABILITIES, job_capabilities, qualify_capabilities
+from lib.qa_proof_placement import JOB_CAPABILITIES, job_capabilities, open_submission, qualify_capabilities
 from lib.queue import (
     CHECK_FAILED_EVENTS,
     CHECK_PASSED_EVENTS,
@@ -847,7 +847,7 @@ class JobsMixin:
 
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job.id,)).fetchone()
-            if row is None or row["state"] != "queued":
+            if row is None or row["state"] != "queued" or open_submission(connection, job.id) is not None:
                 return False
             locked = _job(row, connection)
             request = locked.request
