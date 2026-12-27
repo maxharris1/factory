@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -71,6 +71,7 @@ from lib.dispatch.helpers import (
     local_has_capacity_on,
     prior_build_venue,
     resolve_venue_payload,
+    ticket_capabilities,
     routing_after_failover,
     writers_note,
 )
@@ -127,6 +128,7 @@ from lib.machines_yml import Device, MachinesConfig, orch_host
 from lib.max_actions import may_hand_off
 from lib.orch_yml import DEFAULT_JOB_TIMEOUT_MINUTES
 from lib.pre_ready import planned
+from lib.qa_proof_placement import JOB_CAPABILITIES, job_capabilities, qualify_capabilities
 from lib.queue import (
     CHECK_FAILED_EVENTS,
     CHECK_PASSED_EVENTS,
@@ -487,13 +489,31 @@ class JobsMixin:
                 return False
             harness = job.request.recipient
             allowed = pins.get(job.request.repo.lower())
-            return (
-                harness in HARNESSES
-                and bool(_serving_devices(config, harness, allowed))
-                and free_slots(config, harness, used, blocked, allowed=allowed) == 0
-            )
+            if harness not in HARNESSES or not _serving_devices(config, harness, allowed):
+                return False
+            if required := job_capabilities(job.request.detail):
+                allowed = self._capable_devices(config, harness, allowed, required)
+            return free_slots(config, harness, used, blocked, allowed=allowed) == 0
 
         return full
+
+    def _capable_devices(
+        self,
+        config: MachinesConfig,
+        harness: str,
+        allowed: Collection[str] | None,
+        required: Mapping[str, float],
+    ) -> frozenset[str]:
+        pairs = [
+            (account, device)
+            for device in _serving_devices(config, harness, allowed)
+            for account in config.accounts_on(device.name, harness)
+        ]
+        with self.queue.connect() as connection:
+            qualified, _ = qualify_capabilities(
+                connection, config, required, harness, pairs, self.queue.now()
+            )
+        return frozenset(device for _, device in qualified)
 
     def _memory_wait(self, config: MachinesConfig | None) -> Callable[[Job], str | None]:
         pool = getattr(self.devices, "pool", None)
@@ -1014,6 +1034,11 @@ class JobsMixin:
         raw_kind = detail.get("kind")
         kind = raw_kind if isinstance(raw_kind, str) else None
         is_rebase = kind == "rebase"
+        required = job_capabilities(request.detail)
+        if polled is not None:
+            required = {**required, **ticket_capabilities(polled, action=request.action, kind=kind)}
+        if required:
+            detail[JOB_CAPABILITIES] = required
         with self._connect() as connection:
             pins = self._pins()
             head = self._head()
@@ -1038,6 +1063,7 @@ class JobsMixin:
                     kind=kind,
                     is_rebase=is_rebase,
                     local_has_capacity=_has_cap,
+                    required_capabilities=required,
                 )
             else:
                 settings = venue_routing.live_settings(connection)
@@ -1071,12 +1097,13 @@ class JobsMixin:
                                 if request.action == "fix" and effective_action == "fix"
                                 else None
                             ),
+                            required_capabilities=tuple(required),
                         ),
                         settings,
                         ticket_override=override,
                     ).to_job_detail()
         if payload is None:
-            if "venue" not in detail:
+            if "venue" not in detail and required == job_capabilities(request.detail):
                 return request
             updated = {key: value for key, value in detail.items() if key != "venue"}
         else:
@@ -1370,7 +1397,9 @@ class JobsMixin:
         drop in the same poll. #679: machines.yml is reloaded first. #1226:
         each device's memory is read and an over-limit device held. #1101:
         the account doctor runs when due. #2092: then each device probe down
-        past the health threshold queues one Grok wake. #2283: then, hourly,
+        past the health threshold queues one Grok wake. #7728: then the host
+        capabilities some project or queued job needs are probed when due.
+        #2283: then, hourly,
         the orch host's disk use raises or clears its flag. A failure of any
         step is recorded and never stops the poll.
         """
@@ -1406,6 +1435,12 @@ class JobsMixin:
                 check_reachability(self.queue.now())
             except Exception as exc:
                 self.record_poll_error("devices", "-", exc, prefix="device wake:")
+        check_capabilities = getattr(self.devices, "check_capabilities", None)
+        if check_capabilities is not None:
+            try:
+                check_capabilities(self.queue.now())
+            except Exception as exc:
+                self.record_poll_error("devices", "-", exc, prefix="host capabilities:")
         check_disk = getattr(self.devices, "check_disk", None)
         if check_disk is not None:
             try:

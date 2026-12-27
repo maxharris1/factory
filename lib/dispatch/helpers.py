@@ -30,8 +30,8 @@ from lib.dispatch.types import (
     ShipError,
     TrackedTicket,
 )
-from lib.factory_md import FactoryConfig, family_findings
-from lib.feeder_gates import parse_gate_lines
+from lib.factory_md import DEFAULT_CAPABILITY_MAX_AGE_SECONDS, FactoryConfig, family_findings
+from lib.feeder_gates import GateLines, matches_at_or_under, parse_gate_lines
 from lib.handoff import HandoffError, matching_head as _matching_head, parse_comment, repeat_id
 from lib.queue import RECIPIENTS, Job, job_venue
 from lib.role_router import (
@@ -1981,10 +1981,9 @@ def local_has_capacity_on(
     return free_slots(config, harness, used, blocked, allowed=allowed) > 0
 
 
-def _ticket_touched_paths(ticket: TrackedTicket) -> tuple[str, ...]:
+def _ticket_gate_lines(ticket: TrackedTicket) -> list[GateLines]:
     from lib.evidence.criteria import quoted_ticket
 
-    paths: list[str] = []
     sources: list[str] = []
     if ticket.brief_comment is not None and ticket.brief_comment.body:
         raw_brief = ticket.brief_comment.body
@@ -1999,14 +1998,38 @@ def _ticket_touched_paths(ticket: TrackedTicket) -> tuple[str, ...]:
     for extra in (ticket.issue_body, getattr(ticket, "pr_body", None)):
         if extra:
             sources.append(extra)
-    for text in sources:
-        for item in parse_gate_lines(text, ticket.repo).touches:
+    return [parse_gate_lines(text, ticket.repo) for text in sources]
+
+
+def _ticket_touched_paths(ticket: TrackedTicket) -> tuple[str, ...]:
+    paths: list[str] = []
+    for lines in _ticket_gate_lines(ticket):
+        for item in lines.touches:
             if item not in paths:
                 paths.append(item)
     for changed in getattr(ticket, "changed_files", ()) or ():
         if isinstance(changed, str) and changed and changed not in paths:
             paths.append(changed)
     return tuple(paths)
+
+
+def ticket_capabilities(ticket: TrackedTicket, *, action: str, kind: str | None = None) -> dict[str, int]:
+    """Each host capability a build or fix of ticket needs, with its receipt's age limit in seconds."""
+    if action not in ("build", "fix") or kind in ("merge-only", "rebase"):
+        return {}
+    rules = ticket.factory.capabilities
+    declared = {name for lines in _ticket_gate_lines(ticket) for name in lines.requires}
+    diff_unread = ticket.pr_number is not None and ticket.changed_files is None
+    touched = _ticket_touched_paths(ticket) if rules else ()
+    matched = {
+        name
+        for name, rule in rules.items()
+        if diff_unread or any(matches_at_or_under(rule.paths, path) for path in touched)
+    }
+    return {
+        name: rules[name].max_age_seconds if name in rules else DEFAULT_CAPABILITY_MAX_AGE_SECONDS
+        for name in sorted(declared | matched)
+    }
 
 
 def resolve_venue_payload(
@@ -2017,6 +2040,7 @@ def resolve_venue_payload(
     kind: str | None = None,
     is_rebase: bool = False,
     local_has_capacity: bool | Callable[[], bool] = True,
+    required_capabilities: Collection[str] = (),
 ) -> dict[str, object] | None:
     if action not in VENUE_ACTION_ROLE:
         return None
@@ -2058,6 +2082,7 @@ def resolve_venue_payload(
             local_has_capacity=has_cap,
             prefer_cloud_paths=prefer_cloud_paths,
             prior_build_venue=prior_build,
+            required_capabilities=tuple(required_capabilities),
         ),
         settings,
         ticket_override=override,

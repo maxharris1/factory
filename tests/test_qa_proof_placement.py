@@ -13,6 +13,7 @@ import pytest
 from lib import account_doctor, cloud_dev
 from lib import qa_proof_placement as proof
 from lib.device_pool import DevicePool
+from lib.factory_md import HOST_CAPABILITIES
 from lib.machines_yml import Account, Device, MachinesConfig
 from lib.qa_capabilities import MEASURED, UNAVAILABLE, UNVERIFIED
 from lib.queue import JobRequest, SQLiteJobQueue
@@ -800,3 +801,134 @@ def test_direct_claim_cannot_bypass_pair_selection(placement):
         proof.store(conn, receipt)
     assert queue.claim("claude") is None
     assert pool.claim("claude")[0].id == job.id
+
+
+DOCKER = '{"required_capabilities":{"docker":1800}}'
+
+
+def _capability_flags(queue: SQLiteJobQueue) -> list[tuple[str, str]]:
+    with queue.connect() as conn:
+        if "needs_attention" not in _tables(conn):
+            return []
+        return [tuple(row) for row in conn.execute(
+            "SELECT ticket_id, detail FROM needs_attention WHERE reason = 'capability-unqualified' ORDER BY ticket_id"
+        )]
+
+
+def _enqueue_docker(queue: SQLiteJobQueue, key: str, *, detail: str = DOCKER, **extra: object):
+    return queue.enqueue(JobRequest(
+        repo=FREE, ticket_id=key, action="build", recipient="claude", source_comment_id=f"go-{key}",
+        timeout_seconds=60, detail=detail, **extra,
+    ), dedupe_key=key)
+
+
+@pytest.fixture
+def fake_docker(tmp_path: Path, monkeypatch):
+    folder = tmp_path / "bin"
+    folder.mkdir()
+
+    def install(exit_code: int) -> None:
+        cli = folder / "docker"
+        cli.write_text(f'#!/bin/sh\n[ "$*" = info ] && exit {exit_code}\nexit 0\n')
+        cli.chmod(0o755)
+
+    monkeypatch.setenv("PATH", str(folder))
+    return install
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "status"), [(0, MEASURED), (1, UNAVAILABLE), (None, UNAVAILABLE)],
+    ids=["daemon-answers", "permission-denied", "no-cli"],
+)
+def test_docker_is_measured_by_using_it_not_by_finding_its_cli(tmp_path, fake_docker, exit_code, status) -> None:
+    if exit_code is not None:
+        fake_docker(exit_code)
+    config, _ = _target(tmp_path, local=True, ssh_alias=None)
+    queue = SQLiteJobQueue(tmp_path / "jobs.db", clock=lambda: 1000.0)
+
+    proof.measure_host_capabilities(queue.connect, None, config, ("docker",), 1000.0)
+
+    with queue.connect() as conn:
+        accounts = config.accounts_on("mac", "claude")
+        assert accounts
+        for account in accounts:
+            receipt = proof.get_receipt(conn, "_host/docker", "claude", account, "mac")
+            assert receipt.capabilities["docker"].status == status
+        qualified, detail = proof.qualify_capabilities(
+            conn, config, {"docker": 1800}, "claude", ((a, config.device("mac")) for a in accounts), 1000.0
+        )
+    assert qualified == ({(a, "mac") for a in accounts} if status == MEASURED else set())
+    assert (detail is None) == (status == MEASURED)
+
+
+def test_docker_probe_over_ssh_is_bounded_and_an_unreachable_device_is_unverified(tmp_path: Path) -> None:
+    config, _ = _config()
+    queue = SQLiteJobQueue(tmp_path / "jobs.db", clock=lambda: 1000.0)
+    calls = []
+
+    class Down:
+        def exchange(self, argv, *, timeout, input=b""):
+            calls.append((argv, timeout))
+            return Exchanged(SSH_UNREACHABLE, b"", "no route")
+
+    proof.measure_host_capabilities(queue.connect, Down(), config, ("docker",), 1000.0)
+
+    pairs = {(account, harness) for harness in ("claude", "codex") for account in config.accounts_on("mac", harness)}
+    assert len(calls) == len(pairs)
+    assert all(timeout == proof.PROBE_TIMEOUT_SECONDS and "docker" in argv[-1] for argv, timeout in calls)
+    with queue.connect() as conn:
+        for account, harness in pairs:
+            receipt = proof.get_receipt(conn, "_host/docker", harness, account, "mac")
+            assert receipt.capabilities["docker"].status == UNVERIFIED
+
+
+def test_one_unmeasurable_account_does_not_stop_the_others(tmp_path: Path) -> None:
+    config, _ = _config(home=None)
+    queue = SQLiteJobQueue(tmp_path / "jobs.db", clock=lambda: 1000.0)
+
+    class Down:
+        def exchange(self, argv, *, timeout, input=b""):
+            return Exchanged(SSH_UNREACHABLE, b"", "")
+
+    proof.measure_host_capabilities(queue.connect, Down(), config, ("docker",), 1000.0)
+    with queue.connect() as conn:
+        assert proof.get_receipt(conn, "_host/docker", "claude", "claude-default", "mac") is not None
+        assert proof.get_receipt(conn, "_host/docker", "claude", "claude-b", "mac") is None
+
+
+def test_every_declarable_capability_has_a_probe() -> None:
+    assert set(proof.HOST_CAPABILITY_PROBES) == set(HOST_CAPABILITIES)
+
+
+@pytest.mark.parametrize("detail", [None, "", "not json", "[]", "{}", '{"required_capabilities":[]}'])
+def test_a_job_without_the_stamp_requires_nothing(detail) -> None:
+    assert proof.job_capabilities(detail) == {}
+
+
+@pytest.mark.parametrize("venue", ["cloud", None])
+def test_a_claim_without_a_measured_pair_holds_docker_work_and_takes_the_rest(tmp_path: Path, venue) -> None:
+    now = [1000.0]
+    queue = SQLiteJobQueue(tmp_path / "jobs.db", clock=lambda: now[0])
+    stamp = '"venue":{"venue":"cloud"},' if venue else ""
+    blocked = _enqueue_docker(queue, "1", detail="{" + stamp + DOCKER[1:])
+    now[0] += 1
+    ordinary = _enqueue_docker(queue, "2", detail="{" + stamp + '"brief":"x"}')
+
+    assert queue.claim("claude", venue=venue).id == ordinary.id
+    assert queue.claim("claude", venue=venue) is None
+    assert state(queue, blocked.id) == "queued"
+    ((ticket_id, detail),) = _capability_flags(queue)
+    assert ticket_id == "1" and "Missing: docker" in detail
+
+
+def test_a_capability_this_code_cannot_probe_holds_only_its_own_job(tmp_path: Path) -> None:
+    config, _ = _config(accounts=())
+    now = [1000.0]
+    queue = SQLiteJobQueue(tmp_path / "jobs.db", clock=lambda: now[0])
+    pool = DevicePool(queue, config)
+    blocked = _enqueue_docker(queue, "1", detail='{"required_capabilities":{"podman":1800}}')
+    now[0] += 1
+    ordinary = _enqueue_docker(queue, "2", detail="{}")
+    assert pool.claim("claude")[0].id == ordinary.id
+    assert state(queue, blocked.id) == "queued"
+    assert [ticket_id for ticket_id, _ in _capability_flags(queue)] == ["1"]

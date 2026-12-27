@@ -18,6 +18,9 @@ account's newest numeric reading (#1316); with no fresh reading it is
 UNREAD_HEADROOM less those charges, spread over 7 days. A job of a project pinned
 to devices (orch.yml projects[].devices, #1172) takes only a listed device;
 with none free it stays queued and the next job in claim order is tried.
+A job whose detail names `required_capabilities` (#7728) takes only a pair with
+a fresh passing probe of each (lib/qa_proof_placement.py); with none it stays
+queued under a `capability-unqualified` flag and the next job is tried.
 Both writes happen
 in one BEGIN IMMEDIATE transaction, so two claims cannot take the same
 last slot. A pinned project's QA job (recipient 'qa') holds a slot on a listed
@@ -748,10 +751,21 @@ class DevicePool:
             used = _used(connection, config)
             loads = account_loads(connection, config, now)
             requirements = proof_placement.claim_requirements(connection)
-            if not requirements and choose_pair(config, harness, used, blocked, loads) is None:
+            proof_placement.prune_capability_holds(connection)
+            capabilities = proof_placement.queued_capabilities(connection)
+            if not requirements and not capabilities and choose_pair(config, harness, used, blocked, loads) is None:
                 connection.commit()
                 return None
             qualifications = {}
+
+            def signed_in_pairs(allowed: Collection[str] | None) -> list[tuple[str, Device]]:
+                return [
+                    (account, device)
+                    for device in config.devices
+                    if device.takes_new(harness) and (allowed is None or device.name in allowed)
+                    for account in loads.signed_in_on(config, device.name, harness)
+                ]
+
             for candidate in claim_order(
                 connection, harness, now=now, serving=config.serving(harness), venue="local"
             ):
@@ -760,14 +774,8 @@ class DevicePool:
                 key = (candidate.repo.lower(), candidate.action)
                 allowed = pins.get(key[0])
                 if key in requirements and key not in qualifications:
-                    pairs = (
-                        (account, device)
-                        for device in config.devices
-                        if device.takes_new(harness) and (allowed is None or device.name in allowed)
-                        for account in loads.signed_in_on(config, device.name, harness)
-                    )
                     qualifications[key] = proof_placement.qualify(
-                        connection, config, requirements[key], harness, pairs, now
+                        connection, config, requirements[key], harness, signed_in_pairs(allowed), now
                     )
                 qualified, detail = qualifications.get(key, (None, None))
                 if detail is not None:
@@ -775,6 +783,21 @@ class DevicePool:
                     continue
                 if qualified:
                     proof_placement.clear_hold(connection, candidate)
+                if candidate.id in capabilities:
+                    pairs = [
+                        (account, device)
+                        for account, device in signed_in_pairs(allowed)
+                        if qualified is None or (account, device.name) in qualified
+                    ]
+                    qualified, detail = proof_placement.qualify_capabilities(
+                        connection, config, capabilities[candidate.id], harness, pairs, now
+                    )
+                    if detail is not None:
+                        proof_placement.hold(
+                            connection, candidate, detail, now, proof_placement.CAPABILITY_UNQUALIFIED
+                        )
+                        continue
+                    proof_placement.clear_hold(connection, candidate, proof_placement.CAPABILITY_UNQUALIFIED)
                 pair = choose_pair(config, harness, used, blocked, loads, allowed=allowed, qualified=qualified)
                 if pair is not None:
                     break
