@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import json
 import tarfile
@@ -27,7 +28,7 @@ from lib.qa_runners import (
     UsageLimit,
     uncertain_submission,
 )
-from lib.qa_storage import DownloadLink, StoredObject, UploadLink
+from lib.qa_storage import DownloadLink, S3Storage, StoredObject, UploadLink
 from lib.queue import Job, JobRequest, SQLiteJobQueue
 
 
@@ -1325,6 +1326,94 @@ def test_s3_error_while_running_heartbeats_and_retries(tmp_path: Path) -> None:
     run.assert_still_running()
     storage.down = False
     run.assert_collected()
+
+
+class _FaultyGetStorage(_MemoryStorage):
+    """Counts GETs per file and fails the chosen one: a 503, or a body cut short of its Content-Length."""
+
+    def __init__(self, name: str, nth: int, *, short: bool = False) -> None:
+        super().__init__()
+        self.fault = (name, nth)
+        self.short = short
+        self.gets: dict[str, int] = {}
+
+    def fetch(self, key: str, dest: Path, max_bytes: int) -> bool:
+        name = key.rpartition("/")[2]
+        self.gets[name] = self.gets.get(name, 0) + 1
+        if (name, self.gets[name]) != self.fault:
+            return super().fetch(key, dest, max_bytes)
+        if not self.short:
+            raise cloud_dev.StorageError(f"fetch {key}: HTTP 503")
+        body = self.objects[key]
+        raw = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body[:-1]
+
+        def opener(_url: str, timeout: float) -> http.client.HTTPResponse:
+            response = http.client.HTTPResponse(SimpleNamespace(makefile=lambda _mode: io.BytesIO(raw)))
+            response.begin()
+            return response
+
+        s3 = S3Storage(bucket="b", region="us-east-1", access_key_id="id", secret_key="k", opener=opener)
+        return s3.fetch(key, dest, max_bytes)
+
+
+_READY_HANDOFF = f"<!-- orch:v1 kind=ready from=claude-bot role=builder head={'b' * 40} -->\nReady.\n".encode()
+_READY_UPLOAD = {
+    "handoff.md": _READY_HANDOFF,
+    "manifest.json": json.dumps(
+        {"summary": "Layout.", "attachments": [{"file": "a.png", "alt": "Accounts"}]}
+    ).encode(),
+    "artifacts.tar.gz": _make_tar_gz({"a.png": b"\x89PNG\r\n\x1a\nfake"}),
+    "changes.bundle": b"fake-bundle",
+}
+
+
+@pytest.mark.parametrize("short", [False, True], ids=["http-503", "short-body"])
+@pytest.mark.parametrize("name", list(_READY_UPLOAD))
+def test_failed_download_while_running_keeps_the_upload_for_retry(
+    tmp_path: Path, name: str, short: bool
+) -> None:
+    run = _LaunchedRun(tmp_path, action="build", storage=_FaultyGetStorage(name, 1, short=short))
+    for key, data in _READY_UPLOAD.items():
+        run.upload(key, data)
+    run.assert_still_running()
+    assert len(run.storage.objects) == len(_READY_UPLOAD)
+
+    run.assert_collected()
+    assert run.finalizer.bundles == [b"fake-bundle"]
+
+
+def test_short_manifest_read_keeps_a_build_without_its_bundle_running(tmp_path: Path) -> None:
+    run = _LaunchedRun(tmp_path, action="build", storage=_FaultyGetStorage("manifest.json", 1, short=True))
+    run.upload("handoff.md", _READY_HANDOFF)
+    run.upload("manifest.json", b"{}")
+    run.assert_still_running()
+    assert len(run.storage.objects) == 2
+
+    run.upload("changes.bundle", b"fake-bundle")
+    run.assert_still_running()
+    assert len(run.storage.objects) == 3
+    run.assert_collected()
+
+
+def test_bad_manifest_does_not_waive_the_missing_bundle(tmp_path: Path) -> None:
+    run = _LaunchedRun(tmp_path, action="build")
+    run.upload("handoff.md", _READY_HANDOFF)
+    run.upload("manifest.json", b"{")
+    run.assert_still_running()
+
+    run.upload("changes.bundle", b"fake-bundle")
+    assert run.tick().failed == (run.job.id,)
+    assert run.runner.stopped == ["agent-1"]
+    assert run.finalizer.bundles == []
+
+
+def test_collection_downloads_each_uploaded_file_once(tmp_path: Path) -> None:
+    storage = _FaultyGetStorage("handoff.md", 2)
+    run = _LaunchedRun(tmp_path, action="build", recipient="cursor", runner_name="cursor-cloud", storage=storage)
+    for key, data in _READY_UPLOAD.items():
+        run.upload(key, data.replace(b"claude-bot", b"cursor-bot"))
+    run.assert_collected()
+    assert storage.gets == dict.fromkeys(_READY_UPLOAD, 1)
 
 
 def test_unparseable_upload_fails_while_status_is_running(tmp_path: Path) -> None:
