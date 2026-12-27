@@ -51,7 +51,11 @@ to inspect the full proposed brief locally.
 ## Check retained full-stack proof before reusing a lane
 
 Run the [audit](../scripts/qa_lane_audit.py) on a private, read-only copy with
-the original owner/repo/ticket/run/lane directory structure. Keep the reduced
+the original owner/repo/ticket/run/lane directory structure. The generic
+[Claude probe](../lib/qa_runners/claude_cloud.py) skips service and datastore
+probes when it recognizes direct Docker commands. That limitation describes
+probe coverage, and cannot establish what ran on a specific hosted machine.
+Keep the reduced
 operator export local. Run
 `python3 scripts/qa_lane_audit.py --evidence-root "$ABSOLUTE_ROOT" < receipt.json`.
 See the [synthetic export](../tests/test_qa_lane_audit.py) for an example.

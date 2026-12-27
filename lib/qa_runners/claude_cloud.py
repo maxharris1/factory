@@ -121,7 +121,10 @@ from lib.remote import (
 from lib.worktrees import WorktreeError, check_remote_url
 
 RUNNER_NAME = "claude-cloud"
-_DOCKER_LIMITATION = "Claude cloud has no Docker daemon. Use Docker-free boot, doctor and seed commands."
+_DOCKER_LIMITATION = (
+    "This Claude capability probe skips Docker commands. Verify the actual lane's "
+    "private daemon and disposable datastore from dispatched evidence."
+)
 CLAUDE_CLOUD_LIMITS: Mapping[str, str] = MappingProxyType(
     {APP_SERVICES: _DOCKER_LIMITATION, DATASTORE: _DOCKER_LIMITATION}
 )
