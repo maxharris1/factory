@@ -422,7 +422,9 @@ download leaves the session and its uploads alone until the next tick.
 The long-running worker writes a [health heartbeat](../lib/health.py) naming the
 commit it loaded, so [self-heal](../lib/heal.py) restarts it when the checkout moves
 on or it is down. A project's `qa_storage` makes it an expected component, so a
-worker with no heartbeat yet reads as down and is replaced once. On SIGTERM the
+worker with no heartbeat yet reads as down and is replaced once. The
+[service script](../deploy/cloud-dev-worker-service.sh) rechecks the stop marker under
+its lock, so a worker an operator stopped during the pass stays stopped. On SIGTERM the
 [worker](../lib/commands/cloud_dev.py) finishes its tick before it exits. Its remote
 runs stay in `orch.db` for the replacement to collect
 ([restart tests](../tests/test_cloud_dev_worker_service.py),

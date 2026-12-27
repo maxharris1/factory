@@ -16,13 +16,14 @@ from pathlib import Path
 
 import pytest
 
-from lib import cloud_dev, health
+from lib import cloud_dev, heal, health
 from lib.commands import cloud_dev as cloud_dev_cmd
 from lib.queue import JobRequest, SQLiteJobQueue
 from tests import procs
 from tests.conftest import reap_home, sandbox_env
 from tests.procs import alive
 from tests.test_cloud_dev import _factory, _FakePoster, _FakePublisher, _FakeRunner, _MemoryStorage
+from tests.test_heal import NEVER_SEEN_CLOUD_DEV, NOW, STALE_CLOUD_DEV, WEBHOOK, component, facts, report
 
 ROOT = Path(__file__).resolve().parents[1]
 UNIT = ROOT / "deploy" / "orch-cloud-dev-worker.service"
@@ -121,19 +122,22 @@ def _state(home: Path) -> Path:
     return home / ".local/state/factory"
 
 
-def _service(home: Path, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
+def _env(home: Path, **extra: str) -> dict[str, str]:
     env = sandbox_env(
         home,
         **{"PATH": "/usr/bin:/bin", "ORCH_CLOUD_DEV_WORKER_RESTART_SEC": "0.2", **extra},
     )
-    env = {
+    return {
         name: value
         for name, value in env.items()
         if value != "<unset>" and (name != "ORCH_DB" or name in extra)
     }
+
+
+def _service(home: Path, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
     done = subprocess.run(
         ["bash", str(SERVICE), *args],
-        env=env,
+        env=_env(home, **extra),
         text=True,
         capture_output=True,
         timeout=60,
@@ -595,3 +599,54 @@ def test_service_restart_waits_for_the_tick_in_flight_then_replaces_the_worker(h
     assert lines()[:3] == [f"begin {old}", f"end {old}", f"begin {new}"]
     beats = {beat.pid: beat for beat in _beats(_state(home) / "orch.db")}
     assert (beats[new].version, beats[new].stopped_at) == (health.LOADED_VERSION, None)
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("item", [NEVER_SEEN_CLOUD_DEV, STALE_CLOUD_DEV], ids=["never-seen", "stale"])
+@pytest.mark.parametrize("stop_first", [True, False], ids=["stopped-meanwhile", "running"])
+def test_self_heal_keeps_a_worker_stopped_while_it_restarts_the_poller(
+    home: Path, item: dict, stop_first: bool
+) -> None:
+    assert _service(home, "start").returncode == 0
+    _wait_for(lambda: _starts(home))
+    marker = _state(home) / "cloud-dev-worker.stopped"
+
+    def run(argv, env, log_path) -> int:
+        if Path(argv[0]).name != "poller-service.sh":
+            return heal.run_service(argv, env, log_path)
+        if stop_first:
+            assert _service(home, "stop").returncode == 0
+            assert _service(home, "status").returncode == 3 and marker.exists()
+        return 0
+
+    actions = heal.heal(
+        report(component("poller", bot="", version="0123456789ab"), item),
+        facts=facts(), state_dir=_state(home), deploy=ROOT / "deploy", webhook=WEBHOOK,
+        environ=_env(home), now=NOW, run=run,
+    )
+
+    worker = heal.load_state(_state(home) / heal.STATE_NAME, print)[item["label"]]
+    if stop_first:
+        assert (_service(home, "status").returncode, marker.exists(), len(_starts(home))) == (3, True, 1)
+        assert (actions[-1].kind, actions[-1].reason) == (heal.SKIP, heal.HELD_STOPPED)
+        assert (worker.restarted_at, worker.attempts, worker.failures) == (None, [], [])
+    else:
+        _wait_for(lambda: len(_starts(home)) == 2)
+        assert (_service(home, "status").returncode, marker.exists()) == (0, False)
+        assert (actions[-1].kind, worker.restarted_at) == (heal.RESTART, NOW)
+
+
+@POSIX_ONLY
+def test_only_an_operator_restart_clears_a_stop(home: Path) -> None:
+    marker = _state(home) / "cloud-dev-worker.stopped"
+    assert _service(home, "stop").returncode == 0
+
+    held = _service(home, "restart", "--unless-held")
+    assert (held.returncode, marker.exists(), _starts(home)) == (heal.HELD_EXIT, True, [])
+    assert "held stopped" in held.stdout
+    assert _service(home, "restart", "--unless-hled").returncode == 2
+    assert marker.exists()
+
+    assert _service(home, "restart").returncode == 0
+    _wait_for(lambda: _starts(home))
+    assert not marker.exists()

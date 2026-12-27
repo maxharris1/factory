@@ -678,7 +678,7 @@ NEVER_SEEN_CLOUD_DEV = component("cloud-dev-worker", bot="", state="down", reaso
 def test_a_stale_cloud_dev_worker_restarts_with_its_own_service_script(tmp_path: Path) -> None:
     _, runs, _ = run_heal(tmp_path, report(STALE_CLOUD_DEV))
     ((argv, env, log_path),) = runs.calls
-    assert argv == ["/srv/factory/deploy/cloud-dev-worker-service.sh", "restart"]
+    assert argv == ["/srv/factory/deploy/cloud-dev-worker-service.sh", "restart", "--unless-held"]
     assert log_path == tmp_path / "cloud-dev-worker-service.log"
     assert env == {"PATH": "/usr/bin", "ORCH_CLOUD_DEV_WORKER_STOP_WAIT": "300"}
 

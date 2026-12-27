@@ -12,7 +12,7 @@ service script with a fixed argv:
 * Linear listener and tunnel: deploy/linear-webhook-service.sh restart;
 * sign-in broker: deploy/signin-broker-service.sh restart;
 * QA worker: deploy/qa-worker-service.sh restart;
-* cloud dev worker: deploy/cloud-dev-worker-service.sh restart.
+* cloud dev worker: deploy/cloud-dev-worker-service.sh restart --unless-held.
 
 Self-heal never sends a signal itself. The waiter service stops only its
 supervisor and that bot's `orch wait --autostart`, and each job's
@@ -29,7 +29,8 @@ Per component (its health label), in order:
    cloud-dev-worker-autostart) is
    considered, so one account never acts on another user's services.
 2. A component held stopped (its *.stopped marker) is skipped: self-heal
-   never overrides an operator's stop.
+   never overrides an operator's stop. The cloud dev worker's script checks
+   again under its service lock, so a stop made during the pass also holds.
 2a. A tunnel down because another owner holds its port on the tunnel host
    (health's "port held by another owner", issue #427) is not restarted:
    a restart cannot win the port. It escalates once when it enters that
@@ -153,6 +154,8 @@ STOP_WAITS: Mapping[str, Mapping[str, str]] = {
     POLLER_SERVICE: {"ORCH_POLL_STOP_WAIT": POLLER_STOP_WAIT},
     CLOUD_DEV_WORKER_SERVICE: {"ORCH_CLOUD_DEV_WORKER_STOP_WAIT": CLOUD_DEV_STOP_WAIT},
 }
+# What `cloud-dev-worker-service.sh restart --unless-held` exits with when held.
+HELD_EXIT = 3
 
 RESTART = "restart"
 SKIP = "skip"
@@ -269,10 +272,17 @@ def service_of(component: str, bot: str) -> str | None:
 
 
 def service_argv(service: str, deploy: Path) -> list[str]:
+    if service == CLOUD_DEV_WORKER_SERVICE:
+        return [str(deploy / "cloud-dev-worker-service.sh"), "restart", "--unless-held"]
     if service in HOST_SERVICES:
         return [str(deploy / f"{service}-service.sh"), "restart"]
     bot = service.split(":", 1)[1]
     return [str(deploy / "waiter-service.sh"), bot, "restart"]
+
+
+def found_held(service: str, code: int) -> bool:
+    """The script left the service as it was: an operator holds it stopped."""
+    return service == CLOUD_DEV_WORKER_SERVICE and code == HELD_EXIT
 
 
 def service_env(service: str, environ: Mapping[str, str]) -> dict[str, str]:
@@ -800,6 +810,10 @@ def heal(
                 started = clock()
                 code = run(service_argv(action.service, deploy), env,
                            service_log(action.service, state_dir))
+            if found_held(action.service, code):
+                actions[index] = replace(action, kind=SKIP, reason=HELD_STOPPED)
+                note(actions[index], key)
+                continue
             done[action.service] = code
             log(f"restart {action.label} ({action.reason}) exit={code} "
                 f"{clock() - started:.1f}s")

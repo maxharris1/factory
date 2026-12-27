@@ -270,6 +270,8 @@ def apply_restart(request: RestartRequest, *, look: Callable[[float], Host] | No
                 code = restart_service(run, service, deploy, environ, state_dir) if admitted else None
             if code is None:
                 verdict, name = Verdict.BUSY, f"{name} {heal.SIGNIN_HELD}"
+            elif heal.found_held(service, code):
+                verdict, name = Verdict.HELD, f"{name} {heal.HELD_STOPPED}"
             else:
                 done = clock()
                 for label in on[service]:
