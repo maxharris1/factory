@@ -795,15 +795,11 @@ class CloudJobWorker:
                 ),
             )
             return
-        self._fail_job(
-            job,
-            now=now,
-            reason=(
-                f"rejected work saved to {saved} (to recover, run `git fetch {saved / BUNDLE_KEY_NAME} HEAD` "
-                f"in a checkout): {type(rejection).__name__}: {rejection}"
-            ),
-            prefix=prefix,
+        self.log(
+            f"cloud-dev {job.id[:8]}: to recover rejected work, run "
+            f"`git fetch {saved / BUNDLE_KEY_NAME} HEAD` in a checkout"
         )
+        self._fail_job(job, now=now, reason=f"rejected work saved to {saved}: {rejection}", prefix=prefix)
 
     def _save_rejected_work(self, job: Job, work_dir: Path, now: float) -> Path:
         self.recovery_dir.mkdir(parents=True, exist_ok=True)

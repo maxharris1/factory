@@ -639,7 +639,8 @@ def test_secret_scan_rejection_saves_work_privately_without_push_or_publish(tmp_
     runner = _FakeRunner()
     gh_pub = _FakePublisher("github")
     poster = _FakePoster()
-    recovery_dir = tmp_path / "recovery"
+    recovery_dir = tmp_path / ("recovery-" + "r" * 150)
+    logs: list[str] = []
     worker = cloud_dev.CloudJobWorker(
         queue,
         storage=storage,
@@ -655,6 +656,7 @@ def test_secret_scan_rejection_saves_work_privately_without_push_or_publish(tmp_
         ),
         recovery_dir=recovery_dir,
         clock=lambda: 100.0,
+        log=logs.append,
     )
     job = queue.enqueue(
         JobRequest(
@@ -708,7 +710,8 @@ def test_secret_scan_rejection_saves_work_privately_without_push_or_publish(tmp_
     assert (job_row["state"], run_row["state"]) == ("failed", "failed")
     assert str(saved) in run_row["error"]
     assert "leak.py:github-token" in run_row["error"]
-    assert planted not in run_row["error"]
+    assert any(f"git fetch {saved / 'changes.bundle'} HEAD" in line for line in logs)
+    assert planted not in run_row["error"] + "".join(logs)
 
 
 def test_cloud_bundle_blocks_intermediate_secret_binary_nul_merge_and_retries_idempotently(
