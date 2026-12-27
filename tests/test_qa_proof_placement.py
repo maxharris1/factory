@@ -265,9 +265,7 @@ def test_assess_refuses_stale_future_dated_and_changed_probe() -> None:
 ME = pwd.getpwuid(os.geteuid()).pw_name
 
 
-class _LoginShell:
-    """Stands in for ssh: runs the remote script here, in a login shell whose home is `home`."""
-
+class _LocalShellTransport:
     def __init__(self, home: Path) -> None:
         self.home = home
         self.calls: list[list[str]] = []
@@ -288,7 +286,7 @@ class _LoginShell:
         return Exchanged(done.returncode, done.stdout, done.stderr.decode())
 
 
-class _Canned(_LoginShell):
+class _CannedTransport(_LocalShellTransport):
     def __init__(self, reply: Exchanged) -> None:
         super().__init__(Path("/"))
         self.reply = reply
@@ -342,7 +340,7 @@ def test_measure_runs_as_the_account_and_rejects_another_user(
     for route in ("ssh", "local"):
         changes = {"local": True, "ssh_alias": None} if route == "local" else {}
         for (harness, account), environment in expected.items():
-            shell = _LoginShell(tmp_path)
+            shell = _LocalShellTransport(tmp_path)
             config, device = _target(tmp_path, **changes)
             receipt = proof.measure(shell, config, req, harness, account, device, 1000.0)
             digest = proof.environment_digest(config, device, harness, account)
@@ -366,7 +364,7 @@ def test_measure_runs_as_the_account_and_rejects_another_user(
 
     config, device = _target(tmp_path)
     passing = _requirement({"browser": ("true",)})
-    receipt = proof.measure(_LoginShell(tmp_path), config, passing, "claude", "claude-b", device, 1000.0)
+    receipt = proof.measure(_LocalShellTransport(tmp_path), config, passing, "claude", "claude-b", device, 1000.0)
     for account, verdict in (
         ("claude-b", proof.Verdict(True)),
         ("claude-default", proof.Verdict(False, reason="wrong account")),
@@ -380,7 +378,7 @@ def test_measure_runs_as_the_account_and_rejects_another_user(
 def test_measure_treats_awkward_probe_words_as_a_program_name(tmp_path: Path) -> None:
     config, device = _target(tmp_path)
     req = _requirement({word: (word,) for word in ("A=b", "then", "it's", "true; true")})
-    receipt = proof.measure(_LoginShell(tmp_path), config, req, "claude", "claude-b", device, 1000.0)
+    receipt = proof.measure(_LocalShellTransport(tmp_path), config, req, "claude", "claude-b", device, 1000.0)
     assert receipt.capabilities == dict.fromkeys(req.probes, proof.CapabilityResult(UNAVAILABLE, 127))
 
 
@@ -389,7 +387,7 @@ def test_measure_refuses_when_the_profile_pins_a_token(tmp_path: Path) -> None:
     config, device = _target(tmp_path)
     seen = tmp_path / "seen"
     req = _requirement({"browser": ("touch", str(seen)), "docker": ("true",)})
-    receipt = proof.measure(_LoginShell(tmp_path), config, req, "claude", "claude-b", device, 1000.0)
+    receipt = proof.measure(_LocalShellTransport(tmp_path), config, req, "claude", "claude-b", device, 1000.0)
     assert receipt.capabilities == UNPROVEN
     assert not seen.exists()
 
@@ -402,7 +400,7 @@ def test_measure_reads_only_a_whole_frame_from_the_right_user() -> None:
 
     def capabilities(reply: Exchanged) -> Mapping[str, proof.CapabilityResult]:
         return proof.measure(
-            _Canned(reply), config, _requirement(), "claude", "claude-b", device, 1000.0
+            _CannedTransport(reply), config, _requirement(), "claude", "claude-b", device, 1000.0
         ).capabilities
 
     both = dict.fromkeys(_probes(), proof.CapabilityResult(MEASURED, 0))
@@ -432,7 +430,7 @@ def test_measure_reads_only_a_whole_frame_from_the_right_user() -> None:
 
 def test_measure_without_a_usable_route_or_input_runs_nothing() -> None:
     req = _requirement()
-    shell = _Canned(Exchanged(0, GOOD, ""))
+    shell = _CannedTransport(Exchanged(0, GOOD, ""))
     for changes in ({"ssh_alias": None}, {"placeholders": ("ssh_alias",)}, {"placeholders": ("home",), "local": True}):
         config, device = _target("/home/bot", "bot", **changes)
         receipt = proof.measure(shell, config, req, "claude", "claude-b", device, 1000.0, current_user=lambda: "bot")

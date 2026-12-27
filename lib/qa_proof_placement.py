@@ -466,7 +466,6 @@ def _build_ssh_script(
 
 
 def _parse_ssh_output(stdout: bytes, expected_user: str, count: int) -> list[int] | None:
-    """Each probe's exit code in order, or None unless stdout holds exactly one whole frame from expected_user."""
     lines = [line.removesuffix(b"\r") for line in stdout.split(b"\n")]
     begin, end = _BEGIN.encode(), _END.encode()
     if lines.count(begin) != 1 or lines.count(end) != 1:
@@ -541,7 +540,8 @@ def measure(
 ) -> Receipt:
     """Run requirement's probes as account on device and return the receipt, which the caller stores.
 
-    A capability is UNVERIFIED unless its probe ran to an exit as the device's login for harness.
+    A capability is MEASURED only when its probe exited 0 as the device's login for harness, UNAVAILABLE
+    when the probe failed or could not be executed, and UNVERIFIED when nothing conclusive was seen.
     timeout bounds the whole exchange over ssh, and each probe when the device is local.
     """
     if not isinstance(requirement, Requirement):
