@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+import os
+import pwd
 import sqlite3
+import subprocess
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
 from lib import qa_proof_placement as proof
 from lib.machines_yml import Account, Device, MachinesConfig
 from lib.qa_capabilities import MEASURED, UNAVAILABLE, UNVERIFIED
+from lib.remote import SSH_UNREACHABLE, Exchanged
 
 
 def _config(
@@ -254,3 +260,229 @@ def test_assess_refuses_stale_future_dated_and_changed_probe() -> None:
     assert proof.assess(req, unavailable, **target) == proof.Verdict(
         False, missing=("browser", "docker"), reason="capability unavailable"
     )
+
+
+ME = pwd.getpwuid(os.geteuid()).pw_name
+
+
+class _LoginShell:
+    """Stands in for ssh: runs the remote script here, in a login shell whose home is `home`."""
+
+    def __init__(self, home: Path) -> None:
+        self.home = home
+        self.calls: list[list[str]] = []
+
+    def run(self, argv: Sequence[str], *, timeout: float) -> int:
+        raise AssertionError("measure must use exchange")
+
+    def exchange(self, argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        self.calls.append(list(argv))
+        done = subprocess.run(
+            ["bash", "-c", argv[-1]],
+            env={"HOME": str(self.home), "PATH": os.environ["PATH"]},
+            input=input,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+        return Exchanged(done.returncode, done.stdout, done.stderr.decode())
+
+
+class _Canned(_LoginShell):
+    def __init__(self, reply: Exchanged) -> None:
+        super().__init__(Path("/"))
+        self.reply = reply
+
+    def exchange(self, argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        self.calls.append(list(argv))
+        return self.reply
+
+
+def _target(home: Path | str, login: str = ME, **changes: object) -> tuple[MachinesConfig, Device]:
+    _, device = _config(ssh_user=login, home=str(home))
+    device = replace(device, harnesses={"claude": "claude-bot", "gemini": "gemini-bot"}, **changes)
+    accounts = tuple(Account(f"{name}-b", name, signed_in_on=("mac",)) for name in ("claude", "gemini"))
+    return MachinesConfig(devices=(device,), accounts=accounts), device
+
+
+def _requirement(probes: Mapping[str, tuple[str, ...]] | None = None) -> proof.Requirement:
+    return proof.Requirement("owner/repo", "build", probes or _probes(), 300.0, "max", 100.0)
+
+
+def _recording_probes(seen: Path) -> dict[str, tuple[str, ...]]:
+    names = "HOME CLAUDE_CONFIG_DIR ANTHROPIC_API_KEY GEMINI_API_KEY GEMINI_CLI_HOME"
+    record = f'echo s3cret; echo s3cret >&2; for n in {names}; do echo "$n=${{!n-unset}}"; done > "$1"'
+    return {"it's a browser": ("bash", "-c", record, "x", str(seen)), "docker": ("bash", "-c", "echo s3cret; exit 7")}
+
+
+UNPROVEN = {name: proof.CapabilityResult(UNVERIFIED) for name in _probes()}
+
+
+def test_measure_runs_as_the_account_and_rejects_another_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tokens = {"ANTHROPIC_API_KEY": "s3cret", "GEMINI_API_KEY": "s3cret", "GEMINI_CLI_HOME": "/elsewhere"}
+    (tmp_path / ".bash_profile").write_text(
+        "echo profile noise\n" + "".join(f"export {name}={value}\n" for name, value in tokens.items())
+    )
+    for name, value in tokens.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    seen = tmp_path / "seen"
+    req = _requirement(_recording_probes(seen))
+    measured = {"it's a browser": proof.CapabilityResult(MEASURED, 0), "docker": proof.CapabilityResult(UNAVAILABLE, 7)}
+    claude_home, gemini_home = (f"{tmp_path}/.factory-accounts/{name}-b" for name in ("claude", "gemini"))
+    expected = {
+        ("claude", "claude-b"): {"CLAUDE_CONFIG_DIR": claude_home, "ANTHROPIC_API_KEY": "unset", "HOME": str(tmp_path)},
+        ("gemini", "gemini-b"): {"HOME": gemini_home, "GEMINI_API_KEY": "unset", "GEMINI_CLI_HOME": "unset"},
+        ("claude", "claude-default"): {"CLAUDE_CONFIG_DIR": "unset", "HOME": str(tmp_path)},
+    }
+
+    for route in ("ssh", "local"):
+        changes = {"local": True, "ssh_alias": None} if route == "local" else {}
+        for (harness, account), environment in expected.items():
+            shell = _LoginShell(tmp_path)
+            config, device = _target(tmp_path, **changes)
+            receipt = proof.measure(shell, config, req, harness, account, device, 1000.0)
+            digest = proof.environment_digest(config, device, harness, account)
+            assert receipt == proof.Receipt(
+                "owner/repo", harness, account, "mac", digest, req.probe_digest, measured, 1000.0
+            )
+            assert "s3cret" not in repr(receipt)
+            recorded = dict(line.split("=", 1) for line in seen.read_text().splitlines())
+            assert environment.items() <= recorded.items(), (route, account)
+            seen.unlink()
+            if route == "local":
+                assert shell.calls == []
+            else:
+                [argv] = shell.calls
+                assert argv[argv.index("-l") + 1 : -1] == [ME, "--", f"factory-{harness}-bot"]
+
+            config, device = _target(tmp_path, "someone-else", **changes)
+            refused = proof.measure(shell, config, req, harness, account, device, 1000.0)
+            assert set(refused.capabilities.values()) == {proof.CapabilityResult(UNVERIFIED)}
+            assert not seen.exists()
+
+    config, device = _target(tmp_path)
+    passing = _requirement({"browser": ("true",)})
+    receipt = proof.measure(_LoginShell(tmp_path), config, passing, "claude", "claude-b", device, 1000.0)
+    for account, verdict in (
+        ("claude-b", proof.Verdict(True)),
+        ("claude-default", proof.Verdict(False, reason="wrong account")),
+    ):
+        environment = proof.environment_digest(config, device, "claude", account)
+        assert verdict == proof.assess(
+            passing, receipt, harness="claude", account=account, device="mac", environment=environment, now=1000.0
+        )
+
+
+def test_measure_treats_awkward_probe_words_as_a_program_name(tmp_path: Path) -> None:
+    config, device = _target(tmp_path)
+    req = _requirement({word: (word,) for word in ("A=b", "then", "it's", "true; true")})
+    receipt = proof.measure(_LoginShell(tmp_path), config, req, "claude", "claude-b", device, 1000.0)
+    assert receipt.capabilities == dict.fromkeys(req.probes, proof.CapabilityResult(UNAVAILABLE, 127))
+
+
+def test_measure_refuses_when_the_profile_pins_a_token(tmp_path: Path) -> None:
+    (tmp_path / ".bash_profile").write_text("readonly ANTHROPIC_API_KEY=other\n")
+    config, device = _target(tmp_path)
+    seen = tmp_path / "seen"
+    req = _requirement({"browser": ("touch", str(seen)), "docker": ("true",)})
+    receipt = proof.measure(_LoginShell(tmp_path), config, req, "claude", "claude-b", device, 1000.0)
+    assert receipt.capabilities == UNPROVEN
+    assert not seen.exists()
+
+
+GOOD = b"noise\nORCH-PROOF-BEGIN\nORCH-PROOF-USER bot\nORCH-PROOF-CAP 0 0\nORCH-PROOF-CAP 1 0\nORCH-PROOF-END\n"
+
+
+def test_measure_reads_only_a_whole_frame_from_the_right_user() -> None:
+    config, device = _target("/home/bot", "bot")
+
+    def capabilities(reply: Exchanged) -> Mapping[str, proof.CapabilityResult]:
+        return proof.measure(
+            _Canned(reply), config, _requirement(), "claude", "claude-b", device, 1000.0
+        ).capabilities
+
+    both = dict.fromkeys(_probes(), proof.CapabilityResult(MEASURED, 0))
+    assert capabilities(Exchanged(0, GOOD, "")) == both
+    assert capabilities(Exchanged(0, GOOD.replace(b"\n", b"\r\n"), "")) == both
+    for label, reply in {
+        "timed out": Exchanged(0, GOOD, "", timed_out=True),
+        "unreachable": Exchanged(SSH_UNREACHABLE, GOOD, ""),
+        "isolation failed": Exchanged(125, GOOD, ""),
+        "empty": Exchanged(0, b"", ""),
+        "other user": Exchanged(0, GOOD.replace(b"USER bot", b"USER other"), ""),
+        "user prefix": Exchanged(0, GOOD.replace(b"USER bot", b"USER bot2"), ""),
+        "no user": Exchanged(0, GOOD.replace(b"ORCH-PROOF-USER bot\n", b""), ""),
+        "two users": Exchanged(0, GOOD.replace(b"USER bot\n", b"USER bot\nORCH-PROOF-USER bot\n"), ""),
+        "no begin": Exchanged(0, GOOD.replace(b"ORCH-PROOF-BEGIN\n", b""), ""),
+        "no end": Exchanged(0, GOOD.replace(b"ORCH-PROOF-END\n", b""), ""),
+        "two frames": Exchanged(0, GOOD + GOOD, ""),
+        "end first": Exchanged(0, b"ORCH-PROOF-END\n" + GOOD.replace(b"ORCH-PROOF-END\n", b""), ""),
+        "missing result": Exchanged(0, GOOD.replace(b"ORCH-PROOF-CAP 1 0\n", b""), ""),
+        "repeated result": Exchanged(0, GOOD.replace(b"CAP 1 0", b"CAP 0 0"), ""),
+        "extra result": Exchanged(0, GOOD.replace(b"CAP 1 0\n", b"CAP 1 0\nORCH-PROOF-CAP 2 0\n"), ""),
+        "bad code": Exchanged(0, GOOD.replace(b"CAP 1 0", b"CAP 1 x"), ""),
+        "stray line": Exchanged(0, GOOD.replace(b"ORCH-PROOF-END", b"stray\nORCH-PROOF-END"), ""),
+    }.items():
+        assert capabilities(reply) == UNPROVEN, label
+
+
+def test_measure_without_a_usable_route_or_input_runs_nothing() -> None:
+    req = _requirement()
+    shell = _Canned(Exchanged(0, GOOD, ""))
+    for changes in ({"ssh_alias": None}, {"placeholders": ("ssh_alias",)}, {"placeholders": ("home",), "local": True}):
+        config, device = _target("/home/bot", "bot", **changes)
+        receipt = proof.measure(shell, config, req, "claude", "claude-b", device, 1000.0, current_user=lambda: "bot")
+        assert receipt.capabilities == UNPROVEN
+    config, device = _target("/home/bot", "bot")
+    for bad in (True, 0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            proof.measure(shell, config, req, "claude", "claude-b", device, 1000.0, timeout=bad)
+    with pytest.raises(ValueError):
+        proof.measure(shell, config, req, "claude", "claude-b", device, float("nan"))
+    with pytest.raises(ValueError):
+        proof.measure(shell, config, req, "claude", "claude-missing", device, 1000.0)
+    with pytest.raises(TypeError):
+        proof.measure(shell, config, _probes(), "claude", "claude-b", device, 1000.0)
+    assert shell.calls == []
+    with pytest.raises(TypeError):
+        proof.measure(None, config, req, "claude", "claude-b", device, 1000.0)
+
+
+def test_measure_maps_local_failures_and_an_unknown_user() -> None:
+    config, device = _target("/home/bot", "bot", local=True, ssh_alias=None)
+    ran: list[tuple[str, ...]] = []
+
+    def capabilities(outcome: int | Exception, user: str | Exception = "bot") -> set[proof.CapabilityResult]:
+        def local_run(argv: Sequence[str], env: Mapping[str, str], timeout: float) -> int:
+            ran.append(tuple(argv))
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        def current_user() -> str:
+            if isinstance(user, Exception):
+                raise user
+            return user
+
+        receipt = proof.measure(
+            None, config, _requirement(), "claude", "claude-b", device, 1000.0,
+            current_user=current_user, local_run=local_run,
+        )
+        return set(receipt.capabilities.values())
+
+    for unknown in ("other", "", KeyError("uid"), OSError()):
+        assert capabilities(0, unknown) == {proof.CapabilityResult(UNVERIFIED)}
+    assert ran == []
+    for outcome, result in (
+        (0, proof.CapabilityResult(MEASURED, 0)),
+        (3, proof.CapabilityResult(UNAVAILABLE, 3)),
+        (FileNotFoundError(), proof.CapabilityResult(UNAVAILABLE)),
+        (PermissionError(), proof.CapabilityResult(UNAVAILABLE)),
+        (subprocess.TimeoutExpired("x", 1), proof.CapabilityResult(UNVERIFIED)),
+        (OSError(), proof.CapabilityResult(UNVERIFIED)),
+    ):
+        assert capabilities(outcome) == {result}

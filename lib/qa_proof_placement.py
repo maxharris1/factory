@@ -3,15 +3,23 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import pwd
+import re
+import shlex
 import sqlite3
-from collections.abc import Mapping, Sequence
+import subprocess
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
+from lib.account_doctor import no_ssh_path, ssh_argv
+from lib.harness_env import account_environ, account_home_env, account_unset
 from lib.machines_yml import Device, MachinesConfig
 from lib.project_identity import normalize_repo
 from lib.qa_capabilities import MEASURED, UNAVAILABLE, UNVERIFIED
 from lib.queue import HARNESS_ACTIONS
+from lib.remote import PROBE_TIMEOUT_SECONDS, ByteTransport, _login
 from lib.schema import HARNESSES
 
 REQUIREMENTS_TABLE = "qa_proof_requirements"
@@ -29,6 +37,12 @@ REASON_DATED_IN_FUTURE = "dated in the future"
 REASON_STALE = "stale"
 REASON_CAPABILITY_UNAVAILABLE = "capability unavailable"
 REASON_CAPABILITY_UNVERIFIED = "capability unverified"
+
+_BEGIN = "ORCH-PROOF-BEGIN"
+_USER = "ORCH-PROOF-USER"
+_CAPABILITY = "ORCH-PROOF-CAP"
+_END = "ORCH-PROOF-END"
+_ISOLATION_FAILED = 125
 
 
 def _require_text(value: object, field: str) -> str:
@@ -395,3 +409,168 @@ def assess(
         reason = REASON_CAPABILITY_UNAVAILABLE if has_unavailable else REASON_CAPABILITY_UNVERIFIED
         return Verdict(False, missing=tuple(missing), reason=reason)
     return Verdict(True)
+
+
+def _effective_user() -> str:
+    return pwd.getpwuid(os.geteuid()).pw_name
+
+
+def _run_discarding_output(argv: Sequence[str], env: Mapping[str, str], timeout: float) -> int:
+    return subprocess.run(
+        list(argv),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=timeout,
+        check=False,
+    ).returncode
+
+
+def _exit_result(code: int) -> CapabilityResult:
+    return CapabilityResult(MEASURED if code == 0 else UNAVAILABLE, code)
+
+
+def _probe_words(argv: Sequence[str]) -> str:
+    """argv as shell words, the program always quoted: shlex.quote leaves `A=b` and `then` bare,
+    which bash reads as an assignment and a keyword."""
+    program = "'" + argv[0].replace("'", "'\"'\"'") + "'"
+    return " ".join((program, *map(shlex.quote, argv[1:])))
+
+
+def _build_ssh_script(
+    probes: Mapping[str, Sequence[str]], harness: str, account_home: str | None, expected_user: str
+) -> str:
+    steps: list[str] = []
+    if dropped := account_unset(harness, account_home):
+        steps.append(f"unset {' '.join(dropped)} || exit {_ISOLATION_FAILED};")
+    if bound := account_home_env(harness, account_home):
+        words = " ".join(f"{name}={shlex.quote(value)}" for name, value in sorted(bound.items()))
+        steps.append(f"export {words} || exit {_ISOLATION_FAILED};")
+    steps += [
+        f"code=0; ({_probe_words(argv)} </dev/null >/dev/null 2>&1) || code=$?; "
+        f"printf '{_CAPABILITY} %d %d\\n' {index} \"$code\";"
+        for index, argv in enumerate(probes.values())
+    ]
+    inner = " ".join((
+        "set +exvT; trap - DEBUG;",
+        f"printf '\\n%s\\n' {_BEGIN};",
+        "u=$(id -un 2>/dev/null) || u=;",
+        f"printf '{_USER} %s\\n' \"$u\";",
+        f'if [ "$u" = {shlex.quote(expected_user)} ]; then',
+        f"( {' '.join(steps)} ) || exit {_ISOLATION_FAILED};",
+        "fi;",
+        f"printf '%s\\n' {_END};",
+    ))
+    return _login(inner, "orch-qa-proof", ())
+
+
+def _parse_ssh_output(stdout: bytes, expected_user: str, count: int) -> list[int] | None:
+    """Each probe's exit code in order, or None unless stdout holds exactly one whole frame from expected_user."""
+    lines = [line.removesuffix(b"\r") for line in stdout.split(b"\n")]
+    begin, end = _BEGIN.encode(), _END.encode()
+    if lines.count(begin) != 1 or lines.count(end) != 1:
+        return None
+    frame = lines[lines.index(begin) + 1 : lines.index(end)]
+    if frame[:1] != [f"{_USER} {expected_user}".encode()] or len(frame) != count + 1:
+        return None
+    codes: list[int] = []
+    for index, line in enumerate(frame[1:]):
+        found = re.fullmatch(rb"%s %d ([0-9]{1,3})" % (_CAPABILITY.encode(), index), line)
+        if found is None:
+            return None
+        codes.append(int(found[1]))
+    return codes
+
+
+def _measure_ssh(
+    transport: ByteTransport,
+    device: Device,
+    probes: Mapping[str, Sequence[str]],
+    harness: str,
+    account_home: str | None,
+    expected_user: str,
+    timeout: float,
+) -> dict[str, CapabilityResult]:
+    script = _build_ssh_script(probes, harness, account_home, expected_user)
+    exchanged = transport.exchange(ssh_argv(device, harness, script), timeout=timeout)
+    if exchanged.timed_out or exchanged.code != 0:
+        return {}
+    codes = _parse_ssh_output(exchanged.stdout, expected_user, len(probes))
+    return {} if codes is None else dict(zip(probes, map(_exit_result, codes), strict=True))
+
+
+def _measure_local(
+    probes: Mapping[str, Sequence[str]],
+    harness: str,
+    account_home: str | None,
+    expected_user: str,
+    timeout: float,
+    current_user: Callable[[], str],
+    local_run: Callable[[Sequence[str], Mapping[str, str], float], int],
+) -> dict[str, CapabilityResult]:
+    try:
+        if current_user() != expected_user:
+            return {}
+    except (KeyError, OSError):
+        return {}
+    env = account_environ(os.environ, harness, account_home)
+    results: dict[str, CapabilityResult] = {}
+    for name, argv in probes.items():
+        try:
+            results[name] = _exit_result(local_run(argv, dict(env), timeout))
+        except (FileNotFoundError, PermissionError):
+            results[name] = CapabilityResult(UNAVAILABLE)
+        except (subprocess.TimeoutExpired, OSError):
+            results[name] = CapabilityResult(UNVERIFIED)
+    return results
+
+
+def measure(
+    transport: ByteTransport | None,
+    config: MachinesConfig,
+    requirement: Requirement,
+    harness: str,
+    account: str,
+    device: Device,
+    now: float,
+    *,
+    timeout: float = PROBE_TIMEOUT_SECONDS,
+    current_user: Callable[[], str] | None = None,
+    local_run: Callable[[Sequence[str], Mapping[str, str], float], int] | None = None,
+) -> Receipt:
+    """Run requirement's probes as account on device and return the receipt, which the caller stores.
+
+    A capability is UNVERIFIED unless its probe ran to an exit as the device's login for harness.
+    timeout bounds the whole exchange over ssh, and each probe when the device is local.
+    """
+    if not isinstance(requirement, Requirement):
+        raise TypeError("requirement must be a Requirement")
+    observed_at = _require_finite_float(now, "now")
+    limit = _require_finite_float(timeout, "timeout", positive=True)
+    digest = environment_digest(config, device, harness, account)
+    account_home = config.account_home(device.name, harness, account)
+    expected_user = device.login_for(harness)
+    probes = requirement.probes
+    results: dict[str, CapabilityResult] = {}
+    if device.placeholder or not expected_user or not expected_user.strip():
+        pass
+    elif device.local and device.ssh_alias_for(harness) is None:
+        results = _measure_local(
+            probes, harness, account_home, expected_user, limit,
+            current_user or _effective_user, local_run or _run_discarding_output,
+        )
+    elif no_ssh_path(device, harness) is None:
+        if transport is None:
+            raise TypeError("measuring over ssh needs a transport")
+        results = _measure_ssh(transport, device, probes, harness, account_home, expected_user, limit)
+    return Receipt(
+        repo=requirement.repo,
+        harness=harness,
+        account=account,
+        device=device.name,
+        environment_digest=digest,
+        probe_digest=requirement.probe_digest,
+        capabilities={name: results.get(name, CapabilityResult(UNVERIFIED)) for name in probes},
+        observed_at=observed_at,
+    )
