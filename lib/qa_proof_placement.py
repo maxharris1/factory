@@ -26,6 +26,7 @@ from lib.schema import HARNESSES
 
 UNQUALIFIED = "qa-proof-unqualified"
 CAPABILITY_UNQUALIFIED = "capability-unqualified"
+ATTEMPT_UNCONFIRMED = "attempt-unconfirmed"
 HOST_CAPABILITY_PROBES: Mapping[str, tuple[str, ...]] = MappingProxyType({"docker": ("docker", "info")})
 JOB_CAPABILITIES = "required_capabilities"
 PROBE_WORKERS = 16
@@ -48,6 +49,7 @@ REASON_STALE = "stale"
 REASON_CAPABILITY_UNAVAILABLE = "capability unavailable"
 REASON_CAPABILITY_UNVERIFIED = "capability unverified"
 
+_UNCONFIRMED = "attempt unconfirmed:"
 _BEGIN = "ORCH-PROOF-BEGIN"
 _USER = "ORCH-PROOF-USER"
 _CAPABILITY = "ORCH-PROOF-CAP"
@@ -436,19 +438,44 @@ def claim_requirements(connection: sqlite3.Connection) -> dict[tuple[str, str], 
             requirements[key] = _requirement_from_row(row)
         except (TypeError, ValueError):
             requirements[key] = None
-    if _table_exists(connection, "needs_attention"):
-        connection.execute(
-            f"""
-            DELETE FROM needs_attention WHERE reason = ? AND NOT EXISTS (
-                SELECT 1 FROM jobs AS j JOIN {REQUIREMENTS_TABLE} AS r
-                  ON r.repo = lower(j.repo) AND r.action = j.action
-                WHERE j.state = 'queued' AND r.repo = needs_attention.repo
-                  AND j.ticket_id = needs_attention.ticket_id
-            )
-            """,
-            (UNQUALIFIED,),
-        )
+    prune_holds(connection)
     return requirements
+
+
+def _retry_held_at_any_head(connection: sqlite3.Connection) -> str:
+    """A merge-only retry can wait on an attempt at the PR's new head, not the failed job's."""
+    if not _table_exists(connection, REQUIREMENTS_TABLE) or not _table_exists(connection, ATTEMPTS_TABLE):
+        return "0"
+    return f"""(
+        needs_attention.detail LIKE '{_UNCONFIRMED}%' AND EXISTS (
+            SELECT 1 FROM jobs AS j
+            JOIN {REQUIREMENTS_TABLE} AS r ON r.repo = lower(j.repo) AND r.action = j.action
+            JOIN {ATTEMPTS_TABLE} AS attempt
+              ON attempt.repo = r.repo AND attempt.action = r.action
+             AND attempt.ticket_id IS j.ticket_id AND attempt.source_comment_id IS j.source_comment_id
+            WHERE j.state = 'failed' AND j.failure_handled = 0 AND attempt.state = 'submitted'
+              AND r.repo = needs_attention.repo AND j.ticket_id = needs_attention.ticket_id
+        )
+    )"""
+
+
+def prune_holds(connection: sqlite3.Connection, *, besides: str | None = None) -> None:
+    """Drop each qualification flag that no queued job or held retry needs.
+
+    `besides` is a job just queued: its next claim raises any flag it needs."""
+    if not _table_exists(connection, REQUIREMENTS_TABLE) or not _table_exists(connection, "needs_attention"):
+        return
+    connection.execute(
+        f"""
+        DELETE FROM needs_attention WHERE reason = ? AND NOT {_retry_held_at_any_head(connection)} AND NOT EXISTS (
+            SELECT 1 FROM jobs AS j JOIN {REQUIREMENTS_TABLE} AS r
+              ON r.repo = lower(j.repo) AND r.action = j.action
+            WHERE j.state = 'queued' AND r.repo = needs_attention.repo
+              AND j.ticket_id = needs_attention.ticket_id AND j.id IS NOT ?
+        )
+        """,
+        (UNQUALIFIED, besides),
+    )
 
 
 def _assess_pair(
@@ -594,7 +621,10 @@ def hold(
     )
     if detail is None:
         return
-    key = (job.repo.lower(), job.ticket_id, reason)
+    _raise_flag(connection, (job.repo.lower(), job.ticket_id, reason), detail, now)
+
+
+def _raise_flag(connection: sqlite3.Connection, key: attention.Key, detail: str, now: float) -> None:
     if _table_exists(connection, "needs_attention"):
         current = connection.execute(
             "SELECT detail FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?", key
@@ -606,7 +636,11 @@ def hold(
 
 def clear_hold(connection: sqlite3.Connection, job: Candidate, reason: str = UNQUALIFIED) -> None:
     if _table_exists(connection, "needs_attention"):
-        attention.clear_flag(connection, (job.repo, job.ticket_id, reason))
+        connection.execute(
+            "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ? "
+            f"AND NOT {_retry_held_at_any_head(connection)}",
+            (job.repo.lower(), job.ticket_id, reason),
+        )
 
 
 def no_qualification_hold(connection: sqlite3.Connection) -> str:
@@ -643,27 +677,46 @@ def no_submitted_attempt_for_job(connection: sqlite3.Connection) -> str:
 
 
 def open_submission(connection: sqlite3.Connection, job_id: str) -> sqlite3.Row | None:
-    if not _table_exists(connection, ATTEMPTS_TABLE):
+    job = connection.execute(
+        "SELECT repo, action, ticket_id, source_comment_id, head FROM jobs WHERE id = ?", (job_id,)
+    ).fetchone()
+    return None if job is None else open_submission_for_scope(connection, *job)
+
+
+def open_submission_for_scope(
+    connection: sqlite3.Connection,
+    repo: str,
+    action: str,
+    ticket_id: str,
+    source_comment_id: str | None,
+    head: str | None,
+) -> sqlite3.Row | None:
+    if not _table_exists(connection, REQUIREMENTS_TABLE) or not _table_exists(connection, ATTEMPTS_TABLE):
         return None
     return connection.execute(
         f"""
-        SELECT attempt.* FROM jobs AS j
-        JOIN {REQUIREMENTS_TABLE} AS r ON r.repo = lower(j.repo) AND r.action = j.action
-        JOIN {ATTEMPTS_TABLE} AS attempt
-          ON attempt.repo = r.repo AND attempt.action = r.action
-         AND attempt.ticket_id IS j.ticket_id AND attempt.source_comment_id IS j.source_comment_id
-         AND attempt.head IS j.head
-        WHERE j.id = ? AND attempt.state = 'submitted'
+        SELECT attempt.* FROM {REQUIREMENTS_TABLE} AS r
+        JOIN {ATTEMPTS_TABLE} AS attempt ON attempt.repo = r.repo AND attempt.action = r.action
+        WHERE r.repo = ? AND r.action = ? AND attempt.ticket_id IS ? AND attempt.source_comment_id IS ?
+          AND attempt.head IS ? AND attempt.state = 'submitted'
         ORDER BY attempt.id DESC LIMIT 1
         """,
-        (job_id,),
+        (repo.lower(), action, ticket_id, source_comment_id, head),
     ).fetchone()
+
+
+def flag_unconfirmed(
+    connection: sqlite3.Connection, repo: str, ticket_id: str, attempt: sqlite3.Row, now: float
+) -> str:
+    detail = unconfirmed_detail(attempt)
+    _raise_flag(connection, (repo.lower(), ticket_id, UNQUALIFIED), detail, now)
+    return detail
 
 
 def unconfirmed_detail(attempt: sqlite3.Row) -> str:
     pair = f"{attempt['harness']}/{attempt['account']} on {attempt['device']}"
     detail = (
-        f"attempt unconfirmed: job {attempt['job_id'][:8]} may still run as {pair[:200]}. "
+        f"{_UNCONFIRMED} job {attempt['job_id'][:8]} may still run as {pair[:200]}. "
         "Next owner: operator. Next step: confirm all affected workers are gone before withdrawing the requirement."
     )
     return " ".join(detail.split())[:attention.DETAIL_LIMIT]
@@ -772,14 +825,41 @@ def submit(
 def settle_released(connection: sqlite3.Connection, job_id: str, now: float) -> None:
     """Settle the job's current attempt, its worker confirmed gone."""
     attempt = _latest_attempt(connection, job_id)
-    if attempt is None:
+    if attempt is not None:
+        _settle_gone(connection, attempt["id"], now)
+
+
+def settle_orphan(
+    connection: sqlite3.Connection, job_id: str, *, device: str, harness: str, lost_at: float, now: float
+) -> None:
+    """Settle the attempt the job lost at lost_at, its worker confirmed gone.
+
+    The job may have been claimed again since, so a held slot's attempt is never the lost one."""
+    if not _table_exists(connection, ATTEMPTS_TABLE):
         return
+    lost = connection.execute(
+        f"""
+        SELECT id, device, harness FROM {ATTEMPTS_TABLE} AS attempt
+        WHERE job_id = ? AND claimed_at <= ? AND NOT (
+            EXISTS (SELECT 1 FROM {SLOTS_TABLE} AS slot WHERE slot.job_id = attempt.job_id)
+            AND id = (SELECT MAX(id) FROM {ATTEMPTS_TABLE} AS other WHERE other.job_id = attempt.job_id)
+        )
+        ORDER BY id DESC LIMIT 1
+        """,
+        (job_id, lost_at),
+    ).fetchone()
+    if lost is not None and (lost["device"], lost["harness"]) == (device, harness):
+        _settle_gone(connection, lost["id"], now)
+
+
+def _settle_gone(connection: sqlite3.Connection, attempt_id: int, now: float) -> None:
     connection.execute(
         f"UPDATE {ATTEMPTS_TABLE} SET settled_at = ?, "
         "state = CASE state WHEN 'claimed' THEN 'refused' ELSE 'ended' END "
         "WHERE id = ? AND state IN ('claimed', 'submitted')",
-        (now, attempt["id"]),
+        (now, attempt_id),
     )
+    prune_holds(connection)
 
 
 def settle_unstarted(connection: sqlite3.Connection, now: float) -> None:
