@@ -27,7 +27,9 @@ import hashlib
 import json
 import os
 import subprocess
-from collections.abc import Mapping
+import tempfile
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 
 import yaml
@@ -149,20 +151,41 @@ def describe(path: Path) -> str | None:
     return f"overlay {overlay_path(path).name} sets: {', '.join(keys) if keys else 'nothing'}"
 
 
-def digest(path: Path) -> str | None:
-    """sha256 of the effective config (the base with its overlay merged), or None
-    when it cannot be read."""
+def effective(path: Path) -> dict | None:
+    """The base with its overlay merged, before validation, or None when it
+    cannot be read."""
     try:
         data = load_yaml(Path(path).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, yaml.YAMLError):
         return None
     if not isinstance(data, dict):
         return None
-    merged = apply_overlay(path, data)[0]
-    if merged is None:
-        return None
-    text = json.dumps(merged, sort_keys=True, separators=(",", ":"), default=str)
+    return apply_overlay(path, data)[0]
+
+
+@contextmanager
+def trial(path: Path, text: str) -> Iterator[Path]:
+    """A scratch copy of base file `path` with `text` as its overlay, to be
+    loaded and checked before the real overlay is replaced."""
+    with tempfile.TemporaryDirectory() as scratch:
+        copy = Path(scratch) / Path(path).name
+        copy.write_bytes(Path(path).read_bytes())
+        overlay_path(copy).write_bytes(text.encode("utf-8"))
+        yield copy
+
+
+def digest_of(data: dict) -> str:
+    try:
+        text = json.dumps(data, sort_keys=True, separators=(",", ":"), default=str)
+    except TypeError:  # keys of several types, which every loader refuses
+        text = repr(data)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def digest(path: Path) -> str | None:
+    """sha256 of the effective config, or None when it cannot be read."""
+    data = effective(path)
+    return None if data is None else digest_of(data)
 
 
 def uncommitted_edits(path: Path) -> Finding | None:

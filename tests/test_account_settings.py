@@ -15,6 +15,8 @@ from lib.settings_apply import Applier, LocalSpool, run_pass
 from tests.pool_helpers import poller_adopts
 from tests.test_settings_apply import ALL, NOW, OWNER, Runner, changed_lines, holding
 
+pytestmark = pytest.mark.usefixtures("local_overlay")
+
 MACHINES = """\
 # machines.yml schema v1. Hand-edited; comments stay.
 orch_host: box
@@ -53,8 +55,10 @@ accounts:
 
 class Box:
     def __init__(self, tmp_path: Path, *, codes: list[int] | None = None, claims=None):
-        self.machines = tmp_path / "checkout" / "machines.yml"
-        self.machines.parent.mkdir()
+        self.base = tmp_path / "checkout" / "machines.yml"
+        self.base.parent.mkdir()
+        self.base.write_text("{}\n", encoding="utf-8")
+        self.machines = self.base.with_name("machines.local.yml")
         self.machines.write_text(MACHINES, encoding="utf-8")
         self.original = self.machines.read_bytes()
         self.state = tmp_path / "state"
@@ -65,7 +69,7 @@ class Box:
         self.spool.chmod(0o755)
         self.runner = Runner(codes)
         self.applier = Applier(
-            machines=self.machines, state_dir=self.state, deploy=self.deploy,
+            machines=self.base, state_dir=self.state, deploy=self.deploy,
             approver="maxharris1", environ={}, restart=ALL[:3],
             pending=("waiter-cursor-bot",), claims=claims or holding({}),
             run=self.runner, clock=lambda: NOW,
@@ -94,7 +98,7 @@ class Box:
         return [json.loads(line) for line in path.read_text().splitlines()]
 
     def backups(self) -> list[Path]:
-        return sorted(self.machines.parent.glob("machines.yml.bak-settings-*"))
+        return sorted(self.machines.parent.glob("machines.local.yml.bak-settings-*"))
 
     def unchanged(self) -> None:
         assert self.machines.read_bytes() == self.original, "machines.yml is byte-identical"
@@ -190,7 +194,7 @@ def _audit_result(box: Box, db: Path) -> str:
     connection = sqlite3.connect(db)
     try:
         connection.execute("BEGIN IMMEDIATE")
-        live, _ = live_settings.adopted(connection, box.machines)
+        live, _ = live_settings.adopted(connection, box.base)
         for harness in ("claude", "codex", "cursor"):
             live_settings.record_seen(connection, harness, live.adopted)
         connection.commit()
@@ -211,7 +215,7 @@ def test_an_adopted_account_edit_reads_applied_on_the_dashboard(
 ) -> None:
     db = tmp_path / "orch.db"
     box = Box(tmp_path, claims=settings_apply.claim_lock(db))
-    poller_adopts(SQLiteJobQueue(db, clock=lambda: 100.0), box.machines)
+    poller_adopts(SQLiteJobQueue(db, clock=lambda: 100.0), box.base)
     box.request(**request_args)
     (entry,) = box.run()
     assert entry.result == "pending", entry
@@ -223,7 +227,7 @@ def test_an_account_edit_recorded_applied_stays_applied_once_adopted(tmp_path: P
     db = tmp_path / "orch.db"
     box = Box(tmp_path, claims=settings_apply.claim_lock(db))
     box.applier = replace(box.applier, pending=())
-    poller_adopts(SQLiteJobQueue(db, clock=lambda: 100.0), box.machines)
+    poller_adopts(SQLiteJobQueue(db, clock=lambda: 100.0), box.base)
     box.request(value=1)
     (entry,) = box.run()
     assert entry.result == "applied", entry
@@ -234,7 +238,7 @@ def test_an_account_edit_recorded_applied_stays_applied_once_adopted(tmp_path: P
 def test_an_account_edit_the_poller_has_not_adopted_reads_pending(tmp_path: Path) -> None:
     db = tmp_path / "orch.db"
     box = Box(tmp_path, claims=settings_apply.claim_lock(db))
-    poller_adopts(SQLiteJobQueue(db, clock=lambda: 100.0), box.machines)
+    poller_adopts(SQLiteJobQueue(db, clock=lambda: 100.0), box.base)
     box.request(value=1)
     box.run()
     connection = sqlite3.connect(db)
@@ -251,7 +255,7 @@ def test_a_pause_reaches_the_live_row_under_the_claim_lock(tmp_path: Path) -> No
     db = tmp_path / "orch.db"
     queue = SQLiteJobQueue(db, clock=lambda: 100.0)
     box = Box(tmp_path, claims=settings_apply.claim_lock(db))
-    poller_adopts(queue, box.machines)
+    poller_adopts(queue, box.base)
     box.request(field="paused", expect=False, value=True)
 
     (entry,) = box.run()
@@ -336,27 +340,53 @@ def test_a_declared_default_account_is_still_read_only(tmp_path: Path) -> None:
     box.unchanged()
 
 
-def test_a_key_machines_local_yml_sets_edits_local_overlay(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY", raising=False)
+def test_a_key_machines_local_yml_sets_edits_local_overlay(tmp_path: Path) -> None:
     box = Box(tmp_path)
-    local = box.machines.parent / "machines.local.yml"
+    box.base.write_text(MACHINES, encoding="utf-8")
+    local = box.machines
     local.write_text("accounts:\n  - id: work\n    max_jobs: 3\n", encoding="utf-8")
     box.request(expect=3, value=4)
 
     (entry,) = box.run()
 
     assert (entry.result, entry.error) == ("pending", None)
-    assert "max_jobs: 4" in local.read_text(encoding="utf-8")
-    assert box.machines.read_bytes() == box.original
+    assert local.read_text(encoding="utf-8") == "accounts:\n  - id: work\n    max_jobs: 4\n"
+    assert box.base.read_text(encoding="utf-8") == MACHINES
 
 
-def test_a_key_the_overlay_leaves_alone_still_applies(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY", raising=False)
+def test_a_key_the_overlay_leaves_alone_still_applies(tmp_path: Path) -> None:
     box = Box(tmp_path)
-    (box.machines.parent / "machines.local.yml").write_text(
+    box.base.write_text(MACHINES, encoding="utf-8")
+    box.machines.write_text(
         "accounts:\n  - id: work\n    max_jobs: 3\n", encoding="utf-8")
     box.request(field="paused", expect=False, value=True)
     assert box.run()[0].result == "pending"
+
+
+@pytest.mark.parametrize(("base", "field", "expect", "value", "line"), [
+    (MACHINES, "max_jobs", 2, 4, "max_jobs: 4"),
+    (MACHINES, "paused", False, True, "paused: true"),
+    (MACHINES.replace("  - id: work\n", "  - id: work\n    paused: true\n"), "paused", True, False,
+     "paused: false"),
+])
+@pytest.mark.parametrize("before", ["# mine\n", "accounts:\n  - id: work\n    signed_in_on: [box, pc]\n"])
+def test_an_account_the_base_file_declares_is_changed_in_the_overlay(
+    tmp_path: Path, before: str, base: str, field: str, expect: object, value: object, line: str
+) -> None:
+    box = Box(tmp_path)
+    box.base.write_text(base, encoding="utf-8")
+    box.machines.write_text(before, encoding="utf-8")
+    old, _ = load_machines_yml(box.base)
+    box.request(field=field, expect=expect, value=value)
+
+    (entry,) = box.run()
+
+    assert (entry.result, entry.error) == ("pending", None)
+    assert box.base.read_text(encoding="utf-8") == base, "the base file is never written"
+    text = box.machines.read_text(encoding="utf-8")
+    assert text.count("id: work") == 1 and f"    {line}\n" in text
+    new, _ = load_machines_yml(box.base)
+    assert getattr(new.account("work"), field) == value and new.devices == old.devices
 
 
 def test_an_edit_whose_parse_changes_more_than_the_field_is_refused(

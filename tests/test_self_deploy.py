@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from lib import (
-    attention, config_move, config_overlay, device_sync, heal, pstack_pin, self_deploy, skill_preflight,
+    attention, config_home, config_move, config_overlay, device_sync, heal, pstack_pin, self_deploy, skill_preflight,
 )
 from lib.dashboard import collect_snapshot
 from lib.load import load_yaml
@@ -193,6 +193,35 @@ def test_a_local_edit_is_reapplied_over_an_upstream_change(repo: Repo) -> None:
     backups = list((repo.state / "self-deploy").iterdir())
     assert len(backups) == 1
     assert (backups[0] / "files/machines.yml").read_text().startswith("line 1 slots: 4\n")
+
+
+def test_a_settings_edit_between_the_merge_and_the_write_is_refused(repo: Repo, monkeypatch) -> None:
+    write(repo.box, "machines.yml", MACHINES.replace("line 1\n", "line 1 slots: 4\n"))
+    write(repo.upstream, "machines.yml", MACHINES.replace("line 9\n", "line 9 upstream\n"))
+    repo.commit("machines")
+    old, edited = repo.head(), MACHINES.replace("line 1\n", "line 1 slots: 5\n")
+    real = config_move.settings_lock
+
+    def held_by_an_editor_first(folder, *args):
+        write(repo.box, "machines.yml", edited)
+        return real(folder, *args)
+
+    monkeypatch.setattr(config_move, "settings_lock", held_by_an_editor_first)
+    outcome, _, _ = run(repo)
+    assert (outcome.kind, outcome.detail) == ("refused", "a settings file was edited during the pass")
+    assert repo.head() == old and (repo.box / "machines.yml").read_text() == edited
+
+
+def test_a_held_settings_lock_refuses_the_pass_after_its_bound(repo: Repo, monkeypatch) -> None:
+    write(repo.upstream, "lib/code.py", "VERSION = 2\n")
+    repo.commit("code")
+    old = repo.head()
+    monkeypatch.setattr(config_move, "LOCK_SECONDS", 0.2)
+    with config_move.settings_lock(config_home.folder(repo.box)):
+        outcome, _, _ = run(repo)
+    assert outcome.kind == "refused" and "held by another settings change" in outcome.detail
+    assert repo.head() == old
+    assert run(repo)[0].kind == "deployed"
 
 
 def test_overlay_files_are_untouched(repo: Repo) -> None:

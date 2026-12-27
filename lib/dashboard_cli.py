@@ -251,6 +251,7 @@ def _snapshot(
         job_states=job_states,
         poll_seconds=poll_seconds,
         orch=orch,
+        orch_path=config_home.orch_yml(args.orch, root=ROOT),
         publish_seconds=publish_seconds,
     )
     return write_snapshot_pages(_out(args), snapshot)
@@ -268,6 +269,7 @@ def collect(
     job_states: JobStateConfig | None = None,
     poll_seconds: int = POLL_SECONDS,
     orch: OrchConfig | None = None,
+    orch_path: Path | None = None,
     publish_seconds: float | None = None,
     cache: BuildCache | None = None,
 ) -> dict:
@@ -283,6 +285,7 @@ def collect(
         job_states=job_states,
         poll_seconds=poll_seconds,
         orch=orch,
+        orch_path=orch_path,
         publish_seconds=publish_seconds,
         waiters=waiter_argv(),
         cache=cache,

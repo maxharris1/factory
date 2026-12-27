@@ -100,6 +100,34 @@ TRUST_KEYS = (
 )
 _TOP_KEYS = {*TRUST_KEYS, TEMPLATE_KEY, "poll_seconds", "job_timeout", "projects", "job_states", "qa"}
 _QA_KEYS = {"max_cloud_lanes", "shares_usage_with"}
+
+
+@dataclass(frozen=True)
+class Editable:
+    label: str
+    allowed: range
+    default: int | None = None
+
+
+# Every field Mission Control may change (lib/orch_settings.py), and the only
+# list of them: each is a number only the poller acts on, so its restart puts
+# the change into effect. A field not here is refused.
+EDITABLE: Mapping[str, Editable] = MappingProxyType({
+    "poll_seconds": Editable("Seconds between polls", range(30, 61, 30)),
+    "job_timeout": Editable("Job time limit, minutes", range(5, 1441), DEFAULT_JOB_TIMEOUT_MINUTES),
+    "job_states.stale_minutes": Editable(
+        "Minutes until a silent job is stale", range(1, 1441), DEFAULT_STALE_MINUTES),
+    "job_states.release_claimed_minutes": Editable(
+        "Minutes until an unstarted job is requeued", range(1, 1441), DEFAULT_RELEASE_CLAIMED_MINUTES),
+    "job_states.unreachable_lost_minutes": Editable(
+        "Minutes until jobs on an unreachable machine are lost", range(1, 1441),
+        DEFAULT_UNREACHABLE_LOST_MINUTES),
+    "job_states.driver_wake_minutes": Editable(
+        "Minutes until the driver is woken again", range(1, 1441), DEFAULT_DRIVER_WAKE_MINUTES),
+})
+# The rest, sections whole: who is trusted, where code runs, keys and addresses.
+# qa is here because the QA worker reads it, which this restart does not reach.
+TERMINAL_ONLY = frozenset({*TRUST_KEYS, TEMPLATE_KEY, "projects", "qa"})
 DEFAULT_MAX_CLOUD_LANES = 10
 _GITHUB_APP_KEYS = {"enabled", "apps", "default_app"}
 _APP_KEYS = {"bot_login", "app_id", "installations", "private_key_file"}

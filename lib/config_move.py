@@ -39,6 +39,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Collection, Iterator
 from pathlib import Path
 
@@ -50,6 +51,8 @@ from lib.config_overlay import TEMPLATE_KEY, digest
 from lib.load import load_yaml
 
 LOCK = ".settings.lock"
+# Longer than any holder waits for orch.db (30 s).
+LOCK_SECONDS = 60
 REFLOG_DEPTH = 200
 GIT_TIMEOUT = 30
 STARTER = {ORCH: "config/orch.starter.yml", MACHINES: "config/machines.starter.yml"}
@@ -60,11 +63,26 @@ class MoveError(ValueError):
 
 
 @contextlib.contextmanager
-def settings_lock(folder: Path) -> Iterator[None]:
-    """Held by every program that writes a file in the settings folder."""
+def settings_lock(folder: Path, seconds: float | None = None) -> Iterator[None]:
+    """Held by every program that writes orch.yml, machines.yml or an overlay,
+    in the settings folder or still in the checkout; TimeoutError after `seconds` (LOCK_SECONDS).
+
+    Locks are taken in this order, each only by a holder of none after it:
+    self-deploy.lock, this one, the checkout's deploy_lock (lib/checkout_sha.py),
+    orch.db's BEGIN IMMEDIATE. Taking this one twice in one process waits for
+    itself, so nothing that takes it (deploy/install.sh does), and no service
+    restart, runs under it."""
     folder.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + (LOCK_SECONDS if seconds is None else seconds)
     with (folder / LOCK).open("a") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"{folder / LOCK} is held by another settings change") from None
+            time.sleep(0.05)
         yield
 
 

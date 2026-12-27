@@ -72,6 +72,7 @@ EXPECTED_PATHS = (
     "lib/harness_env.py",
     "lib/hold.py",
     "lib/hook_t8.py",
+    "lib/orch_settings.py",
     "lib/orch_yml.py",
     "lib/outbound.py",
     "lib/poll/source.py",
@@ -141,6 +142,7 @@ HELD = (
     "lib/pre_ready_ci.py",
     "lib/dispatch/detail.py",
     "lib/dispatch/types.py",
+    "lib/orch_settings.py",
     "lib/pre_ready.py",
     "tests/shard.py",
 )

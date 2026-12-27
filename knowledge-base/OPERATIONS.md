@@ -895,6 +895,25 @@ step for 30 minutes; `journalctl --user -u orch-poll` then shows the stack it hu
 ([beats](../lib/watchdog.py), [tests](../tests/test_watchdog.py)). A poller started by
 `deploy/poller-service.sh` has no such watchdog.
 
+## Change settings from Mission Control
+
+Mission Control writes only `orch.local.yml` and `machines.local.yml`, never the
+base files, wherever the settings live. Every writer holds
+[`config_move.settings_lock`](../lib/config_move.py), whose docstring gives the
+order of all the locks involved.
+
+The fields of `orch.yml` the page may change are the `EDITABLE` numbers in
+[orch_yml.py](../lib/orch_yml.py). A new key must be listed there or in
+`TERMINAL_ONLY`, which holds everything about trust, access and where code runs.
+Such a change reads `applied` only once a restarted poller reports the settings
+that were written; otherwise the [writer](../lib/orch_settings.py) puts the
+previous overlay back, unless someone has edited it since, and records `failed`.
+`changed` means the settings differ from the ones the page showed: reload and
+ask again. Remove an account that `machines.yml` itself declares in the
+terminal; an overlay cannot take it away. The
+[writer tests](../tests/test_orch_settings.py) cover conflicts, rollback,
+concurrent writers and a kill during the write.
+
 ## Refresh a live dashboard handler
 
 For explicitly authorized maintenance, a host administrator can run

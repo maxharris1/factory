@@ -29,6 +29,8 @@ from lib import (
     waiter,
 )
 
+pytestmark = pytest.mark.usefixtures("local_overlay")
+
 
 def test_ssh_mux_uses_tight_keepalive_and_skips_hot_path_probe_and_flock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

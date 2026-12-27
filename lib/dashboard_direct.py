@@ -458,7 +458,8 @@ class DirectSnapshot:
         self._due = self._clock() + self._ttl
 
     def _collect(self) -> dict:
-        loaded = load_config(self._orch or config_home.published(config_home.ORCH, self._db), PROG)
+        orch_path = self._orch or config_home.published(config_home.ORCH, self._db)
+        loaded = load_config(orch_path, PROG)
         if loaded is None:
             raise DashboardError("orch.yml did not load")
         config, job_states, poll_seconds, orch = loaded
@@ -478,5 +479,6 @@ class DirectSnapshot:
             job_states=job_states,
             poll_seconds=poll_seconds,
             orch=orch,
+            orch_path=orch_path,
             cache=self._cache,
         )

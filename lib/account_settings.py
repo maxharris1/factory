@@ -1,7 +1,7 @@
 """Account requests for `orch settings apply`.
 
 A spool body `{id, actor, requested_at, target: "account", op, account, ...}`
-changes one account in machines.yml through lib/settings_apply.py's lock,
+changes one account in machines.local.yml through lib/settings_apply.py's lock,
 backup, replace, restart and audit:
 
 * `set` with `field`, `expect`, `value` sets `max_jobs`, `paused` or
@@ -9,7 +9,8 @@ backup, replace, restart and audit:
   deletes the line, keeping its comment.
 * `add` with `harness`, `max_jobs`, `signed_in_on` appends a new account.
 * `remove` with `expect`, the account as shown, deletes a paused account's
-  block, keeping its comments as comment lines.
+  block, keeping its comments as comment lines. An account machines.yml itself
+  declares is refused: an overlay cannot take it away.
 
 No change may drop an account, or an account's device, that holds a running
 job, and a failed restart never restores a file that would.
@@ -29,10 +30,13 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar, NamedTuple
 
+import yaml
+
 from lib import account_requests
 from lib.account_requests import ADD_REFUSED, COMMON_KEYS
 from lib.device_pool import RunningPair
-from lib.load import is_strict_int
+from lib.config_overlay import entry_keys
+from lib.load import is_strict_int, load_yaml
 from lib.machines_yml import (
     ACCOUNT_ID,
     AUTH_MODES,
@@ -46,7 +50,6 @@ from lib.machines_yml import (
 )
 from lib.schema import HARNESSES
 from lib.settings_apply import (
-    _ITEM,
     REQUESTED_AT,
     SLOT_MAX_LIMIT,
     BadRequest,
@@ -61,6 +64,7 @@ from lib.settings_apply import (
     _render_flow_mapping,
     _set_key,
     _yaml_str,
+    add_item,
 )
 
 ADD_KEYS = ("harness", "max_jobs", "signed_in_on")
@@ -70,7 +74,7 @@ PAIR_OPS = frozenset({
     *account_requests.BROKER_OPS,
 })
 REQUEST_KEYS = {**account_requests.OPS, **account_requests.BROKER_OPS}
-_HEAD = re.compile(r"^accounts:(?P<empty>[ 	]*\[\])?(?P<rest>[ 	]*(?:#.*)?)$")
+
 
 def _is_max_jobs(value: object) -> bool:
     return is_strict_int(value) and 1 <= value <= SLOT_MAX_LIMIT
@@ -200,49 +204,47 @@ def edit_account_field(text: str, account: str, key: str, value: object) -> str 
     return _set_key(lines, block, after, key, value)
 
 
+def _base_entry(machines: Path, account: str) -> dict:
+    """The account as machines.yml itself declares it, its overlay left out."""
+    try:
+        data = load_yaml(machines.read_text(encoding="utf-8"))
+        return next(item for item in data["accounts"] if item["id"] == account)
+    except (OSError, ValueError, yaml.YAMLError, KeyError, TypeError, StopIteration):
+        return {}
+
+
+def _edit_overlay(text: str, machines: Path, account: str, key: str, value: object) -> str | None:
+    if account not in entry_keys(machines, "accounts"):
+        return add_item(text, "accounts", [f"id: {_yaml_str(account)}", f"{key}: {_render(value)}"])
+    if value is False and _base_entry(machines, account).get(key) is True:
+        lines = text.splitlines(keepends=True)
+        found = _item(lines, "accounts", "id", account)
+        return None if found is None else _set_key(lines, *found, key, value)
+    return edit_account_field(text, account, key, value)
+
+
 def _head(lines: Sequence[str]) -> int | None:
     return next((index for index, line in enumerate(lines)
                  if re.match(r"accounts:(\s|$)", line)), None)
 
 
 def add_account(text: str, account: Account) -> str | None:
-    lines = text.splitlines(keepends=True)
-    eol = "\r\n" if lines and lines[0].endswith("\r\n") else "\n"
-    if lines and not lines[-1].endswith("\n"):
-        lines[-1] += eol
-    top = _head(lines)
-    if top is None:
-        lines.append("accounts:" + eol)
-        top = len(lines) - 1
-    head = _HEAD.match(lines[top].rstrip("\r\n"))
-    if head is None:
-        return None
-    if head["empty"]:
-        lines[top] = "accounts:" + head["rest"] + eol
-    blocks = _blocks(lines, "accounts")
-    if blocks:
-        start, at, keys = blocks[-1]
-        dash = _ITEM.match(lines[start].rstrip("\r\n"))["dash"]
-    else:
-        at, dash, keys = top, "  - ", 4
-    indent = " " * keys
-    block = [f"{dash}id: {_yaml_str(account.id)}", f"{indent}harness: {account.harness}"]
+    block = [f"id: {_yaml_str(account.id)}", f"harness: {account.harness}"]
     if account.signed_in_on:
-        block.append(f"{indent}signed_in_on: {_render(sorted(account.signed_in_on))}")
+        block.append(f"signed_in_on: {_render(sorted(account.signed_in_on))}")
     if account.max_jobs is not None:
-        block.append(f"{indent}max_jobs: {account.max_jobs}")
+        block.append(f"max_jobs: {account.max_jobs}")
     if account.auth_mode != "oauth":
-        block.append(f"{indent}auth_mode: {account.auth_mode}")
+        block.append(f"auth_mode: {account.auth_mode}")
     if account.endpoint is not None:
-        block.append(f"{indent}endpoint: {_yaml_str(account.endpoint)}")
+        block.append(f"endpoint: {_yaml_str(account.endpoint)}")
     if account.endpoint_scope is not None:
-        block.append(f"{indent}endpoint_scope: {account.endpoint_scope}")
+        block.append(f"endpoint_scope: {account.endpoint_scope}")
     if account.placement != "explicit":
-        block.append(f"{indent}placement: {account.placement}")
+        block.append(f"placement: {account.placement}")
     if account.shard_count is not None:
-        block.append(f"{indent}shard_count: {account.shard_count}")
-    lines[at + 1:at + 1] = [line + eol for line in block]
-    return "".join(lines)
+        block.append(f"shard_count: {account.shard_count}")
+    return add_item(text, "accounts", block)
 
 
 def remove_account(text: str, account: str) -> str | None:
@@ -265,7 +267,7 @@ def remove_account(text: str, account: str) -> str | None:
     if only:
         top = _head(lines)
         body = lines[top].rstrip("\r\n")
-        lines[top] = "accounts: []" + _HEAD.match(body)["rest"] + lines[top][len(body):]
+        lines[top] = "accounts: []" + body.removeprefix("accounts:") + lines[top][len(body):]
     return "".join(lines)
 
 
@@ -326,16 +328,16 @@ def _plan_set(request: AccountRequest, old: MachinesConfig, machines: Path) -> P
             raise Refused("no-change", previous)
         changed = replace(account, signed_in_on=new_attr)
         after = tuple(changed if item.id == account.id else item for item in old.accounts)
-        return after, previous, lambda text: edit_account_field(
-            text, request.account, request.field, new_yaml_devices)
+        return after, previous, lambda text: _edit_overlay(
+            text, machines, request.account, request.field, new_yaml_devices)
     if expected != current:
         raise Refused("changed", previous)
     if attr(request.value) == current:
         raise Refused("no-change", previous)
     changed = replace(account, **{request.field: attr(request.value)})
     after = tuple(changed if item.id == account.id else item for item in old.accounts)
-    return after, previous, lambda text: edit_account_field(
-        text, request.account, request.field, request.value)
+    return after, previous, lambda text: _edit_overlay(
+        text, machines, request.account, request.field, request.value)
 
 
 def _plan_add(request: AccountRequest, old: MachinesConfig, machines: Path) -> Plan:
@@ -400,6 +402,9 @@ def _plan_remove(request: AccountRequest, old: MachinesConfig, machines: Path) -
         raise Refused("changed", effective_previous)
     if not account.paused:
         raise Refused("not-paused", effective_previous)
+    if _base_entry(machines, account.id):
+        raise Refused(f"{account.id} is in {machines.name}, which the page never edits; "
+                      "remove it there in the terminal", effective_previous)
     after = tuple(item for item in old.accounts if item.id != account.id)
     return after, effective_previous, lambda text: remove_account(text, request.account)
 

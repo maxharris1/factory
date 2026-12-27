@@ -7,6 +7,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import pytest
+
 from lib import settings_apply
 from lib.device_monitor import DeviceMonitor
 from lib.device_pool import DevicePool
@@ -17,6 +19,8 @@ from tests import test_remote_start as remote
 from tests.merge_queue_support import Board, sha
 from tests.test_dispatcher import RETRY, TRUSTED_LOGINS, FakeGrokDelivery, FakeReviewActions
 from tests.test_settings_apply import ENABLE_PC, SignalTransport, loaded
+
+pytestmark = pytest.mark.usefixtures("local_overlay")
 
 TAG = "0123456789abcdef0123456789abcdef"
 

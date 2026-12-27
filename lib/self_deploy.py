@@ -10,8 +10,10 @@ waiter through deploy/waiter-service.sh, a busy waiter drained first
 cycle that merged a PR of the factory's own repo (MergeKick). Nothing
 here calls an LLM.
 
-The fast-forward holds lib/checkout_sha.deploy_lock and is refused without
-it, so a running component never reads HEAD and files from two commits.
+The fast-forward holds config_move.settings_lock, then
+lib/checkout_sha.deploy_lock, and is refused without them, so no other program
+edits the settings meanwhile and a running component never reads HEAD and
+files from two commits.
 
 One pass, in order; the first guard that fails ends it:
 
@@ -662,11 +664,14 @@ def _apply(
     homes: Sequence[Path],
 ) -> tuple[Outcome, dict]:
     checkout = git.checkout
-    try:
-        lock = deploy_lock(checkout)
-    except OSError as exc:
-        return Outcome(REFUSED, f"checkout lock unusable ({exc})", old, new), {}
-    with lock:
+    with ExitStack() as held:
+        try:
+            held.enter_context(config_move.settings_lock(config_home.folder(checkout)))
+            held.enter_context(deploy_lock(checkout))
+        except OSError as exc:
+            return Outcome(REFUSED, f"checkout lock unusable ({exc})", old, new), {}
+        if merged != _merge_kept(git, list(merged), old, new)[0]:
+            return Outcome(REFUSED, "a settings file was edited during the pass", old, new), {}
         folder = _backup(git, state_dir, dirty, now)
         try:
             if changed:

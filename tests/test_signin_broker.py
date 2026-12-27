@@ -262,6 +262,7 @@ def test_a_broker_that_knows_no_fence_admits_nothing_while_heal_restarts_it(inta
         assert account_doctor.signing_out(connection, NOW) == frozenset()
 
 
+@pytest.mark.usefixtures("local_overlay")
 def test_new_pair_added_by_settings_apply_cannot_sign_in_during_stale_broker_restart(
     intake: Intake,
 ) -> None:

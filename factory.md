@@ -106,6 +106,7 @@ hold:
     - lib/harness_env.py
     - lib/hold.py
     - lib/hook_t8.py
+    - lib/orch_settings.py
     - lib/orch_yml.py
     - lib/outbound.py
     - lib/poll/source.py

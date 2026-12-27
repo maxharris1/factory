@@ -21,6 +21,8 @@ from tests.dashboard_test_support import _no_script
 from tests.test_settings_apply import NOW as APPLY_NOW
 from tests.test_settings_apply import OWNER, Runner
 
+pytestmark = pytest.mark.usefixtures("local_overlay")
+
 MACHINES = """\
 # machines.yml schema v1. Hand-edited; comments stay.
 orch_host: box
@@ -56,8 +58,10 @@ class Mission:
         with sqlite3.connect(self.db) as connection:
             connection.execute("CREATE TABLE IF NOT EXISTS device_slots (job_id TEXT PRIMARY KEY, device TEXT)")
             connection.executemany("INSERT INTO device_slots VALUES (?, 'box')", [("j1",), ("j2",), ("j3",)])
-        self.machines = tmp_path / "checkout" / "machines.yml"
-        self.machines.parent.mkdir()
+        self.base = tmp_path / "checkout" / "machines.yml"
+        self.base.parent.mkdir()
+        self.base.write_text("{}\n", encoding="utf-8")
+        self.machines = self.base.with_name("machines.local.yml")
         self.machines.write_text(MACHINES, encoding="utf-8")
         self.original = self.machines.read_bytes()
         self.site = tmp_path / "site"
@@ -66,7 +70,7 @@ class Mission:
         self.spool.chmod(0o755)
         self.runner = Runner()
         self.applier = Applier(
-            machines=self.machines, state_dir=self.state, deploy=tmp_path / "deploy",
+            machines=self.base, state_dir=self.state, deploy=tmp_path / "deploy",
             approver="maxharris1", environ={}, restart=RESTART, pending=(),
             claims=claim_lock(self.db), run=self.runner, clock=lambda: APPLY_NOW,
         )
@@ -74,7 +78,7 @@ class Mission:
 
     def publish(self) -> dict:
         snapshot = collect_snapshot(self.db, self.state / "poller.log", now=NOW,
-                                    machines_path=self.machines)
+                                    machines_path=self.base)
         write_snapshot_pages(self.site, snapshot)
         return json.loads((self.site / "status.json").read_text(encoding="utf-8"))
 
@@ -99,11 +103,11 @@ class Mission:
     def poller_adopts(self) -> None:
         with sqlite3.connect(self.db, isolation_level=None) as connection:
             connection.execute("BEGIN IMMEDIATE")
-            live_settings.adopted(connection, self.machines)
+            live_settings.adopted(connection, self.base)
             connection.execute("COMMIT")
 
     def backups(self) -> list[Path]:
-        return sorted(self.machines.parent.glob("machines.yml.bak-settings-*"))
+        return sorted(self.machines.parent.glob("machines.local.yml.bak-settings-*"))
 
     def device(self, name: str) -> dict:
         return next(d for d in yaml.safe_load(self.machines.read_text())["devices"] if d["name"] == name)

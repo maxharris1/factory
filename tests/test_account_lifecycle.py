@@ -13,6 +13,8 @@ from lib.queue import SQLiteJobQueue
 from tests.pool_helpers import poller_adopts
 from tests.test_account_settings import MACHINES, Box, _audit_result
 
+pytestmark = pytest.mark.usefixtures("local_overlay")
+
 NEW_BLOCK = "  - id: fresh\n    harness: codex\n    signed_in_on: [box]\n    max_jobs: 2\n"
 SPARE_BLOCK = "  - id: spare\n    harness: claude\n    signed_in_on: [pc]\n    paused: true\n"
 SPARE_SHOWN = {"harness": "claude", "max_jobs": None, "paused": True, "signed_in_on": ["pc"]}
@@ -54,6 +56,20 @@ def _applied_once(box: Box, entry, field: str) -> None:
     assert backup.name == line["backup"]
     assert backup.read_bytes() == box.original
     assert line["restarted"] == ["poller", "waiter-claude-bot", "waiter-codex-bot"]
+
+
+def test_an_account_the_base_file_declares_is_not_removed(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    box.base.write_text(MACHINES, encoding="utf-8")
+    box.machines.write_text("# mine\n", encoding="utf-8")
+    box.original = box.machines.read_bytes()
+    _remove(box, "spare", SPARE_SHOWN)
+
+    (entry,) = box.run()
+
+    assert entry.result == "refused" and "remove it there in the terminal" in entry.error, entry
+    assert box.base.read_text(encoding="utf-8") == MACHINES
+    box.unchanged()
 
 
 def test_add_appends_one_block_after_the_last_account(tmp_path: Path) -> None:

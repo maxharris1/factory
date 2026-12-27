@@ -4506,6 +4506,64 @@ def test_the_longest_intake_request_fits_the_applier(serve_actions, spool: Path)
     assert (request.actor, request.expect, request.value) == (login, False, True)
 
 
+ORCH_SHOWN = {"config": "ab12" * 4, "loaded": "ab12" * 4, "fields": [
+    {"field": "poll_seconds", "label": "Polls", "value": 30, "default": None, "min": 30, "max": 60, "step": 30},
+    {"field": "job_timeout", "label": "Limit", "value": None, "default": 90, "min": 5, "max": 1440, "step": 1}]}
+
+
+@pytest.fixture
+def orch_client(settings_client: Client, actions_site: Path) -> Client:
+    (actions_site / "status.json").write_text(
+        json.dumps({**SNAPSHOT, "orch_settings": ORCH_SHOWN}), encoding="utf-8")
+    return settings_client
+
+
+def orch(client: Client, **fields):
+    body = {"target": "orch", "field": "poll_seconds", "expect": 30, "value": 60, "config": ORCH_SHOWN["config"],
+            **fields}
+    return client.post("/api/settings", {key: value for key, value in body.items() if value is not ...})
+
+
+@pytest.mark.parametrize("fields", [{}, {"field": "job_timeout", "expect": None, "value": 5}])
+def test_the_approver_queues_exactly_the_orch_request(orch_client: Client, spool: Path, fields: dict) -> None:
+    status, answer = orch(orch_client, **fields)
+    assert status == 202
+    request = settings_apply.parse_request((spool / f"{answer['id']}.json").read_bytes(), answer["id"])
+    want = {"field": "poll_seconds", "expect": 30, "value": 60, **fields}
+    assert (request.target, request.actor, request.config) == ("orch", "maxharris1", ORCH_SHOWN["config"])
+    assert {key: getattr(request, key) for key in want} == want
+
+
+@pytest.mark.parametrize(("fields", "status", "answer"), [
+    ({"expect": 60, "value": 30}, 409, {"error": "changed", "now": 30}),
+    ({"config": "0" * 16}, 409, {"error": "changed", "now": 30}),
+    ({"field": "job_timeout", "expect": 90, "value": 5}, 409, {"error": "changed", "now": "not set"}),
+    ({"field": "approver_logins"}, 400, {"error": "bad-field"}),
+    ({"field": ["poll_seconds"]}, 400, {"error": "bad-field"}),
+    ({"value": 45}, 400, {"error": "bad-value"}),
+    ({"value": True}, 400, {"error": "bad-value"}),
+    ({"value": "60"}, 400, {"error": "bad-value"}),
+    ({"config": ...}, 400, {"error": "bad-keys"}),
+    ({"actor": "maxharris1"}, 400, {"error": "bad-keys"}),
+])
+def test_a_bad_orch_post_is_refused_and_writes_nothing(
+    orch_client: Client, spool: Path, fields: dict, status: int, answer: dict
+) -> None:
+    assert orch(orch_client, **fields) == (status, answer)
+    assert list(spool.iterdir()) == []
+
+
+def test_an_orch_post_without_the_fields_in_the_snapshot_is_404(settings_client: Client, spool: Path) -> None:
+    assert orch(settings_client) == (404, {"error": "not-in-snapshot"})
+    assert list(spool.iterdir()) == []
+
+
+def test_an_orch_post_from_another_login_is_not_approver(orch_client: Client, spool: Path) -> None:
+    _forge(orch_client, "someone-else")
+    assert orch(orch_client) == (403, {"error": "not-approver"})
+    assert list(spool.iterdir()) == []
+
+
 from lib import device_requests  # noqa: E402
 
 DEVICE_BODIES = {

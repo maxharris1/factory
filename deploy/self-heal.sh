@@ -38,7 +38,7 @@
 # local edits to machines.yml, orch.yml and deploy/install.sh; see
 # lib/self_deploy.py; a failure is logged and never blocks healing), then
 # runs `orch settings apply --state <state dir>` (#777: applies the device
-# settings Max asked for in Mission Control, with a machines.yml backup, an
+# settings Max asked for in Mission Control, with an overlay backup, an
 # audit line and the poller and waiter restarts; see lib/settings_apply.py;
 # a failure is logged and never blocks healing), then
 # pipes `orch health --json` into
