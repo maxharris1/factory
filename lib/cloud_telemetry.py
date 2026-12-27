@@ -2,13 +2,20 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import tempfile
+import threading
+import time
+from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from lib.qa_storage import UploadLink
+from lib import telemetry
+from lib.qa_storage import Storage, StorageError, UploadLink
 from lib.redact import SECRET_NAME
 
 BATCH_VERSION = 1
@@ -214,7 +221,7 @@ _SECRET_NAME = re.compile(SECRET_NAME, re.IGNORECASE)
 _FORM_ASSIGNMENT = re.compile(
     r"""(?i)\b((?:x-amz-(?:signature|credential|security-token)|awsaccesskeyid|signature)(?:\\?["'])?\s*[:=]\s*"""
     r"""|policy(?:\s*=\s*|\\?["']\s*:\s*))"""
-    r"""(?:\\"[^"\n]*"?|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|(?:\[redacted\]|[^\s'"&,;}\])])+)"""
+    r"""(?:\\"[^"\n]*"?|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|(?:\[redacted(?:-env)?\]|[^\s'"&,;}\])])+)"""
 )
 
 
@@ -245,8 +252,9 @@ class CloudEventScrubber:
         return {f"CLOUD_FORM_SECRET_{i}": value for i, value in enumerate(self._values)}
 
     def scrub_text(self, text: str) -> str:
+        """A follower restarted without the links learns their values back from where `HIDDEN` stands in stored text."""
         for value in self._values:
-            text = text.replace(value, "[redacted]")
+            text = text.replace(value, telemetry.HIDDEN)
         return _FORM_ASSIGNMENT.sub(r"\1[redacted]", text)
 
     def scrub_event(self, event: dict[str, Any]) -> dict[str, Any]:
@@ -263,3 +271,267 @@ class CloudEventScrubber:
             return value
 
         return scrub(event)
+
+
+_HARNESS_COMMANDS = {
+    "claude": ("claude", "-p", "--output-format", "stream-json", "--verbose"),
+    "cursor": ("cursor-agent", "-p", "--output-format", "stream-json"),
+}
+
+
+class _EventStream:
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        self._lines: deque[bytes] = deque()
+        self._reader_waits = False
+        self._ended = False
+        self._aborted = False
+
+    def write(self, line: bytes) -> None:
+        with self._changed:
+            if not self._ended:
+                self._lines.append(line)
+                self._reader_waits = False
+                self._changed.notify_all()
+
+    def readline(self, size: int = -1) -> bytes:
+        with self._changed:
+            self._reader_waits = not self._lines
+            self._changed.notify_all()
+            self._changed.wait_for(lambda: self._lines or self._ended)
+            if self._aborted:
+                raise OSError("event stream aborted")
+            return self._lines.popleft() if self._lines else b""
+
+    def wait_consumed(self) -> None:
+        with self._changed:
+            self._changed.wait_for(lambda: self._reader_waits or self._ended)
+
+    def end(self) -> None:
+        with self._changed:
+            self._ended = True
+            self._changed.notify_all()
+
+    def abort(self) -> None:
+        """End now: the reader drops unread lines and keeps a half-streamed message out of the replay log."""
+        with self._changed:
+            self._lines.clear()
+            self._ended = self._aborted = True
+            self._changed.notify_all()
+
+
+class CloudRunFollower:
+    """Feeds one cloud run's uploaded batches to the `telemetry.Session` a local run would have.
+
+    After a worker restart a new follower reads the batches again from the first
+    one; the session's deferred replay log resumes where the old one stopped."""
+
+    def __init__(
+        self, storage: Storage, *, connect: telemetry.Connect, database: Path, job_id: str, attempt: int, bot: str,
+        repo: str, harness: str, artifact_prefix: str, log: telemetry.Log, environ: Mapping[str, str] | None = None,
+        upload_links: Iterable[UploadLink] = (), poll_interval: float = 1.0, max_batch_bytes: int = BATCH_MAX_BYTES,
+        max_log_bytes: int = telemetry.MAX_LOG_BYTES, background: bool = True,
+    ) -> None:
+        if harness not in SUPPORTED_HARNESSES:
+            raise ValueError("unsupported cloud harness")
+        self._prefix = telemetry_prefix(artifact_prefix, attempt)
+        self._storage = storage
+        self._connect = connect
+        self._database = database
+        self._job_id = job_id
+        self._attempt = attempt
+        self._bot = bot
+        self._repo = repo
+        self._harness = harness
+        self._log = log
+        self._environ = os.environ if environ is None else environ
+        self._poll_interval = poll_interval
+        self._max_batch_bytes = max_batch_bytes
+        self._max_log_bytes = max_log_bytes
+        self._background = background
+        self._scrubber = CloudEventScrubber()
+        for link in upload_links:
+            self._scrubber.learn_upload_link(link)
+        self._buffer = SeqBuffer()
+        self._seen_keys: set[str] = set()
+        self._dropped = 0
+        self._warned: set[str] = set()
+        self._ingest_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._cancel_scan = threading.Event()
+        self._stream = _EventStream()
+        self._session: telemetry.Session | None = None
+        self._consumer = threading.Thread(target=self._consume, daemon=True)
+
+    def _warn(self, detail: str) -> None:
+        if detail not in self._warned:
+            self._warned.add(detail)
+            self._log(f"cloud telemetry for {self._job_id}: {detail}")
+
+    def learn_upload_link(self, link: UploadLink) -> None:
+        self._scrubber.learn_upload_link(link)
+        if (session := self._session) is not None:
+            session.learn(self._scrubber.learned_env())
+
+    def start(self) -> bool:
+        environ = {name: value for name, value in self._environ.items() if name != telemetry.STATE_DIR_ENV}
+        try:
+            session = telemetry.start_session(
+                connect=self._connect, database=self._database, job_id=self._job_id, bot=self._bot, repo=self._repo,
+                command=_HARNESS_COMMANDS[self._harness], log=self._log,
+                environ=environ | self._scrubber.learned_env(), max_log_bytes=self._max_log_bytes,
+                observe_only=True, defer_replay_truncate=True, cancel_replay_scan=self._cancel_scan,
+            )
+            if session is None:
+                return False
+            session.stdout = None
+            self._session = session
+            self._consumer.start()
+            if self._background:
+                threading.Thread(target=self._poll_until_stopped, daemon=True).start()
+        except Exception as exc:
+            self._warn(f"not started ({type(exc).__name__})")
+            self.close()
+            return False
+        return True
+
+    def _consume(self) -> None:
+        session = self._session
+        if session is None:
+            return
+        raw_log = session.raw_log
+        try:
+            session.consume(self._stream)
+        except Exception as exc:
+            self._warn(f"event reader stopped ({type(exc).__name__})")
+        finally:
+            self._stream.end()
+            if raw_log is not None:
+                raw_log.close()
+
+    def _abort_reader(self, session: telemetry.Session, timeout: float) -> None:
+        """Stop the reader mid-stream. One still busy after `timeout` keeps the unlocked raw log and closes it itself."""
+        session.request_finish()
+        self._cancel_scan.set()
+        self._stream.abort()
+        if self._consumer.ident is not None:
+            self._consumer.join(timeout)
+        session.abandon_stream()
+        if self._consumer.is_alive():
+            session.raw_log = None
+
+    def _poll_until_stopped(self) -> None:
+        while not self._stop.wait(self._poll_interval):
+            self.poll_once()
+
+    def poll_once(self) -> int:
+        """Ingest the batches uploaded since the last poll; returns how many events reached the session."""
+        with self._ingest_lock:
+            session = self._session
+            if session is None or self._stop.is_set():
+                return 0
+            fed = self._ingest()
+        if fed:
+            session.flush()
+        return fed
+
+    def _ingest(self) -> int:
+        try:
+            keys = self._storage.list_keys(self._prefix)
+        except Exception as exc:
+            self._warn(f"batch listing failed ({type(exc).__name__})")
+            return 0
+        found = [
+            (*span, key) for key in keys
+            if key not in self._seen_keys and (span := parse_batch_key(key, expected_prefix=self._prefix))
+        ]
+        fed = 0
+        for *_, key in sorted(found):
+            batch = self._fetch(key)
+            if batch is None:
+                continue
+            if batch.header.source == "missing":
+                self._warn("the sandbox found no transcript")
+            if batch.header.dropped > self._dropped:
+                self._dropped = batch.header.dropped
+                self._warn(f"the sandbox dropped {self._dropped} records")
+            fed += self._feed(self._buffer.push(batch.events))
+        return fed
+
+    def _fetch(self, key: str) -> ParsedBatch | None:
+        try:
+            with tempfile.TemporaryDirectory(prefix="cloud-telemetry-") as directory:
+                path = Path(directory, "batch.jsonl")
+                if not self._storage.fetch(key, path, self._max_batch_bytes):
+                    return None
+                raw = path.read_bytes()
+        except Exception as exc:
+            if isinstance(exc, StorageError) and str(exc).endswith(f"more than {self._max_batch_bytes} bytes"):
+                self._seen_keys.add(key)
+                self._warn(f"{key} refused: batch_too_large")
+            else:
+                self._warn(f"{key} not fetched ({type(exc).__name__})")
+            return None
+        self._seen_keys.add(key)
+        batch = parse_batch(
+            key, raw, expected_job_id=self._job_id, expected_attempt=self._attempt, expected_harness=self._harness,
+            expected_prefix=self._prefix, max_bytes=self._max_batch_bytes,
+        )
+        if isinstance(batch, BatchRefusal):
+            self._warn(f"{key} refused: {batch.reason}")
+            return None
+        return batch
+
+    def _feed(self, events: Iterable[BatchEvent]) -> int:
+        fed = 0
+        for fed, item in enumerate(events, 1):
+            event = self._scrubber.scrub_event(item.event)
+            self._stream.write(json.dumps(event, ensure_ascii=False).encode() + b"\n")
+        self._stream.wait_consumed()
+        return fed
+
+    def flush(self) -> None:
+        if (session := self._session) is not None:
+            session.flush()
+
+    def _ingest_rest(self) -> None:
+        with self._ingest_lock:
+            self._ingest()
+            rest = self._buffer.drain_final()
+            for first, last in rest.skipped:
+                self._warn(f"events {first}-{last} never arrived")
+            self._feed(rest.events)
+            self._stream.end()
+
+    def finish(self, code: int | None, reason: str | None = None, timeout: float = 5.0) -> bool:
+        """End the run: ingest what is left within `timeout`, then write the final row. True once a final row stands.
+
+        A reader still busy at `timeout` gets up to two more seconds to stop."""
+        session = self._session
+        if session is None or self._stop.is_set():
+            return session is not None and session.final_written
+        self._stop.set()
+        deadline = time.monotonic() + timeout
+        try:
+            ingest = threading.Thread(target=self._ingest_rest, daemon=True)
+            ingest.start()
+            ingest.join(timeout)
+        except RuntimeError as exc:
+            self._warn(f"last batches not read ({type(exc).__name__})")
+        self._consumer.join(max(0.0, deadline - time.monotonic()))
+        if self._consumer.is_alive():
+            self._warn(f"events still unread after {timeout:g}s")
+            self._abort_reader(session, min(timeout, 2.0))
+        session.finish(code, reason)
+        return session.final_written
+
+    def close(self, timeout: float = 2.0) -> None:
+        """Stop following without ending the run, as when the worker restarts."""
+        session = self._session
+        if session is None or self._stop.is_set():
+            return
+        self._stop.set()
+        self._abort_reader(session, timeout)
+        for log in (session.raw_log, session.replay):
+            if log is not None:
+                log.close()
