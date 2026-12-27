@@ -48,8 +48,13 @@ _RUN_SECRETS = frozenset({"ORCH_JOB_PROOF", "ORCH_WORKER_TAG"})
 _FLAG_VALUES = frozenset({"0", "1", "true", "false", "yes", "no", "on", "off"})
 _OFF = frozenset({"0", "off", "no", "false"})
 _QUOTING = re.compile(r"""['"\\]""")
+# A `%` that opens a URL escape. Each further round of URL quoting writes it as `%25`.
+_PERCENT = "%(?:25){0,8}"
+_BACKSLASHES = rf"(?:\\|{_PERCENT}5[Cc])+"
+_AFTER_BACKSLASH = r"(?:(?<=\\)|(?<=5[Cc]))"
 # What quoting can put between two characters of a secret, as `'\''` or `%27`. `$` opens the shell's `$'...'`.
-_QUOTES_BETWEEN = r"""(?:['"\\]|\$(?=['"])|%(?:2[27]|5[Cc])|(?<=\\)(?:(?:u00|x)(?:2[27]|5[Cc])|042|047|134)){0,128}"""
+_QUOTES_BETWEEN = (rf"""(?:['"\\]|\$(?=['"])|{_PERCENT}(?:2[27]|5[Cc])"""
+                   rf"""|{_AFTER_BACKSLASH}(?:(?:u00|x)(?:2[27]|5[Cc])|042|047|134)){{0,128}}""")
 _QUOTES_IN_WORD = r"""['"\\]{0,128}"""
 _LETTER_ESCAPES = {"\n": "n", "\t": "t", "\r": "r", "\b": "b", "\f": "f", "\v": "v", "\a": "a", "\x1b": "[eE]"}
 MIN_SECRET_LINE = 8
@@ -127,16 +132,18 @@ def _escaped_char(char: str) -> str:
     """A pattern for `char` as written, or as JSON, a shell, Python or a URL escapes it."""
     utf8, utf16 = char.encode("utf-8", "replace"), char.encode("utf-16-be", "surrogatepass").hex()
     escapes = [
-        r"\\+".join(f"u(?i:{utf16[at:at + 4]})" for at in range(0, len(utf16), 4)),
-        r"\\+".join(f"x(?i:{byte:02x})" for byte in utf8),
-        r"\\+".join(f"{byte:03o}" for byte in utf8),
+        _BACKSLASHES.join(f"u(?i:{utf16[at:at + 4]})" for at in range(0, len(utf16), 4)),
+        _BACKSLASHES.join(f"x(?i:{byte:02x})" for byte in utf8),
+        _BACKSLASHES.join(f"{byte:03o}" for byte in utf8),
     ]
     if len(utf8) > 1 and ord(char) < 256:
         escapes.append(f"x(?i:{ord(char):02x})")
     if char in _LETTER_ESCAPES:
         escapes.append(_LETTER_ESCAPES[char])
-    percent = "".join(f"%(?i:{byte:02x})" for byte in utf8)
-    return rf"(?:{re.escape(char)}|{percent}|(?<=\\)(?:{'|'.join(escapes)}))"
+    percent = "".join(f"{_PERCENT}(?i:{byte:02x})" for byte in utf8)
+    if char == " ":
+        percent += rf"|\+|{_PERCENT}2[Bb]"
+    return rf"(?:{re.escape(char)}|{percent}|{_AFTER_BACKSLASH}(?:{'|'.join(escapes)}))"
 
 
 def _quoted_secret(value: str) -> str:

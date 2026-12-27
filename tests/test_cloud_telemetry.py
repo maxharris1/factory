@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from email import message_from_bytes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus, urlencode
 
 import pytest
 
@@ -458,7 +458,8 @@ def leaked(url):
                "example/token+one", "it's \"quoted\"", "its quoted", "example-proof", "example-line-one",
                "example-line-two"]
     leaks = " ".join(variant for secret in secrets for variant in (
-        secret, quote(secret, safe=""), quote(secret), secret.replace("/", r"\/"), json.dumps(secret)))
+        secret, quote(secret, safe=""), quote(secret), quote_plus(secret), secret.replace("/", r"\/"),
+        json.dumps(secret)))
     return leaks + " x-amz-signature=unlearned 'policy': 'unlearned'"
 
 
@@ -516,8 +517,11 @@ def hex_json(text):
     lambda v: shlex.quote(json.dumps(v)), lambda v: json.dumps(json.dumps(v)), repr, ansi_c,
     lambda v: "'" + v.replace("'", "'\\''") + "'", lambda v: re.sub(r"([^\w\n])", r"\\\1", v),
     lambda v: quote(v, safe=""), lambda v: quote(v).lower(), hex_json,
+    quote_plus, lambda v: quote_plus(v).lower(), lambda v: quote(quote(v, safe=""), safe=""),
+    lambda v: quote_plus(quote_plus(v)), lambda v: quote_plus(json.dumps(v)), lambda v: quote_plus(shlex.quote(v)),
 ], ids=["raw", "shell", "shell-shell", "json-shell", "shell-json", "json-json", "repr", "ansi-c", "xtrace",
-        "backslash", "percent", "percent-lower", "json-hex"])
+        "backslash", "percent", "percent-lower", "json-hex", "form", "form-lower", "percent-percent", "form-form",
+        "form-json", "form-shell"])
 def test_redactor_covers_quoted_secrets(secret, quoted):
     redact = collect.Redactor("http://127.0.0.1/bucket", {}, {"DB_PASSWORD": secret})
     text = redact(f"before {quoted(secret)} after")
@@ -535,7 +539,8 @@ def test_redactor_stays_fast_on_long_quoting_runs_and_long_secrets():
     environ = {f"KEY_{n}": f"{n}/+example" * 200 for n in range(5)}
     began = time.monotonic()
     redact = collect.Redactor("http://127.0.0.1/bucket", {}, environ)
-    for text in ("\\" * 200_000, "%27" * 50_000, "$'" * 100_000, "0/+example" * 20_000, "0" + "'" * 200_000):
+    for text in ("\\" * 200_000, "%27" * 50_000, "$'" * 100_000, "0/+example" * 20_000, "0" + "'" * 200_000,
+                 "0" + "%25" * 70_000, "0%252527" * 25_000):
         redact(text)
     assert time.monotonic() - began < 10
 
@@ -696,6 +701,14 @@ def test_cursor_hook_never_blocks_and_redacts(cursor, tmp_path):
         "modified_files": [clean], "agent_transcript_path": "/t/sub.jsonl"}
     assert failed == {"event": "postToolUseFailure", "is_interrupt": False, "error_message": clean}
     assert wide == ids | {"event": "afterAgentThought", "clipped": True}
+
+    cursor.spool.unlink()
+    form = urlencode({"value": "review canary/one"}) + "&next=review+canary%2Ftwo"
+    cursor.fire("postToolUse", {"tool_input": {"command": f"echo {form}"}, "tool_output": json.dumps({"stdout": form})},
+                DEMO_TOKEN="review canary/one")
+    clean = "value=[redacted]&next=review+canary%2Ftwo"
+    assert cursor.records() == [{"event": "postToolUse", "tool_input": {"command": f"echo {clean}"},
+                                 "tool_output": json.dumps({"stdout": clean})}]
 
 
 def test_cursor_hook_short_write_leaves_whole_lines(cursor):
