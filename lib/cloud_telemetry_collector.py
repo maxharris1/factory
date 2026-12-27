@@ -662,7 +662,9 @@ class CursorNormalizer:
         done = {"group": group, "call_id": call_id, "subagent_id": call.get("subagent_id"),
                 "failed": failed and call["key"] == _TASK_CALL, "exit_code": exit_code,
                 "text_id": _text_id(own) if own or _reports_streams(output) else None}
-        terminal = call["terminal"] if "terminal" in call else self._printed(done) if shell else ""
+        terminal = _string(call, "terminal")
+        if shell and "terminal" not in call and done["text_id"] is None:
+            terminal = self._printed(done)
         refused, result = False, dict[str, dict[str, Any]]()
         if failed:
             message = "\n".join(filter(None, (_string(record, "error_message"), terminal)))
