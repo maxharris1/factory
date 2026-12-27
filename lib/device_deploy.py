@@ -61,7 +61,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from lib import device_sync, health
+from lib import config_home, device_sync, health
 from lib.device_monitor import remote_target
 from lib.device_sync import Observed
 from lib.grok_delivery import send_webhook
@@ -483,7 +483,7 @@ def main(argv: list[str], *, clock: Callable[[], float] = time.time,
             db=args.db or Path(os.environ.get("ORCH_DB") or state_dir / "orch.db"),
             checkout=checkout,
             machines=health.load_machines(args.machines),
-            orch=args.orch if args.orch is not None else checkout / "orch.yml",
+            orch=config_home.orch_yml(args.orch, root=checkout),
             clock=clock,
             transport=transport if transport is not None else SshTransport(),
             environ=dict(os.environ),

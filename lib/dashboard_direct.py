@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO
 
-from lib import qa_run_detail
+from lib import config_home, qa_run_detail
 from lib.dashboard import (
     RAW_LINE_LIMIT,
     SNAPSHOT_FILES,
@@ -458,7 +458,7 @@ class DirectSnapshot:
         self._due = self._clock() + self._ttl
 
     def _collect(self) -> dict:
-        loaded = load_config(self._orch, PROG)
+        loaded = load_config(self._orch or config_home.published(config_home.ORCH, self._db), PROG)
         if loaded is None:
             raise DashboardError("orch.yml did not load")
         config, job_states, poll_seconds, orch = loaded
@@ -472,7 +472,7 @@ class DirectSnapshot:
             now=now,
             log=log,
             last_cycle_at=None if marker is None else last_cycle_end([marker], now),
-            machines=self._machines,
+            machines=self._machines or config_home.published(config_home.MACHINES, self._db),
             evals_dir=self._evals_dir,
             refresh_seconds=config.refresh_seconds,
             job_states=job_states,

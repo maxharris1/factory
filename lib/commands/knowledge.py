@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
+from lib import config_home
 from lib.commands import common
 from lib.knowledge_claims import (
     _ALLOWED_AUTHORITY_BY_SOURCE,
@@ -1190,7 +1191,7 @@ def _scope_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--initiative")
     parser.add_argument("--ticket")
     parser.add_argument("--include-global", action="store_true")
-    parser.add_argument("--orch", type=Path, default=common.ROOT / "orch.yml")
+    parser.add_argument("--orch", type=Path, default=config_home.orch_yml())
     parser.add_argument("--db", type=Path)
     parser.add_argument("--json", action="store_true")
 

@@ -28,7 +28,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from lib.config_overlay import apply_overlay
+from lib.config_overlay import TEMPLATE_KEY, apply_overlay, template_findings
 from lib.dashboard_config import DashboardConfig, parse_dashboard
 from lib.factory_md import QA_RUNNERS, HoldConfig, QaConfig, _typed
 from lib.job_state import (
@@ -98,7 +98,7 @@ TRUST_KEYS = (
     "security_scan",
     "change_classifier",
 )
-_TOP_KEYS = {*TRUST_KEYS, "poll_seconds", "job_timeout", "projects", "job_states", "qa"}
+_TOP_KEYS = {*TRUST_KEYS, TEMPLATE_KEY, "poll_seconds", "job_timeout", "projects", "job_states", "qa"}
 _QA_KEYS = {"max_cloud_lanes", "shares_usage_with"}
 DEFAULT_MAX_CLOUD_LANES = 10
 _GITHUB_APP_KEYS = {"enabled", "apps", "default_app"}
@@ -461,6 +461,7 @@ def load_approvals(path: Path) -> tuple[Approvals | None, list[Finding]]:
     data, findings = _read(path)
     if data is None:
         return None, findings
+    data = _without_placeholder_logins(data, False, findings)
     approver_logins = _approver_logins(data, findings)
     approver_linear_users = _approver_linear_users(data, findings)
     gh_config_dir = _absolute_path(
@@ -663,7 +664,7 @@ def _trust_sections(data: dict) -> dict[str, object]:
         or not isinstance(projects, list)
     ):
         return {"unknown_schema": _typed(data)}
-    values = {key: _typed(data[key]) for key in TRUST_KEYS if key in data}
+    values = {key: _typed(data[key]) for key in (*TRUST_KEYS, TEMPLATE_KEY) if key in data}
     entries = []
     for project in projects:
         if not _known_mapping(project, _PROJECT_KEYS):
@@ -696,8 +697,9 @@ def load_orch_yml(
     *,
     allow_placeholders: bool = False,
     overlay: bool = True,
+    allow_template: bool = False,
 ) -> tuple[OrchConfig | None, list[Finding]]:
-    data, findings = _read(path, overlay=overlay)
+    data, findings = _read(path, overlay=overlay, allow_template=allow_template)
     if data is None:
         return None, findings
     return _validate(data, allow_placeholders=allow_placeholders)
@@ -729,7 +731,7 @@ class ProjectPins:
         return self._refused
 
 
-def _read(path: Path, *, overlay: bool = True) -> tuple[dict | None, list[Finding]]:
+def _read(path: Path, *, overlay: bool = True, allow_template: bool = False) -> tuple[dict | None, list[Finding]]:
     if not path.is_file():
         return None, [Finding("error", "file not found")]
     text = path.read_text(encoding="utf-8")
@@ -740,6 +742,9 @@ def _read(path: Path, *, overlay: bool = True) -> tuple[dict | None, list[Findin
         return None, [Finding("error", f"invalid YAML: {text or 'invalid YAML'}")]
     if not isinstance(data, dict):
         return None, [Finding("error", "orch.yml must be a mapping")]
+    findings = template_findings(path, data, allowed=allow_template)
+    if findings:
+        return None, findings
     if overlay:
         data, findings = apply_overlay(path, data)
         if data is None:
@@ -757,6 +762,7 @@ def _validate(
         if key not in _TOP_KEYS:
             findings.append(Finding("error", f"unknown field {str(key)!r}"))
 
+    data = _without_placeholder_logins(data, allow_placeholders, findings)
     poll_seconds = _poll_seconds(data, findings)
     job_timeout = _timeout(data.get("job_timeout", None), "job_timeout", "job_timeout" in data, findings)
     projects = _projects(
@@ -936,6 +942,12 @@ def _projects(
             findings.append(Finding("error", f"projects[{index}].repo must be owner/name"))
             ok = False
             continue
+        if "REPLACE_WITH_" in repo:
+            if not allow_placeholders:
+                findings.append(Finding("error", f"projects[{index}].repo must be a real repo"))
+                ok = False
+                continue
+            findings.append(Finding("warning", f"accepted placeholder projects[{index}].repo"))
         identity = repo.lower()
         if identity in seen:
             findings.append(Finding("error", f"duplicate project {repo!r}"))
@@ -2007,6 +2019,29 @@ def _claude(data: dict, findings: list[Finding]) -> ClaudeDriverConfig | None:
     if url_name is None or token_name is None:
         return None
     return ClaudeDriverConfig(url_name, token_name)
+
+
+def _without_placeholder_logins(
+    data: dict, allow_placeholders: bool, findings: list[Finding]
+) -> dict:
+    """`data` without the logins a starter file leaves to fill in. They are
+    an error unless placeholders are allowed: GitHub could give such a name to
+    someone, who would then be trusted here."""
+    data = dict(data)
+    for key in ("trusted_logins", "approver_logins"):
+        value = data.get(key)
+        if not isinstance(value, (dict, list)):
+            continue
+        kept = [item for item in value if not (isinstance(item, str) and item.startswith("REPLACE_WITH_"))]
+        if len(kept) == len(value):
+            continue
+        findings.append(Finding("warning", f"accepted placeholder in {key}") if allow_placeholders
+                        else Finding("error", f"{key} still has a REPLACE_WITH_ value"))
+        if not kept:
+            del data[key]
+        else:
+            data[key] = {item: value[item] for item in kept} if isinstance(value, dict) else kept
+    return data
 
 
 def _trusted_logins(

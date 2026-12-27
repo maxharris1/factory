@@ -26,6 +26,7 @@ from lib import (
     account_doctor,
     account_home,
     change_classifier,
+    config_home,
     health,
     linear_webhook,
     maint_weekly,
@@ -427,7 +428,7 @@ def _accounts_migrate_defaults(args: argparse.Namespace, prog: str) -> int:
     from lib import account_migrate
 
     try:
-        machines_path = args.machines or ROOT / "machines.yml"
+        machines_path = config_home.machines_yml(args.machines, root=ROOT)
         machines = _machines_config(machines_path, required=True)
         assert machines is not None
         text = machines_path.read_text(encoding="utf-8")
@@ -524,7 +525,7 @@ def _wait_brief(argv: list[str]) -> int:
     drain.add_argument("--no-local-overlay", action="store_true")
     args = parser.parse_args(argv)
     prog = "orch wait-brief drain"
-    orch_path = args.orch or ROOT / "orch.yml"
+    orch_path = config_home.orch_yml(args.orch, root=ROOT)
     config, findings = load_orch_yml(orch_path, allow_placeholders=True, overlay=not args.no_local_overlay)
     errors = [item for item in findings if item.severity == "error"]
     if config is None or errors:
@@ -659,7 +660,7 @@ def _security_scan(argv: list[str]) -> int:
             return fail(exc)
         print(f"predictions={len(records)}")
         return 0
-    orch_path = args.orch or ROOT / "orch.yml"
+    orch_path = config_home.orch_yml(args.orch, root=ROOT)
     try:
         config, findings = load_orch_yml(orch_path, allow_placeholders=True, overlay=not args.no_local_overlay)
     except (OSError, ValueError) as exc:
@@ -701,7 +702,7 @@ def _classify(argv: list[str]) -> int:
     commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
     drain = commands.add_parser("drain", allow_abbrev=False)
     drain.add_argument("--db", type=Path)
-    drain.add_argument("--orch", type=Path, default=ROOT / "orch.yml")
+    drain.add_argument("--orch", type=Path, default=config_home.orch_yml(root=ROOT))
     drain.add_argument("--no-local-overlay", action="store_true")
     compare = commands.add_parser("compare", allow_abbrev=False)
     compare.add_argument("--db", type=Path, required=True)

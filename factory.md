@@ -84,6 +84,8 @@ hold:
     - tests/test_factory_hold.py
     - lib/approve_rule.py
     - lib/approver_commands.py
+    - lib/config_home.py
+    - lib/config_move.py
     - lib/config_overlay.py
     - lib/dispatch/caps/**
     - lib/dispatch/comments.py

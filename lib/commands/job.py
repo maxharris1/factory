@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from lib import (
+    config_home,
     harness_report,
     job_token,
     trace,
@@ -168,7 +169,7 @@ def _check_handoff(
                 return None
             job = job_from_row(row, connection)
             rejected = turned_down(connection, job, args.handoff)
-        config_path = args.orch if args.orch is not None else ROOT / "orch.yml"
+        config_path = config_home.orch_yml(args.orch, root=ROOT)
         config, findings = load_orch_yml(config_path, allow_placeholders=True)
         errors = [item.message for item in findings if item.severity == "error"]
         if config is None or errors:
@@ -328,7 +329,7 @@ def _retry(argv: list[str]) -> int:
     parser.add_argument("--reason", required=True)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--db", type=Path)
-    parser.add_argument("--machines", type=Path, default=ROOT / "machines.yml")
+    parser.add_argument("--machines", type=Path, default=config_home.machines_yml(root=ROOT))
     args = parser.parse_args(argv)
     reason = args.reason.strip()
     if not reason:

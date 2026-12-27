@@ -36,6 +36,7 @@ PHASES = (
 )
 AFTER_POLL_STEPS = (
     "backup",
+    "settings",
     "dashboard-push",
     "wait-briefs",
     "security-scans",

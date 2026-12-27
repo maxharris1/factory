@@ -41,8 +41,6 @@ LOG="${STATE}/app-token-service.log"
 RUN_LOCK="${STATE}/app-token.lock"
 AUTOSTART="${CONFIG}/app-token-autostart"
 VENV_PYTHON="${ORCH_PYTHON:-${HOME}/.local/share/factory/venv/bin/python}"
-ORCH_CONFIG="${ORCH_CONFIG:-${CHECKOUT}/orch.yml}"
-MACHINES="${ORCH_MACHINES:-${CHECKOUT}/machines.yml}"
 TOKEN_ROOT="${ORCH_APP_TOKEN_ROOT:-${STATE}/app-tokens}"
 SYSTEMCTL="${ORCH_SYSTEMCTL:-systemctl}"
 UNIT_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
@@ -66,8 +64,8 @@ once() {
     fi
     cd "$CHECKOUT"
     printf '%s app-token pass\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >>"$LOG"
-    "$VENV_PYTHON" -m lib.github_app_token refresh --orch "$ORCH_CONFIG" \
-        --machines "$MACHINES" --token-root "$TOKEN_ROOT" >>"$LOG" 2>&1 8>&-
+    "$VENV_PYTHON" -m lib.github_app_token refresh \
+        --token-root "$TOKEN_ROOT" >>"$LOG" 2>&1 8>&-
 }
 
 install_autostart() {

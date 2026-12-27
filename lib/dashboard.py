@@ -411,7 +411,7 @@ import yaml
 from lib import account_doctor, attention, dashboard_tree, disk_wake, epoch, exposure, item_owner, maint_weekly, wait_brief
 from lib import health as component_health
 from lib import cloud_dev, harness_report, intake_pause, live_settings, report_measures, routing_settings, venue_routing
-from lib.config_overlay import apply_overlay
+from lib.config_overlay import apply_overlay, template_findings
 from lib.dashboard_accounts import identity_hash, read_accounts
 from lib.dashboard_config import REFRESH_DEFAULT, REFRESH_MAX, REFRESH_MIN
 from lib.dashboard_evals import evals_json
@@ -4046,6 +4046,8 @@ def _machines_yaml(path: Path | None) -> tuple[str, list[dict], str]:
     except (OSError, UnicodeDecodeError, yaml.YAMLError):
         return "invalid", [], DEFAULT_ORCH_HOST
     if isinstance(data, dict):
+        if template_findings(path, data):
+            return "absent", [], DEFAULT_ORCH_HOST
         data = apply_overlay(path, data)[0]
     if not isinstance(data, dict) or not isinstance(data.get("devices"), list):
         return "invalid", [], DEFAULT_ORCH_HOST

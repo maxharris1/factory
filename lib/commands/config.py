@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from lib import doctor_live, proof, skill_probe
+from lib import config_home, doctor_live, proof, skill_probe
 from lib.evidence.criteria import numbered
 from lib.evidence.scenarios import from_plan
 from lib.factory_md import (
@@ -73,7 +73,7 @@ from lib.commands.common import ROOT, _Parser, _machines_config
 def _check_config(argv: list[str]) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
-    orch_path = args.orch if args.orch is not None else ROOT / "orch.yml"
+    orch_path = config_home.orch_yml(args.orch, root=ROOT)
     if args.factory:
         factory_paths = args.factory
     else:
@@ -82,6 +82,7 @@ def _check_config(argv: list[str]) -> int:
     orch_config, orch_findings = load_orch_yml(
         orch_path,
         allow_placeholders=args.allow_placeholders,
+        allow_template=args.allow_placeholders,
     )
     if orch_config is not None:
         orch_findings = (
@@ -92,10 +93,11 @@ def _check_config(argv: list[str]) -> int:
     failed = _report(orch_path, orch_findings)
     machines_path = args.machines
     if machines_path is None and args.orch is None:
-        machines_path = ROOT / "machines.yml"
+        machines_path = config_home.machines_yml(root=ROOT)
     machines_config = None
     if machines_path is not None:
-        machines_config, machines_findings = load_machines_yml(machines_path)
+        machines_config, machines_findings = load_machines_yml(
+            machines_path, allow_template=args.allow_placeholders)
         failed = _report(machines_path, machines_findings) or failed
     if orch_config is not None and machines_config is not None:
         failed = _report(orch_path, project_device_findings(orch_config, machines_config)) or failed
@@ -370,7 +372,7 @@ def _load_ticket_project_settings(
     checkout_arg: Path | None,
     features_dir_arg: Path | None,
 ) -> _TicketSettings:
-    orch_path = orch_arg if orch_arg is not None else ROOT / "orch.yml"
+    orch_path = config_home.orch_yml(orch_arg, root=ROOT)
     project: Project | None = None
     if orch_arg is not None or factory_arg is None:
         project = _find_orch_project(orch_path, repo, required=True)
@@ -881,7 +883,7 @@ def _doctor(argv: list[str]) -> int:
 
 def _live_canary(args: argparse.Namespace) -> Callable[[str], list[str]]:
     machines = _machines_config(args.machines, required=True)
-    orch_path = args.orch if args.orch is not None else ROOT / "orch.yml"
+    orch_path = config_home.orch_yml(args.orch, root=ROOT)
     config, findings = load_orch_yml(orch_path, allow_placeholders=True)
     errors = [item.message for item in findings if item.severity == "error"]
     if config is None or errors:

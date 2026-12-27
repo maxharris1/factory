@@ -565,6 +565,7 @@ def test_skill_matches_the_interface() -> None:
         "dataclasses",
         "pathlib",
         "typing",
+        "lib.config_home",
         "lib.factory_md",
         "lib.handoff",
         "lib.load",

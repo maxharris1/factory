@@ -126,6 +126,7 @@ from lib import (
     account_doctor,
     account_requests,
     account_signin,
+    config_home,
     dashboard_push,
     heal,
     health,
@@ -2536,8 +2537,8 @@ def main(argv: list[str], *, environ: Mapping[str, str] | None = None,
         return 2
     parser = argparse.ArgumentParser(prog="orch settings apply", usage=USAGE)
     parser.add_argument("--state", type=Path)
-    parser.add_argument("--orch", type=Path, default=ROOT / "orch.yml")
-    parser.add_argument("--machines", type=Path, default=ROOT / "machines.yml")
+    parser.add_argument("--orch", type=Path, default=config_home.orch_yml(root=ROOT))
+    parser.add_argument("--machines", type=Path, default=config_home.machines_yml(root=ROOT))
     parser.add_argument("--deploy", type=Path, default=ROOT / "deploy")
     parser.add_argument("--config", type=Path)
     parser.add_argument("--exit-skipped", action="store_true")

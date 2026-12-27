@@ -24,6 +24,7 @@ from markdown_it import MarkdownIt
 from markdown_it.rules_inline import backtick, html_inline, image
 from markdown_it.rules_inline.state_inline import StateInline
 
+from lib.config_home import orch_yml, present
 from lib.factory_md import (
     FactoryConfig,
     family_findings,
@@ -413,11 +414,12 @@ def refused_stop(findings: Sequence[Finding]) -> StopReport:
     )
 
 
-def deployed_refused_harnesses(path: Path = ROOT / "orch.yml") -> tuple[str, ...]:
+def deployed_refused_harnesses(path: Path | None = None) -> tuple[str, ...]:
     """orch.yml refused_harnesses with its local overlay, () when absent. Raises RouteError when invalid."""
-    if not path.is_file():
+    path = orch_yml(path, root=ROOT)
+    if not present(path):
         return ()
-    config, findings = load_orch_yml(path, allow_placeholders=True)
+    config, findings = load_orch_yml(path, allow_placeholders=True, allow_template=True)
     errors = "; ".join(f.message for f in findings if f.severity == "error")
     if config is None or errors:
         raise RouteError(f"{path}: {errors}")

@@ -39,6 +39,12 @@ One pass, in order; the first guard that fails ends it:
    anything but a regular file under directories. So the merge and a
    rollback's reset only ever touch tracked paths and the backed-up kept
    files, and merged kept files are written only to regular files.
+   A checkout's orch.yml or machines.yml that nobody reads any more, because
+   the settings moved to the owner's folder (lib/config_home.py), takes
+   upstream's version, with its local edits in the backup. When upstream
+   turns one into a template and this install's settings have not moved, the
+   pass moves them first (lib/config_move.py); if that fails, the box is held
+   at its commit as for a conflict, so it never runs without its settings.
 6. Fast-forward keeping the local edits to KEPT files: each dirty kept
    file and `git diff HEAD` are backed up under self-deploy/<stamp>/ in
    the state directory; a kept file upstream also changed gets a 3-way
@@ -99,7 +105,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
-from lib import attention, device_sync, health, pstack_pin
+from lib import attention, config_home, config_move, device_sync, health, pstack_pin
 from lib.checkout_sha import deploy_lock
 from lib.heal import (
     ESCALATE,
@@ -397,6 +403,38 @@ def _merge_kept(git: Git, files: Sequence[str], old: str, new: str
     return merged, conflicts
 
 
+def _reads_checkout(checkout: Path, name: str) -> bool:
+    found = config_home.resolve(name, root=checkout)
+    try:
+        return found == checkout / name or found.samefile(checkout / name)
+    except OSError:
+        return False
+
+
+def _settings_to_move(git: Git, new: str) -> set[str]:
+    """The settings files that `new` replaces with a template and that are read
+    from the checkout, or have no other copy whatever this pass's variables say."""
+    return {name for name in config_home.NAMES
+            if (_reads_checkout(git.checkout, name) or not config_home.moved(name, git.checkout))
+            and config_move.is_template(git.run("show", f"{new}:{name}").stdout)
+            and not config_move.is_template(git.run("show", f"HEAD:{name}").stdout)}
+
+
+def _move_settings(git: Git, environ: Mapping[str, str], names: set[str]) -> str | None:
+    """Move the settings out of the checkout; why programs would still read
+    one of `names` from it, or None."""
+    try:
+        config_move.move(git.checkout, db=Path(environ["ORCH_DB"]) if environ.get("ORCH_DB")
+                         else config_move.database(git.checkout))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        return f"settings not moved out of the checkout: {' '.join(str(exc).split())}"
+    stuck = sorted(name for name in names if _reads_checkout(git.checkout, name))
+    if stuck:
+        return (f"settings still read from the checkout: {','.join(stuck)} "
+                f"({config_home.where(stuck[0], root=git.checkout)})")
+    return None
+
+
 def _backup(git: Git, state_dir: Path, dirty: Sequence[str], now: float) -> Path:
     root = state_dir / BACKUP_DIR
     root.mkdir(parents=True, exist_ok=True)
@@ -576,10 +614,14 @@ def run_pass(
     started = clock()
     upstream = set(git.names("diff", "--name-only", "-z", old, new, "--", *dirty)) if dirty else set()
     changed = sorted(name for name in dirty if name in upstream)
-    merged, conflicts = _merge_kept(git, changed, old, new)
-    if conflicts:
-        conflict = Outcome(CONFLICT, "local edits conflict with upstream: " + ",".join(conflicts),
-                           old, new)
+    to_move = _settings_to_move(git, new)
+    unread = to_move | {name for name in config_home.NAMES
+                        if config_home.moved(name, checkout) and not _reads_checkout(checkout, name)}
+    merged, conflicts = _merge_kept(git, [n for n in changed if n not in unread], old, new)
+    unmoved = _move_settings(git, environ, to_move) if to_move and not conflicts else None
+    if conflicts or unmoved is not None:
+        conflict = Outcome(CONFLICT, unmoved or
+                           "local edits conflict with upstream: " + ",".join(conflicts), old, new)
         if queue is not None:
             _settle(queue, device, checkout, now, conflict=conflict)
         return conflict, {}
@@ -922,7 +964,7 @@ def main(argv: list[str], *, clock: Callable[[], float] = time.time) -> int:
     checkout = args.checkout.resolve()
     if not owns(checkout):
         return 0
-    webhook = _webhook(args.orch if args.orch is not None else checkout / "orch.yml")
+    webhook = _webhook(config_home.orch_yml(args.orch, root=checkout))
     device = args.device or orch_host(health.load_machines(args.machines))
     deploy(checkout, state_dir, device=device, environ=os.environ, webhook=webhook,
            now=clock(), dry_run=args.dry_run)

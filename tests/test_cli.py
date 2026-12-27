@@ -124,16 +124,20 @@ def test_check_config_accepts_the_minimal_orch_example() -> None:
     assert result.stdout.strip() == "ok"
 
 
-@pytest.mark.parametrize("command", ["init-db", "poll"])
-def test_runtime_commands_reject_repo_placeholder(
-    tmp_path: Path,
-    command: str,
-) -> None:
+def test_init_db_works_before_the_settings_are_filled_in(tmp_path: Path) -> None:
     database = tmp_path / "orch.db"
-    if command == "poll":
-        database.write_bytes(b"not-used")
 
-    result = run([command, "--db", str(database)])
+    result = run(["init-db", "--db", str(database)])
+
+    assert result.returncode == 0, result.stderr
+    assert database.is_file()
+
+
+def test_poll_rejects_a_repo_placeholder(tmp_path: Path) -> None:
+    database = tmp_path / "orch.db"
+    database.write_bytes(b"not-used")
+
+    result = run(["poll", "--db", str(database)])
 
     assert result.returncode == 1
     assert "linear_project_id must be a project id" in result.stderr

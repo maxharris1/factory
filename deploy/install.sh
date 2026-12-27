@@ -5,7 +5,7 @@ usage() {
     echo "usage: deploy/install.sh [--autostart] [--update]" >&2
     echo "  --autostart  also run deploy/poller-service.sh install-autostart, and" >&2
     echo "               deploy/linear-webhook-service.sh install-autostart when" >&2
-    echo "               orch.yml (or orch.local.yml) has linear_webhook" >&2
+    echo "               your orch.yml (or orch.local.yml) has linear_webhook" >&2
     echo "  --update     self-deploy's re-run (#219): install requirements into the" >&2
     echo "               existing venv instead of recreating it, which running" >&2
     echo "               processes still use" >&2
@@ -28,7 +28,6 @@ HOST_PIDNS="${HOME}/.local/share/factory/host-pidns.sh"
 HOST_PIDNS_RECORD="${HOME}/.config/factory/host-pidns"
 DB="${HOME}/.local/state/factory/orch.db"
 STATE="$(dirname "$DB")"
-ORCH_CONFIG="${ORCH_CONFIG:-${ROOT}/orch.yml}"
 LEGACY_DIR="${HOME}/.local/share/factory"
 LEGACY=("${LEGACY_DIR}/run-poller.sh" "${LEGACY_DIR}/linear-webhook-service.sh")
 PROC="${ORCH_PROC_DIR:-/proc}"
@@ -144,6 +143,20 @@ record_host_pidns() {
     fi
     readlink "${PROC}/self/ns/pid" >"$HOST_PIDNS_RECORD"
 }
+# An install that has run here keeps its settings; a new one gets a starter. The
+# wrapper alone proves nothing: an install that stopped halfway leaves one too.
+known_install() {
+    local file edited=0
+    for file in "$DB" "${HOME}/.config/factory/self-heal-autostart" \
+        "${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user/factory-self-heal.timer" \
+        "${ROOT}/orch.local.yml" "${ROOT}/machines.local.yml"; do
+        [[ ! -e "$file" ]] || return 0
+    done
+    git -C "$ROOT" diff --quiet HEAD -- orch.yml machines.yml 2>/dev/null || edited=$?
+    [[ "$edited" == 1 ]]
+}
+KNOWN_INSTALL=0
+known_install && KNOWN_INSTALL=1
 KEEP_VENV=0
 [[ "$UPDATE" == 1 && -x "${VENV}/bin/python" ]] && KEEP_VENV=1
 REQ_FLAGS=(-r "${ROOT}/requirements.txt")
@@ -213,6 +226,18 @@ fi
 fi
 fi
 EOF
+# Settings live in ~/.config/factory, not in the checkout (lib/config_home.py).
+# They are the checkout owner's, so no other account writes them. A failed move
+# changes nothing: the checkout's files go on deciding.
+if [[ ! -O "$ROOT" ]]; then
+    echo "note: the settings are those of the account that owns ${ROOT}" >&2
+elif [[ "$KNOWN_INSTALL" == 1 ]]; then
+    "$WRAPPER" config move ||
+        echo "warning: settings not all moved out of ${ROOT}; the rest is still read there. Mend the cause, then run: orch config move" >&2
+else
+    "$WRAPPER" config init
+fi
+ORCH_CONFIG="$("$WRAPPER" config path orch)"
 ORCH_DB="$DB" "$WRAPPER" init-db --orch "$ORCH_CONFIG"
 if [[ "$AUTOSTART" == 1 ]]; then
     "${ROOT}/deploy/poller-service.sh" install-autostart

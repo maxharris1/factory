@@ -63,7 +63,7 @@ from pathlib import Path
 from types import MappingProxyType
 from urllib.parse import unquote
 
-from lib import qa_capabilities
+from lib import config_home, qa_capabilities
 from lib.factory_md import QaConfig
 from lib.harness_env import account_environ
 from lib.machines_yml import MachinesConfig, is_placeholder, load_machines_yml
@@ -135,7 +135,6 @@ LAUNCH_TIMEOUT_ENV = "ORCH_QA_CLAUDE_TIMEOUT_SECONDS"
 STOP_TIMEOUT_ENV = "ORCH_QA_CLAUDE_STOP_TIMEOUT_SECONDS"
 REPO_URL_TEMPLATE_ENV = "ORCH_QA_REPO_URL_TEMPLATE"
 POOL_OBSERVATION_ENV = "ORCH_QA_CLAUDE_POOL_OBSERVATION"
-_CHECKOUT_MACHINES = Path(__file__).resolve().parents[2] / "machines.yml"
 _MAX_REFUSAL_BYTES = 512
 
 DEFAULT_WORK_ROOT = Path("/tmp") / "factory-qa-claude"
@@ -2120,7 +2119,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     for option in ("--lane", "--repo", "--base", "--environment"):
         command.add_argument(option, required=True)
-    command.add_argument("--machines", type=Path, default=_CHECKOUT_MACHINES)
+    command.add_argument("--machines", type=Path, default=config_home.machines_yml())
     args = parser.parse_args(argv)
     account = None
     try:

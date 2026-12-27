@@ -631,7 +631,7 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
     ), dedupe_key="qa-lane-4-live-qa")
     live_qa = queue.claim("qa").id
     queue.finish(live_qa, owner="qa", handoff_comment_id=DRAWER_QA_LIVE_COMMENT)
-    pool = DevicePool(queue, load_machines_yml(ROOT / "machines.yml")[0])
+    pool = DevicePool(queue, load_machines_yml(ROOT / "machines.yml", allow_template=True)[0])
     with queue.connect() as connection:
         connection.execute(
             f"INSERT INTO {SLOTS_TABLE} (job_id, device, harness, os_user, placed_at) VALUES (?, ?, ?, ?, ?)",

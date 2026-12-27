@@ -6,9 +6,9 @@ when configured, pushes it out. Paths:
   --db   else $ORCH_DB (required)
   --log  else $ORCH_POLL_LOG, else poller.log next to the database
   --out  else $ORCH_DASHBOARD_DIR, else dashboard/ next to the database
-  --orch else the checkout's orch.yml (only its dashboard, job_states and
+  --orch else the orch.yml every program reads (only its dashboard, job_states and
          poll_seconds are used)
-  --machines else the checkout's machines.yml, when present
+  --machines else the machines.yml every program reads, when present
   --evals-dir else $ORCH_STATE_DIR/evals, else ~/.local/state/factory/evals
 
 `snapshot` writes status.json, the Mission Control pages (index.html,
@@ -40,7 +40,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from lib import health
+from lib import config_home, health
 from lib.dashboard import (
     EVALS,
     BuildCache,
@@ -216,8 +216,8 @@ def _paths_ok(args: argparse.Namespace, prog: str) -> bool:
 def load_config(
     path: Path | None, prog: str
 ) -> tuple[DashboardConfig, JobStateConfig, int, OrchConfig | None] | None:
-    orch_path = path if path is not None else ROOT / "orch.yml"
-    if path is None and not orch_path.is_file():
+    orch_path = config_home.orch_yml(path, root=ROOT)
+    if path is None and not config_home.present(orch_path):
         return DashboardConfig(), JobStateConfig(), POLL_SECONDS, None
     config, findings = load_orch_yml(orch_path, allow_placeholders=True)
     errors = [item for item in findings if item.severity == "error"]
@@ -277,7 +277,7 @@ def collect(
         poll_log(db, log),
         now=now,
         uptime=health.read_uptime(),
-        machines_path=machines if machines is not None else ROOT / "machines.yml",
+        machines_path=config_home.machines_yml(machines, root=ROOT),
         refresh_seconds=refresh_seconds,
         last_cycle_at=last_cycle_at,
         job_states=job_states,
