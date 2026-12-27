@@ -202,8 +202,12 @@ fresh measurements for that harness, environment and probe set. A cloud claim
 has no measured pair. When qualification blocks placement, the [queue](../lib/queue.py)
 keeps the job pending past its timeout and other jobs can proceed. One
 `qa-proof-unqualified` flag per ticket names the missing capabilities and the
-operator's next step. A qualified pair waiting for capacity needs no flag
-([claim and timeout tests](../tests/test_qa_proof_placement.py)).
+operator's next step. A qualified pair waiting for capacity needs no flag.
+Each such claim is an attempt in `qa_proof_attempts`, which is never pruned. A start
+rechecks the claimed pair as it records the worker, and a refused start launches
+nothing and requeues the job. A submitted attempt settles only when its worker is
+confirmed gone or its harness provably never ran; a link drop leaves it submitted
+([claim, start and timeout tests](../tests/test_qa_proof_placement.py)).
 
 Follow the QA path from [configuration](../lib/factory_md.py) through
 [dispatch](../lib/dispatch/qa.py) to [collection](../lib/qa_cloud.py).
