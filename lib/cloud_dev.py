@@ -22,6 +22,7 @@ import tarfile
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Literal, Protocol
@@ -290,6 +291,10 @@ def parse_manifest(raw: bytes) -> ArtifactManifest:
         summary=summary,
         attachments=tuple(attachments),
     )
+
+
+def _fetch_once(storage: Storage, prefix: str, dest: Path, max_bytes: int) -> bool:
+    return dest.exists() or storage.fetch(prefix + dest.name, dest, max_bytes)
 
 
 class CommentPoster(Protocol):
@@ -777,7 +782,7 @@ class CloudJobWorker:
         require_manifest: bool = False,
     ) -> tuple[ArtifactManifest | None, tuple[artifact_store.MediaAttachment, ...], Path | None]:
         manifest_path = work_dir / MANIFEST_KEY_NAME
-        if not storage.fetch(prefix + MANIFEST_KEY_NAME, manifest_path, MANIFEST_MAX_BYTES):
+        if not _fetch_once(storage, prefix, manifest_path, MANIFEST_MAX_BYTES):
             if require_manifest:
                 raise ArtifactArchiveError(
                     f"UI {job.request.action} kind=ready requires self-verification manifest.json"
@@ -788,9 +793,7 @@ class CloudJobWorker:
         extract_dir = work_dir / "extracted"
         if manifest.attachments:
             archive_path = work_dir / ARTIFACTS_KEY_NAME
-            if not storage.fetch(
-                prefix + ARTIFACTS_KEY_NAME, archive_path, ARTIFACTS_ARCHIVE_MAX_BYTES
-            ):
+            if not _fetch_once(storage, prefix, archive_path, ARTIFACTS_ARCHIVE_MAX_BYTES):
                 raise ArtifactArchiveError("manifest.json lists attachments but artifacts.tar.gz is missing")
             extracted = extract_artifacts_safely(archive_path, extract_dir)
             for item in manifest.attachments:
@@ -902,7 +905,9 @@ class CloudJobWorker:
         detail["pr_number"] = int(pr_number) if pr_number.isdigit() else pr_number
         return replace(job, request=replace(job.request, detail=json.dumps(detail)))
 
-    def _collect_completed(self, run: sqlite3.Row, job: Job, now: float) -> Literal["done", "failed"]:
+    def _collect_completed(
+        self, run: sqlite3.Row, job: Job, now: float, *, downloads: Path | None = None
+    ) -> Literal["done", "failed"]:
         ctx = self.repo_context(job.request.repo)
         prefix = str(run["artifact_prefix"])
         if ctx is None:
@@ -910,10 +915,12 @@ class CloudJobWorker:
             return "failed"
         try:
             storage = self._storage_for(job.request.repo)
-            with tempfile.TemporaryDirectory(prefix="cloud-dev-") as tmp:
+            with (
+                nullcontext(downloads) if downloads else tempfile.TemporaryDirectory(prefix="cloud-dev-")
+            ) as tmp:
                 work_dir = Path(tmp)
                 handoff_path = work_dir / HANDOFF_KEY_NAME
-                if not storage.fetch(prefix + HANDOFF_KEY_NAME, handoff_path, HANDOFF_MAX_BYTES):
+                if not _fetch_once(storage, prefix, handoff_path, HANDOFF_MAX_BYTES):
                     self._fail_job(
                         job, now=now, reason="missing handoff.md in cloud storage", prefix=prefix
                     )
@@ -947,7 +954,7 @@ class CloudJobWorker:
                         )
                         return "failed"
                     bundle_path = work_dir / BUNDLE_KEY_NAME
-                    if not storage.fetch(prefix + BUNDLE_KEY_NAME, bundle_path, BUNDLE_MAX_BYTES):
+                    if not _fetch_once(storage, prefix, bundle_path, BUNDLE_MAX_BYTES):
                         self._fail_job(
                             job,
                             now=now,
@@ -999,6 +1006,58 @@ class CloudJobWorker:
         self._finish_run_row(job.id, state="done", now=now)
         self._cleanup_prefix(job.request.repo, prefix)
         return "done"
+
+    def _download_complete_upload(self, run: sqlite3.Row, job: Job, work_dir: Path) -> bool:
+        """Download every file the collector needs, or return False while one is not uploaded yet."""
+        prefix = str(run["artifact_prefix"])
+        storage = self._storage_for(job.request.repo)
+        uploaded = {key.removeprefix(prefix) for key in storage.list_keys(prefix)}
+        if not {HANDOFF_KEY_NAME, MANIFEST_KEY_NAME} <= uploaded:
+            return False
+        handoff_path = work_dir / HANDOFF_KEY_NAME
+        if not storage.fetch(prefix + HANDOFF_KEY_NAME, handoff_path, HANDOFF_MAX_BYTES):
+            return False
+        try:
+            kind = parse_comment(handoff_path.read_text(encoding="utf-8").strip()).as_dict().get("kind")
+        except ValueError:
+            return True
+        needs_bundle = job.request.action in ("build", "fix") and kind == "ready"
+        if needs_bundle and BUNDLE_KEY_NAME not in uploaded:
+            return False
+        manifest_path = work_dir / MANIFEST_KEY_NAME
+        if not storage.fetch(prefix + MANIFEST_KEY_NAME, manifest_path, MANIFEST_MAX_BYTES):
+            return False
+        try:
+            manifest = parse_manifest(manifest_path.read_bytes())
+        except ValueError:
+            return True
+        if manifest.attachments and not (
+            ARTIFACTS_KEY_NAME in uploaded
+            and storage.fetch(
+                prefix + ARTIFACTS_KEY_NAME, work_dir / ARTIFACTS_KEY_NAME, ARTIFACTS_ARCHIVE_MAX_BYTES
+            )
+        ):
+            return False
+        return not needs_bundle or storage.fetch(
+            prefix + BUNDLE_KEY_NAME, work_dir / BUNDLE_KEY_NAME, BUNDLE_MAX_BYTES
+        )
+
+    def _collect_if_uploaded(
+        self, run: sqlite3.Row, job: Job, runner: Runner, now: float
+    ) -> Literal["done", "failed"] | None:
+        """Stop and collect a run whose runner still says `running`; None while its upload is incomplete."""
+        try:
+            with tempfile.TemporaryDirectory(prefix="cloud-dev-") as tmp:
+                if not self._download_complete_upload(run, job, Path(tmp)):
+                    return None
+                try:
+                    runner.stop(str(run["agent_id"]))
+                except Exception as exc:
+                    self.log(f"cloud-dev {job.id[:8]}: stop after upload failed: {type(exc).__name__}: {exc}")
+                return self._collect_completed(run, job, now, downloads=Path(tmp))
+        except (StorageError, ValueError, OSError, RuntimeError) as exc:
+            self.log(f"cloud-dev {job.id[:8]}: upload check error: {type(exc).__name__}: {exc}")
+            return None
 
     def _reconcile_launching(
         self, run: sqlite3.Row, job: Job, runner: Runner, now: float
@@ -1107,14 +1166,17 @@ class CloudJobWorker:
                 self.log(f"cloud-dev {job_id[:8]}: status poll error: {type(exc).__name__}: {exc}")
                 continue
             if status == "running":
-                try:
-                    self.queue.heartbeat(job.id, owner=job.request.recipient)
-                except QueueError as exc:
-                    self.log(f"cloud-dev {job_id[:8]}: heartbeat skipped: {exc}")
-                else:
-                    heartbeated.append(job_id)
-                continue
-            outcome = self._collect_completed(run, job, now)
+                outcome = self._collect_if_uploaded(run, job, runner, now)
+                if outcome is None:
+                    try:
+                        self.queue.heartbeat(job.id, owner=job.request.recipient)
+                    except QueueError as exc:
+                        self.log(f"cloud-dev {job_id[:8]}: heartbeat skipped: {exc}")
+                    else:
+                        heartbeated.append(job_id)
+                    continue
+            else:
+                outcome = self._collect_completed(run, job, now)
             if outcome == "done":
                 finished.append(job_id)
             else:

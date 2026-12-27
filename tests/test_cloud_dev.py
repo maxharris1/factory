@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import json
 import tarfile
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,7 +28,7 @@ from lib.qa_runners import (
     UsageLimit,
     uncertain_submission,
 )
-from lib.qa_storage import DownloadLink, StoredObject, UploadLink
+from lib.qa_storage import DownloadLink, S3Storage, StoredObject, UploadLink
 from lib.queue import Job, JobRequest, SQLiteJobQueue
 
 
@@ -1152,3 +1154,282 @@ def test_runner_preference_and_same_tick_failover_past_disabled_cursor_cloud(tmp
     assert t5.failed == (j_unc.id,)
     assert cursor_runner.launch_attempts == 4
     assert claude_runner.launch_attempts == 3
+
+
+_PLAN_HANDOFF = b"<!-- orch:v1 kind=plan from=claude-bot role=builder round=1/2 ac=met -->\nEstimate: 40\n"
+
+
+class _RecordingFinalizer:
+    def __init__(self) -> None:
+        self.bundles: list[bytes] = []
+
+    def finalize_bundle(self, job, factory, bundle_path, handoff_text):
+        self.bundles.append(bundle_path.read_bytes())
+        return "b" * 40, handoff_text
+
+
+class _LaunchedRun:
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        action: str = "plan",
+        recipient: str = "claude",
+        runner_name: str = "claude-cloud",
+        runner: _FakeRunner | None = None,
+        storage: _MemoryStorage | None = None,
+    ) -> None:
+        self.now = 100.0
+        self.queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: self.now)
+        self.storage = storage or _MemoryStorage()
+        self.runner = runner or _FakeRunner()
+        self.poster = _FakePoster()
+        self.finalizer = _RecordingFinalizer()
+        factory = _factory()
+        assert factory.qa is not None
+        factory = replace(
+            factory,
+            qa=replace(factory.qa, runners=(QaRunner(name=runner_name, environment="factory-qa"),)),
+        )
+        self.job = self.queue.enqueue(
+            JobRequest(
+                repo="maxharris1/factory",
+                ticket_id="7672",
+                action=action,
+                recipient=recipient,
+                source_comment_id="c-7672",
+                timeout_seconds=1800,
+                detail=json.dumps(
+                    {
+                        "action": action,
+                        "pr_number": 7678,
+                        "brief_text": "Touches: lib/queue.py\nImplement change.",
+                        "venue": {"venue": "cloud", "reason": "weighted-draw-cloud"},
+                    }
+                ),
+            ),
+            dedupe_key="cld-7672",
+        )
+        self.worker = cloud_dev.CloudJobWorker(
+            self.queue,
+            storage=self.storage,
+            runners={runner_name: self.runner},
+            repo_context=lambda _r: cloud_dev.CloudRepoContext(
+                factory=factory, visibility="public", tracker="github"
+            ),
+            poster=self.poster,
+            publisher_for=lambda _t: _FakePublisher(),
+            supported_actions=("plan", "build", "fix"),
+            bundle_finalizer=self.finalizer,
+            clock=lambda: self.now,
+        )
+        assert self.worker.tick().launched == (self.job.id,)
+
+    def upload(self, name: str, data: bytes) -> None:
+        self.storage.objects[cloud_dev.dev_prefix("maxharris1/factory", self.job.id) + name] = data
+
+    def tick(self) -> cloud_dev.TickSummary:
+        self.now += 30.0
+        return self.worker.tick()
+
+    def assert_still_running(self) -> None:
+        tick = self.tick()
+        assert (tick.finished, tick.failed, tick.heartbeated) == ((), (), (self.job.id,))
+        assert self.runner.stopped == []
+        assert self.poster.comments == []
+
+    def assert_collected(self) -> None:
+        tick = self.tick()
+        assert (tick.finished, tick.failed) == ((self.job.id,), ())
+        assert self.states() == ("done", "done")
+        assert len(self.poster.comments) == 1
+
+    def states(self) -> tuple[str, str]:
+        with self.queue.connect() as conn:
+            job = conn.execute("SELECT state FROM jobs WHERE id = ?", (self.job.id,)).fetchone()
+            run = conn.execute("SELECT state FROM cloud_dev_runs WHERE job_id = ?", (self.job.id,)).fetchone()
+        return job["state"], run["state"]
+
+
+def test_claude_cloud_running_status_collects_on_complete_s3_upload(tmp_path: Path) -> None:
+    run = _LaunchedRun(tmp_path)
+    run.assert_still_running()
+
+    run.upload("handoff.md", _PLAN_HANDOFF)
+    run.assert_still_running()
+
+    run.upload(
+        "manifest.json",
+        json.dumps({"summary": "Layout.", "attachments": [{"file": "a.png", "alt": "Accounts"}]}).encode(),
+    )
+    run.assert_still_running()
+
+    run.upload("artifacts.tar.gz", _make_tar_gz({"a.png": b"\x89PNG\r\n\x1a\nfake"}))
+    assert run.runner.statuses["agent-1"] == "running"
+    run.assert_collected()
+    assert run.runner.stopped == ["agent-1"]
+    assert run.runner.statuses["agent-1"] == "ended"
+
+
+@pytest.mark.parametrize("action", ["build", "fix"])
+def test_claude_cloud_ready_code_run_waits_for_changes_bundle(tmp_path: Path, action: str) -> None:
+    run = _LaunchedRun(tmp_path, action=action)
+    run.upload(
+        "handoff.md",
+        f"<!-- orch:v1 kind=ready from=claude-bot role=builder head={'b' * 40} -->\nReady.\n".encode(),
+    )
+    run.upload("manifest.json", b'{"attachments": []}')
+    run.assert_still_running()
+    assert run.finalizer.bundles == []
+
+    run.upload("changes.bundle", b"fake-bundle")
+    run.assert_collected()
+    assert run.finalizer.bundles == [b"fake-bundle"]
+    assert run.runner.stopped == ["agent-1"]
+
+
+def test_claude_cloud_build_questions_collects_without_changes_bundle(tmp_path: Path) -> None:
+    run = _LaunchedRun(tmp_path, action="build")
+    run.upload("handoff.md", b"<!-- orch:v1 kind=questions from=claude-bot role=builder -->\nWhich page?\n")
+    run.upload("manifest.json", b"{}")
+    run.assert_collected()
+    assert run.finalizer.bundles == []
+
+
+def test_s3_completion_collects_when_stop_raises(tmp_path: Path) -> None:
+    class _StopFails(_FakeRunner):
+        def stop(self, agent_id: str) -> None:
+            self.stopped.append(agent_id)
+            raise RunnerOutage("claude stop failed")
+
+    run = _LaunchedRun(tmp_path, runner=_StopFails())
+    run.upload("handoff.md", _PLAN_HANDOFF)
+    run.upload("manifest.json", b"{}")
+    run.assert_collected()
+    assert run.runner.stopped == ["agent-1"]
+
+
+def test_s3_error_while_running_heartbeats_and_retries(tmp_path: Path) -> None:
+    class _FlakyStorage(_MemoryStorage):
+        down = False
+
+        def list_keys(self, prefix: str) -> list[str]:
+            if self.down:
+                raise cloud_dev.StorageError(f"list {prefix}: HTTP 503")
+            return super().list_keys(prefix)
+
+    storage = _FlakyStorage()
+    run = _LaunchedRun(tmp_path, storage=storage)
+    run.upload("handoff.md", _PLAN_HANDOFF)
+    run.upload("manifest.json", b"{}")
+    storage.down = True
+    run.assert_still_running()
+    storage.down = False
+    run.assert_collected()
+
+
+class _FaultyGetStorage(_MemoryStorage):
+    """Counts GETs per file and fails the chosen one: a 503, or a body cut short of its Content-Length."""
+
+    def __init__(self, name: str, nth: int, *, short: bool = False) -> None:
+        super().__init__()
+        self.fault = (name, nth)
+        self.short = short
+        self.gets: dict[str, int] = {}
+
+    def fetch(self, key: str, dest: Path, max_bytes: int) -> bool:
+        name = key.rpartition("/")[2]
+        self.gets[name] = self.gets.get(name, 0) + 1
+        if (name, self.gets[name]) != self.fault:
+            return super().fetch(key, dest, max_bytes)
+        if not self.short:
+            raise cloud_dev.StorageError(f"fetch {key}: HTTP 503")
+        body = self.objects[key]
+        raw = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body[:-1]
+
+        def opener(_url: str, timeout: float) -> http.client.HTTPResponse:
+            response = http.client.HTTPResponse(SimpleNamespace(makefile=lambda _mode: io.BytesIO(raw)))
+            response.begin()
+            return response
+
+        s3 = S3Storage(bucket="b", region="us-east-1", access_key_id="id", secret_key="k", opener=opener)
+        return s3.fetch(key, dest, max_bytes)
+
+
+_READY_HANDOFF = f"<!-- orch:v1 kind=ready from=claude-bot role=builder head={'b' * 40} -->\nReady.\n".encode()
+_READY_UPLOAD = {
+    "handoff.md": _READY_HANDOFF,
+    "manifest.json": json.dumps(
+        {"summary": "Layout.", "attachments": [{"file": "a.png", "alt": "Accounts"}]}
+    ).encode(),
+    "artifacts.tar.gz": _make_tar_gz({"a.png": b"\x89PNG\r\n\x1a\nfake"}),
+    "changes.bundle": b"fake-bundle",
+}
+
+
+@pytest.mark.parametrize("short", [False, True], ids=["http-503", "short-body"])
+@pytest.mark.parametrize("name", list(_READY_UPLOAD))
+def test_failed_download_while_running_keeps_the_upload_for_retry(
+    tmp_path: Path, name: str, short: bool
+) -> None:
+    run = _LaunchedRun(tmp_path, action="build", storage=_FaultyGetStorage(name, 1, short=short))
+    for key, data in _READY_UPLOAD.items():
+        run.upload(key, data)
+    run.assert_still_running()
+    assert len(run.storage.objects) == len(_READY_UPLOAD)
+
+    run.assert_collected()
+    assert run.finalizer.bundles == [b"fake-bundle"]
+
+
+def test_short_manifest_read_keeps_a_build_without_its_bundle_running(tmp_path: Path) -> None:
+    run = _LaunchedRun(tmp_path, action="build", storage=_FaultyGetStorage("manifest.json", 1, short=True))
+    run.upload("handoff.md", _READY_HANDOFF)
+    run.upload("manifest.json", b"{}")
+    run.assert_still_running()
+    assert len(run.storage.objects) == 2
+
+    run.upload("changes.bundle", b"fake-bundle")
+    run.assert_still_running()
+    assert len(run.storage.objects) == 3
+    run.assert_collected()
+
+
+def test_bad_manifest_does_not_waive_the_missing_bundle(tmp_path: Path) -> None:
+    run = _LaunchedRun(tmp_path, action="build")
+    run.upload("handoff.md", _READY_HANDOFF)
+    run.upload("manifest.json", b"{")
+    run.assert_still_running()
+
+    run.upload("changes.bundle", b"fake-bundle")
+    assert run.tick().failed == (run.job.id,)
+    assert run.runner.stopped == ["agent-1"]
+    assert run.finalizer.bundles == []
+
+
+def test_collection_downloads_each_uploaded_file_once(tmp_path: Path) -> None:
+    storage = _FaultyGetStorage("handoff.md", 2)
+    run = _LaunchedRun(tmp_path, action="build", recipient="cursor", runner_name="cursor-cloud", storage=storage)
+    for key, data in _READY_UPLOAD.items():
+        run.upload(key, data.replace(b"claude-bot", b"cursor-bot"))
+    run.assert_collected()
+    assert storage.gets == dict.fromkeys(_READY_UPLOAD, 1)
+
+
+def test_unparseable_upload_fails_while_status_is_running(tmp_path: Path) -> None:
+    run = _LaunchedRun(tmp_path)
+    run.upload("handoff.md", _PLAN_HANDOFF)
+    run.upload("manifest.json", b"not json")
+    assert run.tick().failed == (run.job.id,)
+    assert run.states() == ("failed", "failed")
+    assert run.runner.stopped == ["agent-1"]
+    assert run.poster.comments == []
+
+
+def test_cursor_cloud_ended_status_collects_without_manifest(tmp_path: Path) -> None:
+    run = _LaunchedRun(tmp_path, recipient="cursor", runner_name="cursor-cloud")
+    run.upload("handoff.md", _PLAN_HANDOFF.replace(b"claude-bot", b"cursor-bot"))
+    run.assert_still_running()
+    run.runner.statuses["agent-1"] = "ended"
+    run.assert_collected()
+    assert run.runner.stopped == []
