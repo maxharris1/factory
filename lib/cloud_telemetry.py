@@ -221,7 +221,7 @@ _SECRET_NAME = re.compile(SECRET_NAME, re.IGNORECASE)
 _FORM_ASSIGNMENT = re.compile(
     r"""(?i)\b((?:x-amz-(?:signature|credential|security-token)|awsaccesskeyid|signature)(?:\\?["'])?\s*[:=]\s*"""
     r"""|policy(?:\s*=\s*|\\?["']\s*:\s*))"""
-    r"""(?:\\"[^"\n]*"?|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|(?:\[redacted\]|[^\s'"&,;}\])])+)"""
+    r"""(?:\\"[^"\n]*"?|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|(?:\[redacted(?:-env)?\]|[^\s'"&,;}\])])+)"""
 )
 
 
@@ -252,8 +252,9 @@ class CloudEventScrubber:
         return {f"CLOUD_FORM_SECRET_{i}": value for i, value in enumerate(self._values)}
 
     def scrub_text(self, text: str) -> str:
+        """A follower restarted without the links learns their values back from where `HIDDEN` stands in stored text."""
         for value in self._values:
-            text = text.replace(value, "[redacted]")
+            text = text.replace(value, telemetry.HIDDEN)
         return _FORM_ASSIGNMENT.sub(r"\1[redacted]", text)
 
     def scrub_event(self, event: dict[str, Any]) -> dict[str, Any]:
@@ -395,13 +396,29 @@ class CloudRunFollower:
         return True
 
     def _consume(self) -> None:
+        session = self._session
+        if session is None:
+            return
+        raw_log = session.raw_log
         try:
-            if self._session is not None:
-                self._session.consume(self._stream)
+            session.consume(self._stream)
         except Exception as exc:
             self._warn(f"event reader stopped ({type(exc).__name__})")
         finally:
             self._stream.end()
+            if raw_log is not None:
+                raw_log.close()
+
+    def _abort_reader(self, session: telemetry.Session, timeout: float) -> None:
+        """Stop the reader mid-stream. One still busy after `timeout` keeps the unlocked raw log and closes it itself."""
+        session.request_finish()
+        self._cancel_scan.set()
+        self._stream.abort()
+        if self._consumer.ident is not None:
+            self._consumer.join(timeout)
+        session.abandon_stream()
+        if self._consumer.is_alive():
+            session.raw_log = None
 
     def _poll_until_stopped(self) -> None:
         while not self._stop.wait(self._poll_interval):
@@ -487,7 +504,9 @@ class CloudRunFollower:
             self._stream.end()
 
     def finish(self, code: int | None, reason: str | None = None, timeout: float = 5.0) -> bool:
-        """End the run: ingest what is left within `timeout`, then write the final row. True once a final row stands."""
+        """End the run: ingest what is left within `timeout`, then write the final row. True once a final row stands.
+
+        A reader still busy at `timeout` gets up to two more seconds to stop."""
         session = self._session
         if session is None or self._stop.is_set():
             return session is not None and session.final_written
@@ -502,8 +521,7 @@ class CloudRunFollower:
         self._consumer.join(max(0.0, deadline - time.monotonic()))
         if self._consumer.is_alive():
             self._warn(f"events still unread after {timeout:g}s")
-            self._cancel_scan.set()
-            self._stream.abort()
+            self._abort_reader(session, min(timeout, 2.0))
         session.finish(code, reason)
         return session.final_written
 
@@ -513,11 +531,7 @@ class CloudRunFollower:
         if session is None or self._stop.is_set():
             return
         self._stop.set()
-        session.request_finish()
-        self._cancel_scan.set()
-        self._stream.abort()
-        if self._consumer.ident is not None:
-            self._consumer.join(timeout)
+        self._abort_reader(session, timeout)
         for log in (session.raw_log, session.replay):
             if log is not None:
                 log.close()

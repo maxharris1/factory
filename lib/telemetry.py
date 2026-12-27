@@ -5366,16 +5366,20 @@ class Session:
             read_error = self._consume(stream, on_steer_budget)
         finally:
             if read_error:
-                with self._lock:
-                    self._read_error = True
-                    if self.replay is not None:
-                        if self._preserve_prior and self.replay.log.pending_reset:
-                            self.replay.clear_pending()
-                        else:
-                            self.replay.invalidate_pending()
+                self.abandon_stream()
             else:
                 self._flush_replay()
             self._send_handoff()  # a stream that ended without the CLI's end event
+
+    def abandon_stream(self) -> None:
+        """The stream broke off: keep a half-streamed message out of the replay log."""
+        with self._lock:
+            self._read_error = True
+            if self.replay is not None:
+                if self._preserve_prior and self.replay.log.pending_reset:
+                    self.replay.clear_pending()
+                else:
+                    self.replay.invalidate_pending()
 
     def _drain_replay(self, *, timeout: float | None = None) -> None:
         replay = self.replay

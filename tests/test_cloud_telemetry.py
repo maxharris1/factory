@@ -136,7 +136,7 @@ def test_host_scrub_removes_form_fields():
     stable = {"tool_use_id": "toolu_" + "ab12" * 10, "message": {"id": "msg_" + "cd34" * 10},
               "usage": {"input_tokens": 77}, "output": "approval policy: ask Max\n  10 passed in 0.2s\n"}
     event = stable | {"content": [{"text": " ".join(values)}]}
-    assert scrubber.scrub_event(event) == stable | {"content": [{"text": " ".join(["[redacted]"] * len(values))}]}
+    assert scrubber.scrub_event(event) == stable | {"content": [{"text": " ".join([telemetry.HIDDEN] * len(values))}]}
     assert event["content"][0]["text"] == " ".join(values)
 
 
@@ -150,7 +150,8 @@ def test_scrub_whole_learned_url_and_nested_form():
     scrubber = cloud.CloudEventScrubber()
     url = "https://upload.invalid/example?X-Amz-Signature=example"
     scrubber.learn_form(url, {})
-    assert scrubber.scrub_text(url) == "[redacted]"
+    assert scrubber.scrub_text(url) == telemetry.HIDDEN
+    assert scrubber.scrub_text(f"policy={url}&ok=1") == "policy=[redacted]&ok=1"
     assert scrubber.scrub_event({"form": {"Policy": "example"}}) == {"form": {"Policy": "[redacted]"}}
     assert "example" not in scrubber.scrub_text(r'{\"policy\":\"example\"}')
     assert scrubber.scrub_text("policy=[redacted]") == "policy=[redacted]"
@@ -900,6 +901,80 @@ def test_follower_finish_is_bounded_when_storage_hangs(host):
         release.set()
     assert time.monotonic() - began < 5
     assert (host.row()["exit_reason"], host.row()["events"]) == ("timed out; exit 1", 1)
+
+
+def test_follower_finish_timeout_drops_a_half_streamed_message(host):
+    storage = MemoryStorage()
+    follower = host.started(storage)
+    storage.put(1, said("whole"), {**said("half a mess", "msg_2"), "delta": True})
+    assert follower.poll_once() == 2
+    release = threading.Event()
+    storage.list_keys = lambda prefix: release.wait(30) and []
+    try:
+        assert follower.finish(1, "timed out", timeout=0.05)
+    finally:
+        release.set()
+    assert host.texts() == [(1, "whole")]
+
+
+@pytest.mark.parametrize("end", [
+    lambda follower: follower.finish(1, "timed out", timeout=0.1), lambda follower: follower.close(timeout=0.1),
+], ids=["finish", "close"])
+def test_follower_stop_during_raw_log_rotation_leaks_nothing(host, monkeypatch, end):
+    storage = MemoryStorage()
+    follower = host.started(storage, max_log_bytes=600)
+    raw_log = follower._session.raw_log
+    storage.put(1, {**said("half a mess"), "delta": True})
+    assert follower.poll_once() == 1
+    rotating, release, reopen = threading.Event(), threading.Event(), telemetry.EventLog._open
+
+    def slow_reopen(log, *, truncate=None):
+        if log is raw_log:
+            rotating.set()
+            release.wait(30)
+        return reopen(log, truncate=truncate)
+
+    monkeypatch.setattr(telemetry.EventLog, "_open", slow_reopen)
+    storage.put(2, {**said("x" * 500), "delta": True})
+    poll = threading.Thread(target=follower.poll_once)
+    poll.start()
+    try:
+        assert rotating.wait(10)
+        end(follower)
+    finally:
+        release.set()
+    poll.join(10)
+    follower._consumer.join(10)
+    assert not follower._consumer.is_alive()
+    assert raw_log._fd == -1
+    assert host.texts() == []
+
+
+def test_follower_restart_without_links_keeps_prior_redaction(host):
+    storage = MemoryStorage()
+    access_id, policy = "EXAMPLEACCESS9876543", "example-policy-blob"
+    link = UploadLink("k", 512, 30, "https://r2.example.invalid/bucket",
+                      {"x-amz-credential": f"{access_id}/20261227/auto/s3/aws4_request", "policy": policy})
+    first = host.started(storage, upload_links=[link])
+    todo = {"content": f"Upload with {access_id}", "activeForm": f"Uploading with {access_id}", "status": "in_progress"}
+    storage.put(1, said(f"using {access_id}"), said(f"then {policy}", "msg_2"),
+                {"type": "assistant", "message": {"id": "msg_3", "content": [tool_use("t1", "TodoWrite", todos=[todo])]}})
+    assert first.poll_once() == 3
+    first.close()
+    before = host.row()
+    assert before["current_task"] == f"Uploading with {telemetry.HIDDEN}"
+
+    second = host.started(storage)
+    storage.put(4, said(f"still {access_id} and {policy}", "msg_4"), said("plain words stay", "msg_5"))
+    assert second.poll_once() == 5
+    assert second.finish(0, "finished")
+    after, records = host.row(), host.records()
+    assert (after["events"], after["current_task"], after["plan"]) == (5, before["current_task"], before["plan"])
+    assert [item["text"] for item in records if item["kind"] == "assistant"] == [
+        f"using {telemetry.HIDDEN}", f"then {telemetry.HIDDEN}",
+        f"still {telemetry.HIDDEN} and {telemetry.HIDDEN}", "plain words stay"]
+    published = json.dumps([after, records])
+    assert access_id not in published and policy not in published
 
 
 def test_follower_redacts_upload_forms_from_the_stream_and_row(host):
