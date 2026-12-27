@@ -195,6 +195,16 @@ the draw fell inside an interval. [The route trace](../lib/eval_route_trace.py) 
 choice only on `picked: true` or `landed: true`. It reports a miss as `missed` with no harness
 and a guard reason without `landed` (an older sample) as `unclassified`. It never rebuilds
 eligibility from current settings ([tested](../tests/test_eval_route_trace.py)).
+
+For a repository and action with a [proof requirement](../lib/qa_proof_placement.py),
+the [device pool](../lib/device_pool.py) ranks only account and device pairs with
+fresh measurements for that harness, environment and probe set. A cloud claim
+has no measured pair. When qualification blocks placement, the [queue](../lib/queue.py)
+keeps the job pending past its timeout and other jobs can proceed. One
+`qa-proof-unqualified` flag per ticket names the missing capabilities and the
+operator's next step. A qualified pair waiting for capacity needs no flag
+([claim and timeout tests](../tests/test_qa_proof_placement.py)).
+
 Follow the QA path from [configuration](../lib/factory_md.py) through
 [dispatch](../lib/dispatch/qa.py) to [collection](../lib/qa_cloud.py).
 The [poller](../lib/poll/source.py) reads `qa.lane.prerequisites` from the
@@ -413,6 +423,11 @@ and pre-submission `RunnerOutage` (failing closed on `LaunchFailed` and
 presigned S3 upload links and smart app-boot briefs in canonical stage order
 (`setup`, `boot`, `doctor`, `fixtures_load`; [cloud briefs](../lib/brief/cloud_dev.py)),
 and cleans up S3 prefixes after completion ([worker tests](../tests/test_cloud_dev.py)).
+When the bundle secret scan rejects a ready build, the worker pushes and publishes
+nothing. It copies the uploaded files to an owner-only directory under
+`cloud-dev-recovery/` beside the queue database and records that path in the run's
+error. If the copy fails, it keeps the S3 prefix instead
+([rejection test](../tests/test_cloud_bundle.py)).
 A `claude-cloud` session never reports that it ended, so while a runner says
 `running` the worker checks S3 each tick. Once `handoff.md`, `manifest.json`, any
 listed attachments and a ready build's `changes.bundle` are all uploaded, it downloads
@@ -443,6 +458,10 @@ fast-forward ancestry, `handoff.md` head matching, and
 pinning PR Artifacts to the exact pushed commit SHA; UI `build`/`fix` `kind=ready`
 jobs require self-verification proof, while broken app environments fail cleanly
 via `kind=stuck` without a code bundle ([bundle tests](../tests/test_cloud_bundle.py)).
+The [bundle scanner](../lib/cloud_bundle.py) compares raw file contents in each
+commit with the same path at the scan base. An unrelated edit can leave an
+existing fixture intact. [Regression tests](../tests/test_cloud_bundle.py) cover
+changed private-key bodies, extra copies, moves and secrets removed before the tip.
 
 A box or device job finds `bin/guard` first on its PATH. Its `gh` and its
 pre-push hook [refuse text that reads as a secret](../lib/outbound.py) before it
