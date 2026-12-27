@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lib import artifact_store, cloud_dev, cloud_telemetry_collector, lane_limit
+from lib import artifact_store, cloud_bundle, cloud_dev, cloud_telemetry_collector, lane_limit
 from lib.brief.cloud_dev import (
     MAX_CLOUD_BRIEF_BYTES,
     CloudBrief,
@@ -1383,13 +1383,15 @@ class _LaunchedRun:
         runner_name: str = "claude-cloud",
         runner: _FakeRunner | None = None,
         storage: _MemoryStorage | None = None,
+        finalizer: cloud_dev.BundleFinalizer | None = None,
+        recovery_dir: Path | None = None,
     ) -> None:
         self.now = 100.0
         self.queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: self.now)
         self.storage = storage or _MemoryStorage()
         self.runner = runner or _FakeRunner()
         self.poster = _FakePoster()
-        self.finalizer = _RecordingFinalizer()
+        self.finalizer = finalizer or _RecordingFinalizer()
         factory = _factory()
         assert factory.qa is not None
         factory = replace(
@@ -1426,6 +1428,7 @@ class _LaunchedRun:
             publisher_for=lambda _t: _FakePublisher(),
             supported_actions=("plan", "build", "fix"),
             bundle_finalizer=self.finalizer,
+            recovery_dir=recovery_dir,
             clock=lambda: self.now,
         )
         assert self.worker.tick().launched == (self.job.id,)
@@ -1619,6 +1622,46 @@ def test_collection_downloads_each_uploaded_file_once(tmp_path: Path) -> None:
         run.upload(key, data.replace(b"claude-bot", b"cursor-bot"))
     run.assert_collected()
     assert storage.gets == dict.fromkeys(_READY_UPLOAD, 1)
+
+
+class _SecretFinalizer:
+    def __init__(self, *, unreadable_bundle: bool) -> None:
+        self.unreadable_bundle = unreadable_bundle
+
+    def finalize_bundle(self, job, factory, bundle_path, handoff_text):
+        if self.unreadable_bundle:
+            bundle_path.unlink()
+            bundle_path.mkdir()
+        raise cloud_bundle.BundleSecretError("secret scan blocked push (leak.py:github-token)")
+
+
+@pytest.mark.parametrize("fails", ["mkdir", "copy"])
+def test_secret_scan_rejection_keeps_storage_when_local_save_fails(tmp_path: Path, fails: str) -> None:
+    parent = tmp_path / "parent"
+    if fails == "mkdir":
+        parent.write_text("a file, so nothing can be created under it", encoding="utf-8")
+    recovery_dir = parent / "recovery"
+    run = _LaunchedRun(
+        tmp_path,
+        action="build",
+        finalizer=_SecretFinalizer(unreadable_bundle=fails == "copy"),
+        recovery_dir=recovery_dir,
+    )
+    for key, data in _READY_UPLOAD.items():
+        run.upload(key, data)
+
+    assert run.tick().failed == (run.job.id,)
+
+    prefix = cloud_dev.dev_prefix("maxharris1/factory", run.job.id)
+    assert run.storage.deleted_prefixes == []
+    assert run.storage.objects == {prefix + key: data for key, data in _READY_UPLOAD.items()}
+    assert run.poster.comments == []
+    assert run.states() == ("failed", "failed")
+    assert not recovery_dir.exists() or list(recovery_dir.iterdir()) == []
+    with run.queue.connect() as conn:
+        row = conn.execute("SELECT error FROM cloud_dev_runs WHERE job_id = ?", (run.job.id,)).fetchone()
+    assert prefix in row["error"]
+    assert "leak.py:github-token" in row["error"]
 
 
 def test_unparseable_upload_fails_while_status_is_running(tmp_path: Path) -> None:

@@ -15,10 +15,9 @@ This module runs exclusively on the trusted host inside `CloudJobWorker`:
    history rewrites, empty diffs, protected base branches, and newly added
    `160000` submodule gitlinks). Supports idempotent retries when `git push`
    already landed before a worker crash.
-4. Scans EVERY newly introduced blob (raw bytes via `git rev-list --objects` +
-   `git cat-file --batch`, closing add-then-delete intermediate commits and
-   NUL-byte binary smuggling), the full unified diff (`lib.secret_scan.scan_added`),
-   and every commit message — failing closed BEFORE pushing a single commit.
+4. Checks each changed path in every commit for secret occurrences beyond
+   those at the same path in the scan base. Scans raw blobs (including binary
+   files), the unified diff's added lines, and every commit message before push.
 5. Verifies `handoff.md` carries `kind=ready` matching the exact bundled tip
    SHA BEFORE pushing, and normalizes `head=<40-char-sha>`.
 6. Runs an optional host-side `pre_push_check` callback on a clean checkout
@@ -29,11 +28,13 @@ This module runs exclusively on the trusted host inside `CloudJobWorker`:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import subprocess
 import tempfile
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -292,6 +293,112 @@ def _reject_new_gitlinks(bare_dir: Path, diff_base: str, tip_sha: str, *, timeou
             )
 
 
+def _secret_occurrences(content: bytes) -> Counter[tuple[str, bytes]]:
+    occurrences: Counter[tuple[str, bytes]] = Counter()
+    for name, pattern in secret_scan.PATTERNS:
+        for match in pattern.finditer(content):
+            start = content.rfind(b"\n", 0, match.start()) + 1
+            end = match.end()
+            if name == "private-key":
+                marker = match.group().replace(b"BEGIN ", b"END ", 1)
+                closing = content.find(marker, end)
+                end = closing + len(marker) if closing >= 0 else len(content)
+            newline = content.find(b"\n", end)
+            span = content[start:newline] if newline >= 0 else content[start:]
+            occurrences[name, hashlib.sha256(span).digest()] += 1
+    return occurrences
+
+
+def _changed_blob_entries(
+    bare_dir: Path, diff_base: str, tip_sha: str, *, timeout: float
+) -> list[tuple[bytes, bytes]]:
+    proc = _run_git(
+        ["log", "--raw", "-z", "--no-renames", "--no-abbrev", "--format=", f"{diff_base}..{tip_sha}"],
+        cwd=bare_dir,
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        raise BundleError("git log --raw failed during blob scan")
+    fields = proc.stdout.split(b"\0")
+    if fields.pop() or len(fields) % 2:
+        raise BundleError("incomplete git log --raw record")
+    entries: dict[tuple[bytes, bytes], None] = {}
+    for header, path in zip(fields[::2], fields[1::2], strict=True):
+        record = re.fullmatch(rb":[0-7]{6} ([0-7]{6}) [0-9a-f]{40} ([0-9a-f]{40}) ([AMDT])", header)
+        if not record or not path:
+            raise BundleError("malformed git log --raw record")
+        mode, oid, status = record.groups()
+        if status == b"D":
+            if mode != b"000000" or oid != b"0" * 40:
+                raise BundleError("invalid git log deletion")
+            continue
+        if mode == b"160000":
+            raise BundleValidationError("bundle introduces or modifies forbidden submodule gitlink")
+        if mode not in (b"100644", b"100755", b"120000") or oid == b"0" * 40:
+            raise BundleError("invalid git log blob entry")
+        entries[path, oid] = None
+    return list(entries)
+
+
+def _base_tree_blobs(bare_dir: Path, diff_base: str, *, timeout: float) -> dict[bytes, bytes]:
+    proc = _run_git(["ls-tree", "-r", "-z", diff_base], cwd=bare_dir, timeout=timeout)
+    if proc.returncode != 0:
+        raise BundleError("git ls-tree failed during blob scan")
+    records = proc.stdout.split(b"\0")
+    if records.pop():
+        raise BundleError("incomplete git ls-tree record")
+    blobs: dict[bytes, bytes] = {}
+    for record in records:
+        header, _, path = record.partition(b"\t")
+        entry = re.fullmatch(rb"((?:100644|100755|120000) blob|160000 commit) ([0-9a-f]{40})", header)
+        if not path or not entry:
+            raise BundleError("malformed git ls-tree record")
+        kind, oid = entry.groups()
+        if kind != b"160000 commit":
+            blobs[path] = oid
+    return blobs
+
+
+def _read_blobs(
+    bare_dir: Path, oids: list[bytes], *, remaining_bytes: int, timeout: float
+) -> tuple[dict[bytes, bytes], int]:
+    if not oids:
+        return {}, remaining_bytes
+    batch_in = b"\n".join(oids) + b"\n"
+    meta = _run_git(["cat-file", "--batch-check"], cwd=bare_dir, input_bytes=batch_in, timeout=timeout)
+    headers = meta.stdout.split(b"\n")
+    if meta.returncode != 0 or headers.pop() or len(headers) != len(oids):
+        raise BundleError("incomplete git cat-file --batch-check output")
+
+    sizes: list[int] = []
+    for oid, header in zip(oids, headers, strict=True):
+        record = re.fullmatch(rb"([0-9a-f]{40}) blob ([0-9]{1,20})", header)
+        if not record or record[1] != oid:
+            raise BundleError("missing or invalid blob in git cat-file --batch-check")
+        sizes.append(int(record[2]))
+    remaining_bytes -= sum(sizes)
+    if remaining_bytes < 0:
+        raise BundleValidationError("blobs exceed secret-scan byte limit")
+
+    data = _run_git(["cat-file", "--batch"], cwd=bare_dir, input_bytes=batch_in, timeout=timeout)
+    if data.returncode != 0:
+        raise BundleError("git cat-file --batch failed during blob scan")
+    blobs: dict[bytes, bytes] = {}
+    pos = 0
+    for oid, header, size in zip(oids, headers, sizes, strict=True):
+        if not data.stdout.startswith(header + b"\n", pos):
+            raise BundleError("unexpected git cat-file --batch header")
+        start = pos + len(header) + 1
+        end = start + size
+        if not data.stdout.startswith(b"\n", end):
+            raise BundleError("truncated blob payload from git cat-file --batch")
+        blobs[oid] = data.stdout[start:end]
+        pos = end + 1
+    if pos != len(data.stdout):
+        raise BundleError("unexpected trailing git cat-file --batch data")
+    return blobs, remaining_bytes
+
+
 def _scan_introduced_blobs(
     bare_dir: Path,
     diff_base: str,
@@ -300,95 +407,30 @@ def _scan_introduced_blobs(
     max_scan_bytes: int,
     timeout: float,
 ) -> None:
-    """Scan EVERY newly introduced blob in `diff_base..tip_sha` (raw bytes).
-
-    Closes intermediate add-then-delete commits, NUL-byte binary smuggling, and
-    `.gitattributes -diff` bypasses that net `git diff` alone would miss.
-    """
-    obj_proc = _run_git(
-        ["rev-list", "--objects", f"{diff_base}..{tip_sha}"],
-        cwd=bare_dir,
-        timeout=timeout,
-    )
-    if obj_proc.returncode != 0:
-        raise BundleError("git rev-list --objects failed during blob scan")
-
-    oid_to_path: dict[str, str] = {}
-    for line in obj_proc.stdout.decode("utf-8", errors="replace").splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        oid, _, relpath = stripped.partition(" ")
-        if _SHA40_RE.fullmatch(oid):
-            oid_to_path.setdefault(oid, relpath.strip() or oid[:12])
-    if not oid_to_path:
+    entries = _changed_blob_entries(bare_dir, diff_base, tip_sha, timeout=timeout)
+    oids = sorted({oid for _, oid in entries})
+    blobs, remaining = _read_blobs(bare_dir, oids, remaining_bytes=max_scan_bytes, timeout=timeout)
+    occurrences = {oid: _secret_occurrences(content) for oid, content in blobs.items()}
+    flagged = [(path, oid) for path, oid in entries if occurrences[oid]]
+    if not flagged:
         return
 
-    batch_in = ("\n".join(oid_to_path.keys()) + "\n").encode("ascii")
-    meta_proc = _run_git(
-        ["cat-file", "--batch-check=%(objecttype) %(objectsize) %(objectname)"],
-        cwd=bare_dir,
-        input_bytes=batch_in,
-        timeout=timeout,
-    )
-    if meta_proc.returncode != 0:
-        raise BundleError("git cat-file --batch-check failed during blob scan")
+    base = _base_tree_blobs(bare_dir, diff_base, timeout=timeout)
+    needed = {base[path] for path, _ in flagged if path in base} - occurrences.keys()
+    originals, _ = _read_blobs(bare_dir, sorted(needed), remaining_bytes=remaining, timeout=timeout)
+    occurrences.update((oid, _secret_occurrences(content)) for oid, content in originals.items())
 
-    blob_oids: list[str] = []
-    total_bytes = 0
-    for line in meta_proc.stdout.decode("utf-8", errors="replace").splitlines():
-        parts = line.strip().split()
-        if len(parts) != 3:
+    hits: dict[str, None] = {}
+    for path, oid in flagged:
+        if base.get(path) == oid:
             continue
-        otype, size_s, oid = parts
-        if otype != "blob":
-            continue
-        size = int(size_s)
-        total_bytes += size
-        if total_bytes > max_scan_bytes:
-            raise BundleValidationError(
-                f"newly introduced blobs exceed secret-scan byte limit ({max_scan_bytes} bytes)"
-            )
-        blob_oids.append(oid)
-
-    if not blob_oids:
-        return
-
-    data_proc = _run_git(
-        ["cat-file", "--batch"],
-        cwd=bare_dir,
-        input_bytes=("\n".join(blob_oids) + "\n").encode("ascii"),
-        timeout=timeout,
-    )
-    if data_proc.returncode != 0:
-        raise BundleError("git cat-file --batch failed during blob scan")
-
-    buf = data_proc.stdout
-    pos = 0
-    hits: list[str] = []
-    seen_hits: set[tuple[str, str]] = set()
-    for _ in blob_oids:
-        nl = buf.find(b"\n", pos)
-        if nl < 0:
-            raise BundleError("unexpected EOF parsing git cat-file --batch output")
-        header = buf[pos:nl].decode("utf-8", errors="replace").split()
-        if len(header) < 3 or header[1] != "blob":
-            raise BundleError(f"unexpected git cat-file --batch header: {header!r}")
-        oid = header[0]
-        size = int(header[2])
-        start = nl + 1
-        end = start + size
-        if end > len(buf):
-            raise BundleError("truncated blob payload from git cat-file --batch")
-        content = buf[start:end]
-        pos = end + 1  # trailing LF after each object
-        relpath = oid_to_path.get(oid, oid[:12])
-        for name, pattern in secret_scan.PATTERNS:
-            if pattern.search(content) and (relpath, name) not in seen_hits:
-                seen_hits.add((relpath, name))
-                hits.append(f"{relpath}:{name}")
+        added = occurrences[oid]
+        if path in base:
+            added = added - occurrences[base[path]]
+        for name, _ in added:
+            hits[f"{path.decode('utf-8', errors='replace')}:{name}"] = None
     if hits:
-        raise BundleSecretError(f"secret scan blocked push ({', '.join(hits[:8])})")
+        raise BundleSecretError(f"secret scan blocked push ({', '.join(list(hits)[:8])})")
 
 
 def _rewrite_ready_head(

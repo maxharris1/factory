@@ -94,6 +94,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from lib import account_doctor, device_sync, epoch, lane_limit, live_settings, usage_readings
+from lib import qa_proof_placement as proof_placement
 from lib.device_sync import NOTHING_BLOCKED, Blocked
 from lib.machines_yml import (
     Device,
@@ -422,11 +423,13 @@ def offered(
     loads: AccountLoads,
     avoid: Collection[str] = frozenset(),
     allowed: Collection[str] | None = None,
+    qualified: set[tuple[str, str]] | None = None,
 ) -> dict[str, tuple[tuple[bool, Fraction, bool, int], Device]]:
     best: dict[str, tuple[tuple[bool, Fraction, bool, int], Device]] = {}
     for rank, device in _ranked_free(config, harness, used, blocked, avoid, allowed):
         for account in loads.taking_work(config, device.name, harness):
-            best.setdefault(account, (rank, device))
+            if qualified is None or (account, device.name) in qualified:
+                best.setdefault(account, (rank, device))
     return best
 
 
@@ -438,13 +441,14 @@ def choose_pair(
     loads: AccountLoads,
     avoid: Collection[str] = frozenset(),
     allowed: Collection[str] | None = None,
+    qualified: set[tuple[str, str]] | None = None,
 ) -> tuple[str, Device] | None:
     """The account to run the next job and its best free device, or None (#1315).
 
     The avoid flag leads, so a device in `avoid` is used only when no other
     pair exists (#218).
     """
-    best = offered(config, harness, used, blocked, loads, avoid, allowed)
+    best = offered(config, harness, used, blocked, loads, avoid, allowed, qualified)
     if not best:
         return None
 
@@ -743,25 +747,46 @@ class DevicePool:
             blocked = placement_blocked(connection, now, config, self.head())
             used = _used(connection, config)
             loads = account_loads(connection, config, now)
-            if choose_pair(config, harness, used, blocked, loads) is None:
+            requirements = proof_placement.claim_requirements(connection)
+            if not requirements and choose_pair(config, harness, used, blocked, loads) is None:
                 connection.commit()
                 return None
+            qualifications = {}
             for candidate in claim_order(
                 connection, harness, now=now, serving=config.serving(harness), venue="local"
             ):
                 if candidate.id in excluded:
                     continue
-                allowed = pins.get(candidate.repo.lower())
-                pair = choose_pair(config, harness, used, blocked, loads, allowed=allowed)
+                key = (candidate.repo.lower(), candidate.action)
+                allowed = pins.get(key[0])
+                if key in requirements and key not in qualifications:
+                    pairs = (
+                        (account, device)
+                        for device in config.devices
+                        if device.takes_new(harness) and (allowed is None or device.name in allowed)
+                        for account in loads.signed_in_on(config, device.name, harness)
+                    )
+                    qualifications[key] = proof_placement.qualify(
+                        connection, config, requirements[key], harness, pairs, now
+                    )
+                qualified, detail = qualifications.get(key, (None, None))
+                if detail is not None:
+                    proof_placement.hold(connection, candidate, detail, now)
+                    continue
+                if qualified:
+                    proof_placement.clear_hold(connection, candidate)
+                pair = choose_pair(config, harness, used, blocked, loads, allowed=allowed, qualified=qualified)
                 if pair is not None:
                     break
+                if qualified:
+                    proof_placement.hold(connection, candidate, None, now)
             else:
                 connection.commit()
                 return None
             dropped = _lost_on(connection, candidate.id)
             if dropped == pair[1].name:
                 pair = choose_pair(
-                    config, harness, used, blocked, loads, avoid={dropped}, allowed=allowed
+                    config, harness, used, blocked, loads, avoid={dropped}, allowed=allowed, qualified=qualified
                 )
                 assert pair is not None
             account, device = pair
