@@ -759,6 +759,12 @@ class DevicePool:
                 if candidate.id in excluded:
                     continue
                 key = (candidate.repo.lower(), candidate.action)
+                if key in requirements:
+                    pending = proof_placement.open_submission(connection, candidate.id)
+                    if pending is not None:
+                        detail = proof_placement.unconfirmed_detail(pending)
+                        proof_placement.hold(connection, candidate, detail, now)
+                        continue
                 allowed = pins.get(key[0])
                 if key in requirements and key not in qualifications:
                     pairs = (
