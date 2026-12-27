@@ -613,6 +613,107 @@ def test_cloud_worker_build_e2e_ui_self_verify_degraded_env_and_aut0_pr_routing(
     assert "self-verify" in posted_body
 
 
+def test_secret_scan_rejection_saves_work_privately_without_push_or_publish(tmp_path: Path) -> None:
+    origin, sandbox, base_sha = _init_origin_and_sandbox(tmp_path)
+    _git(["checkout", "-b", "factory/issue-7600"], sandbox)
+    planted = "ghp_" + ("A" * 36)
+    (sandbox / "leak.py").write_text(f'TOKEN = "{planted}"\n', encoding="utf-8")
+    _git(["add", "leak.py"], sandbox)
+    _git(["commit", "-m", "add config"], sandbox)
+    head_sha = _git(["rev-parse", "HEAD"], sandbox)
+    bundle_path = tmp_path / "leak.bundle"
+    _git(["bundle", "create", str(bundle_path), f"{base_sha}..HEAD"], sandbox)
+    upload = {
+        "handoff.md": (
+            f"<!-- orch:v1 kind=ready from=claude-bot role=builder head={head_sha} -->\nReady.\n"
+        ).encode("utf-8"),
+        "manifest.json": json.dumps(
+            {"summary": "Layout.", "attachments": [{"file": "after.png", "alt": "Updated view"}]}
+        ).encode("utf-8"),
+        "artifacts.tar.gz": _make_tar_gz({"after.png": _png_bytes()}),
+        "changes.bundle": bundle_path.read_bytes(),
+    }
+
+    queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: 100.0)
+    storage = _MemoryStorage()
+    runner = _FakeRunner()
+    gh_pub = _FakePublisher("github")
+    poster = _FakePoster()
+    recovery_dir = tmp_path / ("recovery-" + "r" * 150)
+    logs: list[str] = []
+    worker = cloud_dev.CloudJobWorker(
+        queue,
+        storage=storage,
+        runners={"claude-cloud": runner},
+        repo_context=lambda _repo: cloud_dev.CloudRepoContext(
+            factory=_factory(), visibility="public", tracker="github"
+        ),
+        poster=poster,
+        publisher_for=lambda _tracker: gh_pub,
+        supported_actions=("build",),
+        bundle_finalizer=cloud_bundle.CloudBundleFinalizer(
+            remote_url_for=lambda _repo: str(origin), ensure_pr=lambda _j, _f, _b, _h: "7601"
+        ),
+        recovery_dir=recovery_dir,
+        clock=lambda: 100.0,
+        log=logs.append,
+    )
+    job = queue.enqueue(
+        JobRequest(
+            repo="maxharris1/factory",
+            ticket_id="7600",
+            action="build",
+            recipient="claude",
+            source_comment_id="c-leak",
+            timeout_seconds=1800,
+            head=base_sha,
+            detail=json.dumps(
+                {
+                    "action": "build",
+                    "gitBranchName": "factory/issue-7600",
+                    "brief_text": "Touches: leak.py\nAdd config.",
+                    "venue": {"venue": "cloud", "reason": "weighted-draw-cloud"},
+                }
+            ),
+        ),
+        dedupe_key="leaked-build",
+    )
+    assert worker.tick().launched == (job.id,)
+    prefix = cloud_dev.dev_prefix("maxharris1/factory", job.id)
+    storage.objects.update({prefix + name: data for name, data in upload.items()})
+    runner.statuses["agent-1"] = "ended"
+
+    assert worker.tick().failed == (job.id,)
+
+    assert _git(["branch", "--list", "factory/issue-7600"], origin) == ""
+    assert gh_pub.published == []
+    assert poster.calls == []
+
+    (saved,) = recovery_dir.iterdir()
+    assert recovery_dir.stat().st_mode & 0o777 == 0o700
+    assert saved.stat().st_mode & 0o777 == 0o700
+    assert {path.name: path.read_bytes() for path in saved.iterdir()} == upload
+    assert {path.stat().st_mode & 0o777 for path in saved.iterdir()} == {0o600}
+    assert storage.deleted_prefixes == [prefix]
+
+    fresh = tmp_path / "fresh"
+    _git(["clone", str(origin), str(fresh)], tmp_path)
+    assert head_sha in _git(["bundle", "list-heads", str(saved / "changes.bundle")], fresh)
+    _git(["fetch", str(saved / "changes.bundle"), "HEAD"], fresh)
+    assert _git(["rev-parse", "FETCH_HEAD"], fresh) == head_sha
+
+    with queue.connect() as conn:
+        job_row = conn.execute("SELECT state FROM jobs WHERE id = ?", (job.id,)).fetchone()
+        run_row = conn.execute(
+            "SELECT state, error FROM cloud_dev_runs WHERE job_id = ?", (job.id,)
+        ).fetchone()
+    assert (job_row["state"], run_row["state"]) == ("failed", "failed")
+    assert str(saved) in run_row["error"]
+    assert "leak.py:github-token" in run_row["error"]
+    assert any(f"git fetch {saved / 'changes.bundle'} HEAD" in line for line in logs)
+    assert planted not in run_row["error"] + "".join(logs)
+
+
 def test_cloud_bundle_blocks_intermediate_secret_binary_nul_merge_and_retries_idempotently(
     tmp_path: Path,
 ) -> None:
