@@ -48,6 +48,42 @@ pass tests. It omits criterion prose from the general preview and the rendered
 brief from combined `--handoffs` output. Run `--handoffs` on the draft alone
 to inspect the full proposed brief locally.
 
+## Check retained full-stack proof before reusing a lane
+
+Run the [audit](../scripts/qa_lane_audit.py) on a private, read-only copy with
+the original owner/repo/ticket/run/lane directory structure. Keep the reduced
+operator export local. Run
+`python3 scripts/qa_lane_audit.py --evidence-root "$ABSOLUTE_ROOT" < receipt.json`.
+See the [synthetic export](../tests/test_qa_lane_audit.py) for an example.
+
+* Supply a JSON object with `target` and a `runs` list, up to 20 observations.
+  Set the target from the requested report. Include `repo`, `ticket` (string),
+  full `head`, `run_id`, actual `runner`, `account` alias, `environment` revision
+  alias and full `worker` commit. Match the first run to the report and compare
+  later natural runs on the same configuration.
+* For each run independently copy those fields from the dispatch record,
+  selected account and hosted session. Include `lane` (integer), `source`
+  (dispatched), `scope` (full), `report` (PASS), assigned `method` and
+  `scenarios` (lane IDs such as s-1). Only mark `account_confirmed` true
+  with attempt-bound evidence. Check the actual hosted identity after fallback.
+* In that same lane record `node` from node --version. Use true only for observed
+  `cold_start`, `playwright_chromium`, `browser_assertion`, `private_docker`,
+  `supabase_reset_readback` and `cleanup`. Inspect the screenshot and assertion,
+  daemon isolation, disposable reset, seed readback and teardown. Record
+  `shared_host_socket` and `production_access` as false only if excluded.
+* Use integer epoch seconds for `started` and `ended` from actual execution.
+  Use consistent private aliases for `sandbox`, `workspace`, `ports` (namespace
+  and allocation) and `database`. Only mark `cross_read_denied` true with
+  observed isolation from the concurrent lane. Leave unknown facts null.
+
+The audit checks retained bytes against the post-scrub manifest and compares
+the head, result and required scenario files with the export. Runtime facts
+are operator observations. The audit cannot authenticate those observations
+or judge screenshot contents. A single PASS can have intact evidence while
+reuse remains BLOCKED (exit 2). CORROBORATED requires distinct cold runs
+with overlapping isolation proof. Neither outcome modifies QA, scheduling,
+or the [promotion criteria](../lib/project_readiness.py).
+
 ## Explain a QA runner choice
 
 Use the [routing explainer](../scripts/qa_routing_explain.py) with a trusted
