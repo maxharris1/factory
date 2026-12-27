@@ -202,8 +202,35 @@ fresh measurements for that harness, environment and probe set. A cloud claim
 has no measured pair. When qualification blocks placement, the [queue](../lib/queue.py)
 keeps the job pending past its timeout and other jobs can proceed. One
 `qa-proof-unqualified` flag per ticket names the missing capabilities and the
-operator's next step. A qualified pair waiting for capacity needs no flag
-([claim and timeout tests](../tests/test_qa_proof_placement.py)).
+operator's next step. A qualified pair waiting for capacity needs no flag.
+Each such claim is an attempt in `qa_proof_attempts`, which is never pruned. A start
+rechecks the claimed pair as it records the worker, and a refused start launches
+nothing and requeues the job. A submitted attempt settles only when its worker is
+confirmed gone or its harness provably never ran. A timeout cannot fail that job.
+After a link drop or device loss the same row can return to the queue with the
+attempt still submitted. While the requirement applies, that submission blocks
+claims, starts, retries and [failover](../lib/dispatch/jobs.py) for the same
+repository, ticket, action, source comment and head
+([placement and recovery tests](../tests/test_qa_proof_placement.py)).
+
+A build or fix can also need a host capability, today only `docker`. The need
+comes from the trusted base's [`capabilities` rules](../lib/factory_md.py), matched
+against the ticket's `Touches:` paths and the PR's changed files, plus any
+[`Requires:` line](../lib/feeder_gates.py), which can only add one. A changed-files
+list that is unread, or that contradicts GitHub's own count, counts as a match.
+Dispatch stamps the need on the job. Retries, replays and failovers keep it and add
+what the ticket needs by then
+([dispatch tests](../tests/test_dispatch_capabilities.py)). While a project has a
+rule or a queued job has a need, the [device monitor](../lib/device_monitor.py)
+runs `docker info` as each account's bot user. The device pool places the job only
+on a pair where that passed recently, within the project's pins. An installed CLI
+that is refused the daemon does not count. With no such pair the job stays queued
+under a `capability-unqualified` flag and other jobs proceed
+([placement tests](../tests/test_device_pool.py),
+[live journey](../skills/factory/verify-factory/features/dashboard-inbox-capability.md)).
+[Venue routing](../lib/venue_routing.py) keeps such a job local, even under a cloud
+override, because no cloud environment is verified to offer Docker
+([venue tests](../tests/test_venue_routing.py)).
 
 Follow the QA path from [configuration](../lib/factory_md.py) through
 [dispatch](../lib/dispatch/qa.py) to [collection](../lib/qa_cloud.py).
@@ -433,6 +460,16 @@ A `claude-cloud` session never reports that it ended, so while a runner says
 listed attachments and a ready build's `changes.bundle` are all uploaded, it downloads
 them, stops the session and collects the run from those copies. A failed or short
 download leaves the session and its uploads alone until the next tick.
+
+Unless `ORCH_TELEMETRY=off`, each launch also carries an upload form scoped to the
+attempt's telemetry prefix (left out when the collector would clip the task text), and
+the worker keeps one [follower](../lib/cloud_telemetry.py) per launched run. It reads
+new batches every second into the same `job_telemetry` row and `stream.jsonl` a local
+run writes. Each tick also reads them before it returns, for at most 20 seconds, so
+slow storage cannot hold up heartbeats. `--once` reads every run's uploads before it
+exits, and gives up on a run only after 20 seconds without a new batch. A restarted
+worker resumes its runs. A telemetry failure never fails the job
+([follower tests](../tests/test_cloud_dev.py)).
 
 The long-running worker writes a [health heartbeat](../lib/health.py) naming the
 commit it loaded, so [self-heal](../lib/heal.py) restarts it when the checkout moves

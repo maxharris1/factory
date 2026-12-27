@@ -216,7 +216,7 @@ def _cloud_dev_worker(argv: list[str]) -> int:
             stops: SimpleQueue[int] = SimpleQueue()
             signal.signal(signal.SIGTERM, lambda signum, _frame: stops.put(signum))
             if args.once:
-                worker.tick()
+                worker.tick(once=True)
                 return 0
             machines = health.load_machines(None)
             with health.Beater(path, health.CLOUD_DEV_WORKER, devices=[orch_host(machines)],

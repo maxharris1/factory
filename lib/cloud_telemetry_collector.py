@@ -71,7 +71,7 @@ _COUNTS = re.compile(
 _FORM_ASSIGNMENT = re.compile(
     r"""(?i)\b((?:x-amz-(?:signature|credential|security-token)|awsaccesskeyid|signature)(?:\\?["'])?\s*[:=]\s*"""
     r"""|policy(?:\s*=\s*|\\?["']\s*:\s*))"""
-    r"""(?:\\"[^"\n]*"?|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|(?:\[redacted\]|[^\s'"&,;}\])])+)"""
+    r"""(?:\\"[^"\n]*"?|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|(?:\[redacted(?:-env)?\]|[^\s'"&,;}\])])+)"""
 )
 
 _USAGE_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")

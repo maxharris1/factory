@@ -7,7 +7,7 @@ import json
 import re
 import sqlite3
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Literal, TypeVar
@@ -44,6 +44,7 @@ from lib.dispatch.helpers import (
     local_has_capacity_on,
     plan_mode_of,
     resolve_venue_payload,
+    ticket_capabilities,
 )
 from lib.dispatch.retry import _harness_job_active
 from lib.dispatch.types import Comment, TrackedTicket
@@ -52,6 +53,7 @@ from lib.grok_delivery import GrokDeliveryError, PullDriverDelivery, wake_body
 from lib.handoff import HandoffError, parse_comment
 from lib.max_actions import wait_facts, wait_of
 from lib.pre_ready import planned
+from lib.qa_proof_placement import JOB_CAPABILITIES
 from lib.queue import (
     HARNESS_ACTIONS,
     LOCAL_GATE_EVENTS,
@@ -1017,6 +1019,11 @@ class DetailMixin:
             context["plan_mode"] = resolved_mode
         if ticket.factory_md is not None or planner_pick is not None:
             context["routing"] = _routing_payload(ticket, planner=planner_pick)
+        required_capabilities = ticket_capabilities(
+            ticket, action=action, kind="rebase" if rebase_step is not None else kind
+        )
+        if required_capabilities:
+            context[JOB_CAPABILITIES] = required_capabilities
         if (
             venue_payload := self._resolve_venue_payload(
                 ticket,
@@ -1025,6 +1032,7 @@ class DetailMixin:
                 kind=kind,
                 is_rebase=(rebase_step is not None),
                 planner_harness=None if planner_pick is None else planner_pick.harness,
+                required_capabilities=required_capabilities,
             )
         ) is not None:
             context["venue"] = venue_payload
@@ -1510,6 +1518,7 @@ class DetailMixin:
         kind: str | None = None,
         is_rebase: bool = False,
         planner_harness: str | None = None,
+        required_capabilities: Collection[str] = (),
     ) -> dict[str, object] | None:
         if action not in VENUE_ACTION_ROLE:
             return None
@@ -1548,6 +1557,7 @@ class DetailMixin:
                 kind=kind,
                 is_rebase=is_rebase,
                 local_has_capacity=_cap(connection),
+                required_capabilities=required_capabilities,
             )
         try:
             with self._connect() as conn:
@@ -1558,6 +1568,7 @@ class DetailMixin:
                     kind=kind,
                     is_rebase=is_rebase,
                     local_has_capacity=_cap(conn),
+                    required_capabilities=required_capabilities,
                 )
         except sqlite3.Error:
             return None

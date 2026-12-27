@@ -1,3 +1,6 @@
+import contextlib
+import importlib.util
+import io
 import fcntl
 import itertools
 import json
@@ -5,13 +8,18 @@ import os
 import re
 import resource
 import shlex
+import shutil
+import socket
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from email import message_from_bytes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from socketserver import TCPServer
 from urllib.parse import quote, quote_plus, urlencode
 
@@ -19,8 +27,8 @@ import pytest
 
 from lib import cloud_telemetry as cloud
 from lib import cloud_telemetry_collector as collect
-from lib import suite_slot, telemetry
-from lib.qa_storage import UploadLink
+from lib import pricing, suite_slot, telemetry
+from lib.qa_storage import StorageError, UploadLink
 
 
 def test_seq_buffer_dedupes_and_orders():
@@ -131,7 +139,7 @@ def test_host_scrub_removes_form_fields():
     stable = {"tool_use_id": "toolu_" + "ab12" * 10, "message": {"id": "msg_" + "cd34" * 10},
               "usage": {"input_tokens": 77}, "output": "approval policy: ask Max\n  10 passed in 0.2s\n"}
     event = stable | {"content": [{"text": " ".join(values)}]}
-    assert scrubber.scrub_event(event) == stable | {"content": [{"text": " ".join(["[redacted]"] * len(values))}]}
+    assert scrubber.scrub_event(event) == stable | {"content": [{"text": " ".join([telemetry.HIDDEN] * len(values))}]}
     assert event["content"][0]["text"] == " ".join(values)
 
 
@@ -145,7 +153,8 @@ def test_scrub_whole_learned_url_and_nested_form():
     scrubber = cloud.CloudEventScrubber()
     url = "https://upload.invalid/example?X-Amz-Signature=example"
     scrubber.learn_form(url, {})
-    assert scrubber.scrub_text(url) == "[redacted]"
+    assert scrubber.scrub_text(url) == telemetry.HIDDEN
+    assert scrubber.scrub_text(f"policy={url}&ok=1") == "policy=[redacted]&ok=1"
     assert scrubber.scrub_event({"form": {"Policy": "example"}}) == {"form": {"Policy": "[redacted]"}}
     assert "example" not in scrubber.scrub_text(r'{\"policy\":\"example\"}')
     assert scrubber.scrub_text("policy=[redacted]") == "policy=[redacted]"
@@ -597,6 +606,410 @@ def test_collector_counters_mode_uploads_counts_without_tool_output(sandbox, s3)
     for upto in range(2, len(records) + 1, 2):
         assert summary(events[:upto]) == summary(records[:upto])
     assert summary(events)[2:6] == (2, 7, 2, 12)
+
+
+class MemoryStorage:
+    def __init__(self):
+        self.objects, self.fetched, self.broken = {}, [], set()
+
+    def put(self, first, *events, raw=None, **header):
+        last = first + len(events) - 1 if events else first
+        rows = [dict(v=1, job_id="job", attempt=2, harness="claude", source="transcript", batch=1,
+                     first_seq=first, last_seq=last, final=False) | header,
+                *({"seq": seq, "event": event} for seq, event in enumerate(events, first))]
+        key = cloud.batch_key(PREFIX, first, last)
+        self.objects[key] = raw or "".join(json.dumps(row) + "\n" for row in rows).encode()
+        return key
+
+    def list_keys(self, prefix):
+        if "list" in self.broken:
+            raise StorageError("list failed at https://upload.invalid/private")
+        return [key for key in self.objects if key.startswith(prefix)]
+
+    def fetch(self, key, dest, max_bytes):
+        self.fetched.append(key)
+        if key in self.broken:
+            raise StorageError(f"fetch {key}: HTTP 503")
+        if len(self.objects[key]) > max_bytes:
+            raise StorageError(f"fetch {key}: more than {max_bytes} bytes")
+        dest.write_bytes(self.objects[key])
+        return True
+
+
+class Host:
+    def __init__(self, tmp_path, replay_base):
+        self.db, self.log, self.root = tmp_path / "orch.db", [], replay_base / "replay"
+        self.replay = self.root / "claude-bot" / "job"
+        for path, mode in ((self.root, 0o755), (self.replay.parent, 0o750)):
+            path.mkdir()
+            path.chmod(mode)
+
+    def follow(self, storage, *, environ=(), bot="claude-bot", harness="claude", **options):
+        options = dict(background=False) | options
+        return cloud.CloudRunFollower(
+            storage, connect=lambda: sqlite3.connect(self.db), database=self.db, job_id="job", attempt=2, bot=bot,
+            repo="acme/demo", harness=harness, artifact_prefix="dev/demo/job/", log=self.log.append,
+            environ={"ORCH_REPLAY_ROOT": str(self.root), "ORCH_JOB_STATE_DIR": "/nonexistent"} | dict(environ),
+            **options)
+
+    def started(self, storage, **options):
+        follower = self.follow(storage, **options)
+        assert follower.start()
+        return follower
+
+    def row(self):
+        with contextlib.closing(sqlite3.connect(self.db)) as connection:
+            connection.row_factory = sqlite3.Row
+            return dict(connection.execute("SELECT * FROM job_telemetry WHERE job_id = 'job'").fetchone())
+
+    def records(self):
+        paths = [self.replay / name for name in ("stream.jsonl.1", "stream.jsonl")]
+        return [json.loads(line) for path in paths if path.exists() for line in path.read_text().splitlines()]
+
+    def texts(self):
+        return [(item["seq"], item["text"]) for item in self.records()]
+
+
+@pytest.fixture
+def host(tmp_path):
+    base = Path(tempfile.mkdtemp(prefix="replay-", dir="/tmp")).resolve()
+    base.chmod(0o755)
+    yield Host(tmp_path, base)
+    shutil.rmtree(base)
+
+
+def test_follower_delivery_duplicates_reordering_and_gaps(host):
+    storage = MemoryStorage()
+    follower = host.started(storage)
+    storage.put(3, said("three"), said("four"))
+    assert follower.poll_once() == 0
+    storage.put(1, said("one"), said("two"))
+    storage.put(1, said("one"), said("two"), said("three"), said("four"), said("five"))
+    assert follower.poll_once() == 5
+    five = list(enumerate(("one", "two", "three", "four", "five"), 1))
+    assert host.texts() == five
+    assert follower.poll_once() == 0
+    assert len(storage.fetched) == 3
+
+    storage.put(8, said("eight"))
+    storage.put(7, said("seven"), dropped=2)
+    assert follower.poll_once() == 0
+    assert host.texts() == five
+    assert follower.finish(0)
+    assert host.texts() == [*five, (6, "seven"), (7, "eight")]
+    assert host.row()["events"] == 7
+    assert [line for line in host.log if "6-6" in line] and [line for line in host.log if "dropped 2" in line]
+
+
+def test_follower_background_poll_streams_without_a_worker_tick(host):
+    storage = MemoryStorage()
+    follower = host.started(storage, background=True, poll_interval=0.01)
+    storage.put(1, said("live"))
+    deadline = time.monotonic() + 10
+    while not (host.replay / "stream.jsonl").exists() or not host.texts():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    storage.put(2, said("last"))
+    assert follower.finish(0)
+    assert host.texts() == [(1, "live"), (2, "last")]
+
+
+def dashboard():
+    path = Path(cloud.__file__).parents[1] / "deploy" / "factory-dashboard-http.py"
+    spec = importlib.util.spec_from_file_location("factory_dashboard_http_follower", path)
+    server = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(server)
+    return server
+
+
+def test_follower_worker_restart_rotation_and_last_event_id(host):
+    storage = MemoryStorage()
+    limit = 1500
+    messages = [f"{n:02d} " + "x" * 60 for n in range(1, 31)]
+    first = host.started(storage, max_log_bytes=limit)
+    for n in range(1, 17):
+        storage.put(n, said(messages[n - 1]))
+    storage.put(17, {**said("half a mess"), "delta": True})
+    assert first.poll_once() == 17
+    before, seen = host.row(), host.texts()
+    first.close()
+    assert (host.replay / "stream.jsonl.1").exists()
+    assert (seen[-1][0], before["finished_at"]) == (16, None)
+    assert host.texts() == seen
+
+    server = dashboard()
+    direct = server.DirectSource(server.DirectConfig(host.db, Path(cloud.__file__).parents[1], 3))
+    source = server._ReplaySource(direct, host.root)
+
+    def follow(after, replay):
+        with contextlib.ExitStack() as stack:
+            ours, theirs = socket.socketpair()
+            stack.enter_context(ours), stack.enter_context(theirs)
+            out = io.BytesIO()
+            server.follow_replay(source, "job", replay, after, out, ours, threading.Event(), lambda: True)
+            return [int(ident) for ident in re.findall(rb"^id: (\d+)$", out.getvalue(), re.M)]
+
+    try:
+        with source.open("job") as replay, ThreadPoolExecutor(1) as pool:
+            live = pool.submit(follow, 14, replay)
+            second = host.started(storage, max_log_bytes=limit)
+            storage.put(18, said("half a message"))
+            assert second.poll_once() == 18
+            assert host.texts() == [*seen, (17, "half a message")]
+            rotated = (host.replay / "stream.jsonl.1").read_bytes()
+            for n in range(19, 31):
+                storage.put(n, said(messages[n - 1]))
+            assert second.poll_once() == 12
+            assert (host.replay / "stream.jsonl.1").read_bytes() != rotated
+            assert second.finish(0)
+            assert live.result(timeout=20) == list(range(15, 30))
+        with source.open("job") as replay:
+            assert follow(22, replay) == list(range(23, 30))
+    finally:
+        source.close()
+        direct.close()
+    seqs = [seq for seq, _ in host.texts()]
+    assert seqs == list(range(seqs[0], 30))
+    after = host.row()
+    assert (after["events"], after["started_at"]) == (30, before["started_at"])
+
+
+def test_follower_collector_uploads_no_feedback_loop(host, sandbox, s3):
+    storage = MemoryStorage()
+    collector = sandbox.collector()
+
+    def cycle():
+        assert collector.pump() and collector.report_missing()
+        storage.objects = {form["key"]: raw for form, raw in s3.posts}
+        return follower.poll_once()
+
+    follower = host.started(storage)
+    sandbox.write(said("one"), said("two", "msg_2"))
+    assert cycle() == 2
+    uploads, records, events = len(s3.posts), host.records(), host.row()["events"]
+    assert [cycle() for _ in range(5)] == [0] * 5
+    assert (len(s3.posts), host.records(), host.row()["events"]) == (uploads, records, events) == (1, records, 2)
+    follower.close()
+
+
+@pytest.mark.parametrize(("code", "reason", "stored"), [
+    (0, "finished", "finished; exit 0"), (1, "failed", "failed; exit 1"),
+    (None, "cancelled", "cancelled; runner error"), (124, "timed out", "timed out; exit 124"),
+])
+def test_follower_final_row_stands(host, code, reason, stored):
+    storage = MemoryStorage()
+    follower, stale = host.started(storage), host.started(storage)
+    storage.put(1, said("one"))
+    assert follower.poll_once() == stale.poll_once() == 1
+    assert follower.finish(code, reason)
+    final = host.row()
+    assert (final["exit_code"], final["exit_reason"]) == (code, stored)
+    assert final["finished_at"] is not None
+
+    storage.put(2, said("two"))
+    late = host.started(storage)
+    assert (follower.poll_once(), stale.poll_once(), late.poll_once()) == (0, 1, 2)
+    for other in (follower, stale, late):
+        other.flush()
+        other.finish(9, "other")
+        assert host.row() == final
+
+
+def test_follower_usage_unknown_and_cost(host):
+    storage = MemoryStorage()
+    follower = host.started(storage)
+
+    def cost():
+        row = host.row()
+        return row["tokens_unknown"], row["cost_usd"], row["cost_estimated"]
+
+    storage.put(1, said("no usage"))
+    follower.poll_once()
+    assert cost() == (1, None, None)
+
+    counted = said("usage", "msg_2")
+    counted["message"]["usage"] = USAGE
+    storage.put(2, counted)
+    follower.poll_once()
+    estimate = pricing.estimate_cost_usd("claude", tokens_in=23, tokens_cached=11, tokens_out=13)
+    assert estimate > 0
+    assert cost() == (0, estimate, 1)
+
+    storage.put(3, {"type": "result", "subtype": "success", "total_cost_usd": 1.25, "usage": USAGE})
+    follower.poll_once()
+    assert cost() == (0, 1.25, 0)
+    assert follower.finish(0)
+    assert cost() == (0, 1.25, 0)
+
+
+def test_follower_feeds_the_cursor_parser(host):
+    (host.root / "cursor-bot").mkdir(mode=0o750)
+    storage = MemoryStorage()
+    follower = host.started(storage, bot="cursor-bot", harness="cursor")
+    call = {"type": "tool_call", "subtype": "started", "call_id": "c1",
+            "tool_call": {"readToolCall": {"args": {"path": "a.py"}}}}
+    storage.put(1, call, harness="cursor")
+    assert follower.poll_once() == 1
+    row = host.row()
+    assert (row["harness"], json.loads(row["tool_calls"])) == ("cursor", {"read": 1})
+    follower.close()
+    with pytest.raises(ValueError):
+        host.follow(storage, harness="codex")
+
+
+def test_follower_honors_the_telemetry_modes(host):
+    storage = MemoryStorage()
+    storage.put(1, said("words"))
+    threads = threading.active_count()
+    off = host.follow(storage, environ={"ORCH_TELEMETRY": "off"}, background=True)
+    assert not off.start()
+    assert (off.poll_once(), off.finish(0)) == (0, False)
+    off.flush()
+    off.close()
+    assert threading.active_count() == threads
+    assert not host.db.exists() and not storage.fetched and not list(host.replay.parent.iterdir())
+
+    counters = host.started(storage, environ={"ORCH_TELEMETRY": "counters"})
+    assert counters.poll_once() == 1
+    assert counters.finish(0)
+    assert (host.row()["events"], host.row()["replay_dir"]) == (1, None)
+    assert not list(host.replay.parent.iterdir())
+
+
+def test_follower_contains_storage_failures_and_refused_batches(host):
+    storage = MemoryStorage()
+    follower = host.started(storage, max_batch_bytes=2000)
+    storage.broken.add("list")
+    assert follower.poll_once() == follower.poll_once() == 0
+    storage.broken.clear()
+
+    flaky = storage.put(1, said("one"))
+    storage.broken.add(flaky)
+    assert follower.poll_once() == follower.poll_once() == 0
+    storage.broken.clear()
+    huge = storage.put(2, said("x" * 3000))
+    foreign = storage.put(3, said("other job"), job_id="other")
+    storage.objects[PREFIX + "notes.txt"] = b"ignored"
+    assert follower.poll_once() == 1
+    assert follower.poll_once() == 0
+    assert [storage.fetched.count(key) for key in (flaky, huge, foreign)] == [3, 1, 1]
+    storage.put(0, source="missing")
+    assert follower.poll_once() == 0
+    assert follower.finish(0)
+    assert host.texts() == [(1, "one")]
+
+    text = "\n".join(host.log)
+    assert "upload.invalid" not in text
+    for once in ("batch listing failed", f"{flaky} not fetched",
+                 f"{huge} refused: batch_too_large", f"{foreign} refused: job_id_mismatch", "no transcript"):
+        assert text.count(once) == 1, once
+
+
+def test_follower_finish_is_bounded_when_storage_hangs(host):
+    storage = MemoryStorage()
+    follower = host.started(storage)
+    storage.put(1, said("one"))
+    assert follower.poll_once() == 1
+    release = threading.Event()
+    storage.list_keys = lambda prefix: release.wait(30) and []
+    began = time.monotonic()
+    try:
+        assert follower.finish(1, "timed out", timeout=0.2)
+    finally:
+        release.set()
+    assert time.monotonic() - began < 5
+    assert (host.row()["exit_reason"], host.row()["events"]) == ("timed out; exit 1", 1)
+
+
+def test_follower_finish_timeout_drops_a_half_streamed_message(host):
+    storage = MemoryStorage()
+    follower = host.started(storage)
+    storage.put(1, said("whole"), {**said("half a mess", "msg_2"), "delta": True})
+    assert follower.poll_once() == 2
+    release = threading.Event()
+    storage.list_keys = lambda prefix: release.wait(30) and []
+    try:
+        assert follower.finish(1, "timed out", timeout=0.05)
+    finally:
+        release.set()
+    assert host.texts() == [(1, "whole")]
+
+
+@pytest.mark.parametrize("end", [
+    lambda follower: follower.finish(1, "timed out", timeout=0.1), lambda follower: follower.close(timeout=0.1),
+], ids=["finish", "close"])
+def test_follower_stop_during_raw_log_rotation_leaks_nothing(host, monkeypatch, end):
+    storage = MemoryStorage()
+    follower = host.started(storage, max_log_bytes=600)
+    raw_log = follower._session.raw_log
+    storage.put(1, {**said("half a mess"), "delta": True})
+    assert follower.poll_once() == 1
+    rotating, release, reopen = threading.Event(), threading.Event(), telemetry.EventLog._open
+
+    def slow_reopen(log, *, truncate=None):
+        if log is raw_log:
+            rotating.set()
+            release.wait(30)
+        return reopen(log, truncate=truncate)
+
+    monkeypatch.setattr(telemetry.EventLog, "_open", slow_reopen)
+    storage.put(2, {**said("x" * 500), "delta": True})
+    poll = threading.Thread(target=follower.poll_once)
+    poll.start()
+    try:
+        assert rotating.wait(10)
+        end(follower)
+    finally:
+        release.set()
+    poll.join(10)
+    follower._consumer.join(10)
+    assert not follower._consumer.is_alive()
+    assert raw_log._fd == -1
+    assert host.texts() == []
+
+
+def test_follower_restart_without_links_keeps_prior_redaction(host):
+    storage = MemoryStorage()
+    access_id, policy = "EXAMPLEACCESS9876543", "example-policy-blob"
+    link = UploadLink("k", 512, 30, "https://r2.example.invalid/bucket",
+                      {"x-amz-credential": f"{access_id}/20261227/auto/s3/aws4_request", "policy": policy})
+    first = host.started(storage, upload_links=[link])
+    todo = {"content": f"Upload with {access_id}", "activeForm": f"Uploading with {access_id}", "status": "in_progress"}
+    storage.put(1, said(f"using {access_id}"), said(f"then {policy}", "msg_2"),
+                {"type": "assistant", "message": {"id": "msg_3", "content": [tool_use("t1", "TodoWrite", todos=[todo])]}})
+    assert first.poll_once() == 3
+    first.close()
+    before = host.row()
+    assert before["current_task"] == f"Uploading with {telemetry.HIDDEN}"
+
+    second = host.started(storage)
+    storage.put(4, said(f"still {access_id} and {policy}", "msg_4"), said("plain words stay", "msg_5"))
+    assert second.poll_once() == 5
+    assert second.finish(0, "finished")
+    after, records = host.row(), host.records()
+    assert (after["events"], after["current_task"], after["plan"]) == (5, before["current_task"], before["plan"])
+    assert [item["text"] for item in records if item["kind"] == "assistant"] == [
+        f"using {telemetry.HIDDEN}", f"then {telemetry.HIDDEN}",
+        f"still {telemetry.HIDDEN} and {telemetry.HIDDEN}", "plain words stay"]
+    published = json.dumps([after, records])
+    assert access_id not in published and policy not in published
+
+
+def test_follower_redacts_upload_forms_from_the_stream_and_row(host):
+    storage = MemoryStorage()
+    links = [UploadLink("k", 512, 30, f"https://upload.invalid/{name}", {"policy": f"example+{name}/=="})
+             for name in ("first", "second")]
+    follower = host.started(storage, upload_links=links[:1])
+    follower.learn_upload_link(links[1])
+    leak = " ".join(value for link in links for value in (link.url, link.fields["policy"]))
+    storage.put(1, said(leak), {"type": "assistant", "message": {"id": "msg_2", "content": [
+        tool_use("t1", "Bash", command=f"curl {leak}", description=leak)]}})
+    assert follower.poll_once() == 2
+    assert follower.finish(1, f"failed at {links[1].url}")
+    stored = [path.read_text() for path in (*host.db.parent.rglob("events.jsonl"), host.replay / "stream.jsonl")]
+    text = "\n".join([*stored, json.dumps(host.row()), *host.log])
+    assert len(stored) == 2 and "[redacted" in text
+    assert "upload.invalid" not in text and "example+" not in text
 
 
 class CursorHook:

@@ -184,6 +184,31 @@ def test_the_default_boot_serves_the_inbox_order_site_on_the_dashboard_origin(tm
         process.wait(timeout=10)
 
 
+def test_the_default_boot_holds_a_docker_build_visibly_until_a_host_qualifies(tmp_path: Path) -> None:
+    process = boot(tmp_path, QA_LANE_POLL_SECONDS="1")
+    try:
+        before: list[str] = []
+        page = f"{ready_url(process, before=before)}inbox-capability/inbox.html"
+        assert f"inbox capability: {page}" in before
+
+        def seen() -> tuple[list[tuple[str, str]], set[str]]:
+            with urllib.request.urlopen(page.replace("inbox.html", "status.json"), timeout=5) as response:
+                snapshot = json.load(response)
+            flags = [(flag["ticket_id"], flag["detail"].rpartition(". ")[2]) for flag in snapshot["driver_inbox"]
+                     if flag["reason"] == "capability-unqualified"]
+            return flags, {row["ticket_id"] for row in snapshot["running"]}
+
+        urllib.request.urlopen(page, timeout=5).close()
+        assert seen() == ([("301", "Missing: docker")], {"302"})
+        deadline = time.monotonic() + 10
+        while (now := seen())[0] and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert now == ([], {"301", "302"})
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+
+
 def _chips(html: str) -> list[tuple[str, str]]:
     return [
         (repo, label)
@@ -246,7 +271,7 @@ def test_every_mounted_site_refreshes_snapshot_timestamp_on_inbox_load(tmp_path:
     process = boot(tmp_path, QA_LANE_POLL_SECONDS="60")
     try:
         url = ready_url(process)
-        for prefix in ("/inbox-order", "/inbox-repos", "/inbox-repos-empty", "/inbox-briefs"):
+        for prefix in ("/inbox-order", "/inbox-repos", "/inbox-repos-empty", "/inbox-briefs", "/inbox-capability"):
             base = f"{url}{prefix.lstrip('/')}"
             with urllib.request.urlopen(f"{base}/status.json", timeout=5) as response:
                 boot_epoch = json.load(response)["generated_at_epoch"]

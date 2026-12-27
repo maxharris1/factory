@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from lib.branch_stack import OpenPull
@@ -45,7 +46,7 @@ def gate_lines(issue: IntakeIssue) -> GateLines:
     if not issue.blocked_by:
         return lines
     linear = {Ref("linear", issue.repo.lower(), key) for key, _ in issue.blocked_by}
-    return GateLines(lines.blocked_by | linear, lines.touches, lines.conflicts_with)
+    return replace(lines, blocked_by=lines.blocked_by | linear)
 
 
 PlanMode = Literal["none", "light", "full"]
