@@ -447,6 +447,10 @@ fast-forward ancestry, `handoff.md` head matching, and
 pinning PR Artifacts to the exact pushed commit SHA; UI `build`/`fix` `kind=ready`
 jobs require self-verification proof, while broken app environments fail cleanly
 via `kind=stuck` without a code bundle ([bundle tests](../tests/test_cloud_bundle.py)).
+The [bundle scanner](../lib/cloud_bundle.py) compares raw file contents in each
+commit with the same path at the scan base. An unrelated edit can leave an
+existing fixture intact. [Regression tests](../tests/test_cloud_bundle.py) cover
+changed private-key bodies, extra copies, moves and secrets removed before the tip.
 
 A box or device job finds `bin/guard` first on its PATH. Its `gh` and its
 pre-push hook [refuse text that reads as a secret](../lib/outbound.py) before it
