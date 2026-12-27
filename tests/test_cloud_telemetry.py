@@ -743,15 +743,16 @@ def test_cursor_hook_honors_telemetry_mode(cursor):
         cursor.fire(event, payload, ORCH_TELEMETRY="counters")
     cursor.configure(counters_only=True)
     cursor.fire("afterAgentResponse", {"text": "Synthetic"})
-    counts = "1 failed 9 passed"
+    counts, text_id = "1 failed 9 passed", collect._text_id("Synthetic")
+    assert "Synthetic" not in cursor.spool.read_text()
     assert cursor.records() == [
         {"event": "afterShellExecution", "command": "pytest -q", "output": counts},
         {"event": "afterShellExecution", "command": "cat doc.md", "output": ""},
-        {"event": "postToolUse", "tool_input": {"command": "pytest -q"}, "tool_output": counts},
+        {"event": "postToolUse", "tool_input": {"command": "pytest -q"}, "tool_output": counts, "exit_code": 1},
         {"event": "postToolUse", "tool_input": {"path": "/w/doc.md"}, "tool_output": ""},
-        {"event": "afterAgentThought", "text": ""},
+        {"event": "afterAgentThought", "text": "", "text_id": text_id},
         {"event": "subagentStop", "summary": ""},
-        {"event": "afterAgentResponse", "text": ""},
+        {"event": "afterAgentResponse", "text": "", "text_id": text_id},
     ]
 
 
@@ -1040,6 +1041,245 @@ def test_collector_cursor_normalization_counters_mode_counts_without_prose():
     assert run.row()["tokens_unknown"] == 0
 
 
+def test_collector_cursor_normalization_ends_only_the_subagent_that_stopped():
+    explore = {"subagent_type": "explore"}
+    running, finished, failed = (("explore", status) for status in ("running", "finished", "failed"))
+
+    def launch(run, *idents, **data):
+        for ident in idents:
+            run.pre(ident, "Task", **explore, **data)
+            run.hook("subagentStart", subagent_id=f"sub-{ident}", tool_call_id=ident, **explore)
+
+    def stop(run, status="completed", **more):
+        return run.hook("subagentStop", status=status, **explore | more)
+
+    def fail(run, ident):
+        return run.hook("postToolUseFailure", tool_use_id=ident, tool_name="Task", tool_input=explore,
+                        error_message="broke")
+
+    # A stop names only a type, so with two running it waits for the post that names its call.
+    run = CursorRun()
+    launch(run, "a", "b")
+    assert stop(run) == []
+    assert run.subagents() == [running, running]
+    run.post("b", "Task", "found", **explore)
+    assert run.subagents() == [running, finished]
+    stop(run, "error")
+    assert run.subagents() == [failed, finished]
+    assert fail(run, "a") == []
+    assert run.subagents() == [failed, finished]
+
+    # Both stops can come before either post, and a stop can come after its own post.
+    run = CursorRun()
+    launch(run, "a", "b")
+    assert stop(run) + stop(run, "error") == []
+    run.post("b", "Task", "found", **explore)
+    assert run.subagents() == [failed, finished]
+    launch(run, "c", "d")
+    run.post("c", "Task", "found", **explore)
+    assert stop(run) == []
+    assert run.subagents()[2:] == [finished, running]
+    stop(run, "aborted")
+    assert run.subagents()[2:] == [finished, failed]
+
+    # An id decides at once, by subagent or by tool call, and only for the subagent it names.
+    run = CursorRun()
+    launch(run, "a", "b", "c")
+    assert run.hook("subagentStop", subagent_id="sub-b", status="completed", summary="found") == [
+        {"type": "user", "message": {"role": "user", "content": [tool_result("b", "found", is_error=False)]}}]
+    assert run.hook("subagentStop", tool_call_id="a", status="error") != []
+    assert stop(run, subagent_id="sub-b") + stop(run, subagent_id="other") == []
+    assert run.subagents() == [failed, finished, running]
+    stop(run)
+    assert run.subagents() == [failed, finished, finished]
+
+    # Starts that name no tool call leave open which of two running calls has which id.
+    run = CursorRun()
+    for ident in ("a", "b"):
+        run.pre(ident, "Task", **explore)
+    for ident in ("sub-b", "sub-a"):
+        run.hook("subagentStart", subagent_id=ident, **explore)
+    assert stop(run, "error", subagent_id="sub-a") == []
+    run.post("b", "Task", "found", **explore)
+    assert run.subagents() == [running, finished]
+    stop(run, subagent_id="sub-b")
+    assert run.subagents() == [failed, finished]
+
+    # Background subagents get no closing post, so their stops wait only for each other.
+    run = CursorRun()
+    launch(run, "a", "b", run_in_background=True)
+    for ident in ("a", "b"):
+        assert run.post(ident, "Task", "launched", run_in_background=True, **explore) == []
+    assert stop(run) == []
+    assert run.subagents() == [running, running]
+    assert len(stop(run)) == 2
+    assert run.subagents() == [finished, finished]
+
+    # A launch report is not a completion, even when subagentStart was first to report the call.
+    run = CursorRun()
+    run.hook("subagentStart", subagent_id="sub", tool_call_id="a", **explore)
+    assert run.post("a", "Task", "launched", run_in_background=True, **explore) == []
+    assert run.subagents() == [running]
+    stop(run)
+    assert run.subagents() == [finished]
+
+    # A Task that was refused never stops, so it leaves the next stop unambiguous.
+    run = CursorRun()
+    launch(run, "a", run_in_background=True)
+    run.pre("b", "Task", **explore)
+    assert stop(run) == []
+    fail(run, "b")
+    assert run.subagents() == [finished, failed]
+
+
+@pytest.mark.parametrize("ids", [{"tool_call_id": "one"}, {}])
+def test_collector_cursor_normalization_pairs_a_transcript_task_with_one_hook_call(ids):
+    run = CursorRun()
+    explore = {"subagent_type": "explore"}
+    assert len(run.wrote(called("Task", **explore))) == 1
+    assert run.hook("subagentStart", subagent_id="sub-1", **ids, **explore) == []
+    if ids:
+        assert run.pre("one", "Task", **explore) == []
+    # The second subagent starts while the first still runs.
+    assert len(run.pre("two", "Task", **explore)) == 1
+    run.hook("subagentStart", subagent_id="sub-2", tool_call_id="two", **explore)
+    run.hook("subagentStop", subagent_id="sub-1", status="completed")
+    run.hook("postToolUseFailure", tool_use_id="two", tool_name="Task", error_message="broke")
+    assert (run.subagents(), run.tools()) == ([("explore", "finished"), ("explore", "failed")], {"Task": 2})
+    assert run.wrote(called("Task", **explore)) == []
+
+
+@pytest.mark.parametrize("counters_only", [False, True])
+def test_collector_cursor_normalization_keeps_each_shell_calls_own_output(counters_only):
+    def ran(code, stdout, **more):
+        return json.dumps({"exitCode": code, "stdout": stdout, **more})
+
+    def ended(events):
+        (event,) = events
+        return event["call_id"], event["tool_call"]["shellToolCall"]["result"]
+
+    def tests(run):
+        return run.summary.tests_passed, run.summary.tests_failed, run.summary.steps[-1]["status"]
+
+    shell = {"command": "pytest -q"}
+
+    def start(*idents):
+        run = CursorRun(counters_only=counters_only)
+        for ident in idents:
+            run.pre(ident, "Shell", **shell)
+        return run
+
+    def printed(run, output, **more):
+        return run.hook("afterShellExecution", output=output, **shell, **more)
+
+    run = start("a", "b")
+    assert ended(run.post("a", "Shell", ran(1, "1 failed"), **shell)) == (
+        "a", {"success": {"stdout": "1 failed", "exitCode": 1}})
+    assert printed(run, "1 failed") + printed(run, "9 passed") == []
+    assert ended(run.post("b", "Shell", ran(0, "9 passed"), **shell)) == (
+        "b", {"success": {"stdout": "9 passed", "exitCode": 0}})
+    assert tests(run) == (9, 0, "ok")
+
+    # With no output of its own, a call takes the terminal's only when no other call can have printed it.
+    run = start("a", "b")
+    printed(run, "1 failed")
+    assert ended(run.post("b", "Shell", ran(0, ""), **shell)) == ("b", {"success": {"stdout": "", "exitCode": 0}})
+    run = start("a", "b")
+    run.post("a", "Shell", ran(1, "1 failed"), **shell)
+    printed(run, "9 passed")
+    printed(run, "1 failed")
+    assert ended(run.post("b", "Shell", ran(0, ""), **shell))[1]["success"]["stdout"] == "9 passed"
+
+    # An exit code on an output that two calls can have printed ends neither.
+    run = start("a", "b")
+    assert printed(run, "1 failed", exit_code=1) == []
+    assert ended(run.post("b", "Shell", ran(0, "9 passed"), **shell))[0] == "b"
+    assert ended(printed(run, "9 passed", exit_code=0))[0] == "a"
+
+    echo = {"command": "echo starting; pytest -q >&2"}
+    run = CursorRun(counters_only=counters_only)
+    run.pre("c", "Shell", **echo)
+    run.post("c", "Shell", ran(1, "starting", stderr="1 failed, 3 passed"), **echo)
+    assert tests(run) == (3, 1, "error")
+
+    long = "\n".join(["line"] * 9000)
+    run = start("a", "b")
+    printed(run, "1 failed")
+    run.post("b", "Shell", json.dumps({"stdout": f"{long}\n2 failed, 8 passed", "exitCode": 2}), **shell)
+    assert tests(run) == (8, 2, "error")
+
+
+def test_collector_cursor_normalization_keeps_failure_status_in_counters_mode():
+    for counters_only in (False, True):
+        run = CursorRun(counters_only=counters_only)
+        for command, output in (("pytest -q", "1 failed"), ("make lint", "Synthetic")):
+            for ident, code, status in ((command, 1, "error"), (f"{command} again", 0, "ok")):
+                run.pre(ident, "Shell", command=command)
+                events = run.post(ident, "Shell", json.dumps({"exitCode": code, "stdout": output}), command=command)
+                assert run.summary.steps[-1]["status"] == status
+                assert not (counters_only and "Synthetic" in json.dumps(events))
+        assert run.summary.tests_failed == 1
+
+    # Too long for one spool line, a payload still keeps how the call ended.
+    run = CursorRun()
+    wide = "\U0001f600" * 30_000
+    run.pre("c", "Shell", command="make lint")
+    run.post("c", "Shell", json.dumps({"exitCode": 1, "stdout": wide}, ensure_ascii=False), command="make lint")
+    run.pre("t", "Task", subagent_type="explore")
+    run.hook("subagentStart", subagent_id="sub", subagent_type="explore", tool_call_id="t")
+    run.hook("subagentStop", subagent_type="explore", status="error", summary=wide)
+    assert ([step["status"] for step in run.summary.steps], run.subagents()) == (
+        ["error", "error"], [("explore", "failed")])
+
+
+def test_collector_cursor_normalization_counts_one_turn_per_message():
+    text, task = {"type": "text", "text": "Looking"}, called("Task", subagent_type="explore")
+
+    run = CursorRun()
+    assert [event["message"]["id"] for event in run.wrote(text, task, id="msg1")] == ["msg1", "msg1"]
+    assert run.row()["turns"] == 1
+
+    # The hook reports the Task before the transcript has its message.
+    run = CursorRun()
+    run.pre("c1", "Task", subagent_type="explore")
+    run.wrote(text, task, id="msg1")
+    assert run.hook("afterAgentResponse", text="Looking") == []
+    assert run.row()["turns"] == 1
+    run.hook("afterAgentResponse", text="Done")
+    assert run.row()["turns"] == 2
+
+    # One message can span records, whichever source reports its text first.
+    for reported in (False, True):
+        run = CursorRun()
+        if reported:
+            run.hook("afterAgentResponse", text="Looking")
+        run.wrote(text, id="msg1", usage=USAGE)
+        run.wrote(task, id="msg1", usage=USAGE)
+        assert (run.row()["turns"], run.row()["tokens_in"]) == (1, 23)
+        run.wrote({"type": "text", "text": "Done"}, id="msg2")
+        assert run.row()["turns"] == 2
+
+
+@pytest.mark.parametrize("counters_only", [False, True])
+def test_collector_cursor_normalization_pairs_only_the_same_prose(counters_only):
+    run = CursorRun(counters_only=counters_only)
+    usage = {"input_tokens": 100}
+    events = run.hook("afterAgentResponse", text="Done.") + run.hook("afterAgentThought", text="Synthetic one")
+    first = run.wrote({"type": "thinking", "thinking": "Synthetic two"}, {"type": "text", "text": "Starting tests."},
+                      id="first", usage=usage)
+    assert [event["type"] for event in first] == ["thinking", "assistant"]
+    assert (first[1]["message"]["id"], first[1]["message"]["usage"]) == ("first", usage)
+    assert run.row()["turns"] == 2
+    second = run.wrote({"type": "thinking", "thinking": "Synthetic one"}, {"type": "text", "text": "Done.\n"},
+                       id="second", usage=usage)
+    assert second == [replied("hook-1", usage=usage)]
+    assert run.hook("afterAgentResponse", text=" \n") + run.wrote({"type": "text", "text": " \n"}) == []
+    assert (run.row()["turns"], run.row()["tokens_in"]) == (2, 200)
+    if counters_only:
+        kept = json.dumps([events, first, second, run.state.cursor])
+        assert not any(word in kept for word in ("Synthetic", "Done", "Starting"))
+
+
 def test_collector_cursor_normalization_state_is_bounded_and_mirrors_the_host():
     assert collect._call_identity("Shell", {"b": 1, "a": "é"}) == telemetry._call_identity("Shell", {"a": "é", "b": 1})
     assert collect._CURSOR_USAGE_KEYS == telemetry.Summary._CURSOR_USAGE_KEYS
@@ -1051,4 +1291,9 @@ def test_collector_cursor_normalization_state_is_bounded_and_mirrors_the_host():
                                         file_stem="chat", offset=n)
         normalizer.normalize_hook({"event": "postToolUse"} | record)
         normalizer.normalize_hook({"event": "preToolUse"} | record | {"tool_use_id": f"open{n}"})
+        task = {"tool_use_id": f"t{n}", "tool_name": "Task", "tool_input": {"subagent_type": "explore"}}
+        normalizer.normalize_hook({"event": "postToolUse"} | task)
+        normalizer.normalize_hook({"event": "preToolUse"} | task | {"tool_use_id": f"wait{n}"})
+    for _ in range(collect.CURSOR_STATE_CAP + 20):
+        assert normalizer.normalize_hook({"event": "subagentStop", "subagent_type": "explore"}) == []
     assert {len(kept) for kept in state.values() if isinstance(kept, (dict, list))} == {collect.CURSOR_STATE_CAP}
