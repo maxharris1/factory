@@ -21,6 +21,11 @@ review:
   # verify_unavailable: true  # optional; the verify skill may not be on the base yet, so the reviewer lists it as not run
 ship: merge
 # finish_line: merge  # optional; omitted, it follows ship
+# hold:  # optional; a PR with this label, or touching these paths, waits for an approver's ok
+#   label: factory:hold
+#   approver: alice  # one login; every Factory version reads it
+#   approvers: [bob, carol]  # optional, beside approver, for a repo several Factories share. On each Factory only the listed logins its own orch.yml trusts may ok a held PR, and it needs at least one. Add it only after every Factory on the repo runs a version that knows it: an older one warns and accepts approver alone. Never turn approver into a list: an older Factory then refuses the whole file
+#   paths: [factory.md, supabase/migrations/**]
 # rule_engine: off  # optional; on lets the rule engine rule at the cap, repeat and moved-head sites
 # plan:  # optional; the size line a plan must fit before its build starts
 #   max_lines: 400

@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -410,6 +410,27 @@ class Approvals:
             return self.may_approve(login)
         return login.casefold() in {key.casefold() for key in trusted_logins}
 
+    def hold_approvers(
+        self, hold: HoldConfig, trusted_logins: Mapping[str, Collection[str]]
+    ) -> tuple[str, ...]:
+        """The logins that may clear hold here: those factory.md lists and this orch.yml
+        trusts, in factory.md's order. The first one is who a held PR is addressed to.
+
+        With no approver_logins, trusted_logins decides, and there a login from
+        hold.approvers that carries a harness bot does not count: the shared file
+        must not make a bot's login an approver on a host that never named it one."""
+        carries = _harness_bots(trusted_logins)
+        return tuple(
+            login
+            for login in hold.listed_approvers
+            if self.may_approve_or_trusted(login, trusted_logins)
+            and (
+                self.listed
+                or login.casefold() == hold.approver.casefold()
+                or login.casefold() not in carries
+            )
+        )
+
     def may_approve_linear(self, author: str) -> bool:
         return author.startswith("linear:") and author in (self.linear_users or ())
 
@@ -542,12 +563,12 @@ def linear_approver_findings(config: OrchConfig) -> list[Finding]:
     ]
 
 
-def _harness_bot_logins(config: OrchConfig) -> dict[str, tuple[str, ...]]:
+def _harness_bots(trusted_logins: Mapping[str, Collection[str]]) -> dict[str, tuple[str, ...]]:
     bots = {f"{harness}-bot" for harness in HARNESSES}
     return {
-        login.casefold(): tuple(sorted(identities & bots))
-        for login, identities in config.trusted_logins.items()
-        if identities & bots
+        login.casefold(): tuple(sorted(bots.intersection(identities)))
+        for login, identities in trusted_logins.items()
+        if bots.intersection(identities)
     }
 
 
@@ -565,7 +586,7 @@ def _overlap_severity(config: OrchConfig, bots: Sequence[str]) -> Severity:
 
 
 def bot_approver_findings(config: OrchConfig) -> list[Finding]:
-    carried = _harness_bot_logins(config)
+    carried = _harness_bots(config.trusted_logins)
     return [
         Finding(
             _overlap_severity(config, carried[login.casefold()]),
@@ -578,33 +599,44 @@ def bot_approver_findings(config: OrchConfig) -> list[Finding]:
 
 
 def hold_approver_findings(config: OrchConfig, hold: HoldConfig | None) -> list[Finding]:
-    """A hold whose approver can never clear it (#122): not in
-    approver_logins, or, with none set, not a trusted_logins key."""
+    """A hold nobody can clear here (#122): no listed approver is in approver_logins,
+    or, with none set, is a trusted_logins key. A listed login this host does not
+    trust, beside one it does, approves nothing here and is only a warning."""
     if hold is None:
         return []
-    approver = hold.approver.casefold()
+    rule = approvals(config)
+    allowed = {login.casefold() for login in rule.hold_approvers(hold, config.trusted_logins)}
+    carried = _harness_bots(config.trusted_logins)
     findings: list[Finding] = []
-    bots = _harness_bot_logins(config).get(approver)
-    if bots:
-        findings.append(
-            Finding(
-                _overlap_severity(config, bots),
-                f"hold.approver {hold.approver} carries harness bot {', '.join(bots)}: "
-                "that bot could clear its own hold",
+    for login in hold.listed_approvers:
+        key = "hold.approver" if login == hold.approver else "hold.approvers"
+        bots = carried.get(login.casefold())
+        trusted = rule.may_approve_or_trusted(login, config.trusted_logins)
+        if bots and (trusted or key == "hold.approver"):
+            findings.append(
+                Finding(
+                    _overlap_severity(config, bots),
+                    f"{key} {login} carries harness bot {', '.join(bots)}: "
+                    + (
+                        "that bot could clear its own hold"
+                        if not trusted or login.casefold() in allowed
+                        else "it clears no hold here unless approver_logins names it"
+                    ),
+                )
             )
-        )
-    if config.approver_logins is not None and approver not in {
-        login.casefold() for login in config.approver_logins
-    }:
-        findings.append(
-            Finding("error", f"hold.approver {hold.approver} is not in approver_logins")
-        )
-    if not approvals(config).listed and approver not in {
-        login.casefold() for login in config.trusted_logins
-    }:
-        findings.append(
-            Finding("error", f"hold.approver {hold.approver} is not a trusted_logins key")
-        )
+        elif allowed and not trusted:
+            findings.append(
+                Finding("warning", f"{key} {login} is not trusted to approve here and clears no hold here")
+            )
+    if allowed or (rule.listed and config.approver_logins is None):
+        return findings
+    names = (
+        f"hold.approver {hold.approver} is not"
+        if len(hold.listed_approvers) == 1
+        else f"no login in hold.approver and hold.approvers ({', '.join(hold.listed_approvers)}) is"
+    )
+    where = "in approver_logins" if config.approver_logins is not None else "a trusted_logins key"
+    findings.append(Finding("error", f"{names} {where}"))
     return findings
 
 

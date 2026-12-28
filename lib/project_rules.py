@@ -15,11 +15,11 @@ the Role routing panel shows.
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
 
-from lib.factory_md import FactoryConfig
+from lib.factory_md import FactoryConfig, HoldConfig
 from lib.role_router import RepoRouting
 
 TABLE = "project_rules"
@@ -28,8 +28,11 @@ HOLDS_TABLE = "project_holds"
 
 
 class Hold(NamedTuple):
+    """approver is who a held PR asks on this Factory; approvers is everyone who may clear it here."""
+
     label: str
     approver: str
+    approvers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -72,14 +75,24 @@ def ensure_table(connection: sqlite3.Connection) -> None:
     )
     connection.execute(
         f"CREATE TABLE IF NOT EXISTS {HOLDS_TABLE} "
-        "(repo TEXT PRIMARY KEY, label TEXT NOT NULL, approver TEXT NOT NULL)"
+        "(repo TEXT PRIMARY KEY, label TEXT NOT NULL, approver TEXT NOT NULL, approvers TEXT)"
     )
+    if "approvers" not in _columns(connection, HOLDS_TABLE):
+        connection.execute(f"ALTER TABLE {HOLDS_TABLE} ADD COLUMN approvers TEXT")
+
+
+def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
+    return {str(row[1]) for row in connection.execute(f"PRAGMA table_info({table})")}
 
 
 def record_reads(
-    connection: sqlite3.Connection, reads: Sequence[FactoryRead], now: float
+    connection: sqlite3.Connection,
+    reads: Sequence[FactoryRead],
+    now: float,
+    hold_approvers: Callable[[HoldConfig], tuple[str, ...]] = lambda hold: (hold.approver,),
 ) -> None:
-    """Replace every row with this cycle's reads. The caller commits."""
+    """Replace every row with this cycle's reads. The caller commits. hold_approvers names
+    who may clear a hold on this Factory, the one it asks first."""
     connection.execute(f"DELETE FROM {TABLE}")
     connection.executemany(
         f"""
@@ -107,11 +120,13 @@ def record_reads(
     )
     connection.execute(f"DELETE FROM {HOLDS_TABLE}")
     connection.executemany(
-        f"INSERT INTO {HOLDS_TABLE} (repo, label, approver) VALUES (?, ?, ?)",
+        f"INSERT INTO {HOLDS_TABLE} (repo, label, approver, approvers) VALUES (?, ?, ?, ?)",
         [
-            (read.repo.lower(), read.config.hold.label, read.config.hold.approver)
+            (read.repo.lower(), hold.label, allowed[0] if allowed else hold.approver, ",".join(allowed))
             for read in reads
-            if read.config is not None and read.config.configured_hold_applies and read.config.hold is not None
+            if read.config is not None and read.config.configured_hold_applies
+            and (hold := read.config.hold) is not None
+            for allowed in (hold_approvers(hold),)
         ],
     )
 
@@ -149,5 +164,9 @@ def read_holds(connection: sqlite3.Connection) -> dict[str, Hold]:
     ).fetchone()
     if not present:
         return {}
-    rows = connection.execute(f"SELECT repo, label, approver FROM {HOLDS_TABLE}").fetchall()
-    return {str(repo): Hold(str(label), str(approver)) for repo, label, approver in rows}
+    approvers = "approvers" if "approvers" in _columns(connection, HOLDS_TABLE) else "NULL"
+    rows = connection.execute(f"SELECT repo, label, approver, {approvers} FROM {HOLDS_TABLE}").fetchall()
+    return {
+        str(repo): Hold(str(label), str(approver), tuple(str(names).split(",")) if names else ())
+        for repo, label, approver, names in rows
+    }

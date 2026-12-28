@@ -547,7 +547,7 @@ class PollMixin:
         try:
             cycle = reads()
             with self._connect() as connection:
-                project_rules.record_reads(connection, cycle, self.queue.now())
+                project_rules.record_reads(connection, cycle, self.queue.now(), self.holds.hold_approvers)
                 read = {item.repo.lower(): item.config for item in cycle if item.config is not None}
                 attention.sync(connection, (attention.GATE_CONFIG_INVALID,), read, {
                     (repo, "factory.md", attention.GATE_CONFIG_INVALID):

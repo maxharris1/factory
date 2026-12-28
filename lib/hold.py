@@ -32,6 +32,8 @@ covering ok: a label put back after the ok holds the PR again, and
 still holds it once someone other than the approver removes it. Neither
 clears unless the approver may approve: a login in orch.yml's
 approver_logins, or, with none set, a trusted_logins key (#122).
+"The approver" is any login of hold.approver and hold.approvers that passes
+that test on this host (Approvals.hold_approvers); the caller passes the set.
 Anything unread fails closed.
 
 Globs are matched against repo-relative paths: ``*`` and ``?`` never
@@ -245,7 +247,6 @@ def decide(
         return HoldDecision(unread="changed files")
     if label_events is None:
         return HoldDecision(unread="label events")
-    approver = hold.approver.casefold()
     wanted = hold.label.casefold()
     on_pr = any(label.casefold() == wanted for label in labels)
     latest = _latest_label_event(label_events, wanted)
@@ -253,7 +254,7 @@ def decide(
         approver_allowed
         and latest is not None
         and latest.action == "unlabeled"
-        and latest.actor.casefold() == approver
+        and latest.actor.casefold() in allowed_approvers
     )
     label_hold = on_pr or (latest is not None and not removed_by_approver)
     paths = held_paths(hold.paths, changed_files)

@@ -66,7 +66,9 @@ not clear it. `hold` is {label, label_hash, approver, approver_hash} when the
 factory.md hold is honoured at ship, else None; `label_hash` is the first 16
 hex of `label.casefold()`'s sha256 and `approver_hash` is the first 16 hex of
 `approver.casefold()`'s sha256 (matching `lib.hold.decide`), so a label or
-approver login shown redacted still resolves.
+approver login shown redacted still resolves. `approver` is who a held PR asks
+on this Factory; when several logins may clear a hold here, `approver_hashes`
+lists all of them, hashed the same way.
 
 Relay (#535): `relay` is {tracked, threads} for the Tickets screen. Threads
 are the RELAY_TICKETS tickets that moved most recently, newest first, with
@@ -2558,6 +2560,10 @@ def _signin_pair(row: Mapping[str, object]) -> tuple[str, str] | None:
     return signin_broker.parse_pair_id(row.get("ticket_id"))
 
 
+def _login_hash(login: str) -> str:
+    return hashlib.sha256(login.casefold().encode()).hexdigest()[:16]
+
+
 def _projects(
     orch: OrchConfig | None,
     rules: dict[str, sqlite3.Row],
@@ -2610,9 +2616,12 @@ def _projects(
                     "label": _clean(hold.label),
                     "label_hash": hashlib.sha256(hold.label.casefold().encode()).hexdigest()[:16],
                     "approver": _clean(hold.approver),
-                    "approver_hash": hashlib.sha256(
-                        hold.approver.casefold().encode()
-                    ).hexdigest()[:16],
+                    "approver_hash": _login_hash(hold.approver),
+                    **(
+                        {"approver_hashes": [_login_hash(login) for login in hold.approvers]}
+                        if len(hold.approvers) > 1
+                        else {}
+                    ),
                 }
                 if (hold := holds.get(project.repo.lower()))
                 else None

@@ -206,7 +206,7 @@ class HoldCoordinator:
         if ticket.factory.configured_hold_applies:
             hold = ticket.factory.hold
             assert hold is not None
-            return hold, (hold.approver,)
+            return self.addressed(hold), self.hold_approvers(hold)
         assert ticket.factory.hold_applies
         candidates = tuple(
             sorted(
@@ -217,6 +217,15 @@ class HoldCoordinator:
         )
         primary = candidates[0] if candidates else DEFAULT_HOLD_APPROVER
         return HoldConfig(label=DEFAULT_HOLD_LABEL, approver=primary, paths=()), candidates
+
+    def hold_approvers(self, hold: HoldConfig) -> tuple[str, ...]:
+        """The logins that may clear hold on this Factory (Approvals.hold_approvers)."""
+        return self.approvals.hold_approvers(hold, self.trusted_logins.get("github", {}))
+
+    def addressed(self, hold: HoldConfig) -> HoldConfig:
+        """hold with approver set to the one a held PR asks: the first who may clear it
+        here, else factory.md's own."""
+        return replace(hold, approver=next(iter(self.hold_approvers(hold)), hold.approver))
 
     def gate(
         self,
@@ -671,10 +680,11 @@ class HoldCoordinator:
     def recovery_view(self, ticket: TrackedTicket, head: str, author: str) -> HoldView | None:
         if not ticket.factory.hold_applies:
             return None
-        hold, _approvers = self._effective_hold_and_approvers(ticket)
+        hold, approvers = self._effective_hold_and_approvers(ticket)
+        names = approvers if ticket.factory.configured_hold_applies else (hold.approver,)
         return HoldView(
             approver=hold.approver,
-            author_allowed=author.casefold() == hold.approver.casefold() and self.may_approve(author),
+            author_allowed=author.casefold() in {name.casefold() for name in names} and self.may_approve(author),
             decision=self.decision(ticket, head),
         )
 
