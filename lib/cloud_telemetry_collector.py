@@ -9,19 +9,21 @@ lib/cloud_telemetry.py parses what it uploads. Every command exits 0 on a teleme
 from __future__ import annotations
 
 import argparse
+import copy
 import fcntl
 import hashlib
 import json
 import math
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
 import time
 import urllib.request
 import uuid
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from http.client import HTTPException
 from pathlib import Path
@@ -39,6 +41,7 @@ POST_SECONDS = 3.0
 MAX_BACKOFF_SECONDS = 30.0
 STOP_SECONDS = 10.0
 FINAL_FLUSH_SECONDS = 6.0
+GIT_SECONDS = 5.0
 
 _SECRET_NAME = re.compile(
     r"(?i)(token|secret|passw|pwd|key|auth|credential|cookie|session|webhook|private|signature)"
@@ -133,6 +136,7 @@ class Config:
     cwd: str
     state_dir: str
     claude_config_dir: str | None = None
+    cursor_dir: str | None = None
     interval_s: float = 1.0
     max_bytes: int = BATCH_MAX_BYTES
     missing_after_s: float = 60.0
@@ -151,6 +155,8 @@ class CollectorState:
     counted_calls: list[str] = field(default_factory=list)
     outbox: dict[str, str] | None = None
     cursor: dict[str, Any] = field(default_factory=dict)
+    hooks_seen: bool = False
+    transcript_hint: str | None = None
 
 
 def _escaped_char(char: str) -> str:
@@ -849,6 +855,85 @@ def find_claude_transcript(config_dir: Path, cwd: str) -> Path | None:
     return max(found, key=lambda file: (file.stat().st_mtime_ns, file.name), default=None)
 
 
+def _is_cursor_session(projects: Path, file: Path) -> bool:
+    path = file.resolve()
+    if file.is_symlink() or not path.is_relative_to(projects) or path.suffix != ".jsonl":
+        return False
+    folders = path.relative_to(projects).parts[1:-1]
+    return (folders[:1] == ("agent-transcripts",) and len(folders) <= 2 and folders[-1] != "subagents"
+            and path.is_file())
+
+
+def find_cursor_transcript(cursor_dir: Path, cwd: str, hint: str | None) -> Path | None:
+    """The transcript a hook named, or else the newest one of this workspace.
+
+    Read offsets are kept by path, so it is resolved: a transcript has one path however it was found."""
+    projects = (cursor_dir / "projects").resolve()
+    try:
+        if hint and _is_cursor_session(projects, Path(hint)):
+            return Path(hint).resolve()
+    except (OSError, ValueError, RuntimeError):
+        pass
+    found = []
+    for path in (cwd, os.path.realpath(cwd)):
+        slug = path.strip("/").replace("/", "-")
+        for name in (slug, slug.replace(".", "-")):
+            folder = projects / name / "agent-transcripts"
+            if folder.resolve() == folder:
+                found += [file.resolve() for file in (*folder.glob("*.jsonl"), *folder.glob("*/*.jsonl"))
+                          if _is_cursor_session(projects, file)]
+    return max(found, key=lambda file: (file.stat().st_mtime_ns, file.name), default=None)
+
+
+def _cursor_subagents(transcript: Path) -> list[Path]:
+    flat = transcript.parent.name == "agent-transcripts"
+    folder = (transcript.with_suffix("") if flat else transcript.parent) / "subagents"
+    return sorted(file for file in folder.glob("*.jsonl") if file.is_file() and file.resolve() == file)
+
+
+def _git(cwd: str, *args: str) -> bytes:
+    return subprocess.run(["git", "-C", cwd, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, timeout=GIT_SECONDS, check=True).stdout
+
+
+def _install_ignored(cwd: str, target: Path, content: bytes) -> bool:
+    exclude = Path(cwd, os.fsdecode(_git(cwd, "rev-parse", "--git-path", "info/exclude").removesuffix(b"\n")))
+    before = exclude.read_bytes() if exclude.exists() else None
+    lines, rule = before or b"", b"/.cursor/hooks.json"
+    if rule not in lines.splitlines():
+        exclude.parent.mkdir(exist_ok=True)
+        exclude.write_bytes(lines + (b"\n" if lines and not lines.endswith(b"\n") else b"") + rule + b"\n")
+    try:
+        _git(cwd, "check-ignore", "-q", ".cursor/hooks.json")
+    except (OSError, subprocess.SubprocessError):
+        # A .gitignore can overrule the exclude file.
+        if before is None:
+            exclude.unlink()
+        else:
+            exclude.write_bytes(before)
+        return False
+    target.parent.mkdir(exist_ok=True)
+    target.write_bytes(content)
+    return True
+
+
+def install_cursor_hooks(config: Config, config_path: Path) -> bool:
+    collector = [sys.executable, "-I", os.path.abspath(__file__), "hook"]
+    content = json.dumps({"version": 1, "hooks": {
+        event: [{"command": shlex.join([*collector, event, "--config", str(config_path)])}]
+        for event in sorted(_HOOK_EVENTS)
+    }}, indent=2).encode() + b"\n"
+    target = Path(config.cwd) / ".cursor" / "hooks.json"
+    try:
+        if _git(config.cwd, "ls-files", "--", ".cursor/hooks.json"):
+            return False
+        if target.parent.is_symlink() or target.is_symlink() or target.exists() and target.read_bytes() != content:
+            return False
+        return _install_ignored(config.cwd, target, content)
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args: Any, **kwargs: Any) -> None:
         return None
@@ -892,29 +977,50 @@ class Collector:
         self.config = config
         self.redact = Redactor(config.url, config.fields, environ)
         self.claude_dir = Path(config.claude_config_dir or environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+        self.cursor_dir = Path(config.cursor_dir or Path.home() / ".cursor")
+        self.spool = str(Path(config.state_dir) / HOOK_SPOOL)
         self.state_path = Path(config.state_dir) / "state.json"
         self.state = CollectorState()
         if self.state_path.exists():
             self.state = CollectorState(**json.loads(self.state_path.read_text(encoding="utf-8")))
+        self._restore_cursor(self.state.cursor)
         self.deadline = math.inf
+
+    def _restore_cursor(self, state: dict[str, Any]) -> None:
+        self.state.cursor = state
+        self.cursor = CursorNormalizer(state, self.redact, counters_only=self.config.counters_only)
 
     def save(self) -> None:
         partial = self.state_path.with_suffix(".partial")
         partial.write_text(json.dumps(asdict(self.state)), encoding="utf-8")
         os.replace(partial, self.state_path)
 
-    def _event_line(self, line: bytes, seq: int) -> bytes | None:
+    def _claude_events(self, record: object) -> list[dict[str, Any]]:
         counted = self.state.counted_calls
-        event = normalize_claude_record(json.loads(line), self.redact, counters_only=self.config.counters_only,
+        event = normalize_claude_record(record, self.redact, counters_only=self.config.counters_only,
                                         counted_calls=counted)
         if event is None:
-            return None
+            return []
         if self.config.counters_only:
             for block in event["message"]["content"]:
                 if block["type"] == "tool_use" and block["name"] == "Bash" and block["id"] not in counted:
                     if _runs_tests(block["input"].get("command")):
                         counted.append(block["id"])
-        return json.dumps({"seq": seq, "event": event}, ensure_ascii=False).encode("utf-8", "replace") + b"\n"
+        return [event]
+
+    def _events(self, path: Path, line: bytes, offset: int) -> list[dict[str, Any]]:
+        record = json.loads(line)
+        if self.config.harness == "claude":
+            return self._claude_events(record)
+        if str(path) != self.spool:
+            return self.cursor.normalize_transcript(
+                record, file_stem=path.stem, offset=offset,
+                parent_tool_use_id=path.stem if path.parent.name == "subagents" else None)
+        self.state.hooks_seen = True
+        named = _string(record, "transcript_path") if isinstance(record, dict) else ""
+        if named and Path(named).parent.name != "subagents":
+            self.state.transcript_hint = named
+        return self.cursor.normalize_hook(record)
 
     def _read(self, path: str) -> _Chunk:
         room = limit = min(self.config.max_bytes, BATCH_MAX_BYTES) - HEADER_ROOM
@@ -928,28 +1034,39 @@ class Collector:
             for line in handle:
                 if not line.endswith(b"\n"):
                     break
+                before = copy.deepcopy(self.state.cursor)
+                first = self.state.next_seq + len(chunk.events)
                 try:
-                    event = self._event_line(line, self.state.next_seq + len(chunk.events))
-                    usable = event is None or len(event) <= limit
+                    events = [json.dumps({"seq": seq, "event": event}, ensure_ascii=False).encode("utf-8", "replace")
+                              + b"\n" for seq, event in enumerate(self._events(Path(path), line, chunk.offset), first)]
+                    size = sum(map(len, events))
+                    usable = size <= limit and len(events) <= BATCH_MAX_EVENTS
                 except (ValueError, RecursionError):
                     usable = False
                 if not usable:
+                    self._restore_cursor(before)
                     chunk.dropped += 1
-                elif event is not None:
-                    if len(event) > room or len(chunk.events) == BATCH_MAX_EVENTS:
-                        chunk.drained = False
-                        break
-                    room -= len(event)
-                    chunk.events.append(event)
+                elif size > room or len(chunk.events) + len(events) > BATCH_MAX_EVENTS:
+                    self._restore_cursor(before)
+                    chunk.drained = False
+                    break
+                else:
+                    room -= size
+                    chunk.events += events
                 chunk.offset += len(line)
         return chunk
+
+    def _source(self) -> str:
+        if self.state.hooks_seen:
+            return "transcript+hooks"
+        return "transcript" if self.state.active_path else "missing"
 
     def _send(self, events: list[bytes], *, final: bool = False) -> bool:
         state = self.state
         first, last = (state.next_seq, state.next_seq + len(events) - 1) if events else (0, 0)
         header = {
             "v": BATCH_VERSION, "job_id": self.config.job_id, "attempt": self.config.attempt,
-            "harness": self.config.harness, "source": "transcript" if state.active_path else "missing",
+            "harness": self.config.harness, "source": self._source(),
             "batch": state.next_batch, "first_seq": first, "last_seq": last, "final": final,
             "dropped": state.dropped,
         }
@@ -983,7 +1100,6 @@ class Collector:
             mark = self.state.files[path]
             if chunk.offset == mark["offset"]:
                 return True
-            self.state.active_path = path
             self.state.dropped += chunk.dropped
             mark["offset"] = chunk.offset
             if not chunk.events:
@@ -998,20 +1114,26 @@ class Collector:
         try:
             if not self._flush():
                 return False
-            found = find_claude_transcript(self.claude_dir, self.config.cwd) if self.config.harness == "claude" else None
-            newest = str(found) if found else None
+            cursor = self.config.harness == "cursor"
+            # Reading the spool can set the hint that the transcript is found by.
+            if cursor and os.path.exists(self.spool) and not self._drain(self.spool, False):
+                return False
+            newest = (find_cursor_transcript(self.cursor_dir, self.config.cwd, self.state.transcript_hint) if cursor
+                      else find_claude_transcript(self.claude_dir, self.config.cwd))
             active = self.state.active_path
-            if active and active != newest and os.path.exists(active) and not self._drain(active, False):
-                return False
-            if newest and not self._drain(newest, final):
-                return False
-            self.state.active_path = newest or active
+            rotated = [Path(active)] if active and active != str(newest) and os.path.exists(active) else []
+            for session in rotated + ([newest] if newest else []):
+                self.state.active_path = str(session)
+                files = [session, *(_cursor_subagents(session) if cursor else [])]
+                for file in files:
+                    if not self._drain(str(file), final and session == newest and file == files[-1]):
+                        return False
             return True
         except OSError:
             return False
 
     def report_missing(self) -> bool:
-        if self.state.active_path or self.state.missing_reported:
+        if self._source() != "missing" or self.state.missing_reported:
             return True
         self.state.missing_reported = True
         return self._send([])
@@ -1040,13 +1162,15 @@ def _open_lock(config: Config) -> BinaryIO:
     return open(Path(config.state_dir) / "collector.lock", "ab")
 
 
-def _claim(config: Config, lock: BinaryIO) -> bool:
+def _claim(config: Config, config_path: Path, lock: BinaryIO) -> bool:
     if not _locked(lock):
         return False
     _stop_path(config).unlink(missing_ok=True)
     collector = Collector(config, os.environ)
     collector.state.final_queued = False
     collector.save()
+    if config.harness == "cursor":
+        install_cursor_hooks(config, config_path)
     return True
 
 
@@ -1067,7 +1191,7 @@ def _tail(config: Config) -> None:
 
 def start(config: Config, config_path: Path) -> None:
     with _open_lock(config) as lock:
-        if _claim(config, lock):
+        if _claim(config, config_path, lock):
             subprocess.Popen(
                 [sys.executable, "-I", os.path.abspath(__file__), "run", "--config", str(config_path),
                  "--lock-inherited"],
@@ -1076,12 +1200,12 @@ def start(config: Config, config_path: Path) -> None:
             )
 
 
-def run(config: Config, lock_inherited: bool) -> None:
+def run(config: Config, config_path: Path, lock_inherited: bool) -> None:
     if lock_inherited:
         _tail(config)
         return
     with _open_lock(config) as lock:
-        if _claim(config, lock):
+        if _claim(config, config_path, lock):
             _tail(config)
 
 
@@ -1168,7 +1292,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "start":
             start(config, args.config.resolve())
         elif args.command == "run":
-            run(config, args.lock_inherited)
+            run(config, args.config.resolve(), args.lock_inherited)
         else:
             stop(config)
     except Exception as exc:  # its message may hold the upload URL

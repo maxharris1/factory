@@ -164,7 +164,7 @@ class FakeS3(ThreadingHTTPServer):
     server_bind = TCPServer.server_bind  # HTTPServer's own looks the address up in DNS
 
     def __init__(self):
-        self.posts, self.refuse, self.lose_reply = [], 0, 0
+        self.posts, self.refuse, self.lose_reply, self.harness = [], 0, 0, "claude"
         super().__init__(("127.0.0.1", 0), FakeS3Handler)
 
     @property
@@ -173,7 +173,7 @@ class FakeS3(ThreadingHTTPServer):
 
     def batches(self):
         return [cloud.parse_batch(form["key"], raw, expected_job_id="job", expected_attempt=2,
-                                  expected_harness="claude", expected_prefix=PREFIX) for form, raw in self.posts]
+                                  expected_harness=self.harness, expected_prefix=PREFIX) for form, raw in self.posts]
 
     def seqs(self):
         return [event.seq for item in self.batches() for event in item.events]
@@ -1959,3 +1959,203 @@ def test_collector_cursor_normalization_state_is_bounded_and_mirrors_the_host():
     for _ in range(collect.CURSOR_STATE_CAP + 20):
         assert normalizer.normalize_hook({"event": "subagentStop", "subagent_type": "explore"}) == []
     assert {len(kept) for kept in state.values() if isinstance(kept, (dict, list))} == {collect.CURSOR_STATE_CAP}
+
+
+class CursorSandbox(Sandbox):
+    def __init__(self, tmp_path, s3):
+        super().__init__(tmp_path, s3)
+        s3.harness = "cursor"
+        self.projects = tmp_path / "cursor" / "projects"
+        self.sessions = self.projects / str(self.cwd)[1:].replace("/", "-") / "agent-transcripts"
+        self.sessions.mkdir(parents=True)
+        self.settings |= {"harness": "cursor", "cursor_dir": str(self.projects.parent)}
+        self.config.write_text(json.dumps(self.settings))
+        self.hooks = self.cwd / ".cursor" / "hooks.json"
+        self.exclude = self.cwd / ".git" / "info" / "exclude"
+        self.git("init", "-q")
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", self.cwd, "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                              capture_output=True, text=True, check=True).stdout
+
+    def write(self, *records, session="one/one"):
+        (self.sessions / session).parent.mkdir(parents=True, exist_ok=True)
+        return super().write(*records, session=session)
+
+    def fire(self, event, **payload):
+        (entry,) = json.loads(self.hooks.read_text())["hooks"][event]
+        done = subprocess.run(shlex.split(entry["command"]), input=json.dumps(payload).encode(), cwd=self.cwd,
+                              env={}, capture_output=True, timeout=5)
+        assert (done.returncode, done.stdout, done.stderr) == (0, b"", b"")
+
+
+@pytest.fixture
+def cursor_sandbox(tmp_path, s3):
+    box = CursorSandbox(tmp_path, s3)
+    yield box
+    box.command("stop")
+
+
+def wrote(*blocks):
+    return {"role": "assistant", "message": {
+        "content": [{"type": "text", "text": block} if isinstance(block, str) else block for block in blocks]}}
+
+
+def sent(batches):
+    return [event.event for item in batches for event in item.events]
+
+
+def test_collector_cursor_uploads_incrementally(cursor_sandbox, s3):
+    box, expected = cursor_sandbox, []
+
+    def arrives(*events):
+        expected.extend(events)
+        began = time.monotonic()
+        s3.wait_for(lambda batches: len(sent(batches)) >= len(expected))
+        assert sent(s3.batches()) == expected
+        assert time.monotonic() - began < 5
+        return s3.batches()[-1].header.source
+
+    box.command("start", ORCH_TELEMETRY="off")
+    assert not box.state.exists() and not box.hooks.parent.exists()
+
+    path = box.write(wrote("one"))
+    box.command("start")
+    assert arrives(replied("transcript-one-0", "one")) == "transcript"
+
+    installed = box.hooks.read_bytes()
+    assert set(json.loads(installed)["hooks"]) == collect._HOOK_EVENTS
+    assert not any(value in installed.decode() for value in (s3.url, *FORM.values()))
+    assert box.git("status", "--porcelain") == ""
+    box.git("check-ignore", "-q", ".cursor/hooks.json")
+
+    shell = {"command": "pytest -q"}
+    call = {"tool_use_id": "c1", "tool_name": "Shell", "tool_input": shell, "transcript_path": str(path)}
+    box.fire("preToolUse", **call)
+    arrives(tool_call("started", "c1", "shellToolCall", shell))
+    box.fire("postToolUse", **call, tool_output=json.dumps({"exitCode": 0, "stdout": "3 passed"}))
+    arrives(tool_call("completed", "c1", "shellToolCall", shell, success={"stdout": "3 passed", "exitCode": 0}))
+    box.fire("afterAgentResponse", text="Done")
+    assert arrives(replied("hook-1", "Done")) == "transcript+hooks"
+
+    box.write(wrote("Looking"), session="one/subagents/child")
+    arrives(replied("transcript-child-0", "Looking") | {"parent_tool_use_id": "child"})
+    box.write(wrote(called("Shell", **shell)), wrote("Done"))
+    offset = path.stat().st_size
+    box.write(wrote("two"))
+    arrives(replied(f"transcript-one-{offset}", "two"))
+
+    offset = path.stat().st_size
+    box.write(wrote("last"))
+    box.command("stop")
+    batches = s3.batches()
+    assert sent(batches) == [*expected, replied(f"transcript-one-{offset}", "last")]
+    assert [item.header.final for item in batches] == [False] * (len(batches) - 1) + [True]
+    assert [item.header.batch for item in batches] == list(range(1, len(batches) + 1))
+    assert s3.seqs() == list(range(1, len(expected) + 2))
+
+    box.command("start")
+    assert box.hooks.read_bytes() == installed
+    assert box.exclude.read_text().splitlines().count("/.cursor/hooks.json") == 1
+
+
+@pytest.mark.parametrize(("tracked", "content"), [
+    (".cursor/hooks.json", '{"version": 1, "hooks": {}}\n'), (".gitignore", "!.cursor/hooks.json\n")])
+def test_collector_cursor_leaves_tracked_hooks_alone(cursor_sandbox, s3, tracked, content):
+    box = cursor_sandbox
+    (box.cwd / tracked).parent.mkdir(exist_ok=True)
+    (box.cwd / tracked).write_text(content)
+    box.git("add", "-A")
+    box.git("commit", "-qm", "own")
+    exclude = box.exclude.read_bytes()
+
+    box.write(wrote("one"))
+    box.command("start")
+    s3.wait_for(lambda batches: len(sent(batches)) == 1)
+    box.write(wrote("two"))
+    box.command("stop")
+
+    assert (box.cwd / tracked).read_text() == content
+    assert box.hooks.exists() == (tracked == ".cursor/hooks.json")
+    assert box.exclude.read_bytes() == exclude and box.git("status", "--porcelain") == ""
+    assert [event["message"]["content"][0]["text"] for event in sent(s3.batches())] == ["one", "two"]
+    assert {item.header.source for item in s3.batches()} == {"transcript"}
+
+
+def test_collector_cursor_hooks_install_only_where_git_hides_them(cursor_sandbox, tmp_path):
+    box = cursor_sandbox
+
+    def install():
+        return collect.install_cursor_hooks(collect.Config(**box.settings), box.config)
+
+    box.hooks.parent.mkdir()
+    box.hooks.write_text("own")
+    assert not install() and box.hooks.read_text() == "own"
+    box.hooks.unlink()
+    box.hooks.symlink_to(tmp_path / "elsewhere")
+    assert not install() and not (tmp_path / "elsewhere").exists()
+    box.hooks.unlink()
+
+    box.exclude.write_text("*.log")
+    assert install()
+    assert box.exclude.read_text() == "*.log\n/.cursor/hooks.json\n"
+    shutil.rmtree(box.hooks.parent)
+    shutil.rmtree(box.cwd / ".git")
+    assert not install() and not box.hooks.parent.exists()
+
+
+def test_collector_cursor_finds_only_this_workspaces_transcript(cursor_sandbox, tmp_path):
+    box = cursor_sandbox
+    outside = tmp_path / "outside.jsonl"
+    outside.touch()
+
+    def find(hint=None):
+        return collect.find_cursor_transcript(box.projects.parent, str(box.cwd), hint and str(hint))
+
+    other = box.projects / "other" / "agent-transcripts" / "new.jsonl"
+    other.parent.mkdir(parents=True)
+    other.touch()
+    child = box.write(session="one/subagents/child")
+    (box.sessions / "link.jsonl").symlink_to(outside)
+    assert find() is None
+    nested, flat = box.write(session="one/one"), box.write(session="two")
+    flat_child = box.write(session="two/subagents/child")
+    assert find() == flat
+    assert (collect._cursor_subagents(nested), collect._cursor_subagents(flat)) == ([child], [flat_child])
+
+    assert find(nested) == nested and find(other) == other
+    for refused in (outside, child, box.sessions / "link.jsonl", box.sessions / "gone.jsonl", "relative.jsonl",
+                    box.projects / "loose.jsonl", "/" + "x" * 5000, "nul\0.jsonl"):
+        assert find(refused) == flat
+
+    box.sessions.parent.rename(box.projects / box.sessions.parent.name.replace(".", "-"))
+    assert find().name == "two.jsonl"
+
+
+def test_collector_cursor_splits_full_batches_without_double_counting(cursor_sandbox, s3):
+    collector = cursor_sandbox.collector(max_bytes=4096)
+    hooks = [{"event": "preToolUse", "tool_use_id": f"c{n}", "tool_name": "Read", "tool_input": {"path": f"/w/{n}-1"}}
+             for n in range(20)]
+    Path(collector.spool).write_text("".join(json.dumps(hook) + "\n" for hook in hooks))
+    records = [wrote(str(n) * 300, *(called("Read", path=f"/w/{n}-{at}") for at in range(4))) for n in range(20)]
+    too_big = wrote(*(called("Read", path=f"/w/{at}-1") for at in range(20, 80)))
+    path = cursor_sandbox.write(*records, too_big)
+    assert collector.pump()
+    dropped_call = hooks[0] | {"tool_use_id": "c20", "tool_input": {"path": "/w/20-1"}}
+    with open(collector.spool, "a") as spool:
+        spool.write(json.dumps(dropped_call) + "\n")
+    assert collector.pump()
+
+    once, expected, offset = collect.CursorNormalizer({}, str), [], 0
+    for hook in hooks:
+        expected += once.normalize_hook(hook)
+    for line in path.read_bytes().splitlines(keepends=True):
+        if json.loads(line) != too_big:
+            expected += once.normalize_transcript(json.loads(line), file_stem="one", offset=offset)
+        offset += len(line)
+    expected += once.normalize_hook(dropped_call)
+    assert sent(s3.batches()) == expected
+    assert s3.seqs() == list(range(1, len(expected) + 1))
+    assert len(s3.posts) > 5 and max(len(raw) for _, raw in s3.posts) <= 4096
+    assert s3.batches()[-1].header.dropped == 1
+    assert json.loads(collector.state_path.read_text())["cursor"] == json.loads(json.dumps(collector.state.cursor))

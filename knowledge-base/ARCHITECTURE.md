@@ -471,6 +471,12 @@ exits, and gives up on a run only after 20 seconds without a new batch. A restar
 worker resumes its runs. A telemetry failure never fails the job
 ([follower tests](../tests/test_cloud_dev.py)).
 
+In a Cursor sandbox the [collector](../lib/cloud_telemetry_collector.py) uploads the
+session's transcript, its subagents' transcripts and Cursor's hooks. For the hooks it
+writes a `.cursor/hooks.json` that `.git/info/exclude` hides. If the checkout tracks that
+file, or git would show it, the collector writes nothing and uploads transcripts only
+([collector tests](../tests/test_cloud_telemetry.py)).
+
 The long-running worker writes a [health heartbeat](../lib/health.py) naming the
 commit it loaded, so [self-heal](../lib/heal.py) restarts it when the checkout moves
 on or it is down. A project's `qa_storage` makes it an expected component, so a
