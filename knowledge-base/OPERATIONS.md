@@ -940,6 +940,54 @@ keeps it parked rather than auto-releasing the gate.
   overrule and independent review with all holds intact
   ([recovery tests](../tests/test_qa_overrule_disposition.py)).
 
+## Recover a stranded independent review
+
+The `unregistered-review` alert means that a ticket in `review` has at least two
+trusted verdicts at its head that no review job registered, and no job is pending.
+Polling alone does not recover it.
+
+1. Read the alert. It names the head and the cause of each rejected verdict
+   (`race`, `wrong-round`, `wrong-head`, `stale` or `missing`, from
+   [`classify_unregistered`](../lib/dispatch/core.py)).
+2. Check that no build, fix, review or QA job is queued, running or waiting for
+   its retry, and that no finished QA job's report is still unread. The alert
+   clears by itself while one is. If a report never lands, polling closes its run as
+   `job-failed` `qa.timeout_minutes` after the job finished, and the alert returns.
+   The next `APPROVE` then retries QA, or parks it once the retries are used up.
+3. As a login in `approver_logins`, post a new comment that says only `/go`.
+
+[The recovery](../lib/dispatch/comments.py) applies the alert's own rule again,
+reads the PR again, then queues one review at the current head and round for the
+configured reviewer. If GitHub does not answer that read, the next poll tries the
+same `/go` again.
+It writes one of these outcomes for the `/go` comment:
+
+| Outcome | Meaning and next step |
+| --- | --- |
+| `queued-stranded-review` | One fresh review is queued and the alert clears. |
+| `stranded-review-already-queued` | Another `/go` queued it first. Wait for that review. |
+| `slash-go-no-target` | Nothing is stranded at this head, the head moved, or a job, a QA report or an unread verdict is pending. If the alert is still up once those settle, post `/go` again. |
+| `rejected-stranded-review-spent` | This head and round already had its recovery. Report a bug with the alert's causes. Only a new head or round gets another recovery. |
+| `rejected-stranded-review-cap` | The next round is past the review cap. The recovery never raises the cap. |
+| `stranded-review-route-rejected` | The configured reviewer wrote part of this PR, so its review would not be independent. |
+
+The recovery changes none of these:
+
+- **Rejected verdicts:** they stay rejected. The reviewer posts a new verdict, and
+  [`turned_down`](../lib/handoff_check.py) refuses a rejected comment's id.
+- **Approval and QA:** `/go` approves nothing. The new `APPROVE` needs green CI and
+  passes the same holds and QA gate as any other. A head with a QA run gets no
+  second one.
+- **Owner stops:** a stop stays in force when another approver posts the `/go`.
+  A `/go` that the stop's own author posts after it, before the new `APPROVE`,
+  lifts it as it does [everywhere else](../lib/dispatch/merge_queue.py). To keep
+  your own stop, let another approver post the `/go`.
+
+Never re-post, edit or replay a rejected verdict, and never edit
+`handled_comments`, `jobs` or `orch.db` by hand. The
+[recovery tests](../tests/test_verdict_recovery.py) cover repeated polling, two
+dispatchers, a superseded head, owner stops and the QA transition.
+
 ## End a hung poller
 
 [orch-poll.service](../deploy/orch-poll.service) restarts a poller that finished no
