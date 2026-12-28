@@ -129,7 +129,13 @@ from lib.machines_yml import Device, MachinesConfig, orch_host
 from lib.max_actions import may_hand_off
 from lib.orch_yml import DEFAULT_JOB_TIMEOUT_MINUTES
 from lib.pre_ready import planned
-from lib.qa_proof_placement import JOB_CAPABILITIES, job_capabilities, open_submission, qualify_capabilities
+from lib.qa_proof_placement import (
+    ATTEMPT_UNCONFIRMED,
+    JOB_CAPABILITIES,
+    job_capabilities,
+    open_submission,
+    qualify_capabilities,
+)
 from lib.queue import (
     CHECK_FAILED_EVENTS,
     CHECK_PASSED_EVENTS,
@@ -1998,13 +2004,7 @@ class JobsMixin:
                 return
             if request is None:
                 return
-            self.queue.enqueue_retry(
-                job.id,
-                request,
-                dedupe_key=(
-                    f"t6-retry:{job.id}:g{generation}"
-                ),
-            )
+            self._enqueue_retry(job, request)
             return
         if self._is_advisory_evidence_job(job, polled):
             self._record_job_event_once(
@@ -2854,16 +2854,26 @@ class JobsMixin:
             return True
         if request is None:
             return True
-        with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            release_link_dropped(connection, job.id)
-            connection.commit()
-        self.queue.enqueue_retry(
+        self._enqueue_retry(job, request, release_link_drop=True)
+        return True
+
+    def _enqueue_retry(self, job: Job, request: JobRequest, *, release_link_drop: bool = False) -> None:
+        def signaled() -> sqlite3.Row | None:
+            with self._connect() as connection:
+                return connection.execute(
+                    "SELECT detail FROM job_events WHERE job_id = ? AND event = ?",
+                    (job.id, ATTEMPT_UNCONFIRMED),
+                ).fetchone()
+
+        before = signaled()
+        queued = self.queue.enqueue_retry(
             job.id,
             request,
-            dedupe_key=f"t6-retry:{job.id}:g{generation}",
+            dedupe_key=f"t6-retry:{job.id}:g{request.generation}",
+            release_link_drop=release_link_drop,
         )
-        return True
+        if queued is None and before is None:
+            self._log_job_event(job, ATTEMPT_UNCONFIRMED, signaled()["detail"])
 
     def _is_advisory_evidence_job(
         self, job: Job, ticket: TrackedTicket | None = None
