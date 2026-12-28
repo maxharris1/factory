@@ -35,7 +35,7 @@ needs a rerun or an approval, raises `ci-stale` after two hours. Commit statuses
 other apps' checks count as before
 ([run tests](../tests/test_ci_unlisted_runs.py)).
 
-When a ready is posted, `review.pre_ready` is not run if every check in
+For a ready from a build or fix, `review.pre_ready` is not run if every check in
 `ci.required_checks` already passed in the PR's own finished runs at that exact head.
 The `pre-ready-passed` event then ends in `not run, required CI passed: <checks>`.
 CI is read once and never waited for, so a ready posted right after a push still runs
@@ -47,6 +47,18 @@ pytest config (`pytest.ini`, `pyproject.toml` and the like), `factory.md`, `orch
 other script or config your CI uses in `ci.force_rerun_paths`: a PR that weakens an unlisted one
 can turn its own CI green and skip the check.
 `ci.local_gate` always runs ([skip tests](../tests/test_pre_ready_ci.py)).
+
+On `update-from-main`, the box and remote waiter can defer `review.pre_ready`
+when Git reproduces the pushed merge of the approved head and base without
+conflicts or extra edits. The job's starting head must match the approval stored
+for that ticket generation. A second update starting from an unapproved push
+runs locally, even on retry. Changes to CI definitions or `ci.force_rerun_paths`
+on either side require a local run, even with green required checks. The PR's
+own CI must be queued, running or green at the exact pushed head. Without
+`ci.required_checks`, the factory uses the runs GitHub reports for that head.
+The `pre-ready-deferred` event records the reason without a command or a pass.
+A waiting check retries locally unless CI proves the head green
+([box, remote and retry tests](../tests/test_pre_ready_ci.py)).
 
 When one outcome spans several parts, the [planner](../lib/brief/plan.py) assigns
 the full pass test to the integrating part, which depends on every prerequisite.
