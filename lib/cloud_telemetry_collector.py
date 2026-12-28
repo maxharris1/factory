@@ -172,6 +172,7 @@ class CollectorState:
     main_conversation: str | None = None
     model: str | None = None
     turns: int = 0
+    turn_index: int = 0
     background: list[str] = field(default_factory=list)
     ended: list[list[str]] = field(default_factory=list)
 
@@ -1175,9 +1176,20 @@ class Collector:
         counted = state.counted_calls
         event = normalize_claude_record(record, self.redact, counters_only=self.config.counters_only,
                                         counted_calls=counted)
-        if parent is None and record.get("type") == "user" and ("turnPosition" in record or event is not None):
-            state.turns += 1
+        if parent is None and record.get("type") == "user":
+            position = record.get("turnPosition")
+            index = position.get("turnIndex") if isinstance(position, dict) else None
+            if type(index) is int and index > state.turn_index:
+                state.turns += index - state.turn_index
+                state.turn_index = index
+            elif event is not None:
+                state.turns += 1
         if event is None:
+            message = record.get("message")
+            if (parent is not None and parent not in state.background and record.get("type") == "user"
+                    and isinstance(message, dict) and isinstance(message.get("content"), str)):
+                # The CLI prints a foreground subagent's prompt, so it counts as an event. Its text stays here.
+                return [{"type": "user", "message": {"role": "user", "content": []}, "parent_tool_use_id": parent}]
             return []
         message = event["message"]
         if parent is not None:
