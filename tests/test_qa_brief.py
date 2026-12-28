@@ -205,7 +205,7 @@ GIT_ENV = {
     **{
         k: v
         for k, v in os.environ.items()
-        if k not in {"SSH_CLIENT", "SSH_CONNECTION", "SSH2_CLIENT", "BASH_ENV", "ENV"}
+        if k not in {"SSH_CLIENT", "SSH_CONNECTION", "SSH2_CLIENT", "BASH_ENV", "ENV", "CLAUDE_CONFIG_DIR"}
     },
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_CONFIG_GLOBAL": os.devnull,
@@ -4196,6 +4196,7 @@ def test_collector_streams_the_lane_session_until_hand_over(
         config = json.loads((folder / "config.json").read_text())
         assert (folder / "collector.py").read_bytes() == quick_collector
         assert (folder / "config.json").stat().st_mode & 0o077 == 0
+        assert (tmp_path / "clone/.cursor/hooks.json").exists() is (harness == "cursor")
 
     _assert_handed_over(runs, hits, facts)
     assert config == {
@@ -4214,6 +4215,36 @@ def test_collector_streams_the_lane_session_until_hand_over(
     assert max(i for i, name in enumerate(names) if name == "batch.jsonl") < names.index("result.json")
     if harness == "claude":
         assert "Opened the page." in json.dumps([event.event for batch in batches for event in batch.events])
+
+
+@pytest.mark.parametrize("runner", RUNNERS)
+@pytest.mark.parametrize("printed", ["mismatch", "unverified"])
+def test_collector_never_starts_in_a_refused_clone(
+    printed: str, runner: str, tmp_path: Path, quick_collector: bytes,
+) -> None:
+    clone, sha = _clone_without_remotes(tmp_path, tag_pr=True, bind=None)
+    if printed == "mismatch":
+        _git("remote", "add", "origin", FORK, cwd=clone)
+
+    def files() -> dict[str, bytes]:
+        return {str(path.relative_to(clone)): path.read_bytes() for path in clone.rglob("*") if path.is_file()}
+
+    before = files()
+    brief = render_qa_brief(replace(COLLECTOR_FACTS, commit=sha), runner)
+    with _collector_home(tmp_path) as home, _telemetry_receiver() as (url, hits):
+        paths = {WORKTREE: tmp_path / "wt", "/tmp/swarm-42": tmp_path / "swarm", STORE_URL: url}
+        env = {**GIT_ENV, "HOME": str(home), "ORCH_TELEMETRY": ""}
+        checkout, handover = (
+            run_script(brief_block(brief, section), clone, paths, env=env, shell="sh")
+            for section in ("Exact commit", "Hand-over")
+        )
+        assert files() == before
+        assert not list(home.iterdir())
+
+    assert checkout.returncode != 0 and checkout.stdout == f"Repository check failed: {printed}\n"
+    assert handover.returncode == 0 and _last_line(handover) == "Hand-over complete", handover.stderr
+    assert "result.json" in [hit.name for hit in hits]
+    assert "batch.jsonl" not in [hit.name for hit in hits]
 
 
 @pytest.mark.parametrize("shell", ["sh", "bash"])

@@ -80,7 +80,7 @@ _REPO_PATH = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$")
 _BLOB = re.compile(r"^[0-9a-f]{4,40}$")
 _SETTING = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _COLLECTOR_EOF = "ORCH_COLLECTOR_EOF"
-_TELEMETRY_HARNESS = {"claude-cloud": "claude", "cursor-cloud": "cursor"}
+_TELEMETRY_RUNNERS = frozenset({"claude-cloud", "cursor-cloud"})
 _LANE_POLICY_KEYS = frozenset({"schema", "reason", "default", "policy", "lane"})
 _ORIGIN_REPO = (
     r"s#/$##;s#\.git$##;s#^("
@@ -457,7 +457,7 @@ def _check_links(facts: LaneFacts, runner: str) -> None:
 
 
 def _check_telemetry(facts: LaneFacts, link: UploadLink, runner: str) -> None:
-    if runner not in _TELEMETRY_HARNESS:
+    if runner not in _TELEMETRY_RUNNERS:
         raise BriefError(f"a {runner} lane takes no telemetry link")
     if facts.lane_id is None:
         raise BriefError("a telemetry link needs the lane's lane_id")
@@ -806,7 +806,7 @@ def _collector_start(facts: LaneFacts, link: UploadLink, runner: str) -> str:
         "prefix": link.key,
         "job_id": facts.lane_id,
         "attempt": facts.attempt,
-        "harness": _TELEMETRY_HARNESS[runner],
+        "harness": runner.removesuffix("-cloud"),
         "max_bytes": link.max_bytes,
         "counters_only": facts.telemetry_counters_only,
     }
@@ -862,10 +862,11 @@ def _commit(facts: LaneFacts, kind: _Kind, runner: str) -> str:
             "Never retry a startup receipt or heartbeat. Failed observations never stop the lane or change its result."
         )
     if facts.links.telemetry is not None:
-        before.insert(0, _collector_start(facts, facts.links.telemetry, runner))
+        lines.insert(0, _collector_start(facts, facts.links.telemetry, runner))
         receipts += (
-            "\n\nThe block first unpacks and starts the factory's telemetry collector, which uploads this session's "
-            "progress until Hand-over. It prints nothing and never changes the lane's result. Do not debug or retry it."
+            "\n\nOnce the repository check passes, the block starts the factory's telemetry collector, which uploads "
+            "this session's progress until Hand-over. It prints nothing and never changes the lane's result. "
+            "Do not debug or retry it."
         )
     if declared:
         lines.append(_prerequisite_check(facts, kind))
