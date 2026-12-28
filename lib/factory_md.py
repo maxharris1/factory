@@ -78,6 +78,10 @@ factory:hold), approver (default max, a GitHub login) and paths (a list
 of repo-relative globs, default none). It acts on ship: merge and ship:
 handoff (issue #183); on ship: after:<approver> it is accepted with a
 warning and never applied.
+hold.approvers optionally lists more logins that may clear a hold. It needs
+hold.approver. Each Factory accepts only those listed logins its own orch.yml
+trusts (Approvals.hold_approvers); the others approve nothing there. A Factory
+older than this key reads hold.approver alone and warns.
 
 finish_line is optional (issue #130): ready-for-review stops at the
 handoff; merge keeps watching the approved PR until it merges or closes.
@@ -303,7 +307,7 @@ _PLAN_KEYS = {"max_lines", "max_criteria", "padding_factor"}
 DEFAULT_PLAN_MAX_LINES = 400
 DEFAULT_PLAN_PADDING_FACTOR = 1.6
 DEFAULT_PLAN_MAX_CRITERIA = 5
-_HOLD_KEYS = {"label", "approver", "paths"}
+_HOLD_KEYS = {"label", "approver", "approvers", "paths"}
 TRUST_KEYS = ("hold", "ship", "finish_line", "builder", "reviewer", "ci", "qa", "rule_engine", "human_reviewers", "routing", "capabilities")
 _FEEDER_KEYS = {"max_holders_per_path", "exclusive_paths", "required_checks"}
 HOST_CAPABILITIES = ("docker",)
@@ -369,6 +373,16 @@ class HoldConfig:
     label: str = DEFAULT_HOLD_LABEL
     approver: str = DEFAULT_HOLD_APPROVER
     paths: tuple[str, ...] = ()
+    approvers: tuple[str, ...] = ()
+
+    @property
+    def listed_approvers(self) -> tuple[str, ...]:
+        """approver, then approvers, each login once. Who of them may approve here is
+        Approvals.hold_approvers."""
+        listed: dict[str, str] = {}
+        for login in (self.approver, *self.approvers):
+            listed.setdefault(login.casefold(), login)
+        return tuple(listed.values())
 
 
 @dataclass(frozen=True)
@@ -1263,6 +1277,18 @@ def _hold(data: dict, findings: list[Finding], unknown: str) -> HoldConfig | Non
     approver = value.get("approver", DEFAULT_HOLD_APPROVER)
     if not isinstance(approver, str) or _LOGIN.fullmatch(approver) is None:
         findings.append(Finding("error", "hold.approver must be a GitHub login"))
+    raw_approvers = value.get("approvers", [])
+    approvers: list[str] = []
+    if not isinstance(raw_approvers, list):
+        findings.append(Finding("error", "hold.approvers must be a list of GitHub logins"))
+    else:
+        for index, item in enumerate(raw_approvers):
+            if not isinstance(item, str) or _LOGIN.fullmatch(item) is None:
+                findings.append(Finding("error", f"hold.approvers[{index}] must be a GitHub login"))
+            else:
+                approvers.append(item)
+    if "approvers" in value and "approver" not in value:
+        findings.append(Finding("error", "hold.approvers needs hold.approver"))
     raw_paths = value.get("paths", [])
     paths: list[str] = []
     if not isinstance(raw_paths, list):
@@ -1280,7 +1306,7 @@ def _hold(data: dict, findings: list[Finding], unknown: str) -> HoldConfig | Non
                 paths.append(item)
     if any(item.severity == "error" for item in findings[start:]):
         return None
-    return HoldConfig(label=label, approver=approver, paths=tuple(paths))
+    return HoldConfig(label=label, approver=approver, paths=tuple(paths), approvers=tuple(approvers))
 
 
 def _feeder(
