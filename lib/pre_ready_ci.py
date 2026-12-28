@@ -1,9 +1,12 @@
-"""Whether required CI already proved the head a `review.pre_ready` is due at."""
+"""Whether CI already proved, or will decide, the head a `review.pre_ready` is due at."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from fnmatch import fnmatchcase
+from pathlib import Path
 from typing import Literal
 
 from lib.dispatch.constants import UPDATE_CI_WAIT_SECONDS
@@ -18,8 +21,22 @@ from lib.github_actions import WORKFLOW_RUNS_UNREAD, GitHubReviewActions, PullHe
 from lib.handoff_check import GH_TIMEOUT_SECONDS, Read, ReadyAt
 from lib.hold import held_paths
 from lib.pre_ready import HeadCheck
+from lib.update_check import clean_merge
 
 DeferredCI = Literal["green", "pending", "failed", "fallback"]
+
+
+@dataclass(frozen=True)
+class CleanUpdateTarget:
+    """An update-from-main push that may leave its checks to GitHub CI.
+
+    `clone` holds the approved and pushed heads, and `deferred` records a check
+    left to CI: it did not run and has not passed.
+    """
+
+    approved_head: str
+    clone: Callable[[], AbstractContextManager[Path]]
+    deferred: Callable[[HeadCheck, str], None]
 
 
 def left_to_run(
@@ -29,11 +46,25 @@ def left_to_run(
     read: Read,
     skipped: Callable[[HeadCheck, str], None],
     log: Callable[[str], None],
+    *,
+    clean_update: CleanUpdateTarget | None = None,
 ) -> tuple[HeadCheck, ...]:
-    """The checks that required CI has not proven at the ready's head. It is read
-    once, never waited for, and any doubt or failed read leaves the check to run."""
+    """The checks that required CI has not proven at the ready's head, less those
+    a clean update defers to CI. CI is read once, never waited for, and any doubt
+    or failed read leaves the check to run."""
     left: list[HeadCheck] = []
     for check in checks:
+        if clean_update is not None and check.ci_base and check.deferred_event is not None:
+            try:
+                deferral = _deferral(check, repo, ready, read, clean_update, log)
+            except Exception as exc:
+                why = getattr(exc, "safe_detail", None) or type(exc).__name__
+                log(f"{check.name} runs: clean-update deferral not read ({why})")
+                deferral = None
+            if deferral is not None:
+                clean_update.deferred(check, deferral)
+                log(f"{check.name} at {ready.head}: {deferral}")
+                continue
         try:
             proven = bool(check.required_ci) and _proven(check, repo, ready, read, log)
         except Exception as exc:
@@ -47,6 +78,84 @@ def left_to_run(
         skipped(check, reason)
         log(f"{check.name} at {ready.head}: {reason}")
     return tuple(left)
+
+
+def _deferral(
+    check: HeadCheck,
+    repo: str,
+    ready: ReadyAt,
+    read: Read,
+    update: CleanUpdateTarget,
+    log: Callable[[str], None],
+) -> str | None:
+    """Why GitHub CI decides the check at a clean update's head; None when it must run."""
+    if ready.number is None or ready.base is None:
+        return None
+    path = f"repos/{repo}/pulls/{ready.number}"
+    raw = read(path)
+    pull, changed = _open_at(raw, ready), raw.get("changed_files")
+    if pull is None or type(changed) is not int or not changed:
+        return None
+    github = GitHubReviewActions(timeout_seconds=GH_TIMEOUT_SECONDS)
+    if not github.only_ran_into(repo, str(ready.number), ready.head, ready.base):
+        return None
+    if held_paths(check.trusted_paths, github.pull_files(repo, str(ready.number), changed)):
+        return None
+    parents = _parents(read(f"repos/{repo}/commits/{ready.head}"))
+    if len(parents) != 2 or parents[0] != update.approved_head:
+        return None
+    # The clone's own base ref is the builder's to move, so GitHub says what is on the base.
+    merged_base = parents[1]
+    if not github.contains_commit(repo, _base_sha(raw), merged_base):
+        return None
+    with update.clone() as clone:
+        merged = clean_merge(clone, update.approved_head, ready.head, merged_base)
+    if not merged.clean or held_paths(check.ci_defining_paths, merged.delta_paths):
+        return None
+    state = _own_ci(check, repo, ready.head, pull, github, log)
+    if state is None or _open_at(read(path), ready) != pull:
+        return None
+    return f"deferred to GitHub CI on a clean update-from-main: CI {state} at {ready.head}"
+
+
+def _base_sha(pull: Mapping[str, object]) -> str:
+    base = pull.get("base")
+    sha = base.get("sha") if isinstance(base, Mapping) else None
+    return sha if isinstance(sha, str) else ""
+
+
+def _parents(commit: Mapping[str, object]) -> list[object]:
+    parents = commit.get("parents")
+    if not isinstance(parents, list):
+        return []
+    return [parent.get("sha") if isinstance(parent, Mapping) else None for parent in parents]
+
+
+def _own_ci(
+    check: HeadCheck,
+    repo: str,
+    head: str,
+    pull: PullHead,
+    github: GitHubReviewActions,
+    log: Callable[[str], None],
+) -> Literal["green", "pending"] | None:
+    ci = github.ci_status(repo, head, required_checks=check.required_ci, pull=pull, settle=True)
+    if ci.workflow_runs_error is not None:
+        log(f"{check.name} runs: CI not read ({ci.workflow_runs_error})")
+        return None
+    state = deferred_ci_state(ci, check.required_ci)
+    if state == "green" or state == "pending":
+        return state
+    if _unread(ci) or ci.status not in ("success", "pending"):
+        return None
+    if check.required_ci and _all_reported(ci, check.required_ci):
+        return None
+    return "pending" if github.own_run_to_come(repo, head, pull) else None
+
+
+def _all_reported(ci: CIResult, required: tuple[str, ...]) -> bool:
+    own = [row.name for row in ci.gate_checks if row.own_run]
+    return all(any(fnmatchcase(name, glob) for name in own) for glob in required)
 
 
 def _proven(

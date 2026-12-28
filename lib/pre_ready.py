@@ -30,6 +30,7 @@ from lib.queue import (
     LOCAL_GATE_PASSED,
     LOCAL_GATE_RETRY,
     LOCAL_GATE_UNAVAILABLE,
+    PRE_READY_DEFERRED,
     PRE_READY_FAILED,
     PRE_READY_PASSED,
     PRE_READY_RETRY,
@@ -89,6 +90,9 @@ class HeadCheck:
     # unless the PR touches a path that can change what that CI, or its green, means.
     required_ci: tuple[str, ...] = ()
     trusted_paths: tuple[str, ...] = ()
+    ci_base: bool = False
+    ci_defining_paths: tuple[str, ...] = ()
+    deferred_event: str | None = None
 
 
 @dataclass(frozen=True)
@@ -117,6 +121,7 @@ def planned(factory: FactoryConfig, pr_base: str | None) -> tuple[HeadCheck, ...
             and no_ci_base(factory, pr_base) is None
             and not factory.gate_faults
         )
+        ci_defining_paths = (*CI_DEFINING_PATHS, FACTORY_MD, ORCH_YML, *factory.ci_force_rerun_paths)
         checks.append(
             HeadCheck(
                 "pre_ready",
@@ -127,12 +132,12 @@ def planned(factory: FactoryConfig, pr_base: str | None) -> tuple[HeadCheck, ...
                 PRE_READY_RETRY,
                 required_ci=factory.ci_required_checks if ci_base else (),
                 trusted_paths=(
-                    *CI_DEFINING_PATHS,
-                    FACTORY_MD,
-                    ORCH_YML,
-                    *factory.ci_force_rerun_paths,
+                    *ci_defining_paths,
                     *(factory.hold.paths if factory.hold is not None else ()),
                 ),
+                ci_base=ci_base,
+                ci_defining_paths=ci_defining_paths,
+                deferred_event=PRE_READY_DEFERRED,
             )
         )
     if factory.ci_local_gate is not None and no_ci_base(factory, pr_base) is not None:

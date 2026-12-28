@@ -10,31 +10,41 @@ import base64
 import copy
 import json
 from collections.abc import Callable
-from dataclasses import replace
+from contextlib import nullcontext
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pytest
 import yaml
 
 from lib.dispatch.types import ACTIONS_READ_MISSING, NEEDS_APPROVAL, CheckRow, CIResult, FailedCheck
-from lib.factory_md import CheckCommand
+from lib.factory_md import CheckCommand, parse_factory_md
 from lib.github_actions import (
     WORKFLOW_RUNS_UNREAD,
     GitHubAdapterError,
     GitHubReviewActions,
     PullHead,
 )
-from lib.pre_ready import planned
-from lib.pre_ready_ci import deferred_ci_state
-from lib.queue import PRE_READY_FAILED, PRE_READY_PASSED, passed_detail
+from lib.handoff_check import ReadyAt, gh_reader
+from lib.pre_ready import CI_DEFINING_PATHS, HeadCheck, planned
+from lib.pre_ready_ci import CleanUpdateTarget, deferred_ci_state, left_to_run
+from lib.queue import (
+    CHECK_DEFERRED_EVENTS,
+    PRE_READY_DEFERRED,
+    PRE_READY_EVENTS,
+    PRE_READY_FAILED,
+    PRE_READY_PASSED,
+    passed_detail,
+)
 from tests import test_pre_ready_remote as remote
 from tests.handoff_store import env_store, serve, serve_handoff
 from tests.merge_queue_support import sha
-from tests.test_ci_unlisted_runs import app_check, ok, run, shard
+from tests.test_ci_unlisted_runs import app_check, check, ok, run, shard
 from tests.test_dispatcher import factory, setup
 from tests.test_factory_md import VALID
 from tests.test_local_gate import COMMENT, REPO, Box, _events
 from tests.test_pre_ready_t6 import _failed_build, _ready, _reviews, _settle, _state, _with_pre_ready
+from tests.test_update_check import Repo
 from tests.test_update_from_main import died_after_push
 
 NOT_RUN = "not run, required CI passed: test (*)"
@@ -52,11 +62,17 @@ def factory_text(command: str, ci: dict | None, **front: object) -> str:
     return f"---\n{yaml.safe_dump(data, sort_keys=False)}---\n"
 
 
-def serve_ci(store: Path, head: str, checks: list[dict], runs: list[dict], files=("lib/x.py",)) -> None:
+def serve_ci(
+    store: Path, head: str, checks: list[dict], runs: list[dict], files=("lib/x.py",), context: str | None = None,
+) -> None:
     commit = f"repos/{REPO}/commits/{head}"
     runs = [{**item, "head_sha": head if item["head_sha"] == "a" * 40 else item["head_sha"]} for item in runs]
     serve(store, f"{commit}/check-runs?per_page=100", {"total_count": len(checks), "check_runs": checks})
-    serve(store, f"{commit}/status?per_page=100", {"total_count": 0, "state": "pending", "statuses": []})
+    statuses = [{"context": "deploy/vercel", "state": context}] if context else []
+    serve(
+        store, f"{commit}/status?per_page=100",
+        {"total_count": len(statuses), "state": context or "pending", "statuses": statuses},
+    )
     serve(
         store, f"repos/{REPO}/actions/runs?head_sha={head}&per_page=100",
         {"total_count": len(runs), "workflow_runs": runs},
@@ -478,3 +494,348 @@ def test_deferred_ci_state_reads_what_github_reports(_fake_gh_store: Path, check
     serve_ci(_fake_gh_store, head, checks, runs)
     ci = GitHubReviewActions().ci_status(REPO, head, pull=PullHead(BRANCH, REPO), settle=True)
     assert deferred_ci_state(ci) == state
+
+
+FORCED = {"force_rerun_paths": ["ci/**"]}
+HOLD = {"approver": "someone", "paths": ["deploy/**"]}
+
+
+def checks_of(ci: dict | None = None, base: str = "main", **front: object) -> tuple[HeadCheck, ...]:
+    config, _ = parse_factory_md(factory_text("make check", {**FORCED, **(ci or {})}, **front), strict=False)
+    assert config is not None
+    return planned(config, base)
+
+
+@dataclass
+class Update:
+    repo: Repo
+    store: Path
+    approved: str = ""
+    head: str = ""
+    deferred: list[tuple[str, str]] = field(default_factory=list)
+    skipped: list[tuple[str, str]] = field(default_factory=list)
+    log: list[str] = field(default_factory=list)
+
+    def push(
+        self, pr_edits=(("app.py", "line 2\n", "line 2 pr\n"),), main_files=(), resolve=None,
+        main_edits=(("other.py", "1", "2"),),
+    ) -> None:
+        self.approved, _ = self.repo.branches(pr_edits, main_edits)
+        for name in main_files:
+            self.repo.write(name, "changed on main\n")
+        self.repo.commit("main moved again")
+        self.at(self.repo.merge_main(resolve))
+
+    def at(self, head: str, **pull: object) -> None:
+        self.head = head
+        _, *parents = self.repo.git("rev-list", "--parents", "-n", "1", head).split()
+        main = self.repo.git("rev-parse", "main")
+        serve(self.store, f"repos/{REPO}/commits/{head}", {"sha": head, "parents": [{"sha": p} for p in parents]})
+        serve(self.store, f"repos/{REPO}/compare/{parents[-1]}...{main}", {"status": "identical"})
+        serve_pull(self.store, head, **{"base": {"ref": "main", "sha": main}, **pull})
+        self.ci([], [mine(run, "queued")])
+
+    def ci(self, checks: list[dict], runs: list[dict], **kwargs) -> None:
+        serve_ci(self.store, self.head, checks, runs, **kwargs)
+
+    def left(self, checks: tuple[HeadCheck, ...], base: str = "main", *, clean: bool = True) -> list[str]:
+        target = CleanUpdateTarget(
+            self.approved, lambda: nullcontext(self.repo.gitdir),
+            lambda check, reason: self.deferred.append((check.name, reason)),
+        )
+        left = left_to_run(
+            checks, REPO, ReadyAt(self.head, base, 7), gh_reader(),
+            lambda check, reason: self.skipped.append((check.name, reason)), self.log.append,
+            clean_update=target if clean else None,
+        )
+        return [check.name for check in left]
+
+    def runs_locally(self, checks: tuple[HeadCheck, ...], base: str = "main") -> bool:
+        return self.left(checks, base) == ["pre_ready"] and not self.deferred and not self.skipped
+
+
+@pytest.fixture
+def update(tmp_path: Path, _fake_gh_store: Path) -> Update:
+    return Update(Repo(tmp_path / "pr"), _fake_gh_store)
+
+
+def test_planned_marks_what_a_clean_update_may_defer() -> None:
+    [check] = checks_of(hold=HOLD)
+    assert check.ci_base
+    assert check.ci_defining_paths == (*CI_DEFINING_PATHS, "factory.md", "orch.yml", "ci/**")
+    assert check.trusted_paths == (*check.ci_defining_paths, "deploy/**")
+    assert check.deferred_event == PRE_READY_DEFERRED
+    assert CHECK_DEFERRED_EVENTS == (PRE_READY_DEFERRED,)
+    assert PRE_READY_DEFERRED not in PRE_READY_EVENTS
+
+
+@pytest.mark.parametrize("ci", [{}, REQUIRED], ids=["nothing required", "required"])
+@pytest.mark.parametrize("checks, runs, state", [
+    ([], [mine(run, "queued")], "pending"),
+    ([shard(1, None)], [mine(run, "queued")], "pending"),
+    ([shard(1), shard(2, None)], [mine(run, "in_progress")], "pending"),
+    ([shard(1), shard(2)], [mine(ok, 1)], "green"),
+], ids=["queued, no check runs", "queued", "running", "green"])
+def test_a_clean_update_defers_the_check_to_ci(update: Update, ci: dict, checks, runs, state: str) -> None:
+    update.push()
+    update.ci(checks, runs)
+    assert update.left(checks_of(ci)) == []
+    reason = f"deferred to GitHub CI on a clean update-from-main: CI {state} at {update.head}"
+    assert update.deferred == [("pre_ready", reason)]
+    assert "passed" not in reason
+    assert update.skipped == []
+    assert update.log == [f"pre_ready at {update.head}: {reason}"]
+
+
+def lint(conclusion: str | None = "success") -> dict:
+    return check("lint", conclusion, 2)
+
+
+BOTH = {"required_checks": ["test (*)", "lint"]}
+OWN_CI_TO_COME = {
+    "another app reported": ([app_check()], [mine(run, "queued")], None),
+    "another app runs": ([app_check(conclusion=None)], [mine(run, "queued")], None),
+    "commit status pending": ([], [mine(run, "queued")], "pending"),
+    "commit status passed": ([], [mine(run, "queued")], "success"),
+    "dispatched run passed": (
+        [lint()], [mine(run, "queued"), mine(ok, event="workflow_dispatch", **LINT)], None),
+    "earlier workflow runs": ([lint(None)], [mine(run, "queued"), mine(run, "in_progress", **LINT)], None),
+    "earlier workflow passed": ([lint()], [mine(run, "queued"), mine(ok, **LINT)], None),
+    "earlier workflow skipped": (
+        [lint("skipped")], [mine(run, "queued"), mine(run, "completed", "skipped", **LINT)], None),
+    "earlier job runs": ([check("plan", None)], [mine(run, "in_progress")], None),
+    "earlier job passed": ([check("plan")], [mine(run, "in_progress")], None),
+    "earlier job skipped": ([check("plan", "skipped")], [mine(run, "in_progress")], None),
+}
+
+
+@pytest.mark.parametrize("ci", [{}, REQUIRED, BOTH], ids=["nothing required", "required", "two required"])
+@pytest.mark.parametrize("case", OWN_CI_TO_COME)
+def test_a_clean_update_defers_while_the_deciding_checks_are_to_come(update: Update, ci: dict, case: str) -> None:
+    checks, runs, context = OWN_CI_TO_COME[case]
+    update.push()
+    update.ci(checks, runs, context=context)
+    assert update.left(checks_of(ci)) == []
+    reason = f"deferred to GitHub CI on a clean update-from-main: CI pending at {update.head}"
+    assert update.deferred == [("pre_ready", reason)]
+    assert update.skipped == []
+
+
+REPORTED_WITHOUT_OWN_CI = {
+    "no own run": ([app_check()], [], None),
+    "commit status only": ([], [], "success"),
+    "own run ended": ([app_check()], [mine(ok, 1)], None),
+    "own run waits for approval": ([app_check()], [mine(run, "waiting")], None),
+    "own run needs approval": ([app_check()], [mine(run, "completed", "action_required")], None),
+    "own run failed to start": (
+        [app_check()], [mine(run, "queued"), mine(run, "completed", "startup_failure", **LINT)], None),
+    "another branch's run": ([app_check()], [mine(run, "queued", branch="other")], None),
+    "dispatched run": ([app_check()], [mine(run, "queued", event="workflow_dispatch")], None),
+    "another app failed": ([app_check(conclusion="failure")], [mine(run, "queued")], None),
+    "commit status failed": ([], [mine(run, "queued")], "failure"),
+    "earlier job failed": ([check("plan", "failure")], [mine(run, "in_progress")], None),
+    "earlier job cancelled": ([check("plan", "cancelled")], [mine(run, "in_progress")], None),
+}
+
+
+@pytest.mark.parametrize("ci", [{}, REQUIRED], ids=["nothing required", "required"])
+@pytest.mark.parametrize("case", REPORTED_WITHOUT_OWN_CI)
+def test_another_report_at_the_head_does_not_defer_without_own_ci_to_come(
+    update: Update, ci: dict, case: str
+) -> None:
+    checks, runs, context = REPORTED_WITHOUT_OWN_CI[case]
+    update.push()
+    update.ci(checks, runs, context=context)
+    assert update.runs_locally(checks_of(ci))
+
+
+def test_a_skipped_required_check_runs_the_check_while_ci_runs(update: Update) -> None:
+    update.push()
+    update.ci([shard(1, "skipped")], [mine(run, "in_progress")])
+    assert update.runs_locally(checks_of(REQUIRED))
+
+
+def take_ours(repo: Repo) -> None:
+    repo.git("checkout", "--ours", "app.py")
+
+
+def test_a_conflict_resolution_runs_the_check(update: Update) -> None:
+    update.push(main_edits=(("app.py", "line 2\n", "line 2 main\n"),), resolve=take_ours)
+    assert update.runs_locally(checks_of())
+
+
+def test_a_merge_with_an_extra_edit_runs_the_check(update: Update) -> None:
+    update.push()
+    update.repo.write("extra.py", "y = 1\n")
+    update.repo.git("add", "-A")
+    update.repo.git("commit", "-q", "--amend", "--no-edit")
+    update.at(update.repo.git("rev-parse", "HEAD"))
+    assert update.runs_locally(checks_of())
+
+
+def test_a_commit_on_the_approved_head_runs_the_check(update: Update) -> None:
+    update.push()
+    update.approved = update.head
+    update.repo.write("fix.py", "y = 1\n")
+    update.at(update.repo.commit("a fix"))
+    assert update.runs_locally(checks_of())
+
+
+def test_a_merge_of_another_head_than_the_approved_one_runs_the_check(update: Update) -> None:
+    update.push()
+    update.approved = update.repo.base
+    assert update.runs_locally(checks_of())
+
+
+def test_a_merge_of_commits_not_on_the_github_base_runs_the_check(update: Update) -> None:
+    update.push()
+    main = update.repo.git("rev-parse", "main")
+    serve(update.store, f"repos/{REPO}/compare/{main}...{main}", {"status": "diverged"})
+    assert update.runs_locally(checks_of())
+
+
+@pytest.mark.parametrize("path, runs", [
+    (".github/workflows/x.yml", True), ("pkg/pyproject.toml", True), ("factory.md", True),
+    ("ci/run.sh", True), ("deploy/key.py", False), ("lib/new.py", False),
+])
+def test_a_base_delta_that_can_change_ci_runs_the_check(update: Update, path: str, runs: bool) -> None:
+    update.push(main_files=(path,))
+    assert update.runs_locally(checks_of(hold=HOLD)) is runs
+    assert len(update.deferred) == int(not runs)
+
+
+@pytest.mark.parametrize("path", [
+    ".github/workflows/x.yml", "pkg/pyproject.toml", "factory.md", "ci/run.sh", "deploy/key.py",
+])
+def test_an_update_of_a_pr_that_can_change_ci_runs_the_check(update: Update, path: str) -> None:
+    update.push()
+    update.ci([], [mine(run, "queued")], files=(path,))
+    assert update.runs_locally(checks_of(hold=HOLD))
+
+
+def test_an_update_of_a_stacked_pr_runs_the_check(update: Update) -> None:
+    update.push()
+    base = {"ref": "feature/x", "sha": update.repo.git("rev-parse", "main")}
+    update.at(update.head, base=base)
+    assert update.runs_locally(checks_of(base="feature/x"), "feature/x")
+
+
+def test_an_update_into_a_base_without_ci_runs_both_checks(update: Update) -> None:
+    update.push()
+    gate = {"branches": ["release"], "local_gate": {"command": "make gate", "timeout_seconds": 30}}
+    assert update.left(checks_of(gate)) == ["pre_ready", "local_gate"]
+    assert update.deferred == update.skipped == []
+
+
+def test_a_local_gate_is_never_deferred(update: Update) -> None:
+    update.push()
+    [pre_ready] = checks_of()
+    gate = {"branches": ["release"], "local_gate": {"command": "make gate", "timeout_seconds": 30}}
+    _, local_gate = checks_of(gate)
+    assert update.left((pre_ready, local_gate)) == ["local_gate"]
+    assert [name for name, _ in update.deferred] == ["pre_ready"]
+
+
+def test_an_update_under_a_faulty_hold_block_runs_the_check(update: Update) -> None:
+    update.push()
+    assert update.runs_locally(checks_of(hold={"approver": "someone", "paths": "deploy/**"}))
+
+
+def test_an_update_of_a_retargeted_pr_runs_the_check(update: Update) -> None:
+    update.push()
+    serve(update.store, f"repos/{REPO}/issues/7/events?per_page=100", [{"event": "base_ref_changed"}])
+    assert update.runs_locally(checks_of())
+
+
+NO_OWN_CI = {
+    "no CI": ([], []),
+    "failed": ([shard(1, "failure")], [mine(run, "completed", "failure")]),
+    "cancelled": ([shard(1, "cancelled")], [mine(run, "completed", "cancelled")]),
+    "all skipped": ([shard(1, "skipped")], [mine(ok, 1)]),
+    "waiting for approval": ([], [mine(run, "waiting")]),
+    "startup failure": ([], [mine(run, "completed", "startup_failure")]),
+    "startup failure beside a queued run": (
+        [], [mine(run, "queued"), mine(run, "completed", "startup_failure", **LINT)]),
+    "finished with no check runs": ([], [mine(ok, 1)]),
+    "another branch": ([], [mine(run, "queued", branch="other")]),
+    "a fork": ([], [mine(run, "queued", repo="someone/repo")]),
+    "another commit": ([], [{**mine(run, "queued"), "head_sha": "b" * 40}]),
+    "dispatched": ([], [mine(run, "queued", event="workflow_dispatch")]),
+    "pull_request_target": ([], [mine(run, "queued", event="pull_request_target")]),
+}
+
+
+@pytest.mark.parametrize("ci", [{}, REQUIRED], ids=["nothing required", "required"])
+@pytest.mark.parametrize("case", NO_OWN_CI)
+def test_an_update_with_no_ci_of_its_own_to_wait_for_runs_the_check(update: Update, ci: dict, case: str) -> None:
+    update.push()
+    update.ci(*NO_OWN_CI[case])
+    assert update.runs_locally(checks_of(ci))
+
+
+@pytest.mark.parametrize("read", [
+    "/pulls/7", "/commits/{head}", "/compare/", "/files?", "/events?", "/check-runs?", "/status?", "/actions/runs?",
+])
+@pytest.mark.parametrize("answer", [None, {"total_count": 3}, "text"])
+def test_an_update_with_a_failed_or_malformed_read_runs_the_check(update: Update, read: str, answer) -> None:
+    update.push()
+    answers = json.loads(update.store.read_text(encoding="utf-8"))
+    part = read.format(head=update.head)
+    [path] = [path for path in answers if path.endswith(part) or (part[-1] in "?/" and part in path)]
+    answers[path] = answer
+    if answer is None:
+        del answers[path]
+    update.store.write_text(json.dumps(answers), encoding="utf-8")
+    assert update.runs_locally(checks_of())
+
+
+def test_a_forbidden_workflow_runs_read_runs_the_check(update: Update, monkeypatch) -> None:
+    pages = GitHubReviewActions._pages
+    reads = []
+
+    def refused_after_the_first(self, endpoint: str, **kwargs: bool) -> list[object]:
+        if "/actions/runs?" in endpoint:
+            reads.append(endpoint)
+            if len(reads) > 1:
+                raise GitHubAdapterError("no", http_status=403)
+        return pages(self, endpoint, **kwargs)
+
+    update.push()
+    monkeypatch.setattr(GitHubReviewActions, "_pages", refused_after_the_first)
+    assert update.runs_locally(checks_of())
+    assert len(reads) == 2
+
+
+@pytest.mark.parametrize("change", [
+    {"head": {"sha": "b" * 40, "ref": BRANCH, "repo": {"full_name": REPO}}},
+    {"base": {"ref": "feature/x"}},
+    {"state": "closed"},
+])
+def test_an_update_whose_pr_moves_while_it_is_read_runs_the_check(
+    update: Update, monkeypatch, change: dict
+) -> None:
+    status = GitHubReviewActions.ci_status
+
+    def moving(self, *args, **kwargs) -> CIResult:
+        serve_pull(update.store, update.head, **change)
+        return status(self, *args, **kwargs)
+
+    update.push()
+    monkeypatch.setattr(GitHubReviewActions, "ci_status", moving)
+    assert update.runs_locally(checks_of())
+
+
+def test_a_clone_that_cannot_be_opened_runs_the_check(update: Update) -> None:
+    update.push()
+    update.repo.root.rename(update.repo.root.with_name("gone"))
+    assert update.runs_locally(checks_of())
+
+
+@pytest.mark.parametrize("green", [False, True])
+def test_without_a_clean_update_target_nothing_is_deferred(update: Update, green: bool) -> None:
+    update.push()
+    if green:
+        update.ci([shard(1), shard(2)], [mine(ok, 1)])
+    assert update.left(checks_of(REQUIRED), clean=False) == ([] if green else ["pre_ready"])
+    assert update.deferred == []
+    assert update.skipped == ([("pre_ready", NOT_RUN)] if green else [])
