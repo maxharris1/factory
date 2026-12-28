@@ -646,3 +646,82 @@ def test_an_overrule_answer_quoted_under_maxs_words_queues_a_review(tmp_path: Pa
     assert_rereviewed(flow, before, stopped, body=max_quoted_overrule())
     [decision] = decisions(flow)[len(earlier):]
     assert decision["choice"].startswith("Overrule the finding: f-1")
+
+
+def test_round_one_overrule_rereview_and_driver_retry_reach_the_review_brief(tmp_path: Path) -> None:
+    from lib.handoff_check import body_problems, expected_for
+
+    flow = AppFlow(tmp_path, enabled=True)
+    flow.factory = replace(flow.factory, rounds_low=1, auto_extra_rounds=0)
+    high = flow.snapshot
+    flow.snapshot = lambda: replace(high(), risk="low", pr_number="42")
+    with flow.queue.connect() as connection:
+        connection.execute(INTAKE_RISK_SCHEMA)
+        connection.execute("INSERT INTO intake_risk VALUES ('owner/repo', '42', 'low')")
+        connection.commit()
+
+    to_first_review(flow)
+    first = VERDICT.format(round="1/1", head=flow.head, verdict="REVISE", risk="low") + F1
+    assert flow.post("revise-1", first, "codex-login") == "capped-review"
+
+    overrule = "/go\nOverrule the finding: f-1. Operator run passed 8/8."
+    assert flow.post("go-overrule", overrule, MAX) == "overruled-finding"
+
+    rereview = flow.queue.claim("codex")
+    assert rereview is not None and rereview.request.action == "review"
+    rereview_detail = json.loads(rereview.request.detail or "{}")
+    assert rereview_detail["round"] == "1/1"
+
+    rereview_brief = render_brief(rereview, bot="codex-bot", context=None, factory_root="/srv/orch/factory")
+    assert "- round: 1/1\n" in rereview_brief
+    assert "## Earlier rounds\n" in rereview_brief
+    assert "- f-1 (open" in rereview_brief
+    assert "`[blocking] f-<n>`" in rereview_brief
+    assert "`1. [closed] f-<n>. <what shows it closed>.`" in rereview_brief
+
+    expected = expected_for(rereview, "codex-bot")
+    assert expected.prior_findings == ("f-1",)
+    prose_only = (
+        f"<!-- orch:v1 kind=verdict from=codex-bot role=reviewer round=1/1 head={flow.head} ac=met verdict=APPROVE risk=low -->\n"
+        "**Review round 1 of 1: APPROVE**\n\n"
+        "- ac-1: met. Owner: review. Checked.\n"
+        "- ac-2: met. Owner: review. Operator run closed f-1.\n"
+    )
+    assert body_problems(expected, prose_only) == [
+        "verdict drops earlier finding f-1: carry each as `[blocking] f-<n>` or close it as `[closed] f-<n>`"
+    ]
+    assert body_problems(expected, prose_only + "\n1. [closed] f-1. Operator run passed 8/8.\n") == []
+
+    flow.queue.finish(rereview.id, owner="codex", handoff_comment_id=None)
+    flow.dispatcher.reconcile_jobs()
+    t6_retry = flow.queue.claim("codex")
+    assert t6_retry is not None and t6_retry.request.attempt == 2
+    flow.queue.finish(t6_retry.id, owner="codex", handoff_comment_id=None)
+    flow.dispatcher.reconcile_jobs()
+    assert flow.state()["stuck"] == 1
+
+    retry_reason = "Include `1. [closed] f-1.` in the next verdict."
+    retry_body = f"<!-- orch:v1 kind=retry from=grok-bot role=orchestrator -->\n{retry_reason}"
+    assert flow.post("8146111094", retry_body, MAX) == "queued-retry-review"
+
+    retried = flow.queue.claim("codex")
+    assert retried is not None and retried.request.action == "review"
+    retried_brief = render_brief(retried, bot="codex-bot", context=None, factory_root="/srv/orch/factory")
+    assert "https://github.com/owner/repo/pull/42#issuecomment-8146111094" in retried_brief
+    assert retry_reason in retried_brief
+    assert "`[blocking] f-<n>`" in retried_brief
+    assert "`1. [closed] f-<n>. <what shows it closed>.`" in retried_brief
+
+    flow.queue.finish(retried.id, owner="codex", handoff_comment_id=None)
+    flow.dispatcher.reconcile_jobs()
+    assert flow.state()["stuck"] == 1
+
+    second_reason = "Close f-1 with `1. [closed] f-1.` and cite the 8/8 run."
+    second_body = f"<!-- orch:v1 kind=retry from=grok-bot role=orchestrator -->\n{second_reason}"
+    assert flow.post("8146111095", second_body, MAX) == "queued-retry-review"
+    second_job = flow.queue.claim("codex")
+    assert second_job is not None and second_job.request.action == "review"
+    second_brief = render_brief(second_job, bot="codex-bot", context=None, factory_root="/srv/orch/factory")
+    assert "https://github.com/owner/repo/pull/42#issuecomment-8146111095" in second_brief
+    assert second_reason in second_brief
+    assert retry_reason not in second_brief
