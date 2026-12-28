@@ -54,6 +54,14 @@ gives the sample and its limits. A plan
 whose padded estimate is over max_lines, or a ticket with more builder
 criteria, waits for Max instead of queuing the build.
 
+split.max_depth and follow_up.max_depth are optional (issue #7781):
+non-negative integers that limit how many automatic splits, or automatic
+follow-up promotions, may chain from one original ticket. 0 disables
+automatic splitting or automatic follow-up promotion. 1 is recommended for a
+greenfield project. Absent, there is no limit. A bad value is an error under
+check-config and a warning elsewhere that falls back to 1. Both are only
+parsed today: issue #7766's later parts enforce them.
+
 review.start_before_ci is optional (issue #262): a boolean, default false.
 True queues the review as soon as a trusted ready lands while CI is still
 running on that head. Ship still needs green CI on the approved head.
@@ -307,6 +315,7 @@ _TOP_KEYS = {
     "human_reviewers",
     "feeder",
     "plan",
+    "split",
     "ci",
     "qa",
     "rule_engine",
@@ -328,6 +337,7 @@ _PLAN_KEYS = {"max_lines", "max_criteria", "padding_factor"}
 DEFAULT_PLAN_MAX_LINES = 400
 DEFAULT_PLAN_PADDING_FACTOR = 1.6
 DEFAULT_PLAN_MAX_CRITERIA = 5
+RECOMMENDED_MAX_DEPTH = 1
 DEFAULT_BACKLOG_LABEL = "hardening-backlog"
 _PLAN_PRESETS = {
     "bootstrap": (900, 8, 1.2),
@@ -552,6 +562,8 @@ class FactoryConfig:
     plan_max_lines: int = DEFAULT_PLAN_MAX_LINES
     plan_max_criteria: int = DEFAULT_PLAN_MAX_CRITERIA
     plan_padding_factor: float = DEFAULT_PLAN_PADDING_FACTOR
+    split_max_depth: int | None = None
+    followup_max_depth: int | None = None
     ci_branches: tuple[str, ...] | None = None
     ci_local_checks: tuple[str, ...] = ()
     ci_required_checks: tuple[str, ...] = ()
@@ -748,7 +760,7 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
     findings.extend(_unknown(data, _TOP_KEYS, "", unknown))
 
     mode = _choice(data, "mode", tuple(_PLAN_PRESETS), findings) if "mode" in data else None
-    backlog_label = _backlog_label(data, findings, unknown)
+    backlog_label = _backlog_label(data, findings)
     base_branch = _branch(data, findings)
     tickets = _choice(data, "tickets", TICKETS, findings)
     builder_harness, builder_model = _actor(data, "builder", findings, unknown)
@@ -784,6 +796,10 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
     human_reviewers = _human_reviewers(data.get("human_reviewers"), findings)
     max_holders_per_path, exclusive_paths, required_checks = _feeder(data, findings, unknown)
     plan_max_lines, plan_max_criteria, plan_padding_factor = _plan(data, mode, findings, unknown)
+    split_max_depth = _max_depth(data, "split", {"max_depth"}, findings, unknown)
+    followup_max_depth = _max_depth(
+        data, "follow_up", {"backlog_label", "max_depth"}, findings, unknown
+    )
     (
         ci_branches,
         ci_local_checks,
@@ -884,6 +900,8 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
         plan_max_lines=plan_max_lines,
         plan_padding_factor=plan_padding_factor,
         plan_max_criteria=plan_max_criteria,
+        split_max_depth=split_max_depth,
+        followup_max_depth=followup_max_depth,
         ci_branches=ci_branches,
         ci_local_checks=ci_local_checks,
         ci_required_checks=ci_required_checks,
@@ -1437,12 +1455,10 @@ def _glob_names(value: object, field: str, findings: list[Finding]) -> tuple[str
     return tuple(names)
 
 
-def _backlog_label(data: dict, findings: list[Finding], unknown: str) -> str:
+def _backlog_label(data: dict, findings: list[Finding]) -> str:
     value = data.get("follow_up", {})
-    if not isinstance(value, dict):
-        findings.append(Finding("error", "follow_up must be a mapping"))
+    if not isinstance(value, dict):  # _max_depth reports the block's shape
         return DEFAULT_BACKLOG_LABEL
-    findings.extend(_unknown(value, {"backlog_label"}, "follow_up", unknown))
     label = value.get("backlog_label", DEFAULT_BACKLOG_LABEL)
     if not isinstance(label, str) or not _LABEL.fullmatch(label):
         findings.append(Finding("error", "follow_up.backlog_label must be a non-empty GitHub label"))
@@ -1466,6 +1482,23 @@ def _plan(
         _positive(value, "max_criteria", criteria, findings, unknown),
         _padding_factor(value, padding, findings, unknown),
     )
+
+
+def _max_depth(
+    data: dict, block: str, keys: set[str], findings: list[Finding], unknown: str
+) -> int | None:
+    value = data.get(block, {})
+    if not isinstance(value, dict):
+        findings.append(Finding("error", f"{block} must be a mapping"))
+        return RECOMMENDED_MAX_DEPTH
+    findings.extend(_unknown(value, keys, block, unknown))
+    if "max_depth" not in value:
+        return None
+    limit = value["max_depth"]
+    if not is_strict_int(limit) or limit < 0:
+        findings.append(Finding(unknown, f"{block}.max_depth must be a non-negative integer"))
+        return RECOMMENDED_MAX_DEPTH
+    return int(limit)
 
 
 def _ci(
