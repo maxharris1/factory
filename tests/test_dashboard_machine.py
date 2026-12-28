@@ -634,6 +634,10 @@ def _machine_harness(session: dict | None = None, reply: dict | list[dict] | Non
         "      steps.push({clicked: arg, disabled: !!node.disabled, disabled_attr: node.hasAttribute('disabled')});\n"
         "      fire(node, 'click');\n"
         "      await new Promise(resolve => realSetTimeout(resolve, 0));\n"
+        "    } else if (kind === 'open_off') {\n"
+        "      const off = find(ids['mc-devices'], n => n.className.split(' ').includes('mc-m-off'));\n"
+        "      off.open = true;\n"
+        "      fire(off, 'toggle');\n"
         "    } else if (kind === 'settle_settings') {\n"
         "      heldSettings.splice(0).forEach(resolve => resolve());\n"
         "      await new Promise(resolve => realSetTimeout(resolve, 0));\n"
@@ -686,7 +690,7 @@ def _rich_snapshot(base: dict) -> dict:
     devices = [
         {**_device("pc", ok_probe, slot_max=3, enabled=True), "local": True, "held": 2, "drain": True},
         {**_device("box", _failed_probe(now), slot_max=2, enabled=True), "held": 2},
-        {**_device("mac", None, slot_max=4, enabled=False), "drain": True},
+        {**_device("mac", None, slot_max=4, enabled=False), "drain": True, "held": 1},
     ]
     components = [
         _row("poller", "up", device="pc", bot=None, last_seen_age_seconds=5),
@@ -1971,3 +1975,85 @@ def test_fault_handoff_network_error_retries_and_sign_out_ignores_late_response(
         network["fix_html"], snapshot, "down", None)
     signed_out = next(step for step in out["steps"] if step.get("read") == "signed-out")
     assert signed_out["fix_html"] == out["html"]["mc-fix"] == _page_fix(snapshot)
+
+
+@needs_node
+@pytest.mark.parametrize(("change", "names"), [
+    ({}, ["pc"]),
+    ({"held": 1}, ["pc", "box2"]),
+    ({"running": True}, ["pc", "box2"]),
+    ({"enabled": True}, ["pc", "box2"]),
+], ids=["idle", "held", "running", "re-enabled"])
+def test_a_disabled_device_is_folded_away_unless_it_holds_work(
+    tmp_path: Path, base: dict, change: dict, names: list[str],
+) -> None:
+    box2 = {**_device("box2", None, enabled=False), "drain": True, **{k: v for k, v in change.items() if k != "running"}}
+    snapshot = _with_devices(base, [_device("pc", None), _device("box", None, enabled=False), box2], [])
+    job = {**base["running"][0], "recipient": "claude"}
+    snapshot["running"] = [dict(job, device="box", recipient="qa"), dict(job, device="box", venue="cloud")]
+    if change.get("running"):
+        snapshot["running"].append(dict(job, device="box2"))
+    server = _page_devices(snapshot)
+    assert _run_machine(tmp_path, snapshot)["html"]["mc-devices"] == server
+    shown, off = server.split('<details class="mc-m-trouble mc-m-off">')
+    assert re.findall(r'<article class="[^"]*" data-device="([^"]+)">', shown) == names
+    assert re.findall(r'<article class="[^"]*" data-device="([^"]+)">', off) == [
+        name for name in ("box", "box2") if name not in names]
+    active = 1 + bool(change.get("enabled"))
+    assert f'{active} active device{"s" if active > 1 else ""} of {len(names)} ·' in server
+    if len(names) == 2 and not change.get("enabled"):
+        assert ">Turn on</button>" in _card(server, "box2")
+
+
+@needs_node
+def test_an_idle_worker_turned_off_here_can_be_turned_back_on(tmp_path: Path, base: dict) -> None:
+    snapshot = _with_devices(base, [_device("pc", None), _device("mac", None)], [])
+    snapshot["running"] = []
+
+    def poll(ident: str, enabled: bool, after: int) -> dict:
+        later = copy.deepcopy(snapshot)
+        later["generated_at_epoch"] += after
+        later["slots"]["devices"][1]["enabled"] = enabled
+        later["settings"] = {"results": [{
+            "id": ident, "device": "mac", "field": "enabled", "previous": not enabled, "new": enabled,
+            "result": "applied", "error": None, "applied_at": "2026-11-17T12:00:00Z", "target": None, "account": None,
+        }]}
+        return later
+
+    off_poll, on_poll = poll("req-off", False, 2), poll("req-on", True, 4)
+    power = ["click_in", {"panel": "mc-devices", "device": "mac", "field": "enabled"}]
+    out = _run_machine(
+        tmp_path, snapshot, session=SIGNED_IN,
+        reply=[{"status": 202, "body": {"id": "req-off"}}, {"status": 202, "body": {"id": "req-on"}}],
+        actions=[power, ["poll", off_poll], ["read", "off"], power, ["poll", on_poll]],
+    )
+    assert [step["body"] for step in out["steps"] if "post" in step] == [
+        {"device": "mac", "field": "enabled", "expect": True, "value": False},
+        {"device": "mac", "field": "enabled", "expect": False, "value": True},
+    ]
+    off = next(step for step in out["steps"] if step.get("read") == "off")["dev_html"]
+    for page in (off, _page_devices(off_poll)):
+        shown, folded = page.split('<details class="mc-m-trouble mc-m-off">')
+        assert folded.startswith("<summary>Turned off (1)</summary>")
+        assert 'data-device="mac"' not in shown and ">Turn on</button>" in _card(folded, "mac")
+    assert "mc-m-off" not in out["html"]["mc-devices"]
+    assert ">Turn off</button>" in _card(out["html"]["mc-devices"], "mac")
+
+
+@needs_node
+def test_the_turned_off_list_stays_open_across_polls(tmp_path: Path, base: dict) -> None:
+    snapshot = _with_devices(base, [_device("pc", None), _device("box", None, enabled=False)], [])
+    snapshot["running"] = []
+    later = {**snapshot, "generated_at_epoch": snapshot["generated_at_epoch"] + 2}
+    out = _run_machine(tmp_path, snapshot, actions=[["open_off", None], ["poll", later]])
+    assert '<details class="mc-m-trouble mc-m-off" open="">' in out["html"]["mc-devices"]
+
+
+@needs_node
+def test_only_turned_off_devices_is_not_an_empty_machines_file(tmp_path: Path, base: dict) -> None:
+    snapshot = _with_devices(base, [_device("box", None, enabled=False)], [])
+    snapshot["running"] = []
+    server = _page_devices(snapshot)
+    assert _run_machine(tmp_path, snapshot)["html"]["mc-devices"] == server
+    assert "no devices: machines.yml" not in server
+    assert "<summary>Turned off (1)</summary>" in server

@@ -1137,3 +1137,66 @@ EVENT_SOURCE = (
     "const source = at => { const src = sources[at < 0 ? sources.length + at : at];\n"
     "  if (!src) throw new Error('no EventSource at ' + at); return src; };"
 )
+
+
+def _fleet(tmp_path: Path) -> dict:
+    """box and box2 are disabled and idle; a wake, a QA job and a cloud job run beside pc's two jobs."""
+    snapshot = _fourteen(tmp_path)
+    [pc] = snapshot["slots"]["devices"]
+    snapshot["slots"]["devices"] = [
+        {**pc, "name": name, "slot_max": 3, "enabled": not name.startswith("box")}
+        for name in ("pc", "box", "mac", "box2")
+    ]
+    template = snapshot["running"][0]
+    snapshot["running"] += [
+        dict(template, device=None, job="wake-1"),
+        dict(template, device="box", recipient="qa", job="qa-1"),
+        dict(template, device=None, venue="cloud", cloud_runner="claude-cloud", job="cloud-1"),
+    ]
+    snapshot["qa"] = {"lanes": [QA_ORPHAN]}
+    return snapshot
+
+
+def _device_named(snapshot: dict, name: str) -> dict:
+    return next(row for row in snapshot["slots"]["devices"] if row["name"] == name)
+
+
+def _held_box2(snapshot: dict) -> None:
+    _device_named(snapshot, "box2")["held"] = 1
+
+
+def _job_on_box(snapshot: dict) -> None:
+    snapshot["running"].append(dict(snapshot["running"][0], device="box", job="box-1"))
+
+
+def _box_enabled(snapshot: dict) -> None:
+    _device_named(snapshot, "box")["enabled"] = True
+
+
+def _all_disabled_and_idle(snapshot: dict) -> None:
+    for row in snapshot["slots"]["devices"]:
+        row["enabled"] = False
+    snapshot["running"] = [row for row in snapshot["running"] if row["job"] in ("qa-1", "cloud-1")]
+
+
+@needs_node
+@pytest.mark.parametrize(("change", "lanes", "counts"), [
+    (lambda snapshot: None, ["pc", "mac", "grok-wakes"], (5, 0, 7)),
+    (_held_box2, ["pc", "mac", "box2", "grok-wakes"], (5, 1, 7)),
+    (_job_on_box, ["pc", "box", "mac", "grok-wakes"], (6, 0, 7)),
+    (_box_enabled, ["pc", "box", "mac", "grok-wakes"], (5, 0, 10)),
+    (_all_disabled_and_idle, [], (2, 0, 3)),
+], ids=["idle", "held", "running", "re-enabled", "all-disabled"])
+def test_cloud_is_first_and_a_disabled_device_shows_only_while_it_holds_work(
+    tmp_path: Path, change, lanes: list[str], counts: tuple[int, int, int],
+) -> None:
+    snapshot = _fleet(tmp_path)
+    change(snapshot)
+    server = _work(render_pages(snapshot)[FLOOR_PAGE])
+    script = _run_page(tmp_path / "page", snapshot, "floor", ["fl-work"])["html"]["fl-work"]
+    running, held, idle = counts
+    for work in (server, script):
+        assert re.findall(r'<div class="fl-dev[^>]* data-device="([^"]+)"', work) == ["cloud", *lanes, "ci", "qa"]
+        assert _text(work.split("</h2>", 1)[0]).endswith(
+            f"{running} running · {held} held · {idle} idle · {len(snapshot['queued'])} queued")
+        assert work.count(">DISABLED<") == (change in (_held_box2, _job_on_box))
