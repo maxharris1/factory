@@ -4,6 +4,7 @@ tickets: github
 # mode: bootstrap
 # follow_up:
 #   backlog_label: hardening-backlog
+#   max_depth: 1  # optional; recommended for a greenfield project. How many automatic follow-up promotions may chain from one original ticket; 0 disables automatic promotion. Omitted, they may chain without limit. Parsed only: no Factory enforces it yet
 #
 # For a new GitHub project, bootstrap defaults to 900 padded lines, 8 criteria
 # and a padding factor of 1.2. The first review takes one focused pass. Only
@@ -53,6 +54,8 @@ ship: merge
 #   max_lines: 400
 #   max_criteria: 5
 #   padding_factor: 1.6  # estimate x factor, rounded up, must fit max_lines
+# split:  # optional; omitted, automatic splits may nest without limit. Parsed only: no Factory enforces it yet
+#   max_depth: 1  # recommended for a greenfield project. How many automatic splits may chain from one original ticket; 0 disables automatic splitting
 # ci:  # optional; the bases CI runs on. A PR into another base gets no CI wait, and briefs ask for local results
 #   branches: [main]  # must list base_branch; with local_gate set, a base not listed (a typo too) merges on that gate without waiting for CI
 #   local_checks: [pytest]
