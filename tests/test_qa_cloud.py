@@ -1187,20 +1187,13 @@ def test_cloud_lane_follower_binds_lane_id_and_qa_parent(
 
 @_FAKE_BACKEND
 def test_cloud_lane_follower_scrubs_the_lanes_own_links(tmp_path: Path, replay_root: Path) -> None:
-    lab = _signed_lab(tmp_path)
-    lab.worker.environ = _progress_env(replay_root)
-    lab.enqueue(ids=1)
-    lab.silent.add((0, 1))
-    lab.tick()
-    [row] = lab.worker._lanes("run-784-claude-cloud")
-    signature = re.search(r"down=([^\s'\"&]+)|X-Amz-Signature=([0-9a-f]+)", lab.launched()[0].brief)
-    assert signature is not None
-    secret = signature[1] or signature[2]
-    _put_batch(lab, row, 1, _said(f"uploading with {secret} now"))
+    lab, row = _followed_lab(tmp_path, _progress_env(replay_root))
+    _put_batch(lab, row, 1, _said(f"form {SIGNATURE} pack {STORE}/packs/demo?down={SIGNATURE}"))
     _settle_followers(lab)
 
     [log] = replay_root.rglob("stream.jsonl")
-    assert "uploading with" in log.read_text() and secret not in log.read_text()
+    texts = [record["text"] for record in map(json.loads, log.read_text().splitlines()) if record["kind"] == "assistant"]
+    assert texts == [f"form {telemetry.HIDDEN} pack {telemetry.HIDDEN}"]
 
 
 @_FAKE_BACKEND
