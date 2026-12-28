@@ -1540,8 +1540,9 @@ class GitHubReviewActions:
         return [*texts, *annotations]
 
     def own_run_to_come(self, repo: str, head: str, pull: PullHead) -> bool:
-        """Whether this PR has a workflow run under way at head, for a head with no
-        check runs yet. An own run that failed or waits for approval is a no."""
+        """Whether this PR has a workflow run under way at head, for a head whose
+        deciding checks are not listed yet. An own run that failed or waits for
+        approval is a no."""
         runs = self._head_workflow_runs(repo, head).runs
         if runs is None:
             return False

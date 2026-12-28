@@ -146,8 +146,16 @@ def _own_ci(
     state = deferred_ci_state(ci, check.required_ci)
     if state == "green" or state == "pending":
         return state
-    unreported = ci.status == "pending" and not ci.reported and ci.observation_complete
-    return "pending" if unreported and github.own_run_to_come(repo, head, pull) else None
+    if _unread(ci) or ci.status not in ("success", "pending"):
+        return None
+    if check.required_ci and _all_reported(ci, check.required_ci):
+        return None
+    return "pending" if github.own_run_to_come(repo, head, pull) else None
+
+
+def _all_reported(ci: CIResult, required: tuple[str, ...]) -> bool:
+    own = [row.name for row in ci.gate_checks if row.own_run]
+    return all(any(fnmatchcase(name, glob) for name in own) for glob in required)
 
 
 def _proven(

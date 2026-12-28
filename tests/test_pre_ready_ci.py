@@ -39,7 +39,7 @@ from lib.queue import (
 from tests import test_pre_ready_remote as remote
 from tests.handoff_store import env_store, serve, serve_handoff
 from tests.merge_queue_support import sha
-from tests.test_ci_unlisted_runs import app_check, ok, run, shard
+from tests.test_ci_unlisted_runs import app_check, check, ok, run, shard
 from tests.test_dispatcher import factory, setup
 from tests.test_factory_md import VALID
 from tests.test_local_gate import COMMENT, REPO, Box, _events
@@ -62,11 +62,17 @@ def factory_text(command: str, ci: dict | None, **front: object) -> str:
     return f"---\n{yaml.safe_dump(data, sort_keys=False)}---\n"
 
 
-def serve_ci(store: Path, head: str, checks: list[dict], runs: list[dict], files=("lib/x.py",)) -> None:
+def serve_ci(
+    store: Path, head: str, checks: list[dict], runs: list[dict], files=("lib/x.py",), context: str | None = None,
+) -> None:
     commit = f"repos/{REPO}/commits/{head}"
     runs = [{**item, "head_sha": head if item["head_sha"] == "a" * 40 else item["head_sha"]} for item in runs]
     serve(store, f"{commit}/check-runs?per_page=100", {"total_count": len(checks), "check_runs": checks})
-    serve(store, f"{commit}/status?per_page=100", {"total_count": 0, "state": "pending", "statuses": []})
+    statuses = [{"context": "deploy/vercel", "state": context}] if context else []
+    serve(
+        store, f"{commit}/status?per_page=100",
+        {"total_count": len(statuses), "state": context or "pending", "statuses": statuses},
+    )
     serve(
         store, f"repos/{REPO}/actions/runs?head_sha={head}&per_page=100",
         {"total_count": len(runs), "workflow_runs": runs},
@@ -579,6 +585,74 @@ def test_a_clean_update_defers_the_check_to_ci(update: Update, ci: dict, checks,
     assert "passed" not in reason
     assert update.skipped == []
     assert update.log == [f"pre_ready at {update.head}: {reason}"]
+
+
+def lint(conclusion: str | None = "success") -> dict:
+    return check("lint", conclusion, 2)
+
+
+BOTH = {"required_checks": ["test (*)", "lint"]}
+OWN_CI_TO_COME = {
+    "another app reported": ([app_check()], [mine(run, "queued")], None),
+    "another app runs": ([app_check(conclusion=None)], [mine(run, "queued")], None),
+    "commit status pending": ([], [mine(run, "queued")], "pending"),
+    "commit status passed": ([], [mine(run, "queued")], "success"),
+    "dispatched run passed": (
+        [lint()], [mine(run, "queued"), mine(ok, event="workflow_dispatch", **LINT)], None),
+    "earlier workflow runs": ([lint(None)], [mine(run, "queued"), mine(run, "in_progress", **LINT)], None),
+    "earlier workflow passed": ([lint()], [mine(run, "queued"), mine(ok, **LINT)], None),
+    "earlier workflow skipped": (
+        [lint("skipped")], [mine(run, "queued"), mine(run, "completed", "skipped", **LINT)], None),
+    "earlier job runs": ([check("plan", None)], [mine(run, "in_progress")], None),
+    "earlier job passed": ([check("plan")], [mine(run, "in_progress")], None),
+    "earlier job skipped": ([check("plan", "skipped")], [mine(run, "in_progress")], None),
+}
+
+
+@pytest.mark.parametrize("ci", [{}, REQUIRED, BOTH], ids=["nothing required", "required", "two required"])
+@pytest.mark.parametrize("case", OWN_CI_TO_COME)
+def test_a_clean_update_defers_while_the_deciding_checks_are_to_come(update: Update, ci: dict, case: str) -> None:
+    checks, runs, context = OWN_CI_TO_COME[case]
+    update.push()
+    update.ci(checks, runs, context=context)
+    assert update.left(checks_of(ci)) == []
+    reason = f"deferred to GitHub CI on a clean update-from-main: CI pending at {update.head}"
+    assert update.deferred == [("pre_ready", reason)]
+    assert update.skipped == []
+
+
+REPORTED_WITHOUT_OWN_CI = {
+    "no own run": ([app_check()], [], None),
+    "commit status only": ([], [], "success"),
+    "own run ended": ([app_check()], [mine(ok, 1)], None),
+    "own run waits for approval": ([app_check()], [mine(run, "waiting")], None),
+    "own run needs approval": ([app_check()], [mine(run, "completed", "action_required")], None),
+    "own run failed to start": (
+        [app_check()], [mine(run, "queued"), mine(run, "completed", "startup_failure", **LINT)], None),
+    "another branch's run": ([app_check()], [mine(run, "queued", branch="other")], None),
+    "dispatched run": ([app_check()], [mine(run, "queued", event="workflow_dispatch")], None),
+    "another app failed": ([app_check(conclusion="failure")], [mine(run, "queued")], None),
+    "commit status failed": ([], [mine(run, "queued")], "failure"),
+    "earlier job failed": ([check("plan", "failure")], [mine(run, "in_progress")], None),
+    "earlier job cancelled": ([check("plan", "cancelled")], [mine(run, "in_progress")], None),
+}
+
+
+@pytest.mark.parametrize("ci", [{}, REQUIRED], ids=["nothing required", "required"])
+@pytest.mark.parametrize("case", REPORTED_WITHOUT_OWN_CI)
+def test_another_report_at_the_head_does_not_defer_without_own_ci_to_come(
+    update: Update, ci: dict, case: str
+) -> None:
+    checks, runs, context = REPORTED_WITHOUT_OWN_CI[case]
+    update.push()
+    update.ci(checks, runs, context=context)
+    assert update.runs_locally(checks_of(ci))
+
+
+def test_a_skipped_required_check_runs_the_check_while_ci_runs(update: Update) -> None:
+    update.push()
+    update.ci([shard(1, "skipped")], [mine(run, "in_progress")])
+    assert update.runs_locally(checks_of(REQUIRED))
 
 
 def take_ours(repo: Repo) -> None:
