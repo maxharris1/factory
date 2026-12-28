@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import errno
 import hashlib
 import io
@@ -25,7 +26,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import qa_evidence
+from lib import cloud_telemetry, cloud_telemetry_collector, qa_evidence
 from lib.brief import BriefError, render_qa_brief
 from lib.brief import qa as qa_brief
 from lib.brief.qa import WORKTREE, LaneFacts, Scenario, pack_ids
@@ -34,10 +35,12 @@ from lib.qa_cloud import LaneRow, qa_id, rejection, s_id
 from lib.qa_runners._claude_cloud_exec import LAUNCH_ARGUMENT_CAP, repository_binding_tag
 from lib.qa_runners.claude_cloud import BriefTooLarge, check_brief
 from lib.qa_storage import (
-    HEARTBEAT_CAP, HEARTBEAT_ENTRIES, STARTUP_PHASES, STARTUP_RECEIPT_CAP, CheckpointLinks, DownloadLink,
-    StartupLink, UploadLink, lane_prefix, links_for_lane, parse_heartbeat,
+    HEARTBEAT_CAP, HEARTBEAT_ENTRIES, STARTUP_PHASES, STARTUP_RECEIPT_CAP, TELEMETRY_MAX_BYTES,
+    UPLOAD_LAUNCH_ALLOWANCE, CheckpointLinks, DownloadLink, LaneLinks, StartupLink, UploadLink, lane_prefix,
+    links_for_lane, parse_heartbeat,
 )
 from tests.procs import alive
+from tests.qa_support import FakeStorage
 from tests.regenerate_brief_snapshots import (
     BASE_COMMIT,
     HEAD,
@@ -3980,3 +3983,262 @@ def test_http_heartbeat_link_is_refused() -> None:
     links = replace(QA_FACTS.links, heartbeat=replace(_HEARTBEAT, url="http://example.org"))
     with pytest.raises(BriefError, match="heartbeat"):
         render_qa_brief(replace(QA_FACTS, links=links), "claude-cloud")
+
+
+LANE_ID = "63c871ffdde34a19bfc4d24822ac1b0f"
+STORE_URL = "https://store.example/qa-bucket"
+TELEMETRY_PREFIX = "qa/cleffy/qa-run-7/lane-1/telemetry/a2/"
+
+
+class _PrefixStorage(FakeStorage):
+    def sign_upload_prefix(self, prefix: str, max_bytes: int, expires_s: int) -> UploadLink:
+        self.signed.append(("prefix", prefix, expires_s))
+        return UploadLink(prefix, max_bytes, expires_s, url="https://store.example/bucket", fields={"policy": "p"})
+
+
+def _telemetry_links(scenarios: tuple[Scenario, ...] = QA_FACTS.scenarios, **changes: object) -> LaneLinks:
+    options = {"attempt": 2, "include_startup": True, "include_telemetry": True, **changes}
+    return links_for_lane(
+        QA_FACTS.run_id, QA_FACTS.lane, pack_ids(scenarios), 1800, storage=_s3_storage(endpoint="https://store.example"),
+        repo=QA_FACTS.repo, scenario_ids=[s.id for s in scenarios], **options,
+    )
+
+
+COLLECTOR_FACTS = replace(QA_FACTS, links=_telemetry_links(), attempt=2, lane_id=LANE_ID)
+
+
+def _telemetry_link(**changes: object) -> LaneFacts:
+    links = COLLECTOR_FACTS.links
+    return replace(COLLECTOR_FACTS, links=replace(links, telemetry=replace(links.telemetry, **changes)))
+
+
+def test_telemetry_link_signs_one_run_lane_and_attempt_prefix() -> None:
+    link = _telemetry_links().telemetry
+    assert (link.key, link.max_bytes, link.expires_s) == (
+        TELEMETRY_PREFIX, TELEMETRY_MAX_BYTES, 1800 + UPLOAD_LAUNCH_ALLOWANCE,
+    )
+    assert link.url == STORE_URL
+    assert "key" not in link.fields
+    policy = json.loads(base64.b64decode(link.fields["policy"]))
+    assert policy["expiration"] == "2026-11-17T13:05:05Z"
+    assert ["starts-with", "$key", TELEMETRY_PREFIX] in policy["conditions"]
+    assert ["content-length-range", 0, TELEMETRY_MAX_BYTES] in policy["conditions"]
+    assert TELEMETRY_MAX_BYTES == cloud_telemetry.BATCH_MAX_BYTES == cloud_telemetry_collector.BATCH_MAX_BYTES
+    assert link.key == cloud_telemetry.telemetry_prefix(lane_prefix(QA_FACTS.repo, QA_FACTS.run_id, 1), 2)
+
+
+def test_telemetry_and_heartbeat_links_are_requested_separately() -> None:
+    def minted(**options: object) -> tuple[bool, bool]:
+        links = _telemetry_links(**{"include_telemetry": False, **options})
+        return links.heartbeat is not None, links.telemetry is not None
+
+    assert minted() == (True, False)
+    assert minted(attempt=None) == (False, False)
+    assert minted(include_telemetry=True) == (True, True)
+    assert minted(include_heartbeat=False, include_telemetry=True) == (False, True)
+
+
+@pytest.mark.parametrize("options", [
+    {"include_telemetry": True},
+    {"include_heartbeat": True},
+    {"include_telemetry": True, "attempt": 0},
+    {"include_telemetry": True, "attempt": True},
+    {"include_telemetry": 1, "attempt": 1},
+    {"include_heartbeat": 1, "attempt": 1},
+])
+def test_bad_telemetry_link_requests_sign_nothing(options: dict[str, object]) -> None:
+    storage = _PrefixStorage()
+    with pytest.raises(ValueError):
+        links_for_lane("run-1", 1, ["demo"], 600, storage=storage, repo="acme/widgets", **options)
+    assert storage.signed == []
+
+
+BAD_TELEMETRY = {
+    "http link": _telemetry_link(url="http://store.example/qa-bucket"),
+    "another repo": _telemetry_link(key=TELEMETRY_PREFIX.replace("cleffy", "other")),
+    "another run": _telemetry_link(key=TELEMETRY_PREFIX.replace("qa-run-7", "qa-run-8")),
+    "another lane": _telemetry_link(key=TELEMETRY_PREFIX.replace("lane-1", "lane-2")),
+    "another attempt": _telemetry_link(key=TELEMETRY_PREFIX.replace("a2", "a1")),
+    "whole lane": _telemetry_link(key="qa/cleffy/qa-run-7/lane-1/"),
+    "pinned key": _telemetry_link(fields={**COLLECTOR_FACTS.links.telemetry.fields, "Key": "qa/other"}),
+    "fields not a mapping": _telemetry_link(fields=[("policy", "p")]),
+    "field not text": _telemetry_link(fields={"policy": 1}),
+    "no byte cap": _telemetry_link(max_bytes=0),
+    "bool byte cap": _telemetry_link(max_bytes=True),
+    "byte cap over the batch cap": _telemetry_link(max_bytes=TELEMETRY_MAX_BYTES + 1),
+    "no lane id": replace(COLLECTOR_FACTS, lane_id=None),
+    "bad lane id": replace(COLLECTOR_FACTS, lane_id="lane 1; rm -rf /"),
+    "counters flag not a bool": replace(COLLECTOR_FACTS, telemetry_counters_only=1),
+    "lane on another attempt": replace(COLLECTOR_FACTS, attempt=3),
+}
+
+
+@pytest.mark.parametrize("case", sorted(BAD_TELEMETRY))
+def test_unscoped_telemetry_is_refused_without_naming_the_link(case: str) -> None:
+    with pytest.raises(BriefError) as refused:
+        render_qa_brief(BAD_TELEMETRY[case], "claude-cloud")
+    assert "store.example" not in str(refused.value)
+
+
+def test_local_lane_takes_no_telemetry_link() -> None:
+    render_qa_brief(replace(COLLECTOR_FACTS, links=replace(COLLECTOR_FACTS.links, telemetry=None)), "local-docker")
+    with pytest.raises(BriefError, match="local-docker"):
+        render_qa_brief(COLLECTOR_FACTS, "local-docker")
+
+
+def test_telemetry_reprs_omit_the_signed_form() -> None:
+    link = COLLECTOR_FACTS.links.telemetry
+    assert {"policy", "x-amz-signature", "x-amz-credential", "x-amz-date", "x-amz-algorithm"} == link.fields.keys()
+    for text in (repr(link), repr(COLLECTOR_FACTS.links), repr(COLLECTOR_FACTS)):
+        assert TELEMETRY_PREFIX in text
+        assert "https://store.example" not in text
+        assert not [name for name, value in link.fields.items() if value in text]
+        assert not re.search(r"x-amz-|'policy'", text)
+
+
+@pytest.mark.parametrize("runner", RUNNERS)
+def test_collector_brief_fits_the_launch_argument_cap(runner: str) -> None:
+    scenarios = tuple(replace(QA_FACTS.scenarios[0], id=s_id(f"qa-{n}"), criterion=f"ac-{n}") for n in range(1, 13))
+    links = _telemetry_links(scenarios, include_checks=True)
+    assert links.startup and links.heartbeat and len(links.checkpoints) == 12
+    lane = replace(QA_FACTS.lane_config, prerequisites=_MAX_PREREQUISITES)
+    brief = render_qa_brief(replace(COLLECTOR_FACTS, scenarios=scenarios, links=links, lane_config=lane), runner)
+    check_brief(brief)
+    assert len(brief.encode()) < LAUNCH_ARGUMENT_CAP
+
+
+@pytest.mark.parametrize("runner", RUNNERS)
+@pytest.mark.parametrize("case", sorted(QA_CASES))
+def test_lane_without_a_telemetry_link_keeps_its_snapshot(case: str, runner: str) -> None:
+    facts = replace(QA_CASES[case], lane_id=LANE_ID, telemetry_counters_only=True)
+    assert render_qa_brief(facts, runner).encode() == (QA_SNAPSHOTS / f"{case}.txt").read_bytes()
+
+
+@pytest.fixture
+def quick_collector(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> bytes:
+    source = Path(cloud_telemetry_collector.__file__).read_text()
+    for name, seconds in (("STOP_SECONDS", 2.0), ("FINAL_FLUSH_SECONDS", 1.0)):
+        source, count = re.subn(rf"(?m)^{name} = .*$", f"{name} = {seconds}", source)
+        assert count == 1
+    quick = tmp_path / "quick" / "collector.py"
+    quick.parent.mkdir()
+    quick.write_text(source)
+    monkeypatch.setattr(cloud_telemetry_collector, "__file__", str(quick))
+    return source.encode()
+
+
+@contextmanager
+def _collector_home(tmp_path: Path) -> Iterator[Path]:
+    home = tmp_path / "home"
+    home.mkdir()
+    try:
+        yield home
+    finally:
+        for state in home.glob(".orch-telemetry/*/state"):
+            (state / "stop").touch()
+
+
+def _run_collector_lane(
+    facts: LaneFacts, runner: str, tmp_path: Path, home: Path, urls: dict[str, str], *, shell: str = "sh",
+    env: dict[str, str] = GIT_ENV,
+) -> list[subprocess.CompletedProcess[str]]:
+    clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
+    links = replace(facts.links, telemetry=replace(facts.links.telemetry, url=TELEMETRY))
+    brief = render_qa_brief(replace(facts, commit=sha, links=links), runner)
+    paths = {WORKTREE: tmp_path / "wt", "/tmp/swarm-42": tmp_path / "swarm", **urls}
+    strict = shell == "bash"
+    done = []
+    for section in ("Exact commit", "Hand-over"):
+        done.append(run_script(
+            ("set -u\n" if strict else "") + brief_block(brief, section), clone, paths,
+            env={**env, "HOME": str(home), "ORCH_TELEMETRY": ""}, shell=shell, errexit=strict, pipefail=strict,
+        ))
+        if section == "Exact commit":
+            assert _git("rev-parse", "HEAD", cwd=tmp_path / "wt") == sha
+            worker = tmp_path / "swarm" / "worker-1"
+            worker.mkdir(parents=True, exist_ok=True)
+            (worker / "result.json").write_text("{}\n")
+    return done
+
+
+def _assert_handed_over(
+    runs: list[subprocess.CompletedProcess[str]], hits: list[_Hit], facts: LaneFacts,
+) -> None:
+    assert [run.returncode for run in runs] == [0, 0], [run.stderr for run in runs]
+    assert runs[1].stdout.splitlines() == [
+        "hand-over: result.json confirmed (204)", "hand-over: bundle confirmed (204)", "Hand-over complete",
+    ]
+    delivered = {hit.name: hit.body for hit in hits if hit.name in DELIVERY and hit.status == 204}
+    assert list(delivered) == DELIVERY
+    signature = facts.links.telemetry.fields["x-amz-signature"]
+    assert not [run for run in runs if signature in run.stdout + run.stderr]
+    with tarfile.open(fileobj=io.BytesIO(delivered[DELIVERY[1]])) as bundle:
+        files = {member.name: bundle.extractfile(member).read() for member in bundle if member.isfile()}
+    assert files == {"./result.json": b"{}\n"}
+
+
+@pytest.mark.parametrize(("runner", "harness", "counters"), [
+    ("claude-cloud", "claude", False), ("cursor-cloud", "cursor", True),
+])
+def test_collector_streams_the_lane_session_until_hand_over(
+    runner: str, harness: str, counters: bool, tmp_path: Path, quick_collector: bytes,
+) -> None:
+    facts = replace(COLLECTOR_FACTS, telemetry_counters_only=counters)
+    with _collector_home(tmp_path) as home, _telemetry_receiver() as (url, hits):
+        transcript = home / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", str(tmp_path / "clone")) / "s.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text(json.dumps({
+            "type": "assistant", "timestamp": "2026-11-17T12:30:05Z",
+            "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "Opened the page."}]},
+        }) + "\n")
+        runs = _run_collector_lane(facts, runner, tmp_path, home, {TELEMETRY: url, STORE_URL: url})
+        folder = home / ".orch-telemetry" / "qa-run-7-1-2"
+        config = json.loads((folder / "config.json").read_text())
+        assert (folder / "collector.py").read_bytes() == quick_collector
+        assert (folder / "config.json").stat().st_mode & 0o077 == 0
+
+    _assert_handed_over(runs, hits, facts)
+    assert config == {
+        "url": url, "fields": facts.links.telemetry.fields, "prefix": TELEMETRY_PREFIX, "job_id": LANE_ID,
+        "attempt": 2, "harness": harness, "max_bytes": TELEMETRY_MAX_BYTES, "counters_only": counters,
+        "cwd": str(tmp_path / "clone"), "state_dir": str(folder / "state"),
+    }
+    names = [hit.name for hit in hits]
+    batches = [cloud_telemetry.parse_batch(
+        hit.key, hit.body, expected_job_id=LANE_ID, expected_attempt=2, expected_harness=harness,
+        expected_prefix=TELEMETRY_PREFIX,
+    )
+        for hit in hits if hit.name == "batch.jsonl"]
+    assert all(isinstance(batch, cloud_telemetry.ParsedBatch) for batch in batches), batches
+    assert [batch.header.final for batch in batches][-1] is True
+    assert max(i for i, name in enumerate(names) if name == "batch.jsonl") < names.index("result.json")
+    if harness == "claude":
+        assert "Opened the page." in json.dumps([event.event for batch in batches for event in batch.events])
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash"])
+@pytest.mark.parametrize("failure", ["http errors", "refused", "no python3", "broken python3", "broken stop"])
+def test_failed_telemetry_never_fails_checkout_or_hand_over(
+    failure: str, shell: str, tmp_path: Path, quick_collector: bytes,
+) -> None:
+    env = GIT_ENV
+    if failure == "no python3":
+        env = _without(tmp_path, GIT_ENV, "python3")
+    elif failure.startswith("broken"):
+        until_stop = f'case "$*" in *" stop "*) ;; *) exec {sys.executable} "$@" ;; esac\n'
+        works = until_stop if failure == "broken stop" else ""
+        tools = tmp_path / "bin"
+        tools.mkdir()
+        (tools / "python3").write_text(f"#!/bin/sh\n{works}echo broken >&2\nexit 1\n")
+        (tools / "python3").chmod(0o755)
+        env = {**GIT_ENV, "PATH": f"{tools}:{GIT_ENV['PATH']}"}
+    rules = {".jsonl": [(403, 0.0), (500, 0.0)]}
+    with _collector_home(tmp_path) as home, _telemetry_receiver(rules) as (url, hits), reserved_port() as closed:
+        telemetry = f"http://127.0.0.1:{port_of(closed)}/refused" if failure == "refused" else url
+        runs = _run_collector_lane(
+            COLLECTOR_FACTS, "claude-cloud", tmp_path, home, {TELEMETRY: telemetry, STORE_URL: url}, shell=shell, env=env,
+        )
+
+    _assert_handed_over(runs, hits, COLLECTOR_FACTS)
+    statuses = [hit.status for hit in hits if hit.name == "batch.jsonl"]
+    assert statuses[:2] == ([403, 500] if failure == "http errors" else [])
