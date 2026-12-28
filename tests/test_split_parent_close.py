@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from markdown_it import MarkdownIt
 
 import lib.queue
@@ -623,3 +624,182 @@ def test_a_split_line_with_an_overlong_number_does_not_stop_the_feed(tmp_path: P
     poll(feeder, clock)
 
     assert parent(github)["state"] == "closed"
+
+
+def split_from(number: int) -> str:
+    return f"Split from #{number}\n\n## Acceptance criteria\n\n- ac-1: z.\n"
+
+
+def file_part(github: FakeGitHub, number: int, source: int, **changes: object) -> None:
+    github.filed[(REPO, number)] = {
+        "title": f"Part {number}", "body": split_from(source), "state": "open", "labels": (), **changes,
+    }
+
+
+def stuck_on_a_replaced_part(tmp_path: Path, **replacement: object):
+    feeder, queue, github, clock = board(tmp_path, {11: auto_part(1), 12: auto_part(2)})
+    close(github, clock, 12, reason="not_planned")
+    file_part(github, 20, 12, **replacement)
+    close(github, clock, 11)
+    poll(feeder, clock)
+    assert parent(github)["state"] == "open"
+    return feeder, queue, github, clock
+
+
+def recheck(feeder, clock: list[float]) -> None:
+    for _ in range(3):
+        poll(feeder, clock)
+
+
+def test_a_completed_replacement_closes_the_stuck_parent_on_a_recheck(tmp_path: Path) -> None:
+    feeder, queue, github, clock = stuck_on_a_replaced_part(tmp_path)
+    recheck(feeder, clock)
+    assert parent(github)["state"] == "open"
+
+    close(github, clock, 20)
+    recheck(feeder, clock)
+
+    with queue.connect() as connection:
+        assert not connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'split_lineage'"
+        ).fetchone()
+    assert parent(github)["state"] == "closed"
+    assert parent(github)["reason"] == "completed"
+    [comment] = parent_comments(github)
+    assert "#11, #12 (replaced by #20), #20" in comment
+
+
+def test_a_parent_already_stuck_closes_without_another_issue_closing(tmp_path: Path) -> None:
+    from lib.feeder import SPLIT_UNSETTLED_TABLE
+
+    clock = [START]
+    github = FakeGitHub()
+    github.clock = lambda: clock[0]
+    old = {"state": "closed", "closed_at": START - 86_400}
+    file_part(github, PARENT, 1, body="The big ticket.\n")
+    file_part(github, 11, PARENT, reason="completed", **old)
+    file_part(github, 12, PARENT, reason="not_planned", **old)
+    file_part(github, 20, 12, reason="completed", **old)
+    feeder, queue, github, _ = make_feeder(tmp_path, github=github, now=clock)
+    with queue.connect() as connection:
+        connection.execute(
+            f"INSERT INTO {SPLIT_UNSETTLED_TABLE} (repo, parent, checked_at) VALUES (?, ?, ?)",
+            (REPO, PARENT, START - 3_600),
+        )
+
+    feeder.feed_once()
+
+    assert parent(github)["state"] == "closed"
+
+
+def test_every_descendant_of_a_replacement_must_complete(tmp_path: Path) -> None:
+    feeder, _, github, clock = stuck_on_a_replaced_part(tmp_path)
+    file_part(github, 21, 12)
+    file_part(github, 30, 20)
+    file_part(github, 31, 21)
+    close(github, clock, 20, reason="not_planned")
+    close(github, clock, 21)
+    close(github, clock, 30)
+    recheck(feeder, clock)
+    assert parent(github)["state"] == "open"
+
+    close(github, clock, 31)
+    recheck(feeder, clock)
+
+    assert parent(github)["state"] == "closed"
+
+
+def test_a_replacement_merged_in_orch_counts_as_done(tmp_path: Path) -> None:
+    feeder, queue, github, clock = stuck_on_a_replaced_part(tmp_path)
+
+    merge_in_orch(queue, 20)
+    recheck(feeder, clock)
+
+    assert github.filed[(REPO, 20)]["state"] == "open"
+    assert parent(github)["state"] == "closed"
+
+
+def test_a_parent_whose_only_part_was_replaced_closes(tmp_path: Path) -> None:
+    feeder, _, github, clock = board(tmp_path, {12: auto_part(2)})
+    close(github, clock, 12, reason="not_planned")
+    file_part(github, 20, 12)
+    poll(feeder, clock)
+    assert parent(github)["state"] == "open"
+
+    close(github, clock, 20)
+    recheck(feeder, clock)
+
+    assert parent(github)["state"] == "closed"
+
+
+@pytest.mark.parametrize("reason", ["not_planned", "duplicate", None])
+def test_an_abandoned_replacement_keeps_the_parent_open(tmp_path: Path, reason: str | None) -> None:
+    feeder, _, github, clock = stuck_on_a_replaced_part(tmp_path)
+
+    close(github, clock, 20, reason=reason)
+    recheck(feeder, clock)
+
+    assert parent(github)["state"] == "open"
+    assert writes(github) == []
+
+
+def test_an_abandoned_replacement_beside_a_completed_one_keeps_the_parent_open(tmp_path: Path) -> None:
+    feeder, _, github, clock = stuck_on_a_replaced_part(tmp_path)
+    file_part(github, 21, 12)
+
+    close(github, clock, 20)
+    close(github, clock, 21, reason="not_planned")
+    recheck(feeder, clock)
+
+    assert parent(github)["state"] == "open"
+
+
+def test_an_untrusted_replacement_neither_closes_nor_holds_the_parent(tmp_path: Path) -> None:
+    feeder, _, github, clock = stuck_on_a_replaced_part(tmp_path, author="someone-else")
+    close(github, clock, 20)
+    recheck(feeder, clock)
+    assert parent(github)["state"] == "open"
+    assert writes(github) == []
+
+    file_part(github, 21, 12)
+    file_part(github, 22, 12, author="someone-else")
+    close(github, clock, 21)
+    recheck(feeder, clock)
+
+    assert parent(github)["state"] == "closed"
+    [comment] = parent_comments(github)
+    assert "#21" in comment and "#20" not in comment and "#22" not in comment
+
+
+@pytest.mark.parametrize(("reason", "state"), [("completed", "closed"), ("not_planned", "open")])
+def test_a_split_link_back_to_the_parent_does_not_count_as_a_part(
+    tmp_path: Path, reason: str, state: str
+) -> None:
+    feeder, _, github, clock = stuck_on_a_replaced_part(tmp_path)
+    parent(github)["body"] = split_from(20)
+
+    close(github, clock, 20, reason=reason)
+    recheck(feeder, clock)
+
+    assert parent(github)["state"] == state
+
+
+def test_a_cycle_below_the_parent_ends_and_keeps_it_open(tmp_path: Path) -> None:
+    feeder, _, github, clock = stuck_on_a_replaced_part(tmp_path)
+    file_part(github, 21, 20)
+    close(github, clock, 20, reason="not_planned")
+    close(github, clock, 21, reason="not_planned")
+    fresh, reads = github.split_children, []
+
+    def cyclic(repo: str, number: int):
+        reads.append(number)
+        if len(reads) >= 50:
+            raise RuntimeError("the walk does not end")
+        return (github.issue_record(repo, 20),) if number == 21 else fresh(repo, number)
+
+    github.split_children = cyclic
+    recheck(feeder, clock)
+
+    assert 21 in reads and len(reads) < 50
+    assert parent(github)["state"] == "open"
+    assert writes(github) == []
