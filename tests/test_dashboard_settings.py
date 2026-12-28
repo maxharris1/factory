@@ -228,13 +228,19 @@ def _pc_note(snapshot: dict) -> str:
     return _mc_note(_mc_card(_devices(snapshot), "pc"))
 
 
+def _mac_holds_a_slot(snapshot: dict) -> dict:
+    """mac is disabled, so it has a card only while it holds a slot."""
+    next(row for row in snapshot["slots"]["devices"] if row["name"] == "mac")["held"] = 1
+    return snapshot
+
+
 def test_each_card_shows_its_device(tmp_path: Path) -> None:
-    page = _devices(_snapshot(tmp_path))
+    page = _devices(_mac_holds_a_slot(_snapshot(tmp_path)))
     assert "2 active devices of 3" in page
     expect = {
         "box": ("Main host", "3 / 3 jobs", "3", "true", "Finishing jobs", "warn"),
         "pc": ("Worker", "0 / 2 jobs", "2", "true", "Ready", "muted"),
-        "mac": ("Worker", "0 jobs", "2", "false", "Off", "muted"),
+        "mac": ("Worker", "1 / 2 jobs", "2", "false", "Off", "muted"),
     }
     for device, (role, held, slot_max, enabled, status, tone) in expect.items():
         card = _mc_card(page, device)
@@ -256,7 +262,7 @@ def test_a_drained_device_reads_paused(tmp_path: Path) -> None:
 
 
 def test_each_result_sits_on_its_own_card(tmp_path: Path) -> None:
-    page = _devices(_snapshot(tmp_path))
+    page = _devices(_mac_holds_a_slot(_snapshot(tmp_path)))
     mac = _mc_note(_mc_card(page, "mac"))
     assert "Last change (refused): power false → true" in mac and "expect does not match" in mac
     pc = _mc_note(_mc_card(page, "pc"))

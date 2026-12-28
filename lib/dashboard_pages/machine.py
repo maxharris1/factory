@@ -6,6 +6,7 @@ from typing import Callable, NamedTuple
 
 from lib import dashboard_accounts, heal
 from lib.dashboard_pages.common import _chip, _e, _num, _panel, _span, duration
+from lib.dashboard_pages.slots import active_local_devices
 from lib.health import CODE_COMPONENTS, COMPONENTS, DASHBOARD, DASHBOARD_PUSH, OWNING_BOTS, WAITER
 from lib.dashboard_static import read_asset
 
@@ -461,9 +462,12 @@ def devices_model(snapshot: dict) -> Devices:
     health = snapshot.get("health") or {}
     known = bool(health.get("known"))
     comp_rows = [row for row in (health.get("components") or []) if row.get("configured") is not False] if known else []
+    active = active_local_devices(snapshot)
     cards = []
     for device in slots.get("devices") or []:
         name = device["name"]
+        if not device.get("enabled") and name not in active:
+            continue
         local = bool(device.get("local"))
         role = "Main host" if local else "Worker"
         reach, reach_tone = _reach(device.get("probe"))

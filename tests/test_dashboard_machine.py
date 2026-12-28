@@ -683,7 +683,7 @@ def _rich_snapshot(base: dict) -> dict:
     devices = [
         {**_device("pc", ok_probe, slot_max=3, enabled=True), "local": True, "held": 2, "drain": True},
         {**_device("box", _failed_probe(now), slot_max=2, enabled=True), "held": 2},
-        {**_device("mac", None, slot_max=4, enabled=False), "drain": True},
+        {**_device("mac", None, slot_max=4, enabled=False), "drain": True, "held": 1},
     ]
     components = [
         _row("poller", "up", device="pc", bot=None, last_seen_age_seconds=5),
@@ -1884,3 +1884,28 @@ def test_fault_handoff_network_error_retries_and_sign_out_ignores_late_response(
         network["fix_html"], snapshot, "down", None)
     signed_out = next(step for step in out["steps"] if step.get("read") == "signed-out")
     assert signed_out["fix_html"] == out["html"]["mc-fix"] == _page_fix(snapshot)
+
+
+@needs_node
+@pytest.mark.parametrize(("change", "names"), [
+    ({}, ["pc"]),
+    ({"held": 1}, ["pc", "box2"]),
+    ({"running": True}, ["pc", "box2"]),
+    ({"enabled": True}, ["pc", "box2"]),
+], ids=["idle", "held", "running", "re-enabled"])
+def test_a_disabled_device_has_a_card_only_while_it_holds_work(
+    tmp_path: Path, base: dict, change: dict, names: list[str],
+) -> None:
+    box2 = {**_device("box2", None, enabled=False), "drain": True, **{k: v for k, v in change.items() if k != "running"}}
+    snapshot = _with_devices(base, [_device("pc", None), _device("box", None, enabled=False), box2], [])
+    job = {**base["running"][0], "recipient": "claude"}
+    snapshot["running"] = [dict(job, device="box", recipient="qa"), dict(job, device="box", venue="cloud")]
+    if change.get("running"):
+        snapshot["running"].append(dict(job, device="box2"))
+    server = _page_devices(snapshot)
+    assert _run_machine(tmp_path, snapshot)["html"]["mc-devices"] == server
+    assert re.findall(r'<article class="[^"]*" data-device="([^"]+)">', server) == names
+    active = 1 + bool(change.get("enabled"))
+    assert f'{active} active device{"s" if active > 1 else ""} of {len(names)} ·' in server
+    if len(names) == 2 and not change.get("enabled"):
+        assert ">Turn on</button>" in _card(server, "box2")

@@ -6825,3 +6825,56 @@ def test_qa_mix_fixture_bump_rebuilds_the_panel_and_keeps_the_name_caret(tmp_pat
     ], browser_focus=True)
     kept = {"active": True, "connected": True, "value": "canary", "selection": [2, 5]}
     assert [step["caret"] for step in out["steps"] if "caret" in step] == [kept, kept]
+
+
+def _hidden_boxes(base, **box2):
+    """An account signed in on pc, box and box2, where box (its primary login) and box2 are disabled."""
+    def entry(device, **fields):
+        return {"device": device, "status": "ok", "device_enabled": device == "pc", **fields}
+
+    snap = _with(base, accounts=[{
+        "id": "claude-b", "harness": "claude", "max_jobs": 2, "paused": True, "read_only": None,
+        "signed_in_on": [entry("pc"), entry("box", primary=True), entry("box2")],
+    }], slots={"devices": [
+        _device("pc", ["claude"]), {**_device("box", ["claude"]), "enabled": False},
+        {**_device("box2", ["claude"]), "enabled": False, **box2}, _device("mac", ["claude"]),
+    ]})
+    snap["running"] = []
+    return snap
+
+
+@needs_node
+@pytest.mark.parametrize(("case", "names"), [
+    ("idle", ["pc", "mac"]),
+    ("held", ["pc", "box2", "mac"]),
+    ("running", ["pc", "box2", "mac"]),
+    ("re-enabled", ["pc", "box2", "mac"]),
+])
+def test_accounts_hide_a_disabled_device_unless_it_holds_work(tmp_path, base, case, names):
+    snap = _hidden_boxes(base, **{"held": {"held": 1}, "re-enabled": {"enabled": True}}.get(case, {}))
+    if case == "running":
+        snap["running"] = [{**base["running"][0], "recipient": "claude", "device": "box2"}]
+    if case == "re-enabled":
+        snap["accounts"][0]["signed_in_on"][2]["device_enabled"] = True
+    server = _inner(accounts.main(snap), "mc-accounts")
+    assert _script(tmp_path, snap, "accounts", ["mc-accounts"])["mc-accounts"] == server
+    assert [name for name, _ in _parse_account_squares(server, "claude-b")] == names
+    assert re.findall(r'<input type="checkbox" data-device="([^"]+)"', server) == names
+    assert ("box2 · off" in server) == (case in ("held", "running"))
+
+
+@needs_node
+def test_saving_devices_keeps_the_hidden_disabled_ones(tmp_path, base):
+    row = {"attr": {"data-account": "claude-b"}}
+    out = _drive_add(tmp_path, _hidden_boxes(base), [
+        ["click", {"attr": {"data-op": "manage-account"}, "within": row}],
+        ["grab", "mc-accounts"],
+        ["click", {"attr": {"data-op": "set-devices"}, "within": row}],
+        SETTLE,
+    ], [{"status": 202, "body": {"id": "dev-1"}}])
+    (drawer,) = [step["grab"] for step in out["steps"] if "grab" in step]
+    assert re.findall(r'data-manage-device="([^"]+)"', drawer) == ["pc", "mac"]
+    assert "Primary login on box — cannot be removed here." in drawer
+    (post,) = live_editor._posts(out)
+    assert post["body"] == {"target": "account", "op": "set", "account": "claude-b", "field": "signed_in_on",
+                            "expect": ["pc", "box", "box2"], "value": ["pc", "box", "box2"]}

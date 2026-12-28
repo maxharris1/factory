@@ -9,6 +9,7 @@ from lib import dashboard_accounts, heal
 from lib.dashboard_pages import report
 from lib.dashboard_pages.common import _chip, _e, _panel, _span, duration, px_strip
 from lib.dashboard_pages.machine import _plural, _reach, head
+from lib.dashboard_pages.slots import active_local_devices
 from lib.dashboard_static import read_asset
 from lib.machines_yml import ACCOUNT_ID, DEFAULT_ACCOUNT_IDS, DEVICE_NAME, EXTERNAL
 from lib.schema import EFFORTS, HARNESSES, MODEL_TOKEN
@@ -1213,10 +1214,13 @@ def squares(account: dict, snapshot: dict) -> tuple[Square, ...]:
         if key not in seen:
             seen.add(key)
             ordered.append((key, dev_name))
+    active = active_local_devices(snapshot)
     result: list[Square] = []
     for key, name in ordered:
         pair = declared.get(key)
         dev_enabled = (key not in disabled_devices) and (pair is None or pair[2])
+        if not dev_enabled and name not in active:
+            continue
         if pair is None:
             state = "absent"
         elif key in probe_down:
@@ -1339,10 +1343,12 @@ def _account_row_html(row: AccountRow) -> str:
 
 
 def _add_devices(snapshot: dict, harness: str) -> tuple[tuple[tuple[str, bool], ...], bool]:
+    active = active_local_devices(snapshot)
     raw = [
         (device.get("name"), device.get("enabled") is not False)
         for device in (snapshot.get("slots") or {}).get("devices") or ()
         if isinstance(device, dict) and harness in (device.get("harnesses") or ())
+        and (device.get("enabled") is not False or device.get("name") in active)
     ]
     valid: list[tuple[str, bool]] = []
     seen: set[str] = set()
