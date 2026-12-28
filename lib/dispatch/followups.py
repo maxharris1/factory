@@ -9,10 +9,12 @@ findings as a comment on the PR's newest parked issue. It must be open, lack
 the intake label and have no prior automatic closure by the stale sweep.
 A row whose source issue is at follow_up.max_depth or deeper joins the repo's
 newest backlog issue if that one is still open and parked, else it files a new
-one with the backlog label. While the limit holds, no done wake names it.
+one with the backlog label. While the limit holds, no done wake names it, and
+the wake for a verdict filed there names no issue at all.
 Rows go pending -> filed (the issue holds the findings) -> commented (the PR
 links it). Each tracker write first looks for its marker, so a crash between
-a write and its status update never writes twice.
+a write and its status update never writes twice. A retry that finds no marker
+on the issue it chose chooses again.
 """
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ from typing import Protocol, runtime_checkable
 
 from lib.dispatch.helpers import _comment_link
 from lib.dispatch.linear_inventory import SQLiteLinearOpenInventoryStore
-from lib.dispatch.plan import IssueDepths, read_depths, source_issue_number, trusted_github_logins
+from lib.dispatch.plan import CYCLE_DEPTH, IssueDepths, read_depths, source_issue_number, trusted_github_logins
 from lib.dispatch.types import Comment, ForeignTicketError, ReviewActions, TrackedTicket
 from lib.feeder_gates import Ref, github_ref
 from lib.followups import (
@@ -222,6 +224,11 @@ def _source_or_pr_number(ticket: TrackedTicket) -> int:
     return source_issue_number(ticket) or int(ticket.pr_number or ticket.ticket_id)
 
 
+def _depth_limit(ticket: TrackedTicket) -> int | None:
+    limit = ticket.factory.followup_max_depth
+    return None if limit is None else min(limit, CYCLE_DEPTH)
+
+
 class Followups:
     def __init__(
         self,
@@ -334,9 +341,9 @@ class Followups:
                 """,
                 key,
             ).fetchall()
-        parked = self._latest_promotable_issue(ticket, ("filed", "commented", "auto_closed"))
         for wake in wakes:
             detail = json.loads(wake["detail"])
+            parked = self._done_wake_issue(ticket, str(wake["source_comment_id"]))
             if parked is not None:
                 detail["followup_issue"] = parked
             self.port.wake_grok_once(
@@ -373,11 +380,14 @@ class Followups:
         if not rows:
             return
         actions = self.port._review_actions(ticket)
-        limit = ticket.factory.followup_max_depth
+        limit = _depth_limit(ticket)
         for row in rows:
             comment_id = str(row["comment_id"])
             issue_number = row["issue_number"]
             if row["status"] == "pending":
+                marker = followup_marker(comment_id)
+                if issue_number is not None and not actions.issue_has_marker(ticket.repo, int(issue_number), marker):
+                    issue_number = None  # it may have closed or left the park since it was chosen
                 labels = _backlog_labels(row["labels"])
                 over_limit = False
                 if issue_number is None and limit is not None:
@@ -407,7 +417,7 @@ class Followups:
                         str(row["title"]),
                         str(row["body"]),
                         labels,
-                        followup_marker(comment_id),
+                        marker,
                         float(row["created_at"]),
                     )
                 else:
@@ -415,7 +425,7 @@ class Followups:
                         ticket,
                         int(issue_number),
                         str(row["addition"]),
-                        followup_marker(comment_id),
+                        marker,
                     )
                 self._set_status(key, comment_id, "filed", issue_number)
             actions.comment_once(
@@ -472,7 +482,7 @@ class Followups:
                 WHERE repo = ? AND followup_depth >= ? AND status IN ('filed', 'commented')
                   AND issue_number != ?
                 """,
-                (ticket.repo.lower(), ticket.factory.followup_max_depth, _source_or_pr_number(ticket)),
+                (ticket.repo.lower(), _depth_limit(ticket), _source_or_pr_number(ticket)),
             ).fetchone()[0]
         return self._usable_issue(ticket, actions, number, ticket.factory.follow_up_backlog_label)
 
@@ -507,15 +517,34 @@ class Followups:
                   )
                 ORDER BY created_at DESC, comment_id DESC LIMIT 1
                 """,
-                (repo, ticket.ticket_id, *statuses, repo, ticket.factory.followup_max_depth),
+                (repo, ticket.ticket_id, *statuses, repo, _depth_limit(ticket)),
             ).fetchone()
         return None if row is None else int(row["issue_number"])
+
+    def _done_wake_issue(self, ticket: TrackedTicket, comment_id: str) -> int | None:
+        """The issue to triage, or None when the verdict's own filing, else the PR's newest, is over the limit."""
+        repo = ticket.repo.lower()
+        with self.connect() as connection:
+            filing = connection.execute(
+                """
+                SELECT issue_number IN (
+                    SELECT issue_number FROM followup_filings
+                    WHERE repo = ? AND followup_depth >= ? AND issue_number IS NOT NULL
+                ) FROM followup_filings
+                WHERE repo = ? AND ticket_id = ? AND status IN ('filed', 'commented', 'auto_closed')
+                ORDER BY comment_id = ? DESC, created_at DESC, comment_id DESC LIMIT 1
+                """,
+                (repo, _depth_limit(ticket), repo, ticket.ticket_id, comment_id),
+            ).fetchone()
+        if filing is None or filing[0]:
+            return None
+        return self._latest_promotable_issue(ticket, ("filed", "commented", "auto_closed"))
 
     def _drop_addition(self, key: tuple[str, str], comment_id: str) -> None:
         with self.connect() as connection:
             connection.execute(
                 """
-                UPDATE followup_filings SET addition = NULL
+                UPDATE followup_filings SET addition = NULL, issue_number = NULL
                 WHERE repo = ? AND ticket_id = ? AND comment_id = ?
                 """,
                 (*key, comment_id),

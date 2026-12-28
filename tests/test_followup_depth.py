@@ -380,6 +380,9 @@ CYCLE = {"bodies": {SOURCE: follows(20), 20: follows(SOURCE)}}
         pytest.param(2, FOLLOWUP_SOURCE, False, id="2-follow-up"),
         pytest.param(2, SECOND_GENERATION, True, id="2-second-generation"),
         pytest.param(REALISTIC_CAP, CYCLE, True, id="cycle"),
+        pytest.param(CYCLE_DEPTH + 1, CYCLE, True, id="cycle-under-a-limit-past-the-sentinel"),
+        pytest.param(2**63, CYCLE, True, id="cycle-under-a-limit-past-sqlite-integers"),
+        pytest.param(2**63, SECOND_GENERATION, False, id="huge-limit-second-generation"),
         pytest.param(None, ORIGINAL_SOURCE, False, id="unset-original"),
         pytest.param(None, PARKED_SOURCE, False, id="unset-parked"),
         pytest.param(None, CYCLE, False, id="unset-cycle"),
@@ -535,6 +538,114 @@ def test_a_retry_after_the_backlog_comment_was_added_adds_no_second_one(tmp_path
 
     assert (flow.actions.creates, flow.actions.additions) == (0, 1)
     assert tuple(flow.row()) == (SOURCE, 1, 0, "commented")
+
+
+@pytest.mark.parametrize("left", ["closed", "released", "intake-label"])
+def test_a_retry_before_the_backlog_comment_was_added_leaves_an_unusable_issue(tmp_path: Path, left: str) -> None:
+    flow = Flow(tmp_path, **FOLLOWUP_SOURCE)
+    seed_backlog_issue(flow)
+    ticket = flow.ticket()
+    flow.record(ticket)
+    flow.actions.fail_before_addition = True
+    flow.dispatcher.followups.park(ticket)
+    assert flow.row()["status"] == "pending"
+
+    if left == "closed":
+        flow.actions.closed.add(BACKLOG_ISSUE)
+    else:
+        labels = {"released": (), "intake-label": (BACKLOG, "factory:ready")}[left]
+        flow.actions.issues[BACKLOG_ISSUE] = ("Follow-ups from #41 r4", "", labels)
+    flow.actions.crash_after_create = True
+    with pytest.raises(SystemExit):
+        flow.dispatcher.followups.park(ticket)
+    flow.actions.crash_after_create = False
+    flow.dispatcher.followups.park(ticket)
+
+    assert flow.actions.issue_comments == {}
+    [created] = [number for number in flow.actions.issues if number != BACKLOG_ISSUE]
+    assert flow.actions.issues[created][2] == (BACKLOG,)
+    assert flow.actions.creates == 1
+    assert tuple(flow.row()) == (SOURCE, 1, 0, "commented")
+
+
+def test_a_retry_before_the_backlog_comment_was_added_moves_to_the_newer_backlog_issue(tmp_path: Path) -> None:
+    flow = Flow(tmp_path, **FOLLOWUP_SOURCE)
+    seed_backlog_issue(flow)
+    ticket = flow.ticket()
+    flow.record(ticket)
+    flow.actions.fail_before_addition = True
+    flow.dispatcher.followups.park(ticket)
+
+    flow.actions.closed.add(BACKLOG_ISSUE)
+    seed_backlog_issue(flow, number=360)
+    flow.dispatcher.followups.park(ticket)
+
+    assert flow.actions.creates == 0
+    assert list(flow.actions.issue_comments) == [360]
+
+
+def test_a_retry_before_the_backlog_comment_was_added_still_joins_an_open_issue(tmp_path: Path) -> None:
+    flow = Flow(tmp_path, **FOLLOWUP_SOURCE)
+    seed_backlog_issue(flow)
+    ticket = flow.ticket()
+    flow.record(ticket)
+    flow.actions.fail_before_addition = True
+
+    for _ in range(3):
+        flow.dispatcher.followups.park(ticket)
+
+    assert (flow.actions.creates, flow.actions.additions) == (0, 1)
+    assert list(flow.actions.issue_comments) == [BACKLOG_ISSUE]
+
+
+def test_a_limit_set_between_rounds_keeps_the_earlier_filing_out_of_the_backlog_done_wake(tmp_path: Path) -> None:
+    flow = Flow(tmp_path, limit=None, **FOLLOWUP_SOURCE)
+    flow.record(flow.ticket())
+    flow.dispatcher.followups.park(flow.ticket())
+
+    flow.limit = 1
+    detail = park_with_done_wake(flow, flow.ticket(later=True))
+
+    assert [labels for _title, _body, labels in flow.actions.issues.values()] == [(), (BACKLOG,)]
+    assert detail == {"outcome": "merged"}
+
+
+def test_a_verdict_without_follow_ups_after_a_backlog_filing_wakes_without_the_earlier_issue(tmp_path: Path) -> None:
+    flow = Flow(tmp_path, limit=None, **FOLLOWUP_SOURCE)
+    flow.record(flow.ticket())
+    flow.dispatcher.followups.park(flow.ticket())
+    flow.limit = 1
+    later = flow.ticket(later=True)
+    flow.record(later)
+    flow.dispatcher.followups.park(later)
+
+    approve = replace(verdict_ticket("APPROVE", 6, (), verdict_id="clean"), factory=later.factory)
+    detail = park_with_done_wake(flow, replace(approve, source_issue=later.source_issue))
+
+    assert detail == {"outcome": "merged"}
+
+
+def test_a_held_backlog_done_wake_stays_unnamed_after_a_later_round_within_the_limit(tmp_path: Path) -> None:
+    flow = Flow(tmp_path, **FOLLOWUP_SOURCE)
+    capped = flow.ticket()
+    flow.record(capped)
+    flow.dispatcher.followups.hold_done_wake(capped, capped.comments[0], {"outcome": "merged"})
+    later = replace(flow.ticket(later=True), source_issue=f"#{ORIGINAL}")
+    flow.record(later, 5)
+
+    flow.dispatcher.followups.park(later)
+
+    assert [labels for _title, _body, labels in flow.actions.issues.values()] == [(BACKLOG,), ()]
+    [wake] = [job for job in FakeBot(flow.queue, "grok").drain() if job.request.action == "done"]
+    assert "followup_issue" not in json.loads(str(wake.request.detail))
+
+
+def test_a_limit_past_sqlite_integers_drains_a_ticket_without_filings(tmp_path: Path) -> None:
+    flow = Flow(tmp_path, limit=2**63)
+
+    flow.dispatcher.followups.park(flow.ticket())
+
+    assert flow.actions.issues == {}
 
 
 def test_a_chain_of_follow_ups_leaves_one_promotable_issue(tmp_path: Path) -> None:
