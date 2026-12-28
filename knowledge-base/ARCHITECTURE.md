@@ -59,6 +59,12 @@ own CI must be queued, running or green at the exact pushed head. Without
 The `pre-ready-deferred` event records the reason without a command or a pass.
 A waiting check retries locally unless CI proves the head green
 ([box, remote and retry tests](../tests/test_pre_ready_ci.py)).
+The dispatcher neither carries the approval nor ships such a head until a fresh
+read shows its CI green. Failed CI queues the usual CI fix. If CI cannot decide
+(nothing reported after 30 minutes, cancelled, skipped, unread or not run on this
+base), or the dispatcher's own check finds no clean merge, it records
+`pre-ready-unavailable` once and the waiter runs the check locally
+([dispatcher tests](../tests/test_update_pre_ready_deferral.py)).
 
 When one outcome spans several parts, the [planner](../lib/brief/plan.py) assigns
 the full pass test to the integrating part, which depends on every prerequisite.

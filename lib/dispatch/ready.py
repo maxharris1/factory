@@ -109,10 +109,9 @@ from lib.dispatch.types import (
 )
 from lib.factory_md import padded_estimate
 from lib.handoff import HandoffError, parse_comment
-from lib.pre_ready import planned
+from lib.pre_ready import HeadCheck, planned
 from lib.queue import (
     CHECK_MISSES_TO_TELL,
-    CHECK_PASSED_EVENTS,
     CHECK_RETRY_DELAYS,
     JobRequest,
     _columns,
@@ -127,6 +126,7 @@ from lib.update_check import RebaseScope, RetargetDelta, UpdateScope
 
 if TYPE_CHECKING:
     from lib.evidence.ci import CIEvidence
+    from lib.pre_ready_ci import DeferredCI
 
 _CI_RED_READY = frozenset({"queued-ci-fix", "ci-red-in-flight"})
 _RERUN_STATES = (None, "building", "fixing", "review")
@@ -565,44 +565,22 @@ class ReadyMixin:
         """#1464: the first planned check that ran for this ready at its head and never
         passed there. A pass is never undone by a later event, and while the check could
         not run here, a pass of the same command at the same head for another
-        ready counts too."""
-        checks = planned(ticket.factory, ticket.pr_base)
-        if not checks:
-            return None
-        prefix = f"handoff {comment_id}:"
-        with self._connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT event, detail, recorded_at FROM job_events
-                WHERE repo = ? AND ticket_id = ? AND (substr(detail, 1, ?) = ? OR event IN (?, ?))
-                ORDER BY id
-                """,
-                (ticket.repo.lower(), ticket.ticket_id, len(prefix), prefix, *CHECK_PASSED_EVENTS),
-            ).fetchall()
-        # A refused hand-off names no head; every other result names the one it is for.
-        here = [
-            row for row in rows
-            if str(row["detail"]).startswith(prefix)
-            and check_head(row["detail"]) in (None, head)
-        ]
-        for check in checks:
-            known = (
-                check.passed_event, check.failed_event, check.unavailable_event, check.retry_event
-            )
-            tries = [row for row in here if row["event"] in known]
+        ready counts too. A check left to CI holds here only once CI cannot decide it."""
+        for check in planned(ticket.factory, ticket.pr_base):
+            tries = self._unproven_tries(ticket, check, comment_id, head)
             results = [row for row in tries if row["event"] != check.retry_event]
-            if not results or any(row["event"] == check.passed_event for row in results):
+            if not results:
                 continue
             last = results[-1]
-            if last["event"] != check.unavailable_event:
+            if last["event"] == check.failed_event:
                 reason = str(last["detail"]).split(": ", 2)[-1]
                 return HeadCheckHold(check.name, reason, 0, None, float(last["recorded_at"]))
-            proof = passed_detail("", head, check.spec.command).removeprefix("handoff : ")
-            if any(
-                row["event"] == check.passed_event and str(row["detail"]).split(": ", 2)[1] == proof
-                for row in rows
-            ):
-                continue
+            if last["event"] == check.deferred_event:
+                if self._deferred_pre_ready(ticket, comment_id, head) != "fallback":
+                    continue
+                reason = f"GitHub CI cannot decide {check.name} at this head"
+                self._ask_deferred_pre_ready(ticket, comment_id, head, reason)
+                return HeadCheckHold(check.name, reason, 1, HEAD_CHECK_WAITS[check.name])
             misses = check_misses(
                 [(str(row["event"]), float(row["recorded_at"])) for row in tries],
                 check.unavailable_event, check.retry_event, self.queue.now(),
@@ -613,6 +591,78 @@ class ReadyMixin:
             )
             return HeadCheckHold(check.name, reason, misses, HEAD_CHECK_WAITS[check.name])
         return None
+
+    def _unproven_tries(
+        self, ticket: TrackedTicket, check: HeadCheck, comment_id: str, head: str
+    ) -> list[sqlite3.Row]:
+        """The check's events for this ready at head, oldest first; none once it passed.
+        A failure stands even if the same command passed at head for another ready."""
+        prefix = f"handoff {comment_id}:"
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT event, detail, recorded_at FROM job_events
+                WHERE repo = ? AND ticket_id = ? AND (substr(detail, 1, ?) = ? OR event = ?)
+                ORDER BY id
+                """,
+                (ticket.repo.lower(), ticket.ticket_id, len(prefix), prefix, check.passed_event),
+            ).fetchall()
+        known = (
+            check.passed_event, check.failed_event, check.unavailable_event, check.retry_event,
+            check.deferred_event,
+        )
+        # A refused hand-off names no head; every other result names the one it is for.
+        tries = [
+            row for row in rows
+            if row["event"] in known
+            and str(row["detail"]).startswith(prefix)
+            and check_head(row["detail"]) in (None, head)
+        ]
+        results = [row["event"] for row in tries if row["event"] != check.retry_event]
+        if not results or check.passed_event in results:
+            return []
+        if results[-1] == check.failed_event:
+            return tries
+        proof = passed_detail("", head, check.spec.command).removeprefix("handoff : ")
+        proven = any(
+            row["event"] == check.passed_event and str(row["detail"]).split(": ", 2)[1] == proof
+            for row in rows
+        )
+        return [] if proven else tries
+
+    def _deferred_pre_ready(
+        self, ticket: TrackedTicket, comment_id: str, head: str
+    ) -> DeferredCI | None:
+        """What CI at head says of the review.pre_ready this ready left to it, None
+        when the ready's newest result is no deferral or the check passed there.
+        Only a fresh read says which checks are the PR's own; without one CI is pending."""
+        from lib.pre_ready_ci import deferred_ci_state
+
+        check = next(
+            (item for item in planned(ticket.factory, ticket.pr_base) if item.deferred_event is not None),
+            None,
+        )
+        if check is None:
+            return None
+        results = [
+            row for row in self._unproven_tries(ticket, check, comment_id, head)
+            if row["event"] != check.retry_event
+        ]
+        if not results or results[-1]["event"] != check.deferred_event:
+            return None
+        if not check.ci_base:
+            return "fallback"
+        fresh = self._fresh_reads.get((ticket.repo.lower(), ticket.ticket_id))
+        if fresh is None:
+            try:
+                fresh = self._fresh_ticket(ticket)
+            except Exception:
+                return "pending"
+        ci = None if fresh is None else fresh.ci.get(head)
+        if ci is None:
+            return "pending"
+        waited = self.queue.now() - float(results[-1]["recorded_at"])
+        return deferred_ci_state(ci, check.required_ci, waited=max(0.0, waited))
 
     def _ask_unrun_gate(
         self, ticket: TrackedTicket, comment_id: str, head: str
@@ -654,7 +704,7 @@ class ReadyMixin:
             return False
         hold = self._head_check_hold(ticket, ready.id, head)
         if hold is None:
-            return False
+            return self._deferred_pre_ready(ticket, ready.id, head) in ("pending", "failed")
         outcome = self._handled_outcome(ticket, ready.id)
         if outcome is None:
             return True

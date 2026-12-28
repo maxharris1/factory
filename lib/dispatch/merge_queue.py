@@ -17,6 +17,7 @@ from lib.dispatch.constants import (
     BASE_UNREAD_SECONDS,
     BASE_UPDATE_GRACE_SECONDS,
     CI_BEHIND_BASE_WORKFLOW,
+    PRE_READY_WAITING,
     STALE_UPDATES_TO_STOP,
     TERMINAL_STATES,
     UPDATE_CI_WAIT_REASON,
@@ -412,12 +413,18 @@ class MergeQueueMixin:
         hold = self._head_check_hold(fresh, comment.id, head)
         if hold is not None:
             return (False, hold.waiting) if hold.waiting is not None else None
+        deferred = self._deferred_pre_ready(fresh, comment.id, head)
         ci = fresh.ci.get(head)
-        if ci is None or ci.status == "pending":
+        if ci is None or ci.status == "pending" or deferred == "pending":
             return False, "ci-pending"
         if approved is None or not ci.clears:
             return None
         verdict = self._classify_update(fresh, str(approved), head)
+        if deferred is not None and not verdict.clean:
+            self._ask_deferred_pre_ready(
+                fresh, comment.id, head, f"the update is no clean merge: {verdict.reason}"
+            )
+            return False, PRE_READY_WAITING
         if not verdict.trivial:
             if self.log is not None:
                 self.log(
