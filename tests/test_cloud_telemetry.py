@@ -114,6 +114,7 @@ def test_parse_batch_refusals():
     dict(v=True), dict(v=2), dict(attempt=2.0), dict(batch=False), dict(batch=0),
     dict(first_seq=True), dict(last_seq=-1), dict(final=0), dict(model=""), dict(model="x" * 129),
     dict(dropped=True), dict(dropped=-1), dict(harness=[]), dict(source={}), dict(source="unknown"),
+    dict(turns=True), dict(turns=-1), dict(turns=1.5), dict(turns=1_000_001), dict(turns=None),
 ])
 def test_invalid_header_types_and_bounds(changes):
     assert isinstance(parse(batch(**changes)), cloud.BatchRefusal)
@@ -277,6 +278,12 @@ class Sandbox:
         os.utime(path, (self.clock, self.clock))
         return path
 
+    def child(self, task, call, *records):
+        folder = self.sessions / "one" / "subagents"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"agent-{task}.meta.json").write_text(json.dumps({"toolUseId": call}))
+        return self.write(*records, session=f"one/subagents/agent-{task}")
+
     def command(self, name, **env):
         clean = {key: value for key, value in os.environ.items() if key != "ORCH_TELEMETRY"}
         done = subprocess.run([sys.executable, "-I", collect.__file__, name, "--config", str(self.config)],
@@ -361,6 +368,9 @@ def tool_result(ident, content, **more):
 
 
 def test_collector_claude_normalization(sandbox, s3):
+    for duration in (True, -1, 1.5, "515"):
+        assert "thinking_duration_ms" not in collect.normalize_claude_record(
+            said("hello") | {"thinkingDurationMs": duration}, str)
     todos = [{"content": "Ship", "activeForm": "Shipping", "status": "in_progress", "id": "private"}]
     long_output = "h" * 9000 + "private" + "t" * 20000 + "\n2 passed in 1s"
     private = [
@@ -503,6 +513,77 @@ def test_collector_claude_subagents_and_task_notifications(sandbox, s3):
     assert (summary.tokens_in, summary.tokens_out) == (4 * (5 + 7 + 11), 4 * 13)
 
 
+def timed(second, record):
+    return record | {"timestamp": f"2026-12-27T12:00:{second:02d}.000Z"}
+
+
+def test_collector_claude_merges_session_files_by_record_time(sandbox, s3):
+    def line(n):
+        return timed(n, said(str(n))) | {"padding": "x" * 500}
+
+    sandbox.write(said("main"), line(1), line(5), timed(2, said("late")), said("bad") | {"timestamp": "?"})
+    sandbox.child("a1", "t1", said("child"), line(2), line(3), line(4), line(5), line(6))
+    sandbox.child("a2", "t2", timed(3, said("tie")))
+    s3.lose_reply = 1
+    assert not sandbox.collector(max_bytes=1630).pump()
+    assert sandbox.collector(max_bytes=1630).pump()
+    assert s3.posts[0] == s3.posts[1]
+    batches = s3.batches()[1:]
+    expected = ["main", "child", "1", "2", "3", "tie", "4", "5", "late", "bad", "5", "6"]
+    assert texts(batches) == expected
+    assert [event.seq for item in batches for event in item.events] == list(range(1, len(expected) + 1))
+    assert not any(item.header.final for item in batches)
+    assert len(batches) > 1 and all(len(raw) <= 1630 for _, raw in s3.posts)
+    sandbox.write(timed(3, said("behind")))
+    sandbox.child("a1", "t1", timed(2, said("later")))
+    assert sandbox.collector().pump(final=True)
+    assert texts(s3.batches()[-1:]) == ["behind", "later"]
+    assert s3.batches()[-1].header.final
+
+
+@pytest.mark.parametrize("counters", [False, True])
+def test_collector_claude_ends_subagents_from_their_final_reply(host, sandbox, s3, counters):
+    def reply(n, ident, text):
+        record = said(text, ident)
+        record["message"].update(stop_reason="end_turn", usage=USAGE)
+        return timed(n, record)
+
+    launch = timed(1, {"type": "assistant", "thinkingDurationMs": 515, "message": {
+        "id": "launch", "content": [{"type": "thinking", "thinking": "working"},
+                                    tool_use("t1", "Agent", run_in_background=True),
+                                    tool_use("t2", "Task", run_in_background=False)]}})
+    sandbox.write(launch, timed(5, notification(("task-id", "a1"), ("status", "completed"))))
+    sandbox.child("a1", "t1", reply(3, "bg", "visible"))
+    sandbox.child("a2", "t2", reply(2, "fg", "private one"), reply(4, "fg", "private two"))
+    assert sandbox.collector(counters_only=counters, max_bytes=1630).pump()
+    sandbox.write(timed(6, notification(("task-id", "a2"), ("status", "completed"))),
+                  timed(7, notification(("task-id", "other"), ("status", "stopped"))))
+    sandbox.child("a2", "t2", reply(8, "fg", "private three"))
+    assert sandbox.collector(counters_only=counters).pump()
+
+    events = sent(s3.batches())
+    thinking, first, background, ended, second, foreground_end, stopped, third = events
+    assert thinking["thinking_duration_ms"] == 515
+    assert background["message"]["content"] == [{"type": "text", "text": "" if counters else "visible"}]
+    assert first == second == third == {"type": "assistant", "parent_tool_use_id": "t2",
+                                       "message": {"id": "fg", "content": [], "usage": USAGE}}
+    assert ended == {"type": "system", "subtype": "task_notification", "task_id": "a1",
+                     "tool_use_id": "t1", "status": "completed"}
+    assert foreground_end == ended | {"task_id": "a2", "tool_use_id": "t2"}
+    assert (stopped["task_id"], stopped["status"]) == ("other", "stopped")
+    for _, raw in s3.posts:
+        assert b"private" not in raw
+        if counters:
+            assert b"working" not in raw and b"visible" not in raw
+
+    storage = MemoryStorage()
+    storage.objects = {form["key"]: raw for form, raw in s3.posts}
+    assert host.started(storage).finish(0)
+    assert [r["duration_ms"] for r in host.records() if r["kind"] == "thinking"] == [515]
+    assert [agent["status"] for agent in json.loads(host.row()["subagents"])] == ["finished", "finished"]
+    assert host.row()["tokens_out"] == 2 * USAGE["output_tokens"]
+
+
 def test_collector_claude_final_flush_ends_with_a_subagent(sandbox, s3):
     sandbox.write(said("main"))
     folder = sandbox.sessions / "one" / "subagents"
@@ -511,7 +592,7 @@ def test_collector_claude_final_flush_ends_with_a_subagent(sandbox, s3):
         (folder / f"agent-{name}.jsonl").write_text(json.dumps(said(name)) + "\n")
     (folder / "agent-a1.meta.json").write_text(json.dumps({"toolUseId": "t1"}))
     sandbox.command("stop")
-    assert [(texts([item]), item.header.final) for item in s3.batches()] == [(["main"], False), (["a1"], True)]
+    assert [(texts([item]), item.header.final) for item in s3.batches()] == [(["main", "a1"], True)]
 
 
 def test_collector_resume_rotation_no_feedback(sandbox, s3):
@@ -867,6 +948,24 @@ def test_follower_sets_model_from_header(host):
         assert follower._session.summary.model == expected
     assert follower.finish(0)
     assert host.row()["events"] == 4
+
+
+def test_follower_takes_turns_from_the_batch_header(host, sandbox, s3):
+    prompt = {"type": "user", "message": {"content": "private prompt"}}
+    result = {"type": "user", "message": {"content": [tool_result("t1", "ok"), tool_result("t2", "ok")]}}
+    sandbox.write(prompt | {"turnPosition": {"turnIndex": 1}}, said("first"), result, prompt, result, result)
+    sandbox.child("a1", "t1", result)
+    assert sandbox.collector(max_bytes=1460).pump()
+    assert s3.batches()[-1].header.turns == 4
+    assert len(s3.posts) > 1 and not any(b"private" in raw for _, raw in s3.posts)
+    storage = MemoryStorage()
+    storage.objects = {form["key"]: raw for form, raw in s3.posts}
+    follower = host.started(storage)
+    assert follower.poll_once() == 5
+    assert host.row()["turns"] == 1
+    storage.put(6, said("last", "msg_2"), turns=2)
+    assert follower.finish(0)
+    assert host.row()["turns"] == 4
 
 
 def test_follower_background_poll_streams_without_a_worker_tick(host):
