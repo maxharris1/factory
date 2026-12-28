@@ -288,21 +288,6 @@ def store_recovered_filings(
     )
 
 
-def _split_limit_reason(parent_of: Callable[[int], int | None], issue: int, limit: int) -> str | None:
-    seen = {issue}
-    for _ in range(limit):
-        parent = parent_of(issue)
-        if parent is None:
-            return None
-        if parent in seen:
-            return f"this ticket's split ancestry is a cycle through #{parent}, which counts as over split.max_depth"
-        seen.add(parent)
-        issue = parent
-    if limit == 0:
-        return "split.max_depth is 0, which turns automatic splitting off"
-    return f"this ticket is already at split depth {limit} and split.max_depth is {limit}"
-
-
 def pending_split_plans(connection: sqlite3.Connection, repo: str) -> frozenset[str]:
     """Plan comment ids of repo's auto-splits that have not finished filing."""
     tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -1803,18 +1788,18 @@ class PlanCoordinator:
         limit = ticket.factory.split_max_depth
         if limit is None:
             return None
-        actions = self.port._review_actions(ticket)
+        if limit == 0:
+            return "split.max_depth is 0, which turns automatic splitting off"
+        read_issue = self.port._review_actions(ticket).read_followup_issue
         trusted = trusted_github_logins(self.port.trusted_logins, self.port.wake_routes, ticket.repo)
-
-        def parent_of(issue: int) -> int | None:
-            with self.connect() as connection:
-                recorded = _recorded_split(connection, ticket.repo, issue)
-            if recorded is not None:
-                return recorded.parent_issue
-            source = actions.read_followup_issue(ticket.repo, issue)
-            return split_parent(source.body) if (source.author or "").lower() in trusted else None
-
-        return _split_limit_reason(parent_of, int(_split_issue_number(ticket)), limit)
+        with self.connect() as connection:
+            ancestry = read_ancestry(connection, ticket.repo, int(_split_issue_number(ticket)), read_issue, trusted)
+        depth = ancestry.depths.split_depth
+        if depth >= CYCLE_DEPTH:
+            return "this ticket's ancestry is a cycle, which counts as over split.max_depth"
+        if depth >= limit:
+            return f"this ticket is already at split depth {depth} and split.max_depth is {limit}"
+        return None
 
     def _comment_split_limit(
         self, ticket: TrackedTicket, comment_id: str, reason: str, filed: tuple[int, ...] = ()

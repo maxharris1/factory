@@ -88,8 +88,11 @@ child's issue number and its parent issue and PR in `split_lineage`.
 `read_split_ancestors` follows these records within one
 repository, nearest parent first. Editing the child's `Split from` text cannot
 change its ancestry ([replay tests](../tests/test_dispatch_split.py)).
-With `split.max_depth` set, a ticket's split depth counts these records, and a trusted
-login's `Split from` line where an issue has none. A ticket at the limit, or in a cycle,
+With `split.max_depth` above 0, a ticket's split depth counts these records, and a trusted
+login's `Split from` line where an issue has none. The count uses the same walk as
+follow-up depth below, so it goes on through a follow-up to the splits above it, and a
+split does not reset the follow-up count either
+([mixed chains](../tests/test_depth_chains.py)). A ticket at the limit, or in a cycle,
 files no children. Its PR stays open and waits for a decision. Before a pending split is
 parked, any part it already filed gets its lineage row, so its conflicts still hold
 ([depth tests](../tests/test_split_depth.py)).
@@ -128,7 +131,7 @@ is edited. Depths stored for the PR's own number are replaced once the source is
 known. The drain and the feeder also save the depths they find for the other rows of the
 same PR and for each PR whose rows they walk through, where those lack them. If an issue read
 fails, no depth is stored, and the filing and the PR's done wake wait for a later poll.
-With the key unset, no issue is read for depth and none is stored. When the stored
+With the key unset, no issue is read for follow-up depth and no depth is stored. When the stored
 follow-up depth is at the limit or over it, the drain adds the findings to the
 repository's newest over-limit issue filed under the backlog label if it is open, still has that label,
 lacks the intake label and is not the PR's own source issue. Otherwise it files a new
