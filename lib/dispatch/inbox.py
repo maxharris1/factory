@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping
 from typing import Protocol, runtime_checkable
 
 from lib.dispatch.errors_text import poll_error_text
-from lib.dispatch.types import IssueComments, ReviewActions, TrackedTicket
+from lib.dispatch.types import ForeignTicketError, IssueComments, ReviewActions, TrackedTicket
 from lib.orch_yml import DriverInbox, Project
 from lib.orchestrator_pull import delete_stopped_stuck_wakes, enqueue_pull_wake
 from lib.pr_title import SOURCES_TABLE
@@ -164,6 +164,14 @@ class InboxCoordinator:
                         continue
                     poster.post_issue_comment(repo, number, row["body"])
                 self._mark_posted(row["job_id"])
+            except ForeignTicketError as exc:
+                # An inbox in a repo that became shared is never posted to again: end the row, so
+                # that it does not keep the later ones waiting. It has no posted_at.
+                with self.connect() as connection:
+                    connection.execute(
+                        "UPDATE driver_inbox SET status = 'posted', last_error = ? WHERE job_id = ?",
+                        (poll_error_text(exc), row["job_id"]),
+                    )
             except Exception as exc:
                 with self.connect() as connection:
                     connection.execute(

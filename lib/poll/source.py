@@ -12,9 +12,10 @@ import subprocess
 import threading
 import time
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Final, Literal, NamedTuple, TypeVar, cast
@@ -27,6 +28,7 @@ from lib.dispatch.types import (
     CIChange,
     CheckRow,
     DraftEvent,
+    ForeignTicketError,
     LinearState,
     LinearStateRead,
     PullReview,
@@ -49,6 +51,7 @@ from lib.factory_md import (
 )
 from lib.feeder import resolve_verify_dir
 from lib.followups import (
+    ISSUE_BODY_LIMIT,
     LinearOpenInventoryConflict,
     LinearOpenInventoryState,
     LinearOpenInventoryStore,
@@ -76,6 +79,7 @@ from lib.hold import FACTORY_MD, ORCH_YML, LabelEvent, glob_matches
 from lib.intake_live import GitHubIntakeClient, assignee_logins
 from lib.linear_webhook import DirtyRow, missed_delivery
 from lib.orch_yml import LINEAR_POLL_SECONDS, OrchConfig, Project, resolve_job_timeout
+from lib.ownership import Marker, foreign_marker, marker_line, markers as body_markers, released_line, with_marker
 from lib.poll.cache import (
     Account,
     BACKOFF_SECONDS,
@@ -168,6 +172,7 @@ from lib.poll.github import (
 from lib.poll.http import HTTPResult, LinearTransport, post_json
 from lib.poll.linear import (
     DirtyQueue,
+    LINEAR_ASSIGNEE_QUERY,
     LINEAR_CLOSED_AT,
     LINEAR_COMMENTS_MAX_PAGES,
     LINEAR_COMMENTS_QUERY,
@@ -232,6 +237,7 @@ from lib.poll.risk import (
 from lib.pr_title import SOURCE, github_source
 from lib.project_rules import FactoryRead
 from lib.update_check import own_files
+from lib.write_gate import WriteGate, WriteScope
 
 
 _Item = TypeVar("_Item")
@@ -497,7 +503,9 @@ class LivePollSource:
         self._version_faults: dict[str, str | None] = {}
         self._ticket_cache: dict[tuple[str, str, str], TrackedTicket] = {}
         self.cycle_clock: CycleClock | None = None
-        self._write_ticket: str | None = None
+        # Per thread: a read worker starts with none, so a write there is refused.
+        self._write_scope: ContextVar[WriteScope | None] = ContextVar("write_scope", default=None)
+        self._unmarked: set[tuple[str, int]] = set()  # pull requests too long for a marker
         self._head_reads: dict[tuple[str, str, str], tuple[tuple[str, str, str], Any]] = {}
         self._head_read_last_used: dict[tuple[str, str, str], float] = {}
         self._linear_issue_cache: dict[str, dict[str, Any] | None] = {}
@@ -545,6 +553,8 @@ class LivePollSource:
         # The repos of one cycle are read in parallel, so it may be called
         # from several threads. None drops nothing.
         self.owned: Callable[[str, str], bool] | None = None
+        # Every write asks it first. None checks nothing.
+        self.write_gate: WriteGate | None = None
         self._issue_assignees: dict[str, dict[str, tuple[str, ...]]] = {}
         # Linear webhook mode (orch.yml linear_webhook). With no webhook
         # configured none of this is read and every cycle is as before.
@@ -582,6 +592,7 @@ class LivePollSource:
             timeout_seconds=gh_call_timeout_seconds,
             cleared_variables=cleared,
         )
+        self.github.issue_takers = config.issue_takers
         self.gh = self.github.gh
         self._read_prefix: tuple[str, ...] = self.gh
         bot = config.poller_reads_app
@@ -676,27 +687,131 @@ class LivePollSource:
                     cleared_variables=cleared,
                 )
             action.warning_sink = self.warn
+            action.issue_takers = self.github.issue_takers
+            if project.shared_repo:
+                action.check_owner = self._check_owner
             actions[project.repo.lower()] = self._ticket_scoped(action)
         return actions
 
     def _ticket_scoped(self, actions: ReviewActions) -> ReviewActions:
         for name in _REVIEW_ACTIONS:
-            setattr(actions, name, self._in_ticket(getattr(actions, name)))
+            setattr(actions, name, self._in_ticket(name, getattr(actions, name)))
         return actions
 
-    def _in_ticket(self, method: Callable[..., Any]) -> Callable[..., Any]:
+    def _check_owner(self, repo: str, body: object) -> None:
+        """The pull request as just read, right before it is merged, closed or handed off."""
+        slug = self.config.factory_owner
+        if self.write_gate is not None and slug is not None and isinstance(body, str):
+            if (reason := foreign_marker(body, slug)) is not None:
+                raise ForeignTicketError(f"not written to {repo}: {reason}")
+
+    def _in_ticket(self, name: str, method: Callable[..., Any]) -> Callable[..., Any]:
         def call(ticket: TrackedTicket, *args: Any, **kwargs: Any) -> Any:
             fault = self._version_faults.get(ticket.repo.lower())
             if fault is not None:
                 raise FactoryVersionError(f"{ticket.repo} factory.md: {fault}")
-            outer = self._write_ticket
-            self._write_ticket = f"{ticket.repo.lower()}#{ticket.ticket_id}"
-            try:
+            scope = WriteScope(
+                ticket.repo, ticket.ticket_id, body=ticket.pr_body,
+                # Its caller checks that the follow-up issue is still this Factory's.
+                ours=name == "comment_on_issue_once",
+                onto=kwargs["branch"] if name == "fast_forward" else None,
+            )
+            with self._scoped(scope):
                 return method(ticket, *args, **kwargs)
-            finally:
-                self._write_ticket = outer
 
         return call
+
+    @contextmanager
+    def write_scope(
+        self, repo: str, ticket_id: str | None = None, *, issue: str | None = None,
+        letting_go: bool = False, ours: bool = False, body: str | None = None,
+    ) -> Iterator[None]:
+        """What the writes inside it are for (lib/write_gate.py)."""
+        with self._scoped(WriteScope(repo, ticket_id, issue, letting_go, ours, body)):
+            yield
+
+    @contextmanager
+    def _scoped(self, scope: WriteScope) -> Iterator[None]:
+        token = self._write_scope.set(scope)
+        try:
+            yield
+        finally:
+            self._write_scope.reset(token)
+
+    def pull_owner_facts(self, repo: str, number: int) -> tuple[str, str]:
+        """(author login, body), read now."""
+        pull = _json_object(self._gh_call(f"repos/{repo}/pulls/{number}", fresh=True), "GitHub pull request")
+        body = pull.get("body")
+        if body is not None and not isinstance(body, str):
+            raise PollSourceError("pull request body is not readable")
+        author = _object(pull.get("user"), "pull request author").get("login")
+        if not isinstance(author, str) or not author:
+            raise PollSourceError("pull request author is not readable")
+        return author, body or ""
+
+    def let_go(self, repo: str, number: int, slug: str, comment: str, marker: str) -> None:
+        """Say goodbye on the pull request, then mark it as nobody's. A repeat writes nothing,
+        and nor does one that another Factory has taken since."""
+        if self._taken(self.pull_owner_facts(repo, number)[1], slug):
+            return
+        with self.write_scope(repo, issue=str(number), letting_go=True):
+            self.github.post_issue_comment_once(repo, number, comment, marker)
+            # Read again: it may have been edited or taken while the comments were read.
+            _, body = self.pull_owner_facts(repo, number)
+            if not self._taken(body, slug) and body_markers(body) != body_markers(released_line(slug)):
+                self._set_marker(repo, number, body, released_line(slug))
+
+    @staticmethod
+    def _taken(body: str, slug: str) -> bool:
+        return foreign_marker(body, slug) is not None and body_markers(body) != body_markers(released_line(slug))
+
+    def _set_marker(self, repo: str, number: int, body: str, line: str) -> None:
+        marked = with_marker(body, line)
+        if len(marked) <= ISSUE_BODY_LIMIT:
+            self.github.set_pull_body(repo, number, marked)
+        elif (repo.lower(), number) not in self._unmarked:
+            self._unmarked.add((repo.lower(), number))
+            self.warn(f"{repo}#{number} is too long for a factory-owner marker; shorten its description")
+
+    def mark_owner(
+        self, repo: str, number: int, slug: str, *, replacing: Collection[Marker] = ()
+    ) -> None:
+        """slug's marker as the pull request's only one. Another marker there is refused,
+        except those in `replacing`, which the caller has read and decided about."""
+        _, body = self.pull_owner_facts(repo, number)
+        found = body_markers(body)
+        if not found <= {Marker(slug), *replacing}:
+            raise ForeignTicketError(f"{repo}#{number} not marked: {foreign_marker(body, slug)}")
+        if found == {Marker(slug)}:
+            return
+        with self.write_scope(repo, issue=str(number)):
+            self._set_marker(repo, number, body, marker_line(slug))
+
+    def ticket_assignees(self, repo: str, issue: str, linear_id: str | None) -> tuple[str, ...] | None:
+        """Whom the source issue is assigned to now: Linear user ids or GitHub logins. None is
+        unreadable."""
+        if issue.startswith("pr:"):
+            return None
+        number = issue.removeprefix("#")
+        try:
+            if number.isdigit():
+                with self._state_lock:
+                    listed = self._issue_assignees.get(repo.lower(), {}).get(f"#{number}")
+                if listed is not None:
+                    return listed
+                answer = self._gh_call(f"repos/{repo}/issues/{number}", fresh=True)
+                return assignee_logins(_json_object(answer, "GitHub issue"))
+            document = self._linear_request(
+                {"query": LINEAR_ASSIGNEE_QUERY, "variables": {"issue": linear_id or issue}}
+            )
+            found = _object(_object(document.get("data"), "Linear data").get("issue"), "Linear issue")
+            if "assignee" not in found:
+                return None
+            if found["assignee"] is None:
+                return ()
+            return (str(_object(found["assignee"], "Linear assignee")["id"]),)
+        except (PollSourceError, KeyError):
+            return None
 
     def begin_cycle(self) -> None:
         self._factory_cache.clear()
@@ -2072,6 +2187,8 @@ class LivePollSource:
             self._defer(budget_reason or f"Linear poll budget deferred {operation}")
 
     def _linear_request(self, document: Mapping[str, object]) -> dict[str, Any]:
+        if self.write_gate is not None:
+            self.write_gate.linear(document, self._write_scope.get())
         self._check_linear_backoff()
         self._check_hangs("linear")
         query = document.get("query")
@@ -3460,6 +3577,8 @@ class LivePollSource:
 
     def _write_runner(self, argv: Sequence[str], timeout: float) -> GhResult:
         call = list(argv)
+        if self.write_gate is not None and not _is_gh_read(call[call.index("gh") + 1 :]):
+            self.write_gate.github(call, self._write_scope.get())
         name = _gh_source(call)
         began = self.clock()
         in_flight = self._next_seq(LOGIN)
@@ -3467,7 +3586,8 @@ class LivePollSource:
             try:
                 result = self.gh_runner(call, timeout)
             except subprocess.TimeoutExpired:
-                name = self._write_ticket or _gh_ticket(call)
+                scope = self._write_scope.get()
+                name = _gh_ticket(call) if scope is None or not (scope.ticket_id or scope.issue) else scope.name
                 raise
             finally:
                 if self.cycle_clock is not None:

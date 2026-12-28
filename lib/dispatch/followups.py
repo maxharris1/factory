@@ -19,12 +19,12 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol, runtime_checkable
 
 from lib.dispatch.helpers import _comment_link
 from lib.dispatch.linear_inventory import SQLiteLinearOpenInventoryStore
-from lib.dispatch.types import Comment, ReviewActions, TrackedTicket
+from lib.dispatch.types import Comment, ForeignTicketError, ReviewActions, TrackedTicket
 from lib.feeder_gates import Ref, github_ref
 from lib.followups import (
     AutoCloseBodyLimitError,
@@ -61,6 +61,7 @@ from lib.followups import (
 from lib.handoff import parse_comment
 from lib.orch_yml import Project
 from lib.queue import SQLiteJobQueue
+from lib.write_gate import WriteScopes
 
 
 @dataclass(frozen=True)
@@ -110,6 +111,9 @@ def _resolve_writer(
 class FollowupsPort(Protocol):
     @property
     def wake_routes(self) -> Mapping[str, Project]: ...
+
+    @property
+    def write_scope(self) -> WriteScopes: ...
 
     def _review_actions(self, ticket: TrackedTicket) -> ReviewActions: ...
 
@@ -391,6 +395,11 @@ class Followups:
         labels = actions.open_issue_labels(ticket, number)
         if labels is None or ticket.intake_label in labels:
             return None
+        takers = self._takers(ticket.repo)
+        if takers is not None and not all(
+            name.lower() in takers for name in actions.read_followup_issue(ticket.repo, number).assignees
+        ):
+            return None  # somebody else has it now
         return number
 
     def _latest_parked_issue(self, ticket: TrackedTicket) -> int | None:
@@ -575,9 +584,8 @@ class Followups:
             own_notice_comment_id=own_notice_comment_id,
         )
 
-    @classmethod
     def _evaluate_candidate_snapshot(
-        cls,
+        self,
         group: FollowupFilingGroup,
         issue: FollowupIssueSnapshot,
         reader: FollowupReadClient,
@@ -588,7 +596,7 @@ class Followups:
         intake_labels: Collection[str] = (),
         factory_logins: Collection[str] = (),
     ) -> FollowupCandidateDecision | FollowupDeferred:
-        checked = cls._evaluate_candidate_with_comments(
+        checked = self._evaluate_candidate_with_comments(
             group,
             issue,
             reader,
@@ -600,8 +608,8 @@ class Followups:
         )
         return checked if isinstance(checked, FollowupDeferred) else checked.decision
 
-    @staticmethod
     def _evaluate_candidate_with_comments(
+        self,
         group: FollowupFilingGroup,
         issue: FollowupIssueSnapshot,
         reader: FollowupReadClient,
@@ -620,6 +628,7 @@ class Followups:
             now=now,
             intake_label=intake_label,
             intake_labels=intake_labels,
+            takers=self._takers(group.repo),
         )
         if blocked is not None:
             return _CandidateCheck(decision=blocked, comments=())
@@ -889,6 +898,10 @@ class Followups:
             detail=f"dependency read failed ({scope_label}): {type(exc).__name__}",
             preserved=preserved,
         )
+
+    def _takers(self, repo: str) -> frozenset[str] | None:
+        project = next((found for name, found in self.port.wake_routes.items() if name.lower() == repo.lower()), None)
+        return project.github_takers if project is not None and project.shared_repo else None
 
     def sweep_schedule(self) -> FollowupSweepSchedule:
         with self.connect() as connection:
@@ -1215,12 +1228,16 @@ class Followups:
                     )
                     continue
                 try:
-                    posted_comment_id = writer.post_issue_comment_once(
-                        group.repo,
-                        group.issue_number,
-                        auto_close_comment(group.repo, group.issue_number),
-                        auto_close_marker(group.repo, group.issue_number),
-                    )
+                    with self.port.write_scope(group.repo, ours=True):
+                        posted_comment_id = writer.post_issue_comment_once(
+                            group.repo,
+                            group.issue_number,
+                            auto_close_comment(group.repo, group.issue_number),
+                            auto_close_marker(group.repo, group.issue_number),
+                        )
+                except ForeignTicketError:
+                    preserved.append(replace(fresh.decision, eligible=False, reason="assigned-elsewhere"))
+                    continue
                 except Exception as exc:
                     record_write_error(group, exc)
                     continue
@@ -1296,6 +1313,7 @@ class Followups:
                 referenced_by_open=selection.referenced_by_open,
                 now=current_time if now is not None else self.queue.now(),
                 intake_labels=resolved_intake_labels,
+                takers=self._takers(group.repo),
             )
             if blocked is not None:
                 if could_be_auto_closed_by_factory(group, confirmed_issue):
@@ -1349,9 +1367,11 @@ class Followups:
                 )
                 continue
             try:
-                writer.close_issue(
-                    group.repo, group.issue_number, None, body=closed_body
-                )
+                with self.port.write_scope(group.repo, ours=True):
+                    writer.close_issue(group.repo, group.issue_number, None, body=closed_body)
+            except ForeignTicketError:
+                preserved.append(replace(fresh.decision, eligible=False, reason="assigned-elsewhere"))
+                continue
             except Exception as exc:
                 record_write_error(group, exc)
                 continue

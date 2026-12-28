@@ -20,6 +20,7 @@ from lib.dispatcher import (
     TicketRef,
     TrackedTicket,
 )
+from lib.dispatch.types import ForeignTicketError
 from lib.factory_md import FactoryConfig
 from lib.hook_t7 import ERROR_LIMIT, T7Hook
 from lib.hook_t8 import ShipRequest, Shipper, T8Hook
@@ -1853,6 +1854,25 @@ def test_r1b1_c_main_already_at_the_head_is_shipped_without_a_second_fast_forwar
     assert actions.states[-2:] == ["merged", "merged"]
     assert FakeBot(queue, "grok").drain() == []
     assert delivery.jobs == []
+
+
+def test_a_ship_refused_before_it_was_sent_can_be_asked_for_again(tmp_path: Path) -> None:
+    actions = FakeReviewActions()
+    delivery = FakeGrokDelivery()
+    actions.fast_forward_error = ForeignTicketError("not written")
+    source = FakeSource(ticket(
+        say("brief-1", BRIEF, "grok-login", 0),
+        approve("verdict-1", HEAD_A, 1),
+        say("ok-1", OK.format(head=HEAD_A), "tracy-login", 2),
+    ))
+    dispatcher, queue, _shipper = wired(tmp_path, actions, source, grok_delivery=delivery)
+    in_review(queue, HEAD_A)
+
+    dispatcher.poll_once(source)
+    assert "ok-1" not in outcomes(queue) and delivery.jobs == []
+    actions.fast_forward_error = None
+    dispatcher.poll_once(source)
+    assert outcomes(queue)["ok-1"] == "shipped"
 
 
 def test_review_shipper_raises_on_merge_error_and_never_retries(

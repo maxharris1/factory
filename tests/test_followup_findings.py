@@ -5,6 +5,7 @@ import json
 import re
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -15,6 +16,7 @@ from lib.dispatcher import CIResult, Dispatcher, TrackedTicket
 from lib.factory_md import load_factory_md, parse_factory_context, parse_factory_md
 from lib.feeder import parse_intake
 from lib.feeder_gates import GateLines, Holds, github_ref, parse_gate_lines
+from lib.orch_yml import Intake, Project
 from lib.followups import (
     SPLIT_LIMIT,
     SplitPart,
@@ -570,6 +572,20 @@ def test_a_later_round_adds_its_follow_ups_to_the_parked_issue(tmp_path: Path) -
         (VERDICT_ID, 4, "commented", 300),
         (LATER_ID, 5, "commented", 300),
     ]
+
+
+@pytest.mark.parametrize(("assignees", "issues"), [(("Alice",), [300]), (("alice", "bob"), [300, 301])])
+def test_a_parked_issue_that_someone_else_has_gets_no_more_follow_ups(
+    tmp_path: Path, assignees: tuple[str, ...], issues: list[int]
+) -> None:
+    actions = FollowupActions()
+    actions.read_followup_issue = lambda repo, number: SimpleNamespace(assignees=assignees)
+    dispatcher, _queue, later = two_rounds(tmp_path, actions)
+    dispatcher.followups.port.wake_routes = {
+        "owner/repo": Project("owner/repo", shared_repo=True, intake=Intake(github_assignees=frozenset({"alice"}))),
+    }
+    dispatcher.followups.park(later)
+    assert list(actions.issues) == issues and actions.additions == (len(issues) == 1)
 
 
 def test_a_crash_after_each_write_of_an_addition_never_writes_twice(tmp_path: Path) -> None:

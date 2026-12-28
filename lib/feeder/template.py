@@ -477,6 +477,7 @@ class IssueRecord:
     reason: str | None
     body: str
     author: str | None = None
+    assignees: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

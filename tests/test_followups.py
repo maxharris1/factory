@@ -41,6 +41,7 @@ from lib.followups import (
     auto_close_marker,
     can_fit_auto_close_body_marker,
     evaluate_followup_eligibility,
+    evaluate_followup_issue_guards,
     followup_addition,
     followup_issue,
     has_auto_close_body_marker,
@@ -56,6 +57,7 @@ from lib.github_actions import GH, GhResult, GitHubAdapterError, GitHubReviewAct
 from lib.orch_yml import Intake, Project, load_orch_yml
 from lib.poll_source import HTTPResult, LivePollSource, PollSourceError
 from lib.queue import SQLiteJobQueue
+from lib.write_gate import no_scope
 from tests import regenerate_brief_snapshots as snapshots
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -235,6 +237,7 @@ def _followup_payload(
 
 class _StubPort:
     def __init__(self, projects: Sequence[Project] = ()) -> None:
+        self.write_scope = no_scope
         self.wake_routes = {project.repo.lower(): project for project in projects}
 
     def _review_actions(self, ticket: object) -> object:
@@ -6506,3 +6509,23 @@ def test_f16_near_limit_fresh_notice_never_posts_misleading_notice_and_preserves
     assert m_state["state"] == "open"
     assert m_state["body"] == mid_grown_body
     assert _filing_statuses(m_db) == [("46", "1005", 304, "commented")]
+
+
+@pytest.mark.parametrize(
+    ("assignees", "takers", "reason"),
+    [
+        (("bob",), frozenset({"alice"}), "assigned-elsewhere"),
+        (("alice", "bob"), frozenset({"alice"}), "assigned-elsewhere"),
+        (("Alice",), frozenset({"alice"}), None),
+        ((), frozenset({"alice"}), None),
+        (("bob",), None, None),
+    ],
+)
+def test_a_follow_up_given_to_someone_elses_factory_is_left_open(assignees, takers, reason) -> None:
+    title, body, _ = _followup_payload(pr=42, round_number=4, comment_id="1001")
+    group = FollowupFilingGroup(
+        repo=REPO, issue_number=300, ticket_ids=("42",), comment_ids=("1001",), titles=(title,)
+    )
+    issue = replace(_snapshot(number=300, title=title, body=body, created_at=STALE_AT), assignees=assignees)
+    decision = evaluate_followup_issue_guards(group, issue, referenced_by_open=(), now=NOW, takers=takers)
+    assert (None if decision is None else decision.reason) == reason

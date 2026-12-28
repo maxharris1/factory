@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from lib import (
     attention,
     change_classifier,
+    ownership,
     policy_tree,
     project_rules,
     queue as queue_module,
@@ -109,6 +110,8 @@ class PollMixin:
         read_from = self.queue.now()
         with self._phase("version-holds"):
             self._hold_old_versions(source)
+        with self._phase("ownership"):
+            self.ownership.sync(source)
         with self._phase("linear-states"):
             self.linear_states.read(source)
             self.linear_states.apply_moves()
@@ -153,6 +156,8 @@ class PollMixin:
             self._settle_reads(refs, tracked, read_at)
         with self._phase("process"):
             self._process_tickets(tracked)
+            blocked = self._blocked()
+            tracked = tuple(ticket for ticket in tracked if not blocked(ticket.repo, ticket.ticket_id))
         with self._phase("linear-moves"):
             self.linear_states.apply_moves(only=self._polled)
         with self._phase("merge-queue"):
@@ -231,6 +236,10 @@ class PollMixin:
                 for repo, fault in faults.items() if fault is not None
             }, self.queue.now())
             connection.commit()
+
+    def _blocked(self) -> ownership.Blocked:
+        with self._connect() as connection:
+            return ownership.Blocked(connection)
 
     def _held_repos(self) -> frozenset[str]:
         with self._connect() as connection:
@@ -381,10 +390,12 @@ class PollMixin:
 
     def _request_upkeep(self, source: PollSource, reads: tuple[project_rules.FactoryRead, ...]) -> None:
         read_surface = getattr(source, "upkeep_surface", None)
-        held = self._held_repos()
+        held, blocked = self._held_repos(), self._blocked()
         for event in verify_upkeep.pending_events(self.queue) if read_surface is not None else ():
             project = self.wake_routes.get(event.repo)
-            if project is None or not project.factory_ref or event.repo.lower() in held:
+            if project is None or not project.factory_ref or event.repo.lower() in held or (
+                blocked(event.repo, str(event.pr_number))
+            ):
                 continue
             try:
                 if not verify_upkeep.already_requested(self.queue, event):
@@ -402,6 +413,8 @@ class PollMixin:
         for read in reads if read_scope is not None else ():
             project = self.wake_routes.get(read.repo.lower())
             if project is None or not project.factory_ref or read.config is None:
+                continue
+            if read.repo.lower() in held or blocked(read.repo, "weekly"):
                 continue
             if read.config.qa is None or read.config.qa.verify is None:
                 continue
@@ -516,7 +529,7 @@ class PollMixin:
                 self._log_job_event(job, event, detail)
 
     def _unpolled_handoff_refs(self, read_from: float) -> tuple[TicketRef, ...]:
-        held = self._held_repos()
+        held, blocked = self._held_repos(), self._blocked()
         with self._connect() as connection:
             rows = connection.execute(
                 f"""
@@ -544,6 +557,7 @@ class PollMixin:
             for row in rows
             if (str(row["repo"]), str(row["ticket_id"])) not in self._polled
             and str(row["repo"]).lower() not in held
+            and not blocked.unread(str(row["repo"]), str(row["ticket_id"]))
         )
         return tuple(islice(refs, OFF_LOOP_VERIFY_READS))
 
@@ -617,11 +631,11 @@ class PollMixin:
     def _followup_writer_for(
         self, reader: FollowupReadClient
     ) -> Callable[[str], FollowupWriteClient | None]:
-        held = self._held_repos()
+        held, blocked = self._held_repos(), self._blocked()
 
         def resolve(repo: str) -> FollowupWriteClient | None:
             key = repo.lower()
-            if key in held:
+            if key in held or (blocked.fault is not None and key in blocked.repos):
                 return None
             if self.wake_routes and key not in self.wake_routes:
                 return None

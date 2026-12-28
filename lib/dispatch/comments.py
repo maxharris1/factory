@@ -748,6 +748,8 @@ class CommentsMixin:
         if not routing_paired():
             self.record_poll_exception(ticket.repo, ticket.ticket_id, deferred_error())
             return
+        if self.ownership.not_ours(ticket):
+            return
         try:
             self._process(ticket)
         finally:

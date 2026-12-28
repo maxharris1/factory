@@ -99,6 +99,7 @@ from lib.dispatch.types import (
     CIResult,
     Comment,
     FailedCheck,
+    ForeignTicketError,
     Registration,
     RouteError,
     TicketRef,
@@ -1397,9 +1398,13 @@ class ReadyMixin:
         outcome, detail, why = "unavailable", None, ""
         if run_ids:
             try:
-                if self.ci_rerun(ticket.repo, run_ids) == "running":
+                with self.write_scope(ticket.repo, ticket.ticket_id, body=ticket.pr_body):
+                    rerun = self.ci_rerun(ticket.repo, run_ids)
+                if rerun == "running":
                     return CI_RERUN
                 outcome = "requested"
+            except ForeignTicketError:
+                raise
             except Exception as exc:
                 outcome, detail, why = "refused", *_safe_refusal(exc)
         with self._connect() as connection:
@@ -1500,9 +1505,13 @@ class ReadyMixin:
         why = f": no Actions run to rerun for {', '.join(unrunnable)}"
         if not unrunnable:
             try:
-                if self.ci_full_rerun(ticket.repo, run_ids) == "running":
+                with self.write_scope(ticket.repo, ticket.ticket_id, body=ticket.pr_body):
+                    rerun = self.ci_full_rerun(ticket.repo, run_ids)
+                if rerun == "running":
                     return
                 outcome, why = "requested", ""
+            except ForeignTicketError:
+                raise
             except Exception as exc:
                 detail, why = _safe_refusal(exc)
         with self._connect() as connection:
@@ -1537,6 +1546,17 @@ class ReadyMixin:
         if lookup is None:
             return None
         return lookup(ticket.repo, ticket.ticket_id)
+
+    def _forget_dispatching(self, key: tuple[str, str], head: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                DELETE FROM ci_fresh_runs
+                WHERE repo = ? AND ticket_id = ? AND head = ? AND trigger = ?
+                  AND outcome = 'dispatching'
+                """,
+                (*key, head, MAIN_FIX_PROOF_TRIGGER),
+            )
 
     def _main_fix_proof_ready(self, ticket: TrackedTicket, result: CIResult) -> bool:
         if self._main_fix_proof_branch(ticket) is None:
@@ -2278,10 +2298,14 @@ class ReadyMixin:
         detail: str | None = None
         outcome = "refused"
         try:
-            outcome = self.ci_dispatch(ticket.repo, workflow_id, branch, head)
+            with self.write_scope(ticket.repo, ticket.ticket_id, body=ticket.pr_body):
+                outcome = self.ci_dispatch(ticket.repo, workflow_id, branch, head)
             if outcome not in ("requested", "ambiguous", "moved"):
                 detail = f"unexpected dispatch outcome: {outcome!r}"
                 outcome = "refused"
+        except ForeignTicketError:
+            self._forget_dispatching(key, head)
+            raise
         except Exception as exc:
             detail = _safe_refusal(exc)[0]
             if getattr(exc, "write_confirmed", True) is False and _is_transient_proof_error(exc):
@@ -2289,15 +2313,7 @@ class ReadyMixin:
             else:
                 outcome = "refused"
         if retry_before_post:
-            with self._connect() as connection:
-                connection.execute(
-                    """
-                    DELETE FROM ci_fresh_runs
-                    WHERE repo = ? AND ticket_id = ? AND head = ? AND trigger = ?
-                      AND outcome = 'dispatching'
-                    """,
-                    (*key, head, MAIN_FIX_PROOF_TRIGGER),
-                )
+            self._forget_dispatching(key, head)
             if self.log is not None:
                 self.log(
                     f"main-fix proof: {ticket.repo}#{ticket.ticket_id} at {head[:12]} "

@@ -13,12 +13,13 @@ from pathlib import Path
 import pytest
 
 from lib import job_detail
-from lib.dispatch import eval_log, followups, holds, inbox, linear_states, plan, qa, retry, review, schema, ship
+from lib.dispatch import eval_log, followups, holds, inbox, linear_states, ownership, plan, qa, retry, review, schema, ship
 from lib.dispatch.eval_log import EvalLog, EvalLogPort
 from lib.dispatch.followups import Followups, FollowupsPort
 from lib.dispatch.holds import HoldCoordinator, HoldPort
 from lib.dispatch.inbox import InboxCoordinator, InboxPort
 from lib.dispatch.linear_states import LinearStates, LinearStatesPort
+from lib.dispatch.ownership import OwnershipPort, TicketOwnership
 from lib.dispatch.plan import PlanCoordinator, PlanPort
 from lib.dispatch.qa import QaCoordinator, QaPort
 from lib.dispatch.retry import RetryCoordinator, RetryPort
@@ -299,6 +300,14 @@ COLLABORATORS = [
         LinearStatesPort,
         ("queue", "connect", "log", "port"),
         frozenset({"fresh"}),
+    ),
+    CollaboratorCase(
+        "ownership",
+        ownership,
+        TicketOwnership,
+        OwnershipPort,
+        ("queue", "connect", "log", "slug", "port"),
+        frozenset({"_source", "_untracked_checked"}),
     ),
     CollaboratorCase(
         "ship",

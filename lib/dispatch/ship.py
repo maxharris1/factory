@@ -33,6 +33,7 @@ from lib.dispatch.types import (
     BaseMismatch,
     Comment,
     PollSource,
+    RetryableShipError,
     RetryableStateError,
     ReviewActions,
     RouteError,
@@ -1151,6 +1152,18 @@ class ShipCoordinator:
             )
             connection.commit()
 
+    def fail_external(self, request: ShipRequest, exc: Exception) -> None:
+        """Record why the write failed. One that was refused before it was sent leaves nothing."""
+        if not isinstance(exc, RetryableShipError):
+            self.finish_external(request, "failed", safe_ship_error(exc))
+            return
+        with self.connect() as connection:
+            connection.execute(
+                "DELETE FROM external_ship_intents "
+                "WHERE repo = ? AND ticket_id = ? AND source_comment_id = ? AND status = 'pending'",
+                (request.repo.lower(), request.ticket_id, request.source_comment_id),
+            )
+
     def _settle_external_ship(
         self,
         ticket: TrackedTicket,
@@ -1345,11 +1358,7 @@ class ReviewShipper:
                 try:
                     dispatcher.holds.ship_head(ticket, head)
                 except Exception as exc:
-                    dispatcher.ship.finish_external(
-                        request,
-                        "failed",
-                        safe_ship_error(exc),
-                    )
+                    dispatcher.ship.fail_external(request, exc)
                     raise
             dispatcher.ship.finish_external(request, "completed", None)
         elif status != "completed":
@@ -1423,11 +1432,7 @@ class ReviewShipper:
                 raise ShipError(f"{branch} is {tip}, not {head}, after fast-forward")
         except Exception as exc:
             if fresh:
-                self.dispatcher.ship.finish_external(
-                    request,
-                    "failed",
-                    safe_ship_error(exc),
-                )
+                self.dispatcher.ship.fail_external(request, exc)
             raise
 
     def _ticket(self, request: ShipRequest) -> TrackedTicket:

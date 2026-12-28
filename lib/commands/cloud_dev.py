@@ -7,6 +7,7 @@ import os
 import signal
 import sys
 from collections.abc import Callable, Mapping
+from functools import partial
 from pathlib import Path
 from queue import Empty, SimpleQueue
 
@@ -30,6 +31,7 @@ from lib.qa_cloud import db_account_reader, latest_machines
 from lib.qa_storage import S3Storage, Storage
 from lib.queue import Job, SQLiteJobQueue
 from lib.wait import open_queue
+from lib.write_gate import WriteGate
 
 
 class _TrackerCommentPoster:
@@ -175,16 +177,23 @@ def _build_worker(
             return artifact_store.select_publisher("linear", linear=linear_client)
         return artifact_store.select_publisher(tracker)
 
+    gate = WriteGate(queue.connect, config, log, pull_body=lambda repo, number: source.github.pull_body(repo, number))
     return cloud_dev.CloudJobWorker(
         queue,
         storage=storage_fn,
         runners=runners,
         repo_context=context_fn,
         poster=poster,
+        may_write=lambda job: gate.ticket(job.request.repo, job.request.ticket_id, letting_go=True),
+        database_fault=gate.database_fault,
         publisher_for=publisher_for,
         supported_actions=("plan", "build", "fix"),
         bundle_finalizer=cloud_bundle.CloudBundleFinalizer(
-            ensure_pr=cloud_bundle.ensure_github_pr,
+            ensure_pr=partial(
+                cloud_bundle.ensure_github_pr,
+                owners={p.repo.lower(): config.factory_owner for p in config.projects
+                        if p.shared_repo and config.factory_owner is not None},
+            ),
         ),
         shares_usage_with=dict(config.qa.shares_usage_with),
         max_concurrent=max_lanes,

@@ -84,6 +84,7 @@ from lib.update_check import (
     stack_bounds,
 )
 from lib.wait import WaitError, open_queue
+from lib.write_gate import WriteGate
 from lib.commands.common import (
     ROOT,
     StopAtBoundary,
@@ -396,6 +397,10 @@ def _runtime(
         label_events_seen=None if create else LabelEventsSeen(path),
         github_http=None if create else poller_http(config, os.environ),
     )
+    source.write_gate = WriteGate(
+        queue.connect, config, lambda line: print(f"orch poll: {line}", file=sys.stderr, flush=True)
+    )
+    source.owned = source.write_gate.owns
     devices = None
     machines = None
     if not create:
@@ -466,6 +471,8 @@ def _runtime(
         change_classifications=classify,
         pr_diff=_pr_diff,
         policy_roots=policy_roots,
+        write_scope=source.write_scope,
+        factory_owner=config.factory_owner,
         knowledge=None if create else _knowledge_sources(config, source, path),
     )
     source.error_sink = dispatcher.record_poll_error
@@ -480,6 +487,9 @@ def _runtime(
         source.unpolled_tickets = dispatcher.unpolled_linear_tickets
     t8.shipper = ReviewShipper(dispatcher, source)
     return dispatcher, source
+
+
+runtime = _runtime
 
 
 def _knowledge_sources(
@@ -611,20 +621,23 @@ def _feeder(
                 for project_id in project.linear_project_ids
             },
         )
+    github = GitHubIntakeClient(
+        runner=source._adapter_runner,
+        cleared_variables=config.secret_env_names,
+        list_pages=source._gh_list,
+    )
+    github.issue_takers = config.issue_takers
     return Feeder(
         queue,
         config,
         machines,
-        github=GitHubIntakeClient(
-            runner=source._adapter_runner,
-            cleared_variables=config.secret_env_names,
-            list_pages=source._gh_list,
-        ),
+        github=github,
         linear=linear,
         factory_for=source.factory_context,
         head=lambda: health.checkout_sha(ROOT),
         log=lambda line: print(f"orch poll: {line}", file=sys.stderr, flush=True),
         fan_out=source.fan_out,
+        write_scope=source.write_scope,
     )
 
 

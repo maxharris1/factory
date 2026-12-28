@@ -526,6 +526,8 @@ class CloudJobWorker:
         runners: Mapping[str, Runner],
         repo_context: Callable[[str], CloudRepoContext | None],
         poster: CommentPoster,
+        may_write: Callable[[Job], None] = lambda _job: None,
+        database_fault: Callable[[str], str | None] = lambda _repo: None,
         publisher_for: Callable[[str], artifact_store.ArtifactPublisher] | None = None,
         shares_usage_with: Mapping[str, str] | None = None,
         supported_actions: Sequence[str] = DEFAULT_SUPPORTED_ACTIONS,
@@ -546,6 +548,8 @@ class CloudJobWorker:
         self.runners = dict(runners)
         self.repo_context = repo_context
         self.poster = poster
+        self.may_write = may_write  # raises when the job's ticket is no longer this Factory's
+        self.database_fault = database_fault  # why a repo's recorded runs are another Factory's
         self.publisher_for = publisher_for or (lambda tracker: artifact_store.select_publisher(tracker))
         self.shares_usage_with = (
             {"claude-cloud": "claude"} if shares_usage_with is None else dict(shares_usage_with)
@@ -591,6 +595,10 @@ class CloudJobWorker:
                     " ORDER BY started_at, job_id"
                 ).fetchall()
             )
+
+    def _own_runs(self) -> list[sqlite3.Row]:
+        """The active runs, without any that a copied database has from another machine."""
+        return [run for run in self._active_runs() if self.database_fault(str(run["repo"])) is None]
 
     def _runner_backed_off(self, connection: sqlite3.Connection, runner_name: str, now: float) -> bool:
         row = connection.execute(
@@ -1192,6 +1200,7 @@ class CloudJobWorker:
                     work_dir,
                     require_manifest=require_self_verify,
                 )
+                self.may_write(job)
                 effective_job = job
                 commit_oid: str | None = job.request.head
                 if job.request.action in ("build", "fix") and handoff_kind == "ready":
@@ -1241,6 +1250,7 @@ class CloudJobWorker:
                     effective_job, handoff_text, visibility=ctx.visibility
                 )
                 marker = _handoff_marker(job.id)
+                self.may_write(job)
                 comment_id = self.poster.post_comment(effective_job, handoff_text, marker=marker)
         except (
             ArtifactArchiveError,
@@ -1367,7 +1377,7 @@ class CloudJobWorker:
         finished: list[str] = []
         failed: list[str] = []
         heartbeated: list[str] = []
-        for run in self._active_runs():
+        for run in self._own_runs():
             job_id = str(run["job_id"])
             job = self._load_job(job_id)
             runner = self.runners.get(str(run["runner"]))
@@ -1461,7 +1471,7 @@ class CloudJobWorker:
         launched: list[str] = []
         failed: list[str] = []
         released: list[str] = []
-        active_count = len(self._active_runs())
+        active_count = len(self._own_runs())
         if active_count >= self.max_concurrent:
             return launched, failed, released
 
@@ -1480,6 +1490,7 @@ class CloudJobWorker:
                         if (
                             ctx is None
                             or ctx.held
+                            or self.database_fault(cand.repo) is not None
                             or self._select_runner(conn, ctx.factory, now, recipient=recipient) is None
                         ):
                             excluded.add(cand.id)
@@ -1504,7 +1515,7 @@ class CloudJobWorker:
                 with self.queue.connect() as conn:
                     runner_choices = (
                         []
-                        if ctx is None or ctx.held
+                        if ctx is None or ctx.held or self.database_fault(job.request.repo) is not None
                         else self._ordered_runners(conn, ctx.factory, now, recipient=recipient)
                     )
                 if ctx is None or not runner_choices:

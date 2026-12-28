@@ -365,7 +365,14 @@ class FakeGitHub:
 
     def _record(self, number: int, item: dict) -> IssueRecord:
         return IssueRecord(number=number, state=item["state"], reason=item.get("reason"),
-                           body=item["body"], author=item.get("author", "maxharris1"))
+                           body=item["body"], author=item.get("author", "maxharris1"),
+                           assignees=item.get("assignees", ()))
+
+    def open_labelled(self, repo: str, label: str) -> list[IssueRecord]:
+        return [
+            self._record(number, item) for (filed_repo, number), item in sorted(self.filed.items())
+            if filed_repo == repo and item["state"] == "open" and label in item["labels"]
+        ]
 
     def closed_issues_since(self, repo: str, since: float) -> tuple[IssueRecord, ...]:
         self._maybe_fail("closed_issues")

@@ -221,10 +221,15 @@ def _quiet_stdout() -> None:
         os.close(devnull)
 
 
-def _db_path(path: Path | None) -> Path:
+def db_path(path: Path | None) -> Path:
     if path is not None:
         return path
     env = os.environ.get(DB_ENV)
     if not env:
         raise WaitError(f"pass --db or set {DB_ENV} to the dispatcher database")
     return Path(env)
+
+
+_db_path = db_path
+CommandParser = _Parser
+runtime_config = _runtime_config

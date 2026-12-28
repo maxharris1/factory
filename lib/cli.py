@@ -56,6 +56,7 @@ from lib.commands.db import (
     _restore_db,
     db_command,
 )
+from lib.commands.ownership import ownership_command
 from lib.commands.poll import (
     _AfterPoll,
     _feeder,
@@ -132,6 +133,7 @@ commands:
   move-db          check a dispatcher database moving to another host
   db-spill-detail  move bulky job detail out of the database (#653)
   db               read-only database checks: check-invariants
+  ownership        whose tickets a shared repo's are: status, seed, takeover, adopt-database
   wait             block until the dispatcher queues a job for a bot
   job              run, heartbeat, finish or cancel a job
   gc               remove stale job worktrees with no changes
@@ -1029,6 +1031,8 @@ def main(argv: list[str] | None = None) -> int:
         return _call(_db_spill_detail, argv[1:])
     if argv[0] == "db":
         return _call(db_command, argv[1:])
+    if argv[0] == "ownership":
+        return _call(ownership_command, argv[1:])
     if argv[0] == "wait":
         return _call(_wait, argv[1:])
     if argv[0] == "job":

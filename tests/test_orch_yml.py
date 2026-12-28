@@ -1365,7 +1365,7 @@ def test_factory_owner_must_be_a_slug(tmp_path: Path, value: str) -> None:
 
 
 def test_a_shared_repo_names_the_factory_that_works_in_it(tmp_path: Path) -> None:
-    keys = "    shared_repo: true\n"
+    keys = "    shared_repo: true\n    intake: {github_assignees: [max-dev]}\n"
     config, findings = _inbox_config(tmp_path, aut0_keys=keys)
     assert config is None
     assert [f.message for f in findings] == [

@@ -284,8 +284,14 @@ ships nothing there, while running jobs finish and other repos carry on. One
 `factory-update-needed` attention item says which version is needed. The hold is
 stored, so it outlasts a restart and a poll that could not read the file, and it
 lifts on the first read with a version this Factory has. The key is read on its own,
-before the rest of the file, so a newer schema this Factory cannot parse still holds
+before the rest of the file, so a newer schema this Factory cannot parse still holds.
+A Factory older than the key ignores it, and does not hold the PR that adds it as a
+trust change, so update every Factory first
 ([version tests](../tests/test_min_factory_version.py)).
+
+Several Factories can work in one repo with `shared_repo: true`: each records the
+tickets it took and [one gate](../lib/write_gate.py) checks its writes against that
+record ([ownership](../docs/architecture/ownership.md)).
 
 The offline [`select_qa_lane` selector](../lib/qa_lane_profiles.py) returns a variant
 only when trusted bindings tie every selected check to existing journeys covered

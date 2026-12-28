@@ -14,6 +14,7 @@ from lib.linear_webhook import WebhookApp
 from lib.orch_yml import load_orch_yml
 from lib.poll_source import HTTPResult, LivePollSource
 from lib.queue import SQLiteJobQueue
+from lib.write_gate import no_scope
 from tests.test_cli import run
 from tests.test_feeder import LINEAR_FACTORY_MD, FakeLinear, headers, make_feeder, rows
 from tests.test_feeder import linear_issue as intake_issue
@@ -249,6 +250,7 @@ def test_cli_maps_every_linear_id_to_its_repo(tmp_path: Path) -> None:
             "_adapter_runner": None,
             "_gh_list": None,
             "fan_out": staticmethod(inline_fan_out),
+            "write_scope": staticmethod(no_scope),
         },
     )()
     feeder = cli._feeder(orch, SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: NOW), None, source)
