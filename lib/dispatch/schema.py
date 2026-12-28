@@ -1276,6 +1276,9 @@ def _followup_filings_table(name: str) -> str:
             issue_number INTEGER,
             created_at REAL NOT NULL,
             addition TEXT,
+            source_issue INTEGER,
+            followup_depth INTEGER,
+            split_depth INTEGER,
             PRIMARY KEY (repo, ticket_id, comment_id)
         )
         """
@@ -1310,7 +1313,16 @@ def ensure_followup_filings(connection: sqlite3.Connection) -> None:
         except BaseException:
             connection.rollback()
             raise
-    _add_missing_columns(connection, "followup_filings", {"addition": "TEXT"})
+    _add_missing_columns(
+        connection,
+        "followup_filings",
+        {
+            "addition": "TEXT",
+            "source_issue": "INTEGER",
+            "followup_depth": "INTEGER",
+            "split_depth": "INTEGER",
+        },
+    )
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS followup_sweep_state (
