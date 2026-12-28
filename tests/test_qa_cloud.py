@@ -42,6 +42,7 @@ from lib import queue as queue_module
 from lib import browser_stream
 from lib.browser_stream import FRAME_CAP, FrameStore
 from lib import cli
+from lib import cloud_telemetry
 from lib import device_pool
 from lib import lane_limit
 from lib import qa_checkout_stall
@@ -1084,6 +1085,232 @@ def test_telemetry_brief_refusal_launches_without_telemetry(tmp_path: Path, runn
     assert lane.brief == off.launched()[0].brief
     assert [line for line in lab.logs if "telemetry" in line] == [
         f"qa lane 1 of run-784-{runner} attempt 1: brief without telemetry (BriefError)"
+    ]
+    assert_no_signed_link(lab)
+
+
+def _put_batch(lab: Lab, row: LaneRow, first: int, *events: dict[str, Any], **header: Any) -> None:
+    last = first + len(events) - 1
+    head = {
+        "v": 1, "job_id": row.lane_id, "attempt": row.attempt, "harness": row.runner.removesuffix("-cloud"),
+        "source": "transcript", "batch": 1, "first_seq": first, "last_seq": last, "final": False, **header,
+    }
+    prefix = cloud_telemetry.telemetry_prefix(lane_prefix(REPO, row.run_id, row.lane_no), row.attempt)
+    lines = [head, *({"seq": seq, "event": event} for seq, event in enumerate(events, first))]
+    lab.storage.objects[cloud_telemetry.batch_key(prefix, first, last)] = "".join(
+        json.dumps(line) + "\n" for line in lines).encode()
+
+
+def _said(text: str) -> dict[str, Any]:
+    return {"type": "assistant", "message": {"id": f"msg-{text}", "content": [{"type": "text", "text": text}]}}
+
+
+def _edits(runner: str, ident: str) -> list[dict[str, Any]]:
+    path = f"/work/{ident}.md"
+    if runner == "claude-cloud":
+        block = {"type": "tool_use", "id": ident, "name": "Write", "input": {"file_path": path, "content": "x"}}
+        return [{"type": "assistant", "message": {"id": f"msg-{ident}", "content": [block]}}]
+    call = {"type": "tool_call", "call_id": ident}
+    return [
+        {**call, "subtype": "started", "tool_call": {"editToolCall": {"args": {"path": path}}}},
+        {**call, "subtype": "completed",
+         "tool_call": {"editToolCall": {"args": {"path": path}, "result": {"success": {}}}}},
+    ]
+
+
+def _followed_lab(
+    tmp_path: Path, environ: dict[str, str], runner: str = "claude-cloud",
+) -> tuple[Lab, LaneRow]:
+    lab = Lab(tmp_path, lanes=1, runners=(runner,))
+    lab.worker.environ = environ
+    lab.enqueue(ids=2, runner=runner)
+    lab.silent.add((0, 1))
+    lab.tick()
+    [row] = lab.worker._lanes(f"run-784-{runner}")
+    assert row.state == "running"
+    return lab, row
+
+
+def _progress_env(root: Path) -> dict[str, str]:
+    return {telemetry.REPLAY_ROOT_ENV: str(root), "ORCH_QA_PROGRESS_ROOT": str(root)}
+
+
+def _lane_calls(lab: Lab) -> list[dict[str, int]]:
+    if not lane_telemetry(lab):
+        return []
+    return [json.loads(calls) for (calls,) in lab.run.rows(f"SELECT tool_calls FROM {telemetry.TABLE}")]
+
+
+def _telemetry_listings(lab: Lab) -> list[str]:
+    return [prefix for prefix in lab.storage.listed if "/telemetry/" in prefix]
+
+
+def _settle_followers(lab: Lab) -> None:
+    lab.tick()
+    for lane in lab.worker._followers.values():
+        if lane.poll_thread is not None:
+            lane.poll_thread.join(10)
+            assert not lane.poll_thread.is_alive()
+
+
+_FAKE_BACKEND = pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+
+
+@_FAKE_BACKEND
+@pytest.mark.parametrize("restart", [False, True], ids=["same-worker", "restarted"])
+@pytest.mark.parametrize(("runner", "tool"), [("claude-cloud", "Write"), ("cursor-cloud", "edit")])
+def test_cloud_lane_follower_binds_lane_id_and_qa_parent(
+    tmp_path: Path, runner: str, tool: str, restart: bool,
+) -> None:
+    lab, row = _followed_lab(tmp_path, {}, runner)
+    assert list(lab.worker._followers) == [row.lane_id]
+    if restart:
+        lab.worker = lab.new_worker()
+        lab.worker.environ = {}
+    lab.tick()
+    assert lane_telemetry(lab) == []
+
+    _put_batch(lab, row, 1, *_edits(runner, "t1"))
+    _settle_followers(lab)
+    assert list(lab.worker._followers) == [row.lane_id]
+    assert lab.run.rows(f"SELECT job_id, parent_job_id, bot, harness, repo FROM {telemetry.TABLE}") == [
+        (row.lane_id, row.job_id, "qa", runner.removesuffix("-cloud"), REPO)
+    ]
+    assert _lane_calls(lab) == [{tool: 1}]
+
+    lab.silent.clear()
+    lab.tick(3)
+    assert lab.worker._followers == {}
+    assert lab.header()["result"] == "PASS"
+    assert_no_signed_link(lab)
+
+
+@_FAKE_BACKEND
+def test_cloud_lane_follower_scrubs_the_lanes_own_links(tmp_path: Path, replay_root: Path) -> None:
+    lab = _signed_lab(tmp_path)
+    lab.worker.environ = _progress_env(replay_root)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    lab.tick()
+    [row] = lab.worker._lanes("run-784-claude-cloud")
+    signature = re.search(r"down=([^\s'\"&]+)|X-Amz-Signature=([0-9a-f]+)", lab.launched()[0].brief)
+    assert signature is not None
+    secret = signature[1] or signature[2]
+    _put_batch(lab, row, 1, _said(f"uploading with {secret} now"))
+    _settle_followers(lab)
+
+    [log] = replay_root.rglob("stream.jsonl")
+    assert "uploading with" in log.read_text() and secret not in log.read_text()
+
+
+@_FAKE_BACKEND
+@pytest.mark.parametrize(("roots", "followed"), [("private", True), ("unset", True), ("shared", False)])
+def test_cloud_lane_follower_attaches_only_without_legacy_writer(
+    tmp_path: Path, replay_root: Path, roots: str, followed: bool,
+) -> None:
+    environ = {} if roots == "unset" else _progress_env(replay_root)
+    if roots == "shared":
+        del environ["ORCH_QA_PROGRESS_ROOT"]
+    lab, row = _followed_lab(tmp_path, environ)
+    _put_batch(lab, row, 1, *_edits(row.runner, "t1"))
+    _settle_followers(lab)
+
+    assert list(lab.worker._followers) == ([row.lane_id] if followed else [])
+    assert _lane_calls(lab) == ([{"Write": 1}] if followed else [])
+    assert bool(_telemetry_listings(lab)) is followed
+
+
+@_FAKE_BACKEND
+def test_cloud_lane_follower_polls_after_first_checkpoint(tmp_path: Path, replay_root: Path) -> None:
+    lab, row = _followed_lab(tmp_path, _progress_env(replay_root))
+    lab.silent.clear()
+    lab.unbundled.add((0, 1))
+    _put_batch(lab, row, 1, _said("one"), *_edits(row.runner, "t1"))
+    _settle_followers(lab)
+    assert _saved_startup(lab, row).reached == Milestone.CHECKPOINT
+    assert _lane_calls(lab) == [{"Write": 1}]
+
+    _put_batch(lab, row, 3, *_edits(row.runner, "t2"), _said("two"), batch=2)
+    lab.worker.stream_activity()
+    _settle_followers(lab)
+    assert _lane_calls(lab) == [{"Write": 2}]
+    records = [json.loads(line) for line in (replay_root / "qa" / row.lane_id / "stream.jsonl").read_text().splitlines()]
+    assert [record["seq"] for record in records] == list(range(1, len(records) + 1))
+    assert [record["text"] for record in records if record["kind"] == "assistant"] == ["one", "two"]
+    assert sum(record["kind"] == "tool_start" for record in records) == 2
+
+
+@_FAKE_BACKEND
+@pytest.mark.parametrize("mode", ["off", "counters"])
+def test_cloud_lane_telemetry_modes(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    built: list[str] = []
+    follower = qa_cloud.CloudRunFollower
+    monkeypatch.setattr(
+        qa_cloud, "CloudRunFollower", lambda *args, **options: built.append(options["job_id"]) or follower(*args, **options)
+    )
+    lab, row = _followed_lab(tmp_path, {**_progress_env(replay_root), telemetry.TELEMETRY_ENV: mode})
+    _put_batch(lab, row, 1, _said("private words"), *_edits(row.runner, "t1"))
+    _settle_followers(lab)
+
+    if mode == "off":
+        assert (built, _telemetry_listings(lab), lane_telemetry(lab)) == ([], [], [])
+        return
+    assert built == [row.lane_id]
+    assert _lane_calls(lab) == [{"Write": 1}]
+    assert lab.run.rows(f"SELECT live_activity FROM {telemetry.TABLE}") == [(None,)]
+    stored = [path.read_text() for path in [*replay_root.rglob("*.jsonl"), *tmp_path.rglob("stream.jsonl")]]
+    assert not [text for text in stored if "private words" in text]
+
+
+@_FAKE_BACKEND
+@pytest.mark.parametrize("failure", ["storage", "start", "poll", "hung-poll", "close"])
+def test_follower_start_and_poll_errors_never_block_lane_or_heartbeat(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    release, polls = threading.Event(), []
+
+    def fail(*_: Any, **__: Any) -> NoReturn:
+        raise RuntimeError(f"{STORE}/bucket?up={SIGNATURE}")
+
+    def hang(_: Any) -> int:
+        polls.append(1)
+        release.wait(30)
+        return 0
+
+    follower = qa_cloud.CloudRunFollower
+    if failure == "storage":
+        monkeypatch.setattr(qa_cloud, "CloudRunFollower", fail)
+    elif failure == "hung-poll":
+        monkeypatch.setattr(follower, "poll_once", hang)
+    else:
+        monkeypatch.setattr(follower, {"start": "start", "poll": "poll_once", "close": "close"}[failure], fail)
+
+    try:
+        lab, row = _followed_lab(tmp_path, _progress_env(replay_root))
+        at = int(row.started_at)
+        lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, f"{at + 5} started")
+        for step in (60, 90, 120):
+            began = time.monotonic()
+            _poll_at(lab, at + step)
+            assert time.monotonic() - began < TELEMETRY_POLL_TIMEOUT + 2
+            lab.worker.stream_activity()
+        assert lab.lanes()[0][3] == "running"
+        assert _heartbeat_record(lab, row).first_seen_at is not None
+
+        lab.silent.clear()
+        lab.tick(2)
+    finally:
+        release.set()
+    assert [item[3:5] for item in lab.lanes()] == [("reported", None)]
+    assert lab.header()["result"] == "PASS"
+    assert len(polls) == (1 if failure == "hung-poll" else 0)
+    stage, kind = {
+        "hung-poll": ("poll", "TimeoutError"), "storage": ("start", "RuntimeError"),
+    }.get(failure, (failure, "RuntimeError"))
+    assert [line for line in lab.logs if "follower" in line] == [
+        f"qa lane 1 of {row.run_id}: telemetry follower {stage} failed ({kind})"
     ]
     assert_no_signed_link(lab)
 
