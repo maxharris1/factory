@@ -9,6 +9,7 @@ import pytest
 from lib.dispatch.constants import PRE_READY_WAITING, UPDATE_CI_WAIT_SECONDS
 from lib.dispatch.ship import ReviewShipper
 from lib.dispatch.types import ACTIONS_READ_MISSING, CIResult, TrackedTicket
+from lib.factory_md import HoldConfig
 from lib.hook_t8 import T8Hook
 from lib.queue import (
     LOCAL_GATE_PASSED,
@@ -589,6 +590,30 @@ def test_a_carried_orphan_on_hold_is_never_edited(tmp_path: Path, monkeypatch: p
         board.poll()
     assert board.jobs("fix") == []
     assert board.actions.merges == []
+
+
+HOLD = HoldConfig(approver="grok-login")
+
+
+def test_an_orphaned_deferral_on_hold_gets_its_fix_when_it_settles(tmp_path: Path) -> None:
+    board, _job_id = orphaned_deferred_update(tmp_path, VENDOR_ONLY, hold=HOLD)
+    board.pr("42").labels = ("factory:hold",)
+    assert board.dispatcher.holds.in_play(board.snapshot(board.pr("42"), fresh=True), sha(2))
+    assert_one_fix(board, NEVER_PASSED)
+
+
+def test_a_carried_orphan_gets_its_fix_once_the_hold_clears(tmp_path: Path) -> None:
+    board, _job_id = carried_orphan(tmp_path, hold=HOLD)
+    pr = board.pr("42")
+    pr.labels = ("factory:hold",)
+    pr.ci[sha(2)] = VENDOR_ONLY
+    for _ in range(3):
+        board.poll()
+    assert board.jobs("fix") == []
+    assert board.state("42")["workflow_state"] == "merge-queue"
+
+    pr.labels = ()
+    assert_one_fix(board, NEVER_PASSED)
 
 
 def test_an_ok_never_ships_a_carried_orphan_ci_no_longer_proves(tmp_path: Path) -> None:
