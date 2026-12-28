@@ -839,6 +839,7 @@ def _plan_candidates(
         environment_name=lane.environment_name,
         approved=opt_in.approved_models,
         cli_params=_contract_params(contract),
+        smaller_brief=lane.smaller_brief,
     )
     fingerprint = environment_fingerprint(PROVIDER, lane.environment_name)
     checkout, base = _checkout_pair(opt_in, lane.repo)

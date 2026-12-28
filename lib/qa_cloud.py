@@ -3109,6 +3109,11 @@ class QaWorker:
                     links = smaller
                     facts = replace(facts, links=links)
                     brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
+        smaller_brief = None
+        if runner == CURSOR_CLOUD_RUNNER and links.telemetry is not None:
+            smaller_brief = self._lane_brief(
+                replace(facts, links=replace(links, telemetry=None)), runner, plan, row, exploration, offer
+            )
         # Personal Cursor tests commits[0], so a base comparison must name the base there.
         tested = row.commit if runner == CURSOR_CLOUD_RUNNER else facts.commit
         return Lane(
@@ -3120,6 +3125,7 @@ class QaWorker:
             model=model,
             commits=tuple(dict.fromkeys(sha for sha in (tested, facts.base_commit) if sha)),
             model_params=params,
+            smaller_brief=smaller_brief,
         ), links, startup_omitted
 
     def _watch(self, plan: RunPlan, row: LaneRow, pending: list[tuple[LaneRow, _Close | None]]) -> None:
