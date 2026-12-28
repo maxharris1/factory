@@ -1222,6 +1222,36 @@ def test_read_and_retrieval_queries_share_scope_clauses() -> None:
         assert f"({expr})" in candidate_sql
 
 
+def test_dashboard_signin_url_copy_holds_for_repo() -> None:
+    assert inv.check_dashboard_signin_url_copy(ROOT) == []
+
+
+def test_dashboard_signin_url_copy_catches_a_one_sided_harness_edit(tmp_path: Path) -> None:
+    harness_dir = tmp_path / "lib" / "harnesses"
+    harness_dir.mkdir(parents=True)
+    (tmp_path / "deploy").mkdir()
+    (harness_dir / "claude.py").write_text(
+        "SignInSpec(url_pattern=r'https://claude.example/oauth')\n", encoding="utf-8"
+    )
+    (harness_dir / "codex.py").write_text(
+        "SignInSpec(url_pattern=r'https://codex.example/device', code_pattern=r'CODE')\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "deploy" / "factory-dashboard-http.py").write_text(
+        "import re\n"
+        "SIGNIN_URLS = {\n"
+        "    'claude': re.compile(r'https://claude.example/old-oauth'),\n"
+        "    'codex': re.compile(r'https://codex.example/device'),\n"
+        "}\n"
+        "SIGNIN_CODE = re.compile(r'CODE')\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_dashboard_signin_url_copy(tmp_path)
+    assert len(errors) == 1
+    assert "SIGNIN_URLS['claude']" in errors[0]
+    assert "lib/harnesses/claude.py url_pattern" in errors[0]
+
+
 def test_private_import_ratchet_counts_cross_module_private_names(tmp_path: Path) -> None:
     pkg = tmp_path / "lib" / "pkg"
     pkg.mkdir(parents=True)

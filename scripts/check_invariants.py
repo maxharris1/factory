@@ -1861,6 +1861,156 @@ def check_held_loopback_ports(root: Path = ROOT, *, cache: _RepoCache | None = N
     return errors
 
 
+def _literal_str(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _literal_str(node.left), _literal_str(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _signin_call_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Call):
+        func = node.func
+        if isinstance(func, ast.Name):
+            return func.id
+        if isinstance(func, ast.Attribute):
+            return func.attr
+    return None
+
+
+def _compile_pattern(node: ast.AST) -> str | None:
+    if not isinstance(node, ast.Call) or _signin_call_name(node) != "compile" or not node.args:
+        return None
+    return _literal_str(node.args[0])
+
+
+def _harness_signin_patterns(root: Path) -> tuple[dict[str, str], dict[str, str], list[str]]:
+    urls: dict[str, str] = {}
+    codes: dict[str, str] = {}
+    errors: list[str] = []
+    harness_dir = root / "lib" / "harnesses"
+    if not harness_dir.is_dir():
+        return urls, codes, ["lib/harnesses: missing; sign-in URL patterns live on each driver's signin_spec"]
+    for path in sorted(harness_dir.glob("*.py")):
+        if path.name.startswith("_") or path.name == "__init__.py":
+            continue
+        rel = path.relative_to(root).as_posix()
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        except (OSError, SyntaxError) as exc:
+            errors.append(f"{rel}: cannot read sign-in patterns ({exc})")
+            continue
+        harness = path.stem
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or _signin_call_name(node) != "SignInSpec":
+                continue
+            keywords = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+            url = _literal_str(keywords["url_pattern"]) if "url_pattern" in keywords else None
+            if url is None:
+                errors.append(
+                    f"{rel}:{node.lineno}: SignInSpec.url_pattern must be a string literal so "
+                    "deploy/factory-dashboard-http.py SIGNIN_URLS can be checked against it"
+                )
+                continue
+            urls[harness] = url
+            if "code_pattern" in keywords and not (
+                isinstance(keywords["code_pattern"], ast.Constant) and keywords["code_pattern"].value is None
+            ):
+                code = _literal_str(keywords["code_pattern"])
+                if code is None:
+                    errors.append(
+                        f"{rel}:{node.lineno}: SignInSpec.code_pattern must be a string literal so "
+                        "deploy/factory-dashboard-http.py SIGNIN_CODE can be checked against it"
+                    )
+                else:
+                    codes[harness] = code
+    return urls, codes, errors
+
+
+def _server_signin_patterns(root: Path) -> tuple[dict[str, str], str | None, list[str]]:
+    rel = "deploy/factory-dashboard-http.py"
+    path = root / rel
+    if not path.is_file():
+        return {}, None, [f"{rel}: missing; copy each harness signin_spec.url_pattern into SIGNIN_URLS"]
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+    except (OSError, SyntaxError) as exc:
+        return {}, None, [f"{rel}: cannot read SIGNIN_URLS ({exc})"]
+    urls: dict[str, str] = {}
+    code: str | None = None
+    found_urls = False
+    for node in tree.body:
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+            continue
+        name = node.targets[0].id
+        if name == "SIGNIN_URLS" and isinstance(node.value, ast.Dict):
+            found_urls = True
+            for key, value in zip(node.value.keys, node.value.values, strict=True):
+                harness = _literal_str(key) if key is not None else None
+                pattern = _compile_pattern(value)
+                if harness is None or pattern is None:
+                    return {}, None, [
+                        f"{rel}:{node.lineno}: SIGNIN_URLS must map harness names to re.compile of the "
+                        "matching lib/harnesses/<harness>.py url_pattern"
+                    ]
+                urls[harness] = pattern
+        elif name == "SIGNIN_CODE":
+            code = _compile_pattern(node.value)
+            if code is None:
+                return {}, None, [
+                    f"{rel}:{node.lineno}: SIGNIN_CODE must be re.compile of "
+                    "lib/harnesses/codex.py code_pattern"
+                ]
+    errors: list[str] = []
+    if not found_urls:
+        errors.append(
+            f"{rel}: SIGNIN_URLS missing; copy each lib/harnesses/<harness>.py url_pattern into SIGNIN_URLS"
+        )
+    if code is None:
+        errors.append(
+            f"{rel}: SIGNIN_CODE missing; copy lib/harnesses/codex.py code_pattern into SIGNIN_CODE"
+        )
+    return urls, code, errors
+
+
+def check_dashboard_signin_url_copy(root: Path = ROOT) -> list[str]:
+    """The stdlib dashboard server cannot import harness drivers, so its copied patterns must match them."""
+    harness_urls, harness_codes, errors = _harness_signin_patterns(root)
+    server_urls, server_code, server_errors = _server_signin_patterns(root)
+    errors.extend(server_errors)
+    if errors:
+        return errors
+    rel = "deploy/factory-dashboard-http.py"
+    for harness, pattern in sorted(harness_urls.items()):
+        copied = server_urls.get(harness)
+        if copied != pattern:
+            errors.append(
+                f"{rel}: SIGNIN_URLS[{harness!r}] drifted from lib/harnesses/{harness}.py url_pattern; "
+                f"copy that url_pattern into SIGNIN_URLS"
+            )
+    for harness in sorted(set(server_urls) - set(harness_urls)):
+        errors.append(
+            f"{rel}: SIGNIN_URLS has {harness!r} with no signin_spec in lib/harnesses; "
+            "delete it or add the driver spec"
+        )
+    if len(harness_codes) != 1:
+        errors.append(
+            "lib/harnesses: expected exactly one code_pattern (codex); "
+            "deploy/factory-dashboard-http.py SIGNIN_CODE copies that pattern"
+        )
+    else:
+        expected_code = next(iter(harness_codes.values()))
+        if server_code != expected_code:
+            errors.append(
+                f"{rel}: SIGNIN_CODE drifted from lib/harnesses/codex.py code_pattern; "
+                "copy that code_pattern into SIGNIN_CODE"
+            )
+    return errors
+
+
 def check_private_import_ratchet(
     root: Path = ROOT, *, cache: _RepoCache | None = None, baseline: int = PRIVATE_IMPORT_BASELINE
 ) -> list[str]:
@@ -1897,6 +2047,7 @@ def run_all(root: Path = ROOT, *, check_prose: bool = False) -> list[str]:
     errors.extend(check_held_loopback_ports(root, cache=cache))
     errors.extend(check_gate_line_visibility(root, cache=cache))
     errors.extend(check_knowledge_scope_sql(root, cache=cache))
+    errors.extend(check_dashboard_signin_url_copy(root))
     if check_prose:
         errors.extend(check_prose_hygiene(root))
     return errors
