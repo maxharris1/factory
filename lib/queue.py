@@ -470,10 +470,11 @@ class SQLiteJobQueue:
         release_link_drop frees the failed job's link-dropped slot, but only
         when the retry is not held."""
         from lib.job_state import release_link_dropped
-        from lib.qa_proof_placement import open_submission_for_scope, prune_holds
+        from lib.qa_proof_placement import open_submission_for_scope, prune_holds, settle_unstarted
 
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            settle_unstarted(connection, self.now())
             pending = open_submission_for_scope(
                 connection, request.repo, request.action, request.ticket_id,
                 request.source_comment_id, request.head,

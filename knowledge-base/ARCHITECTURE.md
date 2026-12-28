@@ -206,7 +206,8 @@ operator's next step. A qualified pair waiting for capacity needs no flag.
 Each such claim is an attempt in `qa_proof_attempts`, which is never pruned. A start
 rechecks the claimed pair as it records the worker, and a refused start launches
 nothing and requeues the job. A submitted attempt settles only when its worker is
-confirmed gone or its harness provably never ran. A timeout cannot fail that job.
+confirmed gone or its harness provably never ran. The requeue or failure that proves
+a harness never ran settles it in the same transaction. A timeout cannot fail that job.
 After a link drop or device loss the same row can return to the queue with the
 attempt still submitted. While the requirement applies, that submission blocks
 claims, starts, retries and [failover](../lib/dispatch/jobs.py) for the same

@@ -829,6 +829,13 @@ def settle_released(connection: sqlite3.Connection, job_id: str, now: float) -> 
         _settle_gone(connection, attempt["id"], now)
 
 
+def settle_never_ran(connection: sqlite3.Connection, job_id: str, now: float) -> None:
+    """Refuse the job's current attempt, its harness proven never to have run."""
+    attempt = _latest_attempt(connection, job_id)
+    if attempt is not None:
+        _settle_gone(connection, attempt["id"], now, submitted="refused")
+
+
 def settle_orphan(
     connection: sqlite3.Connection, job_id: str, *, device: str, harness: str, lost_at: float, now: float
 ) -> None:
@@ -852,12 +859,14 @@ def settle_orphan(
         _settle_gone(connection, lost["id"], now)
 
 
-def _settle_gone(connection: sqlite3.Connection, attempt_id: int, now: float) -> None:
+def _settle_gone(
+    connection: sqlite3.Connection, attempt_id: int, now: float, *, submitted: str = "ended"
+) -> None:
     connection.execute(
         f"UPDATE {ATTEMPTS_TABLE} SET settled_at = ?, "
-        "state = CASE state WHEN 'claimed' THEN 'refused' ELSE 'ended' END "
+        "state = CASE state WHEN 'claimed' THEN 'refused' ELSE ? END "
         "WHERE id = ? AND state IN ('claimed', 'submitted')",
-        (now, attempt_id),
+        (now, submitted, attempt_id),
     )
     prune_holds(connection)
 
@@ -866,6 +875,7 @@ def settle_unstarted(connection: sqlite3.Connection, now: float) -> None:
     """Refuse every attempt whose harness provably never ran.
 
     A claimed attempt without a slot never recorded a worker, which every start does before it launches.
+    A submitted one is found by its event, for a runner older than settle_never_ran.
     """
     if not _table_exists(connection, ATTEMPTS_TABLE):
         return

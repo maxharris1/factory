@@ -1265,6 +1265,54 @@ def test_a_held_retry_tells_the_operator_until_its_attempt_is_released(tmp_path:
     assert (retry.request.attempt, _flags(queue)) == (2, [])
 
 
+@pytest.mark.parametrize("settled_by", ["the requeue", "an older runner's event"])
+def test_a_job_that_failed_unstarted_is_retried_before_any_claim_without_a_signal(
+    tmp_path: Path, settled_by: str
+):
+    dispatcher, pool, queue = dispatcher_for(tmp_path, [1000.0])
+    job = _submit_on_box(pool)
+    if settled_by == "the requeue":
+        _early_exit(queue, job.id, retry=False)
+        assert _states(queue) == ["refused"]
+    else:
+        queue.finish(job.id, owner="claude", handoff_comment_id=None)
+        with queue.connect() as conn:
+            job_state.record_job_event(conn, job.id, job_state.FAILED_UNSTARTED, "never ran", 1000.0)
+            conn.execute("DELETE FROM device_slots")
+    dispatcher.reconcile_jobs()
+    retry, = queue.outstanding()
+    assert (retry.request.attempt, retry.state) == (2, "queued")
+    assert _states(queue) == ["refused"]
+    assert _flags(queue) == [] and _events(queue, job.id) == []
+
+
+def test_an_unstarted_requeue_can_fail_over_before_any_claim(tmp_path: Path, monkeypatch):
+    dispatcher, queue, now, _ = failover._rig(tmp_path, monkeypatch)
+    pool = DevicePool(queue, dispatcher.devices.config)
+    job = failover.enqueue(queue)
+    _qualify_on(pool, "claude", repo=job.request.repo)
+    pool.claim("claude")
+    pool.attach_worker(job.id, owner="claude", pid=os.getpid())
+    _early_exit(queue, job.id)
+    failover.exhaust(dispatcher, queue, job, "lane", now[0])
+    dispatcher.reconcile_jobs()
+    first, successor = failover.jobs(queue)
+    assert (first.id, successor.state) == (job.id, "queued")
+    assert successor.request.recipient != "claude"
+
+
+def test_an_unstarted_job_cancelled_with_its_ticket_leaves_no_open_submission(tmp_path: Path):
+    _, pool, queue = dispatcher_for(tmp_path, [1000.0])
+    job = _submit_on_box(pool)
+    with queue.connect() as conn:
+        conn.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state) VALUES (?, '1', 'merged')", (FREE,)
+        )
+    _early_exit(queue, job.id)
+    assert state(queue, job.id) == "cancelled"
+    assert _states(queue) == ["refused"]
+
+
 def test_a_held_retry_keeps_its_flag_while_other_work_on_the_ticket_is_placed(tmp_path: Path):
     dispatcher, pool, queue = dispatcher_for(tmp_path, [1000.0])
     job = _submit_on_box(pool)
