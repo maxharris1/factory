@@ -146,7 +146,9 @@ whose feed has not begun and whose follow-up ancestry is past the limit is parke
 once: the feeder comments, adds `follow_up.backlog_label` and removes the intake
 label. A `followup_depth_parks` row keeps GitHub's time for that intake label, and a
 later one from a trusted login releases the ticket and the parts it is split into.
-A ticket whose ancestry cannot be read waits for the next poll.
+Until then natural intake skips the ticket too. The ancestry is read again on every
+poll until the feed begins, and a ticket whose ancestry cannot be read waits for the
+next poll.
 
 Stacked branches (#205, lib/branch_stack.py): a ticket whose branch already
 exists and carries commits of another open PR is `waiting-blocked` until

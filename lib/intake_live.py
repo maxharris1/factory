@@ -295,6 +295,7 @@ class GitHubIntakeClient(GitHubReviewActions):
                     applied_by=None,
                     url=_text(item.get("html_url")) or None,
                     assignees=assignee_logins(item) or (),
+                    author=(item.get("user") or {}).get("login"),
                 )
                 if takes is None or takes(issue):
                     applied_by, applied_at = self._applied_by(repo, number, label, _text(item.get("updated_at")))

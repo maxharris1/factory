@@ -113,6 +113,8 @@ follow-up, or the PR's own number when no source issue is known. With
 `follow_up.max_depth` set, the [drain](../lib/dispatch/followups.py) also stores that
 issue's follow-up and split depths before it files anything. The walk uses filing rows
 and `split_lineage` first, then a trusted login's `Follow-up of` or `Split from` line. A
+promotion from before the `Follow-up of` line counts by its `parked on #N` text when #N is
+a parked follow-up issue. The walk ends at a filing row with stored depths and adds them. A
 cycle stores 1,000,000 for both depths. Stored depths are never recomputed, so a retry or
 a later round on the same PR keeps them after the source issue is edited. If an issue read
 fails, no depth is stored, and the filing and the PR's done wake wait for a later poll.
@@ -130,10 +132,13 @@ not start it. An issue past the limit whose feed has not begun is parked once: t
 comments, adds the backlog label, removes the intake label and records the park in
 `followup_depth_parks` with GitHub's time for that label. A later intake label from a
 trusted login releases the issue. The release also covers parts it is split into, but not
-its follow-ups. A filing row from before depths were stored takes its source issue from the
-`feeder_items` row for its PR, and the feeder stores the depths it finds. A parked issue
-with no filing row is recognized by its `Follow-ups from` title and `orch-followup` marker
-when a trusted login wrote it. If an issue read fails, the ticket waits for a later poll
+its follow-ups. Until then natural intake skips the issue too, and any issue with the
+backlog label. The feeder reads the ancestry again on every poll until the feed begins, so
+an ancestor edited while the ticket waits still counts. A filing row from before depths
+were stored takes its source issue from the `feeder_items` row for its PR, and the feeder
+stores the depths it finds. A parked issue with no filing row is recognized by its
+`Follow-ups from` title and `orch-followup` marker when a trusted login wrote it. If an
+issue read fails, the ticket waits for a later poll
 ([intake cases](../tests/test_followup_depth.py)).
 
 Review and QA can overlap. A successful journey and a valid review defect can coexist.

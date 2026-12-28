@@ -22,6 +22,7 @@ from lib.dispatch.constants import OWN_CLOSE_SETTLE_SECONDS
 from lib.dispatch.plan import (
     CYCLE_DEPTH,
     IssueAncestry,
+    WrittenIssue,
     pending_split_plans,
     read_ancestry,
     read_split_ancestors,
@@ -453,13 +454,13 @@ class _DepthPark(NamedTuple):
     released: bool
 
 
+def _has_backlog_label(context: FactoryContext, issue: IntakeIssue) -> bool:
+    backlog = context.config.follow_up_backlog_label.casefold()
+    return issue.tracker == "github" and any(label.casefold() == backlog for label in issue.labels)
+
+
 def _in_backlog(context: FactoryContext, issue: IntakeIssue) -> bool:
-    config = context.config
-    return (
-        config.mode is not None
-        and issue.tracker == "github"
-        and any(label.casefold() == config.follow_up_backlog_label.casefold() for label in issue.labels)
-    )
+    return context.config.mode is not None and _has_backlog_label(context, issue)
 
 
 def _ticket_ref(repo: str, value: str) -> Ref:
@@ -552,7 +553,6 @@ class Feeder:
         self._shared = frozenset(project.repo.lower() for project in config.projects if project.shared_repo)
         self._not_ours: dict[tuple[str, str], str] = {}  # this poll's held tickets, and why
         self._unread: set[str] = set()  # repos whose intake this poll could not list
-        self._ancestries: dict[tuple[str, str, str], IssueAncestry] = {}  # (repo, issue, body), kept for the process
         self.ledger: LockLedger | None = None
         with self.queue.connect() as connection:
             ensure_tables(connection)
@@ -1295,21 +1295,21 @@ class Feeder:
         return False
 
     def _ancestry(self, project: Project, issue: IntakeIssue) -> IssueAncestry:
-        key = (issue.repo.lower(), issue.key, issue.body)
-        if key not in self._ancestries:
-            with self.queue.connect() as connection:
-                found = read_ancestry(
-                    connection, issue.repo, int(issue.key), self.github.read_followup_issue,
-                    self._trusted_authors(project),
-                )
-            if found.recovered:
-                locked_write(
-                    self.queue.connect,
-                    lambda connection: store_recovered_filings(connection, issue.repo, found.recovered),
-                    site="_ancestry", ledger=self.ledger,
-                )
-            self._ancestries[key] = found
-        return self._ancestries[key]
+        """Read on every poll until the feed begins: an ancestor may change while the issue waits."""
+        number = int(issue.key)
+
+        def read_issue(repo: str, wanted: int) -> WrittenIssue:
+            return issue if wanted == number else self.github.read_followup_issue(repo, wanted)
+
+        with self.queue.connect() as connection:
+            found = read_ancestry(connection, issue.repo, number, read_issue, self._trusted_authors(project))
+        if found.recovered:
+            locked_write(
+                self.queue.connect,
+                lambda connection: store_recovered_filings(connection, issue.repo, found.recovered),
+                site="_ancestry", ledger=self.ledger,
+            )
+        return found
 
     def _park_past_depth(
         self, context: FactoryContext, issue: IntakeIssue, label: str, depth: int, limit: int
@@ -1415,10 +1415,15 @@ class Feeder:
                 continue
             trusted = intake_trusted(self.config, project)
             strict_label = intake.label.lower() if intake.label is not None else None
+            parks = self._depth_parks(project.repo)
             for issue in issues:
                 if issue.repo.lower() != project.repo.lower() or not _KEY.fullmatch(issue.key):
                     continue
                 if _in_backlog(context, issue):
+                    continue
+                if context.config.followup_max_depth is not None and _has_backlog_label(context, issue):
+                    continue
+                if issue.tracker == "github" and (park := parks.get(issue.key)) is not None and not park.released:
                     continue
                 lower_labels = {label.lower() for label in issue.labels}
                 if issue.tracker == "github" and strict_label is not None and strict_label in lower_labels:

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from lib import intake_pause
 from lib.dispatch.plan import CYCLE_DEPTH
 from lib.dispatch.schema import ensure_followup_filings
 from lib.dispatch.types import TrackedTicket
@@ -15,7 +16,14 @@ from lib.feeder import ensure_tables
 from lib.followups import followup_issue, followup_parent
 from lib.orch_yml import Intake, Project
 from tests.test_dispatcher import handled_outcome, setup
-from tests.test_feeder import FACTORY_MD, FakeGitHub, issue as intake_issue, make_feeder, rows as feeder_rows
+from tests.test_feeder import (
+    FACTORY_MD,
+    GITHUB_ORCH,
+    FakeGitHub,
+    issue as intake_issue,
+    make_feeder,
+    rows as feeder_rows,
+)
 from tests.test_followup_findings import (
     FOLLOWUP_A,
     FOLLOWUP_B,
@@ -27,6 +35,7 @@ from tests.test_followup_findings import (
     verdict_ticket,
 )
 from tests.test_hooks import FakeBot
+from tests.test_natural_intake import GITHUB_NATURAL_ORCH
 
 REPO = "owner/repo"
 TRUSTED = "grok-login"
@@ -41,6 +50,10 @@ def follows(parent: int, author: str = TRUSTED) -> tuple[str, str]:
 
 def splits(parent: int, author: str = TRUSTED) -> tuple[str, str]:
     return author, f"Split from #{parent}\n\n## Goal\nBuild it.\n"
+
+
+def parked_on(parent: int, author: str = TRUSTED) -> tuple[str, str]:
+    return author, f"## Goal\nFix it. This is f-1 from the #156 round 1 review, parked on #{parent}.\n"
 
 
 class DepthActions(FollowupActions):
@@ -168,6 +181,13 @@ def test_an_unset_limit_stores_no_depth_and_reads_no_issue(tmp_path: Path) -> No
         pytest.param({}, {}, {SOURCE: 20, 20: ORIGINAL}, (0, 2), id="split-lineage"),
         pytest.param({SOURCE: splits(ORIGINAL)}, {}, {}, (0, 1), id="split-from"),
         pytest.param({20: splits(ORIGINAL)}, {SOURCE: 30}, {30: 20}, (1, 2), id="mixed"),
+        pytest.param({SOURCE: parked_on(300)}, {300: ORIGINAL}, {}, (1, 0), id="promoted-in-prose"),
+        pytest.param({SOURCE: parked_on(300)}, {}, {}, (0, 0), id="prose-naming-an-ordinary-issue"),
+        pytest.param({SOURCE: parked_on(300, "stranger")}, {300: ORIGINAL}, {}, (0, 0), id="untrusted-prose"),
+        pytest.param(
+            {SOURCE: (TRUSTED, splits(20)[1] + parked_on(300)[1]), 20: parked_on(300)}, {300: ORIGINAL}, {}, (1, 1),
+            id="split-that-copied-its-parents-prose",
+        ),
     ],
 )
 def test_the_source_issue_depths_count_each_generation(
@@ -295,6 +315,24 @@ def test_a_stored_cycle_carries_to_the_next_generation(tmp_path: Path) -> None:
         connection.execute("UPDATE followup_filings SET followup_depth = ?, split_depth = ?", (CYCLE_DEPTH, CYCLE_DEPTH))
 
     assert flow.file() == (CYCLE_DEPTH, CYCLE_DEPTH)
+
+
+def test_a_stored_depth_carries_to_the_next_generation_after_its_source_is_edited(tmp_path: Path) -> None:
+    flow = Flow(tmp_path, parked={SOURCE: 20})
+    with flow.queue.connect() as connection:
+        connection.execute("UPDATE followup_filings SET followup_depth = 1, split_depth = 2")
+
+    assert flow.file() == (2, 2)
+    assert flow.actions.reads == []
+
+
+def test_a_stored_depth_of_the_prs_own_number_yields_to_the_feeders_pr_row(tmp_path: Path) -> None:
+    flow = Flow(tmp_path, parked={SOURCE: int(f"9{SOURCE}")}, bodies={20: follows(ORIGINAL)})
+    with flow.queue.connect() as connection:
+        connection.execute("UPDATE followup_filings SET followup_depth = 0, split_depth = 0")
+    record_fed_pr(flow, 20, f"9{SOURCE}")
+
+    assert flow.file() == (2, 0)
 
 
 def test_an_older_table_gains_the_columns_and_keeps_its_rows() -> None:
@@ -714,7 +752,7 @@ class IntakeGitHub(FakeGitHub):
             if label in tags:
                 by, at = self.applied[number]
                 item = intake_issue(number, labels=tags, applied_by=by, body=self.bodies[number][1])
-                listed.append(replace(item, applied_at=at))
+                listed.append(replace(item, applied_at=at, author=self.bodies[number][0]))
         return listed
 
     def add_labels(self, repo: str, number: int, labels) -> None:
@@ -735,7 +773,8 @@ class IntakeGitHub(FakeGitHub):
 
 class FeederIntake:
     def __init__(
-        self, tmp_path: Path, bodies: dict[int, tuple[str, str]], *, limit: int | None = 1, mode: str | None = None
+        self, tmp_path: Path, bodies: dict[int, tuple[str, str]], *, limit: int | None = 1, mode: str | None = None,
+        orch: str = GITHUB_ORCH,
     ) -> None:
         self.github = IntakeGitHub(bodies)
         md = FACTORY_MD
@@ -743,7 +782,9 @@ class FeederIntake:
             md = md.replace("review:", f"follow_up:\n  max_depth: {limit}\nreview:")
         if mode is not None:
             md = md.replace("review:", f"mode: {mode}\nreview:")
-        self.feeder, self.queue, _, _ = make_feeder(tmp_path, github=self.github, factory_text=md)
+        self.feeder, self.queue, _, _ = make_feeder(
+            tmp_path, orch=orch, github=self.github, factory_text=md
+        )
         self.db = tmp_path / "orch.db"
         with self.queue.connect() as connection:
             ensure_followup_filings(connection)
@@ -764,6 +805,11 @@ class FeederIntake:
                 "VALUES (?, ?, 'github', 't', 'claude', 'done', 'low', 1, 'b', ?, ?, 1, 1)",
                 (APP, str(number), str(pr), str(pr)),
             )
+
+    def filings(self) -> list[tuple[int, int, int]]:
+        with self.queue.connect() as connection:
+            stored = connection.execute("SELECT source_issue, followup_depth, split_depth FROM followup_filings")
+            return [tuple(row) for row in stored]
 
     def fed(self) -> int:
         return len(self.feeder.feed_once().fed)
@@ -898,9 +944,15 @@ def test_intake_recovers_a_legacy_filing_from_the_feeders_pr_row_and_stores_it(t
 
     [notice] = intake.notices(PROMOTED)
     assert "follow-up depth 2 " in notice
-    with intake.queue.connect() as connection:
-        stored = connection.execute("SELECT source_issue, followup_depth, split_depth FROM followup_filings").fetchall()
-    assert [tuple(row) for row in stored] == [(SOURCE, 1, 0)]
+    assert intake.filings() == [(SOURCE, 1, 0)]
+
+    intake.github.bodies[SOURCE] = (OPERATOR, "Updated source body")
+    second = 361
+    intake.github.bodies[second] = follows(PARKED, OPERATOR)
+    intake.github.label(second, at=100.0)
+
+    assert intake.fed() == 0
+    assert "follow-up depth 2 " in intake.notices(second)[0]
 
 
 @pytest.mark.parametrize(("author", "parked"), [(OPERATOR, True), ("stranger", False)])
@@ -920,14 +972,86 @@ def test_intake_recovers_a_lost_filing_from_a_trusted_follow_up_marker(
     assert ["follow-up depth 2 " in notice for notice in intake.notices(PROMOTED)] == [True] * parked
 
 
-def test_a_drain_recovers_a_legacy_filing_from_the_feeders_pr_row(tmp_path: Path) -> None:
-    flow = Flow(tmp_path, parked={SOURCE: None}, bodies={20: follows(ORIGINAL)})
+@pytest.mark.parametrize(("author", "depth"), [(OPERATOR, 1), ("stranger", 0)])
+def test_intake_recovers_a_promotion_that_names_its_parked_issue_only_in_prose(
+    tmp_path: Path, author: str, depth: int
+) -> None:
+    parked, promoted = 170, 250
+    title, body = followup_issue(APP, 156, 1, "https://x.test/1", "old", (FOLLOWUP_A,), "low")
+    intake = FeederIntake(
+        tmp_path,
+        {
+            PROMOTED: follows(PARKED, OPERATOR), promoted: parked_on(parked, OPERATOR), parked: (author, body),
+        },
+    )
+    intake.github.titles[parked] = title
+    intake.fed_before(100, 156)
+    intake.fed_before(promoted, 275)
+    intake.legacy_filing(PARKED, 275)
+    intake.github.label(PROMOTED, at=100.0)
+
+    assert intake.fed() == (0 if depth else 1)
+    assert intake.filings() == [(promoted, depth, 0)]
+
+
+def test_intake_checks_the_ancestry_again_while_a_feed_waits(tmp_path: Path) -> None:
+    intake = FeederIntake(tmp_path, {PROMOTED: follows(SOURCE, OPERATOR)})
+    intake.github.label(PROMOTED, at=100.0)
+    with intake.queue.connect() as connection:
+        intake_pause.pause(connection, actor=OPERATOR, now=1.0)
+    assert (intake.fed(), intake.notices(PROMOTED)) == (0, [])
+
+    intake.github.bodies[SOURCE] = follows(ORIGINAL, OPERATOR)
+    with intake.queue.connect() as connection:
+        intake_pause.resume(connection)
+
+    assert intake.fed() == 0
+    assert intake.github.tags[PROMOTED] == (BACKLOG,)
+    assert not intake.github.pulls
+
+
+def test_a_waiting_original_costs_no_issue_read(tmp_path: Path) -> None:
+    intake = FeederIntake(tmp_path, {PROMOTED: (OPERATOR, "An original ticket.")})
+    intake.github.label(PROMOTED, at=100.0)
+
+    assert intake.fed() == 1
+    assert intake.github.reads == []
+
+
+def test_a_depth_park_also_keeps_an_issue_out_of_natural_intake_until_its_release(tmp_path: Path) -> None:
+    idea, rough, filed_over_limit = "factory:idea", 370, 371
+    intake = past_the_cap(tmp_path, orch=GITHUB_NATURAL_ORCH)
+    intake.github.tags[PROMOTED] = (READY, idea)
+    intake.github.bodies[rough] = (OPERATOR, "A rough idea.")
+    intake.github.tags[rough] = (idea,)
+    intake.github.applied[rough] = (OPERATOR, 100.0)
+    intake.github.bodies[filed_over_limit] = (OPERATOR, "Parked by the dispatcher.")
+    intake.github.tags[filed_over_limit] = (idea, BACKLOG)
+    intake.github.applied[filed_over_limit] = (OPERATOR, 100.0)
+
+    reports = [intake.feeder.feed_once() for _ in range(2)]
+
+    assert [(len(report.fed), report.natural_queued) for report in reports] == [(0, 1), (0, 0)]
+    assert intake.github.tags[PROMOTED] == (idea, BACKLOG)
+    assert len(intake.github.pulls) == 1
+
+    intake.github.label(PROMOTED, at=200.0)
+
+    assert intake.fed() == 1
+
+
+def record_fed_pr(flow: Flow, issue: int, pr: str) -> None:
     with flow.queue.connect() as connection:
         ensure_tables(connection)
         connection.execute(
             "INSERT INTO feeder_items (repo, issue, tracker, title, harness, state, risk, issue_created_at, "
-            "pr_number, first_seen_at, seen_at) VALUES (?, '20', 'github', 't', 'claude', 'done', 'low', 1, ?, 1, 1)",
-            (REPO, f"9{SOURCE}"),
+            "pr_number, first_seen_at, seen_at) VALUES (?, ?, 'github', 't', 'claude', 'done', 'low', 1, ?, 1, 1)",
+            (REPO, str(issue), pr),
         )
+
+
+def test_a_drain_recovers_a_legacy_filing_from_the_feeders_pr_row(tmp_path: Path) -> None:
+    flow = Flow(tmp_path, parked={SOURCE: None}, bodies={20: follows(ORIGINAL)})
+    record_fed_pr(flow, 20, f"9{SOURCE}")
 
     assert flow.file() == (2, 0)

@@ -50,6 +50,7 @@ FOLLOWUP_URGENT_LABELS = frozenset({"urgent", "priority:urgent"})
 DEFAULT_FOLLOWUP_INTAKE_LABEL = "factory:ready"
 _SPLIT_FROM = re.compile(r"^Split from #(\d{1,18})\b")
 _FOLLOWUP_OF = re.compile(r"^Follow-up of #([1-9]\d{0,17})\b")
+_PARKED_ON = re.compile(r"\bparked on #([1-9]\d{0,17})\b", re.IGNORECASE)
 _FOLLOWUP_MARKER = re.compile(r"<!-- orch-followup verdict=\S+ -->")
 _SPLIT_LINK = re.compile(r"<!-- orch-split-link plan=\S+ -->")
 _SPLIT_INTO = re.compile(r"^\W{0,4}Split into #(\d+)\b", re.IGNORECASE)
@@ -933,6 +934,12 @@ def split_parent(body: str) -> int | None:
 
 def followup_parent(body: str) -> int | None:
     return _first_parent(_FOLLOWUP_OF, body)
+
+
+def parked_on_issues(body: str) -> tuple[int, ...]:
+    """The issues a body says its work was parked on: how promotions named them before `Follow-up of`."""
+    found = (int(number) for line in non_fenced_lines(body) for number in _PARKED_ON.findall(line))
+    return tuple(dict.fromkeys(found))
 
 
 def parked_followup_pr(title: str, body: str) -> int | None:
