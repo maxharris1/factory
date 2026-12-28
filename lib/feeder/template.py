@@ -501,6 +501,7 @@ class IntakeIssue:
     linear_project: str | None = None
     assignee: str | None = None  # the Linear assignee's user id
     assignees: tuple[str, ...] = ()  # GitHub logins
+    applied_at: float | None = None  # GitHub's time for the event applied_by comes from
 
     @property
     def urgent(self) -> bool:

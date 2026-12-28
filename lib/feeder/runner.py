@@ -17,9 +17,17 @@ from lib import attention, intake_pause, lane_limit, live_settings, merged_sourc
 from lib.branch_stack import OpenPull, stack_wait, stacked_pulls
 from lib.device_pool import account_loads, free_slots, harness_placeable, placement_blocked, slots_in_use
 from lib.device_sync import Blocked
-from lib.dispatch.bookkeeping import LockLedger, bookkeeping_write, must_write
+from lib.dispatch.bookkeeping import LockLedger, bookkeeping_write, locked_write, must_write
 from lib.dispatch.constants import OWN_CLOSE_SETTLE_SECONDS
-from lib.dispatch.plan import pending_split_plans, read_split_ancestors
+from lib.dispatch.plan import (
+    CYCLE_DEPTH,
+    IssueAncestry,
+    pending_split_plans,
+    read_ancestry,
+    read_split_ancestors,
+    store_recovered_filings,
+)
+from lib.dispatch.schema import ensure_followup_depth_parks
 from lib.dispatch.types import (
     BaseCheck,
     FailedCheck,
@@ -108,7 +116,7 @@ from lib.feeder_gates import (
     linear_status,
     stacked_lines,
 )
-from lib.followups import has_marker, split_marker_plans, split_parent
+from lib.followups import FollowupIssueSnapshot, has_marker, split_marker_plans, split_parent
 from lib.github_actions import TIMEOUT_SECONDS
 from lib.journeys import NO_VERIFY, map_ids, map_problems, qa_plan
 from lib.main_fix import (
@@ -282,6 +290,8 @@ class GitHubIntake(Protocol):
 
     def issue_record(self, repo: str, number: int) -> IssueRecord: ...
 
+    def read_followup_issue(self, repo: str, number: int) -> FollowupIssueSnapshot: ...
+
     def open_labelled(self, repo: str, label: str) -> Sequence[IssueRecord]: ...
 
     def post_issue_comment_once(self, repo: str, number: int, body: str, marker: str) -> str: ...
@@ -438,6 +448,11 @@ class _StateWrite(NamedTuple):
     issue: str
 
 
+class _DepthPark(NamedTuple):
+    label_applied_at: float | None
+    released: bool
+
+
 def _in_backlog(context: FactoryContext, issue: IntakeIssue) -> bool:
     config = context.config
     return (
@@ -537,9 +552,11 @@ class Feeder:
         self._shared = frozenset(project.repo.lower() for project in config.projects if project.shared_repo)
         self._not_ours: dict[tuple[str, str], str] = {}  # this poll's held tickets, and why
         self._unread: set[str] = set()  # repos whose intake this poll could not list
+        self._ancestries: dict[tuple[str, str, str], IssueAncestry] = {}  # (repo, issue, body), kept for the process
         self.ledger: LockLedger | None = None
         with self.queue.connect() as connection:
             ensure_tables(connection)
+            ensure_followup_depth_parks(connection)
 
     @property
     def projects(self) -> tuple[Project, ...]:
@@ -839,7 +856,8 @@ class Feeder:
                 continue
             intake = project.intake
             assert intake is not None
-            if context.config.mode is not None and any(
+            reserved = context.config.mode is not None or context.config.followup_max_depth is not None
+            if reserved and any(
                 label and label.casefold() == context.config.follow_up_backlog_label.casefold()
                 for label in (intake.label, intake.natural_label)
             ):
@@ -860,14 +878,17 @@ class Feeder:
             errors += self._close_repo_split_parents(project, label, now)
         return errors
 
+    def _trusted_authors(self, project: Project) -> frozenset[str]:
+        return frozenset(
+            login.lower() for login in intake_trusted(self.config, project) | self.config.trusted_logins.keys()
+        )
+
     def _trusted_parts(
         self, project: Project, parent: int, children: Iterable[IssueRecord]
     ) -> list[IssueRecord]:
         """The children whose `Split from` line counts: a trusted login wrote the
         issue, or split_lineage records the split."""
-        trusted = {
-            login.lower() for login in intake_trusted(self.config, project) | self.config.trusted_logins.keys()
-        }
+        trusted = self._trusted_authors(project)
         with self.queue.connect() as connection:
             return [
                 child for child in children
@@ -1177,10 +1198,12 @@ class Feeder:
             read.add(project.repo.lower())
             trusted = intake_trusted(self.config, project)
             local = [active for active in rows if active.repo.lower() == project.repo.lower()]
+            parks = self._depth_parks(project.repo)
             for issue in issues:
                 if issue.repo.lower() != project.repo.lower() or not _KEY.fullmatch(issue.key):
                     continue
-                if _in_backlog(context, issue):
+                park = parks.get(issue.key) if issue.tracker == "github" else None
+                if _in_backlog(context, issue) and (park is None or park.released):
                     continue
                 if not self._takes(project, issue, started) or self._let_go(issue):
                     continue
@@ -1214,6 +1237,20 @@ class Feeder:
                         continue
                     if issue.applied_by not in trusted:
                         continue
+                    if index in labels and row is None:
+                        try:
+                            with self.write_scope(project.repo, ours=True):
+                                if not self._within_followup_depth(project, context, issue, labels[index], parks):
+                                    continue
+                        except ForeignTicketError:
+                            continue
+                        except Exception as exc:
+                            errors += 1
+                            self.log(
+                                f"feeder: {issue.repo}#{issue.key} not fed: its follow-up depth check failed: "
+                                f"{safe_ship_error(exc)}"
+                            )
+                            continue
                 found.append(
                     _Candidate(
                         project=project,
@@ -1224,6 +1261,97 @@ class Feeder:
                     )
                 )
         return found, read, errors
+
+    def _depth_parks(self, repo: str) -> dict[str, _DepthPark]:
+        with self.queue.connect() as connection:
+            return {
+                str(issue): _DepthPark(applied_at, released_at is not None)
+                for issue, applied_at, released_at in connection.execute(
+                    "SELECT issue, label_applied_at, released_at FROM followup_depth_parks WHERE repo = ?",
+                    (repo.lower(),),
+                )
+            }
+
+    def _within_followup_depth(
+        self, project: Project, context: FactoryContext, issue: IntakeIssue, label: str,
+        parks: Mapping[str, _DepthPark],
+    ) -> bool:
+        """Whether intake may take issue under follow_up.max_depth, parking or releasing it as needed."""
+        park = parks.get(issue.key)
+        if park is not None and not park.released and (issue.applied_at or 0.0) > (park.label_applied_at or 0.0):
+            self._release_from_depth_park(context, issue)
+            return True
+        limit = context.config.followup_max_depth
+        if limit is None or (park is not None and park.released):
+            return True
+        if self._feed_begun(issue.repo.lower(), issue.key):
+            return True
+        ancestry = self._ancestry(project, issue)
+        if ancestry.depths.followup_depth <= limit:
+            return True
+        if any((held := parks.get(str(number))) and held.released for number in ancestry.split_from):
+            return True
+        self._park_past_depth(context, issue, label, ancestry.depths.followup_depth, limit)
+        return False
+
+    def _ancestry(self, project: Project, issue: IntakeIssue) -> IssueAncestry:
+        key = (issue.repo.lower(), issue.key, issue.body)
+        if key not in self._ancestries:
+            with self.queue.connect() as connection:
+                found = read_ancestry(
+                    connection, issue.repo, int(issue.key), self.github.read_followup_issue,
+                    self._trusted_authors(project),
+                )
+            if found.recovered:
+                locked_write(
+                    self.queue.connect,
+                    lambda connection: store_recovered_filings(connection, issue.repo, found.recovered),
+                    site="_ancestry", ledger=self.ledger,
+                )
+            self._ancestries[key] = found
+        return self._ancestries[key]
+
+    def _park_past_depth(
+        self, context: FactoryContext, issue: IntakeIssue, label: str, depth: int, limit: int
+    ) -> None:
+        repo, number = issue.repo, int(issue.key)
+        backlog = context.config.follow_up_backlog_label
+        locked_write(
+            self.queue.connect,
+            lambda connection: connection.execute(
+                "INSERT OR IGNORE INTO followup_depth_parks (repo, issue, parked_at, label_applied_at) "
+                "VALUES (?, ?, ?, ?)",
+                (repo.lower(), number, self.queue.now(), issue.applied_at),
+            ),
+            site="_park_past_depth", ledger=self.ledger,
+        )
+        why = "its follow-up ancestry is a cycle" if depth >= CYCLE_DEPTH else f"it is at follow-up depth {depth}"
+        marker = f"<!-- orch-followup-depth issue={number} -->"
+        self.github.post_issue_comment_once(
+            repo, number,
+            f"Parked under `{backlog}`: {why} and `follow_up.max_depth` is {limit}. "
+            f"To build it anyway, a trusted login adds `{label}` again.\n\n{marker}",
+            marker,
+        )
+        self.github.add_labels(repo, number, (backlog,))
+        # Last: while the intake label is on, the next poll retries the steps above.
+        self.github.remove_issue_label(repo, number, label)
+        self.log(f"feeder: parked {repo}#{number}: {why}, follow_up.max_depth is {limit}")
+
+    def _release_from_depth_park(self, context: FactoryContext, issue: IntakeIssue) -> None:
+        backlog = context.config.follow_up_backlog_label.casefold()
+        for name in issue.labels:
+            if name.casefold() == backlog:
+                self.github.remove_issue_label(issue.repo, int(issue.key), name)
+        locked_write(
+            self.queue.connect,
+            lambda connection: connection.execute(
+                "UPDATE followup_depth_parks SET released_at = ? WHERE repo = ? AND issue = ?",
+                (self.queue.now(), issue.repo.lower(), int(issue.key)),
+            ),
+            site="_release_from_depth_park", ledger=self.ledger,
+        )
+        self.log(f"feeder: {issue.repo}#{issue.key} released from its follow-up depth park by {issue.applied_by}")
 
     def _feeder_started_keys(self) -> set[tuple[str, str]]:
         """(repo, issue) already feeding, fed, done, closed or abandoned."""
@@ -1706,7 +1834,7 @@ class Feeder:
             issue_open: bool | None = None
             feed_begun = False
             if row is not None and row.issue is not None:
-                feed_begun = self._main_fix_feed_begun(repo, row.issue)
+                feed_begun = self._feed_begun(repo, row.issue)
                 try:
                     if line.project.shared_repo:
                         record = self.github.issue_record(line.project.repo, row.issue)
@@ -1840,7 +1968,7 @@ class Feeder:
             ).fetchall()
         return [(int(pr), float(at)) for pr, at in found]
 
-    def _main_fix_feed_begun(self, repo: str, issue: int) -> bool:
+    def _feed_begun(self, repo: str, issue: int | str) -> bool:
         with self.queue.connect() as connection:
             found = connection.execute(f"SELECT 1 {_FEED_BEGUN}", (repo, str(issue), *HOLDING)).fetchone()
         return found is not None

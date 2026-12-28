@@ -125,6 +125,17 @@ issue again. A cycle is over every limit. The done wake for that verdict names n
 so nobody is asked to triage it. The blocking findings in the same verdict still queue a fix
 ([depth tests](../tests/test_followup_depth.py)).
 
+The feeder applies the same limit at GitHub intake, so labelling a deeper follow-up does
+not start it. An issue past the limit whose feed has not begun is parked once: the feeder
+comments, adds the backlog label, removes the intake label and records the park in
+`followup_depth_parks` with GitHub's time for that label. A later intake label from a
+trusted login releases the issue. The release also covers parts it is split into, but not
+its follow-ups. A filing row from before depths were stored takes its source issue from the
+`feeder_items` row for its PR, and the feeder stores the depths it finds. A parked issue
+with no filing row is recognized by its `Follow-ups from` title and `orch-followup` marker
+when a trusted login wrote it. If an issue read fails, the ticket waits for a later poll
+([intake cases](../tests/test_followup_depth.py)).
+
 Review and QA can overlap. A successful journey and a valid review defect can coexist.
 A changed head or a resumed run needs its own evidence reconciliation. Use
 [the cross-harness replay](../docs/architecture/handoff-replay.md) to trace what survives.

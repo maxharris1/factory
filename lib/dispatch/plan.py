@@ -41,6 +41,7 @@ from lib.followups import (
     approved_design_refs,
     followup_parent,
     missing_qa_parts,
+    parked_followup_pr,
     proposed_split,
     slice_sections,
     split_comment,
@@ -79,10 +80,14 @@ class SplitAncestor:
     parent_pr: int
 
 
+def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
+    return connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+    ).fetchone() is not None
+
+
 def _recorded_split(connection: sqlite3.Connection, repo: str, issue: int) -> SplitAncestor | None:
-    if not connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'split_lineage'"
-    ).fetchone():
+    if not _table_exists(connection, "split_lineage"):
         return None
     row = connection.execute(
         "SELECT parent_issue, parent_pr FROM split_lineage WHERE repo = ? AND child_issue = ?",
@@ -121,17 +126,117 @@ def trusted_github_logins(
     return frozenset(login.lower() for login in (*trusted_logins.get("github", ()), *(intake_trusted or ())))
 
 
-def _recorded_filing(connection: sqlite3.Connection, repo: str, issue: int) -> tuple[int | None, int | None] | None:
+@dataclass(frozen=True)
+class _Filing:
+    ticket_id: str
+    source_issue: int | None
+    followup_depth: int | None
+
+
+@dataclass(frozen=True)
+class RecoveredFiling:
+    """A followup_filings row from before depths were stored, with the ones its ancestry gives."""
+
+    ticket_id: str
+    issue: int
+    source_issue: int
+    depths: IssueDepths
+
+
+@dataclass(frozen=True)
+class IssueAncestry:
+    depths: IssueDepths
+    split_from: tuple[int, ...]  # ancestors reached through splits alone, nearest first
+    recovered: tuple[RecoveredFiling, ...]
+
+
+def _fed_issue(connection: sqlite3.Connection, repo: str, pr: int | str) -> int | None:
+    if not _table_exists(connection, "feeder_items"):
+        return None
+    row = connection.execute(
+        "SELECT CAST(issue AS INTEGER) FROM feeder_items WHERE repo = ? AND pr_number = ? AND tracker = 'github'",
+        (repo.lower(), str(pr)),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def _recorded_filing(connection: sqlite3.Connection, repo: str, issue: int) -> _Filing | None:
+    if not _table_exists(connection, "followup_filings"):
+        return None
     row = connection.execute(
         """
-        SELECT source_issue, followup_depth FROM followup_filings
+        SELECT ticket_id, source_issue, followup_depth FROM followup_filings
         WHERE repo = ? AND issue_number = ?
         ORDER BY COALESCE(followup_depth, -1) DESC, source_issue IS NULL, created_at DESC, comment_id DESC
         LIMIT 1
         """,
         (repo.lower(), issue),
     ).fetchone()
-    return None if row is None else (row[0], row[1])
+    if row is None:
+        return None
+    ticket_id, source, depth = row
+    if source is None or str(source) == ticket_id:  # the PR's own number stands in for an unknown source
+        source = _fed_issue(connection, repo, ticket_id) or source
+    return _Filing(ticket_id, source, depth)
+
+
+def read_ancestry(
+    connection: sqlite3.Connection,
+    repo: str,
+    issue: int,
+    read_issue: Callable[[str, int], FollowupIssueSnapshot],
+    trusted: Collection[str],
+) -> IssueAncestry:
+    followups = splits = 0
+    seen = {issue}
+    split_from: list[int] = []
+    legacy: list[tuple[str, int, int, int, int]] = []
+    promoted = False  # a parent reached by a `Follow-up of` line may also be parked: count that edge once
+
+    def ancestry(total: IssueDepths) -> IssueAncestry:
+        recovered = tuple(
+            RecoveredFiling(
+                ticket_id, number, source,
+                _CYCLE if total == _CYCLE
+                else IssueDepths(total.followup_depth - below, total.split_depth - splits_below),
+            )
+            for ticket_id, number, source, below, splits_below in legacy
+        )
+        return IssueAncestry(total, tuple(split_from), recovered)
+
+    while True:
+        parent: int | None
+        parked = split = follows = False
+        if (filing := _recorded_filing(connection, repo, issue)) is not None:
+            parent, parked = filing.source_issue, True
+        elif (recorded := _recorded_split(connection, repo, issue)) is not None:
+            parent, split = recorded.parent_issue, True
+        else:
+            source = read_issue(repo, issue)
+            written = (source.author or "").lower() in trusted
+            body = source.body if written else ""
+            if (parent := followup_parent(body)) is not None:
+                follows = True
+            elif (parent := split_parent(body)) is not None:
+                split = True
+            elif written and (pr := parked_followup_pr(source.title, body)) is not None:
+                parent, parked = _fed_issue(connection, repo, pr), True
+        if parked or promoted:
+            followups += 1
+        splits += split
+        if filing is not None and filing.followup_depth is not None and filing.followup_depth >= CYCLE_DEPTH:
+            return ancestry(_CYCLE)
+        if parent is None:
+            return ancestry(IssueDepths(followups, splits))
+        if filing is not None and filing.followup_depth is None:
+            legacy.append((filing.ticket_id, issue, parent, followups, splits))
+        if parent in seen:
+            return ancestry(_CYCLE)
+        if split and not followups:
+            split_from.append(parent)
+        promoted = follows
+        seen.add(parent)
+        issue = parent
 
 
 def read_depths(
@@ -141,33 +246,22 @@ def read_depths(
     read_issue: Callable[[str, int], FollowupIssueSnapshot],
     trusted: Collection[str],
 ) -> IssueDepths:
-    followups = splits = 0
-    seen = {issue}
-    while True:
-        parent: int | None
-        if (filing := _recorded_filing(connection, repo, issue)) is not None:
-            parent, stored_depth = filing
-            if stored_depth is not None and stored_depth >= CYCLE_DEPTH:
-                return _CYCLE
-            followups += 1
-        elif (split := _recorded_split(connection, repo, issue)) is not None:
-            parent = split.parent_issue
-            splits += 1
-        else:
-            source = read_issue(repo, issue)
-            body = source.body if (source.author or "").lower() in trusted else ""
-            if (parent := followup_parent(body)) is not None:
-                counted_by_parent_filing = _recorded_filing(connection, repo, parent) is not None
-                if not counted_by_parent_filing:
-                    followups += 1
-            elif (parent := split_parent(body)) is not None:
-                splits += 1
-        if parent is None:
-            return IssueDepths(followups, splits)
-        if parent in seen:
-            return _CYCLE
-        seen.add(parent)
-        issue = parent
+    return read_ancestry(connection, repo, issue, read_issue, trusted).depths
+
+
+def store_recovered_filings(
+    connection: sqlite3.Connection, repo: str, recovered: Iterable[RecoveredFiling]
+) -> None:
+    connection.executemany(
+        """
+        UPDATE followup_filings SET source_issue = ?, followup_depth = ?, split_depth = ?
+        WHERE repo = ? AND ticket_id = ? AND issue_number = ? AND followup_depth IS NULL
+        """,
+        [
+            (row.source_issue, row.depths.followup_depth, row.depths.split_depth, repo.lower(), row.ticket_id, row.issue)
+            for row in recovered
+        ],
+    )
 
 
 def _split_limit_reason(parent_of: Callable[[int], int | None], issue: int, limit: int) -> str | None:

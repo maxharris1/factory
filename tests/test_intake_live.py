@@ -48,8 +48,10 @@ def test_github_intake_reads_labelled_issues_and_who_applied_the_label() -> None
     gh.route(events(85), ok([
         {"event": "labeled", "label": {"name": "factory:ready"}, "actor": {"login": "drive-by"}},
         {"event": "unlabeled", "label": {"name": "factory:ready"}, "actor": {"login": "maxharris1"}},
-        {"event": "labeled", "label": {"name": "factory:ready"}, "actor": {"login": "maxharris1"}},
-        {"event": "labeled", "label": {"name": "bug"}, "actor": {"login": "someone"}},
+        {"event": "labeled", "label": {"name": "factory:ready"}, "actor": {"login": "maxharris1"},
+         "created_at": "1970-01-01T00:01:40Z"},
+        {"event": "labeled", "label": {"name": "bug"}, "actor": {"login": "someone"},
+         "created_at": "1970-01-01T00:03:20Z"},
     ]))
     client = GitHubIntakeClient(gh)
 
@@ -57,6 +59,7 @@ def test_github_intake_reads_labelled_issues_and_who_applied_the_label() -> None
 
     assert [(item.key, item.applied_by, item.bug) for item in found] == [("85", "maxharris1", True)]
     assert found[0].created_at > 0
+    assert found[0].applied_at == 100.0
     client.github_intake("owner/app", "factory:ready")
     assert gh.count(events(85)) == 1  # cached until the issue's updated_at changes
 

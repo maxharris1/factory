@@ -254,7 +254,7 @@ class GitHubIntakeClient(GitHubReviewActions):
         super().__init__(*args, **kwargs)
         self.list_pages = list_pages
         self._closed_pages: dict[str, tuple[float, dict[str, _ClosedPage]]] = {}
-        self._applied: dict[tuple[str, int, str, str], str | None] = {}
+        self._applied: dict[tuple[str, int, str, str], tuple[str | None, float | None]] = {}
         self.clock: Callable[[], float] = time.monotonic
         self._open_pull_pages: dict[
             tuple[str, str | None], tuple[float, dict[int, OpenPull], str | None]
@@ -297,8 +297,8 @@ class GitHubIntakeClient(GitHubReviewActions):
                     assignees=assignee_logins(item) or (),
                 )
                 if takes is None or takes(issue):
-                    applied_by = self._applied_by(repo, number, label, _text(item.get("updated_at")))
-                    issue = replace(issue, applied_by=applied_by)
+                    applied_by, applied_at = self._applied_by(repo, number, label, _text(item.get("updated_at")))
+                    issue = replace(issue, applied_by=applied_by, applied_at=applied_at)
                 found.append(issue)
         return found
 
@@ -383,11 +383,13 @@ class GitHubIntakeClient(GitHubReviewActions):
         endpoint = f"{_repo_path(repo)}/issues?state=open&labels={quote(label, safe='')}&per_page=100"
         return sorted(map(_issue_record, _issue_items(self._pages(endpoint, use_cache=False))), key=lambda i: i.number)
 
-    def _applied_by(self, repo: str, number: int, label: str, updated_at: str) -> str | None:
+    def _applied_by(
+        self, repo: str, number: int, label: str, updated_at: str
+    ) -> tuple[str | None, float | None]:
         key = (repo.lower(), number, label, updated_at)
         if key in self._applied:
             return self._applied[key]
-        actor: str | None = None
+        applied: tuple[str | None, float | None] = (None, None)
         for page in self._pages(f"{_repo_path(repo)}/issues/{number}/events?per_page=100"):
             if not isinstance(page, list):
                 raise GitHubAdapterError("issue events page is not a list")
@@ -399,9 +401,9 @@ class GitHubIntakeClient(GitHubReviewActions):
                     and event["label"].get("name") == label
                 ):
                     login = (event.get("actor") or {}).get("login")
-                    actor = login if isinstance(login, str) else None
-        self._applied[key] = actor
-        return actor
+                    applied = (login if isinstance(login, str) else None, _epoch(event.get("created_at")))
+        self._applied[key] = applied
+        return applied
 
     def ref_statuses(self, refs: Collection[Ref]) -> dict[Ref, RefStatus]:
         """Whether each GitHub issue or PR is done: one cached GraphQL read
