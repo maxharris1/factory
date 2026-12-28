@@ -66,7 +66,8 @@ clone and no cache.
 
 A GitHub ticket_id is the PR number. Every error is a GitHubAdapterError,
 which is a ShipError. Its safe_detail never holds gh's stdout or stderr,
-so no response body, URL or token reaches ship_intents.error.
+so no response body, URL or token reaches ship_intents.error. Its
+stderr_summary is gh's last stderr line, scrubbed and capped, for a log line.
 """
 
 from __future__ import annotations
@@ -87,6 +88,7 @@ from typing import Any, TypeVar
 from urllib.parse import quote
 
 from lib import watchdog
+from lib.dispatch.errors_text import scrub_detail
 from lib.dispatch.helpers import _base_mismatch
 from lib.dispatch.types import (
     ACTIONS_READ_MISSING,
@@ -175,6 +177,9 @@ CI_SKIP_DIRECTIVE = re.compile(r"\[(?:skip\s+ci|ci\s+skip|no\s+ci|skip\s+actions
 _CO_AUTHOR = re.compile(r"co-authored-by: .{1,200}", re.IGNORECASE)
 _SKIP_CHECKS = re.compile(r"^\s*skip-checks\s*:", re.IGNORECASE)
 _HTTP_STATUS = re.compile(r"\(HTTP ([0-9]{3})\)")
+_QUOTED_URL = re.compile(r'"(https?://[^"\s]*)"')
+_SOCKET_PAIR = re.compile(r"\S+->\S+ ?")
+_STDERR_SUMMARY_LIMIT = 160
 _INCLUDED_STATUS = re.compile(r"^HTTP/\S+\s+([0-9]{3})\b")
 _GRAPHQL_ERROR_TYPE = re.compile(r'"type"\s*:\s*"([A-Z][A-Z_]{0,39})"')
 _NODE_ID = re.compile(r"[A-Za-z0-9_=+/-]{4,128}")
@@ -228,12 +233,14 @@ class GitHubAdapterError(ShipError, HttpAdapterError):
         http_status: int | None = None,
         api_message: str | None = None,
         rate_limited: bool = False,
+        stderr_summary: str | None = None,
     ):
         super().__init__(message)
         self.safe_detail = message if safe_detail is None else safe_detail
         self.http_status = http_status
         self.api_message = api_message
         self.rate_limited = rate_limited
+        self.stderr_summary = stderr_summary
 
 
 class PullFilesDisagree(GitHubAdapterError):
@@ -254,6 +261,7 @@ class PartialPullStates(GitHubAdapterError):
             http_status=failure.http_status,
             api_message=failure.api_message,
             rate_limited=failure.rate_limited,
+            stderr_summary=failure.stderr_summary,
         )
         self.states = states
 
@@ -1967,6 +1975,7 @@ class GitHubReviewActions:
                 http_status=status,
                 api_message=_api_message(body),
                 rate_limited=rate_limited(status, result.stdout, result.stderr),
+                stderr_summary=_stderr_summary(result.stderr),
             )
         return body
 
@@ -2985,6 +2994,15 @@ def _without_headers(stdout: str) -> str:
         return stdout
     found = re.search(r"\r?\n\r?\n", stdout)
     return stdout[found.end() :] if found is not None else ""
+
+
+def _stderr_summary(stderr: str) -> str | None:
+    lines = [line for line in stderr.splitlines() if line.strip()]
+    if not lines:
+        return None
+    # scrub_detail cuts at the first quote or ">", which Go's network errors put before the cause.
+    line = _SOCKET_PAIR.sub("", _QUOTED_URL.sub(r"\1", lines[-1]))
+    return scrub_detail(line)[:_STDERR_SUMMARY_LIMIT] or None
 
 
 def _api_message(stdout: str) -> str | None:

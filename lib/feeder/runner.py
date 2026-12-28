@@ -80,6 +80,7 @@ from lib.feeder.store import (
     split_undecided,
 )
 from lib.feeder.template import (
+    HELD_MARKER,
     ORCHESTRATOR,
     Defect,
     IntakeIssue,
@@ -95,6 +96,7 @@ from lib.feeder.template import (
     _stack_line,
     _start_commit_message,
     _ticket_name,
+    held_note,
     parse_intake,
 )
 from lib.feeder_gates import (
@@ -476,6 +478,11 @@ def _state_write(
     return _StateWrite(state, error, reason, candidate.issue.repo.lower(), candidate.issue.key)
 
 
+def _logged_error(exc: Exception) -> str:
+    summary = getattr(exc, "stderr_summary", None)
+    return safe_ship_error(exc) + (f" (stderr: {summary})" if summary else "")
+
+
 class _Held(Exception):
     def __init__(self, wait: Wait):
         super().__init__(wait.reason)
@@ -552,6 +559,7 @@ class Feeder:
         self._base_notes: set[tuple[str, int, str, str, str]] = set()
         self._assignee_notes: set[tuple[str, str, tuple[str, ...]]] = set()
         self._main_fix_notes: set[tuple[str, int]] = set()
+        self._held_notes: set[tuple[str, int]] = set()
         self._shared = frozenset(project.repo.lower() for project in config.projects if project.shared_repo)
         self._not_ours: dict[tuple[str, str], str] = {}  # this poll's held tickets, and why
         self._unread: set[str] = set()  # repos whose intake this poll could not list
@@ -755,7 +763,7 @@ class Feeder:
                 writes.append(_state_write(candidate, "error", error=safe_ship_error(exc)))
                 self.log(
                     f"feeder: {candidate.issue.repo}#{candidate.issue.key} "
-                    f"not fed yet: {safe_ship_error(exc)}"
+                    f"not fed yet: {_logged_error(exc)}"
                 )
                 continue
             if ref is None:
@@ -779,6 +787,7 @@ class Feeder:
                 )
                 self.log(f"feeder: {candidate.issue.repo}#{candidate.issue.key} shares {shares}")
         self._set_states(writes)
+        errors += self._note_held(candidates, writes)
         if gate_read:
             self._sync_idle(blocked_on, busy, read_repos, now)
         natural_queued, natural_errors = (0, 0) if paused else self._feed_natural_intake(contexts)
@@ -793,6 +802,34 @@ class Feeder:
             refused=len(refused),
             natural_queued=natural_queued,
         )
+
+    def _note_held(self, candidates: Sequence[_Candidate], writes: Sequence[_StateWrite]) -> int:
+        parked = {(w.repo, w.issue): w.reason for w in writes if w.state == "waiting-blocked"}
+        errors = 0
+        for candidate in candidates:
+            issue = candidate.issue
+            reason = parked.get((issue.repo.lower(), issue.key))
+            if reason is None:
+                continue
+            recorded = self._row(candidate)["pr_number"]
+            if recorded is None:
+                continue
+            repo, number = candidate.project.repo, int(recorded)
+            if (repo, number) in self._held_notes:
+                continue
+            try:
+                if self.github.pull_state(repo, number) != "open":
+                    continue
+                with self.write_scope(issue.repo, issue=issue.key):
+                    self.github.post_issue_comment_once(repo, number, held_note(reason), HELD_MARKER)
+            except ForeignTicketError:
+                continue
+            except Exception as exc:
+                errors += 1
+                self.log(f"feeder: {repo} PR #{number} not marked held yet: {_logged_error(exc)}")
+                continue
+            self._held_notes.add((repo, number))
+        return errors
 
     def _retire_abandoned(self) -> bool:
         """A fed or done row whose ticket the dispatcher abandoned is abandoned, or split-parent if auto-split."""

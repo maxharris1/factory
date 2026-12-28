@@ -29,6 +29,14 @@ add the intake label after the park; the feeder then removes the backlog label i
 natural intake label releases nothing
 ([intake cases](../tests/test_followup_depth.py)).
 
+## Read a held feed
+
+When a feed fails after its PR opened and another ticket then takes its path or conflict, the
+feeder parks the ticket and comments once on the PR with the reason it is held. When that
+clears, it posts the missing go for the same PR ([parked feeds](../tests/test_feeder_resume_conflict.py)).
+A `not fed yet` line in the poll log ends with `gh`'s scrubbed stderr summary when it left one
+([log cases](../tests/test_feeder.py)).
+
 ## Check who may approve
 
 An approval is a go that lifts a cap or sends a held PR back, a hold ok, a retry,

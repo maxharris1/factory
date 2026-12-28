@@ -2701,6 +2701,33 @@ def test_gh_failure_safe_detail_keeps_status_but_no_output() -> None:
     assert raised.value.safe_detail == "gh api GET git/ref/heads/main exited 1 (HTTP 401)"
 
 
+@pytest.mark.parametrize(
+    ("stderr", "summary"),
+    [
+        (f'Post "https://api.github.com/{REPO}/issues/42/comments": unexpected EOF\n', "Post <url> unexpected EOF"),
+        (
+            f'Post "https://api.github.com/{REPO}/issues/42/comments": '
+            "read tcp 10.0.0.5:51234->140.82.112.6:443: read: connection reset by peer\n",
+            "Post <url> read tcp read: connection reset by peer",
+        ),
+        ("warning: old gh\n\ngh: Server Error (HTTP 502)\n\n", "gh: Server Error (HTTP 502)"),
+        ("gh: refused ghp_abcdefghijklmnop1234 here\n", "gh: refused <secret> here"),
+        ("x" * 500, "x" * 160),
+        (" \n", None),
+    ],
+    ids=["eof", "reset", "last-line", "token", "long", "blank"],
+)
+def test_gh_failure_keeps_a_scrubbed_stderr_summary_out_of_safe_detail(stderr, summary) -> None:
+    actions = GitHubReviewActions(runner=lambda args, timeout: GhResult(1, "", stderr))
+
+    with pytest.raises(GitHubAdapterError) as raised:
+        actions.post_issue_comment_once("owner/repo", 42, "body", "<!-- marker -->")
+
+    status = " (HTTP 502)" if "502" in stderr else ""
+    assert raised.value.safe_detail == f"gh api GET issues/42/comments exited 1{status}"
+    assert raised.value.stderr_summary == summary
+
+
 # Codex r1 F1.2: the Linear move is made only from the issue's pre-review
 # state, read fresh at handoff time.
 

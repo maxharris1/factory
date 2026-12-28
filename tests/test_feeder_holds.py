@@ -12,7 +12,9 @@ import pytest
 from lib.branch_stack import OpenPull, stack_wait, stacked_pulls
 from lib.brief.common import detail_of, facts_of, job_section
 from lib.dispatcher import CIResult, Comment, Dispatcher, TrackedTicket
+from lib.feeder.template import HELD_MARKER
 from lib.feeder_gates import Progress, RefStatus, blocker_waits, github_ref, parse_gate_lines
+from lib.followups import has_marker
 from lib.github_actions import GhResult, GitHubAdapterError
 from lib.handoff import Handoff, format_comment
 from lib.intake_live import OPEN_PULL_COMMITS_QUERY, GitHubIntakeClient
@@ -596,6 +598,8 @@ def test_a_resumed_intake_rechecks_the_recorded_branch(tmp_path: Path) -> None:
 
     assert report.fed == () and report.blocked == 1
     assert rows(tmp_path / "orch.db")["205"]["state"] == "waiting-blocked"
+    [note] = github.posted.pop((HOME, 501))
+    assert has_marker(note.body, HELD_MARKER) and "waiting on #113" in note.body
     assert github.posted == {}, "no brief or go while the branch carries #113"
     assert [json.loads(wake["detail"])["pulls"] for wake in grok_wakes(tmp_path)] == [[113]]
 

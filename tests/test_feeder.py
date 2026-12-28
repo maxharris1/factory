@@ -41,6 +41,7 @@ from lib.feeder_gates import Progress, Ref, RefStatus, github_ref
 from lib.followups import has_marker, split_issue, split_parent, split_parts
 from lib.github_actions import GhResult, GitHubReviewActions
 from lib.handoff import Handoff, format_comment, parse_comment
+from lib.intake_live import GitHubIntakeClient
 from lib.machines_yml import load_machines_yml
 from lib.main_fix import VERIFY_SECONDS
 from lib.orch_yml import load_orch_yml
@@ -947,6 +948,33 @@ def test_a_repoll_never_opens_a_second_pr(tmp_path: Path) -> None:
     assert len(github.pulls) == 1
     assert len(github.posted[("owner/app", 501)]) == 2
     assert len(github.commits) == 1
+
+
+@pytest.mark.parametrize(
+    ("stderr", "logged"),
+    [
+        (
+            'Post "https://api.github.com/repos/owner/app/issues/501/comments": unexpected EOF\n',
+            "exited 1 (stderr: Post <url> unexpected EOF)",
+        ),
+        ("gh: Server Error (HTTP 502)\n", "exited 1 (HTTP 502) (stderr: gh: Server Error (HTTP 502))"),
+        ("", "exited 1"),
+    ],
+    ids=["transport", "http-502", "silent"],
+)
+def test_a_failed_github_write_logs_its_status_or_stderr_summary(tmp_path: Path, stderr, logged) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    logs: list[str] = []
+    feeder.log = logs.append
+    github.issues["owner/app"] = [issue(1)]
+    github.post_comment = GitHubIntakeClient(lambda args, timeout: GhResult(1, "", stderr)).post_comment
+    assert feeder.feed_once().errors == 1
+    [line] = [line for line in logs if "not fed yet" in line]
+    assert line == (
+        "feeder: owner/app#1 not fed yet: GitHubAdapterError: "
+        f"gh api POST issues/501/comments {logged}"
+    )
+    assert "stderr" not in rows(tmp_path / "orch.db")["1"]["error"]
 
 
 def test_a_feed_that_failed_midway_resumes_without_duplicates(tmp_path: Path) -> None:
