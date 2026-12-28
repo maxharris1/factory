@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from lib import device_monitor, device_pool, process_tree, queue as queue_module
+from lib import qa_proof_placement as proof
 from lib.dashboard import ATTENTION_REASONS
 from lib.device_monitor import DeviceMonitor
 from lib.placed_run import PlacedRun
@@ -220,6 +221,23 @@ def test_a_recorded_worker_pid_without_its_start_adopts_no_process_it_is_respons
     box.monitor.reconcile(1000.0, 600.0, lambda *_: None)
 
     assert box.signals == []
+
+
+@pytest.mark.parametrize(("worker_pid_live", "attempt"), [(True, "submitted"), (False, "ended")])
+def test_a_forgotten_box_orphan_settles_its_attempt_only_when_its_pids_are_gone(
+    tmp_path: Path, worker_pid_live: bool, attempt: str
+) -> None:
+    box = StartlessWorkerPidReused(tmp_path, orphaned=True)
+    if not worker_pid_live:
+        box.listing.clear()
+    with box.queue.connect() as connection:
+        proof.record_claim(connection, box.job_id, "claude", "claude-default", "box", 50.0, required=True)
+        connection.execute(f"UPDATE {proof.ATTEMPTS_TABLE} SET state = 'submitted'")
+
+    assert box.monitor.reconcile(1000.0, 600.0, lambda *_: None).forgotten == (box.job_id,)
+
+    with box.queue.connect() as connection:
+        assert connection.execute(f"SELECT state FROM {proof.ATTEMPTS_TABLE}").fetchone()[0] == attempt
 
 
 def test_a_cancelled_claim_is_refused_at_every_start_gate(tmp_path: Path) -> None:

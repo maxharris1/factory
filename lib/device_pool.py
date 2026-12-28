@@ -1257,10 +1257,20 @@ class DevicePool:
                     (tag, json.dumps({str(pid): start for pid, start in members.items()}), job_id),
                 )
 
-    def forget_orphan(self, job_id: str) -> None:
+    def forget_orphan(self, job_id: str, *, confirmed_gone: bool = True) -> None:
+        """Drop a lost job's orphan row. Its proof attempt settles only when
+        its worker is confirmed gone, not when nothing could check it."""
         with self.queue.connect() as connection:
-            if _has_table(connection, ORPHANS_TABLE):
-                connection.execute(f"DELETE FROM {ORPHANS_TABLE} WHERE job_id = ?", (job_id,))
+            connection.execute("BEGIN IMMEDIATE")
+            if not _has_table(connection, ORPHANS_TABLE):
+                return
+            orphan = connection.execute(
+                f"DELETE FROM {ORPHANS_TABLE} WHERE job_id = ? RETURNING device, harness, lost_at",
+                (job_id,),
+            ).fetchone()
+            if orphan is not None and confirmed_gone:
+                proof_placement.settle_orphan(connection, job_id, **orphan, now=self.queue.now())
+            connection.commit()
 
     def _update_slot(
         self,

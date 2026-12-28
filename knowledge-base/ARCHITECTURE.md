@@ -206,17 +206,24 @@ operator's next step. A qualified pair waiting for capacity needs no flag.
 Each such claim is an attempt in `qa_proof_attempts`, which is never pruned. A start
 rechecks the claimed pair as it records the worker, and a refused start launches
 nothing and requeues the job. A submitted attempt settles only when its worker is
-confirmed gone or its harness provably never ran. A worker is not confirmed gone while
-a process of its box run is left, or after `machines.yml` switches its device between
-local and remote: the slot and the attempt are kept. When a new runner takes over a held
-slot, dropping the confirmed-gone worker settles that worker's attempt in the same
-transaction. A later start on that slot rechecks the pair and records a new submitted
-attempt. If nothing starts, the job can requeue and be placed again.
+confirmed gone or its harness provably never ran. The requeue or failure that proves
+a harness never ran settles it in the same transaction. A worker is not confirmed gone
+while a process of its box run is left, or after `machines.yml` switches its device
+between local and remote: a held slot is then kept with its attempt. When a new runner
+takes over a held slot, dropping the confirmed-gone worker settles that worker's attempt
+in the same transaction. A later start on that slot rechecks the pair and records a new
+submitted attempt. If nothing starts, the job can requeue and be placed again.
 A timeout cannot fail that job.
 After a link drop or device loss the same row can return to the queue with the
 attempt still submitted. While the requirement applies, that submission blocks
 claims, starts, retries and [failover](../lib/dispatch/jobs.py) for the same
-repository, ticket, action, source comment and head
+repository, ticket, action, source comment and head. A retry is checked at its own
+head, so a merge-only fix whose PR moved can retry at the new head. A held retry
+leaves its job failed, raises the ticket's `qa-proof-unqualified` flag and records one
+`attempt-unconfirmed` job event. Once the attempt settles or the requirement is
+withdrawn, the next poll queues the retry. A lost job's attempt also settles when the
+[device monitor](../lib/device_monitor.py) confirms its orphaned worker gone. An
+orphan dropped because nothing could check it stays submitted
 ([placement and recovery tests](../tests/test_qa_proof_placement.py)).
 
 Operators manage qualification through `python -m lib.qa_proof_placement`:
