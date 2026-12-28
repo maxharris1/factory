@@ -2459,24 +2459,72 @@ class ClaudeCloud(BriefShell, Sandbox):
         return 3
 
 
+# A real `cursor-agent -p` session, recorded and sanitized by https://github.com/sloprail/harness-mocks at commit
+# ca2f29fb817d89d3c0d6d34dc303c1b57da7fa65, cursor-mock/snapshots/runs/shell-exit-status/samples/20261001-185716
+# (MIT License, Copyright (c) 2026 harness-mocks contributors).
+# It has every transcript record, and every payload of a hook the collector installs, each in recorded order.
+# The recording does not time the transcript records. Its payloads first name the file at the first
+# afterShellExecution, so each call's record is put before its afterShellExecution. Blank lines divide the replay.
+CURSOR_SESSION_ID = "76b9be4d-4628-44a4-8b98-cf3e32ee7a75"
+CURSOR_ENVELOPE = {  # what the payloads below share
+    "conversation_id": CURSOR_SESSION_ID, "generation_id": CURSOR_SESSION_ID, "model": "default",
+    "session_id": CURSOR_SESSION_ID, "cursor_version": "2026.09.28-64d2043", "user_email": None}
+CURSOR_THOUGHT = {"model": "cursor-grok-4.5-high", "model_id": "grok-4.5", "model_params": [
+    {"id": "effort", "value": "high"}, {"id": "speed", "value": "default"}]}
+CURSOR_SESSION = r"""
+afterAgentThought {"generation_id":"5c74d5df-8c96-4889-9b16-ac27f803828e-0-93oj","text":"I will run four separate shell tool calls in order.\n\nI will run the commands sequentially rather than in parallel to respect the \"in order\" instruction.","duration_ms":5829,"transcript_path":null}
+preToolUse {"tool_name":"Shell","tool_input":{"command":"grep zzz /dev/null","cwd":"","timeout":30000},"tool_use_id":"a8246192-3e01-42d5-97cc-e5fd33b43772","cwd":"","transcript_path":null}
+transcript {"role":"user","message":{"content":[{"type":"text","text":"<timestamp/>\n<user_query>\nDo these as separate shell tool calls, one command per call, in order, whatever happens: 1) grep zzz /dev/null 2) sh -c 'echo SOME-OUTPUT; exit 1' 3) sh -c 'echo MORE-OUTPUT; echo ERR-OUTPUT >&2; exit 2' 4) echo FINE. Then reply only DONE.\n</user_query>"}]}}
+transcript {"role":"assistant","message":{"content":[{"type":"text","text":"Running the four commands as separate shell calls, in order."},{"type":"tool_use","name":"Shell","input":{"command":"grep zzz /dev/null","description":"grep zzz in /dev/null"}}]}}
+
+afterShellExecution {"command":"grep zzz /dev/null","output":"","duration":677.609,"sandbox":false}
+postToolUseFailure {"tool_name":"Shell","tool_input":{"command":"grep zzz /dev/null","cwd":"","timeout":30000},"error_message":"Command failed with exit code 1","failure_type":"error","duration":677.609,"tool_use_id":"a8246192-3e01-42d5-97cc-e5fd33b43772","is_interrupt":false,"cwd":""}
+afterAgentThought {"generation_id":"5c74d5df-8c96-4889-9b16-ac27f803828e-1-bynb","text":"The first command finished. Now executing the second.","duration_ms":1}
+preToolUse {"tool_name":"Shell","tool_input":{"command":"sh -c 'echo SOME-OUTPUT; exit 1'","cwd":"","timeout":30000},"tool_use_id":"eca9edb2-0c7b-4994-95de-b92adf815e86","cwd":""}
+transcript {"role":"assistant","message":{"content":[{"type":"tool_use","name":"Shell","input":{"command":"sh -c 'echo SOME-OUTPUT; exit 1'","description":"echo SOME-OUTPUT then exit 1"}}]}}
+
+afterShellExecution {"command":"sh -c 'echo SOME-OUTPUT; exit 1'","output":"SOME-OUTPUT\n","duration":88.307,"sandbox":false}
+postToolUseFailure {"tool_name":"Shell","tool_input":{"command":"sh -c 'echo SOME-OUTPUT; exit 1'","cwd":"","timeout":30000},"error_message":"SOME-OUTPUT","failure_type":"error","duration":88.307,"tool_use_id":"eca9edb2-0c7b-4994-95de-b92adf815e86","is_interrupt":false,"cwd":""}
+afterAgentThought {"generation_id":"5c74d5df-8c96-4889-9b16-ac27f803828e-2-6zss","text":"The second command finished. Now starting the third.","duration_ms":1}
+preToolUse {"tool_name":"Shell","tool_input":{"command":"sh -c 'echo MORE-OUTPUT; echo ERR-OUTPUT >&2; exit 2'","cwd":"","timeout":30000},"tool_use_id":"ccd84bcf-213c-4042-873f-c0be2228864d","cwd":""}
+transcript {"role":"assistant","message":{"content":[{"type":"tool_use","name":"Shell","input":{"command":"sh -c 'echo MORE-OUTPUT; echo ERR-OUTPUT >&2; exit 2'","description":"echo stdout/stderr then exit 2"}}]}}
+afterShellExecution {"command":"sh -c 'echo MORE-OUTPUT; echo ERR-OUTPUT >&2; exit 2'","output":"MORE-OUTPUT\nERR-OUTPUT\n","duration":86.278,"sandbox":false}
+postToolUseFailure {"tool_name":"Shell","tool_input":{"command":"sh -c 'echo MORE-OUTPUT; echo ERR-OUTPUT >&2; exit 2'","cwd":"","timeout":30000},"error_message":"MORE-OUTPUT\nERR-OUTPUT","failure_type":"error","duration":86.278,"tool_use_id":"ccd84bcf-213c-4042-873f-c0be2228864d","is_interrupt":false,"cwd":""}
+preToolUse {"tool_name":"Shell","tool_input":{"command":"echo FINE","cwd":"","timeout":30000},"tool_use_id":"1fd4556c-c919-4b18-bf62-e4e319b72e05","cwd":""}
+afterAgentThought {"generation_id":"5c74d5df-8c96-4889-9b16-ac27f803828e-3-7zd8","text":"Third command finished. Now executing the fourth.","duration_ms":1}
+transcript {"role":"assistant","message":{"content":[{"type":"tool_use","name":"Shell","input":{"command":"echo FINE","description":"echo FINE"}}]}}
+afterShellExecution {"command":"echo FINE","output":"FINE\n","duration":82.428,"sandbox":false}
+postToolUse {"tool_name":"Shell","tool_input":{"command":"echo FINE","cwd":"","timeout":30000},"tool_output":"{\"output\":\"FINE\\n\",\"exitCode\":0}","duration":82.428,"tool_use_id":"1fd4556c-c919-4b18-bf62-e4e319b72e05","cwd":""}
+afterAgentThought {"generation_id":"5c74d5df-8c96-4889-9b16-ac27f803828e-4-ajoe","text":"All four commands completed. Reply is DONE.","duration_ms":1}
+
+transcript {"role":"assistant","message":{"content":[{"type":"text","text":"DONE"}]}}
+transcript {"type":"turn_ended","status":"success"}
+"""
+
+
 class CursorCloud(BriefShell, CursorSandbox):
-    shown = [("assistant", "I'll read the app first."), ("tool_start", "command"), ("tool_end", "command"),
-             ("assistant", "Tests pass."), ("assistant", "Done.")]
+    shown = [("assistant", "Running the four commands as separate shell calls, in order."),
+             ("tool_start", "command"), ("tool_end", "command"),
+             ("thinking", "The first command finished. Now executing the second."),
+             ("tool_start", "command"), ("tool_end", "command"),
+             ("thinking", "The second command finished. Now starting the third."),
+             ("tool_start", "command"), ("tool_end", "command"), ("tool_start", "command"),
+             ("thinking", "Third command finished. Now executing the fourth."), ("tool_end", "command"),
+             ("thinking", "All four commands completed. Reply is DONE."), ("assistant", "DONE")]
     prompt = {"role": "user", "message": {"content": [{"type": "text", "text": PROMPT}]}}
 
     def write_in_steps(self):
-        shell = {"command": "python3 -m pytest -q"}
-        call = {"tool_use_id": "c1", "tool_name": "Shell", "tool_input": shell}
-        self.write(self.prompt, wrote("I'll read the app first."))
-        yield 1
-        self.fire("preToolUse", **call)
-        yield 2
-        self.fire("postToolUse", **call, tool_output=json.dumps({"exitCode": 0, "stdout": "41 passed"}))
-        self.fire("afterAgentResponse", text="Tests pass.")
-        self.write(wrote(called("Shell", **shell)), wrote("Tests pass."))
-        yield 4
-        self.write(wrote("Done."))
-        yield 5
+        session = f"{CURSOR_SESSION_ID}/{CURSOR_SESSION_ID}"
+        shared = CURSOR_ENVELOPE | {
+            "workspace_roots": [str(self.cwd)], "transcript_path": str(self.sessions / f"{session}.jsonl")}
+        for events, step in zip((2, 5, 13, 14), CURSOR_SESSION.split("\n\n"), strict=True):
+            for source, record in (line.split(" ", 1) for line in step.strip().splitlines()):
+                if source == "transcript":
+                    self.write(json.loads(record), session=session)
+                elif self.hooks.exists():  # Cursor runs no hook before Step 1 installs it.
+                    own = CURSOR_THOUGHT if source == "afterAgentThought" else {}
+                    self.fire(source, **shared | {"hook_event_name": source} | own | json.loads(record))
+            yield events
 
     def write_everywhere(self, text):
         self.write(self.prompt, wrote(f"Posting {text}"))
