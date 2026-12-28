@@ -8,7 +8,16 @@ import pytest
 from lib.dispatch.plan import CYCLE_DEPTH
 from tests.test_dispatcher import handled_outcome
 from tests.test_followup_depth import BACKLOG, DepthActions, Flow, follows, park_with_done_wake, record_fed_pr, splits
-from tests.test_followup_findings import FOLLOWUP_A, FOLLOWUP_B, VERDICT_ID, at_round, verdict_ticket
+from tests.test_followup_findings import (
+    FOLLOWUP_A,
+    FOLLOWUP_B,
+    FOLLOWUP_C,
+    LATER_ID,
+    VERDICT_ID,
+    at_round,
+    verdict_ticket,
+)
+from tests.test_hooks import FakeBot
 from tests.test_split_depth import ISSUE, REPO, DepthFlow, assert_held, assert_split
 
 ORIGINAL = 10
@@ -496,3 +505,103 @@ def test_a_cycle_files_a_backlog_issue_though_another_parent_cannot_be_read(tmp_
 
     [(_title, _body, labels)] = flow.actions.issues.values()
     assert labels == (BACKLOG,)
+
+
+def recorded_cycle_above_a_stored_parent(tmp_path: Path, limit: int, lineage: Lineage) -> DepthFlow:
+    flow = DepthFlow(tmp_path, limit, lineage=lineage, issues={60: follows(ORIGINAL)})
+    flow.actions.open_issue_labels = lambda _ticket, _number: (BACKLOG,)
+    file_from(flow, "61", 60)
+    file_from(flow, "381", 380)
+    assert list(flow.actions.issues) == [300]
+    flow.actions.issues.clear()
+    return flow
+
+
+RECORDED_CYCLES = [
+    pytest.param(((380, 300), (ISSUE, 300)), id="one-split"),
+    pytest.param(((380, 370), (370, 300), (ISSUE, 300)), id="two-splits"),
+    pytest.param(((380, 300), (ISSUE, 1000), (1000, 300)), id="further-below"),
+]
+
+
+@pytest.mark.parametrize("lineage", RECORDED_CYCLES)
+@pytest.mark.parametrize("missing", [(), (300, 380)], ids=["readable", "unreadable"])
+def test_a_recorded_cycle_above_a_stored_parent_files_no_part(
+    tmp_path: Path, lineage: Lineage, missing: tuple[int, ...]
+) -> None:
+    flow = recorded_cycle_above_a_stored_parent(tmp_path, 9, lineage)
+    fail_reads_of(flow, *missing)
+    flow.actions.reads.clear()
+
+    assert flow.split() == "waiting-max-size"
+    flow.poll()
+
+    assert_held(flow, "cycle")
+    assert flow.actions.reads == []
+
+
+@pytest.mark.parametrize("lineage", RECORDED_CYCLES)
+def test_a_recorded_cycle_above_a_stored_parent_leaves_no_promotable_follow_up(
+    tmp_path: Path, lineage: Lineage
+) -> None:
+    flow = recorded_cycle_above_a_stored_parent(tmp_path, 9, lineage)
+    flow.actions.open_issue_labels = lambda _ticket, _number: None
+
+    file_from(flow, "500", ISSUE, limit=9)
+
+    [(_title, _body, labels)] = flow.actions.issues.values()
+    assert labels == (BACKLOG,)
+
+
+@pytest.mark.parametrize(
+    ("lineage", "backlog"), [(((380, 300),), True), (((380, 370),), False)], ids=["cycle", "no-cycle"]
+)
+def test_a_raised_limit_does_not_promote_a_later_finding_from_a_recorded_cycle(
+    tmp_path: Path, lineage: Lineage, backlog: bool
+) -> None:
+    flow = DepthFlow(tmp_path, 1, lineage=lineage, issues={60: follows(ORIGINAL), 370: follows(ORIGINAL)})
+    flow.actions.open_issue_labels = lambda _ticket, _number: (BACKLOG,)
+    file_from(flow, "61", 60)
+    file_from(flow, "381", 380)
+    assert list(flow.actions.issues) == [300]
+    flow.actions.issues.clear()
+    flow.actions.open_issue_labels = lambda _ticket, _number: None
+    later = verdict_ticket("REVISE", 5, (FOLLOWUP_C,), verdict_id=LATER_ID)
+    later = replace(
+        later, ticket_id="381", pr_number="381", source_issue="#380",
+        factory=replace(later.factory, followup_max_depth=9),
+    )
+    with flow.queue.connect() as connection:
+        flow.dispatcher.followups.record(connection, later, later.comments[0], 5)
+    flow.dispatcher.followups.hold_done_wake(later, later.comments[0], {"outcome": "merged"})
+
+    flow.dispatcher.followups.park(later)
+
+    [(_title, _body, labels)] = flow.actions.issues.values()
+    assert labels == ((BACKLOG,) if backlog else ())
+    [wake] = [job for job in FakeBot(flow.queue, "grok").drain() if job.request.action == "done"]
+    assert ("followup_issue" in wake.request.detail) is not backlog
+
+
+def test_a_recorded_cycle_through_two_stored_filings_files_no_part(tmp_path: Path) -> None:
+    flow = DepthFlow(tmp_path, 9, lineage=((ISSUE, 30),))
+    record_parked(flow, 30, 40, (1, 0))
+    record_parked(flow, 40, 30, (1, 0))
+
+    assert flow.split() == "waiting-max-size"
+
+    assert_held(flow, "cycle")
+
+
+@pytest.mark.parametrize("limit", [3, 4])
+def test_recorded_edges_above_a_stored_parent_do_not_change_its_count(tmp_path: Path, limit: int) -> None:
+    flow = DepthFlow(tmp_path, limit, lineage=((ISSUE, 30), (20, 15), (15, ORIGINAL), (ORIGINAL, 5), (5, 4)))
+    record_parked(flow, 30, 20, (0, 2))
+
+    flow.split()
+
+    assert flow.actions.reads == []
+    if limit == 3:
+        assert_held(flow, "already at split depth 3")
+    else:
+        assert_split(flow)

@@ -129,11 +129,12 @@ promotion from before the `Follow-up of` line counts by its `parked on #N` text 
 a parked follow-up issue. An issue can have several parents: findings from several PRs can
 share one backlog issue, and a body can have both lines. The walk takes every parent, and
 each depth is the highest count of its kind on any one path. A path ends at a filing row
-with stored depths and adds them. That row's source issue still counts as a parent when the
-walk looks for a cycle, if another path reaches it. A
+with stored depths and adds them. To find a cycle, the walk still follows filing rows and
+`split_lineage` above that row, but reads no issue there. A
 cycle stores 1,000,000 for both depths, even if another ancestor cannot be read.
 Depths stored for a source issue are never recomputed, so a retry or a later round on the same PR keeps them after the source issue
-is edited. Depths stored for the PR's own number are replaced once the source issue is
+is edited. The one exception is a cycle in those records: the next drain replaces the PR's
+stored depths with it. Depths stored for the PR's own number are replaced once the source issue is
 known. The drain and the feeder also save the depths they find for the other rows of the
 same PR and for each PR whose rows they walk through, where those lack them. If an issue read
 fails and no cycle is found, no depth is stored, and the filing and the PR's done wake wait

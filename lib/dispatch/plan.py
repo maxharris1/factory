@@ -210,6 +210,14 @@ class _Edge:
     filing: _Filing | None = None
 
 
+def _recorded_edges(connection: sqlite3.Connection, repo: str, issue: int) -> tuple[_Edge, ...]:
+    if filings := _recorded_filings(connection, repo, issue):
+        return tuple(_Edge("parked", filing.source_issue, filing) for filing in filings)
+    if (recorded := _recorded_split(connection, repo, issue)) is not None:
+        return (_Edge("split", recorded.parent_issue),)
+    return ()
+
+
 def _parent_edges(
     connection: sqlite3.Connection,
     repo: str,
@@ -217,10 +225,8 @@ def _parent_edges(
     read_issue: Callable[[str, int], WrittenIssue],
     trusted: Collection[str],
 ) -> tuple[_Edge, ...]:
-    if filings := _recorded_filings(connection, repo, issue):
-        return tuple(_Edge("parked", filing.source_issue, filing) for filing in filings)
-    if (recorded := _recorded_split(connection, repo, issue)) is not None:
-        return (_Edge("split", recorded.parent_issue),)
+    if recorded := _recorded_edges(connection, repo, issue):
+        return recorded
     source = read_issue(repo, issue)
     body = source.body if (source.author or "").lower() in trusted else ""
     split, follows = split_parent(body), followup_parent(body)
@@ -275,7 +281,7 @@ def read_ancestry(
             if edge.parent is not None and stored is None:
                 stack.append((edge.parent, above))
 
-    depths = _count_depths(edges)
+    depths = _count_depths(_with_recorded_ancestors(connection, repo, edges))
     if unread and depths[issue].split_depth < enough:
         raise unread[0]
     split_from: list[int] = []
@@ -293,6 +299,20 @@ def read_ancestry(
         if edge.filing is not None and edge.filing.depths is None and edge.parent is not None
     )
     return IssueAncestry(depths[issue], tuple(split_from), () if unread else recovered)
+
+
+def _with_recorded_ancestors(
+    connection: sqlite3.Connection, repo: str, edges: Mapping[int, tuple[_Edge, ...]]
+) -> dict[int, tuple[_Edge, ...]]:
+    """edges, and the recorded edges above each parent they lack, which can close a cycle past stored depths."""
+    found = dict(edges)
+    stack = [edge.parent for above in edges.values() for edge in above]
+    while stack:
+        number = stack.pop()
+        if number is not None and number not in found:
+            found[number] = _recorded_edges(connection, repo, number)
+            stack.extend(edge.parent for edge in found[number])
+    return found
 
 
 def _count_depths(edges: Mapping[int, tuple[_Edge, ...]]) -> dict[int, IssueDepths]:
@@ -347,6 +367,23 @@ def store_recovered_filings(
             for row in recovered
         ],
     )
+
+
+def store_recorded_cycles(connection: sqlite3.Connection, repo: str, ticket_id: str) -> None:
+    """Replace the PR's stored depths once recorded edges put their source issue in a cycle."""
+    sources = connection.execute(
+        "SELECT DISTINCT source_issue FROM followup_filings "
+        "WHERE repo = ? AND ticket_id = ? AND source_issue IS NOT NULL AND followup_depth < ?",
+        (repo.lower(), ticket_id, CYCLE_DEPTH),
+    ).fetchall()
+    for (source,) in sources:
+        edges = {source: _recorded_edges(connection, repo, source)}
+        if _count_depths(_with_recorded_ancestors(connection, repo, edges))[source] == _CYCLE:
+            connection.execute(
+                "UPDATE followup_filings SET followup_depth = ?, split_depth = ? "
+                "WHERE repo = ? AND ticket_id = ? AND source_issue = ?",
+                (CYCLE_DEPTH, CYCLE_DEPTH, repo.lower(), ticket_id, source),
+            )
 
 
 def pending_split_plans(connection: sqlite3.Connection, repo: str) -> frozenset[str]:

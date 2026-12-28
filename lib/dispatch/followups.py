@@ -34,6 +34,7 @@ from lib.dispatch.plan import (
     fed_issue,
     read_ancestry,
     source_issue_number,
+    store_recorded_cycles,
     store_recovered_filings,
     trusted_github_logins,
 )
@@ -375,7 +376,11 @@ class Followups:
 
     def _drain(self, ticket: TrackedTicket) -> None:
         key = (ticket.repo.lower(), ticket.ticket_id)
+        limit = _depth_limit(ticket)
         with self.connect() as connection:
+            if limit is not None:
+                store_recorded_cycles(connection, *key)
+                connection.commit()
             rows = connection.execute(
                 """
                 SELECT comment_id, round, title, body, status,
@@ -390,7 +395,6 @@ class Followups:
         if not rows:
             return
         actions = self.port._review_actions(ticket)
-        limit = _depth_limit(ticket)
         for row in rows:
             comment_id = str(row["comment_id"])
             issue_number = row["issue_number"]
