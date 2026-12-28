@@ -10,7 +10,7 @@ from io import StringIO
 from pathlib import Path
 
 from lib import policy_tree
-from lib.factory_md import parse_factory_md
+from lib.factory_md import capped, parse_factory_md
 from lib.knowledge_claims import ClaimRevision, ClaimScope, InvalidScopeError
 from lib.load import split_front_matter
 from lib.markdown_items import MARKDOWN
@@ -177,7 +177,7 @@ def index_guidance(
     for path, text, reason in _documents(checkout, revision, sources):
         if path == "factory.md":
             config, _ = parse_factory_md(text, strict=False)
-            if config != factory.config:
+            if config is None or capped(config, project.local_finish_line_cap) != factory.config:
                 raise ValueError("trusted factory.md does not match the factory read")
         if reason:
             if reason != "missing" or path in requested:

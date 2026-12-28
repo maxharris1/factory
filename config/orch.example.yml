@@ -32,8 +32,17 @@ projects:
     # intake:
     #   label: factory:ready
     #   github_assignees: [alice]     # GitHub logins, any letter case
+    # Optional: the cap below, for this project alone.
+    # local_finish_line_cap: ready-for-review
 # Who this Factory belongs to: marks its pull requests in shared repos.
 # factory_owner: alice
+# This Factory never merges, whatever a repo's factory.md says: an approved PR
+# stops at ready for review, for ship: merge, finish_line: merge and
+# ship: after:<approver> alike. Here it holds for every project, on one project
+# for that project; neither can lift the other. The only value is ready-for-review.
+# A PR that already waits to be merged when the cap is set is handed off too. If its approval,
+# checks or hold do not allow that, orch status says so and it is yours to finish.
+# local_finish_line_cap: ready-for-review
 # Optional read-only dashboard push (README "Dashboard"); omit `dashboard`
 # to push nothing. `orch poll` pushes status.json and index.html to the
 # pc-wsl-bots node as cursor-bot after every poll cycle (add every_minutes: N

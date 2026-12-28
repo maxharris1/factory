@@ -8,6 +8,14 @@ In a project with `finish_line: merge`, the dispatcher owns the PR after
 approval. It records the `merged` outcome when the PR lands. Routine
 completion can produce a notice without waking Grok. A project that finishes
 at `ready-for-review` can hand off a ticket without entering this queue.
+`local_finish_line_cap: ready-for-review` in this Factory's
+[orch.yml](../../config/orch.example.yml), at the top level or on one project, does
+the same whatever factory.md says. It never merges there. A PR already in this
+queue, or waiting for its approver, is handed off instead, once its own checks have run.
+When its approval, checks, a hold, a later review or the approver's stop do not allow
+that, a `ship-failed` attention item says why and what to do. An `/ok` does not settle a
+later verdict of the PR's own review there: a person marks that PR ready
+([cap tests](../../tests/test_local_finish_line_cap.py)).
 An external approver or a hold can still be required before shipping.
 
 ## Reading a wait

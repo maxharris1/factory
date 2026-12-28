@@ -36,6 +36,7 @@ WRITERS = {
     "t5-answers": "lib/dispatch/questions.py",
     "t5-ci-handoff-answers": "lib/dispatch/questions.py",
     "ship-intent": "lib/dispatch/ship.py",
+    "ship-capped": "lib/dispatch/ship.py",
     "ship-hold": "lib/dispatch/ship.py",
     "ship-state": "lib/dispatch/ship.py",
     "ship-discard": "lib/dispatch/ship.py",

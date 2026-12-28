@@ -47,6 +47,19 @@ if TYPE_CHECKING:
     from lib.dispatcher import Dispatcher
 
 
+# Why a PR is not handed off under local_finish_line_cap, and what a person can do.
+_OBJECTED = "a later review objects to it; settle that review, then mark the PR ready for review by hand"
+_UNAPPROVED = (
+    "no approval recorded for that merge covers its newest commit; "
+    "mark it ready for review and merge it by hand"
+)
+_RED = "its checks failed; mark it ready for review and merge it by hand"
+_HELD = "it is on hold; clearing the hold hands it off"
+_STOPPED = "its approver stopped it; undoing the stop or an /ok for its newest commit hands it off"
+# What a ship intent's error says once the cap turned its merge into a handoff.
+_CAPPED = "local_finish_line_cap was set before its merge"
+
+
 @runtime_checkable
 class ShipPort(Protocol):
     holds: HoldCoordinator
@@ -103,6 +116,14 @@ class ShipPort(Protocol):
     ) -> tuple[bool, str] | None: ...
 
     def _owner_drafted(self, ticket: TrackedTicket) -> bool: ...
+
+    def _owner_stopped(self, ticket: TrackedTicket, approve: Comment, head: str) -> bool: ...
+
+    def _objected_since(self, ticket: TrackedTicket, approve: Comment, head: str) -> bool: ...
+
+    def _checks_unproven(self, ticket: TrackedTicket, head: str) -> bool: ...
+
+    def _pre_ready_unmet(self, ticket: TrackedTicket, head: str) -> bool: ...
 
     def _wake_done(
         self,
@@ -433,10 +454,12 @@ class ShipCoordinator:
         policy = ticket.factory.ship
         if policy not in ("handoff", "merge"):
             return
+        if ticket.factory.capped_from is not None:
+            self._hand_off_instead_of_merging(ticket)
         with self.connect() as connection:
             rows = connection.execute(
                 """
-                SELECT comment_id, head FROM ship_intents
+                SELECT comment_id, head, error FROM ship_intents
                 WHERE repo = ? AND ticket_id = ? AND policy = ?
                   AND status = 'failed' AND redrive = 'eligible'
                 ORDER BY comment_id
@@ -455,7 +478,15 @@ class ShipCoordinator:
         for row in rows:
             comment_id = str(row["comment_id"])
             comment = by_id.get(comment_id)
+            was_capped = row["error"] == _CAPPED
             if comment is None:
+                if (
+                    was_capped
+                    and self.port._review_context(ticket)[0] == "ship"
+                    and (approve_in_force is None or self._ships_nothing_more(ticket, *approve_in_force))
+                ):
+                    objected = in_force is not None and approve_in_force is None
+                    self._tell_not_handed_off(ticket, _OBJECTED if objected else _UNAPPROVED)
                 continue
             if (
                 approve_in_force is None
@@ -467,24 +498,39 @@ class ShipCoordinator:
                     ticket, approve_in_force[1].get("head", ""), str(row["head"])
                 )
             ):
+                if was_capped and self.port._review_context(ticket)[0] == "ship":
+                    objected = in_force is not None and approve_in_force is None
+                    self._tell_not_handed_off(ticket, _OBJECTED if objected else _UNAPPROVED)
                 self._set_redrive(ticket, comment_id, "spent", "eligible")
                 continue
             head = ticket.current_head
             if head is None:
                 continue
             if head != row["head"]:
+                if was_capped:
+                    self._tell_not_handed_off(ticket, _UNAPPROVED)
                 self._set_redrive(ticket, comment_id, "spent", "eligible")
                 continue
             ci = ticket.ci.get(head)
             if ci is None or ci.status == "pending":
                 continue
             if not ci.clears:
+                if was_capped:
+                    self._tell_not_handed_off(ticket, _RED)
                 self._set_redrive(ticket, comment_id, "spent", "eligible")
                 continue
             if self.port.holds.held(ticket, head):
                 # Issue #86 on the #83 re-drive: a hold that applies at this
                 # head (a label put back after the OK, or an unread hold
                 # input) keeps the ship waiting; the re-drive is kept.
+                if was_capped:
+                    self._tell_not_handed_off(ticket, _HELD)
+                continue
+            if was_capped and self.port._objected_since(ticket, comment, head):
+                self._tell_not_handed_off(ticket, _OBJECTED)
+                continue
+            if was_capped and self.port._owner_stopped(ticket, comment, head):
+                self._tell_not_handed_off(ticket, _STOPPED)
                 continue
             if ticket.factory.finish_line != "merge":
                 gated = self.port._approve_local_gate(ticket, comment, head)
@@ -581,6 +627,110 @@ class ShipCoordinator:
                 ),
             )
             self.port._wake_done(ticket, comment, state, note=note)
+
+    def _hand_off_instead_of_merging(self, ticket: TrackedTicket) -> None:
+        """A merge that was on its way when local_finish_line_cap was set becomes a handoff.
+
+        Its approval's intent turns into a failed handoff that may be re-driven, so the
+        re-drive repeats every check of a handoff. An approval that no longer allows one
+        needs a person: nothing here merges, reviews or fixes a queued PR any more."""
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        state = self.port._review_context(ticket)[0]
+        if state not in ("ship", "building", "awaiting-ok", "merge-queue", "waiting-external"):
+            return
+        waits = state in ("merge-queue", "waiting-external")
+        if ticket.merged or ticket.closed or ticket.current_head is None:
+            return
+        head = ticket.current_head
+        latest = self.port._latest_review_verdict(ticket)
+        if latest is not None and latest[1].get("verdict") != "APPROVE":
+            if waits:
+                self._tell_not_handed_off(ticket, _OBJECTED)
+            return
+        approve = None if latest is None else latest[0]
+        with self.connect() as connection:
+            intent = None if approve is None else connection.execute(
+                """
+                SELECT policy, status, redrive FROM ship_intents
+                WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+                """,
+                (*key, approve.id),
+            ).fetchone()
+        if not waits and (
+            intent is None
+            or intent["policy"] == "handoff"
+            or intent["status"] == "completed"
+            or (intent["status"] == "failed" and intent["redrive"] != "eligible")
+        ):
+            return
+        ci = ticket.ci.get(head)
+        if ci is None or ci.status == "pending":
+            return
+        if approve is None or latest is None or intent is None or not self.port._approval_carries(
+            ticket, latest[1].get("head", ""), head
+        ):
+            reason = _UNAPPROVED
+        elif not ci.clears:
+            reason = _RED
+        elif self.port.holds.held(ticket, head):
+            reason = _HELD
+        elif self.port._checks_unproven(ticket, head) or self.port._pre_ready_unmet(ticket, head):
+            return
+        elif waits and self.port._objected_since(ticket, approve, head):
+            reason = _OBJECTED
+        elif waits and self.port._owner_stopped(ticket, approve, head):
+            reason = _STOPPED
+        else:
+            with self.connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    """
+                    UPDATE ship_intents
+                    SET policy = 'handoff', status = 'failed', redrive = 'eligible', head = ?,
+                        error = ?
+                    WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+                    """,
+                    (head, _CAPPED, *key, approve.id),
+                )
+                write_workflow_state(
+                    connection, ticket.repo, ticket.ticket_id, "ship", source="ship-capped", at=self.queue.now()
+                )
+                self.port.clear_attention(ticket.repo, ticket.ticket_id, "ship-failed", connection=connection)
+                connection.commit()
+            return
+        self._tell_not_handed_off(ticket, reason)
+
+    def _ships_nothing_more(self, ticket: TrackedTicket, approve: Comment, fields: dict[str, str]) -> bool:
+        """Whether this APPROVE is for an older commit, was refused, or its ship has already ended.
+        A handoff of its own that failed keeps the reason a person was already given."""
+        if ticket.current_head is None:
+            return False
+        if not self.port._approval_carries(ticket, fields.get("head", ""), ticket.current_head):
+            return True
+        with self.connect() as connection:
+            key = (ticket.repo.lower(), ticket.ticket_id, approve.id)
+            intent = connection.execute(
+                "SELECT policy, status, redrive FROM ship_intents WHERE repo = ? AND ticket_id = ? AND comment_id = ?", key
+            ).fetchone()
+            if intent is not None:
+                if intent["status"] != "failed" or intent["redrive"] == "eligible":
+                    return bool(intent["status"] == "completed")
+                return intent["policy"] != "handoff" or connection.execute(
+                    "SELECT 1 FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = 'ship-failed'", key[:2]
+                ).fetchone() is None
+            return connection.execute(
+                "SELECT 1 FROM handled_comments WHERE repo = ? AND ticket_id = ? AND comment_id = ?", key
+            ).fetchone() is not None
+
+    def _tell_not_handed_off(self, ticket: TrackedTicket, reason: str) -> None:
+        detail = f"not handed off: local_finish_line_cap stopped its merge, and {reason}"
+        with self.connect() as connection:
+            told = connection.execute(
+                "SELECT detail FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = 'ship-failed'",
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchone()
+        if told is None or told["detail"] != detail:
+            self.port.flag_attention(ticket.repo, ticket.ticket_id, "ship-failed", detail)
 
     def _complete_redrive(
         self,
