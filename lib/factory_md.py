@@ -62,10 +62,12 @@ greenfield project. Absent, there is no limit. A bad value is an error under
 check-config and a warning elsewhere that falls back to 1. Each limit counts
 its own kind of step along the whole ancestry, so a split between two
 follow-ups, or a follow-up between two splits, resets neither count. A cycle is
-over both limits. An oversized plan at split.max_depth waits for a decision
+over both limits. An issue with several parents takes the highest count of each
+kind on any one path. An oversized plan at split.max_depth waits for a decision
 instead of splitting. With split.max_depth above 0, the dispatcher reads the
 ticket's issue and its ancestors as needed before it splits an oversized plan,
-and a failed read leaves the split for a later poll.
+until it finds split.max_depth splits. A failed read before that leaves the split
+for a later poll.
 Setting follow_up.max_depth, to 0 or more, turns on depth tracking: before a
 follow-up is filed, the dispatcher reads the source issue and its ancestors as
 needed and stores the source issue's depths. A failed read defers the filing and

@@ -935,6 +935,22 @@ def test_a_release_covers_the_parts_of_the_issue_but_not_its_follow_ups(tmp_path
     assert (intake.notices(part), len(intake.notices(follow_up))) == ([], 1)
 
 
+def test_a_release_does_not_cover_a_follow_up_whose_body_kept_a_split_line(tmp_path: Path) -> None:
+    intake = past_the_cap(tmp_path)
+    intake.fed()
+    intake.github.label(PROMOTED, at=200.0)
+    assert intake.fed() == 1
+    part, follow_up = 361, 362
+    intake.github.bodies[part] = splits(PROMOTED, OPERATOR)
+    intake.github.bodies[follow_up] = (OPERATOR, follows(part)[1] + splits(PROMOTED)[1])
+    intake.github.label(follow_up, at=300.0)
+
+    intake.fed()
+
+    [notice] = intake.notices(follow_up)
+    assert "follow-up depth 3" in notice
+
+
 def test_intake_recovers_a_legacy_filing_from_the_feeders_pr_row_and_stores_it(tmp_path: Path) -> None:
     intake = FeederIntake(
         tmp_path, {PROMOTED: follows(PARKED, OPERATOR), SOURCE: follows(ORIGINAL, OPERATOR)}

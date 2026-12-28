@@ -63,6 +63,56 @@ def test_split_depth_counts_every_split_and_no_follow_up(
             assert_split(flow)
 
 
+def both(first: tuple[str, str], second: tuple[str, str]) -> tuple[str, str]:
+    return first[0], f"{first[1]}\n{second[1]}"
+
+
+@pytest.mark.parametrize(
+    ("bodies", "depths"),
+    [
+        pytest.param({ISSUE: both(splits(20), follows(ORIGINAL)), 20: follows(ORIGINAL)}, (1, 1), id="part-kept-follow-up"),
+        pytest.param({ISSUE: both(follows(20), splits(ORIGINAL)), 20: splits(ORIGINAL)}, (1, 1), id="follow-up-kept-split"),
+        pytest.param({ISSUE: both(follows(ORIGINAL), splits(20)), 20: follows(ORIGINAL)}, (1, 1), id="other-line-order"),
+        pytest.param(
+            {
+                ISSUE: both(splits(30), follows(20)), 30: both(splits(25), follows(20)),
+                25: follows(20), 20: splits(ORIGINAL),
+            },
+            (1, 3), id="nested-parts-kept-follow-up",
+        ),
+    ],
+)
+def test_a_body_that_names_both_parents_counts_each_edge(
+    tmp_path: Path, bodies: Bodies, depths: tuple[int, int]
+) -> None:
+    followup_depth, split_depth = depths
+    for limit in (split_depth, split_depth + 1):
+        path = tmp_path / str(limit)
+        path.mkdir()
+        flow = DepthFlow(path, limit, issues=bodies)
+
+        flow.split()
+
+        if limit == split_depth:
+            assert_held(flow, f"split.max_depth is {limit}")
+        else:
+            assert_split(flow)
+    path = tmp_path / "follow-up"
+    path.mkdir()
+    assert Flow(path, bodies={**bodies, SOURCE: bodies[ISSUE]}).file() == (followup_depth, split_depth)
+
+
+def test_a_chain_whose_bodies_all_name_two_parents_reads_each_issue_once_per_check(tmp_path: Path) -> None:
+    chain = range(ISSUE, ISSUE - 40, -1)
+    flow = DepthFlow(tmp_path, 100, issues={number: both(splits(number - 1), follows(number - 2)) for number in chain})
+
+    assert flow.split() == "auto-split"
+
+    assert_split(flow)
+    recorded, before_filing = flow.actions.reads[:42], flow.actions.reads[42:]
+    assert sorted(recorded) == sorted(before_filing) == list(range(ISSUE - 41, ISSUE + 1))
+
+
 def test_an_unset_split_limit_ignores_a_mixed_chain_and_reads_no_issue(tmp_path: Path) -> None:
     flow = DepthFlow(tmp_path, None, lineage=((ISSUE, 30), (20, ORIGINAL)), issues={30: follows(20)})
 
@@ -197,6 +247,116 @@ def test_a_follow_up_filed_from_a_part_keeps_the_split_count_once_promoted(tmp_p
     assert flow.split() == "waiting-max-size"
 
     assert_held(flow, "already at split depth 1")
+
+
+def file_from(flow: DepthFlow, pr: str, source: int) -> None:
+    ticket = verdict_ticket("REVISE", 4, (FOLLOWUP_A,), verdict_id=f"verdict-{pr}")
+    ticket = replace(
+        ticket, ticket_id=pr, pr_number=pr, source_issue=f"#{source}",
+        factory=replace(ticket.factory, followup_max_depth=1),
+    )
+    with flow.queue.connect() as connection:
+        flow.dispatcher.followups.record(connection, ticket, ticket.comments[0], 4)
+    flow.dispatcher.followups.park(ticket)
+
+
+@pytest.mark.parametrize("planned", ["promoted", "backlog-issue"])
+@pytest.mark.parametrize("shared", [False, True], ids=["alone", "shared"])
+def test_another_prs_finding_on_a_backlog_issue_keeps_its_split_depth(
+    tmp_path: Path, shared: bool, planned: str
+) -> None:
+    flow = DepthFlow(
+        tmp_path, 1, lineage=((60, 50),), issues={50: follows(ORIGINAL), 80: follows(70), 70: follows(ORIGINAL)}
+    )
+    flow.actions.open_issue_labels = lambda _ticket, _number: (BACKLOG,)
+    file_from(flow, "61", 60)
+    if shared:
+        file_from(flow, "81", 80)
+    [filed] = flow.actions.issues
+    with flow.queue.connect() as connection:
+        stored = connection.execute(
+            "SELECT issue_number, followup_depth, split_depth FROM followup_filings ORDER BY ticket_id"
+        ).fetchall()
+        assert [tuple(row) for row in stored] == [(filed, 1, 1), (filed, 2, 0)][: 1 + shared]
+        if planned == "backlog-issue":
+            connection.execute("UPDATE followup_filings SET issue_number = ?", (ISSUE,))
+    flow.actions.issues.clear()
+    if planned == "promoted":
+        flow.actions.source[ISSUE] = follows(filed)
+
+    assert flow.split() == "waiting-max-size"
+
+    assert_held(flow, "already at split depth 1")
+
+
+def test_a_shared_filing_counts_a_source_whose_depths_were_never_stored(tmp_path: Path) -> None:
+    flow = DepthFlow(tmp_path, 1, lineage=((60, ORIGINAL),), issues={ISSUE: follows(30), 80: follows(ORIGINAL)})
+    record_parked(flow, 30, 60)
+    record_parked(flow, 31, 80, (1, 0))
+    with flow.queue.connect() as connection:
+        connection.execute("UPDATE followup_filings SET issue_number = 30")
+
+    assert flow.split() == "waiting-max-size"
+
+    assert_held(flow, "split.max_depth is 1")
+
+
+def fail_reads_of(flow: DepthFlow, *missing: int) -> None:
+    read = flow.actions.read_followup_issue
+
+    def read_or_fail(repo: str, number: int):
+        if number in missing:
+            raise RuntimeError("404")
+        return read(repo, number)
+
+    flow.actions.read_followup_issue = read_or_fail
+
+
+@pytest.mark.parametrize(
+    ("limit", "lineage", "bodies", "stored"),
+    [
+        pytest.param(1, ((ISSUE, ORIGINAL),), {}, {}, id="recorded-split"),
+        pytest.param(2, ((ISSUE, 20), (20, ORIGINAL)), {}, {}, id="nested-recorded-splits"),
+        pytest.param(1, (), {ISSUE: splits(ORIGINAL)}, {}, id="legacy-split"),
+        pytest.param(1, ((20, ORIGINAL),), {ISSUE: follows(20)}, {}, id="split-above-a-follow-up"),
+        pytest.param(2, ((ISSUE, 30),), {}, {30: (0, 1)}, id="stored-depths"),
+        pytest.param(
+            2, ((30, 20), (20, 15)), {ISSUE: both(splits(ORIGINAL), follows(30))}, {}, id="other-parent-is-gone"
+        ),
+        pytest.param(50, ((30, ISSUE),), {ISSUE: both(splits(ORIGINAL), follows(30))}, {}, id="cycle-past-a-gone-parent"),
+    ],
+)
+def test_a_proven_cap_holds_the_plan_though_an_ancestor_cannot_be_read(
+    tmp_path: Path, limit: int, lineage: Lineage, bodies: Bodies, stored: dict[int, tuple[int, int]]
+) -> None:
+    flow = DepthFlow(tmp_path, limit, lineage=lineage, issues=bodies)
+    for issue, depths in stored.items():
+        record_parked(flow, issue, 15, depths)
+    fail_reads_of(flow, ORIGINAL, 15)
+
+    assert flow.split() == "waiting-max-size"
+    flow.poll()
+
+    assert_held(flow, "cycle" if limit == 50 else f"split.max_depth is {limit}")
+
+
+def test_a_recorded_split_that_proves_the_cap_reads_no_issue(tmp_path: Path) -> None:
+    flow = DepthFlow(tmp_path, 1, lineage=((ISSUE, ORIGINAL),))
+
+    assert flow.split() == "waiting-max-size"
+
+    assert flow.actions.reads == []
+
+
+def test_an_unread_ancestor_below_the_cap_still_files_nothing(tmp_path: Path) -> None:
+    flow = DepthFlow(tmp_path, 2, lineage=((ISSUE, ORIGINAL),))
+    fail_reads_of(flow, ORIGINAL)
+
+    with pytest.raises(RuntimeError, match="404"):
+        flow.split()
+
+    assert flow.actions.issues == {}
+    assert flow.state()["workflow_state"] == "plan-check"
 
 
 def test_a_blocking_finding_on_a_capped_mixed_chain_still_queues_the_fix(tmp_path: Path) -> None:

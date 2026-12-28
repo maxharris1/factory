@@ -92,7 +92,9 @@ With `split.max_depth` above 0, a ticket's split depth counts these records, and
 login's `Split from` line where an issue has none. The count uses the same walk as
 follow-up depth below, so it goes on through a follow-up to the splits above it, and a
 split does not reset the follow-up count either
-([mixed chains](../tests/test_depth_chains.py)). A ticket at the limit, or in a cycle,
+([mixed chains](../tests/test_depth_chains.py)). The split check stops reading once a path
+has reached the limit, and an ancestor it cannot read delays the plan only while no path
+has. A ticket at the limit, or in a cycle,
 files no children. Its PR stays open and waits for a decision. Before a pending split is
 parked, any part it already filed gets its lineage row, so its conflicts still hold
 ([depth tests](../tests/test_split_depth.py)).
@@ -124,7 +126,10 @@ the PR's own number if there is no such row. With `follow_up.max_depth` set, the
 before it files anything. The walk uses filing rows
 and `split_lineage` first, then a trusted login's `Follow-up of` or `Split from` line. A
 promotion from before the `Follow-up of` line counts by its `parked on #N` text when #N is
-a parked follow-up issue. The walk ends at a filing row with stored depths and adds them. A
+a parked follow-up issue. An issue can have several parents: findings from several PRs can
+share one backlog issue, and a body can have both lines. The walk takes every parent, and
+each depth is the highest count of its kind on any one path. A path ends at a filing row
+with stored depths and adds them. A
 cycle stores 1,000,000 for both depths. Depths stored for a source issue are never
 recomputed, so a retry or a later round on the same PR keeps them after the source issue
 is edited. Depths stored for the PR's own number are replaced once the source issue is
