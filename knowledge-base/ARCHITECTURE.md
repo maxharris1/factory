@@ -69,7 +69,9 @@ If the update job dies after its push and leaves no handoff, the merge queue
 settles the head. While CI is pending or missing, the head waits. The deferral
 then counts only when a fresh read shows the PR's own CI green there and the
 update is a clean merge. Otherwise a fix job runs the check. Failed or cancelled
-CI queues the CI fix.
+CI queues the CI fix. Every later merge or ship attempt at that head reads the
+PR's own CI again. The head waits while that CI is pending. Once CI cannot decide,
+a fix job runs the check, or the head waits if the PR is on hold.
 
 When one outcome spans several parts, the [planner](../lib/brief/plan.py) assigns
 the full pass test to the integrating part, which depends on every prerequisite.

@@ -1025,6 +1025,20 @@ class MergeQueueMixin:
             return f"The update job pushed {head} but its {check.name} check never passed at that head"
         return None
 
+    def _recover_orphaned_deferral(self, ticket: TrackedTicket, row: sqlite3.Row, head: str) -> None:
+        """CI proved an orphaned update's deferred check when its approval carried and
+        cannot any more: no ready will run it, so a fix does. A held PR waits."""
+        if self._orphaned_deferral(ticket, head) != "fallback" or self.holds.in_play(ticket, head):
+            return
+        with self._connect() as connection:
+            if _harness_job_active(connection, (ticket.repo.lower(), ticket.ticket_id)):
+                return
+        unmet = self._unmet_gate_instruction(
+            ticket, row, head, lambda: self._classify_update(ticket, str(row["approved_head"]), head)
+        )
+        if unmet is not None:
+            self._queue_gate_fix(ticket, row, self._queue_comment(ticket, row), head, unmet)
+
     def _recover_queue_gates(self) -> None:
         """No ready will run ci.local_gate on a head that moved without one (a
         branch update made on GitHub): a waiter runs it, and only a failure is fixed."""
@@ -1035,6 +1049,8 @@ class MergeQueueMixin:
             try:
                 if ticket is None or (head := ticket.current_head) is None:
                     continue
+                if self._queue_waits.get(key) == "head-check":
+                    self._recover_orphaned_deferral(ticket, row, head)
                 if self._queue_waits.get(key) not in ("local-gate", "local-gate-failed"):
                     # Another wait may come and go: the gate's clock runs on at this head.
                     with self._connect() as connection:

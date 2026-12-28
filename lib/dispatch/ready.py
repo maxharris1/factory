@@ -669,6 +669,28 @@ class ReadyMixin:
         waited = self.queue.now() - float(results[-1]["recorded_at"])
         return deferred_ci_state(ci, check.required_ci, waited=max(0.0, waited))
 
+    def _orphaned_deferral(self, ticket: TrackedTicket, head: str) -> DeferredCI | None:
+        """What CI at head says of a review.pre_ready left to it there by a job that
+        handed over no ready, None when none was or the check passed there. A later
+        result that is no pass ends the deferral, so the check must run."""
+        check = next(
+            (item for item in planned(ticket.factory, ticket.pr_base) if item.deferred_event is not None), None
+        )
+        if check is None:
+            return None
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT detail FROM job_events WHERE repo = ? AND ticket_id = ? AND event = ? ORDER BY id DESC",
+                (ticket.repo.lower(), ticket.ticket_id, check.deferred_event),
+            ).fetchall()
+        detail = next((str(row["detail"]) for row in rows if check_head(row["detail"]) == head), None)
+        if detail is None:
+            return None
+        comment_id = detail.removeprefix("handoff ").partition(":")[0]
+        if not self._unproven_tries(ticket, check, comment_id, head):
+            return None
+        return self._deferred_pre_ready(ticket, comment_id, head) or "fallback"
+
     def _ask_unrun_gate(
         self, ticket: TrackedTicket, comment_id: str, head: str
     ) -> HeadCheckHold | None:
@@ -698,15 +720,14 @@ class ReadyMixin:
         )
 
     def _checks_unproven(self, ticket: TrackedTicket, head: str) -> bool:
-        """The newest ready names this head and one of its head checks never passed.
+        """The newest ready names this head and one of its head checks never passed,
+        or no ready does and CI no longer proves the check an update job left to it.
         T2 reads no handled ready again, so one that blocks here still gets its
         retries, and T2 again once its check failed."""
         ready = self._newest_handed_over(ticket)
-        if ready is None:
-            return False
-        named = _handoff_fields(ready).get("head", head)
-        if _matching_head(named, head) is None:
-            return False
+        named = "" if ready is None else _handoff_fields(ready).get("head", head)
+        if ready is None or _matching_head(named, head) is None:
+            return self._orphaned_deferral(ticket, head) not in (None, "green")
         hold = self._head_check_hold(ticket, ready.id, head)
         if hold is None:
             return self._deferred_pre_ready(ticket, ready.id, head) not in (None, "green")

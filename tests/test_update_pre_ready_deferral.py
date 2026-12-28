@@ -419,9 +419,10 @@ def test_a_normal_build_ready_is_unchanged(tmp_path: Path) -> None:
 
 
 def orphaned_deferred_update(
-    tmp_path: Path, ci: CIResult, *, verdict: UpdateClass = CLEAN, deferred_at: str = sha(2), **factory
+    tmp_path: Path, ci: CIResult, *, verdict: UpdateClass = CLEAN, deferred_at: str = sha(2),
+    ship: str = "handoff", **factory
 ) -> tuple[Board, str]:
-    board = deferral_board(tmp_path)
+    board = deferral_board(tmp_path, ship=ship)
     pr = board.open("42", sha(1))
     board.build_and_approve(pr, mergeable=False)
     board.factory = replace(board.factory, pre_ready=MAKE_CHECK, **factory)
@@ -517,3 +518,88 @@ def test_an_orphaned_deferral_yields_to_a_later_result(
 def test_an_orphaned_deferral_at_another_head_counts_for_nothing(tmp_path: Path) -> None:
     board, _job_id = orphaned_deferred_update(tmp_path, GREEN, deferred_at=sha(3))
     assert_one_fix(board, NEVER_PASSED)
+
+
+VENDOR_ONLY = read_ci("success", SKIPPED, row(name="vendor", own_run=False))
+
+
+def carried_orphan(tmp_path: Path, *, ship: str = "handoff", **factory) -> tuple[Board, str]:
+    """An orphaned deferred update whose approval carried on green CI, its merge put off."""
+    board, job_id = orphaned_deferred_update(tmp_path, GREEN, ship=ship, **factory)
+    board.actions.base_error = OSError("temporary compare failure")
+    board.poll()
+    assert board.state("42")["approved_head"] == sha(2)
+    assert board.actions.merges == []
+    board.actions.base_error = None
+    return board, job_id
+
+
+@pytest.mark.parametrize("ci", [
+    VENDOR_ONLY,
+    read_ci("success", SKIPPED),
+    replace(GREEN, observation_complete=False),
+], ids=["only a vendor check passed", "skipped", "short read"])
+def test_a_carried_orphan_retry_runs_the_check_ci_no_longer_proves(tmp_path: Path, ci: CIResult) -> None:
+    board, _job_id = carried_orphan(tmp_path)
+    board.pr("42").ci[sha(2)] = ci
+    assert_one_fix(board, NEVER_PASSED)
+
+
+def test_a_carried_orphan_retry_waits_for_ci_of_its_own(tmp_path: Path) -> None:
+    board, _job_id = carried_orphan(tmp_path)
+    board.pr("42").ci[sha(2)] = NOT_OWN
+    for _ in range(3):
+        board.poll()
+    assert board.jobs("fix") == []
+    assert board.state("42")["approved_head"] == sha(2)
+    assert board.actions.merges == []
+
+    board.now[0] += UPDATE_CI_WAIT_SECONDS
+    assert_one_fix(board, NEVER_PASSED)
+
+
+def test_a_carried_orphan_retry_merges_on_green_ci(tmp_path: Path) -> None:
+    board, _job_id = carried_orphan(tmp_path)
+    board.poll()
+    assert board.jobs("fix") == []
+    assert board.actions.merges == [(True, sha(2))]
+
+
+def test_a_carried_orphan_retry_merges_once_the_check_passed(tmp_path: Path) -> None:
+    board, job_id = carried_orphan(tmp_path)
+    board.pr("42").ci[sha(2)] = VENDOR_ONLY
+    board.queue.record_head_check(job_id, event=PRE_READY_PASSED, comment_id="r2", head=sha(2))
+    board.poll()
+    assert board.jobs("fix") == []
+    assert board.actions.merges == [(True, sha(2))]
+
+
+@pytest.mark.parametrize("event", [PRE_READY_UNAVAILABLE, PRE_READY_FAILED])
+def test_a_carried_orphan_retry_yields_to_a_later_result(tmp_path: Path, event: str) -> None:
+    board, job_id = carried_orphan(tmp_path)
+    board.queue.record_head_check(job_id, event=event, comment_id="r2", head=sha(2))
+    assert_one_fix(board, NEVER_PASSED if event == PRE_READY_UNAVAILABLE else "its pre_ready check failed")
+
+
+def test_a_carried_orphan_on_hold_is_never_edited(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    board, _job_id = carried_orphan(tmp_path)
+    board.pr("42").ci[sha(2)] = VENDOR_ONLY
+    monkeypatch.setattr(board.dispatcher.holds, "in_play", lambda ticket, head: True)
+    for _ in range(3):
+        board.poll()
+    assert board.jobs("fix") == []
+    assert board.actions.merges == []
+
+
+def test_an_ok_never_ships_a_carried_orphan_ci_no_longer_proves(tmp_path: Path) -> None:
+    board, _job_id = carried_orphan(tmp_path, ship="after:tracy-site")
+    board.dispatcher.trusted_logins["github"]["tracy-login"] = {"tracy-site"}
+    hook = T8Hook(ReviewShipper(board.dispatcher, board))
+    hook.initialize(board.dispatcher)
+    board.dispatcher.hooks = (hook,)
+    board.actions.branch_tip = lambda ticket, branch: sha(0)
+    assert board.state("42")["workflow_state"] == "waiting-external"
+    pr = board.pr("42")
+    pr.ci[sha(2)] = NOT_OWN
+    ok = post_ok(board, pr)
+    assert (board.outcome(ok), board.actions.fast_forwards) == (None, [])
