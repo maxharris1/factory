@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import account_doctor, cloud_dev, job_state
+from lib import account_doctor, cloud_dev, job_state, placed_run
 from lib import qa_proof_placement as proof
 from lib.device_pool import DevicePool, link_drop_detail
 from lib.factory_md import HOST_CAPABILITIES
@@ -1213,6 +1213,146 @@ def test_ambiguous_launch_keeps_one_job_row_and_its_submitted_attempt(tmp_path: 
             (_, _, detail, _), = _flags(queue)
             assert "attempt unconfirmed" in detail
         now[0] += 120
+
+
+def _taken_over(pool: DevicePool, *, remote: bool = True):
+    job = enqueue(pool.queue, FREE, "1")
+    assert pool.claim("claude")[0].id == job.id
+    pool.attach_runner(job.id, owner="claude", pid=11, start=None, alive=lambda *_: False)
+    worker = {"remote": True} if remote else {"pid": 12, "start": "s"}
+    pool.attach_worker(job.id, owner="claude", runner=11, **worker)
+    earlier = pool.attach_runner(job.id, owner="claude", pid=22, start=None, alive=lambda *_: False)
+    return job, earlier
+
+
+@pytest.mark.parametrize("remote", [True, False])
+def test_forget_worker_lets_a_takeover_that_never_starts_requeue_and_place_again(tmp_path: Path, remote: bool):
+    _, pool, queue = dispatcher_for(tmp_path, [1000.0])
+    _qualify_on(pool, "mac", "pc")
+    job, earlier = _taken_over(pool, remote=remote)
+
+    pool.forget_worker(job.id, owner="claude", runner=22, earlier=earlier)
+    assert pool.requeue_unstarted(job.id, owner="claude", runner=22, reason="preflight")
+    placed = pool.claim("claude")
+
+    assert placed is not None and placed[0].id == job.id
+    assert [(row["state"], row["settled_at"]) for row in _attempts(queue)] == [("ended", 1000.0), ("claimed", None)]
+    assert _flags(queue) == []
+
+
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_a_worker_started_after_forget_worker_is_its_own_submission(tmp_path: Path, withdrawn: bool):
+    now = [1000.0]
+    _, pool, queue = dispatcher_for(tmp_path, now)
+    _qualify_on(pool, "mac", "pc")
+    job, earlier = _taken_over(pool)
+    now[0] += 1
+    pool.forget_worker(job.id, owner="claude", runner=22, earlier=earlier)
+    first, = _attempts(queue)
+    assert (first["state"], first["submitted_at"], first["settled_at"]) == ("ended", 1000.0, 1001.0)
+    if withdrawn:
+        with queue.connect() as conn:
+            proof.withdraw(conn, FREE, "build")
+
+    now[0] += 1
+    pool.attach_worker(job.id, owner="claude", runner=22, remote=True)
+    kept, second = _attempts(queue)
+    assert kept == first
+    assert tuple(second)[1:11] == tuple(first)[1:11]
+    assert (second["state"], second["submitted_at"], second["settled_at"]) == ("submitted", 1002.0, None)
+
+    if withdrawn:
+        _qualify_on(pool, "mac", "pc")
+    _drop_link(queue, job.id)
+    assert pool.claim("claude") is None
+    (_, _, detail, _), = _flags(queue)
+    assert "attempt unconfirmed" in detail
+
+
+def test_release_settles_only_the_takeovers_own_submission(tmp_path: Path):
+    now = [1000.0]
+    _, pool, queue = dispatcher_for(tmp_path, now)
+    _qualify_on(pool, "mac", "pc")
+    job, earlier = _taken_over(pool)
+    pool.forget_worker(job.id, owner="claude", runner=22, earlier=earlier)
+    pool.attach_worker(job.id, owner="claude", runner=22, remote=True)
+    now[0] += 5
+    assert pool.release(job.id, owner="claude")
+    assert [(row["state"], row["settled_at"]) for row in _attempts(queue)] == [("ended", 1000.0), ("ended", 1005.0)]
+
+
+def test_a_takeover_start_is_refused_once_its_pair_no_longer_qualifies(tmp_path: Path):
+    now = [1000.0]
+    _, pool, queue = dispatcher_for(tmp_path, now)
+    _qualify_on(pool, "mac", "pc")
+    job, earlier = _taken_over(pool)
+    other = {"mac": "pc", "pc": "mac"}[earlier.device]
+    pool.forget_worker(job.id, owner="claude", runner=22, earlier=earlier)
+    settled = _attempts(queue)
+    now[0] += 70
+    with queue.connect() as conn:
+        good = proof.get_receipt(conn, FREE, "claude", "claude-default", other)
+        proof.store(conn, replace(good, observed_at=now[0]))
+
+    with pytest.raises(QueueError, match="start refused: .*stale"):
+        pool.attach_worker(job.id, owner="claude", runner=22, remote=True)
+    slot = pool.placement(job.id)
+    assert (slot.remote_started, slot.worker_tag) == (False, None)
+    assert _attempts(queue) == settled
+    assert pool.requeue_unstarted(job.id, owner="claude", runner=22, reason="start refused")
+    assert pool.claim("claude")[1].device == other
+    assert _states(queue) == ["ended", "claimed"]
+
+
+def test_forget_worker_settles_nothing_unless_it_drops_that_worker(tmp_path: Path):
+    _, pool, queue = dispatcher_for(tmp_path, [1000.0])
+    _qualify_on(pool, "mac", "pc")
+    job, earlier = _taken_over(pool)
+    for runner, named in ((23, earlier), (22, replace(earlier, worker_tag="another"))):
+        with pytest.raises(QueueError, match="slot changed"):
+            pool.forget_worker(job.id, owner="claude", runner=runner, earlier=named)
+    assert pool.placement(job.id).worker_tag == earlier.worker_tag
+    assert _states(queue) == ["submitted"]
+
+
+def test_forget_worker_keeps_a_claim_that_recorded_no_worker(tmp_path: Path):
+    _, pool, queue = dispatcher_for(tmp_path, [1000.0])
+    _qualify_on(pool, "mac", "pc")
+    job = enqueue(queue, FREE, "1")
+    pool.claim("claude")
+    earlier = pool.attach_runner(job.id, owner="claude", pid=22, start=None, alive=lambda *_: False)
+    pool.forget_worker(job.id, owner="claude", runner=22, earlier=earlier)
+    assert _states(queue) == ["claimed"]
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_prepare_settles_the_attempt_only_once_the_earlier_worker_is_gone(tmp_path: Path, local: bool):
+    config, _ = _config(local=local, accounts=())
+    queue = SQLiteJobQueue(tmp_path / "jobs.db", clock=lambda: 1000.0)
+    pool = DevicePool(queue, config)
+    _qualify_on(pool, "mac")
+    job = enqueue(queue, FREE, "1")
+    assert pool.claim("claude")[0].id == job.id
+    pool.attach_worker(job.id, owner="claude", **({"pid": 12, "start": "s"} if local else {"remote": True}))
+
+    def take_over(*, running: bool):
+        class Device:
+            def run(self, argv: Sequence[str], *, timeout: float) -> int:
+                return int(running)
+
+        return placed_run.prepare(
+            pool, config, job_id=job.id, bot="claude-bot", owner="claude", worktree=False,
+            log=lambda _: None, transport=Device(), alive=lambda pid, _: running and pid == 12, pid=22,
+        )
+
+    with pytest.raises(placed_run.PlacementError, match="earlier worker"):
+        take_over(running=True)
+    assert _states(queue) == ["submitted"]
+    run = take_over(running=False)
+    assert _states(queue) == ["ended"]
+    assert run.requeue("preflight")
+    assert pool.claim("claude")[0].id == job.id
+    assert _states(queue) == ["ended", "claimed"]
 
 
 def test_ordinary_claims_record_no_attempts(tmp_path: Path):
