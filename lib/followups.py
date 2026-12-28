@@ -3,8 +3,8 @@
 From factory.md review.followup_from_round on, a reviewer tags a variant of
 an already-raised rule `[follow-up]` instead of `[blocking]`. The brief and
 the poller both ask followups_active, so they cannot disagree on the round.
-The poller parks a trusted verdict's `[follow-up]` items on one unlabelled
-issue per PR: the first verdict files it (followup_issue), later verdicts add
+The poller groups a trusted verdict's `[follow-up]` items on one issue per PR.
+The first verdict files it (followup_issue). Later verdicts add
 a comment to it while it stays open, lacks the intake label, and has not been
 auto-closed by the weekly 14-day stale follow-up sweep (followup_addition),
 and each verdict links it from the PR (link_comment). Each write carries
@@ -95,8 +95,8 @@ def followups_active(followup_from: int | None, round_number: int | None) -> boo
     return round_number >= followup_from
 
 
-def followup_start(followup_from: int | None, block_on: str) -> int | None:
-    return 1 if block_on == "user-impact" else followup_from
+def followup_start(followup_from: int | None, block_on: str, mode: str | None = None) -> int | None:
+    return 1 if mode == "bootstrap" or block_on == "user-impact" else followup_from
 
 
 def followup_findings(body: str) -> tuple[str, ...]:
@@ -953,6 +953,7 @@ class FollowupFilingGroup:
     comment_ids: tuple[str, ...]
     titles: tuple[str, ...]
     additions: tuple[tuple[str, str | None], ...] = ()
+    labels: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1346,6 +1347,10 @@ def evaluate_followup_issue_guards(
         )
     promotion_labels = _promotion_labels(intake_label, intake_labels)
     current_labels = {label.casefold() for label in issue.labels}
+    if any(label.casefold() in current_labels for label in group.labels):
+        return FollowupCandidateDecision(
+            group=group, eligible=False, reason="backlog-parked", issue=issue
+        )
     if current_labels & promotion_labels:
         return FollowupCandidateDecision(
             group=group, eligible=False, reason="promotion-label", issue=issue

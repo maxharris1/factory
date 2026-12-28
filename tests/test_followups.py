@@ -5007,6 +5007,84 @@ def _tracked_ticket(*, repo: str = REPO, ticket_id: str = "42") -> TrackedTicket
     )
 
 
+def _mode_ticket(mode: str, label: str | None = None) -> TrackedTicket:
+    settings = f"mode: {mode}\n"
+    if label:
+        settings += f"follow_up:\n  backlog_label: {label}\n"
+    context, findings = parse_factory_context(_factory_md("any-failure").replace("review:", settings + "review:"))
+    assert context is not None, findings
+    return replace(_tracked_ticket(), factory=context.config)
+
+
+def _record_finding(followups: Followups, ticket: TrackedTicket, number: int) -> None:
+    body = (
+        f"<!-- orch:v1 kind=verdict from=codex-bot role=reviewer round={number}/3 "
+        f"head=abc12345 ac=met verdict=APPROVE risk=high -->\n\n{SAMPLE_FINDING}"
+    )
+    verdict = Comment(str(1000 + number), "codex-bot", body, STALE_AT)
+    with followups.connect() as connection:
+        followups.record(connection, ticket, verdict, number)
+
+
+@pytest.mark.parametrize("label", [None, "Later"])
+def test_bootstrap_backlog_filing_append_and_stale_sweep(tmp_path: Path, label: str | None) -> None:
+    from tests.test_followup_findings import FollowupActions
+
+    actions = FollowupActions()
+    followups, _, port = _make_sweep_followups(tmp_path, now=STALE_AT, actions=actions)
+    ticket = _mode_ticket("bootstrap", label)
+    for number in (1, 2):
+        _record_finding(followups, ticket, number)
+        followups.park(ticket)
+    assert not port.exceptions
+    assert list(actions.issues) == [300]
+    title, body, labels = actions.issues[300]
+    assert labels == (label or "hardening-backlog",)
+    assert len(actions.issue_comments[300]) == 1 and "round 2" in actions.issue_comments[300][0]
+    followups.park(_mode_ticket("hardening", label))
+    issue = _snapshot(title=title, body=body, labels=(labels[0].upper(),))
+    client = _FakeFollowupClient(issues={(REPO, 300): issue})
+    result = followups.sweep(client, client, now=NOW + 86400, factory_logins=("factory-bot",))
+    assert [decision.reason for decision in result.preserved] == ["backlog-parked"]
+    assert not client.closed_issues and not client.posted_comments
+    client.issues[REPO, 300] = replace(issue, labels=("factory:ready",))
+    selection = followups.select_eligible_followups(client, now=NOW + 86400)
+    assert [decision.reason for decision in selection.preserved] == ["promotion-label"]
+
+
+def test_drain_retry_no_duplicate_issue_or_label(tmp_path: Path) -> None:
+    issues: list[dict] = []
+    posts: list[str] = []
+
+    def runner(argv: Sequence[str], timeout: float) -> GhResult:
+        args = tuple(argv[len(GH) + 1 :])
+        if args[0] == "--paginate":
+            return GhResult(0, json.dumps(issues if "state=all" in args[1] else []), "")
+        if args == ("user",):
+            return GhResult(0, '{"login":"factory-bot"}', "")
+        if args == (f"repos/{REPO}/labels/later",):
+            return GhResult(1, "", "gh: Not Found (HTTP 404)")
+        assert args[:2] == ("-X", "POST")
+        posts.append(args[2])
+        if args[2] == f"repos/{REPO}/issues":
+            assert args[-2:] == ("-f", "labels[]=later")
+            body = next(field[5:] for field in args if field.startswith("body="))
+            issues.append({"number": 300, "user": {"login": "factory-bot"}, "body": body})
+            raise SystemExit("lost issue response")
+        return GhResult(0, "{}", "")
+
+    actions = GitHubReviewActions(runner=runner)
+    followups, db, _ = _make_sweep_followups(tmp_path, actions=actions)
+    ticket = _mode_ticket("bootstrap", "later")
+    _record_finding(followups, ticket, 1)
+    hardening = _mode_ticket("hardening")
+    with pytest.raises(SystemExit, match="lost issue response"):
+        followups.park(hardening)
+    followups.park(hardening)
+    assert posts == [f"repos/{REPO}/{path}" for path in ("labels", "issues", "issues/42/comments")]
+    assert _filing_statuses(db) == [("42", "1001", 300, "commented")]
+
+
 def test_f4_rejected_patch_403_then_shared_login_manual_close_never_reconciles(
     tmp_path: Path,
 ) -> None:

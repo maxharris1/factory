@@ -168,9 +168,9 @@ VERIFY_NONE_MD = snapshots.FACTORY_MD.replace("  verify: verify-cleffy\n", "  ve
 USER_IMPACT = "review:\n  block_on: user-impact\n"
 
 
-def brief_from(factory_md: str, round_text: str) -> str:
+def brief_from(factory_md: str, round_text: str, **detail: object) -> str:
     action, recipient, attempt, head, extra = snapshots.CASES["review"]
-    job = snapshots._job(action, recipient, attempt, head, {**extra, "round": round_text})
+    job = snapshots._job(action, recipient, attempt, head, {**extra, "round": round_text, **detail})
     context, findings = parse_factory_context(factory_md)
     assert context is not None, findings
     return render_brief(
@@ -774,6 +774,38 @@ def test_the_brief_names_one_mode_and_its_reason(case: str) -> None:
     assert len(named[0][1]) > len("Mode reason.")
     assert "verify-fix" not in text
     assert (FULL_GATE in text) is (mode == "full")
+
+
+@pytest.mark.parametrize("policy", ["", "  block_on: user-impact\n"])
+def test_bootstrap_round1_light_with_bootstrap_bar(policy: str) -> None:
+    md = snapshots.FACTORY_MD.replace("review:\n", f"mode: bootstrap\nreview:\n{policy}")
+    brief = brief_from(md, "1/3", changed_lines=950, risk="high")
+    assert "Mode: `light`" in brief and "single focused pass" in brief
+    assert "headless-review/SKILL.md" not in brief
+    assert "small low-risk PR" not in brief and "a shipped doc" not in brief
+    assert "unmet core acceptance criterion" in task(brief)
+    assert "broken core behavior" in task(brief)
+    assert "failing required check" in task(brief)
+    assert "security or data-isolation problem" in task(brief)
+    assert "polish and edge cases" in task(brief)
+    assert "poller files the `[follow-up]` findings" in brief
+
+
+def test_bootstrap_later_round_fix_check() -> None:
+    md = snapshots.FACTORY_MD.replace("review:\n", "mode: bootstrap\nreview:\n  followup_from_round: 2\n")
+    text = task(brief_from(md, "2/3"))
+    assert "Mode: `fix-check`" in text and "only the fixes for blocking findings" in text
+    assert "Carry forward unchanged criterion results" in text
+    assert "For each `f-<n>`" not in text
+    assert "A real new failure still blocks" not in text
+
+
+@pytest.mark.parametrize("policy", ["", "  block_on: user-impact\n"])
+@pytest.mark.parametrize("round_text", ["1/3", "2/3"])
+def test_hardening_uses_existing_policy(policy: str, round_text: str) -> None:
+    md = snapshots.FACTORY_MD.replace("review:\n", f"review:\n{policy}")
+    hardening = md.replace("review:\n", "mode: hardening\nreview:\n")
+    assert brief_from(hardening, round_text) == brief_from(md, round_text)
 
 
 def test_a_light_review_reads_the_whole_diff_without_headless_review_or_helpers() -> None:
