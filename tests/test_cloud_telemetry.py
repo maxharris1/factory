@@ -421,6 +421,99 @@ def test_collector_claude_normalization(sandbox, s3):
     assert not re.search("plan it|hi |Ship|Look|Run tests", json.dumps(counted))
 
 
+def queued(prompt):
+    return {"type": "attachment", "attachment": {"type": "queued_command", "prompt": prompt}}
+
+
+def notification(*tags):
+    return queued("\n".join(("<task-notification>", *(f"<{tag}>{text}</{tag}>" for tag, text in tags),
+                             "</task-notification>")))
+
+
+def test_collector_claude_subagents_and_task_notifications(sandbox, s3):
+    def asked(ident, model, *blocks):
+        return {"type": "assistant", "message": {"id": ident, "model": model, "usage": USAGE, "content": list(blocks)}}
+
+    def answered(*blocks):
+        return {"type": "user", "message": {"role": "user", "content": list(blocks)}}
+
+    def child(name, *records):
+        path = sandbox.sessions / "one" / "subagents" / f"agent-{name}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(record) + "\n" for record in records))
+        return path
+
+    def uploaded():
+        return [event.event for item in s3.batches() for event in item.events]
+
+    def launched(ident, background):
+        return tool_use(ident, "Agent", description="Look", run_in_background=background)
+
+    sandbox.write(asked("msg_0", "<synthetic>", {"type": "text", "text": "stub"}))
+    collector = sandbox.collector()
+    assert collector.pump()
+    main = [asked("msg_1", "claude-main", launched("t1", True), launched("t2", False)),
+            answered(tool_result("t1", "launched"))]
+    sandbox.write(
+        *main,
+        notification(("task-id", "a1"), ("tool-use-id", "t1"), ("output-file", "/private"), ("status", "completed"),
+                     ("summary", "private"), ("result", "private <status>failed</status>"), ("usage", "private")),
+        queued("private"),
+        queued([{"type": "text", "text": "private"}]),
+        notification(("task-id", "a1"), ("tool-use-id", "t1"), ("summary", "private <status>failed</status>")),
+        notification(("status", "failed"), ("task-id", "private")),
+    )
+    first = [asked("msg_2", "claude-sub", tool_use("s1", "Read", file_path="/w/a.py")),
+             answered(tool_result("s1", "contents"))]
+    second = [asked("msg_3", "claude-sub", {"type": "text", "text": "done"})]
+    prompt = {"type": "user", "message": {"role": "user", "content": "private"}}
+    one, two = child("a1", prompt, *first), child("a2", prompt, *second)
+    one.with_suffix(".meta.json").write_text(json.dumps({"toolUseId": "t1", "description": "private"}))
+    outside = sandbox.cwd / "outside.jsonl"
+    outside.write_text(json.dumps(said("private")) + "\n")
+    (one.parent / "agent-x.jsonl").symlink_to(outside)
+    (one.parent / "agent-x.meta.json").write_text(json.dumps({"toolUseId": "t1"}))
+    assert collector.pump()
+
+    def normalized(records, **tag):
+        return [collect.normalize_claude_record(record, str) | tag for record in records]
+
+    ended = {"type": "system", "subtype": "task_notification", "task_id": "a1", "tool_use_id": "t1",
+             "status": "completed"}
+    before = uploaded()
+    assert before[1:] == [*normalized(main), ended, *normalized(first, parent_tool_use_id="t1")]
+
+    for unusable in ("{", json.dumps({"toolUseId": "private id"}), json.dumps(["t2"])):
+        two.with_suffix(".meta.json").write_text(unusable)
+        assert collector.pump() and uploaded() == before
+    two.with_suffix(".meta.json").write_text(json.dumps({"toolUseId": "t2"}))
+    collector = sandbox.collector()
+    assert collector.pump()
+    assert uploaded() == [*before, *normalized(second, parent_tool_use_id="t2")]
+    assert collector.state.dropped == 0
+    assert not any(b"private" in raw for _, raw in s3.posts)
+    models = [item.header.model for item in s3.batches()]
+    assert models == [None] + ["claude-main"] * (len(models) - 1)
+
+    summary = telemetry.Summary("claude", telemetry.Scrubber({}))
+    for now, event in enumerate(uploaded()):
+        summary.feed(event, float(now))
+    assert {ident: agent["status"] for ident, agent in summary.live.subagents.items()} == {
+        "t1": "finished", "t2": "running"}
+    assert (summary.tokens_in, summary.tokens_out) == (4 * (5 + 7 + 11), 4 * 13)
+
+
+def test_collector_claude_final_flush_ends_with_a_subagent(sandbox, s3):
+    sandbox.write(said("main"))
+    folder = sandbox.sessions / "one" / "subagents"
+    folder.mkdir(parents=True)
+    for name in ("a1", "a2"):
+        (folder / f"agent-{name}.jsonl").write_text(json.dumps(said(name)) + "\n")
+    (folder / "agent-a1.meta.json").write_text(json.dumps({"toolUseId": "t1"}))
+    sandbox.command("stop")
+    assert [(texts([item]), item.header.final) for item in s3.batches()] == [(["main"], False), (["a1"], True)]
+
+
 def test_collector_resume_rotation_no_feedback(sandbox, s3):
     path = sandbox.write(said("one"), said("two"))
     with path.open("a") as handle:
@@ -732,6 +825,18 @@ def test_follower_delivery_duplicates_reordering_and_gaps(host):
     assert host.texts() == [*five, (6, "seven"), (7, "eight")]
     assert host.row()["events"] == 7
     assert [line for line in host.log if "6-6" in line] and [line for line in host.log if "dropped 2" in line]
+
+
+def test_follower_sets_model_from_header(host):
+    storage = MemoryStorage()
+    follower = host.started(storage)
+    for seq, (model, expected) in enumerate(((None, None), ("<synthetic>", None), ("claude-main", "claude-main"),
+                                            ("claude-other", "claude-main")), 1):
+        storage.put(seq, said(str(seq)), **({"model": model} if model else {}))
+        assert follower.poll_once() == 1
+        assert follower._session.summary.model == expected
+    assert follower.finish(0)
+    assert host.row()["events"] == 4
 
 
 def test_follower_background_poll_streams_without_a_worker_tick(host):

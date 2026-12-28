@@ -82,6 +82,14 @@ _INPUT_KEYS = ("command", "file_path", "notebook_path", "skill", "taskId", "stat
                "subagent_type")
 _PROSE_INPUT_KEYS = ("description", "subject", "activeForm")
 _TODO_KEYS = ("content", "activeForm", "status")
+_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}")
+_CLAUDE_META_MAX = 64 * 1024
+_CLAUDE_CALL_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_TASK_NOTIFICATION = re.compile(
+    r"<task-notification>\s*<task-id>(?P<task_id>[\w-]{1,128})</task-id>\s*"
+    r"(?:<tool-use-id>(?P<tool_use_id>[\w-]{1,128})</tool-use-id>\s*)?"
+    r"(?:<output-file>[^<]*</output-file>\s*)?<status>(?P<status>[a-z_]{1,32})</status>", re.ASCII
+)
 
 HOOK_SPOOL = "cursor-hooks.jsonl"
 HOOK_STDIN_MAX = 4 * 1024 * 1024
@@ -159,6 +167,7 @@ class CollectorState:
     hooks_seen: bool = False
     transcript_hint: str | None = None
     main_conversation: str | None = None
+    model: str | None = None
 
 
 def _escaped_char(char: str) -> str:
@@ -301,6 +310,18 @@ def normalize_claude_record(
         usage = {name: message["usage"].get(name) for name in _USAGE_KEYS}
         event["usage"] = {name: value for name, value in usage.items() if type(value) is int}
     return {"type": "assistant", "message": event}
+
+
+def claude_task_notification(record: object, redact: Callable[[str], str]) -> dict[str, Any] | None:
+    attachment = record.get("attachment") if isinstance(record, dict) and record.get("type") == "attachment" else None
+    if not isinstance(attachment, dict) or attachment.get("type") != "queued_command":
+        return None
+    prompt = attachment.get("prompt")
+    found = _TASK_NOTIFICATION.match(prompt) if isinstance(prompt, str) else None
+    if found is None:
+        return None
+    return {"type": "system", "subtype": "task_notification"} | {
+        name: redact(value) for name, value in found.groupdict().items() if value is not None}
 
 
 def _json_object(text: str) -> dict[str, Any] | None:
@@ -893,6 +914,24 @@ def find_claude_transcript(config_dir: Path, cwd: str) -> Path | None:
     return max(found, key=lambda file: (file.stat().st_mtime_ns, file.name), default=None)
 
 
+def _claude_subagents(transcript: Path) -> list[Path]:
+    folder = transcript.parent.resolve() / transcript.stem / "subagents"
+    return sorted(file for file in folder.glob("agent-*.jsonl") if file.is_file() and file.resolve() == file)
+
+
+def _claude_parent_call(transcript: Path) -> str | None:
+    meta = transcript.with_suffix(".meta.json")
+    try:
+        if meta.is_symlink() or not meta.is_file():
+            return None
+        with meta.open("rb") as handle:
+            data = _json_object(handle.read(_CLAUDE_META_MAX).decode("utf-8", "replace"))
+    except OSError:
+        return None
+    call_id = _string(data or {}, "toolUseId")
+    return call_id if _CLAUDE_CALL_ID.fullmatch(call_id) else None
+
+
 def _is_cursor_session(projects: Path, file: Path) -> bool:
     path = file.resolve()
     if file.is_symlink() or not path.is_relative_to(projects) or path.suffix != ".jsonl":
@@ -1023,6 +1062,7 @@ class Collector:
             self.state = CollectorState(**json.loads(self.state_path.read_text(encoding="utf-8")))
         self._restore_cursor(self.state.cursor)
         self.deadline = math.inf
+        self.claude_parents: dict[str, str] = {}
 
     def _restore_cursor(self, state: dict[str, Any]) -> None:
         self.state.cursor = state
@@ -1033,7 +1073,18 @@ class Collector:
         partial.write_text(json.dumps(asdict(self.state)), encoding="utf-8")
         os.replace(partial, self.state_path)
 
-    def _claude_events(self, record: object) -> list[dict[str, Any]]:
+    def _claude_files(self, session: Path) -> list[Path]:
+        files = [session]
+        for file in _claude_subagents(session):
+            parent = self.claude_parents.get(str(file)) or _claude_parent_call(file)
+            if parent:
+                self.claude_parents[str(file)] = parent
+                files.append(file)
+        return files
+
+    def _claude_events(self, record: Any, parent: str | None) -> list[dict[str, Any]]:
+        if (notification := claude_task_notification(record, self.redact)) is not None:
+            return [notification]
         counted = self.state.counted_calls
         event = normalize_claude_record(record, self.redact, counters_only=self.config.counters_only,
                                         counted_calls=counted)
@@ -1044,6 +1095,11 @@ class Collector:
                 if block["type"] == "tool_use" and block["name"] == "Bash" and block["id"] not in counted:
                     if _runs_tests(block["input"].get("command")):
                         counted.append(block["id"])
+        if parent is not None:
+            return [event | {"parent_tool_use_id": parent}]
+        if self.state.model is None and event["type"] == "assistant":
+            model = self.redact(_string(record["message"], "model"))
+            self.state.model = model if _MODEL.fullmatch(model) else None
         return [event]
 
     def _hook_child(self, record: dict[str, Any]) -> str | None:
@@ -1076,7 +1132,7 @@ class Collector:
     def _events(self, path: Path, line: bytes, offset: int) -> list[dict[str, Any]]:
         record = json.loads(line)
         if self.config.harness == "claude":
-            return self._claude_events(record)
+            return self._claude_events(record, self.claude_parents.get(str(path)))
         if str(path) != self.spool:
             return self.cursor.normalize_transcript(
                 record, file_stem=path.stem, offset=offset,
@@ -1133,6 +1189,8 @@ class Collector:
             "batch": state.next_batch, "first_seq": first, "last_seq": last, "final": final,
             "dropped": state.dropped,
         }
+        if state.model is not None:
+            header["model"] = state.model
         state.outbox = {"key": f"{self.config.prefix}{first:010d}-{last:010d}.jsonl",
                         "body": b"".join((json.dumps(header).encode(), b"\n", *events)).decode()}
         state.next_seq += len(events)
@@ -1187,7 +1245,7 @@ class Collector:
             rotated = [Path(active)] if active and active != str(newest) and os.path.exists(active) else []
             for session in rotated + ([newest] if newest else []):
                 self.state.active_path = str(session)
-                files = [session, *(_cursor_subagents(session) if cursor else [])]
+                files = [session, *_cursor_subagents(session)] if cursor else self._claude_files(session)
                 for file in files:
                     if not self._drain(str(file), final and session == newest and file == files[-1]):
                         return False

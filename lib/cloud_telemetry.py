@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from lib import telemetry
+from lib import exposure, telemetry
 from lib.qa_storage import Storage, StorageError, UploadLink
 from lib.redact import SECRET_NAME
 
@@ -434,12 +434,12 @@ class CloudRunFollower:
             session = self._session
             if session is None or self._stop.is_set():
                 return 0
-            fed = self._ingest()
+            fed = self._ingest(session)
         if fed:
             session.flush()
         return fed
 
-    def _ingest(self) -> int:
+    def _ingest(self, session: telemetry.Session) -> int:
         try:
             keys = self._storage.list_keys(self._prefix)
         except Exception as exc:
@@ -454,6 +454,10 @@ class CloudRunFollower:
             batch = self._fetch(key)
             if batch is None:
                 continue
+            if batch.header.model is not None:
+                with session._lock:
+                    if session.summary.model is None:
+                        session.summary.model = exposure.reported_model(batch.header.model)
             if batch.header.source == "missing":
                 self._warn("the sandbox found no transcript")
             if batch.header.dropped > self._dropped:
@@ -498,9 +502,9 @@ class CloudRunFollower:
         if (session := self._session) is not None:
             session.flush()
 
-    def _ingest_rest(self) -> None:
+    def _ingest_rest(self, session: telemetry.Session) -> None:
         with self._ingest_lock:
-            self._ingest()
+            self._ingest(session)
             rest = self._buffer.drain_final()
             for first, last in rest.skipped:
                 self._warn(f"events {first}-{last} never arrived")
@@ -517,7 +521,7 @@ class CloudRunFollower:
         self._stop.set()
         deadline = time.monotonic() + timeout
         try:
-            ingest = threading.Thread(target=self._ingest_rest, daemon=True)
+            ingest = threading.Thread(target=self._ingest_rest, args=(session,), daemon=True)
             ingest.start()
             ingest.join(timeout)
         except RuntimeError as exc:
