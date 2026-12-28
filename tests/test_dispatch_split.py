@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -2162,6 +2163,10 @@ class LabeledSplitActions(FlakyCreates):
             raise RuntimeError("transient label read failure")
         self.label_reads.append(number)
         return self.parent_labels.get(number, ())
+
+    def read_followup_issue(self, repo: str, number: int) -> SimpleNamespace:
+        del repo, number
+        return SimpleNamespace(author="grok-login", title="", body="An original ticket.\n")
 
 
 class LabeledSplitFlow(SplitFlow):
