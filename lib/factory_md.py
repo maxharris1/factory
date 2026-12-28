@@ -223,7 +223,7 @@ import math
 import re
 import urllib.parse
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from difflib import get_close_matches
 from fractions import Fraction
 from pathlib import Path
@@ -263,7 +263,7 @@ _SKILL = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _BRANCH = re.compile(r"^[A-Za-z0-9._/-]+$")
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
 _APPROVER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
-_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,38})$")
 _LABEL = re.compile(r"^(?=.{1,50}$)[^\s,](?:[^,\x00-\x1f\x7f]*[^\s,])?$")
 CHECK_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._/+-]{0,39}$")
 _GLOB = re.compile(r"^[A-Za-z0-9._*?/@+=~-]+$")
@@ -517,6 +517,8 @@ class FactoryConfig:
     # code gets the same default as one parsed from factory.md.
     finish_line: str | None = None
     shared_paths: tuple[str, ...] = ()
+    # The repo's own ship. Set by capped(), never by factory.md: this Factory hands off instead.
+    capped_from: str | None = field(default=None, compare=False)
     human_reviewers: tuple[str, ...] = ()
     followup_from_round: int | None = None
     auto_extra_rounds: int = 0
@@ -662,6 +664,14 @@ def effective_estimate(estimate: int, deletions: int | None) -> int:
     if deletions is None or deletions <= 0 or deletions > estimate:
         return estimate
     return max(1, estimate - deletions + math.ceil(deletions * Fraction(1, 10)))
+
+
+def capped(config: FactoryConfig, cap: str | None) -> FactoryConfig:
+    """The config this Factory works by: with orch.yml's local_finish_line_cap it stops
+    at the handoff, for every ship value that would end in a merge. It never loosens."""
+    if cap is None:
+        return config
+    return replace(config, ship="handoff", finish_line="ready-for-review", capped_from=config.capped_from or config.ship)
 
 
 def default_finish_line(ship: str) -> str:

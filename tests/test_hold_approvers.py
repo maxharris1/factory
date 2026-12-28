@@ -12,7 +12,7 @@ import yaml
 from lib import cli, project_rules
 from lib.dispatcher import LabelEvent
 from lib.factory_md import HoldConfig, parse_factory_md, trust_front_matter_changed
-from lib.orch_yml import Approvals
+from lib.orch_yml import Approvals, hold_approver_findings, load_orch_yml
 from lib.project_rules import FactoryRead
 from tests.merge_queue_support import Board, sha
 from tests.test_approver_credential import held_factory_md
@@ -289,3 +289,17 @@ def test_the_projects_table_keeps_who_may_clear_a_hold_here(tmp_path: Path) -> N
             lambda hold: rule.hold_approvers(hold, {}),
         )
         assert project_rules.read_holds(connection)["owner/repo"] == ("factory:hold", ALICE, (ALICE, BOB))
+
+
+def test_a_trusted_login_that_carries_a_bot_is_not_called_untrusted(tmp_path: Path) -> None:
+    path = tmp_path / "orch.yml"
+    path.write_text(
+        "poll_seconds: 60\ntrusted_logins: {bob: [claude-bot]}\nprojects:\n  - {repo: a/b, factory_ref: main}\n",
+        encoding="utf-8",
+    )
+    config, _ = load_orch_yml(path)
+    assert config is not None
+    found = hold_approver_findings(config, HoldConfig(approver="max", approvers=("bob",)))
+    assert [item.message for item in found if item.severity == "error"] == [
+        "no listed login may clear a hold here; name one in approver_logins"
+    ]

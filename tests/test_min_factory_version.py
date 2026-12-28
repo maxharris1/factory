@@ -125,6 +125,23 @@ def test_the_hold_runs_in_a_timed_cycle_of_the_poll_loop(tmp_path: Path) -> None
     assert len(world.rows(FLAGS)) == 1
 
 
+@pytest.mark.parametrize("restart", [False, True])
+def test_the_hold_outlasts_broken_yaml_and_a_restart(tmp_path: Path, restart: bool) -> None:
+    world = World(tmp_path, text())
+    world.gh.comments.append(gh_comment(9001, READY))
+    world.polls(1)
+    world.write(text(NEWER))
+    world.polls(1)
+    if restart:
+        world.restart()
+    (project,) = world.source.config.projects
+    world.dispatcher.wake_routes = {project.repo.lower(): project}  # as orch poll configures it
+    world.write("---\nnope: [\n---\n")
+    world.polls(2)
+    assert world.queue.claim("codex") is None
+    assert len(world.rows(FLAGS)) == 1
+
+
 def test_a_valid_older_parse_does_not_keep_the_repo_going(tmp_path: Path) -> None:
     world = World(tmp_path, text())
     world.polls(1)

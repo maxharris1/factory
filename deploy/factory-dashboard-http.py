@@ -534,7 +534,7 @@ def check_port(value: str | None) -> int:
 
 GITHUB_API = "https://api.github.com"
 GITHUB_WEB = "https://github.com"
-LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
+LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_-]{0,37}[A-Za-z0-9])?")
 CLIENT_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 BOT_USER = re.compile(r".*-bot|grok|box")
 

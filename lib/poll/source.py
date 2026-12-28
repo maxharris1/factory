@@ -41,6 +41,7 @@ from lib.evidence.criteria import canonical_brief
 from lib.factory_md import (
     FactoryConfig,
     FactoryContext,
+    capped,
     min_version_fault,
     parse_factory_context,
     parse_factory_md,
@@ -662,6 +663,7 @@ class LivePollSource:
                     runner=self._write_runner,
                     timeout_seconds=self.timeout_seconds,
                     cleared_variables=cleared,
+                    may_merge=project.local_finish_line_cap is None,
                 )
             else:
                 action = LinearReviewActions(
@@ -2220,7 +2222,9 @@ class LivePollSource:
         try:
             fault = min_version_fault(text)
         except ValueError:
-            fault = self._version_faults.get(repo.lower())
+            if repo.lower() not in self._version_faults:
+                return  # not an answer: hold_repos keeps what an earlier process recorded
+            fault = self._version_faults[repo.lower()]
         self._version_faults[repo.lower()] = fault
         if fault is not None:
             raise FactoryVersionError(f"{repo} factory.md: {fault}")
@@ -2252,6 +2256,7 @@ class LivePollSource:
                 fault = f"{project.repo} factory.md: {'; '.join(factory.gate_faults)}; nothing ships until it is fixed"
                 self._error(identity, "-", FactoryParseError(fault))
             self._gate_faults[identity] = factory.gate_faults
+        factory = capped(factory, project.local_finish_line_cap)
         self._factory_cache[identity] = factory
         return factory
 
@@ -2388,7 +2393,7 @@ class LivePollSource:
         if parsed is not None:
             self._last_good_context[identity] = parsed
             self._factory_warned.pop(identity, None)
-        return context
+        return replace(context, config=capped(context.config, project.local_finish_line_cap))
 
     def _last_good(self, identity: str, exc: FactoryParseError, cache: dict):
         """A factory.md parse failure falls back to the last good parse (#288).

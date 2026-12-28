@@ -55,7 +55,7 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
     # lib/dispatch/holds.py:369
     (("building", "ship"), ("fixing",), ("held-base-update",)),
     # lib/dispatch/ship.py:279,305
-    (("awaiting-ok", "building", "merge-queue", "waiting-external"), ("ship",), ("ship-intent", "ship-hold")),
+    (("awaiting-ok", "building", "merge-queue", "waiting-external"), ("ship",), ("ship-intent", "ship-hold", "ship-capped")),
     # lib/dispatch/ship.py:672
     (("building",), ("handed-off",), ("handoff-reconcile",)),
     # lib/dispatch/ship.py:683

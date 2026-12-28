@@ -151,7 +151,7 @@ import yaml
 from lib.brief import BriefError, render_brief
 from lib.device_pool import UNREACHABLE_BACKOFF_SECONDS, DevicePool, Placement, run_account
 from lib.dispatch.constants import LOCAL_GATE_WAITING, PRE_READY_WAITING
-from lib.factory_md import FactoryConfig, FactoryContext, parse_factory_context
+from lib.factory_md import FactoryConfig, FactoryContext, capped, parse_factory_context
 from lib.load import load_yaml
 from lib.machines_yml import Device, MachinesConfig, orch_host
 from lib import account_doctor, attention, codex_sandbox, config_home, containers, device_deploy, job_token, leftovers
@@ -530,7 +530,8 @@ class GhContextSource:
                 f"{repo} factory.md base_branch is {context.config.base_branch}, "
                 f"not factory_ref {ref}",
             )
-        return ContextResult(context, ref, None)
+        config = capped(context.config, project.local_finish_line_cap)
+        return ContextResult(replace(context, config=config), ref, None)
 
 
 class WaiterTransport(CaptureTransport, ByteTransport, Protocol):

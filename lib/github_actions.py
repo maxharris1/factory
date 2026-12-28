@@ -162,7 +162,7 @@ _NOT_A_BRANCH = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//|/\.|\.lock(/|$
 _NUMBER = re.compile(r"[1-9][0-9]{0,9}")
 _SHA = re.compile(r"[0-9a-f]{40}")
 _BINARY_DIFF = re.compile(r"^(?:Binary files |GIT binary patch)", re.MULTILINE)
-_LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?")
+_LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:\[bot\])?")
 _APPROVER = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*")
 _STATE_LABEL = re.compile(r"orch:state/[a-z][a-z-]*")
 _ISO_8601 = re.compile(
@@ -378,8 +378,10 @@ class GitHubReviewActions:
         timeout_seconds: float = TIMEOUT_SECONDS,
         cleared_variables: Sequence[str] = (),
         cache_ttl: str | None = None,
+        may_merge: bool = True,
     ):
         self.runner = runner
+        self.may_merge = may_merge
         self.timeout_seconds = timeout_seconds
         names = (*TOKEN_VARIABLES, *cleared_variables)
         unique = tuple(dict.fromkeys(names))
@@ -443,6 +445,13 @@ class GitHubReviewActions:
         pr_head = _sha(_object(pull.get("head")).get("sha"), "pull request head")
         return merged and pr_head == head
 
+    def _check_may_merge(self, ticket: TrackedTicket) -> None:
+        """The last check before a merge write, whatever config the caller read."""
+        if not self.may_merge:
+            raise GitHubAdapterError(
+                f"orch.yml local_finish_line_cap is ready-for-review: this Factory does not merge in {ticket.repo}"
+            )
+
     def merge(
         self,
         ticket: TrackedTicket,
@@ -450,6 +459,7 @@ class GitHubReviewActions:
         squash: bool,
         match_head_commit: str,
     ) -> None:
+        self._check_may_merge(ticket)
         if not squash:
             raise GitHubAdapterError("only squash merges are built")
         head = _sha(match_head_commit, "match_head_commit")
@@ -559,6 +569,7 @@ class GitHubReviewActions:
         branch: str,
         head: str,
     ) -> None:
+        self._check_may_merge(ticket)
         head = _sha(head, "head")
         endpoint = f"{_repo_path(ticket.repo)}/git/refs/heads/{_branch(branch)}"
         try:
