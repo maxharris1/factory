@@ -85,7 +85,8 @@ def test_unsupported_capability_reports_its_limitation() -> None:
         cap = by_name[name]
         assert cap.status == caps.UNAVAILABLE
         assert cap.detail == claude_cloud.CLAUDE_CLOUD_LIMITS[name]
-        assert "Docker" in cap.detail
+        assert "skips Docker commands" in cap.detail
+        assert "private daemon" in cap.detail
         assert cap.remedy and "claude-cloud" in cap.remedy
     for name in (caps.FIXTURES, caps.BROWSER, caps.ARTIFACTS):
         assert by_name[name].status == caps.MEASURED

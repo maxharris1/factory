@@ -620,6 +620,14 @@ writes a `.cursor/hooks.json` that `.git/info/exclude` hides. If the checkout tr
 file, or git would show it, the collector writes nothing and uploads transcripts only
 ([collector tests](../tests/test_cloud_telemetry.py)).
 
+The [QA worker](../lib/qa_cloud.py) keeps the same follower for each running
+`claude-cloud` and `cursor-cloud` lane, writing a `job_telemetry` row whose `job_id` is
+the lane and whose `parent_job_id` is the QA job. It attaches only while no older replay
+writer owns the lane: `ORCH_REPLAY_ROOT` is unset or equals `ORCH_QA_PROGRESS_ROOT`.
+Each tick waits at most 0.2 seconds per lane for new batches. When the lane ends the
+worker closes the follower without a last read. A follower failure never changes the
+lane or its verdict ([QA follower tests](../tests/test_qa_cloud.py)).
+
 The long-running worker writes a [health heartbeat](../lib/health.py) naming the
 commit it loaded, so [self-heal](../lib/heal.py) restarts it when the checkout moves
 on or it is down. A project's `qa_storage` makes it an expected component, so a

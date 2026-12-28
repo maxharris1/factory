@@ -51,6 +51,7 @@ from lib.browser_stream import FrameStore
 from lib.brief.qa import (
     AFTER_SCREENSHOT, PASS_OUTPUT, SCENARIO_MARKER_CAP, LaneFacts, PostBoot, Scenario, pack_ids, render_qa_brief,
 )
+from lib.cloud_telemetry import CloudRunFollower
 from lib.dispatch.constants import ORCHESTRATOR
 from lib.dispatch.qa import lane_policy_event, record_runner_moved, record_stale
 from lib.dispatch.schema import ensure_qa_lanes
@@ -94,7 +95,7 @@ from lib.qa_runners.gemini_trial import (
 from lib.qa_storage import (
     BUNDLE_NAME, CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, CHECKS_PHASE, HEARTBEAT_CAP, HEARTBEAT_DIR, LIVE_DIR,
     RESULT_NAME, STARTUP_DIR, STARTUP_PHASES, STARTUP_RECEIPT_CAP, UPLOAD_LAUNCH_ALLOWANCE, Heartbeat, LaneLinks,
-    Storage, StorageError, StoredObject, lane_prefix, links_for_lane, pack_key, parse_heartbeat, run_prefix,
+    Storage, StorageError, StoredObject, UploadLink, lane_prefix, links_for_lane, pack_key, parse_heartbeat, run_prefix,
 )
 from lib.role_context import KnowledgeContext, read_knowledge
 from lib.write_gate import WriteGate
@@ -845,6 +846,13 @@ class _LocalLaneTelemetry:
             self._warn("finish-write-timeout", f"finish timed out after {TELEMETRY_FINISH_TIMEOUT:.1f}s")
             return False
         return completed[0] and session.final_written
+
+
+@dataclass
+class _CloudLane:
+    follower: CloudRunFollower
+    poll_thread: threading.Thread | None = None
+    warned: bool = False
 
 
 _WORDS = {
@@ -1868,6 +1876,8 @@ class QaWorker:
     _plans: dict[str, RunPlan] = field(default_factory=dict)
     _telemetry: dict[str, _LocalLaneTelemetry] = field(default_factory=dict, repr=False)
     _telemetry_failed: set[str] = field(default_factory=set)
+    _followers: dict[str, _CloudLane] = field(default_factory=dict, init=False, repr=False)
+    _followed_done: set[str] = field(default_factory=set, init=False, repr=False)
     _low_disk: set[str] = field(default_factory=set)
     _skips_logged: set[tuple[str, str]] = field(default_factory=set)
     _no_linear_logged: set[str] = field(default_factory=set)
@@ -2809,6 +2819,7 @@ class QaWorker:
             )
             self._progress(row, Milestone.RUNNER_ACCEPTED, accepted_at, pool_member=launched.served_by)
             self._start_telemetry(plan, row)
+            self._attach_follower(plan, row, links)
             adopted = recovered if launched.adopted is None else launched.adopted
             if recovered and not adopted:
                 self._attribute_build(row, "launch")
@@ -5449,6 +5460,92 @@ class QaWorker:
         entry = self._start_telemetry(plan, row)
         if entry is not None:
             entry.poll()
+        lane = self._attach_follower(plan, row)
+        if lane is not None:
+            self._poll_follower(row, lane)
+
+    def _follows(self, row: LaneRow) -> bool:
+        env = self._environ()
+        return (
+            row.runner in (CLAUDE_CLOUD_RUNNER, CURSOR_CLOUD_RUNNER)
+            and self.storage is not None
+            and bool(row.agent_id)
+            and telemetry.enabled(env)
+            and (not env.get(telemetry.REPLAY_ROOT_ENV) or self._progress_only())
+        )
+
+    def _log_follower(self, row: LaneRow, stage: str, exc: Exception) -> None:
+        self.log(
+            f"qa lane {row.lane_no} of {row.run_id}: telemetry follower {stage} failed ({type(exc).__name__})"
+        )
+
+    def _attach_follower(self, plan: RunPlan, row: LaneRow, links: LaneLinks | None = None) -> _CloudLane | None:
+        lane = self._followers.get(row.lane_id)
+        if lane is not None or row.lane_id in self._followed_done or not self._follows(row):
+            return lane
+        try:
+            follower = CloudRunFollower(
+                self.storage(plan.repo),
+                connect=self.queue.connect,
+                database=self.queue.path,
+                job_id=row.lane_id,
+                parent_job_id=row.job_id,
+                attempt=row.attempt,
+                bot=QA_RECIPIENT,
+                repo=plan.repo,
+                harness=row.runner.removesuffix("-cloud"),
+                artifact_prefix=lane_prefix(plan.repo, row.run_id, row.lane_no),
+                log=self.log,
+                environ=self._environ(),
+                upload_links=() if links is None else _upload_links(links),
+                background=False,
+                scenarios=tuple(map(s_id, row.scenarios)),
+                defer_session_until_batch=True,
+            )
+            for pack in () if links is None else links.packs:
+                follower.learn_url(pack.url)
+            if follower.start():
+                lane = self._followers[row.lane_id] = _CloudLane(follower)
+        except Exception as exc:
+            self._log_follower(row, "start", exc)
+        if lane is None:
+            self._followed_done.add(row.lane_id)
+        return lane
+
+    def _poll_follower(self, row: LaneRow, lane: _CloudLane) -> None:
+        def warn(exc: Exception) -> None:
+            if not lane.warned:
+                lane.warned = True
+                self._log_follower(row, "poll", exc)
+
+        def poll() -> None:
+            try:
+                lane.follower.poll_once()
+            except Exception as exc:
+                warn(exc)
+
+        if lane.poll_thread is not None and lane.poll_thread.is_alive():
+            warn(TimeoutError())
+            return
+        thread = threading.Thread(target=poll, name=f"qa-follower-{row.lane_id[:12]}", daemon=True)
+        try:
+            thread.start()
+        except Exception as exc:
+            warn(exc)
+            return
+        lane.poll_thread = thread
+        thread.join(TELEMETRY_POLL_TIMEOUT)
+
+    def _close_follower(self, row: LaneRow) -> None:
+        self._followed_done.add(row.lane_id)
+        lane = self._followers.pop(row.lane_id, None)
+        if lane is None:
+            return
+        try:
+            lane.follower.close(timeout=TELEMETRY_FINISH_TIMEOUT)
+        except Exception as exc:
+            if not lane.warned:
+                self._log_follower(row, "close", exc)
 
     def _finalize_persisted_telemetry(
         self,
@@ -5526,6 +5623,7 @@ class QaWorker:
             )
 
     def _finish_telemetry(self, row: LaneRow, *, exit_code: int | None = None) -> None:
+        self._close_follower(row)
         self._telemetry_failed.discard(row.lane_id)
         deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT
         entry = self._telemetry.pop(row.lane_id, None)
@@ -6357,6 +6455,12 @@ def _heartbeat_offer(runner: str, links: LaneLinks) -> HeartbeatOffer:
 
 def _keys(links: LaneLinks) -> str:
     return json.dumps([link.key for link in links.packs])
+
+
+def _upload_links(links: LaneLinks) -> list[UploadLink]:
+    checkpoints = [link for item in links.checkpoints for link in (item.image, item.note)]
+    optional = [link for link in (links.heartbeat, links.telemetry) if link is not None]
+    return [links.result, links.bundle, links.verdict, *checkpoints, *(item.link for item in links.startup), *optional]
 
 
 def _open_count(connection: sqlite3.Connection, runner: str) -> int:
