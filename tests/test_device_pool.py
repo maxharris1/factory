@@ -3,16 +3,19 @@ import os
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 
 import pytest
 
 from lib import device_pool, device_sync, live_settings
+from lib import qa_proof_placement as proof
 from lib.device_pool import DevicePool, Orphan, choose_device, placed_account
 from lib.job_state import read_placements
 from lib.machines_yml import Device, MachinesConfig, load_machines_yml
 from lib.queue import JobRequest, QueueError, SQLiteJobQueue
+from lib.status import SQLiteStatusReader
 from lib.wait import wait_for_job
 from tests.pool_helpers import poller_adopts, write_target_machines
 from tests.test_dispatcher import GO, comment, setup, ticket
@@ -1540,3 +1543,191 @@ def test_requeue_unstarted_records_per_harness_backoff_only_when_guard_holds(tmp
     assert [(str(r[0]), str(r[1]), float(r[2]), str(r[3])) for r in rows] == [
         ("pc", "codex", 400.0, "missing codex")
     ]
+
+
+def _docker_pool(tmp_path: Path, now: list[float], pins=dict) -> tuple[DevicePool, SQLiteJobQueue]:
+    queue = SQLiteJobQueue(tmp_path / "d.db", clock=lambda: now[0])
+    devices = tuple(device(name, 1, "claude", "codex") for name in ("mac", "pc", "gce"))
+    return DevicePool(queue, MachinesConfig(devices=devices), pins=pins), queue
+
+
+def _need_docker(queue: SQLiteJobQueue, key: str, *, action: str = "build", recipient: str = "claude", **extra):
+    return queue.enqueue(
+        JobRequest(
+            repo="owner/repo",
+            ticket_id=key,
+            action=action,
+            recipient=recipient,
+            source_comment_id=f"go-{key}",
+            timeout_seconds=60,
+            detail='{"required_capabilities":{"docker":1800}}',
+            **extra,
+        ),
+        dedupe_key=key,
+    )
+
+
+def _docker_receipt(
+    pool: DevicePool, name: str, status: str = "measured", exit_code: int | None = 0, *,
+    harness: str = "claude", at: float = 1000.0, **changes: object,
+) -> None:
+    account = f"{harness}-default"
+    requirement = proof.host_requirement("docker", 1800)
+    receipt = proof.Receipt(
+        repo=requirement.repo,
+        harness=harness,
+        account=account,
+        device=name,
+        environment_digest=proof.environment_digest(pool.config, pool.config.device(name), harness, account),
+        probe_digest=requirement.probe_digest,
+        capabilities={"docker": proof.CapabilityResult(status, exit_code)},
+        observed_at=at,
+    )
+    with pool.queue.connect() as connection:
+        proof.store(connection, replace(receipt, **changes))
+
+
+def _capability_holds(queue: SQLiteJobQueue) -> dict[str, str]:
+    with queue.connect() as connection:
+        if not device_pool._has_table(connection, "needs_attention"):
+            return {}
+        return dict(connection.execute(
+            "SELECT ticket_id, detail FROM needs_attention WHERE reason = 'capability-unqualified'"
+        ).fetchall())
+
+
+@pytest.mark.parametrize(
+    ("action", "attempt"), [("build", 1), ("fix", 1), ("build", 2), ("fix", 2)]
+)
+def test_a_docker_job_lands_only_on_the_pair_whose_probe_passed(tmp_path: Path, action: str, attempt: int) -> None:
+    pool, queue = _docker_pool(tmp_path, [1000.0])
+    _docker_receipt(pool, "mac", "unavailable", 1)
+    _docker_receipt(pool, "gce")
+    job = _need_docker(queue, "1", action=action, attempt=attempt)
+
+    claimed, placed = pool.claim("claude")
+    assert (claimed.id, placed.device, placed.account) == (job.id, "gce", "claude-default")
+
+
+def test_a_probe_passed_by_one_bot_qualifies_no_other_bot_on_that_device(tmp_path: Path) -> None:
+    pool, queue = _docker_pool(tmp_path, [1000.0])
+    _docker_receipt(pool, "gce", harness="claude")
+    job = _need_docker(queue, "1", recipient="codex")
+    assert pool.claim("codex") is None
+    assert job_state(queue, job.id) == "queued"
+    assert "Missing: docker" in _capability_holds(queue)["1"]
+
+
+@pytest.mark.parametrize(
+    ("receipt", "reason"),
+    [
+        (None, "no receipt"),
+        ({"status": "unavailable", "exit_code": 1}, "capability unavailable"),
+        ({"status": "unverified", "exit_code": None}, "capability unverified"),
+        ({"at": 1000.0 - 1801}, "stale"),
+        ({"at": 1001.0}, "dated in the future"),
+        ({"environment_digest": "moved"}, "wrong environment"),
+        ({"probe_digest": "older"}, "probe changed"),
+    ],
+    ids=["missing", "permission-denied", "unreachable", "stale", "future", "moved", "probe-changed"],
+)
+def test_a_device_without_a_fresh_passing_docker_probe_is_excluded(tmp_path: Path, receipt, reason: str) -> None:
+    pool, queue = _docker_pool(tmp_path, [1000.0])
+    if receipt is not None:
+        for name in ("mac", "pc", "gce"):
+            _docker_receipt(pool, name, **receipt)
+    job = _need_docker(queue, "1")
+    assert pool.claim("claude") is None
+    assert job_state(queue, job.id) == "queued"
+    assert reason in _capability_holds(queue)["1"]
+
+
+def test_no_docker_host_holds_the_job_visibly_and_lets_unrelated_jobs_run(tmp_path: Path) -> None:
+    now = [1000.0]
+    pool, queue = _docker_pool(tmp_path, now)
+    blocked = _need_docker(queue, "1")
+    now[0] += 1
+    enqueue(queue, "claude", "2")
+
+    claimed, _ = pool.claim("claude")
+    assert claimed.request.ticket_id == "2"
+    assert job_state(queue, blocked.id) == "queued"
+    (row,) = SQLiteStatusReader(tmp_path / "d.db").attention()
+    assert (row.ticket_id, row.reason) == ("1", "capability-unqualified")
+    assert "Missing: docker" in row.detail
+
+    _docker_receipt(pool, "gce", at=1001.0)
+    assert pool.claim("claude")[0].id == blocked.id
+    assert _capability_holds(queue) == {}
+
+
+def test_a_held_docker_job_is_flagged_even_while_every_slot_is_full(tmp_path: Path) -> None:
+    pool, queue = _docker_pool(tmp_path, [1000.0])
+    for key in ("1", "2", "3"):
+        enqueue(queue, "claude", key)
+        assert pool.claim("claude") is not None
+    _need_docker(queue, "4")
+    assert pool.claim("claude") is None
+    assert list(_capability_holds(queue)) == ["4"]
+
+
+def test_a_hold_goes_when_its_job_leaves_the_queue(tmp_path: Path) -> None:
+    pool, queue = _docker_pool(tmp_path, [1000.0])
+    job = _need_docker(queue, "1")
+    assert pool.claim("claude") is None
+    assert list(_capability_holds(queue)) == ["1"]
+    queue.cancel(job.id, "withdrawn")
+    assert pool.claim("claude") is None
+    assert _capability_holds(queue) == {}
+
+
+def test_a_busy_docker_host_keeps_the_job_waiting_without_a_hold(tmp_path: Path) -> None:
+    now = [1000.0]
+    pool, queue = _docker_pool(tmp_path, now)
+    _docker_receipt(pool, "gce")
+    _need_docker(queue, "1")
+    assert pool.claim("claude")[1].device == "gce"
+    waiting = _need_docker(queue, "2")
+    now[0] += 45
+    assert pool.claim("claude") is None
+    assert job_state(queue, waiting.id) == "queued"
+    assert _capability_holds(queue) == {}
+    (job,) = [job for job in queue.outstanding() if job.id == waiting.id]
+    assert job.last_activity_at == now[0]
+
+
+def test_a_project_pin_still_bounds_a_docker_job(tmp_path: Path) -> None:
+    pool, queue = _docker_pool(tmp_path, [1000.0], pins=lambda: {"owner/repo": frozenset({"pc"})})
+    _docker_receipt(pool, "gce")
+    job = _need_docker(queue, "1")
+    assert pool.claim("claude") is None
+    assert job_state(queue, job.id) == "queued"
+    _docker_receipt(pool, "pc")
+    assert pool.claim("claude")[1].device == "pc"
+
+
+def test_a_docker_job_also_meets_its_repos_own_proof_requirement(tmp_path: Path) -> None:
+    pool, queue = _docker_pool(tmp_path, [1000.0])
+    for name in ("mac", "gce"):
+        _docker_receipt(pool, name)
+    with queue.connect() as connection:
+        required = proof.require(connection, "owner/repo", "build", {"browser": ("true",)}, 60, "operator", 1000.0)
+    _docker_receipt(
+        pool, "gce", repo="owner/repo", probe_digest=required.probe_digest,
+        capabilities={"browser": proof.CapabilityResult("measured", 0)},
+    )
+    _need_docker(queue, "1")
+    assert pool.claim("claude")[1].device == "gce"
+
+
+def test_a_job_without_a_requirement_is_placed_the_same_beside_docker_receipts(tmp_path: Path) -> None:
+    def placed(folder: str, measured: bool) -> list[str]:
+        (tmp_path / folder).mkdir()
+        pool, queue = _docker_pool(tmp_path / folder, [1000.0])
+        if measured:
+            _docker_receipt(pool, "gce")
+        for key in ("1", "2", "3"):
+            enqueue(queue, "claude", key)
+        return [pool.claim("claude")[1].device for _ in range(3)]
+
+    assert placed("plain", False) == placed("measured", True) == ["mac", "pc", "gce"]

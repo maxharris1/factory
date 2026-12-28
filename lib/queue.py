@@ -45,6 +45,7 @@ from typing import Callable, Literal, Protocol
 
 from lib import attention, exposure, job_detail, job_times, job_token, lane_limit
 from lib.handoff import STATES as WORKFLOW_STATES
+from lib.schema import HARNESSES
 from lib.state_backup import (
     RESTORED,
     RESTORED_CLAIM,
@@ -462,9 +463,28 @@ class SQLiteJobQueue:
         request: JobRequest,
         *,
         dedupe_key: str,
-    ) -> tuple[Job, bool]:
+        release_link_drop: bool = False,
+    ) -> tuple[Job, bool] | None:
+        """Queue the retry, or return None and signal the operator while an
+        earlier attempt at the retry's own scope and head may still run.
+        release_link_drop frees the failed job's link-dropped slot, but only
+        when the retry is not held."""
+        from lib.job_state import release_link_dropped
+        from lib.qa_proof_placement import open_submission_for_scope, prune_holds, settle_unstarted
+
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            settle_unstarted(connection, self.now())
+            pending = open_submission_for_scope(
+                connection, request.repo, request.action, request.ticket_id,
+                request.source_comment_id, request.head,
+            )
+            if pending is not None:
+                self._signal_held_retry(connection, failed_job_id, pending)
+                connection.commit()
+                return None
+            if release_link_drop:
+                release_link_dropped(connection, failed_job_id)
             before = connection.total_changes
             job = self.enqueue_in_transaction(
                 connection,
@@ -482,6 +502,7 @@ class SQLiteJobQueue:
                 ).rowcount
                 if handled != 1:
                     raise QueueError("retry requires one unhandled failed job")
+                prune_holds(connection, besides=job.id)
                 if retire_requeued(connection, job.id, "t6-retry", now=self.now()):
                     job = _job(
                         connection.execute("SELECT * FROM jobs WHERE id = ?", (job.id,)).fetchone(),
@@ -489,6 +510,33 @@ class SQLiteJobQueue:
                     )
             connection.commit()
             return job, inserted
+
+    def _signal_held_retry(
+        self, connection: sqlite3.Connection, failed_job_id: str, pending: sqlite3.Row
+    ) -> None:
+        from lib.qa_proof_placement import ATTEMPT_UNCONFIRMED, flag_unconfirmed
+
+        failed = connection.execute(
+            "SELECT repo, ticket_id FROM jobs WHERE id = ? AND state = 'failed' AND failure_handled = 0",
+            (failed_job_id,),
+        ).fetchone()
+        if failed is None:
+            raise QueueError("retry requires one unhandled failed job")
+        now = self.now()
+        detail = flag_unconfirmed(connection, failed["repo"], failed["ticket_id"], pending, now)
+        _ensure_job_events(connection)
+        connection.execute(
+            """
+            INSERT INTO job_events (
+                job_id, repo, ticket_id, action, recipient, event, detail, recorded_at
+            )
+            SELECT id, lower(repo), ticket_id, action, recipient, ?, ?, ? FROM jobs
+            WHERE id = ? AND NOT EXISTS (
+                SELECT 1 FROM job_events WHERE job_id = jobs.id AND event = ?
+            )
+            """,
+            (ATTEMPT_UNCONFIRMED, detail, now, failed_job_id, ATTEMPT_UNCONFIRMED),
+        )
 
     def enqueue_in_transaction(
         self,
@@ -590,6 +638,10 @@ class SQLiteJobQueue:
                 if venue is None
                 else claim_order(connection, recipient, now=now, venue=venue)
             )
+            if recipient in HARNESSES:
+                from lib.qa_proof_placement import unplaced_candidates
+
+                candidates = unplaced_candidates(connection, candidates, now, cloud=venue == "cloud")
             candidate = next(
                 (candidate for candidate in candidates if candidate.id not in excluded),
                 None,
@@ -1068,8 +1120,7 @@ class SQLiteJobQueue:
         and no heartbeat since its placement is never timed out either (#460):
         its waiter may still be in preflight, and the poller's claimed release
         requeues it with no attempt charged. The checks are in the same
-        UPDATE, so a start recorded after the sweep read the job wins. A box
-        job keeps the plain timeout.
+        UPDATE, so a start recorded after the sweep read the job wins.
         """
         now = self.now()
         # Guarded on the clock the sweep read: a queued job's last_activity_at
@@ -1084,8 +1135,13 @@ class SQLiteJobQueue:
         else:
             return False
         with self._connect() as connection:
+            from lib.qa_proof_placement import no_qualification_hold, no_submitted_attempt_for_job
+
+            predicate += no_submitted_attempt_for_job(connection)
             if job.state == "running":
                 predicate += _no_remote_start(connection) + _not_claimed(connection)
+            elif job.request.recipient in HARNESSES:
+                predicate += no_qualification_hold(connection)
             changed = connection.execute(
                 f"""
                 UPDATE jobs

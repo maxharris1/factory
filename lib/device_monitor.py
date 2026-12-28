@@ -49,7 +49,10 @@ whose job is no longer running (done, failed or timed out) and whose
   SIGKILL after KILL_AFTER_SECONDS, and the slot is kept until a later poll
   finds it gone. An unreachable device, a
   check that cannot tell, or a remote start with no recorded tag keeps
-  the slot.
+  the slot;
+* a worker recorded while machines.yml had the device in the other mode
+  (local or remote) cannot be checked, so its slot is kept until the
+  entry is put back.
 
 Lost. Each remote device still holding a slot is probed every poll:
 the worker checks above count, and a device that needed none (its jobs
@@ -90,6 +93,11 @@ Reachability. After the sign-in check, `check_reachability` queues one
 `device-unreachable` Grok wake per down stretch for each device probe
 down past the health threshold (lib/device_wake.py).
 
+Host capabilities. Then `check_capabilities` measures each host capability
+(#7728, lib/qa_proof_placement.py) that some project's factory.md has a rule
+for or a queued job requires, every `CAPABILITY_CHECK_SECONDS`, or every
+`CAPABILITY_HELD_SECONDS` while a job is held for one.
+
 Disk. Then, at most once an hour, `check_disk` measures / on the orch host
 and raises or clears its `disk-usage-high` flag, queueing at most one Grok
 wake a day while it stays over the alert line (lib/disk_wake.py).
@@ -112,7 +120,7 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -145,6 +153,7 @@ from lib.process_tree import (
     processes,
     run_tag,
 )
+from lib.qa_proof_placement import capability_held, queued_capabilities
 from lib.remote import (
     GONE,
     RUNNING,
@@ -166,8 +175,11 @@ OnLost = Callable[[str, str, str], None]  # job_id, device, reason
 Alive = Callable[[int | None, str | None], bool]
 SignIns = Callable[[MachinesConfig, float, bool], object]
 MemoryRead = Callable[[Device, bool], MemoryReading]
+MeasureCapabilities = Callable[[MachinesConfig, Collection[str], float], object]
 
 DISK_CHECK_SECONDS = 60 * 60
+CAPABILITY_CHECK_SECONDS = 10 * 60
+CAPABILITY_HELD_SECONDS = 2 * 60
 KILL_AFTER_SECONDS = 60
 _MEMORY_MARK = "#orch-memory"
 _LINUX_MEMORY = {"meminfo": "cat /proc/meminfo", "pressure/memory": "cat /proc/pressure/memory"}
@@ -206,6 +218,12 @@ def remote_target(
         )
     except RemoteError:
         return None
+
+
+def checkable(placement: Placement, device: Device) -> bool:
+    """False when the slot's worker was recorded while machines.yml had device in the
+    other mode, local or remote: no check made in this mode can find it gone."""
+    return not placement.remote_started if device.local else placement.worker_pid is None
 
 
 def read_memory(
@@ -301,6 +319,8 @@ class DeviceMonitor:
         memory: MemoryRead | None = None,
         device_wake: Callable[[MachinesConfig, float], object] | None = None,
         disk_wake: Callable[[MachinesConfig, float], object] | None = None,
+        capability_rules: Callable[[], Collection[str]] = tuple,
+        measure_capabilities: MeasureCapabilities | None = None,
         cgroup_root: Path = CGROUP_ROOT,
         clock: Callable[[], float] = time.monotonic,
     ):
@@ -316,6 +336,9 @@ class DeviceMonitor:
         self.device_wake = device_wake
         self.disk_wake = disk_wake
         self._disk_checked: float | None = None
+        self.capability_rules = capability_rules
+        self.measure_capabilities = measure_capabilities
+        self._capabilities_checked: float | None = None
         self.cgroup_root = cgroup_root
         self.clock = clock
         self._memory_held: set[str] = set()
@@ -358,6 +381,22 @@ class DeviceMonitor:
     def check_reachability(self, now: float) -> None:
         if self.device_wake is not None:
             self.device_wake(self.config, now)
+
+    def check_capabilities(self, now: float) -> bool:
+        if self.measure_capabilities is None:
+            return False
+        with contextlib.closing(self.pool.queue.connect()) as connection:
+            queued = queued_capabilities(connection)
+            interval = CAPABILITY_HELD_SECONDS if capability_held(connection) else CAPABILITY_CHECK_SECONDS
+        needed = set(self.capability_rules()).union(*queued.values())
+        if not needed:
+            self._capabilities_checked = None
+            return False
+        if self._capabilities_checked is not None and now - self._capabilities_checked < interval:
+            return False
+        self._capabilities_checked = now
+        self.measure_capabilities(self.config, needed, now)
+        return True
 
     def check_disk(self, now: float) -> bool:
         if self.disk_wake is None or (self._disk_checked is not None
@@ -476,7 +515,7 @@ class DeviceMonitor:
         forgotten: list[str],
     ) -> None:
         for slot in slots:
-            if self._local_slot_free(slot, stopped):
+            if checkable(slot.placement, device) and self._local_slot_free(slot, stopped):
                 self._release(slot, released)
             elif (
                 not device.enabled
@@ -503,7 +542,12 @@ class DeviceMonitor:
         except ProcessesUnknown:
             return
         if tree is None or not members:
-            self.pool.forget_orphan(orphan.job_id)
+            gone = (
+                orphan.worker_pid is not None  # else its worker was started on a remote device
+                and not self.alive(orphan.runner_pid, orphan.runner_start)
+                and not self.alive(orphan.worker_pid, orphan.worker_start)
+            )
+            self.pool.forget_orphan(orphan.job_id, confirmed_gone=gone)
             forgotten.append(orphan.job_id)
             return
         if orphan.lost_at >= now:
@@ -586,7 +630,7 @@ class DeviceMonitor:
                 device, placement.harness, placement.job_id, placement.worker_tag
             )
             finished = slot.job_state != "running"
-            if finished and not placement.remote_started and not self.alive(
+            if finished and never_started(placement) and not self.alive(
                 placement.runner_pid, placement.runner_start
             ):
                 self._release(slot, released)  # no worker was ever started
@@ -634,7 +678,7 @@ class DeviceMonitor:
                 continue
             target = remote_target(device, orphan.harness, orphan.job_id, orphan.worker_tag)
             if target is None or orphan.worker_tag is None:
-                self.pool.forget_orphan(orphan.job_id)
+                self.pool.forget_orphan(orphan.job_id, confirmed_gone=False)
                 forgotten.append(orphan.job_id)
                 continue
             status = check_worker(self.transport, target)

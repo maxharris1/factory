@@ -1093,6 +1093,7 @@ class DispatcherBase:
                     (target, new_detail, now, str(row["id"])),
                 )
                 if cursor.rowcount:
+                    self._restamp_capabilities(connection, str(row["id"]), ticket)
                     connection.execute(
                         """
                         INSERT INTO job_events (

@@ -2,13 +2,20 @@ from __future__ import annotations
 
 import signal
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from lib import device_monitor, device_pool, process_tree, queue as queue_module
+from lib import qa_proof_placement as proof
+from lib.dashboard import ATTENTION_REASONS
 from lib.device_monitor import DeviceMonitor
 from lib.placed_run import PlacedRun
+from lib.qa_proof_placement import CAPABILITY_UNQUALIFIED, measure_host_capabilities
+from lib.queue import JobRequest
+from lib.remote import Exchanged
 from tests.test_remote_start import TAG, FakeTransport, monitor_setup
 
 SCOPE = process_tree.scope_unit(TAG)
@@ -214,6 +221,23 @@ def test_a_recorded_worker_pid_without_its_start_adopts_no_process_it_is_respons
     box.monitor.reconcile(1000.0, 600.0, lambda *_: None)
 
     assert box.signals == []
+
+
+@pytest.mark.parametrize(("worker_pid_live", "attempt"), [(True, "submitted"), (False, "ended")])
+def test_a_forgotten_box_orphan_settles_its_attempt_only_when_its_pids_are_gone(
+    tmp_path: Path, worker_pid_live: bool, attempt: str
+) -> None:
+    box = StartlessWorkerPidReused(tmp_path, orphaned=True)
+    if not worker_pid_live:
+        box.listing.clear()
+    with box.queue.connect() as connection:
+        proof.record_claim(connection, box.job_id, "claude", "claude-default", "box", 50.0, required=True)
+        connection.execute(f"UPDATE {proof.ATTEMPTS_TABLE} SET state = 'submitted'")
+
+    assert box.monitor.reconcile(1000.0, 600.0, lambda *_: None).forgotten == (box.job_id,)
+
+    with box.queue.connect() as connection:
+        assert connection.execute(f"SELECT state FROM {proof.ATTEMPTS_TABLE}").fetchone()[0] == attempt
 
 
 def test_a_cancelled_claim_is_refused_at_every_start_gate(tmp_path: Path) -> None:
@@ -512,3 +536,75 @@ def test_stop_signaled_is_pruned_when_a_slot_is_released_externally(tmp_path: Pa
     assert pool.release(job_id, owner="codex")
     monitor.reconcile(1010.0, 600.0, lambda *_: None)
     assert monitor._stop_signaled == {}
+
+
+@pytest.fixture
+def capability_monitor(tmp_path: Path):
+    now = [1000.0]
+    queue, pool, config, _ = monitor_setup(tmp_path, "claude", box=False, now=now)
+    rules: set[str] = set()
+    measured: list[tuple[float, set[str]]] = []
+    monitor = DeviceMonitor(
+        pool, config, FakeTransport(), capability_rules=lambda: rules,
+        measure_capabilities=lambda _config, needed, at: measured.append((at, set(needed))),
+    )
+
+    def poll(at: float) -> list[tuple[float, set[str]]]:
+        now[0] = at
+        measured.clear()
+        monitor.check_capabilities(at)
+        return list(measured)
+
+    return SimpleNamespace(queue=queue, pool=pool, rules=rules, poll=poll)
+
+
+def _need_docker(queue) -> None:
+    queue.enqueue(JobRequest(
+        repo="owner/repo", ticket_id="9", action="build", recipient="claude", source_comment_id="9",
+        timeout_seconds=60, detail='{"required_capabilities":{"docker":1800}}',
+    ), dedupe_key="9")
+
+
+def test_docker_is_probed_only_once_a_project_opts_in_then_every_ten_minutes(capability_monitor) -> None:
+    rig = capability_monitor
+    assert rig.poll(1000.0) == []
+    rig.rules.add("docker")
+    assert rig.poll(1030.0) == [(1030.0, {"docker"})]
+    assert rig.poll(1629.0) == []
+    assert rig.poll(1630.0) == [(1630.0, {"docker"})]
+
+
+def test_a_queued_docker_job_is_probed_for_at_once_and_faster_while_held(capability_monitor) -> None:
+    rig = capability_monitor
+    _need_docker(rig.queue)
+    assert rig.poll(1000.0) == [(1000.0, {"docker"})]
+    assert rig.pool.claim("claude") is None
+    assert rig.poll(1119.0) == []
+    assert rig.poll(1120.0) == [(1120.0, {"docker"})]
+
+
+def test_a_probe_the_monitor_runs_lets_the_held_job_be_claimed(tmp_path: Path) -> None:
+    queue, pool, config, _ = monitor_setup(tmp_path, "claude", box=False)
+    scripts = []
+
+    class Answers:
+        def exchange(self, argv, *, timeout, input=b""):
+            scripts.append(argv[-1])
+            user = "claude-bot" if "claude-bot" in " ".join(argv) else argv[-4]
+            reply = f"ORCH-PROOF-BEGIN\nORCH-PROOF-USER {user}\nORCH-PROOF-CAP 0 0\nORCH-PROOF-END\n"
+            return Exchanged(0, reply.encode(), "")
+
+    monitor = DeviceMonitor(
+        pool, config, FakeTransport(),
+        measure_capabilities=partial(measure_host_capabilities, queue.connect, Answers()),
+    )
+    _need_docker(queue)
+    assert pool.claim("claude") is None
+    assert monitor.check_capabilities(1000.0) is True
+    assert scripts and all("docker" in script and "info" in script for script in scripts)
+    claimed, placed = pool.claim("claude")
+    assert (claimed.request.ticket_id, placed.device) == ("9", "pc")
+
+
+def test_the_dashboard_shows_the_missing_capability_reason() -> None:
+    assert CAPABILITY_UNQUALIFIED in ATTENTION_REASONS

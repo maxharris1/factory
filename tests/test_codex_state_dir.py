@@ -47,6 +47,7 @@ from tests.test_waiter import (
 
 DB = Path("/srv/factory-state/orch.db")
 STATE = str(DB.parent)
+THOUGHTS = ("-c", 'model_reasoning_summary="auto"')
 
 
 @pytest.fixture(autouse=True)
@@ -333,7 +334,7 @@ def test_a_sandboxed_codex_job_finishes_done_via_marker_without_state_dir(
         tmp_path, [str(codex), "exec", "--sandbox", "workspace-write", "-"]
     )
 
-    assert record["argv"] == ["exec", "--json", "--sandbox", "workspace-write", "-"], stderr
+    assert record["argv"] == ["exec", "--json", *THOUGHTS, "--sandbox", "workspace-write", "-"], stderr
     assert record["writable"] is False
     assert record["has_db"] is False
     assert record["has_proof"] is False
@@ -350,7 +351,7 @@ def test_a_box_local_manual_add_dir_stopgap_still_works_and_is_not_doubled(
     command = [str(codex), "exec", "--add-dir", str(tmp_path), "--sandbox", "workspace-write", "-"]
     db, job_id, record, stderr = _run_codex_job(tmp_path, command)
 
-    assert record["argv"] == ["exec", "--json", *command[2:]], stderr
+    assert record["argv"] == ["exec", "--json", *THOUGHTS, *command[2:]], stderr
     assert _add_dirs(record["argv"]) == [str(tmp_path)]
     assert record["has_db"] is False
     assert record["has_proof"] is False
@@ -370,7 +371,7 @@ def test_without_the_state_dir_the_fake_sandbox_fails_the_job_as_before(
         tmp_path, [str(wrapped), "exec", "--sandbox", "workspace-write", "-"]
     )
 
-    assert record["argv"] == ["exec", "--json", "--sandbox", "workspace-write", "-"], stderr
+    assert record["argv"] == ["exec", "--json", *THOUGHTS, "--sandbox", "workspace-write", "-"], stderr
     assert record["writable"] is False
     assert _job_row(db, job_id) == ("failed", None)
 
@@ -488,7 +489,7 @@ def test_a_placed_codex_review_resolves_codex_by_name_with_no_box_path(
         [BOX_CODEX, "exec", "--add-dir", box_state, "--sandbox", "workspace-write", "-"],
     )
 
-    assert argv == ["exec", "--json", "--sandbox", "workspace-write", "-"], err
+    assert argv == ["exec", "--json", *THOUGHTS, "--sandbox", "workspace-write", "-"], err
     script = calls[0]["script"]
     assert BOX_CODEX not in script
     assert "/home/box/.local/bin" not in script
@@ -508,7 +509,7 @@ def test_a_placed_codex_gets_an_add_dir_only_where_the_device_has_it(tmp_path: P
         home_dirs=("device-state",),
     )
 
-    assert argv == ["exec", "--json", "--add-dir", present, "--sandbox", "workspace-write", "-"], err
+    assert argv == ["exec", "--json", *THOUGHTS, "--add-dir", present, "--sandbox", "workspace-write", "-"], err
     assert argv.count("--add-dir") == 1
     assert absent not in argv
 
@@ -518,7 +519,7 @@ def test_a_placed_codex_with_no_add_dir_gets_none(tmp_path: Path) -> None:
         tmp_path, ["codex", "exec", "--sandbox", "workspace-write", "-"]
     )
 
-    assert argv == ["exec", "--json", "--sandbox", "workspace-write", "-"], err
+    assert argv == ["exec", "--json", *THOUGHTS, "--sandbox", "workspace-write", "-"], err
     assert "--add-dir" not in calls[0]["script"]
     assert "test -d" not in calls[0]["script"]
     assert "added --add-dir" not in err
@@ -546,7 +547,7 @@ def test_a_relative_add_dir_is_checked_where_codex_resolves_it(
         [BOX_CODEX, "exec", *flags, "--add-dir", "../shared", "-s", "workspace-write", "-"],
     )
 
-    assert argv == ["exec", "--json", *flags, "--add-dir", "../shared", "-s", "workspace-write", "-"], err
+    assert argv == ["exec", "--json", *THOUGHTS, *flags, "--add-dir", "../shared", "-s", "workspace-write", "-"], err
 
 
 def test_a_relative_add_dir_beside_only_the_job_directory_is_not_given(
@@ -561,7 +562,7 @@ def test_a_relative_add_dir_beside_only_the_job_directory_is_not_given(
          "-s", "workspace-write", "-"],
     )
 
-    assert argv == ["exec", "--json", "-C", str(project), "-s", "workspace-write", "-"], err
+    assert argv == ["exec", "--json", *THOUGHTS, "-C", str(project), "-s", "workspace-write", "-"], err
 
 
 def test_a_relative_cd_and_add_dir_resolve_from_the_job_directory(tmp_path: Path) -> None:
@@ -573,5 +574,5 @@ def test_a_relative_cd_and_add_dir_resolve_from_the_job_directory(tmp_path: Path
          "-s", "workspace-write", "-"],
     )
 
-    assert argv == ["exec", "--json", "--cd", "..", "--add-dir", "shared",
+    assert argv == ["exec", "--json", *THOUGHTS, "--cd", "..", "--add-dir", "shared",
                     "-s", "workspace-write", "-"], err

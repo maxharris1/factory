@@ -57,7 +57,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
-from lib import account_doctor, epoch
+from lib import account_doctor, epoch, qa_proof_placement
 from lib.device_pool import (
     LINK_DROP_TAG,
     UNREACHABLE_BACKOFF_SECONDS,
@@ -434,6 +434,7 @@ def requeue_unstarted(
         connection, job_id, slot_guard, slot_params, last_activity_at=last_activity_at
     ):
         return None
+    qa_proof_placement.settle_never_ran(connection, job_id, now)
     used = free_requeues(connection, job_id)
     if retry and used < MAX_FREE_REQUEUES:
         connection.execute(

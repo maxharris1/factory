@@ -18,6 +18,9 @@ account's newest numeric reading (#1316); with no fresh reading it is
 UNREAD_HEADROOM less those charges, spread over 7 days. A job of a project pinned
 to devices (orch.yml projects[].devices, #1172) takes only a listed device;
 with none free it stays queued and the next job in claim order is tried.
+A job whose detail names `required_capabilities` (#7728) takes only a pair with
+a fresh passing probe of each (lib/qa_proof_placement.py); with none it stays
+queued under a `capability-unqualified` flag and the next job is tried.
 Both writes happen
 in one BEGIN IMMEDIATE transaction, so two claims cannot take the same
 last slot. A pinned project's QA job (recipient 'qa') holds a slot on a listed
@@ -94,6 +97,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from lib import account_doctor, device_sync, epoch, lane_limit, live_settings, usage_readings
+from lib import qa_proof_placement as proof_placement
 from lib.device_sync import NOTHING_BLOCKED, Blocked
 from lib.machines_yml import (
     Device,
@@ -422,11 +426,13 @@ def offered(
     loads: AccountLoads,
     avoid: Collection[str] = frozenset(),
     allowed: Collection[str] | None = None,
+    qualified: set[tuple[str, str]] | None = None,
 ) -> dict[str, tuple[tuple[bool, Fraction, bool, int], Device]]:
     best: dict[str, tuple[tuple[bool, Fraction, bool, int], Device]] = {}
     for rank, device in _ranked_free(config, harness, used, blocked, avoid, allowed):
         for account in loads.taking_work(config, device.name, harness):
-            best.setdefault(account, (rank, device))
+            if qualified is None or (account, device.name) in qualified:
+                best.setdefault(account, (rank, device))
     return best
 
 
@@ -438,13 +444,14 @@ def choose_pair(
     loads: AccountLoads,
     avoid: Collection[str] = frozenset(),
     allowed: Collection[str] | None = None,
+    qualified: set[tuple[str, str]] | None = None,
 ) -> tuple[str, Device] | None:
     """The account to run the next job and its best free device, or None (#1315).
 
     The avoid flag leads, so a device in `avoid` is used only when no other
     pair exists (#218).
     """
-    best = offered(config, harness, used, blocked, loads, avoid, allowed)
+    best = offered(config, harness, used, blocked, loads, avoid, allowed, qualified)
     if not best:
         return None
 
@@ -740,28 +747,76 @@ class DevicePool:
                 WHERE job_id IN (SELECT id FROM jobs WHERE state = 'queued')
                 """
             )
+            proof_placement.settle_unstarted(connection, now)
             blocked = placement_blocked(connection, now, config, self.head())
             used = _used(connection, config)
             loads = account_loads(connection, config, now)
-            if choose_pair(config, harness, used, blocked, loads) is None:
+            requirements = proof_placement.claim_requirements(connection)
+            proof_placement.prune_capability_holds(connection)
+            capabilities = proof_placement.queued_capabilities(connection)
+            if not requirements and not capabilities and choose_pair(config, harness, used, blocked, loads) is None:
                 connection.commit()
                 return None
+            qualifications = {}
+
+            def signed_in_pairs(allowed: Collection[str] | None) -> list[tuple[str, Device]]:
+                return [
+                    (account, device)
+                    for device in config.devices
+                    if device.takes_new(harness) and (allowed is None or device.name in allowed)
+                    for account in loads.signed_in_on(config, device.name, harness)
+                ]
+
             for candidate in claim_order(
                 connection, harness, now=now, serving=config.serving(harness), venue="local"
             ):
                 if candidate.id in excluded:
                     continue
-                allowed = pins.get(candidate.repo.lower())
-                pair = choose_pair(config, harness, used, blocked, loads, allowed=allowed)
+                key = (candidate.repo.lower(), candidate.action)
+                if key in requirements:
+                    pending = proof_placement.open_submission(connection, candidate.id)
+                    if pending is not None:
+                        detail = proof_placement.unconfirmed_detail(pending)
+                        proof_placement.hold(connection, candidate, detail, now)
+                        continue
+                allowed = pins.get(key[0])
+                if key in requirements and key not in qualifications:
+                    qualifications[key] = proof_placement.qualify(
+                        connection, config, requirements[key], harness, signed_in_pairs(allowed), now
+                    )
+                qualified, detail = qualifications.get(key, (None, None))
+                if detail is not None:
+                    proof_placement.hold(connection, candidate, detail, now)
+                    continue
+                if qualified:
+                    proof_placement.clear_hold(connection, candidate)
+                if candidate.id in capabilities:
+                    pairs = [
+                        (account, device)
+                        for account, device in signed_in_pairs(allowed)
+                        if qualified is None or (account, device.name) in qualified
+                    ]
+                    qualified, detail = proof_placement.qualify_capabilities(
+                        connection, config, capabilities[candidate.id], harness, pairs, now
+                    )
+                    if detail is not None:
+                        proof_placement.hold(
+                            connection, candidate, detail, now, proof_placement.CAPABILITY_UNQUALIFIED
+                        )
+                        continue
+                    proof_placement.clear_hold(connection, candidate, proof_placement.CAPABILITY_UNQUALIFIED)
+                pair = choose_pair(config, harness, used, blocked, loads, allowed=allowed, qualified=qualified)
                 if pair is not None:
                     break
+                if qualified:
+                    proof_placement.hold(connection, candidate, None, now)
             else:
                 connection.commit()
                 return None
             dropped = _lost_on(connection, candidate.id)
             if dropped == pair[1].name:
                 pair = choose_pair(
-                    config, harness, used, blocked, loads, avoid={dropped}, allowed=allowed
+                    config, harness, used, blocked, loads, avoid={dropped}, allowed=allowed, qualified=qualified
                 )
                 assert pair is not None
             account, device = pair
@@ -800,6 +855,9 @@ class DevicePool:
                 f"DELETE FROM {PLACEMENTS_TABLE} WHERE placed_at < ?",
                 (now - BALANCE_WINDOW_SECONDS,),
             )
+            proof_placement.record_claim(
+                connection, candidate.id, harness, account, device.name, now, required=key in requirements
+            )
             updated = connection.execute(
                 "SELECT * FROM jobs WHERE id = ?",
                 (candidate.id,),
@@ -836,6 +894,7 @@ class DevicePool:
                 raise QueueError(
                     f"slot for job {job_id} belongs to {row['harness']}, not {owner}"
                 )
+            proof_placement.settle_released(connection, job_id, self.queue.now())
             connection.execute(
                 f"DELETE FROM {SLOTS_TABLE} WHERE job_id = ?",
                 (job_id,),
@@ -1005,6 +1064,9 @@ class DevicePool:
         given), before ssh is spawned, so a runner that dies mid-spawn still
         leaves the device to confirm the worker gone. Returns the tag.
 
+        An opted-in claim with no open submission is rechecked in the same
+        transaction: when its pair no longer qualifies the start is refused.
+
         With `runner` (#70 F2.1), refused unless that runner still runs the
         slot and the slot names no worker yet: a worker's identity is never
         overwritten.
@@ -1024,6 +1086,11 @@ class DevicePool:
                     "it is never overwritten"
                 )
 
+        def recheck(connection: sqlite3.Connection) -> None:
+            proof_placement.submit(
+                connection, lambda: self._placement(connection)[0], job_id, self.queue.now()
+            )
+
         checked = guard if runner is not None else None
         if remote:
             worker_tag = tag if tag is not None else new_tag()
@@ -1033,6 +1100,7 @@ class DevicePool:
                 "remote_started = 1, worker_tag = ?",
                 (worker_tag,),
                 guard=checked,
+                within=recheck,
                 proof=proof,
                 refuse_if_cancelled=True,
             )
@@ -1043,6 +1111,7 @@ class DevicePool:
             "worker_pid = ?, worker_start = ?, run_tag = ?, run_scope = ?",
             (pid, start, run_tag, run_scope),
             guard=checked,
+            within=recheck,
             proof=proof,
             refuse_if_cancelled=True,
         )
@@ -1062,7 +1131,8 @@ class DevicePool:
         Guarded: the slot is still run by `runner` and still names exactly
         the worker that was confirmed gone, so a newer record is never
         dropped. The slot then reads as never started, and a start that
-        fails before any worker can be requeued (#94).
+        fails before any worker can be requeued (#94). The worker's attempt
+        is settled in the same transaction.
         """
 
         def worker(slot: Placement) -> tuple[object, ...]:
@@ -1076,6 +1146,10 @@ class DevicePool:
                     "nothing was started"
                 )
 
+        def settle(connection: sqlite3.Connection) -> None:
+            proof_placement.settle_released(connection, job_id, self.queue.now())
+
+        had_worker = earlier.worker_pid is not None or earlier.remote_started
         self._update_slot(
             job_id,
             owner,
@@ -1083,6 +1157,7 @@ class DevicePool:
             "run_tag = NULL, run_scope = NULL",
             (),
             guard=guard,
+            within=settle if had_worker else None,
             proof=proof,
         )
 
@@ -1182,10 +1257,20 @@ class DevicePool:
                     (tag, json.dumps({str(pid): start for pid, start in members.items()}), job_id),
                 )
 
-    def forget_orphan(self, job_id: str) -> None:
+    def forget_orphan(self, job_id: str, *, confirmed_gone: bool = True) -> None:
+        """Drop a lost job's orphan row. Its proof attempt settles only when
+        its worker is confirmed gone, not when nothing could check it."""
         with self.queue.connect() as connection:
-            if _has_table(connection, ORPHANS_TABLE):
-                connection.execute(f"DELETE FROM {ORPHANS_TABLE} WHERE job_id = ?", (job_id,))
+            connection.execute("BEGIN IMMEDIATE")
+            if not _has_table(connection, ORPHANS_TABLE):
+                return
+            orphan = connection.execute(
+                f"DELETE FROM {ORPHANS_TABLE} WHERE job_id = ? RETURNING device, harness, lost_at",
+                (job_id,),
+            ).fetchone()
+            if orphan is not None and confirmed_gone:
+                proof_placement.settle_orphan(connection, job_id, **orphan, now=self.queue.now())
+            connection.commit()
 
     def _update_slot(
         self,
@@ -1195,6 +1280,7 @@ class DevicePool:
         values: tuple[object, ...],
         *,
         guard: Callable[[sqlite3.Row], None] | None = None,
+        within: Callable[[sqlite3.Connection], None] | None = None,
         proof: Proof | None = None,
         refuse_if_cancelled: bool = False,
     ) -> sqlite3.Row:
@@ -1219,6 +1305,8 @@ class DevicePool:
                 refuse_cancelled(connection, job_id)
             if guard is not None:
                 guard(row)
+            if within is not None:
+                within(connection)
             connection.execute(
                 f"UPDATE {SLOTS_TABLE} SET {assignments} WHERE job_id = ?",
                 (*values, job_id),

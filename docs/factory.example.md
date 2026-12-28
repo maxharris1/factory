@@ -32,6 +32,10 @@ ship: merge
 #   silence_grace_minutes: 10
 #   required_checks: [ci-ok]  # optional; when set, only these checks decide PR CI. A merge still waits for every workflow run of the PR to finish, optional jobs too; a failed optional job does not block
 #   force_rerun_paths: [.github/workflows/**]  # optional; the default. A green head touching these waits for runs started after its commit; [] turns it off
+# capabilities:  # optional; what a build or fix job's host must be able to use. A ticket line `Requires: docker` adds it for one ticket
+#   docker:  # met only where the job's own bot user passes `docker info`; with no such host the job waits, flagged capability-unqualified
+#     paths: [supabase/**]  # a build or fix whose Touches: paths or changed files match needs Docker, and never runs in a cloud sandbox
+#     max_age_seconds: 1800  # 1-86400; how old that check may be. The poller repeats it every 10 minutes, so keep this above 600
 # qa:  # optional; what the QA lane must run. The dispatcher queues qa jobs from it (section 4.2.1)
 #   enabled: true
 #   gate: report  # start here; move to gate: block only after the promotion bar in docs/architecture/qa.md. report posts the result and runs an advisory qa-evidence check on a QA PASS after APPROVE without holding ship; block gates ship and waits for the qa-evidence check

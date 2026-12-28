@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
 import io
 import json
 import logging
@@ -10,6 +11,7 @@ import socket
 import traceback
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, quote, unquote_to_bytes, urlsplit
 
@@ -350,6 +352,25 @@ def test_fetch_over_cap_raises_and_leaves_no_file(tmp_path):
     with pytest.raises(StorageError):
         _storage(opener).fetch(KEY, tmp_path / "bundle", 1000)
     assert opener.response.served <= 1001
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("sent", [b"", b"y", b"yy"])
+def test_fetch_refuses_a_body_shorter_than_its_content_length(sent, tmp_path):
+    raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n" + sent
+
+    def opener(_url, timeout):
+        response = http.client.HTTPResponse(SimpleNamespace(makefile=lambda _mode: io.BytesIO(raw)))
+        response.begin()
+        return response
+
+    dest = tmp_path / "out"
+    if len(sent) == 2:
+        assert _storage(opener).fetch(KEY, dest, 100) is True
+        assert dest.read_bytes() == sent
+        return
+    with pytest.raises(StorageError, match="shorter than its Content-Length"):
+        _storage(opener).fetch(KEY, dest, 100)
     assert list(tmp_path.iterdir()) == []
 
 

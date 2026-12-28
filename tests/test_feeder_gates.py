@@ -1774,3 +1774,28 @@ def test_a_long_blank_run_is_read_promptly() -> None:
     lines = parse_gate_lines("a\n" + "\t" * 30_000 + "x\n\n- ** Blocked by: #7\n", HOME)
     assert time.process_time() - started < 2
     assert lines.blocked_by == {ref(7)}
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["Requires: docker", "- **Requires:** `Docker`", "requires: docker (local Supabase)", "Requires: docker, bun"],
+)
+def test_a_requires_line_names_the_host_capabilities_the_factory_knows(line: str) -> None:
+    lines = parse_gate_lines(f"Goal text\n\n{line}\n", HOME)
+    assert lines == GateLines(requires=frozenset({"docker"}))
+    assert lines
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Requires docker to be installed.",
+        "Requires: a running web server",
+        "```\nRequires: docker\n```",
+        "> Requires: docker",
+        "<!-- Requires: docker -->",
+        "Touches: supabase/config.toml",
+    ],
+)
+def test_prose_and_hidden_text_require_no_capability(body: str) -> None:
+    assert parse_gate_lines(body, HOME).requires == frozenset()

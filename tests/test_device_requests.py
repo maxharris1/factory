@@ -423,6 +423,20 @@ def test_a_device_lost_during_an_earlier_restart_is_refused(tmp_path: Path) -> N
     assert ran == [["restart"]]
 
 
+def test_a_cloud_dev_worker_stopped_before_its_restart_takes_the_lock_is_refused(tmp_path: Path) -> None:
+    r = Restarts(tmp_path, codes=[heal.HELD_EXIT], owned=frozenset({"cloud-dev-worker"}),
+                 slots=(health.Slot(health.CLOUD_DEV_WORKER, ("box",)),))
+    r.request("cloud-dev-worker")
+
+    line = r.only()
+
+    assert r.box.runner.argvs == [
+        [str(r.box.deploy / "cloud-dev-worker-service.sh"), "restart", "--unless-held"]]
+    assert (line["result"], line["error"], line["restarted"]) == (
+        "refused", "cloud-dev-worker held stopped", [])
+    assert r.states() == {}
+
+
 def test_a_waiter_stopped_during_its_siblings_restart_is_held(tmp_path: Path) -> None:
     r = Restarts(tmp_path)
     r.observe("waiter-autostart-claude-bot", "waiter-autostart-codex-bot")

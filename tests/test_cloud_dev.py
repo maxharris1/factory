@@ -2,18 +2,37 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
+import http.client
 import io
 import json
+import os
+import re
+import stat
+import subprocess
 import tarfile
+import threading
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from lib import artifact_store, cloud_dev, lane_limit
-from lib.brief.cloud_dev import MAX_CLOUD_BRIEF_BYTES, render_cloud_plan_brief
+from lib import artifact_store, cloud_bundle, cloud_dev, cloud_telemetry_collector, lane_limit, telemetry
+from lib.brief.cloud_dev import (
+    MAX_CLOUD_BRIEF_BYTES,
+    CloudBrief,
+    CloudTelemetryForm,
+    render_cloud_build_brief,
+    render_cloud_fix_brief,
+    render_cloud_plan_brief,
+)
+from lib.cloud_telemetry import BATCH_MAX_BYTES, CloudRunFollower, batch_key, telemetry_prefix
 from lib.commands import cloud_dev as cloud_dev_cmd
 from lib.factory_md import FactoryConfig, QaConfig, QaLane, QaRunner
 from lib.qa_runners import (
@@ -26,7 +45,7 @@ from lib.qa_runners import (
     UsageLimit,
     uncertain_submission,
 )
-from lib.qa_storage import DownloadLink, StoredObject, UploadLink
+from lib.qa_storage import DownloadLink, S3Storage, Storage, StoredObject, UploadLink, _signing_key
 from lib.queue import Job, JobRequest, SQLiteJobQueue
 
 
@@ -43,6 +62,17 @@ class _MemoryStorage:
             expires_s=expires_s,
             url=f"https://s3.example.test/upload/{key}",
             fields={"key": key, "x-amz-signature": "deadbeef" * 8},
+        )
+        self.signed_uploads.append(link)
+        return link
+
+    def sign_upload_prefix(self, prefix: str, max_bytes: int, expires_s: int) -> UploadLink:
+        link = UploadLink(
+            key=prefix,
+            max_bytes=max_bytes,
+            expires_s=expires_s,
+            url=f"https://s3.example.test/upload/{prefix}",
+            fields={"x-amz-signature": "deadbeef" * 8},
         )
         self.signed_uploads.append(link)
         return link
@@ -298,6 +328,104 @@ def test_cloud_plan_brief_reads_standard_issue_criteria_smart_boot_and_size_cap(
     assert huge_brief.truncated is True
     assert len(huge_brief.text.encode("utf-8")) <= MAX_CLOUD_BRIEF_BYTES
     assert "Output handover (zero-credential S3 upload)" in huge_brief.text
+
+
+@pytest.mark.parametrize(
+    ("action", "render"),
+    [
+        pytest.param("plan", render_cloud_plan_brief, id="plan"),
+        pytest.param("build", render_cloud_build_brief, id="build"),
+        pytest.param("fix", render_cloud_fix_brief, id="fix"),
+    ],
+)
+def test_cloud_briefs_start_and_stop_collector(
+    action: str, render: Callable[..., CloudBrief], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, job_id, signature = "maxharris1/factory", "job7690", "feedface" * 8
+    storage = _MemoryStorage()
+    prefix, targets = cloud_dev.mint_upload_targets(
+        storage, repo, job_id, timeout_seconds=1800, include_bundle=action != "plan"
+    )
+    attempt_prefix = telemetry_prefix(prefix, 2)
+    link = storage.sign_upload_prefix(attempt_prefix, 512 * 1024, 1800)
+    link = replace(link, fields={"policy": "it's $HOME `id` \\n", "x-amz-signature": signature})
+    targets = replace(targets, telemetry=CloudTelemetryForm(link=link, job_id=job_id, attempt=2, harness="claude"))
+
+    def brief(text: str = "Touches: lib/queue.py\n- ac-1: Do it.") -> CloudBrief:
+        job = Job(
+            id=job_id,
+            dedupe_key="k",
+            request=JobRequest(
+                repo=repo,
+                ticket_id="7690",
+                action=action,
+                recipient="claude",
+                source_comment_id="c",
+                timeout_seconds=1800,
+                detail=json.dumps({"brief_text": text}),
+            ),
+            state="running",
+            created_at=100.0,
+            last_activity_at=100.0,
+            finished_at=None,
+            handoff_comment_id=None,
+        )
+        return render(job, _factory(), targets)
+
+    def commands(text: str) -> tuple[str, str]:
+        start = re.search(r"^## Step 1: .*?^```bash\n(.*?)^```$", text, re.M | re.S)
+        stop = re.search(r"^ *(python3 .* stop --config .*)$", text, re.M)
+        assert start and stop
+        return start[1], stop[1]
+
+    home, checkout = tmp_path / "home", tmp_path / "checkout"
+    home.mkdir()
+    checkout.mkdir()
+
+    def sandbox(command: str) -> None:
+        env = {"PATH": os.environ["PATH"], "HOME": str(home), "ORCH_TELEMETRY": "off"}
+        done = subprocess.run(["bash", "-c", command], cwd=checkout, env=env, capture_output=True, text=True, timeout=30)
+        assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
+
+    monkeypatch.delenv("ORCH_TELEMETRY", raising=False)
+    text = brief().text
+    start, stop = commands(text)
+    assert text.count(signature) == 1
+    assert set(re.findall(r"telemetry/a\d+/", text)) == {"telemetry/a2/"}
+    assert re.findall(r"^## .*", text, re.M)[0].startswith("## Step 1: ")
+    assert text.index(start) < text.index(stop) < text.index("curl -fsS")
+
+    sandbox(start)
+    installed = home / ".orch-telemetry"
+    config_path = installed / "config.json"
+    assert (installed / "collector.py").read_bytes() == Path(cloud_telemetry_collector.__file__).read_bytes()
+    assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
+    assert cloud_telemetry_collector.Config(**json.loads(config_path.read_text())) == cloud_telemetry_collector.Config(
+        url=link.url,
+        fields=link.fields,
+        prefix=attempt_prefix,
+        job_id=job_id,
+        attempt=2,
+        harness="claude",
+        cwd=str(checkout.resolve()),
+        state_dir=str(installed / "state"),
+        counters_only=False,
+    )
+    sandbox(stop)
+    assert list(checkout.iterdir()) == []
+
+    capped = brief("A" * 180_000)
+    assert capped.truncated is True
+    assert len(capped.text.encode("utf-8")) <= MAX_CLOUD_BRIEF_BYTES
+    assert commands(capped.text) == (start, stop)
+
+    monkeypatch.setenv("ORCH_TELEMETRY", "counters")
+    sandbox(commands(brief().text)[0])
+    assert json.loads(config_path.read_text())["counters_only"] is True
+
+    monkeypatch.setenv("ORCH_TELEMETRY", "off")
+    off = brief().text
+    assert "Step 1: " not in off and "stop --config" not in off and signature not in off
 
 
 def test_cloud_job_worker_end_to_end_plan_artifact_cleanup_and_header_validation(tmp_path: Path) -> None:
@@ -1152,3 +1280,1149 @@ def test_runner_preference_and_same_tick_failover_past_disabled_cursor_cloud(tmp
     assert t5.failed == (j_unc.id,)
     assert cursor_runner.launch_attempts == 4
     assert claude_runner.launch_attempts == 3
+
+
+TELEMETRY_PREFIX = cloud_dev.dev_prefix("maxharris1/widgets", "job-1") + "telemetry/attempt-1/"
+
+
+def _s3_storage() -> S3Storage:
+    return S3Storage(
+        bucket="dev-bucket",
+        region="us-east-1",
+        access_key_id="AKIDEXAMPLE",
+        secret_key="example",
+        now=lambda: datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc),
+    )
+
+
+def test_sign_upload_prefix_policy() -> None:
+    storage = _s3_storage()
+
+    form = storage.sign_upload_prefix(TELEMETRY_PREFIX, 65536, 3600)
+    exact = storage.sign_upload(TELEMETRY_PREFIX + "0001.jsonl", 65536, 3600)
+
+    assert (form.key, form.max_bytes, form.expires_s) == (TELEMETRY_PREFIX, 65536, 3600)
+    assert form.url == exact.url == "https://s3.us-east-1.amazonaws.com/dev-bucket"
+    credential = "AKIDEXAMPLE/20261227/us-east-1/s3/aws4_request"
+    policy = json.loads(base64.b64decode(form.fields["policy"]))
+    assert policy == {
+        "expiration": "2026-12-27T13:00:00Z",
+        "conditions": [
+            {"bucket": "dev-bucket"},
+            ["starts-with", "$key", "dev/widgets/job-1/telemetry/attempt-1/"],
+            ["content-length-range", 0, 65536],
+            {"x-amz-algorithm": "AWS4-HMAC-SHA256"},
+            {"x-amz-credential": credential},
+            {"x-amz-date": "20261227T120000Z"},
+        ],
+    }
+    signature = hmac.new(
+        _signing_key("example", "20261227", "us-east-1"), form.fields["policy"].encode(), hashlib.sha256
+    ).hexdigest()
+    assert form.fields == {
+        "policy": form.fields["policy"],
+        "x-amz-algorithm": "AWS4-HMAC-SHA256",
+        "x-amz-credential": credential,
+        "x-amz-date": "20261227T120000Z",
+        "x-amz-signature": signature,
+    }
+
+    exact_policy = json.loads(base64.b64decode(exact.fields["policy"]))
+    assert exact.fields["key"] == exact.key
+    assert exact_policy["conditions"][1] == {"key": exact.key}
+    assert "starts-with" not in json.dumps(exact_policy)
+
+
+@pytest.mark.parametrize(
+    "prefix", ["", "/", "/dev/x/", "../x/", "dev/../x/", "dev/a..b/", "dev/x", "dev/x y/", "dev/x/\n"]
+)
+def test_sign_upload_prefix_refuses_unsafe_prefix(prefix: str) -> None:
+    with pytest.raises(ValueError):
+        _s3_storage().sign_upload_prefix(prefix, 10, 60)
+
+
+@pytest.mark.parametrize(("max_bytes", "expires_s"), [(-1, 60), (True, 60), (10, 0), (10, 604801)])
+def test_sign_upload_prefix_refuses_bad_limits(max_bytes: int, expires_s: int) -> None:
+    with pytest.raises(ValueError):
+        _s3_storage().sign_upload_prefix(TELEMETRY_PREFIX, max_bytes, expires_s)
+
+
+def test_memory_storage_prefix_form() -> None:
+    memory = _MemoryStorage()
+    storage: Storage = memory
+    for name in (n for n in vars(Storage) if not n.startswith("_")):
+        assert callable(getattr(memory, name, None)), name
+        assert callable(getattr(S3Storage, name, None)), name
+    assert "sign_upload_prefix" in vars(Storage)
+
+    form = storage.sign_upload_prefix(TELEMETRY_PREFIX, 65536, 3600)
+
+    assert (form.key, form.max_bytes, form.expires_s) == (TELEMETRY_PREFIX, 65536, 3600)
+    assert memory.signed_uploads == [form]
+    assert form.url not in repr(form)
+    assert form.fields["x-amz-signature"] not in repr(form)
+
+
+_PLAN_HANDOFF = b"<!-- orch:v1 kind=plan from=claude-bot role=builder round=1/2 ac=met -->\nEstimate: 40\n"
+
+
+class _RecordingFinalizer:
+    def __init__(self) -> None:
+        self.bundles: list[bytes] = []
+
+    def finalize_bundle(self, job, factory, bundle_path, handoff_text):
+        self.bundles.append(bundle_path.read_bytes())
+        return "b" * 40, handoff_text
+
+
+class _LaunchedRun:
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        action: str = "plan",
+        recipient: str = "claude",
+        runner_name: str = "claude-cloud",
+        runner: _FakeRunner | None = None,
+        storage: _MemoryStorage | None = None,
+        finalizer: cloud_dev.BundleFinalizer | None = None,
+        recovery_dir: Path | None = None,
+        telemetry_environ: Mapping[str, str] | None = None,
+        detail: Mapping[str, object] | None = None,
+    ) -> None:
+        self.now = 100.0
+        self.logs: list[str] = []
+        self.telemetry_environ = telemetry_environ or {}
+        self.queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: self.now)
+        self.storage = storage or _MemoryStorage()
+        self.runner = runner or _FakeRunner()
+        self.poster = _FakePoster()
+        self.finalizer = finalizer or _RecordingFinalizer()
+        factory = _factory()
+        assert factory.qa is not None
+        factory = replace(
+            factory,
+            qa=replace(factory.qa, runners=(QaRunner(name=runner_name, environment="factory-qa"),)),
+        )
+        self.request = JobRequest(
+            repo="maxharris1/factory",
+            ticket_id="7672",
+            action=action,
+            recipient=recipient,
+            source_comment_id="c-7672",
+            timeout_seconds=1800,
+            detail=json.dumps(
+                {
+                    "action": action,
+                    "pr_number": 7678,
+                    "brief_text": "Touches: lib/queue.py\nImplement change.",
+                    "venue": {"venue": "cloud", "reason": "weighted-draw-cloud"},
+                    **(detail or {}),
+                }
+            ),
+        )
+        self.job = self.queue.enqueue(self.request, dedupe_key="cld-7672")
+        self.factory = factory
+        self.recovery_dir = recovery_dir
+        self.runner_name = runner_name
+        self.worker = self.new_worker()
+        assert self.worker.tick().launched == (self.job.id,)
+
+    def new_worker(self, *, follow_in_background: bool = False) -> cloud_dev.CloudJobWorker:
+        return cloud_dev.CloudJobWorker(
+            self.queue,
+            storage=self.storage,
+            runners={self.runner_name: self.runner},
+            repo_context=lambda _r: cloud_dev.CloudRepoContext(
+                factory=self.factory, visibility="public", tracker="github"
+            ),
+            poster=self.poster,
+            publisher_for=lambda _t: _FakePublisher(),
+            supported_actions=("plan", "build", "fix"),
+            bundle_finalizer=self.finalizer,
+            recovery_dir=self.recovery_dir,
+            clock=lambda: self.now,
+            log=self.logs.append,
+            telemetry_environ=self.telemetry_environ,
+            follow_in_background=follow_in_background,
+        )
+
+    def upload(self, name: str, data: bytes) -> None:
+        self.storage.objects[cloud_dev.dev_prefix("maxharris1/factory", self.job.id) + name] = data
+
+    def tick(self) -> cloud_dev.TickSummary:
+        self.now += 30.0
+        return self.worker.tick()
+
+    def assert_still_running(self) -> None:
+        tick = self.tick()
+        assert (tick.finished, tick.failed, tick.heartbeated) == ((), (), (self.job.id,))
+        assert self.runner.stopped == []
+        assert self.poster.comments == []
+
+    def assert_collected(self) -> None:
+        tick = self.tick()
+        assert (tick.finished, tick.failed) == ((self.job.id,), ())
+        assert self.states() == ("done", "done")
+        assert len(self.poster.comments) == 1
+
+    def states(self) -> tuple[str, str]:
+        with self.queue.connect() as conn:
+            job = conn.execute("SELECT state FROM jobs WHERE id = ?", (self.job.id,)).fetchone()
+            run = conn.execute("SELECT state FROM cloud_dev_runs WHERE job_id = ?", (self.job.id,)).fetchone()
+        return job["state"], run["state"]
+
+
+def test_claude_cloud_running_status_collects_on_complete_s3_upload(tmp_path: Path) -> None:
+    run = _LaunchedRun(tmp_path)
+    run.assert_still_running()
+
+    run.upload("handoff.md", _PLAN_HANDOFF)
+    run.assert_still_running()
+
+    run.upload(
+        "manifest.json",
+        json.dumps({"summary": "Layout.", "attachments": [{"file": "a.png", "alt": "Accounts"}]}).encode(),
+    )
+    run.assert_still_running()
+
+    run.upload("artifacts.tar.gz", _make_tar_gz({"a.png": b"\x89PNG\r\n\x1a\nfake"}))
+    assert run.runner.statuses["agent-1"] == "running"
+    run.assert_collected()
+    assert run.runner.stopped == ["agent-1"]
+    assert run.runner.statuses["agent-1"] == "ended"
+
+
+@pytest.mark.parametrize("action", ["build", "fix"])
+def test_claude_cloud_ready_code_run_waits_for_changes_bundle(tmp_path: Path, action: str) -> None:
+    run = _LaunchedRun(tmp_path, action=action)
+    run.upload(
+        "handoff.md",
+        f"<!-- orch:v1 kind=ready from=claude-bot role=builder head={'b' * 40} -->\nReady.\n".encode(),
+    )
+    run.upload("manifest.json", b'{"attachments": []}')
+    run.assert_still_running()
+    assert run.finalizer.bundles == []
+
+    run.upload("changes.bundle", b"fake-bundle")
+    run.assert_collected()
+    assert run.finalizer.bundles == [b"fake-bundle"]
+    assert run.runner.stopped == ["agent-1"]
+
+
+def test_claude_cloud_build_questions_collects_without_changes_bundle(tmp_path: Path) -> None:
+    run = _LaunchedRun(tmp_path, action="build")
+    run.upload("handoff.md", b"<!-- orch:v1 kind=questions from=claude-bot role=builder -->\nWhich page?\n")
+    run.upload("manifest.json", b"{}")
+    run.assert_collected()
+    assert run.finalizer.bundles == []
+
+
+def test_s3_completion_collects_when_stop_raises(tmp_path: Path) -> None:
+    class _StopFails(_FakeRunner):
+        def stop(self, agent_id: str) -> None:
+            self.stopped.append(agent_id)
+            raise RunnerOutage("claude stop failed")
+
+    run = _LaunchedRun(tmp_path, runner=_StopFails())
+    run.upload("handoff.md", _PLAN_HANDOFF)
+    run.upload("manifest.json", b"{}")
+    run.assert_collected()
+    assert run.runner.stopped == ["agent-1"]
+
+
+def test_s3_error_while_running_heartbeats_and_retries(tmp_path: Path) -> None:
+    class _FlakyStorage(_MemoryStorage):
+        down = False
+
+        def list_keys(self, prefix: str) -> list[str]:
+            if self.down:
+                raise cloud_dev.StorageError(f"list {prefix}: HTTP 503")
+            return super().list_keys(prefix)
+
+    storage = _FlakyStorage()
+    run = _LaunchedRun(tmp_path, storage=storage)
+    run.upload("handoff.md", _PLAN_HANDOFF)
+    run.upload("manifest.json", b"{}")
+    storage.down = True
+    run.assert_still_running()
+    storage.down = False
+    run.assert_collected()
+
+
+class _FaultyGetStorage(_MemoryStorage):
+    """Counts GETs per file and fails the chosen one: a 503, or a body cut short of its Content-Length."""
+
+    def __init__(self, name: str, nth: int, *, short: bool = False) -> None:
+        super().__init__()
+        self.fault = (name, nth)
+        self.short = short
+        self.gets: dict[str, int] = {}
+
+    def fetch(self, key: str, dest: Path, max_bytes: int) -> bool:
+        name = key.rpartition("/")[2]
+        self.gets[name] = self.gets.get(name, 0) + 1
+        if (name, self.gets[name]) != self.fault:
+            return super().fetch(key, dest, max_bytes)
+        if not self.short:
+            raise cloud_dev.StorageError(f"fetch {key}: HTTP 503")
+        body = self.objects[key]
+        raw = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body[:-1]
+
+        def opener(_url: str, timeout: float) -> http.client.HTTPResponse:
+            response = http.client.HTTPResponse(SimpleNamespace(makefile=lambda _mode: io.BytesIO(raw)))
+            response.begin()
+            return response
+
+        s3 = S3Storage(bucket="b", region="us-east-1", access_key_id="id", secret_key="k", opener=opener)
+        return s3.fetch(key, dest, max_bytes)
+
+
+_READY_HANDOFF = f"<!-- orch:v1 kind=ready from=claude-bot role=builder head={'b' * 40} -->\nReady.\n".encode()
+_READY_UPLOAD = {
+    "handoff.md": _READY_HANDOFF,
+    "manifest.json": json.dumps(
+        {"summary": "Layout.", "attachments": [{"file": "a.png", "alt": "Accounts"}]}
+    ).encode(),
+    "artifacts.tar.gz": _make_tar_gz({"a.png": b"\x89PNG\r\n\x1a\nfake"}),
+    "changes.bundle": b"fake-bundle",
+}
+
+
+@pytest.mark.parametrize("short", [False, True], ids=["http-503", "short-body"])
+@pytest.mark.parametrize("name", list(_READY_UPLOAD))
+def test_failed_download_while_running_keeps_the_upload_for_retry(
+    tmp_path: Path, name: str, short: bool
+) -> None:
+    run = _LaunchedRun(tmp_path, action="build", storage=_FaultyGetStorage(name, 1, short=short))
+    for key, data in _READY_UPLOAD.items():
+        run.upload(key, data)
+    run.assert_still_running()
+    assert len(run.storage.objects) == len(_READY_UPLOAD)
+
+    run.assert_collected()
+    assert run.finalizer.bundles == [b"fake-bundle"]
+
+
+def test_short_manifest_read_keeps_a_build_without_its_bundle_running(tmp_path: Path) -> None:
+    run = _LaunchedRun(tmp_path, action="build", storage=_FaultyGetStorage("manifest.json", 1, short=True))
+    run.upload("handoff.md", _READY_HANDOFF)
+    run.upload("manifest.json", b"{}")
+    run.assert_still_running()
+    assert len(run.storage.objects) == 2
+
+    run.upload("changes.bundle", b"fake-bundle")
+    run.assert_still_running()
+    assert len(run.storage.objects) == 3
+    run.assert_collected()
+
+
+def test_bad_manifest_does_not_waive_the_missing_bundle(tmp_path: Path) -> None:
+    run = _LaunchedRun(tmp_path, action="build")
+    run.upload("handoff.md", _READY_HANDOFF)
+    run.upload("manifest.json", b"{")
+    run.assert_still_running()
+
+    run.upload("changes.bundle", b"fake-bundle")
+    assert run.tick().failed == (run.job.id,)
+    assert run.runner.stopped == ["agent-1"]
+    assert run.finalizer.bundles == []
+
+
+def test_collection_downloads_each_uploaded_file_once(tmp_path: Path) -> None:
+    storage = _FaultyGetStorage("handoff.md", 2)
+    run = _LaunchedRun(tmp_path, action="build", recipient="cursor", runner_name="cursor-cloud", storage=storage)
+    for key, data in _READY_UPLOAD.items():
+        run.upload(key, data.replace(b"claude-bot", b"cursor-bot"))
+    run.assert_collected()
+    assert storage.gets == dict.fromkeys(_READY_UPLOAD, 1)
+
+
+class _SecretFinalizer:
+    def __init__(self, *, unreadable_bundle: bool) -> None:
+        self.unreadable_bundle = unreadable_bundle
+
+    def finalize_bundle(self, job, factory, bundle_path, handoff_text):
+        if self.unreadable_bundle:
+            bundle_path.unlink()
+            bundle_path.mkdir()
+        raise cloud_bundle.BundleSecretError("secret scan blocked push (leak.py:github-token)")
+
+
+@pytest.mark.parametrize("fails", ["mkdir", "copy"])
+def test_secret_scan_rejection_keeps_storage_when_local_save_fails(tmp_path: Path, fails: str) -> None:
+    parent = tmp_path / "parent"
+    if fails == "mkdir":
+        parent.write_text("a file, so nothing can be created under it", encoding="utf-8")
+    recovery_dir = parent / "recovery"
+    run = _LaunchedRun(
+        tmp_path,
+        action="build",
+        finalizer=_SecretFinalizer(unreadable_bundle=fails == "copy"),
+        recovery_dir=recovery_dir,
+    )
+    for key, data in _READY_UPLOAD.items():
+        run.upload(key, data)
+
+    assert run.tick().failed == (run.job.id,)
+
+    prefix = cloud_dev.dev_prefix("maxharris1/factory", run.job.id)
+    assert run.storage.deleted_prefixes == []
+    assert run.storage.objects == {prefix + key: data for key, data in _READY_UPLOAD.items()}
+    assert run.poster.comments == []
+    assert run.states() == ("failed", "failed")
+    assert not recovery_dir.exists() or list(recovery_dir.iterdir()) == []
+    with run.queue.connect() as conn:
+        row = conn.execute("SELECT error FROM cloud_dev_runs WHERE job_id = ?", (run.job.id,)).fetchone()
+    assert prefix in row["error"]
+    assert "leak.py:github-token" in row["error"]
+
+
+def test_unparseable_upload_fails_while_status_is_running(tmp_path: Path) -> None:
+    run = _LaunchedRun(tmp_path)
+    run.upload("handoff.md", _PLAN_HANDOFF)
+    run.upload("manifest.json", b"not json")
+    assert run.tick().failed == (run.job.id,)
+    assert run.states() == ("failed", "failed")
+    assert run.runner.stopped == ["agent-1"]
+    assert run.poster.comments == []
+
+
+def test_cursor_cloud_ended_status_collects_without_manifest(tmp_path: Path) -> None:
+    run = _LaunchedRun(tmp_path, recipient="cursor", runner_name="cursor-cloud")
+    run.upload("handoff.md", _PLAN_HANDOFF.replace(b"claude-bot", b"cursor-bot"))
+    run.assert_still_running()
+    run.runner.statuses["agent-1"] = "ended"
+    run.assert_collected()
+    assert run.runner.stopped == []
+
+
+class _FollowedRun(_LaunchedRun):
+    @property
+    def prefix(self) -> str:
+        return self.prefix_for(self.job.id)
+
+    @staticmethod
+    def prefix_for(job_id: str) -> str:
+        return telemetry_prefix(cloud_dev.dev_prefix("maxharris1/factory", job_id), 1)
+
+    def restart(self, *, follow_in_background: bool = False) -> None:
+        self.worker.close()
+        self.worker = self.new_worker(follow_in_background=follow_in_background)
+
+    def say(self, seq: int, text: str, job_id: str | None = None) -> None:
+        job_id = job_id or self.job.id
+        header = {
+            "v": 1, "job_id": job_id, "attempt": 1, "harness": self.runner_name.removesuffix("-cloud"),
+            "source": "transcript", "batch": seq, "first_seq": seq, "last_seq": seq, "final": False,
+        }
+        event = {
+            "type": "assistant",
+            "message": {"id": f"msg_{seq}", "content": [{"type": "text", "text": text}]},
+        }
+        rows = (header, {"seq": seq, "event": event})
+        key = batch_key(self.prefix_for(job_id), seq, seq)
+        self.storage.objects[key] = "".join(json.dumps(r) + "\n" for r in rows).encode()
+
+    def row(self, job_id: str | None = None) -> dict[str, object] | None:
+        with self.queue.connect() as conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'job_telemetry'").fetchone() is None:
+                return None
+            row = conn.execute("SELECT * FROM job_telemetry WHERE job_id = ?", (job_id or self.job.id,)).fetchone()
+        return None if row is None else dict(row)
+
+    def events(self, job_id: str | None = None) -> object:
+        return (self.row(job_id) or {}).get("events")
+
+    def once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.worker.close()
+        self.worker = self.new_worker(follow_in_background=True)
+        monkeypatch.setattr(cloud_dev_cmd, "_runtime_config", lambda _path: None)
+        monkeypatch.setattr(cloud_dev_cmd, "_build_worker", lambda *_args, **_kw: self.worker)
+        monkeypatch.setattr(cloud_dev_cmd.signal, "signal", lambda *_args: None)
+        assert cloud_dev_cmd._cloud_dev_worker(["--once", "--db", str(self.queue.path)]) == 0
+
+    def replay(self) -> str:
+        return "".join(path.read_text() for path in self.queue.path.parent.glob("telemetry-*/*/stream.jsonl"))
+
+
+def _wait_until(done: Callable[[], bool], seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while not done():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+@pytest.mark.parametrize(
+    ("runner_name", "recipient", "harness"),
+    [("claude-cloud", "claude", "claude"), ("cursor-cloud", "cursor", "cursor"), ("cursor-cloud", "codex", "cursor")],
+)
+def test_worker_follows_running_job(tmp_path: Path, runner_name: str, recipient: str, harness: str) -> None:
+    baseline = threading.active_count()
+    run = _FollowedRun(tmp_path, runner_name=runner_name, recipient=recipient)
+    [form] = [link for link in run.storage.signed_uploads if link.key == run.prefix]
+    brief = run.runner.launched[0].brief
+    assert form.url in brief and run.prefix in brief
+    assert f"'harness': '{harness}'" in brief
+
+    signature = form.fields["x-amz-signature"]
+    run.say(1, f"posting to {form.url} signed {signature}")
+    run.tick()
+    row = run.row()
+    assert row is not None
+    assert (row["events"], row["bot"], row["harness"], row["finished_at"]) == (1, f"{recipient}-bot", harness, None)
+
+    run.restart(follow_in_background=True)
+    run.tick()
+    assert run.events() == 1
+    run.say(2, "second")
+    assert _wait_until(lambda: run.events() == 2, 3.0)
+    followers = dict(run.worker._followers)
+    assert list(followers) == [run.job.id]
+    run.tick()
+    run.tick()
+    assert run.worker._followers == followers
+    assert run.events() == 2
+
+    run.restart(follow_in_background=True)
+    run.tick()
+    assert run.events() == 2
+    run.say(3, f"third {signature}")
+    run.tick()
+    assert run.events() == 3
+
+    published = run.replay() + json.dumps(run.row()) + "\n".join(run.logs)
+    assert "posting to" in published
+    assert signature not in published and form.url not in published
+
+    run.worker.close()
+    assert _wait_until(lambda: threading.active_count() <= baseline, 2.0)
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+@pytest.mark.parametrize("once", [False, True])
+def test_a_launch_tick_reads_what_the_run_already_uploaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, once: bool, uncertain: bool
+) -> None:
+    run = _FollowedRun(tmp_path)
+    second = run.queue.enqueue(run.request, dedupe_key="uploads-during-launch")
+    launch = run.runner.launch
+
+    def launch_and_upload(lane: Lane) -> Launched:
+        launched = launch(lane)
+        run.say(1, "already uploaded", second.id)
+        if uncertain:
+            run.runner.recovered = launched
+            raise uncertain_submission(RunnerOutage("connection reset"))
+        return launched
+
+    monkeypatch.setattr(run.runner, "launch", launch_and_upload)
+    if once:
+        run.once(monkeypatch)
+    else:
+        run.restart(follow_in_background=True)
+        assert run.tick().launched == (second.id,)
+    assert run.events(second.id) == 1
+    run.worker.close()
+
+
+@pytest.mark.parametrize("ending", ["running", "collected", "timed-out"])
+def test_once_reads_every_run_however_slow_the_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    class _SlowReads(_MemoryStorage):
+        def fetch(self, key: str, dest: Path, max_bytes: int) -> bool:
+            if "telemetry" in key:
+                time.sleep(0.06)
+            return super().fetch(key, dest, max_bytes)
+
+    run = _FollowedRun(tmp_path, storage=_SlowReads())
+    second = run.queue.enqueue(run.request, dedupe_key="second-run")
+    assert run.tick().launched == (second.id,)
+    for job_id in (run.job.id, second.id):
+        for seq in range(1, 11):
+            run.say(seq, f"line {seq}", job_id)
+    if ending == "collected":
+        prefix = cloud_dev.dev_prefix("maxharris1/factory", second.id)
+        run.storage.objects |= {prefix + "handoff.md": _PLAN_HANDOFF, prefix + "manifest.json": b"{}"}
+    elif ending == "timed-out":
+        run.now += 1800.0
+
+    def slow_status(_agent_id: str) -> AgentStatus:
+        time.sleep(0.6)
+        return "running"
+
+    monkeypatch.setattr(run.runner, "status", slow_status)
+    monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.5)
+    run.once(monkeypatch)
+    assert (run.events(), run.events(second.id)) == (10, 10)
+    run.worker.close()
+
+
+def test_once_gives_up_on_storage_that_never_answers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    released = threading.Event()
+
+    class _Stalled(_MemoryStorage):
+        def list_keys(self, prefix: str) -> list[str]:
+            if "telemetry" in prefix:
+                released.wait(30)
+            return super().list_keys(prefix)
+
+    monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.05)
+    run = _FollowedRun(tmp_path, storage=_Stalled())
+    started = time.monotonic()
+    try:
+        run.once(monkeypatch)
+        assert time.monotonic() - started < 10
+        assert run.states() == ("running", "launched")
+    finally:
+        released.set()
+        run.worker.close()
+
+
+@pytest.mark.parametrize(
+    ("action", "detail"),
+    [
+        ("plan", {"brief_text": "B" * 95_000 + "\nlast line"}),
+        ("build", {"brief_text": "B" * 50_000, "plan_text": "P" * 45_000, "answers": ["Use fleet region eu-west-1."]}),
+        ("fix", {"brief_text": "B" * 50_000, "instruction": "I" * 45_000 + "\nlast line"}),
+        ("build", {"brief_text": "B" * 50_000, "plan_text": "P" * 90_000}),
+    ],
+    ids=["plan", "build", "fix", "too-long-either-way"],
+)
+def test_telemetry_never_clips_the_task(tmp_path: Path, action: str, detail: dict[str, object]) -> None:
+    (tmp_path / "off").mkdir()
+    off = _FollowedRun(tmp_path / "off", action=action, detail=detail, telemetry_environ={"ORCH_TELEMETRY": "off"})
+    run = _FollowedRun(tmp_path, action=action, detail=detail)
+    expected = off.runner.launched[0].brief.replace(off.job.id, run.job.id)
+    assert run.runner.launched[0].brief == expected
+    run.assert_still_running()
+
+
+def test_worker_with_telemetry_off_follows_nothing(tmp_path: Path) -> None:
+    run = _FollowedRun(tmp_path, telemetry_environ={"ORCH_TELEMETRY": "off"})
+    run.say(1, "unread")
+    run.assert_still_running()
+    assert [link.key for link in run.storage.signed_uploads if "telemetry" in link.key] == []
+    assert "collector.py" not in run.runner.launched[0].brief
+    assert run.worker._followers == {}
+    assert run.row() is None
+
+
+def test_worker_follows_a_recovered_launch(tmp_path: Path) -> None:
+    run = _FollowedRun(tmp_path)
+    with run.queue.connect() as conn:
+        conn.execute("UPDATE cloud_dev_runs SET state = 'launching', agent_id = ''")
+        conn.commit()
+    run.runner.recovered = Launched(agent_id="agent-1", url="https://claude.ai/code/agent-1")
+    run.restart()
+    run.say(1, "before the crash")
+    run.assert_still_running()
+    assert run.events() == 1
+
+
+@pytest.mark.parametrize("ending", ["collected", "timed-out", "cancelled"])
+def test_worker_stops_following_a_run_that_ends(tmp_path: Path, ending: str) -> None:
+    baseline = threading.active_count()
+    run = _FollowedRun(tmp_path)
+    run.restart(follow_in_background=True)
+    run.assert_still_running()
+    assert list(run.worker._followers) == [run.job.id]
+    if ending == "collected":
+        run.upload("handoff.md", _PLAN_HANDOFF)
+        run.upload("manifest.json", b"{}")
+        run.assert_collected()
+    elif ending == "timed-out":
+        run.now += 1800.0
+        assert run.tick().failed == (run.job.id,)
+    else:
+        with run.queue.connect() as conn:
+            conn.execute("UPDATE jobs SET state = 'cancelled' WHERE id = ?", (run.job.id,))
+            conn.commit()
+        assert run.tick().failed == (run.job.id,)
+    assert run.worker._followers == {}
+    assert (run.row() or {})["finished_at"] is not None
+    assert _wait_until(lambda: threading.active_count() <= baseline, 2.0)
+
+
+class _OrderedStorage(_MemoryStorage):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[tuple[str, str]] = []
+        self.on_handoff_fetch: Callable[[], None] = lambda: None
+
+    def fetch(self, key: str, dest: Path, max_bytes: int) -> bool:
+        if key.endswith("/handoff.md"):
+            self.on_handoff_fetch()
+        self.calls.append(("fetch", key))
+        return super().fetch(key, dest, max_bytes)
+
+    def delete_prefix(self, prefix: str) -> int:
+        self.calls.append(("delete_prefix", prefix))
+        return super().delete_prefix(prefix)
+
+
+def _end_on_next_tick(run: _FollowedRun, outcome: str) -> None:
+    if outcome == "success":
+        run.upload("handoff.md", _PLAN_HANDOFF)
+        run.upload("manifest.json", b"{}")
+    elif outcome == "failure":
+        run.runner.statuses["agent-1"] = "ended"
+    elif outcome == "timeout":
+        run.now += 1800.0
+    else:
+        state = {"cancelled": "cancelled", "job-done": "done", "job-failed": "failed"}[outcome]
+        with run.queue.connect() as conn:
+            conn.execute("UPDATE jobs SET state = ? WHERE id = ?", (state, run.job.id))
+            conn.commit()
+
+
+@pytest.mark.parametrize("restarted", [False, True], ids=["same-worker", "restarted"])
+@pytest.mark.parametrize(
+    ("outcome", "exit_code", "exit_reason"),
+    [
+        ("success", 0, "exit 0"),
+        ("failure", 1, "failed; exit 1"),
+        ("cancelled", 143, "cancelled; killed by signal 15"),
+        ("timeout", 124, "timed out; exit 124"),
+        ("job-done", 0, "exit 0"),
+        ("job-failed", 1, "failed; exit 1"),
+    ],
+)
+def test_terminal_paths_drain_telemetry_before_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, exit_code: int, exit_reason: str, restarted: bool
+) -> None:
+    storage = _OrderedStorage()
+    run = _FollowedRun(tmp_path, storage=storage)
+    run.say(1, "early words")
+    run.assert_still_running()
+    assert run.events() == 1
+    if restarted:
+        run.restart()
+
+    def last_words() -> None:
+        run.say(2, "last words")
+
+    stop = run.runner.stop
+
+    def stop_and_upload(agent_id: str) -> None:
+        stop(agent_id)
+        last_words()
+
+    run_state_at_finish: list[str] = []
+    finish = CloudRunFollower.finish
+
+    def recorded_finish(follower: CloudRunFollower, code: int | None, reason: str | None = None) -> bool:
+        run_state_at_finish.append(run.states()[1])
+        return finish(follower, code, reason)
+
+    monkeypatch.setattr(CloudRunFollower, "finish", recorded_finish)
+    monkeypatch.setattr(run.runner, "stop", stop_and_upload)
+    if outcome == "failure":
+        storage.on_handoff_fetch = last_words
+    _end_on_next_tick(run, outcome)
+    tick = run.tick()
+    assert (tick.finished, tick.failed) == (((run.job.id,), ()) if outcome == "success" else ((), (run.job.id,)))
+
+    assert run_state_at_finish == ["launched"], "a crash here must leave the run resumable"
+    last_batch = ("fetch", batch_key(run.prefix, 2, 2))
+    cleanup = ("delete_prefix", cloud_dev.dev_prefix("maxharris1/factory", run.job.id))
+    assert storage.calls.index(last_batch) < storage.calls.index(cleanup)
+    row = run.row()
+    assert row is not None
+    assert (row["events"], row["exit_code"], row["exit_reason"]) == (2, exit_code, exit_reason)
+    assert row["finished_at"] is not None
+    assert "early words" in run.replay() and "last words" in run.replay()
+    assert run.worker._followers == {}
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancelled", "timeout"])
+def test_final_telemetry_row_not_overwritten(tmp_path: Path, outcome: str) -> None:
+    run = _FollowedRun(tmp_path)
+    run.say(1, "only words")
+    run.assert_still_running()
+    _end_on_next_tick(run, outcome)
+    run.tick()
+    final = run.row()
+    assert final is not None and final["finished_at"] is not None
+
+    run.say(1, "only words")
+    run.say(2, "too late")
+    run.tick()
+    run.restart()
+    run.tick()
+    stray = CloudRunFollower(
+        run.storage,
+        connect=run.queue.connect,
+        database=run.queue.path,
+        job_id=run.job.id,
+        attempt=1,
+        bot="claude-bot",
+        repo="maxharris1/factory",
+        harness="claude",
+        artifact_prefix=cloud_dev.dev_prefix("maxharris1/factory", run.job.id),
+        log=run.logs.append,
+        environ={},
+        background=False,
+    )
+    assert stray.start()
+    assert stray.poll_once() == 2
+    stray.finish(0, "other")
+    assert run.row() == final
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancelled", "timeout"])
+@pytest.mark.parametrize("fault", ["list", "fetch", "malformed", "oversized", "start", "finish", "unwritten"])
+def test_telemetry_errors_leave_outcome_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str, outcome: str
+) -> None:
+    class _FaultyTelemetry(_MemoryStorage):
+        def list_keys(self, prefix: str) -> list[str]:
+            if fault == "list" and "telemetry" in prefix:
+                raise RuntimeError("https://s3.example.test/private")
+            return super().list_keys(prefix)
+
+        def fetch(self, key: str, dest: Path, max_bytes: int) -> bool:
+            if fault == "fetch" and "telemetry" in key:
+                raise RuntimeError("https://s3.example.test/private")
+            return super().fetch(key, dest, max_bytes)
+
+    def broken(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("https://s3.example.test/private")
+
+    def ended(run: _FollowedRun) -> tuple[object, ...]:
+        _end_on_next_tick(run, outcome)
+        tick = run.tick()
+        with run.queue.connect() as conn:
+            error = conn.execute("SELECT error FROM cloud_dev_runs").fetchone()["error"]
+        return (
+            len(tick.finished), len(tick.failed), run.states(), error, run.runner.stopped,
+            [body.replace(run.job.id, "JOB") for _, body, _ in run.poster.comments],
+            [prefix.replace(run.job.id, "JOB") for prefix in run.storage.deleted_prefixes],
+        )
+
+    (tmp_path / "off").mkdir()
+    expected = ended(_FollowedRun(tmp_path / "off", telemetry_environ={"ORCH_TELEMETRY": "off"}))
+
+    if fault == "start":
+        monkeypatch.setattr(telemetry, "start_session", broken)
+    elif fault == "finish":
+        monkeypatch.setattr(CloudRunFollower, "finish", broken)
+    elif fault == "unwritten":
+        monkeypatch.setattr(CloudRunFollower, "finish", lambda *_args, **_kwargs: False)
+    run = _FollowedRun(tmp_path, storage=_FaultyTelemetry())
+    run.say(1, "words")
+    if fault in ("malformed", "oversized"):
+        body = b"not json" if fault == "malformed" else b"x" * (BATCH_MAX_BYTES + 1)
+        run.storage.objects[batch_key(run.prefix, 1, 1)] = body
+    assert ended(run) == expected
+    assert run.worker._followers == {}
+    logs = "\n".join(run.logs)
+    assert "s3.example.test" not in logs
+    if fault == "finish":
+        assert "telemetry not finished (RuntimeError)" in logs
+    elif fault == "unwritten":
+        assert "final telemetry row not written" in logs
+    elif fault != "start":
+        assert (run.row() or {})["finished_at"] is not None
+
+
+def test_failover_brief_names_the_launched_runners_harness(tmp_path: Path) -> None:
+    queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: 100.0)
+    storage = _MemoryStorage()
+    cursor, claude = _FakeRunner(), _FakeRunner()
+    cursor.raise_on_launch = RunnerOutage("metered API disabled")
+    factory = _factory()
+    assert factory.qa is not None
+    runners = tuple(QaRunner(name=name, environment="factory-qa") for name in ("cursor-cloud", "claude-cloud"))
+    factory = replace(factory, qa=replace(factory.qa, runners=runners))
+    worker = cloud_dev.CloudJobWorker(
+        queue,
+        storage=storage,
+        runners={"cursor-cloud": cursor, "claude-cloud": claude},
+        repo_context=lambda _r: cloud_dev.CloudRepoContext(factory=factory, visibility="public", tracker="github"),
+        poster=_FakePoster(),
+        telemetry_environ={},
+        follow_in_background=False,
+    )
+    job = queue.enqueue(
+        JobRequest(
+            repo="maxharris1/factory",
+            ticket_id="7732",
+            action="plan",
+            recipient="cursor",
+            source_comment_id="c-7732",
+            timeout_seconds=1800,
+            detail=json.dumps({"venue": {"venue": "cloud", "reason": "weighted-draw-cloud"}}),
+        ),
+        dedupe_key="failover-harness",
+    )
+    assert worker.tick().launched == (job.id,)
+    assert cursor.launch_attempts == 1
+    assert "'harness': 'claude'" in claude.launched[0].brief
+    assert len([link for link in storage.signed_uploads if "telemetry" in link.key]) == 1
+    worker.close()
+
+
+def test_telemetry_faults_leave_the_job_running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Faulty(_MemoryStorage):
+        released = threading.Event()
+
+        def sign_upload_prefix(self, prefix: str, max_bytes: int, expires_s: int) -> UploadLink:
+            raise RuntimeError("https://s3.example.test/private")
+
+        def list_keys(self, prefix: str) -> list[str]:
+            if "telemetry" in prefix:
+                self.released.wait(30)
+            return super().list_keys(prefix)
+
+    monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.05)
+    storage = _Faulty()
+    run = _FollowedRun(tmp_path, storage=storage)
+    assert "collector.py" not in run.runner.launched[0].brief
+    started = time.monotonic()
+    try:
+        run.assert_still_running()
+        run.assert_still_running()
+        assert time.monotonic() - started < 10
+        run.upload("handoff.md", _PLAN_HANDOFF)
+        run.upload("manifest.json", b"{}")
+        run.assert_collected()
+    finally:
+        storage.released.set()
+    logs = "\n".join(run.logs)
+    assert logs.count("telemetry form not signed (RuntimeError)") == 1
+    assert "s3.example.test" not in logs
+
+
+def test_unreadable_collector_source_launches_without_telemetry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cloud_telemetry_collector, "__file__", str(tmp_path / "missing.py"))
+    run = _FollowedRun(tmp_path)
+    assert "collector.py" not in run.runner.launched[0].brief
+    assert "curl -fsS" in run.runner.launched[0].brief
+    run.assert_still_running()
+
+
+class _StalledListStorage(_MemoryStorage):
+    def __init__(self) -> None:
+        super().__init__()
+        self.stalled = False
+        self.entered = threading.Event()
+        self.released = threading.Event()
+
+    def list_keys(self, prefix: str) -> list[str]:
+        if self.stalled and "telemetry" in prefix:
+            self.entered.set()
+            self.released.wait(30)
+        return super().list_keys(prefix)
+
+
+def _poll_threads_since(before: set[threading.Thread]) -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t not in before and "(poll)" in t.name]
+
+
+def test_stalled_telemetry_drain_reuses_in_flight_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.01)
+    storage = _StalledListStorage()
+    run = _FollowedRun(tmp_path, storage=storage)
+    before = set(threading.enumerate())
+    try:
+        storage.stalled = True
+        run.restart(follow_in_background=True)
+        for _ in range(8):
+            run.assert_still_running()
+        assert storage.entered.wait(2.0)
+        alive = _poll_threads_since(before)
+        assert len(alive) == 1
+        assert run.worker._drains == {run.job.id: alive[0]}
+
+        run.worker.close()
+        assert run.worker._drains == {}
+        assert len(_poll_threads_since(before)) == 1
+    finally:
+        storage.released.set()
+        run.worker.close()
+    assert _wait_until(lambda: _poll_threads_since(before) == [], 2.0)
+
+
+def test_stalled_telemetry_drain_recovers_and_clears_on_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.01)
+    storage = _StalledListStorage()
+    run = _FollowedRun(tmp_path, storage=storage)
+    before = set(threading.enumerate())
+    orig_finish = CloudRunFollower.finish
+    try:
+        storage.stalled = True
+        for _ in range(3):
+            run.assert_still_running()
+        assert storage.entered.wait(2.0)
+        assert len(_poll_threads_since(before)) == 1
+        assert list(run.worker._drains) == [run.job.id]
+
+        run.say(1, "during stall")
+        storage.stalled = False
+        storage.released.set()
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 2.0)
+        run.assert_still_running()
+        assert run.events() == 1
+        assert run.worker._drains == {}
+        assert _wait_until(lambda: _poll_threads_since(before) == [], 2.0)
+
+        run.say(2, "after stall")
+        run.assert_still_running()
+        assert run.events() == 2
+        assert run.worker._drains == {}
+
+        storage.entered.clear()
+        storage.released.clear()
+        storage.stalled = True
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.01)
+        monkeypatch.setattr(
+            CloudRunFollower,
+            "finish",
+            lambda follower, code, reason=None: orig_finish(follower, code, reason, timeout=0.05),
+        )
+        run.assert_still_running()
+        assert storage.entered.wait(2.0)
+        assert list(run.worker._drains) == [run.job.id]
+
+        run.now += 1800.0
+        assert run.tick().failed == (run.job.id,)
+        assert run.worker._followers == {}
+        assert run.worker._drains == {}
+    finally:
+        storage.stalled = False
+        storage.released.set()
+        run.worker.close()
+    assert _wait_until(lambda: _poll_threads_since(before) == [], 2.0)
+
+
+def test_reused_drain_exiting_early_runs_fresh_drain_before_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b1_entered = threading.Event()
+    b1_release = threading.Event()
+    keys: dict[str, str] = {}
+
+    class _SlowSecondBatch(_MemoryStorage):
+        def fetch(self, key: str, dest: Path, max_bytes: int) -> bool:
+            if key == keys.get("b1"):
+                b1_entered.set()
+                b1_release.wait(30)
+            elif key == keys.get("b2"):
+                time.sleep(0.35)
+            return super().fetch(key, dest, max_bytes)
+
+    storage = _SlowSecondBatch()
+    run = _FollowedRun(tmp_path, storage=storage)
+    keys["b1"] = batch_key(run.prefix, 1, 1)
+    keys["b2"] = batch_key(run.prefix, 2, 2)
+    orig_finish = CloudRunFollower.finish
+    before = set(threading.enumerate())
+    monkeypatch.setattr(
+        CloudRunFollower,
+        "finish",
+        lambda follower, code, reason=None: orig_finish(follower, code, reason, timeout=0.1),
+    )
+    try:
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.05)
+        run.restart(follow_in_background=True)
+        run.say(1, "batch one message")
+        run.assert_still_running()
+        assert b1_entered.wait(2.0)
+        assert list(run.worker._drains) == [run.job.id]
+
+        run.say(2, "batch two message")
+        _end_on_next_tick(run, "success")
+
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 2.0)
+        timer = threading.Timer(0.05, b1_release.set)
+        timer.start()
+        try:
+            run.assert_collected()
+        finally:
+            timer.cancel()
+
+        assert run.events() == 2
+        replay = run.replay()
+        assert "batch one message" in replay
+        assert "batch two message" in replay
+        assert keys["b2"] not in storage.objects
+        assert run.worker._drains == {}
+    finally:
+        b1_release.set()
+        run.worker.close()
+    assert _wait_until(lambda: _poll_threads_since(before) == [], 2.0)
+
+
+def test_fresh_drain_after_reused_reader_preserves_one_reader_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b1_entered = threading.Event()
+    b1_release = threading.Event()
+    b2_entered = threading.Event()
+    b2_release = threading.Event()
+    keys: dict[str, str] = {}
+
+    class _TwoStalledBatches(_MemoryStorage):
+        def fetch(self, key: str, dest: Path, max_bytes: int) -> bool:
+            if key == keys.get("b1"):
+                b1_entered.set()
+                b1_release.wait(30)
+            elif key == keys.get("b2"):
+                b2_entered.set()
+                b2_release.wait(30)
+            return super().fetch(key, dest, max_bytes)
+
+    storage = _TwoStalledBatches()
+    run = _FollowedRun(tmp_path, storage=storage)
+    keys["b1"] = batch_key(run.prefix, 1, 1)
+    keys["b2"] = batch_key(run.prefix, 2, 2)
+    before = set(threading.enumerate())
+    try:
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.05)
+        run.say(1, "first stalled")
+        run.assert_still_running()
+        assert b1_entered.wait(2.0)
+        [first_reader] = _poll_threads_since(before)
+        assert run.worker._drains == {run.job.id: first_reader}
+
+        run.say(2, "second stalled")
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.3)
+        timer = threading.Timer(0.03, b1_release.set)
+        timer.start()
+        try:
+            run.assert_still_running()
+        finally:
+            timer.cancel()
+        assert b2_entered.wait(2.0)
+        assert run.events() == 1
+        alive = _poll_threads_since(before)
+        assert len(alive) == 1
+        second_reader = alive[0]
+        assert second_reader is not first_reader
+        assert run.worker._drains == {run.job.id: second_reader}
+
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.01)
+        for _ in range(3):
+            run.assert_still_running()
+        assert _poll_threads_since(before) == [second_reader]
+
+        b2_release.set()
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 2.0)
+        run.assert_still_running()
+        assert run.events() == 2
+        assert run.worker._drains == {}
+    finally:
+        b1_release.set()
+        b2_release.set()
+        run.worker.close()
+    assert _wait_until(lambda: _poll_threads_since(before) == [], 2.0)

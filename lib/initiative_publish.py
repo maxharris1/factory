@@ -874,11 +874,12 @@ def _readback_problem(
     if stray := _unresolved_gates(stored.body, repo, linear_drafts):
         return f"gate line names unresolved {', '.join(stray)}"
     touches = frozenset(draft.ticket.touches)
+    requires = parse_gate_lines(draft.body, repo).requires
     if linear_drafts is None:
-        expected = GateLines(frozenset(entry.dependencies), touches, frozenset(entry.conflicts))
+        expected = GateLines(frozenset(entry.dependencies), touches, frozenset(entry.conflicts), requires)
         native = expected.blocked_by
     else:
-        expected = GateLines(touches=touches)
+        expected = GateLines(touches=touches, requires=requires)
         native = frozenset(Ref("linear", repo, dep.key) for dep in entry.dependencies)
         if (problem := _linear_blocker_problem(entry, stored, linear_drafts, created)) is not None:
             return problem

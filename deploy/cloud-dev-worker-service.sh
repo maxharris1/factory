@@ -6,7 +6,10 @@
 #   cloud-dev-worker-service.sh start               start unless running; clears a stop
 #   cloud-dev-worker-service.sh stop                stop the supervisor and its worker,
 #                                                   and hold them stopped
-#   cloud-dev-worker-service.sh restart             stop, then start
+#   cloud-dev-worker-service.sh restart             stop, then start; clears a stop
+#   cloud-dev-worker-service.sh restart --unless-held
+#                                                   the same, but exit 3 and change
+#                                                   nothing if held stopped
 #   cloud-dev-worker-service.sh ensure              start unless running or held stopped
 #   cloud-dev-worker-service.sh status              exit 0 if running, 3 if not
 #   cloud-dev-worker-service.sh install-autostart   enable autostart (see below)
@@ -31,11 +34,16 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: cloud-dev-worker-service.sh {start|stop|restart|ensure|status|install-autostart|remove-autostart}" >&2
+    echo "usage: cloud-dev-worker-service.sh {start|stop|restart [--unless-held]|ensure|status|install-autostart|remove-autostart}" >&2
     exit 2
 }
 
 COMMAND="${1:-}"
+RESTART_MODE=""
+if [[ "$COMMAND" == restart ]]; then
+    RESTART_MODE="${2:-}"
+    [[ -z "$RESTART_MODE" || "$RESTART_MODE" == --unless-held ]] || usage
+fi
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SELF="${HERE}/$(basename "${BASH_SOURCE[0]}")"
@@ -295,7 +303,8 @@ stop() {
         stop_orphans
         return
     fi
-    kill -TERM "$pid" 2>/dev/null || true
+    # $STOPPED makes the supervisor send its worker one SIGTERM. Signalling the supervisor
+    # sends two, which can deadlock a worker started before #7702.
     for ((i = 0; i < STOP_WAIT * 10; i++)); do
         if ! kill -0 "$pid" 2>/dev/null; then
             echo "stopped cloud dev worker supervisor (pid ${pid})"
@@ -348,8 +357,12 @@ stop_orphans() {
 
 restart() {
     local held="" status=0
-    check_env || return
     [[ -e "$STOPPED" ]] && held=1
+    if [[ -n "$held" && "$RESTART_MODE" == --unless-held ]]; then
+        echo "cloud dev worker supervisor held stopped by ${STOPPED}"
+        return 3
+    fi
+    check_env || return
     stop && start && return 0 || status=$?
     [[ -n "$held" ]] || rm -f "$STOPPED"
     return "$status"

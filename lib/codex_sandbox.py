@@ -100,7 +100,7 @@ def state_dirs(db: Path) -> tuple[Path, ...]:
 def is_sandboxed_exec(command: Sequence[str]) -> bool:
     """True when command is a `codex exec` running in workspace-write sandbox mode."""
     argv = list(command)
-    return exec_index(argv) is not None and _workspace_write(_options(argv))
+    return exec_index(argv) is not None and _workspace_write(exec_options(argv))
 
 
 def with_state_dir(
@@ -117,7 +117,7 @@ def with_state_dir(
     exec_at = exec_index(argv)
     if exec_at is None:
         return argv
-    options = _options(argv)
+    options = exec_options(argv)
     if not _workspace_write(options):
         return argv
     present = {
@@ -190,7 +190,7 @@ def for_device(command: Sequence[str]) -> DeviceCommand:
             kept.append(argv[index])  # an option's value, never an --add-dir
             index += 1
     cd = None
-    for name, value in _options(argv):
+    for name, value in exec_options(argv):
         if name in _CD and value is not None:
             cd = value
     return DeviceCommand(
@@ -214,7 +214,7 @@ def exec_index(argv: list[str]) -> int | None:
     return None
 
 
-def _options(argv: list[str]) -> list[tuple[str, str | None]]:
+def exec_options(argv: list[str]) -> list[tuple[str, str | None]]:
     """Every (option, value) before `--`, with `--opt=v` and `-sV` split apart."""
     found: list[tuple[str, str | None]] = []
     index = 1

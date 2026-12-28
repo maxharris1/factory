@@ -195,6 +195,66 @@ the draw fell inside an interval. [The route trace](../lib/eval_route_trace.py) 
 choice only on `picked: true` or `landed: true`. It reports a miss as `missed` with no harness
 and a guard reason without `landed` (an older sample) as `unclassified`. It never rebuilds
 eligibility from current settings ([tested](../tests/test_eval_route_trace.py)).
+
+For a repository and action with a [proof requirement](../lib/qa_proof_placement.py),
+the [device pool](../lib/device_pool.py) ranks only account and device pairs with
+fresh measurements for that harness, environment and probe set. A cloud claim
+has no measured pair. When qualification blocks placement, the [queue](../lib/queue.py)
+keeps the job pending past its timeout and other jobs can proceed. One
+`qa-proof-unqualified` flag per ticket names the missing capabilities and the
+operator's next step. A qualified pair waiting for capacity needs no flag.
+Each such claim is an attempt in `qa_proof_attempts`, which is never pruned. A start
+rechecks the claimed pair as it records the worker, and a refused start launches
+nothing and requeues the job. A submitted attempt settles only when its worker is
+confirmed gone or its harness provably never ran. The requeue or failure that proves
+a harness never ran settles it in the same transaction. A worker is not confirmed gone
+while a process of its box run is left, or after `machines.yml` switches its device
+between local and remote: a held slot is then kept with its attempt. When a new runner
+takes over a held slot, dropping the confirmed-gone worker settles that worker's attempt
+in the same transaction. A later start on that slot rechecks the pair and records a new
+submitted attempt. If nothing starts, the job can requeue and be placed again.
+A timeout cannot fail that job.
+After a link drop or device loss the same row can return to the queue with the
+attempt still submitted. While the requirement applies, that submission blocks
+claims, starts, retries and [failover](../lib/dispatch/jobs.py) for the same
+repository, ticket, action, source comment and head. A retry is checked at its own
+head, so a merge-only fix whose PR moved can retry at the new head. A held retry
+leaves its job failed, raises the ticket's `qa-proof-unqualified` flag and records one
+`attempt-unconfirmed` job event. Once the attempt settles or the requirement is
+withdrawn, the next poll queues the retry. A lost job's attempt also settles when the
+[device monitor](../lib/device_monitor.py) confirms its orphaned worker gone. An
+orphan dropped because nothing could check it stays submitted
+([placement and recovery tests](../tests/test_qa_proof_placement.py)).
+
+Operators manage qualification through `python -m lib.qa_proof_placement`:
+`require` opts a repository and action in with explicit probes, a maximum receipt
+age (at most 24 hours) and the operator's name; `measure` runs those probes as
+the target account on a device and stores the resulting receipt; `status` opens
+the database read-only to list requirements, receipt verdicts with 12-character
+digest prefixes and active attempts; `settle --confirmed-gone` ends a `submitted`
+attempt once the operator has confirmed its worker is gone and records a
+`qa-proof-settled` job event; `withdraw` removes the requirement while keeping
+all recorded attempt history ([operator path tests](../tests/test_qa_proof_placement.py)).
+
+A build or fix can also need a host capability, today only `docker`. The need
+comes from the trusted base's [`capabilities` rules](../lib/factory_md.py), matched
+against the ticket's `Touches:` paths and the PR's changed files, plus any
+[`Requires:` line](../lib/feeder_gates.py), which can only add one. A changed-files
+list that is unread, or that contradicts GitHub's own count, counts as a match.
+Dispatch stamps the need on the job. Retries, replays and failovers keep it and add
+what the ticket needs by then
+([dispatch tests](../tests/test_dispatch_capabilities.py)). While a project has a
+rule or a queued job has a need, the [device monitor](../lib/device_monitor.py)
+runs `docker info` as each account's bot user. The device pool places the job only
+on a pair where that passed recently, within the project's pins. An installed CLI
+that is refused the daemon does not count. With no such pair the job stays queued
+under a `capability-unqualified` flag and other jobs proceed
+([placement tests](../tests/test_device_pool.py),
+[live journey](../skills/factory/verify-factory/features/dashboard-inbox-capability.md)).
+[Venue routing](../lib/venue_routing.py) keeps such a job local, even under a cloud
+override, because no cloud environment is verified to offer Docker
+([venue tests](../tests/test_venue_routing.py)).
+
 Follow the QA path from [configuration](../lib/factory_md.py) through
 [dispatch](../lib/dispatch/qa.py) to [collection](../lib/qa_cloud.py).
 The [poller](../lib/poll/source.py) reads `qa.lane.prerequisites` from the
@@ -413,6 +473,43 @@ and pre-submission `RunnerOutage` (failing closed on `LaunchFailed` and
 presigned S3 upload links and smart app-boot briefs in canonical stage order
 (`setup`, `boot`, `doctor`, `fixtures_load`; [cloud briefs](../lib/brief/cloud_dev.py)),
 and cleans up S3 prefixes after completion ([worker tests](../tests/test_cloud_dev.py)).
+When the bundle secret scan rejects a ready build, the worker pushes and publishes
+nothing. It copies the uploaded files to an owner-only directory under
+`cloud-dev-recovery/` beside the queue database and records that path in the run's
+error. If the copy fails, it keeps the S3 prefix instead
+([rejection test](../tests/test_cloud_bundle.py)).
+A `claude-cloud` session never reports that it ended, so while a runner says
+`running` the worker checks S3 each tick. Once `handoff.md`, `manifest.json`, any
+listed attachments and a ready build's `changes.bundle` are all uploaded, it downloads
+them, stops the session and collects the run from those copies. A failed or short
+download leaves the session and its uploads alone until the next tick.
+
+Unless `ORCH_TELEMETRY=off`, each launch also carries an upload form scoped to the
+attempt's telemetry prefix (left out when the collector would clip the task text), and
+the worker keeps one [follower](../lib/cloud_telemetry.py) per launched run. It reads
+new batches every second into the same `job_telemetry` row and `stream.jsonl` a local
+run writes. Each tick also reads them before it returns, for at most 20 seconds, so
+slow storage cannot hold up heartbeats. `--once` reads every run's uploads before it
+exits, and gives up on a run only after 20 seconds without a new batch. A restarted
+worker resumes its runs. A telemetry failure never fails the job
+([follower tests](../tests/test_cloud_dev.py)).
+
+In a Cursor sandbox the [collector](../lib/cloud_telemetry_collector.py) uploads the
+session's transcript, its subagents' transcripts and Cursor's hooks. For the hooks it
+writes a `.cursor/hooks.json` that `.git/info/exclude` hides. If the checkout tracks that
+file, or git would show it, the collector writes nothing and uploads transcripts only
+([collector tests](../tests/test_cloud_telemetry.py)).
+
+The long-running worker writes a [health heartbeat](../lib/health.py) naming the
+commit it loaded, so [self-heal](../lib/heal.py) restarts it when the checkout moves
+on or it is down. A project's `qa_storage` makes it an expected component, so a
+worker with no heartbeat yet reads as down and is replaced once. The
+[service script](../deploy/cloud-dev-worker-service.sh) rechecks the stop marker under
+its lock, so a worker an operator stopped during the pass stays stopped. On SIGTERM the
+[worker](../lib/commands/cloud_dev.py) finishes its tick before it exits. Its remote
+runs stay in `orch.db` for the replacement to collect
+([restart tests](../tests/test_cloud_dev_worker_service.py),
+[self-heal tests](../tests/test_heal.py)).
 
 Rich visual context and commit-linked review packets publish through the
 tracker-pluggable [artifact store](../lib/artifact_store.py): GitHub public
@@ -427,6 +524,10 @@ fast-forward ancestry, `handoff.md` head matching, and
 pinning PR Artifacts to the exact pushed commit SHA; UI `build`/`fix` `kind=ready`
 jobs require self-verification proof, while broken app environments fail cleanly
 via `kind=stuck` without a code bundle ([bundle tests](../tests/test_cloud_bundle.py)).
+The [bundle scanner](../lib/cloud_bundle.py) compares raw file contents in each
+commit with the same path at the scan base. An unrelated edit can leave an
+existing fixture intact. [Regression tests](../tests/test_cloud_bundle.py) cover
+changed private-key bodies, extra copies, moves and secrets removed before the tip.
 
 A box or device job finds `bin/guard` first on its PATH. Its `gh` and its
 pre-push hook [refuse text that reads as a secret](../lib/outbound.py) before it

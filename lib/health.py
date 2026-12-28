@@ -33,6 +33,8 @@ Every long-running part writes one heartbeat row every BEAT_SECONDS (15):
 * `qa-worker`: `orch qa-worker`, expected on the orch host only when a
   project in orch.yml sets `qa_storage`; each beat records whether a QA run
   or lane is active (`active`);
+* `cloud-dev-worker`: `orch cloud-dev-worker` (not `--once`), expected on the
+  orch host only when a project in orch.yml sets `qa_storage`;
 * `settings-apply`: `orch settings apply` passes, stored in the one-row
   `settings_apply` table (the one non-heartbeat table storing sanitized,
   redacted free text); emitted as a down component after
@@ -222,11 +224,12 @@ DASHBOARD_PUSH = "dashboard-push"
 DEVICE_PROBE = "device-probe"
 SIGNIN_BROKER = "signin-broker"
 QA_WORKER = "qa-worker"
+CLOUD_DEV_WORKER = "cloud-dev-worker"
 SETTINGS_APPLY = "settings-apply"
 ACCOUNT_USAGE = "account-usage"
 COMPONENTS = (
     POLLER, WAITER, LISTENER, TUNNEL, DASHBOARD, DASHBOARD_PUSH, DEVICE_PROBE, SIGNIN_BROKER,
-    SETTINGS_APPLY, ACCOUNT_USAGE, QA_WORKER,
+    SETTINGS_APPLY, ACCOUNT_USAGE, QA_WORKER, CLOUD_DEV_WORKER,
 )
 USAGE_STALE_SECONDS = usage_refresh.STALE_SECONDS
 # Checks of a target, not liveness of a process: the newest check decides.
@@ -341,7 +344,8 @@ def factory_version(root: Path = ROOT) -> str:
 
 
 LOADED_VERSION = STARTED_SHA[:12] if STARTED_SHA is not None else "unknown"
-CODE_COMPONENTS = frozenset({POLLER, WAITER, LISTENER, SIGNIN_BROKER, QA_WORKER})
+CODE_COMPONENTS = frozenset({
+    POLLER, WAITER, LISTENER, SIGNIN_BROKER, QA_WORKER, CLOUD_DEV_WORKER})
 
 
 # --- writing ---------------------------------------------------------------------------
@@ -1539,8 +1543,8 @@ def expected_components(machines: MachinesConfig | None, orch: OrchConfig | None
     device when machines.yml is known; the Linear listener when orch.yml has
     `linear_webhook`, and its tunnel when that sets `public_url`; the
     dashboard writer when orch.yml pushes the dashboard; the sign-in broker
-    when orch.yml sets `dashboard.settings.relay`; the QA worker when a
-    project sets `qa_storage`."""
+    when orch.yml sets `dashboard.settings.relay`; the QA worker and
+    the cloud dev worker when a project sets `qa_storage`."""
     host = orch_host(machines)
     slots = [Slot(POLLER, (host,))]
     covers = {POLLER}
@@ -1556,7 +1560,7 @@ def expected_components(machines: MachinesConfig | None, orch: OrchConfig | None
                 slots.append(Slot(WAITER, devices, bot))
         slots.extend(Slot(DEVICE_PROBE, (t.device,)) for t in probe_targets(machines))
     if orch is not None:
-        covers |= {LISTENER, TUNNEL, DASHBOARD, SIGNIN_BROKER, QA_WORKER}
+        covers |= {LISTENER, TUNNEL, DASHBOARD, SIGNIN_BROKER, QA_WORKER, CLOUD_DEV_WORKER}
         if orch.linear_webhook is not None:
             slots.append(Slot(LISTENER, (host,)))
             if orch.linear_webhook.public_url:
@@ -1571,6 +1575,7 @@ def expected_components(machines: MachinesConfig | None, orch: OrchConfig | None
             slots.append(Slot(SIGNIN_BROKER, (host,)))
         if any(p.qa_storage is not None for p in orch.projects):
             slots.append(Slot(QA_WORKER, (host,)))
+            slots.append(Slot(CLOUD_DEV_WORKER, (host,)))
     return Expected(tuple(slots), frozenset(covers))
 
 

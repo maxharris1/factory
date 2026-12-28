@@ -11,6 +11,9 @@ with its stdout on a pipe and hands the pipe to a `Session` here:
   already picks an output format, or that is neither, is run as given.
   Nothing from a job row reaches the argv; the flags are constants. Each
   run logs one line, `telemetry: stream flags added|skipped (<reason>)`.
+  With full telemetry, `thought_flags` also asks a streaming Claude Code
+  or Codex command for readable thoughts (`--thinking-display summarized`,
+  `-c model_reasoning_summary="auto"`) unless the command sets that itself.
   A remote run gets the same argv, and its stream comes back to this
   process over the follower, so its summary lands in the box's table.
 * Every stdout line is appended to `<state dir>/events.jsonl` (mode 600, in
@@ -437,6 +440,12 @@ def harness_argv(
     """`stream_flags`' argv and harness."""
     flags = stream_flags(command, bot_harness)
     return flags.argv, flags.harness
+
+
+def thought_flags(command: Sequence[str], harness: str) -> list[str]:
+    driver = harnesses.driver_for_command(os.path.basename(command[0]), harness) if command else None
+    request = getattr(driver, "thought_flags", None)
+    return request(command) if callable(request) else list(command)
 
 
 def stream_flags_line(flags: StreamFlags) -> str:
@@ -1670,7 +1679,7 @@ class Replay:
         self.scrub = scrub
         self.seq = 0
         self.pending: dict[str, str | None] = {}
-        self.thinking_pending: dict[str, tuple[float | None, str | None]] = {}
+        self.thinking_pending: dict[str, tuple[float | None, str | None, int | None]] = {}
         self._thinking_closed: dict[str, None] = {}
         self._overflowed = False
         self._space_run = scrub.space_run
@@ -1854,6 +1863,7 @@ class Replay:
         started: bool = False,
         snapshot: bool = False,
         reopen: bool = False,
+        duration_ms: int | None = None,
     ) -> None:
         """A phase flushed before it finished stays closed until its terminal update; `reopen` starts a new one."""
         if key in self._thinking_closed:
@@ -1864,7 +1874,7 @@ class Replay:
             del self._thinking_closed[key]
         if key not in self.thinking_pending and len(self.thinking_pending) >= MAX_TRACKED:
             self.flush_thinking(now, next(iter(self.thinking_pending)))
-        started_at, before = self.thinking_pending.get(key, (None, ""))
+        started_at, before, _ = self.thinking_pending.get(key, (None, "", None))
         if started and started_at is None:
             started_at = now
         if snapshot and before is not None:
@@ -1872,7 +1882,7 @@ class Replay:
         joined = None if before is None else before + text
         if joined is not None and (len(joined) > SCRUB_LIMIT or (self.scrub.blind and joined.strip())):
             joined = None
-        self.thinking_pending[key] = (started_at, joined)
+        self.thinking_pending[key] = (started_at, joined, duration_ms)
         if done:
             self.flush_thinking(now, key, close=False)
 
@@ -1880,16 +1890,18 @@ class Replay:
         for ident in tuple(self.thinking_pending) if key is None else (key,):
             if ident not in self.thinking_pending:
                 continue
-            started, text = self.thinking_pending.pop(ident)
+            started, text, duration_ms = self.thinking_pending.pop(ident)
             if close:
                 if len(self._thinking_closed) >= MAX_TRACKED:
                     del self._thinking_closed[next(iter(self._thinking_closed))]
                 self._thinking_closed[ident] = None
+            if duration_ms is None and started is not None:
+                duration_ms = max(0, round((now - started) * 1000))
             seq = self.emit(
                 now,
                 "thinking",
                 text=HIDDEN if text is None else self.preview(text) if text.strip() else None,
-                duration_ms=None if started is None else max(0, round((now - started) * 1000)),
+                duration_ms=duration_ms,
             )
             if seq is not None and text is not None and self._on_emit is not None:
                 self._on_emit(seq, "thinking", text)
@@ -1936,7 +1948,9 @@ class Replay:
 
     def invalidate_pending(self) -> None:
         self.pending = dict.fromkeys(self.pending)
-        self.thinking_pending = {key: (started, None) for key, (started, _) in self.thinking_pending.items()}
+        self.thinking_pending = {
+            key: (started, None, duration_ms) for key, (started, _, duration_ms) in self.thinking_pending.items()
+        }
 
     def flush(self, now: float, key: str | None = None) -> None:
         self._check_space_run()
@@ -4599,9 +4613,12 @@ class Summary:
                 ]
                 if thoughts:
                     self.replay.flush(now, "assistant")
+                reported = event.get("thinking_duration_ms")
+                timed = len(thoughts) == 1 and type(reported) is int and reported >= 0
                 for at, thought in enumerate(thoughts):
                     self.replay.thinking(
-                        now, f"{ident}:thinking:{at}", thought if isinstance(thought, str) else "", done=True
+                        now, f"{ident}:thinking:{at}", thought if isinstance(thought, str) else "", done=True,
+                        duration_ms=reported if timed else None,
                     )
                 text = "".join(block["text"] for block in blocks
                                if isinstance(block, dict) and block.get("type") == "text"
@@ -5334,6 +5351,7 @@ class Session:
         self._lock = threading.Lock()
         self._finished = False
         self._slot_hours_lost: float | None = None
+        self._finish_reason: str | None = None
         self._warned: set[str] = set()
         self._final: str | None = None  # the run's last final message (#87 handoff line)
         self._final_sent = True
@@ -5365,16 +5383,20 @@ class Session:
             read_error = self._consume(stream, on_steer_budget)
         finally:
             if read_error:
-                with self._lock:
-                    self._read_error = True
-                    if self.replay is not None:
-                        if self._preserve_prior and self.replay.log.pending_reset:
-                            self.replay.clear_pending()
-                        else:
-                            self.replay.invalidate_pending()
+                self.abandon_stream()
             else:
                 self._flush_replay()
             self._send_handoff()  # a stream that ended without the CLI's end event
+
+    def abandon_stream(self) -> None:
+        """The stream broke off: keep a half-streamed message out of the replay log."""
+        with self._lock:
+            self._read_error = True
+            if self.replay is not None:
+                if self._preserve_prior and self.replay.log.pending_reset:
+                    self.replay.clear_pending()
+                else:
+                    self.replay.invalidate_pending()
 
     def _drain_replay(self, *, timeout: float | None = None) -> None:
         replay = self.replay
@@ -5552,6 +5574,9 @@ class Session:
         if environ is None:
             self._warn("worker-env", "telemetry: unreadable worker environment report; tool names hidden")
             return
+        self.learn(environ)
+
+    def learn(self, environ: Mapping[str, str]) -> None:
         with self._lock:
             self.scrub.learn(environ)
 
@@ -5613,18 +5638,21 @@ class Session:
             self._slot_hours_lost = max(0.0, seconds) / 3600
             self._state_version += 1
 
-    def finish(self, code: int | None) -> None:
-        """Write the final summary with the exit status. Never raises."""
+    def finish(self, code: int | None, reason: str | None = None) -> None:
+        """Write the final summary with the exit status. Never raises.
+
+        `reason` replaces the end the CLI reported in `exit_reason`."""
         self._finish_requested = True
         with self._lock:
             if self._finished:
                 return
             self._finished = True
+            self._finish_reason = None if reason is None else self.scrub(reason)
             self._disarm_event_flush()
         try:
             self._flush_replay(drain_timeout=0.03 if self.observe_only else None)
             status = self._write(code, finished=True)
-            self._final_written = status in ("published", "refused")
+            self._final_written = status != "failed"
         finally:
             if self.raw_log is not None:
                 self.raw_log.close()
@@ -5639,7 +5667,7 @@ class Session:
         if now is None:
             now = self.clock()
         data = self.summary.row(now=now, started_at=self.started_at, finished=finished)
-        cli_reason = self.summary.cli_reason
+        cli_reason = self._finish_reason or self.summary.cli_reason
         data["replay_dir"] = (
             str(self.replay.log.path.parent.absolute())
             if self.replay is not None and self.replay.log.available else None
@@ -5743,7 +5771,7 @@ class Session:
                 final_at,
                 elapsed,
                 code,
-                exit_reason(code, None),
+                exit_reason(code, self._finish_reason),
                 clear_stuck_attention(stored[6]),
                 self.job_id,
             ),
@@ -5784,7 +5812,7 @@ class Session:
         if stored is not None and stored[0] != self.parent_job_id:
             return ("refused", stored[0] or "a worker", False, False, None, False, None, model, None)
         if (
-            (stored is not None and self.observe_only and stored[5] is not None and not finished)
+            (stored is not None and self.observe_only and stored[5] is not None)
             or self._final_row_stands(finished=finished)
         ):
             return ("skipped", None, False, False, None, False, None, model, None)
@@ -5883,9 +5911,6 @@ class Session:
         if superseded and finished and stored is not None:
             self._finalize_stored_row(connection, stored, at=at, code=code)
             return ("published", None, False, False, adopted_started_at, False, None, model, None)
-        if stored is not None and self.observe_only and finished and stored[5] is not None:
-            data["finished_at"] = float(stored[5])
-            data["elapsed_seconds"] = max(0.0, data["finished_at"] - float(data["started_at"]))
         connection.execute(
             f"INSERT OR REPLACE INTO {TABLE} ({', '.join(COLUMNS)}) VALUES ({marks})",
             tuple(data[name] for name in COLUMNS),
@@ -6265,6 +6290,8 @@ def start_session(
     try:
         flags = stream_flags(command, HARNESS_BY_BOT.get(bot))
         harness = flags.harness or HARNESS_BY_BOT.get(bot, "other")
+        if text_enabled(env):
+            flags = flags._replace(argv=thought_flags(flags.argv, harness))
         scrub = Scrubber(env, blind=worker_env)
         state = state_dir(job_id, bot, database, env)
         raw = EventLog(state / RAW_LOG_NAME, max_bytes=max_log_bytes, log=log)

@@ -6,11 +6,11 @@ import fcntl
 import os
 import signal
 import sys
-import threading
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from queue import Empty, SimpleQueue
 
-from lib import artifact_store, cloud_bundle, cloud_dev, qa_runners
+from lib import artifact_store, cloud_bundle, cloud_dev, health, qa_runners
 from lib.commands.common import (
     _Parser,
     _db_path,
@@ -19,6 +19,7 @@ from lib.commands.common import (
     _runtime_config,
 )
 from lib.linear_upload import HttpLinear, LinearClient
+from lib.machines_yml import orch_host
 from lib.orch_yml import OrchConfig, Project
 from lib.poll_source import LivePollSource
 from lib.qa_runners import claude_cloud as _claude_cloud  # noqa: F401
@@ -210,25 +211,31 @@ def _cloud_dev_worker(argv: list[str]) -> int:
                 max_lanes=args.max_lanes,
                 log=lambda msg: print(f"orch cloud-dev-worker: {msg}", file=sys.stderr, flush=True),
             )
-            stop = threading.Event()
-
-            def _stop(_sig: int, _frame: object) -> None:
-                stop.set()
-
-            signal.signal(signal.SIGTERM, _stop)
+            # SimpleQueue.put is reentrant. The supervisor can send SIGTERM twice in a
+            # row, and a nested threading.Event.set would deadlock the tick.
+            stops: SimpleQueue[int] = SimpleQueue()
+            signal.signal(signal.SIGTERM, lambda signum, _frame: stops.put(signum))
             if args.once:
-                worker.tick()
+                worker.tick(once=True)
                 return 0
-            while not stop.is_set():
-                try:
-                    worker.tick()
-                except Exception as exc:
-                    print(
-                        f"orch cloud-dev-worker: tick error: {type(exc).__name__}: {exc}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                stop.wait(args.tick_seconds)
+            machines = health.load_machines(None)
+            with health.Beater(path, health.CLOUD_DEV_WORKER, devices=[orch_host(machines)],
+                               store=health.HealthStore(path, devices=health.known_devices(machines))) as beater:
+                beater.beat_now()
+                while stops.empty():
+                    try:
+                        worker.tick()
+                    except Exception as exc:
+                        print(
+                            f"orch cloud-dev-worker: tick error: {type(exc).__name__}: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    try:
+                        stops.get(timeout=args.tick_seconds)
+                    except Empty:
+                        continue
+                    break
             return 0
     except KeyboardInterrupt:
         return 130
