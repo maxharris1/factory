@@ -146,10 +146,9 @@ class _Filing:
 
 @dataclass(frozen=True)
 class RecoveredFiling:
-    """A followup_filings row without its source issue's own depths, with the ones its ancestry gives."""
+    """The source issue of a PR's followup_filings rows, with the depths its ancestry gives."""
 
     ticket_id: str
-    issue: int
     source_issue: int
     depths: IssueDepths
 
@@ -210,7 +209,7 @@ def read_ancestry(
     followups = splits = 0
     seen = {issue}
     split_from: list[int] = []
-    unresolved: list[tuple[str, int, int, int, int]] = []
+    unresolved: list[tuple[str, int, int, int]] = []
     promoted = False  # a promotion's parent may also be parked: count that edge once
 
     def is_parked(number: int) -> bool:
@@ -222,11 +221,11 @@ def read_ancestry(
     def ancestry(total: IssueDepths) -> IssueAncestry:
         recovered = tuple(
             RecoveredFiling(
-                ticket_id, number, source,
+                ticket_id, source,
                 _CYCLE if total == _CYCLE
                 else IssueDepths(total.followup_depth - below, total.split_depth - splits_below),
             )
-            for ticket_id, number, source, below, splits_below in unresolved
+            for ticket_id, source, below, splits_below in unresolved
         )
         return IssueAncestry(total, tuple(split_from), recovered)
 
@@ -254,7 +253,7 @@ def read_ancestry(
         if parent is None:
             return ancestry(IssueDepths(followups, splits))
         if filing is not None and filing.depths is None:
-            unresolved.append((filing.ticket_id, issue, parent, followups, splits))
+            unresolved.append((filing.ticket_id, parent, followups, splits))
         if parent in seen:
             return ancestry(_CYCLE)
         if filing is not None and (stored := filing.depths) is not None:
@@ -268,28 +267,22 @@ def read_ancestry(
         issue = parent
 
 
-def read_depths(
-    connection: sqlite3.Connection,
-    repo: str,
-    issue: int,
-    read_issue: Callable[[str, int], WrittenIssue],
-    trusted: Collection[str],
-) -> IssueDepths:
-    return read_ancestry(connection, repo, issue, read_issue, trusted).depths
-
-
 def store_recovered_filings(
     connection: sqlite3.Connection, repo: str, recovered: Iterable[RecoveredFiling]
 ) -> None:
+    """Save the depths on each of the PR's rows that lacks them or was stored for the PR's own number."""
     connection.executemany(
         """
         UPDATE followup_filings SET source_issue = ?, followup_depth = ?, split_depth = ?
-        WHERE repo = ? AND ticket_id = ? AND issue_number = ?
-          AND (followup_depth IS NULL OR split_depth IS NULL
-               OR source_issue IS NULL OR CAST(source_issue AS TEXT) = ticket_id)
+        WHERE repo = ? AND ticket_id = ?
+          AND (source_issue IS NULL OR CAST(source_issue AS TEXT) = ticket_id
+               OR (source_issue = ? AND (followup_depth IS NULL OR split_depth IS NULL)))
         """,
         [
-            (row.source_issue, row.depths.followup_depth, row.depths.split_depth, repo.lower(), row.ticket_id, row.issue)
+            (
+                row.source_issue, row.depths.followup_depth, row.depths.split_depth,
+                repo.lower(), row.ticket_id, row.source_issue,
+            )
             for row in recovered
         ],
     )

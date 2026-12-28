@@ -9,14 +9,16 @@ from types import SimpleNamespace
 import pytest
 
 from lib import intake_pause
+from lib.dispatch.followups import Followups
 from lib.dispatch.plan import CYCLE_DEPTH
 from lib.dispatch.schema import ensure_followup_filings
 from lib.dispatch.types import TrackedTicket
+from lib.dispatcher import Dispatcher
 from lib.feeder import ensure_tables
 from lib.feeder_gates import Progress, RefStatus, github_ref
-from lib.followups import followup_issue, followup_parent
+from lib.followups import followup_issue, followup_marker, followup_parent
 from lib.orch_yml import Intake, Project
-from tests.test_dispatcher import handled_outcome, setup
+from tests.test_dispatcher import FakeGrokDelivery, handled_outcome, setup
 from tests.test_feeder import (
     FACTORY_MD,
     GITHUB_ORCH,
@@ -985,6 +987,32 @@ def test_intake_replaces_a_depth_stored_for_the_prs_own_number_and_keeps_it(tmp_
     assert not intake.github.pulls
 
 
+def test_intake_saves_the_depths_for_every_issue_filed_from_the_same_pr(tmp_path: Path) -> None:
+    second, other_parked = 361, 301
+    intake = FeederIntake(
+        tmp_path,
+        {
+            PROMOTED: follows(PARKED, OPERATOR), second: follows(other_parked, OPERATOR),
+            SOURCE: follows(ORIGINAL, OPERATOR),
+        },
+    )
+    intake.legacy_filing(PARKED, PARKED_PR)
+    with intake.queue.connect() as connection:
+        connection.execute("UPDATE followup_filings SET comment_id = 'older'")
+    intake.legacy_filing(other_parked, PARKED_PR)
+    intake.fed_before(SOURCE, PARKED_PR)
+    intake.github.label(PROMOTED, at=100.0)
+
+    assert intake.fed() == 0
+    assert intake.filings() == [(SOURCE, 1, 0)] * 2
+
+    intake.github.bodies[SOURCE] = (OPERATOR, "Updated source body")
+    intake.github.label(second, at=100.0)
+
+    assert intake.fed() == 0
+    assert "follow-up depth 2 " in intake.notices(second)[0]
+
+
 @pytest.mark.parametrize(("author", "parked"), [(OPERATOR, True), ("stranger", False)])
 def test_intake_recovers_a_lost_filing_from_a_trusted_follow_up_marker(
     tmp_path: Path, author: str, parked: bool
@@ -1154,6 +1182,14 @@ def record_fed_pr(flow: Flow, issue: int, pr: str) -> None:
         )
 
 
+def store_depths(flow: Flow, stored: tuple[int | None, int | None, int | None]) -> None:
+    with flow.queue.connect() as connection:
+        connection.execute(
+            "UPDATE followup_filings SET source_issue = ?, followup_depth = ?, split_depth = ? WHERE comment_id = ?",
+            (*stored, VERDICT_ID),
+        )
+
+
 def test_a_drain_recovers_a_legacy_filing_from_the_feeders_pr_row(tmp_path: Path) -> None:
     flow = Flow(tmp_path, parked={SOURCE: None}, bodies={20: follows(ORIGINAL)})
     record_fed_pr(flow, 20, f"9{SOURCE}")
@@ -1174,3 +1210,159 @@ def test_a_drain_stores_the_feeders_issue_for_a_pr_that_names_no_source(tmp_path
     assert tuple(flow.row()) == (20, 1, 0, "commented")
     [(_title, _body, labels)] = flow.actions.issues.values()
     assert labels == (BACKLOG,)
+
+
+def drain_on(intake: FeederIntake) -> Followups:
+    """The dispatcher's follow-up drain on the feeder's database and issues."""
+    actions = DepthActions(intake.github.bodies)
+    actions.read_followup_issue = intake.github.read_followup_issue
+    actions.issues[PARKED] = ("Follow-ups from #41 r4", "", ())
+    dispatcher = Dispatcher(
+        intake.db, intake.queue, trusted_logins={"github": {OPERATOR: {"grok-bot"}}}, review_actions=actions,
+        grok_delivery=FakeGrokDelivery(),
+    )
+    return dispatcher.followups
+
+
+@pytest.mark.parametrize("stored", [None, (PARKED_PR, 0, 0)], ids=["null", "prs-own-number"])
+def test_a_drain_saves_the_depths_of_the_filings_it_walks_through(
+    tmp_path: Path, stored: tuple[int, int, int] | None
+) -> None:
+    first, second, first_pr = PROMOTED, 361, 77
+    intake = FeederIntake(
+        tmp_path,
+        {
+            first: follows(PARKED, OPERATOR), second: follows(PARKED, OPERATOR),
+            SOURCE: follows(ORIGINAL, OPERATOR),
+        },
+    )
+    intake.legacy_filing(PARKED, PARKED_PR)
+    if stored is not None:
+        with intake.queue.connect() as connection:
+            connection.execute(
+                "UPDATE followup_filings SET source_issue = ?, followup_depth = ?, split_depth = ?", stored
+            )
+    intake.fed_before(SOURCE, PARKED_PR)
+    intake.fed_before(first, first_pr)
+    followups = drain_on(intake)
+    ticket = verdict_ticket("REVISE", 4, (FOLLOWUP_A,))
+    ticket = replace(
+        ticket, repo=APP, ticket_id=str(first_pr), pr_number=str(first_pr), source_issue=None,
+        factory=replace(ticket.factory, followup_max_depth=1),
+    )
+    with intake.queue.connect() as connection:
+        followups.record(connection, ticket, ticket.comments[0], 4)
+
+    followups.park(ticket)
+
+    assert intake.filings() == [(SOURCE, 1, 0), (first, 2, 0)]
+
+    intake.github.bodies[SOURCE] = (OPERATOR, "Updated source body")
+    intake.github.label(second, at=100.0)
+
+    assert intake.fed() == 0
+    assert "follow-up depth 2 " in intake.notices(second)[0]
+    assert not intake.github.pulls
+
+
+@pytest.mark.parametrize("stored", [(42, None, None), (42, 0, 0)], ids=["null", "prs-own-number"])
+def test_a_retry_applies_the_limit_to_a_pending_filing_stored_for_the_prs_own_number(
+    tmp_path: Path, stored: tuple[int, int | None, int | None]
+) -> None:
+    flow = Flow(tmp_path, bodies={20: follows(ORIGINAL)})
+    record_fed_pr(flow, 20, "42")
+    ticket = flow.ticket(None)
+    flow.record(ticket)
+    store_depths(flow, stored)
+
+    detail = park_with_done_wake(flow, ticket)
+
+    assert tuple(flow.row()) == (20, 1, 0, "commented")
+    [(_title, _body, labels)] = flow.actions.issues.values()
+    assert labels == (BACKLOG,)
+    assert detail == {"outcome": "merged"}
+
+
+def test_a_retry_after_the_comment_was_added_still_resolves_the_prs_own_number(tmp_path: Path) -> None:
+    flow = Flow(tmp_path, bodies={20: follows(ORIGINAL)})
+    seed_backlog_issue(flow, labels=())
+    record_fed_pr(flow, 20, "42")
+    ticket = flow.ticket(None)
+    flow.record(ticket)
+    store_depths(flow, (42, 0, 0))
+    with flow.queue.connect() as connection:
+        connection.execute(
+            "UPDATE followup_filings SET issue_number = ? WHERE comment_id = ?", (BACKLOG_ISSUE, VERDICT_ID)
+        )
+        connection.execute("UPDATE followup_filings SET followup_depth = 0 WHERE ticket_id = '41'")
+    flow.actions.issue_comments[BACKLOG_ISSUE] = [followup_marker(VERDICT_ID)]
+
+    detail = park_with_done_wake(flow, ticket)
+
+    assert tuple(flow.row()) == (20, 1, 0, "commented")
+    assert (flow.actions.creates, flow.actions.additions) == (0, 0)
+    assert detail == {"outcome": "merged"}
+
+
+@pytest.mark.parametrize(
+    "stored", [(None, None, None), (42, None, None), (42, 0, 0), (20, None, None)],
+    ids=["no-source", "own-number-null", "own-number", "source-null"],
+)
+def test_a_later_round_saves_the_depths_for_the_prs_earlier_filings(
+    tmp_path: Path, stored: tuple[int | None, int | None, int | None]
+) -> None:
+    flow = Flow(tmp_path, limit=None, bodies={20: follows(ORIGINAL)})
+    record_fed_pr(flow, 20, "42")
+    flow.record(flow.ticket(None))
+    flow.dispatcher.followups.park(flow.ticket(None))
+    store_depths(flow, stored)
+
+    flow.limit = 1
+    later = flow.ticket(None, later=True)
+    flow.record(later, 5)
+    flow.dispatcher.followups.park(later)
+
+    assert tuple(flow.row()) == (20, 1, 0, "commented")
+    assert tuple(flow.row(LATER_ID)) == (20, 1, 0, "commented")
+
+
+def test_a_later_round_leaves_an_earlier_filing_from_another_source_alone(tmp_path: Path) -> None:
+    flow = Flow(tmp_path, limit=None, **FOLLOWUP_SOURCE)
+    flow.record(flow.ticket(f"#{ORIGINAL}"))
+    flow.dispatcher.followups.park(flow.ticket(f"#{ORIGINAL}"))
+
+    flow.limit = 1
+    later = flow.ticket(later=True)
+    flow.record(later, 5)
+    flow.dispatcher.followups.park(later)
+
+    assert tuple(flow.row()) == (ORIGINAL, None, None, "commented")
+    assert tuple(flow.row(LATER_ID)) == (SOURCE, 1, 0, "commented")
+
+
+def test_a_recovered_filing_without_the_backlog_label_does_not_hide_an_older_backlog_issue(tmp_path: Path) -> None:
+    legacy = 345
+    flow = Flow(tmp_path, parked={legacy: 20}, bodies={SOURCE: follows(legacy), 20: follows(ORIGINAL)})
+    flow.actions.issues[legacy] = ("Follow-ups from #9345 r4", "", ())
+    seed_backlog_issue(flow)
+
+    flow.record(flow.ticket())
+    flow.dispatcher.followups.park(flow.ticket())
+
+    assert tuple(flow.row("old")) == (20, 1, 0, "commented")
+    assert flow.actions.creates == 0
+    assert list(flow.actions.issue_comments) == [BACKLOG_ISSUE]
+
+
+def test_a_retry_keeps_the_depths_stored_for_a_pr_the_feeder_does_not_know(tmp_path: Path) -> None:
+    flow = Flow(tmp_path)
+    ticket = flow.ticket(None)
+    flow.record(ticket)
+    store_depths(flow, (42, 0, 0))
+
+    detail = park_with_done_wake(flow, ticket)
+
+    assert tuple(flow.row()) == (42, 0, 0, "commented")
+    assert flow.actions.reads == []
+    [(number, (_title, _body, labels))] = flow.actions.issues.items()
+    assert (labels, detail["followup_issue"]) == ((), number)

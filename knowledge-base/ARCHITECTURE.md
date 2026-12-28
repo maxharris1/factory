@@ -118,11 +118,13 @@ promotion from before the `Follow-up of` line counts by its `parked on #N` text 
 a parked follow-up issue. The walk ends at a filing row with stored depths and adds them. A
 cycle stores 1,000,000 for both depths. Depths stored for a source issue are never
 recomputed, so a retry or a later round on the same PR keeps them after the source issue
-is edited. If an issue read
+is edited. Depths stored for the PR's own number are replaced once the source issue is
+known. The drain and the feeder also save the depths they find for the other rows of the
+same PR and for each PR whose rows they walk through, where those lack them. If an issue read
 fails, no depth is stored, and the filing and the PR's done wake wait for a later poll.
 With the key unset, no issue is read for depth and none is stored. When the stored
 follow-up depth is at the limit or over it, the drain adds the findings to the
-repository's newest over-limit issue if that issue is open, still has the backlog label,
+repository's newest over-limit issue filed under the backlog label if it is open, still has that label,
 lacks the intake label and is not the PR's own source issue. Otherwise it files a new
 issue under `follow_up.backlog_label`. A retry that never posted its comment chooses the
 issue again. A cycle is over every limit. The done wake for that verdict names no issue,
