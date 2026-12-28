@@ -249,11 +249,11 @@ def test_a_follow_up_filed_from_a_part_keeps_the_split_count_once_promoted(tmp_p
     assert_held(flow, "already at split depth 1")
 
 
-def file_from(flow: DepthFlow, pr: str, source: int) -> None:
+def file_from(flow: DepthFlow, pr: str, source: int, limit: int = 1) -> None:
     ticket = verdict_ticket("REVISE", 4, (FOLLOWUP_A,), verdict_id=f"verdict-{pr}")
     ticket = replace(
         ticket, ticket_id=pr, pr_number=pr, source_issue=f"#{source}",
-        factory=replace(ticket.factory, followup_max_depth=1),
+        factory=replace(ticket.factory, followup_max_depth=limit),
     )
     with flow.queue.connect() as connection:
         flow.dispatcher.followups.record(connection, ticket, ticket.comments[0], 4)
@@ -377,3 +377,122 @@ def test_a_blocking_finding_on_a_capped_mixed_chain_still_queues_the_fix(tmp_pat
     [(_title, body, labels)] = actions.issues.values()
     assert labels == (BACKLOG,)
     assert "[blocking]" not in body
+
+
+def cycle_through_a_stored_parent(tmp_path: Path, bodies: Bodies) -> DepthFlow:
+    """PR 381's finding joins the backlog issue its own source, #380, was split from."""
+    flow = DepthFlow(tmp_path, 4, issues={60: follows(ORIGINAL), 380: splits(300), **bodies})
+    flow.actions.open_issue_labels = lambda _ticket, _number: (BACKLOG,)
+    file_from(flow, "61", 60)
+    file_from(flow, "381", 380)
+    assert list(flow.actions.issues) == [300]
+    flow.actions.issues.clear()
+    return flow
+
+
+REACHED_TWICE = [
+    pytest.param({ISSUE: both(follows(380), splits(300))}, id="backlog-issue-first"),
+    pytest.param({ISSUE: both(follows(300), splits(380))}, id="its-part-first"),
+    pytest.param({ISSUE: both(follows(370), splits(300)), 370: follows(380)}, id="through-a-longer-path"),
+]
+
+
+@pytest.mark.parametrize("bodies", REACHED_TWICE)
+def test_a_cycle_through_a_stored_parent_files_no_part(tmp_path: Path, bodies: Bodies) -> None:
+    flow = cycle_through_a_stored_parent(tmp_path, bodies)
+
+    assert flow.split() == "waiting-max-size"
+    flow.poll()
+
+    assert_held(flow, "cycle")
+
+
+@pytest.mark.parametrize("bodies", REACHED_TWICE)
+def test_a_cycle_through_a_stored_parent_leaves_no_promotable_follow_up(tmp_path: Path, bodies: Bodies) -> None:
+    flow = cycle_through_a_stored_parent(tmp_path, bodies)
+    flow.actions.open_issue_labels = lambda _ticket, _number: None
+
+    file_from(flow, "500", ISSUE, limit=5)
+
+    [(_title, _body, labels)] = flow.actions.issues.values()
+    assert labels == (BACKLOG,)
+
+
+def test_a_cycle_through_two_stored_parents_files_no_part(tmp_path: Path) -> None:
+    flow = DepthFlow(
+        tmp_path, 9,
+        issues={
+            ISSUE: both(splits(70), follows(80)), 70: both(splits(30), follows(40)),
+            80: both(splits(50), follows(60)), 50: splits(40), 60: splits(30),
+        },
+    )
+    record_parked(flow, 30, 50, (0, 1))
+    record_parked(flow, 40, 60, (0, 1))
+
+    assert flow.split() == "waiting-max-size"
+
+    assert_held(flow, "cycle")
+
+
+@pytest.mark.parametrize("limit", [2, 3])
+def test_a_stored_parent_reached_twice_without_a_cycle_keeps_its_count(tmp_path: Path, limit: int) -> None:
+    flow = DepthFlow(tmp_path, limit, issues={ISSUE: both(follows(380), splits(300)), 380: splits(ORIGINAL)})
+    record_parked(flow, 300, 380, (0, 1))
+
+    flow.split()
+
+    if limit == 2:
+        assert_held(flow, "already at split depth 2")
+    else:
+        assert_split(flow)
+
+
+LONG = range(ISSUE, ISSUE - 600, -1)
+
+
+def long_chain(tmp_path: Path, limit: int, last: int) -> DepthFlow:
+    parents = {number: number - 1 for number in LONG} | {LONG[-1]: last}
+    return DepthFlow(
+        tmp_path, limit, lineage=tuple((number, parents[number]) for number in LONG[::2]),
+        issues={number: follows(parents[number]) for number in LONG[1::2]},
+    )
+
+
+def test_a_long_cycle_holds_the_plan_once(tmp_path: Path) -> None:
+    flow = long_chain(tmp_path, 301, last=ISSUE)
+
+    assert flow.split() == "waiting-max-size"
+    flow.poll()
+
+    assert_held(flow, "cycle")
+
+
+@pytest.mark.parametrize("limit", [300, 301])
+def test_a_long_mixed_chain_counts_every_split(tmp_path: Path, limit: int) -> None:
+    flow = long_chain(tmp_path, limit, last=ORIGINAL)
+
+    flow.split()
+
+    if limit == 300:
+        assert_held(flow, "already at split depth 300")
+    else:
+        assert_split(flow)
+
+
+def test_a_long_split_chain_files_its_follow_up_once(tmp_path: Path) -> None:
+    flow = Flow(tmp_path, limit=1, lineage={number: number + 1 for number in range(SOURCE, SOURCE + 600)})
+
+    assert flow.file() == (0, 600)
+
+    flow.dispatcher.followups.park(flow.ticket())
+    assert flow.actions.creates == 1
+
+
+def test_a_cycle_files_a_backlog_issue_though_another_parent_cannot_be_read(tmp_path: Path) -> None:
+    flow = DepthFlow(tmp_path, 1, issues={ISSUE: both(splits(ORIGINAL), follows(30)), 30: splits(ISSUE)})
+    fail_reads_of(flow, ORIGINAL)
+
+    file_from(flow, "500", ISSUE, limit=5)
+
+    [(_title, _body, labels)] = flow.actions.issues.values()
+    assert labels == (BACKLOG,)

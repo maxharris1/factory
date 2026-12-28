@@ -92,9 +92,9 @@ With `split.max_depth` above 0, a ticket's split depth counts these records, and
 login's `Split from` line where an issue has none. The count uses the same walk as
 follow-up depth below, so it goes on through a follow-up to the splits above it, and a
 split does not reset the follow-up count either
-([mixed chains](../tests/test_depth_chains.py)). The split check stops reading once a path
-has reached the limit, and an ancestor it cannot read delays the plan only while no path
-has. A ticket at the limit, or in a cycle,
+([mixed chains](../tests/test_depth_chains.py)). The split check stops reading at a path
+that has reached the limit, and an ancestor it cannot read delays the plan only while no path
+has and no cycle is found. A ticket at the limit, or in a cycle,
 files no children. Its PR stays open and waits for a decision. Before a pending split is
 parked, any part it already filed gets its lineage row, so its conflicts still hold
 ([depth tests](../tests/test_split_depth.py)).
@@ -129,13 +129,15 @@ promotion from before the `Follow-up of` line counts by its `parked on #N` text 
 a parked follow-up issue. An issue can have several parents: findings from several PRs can
 share one backlog issue, and a body can have both lines. The walk takes every parent, and
 each depth is the highest count of its kind on any one path. A path ends at a filing row
-with stored depths and adds them. A
-cycle stores 1,000,000 for both depths. Depths stored for a source issue are never
-recomputed, so a retry or a later round on the same PR keeps them after the source issue
+with stored depths and adds them. That row's source issue still counts as a parent when the
+walk looks for a cycle, if another path reaches it. A
+cycle stores 1,000,000 for both depths, even if another ancestor cannot be read.
+Depths stored for a source issue are never recomputed, so a retry or a later round on the same PR keeps them after the source issue
 is edited. Depths stored for the PR's own number are replaced once the source issue is
 known. The drain and the feeder also save the depths they find for the other rows of the
 same PR and for each PR whose rows they walk through, where those lack them. If an issue read
-fails, no depth is stored, and the filing and the PR's done wake wait for a later poll.
+fails and no cycle is found, no depth is stored, and the filing and the PR's done wake wait
+for a later poll.
 With the key unset, no issue is read for follow-up depth and no depth is stored. When the stored
 follow-up depth is at the limit or over it, the drain adds the findings to the
 repository's newest over-limit issue filed under the backlog label if it is open, still has that label,

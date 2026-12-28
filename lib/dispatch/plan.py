@@ -7,7 +7,9 @@ import re
 import sqlite3
 import sys
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, replace
+from graphlib import CycleError, TopologicalSorter
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from lib.dispatch.bookkeeping import LockLedger, locked_write
@@ -246,74 +248,84 @@ def read_ancestry(
     trusted: Collection[str],
     split_cap: int | None = None,
 ) -> IssueAncestry:
-    """Walk every parent of issue. Each depth is the most edges of its kind on any one path up.
+    """Count over every parent of issue. Each depth is the most edges of its kind on any one path up.
 
-    With split_cap, the walk stops once a path has that many splits, and a failed read is raised
-    only if no path does. The depths are then lower bounds, so recovered is empty.
+    With split_cap, the walk stops at a path with that many splits, and the depths are then
+    lower bounds. A failed read is raised unless a cycle or the cap is proven without it.
     """
     enough = CYCLE_DEPTH if split_cap is None else min(split_cap, CYCLE_DEPTH)
-    known: dict[int, IssueDepths] = {}
-    path: set[int] = set()
-    parked: set[int] = set()
-    split_only: dict[int, int] = {}
-    recovered: list[RecoveredFiling] = []
+    edges: dict[int, tuple[_Edge, ...]] = {}
     unread: list[Exception] = []
-
-    def parent_depths(edge: _Edge, splits: int) -> IssueDepths:
-        if edge.parent is None or splits >= enough:
-            return IssueDepths(0, 0)
-        if edge.parent in path:
-            return _CYCLE
-        if edge.filing is not None and edge.filing.depths is not None:
-            return edge.filing.depths
-        depths = walk(edge.parent, splits)
-        if edge.filing is not None:
-            recovered.append(RecoveredFiling(edge.filing.ticket_id, edge.parent, depths))
-        return depths
-
-    def walk(number: int, splits_below: int) -> IssueDepths:
-        if number in known:
-            return known[number]
+    stack = [(issue, 0)]
+    while stack:
+        number, splits = stack.pop()
+        if number in edges:
+            continue
         try:
-            edges = _parent_edges(connection, repo, number, read_issue, trusted)
+            edges[number] = _parent_edges(connection, repo, number, read_issue, trusted)
         except Exception as error:
-            if split_cap is None:
-                raise
             unread.append(error)
-            edges = ()
-        if any(edge.kind == "parked" for edge in edges):
-            parked.add(number)
-        if len(edges) == 1 and edges[0].kind == "split" and edges[0].parent is not None:
-            split_only[number] = edges[0].parent
-        path.add(number)
-        total = IssueDepths(0, 0)
-        for edge in edges:
-            split = int(edge.kind == "split")
-            above = parent_depths(edge, splits_below + split)
-            if above.followup_depth >= CYCLE_DEPTH:
-                total = _CYCLE
-                break
-            # a promotion's parent may also be parked: count that edge once
-            followup = int(edge.kind == "parked" or (edge.kind == "follows" and edge.parent not in parked))
-            total = IssueDepths(
-                max(total.followup_depth, above.followup_depth + followup),
-                max(total.split_depth, above.split_depth + split),
-            )
-            if splits_below + total.split_depth >= enough:
-                break
-        path.remove(number)
-        known[number] = total
-        return total
+            edges[number] = ()
+        for edge in reversed(edges[number]):
+            stored = edge.filing.depths if edge.filing is not None else None
+            above = splits + (edge.kind == "split")
+            proven = above + (stored.split_depth if stored is not None else 0)
+            if split_cap is not None and proven >= enough:
+                return IssueAncestry(IssueDepths(0, proven), (), ())
+            if edge.parent is not None and stored is None:
+                stack.append((edge.parent, above))
 
-    depths = walk(issue, 0)
-    if unread and depths.split_depth < enough:
+    depths = _count_depths(edges)
+    if unread and depths[issue].split_depth < enough:
         raise unread[0]
     split_from: list[int] = []
     number = issue
-    while (parent := split_only.get(number)) is not None and parent != issue and parent not in split_from:
+    while len(edges[number]) == 1 and edges[number][0].kind == "split":
+        parent = edges[number][0].parent
+        if parent is None or parent == issue or parent in split_from:
+            break
         split_from.append(parent)
         number = parent
-    return IssueAncestry(depths, tuple(split_from), tuple(recovered) if split_cap is None else ())
+    recovered = tuple(
+        RecoveredFiling(edge.filing.ticket_id, edge.parent, depths[edge.parent])
+        for above in edges.values()
+        for edge in above
+        if edge.filing is not None and edge.filing.depths is None and edge.parent is not None
+    )
+    return IssueAncestry(depths[issue], tuple(split_from), () if unread else recovered)
+
+
+def _count_depths(edges: Mapping[int, tuple[_Edge, ...]]) -> dict[int, IssueDepths]:
+    """The depths of each issue in edges, _CYCLE for one whose ancestry has a cycle."""
+    order = TopologicalSorter(
+        {number: [edge.parent for edge in above if edge.parent is not None] for number, above in edges.items()}
+    )
+    with suppress(CycleError):  # the sorter still yields every issue that reaches no cycle
+        order.prepare()
+    depths = dict.fromkeys(edges, _CYCLE)
+    while ready := order.get_ready():
+        for number in ready:
+            if number in edges:
+                depths[number] = _most_edges(edges, depths, number)
+        order.done(*ready)
+    return depths
+
+
+def _most_edges(
+    edges: Mapping[int, tuple[_Edge, ...]], depths: Mapping[int, IssueDepths], number: int
+) -> IssueDepths:
+    followups = splits = 0
+    for edge in edges[number]:
+        above, promoted = IssueDepths(0, 0), False
+        if edge.filing is not None and edge.filing.depths is not None:
+            above = edge.filing.depths
+        elif edge.parent is not None:
+            above = depths[edge.parent]
+            # a promotion's parent may also be parked: count that edge once
+            promoted = edge.kind == "follows" and any(up.kind == "parked" for up in edges[edge.parent])
+        followups = max(followups, above.followup_depth + (edge.kind != "split" and not promoted))
+        splits = max(splits, above.split_depth + (edge.kind == "split"))
+    return IssueDepths(min(followups, CYCLE_DEPTH), min(splits, CYCLE_DEPTH))
 
 
 def store_recovered_filings(
