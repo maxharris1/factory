@@ -3,18 +3,35 @@ from __future__ import annotations
 import subprocess
 import sys
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 
 from lib.config_overlay import overlay_keys, overlay_path
 from lib.dispatcher import TicketRef
-from lib.intake_live import LINEAR_ASSIGNED_INTAKE_QUERY, LINEAR_INTAKE_QUERY, LinearIntakeClient
-from lib.orch_yml import load_orch_yml
+from lib.feeder.gates import assignee_allowed
+from lib.intake_live import (
+    LINEAR_ASSIGNED_INTAKE_QUERY,
+    LINEAR_INTAKE_QUERY,
+    GitHubIntakeClient,
+    LinearIntakeClient,
+)
+from lib.orch_yml import Intake, Project, load_orch_yml
 from tests.test_config_overlay import ROOT, overlay_on, shipped  # noqa: F401
-from tests.test_feeder import LINEAR_FACTORY_MD, FakeLinear, linear_issue, make_feeder, rows
+from tests.test_feeder import (
+    GITHUB_ORCH,
+    LINEAR_FACTORY_MD,
+    FakeLinear,
+    issue,
+    linear_issue,
+    make_feeder,
+    rows,
+)
 from tests.test_feeder_template import flags, wakes
-from tests.test_intake_live import FakeLinearSource, PagedLinearSource, linear_node
+from tests.test_github_actions import RecordedGh
+from tests.test_intake_live import FakeLinearSource, PagedLinearSource, events, linear_node, ok
 
 OURS = "11111111-1111-4111-8111-111111111111"
 ALSO_OURS = "22222222-2222-4222-8222-222222222222"
@@ -294,3 +311,196 @@ def test_the_intake_reads_each_issues_project_and_assignee() -> None:
     assert [(item.key, item.linear_project, item.assignee) for item in found] == [
         ("AUT-7", "proj-1", OURS), ("AUT-8", "proj-1", None),
     ]
+
+
+SHARED = TWO_PROJECTS.replace("poll_seconds: 60", "poll_seconds: 60\nfactory_owner: alice").replace(
+    "    factory_ref: dev\n", "    factory_ref: dev\n    shared_repo: true\n"
+)
+BOTH = f"      linear_assignees:\n        proj-1: [{OURS}]\n        proj-2: [{ALSO_OURS}]\n"
+SHARED_GITHUB = GITHUB_ORCH.replace("poll_seconds: 60", "poll_seconds: 60\nfactory_owner: alice").replace(
+    "    factory_ref: main\n", "    factory_ref: main\n    shared_repo: true\n"
+)
+LOGINS = "      github_assignees: [Alice, alice-too]\n"
+
+
+def read(tmp_path: Path, text: str):
+    path = tmp_path / "orch.yml"
+    path.write_text(text, encoding="utf-8")
+    return load_orch_yml(path, allow_placeholders=True)
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        (SHARED.replace("{assignees}", ""),
+         "projects[0] has shared_repo: true; set intake.linear_assignees for proj-1, proj-2"),
+        (SHARED.replace("{assignees}", ALLOWLIST),
+         "projects[0] has shared_repo: true; set intake.linear_assignees for proj-2"),
+        (SHARED.split("    intake:\n")[0],
+         "projects[0] has shared_repo: true; set intake.linear_assignees for proj-1, proj-2"),
+        (SHARED_GITHUB, "projects[0] has shared_repo: true; set intake.github_assignees"),
+    ],
+    ids=["no-map", "one-project-missing", "no-intake", "github"],
+)
+def test_a_shared_repo_names_whose_tickets_it_takes(tmp_path: Path, text: str, message: str) -> None:
+    config, findings = read(tmp_path, text)
+
+    assert config is None
+    assert errors(findings) == [message]
+
+
+def test_a_shared_repo_with_every_assignee_setting_loads(tmp_path: Path) -> None:
+    config, findings = read(tmp_path, SHARED.replace("{assignees}", BOTH))
+    assert errors(findings) == [] and config is not None
+
+    config, findings = read(tmp_path, SHARED_GITHUB + LOGINS)
+    assert errors(findings) == [] and config is not None
+    assert config.projects[0].github_takers == {"alice", "alice-too"}
+
+    config, findings = read(tmp_path, SHARED_GITHUB.split("    intake:\n")[0])
+    assert errors(findings) == [] and config is not None
+
+
+@pytest.mark.parametrize("value", ["[]", "alice", "[7]", "['a b']", "{alice: 1}", "[REPLACE_WITH_YOUR_GITHUB_LOGIN]"])
+def test_bad_github_assignees_are_a_config_error(tmp_path: Path, value: str) -> None:
+    config, findings = read(tmp_path, GITHUB_ORCH + f"      github_assignees: {value}\n")
+
+    assert config is None
+    assert errors(findings) == [
+        "projects[0].intake.github_assignees must be a non-empty list of GitHub logins"
+    ]
+
+
+def test_a_linear_project_cannot_set_github_assignees(tmp_path: Path) -> None:
+    config, findings = load(tmp_path, LOGINS)
+
+    assert config is None
+    assert any("github_assignees is for GitHub projects" in item for item in errors(findings))
+
+
+def test_a_shared_linear_repo_takes_nobody_it_does_not_name() -> None:
+    project = Project(
+        "acme/linear-app", linear_project_ids=frozenset({"proj-1", "proj-2"}), shared_repo=True,
+        intake=Intake(linear_state="Todo", linear_assignees={"proj-1": frozenset({OURS})}),
+    )
+
+    def taken(where: Project, project_id: str | None, assignee: str | None) -> bool:
+        return assignee_allowed(where, in_project("AUT-7", project_id, assignee))
+
+    assert taken(project, "proj-1", OURS)
+    assert not taken(project, "proj-1", THEIRS)
+    assert not taken(project, "proj-1", None)
+    assert not taken(project, "proj-2", OURS)
+    assert not taken(project, None, OURS)
+    bare = replace(project, intake=Intake(linear_state="Todo"))
+    assert not taken(bare, "proj-1", OURS)
+    assert taken(replace(bare, shared_repo=False), "proj-1", None)
+
+
+@pytest.mark.parametrize(
+    ("assignees", "taken"),
+    [
+        (("ALICE",), True), ((), False), (("bob",), False),
+        (("alice", "bob"), False), (("bob", "alice"), False), (("alice", "alice-too"), False),
+    ],
+)
+def test_a_github_issue_counts_with_one_assignee_only(assignees: tuple[str, ...], taken: bool) -> None:
+    intake = Intake(label="factory:ready", github_assignees=frozenset({"alice", "alice-too"}))
+    alone = Project("owner/app", intake=intake)
+    ticket = replace(issue(7), assignees=assignees)
+
+    assert assignee_allowed(alone, ticket) is taken
+    assert assignee_allowed(replace(alone, shared_repo=True), ticket) is taken
+    unset = Project("owner/app", intake=Intake(label="factory:ready"))
+    assert assignee_allowed(unset, ticket)
+    assert not assignee_allowed(replace(unset, shared_repo=True), ticket)
+
+
+def github_feeder(tmp_path: Path, *issues, orch: str = SHARED_GITHUB + LOGINS):
+    feeder, _, github, _ = make_feeder(tmp_path, orch=orch)
+    github.issues["owner/app"] = list(issues)
+    lines: list[str] = []
+    feeder.log = lines.append
+    return feeder, lines
+
+
+def test_a_shared_github_repo_feeds_only_its_own_persons_issues(tmp_path: Path) -> None:
+    feeder, lines = github_feeder(
+        tmp_path,
+        replace(issue(5), assignees=("bob",)), issue(6),
+        replace(issue(7), assignees=("Alice",)),
+        replace(issue(8), assignees=("bob", "alice")), replace(issue(9), assignees=("bob", "carol")),
+    )
+
+    seen = [name for _ in range(3) for name in fed(feeder.feed_once())]
+
+    assert len(seen) == 1
+    assert set(rows(tmp_path / "orch.db")) == {"7"}
+    assert [line for line in lines if "assignees" in line] == [
+        "feeder: owner/app#8 skipped: it has 2 assignees; leave one, so one Factory takes it"
+    ]
+
+
+def test_a_shared_linear_repo_does_not_query_an_unnamed_project(tmp_path: Path) -> None:
+    feeder, _, linear = feeder_for(tmp_path, orch=SHARED.replace("{assignees}", BOTH))
+    (project,) = feeder.config.projects
+    partly = replace(project, intake=replace(project.intake, linear_assignees={"proj-1": frozenset({OURS})}))
+    feeder.config = replace(feeder.config, projects=(partly,))
+    feeder.feed_once()
+    assert linear.queries == [(frozenset({"proj-1"}), "In Progress")]
+
+    linear.queries.clear()
+    nobody = replace(project, intake=replace(project.intake, linear_assignees={}))
+    feeder.config = replace(feeder.config, projects=(nobody,))
+    feeder.feed_once()
+    assert linear.queries == []
+
+
+@pytest.mark.parametrize("label", ["factory:ready", "factory:idea"])
+def test_a_foreign_github_issue_costs_no_events_read(label: str, tmp_path: Path) -> None:
+    listed = ("--paginate", f"repos/owner/app/issues?state=open&labels={quote(label, safe='')}&per_page=100")
+    gh = RecordedGh()
+
+    def item(number: int, *logins: str) -> dict:
+        return {
+            "number": number, "title": "T", "body": "", "labels": [{"name": label}],
+            "created_at": "2026-11-12T20:00:00Z", "updated_at": "2026-11-12T20:00:00Z",
+            "assignees": [{"login": login} for login in logins],
+        }
+
+    gh.route(listed, ok([item(1, "bob"), item(2), item(3, "alice"), item(4, "alice", "bob")]))
+    gh.route(events(3), ok([
+        {"event": "labeled", "label": {"name": label}, "actor": {"login": "maxharris1"}},
+    ]))
+    config, _ = read(tmp_path, SHARED_GITHUB + LOGINS)
+
+    found = GitHubIntakeClient(gh).github_intake(
+        "owner/app", label, partial(assignee_allowed, config.projects[0])
+    )
+
+    assert [(entry.key, entry.assignees, entry.applied_by) for entry in found] == [
+        ("1", ("bob",), None), ("2", (), None), ("3", ("alice",), "maxharris1"),
+        ("4", ("alice", "bob"), None),
+    ]
+    assert [call for call in gh.calls if "/events" in " ".join(call)] == [
+        call for call in gh.calls if "/3/events" in " ".join(call)
+    ]
+
+
+def test_natural_intake_leaves_other_peoples_issues(tmp_path: Path) -> None:
+    orch = SHARED_GITHUB + "      natural_label: factory:idea\n" + LOGINS
+    feeder, _ = github_feeder(
+        tmp_path,
+        replace(issue(5, labels=("factory:idea",)), assignees=("bob",)),
+        replace(issue(7, labels=("factory:idea",)), assignees=("alice",)),
+        orch=orch,
+    )
+    listed = feeder.github.github_intake
+    feeder.github.github_intake = lambda repo, label, takes=None: [
+        entry for entry in listed(repo, label, takes) if label in entry.labels
+    ]
+    feeder.feed_once()
+
+    with feeder.queue.connect() as connection:
+        keys = [row[0] for row in connection.execute("SELECT dedupe_key FROM jobs WHERE action = 'intake-clarify'")]
+    assert keys == ["intake-clarify:owner/app:7"]

@@ -2458,10 +2458,10 @@ def test_linear_rate_limit_uses_retry_after_backoff(
         "expected_complexity_per_hour",
     ),
     [
-        (5, 1, 2, 360, 169_140),
-        (25, 5, 10, 903, 592_137),
-        (100, 20, 40, 1_027, 609_173),
-        (500, 20, 460, 909, 596_811),
+        (5, 1, 2, 360, 169_500),
+        (25, 5, 10, 903, 593_583),
+        (100, 20, 40, 1_027, 610_627),
+        (500, 20, 460, 909, 598_269),
     ],
 )
 def test_linear_poll_hour_stays_within_shared_budget(

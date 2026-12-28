@@ -4,10 +4,14 @@ Each poll, before discovery, the feeder reads every project whose orch.yml
 entry has an `intake` section and finds its eligible tickets:
 
 * a GitHub project (factory.md `tickets: github`): an open issue carrying
-  the project's intake label, applied by a trusted login;
+  the project's intake label, applied by a trusted login and, when
+  `github_assignees` is set, assigned to one of those logins and nobody else;
 * a Linear project: an issue in the project's intake workflow state, moved
   there by a trusted Linear user and, when `linear_assignees` lists its
   Linear project, assigned to one of the users listed for it.
+
+On a `shared_repo: true` project both lists are required, and a Linear project
+missing from `linear_assignees` is not read at all.
 
 The signal (label or state) and the trusted appliers are per-project
 config (lib/orch_yml.py Intake). Nothing here names a project, a label or a

@@ -498,7 +498,8 @@ class IntakeIssue:
     # Linear blocks relations naming this issue: (blocker identifier, state type).
     blocked_by: tuple[tuple[str, str | None], ...] = ()
     linear_project: str | None = None
-    assignee: str | None = None
+    assignee: str | None = None  # the Linear assignee's user id
+    assignees: tuple[str, ...] = ()  # GitHub logins
 
     @property
     def urgent(self) -> bool:
