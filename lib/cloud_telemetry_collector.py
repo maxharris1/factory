@@ -103,6 +103,7 @@ _HOOK_END_KEYS = ("exit_code", "status", "failure_type")
 _HOOK_FILES_MAX = 100
 
 CURSOR_STATE_CAP = 256
+CURSOR_CHILD_CAP = 32
 _CURSOR_USAGE_KEYS = ("inputTokens", "cacheWriteTokens", "cacheReadTokens", "cacheCreationInputTokens",
                       "cacheReadInputTokens", "outputTokens")
 _SHELL_CALL, _EDIT_CALL, _TASK_CALL, _MCP_CALL = "shellToolCall", "editToolCall", "taskToolCall", "mcpToolCall"
@@ -157,6 +158,7 @@ class CollectorState:
     cursor: dict[str, Any] = field(default_factory=dict)
     hooks_seen: bool = False
     transcript_hint: str | None = None
+    main_conversation: str | None = None
 
 
 def _escaped_char(char: str) -> str:
@@ -471,12 +473,24 @@ class CursorNormalizer:
     Both sources can report one call or message. The first report is emitted and the other is paired with it.
     Cursor documents no call id for `subagentStop` and `afterShellExecution`. Such a report is held until only one
     call of its group (a subagent type or a shell command) can have made it.
+    Each subagent has a session of its own: only reports of the same session are paired, and its events name it.
     `state` is plain JSON, changed in place: feeding a record twice counts it twice."""
 
     def __init__(self, state: dict[str, Any], redact: Callable[[str], str], *, counters_only: bool = False) -> None:
-        self._state = state
+        self._main = state
         self._counters_only = counters_only
         self._clean: Callable[[str], str] = lambda text: _clip(redact(text))
+        self._enter(None)
+
+    def _enter(self, child: str | None) -> None:
+        """Switches to the state of a subagent's session, or of the main one."""
+        self._child, state = child, self._main
+        if child is not None:
+            children = self._main.setdefault("children", {})
+            state = children[child] = children.pop(child, {})  # The one used last is the last to be dropped.
+            while len(children) > CURSOR_CHILD_CAP:
+                del children[next(iter(children))]
+        self._state = state
         self._unpaired: list[list[str]] = state.setdefault("unpaired", [])
         self._open: dict[str, dict[str, Any]] = state.setdefault("open", {})
         self._aliases: dict[str, str] = state.setdefault("aliases", {})
@@ -485,9 +499,31 @@ class CursorNormalizer:
         # Calls that their postToolUse ended before the report without an id came.
         self._owed: list[dict[str, Any]] = state.setdefault("owed", [])
 
-    def normalize_hook(self, record: object) -> list[dict[str, Any]]:
+    def _tagged(self, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return events if self._child is None else [event | {"parent_tool_use_id": self._child} for event in events]
+
+    def _session_of(self, record: dict[str, Any], child: str | None) -> str | None:
+        """The session of the call that a hook names by an id, or else `child`."""
+        if record.get("event") == "preToolUse":
+            return child
+        idents = {_string(record, "tool_use_id"), _string(record, "tool_call_id")} - {""}
+        subagent_id = _string(record, "subagent_id")
+        children = self._main.get("children", {})
+        for session in dict.fromkeys((child, None, *children)):
+            state = self._main if session is None else children.get(session, {})
+            calls = [*state.get("open", {}).values(), *state.get("owed", [])]
+            if (any(ident in state.get(kept, ()) for ident in idents for kept in ("open", "aliases", "closed"))
+                    or subagent_id and any(call.get("subagent_id") == subagent_id for call in calls)):
+                return session
+        return child
+
+    def normalize_hook(self, record: object, *, parent_tool_use_id: str | None = None) -> list[dict[str, Any]]:
         if not isinstance(record, dict) or record.get("dropped"):
             return []
+        self._enter(self._session_of(record, parent_tool_use_id))
+        return self._tagged(self._hook_events(record))
+
+    def _hook_events(self, record: dict[str, Any]) -> list[dict[str, Any]]:
         event = record.get("event")
         if event == "preToolUse":
             return self._hook_started(record)
@@ -516,6 +552,7 @@ class CursorNormalizer:
         roles = (record.get("type"), record.get("role"), message.get("role"))
         if "assistant" not in roles or "user" in roles:
             return []
+        self._enter(parent_tool_use_id)
         content = message.get("content")
         blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
         blocks = blocks if isinstance(blocks, list) else []
@@ -546,10 +583,10 @@ class CursorNormalizer:
             elif not named and not text_id:
                 # Only the next record shows that this one was a whole message.
                 self._state["uncounted"], said = said, []
-        events = [*counted, *thoughts, *said, *started]
-        if parent_tool_use_id is not None:
-            events = [event | {"parent_tool_use_id": parent_tool_use_id} for event in events]
-        return events
+        return self._tagged([*counted, *thoughts, *said, *started])
+
+    def _hook_message(self, number: int) -> str:
+        return f"hook-{number}" if self._child is None else f"hook-{self._child}-{number}"
 
     def _prose(self, text: str, text_id: str = "") -> tuple[str, str]:
         """What is emitted of a cleaned text, and the id it pairs by."""
@@ -576,7 +613,7 @@ class CursorNormalizer:
         if not text_id:
             return []
         _, _, textless = self._state.get("textless", ("", "", ""))
-        ident = self._state.get("placeholder") or textless or f"hook-{self._state.get('responses', 0) + 1}"
+        ident = self._state.get("placeholder") or textless or self._hook_message(self._state.get("responses", 0) + 1)
         other = self._pair("hook", "text", text_id, ident)
         self._state["message_id"] = other or ident
         if other is not None:
@@ -655,7 +692,8 @@ class CursorNormalizer:
         block = {"type": "tool_use", "id": ident, "name": "Task", "input": args | {"run_in_background": False}}
         if "message_id" not in self._state:
             # The first message to be reported takes this id over, so the two count as one turn.
-            self._state |= {"message_id": "hook-1", "placeholder": "hook-1", "responses": 1}
+            first = self._hook_message(1)
+            self._state |= {"message_id": first, "placeholder": first, "responses": 1}
         return [{"type": "assistant", "message": {
             "role": "assistant", "id": self._state["message_id"], "content": [block]}}]
 
@@ -1008,6 +1046,32 @@ class Collector:
                         counted.append(block["id"])
         return [event]
 
+    def _hook_child(self, record: dict[str, Any]) -> str | None:
+        """The subagent in whose session a hook fired, named as its transcript is, or None for the main session.
+
+        Cursor documents `transcript_path` as the main conversation's, so a subagent's hook can differ from its
+        parent's only in the conversation_id."""
+        launches = record.get("event") in ("subagentStart", "subagentStop")
+        launcher = _string(record, "parent_conversation_id") if launches else ""
+        path = Path(_string(record, "transcript_path"))
+        child = path.stem if path.parent.name == "subagents" else ""
+        if path.name and not child and str(path) != self.state.transcript_hint:
+            self.state.transcript_hint, self.state.main_conversation = str(path), None
+        conversation = launcher or child or _string(record, "conversation_id")
+        if launches and conversation in (
+                _string(record, "subagent_id"), Path(_string(record, "agent_transcript_path")).stem):
+            return None  # The call that launched a subagent is its parent's.
+        if child and not launcher:
+            return child
+        if not conversation or conversation == self.state.main_conversation:
+            return None
+        if self.state.main_conversation is None or conversation == path.stem:
+            session = find_cursor_transcript(self.cursor_dir, self.config.cwd, self.state.transcript_hint)
+            if session is None or conversation not in [file.stem for file in _cursor_subagents(session)]:
+                self.state.main_conversation = conversation
+                return None
+        return conversation
+
     def _events(self, path: Path, line: bytes, offset: int) -> list[dict[str, Any]]:
         record = json.loads(line)
         if self.config.harness == "claude":
@@ -1017,10 +1081,8 @@ class Collector:
                 record, file_stem=path.stem, offset=offset,
                 parent_tool_use_id=path.stem if path.parent.name == "subagents" else None)
         self.state.hooks_seen = True
-        named = _string(record, "transcript_path") if isinstance(record, dict) else ""
-        if named and Path(named).parent.name != "subagents":
-            self.state.transcript_hint = named
-        return self.cursor.normalize_hook(record)
+        child = self._hook_child(record) if isinstance(record, dict) else None
+        return self.cursor.normalize_hook(record, parent_tool_use_id=child)
 
     def _read(self, path: str) -> _Chunk:
         room = limit = min(self.config.max_bytes, BATCH_MAX_BYTES) - HEADER_ROOM

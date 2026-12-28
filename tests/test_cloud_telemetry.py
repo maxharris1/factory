@@ -2159,3 +2159,108 @@ def test_collector_cursor_splits_full_batches_without_double_counting(cursor_san
     assert len(s3.posts) > 5 and max(len(raw) for _, raw in s3.posts) <= 4096
     assert s3.batches()[-1].header.dropped == 1
     assert json.loads(collector.state_path.read_text())["cursor"] == json.loads(json.dumps(collector.state.cursor))
+
+
+def spooled(collector, event, **payload):
+    record = collect.clean_hook_payload(event, payload, collector.redact, collector.config.counters_only)
+    with open(collector.spool, "ab") as spool:
+        spool.write(collect._hook_line(record))
+
+
+def test_collector_cursor_keeps_a_subagents_calls_apart_from_its_parents(cursor_sandbox, s3):
+    box = cursor_sandbox
+    collector, read, args = box.collector(), called("Read", path="/w/README.md"), {"path": "/w/README.md"}
+    path = box.write(wrote("working"), session="run/run")
+    box.write(wrote(read), session="run/subagents/worker")
+    call = {"tool_name": "Read", "tool_input": args, "transcript_path": str(path)}
+    spooled(collector, "preToolUse", tool_use_id="root-call", **call)
+    assert collector.pump()
+    box.write(wrote(read), session="run/run")
+    spooled(collector, "postToolUse", tool_use_id="root-call", tool_output="body", **call)
+    collector.finish(time.monotonic() + 5)
+    assert sent(s3.batches()) == [
+        tool_call("started", "root-call", "readToolCall", args), replied("transcript-run-0", "working"),
+        tool_call("started", "transcript-worker-0-0", "readToolCall", args) | {"parent_tool_use_id": "worker"},
+        tool_call("completed", "root-call", "readToolCall", args, success={"content": "body"})]
+
+
+@pytest.mark.parametrize("names", ["path", "conversation", "conversation of a known file"])
+@pytest.mark.parametrize("main", ["run", "conv"])
+def test_collector_cursor_names_the_subagent_of_a_hook_that_comes_first(cursor_sandbox, s3, names, main):
+    box = cursor_sandbox
+    collector, own = box.collector(), {"parent_tool_use_id": "worker"}
+    path = box.write(session="run/run")
+    root = {"conversation_id": main, "transcript_path": str(path)}
+    child = {"conversation_id": "worker", "transcript_path": str(path), "parent_conversation_id": main}
+    if names == "path":
+        child = {"conversation_id": main, "transcript_path": str(path.parent / "subagents" / "worker.jsonl")}
+    if names == "conversation of a known file":
+        box.write(session="run/subagents/worker")
+    else:
+        spooled(collector, "preToolUse", tool_use_id="task", tool_name="Task",
+                tool_input={"subagent_type": "explore"}, **root)
+        spooled(collector, "subagentStart", subagent_id="worker", subagent_type="explore", tool_call_id="task",
+                **child | {"parent_conversation_id": main})
+    shell, output = {"command": "pytest -q"}, {"command": "pytest -q", "output": "1 passed"}
+    spooled(collector, "preToolUse", tool_use_id="w1", tool_name="Shell", tool_input=shell, **child)
+    spooled(collector, "preToolUse", tool_use_id="r1", tool_name="Shell", tool_input=shell, **root)
+    # Neither names its call, so only the session tells whose output it is.
+    spooled(collector, "afterShellExecution", exit_code=0, **output, **child)
+    spooled(collector, "afterAgentThought", text="Hm", **child)
+    spooled(collector, "afterAgentResponse", text="Done", **child)
+    spooled(collector, "afterAgentThought", text="Hm", **root)
+    spooled(collector, "afterAgentResponse", text="Done", **root)
+    assert collector.pump()
+    started = [event for event in sent(s3.batches()) if event.get("subtype") == "started"]
+    assert started == [tool_call("started", "w1", "shellToolCall", shell) | own,
+                       tool_call("started", "r1", "shellToolCall", shell)]
+    ended = [event for event in sent(s3.batches()) if event["type"] == "tool_call" and event not in started]
+    assert ended == [tool_call("completed", "w1", "shellToolCall", shell,
+                               success={"stdout": "1 passed", "exitCode": 0}) | own]
+    thought = {"type": "thinking", "subtype": "completed", "text": "Hm"}
+    assert sent(s3.batches())[-4:] == [thought | own, replied("hook-worker-1", "Done") | own, thought,
+                                       replied("hook-1", "Done")]
+
+    # Each transcript reports only what its own hooks have.
+    count = len(sent(s3.batches()))
+    same = wrote({"type": "thinking", "thinking": "Hm"}, called("Shell", **shell), "Done")
+    box.write(same, session="run/run")
+    box.write(same, wrote("More"), session="run/subagents/worker")
+    offset = len(json.dumps(same)) + 1
+    if names != "conversation of a known file":
+        spooled(collector, "subagentStop", subagent_type="explore", status="completed", summary="found",
+                agent_transcript_path=str(path.parent / "subagents" / "worker.jsonl"), **child)
+    assert collector.pump()
+    stopped = [] if names == "conversation of a known file" else [
+        {"type": "user", "message": {"role": "user", "content": [tool_result("task", "found", is_error=False)]}}]
+    assert sent(s3.batches())[count:] == [*stopped, replied(f"transcript-worker-{offset}", "More") | own]
+
+
+def test_collector_cursor_normalization_ends_a_call_in_the_session_that_started_it():
+    run = CursorRun()
+    own = {"parent_tool_use_id": "a"}
+
+    def hook(event, child, **payload):
+        record = collect.clean_hook_payload(event, payload, str, False)
+        return run.feed("hook", record, parent_tool_use_id=child)
+
+    explore = {"subagent_type": "explore"}
+    hook("preToolUse", None, tool_use_id="t1", tool_name="Task", tool_input=explore)
+    hook("subagentStart", None, subagent_id="a", tool_call_id="t1", **explore)
+    (nested,) = hook("preToolUse", "a", tool_use_id="t2", tool_name="Task", tool_input=explore)
+    assert nested["parent_tool_use_id"] == "a" and nested["message"]["id"] == "hook-a-1"
+    assert hook("subagentStart", None, subagent_id="b", tool_call_id="t2", **explore) == []
+    # The ids win over a hook that does not say which session it is from.
+    (stopped,) = hook("subagentStop", None, subagent_id="b", status="completed", summary="found", **explore)
+    assert stopped == {"type": "user", "message": {"role": "user", "content": [
+        tool_result("t2", "found", is_error=False)]}} | own
+    (started,) = hook("preToolUse", "a", tool_use_id="c1", tool_name="Read", tool_input={"path": "/w/a"})
+    assert run.feed("hook", {"event": "postToolUse", "tool_use_id": "c1", "clipped": True}) == [
+        started | {"subtype": "completed", "tool_call": {"readToolCall": {
+            "args": {"path": "/w/a"}, "result": {"success": {"content": ""}}}}}]
+    assert run.subagents() == [("explore", "running"), ("explore", "finished")]
+
+    for n in range(collect.CURSOR_CHILD_CAP + 5):
+        hook("preToolUse", f"child{n}", tool_use_id=f"x{n}", tool_name="Read", tool_input={"path": "/w/a"})
+        hook("afterAgentThought", "a", text=f"thought {n}")
+    assert len(run.state.cursor["children"]) == collect.CURSOR_CHILD_CAP and "a" in run.state.cursor["children"]
