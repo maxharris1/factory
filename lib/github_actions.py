@@ -204,6 +204,7 @@ ROLLUP_FIELDS = """
 
 _CHECK_NOT_RUN = ("neutral", "skipped")
 _CHECK_STATUSES = ("queued", "in_progress", "completed", "waiting", "requested", "pending")
+_RUN_TO_COME = ("queued", "in_progress", "requested", "pending")
 _CHECK_CONCLUSIONS = (*CHECK_FAILED, "success", *_CHECK_NOT_RUN, None)
 _CONTEXT_STATES = ("success", "pending", "failure", "error")
 
@@ -1537,6 +1538,17 @@ class GitHubReviewActions:
                         del self._completed_run_annotations[next(iter(self._completed_run_annotations))]
                     self._completed_run_annotations[key] = annotations
         return [*texts, *annotations]
+
+    def own_run_to_come(self, repo: str, head: str, pull: PullHead) -> bool:
+        """Whether this PR has a workflow run under way at head, for a head with no
+        check runs yet. An own run that failed or waits for approval is a no."""
+        runs = self._head_workflow_runs(repo, head).runs
+        if runs is None:
+            return False
+        own = [run for run in runs.values() if _proves(run, pull)]
+        if any(run.status == "waiting" or run.conclusion in CHECK_FAILED for run in own):
+            return False
+        return any(run.conclusion is None and run.status in _RUN_TO_COME for run in own)
 
     def _head_workflow_runs(self, repo: str, head: str) -> _WorkflowRunsRead:
         """Workflow-run metadata for head by run id, fail-closed on adapter/shape errors (#1579)."""
