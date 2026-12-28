@@ -762,6 +762,42 @@ def test_auto_extra_rounds_warns_only_beside_convergence(keys: dict, strict: boo
     assert findings == []
 
 
+@pytest.mark.parametrize(("mode", "plan", "expected"), [
+    (None, {}, (400, 5, 1.6)),
+    ("hardening", {}, (400, 5, 1.6)),
+    ("hardening", {"max_criteria": 7}, (400, 7, 1.6)),
+    ("bootstrap", {}, (900, 8, 1.2)),
+    ("bootstrap", {"max_lines": 100}, (100, 8, 1.2)),
+    ("bootstrap", {"max_criteria": 3}, (900, 3, 1.2)),
+    ("bootstrap", {"padding_factor": 1.4}, (900, 8, 1.4)),
+])
+def test_mode_plan_presets(
+    tmp_path: Path, mode: str | None, plan: dict, expected: tuple[int, int, float]
+) -> None:
+    data = {**VALID, "plan": plan}
+    if mode is not None:
+        data["mode"] = mode
+    config, findings = load_factory_md(write_factory(tmp_path, data))
+    assert config is not None, findings
+    assert config.mode == mode
+    assert config.follow_up_backlog_label == "hardening-backlog"
+    assert (config.plan_max_lines, config.plan_max_criteria, config.plan_padding_factor) == expected
+
+
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize(("extra", "field"), [
+    ({"mode": "fast"}, "mode"),
+    ({"tickets": "linear", "mode": "bootstrap"}, "linear"),
+    ({"follow_up": {"backlog_label": "FACTORY:Ready"}}, "follow_up.backlog_label"),
+    ({"follow_up": {"backlog_label": " "}}, "follow_up.backlog_label"),
+    ({"follow_up": []}, "follow_up"),
+])
+def test_unknown_mode_or_invalid_backlog_label_is_an_error(extra: dict, field: str, strict: bool) -> None:
+    config, findings = parse_factory_md(f"---\n{yaml.safe_dump({**VALID, **extra})}---\n", strict=strict)
+    assert config is None
+    assert any(f.severity == "error" and field in f.message for f in findings)
+
+
 def test_plan_thresholds_default_to_400_lines_and_5_criteria(tmp_path: Path) -> None:
     config, findings = load_factory_md(write_factory(tmp_path, VALID))
     assert findings == []

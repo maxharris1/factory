@@ -1,6 +1,28 @@
 ---
 base_branch: main
 tickets: github
+# mode: bootstrap
+# follow_up:
+#   backlog_label: hardening-backlog
+#   max_depth: 1  # optional; recommended for a greenfield project. How many automatic follow-up promotions may chain from one original ticket; 0 disables automatic promotion. Omitted, they may chain without limit. Parsed only: no Factory enforces it yet
+#
+# For a new GitHub project, bootstrap defaults to 900 padded lines, 8 criteria
+# and a padding factor of 1.2. The first review takes one focused pass. Only
+# unmet core criteria, broken core behavior, failing required checks and security
+# or data-isolation problems block. Later rounds check fixes for blockers.
+# Factory parks polish and edge cases on a follow-up issue from round one.
+# It creates the backlog label if missing. Choose a label distinct from both
+# intake.label and intake.natural_label in orch.yml.
+#
+# To start production hardening, change mode to hardening and keep the same
+# backlog label. This restores the usual review policy and defaults of 400
+# padded lines, 5 criteria and a factor of 1.6. Each explicit plan field wins
+# in either mode. Omit mode to keep existing repository behavior.
+#
+# Switching modes leaves parked issues open. In either mode the backlog label
+# prevents intake and protects the issue from the 14-day stale sweep. Release
+# one issue at a time by removing that label and adding factory:ready (or the
+# project's custom intake label). QA, CI and hold requirements stay in force.
 builder:
   harness: claude
 reviewer:
@@ -34,8 +56,6 @@ ship: merge
 #   padding_factor: 1.6  # estimate x factor, rounded up, must fit max_lines
 # split:  # optional; omitted, automatic splits may nest without limit. Parsed only: no Factory enforces it yet
 #   max_depth: 1  # recommended for a greenfield project. How many automatic splits may chain from one original ticket; 0 disables automatic splitting
-# follow_up:  # optional; omitted, automatic follow-ups may chain without limit. Parsed only: no Factory enforces it yet
-#   max_depth: 1  # recommended for a greenfield project. How many automatic follow-up promotions may chain from one original ticket; 0 disables automatic promotion
 # ci:  # optional; the bases CI runs on. A PR into another base gets no CI wait, and briefs ask for local results
 #   branches: [main]  # must list base_branch; with local_gate set, a base not listed (a typo too) merges on that gate without waiting for CI
 #   local_checks: [pytest]

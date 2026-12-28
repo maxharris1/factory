@@ -12,6 +12,16 @@
 3. Record evidence on the relevant revision, what it covers and what remains
    unknown. Reuse a previous measurement only when its inputs still match.
 
+## Release a bootstrap follow-up
+
+For a GitHub project using [bootstrap](../docs/factory.example.md), switch
+to `mode: hardening` and retain `follow_up.backlog_label`. The switch leaves
+parked issues open. To release one, remove its backlog label (by default
+`hardening-backlog`) and add the project's intake label (by default
+`factory:ready`). While the backlog label remains, both [standard intake](../tests/test_feeder.py)
+and [natural intake](../tests/test_natural_intake.py) skip the issue. The
+[stale sweep](../tests/test_followups.py) checks the label recorded at filing.
+
 ## Check who may approve
 
 An approval is a go that lifts a cap or sends a held PR back, a hold ok, a retry,
