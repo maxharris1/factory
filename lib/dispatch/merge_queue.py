@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
+from functools import cache
 from typing import NamedTuple
 
 from lib import job_detail, merge_queue_status, ownership
@@ -72,7 +73,8 @@ from lib.job_state import (
 )
 from lib.pre_ready import planned
 from lib.queue import (
-    CHECK_FAILED_EVENTS, CHECK_PASSED_EVENTS, LOCAL_GATE_FAILED, JobRequest, held_repos, passed_head
+    CHECK_DEFERRED_EVENTS, CHECK_FAILED_EVENTS, CHECK_PASSED_EVENTS, CHECK_UNAVAILABLE_EVENTS,
+    LOCAL_GATE_FAILED, JobRequest, check_head, held_repos,
 )
 from lib.update_check import UpdateClass, UpdateScope
 
@@ -981,33 +983,46 @@ class MergeQueueMixin:
         except Exception as exc:
             self._record_queue_error(row, exc)
 
-    def _unmet_gate_instruction(self, ticket: TrackedTicket, row: sqlite3.Row, head: str) -> str | None:
+    def _unmet_gate_instruction(
+        self, fresh: TrackedTicket, row: sqlite3.Row, head: str, classify: Callable[[], UpdateClass]
+    ) -> str | None:
+        from lib.pre_ready_ci import deferred_ci_state
+
         job_id = row["update_failed_job"]
         if job_id is None:
             return None
+        results = (
+            *CHECK_FAILED_EVENTS, *CHECK_PASSED_EVENTS, *CHECK_UNAVAILABLE_EVENTS, *CHECK_DEFERRED_EVENTS
+        )
         events: list[sqlite3.Row] = []
         with self._connect() as connection:
             if has_job_events(connection):
                 events = connection.execute(
                     f"""
                     SELECT event, detail FROM {JOB_EVENTS_TABLE}
-                    WHERE job_id = ? AND event IN (?, ?, ?, ?) ORDER BY id
+                    WHERE job_id = ? AND event IN ({", ".join("?" * len(results))}) ORDER BY id
                     """,
-                    (job_id, *CHECK_FAILED_EVENTS, *CHECK_PASSED_EVENTS),
+                    (job_id, *results),
                 ).fetchall()
         failed = [(event, str(detail)) for event, detail in events if event in CHECK_FAILED_EVENTS]
         if failed:
             event, detail = failed[-1]
             name = "local_gate" if event == LOCAL_GATE_FAILED else "pre_ready"
             return f"The update job pushed {head} but its {name} check failed: {detail}"
-        for check in planned(ticket.factory, ticket.pr_base):
-            if not any(
-                event == check.passed_event and passed_head(detail) == head
-                for event, detail in events
+        at_head = [event for event, detail in events if check_head(detail) == head]
+        for check in planned(fresh.factory, fresh.pr_base):
+            if check.passed_event in at_head:
+                continue
+            tries = [event for event in at_head if event in (check.deferred_event, check.unavailable_event)]
+            if (
+                tries
+                and tries[-1] == check.deferred_event
+                and check.ci_base
+                and deferred_ci_state(fresh.ci.get(head), check.required_ci) == "green"
+                and classify().clean
             ):
-                return (
-                    f"The update job pushed {head} but its {check.name} check never passed at that head"
-                )
+                continue
+            return f"The update job pushed {head} but its {check.name} check never passed at that head"
         return None
 
     def _recover_queue_gates(self) -> None:
@@ -1096,11 +1111,12 @@ class MergeQueueMixin:
         generation = int(row["generation"])
         ci = ticket.ci[head]
         if ci.clears:
-            unmet = self._unmet_gate_instruction(ticket, row, head)
+            classify = cache(lambda: self._classify_update(ticket, approved, head))
+            unmet = self._unmet_gate_instruction(ticket, row, head, classify)
             if unmet is not None:
                 self._queue_gate_fix(ticket, row, source, head, unmet)
                 return True
-            verdict = self._classify_update(ticket, approved, head)
+            verdict = classify()
             if verdict.trivial:
                 self._carry_approval(
                     ticket, approved, head, verdict.reason, from_state=str(row["workflow_state"])

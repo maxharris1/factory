@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -415,3 +416,104 @@ def test_a_normal_build_ready_is_unchanged(tmp_path: Path) -> None:
     assert board.outcome(ready) == "queued-review"
     assert PRE_READY_DEFERRED not in events(board, job_id)
     assert events(board, job_id)[-1] == PRE_READY_PASSED
+
+
+def orphaned_deferred_update(
+    tmp_path: Path, ci: CIResult, *, verdict: UpdateClass = CLEAN, deferred_at: str = sha(2), **factory
+) -> tuple[Board, str]:
+    board = deferral_board(tmp_path)
+    pr = board.open("42", sha(1))
+    board.build_and_approve(pr, mergeable=False)
+    board.factory = replace(board.factory, pre_ready=MAKE_CHECK, **factory)
+    board.verdict = verdict
+    job = board.claim("claude")
+    assert job.request.action == "update-from-main"
+    pr.push(sha(2))
+    pr.ci[sha(2)] = ci
+    board.queue.record_head_check(
+        job.id, event=PRE_READY_DEFERRED, comment_id="r2", head=deferred_at, reason="deferred to GitHub CI"
+    )
+    board.queue.finish(job.id, owner="claude", handoff_comment_id=None)
+    return board, job.id
+
+
+def assert_one_fix(board: Board, instruction: str) -> None:
+    for _ in range(3):
+        board.poll()
+    [fix] = board.jobs("fix")
+    assert fix["head"] == sha(2)
+    assert instruction in json.loads(fix["detail"])["instruction"]
+    assert board.state("42")["workflow_state"] == "fixing"
+    assert board.actions.merges == []
+
+
+NEVER_PASSED = "its pre_ready check never passed at that head"
+CI_FAILED = f"CI failed on {sha(2)}"
+
+
+@pytest.mark.parametrize("ci, instruction", [
+    (GREEN, None),
+    (FAILED, CI_FAILED),
+    (read_ci("failure", row(), CANCELLED), CI_FAILED),
+    (NOT_OWN, NEVER_PASSED),
+    (read_ci("success", SKIPPED), NEVER_PASSED),
+    (CIResult("not-run", reported=False), NEVER_PASSED),
+    (replace(GREEN, observation_complete=False), NEVER_PASSED),
+], ids=["green", "failed", "cancelled", "success of another run", "skipped", "not run", "short read"])
+def test_an_orphaned_deferred_update_carries_only_on_green_ci(
+    tmp_path: Path, ci: CIResult, instruction: str | None
+) -> None:
+    board, _job_id = orphaned_deferred_update(tmp_path, ci)
+    if instruction is not None:
+        assert_one_fix(board, instruction)
+        return
+    for _ in range(3):
+        board.poll()
+    assert board.jobs("fix") == []
+    assert board.classified == [("owner/repo", "main", sha(1), sha(2))]
+    assert board.actions.merges == [(True, sha(2))]
+
+
+@pytest.mark.parametrize("ci", [RUNNING, MISSING], ids=["running", "missing"])
+def test_an_orphaned_deferred_update_waits_for_ci(tmp_path: Path, ci: CIResult) -> None:
+    board, _job_id = orphaned_deferred_update(tmp_path, ci)
+    for _ in range(3):
+        board.poll()
+    assert board.jobs("fix") == []
+    assert (board.state("42")["workflow_state"], board.state("42")["approved_head"]) == ("merge-queue", sha(1))
+    assert board.actions.merges == []
+
+    board.pr("42").ci[sha(2)] = GREEN
+    for _ in range(2):
+        board.poll()
+    assert board.actions.merges == [(True, sha(2))]
+
+
+@pytest.mark.parametrize("verdict, factory", [
+    (UpdateClass(True, "each hunk took one side"), {}),
+    (UpdateClass(False, "edits outside conflict resolution"), {}),
+    (CLEAN, {"ci_branches": ("release",), "ci_local_gate": MAKE_CHECK}),
+], ids=["conflict resolution", "nontrivial", "no-CI base"])
+def test_an_orphaned_deferral_on_a_conflicted_merge_or_no_ci_base_runs_the_check(
+    tmp_path: Path, verdict: UpdateClass, factory: dict[str, object]
+) -> None:
+    board, job_id = orphaned_deferred_update(tmp_path, GREEN, verdict=verdict, **factory)
+    board.queue.record_head_check(job_id, event=LOCAL_GATE_PASSED, comment_id="r2", head=sha(2))
+    assert_one_fix(board, NEVER_PASSED)
+
+
+@pytest.mark.parametrize("event, instruction", [
+    (PRE_READY_UNAVAILABLE, NEVER_PASSED),
+    (PRE_READY_FAILED, "its pre_ready check failed"),
+])
+def test_an_orphaned_deferral_yields_to_a_later_result(
+    tmp_path: Path, event: str, instruction: str
+) -> None:
+    board, job_id = orphaned_deferred_update(tmp_path, GREEN)
+    board.queue.record_head_check(job_id, event=event, comment_id="r2", head=sha(2))
+    assert_one_fix(board, instruction)
+
+
+def test_an_orphaned_deferral_at_another_head_counts_for_nothing(tmp_path: Path) -> None:
+    board, _job_id = orphaned_deferred_update(tmp_path, GREEN, deferred_at=sha(3))
+    assert_one_fix(board, NEVER_PASSED)
