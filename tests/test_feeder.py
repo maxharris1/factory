@@ -402,6 +402,9 @@ class FakeGitHub:
         self._maybe_fail("run_logs")
         return dict(self.run_logs.get((repo, run_id), {}))
 
+    def issue_has_marker(self, repo: str, number: int, marker: str) -> bool:
+        return any(has_marker(item.body, marker) for item in self.posted.get((repo, number), []))
+
     def post_issue_comment_once(self, repo: str, number: int, body: str, marker: str) -> str:
         for item in self.posted.get((repo, number), []):
             if has_marker(item.body, marker):
