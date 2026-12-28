@@ -2714,8 +2714,31 @@ def test_gh_failure_safe_detail_keeps_status_but_no_output() -> None:
         ("gh: refused ghp_abcdefghijklmnop1234 here\n", "gh: refused <secret> here"),
         ("x" * 500, "x" * 160),
         (" \n", None),
+        (
+            f'Post "https://api.github.com/{REPO}/issues/42/comments": unexpected EOF\n\n\n'
+            "A new release of gh is available: 2.106.0 \u2192 2.107.0\nTo upgrade, run: brew upgrade gh\n"
+            "https://github.com/cli/cli/releases/tag/v2.107.0\n\n",
+            "Post <url> unexpected EOF",
+        ),
+        (
+            "gh: Something went wrong while executing your query\n"
+            '{\n  "errors": [\n    {"message": "Something went wrong"}\n  ]\n}\n',
+            "gh: Something went wrong while executing your query",
+        ),
+        (
+            "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n",
+            "error connecting to <host>",
+        ),
+        (
+            'gh: Not Found\ngh: This API operation needs the "admin:org" scope. To request it, run:  gh auth refresh\n',
+            "gh: Not Found",
+        ),
+        ("https://github.com/cli/cli\n", "<url>"),
     ],
-    ids=["eof", "reset", "last-line", "token", "long", "blank"],
+    ids=[
+        "eof", "reset", "last-line", "token", "long", "blank", "update-notice", "json-body", "offline", "scope-hint",
+        "only-a-url",
+    ],
 )
 def test_gh_failure_keeps_a_scrubbed_stderr_summary_out_of_safe_detail(stderr, summary) -> None:
     actions = GitHubReviewActions(runner=lambda args, timeout: GhResult(1, "", stderr))
@@ -2726,6 +2749,43 @@ def test_gh_failure_keeps_a_scrubbed_stderr_summary_out_of_safe_detail(stderr, s
     status = " (HTTP 502)" if "502" in stderr else ""
     assert raised.value.safe_detail == f"gh api GET issues/42/comments exited 1{status}"
     assert raised.value.stderr_summary == summary
+
+
+@pytest.mark.parametrize(
+    ("stderr", "summary"),
+    [
+        ("Authorization->Bearer hunter2\n", "<body omitted>"),
+        ('{"secret":"hunter2"}->fail hunter2\n', "<body omitted>"),
+        ('err_"https://' + 'user:hunter2@ghe.internal/hunter2": unexpected EOF\n', "<body omitted>"),
+        ('err_"https://ghe.corp.local/hunter2": unexpected EOF\n', "<body omitted>"),
+        ("err_https://ghe.corp.local/hunter2 failed\n", "<body omitted>"),
+        ("dial https://ghe.corp.local/\x1bhunter2 failed\n", "dial <body omitted>"),
+        ("denied user:" + "hunter2@ghe.internal\n", "denied <body omitted>"),
+        ("-----BEGIN RSA " + "PRIVATE KEY-----\nhunter2\n", None),
+        (
+            "gh: refused\n-----BEGIN RSA " + "PRIVATE KEY-----\nhunter2\n-----END RSA " + "PRIVATE KEY-----\n",
+            "gh: refused",
+        ),
+        ("password:\n  hunter2\n", "<credential omitted>"),
+        ("gh: denied " + "AKIA" + "IOSFODNN7HUNTER2\n", "gh: denied [redacted-token]"),
+        ("gh: denied " + "glpat-" + "abcdefghhunter2ijklm\n", "gh: denied [redacted-token]"),
+        ("gh: denied " + "hunter2" * 5 + "\n", "gh: denied [redacted]"),
+        ("token 10.0.0.5:51234->140.82.112.6:443: hunter2\n", "<credential omitted>"),
+    ],
+    ids=[
+        "arrow-after-credential", "arrow-after-json", "glued-quoted-userinfo", "glued-quoted-url", "glued-url",
+        "control-in-url", "userinfo", "open-key-block", "closed-key-block", "value-on-next-line", "aws", "gitlab",
+        "opaque", "socket-after-credential",
+    ],
+)
+def test_a_stderr_summary_never_carries_a_secret_or_private_url(stderr, summary) -> None:
+    actions = GitHubReviewActions(runner=lambda args, timeout: GhResult(1, "", stderr))
+
+    with pytest.raises(GitHubAdapterError) as raised:
+        actions.post_issue_comment_once("owner/repo", 42, "body", "<!-- marker -->")
+
+    assert raised.value.stderr_summary == summary
+    assert "hunter2" not in str(summary).lower() and "ghe." not in str(summary)
 
 
 # Codex r1 F1.2: the Linear move is made only from the issue's pre-review

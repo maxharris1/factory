@@ -212,6 +212,57 @@ def test_a_feed_held_by_a_refused_harness_notes_its_pr(tmp_path: Path) -> None:
     assert "refused_harnesses" in held_notes(github)[501][0]
 
 
+def lose_pull_response(monkeypatch: pytest.MonkeyPatch, github: FakeGitHub) -> None:
+    open_pull = github.open_draft_pull
+
+    def interrupted(repo: str, **values: str) -> int:
+        open_pull(repo, **values)
+        monkeypatch.setattr(github, "open_draft_pull", open_pull)
+        raise GitHubAdapterError("gh api POST pulls exited 1")
+
+    monkeypatch.setattr(github, "open_draft_pull", interrupted)
+
+
+def test_a_parked_feed_notes_the_pr_whose_opening_lost_its_response(tmp_path: Path, monkeypatch) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path, box=3)
+    github.issues[HOME] = [issue(1), issue(2, body="Conflicts with: #1"), issue(3, body="Conflicts with: #2")]
+    lose_pull_response(monkeypatch, github)
+    assert feeder.feed_once().errors == 1
+    row = rows(tmp_path / "orch.db")["1"]
+    assert (row["branch"], row["pr_number"]) == ("factory/issue-1", None)
+    github.statuses = {ref(502): OPEN_PULL}
+    searched: list[str] = []
+    find_pull = github.find_pull
+    monkeypatch.setattr(github, "find_pull", lambda repo, branch: searched.append(branch) or find_pull(repo, branch))
+    for _ in range(2):
+        report = feeder.feed_once()
+        assert (report.blocked, report.errors) == (2, 0)
+        assert list(held_notes(github)) == [501] and len(held_notes(github)[501]) == 1
+    assert set(searched) == {"factory/issue-1"}, "a ticket no feed began costs no search"
+
+
+@pytest.mark.parametrize("recorded", [False, True], ids=["row-has-no-branch", "row-has-the-branch"])
+def test_a_feed_that_finds_a_held_pr_notes_it(tmp_path: Path, monkeypatch, recorded) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path, box=3)
+    first, second = issue(1), issue(2, body="Conflicts with: #501")
+    if recorded:
+        github.issues[HOME] = [first]
+        lose_pull_response(monkeypatch, github)
+        assert feeder.feed_once().errors == 1
+    else:
+        github.branches[HOME, "factory/issue-1"] = "a" * 40
+        github.pulls[HOME, 501] = {"head": "factory/issue-1", "base": "main", "title": "t", "body": "", "draft": True}
+        github._next_pr = 501
+    github.issues[HOME] = [second]
+    assert len(feeder.feed_once().fed) == 1
+    github.statuses = {ref(502): OPEN_PULL}
+    github.issues[HOME] = [first, second]
+    for _ in range(2):
+        assert feeder.feed_once().blocked == 1
+        assert rows(tmp_path / "orch.db")["1"]["pr_number"] is None
+        assert list(held_notes(github)) == [501] and len(held_notes(github)[501]) == 1
+
+
 @pytest.mark.parametrize("failure", ["lost-go", "sqlite", "lost-intake"])
 def test_accepted_go_survives_another_interruption(tmp_path: Path, monkeypatch, failure) -> None:
     feeder, _, github, _ = make_feeder(tmp_path, box=3)

@@ -604,6 +604,21 @@ def test_a_resumed_intake_rechecks_the_recorded_branch(tmp_path: Path) -> None:
     assert [json.loads(wake["detail"])["pulls"] for wake in grok_wakes(tmp_path)] == [[113]]
 
 
+def test_a_found_pull_whose_branch_is_stacked_is_noted(tmp_path: Path) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    github.issues[HOME] = [issue(205)]
+    github.branches[(HOME, BRANCH)] = C
+    github.pulls[(HOME, 501)] = {"head": BRANCH, "base": "main", "title": "t", "body": "", "draft": True}
+    stack_onto(github, BRANCH)
+
+    assert feeder.feed_once().blocked == 1
+
+    assert rows(tmp_path / "orch.db")["205"]["pr_number"] is None
+    assert list(github.posted) == [(HOME, 501)]
+    [note] = github.posted[HOME, 501]
+    assert has_marker(note.body, HELD_MARKER) and "waiting on #113" in note.body
+
+
 class HeadSource(FeederSource):
     def _ticket(self, ref):
         ticket = super()._ticket(ref)
