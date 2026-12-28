@@ -2,7 +2,7 @@ import copy
 import re
 import subprocess
 import sys
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 
 import pytest
@@ -762,6 +762,42 @@ def test_auto_extra_rounds_warns_only_beside_convergence(keys: dict, strict: boo
     assert findings == []
 
 
+@pytest.mark.parametrize(("mode", "plan", "expected"), [
+    (None, {}, (400, 5, 1.6)),
+    ("hardening", {}, (400, 5, 1.6)),
+    ("hardening", {"max_criteria": 7}, (400, 7, 1.6)),
+    ("bootstrap", {}, (900, 8, 1.2)),
+    ("bootstrap", {"max_lines": 100}, (100, 8, 1.2)),
+    ("bootstrap", {"max_criteria": 3}, (900, 3, 1.2)),
+    ("bootstrap", {"padding_factor": 1.4}, (900, 8, 1.4)),
+])
+def test_mode_plan_presets(
+    tmp_path: Path, mode: str | None, plan: dict, expected: tuple[int, int, float]
+) -> None:
+    data = {**VALID, "plan": plan}
+    if mode is not None:
+        data["mode"] = mode
+    config, findings = load_factory_md(write_factory(tmp_path, data))
+    assert config is not None, findings
+    assert config.mode == mode
+    assert config.follow_up_backlog_label == "hardening-backlog"
+    assert (config.plan_max_lines, config.plan_max_criteria, config.plan_padding_factor) == expected
+
+
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize(("extra", "field"), [
+    ({"mode": "fast"}, "mode"),
+    ({"tickets": "linear", "mode": "bootstrap"}, "linear"),
+    ({"follow_up": {"backlog_label": "FACTORY:Ready"}}, "follow_up.backlog_label"),
+    ({"follow_up": {"backlog_label": " "}}, "follow_up.backlog_label"),
+    ({"follow_up": []}, "follow_up"),
+])
+def test_unknown_mode_or_invalid_backlog_label_is_an_error(extra: dict, field: str, strict: bool) -> None:
+    config, findings = parse_factory_md(f"---\n{yaml.safe_dump({**VALID, **extra})}---\n", strict=strict)
+    assert config is None
+    assert any(f.severity == "error" and field in f.message for f in findings)
+
+
 def test_plan_thresholds_default_to_400_lines_and_5_criteria(tmp_path: Path) -> None:
     config, findings = load_factory_md(write_factory(tmp_path, VALID))
     assert findings == []
@@ -844,6 +880,57 @@ def test_check_config_refuses_a_zero_plan_line(tmp_path: Path) -> None:
     result = run_orch(["check-config", "--factory", str(path)])
     assert result.returncode != 0
     assert "plan.max_lines must be a positive integer" in result.stdout + result.stderr
+
+
+DEPTH_LIMITS = [("split", "split_max_depth"), ("follow_up", "followup_max_depth")]
+
+
+def factory_with(**extra: object) -> str:
+    return f"---\n{yaml.safe_dump({**VALID, **extra}, sort_keys=False)}---\n"
+
+
+@pytest.mark.parametrize(("block", "attribute"), DEPTH_LIMITS)
+@pytest.mark.parametrize("limit", [0, 1, 3])
+def test_a_depth_limit_is_read_and_sets_only_its_own_field(
+    block: str, attribute: str, limit: int
+) -> None:
+    unset, _ = parse_factory_md(factory_with())
+    config, findings = parse_factory_md(factory_with(**{block: {"max_depth": limit}}))
+    assert findings == []
+    assert unset is not None and config == replace(unset, **{attribute: limit})
+
+
+@pytest.mark.parametrize("extra", [{}, {"split": {}, "follow_up": {}}], ids=["no-block", "empty-block"])
+def test_unset_depth_limits_are_none(extra: dict) -> None:
+    config, findings = parse_factory_md(factory_with(**extra))
+    assert findings == []
+    assert config is not None
+    assert (config.split_max_depth, config.followup_max_depth) == (None, None)
+
+
+@pytest.mark.parametrize(("block", "attribute"), DEPTH_LIMITS)
+@pytest.mark.parametrize("value", [-1, True, False, 1.5, 1.0, "1", None])
+def test_a_depth_limit_that_is_not_a_non_negative_integer_is_refused(
+    block: str, attribute: str, value: object
+) -> None:
+    text = factory_with(**{block: {"max_depth": value}})
+    message = f"{block}.max_depth must be a non-negative integer"
+    config, findings = parse_factory_md(text)
+    assert config is None
+    assert [(f.severity, f.message) for f in findings] == [("error", message)]
+    lenient, warnings = parse_factory_md(text, strict=False)
+    assert lenient is not None and getattr(lenient, attribute) == 1
+    assert [(f.severity, f.message) for f in warnings] == [("warning", message)]
+
+
+@pytest.mark.parametrize("block", ["split", "follow_up"])
+def test_a_depth_limit_block_must_be_a_mapping_of_known_keys(block: str) -> None:
+    config, findings = parse_factory_md(factory_with(**{block: 1}))
+    assert config is None
+    assert [f.message for f in findings] == [f"{block} must be a mapping"]
+    config, findings = parse_factory_md(factory_with(**{block: {"max_dept": 1}}))
+    assert config is None
+    assert [f.message for f in findings] == [f"unknown field '{block}.max_dept'"]
 
 
 ROOT_FACTORY_MD = (Path(__file__).resolve().parents[1] / "factory.md").read_text(encoding="utf-8")

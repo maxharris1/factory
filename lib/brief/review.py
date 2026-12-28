@@ -153,7 +153,8 @@ def _qa_report_pending_note(facts: dict, role_ctx: RoleContext | None) -> str:
 
 
 def filing_active(facts: dict) -> bool:
-    return followups_active(followup_start(facts["followup_from"], facts["block_on"]), facts["round_number"] or 1)
+    start = followup_start(facts["followup_from"], facts["block_on"], facts.get("mode"))
+    return followups_active(start, facts["round_number"] or 1)
 
 
 def _tags(facts: dict) -> str:
@@ -355,6 +356,10 @@ def review_mode(facts: dict) -> tuple[str, str]:
             "A retarget after the stack parent merged rebases this PR's own commits, and pstack's "
             f'`autopilot-full.md` step 4 says: "{PSTACK_FIX_ROUND}".'
         )
+    if facts.get("mode") == "bootstrap":
+        if round_number == 1:
+            return "light", "Bootstrap gives round 1 a single focused pass."
+        return "fix-check", f"Bootstrap round {round_number} checks only the fixes for blocking findings."
     if round_number == 1:
         if facts.get("break_glass"):
             return "light", "Round 1 of a break-glass PR gets one focused pass under factory.md `review.break_glass`."
@@ -393,14 +398,16 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
     later_round = (facts["round_number"] or 1) > 1
     stacked = () if later_round else stack_lines(facts)
     tip = facts["head"] or "<pr-head>"
-    variant = followups_active(facts["followup_from"], facts["round_number"])
-    user_impact = facts["block_on"] == "user-impact"
-    break_glass = facts.get("break_glass")
+    bootstrap = facts.get("mode") == "bootstrap"
+    variant = not bootstrap and followups_active(facts["followup_from"], facts["round_number"])
+    user_impact = not bootstrap and facts["block_on"] == "user-impact"
+    break_glass = not bootstrap and facts.get("break_glass")
     mode, reason = review_mode(facts)
     mode_spec = REVIEW_MODES[mode]
     gate = mode_spec.gate
     if mode == "light":
-        gate = gate.format(purpose="an incident repair" if break_glass else "a small low-risk PR")
+        purpose = "an incident repair" if break_glass else "a small low-risk PR"
+        gate = gate.format(purpose="bootstrap" if bootstrap else purpose)
     read = mode_spec.read_prompt
     filing = filing_active(facts)
     delta_unchanged, update_unchanged = _UNCHANGED_CODE[filing]
@@ -434,6 +441,7 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
                             facts["rebase"],
                             head,
                             delta_unchanged,
+                            bootstrap=bootstrap,
                             overlap_base=None if facts["rebased"] else base,
                         )
                     ]
@@ -454,6 +462,7 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
         "Mark a finding `[blocking]` only when you have run it and seen it fail, and give the repro. "
         "If `test_save` loses rows only on this head, flag it `[blocking]` for the builder. "
         "If you prefer `store` to `save`, omit it or use `[minor]`.",
+        *([_bootstrap_bar_step()] if bootstrap else []),
         *([_break_glass_audit(filing)] if break_glass else []),
         *([_bar_step(variant)] if user_impact and not break_glass else []),
         "Give each finding an id `f-<n>` and name the rule it breaks. Reuse ids by broken rule across rounds. "
@@ -591,6 +600,15 @@ def _local_checks_required(facts: dict) -> str:
     )
 
 
+def _bootstrap_bar_step() -> str:
+    return (
+        "Under factory.md `mode: bootstrap`, REVISE only for an unmet core acceptance criterion, "
+        "broken core behavior on a path this PR changed, a failing required check, or a security or "
+        "data-isolation problem. Record non-blocking polish and edge cases as `[follow-up]` findings. "
+        "Use `[minor]` for nits too small for a ticket."
+    )
+
+
 def _bar_step(variant: bool) -> str:
     return (
         "Blocking bar (factory.md `review.block_on: user-impact`). pstack's `autopilot-full.md` step 4 says: "
@@ -642,8 +660,17 @@ def _fix_check_step(
     head: str,
     unchanged_rule: str,
     *,
+    bootstrap: bool,
     overlap_base: str | None = None,
 ) -> str:
+    if bootstrap:
+        return (
+            "Carry forward unchanged criterion results with their evidence. For each prior blocker, "
+            "check the fix and rerun its targeted tests. Mark resolved findings `[closed]` under their "
+            "original ids. Leave parked follow-ups alone. "
+            + _delta_line(rebase, head)
+            + (_retarget_overlap(rebase, overlap_base) if overlap_base is not None else "")
+        ).rstrip()
     return (
         "Fix-check: check the fix, not the whole PR again. (a) For each `f-<n>` in **Earlier rounds** "
         "below, and each earlier unmet `ac-<n>`, say whether this head closes it. List each finding it closes as "

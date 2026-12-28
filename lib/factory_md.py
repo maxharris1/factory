@@ -23,6 +23,17 @@ family rule, also in the README, is fail closed:
 review.rounds.low is at most 1 and review.rounds.high is at most 3
 (SPEC section 8).
 
+With GitHub tickets, mode: bootstrap defaults to 900 padded lines, 8 criteria
+and a 1.2 padding factor. A focused first review blocks only on unmet core
+criteria, broken core behavior, failing required checks and security or
+data-isolation problems. Later rounds check fixes for blockers. From round
+one, the poller parks polish and edge cases under follow_up.backlog_label
+(default hardening-backlog). That label prevents intake and stale closure.
+Switch to mode: hardening for the usual review policy and plan defaults
+(400, 5, 1.6). Keep the same label. To release one issue, remove that label
+and add the intake label (default factory:ready). Explicit plan fields
+override either preset. Omitting mode preserves existing behavior.
+
 review.followup_from_round is optional (issue #259): an integer of at
 least 2. From that review round on, a variant of a rule an earlier round
 already raised is a [follow-up] finding, not a blocker, and the poller
@@ -42,6 +53,14 @@ of actual over estimated lines in 33 merged Factory PRs; the plan on #3091
 gives the sample and its limits. A plan
 whose padded estimate is over max_lines, or a ticket with more builder
 criteria, waits for Max instead of queuing the build.
+
+split.max_depth and follow_up.max_depth are optional (issue #7781):
+non-negative integers that limit how many automatic splits, or automatic
+follow-up promotions, may chain from one original ticket. 0 disables
+automatic splitting or automatic follow-up promotion. 1 is recommended for a
+greenfield project. Absent, there is no limit. A bad value is an error under
+check-config and a warning elsewhere that falls back to 1. Both are only
+parsed today: issue #7766's later parts enforce them.
 
 review.start_before_ci is optional (issue #262): a boolean, default false.
 True queues the review as soon as a trusted ready lands while CI is still
@@ -71,7 +90,7 @@ review.break_glass is an optional boolean that defaults to false (issue #4600).
 It permits a focused first review for confirmed incident and main fixes.
 Changing this key requires trust approval.
 The break-glass brief offers [follow-up] only when filing is active for
-that round. Filing in round 1 requires review.block_on: user-impact.
+that round. Filing in round 1 requires bootstrap or review.block_on: user-impact.
 
 hold is optional (issue #86): a mapping with label (default
 factory:hold), approver (default max, a GitHub login) and paths (a list
@@ -278,6 +297,8 @@ STOP_ON = ("rounds", "convergence")
 CONTEXT_LIMIT = 16_000
 
 _TOP_KEYS = {
+    "mode",
+    "follow_up",
     "base_branch",
     "tickets",
     "builder",
@@ -294,6 +315,7 @@ _TOP_KEYS = {
     "human_reviewers",
     "feeder",
     "plan",
+    "split",
     "ci",
     "qa",
     "rule_engine",
@@ -315,6 +337,12 @@ _PLAN_KEYS = {"max_lines", "max_criteria", "padding_factor"}
 DEFAULT_PLAN_MAX_LINES = 400
 DEFAULT_PLAN_PADDING_FACTOR = 1.6
 DEFAULT_PLAN_MAX_CRITERIA = 5
+RECOMMENDED_MAX_DEPTH = 1
+DEFAULT_BACKLOG_LABEL = "hardening-backlog"
+_PLAN_PRESETS = {
+    "bootstrap": (900, 8, 1.2),
+    "hardening": (DEFAULT_PLAN_MAX_LINES, DEFAULT_PLAN_MAX_CRITERIA, DEFAULT_PLAN_PADDING_FACTOR),
+}
 _HOLD_KEYS = {"label", "approver", "approvers", "paths"}
 TRUST_KEYS = ("hold", "ship", "finish_line", "builder", "reviewer", "ci", "qa", "rule_engine", "human_reviewers", "routing", "capabilities", MIN_VERSION_KEY)
 _FEEDER_KEYS = {"max_holders_per_path", "exclusive_paths", "required_checks"}
@@ -534,6 +562,8 @@ class FactoryConfig:
     plan_max_lines: int = DEFAULT_PLAN_MAX_LINES
     plan_max_criteria: int = DEFAULT_PLAN_MAX_CRITERIA
     plan_padding_factor: float = DEFAULT_PLAN_PADDING_FACTOR
+    split_max_depth: int | None = None
+    followup_max_depth: int | None = None
     ci_branches: tuple[str, ...] | None = None
     ci_local_checks: tuple[str, ...] = ()
     ci_required_checks: tuple[str, ...] = ()
@@ -549,6 +579,8 @@ class FactoryConfig:
     # factory.md's own base_branch. A ticket's config replaces base_branch with
     # its stack parent or Target branch and keeps this one.
     project_base: str | None = None
+    mode: str | None = None
+    follow_up_backlog_label: str = DEFAULT_BACKLOG_LABEL
 
     def __post_init__(self) -> None:
         if self.project_base is None:
@@ -727,6 +759,8 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
     unknown = "error" if strict else "warning"
     findings.extend(_unknown(data, _TOP_KEYS, "", unknown))
 
+    mode = _choice(data, "mode", tuple(_PLAN_PRESETS), findings) if "mode" in data else None
+    backlog_label = _backlog_label(data, findings)
     base_branch = _branch(data, findings)
     tickets = _choice(data, "tickets", TICKETS, findings)
     builder_harness, builder_model = _actor(data, "builder", findings, unknown)
@@ -761,7 +795,11 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
     shared_paths = _path_list(data.get("shared_paths"), "shared_paths", findings)
     human_reviewers = _human_reviewers(data.get("human_reviewers"), findings)
     max_holders_per_path, exclusive_paths, required_checks = _feeder(data, findings, unknown)
-    plan_max_lines, plan_max_criteria, plan_padding_factor = _plan(data, findings, unknown)
+    plan_max_lines, plan_max_criteria, plan_padding_factor = _plan(data, mode, findings, unknown)
+    split_max_depth = _max_depth(data, "split", {"max_depth"}, findings, unknown)
+    followup_max_depth = _max_depth(
+        data, "follow_up", {"backlog_label", "max_depth"}, findings, unknown
+    )
     (
         ci_branches,
         ci_local_checks,
@@ -802,6 +840,8 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
                 "error", "tickets is linear and review.followup_from_round is set"
             )
         )
+    if tickets == "linear" and mode == "bootstrap":
+        findings.append(Finding("error", "tickets is linear and mode is bootstrap"))
     if tickets == "linear" and block_on == "user-impact":
         findings.append(
             Finding("error", "tickets is linear and review.block_on is user-impact")
@@ -826,6 +866,8 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
     assert github_issues is not None
     assert github_labels is not None
     config = FactoryConfig(
+        mode=mode,
+        follow_up_backlog_label=backlog_label,
         base_branch=base_branch,
         tickets=tickets,
         builder_harness=builder_harness,
@@ -858,6 +900,8 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
         plan_max_lines=plan_max_lines,
         plan_padding_factor=plan_padding_factor,
         plan_max_criteria=plan_max_criteria,
+        split_max_depth=split_max_depth,
+        followup_max_depth=followup_max_depth,
         ci_branches=ci_branches,
         ci_local_checks=ci_local_checks,
         ci_required_checks=ci_required_checks,
@@ -1411,17 +1455,50 @@ def _glob_names(value: object, field: str, findings: list[Finding]) -> tuple[str
     return tuple(names)
 
 
-def _plan(data: dict, findings: list[Finding], unknown: str) -> tuple[int, int, float]:
+def _backlog_label(data: dict, findings: list[Finding]) -> str:
+    value = data.get("follow_up", {})
+    if not isinstance(value, dict):  # _max_depth reports the block's shape
+        return DEFAULT_BACKLOG_LABEL
+    label = value.get("backlog_label", DEFAULT_BACKLOG_LABEL)
+    if not isinstance(label, str) or not _LABEL.fullmatch(label):
+        findings.append(Finding("error", "follow_up.backlog_label must be a non-empty GitHub label"))
+        return DEFAULT_BACKLOG_LABEL
+    if label.casefold() == "factory:ready":
+        findings.append(Finding("error", "follow_up.backlog_label must differ from factory:ready"))
+    return label
+
+
+def _plan(
+    data: dict, mode: str | None, findings: list[Finding], unknown: str
+) -> tuple[int, int, float]:
+    lines, criteria, padding = _PLAN_PRESETS[mode or "hardening"]
     value = data.get("plan", {})
     if not isinstance(value, dict):
         findings.append(Finding("error", "plan must be a mapping"))
-        return DEFAULT_PLAN_MAX_LINES, DEFAULT_PLAN_MAX_CRITERIA, DEFAULT_PLAN_PADDING_FACTOR
+        return lines, criteria, padding
     findings.extend(_unknown(value, _PLAN_KEYS, "plan", unknown))
     return (
-        _positive(value, "max_lines", DEFAULT_PLAN_MAX_LINES, findings, unknown),
-        _positive(value, "max_criteria", DEFAULT_PLAN_MAX_CRITERIA, findings, unknown),
-        _padding_factor(value, findings, unknown),
+        _positive(value, "max_lines", lines, findings, unknown),
+        _positive(value, "max_criteria", criteria, findings, unknown),
+        _padding_factor(value, padding, findings, unknown),
     )
+
+
+def _max_depth(
+    data: dict, block: str, keys: set[str], findings: list[Finding], unknown: str
+) -> int | None:
+    value = data.get(block, {})
+    if not isinstance(value, dict):
+        findings.append(Finding("error", f"{block} must be a mapping"))
+        return RECOMMENDED_MAX_DEPTH
+    findings.extend(_unknown(value, keys, block, unknown))
+    if "max_depth" not in value:
+        return None
+    limit = value["max_depth"]
+    if not is_strict_int(limit) or limit < 0:
+        findings.append(Finding(unknown, f"{block}.max_depth must be a non-negative integer"))
+        return RECOMMENDED_MAX_DEPTH
+    return int(limit)
 
 
 def _ci(
@@ -2319,8 +2396,8 @@ def _positive(
     return int(value)
 
 
-def _padding_factor(plan: dict, findings: list[Finding], severity: str) -> float:
-    value = plan.get("padding_factor", DEFAULT_PLAN_PADDING_FACTOR)
+def _padding_factor(plan: dict, default: float, findings: list[Finding], severity: str) -> float:
+    value = plan.get("padding_factor", default)
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         try:
             factor = float(value)
@@ -2329,7 +2406,7 @@ def _padding_factor(plan: dict, findings: list[Finding], severity: str) -> float
         if math.isfinite(factor) and factor >= 1:
             return factor
     findings.append(Finding(severity, "plan.padding_factor must be a finite number of at least 1"))
-    return DEFAULT_PLAN_PADDING_FACTOR
+    return default
 
 
 def _path_list(value: object, name: str, findings: list[Finding]) -> tuple[str, ...]:

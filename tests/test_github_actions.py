@@ -3014,6 +3014,8 @@ def issues_page(*bodies: str | None, login: str = OWN_LOGIN, **extra: object) ->
 def adapter_as_own_login() -> tuple[GitHubReviewActions, RecordedGh]:
     actions, gh = adapter()
     gh.route(USER, GhResult(0, json.dumps({"login": OWN_LOGIN}), ""))
+    gh.route((f"{REPO}/labels/factory%3Aready",), GhResult(0, "{}", ""))
+    gh.route((f"{REPO}/labels/urgent",), GhResult(0, "{}", ""))
     return actions, gh
 
 
@@ -3028,13 +3030,29 @@ def file_followup(actions: GitHubReviewActions) -> int:
     )
 
 
+@pytest.mark.parametrize("code", ["already_exists", "invalid"])
+def test_ensure_label_tolerates_only_already_exists(code: str) -> None:
+    actions, gh = adapter()
+    get = (f"{REPO}/labels/later%2Fv1",)
+    create = ("-X", "POST", f"{REPO}/labels", "-f", "name=later/v1")
+    gh.route(get, GhResult(1, "", "gh: Not Found (HTTP 404)"), GhResult(0, "{}", ""))
+    gh.route(create, GhResult(1, json.dumps({"errors": [{"code": code}]}), "gh: Invalid (HTTP 422)"))
+    if code == "already_exists":
+        actions.ensure_label("owner/repo", "later/v1")
+    else:
+        with pytest.raises(GitHubAdapterError):
+            actions.ensure_label("owner/repo", "later/v1")
+    actions.ensure_label("owner/repo", "later/v1")
+    assert gh.keys() == [get, create, get]
+
+
 def test_file_issue_creates_the_issue_when_no_issue_carries_the_marker() -> None:
     actions, gh = adapter_as_own_login()
     gh.route(ISSUES, issues_page("unrelated", f"> {FOLLOWUP_MARKER}", None))
     gh.route(CREATE_ISSUE, GhResult(0, json.dumps({"number": 307}), ""))
 
     assert file_followup(actions) == 307
-    assert gh.keys() == [ISSUES, CREATE_ISSUE]
+    assert gh.keys() == [ISSUES, (f"{REPO}/labels/factory%3Aready",), (f"{REPO}/labels/urgent",), CREATE_ISSUE]
 
 
 def test_file_issue_returns_the_issue_an_earlier_try_created() -> None:

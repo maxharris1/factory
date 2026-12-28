@@ -12,6 +12,7 @@ import argparse
 import copy
 import fcntl
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -23,8 +24,9 @@ import sys
 import time
 import urllib.request
 import uuid
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timezone
 from http.client import HTTPException
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -84,6 +86,7 @@ _PROSE_INPUT_KEYS = ("description", "subject", "activeForm")
 _TODO_KEYS = ("content", "activeForm", "status")
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}")
 _CLAUDE_META_MAX = 64 * 1024
+_CLAUDE_TASK_CAP = 256
 _CLAUDE_CALL_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _TASK_NOTIFICATION = re.compile(
     r"<task-notification>\s*<task-id>(?P<task_id>[\w-]{1,128})</task-id>\s*"
@@ -157,7 +160,7 @@ class CollectorState:
     next_seq: int = 1
     next_batch: int = 1
     active_path: str | None = None
-    files: dict[str, dict[str, int]] = field(default_factory=dict)
+    files: dict[str, dict[str, Any]] = field(default_factory=dict)
     dropped: int = 0
     missing_reported: bool = False
     final_queued: bool = False
@@ -168,6 +171,9 @@ class CollectorState:
     transcript_hint: str | None = None
     main_conversation: str | None = None
     model: str | None = None
+    turns: int = 0
+    background: list[str] = field(default_factory=list)
+    ended: list[list[str]] = field(default_factory=list)
 
 
 def _escaped_char(char: str) -> str:
@@ -309,7 +315,11 @@ def normalize_claude_record(
     if isinstance(message.get("usage"), dict):
         usage = {name: message["usage"].get(name) for name in _USAGE_KEYS}
         event["usage"] = {name: value for name, value in usage.items() if type(value) is int}
-    return {"type": "assistant", "message": event}
+    result = {"type": "assistant", "message": event}
+    duration = record.get("thinkingDurationMs")
+    if type(duration) is int and duration >= 0:
+        result["thinking_duration_ms"] = duration
+    return result
 
 
 def claude_task_notification(record: object, redact: Callable[[str], str]) -> dict[str, Any] | None:
@@ -1040,11 +1050,75 @@ def post_multipart(url: str, fields: Mapping[str, str], key: str, body: bytes, t
 
 
 @dataclass
+class _ClaudeLine:
+    path: Path
+    mark: dict[str, Any]
+    record: dict[str, Any] | None
+    last_block: bool
+    ended_message_id: str | None = None
+
+
+def _claude_record(line: bytes) -> dict[str, Any] | None:
+    try:
+        record = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    return record if isinstance(record, dict) else {}
+
+
+def _message_id(record: dict[str, Any] | None) -> str:
+    message = record.get("message") if record else None
+    return _string(message, "id") if isinstance(message, dict) else ""
+
+
+def _claude_lines(path: Path, mark: dict[str, Any] | None) -> Iterator[_ClaudeLine]:
+    with path.open("rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not mark or mark["ino"] != info.st_ino or mark["offset"] > info.st_size:
+            mark = {"ino": info.st_ino, "offset": 0}
+        handle.seek(mark["offset"])
+        line = handle.readline()
+        record = _claude_record(line) if line.endswith(b"\n") else None
+        while line.endswith(b"\n"):
+            mark = mark | {"offset": mark["offset"] + len(line)}
+            timestamp = _string(record or {}, "timestamp")
+            if timestamp:
+                try:
+                    when = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+                    if when.tzinfo is None:
+                        when = when.replace(tzinfo=timezone.utc)
+                    mark["at"] = max(mark.get("at", -math.inf), when.timestamp())
+                except (ValueError, OverflowError, OSError):
+                    pass
+            line = handle.readline()
+            following = _claude_record(line) if line.endswith(b"\n") else None
+            yield _ClaudeLine(path, mark, record, _message_id(record) != _message_id(following))
+            record = following
+
+
+@dataclass
 class _Chunk:
-    offset: int
+    first_seq: int
+    limit: int
+    offset: int = 0
     events: list[bytes] = field(default_factory=list)
+    size: int = 0
     dropped: int = 0
     drained: bool = True
+
+    def add(self, events: list[dict[str, Any]]) -> bool:
+        first = self.first_seq + len(self.events)
+        encoded = [json.dumps({"seq": seq, "event": event}, ensure_ascii=False).encode("utf-8", "replace") + b"\n"
+                   for seq, event in enumerate(events, first)]
+        size = sum(map(len, encoded))
+        if size > self.limit or len(encoded) > BATCH_MAX_EVENTS:
+            raise ValueError("record exceeds batch limit")
+        if self.size + size > self.limit or len(self.events) + len(encoded) > BATCH_MAX_EVENTS:
+            self.drained = False
+            return False
+        self.events.extend(encoded)
+        self.size += size
+        return True
 
 
 class Collector:
@@ -1052,6 +1126,7 @@ class Collector:
         if environ.get("ORCH_TELEMETRY", "").strip().lower() == "counters":
             config = replace(config, counters_only=True)
         self.config = config
+        self.batch_limit = min(config.max_bytes, BATCH_MAX_BYTES) - HEADER_ROOM
         self.redact = Redactor(config.url, config.fields, environ)
         self.claude_dir = Path(config.claude_config_dir or environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
         self.cursor_dir = Path(config.cursor_dir or Path.home() / ".cursor")
@@ -1082,29 +1157,93 @@ class Collector:
                 files.append(file)
         return files
 
-    def _claude_events(self, record: Any, parent: str | None) -> list[dict[str, Any]]:
+    def _claude_events(self, line: _ClaudeLine, state: CollectorState) -> list[dict[str, Any]]:
+        record = line.record
+        if record is None:
+            raise ValueError("invalid transcript record")
+        parent = self.claude_parents.get(str(line.path))
         if (notification := claude_task_notification(record, self.redact)) is not None:
+            pair = [notification["task_id"], notification["status"]]
+            if pair in state.ended:
+                state.ended.remove(pair)
+                return []
             # A resumed subagent's notification names the SendMessage call, not the one that launched it.
             launches = {Path(file).stem: call_id for file, call_id in self.claude_parents.items()}
             if launch := launches.get(f"agent-{notification['task_id']}"):
                 notification["tool_use_id"] = launch
             return [notification]
-        counted = self.state.counted_calls
+        counted = state.counted_calls
         event = normalize_claude_record(record, self.redact, counters_only=self.config.counters_only,
                                         counted_calls=counted)
+        if parent is None and record.get("type") == "user" and ("turnPosition" in record or event is not None):
+            state.turns += 1
         if event is None:
             return []
-        if self.config.counters_only:
-            for block in event["message"]["content"]:
-                if block["type"] == "tool_use" and block["name"] == "Bash" and block["id"] not in counted:
-                    if _runs_tests(block["input"].get("command")):
-                        counted.append(block["id"])
+        message = event["message"]
         if parent is not None:
-            return [event | {"parent_tool_use_id": parent}]
-        if self.state.model is None and event["type"] == "assistant":
+            event["parent_tool_use_id"] = parent
+            if event["type"] == "assistant" and record["message"].get("stop_reason") == "end_turn":
+                if parent not in state.background:
+                    message = {key: message[key] for key in ("id", "usage") if key in message}
+                    message["content"] = []
+                    event["message"] = message
+                    event.pop("thinking_duration_ms", None)
+                ident = message.get("id")
+                task = self.redact(line.path.stem.removeprefix("agent-"))
+                if (line.last_block and ident and ident != line.mark.get("end")
+                        and _CLAUDE_CALL_ID.fullmatch(task)):
+                    line.ended_message_id = ident
+                    state.ended.append([task, "completed"])
+                    del state.ended[:-_CLAUDE_TASK_CAP]
+                    return [event, {"type": "system", "subtype": "task_notification", "task_id": task,
+                                    "tool_use_id": parent, "status": "completed"}]
+        elif state.model is None and event["type"] == "assistant":
             model = self.redact(_string(record["message"], "model"))
-            self.state.model = model if _MODEL.fullmatch(model) else None
+            state.model = model if _MODEL.fullmatch(model) else None
+        for block in message["content"]:
+            if block["type"] != "tool_use":
+                continue
+            if parent is None and block["name"] in ("Agent", "Task"):
+                background = block["input"].get("run_in_background")
+                if not isinstance(background, bool):
+                    background = block["name"] == "Agent"
+                if background:
+                    state.background.append(block["id"])
+                    del state.background[:-_CLAUDE_TASK_CAP]
+            if self.config.counters_only and block["name"] == "Bash" and block["id"] not in counted:
+                if _runs_tests(block["input"].get("command")):
+                    counted.append(block["id"])
         return [event]
+
+    def _drain_claude(self, session: Path, final: bool) -> bool:
+        files = self._claude_files(session)
+        while not self._interrupted():
+            streams = (_claude_lines(path, self.state.files.get(str(path))) for path in files)
+            pending = replace(self.state, files=self.state.files.copy())
+            chunk = _Chunk(pending.next_seq, self.batch_limit)
+            for line in heapq.merge(*streams, key=lambda row: row.mark.get("at", -math.inf)):
+                candidate = replace(pending, counted_calls=pending.counted_calls.copy(),
+                                    background=pending.background.copy(), ended=pending.ended.copy())
+                try:
+                    if not chunk.add(self._claude_events(line, candidate)):
+                        break
+                except (ValueError, RecursionError):
+                    pending.dropped += 1
+                else:
+                    pending = candidate
+                    if line.ended_message_id:
+                        line.mark["end"] = line.ended_message_id
+                pending.files[str(line.path)] = line.mark
+            if not chunk.events and pending.files == self.state.files:
+                return True
+            self.state = pending
+            if not chunk.events:
+                self.save()
+            elif not self._send(chunk.events, final=final and chunk.drained):
+                return False
+            if chunk.drained:
+                return True
+        return False
 
     def _hook_child(self, record: dict[str, Any]) -> str | None:
         """The subagent in whose session a hook fired, named as its transcript is, or None for the main session.
@@ -1133,10 +1272,8 @@ class Collector:
             self.state.main_conversation = conversation
         return None if conversation == self.state.main_conversation else conversation
 
-    def _events(self, path: Path, line: bytes, offset: int) -> list[dict[str, Any]]:
+    def _cursor_events(self, path: Path, line: bytes, offset: int) -> list[dict[str, Any]]:
         record = json.loads(line)
-        if self.config.harness == "claude":
-            return self._claude_events(record, self.claude_parents.get(str(path)))
         if str(path) != self.spool:
             return self.cursor.normalize_transcript(
                 record, file_stem=path.stem, offset=offset,
@@ -1146,36 +1283,24 @@ class Collector:
         return self.cursor.normalize_hook(record, parent_tool_use_id=child)
 
     def _read(self, path: str) -> _Chunk:
-        room = limit = min(self.config.max_bytes, BATCH_MAX_BYTES) - HEADER_ROOM
         with open(path, "rb") as handle:
             info = os.fstat(handle.fileno())
             mark = self.state.files.get(path)
             resumes = mark is not None and mark["ino"] == info.st_ino and mark["offset"] <= info.st_size
-            chunk = _Chunk(mark["offset"] if mark and resumes else 0)
+            chunk = _Chunk(self.state.next_seq, self.batch_limit, mark["offset"] if mark and resumes else 0)
             self.state.files[path] = {"ino": info.st_ino, "offset": chunk.offset}
             handle.seek(chunk.offset)
             for line in handle:
                 if not line.endswith(b"\n"):
                     break
                 before = copy.deepcopy(self.state.cursor)
-                first = self.state.next_seq + len(chunk.events)
                 try:
-                    events = [json.dumps({"seq": seq, "event": event}, ensure_ascii=False).encode("utf-8", "replace")
-                              + b"\n" for seq, event in enumerate(self._events(Path(path), line, chunk.offset), first)]
-                    size = sum(map(len, events))
-                    usable = size <= limit and len(events) <= BATCH_MAX_EVENTS
+                    if not chunk.add(self._cursor_events(Path(path), line, chunk.offset)):
+                        self._restore_cursor(before)
+                        break
                 except (ValueError, RecursionError):
-                    usable = False
-                if not usable:
                     self._restore_cursor(before)
                     chunk.dropped += 1
-                elif size > room or len(chunk.events) + len(events) > BATCH_MAX_EVENTS:
-                    self._restore_cursor(before)
-                    chunk.drained = False
-                    break
-                else:
-                    room -= size
-                    chunk.events += events
                 chunk.offset += len(line)
         return chunk
 
@@ -1195,6 +1320,8 @@ class Collector:
         }
         if state.model is not None:
             header["model"] = state.model
+        if state.turns:
+            header["turns"] = state.turns
         state.outbox = {"key": f"{self.config.prefix}{first:010d}-{last:010d}.jsonl",
                         "body": b"".join((json.dumps(header).encode(), b"\n", *events)).decode()}
         state.next_seq += len(events)
@@ -1249,7 +1376,11 @@ class Collector:
             rotated = [Path(active)] if active and active != str(newest) and os.path.exists(active) else []
             for session in rotated + ([newest] if newest else []):
                 self.state.active_path = str(session)
-                files = [session, *_cursor_subagents(session)] if cursor else self._claude_files(session)
+                if not cursor:
+                    if not self._drain_claude(session, final and session == newest):
+                        return False
+                    continue
+                files = [session, *_cursor_subagents(session)]
                 for file in files:
                     if not self._drain(str(file), final and session == newest and file == files[-1]):
                         return False

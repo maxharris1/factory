@@ -68,6 +68,7 @@ class BatchHeader:
     final: bool
     model: str | None = field(default=None, repr=False)
     dropped: int = 0
+    turns: int | None = None
 
 
 @dataclass(frozen=True)
@@ -116,6 +117,7 @@ def _valid_header(h: BatchHeader) -> bool:
         and isinstance(h.final, bool)
         and (h.model is None or isinstance(h.model, str) and 0 < len(h.model) <= 128)
         and type(h.dropped) is int and h.dropped >= 0
+        and (h.turns is None or type(h.turns) is int and 0 <= h.turns <= 1_000_000)
     )
 
 
@@ -143,11 +145,12 @@ def parse_batch(
     if not head.strip() or any(not line.strip() for line in lines):
         return BatchRefusal(key, "invalid_header")
     try:
-        header = BatchHeader(**json.loads(head))
+        fields = json.loads(head)
+        header = BatchHeader(**fields)
         _validate_json(header.model)
     except (ValueError, TypeError, RecursionError):
         return BatchRefusal(key, "invalid_header")
-    if not _valid_header(header):
+    if not _valid_header(header) or ("turns" in fields and header.turns is None):
         return BatchRefusal(key, "invalid_header")
     if header.job_id != expected_job_id:
         return BatchRefusal(key, "job_id_mismatch")
@@ -355,6 +358,7 @@ class CloudRunFollower:
         self._buffer = SeqBuffer()
         self._seen_keys: set[str] = set()
         self._dropped = 0
+        self._turns: int | None = None
         self._warned: set[str] = set()
         self._ingest_lock = threading.Lock()
         self._stop = threading.Event()
@@ -460,6 +464,8 @@ class CloudRunFollower:
                         session.summary.model = exposure.reported_model(batch.header.model)
             if batch.header.source == "missing":
                 self._warn("the sandbox found no transcript")
+            if batch.header.turns is not None:
+                self._turns = max(self._turns or 0, batch.header.turns)
             if batch.header.dropped > self._dropped:
                 self._dropped = batch.header.dropped
                 self._warn(f"the sandbox dropped {self._dropped} records")
@@ -530,6 +536,9 @@ class CloudRunFollower:
         if self._consumer.is_alive():
             self._warn(f"events still unread after {timeout:g}s")
             self._abort_reader(session, min(timeout, 2.0))
+        if self._turns is not None:
+            with session._lock:
+                session.summary.turns = self._turns
         session.finish(code, reason)
         return session.final_written
 
