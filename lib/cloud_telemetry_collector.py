@@ -279,7 +279,7 @@ def normalize_claude_record(
     if kind == "user":
         for block in blocks:
             if block.get("type") == "tool_result":
-                ident, output = str(block.get("tool_use_id")), redact(_output_text(block.get("content")))
+                ident, output = redact(str(block.get("tool_use_id"))), redact(_output_text(block.get("content")))
                 if counters_only:
                     output = _counts_only(output) if ident in counted_calls else ""
                 kept.append({
@@ -299,13 +299,13 @@ def normalize_claude_record(
             kept.append({"type": "redacted_thinking"})
         elif shape == "tool_use":
             kept.append({
-                "type": "tool_use", "id": str(block.get("id") or ""),
+                "type": "tool_use", "id": redact(str(block.get("id") or "")),
                 "name": redact(str(block.get("name") or "")),
                 "input": _tool_input(block.get("input"), redact, counters_only),
             })
     event: dict[str, Any] = {"role": "assistant", "content": kept}
     if isinstance(message.get("id"), str):
-        event["id"] = message["id"]
+        event["id"] = redact(message["id"])
     if isinstance(message.get("usage"), dict):
         usage = {name: message["usage"].get(name) for name in _USAGE_KEYS}
         event["usage"] = {name: value for name, value in usage.items() if type(value) is int}
@@ -1076,7 +1076,7 @@ class Collector:
     def _claude_files(self, session: Path) -> list[Path]:
         files = [session]
         for file in _claude_subagents(session):
-            parent = self.claude_parents.get(str(file)) or _claude_parent_call(file)
+            parent = self.claude_parents.get(str(file)) or self.redact(_claude_parent_call(file) or "")
             if parent:
                 self.claude_parents[str(file)] = parent
                 files.append(file)

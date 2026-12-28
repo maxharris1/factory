@@ -692,6 +692,36 @@ def test_collector_redacts_tool_names(sandbox, s3):
     assert [block["name"] for block in blocks] == ["mcp__demo__[redacted]", "mcp__demo__other", "Bash"]
 
 
+@pytest.mark.parametrize("mode", ["full", "counters"])
+def test_collector_redacts_claude_ids_and_keeps_their_links(sandbox, s3, mode):
+    def record(kind, *blocks, **more):
+        return {"type": kind, "message": {"role": kind, "content": list(blocks), **more}}
+
+    launch, run = "toolu_canary_project", "toolu_run_canary_project"
+    folder = sandbox.sessions / "one" / "subagents"
+    folder.mkdir(parents=True)
+    (folder / "agent-a3.meta.json").write_text(json.dumps({"toolUseId": launch}))
+    (folder / "agent-a3.jsonl").write_text("".join(json.dumps(item) + "\n" for item in (
+        record("assistant", tool_use(run, "Bash", command="pytest -q"), id="msg_canary_project", usage=USAGE),
+        record("user", tool_result(run, "2 passed in 1s")))))
+    sandbox.write(
+        record("assistant", tool_use(launch, "Agent", description="Look", run_in_background=True), id="msg_1"),
+        *(notification(("task-id", "a3"), ("tool-use-id", ident), ("status", status))
+          for ident, status in ((launch, "completed"), ("toolu_send", "stopped"))))
+    assert sandbox.collector({"DEMO_SECRET": "canary_project", "ORCH_TELEMETRY": mode}).pump()
+
+    assert not any(b"canary" in raw for _, raw in s3.posts)
+    launched, *ended, ran, result = (event.event for item in s3.batches() for event in item.events)
+    call = "toolu_[redacted]"
+    assert launched["message"]["content"][0]["id"] == call
+    assert [(event["tool_use_id"], event["status"]) for event in ended] == [(call, "completed"), (call, "stopped")]
+    assert ran["parent_tool_use_id"] == result["parent_tool_use_id"] == call
+    assert ran["message"]["id"] == "msg_[redacted]"
+    (used,), (answer,) = ran["message"]["content"], result["message"]["content"]
+    assert used["id"] == answer["tool_use_id"] == "toolu_run_[redacted]"
+    assert answer["content"] == ("2 passed" if mode == "counters" else "2 passed in 1s")
+
+
 def test_collector_counters_mode_uploads_counts_without_tool_output(sandbox, s3):
     assert collect._TEST_COMMAND.pattern == telemetry._TEST_COMMAND.pattern
     assert collect._SUITE_SLOT.pattern == suite_slot._HELPER_RE.pattern
