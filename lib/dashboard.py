@@ -487,7 +487,7 @@ from lib.project_rules import read_holds as read_project_holds
 from lib.project_rules import read_routing as read_project_routing
 from lib.project_rules import read_rows as read_project_rules
 from lib.qa_cloud import SCENARIO_RESULTS, qa_id
-from lib.qa_proof_placement import CAPABILITY_UNQUALIFIED
+from lib.qa_proof_placement import CAPABILITY_UNQUALIFIED, UNQUALIFIED
 from lib.queue import (
     ACTIONS, HARNESS_ACTIONS, LOCAL_GATE_PASSED, RECIPIENTS, STATES, STOPPED_BY_APPROVER, PriorityMark,
     job_venue, passed_head, priority_marks, stored_timeout, venue_held,
@@ -554,7 +554,7 @@ ATTENTION_REASONS = (
     CHECK_UNAVAILABLE_REASON,
     *FEEDER_ATTENTION_REASONS, account_doctor.REASON, attention.CLEANUP_FAILING,
     attention.DRIVER_WAKE_UNANSWERED, attention.QA_RUNNER_CIRCUIT_OPEN, attention.GATE_CONFIG_INVALID, disk_wake.DISK_USAGE_HIGH,
-    maint_weekly.MAINT_WEEKLY_FAILED, CAPABILITY_UNQUALIFIED,
+    maint_weekly.MAINT_WEEKLY_FAILED, CAPABILITY_UNQUALIFIED, UNQUALIFIED,
 )
 DRIVER_INBOX_LIMIT = 200
 REPO_LIMIT = 39 + 1 + 100

@@ -533,7 +533,10 @@ class DeviceMonitor:
         except ProcessesUnknown:
             return
         if tree is None or not members:
-            self.pool.forget_orphan(orphan.job_id)
+            gone = not self.alive(orphan.runner_pid, orphan.runner_start) and not self.alive(
+                orphan.worker_pid, orphan.worker_start
+            )
+            self.pool.forget_orphan(orphan.job_id, confirmed_gone=gone)
             forgotten.append(orphan.job_id)
             return
         if orphan.lost_at >= now:
@@ -664,7 +667,7 @@ class DeviceMonitor:
                 continue
             target = remote_target(device, orphan.harness, orphan.job_id, orphan.worker_tag)
             if target is None or orphan.worker_tag is None:
-                self.pool.forget_orphan(orphan.job_id)
+                self.pool.forget_orphan(orphan.job_id, confirmed_gone=False)
                 forgotten.append(orphan.job_id)
                 continue
             status = check_worker(self.transport, target)
