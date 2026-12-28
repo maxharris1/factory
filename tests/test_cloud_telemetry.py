@@ -897,9 +897,9 @@ class MemoryStorage:
 
 
 class Host:
-    def __init__(self, tmp_path, replay_base):
+    def __init__(self, tmp_path, replay_base, bot="claude-bot"):
         self.db, self.log, self.root = tmp_path / "orch.db", [], replay_base / "replay"
-        self.replay = self.root / "claude-bot" / "job"
+        self.replay = self.root / bot / "job"
         for path, mode in ((self.root, 0o755), (self.replay.parent, 0o750)):
             path.mkdir()
             path.chmod(mode)
@@ -1365,11 +1365,13 @@ def test_follower_redacts_upload_forms_from_the_stream_and_row(host):
 
 
 class CursorHook:
-    def __init__(self, tmp_path):
-        self.config, self.state = tmp_path / "config.json", tmp_path / "state"
+    def __init__(self, tmp_path, *, config=None):
+        self.config = config or tmp_path / "config.json"
+        self.state = tmp_path / "state"
         self.spool = self.state / "cursor-hooks.jsonl"
         self.url = "http://127.0.0.1:9/bucket"
-        self.configure()
+        if config is None:
+            self.configure()
 
     def configure(self, **changes):
         self.config.write_text(json.dumps(dict(
@@ -3162,3 +3164,350 @@ def test_claude_same_session_parity(tmp_path, host, sandbox, s3):
         "1 passed, 1 failed", "wc", "2 passed", "2 passed"]
     assert (local["files_touched"], len(json.loads(local["plan"]))) == (1, 3)
     assert [agent["status"] for agent in json.loads(local["subagents"])] == ["finished", "finished"]
+
+
+PARITY_COLUMNS = (
+    "events", "turns", "tool_calls", "files_touched", "commands", "test_runs", "tests_passed", "tests_failed",
+    "tokens_in", "tokens_cached", "tokens_out", "tokens_unknown", "cost_usd", "cost_estimated",
+    "steps", "plan", "current_task", "last_finished", "subagents", "live_activity", "attention",
+    "has_browser", "elapsed_seconds",
+)
+PARITY_JSON_COLUMNS = frozenset({"tool_calls", "steps", "plan", "subagents", "attention"})
+PARITY_STRIP_KEYS = frozenset({
+    "id", "call_id", "tool_use_id", "task_id", "session_id", "agent_id", "ts", "at", "started",
+})
+PARITY_ELAPSED_SECONDS = 15.0
+
+
+def _strip_parity_keys(value):
+    if isinstance(value, dict):
+        return {k: _strip_parity_keys(v) for k, v in value.items()
+                if k not in PARITY_STRIP_KEYS and not k.endswith("_at")}
+    return [_strip_parity_keys(item) for item in value] if isinstance(value, list) else value
+
+
+def parity_view(row, records):
+    columns = {
+        name: _strip_parity_keys(json.loads(row[name]) if name in PARITY_JSON_COLUMNS and isinstance(row[name], str)
+                                 else row[name])
+        for name in PARITY_COLUMNS
+    }
+    stream = [_strip_parity_keys({k: v for k, v in rec.items() if k != "seq"}) | {"seq": seq}
+              for seq, rec in enumerate(records, 1)]
+    return columns, stream
+
+
+class _FakeClock:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.wall, self.mono = 1_700_000_000.0, 100.0
+
+    def time(self):
+        return self.wall
+
+    def monotonic(self):
+        return self.mono
+
+    def advance(self, seconds):
+        self.wall += seconds
+        self.mono += seconds
+
+
+def _install_session_clock(monkeypatch):
+    clock, base = _FakeClock(), telemetry.Session
+
+    class _ClockedSession(base):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs | {"clock": clock.time, "monotonic": clock.monotonic})
+
+    monkeypatch.setattr(telemetry, "Session", _ClockedSession)
+    return clock
+
+
+def _new_host(stack, db_dir, bot):
+    db_dir.mkdir(parents=True, exist_ok=True)
+    replay_base = Path(tempfile.mkdtemp(prefix="replay-", dir="/tmp")).resolve()
+    replay_base.chmod(0o755)
+    stack.callback(shutil.rmtree, replay_base)
+    return Host(db_dir, replay_base, bot=bot)
+
+
+def _run_local_parity(stack, tmp_path, clock, harness, payload_bytes):
+    bot = f"{harness}-bot"
+    local_host = _new_host(stack, tmp_path / "local", bot)
+    clock.reset()
+    session = telemetry.start_session(
+        connect=lambda: sqlite3.connect(local_host.db), database=local_host.db, job_id="job", bot=bot,
+        repo="acme/demo", command=cloud._HARNESS_COMMANDS[harness], log=local_host.log.append,
+        environ={"ORCH_REPLAY_ROOT": str(local_host.root), "ORCH_JOB_STATE_DIR": "/nonexistent"}, stdout=io.BytesIO(),
+    )
+    assert session is not None
+    session.consume(io.BytesIO(payload_bytes))
+    clock.advance(PARITY_ELAPSED_SECONDS)
+    session.finish(0, "finished")
+    return local_host.row(), local_host.records()
+
+
+def _run_cloud_parity(stack, tmp_path, clock, s3, harness, populate):
+    bot = f"{harness}-bot"
+    cloud_host = _new_host(stack, tmp_path / "cloud", bot)
+    box_dir = tmp_path / "sandbox"
+    box_dir.mkdir()
+    box = CursorSandbox(box_dir, s3) if harness == "cursor" else Sandbox(box_dir, s3)
+    populate(box)
+    storage = MemoryStorage()
+    storage.objects = {form["key"]: raw for form, raw in s3.posts}
+    clock.reset()
+    follower = cloud_host.started(storage, bot=bot, harness=harness)
+    follower.poll_once()
+    clock.advance(PARITY_ELAPSED_SECONDS)
+    assert follower.finish(0, "finished")
+    return cloud_host.row(), cloud_host.records()
+
+
+def _cursor_parity_fixtures():
+    read_path, missing_path, unhooked_readonly_path = (
+        "/work/demo/calc.py", "/work/demo/missing.py", "/work/demo/readonly.py")
+    todo_start = [{"id": "t1", "content": "Read calc.py", "status": "in_progress"},
+                  {"id": "t2", "content": "Fix and test calc.py", "status": "pending"}]
+    todo_merge = [{"id": "t1", "content": "Read calc.py", "status": "completed"},
+                  {"id": "t2", "content": "Fix and test calc.py", "status": "in_progress"}]
+    pytest_out, task_args = "1 failed, 3 passed in 0.1s", {"subagent_type": "explore", "description": "Inspect helper"}
+    local_events = [
+        {"type": "system", "subtype": "init", "session_id": "cursor-local", "model": "composer-1"},
+        {"type": "thinking", "subtype": "completed", "text": "Inspecting calc.py and running tests."},
+        replied("local-msg-1", "I will check calc.py and run tests."),
+        tool_call("started", "lc-todo-1", "updateTodosToolCall", {"merge": False, "todos": todo_start}),
+        tool_call("completed", "lc-todo-1", "updateTodosToolCall", {"merge": False, "todos": todo_start},
+                  success={"content": "todos updated"}),
+        tool_call("started", "lc-read", "readToolCall", {"path": read_path}),
+        tool_call("completed", "lc-read", "readToolCall", {"path": read_path},
+                  success={"content": "def add(a, b):\n    return a - b\n"}),
+        tool_call("started", "lc-todo-2", "updateTodosToolCall", {"merge": True, "todos": todo_merge}),
+        tool_call("completed", "lc-todo-2", "updateTodosToolCall", {"merge": True, "todos": todo_merge},
+                  success={"content": "todos updated"}),
+        tool_call("started", "lc-edit", "writeToolCall", {"path": read_path}),
+        tool_call("completed", "lc-edit", "writeToolCall", {"path": read_path}, success={"content": "updated"}),
+        tool_call("started", "lc-shell", "shellToolCall", {"command": "pytest -q"}),
+        tool_call("completed", "lc-shell", "shellToolCall", {"command": "pytest -q"},
+                  success={"stdout": pytest_out, "exitCode": 1}),
+        tool_call("started", "lc-fail", "readToolCall", {"path": missing_path}),
+        tool_call("completed", "lc-fail", "readToolCall", {"path": missing_path},
+                  error={"message": "ENOENT: missing.py"}),
+        {"type": "assistant", "message": {"role": "assistant", "id": "local-msg-1", "content": [
+            tool_use("lc-task", "Task", run_in_background=False, **task_args)]}},
+        {"type": "user", "message": {"role": "user", "content": [
+            tool_result("lc-task", "Helper checked", is_error=False)]}},
+        replied("local-msg-2", "Updated calc.py; one test still fails."),
+        tool_call("started", "lc-ro", "readToolCall", {"path": unhooked_readonly_path}),
+        tool_call("completed", "lc-ro", "readToolCall", {"path": unhooked_readonly_path},
+                  success={"content": "readonly snapshot"}),
+        {"type": "result", "subtype": "success", "is_error": False, "usage": {
+            "inputTokens": 1200, "cacheReadTokens": 400, "cacheWriteTokens": 100, "outputTokens": 250}},
+    ]
+    hooks = [
+        ("afterAgentThought", {"text": "Inspecting calc.py and running tests."}),
+        ("afterAgentResponse", {"text": "I will check calc.py and run tests."}),
+        ("preToolUse", {"tool_use_id": "hc-todo-1", "tool_name": "TodoWrite",
+                        "tool_input": {"merge": False, "todos": todo_start}}),
+        ("postToolUse", {"tool_use_id": "hc-todo-1", "tool_name": "TodoWrite",
+                         "tool_input": {"merge": False, "todos": todo_start}, "tool_output": "todos updated"}),
+        ("preToolUse", {"tool_use_id": "hc-read", "tool_name": "Read", "tool_input": {"file_path": read_path}}),
+        ("postToolUse", {"tool_use_id": "hc-read", "tool_name": "Read", "tool_input": {"file_path": read_path},
+                         "tool_output": "def add(a, b):\n    return a - b\n"}),
+        ("preToolUse", {"tool_use_id": "hc-todo-2", "tool_name": "TodoWrite",
+                        "tool_input": {"merge": True, "todos": todo_merge}}),
+        ("postToolUse", {"tool_use_id": "hc-todo-2", "tool_name": "TodoWrite",
+                         "tool_input": {"merge": True, "todos": todo_merge}, "tool_output": "todos updated"}),
+        ("preToolUse", {"tool_use_id": "hc-edit", "tool_name": "Write", "tool_input": {"file_path": read_path}}),
+        ("postToolUse", {"tool_use_id": "hc-edit", "tool_name": "Write", "tool_input": {"file_path": read_path},
+                         "tool_output": "updated"}),
+        ("preToolUse", {"tool_use_id": "hc-shell", "tool_name": "Shell", "tool_input": {"command": "pytest -q"}}),
+        ("afterShellExecution", {"command": "pytest -q", "output": pytest_out}),
+        ("postToolUse", {"tool_use_id": "hc-shell", "tool_name": "Shell", "tool_input": {"command": "pytest -q"},
+                         "tool_output": json.dumps({"exitCode": 1})}),
+        ("preToolUse", {"tool_use_id": "hc-fail", "tool_name": "Read", "tool_input": {"file_path": missing_path}}),
+        ("postToolUseFailure", {"tool_use_id": "hc-fail", "tool_name": "Read",
+                                "tool_input": {"file_path": missing_path},
+                                "error_message": "ENOENT: missing.py", "failure_type": "error"}),
+        ("preToolUse", {"tool_use_id": "hc-task", "tool_name": "Task", "tool_input": task_args}),
+        ("subagentStart", {"subagent_id": "sub-1", "tool_call_id": "hc-task", "subagent_type": "explore"}),
+        ("subagentStop", {"subagent_id": "sub-1", "tool_call_id": "hc-task", "subagent_type": "explore",
+                          "status": "completed", "summary": "Helper checked"}),
+        ("postToolUse", {"tool_use_id": "hc-task", "tool_name": "Task", "tool_input": task_args,
+                         "tool_output": "Helper checked"}),
+        ("afterAgentResponse", {"text": "Updated calc.py; one test still fails."}),
+    ]
+    transcript = [
+        {"role": "user", "message": {"content": [{"type": "text", "text": "Fix add and run tests."}]}},
+        wrote({"type": "thinking", "thinking": "Inspecting calc.py and running tests."},
+              "I will check calc.py and run tests.", called("TodoWrite", merge=False, todos=todo_start),
+              called("Read", path=read_path), called("TodoWrite", merge=True, todos=todo_merge),
+              called("StrReplace", path=read_path), called("Shell", command="pytest -q"),
+              called("Read", path=missing_path), called("Task", **task_args)),
+        wrote("Updated calc.py; one test still fails."),
+        wrote(called("Read", path=unhooked_readonly_path)),
+    ]
+    return "".join(json.dumps(event) + "\n" for event in local_events).encode(), hooks, transcript
+
+
+@pytest.mark.parametrize("harness", ["claude", "cursor"])
+def test_local_and_cloud_parity(tmp_path, monkeypatch, s3, harness):
+    clock = _install_session_clock(monkeypatch)
+    with contextlib.ExitStack() as stack:
+        if harness == "claude":
+            local_bytes = CLAUDE_SESSION_STDOUT.lstrip().encode()
+            recorded = {"": json_lines(CLAUDE_SESSION_TRANSCRIPT)} | {
+                agent: json_lines(transcript) for agent, (_launch, transcript) in CLAUDE_SESSION_SUBAGENTS.items()
+            }
+
+            def populate(box):
+                collector = box.collector()
+                for _, second in itertools.groupby(as_recorded(recorded), key=lambda line: line[0].partition(".")[0]):
+                    for _, agent, record in second:
+                        box.child(agent, CLAUDE_SESSION_SUBAGENTS[agent][0], record) if agent else box.write(record)
+                    assert collector.pump()
+                assert collector.pump(final=True)
+        else:
+            local_bytes, hooks, transcript = _cursor_parity_fixtures()
+
+            def populate(box):
+                path = box.write(*transcript, session="parity/parity")
+                hook = CursorHook(tmp_path / "hook", config=box.config)
+                shared = {"conversation_id": "parity", "generation_id": "gen-1", "transcript_path": str(path)}
+                for event, payload in hooks:
+                    hook.fire(event, shared | payload)
+                assert box.collector().pump(final=True)
+
+        local_row, local_records = _run_local_parity(stack, tmp_path, clock, harness, local_bytes)
+        cloud_row, cloud_records = _run_cloud_parity(stack, tmp_path, clock, s3, harness, populate)
+
+    local_cols, local_stream = parity_view(local_row, local_records)
+    cloud_cols, cloud_stream = parity_view(cloud_row, cloud_records)
+
+    assert local_cols["elapsed_seconds"] == cloud_cols["elapsed_seconds"] == PARITY_ELAPSED_SECONDS
+    assert local_cols["has_browser"] == cloud_cols["has_browser"] is None
+    assert {"thinking", "assistant", "tool_start", "tool_end"} <= {item["kind"] for item in cloud_stream}
+
+    if harness == "claude":
+        printed = json_lines(CLAUDE_SESSION_STDOUT)
+        cli_only = [event for event in printed if (event["type"], event.get("subtype")) in CLAUDE_STDOUT_ONLY]
+        recorded_ids = {rec["message"]["id"] for recs in recorded.values() for rec in recs if rec["type"] == "assistant"}
+        unprinted_ids = recorded_ids - {event["message"]["id"] for event in printed if event["type"] == "assistant"}
+        assert (local_cols["cost_usd"], local_cols["cost_estimated"]) == (printed[-1]["total_cost_usd"], 0)
+        expected_cost = pricing.estimate_cost_usd(
+            "claude", tokens_in=cloud_cols["tokens_in"], tokens_cached=cloud_cols["tokens_cached"],
+            tokens_out=cloud_cols["tokens_out"],
+        )
+        assert (cloud_cols["cost_usd"], cloud_cols["cost_estimated"]) == (expected_cost, 1)
+        assert local_cols["events"] - cloud_cols["events"] == len(cli_only) - len(unprinted_ids) == 12
+        pinned = {"events", "cost_usd", "cost_estimated"}
+        assert {k: v for k, v in cloud_cols.items() if k not in pinned} == {
+            k: v for k, v in local_cols.items() if k not in pinned}
+        assert cloud_stream == local_stream
+    else:
+        assert (local_cols["tokens_unknown"], local_cols["tokens_in"], local_cols["tokens_cached"],
+                local_cols["tokens_out"], local_cols["cost_estimated"]) == (0, 1700, 400, 250, 1)
+        assert local_cols["cost_usd"] is not None and local_cols["cost_usd"] > 0
+        assert (cloud_cols["tokens_unknown"], cloud_cols["tokens_in"], cloud_cols["tokens_cached"],
+                cloud_cols["tokens_out"], cloud_cols["cost_usd"], cloud_cols["cost_estimated"]) == (
+            1, 0, 0, 0, None, None)
+        cli_only_events = sum(1 for event in json_lines(local_bytes.decode()) if event["type"] in ("system", "result"))
+        unhooked_readonly_completions = 1
+        assert local_cols["events"] - cloud_cols["events"] == cli_only_events + unhooked_readonly_completions
+        assert local_cols["steps"][-1] == {"kind": "tool", "label": "read", "status": "ok"}
+        assert cloud_cols["steps"][-1] == {"kind": "tool", "label": "read", "status": "running"}
+        assert cloud_cols["steps"][:-1] == local_cols["steps"][:-1]
+        assert local_stream[-1] == {
+            "seq": len(local_stream), "kind": "tool_end", "title": "read", "status": "ok",
+            "output_preview": "readonly snapshot", "detail": None,
+        }
+        assert cloud_stream == local_stream[:-1]
+        pinned = {"events", "tokens_in", "tokens_cached", "tokens_out", "tokens_unknown",
+                  "cost_usd", "cost_estimated", "steps"}
+        assert {k: v for k, v in cloud_cols.items() if k not in pinned} == {
+            k: v for k, v in local_cols.items() if k not in pinned}
+        assert (cloud_cols["files_touched"], cloud_cols["commands"], cloud_cols["test_runs"],
+                cloud_cols["tests_passed"], cloud_cols["tests_failed"]) == (1, 1, 1, 3, 1)
+        assert cloud_cols["plan"] == [{"text": "Read calc.py", "status": "done"},
+                                      {"text": "Fix and test calc.py", "status": "in_progress"}]
+        assert (cloud_cols["current_task"], cloud_cols["last_finished"], cloud_cols["live_activity"]) == (
+            "Fix and test calc.py", "Read calc.py", "Fix and test calc.py")
+        assert cloud_cols["subagents"] == [{"kind": "explore", "description": "Inspect helper", "status": "finished"}]
+        assert cloud_cols["attention"]["tests_failing"] is True
+
+
+class PostedStorage:
+    def __init__(self, s3):
+        self._s3 = s3
+
+    def _objects(self):
+        return {form["key"]: raw for form, raw in list(self._s3.posts)}
+
+    def list_keys(self, prefix):
+        return [key for key in self._objects() if key.startswith(prefix)]
+
+    def fetch(self, key, dest, max_bytes):
+        raw = self._objects().get(key)
+        if raw is None:
+            return False
+        if len(raw) > max_bytes:
+            raise StorageError(f"fetch {key}: more than {max_bytes} bytes")
+        dest.write_bytes(raw)
+        return True
+
+
+def _try_row(host):
+    if not host.db.exists():
+        return None
+    try:
+        with contextlib.closing(sqlite3.connect(host.db)) as connection:
+            connection.row_factory = sqlite3.Row
+            found = connection.execute("SELECT * FROM job_telemetry WHERE job_id = 'job'").fetchone()
+            return dict(found) if found is not None else None
+    except sqlite3.OperationalError:
+        return None
+
+
+@pytest.mark.parametrize("harness", ["claude", "cursor"])
+def test_cloud_event_visible_within_5s(tmp_path, s3, harness):
+    bot = f"{harness}-bot"
+    with contextlib.ExitStack() as stack:
+        live_host = _new_host(stack, tmp_path / "host", bot)
+        box_dir = tmp_path / "sandbox"
+        box_dir.mkdir()
+        box = CursorSandbox(box_dir, s3) if harness == "cursor" else Sandbox(box_dir, s3)
+        box.command("start")
+        stack.callback(box.command, "stop")
+        follower = live_host.started(PostedStorage(s3), bot=bot, harness=harness, background=True)
+        stack.callback(follower.close)
+
+        written_at = time.monotonic()
+        if harness == "claude":
+            box.write(said("live claude event"))
+            want_events, want_kinds = 1, [("assistant", "live claude event")]
+        else:
+            assert box.hooks.exists()
+            path = box.write(wrote("live cursor event"), session="live/live")
+            box.fire("preToolUse", tool_use_id="c-live", tool_name="Read",
+                     tool_input={"file_path": "/work/demo/app.py"}, conversation_id="live", transcript_path=str(path))
+            want_events, want_kinds = 2, [("tool_start", "read"), ("assistant", "live cursor event")]
+
+        row_seen_at = stream_seen_at = None
+        while time.monotonic() < written_at + 5.0 and (row_seen_at is None or stream_seen_at is None):
+            if row_seen_at is None:
+                row = _try_row(live_host)
+                if row is not None and row["events"] >= want_events and row["last_event_at"] is not None:
+                    row_seen_at = time.monotonic() - written_at
+            if stream_seen_at is None:
+                seen = [(item["kind"], item.get("text") or item.get("title")) for item in live_host.records()]
+                if all(item in seen for item in want_kinds):
+                    stream_seen_at = time.monotonic() - written_at
+            if row_seen_at is None or stream_seen_at is None:
+                time.sleep(0.05)
+
+        assert row_seen_at is not None and row_seen_at < 5.0, (row_seen_at, _try_row(live_host), live_host.log)
+        assert stream_seen_at is not None and stream_seen_at < 5.0, (stream_seen_at, live_host.records(), live_host.log)
+        assert follower.finish(0, "finished")
