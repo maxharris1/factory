@@ -98,6 +98,7 @@ class LaunchTarget:
     environment_name: str
     approved: frozenset[str]
     cli_params: frozenset[str] = frozenset()
+    smaller_brief: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -768,6 +769,7 @@ def plan(
             model=model,
             commits=tuple(dict.fromkeys((measured.head, measured.trusted_base))),
             model_params=model_params,
+            smaller_brief=target.smaller_brief,
         ),
         account=target.account,
         observed_at=validated_proof.observed_at,

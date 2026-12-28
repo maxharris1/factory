@@ -3024,14 +3024,30 @@ class QaWorker:
         exploration = qa_exploration.config(plan.detail.exploration)
         scenarios, manifest, offer = self._lane_inputs(plan, row, runner, exploration)
         include_checks = _checks_participating(plan, runner)
-        links = links_for_lane(
-            row.run_id, row.lane_no, pack_ids(scenarios), plan.qa.timeout_minutes * 60,
-            storage=self.storage(plan.repo), repo=plan.repo,
-            scenario_ids=() if runner == LOCAL_DOCKER_RUNNER else [s.id for s in scenarios],
-            include_startup=runner != LOCAL_DOCKER_RUNNER,
-            include_checks=include_checks,
-            attempt=row.attempt if runner == CLAUDE_CLOUD_RUNNER else None,
-        )
+        env = self._environ()
+        cloud = runner in (CLAUDE_CLOUD_RUNNER, CURSOR_CLOUD_RUNNER)
+        where = f"qa lane {row.lane_no} of {row.run_id} attempt {row.attempt}"
+
+        def mint(include_telemetry: bool) -> LaneLinks:
+            return links_for_lane(
+                row.run_id, row.lane_no, pack_ids(scenarios), plan.qa.timeout_minutes * 60,
+                storage=self.storage(plan.repo), repo=plan.repo,
+                scenario_ids=() if runner == LOCAL_DOCKER_RUNNER else [s.id for s in scenarios],
+                include_startup=runner != LOCAL_DOCKER_RUNNER,
+                include_checks=include_checks,
+                attempt=row.attempt if cloud else None,
+                include_heartbeat=runner == CLAUDE_CLOUD_RUNNER,
+                include_telemetry=include_telemetry,
+            )
+
+        if cloud and telemetry.enabled(env):
+            try:
+                links = mint(True)
+            except Exception as exc:
+                self.log(f"{where}: telemetry link not signed ({type(exc).__name__})")
+                links = mint(False)
+        else:
+            links = mint(False)
         facts = LaneFacts(
             repo=plan.repo,
             pr=plan.detail.pr,
@@ -3050,6 +3066,8 @@ class QaWorker:
             knowledge=plan.detail.knowledge,
             lane_policy=plan.lane_pin.record if plan.lane_pin is not None else None,
             attempt=row.attempt,
+            lane_id=row.lane_id,
+            telemetry_counters_only=not telemetry.text_enabled(env),
         )
         assignment = plan.detail.assignment
         params: tuple[tuple[str, str], ...] = ()
@@ -3061,11 +3079,23 @@ class QaWorker:
         else:
             config = next(item for item in plan.qa.runners if item.name == runner)
             environment, model = config.environment, config.model
-        brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
+        try:
+            brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
+        except Exception as exc:
+            if links.telemetry is None:
+                raise
+            self.log(f"{where}: brief without telemetry ({type(exc).__name__})")
+            links = replace(links, telemetry=None)
+            facts = replace(facts, links=links)
+            brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
         startup_omitted = False
         if runner == CLAUDE_CLOUD_RUNNER:
-            without_checks = replace(links, startup=tuple(s for s in links.startup if s.phase != CHECKS_PHASE))
+            without_telemetry = replace(links, telemetry=None)
+            without_checks = replace(
+                without_telemetry, startup=tuple(s for s in links.startup if s.phase != CHECKS_PHASE)
+            )
             for smaller in (
+                *((without_telemetry,) if links.telemetry else ()),
                 *((without_checks,) if include_checks else ()),
                 replace(without_checks, heartbeat=None),
                 replace(without_checks, heartbeat=None, startup=()),
@@ -3079,6 +3109,11 @@ class QaWorker:
                     links = smaller
                     facts = replace(facts, links=links)
                     brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
+        smaller_brief = None
+        if runner == CURSOR_CLOUD_RUNNER and links.telemetry is not None:
+            smaller_brief = self._lane_brief(
+                replace(facts, links=replace(links, telemetry=None)), runner, plan, row, exploration, offer
+            )
         # Personal Cursor tests commits[0], so a base comparison must name the base there.
         tested = row.commit if runner == CURSOR_CLOUD_RUNNER else facts.commit
         return Lane(
@@ -3090,6 +3125,7 @@ class QaWorker:
             model=model,
             commits=tuple(dict.fromkeys(sha for sha in (tested, facts.base_commit) if sha)),
             model_params=params,
+            smaller_brief=smaller_brief,
         ), links, startup_omitted
 
     def _watch(self, plan: RunPlan, row: LaneRow, pending: list[tuple[LaneRow, _Close | None]]) -> None:
