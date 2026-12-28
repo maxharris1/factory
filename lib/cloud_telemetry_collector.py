@@ -1203,10 +1203,13 @@ class Collector:
         for block in message["content"]:
             if block["type"] != "tool_use":
                 continue
-            if (parent is None and block["name"] in ("Agent", "Task")
-                    and block["input"].get("run_in_background") is True):
-                state.background.append(block["id"])
-                del state.background[:-_CLAUDE_TASK_CAP]
+            if parent is None and block["name"] in ("Agent", "Task"):
+                background = block["input"].get("run_in_background")
+                if not isinstance(background, bool):
+                    background = block["name"] == "Agent"
+                if background:
+                    state.background.append(block["id"])
+                    del state.background[:-_CLAUDE_TASK_CAP]
             if self.config.counters_only and block["name"] == "Bash" and block["id"] not in counted:
                 if _runs_tests(block["input"].get("command")):
                     counted.append(block["id"])

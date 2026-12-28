@@ -584,6 +584,28 @@ def test_collector_claude_ends_subagents_from_their_final_reply(host, sandbox, s
     assert host.row()["tokens_out"] == 2 * USAGE["output_tokens"]
 
 
+@pytest.mark.parametrize(("name", "options", "background"), [
+    ("Agent", {}, True),
+    ("Task", {}, False),
+    ("Agent", {"run_in_background": False}, False),
+    ("Task", {"run_in_background": True}, True),
+    ("Agent", {"run_in_background": "false"}, True),
+    ("Task", {"run_in_background": "true"}, False),
+])
+def test_collector_claude_subagent_reply_visibility(sandbox, s3, name, options, background):
+    launch = tool_use("t1", name, **options)
+    sandbox.write(timed(1, {"type": "assistant", "message": {"content": [launch]}}))
+    content = [{"type": "thinking", "thinking": "checking"}, {"type": "text", "text": "done"}]
+    reply = {"id": "reply", "stop_reason": "end_turn", "usage": USAGE, "content": content}
+    sandbox.child("a1", "t1", timed(2, {"type": "assistant", "message": reply, "thinkingDurationMs": 420}))
+    assert sandbox.collector().pump(final=True)
+
+    _, uploaded, ended = sent(s3.batches())
+    assert uploaded["message"]["content"] == (content if background else [])
+    assert uploaded.get("thinking_duration_ms") == (420 if background else None)
+    assert ended["subtype"] == "task_notification"
+
+
 def test_collector_claude_final_flush_ends_with_a_subagent(sandbox, s3):
     sandbox.write(said("main"))
     folder = sandbox.sessions / "one" / "subagents"

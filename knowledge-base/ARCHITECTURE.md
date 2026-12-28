@@ -513,8 +513,10 @@ worker resumes its runs. A telemetry failure never fails the job
 In a Claude sandbox the [collector](../lib/cloud_telemetry_collector.py) merges new
 transcript records by time on each pass, preserving order within each file. A subagent
 joins the stream once its `.meta.json` names the call that launched it. Its final
-`end_turn` reply produces a completion notification. A foreground reply contributes
-only its message ID and usage. The collector skips a later matching `queued_command`
+`end_turn` reply produces a completion notification. Unless `run_in_background` is a
+boolean, the collector follows the [host](../lib/telemetry.py) and treats `Agent`
+as background and `Task` as foreground. Only foreground replies are reduced to
+message ID and usage. The collector skips a later matching `queued_command`
 and forwards only the IDs and status of other queued notifications. Thinking records
 carry Claude's reported duration in milliseconds. The batch header carries the model
 and a running count of main-thread prompts and tool-result records. At finish the
