@@ -71,7 +71,9 @@ child's issue number and its parent issue and PR in `split_lineage`.
 repository, nearest parent first. Editing the child's `Split from` text cannot
 change its ancestry ([replay tests](../tests/test_dispatch_split.py)).
 A child holds or closes its split parent only when a trusted login wrote the
-child issue or `split_lineage` records it
+child issue or `split_lineage` records it. A child closed as not planned counts as
+done once an issue trusted the same way names it in `Split from` and that issue and
+all its own parts are done. With no such replacement the parent stays open
 ([close tests](../tests/test_split_parent_close.py)).
 
 The [feeder](../lib/feeder/runner.py) reads `split_lineage` once per poll.

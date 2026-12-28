@@ -893,7 +893,11 @@ class Feeder:
         triggers: dict[int, list[IssueRecord]] = {}
         for record in closed:
             parent = split_parent(record.body)
-            if record.reason == "completed" and parent is not None and trusted_parts(parent, (record,)):
+            if (
+                record.reason in ("completed", "not_planned")
+                and parent is not None
+                and trusted_parts(parent, (record,))
+            ):
                 triggers.setdefault(parent, []).append(record)
         noted: list[int] = []
         merged_parents: set[int] = set()
