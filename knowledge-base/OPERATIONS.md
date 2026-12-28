@@ -33,7 +33,10 @@ natural intake label releases nothing
 
 For projects explicitly listing their target in `ci.branches`, Factory checks
 the current branch restrictions, exact-tip push workflows and check runs on
-both commits before merging. Such targets must publish push CI. Configure
+both commits before merging. A check pinned to a GitHub App needs a success
+from that app. External approval also checks the fast-forward target, even
+when the configured finish line is ready for review. A blocked external ship
+can raise the same alert without joining the queue. Such targets must publish push CI. Configure
 `ci.required_checks` with names common to both revisions. An enforced update
 restriction, incomplete read or missing evidence keeps the PR waiting. The
 operator gets a `base-ci` flag and a deduplicated stale-CI wake after ten

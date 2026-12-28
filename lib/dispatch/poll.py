@@ -337,6 +337,7 @@ class PollMixin:
         return True
 
     def _reset_cycle_state(self, source: PollSource) -> None:
+        self._external_base_waits.clear()
         self._polled = {}
         self._fresh_reads = {}
         self._ci_log_failures = set()

@@ -1,6 +1,6 @@
 """The dispatcher's queue membership and its last observations for Mission Control.
 
-Only ticket_state and needs_attention determine membership. Observations
+External base waits are observations only. Only ticket_state and needs_attention determine membership. Observations
 are disposable, never authorize a merge, and contain no log or comment text.
 detail names the workflow runs or checks a CI_BLOCKED wait needs a person for.
 """
@@ -11,7 +11,7 @@ import sqlite3
 from collections import Counter
 from collections.abc import Mapping, Sequence
 
-from lib import epoch
+from lib import epoch, protected_base
 from lib.dispatch.constants import STACK_PARENT_CLOSED, UPDATE_CI_WAIT_SECONDS
 from lib.dispatch.types import CI_STATUSES, TrackedTicket
 
@@ -95,12 +95,15 @@ def _facts(ticket: TrackedTicket | None) -> tuple[str | None, str, str]:
 def record(
     connection: sqlite3.Connection, members: Sequence[sqlite3.Row],
     tickets: Mapping[Key, TrackedTicket], waits: Mapping[Key, str], now: float,
+    *, external: Mapping[Key, tuple[str, str]] | None = None,
 ) -> None:
-    """One bounded row per member. Restart the wait clock when the head or blocker changes."""
+    """External ships can wait on a protected base without joining the queue."""
+    blocked = {key: value for key, value in (external or {}).items()
+               if key in tickets and tickets[key].current_head == value[1] and not tickets[key].merged}
     updates = []
     for row in members:
         key = (row["repo"], row["ticket_id"])
-        reason = waits.get(key)
+        reason = protected_base.WAIT if key in blocked else waits.get(key)
         head, ci, base = _facts(None if reason in ("error", "unread", "base-mismatch") else tickets.get(key))
         if reason is None:
             if head is None:
@@ -126,6 +129,10 @@ def record(
             detail = "".join(char if char.isprintable() else " " for char in waits_for)[:DETAIL_LIMIT]
         updates.append((*key, row["approve_comment_id"], row["approved_head"], row["workflow_state"],
                         head, ci, base, reason, now, now, detail))
+    for key in blocked.keys() - {(row["repo"], row["ticket_id"]) for row in members}:
+        approval, approved = blocked[key]
+        updates.append((*key, approval, approved, "waiting-external", *_facts(tickets[key]),
+                        protected_base.WAIT, now, now, None))
     connection.executemany(
         """
         INSERT INTO merge_queue_observations
@@ -142,12 +149,16 @@ def record(
             observed_at = excluded.observed_at, detail = excluded.detail
         """, updates,
     )
-    connection.execute(f"""
-        DELETE FROM merge_queue_observations AS obs WHERE NOT EXISTS (
+    orphans = connection.execute(f"""
+        SELECT repo, ticket_id FROM merge_queue_observations AS obs WHERE NOT EXISTS (
             SELECT 1 FROM ticket_state
             WHERE ticket_state.repo = obs.repo AND ticket_state.ticket_id = obs.ticket_id AND {MEMBER}
         )
-    """)
+    """).fetchall()
+    connection.executemany(
+        "DELETE FROM merge_queue_observations WHERE repo = ? AND ticket_id = ?",
+        [tuple(key) for key in orphans if tuple(key) not in blocked],
+    )
 
 
 def blocked_ci(connection: sqlite3.Connection, key: Key, head: str | None) -> tuple[str, str] | None:

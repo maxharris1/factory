@@ -264,6 +264,7 @@ class DispatcherBase:
         self._stop_reader: Callable[[TrackedTicket], TrackedTicket] | None = None
         # Repos (lowercased) that merged a PR this poll: one merge each (#130).
         self._merged_repos: set[str] = set()
+        self._external_base_waits: dict[tuple[str, str], tuple[str, str]] = {}
         self._queue_waits: dict[tuple[str, str], str] = {}
         # PR heads whose merge base was no longer the base branch's tip.
         self._stale_heads: dict[tuple[str, str], str] = {}

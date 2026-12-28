@@ -834,7 +834,8 @@ class MergeQueueMixin:
                 (CI_BEHIND_BASE_WORKFLOW,),
             )
             merge_queue_status.record(
-                connection, members, self._polled | self._fresh_reads, self._queue_waits, self.queue.now()
+                connection, members, self._polled | self._fresh_reads, self._queue_waits, self.queue.now(),
+                external=self._external_base_waits,
             )
             self._flag_unread_bases(connection)
             connection.execute(
@@ -1364,13 +1365,7 @@ class MergeQueueMixin:
         head = self._stale_heads.get((ticket.repo.lower(), ticket.ticket_id))
         return head is not None and head == ticket.current_head
 
-    def _stale_base_wait(self, ticket: TrackedTicket, head: str) -> QueueWait | None:
-        """The last check before a merge: head must hold the base branch's tip, or
-        its green CI ran on a base that is gone. GitHub reports "behind" only where
-        a rule requires up-to-date branches. A push between this read and the merge
-        is not seen; that gap is accepted."""
-        key = (ticket.repo.lower(), ticket.ticket_id)
-        base = ticket.pr_base or ticket.factory.base_branch
+    def _protected_base_wait(self, ticket: TrackedTicket, base: str, head: str) -> QueueWait | None:
         if base in (ticket.factory.ci_branches or ()):
             try:
                 check = self._review_actions(ticket).protected_base_wait
@@ -1379,6 +1374,17 @@ class MergeQueueMixin:
                 detail = f"base CI unreadable ({type(exc).__name__})"
             if detail is not None:
                 return QueueWait(protected_base.WAIT, f"{base}: {detail}")
+        return None
+
+    def _stale_base_wait(self, ticket: TrackedTicket, head: str) -> QueueWait | None:
+        """The last check before a merge: head must hold the base branch's tip, or
+        its green CI ran on a base that is gone. GitHub reports "behind" only where
+        a rule requires up-to-date branches. A push between this read and the merge
+        is not seen; that gap is accepted."""
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        base = ticket.pr_base or ticket.factory.base_branch
+        if wait := self._protected_base_wait(ticket, base, head):
+            return wait
         if self._stale_heads.get(key) != head:
             try:
                 moved = self._review_actions(ticket).base_moved(ticket, base=base, head=head)

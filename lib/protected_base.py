@@ -19,24 +19,32 @@ def _rows(payload: object, key: str) -> list[dict]:
     return rows
 
 
-def _required(rules: list, branch: dict) -> set[str]:
-    required = set()
-    protection = branch.get("protection", {})
-    for context in protection.get("required_status_checks", {}).get("contexts", []):
-        if not isinstance(context, str) or not context:
+Required = set[tuple[str, int | None]]
+
+
+def _required(rules: list, branch: dict) -> Required:
+    required: Required = set()
+
+    def add(name, app=None):
+        if not isinstance(name, str) or not name:
             raise ValueError("invalid required context")
-        required.add(context)
+        if app is not None and (type(app) is not int or (app < 1 and app != -1)):
+            raise ValueError("invalid required integration")
+        required.add((name, None if app == -1 else app))
+
+    classic = branch.get("protection", {}).get("required_status_checks", {})
+    for context in classic.get("contexts", []):
+        add(context)
+    for item in classic.get("checks", []):
+        add(item["context"], item.get("app_id"))
     for rule in rules:
         if rule["type"] == "required_status_checks":
             for item in rule["parameters"]["required_status_checks"]:
-                name = item["context"]
-                if not isinstance(name, str) or not name:
-                    raise ValueError("invalid ruleset context")
-                required.add(name)
+                add(item["context"], item.get("integration_id"))
     return required
 
 
-def _checks_green(read: Callable, sha: str, patterns: tuple[str, ...], required: set[str]) -> bool:
+def _checks_green(read: Callable, sha: str, patterns: tuple[str, ...], required: Required) -> bool:
     rows = _rows(read(f"commits/{sha}/check-runs?filter=latest&per_page=100"), "check_runs")
     if any(r.get("head_sha") != sha or r.get("status") != "completed"
            or r.get("conclusion") not in ("success", "neutral", "skipped") for r in rows):
@@ -55,9 +63,17 @@ def _checks_green(read: Callable, sha: str, patterns: tuple[str, ...], required:
         if not matches or any(r["conclusion"] != "success" for r in matches):
             return False
     contexts = {s["context"] for s in statuses}
-    return all((name in passed or name in contexts) and all(
-        r["conclusion"] == "success" for r in rows if r["name"] == name
-    ) for name in required)
+    for name, app in required:
+        matches = [r for r in rows if r["name"] == name]
+        if any(r["conclusion"] != "success" for r in matches):
+            return False
+        if app is None:
+            if not matches and name not in contexts:
+                return False
+        elif not any((r.get("app") or {}).get("id") == app for r in matches):
+            # Commit statuses alone do not establish a particular integration.
+            return False
+    return True
 
 
 def blocker(read: Callable, base: str, head: str, patterns: tuple[str, ...]) -> str | None:

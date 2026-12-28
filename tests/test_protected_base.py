@@ -154,3 +154,51 @@ def test_lock_arriving_during_read_stops_merge():
     data = evidence()
     policy = iter([data[RULES], [{"type": "update"}]])
     assert "restrictions" in blocker(lambda k: next(policy) if k == RULES else data[k], "main", HEAD, ())
+
+
+@pytest.mark.parametrize("revision", [BASE, HEAD])
+@pytest.mark.parametrize("source", ["ruleset", "classic"])
+def test_required_check_respects_integration(revision, source):
+    data = evidence()
+    if source == "ruleset":
+        data[RULES][0]["parameters"]["required_status_checks"][0]["integration_id"] = 15
+    else:
+        data["branches/main"]["protection"] = {
+            "required_status_checks": {"checks": [dict(context="build", app_id=15)]}
+        }
+    for tip in BASE, HEAD:
+        data[checks(tip)]["check_runs"][0]["app"] = {"id": 15}
+    assert check(data) is None
+    job = data[checks(revision)]["check_runs"][0]
+    job["app"] = {"id": 34}
+    assert check(data)
+    del job["app"]
+    assert check(data)
+
+
+@pytest.mark.usefixtures("every_wake_reaches_grok")
+@pytest.mark.parametrize("finish", ["ready-for-review", "merge"])
+def test_external_approval_observes_protected_target(tmp_path, finish):
+    from tests.test_merge_queue_gate import after_board, post_ok
+
+    board = after_board(tmp_path)
+    board.factory = replace(board.factory, finish_line=finish, ci_branches=("main",))
+    calls = []
+    board.actions.protected_base_wait = lambda *a, **kw: calls.append(kw) or "base red"
+    pr = board.open("42", sha(1))
+    board.build_and_approve(pr)
+    post_ok(board, pr)
+    assert calls and calls[-1] == {"base": "main", "head": pr.head}
+    assert not board.actions.fast_forwards
+    board.now[0] += GRACE + 1
+    board.poll()
+    board.poll()
+    assert not board.actions.fast_forwards
+    assert reason(board, "42") == WAIT
+    assert len([r for r in needs_attention(board) if r[0] == WAIT]) == 1
+    assert len(board.jobs("ci-stale")) == 1
+    board.actions.protected_base_wait = lambda *a, **kw: None
+    board.poll()
+    board.poll()
+    assert board.actions.fast_forwards == [("main", pr.head)]
+    assert not [r for r in needs_attention(board) if r[0] == WAIT]
