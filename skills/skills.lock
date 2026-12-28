@@ -589,7 +589,7 @@ factory:
   headless-review/SKILL.md: d2dc95bedf1831153dc1262a224413f40bee51bc965604fe190e3eeedf43dd8d
   init-project/SKILL.md: f9e53b0239f54935e211feba7e140c143a57a02ccece5dffb5335dcb479e0bc7
   journey-verifier/SKILL.md: 34e27f4da9a9df9a2b5cd8ea1727f4275f2624e426f30de0896781e1f5501b53
-  orchestrator/SKILL.md: 9fe7d3b50da7a8263a13be35e854746a334dc9b9c1f6cca726d0333a22e675bf
+  orchestrator/SKILL.md: 27b0864c81276d913e534499754bf714a8f69d1f8b7d1b83ae25489b120bd3a9
   verify-factory/SKILL.md: d2ff1a6b0d0711da3a3500b61abc5e2b64fb777112df78ab9384309596e0e41b
   verify-factory/browser_errors.py: b1cdcf98fefc74c5e09e0907106b3f591954fed2d0d85df61f88e15a1c911fab
   verify-factory/features/README.md: 59c7cbfac9fc75ba29c5bf508ef277d34b6550db610479c167d9cfa752aefa7c
