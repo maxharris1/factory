@@ -547,12 +547,15 @@ overrides persist in audited SQLite tables (`venue_settings_audit`,
 via [settings apply](../lib/settings_apply.py) and surfaced in Mission Control
 (`accounts.html` and `ticket.html`; [venue tests](../tests/test_venue_routing.py),
 [Mission Control tests](../tests/test_venue_mission_control.py)). On the Floor
-(`index.html`), the separate `#fl-cloud` working box stays visible beside local
-machine boxes in a `STANDBY`/`PAUSED` state at 0% / `local-only` defaults (linking
+(`index.html`), the separate `#fl-cloud` working box stays visible first, above local
+machine boxes, in a `STANDBY`/`PAUSED` state at 0% / `local-only` defaults (linking
 directly to `Where jobs run`) and expands into live slot tiles plus dashed idle
 slots whenever cloud dev is active, queued, or enabled (separate from `QA`),
 while cloud dev jobs display `☁ cloud` indicators on Floor tiles, Tickets
 (`tickets.html`), and Ticket Story (`ticket.html`; [cloud slots UI tests](../tests/test_cloud_slots_ui.py)).
+The Floor and Accounts hide a disabled device that holds no slot or local job.
+Machine folds its card, with `Turn on`, under a closed `Turned off` list
+([machine tests](../tests/test_dashboard_machine.py)).
 
 At dispatch, [queue/dispatch helpers](../lib/dispatch/helpers.py) stamp
 `jobs.detail.venue` (with `cloud_held` when `cloud-only` has no cloud capacity).

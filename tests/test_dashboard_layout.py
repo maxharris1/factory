@@ -557,9 +557,9 @@ def test_script_renders_the_main_page_live(tmp_path: Path) -> None:
     assert out["text"]["mc-inbox-n"] == "2"
     work = out["dump"]["fl-work"]
     assert f"a.tile.codex[href={ticket_page_href(_job_row(snapshot, 'r-codex-'))}]" in work
-    for needle in ("cleffy#13", "codex", "review", "3/3", "T+ ", "overdue", "DISABLED",
-                   "stale"):
+    for needle in ("cleffy#13", "codex", "review", "3/3", "T+ ", "overdue", "stale"):
         assert needle in out["text"]["fl-work"], (needle, work)
+    assert "[data-device=box]" in work and "[data-device=mac]" not in work  # mac is disabled and idle
     # #63 FU-1: pc holds 2 slots with 1 job running; the lane is full.
     pc = work[work.index("[data-device=pc]") :]
     pc = pc[: pc.index("[data-device=", 1)] if "[data-device=" in pc[1:] else pc

@@ -76,6 +76,39 @@ def test_a_process_reaped_right_after_the_signal_probe_is_not_alive(
 
 
 @needs_proc
+def test_a_process_caught_while_its_parent_reaps_it_is_not_alive(monkeypatch: pytest.MonkeyPatch) -> None:
+    child = _child()
+    real_read = Path.read_text
+
+    def read_text(path: Path, *args, **kwargs) -> str:
+        text = real_read(path, *args, **kwargs)
+        if path != Path(f"/proc/{child.pid}/stat"):
+            return text
+        head, _, tail = text.rpartition(") ")
+        return f"{head}) X{tail[1:]}"
+
+    try:
+        monkeypatch.setattr(Path, "read_text", read_text)
+        assert not alive(child.pid)
+    finally:
+        child.kill()
+        child.wait()
+
+
+@pytest.mark.parametrize(("listing", "columns"), [(procs.processes, "7"), (procs.orphans, "1 0 00:05")])
+def test_a_ps_listing_leaves_out_exited_processes(tmp_path: Path, monkeypatch, listing, columns: str) -> None:
+    ps = tmp_path / "ps"
+    ps.write_text(f"""#!/bin/sh
+echo '101 {columns} Ss sleep 60'
+echo '102 {columns} Zs [sleep] <defunct>'
+echo '103 {columns} Xs [sleep]'
+""", encoding="utf-8")
+    ps.chmod(0o755)
+    monkeypatch.setattr(procs, "SYSTEM_PATH", str(tmp_path))
+    assert [(proc.pid, proc.command) for proc in listing()] == [(101, "sleep 60")]
+
+
+@needs_proc
 def test_open_files_skips_an_fd_that_closes_mid_scan(tmp_path: Path, monkeypatch) -> None:
     held = tmp_path / "held"
     closing = tmp_path / "closing"

@@ -90,7 +90,8 @@ def _devices(snapshot: dict) -> dict:
     out["slots"]["devices"] = [
         {"name": "box", "slot_max": 3, "held": 0, "enabled": True, "placeholder": False, "harnesses": []},
         {"name": "pc", "slot_max": 6, "held": 5, "enabled": True, "placeholder": False, "harnesses": []},
-        {"name": "mac", "slot_max": 4, "held": 0, "enabled": False, "placeholder": False, "harnesses": []},
+        {"name": "mac", "slot_max": 4, "held": 1, "enabled": False, "placeholder": False, "harnesses": []},
+        {"name": "gone", "slot_max": 4, "held": 0, "enabled": False, "placeholder": False, "harnesses": []},
         {"name": "spare", "slot_max": 2, "held": 0, "enabled": True, "placeholder": True, "harnesses": []},
         {"name": "lab", "slot_max": None, "held": 1, "enabled": True, "placeholder": False, "harnesses": []},
     ]
