@@ -35,8 +35,11 @@ from lib.queue import (
     PRE_READY_PASSED,
     PRE_READY_RETRY,
     PRE_READY_UNAVAILABLE,
+    Proof,
+    SQLiteJobQueue,
 )
 from lib.redact_output import redact_output
+from lib.wait import retry_locked
 from lib.worktrees import NO_CLONE_HOOKS, WorktreeError, clean_settings
 
 if TYPE_CHECKING:
@@ -93,6 +96,30 @@ class HeadCheck:
     ci_base: bool = False
     ci_defining_paths: tuple[str, ...] = ()
     deferred_event: str | None = None
+
+
+@dataclass(frozen=True, repr=False)
+class HeadCheckRecorder:
+    queue: SQLiteJobQueue
+    job_id: str
+    comment_id: str
+    head: str
+    proof: Proof | None
+
+    def passed(self, check: HeadCheck, reason: str | None = None) -> None:
+        self._record(check.passed_event, reason, check.spec.command)
+
+    def deferred(self, check: HeadCheck, reason: str) -> None:
+        assert check.deferred_event is not None
+        self._record(check.deferred_event, reason, None)
+
+    def _record(self, event: str, reason: str | None, command: str | None) -> None:
+        retry_locked(
+            lambda: self.queue.record_head_check(
+                self.job_id, event=event, comment_id=self.comment_id,
+                head=self.head, reason=reason, command=command, proof=self.proof,
+            )
+        )
 
 
 @dataclass(frozen=True)
@@ -308,6 +335,15 @@ def committed_checkout(worktree: Path, head: str, *, factory_made: bool = False)
         finally:
             if not factory_made or _settings_cleaned(worktree):
                 _git(worktree, "worktree", "remove", "--force", str(path))
+
+
+@contextmanager
+def checkout_clone(checkout: Callable[[], AbstractContextManager[Path]]) -> Iterator[Path]:
+    with checkout() as path:
+        common = _git(path, "rev-parse", "--git-common-dir")
+        if not common:
+            raise WorktreeError("cannot find the checkout's Git directory")
+        yield path / common
 
 
 def _settings_cleaned(worktree: Path) -> bool:

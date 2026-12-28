@@ -143,6 +143,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Protocol
 
@@ -180,6 +181,7 @@ from lib.ownership import Blocked
 from lib.pre_ready import (
     ContextUnavailable,
     HeadCheck,
+    HeadCheckRecorder,
     PreReadyResult,
     check_environ,
     fault_reason,
@@ -187,7 +189,7 @@ from lib.pre_ready import (
     planned,
 )
 from lib.pre_ready import run as run_check
-from lib.pre_ready_ci import left_to_run
+from lib.pre_ready_ci import clean_update_target, left_to_run
 from lib.pstack_pin import LOCK_PATH, ROOT as FACTORY_CHECKOUT
 from lib.queue import (
     CHECK_RETRY_DELAYS,
@@ -195,6 +197,7 @@ from lib.queue import (
     PRE_READY_EVENTS,
     ClaimProofError,
     Job,
+    JobRequest,
     Proof,
     QueueError,
     SQLiteJobQueue,
@@ -1695,7 +1698,9 @@ class Waiter:
             if rejected is not None:
                 found.append(rejected)
             if not found:
-                return self._refused_by_head_checks(job_id, comment_id, proof, config, expected, read)
+                return self._refused_by_head_checks(
+                    job_id, comment_id, proof, config, expected, read, job.request
+                )
             detail = "; ".join(found)
             retry_locked(
                 lambda: self.queue.record_invalid_handoff(
@@ -1722,6 +1727,7 @@ class Waiter:
         config: OrchConfig,
         expected: Expected,
         read: Read,
+        request: JobRequest,
     ) -> str | None:
         """#503, #1463: a fitting ready runs the base factory.md's head checks
         at the ready's head, in a throwaway worktree of the shared clone (the
@@ -1732,25 +1738,20 @@ class Waiter:
             return None
         source = GhContextSource(config, retry_log=lambda line: self.log(f"job {job_id}: {line}"))
 
-        def passed(check: HeadCheck, reason: str | None = None) -> None:
-            retry_locked(
-                lambda: self.queue.record_head_check(
-                    job_id, event=check.passed_event, comment_id=comment_id,
-                    head=ready.head, reason=reason, command=check.spec.command, proof=proof,
-                )
-            )
-
+        record = HeadCheckRecorder(self.queue, job_id, comment_id, ready.head, proof)
+        checkout = partial(detached_checkout, work_root(None), expected.repo, ready.head, url_template(None))
         unmet = first_unmet(
             source,
             expected.repo,
             ready.base,
             ready.head,
-            lambda: detached_checkout(work_root(None), expected.repo, ready.head, url_template(None)),
+            checkout,
             approvals(config),
-            passed,
+            record.passed,
             lambda checks: left_to_run(
-                checks, expected.repo, ready, read, passed,
+                checks, expected.repo, ready, read, record.passed,
                 lambda line: self.log(f"job {job_id}: {line}"),
+                clean_update=clean_update_target(request, checkout, record.deferred),
             ),
         )
         if unmet is None:
@@ -1897,7 +1898,7 @@ class Waiter:
             spec = factory.pre_ready if name == "pre_ready" else factory.ci_local_gate
             if spec is None:
                 return None
-            if name == "pre_ready" and factory.ci_required_checks:
+            if name == "pre_ready":
                 proven = self._proven_by_ci(job_id, factory, head)
                 if proven is not None:
                     return PreReadyResult("passed", proven, "", head, proven_by_ci=True), spec.command
@@ -1918,15 +1919,24 @@ class Waiter:
             self.log(f"job {job_id}: {line}")
 
         reasons: list[str] = []
+
+        def proven(_check: HeadCheck, reason: str) -> None:
+            reasons.append(reason)
+
         try:
             with self.queue.connect() as connection:
                 row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-                expected = expected_for(job_from_row(row, connection), self.bot)
+                job = job_from_row(row, connection)
+            checkout = partial(detached_checkout, work_root(None), job.request.repo, head, url_template(None))
+            target = clean_update_target(job.request, checkout, proven, require_green=True)
+            if target is None and not factory.ci_required_checks:
+                return None
+            expected = expected_for(job, self.bot)
             read = retrying(gh_reader(), log)
             ready = ready_at(expected, str(row["handoff_comment_id"]), read)
             if ready is not None and ready.head == head:
                 checks = tuple(check for check in planned(factory, ready.base) if check.name == "pre_ready")
-                left_to_run(checks, expected.repo, ready, read, lambda _check, why: reasons.append(why), log)
+                left_to_run(checks, expected.repo, ready, read, proven, log, clean_update=target)
         except (ReadError, ValueError, sqlite3.Error, OSError) as exc:
             log(f"pre_ready runs: required CI not read ({_one_line(exc)})")
         return reasons[0] if reasons else None

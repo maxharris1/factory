@@ -20,7 +20,8 @@ from lib.dispatch.types import (
 from lib.github_actions import WORKFLOW_RUNS_UNREAD, GitHubReviewActions, PullHead
 from lib.handoff_check import GH_TIMEOUT_SECONDS, Read, ReadyAt
 from lib.hold import held_paths
-from lib.pre_ready import HeadCheck
+from lib.pre_ready import HeadCheck, checkout_clone
+from lib.queue import JobRequest
 from lib.update_check import clean_merge
 
 DeferredCI = Literal["green", "pending", "failed", "fallback"]
@@ -37,6 +38,19 @@ class CleanUpdateTarget:
     approved_head: str
     clone: Callable[[], AbstractContextManager[Path]]
     deferred: Callable[[HeadCheck, str], None]
+    require_green: bool = False
+
+
+def clean_update_target(
+    request: JobRequest,
+    checkout: Callable[[], AbstractContextManager[Path]],
+    deferred: Callable[[HeadCheck, str], None],
+    *,
+    require_green: bool = False,
+) -> CleanUpdateTarget | None:
+    if request.action != "update-from-main" or not request.head:
+        return None
+    return CleanUpdateTarget(request.head, lambda: checkout_clone(checkout), deferred, require_green)
 
 
 def left_to_run(
@@ -61,10 +75,12 @@ def left_to_run(
                 why = getattr(exc, "safe_detail", None) or type(exc).__name__
                 log(f"{check.name} runs: clean-update deferral not read ({why})")
                 deferral = None
-            if deferral is not None:
+            if deferral is None:
+                left.append(check)
+            else:
                 clean_update.deferred(check, deferral)
                 log(f"{check.name} at {ready.head}: {deferral}")
-                continue
+            continue
         try:
             proven = bool(check.required_ci) and _proven(check, repo, ready, read, log)
         except Exception as exc:
@@ -113,8 +129,12 @@ def _deferral(
     if not merged.clean or held_paths(check.ci_defining_paths, merged.delta_paths):
         return None
     state = _own_ci(check, repo, ready.head, pull, github, log)
-    if state is None or _open_at(read(path), ready) != pull:
+    if state is None or (update.require_green and state != "green"):
         return None
+    if _open_at(read(path), ready) != pull:
+        return None
+    if update.require_green:
+        return f"not run, CI green at {ready.head}"
     return f"deferred to GitHub CI on a clean update-from-main: CI {state} at {ready.head}"
 
 

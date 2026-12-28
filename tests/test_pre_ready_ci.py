@@ -27,7 +27,7 @@ from lib.github_actions import (
 )
 from lib.handoff_check import ReadyAt, gh_reader
 from lib.pre_ready import CI_DEFINING_PATHS, HeadCheck, planned
-from lib.pre_ready_ci import CleanUpdateTarget, deferred_ci_state, left_to_run
+from lib.pre_ready_ci import CleanUpdateTarget, clean_update_target, deferred_ci_state, left_to_run
 from lib.queue import (
     CHECK_DEFERRED_EVENTS,
     PRE_READY_DEFERRED,
@@ -664,12 +664,16 @@ def test_a_conflict_resolution_runs_the_check(update: Update) -> None:
     assert update.runs_locally(checks_of())
 
 
-def test_a_merge_with_an_extra_edit_runs_the_check(update: Update) -> None:
+def push_with_extra_edit(update: Update) -> None:
     update.push()
     update.repo.write("extra.py", "y = 1\n")
     update.repo.git("add", "-A")
     update.repo.git("commit", "-q", "--amend", "--no-edit")
     update.at(update.repo.git("rev-parse", "HEAD"))
+
+
+def test_a_merge_with_an_extra_edit_runs_the_check(update: Update) -> None:
+    push_with_extra_edit(update)
     assert update.runs_locally(checks_of())
 
 
@@ -839,3 +843,135 @@ def test_without_a_clean_update_target_nothing_is_deferred(update: Update, green
     assert update.left(checks_of(REQUIRED), clean=False) == ([] if green else ["pre_ready"])
     assert update.deferred == []
     assert update.skipped == ([("pre_ready", NOT_RUN)] if green else [])
+
+
+@pytest.mark.parametrize("action, head", [
+    ("plan", sha(1)), ("build", sha(1)), ("fix", sha(1)), ("update-from-main", None),
+])
+def test_only_updates_with_an_approved_head_can_defer(action, head) -> None:
+    from tests.test_brief import job
+
+    request = job(action, head=head).request
+    assert clean_update_target(request, nullcontext, lambda check, reason: None) is None
+
+
+def submit_ready(
+    update: Update, path: str, monkeypatch, command: str, ci: dict | None, *, action: str = "update-from-main",
+):
+    from lib.cli import main
+    from lib.job_token import PROOF_ENV
+    from lib.queue import job_from_row
+    from tests.pool_helpers import CLAIM_HASH, CLAIM_PROOF
+    from tests.test_brief import detail
+    from tests.test_local_gate import _serve_factory_md
+    from tests.test_waiter import FakeSpawn, enqueue
+    from tests.test_waiter_remote import _finish_run, make_waiter, remote_machines
+
+    root = update.repo.root.parent
+    spawn = FakeSpawn()
+    waiter, queue, db = make_waiter(root, remote_machines(root, box_enabled=False), spawn)
+    waiter.orch_yml = remote._orch_yml(root)
+    job_id = enqueue(
+        queue, "a", action=action, head=update.approved,
+        detail=detail(action=action, pr_number=7, gitBranchName=BRANCH),
+    )
+    if path == "box":
+        monkeypatch.setenv(PROOF_ENV, CLAIM_PROOF)
+        monkeypatch.setenv("ORCH_JOB_WORKTREE", str(update.repo.root))
+        job = queue.claim("claude", token_hash=CLAIM_HASH)
+        assert job is not None
+    else:
+        monkeypatch.setenv("ORCH_WORK_ROOT", str(root / "work"))
+        monkeypatch.setenv("ORCH_GIT_URL_TEMPLATE", str(update.repo.root))
+        assert waiter.step() == job_id
+        with queue.connect() as connection:
+            row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            job = job_from_row(row, connection)
+    serve_handoff(update.store, job, COMMENT, pr_head=update.head, is_pr=False)
+    _serve_factory_md(update.store, factory_text(command, ci))
+
+    if path == "box":
+        assert main([
+            "job", "done", "claude-bot", job_id, "--handoff", COMMENT,
+            "--db", str(db), "--orch", str(waiter.orch_yml),
+        ]) == 0
+    else:
+        _finish_run(root, job_id, spawn, f"ORCH-HANDOFF: {COMMENT}\n")
+        waiter.step()
+    assert remote._row(db, job_id) == ("done", COMMENT)
+    return waiter, db, job_id
+
+
+@pytest.mark.parametrize("path", ["box", "remote"])
+@pytest.mark.parametrize("ci", [None, REQUIRED], ids=["observed", "required"])
+@pytest.mark.parametrize("state", ["queued", "running", "green"])
+def test_clean_update_ready_defers_to_ci(update: Update, path, ci, state, monkeypatch, tmp_path) -> None:
+    update.push()
+    marker = tmp_path / "runs"
+    if state == "green":
+        update.ci([shard(1)], [mine(ok, 1)])
+    elif state == "running":
+        update.ci(*CI_NOT_PROVEN["running"])
+    _, db, job_id = submit_ready(update, path, monkeypatch, f"echo ran >> {marker}", ci)
+    assert not marker.exists()
+    status = "green" if state == "green" else "pending"
+    reason = f"deferred to GitHub CI on a clean update-from-main: CI {status} at {update.head}"
+    assert _events(db, job_id) == [(PRE_READY_DEFERRED, f"{passed_detail(COMMENT, update.head)}: {reason}")]
+
+
+@pytest.mark.parametrize("path", ["box", "remote"])
+@pytest.mark.parametrize("case", [
+    "conflict", "extra edit", "no CI base", ".github/workflows/x.yml", "ci/run.sh", "build", "fix",
+])
+def test_ready_that_cannot_defer_runs_locally(update: Update, path, case, monkeypatch, tmp_path) -> None:
+    ci = {**FORCED, **REQUIRED}
+    if case == "conflict":
+        update.push(main_edits=(("app.py", "line 2\n", "line 2 main\n"),), resolve=take_ours)
+    elif case == "extra edit":
+        push_with_extra_edit(update)
+    else:
+        update.push(main_files=(case,) if "/" in case else ())
+    if case == "no CI base":
+        ci = {"branches": ["release"], "local_gate": {"command": "true", "timeout_seconds": 30}}
+    action = case if case in ("build", "fix") else "update-from-main"
+    marker = tmp_path / "runs"
+    command = f"echo ran >> {marker}"
+    if action == "update-from-main":
+        update.ci([shard(1)], [mine(ok, 1)])
+    _, db, job_id = submit_ready(update, path, monkeypatch, command, ci, action=action)
+    assert marker.read_text().splitlines() == ["ran"]
+    events = [(PRE_READY_PASSED, passed_detail(COMMENT, update.head, command))]
+    if case == "no CI base":
+        events.append(("local-gate-passed", passed_detail(COMMENT, update.head, "true")))
+    assert _events(db, job_id) == events
+
+
+@pytest.mark.parametrize("ci", [None, REQUIRED], ids=["observed", "required"])
+@pytest.mark.parametrize("green", [True, False])
+def test_clean_update_retry_requires_green_ci(update: Update, ci, green, monkeypatch, tmp_path) -> None:
+    from tests.test_local_gate_unavailable import _age_events, _waiting
+
+    update.push()
+    marker = tmp_path / "runs"
+    command = f"echo ran >> {marker} && exit 75"
+    update.ci([], [])
+    waiter, db, job_id = submit_ready(update, "remote", monkeypatch, command, ci)
+    assert [event for event, _ in _events(db, job_id)] == ["pre-ready-unavailable"]
+    _waiting(db, COMMENT, update.head)
+    with waiter.queue.connect() as connection:
+        connection.execute("UPDATE ci_waits SET reason = 'pre-ready-waiting'")
+    if green:
+        update.ci([shard(1)], [mine(ok, 1)])
+    else:
+        update.ci(*CI_NOT_PROVEN["running"])
+    _age_events(db, 31)
+    waiter.step()
+    assert marker.read_text().splitlines() == ["ran"] * (1 if green else 2)
+    events = _events(db, job_id)
+    assert PRE_READY_DEFERRED not in dict(events)
+    if green:
+        assert events[-1] == (
+            PRE_READY_PASSED, f"{passed_detail(COMMENT, update.head, command)}: not run, CI green at {update.head}"
+        )
+    else:
+        assert events[-1] == ("pre-ready-unavailable", f"{passed_detail(COMMENT, update.head)}: exit 75")
