@@ -68,6 +68,7 @@ from lib.feeder.store import (
     ensure_tables,
     interrupted_feeds,
     last_feeder_poll,
+    split_undecided,
 )
 from lib.feeder.template import (
     ORCHESTRATOR,
@@ -945,7 +946,8 @@ class Feeder:
                     continue
                 with self.write_scope(repo, ours=True):
                     outcome = close_split_parent(
-                        self.github, repo, parent, triggers.get(parent, ()), merged, label, trusted_parts
+                        self.github, repo, parent, triggers.get(parent, ()), merged, label, trusted_parts,
+                        partial(self._split_undecided, repo),
                     )
             except QuotaDeferred as exc:
                 errors += 1
@@ -1105,6 +1107,10 @@ class Feeder:
     def _merged_issues(self, repo: str, *, unnoted: bool = False) -> frozenset[int]:
         with self.queue.connect() as connection:
             return _merged_issues(connection, repo, unnoted=unnoted)
+
+    def _split_undecided(self, repo: str, issue: int) -> bool:
+        with self.queue.connect() as connection:
+            return split_undecided(connection, repo, issue)
 
     def _linear_intake(self, project: Project, state: str) -> Sequence[IntakeIssue]:
         """Issues of the Linear projects this Factory may take tickets from."""

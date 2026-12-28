@@ -59,8 +59,9 @@ non-negative integers that limit how many automatic splits, or automatic
 follow-up promotions, may chain from one original ticket. 0 disables
 automatic splitting or automatic follow-up promotion. 1 is recommended for a
 greenfield project. Absent, there is no limit. A bad value is an error under
-check-config and a warning elsewhere that falls back to 1. Both are only
-parsed today: issue #7766's later parts enforce them.
+check-config and a warning elsewhere that falls back to 1. An oversized plan
+at split.max_depth waits for a decision instead of splitting.
+follow_up.max_depth is only parsed today: issue #7766's later parts enforce it.
 
 review.start_before_ci is optional (issue #262): a boolean, default false.
 True queues the review as soon as a trusted ready lands while CI is still

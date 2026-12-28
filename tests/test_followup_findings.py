@@ -349,6 +349,10 @@ class FollowupActions(FakeReviewActions):
             raise SystemExit("crash after the issue was created")
         return number
 
+    def marked_issues(self, repo, marker, since) -> tuple[int, ...]:
+        del repo, since
+        return tuple(number for number, (_, body, _) in self.issues.items() if marker in body.splitlines())
+
     def comment_once(self, ticket, body, marker) -> None:
         if marker.startswith("<!-- orch-wake-skip "):
             super().comment_once(ticket, body, marker)

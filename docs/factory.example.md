@@ -54,7 +54,7 @@ ship: merge
 #   max_lines: 400
 #   max_criteria: 5
 #   padding_factor: 1.6  # estimate x factor, rounded up, must fit max_lines
-# split:  # optional; omitted, automatic splits may nest without limit. Parsed only: no Factory enforces it yet
+# split:  # optional; omitted, automatic splits may nest without limit. At the limit, a ticket whose plan is over the size line keeps its PR open and waits for a decision, with a comment that says why
 #   max_depth: 1  # recommended for a greenfield project. How many automatic splits may chain from one original ticket; 0 disables automatic splitting
 # ci:  # optional; the bases CI runs on. A PR into another base gets no CI wait, and briefs ask for local results
 #   branches: [main]  # must list base_branch; with local_gate set, a base not listed (a typo too) merges on that gate without waiting for CI
