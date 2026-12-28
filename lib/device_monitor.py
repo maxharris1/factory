@@ -49,7 +49,10 @@ whose job is no longer running (done, failed or timed out) and whose
   SIGKILL after KILL_AFTER_SECONDS, and the slot is kept until a later poll
   finds it gone. An unreachable device, a
   check that cannot tell, or a remote start with no recorded tag keeps
-  the slot.
+  the slot;
+* a worker recorded while machines.yml had the device in the other mode
+  (local or remote) cannot be checked, so its slot is kept until the
+  entry is put back.
 
 Lost. Each remote device still holding a slot is probed every poll:
 the worker checks above count, and a device that needed none (its jobs
@@ -215,6 +218,12 @@ def remote_target(
         )
     except RemoteError:
         return None
+
+
+def checkable(placement: Placement, device: Device) -> bool:
+    """False when the slot's worker was recorded while machines.yml had device in the
+    other mode, local or remote: no check made in this mode can find it gone."""
+    return not placement.remote_started if device.local else placement.worker_pid is None
 
 
 def read_memory(
@@ -506,7 +515,7 @@ class DeviceMonitor:
         forgotten: list[str],
     ) -> None:
         for slot in slots:
-            if self._local_slot_free(slot, stopped):
+            if checkable(slot.placement, device) and self._local_slot_free(slot, stopped):
                 self._release(slot, released)
             elif (
                 not device.enabled
@@ -533,8 +542,10 @@ class DeviceMonitor:
         except ProcessesUnknown:
             return
         if tree is None or not members:
-            gone = not self.alive(orphan.runner_pid, orphan.runner_start) and not self.alive(
-                orphan.worker_pid, orphan.worker_start
+            gone = (
+                orphan.worker_pid is not None  # else its worker was started on a remote device
+                and not self.alive(orphan.runner_pid, orphan.runner_start)
+                and not self.alive(orphan.worker_pid, orphan.worker_start)
             )
             self.pool.forget_orphan(orphan.job_id, confirmed_gone=gone)
             forgotten.append(orphan.job_id)
@@ -619,7 +630,7 @@ class DeviceMonitor:
                 device, placement.harness, placement.job_id, placement.worker_tag
             )
             finished = slot.job_state != "running"
-            if finished and not placement.remote_started and not self.alive(
+            if finished and never_started(placement) and not self.alive(
                 placement.runner_pid, placement.runner_start
             ):
                 self._release(slot, released)  # no worker was ever started

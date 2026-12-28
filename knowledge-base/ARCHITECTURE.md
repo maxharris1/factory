@@ -207,7 +207,13 @@ Each such claim is an attempt in `qa_proof_attempts`, which is never pruned. A s
 rechecks the claimed pair as it records the worker, and a refused start launches
 nothing and requeues the job. A submitted attempt settles only when its worker is
 confirmed gone or its harness provably never ran. The requeue or failure that proves
-a harness never ran settles it in the same transaction. A timeout cannot fail that job.
+a harness never ran settles it in the same transaction. A worker is not confirmed gone
+while a process of its box run is left, or after `machines.yml` switches its device
+between local and remote: a held slot is then kept with its attempt. When a new runner
+takes over a held slot, dropping the confirmed-gone worker settles that worker's attempt
+in the same transaction. A later start on that slot rechecks the pair and records a new
+submitted attempt. If nothing starts, the job can requeue and be placed again.
+A timeout cannot fail that job.
 After a link drop or device loss the same row can return to the queue with the
 attempt still submitted. While the requirement applies, that submission blocks
 claims, starts, retries and [failover](../lib/dispatch/jobs.py) for the same
