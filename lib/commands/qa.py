@@ -36,6 +36,7 @@ from lib.qa_storage import S3Storage, StorageError, check_id, sweep
 from lib.queue import QueueError
 from lib.update_check import merge_base
 from lib.wait import WaitError, open_queue
+from lib.write_gate import WriteGate
 from lib.commands.common import (
     _Parser, _db_path, _device_pool, _exit_on_term, _machines_config, _machines_path, _runtime_config,
 )
@@ -511,6 +512,10 @@ def _qa_runtime(
         except Exception:
             line = "cursor transport=unknown state=unknown"
         print(f"orch qa-worker: {line}", file=sys.stderr, flush=True)
+
+    def log(line: str) -> None:
+        print(f"orch qa-worker: {line}", file=sys.stderr, flush=True)
+
     return QaWorker(
         queue,
         runners=runners,
@@ -524,7 +529,8 @@ def _qa_runtime(
         serving=serving_accounts_for(runners),
         pool_machines=machines_now,
         recipient_serving=recipient_serving(machines_now),
-        log=lambda line: print(f"orch qa-worker: {line}", file=sys.stderr, flush=True),
+        log=log,
+        gate=WriteGate(queue.connect, config, log, pull_body=lambda repo, number: source.github.pull_body(repo, number)),
         evidence={p.repo.lower(): p.qa_storage for p in config.projects if p.qa_storage},
         linear=HttpLinear(linear_key) if linear_key else None,
         place=(lambda connection, job_id, repo: True) if pool is None else pool.place_qa,

@@ -163,6 +163,7 @@ query FactoryOpenIssuesUpdatedSince(
   }
 }
 """.strip()
+LINEAR_ASSIGNEE_QUERY = "query($issue: String!) { issue(id: $issue) { assignee { id } } }"
 LINEAR_CLOSED_AT = {"canceled": "canceledAt", "completed": "completedAt"}
 LINEAR_READY_MUTATION = """
 mutation FactoryReadyForReview($issue: String!, $state: String!) {
@@ -179,6 +180,7 @@ LINEAR_DISCOVERY_SHARE = 0.25
 LINEAR_SEARCH_COMPLEXITY = 116
 LINEAR_ASSIGNED_SEARCH_COMPLEXITY = 171
 LINEAR_ISSUE_COMPLEXITY = 781
+LINEAR_ASSIGNEE_COMPLEXITY = 5
 LINEAR_COMMENTS_COMPLEXITY = 505
 LINEAR_STATES_COMPLEXITY = 250
 LINEAR_OPEN_ISSUES_COMPLEXITY = 250
@@ -469,6 +471,8 @@ def _linear_request_complexity(query: object) -> int:
         return LINEAR_ASSIGNED_SEARCH_COMPLEXITY
     if query == LINEAR_COMMENTS_QUERY:
         return LINEAR_COMMENTS_COMPLEXITY
+    if query == LINEAR_ASSIGNEE_QUERY:
+        return LINEAR_ASSIGNEE_COMPLEXITY
     if query == LINEAR_STATES_QUERY:
         return LINEAR_STATES_COMPLEXITY
     if query in (LINEAR_OPEN_ISSUES_QUERY, LINEAR_OPEN_ISSUES_UPDATED_QUERY):

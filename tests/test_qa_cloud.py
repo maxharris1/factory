@@ -53,6 +53,7 @@ from lib.commands import qa as qa_command
 from lib.brief.qa import SCENARIO_MARKER_TEMP, WORKTREE
 from lib.dispatch import qa as qa_dispatch
 from lib.dispatch.schema import ensure_qa_lanes
+from lib.dispatch.types import ForeignTicketError
 from lib.factory_md import QA_RUNNERS, QaAllocation, QaMix, QaRunner
 from lib.handoff import parse_comment
 from lib.linear_upload import HttpLinear, LinearClient
@@ -23741,3 +23742,30 @@ def test_checkout_stall_guide_query_keeps_attempt_and_lost_write_is_logged(
     else:
         assert decisions == ["abstain:no-verified-checkout", "wait:below-threshold"]
         assert lost == [f"qa lane {row.lane_no} of {row.run_id}: qa-checkout-stall not recorded: IntegrityError"]
+
+
+class _Left:
+    """The write gate, for a ticket that is no longer this Factory's."""
+
+    def ticket(self, repo: str, ticket_id: str, *, letting_go: bool = False) -> None:
+        assert letting_go
+        raise ForeignTicketError("not written")
+
+
+def test_a_run_whose_ticket_left_this_factory_ends_without_a_comment(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.worker.gate = _Left()  # type: ignore[assignment]
+    job_id = lab.enqueue(ids=1)
+    lab.tick(8)
+
+    assert lab.posted == {}
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("failed",)]
+    assert lab.run.rows("SELECT * FROM qa_linear") == []
+
+
+def test_a_linear_comment_for_a_ticket_that_left_is_skipped(tmp_path: Path) -> None:
+    calls: list[tuple] = []
+    lab = Lab(tmp_path, lanes=1, linear=HttpLinear("k", post=lambda *args: calls.append(args) or NO_COMMENTS))
+    lab.worker.gate = _Left()  # type: ignore[assignment]
+    lab.worker._post_one({"run_id": "r", "repo": "o/r", "ticket_id": "A-1", "state": "reported"})  # type: ignore[arg-type]
+    assert calls == []

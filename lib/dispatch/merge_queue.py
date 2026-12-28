@@ -9,7 +9,7 @@ from collections.abc import Iterable
 from dataclasses import replace
 from typing import NamedTuple
 
-from lib import job_detail, merge_queue_status
+from lib import job_detail, merge_queue_status, ownership
 from lib.approver_commands import parse_slash_go
 from lib.attention import DEDUPE_DROPPED
 from lib.dispatch.constants import (
@@ -43,6 +43,7 @@ from lib.dispatch.helpers import (
 from lib.dispatch.retry import _harness_job_active
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import (
+    AlreadyDeferred,
     BaseMismatch,
     CIResult,
     Comment,
@@ -851,6 +852,8 @@ class MergeQueueMixin:
 
     def _record_queue_error(self, row: sqlite3.Row, exc: Exception) -> None:
         self._queue_waits[(row["repo"], row["ticket_id"])] = "error"
+        if isinstance(exc, AlreadyDeferred):
+            return
         self.record_poll_error(
             str(row["repo"]), str(row["ticket_id"]), f"merge-queue:{type(exc).__name__}"
         )
@@ -2445,8 +2448,12 @@ class MergeQueueMixin:
         query += f" ORDER BY {merge_queue_status.ORDER}"
         with self._connect() as connection:
             held = held_repos(connection)
+            blocked = ownership.Blocked(connection)
             rows = connection.execute(query, args).fetchall()
-        return [row for row in rows if str(row["repo"]).lower() not in held]
+        return [
+            row for row in rows
+            if str(row["repo"]).lower() not in held and not blocked(str(row["repo"]), str(row["ticket_id"]))
+        ]
 
     def _superseded_by_revise(
         self,

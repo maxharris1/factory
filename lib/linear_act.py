@@ -14,6 +14,7 @@ from lib.linear_upload import LinearClient, LinearError
 from lib.max_actions import ACTIONS, WHYS, ActionName, CommentId, Why, public_comment_id
 from lib.settings_apply import (APPLIED, FAILED, REFUSED, AuditEntry, BadRequest, Deferred, _clip, _has_file,
                                 _validate_envelope)
+from lib.write_gate import recorded_refusal
 
 KEYS = frozenset({"id", "actor", "requested_at", "target", "repo", "ticket_id", "action", "expect_state",
                   "expect_why", "expect_comment_id", "body"})
@@ -79,6 +80,9 @@ def parse(data: dict, stem: str) -> LinearActRequest:
 def _refusal(request: LinearActRequest, db: Path) -> str | None:
     with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as connection:
         found = max_actions.ticket_wait(connection, request.repo, request.ticket_id)
+        foreign = recorded_refusal(connection, request.repo, request.ticket_id)
+    if foreign is not None:
+        return "not-ours"
     if found is None:
         return "not-tracked"
     if found.state != request.expect_state or found.wait is None or found.wait.why != request.expect_why:

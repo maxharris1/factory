@@ -970,6 +970,7 @@ class FollowupIssueSnapshot:
     comment_count: int | None = None
     closed_by: str | None = None
     closed_by_type: str | None = None
+    assignees: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1312,7 +1313,9 @@ def evaluate_followup_issue_guards(
     now: float,
     intake_label: str | None = None,
     intake_labels: Collection[str] = (),
+    takers: Collection[str] | None = None,
 ) -> FollowupCandidateDecision | None:
+    """takers: on a shared repo, the lowercased logins whose issues this Factory takes."""
     if issue.repo.lower() != group.repo.lower() or issue.number != group.issue_number:
         return FollowupCandidateDecision(
             group=group, eligible=False, reason="provenance-mismatch", issue=issue
@@ -1336,6 +1339,10 @@ def evaluate_followup_issue_guards(
     if now - issue.created_at < FOLLOWUP_STALE_SECONDS:
         return FollowupCandidateDecision(
             group=group, eligible=False, reason="too-young", issue=issue
+        )
+    if takers is not None and issue.assignees and not all(name.lower() in takers for name in issue.assignees):
+        return FollowupCandidateDecision(
+            group=group, eligible=False, reason="assigned-elsewhere", issue=issue
         )
     promotion_labels = _promotion_labels(intake_label, intake_labels)
     current_labels = {label.casefold() for label in issue.labels}

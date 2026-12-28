@@ -9,6 +9,7 @@ import re
 import sqlite3
 import sys
 import time
+from contextlib import closing
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -59,6 +60,8 @@ from lib.wait import (
     recipient_for,
     retry_locked,
 )
+from lib.write_gate import recorded_refusal
+from lib.commands import common
 from lib.commands.common import (
     DB_ENV,
     ROOT,
@@ -352,6 +355,10 @@ def _retry(argv: list[str]) -> int:
         if refusal is not None:
             print(f"{prog}: {repo}#{number} {refusal}", file=sys.stderr)
             return 1
+    foreign = _foreign_ticket(args.db or os.environ.get(DB_ENV), repo, number)
+    if foreign is not None:
+        print(f"{prog}: {repo}#{number} is not this Factory's: {foreign}", file=sys.stderr)
+        return 1
     body = f"{format_header(RETRY_HEADER)}\n\nRetry requested: {reason}\n"
     try:
         comment_id = GitHubIntakeClient().post_comment(repo, number, body)
@@ -455,6 +462,20 @@ def _harness_report(argv: list[str]) -> int:
     else:
         print(harness_report.render(rows))
     return 0
+
+
+def _foreign_ticket(db: Path | str | None, repo: str, number: int) -> str | None:
+    if not db or not Path(db).is_file():
+        try:
+            shared = {item.repo.lower() for item in common._runtime_config(None).projects if item.shared_repo}
+        except (ValueError, OSError) as exc:
+            return f"no dispatcher database (pass --db or set {DB_ENV}), and {exc}"
+        return f"no dispatcher database says so (pass --db or set {DB_ENV})" if repo.lower() in shared else None
+    try:
+        with closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as connection:
+            return recorded_refusal(connection, repo, str(number))
+    except sqlite3.Error as exc:
+        return f"cannot read {db}: {' '.join(str(exc).split())}"
 
 
 def _retry_refusal(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from lib.dispatch.constants import (
     STOPPED_POLL_SECONDS,
 )
 from lib.dispatch.qa import Wait
-from lib.dispatch.types import BaseCheck
+from lib.dispatch.types import BaseCheck, ForeignTicketError
 from lib.dispatcher import CIResult, Dispatcher, FailedCheck
 from lib.factory_md import CheckCommand, HoldConfig
 from lib.feeder import Feeder
@@ -153,6 +154,29 @@ def test_a_first_red_reruns_the_failed_jobs_and_charges_nothing(tmp_path: Path) 
     assert board.reruns_table() == [(pr.head, "requested", ["11", "12"], None)]
     assert board.ci_wait() == ["ci-rerun"]
     assert any(f"at {pr.head[:12]}" in line and "rerun" in line for line in board.log)
+
+
+def test_a_rerun_the_write_gate_refuses_leaves_no_trace(tmp_path: Path) -> None:
+    board, pr = built(tmp_path)
+    scopes: list[tuple[str, str]] = []
+
+    @contextmanager
+    def write_scope(repo: str, ticket_id: str, *, body: str | None = None):
+        scopes.append((repo, ticket_id))
+        yield
+
+    board.dispatcher.write_scope = write_scope
+    board.refusal = ForeignTicketError("not written")
+    board.red(pr, pr.head, "11")
+    board.ready(pr, pr.head)
+    board.poll()
+
+    assert scopes == [("owner/repo", "42")]
+    assert board.reruns_table() == [] and board.jobs("fix") == []
+    assert board.state("42")["gate_count"] == 0
+    with board.queue.connect() as connection:
+        assert [tuple(row) for row in connection.execute("SELECT * FROM poll_errors")] == []
+        assert connection.execute("SELECT 1 FROM needs_attention WHERE reason LIKE '%rerun%'").fetchall() == []
 
 
 def test_a_stale_read_of_the_attempt_before_the_rerun_still_waits(tmp_path: Path) -> None:

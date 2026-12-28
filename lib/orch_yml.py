@@ -38,6 +38,7 @@ from lib.job_state import (
     DEFAULT_UNREACHABLE_LOST_MINUTES,
     JobStateConfig,
 )
+from lib.ownership import NO_OWNER, OWNER_SLUG
 from lib.load import Finding, is_strict_int, load_yaml
 from lib.machines_yml import MachinesConfig
 from lib.remote import RemoteError, plain_branch
@@ -70,8 +71,6 @@ _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _ISSUE_REF = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,9})$")
 _TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*(?:\[bot\])?$")
-OWNER_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
-NO_OWNER = "none"
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$")
 _URL_PATH = re.compile(r"^(?:/[A-Za-z0-9._~-]+)+$")
@@ -486,6 +485,14 @@ class OrchConfig:
     change_classifier: ChangeClassifierSettings | None = None
     change_classifier_key_env: str | None = None
     factory_owner: str | None = None
+
+    @property
+    def issue_takers(self) -> dict[str, frozenset[str]]:
+        """Shared repo (lowercased) -> the logins whose GitHub issues this Factory takes."""
+        return {
+            project.repo.lower(): project.github_takers
+            for project in self.projects if project.shared_repo and project.github_takers
+        }
 
     @property
     def secret_env_names(self) -> tuple[str, ...]:
@@ -1311,7 +1318,7 @@ def _missing_assignees(project: Project) -> str | None:
     if project.linear_project_ids:
         unmapped = sorted(item for item in project.linear_project_ids if not project.linear_takers(item))
         return f"intake.linear_assignees for {', '.join(unmapped)}" if unmapped else None
-    if project.intake is not None and not project.github_takers:
+    if not project.github_takers:
         return "intake.github_assignees"
     return None
 

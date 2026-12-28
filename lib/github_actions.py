@@ -100,6 +100,7 @@ from lib.dispatch.types import (
     CIJobStatus,
     DispatchOutcome,
     DraftEvent,
+    ForeignTicketError,
     HttpAdapterError,
     PoolRunner,
     PullReview,
@@ -371,6 +372,10 @@ BASE_CHANGE_EVENTS = ("base_ref_changed", "automatic_base_change_succeeded")
 
 
 class GitHubReviewActions:
+    # repo -> the logins whose issues this Factory takes, on a shared repo. An issue it files
+    # there is assigned to one of them.
+    issue_takers: Mapping[str, frozenset[str]] = {}
+
     def __init__(
         self,
         runner: Runner = run_gh,
@@ -393,6 +398,8 @@ class GitHubReviewActions:
         self.cache_ttl = cache_ttl
         self.login: str | None = None
         self.warning_sink: Callable[[str], None] | None = None
+        # Raises when a pull request's body, just read, says it is another Factory's.
+        self.check_owner: Callable[[str, object], None] = lambda repo, body: None
         self._contradictions_logged: set[tuple[str, str, int | str]] = set()
         self._completed_run_annotations: dict[tuple[str, int], tuple[str, ...]] = {}
         self._base_run_pages: dict[str, tuple[str | None, tuple[_BaseRun, ...]]] = {}
@@ -643,6 +650,7 @@ class GitHubReviewActions:
             raise AlreadyMergedError(f"PR #{_pr_number(ticket)} is merged; it cannot be closed")
         if pull.get("state") == "closed":
             return
+        self.check_owner(ticket.repo, pull.get("body"))
         closed = _object(self._json("-X", "PATCH", endpoint, "-f", "state=closed"))
         if closed.get("state") != "closed":
             raise GitHubAdapterError(f"close of PR #{_pr_number(ticket)} was not confirmed")
@@ -679,6 +687,7 @@ class GitHubReviewActions:
                 raise HeadMismatchError(f"PR head is {current}, not {head}")
             if pull.get("merged") is True:
                 raise AlreadyMergedError("cannot hand off a merged pull request")
+            self.check_owner(ticket.repo, pull.get("body"))
             if pull.get("state") != "open":
                 raise GitHubAdapterError(
                     "cannot hand off a pull request that is not open"
@@ -791,6 +800,9 @@ class GitHubReviewActions:
             if label and key not in seen:
                 seen.add(key)
                 args.extend(("-f", f"labels[]={label}"))
+        if takers := self.issue_takers.get(repo.lower()):
+            own = self._login()
+            args.extend(("-f", f"assignees[]={own if own.lower() in takers else min(takers)}"))
         return _issue_number(_object(self._json(*args)).get("number"))
 
     def marked_issues(self, repo: str, marker: str, since: float) -> tuple[int, ...]:
@@ -918,6 +930,9 @@ class GitHubReviewActions:
             comment_count=comment_count,
             closed_by=closed_by,
             closed_by_type=closed_by_type,
+            assignees=tuple(
+                str(_object(entry).get("login") or "") for entry in raw.get("assignees") or ()
+            ),
         )
 
     def list_followup_comments(
@@ -2058,6 +2073,8 @@ class LinearReviewActions(GitHubReviewActions):
         ):
             try:
                 self.linear_ready(ticket)
+            except ForeignTicketError:
+                raise
             except RetryableStateError as exc:
                 error = GitHubAdapterError(
                     "Linear handoff update was not confirmed: "

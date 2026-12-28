@@ -160,6 +160,7 @@ def test_poll_source_close_closes_sqlite_stores(tmp_path: Path) -> None:
         poll_seconds=60,
         secret_env_names=(),
         poller_reads_app=None,
+        issue_takers={},
     )
     source = poll_source.LivePollSource(
         cfg,  # type: ignore[arg-type]

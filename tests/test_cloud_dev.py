@@ -34,6 +34,7 @@ from lib.brief.cloud_dev import (
 )
 from lib.cloud_telemetry import BATCH_MAX_BYTES, CloudRunFollower, batch_key, telemetry_prefix
 from lib.commands import cloud_dev as cloud_dev_cmd
+from lib.dispatch.types import ForeignTicketError
 from lib.factory_md import FactoryConfig, QaConfig, QaLane, QaRunner
 from lib.poll.errors import FactoryVersionError
 from lib.qa_runners import (
@@ -553,6 +554,118 @@ def test_cloud_job_worker_end_to_end_plan_artifact_cleanup_and_header_validation
         "<!-- orch:v1 kind=stuck from=claude-bot role=builder -->\nBlocked on env.\n",
         visibility="public",
     )
+
+
+@pytest.mark.parametrize("lost_after", [0, 1])
+def test_a_job_whose_ticket_left_this_factory_publishes_nothing_more(tmp_path: Path, lost_after: int) -> None:
+    now = [100.0]
+    queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: now[0])
+    storage, runner, publisher, poster = _MemoryStorage(), _FakeRunner(), _FakePublisher(), _FakePoster()
+    asked: list[str] = []
+
+    def may_write(job: Job) -> None:
+        asked.append(job.request.ticket_id)
+        if len(asked) > lost_after:
+            raise ForeignTicketError("not written")
+
+    job = queue.enqueue(
+        JobRequest(repo="maxharris1/factory", ticket_id="7565", action="plan", recipient="claude",
+                   source_comment_id="c", timeout_seconds=1800,
+                   detail=json.dumps({"action": "plan", "source_issue": "#7565", "instruction": "round=2/2",
+                                      "brief_text": "Touches: a.py", "venue": {"venue": "cloud"}})),
+        dedupe_key="k",
+    )
+    worker = cloud_dev.CloudJobWorker(
+        queue, storage=storage, runners={"claude-cloud": runner},
+        repo_context=lambda _repo: cloud_dev.CloudRepoContext(factory=_factory(), visibility="public", tracker="github"),
+        poster=poster, may_write=may_write, publisher_for=lambda _t: publisher, clock=lambda: now[0],
+    )
+    worker.tick()
+    storage.objects[cloud_dev.dev_prefix("maxharris1/factory", job.id) + "handoff.md"] = (
+        b"<!-- orch:v1 kind=plan from=claude-bot role=builder round=2/2 ac=met -->\nEstimate: 120\n\n- ac-1: x.\n"
+    )
+    runner.statuses["agent-1"] = "ended"
+    now[0] = 160.0
+
+    assert worker.tick().failed == (job.id,)
+    assert asked == ["7565"] * (lost_after + 1)
+    assert poster.comments == []
+
+
+@pytest.mark.parametrize("then", ["uploaded", "ended", "timed out"])
+def test_a_copied_database_leaves_the_original_factorys_run_alone(tmp_path: Path, then: str) -> None:
+    now = [100.0]
+    queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: now[0])
+    storage, runner, poster = _MemoryStorage(), _FakeRunner(), _FakePoster()
+    job = queue.enqueue(
+        JobRequest(repo="maxharris1/factory", ticket_id="7565", action="plan", recipient="claude",
+                   source_comment_id="c", timeout_seconds=1800,
+                   detail=json.dumps({"action": "plan", "source_issue": "#7565", "instruction": "round=2/2",
+                                      "brief_text": "Touches: a.py", "venue": {"venue": "cloud"}})),
+        dedupe_key="k",
+    )
+
+    def worker(fault: str | None) -> cloud_dev.CloudJobWorker:
+        return cloud_dev.CloudJobWorker(
+            queue, storage=storage, runners={"claude-cloud": runner},
+            repo_context=lambda _repo: cloud_dev.CloudRepoContext(
+                factory=_factory(), visibility="public", tracker="github"),
+            poster=poster, database_fault=lambda repo: fault if repo == "maxharris1/factory" else None,
+            publisher_for=lambda _t: _FakePublisher(), clock=lambda: now[0], max_concurrent=1,
+        )
+
+    assert worker(None).tick().launched == (job.id,)
+    storage.objects[cloud_dev.dev_prefix("maxharris1/factory", job.id) + "handoff.md"] = (
+        b"<!-- orch:v1 kind=plan from=claude-bot role=builder round=2/2 ac=met -->\nEstimate: 120\n\n- ac-1: x.\n"
+    )
+    runner.statuses["agent-1"] = "running" if then == "uploaded" else "ended"
+    if then == "uploaded":
+        storage.objects[cloud_dev.dev_prefix("maxharris1/factory", job.id) + "manifest.json"] = b"{}"
+    now[0] = 9000.0 if then == "timed out" else 160.0
+    before = dict(storage.objects)
+
+    queue.enqueue(replace(job.request, ticket_id="7566"), dedupe_key="theirs")
+    now[0] += 1  # so theirs is first in line
+    own = queue.enqueue(replace(job.request, repo="maxharris1/own"), dedupe_key="own")
+    summary = worker("this database belongs to another machine").tick()
+    assert summary.finished == summary.failed == () and summary.launched == (own.id,)
+    assert before.items() <= storage.objects.items() and poster.comments == []
+    if then == "ended":
+        assert worker(None).tick().finished == (job.id,)
+
+
+@pytest.mark.parametrize("refusal", ["held", "copied"])
+def test_a_job_that_arrives_after_the_scan_is_given_back(tmp_path: Path, refusal: str) -> None:
+    now = [100.0]
+    queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: now[0])
+    request = JobRequest(repo="maxharris1/own", ticket_id="1", action="plan", recipient="claude",
+                         source_comment_id="c", timeout_seconds=1800,
+                         detail=json.dumps({"action": "plan", "source_issue": "#1", "instruction": "round=2/2",
+                                            "brief_text": "Touches: a.py", "venue": {"venue": "cloud"}}))
+    worker = cloud_dev.CloudJobWorker(
+        queue, storage=_MemoryStorage(), runners={"claude-cloud": _FakeRunner()}, poster=_FakePoster(),
+        repo_context=lambda repo: cloud_dev.CloudRepoContext(
+            factory=_factory(), visibility="public", tracker="github",
+            held=refusal == "held" and repo == "maxharris1/factory"),
+        database_fault=lambda repo: "elsewhere" if refusal == "copied" and repo == "maxharris1/factory" else None,
+        publisher_for=lambda _t: _FakePublisher(), clock=lambda: now[0],
+    )
+    own = queue.enqueue(request, dedupe_key="own")
+    late: list[Job] = []
+    claim = queue.claim
+
+    def claim_after_an_arrival(*args: object, **kwargs: object) -> Job | None:
+        if not late:
+            now[0] = 50.0  # first in line
+            late.append(queue.enqueue(replace(request, repo="maxharris1/factory"), dedupe_key="late"))
+            now[0] = 100.0
+        return claim(*args, **kwargs)  # type: ignore[arg-type]
+
+    queue.claim = claim_after_an_arrival  # type: ignore[method-assign]
+    summary = worker.tick()
+    assert summary.launched == summary.failed == () and summary.released == (late[0].id,)
+    summary = worker.tick()
+    assert summary.launched == (own.id,) and summary.released == ()
 
 
 def test_public_sanitization_blocks_sigv4_post_form_fields_and_secrets(tmp_path: Path) -> None:

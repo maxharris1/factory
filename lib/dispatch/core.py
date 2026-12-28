@@ -63,6 +63,7 @@ from lib.dispatch.followups import FollowupReadClient, FollowupWriteClient, Foll
 from lib.dispatch.holds import HoldCoordinator
 from lib.dispatch.inbox import InboxCoordinator
 from lib.dispatch.linear_states import LinearStates
+from lib.dispatch.ownership import TicketOwnership
 from lib.dispatch.plan import PlanCoordinator
 from lib.dispatch.qa import QaCoordinator, QaFeatureMapSource
 from lib.dispatch.retry import RetryCoordinator
@@ -90,6 +91,7 @@ from lib.dispatch.types import (
     DeviceChecks,
     DispatchOutcome,
     Feeder,
+    ForeignTicketError,
     GrokDelivery,
     Hook,
     HoldCarry,
@@ -118,6 +120,7 @@ from lib.handoff import HandoffError, parse_comment
 from lib.job_state import JobStateConfig
 from lib.orch_yml import Approvals, Project
 from lib.queue import QueueError, SQLiteJobQueue, job_venue
+from lib.write_gate import WriteScopes, no_scope
 
 if TYPE_CHECKING:
     from lib.role_context import KnowledgeSources
@@ -181,6 +184,8 @@ class DispatcherBase:
         pr_diff: PrDiff | None = None,
         policy_roots: Mapping[str, Path] | None = None,
         knowledge: Callable[[TrackedTicket], KnowledgeSources | None] | None = None,
+        factory_owner: str | None = None,
+        write_scope: WriteScopes = no_scope,
     ):
         if state_path.resolve() != queue.path.resolve():
             raise QueueError("dispatcher state and queue must use one database")
@@ -197,6 +202,7 @@ class DispatcherBase:
         self.trusted_logins = _normalize_trusted_logins(trusted_logins)
         self.review_actions = review_actions
         self.grok_delivery = grok_delivery
+        self.write_scope = write_scope
         self.wake_routes = {project.repo.lower(): project for project in projects}
         self.hooks = tuple(hooks)
         self.devices = devices
@@ -289,6 +295,9 @@ class DispatcherBase:
         self.inbox = InboxCoordinator(queue=queue, connect=self._connect, port=self)
         self.eval_log = EvalLog(state_path=state_path, connect=self._connect, port=self)
         self.followups = Followups(queue=queue, connect=self._connect, port=self)
+        self.ownership = TicketOwnership(
+            queue=queue, connect=self._connect, log=log, slug=factory_owner, port=self
+        )
         self.linear_states = LinearStates(queue=queue, connect=self._connect, log=log, port=self)
         self.ship = ShipCoordinator(queue=queue, connect=self._connect, port=self)
         self.plan = PlanCoordinator(queue=queue, connect=self._connect, log=log, port=self)
@@ -627,6 +636,8 @@ class DispatcherBase:
     def _write_state_label(self, ticket: TrackedTicket, state: str) -> None:
         try:
             self._review_actions(ticket).set_state(ticket, state)
+        except ForeignTicketError:
+            raise
         except Exception as exc:
             raise RetryableStateError(state) from exc
 

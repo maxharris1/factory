@@ -176,6 +176,7 @@ from lib.heal import _webhook
 from lib.job_cleanup import ALREADY_RUNNING
 from lib.health import LOADED_VERSION, checkout_sha
 from lib.orch_yml import Approvals, OrchConfig, approvals, load_orch_yml
+from lib.ownership import Blocked
 from lib.pre_ready import (
     ContextUnavailable,
     HeadCheck,
@@ -199,6 +200,7 @@ from lib.queue import (
     SQLiteJobQueue,
     check_head,
     check_misses,
+    held_repos,
     job_from_row,
     require_proof,
 )
@@ -1786,7 +1788,8 @@ class Waiter:
         """#1464: rerun the head check a ready waits for, once its delay in
         CHECK_RETRY_DELAYS is over. Records the check's event on the job that
         posted the ready; the job's state never changes. A step reruns one at
-        most, the longest recorded first, so a claim comes between two of them."""
+        most, the longest recorded first, so a claim comes between two of them.
+        A repo that is held or a ticket this Factory may not work on gets none."""
         known = tuple(event for _, events in WAITING_CHECKS.values() for event in events)
         marks = ", ".join("?" * len(known))
         try:
@@ -1797,7 +1800,7 @@ class Waiter:
                 ).fetchone()[0]
                 rows = [] if tables < 2 else connection.execute(
                     f"""
-                    SELECT waits.comment_id, waits.reason, events.id, events.job_id, jobs.repo,
+                    SELECT waits.comment_id, waits.reason, events.id, events.job_id, jobs.repo, jobs.ticket_id,
                         events.event, events.detail, events.recorded_at
                     FROM ci_waits AS waits
                     JOIN job_events AS events
@@ -1810,6 +1813,12 @@ class Waiter:
                     """,
                     (*WAITING_CHECKS, self.recipient, *known),
                 ).fetchall()
+                if rows:
+                    held, blocked = held_repos(connection), Blocked(connection)
+                    rows = [
+                        row for row in rows
+                        if row["repo"].lower() not in held and not blocked(row["repo"], row["ticket_id"])
+                    ]
         except (sqlite3.Error, OSError) as exc:
             self.log(f"head check retry: waiting checks not read ({_one_line(exc)})")
             return

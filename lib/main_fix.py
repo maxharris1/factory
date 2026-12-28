@@ -206,6 +206,13 @@ def marker(repo: str, base: str, filed_at: float) -> str:
     return f"<!-- factory-main-fix id={repo.lower()}:{base}:{filed_at} -->"
 
 
+def marker_in(body: str, repo: str, base: str) -> str | None:
+    """The main-fix marker for this base in an issue's body, whoever filed it."""
+    prefix = re.escape(f"<!-- factory-main-fix id={repo.lower()}:{base}:")
+    found = re.search(prefix + r"[0-9.e+]+ -->", body)
+    return None if found is None else found[0]
+
+
 def head_marker(row: MainFixRow, head: str) -> str:
     return f"<!-- factory-main-fix-head id={row.repo.lower()}:{row.base}:{row.filed_at} head={head} -->"
 

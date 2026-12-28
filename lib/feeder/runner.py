@@ -11,16 +11,24 @@ import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from functools import partial
-from typing import NamedTuple, Protocol, TypeVar
+from typing import NamedTuple, NoReturn, Protocol, TypeVar
 
-from lib import attention, intake_pause, lane_limit, live_settings, merged_sources
+from lib import attention, intake_pause, lane_limit, live_settings, merged_sources, ownership
 from lib.branch_stack import OpenPull, stack_wait, stacked_pulls
 from lib.device_pool import account_loads, free_slots, harness_placeable, placement_blocked, slots_in_use
 from lib.device_sync import Blocked
 from lib.dispatch.bookkeeping import LockLedger, bookkeeping_write, must_write
 from lib.dispatch.constants import OWN_CLOSE_SETTLE_SECONDS
 from lib.dispatch.plan import pending_split_plans, read_split_ancestors
-from lib.dispatch.types import BaseCheck, FailedCheck, ParentFacts, ParentMerged, RetargetProof, StackParent
+from lib.dispatch.types import (
+    BaseCheck,
+    FailedCheck,
+    ForeignTicketError,
+    ParentFacts,
+    ParentMerged,
+    RetargetProof,
+    StackParent,
+)
 from lib.dispatcher import Comment, TicketRef, TrackedTicket, safe_ship_error
 from lib.evidence.ci import CIEvidence, MainRed, ci_evidence, main_green, main_red, run_logs_by_job
 from lib.evidence.criteria import numbered
@@ -120,6 +128,7 @@ from lib.main_fix import (
     issue_title,
     marked_issue_fate,
     marker,
+    marker_in,
     needs_new_head,
     overdue_comment,
     overdue_marker,
@@ -129,6 +138,7 @@ from lib.machines_yml import MachinesConfig
 from lib.natural_intake import INTAKE_STATE_LABEL
 from lib.orch_yml import OrchConfig, Project, resolve_job_timeout
 from lib.poll.errors import FactoryVersionError
+from lib.ownership import Owned
 from lib.pr_title import read_sources
 from lib.schema import AUT0_REPO
 from lib import routing_settings
@@ -142,6 +152,7 @@ from lib.role_router import (
     slot_pool,
 )
 from lib.split_parent import close_split_parent, split_evidence
+from lib.write_gate import WriteScopes, no_scope
 
 _T = TypeVar("_T")
 _R = TypeVar("_R")
@@ -224,6 +235,10 @@ class GitHubIntake(Protocol):
 
     def pull_body(self, repo: str, number: int) -> str: ...
 
+    def pull_owner_facts(self, repo: str, number: int) -> tuple[str, str]: ...
+
+    def own_login(self) -> str: ...
+
     def set_pull_body(self, repo: str, number: int, body: str) -> None: ...
 
     def add_labels(self, repo: str, number: int, labels: Sequence[str]) -> None: ...
@@ -266,6 +281,8 @@ class GitHubIntake(Protocol):
 
     def issue_record(self, repo: str, number: int) -> IssueRecord: ...
 
+    def open_labelled(self, repo: str, label: str) -> Sequence[IssueRecord]: ...
+
     def post_issue_comment_once(self, repo: str, number: int, body: str, marker: str) -> str: ...
 
     def issue_state(self, repo: str, number: int) -> str: ...
@@ -274,6 +291,10 @@ class GitHubIntake(Protocol):
 
 
 class _ClaimLost(Exception):
+    pass
+
+
+class _FiledElsewhere(Exception):
     pass
 
 
@@ -488,6 +509,7 @@ class Feeder:
         head: Callable[[], str | None],
         log: Log | None = None,
         fan_out: FanOut = inline_fan_out,
+        write_scope: WriteScopes = no_scope,
     ):
         self.queue = queue
         self.config = config
@@ -497,9 +519,14 @@ class Feeder:
         self.linear = linear
         self.factory_for = factory_for
         self.fan_out = fan_out
+        self.write_scope = write_scope
         self.log = log or (lambda line: None)
         self._base_notes: set[tuple[str, int, str, str, str]] = set()
         self._assignee_notes: set[tuple[str, str, tuple[str, ...]]] = set()
+        self._main_fix_notes: set[tuple[str, int]] = set()
+        self._shared = frozenset(project.repo.lower() for project in config.projects if project.shared_repo)
+        self._not_ours: dict[tuple[str, str], str] = {}  # this poll's held tickets, and why
+        self._unread: set[str] = set()  # repos whose intake this poll could not list
         self.ledger: LockLedger | None = None
         with self.queue.connect() as connection:
             ensure_tables(connection)
@@ -512,6 +539,7 @@ class Feeder:
 
     def feed_once(self) -> FeedReport:
         now = self.queue.now()
+        self._not_ours, self._unread = {}, set()
         if not self._retire_abandoned():
             self.log("feeder: abandoned rows not retired, orch.db is locked; retrying next poll")
         contexts, context_errors = self._contexts()
@@ -665,7 +693,8 @@ class Feeder:
                 holds.take(candidate.ref, aliases, candidate.lines)
             self._go_published = accepted_go is not None
             try:
-                ref = self._feed(candidate, now, holds, accepted_go)
+                with self.write_scope(candidate.issue.repo, issue=candidate.issue.key):
+                    ref = self._feed(candidate, now, holds, accepted_go)
             except _Held as held:
                 if accepted_go is None:
                     holds.drop(candidate.ref)
@@ -683,6 +712,12 @@ class Feeder:
                 reason = f"already split into parts ({refusal.evidence})"
                 writes.append(_state_write(candidate, "split-parent", reason=reason))
                 self.log(f"feeder: {candidate.issue.repo}#{candidate.issue.key} refused: {reason}")
+                continue
+            except ForeignTicketError:
+                if not self._go_published:
+                    holds.drop(candidate.ref)
+                for h in affected:
+                    room[h] += 1
                 continue
             except Exception as exc:  # one ticket's failure never stops the poll
                 if not self._go_published:
@@ -719,6 +754,7 @@ class Feeder:
             self._sync_idle(blocked_on, busy, read_repos, now)
         natural_queued, natural_errors = (0, 0) if paused else self._feed_natural_intake(contexts)
         errors += natural_errors
+        self._sync_not_ours(candidates, {project.repo.lower() for project, _ in contexts}, paused, now)
         return FeedReport(
             fed=tuple(fed),
             eligible=len(candidates),
@@ -785,7 +821,7 @@ class Feeder:
         errors = 0
         projects = self.projects
         for project, context in zip(projects, self.fan_out(projects, self.factory_for)):
-            if isinstance(context, FactoryVersionError):
+            if isinstance(context, FactoryVersionError) or self._bound_elsewhere(project):
                 continue
             if isinstance(context, Exception):
                 errors += 1
@@ -800,7 +836,7 @@ class Feeder:
         errors = 0
         for project, context in contexts:
             label = github_intake_label(project, context.config.tickets)
-            if label is None:
+            if label is None or self._bound_elsewhere(project):
                 continue
             errors += self._close_repo_split_parents(project, label, now)
         return errors
@@ -881,9 +917,14 @@ class Feeder:
         checked_fresh: set[int] = set()
         for idx, parent in enumerate(ordered_check):
             try:
-                outcome = close_split_parent(
-                    self.github, repo, parent, triggers.get(parent, ()), merged, label, trusted_parts
-                )
+                if project.shared_repo and not self._ours(project, self.github.issue_record(repo, parent)):
+                    if parent in fresh:
+                        checked_fresh.add(parent)
+                    continue
+                with self.write_scope(repo, ours=True):
+                    outcome = close_split_parent(
+                        self.github, repo, parent, triggers.get(parent, ()), merged, label, trusted_parts
+                    )
             except QuotaDeferred as exc:
                 errors += 1
                 self.log(f"feeder: deferring split-parent checks for {repo} at #{parent}: {safe_ship_error(exc)}")
@@ -893,6 +934,10 @@ class Feeder:
                     elif rem not in fresh:
                         unsettled[rem] = 0.0
                 break
+            except ForeignTicketError:
+                if parent in fresh:
+                    checked_fresh.add(parent)
+                continue
             except Exception as exc:
                 errors += 1
                 unsettled[parent] = now
@@ -940,7 +985,7 @@ class Feeder:
         errors = 0
         for project, context in contexts:
             label = github_intake_label(project, context.config.tickets)
-            if label is None:
+            if label is None or self._bound_elsewhere(project):
                 continue
             repo = project.repo
             base = project.base_for(None) or context.config.base_branch
@@ -960,13 +1005,20 @@ class Feeder:
                         self.log(f"feeder: left split parent {repo}#{issue} to close with its parts")
                         settled.append(pr)
                         continue
-                    self.github.remove_issue_label(repo, issue, label)
-                    if state == "open":
-                        self.github.close_issue(repo, issue, None, completed=True)
+                    if not self._ours(project, record, landed=pr):
+                        settled.append(pr)
+                        continue
+                    with self.write_scope(repo, ours=True, letting_go=True):
+                        self.github.remove_issue_label(repo, issue, label)
+                        if state == "open":
+                            self.github.close_issue(repo, issue, None, completed=True)
                 except QuotaDeferred as exc:
                     errors += 1
                     self.log(f"feeder: deferring merged issue closes for {repo} at #{issue}: {safe_ship_error(exc)}")
                     break
+                except ForeignTicketError:
+                    settled.append(pr)
+                    continue
                 except Exception as exc:
                     errors += 1
                     self.log(f"feeder: cannot close merged issue {repo}#{issue}: {safe_ship_error(exc)}")
@@ -985,6 +1037,29 @@ class Feeder:
                 )
         return errors
 
+    def _bound_elsewhere(self, project: Project) -> bool:
+        """A shared repo whose issues wait until this installation may use the database."""
+        if not project.shared_repo:
+            return False
+        with self.queue.connect() as connection:
+            return ownership.binding_fault(connection, self.config.factory_owner) is not None
+
+    def _ours(self, project: Project, issue: IssueRecord, *, landed: int | None = None, filed: bool = False) -> bool:
+        """On a shared repo, whether an issue is this Factory's to change: as recorded, else by
+        its assignees. landed: the merged pull request it is the source of, which counts even
+        while the ticket is being handed off. filed: this Factory opened it."""
+        if not project.shared_repo:
+            return True
+        with self.queue.connect() as connection:
+            row = ownership.by_number(connection, project.repo, str(issue.number))
+            if row is None and landed is not None:
+                row = ownership.by_number(connection, project.repo, str(landed))
+        if row is not None:
+            return row.active or (landed is not None and row.state == ownership.HANDING_OFF)
+        if not issue.assignees:
+            return filed
+        return all(login.lower() in (project.github_takers or ()) for login in issue.assignees)
+
     def _is_split_parent(self, project: Project, issue: IssueRecord, pr: int) -> bool:
         """Whether issue is a split parent, by the feeder's row or the evidence _feed refuses on."""
         repo = project.repo
@@ -1001,7 +1076,7 @@ class Feeder:
             ).fetchone()
         if known is not None:
             return True
-        branch = (fed[0] if fed is not None else None) or f"factory/issue-{issue.number}"
+        branch = (fed[0] if fed is not None else None) or self._issue_branch(repo, str(issue.number))
         pulls = {pr} | ({int(fed[1])} if fed is not None and fed[1] else set())
         return self._split_record(project, issue.number, issue.body, branch, pulls) is not None
 
@@ -1068,6 +1143,7 @@ class Feeder:
                 continue
             if isinstance(issues, Exception):
                 errors += 1
+                self._unread.add(project.repo.lower())
                 self.log(f"feeder: cannot read intake for {project.repo}: {safe_ship_error(issues)}")
                 continue
             read.add(project.repo.lower())
@@ -1076,7 +1152,7 @@ class Feeder:
             for issue in issues:
                 if issue.repo.lower() != project.repo.lower() or not _KEY.fullmatch(issue.key):
                     continue
-                if not self._takes(project, issue, started):
+                if not self._takes(project, issue, started) or self._let_go(issue):
                     continue
                 row = None
                 if issue.tracker == "github" and is_main_fix(issue.labels):
@@ -1084,11 +1160,14 @@ class Feeder:
                 fate = "feed" if row is None else marked_issue_fate(row, int(issue.key))
                 if fate == "close":
                     try:
-                        self.github.close_issue(
-                            project.repo,
-                            int(issue.key),
-                            f"Closing as a duplicate of #{row.issue}, the main-fix issue for this red streak.",
-                        )
+                        with self.write_scope(project.repo, ours=True):
+                            self.github.close_issue(
+                                project.repo,
+                                int(issue.key),
+                                f"Closing as a duplicate of #{row.issue}, the main-fix issue for this red streak.",
+                            )
+                    except ForeignTicketError:
+                        pass
                     except Exception as exc:
                         errors += 1
                         self.log(
@@ -1099,11 +1178,12 @@ class Feeder:
                     continue
                 if (issue.repo.lower(), issue.key) in started:
                     continue
-                if issue.applied_by is None:
-                    self.log(f"feeder: {issue.repo}#{issue.key} skipped: no applied_by")
-                    continue
-                if issue.applied_by not in trusted:
-                    continue
+                if not self._taken_over(issue):  # else its owner started it with orch ownership takeover
+                    if issue.applied_by is None:
+                        self.log(f"feeder: {issue.repo}#{issue.key} skipped: no applied_by")
+                        continue
+                    if issue.applied_by not in trusted:
+                        continue
                 found.append(
                     _Candidate(
                         project=project,
@@ -1169,6 +1249,7 @@ class Feeder:
                     )
             except Exception as exc:
                 errors += 1
+                self._unread.add(project.repo.lower())
                 self.log(
                     f"feeder: cannot read natural intake for {project.repo}: "
                     f"{safe_ship_error(exc)}"
@@ -1181,6 +1262,8 @@ class Feeder:
                     continue
                 lower_labels = {label.lower() for label in issue.labels}
                 if issue.tracker == "github" and strict_label is not None and strict_label in lower_labels:
+                    continue
+                if assignee_allowed(project, issue) and self._let_go(issue):
                     continue
                 if (issue.repo.lower(), issue.key) in started:
                     continue
@@ -1198,9 +1281,12 @@ class Feeder:
                     ).fetchone():
                         continue
                 ticket_id, link = issue.key, issue.url
-                if not project.linear_project_ids:
+                if project.shared_repo or not project.linear_project_ids:
                     try:
-                        number = self._open_natural_pull(project, context, issue)
+                        with self.write_scope(project.repo, issue=issue.key):
+                            number = self._open_natural_pull(project, context, issue)
+                    except (ForeignTicketError, _Held):
+                        continue
                     except Exception as exc:
                         errors += 1
                         self.log(
@@ -1208,8 +1294,9 @@ class Feeder:
                             f"{safe_ship_error(exc)}"
                         )
                         continue
-                    ticket_id = str(number)
-                    link = f"https://github.com/{project.repo}/pull/{number}"
+                    if issue.tracker == "github":
+                        ticket_id = str(number)
+                        link = f"https://github.com/{project.repo}/pull/{number}"
                 payload: dict[str, object] = {
                     "project_bot": project.grok_bot,
                     "detail": (
@@ -1246,24 +1333,201 @@ class Feeder:
         return queued, errors
 
     def _open_natural_pull(self, project: Project, context: FactoryContext, issue: IntakeIssue) -> int:
+        """The draft pull request of a rough issue. On a shared repo a Linear ticket gets one too:
+        it is how another Factory sees that the ticket is taken."""
         repo = project.repo
-        branch = self._branch_for(issue)
-        number = self.github.find_pull(repo, branch)
+        owned = self._owned(issue)
+        branch = (owned and owned.active and owned.branch) or self._branch_for(issue)
+        if project.shared_repo:
+            number, found = self._own_pull(issue, branch)
+            self._claim(issue, number)
+        else:
+            number = self.github.find_pull(repo, branch)
+            found = number is not None or self.github.branch_sha(repo, branch) is not None
         if number is None:
-            base = project.base_for(None) or context.config.base_branch
-            if self.github.branch_sha(repo, branch) is None:
+            base = project.base_for(issue.linear_project) or context.config.base_branch
+            if not found:
                 base_sha = self.github.branch_sha(repo, base)
                 if base_sha is None:
                     raise ValueError(f"base branch {base} does not exist on {repo}")
-                start = self.github.create_start_commit(
-                    repo, base_sha, _start_commit_message(issue)
-                )
-                self.github.create_branch(repo, branch, start)
+                self._start_branch(issue, branch, base_sha)
             number = self.github.open_draft_pull(
-                repo, branch=branch, base=base, title=_pull_title(issue), body=_pull_body(issue)
+                repo, branch=branch, base=base, title=_pull_title(issue), body=self._pull_body(issue)
             )
-        self.github.add_labels(repo, number, (FACTORY_LABEL, INTAKE_STATE_LABEL))
+            self._own_number(issue, number)
+        if issue.tracker == "github":
+            self.github.add_labels(repo, number, (FACTORY_LABEL, INTAKE_STATE_LABEL))
         return number
+
+    # -- whose ticket it is (lib/ownership.py) ----------------------------------------
+
+    def _owned(self, issue: IntakeIssue) -> Owned | None:
+        if issue.repo.lower() not in self._shared:
+            return None
+        with self.queue.connect() as connection:
+            return ownership.by_issue(connection, issue.repo, issue.key)
+
+    def _own(self, issue: IntakeIssue, **values: object) -> None:
+        with self.queue.connect() as connection:
+            row = ownership.by_issue(connection, issue.repo, issue.key)
+            if row is not None and issue.repo.lower() in self._shared:
+                ownership.update(connection, row, self.queue.now(), **values)
+
+    def _own_number(self, issue: IntakeIssue, number: int) -> None:
+        self._own(issue, pr_number=str(number), ticket_id=issue.key if issue.tracker == "linear" else str(number))
+
+    def _let_go(self, issue: IntakeIssue) -> bool:
+        """A ticket this Factory let go and that is back in intake. Its person hears how to go on."""
+        owned = self._owned(issue)
+        if owned is None or owned.state != ownership.RELEASED or owned.pr_number is None:
+            return False
+        self._not_ours[(issue.repo.lower(), issue.key)] = (
+            f"this Factory let it go; orch ownership takeover {issue.repo} {issue.key} takes it back"
+        )
+        return True
+
+    def _taken_over(self, issue: IntakeIssue) -> bool:
+        owned = self._owned(issue)
+        return owned is not None and owned.active and owned.source == "takeover"
+
+    def _claim(self, issue: IntakeIssue, number: int | None) -> None:
+        """Record a ticket of a shared repo as ours, before the first write about it."""
+        owned = self._owned(issue)
+        if issue.repo.lower() not in self._shared or (owned is not None and owned.active):
+            return
+        assert self.config.factory_owner is not None  # orch.yml requires it with shared_repo
+        with self.queue.connect() as connection:
+            ownership.put(
+                connection, issue.repo, issue.key, slug=self.config.factory_owner, state="owned", source="feeder",
+                now=self.queue.now(),
+                ticket_id=issue.key if issue.tracker == "linear" else number and str(number),
+                pr_number=None if number is None else str(number), branch=self._branch_for(issue),
+                linear_id=issue.linear_id,
+            )
+
+    def _own_pull(self, issue: IntakeIssue, branch: str) -> tuple[int | None, bool]:
+        """(our open PR for the ticket, whether its branch exists) on a shared repo.
+
+        Raises _Held when a PR or the branch is somebody else's, or this Factory let the ticket
+        go. Ours is what the row records; a PR nobody recorded is ours only when this Factory
+        claimed the ticket, and its login opened the PR with our marker."""
+        repo, slug = issue.repo, self.config.factory_owner
+        assert slug is not None
+        owned = self._owned(issue)
+        takeover = f"orch ownership takeover {repo} {issue.key}"
+        if owned is not None and not owned.active and (owned.pr_number or owned.state == ownership.HANDING_OFF):
+            self._leave(issue, f"this Factory let it go; {takeover} takes it back")
+        if owned is not None and owned.note == ownership.TAKING:
+            self._leave(issue, f"its takeover did not finish; run {takeover} again")
+        claimed = owned is not None and owned.active
+        if owned is not None and claimed and owned.pr_number:
+            number = int(owned.pr_number)
+            if self.github.pull_state(repo, number) == "open":
+                self._refuse_marker(issue, self.github.pull_owner_facts(repo, number)[1])
+                return number, True
+        with self.queue.connect() as connection:
+            others = ownership.pulls_of_others(connection, repo, issue.key)
+        pulls = {
+            number: pull.branch for number, pull in self.github.open_pull_commits(repo).items()
+            if ownership.names_ticket(pull.branch, issue.key) and str(number) not in others
+        }
+        if (exact := self.github.find_pull(repo, branch)) is not None:
+            pulls[exact] = branch
+        facts = {number: self.github.pull_owner_facts(repo, number) for number in sorted(pulls)}
+        for number, (author, body) in facts.items():
+            marked = ownership.markers(body) == {ownership.Marker(slug)}
+            its_branch = pulls[number] == branch or (owned is not None and pulls[number] == owned.branch)
+            if claimed and marked and its_branch and author.lower() == self.github.own_login().lower():
+                self._own_number(issue, number)
+                return number, True
+        # A person who took the ticket was asked about the unmarked ones on other branches.
+        asked = owned is not None and claimed and owned.source in ("takeover", "seed")
+        for number, (_, body) in facts.items():
+            self._refuse_marker(issue, body)
+            if asked and pulls[number] != branch and not ownership.markers(body):
+                continue
+            self._leave(
+                issue, f"PR #{number} on branch {pulls[number]} was not opened by this Factory; {takeover} builds on it"
+            )
+        tip = self.github.branch_sha(repo, branch)
+        if tip is not None and not (
+            owned is not None and claimed and owned.branch == branch
+            and (owned.start_sha == tip or owned.source in ("seed", "activation"))
+        ):
+            self._leave(
+                issue, f"its branch {branch} exists and this Factory did not make it; {takeover} builds on it"
+            )
+        return None, tip is not None
+
+    def _refuse_marker(self, issue: IntakeIssue, body: str) -> None:
+        assert self.config.factory_owner is not None
+        if (reason := ownership.foreign_marker(body, self.config.factory_owner)) is not None:
+            self._leave(issue, f"{reason}; orch ownership takeover {issue.repo} {issue.key} takes it")
+
+    def _since_takeover(self, repo: str, ticket_id: str, comments: Sequence[Comment]) -> list[Comment]:
+        """Without the comments the takeover set aside, another Factory's brief and go among them."""
+        with self.queue.connect() as connection:
+            if not _has_table(connection, "handled_comments"):
+                return list(comments)
+            aside = {str(row[0]) for row in connection.execute(
+                "SELECT comment_id FROM handled_comments WHERE repo = ? AND ticket_id = ? AND outcome = ?",
+                (repo.lower(), ticket_id, ownership.SET_ASIDE),
+            )}
+        return [comment for comment in comments if comment.id not in aside]
+
+    def _leave(self, issue: IntakeIssue, reason: str) -> NoReturn:
+        """Hold a ticket that is somebody else's, and tell this Factory's person."""
+        with self.queue.connect() as connection:
+            ownership.forget(connection, issue.repo, issue.key)
+            connection.execute(
+                f"UPDATE {FEEDER_TABLE} SET branch = NULL WHERE repo = ? AND issue = ? AND pr_number IS NULL",
+                (issue.repo.lower(), issue.key),
+            )
+        self._not_ours[(issue.repo.lower(), issue.key)] = reason
+        raise _Held(Wait(reason))
+
+    def _start_branch(self, issue: IntakeIssue, branch: str, base_sha: str) -> None:
+        """Create the ticket's branch. On a shared repo another Factory can create it first."""
+        start = self.github.create_start_commit(issue.repo, base_sha, _start_commit_message(issue))
+        self._own(issue, start_sha=start, branch=branch)
+        try:
+            self.github.create_branch(issue.repo, branch, start)
+        except Exception:
+            if issue.repo.lower() in self._shared:
+                tip = self.github.branch_sha(issue.repo, branch)
+                if tip == start:
+                    return
+                if tip is not None:
+                    self._leave(issue, f"somebody else made its branch {branch} first")
+            raise
+
+    def _pull_body(self, issue: IntakeIssue, parent: StackParent | None = None) -> str:
+        body = _pull_body(issue, parent)
+        if issue.repo.lower() not in self._shared or self.config.factory_owner is None:
+            return body
+        return ownership.with_marker(body, ownership.marker_line(self.config.factory_owner))
+
+    def _sync_not_ours(
+        self, candidates: Sequence[_Candidate], repos: Collection[str], paused: bool, now: float
+    ) -> None:
+        """One attention item per ticket held as somebody else's, while it stays in intake."""
+        repos = self._shared & set(repos)
+        if not repos:
+            return
+        reason = attention.TICKET_NOT_OURS
+        listed = {(c.issue.repo.lower(), c.issue.key) for c in candidates}
+        with self.queue.connect() as connection:
+            ours = {(row.repo, row.issue) for row in ownership.rows(connection, states=ownership.ACTIVE)}
+            kept = {
+                (str(repo), str(ticket)): str(detail) for repo, ticket, detail in connection.execute(
+                    "SELECT repo, ticket_id, detail FROM needs_attention WHERE reason = ?", (reason,)
+                )
+                if (repo, ticket) not in ours and (paused or repo in self._unread or (repo, ticket) in listed)
+            }
+            attention.sync(
+                connection, (reason,), repos,
+                {(*key, reason): detail for key, detail in (kept | self._not_ours).items()}, now,
+            )
 
     # -- intake template (#204) ------------------------------------------------------
 
@@ -1404,13 +1668,23 @@ class Feeder:
     def _file_main_fixes(self, lines: Mapping[tuple[str, str], _MainLine], now: float) -> int:
         errors = 0
         for (repo, base), line in lines.items():
+            if self._bound_elsewhere(line.project):
+                continue
             row = self._main_fix_row(repo, base)
             issue_open: bool | None = None
             feed_begun = False
             if row is not None and row.issue is not None:
                 feed_begun = self._main_fix_feed_begun(repo, row.issue)
                 try:
-                    issue_open = self.github.issue_state(line.project.repo, row.issue) == "open"
+                    if line.project.shared_repo:
+                        record = self.github.issue_record(line.project.repo, row.issue)
+                        issue_open = record.state == "open"
+                        if not self._ours(line.project, record, filed=True):
+                            if not issue_open:
+                                self._retire_main_fix(row)
+                            continue
+                    else:
+                        issue_open = self.github.issue_state(line.project.repo, row.issue) == "open"
                 except Exception as exc:
                     self.log(f"feeder: cannot read main-fix {repo}#{row.issue}: {safe_ship_error(exc)}")
             if row is not None and not verified(row, line.read, repaired=True):
@@ -1440,37 +1714,63 @@ class Feeder:
                     repaired_at=repaired_at,
                     now=now,
                 )
-                for action in actions:
-                    if isinstance(action, File):
-                        claimed = self._claim_main_fix(line, repo, base, action.red, now)
-                        if claimed is not None:
-                            self._post_main_fix(line, *claimed)
-                        continue
-                    if isinstance(action, MainFixComment):
-                        self._comment_main_fix(line, action.row, action.red)
-                        continue
-                    if isinstance(action, Close):
-                        self._close_main_fix(line, action.row)
-                        continue
-                    if isinstance(action, Overdue):
-                        self.github.post_issue_comment_once(
-                            line.project.repo, action.row.issue,
-                            overdue_comment(action.row, line.required), overdue_marker(action.row),
-                        )
-                        continue
-                    claim = None
-                    if action.row.state == "filing":
-                        claim = self._take_main_fix(action.row.marker, "filing")
-                        if claim is None:
+                with self.write_scope(repo, ours=True):
+                    for action in actions:
+                        if isinstance(action, File):
+                            if self._main_fix_elsewhere(line, base) is not None:
+                                continue
+                            claimed = self._claim_main_fix(line, repo, base, action.red, now)
+                            if claimed is not None:
+                                self._post_main_fix(line, *claimed)
                             continue
-                    if isinstance(action, Retire):
-                        self._retire_main_fix(action.row)
-                    elif claim is not None:
-                        self._post_main_fix(line, action.row, claim)
+                        if isinstance(action, MainFixComment):
+                            self._comment_main_fix(line, action.row, action.red)
+                            continue
+                        if isinstance(action, Close):
+                            self._close_main_fix(line, action.row)
+                            continue
+                        if isinstance(action, Overdue):
+                            self.github.post_issue_comment_once(
+                                line.project.repo, action.row.issue,
+                                overdue_comment(action.row, line.required), overdue_marker(action.row),
+                            )
+                            continue
+                        claim = None
+                        if action.row.state == "filing":
+                            claim = self._take_main_fix(action.row.marker, "filing")
+                            if claim is None:
+                                continue
+                        if isinstance(action, Retire):
+                            self._retire_main_fix(action.row)
+                        elif claim is not None:
+                            self._post_main_fix(line, action.row, claim)
+            except ForeignTicketError:
+                continue
             except Exception as exc:
                 errors += 1
                 self.log(f"feeder: main-fix for {repo}@{base} not filed yet: {safe_ship_error(exc)}")
         return errors
+
+    def _main_fix_elsewhere(self, line: _MainLine, base: str) -> int | None:
+        """On a shared repo, the open main-fix issue for base that another Factory has."""
+        project = line.project
+        if not project.shared_repo:
+            return None
+        with self.queue.connect() as connection:
+            filed = {
+                str(marker) for (marker,) in connection.execute(
+                    f"SELECT marker FROM {MAIN_FIX_TABLE} WHERE repo = ? AND base = ?", (project.repo.lower(), base)
+                )
+            }
+        for issue in self.github.open_labelled(project.repo, MAIN_FIX_LABEL):
+            found = marker_in(issue.body, project.repo, base)
+            if found is None or (found in filed and self._ours(project, issue, filed=True)):
+                continue
+            if (project.repo, issue.number) not in self._main_fix_notes:
+                self._main_fix_notes.add((project.repo, issue.number))
+                self.log(f"feeder: main-fix for {project.repo}@{base} left to #{issue.number}")
+            return issue.number
+        return None
 
     def _main_fix_repaired_at(self, line: _MainLine, row: MainFixRow) -> float | None:
         """When the newest PR for row's issue merged into row's base. A merge of the
@@ -1620,19 +1920,36 @@ class Feeder:
 
     def _post_main_fix(self, line: _MainLine, row: MainFixRow, claim: str) -> None:
         repo = line.project.repo
+
+        def before_post() -> None:
+            if self._main_fix_elsewhere(line, row.base) is not None:
+                raise _FiledElsewhere(row.marker)
+            self._renew_main_fix(row.marker, claim, "filing")
+
         try:
             number = self.github.file_repo_issue(
                 repo, row.title, row.body, (line.label, MAIN_FIX_LABEL), row.marker, row.filed_at,
-                before_post=lambda: self._renew_main_fix(row.marker, claim, "filing"),
+                before_post=before_post,
             )
         except _ClaimLost:
             self._release_main_fix(row.marker, claim)
             self.log(f"feeder: main-fix for {repo}@{row.base} left to the feeder now holding it")
             return
+        except _FiledElsewhere:
+            self._retire_main_fix(row)
+            return
         except Exception:
             self._release_main_fix(row.marker, claim)
             raise
         keep = self._close_main_fix_duplicates(repo, row, number)
+        # Two Factories can file at once: the lower number stays.
+        first = self._main_fix_elsewhere(line, row.base)
+        if first is not None and first < keep:
+            self.github.close_issue(
+                repo, keep, f"Closing as a duplicate of #{first}, the main-fix issue for this red streak."
+            )
+            self._retire_main_fix(row)
+            return
         with self.queue.connect() as connection:
             connection.execute(
                 f"UPDATE {MAIN_FIX_TABLE} SET state = 'open', issue = ? "
@@ -2842,7 +3159,9 @@ class Feeder:
         evidence = self._split_evidence(candidate, row)
         if evidence is not None:
             raise _SplitParent(evidence)
-        branch = row["branch"] or self._branch_for(issue)
+        shared = candidate.project.shared_repo
+        owned = self._owned(issue)
+        branch = row["branch"] or (owned and owned.active and owned.branch) or self._branch_for(issue)
         if not _BRANCH.fullmatch(branch) or ".." in branch:
             raise ValueError(f"branch name {branch!r} is not safe")
         repo = candidate.project.repo
@@ -2864,6 +3183,14 @@ class Feeder:
                 self._set_state(candidate, "closed", error=f"PR #{number} is {pull}")
                 return None
             branch_found = True
+            if shared:
+                self._refuse_marker(issue, self.github.pull_owner_facts(repo, number)[1])
+        elif shared:
+            number, branch_found = self._own_pull(issue, branch)
+            if number is not None:
+                wait = holds.collision(candidate.ref, candidate.lines, (github_ref(repo, number),))
+                if wait is not None:
+                    raise _Held(wait)
         else:
             tracked = row["ticket_id"] or (issue.key if issue.tracker == "linear" else None)
             number = self._tracked_open_pull(repo, tracked)
@@ -2890,6 +3217,7 @@ class Feeder:
             if wait is not None:
                 raise _Held(wait)
         self._start_feed(candidate)
+        self._claim(issue, number)
         parent = self._stack_parent(row, repo, base, tips)
         risk = str(row["risk"])
         if risk not in ("low", "high"):
@@ -2908,16 +3236,13 @@ class Feeder:
         )
         if number is None:
             if not branch_found:
-                start = self.github.create_start_commit(
-                    repo, base_sha, _start_commit_message(issue)
-                )
-                self.github.create_branch(repo, branch, start)
+                self._start_branch(issue, branch, base_sha)
             number = self.github.open_draft_pull(
                 repo,
                 branch=branch,
                 base=base,
                 title=_pull_title(issue),
-                body=_pull_body(issue, parent),
+                body=self._pull_body(issue, parent),
             )
         elif parent is not None:
             body = self.github.pull_body(repo, number)
@@ -2925,6 +3250,7 @@ class Feeder:
             if line not in body:
                 self.github.set_pull_body(repo, number, "\n\n".join(filter(None, (body.rstrip(), line))))
         ticket_id = issue.key if issue.tracker == "linear" else str(number)
+        self._own(issue, pr_number=str(number), ticket_id=ticket_id, branch=branch)
         self._record(candidate, pr_number=str(number), ticket_id=ticket_id)
         holds.alias(candidate.ref, github_ref(repo, number))
         with self.queue.connect() as connection:
@@ -2945,6 +3271,8 @@ class Feeder:
         else:
             existing = list(self.github.comments(repo, number))
             post = lambda body: self.github.post_comment(repo, number, body)
+        if owned is not None and owned.source == "takeover":
+            existing = self._since_takeover(repo, ticket_id, existing)
         authors = self._orchestrator_authors(issue.tracker)
         existing_brief = _existing_comment(
             existing, "brief", authors, preferred_id=row["brief_comment_id"]
@@ -3235,10 +3563,15 @@ class Feeder:
             _bare_author(key) for key, bots in table.items() if ORCHESTRATOR in bots
         )
 
-    @staticmethod
-    def _branch_for(issue: IntakeIssue) -> str:
+    def _branch_for(self, issue: IntakeIssue) -> str:
         if issue.tracker == "linear":
             if issue.branch and _BRANCH.fullmatch(issue.branch):
                 return issue.branch
             return f"factory/{issue.key.lower()}"
-        return f"factory/issue-{issue.key}"
+        return self._issue_branch(issue.repo, issue.key)
+
+    def _issue_branch(self, repo: str, number: str) -> str:
+        """On a shared repo the name says whose Factory made it."""
+        if repo.lower() in self._shared:
+            return f"factory/{self.config.factory_owner}/issue-{number}"
+        return f"factory/issue-{number}"

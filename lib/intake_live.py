@@ -224,6 +224,7 @@ def _issue_record(item: dict[str, Any]) -> IssueRecord:
         reason=reason if isinstance(reason, str) else None,
         body=_text(item.get("body")),
         author=author if isinstance(author, str) else None,
+        assignees=assignee_logins(item) or (),
     )
 
 
@@ -376,6 +377,11 @@ class GitHubIntakeClient(GitHubReviewActions):
         if not items:
             raise GitHubAdapterError(f"{repo}#{number} is not an issue")
         return _issue_record(items[0])
+
+    def open_labelled(self, repo: str, label: str) -> list[IssueRecord]:
+        """The open issues carrying label, lowest number first."""
+        endpoint = f"{_repo_path(repo)}/issues?state=open&labels={quote(label, safe='')}&per_page=100"
+        return sorted(map(_issue_record, _issue_items(self._pages(endpoint, use_cache=False))), key=lambda i: i.number)
 
     def _applied_by(self, repo: str, number: int, label: str, updated_at: str) -> str | None:
         key = (repo.lower(), number, label, updated_at)
@@ -762,6 +768,19 @@ class GitHubIntakeClient(GitHubReviewActions):
         if not isinstance(body, str):
             raise GitHubAdapterError("pull request body is not readable")
         return body
+
+    def pull_owner_facts(self, repo: str, number: int) -> tuple[str, str]:
+        """(author login, body)."""
+        pull = self._json(f"{_repo_path(repo)}/pulls/{int(number)}")
+        author = (pull.get("user") or {}).get("login") if isinstance(pull, dict) else None
+        body = (pull.get("body") or "") if isinstance(pull, dict) else None
+        if not isinstance(author, str) or not author or not isinstance(body, str):
+            raise GitHubAdapterError("pull request author or body is not readable")
+        return author, body
+
+    def own_login(self) -> str:
+        """The GitHub login this Factory posts with."""
+        return self._login()
 
     def set_pull_body(self, repo: str, number: int, body: str) -> None:
         made = self._json(

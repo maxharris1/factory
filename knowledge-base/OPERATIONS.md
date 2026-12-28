@@ -55,7 +55,11 @@ list logins in `intake.github_assignees`; `orch check-config` refuses the file
 otherwise. An unassigned ticket is taken by nobody. A GitHub issue with several
 assignees is taken by nobody either, even when all of them are listed, because every
 Factory must reach the same answer from the issue alone. The poll log says once to
-leave one assignee. An issue the Factory files itself needs an assignee too.
+leave one assignee. An issue the Factory files itself is assigned to one of
+`github_assignees`.
+
+[Several Factories in one repo](../docs/architecture/ownership.md) covers the setup,
+the upgrade order, and handing a ticket from one Factory to another.
 
 Linear is asked only for matching tickets, in one search for all projects, so other
 people's tickets cost no issue read. The Linear webhook queue does not
