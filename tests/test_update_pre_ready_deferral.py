@@ -6,12 +6,21 @@ from pathlib import Path
 import pytest
 
 from lib.dispatch.constants import PRE_READY_WAITING, UPDATE_CI_WAIT_SECONDS
-from lib.dispatch.types import ACTIONS_READ_MISSING, CIResult
-from lib.queue import LOCAL_GATE_PASSED, PRE_READY_DEFERRED, PRE_READY_PASSED, PRE_READY_UNAVAILABLE
+from lib.dispatch.ship import ReviewShipper
+from lib.dispatch.types import ACTIONS_READ_MISSING, CIResult, TrackedTicket
+from lib.hook_t8 import T8Hook
+from lib.queue import (
+    LOCAL_GATE_PASSED,
+    PRE_READY_DEFERRED,
+    PRE_READY_FAILED,
+    PRE_READY_PASSED,
+    PRE_READY_UNAVAILABLE,
+)
 from lib.update_check import UpdateClass
 from tests.merge_queue_support import PR, Board, sha
 from tests.test_dispatcher import setup
 from tests.test_local_gate_unavailable import _wait
+from tests.test_merge_queue_gate import post_ok
 from tests.test_pre_ready_ci import CANCELLED, GREEN, SKIPPED, read_ci, row
 from tests.test_pre_ready_t6 import _failed_build, _ready, _settle, _state, _with_pre_ready
 from tests.test_unavailable_check_waits import MAKE_CHECK, _hand_over, _retry
@@ -43,9 +52,9 @@ def deferral_board(tmp_path: Path, **options) -> Board:
 
 
 def deferred_update(
-    tmp_path: Path, ci: CIResult, *, verdict: UpdateClass = CLEAN, **factory
+    tmp_path: Path, ci: CIResult, *, verdict: UpdateClass = CLEAN, ship: str = "handoff", **factory
 ) -> tuple[Board, PR, str]:
-    board = deferral_board(tmp_path)
+    board = deferral_board(tmp_path, ship=ship)
     pr = board.open("42", sha(1))
     board.build_and_approve(pr, mergeable=False)
     board.factory = replace(board.factory, pre_ready=MAKE_CHECK, **factory)
@@ -229,6 +238,166 @@ def test_a_deferral_never_ships_without_green_ci(tmp_path: Path) -> None:
     for _ in range(2):
         board.poll()
     assert board.actions.merges == [(True, sha(1))]
+
+
+def deferred_build(tmp_path: Path, ci: CIResult, **options) -> tuple[Board, PR, str]:
+    """A PR at review whose build left its check to CI."""
+    board = deferral_board(tmp_path, ship="merge", **options)
+    board.factory = replace(board.factory, pre_ready=MAKE_CHECK)
+    pr = board.open("42", sha(1))
+    pr.ci[sha(1)] = ci
+    board.go(pr, "go")
+    board.poll()
+    job_id, _ready = _hand_over(board, pr, sha(1), "r1", PRE_READY_DEFERRED)
+    board.poll()
+    board.finish("codex")
+    return board, pr, job_id
+
+
+def ci_wait_ends_between_reads(board: Board, monkeypatch: pytest.MonkeyPatch, job_id: str) -> None:
+    """The first look at the deferral falls inside UPDATE_CI_WAIT_SECONDS, every later one past it."""
+    with board.queue.connect() as connection:
+        deferred_at = connection.execute(
+            "SELECT recorded_at FROM job_events WHERE job_id = ? AND event = ?", (job_id, PRE_READY_DEFERRED)
+        ).fetchone()[0]
+    look, looks = board.dispatcher._deferred_pre_ready, []
+
+    def crossing(ticket: TrackedTicket, comment_id: str, head: str):
+        looks.append(head)
+        board.now[0] = deferred_at + UPDATE_CI_WAIT_SECONDS + (-0.5 if len(looks) == 1 else 0.5)
+        return look(ticket, comment_id, head)
+
+    monkeypatch.setattr(board.dispatcher, "_deferred_pre_ready", crossing)
+
+
+@pytest.fixture
+def previewed(tmp_path: Path) -> tuple[Board, PR, str]:
+    """A clean deferred update CI proved, now waiting for the approver's ok."""
+    board, pr, job_id = deferred_update(tmp_path, GREEN, ship="after:tracy-site")
+    board.dispatcher.trusted_logins["github"]["tracy-login"] = {"tracy-site"}
+    hook = T8Hook(ReviewShipper(board.dispatcher, board))
+    hook.initialize(board.dispatcher)
+    board.dispatcher.hooks = (hook,)
+    shipped = board.actions.fast_forwards
+    board.actions.branch_tip = lambda ticket, branch: shipped[-1][1] if shipped else sha(0)
+    assert board.state("42")["workflow_state"] == "waiting-external"
+    return board, pr, job_id
+
+
+def test_an_ok_ships_a_deferral_ci_proves(previewed: tuple[Board, PR, str]) -> None:
+    board, pr, job_id = previewed
+    assert board.outcome(post_ok(board, pr)) == "shipped"
+    assert board.actions.fast_forwards == [("main", sha(2))]
+    assert events(board, job_id) == [PRE_READY_DEFERRED]
+
+
+def test_an_ok_waits_for_ci_of_its_own_to_turn_green(previewed: tuple[Board, PR, str]) -> None:
+    board, pr, _job_id = previewed
+    pr.ci[sha(2)] = NOT_OWN
+    ok = post_ok(board, pr)
+    assert (board.outcome(ok), board.actions.fast_forwards) == (None, [])
+
+    pr.ci[sha(2)] = GREEN
+    board.poll()
+    assert (board.outcome(ok), board.actions.fast_forwards) == ("shipped", [("main", sha(2))])
+
+
+def test_an_ok_waits_for_the_local_run_ci_cannot_replace(previewed: tuple[Board, PR, str]) -> None:
+    board, pr, job_id = previewed
+    pr.ci[sha(2)] = replace(GREEN, observation_complete=False)
+    ok = post_ok(board, pr)
+    assert (board.outcome(ok), board.actions.fast_forwards) == (None, [])
+    assert events(board, job_id) == [PRE_READY_DEFERRED, PRE_READY_UNAVAILABLE]
+
+    assert _retry(board, "passed") == [("pre_ready", sha(2))]
+    board.poll()
+    assert (board.outcome(ok), board.actions.fast_forwards) == ("shipped", [("main", sha(2))])
+
+
+def test_an_ok_never_ships_a_deferred_check_that_then_failed(previewed: tuple[Board, PR, str]) -> None:
+    board, pr, job_id = previewed
+    board.queue.record_head_check(
+        job_id, event=PRE_READY_FAILED, comment_id="r2", head=sha(2), reason="pre_ready failed: exit 1"
+    )
+    post_ok(board, pr)
+    for _ in range(3):
+        board.poll()
+    assert board.actions.fast_forwards == []
+    assert [job["head"] for job in board.jobs("fix")] == [sha(2)]
+
+
+def test_green_ci_on_another_base_never_ships_a_deferral(tmp_path: Path) -> None:
+    board, pr, _job_id = deferred_build(tmp_path, NOT_OWN, finish_line="handoff")
+    approve = board.approve(pr)
+    fresh_ticket = board.fresh_ticket
+    board.fresh_ticket = lambda ref: replace(fresh_ticket(ref), pr_base="other", ci={sha(1): GREEN})
+    for _ in range(2):
+        board.poll()
+    assert (board.outcome(approve), board.actions.merges) == (None, [])
+
+    board.fresh_ticket = fresh_ticket
+    pr.ci[sha(1)] = GREEN
+    board.poll()
+    assert (board.outcome(approve), board.actions.merges) == ("merged", [(True, sha(1))])
+
+
+def test_the_queue_never_merges_a_deferral_whose_ci_wait_ends_mid_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    board, pr, job_id = deferred_build(tmp_path, GREEN)
+    pr.mergeable = None
+    board.approve(pr)
+    board.poll()
+    assert board.state("42")["workflow_state"] == "merge-queue"
+    pr.mergeable, pr.ci[sha(1)] = True, NOT_OWN
+    ci_wait_ends_between_reads(board, monkeypatch, job_id)
+
+    for _ in range(3):
+        board.poll()
+    assert board.actions.merges == []
+    assert events(board, job_id) == [PRE_READY_DEFERRED, PRE_READY_UNAVAILABLE]
+
+    assert _retry(board, "passed") == [("pre_ready", sha(1))]
+    board.poll()
+    assert board.actions.merges == [(True, sha(1))]
+
+
+def test_an_update_whose_ci_wait_ends_mid_check_carries_no_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    board, _pr, job_id = deferred_update(tmp_path, NOT_OWN)
+    ci_wait_ends_between_reads(board, monkeypatch, job_id)
+    assert_waits_for_a_local_run(board, job_id)
+
+
+@pytest.mark.parametrize("ship", ["merge", "handoff"])
+def test_a_ship_retry_waits_for_the_deferral(tmp_path: Path, ship: str) -> None:
+    board, pr, _job_id = deferred_build(tmp_path, GREEN, finish_line="handoff")
+    board.factory = replace(board.factory, ship=ship)
+    write = "merge" if ship == "merge" else "handoff"
+    real, calls = getattr(board.actions, write), []
+
+    def fails_once(ticket: TrackedTicket, *args, **kwargs):
+        calls.append(ticket.current_head)
+        if len(calls) == 1:
+            raise RuntimeError("GitHub is away")
+        return real(ticket, *args, **kwargs)
+
+    setattr(board.actions, write, fails_once)
+    approve = board.approve(pr)
+    board.poll()
+    assert calls == [sha(1)]
+    with board.queue.connect() as connection:
+        connection.execute("UPDATE ship_intents SET redrive = 'eligible' WHERE comment_id = ?", (approve,))
+
+    pr.ci[sha(1)] = NOT_OWN
+    for _ in range(2):
+        board.poll()
+    assert calls == [sha(1)]
+
+    pr.ci[sha(1)] = GREEN
+    board.poll()
+    assert calls == [sha(1), sha(1)]
 
 
 def test_a_normal_build_ready_is_unchanged(tmp_path: Path) -> None:

@@ -527,6 +527,8 @@ class ShipCoordinator:
                 if was_capped:
                     self._tell_not_handed_off(ticket, _HELD)
                 continue
+            if self.port._checks_unproven(ticket, head) or self.port._pre_ready_unmet(ticket, head):
+                continue
             if was_capped and self.port._objected_since(ticket, comment, head):
                 self._tell_not_handed_off(ticket, _OBJECTED)
                 continue
@@ -1261,7 +1263,8 @@ class ReviewShipper:
     yet its merge queue's turn (_merge_turn) raises RetryableStateError
     before CI is checked, so T8 reads the ok again next poll: an ok posted
     while the PR conflicts waits for the update whatever CI on the old
-    head says. The
+    head says. A review.pre_ready not proven at request.head raises
+    RetryableStateError too, so the ok ships once it is. The
     ticket is re-read from source, and in those fresh comments the latest
     trusted reviewer verdict must still be that APPROVE, before the ok.
     Last, the comments, reviews and draft events are read again: an
@@ -1345,6 +1348,8 @@ class ReviewShipper:
             if wait is not None:
                 raise RetryableStateError(f"{head} waits: {wait.detail}")
         if not ticket.merged:
+            if dispatcher._checks_unproven(ticket, head) or dispatcher._pre_ready_unmet(ticket, head):
+                raise RetryableStateError(f"review.pre_ready is not proven at {head}")
             self._check_stops(request, ticket, latest[0], ok)
         status, fresh = dispatcher.ship.prepare_external(request)
         if status == "pending":

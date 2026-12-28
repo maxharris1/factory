@@ -635,13 +635,15 @@ class ReadyMixin:
     ) -> DeferredCI | None:
         """What CI at head says of the review.pre_ready this ready left to it, None
         when the ready's newest result is no deferral or the check passed there.
-        Only a fresh read says which checks are the PR's own; without one CI is pending."""
+        Only a fresh read says which checks are the PR's own and which base they ran
+        for; without one, or on a base that is not the ticket's, CI is pending."""
         from lib.pre_ready_ci import deferred_ci_state
 
-        check = next(
-            (item for item in planned(ticket.factory, ticket.pr_base) if item.deferred_event is not None),
-            None,
-        )
+        def left_to_ci(base: str | None) -> HeadCheck | None:
+            checks = planned(ticket.factory, base)
+            return next((item for item in checks if item.deferred_event is not None), None)
+
+        check = left_to_ci(ticket.pr_base)
         if check is None:
             return None
         results = [
@@ -650,15 +652,18 @@ class ReadyMixin:
         ]
         if not results or results[-1]["event"] != check.deferred_event:
             return None
-        if not check.ci_base:
-            return "fallback"
         fresh = self._fresh_reads.get((ticket.repo.lower(), ticket.ticket_id))
         if fresh is None:
             try:
                 fresh = self._fresh_ticket(ticket)
             except Exception:
                 return "pending"
-        ci = None if fresh is None else fresh.ci.get(head)
+        if fresh is None or _base_mismatch(fresh) is not None:
+            return "pending"
+        check = left_to_ci(fresh.pr_base)
+        if check is None or not check.ci_base:
+            return "fallback"
+        ci = fresh.ci.get(head)
         if ci is None:
             return "pending"
         waited = self.queue.now() - float(results[-1]["recorded_at"])
@@ -704,7 +709,7 @@ class ReadyMixin:
             return False
         hold = self._head_check_hold(ticket, ready.id, head)
         if hold is None:
-            return self._deferred_pre_ready(ticket, ready.id, head) in ("pending", "failed")
+            return self._deferred_pre_ready(ticket, ready.id, head) not in (None, "green")
         outcome = self._handled_outcome(ticket, ready.id)
         if outcome is None:
             return True

@@ -415,7 +415,7 @@ class MergeQueueMixin:
             return (False, hold.waiting) if hold.waiting is not None else None
         deferred = self._deferred_pre_ready(fresh, comment.id, head)
         ci = fresh.ci.get(head)
-        if ci is None or ci.status == "pending" or deferred == "pending":
+        if ci is None or ci.status == "pending" or deferred in ("pending", "fallback"):
             return False, "ci-pending"
         if approved is None or not ci.clears:
             return None
