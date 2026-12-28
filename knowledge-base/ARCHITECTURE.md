@@ -70,11 +70,17 @@ child's issue number and its parent issue and PR in `split_lineage`.
 `read_split_ancestors` follows these records within one
 repository, nearest parent first. Editing the child's `Split from` text cannot
 change its ancestry ([replay tests](../tests/test_dispatch_split.py)).
+With `split.max_depth` set, a ticket's split depth counts these records, and a trusted
+login's `Split from` line where an issue has none. A ticket at the limit, or in a cycle,
+files no children. Its PR stays open and waits for a decision. Before a pending split is
+parked, any part it already filed gets its lineage row, so its conflicts still hold
+([depth tests](../tests/test_split_depth.py)).
 A child holds or closes its split parent only when a trusted login wrote the
 child issue or `split_lineage` records it. A child closed as not planned counts as
 done once an issue trusted the same way names it in `Split from` and that issue and
-all its own parts are done. With no such replacement the parent stays open
-([close tests](../tests/test_split_parent_close.py)).
+all its own parts are done. With no such replacement the parent stays open.
+While a ticket whose plan proposed a split still has a live PR, its issue stays open even
+if every filed part is done ([close tests](../tests/test_split_parent_close.py)).
 
 The [feeder](../lib/feeder/runner.py) reads `split_lineage` once per poll.
 A `Conflicts with` edge that names a split parent's issue or PR then holds against
@@ -521,7 +527,9 @@ as background and `Task` as foreground. Only foreground replies are reduced to
 message ID and usage. The collector skips a later matching `queued_command`
 and forwards only the IDs and status of other queued notifications. Thinking records
 carry Claude's reported duration in milliseconds. The batch header carries the model
-and a running count of main-thread prompts and tool-result records. At finish the
+and a turn count: the latest prompt's `turnPosition.turnIndex` plus the main
+thread's tool-result records. A foreground subagent's prompt is sent without its
+text. At finish the
 [follower](../lib/cloud_telemetry.py) uses the highest reported count for turns
 ([collector and follower tests](../tests/test_cloud_telemetry.py)).
 

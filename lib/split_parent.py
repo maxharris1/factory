@@ -39,6 +39,7 @@ def _finished_replacements(
     siblings: Mapping[int, IssueRecord],
     merged: Collection[int],
     parts_of: Callable[[int], Sequence[IssueRecord]],
+    undecided: Callable[[int], bool],
 ) -> dict[int, list[int]] | None:
     def unfinished(parts: Iterable[IssueRecord]) -> bool:
         return not all(_done(part, merged) or _not_planned(part) for part in parts)
@@ -54,7 +55,7 @@ def _finished_replacements(
         if unfinished(parts):
             return None
         if not _done(child, merged):
-            if not parts:
+            if not parts or undecided(child.number):
                 return None
             replaced[child.number] = [part.number for part in parts]
         seen.update(part.number for part in parts)
@@ -91,6 +92,7 @@ def close_split_parent(
     merged: Collection[int],
     label: str,
     trusted_parts: Callable[[int, Iterable[IssueRecord]], Sequence[IssueRecord]],
+    undecided: Callable[[int], bool],
 ) -> Literal["already-closed", "no-parts", "parts-open", "closed"]:
     if github.issue_state(repo, parent) == "closed":
         return "already-closed"
@@ -100,9 +102,12 @@ def close_split_parent(
     siblings.update((child.number, child) for child in triggers)
     if not siblings:
         return "no-parts"
+    if undecided(parent):
+        return "parts-open"
     replaced = _finished_replacements(
         parent, siblings, merged,
         lambda number: trusted_parts(number, github.split_children(repo, number)),
+        undecided,
     )
     if replaced is None:
         return "parts-open"
