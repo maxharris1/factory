@@ -22,6 +22,7 @@ from typing import Protocol, runtime_checkable
 
 from lib.dispatch.helpers import _comment_link
 from lib.dispatch.linear_inventory import SQLiteLinearOpenInventoryStore
+from lib.dispatch.plan import IssueDepths, read_depths, source_issue_number, trusted_github_logins
 from lib.dispatch.types import Comment, ForeignTicketError, ReviewActions, TrackedTicket
 from lib.feeder_gates import Ref, github_ref
 from lib.followups import (
@@ -109,6 +110,9 @@ def _resolve_writer(
 class FollowupsPort(Protocol):
     @property
     def wake_routes(self) -> Mapping[str, Project]: ...
+
+    @property
+    def trusted_logins(self) -> Mapping[str, Mapping[str, frozenset[str]]]: ...
 
     @property
     def write_scope(self) -> WriteScopes: ...
@@ -211,6 +215,10 @@ def _backlog_labels(raw: str) -> tuple[str, ...]:
     return tuple(labels) if len(labels) == 1 else ()
 
 
+def _source_or_pr_number(ticket: TrackedTicket) -> int:
+    return source_issue_number(ticket) or int(ticket.pr_number or ticket.ticket_id)
+
+
 class Followups:
     def __init__(
         self,
@@ -260,8 +268,8 @@ class Followups:
             """
             INSERT OR IGNORE INTO followup_filings (
                 repo, ticket_id, comment_id, round, title, body, labels,
-                status, created_at, addition
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                status, created_at, addition, source_issue
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
             """,
             (
                 ticket.repo.lower(),
@@ -273,6 +281,7 @@ class Followups:
                 json.dumps([factory.follow_up_backlog_label] if factory.mode == "bootstrap" else []),
                 self.queue.now(),
                 addition,
+                _source_or_pr_number(ticket),
             ),
         )
 
@@ -350,7 +359,8 @@ class Followups:
             rows = connection.execute(
                 """
                 SELECT comment_id, round, title, body, status,
-                       issue_number, created_at, addition, labels
+                       issue_number, created_at, addition, labels,
+                       source_issue, followup_depth, split_depth
                 FROM followup_filings
                 WHERE repo = ? AND ticket_id = ? AND status IN ('pending', 'filed')
                 ORDER BY created_at, comment_id
@@ -364,6 +374,13 @@ class Followups:
             comment_id = str(row["comment_id"])
             issue_number = row["issue_number"]
             if row["status"] == "pending":
+                if (
+                    issue_number is None
+                    and ticket.factory.followup_max_depth is not None
+                    and (row["followup_depth"] is None or row["split_depth"] is None)
+                ):
+                    source = row["source_issue"] or _source_or_pr_number(ticket)
+                    self._set_depths(key, comment_id, source, self._source_depths(ticket, actions, source))
                 if issue_number is None and row["addition"] is not None:
                     issue_number = self._parked_issue(ticket, actions)
                     if issue_number is None:
@@ -393,6 +410,34 @@ class Followups:
                 link_marker(comment_id),
             )
             self._set_status(key, comment_id, "commented", issue_number)
+
+    def _source_depths(self, ticket: TrackedTicket, actions: ReviewActions, source: int) -> IssueDepths:
+        with self.connect() as connection:
+            stored = connection.execute(
+                """
+                SELECT followup_depth, split_depth FROM followup_filings
+                WHERE repo = ? AND ticket_id = ? AND source_issue = ?
+                  AND followup_depth IS NOT NULL AND split_depth IS NOT NULL
+                ORDER BY created_at, comment_id LIMIT 1
+                """,
+                (ticket.repo.lower(), ticket.ticket_id, source),
+            ).fetchone()
+            if stored is not None:
+                return IssueDepths(*stored)
+            trusted = trusted_github_logins(self.port.trusted_logins, self.port.wake_routes, ticket.repo)
+            return read_depths(connection, ticket.repo, source, actions.read_followup_issue, trusted)
+
+    def _set_depths(self, key: tuple[str, str], comment_id: str, source: int, depths: IssueDepths) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                """
+                UPDATE followup_filings SET source_issue = ?, followup_depth = ?, split_depth = ?
+                WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+                  AND (followup_depth IS NULL OR split_depth IS NULL)
+                """,
+                (source, depths.followup_depth, depths.split_depth, *key, comment_id),
+            )
+            connection.commit()
 
     def _parked_issue(self, ticket: TrackedTicket, actions: ReviewActions) -> int | None:
         number = self._latest_parked_issue(ticket)
