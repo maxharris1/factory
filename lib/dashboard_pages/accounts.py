@@ -55,10 +55,11 @@ _MAX_EPOCH = 253402300799
 METER_CELLS = 20
 WINDOWS = ("five_hour", "seven_day")
 WINDOW_NAMES = {"five_hour": "5-hour", "seven_day": "7-day"}
-SIGNIN_HARNESSES = ("claude", "codex", "cursor", "gemini")
+SIGNIN_HARNESSES = tuple(
+    driver.name for driver in harnesses.all_drivers() if harnesses.signin_spec_for(driver.name) is not None
+)
 SIGNIN_REMIND = "Paste a code only from a sign-in you just started here. Never paste a code someone sent you."
 
-# The page shows exactly the links the drivers extract, which the server checks too.
 SIGNIN_URLS = {
     name: f"^(?:{spec.url_pattern})$"
     for name in SIGNIN_HARNESSES if (spec := harnesses.signin_spec_for(name)) is not None
