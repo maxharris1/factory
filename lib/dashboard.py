@@ -495,7 +495,7 @@ from lib.queue import (
     job_venue, passed_head, priority_marks, stored_timeout, venue_held,
 )
 from lib.role_router import ORCHESTRATOR_BOT, ROOT, ROUTING_PATH, role_matrix
-from lib.schema import TICKETS
+from lib.schema import HARNESSES, TICKETS
 from lib import dashboard_knowledge, max_actions
 from lib.project_identity import ProjectIdentityRegistry
 from lib.qa_evidence import evidence_status, local_evidence, open_evidence_root
@@ -546,8 +546,7 @@ _ROUND = re.compile(r"[0-9]{1,3}/[0-9]{1,3}")
 _DETAIL_ROUND = "CASE WHEN json_valid(detail) THEN json_extract(detail, '$.round') END"
 MACHINES_MAX_BYTES = 256 * 1024
 _LIVE_FIELDS = frozenset(f.name for f in fields(live_settings.Switch))
-WAIT_RECIPIENTS = ("claude", "codex", "cursor", "gemini")
-HARNESSES = ("claude", "codex", "cursor", "gemini")
+WAIT_RECIPIENTS = HARNESSES
 TRACKERS = ("github", "linear")
 ATTENTION_REASONS = (
     "ship-failed", "dedupe-dropped", "edited-comment", "base-mismatch", "base-unread", "stack-retarget-failed",

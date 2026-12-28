@@ -35,6 +35,7 @@ from lib.schema import (
     EFFORT_OPTION_HARNESSES,
     EFFORTS,
     GEMINI_MODELS_WITHOUT_EFFORT,
+    HARNESSES,
     MODEL_TOKEN,
     routed_slot,
 )
@@ -50,7 +51,7 @@ EFFORT_CEILING_BY_BUDGET: dict[str, str] = {
     "small": "medium",
 }
 
-KNOWN_HARNESSES: tuple[str, ...] = ("claude", "codex", "cursor", "gemini")
+KNOWN_HARNESSES: tuple[str, ...] = HARNESSES
 WAITER_BOTS: Mapping[str, str] = MappingProxyType({harness: f"{harness}-bot" for harness in KNOWN_HARNESSES})
 
 PLAN_ROLES = ("plan", "plan:light")

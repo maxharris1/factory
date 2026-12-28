@@ -1222,6 +1222,55 @@ def test_read_and_retrieval_queries_share_scope_clauses() -> None:
         assert f"({expr})" in candidate_sql
 
 
+def test_harness_list_owner_holds_for_repo() -> None:
+    assert inv.check_harness_list_owner(ROOT) == []
+
+
+def test_harness_list_owner_catches_a_copied_tuple(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "schema.py").write_text('HARNESSES = ("claude", "codex", "cursor", "gemini")\n')
+    for rel in (
+        "dashboard.py",
+        "dashboard_telemetry.py",
+        "dashboard_usage.py",
+        "role_router.py",
+    ):
+        (lib / rel).write_text('from lib.schema import HARNESSES\n')
+    (lib / "dashboard.py").write_text(
+        'from lib.schema import HARNESSES\nHARNESSES = ("claude", "codex", "cursor", "gemini")\n'
+    )
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    (deploy / "factory-dashboard-http.py").write_text(
+        'ACCOUNT_HARNESSES = ("claude", "codex", "cursor", "gemini", "external")\n'
+        'ROUTING_KNOWN_HARNESSES = ("claude", "codex", "cursor", "gemini")\n'
+    )
+    errors = inv.check_harness_list_owner(tmp_path)
+    assert any("lib/dashboard.py" in error and "import HARNESSES from lib.schema" in error for error in errors)
+
+
+def test_harness_list_owner_catches_a_drifted_server_copy(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "schema.py").write_text('HARNESSES = ("claude", "codex", "cursor", "gemini")\n')
+    for rel in (
+        "dashboard.py",
+        "dashboard_telemetry.py",
+        "dashboard_usage.py",
+        "role_router.py",
+    ):
+        (lib / rel).write_text("from lib.schema import HARNESSES\n")
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    (deploy / "factory-dashboard-http.py").write_text(
+        'ACCOUNT_HARNESSES = ("claude", "codex", "cursor", "gemini", "external")\n'
+        'ROUTING_KNOWN_HARNESSES = ("claude", "codex", "cursor")\n'
+    )
+    errors = inv.check_harness_list_owner(tmp_path)
+    assert any("ROUTING_KNOWN_HARNESSES drifted from lib.schema.HARNESSES" in error for error in errors)
+
+
 def test_private_import_ratchet_counts_cross_module_private_names(tmp_path: Path) -> None:
     pkg = tmp_path / "lib" / "pkg"
     pkg.mkdir(parents=True)
