@@ -16,6 +16,7 @@ from typing import NamedTuple
 
 SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 TAG = "FACTORY_TEST_PROC_TAG"
+ZOMBIE_OR_BEING_REAPED = ("Z", "X")
 KEEPER = re.compile(r"(?:\S*/)?sh -c .* orch-keeper(?P<darwin> \d+(?: \S+\.keeper\.pid)?)?", re.DOTALL)
 SUPERVISOR = re.compile(
     r"(?:\S*/)?bash (?:\S*/)?(?:qa-worker-service\.sh|cloud-dev-worker-service\.sh|waiter-service\.sh \S+) _supervise (?P<state>\S+)"
@@ -51,7 +52,7 @@ def alive(pid: int) -> bool:
         return False
     except FileNotFoundError:
         return not Path("/proc/self/stat").exists()
-    return stat.rpartition(")")[2].split()[0] != "Z"
+    return stat.rpartition(")")[2].split()[0] not in ZOMBIE_OR_BEING_REAPED
 
 
 def open_files(pid: int) -> set[str]:
@@ -82,7 +83,7 @@ def processes() -> list[Proc]:
     found = []
     for line in listing.splitlines():
         pid, pgid, stat, command = (line.split(None, 3) + ["", ""])[:4]
-        if not stat.startswith("Z"):
+        if not stat.startswith(ZOMBIE_OR_BEING_REAPED):
             found.append(Proc(int(pid), int(pgid), command))
     return found
 
@@ -101,7 +102,7 @@ def orphans() -> list[Orphan]:
     found = []
     for line in listing.splitlines():
         pid, ppid, uid, etime, stat, command = (line.split(None, 5) + ["", ""])[:6]
-        if not stat.startswith("Z"):
+        if not stat.startswith(ZOMBIE_OR_BEING_REAPED):
             found.append(Orphan(int(pid), int(ppid), int(uid), etime, command))
     return found
 
