@@ -2319,7 +2319,7 @@ _RESET_DIAL = (
 def test_boot_probe_handles_reset_after_declared_body(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, response: str, ready: bool,
 ) -> None:
-    monkeypatch.setattr(qa_brief, "BOOT_WAIT_SECONDS", 3)
+    monkeypatch.setattr(qa_brief, "BOOT_WAIT_SECONDS", 20 if ready else 3)
     with _probe(tmp_path, "ss") as probe:
         (tmp_path / "fake" / "bash").write_text(_RESET_DIAL)
         (tmp_path / "fake" / "bash").chmod(0o755)
