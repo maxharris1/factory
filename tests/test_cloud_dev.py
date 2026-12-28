@@ -23,7 +23,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lib import artifact_store, cloud_bundle, cloud_dev, cloud_telemetry_collector, lane_limit
+from lib import artifact_store, cloud_bundle, cloud_dev, cloud_telemetry_collector, lane_limit, telemetry
 from lib.brief.cloud_dev import (
     MAX_CLOUD_BRIEF_BYTES,
     CloudBrief,
@@ -32,7 +32,7 @@ from lib.brief.cloud_dev import (
     render_cloud_fix_brief,
     render_cloud_plan_brief,
 )
-from lib.cloud_telemetry import batch_key, telemetry_prefix
+from lib.cloud_telemetry import BATCH_MAX_BYTES, CloudRunFollower, batch_key, telemetry_prefix
 from lib.commands import cloud_dev as cloud_dev_cmd
 from lib.factory_md import FactoryConfig, QaConfig, QaLane, QaRunner
 from lib.qa_runners import (
@@ -1943,7 +1943,190 @@ def test_worker_stops_following_a_run_that_ends(tmp_path: Path, ending: str) -> 
             conn.commit()
         assert run.tick().failed == (run.job.id,)
     assert run.worker._followers == {}
+    assert (run.row() or {})["finished_at"] is not None
     assert _wait_until(lambda: threading.active_count() <= baseline, 2.0)
+
+
+class _OrderedStorage(_MemoryStorage):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[tuple[str, str]] = []
+        self.on_handoff_fetch: Callable[[], None] = lambda: None
+
+    def fetch(self, key: str, dest: Path, max_bytes: int) -> bool:
+        if key.endswith("/handoff.md"):
+            self.on_handoff_fetch()
+        self.calls.append(("fetch", key))
+        return super().fetch(key, dest, max_bytes)
+
+    def delete_prefix(self, prefix: str) -> int:
+        self.calls.append(("delete_prefix", prefix))
+        return super().delete_prefix(prefix)
+
+
+def _end_on_next_tick(run: _FollowedRun, outcome: str) -> None:
+    if outcome == "success":
+        run.upload("handoff.md", _PLAN_HANDOFF)
+        run.upload("manifest.json", b"{}")
+    elif outcome == "failure":
+        run.runner.statuses["agent-1"] = "ended"
+    elif outcome == "timeout":
+        run.now += 1800.0
+    else:
+        state = {"cancelled": "cancelled", "job-done": "done", "job-failed": "failed"}[outcome]
+        with run.queue.connect() as conn:
+            conn.execute("UPDATE jobs SET state = ? WHERE id = ?", (state, run.job.id))
+            conn.commit()
+
+
+@pytest.mark.parametrize("restarted", [False, True], ids=["same-worker", "restarted"])
+@pytest.mark.parametrize(
+    ("outcome", "exit_code", "exit_reason"),
+    [
+        ("success", 0, "exit 0"),
+        ("failure", 1, "failed; exit 1"),
+        ("cancelled", 143, "cancelled; killed by signal 15"),
+        ("timeout", 124, "timed out; exit 124"),
+        ("job-done", 0, "exit 0"),
+        ("job-failed", 1, "failed; exit 1"),
+    ],
+)
+def test_terminal_paths_drain_telemetry_before_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, exit_code: int, exit_reason: str, restarted: bool
+) -> None:
+    storage = _OrderedStorage()
+    run = _FollowedRun(tmp_path, storage=storage)
+    run.say(1, "early words")
+    run.assert_still_running()
+    assert run.events() == 1
+    if restarted:
+        run.restart()
+
+    def last_words() -> None:
+        run.say(2, "last words")
+
+    stop = run.runner.stop
+
+    def stop_and_upload(agent_id: str) -> None:
+        stop(agent_id)
+        last_words()
+
+    run_state_at_finish: list[str] = []
+    finish = CloudRunFollower.finish
+
+    def recorded_finish(follower: CloudRunFollower, code: int | None, reason: str | None = None) -> bool:
+        run_state_at_finish.append(run.states()[1])
+        return finish(follower, code, reason)
+
+    monkeypatch.setattr(CloudRunFollower, "finish", recorded_finish)
+    monkeypatch.setattr(run.runner, "stop", stop_and_upload)
+    if outcome == "failure":
+        storage.on_handoff_fetch = last_words
+    _end_on_next_tick(run, outcome)
+    tick = run.tick()
+    assert (tick.finished, tick.failed) == (((run.job.id,), ()) if outcome == "success" else ((), (run.job.id,)))
+
+    assert run_state_at_finish == ["launched"], "a crash here must leave the run resumable"
+    last_batch = ("fetch", batch_key(run.prefix, 2, 2))
+    cleanup = ("delete_prefix", cloud_dev.dev_prefix("maxharris1/factory", run.job.id))
+    assert storage.calls.index(last_batch) < storage.calls.index(cleanup)
+    row = run.row()
+    assert row is not None
+    assert (row["events"], row["exit_code"], row["exit_reason"]) == (2, exit_code, exit_reason)
+    assert row["finished_at"] is not None
+    assert "early words" in run.replay() and "last words" in run.replay()
+    assert run.worker._followers == {}
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancelled", "timeout"])
+def test_final_telemetry_row_not_overwritten(tmp_path: Path, outcome: str) -> None:
+    run = _FollowedRun(tmp_path)
+    run.say(1, "only words")
+    run.assert_still_running()
+    _end_on_next_tick(run, outcome)
+    run.tick()
+    final = run.row()
+    assert final is not None and final["finished_at"] is not None
+
+    run.say(1, "only words")
+    run.say(2, "too late")
+    run.tick()
+    run.restart()
+    run.tick()
+    stray = CloudRunFollower(
+        run.storage,
+        connect=run.queue.connect,
+        database=run.queue.path,
+        job_id=run.job.id,
+        attempt=1,
+        bot="claude-bot",
+        repo="maxharris1/factory",
+        harness="claude",
+        artifact_prefix=cloud_dev.dev_prefix("maxharris1/factory", run.job.id),
+        log=run.logs.append,
+        environ={},
+        background=False,
+    )
+    assert stray.start()
+    assert stray.poll_once() == 2
+    stray.finish(0, "other")
+    assert run.row() == final
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancelled", "timeout"])
+@pytest.mark.parametrize("fault", ["list", "fetch", "malformed", "oversized", "start", "finish", "unwritten"])
+def test_telemetry_errors_leave_outcome_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str, outcome: str
+) -> None:
+    class _FaultyTelemetry(_MemoryStorage):
+        def list_keys(self, prefix: str) -> list[str]:
+            if fault == "list" and "telemetry" in prefix:
+                raise RuntimeError("https://s3.example.test/private")
+            return super().list_keys(prefix)
+
+        def fetch(self, key: str, dest: Path, max_bytes: int) -> bool:
+            if fault == "fetch" and "telemetry" in key:
+                raise RuntimeError("https://s3.example.test/private")
+            return super().fetch(key, dest, max_bytes)
+
+    def broken(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("https://s3.example.test/private")
+
+    def ended(run: _FollowedRun) -> tuple[object, ...]:
+        _end_on_next_tick(run, outcome)
+        tick = run.tick()
+        with run.queue.connect() as conn:
+            error = conn.execute("SELECT error FROM cloud_dev_runs").fetchone()["error"]
+        return (
+            len(tick.finished), len(tick.failed), run.states(), error, run.runner.stopped,
+            [body.replace(run.job.id, "JOB") for _, body, _ in run.poster.comments],
+            [prefix.replace(run.job.id, "JOB") for prefix in run.storage.deleted_prefixes],
+        )
+
+    (tmp_path / "off").mkdir()
+    expected = ended(_FollowedRun(tmp_path / "off", telemetry_environ={"ORCH_TELEMETRY": "off"}))
+
+    if fault == "start":
+        monkeypatch.setattr(telemetry, "start_session", broken)
+    elif fault == "finish":
+        monkeypatch.setattr(CloudRunFollower, "finish", broken)
+    elif fault == "unwritten":
+        monkeypatch.setattr(CloudRunFollower, "finish", lambda *_args, **_kwargs: False)
+    run = _FollowedRun(tmp_path, storage=_FaultyTelemetry())
+    run.say(1, "words")
+    if fault in ("malformed", "oversized"):
+        body = b"not json" if fault == "malformed" else b"x" * (BATCH_MAX_BYTES + 1)
+        run.storage.objects[batch_key(run.prefix, 1, 1)] = body
+    assert ended(run) == expected
+    assert run.worker._followers == {}
+    logs = "\n".join(run.logs)
+    assert "s3.example.test" not in logs
+    if fault == "finish":
+        assert "telemetry not finished (RuntimeError)" in logs
+    elif fault == "unwritten":
+        assert "final telemetry row not written" in logs
+    elif fault != "start":
+        assert (run.row() or {})["finished_at"] is not None
 
 
 def test_failover_brief_names_the_launched_runners_harness(tmp_path: Path) -> None:
@@ -2022,3 +2205,224 @@ def test_unreadable_collector_source_launches_without_telemetry(
     assert "collector.py" not in run.runner.launched[0].brief
     assert "curl -fsS" in run.runner.launched[0].brief
     run.assert_still_running()
+
+
+class _StalledListStorage(_MemoryStorage):
+    def __init__(self) -> None:
+        super().__init__()
+        self.stalled = False
+        self.entered = threading.Event()
+        self.released = threading.Event()
+
+    def list_keys(self, prefix: str) -> list[str]:
+        if self.stalled and "telemetry" in prefix:
+            self.entered.set()
+            self.released.wait(30)
+        return super().list_keys(prefix)
+
+
+def _poll_threads_since(before: set[threading.Thread]) -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t not in before and "(poll)" in t.name]
+
+
+def test_stalled_telemetry_drain_reuses_in_flight_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.01)
+    storage = _StalledListStorage()
+    run = _FollowedRun(tmp_path, storage=storage)
+    before = set(threading.enumerate())
+    try:
+        storage.stalled = True
+        run.restart(follow_in_background=True)
+        for _ in range(8):
+            run.assert_still_running()
+        assert storage.entered.wait(2.0)
+        alive = _poll_threads_since(before)
+        assert len(alive) == 1
+        assert run.worker._drains == {run.job.id: alive[0]}
+
+        run.worker.close()
+        assert run.worker._drains == {}
+        assert len(_poll_threads_since(before)) == 1
+    finally:
+        storage.released.set()
+        run.worker.close()
+    assert _wait_until(lambda: _poll_threads_since(before) == [], 2.0)
+
+
+def test_stalled_telemetry_drain_recovers_and_clears_on_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.01)
+    storage = _StalledListStorage()
+    run = _FollowedRun(tmp_path, storage=storage)
+    before = set(threading.enumerate())
+    orig_finish = CloudRunFollower.finish
+    try:
+        storage.stalled = True
+        for _ in range(3):
+            run.assert_still_running()
+        assert storage.entered.wait(2.0)
+        assert len(_poll_threads_since(before)) == 1
+        assert list(run.worker._drains) == [run.job.id]
+
+        run.say(1, "during stall")
+        storage.stalled = False
+        storage.released.set()
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 2.0)
+        run.assert_still_running()
+        assert run.events() == 1
+        assert run.worker._drains == {}
+        assert _wait_until(lambda: _poll_threads_since(before) == [], 2.0)
+
+        run.say(2, "after stall")
+        run.assert_still_running()
+        assert run.events() == 2
+        assert run.worker._drains == {}
+
+        storage.entered.clear()
+        storage.released.clear()
+        storage.stalled = True
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.01)
+        monkeypatch.setattr(
+            CloudRunFollower,
+            "finish",
+            lambda follower, code, reason=None: orig_finish(follower, code, reason, timeout=0.05),
+        )
+        run.assert_still_running()
+        assert storage.entered.wait(2.0)
+        assert list(run.worker._drains) == [run.job.id]
+
+        run.now += 1800.0
+        assert run.tick().failed == (run.job.id,)
+        assert run.worker._followers == {}
+        assert run.worker._drains == {}
+    finally:
+        storage.stalled = False
+        storage.released.set()
+        run.worker.close()
+    assert _wait_until(lambda: _poll_threads_since(before) == [], 2.0)
+
+
+def test_reused_drain_exiting_early_runs_fresh_drain_before_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b1_entered = threading.Event()
+    b1_release = threading.Event()
+    keys: dict[str, str] = {}
+
+    class _SlowSecondBatch(_MemoryStorage):
+        def fetch(self, key: str, dest: Path, max_bytes: int) -> bool:
+            if key == keys.get("b1"):
+                b1_entered.set()
+                b1_release.wait(30)
+            elif key == keys.get("b2"):
+                time.sleep(0.35)
+            return super().fetch(key, dest, max_bytes)
+
+    storage = _SlowSecondBatch()
+    run = _FollowedRun(tmp_path, storage=storage)
+    keys["b1"] = batch_key(run.prefix, 1, 1)
+    keys["b2"] = batch_key(run.prefix, 2, 2)
+    orig_finish = CloudRunFollower.finish
+    before = set(threading.enumerate())
+    monkeypatch.setattr(
+        CloudRunFollower,
+        "finish",
+        lambda follower, code, reason=None: orig_finish(follower, code, reason, timeout=0.1),
+    )
+    try:
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.05)
+        run.restart(follow_in_background=True)
+        run.say(1, "batch one message")
+        run.assert_still_running()
+        assert b1_entered.wait(2.0)
+        assert list(run.worker._drains) == [run.job.id]
+
+        run.say(2, "batch two message")
+        _end_on_next_tick(run, "success")
+
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 2.0)
+        timer = threading.Timer(0.05, b1_release.set)
+        timer.start()
+        try:
+            run.assert_collected()
+        finally:
+            timer.cancel()
+
+        assert run.events() == 2
+        replay = run.replay()
+        assert "batch one message" in replay
+        assert "batch two message" in replay
+        assert keys["b2"] not in storage.objects
+        assert run.worker._drains == {}
+    finally:
+        b1_release.set()
+        run.worker.close()
+    assert _wait_until(lambda: _poll_threads_since(before) == [], 2.0)
+
+
+def test_fresh_drain_after_reused_reader_preserves_one_reader_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b1_entered = threading.Event()
+    b1_release = threading.Event()
+    b2_entered = threading.Event()
+    b2_release = threading.Event()
+    keys: dict[str, str] = {}
+
+    class _TwoStalledBatches(_MemoryStorage):
+        def fetch(self, key: str, dest: Path, max_bytes: int) -> bool:
+            if key == keys.get("b1"):
+                b1_entered.set()
+                b1_release.wait(30)
+            elif key == keys.get("b2"):
+                b2_entered.set()
+                b2_release.wait(30)
+            return super().fetch(key, dest, max_bytes)
+
+    storage = _TwoStalledBatches()
+    run = _FollowedRun(tmp_path, storage=storage)
+    keys["b1"] = batch_key(run.prefix, 1, 1)
+    keys["b2"] = batch_key(run.prefix, 2, 2)
+    before = set(threading.enumerate())
+    try:
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.05)
+        run.say(1, "first stalled")
+        run.assert_still_running()
+        assert b1_entered.wait(2.0)
+        [first_reader] = _poll_threads_since(before)
+        assert run.worker._drains == {run.job.id: first_reader}
+
+        run.say(2, "second stalled")
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.3)
+        timer = threading.Timer(0.03, b1_release.set)
+        timer.start()
+        try:
+            run.assert_still_running()
+        finally:
+            timer.cancel()
+        assert b2_entered.wait(2.0)
+        assert run.events() == 1
+        alive = _poll_threads_since(before)
+        assert len(alive) == 1
+        second_reader = alive[0]
+        assert second_reader is not first_reader
+        assert run.worker._drains == {run.job.id: second_reader}
+
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.01)
+        for _ in range(3):
+            run.assert_still_running()
+        assert _poll_threads_since(before) == [second_reader]
+
+        b2_release.set()
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 2.0)
+        run.assert_still_running()
+        assert run.events() == 2
+        assert run.worker._drains == {}
+    finally:
+        b1_release.set()
+        b2_release.set()
+        run.worker.close()
+    assert _wait_until(lambda: _poll_threads_since(before) == [], 2.0)

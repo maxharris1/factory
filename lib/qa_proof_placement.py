@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -9,23 +11,29 @@ import re
 import shlex
 import sqlite3
 import subprocess
+import sys
+import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
+from typing import TextIO
 
-from lib import attention, job_detail
+from lib import attention, config_home, job_detail
 from lib.account_doctor import no_ssh_path, ssh_argv
 from lib.harness_env import account_home_env, account_unset
-from lib.machines_yml import Device, MachinesConfig
+from lib.machines_yml import Device, MachinesConfig, load_machines_yml
 from lib.project_identity import normalize_repo
 from lib.qa_capabilities import MEASURED, UNAVAILABLE, UNVERIFIED
 from lib.queue import HARNESS_ACTIONS, SLOTS_TABLE, Candidate, QueueError
-from lib.remote import PROBE_TIMEOUT_SECONDS, ByteTransport, _login
+from lib.remote import PROBE_TIMEOUT_SECONDS, ByteTransport, SshTransport, _login
 from lib.schema import HARNESSES
 
 UNQUALIFIED = "qa-proof-unqualified"
+SETTLED_EVENT = "qa-proof-settled"
 CAPABILITY_UNQUALIFIED = "capability-unqualified"
+ATTEMPT_UNCONFIRMED = "attempt-unconfirmed"
 HOST_CAPABILITY_PROBES: Mapping[str, tuple[str, ...]] = MappingProxyType({"docker": ("docker", "info")})
 JOB_CAPABILITIES = "required_capabilities"
 PROBE_WORKERS = 16
@@ -48,6 +56,7 @@ REASON_STALE = "stale"
 REASON_CAPABILITY_UNAVAILABLE = "capability unavailable"
 REASON_CAPABILITY_UNVERIFIED = "capability unverified"
 
+_UNCONFIRMED = "attempt unconfirmed:"
 _BEGIN = "ORCH-PROOF-BEGIN"
 _USER = "ORCH-PROOF-USER"
 _CAPABILITY = "ORCH-PROOF-CAP"
@@ -436,19 +445,44 @@ def claim_requirements(connection: sqlite3.Connection) -> dict[tuple[str, str], 
             requirements[key] = _requirement_from_row(row)
         except (TypeError, ValueError):
             requirements[key] = None
-    if _table_exists(connection, "needs_attention"):
-        connection.execute(
-            f"""
-            DELETE FROM needs_attention WHERE reason = ? AND NOT EXISTS (
-                SELECT 1 FROM jobs AS j JOIN {REQUIREMENTS_TABLE} AS r
-                  ON r.repo = lower(j.repo) AND r.action = j.action
-                WHERE j.state = 'queued' AND r.repo = needs_attention.repo
-                  AND j.ticket_id = needs_attention.ticket_id
-            )
-            """,
-            (UNQUALIFIED,),
-        )
+    prune_holds(connection)
     return requirements
+
+
+def _retry_held_at_any_head(connection: sqlite3.Connection) -> str:
+    """A merge-only retry can wait on an attempt at the PR's new head, not the failed job's."""
+    if not _table_exists(connection, REQUIREMENTS_TABLE) or not _table_exists(connection, ATTEMPTS_TABLE):
+        return "0"
+    return f"""(
+        needs_attention.detail LIKE '{_UNCONFIRMED}%' AND EXISTS (
+            SELECT 1 FROM jobs AS j
+            JOIN {REQUIREMENTS_TABLE} AS r ON r.repo = lower(j.repo) AND r.action = j.action
+            JOIN {ATTEMPTS_TABLE} AS attempt
+              ON attempt.repo = r.repo AND attempt.action = r.action
+             AND attempt.ticket_id IS j.ticket_id AND attempt.source_comment_id IS j.source_comment_id
+            WHERE j.state = 'failed' AND j.failure_handled = 0 AND attempt.state = 'submitted'
+              AND r.repo = needs_attention.repo AND j.ticket_id = needs_attention.ticket_id
+        )
+    )"""
+
+
+def prune_holds(connection: sqlite3.Connection, *, besides: str | None = None) -> None:
+    """Drop each qualification flag that no queued job or held retry needs.
+
+    `besides` is a job just queued: its next claim raises any flag it needs."""
+    if not _table_exists(connection, REQUIREMENTS_TABLE) or not _table_exists(connection, "needs_attention"):
+        return
+    connection.execute(
+        f"""
+        DELETE FROM needs_attention WHERE reason = ? AND NOT {_retry_held_at_any_head(connection)} AND NOT EXISTS (
+            SELECT 1 FROM jobs AS j JOIN {REQUIREMENTS_TABLE} AS r
+              ON r.repo = lower(j.repo) AND r.action = j.action
+            WHERE j.state = 'queued' AND r.repo = needs_attention.repo
+              AND j.ticket_id = needs_attention.ticket_id AND j.id IS NOT ?
+        )
+        """,
+        (UNQUALIFIED, besides),
+    )
 
 
 def _assess_pair(
@@ -594,7 +628,10 @@ def hold(
     )
     if detail is None:
         return
-    key = (job.repo.lower(), job.ticket_id, reason)
+    _raise_flag(connection, (job.repo.lower(), job.ticket_id, reason), detail, now)
+
+
+def _raise_flag(connection: sqlite3.Connection, key: attention.Key, detail: str, now: float) -> None:
     if _table_exists(connection, "needs_attention"):
         current = connection.execute(
             "SELECT detail FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?", key
@@ -606,7 +643,11 @@ def hold(
 
 def clear_hold(connection: sqlite3.Connection, job: Candidate, reason: str = UNQUALIFIED) -> None:
     if _table_exists(connection, "needs_attention"):
-        attention.clear_flag(connection, (job.repo, job.ticket_id, reason))
+        connection.execute(
+            "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ? "
+            f"AND NOT {_retry_held_at_any_head(connection)}",
+            (job.repo.lower(), job.ticket_id, reason),
+        )
 
 
 def no_qualification_hold(connection: sqlite3.Connection) -> str:
@@ -643,27 +684,46 @@ def no_submitted_attempt_for_job(connection: sqlite3.Connection) -> str:
 
 
 def open_submission(connection: sqlite3.Connection, job_id: str) -> sqlite3.Row | None:
-    if not _table_exists(connection, ATTEMPTS_TABLE):
+    job = connection.execute(
+        "SELECT repo, action, ticket_id, source_comment_id, head FROM jobs WHERE id = ?", (job_id,)
+    ).fetchone()
+    return None if job is None else open_submission_for_scope(connection, *job)
+
+
+def open_submission_for_scope(
+    connection: sqlite3.Connection,
+    repo: str,
+    action: str,
+    ticket_id: str,
+    source_comment_id: str | None,
+    head: str | None,
+) -> sqlite3.Row | None:
+    if not _table_exists(connection, REQUIREMENTS_TABLE) or not _table_exists(connection, ATTEMPTS_TABLE):
         return None
     return connection.execute(
         f"""
-        SELECT attempt.* FROM jobs AS j
-        JOIN {REQUIREMENTS_TABLE} AS r ON r.repo = lower(j.repo) AND r.action = j.action
-        JOIN {ATTEMPTS_TABLE} AS attempt
-          ON attempt.repo = r.repo AND attempt.action = r.action
-         AND attempt.ticket_id IS j.ticket_id AND attempt.source_comment_id IS j.source_comment_id
-         AND attempt.head IS j.head
-        WHERE j.id = ? AND attempt.state = 'submitted'
+        SELECT attempt.* FROM {REQUIREMENTS_TABLE} AS r
+        JOIN {ATTEMPTS_TABLE} AS attempt ON attempt.repo = r.repo AND attempt.action = r.action
+        WHERE r.repo = ? AND r.action = ? AND attempt.ticket_id IS ? AND attempt.source_comment_id IS ?
+          AND attempt.head IS ? AND attempt.state = 'submitted'
         ORDER BY attempt.id DESC LIMIT 1
         """,
-        (job_id,),
+        (repo.lower(), action, ticket_id, source_comment_id, head),
     ).fetchone()
+
+
+def flag_unconfirmed(
+    connection: sqlite3.Connection, repo: str, ticket_id: str, attempt: sqlite3.Row, now: float
+) -> str:
+    detail = unconfirmed_detail(attempt)
+    _raise_flag(connection, (repo.lower(), ticket_id, UNQUALIFIED), detail, now)
+    return detail
 
 
 def unconfirmed_detail(attempt: sqlite3.Row) -> str:
     pair = f"{attempt['harness']}/{attempt['account']} on {attempt['device']}"
     detail = (
-        f"attempt unconfirmed: job {attempt['job_id'][:8]} may still run as {pair[:200]}. "
+        f"{_UNCONFIRMED} job {attempt['job_id'][:8]} may still run as {pair[:200]}. "
         "Next owner: operator. Next step: confirm all affected workers are gone before withdrawing the requirement."
     )
     return " ".join(detail.split())[:attention.DETAIL_LIMIT]
@@ -772,20 +832,57 @@ def submit(
 def settle_released(connection: sqlite3.Connection, job_id: str, now: float) -> None:
     """Settle the job's current attempt, its worker confirmed gone."""
     attempt = _latest_attempt(connection, job_id)
-    if attempt is None:
+    if attempt is not None:
+        _settle_gone(connection, attempt["id"], now)
+
+
+def settle_never_ran(connection: sqlite3.Connection, job_id: str, now: float) -> None:
+    """Refuse the job's current attempt, its harness proven never to have run."""
+    attempt = _latest_attempt(connection, job_id)
+    if attempt is not None:
+        _settle_gone(connection, attempt["id"], now, submitted="refused")
+
+
+def settle_orphan(
+    connection: sqlite3.Connection, job_id: str, *, device: str, harness: str, lost_at: float, now: float
+) -> None:
+    """Settle the attempt the job lost at lost_at, its worker confirmed gone.
+
+    The job may have been claimed again since, so a held slot's attempt is never the lost one."""
+    if not _table_exists(connection, ATTEMPTS_TABLE):
         return
+    lost = connection.execute(
+        f"""
+        SELECT id, device, harness FROM {ATTEMPTS_TABLE} AS attempt
+        WHERE job_id = ? AND claimed_at <= ? AND NOT (
+            EXISTS (SELECT 1 FROM {SLOTS_TABLE} AS slot WHERE slot.job_id = attempt.job_id)
+            AND id = (SELECT MAX(id) FROM {ATTEMPTS_TABLE} AS other WHERE other.job_id = attempt.job_id)
+        )
+        ORDER BY id DESC LIMIT 1
+        """,
+        (job_id, lost_at),
+    ).fetchone()
+    if lost is not None and (lost["device"], lost["harness"]) == (device, harness):
+        _settle_gone(connection, lost["id"], now)
+
+
+def _settle_gone(
+    connection: sqlite3.Connection, attempt_id: int, now: float, *, submitted: str = "ended"
+) -> None:
     connection.execute(
         f"UPDATE {ATTEMPTS_TABLE} SET settled_at = ?, "
-        "state = CASE state WHEN 'claimed' THEN 'refused' ELSE 'ended' END "
+        "state = CASE state WHEN 'claimed' THEN 'refused' ELSE ? END "
         "WHERE id = ? AND state IN ('claimed', 'submitted')",
-        (now, attempt["id"]),
+        (now, submitted, attempt_id),
     )
+    prune_holds(connection)
 
 
 def settle_unstarted(connection: sqlite3.Connection, now: float) -> None:
     """Refuse every attempt whose harness provably never ran.
 
     A claimed attempt without a slot never recorded a worker, which every start does before it launches.
+    A submitted one is found by its event, for a runner older than settle_never_ran.
     """
     if not _table_exists(connection, ATTEMPTS_TABLE):
         return
@@ -803,6 +900,39 @@ def settle_unstarted(connection: sqlite3.Connection, now: float) -> None:
         f"AND event.event IN (?, ?) AND event.id > {ATTEMPTS_TABLE}.events_seen)",
         (now, *UNSTARTED_EVENTS),
     )
+
+
+def settle(connection: sqlite3.Connection, attempt_id: int, by: str, now: float) -> bool:
+    """Move a submitted attempt to ended after an operator confirms its worker is gone."""
+    if isinstance(attempt_id, bool) or not isinstance(attempt_id, int):
+        raise ValueError("attempt_id must be an integer")
+    operator = _require_text(by, "by")
+    settled_at = _require_finite_float(now, "now")
+    if not _table_exists(connection, ATTEMPTS_TABLE):
+        return False
+    row = connection.execute(
+        f"SELECT job_id, state FROM {ATTEMPTS_TABLE} WHERE id = ?",
+        (attempt_id,),
+    ).fetchone()
+    if row is None or row[1] != "submitted":
+        return False
+    cur = connection.execute(
+        f"UPDATE {ATTEMPTS_TABLE} SET state = 'ended', settled_at = ? "
+        "WHERE id = ? AND state = 'submitted'",
+        (settled_at, attempt_id),
+    )
+    if cur.rowcount != 1:
+        return False
+    from lib import job_state
+
+    job_state.record_job_event(
+        connection,
+        str(row[0]),
+        SETTLED_EVENT,
+        f"attempt {attempt_id} confirmed gone by {operator}",
+        settled_at,
+    )
+    return True
 
 
 def _effective_user() -> str:
@@ -1028,3 +1158,320 @@ def measure_host_capabilities(
         for receipt in receipts:
             store(connection, receipt)
         connection.commit()
+
+
+@contextlib.contextmanager
+def _write_tx(db: Path):
+    connection = sqlite3.connect(db, isolation_level=None, timeout=30)
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            yield connection
+            connection.execute("COMMIT")
+        except BaseException:
+            connection.execute("ROLLBACK")
+            raise
+    finally:
+        connection.close()
+
+
+def _open_ro(db: Path) -> sqlite3.Connection:
+    connection = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=30)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def _parse_probes(items: Sequence[str]) -> dict[str, tuple[str, ...]]:
+    probes: dict[str, tuple[str, ...]] = {}
+    for raw in items:
+        name, sep, command = raw.partition("=")
+        if not sep:
+            raise ValueError(f"probe {raw!r} must be in NAME=ARGV form")
+        key = _require_text(name, "capability")
+        if key in probes:
+            raise ValueError(f"duplicate probe {key!r}")
+        argv = shlex.split(command)
+        if not argv:
+            raise ValueError(f"probe for {key!r} must have a non-empty command")
+        probes[key] = tuple(argv)
+    return probes
+
+
+def _load_machines(explicit: str | None) -> MachinesConfig:
+    config, findings = load_machines_yml(config_home.machines_yml(Path(explicit) if explicit else None))
+    errors = [item.message for item in findings if item.severity == "error"]
+    if config is None or errors:
+        raise RuntimeError(errors[0] if errors else "invalid machines.yml")
+    return config
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--db", default=argparse.SUPPRESS)
+    common.add_argument("--machines", default=argparse.SUPPRESS)
+
+    parser = argparse.ArgumentParser(prog="python -m lib.qa_proof_placement")
+    parser.add_argument("--db", default=None)
+    parser.add_argument("--machines", default=None)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_req = sub.add_parser("require", parents=[common])
+    p_req.add_argument("--repo", required=True)
+    p_req.add_argument("--action", required=True)
+    p_req.add_argument("--probe", action="extend", nargs="+", required=True, metavar="NAME=ARGV")
+    p_req.add_argument("--max-age", type=float, required=True)
+    p_req.add_argument("--by", required=True)
+
+    p_wd = sub.add_parser("withdraw", parents=[common])
+    p_wd.add_argument("--repo", required=True)
+    p_wd.add_argument("--action", required=True)
+
+    p_meas = sub.add_parser("measure", parents=[common])
+    p_meas.add_argument("--repo", required=True)
+    p_meas.add_argument("--action", required=True)
+    p_meas.add_argument("--harness", required=True)
+    p_meas.add_argument("--account", required=True)
+    p_meas.add_argument("--device", required=True)
+
+    p_stat = sub.add_parser("status", parents=[common])
+    p_stat.add_argument("--repo", default=None)
+
+    p_set = sub.add_parser("settle", parents=[common])
+    p_set.add_argument("--attempt", type=int, required=True)
+    p_set.add_argument("--confirmed-gone", action="store_true")
+    p_set.add_argument("--by", required=True)
+    return parser
+
+
+def _cmd_require(db: Path, args: argparse.Namespace, now: float, stdout: TextIO) -> int:
+    probes = _parse_probes(args.probe)
+    Requirement(args.repo, args.action, probes, args.max_age, args.by, now)
+    with _write_tx(db) as conn:
+        req = require(conn, args.repo, args.action, probes, args.max_age, args.by, now)
+    print(
+        f"required {req.repo} {req.action} max_age={req.max_age_seconds:g}s "
+        f"by={req.set_by} probe={req.probe_digest[:12]}",
+        file=stdout,
+    )
+    return 0
+
+
+def _cmd_withdraw(db: Path, args: argparse.Namespace, stdout: TextIO) -> int:
+    repo = normalize_repo(args.repo)
+    action = _require_member(args.action, HARNESS_ACTIONS, "action")
+    removed = False
+    if db.exists():
+        with _write_tx(db) as conn:
+            removed = withdraw(conn, repo, action)
+    print(f"{'withdrawn' if removed else 'no requirement for'} {repo} {action}", file=stdout)
+    return 0
+
+
+def _cmd_measure(
+    db: Path,
+    args: argparse.Namespace,
+    now: float,
+    transport: ByteTransport | None,
+    stdout: TextIO,
+) -> int:
+    repo = normalize_repo(args.repo)
+    action = _require_member(args.action, HARNESS_ACTIONS, "action")
+    harness = _require_member(args.harness, HARNESSES, "harness")
+    account = _require_text(args.account, "account")
+    device_name = _require_text(args.device, "device")
+    config = _load_machines(args.machines)
+    device = config.device(device_name)
+    if device is None:
+        raise RuntimeError(f"unknown device {device_name!r}")
+    environment_digest(config, device, harness, account)
+    if not db.exists():
+        raise RuntimeError(f"no requirement for {repo} {action}")
+    with contextlib.closing(_open_ro(db)) as conn:
+        requirement = get_requirement(conn, repo, action)
+    if requirement is None:
+        raise RuntimeError(f"no requirement for {repo} {action}")
+    active = transport
+    if active is None and not (device.local and device.ssh_alias_for(harness) is None):
+        active = SshTransport()
+    receipt = measure(active, config, requirement, harness, account, device, now)
+    with _write_tx(db) as conn:
+        store(conn, receipt)
+    for name, result in receipt.capabilities.items():
+        code = "-" if result.exit_code is None else str(result.exit_code)
+        print(f"{name}\t{result.status}\texit={code}", file=stdout)
+    return 0
+
+
+def _receipt_verdict(
+    config: MachinesConfig | None,
+    machines_error: str | None,
+    requirement: Requirement | None,
+    receipt: Receipt,
+    now: float,
+) -> str:
+    if requirement is None:
+        return "requirement unreadable"
+    if config is None:
+        return f"machines unavailable ({machines_error})"
+    device = config.device(receipt.device)
+    if device is None:
+        return "device not configured"
+    try:
+        env = environment_digest(config, device, receipt.harness, receipt.account)
+    except (TypeError, ValueError):
+        return "environment unreadable"
+    verdict = assess(
+        requirement, receipt, harness=receipt.harness, account=receipt.account,
+        device=receipt.device, environment=env, now=now,
+    )
+    if verdict.ok:
+        return "ok"
+    return f"{verdict.reason} (missing: {', '.join(verdict.missing)})" if verdict.missing else verdict.reason
+
+
+def _cmd_status(db: Path, args: argparse.Namespace, now: float, stdout: TextIO) -> int:
+    repo_filter = normalize_repo(args.repo) if args.repo is not None else None
+    params: tuple[object, ...] = (repo_filter,) if repo_filter is not None else ()
+    where = " WHERE repo = ?" if repo_filter is not None else ""
+    with contextlib.closing(_open_ro(db)) as conn:
+        reqs_by_repo: dict[str, list[tuple[str, Requirement | None]]] = {}
+        if _table_exists(conn, REQUIREMENTS_TABLE):
+            rows = conn.execute(
+                f"SELECT repo, action, probes_json, probe_digest, max_age_seconds, set_by, set_at "
+                f"FROM {REQUIREMENTS_TABLE}{where} ORDER BY repo, action",
+                params,
+            ).fetchall()
+            for row in rows:
+                try:
+                    req = _requirement_from_row(row)
+                except (TypeError, ValueError):
+                    reqs_by_repo.setdefault(str(row[0]).lower(), []).append((str(row[1]), None))
+                    print(f"requirement {row[0]} {row[1]} unreadable", file=stdout)
+                    continue
+                reqs_by_repo.setdefault(req.repo, []).append((req.action, req))
+                print(
+                    f"requirement {req.repo} {req.action} probes={','.join(req.probes)} "
+                    f"max_age={req.max_age_seconds:g}s by={req.set_by} probe={req.probe_digest[:12]}",
+                    file=stdout,
+                )
+
+        if _table_exists(conn, RECEIPTS_TABLE):
+            receipt_rows = conn.execute(
+                f"SELECT repo, harness, account, device, environment_digest, probe_digest, "
+                f"capabilities_json, observed_at FROM {RECEIPTS_TABLE}{where} "
+                "ORDER BY repo, harness, account, device",
+                params,
+            ).fetchall()
+            if receipt_rows:
+                config: MachinesConfig | None = None
+                machines_error: str | None = None
+                try:
+                    config = _load_machines(args.machines)
+                except RuntimeError as exc:
+                    machines_error = str(exc)
+                for row in receipt_rows:
+                    try:
+                        receipt = _receipt_from_row(row)
+                    except (TypeError, ValueError):
+                        print(f"receipt {row[0]} {row[1]}/{row[2]} on {row[3]} unreadable", file=stdout)
+                        continue
+                    targets = reqs_by_repo.get(receipt.repo, [])
+                    if not targets:
+                        print(
+                            f"receipt {receipt.repo} {receipt.harness}/{receipt.account} on {receipt.device} "
+                            f"env={receipt.environment_digest[:12]} probe={receipt.probe_digest[:12]} "
+                            "verdict=no requirement",
+                            file=stdout,
+                        )
+                        continue
+                    for action, req in targets:
+                        verdict = _receipt_verdict(config, machines_error, req, receipt, now)
+                        print(
+                            f"receipt {receipt.repo} {action} {receipt.harness}/{receipt.account} "
+                            f"on {receipt.device} env={receipt.environment_digest[:12]} "
+                            f"probe={receipt.probe_digest[:12]} verdict={verdict}",
+                            file=stdout,
+                        )
+
+        if _table_exists(conn, ATTEMPTS_TABLE):
+            attempt_where = " WHERE state IN ('claimed', 'submitted')"
+            if repo_filter is not None:
+                attempt_where += " AND repo = ?"
+            attempts = conn.execute(
+                f"SELECT id, job_id, repo, ticket_id, action, harness, account, device, state "
+                f"FROM {ATTEMPTS_TABLE}{attempt_where} ORDER BY id",
+                params,
+            ).fetchall()
+            for row in attempts:
+                print(
+                    f"attempt id={row['id']} state={row['state']} job={str(row['job_id'])[:8]} "
+                    f"{row['repo']} ticket={row['ticket_id'] or '-'} {row['action'] or '-'} "
+                    f"{row['harness']}/{row['account']} on {row['device']}",
+                    file=stdout,
+                )
+    return 0
+
+
+def _cmd_settle(
+    db: Path, args: argparse.Namespace, now: float, stdout: TextIO, stderr: TextIO
+) -> int:
+    if not args.confirmed_gone:
+        print("settle requires --confirmed-gone", file=stderr)
+        return 2
+    operator = _require_text(args.by, "by")
+    if not db.exists():
+        print(f"attempt {args.attempt} not found", file=stderr)
+        return 1
+    with _write_tx(db) as conn:
+        settled = settle(conn, args.attempt, operator, now)
+    if not settled:
+        print(f"attempt {args.attempt} is not in submitted state", file=stderr)
+        return 1
+    print(f"settled attempt {args.attempt} by {operator}", file=stdout)
+    return 0
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    transport: ByteTransport | None = None,
+    clock: Callable[[], float] = time.time,
+    out: TextIO | None = None,
+    err: TextIO | None = None,
+) -> int:
+    stdout = sys.stdout if out is None else out
+    stderr = sys.stderr if err is None else err
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 2
+    raw_db = args.db if args.db is not None else os.environ.get("ORCH_DB")
+    if not raw_db or not raw_db.strip():
+        print("--db or ORCH_DB is required", file=stderr)
+        return 2
+    db = Path(raw_db)
+    now = clock()
+    try:
+        if args.command == "require":
+            return _cmd_require(db, args, now, stdout)
+        if args.command == "withdraw":
+            return _cmd_withdraw(db, args, stdout)
+        if args.command == "measure":
+            return _cmd_measure(db, args, now, transport, stdout)
+        if args.command == "status":
+            return _cmd_status(db, args, now, stdout)
+        if args.command == "settle":
+            return _cmd_settle(db, args, now, stdout, stderr)
+    except ValueError as exc:
+        print(f"error: {exc}", file=stderr)
+        return 2
+    except (RuntimeError, sqlite3.Error) as exc:
+        print(f"error: {exc}", file=stderr)
+        return 1
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
