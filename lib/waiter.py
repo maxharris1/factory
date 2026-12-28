@@ -1751,7 +1751,7 @@ class Waiter:
             lambda checks: left_to_run(
                 checks, expected.repo, ready, read, record.passed,
                 lambda line: self.log(f"job {job_id}: {line}"),
-                clean_update=clean_update_target(request, checkout, record.deferred),
+                clean_update=clean_update_target(self.queue, request, checkout, record.deferred),
             ),
         )
         if unmet is None:
@@ -1928,7 +1928,7 @@ class Waiter:
                 row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
                 job = job_from_row(row, connection)
             checkout = partial(detached_checkout, work_root(None), job.request.repo, head, url_template(None))
-            target = clean_update_target(job.request, checkout, proven, require_green=True)
+            target = clean_update_target(self.queue, job.request, checkout, proven, require_green=True)
             if target is None and not factory.ci_required_checks:
                 return None
             expected = expected_for(job, self.bot)

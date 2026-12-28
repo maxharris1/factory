@@ -50,7 +50,9 @@ can turn its own CI green and skip the check.
 
 On `update-from-main`, the box and remote waiter can defer `review.pre_ready`
 when Git reproduces the pushed merge of the approved head and base without
-conflicts or extra edits. Changes to CI definitions or `ci.force_rerun_paths`
+conflicts or extra edits. The job's starting head must match the approval stored
+for that ticket generation. A second update starting from an unapproved push
+runs locally, even on retry. Changes to CI definitions or `ci.force_rerun_paths`
 on either side require a local run, even with green required checks. The PR's
 own CI must be queued, running or green at the exact pushed head. Without
 `ci.required_checks`, the factory uses the runs GitHub reports for that head.

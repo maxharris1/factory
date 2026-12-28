@@ -21,7 +21,7 @@ from lib.github_actions import WORKFLOW_RUNS_UNREAD, GitHubReviewActions, PullHe
 from lib.handoff_check import GH_TIMEOUT_SECONDS, Read, ReadyAt
 from lib.hold import held_paths
 from lib.pre_ready import HeadCheck, checkout_clone
-from lib.queue import JobRequest
+from lib.queue import JobRequest, SQLiteJobQueue
 from lib.update_check import clean_merge
 
 DeferredCI = Literal["green", "pending", "failed", "fallback"]
@@ -35,22 +35,35 @@ class CleanUpdateTarget:
     left to CI: it did not run and has not passed.
     """
 
-    approved_head: str
+    approved_head: Callable[[], str | None]
     clone: Callable[[], AbstractContextManager[Path]]
     deferred: Callable[[HeadCheck, str], None]
     require_green: bool = False
 
 
 def clean_update_target(
+    queue: SQLiteJobQueue,
     request: JobRequest,
     checkout: Callable[[], AbstractContextManager[Path]],
     deferred: Callable[[HeadCheck, str], None],
     *,
     require_green: bool = False,
 ) -> CleanUpdateTarget | None:
-    if request.action != "update-from-main" or not request.head:
+    if request.action != "update-from-main":
         return None
-    return CleanUpdateTarget(request.head, lambda: checkout_clone(checkout), deferred, require_green)
+
+    def approved_head() -> str | None:
+        # A second update can start at an earlier job's unapproved push.
+        with queue.connect() as connection:
+            row = connection.execute(
+                """SELECT approved_head FROM ticket_state
+                   WHERE repo = ? AND ticket_id = ? AND generation = ? AND approved_head = ?""",
+                (request.repo.lower(), request.ticket_id, request.generation, request.head),
+            ).fetchone()
+        return row["approved_head"] if row else None
+
+    # Even without approval, keep updates out of the ordinary required-CI shortcut.
+    return CleanUpdateTarget(approved_head, lambda: checkout_clone(checkout), deferred, require_green)
 
 
 def left_to_run(
@@ -105,7 +118,8 @@ def _deferral(
     log: Callable[[str], None],
 ) -> str | None:
     """Why GitHub CI decides the check at a clean update's head; None when it must run."""
-    if ready.number is None or ready.base is None:
+    approved = update.approved_head()
+    if not approved or ready.number is None or ready.base is None:
         return None
     path = f"repos/{repo}/pulls/{ready.number}"
     raw = read(path)
@@ -118,14 +132,14 @@ def _deferral(
     if held_paths(check.trusted_paths, github.pull_files(repo, str(ready.number), changed)):
         return None
     parents = _parents(read(f"repos/{repo}/commits/{ready.head}"))
-    if len(parents) != 2 or parents[0] != update.approved_head:
+    if len(parents) != 2 or parents[0] != approved:
         return None
     # The clone's own base ref is the builder's to move, so GitHub says what is on the base.
     merged_base = parents[1]
     if not github.contains_commit(repo, _base_sha(raw), merged_base):
         return None
     with update.clone() as clone:
-        merged = clean_merge(clone, update.approved_head, ready.head, merged_base)
+        merged = clean_merge(clone, approved, ready.head, merged_base)
     if not merged.clean or held_paths(check.ci_defining_paths, merged.delta_paths):
         return None
     state = _own_ci(check, repo, ready.head, pull, github, log)

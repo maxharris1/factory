@@ -271,7 +271,7 @@ def _head_check_failure(
         lambda checks: left_to_run(
             checks, expected.repo, ready, read, record.passed,
             lambda line: print(f"orch job done: {line}", file=sys.stderr),
-            clean_update=clean_update_target(request, checkout, record.deferred),
+            clean_update=clean_update_target(queue, request, checkout, record.deferred),
         ),
     )
 

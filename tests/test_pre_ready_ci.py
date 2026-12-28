@@ -34,6 +34,8 @@ from lib.queue import (
     PRE_READY_EVENTS,
     PRE_READY_FAILED,
     PRE_READY_PASSED,
+    SQLiteJobQueue,
+    ensure_ticket_state_table,
     passed_detail,
 )
 from tests import test_pre_ready_remote as remote
@@ -540,7 +542,7 @@ class Update:
 
     def left(self, checks: tuple[HeadCheck, ...], base: str = "main", *, clean: bool = True) -> list[str]:
         target = CleanUpdateTarget(
-            self.approved, lambda: nullcontext(self.repo.gitdir),
+            lambda: self.approved, lambda: nullcontext(self.repo.gitdir),
             lambda check, reason: self.deferred.append((check.name, reason)),
         )
         left = left_to_run(
@@ -845,14 +847,30 @@ def test_without_a_clean_update_target_nothing_is_deferred(update: Update, green
     assert update.skipped == ([("pre_ready", NOT_RUN)] if green else [])
 
 
-@pytest.mark.parametrize("action, head", [
-    ("plan", sha(1)), ("build", sha(1)), ("fix", sha(1)), ("update-from-main", None),
+def store_approval(queue: SQLiteJobQueue, approved: str | None) -> None:
+    with queue.connect() as connection:
+        ensure_ticket_state_table(connection)
+        connection.execute(
+            "INSERT INTO ticket_state(repo, ticket_id, approved_head) VALUES (?, '42', ?)",
+            (REPO, approved),
+        )
+
+
+@pytest.mark.parametrize("action, head, generation", [
+    ("plan", sha(1), 1), ("build", sha(1), 1), ("fix", sha(1), 1),
+    ("update-from-main", None, 1), ("update-from-main", sha(1), 2),
 ])
-def test_only_updates_with_an_approved_head_can_defer(action, head) -> None:
+def test_only_updates_with_an_approved_head_can_defer(action, head, generation, tmp_path) -> None:
     from tests.test_brief import job
 
-    request = job(action, head=head).request
-    assert clean_update_target(request, nullcontext, lambda check, reason: None) is None
+    queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: 0)
+    store_approval(queue, sha(1))
+    request = replace(job(action, head=head).request, generation=generation)
+    target = clean_update_target(queue, request, nullcontext, lambda check, reason: None)
+    if action == "update-from-main":
+        assert target is not None and target.approved_head() is None
+    else:
+        assert target is None
 
 
 def submit_ready(
@@ -871,8 +889,10 @@ def submit_ready(
     spawn = FakeSpawn()
     waiter, queue, db = make_waiter(root, remote_machines(root, box_enabled=False), spawn)
     waiter.orch_yml = remote._orch_yml(root)
+    if action == "update-from-main":
+        store_approval(queue, update.approved or None)
     job_id = enqueue(
-        queue, "a", action=action, head=update.approved,
+        queue, "a", action=action, head=update.repo.git("rev-parse", f"{update.head}^1"),
         detail=detail(action=action, pr_number=7, gitBranchName=BRANCH),
     )
     if path == "box":
@@ -946,12 +966,49 @@ def test_ready_that_cannot_defer_runs_locally(update: Update, path, case, monkey
     assert _events(db, job_id) == events
 
 
+def push_second_update(update: Update) -> None:
+    update.repo.git("checkout", "-q", "main")
+    update.repo.write("new.py", "x = 1\n")
+    update.repo.commit("main moved after the first update")
+    update.at(update.repo.merge_main())
+
+
+@pytest.mark.parametrize("path", ["box", "remote"])
+@pytest.mark.parametrize("case, ci", [
+    ("second after conflict", None), ("second after edit", REQUIRED), ("missing approval", REQUIRED),
+])
+def test_update_without_matching_approval_runs_locally(update: Update, path, case, ci, monkeypatch, tmp_path) -> None:
+    if case == "second after conflict":
+        update.push(
+            main_edits=(("app.py", "line 2\n", "line 2 main\n"),),
+            resolve=lambda repo: repo.write("app.py", "broken resolution\n"),
+        )
+        push_second_update(update)
+    elif case == "second after edit":
+        push_with_extra_edit(update)
+        push_second_update(update)
+    else:
+        update.push()
+        update.approved = ""
+    if ci:
+        update.ci([shard(1)], [mine(ok, 1)])
+    marker = tmp_path / "runs"
+    command = f"echo ran >> {marker}"
+    _, db, job_id = submit_ready(update, path, monkeypatch, command, ci)
+    assert marker.read_text().splitlines() == ["ran"]
+    assert _events(db, job_id) == [(PRE_READY_PASSED, passed_detail(COMMENT, update.head, command))]
+
+
 @pytest.mark.parametrize("ci", [None, REQUIRED], ids=["observed", "required"])
-@pytest.mark.parametrize("green", [True, False])
-def test_clean_update_retry_requires_green_ci(update: Update, ci, green, monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("green, second", [(True, False), (False, False), (True, True)])
+def test_clean_update_retry_requires_green_ci(update: Update, ci, green, second, monkeypatch, tmp_path) -> None:
     from tests.test_local_gate_unavailable import _age_events, _waiting
 
-    update.push()
+    if second:
+        push_with_extra_edit(update)
+        push_second_update(update)
+    else:
+        update.push()
     marker = tmp_path / "runs"
     command = f"echo ran >> {marker} && exit 75"
     update.ci([], [])
@@ -966,10 +1023,10 @@ def test_clean_update_retry_requires_green_ci(update: Update, ci, green, monkeyp
         update.ci(*CI_NOT_PROVEN["running"])
     _age_events(db, 31)
     waiter.step()
-    assert marker.read_text().splitlines() == ["ran"] * (1 if green else 2)
+    assert marker.read_text().splitlines() == ["ran"] * (1 if green and not second else 2)
     events = _events(db, job_id)
     assert PRE_READY_DEFERRED not in dict(events)
-    if green:
+    if green and not second:
         assert events[-1] == (
             PRE_READY_PASSED, f"{passed_detail(COMMENT, update.head, command)}: not run, CI green at {update.head}"
         )
