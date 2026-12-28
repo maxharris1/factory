@@ -130,3 +130,22 @@ def test_project_drift_checks_workflows_at_trusted_revision(tmp_path):
 ])
 def test_do_not_infer_unrelated_draft_guards(source):
     assert not skips_draft_prs(source)
+
+
+@pytest.mark.parametrize("status,checks,alert", [
+    (PASS, (), True),
+    (CheckRow("deploy", "completed", "pending"), (SKIP,), False),
+])
+def test_required_check_diagnostics_keep_commit_statuses(tmp_path, status, checks, alert):
+    required = ("test (*)",)
+    board, pr = waiting(tmp_path, required=required)
+    raw = CIResult("success" if alert else "pending", checks=checks, statuses=(status,))
+    normalized = ci_required(raw, required)
+    assert normalized.status == "pending"
+    pr.ci[pr.head] = normalized
+    board.poll()
+    board.now[0] += CI_SILENT_SECONDS + 1
+    board.poll()
+    board.poll()
+    assert len(stale_rows(board)) == int(alert)
+    assert not board.jobs("review") and not pr.merged
