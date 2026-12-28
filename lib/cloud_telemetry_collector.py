@@ -1049,28 +1049,29 @@ class Collector:
     def _hook_child(self, record: dict[str, Any]) -> str | None:
         """The subagent in whose session a hook fired, named as its transcript is, or None for the main session.
 
-        Cursor documents `transcript_path` as the main conversation's, so a subagent's hook can differ from its
-        parent's only in the conversation_id."""
+        A subagent's hook has the main conversation's `transcript_path` or none, so only its conversation_id tells it
+        from its parent's. Cursor names a transcript after its conversation, so any other id than the main
+        transcript's is a subagent's, even before that has a file. With no transcript yet, the first id is the main."""
         launches = record.get("event") in ("subagentStart", "subagentStop")
         launcher = _string(record, "parent_conversation_id") if launches else ""
         path = Path(_string(record, "transcript_path"))
         child = path.stem if path.parent.name == "subagents" else ""
-        if path.name and not child and str(path) != self.state.transcript_hint:
-            self.state.transcript_hint, self.state.main_conversation = str(path), None
+        if path.name and not child:
+            self.state.transcript_hint = str(path)
         conversation = launcher or child or _string(record, "conversation_id")
         if launches and conversation in (
                 _string(record, "subagent_id"), Path(_string(record, "agent_transcript_path")).stem):
             return None  # The call that launched a subagent is its parent's.
         if child and not launcher:
             return child
-        if not conversation or conversation == self.state.main_conversation:
+        if not conversation:
             return None
-        if self.state.main_conversation is None or conversation == path.stem:
-            session = find_cursor_transcript(self.cursor_dir, self.config.cwd, self.state.transcript_hint)
-            if session is None or conversation not in [file.stem for file in _cursor_subagents(session)]:
-                self.state.main_conversation = conversation
-                return None
-        return conversation
+        main = self.state.transcript_hint or find_cursor_transcript(self.cursor_dir, self.config.cwd, None)
+        if main:
+            self.state.main_conversation = Path(main).stem
+        elif self.state.main_conversation is None:
+            self.state.main_conversation = conversation
+        return None if conversation == self.state.main_conversation else conversation
 
     def _events(self, path: Path, line: bytes, offset: int) -> list[dict[str, Any]]:
         record = json.loads(line)

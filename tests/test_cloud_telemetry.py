@@ -2185,7 +2185,7 @@ def test_collector_cursor_keeps_a_subagents_calls_apart_from_its_parents(cursor_
 
 
 @pytest.mark.parametrize("names", ["path", "conversation", "conversation of a known file"])
-@pytest.mark.parametrize("main", ["run", "conv"])
+@pytest.mark.parametrize("main", ["run", ""])
 def test_collector_cursor_names_the_subagent_of_a_hook_that_comes_first(cursor_sandbox, s3, names, main):
     box = cursor_sandbox
     collector, own = box.collector(), {"parent_tool_use_id": "worker"}
@@ -2234,6 +2234,60 @@ def test_collector_cursor_names_the_subagent_of_a_hook_that_comes_first(cursor_s
     stopped = [] if names == "conversation of a known file" else [
         {"type": "user", "message": {"role": "user", "content": [tool_result("task", "found", is_error=False)]}}]
     assert sent(s3.batches())[count:] == [*stopped, replied(f"transcript-worker-{offset}", "More") | own]
+
+
+@pytest.mark.parametrize("names_transcript", [True, False])
+def test_collector_cursor_names_an_unseen_subagent_before_its_file_exists(cursor_sandbox, s3, names_transcript):
+    box, read, args = cursor_sandbox, called("Read", path="/work/README.md"), {"path": "/work/README.md"}
+    path = box.write(wrote("working"), session="run/run")
+    box.command("start")
+
+    def fire(conversation, ident):
+        call = {"tool_use_id": ident, "tool_name": "Read", "tool_input": args, "conversation_id": conversation,
+                "transcript_path": str(path) if names_transcript else None}
+        box.fire("preToolUse", **call)
+        box.fire("postToolUse", **call, tool_output="body")
+        return [tool_call("started", ident, "readToolCall", args),
+                tool_call("completed", ident, "readToolCall", args, success={"content": "body"})]
+
+    def calls(batches):
+        return [event for event in sent(batches) if event["type"] == "tool_call"]
+
+    expected = [event | {"parent_tool_use_id": "worker"} for event in fire("worker", "w1")]
+    s3.wait_for(lambda batches: len(calls(batches)) == 2)
+    expected += fire("run", "r1")
+    s3.wait_for(lambda batches: len(calls(batches)) == 4)
+    box.write(wrote(read), session="run/subagents/worker")
+    box.write(wrote(read), session="run/run")
+    box.command("stop")
+    assert calls(s3.batches()) == expected
+
+
+def test_collector_cursor_tells_the_main_conversation_by_its_transcripts_name(cursor_sandbox, s3):
+    box = cursor_sandbox
+    collector, seen = box.collector(), 0
+
+    def owner(conversation, **payload):
+        nonlocal seen
+        seen += 1
+        spooled(collector, "afterAgentThought", text=f"thought {seen}", conversation_id=conversation, **payload)
+        assert collector.pump()
+        return sent(s3.batches())[-1].get("parent_tool_use_id")
+
+    # Until there is a transcript, only the order of the hooks tells.
+    assert [owner("run"), owner("worker"), owner("run"), owner("")] == [None, "worker", None, None]
+    path = box.write(session="run/run")
+    box.write(session="run/subagents/known")
+    assert [owner("other"), owner("known"), owner("worker"), owner("run")] == ["other", "known", "worker", None]
+
+    # A subagent that launches another is still a subagent, and so is the first one seen of a new session.
+    spooled(collector, "preToolUse", tool_use_id="t1", tool_name="Task", tool_input={"subagent_type": "explore"},
+            conversation_id="worker")
+    spooled(collector, "subagentStart", subagent_id="t1", tool_call_id="t1", subagent_type="explore",
+            conversation_id="worker", parent_conversation_id="worker")
+    assert [owner("worker"), owner("run", transcript_path=str(path))] == ["worker", None]
+    later = str(path.parent.parent / "two" / "two.jsonl")
+    assert [owner("worker", transcript_path=later), owner("two"), owner("worker")] == ["worker", None, "worker"]
 
 
 def test_collector_cursor_normalization_ends_a_call_in_the_session_that_started_it():
