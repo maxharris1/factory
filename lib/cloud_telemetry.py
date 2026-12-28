@@ -424,6 +424,10 @@ class CloudRunFollower:
         while not self._stop.wait(self._poll_interval):
             self.poll_once()
 
+    @property
+    def batches_read(self) -> int:
+        return len(self._seen_keys)
+
     def poll_once(self) -> int:
         """Ingest the batches uploaded since the last poll; returns how many events reached the session."""
         with self._ingest_lock:

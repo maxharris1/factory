@@ -220,6 +220,16 @@ withdrawn, the next poll queues the retry. A lost job's attempt also settles whe
 orphan dropped because nothing could check it stays submitted
 ([placement and recovery tests](../tests/test_qa_proof_placement.py)).
 
+Operators manage qualification through `python -m lib.qa_proof_placement`:
+`require` opts a repository and action in with explicit probes, a maximum receipt
+age (at most 24 hours) and the operator's name; `measure` runs those probes as
+the target account on a device and stores the resulting receipt; `status` opens
+the database read-only to list requirements, receipt verdicts with 12-character
+digest prefixes and active attempts; `settle --confirmed-gone` ends a `submitted`
+attempt once the operator has confirmed its worker is gone and records a
+`qa-proof-settled` job event; `withdraw` removes the requirement while keeping
+all recorded attempt history ([operator path tests](../tests/test_qa_proof_placement.py)).
+
 A build or fix can also need a host capability, today only `docker`. The need
 comes from the trusted base's [`capabilities` rules](../lib/factory_md.py), matched
 against the ticket's `Touches:` paths and the PR's changed files, plus any
@@ -467,6 +477,16 @@ A `claude-cloud` session never reports that it ended, so while a runner says
 listed attachments and a ready build's `changes.bundle` are all uploaded, it downloads
 them, stops the session and collects the run from those copies. A failed or short
 download leaves the session and its uploads alone until the next tick.
+
+Unless `ORCH_TELEMETRY=off`, each launch also carries an upload form scoped to the
+attempt's telemetry prefix (left out when the collector would clip the task text), and
+the worker keeps one [follower](../lib/cloud_telemetry.py) per launched run. It reads
+new batches every second into the same `job_telemetry` row and `stream.jsonl` a local
+run writes. Each tick also reads them before it returns, for at most 20 seconds, so
+slow storage cannot hold up heartbeats. `--once` reads every run's uploads before it
+exits, and gives up on a run only after 20 seconds without a new batch. A restarted
+worker resumes its runs. A telemetry failure never fails the job
+([follower tests](../tests/test_cloud_dev.py)).
 
 The long-running worker writes a [health heartbeat](../lib/health.py) naming the
 commit it loaded, so [self-heal](../lib/heal.py) restarts it when the checkout moves
