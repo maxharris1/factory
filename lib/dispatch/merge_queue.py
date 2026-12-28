@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
+from functools import cache
 from typing import NamedTuple
 
 from lib import job_detail, merge_queue_status, ownership
@@ -17,6 +18,7 @@ from lib.dispatch.constants import (
     BASE_UNREAD_SECONDS,
     BASE_UPDATE_GRACE_SECONDS,
     CI_BEHIND_BASE_WORKFLOW,
+    PRE_READY_WAITING,
     STALE_UPDATES_TO_STOP,
     TERMINAL_STATES,
     UPDATE_CI_WAIT_REASON,
@@ -71,7 +73,8 @@ from lib.job_state import (
 )
 from lib.pre_ready import planned
 from lib.queue import (
-    CHECK_FAILED_EVENTS, CHECK_PASSED_EVENTS, LOCAL_GATE_FAILED, JobRequest, held_repos, passed_head
+    CHECK_DEFERRED_EVENTS, CHECK_FAILED_EVENTS, CHECK_PASSED_EVENTS, CHECK_UNAVAILABLE_EVENTS,
+    LOCAL_GATE_FAILED, JobRequest, check_head, held_repos,
 )
 from lib.update_check import UpdateClass, UpdateScope
 
@@ -412,12 +415,18 @@ class MergeQueueMixin:
         hold = self._head_check_hold(fresh, comment.id, head)
         if hold is not None:
             return (False, hold.waiting) if hold.waiting is not None else None
+        deferred = self._deferred_pre_ready(fresh, comment.id, head)
         ci = fresh.ci.get(head)
-        if ci is None or ci.status == "pending":
+        if ci is None or ci.status == "pending" or deferred in ("pending", "fallback"):
             return False, "ci-pending"
         if approved is None or not ci.clears:
             return None
         verdict = self._classify_update(fresh, str(approved), head)
+        if deferred is not None and not verdict.clean:
+            self._ask_deferred_pre_ready(
+                fresh, comment.id, head, f"the update is no clean merge: {verdict.reason}"
+            )
+            return False, PRE_READY_WAITING
         if not verdict.trivial:
             if self.log is not None:
                 self.log(
@@ -974,34 +983,61 @@ class MergeQueueMixin:
         except Exception as exc:
             self._record_queue_error(row, exc)
 
-    def _unmet_gate_instruction(self, ticket: TrackedTicket, row: sqlite3.Row, head: str) -> str | None:
+    def _unmet_gate_instruction(
+        self, fresh: TrackedTicket, row: sqlite3.Row, head: str, classify: Callable[[], UpdateClass]
+    ) -> str | None:
+        from lib.pre_ready_ci import deferred_ci_state
+
         job_id = row["update_failed_job"]
         if job_id is None:
             return None
+        results = (
+            *CHECK_FAILED_EVENTS, *CHECK_PASSED_EVENTS, *CHECK_UNAVAILABLE_EVENTS, *CHECK_DEFERRED_EVENTS
+        )
         events: list[sqlite3.Row] = []
         with self._connect() as connection:
             if has_job_events(connection):
                 events = connection.execute(
                     f"""
                     SELECT event, detail FROM {JOB_EVENTS_TABLE}
-                    WHERE job_id = ? AND event IN (?, ?, ?, ?) ORDER BY id
+                    WHERE job_id = ? AND event IN ({", ".join("?" * len(results))}) ORDER BY id
                     """,
-                    (job_id, *CHECK_FAILED_EVENTS, *CHECK_PASSED_EVENTS),
+                    (job_id, *results),
                 ).fetchall()
         failed = [(event, str(detail)) for event, detail in events if event in CHECK_FAILED_EVENTS]
         if failed:
             event, detail = failed[-1]
             name = "local_gate" if event == LOCAL_GATE_FAILED else "pre_ready"
             return f"The update job pushed {head} but its {name} check failed: {detail}"
-        for check in planned(ticket.factory, ticket.pr_base):
-            if not any(
-                event == check.passed_event and passed_head(detail) == head
-                for event, detail in events
+        at_head = [event for event, detail in events if check_head(detail) == head]
+        for check in planned(fresh.factory, fresh.pr_base):
+            if check.passed_event in at_head:
+                continue
+            tries = [event for event in at_head if event in (check.deferred_event, check.unavailable_event)]
+            if (
+                tries
+                and tries[-1] == check.deferred_event
+                and check.ci_base
+                and deferred_ci_state(fresh.ci.get(head), check.required_ci) == "green"
+                and classify().clean
             ):
-                return (
-                    f"The update job pushed {head} but its {check.name} check never passed at that head"
-                )
+                continue
+            return f"The update job pushed {head} but its {check.name} check never passed at that head"
         return None
+
+    def _recover_orphaned_deferral(self, ticket: TrackedTicket, row: sqlite3.Row, head: str) -> None:
+        """CI proved an orphaned update's deferred check when its approval carried and
+        cannot any more: no ready will run it, so a fix does. A held PR waits."""
+        if self._orphaned_deferral(ticket, head) != "fallback" or self.holds.in_play(ticket, head):
+            return
+        with self._connect() as connection:
+            if _harness_job_active(connection, (ticket.repo.lower(), ticket.ticket_id)):
+                return
+        unmet = self._unmet_gate_instruction(
+            ticket, row, head, lambda: self._classify_update(ticket, str(row["approved_head"]), head)
+        )
+        if unmet is not None:
+            self._queue_gate_fix(ticket, row, self._queue_comment(ticket, row), head, unmet)
 
     def _recover_queue_gates(self) -> None:
         """No ready will run ci.local_gate on a head that moved without one (a
@@ -1013,6 +1049,8 @@ class MergeQueueMixin:
             try:
                 if ticket is None or (head := ticket.current_head) is None:
                     continue
+                if self._queue_waits.get(key) == "head-check":
+                    self._recover_orphaned_deferral(ticket, row, head)
                 if self._queue_waits.get(key) not in ("local-gate", "local-gate-failed"):
                     # Another wait may come and go: the gate's clock runs on at this head.
                     with self._connect() as connection:
@@ -1089,11 +1127,12 @@ class MergeQueueMixin:
         generation = int(row["generation"])
         ci = ticket.ci[head]
         if ci.clears:
-            unmet = self._unmet_gate_instruction(ticket, row, head)
+            classify = cache(lambda: self._classify_update(ticket, approved, head))
+            unmet = self._unmet_gate_instruction(ticket, row, head, classify)
             if unmet is not None:
                 self._queue_gate_fix(ticket, row, source, head, unmet)
                 return True
-            verdict = self._classify_update(ticket, approved, head)
+            verdict = classify()
             if verdict.trivial:
                 self._carry_approval(
                     ticket, approved, head, verdict.reason, from_state=str(row["workflow_state"])

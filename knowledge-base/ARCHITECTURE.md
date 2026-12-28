@@ -59,6 +59,20 @@ own CI must be queued, running or green at the exact pushed head. Without
 The `pre-ready-deferred` event records the reason without a command or a pass.
 A waiting check retries locally unless CI proves the head green
 ([box, remote and retry tests](../tests/test_pre_ready_ci.py)).
+The dispatcher neither carries the approval nor ships such a head until a fresh
+read shows its CI green. Failed CI queues the usual CI fix. If CI cannot decide
+(nothing reported after 30 minutes, cancelled, skipped, unread or not run on this
+base), or the dispatcher's own check finds no clean merge, it records
+`pre-ready-unavailable` once and the waiter runs the check locally
+([dispatcher tests](../tests/test_update_pre_ready_deferral.py)).
+If the update job dies after its push and leaves no handoff, the merge queue
+settles the head. While CI is pending or missing, the head waits. The deferral
+then counts only when a fresh read shows the PR's own CI green there and the
+update is a clean merge. Otherwise a fix job runs the check, even if the PR is on
+hold. Failed or cancelled CI queues the CI fix. Once the approval has carried,
+every later merge or ship attempt at that head reads the PR's own CI again. The
+head waits while that CI is pending. Once CI cannot decide, a fix job runs the
+check, or the head waits if the PR is on hold.
 
 When one outcome spans several parts, the [planner](../lib/brief/plan.py) assigns
 the full pass test to the integrating part, which depends on every prerequisite.
@@ -82,8 +96,13 @@ child's issue number and its parent issue and PR in `split_lineage`.
 `read_split_ancestors` follows these records within one
 repository, nearest parent first. Editing the child's `Split from` text cannot
 change its ancestry ([replay tests](../tests/test_dispatch_split.py)).
-With `split.max_depth` set, a ticket's split depth counts these records, and a trusted
-login's `Split from` line where an issue has none. A ticket at the limit, or in a cycle,
+With `split.max_depth` above 0, a ticket's split depth counts these records, and a trusted
+login's `Split from` line where an issue has none. The count uses the same walk as
+follow-up depth below, so it goes on through a follow-up to the splits above it, and a
+split does not reset the follow-up count either
+([mixed chains](../tests/test_depth_chains.py)). The split check stops reading at a path
+that has reached the limit, and an ancestor it cannot read delays the plan only while no path
+has and no cycle is found. A ticket at the limit, or in a cycle,
 files no children. Its PR stays open and waits for a decision. Before a pending split is
 parked, any part it already filed gets its lineage row, so its conflicts still hold
 ([depth tests](../tests/test_split_depth.py)).
@@ -109,21 +128,51 @@ Linear. Work already fed is never re-gated. The new rule applies only to new
 admissions ([lineage tests](../tests/test_feeder_gates.py)).
 
 A new `followup_filings` row records the source issue of the PR whose review made the
-follow-up, or the PR's own number when no source issue is known. With
-`follow_up.max_depth` set, the [drain](../lib/dispatch/followups.py) also stores that
-issue's follow-up and split depths before it files anything. The walk uses filing rows
+follow-up. When the ticket names none, that is the issue of the PR's `feeder_items` row, or
+the PR's own number if there is no such row. With `follow_up.max_depth` set, the
+[drain](../lib/dispatch/followups.py) also stores that issue's follow-up and split depths
+before it files anything. The walk uses filing rows
 and `split_lineage` first, then a trusted login's `Follow-up of` or `Split from` line. A
-cycle stores 1,000,000 for both depths. Stored depths are never recomputed, so a retry or
-a later round on the same PR keeps them after the source issue is edited. If an issue read
-fails, no depth is stored, and the filing and the PR's done wake wait for a later poll.
-With the key unset, no issue is read for depth and none is stored. When the stored
+promotion from before the `Follow-up of` line counts by its `parked on #N` text when #N is
+a parked follow-up issue. An issue can have several parents: findings from several PRs can
+share one backlog issue, and a body can have both lines. The walk takes every parent, and
+each depth is the highest count of its kind on any one path. A path ends at a filing row
+with stored depths and adds them. To find a cycle, the walk still follows filing rows and
+`split_lineage` above that row, but reads no issue there. A pending row that has chosen an
+issue counts only once its comment is on that issue, so a comment that failed to post
+changes no depth. If those comments cannot be read, that counts as a failed issue read. A
+cycle stores 1,000,000 for both depths, even if another ancestor cannot be read.
+Depths stored for a source issue are never recomputed, so a retry or a later round on the same PR keeps them after the source issue
+is edited. The one exception is a cycle in those records: the next drain replaces the PR's
+stored depths with it. Depths stored for the PR's own number are replaced once the source issue is
+known. The drain and the feeder also save the depths they find for the other rows of the
+same PR and for each PR whose rows they walk through, where those lack them. If an issue read
+fails and no cycle is found, no depth is stored, and the filing and the PR's done wake wait
+for a later poll.
+With the key unset, no issue is read for follow-up depth and no depth is stored. When the stored
 follow-up depth is at the limit or over it, the drain adds the findings to the
-repository's newest over-limit issue if that issue is open, still has the backlog label,
+repository's newest over-limit issue filed under the backlog label if it is open, still has that label,
 lacks the intake label and is not the PR's own source issue. Otherwise it files a new
 issue under `follow_up.backlog_label`. A retry that never posted its comment chooses the
 issue again. A cycle is over every limit. The done wake for that verdict names no issue,
 so nobody is asked to triage it. The blocking findings in the same verdict still queue a fix
 ([depth tests](../tests/test_followup_depth.py)).
+
+The feeder applies the same limit at GitHub intake, so labelling a deeper follow-up does
+not start it. An issue past the limit whose feed has not begun is parked once: the feeder
+comments, adds the backlog label, removes the intake label and records the park in
+`followup_depth_parks` with GitHub's time for that label. A later intake label from a
+trusted login releases the issue. The release also covers parts it is split into, but not
+its follow-ups. Natural intake checks the depth before it opens a pull request and parks an
+issue past the limit the same way, but leaves the natural label on. It skips a parked issue
+until its release, and any issue with the backlog label. The feeder reads the ancestry again
+on every poll until the feed begins, so an ancestor edited while the ticket waits still
+counts. A filing row without depths, or with depths stored for the PR's own number, takes
+its source issue from the `feeder_items` row for its PR, and the feeder stores the depths it
+finds. A parked issue with no filing row is recognized by its `Follow-ups from` title
+and `orch-followup` marker when a trusted login wrote it. If an issue read fails, the ticket
+waits for a later poll
+([intake cases](../tests/test_followup_depth.py)).
 
 Review and QA can overlap. A successful journey and a valid review defect can coexist.
 A changed head or a resumed run needs its own evidence reconciliation. Use

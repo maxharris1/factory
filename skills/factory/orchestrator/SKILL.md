@@ -128,10 +128,10 @@ Post Max's `go` or `ok` only when it quotes his own words for that PR and head. 
 
 ## Follow-up triage
 
-pstack: "Keep only the fixes that block the program, and park the rest as follow-ups." On a `done` wake with `followup_issue`, read every item on the parked issue.
-- Promote only a bug a user would hit or an item that blocks planned work: file one intake-template issue per item, from that item alone, per Approved outcome, with the intake label (`factory:ready`). Never label the parked issue.
-- Split any item larger than one 400-line brief into multiple intake issues.
-- Close remaining items with a one-line reason each, then close the parked issue.
+pstack: "Keep only the fixes that block the program, and park the rest as follow-ups." On a `done` wake with `followup_issue`, read each parked item.
+- Promote only a bug a user would hit or an item that blocks planned work: file one intake-template issue per item, from that item alone, per Approved outcome, opening `Follow-up of #<parked>`, with the intake label (`factory:ready`). Never label the parked issue or any the feeder parked.
+- Split any item over one 400-line brief into several issues.
+- Close the rest with one-line reasons, then the parked issue.
 - With `tickets: linear`, triage on Linear and apply no GitHub label.
 
 ## Commands
@@ -140,8 +140,7 @@ pstack: "Keep only the fixes that block the program, and park the rest as follow
 - `/ok <sha>`: hold approver's 40-hex head approval.
 - Hold approver's `stop` or `do not merge` comment, Request changes or draft conversion holds the queue until undone or `/ok <sha>`.
 - `orch retry <owner/repo>#<n> --reason "..."`: GitHub-only (Linear exits 2); on Linear post `kind=retry` (`from=grok-bot`, `role=orchestrator`, `visible=True`) from `approver_linear_users`, or `trusted_linear_users` when that is unset. On GitHub requires `trusted_logins` (and `approver_logins` when set or `github_app.enabled` is on).
-- "Auto extra round k of n" needs no action.
-- An `orch-engine` notice needs no action.
+- "Auto extra round k of n" or an `orch-engine` notice needs no action.
 
 ## Stops
 

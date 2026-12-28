@@ -60,6 +60,8 @@ from lib.queue import (
     LOCAL_GATE_FAILED,
     LOCAL_GATE_PASSED,
     LOCAL_GATE_UNAVAILABLE,
+    PRE_READY_DEFERRED,
+    PRE_READY_EVENTS,
     PRE_READY_FAILED,
     PRE_READY_PASSED,
     PRE_READY_UNAVAILABLE,
@@ -1229,7 +1231,8 @@ class DetailMixin:
         or has yet to see. A push by a person or by GitHub's update button gets no
         such check, so a head with no result ships unless a fix that may have pushed
         it is still open. A fix queued for its first attempt has pushed nothing.
-        A check that could not run is no pass, but takes none away."""
+        A check that could not run is no pass, but takes none away, and one left to
+        CI is met only while CI is green at head."""
         if ticket.factory.pre_ready is None:
             return False
         readies = {
@@ -1242,20 +1245,25 @@ class DetailMixin:
         with self._connect() as connection:
             results = connection.execute(
                 "SELECT event, detail FROM job_events WHERE repo = ? AND ticket_id = ? "
-                "AND event IN (?, ?, ?) ORDER BY recorded_at DESC, id DESC",
-                (*key, PRE_READY_FAILED, PRE_READY_PASSED, PRE_READY_UNAVAILABLE),
-            )
-            unproven = False
-            for row in results:
-                if row["event"] == PRE_READY_PASSED:
-                    if passed_head(row["detail"]) == head:
-                        return False
-                elif str(row["detail"]).removeprefix("handoff ").partition(":")[0] in readies:
-                    if row["event"] == PRE_READY_FAILED:
-                        return True
-                    unproven = True
-            if unproven:
-                return True
+                "AND event IN (?, ?, ?, ?) ORDER BY recorded_at DESC, id DESC",
+                (*key, PRE_READY_FAILED, PRE_READY_PASSED, PRE_READY_UNAVAILABLE, PRE_READY_DEFERRED),
+            ).fetchall()
+        unproven = False
+        for row in results:
+            ready = str(row["detail"]).removeprefix("handoff ").partition(":")[0]
+            if row["event"] == PRE_READY_PASSED:
+                if passed_head(row["detail"]) == head:
+                    return False
+            elif ready in readies:
+                if row["event"] == PRE_READY_FAILED:
+                    return True
+                unproven = unproven or (
+                    row["event"] != PRE_READY_DEFERRED
+                    or self._deferred_pre_ready(ticket, ready, head) != "green"
+                )
+        if unproven:
+            return True
+        with self._connect() as connection:
             fixes = connection.execute(
                 "SELECT head FROM jobs WHERE lower(repo) = ? AND ticket_id = ? AND action = 'fix' "
                 "AND (state = 'running' OR (state = 'queued' AND attempt > 1) "
@@ -1387,6 +1395,33 @@ class DetailMixin:
                 reason="no gate result at this head",
             )
         return True
+
+    def _ask_deferred_pre_ready(
+        self, ticket: TrackedTicket, comment_id: str, head: str, reason: str
+    ) -> None:
+        """Have a waiter run the review.pre_ready a ready left to CI
+        (Waiter._retry_waiting_gates), asking once: the event it records, on the job
+        that deferred the check, then replaces the deferral as the newest."""
+        prefix = f"handoff {comment_id}:"
+        events = (*PRE_READY_EVENTS, PRE_READY_DEFERRED)
+        with self._connect() as connection:
+            newest = connection.execute(
+                f"""
+                SELECT job_id, event, detail FROM job_events WHERE repo = ? AND ticket_id = ?
+                  AND event IN ({", ".join("?" * len(events))}) AND substr(detail, 1, ?) = ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (ticket.repo.lower(), ticket.ticket_id, *events, len(prefix), prefix),
+            ).fetchone()
+        if (
+            newest is not None
+            and newest["event"] == PRE_READY_DEFERRED
+            and passed_head(newest["detail"]) == head
+        ):
+            self.queue.record_head_check(
+                newest["job_id"], event=PRE_READY_UNAVAILABLE, comment_id=comment_id, head=head,
+                reason=reason,
+            )
 
     def _answers(self, ticket: TrackedTicket) -> list[dict[str, str | None]]:
         answers: list[dict[str, str | None]] = []

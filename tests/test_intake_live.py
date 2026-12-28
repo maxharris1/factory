@@ -42,14 +42,16 @@ def test_github_intake_reads_labelled_issues_and_who_applied_the_label() -> None
     gh.route(ISSUES, ok([
         {"number": 85, "title": "Feeder", "body": "Do it", "created_at": "2026-11-12T20:00:00Z",
          "updated_at": "2026-11-12T20:05:00Z", "html_url": "https://github.com/owner/app/issues/85",
-         "labels": [{"name": "factory:ready"}, {"name": "bug"}]},
+         "labels": [{"name": "factory:ready"}, {"name": "bug"}], "user": {"login": "someone"}},
         {"number": 86, "pull_request": {}, "labels": [{"name": "factory:ready"}]},
     ]))
     gh.route(events(85), ok([
         {"event": "labeled", "label": {"name": "factory:ready"}, "actor": {"login": "drive-by"}},
         {"event": "unlabeled", "label": {"name": "factory:ready"}, "actor": {"login": "maxharris1"}},
-        {"event": "labeled", "label": {"name": "factory:ready"}, "actor": {"login": "maxharris1"}},
-        {"event": "labeled", "label": {"name": "bug"}, "actor": {"login": "someone"}},
+        {"event": "labeled", "label": {"name": "factory:ready"}, "actor": {"login": "maxharris1"},
+         "created_at": "1970-01-01T00:01:40Z"},
+        {"event": "labeled", "label": {"name": "bug"}, "actor": {"login": "someone"},
+         "created_at": "1970-01-01T00:03:20Z"},
     ]))
     client = GitHubIntakeClient(gh)
 
@@ -57,6 +59,7 @@ def test_github_intake_reads_labelled_issues_and_who_applied_the_label() -> None
 
     assert [(item.key, item.applied_by, item.bug) for item in found] == [("85", "maxharris1", True)]
     assert found[0].created_at > 0
+    assert (found[0].applied_at, found[0].author) == (100.0, "someone")
     client.github_intake("owner/app", "factory:ready")
     assert gh.count(events(85)) == 1  # cached until the issue's updated_at changes
 

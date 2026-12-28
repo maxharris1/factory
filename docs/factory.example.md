@@ -4,7 +4,7 @@ tickets: github
 # mode: bootstrap
 # follow_up:
 #   backlog_label: hardening-backlog
-#   max_depth: 1  # optional; recommended for a greenfield project. How many automatic follow-up promotions may chain from one original ticket; 0 disables automatic promotion. Omitted, they may chain without limit. Follow-ups past the limit are parked under backlog_label, in any mode, and the done wake does not name them. Setting any value, 0 included, turns on depth tracking: before filing a follow-up, Factory reads the source issue and its ancestors as needed and stores the source issue's depths. If a read fails, the follow-up and the PR's done wake wait until a later poll succeeds
+#   max_depth: 1  # optional; recommended for a greenfield project. How many automatic follow-up promotions may chain from one original ticket, not counting any splits between them; 0 disables automatic promotion. Omitted, they may chain without limit. Follow-ups past the limit are parked under backlog_label, in any mode, and the done wake does not name them. Setting any value, 0 included, turns on depth tracking: before filing a follow-up, Factory reads the source issue and its ancestors as needed and stores the source issue's depths. If a read fails, the follow-up and the PR's done wake wait until a later poll succeeds
 #
 # For a new GitHub project, bootstrap defaults to 900 padded lines, 8 criteria
 # and a padding factor of 1.2. The first review takes one focused pass. Only
@@ -35,7 +35,7 @@ review:
   # followup_from_round: 4  # optional; from this round, variants of an earlier finding become a follow-up ticket
   # auto_extra_rounds: 0  # optional; the poller grants this many extra rounds at the cap itself
   # start_before_ci: true  # optional; review starts when the ready lands, ship still needs green CI
-  # pre_ready:  # optional; a check the factory runs before a builder's ready counts, unless ci.required_checks already passed at that head; exit 75 means it could not run, so the ready waits and it is retried
+  # pre_ready:  # optional; a check the factory runs before a builder's ready counts, unless ci.required_checks already passed at that head; a clean update-from-main may leave it to the PR's own CI, whose green run at the pushed head then stands in for it, and it runs if that CI cannot decide; exit 75 means it could not run, so the ready waits and it is retried
   #   command: pytest -q tests/fast
   #   timeout_seconds: 300
   # block_on: any-failure  # optional; user-impact uses pstack's blocking bar and files follow-ups from round 1
@@ -55,7 +55,7 @@ ship: merge
 #   max_criteria: 5
 #   padding_factor: 1.6  # estimate x factor, rounded up, must fit max_lines
 # split:  # optional; omitted, automatic splits may nest without limit. At the limit, a ticket whose plan is over the size line keeps its PR open and waits for a decision, with a comment that says why
-#   max_depth: 1  # recommended for a greenfield project. How many automatic splits may chain from one original ticket; 0 disables automatic splitting
+#   max_depth: 1  # recommended for a greenfield project. How many automatic splits may chain from one original ticket, not counting any follow-ups between them; 0 disables automatic splitting
 # ci:  # optional; the bases CI runs on. A PR into another base gets no CI wait, and briefs ask for local results
 #   branches: [main]  # must list base_branch; with local_gate set, a base not listed (a typo too) merges on that gate without waiting for CI
 #   local_checks: [pytest]
