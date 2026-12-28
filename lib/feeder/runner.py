@@ -293,6 +293,8 @@ class GitHubIntake(Protocol):
 
     def read_followup_issue(self, repo: str, number: int) -> FollowupIssueSnapshot: ...
 
+    def issue_has_marker(self, repo: str, number: int, marker: str) -> bool: ...
+
     def open_labelled(self, repo: str, label: str) -> Sequence[IssueRecord]: ...
 
     def post_issue_comment_once(self, repo: str, number: int, body: str, marker: str) -> str: ...
@@ -1313,7 +1315,10 @@ class Feeder:
             return issue if wanted == number else self.github.read_followup_issue(repo, wanted)
 
         with self.queue.connect() as connection:
-            found = read_ancestry(connection, issue.repo, number, read_issue, self._trusted_authors(project))
+            found = read_ancestry(
+                connection, issue.repo, number, read_issue, self.github.issue_has_marker,
+                self._trusted_authors(project),
+            )
         if found.recovered:
             locked_write(
                 self.queue.connect,
