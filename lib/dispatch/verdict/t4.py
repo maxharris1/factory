@@ -55,6 +55,11 @@ class T4Mixin:
             return True, "rejected-approve-author"
         registration = self._registration(ticket, comment, "verdict")
         if registration is Registration.UNREGISTERED:
+            if self.log is not None:
+                cause = self._diagnose_unregistered(ticket, fields)
+                self.log(
+                    f"unregistered verdict {comment.id} on {ticket.repo}#{ticket.ticket_id}: {cause}"
+                )
             return True, "rejected-unregistered-verdict"
         if registration is Registration.PENDING:
             return False, "verdict-awaiting-registration"
