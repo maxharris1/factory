@@ -102,6 +102,7 @@ hold:
     - lib/dispatch/types.py
     - lib/dispatch/verdict/**
     - lib/factory_md.py
+    - lib/feeder/runner.py
     - lib/github_actions.py
     - lib/github_app_token.py
     - lib/handoff.py
@@ -112,10 +113,13 @@ hold:
     - lib/orch_yml.py
     - lib/outbound.py
     - lib/ownership.py
+    - lib/poll/linear.py
     - lib/poll/source.py
     - lib/pre_ready.py
     - lib/pre_ready_ci.py
+    - lib/project_rules.py
     - lib/qa_cloud.py
+    - lib/queue.py
     - lib/rule_engine.py
     - lib/secret_scan.py
     - lib/update_check.py
