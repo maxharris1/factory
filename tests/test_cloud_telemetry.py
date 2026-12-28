@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import importlib.util
 import io
@@ -21,14 +22,15 @@ from email import message_from_bytes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socketserver import TCPServer
-from urllib.parse import quote, quote_plus, urlencode
+from urllib.parse import parse_qs, quote, quote_plus, unquote, urlencode, urlsplit
 
 import pytest
 
+import test_cloud_dev as dev
 from lib import cloud_telemetry as cloud
 from lib import cloud_telemetry_collector as collect
 from lib import pricing, suite_slot, telemetry
-from lib.qa_storage import StorageError, UploadLink
+from lib.qa_storage import S3Storage, StorageError, UploadLink
 
 
 def test_seq_buffer_dedupes_and_orders():
@@ -165,6 +167,8 @@ class FakeS3(ThreadingHTTPServer):
 
     def __init__(self):
         self.posts, self.refuse, self.lose_reply, self.harness = [], 0, 0, "claude"
+        self.job_id, self.attempt, self.prefix = "job", 2, PREFIX
+        self.objects, self.gets = {}, []
         super().__init__(("127.0.0.1", 0), FakeS3Handler)
 
     @property
@@ -172,8 +176,12 @@ class FakeS3(ThreadingHTTPServer):
         return f"http://127.0.0.1:{self.server_address[1]}/bucket"
 
     def batches(self):
-        return [cloud.parse_batch(form["key"], raw, expected_job_id="job", expected_attempt=2,
-                                  expected_harness=self.harness, expected_prefix=PREFIX) for form, raw in self.posts]
+        return [cloud.parse_batch(form["key"], raw, expected_job_id=self.job_id, expected_attempt=self.attempt,
+                                  expected_harness=self.harness, expected_prefix=self.prefix)
+                for form, raw in self.posts]
+
+    def takes(self, form, raw):
+        return True
 
     def seqs(self):
         return [event.seq for item in self.batches() for event in item.events]
@@ -192,16 +200,41 @@ class FakeS3Handler(BaseHTTPRequestHandler):
         parts = [(part.get_param("name", header="content-disposition"), part.get_payload(decode=True))
                  for part in message.get_payload()]
         assert [name for name, _ in parts].index("file") == len(parts) - 1
+        form, raw = {name: value.decode() for name, value in parts[:-1]}, parts[-1][1]
         if self.server.refuse:
             self.server.refuse -= 1
             self.send_response(503)
+        elif not self.server.takes(form, raw):
+            self.send_response(403)
         else:
-            self.server.posts.append(({name: value.decode() for name, value in parts[:-1]}, parts[-1][1]))
+            self.server.posts.append((form, raw))
+            self.server.objects[form["key"]] = raw
             if self.server.lose_reply:
                 self.server.lose_reply -= 1
                 self.close_connection = True
                 return
             self.send_response(204)
+        self.end_headers()
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        key = unquote(url.path).removeprefix("/bucket").lstrip("/")
+        if key:
+            self.server.gets.append(key)
+            body = self.server.objects.get(key)
+        else:
+            (prefix,) = parse_qs(url.query)["prefix"]
+            body = "<ListBucketResult>{}</ListBucketResult>".format("".join(
+                f"<Contents><Key>{name}</Key><LastModified>2026-12-27T00:00:00Z</LastModified></Contents>"
+                for name in sorted(self.server.objects.copy()) if name.startswith(prefix))).encode()
+        self.send_response(404 if body is None else 200)
+        self.send_header("Content-Length", str(len(body or b"")))
+        self.end_headers()
+        self.wfile.write(body or b"")
+
+    def do_DELETE(self):
+        self.server.objects.pop(unquote(urlsplit(self.path).path).removeprefix("/bucket/"), None)
+        self.send_response(204)
         self.end_headers()
 
     def log_message(self, *args):
@@ -226,7 +259,7 @@ class Sandbox:
     def __init__(self, tmp_path, s3):
         self.cwd = tmp_path / "check.out"
         self.cwd.mkdir()
-        self.claude = tmp_path / "claude"
+        self.claude = tmp_path / ".claude"
         self.sessions = self.claude / "projects" / re.sub("[^A-Za-z0-9]", "-", str(self.cwd))
         self.sessions.mkdir(parents=True)
         self.state = tmp_path / "state"
@@ -1962,10 +1995,12 @@ def test_collector_cursor_normalization_state_is_bounded_and_mirrors_the_host():
 
 
 class CursorSandbox(Sandbox):
+    hook_env = {}
+
     def __init__(self, tmp_path, s3):
         super().__init__(tmp_path, s3)
         s3.harness = "cursor"
-        self.projects = tmp_path / "cursor" / "projects"
+        self.projects = tmp_path / ".cursor" / "projects"
         self.sessions = self.projects / str(self.cwd)[1:].replace("/", "-") / "agent-transcripts"
         self.sessions.mkdir(parents=True)
         self.settings |= {"harness": "cursor", "cursor_dir": str(self.projects.parent)}
@@ -1985,7 +2020,7 @@ class CursorSandbox(Sandbox):
     def fire(self, event, **payload):
         (entry,) = json.loads(self.hooks.read_text())["hooks"][event]
         done = subprocess.run(shlex.split(entry["command"]), input=json.dumps(payload).encode(), cwd=self.cwd,
-                              env={}, capture_output=True, timeout=5)
+                              env=self.hook_env, capture_output=True, timeout=5)
         assert (done.returncode, done.stdout, done.stderr) == (0, b"", b"")
 
 
@@ -2318,3 +2353,312 @@ def test_collector_cursor_normalization_ends_a_call_in_the_session_that_started_
         hook("preToolUse", f"child{n}", tool_use_id=f"x{n}", tool_name="Read", tool_input={"path": "/w/a"})
         hook("afterAgentThought", "a", text=f"thought {n}")
     assert len(run.state.cursor["children"]) == collect.CURSOR_CHILD_CAP and "a" in run.state.cursor["children"]
+
+
+ACCESS_KEY, STORE_SECRET, PROVIDER_KEY = "example-access-id", "example-store-value", "example-provider-value"
+PROMPT, ARGUMENT, TASK = "example prompt marker", "example argument marker", "Example task text."
+
+
+class PolicyS3(FakeS3):
+    def takes(self, form, raw):
+        for condition in json.loads(base64.b64decode(form["policy"]))["conditions"]:
+            match condition:
+                case ["starts-with", field, prefix]:
+                    allowed = form[field.removeprefix("$")].startswith(prefix)
+                case ["content-length-range", low, high]:
+                    allowed = low <= len(raw) <= high
+                case _:
+                    allowed = all(form[name] == value for name, value in condition.items() if name != "bucket")
+            if not allowed:
+                return False
+        return True
+
+
+class SigningStorage(S3Storage):
+    links = ()
+
+    def _post_form(self, *args):
+        link = super()._post_form(*args)
+        self.links += (link,)
+        return link
+
+
+class LiveRun(dev._FollowedRun):
+    def __init__(self, tmp_path, s3, harness, action):
+        super().__init__(
+            tmp_path, action=action, recipient=harness, runner_name=f"{harness}-cloud",
+            storage=SigningStorage(bucket="bucket", region="us-east-1", access_key_id=ACCESS_KEY,
+                                   secret_key=STORE_SECRET, endpoint=s3.url.removesuffix("/bucket")),
+            detail={"brief_text": TASK, "plan_text": "Example plan.", "instruction": "Example fix."})
+        self.brief = self.runner.launched[0].brief
+        s3.job_id, s3.attempt, s3.prefix, s3.harness = self.job.id, 1, self.prefix, harness
+
+    def new_worker(self, *, follow_in_background=True):
+        return super().new_worker(follow_in_background=follow_in_background)
+
+    def shell_block_after(self, heading):
+        return re.search(r"^ *```bash\n(.*?)^ *```$", self.brief[self.brief.index(heading):], re.M | re.S)[1]
+
+    def link(self, name):
+        return next(link for link in self.storage.links if link.key.endswith(name))
+
+    def hand_off(self):
+        header = dev._PLAN_HANDOFF.replace(b"claude-bot", f"{self.request.recipient}-bot".encode())
+        for name, body in (("handoff.md", header), ("manifest.json", b"{}")):
+            link = self.link(name)
+            assert collect.post_multipart(link.url, link.fields, link.key, body, 5)
+
+    def shown(self):
+        return [(item["kind"], item.get("text") or item["title"])
+                for item in map(json.loads, self.replay().splitlines())]
+
+    def assert_live(self, events):
+        assert dev._wait_until(lambda: self.events() == events, 5), (self.events(), events, self.logs)
+        assert (self.row()["finished_at"], self.states()) == (None, ("running", "launched"))
+
+
+class BriefShell:
+    def __init__(self, tmp_path, s3):
+        super().__init__(tmp_path, s3)
+        (tmp_path / "bin").mkdir()
+        (tmp_path / "bin" / "python3").symlink_to(sys.executable)
+        self.env = {"HOME": str(tmp_path), "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}",
+                    "ANTHROPIC_API_KEY": PROVIDER_KEY}
+        self.hook_env = self.env
+
+    def shell(self, script):
+        done = subprocess.run(["bash", "-c", script], cwd=self.cwd, env=self.env, capture_output=True, text=True,
+                              timeout=30)
+        assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
+
+
+class ClaudeCloud(BriefShell, Sandbox):
+    shown = [("assistant", "I'll read the app first."), ("tool_start", "Read"), ("tool_end", "Read"),
+             ("tool_start", "Edit"), ("tool_end", "Edit"), *[("tool_start", "command"), ("tool_end", "command")] * 2,
+             ("assistant", "Done; one test still fails.")]
+
+    def write_in_steps(self):
+        fixture = Path(__file__).parent / "fixtures" / "telemetry" / "claude_stream.jsonl"
+        lines = [{"type": "user", "message": {"role": "user", "content": PROMPT}},
+                 *(line for line in map(json.loads, fixture.read_text().splitlines())
+                   if line["type"] in ("assistant", "user"))]
+        for start, end in itertools.pairwise((0, 2, 6, 10, 11)):
+            self.write(*lines[start:end])
+            yield end - 1
+
+    def write_everywhere(self, text):
+        self.write(
+            {"type": "user", "message": {"role": "user", "content": PROMPT}}, said(f"Posting {text}"),
+            {"type": "assistant", "message": {"id": "msg_2", "content": [
+                tool_use("t1", "Bash", command=f"curl {text}", description=text),
+                tool_use("t2", "Edit", file_path="/w/a.py", old_string=ARGUMENT, new_string=ARGUMENT),
+                tool_use("t3", "Write", file_path="/w/b.py", content=ARGUMENT),
+                tool_use("t4", "TodoWrite", todos=[
+                    {"content": text, "activeForm": f"Posting {text}", "status": "in_progress"}])]}},
+            {"type": "user", "message": {"role": "user", "content": [tool_result("t1", f"Posted {text}")]}})
+        return 3
+
+
+# A real `cursor-agent -p` session, recorded and sanitized by https://github.com/sloprail/harness-mocks at commit
+# ca2f29fb817d89d3c0d6d34dc303c1b57da7fa65, cursor-mock/snapshots/runs/shell-exit-status/samples/20261001-185716
+# (MIT License, Copyright (c) 2026 harness-mocks contributors).
+# It has every transcript record, and every payload of a hook the collector installs, each in recorded order.
+# The recording does not time the transcript records. Its payloads first name the file at the first
+# afterShellExecution, so each call's record is put before its afterShellExecution. Blank lines divide the replay.
+CURSOR_SESSION_ID = "76b9be4d-4628-44a4-8b98-cf3e32ee7a75"
+CURSOR_ENVELOPE = {  # what the payloads below share
+    "conversation_id": CURSOR_SESSION_ID, "generation_id": CURSOR_SESSION_ID, "model": "default",
+    "session_id": CURSOR_SESSION_ID, "cursor_version": "2026.09.28-64d2043", "user_email": None}
+CURSOR_THOUGHT = {"model": "cursor-grok-4.5-high", "model_id": "grok-4.5", "model_params": [
+    {"id": "effort", "value": "high"}, {"id": "speed", "value": "default"}]}
+CURSOR_SESSION = r"""
+afterAgentThought {"generation_id":"5c74d5df-8c96-4889-9b16-ac27f803828e-0-93oj","text":"I will run four separate shell tool calls in order.\n\nI will run the commands sequentially rather than in parallel to respect the \"in order\" instruction.","duration_ms":5829,"transcript_path":null}
+preToolUse {"tool_name":"Shell","tool_input":{"command":"grep zzz /dev/null","cwd":"","timeout":30000},"tool_use_id":"a8246192-3e01-42d5-97cc-e5fd33b43772","cwd":"","transcript_path":null}
+transcript {"role":"user","message":{"content":[{"type":"text","text":"<timestamp/>\n<user_query>\nDo these as separate shell tool calls, one command per call, in order, whatever happens: 1) grep zzz /dev/null 2) sh -c 'echo SOME-OUTPUT; exit 1' 3) sh -c 'echo MORE-OUTPUT; echo ERR-OUTPUT >&2; exit 2' 4) echo FINE. Then reply only DONE.\n</user_query>"}]}}
+transcript {"role":"assistant","message":{"content":[{"type":"text","text":"Running the four commands as separate shell calls, in order."},{"type":"tool_use","name":"Shell","input":{"command":"grep zzz /dev/null","description":"grep zzz in /dev/null"}}]}}
+
+afterShellExecution {"command":"grep zzz /dev/null","output":"","duration":677.609,"sandbox":false}
+postToolUseFailure {"tool_name":"Shell","tool_input":{"command":"grep zzz /dev/null","cwd":"","timeout":30000},"error_message":"Command failed with exit code 1","failure_type":"error","duration":677.609,"tool_use_id":"a8246192-3e01-42d5-97cc-e5fd33b43772","is_interrupt":false,"cwd":""}
+afterAgentThought {"generation_id":"5c74d5df-8c96-4889-9b16-ac27f803828e-1-bynb","text":"The first command finished. Now executing the second.","duration_ms":1}
+preToolUse {"tool_name":"Shell","tool_input":{"command":"sh -c 'echo SOME-OUTPUT; exit 1'","cwd":"","timeout":30000},"tool_use_id":"eca9edb2-0c7b-4994-95de-b92adf815e86","cwd":""}
+transcript {"role":"assistant","message":{"content":[{"type":"tool_use","name":"Shell","input":{"command":"sh -c 'echo SOME-OUTPUT; exit 1'","description":"echo SOME-OUTPUT then exit 1"}}]}}
+
+afterShellExecution {"command":"sh -c 'echo SOME-OUTPUT; exit 1'","output":"SOME-OUTPUT\n","duration":88.307,"sandbox":false}
+postToolUseFailure {"tool_name":"Shell","tool_input":{"command":"sh -c 'echo SOME-OUTPUT; exit 1'","cwd":"","timeout":30000},"error_message":"SOME-OUTPUT","failure_type":"error","duration":88.307,"tool_use_id":"eca9edb2-0c7b-4994-95de-b92adf815e86","is_interrupt":false,"cwd":""}
+afterAgentThought {"generation_id":"5c74d5df-8c96-4889-9b16-ac27f803828e-2-6zss","text":"The second command finished. Now starting the third.","duration_ms":1}
+preToolUse {"tool_name":"Shell","tool_input":{"command":"sh -c 'echo MORE-OUTPUT; echo ERR-OUTPUT >&2; exit 2'","cwd":"","timeout":30000},"tool_use_id":"ccd84bcf-213c-4042-873f-c0be2228864d","cwd":""}
+transcript {"role":"assistant","message":{"content":[{"type":"tool_use","name":"Shell","input":{"command":"sh -c 'echo MORE-OUTPUT; echo ERR-OUTPUT >&2; exit 2'","description":"echo stdout/stderr then exit 2"}}]}}
+afterShellExecution {"command":"sh -c 'echo MORE-OUTPUT; echo ERR-OUTPUT >&2; exit 2'","output":"MORE-OUTPUT\nERR-OUTPUT\n","duration":86.278,"sandbox":false}
+postToolUseFailure {"tool_name":"Shell","tool_input":{"command":"sh -c 'echo MORE-OUTPUT; echo ERR-OUTPUT >&2; exit 2'","cwd":"","timeout":30000},"error_message":"MORE-OUTPUT\nERR-OUTPUT","failure_type":"error","duration":86.278,"tool_use_id":"ccd84bcf-213c-4042-873f-c0be2228864d","is_interrupt":false,"cwd":""}
+preToolUse {"tool_name":"Shell","tool_input":{"command":"echo FINE","cwd":"","timeout":30000},"tool_use_id":"1fd4556c-c919-4b18-bf62-e4e319b72e05","cwd":""}
+afterAgentThought {"generation_id":"5c74d5df-8c96-4889-9b16-ac27f803828e-3-7zd8","text":"Third command finished. Now executing the fourth.","duration_ms":1}
+transcript {"role":"assistant","message":{"content":[{"type":"tool_use","name":"Shell","input":{"command":"echo FINE","description":"echo FINE"}}]}}
+afterShellExecution {"command":"echo FINE","output":"FINE\n","duration":82.428,"sandbox":false}
+postToolUse {"tool_name":"Shell","tool_input":{"command":"echo FINE","cwd":"","timeout":30000},"tool_output":"{\"output\":\"FINE\\n\",\"exitCode\":0}","duration":82.428,"tool_use_id":"1fd4556c-c919-4b18-bf62-e4e319b72e05","cwd":""}
+afterAgentThought {"generation_id":"5c74d5df-8c96-4889-9b16-ac27f803828e-4-ajoe","text":"All four commands completed. Reply is DONE.","duration_ms":1}
+
+transcript {"role":"assistant","message":{"content":[{"type":"text","text":"DONE"}]}}
+transcript {"type":"turn_ended","status":"success"}
+"""
+
+
+class CursorCloud(BriefShell, CursorSandbox):
+    shown = [("assistant", "Running the four commands as separate shell calls, in order."),
+             ("tool_start", "command"), ("tool_end", "command"),
+             ("thinking", "The first command finished. Now executing the second."),
+             ("tool_start", "command"), ("tool_end", "command"),
+             ("thinking", "The second command finished. Now starting the third."),
+             ("tool_start", "command"), ("tool_end", "command"), ("tool_start", "command"),
+             ("thinking", "Third command finished. Now executing the fourth."), ("tool_end", "command"),
+             ("thinking", "All four commands completed. Reply is DONE."), ("assistant", "DONE")]
+    prompt = {"role": "user", "message": {"content": [{"type": "text", "text": PROMPT}]}}
+
+    def write_in_steps(self):
+        session = f"{CURSOR_SESSION_ID}/{CURSOR_SESSION_ID}"
+        shared = CURSOR_ENVELOPE | {
+            "workspace_roots": [str(self.cwd)], "transcript_path": str(self.sessions / f"{session}.jsonl")}
+        for events, step in zip((2, 5, 13, 14), CURSOR_SESSION.split("\n\n"), strict=True):
+            for source, record in (line.split(" ", 1) for line in step.strip().splitlines()):
+                if source == "transcript":
+                    self.write(json.loads(record), session=session)
+                elif self.hooks.exists():  # Cursor runs no hook before Step 1 installs it.
+                    own = CURSOR_THOUGHT if source == "afterAgentThought" else {}
+                    self.fire(source, **shared | {"hook_event_name": source} | own | json.loads(record))
+            yield events
+
+    def write_everywhere(self, text):
+        self.write(self.prompt, wrote(f"Posting {text}"))
+        for ident, name, args in (
+            ("c1", "Shell", {"command": f"curl {text}"}),
+            ("c2", "Edit", {"file_path": "/w/a.py", "old_string": ARGUMENT, "new_string": ARGUMENT}),
+            ("c3", "Write", {"file_path": "/w/b.py", "content": ARGUMENT}),
+            ("c4", "TodoWrite", {"todos": [{"id": "1", "content": f"Posting {text}", "status": "in_progress"}]}),
+        ):
+            call = {"tool_use_id": ident, "tool_name": name, "tool_input": args}
+            self.fire("preToolUse", **call)
+            self.fire("postToolUse", **call, tool_output=json.dumps({"exitCode": 0, "stdout": f"Posted {text}"}))
+        self.fire("afterAgentResponse", text=f"Then {text}")
+        return 10
+
+
+@pytest.fixture
+def cloud_job(tmp_path):
+    with contextlib.ExitStack() as stack:
+        s3 = stack.enter_context(PolicyS3())
+        threading.Thread(target=s3.serve_forever, daemon=True).start()
+        stack.callback(s3.shutdown)
+
+        def launch(harness, action="plan"):
+            run = LiveRun(tmp_path, s3, harness, action)
+            stack.callback(run.worker.close)
+            (tmp_path / "sandbox").mkdir()
+            box = {"claude": ClaudeCloud, "cursor": CursorCloud}[harness](tmp_path / "sandbox", s3)
+            stack.callback(box.shell, run.shell_block_after("Stop the telemetry collector"))
+            return run, box, s3
+
+        yield launch
+
+
+@pytest.mark.parametrize("action", ["plan", "build", "fix"])
+@pytest.mark.parametrize("harness", ["claude", "cursor"])
+def test_cloud_dev_job_streams_live_end_to_end(cloud_job, harness, action):
+    run, box, s3 = cloud_job(harness, action)
+    order = [run.brief.index(text) for text in (
+        "## Step 1: start the telemetry collector", TASK, "Stop the telemetry collector", "Upload each file")]
+    assert order == sorted(order)
+    assert re.search(r"^(## |\d+\. )", run.brief, re.M).start() == order[0]
+    assert STORE_SECRET not in run.brief
+
+    session = box.write_in_steps()
+    before_start = next(session)
+    box.shell(run.shell_block_after("## Step 1: "))
+    for events in itertools.chain([before_start], itertools.islice(session, 2)):
+        run.assert_live(events)
+        assert run.shown() == box.shown[:events]
+    live = s3.batches()
+    assert (live[0].header.first_seq, len(live) >= 2) == (1, True)
+    assert not any(item.header.final for item in live)
+
+    events = next(session)
+    box.shell(run.shell_block_after("Stop the telemetry collector"))
+    batches = s3.batches()
+    assert [item.header.final for item in batches] == [False] * (len(batches) - 1) + [True]
+    assert s3.seqs() == list(range(1, events + 1))
+    run.assert_live(events)
+    assert run.shown() == box.shown
+
+    if action == "plan":
+        run.hand_off()
+        assert [form["key"].rpartition("/")[2] for form, _ in s3.posts[-3:]] == [
+            batches[-1].key.rpartition("/")[2], "handoff.md", "manifest.json"]
+        run.assert_collected()
+        row = run.row()
+        assert (row["events"], row["exit_code"], row["finished_at"] is None) == (events, 0, False)
+
+
+@pytest.mark.parametrize("harness", ["claude", "cursor"])
+def test_cloud_dev_job_end_to_end_safety(cloud_job, harness):
+    run, box, s3 = cloud_job(harness)
+    form = run.link("telemetry/a1/")
+    other_job = run.prefix_for("0" * 32)
+    signed = [ACCESS_KEY, *(value for link in run.storage.links for value in (
+        link.url, *(link.fields[name] for name in ("policy", "x-amz-signature", "x-amz-credential"))))]
+    box.shell(run.shell_block_after("## Step 1: "))
+    events = box.write_everywhere(" ".join([PROVIDER_KEY, *signed]))
+    run.assert_live(events)
+    row = run.row()
+    assert (row["tokens_unknown"], row["cost_usd"]) == (1, None)
+    assert row["current_task"].startswith("Posting [redacted")
+
+    if harness == "claude":
+        counted = said("Counted", "msg_3")
+        counted["message"]["usage"] = USAGE
+        box.write(counted)
+        events += 1
+        run.assert_live(events)
+        row = run.row()
+        tokens = {name: row[name] for name in ("tokens_in", "tokens_cached", "tokens_out")}
+        assert tokens == {"tokens_in": 23, "tokens_cached": 11, "tokens_out": 13}
+        assert (row["tokens_unknown"], row["cost_usd"], row["cost_estimated"]) == (
+            0, pricing.estimate_cost_usd("claude", **tokens), 1)
+
+    def forge(prefix, seq, **header):
+        key = cloud.batch_key(prefix, seq, seq)
+        rows = [dict(v=1, job_id=run.job.id, attempt=1, harness=harness, source="transcript", batch=1, first_seq=seq,
+                     last_seq=seq, final=False) | header, {"seq": seq, "event": said("forged")}]
+        s3.objects[key] = "".join(json.dumps(line) + "\n" for line in rows).encode()
+        return key
+
+    assert not collect.post_multipart(form.url, form.fields, cloud.batch_key(other_job, 1, 1), b"{}", 5)
+    assert not collect.post_multipart(
+        form.url, form.fields, cloud.batch_key(run.prefix, 101, 101), b"x" * (cloud.BATCH_MAX_BYTES + 1), 5)
+    huge = cloud.batch_key(run.prefix, 101, 101)
+    s3.objects[huge] = b"x" * (cloud.BATCH_MAX_BYTES + 1)
+    refused = {huge: "batch_too_large", forge(run.prefix, 102, job_id="0" * 32): "job_id_mismatch",
+               forge(run.prefix, 103, attempt=2): "attempt_mismatch"}
+    unread = [forge(run.prefix.replace("/a1/", "/a2/"), events + 1, attempt=2),
+              forge(other_job, events + 1, job_id="0" * 32)]
+    lines = [f"cloud telemetry for {run.job.id}: {key} refused: {reason}" for key, reason in refused.items()]
+    assert dev._wait_until(lambda: set(lines) <= set(run.logs), 5), run.logs
+    run.assert_still_running()
+    run.assert_live(events)
+
+    box.shell(run.shell_block_after("Stop the telemetry collector"))
+    run.hand_off()
+    run.assert_collected()
+    row = run.row()
+    assert (row["events"], row["exit_code"]) == (events, 0)
+    assert [run.logs.count(line) for line in lines] == [1] * 3
+    assert [s3.gets.count(key) for key in (*refused, *unread)] == [1, 1, 1, 0, 0]
+    assert list(s3.objects) == [unread[1]]
+
+    (raw,) = run.queue.path.parent.glob("telemetry-*/*/events.jsonl*")
+    (stream,) = run.queue.path.parent.glob("telemetry-*/*/stream.jsonl*")
+    assert (raw.stat().st_mode & 0o777, raw.parent.stat().st_mode & 0o777) == (0o600, 0o700)
+    assert "Posted [redacted" in stream.read_text()
+    uploaded = b"".join(body for sent_form, body in s3.posts if sent_form["key"].startswith(run.prefix)).decode()
+    unpublished = [PROVIDER_KEY, STORE_SECRET, PROMPT, ARGUMENT]
+    for place, text in {"row": json.dumps(row), "stream": stream.read_text(), "raw": raw.read_text(),
+                        "logs": "\n".join(run.logs)}.items():
+        assert [value for value in (*unpublished, *signed, "forged") if value in text] == [], place
+    assert [value for value in (*unpublished, form.url, *form.fields.values()) if value in uploaded] == []
