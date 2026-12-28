@@ -39,6 +39,7 @@ from lib.feeder.gates import (
     gate_lines,
     github_intake_label,
     intake_trusted,
+    ours_among_several,
     plan_mode_for,
 )
 from lib.feeder.store import (
@@ -190,7 +191,9 @@ Log = Callable[[str], None]
 class GitHubIntake(Protocol):
     """GitHub reads and writes the feeder needs. Tests pass a fake."""
 
-    def github_intake(self, repo: str, label: str) -> Sequence[IntakeIssue]: ...
+    def github_intake(
+        self, repo: str, label: str, takes: Callable[[IntakeIssue], bool] | None = None
+    ) -> Sequence[IntakeIssue]: ...
 
     def branch_sha(self, repo: str, branch: str) -> str | None: ...
 
@@ -495,6 +498,7 @@ class Feeder:
         self.fan_out = fan_out
         self.log = log or (lambda line: None)
         self._base_notes: set[tuple[str, int, str, str, str]] = set()
+        self._assignee_notes: set[tuple[str, str, tuple[str, ...]]] = set()
         self.ledger: LockLedger | None = None
         with self.queue.connect() as connection:
             ensure_tables(connection)
@@ -1002,6 +1006,29 @@ class Feeder:
         with self.queue.connect() as connection:
             return _merged_issues(connection, repo, unnoted=unnoted)
 
+    def _linear_intake(self, project: Project, state: str) -> Sequence[IntakeIssue]:
+        """Issues of the Linear projects this Factory may take tickets from."""
+        assert self.linear is not None and project.intake is not None
+        projects = frozenset(
+            item for item in project.linear_project_ids if project.linear_takers(item) != frozenset()
+        )
+        if not projects:
+            return ()
+        return self.linear.linear_intake(projects, state, project.intake.linear_assignees)
+
+    def _takes(self, project: Project, issue: IntakeIssue, started: Collection[tuple[str, str]]) -> bool:
+        if assignee_allowed(project, issue):
+            return True
+        key = (issue.repo.lower(), issue.key)
+        note = (*key, issue.assignees)
+        if key not in started and ours_among_several(project, issue) and note not in self._assignee_notes:
+            self._assignee_notes.add(note)
+            self.log(
+                f"feeder: {issue.repo}#{issue.key} skipped: it has {len(issue.assignees)} assignees;"
+                " leave one, so one Factory takes it"
+            )
+        return False
+
     def _candidates(
         self, contexts: Sequence[tuple[Project, FactoryContext]]
     ) -> tuple[list[_Candidate], set[str], int]:
@@ -1016,7 +1043,10 @@ class Feeder:
             if not project.linear_project_ids
             and (label := github_intake_label(project, context.config.tickets)) is not None
         }
-        reads = [(contexts[index][0].repo, label) for index, label in labels.items()]
+        reads = [
+            (contexts[index][0].repo, label, partial(assignee_allowed, contexts[index][0]))
+            for index, label in labels.items()
+        ]
         github = dict(zip(labels, self.fan_out(reads, lambda read: self.github.github_intake(*read))))
         for index, (project, context) in enumerate(contexts):
             intake = project.intake
@@ -1026,9 +1056,7 @@ class Feeder:
                 if self.linear is None or intake.linear_state is None:
                     continue
                 try:
-                    issues = self.linear.linear_intake(
-                        project.linear_project_ids, intake.linear_state, intake.linear_assignees
-                    )
+                    issues = self._linear_intake(project, intake.linear_state)
                 except Exception as exc:
                     issues = exc
             elif index in github:
@@ -1044,6 +1072,8 @@ class Feeder:
             local = [active for active in rows if active.repo.lower() == project.repo.lower()]
             for issue in issues:
                 if issue.repo.lower() != project.repo.lower() or not _KEY.fullmatch(issue.key):
+                    continue
+                if not self._takes(project, issue, started):
                     continue
                 row = None
                 if issue.tracker == "github" and is_main_fix(issue.labels):
@@ -1065,8 +1095,6 @@ class Feeder:
                 if fate != "feed":
                     continue
                 if (issue.repo.lower(), issue.key) in started:
-                    continue
-                if not assignee_allowed(project, issue):
                     continue
                 if issue.applied_by is None:
                     self.log(f"feeder: {issue.repo}#{issue.key} skipped: no applied_by")
@@ -1129,15 +1157,13 @@ class Feeder:
                 if project.linear_project_ids:
                     assert self.linear is not None and intake.natural_linear_state is not None
                     signal_name = intake.natural_linear_state
-                    issues = self.linear.linear_intake(
-                        project.linear_project_ids,
-                        intake.natural_linear_state,
-                        intake.linear_assignees,
-                    )
+                    issues = self._linear_intake(project, intake.natural_linear_state)
                 else:
                     assert intake.natural_label is not None
                     signal_name = intake.natural_label
-                    issues = self.github.github_intake(project.repo, intake.natural_label)
+                    issues = self.github.github_intake(
+                        project.repo, intake.natural_label, partial(assignee_allowed, project)
+                    )
             except Exception as exc:
                 errors += 1
                 self.log(
@@ -1155,7 +1181,7 @@ class Feeder:
                     continue
                 if (issue.repo.lower(), issue.key) in started:
                     continue
-                if not assignee_allowed(project, issue):
+                if not self._takes(project, issue, started):
                     continue
                 if issue.applied_by is None:
                     self.log(f"feeder: {issue.repo}#{issue.key} natural intake skipped: no applied_by")

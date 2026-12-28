@@ -35,6 +35,26 @@ would use, and logs one `warning:` line when it can. It never opens the file and
 stops no job. The [profile check tests](../tests/test_approver_profile_check.py)
 cover each case.
 
+## Choose whose tickets a Factory takes
+
+On a `shared_repo: true` project the feeder and discovery take only tickets
+assigned to the people named in `orch.yml`. `intake.linear_assignees` must list
+Linear user ids for every Linear project, and a repo with GitHub issue intake must
+list logins in `intake.github_assignees`; `orch check-config` refuses the file
+otherwise. An unassigned ticket is taken by nobody. A GitHub issue with several
+assignees is taken by nobody either, even when all of them are listed, because every
+Factory must reach the same answer from the issue alone. The poll log says once to
+leave one assignee. An issue the Factory files itself needs an assignee too.
+
+Linear is asked only for matching tickets, in one search for all projects, so other
+people's tickets cost no issue read. The Linear webhook queue does not
+record who a ticket is assigned to, so an event on someone else's ticket still costs
+one read.
+Without `shared_repo`, both settings are optional filters on the feeder alone. The
+[intake](../tests/test_intake_assignees.py) and
+[discovery](../tests/test_assignee_discovery.py) tests cover each case and count
+the requests.
+
 ## Compare a draft with a QA brief
 
 Run `orch check-ticket --repo owner/name --draft draft.md --existing-brief brief.md`

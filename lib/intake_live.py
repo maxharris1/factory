@@ -13,9 +13,9 @@ Reads:
   stacked-branch hold (#205), a branch's commits past its base, the first 100
   commits of every open PR whose head is in the repo, and all of one PR's commits;
 * github_intake: open issues carrying the label (`issues?labels=`), and for
-  each, who applied the label: the actor of the latest `labeled` event for
-  that label (`issues/<n>/events`). That lookup is cached on the issue's
-  updated_at, which GitHub bumps on every label change;
+  each the caller takes, who applied the label: the actor of the latest
+  `labeled` event for that label (`issues/<n>/events`). That lookup is cached
+  on the issue's updated_at, which GitHub bumps on every label change;
 * linear_intake: issues in any of a repo's projects and in the workflow
   state (assigned to a listed user, for a project with linear_assignees),
   every page of them, and for each, who moved it there: the actor of the
@@ -50,6 +50,7 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, TypeVar
 from urllib.parse import quote
@@ -189,6 +190,15 @@ def _text(value: object) -> str:
     return value if isinstance(value, str) else ""
 
 
+def assignee_logins(item: Mapping[str, Any]) -> tuple[str, ...] | None:
+    """A GitHub issue's assignees; None when the answer does not list them.
+    An assignee without a readable login still counts, as ""."""
+    listed = item.get("assignees")
+    if not isinstance(listed, list):
+        return None
+    return tuple(_text(entry.get("login")) if isinstance(entry, dict) else "" for entry in listed)
+
+
 def _issue_items(pages: Sequence[object]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for page in pages:
@@ -250,7 +260,10 @@ class GitHubIntakeClient(GitHubReviewActions):
         ] = {}
         self._compare_pages: dict[tuple[str, str, str, int], tuple[float, int, tuple[str, ...]]] = {}
 
-    def github_intake(self, repo: str, label: str) -> list[IntakeIssue]:
+    def github_intake(
+        self, repo: str, label: str, takes: Callable[[IntakeIssue], bool] | None = None
+    ) -> list[IntakeIssue]:
+        """An issue `takes` refuses keeps applied_by None: its events are not read."""
         path = _repo_path(repo)
         found: list[IntakeIssue] = []
         endpoint = f"{path}/issues?state=open&labels={quote(label, safe='')}&per_page=100"
@@ -270,21 +283,22 @@ class GitHubIntakeClient(GitHubReviewActions):
                 )
                 if label not in labels:
                     continue
-                found.append(
-                    IntakeIssue(
-                        repo=repo,
-                        tracker="github",
-                        key=str(number),
-                        title=_text(item.get("title")),
-                        body=_text(item.get("body")),
-                        labels=labels,
-                        created_at=_epoch(item.get("created_at")),
-                        applied_by=self._applied_by(
-                            repo, number, label, _text(item.get("updated_at"))
-                        ),
-                        url=_text(item.get("html_url")) or None,
-                    )
+                issue = IntakeIssue(
+                    repo=repo,
+                    tracker="github",
+                    key=str(number),
+                    title=_text(item.get("title")),
+                    body=_text(item.get("body")),
+                    labels=labels,
+                    created_at=_epoch(item.get("created_at")),
+                    applied_by=None,
+                    url=_text(item.get("html_url")) or None,
+                    assignees=assignee_logins(item) or (),
                 )
+                if takes is None or takes(issue):
+                    applied_by = self._applied_by(repo, number, label, _text(item.get("updated_at")))
+                    issue = replace(issue, applied_by=applied_by)
+                found.append(issue)
         return found
 
     def closed_issues_since(self, repo: str, since: float) -> tuple[IssueRecord, ...]:

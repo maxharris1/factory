@@ -15,6 +15,25 @@ projects:
     # machines.yml does not list; a disabled device is a warning. Placement
     # honours it once the placement part of #1082 lands.
     # devices: [pc]
+    # shared_repo: true when other people's Factories work in this repo too.
+    # This one then acts only on tickets it owns (docs/architecture/ownership.md)
+    # and needs factory_owner below. It cannot be combined with driver_inbox.
+    # shared_repo: true
+    # Whose tickets this Factory takes. A shared repo requires it: Linear user
+    # ids for every linear_project_id, or, for a repo whose tickets are GitHub
+    # issues and that has `intake`, github_assignees. Elsewhere both are
+    # optional: a project not named takes tickets assigned to anyone or no one.
+    # A GitHub issue is taken only with exactly one assignee; with two or more
+    # no Factory takes it until one is left (the poll log names the issue).
+    # intake:
+    #   linear_state: Todo
+    #   linear_assignees:
+    #     <linear project id>: [<Linear user id>]
+    # intake:
+    #   label: factory:ready
+    #   github_assignees: [alice]     # GitHub logins, any letter case
+# Who this Factory belongs to: marks its pull requests in shared repos.
+# factory_owner: alice
 # Optional read-only dashboard push (README "Dashboard"); omit `dashboard`
 # to push nothing. `orch poll` pushes status.json and index.html to the
 # pc-wsl-bots node as cursor-bot after every poll cycle (add every_minutes: N
