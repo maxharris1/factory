@@ -14,6 +14,7 @@ from lib.followups import followup_parent
 from lib.orch_yml import Intake, Project
 from tests.test_dispatcher import setup
 from tests.test_followup_findings import FOLLOWUP_A, FOLLOWUP_C, LATER_ID, VERDICT_ID, FollowupActions, verdict_ticket
+from tests.test_hooks import FakeBot
 
 REPO = "owner/repo"
 TRUSTED = "grok-login"
@@ -222,19 +223,37 @@ def test_a_pending_row_from_before_the_source_column_gets_its_source_and_depths(
     assert tuple(flow.row()) == (SOURCE, 1, 0, "commented")
 
 
-def test_a_failed_ancestor_read_files_nothing_until_it_succeeds(tmp_path: Path) -> None:
+def test_a_failed_ancestor_read_holds_the_filing_and_the_done_wake_until_it_succeeds(tmp_path: Path) -> None:
     flow = Flow(tmp_path, bodies={SOURCE: follows(ORIGINAL)})
     ticket = flow.ticket()
     flow.record(ticket)
+    flow.dispatcher.followups.hold_done_wake(ticket, ticket.comments[0], {"outcome": "merged"})
     flow.actions.read_error = RuntimeError("transient issue API failure")
+    bot = FakeBot(flow.queue, "grok")
 
     flow.dispatcher.followups.park(ticket)
     assert tuple(flow.row()) == (SOURCE, None, None, "pending")
     assert flow.actions.creates == 0
+    assert bot.drain() == []
 
     flow.dispatcher.followups.park(ticket)
     assert tuple(flow.row()) == (SOURCE, 1, 0, "commented")
     assert flow.actions.creates == 1
+    assert [job.request.action for job in bot.drain()] == ["done"]
+
+
+def test_an_unset_limit_files_and_wakes_when_issue_reads_fail(tmp_path: Path) -> None:
+    flow = Flow(tmp_path, limit=None)
+    ticket = flow.ticket()
+    flow.record(ticket)
+    flow.dispatcher.followups.hold_done_wake(ticket, ticket.comments[0], {"outcome": "merged"})
+    flow.actions.read_error = RuntimeError("issue API is down")
+
+    flow.dispatcher.followups.park(ticket)
+
+    assert tuple(flow.row()) == (SOURCE, None, None, "commented")
+    assert flow.actions.creates == 1
+    assert [job.request.action for job in FakeBot(flow.queue, "grok").drain()] == ["done"]
 
 
 @pytest.mark.parametrize(
