@@ -146,6 +146,7 @@ from lib.qa_proof_placement import (
     qualify_capabilities,
 )
 from lib.queue import (
+    CHECK_DEFERRED_EVENTS,
     CHECK_FAILED_EVENTS,
     CHECK_PASSED_EVENTS,
     CHECK_UNAVAILABLE_EVENTS,
@@ -2546,9 +2547,9 @@ class JobsMixin:
     def _head_checks_unmet(self, ticket: TrackedTicket, comment_id: str) -> bool:
         """A ready settles no job (#503, #1463) once any of its head checks
         failed, or while a check factory.md plans for this PR never passed.
-        An unavailable check counts as met here: T2 holds that ready until a
-        later try decides (#1464). Keyed on the comment, not the job, so a
-        T6 retry cannot settle with it."""
+        An unavailable check, or one left to CI, counts as met here: T2 holds
+        that ready until a later try or CI decides (#1464). Keyed on the
+        comment, not the job, so a T6 retry cannot settle with it."""
         prefix = f"handoff {comment_id}:"
         with self._connect() as connection:
             events = {
@@ -2556,19 +2557,20 @@ class JobsMixin:
                 for row in connection.execute(
                     """
                     SELECT DISTINCT event FROM job_events
-                    WHERE repo = ? AND ticket_id = ? AND event IN (?, ?, ?, ?, ?, ?)
+                    WHERE repo = ? AND ticket_id = ? AND event IN (?, ?, ?, ?, ?, ?, ?)
                       AND substr(detail, 1, ?) = ?
                     """,
                     (
                         ticket.repo.lower(), ticket.ticket_id, *CHECK_FAILED_EVENTS,
-                        *CHECK_PASSED_EVENTS, *CHECK_UNAVAILABLE_EVENTS, len(prefix), prefix,
+                        *CHECK_PASSED_EVENTS, *CHECK_UNAVAILABLE_EVENTS, *CHECK_DEFERRED_EVENTS,
+                        len(prefix), prefix,
                     ),
                 )
             }
         if events.intersection(CHECK_FAILED_EVENTS):
             return True
         return any(
-            check.passed_event not in events and check.unavailable_event not in events
+            events.isdisjoint((check.passed_event, check.unavailable_event, check.deferred_event))
             for check in planned(ticket.factory, ticket.pr_base)
         )
 
