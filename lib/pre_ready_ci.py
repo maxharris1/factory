@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from fnmatch import fnmatchcase
+from typing import Literal
 
-from lib.dispatch.types import required_ci_proven
-from lib.github_actions import GitHubReviewActions, PullHead
+from lib.dispatch.constants import UPDATE_CI_WAIT_SECONDS
+from lib.dispatch.types import (
+    ACTIONS_READ_MISSING,
+    CheckRow,
+    CIResult,
+    ci_settled,
+    required_ci_proven,
+)
+from lib.github_actions import WORKFLOW_RUNS_UNREAD, GitHubReviewActions, PullHead
 from lib.handoff_check import GH_TIMEOUT_SECONDS, Read, ReadyAt
 from lib.hold import held_paths
 from lib.pre_ready import HeadCheck
+
+DeferredCI = Literal["green", "pending", "failed", "fallback"]
 
 
 def left_to_run(
@@ -77,3 +88,59 @@ def _open_at(pull: Mapping[str, object], ready: ReadyAt) -> PullHead | None:
     if not isinstance(branch, str) or not isinstance(name, str):
         return None
     return PullHead(branch, name)
+
+
+def deferred_ci_state(
+    ci: CIResult | None,
+    required: tuple[str, ...] = (),
+    *,
+    waited: float | None = None,
+    wait_limit: float = UPDATE_CI_WAIT_SECONDS,
+) -> DeferredCI:
+    """What CI says about the head `ci` was read at, for a check left to CI.
+
+    `ci` is a `settle=True` read. `green` needs a success in a finished run of
+    this PR. `fallback` means CI cannot decide, so the check must run. `waited`
+    is how long CI has had to report; with None, missing CI is a fallback.
+    """
+    if ci is None or _unread(ci) or ci.status == "not-run":
+        return "fallback"
+    if ci.status == "failure":
+        return "fallback" if _only_cancelled(ci) else "failed"
+    ci = ci_settled(ci, ci.unsettled)
+    own = [row for row in ci.gate_checks if row.own_run]
+    groups = [[row for row in own if fnmatchcase(row.name, glob)] for glob in required or ("*",)]
+    if not ci.reported or not all(groups):
+        return "pending" if waited is not None and waited < wait_limit else "fallback"
+    if ci.wait_code == "ci-stuck":
+        return "fallback"
+    if any(row.conclusion is None for rows in groups for row in rows):
+        return "pending"
+    if required_ci_proven(ci, required) if required else _own_success(ci, own):
+        return "green"
+    return "pending" if all(_can_still_pass(rows, required) for rows in groups) else "fallback"
+
+
+def _unread(ci: CIResult) -> bool:
+    return (
+        not ci.observation_complete
+        or ci.workflow_runs_error is not None
+        or ACTIONS_READ_MISSING in ci.unsettled
+        or WORKFLOW_RUNS_UNREAD in ci.unsettled
+    )
+
+
+def _only_cancelled(ci: CIResult) -> bool:
+    cancelled = sorted(row.name for row in ci.gate_checks if row.conclusion == "cancelled")
+    return bool(cancelled) and cancelled == sorted(check.name for check in ci.failed)
+
+
+def _own_success(ci: CIResult, own: list[CheckRow]) -> bool:
+    return ci.status == "success" and any(
+        row.conclusion == "success" and row.run_status == "completed" for row in own
+    )
+
+
+def _can_still_pass(ended: list[CheckRow], required: tuple[str, ...]) -> bool:
+    enough = all if required else any
+    return enough(row.conclusion == "success" for row in ended)

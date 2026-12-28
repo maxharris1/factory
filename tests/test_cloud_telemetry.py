@@ -114,6 +114,7 @@ def test_parse_batch_refusals():
     dict(v=True), dict(v=2), dict(attempt=2.0), dict(batch=False), dict(batch=0),
     dict(first_seq=True), dict(last_seq=-1), dict(final=0), dict(model=""), dict(model="x" * 129),
     dict(dropped=True), dict(dropped=-1), dict(harness=[]), dict(source={}), dict(source="unknown"),
+    dict(turns=True), dict(turns=-1), dict(turns=1.5), dict(turns=1_000_001), dict(turns=None),
 ])
 def test_invalid_header_types_and_bounds(changes):
     assert isinstance(parse(batch(**changes)), cloud.BatchRefusal)
@@ -277,6 +278,12 @@ class Sandbox:
         os.utime(path, (self.clock, self.clock))
         return path
 
+    def child(self, task, call, *records):
+        folder = self.sessions / "one" / "subagents"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"agent-{task}.meta.json").write_text(json.dumps({"toolUseId": call}))
+        return self.write(*records, session=f"one/subagents/agent-{task}")
+
     def command(self, name, **env):
         clean = {key: value for key, value in os.environ.items() if key != "ORCH_TELEMETRY"}
         done = subprocess.run([sys.executable, "-I", collect.__file__, name, "--config", str(self.config)],
@@ -361,6 +368,9 @@ def tool_result(ident, content, **more):
 
 
 def test_collector_claude_normalization(sandbox, s3):
+    for duration in (True, -1, 1.5, "515"):
+        assert "thinking_duration_ms" not in collect.normalize_claude_record(
+            said("hello") | {"thinkingDurationMs": duration}, str)
     todos = [{"content": "Ship", "activeForm": "Shipping", "status": "in_progress", "id": "private"}]
     long_output = "h" * 9000 + "private" + "t" * 20000 + "\n2 passed in 1s"
     private = [
@@ -489,7 +499,8 @@ def test_collector_claude_subagents_and_task_notifications(sandbox, s3):
     two.with_suffix(".meta.json").write_text(json.dumps({"toolUseId": "t2"}))
     collector = sandbox.collector()
     assert collector.pump()
-    assert uploaded() == [*before, *normalized(second, parent_tool_use_id="t2")]
+    echo = {"type": "user", "message": {"role": "user", "content": []}, "parent_tool_use_id": "t2"}
+    assert uploaded() == [*before, echo, *normalized(second, parent_tool_use_id="t2")]
     assert collector.state.dropped == 0
     assert not any(b"private" in raw for _, raw in s3.posts)
     models = [item.header.model for item in s3.batches()]
@@ -503,6 +514,99 @@ def test_collector_claude_subagents_and_task_notifications(sandbox, s3):
     assert (summary.tokens_in, summary.tokens_out) == (4 * (5 + 7 + 11), 4 * 13)
 
 
+def timed(second, record):
+    return record | {"timestamp": f"2026-12-27T12:00:{second:02d}.000Z"}
+
+
+def test_collector_claude_merges_session_files_by_record_time(sandbox, s3):
+    def line(n):
+        return timed(n, said(str(n))) | {"padding": "x" * 500}
+
+    sandbox.write(said("main"), line(1), line(5), timed(2, said("late")), said("bad") | {"timestamp": "?"})
+    sandbox.child("a1", "t1", said("child"), line(2), line(3), line(4), line(5), line(6))
+    sandbox.child("a2", "t2", timed(3, said("tie")))
+    s3.lose_reply = 1
+    assert not sandbox.collector(max_bytes=1630).pump()
+    assert sandbox.collector(max_bytes=1630).pump()
+    assert s3.posts[0] == s3.posts[1]
+    batches = s3.batches()[1:]
+    expected = ["main", "child", "1", "2", "3", "tie", "4", "5", "late", "bad", "5", "6"]
+    assert texts(batches) == expected
+    assert [event.seq for item in batches for event in item.events] == list(range(1, len(expected) + 1))
+    assert not any(item.header.final for item in batches)
+    assert len(batches) > 1 and all(len(raw) <= 1630 for _, raw in s3.posts)
+    sandbox.write(timed(3, said("behind")))
+    sandbox.child("a1", "t1", timed(2, said("later")))
+    assert sandbox.collector().pump(final=True)
+    assert texts(s3.batches()[-1:]) == ["behind", "later"]
+    assert s3.batches()[-1].header.final
+
+
+@pytest.mark.parametrize("counters", [False, True])
+def test_collector_claude_ends_subagents_from_their_final_reply(host, sandbox, s3, counters):
+    def reply(n, ident, text):
+        record = said(text, ident)
+        record["message"].update(stop_reason="end_turn", usage=USAGE)
+        return timed(n, record)
+
+    launch = timed(1, {"type": "assistant", "thinkingDurationMs": 515, "message": {
+        "id": "launch", "content": [{"type": "thinking", "thinking": "working"},
+                                    tool_use("t1", "Agent", run_in_background=True),
+                                    tool_use("t2", "Task", run_in_background=False)]}})
+    sandbox.write(launch, timed(5, notification(("task-id", "a1"), ("status", "completed"))))
+    sandbox.child("a1", "t1", reply(3, "bg", "visible"))
+    sandbox.child("a2", "t2", reply(2, "fg", "private one"), reply(4, "fg", "private two"))
+    assert sandbox.collector(counters_only=counters, max_bytes=1630).pump()
+    sandbox.write(timed(6, notification(("task-id", "a2"), ("status", "completed"))),
+                  timed(7, notification(("task-id", "other"), ("status", "stopped"))))
+    sandbox.child("a2", "t2", reply(8, "fg", "private three"))
+    assert sandbox.collector(counters_only=counters).pump()
+
+    events = sent(s3.batches())
+    thinking, first, background, ended, second, foreground_end, stopped, third = events
+    assert thinking["thinking_duration_ms"] == 515
+    assert background["message"]["content"] == [{"type": "text", "text": "" if counters else "visible"}]
+    assert first == second == third == {"type": "assistant", "parent_tool_use_id": "t2",
+                                       "message": {"id": "fg", "content": [], "usage": USAGE}}
+    assert ended == {"type": "system", "subtype": "task_notification", "task_id": "a1",
+                     "tool_use_id": "t1", "status": "completed"}
+    assert foreground_end == ended | {"task_id": "a2", "tool_use_id": "t2"}
+    assert (stopped["task_id"], stopped["status"]) == ("other", "stopped")
+    for _, raw in s3.posts:
+        assert b"private" not in raw
+        if counters:
+            assert b"working" not in raw and b"visible" not in raw
+
+    storage = MemoryStorage()
+    storage.objects = {form["key"]: raw for form, raw in s3.posts}
+    assert host.started(storage).finish(0)
+    assert [r["duration_ms"] for r in host.records() if r["kind"] == "thinking"] == [515]
+    assert [agent["status"] for agent in json.loads(host.row()["subagents"])] == ["finished", "finished"]
+    assert host.row()["tokens_out"] == 2 * USAGE["output_tokens"]
+
+
+@pytest.mark.parametrize(("name", "options", "background"), [
+    ("Agent", {}, True),
+    ("Task", {}, False),
+    ("Agent", {"run_in_background": False}, False),
+    ("Task", {"run_in_background": True}, True),
+    ("Agent", {"run_in_background": "false"}, True),
+    ("Task", {"run_in_background": "true"}, False),
+])
+def test_collector_claude_subagent_reply_visibility(sandbox, s3, name, options, background):
+    launch = tool_use("t1", name, **options)
+    sandbox.write(timed(1, {"type": "assistant", "message": {"content": [launch]}}))
+    content = [{"type": "thinking", "thinking": "checking"}, {"type": "text", "text": "done"}]
+    reply = {"id": "reply", "stop_reason": "end_turn", "usage": USAGE, "content": content}
+    sandbox.child("a1", "t1", timed(2, {"type": "assistant", "message": reply, "thinkingDurationMs": 420}))
+    assert sandbox.collector().pump(final=True)
+
+    _, uploaded, ended = sent(s3.batches())
+    assert uploaded["message"]["content"] == (content if background else [])
+    assert uploaded.get("thinking_duration_ms") == (420 if background else None)
+    assert ended["subtype"] == "task_notification"
+
+
 def test_collector_claude_final_flush_ends_with_a_subagent(sandbox, s3):
     sandbox.write(said("main"))
     folder = sandbox.sessions / "one" / "subagents"
@@ -511,7 +615,7 @@ def test_collector_claude_final_flush_ends_with_a_subagent(sandbox, s3):
         (folder / f"agent-{name}.jsonl").write_text(json.dumps(said(name)) + "\n")
     (folder / "agent-a1.meta.json").write_text(json.dumps({"toolUseId": "t1"}))
     sandbox.command("stop")
-    assert [(texts([item]), item.header.final) for item in s3.batches()] == [(["main"], False), (["a1"], True)]
+    assert [(texts([item]), item.header.final) for item in s3.batches()] == [(["main", "a1"], True)]
 
 
 def test_collector_resume_rotation_no_feedback(sandbox, s3):
@@ -867,6 +971,48 @@ def test_follower_sets_model_from_header(host):
         assert follower._session.summary.model == expected
     assert follower.finish(0)
     assert host.row()["events"] == 4
+
+
+def test_follower_takes_turns_from_the_batch_header(host, sandbox, s3):
+    prompt = {"type": "user", "message": {"content": "private prompt"}}
+    result = {"type": "user", "message": {"content": [tool_result("t1", "ok"), tool_result("t2", "ok")]}}
+    sandbox.write(prompt | {"turnPosition": {"turnIndex": 1}}, said("first"), result, prompt, result, result)
+    sandbox.child("a1", "t1", result)
+    assert sandbox.collector(max_bytes=1460).pump()
+    assert s3.batches()[-1].header.turns == 4
+    assert len(s3.posts) > 1 and not any(b"private" in raw for _, raw in s3.posts)
+    storage = MemoryStorage()
+    storage.objects = {form["key"]: raw for form, raw in s3.posts}
+    follower = host.started(storage)
+    assert follower.poll_once() == 5
+    assert host.row()["turns"] == 1
+    storage.put(6, said("last", "msg_2"), turns=2)
+    assert follower.finish(0)
+    assert host.row()["turns"] == 4
+
+
+def test_collector_claude_turns_start_from_the_recorded_index(sandbox, s3):
+    def prompt(**position):
+        return {"type": "user", "turnPosition": {"promptIndex": 0, **position}, "message": {"content": "private"}}
+
+    result = {"type": "user", "message": {"content": [tool_result("t1", "ok")]}}
+    collector = sandbox.collector()
+    for records, turns in (([prompt(), result], 1), ([prompt(turnIndex=1), result], 3), ([prompt(turnIndex=1)], 3),
+                           ([prompt(turnIndex=2), result], 5), ([prompt(turnIndex="9"), prompt(turnIndex=True)], 5)):
+        sandbox.write(*records)
+        assert collector.pump()
+        assert collector.state.turns == turns
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_collector_claude_counts_only_a_foreground_subagents_prompt(sandbox, s3, background):
+    launch = {"type": "assistant", "message": {"content": [tool_use("t1", "Agent", run_in_background=background)]}}
+    sandbox.write(timed(1, launch))
+    sandbox.child("a1", "t1", timed(2, {"type": "user", "message": {"role": "user", "content": "private prompt"}}))
+    assert sandbox.collector().pump(final=True)
+    echo = {"type": "user", "message": {"role": "user", "content": []}, "parent_tool_use_id": "t1"}
+    assert sent(s3.batches())[1:] == ([] if background else [echo])
+    assert not any(b"private" in raw for _, raw in s3.posts)
 
 
 def test_follower_background_poll_streams_without_a_worker_tick(host):
@@ -2835,3 +2981,184 @@ def test_cloud_dev_job_end_to_end_safety(cloud_job, harness):
                         "logs": "\n".join(run.logs)}.items():
         assert [value for value in (*unpublished, *signed, "forged") if value in text] == [], place
     assert [value for value in (*unpublished, form.url, *form.fields.values()) if value in uploaded] == []
+
+
+CLAUDE_SESSION_STDOUT = r"""
+{"type":"system","subtype":"init","cwd":"/work/demo","session_id":"session","model":"claude-opus-5-6","tools":[],"mcp_servers":[],"slash_commands":[],"agents":[],"skills":[],"plugins":[]}
+{"type":"system","subtype":"thinking_tokens","estimated_tokens":50,"estimated_tokens_delta":50}
+{"type":"system","subtype":"thinking_tokens","estimated_tokens":206,"estimated_tokens_delta":156}
+{"type":"assistant","parent_tool_use_id":null,"thinking_duration_ms":717,"timestamp":"2026-12-28T07:39:49.818Z","message":{"id":"msg_01","model":"claude-opus-5-6","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":13311,"cache_read_input_tokens":11900,"output_tokens":3},"content":[{"type":"thinking","thinking":"","signature":"sig"}]}}
+{"type":"assistant","parent_tool_use_id":null,"timestamp":"2026-12-28T07:39:50.362Z","message":{"id":"msg_01","model":"claude-opus-5-6","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":13311,"cache_read_input_tokens":11900,"output_tokens":3},"content":[{"type":"text","text":"`add` probably uses the wrong operator (e.g. `-`), which would still pass a zero case. I'll load TodoWrite first."}]}}
+{"type":"assistant","parent_tool_use_id":null,"timestamp":"2026-12-28T07:39:50.694Z","message":{"id":"msg_01","model":"claude-opus-5-6","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":13311,"cache_read_input_tokens":11900,"output_tokens":3},"content":[{"type":"tool_use","id":"toolu_01","name":"ToolSearch","input":{"query":"select:TodoWrite"}}]}}
+{"type":"user","parent_tool_use_id":null,"timestamp":"2026-12-28T07:39:50.698Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01","content":[{"type":"tool_reference","tool_name":"TodoWrite"}]}]}}
+{"type":"rate_limit_event","written_at":"2026-12-28T07:39:50.702Z"}
+{"type":"assistant","parent_tool_use_id":null,"timestamp":"2026-12-28T07:39:52.069Z","message":{"id":"msg_02","model":"claude-opus-5-6","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":8285,"cache_read_input_tokens":25211,"output_tokens":24},"content":[{"type":"tool_use","id":"toolu_02","name":"TodoWrite","input":{"todos":[{"content":"Run the tests","status":"in_progress","activeForm":"Running the tests"},{"content":"Fix add","status":"pending","activeForm":"Fixing add"},{"content":"Check the fix","status":"pending","activeForm":"Checking the fix"}]}}]}}
+{"type":"user","parent_tool_use_id":null,"timestamp":"2026-12-28T07:39:52.072Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_02","content":"Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable"}]}}
+{"type":"assistant","parent_tool_use_id":null,"timestamp":"2026-12-28T07:39:53.034Z","message":{"id":"msg_03","model":"claude-opus-5-6","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":203,"cache_read_input_tokens":33496,"output_tokens":16},"content":[{"type":"tool_use","id":"toolu_03","name":"Bash","input":{"command":"python3 -m pytest -q -p no:cacheprovider","description":"Run the test suite"}}]}}
+{"type":"user","parent_tool_use_id":null,"timestamp":"2026-12-28T07:39:53.214Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_03","content":"Exit code 1\nF.                                                                       [100%]\n=================================== FAILURES ===================================\n___________________________________ test_add ___________________________________\n\n    def test_add():\n>       assert add(2, 3) == 5\nE       assert -1 == 5\nE        +  where -1 = add(2, 3)\n\ntest_calc.py:5: AssertionError\n=========================== short test summary info ============================\nFAILED test_calc.py::test_add - assert -1 == 5\n1 failed, 1 passed in 0.01s","is_error":true}]}}
+{"type":"assistant","parent_tool_use_id":null,"timestamp":"2026-12-28T07:39:54.053Z","message":{"id":"msg_04","model":"claude-opus-5-6","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":270,"cache_read_input_tokens":33699,"output_tokens":41},"content":[{"type":"text","text":"`add(2, 3)` returns -1, so it is subtracting."}]}}
+{"type":"assistant","parent_tool_use_id":null,"timestamp":"2026-12-28T07:39:55.300Z","message":{"id":"msg_04","model":"claude-opus-5-6","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":270,"cache_read_input_tokens":33699,"output_tokens":41},"content":[{"type":"tool_use","id":"toolu_04","name":"Agent","input":{"description":"Count lines","prompt":"<prompt>","run_in_background":true}}]}}
+{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a0000000000000001","run_id":"0my6yvrc8-084c94df","task_type":"local_agent","subagent_type":"general-purpose","description":"Count lines","start_time":1798443595304,"accepts_messages":true,"wakes_on_message":true}],"written_at":"2026-12-28T07:39:55.305Z"}
+{"type":"system","subtype":"task_started","task_id":"a0000000000000001","tool_use_id":"toolu_04","description":"Count lines","subagent_type":"general-purpose","is_backgrounded":true,"spawn_depth":1,"task_type":"local_agent","accepts_messages":true,"wakes_on_message":true,"written_at":"2026-12-28T07:39:55.305Z","prompt":"<prompt>"}
+{"type":"user","parent_tool_use_id":null,"timestamp":"2026-12-28T07:39:55.307Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_04","content":[{"type":"text","text":"Async agent launched successfully.\nagentId: a0000000000000001"}]}]}}
+{"type":"assistant","parent_tool_use_id":null,"timestamp":"2026-12-28T07:39:56.517Z","message":{"id":"msg_05","model":"claude-opus-5-6","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":746,"cache_read_input_tokens":33969,"output_tokens":16},"content":[{"type":"tool_use","id":"toolu_05","name":"Read","input":{"file_path":"/work/demo/calc.py"}}]}}
+{"type":"user","parent_tool_use_id":null,"timestamp":"2026-12-28T07:39:56.529Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_05","content":"1\tdef add(a, b):\n2\t    return a - b\n3\t"}]}}
+{"type":"assistant","parent_tool_use_id":"toolu_04","timestamp":"2026-12-28T07:39:57.283Z","message":{"id":"msg_06","model":"claude-opus-5-6","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":14013,"cache_read_input_tokens":6930,"output_tokens":16},"content":[{"type":"tool_use","id":"toolu_06","name":"Bash","input":{"command":"wc -l calc.py test_calc.py","description":"Count lines in the two files"}}]}}
+{"type":"system","subtype":"task_progress","task_id":"a0000000000000001","tool_use_id":"toolu_04","description":"Running Count lines in the two files","subagent_type":"general-purpose","usage":{"total_tokens":20950,"tool_uses":1,"duration_ms":1981},"last_tool_name":"Bash","written_at":"2026-12-28T07:39:57.284Z"}
+{"type":"user","parent_tool_use_id":"toolu_04","timestamp":"2026-12-28T07:39:57.296Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_06","content":"  2 calc.py\n  9 test_calc.py\n 11 total","is_error":false}]}}
+{"type":"assistant","parent_tool_use_id":"toolu_04","timestamp":"2026-12-28T07:39:58.203Z","message":{"id":"msg_07","model":"claude-opus-5-6","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":4297,"cache_read_input_tokens":20943,"output_tokens":43},"content":[{"type":"text","text":"`calc.py` has 2 lines and `test_calc.py` has 9, for a total of 11 lines; no files were modified."}]}}
+{"type":"system","subtype":"task_updated","task_id":"a0000000000000001","patch":{"status":"completed","end_time":1798443598223},"written_at":"2026-12-28T07:39:58.223Z"}
+{"type":"system","subtype":"task_notification","task_id":"a0000000000000001","tool_use_id":"toolu_04","status":"completed","output_file":"/work/tasks/a0000000000000001.output","summary":"`calc.py` has 2 lines and `test_calc.py` has 9, for a total of 11 lines; no files were modified.","summary_is_report":true,"usage":{"total_tokens":25285,"tool_uses":1,"duration_ms":2921},"written_at":"2026-12-28T07:39:58.223Z"}
+{"type":"system","subtype":"background_tasks_changed","tasks":[],"written_at":"2026-12-28T07:39:58.224Z"}
+{"type":"assistant","parent_tool_use_id":null,"timestamp":"2026-12-28T07:39:58.285Z","message":{"id":"msg_08","model":"claude-opus-5-6","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":158,"cache_read_input_tokens":34715,"output_tokens":16},"content":[{"type":"tool_use","id":"toolu_07","name":"Edit","input":{"replace_all":false,"file_path":"/work/demo/calc.py","old_string":"    return a - b","new_string":"    return a + b"}}]}}
+{"type":"user","parent_tool_use_id":null,"timestamp":"2026-12-28T07:39:58.303Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_07","content":"The file /work/demo/calc.py has been updated successfully."}]}}
+{"type":"assistant","parent_tool_use_id":null,"timestamp":"2026-12-28T07:39:59.164Z","message":{"id":"msg_09","model":"claude-opus-5-6","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":937,"cache_read_input_tokens":34873,"output_tokens":63},"content":[{"type":"text","text":"Line count: 11 total (2 in `calc.py`, 9 in `test_calc.py`). Next, the agent test check."}]}}
+{"type":"assistant","parent_tool_use_id":null,"timestamp":"2026-12-28T07:40:00.410Z","message":{"id":"msg_09","model":"claude-opus-5-6","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":937,"cache_read_input_tokens":34873,"output_tokens":63},"content":[{"type":"tool_use","id":"toolu_08","name":"Agent","input":{"description":"Check tests","prompt":"<prompt>","run_in_background":false}}]}}
+{"type":"system","subtype":"task_started","task_id":"a0000000000000002","tool_use_id":"toolu_08","description":"Check tests","subagent_type":"general-purpose","is_backgrounded":false,"spawn_depth":1,"task_type":"local_agent","accepts_messages":true,"wakes_on_message":true,"written_at":"2026-12-28T07:40:00.415Z","prompt":"<prompt>"}
+{"type":"user","parent_tool_use_id":"toolu_08","timestamp":"2026-12-28T07:40:00.413Z","message":{"role":"user","content":[{"type":"text","text":"<prompt>"}]}}
+{"type":"system","subtype":"task_progress","task_id":"a0000000000000002","tool_use_id":"toolu_08","description":"Running Run the test suite without writing cache files","subagent_type":"general-purpose","usage":{"total_tokens":22647,"tool_uses":1,"duration_ms":2023},"last_tool_name":"Bash","written_at":"2026-12-28T07:40:02.435Z"}
+{"type":"assistant","parent_tool_use_id":"toolu_08","timestamp":"2026-12-28T07:40:02.434Z","message":{"id":"msg_10","model":"claude-opus-5-6","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":14089,"cache_read_input_tokens":8517,"output_tokens":16},"content":[{"type":"tool_use","id":"toolu_09","name":"Bash","input":{"command":"PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider","description":"Run the test suite without writing cache files"}}]}}
+{"type":"user","parent_tool_use_id":"toolu_08","timestamp":"2026-12-28T07:40:02.603Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_09","content":"..                                                                       [100%]\n2 passed in 0.00s","is_error":false}]}}
+{"type":"system","subtype":"task_updated","task_id":"a0000000000000002","patch":{"status":"completed","end_time":1798443604231},"written_at":"2026-12-28T07:40:04.231Z"}
+{"type":"system","subtype":"task_notification","task_id":"a0000000000000002","tool_use_id":"toolu_08","status":"completed","output_file":"/work/tasks/a0000000000000002.output","summary":"`python3 -m pytest -q -p no:cacheprovider` passed: 2 passed in 0.00s, with no failures (I also set `PYTHONDONTWRITEBYTECODE=1` so the run wrote no `.pyc` files).","usage":{"total_tokens":27019,"tool_uses":1,"duration_ms":3819},"written_at":"2026-12-28T07:40:04.232Z"}
+{"type":"user","parent_tool_use_id":null,"timestamp":"2026-12-28T07:40:04.233Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_08","content":[{"type":"text","text":"  `python3 -m pytest -q -p no:cacheprovider` passed: 2 passed in 0.00s, with no failures (I also set `PYTHONDONTWRITEBYTECODE=1` so the run wrote no `.pyc` files).\nagentId: a0000000000000002\n<usage>subagent_tokens: 27019\ntool_uses: 1\nduration_ms: 3820</usage>"}]}]}}
+{"type":"assistant","parent_tool_use_id":null,"timestamp":"2026-12-28T07:40:05.476Z","message":{"id":"msg_11","model":"claude-opus-5-6","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":589,"cache_read_input_tokens":35810,"output_tokens":16},"content":[{"type":"tool_use","id":"toolu_10","name":"Bash","input":{"command":"python3 -m pytest -q -p no:cacheprovider","description":"Run the test suite again"}}]}}
+{"type":"user","parent_tool_use_id":null,"timestamp":"2026-12-28T07:40:05.633Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_10","content":"..                                                                       [100%]\n2 passed in 0.00s","is_error":false}]}}
+{"type":"assistant","parent_tool_use_id":null,"timestamp":"2026-12-28T07:40:07.283Z","message":{"id":"msg_12","model":"claude-opus-5-6","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":119,"cache_read_input_tokens":36399,"output_tokens":24},"content":[{"type":"tool_use","id":"toolu_11","name":"TodoWrite","input":{"todos":[{"content":"Run the tests","status":"completed","activeForm":"Running the tests"},{"content":"Fix add","status":"completed","activeForm":"Fixing add"},{"content":"Check the fix","status":"completed","activeForm":"Checking the fix"}]}}]}}
+{"type":"user","parent_tool_use_id":null,"timestamp":"2026-12-28T07:40:07.285Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_11","content":"Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable"}]}}
+{"type":"assistant","parent_tool_use_id":null,"timestamp":"2026-12-28T07:40:08.251Z","message":{"id":"msg_13","model":"claude-opus-5-6","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":201,"cache_read_input_tokens":36518,"output_tokens":37},"content":[{"type":"text","text":"`add` in `calc.py` was subtracting instead of adding; I fixed it, and both tests now pass."}]}}
+{"type":"result","subtype":"success","is_error":false,"num_turns":10,"result":"`add` in `calc.py` was subtracting instead of adding; I fixed it, and both tests now pass.","stop_reason":"end_turn","total_cost_usd":0.4975712,"usage":{"input_tokens":20,"cache_creation_input_tokens":24819,"cache_read_input_tokens":316590,"output_tokens":1506},"modelUsage":{"claude-opus-5-6":{"inputTokens":28,"outputTokens":2008,"cacheReadInputTokens":375586,"cacheCreationInputTokens":61545,"costUSD":0.4975712}}}
+"""
+CLAUDE_SESSION_TRANSCRIPT = r"""
+{"type":"user","isSidechain":false,"turnPosition":{"promptIndex":0,"turnIndex":1},"timestamp":"2026-12-28T07:39:48.495Z","message":{"role":"user","content":"<prompt>"}}
+{"type":"assistant","isSidechain":false,"thinkingDurationMs":717,"timestamp":"2026-12-28T07:39:49.818Z","message":{"id":"msg_01","model":"claude-opus-5-6","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":2,"cache_creation_input_tokens":13311,"cache_read_input_tokens":11900,"output_tokens":163},"content":[{"type":"thinking","thinking":"","signature":"sig"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-28T07:39:50.362Z","message":{"id":"msg_01","model":"claude-opus-5-6","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":2,"cache_creation_input_tokens":13311,"cache_read_input_tokens":11900,"output_tokens":163},"content":[{"type":"text","text":"`add` probably uses the wrong operator (e.g. `-`), which would still pass a zero case. I'll load TodoWrite first."}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-28T07:39:50.694Z","message":{"id":"msg_01","model":"claude-opus-5-6","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":2,"cache_creation_input_tokens":13311,"cache_read_input_tokens":11900,"output_tokens":163},"content":[{"type":"tool_use","id":"toolu_01","name":"ToolSearch","input":{"query":"select:TodoWrite"}}]}}
+{"type":"user","isSidechain":false,"timestamp":"2026-12-28T07:39:50.698Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01","content":[{"type":"tool_reference","tool_name":"TodoWrite"}]}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-28T07:39:52.069Z","message":{"id":"msg_02","model":"claude-opus-5-6","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":2,"cache_creation_input_tokens":8285,"cache_read_input_tokens":25211,"output_tokens":144},"content":[{"type":"tool_use","id":"toolu_02","name":"TodoWrite","input":{"todos":[{"content":"Run the tests","status":"in_progress","activeForm":"Running the tests"},{"content":"Fix add","status":"pending","activeForm":"Fixing add"},{"content":"Check the fix","status":"pending","activeForm":"Checking the fix"}]}}]}}
+{"type":"user","isSidechain":false,"timestamp":"2026-12-28T07:39:52.072Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_02","content":"Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-28T07:39:53.034Z","message":{"id":"msg_03","model":"claude-opus-5-6","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":2,"cache_creation_input_tokens":203,"cache_read_input_tokens":33496,"output_tokens":92},"content":[{"type":"tool_use","id":"toolu_03","name":"Bash","input":{"command":"python3 -m pytest -q -p no:cacheprovider","description":"Run the test suite"}}]}}
+{"type":"user","isSidechain":false,"timestamp":"2026-12-28T07:39:53.214Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_03","content":"Exit code 1\nF.                                                                       [100%]\n=================================== FAILURES ===================================\n___________________________________ test_add ___________________________________\n\n    def test_add():\n>       assert add(2, 3) == 5\nE       assert -1 == 5\nE        +  where -1 = add(2, 3)\n\ntest_calc.py:5: AssertionError\n=========================== short test summary info ============================\nFAILED test_calc.py::test_add - assert -1 == 5\n1 failed, 1 passed in 0.01s","is_error":true}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-28T07:39:54.053Z","message":{"id":"msg_04","model":"claude-opus-5-6","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":2,"cache_creation_input_tokens":270,"cache_read_input_tokens":33699,"output_tokens":241},"content":[{"type":"text","text":"`add(2, 3)` returns -1, so it is subtracting."}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-28T07:39:55.300Z","message":{"id":"msg_04","model":"claude-opus-5-6","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":2,"cache_creation_input_tokens":270,"cache_read_input_tokens":33699,"output_tokens":241},"content":[{"type":"tool_use","id":"toolu_04","name":"Agent","input":{"description":"Count lines","prompt":"<prompt>","run_in_background":true}}]}}
+{"type":"user","isSidechain":false,"timestamp":"2026-12-28T07:39:55.307Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_04","content":[{"type":"text","text":"Async agent launched successfully.\nagentId: a0000000000000001"}]}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-28T07:39:56.517Z","message":{"id":"msg_05","model":"claude-opus-5-6","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":2,"cache_creation_input_tokens":746,"cache_read_input_tokens":33969,"output_tokens":133},"content":[{"type":"tool_use","id":"toolu_05","name":"Read","input":{"file_path":"/work/demo/calc.py"}}]}}
+{"type":"user","isSidechain":false,"timestamp":"2026-12-28T07:39:56.529Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_05","content":"1\tdef add(a, b):\n2\t    return a - b\n3\t"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-28T07:39:58.285Z","message":{"id":"msg_08","model":"claude-opus-5-6","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":2,"cache_creation_input_tokens":158,"cache_read_input_tokens":34715,"output_tokens":188},"content":[{"type":"tool_use","id":"toolu_07","name":"Edit","input":{"replace_all":false,"file_path":"/work/demo/calc.py","old_string":"    return a - b","new_string":"    return a + b"}}]}}
+{"type":"user","isSidechain":false,"timestamp":"2026-12-28T07:39:58.303Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_07","content":"The file /work/demo/calc.py has been updated successfully."}]}}
+{"type":"attachment","timestamp":"2026-12-28T07:39:58.224Z","attachment":{"type":"queued_command","prompt":"<task-notification>\n<task-id>a0000000000000001</task-id>\n<tool-use-id>toolu_04</tool-use-id>\n<output-file>/work/tasks/a0000000000000001.output</output-file>\n<status>completed</status>\n<summary>Agent \"Count lines\" finished</summary>\n<result>`calc.py` has 2 lines and `test_calc.py` has 9, for a total of 11 lines; no files were modified.</result>\n<usage><subagent_tokens>25285</subagent_tokens><tool_uses>1</tool_uses><duration_ms>2921</duration_ms></usage>\n</task-notification>"}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-28T07:39:59.164Z","message":{"id":"msg_09","model":"claude-opus-5-6","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":2,"cache_creation_input_tokens":937,"cache_read_input_tokens":34873,"output_tokens":265},"content":[{"type":"text","text":"Line count: 11 total (2 in `calc.py`, 9 in `test_calc.py`). Next, the agent test check."}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-28T07:40:00.410Z","message":{"id":"msg_09","model":"claude-opus-5-6","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":2,"cache_creation_input_tokens":937,"cache_read_input_tokens":34873,"output_tokens":265},"content":[{"type":"tool_use","id":"toolu_08","name":"Agent","input":{"description":"Check tests","prompt":"<prompt>","run_in_background":false}}]}}
+{"type":"user","isSidechain":false,"timestamp":"2026-12-28T07:40:04.233Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_08","content":[{"type":"text","text":"  `python3 -m pytest -q -p no:cacheprovider` passed: 2 passed in 0.00s, with no failures (I also set `PYTHONDONTWRITEBYTECODE=1` so the run wrote no `.pyc` files).\nagentId: a0000000000000002\n<usage>subagent_tokens: 27019\ntool_uses: 1\nduration_ms: 3820</usage>"}]}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-28T07:40:05.476Z","message":{"id":"msg_11","model":"claude-opus-5-6","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":2,"cache_creation_input_tokens":589,"cache_read_input_tokens":35810,"output_tokens":93},"content":[{"type":"tool_use","id":"toolu_10","name":"Bash","input":{"command":"python3 -m pytest -q -p no:cacheprovider","description":"Run the test suite again"}}]}}
+{"type":"user","isSidechain":false,"timestamp":"2026-12-28T07:40:05.633Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_10","content":"..                                                                       [100%]\n2 passed in 0.00s","is_error":false}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-28T07:40:07.283Z","message":{"id":"msg_12","model":"claude-opus-5-6","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":2,"cache_creation_input_tokens":119,"cache_read_input_tokens":36399,"output_tokens":150},"content":[{"type":"tool_use","id":"toolu_11","name":"TodoWrite","input":{"todos":[{"content":"Run the tests","status":"completed","activeForm":"Running the tests"},{"content":"Fix add","status":"completed","activeForm":"Fixing add"},{"content":"Check the fix","status":"completed","activeForm":"Checking the fix"}]}}]}}
+{"type":"user","isSidechain":false,"timestamp":"2026-12-28T07:40:07.285Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_11","content":"Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-28T07:40:08.251Z","message":{"id":"msg_13","model":"claude-opus-5-6","role":"assistant","stop_reason":"end_turn","usage":{"input_tokens":2,"cache_creation_input_tokens":201,"cache_read_input_tokens":36518,"output_tokens":37},"content":[{"type":"text","text":"`add` in `calc.py` was subtracting instead of adding; I fixed it, and both tests now pass."}]}}
+"""
+CLAUDE_SESSION_SUBAGENTS = {
+    "a0000000000000001": ("toolu_04", r"""
+{"type":"user","isSidechain":true,"timestamp":"2026-12-28T07:39:55.303Z","message":{"role":"user","content":"<prompt>"}}
+{"type":"assistant","isSidechain":true,"timestamp":"2026-12-28T07:39:57.283Z","message":{"id":"msg_06","model":"claude-opus-5-6","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":2,"cache_creation_input_tokens":14013,"cache_read_input_tokens":6930,"output_tokens":172},"content":[{"type":"tool_use","id":"toolu_06","name":"Bash","input":{"command":"wc -l calc.py test_calc.py","description":"Count lines in the two files"}}]}}
+{"type":"user","isSidechain":true,"timestamp":"2026-12-28T07:39:57.296Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_06","content":"  2 calc.py\n  9 test_calc.py\n 11 total","is_error":false}]}}
+{"type":"assistant","isSidechain":true,"timestamp":"2026-12-28T07:39:58.203Z","message":{"id":"msg_07","model":"claude-opus-5-6","role":"assistant","stop_reason":"end_turn","usage":{"input_tokens":2,"cache_creation_input_tokens":4297,"cache_read_input_tokens":20943,"output_tokens":43},"content":[{"type":"text","text":"`calc.py` has 2 lines and `test_calc.py` has 9, for a total of 11 lines; no files were modified."}]}}
+"""),
+    "a0000000000000002": ("toolu_08", r"""
+{"type":"user","isSidechain":true,"timestamp":"2026-12-28T07:40:00.413Z","message":{"role":"user","content":"<prompt>"}}
+{"type":"assistant","isSidechain":true,"timestamp":"2026-12-28T07:40:02.434Z","message":{"id":"msg_10","model":"claude-opus-5-6","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":2,"cache_creation_input_tokens":14089,"cache_read_input_tokens":8517,"output_tokens":203},"content":[{"type":"tool_use","id":"toolu_09","name":"Bash","input":{"command":"PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider","description":"Run the test suite without writing cache files"}}]}}
+{"type":"user","isSidechain":true,"timestamp":"2026-12-28T07:40:02.603Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_09","content":"..                                                                       [100%]\n2 passed in 0.00s","is_error":false}]}}
+{"type":"assistant","isSidechain":true,"timestamp":"2026-12-28T07:40:04.222Z","message":{"id":"msg_14","model":"claude-opus-5-6","role":"assistant","stop_reason":"end_turn","usage":{"input_tokens":2,"cache_creation_input_tokens":4327,"cache_read_input_tokens":22606,"output_tokens":84},"content":[{"type":"text","text":"`python3 -m pytest -q -p no:cacheprovider` passed: 2 passed in 0.00s, with no failures (I also set `PYTHONDONTWRITEBYTECODE=1` so the run wrote no `.pyc` files)."}]}}
+"""),
+}
+
+# What the CLI prints and never records, by type and subtype.
+CLAUDE_STDOUT_ONLY = {("result", "success"), ("rate_limit_event", None), *(("system", subtype) for subtype in (
+    "init", "thinking_tokens", "background_tasks_changed", "task_started", "task_progress", "task_updated"))}
+CLAUDE_RUN_COLUMNS = {"account", "replay_dir", "started_at", "updated_at", "last_event_at", "finished_at",
+                      "elapsed_seconds"}
+CLAUDE_STDOUT_COLUMNS = {"cost_usd", "cost_estimated", "events", "exit_reason"}
+
+
+def json_lines(text):
+    return [json.loads(line) for line in text.strip().splitlines()]
+
+
+def undated(value):
+    if isinstance(value, dict):
+        return {name: undated(item) for name, item in value.items()
+                if name not in ("seq", "ts", "at", "started_at", "finished_at", "quiet_seconds")}
+    return [undated(item) for item in value] if isinstance(value, list) else value
+
+
+def as_recorded(files):
+    """Every file's records merged in the order written: each file keeps its own, whatever a late record's timestamp."""
+    lines = [(latest, agent, record) for agent, records in files.items() for latest, record in zip(
+        itertools.accumulate((record["timestamp"] for record in records), max), records)]
+    return sorted(lines, key=lambda line: line[0])
+
+
+def test_claude_same_session_parity(tmp_path, host, sandbox, s3):
+    """One scrubbed session of Claude Code 2.1.354, as it printed it and as it recorded it.
+
+    CLAUDE_CODE_ENABLE_TASKS=false claude -p PROMPT --output-format stream-json --verbose \
+        --allowedTools "Bash Edit Read TodoWrite ToolSearch Agent"
+
+    With tasks on, this version has no TodoWrite. The fixture keeps the records and fields that a reader uses."""
+    printed = json_lines(CLAUDE_SESSION_STDOUT)
+    recorded = {"": json_lines(CLAUDE_SESSION_TRANSCRIPT)} | {
+        agent: json_lines(transcript) for agent, (_launch, transcript) in CLAUDE_SESSION_SUBAGENTS.items()}
+
+    here = tmp_path / "local"
+    here.mkdir()
+    session = telemetry.start_session(
+        connect=lambda: sqlite3.connect(here / "orch.db"), database=here / "orch.db", job_id="job", bot="claude-bot",
+        repo="acme/demo", command=["claude", "-p", "--output-format", "stream-json", "--verbose"],
+        log=lambda line: None, environ={"ORCH_JOB_STATE_DIR": str(here)})
+    session.consume(io.BytesIO(CLAUDE_SESSION_STDOUT.lstrip().encode()))
+    session.finish(0)
+    with contextlib.closing(sqlite3.connect(here / "orch.db")) as connection:
+        connection.row_factory = sqlite3.Row
+        local = dict(connection.execute("SELECT * FROM job_telemetry").fetchone())
+
+    collector = sandbox.collector()
+    for _, second in itertools.groupby(as_recorded(recorded), key=lambda line: line[0].partition(".")[0]):
+        for _, agent, record in second:
+            if agent:
+                sandbox.child(agent, CLAUDE_SESSION_SUBAGENTS[agent][0], record)
+            else:
+                sandbox.write(record)
+        assert collector.pump()
+    collector.finish(time.monotonic() + 10)
+    assert s3.batches()[-1].header.final
+    storage = MemoryStorage()
+    storage.objects = {form["key"]: raw for form, raw in s3.posts}
+    assert host.started(storage).finish(0)
+    remote = host.row()
+
+    def compared(row):
+        return {name: undated(json.loads(value) if str(value)[:1] in ("[", "{") else value)
+                for name, value in row.items() if name not in CLAUDE_RUN_COLUMNS | CLAUDE_STDOUT_COLUMNS}
+
+    assert compared(remote) == compared(local)
+    stream = json_lines((here / "stream.jsonl").read_text())
+    assert undated(host.records()) == undated(stream)
+    assert min(local["elapsed_seconds"], remote["elapsed_seconds"]) >= 0
+
+    result = printed[-1]
+    assert local["turns"] == remote["turns"] == result["num_turns"] == 10
+    assert (local["cost_usd"], local["cost_estimated"]) == (result["total_cost_usd"], 0)
+    assert (remote["cost_usd"], remote["cost_estimated"]) == (pricing.estimate_cost_usd(
+        "claude", **{name: remote[name] for name in ("tokens_in", "tokens_cached", "tokens_out")}), 1)
+
+    messages = {record["message"]["id"] for records in recorded.values() for record in records
+                if record["type"] == "assistant"}
+    unprinted = messages - {event["message"]["id"] for event in printed if event["type"] == "assistant"}
+    assert unprinted == {recorded["a0000000000000002"][-1]["message"]["id"]}  # the foreground subagent's last reply
+    unrecorded = [event for event in printed if (event["type"], event.get("subtype")) in CLAUDE_STDOUT_ONLY]
+    assert local["events"] - remote["events"] == len(unrecorded) - len(unprinted) == 12
+
+    assert [item["duration_ms"] for item in stream if item["kind"] == "thinking"] == [717]
+    assert [item["detail"] for item in stream if item["kind"] == "tool_end" and item["title"] == "command"] == [
+        "1 passed, 1 failed", "wc", "2 passed", "2 passed"]
+    assert (local["files_touched"], len(json.loads(local["plan"]))) == (1, 3)
+    assert [agent["status"] for agent in json.loads(local["subagents"])] == ["finished", "finished"]
