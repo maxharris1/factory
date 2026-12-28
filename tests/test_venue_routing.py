@@ -425,3 +425,28 @@ def test_parse_settings_rejects_invalid_inputs(payload: object, expected_reason:
     with pytest.raises(VenueSettingRefused) as exc_info:
         parse_settings(payload)
     assert exc_info.value.reason == expected_reason
+
+
+@pytest.mark.parametrize(
+    ("settings", "override", "request_fields"),
+    [
+        ({"policy": "cloud-only", "roles": {"build": 100}}, "auto", {}),
+        ({"roles": {"build": 100}}, "auto", {}),
+        ({"roles": {"build": 1}}, "auto", {"touched_paths": ("ui/a.tsx",), "prefer_cloud_paths": ("ui/**",)}),
+        ({"roles": {"build": 100, "fix": None}}, "auto", {"role": "fix", "action": "fix", "prior_build_venue": "cloud"}),
+        ({"policy": "local-first-cloud-overflow", "roles": {"build": 100}}, "auto", {"local_has_capacity": False}),
+        ({}, "cloud", {}),
+        ({"policy": "cloud-only"}, "cloud", {"cloud_healthy": False}),
+    ],
+)
+def test_a_docker_job_never_goes_to_a_cloud_without_verified_docker(settings, override, request_fields) -> None:
+    parsed = parse_settings(settings) if settings else VenueSettings()
+
+    def decide(**extra: object):
+        return resolve_venue(_req(**request_fields, **extra), parsed, ticket_override=override)
+
+    assert decide().venue == "cloud"
+    for offered in (frozenset(), frozenset({"browser"})):
+        refused = decide(required_capabilities=("docker",), cloud_capabilities=offered)
+        assert (refused.venue, refused.reason, refused.held) == ("local", "missing-cloud-capability", False)
+    assert decide(required_capabilities=("docker",), cloud_capabilities=frozenset({"docker"})) == decide()

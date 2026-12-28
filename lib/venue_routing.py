@@ -14,7 +14,7 @@ selection (`lib/role_router.py`). Supports:
   not flap venues, with `fix` optionally inheriting its ticket's `build` venue.
 - Fail-closed local pinning for fast git-maintenance actions
   (`update-from-main`, `rebase`, `merge-only`), repos without a verified cloud
-  environment, and paths listed in `local_only_paths`.
+  environment, jobs needing an unverified host capability, and paths listed in `local_only_paths`.
 """
 
 from __future__ import annotations
@@ -62,6 +62,7 @@ VenueReason = Literal[
     "repo-not-cloud-ready",
     "review-cross-family-not-ready",
     "local-only-path",
+    "missing-cloud-capability",
     "ticket-override-local",
     "ticket-override-cloud",
     "ticket-override-cloud-fallback",
@@ -207,6 +208,8 @@ class VenueRequest:
     local_only_paths: tuple[str, ...] = ()
     prefer_cloud_paths: tuple[str, ...] = ()
     prior_build_venue: Venue | None = None
+    required_capabilities: tuple[str, ...] = ()
+    cloud_capabilities: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -705,13 +708,16 @@ def resolve_venue(
         return VenueDecision("local", "ticket-override-local", False, policy, cfg.version)
 
     # 3. Fail closed to local when repo lacks a verified cloud env, review lacks cross-family cloud support,
-    #    or touched paths intersect local-only paths (including directory touches).
+    #    touched paths intersect local-only paths (including directory touches), or no cloud env is
+    #    verified to have a host capability the job needs.
     if not request.repo_cloud_ready:
         return VenueDecision("local", "repo-not-cloud-ready", False, policy, cfg.version)
     if request.role == "review" and not request.cross_family_cloud_review_ready:
         return VenueDecision("local", "review-cross-family-not-ready", False, policy, cfg.version)
     if _matches_any(request.touched_paths, request.local_only_paths):
         return VenueDecision("local", "local-only-path", False, policy, cfg.version)
+    if not request.cloud_capabilities.issuperset(request.required_capabilities):
+        return VenueDecision("local", "missing-cloud-capability", False, policy, cfg.version)
 
     # 4. Explicit cloud ticket override.
     if ticket_override == "cloud":

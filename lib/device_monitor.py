@@ -90,6 +90,11 @@ Reachability. After the sign-in check, `check_reachability` queues one
 `device-unreachable` Grok wake per down stretch for each device probe
 down past the health threshold (lib/device_wake.py).
 
+Host capabilities. Then `check_capabilities` measures each host capability
+(#7728, lib/qa_proof_placement.py) that some project's factory.md has a rule
+for or a queued job requires, every `CAPABILITY_CHECK_SECONDS`, or every
+`CAPABILITY_HELD_SECONDS` while a job is held for one.
+
 Disk. Then, at most once an hour, `check_disk` measures / on the orch host
 and raises or clears its `disk-usage-high` flag, queueing at most one Grok
 wake a day while it stays over the alert line (lib/disk_wake.py).
@@ -112,7 +117,7 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -145,6 +150,7 @@ from lib.process_tree import (
     processes,
     run_tag,
 )
+from lib.qa_proof_placement import capability_held, queued_capabilities
 from lib.remote import (
     GONE,
     RUNNING,
@@ -166,8 +172,11 @@ OnLost = Callable[[str, str, str], None]  # job_id, device, reason
 Alive = Callable[[int | None, str | None], bool]
 SignIns = Callable[[MachinesConfig, float, bool], object]
 MemoryRead = Callable[[Device, bool], MemoryReading]
+MeasureCapabilities = Callable[[MachinesConfig, Collection[str], float], object]
 
 DISK_CHECK_SECONDS = 60 * 60
+CAPABILITY_CHECK_SECONDS = 10 * 60
+CAPABILITY_HELD_SECONDS = 2 * 60
 KILL_AFTER_SECONDS = 60
 _MEMORY_MARK = "#orch-memory"
 _LINUX_MEMORY = {"meminfo": "cat /proc/meminfo", "pressure/memory": "cat /proc/pressure/memory"}
@@ -301,6 +310,8 @@ class DeviceMonitor:
         memory: MemoryRead | None = None,
         device_wake: Callable[[MachinesConfig, float], object] | None = None,
         disk_wake: Callable[[MachinesConfig, float], object] | None = None,
+        capability_rules: Callable[[], Collection[str]] = tuple,
+        measure_capabilities: MeasureCapabilities | None = None,
         cgroup_root: Path = CGROUP_ROOT,
         clock: Callable[[], float] = time.monotonic,
     ):
@@ -316,6 +327,9 @@ class DeviceMonitor:
         self.device_wake = device_wake
         self.disk_wake = disk_wake
         self._disk_checked: float | None = None
+        self.capability_rules = capability_rules
+        self.measure_capabilities = measure_capabilities
+        self._capabilities_checked: float | None = None
         self.cgroup_root = cgroup_root
         self.clock = clock
         self._memory_held: set[str] = set()
@@ -358,6 +372,22 @@ class DeviceMonitor:
     def check_reachability(self, now: float) -> None:
         if self.device_wake is not None:
             self.device_wake(self.config, now)
+
+    def check_capabilities(self, now: float) -> bool:
+        if self.measure_capabilities is None:
+            return False
+        with contextlib.closing(self.pool.queue.connect()) as connection:
+            queued = queued_capabilities(connection)
+            interval = CAPABILITY_HELD_SECONDS if capability_held(connection) else CAPABILITY_CHECK_SECONDS
+        needed = set(self.capability_rules()).union(*queued.values())
+        if not needed:
+            self._capabilities_checked = None
+            return False
+        if self._capabilities_checked is not None and now - self._capabilities_checked < interval:
+            return False
+        self._capabilities_checked = now
+        self.measure_capabilities(self.config, needed, now)
+        return True
 
     def check_disk(self, now: float) -> bool:
         if self.disk_wake is None or (self._disk_checked is not None

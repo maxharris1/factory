@@ -19,6 +19,10 @@ A `Touches:` path that matches the project's factory.md `shared_paths`
 (issue #261) never causes a collision wait; a `Conflicts with` edge still
 holds.
 
+A `Requires:` line (issue #7728) names the host capabilities a build or fix of
+the ticket needs, such as `docker`, on top of any factory.md `capabilities`
+rule. A word the factory has no probe for is ignored. It gates no feed.
+
 Up to the project's factory.md `feeder.max_holders_per_path` tickets may
 hold colliding paths at once (issue #269). The limit is counted on both
 sides of a collision, so a held directory never gets more holders than the
@@ -52,6 +56,7 @@ from markdown_it.common import html_re
 from markdown_it.rules_block import StateBlock, reference
 from markdown_it.rules_inline import StateInline, html_inline, image
 
+from lib.factory_md import HOST_CAPABILITIES
 from lib.hold import glob_matches, glob_can_match_under
 
 Tracker = Literal["github", "linear"]
@@ -98,7 +103,7 @@ _RAW_HTML_NON_COMMENT = re.compile(
 )
 _GATE_LINE = re.compile(
     r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:(?:\*\*|__)\s*)?"
-    r"(?P<kind>blocked\s+by|depends\s+on|conflicts\s+with|touches)\b(?P<rest>.*)$",
+    r"(?P<kind>blocked\s+by|depends\s+on|conflicts\s+with|touches|requires)\b(?P<rest>.*)$",
     re.IGNORECASE,
 )
 _LEAD = re.compile(r"^[\s:*_]*")
@@ -157,9 +162,10 @@ class GateLines:
     blocked_by: frozenset[Ref] = frozenset()
     touches: frozenset[str] = frozenset()
     conflicts_with: frozenset[Ref] = frozenset()
+    requires: frozenset[str] = frozenset()
 
     def __bool__(self) -> bool:
-        return bool(self.blocked_by or self.touches or self.conflicts_with)
+        return bool(self.blocked_by or self.touches or self.conflicts_with or self.requires)
 
 
 def stacked_lines(lines: GateLines, parent: frozenset[Ref]) -> GateLines | None:
@@ -401,6 +407,7 @@ def parse_gate_lines(body: str, repo: str) -> GateLines:
     blocked: set[Ref] = set()
     touches: set[str] = set()
     conflicts: set[Ref] = set()
+    requires: set[str] = set()
     for line in _visible_gate_lines(body):
         match = _GATE_LINE.match(line)
         if match is None:
@@ -413,9 +420,12 @@ def parse_gate_lines(body: str, repo: str) -> GateLines:
         if kind == "touches":
             if ":" in separator:
                 touches.update(path_tokens(_PARENS.sub(" ", rest)))
+        elif kind == "requires":
+            if ":" in separator:
+                requires.update(set(re.findall(r"[a-z0-9-]+", rest.lower())) & set(HOST_CAPABILITIES))
         else:
             (conflicts if kind == "conflicts with" else blocked).update(github_refs(rest, repo))
-    return GateLines(frozenset(blocked), frozenset(touches), frozenset(conflicts))
+    return GateLines(frozenset(blocked), frozenset(touches), frozenset(conflicts), frozenset(requires))
 
 
 def github_refs(text: str, repo: str) -> set[Ref]:
