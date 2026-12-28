@@ -498,6 +498,13 @@ def test_a_split_that_does_not_parse_or_a_linear_or_unlabelled_repo_still_parks(
     assert len(size_wakes(flow)) == 1
 
 
+def test_bootstrap_plan_brief_uses_preset() -> None:
+    context, findings = parse_factory_context(FACTORY_MD.replace("---\n", "---\nmode: bootstrap\n", 1))
+    assert context is not None, findings
+    text = render_brief(brief_job("plan"), bot="claude-bot", factory_root=FACTORY_ROOT, context=context)
+    assert "multiplies the estimate by 1.2 and rounds up. Above 900 lines or 8 criteria" in text
+
+
 def brief_depends_line(*parts: int) -> str:
     text = render_brief(brief_job("plan"), bot="claude-bot", factory_root=FACTORY_ROOT, context=None)
     size = next(line for line in text.splitlines() if line.startswith("4. The size check "))

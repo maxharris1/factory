@@ -1,6 +1,27 @@
 ---
 base_branch: main
 tickets: github
+# mode: bootstrap
+# follow_up:
+#   backlog_label: hardening-backlog
+#
+# For a new GitHub project, bootstrap defaults to 900 padded lines, 8 criteria
+# and a padding factor of 1.2. The first review takes one focused pass. Only
+# unmet core criteria, broken core behavior, failing required checks and security
+# or data-isolation problems block. Later rounds check fixes for blockers.
+# Factory parks polish and edge cases on a follow-up issue from round one.
+# It creates the backlog label if missing. Choose a label distinct from both
+# intake.label and intake.natural_label in orch.yml.
+#
+# To start production hardening, change mode to hardening and keep the same
+# backlog label. This restores the usual review policy and defaults of 400
+# padded lines, 5 criteria and a factor of 1.6. Each explicit plan field wins
+# in either mode. Omit mode to keep existing repository behavior.
+#
+# Switching modes leaves parked issues open. In either mode the backlog label
+# prevents intake and protects the issue from the 14-day stale sweep. Release
+# one issue at a time by removing that label and adding factory:ready (or the
+# project's custom intake label). QA, CI and hold requirements stay in force.
 builder:
   harness: claude
 reviewer:

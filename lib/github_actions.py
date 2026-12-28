@@ -129,6 +129,7 @@ from lib.followups import (
     OpenTicketRef,
     has_auto_close_body_marker,
     has_marker,
+    is_followup_title,
 )
 from lib.handoff import STATES
 from lib.hold import LabelEvent
@@ -775,6 +776,21 @@ class GitHubReviewActions:
     ) -> int:
         return self.file_repo_issue(ticket.repo, title, body, labels, marker, since)
 
+    def ensure_label(self, repo: str, label: str) -> None:
+        endpoint = f"{_repo_path(repo)}/labels"
+        try:
+            self._call(f"{endpoint}/{quote(label, safe='')}", use_cache=False)
+        except GitHubAdapterError as exc:
+            if exc.http_status != 404:
+                raise
+        else:
+            return
+        try:
+            self._call("-X", "POST", endpoint, "-f", f"name={label}")
+        except GitHubAdapterError as exc:
+            if exc.http_status != 422 or "already_exists" not in str(exc):
+                raise
+
     def file_repo_issue(
         self,
         repo: str,
@@ -799,6 +815,8 @@ class GitHubReviewActions:
             key = label.casefold()
             if label and key not in seen:
                 seen.add(key)
+                if is_followup_title(title):
+                    self.ensure_label(repo, label)
                 args.extend(("-f", f"labels[]={label}"))
         if takers := self.issue_takers.get(repo.lower()):
             own = self._login()
@@ -810,7 +828,7 @@ class GitHubReviewActions:
         after = datetime.fromtimestamp(since - 3600, tz=timezone.utc)
         listing = f"{_repo_path(repo)}/issues?state=all&since={after:%Y-%m-%dT%H:%M:%SZ}&per_page=100"
         found: set[int] = set()
-        for page in self._pages(listing):
+        for page in self._pages(listing, use_cache=False):
             if not isinstance(page, list):
                 raise GitHubAdapterError("issue page is not a list")
             for item in page:

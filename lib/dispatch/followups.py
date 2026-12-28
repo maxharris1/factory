@@ -2,13 +2,11 @@
 
 T3 and T4 record a pending row for a trusted verdict they accept whose
 `[follow-up]` items fall from factory.md review.followup_from_round on, or
-from round 1 under review.block_on: user-impact. The drain runs after the
-comment pass and before a done wake. A PR's first row files an unlabelled
-issue, so the findings wait outside the queue until the orchestrator promotes
-them. A later row adds its findings as a comment on the PR's newest parked
-issue (open, without the intake label, and not previously auto-closed by the
-weekly 14-day stale follow-up sweep; auto-closed issues are never reused even
-if reopened and unlabelled).
+from round 1 under bootstrap or review.block_on: user-impact. The drain runs
+after the comment pass and before a done wake. A PR's first row files an issue
+with only the bootstrap backlog label or no labels. A later row adds its
+findings as a comment on the PR's newest parked issue. It must be open, lack
+the intake label and have no prior automatic closure by the stale sweep.
 Rows go pending -> filed (the issue holds the findings) -> commented (the PR
 links it). Each tracker write first looks for its marker, so a crash between
 a write and its status update never writes twice.
@@ -207,6 +205,12 @@ def _inventory_inconsistency(
     return None
 
 
+def _backlog_labels(raw: str) -> tuple[str, ...]:
+    labels = json.loads(raw)
+    # Before #492, pending rows could carry the intake label and "urgent".
+    return tuple(labels) if len(labels) == 1 else ()
+
+
 class Followups:
     def __init__(
         self,
@@ -231,7 +235,8 @@ class Followups:
     ) -> None:
         if ticket.factory.tickets != "github" or round_number is None:
             return
-        start = followup_start(ticket.factory.followup_from_round, ticket.factory.block_on)
+        factory = ticket.factory
+        start = followup_start(factory.followup_from_round, factory.block_on, factory.mode)
         if not followups_active(start, round_number):
             return
         findings = followup_findings(comment.body)
@@ -256,7 +261,7 @@ class Followups:
             INSERT OR IGNORE INTO followup_filings (
                 repo, ticket_id, comment_id, round, title, body, labels,
                 status, created_at, addition
-            ) VALUES (?, ?, ?, ?, ?, ?, '[]', 'pending', ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
             """,
             (
                 ticket.repo.lower(),
@@ -265,6 +270,7 @@ class Followups:
                 round_number,
                 title,
                 body,
+                json.dumps([factory.follow_up_backlog_label] if factory.mode == "bootstrap" else []),
                 self.queue.now(),
                 addition,
             ),
@@ -344,7 +350,7 @@ class Followups:
             rows = connection.execute(
                 """
                 SELECT comment_id, round, title, body, status,
-                       issue_number, created_at, addition
+                       issue_number, created_at, addition, labels
                 FROM followup_filings
                 WHERE repo = ? AND ticket_id = ? AND status IN ('pending', 'filed')
                 ORDER BY created_at, comment_id
@@ -369,7 +375,7 @@ class Followups:
                         ticket,
                         str(row["title"]),
                         str(row["body"]),
-                        (),
+                        _backlog_labels(row["labels"]),
                         followup_marker(comment_id),
                         float(row["created_at"]),
                     )
@@ -461,7 +467,7 @@ class Followups:
             rows = connection.execute(
                 """
                 SELECT repo, ticket_id, comment_id, title, status,
-                       issue_number, created_at, addition
+                       issue_number, created_at, addition, labels
                 FROM followup_filings
                 WHERE status IN ('pending', 'filed', 'commented')
                 ORDER BY repo, issue_number, created_at, comment_id
@@ -509,6 +515,9 @@ class Followups:
                         dict.fromkeys(str(row["comment_id"]) for row in group_rows)
                     ),
                     titles=tuple(dict.fromkeys(str(row["title"]) for row in group_rows)),
+                    labels=tuple(dict.fromkeys(
+                        label for row in group_rows for label in _backlog_labels(row["labels"])
+                    )),
                     additions=tuple(
                         (
                             str(row["comment_id"]),
