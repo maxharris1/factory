@@ -3099,6 +3099,15 @@ def as_recorded(files):
     return sorted(lines, key=lambda line: line[0])
 
 
+def _feed_claude_recording(box, recorded):
+    collector = box.collector()
+    for _, second in itertools.groupby(as_recorded(recorded), key=lambda line: line[0].partition(".")[0]):
+        for _, agent, record in second:
+            box.child(agent, CLAUDE_SESSION_SUBAGENTS[agent][0], record) if agent else box.write(record)
+        assert collector.pump()
+    return collector
+
+
 def test_claude_same_session_parity(tmp_path, host, sandbox, s3):
     """One scrubbed session of Claude Code 2.1.354, as it printed it and as it recorded it.
 
@@ -3122,15 +3131,7 @@ def test_claude_same_session_parity(tmp_path, host, sandbox, s3):
         connection.row_factory = sqlite3.Row
         local = dict(connection.execute("SELECT * FROM job_telemetry").fetchone())
 
-    collector = sandbox.collector()
-    for _, second in itertools.groupby(as_recorded(recorded), key=lambda line: line[0].partition(".")[0]):
-        for _, agent, record in second:
-            if agent:
-                sandbox.child(agent, CLAUDE_SESSION_SUBAGENTS[agent][0], record)
-            else:
-                sandbox.write(record)
-        assert collector.pump()
-    collector.finish(time.monotonic() + 10)
+    _feed_claude_recording(sandbox, recorded).finish(time.monotonic() + 10)
     assert s3.batches()[-1].header.final
     storage = MemoryStorage()
     storage.objects = {form["key"]: raw for form, raw in s3.posts}
@@ -3353,8 +3354,88 @@ def _cursor_parity_fixtures():
     return "".join(json.dumps(event) + "\n" for event in local_events).encode(), hooks, transcript
 
 
+def _claude_strict_parity_fixtures():
+    transcript = sorted(json_lines(CLAUDE_SESSION_TRANSCRIPT), key=lambda rec: rec["timestamp"])
+    recorded_usage = {
+        rec["message"]["id"]: rec["message"]["usage"]
+        for rec in transcript if rec.get("type") == "assistant" and isinstance(rec.get("message", {}).get("usage"), dict)
+    }
+    local_events = []
+    for event in json_lines(CLAUDE_SESSION_STDOUT):
+        if (event["type"], event.get("subtype")) in CLAUDE_STDOUT_ONLY or event.get("parent_tool_use_id") is not None:
+            continue
+        if event.get("subtype") == "task_notification" and event.get("task_id") == "a0000000000000002":
+            continue
+        if event["type"] == "assistant" and event["message"]["id"] in recorded_usage:
+            event = event | {"message": event["message"] | {"usage": recorded_usage[event["message"]["id"]]}}
+        local_events.append(event)
+    return "".join(json.dumps(event) + "\n" for event in local_events).encode(), transcript
+
+
+def _cursor_strict_parity_fixtures():
+    local_bytes, hooks, transcript = _cursor_parity_fixtures()
+    local_all = json_lines(local_bytes.decode())
+    usage = next(event["usage"] for event in local_all if event["type"] == "result")
+    local_events = []
+    for event in local_all:
+        if event["type"] in ("system", "result") or event.get("call_id") == "lc-ro":
+            continue
+        if event["type"] == "assistant" and event.get("message", {}).get("id") == "local-msg-2":
+            event = event | {"message": event["message"] | {"usage": usage}}
+        local_events.append(event)
+    strict_transcript = [*transcript[:-2], transcript[-2] | {"message": transcript[-2]["message"] | {"usage": usage}}]
+    return "".join(json.dumps(event) + "\n" for event in local_events).encode(), hooks[:-1], strict_transcript
+
+
+def _populate_cursor_parity(tmp_path, box, hooks, transcript):
+    path = box.write(*transcript, session="parity/parity")
+    hook = CursorHook(tmp_path / "hook", config=box.config)
+    shared = {"conversation_id": "parity", "generation_id": "gen-1", "transcript_path": str(path)}
+    for event, payload in hooks:
+        hook.fire(event, shared | payload)
+    assert box.collector().pump(final=True)
+
+
 @pytest.mark.parametrize("harness", ["claude", "cursor"])
 def test_local_and_cloud_parity(tmp_path, monkeypatch, s3, harness):
+    clock = _install_session_clock(monkeypatch)
+    with contextlib.ExitStack() as stack:
+        if harness == "claude":
+            local_bytes, transcript = _claude_strict_parity_fixtures()
+
+            def populate(box):
+                for record in transcript:
+                    box.write(record)
+                assert box.collector().pump(final=True)
+        else:
+            local_bytes, hooks, transcript = _cursor_strict_parity_fixtures()
+
+            def populate(box):
+                _populate_cursor_parity(tmp_path, box, hooks, transcript)
+
+        local_row, local_records = _run_local_parity(stack, tmp_path, clock, harness, local_bytes)
+        cloud_row, cloud_records = _run_cloud_parity(stack, tmp_path, clock, s3, harness, populate)
+
+    local_cols, local_stream = parity_view(local_row, local_records)
+    cloud_cols, cloud_stream = parity_view(cloud_row, cloud_records)
+
+    assert (cloud_cols, cloud_stream) == (local_cols, local_stream)
+    assert cloud_cols["elapsed_seconds"] == PARITY_ELAPSED_SECONDS
+    assert cloud_cols["has_browser"] is None
+    assert (cloud_cols["tokens_unknown"], cloud_cols["cost_estimated"]) == (0, 1)
+    assert cloud_cols["tokens_in"] > 0 and cloud_cols["tokens_cached"] > 0 and cloud_cols["tokens_out"] > 0
+    assert cloud_cols["cost_usd"] is not None and cloud_cols["cost_usd"] > 0
+    assert cloud_cols["events"] > 0 and cloud_cols["turns"] > 0 and cloud_cols["tool_calls"]
+    assert cloud_cols["files_touched"] == 1 and cloud_cols["commands"] >= 1 and cloud_cols["test_runs"] >= 1
+    assert cloud_cols["steps"] and cloud_cols["plan"] and cloud_cols["subagents"]
+    assert cloud_cols["last_finished"] and cloud_cols["live_activity"]
+    assert {"thinking", "assistant", "tool_start", "tool_end", "plan", "subagent"} <= {
+        item["kind"] for item in cloud_stream
+    }
+
+
+@pytest.mark.parametrize("harness", ["claude", "cursor"])
+def test_local_and_cloud_parity_provider_gaps(tmp_path, monkeypatch, s3, harness):
     clock = _install_session_clock(monkeypatch)
     with contextlib.ExitStack() as stack:
         if harness == "claude":
@@ -3364,22 +3445,12 @@ def test_local_and_cloud_parity(tmp_path, monkeypatch, s3, harness):
             }
 
             def populate(box):
-                collector = box.collector()
-                for _, second in itertools.groupby(as_recorded(recorded), key=lambda line: line[0].partition(".")[0]):
-                    for _, agent, record in second:
-                        box.child(agent, CLAUDE_SESSION_SUBAGENTS[agent][0], record) if agent else box.write(record)
-                    assert collector.pump()
-                assert collector.pump(final=True)
+                assert _feed_claude_recording(box, recorded).pump(final=True)
         else:
             local_bytes, hooks, transcript = _cursor_parity_fixtures()
 
             def populate(box):
-                path = box.write(*transcript, session="parity/parity")
-                hook = CursorHook(tmp_path / "hook", config=box.config)
-                shared = {"conversation_id": "parity", "generation_id": "gen-1", "transcript_path": str(path)}
-                for event, payload in hooks:
-                    hook.fire(event, shared | payload)
-                assert box.collector().pump(final=True)
+                _populate_cursor_parity(tmp_path, box, hooks, transcript)
 
         local_row, local_records = _run_local_parity(stack, tmp_path, clock, harness, local_bytes)
         cloud_row, cloud_records = _run_cloud_parity(stack, tmp_path, clock, s3, harness, populate)
