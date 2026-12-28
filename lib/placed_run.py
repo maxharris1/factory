@@ -7,9 +7,10 @@ out holds one slot on one device. `orch job run` then:
   whose slot is for another bot user, that an autostart waiter claimed
   when this process is not that waiter's own child (#80), whose device is no longer in
   machines.yml, that another live `orch job run` already runs, or whose
-  earlier worker (left by a runner that died) is not confirmed gone: a
-  live recorded pid on the box, or a remote check that does not answer
-  gone. A worker's identity is never overwritten while it may still run;
+  earlier worker (left by a runner that died) is not confirmed gone: on the
+  box, a live recorded pid, or a process still in its run's tag or scope; a
+  remote check that does not answer gone; or a worker recorded while
+  machines.yml had the device in the other mode (local or remote). A worker's identity is never overwritten while it may still run;
 * records itself on the slot as the job's runner, with the hash of the
   run's secret token for an autostart job (#96, lib/job_token.py);
 * on the box (the `local: true` device), runs the command as before and
@@ -88,7 +89,7 @@ from typing import IO, BinaryIO
 
 from lib import harnesses, steer_control
 from lib.codex_sandbox import for_device
-from lib.device_monitor import remote_target
+from lib.device_monitor import checkable, remote_target
 from lib.device_pool import (
     DevicePool,
     Placement,
@@ -115,7 +116,15 @@ from lib.job_state import (
     requeue_unstarted,
 )
 from lib.machines_yml import Device, MachinesConfig
-from lib.process_tree import run_tag, scope_of, scope_unit
+from lib.process_tree import (
+    Process,
+    ProcessesUnknown,
+    Tree,
+    processes,
+    run_tag,
+    scope_of,
+    scope_unit,
+)
 from lib.queue import (
     SLOTS_TABLE,
     Proof,
@@ -827,6 +836,7 @@ def prepare(
     checked_autostart: tuple[int, str | None] | None = None,
     token_hash: str | None = None,
     proof: Proof | None = None,
+    scan: Callable[[str | None], dict[int, Process]] = processes,
 ) -> PlacedRun:
     """Record this process as the job's runner on its slot.
 
@@ -899,7 +909,7 @@ def prepare(
     # #70 F2.1: takeover is decided on the row attach_runner read while it
     # held the slot, never on the read above: a runner that recorded its
     # worker and died in between left that worker on this row.
-    _earlier_worker_gone(placement, device, transport, alive)
+    _earlier_worker_gone(placement, device, transport, alive, scan)
     if placement.worker_pid is not None or placement.remote_started:
         try:
             retry_locked(
@@ -956,18 +966,43 @@ def _earlier_worker_gone(
     device: Device,
     transport: Transport,
     alive: Callable[[int | None, str | None], bool],
+    scan: Callable[[str | None], dict[int, Process]],
 ) -> None:
     """Refuse to start while a worker an earlier, dead runner left may still run.
 
     Its identity (pid or worker tag) is on the slot; starting another
     worker would overwrite it, and the slot could then be released while
-    the earlier one still runs.
+    the earlier one still runs. A box run with no recorded tag (macOS) is
+    judged by its pid alone.
     """
     job_id = placement.job_id
+    if not checkable(placement, device):
+        raise PlacementError(
+            f"job {job_id}'s earlier worker was not recorded in {device.name}'s current mode "
+            f"(local: {str(device.local).lower()} in machines.yml), so it cannot be checked; "
+            "slot kept, nothing started"
+        )
     if device.local:
         if alive(placement.worker_pid, placement.worker_start):
             raise PlacementError(
                 f"job {job_id}'s earlier worker pid {placement.worker_pid} still runs; "
+                "slot kept, nothing started"
+            )
+        if placement.worker_pid is None or placement.run_tag is None:
+            return
+        run = Tree(
+            placement.worker_pid, placement.run_tag, scan=scan, known={}, scope=placement.run_scope
+        )
+        try:
+            left = sorted(run.track())
+        except ProcessesUnknown as exc:
+            raise PlacementError(
+                f"job {job_id}'s earlier worker cannot be confirmed gone ({exc}); "
+                "slot kept, nothing started"
+            ) from exc
+        if left:
+            raise PlacementError(
+                f"job {job_id}'s earlier worker left processes {left} running; "
                 "slot kept, nothing started"
             )
         return

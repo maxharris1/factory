@@ -799,9 +799,11 @@ def record_claim(
 def submit(
     connection: sqlite3.Connection, config: Callable[[], MachinesConfig], job_id: str, now: float
 ) -> None:
-    """Recheck the claimed pair and mark its attempt submitted, in the transaction that records the worker."""
+    """Recheck the claimed pair and record its submission, in the transaction that records the worker.
+
+    When the slot's earlier worker already ended its attempt, the new worker gets an attempt of its own."""
     attempt = _latest_attempt(connection, job_id)
-    if attempt is None or attempt["state"] != "claimed":
+    if attempt is None or attempt["state"] not in ("claimed", "ended"):
         return
     harness, account, name = attempt["harness"], attempt["account"], attempt["device"]
     try:
@@ -823,6 +825,16 @@ def submit(
     events_seen = 0
     if _table_exists(connection, "job_events"):
         (events_seen,) = connection.execute("SELECT COALESCE(MAX(id), 0) FROM job_events").fetchone()
+    if attempt["state"] == "ended":
+        connection.execute(
+            f"INSERT INTO {ATTEMPTS_TABLE} "
+            "(job_id, repo, ticket_id, action, source_comment_id, head, harness, account, device, claimed_at, "
+            "state, submitted_at, events_seen) "
+            "SELECT job_id, repo, ticket_id, action, source_comment_id, head, harness, account, device, claimed_at, "
+            f"'submitted', ?, ? FROM {ATTEMPTS_TABLE} WHERE id = ?",
+            (now, events_seen, attempt["id"]),
+        )
+        return
     connection.execute(
         f"UPDATE {ATTEMPTS_TABLE} SET state = 'submitted', submitted_at = ?, events_seen = ? WHERE id = ?",
         (now, events_seen, attempt["id"]),

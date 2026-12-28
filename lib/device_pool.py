@@ -1064,8 +1064,8 @@ class DevicePool:
         given), before ssh is spawned, so a runner that dies mid-spawn still
         leaves the device to confirm the worker gone. Returns the tag.
 
-        An opted-in claim not yet submitted is rechecked in the same transaction:
-        when its pair no longer qualifies the start is refused.
+        An opted-in claim with no open submission is rechecked in the same
+        transaction: when its pair no longer qualifies the start is refused.
 
         With `runner` (#70 F2.1), refused unless that runner still runs the
         slot and the slot names no worker yet: a worker's identity is never
@@ -1131,7 +1131,8 @@ class DevicePool:
         Guarded: the slot is still run by `runner` and still names exactly
         the worker that was confirmed gone, so a newer record is never
         dropped. The slot then reads as never started, and a start that
-        fails before any worker can be requeued (#94).
+        fails before any worker can be requeued (#94). The worker's attempt
+        is settled in the same transaction.
         """
 
         def worker(slot: Placement) -> tuple[object, ...]:
@@ -1145,6 +1146,10 @@ class DevicePool:
                     "nothing was started"
                 )
 
+        def settle(connection: sqlite3.Connection) -> None:
+            proof_placement.settle_released(connection, job_id, self.queue.now())
+
+        had_worker = earlier.worker_pid is not None or earlier.remote_started
         self._update_slot(
             job_id,
             owner,
@@ -1152,6 +1157,7 @@ class DevicePool:
             "run_tag = NULL, run_scope = NULL",
             (),
             guard=guard,
+            within=settle if had_worker else None,
             proof=proof,
         )
 
