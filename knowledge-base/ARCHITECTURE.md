@@ -627,9 +627,11 @@ writer owns the lane: `ORCH_REPLAY_ROOT` is unset or equals `ORCH_QA_PROGRESS_RO
 Each tick waits at most 0.2 seconds per lane for new batches. Before a lane's end state
 is stored, the worker reads its last batches and writes the final row with that state's
 exit: `reported` 0, `gap` 1, `timed-out` 124, `cancelled` and `dropped` 143. A restarted
-worker follows its running lanes again, including one that closes on its first tick.
-Each tick also gives a closed lane's unfinished row the same exit, once no older replay
-poll is owed. A follower failure never changes the lane or its verdict
+worker follows its running lanes again, including one that closes or is cancelled on its
+first tick. The final read and write get at most 1.2 seconds per lane. When a close is
+interrupted and the lane later ends another way, storing the new state corrects the exit.
+Each tick also gives a closed lane's unfinished or mismatched row its state's exit, once
+no older replay poll is owed. A follower failure never changes the lane or its verdict
 ([QA follower tests](../tests/test_qa_cloud.py)).
 
 The long-running worker writes a [health heartbeat](../lib/health.py) naming the

@@ -1515,6 +1515,132 @@ def test_follower_finish_errors_never_block_handover_or_verdict(
     assert_no_signed_link(lab)
 
 
+def _cancellable_lab(tmp_path: Path) -> Lab:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    lab.worker.environ = {}
+    _ready_thread(lab)
+    lab.silent.add((0, 1))
+    return lab
+
+
+def _only_lane(lab: Lab) -> LaneRow:
+    [(run_id,)] = lab.run.rows("SELECT run_id FROM qa_runs")
+    [row] = lab.worker._lanes(run_id)
+    return row
+
+
+@_FAKE_BACKEND
+@pytest.mark.parametrize("restart", [False, True], ids=["same-worker", "restarted"])
+def test_cancelled_lane_reads_its_last_batches_after_restart(tmp_path: Path, restart: bool) -> None:
+    lab = _cancellable_lab(tmp_path)
+    lab.tick()
+    row = _only_lane(lab)
+    _put_batch(lab, row, 1, *_edits(row.runner, "t1"))
+    _settle_followers(lab)
+    if restart:
+        _restart(lab)
+    _put_batch(lab, row, 2, *_edits(row.runner, "t2"), batch=2)
+    _cancel_by_new_head(lab)
+    lab.tick()
+
+    assert lab.lanes()[0][3] == "cancelled"
+    assert _final_row(lab, row.lane_id) == (True, *_LANE_EXITS["cancelled"], {"Write": 2})
+
+
+@_FAKE_BACKEND
+def test_cancelled_lane_recovered_after_a_launch_crash_writes_its_row(tmp_path: Path) -> None:
+    lab = _cancellable_lab(tmp_path)
+    _crash_after_launch(lab)
+    row = _only_lane(lab)
+    assert (row.state, row.agent_id) == ("launching", None)
+    _put_batch(lab, row, 1, *_edits(row.runner, "t1"))
+    _restart(lab)
+    _cancel_by_new_head(lab)
+    lab.tick()
+
+    assert lab.lanes()[0][3] == "cancelled"
+    assert _final_row(lab, row.lane_id) == (True, *_LANE_EXITS["cancelled"], {"Write": 1})
+
+
+@contextlib.contextmanager
+def _interrupted_close(lab: Lab) -> Iterator[None]:
+    with lab.run.queue.connect() as connection:
+        connection.execute(
+            "CREATE TRIGGER interrupt_close BEFORE UPDATE OF state ON qa_lanes "
+            "BEGIN SELECT RAISE(FAIL, 'interrupted'); END"
+        )
+    yield
+    with lab.run.queue.connect() as connection:
+        connection.execute("DROP TRIGGER interrupt_close")
+
+
+@_FAKE_BACKEND
+@pytest.mark.parametrize("restart", [False, True], ids=["same-worker", "restarted"])
+@pytest.mark.parametrize("state", ["reported", "cancelled", "dropped"])
+def test_retried_close_corrects_the_exit_of_an_interrupted_one(tmp_path: Path, state: str, restart: bool) -> None:
+    lab = _cancellable_lab(tmp_path)
+    lab.tick()
+    row = _only_lane(lab)
+    _put_batch(lab, row, 1, *_edits(row.runner, "t1"))
+    _settle_followers(lab)
+    lab.silent.clear()
+    with _interrupted_close(lab):
+        lab.tick()
+    assert lab.lanes()[0][3] == "running"
+    assert _final_row(lab, row.lane_id) == (True, *_LANE_EXITS["reported"], {"Write": 1})
+    if restart:
+        _restart(lab)
+    if state == "cancelled":
+        _cancel_by_new_head(lab)
+        lab.tick()
+    elif state == "dropped":
+        lab.worker._plan(lab.worker._active_jobs()[0])
+        lab.worker._drop(row, "evidence-refused")
+    else:
+        lab.tick()
+
+    assert lab.lanes()[0][3] == state
+    assert _final_row(lab, row.lane_id) == (True, *_LANE_EXITS[state], {"Write": 1})
+
+
+@_FAKE_BACKEND
+def test_reconcile_corrects_an_exit_written_after_the_lane_ended(tmp_path: Path) -> None:
+    lab, row = _followed_lab(tmp_path, {})
+    _orphaned_row(lab, row, "cancelled")
+    lab.worker._followers.pop(row.lane_id).follower.finish(0)
+    assert _final_row(lab, row.lane_id)[:3] == (True, *_LANE_EXITS["reported"])
+    lab.tick()
+    assert _final_row(lab, row.lane_id)[:3] == (True, *_LANE_EXITS["cancelled"])
+
+
+@_FAKE_BACKEND
+def test_hung_final_write_never_blocks_handover_or_verdict(tmp_path: Path) -> None:
+    lab, row = _followed_lab(tmp_path, {})
+    _put_batch(lab, row, 1, *_edits(row.runner, "t1"))
+    _settle_followers(lab)
+    release = threading.Event()
+
+    def hang() -> NoReturn:
+        release.wait(30)
+        raise sqlite3.OperationalError("database is locked")
+
+    lab.worker._followers[row.lane_id].follower._session.connect = hang
+    lab.silent.clear()
+    try:
+        began = time.monotonic()
+        lab.tick(2)
+        assert time.monotonic() - began < qa_cloud.TELEMETRY_FINISH_TIMEOUT + 3
+        assert not release.is_set()
+        assert lab.lanes()[0][3:5] == ("reported", None)
+        assert lab.header()["result"] == "PASS"
+        assert _final_row(lab, row.lane_id) == (True, 0, "exit 0", {"Write": 1})
+    finally:
+        release.set()
+    assert [line for line in lab.logs if "follower" in line] == [
+        f"qa lane 1 of {row.run_id}: telemetry follower finish failed (TimeoutError)"
+    ]
+
+
 def test_brief_too_large_drops_telemetry_first(tmp_path: Path) -> None:
     off = _signed_lab(tmp_path / "off")
     off.worker.environ = {telemetry.TELEMETRY_ENV: "off"}
