@@ -1,16 +1,22 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import math
 import re
 import shlex
+import textwrap
+import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
+from lib import cloud_telemetry_collector
 from lib.brief.common import _REPO, _SKILL, _URL, BriefError, code_span, fenced
 from lib.design_contract import MODES
 from lib.factory_md import QA_RUNNERS, QaEvidence, QaLane, validate_qa_prerequisites
@@ -26,11 +32,13 @@ from lib.qa_storage import (
     PASS_OUTPUT,
     STARTUP_PHASES,
     STARTUP_RECEIPT_CAP,
+    TELEMETRY_MAX_BYTES,
     UPLOAD_OUTCOMES,
     UPLOAD_TARGETS,
     LaneLinks,
     UploadLink,
     check_id,
+    lane_prefix,
     pack_key,
 )
 
@@ -71,6 +79,8 @@ _FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 _REPO_PATH = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$")
 _BLOB = re.compile(r"^[0-9a-f]{4,40}$")
 _SETTING = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+_COLLECTOR_EOF = "ORCH_COLLECTOR_EOF"
+_TELEMETRY_RUNNERS = frozenset({"claude-cloud", "cursor-cloud"})
 _LANE_POLICY_KEYS = frozenset({"schema", "reason", "default", "policy", "lane"})
 _ORIGIN_REPO = (
     r"s#/$##;s#\.git$##;s#^("
@@ -127,6 +137,8 @@ class LaneFacts:
     lane_policy: Mapping[str, object] | None = None
     attempt: int = 1
     required_setting: str | None = None
+    lane_id: str | None = None
+    telemetry_counters_only: bool = False
 
 
 def design_ref_ok(ref: str) -> bool:
@@ -182,14 +194,14 @@ _TRACE = {
 
 
 def render_qa_brief(facts: LaneFacts, runner: str) -> str:
-    """The brief for one QA lane. runner is checked and never shown, so both runners get the same bytes."""
+    """The brief for one QA lane. Without a telemetry link, every runner gets the same bytes."""
     _check(facts, runner)
     kind = _KINDS[facts.kind]
     sections = [
         _opening(facts),
         _goal(facts, kind),
         *([_environment_manifest(facts.environment_manifest)] if facts.environment_manifest is not None else []),
-        _commit(facts, kind),
+        _commit(facts, kind, runner),
         _boot(facts),
         _health(facts),
         _driving(facts),
@@ -236,6 +248,13 @@ def _check(facts: LaneFacts, runner: str) -> None:
         raise BriefError(f"{facts.kind!r} is not a lane kind")
     if type(facts.attempt) is not int or facts.attempt < 1:
         raise BriefError("attempt must be a whole number of at least 1")
+    if facts.lane_id is not None:
+        try:
+            check_id(facts.lane_id, "lane_id")
+        except ValueError as error:
+            raise BriefError(str(error)) from None
+    if type(facts.telemetry_counters_only) is not bool:
+        raise BriefError("telemetry_counters_only must be true or false")
     if facts.verify is not None and not _SKILL.fullmatch(facts.verify):
         raise BriefError("verify must be a skill name")
     setting = facts.required_setting
@@ -271,7 +290,7 @@ def _check(facts: LaneFacts, runner: str) -> None:
         _check_lane_policy(facts.lane_policy, facts.lane_config)
     if facts.post_boot is not None:
         _check_post_boot(facts, runner)
-    _check_links(facts)
+    _check_links(facts, runner)
 
 
 def _positive(value: object) -> bool:
@@ -404,7 +423,7 @@ def _environment_manifest(manifest: Mapping[str, object]) -> str:
     )
 
 
-def _check_links(facts: LaneFacts) -> None:
+def _check_links(facts: LaneFacts, runner: str) -> None:
     links = facts.links
     for name, link in (("result", links.result), ("bundle", links.bundle), ("verdict", links.verdict)):
         if not _URL.fullmatch(link.url):
@@ -426,6 +445,8 @@ def _check_links(facts: LaneFacts) -> None:
         raise BriefError("each startup receipt upload needs an https:// link")
     if links.heartbeat and not _URL.fullmatch(links.heartbeat.url):
         raise BriefError("the heartbeat upload needs an https:// link")
+    if links.telemetry is not None:
+        _check_telemetry(facts, links.telemetry, runner)
     try:
         expected = {pack_key(pack) for pack in pack_ids(facts.scenarios)}
     except ValueError:
@@ -433,6 +454,28 @@ def _check_links(facts: LaneFacts) -> None:
     keys = [link.key for link in links.packs]
     if len(set(keys)) != len(keys) or set(keys) != expected:
         raise BriefError("the lane needs one download link for each pack its scenarios name, and no other")
+
+
+def _check_telemetry(facts: LaneFacts, link: UploadLink, runner: str) -> None:
+    if runner not in _TELEMETRY_RUNNERS:
+        raise BriefError(f"a {runner} lane takes no telemetry link")
+    if facts.lane_id is None:
+        raise BriefError("a telemetry link needs the lane's lane_id")
+    if not _URL.fullmatch(link.url):
+        raise BriefError("the telemetry upload needs an https:// link")
+    try:
+        prefix = f"{lane_prefix(facts.repo, facts.run_id, facts.lane)}telemetry/a{facts.attempt}/"
+    except ValueError as error:
+        raise BriefError(str(error)) from None
+    if link.key != prefix:
+        raise BriefError("the telemetry link must cover this run, lane and attempt only")
+    fields = link.fields
+    if not isinstance(fields, Mapping) or not all(isinstance(text, str) for item in fields.items() for text in item):
+        raise BriefError("the telemetry form fields must be text")
+    if any(name.lower() == "key" for name in fields):
+        raise BriefError("the telemetry form must leave the object key to the collector")
+    if type(link.max_bytes) is not int or not 1 <= link.max_bytes <= TELEMETRY_MAX_BYTES:
+        raise BriefError(f"the telemetry byte cap must be 1 to {TELEMETRY_MAX_BYTES}")
 
 
 def pack_ids(scenarios: tuple[Scenario, ...]) -> tuple[str, ...]:
@@ -746,7 +789,54 @@ def _repository_check(facts: LaneFacts, kind: _Kind) -> str:
     ))
 
 
-def _commit(facts: LaneFacts, kind: _Kind) -> str:
+@lru_cache(maxsize=1)
+def _collector_payload(path: str) -> str:
+    packed = base64.b64encode(zlib.compress(Path(path).read_bytes(), level=9)).decode("ascii")
+    return "\n".join(textwrap.wrap(packed, 100))
+
+
+def _collector_dir(facts: LaneFacts) -> str:
+    return f'"${{HOME:-/tmp}}/.orch-telemetry/{facts.run_id}-{facts.lane}-{facts.attempt}"'
+
+
+def _collector_start(facts: LaneFacts, link: UploadLink, runner: str) -> str:
+    config = {
+        "url": link.url,
+        "fields": dict(link.fields),
+        "prefix": link.key,
+        "job_id": facts.lane_id,
+        "attempt": facts.attempt,
+        "harness": runner.removesuffix("-cloud"),
+        "max_bytes": link.max_bytes,
+        "counters_only": facts.telemetry_counters_only,
+    }
+    return "\n".join((
+        f"( umask 077 && d={_collector_dir(facts)} && mkdir -p \"$d\" &&",
+        f"python3 -I - \"$d\" <<'{_COLLECTOR_EOF}' &&",
+        "import base64, json, os, sys, zlib",
+        "d = sys.argv[1]",
+        f"config = {config!a}",
+        'config.update(cwd=os.getcwd(), state_dir=os.path.join(d, "state"))',
+        'source = zlib.decompress(base64.b64decode("""',
+        _collector_payload(cloud_telemetry_collector.__file__),
+        '"""))',
+        'with open(os.path.join(d, "collector.py"), "wb") as out:',
+        "    out.write(source)",
+        'with open(os.path.join(d, "config.json"), "w") as out:',
+        "    json.dump(config, out)",
+        _COLLECTOR_EOF,
+        'python3 -I "$d/collector.py" start --config "$d/config.json" ) >/dev/null 2>&1 || true',
+    ))
+
+
+def _collector_stop(facts: LaneFacts) -> str:
+    return (
+        f'( d={_collector_dir(facts)}; [ ! -f "$d/config.json" ] || '
+        'python3 -I "$d/collector.py" stop --config "$d/config.json" ) >/dev/null 2>&1 || true'
+    )
+
+
+def _commit(facts: LaneFacts, kind: _Kind, runner: str) -> str:
     sha = _tested(facts, kind)
     declared = _has_prerequisites(facts)
     quiet = " --quiet" if declared else ""
@@ -770,6 +860,13 @@ def _commit(facts: LaneFacts, kind: _Kind) -> str:
         receipts = (
             "\n\nRun the block as written, including the heartbeat helper before checkout. "
             "Never retry a startup receipt or heartbeat. Failed observations never stop the lane or change its result."
+        )
+    if facts.links.telemetry is not None:
+        lines.insert(0, _collector_start(facts, facts.links.telemetry, runner))
+        receipts += (
+            "\n\nOnce the repository check passes, the block starts the factory's telemetry collector, which uploads "
+            "this session's progress until Hand-over. It prints nothing and never changes the lane's result. "
+            "Do not debug or retry it."
         )
     if declared:
         lines.append(_prerequisite_check(facts, kind))
@@ -1362,6 +1459,7 @@ def _handover(facts: LaneFacts) -> str:
         ))
 
     script = "\n".join((
+        *((_collector_stop(facts),) if facts.links.telemetry is not None else ()),
         f"( s={state}; mkdir -p $s; b=$s/bundle-{facts.lane}.tar.gz",
         f"[ -s $s.end ] || echo $(($(date +%s) + {HANDOVER_BUDGET_SECONDS})) > $s.end; e=$(cat $s.end)",
         'left() { r=$((e - $(date +%s))); [ $r -gt 0 ] || { echo "hand-over: $1 out of time"; return 1; }; '
