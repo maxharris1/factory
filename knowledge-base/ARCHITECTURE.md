@@ -104,8 +104,13 @@ and `split_lineage` first, then a trusted login's `Follow-up of` or `Split from`
 cycle stores 1,000,000 for both depths. Stored depths are never recomputed, so a retry or
 a later round on the same PR keeps them after the source issue is edited. If an issue read
 fails, no depth is stored, and the filing and the PR's done wake wait for a later poll.
-With the key unset, no issue is read for depth and none is stored. Nothing enforces the
-limit yet ([depth tests](../tests/test_followup_depth.py)).
+With the key unset, no issue is read for depth and none is stored. When the stored
+follow-up depth is at the limit or over it, the drain adds the findings to the
+repository's newest over-limit issue if that issue is open, still has the backlog label,
+lacks the intake label and is not the PR's own source issue. Otherwise it files a new
+issue under `follow_up.backlog_label`. The done wake never names that issue, so nobody
+is asked to triage it. The blocking findings in the same verdict still queue a fix
+([depth tests](../tests/test_followup_depth.py)).
 
 Review and QA can overlap. A successful journey and a valid review defect can coexist.
 A changed head or a resumed run needs its own evidence reconciliation. Use

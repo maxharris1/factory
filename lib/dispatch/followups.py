@@ -7,6 +7,9 @@ after the comment pass and before a done wake. A PR's first row files an issue
 with only the bootstrap backlog label or no labels. A later row adds its
 findings as a comment on the PR's newest parked issue. It must be open, lack
 the intake label and have no prior automatic closure by the stale sweep.
+A row whose source issue is at follow_up.max_depth or deeper joins the repo's
+newest backlog issue if that one is still open and parked, else it files a new
+one with the backlog label. While the limit holds, no done wake names it.
 Rows go pending -> filed (the issue holds the findings) -> commented (the PR
 links it). Each tracker write first looks for its marker, so a crash between
 a write and its status update never writes twice.
@@ -331,7 +334,7 @@ class Followups:
                 """,
                 key,
             ).fetchall()
-        parked = self._latest_issue(ticket)
+        parked = self._latest_promotable_issue(ticket, ("filed", "commented", "auto_closed"))
         for wake in wakes:
             detail = json.loads(wake["detail"])
             if parked is not None:
@@ -370,19 +373,30 @@ class Followups:
         if not rows:
             return
         actions = self.port._review_actions(ticket)
+        limit = ticket.factory.followup_max_depth
         for row in rows:
             comment_id = str(row["comment_id"])
             issue_number = row["issue_number"]
             if row["status"] == "pending":
-                if (
-                    issue_number is None
-                    and ticket.factory.followup_max_depth is not None
-                    and (row["followup_depth"] is None or row["split_depth"] is None)
-                ):
-                    source = row["source_issue"] or _source_or_pr_number(ticket)
-                    self._set_depths(key, comment_id, source, self._source_depths(ticket, actions, source))
+                labels = _backlog_labels(row["labels"])
+                over_limit = False
+                if issue_number is None and limit is not None:
+                    depth = row["followup_depth"]
+                    if depth is None or row["split_depth"] is None:
+                        source = row["source_issue"] or _source_or_pr_number(ticket)
+                        depths = self._source_depths(ticket, actions, source)
+                        self._set_depths(key, comment_id, source, depths)
+                        depth = depths.followup_depth
+                    over_limit = depth >= limit
+                    if over_limit:
+                        labels = (ticket.factory.follow_up_backlog_label,)
+                        self._set_labels(key, comment_id, labels)
                 if issue_number is None and row["addition"] is not None:
-                    issue_number = self._parked_issue(ticket, actions)
+                    issue_number = (
+                        self._open_backlog_issue(ticket, actions)
+                        if over_limit
+                        else self._parked_issue(ticket, actions)
+                    )
                     if issue_number is None:
                         self._drop_addition(key, comment_id)
                     else:
@@ -392,7 +406,7 @@ class Followups:
                         ticket,
                         str(row["title"]),
                         str(row["body"]),
-                        _backlog_labels(row["labels"]),
+                        labels,
                         followup_marker(comment_id),
                         float(row["created_at"]),
                     )
@@ -439,12 +453,38 @@ class Followups:
             )
             connection.commit()
 
+    def _set_labels(self, key: tuple[str, str], comment_id: str, labels: tuple[str, ...]) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                "UPDATE followup_filings SET labels = ? WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
+                (json.dumps(labels), *key, comment_id),
+            )
+            connection.commit()
+
     def _parked_issue(self, ticket: TrackedTicket, actions: ReviewActions) -> int | None:
-        number = self._latest_parked_issue(ticket)
+        return self._usable_issue(ticket, actions, self._latest_promotable_issue(ticket, ("filed", "commented")))
+
+    def _open_backlog_issue(self, ticket: TrackedTicket, actions: ReviewActions) -> int | None:
+        with self.connect() as connection:
+            number = connection.execute(
+                """
+                SELECT MAX(issue_number) FROM followup_filings
+                WHERE repo = ? AND followup_depth >= ? AND status IN ('filed', 'commented')
+                  AND issue_number != ?
+                """,
+                (ticket.repo.lower(), ticket.factory.followup_max_depth, _source_or_pr_number(ticket)),
+            ).fetchone()[0]
+        return self._usable_issue(ticket, actions, number, ticket.factory.follow_up_backlog_label)
+
+    def _usable_issue(
+        self, ticket: TrackedTicket, actions: ReviewActions, number: int | None, required_label: str | None = None
+    ) -> int | None:
         if number is None:
             return None
         labels = actions.open_issue_labels(ticket, number)
         if labels is None or ticket.intake_label in labels:
+            return None
+        if required_label is not None and required_label.casefold() not in {label.casefold() for label in labels}:
             return None
         takers = self._takers(ticket.repo)
         if takers is not None and not all(
@@ -453,27 +493,21 @@ class Followups:
             return None  # somebody else has it now
         return number
 
-    def _latest_parked_issue(self, ticket: TrackedTicket) -> int | None:
+    def _latest_promotable_issue(self, ticket: TrackedTicket, statuses: tuple[str, ...]) -> int | None:
+        repo = ticket.repo.lower()
+        marks = ", ".join("?" for _ in statuses)
         with self.connect() as connection:
             row = connection.execute(
-                """
+                f"""
                 SELECT issue_number FROM followup_filings
-                WHERE repo = ? AND ticket_id = ? AND status IN ('filed', 'commented')
+                WHERE repo = ? AND ticket_id = ? AND status IN ({marks})
+                  AND issue_number NOT IN (
+                    SELECT issue_number FROM followup_filings
+                    WHERE repo = ? AND followup_depth >= ? AND issue_number IS NOT NULL
+                  )
                 ORDER BY created_at DESC, comment_id DESC LIMIT 1
                 """,
-                (ticket.repo.lower(), ticket.ticket_id),
-            ).fetchone()
-        return None if row is None else int(row["issue_number"])
-
-    def _latest_issue(self, ticket: TrackedTicket) -> int | None:
-        with self.connect() as connection:
-            row = connection.execute(
-                """
-                SELECT issue_number FROM followup_filings
-                WHERE repo = ? AND ticket_id = ? AND status != 'pending'
-                ORDER BY created_at DESC, comment_id DESC LIMIT 1
-                """,
-                (ticket.repo.lower(), ticket.ticket_id),
+                (repo, ticket.ticket_id, *statuses, repo, ticket.factory.followup_max_depth),
             ).fetchone()
         return None if row is None else int(row["issue_number"])
 
