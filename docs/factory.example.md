@@ -4,7 +4,7 @@ tickets: github
 # mode: bootstrap
 # follow_up:
 #   backlog_label: hardening-backlog
-#   max_depth: 1  # optional; recommended for a greenfield project. How many automatic follow-up promotions may chain from one original ticket; 0 disables automatic promotion. Omitted, they may chain without limit. The limit is not enforced yet, but setting any value, 0 included, turns on depth tracking: before filing a follow-up, Factory reads the source issue and its ancestors as needed and stores the source issue's depths. If a read fails, the follow-up and the PR's done wake wait until a later poll succeeds
+#   max_depth: 1  # optional; recommended for a greenfield project. How many automatic follow-up promotions may chain from one original ticket; 0 disables automatic promotion. Omitted, they may chain without limit. Follow-ups past the limit are parked under backlog_label, in any mode, and the done wake does not name them. Setting any value, 0 included, turns on depth tracking: before filing a follow-up, Factory reads the source issue and its ancestors as needed and stores the source issue's depths. If a read fails, the follow-up and the PR's done wake wait until a later poll succeeds
 #
 # For a new GitHub project, bootstrap defaults to 900 padded lines, 8 criteria
 # and a padding factor of 1.2. The first review takes one focused pass. Only
