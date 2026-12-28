@@ -55,6 +55,7 @@ from lib.followups import (
 )
 from lib.handoff import HandoffError, parse_comment, plan_deletions, plan_estimate
 from lib.journeys import Journey, QaCheck, QaPlan, qa_plan
+from lib.pr_title import SOURCES_TABLE
 from lib.queue import STOPPED_BY_APPROVER, Job, JobRequest, SQLiteJobQueue
 
 if TYPE_CHECKING:
@@ -1357,6 +1358,8 @@ class PlanCoordinator:
             ):
                 connection.commit()
                 return True, "stale-plan"
+            if over_size is not None:
+                self._record_plan_source(connection, ticket)
             if check.parts:
                 connection.execute(
                     """
@@ -1595,6 +1598,16 @@ class PlanCoordinator:
             comment_id=comment_id,
             plan_url=plan_url,
             parent_labels=parent_labels,
+        )
+
+    def _record_plan_source(self, connection: sqlite3.Connection, ticket: TrackedTicket) -> None:
+        """Keep the PR's source issue with its over-size plan, so split_undecided finds the PR
+        even when the poll has not recorded the source."""
+        if ticket.factory.tickets != "github" or ticket.source_issue is None:
+            return
+        connection.execute(
+            f"INSERT OR IGNORE INTO {SOURCES_TABLE} (repo, ticket_id, source, pr_number) VALUES (?, ?, ?, ?)",
+            (ticket.repo.lower(), ticket.ticket_id, ticket.source_issue, ticket.ticket_id),
         )
 
     def _split_limit(self, ticket: TrackedTicket) -> str | None:

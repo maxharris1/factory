@@ -842,6 +842,36 @@ def test_a_part_filed_by_hand_leaves_the_parent_open_while_its_split_is_undecide
     assert parent(github)["state"] == "closed"
 
 
+@pytest.mark.parametrize(
+    ("pr", "source", "state"),
+    [("500", f"#{PARENT}", "open"), (str(PARENT), None, "open"), ("500", f"#{PARENT}0", "closed")],
+    ids=["its-source-issue", "names-no-source-issue", "another-source-issue"],
+)
+def test_a_capped_pr_the_feeder_never_fed_keeps_only_its_own_parent_open(
+    tmp_path: Path, pr: str, source: str | None, state: str
+) -> None:
+    feeder, queue, github, clock = board(tmp_path, {11: split_from(PARENT)})
+    with queue.connect() as connection:
+        connection.executescript(
+            "CREATE TABLE ticket_state (repo TEXT, ticket_id TEXT, workflow_state TEXT);"
+            "CREATE TABLE plan_events (repo TEXT, ticket_id TEXT, comment_id TEXT, outcome TEXT);"
+            "CREATE TABLE ticket_sources (repo TEXT, ticket_id TEXT, source TEXT, pr_number TEXT);"
+        )
+        connection.execute("INSERT INTO ticket_state VALUES (?, ?, 'waiting-max')", (REPO, pr))
+        connection.execute("INSERT INTO plan_events VALUES (?, ?, '77', 'waiting-max-size')", (REPO, pr))
+        if source is not None:
+            connection.execute("INSERT INTO ticket_sources VALUES (?, ?, ?, ?)", (REPO, pr, source, pr))
+
+    close(github, clock, 11)
+    recheck(feeder, clock)
+    assert parent(github)["state"] == state
+
+    with queue.connect() as connection:
+        connection.execute("UPDATE ticket_state SET workflow_state = 'abandoned'")
+    recheck(feeder, clock)
+    assert parent(github)["state"] == "closed"
+
+
 def test_a_live_parent_whose_plan_proposed_no_split_still_closes_with_its_parts(tmp_path: Path) -> None:
     feeder, queue, github, clock = board(tmp_path, {11: split_from(PARENT)})
     propose_split(queue, PARENT, "queued-plan-build", "building")

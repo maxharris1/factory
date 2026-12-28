@@ -1723,8 +1723,11 @@ def test_lineage_partial_split_child_keeps_its_exclusion_when_the_retry_is_rejec
     assert state_of(tmp_path, business)[0] == state_of(tmp_path, unrelated)[0] == "fed"
 
 
-@pytest.mark.parametrize("author", ["split-bot", "maxharris1"])
-def test_lineage_partial_split_parent_stays_open_until_its_pr_ends(tmp_path: Path, author: str) -> None:
+@pytest.mark.parametrize(
+    ("filed", "author"),
+    [("part-before-the-cap", "split-bot"), ("part-before-the-cap", "maxharris1"), ("part-by-hand", "maxharris1")],
+)
+def test_lineage_partial_split_parent_stays_open_until_its_pr_ends(tmp_path: Path, filed: str, author: str) -> None:
     flow = RiskSplitFlow(tmp_path, risk="high", issue_body=SPLIT_PARENT)
     (tmp_path / "orch.db").symlink_to(flow.queue.path)
     with flow.queue.connect() as connection:
@@ -1745,18 +1748,27 @@ def test_lineage_partial_split_parent_stays_open_until_its_pr_ends(tmp_path: Pat
         clock[0] += 200
         feeder.feed_once()
 
-    flow.actions.crash_after_create = True
-    with pytest.raises(SystemExit):
-        flow.plan("500", "ac=met", estimated(300, SPLIT_PLAN))
-    flow.actions.crash_after_create = False
-    flow.factory = replace(flow.factory, split_max_depth=1)
-    flow.poll()
-    assert flow.state()["workflow_state"] == "waiting-max"
-    assert list(flow.actions.issues) == [300]
-    for number, (title, text, labels) in flow.actions.issues.items():
-        github.filed[(SPLIT, number)] = {
-            "title": title, "body": text, "state": "open", "labels": labels, "author": author,
+    if filed == "part-by-hand":
+        flow.factory = replace(flow.factory, split_max_depth=1)
+        assert flow.plan("500", "ac=met", estimated(300, SPLIT_PLAN)) == "waiting-max-size"
+        assert flow.actions.issues == {}
+        github.filed[(SPLIT, 300)] = {
+            "title": "Gate", "body": f"Split from #{PARENT}\n\n## Acceptance criteria\n- ac-1: Gate honors the check.\n",
+            "state": "open", "labels": (), "author": author,
         }
+    else:
+        flow.actions.crash_after_create = True
+        with pytest.raises(SystemExit):
+            flow.plan("500", "ac=met", estimated(300, SPLIT_PLAN))
+        flow.actions.crash_after_create = False
+        flow.factory = replace(flow.factory, split_max_depth=1)
+        flow.poll()
+        assert list(flow.actions.issues) == [300]
+        for number, (title, text, labels) in flow.actions.issues.items():
+            github.filed[(SPLIT, number)] = {
+                "title": title, "body": text, "state": "open", "labels": labels, "author": author,
+            }
+    assert flow.state()["workflow_state"] == "waiting-max"
 
     clock[0] += 60
     github.close_issue(SPLIT, 300, completed=True)

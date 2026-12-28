@@ -7,6 +7,7 @@ import sqlite3
 from lib import attention, epoch
 from lib.dispatch.constants import TERMINAL_STATES
 from lib.main_fix import MAIN_FIX_TABLE
+from lib.pr_title import SOURCES_TABLE
 from lib.queue import _has_table, ensure_priority_table, rank
 
 FEEDER_TABLE = "feeder_items"
@@ -224,7 +225,13 @@ def split_undecided(connection: sqlite3.Connection, repo: str, issue: int) -> bo
     Until that PR ends, the parts found on GitHub may not be all of the work."""
     if not (_has_merge_states(connection) and _has_table(connection, "plan_events")):
         return False
-    pulls = f"SELECT ticket_id FROM {FEEDER_TABLE} WHERE repo = :repo AND issue = :key AND tracker = 'github'"
+    # A PR that names no source issue is its own split parent.
+    pulls = (
+        f"SELECT :key UNION SELECT ticket_id FROM {FEEDER_TABLE}"
+        " WHERE repo = :repo AND issue = :key AND tracker = 'github'"
+    )
+    if _has_table(connection, SOURCES_TABLE):
+        pulls += f" UNION SELECT ticket_id FROM {SOURCES_TABLE} WHERE repo = :repo AND source = '#' || :key"
     if _has_table(connection, "split_lineage"):
         pulls += (
             " UNION SELECT CAST(parent_pr AS TEXT) FROM split_lineage"
