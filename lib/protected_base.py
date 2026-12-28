@@ -41,6 +41,12 @@ def _checks_green(read: Callable, sha: str, patterns: tuple[str, ...], required:
     if any(r.get("head_sha") != sha or r.get("status") != "completed"
            or r.get("conclusion") not in ("success", "neutral", "skipped") for r in rows):
         return False
+    combined = read(f"commits/{sha}/status?per_page=100")
+    statuses = _rows(combined, "statuses")
+    if combined.get("sha") != sha or (statuses and combined.get("state") != "success"):
+        return False
+    if any(s.get("state") != "success" for s in statuses):
+        return False
     passed = [r["name"] for r in rows if r["conclusion"] == "success"]
     if not passed:
         return False
@@ -48,8 +54,10 @@ def _checks_green(read: Callable, sha: str, patterns: tuple[str, ...], required:
         matches = [r for r in rows if fnmatchcase(r["name"], pattern)]
         if not matches or any(r["conclusion"] != "success" for r in matches):
             return False
-    return all(name in passed and all(r["conclusion"] == "success" for r in rows if r["name"] == name)
-               for name in required)
+    contexts = {s["context"] for s in statuses}
+    return all((name in passed or name in contexts) and all(
+        r["conclusion"] == "success" for r in rows if r["name"] == name
+    ) for name in required)
 
 
 def blocker(read: Callable, base: str, head: str, patterns: tuple[str, ...]) -> str | None:
@@ -74,6 +82,8 @@ def blocker(read: Callable, base: str, head: str, patterns: tuple[str, ...]) -> 
     for label, revision in (("base", tip), ("candidate", head)):
         if not _checks_green(read, revision, patterns, required):
             return f"{label} checks not verified at {revision[:12]}"
+    if read(f"rules/branches/{branch}?per_page=100") != rules:
+        return "branch restrictions changed during CI verification"
     if read(f"branches/{branch}")["commit"]["sha"] != tip:
         return "base changed during CI verification"
     return None

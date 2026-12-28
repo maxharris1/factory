@@ -26,6 +26,7 @@ def evidence():
         ]},
     }
     for commit in BASE, HEAD:
+        response[f"commits/{commit}/status?per_page=100"] = dict(sha=commit, total_count=0, statuses=[])
         response[checks(commit)] = dict(total_count=3, check_runs=[
             dict(head_sha=commit, name=name, status="completed", conclusion="success")
             for name in ("build", "test 1", "preview")
@@ -138,3 +139,18 @@ def test_default_policy_does_not_need_push_workflows(tmp_path):
     board.actions.protected_base_wait = lambda *a, **kw: "would block"
     board.poll()
     assert board.actions.merges == [(True, member.head)]
+
+
+@pytest.mark.parametrize("state", ["pending", "failure", "error"])
+def test_base_commit_status_still_blocks(state):
+    data = evidence()
+    data[f"commits/{BASE}/status?per_page=100"] = dict(
+        sha=BASE, state=state, total_count=1, statuses=[dict(context="release", state=state)]
+    )
+    assert check(data)
+
+
+def test_lock_arriving_during_read_stops_merge():
+    data = evidence()
+    policy = iter([data[RULES], [{"type": "update"}]])
+    assert "restrictions" in blocker(lambda k: next(policy) if k == RULES else data[k], "main", HEAD, ())
