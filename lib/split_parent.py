@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from lib.followups import split_record
@@ -28,6 +28,38 @@ class SplitParentGitHub(Protocol):
 
 def _done(child: IssueRecord, merged: Collection[int]) -> bool:
     return (child.state == "closed" and child.reason == "completed") or child.number in merged
+
+
+def _not_planned(child: IssueRecord) -> bool:
+    return child.state == "closed" and child.reason == "not_planned"
+
+
+def _finished_replacements(
+    parent: int,
+    siblings: Mapping[int, IssueRecord],
+    merged: Collection[int],
+    parts_of: Callable[[int], Sequence[IssueRecord]],
+) -> dict[int, list[int]] | None:
+    def unfinished(parts: Iterable[IssueRecord]) -> bool:
+        return not all(_done(part, merged) or _not_planned(part) for part in parts)
+
+    if unfinished(siblings.values()):
+        return None
+    seen = {parent, *siblings}
+    replaced: dict[int, list[int]] = {}
+    unread = [child for child in siblings.values() if not _done(child, merged)]
+    while unread:
+        child = unread.pop()
+        parts = [part for part in parts_of(child.number) if part.number not in seen]
+        if unfinished(parts):
+            return None
+        if not _done(child, merged):
+            if not parts:
+                return None
+            replaced[child.number] = [part.number for part in parts]
+        seen.update(part.number for part in parts)
+        unread += parts
+    return replaced
 
 
 def split_evidence(
@@ -68,10 +100,18 @@ def close_split_parent(
     siblings.update((child.number, child) for child in triggers)
     if not siblings:
         return "no-parts"
-    if not all(_done(child, merged) for child in siblings.values()):
+    replaced = _finished_replacements(
+        parent, siblings, merged,
+        lambda number: trusted_parts(number, github.split_children(repo, number)),
+    )
+    if replaced is None:
         return "parts-open"
     marker = f"<!-- orch-split-closed parent={parent} -->"
-    parts = ", ".join(f"#{number}" for number in sorted(siblings))
+    by = {number: ", ".join(f"#{part}" for part in parts) for number, parts in replaced.items()}
+    parts = ", ".join(
+        f"#{number} (replaced by {by[number]})" if number in by else f"#{number}"
+        for number in sorted({*siblings, *(part for parts in replaced.values() for part in parts)})
+    )
     body = (
         f"{marker}\nAll parts of this split have merged (or closed completed): {parts}."
     )
