@@ -141,6 +141,16 @@ later red head of the streak adds one comment with its log to the open issue,
 once per head by a marker, under the row's claim. A head whose log read fails
 posts nothing until a later poll reads it.
 
+Follow-up depth (#7784): with factory.md `follow_up.max_depth` set, a GitHub ticket
+whose feed has not begun and whose follow-up ancestry is past the limit is parked
+once: the feeder comments, adds `follow_up.backlog_label` and removes the intake
+label. A `followup_depth_parks` row keeps GitHub's time for that intake label, and a
+later one from a trusted login releases the ticket and the parts it is split into.
+Natural intake makes the same check before it opens a PR and parks the ticket the same
+way, but leaves the natural label on, which releases nothing. The ancestry is read again
+on every poll until the feed begins, and a ticket whose ancestry cannot be read waits for
+the next poll.
+
 Stacked branches (#205, lib/branch_stack.py): a ticket whose branch already
 exists and carries commits of another open PR is `waiting-blocked` until
 that PR merges, with one Grok `blocked` wake per set of such PRs. The branch

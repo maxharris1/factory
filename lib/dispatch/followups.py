@@ -27,7 +27,16 @@ from typing import Protocol, runtime_checkable
 
 from lib.dispatch.helpers import _comment_link
 from lib.dispatch.linear_inventory import SQLiteLinearOpenInventoryStore
-from lib.dispatch.plan import CYCLE_DEPTH, IssueDepths, read_depths, source_issue_number, trusted_github_logins
+from lib.dispatch.plan import (
+    CYCLE_DEPTH,
+    IssueDepths,
+    RecoveredFiling,
+    fed_issue,
+    read_ancestry,
+    source_issue_number,
+    store_recovered_filings,
+    trusted_github_logins,
+)
 from lib.dispatch.types import Comment, ForeignTicketError, ReviewActions, TrackedTicket
 from lib.feeder_gates import Ref, github_ref
 from lib.followups import (
@@ -220,8 +229,9 @@ def _backlog_labels(raw: str) -> tuple[str, ...]:
     return tuple(labels) if len(labels) == 1 else ()
 
 
-def _source_or_pr_number(ticket: TrackedTicket) -> int:
-    return source_issue_number(ticket) or int(ticket.pr_number or ticket.ticket_id)
+def _source_or_pr_number(connection: sqlite3.Connection, ticket: TrackedTicket) -> int:
+    pr = int(ticket.pr_number or ticket.ticket_id)
+    return source_issue_number(ticket) or fed_issue(connection, ticket.repo, pr) or pr
 
 
 def _depth_limit(ticket: TrackedTicket) -> int | None:
@@ -291,7 +301,7 @@ class Followups:
                 json.dumps([factory.follow_up_backlog_label] if factory.mode == "bootstrap" else []),
                 self.queue.now(),
                 addition,
-                _source_or_pr_number(ticket),
+                _source_or_pr_number(connection, ticket),
             ),
         )
 
@@ -389,18 +399,10 @@ class Followups:
                 if issue_number is not None and not actions.issue_has_marker(ticket.repo, int(issue_number), marker):
                     issue_number = None  # it may have closed or left the park since it was chosen
                 labels = _backlog_labels(row["labels"])
-                over_limit = False
-                if issue_number is None and limit is not None:
-                    depth = row["followup_depth"]
-                    if depth is None or row["split_depth"] is None:
-                        source = row["source_issue"] or _source_or_pr_number(ticket)
-                        depths = self._source_depths(ticket, actions, source)
-                        self._set_depths(key, comment_id, source, depths)
-                        depth = depths.followup_depth
-                    over_limit = depth >= limit
-                    if over_limit:
-                        labels = (ticket.factory.follow_up_backlog_label,)
-                        self._set_labels(key, comment_id, labels)
+                over_limit = limit is not None and self._pending_depth(ticket, actions, row) >= limit
+                if issue_number is None and over_limit:
+                    labels = (ticket.factory.follow_up_backlog_label,)
+                    self._set_labels(key, comment_id, labels)
                 if issue_number is None and row["addition"] is not None:
                     issue_number = (
                         self._open_backlog_issue(ticket, actions)
@@ -435,6 +437,22 @@ class Followups:
             )
             self._set_status(key, comment_id, "commented", issue_number)
 
+    def _pending_depth(self, ticket: TrackedTicket, actions: ReviewActions, row: sqlite3.Row) -> int:
+        source, depth = row["source_issue"], row["followup_depth"]
+        stored = depth is not None and row["split_depth"] is not None
+        if source is None or str(source) == ticket.ticket_id:
+            with self.connect() as connection:
+                resolved = _source_or_pr_number(connection, ticket)
+            stored = stored and resolved == source
+            source = resolved
+        if stored:
+            return int(depth)
+        depths = self._source_depths(ticket, actions, source)
+        with self.connect() as connection:
+            store_recovered_filings(connection, ticket.repo, (RecoveredFiling(ticket.ticket_id, source, depths),))
+            connection.commit()
+        return depths.followup_depth
+
     def _source_depths(self, ticket: TrackedTicket, actions: ReviewActions, source: int) -> IssueDepths:
         with self.connect() as connection:
             stored = connection.execute(
@@ -449,19 +467,10 @@ class Followups:
             if stored is not None:
                 return IssueDepths(*stored)
             trusted = trusted_github_logins(self.port.trusted_logins, self.port.wake_routes, ticket.repo)
-            return read_depths(connection, ticket.repo, source, actions.read_followup_issue, trusted)
-
-    def _set_depths(self, key: tuple[str, str], comment_id: str, source: int, depths: IssueDepths) -> None:
-        with self.connect() as connection:
-            connection.execute(
-                """
-                UPDATE followup_filings SET source_issue = ?, followup_depth = ?, split_depth = ?
-                WHERE repo = ? AND ticket_id = ? AND comment_id = ?
-                  AND (followup_depth IS NULL OR split_depth IS NULL)
-                """,
-                (source, depths.followup_depth, depths.split_depth, *key, comment_id),
-            )
+            found = read_ancestry(connection, ticket.repo, source, actions.read_followup_issue, trusted)
+            store_recovered_filings(connection, ticket.repo, found.recovered)
             connection.commit()
+            return found.depths
 
     def _set_labels(self, key: tuple[str, str], comment_id: str, labels: tuple[str, ...]) -> None:
         with self.connect() as connection:
@@ -480,9 +489,9 @@ class Followups:
                 """
                 SELECT MAX(issue_number) FROM followup_filings
                 WHERE repo = ? AND followup_depth >= ? AND status IN ('filed', 'commented')
-                  AND issue_number != ?
+                  AND issue_number != ? AND labels != '[]'
                 """,
-                (ticket.repo.lower(), _depth_limit(ticket), _source_or_pr_number(ticket)),
+                (ticket.repo.lower(), _depth_limit(ticket), _source_or_pr_number(connection, ticket)),
             ).fetchone()[0]
         return self._usable_issue(ticket, actions, number, ticket.factory.follow_up_backlog_label)
 

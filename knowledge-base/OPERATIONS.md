@@ -22,6 +22,13 @@ parked issues open. To release one, remove its backlog label (by default
 and [natural intake](../tests/test_natural_intake.py) skip the issue. The
 [stale sweep](../tests/test_followups.py) checks the label recorded at filing.
 
+With `follow_up.max_depth` set, the feeder parks an issue past the limit the first time it
+gets the intake label or the natural intake label, even one whose backlog label you removed.
+It comments with the depth and the limit. To build the issue anyway, have a trusted login
+add the intake label after the park; the feeder then removes the backlog label itself. The
+natural intake label releases nothing
+([intake cases](../tests/test_followup_depth.py)).
+
 ## Check who may approve
 
 An approval is a go that lifts a cap or sends a held PR back, a hold ok, a retry,
