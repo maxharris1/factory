@@ -65,7 +65,8 @@ Setting follow_up.max_depth, to 0 or more, turns on depth tracking: before a
 follow-up is filed, the dispatcher reads the source issue and its ancestors as
 needed and stores the source issue's depths. A failed read defers the filing and
 the PR's done wake to a later poll. Absent, no issue is read for depth and none
-is stored. The limit itself is not enforced yet: issue #7766's later parts do that.
+is stored. A follow-up whose source issue is at the limit or deeper is parked
+under follow_up.backlog_label in any mode, and the done wake does not name it.
 
 review.start_before_ci is optional (issue #262): a boolean, default false.
 True queues the review as soon as a trusted ready lands while CI is still
