@@ -521,7 +521,9 @@ as background and `Task` as foreground. Only foreground replies are reduced to
 message ID and usage. The collector skips a later matching `queued_command`
 and forwards only the IDs and status of other queued notifications. Thinking records
 carry Claude's reported duration in milliseconds. The batch header carries the model
-and a running count of main-thread prompts and tool-result records. At finish the
+and a turn count: the latest prompt's `turnPosition.turnIndex` plus the main
+thread's tool-result records. A foreground subagent's prompt is sent without its
+text. At finish the
 [follower](../lib/cloud_telemetry.py) uses the highest reported count for turns
 ([collector and follower tests](../tests/test_cloud_telemetry.py)).
 

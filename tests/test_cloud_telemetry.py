@@ -499,7 +499,8 @@ def test_collector_claude_subagents_and_task_notifications(sandbox, s3):
     two.with_suffix(".meta.json").write_text(json.dumps({"toolUseId": "t2"}))
     collector = sandbox.collector()
     assert collector.pump()
-    assert uploaded() == [*before, *normalized(second, parent_tool_use_id="t2")]
+    echo = {"type": "user", "message": {"role": "user", "content": []}, "parent_tool_use_id": "t2"}
+    assert uploaded() == [*before, echo, *normalized(second, parent_tool_use_id="t2")]
     assert collector.state.dropped == 0
     assert not any(b"private" in raw for _, raw in s3.posts)
     models = [item.header.model for item in s3.batches()]
@@ -988,6 +989,30 @@ def test_follower_takes_turns_from_the_batch_header(host, sandbox, s3):
     storage.put(6, said("last", "msg_2"), turns=2)
     assert follower.finish(0)
     assert host.row()["turns"] == 4
+
+
+def test_collector_claude_turns_start_from_the_recorded_index(sandbox, s3):
+    def prompt(**position):
+        return {"type": "user", "turnPosition": {"promptIndex": 0, **position}, "message": {"content": "private"}}
+
+    result = {"type": "user", "message": {"content": [tool_result("t1", "ok")]}}
+    collector = sandbox.collector()
+    for records, turns in (([prompt(), result], 1), ([prompt(turnIndex=1), result], 3), ([prompt(turnIndex=1)], 3),
+                           ([prompt(turnIndex=2), result], 5), ([prompt(turnIndex="9"), prompt(turnIndex=True)], 5)):
+        sandbox.write(*records)
+        assert collector.pump()
+        assert collector.state.turns == turns
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_collector_claude_counts_only_a_foreground_subagents_prompt(sandbox, s3, background):
+    launch = {"type": "assistant", "message": {"content": [tool_use("t1", "Agent", run_in_background=background)]}}
+    sandbox.write(timed(1, launch))
+    sandbox.child("a1", "t1", timed(2, {"type": "user", "message": {"role": "user", "content": "private prompt"}}))
+    assert sandbox.collector().pump(final=True)
+    echo = {"type": "user", "message": {"role": "user", "content": []}, "parent_tool_use_id": "t1"}
+    assert sent(s3.batches())[1:] == ([] if background else [echo])
+    assert not any(b"private" in raw for _, raw in s3.posts)
 
 
 def test_follower_background_poll_streams_without_a_worker_tick(host):
@@ -3046,7 +3071,7 @@ CLAUDE_SESSION_SUBAGENTS = {
 """),
 }
 
-# What the CLI prints and never records, by type and subtype. It also echoes a foreground subagent's prompt.
+# What the CLI prints and never records, by type and subtype.
 CLAUDE_STDOUT_ONLY = {("result", "success"), ("rate_limit_event", None), *(("system", subtype) for subtype in (
     "init", "thinking_tokens", "background_tasks_changed", "task_started", "task_progress", "task_updated"))}
 CLAUDE_RUN_COLUMNS = {"account", "replay_dir", "started_at", "updated_at", "last_event_at", "finished_at",
@@ -3120,7 +3145,7 @@ def test_claude_same_session_parity(tmp_path, host, sandbox, s3):
     assert min(local["elapsed_seconds"], remote["elapsed_seconds"]) >= 0
 
     result = printed[-1]
-    assert local["turns"] == result["num_turns"] == 10
+    assert local["turns"] == remote["turns"] == result["num_turns"] == 10
     assert (local["cost_usd"], local["cost_estimated"]) == (result["total_cost_usd"], 0)
     assert (remote["cost_usd"], remote["cost_estimated"]) == (pricing.estimate_cost_usd(
         "claude", **{name: remote[name] for name in ("tokens_in", "tokens_cached", "tokens_out")}), 1)
@@ -3129,9 +3154,8 @@ def test_claude_same_session_parity(tmp_path, host, sandbox, s3):
                 if record["type"] == "assistant"}
     unprinted = messages - {event["message"]["id"] for event in printed if event["type"] == "assistant"}
     assert unprinted == {recorded["a0000000000000002"][-1]["message"]["id"]}  # the foreground subagent's last reply
-    unrecorded = [event for event in printed if (event["type"], event.get("subtype")) in CLAUDE_STDOUT_ONLY
-                  or event["type"] == "user" and event["message"]["content"][0]["type"] == "text"]
-    assert local["events"] - remote["events"] == len(unrecorded) - len(unprinted) == 13
+    unrecorded = [event for event in printed if (event["type"], event.get("subtype")) in CLAUDE_STDOUT_ONLY]
+    assert local["events"] - remote["events"] == len(unrecorded) - len(unprinted) == 12
 
     assert [item["duration_ms"] for item in stream if item["kind"] == "thinking"] == [717]
     assert [item["detail"] for item in stream if item["kind"] == "tool_end" and item["title"] == "command"] == [
