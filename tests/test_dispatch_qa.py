@@ -397,6 +397,27 @@ def test_a_superseded_open_run_is_stale_and_does_not_count_as_an_env_failure(tmp
     assert run.dispatcher.qa.status(run.thread.snapshot(), HEAD_A) == EnvFailed(1)
 
 
+def test_an_approve_whose_qa_report_never_lands_retries_then_parks(tmp_path: Path) -> None:
+    run = _approved(tmp_path)
+    timeout = run.thread.base.factory.qa.timeout_minutes * 60
+    run.finish("qa", "lost-1")
+    run.now[0] += timeout - 1
+    run.poll()
+    assert [row[1:5] for row in _runs(run)] == [(1, "queued", None, None)]
+
+    run.poll(2)
+    assert [row[1:5] for row in _runs(run)] == [
+        (1, "cancelled", None, "job-failed"),
+        (2, "queued", None, None),
+    ]
+
+    run.finish("qa", "lost-2")
+    run.now[0] += timeout
+    run.poll(2)
+    assert run.dispatcher.qa.status(run.thread.snapshot(), HEAD_A) == EnvFailed(2)
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("waiting-max",)]
+
+
 CURSOR_ONLY = QaAllocation(1, (("claude-cloud", 0), ("cursor-cloud", 100)))
 CLAUDE_ONLY = QaAllocation(1, (("claude-cloud", 100), ("cursor-cloud", 0)))
 CURSOR_ONLY_R2 = QaAllocation(2, (("claude-cloud", 0), ("cursor-cloud", 100)))
