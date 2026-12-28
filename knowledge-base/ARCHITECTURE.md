@@ -78,8 +78,9 @@ parked, any part it already filed gets its lineage row, so its conflicts still h
 A child holds or closes its split parent only when a trusted login wrote the
 child issue or `split_lineage` records it. A child closed as not planned counts as
 done once an issue trusted the same way names it in `Split from` and that issue and
-all its own parts are done. With no such replacement the parent stays open
-([close tests](../tests/test_split_parent_close.py)).
+all its own parts are done. With no such replacement the parent stays open.
+While a ticket whose plan proposed a split still has a live PR, its issue stays open even
+if every filed part is done ([close tests](../tests/test_split_parent_close.py)).
 
 The [feeder](../lib/feeder/runner.py) reads `split_lineage` once per poll.
 A `Conflicts with` edge that names a split parent's issue or PR then holds against

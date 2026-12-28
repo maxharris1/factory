@@ -1723,6 +1723,58 @@ def test_lineage_partial_split_child_keeps_its_exclusion_when_the_retry_is_rejec
     assert state_of(tmp_path, business)[0] == state_of(tmp_path, unrelated)[0] == "fed"
 
 
+@pytest.mark.parametrize("author", ["split-bot", "maxharris1"])
+def test_lineage_partial_split_parent_stays_open_until_its_pr_ends(tmp_path: Path, author: str) -> None:
+    flow = RiskSplitFlow(tmp_path, risk="high", issue_body=SPLIT_PARENT)
+    (tmp_path / "orch.db").symlink_to(flow.queue.path)
+    with flow.queue.connect() as connection:
+        connection.execute(
+            "CREATE TABLE split_lineage (repo TEXT NOT NULL, child_issue INTEGER NOT NULL, "
+            "parent_issue INTEGER NOT NULL, parent_pr INTEGER NOT NULL, PRIMARY KEY (repo, child_issue))"
+        )
+        connection.execute("INSERT INTO split_lineage VALUES (?, ?, 10, 9)", (SPLIT, PARENT))
+    clock = [10_000.0]
+    feeder, _, github, _ = make_feeder(tmp_path, orch=LINEAGE_ORCH, factory_text=LINEAGE_MD, box=6, now=clock)
+    github.clock = lambda: clock[0]
+    parent = github.filed[(SPLIT, PARENT)] = {
+        "title": "Parent", "body": SPLIT_PARENT, "state": "open", "labels": ("factory:ready",),
+    }
+    feeder.feed_once()
+
+    def poll() -> None:
+        clock[0] += 200
+        feeder.feed_once()
+
+    flow.actions.crash_after_create = True
+    with pytest.raises(SystemExit):
+        flow.plan("500", "ac=met", estimated(300, SPLIT_PLAN))
+    flow.actions.crash_after_create = False
+    flow.factory = replace(flow.factory, split_max_depth=1)
+    flow.poll()
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert list(flow.actions.issues) == [300]
+    for number, (title, text, labels) in flow.actions.issues.items():
+        github.filed[(SPLIT, number)] = {
+            "title": title, "body": text, "state": "open", "labels": labels, "author": author,
+        }
+
+    clock[0] += 60
+    github.close_issue(SPLIT, 300, completed=True)
+    poll()
+    assert parent["state"] == "open"
+    with flow.queue.connect() as connection:
+        connection.execute("UPDATE ticket_state SET workflow_state = 'building'")
+    poll()
+    assert parent["state"] == "open"
+    assert (SPLIT, PARENT) not in github.posted
+
+    flow.closed = True
+    flow.poll()
+    assert flow.state()["workflow_state"] == "abandoned"
+    poll()
+    assert (parent["state"], parent["reason"]) == ("closed", "completed")
+
+
 def test_lineage_prose_alone_establishes_nothing(tmp_path: Path) -> None:
     flow = auto_split(tmp_path / "split", SPLIT_PARENT)
     child = children(flow)[300]

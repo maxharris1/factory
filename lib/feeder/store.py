@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 
 from lib import attention, epoch
+from lib.dispatch.constants import TERMINAL_STATES
 from lib.main_fix import MAIN_FIX_TABLE
 from lib.queue import _has_table, ensure_priority_table, rank
 
@@ -215,6 +216,33 @@ def _merged_issues(
         (repo.lower(),),
     ).fetchall()
     return frozenset(int(issue) for (issue,) in rows if str(issue).isdigit())
+
+
+def split_undecided(connection: sqlite3.Connection, repo: str, issue: int) -> bool:
+    """Whether issue's PR is still live after its plan proposed a split.
+
+    Until that PR ends, the parts found on GitHub may not be all of the work."""
+    if not (_has_merge_states(connection) and _has_table(connection, "plan_events")):
+        return False
+    pulls = f"SELECT ticket_id FROM {FEEDER_TABLE} WHERE repo = :repo AND issue = :key AND tracker = 'github'"
+    if _has_table(connection, "split_lineage"):
+        pulls += (
+            " UNION SELECT CAST(parent_pr AS TEXT) FROM split_lineage"
+            " WHERE repo = :repo AND parent_issue = :issue"
+        )
+    states = connection.execute(
+        f"""
+        SELECT workflow_state FROM ticket_state AS ticket
+        WHERE lower(ticket.repo) = :repo AND ticket.ticket_id IN ({pulls})
+          AND EXISTS (
+            SELECT 1 FROM plan_events AS plan
+            WHERE lower(plan.repo) = :repo AND plan.ticket_id = ticket.ticket_id
+              AND plan.outcome IN ('auto-split', 'waiting-max-size')
+          )
+        """,
+        {"repo": repo.lower(), "key": str(issue), "issue": issue},
+    ).fetchall()
+    return any(state not in TERMINAL_STATES for (state,) in states)
 
 
 def fed_untracked(

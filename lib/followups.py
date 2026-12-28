@@ -959,7 +959,7 @@ def split_limit_comment(comment_id: str, reason: str, filed: tuple[int, ...] = (
     return (
         f"This plan is over the size line, and Factory will not file its proposed split: {reason}. "
         "The ticket stays open and waits for a decision: build it as planned, narrow its scope, "
-        f"or file the parts by hand.{already}\n\n{split_limit_marker(comment_id)}"
+        f"or file the parts by hand and close this PR.{already}\n\n{split_limit_marker(comment_id)}"
     )
 
 
