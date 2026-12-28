@@ -627,6 +627,72 @@ def test_a_retry_before_the_backlog_comment_was_added_moves_to_the_newer_backlog
     assert list(flow.actions.issue_comments) == [360]
 
 
+def addition_below_its_own_backlog_issue(tmp_path: Path, *, delivered: bool, source: str | None = f"#{SOURCE}") -> Flow:
+    """The source issue was split from the backlog issue its finding was about to join, closed since."""
+    flow = Flow(tmp_path, limit=0 if source is None else 1, lineage={SOURCE: BACKLOG_ISSUE})
+    seed_backlog_issue(flow)
+    ticket = flow.ticket(source)
+    flow.record(ticket)
+    if delivered:
+        flow.actions.crash_after_addition = True
+        with pytest.raises(SystemExit):
+            flow.dispatcher.followups.park(ticket)
+        flow.actions.crash_after_addition = False
+    else:
+        flow.actions.fail_before_addition = True
+        flow.dispatcher.followups.park(ticket)
+    assert flow.row()["status"] == "pending"
+    flow.actions.closed.add(BACKLOG_ISSUE)
+    return flow
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+def test_a_retried_backlog_comment_stores_a_cycle_only_if_it_was_delivered(tmp_path: Path, delivered: bool) -> None:
+    flow = addition_below_its_own_backlog_issue(tmp_path, delivered=delivered)
+    assert flow.depths() == (2, 1)
+
+    flow.dispatcher.followups.park(flow.ticket())
+
+    assert flow.row()["status"] == "commented"
+    assert flow.depths() == ((CYCLE_DEPTH, CYCLE_DEPTH) if delivered else (2, 1))
+    assert list(flow.actions.issue_comments) == ([BACKLOG_ISSUE] if delivered else [])
+
+    flow.actions.closed.update(flow.actions.issues)
+    flow.limit = 3
+    detail = park_with_done_wake(flow, flow.ticket(later=True))
+
+    created = list(flow.actions.issues)[-1]
+    assert flow.actions.issues[created][2] == ((BACKLOG,) if delivered else ())
+    assert detail == ({"outcome": "merged"} if delivered else {"outcome": "merged", "followup_issue": created})
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+def test_a_retry_that_learns_its_source_counts_only_a_delivered_backlog_comment(
+    tmp_path: Path, delivered: bool
+) -> None:
+    flow = addition_below_its_own_backlog_issue(tmp_path, delivered=delivered, source=None)
+    assert tuple(flow.row()) == (42, 0, 0, "pending")
+    record_fed_pr(flow, SOURCE, "42")
+
+    flow.dispatcher.followups.park(flow.ticket(None))
+
+    depths = (CYCLE_DEPTH, CYCLE_DEPTH) if delivered else (2, 1)
+    assert tuple(flow.row()) == (SOURCE, *depths, "commented")
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+def test_another_prs_filing_counts_only_a_delivered_backlog_comment(tmp_path: Path, delivered: bool) -> None:
+    flow = addition_below_its_own_backlog_issue(tmp_path, delivered=delivered)
+    other = replace(other_ticket(flow), source_issue="#360")
+    flow.actions.bodies = {360: splits(SOURCE)}
+    flow.record(other)
+
+    flow.dispatcher.followups.park(other)
+
+    assert flow.depths(LATER_ID) == ((CYCLE_DEPTH, CYCLE_DEPTH) if delivered else (2, 2))
+    assert flow.depths() == (2, 1)
+
+
 def test_a_retry_before_the_backlog_comment_was_added_still_joins_an_open_issue(tmp_path: Path) -> None:
     flow = Flow(tmp_path, **FOLLOWUP_SOURCE)
     seed_backlog_issue(flow)
@@ -894,6 +960,23 @@ def test_an_unset_limit_feeds_a_deep_follow_up_and_reads_no_issue(tmp_path: Path
 
     assert intake.fed() == 1
     assert intake.github.reads == []
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+def test_intake_counts_a_pending_backlog_comment_only_once_it_was_delivered(tmp_path: Path, delivered: bool) -> None:
+    intake = FeederIntake(tmp_path, {PROMOTED: splits(PARKED, OPERATOR), PARKED: (OPERATOR, "An original ticket.")})
+    intake.github.label(PROMOTED, at=100.0)
+    intake.legacy_filing(PARKED, PARKED_PR)
+    with intake.queue.connect() as connection:
+        connection.execute(
+            "UPDATE followup_filings SET status = 'pending', source_issue = ?, followup_depth = 1, split_depth = 1",
+            (PROMOTED,),
+        )
+    if delivered:
+        intake.github.post_comment(APP, PARKED, f"{followup_marker('old')}\nThe findings.")
+
+    assert intake.fed() == (0 if delivered else 1)
+    assert len(intake.notices(PROMOTED)) == delivered
 
 
 def test_intake_holds_an_issue_whose_ancestry_it_cannot_read(tmp_path: Path) -> None:

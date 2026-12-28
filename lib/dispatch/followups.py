@@ -379,7 +379,10 @@ class Followups:
         limit = _depth_limit(ticket)
         with self.connect() as connection:
             if limit is not None:
-                store_recorded_cycles(connection, *key)
+                store_recorded_cycles(
+                    connection, ticket.repo, ticket.ticket_id,
+                    lambda *wanted: self.port._review_actions(ticket).issue_has_marker(*wanted),
+                )
                 connection.commit()
             rows = connection.execute(
                 """
@@ -471,7 +474,9 @@ class Followups:
             if stored is not None:
                 return IssueDepths(*stored)
             trusted = trusted_github_logins(self.port.trusted_logins, self.port.wake_routes, ticket.repo)
-            found = read_ancestry(connection, ticket.repo, source, actions.read_followup_issue, trusted)
+            found = read_ancestry(
+                connection, ticket.repo, source, actions.read_followup_issue, actions.issue_has_marker, trusted
+            )
             store_recovered_filings(connection, ticket.repo, found.recovered)
             connection.commit()
             return found.depths

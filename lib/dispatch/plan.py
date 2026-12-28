@@ -40,6 +40,7 @@ from lib.followups import (
     _split_write_set,
     _ungated,
     approved_design_refs,
+    followup_marker,
     followup_parent,
     missing_qa_parts,
     parked_followup_pr,
@@ -139,6 +140,9 @@ class WrittenIssue(Protocol):
     def author(self) -> str | None: ...
 
 
+HasMarker = Callable[[str, int, str], bool]  # whether an issue in a repo has the factory's comment with this marker
+
+
 @dataclass(frozen=True)
 class _Filing:
     ticket_id: str
@@ -172,26 +176,34 @@ def fed_issue(connection: sqlite3.Connection, repo: str, pr: int | str) -> int |
     return None if row is None else row[0]
 
 
-def _recorded_filings(connection: sqlite3.Connection, repo: str, issue: int) -> tuple[_Filing, ...]:
-    """Every PR source filed into issue: several PRs can share one backlog issue."""
+def _recorded_filings(
+    connection: sqlite3.Connection, repo: str, issue: int, has_marker: HasMarker
+) -> tuple[_Filing, ...]:
+    """Every PR source filed into issue: several PRs can share one backlog issue.
+
+    A pending row names the issue its comment was meant for, so it counts only once has_marker finds it there.
+    """
     if not _table_exists(connection, "followup_filings"):
         return ()
     rows = connection.execute(
         """
-        SELECT ticket_id, source_issue, followup_depth, split_depth FROM followup_filings
+        SELECT ticket_id, source_issue, followup_depth, split_depth, status, comment_id FROM followup_filings
         WHERE repo = ? AND issue_number = ?
-        ORDER BY COALESCE(followup_depth, -1) DESC, source_issue IS NULL, created_at DESC, comment_id DESC
+        ORDER BY status = 'pending', COALESCE(followup_depth, -1) DESC, source_issue IS NULL,
+                 created_at DESC, comment_id DESC
         """,
         (repo.lower(), issue),
     ).fetchall()
     filings: dict[tuple[str, int | None], _Filing] = {}
-    for ticket_id, source, followup_depth, split_depth in rows:
+    for ticket_id, source, followup_depth, split_depth, status, comment_id in rows:
         depths = None if followup_depth is None or split_depth is None else IssueDepths(followup_depth, split_depth)
         if source is None or str(source) == ticket_id:  # the PR's own number stands in for an unknown source
             fed = fed_issue(connection, repo, ticket_id)
             if fed is not None:
                 source, depths = fed, None
         known = filings.get((ticket_id, source))
+        if status == "pending" and (known is not None or not has_marker(repo, issue, followup_marker(comment_id))):
+            continue
         if known is None or known.depths is None:
             filings[ticket_id, source] = _Filing(ticket_id, source, depths)
     return tuple(filings.values())
@@ -210,8 +222,10 @@ class _Edge:
     filing: _Filing | None = None
 
 
-def _recorded_edges(connection: sqlite3.Connection, repo: str, issue: int) -> tuple[_Edge, ...]:
-    if filings := _recorded_filings(connection, repo, issue):
+def _recorded_edges(
+    connection: sqlite3.Connection, repo: str, issue: int, has_marker: HasMarker
+) -> tuple[_Edge, ...]:
+    if filings := _recorded_filings(connection, repo, issue, has_marker):
         return tuple(_Edge("parked", filing.source_issue, filing) for filing in filings)
     if (recorded := _recorded_split(connection, repo, issue)) is not None:
         return (_Edge("split", recorded.parent_issue),)
@@ -223,9 +237,10 @@ def _parent_edges(
     repo: str,
     issue: int,
     read_issue: Callable[[str, int], WrittenIssue],
+    has_marker: HasMarker,
     trusted: Collection[str],
 ) -> tuple[_Edge, ...]:
-    if recorded := _recorded_edges(connection, repo, issue):
+    if recorded := _recorded_edges(connection, repo, issue, has_marker):
         return recorded
     source = read_issue(repo, issue)
     body = source.body if (source.author or "").lower() in trusted else ""
@@ -239,7 +254,7 @@ def _parent_edges(
         return (_Edge("parked", fed_issue(connection, repo, pr)),)
     for number in parked_on_issues(body):
         if (
-            _recorded_filings(connection, repo, number)
+            _recorded_filings(connection, repo, number, has_marker)
             or _trusted_parked_pr(read_issue(repo, number), trusted) is not None
         ):
             return (_Edge("follows", number),)
@@ -251,6 +266,7 @@ def read_ancestry(
     repo: str,
     issue: int,
     read_issue: Callable[[str, int], WrittenIssue],
+    has_marker: HasMarker,
     trusted: Collection[str],
     split_cap: int | None = None,
 ) -> IssueAncestry:
@@ -262,13 +278,21 @@ def read_ancestry(
     enough = CYCLE_DEPTH if split_cap is None else min(split_cap, CYCLE_DEPTH)
     edges: dict[int, tuple[_Edge, ...]] = {}
     unread: list[Exception] = []
+
+    def delivered(repo: str, number: int, marker: str) -> bool:
+        try:
+            return has_marker(repo, number, marker)
+        except Exception as error:
+            unread.append(error)
+            return False
+
     stack = [(issue, 0)]
     while stack:
         number, splits = stack.pop()
         if number in edges:
             continue
         try:
-            edges[number] = _parent_edges(connection, repo, number, read_issue, trusted)
+            edges[number] = _parent_edges(connection, repo, number, read_issue, delivered, trusted)
         except Exception as error:
             unread.append(error)
             edges[number] = ()
@@ -281,7 +305,7 @@ def read_ancestry(
             if edge.parent is not None and stored is None:
                 stack.append((edge.parent, above))
 
-    depths = _count_depths(_with_recorded_ancestors(connection, repo, edges))
+    depths = _count_depths(_with_recorded_ancestors(connection, repo, edges, delivered))
     if unread and depths[issue].split_depth < enough:
         raise unread[0]
     split_from: list[int] = []
@@ -302,7 +326,7 @@ def read_ancestry(
 
 
 def _with_recorded_ancestors(
-    connection: sqlite3.Connection, repo: str, edges: Mapping[int, tuple[_Edge, ...]]
+    connection: sqlite3.Connection, repo: str, edges: Mapping[int, tuple[_Edge, ...]], has_marker: HasMarker
 ) -> dict[int, tuple[_Edge, ...]]:
     """edges, and the recorded edges above each parent they lack, which can close a cycle past stored depths."""
     found = dict(edges)
@@ -310,7 +334,7 @@ def _with_recorded_ancestors(
     while stack:
         number = stack.pop()
         if number is not None and number not in found:
-            found[number] = _recorded_edges(connection, repo, number)
+            found[number] = _recorded_edges(connection, repo, number, has_marker)
             stack.extend(edge.parent for edge in found[number])
     return found
 
@@ -369,21 +393,24 @@ def store_recovered_filings(
     )
 
 
-def store_recorded_cycles(connection: sqlite3.Connection, repo: str, ticket_id: str) -> None:
+def store_recorded_cycles(connection: sqlite3.Connection, repo: str, ticket_id: str, has_marker: HasMarker) -> None:
     """Replace the PR's stored depths once recorded edges put their source issue in a cycle."""
     sources = connection.execute(
         "SELECT DISTINCT source_issue FROM followup_filings "
         "WHERE repo = ? AND ticket_id = ? AND source_issue IS NOT NULL AND followup_depth < ?",
         (repo.lower(), ticket_id, CYCLE_DEPTH),
     ).fetchall()
-    for (source,) in sources:
-        edges = {source: _recorded_edges(connection, repo, source)}
-        if _count_depths(_with_recorded_ancestors(connection, repo, edges))[source] == _CYCLE:
-            connection.execute(
-                "UPDATE followup_filings SET followup_depth = ?, split_depth = ? "
-                "WHERE repo = ? AND ticket_id = ? AND source_issue = ?",
-                (CYCLE_DEPTH, CYCLE_DEPTH, repo.lower(), ticket_id, source),
-            )
+
+    def in_cycle(source: int) -> bool:
+        edges = {source: _recorded_edges(connection, repo, source, has_marker)}
+        return _count_depths(_with_recorded_ancestors(connection, repo, edges, has_marker))[source] == _CYCLE
+
+    cycles = [source for (source,) in sources if in_cycle(source)]  # comments are read before the write lock
+    connection.executemany(
+        "UPDATE followup_filings SET followup_depth = ?, split_depth = ? "
+        "WHERE repo = ? AND ticket_id = ? AND source_issue = ?",
+        [(CYCLE_DEPTH, CYCLE_DEPTH, repo.lower(), ticket_id, source) for source in cycles],
+    )
 
 
 def pending_split_plans(connection: sqlite3.Connection, repo: str) -> frozenset[str]:
@@ -1888,11 +1915,12 @@ class PlanCoordinator:
             return None
         if limit == 0:
             return "split.max_depth is 0, which turns automatic splitting off"
-        read_issue = self.port._review_actions(ticket).read_followup_issue
+        actions = self.port._review_actions(ticket)
         trusted = trusted_github_logins(self.port.trusted_logins, self.port.wake_routes, ticket.repo)
         with self.connect() as connection:
             ancestry = read_ancestry(
-                connection, ticket.repo, int(_split_issue_number(ticket)), read_issue, trusted, split_cap=limit
+                connection, ticket.repo, int(_split_issue_number(ticket)), actions.read_followup_issue,
+                actions.issue_has_marker, trusted, split_cap=limit,
             )
         depth = ancestry.depths.split_depth
         if depth >= CYCLE_DEPTH:

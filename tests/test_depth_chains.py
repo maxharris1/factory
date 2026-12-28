@@ -605,3 +605,58 @@ def test_recorded_edges_above_a_stored_parent_do_not_change_its_count(tmp_path: 
         assert_held(flow, "already at split depth 3")
     else:
         assert_split(flow)
+
+
+def pending_cycle_above_a_stored_parent(tmp_path: Path, limit: int, *, delivered: bool) -> DepthFlow:
+    """PR 381's finding chose backlog issue #300, which its source #380 was split from."""
+    flow = DepthFlow(tmp_path, limit, lineage=((380, 300), (ISSUE, 300)), issues={60: follows(ORIGINAL)})
+    flow.actions.open_issue_labels = lambda _ticket, _number: (BACKLOG,)
+    file_from(flow, "61", 60)
+    if delivered:
+        flow.actions.crash_after_addition = True
+        with pytest.raises(SystemExit):
+            file_from(flow, "381", 380)
+        flow.actions.crash_after_addition = False
+    else:
+        flow.actions.fail_before_addition = True
+        file_from(flow, "381", 380)
+    assert list(flow.actions.issues) == [300]
+    flow.actions.issues.clear()
+    return flow
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+def test_a_pending_backlog_comment_holds_a_plan_only_if_it_was_delivered(tmp_path: Path, delivered: bool) -> None:
+    flow = pending_cycle_above_a_stored_parent(tmp_path, 9, delivered=delivered)
+
+    outcome = flow.split()
+
+    if delivered:
+        assert outcome == "waiting-max-size"
+        assert_held(flow, "cycle")
+    else:
+        assert outcome == "auto-split"
+        assert_split(flow)
+
+
+@pytest.mark.parametrize("limit", [1, 9])
+def test_an_unread_backlog_comment_delays_the_plan_unless_the_cap_is_proven(tmp_path: Path, limit: int) -> None:
+    flow = pending_cycle_above_a_stored_parent(tmp_path, limit, delivered=True)
+    has_marker = flow.actions.issue_has_marker
+
+    def fail(*_args) -> bool:
+        raise RuntimeError("comments are down")
+
+    flow.actions.issue_has_marker = fail
+    if limit == 1:
+        assert flow.split() == "waiting-max-size"
+        assert_held(flow, "split.max_depth is 1")
+        return
+    with pytest.raises(RuntimeError, match="comments are down"):
+        flow.split()
+    assert flow.actions.issues == {}
+
+    flow.actions.issue_has_marker = has_marker
+    flow.poll()
+
+    assert_held(flow, "cycle")
