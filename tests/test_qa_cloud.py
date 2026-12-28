@@ -1090,7 +1090,7 @@ def test_telemetry_brief_refusal_launches_without_telemetry(tmp_path: Path, runn
 
 
 def _put_batch(lab: Lab, row: LaneRow, first: int, *events: dict[str, Any], **header: Any) -> None:
-    last = first + len(events) - 1
+    last = max(first, first + len(events) - 1)
     head = {
         "v": 1, "job_id": row.lane_id, "attempt": row.attempt, "harness": row.runner.removesuffix("-cloud"),
         "source": "transcript", "batch": 1, "first_seq": first, "last_seq": last, "final": False, **header,
@@ -1353,8 +1353,7 @@ class _HandoverLab:
         self.lab.storage.objects[live_key(f"qa-{number}.json")] = note(f"qa-{number}", f"checkpoint {number}")
 
     def hand_over(self) -> None:
-        _put_batch(self.lab, self.row, 1, _said("batch one"), *_edits(self.row.runner, "t1"), *(
-            {"type": "system", "subtype": "status", "n": n} for n in range(8)))
+        _put_batch(self.lab, self.row, 1, _said("batch one"), *_edits(self.row.runner, "t1"))
         _settle_followers(self.lab)
         assert self.lab.worker._followers[self.row.lane_id].follower.has_session
 
@@ -1393,7 +1392,7 @@ def test_cloud_lane_hands_legacy_stream_to_follower(
     assert lane.activity.calls > calls
     assert lane.recorded == lane.checkpoint_ids(2)
     assert lane.upserts == []
-    _put_batch(lane.lab, lane.row, 11, _said("batch two"), *_edits(lane.row.runner, "t2"), batch=2)
+    _put_batch(lane.lab, lane.row, 3, _said("batch two"), *_edits(lane.row.runner, "t2"), batch=2)
     _settle_followers(lane.lab)
     assert lane.said() == ["legacy one", "checkpoint 1", "batch one", "checkpoint 2", "batch two"]
     _assert_contiguous(lane.records())
@@ -1407,6 +1406,7 @@ def test_restarted_worker_never_appends_legacy_records_to_a_follower_log(
     lane = _HandoverLab(tmp_path, replay_root, monkeypatch)
     lane.hand_over()
     before = lane.records()
+    assert lane.telemetry_row() == [("claude", '{"Write": 1}', 1)]
     lane.lab.worker = lane.lab.new_worker()
     lane.activity.say("legacy two")
     lane.checkpoint(2)
@@ -1418,6 +1418,7 @@ def test_restarted_worker_never_appends_legacy_records_to_a_follower_log(
     lane.lab.tick(2)
     assert lane.said() == ["legacy one", "checkpoint 1", "batch one", "checkpoint 2"]
     _assert_contiguous(lane.records())
+    assert lane.telemetry_row() == [("claude", '{"Write": 1}', 1)]
 
 
 @_FAKE_BACKEND
@@ -1459,6 +1460,110 @@ def test_counters_mode_stores_no_text_once_the_follower_owns_the_lane(
     lane.lab.tick(2)
     assert [item[3] for item in lane.lab.lanes()] == ["reported"]
     assert lane.records() == before
+
+
+@_FAKE_BACKEND
+@pytest.mark.parametrize("restart", [False, True], ids=["same-worker", "restarted"])
+@pytest.mark.parametrize("start", ["after-legacy", "before-legacy", "no-events"])
+def test_counters_follower_keeps_the_lane_after_it_closes(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch, start: str, restart: bool,
+) -> None:
+    from tests.test_qa_cloud_checkpoints import live_key, note, png
+
+    if start == "after-legacy":
+        lane = _HandoverLab(tmp_path, replay_root, monkeypatch, "counters")
+        lane.hand_over()
+        lab, activity = lane.lab, lane.activity
+    else:
+        lab, row = _followed_lab(tmp_path, {**_replay_env(replay_root, "shared"), telemetry.TELEMETRY_ENV: "counters"})
+        lab.fakes[row.runner].activity = activity = Activity()
+        if start == "before-legacy":
+            _put_batch(lab, row, 1, _said("batch one"), *_edits(row.runner, "t1"))
+        else:
+            _put_batch(lab, row, 0, source="missing")
+        _settle_followers(lab)
+    activity.say("legacy two")
+    lab.storage.objects[live_key("qa-2.png")] = png()
+    lab.storage.objects[live_key("qa-2.json")] = note("qa-2", "checkpoint 2")
+    lab.silent.clear()
+    lab.worker.tick()
+    assert [item[3] for item in lab.lanes()] == ["reported"]
+
+    def stored() -> tuple[list[tuple], list[str]]:
+        columns = "harness, events, tool_calls, live_activity, replay_dir, has_browser"
+        return (
+            lab.run.rows(f"SELECT {columns} FROM {telemetry.TABLE}"),
+            [path.read_text() for path in replay_root.rglob("*.jsonl")],
+        )
+
+    before = stored()
+    events, calls = (0, "{}") if start == "no-events" else (2, '{"Write": 1}')
+    assert before[0] == [("claude", events, calls, None, None, None)]
+    if restart:
+        environ, lab.worker = lab.worker.environ, lab.new_worker()
+        lab.worker.environ = environ
+    lab.worker.stream_activity()
+    assert stored() == before
+    assert lab.run.rows("SELECT activity_polls FROM qa_lanes") == [(-1,)]
+
+
+@_FAKE_BACKEND
+@pytest.mark.parametrize(("runner", "second", "as_activity"), [
+    ("claude-cloud", "Reading\n\nthe page.", "Reading the page."),
+    ("cursor-cloud", "Reading\n\nthe page.", "Reading the page."),
+    ("cursor-cloud", "Running basic checks.", "Running <redacted>"),
+])
+def test_message_seen_by_both_writers_is_logged_once(
+    tmp_path: Path, replay_root: Path, runner: str, second: str, as_activity: str,
+) -> None:
+    lab, row = _followed_lab(tmp_path, _replay_env(replay_root, "shared"), runner)
+    lab.fakes[runner].activity = activity = Activity()
+    activity.say("Opening settings.", as_activity)
+    lab.tick()
+    lab.worker.stream_activity()
+    _put_batch(lab, row, 1, _said("Opening settings."), *_edits(runner, "t1"))
+    _settle_followers(lab)
+
+    def said() -> list[str]:
+        records = stream_records(replay_root, lab)
+        _assert_contiguous(records)
+        return [record["text"] for record in records if record["kind"] == "assistant"]
+
+    assert said() == ["Opening settings.", as_activity]
+    environ, lab.worker = lab.worker.environ, lab.new_worker()
+    lab.worker.environ = environ
+    _put_batch(
+        lab, row, 2 + len(_edits(runner, "t1")),
+        _said(second), *_edits(runner, "t2"), _said("Opening settings."), batch=2)
+    _settle_followers(lab)
+    assert said() == ["Opening settings.", as_activity, "Opening settings."]
+    tool = "Write" if runner == "claude-cloud" else "edit"
+    assert _lane_calls(lab) == [{tool: 2}]
+
+
+@_FAKE_BACKEND
+@pytest.mark.parametrize("restart", [False, True], ids=["same-worker", "restarted"])
+def test_frame_saved_just_before_the_lane_ends_stays_on_the_row(
+    tmp_path: Path, replay_root: Path, restart: bool,
+) -> None:
+    from tests.test_qa_cloud_checkpoints import live_key, note, png
+
+    lab, row = _followed_lab(tmp_path, _replay_env(replay_root, "shared"))
+    _put_batch(lab, row, 1, *_edits(row.runner, "t1"))
+    _settle_followers(lab)
+    lab.storage.objects[live_key("qa-1.png")] = png()
+    lab.storage.objects[live_key("qa-1.json")] = note("qa-1", "checkpoint one")
+    lab.worker.stream_activity()
+    assert sum(record["kind"] == "browser" for record in stream_records(replay_root, lab)) == 1
+    lab.silent.clear()
+    lab.worker.tick()
+    if restart:
+        environ, lab.worker = lab.worker.environ, lab.new_worker()
+        lab.worker.environ = environ
+    lab.worker.stream_activity()
+
+    assert lab.run.rows(f"SELECT tool_calls, has_browser FROM {telemetry.TABLE}") == [('{"Write": 1}', 1)]
+    assert sum(record["kind"] == "browser" for record in stream_records(replay_root, lab)) == 1
 
 
 @_FAKE_BACKEND

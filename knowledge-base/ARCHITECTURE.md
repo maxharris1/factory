@@ -624,7 +624,9 @@ The [QA worker](../lib/qa_cloud.py) keeps the same follower for each running
 `claude-cloud` and `cursor-cloud` lane, writing a `job_telemetry` row whose `job_id` is
 the lane and whose `parent_job_id` is the QA job. With a shared `ORCH_REPLAY_ROOT` the
 worker's older `LaneStream` writes the replay log until the first batch opens the
-follower's session. From then on the follower writes the log and the row, and the
+follower's session, which sets the row's `harness` to `claude` or `cursor`; a restarted
+worker reads that to leave the lane to the follower. From then on the follower writes the
+log and the row, skips a message `LaneStream` already logged, and the
 worker passes it the lane's checkpoints. Each tick waits at most 0.2 seconds per lane for
 new batches. When the lane ends the worker closes the follower without a last read of its
 batches; checkpoints uploaded with the result are appended after that. A follower failure

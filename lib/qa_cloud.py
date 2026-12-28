@@ -89,7 +89,9 @@ from lib.qa_runners.claude_cloud import (
     RUNNER_NAME as CLAUDE_CLOUD_RUNNER, BriefTooLarge, ClaudeCloudRunner, ProjectSetupFailure, check_brief,
     launch_failure_class, project_setup_failure, unresolved_cause as claude_unresolved_cause,
 )
-from lib.qa_runners.cursor_cloud import RUNNER_NAME as CURSOR_CLOUD_RUNNER, LocalCursorRefusal
+from lib.qa_runners.cursor_cloud import (
+    RUNNER_NAME as CURSOR_CLOUD_RUNNER, LocalCursorRefusal, activity_text as cursor_activity_text,
+)
 from lib.qa_runners.gemini_trial import (
     NEON_LOW, PROVIDER as GEMINI_TRIAL_RUNNER, GeminiTrialRunner, stop_profile, teardown_refusal,
 )
@@ -1772,6 +1774,7 @@ class LaneStream:
     replay: telemetry.Replay | None
     written: set[str]
     followed: bool = False
+    has_browser: bool = False
     recorded: bool = False
     frames: FrameStore | None = None
     settled: set[str] = field(default_factory=set)
@@ -4214,13 +4217,39 @@ class QaWorker:
     def _replay_lock(self, row: LaneRow) -> threading.Lock:
         return self._replay_locks.setdefault(row.lane_id, threading.Lock())
 
-    def _hand_over(self, lane_id: str) -> None:
+    def _hand_over(self, row: LaneRow) -> None:
+        """A `LaneStream` row counts replay records in `events`; the follower's session counts transcript events."""
         with self._stream_lock:
-            stream = self._streams.get(lane_id)
+            stream = self._streams.get(row.lane_id)
             if stream is not None:
                 self._close_stream(stream)
                 stream.replay = stream.frames = None
                 stream.followed = True
+        with self.queue.connect() as connection:
+            telemetry.ensure_table(connection)
+            connection.execute(
+                f"UPDATE {telemetry.TABLE} SET harness = ?, events = 0"
+                " WHERE job_id = ? AND parent_job_id = ? AND harness = ?",
+                (_cloud_harness(row), row.lane_id, row.job_id, row.runner),
+            )
+        self._followers[row.lane_id].follower.flush()
+
+    def _handed_over(self, row: LaneRow) -> bool:
+        """Whether a follower ever opened its session on this lane, in this worker or an earlier one."""
+        with self.queue.connect() as connection:
+            telemetry.ensure_table(connection)
+            stored = connection.execute(
+                f"SELECT harness FROM {telemetry.TABLE} WHERE job_id = ? AND parent_job_id = ?",
+                (row.lane_id, row.job_id),
+            ).fetchone()
+        return stored is not None and stored[0] == _cloud_harness(row) != row.runner
+
+    def _mark_browser(self, row: LaneRow) -> None:
+        with self.queue.connect() as connection:
+            connection.execute(
+                f"UPDATE {telemetry.TABLE} SET has_browser = 1 WHERE job_id = ? AND parent_job_id = ?",
+                (row.lane_id, row.job_id),
+            )
 
     def _poll_stream(
         self, row: LaneRow, repo: str, target: telemetry.ReplayTarget,
@@ -4235,6 +4264,9 @@ class QaWorker:
                 self._progress(row, unavailable=True)
                 return 0, False
             self._streams[row.lane_id] = stream
+        if stream.followed and stream.has_browser:
+            self._mark_browser(row)
+            stream.has_browser = False
         replay = None if stream.followed or follower is not None else stream.replay
         first_activity_at = None
         if replay is not None and activity is not None and not stream.recorded:
@@ -4477,17 +4509,14 @@ class QaWorker:
                 self._record_read(row, repo, milestones, failed or startup_failed, keys)
             elif failed:
                 self._progress(row, unavailable=True)
-        if replay is not None and (browser or activity is not None):
+        if stream.followed:
+            if browser:
+                self._mark_browser(row)
+        elif replay is not None and (browser or activity is not None):
             with self.queue.connect() as connection:
-                if not stream.followed:
-                    _upsert_lane_telemetry(
-                        connection, row, repo, replay, self.queue.now(), activity=activity, browser=browser
-                    )
-                elif browser:
-                    connection.execute(
-                        f"UPDATE {telemetry.TABLE} SET has_browser = 1 WHERE job_id = ? AND parent_job_id = ?",
-                        (row.lane_id, row.job_id),
-                    )
+                _upsert_lane_telemetry(
+                    connection, row, repo, replay, self.queue.now(), activity=activity, browser=browser
+                )
         return True
 
     def _note(self, row: LaneRow, line: str) -> None:
@@ -4504,8 +4533,9 @@ class QaWorker:
         self, row: LaneRow, target: telemetry.ReplayTarget, *, followed: bool = False,
     ) -> LaneStream | None:
         path = target.directory / telemetry.REPLAY_LOG_NAME
+        followed = followed or self._handed_over(row)
         if followed and not self._appends_late_checkpoints(row):
-            return LaneStream(None, _written(path)[1], followed=True)
+            return LaneStream(None, _logged(path).ids, followed=True)
         log = telemetry.EventLog(
             path, log=lambda _: self._note(row, "replay log off"), shared_root=target.shared_root, whole_lines=True
         )
@@ -4514,15 +4544,12 @@ class QaWorker:
         self._replay_notes.pop(row.lane_id, None)
         replay = telemetry.Replay(log, telemetry.Scrubber(self.environ))
         try:
-            replay.seq, written, has_batches = _written(path)
+            logged = _logged(path)
         except Exception:
             log.close()
             raise
-        followed = followed or has_batches
-        if followed and not self._appends_late_checkpoints(row):
-            log.close()
-            return LaneStream(None, written, followed=True)
-        return LaneStream(replay, written, followed=followed)
+        replay.seq = logged.seq
+        return LaneStream(replay, logged.ids, followed=followed, has_browser=logged.has_browser)
 
     @staticmethod
     def _close_stream(stream: LaneStream) -> None:
@@ -5565,7 +5592,7 @@ class QaWorker:
                 attempt=row.attempt,
                 bot=QA_RECIPIENT,
                 repo=plan.repo,
-                harness=row.runner.removesuffix("-cloud"),
+                harness=_cloud_harness(row),
                 artifact_prefix=lane_prefix(plan.repo, row.run_id, row.lane_no),
                 log=self.log,
                 environ=self._environ(),
@@ -5573,7 +5600,8 @@ class QaWorker:
                 background=False,
                 scenarios=tuple(map(s_id, row.scenarios)),
                 defer_session_until_batch=True,
-                on_session_start=partial(self._hand_over, row.lane_id),
+                on_session_start=partial(self._hand_over, row),
+                activity_text=cursor_activity_text if row.runner == CURSOR_CLOUD_RUNNER else str,
             )
             for pack in () if links is None else links.packs:
                 follower.learn_url(pack.url)
@@ -6041,8 +6069,18 @@ def checkpoint_keys(lane_id: str, scenarios: Sequence[str]) -> dict[str, str]:
     }
 
 
-def _written(path: Path) -> tuple[int, set[str], bool]:
-    seq, written, has_batches = 0, set(), False
+def _cloud_harness(row: LaneRow) -> str:
+    return row.runner.removesuffix("-cloud")
+
+
+class _Logged(NamedTuple):
+    seq: int
+    ids: set[str]
+    has_browser: bool
+
+
+def _logged(path: Path) -> _Logged:
+    seq, ids, has_browser = 0, set(), False
     for generation in (path.with_name(path.name + ".1"), path):
         try:
             fd = os.open(generation, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -6058,11 +6096,10 @@ def _written(path: Path) -> tuple[int, set[str], bool]:
                     continue
                 if type(record.get("seq")) is int:
                     seq = max(seq, record["seq"])
-                if not isinstance(record.get("id"), str):
-                    has_batches = True
-                elif record.get("phase") != "start":
-                    written.add(record["id"])
-    return seq, written, has_batches
+                has_browser |= record.get("kind") == "browser"
+                if isinstance(record.get("id"), str) and record.get("phase") != "start":
+                    ids.add(record["id"])
+    return _Logged(seq, ids, has_browser)
 
 
 def _relay_checkpoint(
