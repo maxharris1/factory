@@ -238,6 +238,7 @@ def _followup_payload(
 class _StubPort:
     def __init__(self, projects: Sequence[Project] = ()) -> None:
         self.write_scope = no_scope
+        self.trusted_logins: dict[str, dict[str, frozenset[str]]] = {"github": {}}
         self.wake_routes = {project.repo.lower(): project for project in projects}
 
     def _review_actions(self, ticket: object) -> object:

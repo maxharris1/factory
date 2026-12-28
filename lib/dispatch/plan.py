@@ -34,10 +34,12 @@ from lib.factory_md import effective_estimate, padded_estimate, padding_text
 from lib.feeder_gates import FILE_PATH, Ref, github_ref, matches_at_or_under, parse_gate_lines, path_matches, path_tokens
 from lib.followups import (
     SPLIT_DEPENDS_WORST,
+    FollowupIssueSnapshot,
     SplitPart,
     _split_write_set,
     _ungated,
     approved_design_refs,
+    followup_parent,
     missing_qa_parts,
     proposed_split,
     slice_sections,
@@ -99,6 +101,75 @@ def read_split_ancestors(connection: sqlite3.Connection, repo: str, issue: int) 
     return tuple(ancestors)
 
 
+CYCLE_DEPTH = 1_000_000
+
+
+@dataclass(frozen=True)
+class IssueDepths:
+    followup_depth: int
+    split_depth: int
+
+
+_CYCLE = IssueDepths(CYCLE_DEPTH, CYCLE_DEPTH)
+
+
+def trusted_github_logins(
+    trusted_logins: Mapping[str, Collection[str]], wake_routes: Mapping[str, Project], repo: str
+) -> frozenset[str]:
+    project = wake_routes.get(repo.lower())
+    intake_trusted = project.intake.trusted if project is not None and project.intake is not None else None
+    return frozenset(login.lower() for login in (*trusted_logins.get("github", ()), *(intake_trusted or ())))
+
+
+def _recorded_filing(connection: sqlite3.Connection, repo: str, issue: int) -> tuple[int | None, int | None] | None:
+    row = connection.execute(
+        """
+        SELECT source_issue, followup_depth FROM followup_filings
+        WHERE repo = ? AND issue_number = ?
+        ORDER BY COALESCE(followup_depth, -1) DESC, source_issue IS NULL, created_at DESC, comment_id DESC
+        LIMIT 1
+        """,
+        (repo.lower(), issue),
+    ).fetchone()
+    return None if row is None else (row[0], row[1])
+
+
+def read_depths(
+    connection: sqlite3.Connection,
+    repo: str,
+    issue: int,
+    read_issue: Callable[[str, int], FollowupIssueSnapshot],
+    trusted: Collection[str],
+) -> IssueDepths:
+    followups = splits = 0
+    seen = {issue}
+    while True:
+        parent: int | None
+        if (filing := _recorded_filing(connection, repo, issue)) is not None:
+            parent, stored_depth = filing
+            if stored_depth is not None and stored_depth >= CYCLE_DEPTH:
+                return _CYCLE
+            followups += 1
+        elif (split := _recorded_split(connection, repo, issue)) is not None:
+            parent = split.parent_issue
+            splits += 1
+        else:
+            source = read_issue(repo, issue)
+            body = source.body if (source.author or "").lower() in trusted else ""
+            if (parent := followup_parent(body)) is not None:
+                counted_by_parent_filing = _recorded_filing(connection, repo, parent) is not None
+                if not counted_by_parent_filing:
+                    followups += 1
+            elif (parent := split_parent(body)) is not None:
+                splits += 1
+        if parent is None:
+            return IssueDepths(followups, splits)
+        if parent in seen:
+            return _CYCLE
+        seen.add(parent)
+        issue = parent
+
+
 def _split_limit_reason(parent_of: Callable[[int], int | None], issue: int, limit: int) -> str | None:
     seen = {issue}
     for _ in range(limit):
@@ -136,7 +207,7 @@ def pending_split_plans(connection: sqlite3.Connection, repo: str) -> frozenset[
     )
 
 
-def _split_parent_number(ticket: TrackedTicket) -> int | None:
+def source_issue_number(ticket: TrackedTicket) -> int | None:
     if not ticket.source_issue:
         return None
     raw = ticket.source_issue.removeprefix("#")
@@ -1615,11 +1686,7 @@ class PlanCoordinator:
         if limit is None:
             return None
         actions = self.port._review_actions(ticket)
-        project = self.port.wake_routes.get(ticket.repo.lower())
-        intake_trusted = project.intake.trusted if project is not None and project.intake is not None else None
-        trusted = {
-            login.lower() for login in (*self.port.trusted_logins.get("github", ()), *(intake_trusted or ()))
-        }
+        trusted = trusted_github_logins(self.port.trusted_logins, self.port.wake_routes, ticket.repo)
 
         def parent_of(issue: int) -> int | None:
             with self.connect() as connection:
@@ -1781,7 +1848,7 @@ class PlanCoordinator:
     def _parent_issue_labels(
         self, ticket: TrackedTicket, actions: ReviewActions
     ) -> tuple[str, ...]:
-        parent = _split_parent_number(ticket)
+        parent = source_issue_number(ticket)
         read = getattr(actions, "issue_labels", None)
         if parent is None or read is None:
             return ()

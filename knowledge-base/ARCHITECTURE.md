@@ -108,6 +108,17 @@ edge. Lineage stays within one repository and covers GitHub tickets only, not
 Linear. Work already fed is never re-gated. The new rule applies only to new
 admissions ([lineage tests](../tests/test_feeder_gates.py)).
 
+A new `followup_filings` row records the source issue of the PR whose review made the
+follow-up, or the PR's own number when no source issue is known. With
+`follow_up.max_depth` set, the [drain](../lib/dispatch/followups.py) also stores that
+issue's follow-up and split depths before it files anything. The walk uses filing rows
+and `split_lineage` first, then a trusted login's `Follow-up of` or `Split from` line. A
+cycle stores 1,000,000 for both depths. Stored depths are never recomputed, so a retry or
+a later round on the same PR keeps them after the source issue is edited. If an issue read
+fails, no depth is stored, and the filing and the PR's done wake wait for a later poll.
+With the key unset, no issue is read for depth and none is stored. Nothing enforces the
+limit yet ([depth tests](../tests/test_followup_depth.py)).
+
 Review and QA can overlap. A successful journey and a valid review defect can coexist.
 A changed head or a resumed run needs its own evidence reconciliation. Use
 [the cross-harness replay](../docs/architecture/handoff-replay.md) to trace what survives.

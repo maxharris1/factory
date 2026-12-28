@@ -49,6 +49,7 @@ FOLLOWUP_TITLE_PATTERN = re.compile(r"^Follow-ups from #([1-9][0-9]*) r[1-9][0-9
 FOLLOWUP_URGENT_LABELS = frozenset({"urgent", "priority:urgent"})
 DEFAULT_FOLLOWUP_INTAKE_LABEL = "factory:ready"
 _SPLIT_FROM = re.compile(r"^Split from #(\d{1,18})\b")
+_FOLLOWUP_OF = re.compile(r"^Follow-up of #([1-9]\d{0,17})\b")
 _SPLIT_LINK = re.compile(r"<!-- orch-split-link plan=\S+ -->")
 _SPLIT_INTO = re.compile(r"^\W{0,4}Split into #(\d+)\b", re.IGNORECASE)
 _MARKDOWN = MarkdownIt("commonmark")
@@ -917,12 +918,20 @@ def split_journeys(
     )
 
 
-def split_parent(body: str) -> int | None:
+def _first_parent(pattern: re.Pattern[str], body: str) -> int | None:
     for line in non_fenced_lines(body):
-        match = _SPLIT_FROM.match(line)
+        match = pattern.match(line)
         if match:
             return int(match.group(1))
     return None
+
+
+def split_parent(body: str) -> int | None:
+    return _first_parent(_SPLIT_FROM, body)
+
+
+def followup_parent(body: str) -> int | None:
+    return _first_parent(_FOLLOWUP_OF, body)
 
 
 def split_record(text: str) -> str | None:
