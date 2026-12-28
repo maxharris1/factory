@@ -331,6 +331,7 @@ class FollowupActions(FakeReviewActions):
         self.crash_after_create = False
         self.crash_after_post = False
         self.crash_after_addition = False
+        self.fail_before_addition = False
         self.pulls_closed: list[str] = []
 
     def close_pull(self, ticket) -> None:
@@ -368,12 +369,17 @@ class FollowupActions(FakeReviewActions):
         del ticket
         return None if number in self.closed else self.issues[number][2]
 
+    def issue_has_marker(self, repo, number, marker) -> bool:
+        del repo
+        return any(marker in text.splitlines() for text in self.issue_comments.get(number, ()))
+
     def comment_on_issue_once(self, ticket, number, body, marker) -> None:
-        del ticket
-        existing = self.issue_comments.setdefault(number, [])
-        if any(marker in text.splitlines() for text in existing):
+        if self.fail_before_addition:
+            self.fail_before_addition = False
+            raise RuntimeError("the comment never reached the issue")
+        if self.issue_has_marker(ticket.repo, number, marker):
             return
-        existing.append(body)
+        self.issue_comments.setdefault(number, []).append(body)
         self.additions += 1
         if self.crash_after_addition:
             raise SystemExit("crash after the follow-ups were added to the issue")
@@ -634,6 +640,21 @@ def test_a_later_round_files_a_new_issue_once_the_last_one_left_the_park(
     assert actions.issue_comments == {}
     assert actions.issues[301][0] == "Follow-ups from #42 r5"
     assert actions.issues[301][2] == ()
+    assert filings(queue)[1] == (LATER_ID, 5, "commented", 301)
+
+
+def test_a_retried_addition_that_never_posted_files_a_new_issue_once_the_last_one_closed(tmp_path: Path) -> None:
+    actions = FollowupActions()
+    dispatcher, queue, later = two_rounds(tmp_path, actions)
+    actions.fail_before_addition = True
+    dispatcher.process(later)
+    assert filings(queue)[1] == (LATER_ID, 5, "pending", 300)
+
+    actions.closed.add(300)
+    dispatcher.process(later)
+
+    assert list(actions.issues) == [300, 301]
+    assert actions.issue_comments == {}
     assert filings(queue)[1] == (LATER_ID, 5, "commented", 301)
 
 

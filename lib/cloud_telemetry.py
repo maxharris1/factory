@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -323,17 +323,30 @@ class _EventStream:
             self._changed.notify_all()
 
 
+def _close_logs(session: telemetry.Session) -> None:
+    for log in (session.raw_log, session.replay):
+        if log is not None:
+            log.close()
+
+
 class CloudRunFollower:
     """Feeds one cloud run's uploaded batches to the `telemetry.Session` a local run would have.
 
     After a worker restart a new follower reads the batches again from the first
-    one; the session's deferred replay log resumes where the old one stopped."""
+    one; the session's deferred replay log resumes where the old one stopped.
+
+    `defer_session_until_batch`: nothing is written until the first valid batch
+    arrives, so a run that uploads none leaves no row and no replay log.
+
+    `on_session_start`: runs once, after the session opens and before its first event is fed."""
 
     def __init__(
         self, storage: Storage, *, connect: telemetry.Connect, database: Path, job_id: str, attempt: int, bot: str,
         repo: str, harness: str, artifact_prefix: str, log: telemetry.Log, environ: Mapping[str, str] | None = None,
         upload_links: Iterable[UploadLink] = (), poll_interval: float = 1.0, max_batch_bytes: int = BATCH_MAX_BYTES,
-        max_log_bytes: int = telemetry.MAX_LOG_BYTES, background: bool = True,
+        max_log_bytes: int = telemetry.MAX_LOG_BYTES, background: bool = True, parent_job_id: str | None = None,
+        scenarios: Iterable[str] = (), defer_session_until_batch: bool = False,
+        on_session_start: Callable[[], None] | None = None,
     ) -> None:
         if harness not in SUPPORTED_HARNESSES:
             raise ValueError("unsupported cloud harness")
@@ -352,6 +365,10 @@ class CloudRunFollower:
         self._max_batch_bytes = max_batch_bytes
         self._max_log_bytes = max_log_bytes
         self._background = background
+        self._parent_job_id = parent_job_id
+        self._scenarios = tuple(scenarios)
+        self._defer_session = defer_session_until_batch
+        self._on_session_start = on_session_start
         self._scrubber = CloudEventScrubber()
         for link in upload_links:
             self._scrubber.learn_upload_link(link)
@@ -361,7 +378,10 @@ class CloudRunFollower:
         self._turns: int | None = None
         self._warned: set[str] = set()
         self._ingest_lock = threading.Lock()
+        self._session_lock = threading.Lock()
+        self._started = False
         self._stop = threading.Event()
+        self._no_new_session = False
         self._cancel_scan = threading.Event()
         self._stream = _EventStream()
         self._session: telemetry.Session | None = None
@@ -373,24 +393,30 @@ class CloudRunFollower:
             self._log(f"cloud telemetry for {self._job_id}: {detail}")
 
     def learn_upload_link(self, link: UploadLink) -> None:
-        self._scrubber.learn_upload_link(link)
-        if (session := self._session) is not None:
-            session.learn(self._scrubber.learned_env())
+        self._learn_form(link.url, link.fields)
+
+    def learn_url(self, url: str) -> None:
+        self._learn_form(url, {})
+
+    def _learn_form(self, url: str, fields: Mapping[str, str]) -> None:
+        with self._session_lock:
+            self._scrubber.learn_form(url, fields)
+            if self._session is not None:
+                self._session.learn(self._scrubber.learned_env())
+
+    @property
+    def has_session(self) -> bool:
+        return self._session is not None
 
     def start(self) -> bool:
-        environ = {name: value for name, value in self._environ.items() if name != telemetry.STATE_DIR_ENV}
+        if self._started or self._stop.is_set():
+            return not self._stop.is_set()
+        if not telemetry.enabled(self._environ):
+            return False
+        if not self._defer_session and self._open_session() is None:
+            return False
+        self._started = True
         try:
-            session = telemetry.start_session(
-                connect=self._connect, database=self._database, job_id=self._job_id, bot=self._bot, repo=self._repo,
-                command=_HARNESS_COMMANDS[self._harness], log=self._log,
-                environ=environ | self._scrubber.learned_env(), max_log_bytes=self._max_log_bytes,
-                observe_only=True, defer_replay_truncate=True, cancel_replay_scan=self._cancel_scan,
-            )
-            if session is None:
-                return False
-            session.stdout = None
-            self._session = session
-            self._consumer.start()
             if self._background:
                 threading.Thread(target=self._poll_until_stopped, daemon=True).start()
         except Exception as exc:
@@ -398,6 +424,43 @@ class CloudRunFollower:
             self.close()
             return False
         return True
+
+    def _open_session(self) -> telemetry.Session | None:
+        if self._no_new_session:
+            return None
+        environ = {name: value for name, value in self._environ.items() if name != telemetry.STATE_DIR_ENV}
+        session = None
+        try:
+            session = telemetry.start_session(
+                connect=self._connect, database=self._database, job_id=self._job_id, bot=self._bot, repo=self._repo,
+                command=_HARNESS_COMMANDS[self._harness], log=self._log,
+                environ=environ | self._scrubber.learned_env(), max_log_bytes=self._max_log_bytes,
+                parent_job_id=self._parent_job_id, observe_only=True, defer_replay_truncate=True,
+                cancel_replay_scan=self._cancel_scan,
+            )
+            if session is not None:
+                session.stdout = None
+                session.watch_scenario_receipts(self._scenarios)
+                with self._session_lock:
+                    if not self._no_new_session:
+                        session.learn(self._scrubber.learned_env())
+                        self._session = session
+                        self._consumer.start()
+        except Exception as exc:
+            self._warn(f"not started ({type(exc).__name__})")
+            with self._session_lock:
+                self._session = None
+        if self._session is None:
+            self._stop.set()
+            if session is not None:
+                _close_logs(session)
+            return None
+        if self._on_session_start is not None:
+            try:
+                self._on_session_start()
+            except Exception as exc:
+                self._warn(f"session start callback failed ({type(exc).__name__})")
+        return session
 
     def _consume(self) -> None:
         session = self._session
@@ -435,15 +498,14 @@ class CloudRunFollower:
     def poll_once(self) -> int:
         """Ingest the batches uploaded since the last poll; returns how many events reached the session."""
         with self._ingest_lock:
-            session = self._session
-            if session is None or self._stop.is_set():
+            if not self._started or self._stop.is_set():
                 return 0
-            fed = self._ingest(session)
+            fed = self._ingest()
         if fed:
-            session.flush()
+            self.flush()
         return fed
 
-    def _ingest(self, session: telemetry.Session) -> int:
+    def _ingest(self) -> int:
         try:
             keys = self._storage.list_keys(self._prefix)
         except Exception as exc:
@@ -458,6 +520,9 @@ class CloudRunFollower:
             batch = self._fetch(key)
             if batch is None:
                 continue
+            session = self._session or self._open_session()
+            if session is None:
+                return fed
             if batch.header.model is not None:
                 with session._lock:
                     if session.summary.model is None:
@@ -508,9 +573,11 @@ class CloudRunFollower:
         if (session := self._session) is not None:
             session.flush()
 
-    def _ingest_rest(self, session: telemetry.Session) -> None:
+    def _ingest_rest(self) -> None:
         with self._ingest_lock:
-            self._ingest(session)
+            self._ingest()
+            if self._session is None:
+                return
             rest = self._buffer.drain_final()
             for first, last in rest.skipped:
                 self._warn(f"events {first}-{last} never arrived")
@@ -519,19 +586,26 @@ class CloudRunFollower:
 
     def finish(self, code: int | None, reason: str | None = None, timeout: float = 5.0) -> bool:
         """End the run: ingest what is left within `timeout`, then write the final row. True once a final row stands.
+        Without a session, as when no batch ever arrived, it writes nothing.
 
         A reader still busy at `timeout` gets up to two more seconds to stop."""
-        session = self._session
-        if session is None or self._stop.is_set():
-            return session is not None and session.final_written
+        if not self._started or self._stop.is_set():
+            return self._session is not None and self._session.final_written
         self._stop.set()
         deadline = time.monotonic() + timeout
+        ingest = threading.Thread(target=self._ingest_rest, daemon=True)
         try:
-            ingest = threading.Thread(target=self._ingest_rest, args=(session,), daemon=True)
             ingest.start()
             ingest.join(timeout)
         except RuntimeError as exc:
             self._warn(f"last batches not read ({type(exc).__name__})")
+        with self._session_lock:
+            self._no_new_session = True
+            session = self._session
+        if session is None:
+            if ingest.is_alive():
+                self._warn(f"no batch read after {timeout:g}s")
+            return False
         self._consumer.join(max(0.0, deadline - time.monotonic()))
         if self._consumer.is_alive():
             self._warn(f"events still unread after {timeout:g}s")
@@ -544,11 +618,12 @@ class CloudRunFollower:
 
     def close(self, timeout: float = 2.0) -> None:
         """Stop following without ending the run, as when the worker restarts."""
-        session = self._session
-        if session is None or self._stop.is_set():
-            return
-        self._stop.set()
-        self._abort_reader(session, timeout)
-        for log in (session.raw_log, session.replay):
-            if log is not None:
-                log.close()
+        with self._session_lock:
+            if self._stop.is_set():
+                return
+            self._stop.set()
+            self._no_new_session = True
+            session = self._session
+        if session is not None:
+            self._abort_reader(session, timeout)
+            _close_logs(session)
