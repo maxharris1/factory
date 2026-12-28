@@ -13,9 +13,11 @@ from lib import update_check
 from lib.hold import ok_carries
 from lib.secret_scan import ScanResult, SecretHit
 from lib.update_check import (
+    CleanMerge,
     HeadDiff,
     MovedHead,
     classify,
+    clean_merge,
     head_diff,
     merge_update,
     moved_head_probe,
@@ -315,6 +317,174 @@ def test_a_pathspec_setting_in_the_environment_changes_nothing(
 
 
 HOLD_PATTERNS = ("src/view/**", "public/**", ".github/workflows/**")
+
+
+def merged(repo: Repo, approved: str, head: str) -> CleanMerge:
+    return clean_merge(repo.gitdir, approved, head, "refs/heads/main")
+
+
+def test_update_from_main_clean_merge_is_clean_with_base_delta_paths(repo: Repo) -> None:
+    approved, _ = repo.branches([("app.py", "line 2\n", "line 2 pr\n")], [("other.py", "1", "2")])
+    repo.git("checkout", "-q", "main")
+    repo.write("ci/check.yml", "on: push\n")
+    repo.commit("main adds a file")
+    head = repo.merge_main()
+
+    assert run(repo, approved, head).clean
+    assert merged(repo, approved, head) == CleanMerge(
+        True, "clean merge of base", frozenset({"other.py", "ci/check.yml"})
+    )
+
+
+@pytest.mark.parametrize(("side", "paths"), [("ours", {"other.py"}), ("theirs", {"app.py", "other.py"})])
+def test_update_from_main_one_side_resolution_is_trivial_not_clean(
+    repo: Repo, side: str, paths: set[str]
+) -> None:
+    approved, _ = repo.branches(
+        [("app.py", "line 5\n", "line 5 pr\n")],
+        [("app.py", "line 5\n", "line 5 main\n"), ("other.py", "1", "2")],
+    )
+    head = repo.merge_main(lambda r: r.git("checkout", f"--{side}", "app.py"))
+
+    result = run(repo, approved, head)
+    assert (result.trivial, result.clean) == (True, False)
+    assert merged(repo, approved, head) == CleanMerge(False, result.reason, frozenset(paths))
+
+
+def _separate_edits_merge(repo: Repo) -> tuple[str, str, int]:
+    """Each side edits its own line of app.py; a conflict is settled by keeping both edits.
+    Returns the approved head, the merge and how many times git stopped on a conflict."""
+    approved, _ = repo.branches([("app.py", "line 1\n", "one\n")], [("app.py", "line 18\n", "eighteen\n")])
+    stops: list[int] = []
+
+    def keep_both(r: Repo) -> None:
+        stops.append(1)
+        r.write("app.py", BASE.replace("line 1\n", "one\n").replace("line 18\n", "eighteen\n"))
+
+    return approved, repo.merge_main(keep_both), len(stops)
+
+
+@pytest.mark.parametrize(
+    "rules", ["app.py -merge\n", "*.py binary\n", "[attr]lock -merge\n*.py lock\n"], ids=["unset", "binary", "macro"]
+)
+def test_update_from_main_conflict_from_a_tracked_merge_rule_is_not_clean(repo: Repo, rules: str) -> None:
+    repo.write(".gitattributes", rules)
+    repo.base = repo.commit("merge rules")
+    approved, head, stops = _separate_edits_merge(repo)
+    assert stops == 1
+
+    result = run(repo, approved, head)
+    assert (result.trivial, result.clean) == (True, False)
+    assert merged(repo, approved, head) == CleanMerge(False, result.reason, frozenset({"app.py"}))
+
+
+def test_update_from_main_conflict_from_a_nested_merge_rule_is_not_clean(repo: Repo) -> None:
+    repo.write("pkg/.gitattributes", "mod.py -merge\n")
+    repo.write("pkg/mod.py", BASE)
+    repo.base = repo.commit("nested merge rule")
+    approved, _ = repo.branches(
+        [("pkg/mod.py", "line 1\n", "one\n")], [("pkg/mod.py", "line 18\n", "eighteen\n")]
+    )
+    head = repo.merge_main(
+        lambda r: r.write("pkg/mod.py", BASE.replace("line 1\n", "one\n").replace("line 18\n", "eighteen\n"))
+    )
+
+    result = run(repo, approved, head)
+    assert (result.trivial, result.clean) == (True, False)
+
+
+def test_update_from_main_clean_merge_is_clean_on_git_without_attr_source(
+    repo: Repo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approved, head, stops = _separate_edits_merge(repo)
+    assert stops == 0
+    real_run = update_check._run
+
+    def git_2_38(clone: Path, *args: str, **kwargs) -> subprocess.CompletedProcess[bytes]:
+        if any(arg.startswith("--attr-source") for arg in args):
+            return subprocess.CompletedProcess(args, 129, b"", b"unknown option: --attr-source")
+        return real_run(clone, *args, **kwargs)
+
+    monkeypatch.setattr(update_check, "_run", git_2_38)
+
+    assert merged(repo, approved, head).clean
+
+
+def test_update_from_main_merge_rules_in_the_current_directory_leave_the_merge_clean(
+    repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approved, head, stops = _separate_edits_merge(repo)
+    assert stops == 0
+    (tmp_path / ".gitattributes").write_text("* -merge\n")
+    monkeypatch.chdir(tmp_path)
+
+    assert merged(repo, approved, head).clean
+
+
+def test_update_from_main_automatic_merge_beside_a_tracked_merge_rule_is_clean(repo: Repo) -> None:
+    repo.write(".gitattributes", "other.py -merge\n")
+    repo.base = repo.commit("merge rules")
+    approved, head, stops = _separate_edits_merge(repo)
+    assert stops == 0
+
+    assert merged(repo, approved, head) == CleanMerge(True, "clean merge of base", frozenset({"app.py"}))
+
+
+def test_update_from_main_merge_rule_only_on_main_leaves_the_merge_clean(repo: Repo) -> None:
+    approved, _ = repo.branches([("app.py", "line 1\n", "one\n")], [("app.py", "line 18\n", "eighteen\n")])
+    repo.write(".gitattributes", "app.py -merge\n")
+    repo.commit("main adds a merge rule")
+    head = repo.merge_main()
+
+    assert merged(repo, approved, head).clean
+
+
+def test_update_from_main_clone_merge_rules_leave_an_automatic_merge_clean(repo: Repo) -> None:
+    approved, head, stops = _separate_edits_merge(repo)
+    assert stops == 0
+    (repo.gitdir / "info").mkdir(exist_ok=True)
+    (repo.gitdir / "info" / "attributes").write_text("* -merge\n")
+    repo.git("config", "core.attributesFile", str(repo.gitdir / "info" / "attributes"))
+
+    assert merged(repo, approved, head).clean
+
+
+def test_update_from_main_user_union_rule_never_makes_a_resolution_clean(
+    repo: Repo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approved, _ = repo.branches([("app.py", "line 5\n", "line 5 pr\n")], [("app.py", "line 5\n", "line 5 main\n")])
+    head = repo.merge_main(
+        lambda r: r.write("app.py", BASE.replace("line 5\n", "line 5 pr\nline 5 main\n"))
+    )
+    user = repo.root.parent / "xdg"
+    (user / "git").mkdir(parents=True)
+    (user / "git" / "attributes").write_text("* merge=union\n")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(user))
+
+    assert not run(repo, approved, head).clean
+    assert not merged(repo, approved, head).clean
+
+
+def test_update_from_main_edited_merge_is_not_clean(repo: Repo) -> None:
+    approved, head = _merge_amended_with_an_edit(repo)
+
+    result = run(repo, approved, head)
+    assert (result.trivial, result.clean) == (False, False)
+    assert merged(repo, approved, head) == CleanMerge(
+        False, "edits outside conflict resolution: app.py", frozenset({"app.py", "other.py"})
+    )
+
+
+def test_update_from_main_clean_merge_refuses_wrong_parents_or_unknown_commit(repo: Repo) -> None:
+    approved, _ = repo.branches([("app.py", "line 5\n", "line 5 pr\n")], [("other.py", "1", "2")])
+    head = repo.merge_main()
+    off_base = clean_merge(repo.gitdir, approved, head, repo.base)
+    assert (off_base.clean, off_base.reason) == (False, "second parent is not on base")
+
+    wrong_first = merged(repo, repo.base, head)
+    assert (wrong_first.clean, wrong_first.reason) == (False, "not a merge of the approved head and base")
+
+    assert merged(repo, approved, "f" * 40) == CleanMerge(False, "check failed: ValueError")
 
 
 def held_pr(repo: Repo, pr_files: dict[str, str]) -> str:
