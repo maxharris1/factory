@@ -238,7 +238,12 @@ def _lead(job: Job, kind: str, facts: dict, mode: str | None, factory_root: str 
 
 def _handoff(job: Job, bot: str, kind: str, facts: dict) -> str:
     if kind == "review":
-        header, example = review.handoff(bot, facts)
+        detail = detail_of(job)
+        header, example = (
+            review.handoff(bot, facts, detail)
+            if "role_context" in detail
+            else review.handoff(bot, facts)
+        )
     elif _is_plan(job, kind):
         header, example = plan.handoff(bot, facts)
     else:
