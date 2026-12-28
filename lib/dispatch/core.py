@@ -149,24 +149,31 @@ class UnregisteredCause(StrEnum):
     MISSING = "missing"
 
 
+def _review_matches(job: sqlite3.Row, fields: Mapping[str, str]) -> tuple[bool, bool, bool]:
+    """Whether the job's head, round and evidence kind each fit the verdict."""
+    return (
+        _matching_head(fields.get("head") or "", job["head"]) is not None,
+        _detail_round(job["detail"]) in (None, fields.get("round")),
+        (_detail_field(job["detail"], "source") == "qa-evidence")
+        == (fields.get("check") == "qa-evidence"),
+    )
+
+
 def classify_unregistered(
     sender_review_jobs: Sequence[sqlite3.Row], fields: Mapping[str, str]
 ) -> UnregisteredCause:
     if not sender_review_jobs:
         return UnregisteredCause.MISSING
     if any(
-        row["state"] in ("queued", "running")
-        or (row["state"] == "failed" and not row["failure_handled"])
+        all(_review_matches(row, fields))
+        and (
+            row["state"] in ("queued", "running")
+            or (row["state"] == "failed" and not row["failure_handled"])
+        )
         for row in sender_review_jobs
     ):
         return UnregisteredCause.RACE
-    matches = {
-        (
-            _matching_head(fields.get("head") or "", row["head"]) is not None,
-            _detail_round(row["detail"]) in (None, fields.get("round")),
-        )
-        for row in sender_review_jobs
-    }
+    matches = {_review_matches(row, fields)[:2] for row in sender_review_jobs}
     if (True, True) in matches:
         return UnregisteredCause.STALE
     if (True, False) in matches:
@@ -507,6 +514,21 @@ class DispatcherBase:
         harness = (fields.get("from") or "").removesuffix("-bot")
         return classify_unregistered(self._registering_rows(ticket, "verdict", harness), fields)
 
+    def _latest_review_handoff(self, ticket: TrackedTicket) -> str | None:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT handoff_comment_id, detail FROM jobs
+                WHERE lower(repo) = ? AND ticket_id = ? AND action = 'review' AND state != 'cancelled'
+                ORDER BY created_at DESC, rowid DESC
+                """,
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchall()
+        for row in rows:
+            if _detail_field(row["detail"], "source") != "qa-evidence":
+                return row["handoff_comment_id"]
+        return None
+
     def _registering_job(
         self, ticket: TrackedTicket, comment: Comment, kind: str, recipient: str | None = None
     ) -> tuple[Registration, sqlite3.Row | None]:
@@ -541,15 +563,7 @@ class DispatcherBase:
             return False
         if fields.get("from") != f"{job['recipient']}-bot":
             return False
-        if kind != "verdict":
-            return True
-        job_round = _detail_round(job["detail"])
-        return (
-            _matching_head(fields.get("head") or "", job["head"]) is not None
-            and (job_round is None or fields.get("round") == job_round)
-            and (_detail_field(job["detail"], "source") == "qa-evidence")
-            == (fields.get("check") == "qa-evidence")
-        )
+        return kind != "verdict" or all(_review_matches(job, fields))
 
     def _trusted_session(
         self,
