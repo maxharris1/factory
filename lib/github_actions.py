@@ -89,7 +89,7 @@ from typing import Any, TypeVar
 from urllib.parse import quote
 
 from lib import watchdog
-from lib.dispatch.errors_text import _CREDENTIAL_WORD, scrub_detail
+from lib.dispatch.errors_text import names_credential, scrub_detail
 from lib.dispatch.helpers import _base_mismatch
 from lib.dispatch.types import (
     ACTIONS_READ_MISSING,
@@ -3020,7 +3020,7 @@ def _stderr_summary(stderr: str) -> str | None:
         informative = any(map(str.isalpha, _SUMMARY_MARK.sub("", scrubbed)))
         if scrubbed and (informative or not says_what):
             summary, says_what = scrubbed, informative
-        if _CREDENTIAL_WORD.search(line):
+        if names_credential(line):
             break
     return summary and summary[:_STDERR_SUMMARY_LIMIT]
 
