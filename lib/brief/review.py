@@ -15,7 +15,8 @@ from lib.brief.build import (
     stable_url,
 )
 from lib.brief.common import (
-    _HEAD, _URL, Lead, command_code, evidence_part, fenced, local_checks, pr_ref, review_resume_lines, stack_lines,
+    _HEAD, _URL, Lead, command_code, evidence_part, fenced, local_checks, pr_ref,
+    review_resume_lines, review_retry_lines, stack_lines,
 )
 from lib.factory_md import padded_estimate, padding_text
 from lib.followups import followup_start, followups_active
@@ -172,6 +173,14 @@ def _break_glass_audit(filing: bool) -> str:
         "Block on code findings only if the PR fails to fix the incident, introduces a security "
         f"vulnerability or risks data loss. Tag non-critical debt {debt}. "
         "`hold.paths`, `approve_rule`, secret scanning and required checks still apply."
+    )
+
+
+def _has_prior_findings(facts: dict, role_ctx: RoleContext | None = None) -> bool:
+    return bool(facts.get("prior_findings")) or (
+        role_ctx is not None
+        and role_ctx.review_target is not None
+        and bool(role_ctx.review_target.open_findings)
     )
 
 
@@ -396,6 +405,7 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
     if facts.get("qa_evidence_check"):
         return _evidence_check_lead(facts, base, head, detail)
     later_round = (facts["round_number"] or 1) > 1
+    has_prior_findings = _has_prior_findings(facts, role_ctx)
     stacked = () if later_round else stack_lines(facts)
     tip = facts["head"] or "<pr-head>"
     bootstrap = facts.get("mode") == "bootstrap"
@@ -454,6 +464,11 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
                         + delta_unchanged
                     ]
                     if later_round
+                    else [
+                        "Account for each earlier open `f-<n>` in **Earlier rounds** below: carry each as "
+                        "`[blocking] f-<n>` or close it as `1. [closed] f-<n>. <what shows it closed>.`"
+                    ]
+                    if has_prior_findings and not facts["rebased"]
                     else []
                 ),
                 *([_rebased_step(facts["rebase"], base, head)] if facts["rebased"] else []),
@@ -515,6 +530,7 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
             f"Mode: `{mode}`. {reason} {gate}",
             *(f"{number}. {step}" for number, step in enumerate(steps, 1)),
             *(review_resume_lines(detail, facts) if detail is not None else ()),
+            *(review_retry_lines(detail, facts) if detail is not None else ()),
         ),
         _PROOF,
     )
@@ -560,6 +576,7 @@ def _evidence_check_lead(
             f"Mode: `{mode}`. {reason} {REVIEW_MODES[mode].gate}",
             *(f"{number}. {step}" for number, step in enumerate(steps, 1)),
             *(review_resume_lines(detail, facts) if detail is not None else ()),
+            *(review_retry_lines(detail, facts) if detail is not None else ()),
         ),
         _PROOF,
     )
@@ -694,19 +711,27 @@ def handoff(bot: str, facts: dict, detail: Mapping[str, object] | None = None) -
         + (" check=qa-evidence" if facts.get("qa_evidence_check") else "")
         + " -->"
     )
+    role_ctx = compact_role_context("review", detail)
+    has_prior_findings = _has_prior_findings(facts, role_ctx)
+    later_round = (facts["round_number"] or 1) > 1
     tags = _tags(facts)
-    closed = (
-        " Close an earlier finding with an item in this form: `1. [closed] f-<n>. <what shows it closed>.`"
-        if (facts["round_number"] or 1) > 1 and not facts.get("qa_evidence_check")
-        else ""
-    )
+    if facts.get("qa_evidence_check"):
+        closed = ""
+    elif has_prior_findings and not later_round and not facts.get("update"):
+        closed = (
+            " Carry each earlier open `f-<n>` as `[blocking] f-<n>` or close it with an item in this form: "
+            "`1. [closed] f-<n>. <what shows it closed>.`"
+        )
+    elif later_round:
+        closed = " Close an earlier finding with an item in this form: `1. [closed] f-<n>. <what shows it closed>.`"
+    else:
+        closed = ""
     example = (
         "**Review round N of CAP: VERDICT**, then each criterion by `ac-<n>` with its state, owner and evidence "
         "as `- ac-<n>: <state>. Owner: <review|qa>. <evidence>.` Number findings as "
         f"`1. [blocking] f-<n>. Rule: <the rule it breaks>. <file:line>. <repro>.` The tag is one of {tags} "
         f"and precedes the id.{closed}"
     )
-    role_ctx = compact_role_context("review", detail)
     if _is_followup_review(facts, role_ctx) and not facts.get("qa_evidence_check"):
         example += (
             " On follow-up rounds, link prior proof URLs for unchanged passes, keep findings to changed or "
