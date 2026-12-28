@@ -84,6 +84,7 @@ DEFAULT_MAX_CONCURRENT = 4
 DEFAULT_SUPPORTED_ACTIONS: tuple[str, ...] = ("plan",)
 
 RunState = Literal["launching", "launched", "done", "failed"]
+PublishedExitReason = Literal["failed", "timed out", "cancelled"]
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS cloud_dev_runs (
@@ -504,6 +505,15 @@ def _close_followers(followers: dict[str, CloudRunFollower], log: Callable[[str]
         _close_follower(followers, job_id, log)
 
 
+def _ended_job_exit(job: Job | None) -> tuple[int, PublishedExitReason | None]:
+    if job is not None and job.state == "done":
+        # The worker stopped after finishing the job and before closing its run row.
+        return 0, None
+    if job is not None and job.state == "failed":
+        return 1, "failed"
+    return 143, "cancelled"
+
+
 class CloudJobWorker:
     """Poll-driven coordinator for cloud-routed dev jobs (`plan`, plus extensible `build`/`fix`)."""
 
@@ -795,6 +805,16 @@ class CloudJobWorker:
             read = follower.batches_read
             reader.join(TELEMETRY_DRAIN_SECONDS)
 
+    def _finish_telemetry(self, job_id: str, code: int, reason: PublishedExitReason | None) -> None:
+        follower = self._followers.pop(job_id, None)
+        if follower is None:
+            return
+        try:
+            if not follower.finish(code, reason):
+                self._telemetry_log(f"cloud-dev {job_id[:8]}: final telemetry row not written")
+        except Exception as exc:
+            self._telemetry_log(f"cloud-dev {job_id[:8]}: telemetry not finished ({type(exc).__name__})")
+
     def _record_prelaunch(
         self,
         job: Job,
@@ -871,9 +891,12 @@ class CloudJobWorker:
         *,
         state: Literal["done", "failed"],
         now: float,
+        exit_code: int,
+        exit_reason: PublishedExitReason | None,
         error: str | None = None,
     ) -> None:
-        _close_follower(self._followers, job_id, self._telemetry_log)
+        # A crash after the run row leaves `launched` would leave the telemetry row live for good.
+        self._finish_telemetry(job_id, exit_code, exit_reason)
         with self.queue.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             ensure_tables(conn)
@@ -915,9 +938,13 @@ class CloudJobWorker:
         now: float,
         reason: str,
         prefix: str | None = None,
+        exit_code: int = 1,
+        exit_reason: PublishedExitReason = "failed",
     ) -> None:
         self.log(f"cloud-dev {job.id[:8]} {job.request.repo}#{job.request.ticket_id}: failed: {reason}")
-        self._finish_run_row(job.id, state="failed", now=now, error=reason[:500])
+        self._finish_run_row(
+            job.id, state="failed", now=now, exit_code=exit_code, exit_reason=exit_reason, error=reason[:500]
+        )
         self._safe_finish_queue(job, handoff_comment_id=None)
         if prefix:
             self._cleanup_prefix(job.request.repo, prefix)
@@ -1205,7 +1232,7 @@ class CloudJobWorker:
             return "failed"
 
         self._safe_finish_queue(job, handoff_comment_id=str(comment_id))
-        self._finish_run_row(job.id, state="done", now=now)
+        self._finish_run_row(job.id, state="done", now=now, exit_code=0, exit_reason=None)
         self._cleanup_prefix(job.request.repo, prefix)
         return "done"
 
@@ -1330,7 +1357,18 @@ class CloudJobWorker:
                         runner.stop(agent_id)
                     except Exception:
                         pass
-                self._finish_run_row(job_id, state="failed", now=now, error="job no longer running")
+                if job is not None and run["state"] == "launched":
+                    self._ensure_follower(job, str(run["runner"]), prefix)
+                    self._drain_telemetry(job_id, drain_deadline)
+                exit_code, exit_reason = _ended_job_exit(job)
+                self._finish_run_row(
+                    job_id,
+                    state="failed",
+                    now=now,
+                    exit_code=exit_code,
+                    exit_reason=exit_reason,
+                    error="job no longer running",
+                )
                 self._cleanup_prefix(str(run["repo"]), prefix)
                 failed.append(job_id)
                 continue
@@ -1350,7 +1388,14 @@ class CloudJobWorker:
                         runner.stop(agent_id)
                     except Exception:
                         pass
-                self._fail_job(job, now=now, reason="cloud dev job timed out", prefix=prefix)
+                self._fail_job(
+                    job,
+                    now=now,
+                    reason="cloud dev job timed out",
+                    prefix=prefix,
+                    exit_code=124,
+                    exit_reason="timed out",
+                )
                 failed.append(job_id)
                 continue
             if run["state"] == "launching":
