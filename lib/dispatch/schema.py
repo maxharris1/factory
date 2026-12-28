@@ -1291,7 +1291,25 @@ def _followup_filings_needs_auto_closed(connection: sqlite3.Connection) -> bool:
     return row is not None and "'auto_closed'" not in str(row[0] or "")
 
 
+def ensure_followup_depth_parks(connection: sqlite3.Connection) -> None:
+    """Issues the feeder parked for follow_up.max_depth. label_applied_at is GitHub's time for
+    the intake label seen at the park, so a later one is a release."""
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS followup_depth_parks (
+            repo TEXT NOT NULL,
+            issue INTEGER NOT NULL,
+            parked_at REAL NOT NULL,
+            label_applied_at REAL,
+            released_at REAL,
+            PRIMARY KEY (repo, issue)
+        )
+        """
+    )
+
+
 def ensure_followup_filings(connection: sqlite3.Connection) -> None:
+    ensure_followup_depth_parks(connection)
     connection.execute(_followup_filings_table("followup_filings"))
     # SQLite cannot widen a CHECK constraint in place.
     if _followup_filings_needs_auto_closed(connection):
