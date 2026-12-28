@@ -10,8 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from lib import account_doctor, cloud_dev, job_state, placed_run
+from lib import account_doctor, cloud_dev, job_state, placed_run, process_tree
 from lib import qa_proof_placement as proof
+from lib.device_monitor import DeviceMonitor
 from lib.device_pool import DevicePool, link_drop_detail
 from lib.factory_md import HOST_CAPABILITIES
 from lib.machines_yml import Account, Device, MachinesConfig, load_machines_yml
@@ -1353,6 +1354,112 @@ def test_prepare_settles_the_attempt_only_once_the_earlier_worker_is_gone(tmp_pa
     assert run.requeue("preflight")
     assert pool.claim("claude")[0].id == job.id
     assert _states(queue) == ["ended", "claimed"]
+
+
+class _DeviceAnswers:
+    """A device whose worker check says running (1) or gone (0)."""
+
+    def __init__(self, *, running: bool):
+        self.running = running
+
+    def run(self, argv: Sequence[str], *, timeout: float) -> int:
+        return int(self.running)
+
+
+def _submitted_on_mac(tmp_path: Path, config: MachinesConfig, **worker: object):
+    queue = SQLiteJobQueue(tmp_path / "jobs.db", clock=lambda: 1000.0)
+    pool = DevicePool(queue, config)
+    _qualify_on(pool, "mac")
+    job = enqueue(queue, FREE, "1")
+    assert pool.claim("claude")[0].id == job.id
+    pool.attach_runner(job.id, owner="claude", pid=11, start="r", alive=lambda *_: False)
+    pool.attach_worker(job.id, owner="claude", runner=11, **worker)
+    return queue, pool, job
+
+
+@pytest.mark.parametrize("was_local", [True, False])
+def test_a_takeover_keeps_a_worker_its_devices_new_mode_cannot_check(tmp_path: Path, was_local: bool):
+    config, _ = _config(local=was_local, accounts=())
+    switched, _ = _config(local=not was_local, accounts=())
+    worker = {"pid": 12, "start": "s"} if was_local else {"remote": True}
+    queue, pool, job = _submitted_on_mac(tmp_path, config, **worker)
+    recorded = pool.placement(job.id)
+
+    def take_over(machines: MachinesConfig, *, running: bool):
+        return placed_run.prepare(
+            pool, machines, job_id=job.id, bot="claude-bot", owner="claude", worktree=False,
+            log=lambda _: None, transport=_DeviceAnswers(running=running),
+            alive=lambda pid, _: running and pid == 12, pid=22,
+        )
+
+    with pytest.raises(placed_run.PlacementError, match="earlier worker .*machines.yml"):
+        take_over(switched, running=True)
+    kept = pool.placement(job.id)
+    assert (kept.worker_pid, kept.worker_start, kept.remote_started, kept.worker_tag) == (
+        recorded.worker_pid, recorded.worker_start, recorded.remote_started, recorded.worker_tag)
+    assert _states(queue) == ["submitted"]
+
+    take_over(config, running=False)
+    assert _states(queue) == ["ended"]
+
+
+RUN_TAG = "ab" * 16
+RUN_SCOPE = process_tree.scope_unit(RUN_TAG)
+
+
+@pytest.mark.parametrize("left", ["tagged", "in scope", "unknown"])
+def test_a_takeover_keeps_a_dead_box_workers_attempt_while_its_run_has_processes(tmp_path: Path, left: str):
+    config, _ = _config(local=True, accounts=())
+    queue, pool, job = _submitted_on_mac(
+        tmp_path, config, pid=12, start="s", run_tag=RUN_TAG, run_scope=RUN_SCOPE)
+    stranger = process_tree.Process(40, ppid=1, start="x", tagged=False, scope="other.scope")
+    child = process_tree.Process(
+        30, ppid=1, start="c", tagged=left == "tagged", scope=RUN_SCOPE if left == "in scope" else None)
+    listing = {40: stranger, 30: child}
+
+    def scan(tag: str | None) -> dict[int, process_tree.Process]:
+        assert tag == RUN_TAG
+        if left == "unknown" and 30 in listing:
+            raise process_tree.ProcessesUnknown("cannot list /proc")
+        return dict(listing)
+
+    def take_over():
+        return placed_run.prepare(
+            pool, config, job_id=job.id, bot="claude-bot", owner="claude", worktree=False,
+            log=lambda _: None, transport=_DeviceAnswers(running=False), alive=lambda *_: False, pid=22,
+            scan=scan,
+        )
+
+    with pytest.raises(placed_run.PlacementError, match="earlier worker"):
+        take_over()
+    kept = pool.placement(job.id)
+    assert (kept.worker_pid, kept.run_tag, kept.run_scope) == (12, RUN_TAG, RUN_SCOPE)
+    assert _states(queue) == ["submitted"]
+
+    del listing[30]
+    assert take_over().requeue("preflight")
+    assert pool.claim("claude")[0].id == job.id
+    assert _states(queue) == ["ended", "claimed"]
+
+
+@pytest.mark.parametrize("was_local", [True, False])
+def test_the_monitor_keeps_a_finished_slot_its_devices_new_mode_cannot_check(tmp_path: Path, was_local: bool):
+    config, _ = _config(local=was_local, accounts=())
+    switched, _ = _config(local=not was_local, accounts=())
+    worker = {"pid": 12, "start": "s"} if was_local else {"remote": True}
+    queue, pool, job = _submitted_on_mac(tmp_path, config, **worker)
+    queue.finish(job.id, owner="claude", handoff_comment_id="c1")
+
+    def released(machines: MachinesConfig, *, running: bool) -> tuple[str, ...]:
+        monitor = DeviceMonitor(
+            pool, machines, _DeviceAnswers(running=running),
+            alive=lambda pid, _: running and pid == 12, scan=lambda _: {})
+        return monitor.reconcile(1000.0, 600.0, lambda *_: None).released
+
+    assert released(switched, running=True) == ()
+    assert _states(queue) == ["submitted"]
+    assert released(config, running=False) == (job.id,)
+    assert _states(queue) == ["ended"]
 
 
 def test_ordinary_claims_record_no_attempts(tmp_path: Path):

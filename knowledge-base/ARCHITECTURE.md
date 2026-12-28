@@ -206,7 +206,9 @@ operator's next step. A qualified pair waiting for capacity needs no flag.
 Each such claim is an attempt in `qa_proof_attempts`, which is never pruned. A start
 rechecks the claimed pair as it records the worker, and a refused start launches
 nothing and requeues the job. A submitted attempt settles only when its worker is
-confirmed gone or its harness provably never ran. When a new runner takes over a held
+confirmed gone or its harness provably never ran. A worker is not confirmed gone while
+a process of its box run is left, or after `machines.yml` switches its device between
+local and remote: the slot and the attempt are kept. When a new runner takes over a held
 slot, dropping the confirmed-gone worker settles that worker's attempt in the same
 transaction. A later start on that slot rechecks the pair and records a new submitted
 attempt. If nothing starts, the job can requeue and be placed again.
