@@ -24,7 +24,8 @@ def export(root, i):
     (folder / "s-1").mkdir(parents=True)
     result = dict(**info, status="PASS", kind="head", method="verify-shop",
                   scenarios=[dict(id="s-1", result="verified", artifacts=[
-                      dict(path="s-1/after-screenshot.png"), dict(path="s-1/pass-test-output.txt")])])
+                      dict(path="s-1/after-screenshot.png", size=6, sha256=hashlib.sha256(b"sample").hexdigest()),
+                      dict(path="s-1/pass-test-output.txt", size=42, sha256="d" * 64)])])
     files = []
     for rel, data in [("result.json", json.dumps(result).encode()), ("s-1/after-screenshot.png", b"sample"),
                       ("s-1/pass-test-output.txt", b"scrubbed check")]:
@@ -119,3 +120,29 @@ def test_unattributed_run_preserves_physical_evidence_finding(tmp_path, receipt)
     assert report["retained_passes"] == 2
     assert "verify actual account against target" in report["remedies"]
     assert not report["overlap_proven"]
+
+@pytest.mark.parametrize("defect", ["empty", "missing-output", "duplicate", "digest", "size", "wrong-path"])
+def test_scenario_receipt_must_match_screenshot(tmp_path, receipt, defect):
+    folder = lane(tmp_path, 1)
+    result = folder / "result.json"
+    data = json.loads(result.read_text())
+    artifacts = data["scenarios"][0]["artifacts"]
+    if defect == "empty":
+        artifacts.clear()
+    elif defect == "missing-output":
+        artifacts.pop()
+    elif defect == "duplicate":
+        artifacts.append(artifacts[1])
+    elif defect == "digest":
+        artifacts[0]["sha256"] = "0" * 64
+    elif defect == "size":
+        artifacts[0]["size"] += 1
+    else:
+        artifacts[0]["path"] = "s-2/after-screenshot.png"
+    result.write_text(json.dumps(data))
+    manifest = folder / "manifest.json"
+    doc = json.loads(manifest.read_text())
+    doc["files"][0].update(size=result.stat().st_size, sha256=hashlib.sha256(result.read_bytes()).hexdigest())
+    manifest.write_text(json.dumps(doc))
+    report = assess(tmp_path, receipt)
+    assert report["status"] == "BLOCKED" and report["retained_passes"] == 0

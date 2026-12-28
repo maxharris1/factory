@@ -59,6 +59,9 @@ Keep the reduced
 operator export local. Run
 `python3 scripts/qa_lane_audit.py --evidence-root "$ABSOLUTE_ROOT" < receipt.json`.
 See the [synthetic export](../tests/test_qa_lane_audit.py) for an example.
+Each verified scenario must list its screenshot and pass output once. The
+screenshot must match the retained size and digest. Scrubbing can change the
+text, so the audit checks retained text against the post-scrub manifest.
 
 * Supply a JSON object with `target` and a `runs` list, up to 20 observations.
   Set the target from the requested report. Include `repo`, `ticket` (string),

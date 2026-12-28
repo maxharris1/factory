@@ -40,7 +40,7 @@ def _known(value: object) -> bool:
     return isinstance(value, str) and value.strip().lower() not in ("", "unknown", "unavailable", "n/a", "none")
 
 
-def _files(fd: int, manifest: dict, needed: set[str]) -> None:
+def _files(fd: int, manifest: dict, needed: set[str], screenshots: dict) -> None:
     """Check post-scrub bytes, never the pre-scrub log hash in result.json."""
     entries = manifest.get("files")
     _require(isinstance(entries, list) and manifest.get("mismatches") == [], "check manifest and intake mismatches")
@@ -56,10 +56,36 @@ def _files(fd: int, manifest: dict, needed: set[str]) -> None:
         size = item.get("size")
         _require(type(size) is int and size > 0 and storage.confined_file_size(fd, parts) == size,
                  "missing, unsafe or truncated retained file")
+        if path in screenshots:
+            original = screenshots[path]
+            _require(original["size"] == size and original["sha256"] == item.get("sha256"),
+                     "screenshot differs from scenario receipt")
         with storage._open_file(fd, parts) as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         _require(digest == item.get("sha256"), "retained digest mismatch")
     _require(needed <= listed, "required browser evidence absent from manifest")
+
+
+def _screenshots(observed: list[dict], asked: list[AskedScenario]) -> dict:
+    """Bind each file to its scenario. Text can legitimately change when scrubbed."""
+    images = {}
+    by_id = {s["id"]: s for s in observed}
+    for scenario in asked:
+        artifacts = by_id[scenario.id].get("artifacts")
+        _require(isinstance(artifacts, list), "missing scenario receipts")
+        receipts = {}
+        for item in artifacts:
+            path = item.get("path") if isinstance(item, dict) else None
+            parts = storage._safe_parts(path) if isinstance(path, str) else None
+            _require(parts and "/".join(parts) == path and path not in receipts, "invalid scenario receipt")
+            receipts[path] = item
+        for path in (scenario.after, scenario.pass_output):
+            entry = receipts.get(path, {})
+            _require(type(entry.get("size")) is int and entry["size"] > 0
+                     and isinstance(entry.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]),
+                     "missing or malformed scenario receipt")
+        images[scenario.after] = receipts[scenario.after]
+    return images
 
 
 def _evidence(root: Path, run: dict) -> None:
@@ -89,7 +115,8 @@ def _evidence(root: Path, run: dict) -> None:
             lane_data = LaneEvidence(lane, head, run["method"], result, manifest)
             _require(audit([lane_data], asked, start_commit=head, current_head=head) == "clean",
                      "verify assigned scenarios, method and artifacts")
-            _files(fd, manifest, {RESULT_NAME, *(path for a in asked for path in (a.after, a.pass_output))})
+            needed = {RESULT_NAME, *(path for a in asked for path in (a.after, a.pass_output))}
+            _files(fd, manifest, needed, _screenshots(observed, asked))
 
 
 def _identity(target: dict, run: dict, gaps: list[str]) -> None:
