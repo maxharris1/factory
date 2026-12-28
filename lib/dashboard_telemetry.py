@@ -68,6 +68,7 @@ from lib.telemetry import (
 )
 from lib import epoch
 from lib.pricing import CostResolution, resolve_cost, tokens_known
+from lib.schema import HARNESSES
 
 WINDOW_DAYS = 7
 RECENT_JOBS = 12
@@ -76,7 +77,6 @@ TOOLS_SHOWN = 8
 ROW_LIMIT = 2000
 TEXT_LIMIT = 160
 ACTIVITY_LIMIT = 100
-HARNESSES = ("claude", "codex", "cursor", "gemini")
 STEP_KINDS = ("tool", "command", "error")
 STEP_STATUSES = ("running", "ok", "error")
 PLAN_STATUSES = ("pending", "in_progress", "done")

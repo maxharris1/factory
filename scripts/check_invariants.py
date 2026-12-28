@@ -1861,6 +1861,101 @@ def check_held_loopback_ports(root: Path = ROOT, *, cache: _RepoCache | None = N
     return errors
 
 
+_HARNESS_LIST_OWNERS = (
+    "lib/dashboard.py",
+    "lib/dashboard_telemetry.py",
+    "lib/dashboard_usage.py",
+    "lib/role_router.py",
+)
+_HARNESS_LIST_NAMES = frozenset({"HARNESSES", "KNOWN_HARNESSES", "WAIT_RECIPIENTS"})
+
+
+def _tuple_of_strs(node: ast.AST) -> tuple[str, ...] | None:
+    if not isinstance(node, (ast.Tuple, ast.List)):
+        return None
+    values: list[str] = []
+    for elt in node.elts:
+        if not isinstance(elt, ast.Constant) or not isinstance(elt.value, str):
+            return None
+        values.append(elt.value)
+    return tuple(values)
+
+
+def check_harness_list_owner(root: Path = ROOT) -> list[str]:
+    """lib.schema.HARNESSES owns the harness list; dashboard and router copies must import it."""
+    errors: list[str] = []
+    schema = root / "lib" / "schema.py"
+    if not schema.is_file():
+        return ["lib/schema.py: missing; HARNESSES lives there"]
+    try:
+        schema_tree = ast.parse(schema.read_text(encoding="utf-8"), filename="lib/schema.py")
+    except (OSError, SyntaxError) as exc:
+        return [f"lib/schema.py: cannot read HARNESSES ({exc})"]
+    owned: tuple[str, ...] | None = None
+    for node in schema_tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "HARNESSES" for t in node.targets):
+            owned = _tuple_of_strs(node.value)
+    if not owned:
+        return ["lib/schema.py: HARNESSES must be a tuple of harness names"]
+    for rel in _HARNESS_LIST_OWNERS:
+        path = root / rel
+        if not path.is_file():
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        except (OSError, SyntaxError) as exc:
+            errors.append(f"{rel}: cannot read harness list ({exc})")
+            continue
+        imported = False
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom) and node.module == "lib.schema":
+                imported = imported or any(alias.name == "HARNESSES" for alias in node.names)
+            names: list[str] = []
+            value: ast.AST | None = None
+            if isinstance(node, ast.Assign):
+                names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+                value = node.value
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                names = [node.target.id]
+                value = node.value
+            copied = _tuple_of_strs(value) if value is not None else None
+            if copied == owned and _HARNESS_LIST_NAMES.intersection(names):
+                errors.append(
+                    f"{rel}:{node.lineno}: {names[0]} copies lib.schema.HARNESSES; "
+                    "import HARNESSES from lib.schema instead"
+                )
+        if not imported:
+            errors.append(f"{rel}: import HARNESSES from lib.schema instead of copying the harness list")
+    server = root / "deploy" / "factory-dashboard-http.py"
+    if server.is_file():
+        try:
+            tree = ast.parse(server.read_text(encoding="utf-8"), filename="deploy/factory-dashboard-http.py")
+        except (OSError, SyntaxError) as exc:
+            errors.append(f"deploy/factory-dashboard-http.py: cannot read harness list ({exc})")
+        else:
+            found: dict[str, tuple[str, ...] | None] = {}
+            for node in tree.body:
+                if isinstance(node, ast.Assign):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name) and target.id in {
+                            "ACCOUNT_HARNESSES", "ROUTING_KNOWN_HARNESSES",
+                        }:
+                            found[target.id] = _tuple_of_strs(node.value)
+            routing = found.get("ROUTING_KNOWN_HARNESSES")
+            accounts = found.get("ACCOUNT_HARNESSES")
+            if routing != owned:
+                errors.append(
+                    "deploy/factory-dashboard-http.py: ROUTING_KNOWN_HARNESSES drifted from "
+                    "lib.schema.HARNESSES; copy that tuple"
+                )
+            if accounts != (*owned, "external"):
+                errors.append(
+                    "deploy/factory-dashboard-http.py: ACCOUNT_HARNESSES drifted from "
+                    "lib.schema.HARNESSES plus external; copy that tuple"
+                )
+    return errors
+
+
 def check_private_import_ratchet(
     root: Path = ROOT, *, cache: _RepoCache | None = None, baseline: int = PRIVATE_IMPORT_BASELINE
 ) -> list[str]:
@@ -1897,6 +1992,7 @@ def run_all(root: Path = ROOT, *, check_prose: bool = False) -> list[str]:
     errors.extend(check_held_loopback_ports(root, cache=cache))
     errors.extend(check_gate_line_visibility(root, cache=cache))
     errors.extend(check_knowledge_scope_sql(root, cache=cache))
+    errors.extend(check_harness_list_owner(root))
     if check_prose:
         errors.extend(check_prose_hygiene(root))
     return errors

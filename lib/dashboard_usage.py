@@ -44,6 +44,7 @@ from dataclasses import dataclass, field
 from lib import device_pool, lane_limit
 from lib.dashboard_accounts import declared_devices, doctor_statuses, identity_hash, safe_text
 from lib.machines_yml import EXTERNAL, MachinesConfig
+from lib.schema import HARNESSES
 from lib.usage_readings import (
     EXTERNAL_DEVICE,
     NOT_TRACKED,
@@ -57,7 +58,6 @@ from lib.usage_readings import (
     window_state,
 )
 
-HARNESSES = ("claude", "codex", "cursor", "gemini")
 ROW_HARNESSES = (*HARNESSES, EXTERNAL)
 ROW_LIMIT = 500
 UNCHECKED = "unchecked"
