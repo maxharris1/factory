@@ -2661,7 +2661,8 @@ def test_a_second_feeder_never_posts_while_the_first_is_filing(tmp_path: Path) -
     adapter._login = lambda: "feeder-bot"
     paused = [False]
 
-    def pages(endpoint: str) -> list[object]:
+    def pages(endpoint: str, *, use_cache: bool) -> list[object]:
+        assert use_cache is False
         snapshot = list(issues)
         if not paused[0]:
             paused[0] = True
