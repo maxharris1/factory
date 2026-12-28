@@ -542,8 +542,10 @@ class DeviceMonitor:
         except ProcessesUnknown:
             return
         if tree is None or not members:
-            gone = not self.alive(orphan.runner_pid, orphan.runner_start) and not self.alive(
-                orphan.worker_pid, orphan.worker_start
+            gone = (
+                orphan.worker_pid is not None  # else its worker was started on a remote device
+                and not self.alive(orphan.runner_pid, orphan.runner_start)
+                and not self.alive(orphan.worker_pid, orphan.worker_start)
             )
             self.pool.forget_orphan(orphan.job_id, confirmed_gone=gone)
             forgotten.append(orphan.job_id)

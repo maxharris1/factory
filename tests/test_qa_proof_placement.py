@@ -1466,6 +1466,18 @@ def test_the_monitor_keeps_a_finished_slot_its_devices_new_mode_cannot_check(tmp
     assert _states(queue) == ["ended"]
 
 
+def test_a_remote_orphan_on_a_device_now_local_leaves_its_attempt_submitted(tmp_path: Path):
+    config, _ = _config(local=False, accounts=())
+    switched, _ = _config(local=True, accounts=())
+    queue, pool, job = _submitted_on_mac(tmp_path, config, remote=True)
+    with queue.connect() as conn:
+        orphan_slot(conn, job.id, queue.now())
+    monitor = DeviceMonitor(
+        pool, switched, _DeviceAnswers(running=True), alive=lambda *_: False, scan=lambda _: {})
+    monitor.reconcile(1001.0, 600.0, lambda *_: None)
+    assert _states(queue) == ["submitted"]
+
+
 def _events(queue: SQLiteJobQueue, job_id: str) -> list[str]:
     with queue.connect() as conn:
         return [row[0] for row in conn.execute(
