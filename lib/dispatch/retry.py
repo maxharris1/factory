@@ -805,6 +805,16 @@ def _retry_step(
     return step
 
 
+def _retry_reason(comment: Comment) -> str | None:
+    if comment.edited_at is not None:
+        return None
+    try:
+        body = parse_comment(comment.body).body.strip()
+    except HandoffError:
+        return None
+    return body or None
+
+
 def _with_fields(detail: str | None, **fields: object) -> str | None:
     try:
         context = json.loads(detail) if detail else {}
@@ -1415,9 +1425,14 @@ class RetryCoordinator:
                     "SELECT detail FROM jobs WHERE id = ?", (job.id,)
                 ).fetchone()
                 if detail_row is not None:
-                    updated = _with_fields(
-                        detail_row["detail"], retry_context=retry_context_record(ctx)
-                    )
+                    requeue_fields: dict[str, object] = {"retry_context": retry_context_record(ctx)}
+                    if job.request.action == "review":
+                        requeue_fields.update(
+                            retry_comment=comment.id,
+                            retry_comment_url=comment.url,
+                            retry_reason=_retry_reason(comment),
+                        )
+                    updated = _with_fields(detail_row["detail"], **requeue_fields)
                     connection.execute("UPDATE jobs SET detail = ? WHERE id = ?", (updated, job.id))
                 self.port._restamp_capabilities(connection, job.id, ticket)
             return record_retry(
@@ -2112,10 +2127,14 @@ class RetryCoordinator:
                             detail,
                             retry_of=target.id,
                             retry_comment=comment.id,
+                            retry_comment_url=comment.url,
+                            retry_reason=_retry_reason(comment),
                             retry_context=ctx_record,
                         ),
                     )
                 head = matched
+                extra["retry_comment_url"] = comment.url
+                extra["retry_reason"] = _retry_reason(comment)
                 if _detail_field(target.request.detail, "head") != matched:
                     extra["head"] = matched
                 round_text = f"{next_round}/{cap}"
