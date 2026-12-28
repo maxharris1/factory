@@ -945,6 +945,18 @@ def split_comment(comment_id: str, issues: tuple[int, ...]) -> str:
     return f"The plan's proposed split is filed as {filed}.\n\n{split_link_marker(comment_id)}"
 
 
+def split_limit_marker(comment_id: str) -> str:
+    return f"<!-- orch-split-depth plan={comment_id} -->"
+
+
+def split_limit_comment(comment_id: str, reason: str) -> str:
+    return (
+        f"This plan is over the size line, and Factory will not file its proposed split: {reason}. "
+        "The ticket stays open and waits for a decision: build it as planned, narrow its scope, "
+        f"or file the parts by hand.\n\n{split_limit_marker(comment_id)}"
+    )
+
+
 @dataclass(frozen=True)
 class FollowupFilingGroup:
     repo: str

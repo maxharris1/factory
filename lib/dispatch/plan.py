@@ -45,8 +45,11 @@ from lib.followups import (
     split_dependencies,
     split_issue,
     split_journeys,
+    split_limit_comment,
+    split_limit_marker,
     split_link_marker,
     split_marker,
+    split_parent,
     split_parts,
     unapproved_design_refs,
 )
@@ -73,25 +76,41 @@ class SplitAncestor:
     parent_pr: int
 
 
-def read_split_ancestors(connection: sqlite3.Connection, repo: str, issue: int) -> tuple[SplitAncestor, ...]:
+def _recorded_split(connection: sqlite3.Connection, repo: str, issue: int) -> SplitAncestor | None:
     if not connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'split_lineage'"
     ).fetchone():
-        return ()
-    repo = repo.lower()
-    ancestors = []
+        return None
+    row = connection.execute(
+        "SELECT parent_issue, parent_pr FROM split_lineage WHERE repo = ? AND child_issue = ?",
+        (repo.lower(), issue),
+    ).fetchone()
+    return None if row is None else SplitAncestor(*row)
+
+
+def read_split_ancestors(connection: sqlite3.Connection, repo: str, issue: int) -> tuple[SplitAncestor, ...]:
+    ancestors: list[SplitAncestor] = []
     seen = {issue}
-    while True:
-        row = connection.execute(
-            "SELECT parent_issue, parent_pr FROM split_lineage WHERE repo = ? AND child_issue = ?",
-            (repo, issue),
-        ).fetchone()
-        if row is None or row[0] in seen:
-            return tuple(ancestors)
-        ancestor = SplitAncestor(*row)
+    while (ancestor := _recorded_split(connection, repo, issue)) and ancestor.parent_issue not in seen:
         ancestors.append(ancestor)
         issue = ancestor.parent_issue
         seen.add(issue)
+    return tuple(ancestors)
+
+
+def _split_limit_reason(parent_of: Callable[[int], int | None], issue: int, limit: int) -> str | None:
+    seen = {issue}
+    for _ in range(limit):
+        parent = parent_of(issue)
+        if parent is None:
+            return None
+        if parent in seen:
+            return f"this ticket's split ancestry is a cycle through #{parent}, which counts as over split.max_depth"
+        seen.add(parent)
+        issue = parent
+    if limit == 0:
+        return "split.max_depth is 0, which turns automatic splitting off"
+    return f"this ticket is already at split depth {limit} and split.max_depth is {limit}"
 
 
 def pending_split_plans(connection: sqlite3.Connection, repo: str) -> frozenset[str]:
@@ -1045,6 +1064,7 @@ def _child_contract_defect(
 class _SplitCheck:
     parts: tuple[SplitPart, ...] = ()
     unmapped: str | None = None
+    capped: str | None = None
 
 
 def _intake_split(
@@ -1159,6 +1179,9 @@ class PlanPort(Protocol):
 
     @property
     def wake_routes(self) -> Mapping[str, Project]: ...
+
+    @property
+    def trusted_logins(self) -> Mapping[str, Mapping[str, frozenset[str]]]: ...
 
     def _effective_cap(
         self,
@@ -1311,6 +1334,9 @@ class PlanCoordinator:
             if mapped and over_size is not None
             else _SplitCheck()
         )
+        if check.capped is not None:
+            self._comment_split_limit(ticket, comment.id, check.capped)
+            over_size = f"{over_size}; {check.capped}"
         self.port._write_state_label(ticket, "plan-check")
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -1561,12 +1587,40 @@ class PlanCoordinator:
     ) -> _SplitCheck:
         if ticket.factory.tickets != "github" or not ticket.intake_label:
             return _SplitCheck()
+        if split_parts(plan_text) and (capped := self._split_limit(ticket)) is not None:
+            return _SplitCheck(capped=capped)
         return _intake_split(
             ticket,
             plan_text,
             comment_id=comment_id,
             plan_url=plan_url,
             parent_labels=parent_labels,
+        )
+
+    def _split_limit(self, ticket: TrackedTicket) -> str | None:
+        limit = ticket.factory.split_max_depth
+        if limit is None:
+            return None
+        actions = self.port._review_actions(ticket)
+        project = self.port.wake_routes.get(ticket.repo.lower())
+        intake_trusted = project.intake.trusted if project is not None and project.intake is not None else None
+        trusted = {
+            login.lower() for login in (*self.port.trusted_logins.get("github", ()), *(intake_trusted or ()))
+        }
+
+        def parent_of(issue: int) -> int | None:
+            with self.connect() as connection:
+                recorded = _recorded_split(connection, ticket.repo, issue)
+            if recorded is not None:
+                return recorded.parent_issue
+            source = actions.read_followup_issue(ticket.repo, issue)
+            return split_parent(source.body) if (source.author or "").lower() in trusted else None
+
+        return _split_limit_reason(parent_of, int(_split_issue_number(ticket)), limit)
+
+    def _comment_split_limit(self, ticket: TrackedTicket, comment_id: str, reason: str) -> None:
+        self.port._review_actions(ticket).comment_once(
+            ticket, split_limit_comment(comment_id, reason), split_limit_marker(comment_id)
         )
 
     def _pending_split(self, ticket: TrackedTicket) -> _PendingSplit | None:
@@ -1609,6 +1663,7 @@ class PlanCoordinator:
         ticket: TrackedTicket,
         pending: _PendingSplit,
         plan_url: str,
+        capped: str | None = None,
     ) -> None:
         estimate = plan_estimate(pending.plan_text)
         over_size = (
@@ -1661,7 +1716,7 @@ class PlanCoordinator:
                 plan_url=plan_url,
                 plan_text=pending.plan_text,
                 generation=generation,
-                over_size=over_size or "auto-split rejected",
+                over_size="; ".join(filter(None, (over_size or "auto-split rejected", capped))),
             )
             connection.execute(
                 """
@@ -1729,15 +1784,18 @@ class PlanCoordinator:
                 return
             ticket = _refresh_split_ticket(ticket)
             parent_labels = self._parent_issue_labels(ticket, actions)
-            parts = self._auto_split_parts(
+            check = self._auto_split_parts(
                 ticket,
                 pending.plan_text,
                 comment_id=comment_id,
                 plan_url=plan_url,
                 parent_labels=parent_labels,
-            ).parts
+            )
+            parts = check.parts
             if not parts:
-                self._park_rejected_split(ticket, pending, plan_url)
+                if check.capped is not None:
+                    self._comment_split_limit(ticket, comment_id, check.capped)
+                self._park_rejected_split(ticket, pending, plan_url, check.capped)
                 return
             labels = self._split_labels(ticket, parent_labels)
             numbers: list[int] = []

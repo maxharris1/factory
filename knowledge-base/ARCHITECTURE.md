@@ -70,6 +70,10 @@ child's issue number and its parent issue and PR in `split_lineage`.
 `read_split_ancestors` follows these records within one
 repository, nearest parent first. Editing the child's `Split from` text cannot
 change its ancestry ([replay tests](../tests/test_dispatch_split.py)).
+With `split.max_depth` set, a ticket's split depth counts these records, and a trusted
+login's `Split from` line where an issue has none. A ticket at the limit, or in a cycle,
+files no children. Its PR stays open and waits for a decision
+([depth tests](../tests/test_split_depth.py)).
 A child holds or closes its split parent only when a trusted login wrote the
 child issue or `split_lineage` records it. A child closed as not planned counts as
 done once an issue trusted the same way names it in `Split from` and that issue and
