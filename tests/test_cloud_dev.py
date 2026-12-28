@@ -2205,3 +2205,224 @@ def test_unreadable_collector_source_launches_without_telemetry(
     assert "collector.py" not in run.runner.launched[0].brief
     assert "curl -fsS" in run.runner.launched[0].brief
     run.assert_still_running()
+
+
+class _StalledListStorage(_MemoryStorage):
+    def __init__(self) -> None:
+        super().__init__()
+        self.stalled = False
+        self.entered = threading.Event()
+        self.released = threading.Event()
+
+    def list_keys(self, prefix: str) -> list[str]:
+        if self.stalled and "telemetry" in prefix:
+            self.entered.set()
+            self.released.wait(30)
+        return super().list_keys(prefix)
+
+
+def _poll_threads_since(before: set[threading.Thread]) -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t not in before and "(poll)" in t.name]
+
+
+def test_stalled_telemetry_drain_reuses_in_flight_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.01)
+    storage = _StalledListStorage()
+    run = _FollowedRun(tmp_path, storage=storage)
+    before = set(threading.enumerate())
+    try:
+        storage.stalled = True
+        run.restart(follow_in_background=True)
+        for _ in range(8):
+            run.assert_still_running()
+        assert storage.entered.wait(2.0)
+        alive = _poll_threads_since(before)
+        assert len(alive) == 1
+        assert run.worker._drains == {run.job.id: alive[0]}
+
+        run.worker.close()
+        assert run.worker._drains == {}
+        assert len(_poll_threads_since(before)) == 1
+    finally:
+        storage.released.set()
+        run.worker.close()
+    assert _wait_until(lambda: _poll_threads_since(before) == [], 2.0)
+
+
+def test_stalled_telemetry_drain_recovers_and_clears_on_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.01)
+    storage = _StalledListStorage()
+    run = _FollowedRun(tmp_path, storage=storage)
+    before = set(threading.enumerate())
+    orig_finish = CloudRunFollower.finish
+    try:
+        storage.stalled = True
+        for _ in range(3):
+            run.assert_still_running()
+        assert storage.entered.wait(2.0)
+        assert len(_poll_threads_since(before)) == 1
+        assert list(run.worker._drains) == [run.job.id]
+
+        run.say(1, "during stall")
+        storage.stalled = False
+        storage.released.set()
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 2.0)
+        run.assert_still_running()
+        assert run.events() == 1
+        assert run.worker._drains == {}
+        assert _wait_until(lambda: _poll_threads_since(before) == [], 2.0)
+
+        run.say(2, "after stall")
+        run.assert_still_running()
+        assert run.events() == 2
+        assert run.worker._drains == {}
+
+        storage.entered.clear()
+        storage.released.clear()
+        storage.stalled = True
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.01)
+        monkeypatch.setattr(
+            CloudRunFollower,
+            "finish",
+            lambda follower, code, reason=None: orig_finish(follower, code, reason, timeout=0.05),
+        )
+        run.assert_still_running()
+        assert storage.entered.wait(2.0)
+        assert list(run.worker._drains) == [run.job.id]
+
+        run.now += 1800.0
+        assert run.tick().failed == (run.job.id,)
+        assert run.worker._followers == {}
+        assert run.worker._drains == {}
+    finally:
+        storage.stalled = False
+        storage.released.set()
+        run.worker.close()
+    assert _wait_until(lambda: _poll_threads_since(before) == [], 2.0)
+
+
+def test_reused_drain_exiting_early_runs_fresh_drain_before_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b1_entered = threading.Event()
+    b1_release = threading.Event()
+    keys: dict[str, str] = {}
+
+    class _SlowSecondBatch(_MemoryStorage):
+        def fetch(self, key: str, dest: Path, max_bytes: int) -> bool:
+            if key == keys.get("b1"):
+                b1_entered.set()
+                b1_release.wait(30)
+            elif key == keys.get("b2"):
+                time.sleep(0.35)
+            return super().fetch(key, dest, max_bytes)
+
+    storage = _SlowSecondBatch()
+    run = _FollowedRun(tmp_path, storage=storage)
+    keys["b1"] = batch_key(run.prefix, 1, 1)
+    keys["b2"] = batch_key(run.prefix, 2, 2)
+    orig_finish = CloudRunFollower.finish
+    before = set(threading.enumerate())
+    monkeypatch.setattr(
+        CloudRunFollower,
+        "finish",
+        lambda follower, code, reason=None: orig_finish(follower, code, reason, timeout=0.1),
+    )
+    try:
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.05)
+        run.restart(follow_in_background=True)
+        run.say(1, "batch one message")
+        run.assert_still_running()
+        assert b1_entered.wait(2.0)
+        assert list(run.worker._drains) == [run.job.id]
+
+        run.say(2, "batch two message")
+        _end_on_next_tick(run, "success")
+
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 2.0)
+        timer = threading.Timer(0.05, b1_release.set)
+        timer.start()
+        try:
+            run.assert_collected()
+        finally:
+            timer.cancel()
+
+        assert run.events() == 2
+        replay = run.replay()
+        assert "batch one message" in replay
+        assert "batch two message" in replay
+        assert keys["b2"] not in storage.objects
+        assert run.worker._drains == {}
+    finally:
+        b1_release.set()
+        run.worker.close()
+    assert _wait_until(lambda: _poll_threads_since(before) == [], 2.0)
+
+
+def test_fresh_drain_after_reused_reader_preserves_one_reader_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b1_entered = threading.Event()
+    b1_release = threading.Event()
+    b2_entered = threading.Event()
+    b2_release = threading.Event()
+    keys: dict[str, str] = {}
+
+    class _TwoStalledBatches(_MemoryStorage):
+        def fetch(self, key: str, dest: Path, max_bytes: int) -> bool:
+            if key == keys.get("b1"):
+                b1_entered.set()
+                b1_release.wait(30)
+            elif key == keys.get("b2"):
+                b2_entered.set()
+                b2_release.wait(30)
+            return super().fetch(key, dest, max_bytes)
+
+    storage = _TwoStalledBatches()
+    run = _FollowedRun(tmp_path, storage=storage)
+    keys["b1"] = batch_key(run.prefix, 1, 1)
+    keys["b2"] = batch_key(run.prefix, 2, 2)
+    before = set(threading.enumerate())
+    try:
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.05)
+        run.say(1, "first stalled")
+        run.assert_still_running()
+        assert b1_entered.wait(2.0)
+        [first_reader] = _poll_threads_since(before)
+        assert run.worker._drains == {run.job.id: first_reader}
+
+        run.say(2, "second stalled")
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.3)
+        timer = threading.Timer(0.03, b1_release.set)
+        timer.start()
+        try:
+            run.assert_still_running()
+        finally:
+            timer.cancel()
+        assert b2_entered.wait(2.0)
+        assert run.events() == 1
+        alive = _poll_threads_since(before)
+        assert len(alive) == 1
+        second_reader = alive[0]
+        assert second_reader is not first_reader
+        assert run.worker._drains == {run.job.id: second_reader}
+
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 0.01)
+        for _ in range(3):
+            run.assert_still_running()
+        assert _poll_threads_since(before) == [second_reader]
+
+        b2_release.set()
+        monkeypatch.setattr(cloud_dev, "TELEMETRY_DRAIN_SECONDS", 2.0)
+        run.assert_still_running()
+        assert run.events() == 2
+        assert run.worker._drains == {}
+    finally:
+        b1_release.set()
+        b2_release.set()
+        run.worker.close()
+    assert _wait_until(lambda: _poll_threads_since(before) == [], 2.0)
