@@ -13,10 +13,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from lib import job_detail, ticket_memory
+from lib import attention, job_detail, ticket_memory
 from lib.approve_rule import open_blocking
 from lib.approver_commands import SlashQa, SlashQaWaive, parse_slash_go, parse_slash_qa, parse_slash_qa_waive
-from lib.dispatch.constants import FINISHED_STATES, OK_UNREAD, ORCHESTRATOR, WATCHED_STATES, WORKER_KINDS
+from lib.dispatch.constants import (
+    FINISHED_STATES,
+    OK_UNREAD,
+    ORCHESTRATOR,
+    UNREGISTERED_REVIEW,
+    WATCHED_STATES,
+    WORKER_KINDS,
+)
 from lib.dispatch.decisions import Decision
 from lib.dispatch.errors_text import safe_ship_error
 from lib.dispatch.helpers import (
@@ -67,6 +74,10 @@ _RECOVERS_EDITED = {
         {"answered-fix", "approve-ci-red-fix", "approve-ci-base-update", "held-base-update"}
     ),
 }
+
+_STRANDED_AT = 2
+# The dashboard's lib.dashboard.LINE_LIMIT, the shortest cut of any surface.
+_ALERT_CHARS = 300
 
 _RESUMED_OUTCOMES = frozenset(
     {
@@ -743,6 +754,15 @@ def rebuild_from_state_db(
     )
 
 
+def _newest_within(named: Sequence[str], room: int) -> str:
+    """The newest entries that fit in room, oldest first, then how many were left out."""
+    for start in range(len(named)):
+        text = ", ".join([*named[start:], *([f"{start} earlier"] if start else [])])
+        if len(text) <= room:
+            return text
+    return f"{len(named)} earlier"
+
+
 class CommentsMixin:
     def process(self, ticket: TrackedTicket) -> None:
         if not routing_paired():
@@ -752,6 +772,12 @@ class CommentsMixin:
             return
         try:
             self._process(ticket)
+            try:
+                self._reconcile_unregistered_alert(
+                    self._polled.get((ticket.repo.lower(), ticket.ticket_id), ticket)
+                )
+            except Exception as exc:
+                self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
         finally:
             try:
                 self._drain_skipped_wakes(ticket)
@@ -868,6 +894,91 @@ class CommentsMixin:
             self.qa.follow(self._polled.get(key, ticket))
         except Exception as exc:
             self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
+
+    def _reconcile_unregistered_alert(self, ticket: TrackedTicket) -> None:
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        flag = (*key, UNREGISTERED_REVIEW)
+        with self._connect() as connection:
+            rejected = {
+                str(row["comment_id"])
+                for row in connection.execute(
+                    """
+                    SELECT comment_id FROM handled_comments
+                    WHERE repo = ? AND ticket_id = ? AND outcome = 'rejected-unregistered-verdict'
+                    """,
+                    key,
+                )
+            }
+            raised = connection.execute(
+                "SELECT 1 FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?", flag
+            ).fetchone()
+        stranded = self._stranded_verdicts(ticket, rejected) if len(rejected) >= _STRANDED_AT else []
+        if len(stranded) < _STRANDED_AT:
+            if raised is not None:
+                self.clear_attention(ticket.repo, ticket.ticket_id, UNREGISTERED_REVIEW)
+            return
+        head = (ticket.current_head or "")[:12]
+        detail = (
+            f"Safe recovery: an approver should start one fresh independent review at {head}. "
+            "Leave every rejected verdict rejected; do not re-post, edit or replay one, or edit "
+            f"orch.db by hand. {len(stranded)} unregistered verdicts, no job pending: "
+        )
+        named = [
+            f"{comment.id}: {self._diagnose_unregistered(ticket, fields)}"
+            for comment, fields in stranded
+        ]
+        detail += _newest_within(named, _ALERT_CHARS - len(detail))
+        with self._connect() as connection:
+            created = attention.raise_flag(connection, flag, detail, self.queue.now())
+        if created and self.log is not None:
+            self.log(f"needs attention: {ticket.repo}#{ticket.ticket_id} {UNREGISTERED_REVIEW}")
+
+    def _stranded_verdicts(
+        self, ticket: TrackedTicket, rejected: set[str]
+    ) -> list[tuple[Comment, dict[str, str]]]:
+        if (
+            ticket.current_head is None
+            or self._review_context(ticket)[0] != "review"
+            or self._is_stuck(ticket)
+        ):
+            return []
+        with self._connect() as connection:
+            pending = connection.execute(
+                """
+                SELECT 1 FROM jobs
+                WHERE lower(repo) = ? AND ticket_id = ? AND recipient != 'grok'
+                  AND (state IN ('queued', 'running') OR (state = 'failed' AND failure_handled = 0))
+                """,
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchone()
+        if pending is not None:
+            return []
+        latest_handoff = self._latest_review_handoff(ticket)
+        stranded = []
+        for comment in sorted(ticket.comments, key=_comment_order):
+            if comment.edited_at is not None:
+                continue
+            try:
+                fields = parse_comment(comment.body).as_dict()
+            except HandoffError:
+                continue
+            if (
+                fields["kind"] != "verdict"
+                or _matching_head(fields.get("head") or "", ticket.current_head) is None
+                or not self._trusted_reviewer(ticket, comment, fields)
+            ):
+                continue
+            if comment.id in rejected:
+                stranded.append((comment, fields))
+            elif not _is_evidence_check_approve(fields):
+                outcome = self._handled_outcome(ticket, comment.id)
+                if outcome is None or (
+                    fields.get("verdict") == "APPROVE"
+                    and comment.id == latest_handoff
+                    and not outcome.startswith(_REJECTED_OUTCOMES)
+                ):
+                    return []
+        return stranded
 
     def _reconcile_mismatched_restart(self, ticket: TrackedTicket) -> None:
         try:
