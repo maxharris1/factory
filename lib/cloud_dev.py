@@ -561,6 +561,7 @@ class CloudJobWorker:
         self._follow_in_background = follow_in_background
         self._telemetry_log = _log_once(self.log)
         self._followers: dict[str, CloudRunFollower] = {}
+        self._drains: dict[str, threading.Thread] = {}
         # `--once` and SIGTERM exit without calling close().
         weakref.finalize(self, _close_followers, self._followers, self._telemetry_log)
         with self.queue.connect() as conn:
@@ -570,6 +571,7 @@ class CloudJobWorker:
     def close(self) -> None:
         """Stop following every run; a new worker on the same database resumes them."""
         _close_followers(self._followers, self._telemetry_log)
+        self._drains.clear()
 
     def has_active_work(self) -> bool:
         with self.queue.connect() as conn:
@@ -781,13 +783,32 @@ class CloudJobWorker:
         follower = self._followers.get(job_id)
         if follower is None:
             return
+        def wait(reader: threading.Thread) -> bool:
+            if deadline is not None:
+                reader.join(max(0.0, deadline - time.monotonic()))
+            else:
+                read = -1
+                while reader.is_alive() and follower.batches_read > read:
+                    read = follower.batches_read
+                    reader.join(TELEMETRY_DRAIN_SECONDS)
+            if reader.is_alive():
+                return False
+            self._drains.pop(job_id, None)
+            return True
+
+        existing = self._drains.get(job_id)
+        if existing is not None:
+            if existing.is_alive():
+                if not wait(existing):
+                    return
+                if deadline is not None and time.monotonic() >= deadline:
+                    return
+            else:
+                self._drains.pop(job_id, None)
 
         def poll() -> None:
             try:
                 follower.poll_once()
-                if deadline is None and follower.batches_read:
-                    # The background poll may have ingested these batches and not yet written the row.
-                    follower.flush()
             except Exception as exc:
                 self._telemetry_log(f"cloud-dev {job_id[:8]}: telemetry not read ({type(exc).__name__})")
 
@@ -797,15 +818,15 @@ class CloudJobWorker:
         except RuntimeError as exc:
             self._telemetry_log(f"cloud-dev {job_id[:8]}: telemetry not read ({type(exc).__name__})")
             return
-        if deadline is not None:
-            reader.join(max(0.0, deadline - time.monotonic()))
-            return
-        read = -1
-        while reader.is_alive() and follower.batches_read > read:
-            read = follower.batches_read
-            reader.join(TELEMETRY_DRAIN_SECONDS)
+        self._drains[job_id] = reader
+        if wait(reader) and deadline is None and follower.batches_read:
+            try:
+                follower.flush()
+            except Exception as exc:
+                self._telemetry_log(f"cloud-dev {job_id[:8]}: telemetry not read ({type(exc).__name__})")
 
     def _finish_telemetry(self, job_id: str, code: int, reason: PublishedExitReason | None) -> None:
+        self._drains.pop(job_id, None)
         follower = self._followers.pop(job_id, None)
         if follower is None:
             return
