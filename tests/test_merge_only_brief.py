@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import re
+import subprocess
+from pathlib import Path
+
 import pytest
 
 from lib import role_context
@@ -69,13 +73,19 @@ def approved(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) ->
     return render_devices("update-from-main")[request.param]
 
 
+CLEAN_CI_STEP_2 = (
+    f"2. Before you merge, run `git merge-tree --write-tree {HEAD} origin/dev` and note the tree on its first "
+    "line. Exit 1 there only means conflicts: go on. "
+    "Then `git merge origin/dev`: a merge commit only, no rebase, no force-push."
+)
 CLEAN_CI_STEP_4 = (
     "4. If `git merge` stopped on conflicts, run only the tests for the files you touched while resolving "
     f"the merge, plus a short smoke set, {TEST_SCOPE} If it finished with no conflicts, run no tests: "
     "no full suite, no Playwright or other browser suite, and no proof of the ticket's original criteria; "
     "GitHub CI checks the pushed head. Before you push a conflict-free merge, confirm "
-    f"`git rev-parse 'HEAD^{{tree}}'` equals the tree `git merge-tree --write-tree {HEAD} origin/dev` prints, "
-    f"and that `git rev-parse 'HEAD^1' 'HEAD^2'` prints {HEAD} then what `git rev-parse origin/dev` prints."
+    "`git rev-parse 'HEAD^{tree}'` equals the tree you noted in step 2 "
+    "(a rerun now would read `.gitattributes` rules the merge brought in), and that "
+    f"`git rev-parse 'HEAD^1' 'HEAD^2'` prints {HEAD} then what `git rev-parse origin/dev` prints."
 )
 APPROVED_STEP_5 = (
     "5. Push, then confirm the PR head is now your merge commit and its first parent is "
@@ -150,9 +160,69 @@ def test_clean_ci_update_runs_no_suite_playwright_or_criterion_proof(approved: s
 def test_clean_ci_update_checks_head_parents_and_automatic_merge_tree(approved: str) -> None:
     lines = method(approved).splitlines()
     assert any(line.startswith("1. ") and line.endswith(f"prints exactly {HEAD}.") for line in lines)
-    assert "2. `git merge origin/dev`: a merge commit only, no rebase, no force-push." in lines
+    assert CLEAN_CI_STEP_2 in lines
     assert CLEAN_CI_STEP_4 in lines
     assert APPROVED_STEP_5 in lines
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _approved_checkout(tmp_path: Path, pr_text: str, base_text: str, base_rules: str) -> tuple[Path, str]:
+    """A checkout at the approved head, whose origin/dev moved on from the fork."""
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "dev")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "T")
+
+    def commit(files: dict[str, str]) -> str:
+        for name, text in files.items():
+            (repo / name).write_text(text)
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "change")
+        return _git(repo, "rev-parse", "HEAD")
+
+    fork = commit({"file": "1\n2\n3\n4\n5\n6\n"})
+    base = commit({"file": base_text, ".gitattributes": base_rules})
+    _git(repo, "update-ref", "refs/remotes/origin/dev", base)
+    _git(repo, "checkout", "-q", "-b", "pr", fork)
+    return repo, commit({"file": pr_text})
+
+
+def _run_merge_steps(approved: str, repo: Path, head: str) -> dict[str, tuple[int, str]]:
+    """Runs the git commands of steps 2-4 in the brief's order; each one's exit code and first output line."""
+    steps = "\n".join(line for line in method(approved).splitlines() if line[:3] in ("2. ", "3. ", "4. "))
+    results = {}
+    for command in re.findall(r"`(git (?:merge-tree|merge|rev-parse) [^`]+)`", steps):
+        done = subprocess.run(
+            ["bash", "-c", command.replace(HEAD, head)], cwd=repo, capture_output=True, text=True
+        )
+        results[command.split()[1] + (" tree" if "{tree}" in command else "")] = (
+            done.returncode, done.stdout.partition("\n")[0]
+        )
+    return results
+
+
+def test_clean_ci_update_tree_check_passes_when_only_the_base_adds_a_merge_rule(
+    approved: str, tmp_path: Path
+) -> None:
+    repo, head = _approved_checkout(
+        tmp_path, "one\n2\n3\n4\n5\n6\n", "1\n2\n3\n4\n5\nsix\n", "file -merge\n"
+    )
+    ran = _run_merge_steps(approved, repo, head)
+    assert ran["merge"][0] == 0
+    assert (repo / "file").read_text() == "one\n2\n3\n4\n5\nsix\n"
+    assert ran["merge-tree"] == (0, ran["rev-parse tree"][1])
+
+
+def test_clean_ci_update_tree_capture_goes_on_to_the_merge_when_both_conflict(
+    approved: str, tmp_path: Path
+) -> None:
+    repo, head = _approved_checkout(tmp_path, "one\n2\n3\n4\n5\n6\n", "uno\n2\n3\n4\n5\n6\n", "")
+    ran = _run_merge_steps(approved, repo, head)
+    assert (ran["merge-tree"][0], ran["merge"][0]) == (1, 1)
 
 
 PROOF = [{"id": "ac-1", "kind": "review", "journeys": []}, {"id": "ac-2", "kind": "qa", "journeys": ["search"]}]
@@ -197,6 +267,7 @@ NO_CI_STEP_5 = (
 def test_no_ci_base_update_keeps_existing_local_tests_and_proof(monkeypatch: pytest.MonkeyPatch) -> None:
     rendered = _update_brief(monkeypatch, no_ci_base="dev", local_checks=["pytest"], proof=PROOF)
     lines = method(rendered).splitlines()
+    assert "2. `git merge origin/dev`: a merge commit only, no rebase, no force-push." in lines
     assert NO_CI_STEP_4 in lines
     assert NO_CI_STEP_5 in lines
     assert any(line.startswith("CI does not run on `dev`.") for line in lines)
