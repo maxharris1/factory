@@ -345,6 +345,7 @@ class CloudRepoContext:
     factory: FactoryConfig
     visibility: artifact_store.ArtifactVisibility = "public"
     tracker: str = "github"
+    held: bool = False  # only runs already launched may use it
 
 
 @dataclass(frozen=True)
@@ -1476,7 +1477,11 @@ class CloudJobWorker:
                             excluded.add(cand.id)
                             continue
                         ctx = self.repo_context(cand.repo)
-                        if ctx is None or self._select_runner(conn, ctx.factory, now, recipient=recipient) is None:
+                        if (
+                            ctx is None
+                            or ctx.held
+                            or self._select_runner(conn, ctx.factory, now, recipient=recipient) is None
+                        ):
                             excluded.add(cand.id)
                     if len(excluded) == len(candidates):
                         break
@@ -1499,7 +1504,7 @@ class CloudJobWorker:
                 with self.queue.connect() as conn:
                     runner_choices = (
                         []
-                        if ctx is None
+                        if ctx is None or ctx.held
                         else self._ordered_runners(conn, ctx.factory, now, recipient=recipient)
                     )
                 if ctx is None or not runner_choices:

@@ -277,6 +277,16 @@ file is fixed, and the merge queue shows it as the wait reason. Keys newer than 
 running code only warn, as does an unknown runner listed beside a known one
 ([gate block tests](../tests/test_broken_gate_block.py)).
 
+`min_factory_version` names the oldest Factory that may work on a repo, compared
+number by number with [`FACTORY_VERSION`](../lib/version.py). A Factory that is too
+old, or cannot read the value, holds the repo: its poller feeds, claims, posts and
+ships nothing there, while running jobs finish and other repos carry on. One
+`factory-update-needed` attention item says which version is needed. The hold is
+stored, so it outlasts a restart and a poll that could not read the file, and it
+lifts on the first read with a version this Factory has. The key is read on its own,
+before the rest of the file, so a newer schema this Factory cannot parse still holds
+([version tests](../tests/test_min_factory_version.py)).
+
 The offline [`select_qa_lane` selector](../lib/qa_lane_profiles.py) returns a variant
 only when trusted bindings tie every selected check to existing journeys covered
 by one profile. Every selection carries a policy identity covering the verifier,

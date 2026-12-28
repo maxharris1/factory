@@ -28,6 +28,10 @@ class FactoryParseError(PollSourceError):
     """factory.md was fetched but does not validate."""
 
 
+class FactoryVersionError(PollSourceError):
+    """factory.md asks for a newer Factory than this one."""
+
+
 class PollCycleError(PollSourceError):
     scrubbed_message: str | None = None
 

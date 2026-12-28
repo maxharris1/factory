@@ -41,6 +41,7 @@ from lib.evidence.criteria import canonical_brief
 from lib.factory_md import (
     FactoryConfig,
     FactoryContext,
+    min_version_fault,
     parse_factory_context,
     parse_factory_md,
     trust_front_matter_changed,
@@ -120,6 +121,7 @@ from lib.poll.cache import (
 from lib.poll.graphql import PullSnapshot, fetch_snapshots
 from lib.poll.errors import (
     FactoryParseError,
+    FactoryVersionError,
     GhHttpError,
     HANG_STRIKES,
     HangSkipped,
@@ -491,6 +493,7 @@ class LivePollSource:
         self._trusted_factory: dict[str, tuple[str, str]] = {}
         self._factory_warned: dict[str, str] = {}
         self._gate_faults: dict[str, tuple[str, ...]] = {}
+        self._version_faults: dict[str, str | None] = {}
         self._ticket_cache: dict[tuple[str, str, str], TrackedTicket] = {}
         self.cycle_clock: CycleClock | None = None
         self._write_ticket: str | None = None
@@ -681,6 +684,9 @@ class LivePollSource:
 
     def _in_ticket(self, method: Callable[..., Any]) -> Callable[..., Any]:
         def call(ticket: TrackedTicket, *args: Any, **kwargs: Any) -> Any:
+            fault = self._version_faults.get(ticket.repo.lower())
+            if fault is not None:
+                raise FactoryVersionError(f"{ticket.repo} factory.md: {fault}")
             outer = self._write_ticket
             self._write_ticket = f"{ticket.repo.lower()}#{ticket.ticket_id}"
             try:
@@ -2193,6 +2199,32 @@ class LivePollSource:
     def host_capabilities(self) -> frozenset[str]:
         return frozenset(name for factory in self._last_good_factory.values() for name in factory.capabilities)
 
+    def version_faults(self) -> dict[str, str | None]:
+        """Each project's repo to why this Factory's version may not work on it, else None.
+
+        A read that fails keeps the project's last answer; one never read is left out."""
+        for project in self.config.projects:
+            strikes = sum(self._hangs.values())
+            try:
+                self._factory(project)
+            except Exception as exc:
+                # A timed-out read uses up a strike, so the cycle may never repeat it.
+                # Any other failure comes back, and is recorded, when the poll reads the file.
+                if sum(self._hangs.values()) > strikes:
+                    self._record(project.repo, "-", exc)
+        return dict(self._version_faults)
+
+    def _check_version(self, repo: str, text: str) -> None:
+        """Raise when factory.md asks for a newer Factory. This comes before every other
+        check of the file, and before the last good parse: a newer file may not parse here."""
+        try:
+            fault = min_version_fault(text)
+        except ValueError:
+            fault = self._version_faults.get(repo.lower())
+        self._version_faults[repo.lower()] = fault
+        if fault is not None:
+            raise FactoryVersionError(f"{repo} factory.md: {fault}")
+
     def _factory(self, project: Project) -> FactoryConfig:
         identity = project.repo.lower()
         cached = self._factory_cache.get(identity)
@@ -2335,6 +2367,7 @@ class LivePollSource:
             raise PollSourceError(f"{project.repo} has no projects[].factory_ref in orch.yml")
         identity = project.repo.lower()
         text = self._factory_text(project.repo, project.factory_ref)
+        self._check_version(project.repo, text)
         parsed, findings = parse_factory_context(text, strict=False)
         if parsed is None:
             errors = [item.message for item in findings if item.severity == "error"]
@@ -2392,6 +2425,7 @@ class LivePollSource:
 
     def _factory_at(self, repo: str, branch: str) -> FactoryConfig:
         text = self._factory_text(repo, branch)
+        self._check_version(repo, text)
         factory, findings = parse_factory_md(text, strict=False)
         errors = [item.message for item in findings if item.severity == "error"]
         if factory is None:
@@ -4026,7 +4060,8 @@ class LivePollSource:
         self._apply(count)
 
     def _record(self, repo: str, ticket_id: str, exc: Exception) -> None:
-        if isinstance(exc, (_BudgetSpent, HangSkipped)):
+        # The repo's one factory-update-needed item says it for all of its tickets.
+        if isinstance(exc, (_BudgetSpent, HangSkipped, FactoryVersionError)):
             return
         if isinstance(exc, QuotaDeferred):
             self._defer("github quota")

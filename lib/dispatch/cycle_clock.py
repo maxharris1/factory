@@ -14,6 +14,7 @@ from lib import watchdog
 from lib.health import et
 
 PHASES = (
+    "version-holds",
     "linear-states",
     "feed",
     "github-candidates",

@@ -83,6 +83,11 @@ hold.approver. Each Factory accepts only those listed logins its own orch.yml
 trusts (Approvals.hold_approvers); the others approve nothing there. A Factory
 older than this key reads hold.approver alone and warns.
 
+min_factory_version is optional: a quoted "N.N" or "N.N.N". A Factory older
+than it (lib/version.py) stops working on the repo: it starts, ships and posts
+nothing there and raises one factory-update-needed item. An unreadable value
+does the same. A Factory older than this key only warns about it.
+
 finish_line is optional (issue #130): ready-for-review stops at the
 handoff; merge keeps watching the approved PR until it merges or closes.
 Omitted, it follows ship: ship: merge gives merge, any other ship gives
@@ -229,6 +234,8 @@ import yaml
 
 from lib.load import Finding, is_strict_int, load_yaml, split_front_matter
 from lib.schema import HARNESSES, TICKETS
+from lib.version import KEY as MIN_VERSION_KEY
+from lib.version import version_fault
 
 EXAMPLE_PATHS = (
     "examples/aut0/factory.md",
@@ -292,6 +299,7 @@ _TOP_KEYS = {
     "rule_engine",
     "routing",
     "capabilities",
+    MIN_VERSION_KEY,
 }
 _CI_KEYS = {
     "branches",
@@ -308,7 +316,7 @@ DEFAULT_PLAN_MAX_LINES = 400
 DEFAULT_PLAN_PADDING_FACTOR = 1.6
 DEFAULT_PLAN_MAX_CRITERIA = 5
 _HOLD_KEYS = {"label", "approver", "approvers", "paths"}
-TRUST_KEYS = ("hold", "ship", "finish_line", "builder", "reviewer", "ci", "qa", "rule_engine", "human_reviewers", "routing", "capabilities")
+TRUST_KEYS = ("hold", "ship", "finish_line", "builder", "reviewer", "ci", "qa", "rule_engine", "human_reviewers", "routing", "capabilities", MIN_VERSION_KEY)
 _FEEDER_KEYS = {"max_holders_per_path", "exclusive_paths", "required_checks"}
 HOST_CAPABILITIES = ("docker",)
 DEFAULT_CAPABILITY_MAX_AGE_SECONDS = 1800
@@ -626,6 +634,21 @@ def _typed(value: object) -> object:
     return (type(value), value)
 
 
+def min_version_fault(text: str) -> str | None:
+    """Why this Factory may not work on a repo with this factory.md, else None.
+
+    It reads min_factory_version alone, so a newer file this version cannot parse
+    otherwise still says that it needs a newer one. Text whose front block is not
+    YAML raises ValueError: it says nothing about versions."""
+    try:
+        data = load_yaml(split_front_matter(text)[0])
+    except yaml.YAMLError as exc:
+        raise ValueError(_yaml_message(exc)) from exc
+    if not isinstance(data, dict):
+        raise ValueError("front matter must be a mapping")
+    return version_fault(data[MIN_VERSION_KEY]) if MIN_VERSION_KEY in data else None
+
+
 def padding_text(factor: float) -> str:
     return repr(float(factor))
 
@@ -742,6 +765,9 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
     rule_engine = _rule_engine(data, findings, unknown)
     routing = _routing(data, findings, unknown)
     capabilities = _capabilities(data, findings, unknown)
+    too_old = version_fault(data[MIN_VERSION_KEY]) if MIN_VERSION_KEY in data else None
+    if too_old is not None:
+        findings.append(Finding(unknown, too_old))
 
     if builder_harness is not None and reviewer_harness is not None:
         findings.extend(
@@ -829,7 +855,9 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
         ci_local_gate=ci_local_gate,
         ci_silence_grace_minutes=ci_silence_grace_minutes,
         qa=qa,
-        gate_faults=() if strict else _gate_faults(data, qa, qa_findings, hold_errors),
+        gate_faults=() if strict else _gate_faults(
+            data, qa, qa_findings, [*hold_errors, *([too_old] if too_old else [])]
+        ),
         rule_engine=rule_engine,
         routing=routing,
         capabilities=capabilities,
@@ -1453,15 +1481,15 @@ def _ci_branches(value: dict, findings: list[Finding]) -> tuple[str, ...] | None
 
 
 def _gate_faults(
-    data: dict, qa: QaConfig | None, qa_findings: list[Finding], hold_errors: list[str]
+    data: dict, qa: QaConfig | None, qa_findings: list[Finding], errors: list[str]
 ) -> tuple[str, ...]:
-    faults = list(hold_errors)
+    faults = list(errors)
     block = data.get("qa")
     turned_off = isinstance(block, dict) and block.get("enabled") is False
     if "qa" in data and qa is None and not turned_off:
         faults += [item.message for item in qa_findings]
     for prefix, value, allowed, gates in (
-        ("", data, _TOP_KEYS, ("hold", "qa")),
+        ("", data, _TOP_KEYS, ("hold", "qa", MIN_VERSION_KEY)),
         ("hold.", data.get("hold"), _HOLD_KEYS, tuple(sorted(_HOLD_KEYS))),
         ("qa.", None if turned_off else block, _QA_KEYS, ("gate",)),
     ):

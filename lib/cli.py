@@ -20,6 +20,7 @@ from lib.pstack_models import rules_text
 from lib.remote import SshTransport
 from lib.status import main as status_main
 from lib.update_check import moved_head_probe
+from lib.version import FACTORY_VERSION
 from lib.commands.common import (
     DB_ENV,
     PIDFILE_ENV,
@@ -103,6 +104,7 @@ from lib.commands.job import (
 
 USAGE = """\
 usage: orch <command> [options]
+       orch --version
 
 commands:
   check-config     validate orch.yml, machines.yml and factory.md
@@ -972,6 +974,9 @@ def main(argv: list[str] | None = None) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         print(USAGE, end="")
         return 0 if argv and argv[0] in ("-h", "--help") else 2
+    if argv[0] == "--version":
+        print(f"Factory {FACTORY_VERSION}")
+        return 0
     if argv[0] == "check-config":
         return _call(_check_config, argv[1:])
     if argv[0] == "config":
