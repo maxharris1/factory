@@ -7,15 +7,24 @@ from pathlib import Path
 
 import pytest
 
+from lib import handoff_check
 from lib.dashboard import collect_snapshot
 from lib.dispatch.core import UnregisteredCause, classify_unregistered
 from lib.dispatch.transitions import write_workflow_state
+from lib.dispatcher import Dispatcher
+from lib.orch_yml import Approvals
 from lib.queue import MAX_INVALID_HANDOFFS, Job, JobRequest, Proof
 from lib.status import SQLiteStatusReader
 from tests.merge_queue_support import PR, Board, sha
 from tests.pool_helpers import CLAIM_PROOF
-from tests.test_approver_credential import MAX, AppFlow
+from tests.qa_support import HEAD_A as QA_HEAD
+from tests.qa_support import Harness, approve_evidence_check, qa_report, scenarios
+from tests.qa_support import ready as qa_ready
+from tests.qa_support import verdict as qa_verdict
+from tests.test_approver_credential import APP_BOT, MAX, AppFlow
 from tests.test_dispatcher import BRIEF, READY, VERDICT, comment, job_count
+from tests.test_owner_stop import OWNER, StopBoard
+from tests.test_qa_gate_table import blocking
 from tests.test_repeat import F1, F1_AGAIN, F2, OVERRULE
 from tests.test_rounds_and_caps import APPROVE, HEADS
 from tests.test_unsatisfiable_criterion import revise
@@ -161,7 +170,7 @@ def _alerts(flow: AppFlow) -> list[sqlite3.Row]:
 
 def _remediation(flow: AppFlow) -> str:
     return (
-        f"Safe recovery: an approver should start one fresh independent review at {flow.head[:12]}. "
+        f"Safe recovery: an approver may post /go to start one fresh independent review at {flow.head[:12]}. "
         "Leave every rejected verdict rejected; do not re-post, edit or replay one, or edit orch.db by hand. "
     )
 
@@ -481,3 +490,386 @@ def test_a_new_head_on_the_wrong_base_drops_the_old_heads_alert(tmp_path: Path) 
     flow.head = HEADS[3]
     flow.dispatcher.process(replace(flow.snapshot(), pr_base="other"))
     assert _alerts(flow) == []
+
+
+RECOVERED = "queued-stranded-review"
+
+
+def _alerted(tmp_path: Path) -> AppFlow:
+    flow = _stranded(tmp_path)
+    assert _approve(flow, "a1") == UNREGISTERED
+    assert _approve(flow, "a2") == UNREGISTERED
+    assert len(_alerts(flow)) == 1
+    return flow
+
+
+def _recoveries(flow: AppFlow) -> list[sqlite3.Row]:
+    with flow.queue.connect() as connection:
+        return connection.execute(
+            "SELECT * FROM jobs WHERE dedupe_key LIKE 'review-recover:%' ORDER BY rowid"
+        ).fetchall()
+
+
+def _outcomes(flow: AppFlow, *comment_ids: str) -> list[str | None]:
+    with flow.queue.connect() as connection:
+        rows = dict(connection.execute("SELECT comment_id, outcome FROM handled_comments").fetchall())
+    return [rows.get(comment_id) for comment_id in comment_ids]
+
+
+def test_an_approver_go_queues_one_fresh_review_for_a_stranded_ticket(tmp_path: Path) -> None:
+    flow = _alerted(tmp_path)
+    reviews = job_count(flow.queue, "review")
+
+    assert flow.post("go-recover", "/go", MAX) == RECOVERED
+
+    [job] = _recoveries(flow)
+    assert (job["action"], job["recipient"], job["state"], job["head"], job["source_comment_id"]) == (
+        "review", "codex", "queued", flow.head, "go-recover",
+    )
+    assert json.loads(job["detail"])["round"] == "2/3"
+    assert "comment:a1" not in job["detail"]
+    assert "comment:a2" not in job["detail"]
+    assert '"a1"' not in job["detail"]
+    assert '"a2"' not in job["detail"]
+    assert job_count(flow.queue, "review") == reviews + 1
+    assert _alerts(flow) == []
+
+    _poll(flow, 3)
+    assert _outcomes(flow, "a1", "a2") == [UNREGISTERED, UNREGISTERED]
+    claimed = flow.queue.claim("codex")
+    assert claimed is not None and claimed.id == job["id"]
+    with flow.queue.connect() as connection:
+        assert handoff_check.turned_down(connection, claimed, "a1") is not None
+        assert handoff_check.turned_down(connection, claimed, "fresh") is None
+
+
+@pytest.mark.parametrize(
+    ("action", "recipient", "state"),
+    [("fix", "claude", "running"), ("qa", "qa", "queued"), ("review", "codex", "failed")],
+)
+def test_stranded_recovery_refuses_while_a_job_writer_or_qa_is_pending(
+    tmp_path: Path, action: str, recipient: str, state: str
+) -> None:
+    flow = _alerted(tmp_path)
+    flow.queue.enqueue(
+        JobRequest(
+            repo="owner/repo", ticket_id="42", action=action, recipient=recipient,
+            source_comment_id="go-overrule", timeout_seconds=60, head=flow.head,
+            detail=json.dumps({"round": "2/3"}),
+        ),
+        dedupe_key="pending",
+    )
+    with flow.queue.connect() as connection:
+        connection.execute("UPDATE jobs SET state = ? WHERE dedupe_key = 'pending'", (state,))
+        connection.commit()
+
+    assert flow.post("go-recover", "/go", MAX) == "slash-go-no-target"
+    assert _recoveries(flow) == []
+
+
+def test_stranded_recovery_keeps_the_cap(tmp_path: Path) -> None:
+    flow = _alerted(tmp_path)
+    flow.factory = replace(flow.factory, rounds_high=1)
+    reviews = job_count(flow.queue, "review")
+
+    assert flow.post("go-recover", "/go", MAX) == "rejected-stranded-review-cap"
+
+    assert flow.state()["cap_extra"] == 0
+    assert flow.state()["workflow_state"] == "review"
+    assert job_count(flow.queue, "review") == reviews
+
+
+@pytest.mark.parametrize(
+    ("author", "outcome"),
+    [("stranger", "ignored-slash-go-author"), (APP_BOT, "go-not-from-approver"),
+     ("codex-login", "go-not-from-approver")],
+)
+def test_only_an_approver_recovers_a_stranded_review(tmp_path: Path, author: str, outcome: str) -> None:
+    flow = _alerted(tmp_path)
+
+    assert flow.post("go-recover", "/go", author) == outcome
+
+    assert _recoveries(flow) == []
+    assert len(_alerts(flow)) == 1
+
+
+def test_a_second_stranding_at_the_same_head_is_spent(tmp_path: Path) -> None:
+    flow = _alerted(tmp_path)
+    assert flow.post("go-recover", "/go", MAX) == RECOVERED
+    _hand_off(flow, "codex", "unrelated-again")
+    assert _approve(flow, "a3") == UNREGISTERED
+    assert _approve(flow, "a4") == UNREGISTERED
+    assert len(_alerts(flow)) == 1
+
+    assert flow.post("go-again", "/go", MAX) == "rejected-stranded-review-spent"
+
+    assert len(_recoveries(flow)) == 1
+    assert len(_alerts(flow)) == 1
+
+
+def test_repeated_polling_after_recovery_queues_no_second_review(tmp_path: Path) -> None:
+    flow = _alerted(tmp_path)
+    assert flow.post("go-recover", "/go", MAX) == RECOVERED
+    reviews = job_count(flow.queue, "review")
+
+    for _ in range(6):
+        _poll(flow)
+        assert _alerts(flow) == []
+
+    assert [row["state"] for row in _recoveries(flow)] == ["queued"]
+    assert job_count(flow.queue, "review") == reviews
+    assert _outcomes(flow, "a1", "a2", "go-recover") == [UNREGISTERED, UNREGISTERED, RECOVERED]
+
+
+def test_two_gos_in_one_snapshot_queue_one_review(tmp_path: Path) -> None:
+    flow = _alerted(tmp_path)
+    flow.now[0] += 10
+    flow.comments += [
+        comment(comment_id, "/go", author=MAX, created_at=flow.now[0]) for comment_id in ("go-a", "go-b")
+    ]
+
+    _poll(flow)
+
+    assert _outcomes(flow, "go-a", "go-b") == [RECOVERED, "slash-go-no-target"]
+    assert len(_recoveries(flow)) == 1
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "outcome"),
+    [("go-a", "go-b", "stranded-review-already-queued"), ("go-a", "go-a", RECOVERED)],
+)
+def test_a_second_dispatcher_past_the_gate_queues_no_second_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str, second: str, outcome: str
+) -> None:
+    flow = _alerted(tmp_path)
+    winner = flow.dispatcher
+    loser = Dispatcher(
+        flow.queue.path,
+        flow.queue,
+        trusted_logins=winner.trusted_logins,
+        review_actions=winner.review_actions,
+        grok_delivery=winner.grok_delivery,
+        approvals=winner.approvals,
+    )
+    flow.now[0] += 10
+    before = flow.snapshot()
+
+    def with_go(comment_id: str):
+        go = comment(comment_id, "/go", author=MAX, created_at=flow.now[0])
+        return replace(before, comments=(*before.comments, go))
+
+    routed = loser._require_cross_family_review
+
+    def let_the_winner_commit(*args, **kwargs):
+        winner.process(with_go(first))
+        return routed(*args, **kwargs)
+
+    monkeypatch.setattr(loser, "_require_cross_family_review", let_the_winner_commit)
+    loser.process(with_go(second))
+
+    assert _outcomes(flow, first, second) == [RECOVERED, outcome]
+    [job] = _recoveries(flow)
+    assert (job["state"], job["source_comment_id"]) == ("queued", first)
+
+
+def test_a_writer_that_starts_past_the_gate_stops_the_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flow = _alerted(tmp_path)
+    routed = flow.dispatcher._require_cross_family_review
+
+    def let_a_fix_queue(*args, **kwargs):
+        flow.queue.enqueue(
+            JobRequest(
+                repo="owner/repo", ticket_id="42", action="fix", recipient="claude",
+                source_comment_id="go-overrule", timeout_seconds=60, head=flow.head,
+            ),
+            dedupe_key="late-fix",
+        )
+        return routed(*args, **kwargs)
+
+    monkeypatch.setattr(flow.dispatcher, "_require_cross_family_review", let_a_fix_queue)
+
+    assert flow.post("go-recover", "/go", MAX) == "slash-go-no-target"
+    assert _recoveries(flow) == []
+
+
+def test_a_superseded_head_has_nothing_to_recover(tmp_path: Path) -> None:
+    flow = _alerted(tmp_path)
+    flow.head = HEADS[3]
+
+    assert flow.post("go-recover", "/go", MAX) == "slash-go-no-target"
+
+    assert _recoveries(flow) == []
+    assert _alerts(flow) == []
+
+
+def test_a_recovered_review_of_a_superseded_head_approves_nothing(tmp_path: Path) -> None:
+    flow = _alerted(tmp_path)
+    old_head = flow.head
+    assert flow.post("go-recover", "/go", MAX) == RECOVERED
+    job = flow.queue.claim("codex")
+    assert job is not None and job.request.head == old_head
+
+    flow.head = HEADS[3]
+    flow.queue.finish(job.id, owner="codex", handoff_comment_id="late")
+    _approve(flow, "late", head=old_head)
+    _poll(flow, 2)
+
+    assert flow.dispatcher.review_actions.merges == []
+    assert flow.state()["workflow_state"] == "review"
+    assert flow.state()["approved_head"] is None
+    assert _alerts(flow) == []
+
+
+def _stranded_board(tmp_path: Path, *, stopped: bool) -> tuple[StopBoard, PR]:
+    board = StopBoard(tmp_path)
+    board.dispatcher.approvals = Approvals(app_trust=True, logins=frozenset({OWNER, MAX}))
+    board.dispatcher.holds.approvals = board.dispatcher.approvals
+    pr = board.open("42", sha(1))
+    pr.changed_files = ("README.md",)
+    board.go(pr, "go")
+    board.poll()
+    board.queue.finish(board.claim("claude").id, owner="claude", handoff_comment_id="r1")
+    board.ready(pr, pr.head, "r1")
+    board.poll()
+    board.queue.finish(board.claim("codex").id, owner="codex", handoff_comment_id="unrelated")
+    for comment_id in ("a1", "a2"):
+        board.approve(pr, comment_id=comment_id)
+        board.poll()
+        assert board.outcome(comment_id) == UNREGISTERED
+    if stopped:
+        board.stop(pr, "comment")
+    board.post(pr, "go-recover", "/go", MAX)
+    board.poll()
+    assert board.outcome("go-recover") == RECOVERED
+    board.queue.finish(board.claim("codex").id, owner="codex", handoff_comment_id="fresh")
+    board.approve(pr, comment_id="fresh")
+    board.mergeable(pr)
+    return board, pr
+
+
+def test_another_approvers_recovery_go_keeps_an_owner_stop(tmp_path: Path) -> None:
+    board, pr = _stranded_board(tmp_path, stopped=True)
+
+    assert not str(board.outcome("fresh")).startswith("rejected-")
+    assert (pr.merged, board.actions.merges) == (False, [])
+    assert "owner-stop" in board.hold_reasons()
+
+
+def test_a_recovered_approve_merges_when_nobody_stopped_it(tmp_path: Path) -> None:
+    board, pr = _stranded_board(tmp_path, stopped=False)
+
+    assert pr.merged
+    assert board.outcome("a1") == UNREGISTERED
+
+
+def _qa_heads(run: Harness) -> list[str]:
+    return [head for (head,) in run.rows("SELECT head FROM jobs WHERE action = 'qa'")]
+
+
+def _strand_with_qa(tmp_path: Path, *, qa_ran: bool) -> Harness:
+    run = Harness(tmp_path, blocking() if qa_ran else None)
+    run.post("r1", qa_ready(QA_HEAD, body=scenarios("qa-1")), head=QA_HEAD)
+    run.poll()
+    run.finish("codex", "unrelated")
+    if qa_ran:
+        run.finish("qa", "q1")
+        run.post("q1", qa_report(QA_HEAD, "PASS"))
+        run.poll()
+    else:
+        run.thread.base = replace(run.thread.base, factory=replace(run.thread.base.factory, qa=blocking()))
+    for comment_id in ("a1", "a2"):
+        run.post(comment_id, qa_verdict(QA_HEAD, "APPROVE"))
+        run.poll()
+    assert run.rows("SELECT outcome FROM handled_comments WHERE comment_id IN ('a1', 'a2')") == [
+        (UNREGISTERED,), (UNREGISTERED,)
+    ]
+    return run
+
+
+def test_recovered_review_registers_and_reaches_qa(tmp_path: Path) -> None:
+    run = _strand_with_qa(tmp_path, qa_ran=False)
+    assert _qa_heads(run) == []
+
+    run.post("go-recover", "/go")
+    run.poll(3)
+    assert run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'go-recover'") == [(RECOVERED,)]
+    assert _qa_heads(run) == [QA_HEAD]
+
+    run.finish("codex", "r-new")
+    run.post("r-new", qa_verdict(QA_HEAD, "APPROVE"))
+    run.poll(3)
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("review",)]
+    assert run.actions.handoffs == []
+
+    run.post("q1", qa_report(QA_HEAD, "PASS"))
+    run.poll(3)
+    approve_evidence_check(run)
+    run.poll()
+    assert run.actions.handoffs == [QA_HEAD]
+    assert _qa_heads(run) == [QA_HEAD]
+
+
+def test_recovery_keeps_the_qa_result_already_reported_at_the_head(tmp_path: Path) -> None:
+    run = _strand_with_qa(tmp_path, qa_ran=True)
+    runs = run.qa_runs()
+
+    run.post("go-recover", "/go")
+    run.poll(2)
+    run.finish("codex", "r-new")
+    run.post("r-new", qa_verdict(QA_HEAD, "APPROVE"))
+    run.poll(3)
+    approve_evidence_check(run)
+    run.poll()
+
+    assert run.qa_runs() == runs
+    assert _qa_heads(run) == [QA_HEAD]
+    assert run.actions.handoffs == [QA_HEAD]
+
+
+def test_a_crash_before_qa_is_queued_replays_the_same_go(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _strand_with_qa(tmp_path, qa_ran=False)
+    run.post("go-recover", "/go")
+
+    def crash(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(run.dispatcher.qa, "enqueue", crash)
+        with pytest.raises(KeyboardInterrupt):
+            run.poll()
+    assert _qa_heads(run) == []
+    run.poll(2)
+
+    assert run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'go-recover'") == [(RECOVERED,)]
+    assert run.rows("SELECT count(*) FROM jobs WHERE source_comment_id = 'go-recover' AND action = 'review'") == [(1,)]
+    assert _qa_heads(run) == [QA_HEAD]
+
+
+def test_a_normal_registered_review_reaches_qa_with_no_alert_or_recovery(tmp_path: Path) -> None:
+    run = Harness(tmp_path, blocking())
+    run.post("r1", qa_ready(QA_HEAD, body=scenarios("qa-1")), head=QA_HEAD)
+    run.poll()
+    run.finish("codex", "v1")
+    run.post("v1", qa_verdict(QA_HEAD, "APPROVE"))
+    run.poll(3)
+
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("review",)]
+    assert _qa_heads(run) == [QA_HEAD]
+    assert run.rows("SELECT 1 FROM needs_attention WHERE reason = ?", ALERT) == []
+
+    run.post("go-early", "/go")
+    run.poll()
+    assert run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'go-early'") == [
+        ("slash-go-no-target",)
+    ]
+    assert run.rows("SELECT count(*) FROM jobs WHERE action = 'review'") == [(1,)]
+
+    run.post("q1", qa_report(QA_HEAD, "PASS"))
+    run.poll(3)
+    approve_evidence_check(run)
+    run.poll()
+    assert run.actions.handoffs == [QA_HEAD]
