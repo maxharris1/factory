@@ -14,7 +14,7 @@ from lib import account_doctor, cloud_dev, job_state
 from lib import qa_proof_placement as proof
 from lib.device_pool import DevicePool, link_drop_detail
 from lib.factory_md import HOST_CAPABILITIES
-from lib.machines_yml import Account, Device, MachinesConfig
+from lib.machines_yml import Account, Device, MachinesConfig, load_machines_yml
 from lib.qa_capabilities import MEASURED, UNAVAILABLE, UNVERIFIED
 from lib.queue import JobRequest, QueueError, SQLiteJobQueue
 from lib.remote import SSH_UNREACHABLE, Exchanged
@@ -1233,3 +1233,451 @@ def test_ordinary_claims_record_no_attempts(tmp_path: Path):
     run("3", PINNED)
     run("4", FREE)
     assert [row["ticket_id"] for row in _attempts(queue)] == ["3"]
+
+
+def _write_machines_yml(
+    path: Path,
+    *,
+    home: str = "/home/{bot}",
+    accounts: str = "",
+) -> MachinesConfig:
+    body = (
+        "orch_host: mac\n"
+        "devices:\n"
+        "  - name: mac\n"
+        "    tailscale_name: mac.example.ts.net\n"
+        "    slot_max: 2\n"
+        "    harnesses:\n"
+        "      claude: claude-bot\n"
+        "    workdir_root: /Users/{bot}/work\n"
+        "    ssh_alias: factory-mac-{bot}\n"
+        "    factory_root: /Users/{bot}/factory\n"
+        f"    home: {home}\n"
+        "  - name: pc\n"
+        "    tailscale_name: pc.example.ts.net\n"
+        "    slot_max: 2\n"
+        "    harnesses:\n"
+        "      claude: claude-bot\n"
+        "    workdir_root: /home/{bot}/work\n"
+        "    ssh_alias: factory-pc-{bot}\n"
+        "    factory_root: /home/{bot}/factory\n"
+        f"    home: {home}\n"
+        + accounts
+    )
+    path.write_text(body, encoding="utf-8")
+    config, findings = load_machines_yml(path, overlay=False)
+    assert config is not None and not [f for f in findings if f.severity == "error"], findings
+    return config
+
+
+def _good_reply(login: str = "claude-bot", count: int = 2) -> Exchanged:
+    lines = ["profile noise", "ORCH-PROOF-BEGIN", f"ORCH-PROOF-USER {login}"]
+    lines.extend(f"ORCH-PROOF-CAP {i} 0" for i in range(count))
+    lines.append("ORCH-PROOF-END")
+    return Exchanged(0, ("\n".join(lines) + "\n").encode(), "")
+
+
+def test_operator_opt_in_requires_explicit_age_owner_and_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ORCH_DB", raising=False)
+    db = tmp_path / "jobs.db"
+    SQLiteJobQueue(db, clock=lambda: 1000.0)
+    base = ["--db", str(db), "require", "--repo", FREE, "--action", "build"]
+
+    for bad_argv in (
+        ["require", "--repo", FREE, "--action", "build", "--probe", "browser=true", "--max-age", "60", "--by", "max"],
+        [*base, "--probe", "browser=true", "--by", "max"],
+        [*base, "--probe", "browser=true", "--max-age", "90000", "--by", "max"],
+        ["--db", str(db), "require", "--repo", FREE, "--action", "qa", "--probe", "browser=true", "--max-age", "60", "--by", "max"],
+        [*base, "--probe", "browser=", "--max-age", "60", "--by", "max"],
+        [*base, "--probe", "browser=true", "--max-age", "60"],
+    ):
+        assert proof.main(bad_argv, clock=lambda: 1000.0) == 2, bad_argv
+
+    with sqlite3.connect(db) as conn:
+        assert proof.REQUIREMENTS_TABLE not in _tables(conn)
+
+    assert proof.main(
+        [
+            *base,
+            "--probe", "browser=playwright --version",
+            "--probe", "docker=docker info",
+            "--max-age", "300",
+            "--by", "operator",
+        ],
+        clock=lambda: 1000.0,
+    ) == 0
+
+    with sqlite3.connect(db) as conn:
+        req = proof.get_requirement(conn, FREE, "build")
+        assert req is not None
+        assert req.set_by == "operator"
+        assert req.max_age_seconds == 300.0
+        assert dict(req.probes) == {"browser": ("playwright", "--version"), "docker": ("docker", "info")}
+
+    monkeypatch.setenv("ORCH_DB", str(db))
+    assert proof.main(["withdraw", "--repo", FREE, "--action", "build"]) == 0
+    with sqlite3.connect(db) as conn:
+        assert proof.get_requirement(conn, FREE, "build") is None
+
+
+def test_operator_measure_stores_a_receipt_for_that_exact_pair(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "jobs.db"
+    machines = tmp_path / "machines.yml"
+    config = _write_machines_yml(
+        machines,
+        accounts="accounts:\n  - id: claude-b\n    harness: claude\n    signed_in_on: [mac]\n",
+    )
+    queue = SQLiteJobQueue(db, clock=lambda: 1000.0)
+    pool = DevicePool(queue, config)
+    assert proof.main(
+        [
+            "--db", str(db), "require", "--repo", FREE, "--action", "build",
+            "--probe", "browser=playwright --version",
+            "--probe", "docker=docker info",
+            "--max-age", "300", "--by", "operator",
+        ],
+        clock=lambda: 1000.0,
+    ) == 0
+    capsys.readouterr()
+
+    transport = _CannedTransport(_good_reply("claude-bot", 2))
+    assert proof.main(
+        [
+            "--db", str(db), "--machines", str(machines), "measure",
+            "--repo", FREE, "--action", "build",
+            "--harness", "claude", "--account", "claude-default", "--device", "mac",
+        ],
+        transport=transport,
+        clock=lambda: 1000.0,
+    ) == 0
+    output = capsys.readouterr().out
+    lines = output.strip().splitlines()
+    assert len(lines) == 2
+    assert "browser" in lines[0] and MEASURED in lines[0] and "0" in lines[0]
+    assert "docker" in lines[1] and MEASURED in lines[1] and "0" in lines[1]
+    assert "profile noise" not in output and "/home/" not in output and "/Users/" not in output
+
+    mac = config.device("mac")
+    assert mac is not None
+    expected_env = proof.environment_digest(config, mac, "claude", "claude-default")
+    with queue.connect() as conn:
+        req = proof.get_requirement(conn, FREE, "build")
+        receipt = proof.get_receipt(conn, FREE, "claude", "claude-default", "mac")
+        other_receipt = proof.get_receipt(conn, FREE, "claude", "claude-b", "mac")
+    assert req is not None and receipt is not None
+    assert (receipt.repo, receipt.harness, receipt.account, receipt.device, receipt.environment_digest) == (
+        FREE, "claude", "claude-default", "mac", expected_env
+    )
+    other_env = proof.environment_digest(config, mac, "claude", "claude-b")
+    assert proof.assess(
+        req, other_receipt, harness="claude", account="claude-b", device="mac", environment=other_env, now=1000.0
+    ) == proof.Verdict(False, reason="no receipt")
+
+    assert proof.main(
+        ["--db", str(db), "--machines", str(machines), "status", "--repo", FREE],
+        clock=lambda: 1000.0,
+    ) == 0
+    status_out = capsys.readouterr().out
+    assert expected_env[:12] in status_out and expected_env not in status_out
+    assert req.probe_digest[:12] in status_out and req.probe_digest not in status_out
+
+    wrong_user = _CannedTransport(_good_reply("other-user", 2))
+    assert proof.main(
+        [
+            "--db", str(db), "--machines", str(machines), "measure",
+            "--repo", FREE, "--action", "build",
+            "--harness", "claude", "--account", "claude-default", "--device", "mac",
+        ],
+        transport=wrong_user,
+        clock=lambda: 1001.0,
+    ) == 0
+    capsys.readouterr()
+    with queue.connect() as conn:
+        revoked = proof.get_receipt(conn, FREE, "claude", "claude-default", "mac")
+    assert revoked is not None
+    assert set(revoked.capabilities.values()) == {proof.CapabilityResult(UNVERIFIED)}
+    job = enqueue(queue, FREE, "1")
+    assert pool.claim("claude") is None
+    assert state(queue, job.id) == "queued"
+
+
+def test_status_is_read_only_and_ordinary_jobs_are_unaffected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "jobs.db"
+    config, _ = _config()
+    queue = SQLiteJobQueue(db, clock=lambda: 1000.0)
+    pool = DevicePool(queue, config)
+    with queue.connect() as conn:
+        before = _tables(conn)
+
+    assert proof.main(["--db", str(db), "status"], clock=lambda: 1000.0) == 0
+    capsys.readouterr()
+    with queue.connect() as conn:
+        assert _tables(conn) == before
+        assert proof.REQUIREMENTS_TABLE not in _tables(conn)
+        assert proof.RECEIPTS_TABLE not in _tables(conn)
+        assert proof.ATTEMPTS_TABLE not in _tables(conn)
+
+    job = enqueue(queue, FREE, "1")
+    claimed = pool.claim("claude")
+    assert claimed is not None and claimed[0].id == job.id
+    with queue.connect() as conn:
+        assert proof.ATTEMPTS_TABLE not in _tables(conn)
+
+
+def test_settle_only_ends_a_submitted_attempt(tmp_path: Path) -> None:
+    now = [1000.0]
+    _, pool, queue = dispatcher_for(tmp_path, now)
+    db = tmp_path / "d.db"
+    _qualify_on(pool, "box", "mac", "pc")
+
+    j_claimed = enqueue(queue, FREE, "1")
+    assert pool.claim("claude")[0].id == j_claimed.id
+
+    j_refused = enqueue(queue, FREE, "2")
+    assert pool.claim("claude")[0].id == j_refused.id
+    pool.attach_worker(j_refused.id, owner="claude", pid=os.getpid(), start="s")
+    _early_exit(queue, j_refused.id, retry=False)
+
+    j_ended = enqueue(queue, FREE, "3")
+    assert pool.claim("claude")[0].id == j_ended.id
+    pool.attach_worker(j_ended.id, owner="claude", pid=os.getpid(), start="s")
+    queue.finish(j_ended.id, owner="claude", handoff_comment_id="ready-3")
+    assert pool.release(j_ended.id, owner="claude")
+
+    j_submitted = enqueue(queue, FREE, "4")
+    assert pool.claim("claude")[0].id == j_submitted.id
+    pool.attach_worker(j_submitted.id, owner="claude", pid=os.getpid(), start="s")
+
+    with queue.connect() as conn:
+        proof.settle_unstarted(conn, now[0])
+    by_state = {row["state"]: row for row in _attempts(queue)}
+    assert set(by_state) == {"claimed", "refused", "ended", "submitted"}
+    before = [tuple(row) for row in _attempts(queue)]
+    with queue.connect() as conn:
+        events_before = conn.execute("SELECT COUNT(*) FROM job_events").fetchone()[0]
+
+    assert proof.main(
+        ["--db", str(db), "settle", "--attempt", str(by_state["submitted"]["id"]), "--by", "operator"],
+        clock=lambda: 1010.0,
+    ) == 2
+    for target_id in (
+        by_state["claimed"]["id"],
+        by_state["refused"]["id"],
+        by_state["ended"]["id"],
+        999999,
+    ):
+        assert proof.main(
+            [
+                "--db", str(db), "settle", "--attempt", str(target_id),
+                "--confirmed-gone", "--by", "operator",
+            ],
+            clock=lambda: 1010.0,
+        ) == 1
+
+    assert [tuple(row) for row in _attempts(queue)] == before
+    with queue.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM job_events").fetchone()[0] == events_before
+
+    submitted_id = by_state["submitted"]["id"]
+    assert proof.main(
+        [
+            "--db", str(db), "settle", "--attempt", str(submitted_id),
+            "--confirmed-gone", "--by", "operator",
+        ],
+        clock=lambda: 1020.0,
+    ) == 0
+
+    after = {row["id"]: row for row in _attempts(queue)}
+    settled = after[submitted_id]
+    assert settled["state"] == "ended"
+    assert settled["settled_at"] == 1020.0
+    assert tuple(settled)[:11] == tuple(by_state["submitted"])[:11]
+    with queue.connect() as conn:
+        events = conn.execute(
+            "SELECT job_id, event, detail, recorded_at FROM job_events WHERE event = ?",
+            (proof.SETTLED_EVENT,),
+        ).fetchall()
+    assert [tuple(row) for row in events] == [
+        (j_submitted.id, "qa-proof-settled", f"attempt {submitted_id} confirmed gone by operator", 1020.0)
+    ]
+
+
+def test_settle_does_not_release_a_different_scope(tmp_path: Path) -> None:
+    now = [1000.0]
+    _, pool, queue = dispatcher_for(tmp_path, now)
+    db = tmp_path / "d.db"
+    _qualify_on(pool, "box", "pc")
+
+    job_a = queue.enqueue(
+        JobRequest(
+            repo=FREE, ticket_id="1", action="build", recipient="claude",
+            source_comment_id="go-1", head="a" * 40, timeout_seconds=600,
+        ),
+        dedupe_key="a",
+    )
+    now[0] += 1
+    job_b = queue.enqueue(
+        JobRequest(
+            repo=FREE, ticket_id="1", action="build", recipient="claude",
+            source_comment_id="go-1", head="b" * 40, timeout_seconds=600,
+        ),
+        dedupe_key="b",
+    )
+    assert pool.claim("claude")[0].id == job_a.id
+    pool.attach_worker(job_a.id, owner="claude", pid=os.getpid())
+    assert pool.claim("claude")[0].id == job_b.id
+    pool.attach_worker(job_b.id, owner="claude", remote=True)
+    _drop_link(queue, job_a.id)
+    _drop_link(queue, job_b.id)
+
+    attempt_a, attempt_b = _attempts(queue)
+    assert (attempt_a["head"], attempt_b["head"]) == ("a" * 40, "b" * 40)
+
+    assert proof.main(
+        [
+            "--db", str(db), "settle", "--attempt", str(attempt_a["id"]),
+            "--confirmed-gone", "--by", "operator",
+        ],
+        clock=lambda: 1005.0,
+    ) == 0
+
+    claimed = pool.claim("claude")
+    assert claimed is not None and claimed[0].id == job_a.id
+    assert pool.claim("claude") is None
+    assert state(queue, job_b.id) == "queued"
+    (_, _, detail, _), = _flags(queue)
+    assert "attempt unconfirmed" in detail and job_b.id[:8] in detail
+
+
+def test_operator_path_from_opt_in_to_settled_retry(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    now = [1000.0]
+    machines = tmp_path / "machines.yml"
+    config = _write_machines_yml(machines)
+    dispatcher, pool, queue = dispatcher_for(tmp_path, now)
+    pool.config = config
+    dispatcher.devices.config = config
+    db = tmp_path / "d.db"
+    job = enqueue(queue, FREE, "1", timeout_seconds=60)
+
+    assert proof.main(
+        [
+            "--db", str(db), "require", "--repo", FREE, "--action", "build",
+            "--probe", "browser=playwright --version",
+            "--probe", "docker=docker info",
+            "--max-age", "60", "--by", "operator",
+        ],
+        clock=lambda: now[0],
+    ) == 0
+    for now[0] in (1000.0, 1031.0, 1065.0, 1130.0):
+        assert pool.claim("claude") is None
+        dispatcher.reconcile_jobs()
+        assert state(queue, job.id) == "queued"
+        (_, _, detail, raised), = _flags(queue)
+        assert raised == 1000.0 and "browser" in detail and "Next owner: operator" in detail
+
+    other_machines = tmp_path / "machines-moved.yml"
+    moved_config = _write_machines_yml(other_machines, home="/srv/{bot}")
+    with queue.connect() as conn:
+        req = proof.get_requirement(conn, FREE, "build")
+        assert req is not None
+        pc_env = proof.environment_digest(config, config.device("pc"), "claude", "claude-default")
+        wrong_account = _passing_receipt(req, pc_env, account="claude-b", device="pc", observed_at=now[0])
+        proof.store(conn, wrong_account)
+    assert proof.assess(
+        req, wrong_account, harness="claude", account="claude-default", device="pc", environment=pc_env, now=now[0]
+    ) == proof.Verdict(False, reason="wrong account")
+    assert pool.claim("claude") is None
+    with queue.connect() as conn:
+        for name in ("mac", "pc"):
+            moved_env = proof.environment_digest(moved_config, moved_config.device(name), "claude", "claude-default")
+            proof.store(conn, _passing_receipt(req, moved_env, device=name, observed_at=now[0]))
+    assert pool.claim("claude") is None
+    (_, _, detail, _), = _flags(queue)
+    assert "wrong environment" in detail and "Next owner: operator" in detail
+
+    def measure_device(name: str) -> None:
+        assert proof.main(
+            [
+                "--db", str(db), "--machines", str(machines), "measure",
+                "--repo", FREE, "--action", "build",
+                "--harness", "claude", "--account", "claude-default", "--device", name,
+            ],
+            transport=_CannedTransport(_good_reply("claude-bot", 2)),
+            clock=lambda: now[0],
+        ) == 0
+
+    measure_device("mac")
+    measure_device("pc")
+    now[0] += 61.0
+    assert pool.claim("claude") is None
+    (_, _, detail, _), = _flags(queue)
+    assert "stale" in detail
+
+    measure_device("mac")
+    measure_device("pc")
+    placed = pool.claim("claude")
+    assert placed is not None and placed[0].id == job.id
+    first = placed[1].device
+    other = {"mac": "pc", "pc": "mac"}[first]
+
+    now[0] += 61.0
+    measure_device(other)
+    pool.attach_runner(job.id, owner="claude", pid=7, start="s", alive=lambda *_: True)
+    with pytest.raises(QueueError, match=f"start refused: stale for claude/claude-default on {first}"):
+        pool.attach_worker(job.id, owner="claude", runner=7, remote=True)
+    assert pool.requeue_unstarted(job.id, owner="claude", runner=7, reason="start refused")
+    fallback = pool.claim("claude")
+    assert fallback is not None and fallback[0].id == job.id and fallback[1].device == other
+
+    tag = pool.attach_worker(job.id, owner="claude", remote=True)
+    queue.finish(job.id, owner="claude", handoff_comment_id=None)
+    with queue.connect() as conn:
+        job_state.record_job_event(conn, job.id, job_state.LINK_DROP, link_drop_detail(other, "1m", tag), now[0])
+    now[0] += job_state.LINK_DROP_BACKOFF_SECONDS[0] + 1
+    submitted = _attempts(queue)[-1]
+    assert submitted["state"] == "submitted"
+    for _ in range(3):
+        dispatcher.reconcile_jobs()
+        (only,) = failover.jobs(queue)
+        assert (only.id, only.request.attempt, only.state) == (job.id, 1, "queued")
+        assert pool.claim("claude") is None
+        assert [row["state"] for row in _attempts(queue)] == ["refused", "submitted"]
+        (_, _, detail, _), = _flags(queue)
+        assert "attempt unconfirmed" in detail
+        now[0] += 120
+
+    capsys.readouterr()
+    assert proof.main(["--db", str(db), "--machines", str(machines), "status", "--repo", FREE], clock=lambda: now[0]) == 0
+    assert f"id={submitted['id']}" in capsys.readouterr().out
+
+    assert proof.main(
+        [
+            "--db", str(db), "settle", "--attempt", str(submitted["id"]),
+            "--confirmed-gone", "--by", "operator",
+        ],
+        clock=lambda: now[0],
+    ) == 0
+    measure_device(other)
+    retry = pool.claim("claude")
+    assert retry is not None and retry[0].id == job.id
+    assert _flags(queue) == []
+    pool.attach_worker(job.id, owner="claude", remote=True)
+    identities_before_prune = [tuple(row)[:11] for row in _attempts(queue)]
+
+    now[0] += 7 * 3600
+    other_job = enqueue(queue, PINNED, "2")
+    assert pool.claim("claude")[0].id == other_job.id
+    with queue.connect() as conn:
+        placed_jobs = [row[0] for row in conn.execute("SELECT job_id FROM account_placements")]
+    assert placed_jobs == [other_job.id]
+    final_attempts = _attempts(queue)
+    assert [row["state"] for row in final_attempts] == ["refused", "ended", "submitted"]
+    assert [tuple(row)[:11] for row in final_attempts] == identities_before_prune

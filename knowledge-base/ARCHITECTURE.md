@@ -213,6 +213,16 @@ claims, starts, retries and [failover](../lib/dispatch/jobs.py) for the same
 repository, ticket, action, source comment and head
 ([placement and recovery tests](../tests/test_qa_proof_placement.py)).
 
+Operators manage qualification through `python -m lib.qa_proof_placement`:
+`require` opts a repository and action in with explicit probes, a maximum receipt
+age (at most 24 hours) and the operator's name; `measure` runs those probes as
+the target account on a device and stores the resulting receipt; `status` opens
+the database read-only to list requirements, receipt verdicts with 12-character
+digest prefixes and active attempts; `settle --confirmed-gone` ends a `submitted`
+attempt once the operator has confirmed its worker is gone and records a
+`qa-proof-settled` job event; `withdraw` removes the requirement while keeping
+all recorded attempt history ([operator path tests](../tests/test_qa_proof_placement.py)).
+
 A build or fix can also need a host capability, today only `docker`. The need
 comes from the trusted base's [`capabilities` rules](../lib/factory_md.py), matched
 against the ticket's `Touches:` paths and the PR's changed files, plus any
