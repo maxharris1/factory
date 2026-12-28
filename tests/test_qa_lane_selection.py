@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import job_detail
+from lib import job_detail, telemetry
 from lib.brief import BriefError, render_qa_brief
 from lib.brief.qa import WORKTREE
 from lib.dispatch.qa import Wait, _lane_covers, decide_gate
@@ -43,6 +43,12 @@ from tests.test_qa_cloud import (
 from tests.test_qa_cloud_checkpoints import png
 from tests.test_qa_exploration_dispatch import _brief_and_issue
 from tests.test_qa_scope_table import SRC, TABLE, _at_b, _fixed, _run_id, _small_fix
+
+
+@pytest.fixture(autouse=True)
+def _no_background_collector(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(telemetry.TELEMETRY_ENV, "off")
+
 
 FEATURES = FeatureMap(
     "verify-factory", "skills/verify-factory",

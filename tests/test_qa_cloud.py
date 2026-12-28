@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import errno
 import fcntl
@@ -531,9 +532,15 @@ class LabStorage(FakeStorage):
             self._upload(prefix.rstrip("/"))
         return [self.objects.versions[key] for key in self.objects if key.startswith(prefix)]
 
+    def sign_upload_prefix(self, prefix: str, max_bytes: int, expires_s: int) -> UploadLink:
+        self.signed.append(("upload", prefix, expires_s))
+        return UploadLink(prefix, max_bytes, expires_s, url=f"{STORE}/bucket?up={SIGNATURE}",
+                          fields={"policy": SIGNATURE})
+
     def fetch(self, key: str, dest: Path, max_bytes: int) -> bool:
         folder = key.rsplit("/", 1)[0]
-        if f"/{LIVE_DIR}" not in key and f"{folder}/{RESULT_NAME}" not in self.objects:
+        simulated = f"/{LIVE_DIR}" not in key and "/telemetry/" not in key
+        if simulated and f"{folder}/{RESULT_NAME}" not in self.objects:
             self._upload(folder)
         return super().fetch(key, dest, max_bytes)
 
@@ -964,6 +971,140 @@ def test_cloud_lanes_get_startup_receipts_naming_their_attempt(tmp_path: Path, r
         }
         assert lane.brief.count("--max-time 10") == len(STARTUP_PHASES)
     assert [row[2] for row in lab.lanes()] == [1, 2]
+
+
+def _collector_config(brief: str) -> dict[str, Any] | None:
+    found = re.search(r"^config = (\{.*\})$", brief, re.M)
+    assert (found is not None) is (".orch-telemetry" in brief)
+    return ast.literal_eval(found[1]) if found else None
+
+
+def _telemetry_lab(tmp_path: Path, runner: str = "claude-cloud", mode: str | None = None) -> Lab:
+    lab = Lab(tmp_path, lanes=1, runners=(runner,))
+    lab.worker.environ = {} if mode is None else {telemetry.TELEMETRY_ENV: mode}
+    lab.enqueue(ids=2, runner=runner)
+    return lab
+
+
+def _telemetry_keys(lab: Lab) -> list[str]:
+    return [key for _, key, _ in lab.storage.signed if "/telemetry/" in key]
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_cloud_lanes_mint_a_telemetry_link_bound_to_lane_and_attempt(tmp_path: Path, runner: str) -> None:
+    lab = _telemetry_lab(tmp_path, runner)
+    lab.broken[(0, 1)] = lambda result: result.pop("commit")
+    lab.tick(6)
+
+    rows = lab.worker._lanes(f"run-784-{runner}")
+    assert [(row.lane_no, row.attempt) for row in rows] == [(1, 1), (2, 2)]
+    prefixes = [f"{lane_prefix(REPO, row.run_id, row.lane_no)}telemetry/a{row.attempt}/" for row in rows]
+    assert _telemetry_keys(lab) == prefixes
+    for row, lane, prefix in zip(rows, lab.launched(), prefixes, strict=True):
+        assert lane.lane_id == row.lane_id
+        config = _collector_config(lane.brief)
+        assert config is not None
+        assert {name: config[name] for name in ("job_id", "attempt", "prefix", "harness", "counters_only")} == {
+            "job_id": row.lane_id, "attempt": row.attempt, "prefix": prefix,
+            "harness": runner.removesuffix("-cloud"), "counters_only": False,
+        }
+    heartbeats = [key for _, key, _ in lab.storage.signed if "/heartbeat/" in key]
+    assert heartbeats == ([
+        f"{lane_prefix(REPO, row.run_id, row.lane_no)}{LIVE_DIR}heartbeat/attempt-{row.attempt}.txt" for row in rows
+    ] if runner == "claude-cloud" else [])
+    assert lab.header()["result"] == "PASS"
+    assert_no_signed_link(lab)
+
+
+def test_lab_storage_fetch_leaves_telemetry_keys_alone(tmp_path: Path) -> None:
+    lab = _telemetry_lab(tmp_path)
+    lab.silent.add((0, 1))
+    lab.tick()
+    lab.silent.clear()
+    lane = lane_prefix(REPO, "run-784-claude-cloud", 1)
+    key = f"{lane}telemetry/a1/b-1.json"
+    lab.storage.objects[key] = b'{"batch": 1}'
+    dest = tmp_path / "batch.json"
+
+    assert lab.storage.fetch(key, dest, 1024) is True
+    assert dest.read_bytes() == b'{"batch": 1}'
+    assert lab.storage.fetch(f"{lane}telemetry/a1/b-2.json", dest, 1024) is False
+    assert not [name for name in lab.storage.objects if name.endswith(RESULT_NAME)]
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+@pytest.mark.parametrize("mode", ["off", "counters"])
+def test_cloud_lane_telemetry_link_modes(tmp_path: Path, mode: str, runner: str) -> None:
+    lab = _telemetry_lab(tmp_path, runner, mode)
+    lab.tick()
+
+    [lane] = lab.launched()
+    config = _collector_config(lane.brief)
+    if mode == "off":
+        assert _telemetry_keys(lab) == [] and config is None
+        assert [line for line in lab.logs if "telemetry" in line] == []
+    else:
+        assert _telemetry_keys(lab) == [f"{lane_prefix(REPO, f'run-784-{runner}', 1)}telemetry/a1/"]
+        assert config is not None and config["counters_only"] is True
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_telemetry_link_signing_error_launches_without_telemetry(tmp_path: Path, runner: str) -> None:
+    off = _telemetry_lab(tmp_path / "off", runner, "off")
+    off.tick()
+    lab = _telemetry_lab(tmp_path / "run", runner)
+
+    def refuse(prefix: str, max_bytes: int, expires_s: int) -> NoReturn:
+        raise StorageError(f"sign {STORE}/{prefix}?up={SIGNATURE}")
+
+    lab.storage.sign_upload_prefix = refuse
+    lab.silent.add((0, 1))
+    lab.tick()
+
+    [lane] = lab.launched()
+    assert lab.lanes() == [(0, "head", 1, "running", None, runner)]
+    assert lane.brief == off.launched()[0].brief
+    assert [line for line in lab.logs if "telemetry" in line] == [
+        f"qa lane 1 of run-784-{runner} attempt 1: telemetry link not signed (StorageError)"
+    ]
+    assert_no_signed_link(lab)
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_telemetry_brief_refusal_launches_without_telemetry(tmp_path: Path, runner: str) -> None:
+    off = _telemetry_lab(tmp_path / "off", runner, "off")
+    off.tick()
+    lab = _telemetry_lab(tmp_path / "run", runner)
+    lab.storage.sign_upload_prefix = lab.storage.sign_upload
+    lab.silent.add((0, 1))
+    lab.tick()
+
+    [lane] = lab.launched()
+    assert lab.lanes() == [(0, "head", 1, "running", None, runner)]
+    assert lane.brief == off.launched()[0].brief
+    assert [line for line in lab.logs if "telemetry" in line] == [
+        f"qa lane 1 of run-784-{runner} attempt 1: brief without telemetry (BriefError)"
+    ]
+    assert_no_signed_link(lab)
+
+
+def test_brief_too_large_drops_telemetry_first(tmp_path: Path) -> None:
+    off = _signed_lab(tmp_path / "off")
+    off.worker.environ = {telemetry.TELEMETRY_ENV: "off"}
+    off.enqueue(ids=1)
+    off.tick()
+    pad = "x" * (claude_cloud.LAUNCH_ARGUMENT_CAP - 1 - len(off.launched()[0].brief.encode()))
+    lab = _signed_lab(tmp_path / "run")
+    lab.worker.environ = {}
+    lab.enqueue(ids=1, pad=pad)
+    lab.tick()
+
+    [lane] = lab.launched()
+    assert len(lane.brief.encode()) == claude_cloud.LAUNCH_ARGUMENT_CAP - 1
+    assert _collector_config(lane.brief) is None
+    assert "qa-heartbeat 1" in lane.brief
+    assert sorted(_receipts(lane.brief)) == sorted(STARTUP_PHASES)
+    assert not [line for line in lab.logs if "omitted by design" in line]
 
 
 _STARTUP_STAGES = {
@@ -4115,8 +4256,8 @@ class _Attempt:
         assert type(self.lab.fakes[runner]) is (
             ClaudeCloudCliAdapter if runner == "claude-cloud" else CursorCloudApiAdapter
         )
+        self.lab.worker.environ = {**(os.environ if environ is None else environ), telemetry.TELEMETRY_ENV: "off"}
         if environ is not None:
-            self.lab.worker.environ = environ
             if "ORCH_QA_PROGRESS_ROOT" in environ or runner == "cursor-cloud":
                 self.lab.fakes[runner].activity = Activity()
         base = self.lab.run.thread.base.factory
@@ -4767,6 +4908,7 @@ def _signed_lab(tmp_path: Path, runner: str = "claude-cloud", *, lanes: int = 1,
     lab = Lab(tmp_path, lanes=lanes, runners=(runner,), gate=gate)
     s3 = _s3_storage(endpoint="https://store.example")
     lab.storage.sign_upload = s3.sign_upload
+    lab.storage.sign_upload_prefix = s3.sign_upload_prefix
     lab.storage.sign_download = s3.sign_download
     return lab
 
@@ -4775,7 +4917,7 @@ _LANE_KEY = re.compile(r"qa/factory/run-784-(?:claude|cursor)-cloud/lane-1/([^\s
 
 
 def _required_content(brief: str) -> tuple[set[str], set[str], list[str]]:
-    keys = [key for key in _LANE_KEY.findall(brief) if not key.startswith("live/startup/")]
+    keys = [key for key in _LANE_KEY.findall(brief) if not key.startswith(("live/startup/", "telemetry/"))]
     return brief_ids(brief), set(re.findall(r"\bac-[0-9]+\b", brief)), sorted(keys)
 
 
@@ -20336,7 +20478,8 @@ def _pool_member_snapshot(lab: Lab) -> dict[str, object]:
         "moves": lab.run.rows("SELECT event, detail FROM job_events WHERE event = 'qa-runner-moved' ORDER BY rowid"),
         "launched": {
             name: [
-                (lane.repo, lane.base_ref, lane.environment_name, lane.model, lane.commits, lane.brief)
+                (lane.repo, lane.base_ref, lane.environment_name, lane.model, lane.commits,
+                 lane.brief.replace(lane.lane_id, "<lane>"))
                 for lane in fake.launched
             ]
             for name, fake in sorted(lab.fakes.items())
@@ -20851,7 +20994,8 @@ def _stop_control_snapshot(lab: Lab, adapter: ClaudeCloudCliAdapter, agent_id: s
         "stop_calls": list(adapter.stop_calls),
         "agent_status": adapter.status(agent_id),
         "launched": [
-            (lane.repo, lane.base_ref, lane.environment_name, lane.model, lane.commits, lane.brief)
+            (lane.repo, lane.base_ref, lane.environment_name, lane.model, lane.commits,
+             lane.brief.replace(lane.lane_id, "<lane>"))
             for lane in adapter.launched
         ],
         "posted": [
@@ -21757,7 +21901,9 @@ def _heartbeat_record(lab: Lab, row: LaneRow) -> qa_lane_progress.HeartbeatRecor
 
 
 def _private_env(root: Path) -> dict[str, str]:
-    return {telemetry.REPLAY_ROOT_ENV: str(root), "ORCH_QA_PROGRESS_ROOT": str(root)}
+    return {
+        telemetry.REPLAY_ROOT_ENV: str(root), "ORCH_QA_PROGRESS_ROOT": str(root), telemetry.TELEMETRY_ENV: "off",
+    }
 
 
 def _private_signed_lab(tmp_path: Path, root: Path, runner: str = "claude-cloud") -> Lab:

@@ -118,7 +118,7 @@ def _tools(tmp_path: Path, *, missing: str = "", broken: str = "") -> dict[str, 
     outside = tmp_path / "outside"
     (outside / "node_modules").mkdir(parents=True)
     (outside / "package.json").write_text("{}\n")
-    return {**GIT_ENV, "PATH": f"{tools}:{utilities}", "CDPATH": str(tmp_path)}
+    return {**GIT_ENV, "HOME": str(tmp_path), "PATH": f"{tools}:{utilities}", "CDPATH": str(tmp_path)}
 
 
 def _checkout(brief: str, clone: Path, tmp_path: Path, env: dict[str, str], url: str, shell: str = "sh",

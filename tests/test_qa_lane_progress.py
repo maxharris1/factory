@@ -1847,7 +1847,8 @@ def _worker_snapshot(lab: Lab) -> dict[str, object]:
         "jobs": lab.run.rows("SELECT state, handoff_comment_id FROM jobs ORDER BY rowid"),
         "launched": {
             name: [
-                (lane.repo, lane.base_ref, lane.environment_name, lane.model, lane.commits, lane.brief)
+                (lane.repo, lane.base_ref, lane.environment_name, lane.model, lane.commits,
+                 lane.brief.replace(lane.lane_id, "<lane>"))
                 for lane in fake.launched
             ]
             for name, fake in sorted(lab.fakes.items())
