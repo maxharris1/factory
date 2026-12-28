@@ -112,6 +112,7 @@ def test_project_trust_edit_or_unknown_schema_holds(head: str) -> None:
     ("ready_starts_review: false", "ready_starts_review: true"),
     ("", "driver_inbox: a/b#42"),
     ("devices: [pc]", "devices: [pc, laptop]"),
+    ("shared_repo: true", "shared_repo: false"),
     ("driver_inbox: a/b#42\n    grok_webhook: true", "driver_inbox: a/b#42\n    grok_webhook: false"),
     ("", "intake: {}"),
     ("intake: {}", "intake: {trusted: [alice]}"),

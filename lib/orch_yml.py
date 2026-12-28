@@ -70,6 +70,8 @@ _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _ISSUE_REF = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,9})$")
 _TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?$")
+OWNER_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
+NO_OWNER = "none"
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$")
 _URL_PATH = re.compile(r"^(?:/[A-Za-z0-9._~-]+)+$")
@@ -97,6 +99,7 @@ TRUST_KEYS = (
     "wait_brief",
     "security_scan",
     "change_classifier",
+    "factory_owner",
 )
 _TOP_KEYS = {*TRUST_KEYS, TEMPLATE_KEY, "poll_seconds", "job_timeout", "projects", "job_states", "qa"}
 _QA_KEYS = {"max_cloud_lanes", "shares_usage_with"}
@@ -145,6 +148,7 @@ _LINEAR_WEBHOOK_KEYS = {
 _PROJECT_TRUST_KEYS = (
     "repo", "factory_ref", "linear_project_id", "linear_project_ids", "grok_bot",
     "ready_starts_review", "driver_inbox", "grok_webhook", "qa_storage", "devices",
+    "shared_repo",
 )
 _PROJECT_KEYS = {
     *_PROJECT_TRUST_KEYS,
@@ -259,6 +263,9 @@ class Project:
     grok_webhook: bool = True
     qa_storage: QaStorage | None = None
     devices: frozenset[str] | None = None
+    # Other people's Factories work in this repo too: this one acts only on
+    # tickets lib/ownership.py records as its own.
+    shared_repo: bool = False
 
     def base_for(self, linear_project_id: str | None) -> str | None:
         if self.intake is not None and linear_project_id in self.intake.base_branches:
@@ -432,6 +439,7 @@ class OrchConfig:
     security_scan_key_env: str | None = None
     change_classifier: ChangeClassifierSettings | None = None
     change_classifier_key_env: str | None = None
+    factory_owner: str | None = None
 
     @property
     def secret_env_names(self) -> tuple[str, ...]:
@@ -830,6 +838,7 @@ def _validate(
     github_app = _github_app(data, findings)
     poller_reads_app = _poller_reads_app(data, github_app, findings)
     qa = _qa(data, findings)
+    factory_owner = _factory_owner(data, projects, findings)
     if github_app is not None and github_app.enabled:
         _app_switch(github_app, approver_logins, trusted_logins, projects, findings)
     if (
@@ -883,6 +892,7 @@ def _validate(
             security_scan_key_env=security_scan_key_env,
             change_classifier=change_classifier,
             change_classifier_key_env=change_classifier_key_env,
+            factory_owner=factory_owner,
         ),
         findings,
     )
@@ -1139,6 +1149,13 @@ def _projects(
             )
             ok = False
             continue
+        shared_repo = item.get("shared_repo", False)
+        if not isinstance(shared_repo, bool):
+            findings.append(
+                Finding("error", f"projects[{index}].shared_repo must be true or false")
+            )
+            ok = False
+            continue
         qa_storage = None
         if "qa_storage" in item:
             qa_storage = _qa_storage(item["qa_storage"], f"projects[{index}].qa_storage", findings)
@@ -1178,10 +1195,12 @@ def _projects(
                 grok_webhook=grok_webhook,
                 qa_storage=qa_storage,
                 devices=devices,
+                shared_repo=shared_repo,
             )
         )
     if not ok:
         return None
+    shared = {project.repo.lower() for project in projects if project.shared_repo}
     for index, project in enumerate(projects):
         inbox = project.driver_inbox
         if inbox is not None and inbox.repo.lower() not in seen:
@@ -1189,6 +1208,15 @@ def _projects(
                 Finding(
                     "error",
                     f"projects[{index}].driver_inbox repo {inbox.repo} is not a configured project",
+                )
+            )
+            ok = False
+        if inbox is not None and (project.shared_repo or inbox.repo.lower() in shared):
+            findings.append(
+                Finding(
+                    "error",
+                    f"projects[{index}].driver_inbox cannot be used with shared_repo: true;"
+                    " every Factory of that repo would write to the same issue",
                 )
             )
             ok = False
@@ -1673,6 +1701,31 @@ def _job_states(data: dict, findings: list[Finding]) -> JobStateConfig | None:
         unreachable_lost_seconds=minutes["unreachable_lost_minutes"] * 60.0,
         driver_wake_seconds=minutes["driver_wake_minutes"] * 60.0,
     )
+
+
+def _factory_owner(
+    data: dict, projects: tuple[Project, ...] | None, findings: list[Finding]
+) -> str | None:
+    """The slug that marks this Factory's tickets and PRs in a shared repo."""
+    value = data.get("factory_owner")
+    if "factory_owner" in data and (
+        not isinstance(value, str) or OWNER_SLUG.fullmatch(value) is None or value == NO_OWNER
+    ):
+        findings.append(
+            Finding(
+                "error",
+                "factory_owner must be 1 to 31 lowercase letters, digits or dashes,"
+                f" and not {NO_OWNER!r}",
+            )
+        )
+        return None
+    if value is None:
+        for project in projects or ():
+            if project.shared_repo:
+                findings.append(
+                    Finding("error", f"{project.repo} has shared_repo: true; set factory_owner")
+                )
+    return value
 
 
 def _approver_logins(data: dict, findings: list[Finding]) -> frozenset[str] | None:
