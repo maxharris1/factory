@@ -783,37 +783,47 @@ class CloudJobWorker:
         follower = self._followers.get(job_id)
         if follower is None:
             return
-        reader = self._drains.get(job_id)
-        if reader is None or not reader.is_alive():
+        def wait(reader: threading.Thread) -> bool:
+            if deadline is not None:
+                reader.join(max(0.0, deadline - time.monotonic()))
+            else:
+                read = -1
+                while reader.is_alive() and follower.batches_read > read:
+                    read = follower.batches_read
+                    reader.join(TELEMETRY_DRAIN_SECONDS)
+            if reader.is_alive():
+                return False
             self._drains.pop(job_id, None)
+            return True
 
-            def poll() -> None:
-                try:
-                    follower.poll_once()
-                except Exception as exc:
-                    self._telemetry_log(f"cloud-dev {job_id[:8]}: telemetry not read ({type(exc).__name__})")
+        existing = self._drains.get(job_id)
+        if existing is not None:
+            if existing.is_alive():
+                if not wait(existing):
+                    return
+                if deadline is not None and time.monotonic() >= deadline:
+                    return
+            else:
+                self._drains.pop(job_id, None)
 
+        def poll() -> None:
             try:
-                reader = threading.Thread(target=poll, daemon=True)
-                reader.start()
-            except RuntimeError as exc:
+                follower.poll_once()
+            except Exception as exc:
                 self._telemetry_log(f"cloud-dev {job_id[:8]}: telemetry not read ({type(exc).__name__})")
-                return
-            self._drains[job_id] = reader
-        if deadline is not None:
-            reader.join(max(0.0, deadline - time.monotonic()))
-        else:
-            read = -1
-            while reader.is_alive() and follower.batches_read > read:
-                read = follower.batches_read
-                reader.join(TELEMETRY_DRAIN_SECONDS)
-        if not reader.is_alive():
-            self._drains.pop(job_id, None)
-            if deadline is None and follower.batches_read:
-                try:
-                    follower.flush()
-                except Exception as exc:
-                    self._telemetry_log(f"cloud-dev {job_id[:8]}: telemetry not read ({type(exc).__name__})")
+
+        try:
+            reader = threading.Thread(target=poll, daemon=True)
+            reader.start()
+        except RuntimeError as exc:
+            self._telemetry_log(f"cloud-dev {job_id[:8]}: telemetry not read ({type(exc).__name__})")
+            return
+        self._drains[job_id] = reader
+        if wait(reader) and deadline is None and follower.batches_read:
+            try:
+                follower.flush()
+            except Exception as exc:
+                self._telemetry_log(f"cloud-dev {job_id[:8]}: telemetry not read ({type(exc).__name__})")
 
     def _finish_telemetry(self, job_id: str, code: int, reason: PublishedExitReason | None) -> None:
         self._drains.pop(job_id, None)
