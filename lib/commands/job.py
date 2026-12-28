@@ -12,6 +12,7 @@ import time
 from contextlib import closing
 from dataclasses import asdict
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
 from lib import (
@@ -42,12 +43,13 @@ from lib.handoff_check import (
     ready_at,
     turned_down,
 )
-from lib.pre_ready import HeadCheck, Unmet, committed_checkout, first_unmet
-from lib.pre_ready_ci import left_to_run
+from lib.pre_ready import HeadCheckRecorder, Unmet, committed_checkout, first_unmet
+from lib.pre_ready_ci import clean_update_target, left_to_run
 from lib.queue import (
     MAX_INVALID_HANDOFFS,
     SUBMITTED_INVALID,
     ClaimProofError,
+    JobRequest,
     Proof,
     QueueError,
     SQLiteJobQueue,
@@ -184,7 +186,7 @@ def _check_handoff(
             found.append(rejected)
         event, checked = SUBMITTED_INVALID, None
         if not found:
-            failed = _head_check_failure(queue, args, proof, config, expected, read)
+            failed = _head_check_failure(queue, args, proof, config, expected, read, job.request)
             if failed is None:
                 return None
             checked = failed.result
@@ -245,6 +247,7 @@ def _head_check_failure(
     config: OrchConfig,
     expected: Expected,
     read: Read,
+    request: JobRequest,
 ) -> Unmet | None:
     """#503, #1463: a fitting ready runs the base factory.md's head checks in
     a throwaway checkout of the ready's head made from the job's worktree,
@@ -254,26 +257,21 @@ def _head_check_failure(
     if ready is None:
         return None
 
-    def passed(check: HeadCheck, reason: str | None = None) -> None:
-        retry_locked(
-            lambda: queue.record_head_check(
-                args.job_id, event=check.passed_event, comment_id=args.handoff,
-                head=ready.head, reason=reason, command=check.spec.command, proof=proof,
-            )
-        )
-
+    record = HeadCheckRecorder(queue, args.job_id, args.handoff, ready.head, proof)
     made = os.environ.get("ORCH_JOB_WORKTREE")
+    checkout = partial(committed_checkout, Path(made or os.getcwd()), ready.head, factory_made=bool(made))
     return first_unmet(
         waiter.GhContextSource(config),
         expected.repo,
         ready.base,
         ready.head,
-        lambda: committed_checkout(Path(made or os.getcwd()), ready.head, factory_made=bool(made)),
+        checkout,
         approvals(config),
-        passed,
+        record.passed,
         lambda checks: left_to_run(
-            checks, expected.repo, ready, read, passed,
+            checks, expected.repo, ready, read, record.passed,
             lambda line: print(f"orch job done: {line}", file=sys.stderr),
+            clean_update=clean_update_target(queue, request, checkout, record.deferred),
         ),
     )
 
