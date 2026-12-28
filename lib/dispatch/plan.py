@@ -141,13 +141,12 @@ class WrittenIssue(Protocol):
 class _Filing:
     ticket_id: str
     source_issue: int | None
-    depths: IssueDepths | None  # source_issue's stored depths, when they are its own
-    legacy: bool
+    depths: IssueDepths | None  # source_issue's stored depths, None when they are missing or not its own
 
 
 @dataclass(frozen=True)
 class RecoveredFiling:
-    """A followup_filings row from before depths were stored, with the ones its ancestry gives."""
+    """A followup_filings row without its source issue's own depths, with the ones its ancestry gives."""
 
     ticket_id: str
     issue: int
@@ -162,7 +161,7 @@ class IssueAncestry:
     recovered: tuple[RecoveredFiling, ...]
 
 
-def _fed_issue(connection: sqlite3.Connection, repo: str, pr: int | str) -> int | None:
+def fed_issue(connection: sqlite3.Connection, repo: str, pr: int | str) -> int | None:
     if not _table_exists(connection, "feeder_items"):
         return None
     row = connection.execute(
@@ -189,10 +188,10 @@ def _recorded_filing(connection: sqlite3.Connection, repo: str, issue: int) -> _
     ticket_id, source, followup_depth, split_depth = row
     depths = None if followup_depth is None or split_depth is None else IssueDepths(followup_depth, split_depth)
     if source is None or str(source) == ticket_id:  # the PR's own number stands in for an unknown source
-        fed = _fed_issue(connection, repo, ticket_id)
+        fed = fed_issue(connection, repo, ticket_id)
         if fed is not None:
             source, depths = fed, None
-    return _Filing(ticket_id, source, depths, legacy=followup_depth is None)
+    return _Filing(ticket_id, source, depths)
 
 
 def _trusted_parked_pr(source: WrittenIssue, trusted: Collection[str]) -> int | None:
@@ -211,7 +210,7 @@ def read_ancestry(
     followups = splits = 0
     seen = {issue}
     split_from: list[int] = []
-    legacy: list[tuple[str, int, int, int, int]] = []
+    unresolved: list[tuple[str, int, int, int, int]] = []
     promoted = False  # a promotion's parent may also be parked: count that edge once
 
     def is_parked(number: int) -> bool:
@@ -227,7 +226,7 @@ def read_ancestry(
                 _CYCLE if total == _CYCLE
                 else IssueDepths(total.followup_depth - below, total.split_depth - splits_below),
             )
-            for ticket_id, number, source, below, splits_below in legacy
+            for ticket_id, number, source, below, splits_below in unresolved
         )
         return IssueAncestry(total, tuple(split_from), recovered)
 
@@ -246,7 +245,7 @@ def read_ancestry(
             elif (parent := split_parent(body)) is not None:
                 split = True
             elif (pr := _trusted_parked_pr(source, trusted)) is not None:
-                parent, parked = _fed_issue(connection, repo, pr), True
+                parent, parked = fed_issue(connection, repo, pr), True
             elif (parent := next(filter(is_parked, parked_on_issues(body)), None)) is not None:
                 follows = True
         if parked or promoted:
@@ -254,8 +253,8 @@ def read_ancestry(
         splits += split
         if parent is None:
             return ancestry(IssueDepths(followups, splits))
-        if filing is not None and filing.legacy:
-            legacy.append((filing.ticket_id, issue, parent, followups, splits))
+        if filing is not None and filing.depths is None:
+            unresolved.append((filing.ticket_id, issue, parent, followups, splits))
         if parent in seen:
             return ancestry(_CYCLE)
         if filing is not None and (stored := filing.depths) is not None:
@@ -285,7 +284,9 @@ def store_recovered_filings(
     connection.executemany(
         """
         UPDATE followup_filings SET source_issue = ?, followup_depth = ?, split_depth = ?
-        WHERE repo = ? AND ticket_id = ? AND issue_number = ? AND followup_depth IS NULL
+        WHERE repo = ? AND ticket_id = ? AND issue_number = ?
+          AND (followup_depth IS NULL OR split_depth IS NULL
+               OR source_issue IS NULL OR CAST(source_issue AS TEXT) = ticket_id)
         """,
         [
             (row.source_issue, row.depths.followup_depth, row.depths.split_depth, repo.lower(), row.ticket_id, row.issue)

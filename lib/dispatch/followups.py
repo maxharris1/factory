@@ -27,7 +27,14 @@ from typing import Protocol, runtime_checkable
 
 from lib.dispatch.helpers import _comment_link
 from lib.dispatch.linear_inventory import SQLiteLinearOpenInventoryStore
-from lib.dispatch.plan import CYCLE_DEPTH, IssueDepths, read_depths, source_issue_number, trusted_github_logins
+from lib.dispatch.plan import (
+    CYCLE_DEPTH,
+    IssueDepths,
+    fed_issue,
+    read_depths,
+    source_issue_number,
+    trusted_github_logins,
+)
 from lib.dispatch.types import Comment, ForeignTicketError, ReviewActions, TrackedTicket
 from lib.feeder_gates import Ref, github_ref
 from lib.followups import (
@@ -220,8 +227,9 @@ def _backlog_labels(raw: str) -> tuple[str, ...]:
     return tuple(labels) if len(labels) == 1 else ()
 
 
-def _source_or_pr_number(ticket: TrackedTicket) -> int:
-    return source_issue_number(ticket) or int(ticket.pr_number or ticket.ticket_id)
+def _source_or_pr_number(connection: sqlite3.Connection, ticket: TrackedTicket) -> int:
+    pr = int(ticket.pr_number or ticket.ticket_id)
+    return source_issue_number(ticket) or fed_issue(connection, ticket.repo, pr) or pr
 
 
 def _depth_limit(ticket: TrackedTicket) -> int | None:
@@ -291,7 +299,7 @@ class Followups:
                 json.dumps([factory.follow_up_backlog_label] if factory.mode == "bootstrap" else []),
                 self.queue.now(),
                 addition,
-                _source_or_pr_number(ticket),
+                _source_or_pr_number(connection, ticket),
             ),
         )
 
@@ -393,7 +401,10 @@ class Followups:
                 if issue_number is None and limit is not None:
                     depth = row["followup_depth"]
                     if depth is None or row["split_depth"] is None:
-                        source = row["source_issue"] or _source_or_pr_number(ticket)
+                        source = row["source_issue"]
+                        if source is None or str(source) == ticket.ticket_id:
+                            with self.connect() as connection:
+                                source = _source_or_pr_number(connection, ticket)
                         depths = self._source_depths(ticket, actions, source)
                         self._set_depths(key, comment_id, source, depths)
                         depth = depths.followup_depth
@@ -482,7 +493,7 @@ class Followups:
                 WHERE repo = ? AND followup_depth >= ? AND status IN ('filed', 'commented')
                   AND issue_number != ?
                 """,
-                (ticket.repo.lower(), _depth_limit(ticket), _source_or_pr_number(ticket)),
+                (ticket.repo.lower(), _depth_limit(ticket), _source_or_pr_number(connection, ticket)),
             ).fetchone()[0]
         return self._usable_issue(ticket, actions, number, ticket.factory.follow_up_backlog_label)
 

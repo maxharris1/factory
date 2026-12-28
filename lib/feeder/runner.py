@@ -1281,18 +1281,29 @@ class Feeder:
         if park is not None and not park.released and (issue.applied_at or 0.0) > (park.label_applied_at or 0.0):
             self._release_from_depth_park(context, issue)
             return True
+        if not self._parked_past_depth(project, context, issue, label, parks):
+            return True
+        # Last: while the intake label is on, the next poll retries the park.
+        self.github.remove_issue_label(issue.repo, int(issue.key), label)
+        return False
+
+    def _parked_past_depth(
+        self, project: Project, context: FactoryContext, issue: IntakeIssue, label: str,
+        parks: Mapping[str, _DepthPark],
+    ) -> bool:
         limit = context.config.followup_max_depth
+        park = parks.get(issue.key)
         if limit is None or (park is not None and park.released):
-            return True
+            return False
         if self._feed_begun(issue.repo.lower(), issue.key):
-            return True
+            return False
         ancestry = self._ancestry(project, issue)
         if ancestry.depths.followup_depth <= limit:
-            return True
+            return False
         if any((held := parks.get(str(number))) and held.released for number in ancestry.split_from):
-            return True
+            return False
         self._park_past_depth(context, issue, label, ancestry.depths.followup_depth, limit)
-        return False
+        return True
 
     def _ancestry(self, project: Project, issue: IntakeIssue) -> IssueAncestry:
         """Read on every poll until the feed begins: an ancestor may change while the issue waits."""
@@ -1330,12 +1341,10 @@ class Feeder:
         self.github.post_issue_comment_once(
             repo, number,
             f"Parked under `{backlog}`: {why} and `follow_up.max_depth` is {limit}. "
-            f"To build it anyway, a trusted login adds `{label}` again.\n\n{marker}",
+            f"To build it anyway, a trusted login adds `{label}`.\n\n{marker}",
             marker,
         )
         self.github.add_labels(repo, number, (backlog,))
-        # Last: while the intake label is on, the next poll retries the steps above.
-        self.github.remove_issue_label(repo, number, label)
         self.log(f"feeder: parked {repo}#{number}: {why}, follow_up.max_depth is {limit}")
 
     def _release_from_depth_park(self, context: FactoryContext, issue: IntakeIssue) -> None:
@@ -1423,8 +1432,6 @@ class Feeder:
                     continue
                 if context.config.followup_max_depth is not None and _has_backlog_label(context, issue):
                     continue
-                if issue.tracker == "github" and (park := parks.get(issue.key)) is not None and not park.released:
-                    continue
                 lower_labels = {label.lower() for label in issue.labels}
                 if issue.tracker == "github" and strict_label is not None and strict_label in lower_labels:
                     continue
@@ -1444,6 +1451,24 @@ class Feeder:
                     if connection.execute(
                         "SELECT 1 FROM jobs WHERE dedupe_key = ?", (dedupe_key,)
                     ).fetchone():
+                        continue
+                if issue.tracker == "github":
+                    # The natural label never releases a park: that takes the intake label.
+                    park = parks.get(issue.key)
+                    held = park is not None and not park.released
+                    try:
+                        assert intake.label is not None
+                        with self.write_scope(project.repo, ours=True):
+                            if self._parked_past_depth(project, context, issue, intake.label, parks) or held:
+                                continue
+                    except ForeignTicketError:
+                        continue
+                    except Exception as exc:
+                        errors += 1
+                        self.log(
+                            f"feeder: {issue.repo}#{issue.key} natural intake skipped: its follow-up depth check "
+                            f"failed: {safe_ship_error(exc)}"
+                        )
                         continue
                 ticket_id, link = issue.key, issue.url
                 if project.shared_repo or not project.linear_project_ids:

@@ -13,6 +13,7 @@ from lib.dispatch.plan import CYCLE_DEPTH
 from lib.dispatch.schema import ensure_followup_filings
 from lib.dispatch.types import TrackedTicket
 from lib.feeder import ensure_tables
+from lib.feeder_gates import Progress, RefStatus, github_ref
 from lib.followups import followup_issue, followup_parent
 from lib.orch_yml import Intake, Project
 from tests.test_dispatcher import handled_outcome, setup
@@ -955,6 +956,35 @@ def test_intake_recovers_a_legacy_filing_from_the_feeders_pr_row_and_stores_it(t
     assert "follow-up depth 2 " in intake.notices(second)[0]
 
 
+def test_intake_replaces_a_depth_stored_for_the_prs_own_number_and_keeps_it(tmp_path: Path) -> None:
+    first, second = PROMOTED, 361
+    intake = FeederIntake(
+        tmp_path,
+        {
+            first: follows(PARKED, OPERATOR), second: follows(PARKED, OPERATOR),
+            SOURCE: follows(ORIGINAL, OPERATOR),
+        },
+    )
+    intake.legacy_filing(PARKED, PARKED_PR)
+    with intake.queue.connect() as connection:
+        connection.execute(
+            "UPDATE followup_filings SET source_issue = ?, followup_depth = 0, split_depth = 0", (PARKED_PR,)
+        )
+    intake.fed_before(SOURCE, PARKED_PR)
+    intake.github.label(first, at=100.0)
+
+    assert intake.fed() == 0
+    assert intake.filings() == [(SOURCE, 1, 0)]
+
+    intake.github.bodies[SOURCE] = (OPERATOR, "Updated source body")
+    intake.github.label(second, at=100.0)
+
+    assert intake.fed() == 0
+    assert "follow-up depth 2 " in intake.notices(second)[0]
+    assert intake.filings() == [(SOURCE, 1, 0)]
+    assert not intake.github.pulls
+
+
 @pytest.mark.parametrize(("author", "parked"), [(OPERATOR, True), ("stranger", False)])
 def test_intake_recovers_a_lost_filing_from_a_trusted_follow_up_marker(
     tmp_path: Path, author: str, parked: bool
@@ -1040,6 +1070,80 @@ def test_a_depth_park_also_keeps_an_issue_out_of_natural_intake_until_its_releas
     assert intake.fed() == 1
 
 
+IDEA = "factory:idea"
+
+
+def rough_follow_up(tmp_path: Path, **options) -> FeederIntake:
+    """A legacy follow-up issue of a follow-up, carrying only the natural intake label."""
+    title, body = followup_issue(APP, PARKED_PR, 4, "https://x.test/1", "old", (FOLLOWUP_A,), "low")
+    intake = FeederIntake(
+        tmp_path, {PARKED: (OPERATOR, body), SOURCE: follows(ORIGINAL, OPERATOR)}, orch=GITHUB_NATURAL_ORCH, **options
+    )
+    intake.github.titles[PARKED] = title
+    intake.fed_before(SOURCE, PARKED_PR)
+    intake.legacy_filing(PARKED, PARKED_PR)
+    intake.github.tags[PARKED] = (IDEA,)
+    intake.github.applied[PARKED] = (OPERATOR, 100.0)
+    return intake
+
+
+def natural_jobs(intake: FeederIntake) -> int:
+    with intake.queue.connect() as connection:
+        return connection.execute("SELECT COUNT(*) FROM jobs WHERE action = 'intake-clarify'").fetchone()[0]
+
+
+def test_natural_intake_parks_an_over_limit_follow_up_until_a_trusted_intake_label(tmp_path: Path) -> None:
+    intake = rough_follow_up(tmp_path)
+
+    reports = [intake.feeder.feed_once() for _ in range(2)]
+
+    assert [(len(report.fed), report.natural_queued, report.errors) for report in reports] == [(0, 0, 0)] * 2
+    assert (intake.github.pulls, natural_jobs(intake)) == ({}, 0)
+    assert intake.filings() == [(SOURCE, 1, 0)]
+    assert intake.github.tags[PARKED] == (IDEA, BACKLOG)
+    [notice] = intake.notices(PARKED)
+    assert "follow-up depth 2 " in notice
+    assert f"a trusted login adds `{READY}`" in notice
+
+    intake.github.applied[PARKED] = (OPERATOR, 150.0)
+    intake.github.tags[PARKED] = (IDEA,)
+    assert intake.feeder.feed_once().natural_queued == 0
+    assert (intake.github.pulls, intake.github.tags[PARKED]) == ({}, (IDEA, BACKLOG))
+
+    intake.github.statuses[github_ref(APP, PARKED_PR)] = RefStatus(Progress.DONE)
+    intake.github.label(PARKED, at=200.0)
+    assert intake.fed() == 1
+    assert len(intake.notices(PARKED)) == 1
+
+
+@pytest.mark.parametrize("options", [{"limit": 2}, {"limit": None}])
+def test_natural_intake_takes_a_follow_up_within_the_limit(tmp_path: Path, options: dict[str, int | None]) -> None:
+    intake = rough_follow_up(tmp_path, **options)
+
+    report = intake.feeder.feed_once()
+
+    assert (report.natural_queued, natural_jobs(intake), len(intake.github.pulls)) == (1, 1, 1)
+    assert intake.notices(PARKED) == []
+
+
+@pytest.mark.parametrize("step", ["read_followup_issue", "post_issue_comment_once", "add_labels"])
+def test_natural_intake_retries_a_depth_check_or_park_that_failed(tmp_path: Path, step: str) -> None:
+    intake = rough_follow_up(tmp_path)
+    fake = intake.github
+    real = getattr(fake, step)
+
+    def fail_once(*args):
+        setattr(fake, step, real)
+        raise RuntimeError("transient")
+
+    setattr(fake, step, fail_once)
+
+    reports = [intake.feeder.feed_once() for _ in range(2)]
+
+    assert [(report.natural_queued, report.errors) for report in reports] == [(0, 1), (0, 0)]
+    assert (fake.pulls, fake.tags[PARKED], len(intake.notices(PARKED))) == ({}, (IDEA, BACKLOG), 1)
+
+
 def record_fed_pr(flow: Flow, issue: int, pr: str) -> None:
     with flow.queue.connect() as connection:
         ensure_tables(connection)
@@ -1055,3 +1159,18 @@ def test_a_drain_recovers_a_legacy_filing_from_the_feeders_pr_row(tmp_path: Path
     record_fed_pr(flow, 20, f"9{SOURCE}")
 
     assert flow.file() == (2, 0)
+
+
+def test_a_drain_stores_the_feeders_issue_for_a_pr_that_names_no_source(tmp_path: Path) -> None:
+    flow = Flow(tmp_path, bodies={20: follows(ORIGINAL)})
+    record_fed_pr(flow, 20, "42")
+    ticket = flow.ticket(None)
+    flow.record(ticket)
+    with flow.queue.connect() as connection:
+        connection.execute("UPDATE followup_filings SET source_issue = 42")
+
+    flow.dispatcher.followups.park(ticket)
+
+    assert tuple(flow.row()) == (20, 1, 0, "commented")
+    [(_title, _body, labels)] = flow.actions.issues.values()
+    assert labels == (BACKLOG,)
