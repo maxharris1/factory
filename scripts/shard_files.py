@@ -14,7 +14,7 @@ Weighting order per test file:
 
 CLI modes:
 - `--shard K/N [--files-from PATH|-]`             Print test files for shard K of N.
-- `--shard K/N --pytest-args [...]`               Print pytest args (files + `--file-shard=...`).
+- `--shard K/N --pytest-args [...]`               Print pytest args (`--only-file=...`, `--file-shard=...`, `tests`).
 - `--plan-shards [--files-from PATH|-]`           Print dynamic shard count 1..max.
 - `--emit-timings JUNIT.xml [...]`                Emit `CI_TIMINGS_JSON={...}` from JUnit XML.
 - `--update-timings INPUT [...]`                  Merge JUnit XML, JSON, or CI logs into `tests/ci_timings.json`.
@@ -352,7 +352,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--plan-shards", action="store_true", help="Print dynamic shard count for the file list")
     mode.add_argument("--emit-timings", nargs="+", metavar="JUNIT_XML", help="Emit CI_TIMINGS_JSON line from JUnit XML")
     mode.add_argument("--update-timings", nargs="+", metavar="INPUT", help="Merge JUnit XML / JSON / CI logs into ci_timings.json")
-    parser.add_argument("--pytest-args", action="store_true", help="With --shard, split mega-files and emit `--file-shard=...` args alongside file paths")
+    parser.add_argument("--pytest-args", action="store_true", help="With --shard, split mega-files and emit `--file-shard=...` and `--only-file=...` args")
     parser.add_argument("--shard1-overhead", type=float, default=0.0, help="Fixed seconds reserved on shard 1 (static checks + serial tests) when N > 1")
     parser.add_argument("--split-threshold", type=float, default=None, help="Override mega-file split threshold in seconds for --pytest-args")
     parser.add_argument("--allow-split", action="store_true", help="With --plan-shards, allow shard count to exceed file count when mega-files can be split")
@@ -381,7 +381,9 @@ def main(argv: list[str] | None = None) -> int:
             for spec in specs:
                 print(f"--file-shard={spec}")
             for rel in selected_files:
-                print(rel)
+                print(f"--only-file={rel}")
+            if selected_files:
+                print("tests")
         else:
             for rel in shard_files(
                 files,

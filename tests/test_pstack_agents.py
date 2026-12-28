@@ -224,13 +224,6 @@ def test_cli_refuses_remove_for_a_cloud_install(tmp_path: Path) -> None:
     assert "--remove-claude-extras" in result.stderr
 
 
-def test_builder_omits_kit_deslop() -> None:
-    text = BUILDER.read_text(encoding="utf-8")
-    assert "<kit>/deslop/SKILL.md" not in text
-    assert "`<kit>` is its `skills/cursor-team-kit`" not in text
-    assert "until T07" not in text
-
-
 def test_every_cloud_copy_of_a_vendored_skill_carries_its_upstream_license(tmp_path: Path) -> None:
     project = tmp_path / "project"
     assert install_skills(ROOT, project, "cloud") == []

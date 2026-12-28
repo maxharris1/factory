@@ -2,7 +2,7 @@
 
 The dashboard server writes each device settings request Max makes on the Machine screen
 as one JSON file, `<id>.json`, into its spool directory
-(deploy/factory-dashboard-http.py). It never touches machines.yml. This
+(deploy/factory-dashboard-http.py). It never touches the settings. This
 command, driven by `orch poll` for fast passes (`<=15s`) with
 `deploy/self-heal.sh once` as the 2-minute fallback, runs as the checkout
 owner, reads the spool named by orch.yml `dashboard.settings`, and applies
@@ -13,19 +13,24 @@ each request it has not seen:
   otherwise it is a local directory. A file is trusted only if it is a
   regular file owned by `dashboard.settings.spool_owner` and neither it nor
   the spool directory is group- or world-writable.
-* A request is refused, leaving machines.yml byte-identical and writing no
+* Only the overlay beside each file, machines.local.yml or orch.local.yml, is
+  ever written, made when missing; the base files, which Git may track, never.
+  Every write and restore holds config_move.settings_lock, the lock of every
+  program that writes settings, taken before the one on orch.db.
+* A request is refused, leaving the overlay byte-identical and writing no
   backup, unless its actor is `dashboard.settings.approver` (not a bot), the
-  device exists, the field is in FIELDS with a valid value, machines.local.yml
-  does not set that field for that device, `expect` equals the current value,
-  and it does not disable a device that holds a running job (drain it first).
+  device exists, the field is in FIELDS with a valid value, `expect` equals
+  the current value, and it does not disable a device that holds a running
+  job (drain it first).
   That check, the backup and the replace below run inside one BEGIN IMMEDIATE
   on orch.db, the write lock every DevicePool.claim takes, and a claim reads
   the file under it: no job lands between the check and the write. The new
-  text is a line edit inside that device's block, so comments and other
-  devices stay byte-for-byte; both texts are parsed with load_machines_yml
+  text is a line edit inside that device's block, or a new block holding only
+  its name and that field, so comments and other devices stay byte-for-byte;
+  machines.yml is parsed with the old and the new overlay by load_machines_yml
   and must differ in exactly that one field.
-* machines.yml is copied to `machines.yml.bak-settings-<UTC stamp>` beside
-  it, then replaced atomically, and still under the lock the new file is
+* The overlay is copied to `machines.local.yml.bak-settings-<UTC stamp>` beside
+  it, then replaced atomically, and still under the lock the new settings are
   written into the shared settings row (lib/live_settings.py, #852): a
   narrowing reaches every claim at once, a widening once the poller adopts
   the file and every machines.yml the row holds allows it. The entry records the row's `written` then as its `version`, and
@@ -35,9 +40,12 @@ each request it has not seen:
   service_argv) with heal's scrubbed environment, after the lock
   is released; services another account owns are listed as pending, and the
   result is then `pending`, not `applied`. A failed restart restores the
-  backup under the same lock and writes it into the shared settings row (not
-  when that would disable a device now holding a job), restarts them again
-  and records `failed`.
+  backup under the same locks and writes it into the shared settings row (not
+  when that would disable a device now holding a job, nor over a later edit),
+  restarts them again and records `failed`.
+* A body with `target: "orch"` changes one orch.yml number the same way, and
+  is applied only once the poller reports the settings it started with
+  (lib/orch_settings.py).
 * A body with `target: "account"` is an account request (lib/account_settings.py)
   and takes this same path, with its own checks and line edit. A prepare or
   doctor request for one account on one device takes none of it: it runs
@@ -100,21 +108,20 @@ import base64
 import binascii
 import fcntl
 import functools
+import hashlib
 import json
 import os
 import pwd
 import re
 import shlex
-import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, closing, contextmanager
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, suppress
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -126,6 +133,8 @@ from lib import (
     account_doctor,
     account_requests,
     account_signin,
+    config_home,
+    config_move,
     dashboard_push,
     heal,
     health,
@@ -136,7 +145,7 @@ from lib import (
     self_deploy,
     venue_routing,
 )
-from lib.config_overlay import apply_overlay, entry_keys, overlay_enabled, overlay_path
+from lib.config_overlay import apply_overlay, entry_keys, overlay_enabled, overlay_path, trial
 from lib.dashboard_config import PushConfig, SettingsConfig, is_approver
 from lib.device_pool import RunningPair, running_pairs, slots_in_use
 from lib.load import is_strict_int, load_yaml
@@ -161,6 +170,7 @@ if TYPE_CHECKING:
     from lib.device_requests import Deploys, Host, RestartRequest, UpdateCodeRequest
     from lib.linear_act import LinearActRequest
     from lib.linear_upload import LinearClient
+    from lib.orch_settings import OrchRequest
 
 ROOT = Path(__file__).resolve().parent.parent
 AUDIT_NAME = "settings-audit.jsonl"
@@ -176,6 +186,8 @@ SSH_TIMEOUT_SECONDS = 20
 CLIP = 80
 LOCAL_WATCH_SECONDS = 3.0
 SSH_WATCH_SECONDS = 10.0
+# How long a restarted poller has to report the settings it started with.
+CONFIRM_SECONDS = 90.0
 
 HasWork = Callable[[], bool]
 
@@ -449,6 +461,7 @@ def parse_request(
     | UpdateCodeRequest
     | LinearActRequest
     | item_owner.OwnerRequest
+    | OrchRequest
 ):
     """The request in a spool file named `<stem>.json`; values are checked
     against FIELDS later, so a bad value is refused with its device named."""
@@ -481,6 +494,10 @@ def parse_request(
             from lib import linear_act
 
             return linear_act.parse(data, stem)
+        if data["target"] == "orch":
+            from lib import orch_settings
+
+            return orch_settings.parse(data, stem)
         if data["target"] == "owner":
             try:
                 return item_owner.parse_request(data, stem, requested_at_re=REQUESTED_AT)
@@ -517,11 +534,14 @@ class AuditEntry:
     version: int | None = None
     target: str | None = None
     account: str | None = None
+    config: str | None = None
 
     def line(self) -> str:
         data = asdict(self)
         data["restarted"] = list(self.restarted)
         data["pending"] = list(self.pending)
+        if self.config is None:
+            del data["config"]
         return json.dumps(data, separators=(",", ":"))
 
 
@@ -976,6 +996,32 @@ def _set_key(lines: list[str], block: tuple[int, int, int], after: int, key: str
     return "".join(lines)
 
 
+def add_item(text: str, section: str, entry: Sequence[str]) -> str | None:
+    """text with one more `section` item, its `key: value` lines given, or
+    None when the section is not a plain block list."""
+    lines = text.splitlines(keepends=True)
+    eol = "\r\n" if lines and lines[0].endswith("\r\n") else "\n"
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += eol
+    top = next((i for i, line in enumerate(lines) if re.match(rf"{section}:(\s|$)", line)), None)
+    if top is None:
+        lines.append(f"{section}:{eol}")
+        top = len(lines) - 1
+    head = re.match(rf"{section}:(?P<empty>[ \t]*\[\])?(?P<rest>[ \t]*(?:#.*)?)$", lines[top].rstrip("\r\n"))
+    if head is None:
+        return None
+    if head["empty"]:
+        lines[top] = f"{section}:{head['rest']}{eol}"
+    blocks = _blocks(lines, section)
+    at, dash = top, "  - "
+    if blocks:
+        start, at, _ = blocks[-1]
+        dash = _ITEM.match(lines[start].rstrip("\r\n"))["dash"]
+    lines[at + 1:at + 1] = [(" " * len(dash) if index else dash) + line + eol
+                            for index, line in enumerate(entry)]
+    return "".join(lines)
+
+
 def edit_device_field(text: str, device: str, key: str, value: object) -> str | None:
     """text with `key: value` set in the device's block, or None when the
     block cannot be found or edited by line."""
@@ -1004,25 +1050,25 @@ def _changes(old: MachinesConfig, new: MachinesConfig) -> list[tuple[str, str, o
 
 def _write(path: Path, data: bytes, mode: int, *, exclusive: bool = False) -> None:
     flags = os.O_WRONLY | os.O_CREAT | (os.O_EXCL if exclusive else os.O_TRUNC)
-    fd = os.open(path, flags, mode)
-    try:
-        os.write(fd, data)
-        os.fchmod(fd, mode)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    with os.fdopen(os.open(path, flags, mode), "wb") as out:
+        out.write(data)
+        out.flush()
+        os.fchmod(out.fileno(), mode)
+        os.fsync(out.fileno())
 
 
 def _replace(path: Path, data: bytes, mode: int) -> None:
-    temp = path.with_name(f".{path.name}.settings-{os.getpid()}.tmp")
+    # One name, as the caller holds settings_lock: a killed write's is reused.
+    temp = path.with_name(f".{path.name}.settings.tmp")
     _write(temp, data, mode)
     os.replace(temp, path)
-    fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
+    # The new file is in place; a folder that cannot be synced undoes nothing.
+    with suppress(OSError):
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 
@@ -1033,16 +1079,48 @@ class Refused(Exception):
         self.previous = previous
 
 
+def sha256_of(path: Path) -> str | None:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def editable_overlay(base: Path) -> bytes | None:
+    """The overlay of `base` as it is, None when there is none yet; Refused
+    when no program would read it, or it is not a plain file: replacing a link
+    would leave its target behind, unread."""
+    if not overlay_enabled():
+        raise Refused(f"{config_home.DISABLE_ENV} is set, so nothing reads {overlay_path(base).name}")
+    local = overlay_path(base)
+    if local.is_symlink() or (local.exists() and not local.is_file()):
+        raise Refused(f"{local.name} is not a plain file; change it in the terminal")
+    return local.read_bytes() if local.is_file() else None
+
+
+@contextmanager
+def unwritten() -> Iterator[None]:
+    """An OSError before the overlay is replaced refuses this request alone."""
+    try:
+        yield
+    except OSError as exc:
+        raise Refused(f"nothing was written: {exc.strerror or type(exc).__name__}") from exc
+
+
+def restored_text(base: Path, backup: str | None) -> str:
+    return f"restored {backup}" if backup else f"removed the new {overlay_path(base).name}"
+
+
 def service_name(service: str) -> str:
     return service.replace(":", "-")
 
 
+def stopped(service: str, state_dir: Path) -> bool:
+    """The operator holds the service stopped; a restart would override that."""
+    return (state_dir / f"{service_name(service)}.stopped").exists()
+
+
 def restart_service(run: heal.Runner, service: str, deploy: Path, environ: Mapping[str, str],
                     state_dir: Path) -> int:
-    env = dict(environ)
-    if service == heal.POLLER_SERVICE:
-        env["ORCH_POLL_STOP_WAIT"] = heal.POLLER_STOP_WAIT
-    return run(heal.service_argv(service, deploy), env, heal.service_log(service, state_dir))
+    return run(heal.service_argv(service, deploy), heal.service_env(service, environ),
+               heal.service_log(service, state_dir))
 
 
 def services(config_dir: Path, state_dir: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -1064,7 +1142,7 @@ class Held:
     hold: Callable[[str, str, str, float], bool]
 
 
-def approve(request: SettingsRequest | AccountRequest | PairRequest, approver: str) -> None:
+def approve(request: SettingsRequest | AccountRequest | PairRequest | OrchRequest, approver: str) -> None:
     if not is_approver(request.actor, approver):
         raise Refused("not-approver")
 
@@ -1218,10 +1296,56 @@ class Applier:
     deploys: Deploys | None = None
     linear: LinearClient | None = None
     linear_configured: bool = False
+    orch: Path = ROOT / config_home.ORCH
+    # Whether `machines` and `orch` are still the files every program reads:
+    # `orch config move` may have run since this pass began.
+    settled: Callable[[], bool] = lambda: True
+    confirm_seconds: float = CONFIRM_SECONDS
 
     @property
     def audit_path(self) -> Path:
         return self.state_dir / AUDIT_NAME
+
+    @contextmanager
+    def settings_held(self) -> Iterator[None]:
+        with ExitStack() as held:
+            try:
+                held.enter_context(config_move.settings_lock(config_home.folder(ROOT)))
+            except TimeoutError as exc:
+                raise Deferred(str(exc)) from None
+            if not self.settled():
+                raise Deferred("the settings files have moved")
+            yield
+
+    def backup_overlay(self, base: Path, old: bytes | None) -> str | None:
+        """The name of a new backup of `old`, the overlay of `base`; None when
+        there is no overlay yet. The caller of all three holds `settings_held`."""
+        if old is None:
+            return None
+        local = overlay_path(base)
+        with unwritten():
+            return self._backup(old, stat.S_IMODE(os.stat(local).st_mode), target=local).name
+
+    def write_overlay(self, base: Path, old: bytes | None, new: bytes) -> None:
+        """Replace the overlay that still holds `old`; an editor takes no lock."""
+        local = overlay_path(base)
+        with unwritten():
+            mode = stat.S_IMODE(os.stat(base if old is None else local).st_mode)
+            if (local.read_bytes() if local.exists() else None) != old:
+                raise Refused(f"changed: {local.name} was edited just now")
+            _replace(local, new, mode)
+
+    def unwrite_overlay(self, base: Path, old: bytes | None, written: str) -> str | None:
+        """Put `old` back in place of the overlay with sha256 `written`; why
+        not, or None."""
+        local = overlay_path(base)
+        if sha256_of(local) != written:
+            return f"not restored: {local.name} was edited since"
+        if old is None:
+            local.unlink()
+        else:
+            _replace(local, old, stat.S_IMODE(os.stat(local).st_mode))
+        return None
 
     def apply(
         self,
@@ -1241,6 +1365,7 @@ class Applier:
             | UpdateCodeRequest
             | LinearActRequest
             | item_owner.OwnerRequest
+            | OrchRequest
         ),
     ) -> AuditEntry:
         if isinstance(request, RoutingRequest):
@@ -1261,8 +1386,10 @@ class Applier:
             return self._apply_intake(request)
         if isinstance(request, item_owner.OwnerRequest):
             return self._apply_owner(request)
-        from lib import device_requests
+        from lib import device_requests, orch_settings
 
+        if isinstance(request, orch_settings.OrchRequest):
+            return orch_settings.apply(request, self)
         if isinstance(request, device_requests.RestartRequest):
             return device_requests.apply_restart(
                 request, look=self.look, approver=self.approver, run=self.run,
@@ -1292,17 +1419,16 @@ class Applier:
                 return self._apply_refresh_gh(request)
             return self._apply_pair(request)
         try:
-            with self.claims() as held:
-                target, old_bytes, new_text, previous = self._plan(request, held)
-                mode = stat.S_IMODE(os.stat(target).st_mode)
-                backup = self._backup(old_bytes, mode, target=target)
-                _replace(target, new_text.encode("utf-8"), mode)
+            with self.settings_held(), self.claims() as held:
+                old_bytes, new_bytes, previous = self._plan(request, held)
+                backup = self.backup_overlay(self.machines, old_bytes)
+                self.write_overlay(self.machines, old_bytes, new_bytes)
                 version = held.commit_version(self.machines)
         except Refused as refusal:
             return self._entry(request, REFUSED, refusal.previous, refusal.error)
         except sqlite3.Error:
             return self._entry(request, REFUSED, None, "cannot read running jobs")
-        return self._restart_all(target, request, old_bytes, mode, backup, previous, version)
+        return self._restart_all(request, old_bytes, new_bytes, backup, previous, version)
 
     def _apply_routing(self, request: RoutingRequest) -> AuditEntry:
         now = self.clock()
@@ -1654,40 +1780,24 @@ class Applier:
             account=_clip(request.account), **extra,
         )
 
-    def _target_file(self, request: SettingsRequest | AccountRequest) -> Path:
-        local = overlay_path(self.machines)
-        if not (overlay_enabled() and local.is_file()):
-            return self.machines
-        if request.target == "account":
-            if request.op == "add":
-                return local
-            if request.account in entry_keys(self.machines, "accounts"):
-                return local
-            return self.machines
-        if request.device in entry_keys(self.machines, "devices"):
-            return local
-        return self.machines
-
     def _plan(self, request: SettingsRequest | AccountRequest,
-              held: Held) -> tuple[Path, bytes, str, object]:
+              held: Held) -> tuple[bytes | None, bytes, object]:
         approve(request, self.approver)
         old, _ = load_machines_yml(self.machines)
         if old is None:
             raise Refused("machines.yml is invalid")
-        target = self._target_file(request)
-        old_bytes = target.read_bytes()
-        text = old_bytes.decode("utf-8")
-        parse_target = functools.partial(self._parse, target=target)
+        old_bytes = editable_overlay(self.machines)
+        text = (old_bytes or b"").decode("utf-8")
         if request.target == "account":
             from lib import account_settings
 
             new_text, previous = account_settings.plan(request, old, text, self.machines,
-                                                       parse_target, held.pairs)
+                                                       self._parse, held.pairs)
         else:
-            new_text, previous = self._plan_device(request, old, text, held, target=target)
+            new_text, previous = self._plan_device(request, old, text, held)
         if _comments(new_text) != _comments(text):
             raise Refused("the edit changed a comment", previous)
-        return target, old_bytes, new_text, previous
+        return old_bytes, new_text.encode("utf-8"), previous
 
     def _apply_pair(self, request: PairRequest) -> AuditEntry:
         try:
@@ -2020,7 +2130,7 @@ class Applier:
         return None if exchanged.code == 0 else "logout-exit"
 
     def _plan_device(self, request: SettingsRequest, old: MachinesConfig, text: str,
-                     held: Held, *, target: Path | None = None) -> tuple[str, object]:
+                     held: Held) -> tuple[str, object]:
         device = old.device(request.device)
         if device is None:
             raise Refused("unknown-device")
@@ -2042,52 +2152,52 @@ class Applier:
             if running:
                 raise Refused(f"{request.device} holds {running} running job(s); drain it first",
                               previous)
-        new_text = edit_device_field(text, request.device, request.field, request.value)
+        if request.device in entry_keys(self.machines, "devices"):
+            new_text = edit_device_field(text, request.device, request.field, request.value)
+        else:
+            new_text = add_item(text, "devices", [f"name: {_yaml_str(request.device)}",
+                                                  f"{request.field}: {_render(request.value)}"])
         if new_text is None:
             raise Refused("cannot edit the device's block", previous)
-        new = self._parse(new_text, previous, target=target)
+        new = self._parse(new_text, previous)
         if _changes(old, new) != [(request.device, request.field, request.value)]:
             raise Refused("the edit changed more than that field", previous)
         return new_text, previous
 
-    def _parse(self, text: str, previous: object, *, target: Path | None = None) -> MachinesConfig:
-        target = self.machines if target is None else target
-        with tempfile.TemporaryDirectory() as tmp:
-            probe = Path(tmp) / self.machines.name
-            local = overlay_path(self.machines)
-            if target == local:
-                shutil.copyfile(self.machines, probe)
-                overlay_path(probe).write_text(text, encoding="utf-8")
-            else:
-                probe.write_text(text, encoding="utf-8")
-                if local.is_file():
-                    shutil.copyfile(local, overlay_path(probe))
-            new, findings = load_machines_yml(probe)
+    def _parse(self, text: str, previous: object) -> MachinesConfig:
+        with trial(self.machines, text) as copy:
+            new, findings = load_machines_yml(copy)
         if new is None:
             error = next((f.message for f in findings if f.severity == "error"), "invalid")
             raise Refused(f"invalid after the edit: {error}"[:200], previous)
         return new
 
-    def _restart_all(self, target: Path, request: SettingsRequest | AccountRequest, old_bytes: bytes,
-                     mode: int, backup: Path, previous: object, version: int | None) -> AuditEntry:
-        restarted, failure = self._restart(stop_on_failure=True)
+    def _restart_all(self, request: SettingsRequest | AccountRequest, old_bytes: bytes | None,
+                     new_bytes: bytes, backup: str | None, previous: object,
+                     version: int | None) -> AuditEntry:
+        services = tuple(s for s in self.restart if not stopped(s, self.state_dir))
+        restarted, failure = self._restart(services, stop_on_failure=True)
         if failure is None:
             return self._entry(request, PENDING if self.pending else APPLIED, previous,
-                               backup=backup.name, restarted=restarted, pending=self.pending,
+                               backup=backup, restarted=restarted, pending=self.pending,
                                version=version)
-        kept = self._restore(target, request, old_bytes, mode)
-        again, refailure = self._restart(stop_on_failure=False)
-        error = (f"{failure}; " + (kept or f"restored {backup.name}")
+        kept = self._restore(request, old_bytes, new_bytes)
+        # The restart that failed, the last one tried, may have been killed halfway
+        # and left the mark of a stopped service. On any other, it is the operator's.
+        services = tuple(s for s in services
+                         if service_name(s) in restarted[-1:] or not stopped(s, self.state_dir))
+        again, refailure = self._restart(services, stop_on_failure=False)
+        error = (f"{failure}; " + (kept or restored_text(self.machines, backup))
                  + (f"; then {refailure}" if refailure else ""))
         return self._entry(request, FAILED, previous, error,
-                           backup=backup.name,
+                           backup=backup,
                            restarted=tuple(dict.fromkeys(restarted + again)),
                            pending=self.pending)
 
-    def _restore(self, target: Path, request: SettingsRequest | AccountRequest, old_bytes: bytes,
-                 mode: int) -> str | None:
+    def _restore(self, request: SettingsRequest | AccountRequest, old_bytes: bytes | None,
+                 new_bytes: bytes) -> str | None:
         try:
-            with self.claims() as held:
+            with self.settings_held(), self.claims() as held:
                 now, _ = load_machines_yml(self.machines)
                 if request.field == "enabled" and request.value is True:
                     running = 0 if now is None else held.running(now).get(request.device, 0)
@@ -2096,18 +2206,22 @@ class Applier:
                 if now is not None:
                     from lib import account_settings
 
-                    before = self._parse(old_bytes.decode("utf-8"), None, target=target)
+                    before = self._parse((old_bytes or b"").decode("utf-8"), None)
                     reason = account_settings.running_job_blocker(now.accounts, before.accounts,
                                                               held.pairs(now))
                     if reason is not None:
                         return f"not restored: {reason}"
-                _replace(target, old_bytes, mode)
-                held.commit_version(self.machines)
+                kept = self.unwrite_overlay(self.machines, old_bytes,
+                                            hashlib.sha256(new_bytes).hexdigest())
+                if kept is None:
+                    held.commit_version(self.machines)
+                return kept
         except sqlite3.Error:
             return "not restored: cannot read running jobs"
+        except Deferred as exc:
+            return f"not restored: {exc}"
         except Refused as refusal:
             return f"not restored: {refusal.error}"
-        return None
 
     def _backup(self, data: bytes, mode: int, *, target: Path | None = None) -> Path:
         dest = self.machines if target is None else target
@@ -2141,10 +2255,10 @@ class Applier:
         for stale in stale_items:
             stale.unlink(missing_ok=True)
 
-    def _restart(self, *, stop_on_failure: bool) -> tuple[tuple[str, ...], str | None]:
+    def _restart(self, services: tuple[str, ...], *, stop_on_failure: bool) -> tuple[tuple[str, ...], str | None]:
         done: list[str] = []
         failures: list[str] = []
-        for service in self.restart:
+        for service in services:
             code = restart_service(self.run, service, self.deploy, self.environ, self.state_dir)
             done.append(service_name(service))
             if code != 0:
@@ -2167,7 +2281,8 @@ def _signin(connection: sqlite3.Connection, request: PairRequest) -> str | None:
 
 def run_pass(applier: Applier, spool: Spool, owner: str) -> list[AuditEntry]:
     """Apply each request in the spool whose id is not in the audit log, in
-    requested_at order with code updates last; one that moved this checkout
+    requested_at order, with changes that wait for the poller after the others
+    and code updates last; one that moved this checkout
     leaves the rest for the next pass, which runs the new code. The dashboard
     stamps requested_at as it writes, so a logged request proves every request
     stamped strictly before it was logged first."""
@@ -2186,7 +2301,9 @@ def run_pass(applier: Applier, spool: Spool, owner: str) -> list[AuditEntry]:
                 request = parse_request(item.body, stem)
             except BadRequest as exc:
                 reason = str(exc)
-        parsed.append((isinstance(request, device_requests.UpdateCodeRequest), asked_at(item.body),
+        rank = (2 if isinstance(request, device_requests.UpdateCodeRequest)
+                else 1 if getattr(request, "target", None) == "orch" else 0)
+        parsed.append((rank, asked_at(item.body),
                        stem, request, reason))
     parsed.sort(key=lambda found: found[:2])
     entries = []
@@ -2226,7 +2343,7 @@ def describe(entry: AuditEntry) -> str:
     subject = entry.device
     if entry.target == "account":
         subject = f"account {entry.account}" + (f"@{entry.device}" if entry.device else "")
-    elif entry.target in ("routing", "venue", "intake", "owner", "job", "linear-act", "qa-ruling"):
+    elif entry.target in ("routing", "venue", "intake", "owner", "job", "linear-act", "qa-ruling", "orch"):
         subject = entry.target
     text = (f"settings: {entry.id} {entry.result} {subject}.{entry.field} "
             f"{json.dumps(entry.previous)} -> {json.dumps(entry.new)}")
@@ -2496,6 +2613,8 @@ def settings_watcher_for(
     env = {name: environ[name] for name in dashboard_push.CHILD_ENV if name in environ}
     env["ORCH_DB"] = str(db)
     env["PYTHONUNBUFFERED"] = "1"
+    if config_home.DISABLE_ENV in environ:
+        env[config_home.DISABLE_ENV] = environ[config_home.DISABLE_ENV]
     if linear_key_env is not None and linear_key_env in environ:
         env[linear_key_env] = environ[linear_key_env]
     ssh = push.transport == "ssh"
@@ -2536,8 +2655,8 @@ def main(argv: list[str], *, environ: Mapping[str, str] | None = None,
         return 2
     parser = argparse.ArgumentParser(prog="orch settings apply", usage=USAGE)
     parser.add_argument("--state", type=Path)
-    parser.add_argument("--orch", type=Path, default=ROOT / "orch.yml")
-    parser.add_argument("--machines", type=Path, default=ROOT / "machines.yml")
+    parser.add_argument("--orch", type=Path)
+    parser.add_argument("--machines", type=Path)
     parser.add_argument("--deploy", type=Path, default=ROOT / "deploy")
     parser.add_argument("--config", type=Path)
     parser.add_argument("--exit-skipped", action="store_true")
@@ -2546,6 +2665,8 @@ def main(argv: list[str], *, environ: Mapping[str, str] | None = None,
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else 2
     home = Path(environ.get("HOME") or Path.home())
+    orch_path = config_home.orch_yml(args.orch, root=ROOT)
+    machines_path = config_home.machines_yml(args.machines, root=ROOT)
     state_dir = args.state or _default_state_dir(environ)
     config_dir = args.config or home / ".config/factory"
     retired = _retired_marker(config_dir)
@@ -2555,10 +2676,10 @@ def main(argv: list[str], *, environ: Mapping[str, str] | None = None,
             file=sys.stderr,
         )
         return EXIT_RETIRED
-    orch_config, findings = load_orch_yml(args.orch, allow_placeholders=True)
+    orch_config, findings = load_orch_yml(orch_path, allow_placeholders=True)
     if orch_config is None:
         error = next((f.message for f in findings if f.severity == "error"), "invalid")
-        print(f"settings apply: {args.orch.name}: {error}", file=sys.stderr)
+        print(f"settings apply: {orch_path.name}: {error}", file=sys.stderr)
         return 1
     settings = orch_config.dashboard.settings
     if settings is None:
@@ -2597,13 +2718,16 @@ def main(argv: list[str], *, environ: Mapping[str, str] | None = None,
 
                 restart, pending = services(config_dir, state_dir)
                 applier = Applier(
-                    machines=args.machines, state_dir=state_dir, deploy=args.deploy,
+                    machines=machines_path, state_dir=state_dir, deploy=args.deploy, orch=orch_path,
+                    settled=lambda: (orch_path, machines_path) == (
+                        config_home.orch_yml(args.orch, root=ROOT),
+                        config_home.machines_yml(args.machines, root=ROOT)),
                     approver=settings.approver, environ=scrubbed_env(environ, orch_config),
                     restart=restart, pending=pending, claims=claim_lock(db), clock=clock,
                     db=db, repo=self_deploy.own_repo(ROOT),
-                    look=functools.partial(device_requests.host_for, args.machines, orch_config,
+                    look=functools.partial(device_requests.host_for, machines_path, orch_config,
                                            config_dir, state_dir, db),
-                    deploys=device_requests.deploys_for(args.machines, args.orch, state_dir, db, raw,
+                    deploys=device_requests.deploys_for(machines_path, orch_path, state_dir, db, raw,
                                                         clock),
                     linear=linear_upload.HttpLinear(key) if key else None,
                     linear_configured=orch_config.linear is not None,

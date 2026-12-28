@@ -22,6 +22,58 @@ read again. PRs with only a `main-fix` label and bases without CI keep the batch
 read ([read cost tests](../tests/test_poll_tracked_read_cost.py),
 [ready replay](../tests/test_ready_ci_gate.py)).
 
+A read that a merge acts on also reads the head's workflow runs, one more call.
+A green Actions check counts there only if it comes from a `pull_request` or `push`
+run on the PR's own branch. A dispatched run on that branch counts only for a check
+`ci.required_checks` names, or a recorded main repair's proof. The merge waits while
+one of the PR's own runs is unfinished, or ended badly with no failed check listed.
+With `ci.required_checks` set that includes runs with only optional jobs left, since
+GitHub does not say which run will still create a required check. A failed optional
+job does not block. The merge also waits when the runs cannot be read. A
+403 shows as a missing `Actions: read` permission. That wait, and one for a run that
+needs a rerun or an approval, raises `ci-stale` after two hours. Commit statuses and
+other apps' checks count as before
+([run tests](../tests/test_ci_unlisted_runs.py)).
+
+For a ready from a build or fix, `review.pre_ready` is not run if every check in
+`ci.required_checks` already passed in the PR's own finished runs at that exact head.
+The `pre-ready-passed` event then ends in `not run, required CI passed: <checks>`.
+CI is read once and never waited for, so a ready posted right after a push still runs
+the check. A check that could not run (exit 75, no checkout) leaves the ready waiting, and
+each later try reads CI again first. It also runs for a PR into any base but `base_branch`, for one that ever changed
+its base or shares its commit with a PR into another, while `factory.md` has a faulty `qa` or
+`hold` block, and for a PR that touches `.github/`, an `action.yml`, a `conftest.py`,
+pytest config (`pytest.ini`, `pyproject.toml` and the like), `factory.md`, `orch.yml`, `ci.force_rerun_paths` or a hold path. List any
+other script or config your CI uses in `ci.force_rerun_paths`: a PR that weakens an unlisted one
+can turn its own CI green and skip the check.
+`ci.local_gate` always runs ([skip tests](../tests/test_pre_ready_ci.py)).
+
+On `update-from-main`, the box and remote waiter can defer `review.pre_ready`
+when Git reproduces the pushed merge of the approved head and base without
+conflicts or extra edits. The job's starting head must match the approval stored
+for that ticket generation. A second update starting from an unapproved push
+runs locally, even on retry. Changes to CI definitions or `ci.force_rerun_paths`
+on either side require a local run, even with green required checks. The PR's
+own CI must be queued, running or green at the exact pushed head. Without
+`ci.required_checks`, the factory uses the runs GitHub reports for that head.
+The `pre-ready-deferred` event records the reason without a command or a pass.
+A waiting check retries locally unless CI proves the head green
+([box, remote and retry tests](../tests/test_pre_ready_ci.py)).
+The dispatcher neither carries the approval nor ships such a head until a fresh
+read shows its CI green. Failed CI queues the usual CI fix. If CI cannot decide
+(nothing reported after 30 minutes, cancelled, skipped, unread or not run on this
+base), or the dispatcher's own check finds no clean merge, it records
+`pre-ready-unavailable` once and the waiter runs the check locally
+([dispatcher tests](../tests/test_update_pre_ready_deferral.py)).
+If the update job dies after its push and leaves no handoff, the merge queue
+settles the head. While CI is pending or missing, the head waits. The deferral
+then counts only when a fresh read shows the PR's own CI green there and the
+update is a clean merge. Otherwise a fix job runs the check, even if the PR is on
+hold. Failed or cancelled CI queues the CI fix. Once the approval has carried,
+every later merge or ship attempt at that head reads the PR's own CI again. The
+head waits while that CI is pending. Once CI cannot decide, a fix job runs the
+check, or the head waits if the PR is on hold.
+
 When one outcome spans several parts, the [planner](../lib/brief/plan.py) assigns
 the full pass test to the integrating part, which depends on every prerequisite.
 Each prerequisite keeps the source criterion ID and requirement tag and names a
@@ -44,6 +96,17 @@ child's issue number and its parent issue and PR in `split_lineage`.
 `read_split_ancestors` follows these records within one
 repository, nearest parent first. Editing the child's `Split from` text cannot
 change its ancestry ([replay tests](../tests/test_dispatch_split.py)).
+With `split.max_depth` set, a ticket's split depth counts these records, and a trusted
+login's `Split from` line where an issue has none. A ticket at the limit, or in a cycle,
+files no children. Its PR stays open and waits for a decision. Before a pending split is
+parked, any part it already filed gets its lineage row, so its conflicts still hold
+([depth tests](../tests/test_split_depth.py)).
+A child holds or closes its split parent only when a trusted login wrote the
+child issue or `split_lineage` records it. A child closed as not planned counts as
+done once an issue trusted the same way names it in `Split from` and that issue and
+all its own parts are done. With no such replacement the parent stays open.
+While a ticket whose plan proposed a split still has a live PR, its issue stays open even
+if every filed part is done ([close tests](../tests/test_split_parent_close.py)).
 
 The [feeder](../lib/feeder/runner.py) reads `split_lineage` once per poll.
 A `Conflicts with` edge that names a split parent's issue or PR then holds against
@@ -58,6 +121,45 @@ children filed before #6453 have no lineage row and need a direct `Conflicts wit
 edge. Lineage stays within one repository and covers GitHub tickets only, not
 Linear. Work already fed is never re-gated. The new rule applies only to new
 admissions ([lineage tests](../tests/test_feeder_gates.py)).
+
+A new `followup_filings` row records the source issue of the PR whose review made the
+follow-up. When the ticket names none, that is the issue of the PR's `feeder_items` row, or
+the PR's own number if there is no such row. With `follow_up.max_depth` set, the
+[drain](../lib/dispatch/followups.py) also stores that issue's follow-up and split depths
+before it files anything. The walk uses filing rows
+and `split_lineage` first, then a trusted login's `Follow-up of` or `Split from` line. A
+promotion from before the `Follow-up of` line counts by its `parked on #N` text when #N is
+a parked follow-up issue. The walk ends at a filing row with stored depths and adds them. A
+cycle stores 1,000,000 for both depths. Depths stored for a source issue are never
+recomputed, so a retry or a later round on the same PR keeps them after the source issue
+is edited. Depths stored for the PR's own number are replaced once the source issue is
+known. The drain and the feeder also save the depths they find for the other rows of the
+same PR and for each PR whose rows they walk through, where those lack them. If an issue read
+fails, no depth is stored, and the filing and the PR's done wake wait for a later poll.
+With the key unset, no issue is read for depth and none is stored. When the stored
+follow-up depth is at the limit or over it, the drain adds the findings to the
+repository's newest over-limit issue filed under the backlog label if it is open, still has that label,
+lacks the intake label and is not the PR's own source issue. Otherwise it files a new
+issue under `follow_up.backlog_label`. A retry that never posted its comment chooses the
+issue again. A cycle is over every limit. The done wake for that verdict names no issue,
+so nobody is asked to triage it. The blocking findings in the same verdict still queue a fix
+([depth tests](../tests/test_followup_depth.py)).
+
+The feeder applies the same limit at GitHub intake, so labelling a deeper follow-up does
+not start it. An issue past the limit whose feed has not begun is parked once: the feeder
+comments, adds the backlog label, removes the intake label and records the park in
+`followup_depth_parks` with GitHub's time for that label. A later intake label from a
+trusted login releases the issue. The release also covers parts it is split into, but not
+its follow-ups. Natural intake checks the depth before it opens a pull request and parks an
+issue past the limit the same way, but leaves the natural label on. It skips a parked issue
+until its release, and any issue with the backlog label. The feeder reads the ancestry again
+on every poll until the feed begins, so an ancestor edited while the ticket waits still
+counts. A filing row without depths, or with depths stored for the PR's own number, takes
+its source issue from the `feeder_items` row for its PR, and the feeder stores the depths it
+finds. A parked issue with no filing row is recognized by its `Follow-ups from` title
+and `orch-followup` marker when a trusted login wrote it. If an issue read fails, the ticket
+waits for a later poll
+([intake cases](../tests/test_followup_depth.py)).
 
 Review and QA can overlap. A successful journey and a valid review defect can coexist.
 A changed head or a resumed run needs its own evidence reconciliation. Use
@@ -166,6 +268,66 @@ the draw fell inside an interval. [The route trace](../lib/eval_route_trace.py) 
 choice only on `picked: true` or `landed: true`. It reports a miss as `missed` with no harness
 and a guard reason without `landed` (an older sample) as `unclassified`. It never rebuilds
 eligibility from current settings ([tested](../tests/test_eval_route_trace.py)).
+
+For a repository and action with a [proof requirement](../lib/qa_proof_placement.py),
+the [device pool](../lib/device_pool.py) ranks only account and device pairs with
+fresh measurements for that harness, environment and probe set. A cloud claim
+has no measured pair. When qualification blocks placement, the [queue](../lib/queue.py)
+keeps the job pending past its timeout and other jobs can proceed. One
+`qa-proof-unqualified` flag per ticket names the missing capabilities and the
+operator's next step. A qualified pair waiting for capacity needs no flag.
+Each such claim is an attempt in `qa_proof_attempts`, which is never pruned. A start
+rechecks the claimed pair as it records the worker, and a refused start launches
+nothing and requeues the job. A submitted attempt settles only when its worker is
+confirmed gone or its harness provably never ran. The requeue or failure that proves
+a harness never ran settles it in the same transaction. A worker is not confirmed gone
+while a process of its box run is left, or after `machines.yml` switches its device
+between local and remote: a held slot is then kept with its attempt. When a new runner
+takes over a held slot, dropping the confirmed-gone worker settles that worker's attempt
+in the same transaction. A later start on that slot rechecks the pair and records a new
+submitted attempt. If nothing starts, the job can requeue and be placed again.
+A timeout cannot fail that job.
+After a link drop or device loss the same row can return to the queue with the
+attempt still submitted. While the requirement applies, that submission blocks
+claims, starts, retries and [failover](../lib/dispatch/jobs.py) for the same
+repository, ticket, action, source comment and head. A retry is checked at its own
+head, so a merge-only fix whose PR moved can retry at the new head. A held retry
+leaves its job failed, raises the ticket's `qa-proof-unqualified` flag and records one
+`attempt-unconfirmed` job event. Once the attempt settles or the requirement is
+withdrawn, the next poll queues the retry. A lost job's attempt also settles when the
+[device monitor](../lib/device_monitor.py) confirms its orphaned worker gone. An
+orphan dropped because nothing could check it stays submitted
+([placement and recovery tests](../tests/test_qa_proof_placement.py)).
+
+Operators manage qualification through `python -m lib.qa_proof_placement`:
+`require` opts a repository and action in with explicit probes, a maximum receipt
+age (at most 24 hours) and the operator's name; `measure` runs those probes as
+the target account on a device and stores the resulting receipt; `status` opens
+the database read-only to list requirements, receipt verdicts with 12-character
+digest prefixes and active attempts; `settle --confirmed-gone` ends a `submitted`
+attempt once the operator has confirmed its worker is gone and records a
+`qa-proof-settled` job event; `withdraw` removes the requirement while keeping
+all recorded attempt history ([operator path tests](../tests/test_qa_proof_placement.py)).
+
+A build or fix can also need a host capability, today only `docker`. The need
+comes from the trusted base's [`capabilities` rules](../lib/factory_md.py), matched
+against the ticket's `Touches:` paths and the PR's changed files, plus any
+[`Requires:` line](../lib/feeder_gates.py), which can only add one. A changed-files
+list that is unread, or that contradicts GitHub's own count, counts as a match.
+Dispatch stamps the need on the job. Retries, replays and failovers keep it and add
+what the ticket needs by then
+([dispatch tests](../tests/test_dispatch_capabilities.py)). While a project has a
+rule or a queued job has a need, the [device monitor](../lib/device_monitor.py)
+runs `docker info` as each account's bot user. The device pool places the job only
+on a pair where that passed recently, within the project's pins. An installed CLI
+that is refused the daemon does not count. With no such pair the job stays queued
+under a `capability-unqualified` flag and other jobs proceed
+([placement tests](../tests/test_device_pool.py),
+[live journey](../skills/factory/verify-factory/features/dashboard-inbox-capability.md)).
+[Venue routing](../lib/venue_routing.py) keeps such a job local, even under a cloud
+override, because no cloud environment is verified to offer Docker
+([venue tests](../tests/test_venue_routing.py)).
+
 Follow the QA path from [configuration](../lib/factory_md.py) through
 [dispatch](../lib/dispatch/qa.py) to [collection](../lib/qa_cloud.py).
 The [poller](../lib/poll/source.py) reads `qa.lane.prerequisites` from the
@@ -178,6 +340,31 @@ variant lanes sharing `qa.lane.base_url`'s canonical ASCII/IP origin; strict
 validation refuses invalid declarations or origin/policy changes, lenient
 parsing warns and falls back to the default `qa.lane`, and edits count as
 trust changes ([lane profile matrix](../tests/test_qa_lane_profiles.py)).
+
+A `qa` or `hold` block the [lenient parser](../lib/factory_md.py) must drop, or a
+near miss of a gate key such as `gates:`, sets `gate_faults`. The project still
+polls and builds, but no merge, handoff or approver's ok ships until the file is
+fixed, even after a restart. The poller records each distinct mistake once, naming
+the field. One `gate-config-invalid` attention item per project stays up until the
+file is fixed, and the merge queue shows it as the wait reason. Keys newer than the
+running code only warn, as does an unknown runner listed beside a known one
+([gate block tests](../tests/test_broken_gate_block.py)).
+
+`min_factory_version` names the oldest Factory that may work on a repo, compared
+number by number with [`FACTORY_VERSION`](../lib/version.py). A Factory that is too
+old, or cannot read the value, holds the repo: its poller feeds, claims, posts and
+ships nothing there, while running jobs finish and other repos carry on. One
+`factory-update-needed` attention item says which version is needed. The hold is
+stored, so it outlasts a restart and a poll that could not read the file, and it
+lifts on the first read with a version this Factory has. The key is read on its own,
+before the rest of the file, so a newer schema this Factory cannot parse still holds.
+A Factory older than the key ignores it, and does not hold the PR that adds it as a
+trust change, so update every Factory first
+([version tests](../tests/test_min_factory_version.py)).
+
+Several Factories can work in one repo with `shared_repo: true`: each records the
+tickets it took and [one gate](../lib/write_gate.py) checks its writes against that
+record ([ownership](../docs/architecture/ownership.md)).
 
 The offline [`select_qa_lane` selector](../lib/qa_lane_profiles.py) returns a variant
 only when trusted bindings tie every selected check to existing journeys covered
@@ -290,6 +477,12 @@ restart, using the highest floor across recorded sources ([live settings tests](
 [Its tests](../tests/test_trace.py) check that the examples match real trace output and that the
 `queue` object holds no ids, machine details or raw provider text.
 
+The dispatcher reads from the ticket's jobs every harness that started writing it, a stopped cloud
+run included. No writer's model family reviews it: routing picks another reviewer even when a `go`
+named that one, an APPROVE from a writer is refused, and a finished build with no reviewer left goes stuck
+naming the writers. A review that usage limits hold for six hours wakes Grok once. A replacement's
+ready counts on a first or second attempt ([failover author tests](../tests/test_failover_author.py)).
+
 ## Manual QA trials
 
 The [readiness checks](../lib/qa_trial_readiness.py) use the supplied environment
@@ -350,15 +543,77 @@ while cloud dev jobs display `☁ cloud` indicators on Floor tiles, Tickets
 
 At dispatch, [queue/dispatch helpers](../lib/dispatch/helpers.py) stamp
 `jobs.detail.venue` (with `cloud_held` when `cloud-only` has no cloud capacity).
+On insertion the [queue](../lib/queue.py) checks the final plan, build or fix
+recipient against the cloud worker's supported recipients, including on replay.
+An unsupported recipient such as Gemini stays on the same harness and goes to
+its local waiter when policy permits. Cloud-only or unknown policy holds the
+job with reason `cloud-recipient-unsupported`. Existing holds are preserved.
 Local waiters filter out cloud and held jobs ([queue dispatch tests](../tests/test_venue_queue_dispatch.py)),
 while `orch cloud-dev-worker` ([cloud dev worker](../lib/cloud_dev.py),
 [CLI](../lib/commands/cloud_dev.py), supervised via
 [cloud-dev-worker-service.sh](../deploy/cloud-dev-worker-service.sh) on non-systemd
 hosts such as WSL; [supervisor tests](../tests/test_cloud_dev_worker_service.py)) claims
-`venue="cloud"` jobs, launches
-zero-credential cloud sandboxes with scoped presigned S3 upload links and smart
-app-boot briefs ([cloud briefs](../lib/brief/cloud_dev.py)), and cleans up S3
-prefixes after completion ([worker tests](../tests/test_cloud_dev.py)).
+`venue="cloud"` jobs, launches zero-credential cloud sandboxes from the
+repository's pre-trusted `base_branch` checkout (passing PR starting commit SHAs
+via `Lane.commits` so workspace trust is preserved), prefers the recipient's
+matching runner with same-tick failover across eligible runners on `UsageLimit`
+and pre-submission `RunnerOutage` (failing closed on `LaunchFailed` and
+`submission_uncertain` to prevent duplicate launches), supplies scoped
+presigned S3 upload links and smart app-boot briefs in canonical stage order
+(`setup`, `boot`, `doctor`, `fixtures_load`; [cloud briefs](../lib/brief/cloud_dev.py)),
+and cleans up S3 prefixes after completion ([worker tests](../tests/test_cloud_dev.py)).
+When the bundle secret scan rejects a ready build, the worker pushes and publishes
+nothing. It copies the uploaded files to an owner-only directory under
+`cloud-dev-recovery/` beside the queue database and records that path in the run's
+error. If the copy fails, it keeps the S3 prefix instead
+([rejection test](../tests/test_cloud_bundle.py)).
+A `claude-cloud` session never reports that it ended, so while a runner says
+`running` the worker checks S3 each tick. Once `handoff.md`, `manifest.json`, any
+listed attachments and a ready build's `changes.bundle` are all uploaded, it downloads
+them, stops the session and collects the run from those copies. A failed or short
+download leaves the session and its uploads alone until the next tick.
+
+Unless `ORCH_TELEMETRY=off`, each launch also carries an upload form scoped to the
+attempt's telemetry prefix (left out when the collector would clip the task text), and
+the worker keeps one [follower](../lib/cloud_telemetry.py) per launched run. It reads
+new batches every second into the same `job_telemetry` row and `stream.jsonl` a local
+run writes. Each tick also reads them before it returns, for at most 20 seconds, so
+slow storage cannot hold up heartbeats. `--once` reads every run's uploads before it
+exits, and gives up on a run only after 20 seconds without a new batch. A restarted
+worker resumes its runs. A telemetry failure never fails the job
+([follower tests](../tests/test_cloud_dev.py)).
+
+In a Claude sandbox the [collector](../lib/cloud_telemetry_collector.py) merges new
+transcript records by time on each pass, preserving order within each file. A subagent
+joins the stream once its `.meta.json` names the call that launched it. Its final
+`end_turn` reply produces a completion notification. Unless `run_in_background` is a
+boolean, the collector follows the [host](../lib/telemetry.py) and treats `Agent`
+as background and `Task` as foreground. Only foreground replies are reduced to
+message ID and usage. The collector skips a later matching `queued_command`
+and forwards only the IDs and status of other queued notifications. Thinking records
+carry Claude's reported duration in milliseconds. The batch header carries the model
+and a turn count: the latest prompt's `turnPosition.turnIndex` plus the main
+thread's tool-result records. A foreground subagent's prompt is sent without its
+text. At finish the
+[follower](../lib/cloud_telemetry.py) uses the highest reported count for turns
+([collector and follower tests](../tests/test_cloud_telemetry.py)).
+
+In a Cursor sandbox the [collector](../lib/cloud_telemetry_collector.py) uploads the
+session's transcript, its subagents' transcripts and Cursor's hooks. For the hooks it
+writes a `.cursor/hooks.json` that `.git/info/exclude` hides. If the checkout tracks that
+file, or git would show it, the collector writes nothing and uploads transcripts only
+([collector tests](../tests/test_cloud_telemetry.py)).
+
+The long-running worker writes a [health heartbeat](../lib/health.py) naming the
+commit it loaded, so [self-heal](../lib/heal.py) restarts it when the checkout moves
+on or it is down. A project's `qa_storage` makes it an expected component, so a
+worker with no heartbeat yet reads as down and is replaced once. The
+[service script](../deploy/cloud-dev-worker-service.sh) rechecks the stop marker under
+its lock, so a worker an operator stopped during the pass stays stopped. On SIGTERM the
+[worker](../lib/commands/cloud_dev.py) finishes its tick before it exits. Its remote
+runs stay in `orch.db` for the replacement to collect
+([restart tests](../tests/test_cloud_dev_worker_service.py),
+[self-heal tests](../tests/test_heal.py)).
 
 Rich visual context and commit-linked review packets publish through the
 tracker-pluggable [artifact store](../lib/artifact_store.py): GitHub public
@@ -373,3 +628,13 @@ fast-forward ancestry, `handoff.md` head matching, and
 pinning PR Artifacts to the exact pushed commit SHA; UI `build`/`fix` `kind=ready`
 jobs require self-verification proof, while broken app environments fail cleanly
 via `kind=stuck` without a code bundle ([bundle tests](../tests/test_cloud_bundle.py)).
+The [bundle scanner](../lib/cloud_bundle.py) compares raw file contents in each
+commit with the same path at the scan base. An unrelated edit can leave an
+existing fixture intact. [Regression tests](../tests/test_cloud_bundle.py) cover
+changed private-key bodies, extra copies, moves and secrets removed before the tip.
+
+A box or device job finds `bin/guard` first on its PATH. Its `gh` and its
+pre-push hook [refuse text that reads as a secret](../lib/outbound.py) before it
+is sent, and what the control process posts to GitHub or Linear has such text
+masked ([outbound tests](../tests/test_outbound.py)). It stops a slip, not a
+program that calls the API itself.

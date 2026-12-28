@@ -112,7 +112,8 @@ list. The rest are lifetime counts:
   prints unrecorded
 - helpers per job: #100's job_telemetry tool counts (Agent and Task) over
   Claude jobs. D25 sets no helper cap, so the max is printed too
-- preflight failures: requeued-unstarted job events whose reason is one
+- preflight failures: requeued-unstarted and requeued-unreachable
+  job events whose reason is one
   lib.remote.preflight raises (PREFLIGHT_FAILURE). An unreachable device
   counts: preflight is a job's first ssh call
 - slot-hours lost: telemetry elapsed time of failed and cancelled jobs
@@ -1697,7 +1698,7 @@ def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
 
 _HANDOFF_FAILURES = {"submitted-invalid", "pre-ready-failed", "local-gate-failed"}
 _RUN_CAUSE_PRIORITY = (
-    "timed-out", "wall-clock", "usage-limit", "signed-out", "link-drop", "device-lost",
+    "timed-out", "wall-clock", "usage-limit", "provider-outage", "signed-out", "link-drop", "device-lost",
     "device-unreachable", "failed-unstarted", "requeued-unstarted", "requeued-early-exit",
     "released-unstarted", "preflight-lagging", "lag-blocked",
     "qa-no-plan", "run-died", "dead", "link-drop-budget-spent", "qa-no-retry",
@@ -1706,6 +1707,7 @@ RUN_FAILURE_EVENTS = (*_RUN_CAUSE_PRIORITY, *_HANDOFF_FAILURES)
 _REQUEUE_CAUSES = {
     "requeued-signed-out": "signed-out",
     "requeued-usage-limit": "usage-limit",
+    "requeued-provider-outage": "provider-outage",
     "requeued-unreachable": "device-unreachable",
     "requeued-link-drop": "link-drop",
     "requeued-lagging": "preflight-lagging",
@@ -2533,7 +2535,8 @@ def _preflight_failures(
     return sum(
         1
         for (detail,) in connection.execute(
-            f"SELECT detail FROM job_events WHERE event = 'requeued-unstarted' AND {clause}",
+            "SELECT detail FROM job_events WHERE event IN "
+            f"('requeued-unstarted', 'requeued-unreachable') AND {clause}",
             bounds,
         )
         if PREFLIGHT_FAILURE.match(str(detail or ""))

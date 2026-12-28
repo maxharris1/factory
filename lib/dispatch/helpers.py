@@ -10,9 +10,9 @@ import zlib
 from collections.abc import Callable, Collection, Iterable, Mapping
 from copy import deepcopy
 from dataclasses import replace
-from typing import Literal
+from typing import Any, Literal
 
-from lib import live_settings, venue_routing
+from lib import exposure, live_settings, venue_routing
 from lib.device_pool import free_slots, placement_blocked, slots_in_use
 from lib.dispatch.constants import (
     OWN_CLOSE_SETTLE_SECONDS,
@@ -30,8 +30,8 @@ from lib.dispatch.types import (
     ShipError,
     TrackedTicket,
 )
-from lib.factory_md import FactoryConfig, family_findings
-from lib.feeder_gates import parse_gate_lines
+from lib.factory_md import DEFAULT_CAPABILITY_MAX_AGE_SECONDS, FactoryConfig, family_findings
+from lib.feeder_gates import GateLines, matches_at_or_under, parse_gate_lines
 from lib.handoff import HandoffError, matching_head as _matching_head, parse_comment, repeat_id
 from lib.queue import RECIPIENTS, Job, job_venue
 from lib.role_router import (
@@ -844,6 +844,108 @@ def _writer_pairs(picks: RouterPicks | None) -> tuple[tuple[str, str | None], ..
     return () if picks is None else tuple((writer.harness, writer.model) for writer in picks.writers)
 
 
+def step_lineage(
+    connection: sqlite3.Connection, repo: str, ticket_id: str, actions: Collection[str]
+) -> list[sqlite3.Row]:
+    """The ticket's latest first attempt among actions, then the retries and
+    failovers that descend from it, oldest first. The last one is the current
+    step; an older step's late retry is not in it. A descendant cancelled
+    before it started is left out."""
+    rows = connection.execute(
+        f"""
+        SELECT id, rowid, action, state, detail, recipient, source_comment_id, created_at,
+               generation, attempt, dedupe_key, claim_token_hash FROM jobs
+        WHERE lower(repo) = ? AND ticket_id = ? AND action IN ({", ".join("?" * len(actions))})
+        ORDER BY created_at, rowid
+        """,
+        (repo.lower(), ticket_id, *actions),
+    ).fetchall()
+    first = max((at for at, row in enumerate(rows) if row["attempt"] == 1), default=None)
+    if first is None:
+        return []
+    known = {rows[first]["id"]}
+    lineage = [rows[first]]
+    for row in rows[first + 1:]:
+        kind, _, rest = str(row["dedupe_key"]).partition(":")
+        if kind == "retry":
+            parent = _retry_of(row["detail"])
+        else:
+            parent = rest.partition(":")[0] if kind in ("failover", "t6-retry") else ""
+        if parent is None or parent in known:
+            known.add(row["id"])
+            if row["state"] != "cancelled" or row["claim_token_hash"] is not None:
+                lineage.append(row)
+    return lineage
+
+
+def writer_conflicts(writers: Iterable[Candidate], harness: str, model: str | None) -> list[str]:
+    """Why harness cannot review what writers wrote, empty when it can."""
+    return [
+        finding.message
+        for writer in writers
+        for finding in family_findings(writer.harness, writer.model, harness, model)
+        if finding.severity == "error"
+    ]
+
+
+def writers_note(writers: Iterable[Candidate]) -> str:
+    names = sorted({writer.harness for writer in writers})
+    return f"; started writing this ticket, so cannot review it: {', '.join(names)}" if names else ""
+
+
+def add_started_writers(
+    connection: sqlite3.Connection,
+    repo: str,
+    ticket_id: str,
+    routing: dict[str, Any],
+    *,
+    before: float | None = None,
+) -> None:
+    """Name in routing's writers every harness that started writing the ticket:
+    each may have commits on the head. before leaves out jobs queued since."""
+    rows = connection.execute(
+        """
+        SELECT id, recipient, state, detail, claim_token_hash FROM jobs
+        WHERE lower(repo) = ? AND ticket_id = ? AND action IN ('build', 'fix', 'update-from-main')
+          AND (? IS NULL OR created_at < ?)
+        ORDER BY rowid
+        """,
+        (repo.lower(), ticket_id, before, before),
+    ).fetchall()
+    stored = routing.get("writers")
+    writers = list(stored) if isinstance(stored, list) else []
+    known = {(writer.harness, writer.model) for writer in _parse_writers(stored)}
+    for row in rows:
+        harness = str(row["recipient"])
+        # A cloud claim stores no token.
+        if row["claim_token_hash"] is None and not (
+            row["state"] in ("running", "done")
+            or (
+                job_venue(row["detail"]) == "cloud"
+                and (row["state"] == "failed" or _cloud_run_started(connection, str(row["id"])))
+            )
+        ):
+            continue
+        route = _detail_routing(row["detail"])
+        model = route[2].builder.model if route is not None and route[2] and route[0] == harness else None
+        if harness == "cursor":
+            seen = exposure.read(connection, str(row["id"]))
+            model = model if seen is None or seen.model == exposure.UNKNOWN else seen.model
+        if (harness, model) not in known:
+            known.add((harness, model))
+            writers.append({"harness": harness} if model is None else {"harness": harness, "model": model})
+    if writers:
+        routing["writers"] = writers
+
+
+def _cloud_run_started(connection: sqlite3.Connection, job_id: str) -> bool:
+    """Whether lib/cloud_dev.py recorded a launch: a stop leaves its row, a released claim deletes it."""
+    return (
+        connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'cloud_dev_runs'").fetchone() is not None
+        and connection.execute("SELECT 1 FROM cloud_dev_runs WHERE job_id = ?", (job_id,)).fetchone() is not None
+    )
+
+
 def _routing_payload(
     ticket: TrackedTicket, *, planner: Candidate | None = None
 ) -> dict[str, object]:
@@ -1071,9 +1173,11 @@ def _router_picks(
     *,
     guards: Callable[[str], GuardFacts] | None = None,
     built_by: Candidate | None = None,
+    writers: Iterable[Candidate] = (),
 ) -> RouterPicks | None:
     base = ticket.factory_md or ticket.factory
     named_override = builder_only is not None or reviewer_only is not None
+    writer_families = {family_for(writer.harness, writer.model)[0] for writer in writers} - {None}
     central = _routing_config(ticket)
     live = None if ticket.routing_snapshot is None else ticket.routing_snapshot[1]
     if base.routing is None and (
@@ -1150,6 +1254,7 @@ def _router_picks(
                             central.shares,
                             skip_already=skip_already,
                             excluded_family=excluded_family,
+                            excluded_families=writer_families if role == "review" else (),
                         )
         candidate_config = central
         if only is not None and central is not None and central.saved_pools:
@@ -1167,6 +1272,7 @@ def _router_picks(
                 drawn=drawn,
                 zero_share_harnesses=zero_share,
                 deprioritized_harnesses=deprioritized,
+                excluded_families=writer_families if role == "review" else (),
             )
         except RoutingError:
             if only is None:
@@ -1601,6 +1707,13 @@ def ship_mode(policy: str) -> str:
     return "fast-forward" if policy.startswith("after:") else "squash"
 
 
+def _handoff_fields(comment: Comment) -> dict[str, str]:
+    try:
+        return parse_comment(comment.body).as_dict()
+    except HandoffError:
+        return {}
+
+
 def _comment_order(comment: Comment) -> tuple[float, int, int | str]:
     """(created_at, id) with numeric ids compared as integers, so 9 < 10."""
     if re.fullmatch(r"[0-9]+", comment.id):
@@ -1868,10 +1981,9 @@ def local_has_capacity_on(
     return free_slots(config, harness, used, blocked, allowed=allowed) > 0
 
 
-def _ticket_touched_paths(ticket: TrackedTicket) -> tuple[str, ...]:
+def _ticket_gate_lines(ticket: TrackedTicket) -> list[GateLines]:
     from lib.evidence.criteria import quoted_ticket
 
-    paths: list[str] = []
     sources: list[str] = []
     if ticket.brief_comment is not None and ticket.brief_comment.body:
         raw_brief = ticket.brief_comment.body
@@ -1886,14 +1998,39 @@ def _ticket_touched_paths(ticket: TrackedTicket) -> tuple[str, ...]:
     for extra in (ticket.issue_body, getattr(ticket, "pr_body", None)):
         if extra:
             sources.append(extra)
-    for text in sources:
-        for item in parse_gate_lines(text, ticket.repo).touches:
+    return [parse_gate_lines(text, ticket.repo) for text in sources]
+
+
+def _ticket_touched_paths(ticket: TrackedTicket) -> tuple[str, ...]:
+    paths: list[str] = []
+    for lines in _ticket_gate_lines(ticket):
+        for item in lines.touches:
             if item not in paths:
                 paths.append(item)
     for changed in getattr(ticket, "changed_files", ()) or ():
         if isinstance(changed, str) and changed and changed not in paths:
             paths.append(changed)
     return tuple(paths)
+
+
+def ticket_capabilities(ticket: TrackedTicket, *, action: str, kind: str | None = None) -> dict[str, int]:
+    """Each host capability a build or fix of ticket needs, with its receipt's age limit in seconds."""
+    if action not in ("build", "fix") or kind in ("merge-only", "rebase"):
+        return {}
+    rules = ticket.factory.capabilities
+    gates = _ticket_gate_lines(ticket)
+    declared = {name for lines in gates for name in lines.requires}
+    diff_unread = ticket.pr_number is not None and ticket.capability_files is None
+    touched = {path for lines in gates for path in lines.touches}.union(ticket.capability_files or ())
+    matched = {
+        name
+        for name, rule in rules.items()
+        if diff_unread or any(matches_at_or_under(rule.paths, path) for path in touched)
+    }
+    return {
+        name: rules[name].max_age_seconds if name in rules else DEFAULT_CAPABILITY_MAX_AGE_SECONDS
+        for name in sorted(declared | matched)
+    }
 
 
 def resolve_venue_payload(
@@ -1904,6 +2041,7 @@ def resolve_venue_payload(
     kind: str | None = None,
     is_rebase: bool = False,
     local_has_capacity: bool | Callable[[], bool] = True,
+    required_capabilities: Collection[str] = (),
 ) -> dict[str, object] | None:
     if action not in VENUE_ACTION_ROLE:
         return None
@@ -1945,6 +2083,7 @@ def resolve_venue_payload(
             local_has_capacity=has_cap,
             prefer_cloud_paths=prefer_cloud_paths,
             prior_build_venue=prior_build,
+            required_capabilities=tuple(required_capabilities),
         ),
         settings,
         ticket_override=override,

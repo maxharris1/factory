@@ -1,24 +1,26 @@
 """Per-PR human hold before a ship: merge or handoff (issues #86, #183, T4H).
 
 factory.md's optional hold: names a label (default factory:hold), an
-approver (default max, a GitHub login that must also be a trusted_logins
-key) and paths (globs). On a ship: merge or handoff repo, a covered APPROVE
+approver (default max, a GitHub login that may approve, below) and
+paths (globs). On a ship: merge or handoff repo, a covered APPROVE
 with green CI does not ship while the PR is held:
 
-- label: the PR carries the hold label, or the label's latest labeled /
-  unlabeled event is a removal by someone other than the approver (a
-  removal the approver did not make never clears the hold);
+- label: the PR carries the hold label, or the label has a labeled /
+  unlabeled event and the latest is not a removal by the approver (a
+  removal the approver did not make never clears the hold, nor does a
+  label list that lacks a label its events say is on);
 - paths: the PR's diff against base touches a hold.paths glob, read at
   the current head on every poll, so a PR that grows into those files
   gets held. A matched repo-root factory.md holds only when its
   factory_md.TRUST_KEYS front matter differs from base (issue #564).
   A matched repo-root orch.yml holds on changes to trust settings
-  or an unknown schema (issue #4601).
+  or an unknown schema (issue #4601). A diff that lists no file at all
+  holds too: that is no proof that no held path is touched.
 
 The hold clears on a comment from the approver, either kind=ok
 head=<40-char sha> or a first line of /ok <40-char sha>, whose
 head covers the current head by the ship rule (the same commit, or an
-equal git patch-id --stable), or, for a label-only hold, by the
+equal git patch-id --verbatim), or, for a label-only hold, by the
 approver removing the label. An ok also covers a head whose every later
 commit merges base in, when the PR owns no new file and no merge changes a
 hold-path file from git's own merge (ok_carries, issue #574); with
@@ -28,8 +30,10 @@ patch-id rule and ok_carries for any other head (issue #1311). An ok does not
 clear a label hold whose label was labeled at or after the latest
 covering ok: a label put back after the ok holds the PR again, and
 still holds it once someone other than the approver removes it. Neither
-clears unless the approver may approve: a trusted_logins key, or, once the
-GitHub App switch is on, a login in orch.yml's approver_logins (#122).
+clears unless the approver may approve: a login in orch.yml's
+approver_logins, or, with none set, a trusted_logins key (#122).
+"The approver" is any login of hold.approver and hold.approvers that passes
+that test on this host (Approvals.hold_approvers); the caller passes the set.
 Anything unread fails closed.
 
 Globs are matched against repo-relative paths: ``*`` and ``?`` never
@@ -43,9 +47,13 @@ import re
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
 from lib.factory_md import HoldConfig
 from lib.handoff import HandoffError, parse_comment
+
+if TYPE_CHECKING:
+    from lib.dispatch.types import Comment, OwnerStop
 
 FACTORY_MD = "factory.md"
 ORCH_YML = "orch.yml"
@@ -185,12 +193,15 @@ class LabelEvent:
 class HoldDecision:
     """reasons is empty when nothing holds the PR. unread names the input
     that could not be read (the caller retries next poll). cleared names
-    how a hold was released: ok or label-removed."""
+    how a hold was released: ok or label-removed. objection is the late
+    REVISE or BLOCKED, and stop the approver's stop, that the merge queue adds."""
 
     reasons: tuple[str, ...] = ()
     paths: tuple[str, ...] = ()
     unread: str | None = None
     cleared: str | None = None
+    objection: Comment | None = None
+    stop: OwnerStop | None = None
 
     @property
     def blocks(self) -> bool:
@@ -236,7 +247,6 @@ def decide(
         return HoldDecision(unread="changed files")
     if label_events is None:
         return HoldDecision(unread="label events")
-    approver = hold.approver.casefold()
     wanted = hold.label.casefold()
     on_pr = any(label.casefold() == wanted for label in labels)
     latest = _latest_label_event(label_events, wanted)
@@ -244,9 +254,9 @@ def decide(
         approver_allowed
         and latest is not None
         and latest.action == "unlabeled"
-        and latest.actor.casefold() == approver
+        and latest.actor.casefold() in allowed_approvers
     )
-    label_hold = on_pr or (latest is not None and latest.action == "unlabeled" and not removed_by_approver)
+    label_hold = on_pr or (latest is not None and not removed_by_approver)
     paths = held_paths(hold.paths, changed_files)
     for config, changed in ((FACTORY_MD, factory_md_trust_changed), (ORCH_YML, orch_yml_trust_changed)):
         if config not in paths:
@@ -259,7 +269,7 @@ def decide(
         name
         for name, active in (
             ("label", label_hold),
-            ("paths", bool(paths)),
+            ("paths", bool(paths) or bool(hold.paths) and not changed_files),
             (VISUAL_QA_REASON, visual_qa_hold),
         )
         if active

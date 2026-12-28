@@ -96,10 +96,10 @@ def test_the_extra_round_go_posts_only_through_max_approver_profile(tmp_path: Pa
     }
 
 
-def test_the_extra_round_go_with_the_switch_off_only_drops_tokens(tmp_path: Path) -> None:
+def test_the_extra_round_go_with_the_switch_off_uses_a_configured_profile(tmp_path: Path) -> None:
     assert go_for(tmp_path, enabled=False).env == {
         "PATH": "/usr/bin",
-        "GH_CONFIG_DIR": "/home/grok/.config/gh-app",
+        "GH_CONFIG_DIR": str(tmp_path / "grok" / "gh-approver"),
     }
 
 

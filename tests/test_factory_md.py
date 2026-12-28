@@ -2,7 +2,7 @@ import copy
 import re
 import subprocess
 import sys
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 
 import pytest
@@ -30,6 +30,7 @@ from lib.factory_md import (
     validate_qa_prerequisites,
 )
 from lib.schema import AUT0_REPO, HARNESSES
+from tests.cli_support import run_orch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -723,13 +724,7 @@ def test_pre_ready_refuses_bad_values(tmp_path: Path, value: object, message: st
 
 def test_check_config_refuses_a_pre_ready_timeout_over_900(tmp_path: Path) -> None:
     path = write_factory(tmp_path, with_pre_ready({"command": "make", "timeout_seconds": 901}))
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "bin" / "orch"), "check-config", "--factory", str(path)],
-        capture_output=True,
-        text=True,
-        cwd=ROOT,
-        check=False,
-    )
+    result = run_orch(["check-config", "--factory", str(path)])
 
     assert result.returncode != 0
     assert "review.pre_ready.timeout_seconds must be an integer from 1 to 900" in (
@@ -765,6 +760,42 @@ def test_auto_extra_rounds_warns_only_beside_convergence(keys: dict, strict: boo
 
     assert config is not None
     assert findings == []
+
+
+@pytest.mark.parametrize(("mode", "plan", "expected"), [
+    (None, {}, (400, 5, 1.6)),
+    ("hardening", {}, (400, 5, 1.6)),
+    ("hardening", {"max_criteria": 7}, (400, 7, 1.6)),
+    ("bootstrap", {}, (900, 8, 1.2)),
+    ("bootstrap", {"max_lines": 100}, (100, 8, 1.2)),
+    ("bootstrap", {"max_criteria": 3}, (900, 3, 1.2)),
+    ("bootstrap", {"padding_factor": 1.4}, (900, 8, 1.4)),
+])
+def test_mode_plan_presets(
+    tmp_path: Path, mode: str | None, plan: dict, expected: tuple[int, int, float]
+) -> None:
+    data = {**VALID, "plan": plan}
+    if mode is not None:
+        data["mode"] = mode
+    config, findings = load_factory_md(write_factory(tmp_path, data))
+    assert config is not None, findings
+    assert config.mode == mode
+    assert config.follow_up_backlog_label == "hardening-backlog"
+    assert (config.plan_max_lines, config.plan_max_criteria, config.plan_padding_factor) == expected
+
+
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize(("extra", "field"), [
+    ({"mode": "fast"}, "mode"),
+    ({"tickets": "linear", "mode": "bootstrap"}, "linear"),
+    ({"follow_up": {"backlog_label": "FACTORY:Ready"}}, "follow_up.backlog_label"),
+    ({"follow_up": {"backlog_label": " "}}, "follow_up.backlog_label"),
+    ({"follow_up": []}, "follow_up"),
+])
+def test_unknown_mode_or_invalid_backlog_label_is_an_error(extra: dict, field: str, strict: bool) -> None:
+    config, findings = parse_factory_md(f"---\n{yaml.safe_dump({**VALID, **extra})}---\n", strict=strict)
+    assert config is None
+    assert any(f.severity == "error" and field in f.message for f in findings)
 
 
 def test_plan_thresholds_default_to_400_lines_and_5_criteria(tmp_path: Path) -> None:
@@ -846,15 +877,60 @@ def test_check_config_refuses_a_zero_plan_line(tmp_path: Path) -> None:
     data = copy.deepcopy(VALID)
     data["plan"] = {"max_lines": 0}
     path = write_factory(tmp_path, data)
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "bin/orch"), "check-config", "--factory", str(path)],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=ROOT,
-    )
+    result = run_orch(["check-config", "--factory", str(path)])
     assert result.returncode != 0
     assert "plan.max_lines must be a positive integer" in result.stdout + result.stderr
+
+
+DEPTH_LIMITS = [("split", "split_max_depth"), ("follow_up", "followup_max_depth")]
+
+
+def factory_with(**extra: object) -> str:
+    return f"---\n{yaml.safe_dump({**VALID, **extra}, sort_keys=False)}---\n"
+
+
+@pytest.mark.parametrize(("block", "attribute"), DEPTH_LIMITS)
+@pytest.mark.parametrize("limit", [0, 1, 3])
+def test_a_depth_limit_is_read_and_sets_only_its_own_field(
+    block: str, attribute: str, limit: int
+) -> None:
+    unset, _ = parse_factory_md(factory_with())
+    config, findings = parse_factory_md(factory_with(**{block: {"max_depth": limit}}))
+    assert findings == []
+    assert unset is not None and config == replace(unset, **{attribute: limit})
+
+
+@pytest.mark.parametrize("extra", [{}, {"split": {}, "follow_up": {}}], ids=["no-block", "empty-block"])
+def test_unset_depth_limits_are_none(extra: dict) -> None:
+    config, findings = parse_factory_md(factory_with(**extra))
+    assert findings == []
+    assert config is not None
+    assert (config.split_max_depth, config.followup_max_depth) == (None, None)
+
+
+@pytest.mark.parametrize(("block", "attribute"), DEPTH_LIMITS)
+@pytest.mark.parametrize("value", [-1, True, False, 1.5, 1.0, "1", None])
+def test_a_depth_limit_that_is_not_a_non_negative_integer_is_refused(
+    block: str, attribute: str, value: object
+) -> None:
+    text = factory_with(**{block: {"max_depth": value}})
+    message = f"{block}.max_depth must be a non-negative integer"
+    config, findings = parse_factory_md(text)
+    assert config is None
+    assert [(f.severity, f.message) for f in findings] == [("error", message)]
+    lenient, warnings = parse_factory_md(text, strict=False)
+    assert lenient is not None and getattr(lenient, attribute) == 1
+    assert [(f.severity, f.message) for f in warnings] == [("warning", message)]
+
+
+@pytest.mark.parametrize("block", ["split", "follow_up"])
+def test_a_depth_limit_block_must_be_a_mapping_of_known_keys(block: str) -> None:
+    config, findings = parse_factory_md(factory_with(**{block: 1}))
+    assert config is None
+    assert [f.message for f in findings] == [f"{block} must be a mapping"]
+    config, findings = parse_factory_md(factory_with(**{block: {"max_dept": 1}}))
+    assert config is None
+    assert [f.message for f in findings] == [f"unknown field '{block}.max_dept'"]
 
 
 ROOT_FACTORY_MD = (Path(__file__).resolve().parents[1] / "factory.md").read_text(encoding="utf-8")
@@ -1087,14 +1163,7 @@ def test_unknown_ci_keys_are_errors_when_strict_and_warnings_when_lenient(
 def test_check_config_refuses_an_empty_ci_branch_list(tmp_path: Path) -> None:
     data = copy.deepcopy(VALID)
     data["ci"] = {"branches": []}
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "bin/orch"), "check-config", "--factory",
-         str(write_factory(tmp_path, data))],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=ROOT,
-    )
+    result = run_orch(["check-config", "--factory", str(write_factory(tmp_path, data))])
     assert result.returncode != 0
     assert "ci.branches must be a non-empty list" in result.stdout + result.stderr
 
@@ -1123,14 +1192,7 @@ def test_check_config_reads_ci_required_checks(
     data = copy.deepcopy(VALID)
     if ci is not None:
         data["ci"] = ci
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "bin/orch"), "check-config", "--allow-placeholders",
-         "--factory", str(write_factory(tmp_path, data))],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=ROOT,
-    )
+    result = run_orch(["check-config", "--allow-placeholders", "--factory", str(write_factory(tmp_path, data))])
     output = result.stdout + result.stderr
     if message is None:
         assert result.returncode == 0, output
@@ -1595,13 +1657,7 @@ def test_bad_qa_block_is_refused(tmp_path: Path, changes: dict, message: str) ->
 
 def test_check_config_refuses_a_bad_qa_block(tmp_path: Path) -> None:
     path = write_factory(tmp_path, with_qa({**MIN_QA, "lanes": 4}))
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "bin/orch"), "check-config", "--factory", str(path)],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=ROOT,
-    )
+    result = run_orch(["check-config", "--factory", str(path)])
     assert result.returncode != 0
     assert "qa.lanes must be an integer from 1 to 3" in result.stdout + result.stderr
 
@@ -1915,8 +1971,9 @@ def test_gemini_cloud_runner_is_still_rejected(tmp_path: Path) -> None:
     assert config is None
     assert ("error", "qa.runners[1] must be claude-cloud, cursor-cloud or local-docker") in _pairs(findings)
     config, findings = parse_factory_md(qa_text(qa), strict=False)
-    assert config is not None and config.qa is None
-    assert findings[-1] == factory_md.Finding("warning", "qa is off: its block is invalid")
+    assert config is not None and config.qa is not None
+    assert [runner.name for runner in config.qa.runners] == ["claude-cloud"]
+    assert ("warning", "qa.runners[1] must be claude-cloud, cursor-cloud or local-docker") in _pairs(findings)
 
 
 def test_disabled_qa_mix_is_none() -> None:
@@ -2057,12 +2114,7 @@ def test_stop_on_refuses_anything_else(value: object) -> None:
 def test_check_config_refuses_an_unknown_stop_on(tmp_path: Path) -> None:
     path = tmp_path / "factory.md"
     path.write_text(_stop_on("always"), encoding="utf-8")
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "bin/orch"), "check-config", "--factory", str(path)],
-        capture_output=True,
-        text=True,
-        cwd=ROOT,
-    )
+    result = run_orch(["check-config", "--factory", str(path)])
     assert result.returncode != 0
     assert STOP_ON_MESSAGE in result.stdout + result.stderr
 
@@ -2119,13 +2171,7 @@ def test_a_lenient_read_of_a_bad_rule_engine_warns_and_stays_off() -> None:
 def test_check_config_refuses_a_bad_rule_engine(tmp_path: Path) -> None:
     path = tmp_path / "factory.md"
     path.write_text(factory_text("rule_engine: maybe\n"), encoding="utf-8")
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "bin" / "orch"), "check-config", "--factory", str(path)],
-        capture_output=True,
-        text=True,
-        cwd=ROOT,
-        check=False,
-    )
+    result = run_orch(["check-config", "--factory", str(path)])
 
     assert result.returncode != 0
     assert "rule_engine must be on or off" in result.stdout + result.stderr
@@ -2301,13 +2347,7 @@ def test_ci_local_gate_refuses_bad_shapes(tmp_path: Path, value: object, message
 @pytest.mark.parametrize(("value", "message"), BAD_LOCAL_GATES)
 def test_check_config_refuses_a_bad_ci_local_gate(tmp_path: Path, value: object, message: str) -> None:
     path = write_factory(tmp_path, with_local_gate(value))
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "bin/orch"), "check-config", "--factory", str(path)],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=ROOT,
-    )
+    result = run_orch(["check-config", "--factory", str(path)])
 
     assert result.returncode != 0
     assert message in result.stdout + result.stderr
@@ -2343,3 +2383,56 @@ def test_is_repo_glob_accepts_repo_relative_paths_and_globs(value: str) -> None:
 )
 def test_is_repo_glob_rejects_unsafe_and_invalid_values(value: object) -> None:
     assert is_repo_glob(value) is False
+
+
+def test_capabilities_are_off_unless_a_repo_opts_in() -> None:
+    config, findings = parse_factory_md(f"---\n{yaml.safe_dump(VALID)}---\n")
+    assert findings == []
+    assert config is not None and config.capabilities == {}
+
+
+@pytest.mark.parametrize(("extra", "max_age"), [({}, 1800), ({"max_age_seconds": 900}, 900)])
+def test_capabilities_docker_reads_its_paths_and_age(extra: dict, max_age: int) -> None:
+    data = {**VALID, "capabilities": {"docker": {"paths": ["supabase/**", "db/"], **extra}}}
+    config, findings = parse_factory_md(f"---\n{yaml.safe_dump(data)}---\n")
+    assert findings == []
+    assert config is not None
+    assert config.capabilities == {
+        "docker": factory_md.HostCapabilityRule(paths=("supabase/**", "db/"), max_age_seconds=max_age)
+    }
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        (["docker"], "capabilities must be a mapping"),
+        ({"docker": ["supabase/**"]}, "capabilities.docker must be a mapping"),
+        ({"docker": {}}, "capabilities.docker.paths must list at least one path"),
+        ({"docker": {"paths": "supabase/**"}}, "capabilities.docker.paths must be a list"),
+        ({"docker": {"paths": ["/etc"]}}, "capabilities.docker.paths[0] must be a repo-relative path or glob"),
+        *(
+            (
+                {"docker": {"paths": ["supabase/**"], "max_age_seconds": bad}},
+                "capabilities.docker.max_age_seconds must be an integer from 1 to 86400",
+            )
+            for bad in (0, 86401, True, "1800")
+        ),
+        ({"docker": {"paths": ["supabase/**"], "path": []}}, "unknown field 'capabilities.docker.path'"),
+        ({"podman": {"paths": ["supabase/**"]}}, "unknown field 'capabilities.podman'"),
+    ],
+)
+def test_bad_capabilities_are_named(tmp_path: Path, value: object, message: str) -> None:
+    assert message in messages(write_factory(tmp_path, {**VALID, "capabilities": value}))
+
+
+def test_a_capability_newer_than_the_running_code_only_warns_the_poller() -> None:
+    text = f"---\n{yaml.safe_dump({**VALID, 'capabilities': {'podman': {'paths': ['a/**']}}})}---\n"
+    config, findings = parse_factory_md(text, strict=False)
+    assert config is not None and config.capabilities == {}
+    assert [finding.severity for finding in findings] == ["warning"]
+
+
+def test_a_pr_cannot_drop_a_capability_rule_without_a_trust_change() -> None:
+    base = f"---\n{yaml.safe_dump({**VALID, 'capabilities': {'docker': {'paths': ['supabase/**']}}})}---\n"
+    assert trust_front_matter_changed(base, f"---\n{yaml.safe_dump(VALID)}---\n") is True
+    assert trust_front_matter_changed(base, base + "New prose\n") is False

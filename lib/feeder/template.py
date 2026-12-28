@@ -16,7 +16,14 @@ from lib.dispatch.types import StackParent
 from lib.dispatcher import Comment
 from lib.factory_md import FactoryConfig, FactoryContext
 from lib.feeder.gates import PlanMode, plan_scope
-from lib.feeder_gates import _strip_raw_html_comments, is_main_fix, path_matches
+from lib.feeder_gates import (
+    BLOCK_MARKDOWN,
+    _strip_raw_html_comments,
+    is_main_fix,
+    limit_references,
+    path_matches,
+    unfenced_lines,
+)
 from lib.github_actions import CI_SKIP_DIRECTIVE
 from lib.handoff import Handoff, HandoffError, format_comment, parse_comment
 from lib.journeys import Journey, JourneyCode, QaCriterion, QaPlan, parse_features, problems, qa_tag
@@ -92,6 +99,8 @@ _OTHER_PRS = (
 )
 _COMMENT_PERMALINK = re.compile(r"https?://[^\s\"'<>()]+?#issuecomment-\d+", re.IGNORECASE)
 _MARKDOWN = MarkdownIt("commonmark").enable("strikethrough")
+_LONG_RUN = re.compile(r"[^\S\r\n]{41,}|#{41,}")
+CRITERION_LINT_LIMIT = 4_000
 _OPS_TAG = re.compile(r"^(?:ops\s*:|\(ops\)|\[ops\])\s*", re.IGNORECASE)
 _OPS_ACTION = re.compile(
     r"^(?:manually|by\s+hand)\b|^(?:restart|install|reboot|rotate)\s+the\b|\bon\s+the\s+box\b|"
@@ -133,13 +142,7 @@ class IntakeTemplate:
 
 
 def _unfenced(body: str) -> list[str]:
-    code = {
-        index
-        for token in _MARKDOWN.parse(body or "")
-        if token.type in ("code_block", "fence") and token.map
-        for index in range(*token.map)
-    }
-    return [line for index, line in enumerate((body or "").splitlines()) if index not in code]
+    return list(unfenced_lines(body))
 
 
 def _heading_text(inline: Token) -> str:
@@ -173,7 +176,7 @@ def _html_block_with_comments(state: StateBlock, start_line: int, end_line: int,
     return True
 
 
-_HEADING_MARKDOWN = MarkdownIt("commonmark").enable("strikethrough")
+_HEADING_MARKDOWN = limit_references(MarkdownIt("commonmark").enable("strikethrough"))
 _HEADING_MARKDOWN.block.ruler.at(
     "html_block",
     _html_block_with_comments,
@@ -287,6 +290,8 @@ def _target_value(match: re.Match[str]) -> str:
             value = value[len(mark):].strip()
         elif value.endswith(mark):
             value = value[: -len(mark)].strip()
+    if len(value) > 1_000:
+        return value
     restored = _LINEAR_MENTION.sub(lambda m: (m["link"] or m["tag"]).lower(), value)
     for candidate in (value, restored):
         if _is_target_branch(candidate):
@@ -377,6 +382,7 @@ def _section_items(lines: Sequence[str]) -> dict[str, list[str]]:
 
 def parse_intake(body: str, labels: Collection[str], *, head: str | None = None) -> IntakeTemplate:
     """The ticket's intake template fields and what is wrong with them."""
+    body = _LONG_RUN.sub(lambda run: run[0][:40], body or "")
     lines = _unfenced(body)
     defects: list[Defect] = []
     criteria: list[str] = []
@@ -401,10 +407,10 @@ def parse_intake(body: str, labels: Collection[str], *, head: str | None = None)
             "with at least one item the builder can meet",
         ))
     document: dict[str, object] = {}
-    _MARKDOWN.parse(body or "", document)
+    BLOCK_MARKDOWN.parse(body, document)
     warnings: list[str] = []
     for item in criteria:
-        texts = _prose_and_link_targets(item, document)
+        texts = _prose_and_link_targets(item[:CRITERION_LINT_LIMIT], document)
         if any(pattern.search(_COMMENT_PERMALINK.sub(" ", text)) for text in texts for pattern in _OTHER_PRS):
             defects.append(Defect(
                 "other-prs-criterion",
@@ -470,6 +476,8 @@ class IssueRecord:
     state: str
     reason: str | None
     body: str
+    author: str | None = None
+    assignees: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -491,7 +499,10 @@ class IntakeIssue:
     # Linear blocks relations naming this issue: (blocker identifier, state type).
     blocked_by: tuple[tuple[str, str | None], ...] = ()
     linear_project: str | None = None
-    assignee: str | None = None
+    assignee: str | None = None  # the Linear assignee's user id
+    assignees: tuple[str, ...] = ()  # GitHub logins
+    applied_at: float | None = None  # GitHub's time for the event applied_by comes from
+    author: str | None = None  # the GitHub login that wrote the issue
 
     @property
     def urgent(self) -> bool:

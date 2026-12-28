@@ -7,7 +7,7 @@ import pytest
 
 from lib.harnesses.codex import DRIVER
 from lib.harnesses.codex_translate import ITEM_TYPES, NOTIFICATIONS, Usage, translate
-from lib.telemetry import Scrubber, Summary, final_message
+from lib.telemetry import EventLog, Replay, Scrubber, Summary, final_message
 
 FIXTURES = Path(__file__).parent / "fixtures" / "telemetry"
 FIXTURE = FIXTURES / "codex_exec.jsonl"
@@ -169,6 +169,32 @@ def test_exec_event_types_line_up_with_the_exec_stream():
     ours = [(e["type"], e.get("item", {}).get("id")) for e in translated(APP_SERVER_RUN)]
     theirs = [(e["type"], e.get("item", {}).get("id")) for e in exec_stream()]
     assert [pair for pair in ours if pair != ("item.updated", "item_1")] == theirs
+
+
+def test_app_server_reasoning_gives_one_record_without_raw_content(tmp_path: Path):
+    def delta(kind: str, text: str) -> tuple[str, dict]:
+        return f"item/reasoning/{kind}", {"threadId": THREAD, "turnId": "turn-1", "itemId": "rs_1", "delta": text,
+                                          "summaryIndex": 0}
+
+    path = tmp_path / "stream.jsonl"
+    scrub = Scrubber({"API_KEY": "sk-app-server-secret-value"})
+    replay = Replay(EventLog(path, log=lambda _line: None, records=True), scrub)
+    summary = Summary("codex", scrub, replay=replay)
+    for index, event in enumerate(translated([
+        turn_started("turn-1"),
+        ("item/started", at("turn-1", {"type": "reasoning", "id": "rs_1", "summary": [], "content": []})),
+        delta("summaryTextDelta", "**Plan** first"),
+        delta("textDelta", "RAW_COT"),
+        ("item/completed", at("turn-1", {
+            "type": "reasoning", "id": "rs_1", "summary": ["**Plan** first", "with sk-app-server-secret-value"],
+            "content": ["RAW_COT"],
+        })),
+        turn_completed("turn-1", "completed"),
+    ])):
+        summary.feed(event, 1000.0 + index)
+    (record,) = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert (record["kind"], record["text"]) == ("thinking", "**Plan** first with [redacted-env]")
+    assert "RAW_COT" not in path.read_text(encoding="utf-8")
 
 
 def test_user_messages_and_interrupted_turns_emit_nothing():

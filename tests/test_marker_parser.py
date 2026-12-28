@@ -275,3 +275,28 @@ def test_a_remote_marker_whose_comment_fits_is_done(tmp_path: Path) -> None:
         ).fetchone() == (0,) or connection.execute(
             "SELECT COUNT(*) FROM job_events WHERE job_id = ?", (job_id,)
         ).fetchone() == (0,)
+
+
+@pytest.mark.parametrize("outcome", ["rejected-approve-author", "rejected-unregistered-verdict"])
+def test_a_remote_review_cannot_finish_with_a_verdict_already_turned_down(tmp_path: Path, outcome: str) -> None:
+    log: list[str] = []
+    waiter, spawn, db, job_id = _remote(tmp_path, log)
+    head = "a" * 40
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            "UPDATE jobs SET action = 'review', head = ?, detail = ? WHERE id = ?",
+            (head, json.dumps({"round": "1/3", "head": head}), job_id),
+        )
+        repo, ticket = connection.execute(
+            "SELECT lower(repo), ticket_id FROM jobs WHERE id = ?", (job_id,)
+        ).fetchone()
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS handled_comments (repo TEXT, ticket_id TEXT, comment_id TEXT, outcome TEXT)"
+        )
+        connection.execute("INSERT INTO handled_comments VALUES (?, ?, '4242', ?)", (repo, ticket, outcome))
+    serve_job(db, job_id, "4242")
+    _finish_run(tmp_path, job_id, spawn, "ORCH-HANDOFF: 4242\n")
+    waiter.step()
+
+    assert _row(db, job_id)[:2] == ("failed", None)
+    assert any("post a new verdict for this review" in line for line in log)

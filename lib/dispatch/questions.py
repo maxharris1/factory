@@ -34,6 +34,7 @@ from lib.dispatch.helpers import (
     _comment_order,
     _detail_field,
     _detail_round_number,
+    _detail_routing,
     _matching_head,
     _merge_only,
     _retry_of,
@@ -1206,6 +1207,8 @@ class QuestionsMixin:
                 for job, reason in unanswered
                 if self.queue.requeue(job.id, reason, connection=connection)
             ]
+            for job, _reason in requeued:
+                self._restamp_capabilities(connection, job.id, ticket)
             connection.commit()
         if self.log is not None:
             for job, reason in requeued:
@@ -1274,9 +1277,13 @@ class QuestionsMixin:
         job, source = owed
         ticket = self._fresh_issue(ticket)
         request = self._effective_review_request(ticket, replace(job.request, attempt=1))
+        routing = _detail_routing(request.detail)
         try:
             self._require_cross_family_review(
-                ticket, source.id, reviewer_harness=request.recipient
+                ticket,
+                source.id,
+                reviewer_harness=request.recipient,
+                reviewer_model=routing[2].reviewer.model if routing is not None and routing[2] else None,
             )
         except RouteError as error:
             self._reject_route(ticket, error)

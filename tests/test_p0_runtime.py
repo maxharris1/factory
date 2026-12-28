@@ -29,6 +29,8 @@ from lib import (
     waiter,
 )
 
+pytestmark = pytest.mark.usefixtures("local_overlay")
+
 
 def test_ssh_mux_uses_tight_keepalive_and_skips_hot_path_probe_and_flock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -110,6 +112,7 @@ def test_signin_broker_idle_backoff_for_remote_relay_and_snap_back(tmp_path: Pat
         state_dir=tmp_path / "state",
         approver="max",
         owner="factory",
+        repo=None,
         launch=lambda *_args: None,
         claims=contextlib.nullcontext,
     )
@@ -131,6 +134,7 @@ def test_signin_broker_idle_backoff_for_remote_relay_and_snap_back(tmp_path: Pat
         state_dir=tmp_path / "state",
         approver="max",
         owner="factory",
+        repo=None,
         launch=lambda *_args: None,
         claims=contextlib.nullcontext,
     )
@@ -156,6 +160,7 @@ def test_poll_source_close_closes_sqlite_stores(tmp_path: Path) -> None:
         poll_seconds=60,
         secret_env_names=(),
         poller_reads_app=None,
+        issue_takers={},
     )
     source = poll_source.LivePollSource(
         cfg,  # type: ignore[arg-type]
@@ -163,9 +168,12 @@ def test_poll_source_close_closes_sqlite_stores(tmp_path: Path) -> None:
         fed_pulls=poll_source.FedPulls(db),
         gh_cache=poll_source.GhCacheExpiries(db),
         required_globs=poll_source.RequiredGlobs(db),
+        label_events_seen=poll_source.LabelEventsSeen(db),
     )
     source.close()
-    for store in (source.risks, source.fed_pulls, source.gh_cache, source.required_globs):
+    for store in (
+        source.risks, source.fed_pulls, source.gh_cache, source.required_globs, source.label_events_seen
+    ):
         with pytest.raises(sqlite3.ProgrammingError, match="closed"):
             store._connection.execute("SELECT 1")
 
@@ -441,6 +449,7 @@ def test_signin_broker_resets_backoff_when_worker_finishes_within_tick(tmp_path:
         state_dir=state_dir,
         approver="max",
         owner="factory",
+        repo=None,
         launch=lambda attempt, finish: finish(attempt, "signed-in", None, None),
         claims=contextlib.nullcontext,  # type: ignore[arg-type]
         transport=object(),  # type: ignore[arg-type]

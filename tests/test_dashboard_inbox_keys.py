@@ -147,6 +147,38 @@ def test_a_digit_clicks_the_cards_nth_control_with_choices_first(tmp_path: Path,
 
 
 @needs_node
+def test_a_held_digit_acts_on_one_ticket_only(tmp_path: Path, seeded: dict) -> None:
+    template = seeded["tickets"][0]
+    snapshot = _with_flags(_with_rows(seeded, [
+        _waiting(template, "stuck", comment_id=None, actions=("retry", "close"), ticket_id=f"W-{n}") for n in (1, 2, 3)
+    ]), [])
+    held = [step for _ in range(4) for step in (["chord", {"key": "1", "repeat": True}], SETTLE)]
+    out = _run(tmp_path, snapshot, SESSION | POSTS, [PICK, SETTLE, ["key", "1"], SETTLE, *held, CURRENT,
+                                                     ["button", "Send now"], SETTLE])
+    assert [(post["body"]["ticket_id"], post["body"]["action"]) for post in out["posts"]] == [("W-1", "retry")]
+    assert _keys(out) == [True] * 5
+    assert _currents(out) == [ROW_2]
+
+
+@needs_node
+def test_a_held_d_passes_once_even_when_the_pass_is_refused(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _with_flags(_with_rows(seeded, [
+        _waiting(seeded["tickets"][0], "question", actions=("answer", "close"))]), [])
+    api = SESSION | _ask(SINGLE_CHOICE_Q) | {PASS_URL: {"status": 429, "body": {"error": "busy"}}}
+    held = [step for _ in range(3) for step in (["chord", {"key": "d", "repeat": True}], SETTLE)]
+    out = _run(tmp_path, snapshot, api, [PICK, SETTLE, ["key", "d"], SETTLE, *held, ["posted", None], ["key", "d"], SETTLE])
+    assert {"posted": 1} in out["steps"]
+    assert len(out["posts"]) == 2
+
+
+@needs_node
+def test_a_held_j_still_walks_the_rows(tmp_path: Path, seeded: dict) -> None:
+    out = _run(tmp_path, _two_questions(seeded), SIGNED_OUT, [
+        ["key", "j"], SETTLE, CURRENT, ["chord", {"key": "j", "repeat": True}], SETTLE, CURRENT])
+    assert _currents(out) == [ROW_1, ROW_2]
+
+
+@needs_node
 def test_s_moves_on_without_changing_any_state(tmp_path: Path, seeded: dict) -> None:
     out = _run(tmp_path, _two_questions(seeded), SESSION | _ask(SINGLE_CHOICE_Q) | POSTS, [
         PICK, SETTLE, ["focus", NOTE_BAR], ["type", "keep this"], *_key("s"), ["card", None],

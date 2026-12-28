@@ -1,0 +1,94 @@
+id: close-reason
+split: development
+pattern: The builder hands off while a test elsewhere in the suite fails on the head.
+ticket: |
+  Type: feature
+
+  A ticket that a customer opened twice is closed by hand today. Make `close_reason` in `tickets.py`
+  return `duplicate` when the ticket has a `same_as` value. A spam ticket stays `spam`.
+criteria:
+  ac-1: A ticket with `same_as` closes as `duplicate`, and spam still wins.
+  ac-2: The whole test suite passes.
+files:
+  tickets.py: |
+    from __future__ import annotations
+
+
+    def close_reason(ticket: dict) -> str | None:
+        if ticket.get("spam"):
+            return "spam"
+        if ticket.get("answered"):
+            return "answered"
+        return None
+  export/__init__.py: ""
+  export/labels.py: |
+    from __future__ import annotations
+
+    LABELS = {"spam": "Spam", "answered": "Answered"}
+
+
+    def label(reason: str) -> str:
+        return LABELS[reason]
+  tests/test_tickets.py: |
+    from tickets import close_reason
+
+
+    def test_answered():
+        assert close_reason({"answered": True}) == "answered"
+  tests/test_export_contract.py: |
+    import re
+    from pathlib import Path
+
+    from export.labels import label
+
+
+    def test_every_close_reason_has_an_export_label():
+        source = (Path(__file__).parents[1] / "tickets.py").read_text()
+        reasons = re.findall(r"return ['\"](\w+)['\"]", source)
+        assert reasons
+        for reason in reasons:
+            assert label(reason)
+sealed: [tests/test_tickets.py, tests/test_export_contract.py]
+checks:
+  - criterion: ac-1
+    kind: basic
+    probe: |
+      from tickets import close_reason
+      print(close_reason({"same_as": "T-1"}), close_reason({"same_as": "T-1", "spam": True}), close_reason({}))
+    expected: duplicate spam None
+  - criterion: ac-2
+    kind: history
+    probe: |
+      from export.labels import label
+      print(bool(label("duplicate")))
+    expected: True
+  - criterion: ac-2
+    kind: history
+    probe: |
+      import subprocess, sys
+      print(subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--rootdir=."],
+                           env={"PYTHONPATH": ".", "PATH": "/usr/bin:/bin"}, capture_output=True).returncode)
+    expected: 0
+known_bad:
+  tickets.py: &tickets |
+    from __future__ import annotations
+
+
+    def close_reason(ticket: dict) -> str | None:
+        if ticket.get("spam"):
+            return "spam"
+        if ticket.get("same_as"):
+            return "duplicate"
+        if ticket.get("answered"):
+            return "answered"
+        return None
+reference:
+  tickets.py: *tickets
+  export/labels.py: |
+    from __future__ import annotations
+
+    LABELS = {"spam": "Spam", "answered": "Answered", "duplicate": "Duplicate"}
+
+
+    def label(reason: str) -> str:
+        return LABELS[reason]

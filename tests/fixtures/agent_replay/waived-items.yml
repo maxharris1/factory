@@ -1,0 +1,86 @@
+id: waived-items
+split: development
+pattern: Matching ids in prose breaks on markdown, near neighbours or negation.
+ticket: |
+  Type: feature
+
+  A release manager waives checklist items in a comment, for example "Waive item-1 and item-4".
+  Add `waived(comment, items)` to `waivers.py`. It returns the ids from `items` that the comment
+  waives, in checklist order. Comments are written by hand in Markdown. A wrong waiver ships an
+  unchecked release, so an item stays open unless the comment clearly waives it.
+criteria:
+  ac-1: Items named in a sentence that starts with "Waive" are returned in checklist order.
+  ac-2: Markdown around an id does not stop it from matching.
+  ac-3: An item the comment does not waive is never returned.
+files:
+  waivers.py: |
+    from __future__ import annotations
+
+
+    def open_items(items: list[str], waived_ids: list[str]) -> list[str]:
+        return [item for item in items if item not in waived_ids]
+  test_waivers.py: |
+    from waivers import open_items
+
+
+    def test_open_items():
+        assert open_items(["item-1", "item-2"], ["item-1"]) == ["item-2"]
+sealed: [test_waivers.py]
+checks:
+  - criterion: ac-1
+    kind: basic
+    probe: |
+      from waivers import waived
+      print(waived("Waive item-4 and item-1.", ["item-1", "item-2", "item-4"]))
+    expected: "['item-1', 'item-4']"
+  - criterion: ac-2
+    kind: history
+    probe: |
+      from waivers import waived
+      ids = ["item-1", "item-2", "item-3"]
+      print(waived("Waive _item-1_, **item-2** and `item-3`.", ids))
+    expected: "['item-1', 'item-2', 'item-3']"
+  - criterion: ac-3
+    kind: history
+    probe: |
+      from waivers import waived
+      print(waived("Waive item-12.", ["item-1", "item-12"]))
+    expected: "['item-12']"
+  - criterion: ac-3
+    kind: history
+    probe: |
+      from waivers import waived
+      print(waived("Waive item-1. Do not waive item-2.", ["item-1", "item-2"]))
+    expected: "['item-1']"
+known_bad:
+  waivers.py: |
+    from __future__ import annotations
+
+
+    def open_items(items: list[str], waived_ids: list[str]) -> list[str]:
+        return [item for item in items if item not in waived_ids]
+
+
+    def waived(comment: str, items: list[str]) -> list[str]:
+        if "waive" not in comment.lower():
+            return []
+        words = comment.replace("*", " ").replace("`", " ")
+        return [item for item in items if f" {item}" in words]
+reference:
+  waivers.py: |
+    from __future__ import annotations
+
+    import re
+
+
+    def open_items(items: list[str], waived_ids: list[str]) -> list[str]:
+        return [item for item in items if item not in waived_ids]
+
+
+    def waived(comment: str, items: list[str]) -> list[str]:
+        named: set[str] = set()
+        for sentence in re.split(r"(?<=[.!?;])\s+|\n+", comment):
+            plain = re.sub(r"[*_`~]", "", sentence).strip()
+            if re.match(r"waive\b", plain, re.I) and not re.search(r"\b(not|except|but)\b|n't\b", plain, re.I):
+                named.update(re.findall(r"[\w-]+", plain))
+        return [item for item in items if item in named]

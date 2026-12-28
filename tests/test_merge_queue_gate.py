@@ -15,8 +15,11 @@ import pytest
 
 from lib.dispatcher import ReviewShipper
 from lib.hook_t8 import T8Hook
+from lib.queue import Proof
 from tests.merge_queue_support import Board, PR, sha
-from tests.test_dispatcher import RETRY
+from tests.pool_helpers import CLAIM_PROOF
+from tests.test_dispatcher import RETRY, VERDICT
+from tests.test_verdict_recovery import _in_review
 
 
 def approve_together(board: Board, *prs) -> None:
@@ -382,3 +385,80 @@ def test_an_ok_while_the_pr_cannot_merge_waits_for_the_update(
     assert board.outcome(post_ok(board, pr, "ok-after-update")) == "shipped"
     assert board.actions.fast_forwards == [("main", sha(2))]
     assert board.state("42")["workflow_state"] == "merged"
+
+
+def _late_revise(board: Board, pr, comment_id: str = "late") -> None:
+    body = VERDICT.format(round="1/3", head=pr.head, verdict="REVISE", risk="high")
+    board.post(pr, comment_id, body, "codex-login")
+
+
+@pytest.mark.usefixtures("every_wake_reaches_grok")
+def test_the_ok_an_after_wake_asks_for_ships_past_the_objection(tmp_path: Path) -> None:
+    board = after_board(tmp_path)
+    pr = board.open("42", sha(1))
+    board.build_and_approve(pr)
+    _late_revise(board, pr)
+    board.poll()
+    board.poll()
+    (wake,) = board.wakes("awaiting-ok")
+    assert f"kind=ok from=tracy-site role=approver head={pr.head}" in wake["clears_with"]
+    assert board.actions.fast_forwards == []
+
+    post_ok(board, pr)
+    board.poll()
+    assert board.actions.fast_forwards == [("main", sha(1))]
+
+
+@pytest.mark.job_bound
+@pytest.mark.usefixtures("every_wake_reaches_grok")
+def test_an_after_ok_from_before_an_unregistered_objection_does_not_ship(tmp_path: Path) -> None:
+    board = after_board(tmp_path)
+    pr, job = _in_review(board)
+    approve = board.approve(pr)
+    board.queue.finish(job.id, owner="codex", handoff_comment_id=approve, proof=Proof(CLAIM_PROOF))
+    board.poll()
+    pr.mergeable, pr.mergeable_state = None, None
+    post_ok(board, pr)
+    _late_revise(board, pr)
+    board.poll()
+    pr.mergeable, pr.mergeable_state = True, "clean"
+    for _ in range(3):
+        board.poll()
+
+    assert board.actions.fast_forwards == []
+    assert len(board.wakes("awaiting-ok")) == 1
+
+
+@pytest.mark.job_bound
+@pytest.mark.usefixtures("every_wake_reaches_grok")
+def test_an_after_decline_counts_while_an_objection_stands(tmp_path: Path) -> None:
+    board = after_board(tmp_path)
+    pr, job = _in_review(board)
+    approve = board.approve(pr)
+    board.queue.finish(job.id, owner="codex", handoff_comment_id=approve, proof=Proof(CLAIM_PROOF))
+    board.poll()
+    _late_revise(board, pr)
+    board.poll()
+    board.post(pr, "no", f"<!-- orch:v1 kind=decline from=tracy-site role=approver head={pr.head} -->\nNo.", "tracy-login")
+    board.poll()
+
+    assert board.outcome("no") == "queued-decline-fix"
+    assert board.state("42")["workflow_state"] == "fixing"
+    assert board.actions.fast_forwards == []
+
+
+@pytest.mark.usefixtures("every_wake_reaches_grok")
+def test_an_after_decline_counts_past_a_second_approve(tmp_path: Path) -> None:
+    board = after_board(tmp_path)
+    pr = board.open("42", sha(1))
+    board.build_and_approve(pr)
+    _late_revise(board, pr)
+    board.poll()
+    board.approve(pr, "2/3")
+    board.poll()
+    board.post(pr, "no", f"<!-- orch:v1 kind=decline from=tracy-site role=approver head={pr.head} -->\nNo.", "tracy-login")
+    for _ in range(2):
+        board.poll()
+
+    assert board.outcome("no") == "queued-decline-fix"
+    assert board.actions.fast_forwards == []

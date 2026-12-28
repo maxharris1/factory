@@ -42,14 +42,16 @@ def test_github_intake_reads_labelled_issues_and_who_applied_the_label() -> None
     gh.route(ISSUES, ok([
         {"number": 85, "title": "Feeder", "body": "Do it", "created_at": "2026-11-12T20:00:00Z",
          "updated_at": "2026-11-12T20:05:00Z", "html_url": "https://github.com/owner/app/issues/85",
-         "labels": [{"name": "factory:ready"}, {"name": "bug"}]},
+         "labels": [{"name": "factory:ready"}, {"name": "bug"}], "user": {"login": "someone"}},
         {"number": 86, "pull_request": {}, "labels": [{"name": "factory:ready"}]},
     ]))
     gh.route(events(85), ok([
         {"event": "labeled", "label": {"name": "factory:ready"}, "actor": {"login": "drive-by"}},
         {"event": "unlabeled", "label": {"name": "factory:ready"}, "actor": {"login": "maxharris1"}},
-        {"event": "labeled", "label": {"name": "factory:ready"}, "actor": {"login": "maxharris1"}},
-        {"event": "labeled", "label": {"name": "bug"}, "actor": {"login": "someone"}},
+        {"event": "labeled", "label": {"name": "factory:ready"}, "actor": {"login": "maxharris1"},
+         "created_at": "1970-01-01T00:01:40Z"},
+        {"event": "labeled", "label": {"name": "bug"}, "actor": {"login": "someone"},
+         "created_at": "1970-01-01T00:03:20Z"},
     ]))
     client = GitHubIntakeClient(gh)
 
@@ -57,6 +59,7 @@ def test_github_intake_reads_labelled_issues_and_who_applied_the_label() -> None
 
     assert [(item.key, item.applied_by, item.bug) for item in found] == [("85", "maxharris1", True)]
     assert found[0].created_at > 0
+    assert (found[0].applied_at, found[0].author) == (100.0, "someone")
     client.github_intake("owner/app", "factory:ready")
     assert gh.count(events(85)) == 1  # cached until the issue's updated_at changes
 
@@ -706,7 +709,7 @@ def test_linear_relation_pages_without_a_cursor_fail_the_read() -> None:
 
 
 SINCE = 1_795_000_000.0
-CLOSED = ("--paginate", f"{REPO}/issues?state=closed&since=2026-11-18T11:06:40Z&per_page=100")
+CLOSED = ("--include", f"{REPO}/issues?state=closed&since=2026-11-18T11:06:40Z&per_page=100&page=1")
 
 
 def test_closed_issues_since_lists_issues_closed_after_the_time() -> None:
@@ -728,6 +731,38 @@ def test_closed_issues_since_lists_issues_closed_after_the_time() -> None:
         IssueRecord(number=1264, state="closed", reason="completed", body="Split from #1259"),
         IssueRecord(number=1265, state="closed", reason="not_planned", body=""),
     )
+
+
+def closed_page(numbers: range, page: int = 1, etag: str = 'W/"a"') -> GhResult:
+    body = json.dumps([
+        {"number": number, "body": "", "state": "closed", "state_reason": "completed",
+         "closed_at": "2026-11-18T12:00:00Z"}
+        for number in numbers
+    ])
+    return GhResult(0, f"HTTP/2.0 200 OK\r\nEtag: {etag}\r\n\r\n{body}", "")
+
+
+def test_closed_issues_since_asks_again_for_an_unchanged_page_with_its_etag() -> None:
+    gh = RecordedGh()
+    second = (CLOSED[0], CLOSED[1].replace("&page=1", "&page=2"))
+    gh.route(CLOSED, closed_page(range(1, 101)))
+    gh.route(second, closed_page(range(101, 103), etag='W/"b"'))
+    client = GitHubIntakeClient(gh)
+    first = client.closed_issues_since("owner/app", SINCE)
+    gh.calls.clear()
+    not_modified = GhResult(1, "HTTP/2.0 304 Not Modified\r\n\r\n", "gh: HTTP 304")
+    conditional = [
+        ("--include", "-H", 'If-None-Match: W/"a"', CLOSED[1]),
+        ("--include", "-H", 'If-None-Match: W/"b"', second[1]),
+    ]
+    gh.route(conditional[0], not_modified)
+    gh.route(conditional[1], closed_page(range(101, 104), etag='W/"c"'))
+
+    again = client.closed_issues_since("owner/app", SINCE)
+
+    assert [record.number for record in first] == list(range(1, 103))
+    assert [record.number for record in again] == list(range(1, 104))
+    assert gh.keys() == conditional
 
 
 def search(parent: int) -> tuple[str, ...]:
@@ -796,12 +831,15 @@ def test_split_children_finds_a_follow_up_the_search_index_has_not_caught() -> N
 def test_issue_record_reads_one_issue() -> None:
     gh = RecordedGh()
     gh.route((f"{REPO}/issues/31",), ok(
-        {"number": 31, "body": "Split from #12", "state": "open", "state_reason": None}
+        {"number": 31, "body": "Split from #12", "state": "open", "state_reason": None,
+         "user": {"login": "maxharris1"}}
     ))
 
     found = GitHubIntakeClient(gh).issue_record("owner/app", 31)
 
-    assert found == IssueRecord(number=31, state="open", reason=None, body="Split from #12")
+    assert found == IssueRecord(
+        number=31, state="open", reason=None, body="Split from #12", author="maxharris1"
+    )
 
 
 def test_split_children_raises_on_incomplete_search_results() -> None:

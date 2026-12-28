@@ -57,7 +57,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
-from lib import account_doctor, epoch
+from lib import account_doctor, epoch, qa_proof_placement
 from lib.device_pool import (
     LINK_DROP_TAG,
     UNREACHABLE_BACKOFF_SECONDS,
@@ -415,6 +415,7 @@ def requeue_unstarted(
     slot_guard: str,
     slot_params: tuple[object, ...],
     last_activity_at: float | None = None,
+    retry: bool = True,
 ) -> tuple[str, str] | None:
     """Requeue (or, budget spent, fail) a running job that never started, and
     free its slot, in the caller's open write transaction.
@@ -424,7 +425,8 @@ def requeue_unstarted(
     slot row, with slot_params). Requeued: the same job row goes back to
     queued with its queue-wait clock restarted, so no round and no T6
     attempt is charged. Once the row has used MAX_FREE_REQUEUES it is failed
-    instead, for T6. A finished ticket's job, or a restored claim, is
+    instead, for T6; without `retry` (a start that can never work) it is
+    failed at once. A finished ticket's job, or a restored claim, is
     cancelled, not requeued (retire_requeued, #108). Returns (event,
     detail), or None when the guard did not match and nothing changed.
     """
@@ -432,8 +434,9 @@ def requeue_unstarted(
         connection, job_id, slot_guard, slot_params, last_activity_at=last_activity_at
     ):
         return None
+    qa_proof_placement.settle_never_ran(connection, job_id, now)
     used = free_requeues(connection, job_id)
-    if used < MAX_FREE_REQUEUES:
+    if retry and used < MAX_FREE_REQUEUES:
         connection.execute(
             "UPDATE jobs SET state = 'queued', last_activity_at = ? WHERE id = ?",
             (now, job_id),
@@ -455,14 +458,36 @@ def requeue_unstarted(
             (now, now, job_id),
         )
         outcome = FAILED_UNSTARTED
-        detail = (
-            f"{reason}; already requeued {used} times without starting, failed for T6"
+        why = (
+            f"already requeued {used} times without starting" if retry
+            else "a requeue cannot help"
         )
+        detail = f"{reason}; {why}, failed for T6"
     record_job_event(connection, job_id, outcome, detail, now)
     return outcome, detail
 
 
 REQUEUED_UNREACHABLE = "requeued-unreachable"
+# A repository host that a job's fetches could not reach for this long may
+# never come back (a wrong name): from then on its failures are counted.
+REPO_NETWORK_LIMIT_SECONDS = 2 * 60 * 60
+
+
+def repo_network_down_since(connection: sqlite3.Connection, job_id: str) -> float | None:
+    """When the job's first uncounted checkout failure since its last run end
+    was recorded; None if there is none. A device that ssh could not reach
+    (the other REQUEUED_UNREACHABLE reasons) is not one."""
+    if not has_job_events(connection):
+        return None
+    row = connection.execute(
+        f"""
+        SELECT MIN(recorded_at) FROM {JOB_EVENTS_TABLE}
+        WHERE job_id = ? AND event = ? AND detail LIKE 'checkout failed on %' AND id > COALESCE(
+            (SELECT MAX(id) FROM {JOB_EVENTS_TABLE} WHERE job_id = ? AND event IN (?, ?, ?, ?)), 0)
+        """,
+        (job_id, REQUEUED_UNREACHABLE, job_id, RUN_DIED, RUN_EXITED, LINK_DROP, DEVICE_LOST),
+    ).fetchone()
+    return None if row[0] is None else float(row[0])
 
 
 def requeue_unreachable(
@@ -474,12 +499,15 @@ def requeue_unreachable(
     reason: str,
     slot_guard: str,
     slot_params: tuple[object, ...],
+    harness: str = "",
 ) -> tuple[str, str] | None:
-    """Back device off for UNREACHABLE_BACKOFF_SECONDS and requeue a running
-    job whose preflight could not reach it (#460), in the caller's write
-    transaction. Guarded as requeue_unstarted, but charges no free requeue,
+    """Back device off (only for harness, when given) for
+    UNREACHABLE_BACKOFF_SECONDS and requeue a running job whose preflight
+    could not reach it (#460), in the caller's write transaction. Guarded as requeue_unstarted, but charges no free requeue,
     round or attempt."""
-    back_off(connection, device, until=now + UNREACHABLE_BACKOFF_SECONDS, reason=reason)
+    back_off(
+        connection, device, until=now + UNREACHABLE_BACKOFF_SECONDS, reason=reason, harness=harness
+    )
     if not _free_unstarted_slot(connection, job_id, slot_guard, slot_params):
         return None
     connection.execute(
@@ -547,12 +575,12 @@ def link_drop_end(connection: sqlite3.Connection, job_id: str) -> tuple[str, flo
     row = connection.execute(
         f"""
         SELECT event, detail, recorded_at FROM {JOB_EVENTS_TABLE}
-        WHERE job_id = ? AND event IN (?, ?, ?, ?, ?, ?, ?)
+        WHERE job_id = ? AND event IN (?, ?, ?, ?, ?, ?, ?, ?)
         ORDER BY id DESC LIMIT 1
         """,
         (
             job_id, RUN_DIED, RUN_EXITED, LINK_DROP, DEVICE_LOST, REQUEUED_LINK_DROP,
-            REQUEUED_USAGE_LIMIT, REQUEUED_SIGNED_OUT,
+            REQUEUED_USAGE_LIMIT, REQUEUED_PROVIDER_OUTAGE, REQUEUED_SIGNED_OUT,
         ),
     ).fetchone()
     if row is None or row[0] not in (LINK_DROP, DEVICE_LOST):
@@ -744,7 +772,7 @@ def _lag_since_run(
     if not has_job_events(connection):
         return None
     ends = (PREFLIGHT_LAGGING, LAG_BLOCKED, REQUEUED_LAGGING, RUN_DIED, RUN_EXITED, LINK_DROP,
-            DEVICE_LOST, REQUEUED_LINK_DROP, REQUEUED_USAGE_LIMIT, REQUEUED_SIGNED_OUT)
+            DEVICE_LOST, REQUEUED_LINK_DROP, REQUEUED_USAGE_LIMIT, REQUEUED_PROVIDER_OUTAGE, REQUEUED_SIGNED_OUT)
     marks = ", ".join("?" for _ in ends)
     rows = connection.execute(
         f"""
@@ -776,10 +804,13 @@ def _lag_since_run(
 
 USAGE_LIMIT = "usage-limit"
 REQUEUED_USAGE_LIMIT = "requeued-usage-limit"
+PROVIDER_OUTAGE = "provider-outage"
+REQUEUED_PROVIDER_OUTAGE = "requeued-provider-outage"
 SIGNED_OUT = "signed-out"
 REQUEUED_SIGNED_OUT = "requeued-signed-out"
 _RUN_RESETS = (
     REQUEUED_USAGE_LIMIT,
+    REQUEUED_PROVIDER_OUTAGE,
     REQUEUED_SIGNED_OUT,
     REQUEUED_LAGGING,
     REQUEUED_LINK_DROP,
@@ -794,6 +825,21 @@ def usage_limit_end(connection: sqlite3.Connection, job_id: str) -> str | None:
     """The usage-limit detail when the row's latest run reported its
     account's usage limit, or None."""
     return _latest_end(connection, job_id, USAGE_LIMIT)
+
+
+def outage_end(connection: sqlite3.Connection, job_id: str) -> tuple[str, int] | None:
+    """When the row's latest run ended on a provider outage: its detail and
+    how many times the row was already requeued for one. Else None."""
+    detail = _latest_end(connection, job_id, PROVIDER_OUTAGE)
+    return None if detail is None else (detail, requeues_for(connection, job_id, REQUEUED_PROVIDER_OUTAGE))
+
+
+def requeues_for(connection: sqlite3.Connection, job_id: str, event: str, reason: str = "") -> int:
+    """How many times the row was requeued with event and reason in its detail."""
+    return int(connection.execute(
+        f"SELECT COUNT(*) FROM {JOB_EVENTS_TABLE} WHERE job_id = ? AND event = ? AND instr(detail, ?) > 0",
+        (job_id, event, reason),
+    ).fetchone()[0])
 
 
 def signout_end(connection: sqlite3.Connection, job_id: str) -> str | None:
@@ -831,6 +877,21 @@ def requeue_usage_limited(
         now=now,
         reason=reason,
         event=REQUEUED_USAGE_LIMIT,
+        detail=f"{reason}; requeued, no round or attempt charged",
+    )
+
+
+def requeue_provider_outage(
+    connection: sqlite3.Connection, job_id: str, *, now: float, reason: str
+) -> tuple[str, str] | None:
+    """Requeue a failed, unhandled row whose run ended on a provider outage
+    as itself in the caller's write transaction: no round or attempt charged."""
+    return _requeue_failed(
+        connection,
+        job_id,
+        now=now,
+        reason=reason,
+        event=REQUEUED_PROVIDER_OUTAGE,
         detail=f"{reason}; requeued, no round or attempt charged",
     )
 

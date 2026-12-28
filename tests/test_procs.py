@@ -495,7 +495,8 @@ def test_orphans_reads_this_process_with_its_parent_owner_and_age() -> None:
     me = next(proc for proc in procs.orphans() if proc.pid == os.getpid())
     assert (me.ppid, me.uid) == (os.getppid(), os.getuid())
     assert 0 <= procs.seconds(me.etime) < 86400
-    assert sys.executable.rpartition("/")[2] in me.command
+    # macOS framework Python re-executes itself as `Python.app/Contents/MacOS/Python`.
+    assert sys.executable.rpartition("/")[2].lower() in me.command.lower()
 
 
 @pytest.mark.parametrize(("etime", "expected"), [("00:05", 5), ("59:59", 3599), ("01:00:01", 3601),

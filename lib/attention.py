@@ -16,6 +16,12 @@ DEDUPE_DROPPED = "dedupe-dropped"
 DRIVER_WAKE_UNANSWERED = "driver-wake-unanswered"
 CLEANUP_FAILING = "cleanup-failing"
 QA_RUNNER_CIRCUIT_OPEN = "qa-runner-circuit-open"
+GATE_CONFIG_INVALID = "gate-config-invalid"
+FACTORY_UPDATE_NEEDED = "factory-update-needed"
+TICKET_NOT_OURS = "ticket-not-ours"  # the feeder: it does not take this ticket
+TICKET_STOPPED = "ticket-stopped"  # the poll: it had this ticket and stopped or waits
+OWNERSHIP_UNCONFIRMED = "ownership-unconfirmed"
+OWNERSHIP_DATABASE = "ownership-database"
 
 Key = tuple[str, str, str]
 

@@ -79,7 +79,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from lib.config_overlay import apply_overlay, overlay_path
+from lib.config_overlay import apply_overlay, overlay_path, template_findings
 from lib.device_memory import MIN_AVAILABLE_GIB
 from lib.load import Finding, is_strict_int, load_yaml
 from lib.schema import HARNESSES
@@ -350,6 +350,7 @@ def load_machines_yml(
     path: Path,
     *,
     overlay: bool = True,
+    allow_template: bool = False,
 ) -> tuple[MachinesConfig | None, list[Finding]]:
     if not _readable_stream_or_file(path):
         return None, [Finding("error", "file not found")]
@@ -361,6 +362,9 @@ def load_machines_yml(
         return None, [Finding("error", f"invalid YAML: {text or 'invalid YAML'}")]
     if not isinstance(data, dict):
         return None, [Finding("error", "machines.yml must be a mapping")]
+    findings = template_findings(path, data, allowed=allow_template)
+    if findings:
+        return None, findings
     refusals = _overlay_only_refusals(path, data)
     if overlay:
         data, findings = apply_overlay(path, data)

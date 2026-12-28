@@ -206,9 +206,33 @@ def test_stale_queued_status_clears_when_telemetry_or_stream_settles(tmp_path: P
     assert results == ["pause queued", "", "resume queued", "", "stop queued", ""]
 
 
+@pytest.mark.parametrize(("result", "error", "shown"), [
+    ("applied", None, "stopping"),
+    ("refused", "too-late", "too late"),
+    ("refused", "no-orch-db", "error: no-orch-db"),
+])
+def test_a_queued_stop_shows_what_the_settings_queue_did(
+    tmp_path: Path, result: str, error: str | None, shown: str,
+) -> None:
+    row = {"target": "job", "field": "stop", "result": result, "error": error}
+    out = _drive(tmp_path, [
+        STOP, CONFIRM, SETTLE, READ,
+        ["poll", {"settings": {"results": [{**row, "id": "another-request"}]}}], READ,
+        ["poll", {"settings": {"results": [{**row, "id": "stop-1"}]}}], READ,
+    ], answer={"id": "stop-1"})
+    assert [s["result"] for s in _controls(out)] == ["stop queued", "stop queued", shown]
+
+
+def test_stop_without_a_settings_queue_says_the_run_goes_on(tmp_path: Path) -> None:
+    out = _drive(tmp_path, [STOP, CONFIRM, SETTLE, READ], status=404, answer={"error": "not-found"})
+    (state,) = _controls(out)
+    assert state["result"] == "Not stopped: this dashboard has no settings queue"
+    assert state["buttons"] == ["Pause", "Stop"]
+
+
 @pytest.mark.parametrize(("steerable", "actions", "expected_path"), [
-    (None, [["error", 2], READ, ["poll", {}], READ, STOP, CONFIRM, SETTLE], "/api/settings"),
-    (True, [["error", 2], READ, ["poll", {}], READ, STOP, CONFIRM, SETTLE], STEER),
+    (None, [["error", 2], SETTLE, READ, ["poll", {}], READ, STOP, CONFIRM, SETTLE], "/api/settings"),
+    (True, [["error", 2], SETTLE, READ, ["poll", {}], READ, STOP, CONFIRM, SETTLE], "/api/settings"),
 ])
 def test_running_job_with_404_stream_keeps_controls_and_replaces_composer(
     tmp_path: Path, steerable: bool | None, actions: list, expected_path: str,

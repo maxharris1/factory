@@ -19,8 +19,8 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
@@ -28,7 +28,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from lib.config_overlay import apply_overlay
+from lib.config_overlay import TEMPLATE_KEY, apply_overlay, template_findings
 from lib.dashboard_config import DashboardConfig, parse_dashboard
 from lib.factory_md import QA_RUNNERS, HoldConfig, QaConfig, _typed
 from lib.job_state import (
@@ -38,6 +38,7 @@ from lib.job_state import (
     DEFAULT_UNREACHABLE_LOST_MINUTES,
     JobStateConfig,
 )
+from lib.ownership import NO_OWNER, OWNER_SLUG
 from lib.load import Finding, is_strict_int, load_yaml
 from lib.machines_yml import MachinesConfig
 from lib.remote import RemoteError, plain_branch
@@ -69,7 +70,7 @@ LLM_BLOCK_TIMEOUT_MAX = 60
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _ISSUE_REF = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,9})$")
 _TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-_LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?$")
+_LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*(?:\[bot\])?$")
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$")
 _URL_PATH = re.compile(r"^(?:/[A-Za-z0-9._~-]+)+$")
@@ -97,16 +98,48 @@ TRUST_KEYS = (
     "wait_brief",
     "security_scan",
     "change_classifier",
+    "factory_owner",
+    "local_finish_line_cap",
 )
-_TOP_KEYS = {*TRUST_KEYS, "poll_seconds", "job_timeout", "projects", "job_states", "qa"}
+# The one cap there is: this Factory stops at the handoff and never merges.
+READY_FOR_REVIEW = "ready-for-review"
+_TOP_KEYS = {*TRUST_KEYS, TEMPLATE_KEY, "poll_seconds", "job_timeout", "projects", "job_states", "qa"}
 _QA_KEYS = {"max_cloud_lanes", "shares_usage_with"}
+
+
+@dataclass(frozen=True)
+class Editable:
+    label: str
+    allowed: range
+    default: int | None = None
+
+
+# Every field Mission Control may change (lib/orch_settings.py), and the only
+# list of them: each is a number only the poller acts on, so its restart puts
+# the change into effect. A field not here is refused.
+EDITABLE: Mapping[str, Editable] = MappingProxyType({
+    "poll_seconds": Editable("Seconds between polls", range(30, 61, 30)),
+    "job_timeout": Editable("Job time limit, minutes", range(5, 1441), DEFAULT_JOB_TIMEOUT_MINUTES),
+    "job_states.stale_minutes": Editable(
+        "Minutes until a silent job is stale", range(1, 1441), DEFAULT_STALE_MINUTES),
+    "job_states.release_claimed_minutes": Editable(
+        "Minutes until an unstarted job is requeued", range(1, 1441), DEFAULT_RELEASE_CLAIMED_MINUTES),
+    "job_states.unreachable_lost_minutes": Editable(
+        "Minutes until jobs on an unreachable machine are lost", range(1, 1441),
+        DEFAULT_UNREACHABLE_LOST_MINUTES),
+    "job_states.driver_wake_minutes": Editable(
+        "Minutes until the driver is woken again", range(1, 1441), DEFAULT_DRIVER_WAKE_MINUTES),
+})
+# The rest, sections whole: who is trusted, where code runs, keys and addresses.
+# qa is here because the QA worker reads it, which this restart does not reach.
+TERMINAL_ONLY = frozenset({*TRUST_KEYS, TEMPLATE_KEY, "projects", "qa"})
 DEFAULT_MAX_CLOUD_LANES = 10
 _GITHUB_APP_KEYS = {"enabled", "apps", "default_app"}
 _APP_KEYS = {"bot_login", "app_id", "installations", "private_key_file"}
 _MOVED_APP_KEYS = ("bot_login", "app_id", "installations", "private_key_file")
 Driver = Literal["grok", "claude", "pull"]
 APP_BOTS = ("grok-bot", "claude-bot", "codex-bot", "cursor-bot", "gemini-bot")
-_USER_LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
+_USER_LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _BOT_LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*\[bot\]$")
 _JOB_STATES_KEYS = {
     "stale_minutes", "release_claimed_minutes", "unreachable_lost_minutes", "driver_wake_minutes",
@@ -117,6 +150,7 @@ _LINEAR_WEBHOOK_KEYS = {
 _PROJECT_TRUST_KEYS = (
     "repo", "factory_ref", "linear_project_id", "linear_project_ids", "grok_bot",
     "ready_starts_review", "driver_inbox", "grok_webhook", "qa_storage", "devices",
+    "shared_repo", "local_finish_line_cap",
 )
 _PROJECT_KEYS = {
     *_PROJECT_TRUST_KEYS,
@@ -141,6 +175,7 @@ _INTAKE_TRUST_KEYS = (
     "natural_linear_state",
     "trusted",
     "linear_assignees",
+    "github_assignees",
     "base_branches",
 )
 _INTAKE_KEYS = {
@@ -166,7 +201,8 @@ class Intake:
     project names the workflow state. trusted lists who may apply it (GitHub
     logins or Linear user ids); None means the keys of trusted_logins or
     trusted_linear_users. linear_assignees maps a Linear project id to the
-    only assignees whose tickets the feeder takes from that project.
+    only assignees whose tickets the feeder takes from that project;
+    github_assignees names them, lowercased, for a GitHub project.
     base_branches maps a Linear project id to the branch its tickets'
     PRs open on, review against and ship to, in place of factory_ref.
     capacity_share is the fraction of its builder's schedulable slots the
@@ -185,6 +221,7 @@ class Intake:
     linear_assignees: Mapping[str, frozenset[str]] = field(
         default_factory=lambda: MappingProxyType({})
     )
+    github_assignees: frozenset[str] = frozenset()
     base_branches: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
 
 
@@ -231,11 +268,33 @@ class Project:
     grok_webhook: bool = True
     qa_storage: QaStorage | None = None
     devices: frozenset[str] | None = None
+    # Other people's Factories work in this repo too: this one acts only on
+    # tickets lib/ownership.py records as its own.
+    shared_repo: bool = False
+    # ready-for-review, set here or at the top level: whatever factory.md says,
+    # this Factory never merges in the repo (lib/factory_md.py capped).
+    local_finish_line_cap: str | None = None
 
     def base_for(self, linear_project_id: str | None) -> str | None:
         if self.intake is not None and linear_project_id in self.intake.base_branches:
             return self.intake.base_branches[linear_project_id]
         return self.factory_ref
+
+    def linear_takers(self, linear_project_id: object) -> frozenset[str] | None:
+        """Whose tickets this Factory takes from a Linear project, by Linear user id.
+
+        None is everyone's. A shared repo never returns None: a project
+        missing from linear_assignees is nobody's there."""
+        mapped = self.intake.linear_assignees if self.intake is not None else {}
+        if isinstance(linear_project_id, str) and linear_project_id in mapped:
+            return mapped[linear_project_id]
+        return frozenset() if self.shared_repo else None
+
+    @property
+    def github_takers(self) -> frozenset[str] | None:
+        """Whose GitHub issues this Factory takes, by lowercased login; None is everyone's."""
+        logins = self.intake.github_assignees if self.intake is not None else frozenset()
+        return logins if logins or self.shared_repo else None
 
 
 @dataclass(frozen=True)
@@ -332,9 +391,9 @@ class GitHubApps:
 @dataclass(frozen=True)
 class Approvals:
     """Who may give a capped-ticket go or a hold ok (#122), and which login
-    is which bot's App (#170). With app_trust off, the dispatcher keeps
-    today's trusted_logins rule. gh_config_dir is Max's approver gh profile,
-    a path only."""
+    is which bot's App (#170). logins alone decides on GitHub once it is set;
+    with none set and app_trust off, a trusted_logins key may approve.
+    gh_config_dir is Max's approver gh profile, a path only."""
 
     app_trust: bool = False
     logins: frozenset[str] = frozenset()
@@ -342,11 +401,43 @@ class Approvals:
     app_logins: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     linear_users: frozenset[str] | None = None
 
+    @property
+    def listed(self) -> bool:
+        """Whether logins, not trusted_logins, decides who may approve."""
+        return self.app_trust or bool(self.logins)
+
     def may_approve(self, login: str) -> bool:
-        return login.casefold() in self.logins
+        return not login.startswith("linear:") and login.casefold() in self.logins
+
+    def may_approve_or_trusted(self, login: str, trusted_logins: Iterable[str]) -> bool:
+        """may_approve, or with no approver listed, a trusted_logins key."""
+        if self.listed:
+            return self.may_approve(login)
+        return login.casefold() in {key.casefold() for key in trusted_logins}
+
+    def hold_approvers(
+        self, hold: HoldConfig, trusted_logins: Mapping[str, Collection[str]]
+    ) -> tuple[str, ...]:
+        """The logins that may clear hold here: those factory.md lists and this orch.yml
+        trusts, in factory.md's order. The first one is who a held PR is addressed to.
+
+        With no approver_logins, trusted_logins decides, and there a login from
+        hold.approvers that carries a harness bot does not count: the shared file
+        must not make a bot's login an approver on a host that never named it one."""
+        carries = _harness_bots(trusted_logins)
+        return tuple(
+            login
+            for login in hold.listed_approvers
+            if self.may_approve_or_trusted(login, trusted_logins)
+            and (
+                self.listed
+                or login.casefold() == hold.approver.casefold()
+                or login.casefold() not in carries
+            )
+        )
 
     def may_approve_linear(self, author: str) -> bool:
-        return author in (self.linear_users or ())
+        return author.startswith("linear:") and author in (self.linear_users or ())
 
     def app_bot(self, login: str) -> str | None:
         """The bot whose App posts as login, when the switch is on."""
@@ -393,6 +484,15 @@ class OrchConfig:
     security_scan_key_env: str | None = None
     change_classifier: ChangeClassifierSettings | None = None
     change_classifier_key_env: str | None = None
+    factory_owner: str | None = None
+
+    @property
+    def issue_takers(self) -> dict[str, frozenset[str]]:
+        """Shared repo (lowercased) -> the logins whose GitHub issues this Factory takes."""
+        return {
+            project.repo.lower(): project.github_takers
+            for project in self.projects if project.shared_repo and project.github_takers
+        }
 
     @property
     def secret_env_names(self) -> tuple[str, ...]:
@@ -450,6 +550,7 @@ def load_approvals(path: Path) -> tuple[Approvals | None, list[Finding]]:
     data, findings = _read(path)
     if data is None:
         return None, findings
+    data = _without_placeholder_logins(data, False, findings)
     approver_logins = _approver_logins(data, findings)
     approver_linear_users = _approver_linear_users(data, findings)
     gh_config_dir = _absolute_path(
@@ -467,16 +568,20 @@ def linear_approver_findings(config: OrchConfig) -> list[Finding]:
     ):
         return []
     return [
-        Finding("warning", "approver_linear_users is unset: no Linear go lifts a cap")
+        Finding(
+            "warning",
+            "approver_linear_users is unset: no Linear go lifts a cap, and any trusted "
+            "Linear user can retry a ticket or send a held PR back",
+        )
     ]
 
 
-def _harness_bot_logins(config: OrchConfig) -> dict[str, tuple[str, ...]]:
+def _harness_bots(trusted_logins: Mapping[str, Collection[str]]) -> dict[str, tuple[str, ...]]:
     bots = {f"{harness}-bot" for harness in HARNESSES}
     return {
-        login.casefold(): tuple(sorted(identities & bots))
-        for login, identities in config.trusted_logins.items()
-        if identities & bots
+        login.casefold(): tuple(sorted(bots.intersection(identities)))
+        for login, identities in trusted_logins.items()
+        if bots.intersection(identities)
     }
 
 
@@ -494,7 +599,7 @@ def _overlap_severity(config: OrchConfig, bots: Sequence[str]) -> Severity:
 
 
 def bot_approver_findings(config: OrchConfig) -> list[Finding]:
-    carried = _harness_bot_logins(config)
+    carried = _harness_bots(config.trusted_logins)
     return [
         Finding(
             _overlap_severity(config, carried[login.casefold()]),
@@ -507,33 +612,48 @@ def bot_approver_findings(config: OrchConfig) -> list[Finding]:
 
 
 def hold_approver_findings(config: OrchConfig, hold: HoldConfig | None) -> list[Finding]:
-    """A hold whose approver can never clear it (#122): not in
-    approver_logins, or, with the switch off, not a trusted_logins key."""
+    """A hold nobody can clear here (#122): no listed approver is in approver_logins,
+    or, with none set, is a trusted_logins key. A listed login this host does not
+    trust, beside one it does, approves nothing here and is only a warning."""
     if hold is None:
         return []
-    approver = hold.approver.casefold()
+    rule = approvals(config)
+    allowed = {login.casefold() for login in rule.hold_approvers(hold, config.trusted_logins)}
+    carried = _harness_bots(config.trusted_logins)
     findings: list[Finding] = []
-    bots = _harness_bot_logins(config).get(approver)
-    if bots:
-        findings.append(
-            Finding(
-                _overlap_severity(config, bots),
-                f"hold.approver {hold.approver} carries harness bot {', '.join(bots)}: "
-                "that bot could clear its own hold",
+    for login in hold.listed_approvers:
+        key = "hold.approver" if login == hold.approver else "hold.approvers"
+        bots = carried.get(login.casefold())
+        trusted = rule.may_approve_or_trusted(login, config.trusted_logins)
+        if bots and (trusted or key == "hold.approver"):
+            findings.append(
+                Finding(
+                    _overlap_severity(config, bots),
+                    f"{key} {login} carries harness bot {', '.join(bots)}: "
+                    + (
+                        "that bot could clear its own hold"
+                        if not trusted or login.casefold() in allowed
+                        else "it clears no hold here unless approver_logins names it"
+                    ),
+                )
             )
-        )
-    if config.approver_logins is not None and approver not in {
-        login.casefold() for login in config.approver_logins
-    }:
-        findings.append(
-            Finding("error", f"hold.approver {hold.approver} is not in approver_logins")
-        )
-    if not approvals(config).app_trust and approver not in {
-        login.casefold() for login in config.trusted_logins
-    }:
-        findings.append(
-            Finding("error", f"hold.approver {hold.approver} is not a trusted_logins key")
-        )
+        elif allowed and not trusted:
+            findings.append(
+                Finding("warning", f"{key} {login} is not trusted to approve here and clears no hold here")
+            )
+    if allowed or (rule.listed and config.approver_logins is None):
+        return findings
+    names = (
+        f"hold.approver {hold.approver} is not"
+        if len(hold.listed_approvers) == 1
+        else f"no login in hold.approver and hold.approvers ({', '.join(hold.listed_approvers)}) is"
+    )
+    where = "in approver_logins" if config.approver_logins is not None else "a trusted_logins key"
+    if any(rule.may_approve_or_trusted(login, config.trusted_logins) for login in hold.listed_approvers):
+        # Trusted, but its login also carries a bot.
+        findings.append(Finding("error", "no listed login may clear a hold here; name one in approver_logins"))
+    else:
+        findings.append(Finding("error", f"{names} {where}"))
     return findings
 
 
@@ -648,7 +768,7 @@ def _trust_sections(data: dict) -> dict[str, object]:
         or not isinstance(projects, list)
     ):
         return {"unknown_schema": _typed(data)}
-    values = {key: _typed(data[key]) for key in TRUST_KEYS if key in data}
+    values = {key: _typed(data[key]) for key in (*TRUST_KEYS, TEMPLATE_KEY) if key in data}
     entries = []
     for project in projects:
         if not _known_mapping(project, _PROJECT_KEYS):
@@ -681,8 +801,9 @@ def load_orch_yml(
     *,
     allow_placeholders: bool = False,
     overlay: bool = True,
+    allow_template: bool = False,
 ) -> tuple[OrchConfig | None, list[Finding]]:
-    data, findings = _read(path, overlay=overlay)
+    data, findings = _read(path, overlay=overlay, allow_template=allow_template)
     if data is None:
         return None, findings
     return _validate(data, allow_placeholders=allow_placeholders)
@@ -714,7 +835,7 @@ class ProjectPins:
         return self._refused
 
 
-def _read(path: Path, *, overlay: bool = True) -> tuple[dict | None, list[Finding]]:
+def _read(path: Path, *, overlay: bool = True, allow_template: bool = False) -> tuple[dict | None, list[Finding]]:
     if not path.is_file():
         return None, [Finding("error", "file not found")]
     text = path.read_text(encoding="utf-8")
@@ -725,6 +846,9 @@ def _read(path: Path, *, overlay: bool = True) -> tuple[dict | None, list[Findin
         return None, [Finding("error", f"invalid YAML: {text or 'invalid YAML'}")]
     if not isinstance(data, dict):
         return None, [Finding("error", "orch.yml must be a mapping")]
+    findings = template_findings(path, data, allowed=allow_template)
+    if findings:
+        return None, findings
     if overlay:
         data, findings = apply_overlay(path, data)
         if data is None:
@@ -742,6 +866,7 @@ def _validate(
         if key not in _TOP_KEYS:
             findings.append(Finding("error", f"unknown field {str(key)!r}"))
 
+    data = _without_placeholder_logins(data, allow_placeholders, findings)
     poll_seconds = _poll_seconds(data, findings)
     job_timeout = _timeout(data.get("job_timeout", None), "job_timeout", "job_timeout" in data, findings)
     projects = _projects(
@@ -781,6 +906,10 @@ def _validate(
     github_app = _github_app(data, findings)
     poller_reads_app = _poller_reads_app(data, github_app, findings)
     qa = _qa(data, findings)
+    cap = _finish_line_cap(data, "", findings)
+    if cap is not None and projects is not None:
+        projects = tuple(replace(project, local_finish_line_cap=cap) for project in projects)
+    factory_owner = _factory_owner(data, projects, findings)
     if github_app is not None and github_app.enabled:
         _app_switch(github_app, approver_logins, trusted_logins, projects, findings)
     if (
@@ -834,6 +963,7 @@ def _validate(
             security_scan_key_env=security_scan_key_env,
             change_classifier=change_classifier,
             change_classifier_key_env=change_classifier_key_env,
+            factory_owner=factory_owner,
         ),
         findings,
     )
@@ -921,6 +1051,12 @@ def _projects(
             findings.append(Finding("error", f"projects[{index}].repo must be owner/name"))
             ok = False
             continue
+        if "REPLACE_WITH_" in repo:
+            if not allow_placeholders:
+                findings.append(Finding("error", f"projects[{index}].repo must be a real repo"))
+                ok = False
+                continue
+            findings.append(Finding("warning", f"accepted placeholder projects[{index}].repo"))
         identity = repo.lower()
         if identity in seen:
             findings.append(Finding("error", f"duplicate project {repo!r}"))
@@ -1084,6 +1220,18 @@ def _projects(
             )
             ok = False
             continue
+        shared_repo = item.get("shared_repo", False)
+        if not isinstance(shared_repo, bool):
+            findings.append(
+                Finding("error", f"projects[{index}].shared_repo must be true or false")
+            )
+            ok = False
+            continue
+        problems = len(findings)
+        cap = _finish_line_cap(item, f"projects[{index}].", findings)
+        if len(findings) > problems:
+            ok = False
+            continue
         qa_storage = None
         if "qa_storage" in item:
             qa_storage = _qa_storage(item["qa_storage"], f"projects[{index}].qa_storage", findings)
@@ -1123,17 +1271,34 @@ def _projects(
                 grok_webhook=grok_webhook,
                 qa_storage=qa_storage,
                 devices=devices,
+                shared_repo=shared_repo,
+                local_finish_line_cap=cap,
             )
         )
     if not ok:
         return None
+    shared = {project.repo.lower() for project in projects if project.shared_repo}
     for index, project in enumerate(projects):
+        if (missing := _missing_assignees(project)) is not None:
+            findings.append(
+                Finding("error", f"projects[{index}] has shared_repo: true; set {missing}")
+            )
+            ok = False
         inbox = project.driver_inbox
         if inbox is not None and inbox.repo.lower() not in seen:
             findings.append(
                 Finding(
                     "error",
                     f"projects[{index}].driver_inbox repo {inbox.repo} is not a configured project",
+                )
+            )
+            ok = False
+        if inbox is not None and (project.shared_repo or inbox.repo.lower() in shared):
+            findings.append(
+                Finding(
+                    "error",
+                    f"projects[{index}].driver_inbox cannot be used with shared_repo: true;"
+                    " every Factory of that repo would write to the same issue",
                 )
             )
             ok = False
@@ -1144,6 +1309,18 @@ def _projects(
     if not ok:
         return None
     return tuple(projects)
+
+
+def _missing_assignees(project: Project) -> str | None:
+    """The assignee setting a shared repo still needs, or None."""
+    if not project.shared_repo:
+        return None
+    if project.linear_project_ids:
+        unmapped = sorted(item for item in project.linear_project_ids if not project.linear_takers(item))
+        return f"intake.linear_assignees for {', '.join(unmapped)}" if unmapped else None
+    if not project.github_takers:
+        return "intake.github_assignees"
+    return None
 
 
 def _linear_project_ids(
@@ -1337,6 +1514,27 @@ def _intake(
             ok = False
         else:
             assignees = parsed
+    github_assignees: frozenset[str] = frozenset()
+    if "github_assignees" in value:
+        raw = value["github_assignees"]
+        if linear:
+            findings.append(
+                Finding(
+                    "error",
+                    f"{where}.github_assignees is for GitHub projects; a Linear project names linear_assignees",
+                )
+            )
+            ok = False
+        elif not isinstance(raw, list) or not raw or not all(
+            isinstance(entry, str) and _USER_LOGIN.fullmatch(entry) and not entry.startswith("REPLACE_WITH_")
+            for entry in raw
+        ):
+            findings.append(
+                Finding("error", f"{where}.github_assignees must be a non-empty list of GitHub logins")
+            )
+            ok = False
+        else:
+            github_assignees = frozenset(entry.lower() for entry in raw)
     base_branches: Mapping[str, str] = MappingProxyType({})
     if "base_branches" in value:
         branches = _base_branches(value["base_branches"], where, linear_project_ids, findings)
@@ -1357,6 +1555,7 @@ def _intake(
         critical_path_order=critical_path,
         capacity_share=None if share is None else float(share),
         linear_assignees=assignees,
+        github_assignees=github_assignees,
         base_branches=base_branches,
     )
 
@@ -1620,9 +1819,44 @@ def _job_states(data: dict, findings: list[Finding]) -> JobStateConfig | None:
     )
 
 
+def _finish_line_cap(data: dict, prefix: str, findings: list[Finding]) -> str | None:
+    """local_finish_line_cap at the top level or on a project. Either one caps the project."""
+    if "local_finish_line_cap" not in data:
+        return None
+    if data["local_finish_line_cap"] != READY_FOR_REVIEW:
+        findings.append(Finding("error", f"{prefix}local_finish_line_cap must be {READY_FOR_REVIEW}"))
+        return None
+    return READY_FOR_REVIEW
+
+
+def _factory_owner(
+    data: dict, projects: tuple[Project, ...] | None, findings: list[Finding]
+) -> str | None:
+    """The slug that marks this Factory's tickets and PRs in a shared repo."""
+    value = data.get("factory_owner")
+    if "factory_owner" in data and (
+        not isinstance(value, str) or OWNER_SLUG.fullmatch(value) is None or value == NO_OWNER
+    ):
+        findings.append(
+            Finding(
+                "error",
+                "factory_owner must be 1 to 31 lowercase letters, digits or dashes,"
+                f" and not {NO_OWNER!r}",
+            )
+        )
+        return None
+    if value is None:
+        for project in projects or ():
+            if project.shared_repo:
+                findings.append(
+                    Finding("error", f"{project.repo} has shared_repo: true; set factory_owner")
+                )
+    return value
+
+
 def _approver_logins(data: dict, findings: list[Finding]) -> frozenset[str] | None:
-    """GitHub user logins whose capped-ticket go or hold ok counts once the
-    app switch is on. An app's [bot] login can never approve."""
+    """GitHub user logins whose approvals count: once set, nobody else's do.
+    An app's [bot] login can never approve."""
     if "approver_logins" not in data:
         return None
     value = data["approver_logins"]
@@ -1992,6 +2226,29 @@ def _claude(data: dict, findings: list[Finding]) -> ClaudeDriverConfig | None:
     if url_name is None or token_name is None:
         return None
     return ClaudeDriverConfig(url_name, token_name)
+
+
+def _without_placeholder_logins(
+    data: dict, allow_placeholders: bool, findings: list[Finding]
+) -> dict:
+    """`data` without the logins a starter file leaves to fill in. They are
+    an error unless placeholders are allowed: GitHub could give such a name to
+    someone, who would then be trusted here."""
+    data = dict(data)
+    for key in ("trusted_logins", "approver_logins"):
+        value = data.get(key)
+        if not isinstance(value, (dict, list)):
+            continue
+        kept = [item for item in value if not (isinstance(item, str) and item.startswith("REPLACE_WITH_"))]
+        if len(kept) == len(value):
+            continue
+        findings.append(Finding("warning", f"accepted placeholder in {key}") if allow_placeholders
+                        else Finding("error", f"{key} still has a REPLACE_WITH_ value"))
+        if not kept:
+            del data[key]
+        else:
+            data[key] = {item: value[item] for item in kept} if isinstance(value, dict) else kept
+    return data
 
 
 def _trusted_logins(

@@ -32,11 +32,11 @@ jobs:
           set -euo pipefail
           mapfile -t selected < <(python3 scripts/select_tests.py --base "$BASE_SHA" --head "$HEAD_SHA")
           if [[ "${selected[0]:-}" == "ALL" ]]; then
-            shard_count=8
+            shard_count=12
             echo "Diff-aware selector promoted to sharded full non-browser suite (${shard_count} shards)"
             echo "mode=all" >> "$GITHUB_OUTPUT"
             echo "shard_count=${shard_count}" >> "$GITHUB_OUTPUT"
-            echo "shards=[1,2,3,4,5,6,7,8]" >> "$GITHUB_OUTPUT"
+            echo "shards=[1,2,3,4,5,6,7,8,9,10,11,12]" >> "$GITHUB_OUTPUT"
             echo "run_serial=true" >> "$GITHUB_OUTPUT"
           else
             run_serial=false
@@ -45,7 +45,7 @@ jobs:
               run_serial=true
               overhead=75
             fi
-            shard_count=$(printf '%s\n' "${selected[@]}" | python3 scripts/shard_files.py --plan-shards --files-from - --allow-split --shard1-overhead "$overhead" --target-seconds 150 --max-shards 8)
+            shard_count=$(printf '%s\n' "${selected[@]}" | python3 scripts/shard_files.py --plan-shards --files-from - --allow-split --shard1-overhead "$overhead" --target-seconds 150 --max-shards 12)
             shards=$(python3 -c 'import json, sys; print(json.dumps(list(range(1, int(sys.argv[1]) + 1))))' "$shard_count")
             echo "Diff-aware selector picked ${#selected[@]} test files (${shard_count} shard(s), serial=${run_serial})"
             echo "mode=diff" >> "$GITHUB_OUTPUT"
@@ -181,6 +181,7 @@ jobs:
           fi
           printf '%s\n' "${shard_args[@]}" | grep '^--file-shard=' > "$RUNNER_TEMP/file-shards-${SHARD}.txt" || true
           echo "Running ${CI_MODE} shard ${SHARD}/${SHARD_COUNT}: ${#shard_args[@]} pytest args (shard1_overhead=${overhead}s)"
+          python scripts/prime_test_bytecode.py "${shard_args[@]}"
           pytest -n 4 --dist worksteal --junitxml="$RUNNER_TEMP/junit-${SHARD}.xml" -m "not serial and not browser" "${shard_args[@]}"
       - name: Emit per-file timing summary
         if: always() && needs.plan.outputs.mode == 'all'

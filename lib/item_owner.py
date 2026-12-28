@@ -729,7 +729,7 @@ def _apply_pass_tx(
             "SELECT workflow_state FROM ticket_state WHERE lower(repo) = ? AND ticket_id = ?",
             (canonical_repo.lower(), request.ticket_id),
         ).fetchone()
-        if state_row is not None:
+        if state_row is not None and state_row["workflow_state"] is not None:
             state = str(state_row["workflow_state"])
     from lib.redact import redact
 

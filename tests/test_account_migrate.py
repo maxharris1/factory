@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from lib import account_migrate
+import pytest
+
+from lib import account_migrate, cli
+from lib.config_overlay import overlay_path
 from lib.machines_yml import load_machines_yml
 
 
@@ -57,3 +60,27 @@ def test_plan_migrate_defaults_creates_explicit_accounts_and_valid_yaml(tmp_path
     # Re-running avoids colliding with existing *-primary IDs.
     plan2 = account_migrate.plan_migrate_defaults(cfg2, plan.updated_text)
     assert [a.id for a in plan2.added] == ["claude-primary-2", "cursor-primary-2"]
+
+
+def test_migrate_defaults_writes_the_overlay_and_never_the_base_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], local_overlay
+) -> None:
+    base = tmp_path / "machines.yml"
+    base.write_text(LEGACY_MACHINES, encoding="utf-8")
+    local = overlay_path(base)
+    local.write_text("# mine\n", encoding="utf-8")
+    argv = ["accounts", "migrate-defaults", "--machines", str(base)]
+
+    assert cli.main(argv) == 0
+    assert "pass --apply to write machines.local.yml" in capsys.readouterr().out
+    assert local.read_text(encoding="utf-8") == "# mine\n"
+
+    assert cli.main([*argv, "--apply"]) == 0
+    assert base.read_text(encoding="utf-8") == LEGACY_MACHINES
+    assert local.read_text(encoding="utf-8").startswith("# mine\naccounts:\n")
+    config, _ = load_machines_yml(base)
+    assert config.account("claude-primary") and config.account("cursor-primary")
+
+    monkeypatch.setenv("ORCH_NO_LOCAL_OVERLAY", "1")
+    assert cli.main([*argv, "--apply"]) == 2
+    assert "nothing reads machines.local.yml" in capsys.readouterr().err

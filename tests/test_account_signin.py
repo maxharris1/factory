@@ -55,6 +55,7 @@ def _hostile(*lines: str) -> bytes:
                         "https://user@claude.com/cai/oauth/authorize", "https://user@claude.ai/oauth/authorize",
                         "https://claude.com:8443/cai/oauth/authorize", "https://claude.ai:8443/oauth/authorize",
                         f"{CLAUDE_URL}#{EMAIL}", f"{CLAUDE_URL}&hint={EMAIL}"), None),
+    ("claude", _hostile(CLAUDE_AI_URL[:-12], f"{CLAUDE_AI_URL}&next=x", f"{CLAUDE_AI_URL}#x"), None),
     ("codex", _hostile(f"{CODEX_URL}?next={FOREIGN}", f"{CODEX_URL}/x", "ABCD-EFGH"), None),
     ("claude", b"\xff\xfe" + _hostile(CLAUDE_URL), Prompt(CLAUDE_URL, None)),
     ("claude", b"", None),

@@ -17,6 +17,8 @@ from lib.settings_apply import Applier, LocalSpool, run_pass
 from tests.test_account_doctor import SIGNED_OUT_CLAUDE, World
 from tests.test_settings_apply import NOW, OWNER, Runner
 
+pytestmark = pytest.mark.usefixtures("local_overlay")
+
 ROOT = Path(__file__).resolve().parent.parent
 PREPARE = "accounts prepare --device pc --account claude-c --machines /dev/stdin"
 

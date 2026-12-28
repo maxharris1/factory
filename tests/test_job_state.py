@@ -463,9 +463,9 @@ def test_release_claimed_minutes_comes_from_orch_yml(tmp_path: Path) -> None:
 
 
 def test_a_dead_box_job_takes_the_failure_path_into_t6(tmp_path: Path) -> None:
-    poller = Poller(tmp_path)
+    poller = Poller(tmp_path, pc=False)
     job_id = poller.review()
-    poller.claim()
+    assert poller.claim().device == "box"
     poller.live.update({11, 22})
     poller.pool.attach_runner(job_id, owner="codex", pid=11, start="r", alive=lambda *_: False)
     poller.pool.attach_worker(job_id, owner="codex", pid=22, start="w")

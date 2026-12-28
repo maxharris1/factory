@@ -21,11 +21,14 @@ from lib.cli import main as cli_main
 from lib.handoff_check import expected_for, gh_reader, problems
 from lib.queue import (
     MAX_INVALID_HANDOFFS,
+    LOCAL_GATE_UNAVAILABLE,
     PRE_READY_FAILED,
     PRE_READY_PASSED,
+    PRE_READY_UNAVAILABLE,
     SUBMITTED_INVALID,
     JobRequest,
     SQLiteJobQueue,
+    passed_detail,
 )
 from lib.job_token import PROOF_ENV
 from lib.handoff import format_header
@@ -305,6 +308,25 @@ def test_a_ready_with_a_short_head_of_the_pr_completes(tmp_path: Path, store: Pa
     assert done(db, job, "1008") == 0
 
 
+@pytest.mark.parametrize("outcome", [None, "rejected-approve-author", "rejected-unregistered-verdict", "queued-external"])
+def test_a_review_cannot_finish_with_a_verdict_already_turned_down(
+    tmp_path: Path, store: Path, capsys, outcome: str | None
+) -> None:
+    db, queue, job = running_job(tmp_path, action="review", recipient="codex")
+    serve_handoff(store, job, "1009", verdict="APPROVE")
+    with queue.connect() as connection:
+        connection.execute(
+            "CREATE TABLE handled_comments (repo TEXT, ticket_id TEXT, comment_id TEXT, outcome TEXT)"
+        )
+        if outcome is not None:
+            connection.execute("INSERT INTO handled_comments VALUES (?, '42', '1009', ?)", (REPO, outcome))
+
+    turned_down = (outcome or "").startswith("rejected-")
+    assert done(db, job, "1009", "codex-bot") == int(turned_down)
+    assert row(db, job.id)["state"] == ("running" if turned_down else "done")
+    assert ("post a new verdict for this review" in capsys.readouterr().err) is turned_down
+
+
 def test_a_verdict_on_another_head_fails(tmp_path: Path, store: Path, capsys) -> None:
     db, _, job = running_job(tmp_path, action="review", recipient="codex")
     serve_handoff(store, job, "1009", head=OTHER_HEAD)
@@ -550,7 +572,9 @@ def test_a_ready_whose_pre_ready_passes_completes(
     head = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=work, capture_output=True, text=True, check=True
     ).stdout.strip()
-    assert pre_ready_events(db, job.id, PRE_READY_PASSED) == [f"handoff 1101: at {head}"]
+    assert pre_ready_events(db, job.id, PRE_READY_PASSED) == [
+        passed_detail("1101", head, f"touch {tmp_path / 'base-command-ran'}")
+    ]
     assert (tmp_path / "base-command-ran").exists()
     assert not (tmp_path / "head-command-ran").exists()
 
@@ -566,7 +590,7 @@ def test_a_pre_ready_timeout_is_refused(
     assert row(db, job.id)["state"] == "running"
 
 
-def test_a_ready_head_the_worktree_lacks_runs_nothing(
+def test_a_ready_head_the_worktree_lacks_waits_and_runs_nothing(
     tmp_path: Path, store: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
     db, job, orch, work = pre_ready_setup(
@@ -574,9 +598,11 @@ def test_a_ready_head_the_worktree_lacks_runs_nothing(
     )
     serve_handoff(store, job, "1101", pr_head="b" * 40)
 
-    assert done_with(db, job, orch) == 1
+    assert done_with(db, job, orch) == 0
 
-    assert "pre_ready failed: not at head" in capsys.readouterr().err
+    assert "pre_ready unavailable 1101: checkout not at head" in capsys.readouterr().err
+    assert row(db, job.id)["state"] == "done"
+    assert pre_ready_events(db, job.id, PRE_READY_PASSED) == []
     assert not (tmp_path / "base-command-ran").exists()
 
 
@@ -591,7 +617,7 @@ def test_pre_ready_sees_the_committed_head_not_uncommitted_edits(
     assert row(db, job.id)["state"] == "done"
 
 
-def test_an_unreadable_base_factory_md_exits_without_recording(
+def test_an_unreadable_base_factory_md_leaves_the_ready_waiting(
     tmp_path: Path, store: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db, job, orch, _ = pre_ready_setup(tmp_path, store, monkeypatch, "true")
@@ -599,9 +625,12 @@ def test_an_unreadable_base_factory_md_exits_without_recording(
     del answers["repos/owner/repo/contents/factory.md?ref=main"]
     store.write_text(json.dumps(answers), encoding="utf-8")
 
-    assert done_with(db, job, orch) == 1
+    assert done_with(db, job, orch) == 0
 
-    assert row(db, job.id)["state"] == "running"
+    assert row(db, job.id)["state"] == "done"
+    for event in (PRE_READY_UNAVAILABLE, LOCAL_GATE_UNAVAILABLE):
+        [detail] = pre_ready_events(db, job.id, event)
+        assert ": ContextUnavailable: " in detail
     assert pre_ready_events(db, job.id) == []
 
 

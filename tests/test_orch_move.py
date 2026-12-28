@@ -49,6 +49,9 @@ class Host:
         deploy.mkdir(parents=True)
         shutil.copy(SCRIPT, deploy)
         shutil.copy(ROOT / "deploy" / "run-poller.sh", deploy)
+        (self.checkout / "lib").mkdir()
+        for module in ("__init__.py", "checkout_sha.py", "config_home.py", "types.py"):
+            shutil.copy(ROOT / "lib" / module, self.checkout / "lib")
         for name_ in ("poller-service.sh", "waiter-service.sh", "self-heal.sh"):
             _executable(deploy / name_, FAKE_SERVICE)
         _executable(self.home / ".local/share/factory/linear-webhook-service.sh", FAKE_SERVICE)
@@ -229,6 +232,18 @@ def test_export_waits_for_the_drain_then_retires_before_it_stops_anything(
     assert manifest["retired"] == box.retired.read_text(encoding="utf-8").strip()
     assert (export / "machines.box.yml").read_text(encoding="utf-8") == "# machines of box\n"
     assert not (export / "probe.db").exists()
+
+
+def test_export_takes_the_machines_yml_this_host_reads_once_it_moved(tmp_path: Path) -> None:
+    box = Host(tmp_path, "box")
+    _seed(tmp_path, box.db)
+    (box.config / "machines.yml").write_text("# own machines of box\n", encoding="utf-8")
+    export = tmp_path / "export"
+
+    moved = box.move("export", "--to", "pc", "--dir", str(export))
+
+    assert moved.returncode == 0, moved.stderr
+    assert (export / "machines.box.yml").read_text(encoding="utf-8") == "# own machines of box\n"
 
 
 def test_export_that_never_drains_gives_up_and_leaves_the_host_running(

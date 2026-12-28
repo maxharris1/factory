@@ -296,10 +296,21 @@ class Chrome:
         raise SetupError("journey_failed", what, f"Timed out waiting for {what}")
 
     def click(self, element: str, what: str) -> None:
-        x, y = self.wait(f"""(() => {{ const e = {element}; if (!e) return null;
+        # A page that still loads can move the element after it is measured, and the press then hits its neighbour.
+        spot = f"""(() => {{ const e = {element}; if (!e) return null;
             e.scrollIntoView({{block: 'center'}}); const r = e.getBoundingClientRect();
-            return r.width && r.height ? [r.x + r.width / 2, r.y + r.height / 2] : null; }})()""", what)
-        for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+            const at = [r.x + r.width / 2, r.y + r.height / 2];
+            return r.width && r.height && e.contains(document.elementFromPoint(...at)) ? at : null; }})()"""
+        deadline = time.monotonic() + self.timeout
+        while True:
+            x, y = self.wait(spot, what)
+            self.send("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y)
+            with suppress(RuntimeError):
+                if self.evaluate(spot) == [x, y]:
+                    break
+            if time.monotonic() > deadline:
+                raise SetupError("journey_failed", what, f"{what} never stopped moving")
+        for kind in ("mousePressed", "mouseReleased"):
             self.send("Input.dispatchMouseEvent", type=kind, x=x, y=y, button="left", clickCount=1)
 
     def screenshot(self) -> bytes:

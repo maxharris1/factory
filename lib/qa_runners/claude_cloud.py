@@ -63,7 +63,7 @@ from pathlib import Path
 from types import MappingProxyType
 from urllib.parse import unquote
 
-from lib import qa_capabilities
+from lib import config_home, qa_capabilities
 from lib.factory_md import QaConfig
 from lib.harness_env import account_environ
 from lib.machines_yml import MachinesConfig, is_placeholder, load_machines_yml
@@ -135,7 +135,6 @@ LAUNCH_TIMEOUT_ENV = "ORCH_QA_CLAUDE_TIMEOUT_SECONDS"
 STOP_TIMEOUT_ENV = "ORCH_QA_CLAUDE_STOP_TIMEOUT_SECONDS"
 REPO_URL_TEMPLATE_ENV = "ORCH_QA_REPO_URL_TEMPLATE"
 POOL_OBSERVATION_ENV = "ORCH_QA_CLAUDE_POOL_OBSERVATION"
-_CHECKOUT_MACHINES = Path(__file__).resolve().parents[2] / "machines.yml"
 _MAX_REFUSAL_BYTES = 512
 
 DEFAULT_WORK_ROOT = Path("/tmp") / "factory-qa-claude"
@@ -1081,6 +1080,15 @@ def _first_account(reply: Mapping[str, object], account_count: int) -> bool:
     return reply.get("first_account", account_count == 1) is True
 
 
+def _missing_base(prefix: str, stdout: str, stderr: str, base_ref: str) -> LaunchFailed | None:
+    """The tagged failure when git's output says the base branch is not on the remote."""
+    combined = "\n".join(part for part in (stderr, stdout) if part)
+    if not _is_missing_remote_ref(combined, f"refs/heads/{base_ref}"):
+        return None
+    missing = LaunchFailed(f"{prefix}: {_sanitize_error_text(combined)}")
+    return _project_setup(_attributed(missing, LaunchFailureClass.CHECKOUT), ProjectSetupFailure.BASE_MISSING)
+
+
 def _helper_git_error(label: str, reply: Mapping[str, object]) -> Exception:
     return _git_failure(
         f"git {_reply_text(reply, 'subcommand')} failed on {label}",
@@ -1211,6 +1219,16 @@ class _RemoteHelper:
             return proc, reply
         failure = _HELPER_FAILURES.get(kind, _helper_refused) if isinstance(kind, str) else _helper_refused
         with keeping_uncertain(sent_before and kind not in _AFTER_PRIOR_CHECK):
+            if (
+                kind == "git_error"
+                and isinstance(request, LaunchRequest)
+                and _reply_text(reply, "subcommand") == "fetch"
+                and (missing := _missing_base(
+                    f"git fetch failed on {self.target.label}",
+                    _reply_text(reply, "stdout"), _reply_text(reply, "stderr"), request.base_ref,
+                )) is not None
+            ):
+                raise missing
             raise failure(self.target.label, reply)
 
 
@@ -1518,13 +1536,12 @@ class ClaudeCloudRunner:
                 branch_ref = f"refs/heads/{lane.base_ref}"
                 branch_proc = self._git("fetch", "origin", f"+{branch_ref}:{temp_ref}", cwd=repo_cache)
                 if branch_proc.returncode != 0:
-                    combined = "\n".join(part for part in (branch_proc.stderr, branch_proc.stdout) if part)
-                    if not _is_missing_remote_ref(combined, branch_ref):
-                        self._raise_git_failure("fetch", branch_proc)
-                    missing = LaunchFailed(f"git fetch failed: {_sanitize_error_text(combined)}")
-                    raise _project_setup(
-                        _attributed(missing, LaunchFailureClass.CHECKOUT), ProjectSetupFailure.BASE_MISSING
+                    missing = _missing_base(
+                        "git fetch failed", branch_proc.stdout or "", branch_proc.stderr or "", lane.base_ref
                     )
+                    if missing is None:
+                        self._raise_git_failure("fetch", branch_proc)
+                    raise missing
                 is_branch = True
             try:
                 for ref, sha in zip(commit_refs, lane.commits):
@@ -2102,7 +2119,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     for option in ("--lane", "--repo", "--base", "--environment"):
         command.add_argument(option, required=True)
-    command.add_argument("--machines", type=Path, default=_CHECKOUT_MACHINES)
+    command.add_argument("--machines", type=Path, default=config_home.machines_yml())
     args = parser.parse_args(argv)
     account = None
     try:

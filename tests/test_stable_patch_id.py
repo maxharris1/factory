@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
@@ -6,7 +7,8 @@ from pathlib import Path
 import pytest
 
 from lib.dispatcher import CIResult, TrackedTicket
-from lib.github_actions import GhResult, GitHubAdapterError, GitHubReviewActions
+from lib.github_actions import GhResult, GitHubAdapterError, GitHubReviewActions, run_gh
+from lib.update_check import head_diff
 from tests.test_dispatcher import (
     VERDICT,
     FakeReviewActions,
@@ -91,7 +93,7 @@ def local_patch_id(repo: Path, head: str) -> str:
     base = git(repo, "merge-base", "main", head)
     diff = git(repo, "diff", base, head) + "\n"
     out = subprocess.run(
-        ["git", "patch-id", "--stable"],
+        ["git", "patch-id", "--verbatim"],
         input=diff,
         capture_output=True,
         text=True,
@@ -205,6 +207,84 @@ def test_a_changed_or_unreadable_patch_re_reviews(tmp_path: Path, heads, gh: dic
     assert review is not None
     assert review.request.action == "review"
     assert review.request.head == heads["different"]
+
+
+GUARDED = "def close(user):\n    if user.admin:\n        log(user)\n        wipe(user)\n"
+DEDENTED = GUARDED.replace("        wipe(user)", "    wipe(user)")
+
+
+def test_an_indentation_change_after_the_approve_re_reviews(tmp_path: Path, heads) -> None:
+    repo = heads["repo"]
+    git(repo, "checkout", "-q", "-b", "guarded", "main")
+    approved = commit(repo, "guard.py", GUARDED, "guard")
+    moved = commit(repo, "guard.py", DEDENTED, "reindent")
+    git(repo, "checkout", "-q", "main")
+    actions = AdapterPatchIds(RepoGh(repo))
+
+    review = approve_then_move(tmp_path, actions, approved, moved)
+
+    assert actions.merges == []
+    assert review is not None
+    assert (review.request.action, review.request.head) == ("review", moved)
+
+
+class FakeGhBinary:
+    """A gh on PATH that prints the head's diff, so run_gh reads its real bytes."""
+
+    def __init__(self, repo: Path, where: Path, monkeypatch: pytest.MonkeyPatch):
+        self.gh = where / "gh"
+        self.repo = repo
+        where.mkdir()
+        monkeypatch.setenv("PATH", f"{where}:{os.environ['PATH']}")
+
+    def patch_id(self, content: bytes, branch: str) -> str:
+        git(self.repo, "checkout", "-q", "-b", branch, "main")
+        (self.repo / "page.txt").write_bytes(content)
+        git(self.repo, "add", "page.txt")
+        git(self.repo, "commit", "-qm", branch)
+        head = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-q", "main")
+        self.gh.write_text(
+            "#!/bin/sh\ncase \"$*\" in\n"
+            f"*/compare/*) exec git -C '{self.repo}' diff main...{head} ;;\n"
+            "*) echo '{\"base\": {\"ref\": \"main\"}}' ;;\nesac\n"
+        )
+        self.gh.chmod(0o755)
+        return GitHubReviewActions(run_gh).stable_patch_id(pr(), head)
+
+
+def test_a_change_of_line_endings_changes_the_patch_id(
+    tmp_path: Path, heads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gh = FakeGhBinary(heads["repo"], tmp_path / "bin", monkeypatch)
+
+    assert gh.patch_id(b"one\ntwo\n", "lf") != gh.patch_id(b"one\r\ntwo\r\n", "crlf")
+    assert gh.patch_id(b"one\ntwo\n", "lf-again") == gh.patch_id(b"one\ntwo\n", "lf-twice")
+
+
+def test_a_diff_that_is_not_utf_8_has_no_patch_id(
+    tmp_path: Path, heads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gh = FakeGhBinary(heads["repo"], tmp_path / "bin", monkeypatch)
+
+    with pytest.raises(GitHubAdapterError, match="not UTF-8"):
+        gh.patch_id(b"caf\xe9\n", "latin-1")
+
+
+def test_a_clone_patch_id_counts_whitespace(heads) -> None:
+    repo = heads["repo"]
+    git(repo, "checkout", "-q", "-b", "guarded", "main")
+    approved = commit(repo, "guard.py", GUARDED, "guard")
+    moved = commit(repo, "guard.py", DEDENTED, "reindent")
+
+    assert (
+        head_diff(repo / ".git", None, approved, "main").patch_id
+        != head_diff(repo / ".git", None, moved, "main").patch_id
+    )
+    assert (
+        head_diff(repo / ".git", None, heads["original"], "main").patch_id
+        == head_diff(repo / ".git", None, heads["rebased"], "main").patch_id
+    )
 
 
 def test_a_stacked_child_compare_covers_only_its_own_files(tmp_path: Path) -> None:

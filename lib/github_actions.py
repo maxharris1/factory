@@ -15,16 +15,21 @@ clone and no cache.
   so a ship's merge preflight gets the same one re-drive.
   True only when merged and head.sha is head.
 - branch_tip: GET git/ref/heads/<branch>. The full lowercase SHA, or raise.
+- base_moved: GET compare/<base>...<head>, uncached. One response holds both
+  the base branch's tip and the merge base, so the two cannot disagree.
 - fast_forward: PATCH git/refs/heads/<branch> with sha=<head> and
   force=false. GitHub's 422 "not a fast forward" raises
   NotFastForwardError. It never sends force=true, merges or squashes.
 - merge: first the handoff's mark-ready (GET pulls/<n>, and only for a
   draft the GraphQL markPullRequestReadyForReview; issue #83: GitHub
-  refuses to merge a draft with HTTP 405), then GET pulls/<n>/commits and
-  PUT pulls/<n>/merge with merge_method=squash, sha=<head> and a
-  commit_message of the PR's commit messages without any [skip ci]-style
-  directive or skip-checks trailer, so the push to the base branch starts
-  its workflows (#3709). sha=<head> is the API form of --squash
+  refuses to merge a draft with HTTP 405; a PR that became a draft since
+  the ticket was read is refused, retryable), then GET pulls/<n>/commits and
+  PUT pulls/<n>/merge with merge_method=squash, sha=<head>, a commit_title
+  of the PR's title and number, and a commit_message of its commit messages.
+  Neither holds a [skip ci]-style directive or skip-checks trailer, so the
+  push to the base branch starts its workflows (#3709), nor control or
+  invisible characters. Text matching a lib.secret_scan pattern is
+  replaced. sha=<head> is the API form of --squash
   --match-head-commit. GitHub's 409 head mismatch raises
   HeadMismatchError. A failure that may pass on a later try (405 not
   mergeable, a 5xx, a timeout, or a mark-ready that did not land) is
@@ -46,10 +51,11 @@ clone and no cache.
   before any write.
 - stable_patch_id: GET pulls/<n> for base.ref, then compare/<base>...<head>
   as a diff (the three-dot form diffs head against its merge base, so it
-  is the PR's own diff), piped to `git patch-id --stable`. It raises, so
+  is the PR's own diff), piped to `git patch-id --verbatim`. It raises, so
   T4 queues a re-review, on any gh error, an empty diff, a diff naming a
   binary file (GitHub's diff omits binary content, so two heads differing
-  only there would match), or a git failure or timeout.
+  only there would match), a diff that is not UTF-8 (decoding replaced the
+  bytes), or a git failure or timeout.
 - file_repo_issue and comment_once (issue #259): GET issues?state=all&since=
   (the row's time less an hour, for clock skew) or the PR's comments, and
   return the earlier write when a body carries the marker line; only then
@@ -71,22 +77,30 @@ import re
 import signal
 import subprocess
 import threading
-from collections.abc import Callable, Mapping, Sequence
+import unicodedata
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from itertools import compress
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import quote
 
+from lib import watchdog
 from lib.dispatch.helpers import _base_mismatch
 from lib.dispatch.types import (
+    ACTIONS_READ_MISSING,
     CHECK_FAILED,
+    NEEDS_APPROVAL,
+    NEEDS_NAMING,
+    NEEDS_RERUN,
     BaseCheck,
     Cause,
     CheckRow,
     CIJobStatus,
     DispatchOutcome,
+    DraftEvent,
+    ForeignTicketError,
     HttpAdapterError,
     PoolRunner,
     PullReview,
@@ -115,11 +129,14 @@ from lib.followups import (
     OpenTicketRef,
     has_auto_close_body_marker,
     has_marker,
+    is_followup_title,
 )
 from lib.handoff import STATES
 from lib.hold import LabelEvent
-from lib.pr_title import TITLE_LIMIT
+from lib.outbound import mask_fields
+from lib.pr_title import SOURCE, TITLE_LIMIT
 from lib.schema import AUT0_REPO
+from lib.secret_scan import PATTERNS as SECRET_PATTERNS
 
 TOKEN_VARIABLES = (
     "GH_TOKEN",
@@ -134,6 +151,11 @@ PULL_FILES_LIMIT = 3000
 GH_DRAIN_SECONDS = 2.0
 ANNOTATION_MEMO = 1024
 BASE_RUN_PAGES = 3
+BASE_READ_MEMO = 64
+# At four bytes a character this and SQUASH_CREDITS trailers still fit in one
+# exec argument, 128 KiB on Linux.
+SQUASH_MESSAGE_LIMIT = 25_000
+SQUASH_CREDITS = 20
 
 _OWNER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 _REPO_NAME = re.compile(r"[A-Za-z0-9._-]{1,100}")
@@ -142,14 +164,15 @@ _NOT_A_BRANCH = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//|/\.|\.lock(/|$
 _NUMBER = re.compile(r"[1-9][0-9]{0,9}")
 _SHA = re.compile(r"[0-9a-f]{40}")
 _BINARY_DIFF = re.compile(r"^(?:Binary files |GIT binary patch)", re.MULTILINE)
-_LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?")
+_LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:\[bot\])?")
 _APPROVER = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*")
 _STATE_LABEL = re.compile(r"orch:state/[a-z][a-z-]*")
 _ISO_8601 = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
     r"(?:Z|[+-][0-9]{2}:[0-9]{2})"
 )
-CI_SKIP_DIRECTIVE = re.compile(r"\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]", re.IGNORECASE)
+CI_SKIP_DIRECTIVE = re.compile(r"\[(?:skip\s+ci|ci\s+skip|no\s+ci|skip\s+actions|actions\s+skip)\]", re.IGNORECASE)
+_CO_AUTHOR = re.compile(r"co-authored-by: .{1,200}", re.IGNORECASE)
 _SKIP_CHECKS = re.compile(r"^\s*skip-checks\s*:", re.IGNORECASE)
 _HTTP_STATUS = re.compile(r"\(HTTP ([0-9]{3})\)")
 _INCLUDED_STATUS = re.compile(r"^HTTP/\S+\s+([0-9]{3})\b")
@@ -181,6 +204,7 @@ ROLLUP_FIELDS = """
 
 _CHECK_NOT_RUN = ("neutral", "skipped")
 _CHECK_STATUSES = ("queued", "in_progress", "completed", "waiting", "requested", "pending")
+_RUN_TO_COME = ("queued", "in_progress", "requested", "pending")
 _CHECK_CONCLUSIONS = (*CHECK_FAILED, "success", *_CHECK_NOT_RUN, None)
 _CONTEXT_STATES = ("success", "pending", "failure", "error")
 
@@ -210,6 +234,10 @@ class GitHubAdapterError(ShipError, HttpAdapterError):
         self.http_status = http_status
         self.api_message = api_message
         self.rate_limited = rate_limited
+
+
+class PullFilesDisagree(GitHubAdapterError):
+    """GitHub answered, but its file list is not the PR's whole list."""
 
 
 class NotFastForwardError(GitHubAdapterError):
@@ -248,6 +276,39 @@ class GhResult:
 
 
 Runner = Callable[[Sequence[str], float], GhResult]
+_Parsed = TypeVar("_Parsed")
+
+
+@dataclass(frozen=True)
+class _BaseRun:
+    run_id: int
+    workflow: object
+    head: str
+    cancelled: bool
+    attempt: object
+    updated_at: object
+
+    @property
+    def settled(self) -> bool:
+        """A rerun changes both fields, so jobs read under them stay true."""
+        return isinstance(self.attempt, int) and isinstance(self.updated_at, str)
+
+
+def _base_run(run: Mapping[str, Any]) -> _BaseRun:
+    run_id = run.get("id")
+    if isinstance(run_id, bool) or not isinstance(run_id, int):
+        raise GitHubAdapterError("workflow run has no numeric id")
+    head = run.get("head_sha")
+    if not isinstance(head, str):
+        raise GitHubAdapterError("workflow run has no head sha")
+    return _BaseRun(
+        run_id,
+        run.get("workflow_id"),
+        head,
+        run.get("conclusion") == "cancelled",
+        run.get("run_attempt"),
+        run.get("updated_at"),
+    )
 
 
 def run_gh(argv: Sequence[str], timeout: float) -> GhResult:
@@ -262,6 +323,8 @@ def run_gh(argv: Sequence[str], timeout: float) -> GhResult:
     except BaseException:
         _kill_group(process)
         raise
+    finally:
+        watchdog.beat()
     return GhResult(process.returncode, _text(stdout), _text(stderr))
 
 
@@ -285,10 +348,11 @@ def _kill_group(process: subprocess.Popen[bytes]) -> None:
 
 
 def git_patch_id(diff: str, timeout: float) -> str:
-    """`git patch-id --stable` of diff. It needs no repository."""
+    """`git patch-id --verbatim` of diff: stable, and whitespace counts, since
+    indentation can change what the code does. It needs no repository."""
     try:
         completed = subprocess.run(
-            ["git", "patch-id", "--stable"],
+            ["git", "patch-id", "--verbatim"],
             input=diff,
             capture_output=True,
             text=True,
@@ -305,7 +369,15 @@ def git_patch_id(diff: str, timeout: float) -> str:
     return fields[0]
 
 
+# The second is GitHub moving a stacked PR whose parent branch was deleted.
+BASE_CHANGE_EVENTS = ("base_ref_changed", "automatic_base_change_succeeded")
+
+
 class GitHubReviewActions:
+    # repo -> the logins whose issues this Factory takes, on a shared repo. An issue it files
+    # there is assigned to one of them.
+    issue_takers: Mapping[str, frozenset[str]] = {}
+
     def __init__(
         self,
         runner: Runner = run_gh,
@@ -313,8 +385,10 @@ class GitHubReviewActions:
         timeout_seconds: float = TIMEOUT_SECONDS,
         cleared_variables: Sequence[str] = (),
         cache_ttl: str | None = None,
+        may_merge: bool = True,
     ):
         self.runner = runner
+        self.may_merge = may_merge
         self.timeout_seconds = timeout_seconds
         names = (*TOKEN_VARIABLES, *cleared_variables)
         unique = tuple(dict.fromkeys(names))
@@ -326,8 +400,12 @@ class GitHubReviewActions:
         self.cache_ttl = cache_ttl
         self.login: str | None = None
         self.warning_sink: Callable[[str], None] | None = None
+        # Raises when a pull request's body, just read, says it is another Factory's.
+        self.check_owner: Callable[[str, object], None] = lambda repo, body: None
         self._contradictions_logged: set[tuple[str, str, int | str]] = set()
         self._completed_run_annotations: dict[tuple[str, int], tuple[str, ...]] = {}
+        self._base_run_pages: dict[str, tuple[str | None, tuple[_BaseRun, ...]]] = {}
+        self._base_run_jobs: dict[tuple[str, str], dict[_BaseRun, tuple[dict[str, Any], ...]]] = {}
         self._memo_lock = threading.Lock()
 
     def set_state(self, ticket: TrackedTicket, state: str) -> None:
@@ -358,6 +436,8 @@ class GitHubReviewActions:
             raise GitHubAdapterError("the PR diff is empty")
         if _BINARY_DIFF.search(diff):
             raise GitHubAdapterError("the PR diff names a binary file")
+        if "\ufffd" in diff:
+            raise GitHubAdapterError("the PR diff is not UTF-8")
         return git_patch_id(diff, self.timeout_seconds)
 
     def is_merged(self, ticket: TrackedTicket, head: str) -> bool:
@@ -374,6 +454,13 @@ class GitHubReviewActions:
         pr_head = _sha(_object(pull.get("head")).get("sha"), "pull request head")
         return merged and pr_head == head
 
+    def _check_may_merge(self, ticket: TrackedTicket) -> None:
+        """The last check before a merge write, whatever config the caller read."""
+        if not self.may_merge:
+            raise GitHubAdapterError(
+                f"orch.yml local_finish_line_cap is ready-for-review: this Factory does not merge in {ticket.repo}"
+            )
+
     def merge(
         self,
         ticket: TrackedTicket,
@@ -381,12 +468,13 @@ class GitHubReviewActions:
         squash: bool,
         match_head_commit: str,
     ) -> None:
+        self._check_may_merge(ticket)
         if not squash:
             raise GitHubAdapterError("only squash merges are built")
         head = _sha(match_head_commit, "match_head_commit")
         endpoint = f"{_repo_path(ticket.repo)}/pulls/{_pr_number(ticket)}/merge"
         try:
-            self._mark_ready(ticket, head)
+            pull, _marked = self._ready_pull(ticket, head, undraft=ticket.draft is not False)
         except HeadMismatchError:
             raise
         except GitHubAdapterError as exc:
@@ -394,7 +482,7 @@ class GitHubReviewActions:
             exc.retryable = not _refusal(exc)
             raise
         try:
-            message = self._squash_message(ticket)
+            title, message = self._squash_text(ticket, pull)
         except GitHubAdapterError as exc:
             exc.retryable = _transient(exc)
             raise
@@ -408,6 +496,8 @@ class GitHubReviewActions:
                     "merge_method=squash",
                     "-f",
                     f"sha={head}",
+                    "-f",
+                    f"commit_title={title}",
                     "-f",
                     f"commit_message={message}",
                 )
@@ -423,9 +513,38 @@ class GitHubReviewActions:
         if result.get("merged") is not True:
             raise GitHubAdapterError(f"squash merge of {head} was not confirmed")
 
+    def _squash_text(self, ticket: TrackedTicket, pull: Mapping[str, Any]) -> tuple[str, str]:
+        """The squash commit's title and body, fit for a branch that may be public.
+
+        Text that matches a secret pattern is replaced, not held: the PR shows it
+        already, and only the copy on the base branch can still be prevented."""
+        number = _pr_number(ticket)
+        suffix = f" (#{number})"
+        source = ticket.source_issue
+        neutral = f"{source}: merge{suffix}" if source and SOURCE.fullmatch(source) else f"Merge PR{suffix}"
+        raw = pull.get("title")
+        # GitHub's own titles are shorter than this bound.
+        title = _cut(raw if isinstance(raw, str) else "", 4 * TITLE_LIMIT)[0]
+        title = _without_ci_skip(" ".join(_plain(title).split()))
+        if (name := _secret_in(title)) is not None:
+            self._warn_withheld(ticket, "title", name)
+            title = ""
+        subject = title.removesuffix(suffix)[: TITLE_LIMIT - len(suffix)].rstrip()
+        return (f"{subject}{suffix}" if subject else neutral), self._squash_message(ticket)
+
+    def _warn_withheld(self, ticket: TrackedTicket, part: str, pattern: str) -> None:
+        if self.warning_sink is not None:
+            self.warning_sink(
+                f"{ticket.repo}#{ticket.ticket_id}: squash {part} replaced: it matches {pattern}"
+            )
+
     def _squash_message(self, ticket: TrackedTicket) -> str:
+        """The commit messages, cut before they are cleaned (the cost grows faster
+        than the length) and scanned after, as they will be published."""
         endpoint = f"{_repo_path(ticket.repo)}/pulls/{_pr_number(ticket)}/commits?per_page=100"
-        messages: list[str] = []
+        parts: list[str] = []
+        credits: dict[str, None] = {}
+        room, shortened = SQUASH_MESSAGE_LIMIT, False
         for page in self._pages(endpoint, use_cache=False):
             if not isinstance(page, list):
                 raise GitHubAdapterError("commit page is not a list")
@@ -433,8 +552,24 @@ class GitHubReviewActions:
                 message = _object(_object(item).get("commit")).get("message")
                 if not isinstance(message, str):
                     raise GitHubAdapterError("pull request commit has no message")
-                messages.append(_without_ci_skip(message))
-        return "\n\n".join(f"* {message}" for message in messages if message)
+                kept, rest = _cut(message, room)
+                shortened = shortened or len(kept) < len(message)
+                room = max(0, room - len(kept) - len("* \n\n"))
+                if cleaned := _without_ci_skip(_plain(kept)):
+                    parts.append(self._withhold(ticket, f"* {cleaned}", "* A commit message is"))
+                credits |= dict.fromkeys(_credits(rest))
+        if shortened:
+            parts.append("[shortened]")
+            trailers = [self._withhold(ticket, line, "") for line in list(credits)[:SQUASH_CREDITS]]
+            parts.append("\n".join(filter(None, trailers)))
+        return self._withhold(ticket, "\n\n".join(parts).rstrip(), "The commit messages are")
+
+    def _withhold(self, ticket: TrackedTicket, text: str, instead: str) -> str:
+        name = _secret_in(text)
+        if name is None:
+            return text
+        self._warn_withheld(ticket, "message", name)
+        return f"{instead} left out for matching the {name} secret pattern." if instead else ""
 
     def fast_forward(
         self,
@@ -443,6 +578,7 @@ class GitHubReviewActions:
         branch: str,
         head: str,
     ) -> None:
+        self._check_may_merge(ticket)
         head = _sha(head, "head")
         endpoint = f"{_repo_path(ticket.repo)}/git/refs/heads/{_branch(branch)}"
         try:
@@ -482,6 +618,13 @@ class GitHubReviewActions:
             raise GitHubAdapterError("the compare response has no ahead_by count")
         return ahead
 
+    def base_moved(self, ticket: TrackedTicket, *, base: str, head: str) -> bool:
+        base = quote(_branch(base), safe="/")
+        endpoint = f"{_repo_path(ticket.repo)}/compare/{base}...{_sha(head, 'head')}?per_page=1"
+        compare = _object(self._json(endpoint, use_cache=False))
+        tip = _sha(_object(compare.get("base_commit")).get("sha"), "base tip")
+        return _sha(_object(compare.get("merge_base_commit")).get("sha"), "merge base") != tip
+
     def reopen(self, ticket: TrackedTicket) -> None:
         self._call(
             "-X",
@@ -509,6 +652,7 @@ class GitHubReviewActions:
             raise AlreadyMergedError(f"PR #{_pr_number(ticket)} is merged; it cannot be closed")
         if pull.get("state") == "closed":
             return
+        self.check_owner(ticket.repo, pull.get("body"))
         closed = _object(self._json("-X", "PATCH", endpoint, "-f", "state=closed"))
         if closed.get("state") != "closed":
             raise GitHubAdapterError(f"close of PR #{_pr_number(ticket)} was not confirmed")
@@ -522,7 +666,14 @@ class GitHubReviewActions:
         return None
 
     def _mark_ready(self, ticket: TrackedTicket, head: str) -> bool:
-        """Mark the PR ready if it is a draft. True when this call confirmed it.
+        return self._ready_pull(ticket, head)[1]
+
+    def _ready_pull(
+        self, ticket: TrackedTicket, head: str, *, undraft: bool = True
+    ) -> tuple[dict[str, Any], bool]:
+        """Mark the PR ready if it is a draft. The pull as read, and True when
+        this call confirmed it ready. With undraft False a draft raises: it
+        became one after the ticket's read.
 
         Every error raised before GitHub's response confirms isDraft=false
         has write_confirmed=False: nothing this call sent is known to have
@@ -538,12 +689,15 @@ class GitHubReviewActions:
                 raise HeadMismatchError(f"PR head is {current}, not {head}")
             if pull.get("merged") is True:
                 raise AlreadyMergedError("cannot hand off a merged pull request")
+            self.check_owner(ticket.repo, pull.get("body"))
             if pull.get("state") != "open":
                 raise GitHubAdapterError(
                     "cannot hand off a pull request that is not open"
                 )
             if pull.get("draft") is not True:
-                return False
+                return pull, False
+            if not undraft:
+                raise GitHubAdapterError("the pull request became a draft before the merge")
             node_id = pull.get("node_id")
             if not isinstance(node_id, str) or _NODE_ID.fullmatch(node_id) is None:
                 raise GitHubAdapterError("pull request has no valid node_id")
@@ -582,7 +736,7 @@ class GitHubReviewActions:
             raise HeadMismatchError(
                 f"PR was marked ready at {ready.get('headRefOid')!r}, not {head}"
             )
-        return True
+        return pull, True
 
     def await_approver(
         self,
@@ -623,6 +777,21 @@ class GitHubReviewActions:
     ) -> int:
         return self.file_repo_issue(ticket.repo, title, body, labels, marker, since)
 
+    def ensure_label(self, repo: str, label: str) -> None:
+        endpoint = f"{_repo_path(repo)}/labels"
+        try:
+            self._call(f"{endpoint}/{quote(label, safe='')}", use_cache=False)
+        except GitHubAdapterError as exc:
+            if exc.http_status != 404:
+                raise
+        else:
+            return
+        try:
+            self._call("-X", "POST", endpoint, "-f", f"name={label}")
+        except GitHubAdapterError as exc:
+            if exc.http_status != 422 or "already_exists" not in str(exc):
+                raise
+
     def file_repo_issue(
         self,
         repo: str,
@@ -647,7 +816,12 @@ class GitHubReviewActions:
             key = label.casefold()
             if label and key not in seen:
                 seen.add(key)
+                if is_followup_title(title):
+                    self.ensure_label(repo, label)
                 args.extend(("-f", f"labels[]={label}"))
+        if takers := self.issue_takers.get(repo.lower()):
+            own = self._login()
+            args.extend(("-f", f"assignees[]={own if own.lower() in takers else min(takers)}"))
         return _issue_number(_object(self._json(*args)).get("number"))
 
     def marked_issues(self, repo: str, marker: str, since: float) -> tuple[int, ...]:
@@ -655,7 +829,7 @@ class GitHubReviewActions:
         after = datetime.fromtimestamp(since - 3600, tz=timezone.utc)
         listing = f"{_repo_path(repo)}/issues?state=all&since={after:%Y-%m-%dT%H:%M:%SZ}&per_page=100"
         found: set[int] = set()
-        for page in self._pages(listing):
+        for page in self._pages(listing, use_cache=False):
             if not isinstance(page, list):
                 raise GitHubAdapterError("issue page is not a list")
             for item in page:
@@ -775,6 +949,9 @@ class GitHubReviewActions:
             comment_count=comment_count,
             closed_by=closed_by,
             closed_by_type=closed_by_type,
+            assignees=tuple(
+                str(_object(entry).get("login") or "") for entry in raw.get("assignees") or ()
+            ),
         )
 
     def list_followup_comments(
@@ -959,11 +1136,21 @@ class GitHubReviewActions:
         pull = _object(self._json(f"{_repo_path(repo)}/pulls/{_number(number)}"))
         return _sha(_object(pull.get("head")).get("sha"), "pull request head")
 
-    def pull_files(self, repo: str, number: str) -> tuple[str, ...]:
+    def pull_files(self, repo: str, number: str, listed_count: object) -> tuple[str, ...]:
         """Every path the PR's diff against base touches, all pages, with a
-        rename's old path too (issue #86 hold paths). GitHub lists at most
-        3000 files; a PR at that limit is refused rather than read short."""
-        return self._pull_file_paths(repo, number, expected_count=None)
+        rename's old path too (issue #86 hold paths). listed_count is the PR's
+        own changed_files; a list that disagrees with it is refused. GitHub
+        lists at most 3000 files; a PR at that limit is refused rather than
+        read short."""
+        files, paths = self._pull_file_paths(repo, number, use_cache=True)
+        if files >= PULL_FILES_LIMIT:
+            raise PullFilesDisagree("pull request lists 3000 or more files")
+        if type(listed_count) is int and files != listed_count:
+            raise PullFilesDisagree(
+                "pull request file list disagrees with its changed_files",
+                safe_detail=f"pull request lists {files} files but reports {listed_count} changed",
+            )
+        return paths
 
     def merged_pull_files(
         self, repo: str, number: str, head: str, observed_count: int | None
@@ -974,13 +1161,16 @@ class GitHubReviewActions:
         count = pull.get("changed_files")
         if type(count) is not int or count < 0 or (observed_count is not None and count != observed_count):
             raise GitHubAdapterError("merged pull request file count was not confirmed")
-        return self._pull_file_paths(repo, number, expected_count=count)
+        files, paths = self._pull_file_paths(repo, number, use_cache=False)
+        if files != count:
+            raise GitHubAdapterError("merged pull request file list is incomplete")
+        return paths
 
-    def _pull_file_paths(self, repo: str, number: str, expected_count: int | None) -> tuple[str, ...]:
+    def _pull_file_paths(self, repo: str, number: str, *, use_cache: bool) -> tuple[int, tuple[str, ...]]:
         endpoint = f"{_repo_path(repo)}/pulls/{_number(number)}/files?per_page=100"
         paths: set[str] = set()
         previous_paths: set[str] = set()
-        for page in self._pages(endpoint, use_cache=expected_count is None):
+        for page in self._pages(endpoint, use_cache=use_cache):
             if not isinstance(page, list):
                 raise GitHubAdapterError("pull request files page is not a list")
             for item in page:
@@ -994,11 +1184,7 @@ class GitHubReviewActions:
                     if not isinstance(previous, str) or not previous:
                         raise GitHubAdapterError("pull request file has no previous_filename")
                     previous_paths.add(previous)
-        if expected_count is None and len(paths) >= PULL_FILES_LIMIT:
-            raise GitHubAdapterError("pull request lists 3000 or more files")
-        if expected_count is not None and len(paths) != expected_count:
-            raise GitHubAdapterError("merged pull request file list is incomplete")
-        return tuple(sorted(paths | previous_paths))
+        return len(paths), tuple(sorted(paths | previous_paths))
 
     def label_events(self, repo: str, number: str) -> tuple[LabelEvent, ...]:
         """The PR's labeled and unlabeled events, all pages (issue #86)."""
@@ -1028,6 +1214,53 @@ class GitHubReviewActions:
                     )
                 )
         return tuple(events)
+
+    def draft_events(self, repo: str, number: str) -> tuple[DraftEvent, ...]:
+        """The PR's convert_to_draft and ready_for_review events, all pages. A PR
+        opened as a draft has none."""
+        endpoint = f"{_repo_path(repo)}/issues/{_number(number)}/events?per_page=100"
+        events: list[DraftEvent] = []
+        for page in self._pages(endpoint):
+            if not isinstance(page, list):
+                raise GitHubAdapterError("issue events page is not a list")
+            for raw in map(_object, page):
+                if raw.get("event") not in ("convert_to_draft", "ready_for_review"):
+                    continue
+                if raw.get("actor") is None:
+                    continue  # A deleted account.
+                actor = _object(raw["actor"]).get("login")
+                if not isinstance(actor, str) or _LOGIN.fullmatch(actor) is None:
+                    raise GitHubAdapterError("draft event has no valid actor login")
+                events.append(
+                    DraftEvent(
+                        id=str(_comment_id(raw.get("id"))),
+                        actor=actor,
+                        drafted=raw["event"] == "convert_to_draft",
+                        created_at=_created_at(raw.get("created_at")),
+                    )
+                )
+        return tuple(events)
+
+    def only_ran_into(self, repo: str, number: str, head: str, base: str) -> bool:
+        """Whether every workflow run at head can only have tested a merge into
+        base: the PR never changed its base, and no run names a PR into another.
+        A green from before a retarget is still listed at the same head."""
+        for page in self._pages(f"{_repo_path(repo)}/issues/{_number(number)}/events?per_page=100"):
+            if not isinstance(page, list):
+                raise GitHubAdapterError("issue events page is not a list")
+            if any(_object(raw).get("event") in BASE_CHANGE_EVENTS for raw in page):
+                return False
+        for page in self._pages(f"{_repo_path(repo)}/actions/runs?head_sha={head}&per_page=100"):
+            runs = _object(page).get("workflow_runs")
+            if not isinstance(runs, list):
+                raise GitHubAdapterError("workflow-runs response malformed")
+            for run in map(_object, runs):
+                pulls = run.get("pull_requests") or []
+                if not isinstance(pulls, list):
+                    raise GitHubAdapterError("workflow-runs response malformed")
+                if any(_object(_object(pull).get("base")).get("ref") != base for pull in pulls):
+                    return False
+        return True
 
     def base_workflow_commits(
         self, repo: str, branch: str, paths: Sequence[str]
@@ -1072,6 +1305,8 @@ class GitHubReviewActions:
         *,
         required_checks: Sequence[str] = (),
         facts: CheckFacts | None = None,
+        pull: PullHead | None = None,
+        settle: bool = False,
     ) -> CIResult:
         """Check runs and commit statuses on head.
 
@@ -1104,6 +1339,12 @@ class GitHubReviewActions:
         facts that concluded in CHECK_FAILED, even a superseded attempt,
         falls back to those reads because GitHub's rollup can omit runs
         from issues, issue_comment and dynamic events.
+
+        settle is for a read a merge acts on. It always reads the workflow
+        runs. Only this PR's own runs then clear CI: a pull_request or push
+        run on pull's branch, or another run there of a check required_checks
+        names. Other apps' checks and commit statuses count as before. What
+        those runs have not told yet is listed in unsettled.
         """
         head = _sha(head, "head")
         if facts is None or facts.head != head or any(
@@ -1114,7 +1355,9 @@ class GitHubReviewActions:
                 return CIResult("pending", observation_complete=False)
         if not facts.runs and not facts.combined["total_count"]:
             return CIResult("pending", reported=False)
-        return self._judge(repo, head, list(facts.runs), facts.combined, required_checks)
+        return self._judge(
+            repo, head, list(facts.runs), facts.combined, required_checks, pull=pull, settle=settle
+        )
 
     def _read_check_facts(self, repo: str, head: str) -> CheckFacts | None:
         commit = f"{_repo_path(repo)}/commits/{head}"
@@ -1161,6 +1404,9 @@ class GitHubReviewActions:
         runs: list[dict[str, Any]],
         combined: dict[str, Any],
         required_checks: Sequence[str],
+        *,
+        pull: PullHead | None = None,
+        settle: bool = False,
     ) -> CIResult:
         from lib.evidence.ci import classify_failure
 
@@ -1176,7 +1422,7 @@ class GitHubReviewActions:
             for run in runs
         )
         workflow_read: _WorkflowRunsRead | None = None
-        read_workflows = has_failed_suite or has_required_suite
+        read_workflows = settle or has_failed_suite or has_required_suite
         if read_workflows:
             workflow_read = self._head_workflow_runs(repo, head)
             if workflow_read.short_read:
@@ -1185,30 +1431,36 @@ class GitHubReviewActions:
                     checks=tuple(_check_row(run, gates=False) for run in runs),
                     observation_complete=False,
                     workflow_runs_error=workflow_read.error,
+                    unsettled=(WORKFLOW_RUNS_UNREAD,) if settle else (),
                 )
-            if has_failed_suite and workflow_read.runs:
-                keep = _filter_non_pr_runs(runs, workflow_read.runs, required_checks)
+            if (has_failed_suite or settle) and workflow_read.runs:
+                keep = _filter_non_pr_runs(runs, workflow_read.runs, required_checks, pull)
         workflow_map = workflow_read.runs if workflow_read is not None else None
         workflow_runs_error = workflow_read.error if workflow_read is not None else None
-        runs_by_id = (
-            {str(meta.run_id): meta for meta in workflow_map.values()}
-            if workflow_map is not None
-            else {}
-        )
+        metas = [_workflow_run_of(run, workflow_map or {}) for run in runs]
+        unsettled: tuple[str, ...] = ()
+        if settle and workflow_read is not None:
+            if workflow_map is None:
+                unsettled = (
+                    ACTIONS_READ_MISSING if workflow_read.forbidden else WORKFLOW_RUNS_UNREAD,
+                )
+            else:
+                keep = [
+                    gate and _may_clear(run, meta, required_checks)
+                    for run, meta, gate in zip(runs, metas, keep, strict=True)
+                ]
+                unsettled = _unsettled_runs(runs, metas, workflow_map, pull, required_checks)
         unread_workflows = read_workflows and workflow_map is None
         checks = tuple(
             _check_row(
                 run,
                 gate,
                 run_status=_workflow_run_status(
-                    run,
-                    workflow_map,
-                    runs_by_id,
-                    unread=unread_workflows,
-                    required_checks=required_checks,
+                    run, meta, unread=unread_workflows, required_checks=required_checks
                 ),
+                own_run=settle and _proves(meta, pull),
             )
-            for run, gate in zip(runs, keep, strict=True)
+            for run, meta, gate in zip(runs, metas, keep, strict=True)
         )
         statuses = _status_rows(combined)
         failed: list[FailedCheck] = []
@@ -1241,6 +1493,8 @@ class GitHubReviewActions:
                 passed = True
             else:
                 raise GitHubAdapterError(f"combined status is {state!r}")
+        if settle:
+            unsettled += _not_this_pr(runs, metas, keep, required_checks, passed, pull)
         if failed:
             return CIResult(
                 "failure",
@@ -1250,6 +1504,7 @@ class GitHubReviewActions:
                 checks=checks,
                 statuses=statuses,
                 workflow_runs_error=workflow_runs_error,
+                unsettled=unsettled,
             )
         return CIResult(
             "success" if passed and not pending else "pending",
@@ -1257,6 +1512,7 @@ class GitHubReviewActions:
             checks=checks,
             statuses=statuses,
             workflow_runs_error=workflow_runs_error,
+            unsettled=unsettled,
         )
 
     def _failure_texts(self, repo: str, run: dict[str, Any]) -> list[str]:
@@ -1283,12 +1539,28 @@ class GitHubReviewActions:
                     self._completed_run_annotations[key] = annotations
         return [*texts, *annotations]
 
+    def own_run_to_come(self, repo: str, head: str, pull: PullHead) -> bool:
+        """Whether this PR has a workflow run under way at head, for a head whose
+        deciding checks are not listed yet. An own run that failed or waits for
+        approval is a no."""
+        runs = self._head_workflow_runs(repo, head).runs
+        if runs is None:
+            return False
+        own = [run for run in runs.values() if _proves(run, pull)]
+        if any(run.status == "waiting" or run.conclusion in CHECK_FAILED for run in own):
+            return False
+        return any(run.conclusion is None and run.status in _RUN_TO_COME for run in own)
+
     def _head_workflow_runs(self, repo: str, head: str) -> _WorkflowRunsRead:
-        """Workflow-run metadata for head by check suite id, fail-closed on adapter/shape errors (#1579)."""
+        """Workflow-run metadata for head by run id, fail-closed on adapter/shape errors (#1579)."""
         try:
             pages = self._pages(f"{_repo_path(repo)}/actions/runs?head_sha={head}&per_page=100")
         except GitHubAdapterError as exc:
-            return _WorkflowRunsRead(runs=None, error=_workflow_runs_error(exc))
+            return _WorkflowRunsRead(
+                runs=None,
+                error=_workflow_runs_error(exc),
+                forbidden=exc.http_status == 403 and not exc.rate_limited,
+            )
         raw_runs: list[dict[str, Any]] = []
         counted: set[int] = set()
         for page in pages:
@@ -1311,8 +1583,12 @@ class GitHubReviewActions:
             run_id = _int(item.get("id"))
             suite_id = _int(item.get("check_suite_id"))
             event = item.get("event")
-            if run_id is None or suite_id is None or not isinstance(event, str):
-                continue
+            if run_id is None or not isinstance(event, str):
+                return _WorkflowRunsRead(runs=None, error="workflow-runs response malformed")
+            if run_id in result:
+                return _WorkflowRunsRead(
+                    runs=None, short_read=True, error="workflow-runs response incomplete"
+                )
             item_head = item.get("head_sha")
             if isinstance(item_head, str) and item_head and item_head.lower() != head.lower():
                 continue
@@ -1327,13 +1603,20 @@ class GitHubReviewActions:
                 workflow = None
             status = item.get("status")
             conclusion = item.get("conclusion")
-            result[suite_id] = _WorkflowRunMeta(
+            branch = item.get("head_branch")
+            owner = item.get("head_repository")
+            full_name = owner.get("full_name") if isinstance(owner, dict) else None
+            result[run_id] = _WorkflowRunMeta(
                 run_id=run_id,
+                suite_id=suite_id,
                 run_number=-1 if run_number is None else run_number,
                 event=event,
                 workflow=workflow,
                 status=status if isinstance(status, str) and status else None,
                 conclusion=conclusion if isinstance(conclusion, str) and conclusion else None,
+                at_head=isinstance(item_head, str) and item_head.lower() == head.lower(),
+                branch=branch if isinstance(branch, str) else None,
+                repo=full_name if isinstance(full_name, str) else None,
             )
         return _WorkflowRunsRead(runs=result)
 
@@ -1414,60 +1697,102 @@ class GitHubReviewActions:
         )
 
     def base_checks(self, repo: str, branch: str) -> dict[str, BaseCheck]:
+        """Each check's latest result on branch, from its completed push runs.
+
+        The poller asks every cycle, and the answer changes only when a run
+        completes. So each page of runs is a conditional read, which GitHub does
+        not bill when it answers 304, and a finished run's jobs are kept until
+        the run's attempt or updated_at changes.
+        """
         path = _repo_path(repo)
-        runs_by_workflow: dict[object, list[tuple[int, str, bool]]] = {}
+        runs_by_workflow: dict[object, list[_BaseRun]] = {}
         for number in range(1, BASE_RUN_PAGES + 1):
-            page = _object(
-                self._json(
-                    f"{path}/actions/runs?branch={quote(_branch(branch), safe='')}"
-                    f"&event=push&status=completed&per_page=100&page={number}"
-                )
+            runs = self._base_runs(
+                f"{path}/actions/runs?branch={quote(_branch(branch), safe='')}"
+                f"&event=push&status=completed&per_page=100&page={number}"
             )
-            runs = page.get("workflow_runs")
-            if not isinstance(runs, list):
-                raise GitHubAdapterError("workflow runs page has no workflow_runs list")
-            for run in map(_object, runs):
-                run_id = run.get("id")
-                if isinstance(run_id, bool) or not isinstance(run_id, int):
-                    raise GitHubAdapterError("workflow run has no numeric id")
-                head = run.get("head_sha")
-                if not isinstance(head, str):
-                    raise GitHubAdapterError("workflow run has no head sha")
-                cancelled = run.get("conclusion") == "cancelled"
-                runs_by_workflow.setdefault(run.get("workflow_id"), []).append(
-                    (run_id, head, cancelled)
-                )
+            for run in runs:
+                runs_by_workflow.setdefault(run.workflow, []).append(run)
             if len(runs) < 100:
                 break
-        read: list[tuple[int, str, bool, object]] = []
-        for workflow, workflow_runs in runs_by_workflow.items():
-            for run_id, head, cancelled in sorted(workflow_runs, reverse=True):
-                read.append((run_id, head, cancelled, workflow))
-                if not cancelled:
+        read: list[_BaseRun] = []
+        for workflow_runs in runs_by_workflow.values():
+            for run in sorted(workflow_runs, key=lambda run: run.run_id, reverse=True):
+                read.append(run)
+                if not run.cancelled:
                     break
+        held = self._base_run_jobs.get((path.lower(), branch), {})
+        kept: dict[_BaseRun, tuple[dict[str, Any], ...]] = {}
         checks: dict[str, BaseCheck] = {}
         inventories: dict[object, set[str]] = {}
-        for run_id, head, cancelled, workflow in sorted(read, key=lambda run: run[0], reverse=True):
-            jobs = list(map(_object, self._run_jobs(f"{path}/actions/runs/{run_id}/jobs")))
-            inventory = inventories.get(workflow) or {str(job.get("name")) for job in jobs}
-            inventories[workflow] = inventory
+        for run in sorted(read, key=lambda run: run.run_id, reverse=True):
+            jobs = held.get(run)
+            if jobs is None:
+                jobs = tuple(map(_object, self._run_jobs(f"{path}/actions/runs/{run.run_id}/jobs")))
+            if run.settled and jobs and all(isinstance(job.get("conclusion"), str) for job in jobs):
+                kept[run] = tuple({key: job.get(key) for key in ("id", "name", "conclusion")} for job in jobs)
+            inventory = inventories.get(run.workflow) or {str(job.get("name")) for job in jobs}
+            inventories[run.workflow] = inventory
             for job in jobs:
                 job_id, name, conclusion = job.get("id"), str(job.get("name")), job.get("conclusion")
                 if isinstance(job_id, bool) or not isinstance(job_id, int):
                     raise GitHubAdapterError("run job has no numeric id")
-                if cancelled and conclusion == "cancelled" or inventory and name not in inventory:
+                if run.cancelled and conclusion == "cancelled" or inventory and name not in inventory:
                     continue
                 checks.setdefault(
                     name,
                     BaseCheck(
                         name,
                         conclusion if isinstance(conclusion, str) else None,
-                        str(run_id),
+                        str(run.run_id),
                         str(job_id),
-                        head,
+                        run.head,
                     ),
                 )
+        self._hold(self._base_run_jobs, (path.lower(), branch), kept)
         return checks
+
+    def _base_runs(self, endpoint: str) -> tuple[_BaseRun, ...]:
+        def parse(document: object) -> tuple[_BaseRun, ...]:
+            listed = _object(document).get("workflow_runs")
+            if not isinstance(listed, list):
+                raise GitHubAdapterError("workflow runs page has no workflow_runs list")
+            return tuple(_base_run(_object(run)) for run in listed)
+
+        etag, runs = self._read_unless_unchanged(endpoint, self._base_run_pages.get(endpoint), parse)
+        self._hold(self._base_run_pages, endpoint, (etag, runs))
+        return runs
+
+    def _read_unless_unchanged(
+        self, endpoint: str, held: tuple[str | None, _Parsed] | None, parse: Callable[[object], _Parsed]
+    ) -> tuple[str | None, _Parsed]:
+        """endpoint's (ETag, parsed answer), or held when GitHub answers its ETag with 304.
+
+        GitHub does not bill a 304. Any other failure is raised, never answered from held.
+        """
+        args = ["api", "--include", endpoint]
+        if held is not None and held[0] is not None:
+            args[2:2] = ["-H", f"If-None-Match: {held[0]}"]
+        result: list[GhResult] = []
+        try:
+            text = self._gh(args, route=f"gh api {_route((endpoint,))}", seen=result.append)
+        except GitHubAdapterError:
+            if held is not None and result and _included_status(result[0].stdout) == 304:
+                return held
+            raise
+        try:
+            document = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise GitHubAdapterError(f"gh returned malformed JSON: {exc}") from exc
+        return _included_etag(result[0].stdout), parse(document)
+
+    def _hold(self, memo: dict[Any, Any], key: object, value: object) -> None:
+        """Keep value as the newest entry, dropping the oldest past BASE_READ_MEMO."""
+        with self._memo_lock:
+            memo.pop(key, None)
+            memo[key] = value
+            if len(memo) > BASE_READ_MEMO:
+                del memo[next(iter(memo))]
 
     def _run_jobs(self, endpoint: str) -> list[object]:
         jobs: list[object] = []
@@ -1582,7 +1907,8 @@ class GitHubReviewActions:
         partial_graphql: bool = False,
         use_cache: bool = True,
     ) -> str:
-        """One gh api call. cache_ttl caches this call even when it is a
+        """One gh api call; a secret in a title, body or message it writes is
+        masked. cache_ttl caches this call even when it is a
         GraphQL query (gh caches POSTs to graphql too), so pass it only for
         a read. partial_graphql returns GraphQL data that came back with
         errors (gh exits 1 then); the caller checks the errors."""
@@ -1591,10 +1917,18 @@ class GitHubReviewActions:
             argv.extend(("--cache", cache_ttl))
         elif use_cache and self.cache_ttl is not None and _is_read(args):
             argv.extend(("--cache", self.cache_ttl))
-        argv.extend(args)
+        argv.extend(mask_fields(args))
         return self._gh(argv, route=f"gh api {_route(args)}", partial_graphql=partial_graphql)
 
-    def _gh(self, args: Sequence[str], *, route: str, partial_graphql: bool = False) -> str:
+    def _gh(
+        self,
+        args: Sequence[str],
+        *,
+        route: str,
+        partial_graphql: bool = False,
+        seen: Callable[[GhResult], None] | None = None,
+    ) -> str:
+        """seen gets the raw result, headers and all, before a failure is raised."""
         try:
             result = self.runner([*self.gh, *args], self.timeout_seconds)
         except subprocess.TimeoutExpired as exc:
@@ -1609,6 +1943,8 @@ class GitHubReviewActions:
                 f"gh could not run: {type(exc).__name__}",
                 safe_detail=f"{route} could not run: {type(exc).__name__}",
             ) from exc
+        if seen is not None:
+            seen(result)
         if result.returncode != 0 and partial_graphql and _has_graphql_data(result.stdout):
             return result.stdout
         included = "--include" in args or "-i" in args
@@ -1768,6 +2104,8 @@ class LinearReviewActions(GitHubReviewActions):
         ):
             try:
                 self.linear_ready(ticket)
+            except ForeignTicketError:
+                raise
             except RetryableStateError as exc:
                 error = GitHubAdapterError(
                     "Linear handoff update was not confirmed: "
@@ -1872,6 +2210,18 @@ def check_facts_from_rollup(head: str, commit: Mapping[str, Any]) -> CheckFacts 
 
 
 _NON_PR_EVENTS = frozenset({"workflow_dispatch", "schedule"})
+_PR_EVENTS = frozenset({"pull_request", "pull_request_target", "push"})
+_BRANCH_EVENTS = _PR_EVENTS | _NON_PR_EVENTS | {"merge_group", "workflow_run"}
+_ACTIONS_APP_ID = 15368
+WORKFLOW_RUNS_UNREAD = "workflow runs (unread)"
+
+
+@dataclass(frozen=True)
+class PullHead:
+    """The branch a PR's own runs are on. None is unknown and matches any."""
+
+    branch: str | None = None
+    repo: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1879,6 +2229,7 @@ class _WorkflowRunsRead:
     runs: dict[int, _WorkflowRunMeta] | None
     short_read: bool = False
     error: str | None = None
+    forbidden: bool = False
 
 
 def _workflow_runs_error(exc: GitHubAdapterError) -> str:
@@ -1899,6 +2250,151 @@ class _WorkflowRunMeta:
     workflow: str | None
     status: str | None = None
     conclusion: str | None = None
+    suite_id: int | None = None
+    at_head: bool = False
+    branch: str | None = None
+    repo: str | None = None
+
+
+def _elsewhere(meta: _WorkflowRunMeta, pull: PullHead | None) -> bool:
+    """The run is another branch's, on the same commit."""
+    if pull is None or meta.event not in _BRANCH_EVENTS:
+        return False
+    return (None not in (meta.branch, pull.branch) and meta.branch != pull.branch) or (
+        meta.repo is not None and pull.repo is not None and meta.repo.lower() != pull.repo.lower()
+    )
+
+
+def _is_own(meta: _WorkflowRunMeta, pull: PullHead | None) -> bool:
+    return meta.event in _PR_EVENTS and not _elsewhere(meta, pull)
+
+
+def _proves(meta: _WorkflowRunMeta | None, pull: PullHead | None) -> bool:
+    """Known to be this PR's run at the head read; an unknown is a no, and so
+    is pull_request_target, which checks out the base by default."""
+    return (
+        meta is not None
+        and pull is not None
+        and None not in (meta.branch, meta.repo, pull.branch, pull.repo)
+        and meta.at_head
+        and meta.event != "pull_request_target"
+        and _is_own(meta, pull)
+    )
+
+
+def _workflow_run_of(
+    run: Mapping[str, Any], workflow_runs: Mapping[int, _WorkflowRunMeta]
+) -> _WorkflowRunMeta | None:
+    """The workflow run a check is in, by the run id its link names. Another
+    app's check can link to a run too, but is in a suite of its own."""
+    linked = _actions_run_id(run)
+    suite = _check_suite_id(run)
+    if linked is not None:
+        meta = workflow_runs.get(int(linked))
+        return meta if meta is None or suite is None or suite == meta.suite_id else None
+    if suite is None:
+        return None
+    return next((meta for meta in workflow_runs.values() if meta.suite_id == suite), None)
+
+
+def _from_actions(run: Mapping[str, Any]) -> bool:
+    app = run.get("app")
+    if isinstance(app, dict) and ("id" in app or "slug" in app):
+        return app.get("id") == _ACTIONS_APP_ID or app.get("slug") == "github-actions"
+    return _actions_run_id(run) is not None
+
+
+def _may_clear(
+    run: Mapping[str, Any], meta: _WorkflowRunMeta | None, required_checks: Sequence[str]
+) -> bool:
+    """Whether a check may count in a merge read. Only a success can be turned away."""
+    if run.get("conclusion") != "success":
+        return True
+    if meta is None:
+        return not _from_actions(run)
+    return meta.event in _PR_EVENTS or _matches_required(str(run.get("name")), required_checks)
+
+
+def _unsettled_runs(
+    runs: Sequence[Mapping[str, Any]],
+    metas: Sequence[_WorkflowRunMeta | None],
+    workflow_runs: Mapping[int, _WorkflowRunMeta],
+    pull: PullHead | None,
+    required_checks: Sequence[str],
+) -> tuple[str, ...]:
+    """This PR's workflow runs whose listed checks do not tell the result.
+
+    An unfinished run with no unfinished check has jobs to come. With
+    required_checks an unfinished check may be optional, and nothing tells
+    which run will create a required one, so any unfinished run waits. A run that
+    ended without success and lists no failed check never told why
+    (startup_failure, action_required). Its own checks explain a run, never
+    another run's, so a failed optional job does not block. A later run of the
+    same workflow replaces an ended one if it had the same event, or if the
+    ended one was cancelled. A check whose run is not listed means the list
+    lags.
+    """
+    found = [
+        f"workflow run {linked} (not listed)"
+        for run in runs
+        if _from_actions(run)
+        and (linked := _actions_run_id(run)) is not None
+        and int(linked) not in workflow_runs
+    ]
+    listed: dict[int, set[object]] = {}
+    for run, meta in zip(runs, metas, strict=True):
+        if meta is not None and _actions_run_id(run) is not None:
+            listed.setdefault(meta.run_id, set()).add(run.get("conclusion"))
+    own = [meta for meta in workflow_runs.values() if _is_own(meta, pull)]
+    for meta in own:
+        conclusions = listed.get(meta.run_id, set())
+        ended = meta.status == "completed" and meta.conclusion is not None
+        if not ended:
+            told = None in conclusions and not required_checks
+        else:
+            told = (
+                meta.conclusion in ("success", *_CHECK_NOT_RUN)
+                or not conclusions.isdisjoint(CHECK_FAILED)
+                or any(
+                    later.workflow == meta.workflow is not None
+                    and (later.run_number, later.run_id) > (meta.run_number, meta.run_id)
+                    and later.conclusion not in _CHECK_NOT_RUN
+                    and (later.event == meta.event or meta.conclusion == "cancelled")
+                    for later in own
+                )
+            )
+        if not told:
+            state = meta.conclusion if ended else meta.status or "status unknown"
+            needs = (
+                NEEDS_APPROVAL if state in ("action_required", "waiting") else NEEDS_RERUN if ended else ""
+            )
+            found.append(f"{meta.workflow or f'workflow run {meta.run_id}'} ({state}){needs}")
+    return tuple(dict.fromkeys(found))
+
+
+def _not_this_pr(
+    runs: Sequence[Mapping[str, Any]],
+    metas: Sequence[_WorkflowRunMeta | None],
+    keep: Sequence[bool],
+    required_checks: Sequence[str],
+    passed: bool,
+    pull: PullHead | None,
+) -> tuple[str, ...]:
+    """The green checks that would have cleared CI had they been this PR's,
+    and whether naming one in ci.required_checks would let it count."""
+    green = [
+        (str(run.get("name")), gate, meta is not None and not _elsewhere(meta, pull))
+        for run, meta, gate in zip(runs, metas, keep, strict=True)
+        if run.get("conclusion") == "success"
+    ]
+    names = [
+        f"{name} (not from this PR's CI){NEEDS_NAMING if here and not required_checks else ''}"
+        for glob in required_checks or (() if passed else ("*",))
+        if not any(gate and fnmatchcase(name, glob) for name, gate, _ in green)
+        for name, _, here in green
+        if fnmatchcase(name, glob)
+    ]
+    return tuple(dict.fromkeys(names))
 
 
 def _run_app_key(run: Mapping[str, Any]) -> str:
@@ -1930,10 +2426,12 @@ def _filter_non_pr_runs(
     runs: list[dict[str, Any]],
     workflow_runs: Mapping[int, _WorkflowRunMeta],
     required_checks: Sequence[str],
+    pull: PullHead | None = None,
 ) -> list[bool]:
     """Which runs gate CI, one flag per run (#1579).
 
-    A run belongs to the workflow run whose check suite it is in. Within
+    A run belongs to the workflow run its link names, else to the one whose
+    check suite it is in. A run on another branch than pull's never gates. Within
     the same workflow file and check name on the same head, any later
     workflow run (by run number, then id) that actually ran or is running
     supersedes earlier failed workflow_dispatch runs. Remaining
@@ -1942,12 +2440,9 @@ def _filter_non_pr_runs(
     workflow metadata is missing keep the existing #84 / #87 behavior.
     """
     latest_order: dict[tuple[str, str, str], tuple[int, int, int]] = {}
-    metas: list[_WorkflowRunMeta | None] = []
-    for run in runs:
-        suite_id = _check_suite_id(run)
-        meta = workflow_runs.get(suite_id) if suite_id is not None else None
-        metas.append(meta)
-        if meta is None or meta.workflow is None:
+    metas = [_workflow_run_of(run, workflow_runs) for run in runs]
+    for run, meta in zip(runs, metas, strict=True):
+        if meta is None or meta.workflow is None or _elsewhere(meta, pull):
             continue
         if run.get("conclusion") in _CHECK_NOT_RUN:
             continue
@@ -1958,7 +2453,7 @@ def _filter_non_pr_runs(
             latest_order[key] = order
 
     return [
-        _gates(run, meta, latest_order, required_checks)
+        (meta is None or not _elsewhere(meta, pull)) and _gates(run, meta, latest_order, required_checks)
         for run, meta in zip(runs, metas, strict=True)
     ]
 
@@ -2069,8 +2564,7 @@ def _actions_run_id(run: Mapping[str, Any]) -> str | None:
 
 def _workflow_run_status(
     run: Mapping[str, Any],
-    workflow_runs: Mapping[int, _WorkflowRunMeta] | None,
-    runs_by_id: Mapping[str, _WorkflowRunMeta],
+    meta: _WorkflowRunMeta | None,
     *,
     unread: bool,
     required_checks: Sequence[str],
@@ -2083,13 +2577,6 @@ def _workflow_run_status(
         ):
             return "unknown"
         return None
-    if workflow_runs is None:
-        return None
-    suite_id = _check_suite_id(run)
-    meta = workflow_runs.get(suite_id) if suite_id is not None else None
-    if meta is None:
-        run_id = _actions_run_id(run)
-        meta = runs_by_id.get(run_id) if run_id is not None else None
     if meta is None:
         return None
     if meta.conclusion is not None:
@@ -2098,7 +2585,7 @@ def _workflow_run_status(
 
 
 def _check_row(
-    run: dict[str, Any], gates: bool = True, *, run_status: str | None = None
+    run: dict[str, Any], gates: bool = True, *, run_status: str | None = None, own_run: bool = False
 ) -> CheckRow:
     conclusion = run.get("conclusion")
     status = _board_status(run.get("status"), conclusion)
@@ -2117,6 +2604,7 @@ def _check_row(
         workflow=_workflow_identity(run),
         gates=gates,
         run_status=run_status,
+        own_run=own_run,
     )
 
 
@@ -2364,12 +2852,63 @@ def _object(value: object) -> dict[str, Any]:
     return value
 
 
+def _plain(text: str) -> str:
+    """text without control, bidi, zero-width or surrogate characters, and with
+    one kind of space. Only a newline breaks a line, so no other separator can
+    start a trailer."""
+    kept = []
+    for char in text.replace("\r\n", "\n"):
+        category = unicodedata.category(char)
+        if category in ("Cf", "Cs"):
+            continue
+        kept.append(" " if category in ("Cc", "Zs", "Zl", "Zp") and char not in "\n\t" else char)
+    return "".join(kept)
+
+
+def _cut(text: str, room: int) -> tuple[str, str]:
+    """text up to room and the whole lines after it. The cut is at a line break,
+    or else a space, so it never leaves a part of a token no pattern matches."""
+    if len(text) <= room:
+        return text, ""
+    end = text.rfind("\n", 0, room + 1)
+    if end < 0:
+        words = text[:room].rsplit(None, 1)
+        end = len(words[0]) if len(words) == 2 else 0
+    return text[:end], text[end:].partition("\n")[2]
+
+
+def _credits(text: str) -> Iterator[str]:
+    for line in text.split("\n"):
+        # A longer line is no credit, cleaned or not.
+        if len(line) <= 1_000 and _CO_AUTHOR.fullmatch(line := _without_ci_skip(_plain(line))):
+            yield line
+
+
+def _secret_in(text: str) -> str | None:
+    data = text.encode()
+    return next((name for name, pattern in SECRET_PATTERNS if pattern.search(data)), None)
+
+
+def _without_directives(line: str) -> str:
+    """line, one space between words, without a directive or one that removing
+    another would build. One pass: a directive can only end at a bracket."""
+    kept: list[str] = []
+    for char in " ".join(line.split()):
+        if char == " " and kept[-1:] == [" "]:
+            continue
+        kept.append(char)
+        if char == "]" and (found := CI_SKIP_DIRECTIVE.search("".join(kept[-len("[skip actions]") :]))):
+            del kept[-len(found.group()) :]
+    return "".join(kept).strip()
+
+
 def _without_ci_skip(message: str) -> str:
-    lines = (
-        " ".join(CI_SKIP_DIRECTIVE.sub("", line).split()) if CI_SKIP_DIRECTIVE.search(line) else line
-        for line in message.splitlines()
-        if _SKIP_CHECKS.match(line) is None
-    )
+    lines = []
+    for line in message.splitlines():
+        if CI_SKIP_DIRECTIVE.search(line):
+            line = _without_directives(line)
+        if _SKIP_CHECKS.match(line) is None:
+            lines.append(line)
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
@@ -2427,6 +2966,13 @@ def _included_status(stdout: str) -> int | None:
     return int(found.group(1)) if found is not None else None
 
 
+def _included_etag(stdout: str) -> str | None:
+    if not stdout.startswith("HTTP/"):
+        return None
+    found = re.search(r"(?im)^etag:[ \t]*(\S[^\r\n]*?)[ \t]*\r?$", _header_block(stdout))
+    return found.group(1) if found is not None else None
+
+
 def _header_block(stdout: str) -> str:
     if not stdout.startswith("HTTP/"):
         return stdout
@@ -2482,8 +3028,11 @@ def _created_at(value: object) -> float:
 
 
 def _review(item: object) -> PullReview | None:
-    """None for a review not yet submitted (PENDING has no submitted_at)."""
+    """None for a review not yet submitted (PENDING has no submitted_at) or
+    one whose author's account is deleted."""
     raw = _object(item)
+    if raw.get("user") is None:
+        return None
     review_id = _comment_id(raw.get("id"))
     login = _object(raw.get("user")).get("login")
     if not isinstance(login, str) or _LOGIN.fullmatch(login) is None:

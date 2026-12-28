@@ -12,6 +12,81 @@
 3. Record evidence on the relevant revision, what it covers and what remains
    unknown. Reuse a previous measurement only when its inputs still match.
 
+## Release a bootstrap follow-up
+
+For a GitHub project using [bootstrap](../docs/factory.example.md), switch
+to `mode: hardening` and retain `follow_up.backlog_label`. The switch leaves
+parked issues open. To release one, remove its backlog label (by default
+`hardening-backlog`) and add the project's intake label (by default
+`factory:ready`). While the backlog label remains, both [standard intake](../tests/test_feeder.py)
+and [natural intake](../tests/test_natural_intake.py) skip the issue. The
+[stale sweep](../tests/test_followups.py) checks the label recorded at filing.
+
+With `follow_up.max_depth` set, the feeder parks an issue past the limit the first time it
+gets the intake label or the natural intake label, even one whose backlog label you removed.
+It comments with the depth and the limit. To build the issue anyway, have a trusted login
+add the intake label after the park; the feeder then removes the backlog label itself. The
+natural intake label releases nothing
+([intake cases](../tests/test_followup_depth.py)).
+
+## Check who may approve
+
+An approval is a go that lifts a cap or sends a held PR back, a hold ok, a retry,
+`from=approver` answers, or handed-off answers. While `approver_logins` is set in
+`orch.yml`, it alone decides who may give one on GitHub, with `github_app.enabled`
+on or off. A login that is only a `trusted_logins` key posts its bots' handoffs and
+approves nothing. With `approver_logins` unset and the switch off, any
+`trusted_logins` key may approve, except for the commands that always need the list
+(`/go`, `/qa`, handed-off answers). `approver_linear_users` is the list for Linear
+authors. While it is unset no Linear go lifts a cap, and `orch check-config` warns.
+An ordinary go needs only trust for `grok-bot`. So do abandoning a ticket and
+answering an unmeetable criterion, and starting a ticket needs only a login the
+project's `intake.trusted` allows. `ship: after:<approver>` names its own approver:
+the ok must come from a login that `trusted_logins` maps to that name.
+
+A held PR's ok must also come from a login the project's `factory.md` lists:
+`hold.approver`, or one of `hold.approvers` when several Factories share the repo.
+Each Factory accepts only the listed logins its own `orch.yml` trusts, and
+`orch check-config` refuses a file that lists none of them; a listed login it does
+not trust approves nothing there and is a warning. The held PR asks the first listed
+login that counts. Without `approver_logins`, a login that `hold.approvers` adds and
+that carries a harness bot in `trusted_logins` does not count. The list is read from
+the base branch, never from the PR, and a change to it is a change to a trust section.
+Add `approvers` only after every Factory on the repo runs a version that knows it: an
+older one accepts `approver` alone. The [list tests](../tests/test_hold_approvers.py)
+cover each case, and the [approver rule tests](../tests/test_approver_rule.py) drive the dispatcher through
+the rest.
+
+At each start a waiter asks the operating system whether its account can read
+`hosts.yml` in `approver_gh_config_dir`, or, with that unset, in the profile `gh`
+would use, and logs one `warning:` line when it can. It never opens the file and
+stops no job. The [profile check tests](../tests/test_approver_profile_check.py)
+cover each case.
+
+## Choose whose tickets a Factory takes
+
+On a `shared_repo: true` project the feeder and discovery take only tickets
+assigned to the people named in `orch.yml`. `intake.linear_assignees` must list
+Linear user ids for every Linear project, and a repo with GitHub issue intake must
+list logins in `intake.github_assignees`; `orch check-config` refuses the file
+otherwise. An unassigned ticket is taken by nobody. A GitHub issue with several
+assignees is taken by nobody either, even when all of them are listed, because every
+Factory must reach the same answer from the issue alone. The poll log says once to
+leave one assignee. An issue the Factory files itself is assigned to one of
+`github_assignees`.
+
+[Several Factories in one repo](../docs/architecture/ownership.md) covers the setup,
+the upgrade order, and handing a ticket from one Factory to another.
+
+Linear is asked only for matching tickets, in one search for all projects, so other
+people's tickets cost no issue read. The Linear webhook queue does not
+record who a ticket is assigned to, so an event on someone else's ticket still costs
+one read.
+Without `shared_repo`, both settings are optional filters on the feeder alone. The
+[intake](../tests/test_intake_assignees.py) and
+[discovery](../tests/test_assignee_discovery.py) tests cover each case and count
+the requests.
+
 ## Compare a draft with a QA brief
 
 Run `orch check-ticket --repo owner/name --draft draft.md --existing-brief brief.md`
@@ -622,6 +697,23 @@ reach boot, bundle, or settlement (including `blocked`), the checklist reports
 separately via [`scripts/qa_stage_watch.py`](../scripts/qa_stage_watch.py) and
 the slow-lane triage table below rather than repeating setup or trust recovery.
 
+## Read a paused account
+
+A pause named `usage limit until <time>` lasts until the reset the CLI printed,
+else until the account's full window resets, else one hour. A pause named
+`provider outage until <time>` follows a run that ended on an overloaded or
+unreachable provider. It lasts 5, 10, 20 and then 30 minutes while the outage goes
+on. Neither charges the job an attempt, but each job row is free only six times
+for the same thing: an outage, a limit held for the default hour, or a limit that
+names the same reset again because its pause was lifted early. Then the usual
+retry rule applies, and attempt 2 has six of its own. When one account serves the
+lane, that is about 5.6 hours of outage or 14 of a limit with no reset before the
+ticket is stuck; with more accounts it is less. A clock time without a zone or
+date from another device is not used as a reset. The [message
+list](../lib/lane_limit.py) covers Claude Code, Codex and Cursor. A Gemini outage
+still counts as a failed attempt. The [tests](../tests/test_provider_outage.py)
+hold the vendor texts and their dates.
+
 ## Triage a slow QA lane
 
 Open the ticket card to see the [newest running or queued primary QA run](../tests/test_dashboard_ticket_view.py)
@@ -848,6 +940,32 @@ keeps it parked rather than auto-releasing the gate.
   overrule and independent review with all holds intact
   ([recovery tests](../tests/test_qa_overrule_disposition.py)).
 
+## End a hung poller
+
+[orch-poll.service](../deploy/orch-poll.service) restarts a poller that finished no
+step for 30 minutes; `journalctl --user -u orch-poll` then shows the stack it hung in
+([beats](../lib/watchdog.py), [tests](../tests/test_watchdog.py)). A poller started by
+`deploy/poller-service.sh` has no such watchdog.
+
+## Change settings from Mission Control
+
+Mission Control writes only `orch.local.yml` and `machines.local.yml`, never the
+base files, wherever the settings live. Every writer holds
+[`config_move.settings_lock`](../lib/config_move.py), whose docstring gives the
+order of all the locks involved.
+
+The fields of `orch.yml` the page may change are the `EDITABLE` numbers in
+[orch_yml.py](../lib/orch_yml.py). A new key must be listed there or in
+`TERMINAL_ONLY`, which holds everything about trust, access and where code runs.
+Such a change reads `applied` only once a restarted poller reports the settings
+that were written; otherwise the [writer](../lib/orch_settings.py) puts the
+previous overlay back, unless someone has edited it since, and records `failed`.
+`changed` means the settings differ from the ones the page showed: reload and
+ask again. Remove an account that `machines.yml` itself declares in the
+terminal; an overlay cannot take it away. The
+[writer tests](../tests/test_orch_settings.py) cover conflicts, rollback,
+concurrent writers and a kill during the write.
+
 ## Refresh a live dashboard handler
 
 For explicitly authorized maintenance, a host administrator can run
@@ -867,6 +985,23 @@ run `refresh` with its approved SHA-256. Recovery verifies health and release
 identity even for older handlers without QA detail. It replaces the saved
 file only after verification succeeds. The [service tests](../tests/test_dashboard_http_service.py)
 cover both recovery paths.
+
+## Dashboard sign-ins
+
+A dashboard sign-in [survives a restart](../tests/test_dashboard_session_default_store.py)
+and lasts 90 days from its last use. The session files live in the unit's
+state directory, or in `DASHBOARD_SESSION_STORE` when that is set. `refresh`
+replaces the handler but not the unit, so only `install` adds the state directory.
+
+A session [belongs to its browser cookie](../tests/test_dashboard_session_devices.py)
+and works from every address in `DASHBOARD_ACTION_CLIENTS`. `Sign out` ends it in
+that browser. `Sign out all devices` ends every session and every sign-in still
+under way. If the dashboard could not remove a session, the page says so.
+
+To cut off a lost device, use `Sign out all devices`. Revoking the GitHub grant stops
+its GitHub actions but [does not end its session](../tests/test_dashboard_github_token.py).
+If an address was removed from `DASHBOARD_ACTION_CLIENTS`, also sign out all devices
+before going back to an older server release.
 
 ## Hand off without losing evidence
 

@@ -20,6 +20,7 @@ from lib.dispatcher import (
     TicketRef,
     TrackedTicket,
 )
+from lib.dispatch.types import ForeignTicketError
 from lib.factory_md import FactoryConfig
 from lib.hook_t7 import ERROR_LIMIT, T7Hook
 from lib.hook_t8 import ShipRequest, Shipper, T8Hook
@@ -105,6 +106,10 @@ class FakeReviewActions:
         del ticket
         self.events.append(f"is-merged:{head}")
         return head in self.merged_heads
+
+    def base_moved(self, ticket: TrackedTicket, *, base: str, head: str) -> bool:
+        del ticket, base, head
+        return False
 
     def merge(
         self,
@@ -1638,6 +1643,23 @@ def test_p14_review_shipper_raises_unless_every_gate_holds(
         ).fetchone()[0] == 0
 
 
+def test_an_ok_waits_out_a_run_that_is_still_going_and_fails_on_one_that_needs_a_person(tmp_path: Path) -> None:
+    actions = FakeReviewActions()
+    _dispatcher, _queue, shipper, source, fresh = accepted(tmp_path, actions)
+
+    def reads(*unsettled: str) -> None:
+        ci = CIResult("pending", pending=unsettled, unsettled=unsettled)
+        source.tickets = (replace(fresh, ci={HEAD_A: ci}),)
+
+    reads("ci.yml (in_progress)")
+    with pytest.raises(RetryableStateError, match="not green yet"):
+        shipper.inner.ship(ship_request())
+    reads("ci.yml (startup_failure) needs a rerun")
+    with pytest.raises(ShipError, match="needs a rerun"):
+        shipper.inner.ship(ship_request())
+    assert actions.fast_forwards == [] and actions.merges == []
+
+
 class SnapshotThenFreshSource(FakeSource):
     """The poll reads the snapshot; every later read is the fresh ticket."""
 
@@ -1832,6 +1854,25 @@ def test_r1b1_c_main_already_at_the_head_is_shipped_without_a_second_fast_forwar
     assert actions.states[-2:] == ["merged", "merged"]
     assert FakeBot(queue, "grok").drain() == []
     assert delivery.jobs == []
+
+
+def test_a_ship_refused_before_it_was_sent_can_be_asked_for_again(tmp_path: Path) -> None:
+    actions = FakeReviewActions()
+    delivery = FakeGrokDelivery()
+    actions.fast_forward_error = ForeignTicketError("not written")
+    source = FakeSource(ticket(
+        say("brief-1", BRIEF, "grok-login", 0),
+        approve("verdict-1", HEAD_A, 1),
+        say("ok-1", OK.format(head=HEAD_A), "tracy-login", 2),
+    ))
+    dispatcher, queue, _shipper = wired(tmp_path, actions, source, grok_delivery=delivery)
+    in_review(queue, HEAD_A)
+
+    dispatcher.poll_once(source)
+    assert "ok-1" not in outcomes(queue) and delivery.jobs == []
+    actions.fast_forward_error = None
+    dispatcher.poll_once(source)
+    assert outcomes(queue)["ok-1"] == "shipped"
 
 
 def test_review_shipper_raises_on_merge_error_and_never_retries(

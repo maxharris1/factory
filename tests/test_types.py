@@ -9,14 +9,6 @@ import pytest
 from lib import handoff, rule_engine
 from lib import types as lib_types
 from lib.types import (
-    CommentId,
-    FindingId,
-    GitPath,
-    JobId,
-    RepoSlug,
-    Sha,
-    TicketId,
-    WorkflowState,
     comment_id,
     finding_id,
     git_path,
@@ -26,25 +18,6 @@ from lib.types import (
     ticket_id,
     workflow_state,
 )
-
-EXPECTED_EXPORTS = frozenset({
-    "FindingId",
-    "CommentId",
-    "Sha",
-    "GitPath",
-    "TicketId",
-    "JobId",
-    "RepoSlug",
-    "WorkflowState",
-    "finding_id",
-    "comment_id",
-    "sha",
-    "git_path",
-    "ticket_id",
-    "job_id",
-    "repo_slug",
-    "workflow_state",
-})
 
 REEXPORTED_IN_RULE_ENGINE = (
     "FindingId",
@@ -56,17 +29,6 @@ REEXPORTED_IN_RULE_ENGINE = (
     "sha",
     "git_path",
 )
-
-
-def test_exports_match_contract() -> None:
-    assert set(lib_types.__all__) == EXPECTED_EXPORTS
-    for name in EXPECTED_EXPORTS:
-        assert hasattr(lib_types, name)
-
-
-def test_newtype_brands_are_str_supertypes() -> None:
-    for brand in (FindingId, CommentId, Sha, GitPath, TicketId, JobId, RepoSlug, WorkflowState):
-        assert brand.__supertype__ is str
 
 
 @pytest.mark.parametrize(

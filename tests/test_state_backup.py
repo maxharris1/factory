@@ -122,6 +122,40 @@ def test_restore_db_restores_a_missing_db(tmp_path: Path, capsys) -> None:
     assert _dedupe_keys(lost) == ["t1:build"]
 
 
+def test_restore_db_sets_aside_a_lost_databases_wal(tmp_path: Path, capsys) -> None:
+    db, dest = tmp_path / "state" / "orch.db", tmp_path / "share" / "orch.db"
+    db.parent.mkdir()
+    with closing(sqlite3.connect(db, isolation_level=None)) as writer:
+        writer.execute("PRAGMA journal_mode = WAL")
+        writer.execute("CREATE TABLE claims (id INTEGER)")
+        backup(db, dest)
+        writer.execute("INSERT INTO claims VALUES (1)")
+        wal = Path(f"{db}-wal").read_bytes()
+        db.unlink()
+
+        assert cli.main(["restore-db", "--db", str(db), "--backup", str(dest)]) == 0
+
+    with closing(sqlite3.connect(db)) as restored:
+        assert restored.execute("SELECT count(*) FROM claims").fetchone() == (0,)
+    [aside] = db.parent.glob("orch.db-wal.stale-*")
+    assert aside.read_bytes() == wal, "the lost database's last commits are kept"
+    assert f"set aside {aside}" in capsys.readouterr().err
+
+
+def test_restore_deletes_empty_sidecars(tmp_path: Path) -> None:
+    _dispatcher, queue = _seeded(tmp_path)
+    dest = tmp_path / "share" / "orch.db"
+    backup(queue.path, dest)
+    lost = tmp_path / "rebooted" / "orch.db"
+    lost.parent.mkdir()
+    for suffix in ("-wal", "-shm", "-journal"):
+        Path(f"{lost}{suffix}").touch()
+
+    restore(dest, lost)
+
+    assert [path.name for path in lost.parent.glob("orch.db*")] == ["orch.db"]
+
+
 def test_restore_db_refuses_an_existing_db(tmp_path: Path, capsys) -> None:
     _dispatcher, queue = _seeded(tmp_path)
     dest = tmp_path / "share" / "orch.db"

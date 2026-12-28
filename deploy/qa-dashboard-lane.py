@@ -28,8 +28,10 @@ from lib.device_pool import SLOTS_TABLE, DevicePool  # noqa: E402
 from lib.dispatch.schema import StateSchema  # noqa: E402
 from lib.feeder import ensure_tables as ensure_feeder_tables  # noqa: E402
 from lib.job_state import RUN_DIED, record_job_event  # noqa: E402
-from lib.machines_yml import load_machines_yml  # noqa: E402
+from lib.machines_yml import Device, MachinesConfig, load_machines_yml  # noqa: E402
+from lib.qa_proof_placement import JOB_CAPABILITIES, measure_host_capabilities  # noqa: E402
 from lib.queue import JobRequest, SQLiteJobQueue  # noqa: E402
+from lib.remote import Exchanged  # noqa: E402
 from lib.role_context import KnowledgeContext, KnowledgeFact, knowledge_record  # noqa: E402
 
 REPO = "maxharris1/factory"
@@ -154,6 +156,9 @@ TREE_EMPTY_PACK = ROOT / "tests" / "fixtures" / "dashboard_tree" / "empty.json"
 TREE_PREFIX = "/tickets-tree"
 TREE_EMPTY_PREFIX = "/tickets-tree-empty"
 INBOX_BRIEFS_PREFIX = "/inbox-briefs"
+INBOX_CAPABILITY_PREFIX = "/inbox-capability"
+CAPABILITY_DEVICE = Device("qa-host", 2, {"claude": "claude-bot"}, ssh_alias="qa-host")
+CAPABILITY_HELD, CAPABILITY_FREE = "301", "302"
 TICKET_QA_PREFIX = "/ticket-qa"
 INBOX_BRIEFS_READY = {
     "201": {
@@ -285,6 +290,13 @@ AUTH_TOKEN = "gho_QaLaneApproverToken"
 AUTH_USER_CODE = "QALN-0001"
 DRAWER_JOBS = ("live", "missing", "none")
 DRAWER_REPLAY = "replay"
+DRAWER_THOUGHTS_TICKET = "10"
+DRAWER_THOUGHTS = (
+    {"kind": "thinking", "text": "Claude weighs the smallest fix first.", "duration_ms": 1234},
+    {"kind": "thinking", "text": "Codex plans the regression test.", "duration_ms": 2000},
+    {"kind": "thinking", "text": "Cursor checks who calls the parser.", "duration_ms": 3000},
+    {"kind": "thinking", "text": None, "duration_ms": None},
+)
 DRAWER_PAUSED = "none"
 DRAWER_PAUSED_ATTENTION = {"quiet_seconds": 0, "stuck": False, "looping": False, "tests_failing": False, "paused": True}
 DRAWER_REPLAY_STEER = {"kind": "steer", "actor": "qa-approver", "op": "pause", "text": None, "status": "queued",
@@ -630,8 +642,13 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
         timeout_seconds=600, detail=json.dumps({"live": list(DRAWER_QA_LIVE_SCENARIOS)}),
     ), dedupe_key="qa-lane-4-live-qa")
     live_qa = queue.claim("qa").id
+    queue.enqueue(JobRequest(
+        repo=REPO, ticket_id=DRAWER_THOUGHTS_TICKET, action="build", recipient="claude",
+        source_comment_id="qa-10-thoughts", timeout_seconds=600,
+    ), dedupe_key="qa-lane-10-thoughts")
+    jobs["thoughts"] = queue.claim("claude").id
     queue.finish(live_qa, owner="qa", handoff_comment_id=DRAWER_QA_LIVE_COMMENT)
-    pool = DevicePool(queue, load_machines_yml(ROOT / "machines.yml")[0])
+    pool = DevicePool(queue, load_machines_yml(ROOT / "machines.yml", allow_template=True)[0])
     with queue.connect() as connection:
         connection.execute(
             f"INSERT INTO {SLOTS_TABLE} (job_id, device, harness, os_user, placed_at) VALUES (?, ?, ?, ?, ?)",
@@ -657,6 +674,7 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
             insert_telemetry(connection, jobs[name], recipient, now, None if name == "none" else directory,
                              attention=DRAWER_PAUSED_ATTENTION if name == DRAWER_PAUSED else None,
                              **DRAWER_TELEMETRY.get(name, {}))
+        insert_telemetry(connection, jobs["thoughts"], "claude", now, replay / jobs["thoughts"])
         jobs[DRAWER_REPLAY] = connection.execute(
             "SELECT id FROM jobs WHERE repo = ? AND ticket_id = '4' AND action = 'build' AND state = 'done'", (REPO,),
         ).fetchone()[0]
@@ -671,6 +689,8 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
     (run / "drawer.json").write_text(json.dumps(jobs), encoding="utf-8")
     for offset, record in DRAWER_TRANSCRIPT:
         emit(run, {"ts": now - 30 + offset, **record})
+    for record in DRAWER_THOUGHTS:
+        emit(run, record, name="thoughts")
     for _ in range(3):
         emit(run, name=DRAWER_REPLAY)
     emit(run, DRAWER_REPLAY_STEER, name=DRAWER_REPLAY)
@@ -1233,7 +1253,7 @@ class SignInLane:
             if path == lane.prefix or path.startswith(f"{lane.prefix}/"):
                 lane.control(handler, path)
                 return
-            if handler._cookie(LANE_COOKIE) != lane.name:
+            if lane.name not in handler._cookies(LANE_COOKIE):
                 getattr(base, method)(handler)
                 return
             real, handler.server = handler.server, lane.server
@@ -1650,6 +1670,52 @@ def seed_inbox_briefs(db: Path, evals: Path, now: float) -> tuple[dict, dict]:
     return initial, polled
 
 
+class DockerProbe:
+    """Answers the poller's `docker info` probe over SSH with one exit code."""
+
+    def __init__(self, exit_code: int):
+        self.exit_code = exit_code
+
+    def exchange(self, argv, *, timeout, input=b""):
+        return Exchanged(0, (
+            f"ORCH-PROOF-BEGIN\nORCH-PROOF-USER claude-bot\nORCH-PROOF-CAP 0 {self.exit_code}\nORCH-PROOF-END\n"
+        ).encode(), "")
+
+
+def seed_inbox_capability(db: Path, evals: Path, now: float) -> tuple[dict, dict]:
+    """The snapshots before and after a host qualifies, each following a real probe and claim pass."""
+    queue = SQLiteJobQueue(db, clock=lambda: now)
+    StateSchema(state_path=db, connect=queue.connect).initialize()
+    machines = MachinesConfig(devices=(CAPABILITY_DEVICE,))
+    pool = DevicePool(queue, machines)
+    for ticket, detail in ((CAPABILITY_HELD, {JOB_CAPABILITIES: {"docker": 1800}}), (CAPABILITY_FREE, {})):
+        with queue.connect() as connection:
+            connection.execute(
+                "INSERT INTO tracked_tickets (repo, ticket_id, tracker, tracked_at) VALUES (?, ?, 'github', ?)",
+                (REPO, ticket, now - 60),
+            )
+            connection.execute(
+                "INSERT INTO ticket_state (repo, ticket_id, gate_count, workflow_state) VALUES (?, ?, 0, 'building')",
+                (REPO, ticket),
+            )
+        queue.enqueue(JobRequest(
+            repo=REPO, ticket_id=ticket, action="build", recipient="claude", source_comment_id=f"qa-{ticket}",
+            timeout_seconds=600, detail=json.dumps(detail),
+        ), dedupe_key=f"qa-lane-{ticket}")
+    config, job_states, poll_seconds, orch = dashboard_cli.load_config(None, "qa-lane")
+
+    def after_probe(exit_code: int) -> dict:
+        measure_host_capabilities(queue.connect, DockerProbe(exit_code), machines, {"docker"}, now)
+        while pool.claim("claude") is not None:
+            pass
+        return dashboard_cli.collect(
+            db, now=now, evals_dir=evals, refresh_seconds=config.refresh_seconds,
+            job_states=job_states, poll_seconds=poll_seconds, orch=orch,
+        )
+
+    return after_probe(1), after_probe(0)
+
+
 def seed_inbox_acts(db: Path, evals: Path, now: float) -> None:
     seed_inbox_briefs(db, evals, now)
     with sqlite3.connect(db) as connection:
@@ -1733,6 +1799,8 @@ def main() -> int:
     MountedSite(run / "inbox-briefs", briefs_initial, INBOX_BRIEFS_PREFIX, poll, lambda _s: briefs_polled).mount(
         http, server
     )
+    held, placed = seed_inbox_capability(run / "inbox-capability.db", evals, now)
+    MountedSite(run / "inbox-capability", held, INBOX_CAPABILITY_PREFIX, poll, lambda _s: placed).mount(http, server)
     drawer = SessionDrawer(http, run / "session-drawer", now)
     drawer.mount(server)
     InboxActs(http, run / "inbox-acts", evals, now).mount(server)
@@ -1752,6 +1820,7 @@ def main() -> int:
     print(f"tickets tree: http://127.0.0.1:{actual_port}{TREE_PREFIX}/tickets.html", flush=True)
     print(f"tickets tree empty: http://127.0.0.1:{actual_port}{TREE_EMPTY_PREFIX}/tickets.html", flush=True)
     print(f"inbox briefs: http://127.0.0.1:{actual_port}{INBOX_BRIEFS_PREFIX}/inbox.html", flush=True)
+    print(f"inbox capability: http://127.0.0.1:{actual_port}{INBOX_CAPABILITY_PREFIX}/inbox.html", flush=True)
     print(f"session drawer: http://127.0.0.1:{actual_port}{DRAWER_PREFIX}/", flush=True)
     print(f"inbox acts: http://127.0.0.1:{actual_port}{INBOX_ACTS_PREFIX}/", flush=True)
     print(" ".join(f"{name}: {job}" for name, job in drawer.jobs.items()), flush=True)

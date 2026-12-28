@@ -44,6 +44,33 @@ query FactoryPoll(
   }
 }
 """.strip()
+# The search for a config with a shared repo: the filter also names whose
+# tickets count, and each hit says who it is assigned to.
+LINEAR_ASSIGNED_SEARCH_QUERY = """
+query FactoryPollAssigned(
+  $term: String!,
+  $first: Int!,
+  $after: String,
+  $filter: IssueFilter!,
+  $includeComments: Boolean!
+) {
+  searchIssues(
+    term: $term,
+    first: $first,
+    after: $after,
+    filter: $filter,
+    includeComments: $includeComments
+  ) {
+    nodes {
+      id
+      identifier
+      project { id }
+      assignee { id }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+""".strip()
 LINEAR_ISSUE_QUERY = """
 query FactoryIssue($id: String!) {
   issue(id: $id) {
@@ -53,6 +80,7 @@ query FactoryIssue($id: String!) {
     description
     gitBranchName: branchName
     project { id }
+    assignee { id }
     state { id type position }
     team {
       states { nodes { id name type position } }
@@ -135,6 +163,7 @@ query FactoryOpenIssuesUpdatedSince(
   }
 }
 """.strip()
+LINEAR_ASSIGNEE_QUERY = "query($issue: String!) { issue(id: $issue) { assignee { id } } }"
 LINEAR_CLOSED_AT = {"canceled": "canceledAt", "completed": "completedAt"}
 LINEAR_READY_MUTATION = """
 mutation FactoryReadyForReview($issue: String!, $state: String!) {
@@ -149,7 +178,9 @@ LINEAR_COMPLEXITY_PER_HOUR = 3_000_000
 LINEAR_SHARE = 0.5
 LINEAR_DISCOVERY_SHARE = 0.25
 LINEAR_SEARCH_COMPLEXITY = 116
-LINEAR_ISSUE_COMPLEXITY = 779
+LINEAR_ASSIGNED_SEARCH_COMPLEXITY = 171
+LINEAR_ISSUE_COMPLEXITY = 781
+LINEAR_ASSIGNEE_COMPLEXITY = 5
 LINEAR_COMMENTS_COMPLEXITY = 505
 LINEAR_STATES_COMPLEXITY = 250
 LINEAR_OPEN_ISSUES_COMPLEXITY = 250
@@ -364,6 +395,53 @@ def _hit_project(
     return projects.get(project_id) if isinstance(project_id, str) else None
 
 
+def assigned_search(projects: Mapping[str, Project]) -> tuple[str, dict[str, object]] | None:
+    """The search over these Linear projects, with the variables that scope it.
+
+    One request covers them all: a shared repo's projects are grouped by whose
+    tickets this Factory takes, one `or` branch per group. None when that is
+    nobody's in every project."""
+    if not any(project.shared_repo for project in projects.values()):
+        return LINEAR_SEARCH_QUERY, {"projectIds": tuple(projects)}
+    groups: dict[frozenset[str] | None, list[str]] = {}
+    for project_id, project in projects.items():
+        takers = project.linear_takers(project_id) if project.shared_repo else None
+        if takers != frozenset():
+            groups.setdefault(takers, []).append(project_id)
+    if not groups:
+        return None
+    branches: list[dict[str, object]] = []
+    for takers, project_ids in groups.items():
+        branch: dict[str, object] = {"project": {"id": {"in": sorted(project_ids)}}}
+        if takers is not None:
+            branch["assignee"] = {"id": {"in": sorted(takers)}}
+        branches.append(branch)
+    return LINEAR_ASSIGNED_SEARCH_QUERY, {
+        "filter": {"state": {"type": {"nin": ["completed", "canceled"]}}, "or": branches}
+    }
+
+
+def issue_assignees(issue: Mapping[str, Any]) -> tuple[str, ...] | None:
+    """The issue's assignee as a tuple: () is unassigned, None not in the answer."""
+    if "assignee" not in issue:
+        return None
+    assignee = issue["assignee"]
+    if assignee is None:
+        return ()
+    user_id = assignee.get("id") if isinstance(assignee, dict) else None
+    return (user_id,) if isinstance(user_id, str) and user_id else None
+
+
+def issue_is_ours(issue: Mapping[str, Any], project: Project) -> bool:
+    """Whether discovery may read this issue on: on a shared repo, only one
+    assigned to a person this Factory takes tickets from."""
+    if not project.shared_repo:
+        return True
+    value = issue.get("project")
+    takers = project.linear_takers(value.get("id") if isinstance(value, dict) else None)
+    return bool(takers and takers.intersection(issue_assignees(issue) or ()))
+
+
 def _reconcile_pass(
     unread: frozenset[str] | None,
     listed: frozenset[str] | None,
@@ -389,8 +467,12 @@ def _linear_ref_key(ref: TicketRef) -> tuple[str, str]:
 def _linear_request_complexity(query: object) -> int:
     if query == LINEAR_SEARCH_QUERY:
         return LINEAR_SEARCH_COMPLEXITY
+    if query == LINEAR_ASSIGNED_SEARCH_QUERY:
+        return LINEAR_ASSIGNED_SEARCH_COMPLEXITY
     if query == LINEAR_COMMENTS_QUERY:
         return LINEAR_COMMENTS_COMPLEXITY
+    if query == LINEAR_ASSIGNEE_QUERY:
+        return LINEAR_ASSIGNEE_COMPLEXITY
     if query == LINEAR_STATES_QUERY:
         return LINEAR_STATES_COMPLEXITY
     if query in (LINEAR_OPEN_ISSUES_QUERY, LINEAR_OPEN_ISSUES_UPDATED_QUERY):

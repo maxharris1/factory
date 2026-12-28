@@ -808,7 +808,7 @@ def test_app_trust_off_replay_matches_dispatcher_approver_authorization(
     c1_dir = tmp_path / "case1"
     c1_dir.mkdir()
     d1, q1 = max_dispatcher(c1_dir)
-    run_two_answers(c1_dir, d1, q1, "grok-login")
+    run_two_answers(c1_dir, d1, q1, "maxharris1")
 
     c2_dir = tmp_path / "case2"
     c2_dir.mkdir()
@@ -832,13 +832,16 @@ def test_app_trust_off_replay_matches_dispatcher_approver_authorization(
         question="Proceed?",
         options=("Yes", "No"),
         choice="Overrule the finding: accepted.",
-        answerer="grok-login",
+        answerer="maxharris1",
         answered_at=T0 + 1,
         url="https://github.com/owner/repo/pull/1#issuecomment-g1",
         answer_id="g1",
         position=0,
     )
-    go_approver = max_comment("g1", max_body("overrule", "accepted."), author="grok-login", created_at=T0 + 1)
+    go_approver, go_unlisted = (
+        max_comment("g1", max_body("overrule", "accepted."), author=author, created_at=T0 + 1)
+        for author in ("maxharris1", "grok-login")
+    )
     rebase_approver = max_comment(
         "r1",
         "<!-- orch:v1 kind=rebase from=approver role=approver -->\nRebase now.",
@@ -865,6 +868,17 @@ def test_app_trust_off_replay_matches_dispatcher_approver_authorization(
             approvals=d1.approvals,
         )
     ) == 1
+    assert (
+        claims_from_accepted_sources(
+            reg,
+            "owner/repo",
+            "1",
+            (AcceptedCommentSource(go_unlisted, "overruled-finding", MAX_HEAD, decisions=(go_decision,)),),
+            trusted_logins=d1.trusted_logins,
+            approvals=d1.approvals,
+        )
+        == ()
+    )
     assert len(
         claims_from_accepted_sources(
             reg,

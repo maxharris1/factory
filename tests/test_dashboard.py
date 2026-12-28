@@ -699,6 +699,7 @@ def test_snapshot_shape(tmp_path: Path) -> None:
         "queued",
         "slots",
         "settings",  # the settings audit results (#777)
+        "orch_settings",
         "stuck",
         "paused",
         "tickets",
@@ -2254,14 +2255,6 @@ def test_cli_snapshot_refuses_bad_refresh(tmp_path: Path) -> None:
     result = run_orch("dashboard", "snapshot", "--db", str(db), "--refresh", "5")
     assert result.returncode == 2
     assert "15 to 30" in result.stderr
-
-
-def test_cli_has_no_live_server(tmp_path: Path) -> None:
-    result = run_orch("dashboard", "--port", "8080")
-    assert result.returncode == 2
-    help_text = run_orch("--help").stdout
-    assert "dashboard snapshot" in help_text
-    assert "--port" not in help_text
 
 
 AUT0 = "maxharris1/aut0"

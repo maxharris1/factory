@@ -323,7 +323,7 @@ POLLED = POLLING.replace(
     "    } else if (kind === 'poll') {",
     "    } else if (kind === 'release') {\n"
     "      heldTickets.splice(0).forEach(release => release());\n"
-    "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+    "      await new Promise(resolve => realSetTimeout(resolve, 0));\n"
     "    } else if (kind === 'count') {\n"
     "      steps.push({tickets: ticketFetches});\n"
     "    } else if (kind === 'poll') {",

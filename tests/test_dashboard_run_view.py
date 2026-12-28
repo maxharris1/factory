@@ -49,17 +49,23 @@ HARNESS = _patched(STORY_HARNESS, [
      "        activity: activity && activity.open ? leaves(activity) : null,\n"
      "        statusLines: walk(thread, n => n.className === 'rv-running' && !n.hidden).length,\n"
      "        running: running && !running.hidden ? leaves(running) : null,\n"
+     "        expanded: walk(thread, n => n.className === 'rv-fold').map(n => n.attrs['aria-expanded']),\n"
      "        running_after_rows: running ? thread.children.indexOf(running) > thread.children.indexOf(find(thread, n => n.tagName === 'ol')) : false,\n"
      "        square: running ? walk(running, n => n.className === 'rv-square').map(sq => ({hidden: sq.attrs['aria-hidden'], cells: sq.children.length})) : [],\n"
      "        steer_kids: walk(thread, n => n.className === 'rv-steer').map(n => n.children.map(c => c.className))}});\n"
      "    } else if (kind === 'frame') {\n"
      "      const src = source(-1); src.readyState = 1;\n"
      "      src.emit('message', {data: JSON.stringify(arg), lastEventId: String(arg.seq)});\n"
+     "    } else if (kind === 'fold') {\n"
+     "      const row = find(ids.storyview, n => n.tagName === 'li' && n.attrs['data-seq'] === String(arg));\n"
+     "      fire(find(row, n => n.className === 'rv-fold'), 'click');\n"
      "    } else if (kind === 'scroll') {\n"
      "      const thread = find(ids.storyview, n => n.attrs.id === 'run-thread');\n"
      "      Object.assign(thread, arg); fire(thread, 'scroll');\n"
      "    } else if (kind === 'reopen') {\n"
      "      const src = source(-1); src.readyState = 1; src.emit('open', {});\n"
+     "    } else if (kind === 'signed-out') {\n"
+     "      evalsAnswer['/api/session'] = {status: 200, body: {signed_in: false}};\n"
      "    } else if (kind === 'end') {\n"
      "      source(-1).emit('end', {data: ''});\n"
      "    } else if (kind === 'error') {\n"
@@ -356,14 +362,44 @@ def test_activity_keeps_counting_a_twin_after_it_leaves_the_snapshot(tmp_path: P
     assert run["rows"] == []
 
 
-def _replayed(tmp_path: Path, events: list[tuple[float, dict]]) -> list[dict]:
-    path = tmp_path / "replay" / "stream.jsonl"
-    path.parent.mkdir()
+def _replayed(tmp_path: Path, events: list[tuple[float, dict]], harness: str = "claude") -> list[dict]:
+    path = tmp_path / f"replay-{harness}" / "stream.jsonl"
+    path.parent.mkdir(parents=True)
     scrub = Scrubber({})
-    summary = Summary("claude", scrub, replay=Replay(EventLog(path, log=lambda _line: None, records=True), scrub))
+    summary = Summary(harness, scrub, replay=Replay(EventLog(path, log=lambda _line: None, records=True), scrub))
     for now, event in events:
         summary.feed(event, now)
     return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+THOUGHTS = {
+    "claude": ({"type": "assistant", "thinking_duration_ms": 1234, "message": {"id": "m", "content": [
+        {"type": "thinking", "thinking": "Claude weighs the callers.", "signature": "SIG"}]}},),
+    "codex": ({"type": "item.completed", "item": {"id": "item_1", "type": "reasoning", "text": "Codex plans the fix."}},),
+    "cursor": ({"type": "thinking", "subtype": "delta", "text": "Cursor reads "},
+               {"type": "thinking", "subtype": "delta", "text": "the tests."},
+               {"type": "thinking", "subtype": "completed"}),
+}
+EMPTY_THOUGHT = {"type": "assistant", "message": {"id": "e", "content": [{"type": "thinking", "thinking": ""}]}}
+
+
+@needs_node
+def test_each_providers_thought_opens_and_closes(tmp_path: Path) -> None:
+    records = [record for harness, events in THOUGHTS.items()
+               for record in _replayed(tmp_path, [(100.0, event) for event in events], harness)]
+    records += _replayed(tmp_path / "empty", [(100.0, EMPTY_THOUGHT)])
+    bodies = ["Claude weighs the callers.", "Codex plans the fix.", "Cursor reads the tests.", "No thought text was recorded."]
+    assert [record["text"] for record in records] == [*bodies[:3], None]
+    actions = _frames(*({**record, "seq": seq} for seq, record in enumerate(records, 1)))
+    folds = [action for seq in range(1, 5) for action in (["fold", seq], RUN)]
+    closed, *steps = _view(tmp_path, [*actions, RUN, *folds, *folds])
+    assert closed["expanded"] == ["false"] * 4
+    assert [row["text"][1:] for row in closed["rows"]] == [["show"]] * 4
+    for step, view in enumerate(steps):
+        opened = [seq <= step if step < 4 else seq > step - 4 for seq in range(4)]
+        assert view["expanded"] == [str(is_open).lower() for is_open in opened]
+        assert [row["text"][1:] for row in view["rows"]] == [
+            ["hide", body] if is_open else ["show"] for is_open, body in zip(opened, bodies)]
 
 
 def _spawn(*calls: str) -> dict:
@@ -465,3 +501,14 @@ def test_pause_resume_and_stop_render_as_one_line_markers_and_a_nudge_keeps_its_
         ["rv-marker rv-marker-pause"],
         ["rv-steer-box rv-steer-muted"],
     ]
+
+
+@needs_node
+def test_a_stream_closed_by_a_sign_out_elsewhere_asks_for_a_sign_in_and_does_not_end_the_run(tmp_path: Path) -> None:
+    _, out = _threads(tmp_path, _job_snapshot(tmp_path), SIGNED_IN, actions=[
+        ["frame", SAY], RUN, ["signed-out", None], ["error", 2], ["settle", None], RUN])
+    live, closed = [step["run"] for step in out["steps"] if "run" in step]
+    thread = [step["thread"] for step in out["steps"] if "thread" in step][-1]
+    assert (live["badge"], closed["badge"]) == ("LIVE", "LIVE")
+    assert "Sign in to read this run." in thread["text"] and "Your sign-in has ended." in thread["text"]
+    assert "How this run ended" not in thread["text"]

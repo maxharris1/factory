@@ -20,6 +20,7 @@ from lib.handoff import STATES as WORKFLOW_STATES
 from lib.machines_yml import Device, MachinesConfig
 from lib import queue as queue_module
 from lib.queue import JobRequest, QueueError, SQLiteJobQueue
+from lib.wait import open_queue
 
 
 def make_queue(path: Path, now: list[float]) -> SQLiteJobQueue:
@@ -1745,3 +1746,71 @@ def test_db_check_invariants_reports_each_violation_class(
         assert lines.count(line) == 1, line
     assert lines[-1] == "5 violation(s)"
     assert _db_snapshot(path) == before
+
+
+def test_connections_are_reused_only_inside_the_block_and_only_when_free(tmp_path: Path) -> None:
+    created = SQLiteJobQueue(tmp_path / "q.db", clock=lambda: 1.0)
+    for queue in (created, open_queue(created.path)):
+        with queue.reuse_connections():
+            with queue.connect() as first:
+                with queue.connect() as nested:
+                    assert nested is not first
+            with queue.reuse_connections(), queue.connect() as again:
+                assert again in (first, nested)
+            elsewhere: list[sqlite3.Connection] = []
+
+            def other_thread() -> None:
+                connection = queue.connect()
+                elsewhere.append(connection)
+                connection.close()
+
+            thread = threading.Thread(target=other_thread)
+            thread.start()
+            thread.join()
+            assert elsewhere[0] not in (first, nested)
+            borrowed = queue.connect()
+        for connection in (first, nested):
+            if connection is not borrowed:
+                with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                    connection.execute("SELECT 1")
+        borrowed.close()
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            borrowed.execute("SELECT 1")
+        assert queue.connect() not in (first, nested)
+    assert not (tmp_path / "q.db-wal").exists()
+
+
+def test_a_reused_connection_carries_nothing_over_from_its_last_use(tmp_path: Path) -> None:
+    path = tmp_path / "q.db"
+    queue = SQLiteJobQueue(path, clock=lambda: 1.0)
+    queue.enqueue(request(), dedupe_key="one")
+    with queue.reuse_connections():
+        connection = queue.connect()
+        (timeout,) = connection.execute("PRAGMA busy_timeout").fetchone()
+        connection.execute("PRAGMA busy_timeout = 0")
+        connection.row_factory = None
+        connection.isolation_level = None
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("DELETE FROM jobs")
+        connection.close()
+
+        with queue.connect() as again:
+            assert again is connection and not again.in_transaction
+            assert again.isolation_level == ""
+            assert again.execute("PRAGMA busy_timeout").fetchone()[0] == timeout
+            assert again.execute("SELECT count(*) AS n FROM jobs").fetchone()["n"] == 1
+            unread = again.execute("SELECT id FROM jobs UNION ALL SELECT 'x'")
+            unread.fetchone()
+
+        SQLiteJobQueue(path, clock=lambda: 1.0).enqueue(request(), dedupe_key="two")
+        with queue.connect() as later:
+            assert later is connection
+            assert later.execute("SELECT count(*) FROM jobs").fetchone()[0] == 2
+            later.execute("BEGIN IMMEDIATE")
+            later.execute("UPDATE jobs SET last_activity_at = 5")
+        with pytest.raises(sqlite3.ProgrammingError):
+            unread.fetchone()
+        with pytest.raises(RuntimeError), queue.connect() as failed:
+            failed.execute("DELETE FROM jobs")
+            raise RuntimeError
+        assert [row[0] for row in queue.connect().execute("SELECT last_activity_at FROM jobs")] == [5, 5]

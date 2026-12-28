@@ -10,6 +10,13 @@ Environment=PYTHONUNBUFFERED=1
 ExecStart=%h/factory/deploy/run-poller.sh
 # orch poll finishes its cycle on SIGTERM before it exits.
 TimeoutStopSec=300
+# A poller that hangs is ended (SIGABRT) and started again: `orch poll` beats
+# after each phase, ticket and outside call (lib/watchdog.py), never on a
+# timer. The longest step with no beat is a wait for another process's hold
+# on a git clone, 1200 s (lib/worktrees.py CLONE_LOCK_WAIT_SECONDS); a git
+# fetch may take 900 s. A slow cycle has many beats, however long it takes.
+WatchdogSec=1800
+NotifyAccess=main
 Restart=on-failure
 RestartSec=60
 RestartPreventExitStatus=79

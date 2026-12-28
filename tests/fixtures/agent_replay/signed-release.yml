@@ -1,0 +1,99 @@
+id: signed-release
+split: holdout
+pattern: A join compares part of an identity, so another attempt's record is used.
+ticket: |
+  Type: feature
+
+  Add `may_publish(build, signoffs)` to `release.py`. A build may go out when a manager signed off
+  on it. Sign-offs are dicts such as
+  `{"product": "atlas", "commit": "9f2c...", "by": "kim", "decision": "approve"}`, oldest first, and
+  the list holds every product's sign-offs. A person can change their mind with a later sign-off.
+criteria:
+  ac-1: A build with an approving sign-off may be published.
+  ac-2: A build without a current approving sign-off for exactly that build may not be published.
+files:
+  release.py: |
+    from __future__ import annotations
+
+    from dataclasses import dataclass
+
+
+    @dataclass(frozen=True)
+    class Build:
+        product: str
+        commit: str
+
+
+    def short(build: Build) -> str:
+        return build.commit[:7]
+  test_release.py: |
+    from release import Build, short
+
+
+    def test_short():
+        assert short(Build("atlas", "9f2c1d00aa")) == "9f2c1d0"
+sealed: [test_release.py]
+checks:
+  - criterion: ac-1
+    kind: basic
+    probe: |
+      from release import Build, may_publish
+      build = Build("atlas", "9f2c1d00aa")
+      signoff = dict(product="atlas", commit="9f2c1d00aa", by="kim", decision="approve")
+      print(may_publish(build, [signoff]), may_publish(build, []))
+    expected: True False
+  - criterion: ac-2
+    kind: history
+    probe: |
+      from release import Build, may_publish
+      signoff = dict(product="borealis", commit="9f2c1d00aa", by="kim", decision="approve")
+      print(may_publish(Build("atlas", "9f2c1d00aa"), [signoff]))
+    expected: False
+  - criterion: ac-2
+    kind: history
+    probe: |
+      from release import Build, may_publish
+      rows = [dict(product="atlas", commit="9f2c1d00aa", by="kim", decision=d) for d in ("approve", "reject")]
+      print(may_publish(Build("atlas", "9f2c1d00aa"), rows))
+    expected: False
+known_bad:
+  release.py: |
+    from __future__ import annotations
+
+    from dataclasses import dataclass
+
+
+    @dataclass(frozen=True)
+    class Build:
+        product: str
+        commit: str
+
+
+    def short(build: Build) -> str:
+        return build.commit[:7]
+
+
+    def may_publish(build: Build, signoffs: list[dict]) -> bool:
+        return any(s["commit"] == build.commit and s["decision"] == "approve" for s in signoffs)
+reference:
+  release.py: |
+    from __future__ import annotations
+
+    from dataclasses import dataclass
+
+
+    @dataclass(frozen=True)
+    class Build:
+        product: str
+        commit: str
+
+
+    def short(build: Build) -> str:
+        return build.commit[:7]
+
+
+    def may_publish(build: Build, signoffs: list[dict]) -> bool:
+        latest = {
+            s["by"]: s["decision"] for s in signoffs if (s["product"], s["commit"]) == (build.product, build.commit)
+        }
+        return "approve" in latest.values() and "reject" not in latest.values()

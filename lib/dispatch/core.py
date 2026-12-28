@@ -7,7 +7,7 @@ import sqlite3
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from lib.dispatch.bookkeeping import LockLedger
 from lib.dispatch.cycle_clock import cycle_alarms
@@ -36,6 +36,7 @@ from lib.dispatch.helpers import (
     _live_pick,
     _matching_head,
     _normalize_trusted_logins,
+    _parse_writers,
     _plan_pick,
     _planner_harness,
     _route,
@@ -49,15 +50,20 @@ from lib.dispatch.helpers import (
     _writers,
     _zero_shares,
     action_pull_number,
+    add_started_writers,
     plan_mode_of,
     plan_slot_for,
+    step_lineage,
     trusted_bots,
+    writer_conflicts,
+    writers_note,
 )
 from lib.dispatch.eval_log import EvalLog
 from lib.dispatch.followups import FollowupReadClient, FollowupWriteClient, Followups
 from lib.dispatch.holds import HoldCoordinator
 from lib.dispatch.inbox import InboxCoordinator
 from lib.dispatch.linear_states import LinearStates
+from lib.dispatch.ownership import TicketOwnership
 from lib.dispatch.plan import PlanCoordinator
 from lib.dispatch.qa import QaCoordinator, QaFeatureMapSource
 from lib.dispatch.retry import RetryCoordinator
@@ -85,11 +91,13 @@ from lib.dispatch.types import (
     DeviceChecks,
     DispatchOutcome,
     Feeder,
+    ForeignTicketError,
     GrokDelivery,
     Hook,
     HoldCarry,
     MovedHeadProbe,
     PoolRunner,
+    PrDiff,
     QaDiff,
     QaTargets,
     RebaseClassifier,
@@ -112,6 +120,7 @@ from lib.handoff import HandoffError, parse_comment
 from lib.job_state import JobStateConfig
 from lib.orch_yml import Approvals, Project
 from lib.queue import QueueError, SQLiteJobQueue, job_venue
+from lib.write_gate import WriteScopes, no_scope
 
 if TYPE_CHECKING:
     from lib.role_context import KnowledgeSources
@@ -122,6 +131,13 @@ def _routing_unavailable(ticket: TrackedTicket, error: RoutingConfigError) -> Ro
         f"{ticket.repo}#{ticket.ticket_id} routing: {error}",
         ticket.comments[-1].id if ticket.comments else "",
     )
+
+
+_ROUTED_STEPS = ("plan", "build", "fix")
+
+
+def _awaits_review(row: sqlite3.Row) -> bool:
+    return str(row["action"]) != "plan" and str(row["state"]) == "done"
 
 
 class DispatcherBase:
@@ -165,8 +181,11 @@ class DispatcherBase:
         wait_briefs: bool = False,
         security_scans: bool = False,
         change_classifications: bool = False,
+        pr_diff: PrDiff | None = None,
         policy_roots: Mapping[str, Path] | None = None,
         knowledge: Callable[[TrackedTicket], KnowledgeSources | None] | None = None,
+        factory_owner: str | None = None,
+        write_scope: WriteScopes = no_scope,
     ):
         if state_path.resolve() != queue.path.resolve():
             raise QueueError("dispatcher state and queue must use one database")
@@ -183,6 +202,7 @@ class DispatcherBase:
         self.trusted_logins = _normalize_trusted_logins(trusted_logins)
         self.review_actions = review_actions
         self.grok_delivery = grok_delivery
+        self.write_scope = write_scope
         self.wake_routes = {project.repo.lower(): project for project in projects}
         self.hooks = tuple(hooks)
         self.devices = devices
@@ -208,6 +228,9 @@ class DispatcherBase:
         self.wait_briefs = wait_briefs
         self.security_scans = security_scans
         self.change_classifications = change_classifications
+        self.pr_diff = pr_diff
+        self._pr_diffs: dict[tuple[str, str], str] = {}
+        self._pr_diff_retry_at: dict[tuple[str, str], float] = {}
         self.policy_roots = {repo.lower(): path for repo, path in (policy_roots or {}).items()}
         self.knowledge = knowledge
         self.approvals = approvals if approvals is not None else Approvals()
@@ -238,9 +261,12 @@ class DispatcherBase:
         self._source_errors: dict[tuple[str, str], str] = {}
         # #105: the source's uncached read, for a ready naming a newer head.
         self._fresh_reader: Callable[[TicketRef], TrackedTicket | None] | None = None
+        self._stop_reader: Callable[[TrackedTicket], TrackedTicket] | None = None
         # Repos (lowercased) that merged a PR this poll: one merge each (#130).
         self._merged_repos: set[str] = set()
         self._queue_waits: dict[tuple[str, str], str] = {}
+        # PR heads whose merge base was no longer the base branch's tip.
+        self._stale_heads: dict[tuple[str, str], str] = {}
         self._eligible_at: dict[str, tuple[str, float]] = {}
         self._logged_queue_waits: dict[tuple[str, str], tuple[str | None, set[str]]] = {}
         # #219: repos (lowercased) with a ticket that entered merged this
@@ -269,6 +295,9 @@ class DispatcherBase:
         self.inbox = InboxCoordinator(queue=queue, connect=self._connect, port=self)
         self.eval_log = EvalLog(state_path=state_path, connect=self._connect, port=self)
         self.followups = Followups(queue=queue, connect=self._connect, port=self)
+        self.ownership = TicketOwnership(
+            queue=queue, connect=self._connect, log=log, slug=factory_owner, port=self
+        )
         self.linear_states = LinearStates(queue=queue, connect=self._connect, log=log, port=self)
         self.ship = ShipCoordinator(queue=queue, connect=self._connect, port=self)
         self.plan = PlanCoordinator(queue=queue, connect=self._connect, log=log, port=self)
@@ -350,18 +379,42 @@ class DispatcherBase:
         writers = [Candidate(ticket.factory.builder_harness, ticket.factory.builder_model)]
         if ticket.factory_md is None and (row := self._stored_route(ticket)) is not None:
             writers = [self._stored_builder(ticket, row, require_proven=True), *_stored_writers(row)]
-        if any(
-            finding.severity == "error"
-            for writer in writers
-            for finding in family_findings(
-                writer.harness,
-                writer.model,
-                reviewer_harness=harness,
-                reviewer_model=model,
-            )
-        ):
-            return None
-        return registration
+        writers += self._started_writers(ticket, before=job["finished_at"])
+        return None if writer_conflicts(writers, harness, model) else registration
+
+    def _started_writers(
+        self,
+        ticket: TrackedTicket,
+        *,
+        before: float | None = None,
+        connection: sqlite3.Connection | None = None,
+    ) -> tuple[Candidate, ...]:
+        """Every harness whose job started writing the ticket, read live from its jobs."""
+        if connection is None:
+            with self._connect() as owned:
+                return self._started_writers(ticket, before=before, connection=owned)
+        routing: dict[str, Any] = {}
+        add_started_writers(connection, ticket.repo, ticket.ticket_id, routing, before=before)
+        base = ticket.factory_md or ticket.factory
+        return tuple(
+            replace(writer, model=base.builder_model)
+            if writer.model is None and writer.harness == base.builder_harness
+            else writer
+            for writer in _parse_writers(routing.get("writers"))
+        )
+
+    def _wrote_reviewed_head(self, ticket: TrackedTicket, comment: Comment) -> bool:
+        """Whether the reviewer behind a verdict started writing the ticket before its review ended."""
+        job = self._registering_job(ticket, comment, "verdict")[1]
+        if job is None:
+            return False
+        harness = str(job["recipient"])
+        routing = _detail_routing(job["detail"])
+        model = routing[2].reviewer.model if routing is not None and routing[2] else None
+        if model is None and harness == ticket.factory.reviewer_harness:
+            model = ticket.factory.reviewer_model
+        writers = self._started_writers(ticket, before=job["finished_at"])
+        return bool(writer_conflicts(writers, harness, model))
 
     def _is_evidence_job_handoff(self, ticket: TrackedTicket, comment_id: str) -> bool:
         with self._connect() as connection:
@@ -402,7 +455,8 @@ class DispatcherBase:
                 row
                 for row in connection.execute(
                     f"""
-                    SELECT id, state, failure_handled, handoff_comment_id, recipient, head, detail
+                    SELECT id, state, failure_handled, handoff_comment_id, recipient, head, detail,
+                           finished_at
                     FROM jobs
                     WHERE lower(repo) = ? AND ticket_id = ? AND action IN ({marks})
                     """,
@@ -582,6 +636,8 @@ class DispatcherBase:
     def _write_state_label(self, ticket: TrackedTicket, state: str) -> None:
         try:
             self._review_actions(ticket).set_state(ticket, state)
+        except ForeignTicketError:
+            raise
         except Exception as exc:
             raise RetryableStateError(state) from exc
 
@@ -608,7 +664,8 @@ class DispatcherBase:
     def _named_go_roles(self, ticket: TrackedTicket) -> tuple[bool, bool]:
         """Return ``(named_builder, named_reviewer)`` from the latest trusted
         planning/building ``go`` comment (#1833: each pinned role stays ahead of
-        saved settings without bypassing disabled harnesses on the unpinned role)."""
+        saved settings without bypassing disabled harnesses on the unpinned role).
+        A named reviewer that started writing the ticket is not pinned."""
         for comment in sorted(ticket.comments, key=_comment_order, reverse=True):
             if comment.edited_at is not None:
                 continue
@@ -625,7 +682,12 @@ class DispatcherBase:
                 )
             ):
                 continue
-            return ("builder" in fields, "reviewer" in fields)
+            reviewer = fields.get("reviewer")
+            return (
+                "builder" in fields,
+                reviewer is not None
+                and reviewer not in {writer.harness for writer in self._started_writers(ticket)},
+            )
         return (False, False)
 
     def _is_named_go_route(self, ticket: TrackedTicket) -> bool:
@@ -667,7 +729,8 @@ class DispatcherBase:
                         guarded = facts.refused or facts.signed_out or facts.usage_held
                 if unavailable or guarded:
                     return self._fresh_route(ticket, None)
-            return self._fresh_route(ticket, actual_built_by)
+            started = self._started_writers(ticket) if _awaits_review(row) else ()
+            return self._fresh_route(ticket, actual_built_by, writers=started)
         builder, reviewer, picks = routing
         if (
             (ticket.factory_md or ticket.factory).routing is None
@@ -682,8 +745,11 @@ class DispatcherBase:
         )
         built_outside_queue = str(row["action"]) == "review" and not actual_executed
         stored_writers = () if picks is None else picks.writers
-        # Stored writers mean the outside builder was already replaced: its replacement writes only by running a job.
-        wrote_code = actual_executed or (built_outside_queue and not stored_writers)
+        started = self._started_writers(ticket)
+        # A stored writer that ran no job means the outside builder was already replaced:
+        # its replacement writes only by running a job.
+        replaced = {writer.harness for writer in stored_writers} - {writer.harness for writer in started}
+        wrote_code = actual_executed or (built_outside_queue and not replaced)
         built_by = actual_built_by
         if not (named_builder and named_reviewer):
             ticket = self._with_live_routing(ticket)
@@ -810,7 +876,11 @@ class DispatcherBase:
             if picks is not None
             else (base.reviewer_model if reviewer == base.reviewer_harness else None)
         )
-        writers = _writers(((actual_built_by,) if wrote_code else ()) + stored_writers)
+        writers = blocking = _writers(((actual_built_by,) if wrote_code else ()) + stored_writers)
+        writers = _writers((*writers, *started))
+        if _awaits_review(row):
+            # Before then a missing reviewer stops nothing: queueing the review checks again.
+            blocking = writers
         if (
             picks is not None
             and wrote_code
@@ -821,16 +891,7 @@ class DispatcherBase:
         writer_families = frozenset(
             family for family in (family_for(w.harness, w.model)[0] for w in writers) if family is not None
         )
-        same_family_with_actual = any(
-            finding.severity == "error"
-            for writer in writers
-            for finding in family_findings(
-                writer.harness,
-                writer.model,
-                reviewer_harness=reviewer,
-                reviewer_model=reviewer_model,
-            )
-        )
+        same_family_with_actual = bool(writer_conflicts(writers, reviewer, reviewer_model))
         same_family_with_prospective = any(
             finding.severity == "error"
             for finding in family_findings(
@@ -900,10 +961,10 @@ class DispatcherBase:
                         if picks is None
                         else replace(picks, reviewer=fresh)
                     )
-                elif reviewer_off_now and not same_family_with_actual:
+                elif reviewer_off_now and not writer_conflicts(blocking, reviewer, reviewer_model):
                     raise RouteError(
                         f"{ticket.repo}#{ticket.ticket_id} routing: no eligible cross-family "
-                        f"reviewer for {actual_built_by.harness}",
+                        f"reviewer for {actual_built_by.harness}{writers_note(writers)}",
                         str(row["source_comment_id"]),
                     )
         if picks is None:
@@ -915,27 +976,20 @@ class DispatcherBase:
             routed = _route_picks(ticket, replace(picks, builder=built_by))
         errors = _family_errors(routed.factory)
         errors.extend(
-            finding.message
-            for writer in writers
-            for finding in family_findings(
-                writer.harness,
-                writer.model,
-                reviewer_harness=routed.factory.reviewer_harness,
-                reviewer_model=routed.factory.reviewer_model,
-            )
-            if finding.severity == "error"
+            writer_conflicts(blocking, routed.factory.reviewer_harness, routed.factory.reviewer_model)
         )
         if errors:
             raise RouteError(
                 f"{ticket.repo}#{ticket.ticket_id} routing "
-                f"{builder} / {reviewer}: {'; '.join(errors)}",
+                f"{builder} / {reviewer}: {'; '.join(dict.fromkeys(errors))}{writers_note(writers)}",
                 str(row["source_comment_id"]),
             )
         return routed
 
     def _retarget_off_queued_jobs(self, ticket: TrackedTicket) -> None:
         """Retarget unclaimed queued jobs whose recipient is now refused, turned off
-        in live routing settings, or usage-held/signed-out while an active harness was picked."""
+        in live routing settings, or usage-held/signed-out while an active harness was picked,
+        and queued reviews whose recipient started writing the ticket."""
         with self._connect() as connection:
             candidates = connection.execute(
                 """
@@ -968,7 +1022,10 @@ class DispatcherBase:
         live_review_off = frozenset() if named_reviewer else _disabled_harnesses(live, "review")
         build_off = self.refused_harnesses | live_build_off
         review_off = self.refused_harnesses | live_review_off
-        if not share_override and not self.refused_harnesses:
+        writers = (
+            self._started_writers(ticket) if any(str(row["action"]) == "review" for row in mismatched) else ()
+        )
+        if not share_override and not self.refused_harnesses and not writers:
             return
         guards = self._guards(ticket) if share_override else None
         guard_cache: dict[str, str | None] = {}
@@ -1013,18 +1070,26 @@ class DispatcherBase:
                 off = review_off if action == "review" else build_off
                 live_off = live_review_off if action == "review" else live_build_off
                 reason = "routing-exclusion" if old in off else _guard_reason(old)
+                routing = _detail_routing(row["detail"])
+                if action == "review" and writer_conflicts(
+                    writers, old, routing[2].reviewer.model if routing is not None and routing[2] else None
+                ):
+                    reason = "writer-independence"
                 if reason is None:
                     continue
                 detail = json.loads(row["detail"]) if row["detail"] else {}
                 if isinstance(detail, dict):
                     if (
-                        "failover_of" in detail
+                        reason != "writer-independence"
+                        and "failover_of" in detail
                         and old not in live_off
                         and not self._harness_placeability(connection, placement, now)(old)
                     ):
                         continue
                     if ticket.factory_md is not None:
                         detail["routing"] = _routing_payload(ticket)
+                    if isinstance(detail.get("routing"), dict):
+                        add_started_writers(connection, ticket.repo, ticket.ticket_id, detail["routing"])
                     if action == "review":
                         detail["reviewer_harness"] = target
                     new_detail = json.dumps(detail, separators=(",", ":"), sort_keys=True)
@@ -1039,6 +1104,7 @@ class DispatcherBase:
                     (target, new_detail, now, str(row["id"])),
                 )
                 if cursor.rowcount:
+                    self._restamp_capabilities(connection, str(row["id"]), ticket)
                     connection.execute(
                         """
                         INSERT INTO job_events (
@@ -1077,18 +1143,9 @@ class DispatcherBase:
         if connection is None:
             with self._connect() as owned:
                 return self._stored_route(ticket, connection=owned)
-        row = connection.execute(
-            """
-            SELECT id, rowid, action, state, detail, recipient, source_comment_id, created_at FROM jobs
-            WHERE lower(repo) = ? AND ticket_id = ?
-              AND action IN ('plan', 'build', 'fix') AND attempt = 1
-            ORDER BY created_at DESC, rowid DESC
-            LIMIT 1
-            """,
-            (ticket.repo.lower(), ticket.ticket_id),
-        ).fetchone()
-        if row is not None:
-            return row
+        lineage = step_lineage(connection, ticket.repo, ticket.ticket_id, _ROUTED_STEPS)
+        if lineage:
+            return lineage[-1]
         reviews = connection.execute(
             """
             SELECT id, rowid, action, state, detail, recipient, source_comment_id, created_at FROM jobs
@@ -1116,16 +1173,15 @@ class DispatcherBase:
                 return self._builder_job_provenance(
                     ticket, row, harness, comment_id=comment_id, connection=owned
                 )
-        retry_prefix = f"t6-retry:{row['id']}:"
+        lineage = step_lineage(connection, ticket.repo, ticket.ticket_id, _ROUTED_STEPS) or [row]
         rows = connection.execute(
-            """
+            f"""
             SELECT id, state, handoff_comment_id FROM jobs
             WHERE lower(repo) = ? AND ticket_id = ?
               AND action IN ('build', 'fix', 'update-from-main')
               AND recipient = ?
               AND (
-                id = ?
-                OR substr(dedupe_key, 1, ?) = ?
+                id IN ({", ".join("?" * len(lineage))})
                 OR (
                   (action = 'update-from-main' OR (attempt > 1 AND substr(dedupe_key, 1, 6) = 'retry:'))
                   AND (created_at > ? OR (created_at = ? AND rowid > ?))
@@ -1141,12 +1197,10 @@ class DispatcherBase:
                 ticket.repo.lower(),
                 ticket.ticket_id,
                 harness,
-                row["id"],
-                len(retry_prefix),
-                retry_prefix,
-                row["created_at"],
-                row["created_at"],
-                row["rowid"],
+                *(step["id"] for step in lineage),
+                lineage[0]["created_at"],
+                lineage[0]["created_at"],
+                lineage[0]["rowid"],
                 comment_id,
                 comment_id,
             ),
@@ -1198,46 +1252,46 @@ class DispatcherBase:
         comment_id: str,
         *,
         reviewer_harness: str | None = None,
+        reviewer_model: str | None = None,
         connection: sqlite3.Connection | None = None,
     ) -> None:
-        if ticket.factory_md is not None:
-            return
-        row = self._stored_route(ticket, connection=connection)
-        if row is None:
-            return
-        built_by = self._stored_builder(
-            ticket,
-            row,
-            comment_id=comment_id,
-            require_proven=True,
-            connection=connection,
-        )
+        writers = list(self._started_writers(ticket, connection=connection))
+        builder = ticket.factory.builder_harness
+        # _restored_route already checked a routed ticket's stored pair.
+        if ticket.factory_md is None:
+            row = self._stored_route(ticket, connection=connection)
+            if row is None:
+                return
+            built_by = self._stored_builder(
+                ticket,
+                row,
+                comment_id=comment_id,
+                require_proven=True,
+                connection=connection,
+            )
+            builder = built_by.harness
+            writers = [built_by, *_stored_writers(row), *writers]
         target_harness = reviewer_harness or ticket.factory.reviewer_harness
         target_model = (
             ticket.factory.reviewer_model
             if target_harness == ticket.factory.reviewer_harness
-            else None
+            else reviewer_model
         )
-        errors = [
-            finding.message
-            for writer in (built_by, *_stored_writers(row))
-            for finding in family_findings(
-                writer.harness,
-                writer.model,
-                target_harness,
-                target_model,
-            )
-            if finding.severity == "error"
-        ]
+        errors = writer_conflicts(writers, target_harness, target_model)
         if errors:
             raise RouteError(
                 f"{ticket.repo}#{ticket.ticket_id} routing "
-                f"{built_by.harness} / {target_harness}: {'; '.join(errors)}",
+                f"{builder} / {target_harness}: {'; '.join(dict.fromkeys(errors))}{writers_note(writers)}",
                 comment_id,
             )
 
     def _fresh_route(
-        self, ticket: TrackedTicket, built_by: Candidate | None, *, built_outside: bool = False
+        self,
+        ticket: TrackedTicket,
+        built_by: Candidate | None,
+        *,
+        built_outside: bool = False,
+        writers: tuple[Candidate, ...] = (),
     ) -> TrackedTicket:
         try:
             ticket = self._with_live_routing(ticket)
@@ -1252,6 +1306,7 @@ class DispatcherBase:
                 ticket,
                 self.refused_harnesses,
                 built_by=built_by,
+                writers=writers,
                 guards=self._guards(ticket),
             )
         except RoutingConfigError as error:
@@ -1260,7 +1315,7 @@ class DispatcherBase:
             if built_by is None and not built_outside and self._pending_outside_ready(ticket):
                 return self._fresh_route(ticket, None, built_outside=True)
             raise RouteError(
-                f"{ticket.repo}#{ticket.ticket_id} routing: {error}",
+                f"{ticket.repo}#{ticket.ticket_id} routing: {error}{writers_note(writers)}",
                 ticket.comments[-1].id if ticket.comments else "",
             ) from error
         return ticket if picks is None else _route_picks(ticket, picks)
@@ -1330,20 +1385,10 @@ class DispatcherBase:
 
     def _job_builder_harness(self, ticket: TrackedTicket) -> str | None:
         with self._connect() as connection:
-            row = connection.execute(
-                """
-                SELECT recipient FROM jobs
-                WHERE lower(repo) = ? AND ticket_id = ?
-                  AND action IN ('plan', 'build', 'fix', 'update-from-main')
-                  AND attempt = 1
-                ORDER BY created_at DESC, id DESC
-                LIMIT 1
-                """,
-                (ticket.repo.lower(), ticket.ticket_id),
-            ).fetchone()
-        if row is None:
-            return None
-        return str(row["recipient"])
+            lineage = step_lineage(
+                connection, ticket.repo, ticket.ticket_id, (*_ROUTED_STEPS, "update-from-main")
+            )
+        return str(lineage[-1]["recipient"]) if lineage else None
 
     def _trusted(
         self,

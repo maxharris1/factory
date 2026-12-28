@@ -26,6 +26,8 @@ from lib import (
     account_doctor,
     account_home,
     change_classifier,
+    config_home,
+    config_move,
     health,
     linear_webhook,
     maint_weekly,
@@ -48,6 +50,7 @@ from lib.eval_report import (
     render_metrics_json,
     render_qa,
 )
+from lib.config_overlay import overlay_path
 from lib.orch_yml import load_orch_yml, parse_bind
 from lib.remote import SshTransport
 from lib.state_backup import BackupError
@@ -427,11 +430,16 @@ def _accounts_migrate_defaults(args: argparse.Namespace, prog: str) -> int:
     from lib import account_migrate
 
     try:
-        machines_path = args.machines or ROOT / "machines.yml"
-        machines = _machines_config(machines_path, required=True)
-        assert machines is not None
-        text = machines_path.read_text(encoding="utf-8")
-        plan = account_migrate.plan_migrate_defaults(machines, text)
+        with (config_move.settings_lock(config_home.folder(ROOT)) if args.apply
+              else contextlib.nullcontext()):
+            machines_path = config_home.machines_yml(args.machines, root=ROOT)
+            machines = _machines_config(machines_path, required=True)
+            assert machines is not None
+            local = overlay_path(machines_path)
+            text = local.read_text(encoding="utf-8") if local.is_file() else ""
+            plan = account_migrate.plan_migrate_defaults(machines, text)
+            if args.apply and plan.added:
+                account_migrate.write(plan, machines_path)
     except (ValueError, OSError) as exc:
         print(f"{prog}: {exc}", file=sys.stderr)
         return 2
@@ -441,10 +449,9 @@ def _accounts_migrate_defaults(args: argparse.Namespace, prog: str) -> int:
     for account in plan.added:
         print(f"migrate {account.harness}-default -> {account.id} on {', '.join(sorted(account.signed_in_on))}")
     if args.apply:
-        machines_path.write_text(plan.updated_text, encoding="utf-8")
-        print(f"applied: wrote {len(plan.added)} account(s) to {machines_path}")
+        print(f"applied: wrote {len(plan.added)} account(s) to {local}")
     else:
-        print("dry-run: pass --apply to write machines.yml")
+        print(f"dry-run: pass --apply to write {local.name}")
     return 0
 
 
@@ -524,7 +531,7 @@ def _wait_brief(argv: list[str]) -> int:
     drain.add_argument("--no-local-overlay", action="store_true")
     args = parser.parse_args(argv)
     prog = "orch wait-brief drain"
-    orch_path = args.orch or ROOT / "orch.yml"
+    orch_path = config_home.orch_yml(args.orch, root=ROOT)
     config, findings = load_orch_yml(orch_path, allow_placeholders=True, overlay=not args.no_local_overlay)
     errors = [item for item in findings if item.severity == "error"]
     if config is None or errors:
@@ -659,7 +666,7 @@ def _security_scan(argv: list[str]) -> int:
             return fail(exc)
         print(f"predictions={len(records)}")
         return 0
-    orch_path = args.orch or ROOT / "orch.yml"
+    orch_path = config_home.orch_yml(args.orch, root=ROOT)
     try:
         config, findings = load_orch_yml(orch_path, allow_placeholders=True, overlay=not args.no_local_overlay)
     except (OSError, ValueError) as exc:
@@ -701,7 +708,7 @@ def _classify(argv: list[str]) -> int:
     commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
     drain = commands.add_parser("drain", allow_abbrev=False)
     drain.add_argument("--db", type=Path)
-    drain.add_argument("--orch", type=Path, default=ROOT / "orch.yml")
+    drain.add_argument("--orch", type=Path, default=config_home.orch_yml(root=ROOT))
     drain.add_argument("--no-local-overlay", action="store_true")
     compare = commands.add_parser("compare", allow_abbrev=False)
     compare.add_argument("--db", type=Path, required=True)

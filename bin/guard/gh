@@ -1,0 +1,4 @@
+#!/bin/sh
+# Runs the real gh once lib/outbound.py has read what it would send.
+[ -x "${FACTORY_GUARD_PYTHON:-}" ] || FACTORY_GUARD_PYTHON=python3
+exec "$FACTORY_GUARD_PYTHON" -I -B "${0%/*}/../../lib/outbound.py" gh "$@"

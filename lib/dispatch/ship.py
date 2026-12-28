@@ -25,6 +25,7 @@ from lib.dispatch.helpers import (
     ship_mode,
 )
 from lib.dispatch.holds import HoldCoordinator
+from lib.dispatch.merge_queue import _changed_at
 from lib.dispatch.qa import QaCoordinator
 from lib.dispatch.transitions import record_handoff_approval, write_workflow_state
 from lib.dispatch.types import (
@@ -32,6 +33,7 @@ from lib.dispatch.types import (
     BaseMismatch,
     Comment,
     PollSource,
+    RetryableShipError,
     RetryableStateError,
     ReviewActions,
     RouteError,
@@ -44,6 +46,19 @@ from lib.queue import SQLiteJobQueue
 
 if TYPE_CHECKING:
     from lib.dispatcher import Dispatcher
+
+
+# Why a PR is not handed off under local_finish_line_cap, and what a person can do.
+_OBJECTED = "a later review objects to it; settle that review, then mark the PR ready for review by hand"
+_UNAPPROVED = (
+    "no approval recorded for that merge covers its newest commit; "
+    "mark it ready for review and merge it by hand"
+)
+_RED = "its checks failed; mark it ready for review and merge it by hand"
+_HELD = "it is on hold; clearing the hold hands it off"
+_STOPPED = "its approver stopped it; undoing the stop or an /ok for its newest commit hands it off"
+# What a ship intent's error says once the cap turned its merge into a handoff.
+_CAPPED = "local_finish_line_cap was set before its merge"
 
 
 @runtime_checkable
@@ -96,6 +111,20 @@ class ShipPort(Protocol):
     def _approve_qa(
         self, ticket: TrackedTicket, comment: Comment, head: str, reported_round: int | None
     ) -> tuple[bool, str] | None: ...
+
+    def _approve_local_gate(
+        self, ticket: TrackedTicket, comment: Comment, head: str
+    ) -> tuple[bool, str] | None: ...
+
+    def _owner_drafted(self, ticket: TrackedTicket) -> bool: ...
+
+    def _owner_stopped(self, ticket: TrackedTicket, approve: Comment, head: str) -> bool: ...
+
+    def _objected_since(self, ticket: TrackedTicket, approve: Comment, head: str) -> bool: ...
+
+    def _checks_unproven(self, ticket: TrackedTicket, head: str) -> bool: ...
+
+    def _pre_ready_unmet(self, ticket: TrackedTicket, head: str) -> bool: ...
 
     def _wake_done(
         self,
@@ -426,10 +455,12 @@ class ShipCoordinator:
         policy = ticket.factory.ship
         if policy not in ("handoff", "merge"):
             return
+        if ticket.factory.capped_from is not None:
+            self._hand_off_instead_of_merging(ticket)
         with self.connect() as connection:
             rows = connection.execute(
                 """
-                SELECT comment_id, head FROM ship_intents
+                SELECT comment_id, head, error FROM ship_intents
                 WHERE repo = ? AND ticket_id = ? AND policy = ?
                   AND status = 'failed' AND redrive = 'eligible'
                 ORDER BY comment_id
@@ -448,7 +479,15 @@ class ShipCoordinator:
         for row in rows:
             comment_id = str(row["comment_id"])
             comment = by_id.get(comment_id)
+            was_capped = row["error"] == _CAPPED
             if comment is None:
+                if (
+                    was_capped
+                    and self.port._review_context(ticket)[0] == "ship"
+                    and (approve_in_force is None or self._ships_nothing_more(ticket, *approve_in_force))
+                ):
+                    objected = in_force is not None and approve_in_force is None
+                    self._tell_not_handed_off(ticket, _OBJECTED if objected else _UNAPPROVED)
                 continue
             if (
                 approve_in_force is None
@@ -460,25 +499,48 @@ class ShipCoordinator:
                     ticket, approve_in_force[1].get("head", ""), str(row["head"])
                 )
             ):
+                if was_capped and self.port._review_context(ticket)[0] == "ship":
+                    objected = in_force is not None and approve_in_force is None
+                    self._tell_not_handed_off(ticket, _OBJECTED if objected else _UNAPPROVED)
                 self._set_redrive(ticket, comment_id, "spent", "eligible")
                 continue
             head = ticket.current_head
             if head is None:
                 continue
             if head != row["head"]:
+                if was_capped:
+                    self._tell_not_handed_off(ticket, _UNAPPROVED)
                 self._set_redrive(ticket, comment_id, "spent", "eligible")
                 continue
             ci = ticket.ci.get(head)
             if ci is None or ci.status == "pending":
                 continue
             if not ci.clears:
+                if was_capped:
+                    self._tell_not_handed_off(ticket, _RED)
                 self._set_redrive(ticket, comment_id, "spent", "eligible")
                 continue
             if self.port.holds.held(ticket, head):
                 # Issue #86 on the #83 re-drive: a hold that applies at this
                 # head (a label put back after the OK, or an unread hold
                 # input) keeps the ship waiting; the re-drive is kept.
+                if was_capped:
+                    self._tell_not_handed_off(ticket, _HELD)
                 continue
+            if self.port._checks_unproven(ticket, head) or self.port._pre_ready_unmet(ticket, head):
+                continue
+            if was_capped and self.port._objected_since(ticket, comment, head):
+                self._tell_not_handed_off(ticket, _OBJECTED)
+                continue
+            if was_capped and self.port._owner_stopped(ticket, comment, head):
+                self._tell_not_handed_off(ticket, _STOPPED)
+                continue
+            if ticket.factory.finish_line != "merge":
+                gated = self.port._approve_local_gate(ticket, comment, head)
+                if gated is not None:
+                    if gated[0]:
+                        self._set_redrive(ticket, comment_id, "spent", "eligible")
+                    continue
             if ticket.factory.qa is not None and ticket.factory.qa.gate == "block":
                 self.port.qa.record_unhandled(ticket)
                 gated = self.port._approve_qa(
@@ -499,9 +561,12 @@ class ShipCoordinator:
                     review_round=_round_number(approve_in_force[1].get("round")) or 0,
                     trigger="approve",
                 )
+            to_queue = ticket.factory.finish_line == "merge" and (
+                policy == "merge" or self.port._owner_drafted(ticket)
+            )
             if not self._set_redrive(ticket, comment_id, "spent", "eligible"):
                 continue
-            if policy == "merge" and ticket.factory.finish_line == "merge":
+            if to_queue:
                 # #130: a watched ticket merges only through the queue.
                 self._complete_redrive(
                     ticket, comment_id, "merge-queue", approval=(head, comment)
@@ -565,6 +630,110 @@ class ShipCoordinator:
                 ),
             )
             self.port._wake_done(ticket, comment, state, note=note)
+
+    def _hand_off_instead_of_merging(self, ticket: TrackedTicket) -> None:
+        """A merge that was on its way when local_finish_line_cap was set becomes a handoff.
+
+        Its approval's intent turns into a failed handoff that may be re-driven, so the
+        re-drive repeats every check of a handoff. An approval that no longer allows one
+        needs a person: nothing here merges, reviews or fixes a queued PR any more."""
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        state = self.port._review_context(ticket)[0]
+        if state not in ("ship", "building", "awaiting-ok", "merge-queue", "waiting-external"):
+            return
+        waits = state in ("merge-queue", "waiting-external")
+        if ticket.merged or ticket.closed or ticket.current_head is None:
+            return
+        head = ticket.current_head
+        latest = self.port._latest_review_verdict(ticket)
+        if latest is not None and latest[1].get("verdict") != "APPROVE":
+            if waits:
+                self._tell_not_handed_off(ticket, _OBJECTED)
+            return
+        approve = None if latest is None else latest[0]
+        with self.connect() as connection:
+            intent = None if approve is None else connection.execute(
+                """
+                SELECT policy, status, redrive FROM ship_intents
+                WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+                """,
+                (*key, approve.id),
+            ).fetchone()
+        if not waits and (
+            intent is None
+            or intent["policy"] == "handoff"
+            or intent["status"] == "completed"
+            or (intent["status"] == "failed" and intent["redrive"] != "eligible")
+        ):
+            return
+        ci = ticket.ci.get(head)
+        if ci is None or ci.status == "pending":
+            return
+        if approve is None or latest is None or intent is None or not self.port._approval_carries(
+            ticket, latest[1].get("head", ""), head
+        ):
+            reason = _UNAPPROVED
+        elif not ci.clears:
+            reason = _RED
+        elif self.port.holds.held(ticket, head):
+            reason = _HELD
+        elif self.port._checks_unproven(ticket, head) or self.port._pre_ready_unmet(ticket, head):
+            return
+        elif waits and self.port._objected_since(ticket, approve, head):
+            reason = _OBJECTED
+        elif waits and self.port._owner_stopped(ticket, approve, head):
+            reason = _STOPPED
+        else:
+            with self.connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    """
+                    UPDATE ship_intents
+                    SET policy = 'handoff', status = 'failed', redrive = 'eligible', head = ?,
+                        error = ?
+                    WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+                    """,
+                    (head, _CAPPED, *key, approve.id),
+                )
+                write_workflow_state(
+                    connection, ticket.repo, ticket.ticket_id, "ship", source="ship-capped", at=self.queue.now()
+                )
+                self.port.clear_attention(ticket.repo, ticket.ticket_id, "ship-failed", connection=connection)
+                connection.commit()
+            return
+        self._tell_not_handed_off(ticket, reason)
+
+    def _ships_nothing_more(self, ticket: TrackedTicket, approve: Comment, fields: dict[str, str]) -> bool:
+        """Whether this APPROVE is for an older commit, was refused, or its ship has already ended.
+        A handoff of its own that failed keeps the reason a person was already given."""
+        if ticket.current_head is None:
+            return False
+        if not self.port._approval_carries(ticket, fields.get("head", ""), ticket.current_head):
+            return True
+        with self.connect() as connection:
+            key = (ticket.repo.lower(), ticket.ticket_id, approve.id)
+            intent = connection.execute(
+                "SELECT policy, status, redrive FROM ship_intents WHERE repo = ? AND ticket_id = ? AND comment_id = ?", key
+            ).fetchone()
+            if intent is not None:
+                if intent["status"] != "failed" or intent["redrive"] == "eligible":
+                    return bool(intent["status"] == "completed")
+                return intent["policy"] != "handoff" or connection.execute(
+                    "SELECT 1 FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = 'ship-failed'", key[:2]
+                ).fetchone() is None
+            return connection.execute(
+                "SELECT 1 FROM handled_comments WHERE repo = ? AND ticket_id = ? AND comment_id = ?", key
+            ).fetchone() is not None
+
+    def _tell_not_handed_off(self, ticket: TrackedTicket, reason: str) -> None:
+        detail = f"not handed off: local_finish_line_cap stopped its merge, and {reason}"
+        with self.connect() as connection:
+            told = connection.execute(
+                "SELECT detail FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = 'ship-failed'",
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchone()
+        if told is None or told["detail"] != detail:
+            self.port.flag_attention(ticket.repo, ticket.ticket_id, "ship-failed", detail)
 
     def _complete_redrive(
         self,
@@ -985,6 +1154,18 @@ class ShipCoordinator:
             )
             connection.commit()
 
+    def fail_external(self, request: ShipRequest, exc: Exception) -> None:
+        """Record why the write failed. One that was refused before it was sent leaves nothing."""
+        if not isinstance(exc, RetryableShipError):
+            self.finish_external(request, "failed", safe_ship_error(exc))
+            return
+        with self.connect() as connection:
+            connection.execute(
+                "DELETE FROM external_ship_intents "
+                "WHERE repo = ? AND ticket_id = ? AND source_comment_id = ? AND status = 'pending'",
+                (request.repo.lower(), request.ticket_id, request.source_comment_id),
+            )
+
     def _settle_external_ship(
         self,
         ticket: TrackedTicket,
@@ -1082,11 +1263,16 @@ class ReviewShipper:
     yet its merge queue's turn (_merge_turn) raises RetryableStateError
     before CI is checked, so T8 reads the ok again next poll: an ok posted
     while the PR conflicts waits for the update whatever CI on the old
-    head says. The
+    head says. A review.pre_ready not proven at request.head raises
+    RetryableStateError too, so the ok ships once it is. The
     ticket is re-read from source, and in those fresh comments the latest
     trusted reviewer verdict must still be that APPROVE, before the ok.
-    A verdict posted between that read and the merge is not seen; that
-    gap is accepted. Then ship lands exactly that head in the repo's
+    Last, the comments, reviews and draft events are read again: an
+    approver's stop that its author has not lifted, or a late objection
+    newer than the ok, is recorded as a hold, wakes Grok once and raises
+    RetryableStateError, so the ok ships once it is lifted. What is posted
+    between that read and the merge is not seen; that gap is accepted.
+    Then ship lands exactly that head in the repo's
     ship_mode. An after: repo fast-forwards base_branch to it, raising if
     that is not a fast-forward, and counts as shipped only when
     base_branch's tip is exactly that head; a squash repo squash-merges it
@@ -1115,7 +1301,7 @@ class ReviewShipper:
         ):
             raise ShipError(f"no completed {policy} ship intent for {head}")
         ticket = self._ticket(request)
-        latest = dispatcher._latest_review_verdict(ticket)
+        latest = dispatcher._standing_approve(ticket)
         if (
             latest is None
             or latest[0].id != request.approve_comment_id
@@ -1145,7 +1331,26 @@ class ReviewShipper:
             raise RetryableStateError(f"{head} waits its turn in the merge queue")
         result = ticket.ci.get(head)
         if result is None or not result.clears:
-            raise ShipError(f"CI on {head} is not green")
+            waits = f" ({', '.join(result.unsettled)})" if result and result.unsettled else ""
+            if waits and result and result.wait_code == "ci":
+                raise RetryableStateError(f"CI on {head} is not green yet{waits}")
+            raise ShipError(f"CI on {head} is not green{waits}")
+        if dispatcher._local_gate_missing(ticket, head):
+            if (failure := dispatcher._local_gate_failure(ticket, head)) is not None:
+                with dispatcher._connect() as connection:
+                    dispatcher._end_local_gate_wait(connection, (ticket.repo.lower(), ticket.ticket_id))
+                raise ShipError(f"ci.local_gate failed at {head}: {failure}")
+            dispatcher._ask_local_gate(ticket, request.approve_comment_id, head)
+            dispatcher._wait_for_local_gate(ticket, request.approve_comment_id, head)
+            raise RetryableStateError(f"ci.local_gate has no pass at {head}")
+        if ticket.factory.finish_line == "merge" and not ticket.merged:
+            wait = dispatcher._stale_base_wait(ticket, head)
+            if wait is not None:
+                raise RetryableStateError(f"{head} waits: {wait.detail}")
+        if not ticket.merged:
+            if dispatcher._checks_unproven(ticket, head) or dispatcher._pre_ready_unmet(ticket, head):
+                raise RetryableStateError(f"review.pre_ready is not proven at {head}")
+            self._check_stops(request, ticket, latest[0], ok)
         status, fresh = dispatcher.ship.prepare_external(request)
         if status == "pending":
             if ship_mode(ticket.factory.ship) == "fast-forward":
@@ -1158,11 +1363,7 @@ class ReviewShipper:
                 try:
                     dispatcher.holds.ship_head(ticket, head)
                 except Exception as exc:
-                    dispatcher.ship.finish_external(
-                        request,
-                        "failed",
-                        safe_ship_error(exc),
-                    )
+                    dispatcher.ship.fail_external(request, exc)
                     raise
             dispatcher.ship.finish_external(request, "completed", None)
         elif status != "completed":
@@ -1172,6 +1373,28 @@ class ReviewShipper:
         except Exception:
             # The completed write has committed; Dispatcher.process retries.
             pass
+
+    def _check_stops(
+        self, request: ShipRequest, ticket: TrackedTicket, approve: Comment, ok: Comment
+    ) -> None:
+        dispatcher = self.dispatcher
+        ticket = dispatcher._reread_stops(ticket)
+        row: dict[str, object] = {
+            "approve_comment_id": approve.id,
+            "approved_at": approve.created_at,
+            "approved_head": request.head,
+        }
+        held = dispatcher._queue_hold(ticket, row, request.head)
+        if held is None or (
+            held.stop is None
+            and held.unread is None
+            and held.objection is not None
+            and ok.created_at > _changed_at(held.objection)
+        ):
+            return
+        if held.unread is None:
+            dispatcher._record_queue_hold(ticket, row, request.head, held)
+        raise RetryableStateError(f"{request.head} is held: {', '.join(held.reasons) or held.unread}")
 
     def _fast_forward(
         self,
@@ -1214,11 +1437,7 @@ class ReviewShipper:
                 raise ShipError(f"{branch} is {tip}, not {head}, after fast-forward")
         except Exception as exc:
             if fresh:
-                self.dispatcher.ship.finish_external(
-                    request,
-                    "failed",
-                    safe_ship_error(exc),
-                )
+                self.dispatcher.ship.fail_external(request, exc)
             raise
 
     def _ticket(self, request: ShipRequest) -> TrackedTicket:

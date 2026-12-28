@@ -22,6 +22,7 @@ from lib.poll_source import (
     FedPulls,
     GhCacheExpiries,
     IntakeRisks,
+    LabelEventsSeen,
     LivePollSource,
     PollSourceError,
     QuotaDeferred,
@@ -235,11 +236,12 @@ def test_sqlite_stores_serve_worker_threads(tmp_path: Path) -> None:
             f"INSERT INTO {FEEDER_TABLE} VALUES (?, ?, ?, ?, ?)",
             [(REPO, str(n), f"T{n}", str(100 + n), f"base-{n}") for n in range(6)],
         )
-    risks, pulls, cache, globs = (
+    risks, pulls, cache, globs, events = (
         IntakeRisks(database),
         FedPulls(database),
         GhCacheExpiries(database),
         RequiredGlobs(database),
+        LabelEventsSeen(database),
     )
 
     def work(n: int) -> tuple[object, ...]:
@@ -253,13 +255,15 @@ def test_sqlite_stores_serve_worker_threads(tmp_path: Path) -> None:
             cache.replays(key, WALL),
             globs.observe(REPO, f"base-{n}", ["a"], 1.0),
             globs.observe(REPO, f"base-{n}", ["a", "b"], 2.0),
+            events.observe(REPO, str(n), {"1", "2"}, 1.0),
+            events.observe(REPO, str(n), {"2"}, 2.0),
         )
 
     with ThreadPoolExecutor(6) as pool:
         results = list(pool.map(work, range(6)))
 
     assert results == [
-        ("low", "high", str(100 + n), f"base-{n}", True, (), (CIChange("required-set", 2.0, ("b",)),))
+        ("low", "high", str(100 + n), f"base-{n}", True, (), (CIChange("required-set", 2.0, ("b",)),), None, 2.0)
         for n in range(6)
     ]
 

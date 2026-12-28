@@ -805,6 +805,16 @@ def _retry_step(
     return step
 
 
+def _retry_reason(comment: Comment) -> str | None:
+    if comment.edited_at is not None:
+        return None
+    try:
+        body = parse_comment(comment.body).body.strip()
+    except HandoffError:
+        return None
+    return body or None
+
+
 def _with_fields(detail: str | None, **fields: object) -> str | None:
     try:
         context = json.loads(detail) if detail else {}
@@ -1161,6 +1171,14 @@ class RetryPort(Protocol):
         question_id: str | None,
     ) -> dict[str, object] | None: ...
 
+    def _restamp_capabilities(
+        self, connection: sqlite3.Connection, job_id: str, ticket: TrackedTicket
+    ) -> None: ...
+
+    def _with_current_capabilities(
+        self, connection: sqlite3.Connection, request: JobRequest, ticket: TrackedTicket
+    ) -> JobRequest: ...
+
     def _trusted(
         self,
         ticket: TrackedTicket,
@@ -1407,10 +1425,16 @@ class RetryCoordinator:
                     "SELECT detail FROM jobs WHERE id = ?", (job.id,)
                 ).fetchone()
                 if detail_row is not None:
-                    updated = _with_fields(
-                        detail_row["detail"], retry_context=retry_context_record(ctx)
-                    )
+                    requeue_fields: dict[str, object] = {"retry_context": retry_context_record(ctx)}
+                    if job.request.action == "review":
+                        requeue_fields.update(
+                            retry_comment=comment.id,
+                            retry_comment_url=comment.url,
+                            retry_reason=_retry_reason(comment),
+                        )
+                    updated = _with_fields(detail_row["detail"], **requeue_fields)
                     connection.execute("UPDATE jobs SET detail = ? WHERE id = ?", (updated, job.id))
+                self.port._restamp_capabilities(connection, job.id, ticket)
             return record_retry(
                 connection, ticket, comment, reason, job, "queued-retry-stranded",
                 at=self.queue.now(),
@@ -2103,10 +2127,14 @@ class RetryCoordinator:
                             detail,
                             retry_of=target.id,
                             retry_comment=comment.id,
+                            retry_comment_url=comment.url,
+                            retry_reason=_retry_reason(comment),
                             retry_context=ctx_record,
                         ),
                     )
                 head = matched
+                extra["retry_comment_url"] = comment.url
+                extra["retry_reason"] = _retry_reason(comment)
                 if _detail_field(target.request.detail, "head") != matched:
                     extra["head"] = matched
                 round_text = f"{next_round}/{cap}"
@@ -2120,13 +2148,14 @@ class RetryCoordinator:
                     extra["head"] = current_head
             if (routing := self._replay_routing(ticket, target.request)) is not None:
                 extra["routing"] = routing
-            return replace(
+            replay = replace(
                 target.request,
                 generation=generation,
                 attempt=attempt,
                 head=head,
                 detail=_with_fields(target.request.detail, **extra),
             )
+            return self.port._with_current_capabilities(connection, replay, ticket)
         head = None
         round_number = int(row["review_round"]) + 1
         if step == "ci-fix":

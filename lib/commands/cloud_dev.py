@@ -6,11 +6,12 @@ import fcntl
 import os
 import signal
 import sys
-import threading
 from collections.abc import Callable, Mapping
+from functools import partial
 from pathlib import Path
+from queue import Empty, SimpleQueue
 
-from lib import artifact_store, cloud_bundle, cloud_dev, qa_runners
+from lib import artifact_store, cloud_bundle, cloud_dev, health, qa_runners
 from lib.commands.common import (
     _Parser,
     _db_path,
@@ -18,8 +19,11 @@ from lib.commands.common import (
     _machines_path,
     _runtime_config,
 )
+from lib.factory_md import FactoryConfig
 from lib.linear_upload import HttpLinear, LinearClient
+from lib.machines_yml import orch_host
 from lib.orch_yml import OrchConfig, Project
+from lib.poll.errors import FactoryVersionError
 from lib.poll_source import LivePollSource
 from lib.qa_runners import claude_cloud as _claude_cloud  # noqa: F401
 from lib.qa_runners import cursor_cloud as _cursor_cloud  # noqa: F401
@@ -27,6 +31,7 @@ from lib.qa_cloud import db_account_reader, latest_machines
 from lib.qa_storage import S3Storage, Storage
 from lib.queue import Job, SQLiteJobQueue
 from lib.wait import open_queue
+from lib.write_gate import WriteGate
 
 
 class _TrackerCommentPoster:
@@ -81,13 +86,20 @@ def _project_context_lookup(
 ) -> Callable[[str], cloud_dev.CloudRepoContext | None]:
     projects: dict[str, Project] = {p.repo.lower(): p for p in config.projects}
     vis_cache: dict[str, artifact_store.ArtifactVisibility] = {}
+    last: dict[str, FactoryConfig] = {}
 
     def lookup(repo: str) -> cloud_dev.CloudRepoContext | None:
         project = projects.get(repo.lower())
         if project is None or project.factory_ref is None:
             return None
         try:
-            factory = source._factory_at(project.repo, project.factory_ref)
+            factory, held = source._factory_at(project.repo, project.factory_ref), False
+            last[repo.lower()] = factory
+        except FactoryVersionError:
+            # A held repo starts no new job, and one that runs here may finish.
+            if (known := last.get(repo.lower())) is None:
+                return None
+            factory, held = known, True
         except Exception:
             return None
         key = repo.lower()
@@ -97,6 +109,7 @@ def _project_context_lookup(
             factory=factory,
             visibility=vis_cache[key],
             tracker=factory.tickets,
+            held=held,
         )
 
     return lookup
@@ -164,16 +177,23 @@ def _build_worker(
             return artifact_store.select_publisher("linear", linear=linear_client)
         return artifact_store.select_publisher(tracker)
 
+    gate = WriteGate(queue.connect, config, log, pull_body=lambda repo, number: source.github.pull_body(repo, number))
     return cloud_dev.CloudJobWorker(
         queue,
         storage=storage_fn,
         runners=runners,
         repo_context=context_fn,
         poster=poster,
+        may_write=lambda job: gate.ticket(job.request.repo, job.request.ticket_id, letting_go=True),
+        database_fault=gate.database_fault,
         publisher_for=publisher_for,
         supported_actions=("plan", "build", "fix"),
         bundle_finalizer=cloud_bundle.CloudBundleFinalizer(
-            ensure_pr=cloud_bundle.ensure_github_pr,
+            ensure_pr=partial(
+                cloud_bundle.ensure_github_pr,
+                owners={p.repo.lower(): config.factory_owner for p in config.projects
+                        if p.shared_repo and config.factory_owner is not None},
+            ),
         ),
         shares_usage_with=dict(config.qa.shares_usage_with),
         max_concurrent=max_lanes,
@@ -210,25 +230,31 @@ def _cloud_dev_worker(argv: list[str]) -> int:
                 max_lanes=args.max_lanes,
                 log=lambda msg: print(f"orch cloud-dev-worker: {msg}", file=sys.stderr, flush=True),
             )
-            stop = threading.Event()
-
-            def _stop(_sig: int, _frame: object) -> None:
-                stop.set()
-
-            signal.signal(signal.SIGTERM, _stop)
+            # SimpleQueue.put is reentrant. The supervisor can send SIGTERM twice in a
+            # row, and a nested threading.Event.set would deadlock the tick.
+            stops: SimpleQueue[int] = SimpleQueue()
+            signal.signal(signal.SIGTERM, lambda signum, _frame: stops.put(signum))
             if args.once:
-                worker.tick()
+                worker.tick(once=True)
                 return 0
-            while not stop.is_set():
-                try:
-                    worker.tick()
-                except Exception as exc:
-                    print(
-                        f"orch cloud-dev-worker: tick error: {type(exc).__name__}: {exc}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                stop.wait(args.tick_seconds)
+            machines = health.load_machines(None)
+            with health.Beater(path, health.CLOUD_DEV_WORKER, devices=[orch_host(machines)],
+                               store=health.HealthStore(path, devices=health.known_devices(machines))) as beater:
+                beater.beat_now()
+                while stops.empty():
+                    try:
+                        worker.tick()
+                    except Exception as exc:
+                        print(
+                            f"orch cloud-dev-worker: tick error: {type(exc).__name__}: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    try:
+                        stops.get(timeout=args.tick_seconds)
+                    except Empty:
+                        continue
+                    break
             return 0
     except KeyboardInterrupt:
         return 130

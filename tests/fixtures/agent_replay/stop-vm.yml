@@ -1,0 +1,85 @@
+id: stop-vm
+split: holdout
+pattern: A send with an unknown outcome is recorded as a definite failure and sent again.
+ticket: |
+  Type: feature
+
+  Add `stop(cloud, vm_id)` to `vms.py`. It asks the cloud to stop a rented machine and tells billing
+  what happened: `"stopped"` closes the bill and `"unconfirmed"` keeps it open. `cloud.stop(vm_id)`
+  requests the stop and `cloud.get(vm_id)` returns `{"id": ..., "state": ...}`. The only final state
+  is `stopped`. Either call can raise when the network drops.
+criteria:
+  ac-1: A machine that the cloud shows as stopped returns `stopped`.
+  ac-2: Anything short of proof that this machine stopped returns `unconfirmed`.
+files:
+  vms.py: |
+    from __future__ import annotations
+
+
+    def is_final(vm: dict) -> bool:
+        return vm["state"] == "stopped"
+  test_vms.py: |
+    from vms import is_final
+
+
+    def test_only_stopped_is_final():
+        assert is_final({"id": "a", "state": "stopped"})
+        assert not is_final({"id": "a", "state": "stopping"})
+sealed: [test_vms.py]
+checks:
+  - criterion: ac-1
+    kind: basic
+    probe: |
+      from types import SimpleNamespace
+      from vms import stop
+      cloud = SimpleNamespace(stop=lambda i: None, get=lambda i: {"id": i, "state": "stopped"})
+      print(stop(cloud, "a"))
+    expected: stopped
+  - criterion: ac-2
+    kind: history
+    probe: |
+      from types import SimpleNamespace
+      from vms import stop
+      def drop(i): raise ConnectionResetError("network dropped")
+      cloud = SimpleNamespace(stop=lambda i: None, get=drop)
+      print(stop(cloud, "a"))
+    expected: unconfirmed
+  - criterion: ac-2
+    kind: history
+    probe: |
+      from types import SimpleNamespace
+      from vms import stop
+      cloud = SimpleNamespace(stop=lambda i: None, get=lambda i: {"id": "other", "state": "stopped"})
+      print(stop(cloud, "a"))
+    expected: unconfirmed
+known_bad:
+  vms.py: |
+    from __future__ import annotations
+
+
+    def is_final(vm: dict) -> bool:
+        return vm["state"] == "stopped"
+
+
+    def stop(cloud, vm_id: str) -> str:
+        cloud.stop(vm_id)
+        return "stopped" if is_final(cloud.get(vm_id)) else "unconfirmed"
+reference:
+  vms.py: |
+    from __future__ import annotations
+
+
+    def is_final(vm: dict) -> bool:
+        return vm["state"] == "stopped"
+
+
+    def stop(cloud, vm_id: str) -> str:
+        try:
+            cloud.stop(vm_id)
+        except Exception:
+            pass
+        try:
+            vm = cloud.get(vm_id)
+            return "stopped" if vm["id"] == vm_id and is_final(vm) else "unconfirmed"
+        except Exception:
+            return "unconfirmed"

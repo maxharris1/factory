@@ -9,7 +9,7 @@ from lib.handoff import Handoff, format_comment
 from lib.hold import _SLASH_OK
 from lib.orchestrate import RECOMMENDED_NEXT
 from lib.pstack_pin import load_pin
-from tests.test_approver_credential import APP_BOT, MAX, AppFlow
+from tests.test_approver_credential import APP_BOT, APPROVER_LIST, MAX, AppFlow, orch_text
 from tests.test_blocked_stops import blocked_flow
 from tests.test_dispatcher import VERDICT, job_count
 from tests.test_linear_go_author import MAX_LINEAR, OTHER_LINEAR, LinearFlow
@@ -213,7 +213,12 @@ def test_factory_stop_retries_match_dispatcher_auth_without_impersonating_max(tm
         r_fixes_on,
     )
 
-    blocked_off = blocked_flow(tmp_path / "blocked-off", enabled=False)
+    listed_off = blocked_flow(tmp_path / "listed-off", enabled=False)
+    assert listed_off.verdict("blocked-1", "BLOCKED") == "blocked-review"
+    assert listed_off.post("go-2", kind_go, APP_BOT) == "go-not-from-approver"
+
+    unlisted = orch_text(enabled=False).replace(APPROVER_LIST, "")
+    blocked_off = blocked_flow(tmp_path / "blocked-off", enabled=False, text=unlisted)
     assert blocked_off.verdict("blocked-1", "BLOCKED") == "blocked-review"
     reviews_off = job_count(blocked_off.queue, "review")
     assert blocked_off.post("slash-1", slash_go, APP_BOT) == "go-not-from-approver"
@@ -221,7 +226,7 @@ def test_factory_stop_retries_match_dispatcher_auth_without_impersonating_max(tm
     assert blocked_off.post("go-2", kind_go, APP_BOT) == "queued-blocked-review"
     assert job_count(blocked_off.queue, "review") == reviews_off + 1
 
-    repeat_off = AppFlow(tmp_path / "repeat-off", enabled=False)
+    repeat_off = AppFlow(tmp_path / "repeat-off", enabled=False, text=unlisted)
     assert rounds(repeat_off, F1, F1) == "waiting-max-repeat"
     fixes_off = job_count(repeat_off.queue, "fix")
     assert repeat_off.post("slash-1", slash_go, APP_BOT) == "go-not-from-approver"

@@ -15,6 +15,34 @@ projects:
     # machines.yml does not list; a disabled device is a warning. Placement
     # honours it once the placement part of #1082 lands.
     # devices: [pc]
+    # shared_repo: true when other people's Factories work in this repo too.
+    # This one then acts only on tickets it owns (docs/architecture/ownership.md)
+    # and needs factory_owner below. It cannot be combined with driver_inbox.
+    # shared_repo: true
+    # Whose tickets this Factory takes. A shared repo requires it: Linear user
+    # ids for every linear_project_id, or, for a repo whose tickets are GitHub
+    # issues and that has `intake`, github_assignees. Elsewhere both are
+    # optional: a project not named takes tickets assigned to anyone or no one.
+    # A GitHub issue is taken only with exactly one assignee; with two or more
+    # no Factory takes it until one is left (the poll log names the issue).
+    # intake:
+    #   linear_state: Todo
+    #   linear_assignees:
+    #     <linear project id>: [<Linear user id>]
+    # intake:
+    #   label: factory:ready
+    #   github_assignees: [alice]     # GitHub logins, any letter case
+    # Optional: the cap below, for this project alone.
+    # local_finish_line_cap: ready-for-review
+# Who this Factory belongs to: marks its pull requests in shared repos.
+# factory_owner: alice
+# This Factory never merges, whatever a repo's factory.md says: an approved PR
+# stops at ready for review, for ship: merge, finish_line: merge and
+# ship: after:<approver> alike. Here it holds for every project, on one project
+# for that project; neither can lift the other. The only value is ready-for-review.
+# A PR that already waits to be merged when the cap is set is handed off too. If its approval,
+# checks or hold do not allow that, orch status says so and it is yours to finish.
+# local_finish_line_cap: ready-for-review
 # Optional read-only dashboard push (README "Dashboard"); omit `dashboard`
 # to push nothing. `orch poll` pushes status.json and index.html to the
 # pc-wsl-bots node as cursor-bot after every poll cycle (add every_minutes: N
@@ -88,9 +116,9 @@ dashboard:
 # Optional approval credential (#122, docs/decisions/122-approver-credential.md)
 # and per-bot GitHub Apps (#170, docs/decisions/170-four-github-apps.md).
 # Each worker bot posts as its own App (#509); any bot may still have one.
-# A capped-ticket go and a hold ok then count
-# only from approver_logins. enabled: false (the default) keeps today's
-# trusted_logins trust. With enabled: true, each App's bot_login must be a
+# A capped-ticket go, a hold ok and a retry count only from approver_logins
+# once it is set, with enabled true or false. With it unset, enabled: false
+# (the default) lets any trusted_logins key approve. With enabled: true, each App's bot_login must be a
 # trusted_logins key for its own bot alone, and every App needs an
 # installation for each project owner. orch never opens private_key_file.
 # The numbers below are fake.

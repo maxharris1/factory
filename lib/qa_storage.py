@@ -41,6 +41,7 @@ CHECKS_PHASE = "checks"
 HEARTBEAT_DIR = LIVE_DIR + "heartbeat/"
 HEARTBEAT_CAP = 1024
 HEARTBEAT_ENTRIES = 16
+TELEMETRY_MAX_BYTES = 512 * 1024
 UPLOAD_TARGETS = STARTUP_PHASES + ("checkpoint", "verdict", "result", "bundle")
 UPLOAD_OUTCOMES = ("ok", "expired", "denied", "too-large", "rejected", "server", "network", "other")
 # Lane upload links live timeout + this many seconds from signing, a finite bound
@@ -126,6 +127,7 @@ class LaneLinks:
     checkpoints: tuple[CheckpointLinks, ...] = ()
     startup: tuple[StartupLink, ...] = ()
     heartbeat: UploadLink | None = None
+    telemetry: UploadLink | None = None
 
 
 @dataclass(frozen=True)
@@ -150,6 +152,8 @@ class StoredObject:
 
 class Storage(Protocol):
     def sign_upload(self, key: str, max_bytes: int, expires_s: int) -> UploadLink: ...
+
+    def sign_upload_prefix(self, prefix: str, max_bytes: int, expires_s: int) -> UploadLink: ...
 
     def sign_download(self, key: str, expires_s: int) -> DownloadLink: ...
 
@@ -176,11 +180,18 @@ def sweep(storage: Storage, repo: str, cutoff: datetime, *, dry_run: bool = Fals
 def links_for_lane(run_id: str, lane: int, pack_ids: Iterable[str], timeout: int, *,
                    storage: Storage, repo: str, scenario_ids: Iterable[str] = (),
                    include_startup: bool = False, include_checks: bool = False,
-                   attempt: int | None = None) -> LaneLinks:
+                   attempt: int | None = None, include_heartbeat: bool | None = None,
+                   include_telemetry: bool = False) -> LaneLinks:
     prefix = lane_prefix(repo, run_id, lane)
     _check_expires(timeout)
     if attempt is not None and (type(attempt) is not int or attempt < 1):
         raise ValueError("attempt must be a positive integer")
+    if include_heartbeat is None:
+        include_heartbeat = attempt is not None
+    if type(include_heartbeat) is not bool or type(include_telemetry) is not bool:
+        raise ValueError("include_heartbeat and include_telemetry must be booleans")
+    if attempt is None and (include_heartbeat or include_telemetry):
+        raise ValueError("heartbeat and telemetry links need an attempt")
     upload = _check_expires(timeout + UPLOAD_LAUNCH_ALLOWANCE)
     packs = [pack_key(pack_id) for pack_id in pack_ids]
     try:
@@ -203,8 +214,10 @@ def links_for_lane(run_id: str, lane: int, pack_ids: Iterable[str], timeout: int
             StartupLink(phase, storage.sign_upload(f"{prefix}{STARTUP_DIR}{phase}.json", STARTUP_RECEIPT_CAP, upload))
             for phase in (phases if include_startup else ())
         ),
-        heartbeat=None if attempt is None else storage.sign_upload(
-            f"{prefix}{HEARTBEAT_DIR}attempt-{attempt}.txt", HEARTBEAT_CAP, upload),
+        heartbeat=storage.sign_upload(
+            f"{prefix}{HEARTBEAT_DIR}attempt-{attempt}.txt", HEARTBEAT_CAP, upload) if include_heartbeat else None,
+        telemetry=storage.sign_upload_prefix(
+            f"{prefix}telemetry/a{attempt}/", TELEMETRY_MAX_BYTES, upload) if include_telemetry else None,
     )
 
 
@@ -237,6 +250,13 @@ def _check_key(key: object) -> str:
             or ".." in key or key.startswith("/")):
         raise ValueError("storage key must match [A-Za-z0-9._/-]+, hold no .. and not start with /")
     return key
+
+
+def _check_prefix(prefix: object) -> str:
+    checked = _check_key(prefix)
+    if not checked.endswith("/"):
+        raise ValueError("prefix must end with /")
+    return checked
 
 
 def _check_expires(expires_s: object) -> int:
@@ -341,6 +361,15 @@ class S3Storage:
 
     def sign_upload(self, key: str, max_bytes: int, expires_s: int) -> UploadLink:
         _check_key(key)
+        return self._post_form(key, {"key": key}, {"key": key}, max_bytes, expires_s)
+
+    def sign_upload_prefix(self, prefix: str, max_bytes: int, expires_s: int) -> UploadLink:
+        """The returned form has no `key` field: the uploader adds one that starts with `prefix`."""
+        _check_prefix(prefix)
+        return self._post_form(prefix, ["starts-with", "$key", prefix], {}, max_bytes, expires_s)
+
+    def _post_form(self, key: str, key_condition: dict[str, str] | list[str], key_fields: dict[str, str],
+                   max_bytes: int, expires_s: int) -> UploadLink:
         _check_expires(expires_s)
         if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes < 0:
             raise ValueError("max_bytes must be a non-negative integer")
@@ -352,7 +381,7 @@ class S3Storage:
             "expiration": (when + timedelta(seconds=expires_s)).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "conditions": [
                 {"bucket": self.bucket},
-                {"key": key},
+                key_condition,
                 ["content-length-range", 0, max_bytes],
                 {"x-amz-algorithm": _ALGORITHM},
                 {"x-amz-credential": credential},
@@ -363,7 +392,7 @@ class S3Storage:
         signature = hmac.new(_signing_key(self._secret_key, date, self.region), encoded.encode(),
                              hashlib.sha256).hexdigest()
         fields = {
-            "key": key,
+            **key_fields,
             "policy": encoded,
             "x-amz-algorithm": _ALGORITHM,
             "x-amz-credential": credential,
@@ -399,6 +428,9 @@ class S3Storage:
                         failure = f"more than {max_bytes} bytes"
                         break
                     out.write(chunk)
+                # A bounded read() ends quietly when the connection drops early.
+                if failure is None and getattr(response, "length", None):
+                    failure = "body shorter than its Content-Length"
         except HTTPError as err:
             failure = err.code
             err.close()
@@ -448,9 +480,7 @@ class S3Storage:
             query = {**query, "continuation-token": token}
 
     def delete_prefix(self, prefix: str) -> int:
-        _check_key(prefix)
-        if not prefix.endswith("/"):
-            raise ValueError("prefix must end with /")
+        _check_prefix(prefix)
         return sum(self.delete(key) for key in self.list_keys(prefix))
 
     def delete(self, key: str) -> bool:

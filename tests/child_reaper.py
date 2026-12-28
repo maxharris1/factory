@@ -86,15 +86,15 @@ def end_scope(handle: int) -> dict[int, tuple[int, int]] | None:
 def _table() -> dict[int, tuple[int, int]]:
     if PROC.is_dir():
         table = {}
-        for entry in PROC.iterdir():
-            if not entry.name.isdigit():
+        for name in _listdir(PROC):
+            if not name.isdigit():
                 continue
             try:
-                stat = (entry / "stat").read_text()
+                stat = _proc_text(f"{PROC}/{name}/stat")
             except OSError:
                 continue
             fields = stat.rpartition(")")[2].split()
-            table[int(entry.name)] = (int(fields[1]), int(fields[2]))
+            table[int(name)] = (int(fields[1]), int(fields[2]))
         return table
     # An empty table means the platform denied `ps` (the Codex macOS sandbox), so leak checks
     # are a no-op there; they still run in CI and in the factory's own checks.

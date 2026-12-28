@@ -23,6 +23,17 @@ family rule, also in the README, is fail closed:
 review.rounds.low is at most 1 and review.rounds.high is at most 3
 (SPEC section 8).
 
+With GitHub tickets, mode: bootstrap defaults to 900 padded lines, 8 criteria
+and a 1.2 padding factor. A focused first review blocks only on unmet core
+criteria, broken core behavior, failing required checks and security or
+data-isolation problems. Later rounds check fixes for blockers. From round
+one, the poller parks polish and edge cases under follow_up.backlog_label
+(default hardening-backlog). That label prevents intake and stale closure.
+Switch to mode: hardening for the usual review policy and plan defaults
+(400, 5, 1.6). Keep the same label. To release one issue, remove that label
+and add the intake label (default factory:ready). Explicit plan fields
+override either preset. Omitting mode preserves existing behavior.
+
 review.followup_from_round is optional (issue #259): an integer of at
 least 2. From that review round on, a variant of a rule an earlier round
 already raised is a [follow-up] finding, not a blocker, and the poller
@@ -42,6 +53,20 @@ of actual over estimated lines in 33 merged Factory PRs; the plan on #3091
 gives the sample and its limits. A plan
 whose padded estimate is over max_lines, or a ticket with more builder
 criteria, waits for Max instead of queuing the build.
+
+split.max_depth and follow_up.max_depth are optional (issue #7781):
+non-negative integers that limit how many automatic splits, or automatic
+follow-up promotions, may chain from one original ticket. 0 disables
+automatic splitting or automatic follow-up promotion. 1 is recommended for a
+greenfield project. Absent, there is no limit. A bad value is an error under
+check-config and a warning elsewhere that falls back to 1. An oversized plan
+at split.max_depth waits for a decision instead of splitting.
+Setting follow_up.max_depth, to 0 or more, turns on depth tracking: before a
+follow-up is filed, the dispatcher reads the source issue and its ancestors as
+needed and stores the source issue's depths. A failed read defers the filing and
+the PR's done wake to a later poll. Absent, no issue is read for depth and none
+is stored. A follow-up whose source issue is at the limit or deeper is parked
+under follow_up.backlog_label in any mode, and the done wake does not name it.
 
 review.start_before_ci is optional (issue #262): a boolean, default false.
 True queues the review as soon as a trusted ready lands while CI is still
@@ -71,13 +96,22 @@ review.break_glass is an optional boolean that defaults to false (issue #4600).
 It permits a focused first review for confirmed incident and main fixes.
 Changing this key requires trust approval.
 The break-glass brief offers [follow-up] only when filing is active for
-that round. Filing in round 1 requires review.block_on: user-impact.
+that round. Filing in round 1 requires bootstrap or review.block_on: user-impact.
 
 hold is optional (issue #86): a mapping with label (default
 factory:hold), approver (default max, a GitHub login) and paths (a list
 of repo-relative globs, default none). It acts on ship: merge and ship:
 handoff (issue #183); on ship: after:<approver> it is accepted with a
 warning and never applied.
+hold.approvers optionally lists more logins that may clear a hold. It needs
+hold.approver. Each Factory accepts only those listed logins its own orch.yml
+trusts (Approvals.hold_approvers); the others approve nothing there. A Factory
+older than this key reads hold.approver alone and warns.
+
+min_factory_version is optional: a quoted "N.N" or "N.N.N". A Factory older
+than it (lib/version.py) stops working on the repo: it starts, ships and posts
+nothing there and raises one factory-update-needed item. An unreadable value
+does the same. A Factory older than this key only warns about it.
 
 finish_line is optional (issue #130): ready-for-review stops at the
 handoff; merge keeps watching the approved PR until it merges or closes.
@@ -90,7 +124,10 @@ local_checks (a list of short check labels, default none). A head with no
 check run and no commit status on a PR whose base is not in branches is
 CI not-run: the CI gates do not wait, and the build, fix and review
 briefs ask for the local_checks results instead, or name local_gate when
-it is set. Absent, every base is treated as a CI base. required_checks
+it is set. Absent, every base is treated as a CI base. base_branch itself
+missing from branches (a typo) stays a CI base unless local_gate is set;
+then its PRs merge once local_gate passes, without waiting for CI to report
+and with required_checks ignored. check-config reports both. required_checks
 (issue #1278) is a list of job-name globs, default none. When set, it is the whole PR CI gate on a CI base
 (issue #1279). CI fails when a matching check run failed, clears when every
 glob matched a successful run and no matching run is still going, and is
@@ -126,6 +163,14 @@ ship: handoff ticket handed off after an APPROVE, a CHANGES_REQUESTED PR
 review from one of them, or from an approver, reopens the ticket as an
 approver's go does. Absent, it is empty. It is a trust field.
 
+capabilities is optional (issue #7728): what the host of a build or fix job
+must be able to use. Its one key today, docker, takes paths (a non-empty list
+like shared_paths) and max_age_seconds (an integer from 1 to 86400, default
+1800). A build or fix whose Touches: paths or changed files match runs only
+where the job's own bot user passed `docker info` within that age. The poller
+measures every 10 minutes, or every 2 while a job is held. Absent, only a
+ticket's own Requires: line adds a need. It is a trust field.
+
 feeder is optional (issue #269): a mapping with max_holders_per_path (an
 integer of at least 1, default 2) and exclusive_paths (a list like
 shared_paths, default none). Up to max_holders_per_path tickets in flight
@@ -141,8 +186,8 @@ claude-cloud, cursor-cloud and local-docker, each with a
 claude_cloud, cursor_cloud or local_docker block holding an environment and
 an optional model), a profile, lane.boot and lane.base_url. The other keys
 are optional. enabled: false still checks the values it holds. check-config
-refuses a bad block; with strict=False its problems are warnings and qa is
-off. Off is always FactoryConfig.qa None. qa.exploration is an optional
+refuses a bad block; with strict=False its problems are warnings, qa is off
+and nothing ships. Off is always FactoryConfig.qa None. qa.exploration is an optional
 advisory read-only exploration policy (issue #5562) with enabled, journeys,
 minutes (1 to 2) and actions (1 to 3), requiring qa.fixtures.load when
 enabled. Unknown keys inside qa.exploration always count as exploration
@@ -182,7 +227,12 @@ strict=False mix problems warn and disable only qa.mix.
 Unknown fields are errors by default, as check-config reads them. The
 poller, feeder and waiter read factory.md with strict=False (issue #288):
 an unknown field is a warning there, so a just-merged factory.md naming a
-field this code does not know yet still polls.
+field this code does not know yet still polls. A runner name this code does
+not know is a warning there too while qa.runners names one it does.
+
+A qa or hold block that strict=False has to drop, or an unknown key that
+nearly matches a missing gate key, is named in FactoryConfig.gate_faults.
+The project still polls and builds, and nothing ships until it is fixed.
 
 parse_factory_context keeps the prose after the front block (Review, Ship,
 Context) for the waiter's standard brief (#80): the brief appends it as an
@@ -198,7 +248,8 @@ import math
 import re
 import urllib.parse
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from difflib import get_close_matches
 from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
@@ -208,6 +259,8 @@ import yaml
 
 from lib.load import Finding, is_strict_int, load_yaml, split_front_matter
 from lib.schema import HARNESSES, TICKETS
+from lib.version import KEY as MIN_VERSION_KEY
+from lib.version import version_fault
 
 EXAMPLE_PATHS = (
     "examples/aut0/factory.md",
@@ -235,7 +288,7 @@ _SKILL = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _BRANCH = re.compile(r"^[A-Za-z0-9._/-]+$")
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
 _APPROVER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
-_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,38})$")
 _LABEL = re.compile(r"^(?=.{1,50}$)[^\s,](?:[^,\x00-\x1f\x7f]*[^\s,])?$")
 CHECK_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._/+-]{0,39}$")
 _GLOB = re.compile(r"^[A-Za-z0-9._*?/@+=~-]+$")
@@ -250,6 +303,8 @@ STOP_ON = ("rounds", "convergence")
 CONTEXT_LIMIT = 16_000
 
 _TOP_KEYS = {
+    "mode",
+    "follow_up",
     "base_branch",
     "tickets",
     "builder",
@@ -266,10 +321,13 @@ _TOP_KEYS = {
     "human_reviewers",
     "feeder",
     "plan",
+    "split",
     "ci",
     "qa",
     "rule_engine",
     "routing",
+    "capabilities",
+    MIN_VERSION_KEY,
 }
 _CI_KEYS = {
     "branches",
@@ -285,9 +343,19 @@ _PLAN_KEYS = {"max_lines", "max_criteria", "padding_factor"}
 DEFAULT_PLAN_MAX_LINES = 400
 DEFAULT_PLAN_PADDING_FACTOR = 1.6
 DEFAULT_PLAN_MAX_CRITERIA = 5
-_HOLD_KEYS = {"label", "approver", "paths"}
-TRUST_KEYS = ("hold", "ship", "finish_line", "builder", "reviewer", "ci", "qa", "rule_engine", "human_reviewers", "routing")
+RECOMMENDED_MAX_DEPTH = 1
+DEFAULT_BACKLOG_LABEL = "hardening-backlog"
+_PLAN_PRESETS = {
+    "bootstrap": (900, 8, 1.2),
+    "hardening": (DEFAULT_PLAN_MAX_LINES, DEFAULT_PLAN_MAX_CRITERIA, DEFAULT_PLAN_PADDING_FACTOR),
+}
+_HOLD_KEYS = {"label", "approver", "approvers", "paths"}
+TRUST_KEYS = ("hold", "ship", "finish_line", "builder", "reviewer", "ci", "qa", "rule_engine", "human_reviewers", "routing", "capabilities", MIN_VERSION_KEY)
 _FEEDER_KEYS = {"max_holders_per_path", "exclusive_paths", "required_checks"}
+HOST_CAPABILITIES = ("docker",)
+DEFAULT_CAPABILITY_MAX_AGE_SECONDS = 1800
+MAX_CAPABILITY_AGE_SECONDS = 86400
+_CAPABILITY_KEYS = {"paths", "max_age_seconds"}
 DEFAULT_MAX_HOLDERS_PER_PATH = 2
 QA_RUNNERS = ("claude-cloud", "cursor-cloud", "local-docker")
 QA_ALLOCATION_MAX_REVISION = 10**9
@@ -347,6 +415,16 @@ class HoldConfig:
     label: str = DEFAULT_HOLD_LABEL
     approver: str = DEFAULT_HOLD_APPROVER
     paths: tuple[str, ...] = ()
+    approvers: tuple[str, ...] = ()
+
+    @property
+    def listed_approvers(self) -> tuple[str, ...]:
+        """approver, then approvers, each login once. Who of them may approve here is
+        Approvals.hold_approvers."""
+        listed: dict[str, str] = {}
+        for login in (self.approver, *self.approvers):
+            listed.setdefault(login.casefold(), login)
+        return tuple(listed.values())
 
 
 @dataclass(frozen=True)
@@ -447,6 +525,12 @@ class FactoryRouting:
 
 
 @dataclass(frozen=True)
+class HostCapabilityRule:
+    paths: tuple[str, ...]
+    max_age_seconds: int = DEFAULT_CAPABILITY_MAX_AGE_SECONDS
+
+
+@dataclass(frozen=True)
 class FactoryConfig:
     base_branch: str
     tickets: str
@@ -467,6 +551,8 @@ class FactoryConfig:
     # code gets the same default as one parsed from factory.md.
     finish_line: str | None = None
     shared_paths: tuple[str, ...] = ()
+    # The repo's own ship. Set by capped(), never by factory.md: this Factory hands off instead.
+    capped_from: str | None = field(default=None, compare=False)
     human_reviewers: tuple[str, ...] = ()
     followup_from_round: int | None = None
     auto_extra_rounds: int = 0
@@ -482,6 +568,8 @@ class FactoryConfig:
     plan_max_lines: int = DEFAULT_PLAN_MAX_LINES
     plan_max_criteria: int = DEFAULT_PLAN_MAX_CRITERIA
     plan_padding_factor: float = DEFAULT_PLAN_PADDING_FACTOR
+    split_max_depth: int | None = None
+    followup_max_depth: int | None = None
     ci_branches: tuple[str, ...] | None = None
     ci_local_checks: tuple[str, ...] = ()
     ci_required_checks: tuple[str, ...] = ()
@@ -489,10 +577,20 @@ class FactoryConfig:
     ci_local_gate: CheckCommand | None = None
     ci_silence_grace_minutes: int = DEFAULT_CI_SILENCE_GRACE_MINUTES
     qa: QaConfig | None = None
+    # Why a gate factory.md asks for is not in force: nothing ships while set.
+    gate_faults: tuple[str, ...] = ()
     rule_engine: str = "off"
     routing: FactoryRouting | None = None
+    capabilities: Mapping[str, HostCapabilityRule] = MappingProxyType({})
+    # factory.md's own base_branch. A ticket's config replaces base_branch with
+    # its stack parent or Target branch and keeps this one.
+    project_base: str | None = None
+    mode: str | None = None
+    follow_up_backlog_label: str = DEFAULT_BACKLOG_LABEL
 
     def __post_init__(self) -> None:
+        if self.project_base is None:
+            object.__setattr__(self, "project_base", self.base_branch)
         if self.finish_line is None:
             object.__setattr__(self, "finish_line", default_finish_line(self.ship))
 
@@ -506,7 +604,7 @@ class FactoryConfig:
 
     @property
     def hold_applies(self) -> bool:
-        return self.configured_hold_applies or self.visual_hold_applies
+        return bool(self.gate_faults) or self.configured_hold_applies or self.visual_hold_applies
 
     @property
     def effective_hold(self) -> HoldConfig | None:
@@ -520,7 +618,29 @@ class FactoryConfig:
 def no_ci_base(factory: FactoryConfig, pr_base: str | None) -> str | None:
     if factory.ci_branches is None or pr_base is None or pr_base in factory.ci_branches:
         return None
+    if pr_base == factory.project_base and factory.ci_local_gate is None:
+        return None
     return pr_base
+
+
+def ci_base_findings(factory: FactoryConfig) -> list[Finding]:
+    """check-config only: at run time an unlisted base_branch is still a CI base."""
+    base = factory.project_base
+    if factory.ci_branches is None or base in factory.ci_branches:
+        return []
+    listed = ", ".join(factory.ci_branches)
+    if factory.ci_local_gate is None:
+        return [Finding(
+            "error",
+            f"ci.branches [{listed}] does not list base_branch {base}: its PRs wait for CI "
+            "anyway; list it, or set ci.local_gate if CI never runs there",
+        )]
+    return [Finding(
+        "warning",
+        f"ci.branches [{listed}] does not list base_branch {base}: its PRs merge once "
+        "ci.local_gate passes, without waiting for CI to report and with ci.required_checks ignored; "
+        "list it if CI runs there",
+    )]
 
 
 def trust_front_matter_changed(base_text: str | None, head_text: str | None) -> bool:
@@ -554,6 +674,21 @@ def _typed(value: object) -> object:
     return (type(value), value)
 
 
+def min_version_fault(text: str) -> str | None:
+    """Why this Factory may not work on a repo with this factory.md, else None.
+
+    It reads min_factory_version alone, so a newer file this version cannot parse
+    otherwise still says that it needs a newer one. Text whose front block is not
+    YAML raises ValueError: it says nothing about versions."""
+    try:
+        data = load_yaml(split_front_matter(text)[0])
+    except yaml.YAMLError as exc:
+        raise ValueError(_yaml_message(exc)) from exc
+    if not isinstance(data, dict):
+        raise ValueError("front matter must be a mapping")
+    return version_fault(data[MIN_VERSION_KEY]) if MIN_VERSION_KEY in data else None
+
+
 def padding_text(factor: float) -> str:
     return repr(float(factor))
 
@@ -567,6 +702,14 @@ def effective_estimate(estimate: int, deletions: int | None) -> int:
     if deletions is None or deletions <= 0 or deletions > estimate:
         return estimate
     return max(1, estimate - deletions + math.ceil(deletions * Fraction(1, 10)))
+
+
+def capped(config: FactoryConfig, cap: str | None) -> FactoryConfig:
+    """The config this Factory works by: with orch.yml's local_finish_line_cap it stops
+    at the handoff, for every ship value that would end in a merge. It never loosens."""
+    if cap is None:
+        return config
+    return replace(config, ship="handoff", finish_line="ready-for-review", capped_from=config.capped_from or config.ship)
 
 
 def default_finish_line(ship: str) -> str:
@@ -622,6 +765,8 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
     unknown = "error" if strict else "warning"
     findings.extend(_unknown(data, _TOP_KEYS, "", unknown))
 
+    mode = _choice(data, "mode", tuple(_PLAN_PRESETS), findings) if "mode" in data else None
+    backlog_label = _backlog_label(data, findings)
     base_branch = _branch(data, findings)
     tickets = _choice(data, "tickets", TICKETS, findings)
     builder_harness, builder_model = _actor(data, "builder", findings, unknown)
@@ -646,12 +791,21 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
     ci_runner = _optional_token(data, "ci_runner", findings)
     github_issues = _optional_bool(data, "github_issues", findings)
     github_labels = _optional_bool(data, "github_labels", findings)
-    hold = _hold(data, findings, unknown)
+    hold_findings: list[Finding] = []
+    hold = _hold(data, hold_findings, unknown)
+    hold_errors = [item.message for item in hold_findings if item.severity == "error"]
+    if not strict:
+        hold_findings = [Finding("warning", item.message) for item in hold_findings]
+    findings.extend(hold_findings)
     finish_line = _finish_line(data, ship, findings)
     shared_paths = _path_list(data.get("shared_paths"), "shared_paths", findings)
     human_reviewers = _human_reviewers(data.get("human_reviewers"), findings)
     max_holders_per_path, exclusive_paths, required_checks = _feeder(data, findings, unknown)
-    plan_max_lines, plan_max_criteria, plan_padding_factor = _plan(data, findings, unknown)
+    plan_max_lines, plan_max_criteria, plan_padding_factor = _plan(data, mode, findings, unknown)
+    split_max_depth = _max_depth(data, "split", {"max_depth"}, findings, unknown)
+    followup_max_depth = _max_depth(
+        data, "follow_up", {"backlog_label", "max_depth"}, findings, unknown
+    )
     (
         ci_branches,
         ci_local_checks,
@@ -664,6 +818,10 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
     findings.extend(qa_findings)
     rule_engine = _rule_engine(data, findings, unknown)
     routing = _routing(data, findings, unknown)
+    capabilities = _capabilities(data, findings, unknown)
+    too_old = version_fault(data[MIN_VERSION_KEY]) if MIN_VERSION_KEY in data else None
+    if too_old is not None:
+        findings.append(Finding(unknown, too_old))
 
     if builder_harness is not None and reviewer_harness is not None:
         findings.extend(
@@ -688,6 +846,8 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
                 "error", "tickets is linear and review.followup_from_round is set"
             )
         )
+    if tickets == "linear" and mode == "bootstrap":
+        findings.append(Finding("error", "tickets is linear and mode is bootstrap"))
     if tickets == "linear" and block_on == "user-impact":
         findings.append(
             Finding("error", "tickets is linear and review.block_on is user-impact")
@@ -712,6 +872,8 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
     assert github_issues is not None
     assert github_labels is not None
     config = FactoryConfig(
+        mode=mode,
+        follow_up_backlog_label=backlog_label,
         base_branch=base_branch,
         tickets=tickets,
         builder_harness=builder_harness,
@@ -744,6 +906,8 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
         plan_max_lines=plan_max_lines,
         plan_padding_factor=plan_padding_factor,
         plan_max_criteria=plan_max_criteria,
+        split_max_depth=split_max_depth,
+        followup_max_depth=followup_max_depth,
         ci_branches=ci_branches,
         ci_local_checks=ci_local_checks,
         ci_required_checks=ci_required_checks,
@@ -751,8 +915,12 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
         ci_local_gate=ci_local_gate,
         ci_silence_grace_minutes=ci_silence_grace_minutes,
         qa=qa,
+        gate_faults=() if strict else _gate_faults(
+            data, qa, qa_findings, [*hold_errors, *([too_old] if too_old else [])]
+        ),
         rule_engine=rule_engine,
         routing=routing,
+        capabilities=capabilities,
     )
     return config, findings
 
@@ -1197,6 +1365,18 @@ def _hold(data: dict, findings: list[Finding], unknown: str) -> HoldConfig | Non
     approver = value.get("approver", DEFAULT_HOLD_APPROVER)
     if not isinstance(approver, str) or _LOGIN.fullmatch(approver) is None:
         findings.append(Finding("error", "hold.approver must be a GitHub login"))
+    raw_approvers = value.get("approvers", [])
+    approvers: list[str] = []
+    if not isinstance(raw_approvers, list):
+        findings.append(Finding("error", "hold.approvers must be a list of GitHub logins"))
+    else:
+        for index, item in enumerate(raw_approvers):
+            if not isinstance(item, str) or _LOGIN.fullmatch(item) is None:
+                findings.append(Finding("error", f"hold.approvers[{index}] must be a GitHub login"))
+            else:
+                approvers.append(item)
+    if "approvers" in value and "approver" not in value:
+        findings.append(Finding("error", "hold.approvers needs hold.approver"))
     raw_paths = value.get("paths", [])
     paths: list[str] = []
     if not isinstance(raw_paths, list):
@@ -1214,7 +1394,7 @@ def _hold(data: dict, findings: list[Finding], unknown: str) -> HoldConfig | Non
                 paths.append(item)
     if any(item.severity == "error" for item in findings[start:]):
         return None
-    return HoldConfig(label=label, approver=approver, paths=tuple(paths))
+    return HoldConfig(label=label, approver=approver, paths=tuple(paths), approvers=tuple(approvers))
 
 
 def _feeder(
@@ -1238,6 +1418,36 @@ def _feeder(
     return int(limit), exclusive, required
 
 
+def _capabilities(
+    data: dict, findings: list[Finding], unknown: str
+) -> Mapping[str, HostCapabilityRule]:
+    value = data.get("capabilities", {})
+    if not isinstance(value, dict):
+        findings.append(Finding("error", "capabilities must be a mapping"))
+        return MappingProxyType({})
+    findings.extend(_unknown(value, set(HOST_CAPABILITIES), "capabilities", unknown))
+    rules: dict[str, HostCapabilityRule] = {}
+    for name in HOST_CAPABILITIES:
+        if name not in value:
+            continue
+        field, rule = f"capabilities.{name}", value[name]
+        if not isinstance(rule, dict):
+            findings.append(Finding("error", f"{field} must be a mapping"))
+            continue
+        findings.extend(_unknown(rule, _CAPABILITY_KEYS, field, unknown))
+        if not rule.get("paths"):
+            findings.append(Finding("error", f"{field}.paths must list at least one path"))
+        paths = _path_list(rule.get("paths"), f"{field}.paths", findings)
+        max_age = rule.get("max_age_seconds", DEFAULT_CAPABILITY_MAX_AGE_SECONDS)
+        if not is_strict_int(max_age) or not 1 <= max_age <= MAX_CAPABILITY_AGE_SECONDS:
+            findings.append(Finding(
+                "error", f"{field}.max_age_seconds must be an integer from 1 to {MAX_CAPABILITY_AGE_SECONDS}"
+            ))
+            continue
+        rules[name] = HostCapabilityRule(paths, int(max_age))
+    return MappingProxyType(rules)
+
+
 def _glob_names(value: object, field: str, findings: list[Finding]) -> tuple[str, ...]:
     if not isinstance(value, list):
         findings.append(Finding("error", f"{field} must be a list"))
@@ -1251,17 +1461,50 @@ def _glob_names(value: object, field: str, findings: list[Finding]) -> tuple[str
     return tuple(names)
 
 
-def _plan(data: dict, findings: list[Finding], unknown: str) -> tuple[int, int, float]:
+def _backlog_label(data: dict, findings: list[Finding]) -> str:
+    value = data.get("follow_up", {})
+    if not isinstance(value, dict):  # _max_depth reports the block's shape
+        return DEFAULT_BACKLOG_LABEL
+    label = value.get("backlog_label", DEFAULT_BACKLOG_LABEL)
+    if not isinstance(label, str) or not _LABEL.fullmatch(label):
+        findings.append(Finding("error", "follow_up.backlog_label must be a non-empty GitHub label"))
+        return DEFAULT_BACKLOG_LABEL
+    if label.casefold() == "factory:ready":
+        findings.append(Finding("error", "follow_up.backlog_label must differ from factory:ready"))
+    return label
+
+
+def _plan(
+    data: dict, mode: str | None, findings: list[Finding], unknown: str
+) -> tuple[int, int, float]:
+    lines, criteria, padding = _PLAN_PRESETS[mode or "hardening"]
     value = data.get("plan", {})
     if not isinstance(value, dict):
         findings.append(Finding("error", "plan must be a mapping"))
-        return DEFAULT_PLAN_MAX_LINES, DEFAULT_PLAN_MAX_CRITERIA, DEFAULT_PLAN_PADDING_FACTOR
+        return lines, criteria, padding
     findings.extend(_unknown(value, _PLAN_KEYS, "plan", unknown))
     return (
-        _positive(value, "max_lines", DEFAULT_PLAN_MAX_LINES, findings, unknown),
-        _positive(value, "max_criteria", DEFAULT_PLAN_MAX_CRITERIA, findings, unknown),
-        _padding_factor(value, findings, unknown),
+        _positive(value, "max_lines", lines, findings, unknown),
+        _positive(value, "max_criteria", criteria, findings, unknown),
+        _padding_factor(value, padding, findings, unknown),
     )
+
+
+def _max_depth(
+    data: dict, block: str, keys: set[str], findings: list[Finding], unknown: str
+) -> int | None:
+    value = data.get(block, {})
+    if not isinstance(value, dict):
+        findings.append(Finding("error", f"{block} must be a mapping"))
+        return RECOMMENDED_MAX_DEPTH
+    findings.extend(_unknown(value, keys, block, unknown))
+    if "max_depth" not in value:
+        return None
+    limit = value["max_depth"]
+    if not is_strict_int(limit) or limit < 0:
+        findings.append(Finding(unknown, f"{block}.max_depth must be a non-negative integer"))
+        return RECOMMENDED_MAX_DEPTH
+    return int(limit)
 
 
 def _ci(
@@ -1328,6 +1571,28 @@ def _ci_branches(value: dict, findings: list[Finding]) -> tuple[str, ...] | None
         if not isinstance(item, str) or _BRANCH.fullmatch(item) is None:
             findings.append(Finding("error", f"ci.branches[{index}] must be a branch name"))
     return tuple(str(item) for item in branches)
+
+
+def _gate_faults(
+    data: dict, qa: QaConfig | None, qa_findings: list[Finding], errors: list[str]
+) -> tuple[str, ...]:
+    faults = list(errors)
+    block = data.get("qa")
+    turned_off = isinstance(block, dict) and block.get("enabled") is False
+    if "qa" in data and qa is None and not turned_off:
+        faults += [item.message for item in qa_findings]
+    for prefix, value, allowed, gates in (
+        ("", data, _TOP_KEYS, ("hold", "qa", MIN_VERSION_KEY)),
+        ("hold.", data.get("hold"), _HOLD_KEYS, tuple(sorted(_HOLD_KEYS))),
+        ("qa.", None if turned_off else block, _QA_KEYS, ("gate",)),
+    ):
+        if not isinstance(value, dict):
+            continue
+        absent = [key for key in gates if key not in value]
+        for key in sorted(value.keys() - allowed, key=str):
+            for near in get_close_matches(str(key).lower(), absent, n=1, cutoff=0.7):
+                faults.append(f"unknown field '{prefix}{key}', did you mean '{prefix}{near}'?")
+    return tuple(faults)
 
 
 def _qa(data: dict, strict: bool) -> tuple[QaConfig | None, list[Finding]]:
@@ -1440,6 +1705,8 @@ def _qa_config(
     elif not isinstance(enabled, bool):
         problems.append(Finding("error", "qa.enabled must be true or false"))
     required = enabled is True
+    if "gate" in value and value["gate"] is None:
+        problems.append(Finding("error", f"qa.gate must be {_either(QA_GATES)}"))
     gate = _qa_choice(value.get("gate"), "qa.gate", QA_GATES, problems) or "report"
     visual_hold = value.get("visual_hold", True)
     if not isinstance(visual_hold, bool):
@@ -1667,8 +1934,9 @@ def _qa_runners(
     else:
         for index, name in enumerate(raw):
             if name not in QA_RUNNERS:
+                severity = unknown if any(known in raw for known in QA_RUNNERS) else "error"
                 problems.append(
-                    Finding("error", f"qa.runners[{index}] must be {_either(QA_RUNNERS)}")
+                    Finding(severity, f"qa.runners[{index}] must be {_either(QA_RUNNERS)}")
                 )
             elif name in names:
                 problems.append(Finding("error", f"qa.runners names {name} twice"))
@@ -2134,8 +2402,8 @@ def _positive(
     return int(value)
 
 
-def _padding_factor(plan: dict, findings: list[Finding], severity: str) -> float:
-    value = plan.get("padding_factor", DEFAULT_PLAN_PADDING_FACTOR)
+def _padding_factor(plan: dict, default: float, findings: list[Finding], severity: str) -> float:
+    value = plan.get("padding_factor", default)
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         try:
             factor = float(value)
@@ -2144,7 +2412,7 @@ def _padding_factor(plan: dict, findings: list[Finding], severity: str) -> float
         if math.isfinite(factor) and factor >= 1:
             return factor
     findings.append(Finding(severity, "plan.padding_factor must be a finite number of at least 1"))
-    return DEFAULT_PLAN_PADDING_FACTOR
+    return default
 
 
 def _path_list(value: object, name: str, findings: list[Finding]) -> tuple[str, ...]:

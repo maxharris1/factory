@@ -33,6 +33,11 @@ FRIENDLY_ERRORS = {
     "restart-unavailable": "Service restarts are unavailable right now.",
     "update-unavailable": "Software updates are unavailable right now.",
 }
+ORCH_NOTE = ("A change restarts the poller and shows as applied once the poller runs on it. "
+             "Everything else in orch.yml is changed in the terminal.")
+ORCH_ABSENT = "orch.yml could not be read"
+ORCH_QUEUED = "Pending. The poller restarts on the new settings once its current pass ends."
+ORCH_RESULTS = {"applied": ["ok", "Applied"], "pending": ["warn", "Pending. In use once the poller restarts."]}
 
 CSS = read_asset("css/machine.css")
 SCRIPT = read_asset("js/machine.js").replace("__MC_MACHINE__", json.dumps({
@@ -40,6 +45,10 @@ SCRIPT = read_asset("js/machine.js").replace("__MC_MACHINE__", json.dumps({
     "readOnly": READ_ONLY,
     "waiting": WAITING,
     "noChanges": NO_CHANGES,
+    "orchNote": ORCH_NOTE,
+    "orchAbsent": ORCH_ABSENT,
+    "orchQueued": ORCH_QUEUED,
+    "orchResults": ORCH_RESULTS,
     "localFile": LOCAL_FILE,
     "errors": FRIENDLY_ERRORS,
     "services": {component: service for component in COMPONENTS
@@ -642,6 +651,32 @@ def devices_panel(devices: Devices) -> str:
     return _panel("mc-devices", "Devices", inner, count=count)
 
 
+def _orch_hint(row: dict) -> str:
+    return f"not set, {row['default']} is used" if row["value"] is None and row["default"] is not None else ""
+
+
+def orch_panel(snapshot: dict) -> str:
+    shown = snapshot.get("orch_settings")
+    if not shown:
+        return _panel("mc-orch", "Factory settings", f'<p class="empty">{_e(ORCH_ABSENT)}</p>')
+    results = (snapshot.get("settings") or {}).get("results") or []
+    body = f'<p class="mc-m-note">{_e(ORCH_NOTE)}</p>'
+    for row in shown["fields"]:
+        last = next((r for r in reversed(results)
+                     if r.get("target") == "orch" and r.get("field") == row["field"]), None)
+        tone, text = (ORCH_RESULTS.get(last["result"]) or _row_text(last)) if last else ("", "")
+        value = "" if row["value"] is None else str(row["value"])
+        body += (
+            f'<div class="mc-m-kv" data-orch="{_e(row["field"])}">'
+            f'<label class="mc-m-slots">{_e(row["label"])}<input class="mc-m-in" type="number" '
+            f'min="{row["min"]}" max="{row["max"]}" step="{row["step"]}" value="{_e(value)}" disabled=""></label>'
+            f'<button class="mc-m-btn" type="button" data-field="{_e(row["field"])}" disabled="">Save</button>'
+            f'<span class="mc-m-hint">{_e(_orch_hint(row))}</span>'
+            f'<span class="{f"mc-m-out {tone}".strip()}" role="status">{_e(text)}</span></div>'
+        )
+    return _panel("mc-orch", "Factory settings", body)
+
+
 _POLL_TONE = {"ok": "ok", "late": "warn", "stale": "bad"}
 _BUDGET_TONE = {"ok": "ok", "deferring": "warn", "exhausted": "bad", "rate_limited": "bad"}
 _POLL_STATE = {"ok": ("OK", "ok"), "late": ("LATE", "warn"), "stale": ("STALE", "bad"),
@@ -821,6 +856,7 @@ def main(snapshot: dict) -> str:
         head("machine.html", account_count, "Check machine health and fix issues in one click.")
         + needs_fixing(needs_model(snapshot))
         + devices_panel(devices_model(snapshot))
+        + orch_panel(snapshot)
         + f'<details class="mc-m-diag"{diag_open}><summary>System diagnostics · polling, webhooks &amp; logs</summary>'
         + '<div class="mc-m-pair">'
         + plumbing_panel(pipes)

@@ -16,15 +16,18 @@ from typing import TYPE_CHECKING
 
 from lib import (
     change_classifier,
+    config_home,
     design_contract,
     device_wake,
     disk_wake,
     health,
     linear_webhook,
+    orch_settings,
     security_scan,
     usage_readings,
     usage_refresh,
     wait_brief,
+    watchdog,
     worktrees,
 )
 from lib.redact import redact
@@ -54,11 +57,13 @@ from lib.poll_source import (
     FedPulls,
     GhCacheExpiries,
     IntakeRisks,
+    LabelEventsSeen,
     LivePollSource,
     PollSourceError,
     RequiredGlobs,
     poller_http,
 )
+from lib.qa_proof_placement import measure_host_capabilities
 from lib.queue import QueueError, SQLiteJobQueue
 from lib.remote import SshTransport
 from lib.settings_apply import SettingsWatcher, settings_watcher_for
@@ -73,11 +78,13 @@ from lib.update_check import (
     head_diff,
     merge_update,
     moved_head_probe,
+    pr_diff,
     rebase_scope,
     retarget_delta,
     stack_bounds,
 )
 from lib.wait import WaitError, open_queue
+from lib.write_gate import WriteGate
 from lib.commands.common import (
     ROOT,
     StopAtBoundary,
@@ -108,8 +115,10 @@ class _AfterPoll:
         briefs: Callable[[], None] | None = None,
         security_scans: Callable[[], None] | None = None,
         change_classifications: Callable[[], None] | None = None,
+        settings: Callable[[], None] | None = None,
     ) -> None:
         self.backup = backup
+        self.settings = settings
         self.pusher = pusher
         self.kick = kick
         self.briefs = briefs
@@ -120,6 +129,9 @@ class _AfterPoll:
     def __call__(self) -> None:
         with self._step("backup"):
             self.backup()
+        if self.settings is not None:
+            with self._step("settings"):
+                self.settings()
         if self.pusher is not None:
             with self._step("dashboard-push"):
                 self.pusher()
@@ -138,6 +150,35 @@ class _AfterPoll:
 
     def _step(self, name: str) -> AbstractContextManager[None]:
         return nullcontext() if self.cycle_clock is None else self.cycle_clock.step(name)
+
+
+def _publish_settings(db_path: Path, orch_path: Path | None, machines_path: Path | None) -> None:
+    """The settings files this poller reads, for the sandboxed dashboard server."""
+    try:
+        config_home.publish(db_path, config_home.orch_yml(orch_path, root=ROOT), _machines_path(machines_path))
+    except OSError as exc:
+        _log_stderr(f"orch poll: settings not copied for the dashboard ({type(exc).__name__}: {exc})")
+
+
+def _settings_moved(started: tuple[Path, Path], orch_path: Path | None, machines_path: Path | None) -> bool:
+    """The files this process started with are no longer the ones to read."""
+    if started == (config_home.orch_yml(orch_path, root=ROOT), _machines_path(machines_path)):
+        return False
+    _log_stderr("orch poll: the settings files moved; stopping to start on the new ones")
+    return True
+
+
+def _record_settings(db_path: Path, orch_path: Path, started_with: str | None) -> None:
+    """Report the settings this poller runs on, for lib/orch_settings.py. An
+    edit while it was still reading them leaves it unsure which it has."""
+    sure = started_with is not None and orch_settings.fingerprint_of(orch_path) == started_with
+    if not sure:
+        _log_stderr(f"orch poll: {orch_path} changed while the poller was starting; restart it to be sure "
+                    "the change is in use")
+    try:
+        orch_settings.record_loaded(db_path, started_with if sure and started_with else "", time.time())
+    except sqlite3.Error as exc:
+        _log_stderr(f"orch poll: settings in use not recorded ({type(exc).__name__}: {exc})")
 
 
 def _merge_kick(dispatcher: Dispatcher, orch_path: Path | None) -> Callable[[], None]:
@@ -164,7 +205,7 @@ def _dashboard_pusher(db_path: Path, orch_path: Path | None) -> tuple[PollPusher
     `_runtime` has already validated the file strictly; this reads only its
     dashboard section. Placeholders elsewhere do not matter here.
     """
-    config_path = orch_path if orch_path is not None else ROOT / "orch.yml"
+    config_path = config_home.orch_yml(orch_path, root=ROOT)
     config, findings = load_orch_yml(config_path, allow_placeholders=True)
     if config is None or any(item.severity == "error" for item in findings):
         return None, 0.0
@@ -243,7 +284,7 @@ def _drain_kick(
 
     The child gets only CHILD_ENV and the section's key, so the poller's
     overlay opt-out travels as --no-local-overlay instead of in its env."""
-    config_path = orch_path if orch_path is not None else ROOT / "orch.yml"
+    config_path = config_home.orch_yml(orch_path, root=ROOT)
     overlay = overlay_enabled(environ)
     config, findings = load_orch_yml(config_path, allow_placeholders=True, overlay=overlay)
     if config is None or any(item.severity == "error" for item in findings):
@@ -275,7 +316,7 @@ def _drain_kick(
 def _settings_watcher(
     db_path: Path, orch_path: Path | None, machines_path: Path | None
 ) -> SettingsWatcher | None:
-    config_path = orch_path if orch_path is not None else ROOT / "orch.yml"
+    config_path = config_home.orch_yml(orch_path, root=ROOT)
     config, findings = load_orch_yml(config_path, allow_placeholders=True)
     if config is None or any(item.severity == "error" for item in findings):
         return None
@@ -294,7 +335,7 @@ def _settings_watcher(
 
 def _nudge_reader(orch_path: Path | None) -> NudgeReader | None:
     """None under an ssh push: the dashboard and its hints live on another host."""
-    config, findings = load_orch_yml(orch_path if orch_path is not None else ROOT / "orch.yml",
+    config, findings = load_orch_yml(config_home.orch_yml(orch_path, root=ROOT),
                                      allow_placeholders=True)
     if config is None or any(item.severity == "error" for item in findings):
         return None
@@ -317,7 +358,8 @@ def _runtime(
     create: bool,
     machines_path: Path | None = None,
 ) -> tuple[Dispatcher, LivePollSource]:
-    config = _runtime_config(orch_path)
+    # init-db makes the database of an install whose settings are not filled in yet.
+    config = _runtime_config(orch_path, allow_placeholders=create)
     if not create and not config.trusted_logins:
         raise ValueError("trusted_logins is required for polling")
     if (
@@ -352,8 +394,13 @@ def _runtime(
         fed_pulls=None if create else FedPulls(path),
         gh_cache=None if create else GhCacheExpiries(path),
         required_globs=None if create else RequiredGlobs(path),
+        label_events_seen=None if create else LabelEventsSeen(path),
         github_http=None if create else poller_http(config, os.environ),
     )
+    source.write_gate = WriteGate(
+        queue.connect, config, lambda line: print(f"orch poll: {line}", file=sys.stderr, flush=True)
+    )
+    source.owned = source.write_gate.owns
     devices = None
     machines = None
     if not create:
@@ -372,6 +419,8 @@ def _runtime(
                 sign_ins=functools.partial(usage_refresh.poll_pass, queue, SshTransport(), repo),
                 device_wake=functools.partial(device_wake.announce, queue, repo),
                 disk_wake=functools.partial(disk_wake.announce, queue, repo),
+                capability_rules=source.host_capabilities,
+                measure_capabilities=functools.partial(measure_host_capabilities, queue.connect, SshTransport()),
             )
     feeder = None
     if not create and any(project.intake is not None for project in config.projects):
@@ -420,7 +469,10 @@ def _runtime(
         wait_briefs=False if create else wait_brief.enabled(config.wait_brief, os.environ),
         security_scans=False if create else security_scan.enabled(config.security_scan, os.environ),
         change_classifications=classify,
+        pr_diff=_pr_diff,
         policy_roots=policy_roots,
+        write_scope=source.write_scope,
+        factory_owner=config.factory_owner,
         knowledge=None if create else _knowledge_sources(config, source, path),
     )
     source.error_sink = dispatcher.record_poll_error
@@ -435,6 +487,9 @@ def _runtime(
         source.unpolled_tickets = dispatcher.unpolled_linear_tickets
     t8.shipper = ReviewShipper(dispatcher, source)
     return dispatcher, source
+
+
+runtime = _runtime
 
 
 def _knowledge_sources(
@@ -500,6 +555,13 @@ def _qa_diff(repo: str, base: str, since: str | None, head: str) -> HeadDiff:
     return head_diff(clone, since, head, f"refs/remotes/origin/{base}")
 
 
+def _pr_diff(repo: str, base: str, head: str) -> str:
+    clone = worktrees.fetched_clone(
+        worktrees.work_root(None), repo, (head,), worktrees.url_template(None)
+    )
+    return pr_diff(clone, head, f"refs/remotes/origin/{base}")
+
+
 def _qa_targets(repo: str, head: str, manifests: tuple[str, ...]) -> tuple[Resolution, ...]:
     clone = worktrees.cached_clone(
         worktrees.work_root(None), repo, (head,), worktrees.url_template(None)
@@ -559,20 +621,23 @@ def _feeder(
                 for project_id in project.linear_project_ids
             },
         )
+    github = GitHubIntakeClient(
+        runner=source._adapter_runner,
+        cleared_variables=config.secret_env_names,
+        list_pages=source._gh_list,
+    )
+    github.issue_takers = config.issue_takers
     return Feeder(
         queue,
         config,
         machines,
-        github=GitHubIntakeClient(
-            runner=source._adapter_runner,
-            cleared_variables=config.secret_env_names,
-            list_pages=source._gh_list,
-        ),
+        github=github,
         linear=linear,
         factory_for=source.factory_context,
         head=lambda: health.checkout_sha(ROOT),
         log=lambda line: print(f"orch poll: {line}", file=sys.stderr, flush=True),
         fan_out=source.fan_out,
+        write_scope=source.write_scope,
     )
 
 
@@ -584,6 +649,7 @@ def _poll(argv: list[str]) -> int:
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--pidfile", type=Path)
     args = parser.parse_args(argv)
+    watchdog.arm()  # first: nothing started below may inherit systemd's names
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None:
@@ -598,6 +664,8 @@ def _poll(argv: list[str]) -> int:
                     file=sys.stderr,
                 )
                 return 79
+            started = (config_home.orch_yml(args.orch, root=ROOT), _machines_path(args.machines))
+            started_with = orch_settings.fingerprint_of(started[0])
             dispatcher, source = _runtime(
                 path,
                 args.orch,
@@ -614,6 +682,7 @@ def _poll(argv: list[str]) -> int:
                         "readings keep the harness-wide shape",
                         file=sys.stderr,
                     )
+                _publish_settings(path, args.orch, args.machines)
                 pusher, push_seconds = _dashboard_pusher(path, args.orch)
                 after_poll = _AfterPoll(
                     CycleBackup(
@@ -627,11 +696,12 @@ def _poll(argv: list[str]) -> int:
                     briefs=_wait_brief_kick(path, args.orch),
                     security_scans=_security_scan_kicker(path, args.orch),
                     change_classifications=_change_classifier_kicker(path, args.orch),
+                    settings=lambda: _publish_settings(path, args.orch, args.machines),
                 )
                 if args.once:
                     PollLoop(dispatcher, source).run(max_polls=1, after_poll=after_poll)
                 else:
-                    stopper = StopAtBoundary()
+                    stopper = StopAtBoundary(due=lambda: _settings_moved(started, args.orch, args.machines))
                     loop = PollLoop(
                         dispatcher, source, sleep=stopper.sleep,
                         nudges=_nudge_reader(args.orch), finished=FinishedReader(path),
@@ -654,6 +724,7 @@ def _poll(argv: list[str]) -> int:
                     settings_watcher = _settings_watcher(path, args.orch, args.machines)
                     if settings_watcher is not None:
                         settings_watcher.start()
+                    _record_settings(path, started[0], started_with)
                     signal.signal(signal.SIGTERM, stopper.on_term)
                     try:
                         loop.run(

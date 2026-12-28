@@ -594,6 +594,7 @@ class StateSchema:
                 )
                 """
             )
+            _add_missing_columns(connection, "merge_queue_observations", {"detail": "TEXT"})
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ci_waits (
@@ -1275,6 +1276,9 @@ def _followup_filings_table(name: str) -> str:
             issue_number INTEGER,
             created_at REAL NOT NULL,
             addition TEXT,
+            source_issue INTEGER,
+            followup_depth INTEGER,
+            split_depth INTEGER,
             PRIMARY KEY (repo, ticket_id, comment_id)
         )
         """
@@ -1287,7 +1291,25 @@ def _followup_filings_needs_auto_closed(connection: sqlite3.Connection) -> bool:
     return row is not None and "'auto_closed'" not in str(row[0] or "")
 
 
+def ensure_followup_depth_parks(connection: sqlite3.Connection) -> None:
+    """Issues the feeder parked for follow_up.max_depth. label_applied_at is GitHub's time for
+    the intake label seen at the park, so a later one is a release."""
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS followup_depth_parks (
+            repo TEXT NOT NULL,
+            issue INTEGER NOT NULL,
+            parked_at REAL NOT NULL,
+            label_applied_at REAL,
+            released_at REAL,
+            PRIMARY KEY (repo, issue)
+        )
+        """
+    )
+
+
 def ensure_followup_filings(connection: sqlite3.Connection) -> None:
+    ensure_followup_depth_parks(connection)
     connection.execute(_followup_filings_table("followup_filings"))
     # SQLite cannot widen a CHECK constraint in place.
     if _followup_filings_needs_auto_closed(connection):
@@ -1309,7 +1331,16 @@ def ensure_followup_filings(connection: sqlite3.Connection) -> None:
         except BaseException:
             connection.rollback()
             raise
-    _add_missing_columns(connection, "followup_filings", {"addition": "TEXT"})
+    _add_missing_columns(
+        connection,
+        "followup_filings",
+        {
+            "addition": "TEXT",
+            "source_issue": "INTEGER",
+            "followup_depth": "INTEGER",
+            "split_depth": "INTEGER",
+        },
+    )
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS followup_sweep_state (

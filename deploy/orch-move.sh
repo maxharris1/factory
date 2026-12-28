@@ -31,7 +31,7 @@
 # <export>/job-detail, checks that copy is still drained, writes
 # <export>/manifest.json (`orch move-db manifest`, which records each
 # job-detail file's sha256 and refuses a spilled job row whose file is
-# missing), copies the checkout's
+# missing), copies this host's
 # machines.yml to <export>/machines.<this host>.yml and prints <export>.
 # <export> defaults to ~/.local/share/factory/orch-move/<UTC time>, outside
 # the state directory, and must not exist yet.
@@ -60,7 +60,7 @@
 # file it names is staged unchanged and no spilled job row lacks its file; for
 # host:path, also unless `${ORCH_MOVE_SSH:-ssh} host test -e
 # .config/factory/orch-retired` succeeds. A refusal places nothing and
-# starts nothing. Then it copies this checkout's machines.yml beside the
+# starts nothing. Then it copies this host's machines.yml beside the
 # snapshot as machines.<this host>.yml, merges the staged job-detail/ into
 # the one beside orch.db with `orch move-db merge-detail` (refusing, placing
 # nothing, when a file there of the same name differs from the staged copy
@@ -80,7 +80,8 @@ RETIRED="${CONFIG}/orch-retired"
 MOVES="${HOME}/.local/share/factory/orch-move"
 ORCH="${HOME}/.local/bin/orch"
 LINEAR="${HOME}/.local/share/factory/linear-webhook-service.sh"
-MACHINES="${HERE}/../machines.yml"
+# The settings this host reads: the owner's ~/.config/factory, else the checkout's.
+MACHINES="$(cd "${HERE}/.." && python3 -m lib.config_home machines)"
 BOTS=(claude-bot codex-bot cursor-bot gemini-bot)
 DRAIN_MARK=orch-move
 POLL="${ORCH_MOVE_POLL_SEC:-30}"

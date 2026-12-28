@@ -44,22 +44,41 @@ class Process:
     cgroup: str | None = None
 
 
-def processes(tag: str | None) -> dict[int, Process]:
-    """This machine's live processes (zombies left out), and which carry `tag`.
+def processes(
+    tag: str | None, strangers: Mapping[int, str] | None = None, *, tag_env: str = RUN_TAG_ENV
+) -> dict[int, Process]:
+    """This machine's live processes (zombies left out), and which carry `tag`
+    as their `tag_env`.
 
     From /proc where there is one, else from `ps` (macOS: no tag is read,
     so only the process tree counts there). With no tag, none is tagged.
     Each process's `group` is its session on Linux, its process group on
     macOS (whose `ps` cannot name a session). Its `cgroup` (Linux) is its
-    cgroup v2 path, and its `scope` that path's last component.
+    cgroup v2 path, and its `scope` that path's last component. On Linux a
+    process `strangers` names (pid and start time) is listed untagged and
+    with no cgroup, without reading either.
     """
     if os.path.isdir("/proc/self"):
-        return _proc_processes(tag)
+        return _proc_processes(tag, strangers, tag_env)
     return _ps_processes()
 
 
-def _proc_processes(tag: str | None) -> dict[int, Process]:
-    mark = None if tag is None else f"{RUN_TAG_ENV}={tag}".encode()
+def _read(path: str) -> bytes:
+    """A /proc file's bytes, without the buffered file object `open` builds for each one."""
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        chunks = []
+        while chunk := os.read(fd, 65536):
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    return b"".join(chunks)
+
+
+def _proc_processes(
+    tag: str | None, strangers: Mapping[int, str] | None = None, tag_env: str = RUN_TAG_ENV
+) -> dict[int, Process]:
+    mark = None if tag is None else f"{tag_env}={tag}".encode()
     try:
         names = os.listdir("/proc")
     except OSError as exc:
@@ -69,23 +88,25 @@ def _proc_processes(tag: str | None) -> dict[int, Process]:
         if not name.isdigit():
             continue
         try:
-            with open(f"/proc/{name}/stat", "rb") as handle:
-                stat = handle.read().decode(errors="replace")
+            stat = _read(f"/proc/{name}/stat").decode(errors="replace")
         except OSError:
             continue
         fields = stat[stat.rfind(")") + 2:].split()
         if len(fields) < 20 or fields[0] in ("Z", "X"):
             continue
+        pid, start = int(name), fields[19]
+        if strangers and strangers.get(pid) == start:
+            found[pid] = Process(pid, int(fields[1]), start, False, int(fields[3]))
+            continue
         tagged = False
         if mark is not None:
             try:
-                with open(f"/proc/{name}/environ", "rb") as handle:
-                    tagged = mark in handle.read().split(b"\0")
+                tagged = mark in _read(f"/proc/{name}/environ").split(b"\0")
             except OSError:
                 pass
-        cgroup = cgroup_of(int(name))
-        found[int(name)] = Process(
-            int(name), int(fields[1]), fields[19], tagged, int(fields[3]), _last(cgroup), cgroup
+        cgroup = cgroup_of(pid)
+        found[pid] = Process(
+            pid, int(fields[1]), start, tagged, int(fields[3]), _last(cgroup), cgroup
         )
     return found
 
@@ -93,8 +114,7 @@ def _proc_processes(tag: str | None) -> dict[int, Process]:
 def cgroup_of(pid: int) -> str | None:
     """pid's cgroup v2 path (its `0::` line), None when it cannot be read."""
     try:
-        with open(f"/proc/{pid}/cgroup", "rb") as handle:
-            lines = handle.read().decode(errors="replace").splitlines()
+        lines = _read(f"/proc/{pid}/cgroup").decode(errors="replace").splitlines()
     except OSError:
         return None
     for line in lines:
@@ -292,10 +312,33 @@ class Tree:
         self.session = session
         self.scope = scope
         self.cgroup_root = cgroup_root
+        self._outside: dict[int, str] = {}
+        self._strangers: dict[int, str] = {}
 
     def track(self) -> dict[int, Process]:
         """Look again: the run's live processes, the root's own process included."""
-        listing = self.scan(self.tag)
+        return self._members(self.scan(self.tag))
+
+    def _glance(self) -> None:
+        """`track` between kill rounds, cheap enough to repeat every second on a busy host.
+
+        A process two looks in a row found outside the run is a stranger: later
+        glances read only its /proc stat, so its parent still counts but its tag
+        and scope are not read again. `track`, and so every kill round, reads
+        every process in full.
+        """
+        if self.scan is not processes:
+            self.track()
+            return
+        listing = processes(self.tag, self._strangers)
+        members = self._members(listing)
+        outside = {pid: process.start for pid, process in listing.items() if pid not in members}
+        self._strangers = {
+            pid: start for pid, start in outside.items() if self._outside.get(pid) == start
+        }
+        self._outside = outside
+
+    def _members(self, listing: dict[int, Process]) -> dict[int, Process]:
         me = os.getpid()
         members = {
             pid: listing[pid]
@@ -329,7 +372,7 @@ class Tree:
 
     def track_if_listable(self) -> None:
         try:
-            self.track()
+            self._glance()
         except ProcessesUnknown:
             pass
 

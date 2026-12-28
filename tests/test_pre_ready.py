@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import shlex
-import signal
 import subprocess
 import sys
 import time
@@ -15,6 +14,7 @@ import pytest
 from lib.factory_md import CheckCommand
 from lib.harness_env import HEAD_CHECK_CPUS, cpu_cap_env, head_check_window
 from lib.pre_ready import TAIL_CHARS, TAIL_LINES, check_environ, cut, run
+from lib.process_tree import processes
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -64,24 +64,22 @@ def test_a_timeout_fails_and_kills_the_whole_group(tmp_path: Path) -> None:
     assert not marker.exists()
 
 
-def test_a_timeout_does_not_wait_on_a_descendant_that_left_the_group(tmp_path: Path) -> None:
+def test_a_timeout_ends_a_descendant_that_left_the_group(tmp_path: Path) -> None:
     repo, head = checkout(tmp_path)
     pid_file = tmp_path / "escaped.pid"
 
     started = time.monotonic()
-    try:
-        result = run(
-            CheckCommand(f"echo before; setsid sh -c 'echo $$ > {pid_file}; exec sleep 30' & wait", 1),
-            repo,
-            head,
-            dict(os.environ),
-        )
-        elapsed = time.monotonic() - started
-    finally:
-        os.kill(int(pid_file.read_text()), signal.SIGKILL)
+    result = run(
+        CheckCommand(f"echo before; setsid sh -c 'echo $$ > {pid_file}; exec sleep 30' & wait", 1),
+        repo,
+        head,
+        dict(os.environ),
+    )
+    elapsed = time.monotonic() - started
 
     assert (result.passed, result.reason, result.tail) == (False, "timeout after 1s", "before")
     assert elapsed < 5
+    assert int(pid_file.read_text()) not in processes(None)
 
 
 def test_every_head_check_gets_the_same_eight_cpus() -> None:
@@ -192,8 +190,8 @@ def test_another_head_or_a_dirty_tree_runs_nothing(tmp_path: Path) -> None:
     (repo / "tracked.txt").write_text("changed\n", encoding="utf-8")
     dirty = run(spec, repo, head, dict(os.environ))
 
-    assert (other.passed, other.reason) == (False, f"not at head {'b' * 40}")
-    assert (dirty.passed, dirty.reason) == (False, f"not at head {head}")
+    assert (other.outcome, other.reason) == ("unavailable", f"checkout not at head {'b' * 40}")
+    assert (dirty.outcome, dirty.reason) == ("unavailable", f"checkout not at head {head}")
     assert not marker.exists()
 
 

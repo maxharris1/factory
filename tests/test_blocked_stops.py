@@ -23,7 +23,7 @@ from lib.dispatcher import Dispatcher
 from lib.hook_t7 import T7Hook
 from lib.orch_yml import Approvals
 from lib.queue import BUSY_TIMEOUT_SECONDS
-from tests.test_approver_credential import APP_BOT, MAX, AppFlow
+from tests.test_approver_credential import APP_BOT, APPROVER_LIST, MAX, AppFlow, orch_text
 from tests.test_brief_review_evidence import unfenced
 from tests.test_dispatcher import (
     ANSWERS,
@@ -60,8 +60,8 @@ def link(comment_id: str) -> str:
 class Blocked(AppFlow):
     """AppFlow with the production T7 hook, whose comments carry URLs."""
 
-    def __init__(self, tmp_path: Path, *, enabled: bool | None):
-        super().__init__(tmp_path, enabled=enabled)
+    def __init__(self, tmp_path: Path, *, enabled: bool | None, text: str | None = None):
+        super().__init__(tmp_path, enabled=enabled, text=text)
         self.dispatcher = with_t7_hook(self.dispatcher)
 
     def post(self, comment_id: str, body: str, author: str) -> str:
@@ -131,8 +131,8 @@ class Blocked(AppFlow):
             ).fetchall()
 
 
-def blocked_flow(tmp_path: Path, *, enabled: bool | None = True) -> Blocked:
-    flow = Blocked(tmp_path, enabled=enabled)
+def blocked_flow(tmp_path: Path, *, enabled: bool | None = True, text: str | None = None) -> Blocked:
+    flow = Blocked(tmp_path, enabled=enabled, text=text)
     flow.to_review()
     return flow
 
@@ -376,10 +376,11 @@ def test_bot_go_on_a_blocked_ticket_is_refused(tmp_path: Path, slash: bool) -> N
 
 
 @pytest.mark.parametrize("enabled", [None, False])
-def test_switch_off_go_from_the_single_login_resumes(
+def test_switch_off_with_no_approver_list_a_trusted_go_resumes(
     tmp_path: Path, enabled: bool | None
 ) -> None:
-    flow = blocked_flow(tmp_path, enabled=enabled)
+    text = orch_text(enabled=enabled).replace(APPROVER_LIST, "")
+    flow = blocked_flow(tmp_path, enabled=enabled, text=text)
     flow.verdict("blocked-1", "BLOCKED")
     assert flow.go("go-2", author=APP_BOT) == "queued-blocked-review"
 

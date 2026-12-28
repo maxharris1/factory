@@ -1,13 +1,18 @@
+import pytest
+
 from lib import live_settings
 from tests.test_repro_separate_checkout import separate_checkouts
 from tests.test_repro_settings_adoption import page
 from tests.test_settings_apply import loaded
 
+pytestmark = pytest.mark.usefixtures("local_overlay")
+
 
 def converged_but_closed(tmp_path):
     queue, audit, waiter, waiter_file, poller_file, monitor = separate_checkouts(tmp_path)
     assert waiter.claim("claude") is None
-    waiter_file.write_bytes(poller_file.read_bytes())
+    waiter_file.with_name("machines.local.yml").write_bytes(
+        poller_file.with_name("machines.local.yml").read_bytes())
     assert loaded(waiter_file).device("pc").enabled
     assert monitor.config.device("pc").enabled
     claims = []

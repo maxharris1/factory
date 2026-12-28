@@ -62,6 +62,7 @@ RULE_MODULE = {
     "_paused_evidence_check": "t4",
     "_blocked_evidence_check": "t4",
     "_approve_qa": "t4",
+    "_approve_local_gate": "t4",
     "_t_blocked": "blocked",
     "_t_blocked_evidence_report": "blocked",
     "_blocked_by_another": "blocked",

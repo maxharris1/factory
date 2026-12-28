@@ -143,6 +143,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Protocol
 
@@ -150,13 +151,14 @@ import yaml
 
 from lib.brief import BriefError, render_brief
 from lib.device_pool import UNREACHABLE_BACKOFF_SECONDS, DevicePool, Placement, run_account
-from lib.dispatch.constants import LOCAL_GATE_WAITING
-from lib.factory_md import FactoryContext, parse_factory_context
+from lib.dispatch.constants import LOCAL_GATE_WAITING, PRE_READY_WAITING
+from lib.factory_md import FactoryConfig, FactoryContext, capped, parse_factory_context
 from lib.load import load_yaml
 from lib.machines_yml import Device, MachinesConfig, orch_host
-from lib import account_doctor, attention, codex_sandbox, containers, device_deploy, job_token, leftovers
+from lib import account_doctor, attention, codex_sandbox, config_home, containers, device_deploy, job_token, leftovers
 from lib import eval_prompt_cost, stacks
 from lib.device_monitor import remote_target
+from lib import harness_env
 from lib.harness_env import ApproverProfileExposed, harness_environ
 from lib.handoff_check import (
     SERVER_ERROR,
@@ -167,6 +169,7 @@ from lib.handoff_check import (
     gh_reader,
     ready_at,
     retrying,
+    turned_down,
 )
 from lib.handoff_check import problems as handoff_problems
 from lib.handoff_marker import handoff_marker
@@ -174,20 +177,33 @@ from lib.heal import _webhook
 from lib.job_cleanup import ALREADY_RUNNING
 from lib.health import LOADED_VERSION, checkout_sha
 from lib.orch_yml import Approvals, OrchConfig, approvals, load_orch_yml
-from lib.pre_ready import ContextUnavailable, check_environ, checks_for, first_failure
+from lib.ownership import Blocked
+from lib.pre_ready import (
+    ContextUnavailable,
+    HeadCheck,
+    HeadCheckRecorder,
+    PreReadyResult,
+    check_environ,
+    fault_reason,
+    first_unmet,
+    planned,
+)
 from lib.pre_ready import run as run_check
+from lib.pre_ready_ci import clean_update_target, left_to_run
 from lib.pstack_pin import LOCK_PATH, ROOT as FACTORY_CHECKOUT
 from lib.queue import (
+    CHECK_RETRY_DELAYS,
     LOCAL_GATE_EVENTS,
-    LOCAL_GATE_FAILED,
-    LOCAL_GATE_PASSED,
-    LOCAL_GATE_RETRY,
-    LOCAL_GATE_UNAVAILABLE,
+    PRE_READY_EVENTS,
     ClaimProofError,
     Job,
+    JobRequest,
     Proof,
     QueueError,
     SQLiteJobQueue,
+    check_head,
+    check_misses,
+    held_repos,
     job_from_row,
     require_proof,
 )
@@ -252,7 +268,10 @@ CLEANUP_EXITED = "cleanup run exited "
 CLEANUP_ALERT_AFTER = 4
 CLEANUP_ALERT_RETRY_SECONDS = 60.0
 _CLEANUP_EXIT = re.compile(rf"{CLEANUP_EXITED}(-?\d+)$")
-LOCAL_GATE_RETRY_SECONDS = 600
+WAITING_CHECKS = {
+    PRE_READY_WAITING: ("pre_ready", PRE_READY_EVENTS),
+    LOCAL_GATE_WAITING: ("local_gate", LOCAL_GATE_EVENTS),
+}
 UNSTARTED_CLAIM = (
     "harness = ? AND autostart_pid = ? AND runner_pid IS NULL "
     "AND worker_pid IS NULL AND COALESCE(remote_started, 0) = 0"
@@ -516,7 +535,8 @@ class GhContextSource:
                 f"{repo} factory.md base_branch is {context.config.base_branch}, "
                 f"not factory_ref {ref}",
             )
-        return ContextResult(context, ref, None)
+        config = capped(context.config, project.local_finish_line_cap)
+        return ContextResult(replace(context, config=config), ref, None)
 
 
 class WaiterTransport(CaptureTransport, ByteTransport, Protocol):
@@ -693,13 +713,14 @@ class Waiter:
         approvals: Approvals | None = None,
         drain: Path | None = None,
         version: str = LOADED_VERSION,
-        orch_yml: Path = FACTORY_CHECKOUT / "orch.yml",
+        orch_yml: Path | None = None,
         home: Path | None = None,
         clock: Callable[[], float] = time.monotonic,
         transport: WaiterTransport | None = None,
         sweep_cleanup: bool = False,
         cleanup_spawn: Callable[..., Child] | None = None,
         cleanup_alert_after: int = CLEANUP_ALERT_AFTER,
+        settings_moved: Callable[[], bool] = lambda: False,
     ):
         if bot not in OWNING_BOTS:
             raise WaiterError(f"{bot!r} is not a harness bot")
@@ -723,6 +744,13 @@ class Waiter:
             )
         except ApproverProfileExposed as exc:
             raise WaiterError(str(exc)) from exc
+        readable = (
+            None if approvals is None else harness_env.readable_gh_profile(self.environ, approvals)
+        )
+        if approvals is not None and readable is not None:
+            if harness_env.REFUSE_READABLE_PROFILE and approvals.gh_config_dir is not None:
+                raise WaiterError(readable)
+            self.log(f"warning: {readable}")
         self.alive = alive
         self.gone = gone
         self._children: dict[str, tuple[Child, Proof | None]] = {}
@@ -740,7 +768,7 @@ class Waiter:
         self._claimer = (os.getpid(), process_start(os.getpid()))
         self.drain = drain
         self.version = version
-        self.orch_yml = Path(orch_yml)
+        self.orch_yml = config_home.orch_yml(orch_yml, root=FACTORY_CHECKOUT)
         self._draining_for: str | None = None
         self.home = home
         self.clock = clock
@@ -751,6 +779,7 @@ class Waiter:
         self._cleanup: Child | None = None
         self._cleanup_started_at: float | None = None
         self.cleanup_alert_after = cleanup_alert_after
+        self.settings_moved = settings_moved
         self._cleanup_alert_due: float | None = clock()
 
     def running(self) -> set[str]:
@@ -1016,6 +1045,9 @@ class Waiter:
             f"`orch job run ... -- {' '.join(self.harness.command)}`"
         )
         while not stop.is_set():
+            if self.settings_moved():
+                self.log("the settings files moved; stopping to start on the new ones")
+                break
             if self.step() is not None:
                 continue
             if self._locked:
@@ -1655,6 +1687,7 @@ class Waiter:
                 if row is None or row["state"] != "running":
                     return None
                 job = job_from_row(row, connection)
+                rejected = turned_down(connection, job, comment_id)
             config, findings = load_orch_yml(self.orch_yml, allow_placeholders=True)
             errors = [item.message for item in findings if item.severity == "error"]
             if config is None or errors:
@@ -1662,8 +1695,12 @@ class Waiter:
             expected = expected_for(job, self.bot)
             read = retrying(gh_reader(), lambda line: self.log(f"job {job_id}: {line}"))
             found = handoff_problems(expected, comment_id, read, config.trusted_logins)
+            if rejected is not None:
+                found.append(rejected)
             if not found:
-                return self._refused_by_head_checks(job_id, comment_id, proof, config, expected, read)
+                return self._refused_by_head_checks(
+                    job_id, comment_id, proof, config, expected, read, job.request
+                )
             detail = "; ".join(found)
             retry_locked(
                 lambda: self.queue.record_invalid_handoff(
@@ -1672,7 +1709,7 @@ class Waiter:
                 )
             )
         except (
-            ReadError, ContextUnavailable, WorktreeError, ApproverProfileExposed, ValueError,
+            ReadError, WorktreeError, ApproverProfileExposed, ValueError,
             QueueError, sqlite3.Error, OSError,
         ) as exc:
             reason = f"could not check handoff {comment_id}: {_one_line(exc)}"
@@ -1690,65 +1727,72 @@ class Waiter:
         config: OrchConfig,
         expected: Expected,
         read: Read,
+        request: JobRequest,
     ) -> str | None:
         """#503, #1463: a fitting ready runs the base factory.md's head checks
         at the ready's head, in a throwaway worktree of the shared clone (the
-        remote run's checkout is on its device)."""
+        remote run's checkout is on its device). A check required CI already
+        proved there is recorded without a run."""
         ready = ready_at(expected, comment_id, read)
         if ready is None:
             return None
         source = GhContextSource(config, retry_log=lambda line: self.log(f"job {job_id}: {line}"))
-        checks = checks_for(source, expected.repo, ready.base)
-        if not checks:
+
+        record = HeadCheckRecorder(self.queue, job_id, comment_id, ready.head, proof)
+        checkout = partial(detached_checkout, work_root(None), expected.repo, ready.head, url_template(None))
+        unmet = first_unmet(
+            source,
+            expected.repo,
+            ready.base,
+            ready.head,
+            checkout,
+            approvals(config),
+            record.passed,
+            lambda checks: left_to_run(
+                checks, expected.repo, ready, read, record.passed,
+                lambda line: self.log(f"job {job_id}: {line}"),
+                clean_update=clean_update_target(self.queue, request, checkout, record.deferred),
+            ),
+        )
+        if unmet is None:
             return None
-        with detached_checkout(
-            work_root(None), expected.repo, ready.head, url_template(None)
-        ) as checkout:
-            failed = first_failure(
-                checks,
-                checkout,
-                ready.head,
-                check_environ(os.environ, approvals(config)),
-                lambda check: retry_locked(
-                    lambda: self.queue.record_head_check(
-                        job_id, event=check.passed_event, comment_id=comment_id,
-                        head=ready.head, proof=proof,
-                    )
-                ),
-            )
-        if failed is None:
-            return None
-        check, result = failed
+        result = unmet.result
         if result.outcome == "unavailable":
-            retry_locked(
-                lambda: self.queue.record_head_check(
-                    job_id, event=check.unavailable_event, comment_id=comment_id,
-                    head=result.head, reason=result.reason, proof=proof,
+            for event, why in unmet.unavailable:
+                retry_locked(
+                    lambda event=event, why=why: self.queue.record_head_check(
+                        job_id, event=event, comment_id=comment_id,
+                        head=result.head, reason=why, proof=proof,
+                    )
                 )
-            )
             self.log(
-                f"job {job_id}: {check.name} unavailable {comment_id}: {result.reason}; "
+                f"job {job_id}: {unmet.name} unavailable {comment_id}: {result.reason}; "
                 "the ticket waits for a device that can run it"
             )
             if result.tail:
-                self.log(f"job {job_id}: {check.name} output:\n{result.tail}")
+                self.log(f"job {job_id}: {unmet.name} output:\n{result.tail}")
             return None
-        detail = f"{check.name} failed: {result.reason}"
+        detail = f"{unmet.name} failed: {result.reason}"
         retry_locked(
             lambda: self.queue.record_invalid_handoff(
                 job_id, owner=self.recipient, comment_id=comment_id, detail=detail,
-                proof=proof, event=check.failed_event,
+                proof=proof, event=unmet.failed_event,
             )
         )
-        reason = f"{check.name} failed {comment_id}: {result.reason}"
+        reason = f"{unmet.name} failed {comment_id}: {result.reason}"
         self.log(f"job {job_id}: {reason}")
         if result.tail:
-            self.log(f"job {job_id}: {check.name} output:\n{result.tail}")
+            self.log(f"job {job_id}: {unmet.name} output:\n{result.tail}")
         return reason
 
     def _retry_waiting_gates(self) -> None:
-        """#1464: rerun ci.local_gate for a local-gate-waiting ready. Records a
-        gate event on the job that posted it; the job's state never changes."""
+        """#1464: rerun the head check a ready waits for, once its delay in
+        CHECK_RETRY_DELAYS is over. Records the check's event on the job that
+        posted the ready; the job's state never changes. A step reruns one at
+        most, the longest recorded first, so a claim comes between two of them.
+        A repo that is held or a ticket this Factory may not work on gets none."""
+        known = tuple(event for _, events in WAITING_CHECKS.values() for event in events)
+        marks = ", ".join("?" * len(known))
         try:
             with self.queue.connect() as connection:
                 tables = connection.execute(
@@ -1756,8 +1800,8 @@ class Waiter:
                     "AND name IN ('ci_waits', 'job_events')"
                 ).fetchone()[0]
                 rows = [] if tables < 2 else connection.execute(
-                    """
-                    SELECT waits.comment_id, events.id, events.job_id, jobs.repo,
+                    f"""
+                    SELECT waits.comment_id, waits.reason, events.id, events.job_id, jobs.repo, jobs.ticket_id,
                         events.event, events.detail, events.recorded_at
                     FROM ci_waits AS waits
                     JOIN job_events AS events
@@ -1765,71 +1809,137 @@ class Waiter:
                      AND substr(events.detail, 1, length('handoff ' || waits.comment_id || ':'))
                          = 'handoff ' || waits.comment_id || ':'
                     JOIN jobs ON jobs.id = events.job_id
-                    WHERE waits.reason = ? AND jobs.recipient = ? AND events.event IN (?, ?, ?, ?)
+                    WHERE waits.reason IN (?, ?) AND jobs.recipient = ? AND events.event IN ({marks})
                     ORDER BY events.id
                     """,
-                    (LOCAL_GATE_WAITING, self.recipient, *LOCAL_GATE_EVENTS),
+                    (*WAITING_CHECKS, self.recipient, *known),
                 ).fetchall()
+                if rows:
+                    held, blocked = held_repos(connection), Blocked(connection)
+                    rows = [
+                        row for row in rows
+                        if row["repo"].lower() not in held and not blocked(row["repo"], row["ticket_id"])
+                    ]
         except (sqlite3.Error, OSError) as exc:
-            self.log(f"local_gate retry: waiting gates not read ({_one_line(exc)})")
+            self.log(f"head check retry: waiting checks not read ({_one_line(exc)})")
             return
-        newest = {row["comment_id"]: row for row in rows}
-        for comment_id, row in newest.items():
-            age = self.queue.now() - float(row["recorded_at"])
-            if (
-                row["event"] not in (LOCAL_GATE_UNAVAILABLE, LOCAL_GATE_RETRY)
-                or age < LOCAL_GATE_RETRY_SECONDS
-            ):
+        waiting: dict[str, list[sqlite3.Row]] = {}
+        for row in rows:
+            if row["event"] in WAITING_CHECKS[row["reason"]][1]:
+                waiting.setdefault(row["comment_id"], []).append(row)
+        for comment_id, tries in sorted(waiting.items(), key=lambda item: float(item[1][-1]["recorded_at"])):
+            row = tries[-1]
+            head = check_head(row["detail"])
+            if head is None:
+                continue
+            tries = [item for item in tries if check_head(item["detail"]) == head]
+            name, events = WAITING_CHECKS[row["reason"]]
+            passed, failed, unavailable, retried = events
+            misses = check_misses(
+                [(str(item["event"]), float(item["recorded_at"])) for item in tries],
+                unavailable, retried, self.queue.now(),
+            )
+            delay = CHECK_RETRY_DELAYS[-1]
+            if row["event"] == unavailable:
+                delay = CHECK_RETRY_DELAYS[min(misses, len(CHECK_RETRY_DELAYS)) - 1]
+            elif row["event"] != retried:
+                continue
+            if self.queue.now() - float(row["recorded_at"]) < delay:
                 continue
             job_id, repo = str(row["job_id"]), str(row["repo"])
-            head = str(row["detail"]).removeprefix(f"handoff {comment_id}: at ").partition(":")[0]
             try:
                 if not retry_locked(
                     lambda: self.queue.reserve_gate_retry(
                         job_id, comment_id=comment_id, head=head,
-                        expected_newest_event_id=int(row["id"]),
+                        expected_newest_event_id=int(row["id"]), events=events,
                     )
                 ):
                     continue
-                config, findings = load_orch_yml(self.orch_yml, allow_placeholders=True)
-                errors = [item.message for item in findings if item.severity == "error"]
-                if config is None or errors:
-                    raise ValueError(
-                        f"{self.orch_yml}: {errors[0] if errors else 'invalid configuration'}"
-                    )
-                source = GhContextSource(
-                    config, retry_log=lambda line: self.log(f"job {job_id}: {line}")
-                )
-                loaded = source.load(repo)
-                if loaded.context is None:
-                    raise ContextUnavailable(loaded.note or f"{repo} factory.md could not be read")
-                spec = loaded.context.config.ci_local_gate
-                if spec is None:
-                    continue
-                with detached_checkout(work_root(None), repo, head, url_template(None)) as checkout:
-                    result = run_check(
-                        spec, checkout, head, check_environ(os.environ, approvals(config))
-                    )
+                rerun = self._rerun_head_check(job_id, repo, name, head)
+                if rerun is None:
+                    return
+                result, command = rerun
                 if result.passed:
-                    event, reason = LOCAL_GATE_PASSED, None
+                    event, reason = passed, result.reason if result.proven_by_ci else None
                 elif result.outcome == "unavailable":
-                    event, reason = LOCAL_GATE_UNAVAILABLE, result.reason
+                    event, reason = unavailable, result.reason
                 else:
-                    event, reason = LOCAL_GATE_FAILED, f"local_gate failed: {result.reason}"
+                    event, reason = failed, f"{name} failed: {result.reason}"
                 retry_locked(
                     lambda: self.queue.record_head_check(
-                        job_id, event=event, comment_id=comment_id, head=head, reason=reason
+                        job_id, event=event, comment_id=comment_id, head=head, reason=reason,
+                        command=command if event == passed else None,
                     )
                 )
-            except (
-                ReadError, ContextUnavailable, WorktreeError, ApproverProfileExposed, ValueError,
-                QueueError, sqlite3.Error, OSError,
-            ) as exc:
-                self.log(f"job {job_id}: local_gate retry {comment_id} not run ({_one_line(exc)})")
-                continue
-            self.log(
-                f"job {job_id}: local_gate retry {comment_id} at {head}: {event} ({result.reason})"
+            except (QueueError, sqlite3.Error, OSError) as exc:
+                self.log(f"job {job_id}: {name} retry {comment_id} not recorded ({_one_line(exc)})")
+                return
+            self.log(f"job {job_id}: {name} retry {comment_id} at {head}: {event} ({result.reason})")
+            return
+
+    def _rerun_head_check(
+        self, job_id: str, repo: str, name: str, head: str
+    ) -> tuple[PreReadyResult, str | None] | None:
+        """One more run of a waiting check and its command, None when factory.md no longer has it.
+        Whatever keeps it from running is unavailable again, so the try counts. It passes
+        without a run once required CI proved the head."""
+        try:
+            config, findings = load_orch_yml(self.orch_yml, allow_placeholders=True)
+            errors = [item.message for item in findings if item.severity == "error"]
+            if config is None or errors:
+                raise ValueError(f"{self.orch_yml}: {errors[0] if errors else 'invalid configuration'}")
+            source = GhContextSource(
+                config, retry_log=lambda line: self.log(f"job {job_id}: {line}")
             )
+            loaded = source.load(repo)
+            if loaded.context is None:
+                raise ContextUnavailable(loaded.note or f"{repo} factory.md could not be read")
+            factory = loaded.context.config
+            spec = factory.pre_ready if name == "pre_ready" else factory.ci_local_gate
+            if spec is None:
+                return None
+            if name == "pre_ready":
+                proven = self._proven_by_ci(job_id, factory, head)
+                if proven is not None:
+                    return PreReadyResult("passed", proven, "", head, proven_by_ci=True), spec.command
+            environ = check_environ(os.environ, approvals(config))
+            with detached_checkout(work_root(None), repo, head, url_template(None)) as checkout:
+                return run_check(spec, checkout, head, environ), spec.command
+        except (
+            ReadError, ContextUnavailable, WorktreeError, ApproverProfileExposed, ValueError, OSError,
+        ) as exc:
+            self.log(f"job {job_id}: {name} retry at {head} not run ({_one_line(exc)})")
+            return PreReadyResult("unavailable", fault_reason(exc), "", head), None
+
+    def _proven_by_ci(self, job_id: str, factory: FactoryConfig, head: str) -> str | None:
+        """Why the review.pre_ready that the job's ready waits for needs no run at head,
+        None when it does. A failed read decides nothing, so the check runs."""
+
+        def log(line: str) -> None:
+            self.log(f"job {job_id}: {line}")
+
+        reasons: list[str] = []
+
+        def proven(_check: HeadCheck, reason: str) -> None:
+            reasons.append(reason)
+
+        try:
+            with self.queue.connect() as connection:
+                row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+                job = job_from_row(row, connection)
+            checkout = partial(detached_checkout, work_root(None), job.request.repo, head, url_template(None))
+            target = clean_update_target(self.queue, job.request, checkout, proven, require_green=True)
+            if target is None and not factory.ci_required_checks:
+                return None
+            expected = expected_for(job, self.bot)
+            read = retrying(gh_reader(), log)
+            ready = ready_at(expected, str(row["handoff_comment_id"]), read)
+            if ready is not None and ready.head == head:
+                checks = tuple(check for check in planned(factory, ready.base) if check.name == "pre_ready")
+                left_to_run(checks, expected.repo, ready, read, proven, log, clean_update=target)
+        except (ReadError, ValueError, sqlite3.Error, OSError) as exc:
+            log(f"pre_ready runs: required CI not read ({_one_line(exc)})")
+        return reasons[0] if reasons else None
 
     def _forget_remote(self, job_dir: Path) -> None:
         for name in (REMOTE_RECORD, REMOTE_PROOF):

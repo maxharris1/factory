@@ -21,7 +21,7 @@ from tests.test_dashboard_story import _patched
 from tests.test_dashboard_ticket_records import NOW, QA_TICKET, _qa_db
 from tests.test_dashboard_ticket_view import HASH, QA_RUN
 
-HEAD = "7a" * 20
+HEAD, NEW_HEAD = "7a" * 20, "7b" * 20
 SHOWN = {**GRADED, "head_parts": [HEAD[:20], HEAD[20:]], "head_sha_short": HEAD[:12]}
 HELD = {"state": "awaiting-ok", "wait": {"why": "visual-qa-review"}, "actions": ["ok", "request-changes", "rerun-qa"]}
 POSTED = {"status": 201, "body": {"url": "https://github.com/maxharris1/cleffy/pull/40#issuecomment-1"}}
@@ -61,7 +61,7 @@ SIGN_HARNESS = _patched(HARNESS, [
     ("    } else if (kind === 'record') {",
      "    } else if (kind === 'release') {\n"
      "      (global.deferred || []).splice(0).forEach(fn => fn());\n"
-     "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
+     "      await new Promise(resolve => realSetTimeout(resolve, 0));\n"
      "    } else if (kind === 'record') {"),
     ("    if (path === '/api/settings')",
      "    if (path === '/api/act') (global.posts = global.posts || []).push({method: opts.method,"
@@ -200,12 +200,13 @@ def test_refused_act_with_an_unknown_code_names_it(tmp_path: Path) -> None:
 
 
 @needs_node
-def test_refused_head_changed_disables_the_buttons_for_good(tmp_path: Path) -> None:
+def test_refused_head_changed_disables_the_buttons_until_the_new_commit_is_taken(tmp_path: Path) -> None:
     _, moved, polled = _held(tmp_path, then=(_click("Merge OK"), ["poll", {}]),
                              act={"status": 409, "body": {"error": "head-changed", "head": "7b" * 20}})
     for strip in (moved, polled):
-        assert "The head moved. Reload to see the new run." in strip["sign"]["text"]
-        assert [b[2] for b in strip["sign"]["buttons"]] == [True] * 3
+        assert MOVED_ON in strip["sign"]["text"]
+        assert strip["sign"]["buttons"][0] == ["Answer for 7b7b7b7", "in-head-take", False]
+        assert [b[2] for b in strip["sign"]["buttons"][1:]] == [True] * 3
 
 
 @needs_node
@@ -303,7 +304,8 @@ def test_waive_qa_head_changed_disables_it_for_good(tmp_path: Path) -> None:
                              detail=_cancelled("job-failed"),
                              act={"status": 409, "body": {"error": "head-changed", "head": "7b" * 20}})
     for strip in (moved, polled):
-        assert "The head moved. Reload to see the new run." in strip["sign"]["text"]
+        assert (f"Waive QA is off: a waiver counts only for commit {HEAD[:7]}, which QA was parked on, "
+                "and the PR is now at 7b7b7b7.") in strip["sign"]["text"]
         assert strip["sign"]["buttons"] == [["Waive QA", "qa-act warn", True]]
     assert len(polled["posts"]) == 1
 
@@ -380,25 +382,57 @@ def test_band_request_changes_stays_tied_to_shown_head(tmp_path: Path) -> None:
     assert done["posts"][0]["body"]["words"] == "Fix the counter"
 
 
+MOVED_ON = f"The PR moved on: this ask was about commit {HEAD[:7]}, and the PR is now at 7b7b7b7."
+TAKE = ["click", {"button": "Answer for 7b7b7b7", "cls": "in-head-take"}]
+
+
 @needs_node
-@pytest.mark.parametrize("action,ticket,detail", [("ok", HELD, SHOWN), ("waive-qa", PARKED, BLOCKED_RUN)],
-                         ids=["ok", "waive-qa"])
-def test_band_qa_head_changed_disables_both_controls_for_good(
-        tmp_path: Path, action: str, ticket: dict, detail: dict) -> None:
-    qa_label = "Merge OK" if action == "ok" else "Waive QA"
-    *_, moved, polled, retried = _held(
-        tmp_path, ticket=ticket, detail=detail,
-        act={"status": 409, "body": {"error": "head-changed", "head": NEW_HEAD}},
-        api={"/api/head": {"status": 200, "body": {"head": NEW_HEAD}}},
-        then=(["click", {"cls": "tb-wait"}], ["click", {"attr": {"data-band-act": action}}],
-              ["poll", {}], ["click", {"attr": {"data-band-act": action}}]))
-    for strip in (moved, polled, retried):
-        assert "The head moved. Reload to see the new run." in strip["band"]["text"]
-        assert "The head moved. Reload to see the new run." in strip["sign"]["text"]
-        assert dict(strip["band"]["buttons"])[action] is True
-        assert all(b[2] for b in strip["sign"]["buttons"])
-    assert [p["body"]["head"] for p in retried["posts"]] == [HEAD]
-    assert qa_label in [b[0] for b in retried["sign"]["buttons"]]
+@pytest.mark.parametrize("first", ["band", "page"])
+def test_a_push_during_a_visual_qa_wait_asks_for_the_new_commit_in_both_places(tmp_path: Path, first: str) -> None:
+    band = ["click", {"attr": {"data-band-act": "ok"}}]
+    *_, moved, polled, _, posted = _held(
+        tmp_path, act=[{"status": 409, "body": {"error": "head-changed", "head": NEW_HEAD}}, POSTED],
+        then=(["click", {"cls": "tb-wait"}], band if first == "band" else _click("Merge OK"), ["poll", {}], TAKE,
+              _click("Merge OK") if first == "band" else band))
+    for strip in (moved, polled):
+        for place in ("band", "sign"):
+            assert MOVED_ON in strip[place]["text"] and "Reload" not in strip[place]["text"]
+        assert dict(strip["band"]["buttons"])["ok"] is True
+        assert ["Merge OK", "qa-act ok", True] in strip["sign"]["buttons"]
+    assert [p["body"]["head"] for p in posted["posts"]] == [HEAD, NEW_HEAD]
+
+
+def _asked(head: str) -> dict:
+    return {**HELD, "asked_head_parts": [head[:16], head[16:32], head[32:]]}
+
+
+@needs_node
+@pytest.mark.parametrize("place", ["band", "page"])
+def test_an_ask_for_another_commit_than_the_qa_run_takes_the_extra_step(tmp_path: Path, place: str) -> None:
+    press = ["click", {"attr": {"data-band-act": "ok"}}] if place == "band" else _click("Merge OK")
+    *_, opened, early, taken, posted = _held(
+        tmp_path, ticket=_asked(NEW_HEAD),
+        then=(["click", {"cls": "tb-wait"}], press, ["click", {"button": f"Answer for {HEAD[:7]}", "cls": "in-head-take"}],
+              press))
+    said = f"This ask was about commit 7b7b7b7, and the QA run checked {HEAD[:7]}."
+    for strip in (opened, early):
+        assert said in strip["band"]["text"] and said in strip["sign"]["text"]
+        assert all(b[2] for b in strip["sign"]["buttons"] if b[1].startswith("qa-act"))
+    assert early["posts"] == []
+    assert f"Your answer is tied to head {HEAD[:12]}." in taken["sign"]["text"]
+    assert [p["body"]["head"] for p in posted["posts"]] == [HEAD]
+
+
+@needs_node
+def test_words_typed_on_the_qa_run_page_outlive_a_push(tmp_path: Path) -> None:
+    send = ["click", {"button": "Send", "cls": "qa-act"}]
+    *_, moved, taken, posted = _held(
+        tmp_path, ticket=_asked(HEAD), act=[{"status": 409, "body": {"error": "head-changed", "head": NEW_HEAD}}, POSTED],
+        then=(_click("Request changes…"), ["fill", {"cls": "qa-ask-box", "text": "Fix the counter"}], send, TAKE, send))
+    assert moved["ask"] == {"value": "Fix the counter", "send": True}
+    assert taken["ask"] == {"value": "Fix the counter", "send": False}
+    assert [(p["body"]["head"], p["body"]["words"]) for p in posted["posts"]] == [
+        (HEAD, "Fix the counter"), (NEW_HEAD, "Fix the counter")]
 
 
 @needs_node
@@ -437,7 +471,7 @@ def test_band_and_qa_signoff_block_duplicate_while_sending_in_flight(tmp_path: P
 
 
 SECOND_JOB, QA_JOB = f"{1:016x}" + "f" * 16, f"{0:016x}" + "f" * 16
-NEW_RUN_ID, NEW_HEAD = "1" * 32, "7b" * 20
+NEW_RUN_ID = "1" * 32
 NEW_QA = {**QA_RUN, "run": [NEW_RUN_ID[:16], NEW_RUN_ID[16:]]}
 NEW_SHOWN = {**GRADED, "run_id": NEW_RUN_ID, "head_parts": [NEW_HEAD[:20], NEW_HEAD[20:]], "head_sha_short": NEW_HEAD[:12]}
 
@@ -471,7 +505,7 @@ def test_band_request_changes_closes_when_displayed_head_changes(tmp_path: Path)
 @needs_node
 @pytest.mark.parametrize("reply,said", [
     (POSTED, "Posted. The factory acts on its next poll"),
-    ({"status": 409, "body": {"error": "head-changed", "head": NEW_HEAD}}, "The head moved. Reload to see the new run."),
+    ({"status": 409, "body": {"error": "head-changed", "head": NEW_HEAD}}, MOVED_ON),
 ], ids=["posted", "head-changed"])
 def test_qa_act_outcome_survives_view_switch_and_blocks_duplicate_band_click(
         tmp_path: Path, reply: dict, said: str) -> None:
@@ -481,5 +515,5 @@ def test_qa_act_outcome_survives_view_switch_and_blocks_duplicate_band_click(
               ["release", {}], ["hashchange", f"{HASH}&job={QA_JOB}"], ["click", {"attr": {"data-band-act": "ok"}}]))
     assert len(after_band["posts"]) == 1
     assert said in after_band["band"]["text"] and said in after_band["sign"]["text"]
-    assert all(disabled for _, disabled in after_band["band"]["buttons"])
-    assert all(b[2] for b in after_band["sign"]["buttons"])
+    assert dict(after_band["band"]["buttons"])["ok"] is True
+    assert ["Merge OK", "qa-act ok", True] in after_band["sign"]["buttons"]

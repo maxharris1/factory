@@ -22,6 +22,8 @@ from tests.dashboard_test_support import AUDIT, PENDING, PLANTED, _no_script, _s
 from tests.dashboard_test_support import settings_snapshot as _snapshot
 from tests.test_fault_wake import deliver
 
+pytestmark = pytest.mark.usefixtures("local_overlay")
+
 
 def test_device_rows_carry_local_and_drain(tmp_path: Path) -> None:
     rows = {row["name"]: row for row in _snapshot(tmp_path)["slots"]["devices"]}
@@ -187,7 +189,7 @@ def test_local_overrides_are_empty_since_settings_apply_edits_local_overlay(tmp_
 def test_settings_results_keep_only_audit_keys_oldest_first(tmp_path: Path) -> None:
     results = _snapshot(tmp_path)["settings"]["results"]
     assert [r["id"] for r in results] == ["a" * 16, "b" * 16, "c" * 16]
-    assert all(set(r) == set(AUDIT[0]) - {"token"} | {"version", "target", "account"} for r in results)
+    assert all(set(r) == set(AUDIT[0]) - {"token"} | {"version", "target", "account", "config"} for r in results)
     assert results[0]["restarted"] == ["poller", "waiter-codex"]
     assert results[1]["previous"] is False and results[1]["new"] is True
 
@@ -202,7 +204,7 @@ def test_settings_span_the_audit_bytes_their_results_came_from(tmp_path: Path, e
     text = "\n".join(lines) + ending
     audit = tmp_path / "settings-audit.jsonl"
     audit.write_text(text, encoding="utf-8")
-    settings = dashboard._settings(audit, None)
+    settings = dashboard._settings(audit, None, "")
     first = text.index(lines[5])
     assert (settings["start"], settings["end"]) == (first, len(text))
     assert [row["id"] for row in settings["results"]] == [f"{n:016x}" for n in range(5, len(lines))]

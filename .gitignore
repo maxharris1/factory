@@ -4,6 +4,8 @@ __pycache__/
 .venv/
 orch.local.yml
 machines.local.yml
+*.local.yml.bak-settings-*
+.*.local.yml.settings.tmp
 docs/screenshots/
 scripts/issue-*-screenshots.py
 docs/decisions/*-trail.tsv

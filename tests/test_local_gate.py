@@ -38,6 +38,7 @@ from lib.queue import (
     JobRequest,
     SQLiteJobQueue,
     job_from_row,
+    passed_detail,
 )
 from lib.job_token import PROOF_ENV
 from tests.handoff_store import env_store, serve, serve_handoff
@@ -207,7 +208,9 @@ def test_a_passing_gate_records_its_head_and_completes(box: Box) -> None:
     assert box.done() == 0
 
     assert box.state() == ("done", COMMENT)
-    assert box.gate_events() == [(LOCAL_GATE_PASSED, f"handoff {COMMENT}: at {box.head}")]
+    assert box.gate_events() == [(
+        LOCAL_GATE_PASSED, passed_detail(COMMENT, box.head, f"touch {box.base_ran}")
+    )]
     assert box.base_ran.exists()
     assert not box.head_ran.exists()
 
@@ -279,8 +282,8 @@ def test_pre_ready_and_gate_both_pass(box: Box) -> None:
     assert box.done() == 0
 
     assert _events(box.db, box.job.id) == [
-        (PRE_READY_PASSED, f"handoff {COMMENT}: at {box.head}"),
-        (LOCAL_GATE_PASSED, f"handoff {COMMENT}: at {box.head}"),
+        (PRE_READY_PASSED, passed_detail(COMMENT, box.head, "true")),
+        (LOCAL_GATE_PASSED, passed_detail(COMMENT, box.head, f"touch {box.base_ran}")),
     ]
 
 
@@ -376,7 +379,7 @@ def test_the_waiter_completes_a_remote_ready_whose_gate_passes_at_its_head(
     db, job_id, _log = _remote_ready(tmp_path, origin, _factory_text(gate), FEATURE)
 
     assert _state(db, job_id) == ("done", COMMENT)
-    assert _gate_events(db, job_id) == [(LOCAL_GATE_PASSED, f"handoff {COMMENT}: at {origin}")]
+    assert _gate_events(db, job_id) == [(LOCAL_GATE_PASSED, passed_detail(COMMENT, origin, gate))]
 
 
 def test_the_waiter_runs_no_gate_into_a_ci_branch(tmp_path: Path, origin: str) -> None:

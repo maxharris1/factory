@@ -193,3 +193,11 @@ def test_a_split_link_on_an_older_merged_pr_is_refused_beside_a_new_open_one(tmp
     row = assert_refused(feeder.feed_once(), github, 21, before, tmp_path / "orch.db")
 
     assert "Split into #23" in row["waiting_reason"]
+
+
+def test_an_outside_authors_part_does_not_stop_the_feed(tmp_path: Path) -> None:
+    feeder, github, _, _ = board(tmp_path, 40, children=(41,))
+    github.filed[(REPO, 41)]["author"] = "someone-else"
+
+    assert len(feeder.feed_once().fed) == 1
+    assert rows(tmp_path / "orch.db")["40"]["state"] in ("fed", "done")

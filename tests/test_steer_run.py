@@ -3016,11 +3016,11 @@ def test_cli_job_run_records_a_local_claude_runs_steerability(
 
 
 @pytest.mark.parametrize(("options", "runs", "steerable", "reason"), [
-    ([], "app-server", 1, "ok"),
-    (["--add-dir", "/data"], "exec", 0, "codex-refusal"),
+    ([], ["-c", 'model_reasoning_summary="auto"', "app-server"], 1, "ok"),
+    (["--add-dir", "/data"], ["exec"], 0, "codex-refusal"),
 ], ids=["accepted", "refused"])
 def test_cli_job_run_records_a_local_codex_runs_steerability(
-    options: list[str], runs: str, steerable: int, reason: str, tmp_path: Path
+    options: list[str], runs: list[str], steerable: int, reason: str, tmp_path: Path
 ) -> None:
     from tests.test_codex_steer import FAKE_CODEX
 
@@ -3039,7 +3039,7 @@ def test_cli_job_run_records_a_local_codex_runs_steerability(
         {"call": "run", "steer": "NoneType", "steerable": steerable, "steer_reason": reason},
     ]
     [ran] = [entry for entry in _lines(tmp_path / "codex.jsonl") if entry["argv"] != ["--version"]]
-    assert ran["argv"][0] == runs
+    assert ran["argv"][: len(runs)] == runs
 
 
 def _steer_cells(queue: SQLiteJobQueue) -> list[tuple[object, object]]:

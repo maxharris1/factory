@@ -66,7 +66,9 @@ not clear it. `hold` is {label, label_hash, approver, approver_hash} when the
 factory.md hold is honoured at ship, else None; `label_hash` is the first 16
 hex of `label.casefold()`'s sha256 and `approver_hash` is the first 16 hex of
 `approver.casefold()`'s sha256 (matching `lib.hold.decide`), so a label or
-approver login shown redacted still resolves.
+approver login shown redacted still resolves. `approver` is who a held PR asks
+on this Factory; when several logins may clear a hold here, `approver_hashes`
+lists all of them, hashed the same way.
 
 Relay (#535): `relay` is {tracked, threads} for the Tickets screen. Threads
 are the RELAY_TICKETS tickets that moved most recently, newest first, with
@@ -95,6 +97,12 @@ its qa_runs round, else "unknown". skill_paths is a list, or
 "unknown". A digest is a list of 16-character parts the page joins,
 since a whole one reads as an opaque token and would be redacted; a value
 that is not a digest is one part.
+
+Asked commit: a `tickets` row waiting on awaiting-ok, visual-qa-review or
+qa-parked carries `asked_head_parts`, the full commit SHA its ship hold or QA
+pause was recorded for, as such a list. The row has no such key when no full
+SHA was recorded. The page compares it with the PR's live head, so an answer
+for a newer commit takes one more press.
 
 CI (#717): `ci_runs` is {runs, failures} from the ci_jobs table the poller
 writes. A run is one ticket head's jobs, from every workflow; its status
@@ -404,8 +412,8 @@ import yaml
 
 from lib import account_doctor, attention, dashboard_tree, disk_wake, epoch, exposure, item_owner, maint_weekly, wait_brief
 from lib import health as component_health
-from lib import cloud_dev, harness_report, intake_pause, live_settings, report_measures, routing_settings, venue_routing
-from lib.config_overlay import apply_overlay
+from lib import cloud_dev, harness_report, intake_pause, live_settings, orch_settings, report_measures, routing_settings, venue_routing
+from lib.config_overlay import apply_overlay, template_findings
 from lib.dashboard_accounts import identity_hash, read_accounts
 from lib.dashboard_config import REFRESH_DEFAULT, REFRESH_MAX, REFRESH_MIN
 from lib.dashboard_evals import evals_json
@@ -423,6 +431,7 @@ from lib.dashboard_telemetry import _maybe_count, read_telemetry, summaries, tic
 from lib.dashboard_usage import read_usage
 from lib import merge_queue_status
 from lib.dispatch.constants import (
+    CHECK_UNAVAILABLE_REASON,
     CI_BASE_RED,
     CI_INFRA_BLOCKED_REASON,
     CI_RERUN_REFUSED,
@@ -480,6 +489,7 @@ from lib.project_rules import read_holds as read_project_holds
 from lib.project_rules import read_routing as read_project_routing
 from lib.project_rules import read_rows as read_project_rules
 from lib.qa_cloud import SCENARIO_RESULTS, qa_id
+from lib.qa_proof_placement import CAPABILITY_UNQUALIFIED, UNQUALIFIED
 from lib.queue import (
     ACTIONS, HARNESS_ACTIONS, LOCAL_GATE_PASSED, RECIPIENTS, STATES, STOPPED_BY_APPROVER, PriorityMark,
     job_venue, passed_head, priority_marks, stored_timeout, venue_held,
@@ -513,7 +523,7 @@ RELAY_STEPS = 40
 SETTINGS_AUDIT = "settings-audit.jsonl"
 SETTINGS_RESULTS = 50
 AUDIT_KEYS = ("id", "actor", "requested_at", "applied_at", "device", "field", "previous", "new",
-              "result", "error", "backup", "restarted", "pending", "version", "target", "account")
+              "result", "error", "backup", "restarted", "pending", "version", "target", "account", "config")
 AUDIT_RESULTS = ("applied", "pending", "ok", "signed-out", "mismatch", "expired", "cancelled", "failed", "refused")
 # The Linear share of the hourly API budget the poller allows itself
 # (lib/poll_source.py LINEAR_*_PER_HOUR * LINEAR_SHARE).
@@ -540,12 +550,15 @@ WAIT_RECIPIENTS = ("claude", "codex", "cursor", "gemini")
 HARNESSES = ("claude", "codex", "cursor", "gemini")
 TRACKERS = ("github", "linear")
 ATTENTION_REASONS = (
-    "ship-failed", "dedupe-dropped", "edited-comment", "base-mismatch", "stack-retarget-failed",
+    "ship-failed", "dedupe-dropped", "edited-comment", "base-mismatch", "base-unread", "stack-retarget-failed",
     "stack-parent-closed", "deploy-conflict", "linear-reopen-failed", "linear-not-reopened",
     SLOW_CYCLE, LOCK_ERRORS, CI_INFRA_BLOCKED_REASON, CI_RERUN_REFUSED, CI_STALE_REASON, OK_WITHOUT_APPROVE,
+    CHECK_UNAVAILABLE_REASON,
     *FEEDER_ATTENTION_REASONS, account_doctor.REASON, attention.CLEANUP_FAILING,
-    attention.DRIVER_WAKE_UNANSWERED, attention.QA_RUNNER_CIRCUIT_OPEN, disk_wake.DISK_USAGE_HIGH,
-    maint_weekly.MAINT_WEEKLY_FAILED,
+    attention.DRIVER_WAKE_UNANSWERED, attention.QA_RUNNER_CIRCUIT_OPEN, attention.GATE_CONFIG_INVALID,
+    attention.FACTORY_UPDATE_NEEDED, attention.TICKET_NOT_OURS, attention.TICKET_STOPPED,
+    attention.OWNERSHIP_UNCONFIRMED, attention.OWNERSHIP_DATABASE, disk_wake.DISK_USAGE_HIGH,
+    maint_weekly.MAINT_WEEKLY_FAILED, CAPABILITY_UNQUALIFIED, UNQUALIFIED,
 )
 DRIVER_INBOX_LIMIT = 200
 REPO_LIMIT = 39 + 1 + 100
@@ -906,6 +919,7 @@ def collect_snapshot(
     alive: Alive | None = pid_alive,
     poll_seconds: int = POLL_SECONDS,
     orch: OrchConfig | None = None,
+    orch_path: Path | None = None,
     publish_seconds: float | None = None,
     uptime: component_health.Uptime | None = None,
     waiters: Mapping[str, Sequence[str] | None] | None = None,
@@ -923,7 +937,8 @@ def collect_snapshot(
     orch.yml's job_states (the stale threshold); `alive` checks a recorded
     runner pid on this host (lib/job_state.py), never over SSH. `orch` is
     the loaded orch.yml, which says whether the Linear listener and the
-    dashboard writer are expected to heartbeat (lib/health.py).
+    dashboard writer are expected to heartbeat (lib/health.py); `orch_path`
+    is its file, whose editable fields the Machine page shows.
     `publish_seconds` is how often a pushing writer publishes the snapshot
     (None for a one-off snapshot): the page keeps the component states it
     observed until a newer snapshot is overdue (lib/dashboard_page.py).
@@ -979,6 +994,7 @@ def collect_snapshot(
         usage = read_usage(connection, now, machines)  # issue #151
         accounts = read_accounts(connection, now, machines)
         live = live_settings.peek(connection)
+        loaded = (orch_settings.read_loaded(connection) or ("",))[0]
         routing_editor = routing_settings.editor(connection, routing_path, now=now)
         venue_editor = venue_routing.editor_snapshot(connection)
         pause = intake_pause.read(connection)
@@ -1095,7 +1111,8 @@ def collect_snapshot(
             "devices": devices,
             "held": {_clean(name, DEVICE_NAME_LIMIT): count for name, count in held.items() if count},
         },
-        "settings": _settings(db_path.parent / SETTINGS_AUDIT, live),
+        "settings": _settings(db_path.parent / SETTINGS_AUDIT, live, loaded),
+        "orch_settings": orch_settings.view(orch_path, loaded),
         "stuck": {
             "tickets": db["stuck_tickets"],
             "overdue_jobs": db["overdue_jobs"],
@@ -2545,6 +2562,10 @@ def _signin_pair(row: Mapping[str, object]) -> tuple[str, str] | None:
     return signin_broker.parse_pair_id(row.get("ticket_id"))
 
 
+def _login_hash(login: str) -> str:
+    return hashlib.sha256(login.casefold().encode()).hexdigest()[:16]
+
+
 def _projects(
     orch: OrchConfig | None,
     rules: dict[str, sqlite3.Row],
@@ -2597,9 +2618,12 @@ def _projects(
                     "label": _clean(hold.label),
                     "label_hash": hashlib.sha256(hold.label.casefold().encode()).hexdigest()[:16],
                     "approver": _clean(hold.approver),
-                    "approver_hash": hashlib.sha256(
-                        hold.approver.casefold().encode()
-                    ).hexdigest()[:16],
+                    "approver_hash": _login_hash(hold.approver),
+                    **(
+                        {"approver_hashes": [_login_hash(login) for login in hold.approvers]}
+                        if len(hold.approvers) > 1
+                        else {}
+                    ),
                 }
                 if (hold := holds.get(project.repo.lower()))
                 else None
@@ -2921,6 +2945,14 @@ def _digest(value: str) -> list[str]:
     if not _DIGEST.fullmatch(value):
         return [_clean(value)]
     return [value[i : i + 16] for i in range(0, len(value), 16)]
+
+
+_ASKED_HEAD = {"awaiting-ok": "hold_head", "visual-qa-review": "hold_head", "qa-parked": "paused_head"}
+
+
+def _asked_head(wait: max_actions.Wait | None, facts: dict[str, str | None]) -> dict[str, list[str]]:
+    head = facts.get(_ASKED_HEAD.get(wait.why, "")) if wait else None
+    return {"asked_head_parts": _digest(head)} if head and len(head) == 40 and _DIGEST.fullmatch(head) else {}
 
 
 def _qa_job_rows(connection: sqlite3.Connection, tables: set[str]) -> dict[str, sqlite3.Row]:
@@ -3374,6 +3406,7 @@ def _read_db(
                     **({"external_at": epoch.read(row["external_at"])} if row["external_at"] is not None else {}),
                     **({"linear_state": _clean(row["linear_state"], 64)} if row["linear_state"] else {}),
                     **acting,
+                    **_asked_head(wait, facts),
                     **({"owner": owner} if owner is not None else {}),
                 }
             )
@@ -4029,6 +4062,8 @@ def _machines_yaml(path: Path | None) -> tuple[str, list[dict], str]:
     except (OSError, UnicodeDecodeError, yaml.YAMLError):
         return "invalid", [], DEFAULT_ORCH_HOST
     if isinstance(data, dict):
+        if template_findings(path, data):
+            return "absent", [], DEFAULT_ORCH_HOST
         data = apply_overlay(path, data)[0]
     if not isinstance(data, dict) or not isinstance(data.get("devices"), list):
         return "invalid", [], DEFAULT_ORCH_HOST
@@ -4146,20 +4181,20 @@ def _supersedes(later: dict, row: dict) -> bool:
             and isinstance(row["account"], str) and later["account"] == row["account"])
 
 
-def _settings(path: Path, live: live_settings.Live | None) -> dict:
+def _settings(path: Path, live: live_settings.Live | None, loaded: str) -> dict:
     start, end, lines = _log_tail(path, SETTINGS_RESULTS, RAW_LINE_LIMIT)
-    return {"results": _settings_rows(lines, live), "start": start, "end": end}
+    return {"results": _settings_rows(lines, live, loaded), "start": start, "end": end}
 
 
-def _settings_results(path: Path, live: live_settings.Live | None) -> list[dict]:
+def _settings_results(path: Path, live: live_settings.Live | None, loaded: str = "") -> list[dict]:
     """The last SETTINGS_RESULTS entries of the settings audit log (#777),
     oldest first, each cut to the AuditEntry keys with its strings clipped.
     A landed change that a later landed change replaced reads `superseded`
     (#990 f-2), so it never waits on a restart that can no longer finish it."""
-    return _settings_rows(read_log_tail(path, lines=SETTINGS_RESULTS), live)
+    return _settings_rows(read_log_tail(path, lines=SETTINGS_RESULTS), live, loaded)
 
 
-def _settings_rows(lines: list[str], live: live_settings.Live | None) -> list[dict]:
+def _settings_rows(lines: list[str], live: live_settings.Live | None, loaded: str) -> list[dict]:
     rows = []
     for line in lines:
         try:
@@ -4185,6 +4220,12 @@ def _settings_rows(lines: list[str], live: live_settings.Live | None) -> list[di
         elif row["result"] == "pending" and type(version) is int:
             if _every_service_uses(row["pending"], version, live) and _adopted_new(row, live):
                 row["result"] = "applied"
+    written = [r for r in rows if r["target"] == "orch" and r["result"] in ("applied", "pending")]
+    for row, later in zip(written, [*written[1:], None]):
+        if row["result"] == "pending" and later is not None:
+            row["result"], row["superseded_by"] = "superseded", later["id"]
+        elif row["result"] == "pending" and row["config"] == loaded:
+            row["result"] = "applied"
     return rows
 
 

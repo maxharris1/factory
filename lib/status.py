@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol, TextIO
 
-from lib import health as component_health
+from lib import config_home, health as component_health
 from lib import lane_limit
 from lib.device_pool import SLOTS_TABLE, Placement, placed_account
 from lib.feeder import fed_untracked, feeder_counts, feeder_items, last_feeder_poll
@@ -908,7 +908,7 @@ def main(
 ) -> int:
     parser = argparse.ArgumentParser(prog="orch status")
     parser.add_argument("--db", type=Path)
-    parser.add_argument("--machines", type=Path, default=ROOT / "machines.yml")
+    parser.add_argument("--machines", type=Path, default=config_home.machines_yml(root=ROOT))
     parser.add_argument("--orch", type=Path)
     args = parser.parse_args(argv)
     path = args.db
@@ -926,7 +926,7 @@ def main(
     # job_states.stale_minutes: an explicit --orch must be valid; the
     # checkout's orch.yml is optional, and if it cannot be read the default
     # threshold is used with a warning, so status keeps working.
-    orch_path = args.orch if args.orch is not None else ROOT / "orch.yml"
+    orch_path = config_home.orch_yml(args.orch, root=ROOT)
     job_states = JobStateConfig()
     orch = None
     if args.orch is not None or orch_path.is_file():

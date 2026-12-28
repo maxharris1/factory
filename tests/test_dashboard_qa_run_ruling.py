@@ -29,7 +29,7 @@ RULE_HARNESS = _patched(SIGN_HARNESS, [
      "      nowMs += arg * 1000;\n"
      "      for (let due; (due = held.filter(t => t.due <= nowMs)).length;) {\n"
      "        due.forEach(t => { held.splice(held.indexOf(t), 1); t.fn(); });\n"
-     "        await new Promise(resolve => realSetTimeout(resolve, 20));\n"
+     "        await new Promise(resolve => realSetTimeout(resolve, 0));\n"
      "      }\n"
      "    } else if (kind === 'record') {"),
 ])

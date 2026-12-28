@@ -19,6 +19,10 @@ A `Touches:` path that matches the project's factory.md `shared_paths`
 (issue #261) never causes a collision wait; a `Conflicts with` edge still
 holds.
 
+A `Requires:` line (issue #7728) names the host capabilities a build or fix of
+the ticket needs, such as `docker`, on top of any factory.md `capabilities`
+rule. A word the factory has no probe for is ignored. It gates no feed.
+
 Up to the project's factory.md `feeder.max_holders_per_path` tickets may
 hold colliding paths at once (issue #269). The limit is counted on both
 sides of a collision, so a held directory never gets more holders than the
@@ -49,8 +53,10 @@ from typing import Literal
 
 from markdown_it import MarkdownIt
 from markdown_it.common import html_re
+from markdown_it.rules_block import StateBlock, reference
 from markdown_it.rules_inline import StateInline, html_inline, image
 
+from lib.factory_md import HOST_CAPABILITIES
 from lib.hold import glob_matches, glob_can_match_under
 
 Tracker = Literal["github", "linear"]
@@ -68,7 +74,26 @@ FILE_PATH = re.compile(
     r"sh|sql|ts|tsx|js|jsx|mjs|css|scss|html|go|rs|rb|java|kt|swift|tla|svg))(?![\w/-])"
 )
 
-_MARKDOWN = MarkdownIt("commonmark")
+LINK_REFERENCES_MAX = 20
+
+
+def _limited_reference(state: StateBlock, start_line: int, end_line: int, silent: bool) -> bool:
+    read = state.env.get("reference_count", 0)
+    if read >= LINK_REFERENCES_MAX or not reference(state, start_line, end_line, silent):
+        return False
+    state.env["reference_count"] = read + 1
+    return True
+
+
+def limit_references(markdown: MarkdownIt) -> MarkdownIt:
+    """Read a text's first LINK_REFERENCES_MAX link reference definitions and leave the
+    rest as prose: the parser rereads the whole paragraph for each one."""
+    markdown.block.ruler.at("reference", _limited_reference)
+    return markdown
+
+
+BLOCK_MARKDOWN = limit_references(MarkdownIt("commonmark"))
+BLOCK_MARKDOWN.core.ruler.disable("inline")
 _RAW_TEXT_ELEMENT = re.compile(
     r"<(script|style|textarea)(?:\s[^>]*)?>[\s\S]*?(?:</\1\s*>|$)",
     re.IGNORECASE,
@@ -77,8 +102,8 @@ _RAW_HTML_NON_COMMENT = re.compile(
     f"(?:{html_re.open_tag}|{html_re.close_tag}|{html_re.processing}|{html_re.declaration}|{html_re.cdata})"
 )
 _GATE_LINE = re.compile(
-    r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*"
-    r"(?P<kind>blocked\s+by|depends\s+on|conflicts\s+with|touches)\b(?P<rest>.*)$",
+    r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:(?:\*\*|__)\s*)?"
+    r"(?P<kind>blocked\s+by|depends\s+on|conflicts\s+with|touches|requires)\b(?P<rest>.*)$",
     re.IGNORECASE,
 )
 _LEAD = re.compile(r"^[\s:*_]*")
@@ -137,9 +162,10 @@ class GateLines:
     blocked_by: frozenset[Ref] = frozenset()
     touches: frozenset[str] = frozenset()
     conflicts_with: frozenset[Ref] = frozenset()
+    requires: frozenset[str] = frozenset()
 
     def __bool__(self) -> bool:
-        return bool(self.blocked_by or self.touches or self.conflicts_with)
+        return bool(self.blocked_by or self.touches or self.conflicts_with or self.requires)
 
 
 def stacked_lines(lines: GateLines, parent: frozenset[Ref]) -> GateLines | None:
@@ -154,7 +180,7 @@ def stacked_lines(lines: GateLines, parent: frozenset[Ref]) -> GateLines | None:
 def _code_lines(text: str) -> set[int]:
     return {
         index
-        for token in _MARKDOWN.parse(text)
+        for token in BLOCK_MARKDOWN.parse(text)
         if token.type in ("fence", "code_block") and token.map
         for index in range(*token.map)
     }
@@ -189,7 +215,7 @@ def _offset_image_alt(state: StateInline, silent: bool) -> bool:
         state.env["base"] = base
 
 
-_INLINE_COMMENTS = MarkdownIt("commonmark")
+_INLINE_COMMENTS = MarkdownIt("commonmark").disable("emphasis")
 _INLINE_COMMENTS.inline.ruler.at("html_inline", _record_html_inline)
 _INLINE_COMMENTS.inline.ruler.at("image", _offset_image_alt)
 
@@ -339,7 +365,7 @@ def visible_gate_entries(body: str) -> Iterator[tuple[int | None, str, tuple[int
     text = re.sub(r"\r\n?", "\n", body or "")
     lines = text.split("\n")
     env: dict[str, object] = {}
-    tokens = _MARKDOWN.parse(text, env)
+    tokens = BLOCK_MARKDOWN.parse(text, env)
     references = env.get("references")
     in_comment = False
     blockquote_depth = 0
@@ -381,6 +407,7 @@ def parse_gate_lines(body: str, repo: str) -> GateLines:
     blocked: set[Ref] = set()
     touches: set[str] = set()
     conflicts: set[Ref] = set()
+    requires: set[str] = set()
     for line in _visible_gate_lines(body):
         match = _GATE_LINE.match(line)
         if match is None:
@@ -393,9 +420,12 @@ def parse_gate_lines(body: str, repo: str) -> GateLines:
         if kind == "touches":
             if ":" in separator:
                 touches.update(path_tokens(_PARENS.sub(" ", rest)))
+        elif kind == "requires":
+            if ":" in separator:
+                requires.update(set(re.findall(r"[a-z0-9-]+", rest.lower())) & set(HOST_CAPABILITIES))
         else:
             (conflicts if kind == "conflicts with" else blocked).update(github_refs(rest, repo))
-    return GateLines(frozenset(blocked), frozenset(touches), frozenset(conflicts))
+    return GateLines(frozenset(blocked), frozenset(touches), frozenset(conflicts), frozenset(requires))
 
 
 def github_refs(text: str, repo: str) -> set[Ref]:

@@ -5,6 +5,7 @@ import sys
 from collections.abc import Callable, Container, Mapping
 from typing import Literal, Protocol, runtime_checkable
 
+from lib import ownership
 from lib.dispatch.constants import HANDED_OFF_EXTERNALLY, SETTLE_CLEARS, TERMINAL_STATES
 from lib.dispatch.rebase import newest_rebase
 from lib.dispatch.transitions import write_workflow_state
@@ -17,7 +18,7 @@ from lib.dispatch.types import (
     TrackedTicket,
 )
 from lib.max_actions import past_go
-from lib.queue import SQLiteJobQueue
+from lib.queue import SQLiteJobQueue, held_repos
 
 LinearMove = Literal["hand-off", "resume", "done", "canceled"]
 
@@ -194,9 +195,13 @@ class LinearStates:
                 """,
                 tuple(sorted(TERMINAL_STATES)),
             ).fetchall()
+            held = held_repos(connection)
+            blocked = ownership.Blocked(connection)
         return tuple(
             TicketRef(repo=str(row["repo"]), ticket_id=str(row["ticket_id"]), tracker="linear")
             for row in rows
+            if str(row["repo"]).lower() not in held
+            and not blocked(str(row["repo"]), str(row["ticket_id"]))
         )
 
     def apply_moves(self, only: Container[tuple[str, str]] | None = None) -> None:

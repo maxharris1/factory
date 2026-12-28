@@ -292,10 +292,10 @@ def test_old_builder_retry_does_not_replace_new_plan_route(tmp_path: Path) -> No
     now = [100.0]
     dispatcher, queue = setup(tmp_path, now)
     old_go = comment(
-        "old-go", _go("builder=codex reviewer=claude "), author="grok-login", created_at=100
+        "old-go", _go("builder=gemini reviewer=claude "), author="grok-login", created_at=100
     )
     dispatcher.process(ticket(old_go))
-    old_build = queue.claim("codex")
+    old_build = queue.claim("gemini")
     assert old_build is not None
     now[0] = 110
     new_go = comment(
@@ -309,7 +309,7 @@ def test_old_builder_retry_does_not_replace_new_plan_route(tmp_path: Path) -> No
     plan = queue.claim("claude")
     assert plan is not None and plan.request.action == "plan"
     now[0] = 120
-    queue.finish(old_build.id, owner="codex", handoff_comment_id=None)
+    queue.finish(old_build.id, owner="gemini", handoff_comment_id=None)
     dispatcher.reconcile_jobs()
     queue.finish(plan.id, owner="claude", handoff_comment_id="new-plan")
     now[0] = 130
@@ -343,10 +343,14 @@ def test_old_builder_retry_does_not_replace_new_plan_route(tmp_path: Path) -> No
 
 def test_obsolete_retry_created_last_cannot_build_or_review(tmp_path: Path) -> None:
     board = Board(tmp_path)
+    logins = board.dispatcher.trusted_logins
+    board.dispatcher.trusted_logins = {
+        **logins, "github": {**logins["github"], "gemini-login": frozenset({"gemini-bot"})}
+    }
     pr = board.open("42", sha(1))
-    board.post(pr, "old-go", _go("builder=codex reviewer=claude "), "grok-login")
+    board.post(pr, "old-go", _go("builder=gemini reviewer=claude "), "grok-login")
     board.poll()
-    old = board.claim("codex")
+    old = board.claim("gemini")
     board.post(
         pr,
         "new-go",
@@ -363,18 +367,18 @@ def test_obsolete_retry_created_last_cannot_build_or_review(tmp_path: Path) -> N
     )
     board.poll()
     board.finish("claude")
-    board.queue.finish(old.id, owner="codex", handoff_comment_id=None)
+    board.queue.finish(old.id, owner="gemini", handoff_comment_id=None)
     board.poll()
     board.ready(pr, pr.head, "new-ready")
     board.poll()
     assert _outcome(board.queue, "new-ready") == "queued-review"
     review = board.claim("codex")
     assert review.request.action == "review" and review.request.source_comment_id == "new-ready"
-    retry = board.claim("codex")
+    retry = board.claim("gemini")
     assert retry.request.action == "build" and retry.request.attempt == 2
-    board.queue.finish(retry.id, owner="codex", handoff_comment_id="obsolete-ready")
+    board.queue.finish(retry.id, owner="gemini", handoff_comment_id="obsolete-ready")
     pr.push(sha(2))
-    board.post(pr, "obsolete-ready", _ready("codex", pr.head), "codex-login")
+    board.post(pr, "obsolete-ready", _ready("gemini", pr.head), "gemini-login")
     board.poll()
 
     assert _outcome(board.queue, "obsolete-ready") == "rejected-ready-author"

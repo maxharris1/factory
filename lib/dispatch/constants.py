@@ -22,16 +22,21 @@ OK_UNREAD: Final = "unread"
 OK_COVERED_STATES = ("awaiting-ok", "merge-queue", "updating", "handed-off")
 OK_WITHOUT_APPROVE: Final = "ok-without-approve"
 LOCAL_GATE_WAITING: Final = "local-gate-waiting"
+LOCAL_GATE_UNFIXED: Final = "local-gate-failed"
+PRE_READY_WAITING: Final = "pre-ready-waiting"
+HEAD_CHECK_WAITS = {"pre_ready": PRE_READY_WAITING, "local_gate": LOCAL_GATE_WAITING}
+CHECK_UNAVAILABLE_REASON = "check-unavailable"
 CI_BEHIND_BASE_WORKFLOW: Final = "ci-behind-base-workflow"
 CI_WAIT_REASONS = (
     "ci-pending", "approved-ci-pending", CI_RERUN, CI_INFRA_WAIT, CI_BASE_RED, LOCAL_GATE_WAITING,
-    CI_BEHIND_BASE_WORKFLOW,
+    LOCAL_GATE_UNFIXED, PRE_READY_WAITING, CI_BEHIND_BASE_WORKFLOW,
 )
 CI_RERUN_SETTLE_SECONDS = 900.0
 OWN_CLOSE_SETTLE_SECONDS = 60.0
 CI_INFRA_WAIT_SECONDS = 1800.0
 CI_STALE_SECONDS = 7200.0
 CI_STALE_REASON = "ci-stale"
+REVIEW_HELD_SECONDS = 21600.0
 STACK_PARENT_CLOSED = "stack-parent-closed"
 CI_INFRA_BLOCKED_REASON = "ci-infra-blocked"
 # #615: how long a ready on a CI base waits with no check run and no commit
@@ -79,6 +84,11 @@ PAUSE_CLEARS = {
 # polled every cycle, until its PR merges or closes.
 WATCHED_STATES = ("merge-queue", "updating")
 UPDATE_FAILURES_TO_STOP = 2
+# Base updates one ticket may need since its last retry, because the base kept
+# moving, before it stops for its owner. Each costs a builder job and a CI run.
+STALE_UPDATES_TO_STOP = 5
+BASE_UNREAD_SECONDS = 1800.0
+BASE_UNREAD_REASON = "base-unread"
 UPDATE_READY_GRACE_SECONDS = 600.0
 UPDATE_CI_WAIT_SECONDS = 1800.0
 UPDATE_CI_WAIT_REASON = "update-ci-wait"
@@ -119,8 +129,8 @@ CORE_KINDS = ("go", "plan", "ready", "retry", "rebase")
 REJECTED_QA_NO_SCENARIOS: Final = "rejected-qa-no-scenarios"
 RETRY_REJECTION_NOTES = {
     "rejected-retry-author": (
-        "a retry must come from grok-bot as orchestrator"
-        " (with the GitHub App switch on, from an approver)"
+        "a retry must come from grok-bot as orchestrator, and from a listed approver"
+        " (approver_logins, or approver_linear_users on Linear) while that list is set"
     ),
     "rejected-retry-no-reason": "a retry needs Max's reason in the comment body",
     "rejected-retry-not-stuck": "the ticket is not stuck; nothing to retry",
@@ -154,8 +164,7 @@ RETRY_REJECTION_NOTES = {
 }
 REBASE_REJECTION_NOTES = {
     "rejected-rebase-author": (
-        "a rebase must come from grok-bot as orchestrator"
-        " (with the GitHub App switch on, from an approver)"
+        "a rebase must come from grok-bot as orchestrator or from a login in approver_logins"
     ),
     "rejected-rebase-no-pr": "the ticket has no PR head to rebase",
     "rejected-rebase-state": (
@@ -174,6 +183,10 @@ APPROVE_REJECTION_NOTES = {
     "rejected-approve-ac-unmet": (
         "verdict=APPROVE with ac=unmet; the review is given back so the reviewer"
         " can post verdict=REVISE with ac=unmet"
+    ),
+    "rejected-approve-writer": (
+        "the approving harness started writing this ticket before it reviewed it, so its"
+        " approval does not count; the review goes to a harness that has not"
     ),
     "rejected-approve-open-blocking": (
         "verdict=APPROVE lists an open [blocking] item; the review is given back"
@@ -199,6 +212,7 @@ SHIP_ERROR_LIMIT = 240
 POLL_ERROR_LIMIT = 500
 POLL_ERROR_STREAK = 3
 POLL_ERROR_RETENTION_SECONDS = 7 * 86400
+PR_DIFF_RETRY_SECONDS = 600
 HARNESS_WORK = "recipient NOT IN ('grok', 'qa')"
 _UNVERIFIED_HANDOFF = f"""
     jobs.state = 'done' AND jobs.{HARNESS_WORK}

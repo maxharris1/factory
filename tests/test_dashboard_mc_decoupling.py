@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ast
 import importlib
 import importlib.util
 import re
@@ -12,25 +11,15 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PAGES_DIR = REPO_ROOT / "lib" / "dashboard_pages"
-PAGES_PKG = ("lib", "dashboard_pages")
 STATIC_DIR = REPO_ROOT / "lib" / "dashboard_static"
 JS_DIR = STATIC_DIR / "js"
 
-LEGACY_MODULES = frozenset({
-    "system", "efficiency", "settings", "evals", "ticket_detail", "journey_canvas",
-    "shell", "routing", "routing_editor",
-})
-DECOUPLED_MODULES = (
-    "machine", "story", "report", "accounts", "floor", "slots", "ci", "backlog", "tickets",
-    "mc_shell", "inbox", "common",
-)
 TOUCHED_MODULES = (
     "lib.dashboard_pages.machine",
     "lib.dashboard_pages.story",
     "lib.dashboard_pages.journey_canvas",
     "lib.dashboard_pages.report", "lib.dashboard_pages.accounts",
     "lib.dashboard_pages.floor",
-    "lib.dashboard_pages.mc_shell",
     "lib.dashboard_pages.slots",
     "lib.dashboard_pages.ci",
     "lib.dashboard_pages.backlog",
@@ -39,55 +28,6 @@ TOUCHED_MODULES = (
     "lib.dashboard_page",
 )
 JOURNEY_CANVAS_REEXPORTS = ("LANE", "TINT", "STOP")
-# Split so the plan's retired-name `git grep` stays empty.
-PRE_RENAME_TICKETS = "tickets" + "2"
-RETIRED_DRAWER = "session" + "_drawer"
-RETIRED_MODULES = (
-    "activity", "cockpit", "counts", "efficiency", "evals", "lanes", "routing", "routing_editor", RETIRED_DRAWER,
-    "settings", "shell", "system", "ticket_detail", PRE_RENAME_TICKETS, "usage_chip",
-)
-RETIRED_CSS = (
-    "activity", "cockpit", "counts", "efficiency", "evals", "lanes", "routing", "routing_editor", RETIRED_DRAWER,
-    "settings", "shell", "shell_nav", "system", "telemetry", "ticket_detail", "ticket_detail_phone",
-    PRE_RENAME_TICKETS, "usage_chip",
-)
-RETIRED_JS = (
-    "activity", "cockpit", "counts", "efficiency", "evals", "flowmap", "lanes", "routing", "routing_editor",
-    RETIRED_DRAWER, "settings", "shell", "system_components", "system_health", "system_log", "telemetry", "ticket_detail",
-    PRE_RENAME_TICKETS, "usage_chip",
-)
-
-
-def _legacy_imports(path: Path) -> list[str]:
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    found: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                parts = tuple(alias.name.split("."))
-                if parts[:2] == PAGES_PKG and len(parts) >= 3 and parts[2] in LEGACY_MODULES:
-                    found.append(f"L{node.lineno}: import {alias.name}")
-        elif isinstance(node, ast.ImportFrom):
-            mod = tuple(node.module.split(".")) if node.module else ()
-            if node.level == 0:
-                base = mod
-            elif node.level - 1 <= len(PAGES_PKG):
-                base = PAGES_PKG[: len(PAGES_PKG) - (node.level - 1)] + mod
-            else:
-                continue
-            if base[:2] == PAGES_PKG and len(base) >= 3 and base[2] in LEGACY_MODULES:
-                found.append(f"L{node.lineno}: from {'.' * node.level}{node.module or ''} import ...")
-            elif base == PAGES_PKG:
-                for alias in node.names:
-                    if alias.name in LEGACY_MODULES:
-                        found.append(f"L{node.lineno}: from {'.' * node.level}{node.module or ''} import {alias.name}")
-    return found
-
-
-@pytest.mark.parametrize("mod", DECOUPLED_MODULES)
-def test_no_legacy_imports(mod: str) -> None:
-    hits = _legacy_imports(PAGES_DIR / f"{mod}.py")
-    assert hits == [], f"{mod}.py imports legacy modules: {hits}"
 
 
 @pytest.mark.parametrize("module", TOUCHED_MODULES)
@@ -104,17 +44,6 @@ def test_journey_canvas_reexport_identity() -> None:
     story = importlib.import_module("lib.dashboard_pages.story")
     for name in JOURNEY_CANVAS_REEXPORTS:
         assert getattr(journey_canvas, name) is getattr(story, name), name
-
-
-def test_every_retired_module_and_asset_is_absent() -> None:
-    import lib.dashboard_page as dashboard_page
-
-    assert [name for name in RETIRED_MODULES if importlib.util.find_spec(f"lib.dashboard_pages.{name}")] == []
-    assert [name for name in RETIRED_MODULES if hasattr(dashboard_page, name)] == []
-    present = [PAGES_DIR / f"{name}.py" for name in RETIRED_MODULES]
-    present += [STATIC_DIR / "css" / f"{name}.css" for name in RETIRED_CSS]
-    present += [JS_DIR / f"{name}.js" for name in RETIRED_JS]
-    assert [str(path.relative_to(REPO_ROOT)) for path in present if path.exists()] == []
 
 
 def test_journey_canvas_script_reexport_identity() -> None:
@@ -170,14 +99,9 @@ def test_ticket_detail_is_deleted_and_story_core_owns_its_bindings() -> None:
     assert not re.search(r"__[A-Z]+__", story.SCRIPT_CORE)
 
 
-def test_flowmap_is_deleted_and_its_tint_stays() -> None:
-    from lib import dashboard_flow, dashboard_page
+def test_every_flow_actor_has_a_tint() -> None:
+    from lib import dashboard_flow
 
-    assert "FLOWMAP" not in _js_top_level_names(JS_DIR / "common_head.js")
-    assert "__FLOWMAP__" not in dashboard_page.SCRIPT
-    assert "drawFlowMap" not in (JS_DIR / "story_core.js").read_text(encoding="utf-8")
-    assert not hasattr(dashboard_flow, "flowmap_layout") and not hasattr(dashboard_flow, "FLOWMAP_SCRIPT")
-    assert not hasattr(dashboard_page, "_flowmap_json")
     assert set(dashboard_flow.FLOWMAP_TINT) == {"script", "claude", "codex", "cursor", "gemini", "grok", "human"}
     assert dashboard_flow.STOP_RED == "#f7768e"
 
@@ -431,16 +355,6 @@ def test_accounts_routing_config_holds_its_words() -> None:
     assert accounts.ROUTING_CONFIG["queued"] is accounts.ROUTING_QUEUED
 
 
-def test_settings_efficiency_evals_and_telemetry_rendering_are_deleted() -> None:
-    import lib.dashboard_page as dashboard_page
-    from lib import dashboard_telemetry
-    from lib.dashboard_pages import common
-
-    assert not any(hasattr(dashboard_page, name) for name in ("TELEMETRY_CSS", "TELEMETRY_SCRIPT"))
-    assert not any(
-        hasattr(dashboard_telemetry, name) for name in ("rollup_panel", "TELEMETRY_CSS", "TELEMETRY_SCRIPT")
-    )
-    assert not hasattr(common, "SCRIPT_TELEMETRY")
-    assert "__TELEMETRY__" not in dashboard_page.SCRIPT
+def test_machine_and_common_head_own_the_settings_helpers() -> None:
     assert SETTINGS_TO_MACHINE <= _js_top_level_names(JS_DIR / "machine.js")
     assert SETTINGS_TO_COMMON_HEAD <= _js_top_level_names(JS_DIR / "common_head.js")

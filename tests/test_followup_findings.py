@@ -5,6 +5,7 @@ import json
 import re
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -15,6 +16,7 @@ from lib.dispatcher import CIResult, Dispatcher, TrackedTicket
 from lib.factory_md import load_factory_md, parse_factory_context, parse_factory_md
 from lib.feeder import parse_intake
 from lib.feeder_gates import GateLines, Holds, github_ref, parse_gate_lines
+from lib.orch_yml import Intake, Project
 from lib.followups import (
     SPLIT_LIMIT,
     SplitPart,
@@ -329,6 +331,7 @@ class FollowupActions(FakeReviewActions):
         self.crash_after_create = False
         self.crash_after_post = False
         self.crash_after_addition = False
+        self.fail_before_addition = False
         self.pulls_closed: list[str] = []
 
     def close_pull(self, ticket) -> None:
@@ -347,6 +350,10 @@ class FollowupActions(FakeReviewActions):
             raise SystemExit("crash after the issue was created")
         return number
 
+    def marked_issues(self, repo, marker, since) -> tuple[int, ...]:
+        del repo, since
+        return tuple(number for number, (_, body, _) in self.issues.items() if marker in body.splitlines())
+
     def comment_once(self, ticket, body, marker) -> None:
         if marker.startswith("<!-- orch-wake-skip "):
             super().comment_once(ticket, body, marker)
@@ -362,12 +369,17 @@ class FollowupActions(FakeReviewActions):
         del ticket
         return None if number in self.closed else self.issues[number][2]
 
+    def issue_has_marker(self, repo, number, marker) -> bool:
+        del repo
+        return any(marker in text.splitlines() for text in self.issue_comments.get(number, ()))
+
     def comment_on_issue_once(self, ticket, number, body, marker) -> None:
-        del ticket
-        existing = self.issue_comments.setdefault(number, [])
-        if any(marker in text.splitlines() for text in existing):
+        if self.fail_before_addition:
+            self.fail_before_addition = False
+            raise RuntimeError("the comment never reached the issue")
+        if self.issue_has_marker(ticket.repo, number, marker):
             return
-        existing.append(body)
+        self.issue_comments.setdefault(number, []).append(body)
         self.additions += 1
         if self.crash_after_addition:
             raise SystemExit("crash after the follow-ups were added to the issue")
@@ -572,6 +584,20 @@ def test_a_later_round_adds_its_follow_ups_to_the_parked_issue(tmp_path: Path) -
     ]
 
 
+@pytest.mark.parametrize(("assignees", "issues"), [(("Alice",), [300]), (("alice", "bob"), [300, 301])])
+def test_a_parked_issue_that_someone_else_has_gets_no_more_follow_ups(
+    tmp_path: Path, assignees: tuple[str, ...], issues: list[int]
+) -> None:
+    actions = FollowupActions()
+    actions.read_followup_issue = lambda repo, number: SimpleNamespace(assignees=assignees)
+    dispatcher, _queue, later = two_rounds(tmp_path, actions)
+    dispatcher.followups.port.wake_routes = {
+        "owner/repo": Project("owner/repo", shared_repo=True, intake=Intake(github_assignees=frozenset({"alice"}))),
+    }
+    dispatcher.followups.park(later)
+    assert list(actions.issues) == issues and actions.additions == (len(issues) == 1)
+
+
 def test_a_crash_after_each_write_of_an_addition_never_writes_twice(tmp_path: Path) -> None:
     actions = FollowupActions()
     dispatcher, queue, later = two_rounds(tmp_path, actions)
@@ -614,6 +640,21 @@ def test_a_later_round_files_a_new_issue_once_the_last_one_left_the_park(
     assert actions.issue_comments == {}
     assert actions.issues[301][0] == "Follow-ups from #42 r5"
     assert actions.issues[301][2] == ()
+    assert filings(queue)[1] == (LATER_ID, 5, "commented", 301)
+
+
+def test_a_retried_addition_that_never_posted_files_a_new_issue_once_the_last_one_closed(tmp_path: Path) -> None:
+    actions = FollowupActions()
+    dispatcher, queue, later = two_rounds(tmp_path, actions)
+    actions.fail_before_addition = True
+    dispatcher.process(later)
+    assert filings(queue)[1] == (LATER_ID, 5, "pending", 300)
+
+    actions.closed.add(300)
+    dispatcher.process(later)
+
+    assert list(actions.issues) == [300, 301]
+    assert actions.issue_comments == {}
     assert filings(queue)[1] == (LATER_ID, 5, "commented", 301)
 
 

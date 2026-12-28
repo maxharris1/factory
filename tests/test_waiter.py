@@ -41,6 +41,7 @@ from lib.queue import JobRequest, SQLiteJobQueue
 from lib.remote import SSH_UNREACHABLE, Called
 from lib.stacks import stack_name
 from lib.waiter import (
+    StopFlag,
     CleanupStreak,
     ContextResult,
     GhContextSource,
@@ -2228,3 +2229,19 @@ def test_hold_waiter_lock_refuses_a_second_holder_in_process(tmp_path: Path) -> 
     finally:
         os.close(fd)
     os.close(waiter_module.hold_waiter_lock(db, "claude-bot"))
+
+
+def test_a_waiter_whose_settings_moved_claims_nothing_more_and_leaves_its_job(tmp_path: Path) -> None:
+    db, queue = make_queue(tmp_path)
+    first = enqueue(queue, "first")
+    log: list[str] = []
+    waiter = make_waiter(tmp_path, queue, db, spawn := FakeSpawn(), log=log)
+    waiter.step()
+    second = enqueue(queue, "second", ticket_id="43")
+    waiter.settings_moved = lambda: True
+
+    assert waiter.serve(StopFlag(), poll=0) == 0
+
+    assert (state(db, first), state(db, second)) == ("running", "queued")
+    assert len(spawn.children) == 1 and spawn.children[0].returncode is None
+    assert any("settings files moved" in line for line in log)

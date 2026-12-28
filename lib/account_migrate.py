@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
-from lib import account_settings
+from lib import account_settings, config_home
+from lib.config_overlay import overlay_enabled, overlay_path, trial
 from lib.machines_yml import (
     DEFAULT_ACCOUNT_IDS,
     Account,
     MachinesConfig,
     default_account,
+    load_machines_yml,
 )
 from lib.schema import HARNESSES
 
@@ -57,3 +60,19 @@ def plan_migrate_defaults(config: MachinesConfig, text: str) -> MigrationPlan:
             new_text = edited
             added.append(account)
     return MigrationPlan(tuple(added), new_text)
+
+
+def write(plan: MigrationPlan, machines: Path) -> Path:
+    """Put `updated_text` in the overlay of `machines`, once the two load as
+    one valid file. The caller holds config_move.settings_lock."""
+    if not overlay_enabled():
+        raise ValueError(f"{config_home.DISABLE_ENV} is set, so nothing reads {overlay_path(machines).name}")
+    with trial(machines, plan.updated_text) as copy:
+        config, findings = load_machines_yml(copy)
+    if config is None:
+        error = next((f.message for f in findings if f.severity == "error"), "invalid")
+        raise ValueError(f"nothing written: with the new accounts, {error}")
+    local = overlay_path(machines)
+    mode = (local if local.is_file() else machines).stat().st_mode & 0o777
+    config_home.write_file(local, plan.updated_text.encode("utf-8"), mode)
+    return local

@@ -114,6 +114,7 @@ class CountingGh(FakeGh):
         self.files = [{"filename": "lib/a.py", "status": "modified"}]
         self.heads = {number: "a" * 40 for number in PRS}
         self.bases = {number: "c" * 40 for number in PRS}
+        self.counts = dict.fromkeys(PRS, 1)
         self.fail_files: set[str] = set()
         self.routes: Counter[str] = Counter()
 
@@ -129,6 +130,7 @@ class CountingGh(FakeGh):
             pull = {
                 "head": {"sha": self.heads[number]},
                 "base": {"ref": "main", "sha": self.bases[number]},
+                "changed_files": self.counts[number],
             }
             return GhResult(0, json.dumps(pull), "")
         return super().__call__(argv, timeout)
@@ -172,6 +174,7 @@ def test_a_base_branch_advance_reads_the_files_again() -> None:
     cycle(source, gh)
 
     gh.bases["15"] = "d" * 40
+    gh.counts["15"] = 2
     gh.files = [
         {"filename": "lib/a.py", "status": "modified"},
         {"filename": "src/held.py", "status": "modified"},

@@ -122,6 +122,7 @@ Never edit a comment after you post it: the dispatcher refuses an edited `orch:v
 ## Rules
 - Run GitHub as `env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh`.
 - Never read credentials, runner tokens, `.env`, `auth.json`, `.runner`, `.credentials*` or `FACTORY_WEBHOOK_*` values.
+- Before `gh` or `git push`, `export PATH=/srv/orch/factory/bin/guard:$PATH`; both then refuse text that reads as a secret.
 - Put all scratch files under `$TMPDIR` (removed when the job ends); write nothing else under /tmp.
 - Label each container or compose stack `factory.job=$ORCH_JOB_ID` and remove it in an EXIT trap.
 - Run JS tests with `--maxWorkers=2` and one typecheck at a time.
@@ -282,6 +283,7 @@ ORCH-HANDOFF: failed
 ## Rules
 - Run GitHub as `env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh`.
 - Never read credentials, runner tokens, `.env`, `auth.json`, `.runner`, `.credentials*` or `FACTORY_WEBHOOK_*` values.
+- Before `gh` or `git push`, `export PATH=/home/claude-bot/factory/bin/guard:$PATH`; both then refuse text that reads as a secret.
 - Label each container or compose stack `factory.job=$ORCH_JOB_ID` and remove it in an EXIT trap.
 - Run JS tests with `--maxWorkers=2` and one typecheck at a time.
 - Run targeted tests locally; leave full suites to CI. Run a required full suite only as `/home/claude-bot/factory/bin/suite-slot <command>` (if `busy`, run targeted tests and note it in your handoff).

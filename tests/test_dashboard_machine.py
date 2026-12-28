@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import dashboard, heal, health, settings_apply
+from lib import dashboard, heal, health, orch_settings, orch_yml, settings_apply
 from lib.dashboard import collect_snapshot, render_pages, render_static_assets
 from lib.dashboard_pages import machine, mc_shell
 from tests.pool_helpers import TARGET_MACHINES_YML
@@ -555,7 +555,7 @@ def test_every_machine_page_row_spans_the_full_grid(base: dict, case: str) -> No
     parser = _HudChildren()
     parser.feed(_no_script(render_pages(snapshot)["machine.html"]))
     css = render_static_assets(snapshot)["app.css"]
-    assert [tag for tag, _, _ in parser.children] == ["div", "section", "section", "details"]
+    assert [tag for tag, _, _ in parser.children] == ["div", "section", "section", "section", "details"]
     for tag, ident, classes in parser.children:
         assert _grid_column(css, tag, ident, classes) == "1/-1", (tag, ident, sorted(classes))
 
@@ -611,6 +611,9 @@ def _machine_harness(session: dict | None = None, reply: dict | list[dict] | Non
         "      if (!input) throw new Error('missing slot_max input: ' + arg.device);\n"
         "      input.value = String(arg.value);\n"
         "      fire(input, 'input');\n"
+        "    } else if (kind === 'type_orch') {\n"
+        "      const row = find(ids['mc-orch'], n => n.attrs['data-orch'] === arg.field);\n"
+        "      find(row, n => n.tagName === 'input').value = arg.value;\n"
         "    } else if (kind === 'choose') {\n"
         "      const card = find(ids['mc-devices'], n => n.tagName === 'article' && n.attrs['data-device'] === arg.device);\n"
         "      const pick = card && find(card, n => n.tagName === 'select' && n.attrs['data-field'] === 'component');\n"
@@ -630,15 +633,15 @@ def _machine_harness(session: dict | None = None, reply: dict | list[dict] | Non
         "      if (!node) throw new Error('missing button: ' + JSON.stringify(arg));\n"
         "      steps.push({clicked: arg, disabled: !!node.disabled, disabled_attr: node.hasAttribute('disabled')});\n"
         "      fire(node, 'click');\n"
-        "      await new Promise(resolve => realSetTimeout(resolve, 30));\n"
+        "      await new Promise(resolve => realSetTimeout(resolve, 0));\n"
         "    } else if (kind === 'settle_settings') {\n"
         "      heldSettings.splice(0).forEach(resolve => resolve());\n"
-        "      await new Promise(resolve => realSetTimeout(resolve, 30));\n"
+        "      await new Promise(resolve => realSetTimeout(resolve, 0));\n"
         "    } else if (kind === 'sign_out') {\n"
         "      const node = find(ids['mc-devices'], n => n.tagName === 'button' && n.textContent === 'Sign out');\n"
         "      if (!node) throw new Error('missing Sign out button');\n"
         "      fire(node, 'click');\n"
-        "      await new Promise(resolve => realSetTimeout(resolve, 30));\n"
+        "      await new Promise(resolve => realSetTimeout(resolve, 0));\n"
         "    } else if (kind === 'read') {\n"
         "      const slotVal = (dev) => {\n"
         "        const card = ids['mc-devices'] && find(ids['mc-devices'], n => n.tagName === 'article' && n.attrs['data-device'] === dev);\n"
@@ -800,6 +803,89 @@ def test_the_script_devices_panel_is_the_server_devices_panel(tmp_path: Path, ba
     out = _run_machine(tmp_path, snapshot, actions=[["poll", poll]])
     assert out["html"]["mc-fix"] == server_fix
     assert out["html"]["mc-devices"] == server_dev
+
+
+def _orch_snapshot(base: dict, tmp_path: Path, **row) -> dict:
+    orch = tmp_path / "orch.yml"
+    orch.write_text("poll_seconds: 30\njob_states:\n  stale_minutes: 45\n", encoding="utf-8")
+    snapshot = _rich_snapshot(base)
+    snapshot["orch_settings"] = orch_settings.view(orch, "")
+    snapshot["settings"]["results"] = [{
+        "id": "w" * 16, "device": None, "target": "orch", "field": "job_states.stale_minutes", "previous": 20,
+        "new": 45, "applied_at": "2026-11-17T10:05:00Z", "pending": [], "restarted": ["poller"], "version": None,
+        "error": None, **row}] if row else []
+    return snapshot
+
+
+def _orch_inner(html: str) -> str:
+    return re.search(r'<section class="panel" id="mc-orch"[^>]*>(.*?)</section>', html, flags=re.S)[1]
+
+
+ORCH_ROWS = {
+    "none": {},
+    "applied": {"result": "applied"},
+    "pending": {"result": "pending", "pending": ["poller"]},
+    "superseded": {"result": "superseded", "superseded_by": "x" * 16},
+    "refused": {"result": "refused", "error": "changed: the page showed 45, it is now 90"},
+    "failed": {"result": "failed", "error": "restart poller exited 1; restored orch.local.yml.bak-settings-1"},
+}
+
+
+@needs_node
+@pytest.mark.parametrize("case", [*ORCH_ROWS, "absent"])
+def test_the_script_factory_settings_are_the_servers(tmp_path: Path, base: dict, case: str) -> None:
+    snapshot = _orch_snapshot(base, tmp_path, **ORCH_ROWS.get(case, {}))
+    if case == "absent":
+        snapshot["orch_settings"] = None
+    server = _orch_inner(render_pages(snapshot)["machine.html"])
+    if case == "refused":
+        assert "the page showed 45, it is now 90" in server
+    if case == "none":
+        assert server.count('type="number"') == len(orch_yml.EDITABLE)
+        assert "not set, 90 is used" not in server or orch_yml.EDITABLE["job_timeout"].default == 90
+    poll = copy.deepcopy(snapshot)
+    poll["generated_at_epoch"] += 2
+    out = _run_machine(tmp_path, snapshot, actions=[["poll", poll]], ids=["mc-fix", "mc-devices", "mc-orch"])
+    assert out["html"]["mc-orch"] == server
+
+
+def _save_orch(tmp_path: Path, snapshot: dict, value: str, reply: dict, *then) -> tuple[list, str]:
+    field = "job_states.stale_minutes"
+    out = _run_machine(
+        tmp_path, snapshot, session=SIGNED_IN, reply=reply, ids=["mc-fix", "mc-devices", "mc-orch"],
+        actions=[["type_orch", {"field": field, "value": value}],
+                 ["click_in", {"panel": "mc-orch", "field": field}], *then])
+    row = re.search(rf'<div class="mc-m-kv" data-orch="{field}">.*?</div>', out["html"]["mc-orch"], flags=re.S)
+    return [step["body"] for step in out["steps"] if "post" in step], row[0]
+
+
+@needs_node
+def test_saving_a_factory_setting_is_pending_until_its_result_lands(tmp_path: Path, base: dict) -> None:
+    snapshot = _orch_snapshot(base, tmp_path)
+    accepted = {"status": 202, "body": {"id": "w" * 16}}
+    posts, row = _save_orch(tmp_path / "a", snapshot, "60", accepted)
+    assert posts == [{"target": "orch", "field": "job_states.stale_minutes", "expect": 45, "value": 60,
+                      "config": snapshot["orch_settings"]["config"]}]
+    assert machine.ORCH_QUEUED in row and "applied" not in row.lower()
+
+    later = _orch_snapshot(base, tmp_path, result="applied")
+    later["generated_at_epoch"] += 2
+    _, row = _save_orch(tmp_path / "b", snapshot, "60", accepted, ["poll", later])
+    assert machine.ORCH_QUEUED not in row and "Applied" in row
+
+
+@needs_node
+def test_a_conflict_shows_the_value_shown_and_the_value_now(tmp_path: Path, base: dict) -> None:
+    conflict = {"status": 409, "body": {"error": "changed", "now": 90}}
+    _, row = _save_orch(tmp_path / "a", _orch_snapshot(base, tmp_path), "60", conflict)
+    assert "Changed elsewhere: this page showed 45, it is now 90. Nothing was saved." in row
+
+
+@needs_node
+@pytest.mark.parametrize("value", ["0", "1441", "4.5", "", "x"])
+def test_a_factory_setting_out_of_range_is_not_posted(tmp_path: Path, base: dict, value: str) -> None:
+    posts, row = _save_orch(tmp_path / "a", _orch_snapshot(base, tmp_path), value, {"status": 202, "body": {}})
+    assert posts == [] and "Enter a whole number between 1 and 1440." in row
 
 
 @needs_node
@@ -1472,6 +1558,7 @@ def _applier_row(tmp_path: Path, **host: object) -> dict:
      " · waiter-codex-bot owned by another account (no self-heal pass names it)"
      " · restart waiter-claude-bot exited 1"),
 ])
+@pytest.mark.usefixtures("local_overlay")
 def test_a_mixed_all_waiters_restart_names_what_ran_and_why_the_rest_did_not(
     tmp_path: Path, base: dict, host: dict, tone: str, text: str,
 ) -> None:

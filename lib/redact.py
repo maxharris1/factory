@@ -6,8 +6,15 @@ import functools
 import re
 from collections.abc import Callable, Sequence
 
-_URL = re.compile(r"(?i)\b[a-z][a-z0-9+.\-]*://[^\s'\"<>]+")
-_USERINFO = re.compile(r"[^\s:/@'\"]+(:[^\s/@'\"]+@[A-Za-z0-9.\-]+)?")
+# Each pattern tries a run of its own characters once, from the run's start,
+# so its time grows with the text's length and not with its square. The part
+# to hide starts at the last group; a rule keeps what comes before it.
+_SCHEME_CHAR = r"[a-z0-9+.\-]"
+_URL = re.compile(
+    rf"(?i)(?<!{_SCHEME_CHAR})(?={_SCHEME_CHAR}*://[^\s'\"<>])"
+    rf"{_SCHEME_CHAR}*?\b([a-z]{_SCHEME_CHAR}*://[^\s'\"<>]+)"
+)
+_USERINFO = re.compile(r":*([^\s:/@'\"]+:[^\s/@'\"]+@[A-Za-z0-9.\-]+)|[^\s/@'\"]+")
 # The optional quote after a name catches JSON and repr keys ("token": ...).
 _AUTH_HEADER = re.compile(
     r"(?i)\b((?:proxy-)?authorization|x-api-key|api-key|cookie|set-cookie)"
@@ -26,14 +33,18 @@ _KNOWN_TOKEN = re.compile(
     r"|eyJ[A-Za-z0-9_\-]{8,}(?:\.[A-Za-z0-9_\-]+)*"
     r")"
 )
+_NAME_CHAR = r"[A-Za-z0-9_\-]"
+# A whole run of name characters that holds a secret word. After a letter
+# outside the run's alphabet the name starts at the run's first hyphen.
 SECRET_NAME = (
-    r"[A-Za-z0-9_\-]*"
+    rf"(?<!{_NAME_CHAR})(?:(?<!\w)|(?<=\w)[A-Za-z0-9_]*(?=-))"
+    rf"(?={_NAME_CHAR}*?"
     r"(?:token|secret|passw(?:or)?d|passphrase|pwd|api[_\-]?key|key|auth"
-    r"|credential|session|cookie|signature)"
-    r"[A-Za-z0-9_\-]*"
+    r"|credential|session|cookie|signature))"
+    rf"{_NAME_CHAR}+"
 )
 _SECRET_ASSIGNMENT = re.compile(
-    rf"(?i)\b({SECRET_NAME})"
+    rf"(?i)({SECRET_NAME})"
     r"([\"']?\s*[:=]\s*)"
     # A quoted string (escapes allowed, closing quote optional when cut short)
     # or a bare value.
@@ -72,6 +83,10 @@ def _whole(marker: str) -> Rule:
     return lambda match: (0, marker)
 
 
+def _last_group(marker: str) -> Rule:
+    return lambda match: (match.start(1) - match.start(), marker) if match[1] else None
+
+
 def _with_address_suffix(marker: str) -> Rule:
     return lambda match: (0, marker) if match[1] else None
 
@@ -107,11 +122,11 @@ def _opaque(match: re.Match[str]) -> tuple[int, str] | None:
 _RULES = (
     (_KEY_BLOCK, _whole(KEY_BLOCK_MARK)),
     (_KEY_ORPHAN_END, _whole(KEY_BLOCK_MARK)),
-    (_URL, _whole("[redacted-url]")),
+    (_URL, _last_group("[redacted-url]")),
     (_AUTH_HEADER, _auth_header),
     (_SCHEME_TOKEN, _scheme_token),
     (_KNOWN_TOKEN, _whole("[redacted-token]")),
-    (_USERINFO, _with_address_suffix("[redacted-credentials]")),
+    (_USERINFO, _last_group("[redacted-credentials]")),
     (_EMAIL, _with_address_suffix("[redacted-email]")),
     (_SECRET_ASSIGNMENT, _assignment),
     (_OPAQUE, _opaque),
@@ -243,15 +258,16 @@ def _widen(text: str, decoded: str, spans: list[tuple[int, int]]) -> set[int]:
         return set()
     _, _, removed = _apply_rules(decoded)
     hidden: set[int] = set()
+    hidden_to = 0
     run_start = previous = None
     for index in sorted(removed) + [None]:
         if index is not None and previous is not None and index == previous + 1:
             previous = index
             continue
         if run_start is not None and previous is not None:
-            start = spans[run_start][0]
-            end = _token_end(text, spans[previous][1])
-            hidden.update(range(start, end))
+            start = max(spans[run_start][0], hidden_to)
+            hidden_to = _token_end(text, max(spans[previous][1], hidden_to))
+            hidden.update(range(start, hidden_to))
         run_start = previous = index
     return hidden
 

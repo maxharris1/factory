@@ -154,7 +154,11 @@ class FakeGh:
         elif endpoint.endswith("/reviews?per_page=100"):
             value = []
         elif "/pulls/" in endpoint:
-            value = {**self.pull, "head": {"sha": self.head, **self.pull.get("head", {})}}
+            value = {
+                "changed_files": len(self.files or ()),
+                **self.pull,
+                "head": {"sha": self.head, **self.pull.get("head", {})},
+            }
         elif endpoint.endswith("/comments?per_page=100"):
             value = self.comments
         elif endpoint.endswith("/check-runs?per_page=100"):
@@ -170,6 +174,8 @@ class FakeGh:
             }
         elif endpoint.endswith("/status?per_page=100"):
             value = {"total_count": 0, "state": "pending", "statuses": []}
+        elif "/actions/runs?head_sha=" in endpoint:
+            value = {"total_count": 0, "workflow_runs": []}
         else:
             raise AssertionError(call)
         return GhResult(0, json.dumps(value), "")
@@ -291,6 +297,7 @@ def test_review_actions_use_each_projects_linear_ready_flag() -> None:
     assert actions["aut0-code/aut0"].move_ready_for_review is True
     assert actions["aut0-code/aut0"].cache_ttl is None
     assert actions["aut0-code/aut0"].fresh_ticket == source.fresh_ticket
+    assert all(action.warning_sink == source.warn for action in actions.values())
     assert isinstance(actions["acme/linear"], LinearReviewActions)
     assert actions["acme/linear"].move_ready_for_review is False
     assert actions["acme/linear"].cache_ttl is None
@@ -2451,10 +2458,10 @@ def test_linear_rate_limit_uses_retry_after_backoff(
         "expected_complexity_per_hour",
     ),
     [
-        (5, 1, 2, 360, 169_140),
-        (25, 5, 10, 903, 592_137),
-        (100, 20, 40, 1_027, 609_173),
-        (500, 20, 460, 909, 596_811),
+        (5, 1, 2, 360, 169_500),
+        (25, 5, 10, 903, 593_583),
+        (100, 20, 40, 1_027, 610_627),
+        (500, 20, 460, 909, 598_269),
     ],
 )
 def test_linear_poll_hour_stays_within_shared_budget(

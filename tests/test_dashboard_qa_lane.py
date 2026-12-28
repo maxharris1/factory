@@ -64,7 +64,8 @@ def _lane(tmp_path: Path, actions: list, session: dict = QA_SESSION, detail: dic
     records = json.loads(tickets_json(snapshot))
     records["tickets"][RUNNING]["qa"] = [QA_RUN]
     reads = detail if isinstance(detail, list) else [detail]
-    api = {"/api/session": session, DETAIL: [d if "status" in d else {"status": 200, "body": d} for d in reads]}
+    api = {"/api/session": session, "/api/signout": {"status": 200, "body": {}},
+           DETAIL: [d if "status" in d else {"status": 200, "body": d} for d in reads]}
     if other:
         run_id = other["run_id"]
         records["tickets"][RUNNING]["qa"].append({**QA_RUN, "run": [run_id[:16], run_id[16:]]})
@@ -222,7 +223,7 @@ def test_late_detail_and_frames_cannot_replace_another_run(tmp_path: Path, sessi
 
 @needs_node
 def test_unreadable_replay_does_not_guess_the_current_scenario(tmp_path: Path) -> None:
-    waiting, failed = _lane(tmp_path, [LOOK, ["streamfail", None], LOOK], detail=LIVE_LANE)
+    waiting, failed = _lane(tmp_path, [LOOK, ["streamfail", None], ["settle", None], LOOK], detail=LIVE_LANE)
     for lane in (waiting, failed):
         assert "No scenario observed yet" in lane["view"]
         assert "starting" not in lane["view"].lower() and "scenario 1 of" not in lane["view"]
@@ -500,3 +501,11 @@ def test_report_delivery_is_neutral_and_only_the_run_verdict_can_signal_success(
         assert f"QA {verdict}" in facts and f"chip {tone}" in facts
     if verdict != "PASS":
         assert "chip ok" not in facts
+
+
+@needs_node
+def test_a_stream_closed_by_a_sign_out_elsewhere_asks_for_a_sign_in(tmp_path: Path) -> None:
+    session = [QA_SESSION, {"status": 200, "body": {"signed_in": False, "qa_detail": True}}]
+    (closed,) = _lane(tmp_path, [["message", {"kind": "assistant", "seq": 1, "text": "Checking Next."}],
+                                 ["streamfail", None], ["settle", None], LOOK], session=session, detail=LIVE_LANE)
+    assert "Sign in to watch this lane." in closed["view"] and "Playback problem" not in closed["view"]

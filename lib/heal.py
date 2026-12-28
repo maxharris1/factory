@@ -11,7 +11,8 @@ service script with a fixed argv:
 * waiter: deploy/waiter-service.sh <bot> restart;
 * Linear listener and tunnel: deploy/linear-webhook-service.sh restart;
 * sign-in broker: deploy/signin-broker-service.sh restart;
-* QA worker: deploy/qa-worker-service.sh restart.
+* QA worker: deploy/qa-worker-service.sh restart;
+* cloud dev worker: deploy/cloud-dev-worker-service.sh restart --unless-held.
 
 Self-heal never sends a signal itself. The waiter service stops only its
 supervisor and that bot's `orch wait --autostart`, and each job's
@@ -24,10 +25,12 @@ Per component (its health label), in order:
 1. Only a component on this device that the registry expects and whose
    service this account owns (an autostart flag in ~/.config/factory:
    poller-autostart, waiter-autostart-<bot>, linear-webhook-autostart,
-   signin-broker-autostart, qa-worker-autostart) is
+   signin-broker-autostart, qa-worker-autostart,
+   cloud-dev-worker-autostart) is
    considered, so one account never acts on another user's services.
 2. A component held stopped (its *.stopped marker) is skipped: self-heal
-   never overrides an operator's stop.
+   never overrides an operator's stop. The cloud dev worker's script checks
+   again under its service lock, so a stop made during the pass also holds.
 2a. A tunnel down because another owner holds its port on the tunnel host
    (health's "port held by another owner", issue #427) is not restarted:
    a restart cannot win the port. It escalates once when it enters that
@@ -41,8 +44,10 @@ Per component (its health label), in order:
    old code or new, admits a sign-in meanwhile), and the QA worker while
    its heartbeat is `active` or orch.db has a running `qa` job or a
    launching or running QA lane (rechecked as it restarts);
-   the poller (at its cycle boundary) and a waiter (outside a claim) stop
-   at a safe point themselves.
+   the poller (at its cycle boundary), a waiter (outside a claim) and the
+   cloud dev worker (between ticks) stop at a safe point themselves. The
+   cloud dev worker does not wait for its remote runs: they persist in
+   orch.db and the replacement worker adopts them.
 5. Backoff: a successful stale-code restart is a version update. It does
    not use the budget when the component was seen running the commit of
    its previous update; otherwise it counts. Down restarts, failed restart
@@ -120,8 +125,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import NamedTuple, TextIO
 
-from lib import account_doctor, health
-from lib.grok_delivery import GrokDeliveryError, WebhookResult, authorization, send_webhook
+from lib import account_doctor, config_home, health
+from lib.grok_delivery import OK_STATUSES, GrokDeliveryError, WebhookResult, authorization, send_webhook
 from lib.linear_webhook import REQUEST_DEADLINE_SECONDS
 from lib.machines_yml import orch_host
 from lib.queue import QA_RECIPIENT
@@ -134,6 +139,7 @@ SETTLE_SECONDS = 60
 FLAP_CHANGES = 3
 COMMAND_TIMEOUT = 900
 POLLER_STOP_WAIT = "300"
+CLOUD_DEV_STOP_WAIT = "300"
 LOG_NAME = "self-heal.log"
 STATE_NAME = "self-heal.state.json"
 
@@ -141,7 +147,15 @@ POLLER_SERVICE = "poller"
 LISTENER_SERVICE = "linear-webhook"
 SIGNIN_BROKER_SERVICE = "signin-broker"
 QA_WORKER_SERVICE = "qa-worker"
-HOST_SERVICES = (POLLER_SERVICE, LISTENER_SERVICE, SIGNIN_BROKER_SERVICE, QA_WORKER_SERVICE)
+CLOUD_DEV_WORKER_SERVICE = "cloud-dev-worker"
+HOST_SERVICES = (POLLER_SERVICE, LISTENER_SERVICE, SIGNIN_BROKER_SERVICE, QA_WORKER_SERVICE,
+                 CLOUD_DEV_WORKER_SERVICE)
+STOP_WAITS: Mapping[str, Mapping[str, str]] = {
+    POLLER_SERVICE: {"ORCH_POLL_STOP_WAIT": POLLER_STOP_WAIT},
+    CLOUD_DEV_WORKER_SERVICE: {"ORCH_CLOUD_DEV_WORKER_STOP_WAIT": CLOUD_DEV_STOP_WAIT},
+}
+# What `cloud-dev-worker-service.sh restart --unless-held` exits with when held.
+HELD_EXIT = 3
 
 RESTART = "restart"
 SKIP = "skip"
@@ -253,14 +267,26 @@ def service_of(component: str, bot: str) -> str | None:
         health.TUNNEL: LISTENER_SERVICE,
         health.SIGNIN_BROKER: SIGNIN_BROKER_SERVICE,
         health.QA_WORKER: QA_WORKER_SERVICE,
+        health.CLOUD_DEV_WORKER: CLOUD_DEV_WORKER_SERVICE,
     }.get(component)
 
 
 def service_argv(service: str, deploy: Path) -> list[str]:
+    if service == CLOUD_DEV_WORKER_SERVICE:
+        return [str(deploy / "cloud-dev-worker-service.sh"), "restart", "--unless-held"]
     if service in HOST_SERVICES:
         return [str(deploy / f"{service}-service.sh"), "restart"]
     bot = service.split(":", 1)[1]
     return [str(deploy / "waiter-service.sh"), bot, "restart"]
+
+
+def found_held(service: str, code: int) -> bool:
+    """The script left the service as it was: an operator holds it stopped."""
+    return service == CLOUD_DEV_WORKER_SERVICE and code == HELD_EXIT
+
+
+def service_env(service: str, environ: Mapping[str, str]) -> dict[str, str]:
+    return {**environ, **STOP_WAITS.get(service, {})}
 
 
 def service_log(service: str, state_dir: Path) -> Path:
@@ -703,7 +729,7 @@ def escalate(
         return f"escalation failed: {exc.detail}"
     except Exception as exc:
         return f"escalation failed: {type(exc).__name__}"
-    return "escalated" if result.status == 200 else f"escalation failed: HTTP-{result.status}"
+    return "escalated" if result.status in OK_STATUSES else f"escalation failed: HTTP-{result.status}"
 
 
 def heal(
@@ -773,9 +799,7 @@ def heal(
             note(actions[index], key)
             continue
         if action.service not in done:
-            env = dict(child_env)
-            if action.service == POLLER_SERVICE:
-                env["ORCH_POLL_STOP_WAIT"] = POLLER_STOP_WAIT
+            env = service_env(action.service, child_env)
             fenced = action.service == SIGNIN_BROKER_SERVICE and action.state != health.DOWN
             with (signin_fence(facts.db, facts.machines, now + clock() - begun) if fenced
                   else nullcontext(True)) as admitted:
@@ -786,6 +810,10 @@ def heal(
                 started = clock()
                 code = run(service_argv(action.service, deploy), env,
                            service_log(action.service, state_dir))
+            if found_held(action.service, code):
+                actions[index] = replace(action, kind=SKIP, reason=HELD_STOPPED)
+                note(actions[index], key)
+                continue
             done[action.service] = code
             log(f"restart {action.label} ({action.reason}) exit={code} "
                 f"{clock() - started:.1f}s")
@@ -927,8 +955,8 @@ def _read_row(db: Path | None, sql: str, args: Sequence = ()) -> tuple | None:
 def _webhook(orch_path: Path | None) -> Webhook:
     from lib.orch_yml import load_orch_yml
 
-    path = orch_path if orch_path is not None else ROOT / "orch.yml"
-    if not path.is_file():
+    path = config_home.orch_yml(orch_path, root=ROOT)
+    if not config_home.present(path):
         return Webhook()
     config, _ = load_orch_yml(path, allow_placeholders=True)
     if config is None:

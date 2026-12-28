@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import gc
 import re
 import sys
 import tokenize
@@ -443,6 +444,22 @@ def _python_source(path: Path) -> str | None:
         return None
 
 
+def _import_nodes(tree: ast.AST) -> list[ast.Import | ast.ImportFrom]:
+    """Every import in the tree. Imports are statements, so expressions are never visited."""
+    found: list[ast.Import | ast.ImportFrom] = []
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            found.append(node)
+            continue
+        for field in ("body", "orelse", "handlers", "finalbody", "cases"):
+            children = getattr(node, field, None)
+            if isinstance(children, list):
+                stack.extend(children)
+    return found
+
+
 class _RepoCache:
     """Shared per-run source and AST cache across invariant checks."""
 
@@ -451,6 +468,7 @@ class _RepoCache:
         self._files: dict[tuple[str, ...], list[tuple[str, Path]]] = {}
         self._sources: dict[Path, str | None] = {}
         self._trees: dict[Path, ast.AST | None] = {}
+        self._imports: dict[Path, list[ast.Import | ast.ImportFrom]] = {}
 
     def files(self, *folders: str) -> list[tuple[str, Path]]:
         if folders not in self._files:
@@ -474,6 +492,12 @@ class _RepoCache:
             src = self.source(path)
             self._trees[path] = None if src is None else _parse_python(rel or str(path), src)
         return self._trees[path]
+
+    def imports(self, path: Path, rel: str | None = None) -> list[ast.Import | ast.ImportFrom]:
+        if path not in self._imports:
+            tree = self.tree(path, rel)
+            self._imports[path] = [] if tree is None else _import_nodes(tree)
+        return self._imports[path]
 
 
 def _trust_prompt_defs(path: Path, rel: str, *, cache: _RepoCache | None = None) -> list[tuple[str, int, str, bool]]:
@@ -533,7 +557,7 @@ def check_trust_prompt_detector(root: Path = ROOT, *, cache: _RepoCache | None =
 NODE_HARNESS_OWNER = "tests/dashboard_test_support.py"
 _NODE_HARNESS_MARKERS = ("class Node {", "nothing to click")
 _NODE_HARNESS_FUNCS = frozenset({"run_harness", "_run_page"})
-_NODE_HARNESS_HINTS = ("nothing to click", "run_harness", "_run_page")
+_NODE_HARNESS_DEF = re.compile(r"\bdef\s+(?:run_harness|_run_page)\b")
 
 
 def check_dashboard_node_harness(root: Path = ROOT, *, cache: _RepoCache | None = None) -> list[str]:
@@ -543,7 +567,10 @@ def check_dashboard_node_harness(root: Path = ROOT, *, cache: _RepoCache | None 
         if rel == NODE_HARNESS_OWNER:
             continue
         source = cache.source(path) if cache is not None else _python_source(path)
-        if source is None or not any(hint in source for hint in _NODE_HARNESS_HINTS):
+        if source is None or not (
+            "nothing to click" in source
+            or (any(name in source for name in _NODE_HARNESS_FUNCS) and _NODE_HARNESS_DEF.search(source))
+        ):
             continue
         tree = cache.tree(path, rel) if cache is not None else _parse_python(rel, source)
         if tree is None:
@@ -590,21 +617,23 @@ def _from_module(rel: str, mod: str, node: ast.ImportFrom) -> str | None:
     return ".".join(part for part in keep if part) or None
 
 
-def _read_names(tree: ast.AST) -> set[str]:
-    names: set[str] = set()
+def _unread_names(tree: ast.AST, names: set[str]) -> set[str]:
+    unread = set(names)
     for node in ast.walk(tree):
+        if not unread:
+            break
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            names.add(node.id)
+            unread.discard(node.id)
         elif isinstance(node, ast.arg):
-            names.add(node.arg)
-    return names
+            unread.discard(node.arg)
+    return unread
 
 
 def _mentions_module(text: str, mod: str) -> bool:
     if mod in text:
         return True
     parent, _, name = mod.rpartition(".")
-    if not parent or f"from {parent} import" not in text:
+    if not parent or name not in text or not (f"from {parent} import" in text or "from ." in text):
         return False
     return re.search(rf"\b{re.escape(name)}\b", text) is not None
 
@@ -923,26 +952,47 @@ def check_moved_helper_imports(root: Path = ROOT, *, cache: _RepoCache | None = 
             return cache.tree(paths[rel], rel)
         return _parse_python(rel, source)
 
-    parsed: dict[str, ast.AST] = {}
-    exporters: set[str] = set()
+    # First find the names nothing in the importing file reads. There are only ever a few, so the
+    # search for an outside reader below is limited to files that could hold one.
+    unread: list[tuple[str, str, int, str, str, str]] = []
     for rel, source in texts.items():
-        if not any(owner in source for owner in HELPER_OWNERS):
+        if rel == _FACADE or not any(owner in source for owner in HELPER_OWNERS):
             continue
         tree = _get_tree(rel, source)
         if tree is None:
             continue
-        parsed[rel] = tree
         mod = _module_name(rel)
-        for node in tree.body:
-            if isinstance(node, ast.ImportFrom) and _from_module(rel, mod, node) in HELPER_OWNERS:
-                exporters.add(mod)
-                break
+        owner_imports = [
+            (owner, node)
+            for node in tree.body
+            if isinstance(node, ast.ImportFrom) and (owner := _from_module(rel, mod, node)) in HELPER_OWNERS
+        ]
+        if not owner_imports:
+            continue
+        bindings = [
+            (node.lineno, alias.asname or alias.name, owner, alias.name)
+            for owner, node in owner_imports for alias in node.names if alias.name != "*"
+        ]
+        unread_here = _unread_names(tree, {bound for _, bound, _, _ in bindings})
+        unread.extend(
+            (rel, mod, lineno, bound, owner, name)
+            for lineno, bound, owner, name in bindings if bound in unread_here
+        )
+    if not unread:
+        return []
+
+    parsed: dict[str, ast.AST] = {}
+    read_hints = ("import *", "import*", *sorted({item[3] for item in unread}))
+    for rel, source in texts.items():
+        if any(hint in source for hint in read_hints) and (tree := _get_tree(rel, source)) is not None:
+            parsed[rel] = tree
 
     returners: dict[tuple[str, str], str] = {}
-    reached = set(exporters)
+    reached = {item[1] for item in unread}
+    pending = set(reached)
     while True:
         for rel, source in texts.items():
-            if rel in parsed or not any(_mentions_module(source, mod) for mod in reached):
+            if rel in parsed or not any(_mentions_module(source, mod) for mod in pending):
                 continue
             tree = _get_tree(rel, source)
             if tree is not None:
@@ -951,7 +1001,8 @@ def check_moved_helper_imports(root: Path = ROOT, *, cache: _RepoCache | None = 
         if found.keys() <= returners.keys():
             break
         returners.update(found)
-        reached.update(mod for mod, _ in found)
+        pending = {mod for mod, _ in found} - reached
+        reached |= pending
 
     imported_from: dict[tuple[str, str], list[str]] = {}
     star_imports: set[str] = set()
@@ -971,38 +1022,12 @@ def check_moved_helper_imports(root: Path = ROOT, *, cache: _RepoCache | None = 
         for module, attr in _attribute_reads(rel, tree, returners):
             imported_from.setdefault((module, attr), []).append(rel)
 
-    errors: list[str] = []
-    for rel, tree in parsed.items():
-        if rel == _FACADE:
-            continue
-        mod = _module_name(rel)
-        if mod in star_imports:
-            continue
-        owner_imports = [
-            node
-            for node in tree.body
-            if isinstance(node, ast.ImportFrom) and _from_module(rel, mod, node) in HELPER_OWNERS
-        ]
-        if not owner_imports:
-            continue
-        read = _read_names(tree)
-        for node in owner_imports:
-            source = _from_module(rel, mod, node)
-            assert source is not None
-            for alias in node.names:
-                if alias.name == "*":
-                    continue
-                bound = alias.asname or alias.name
-                if bound in read:
-                    continue
-                readers = [other for other in imported_from.get((mod, bound), ()) if other != rel]
-                if readers:
-                    continue
-                errors.append(
-                    f"{rel}:{node.lineno}: unused import `{bound}` from `{source}`; "
-                    f"delete it and import `{alias.name}` from `{source}` where it is read"
-                )
-    return errors
+    return [
+        f"{rel}:{lineno}: unused import `{bound}` from `{owner}`; "
+        f"delete it and import `{name}` from `{owner}` where it is read"
+        for rel, mod, lineno, bound, owner, name in unread
+        if mod not in star_imports and not any(other != rel for other in imported_from.get((mod, bound), ()))
+    ]
 
 
 def check_commonmark_fence_regexes(root: Path = ROOT, *, cache: _RepoCache | None = None) -> list[str]:
@@ -1280,10 +1305,7 @@ def check_dependency_manifest(root: Path = ROOT, *, cache: _RepoCache | None = N
     declared = _declared_requirements(root)
     first_importer: dict[str, str] = {}
     for rel, path in [*repo_cache.files("lib"), *_bin_python_scripts(root)]:
-        tree = repo_cache.tree(path, rel)
-        if tree is None:
-            continue
-        for node in ast.walk(tree):
+        for node in repo_cache.imports(path, rel):
             if isinstance(node, ast.Import):
                 tops = [alias.name.split(".")[0] for alias in node.names]
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
@@ -1305,9 +1327,9 @@ def check_dependency_manifest(root: Path = ROOT, *, cache: _RepoCache | None = N
 PRIVATE_IMPORT_BASELINE = 919
 
 
-def _count_private_lib_imports(tree: ast.AST, rel: str, mod: str) -> int:
+def _count_private_lib_imports(imports: list[ast.Import | ast.ImportFrom], rel: str, mod: str) -> int:
     count = 0
-    for node in ast.walk(tree):
+    for node in imports:
         if not isinstance(node, ast.ImportFrom):
             continue
         base = _from_module(rel, mod, node)
@@ -1331,7 +1353,10 @@ def check_gate_line_visibility(root: Path = ROOT, *, cache: _RepoCache | None = 
     )
     owner_found = False
     for rel, path in lib_files:
-        tree = cache.tree(path, rel) if cache is not None else _parse_python(rel, path.read_text(encoding="utf-8"))
+        source = cache.source(path) if cache is not None else _python_source(path)
+        if source is None or not (rel == GATE_VISIBILITY_OWNER or all(marker in source for marker in _GATE_HIDE_MARKERS)):
+            continue
+        tree = cache.tree(path, rel) if cache is not None else _parse_python(rel, source)
         if tree is None:
             continue
         for node in ast.walk(tree):
@@ -1382,14 +1407,14 @@ def check_knowledge_scope_sql(root: Path = ROOT, *, cache: _RepoCache | None = N
     owner_found = False
     seen: set[tuple[str, int]] = set()
     for rel, path in lib_files:
-        tree = cache.tree(path, rel) if cache is not None else _parse_python(rel, path.read_text(encoding="utf-8"))
+        source = cache.source(path) if cache is not None else _python_source(path)
+        if source is None or "scope_kind" not in source.lower():
+            continue
+        tree = cache.tree(path, rel) if cache is not None else _parse_python(rel, source)
         if tree is None:
             continue
-        parents: dict[ast.AST, ast.AST] = {}
-        for parent in ast.walk(tree):
-            for child in ast.iter_child_nodes(parent):
-                parents[child] = parent
-        for node in ast.walk(tree):
+        nodes, parents = _nodes_and_parents(tree)
+        for node in nodes:
             if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
                 continue
             if not _SCOPE_SQL_PREDICATE.search(node.value):
@@ -1418,6 +1443,8 @@ _PORT_HELPER_NAMES = frozenset({
     "free_port", "_free_port", "closed_port", "_closed_port_url",
     "_closed_loopback_port", "_closed_local_base_url",
 })
+# Every finding needs one of these names in the file, so a file without them is not parsed.
+_PORT_SOURCE_NAMES = (*sorted(_PORT_HELPER_NAMES), "getsockname", "port_of")
 _RESERVED_PORT_FIX = (
     "hold the socket with tests.loopback.reserved_port() until the listener owns the port"
 )
@@ -1428,12 +1455,15 @@ _PORT = "port"
 _SOCKET_ADDRESSES = ((None, _PORT), (None, _PORT, None, None))
 
 
-def _parent_map(tree: ast.AST) -> dict[ast.AST, ast.AST]:
+def _nodes_and_parents(tree: ast.AST) -> tuple[list[ast.AST], dict[ast.AST, ast.AST]]:
+    """Every node in `ast.walk` order, and the parent of each, from one pass."""
+    nodes = [tree]
     parents: dict[ast.AST, ast.AST] = {}
-    for parent in ast.walk(tree):
+    for parent in nodes:
         for child in ast.iter_child_nodes(parent):
             parents[child] = parent
-    return parents
+            nodes.append(child)
+    return nodes, parents
 
 
 def _enclosing_scope(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> ast.AST:
@@ -1787,17 +1817,19 @@ def check_held_loopback_ports(root: Path = ROOT, *, cache: _RepoCache | None = N
     for rel, path in files:
         if rel == "tests/loopback.py":
             continue
+        source = repo_cache.source(path)
+        if source is None or not any(name in source for name in _PORT_SOURCE_NAMES):
+            continue
         tree = repo_cache.tree(path, rel)
         if tree is None:
             continue
-        nodes = list(ast.walk(tree))
+        nodes, parents = _nodes_and_parents(tree)
         imported = {
             alias.asname: alias.name
             for node in nodes if isinstance(node, ast.ImportFrom)
             for alias in node.names if alias.asname
         }
         reads_port = any(_call_name(node, imported) in {"getsockname", "port_of"} for node in nodes)
-        parents = _parent_map(tree) if reads_port else {}
         for node in nodes:
             if isinstance(node, ast.FunctionDef) and node.name in _PORT_HELPER_NAMES:
                 errors.append(f"{rel}:{node.lineno}: `{node.name}` releases a loopback port; {_RESERVED_PORT_FIX}")
@@ -1811,8 +1843,11 @@ def check_held_loopback_ports(root: Path = ROOT, *, cache: _RepoCache | None = N
                 name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
                 if name in _PORT_HELPER_NAMES:
                     errors.append(f"{rel}:{node.lineno}: `{name}()` releases a loopback port; {_RESERVED_PORT_FIX}")
-                scope = _LoopbackScope(_enclosing_scope(node, parents), parents, imported)
-                if reads_port and scope.close_releases_port(node):
+                if (
+                    reads_port
+                    and _method_owner(node, "close", "__exit__") is not None
+                    and _LoopbackScope(_enclosing_scope(node, parents), parents, imported).close_releases_port(node)
+                ):
                     errors.append(
                         f"{rel}:{node.lineno}: `{ast.unparse(func)}()` releases a loopback port "
                         f"before it is reused; {_RESERVED_PORT_FIX}"
@@ -1832,11 +1867,8 @@ def check_private_import_ratchet(
     repo_cache = cache if cache is not None else _RepoCache(root)
     count = 0
     for rel, path in [*repo_cache.files("lib"), *_bin_python_scripts(root)]:
-        tree = repo_cache.tree(path, rel)
-        if tree is None:
-            continue
         mod = _module_name(rel) if rel.endswith(".py") else rel.replace("/", ".")
-        count += _count_private_lib_imports(tree, rel, mod)
+        count += _count_private_lib_imports(repo_cache.imports(path, rel), rel, mod)
     if count > baseline:
         return [
             f"lib/ and bin/ import {count} private names across lib modules, above baseline {baseline}; "
@@ -1875,6 +1907,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--check-prose", action="store_true", help="Also enforce root prose ceilings and bot parity.")
     args = parser.parse_args(argv)
+    # Syntax trees hold no cycles, and collections over millions of live nodes free nothing.
+    gc.disable()
     errors = run_all(args.root, check_prose=args.check_prose)
     if errors:
         for err in errors:

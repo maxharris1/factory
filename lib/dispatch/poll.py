@@ -11,13 +11,16 @@ from itertools import islice
 from typing import TYPE_CHECKING
 
 from lib import (
+    attention,
     change_classifier,
+    ownership,
     policy_tree,
     project_rules,
     queue as queue_module,
     security_scan,
     verify_upkeep,
     wait_brief,
+    watchdog,
 )
 from lib.dispatch import bookkeeping, ci_board
 from lib.dispatch.bookkeeping import LockLedger, bookkeeping_write
@@ -28,6 +31,7 @@ from lib.dispatch.constants import (
     OFF_LOOP_VERIFY_READS,
     POLL_ERROR_RETENTION_SECONDS,
     POLL_ERROR_STREAK,
+    PR_DIFF_RETRY_SECONDS,
     SHIP_ERROR_LIMIT,
     _UNVERIFIED_HANDOFF,
 )
@@ -65,7 +69,7 @@ from lib.followups import (
 )
 from lib.handoff import HandoffError, parse_comment
 from lib.orch_yml import DEFAULT_JOB_TIMEOUT_MINUTES, POLL_SECONDS, OrchConfig, Project, resolve_job_timeout
-from lib.queue import Job, _job
+from lib.queue import Job, _job, held_repos, hold_repos
 from lib.wait import is_locked
 
 if TYPE_CHECKING:
@@ -90,6 +94,10 @@ class PollMixin:
             self.record_poll_exception(name, "-", exc)
 
     def poll_once(self, source: PollSource) -> None:
+        with self.queue.reuse_connections():
+            self._poll_once(source)
+
+    def _poll_once(self, source: PollSource) -> None:
         begin = getattr(source, "begin_cycle", None)
         end = getattr(source, "end_cycle", None)
         if hasattr(source, "cycle_clock"):
@@ -100,6 +108,10 @@ class PollMixin:
         self._send_attention(self.lock_ledger)
         tracked: tuple[TrackedTicket, ...] = ()
         read_from = self.queue.now()
+        with self._phase("version-holds"):
+            self._hold_old_versions(source)
+        with self._phase("ownership"):
+            self.ownership.sync(source)
         with self._phase("linear-states"):
             self.linear_states.read(source)
             self.linear_states.apply_moves()
@@ -144,6 +156,8 @@ class PollMixin:
             self._settle_reads(refs, tracked, read_at)
         with self._phase("process"):
             self._process_tickets(tracked)
+            blocked = self._blocked()
+            tracked = tuple(ticket for ticket in tracked if not blocked(ticket.repo, ticket.ticket_id))
         with self._phase("linear-moves"):
             self.linear_states.apply_moves(only=self._polled)
         with self._phase("merge-queue"):
@@ -206,6 +220,31 @@ class PollMixin:
         if self._cycle_failures:
             raise PollCycleFailed(failed)
 
+    def _hold_old_versions(self, source: PollSource) -> None:
+        """Before any work: hold each repo whose factory.md needs a newer Factory than
+        this one, and raise its one attention item. No ticket of a held repo is read,
+        so nothing starts, ships or posts there. Its running jobs finish."""
+        read = getattr(source, "version_faults", None)
+        if read is None:
+            return
+        faults: dict[str, str | None] = read()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            hold_repos(connection, faults, {*self.wake_routes, *faults})
+            attention.sync(connection, (attention.FACTORY_UPDATE_NEEDED,), faults, {
+                (repo, "factory.md", attention.FACTORY_UPDATE_NEEDED): fault
+                for repo, fault in faults.items() if fault is not None
+            }, self.queue.now())
+            connection.commit()
+
+    def _blocked(self) -> ownership.Blocked:
+        with self._connect() as connection:
+            return ownership.Blocked(connection)
+
+    def _held_repos(self) -> frozenset[str]:
+        with self._connect() as connection:
+            return held_repos(connection)
+
     def _flush_pass(self) -> None:
         if not self._send_attention(None):
             self.lock_ledger.missed("attention")
@@ -226,6 +265,15 @@ class PollMixin:
         whose read does not have both yet is left to the next full cycle, and so
         is one whose read fails.
         """
+        with self.queue.reuse_connections():
+            self._poll_nudged(source, keys, finished)
+
+    def _poll_nudged(
+        self,
+        source: PollSource,
+        keys: Collection[tuple[str, str]],
+        finished: Collection[tuple[str, str]],
+    ) -> None:
         self._reset_cycle_state(source)
         tracked: list[TrackedTicket] = []
         with self._phase("tracked-read"):
@@ -296,12 +344,14 @@ class PollMixin:
         self._ci_step_failures = set()
         self._base_checks = {}
         self._base_checks_errors = {}
+        self._pr_diffs = {}
         self.holds.clear_moved_heads()
         self._read_started = None
         self._merged_repos = set()
         self.merged_this_poll = set()
         self._routing_deferred = False
         self._fresh_reader = getattr(source, "fresh_ticket", None)
+        self._stop_reader = getattr(source, "reread_stops", None)
         self._cycle_failures: list[str] = []
         self.lock_ledger.reset()
         if self.feeder is not None:
@@ -328,6 +378,7 @@ class PollMixin:
                     self._record_poll_error(ticket, exc)
                 else:
                     self._clear_poll_error_streak(ticket)
+                watchdog.beat()
         finally:
             self._ticket_pass = False
         for key, ticket in self._deferred_ships.items():
@@ -335,12 +386,16 @@ class PollMixin:
                 self.process(self._polled.get(key, ticket))
             except Exception as exc:
                 self._record_poll_error(ticket, exc)
+            watchdog.beat()
 
     def _request_upkeep(self, source: PollSource, reads: tuple[project_rules.FactoryRead, ...]) -> None:
         read_surface = getattr(source, "upkeep_surface", None)
+        held, blocked = self._held_repos(), self._blocked()
         for event in verify_upkeep.pending_events(self.queue) if read_surface is not None else ():
             project = self.wake_routes.get(event.repo)
-            if project is None or not project.factory_ref:
+            if project is None or not project.factory_ref or event.repo.lower() in held or (
+                blocked(event.repo, str(event.pr_number))
+            ):
                 continue
             try:
                 if not verify_upkeep.already_requested(self.queue, event):
@@ -358,6 +413,8 @@ class PollMixin:
         for read in reads if read_scope is not None else ():
             project = self.wake_routes.get(read.repo.lower())
             if project is None or not project.factory_ref or read.config is None:
+                continue
+            if read.repo.lower() in held or blocked(read.repo, "weekly"):
                 continue
             if read.config.qa is None or read.config.qa.verify is None:
                 continue
@@ -472,6 +529,7 @@ class PollMixin:
                 self._log_job_event(job, event, detail)
 
     def _unpolled_handoff_refs(self, read_from: float) -> tuple[TicketRef, ...]:
+        held, blocked = self._held_repos(), self._blocked()
         with self._connect() as connection:
             rows = connection.execute(
                 f"""
@@ -498,6 +556,8 @@ class PollMixin:
             )
             for row in rows
             if (str(row["repo"]), str(row["ticket_id"])) not in self._polled
+            and str(row["repo"]).lower() not in held
+            and not blocked.unread(str(row["repo"]), str(row["ticket_id"]))
         )
         return tuple(islice(refs, OFF_LOOP_VERIFY_READS))
 
@@ -527,7 +587,13 @@ class PollMixin:
         try:
             cycle = reads()
             with self._connect() as connection:
-                project_rules.record_reads(connection, cycle, self.queue.now())
+                project_rules.record_reads(connection, cycle, self.queue.now(), self.holds.hold_approvers)
+                read = {item.repo.lower(): item.config for item in cycle if item.config is not None}
+                attention.sync(connection, (attention.GATE_CONFIG_INVALID,), read, {
+                    (repo, "factory.md", attention.GATE_CONFIG_INVALID):
+                        f"{'; '.join(config.gate_faults)}; nothing ships until it is fixed"
+                    for repo, config in read.items() if config.gate_faults
+                }, self.queue.now())
         except Exception as exc:
             self.record_poll_error("factory", "-", type(exc).__name__)
             return ()
@@ -565,8 +631,12 @@ class PollMixin:
     def _followup_writer_for(
         self, reader: FollowupReadClient
     ) -> Callable[[str], FollowupWriteClient | None]:
+        held, blocked = self._held_repos(), self._blocked()
+
         def resolve(repo: str) -> FollowupWriteClient | None:
             key = repo.lower()
+            if key in held or (blocked.fault is not None and key in blocked.repos):
+                return None
             if self.wake_routes and key not in self.wake_routes:
                 return None
             if self.followup_writer is not None:
@@ -616,41 +686,89 @@ class PollMixin:
             "wait_briefs", "wait-briefs", lambda connection: wait_brief.enqueue(connection, tickets.values(), now)
         )
 
-    def _queue_security_scans(self, tickets: Mapping[tuple[str, str], TrackedTicket]) -> None:
-        if not self.security_scans:
-            return
-        scans = [
-            (ticket.repo, ticket.ticket_id, ticket.current_head, ticket.pr_title or "", ticket.changed_files)
+    def _unqueued_diffs(
+        self, table: str, label: str, tickets: Mapping[tuple[str, str], TrackedTicket]
+    ) -> list[tuple[TrackedTicket, str, tuple[str, ...], str]]:
+        """Each open PR whose head has no row in `table`, with its changed files and diff.
+
+        A PR whose diff cannot be read is left out, not queued without one: a head is
+        queued once, so an empty diff would stand as its result."""
+        ready = [
+            (ticket, ticket.current_head, tuple(ticket.changed_files))
             for ticket in tickets.values()
             if not ticket.merged and not ticket.closed and not ticket.draft and ticket.current_head and ticket.changed_files
         ]
+        if not ready:
+            return []
+        try:
+            with self._connect() as connection:
+                # A non-fresh read of a merged PR reports neither merged nor closed; the recorded merge does.
+                ready = [
+                    (ticket, head, files)
+                    for ticket, head, files in ready
+                    if connection.execute(
+                        f"SELECT 1 FROM {table} WHERE repo = ? AND ticket_id = ? AND head = ? UNION ALL "
+                        "SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ? AND workflow_state = 'merged'",
+                        (ticket.repo, ticket.ticket_id, head, ticket.repo.lower(), ticket.ticket_id),
+                    ).fetchone() is None
+                ]
+        except sqlite3.Error as exc:
+            if is_locked(exc):
+                self.lock_ledger.missed(table)
+            if self.log is not None:
+                self.log(f"{label}: {_queue_error(exc)}")
+            return []
+        found = []
+        for ticket, head, files in ready:
+            diff = self._read_pr_diff(ticket, head, label)
+            if diff is not None:
+                found.append((ticket, head, files, diff))
+        return found
+
+    def _read_pr_diff(self, ticket: TrackedTicket, head: str, label: str) -> str | None:
+        if self.pr_diff is None:
+            return ""
+        key = (ticket.repo.lower(), head)
+        if key in self._pr_diffs:
+            return self._pr_diffs[key]
+        now = self.queue.now()
+        if now < self._pr_diff_retry_at.get(key, now):
+            return None
+        try:
+            diff = self.pr_diff(ticket.repo, ticket.pr_base or ticket.factory.base_branch, head)
+        except Exception as exc:
+            self._pr_diff_retry_at[key] = now + PR_DIFF_RETRY_SECONDS
+            if self.log is not None:
+                self.log(f"{label}: {ticket.repo}#{ticket.ticket_id} diff unread: {_queue_error(exc)}")
+            return None
+        self._pr_diff_retry_at.pop(key, None)
+        self._pr_diffs[key] = diff
+        return diff
+
+    def _queue_security_scans(self, tickets: Mapping[tuple[str, str], TrackedTicket]) -> None:
+        if not self.security_scans:
+            return
+        scans = self._unqueued_diffs("security_scans", "security-scans", tickets)
         if not scans:
             return
         now = self.queue.now()
 
         def work(connection: sqlite3.Connection) -> None:
-            for repo, ticket_id, head, title, files in scans:
-                # A non-fresh read of a merged PR reports neither merged nor closed; the recorded merge does.
-                if connection.execute(
-                    "SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ? AND workflow_state = 'merged'",
-                    (repo.lower(), ticket_id),
-                ).fetchone() is None:
-                    security_scan.enqueue(connection, repo, ticket_id, head, title, files, "", now)
+            for ticket, head, files, diff in scans:
+                security_scan.enqueue(
+                    connection, ticket.repo, ticket.ticket_id, head, ticket.pr_title or "", files, diff, now
+                )
 
         self._queue_write("security_scans", "security-scans", work)
 
     def _queue_change_classifications(self, tickets: Mapping[tuple[str, str], TrackedTicket]) -> None:
         if not self.change_classifications:
             return
-        eligible = [
-            (ticket, ticket.current_head, tuple(ticket.changed_files))
-            for ticket in tickets.values()
-            if not ticket.merged and not ticket.closed and not ticket.draft and ticket.current_head and ticket.changed_files
-        ]
+        eligible = self._unqueued_diffs("change_classifications", "change-classifications", tickets)
         if not eligible:
             return
         items: list[tuple[change_classifier.ClassifierInput, tuple[str, ...]]] = []
-        for ticket, head, files in eligible:
+        for ticket, head, files, diff in eligible:
             goal, criteria = wait_brief.goal_and_criteria(ticket, extra=(ticket.pr_body,))
             ctx = policy_tree.PolicyContext()
             if (root := self.policy_roots.get(ticket.repo.lower())) is not None:
@@ -669,7 +787,7 @@ class PollMixin:
                         criteria=criteria,
                         policy_text=ctx.text,
                         changed_files=files,
-                        diff_summary="",
+                        diff_summary=diff,
                     ),
                     ctx.sources,
                 )
@@ -678,11 +796,7 @@ class PollMixin:
 
         def work(connection: sqlite3.Connection) -> None:
             for inp, sources in items:
-                if connection.execute(
-                    "SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ? AND workflow_state = 'merged'",
-                    (inp.repo.lower(), inp.ticket_id),
-                ).fetchone() is None:
-                    change_classifier.enqueue(connection, inp, sources, now)
+                change_classifier.enqueue(connection, inp, sources, now)
 
         self._queue_write("change_classifications", "change-classifications", work)
 
@@ -1144,6 +1258,7 @@ class PollLoop:
                 cycle_calls = self.clock.billed_calls
                 self._rest(asked, after_poll, wake_on_finish)
                 rest_calls = self.clock.billed_calls - cycle_calls
+            watchdog.beat()
 
     def _rest(self, seconds: float, after_poll: Callable[[], None] | None, wake_on_finish: bool) -> None:
         """Sleep, but re-read a ticket at once when the dashboard acts on it or

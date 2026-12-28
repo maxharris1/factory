@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A stand-in `gh` for tests: `gh api [-X GET] <path>` answers from the JSON
+"""A stand-in `gh` for tests: `gh api [-X GET] [--paginate] <path>` answers from the JSON
 file $FAKE_GH_STORE, which maps an API path to its response. A path the
 store lacks is a 404. With no store it refuses, like the suite's ssh guard,
 so no test reaches GitHub."""
@@ -14,7 +14,7 @@ def main(argv: list[str]) -> int:
     if not store:
         print("tests: real gh is disabled", file=sys.stderr)
         return 1
-    rest = [part for part in argv if part not in ("-X", "GET")]
+    rest = [part for part in argv if part not in ("-X", "GET", "--paginate")]
     if rest[-2:-1] == ["-f"] and rest[-1].startswith("ref="):
         rest = [*rest[:-3], f"{rest[-3]}?{rest[-1]}"]
     if rest[:1] != ["api"] or len(rest) != 2:

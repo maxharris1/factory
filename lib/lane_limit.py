@@ -11,7 +11,17 @@ harness-wide lane_limits row holds, or while every account serving it is
 limited; claim_order (lib/queue.py) claims nothing then, on every device,
 because every claim reads the box's orch.db. Without the accounts serving
 it (no machines.yml), any account limit pauses the lane. T6 requeues the
-dead job as itself with nothing charged.
+dead job as itself with nothing charged, MAX_SAME_LIMIT_REQUEUES times at
+most for each job row while the limit stays the same: one reset time, or no
+reset in the message or a reading (source `default`). Then its usual retry
+rule applies. A reading can lift a hold before the printed reset, and a limit
+the readings do not measure, such as one model's, then stops the job again.
+
+A provider that is down or shedding load is no usage limit. A run that ends
+on one pauses its account for a few minutes (source `outage:<n>`), longer
+each time the next hold follows within an hour, and usage readings never
+move that pause. T6 returns each job row free MAX_OUTAGE_REQUEUES times,
+then its usual retry rule applies.
 
 A limit lifts at `until`. Storing readings (usage_readings.store) keeps
 the account's evidence per window: the newest reading of that window on any
@@ -54,8 +64,47 @@ from lib.lane_limit_tables import (
 
 DEFAULT_LIMIT_SECONDS = 3600
 USAGE_LIMIT_REASON = "usage limit"
+MAX_SAME_LIMIT_REQUEUES = 6
+_DEFAULT_SOURCE = "default"
+NO_RESET = "; no reset time given"
 
-_PHRASE = re.compile(r"usage limit|limit reached|hit your limit|resource_exhausted", re.IGNORECASE)
+OUTAGE_REASON = "provider outage"
+OUTAGE_HOLD_SECONDS = (300, 600, 1200, 1800)
+OUTAGE_STREAK_SECONDS = 3600
+MAX_OUTAGE_REQUEUES = 6
+_OUTAGE_SOURCE = "outage:"
+# A reset printed to the minute may just have passed when it is read.
+_JUST_RESET_SECONDS = 600
+
+_PHRASE = re.compile(
+    r"(?<!not your )usage limit|(?<!thread )(?<!context )limit reached|hit your [^·\n]{0,60}?\b(?:limit|budget)\b"
+    r"|quota exceeded\. check your plan|workspace is out of credits|resource_exhausted",
+    re.IGNORECASE,
+)
+# Each CLI's own words for a provider that is down or shedding load. Matched
+# at the start of its error only, so an error quoting "529" is still charged.
+# claude: code.claude.com/docs/en/errors. codex: codex-rs/protocol/src/error.rs.
+# cursor: its CLI's final error line for HTTP 503.
+_OUTAGE = {
+    "claude": re.compile(
+        r"API Error: (?:Repeated )?5\d\d\b"
+        r"|(?:API Error: )?(?:Server is temporarily limiting requests|Request rejected \(429\)"
+        r"|\w+ is experiencing high load|Unable to connect to API|Can.t reach the API server"
+        r"|Couldn.t connect through your proxy|The response stopped arriving|Part of the response never arrived"
+        r"|Connection refused|Connection dropped|No internet route|Request timed out|No response from API"
+        r"|(?:Connection lost|The response stalled) before a response was produced"
+        r"|(?:Server error|Connection lost|Connection closed) mid-response)",
+        re.IGNORECASE,
+    ),
+    "codex": re.compile(
+        r"exceeded retry limit, last status: (?:429|5\d\d)|unexpected status 5\d\d"
+        r"|Selected model is at capacity|Policy-restricted capacity is unavailable|We.re currently experiencing high demand"
+        r"|stream disconnected before completion: (?!Incomplete response)"
+        r"|rate limit exceeded: |Connection failed: |request timed out",
+        re.IGNORECASE,
+    ),
+    "cursor": re.compile(r"(?:Error: )?RetriableError:\s*\[unavailable\]", re.IGNORECASE),
+}
 _CURSOR_RESOURCE_EXHAUSTED = re.compile(r"^RetriableError:\s*\[resource_exhausted\]", re.IGNORECASE)
 _EPOCH = re.compile(r"\|(\d{10})\b")
 _MONTHS = {
@@ -65,20 +114,27 @@ _MONTHS = {
         start=1,
     )
 }
-_TRY_AGAIN = re.compile(
-    r"try again at (?P<mon>[A-Za-z]{3})[a-z]*\.? (?P<day>\d{1,2})(?:st|nd|rd|th)?"
-    r"(?:,? (?P<year>\d{4}))?"
-    r"(?:,? (?:at )?(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))? ?(?P<half>[AaPp][Mm]))?",
+_WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_TIME = r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s?(?P<half>[ap]m)\b"
+_ZONE = r"(?:\s\((?P<zone>[A-Za-z_]+(?:/[A-Za-z0-9_+-]+)*)\))?"
+_RESET_AT = r"(?:try again at|resets(?: at)?)\s"
+# "Jan 20th, 2027 3:04 AM", "Dec 29, 3pm (America/New_York)", "Dec 29"
+_RESET_DATE = re.compile(
+    _RESET_AT + r"(?P<mon>" + "|".join(_MONTHS) + r")[a-z]*\.? (?P<day>\d{1,2})(?:st|nd|rd|th)?"
+    r"(?:,? (?P<year>\d{4}))?(?:,?\s(?:at )?" + _TIME + _ZONE + r")?",
+    re.IGNORECASE,
 )
-_RESETS = re.compile(
-    r"resets (?:at )?(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))? ?(?P<half>[AaPp][Mm])"
-    r"(?: \((?P<zone>[A-Za-z_]+/[A-Za-z_/]+)\))?",
+# "3:45pm", "3:04 PM", "Mon 12:00am"
+_RESET_CLOCK = re.compile(
+    _RESET_AT + r"(?:(?P<weekday>" + "|".join(_WEEKDAYS) + r")[a-z]*,?\s(?:at )?)?" + _TIME + _ZONE,
+    re.IGNORECASE,
 )
 
 
 @dataclass(frozen=True)
 class UsageLimit:
     resets_at: int | None
+    outage: bool = False
 
 
 @dataclass(frozen=True)
@@ -92,22 +148,47 @@ class LaneLimit:
     account: str | None = None
 
 
-def detect(harness: str, event: dict, now: float) -> UsageLimit | None:
-    """The usage limit one parsed stream event reports, or None."""
+def detect(harness: str, event: dict, now: float, *, remote: bool = False) -> UsageLimit | None:
+    """The usage limit or provider outage one parsed stream event reports, or None.
+
+    Claude's `api_error_status` decides before its text: 5xx is an outage,
+    and 429 is one unless the text names a limit of the account. remote: the
+    CLI ran on another device, whose time zone this one does not know."""
     text = error_text(harness, event)
-    if text is None or not _PHRASE.search(text):
+    if text is None:
         return None
-    return UsageLimit(_parse_reset(text, now))
+    status = event.get("api_error_status") if harness == "claude" else None
+    if isinstance(status, int) and 500 <= status <= 599:
+        return UsageLimit(None, outage=True)
+    if _is_outage(harness, text):
+        # codex also reports an `error` it goes on to recover from.
+        return UsageLimit(None, outage=True) if harness != "codex" or ends_turn(harness, event) else None
+    if _PHRASE.search(text):
+        return UsageLimit(_parse_reset(text, now, remote=remote))
+    return UsageLimit(None, outage=True) if status == 429 else None
 
 
-def detect_line(harness: str, line: str, now: float) -> UsageLimit | None:
-    """The usage limit one plain-text (non-JSON) CLI line reports, or None."""
+def _is_outage(harness: str, text: str) -> bool:
+    pattern = _OUTAGE.get(harness)
+    return pattern is not None and pattern.match(text.strip()) is not None
+
+
+def ends_turn(harness: str, event: dict) -> bool:
+    """Whether event ends a turn, so that an earlier turn's outage is over."""
+    driver = harnesses.find(harness)
+    return driver is not None and driver.event_kind(event) in ("result", "turn.completed", "turn.failed")
+
+
+def detect_line(harness: str, line: str, now: float, *, remote: bool = False) -> UsageLimit | None:
+    """The usage limit or provider outage one plain-text (non-JSON) CLI line reports, or None."""
     if harness != "cursor":
         return None
     stripped = line.strip()
+    if _OUTAGE["cursor"].match(stripped):
+        return UsageLimit(None, outage=True)
     if not _CURSOR_RESOURCE_EXHAUSTED.match(stripped):
         return None
-    return UsageLimit(_parse_reset(stripped, now))
+    return UsageLimit(_parse_reset(stripped, now, remote=remote))
 
 
 def error_text(harness: str, event: dict) -> str | None:
@@ -142,51 +223,40 @@ def error_text(harness: str, event: dict) -> str | None:
     return message if isinstance(message, str) else None
 
 
-def _parse_reset(text: str, now: float) -> int | None:
+def _parse_reset(text: str, now: float, *, remote: bool = False) -> int | None:
     stamped = _EPOCH.search(text)
     if stamped is not None:
         return usage_readings.reset_time(int(stamped.group(1)), now)
-    local = datetime.fromtimestamp(now).astimezone()
-    match = _TRY_AGAIN.search(text)
-    if match is not None:
-        month = _MONTHS.get(match["mon"].lower())
-        if month is None:
-            return None
-        year = int(match["year"]) if match["year"] else local.year
-        try:
-            at = local.replace(
-                year=year,
-                month=month,
-                day=int(match["day"]),
-                hour=_hour(match["hour"], match["half"]),
-                minute=int(match["minute"] or 0),
-                second=0,
-                microsecond=0,
-            )
-        except ValueError:
-            return None
-        if not match["year"] and at.timestamp() <= now:
-            at = at.replace(year=year + 1)
-        return usage_readings.reset_time(int(at.timestamp()), now)
-    match = _RESETS.search(text)
-    if match is not None:
-        zone = local.tzinfo
-        if match["zone"]:
-            try:
-                zone = ZoneInfo(match["zone"])
-            except (ZoneInfoNotFoundError, ValueError):
-                return None
-        start = datetime.fromtimestamp(now, zone)
+    match = _RESET_DATE.search(text) or _RESET_CLOCK.search(text)
+    if match is None:
+        return None
+    found = match.groupdict()
+    if remote and not found["zone"] and "mon" not in found:
+        return None  # read in the wrong zone, it can land a day or a week late
+    try:
+        zone = ZoneInfo(found["zone"]) if found["zone"] else None
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+    start = datetime.fromtimestamp(now, zone) if zone else datetime.fromtimestamp(now).astimezone()
+    try:
         at = start.replace(
-            hour=_hour(match["hour"], match["half"]),
-            minute=int(match["minute"] or 0),
-            second=0,
-            microsecond=0,
+            hour=_hour(found["hour"], found["half"]), minute=int(found["minute"] or 0), second=0, microsecond=0
         )
-        if at.timestamp() <= now:
-            at += timedelta(days=1)
-        return usage_readings.reset_time(int(at.timestamp()), now)
-    return None
+        if "mon" in found:
+            at = at.replace(
+                year=int(found["year"] or start.year), month=_MONTHS[found["mon"].lower()], day=int(found["day"])
+            )
+            if not found["year"] and at.timestamp() <= now:
+                at = at.replace(year=at.year + 1)
+    except ValueError:
+        return None
+    if "mon" not in found:
+        weekday = found["weekday"]
+        if weekday:
+            at += timedelta(days=(_WEEKDAYS.index(weekday.lower()) - at.weekday()) % 7)
+        if at.timestamp() <= now - _JUST_RESET_SECONDS:
+            at += timedelta(days=7 if weekday else 1)
+    return usage_readings.reset_time(int(at.timestamp()), now)
 
 
 def _hour(hour: str | None, half: str | None) -> int:
@@ -207,7 +277,7 @@ def until(limit: UsageLimit, readings: list[usage_readings.Reading], now: float)
     ]
     if full:
         return max(full), "reading"
-    return int(now) + DEFAULT_LIMIT_SECONDS, "default"
+    return int(now) + DEFAULT_LIMIT_SECONDS, _DEFAULT_SOURCE
 
 
 def _valid(found: list[usage_readings.Reading]) -> list[usage_readings.Reading]:
@@ -231,16 +301,24 @@ def record(
     now: float,
 ) -> LaneLimit | None:
     """Mark account limited in the caller's transaction, keeping the later
-    `until` while an earlier limit still holds. None when the job row is
+    `until` while an earlier limit still holds. An outage reported during
+    an earlier outage's hold joins that hold. None when the job row is
     missing."""
     job = connection.execute("SELECT recipient FROM jobs WHERE id = ?", (job_id,)).fetchone()
     if job is None:
         return None
-    reset, source = until(limit, readings(connection, account), now)
-    held = account_limits(connection, now).get(account)
-    if held is not None and held.until > reset:
-        reset, source = held.until, held.source
     connection.execute(ACCOUNT_DDL)
+    held = account_limits(connection, now).get(account)
+    if limit.outage:
+        if held is not None and held.source.startswith(_OUTAGE_SOURCE):
+            return held
+        reset, source = _outage_until(connection, account, now)
+    else:
+        reset, source = until(limit, readings(connection, account), now)
+    if held is not None and held.until > reset:
+        reset = held.until
+        if not held.source.startswith(_OUTAGE_SOURCE):
+            source = held.source
     connection.execute(
         f"""
         INSERT OR REPLACE INTO {ACCOUNT_TABLE}
@@ -250,6 +328,20 @@ def record(
         (account, harness, bot, str(job[0]), now, reset, source, job_id),
     )
     return account_limits(connection, now).get(account)
+
+
+def _outage_until(connection: sqlite3.Connection, account: str, now: float) -> tuple[int, str]:
+    """The end and source of account's next outage hold, a step longer than
+    its last one when that ended less than OUTAGE_STREAK_SECONDS ago."""
+    row = connection.execute(
+        f"SELECT source, until FROM {ACCOUNT_TABLE} WHERE account = ? AND source LIKE '{_OUTAGE_SOURCE}%'",
+        (account,),
+    ).fetchone()
+    streak = 0
+    if row is not None and now < float(row[1]) + OUTAGE_STREAK_SECONDS:
+        streak = int(str(row[0]).removeprefix(_OUTAGE_SOURCE))
+    hold = OUTAGE_HOLD_SECONDS[min(streak, len(OUTAGE_HOLD_SECONDS) - 1)]
+    return int(now) + hold, f"{_OUTAGE_SOURCE}{streak + 1}"
 
 
 def reevaluate(
@@ -262,7 +354,7 @@ def reevaluate(
     holds an older binary's lane_limit_evidence, the newest of each window
     winning. Each limit older than that evidence moves to when every window
     is free: the account's own, and an older binary's lane_limits row when
-    account is its harness's default."""
+    account is its harness's default. An outage hold stays as it is."""
     connection.execute(ACCOUNT_EVIDENCE_DDL)
     connection.executemany(
         f"""
@@ -302,7 +394,8 @@ def reevaluate(
     for table, owner in ((ACCOUNT_TABLE, "account"), (TABLE, usage_readings.DEFAULT_ACCOUNT_SQL)):
         if _has_table(connection, table):
             connection.execute(
-                f"UPDATE {table} SET until = {until_sql} WHERE {owner} = ? AND limited_at < ?",
+                f"UPDATE {table} SET until = {until_sql} WHERE {owner} = ? AND limited_at < ? "
+                f"AND source NOT LIKE '{_OUTAGE_SOURCE}%'",
                 (math.ceil(free), account, newest),
             )
 
@@ -402,9 +495,15 @@ def paused_through(
 
 
 def label(limit: LaneLimit) -> str:
-    """`usage limit until <time>`, in the box's local time."""
+    """`usage limit until <time>` or `provider outage until <time>`, in the box's local time."""
     at = datetime.fromtimestamp(limit.until).astimezone()
-    return f"{USAGE_LIMIT_REASON} until {at.strftime('%Y-%m-%d %H:%M %Z')}"
+    reason = OUTAGE_REASON if limit.source.startswith(_OUTAGE_SOURCE) else USAGE_LIMIT_REASON
+    return f"{reason} until {at.strftime('%Y-%m-%d %H:%M %Z')}"
+
+
+def event_detail(limit: LaneLimit) -> str:
+    """The label for a job's event, with NO_RESET when only the default hold set the end."""
+    return label(limit) + (NO_RESET if limit.source == _DEFAULT_SOURCE else "")
 
 
 def _has_table(connection: sqlite3.Connection, name: str) -> bool:

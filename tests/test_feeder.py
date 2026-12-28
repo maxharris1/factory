@@ -186,7 +186,7 @@ class FakeGitHub:
             raise RuntimeError(f"fake GitHub failure in {step}")
 
     # intake reads
-    def github_intake(self, repo: str, label: str) -> list[IntakeIssue]:
+    def github_intake(self, repo: str, label: str, takes=None) -> list[IntakeIssue]:
         self.calls.append(f"intake:{repo}:{label}")
         self._maybe_fail(f"intake:{repo}")
         return list(self.issues.get(repo, []))
@@ -365,7 +365,14 @@ class FakeGitHub:
 
     def _record(self, number: int, item: dict) -> IssueRecord:
         return IssueRecord(number=number, state=item["state"], reason=item.get("reason"),
-                           body=item["body"])
+                           body=item["body"], author=item.get("author", "maxharris1"),
+                           assignees=item.get("assignees", ()))
+
+    def open_labelled(self, repo: str, label: str) -> list[IssueRecord]:
+        return [
+            self._record(number, item) for (filed_repo, number), item in sorted(self.filed.items())
+            if filed_repo == repo and item["state"] == "open" and label in item["labels"]
+        ]
 
     def closed_issues_since(self, repo: str, since: float) -> tuple[IssueRecord, ...]:
         self._maybe_fail("closed_issues")
@@ -586,6 +593,24 @@ def test_feeder_code_hardcodes_no_project_or_signal() -> None:
 
 
 # --- A. intake: GitHub ------------------------------------------------------
+
+
+def test_backlog_label_issue_not_fed_until_released(tmp_path: Path) -> None:
+    md = FACTORY_MD.replace("tickets: github", "tickets: github\nmode: bootstrap")
+    feeder, _, github, _ = make_feeder(tmp_path, factory_text=md)
+    github.issues["owner/app"] = [issue(85, labels=("factory:ready", "HARDENING-backlog"))]
+    assert feeder.feed_once().eligible == 0
+    feeder.factory_for = lambda project: context_for(md.replace("bootstrap", "hardening"))
+    assert feeder.feed_once().eligible == 0
+    assert not github.pulls and not github.commits
+    github.issues["owner/app"] = [issue(85)]
+    assert len(feeder.feed_once().fed) == 1
+
+
+def test_absent_mode_does_not_reserve_backlog_label(tmp_path: Path) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    github.issues["owner/app"] = [issue(85, labels=("factory:ready", "hardening-backlog"))]
+    assert len(feeder.feed_once().fed) == 1
 
 
 def test_a_labelled_issue_from_a_trusted_login_opens_one_draft_pr_with_brief_and_go(
@@ -2636,7 +2661,8 @@ def test_a_second_feeder_never_posts_while_the_first_is_filing(tmp_path: Path) -
     adapter._login = lambda: "feeder-bot"
     paused = [False]
 
-    def pages(endpoint: str) -> list[object]:
+    def pages(endpoint: str, *, use_cache: bool) -> list[object]:
+        assert use_cache is False
         snapshot = list(issues)
         if not paused[0]:
             paused[0] = True

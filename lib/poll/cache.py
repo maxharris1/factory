@@ -7,7 +7,7 @@ import json
 import re
 import sqlite3
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -44,6 +44,9 @@ POLL_READ_WORKERS = 6
 
 HEAD_READ_IDLE_SECONDS = 12 * STOPPED_POLL_SECONDS
 FULL_READ_SECONDS = 600.0
+HOLD_INPUT_UNREAD_SECONDS = 600.0
+LABEL_EVENTS_TOUCH_SECONDS = 86400.0
+LABEL_EVENTS_RETENTION_SECONDS = 90 * 86400.0
 
 
 _Method = TypeVar("_Method", bound=Callable[..., Any])
@@ -419,6 +422,77 @@ class RequiredGlobs:
                 (repo, base),
             ).fetchall()
         )
+
+
+class LabelEventsSeen:
+    """The ids of every label event read for a PR. GitHub never takes an
+    event back, so a list without a known id is not the whole list."""
+
+    def __init__(self, path: Path | None = None):
+        self._connection = sqlite3.connect(
+            ":memory:" if path is None else str(path),
+            timeout=30,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        self._lock = threading.RLock()
+        self._connection.execute(
+            "CREATE TABLE IF NOT EXISTS label_events_seen "
+            "(repo TEXT, number TEXT, event_id TEXT, read_at REAL NOT NULL, missing_since REAL, "
+            "PRIMARY KEY (repo, number, event_id))"
+        )
+
+    @_locked
+    def close(self) -> None:
+        self._connection.close()
+
+    @_locked
+    def observe(self, repo: str, number: str, ids: Collection[str], now: float) -> float | None:
+        """Remember ids; when the last known event missing from them went missing."""
+        repo = repo.lower()
+        stored = {
+            event_id: (read_at, missing_since)
+            for event_id, read_at, missing_since in self._connection.execute(
+                "SELECT event_id, read_at, missing_since FROM label_events_seen WHERE repo = ? AND number = ?",
+                (repo, number),
+            )
+        }
+        missing = {event_id: since for event_id, (_, since) in stored.items() if event_id not in ids}
+        if (
+            any(event_id not in stored or stored[event_id][1] is not None for event_id in ids)
+            or None in missing.values()
+            or any(now - read_at >= LABEL_EVENTS_TOUCH_SECONDS for read_at, _ in stored.values())
+        ):
+            self._write(repo, number, ids, missing, now)
+        return max((now if since is None else since for since in missing.values()), default=None)
+
+    def _write(
+        self, repo: str, number: str, ids: Collection[str], missing: Collection[str], now: float
+    ) -> None:
+        connection = self._connection
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            connection.executemany(
+                "INSERT INTO label_events_seen (repo, number, event_id, read_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (repo, number, event_id) DO UPDATE SET missing_since = NULL",
+                [(repo, number, event_id, now) for event_id in ids],
+            )
+            connection.executemany(
+                "UPDATE label_events_seen SET missing_since = ? "
+                "WHERE repo = ? AND number = ? AND event_id = ? AND missing_since IS NULL",
+                [(now, repo, number, event_id) for event_id in missing],
+            )
+            connection.execute(
+                "UPDATE label_events_seen SET read_at = ? WHERE repo = ? AND number = ?", (now, repo, number)
+            )
+            connection.execute(
+                "DELETE FROM label_events_seen WHERE read_at < ?", (now - LABEL_EVENTS_RETENTION_SECONDS,)
+            )
+            connection.execute("COMMIT")
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
 
 
 class LastRead(NamedTuple):

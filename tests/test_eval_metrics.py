@@ -661,6 +661,15 @@ def test_every_preflight_failure_is_counted(tmp_path: Path, code: int, stderr: s
     assert _values(build_metrics(db))["preflight-failures"] == 1
 
 
+def test_an_unreachable_device_is_counted_under_its_own_event(tmp_path: Path) -> None:
+    db = _requeued(
+        tmp_path, lambda target: remote.preflight(_ssh(remote.SSH_UNREACHABLE), target, "claude")
+    )
+    with sqlite3.connect(db) as connection:
+        connection.execute("UPDATE job_events SET event = 'requeued-unreachable'")
+    assert _values(build_metrics(db))["preflight-failures"] == 1
+
+
 def test_a_checkout_failure_is_not_a_preflight_failure(tmp_path: Path) -> None:
     def fail(target) -> None:
         remote.checkout(

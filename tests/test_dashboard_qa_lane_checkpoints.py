@@ -109,7 +109,7 @@ def _ran(seq: int, scenario: str, result: str, note: str, age: int, image: bool 
 
 @needs_node
 def test_a_stream_that_fails_before_any_record_shows_a_playback_problem(tmp_path: Path) -> None:
-    actions = [LOOK, ["streamfail", None], LOOK, ["poll", {}], LOOK]
+    actions = [LOOK, ["streamfail", None], ["settle", None], LOOK, ["poll", {}], LOOK]
     actions += _ran(1, "s-1", "verified", "Pressed Next.", 60) + _ran(4, "s-2", "failed", "Next stayed on.", 30) + [LOOK]
     connecting, failed, retry, restored = _lane(tmp_path, actions, detail=LIVE)
     for lane in (connecting, failed):

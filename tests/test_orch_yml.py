@@ -12,6 +12,7 @@ from lib.orch_yml import (
     DriverInbox,
     SecurityScanSettings,
     WaitBriefConfig,
+    load_approvals,
     load_orch_yml,
     resolve_job_timeout,
 )
@@ -1273,3 +1274,127 @@ def test_the_documented_security_scan_example_parses(tmp_path: Path) -> None:
     assert findings == []
     assert config is not None
     assert isinstance(config.security_scan, SecurityScanSettings)
+
+
+MINIMAL = "poll_seconds: 30\nprojects:\n  - repo: acme/app\n"
+
+
+@pytest.mark.parametrize("load", [load_orch_yml, load_approvals])
+def test_a_template_is_refused_and_says_where_the_settings_go(tmp_path: Path, load) -> None:
+    path = tmp_path / "orch.yml"
+    path.write_text("template: true\n" + MINIMAL, encoding="utf-8")
+    config, findings = load(path)
+    assert config is None
+    (finding,) = findings
+    assert finding.severity == "error"
+    assert "only a template" in finding.message and "~/.config/factory/orch.yml" in finding.message
+
+
+def test_placeholders_do_not_let_a_template_through_but_allow_template_does(tmp_path: Path) -> None:
+    path = tmp_path / "orch.yml"
+    path.write_text("template: true\n" + MINIMAL, encoding="utf-8")
+    assert load_orch_yml(path, allow_placeholders=True)[0] is None
+    config, findings = load_orch_yml(path, allow_template=True)
+    assert config is not None and findings == []
+
+
+def test_an_overlay_beside_a_template_does_not_make_it_settings(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY", raising=False)
+    path = tmp_path / "orch.yml"
+    path.write_text("template: true\n" + MINIMAL, encoding="utf-8")
+    (tmp_path / "orch.local.yml").write_text("template: false\n", encoding="utf-8")
+    assert load_orch_yml(path)[0] is None
+
+
+@pytest.mark.parametrize("mark, message", [
+    ("false", None), ("'yes'", "template must be true or false"), ("1", "template must be true or false"),
+])
+def test_the_template_mark_is_a_boolean(tmp_path: Path, mark: str, message: str | None) -> None:
+    path = tmp_path / "orch.yml"
+    path.write_text(f"template: {mark}\n" + MINIMAL, encoding="utf-8")
+    config, findings = load_orch_yml(path)
+    assert [item.message for item in findings] == ([] if message is None else [message])
+    assert (config is None) == (message is not None)
+
+
+PLACEHOLDERS = """\
+trusted_logins:
+  REPLACE_WITH_YOUR_GITHUB_LOGIN: [claude-bot]
+  ada: [codex-bot]
+approver_logins: [REPLACE_WITH_YOUR_GITHUB_LOGIN]
+poll_seconds: 30
+projects:
+  - repo: REPLACE_WITH_OWNER/REPLACE_WITH_REPO
+"""
+
+
+def test_a_placeholder_login_or_repo_is_an_error(tmp_path: Path) -> None:
+    path = tmp_path / "orch.yml"
+    path.write_text(PLACEHOLDERS, encoding="utf-8")
+    config, findings = load_orch_yml(path)
+    assert config is None
+    assert {item.message for item in findings if item.severity == "error"} == {
+        "trusted_logins still has a REPLACE_WITH_ value",
+        "approver_logins still has a REPLACE_WITH_ value",
+        "projects[0].repo must be a real repo",
+    }
+    approvals, findings = load_approvals(path)
+    assert approvals is None
+    assert "approver_logins still has a REPLACE_WITH_ value" in [item.message for item in findings]
+
+
+def test_an_accepted_placeholder_login_is_trusted_by_nobody(tmp_path: Path) -> None:
+    path = tmp_path / "orch.yml"
+    path.write_text(PLACEHOLDERS, encoding="utf-8")
+    config, findings = load_orch_yml(path, allow_placeholders=True)
+    assert config is not None
+    assert {item.severity for item in findings} == {"warning"}
+    assert list(config.trusted_logins) == ["ada"]
+    assert "REPLACE_WITH" not in repr((config.trusted_logins, config.approver_logins))
+
+
+@pytest.mark.parametrize("value", ["none", "Max", "-max", "", "a" * 32, "7", "[max]", "null"])
+def test_factory_owner_must_be_a_slug(tmp_path: Path, value: str) -> None:
+    path = tmp_path / "orch.yml"
+    path.write_text(f"{INBOX_BASE}factory_owner: {value}\n", encoding="utf-8")
+    config, findings = load_orch_yml(path)
+    assert config is None
+    assert [f.message for f in findings] == [
+        "factory_owner must be 1 to 31 lowercase letters, digits or dashes, and not 'none'"
+    ]
+
+
+def test_a_shared_repo_names_the_factory_that_works_in_it(tmp_path: Path) -> None:
+    keys = "    shared_repo: true\n    intake: {github_assignees: [max-dev]}\n"
+    config, findings = _inbox_config(tmp_path, aut0_keys=keys)
+    assert config is None
+    assert [f.message for f in findings] == [
+        "aut0-code/aut0 has shared_repo: true; set factory_owner"
+    ]
+    config, findings = _inbox_config(tmp_path, aut0_keys=f"{keys}factory_owner: max\n")
+    assert findings == [] and config is not None
+    assert config.factory_owner == "max"
+    assert [project.shared_repo for project in config.projects] == [False, True]
+
+
+def test_shared_repo_is_a_boolean(tmp_path: Path) -> None:
+    config, findings = _inbox_config(tmp_path, factory_keys="    shared_repo: sometimes\n")
+    assert config is None
+    assert [f.message for f in findings] == ["projects[0].shared_repo must be true or false"]
+
+
+@pytest.mark.parametrize(
+    "factory_keys,aut0_keys",
+    [
+        ("", "    shared_repo: true\n    driver_inbox: maxharris1/factory#7\n"),
+        ("    driver_inbox: aut0-code/aut0#7\n", "    shared_repo: true\n"),
+    ],
+)
+def test_a_shared_repo_has_no_driver_inbox(
+    tmp_path: Path, factory_keys: str, aut0_keys: str
+) -> None:
+    config, findings = _inbox_config(
+        tmp_path, factory_keys=factory_keys, aut0_keys=f"{aut0_keys}factory_owner: max\n"
+    )
+    assert config is None
+    assert any("driver_inbox cannot be used with shared_repo: true" in f.message for f in findings)

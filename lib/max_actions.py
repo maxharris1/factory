@@ -318,6 +318,7 @@ def wait_facts(connection: sqlite3.Connection) -> dict[tuple[str, str], dict[str
         else set()
     )
     hold_reasons_col = "hold.reasons" if "reasons" in hold_columns else "NULL"
+    hold_head_col = "hold.head" if "head" in hold_columns else "NULL"
     stop = (
         """(SELECT stop.comment_id FROM review_events AS stop
              WHERE stop.repo = state.repo AND stop.ticket_id = state.ticket_id
@@ -400,7 +401,9 @@ def wait_facts(connection: sqlite3.Connection) -> dict[tuple[str, str], dict[str
                {running} AS running,
                {stopping} AS stopping,
                {column("queue_hold_head")} AS queue_hold_head,
-               {qa_parked} AS qa_parked
+               {qa_parked} AS qa_parked,
+               {hold_head_col} AS hold_head,
+               {column("paused_head")} AS paused_head
         FROM ticket_state AS state
         {f'''LEFT JOIN ({parked}) AS parked
           ON parked.repo = state.repo AND parked.ticket_id = state.ticket_id
@@ -416,7 +419,8 @@ def wait_facts(connection: sqlite3.Connection) -> dict[tuple[str, str], dict[str
             key: None if value is None else str(value)
             for key, value in zip(
                 ("question_id", "stuck_comment_id", "parked", "approve_comment_id",
-                 "hold_reasons", "stop_comment_id", "running", "stopping", "queue_hold_head", "qa_parked"),
+                 "hold_reasons", "stop_comment_id", "running", "stopping", "queue_hold_head", "qa_parked",
+                 "hold_head", "paused_head"),
                 tuple(row)[2:],
             )
         }

@@ -32,7 +32,7 @@ The installer makes these skills available in each worker harness directory.
 
 | Key | File under the deployed checkout | Bytes | SHA-256 prefix | Purpose |
 | --- | --- | ---: | --- | --- |
-| builder | `skills/factory/factory-builder/SKILL.md` | 7127 | `d48ae837c74a` | Select the builder playbook and handoff steps. |
+| builder | `skills/factory/factory-builder/SKILL.md` | 7479 | `b563e5222cf5` | Select the builder playbook and handoff steps. |
 | engineering | `skills/factory/headless-engineering/SKILL.md` | 3190 | `4319d25fcb27` | Apply the ticket type and delegation rules. |
 | plan | `skills/factory/headless-plan/SKILL.md` | 1962 | `4c282bfd2c3f` | Check the design against source and map criteria to proof. |
 | tdd | `skills/pstack/skills/tdd/SKILL.md` | 3143 | `eeb868e2dfeb` | Start with a failing test when a cheap reproduction exists. |
@@ -44,7 +44,7 @@ The installer makes these skills available in each worker harness directory.
 | codex | `skills/factory/harness/codex.md` | 5196 | `7990a6deb215` | Map tools and helper fields to Codex. |
 | cursor | `skills/factory/harness/cursor.md` | 5013 | `6182e4578639` | Apply the headless Cursor tool rules. |
 | gemini | `skills/factory/harness/gemini.md` | 5219 | `ef5b8bdd7f11` | Map tools and fix rounds to Antigravity. |
-| orchestrator | `skills/factory/orchestrator/SKILL.md` | 18236 | `4e62125d73ef` | Route the wake and resume the maintenance pass. |
+| orchestrator | `skills/factory/orchestrator/SKILL.md` | 18494 | `27b0864c8127` | Route the wake and resume the maintenance pass. |
 | maintenance | `skills/pstack/skills/maintain-verification-skill/SKILL.md` | 4922 | `515c0eaa054b` | Check the feature map against source and live behavior. |
 | QA reference | `skills/factory/factory-qa/SKILL.md` | 842 | `e5b632ada210` | Points to the lane renderer. No lane read required. |
 
@@ -54,11 +54,11 @@ Each nonempty row ends with the adapter named by its column. The totals include 
 
 | Stage | Before the adapter, in order | claude | codex | cursor | gemini |
 | --- | --- | ---: | ---: | ---: | ---: |
-| plan full | builder, engineering, plan | 17957 | 17475 | 17292 | 17498 |
-| plan light | builder | 12805 | 12323 | 12140 | 12346 |
-| build | builder, engineering, tdd, proof, comments | 22739 | 22257 | 22074 | 22280 |
-| fix | builder, tdd, proof | 17319 | 16837 | 16654 | 16860 |
-| CI fix | builder, tdd, proof | 17319 | 16837 | 16654 | 16860 |
+| plan full | builder, engineering, plan | 18309 | 17827 | 17644 | 17850 |
+| plan light | builder | 13157 | 12675 | 12492 | 12698 |
+| build | builder, engineering, tdd, proof, comments | 23091 | 22609 | 22426 | 22632 |
+| fix | builder, tdd, proof | 17671 | 17189 | 17006 | 17212 |
+| CI fix | builder, tdd, proof | 17671 | 17189 | 17006 | 17212 |
 | review full | reviewer, proof, audit | 16535 | 16053 | 15870 | 16076 |
 | review light | reviewer, proof | 14035 | 13553 | 13370 | 13576 |
 | review fix-check | reviewer, proof | 14035 | 13553 | 13370 | 13576 |
@@ -72,6 +72,6 @@ Each nonempty row ends with the adapter named by its column. The totals include 
 | Stage | Required pins | Bytes |
 | --- | --- | ---: |
 | QA lane | none | 0 |
-| Upkeep wake | orchestrator | 18236 |
-| Upkeep including a fresh pass | orchestrator, maintenance | 23158 |
+| Upkeep wake | orchestrator | 18494 |
+| Upkeep including a fresh pass | orchestrator, maintenance | 23416 |
 | Remote completion alone | none | 0 |

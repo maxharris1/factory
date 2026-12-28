@@ -18,6 +18,7 @@ from lib.dispatch.ci_recovery import (
     retire_main_fix_proof_unavailable,
 )
 from lib.dispatch.constants import (
+    CHECK_UNAVAILABLE_REASON,
     CI_BASE_RED,
     CI_INFRA_BLOCKED_REASON,
     CI_SILENT_REASON,
@@ -54,7 +55,7 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
     # lib/dispatch/holds.py:369
     (("building", "ship"), ("fixing",), ("held-base-update",)),
     # lib/dispatch/ship.py:279,305
-    (("awaiting-ok", "building", "merge-queue", "waiting-external"), ("ship",), ("ship-intent", "ship-hold")),
+    (("awaiting-ok", "building", "merge-queue", "waiting-external"), ("ship",), ("ship-intent", "ship-hold", "ship-capped")),
     # lib/dispatch/ship.py:672
     (("building",), ("handed-off",), ("handoff-reconcile",)),
     # lib/dispatch/ship.py:683
@@ -349,8 +350,8 @@ def write_workflow_state(
             (*key, CI_BASE_RED),
         )
         connection.execute(
-            "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason IN (?, ?, ?)",
-            (*key, CI_SILENT_REASON, CI_INFRA_BLOCKED_REASON, CI_STALE_REASON),
+            "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason IN (?, ?, ?, ?)",
+            (*key, CHECK_UNAVAILABLE_REASON, CI_SILENT_REASON, CI_INFRA_BLOCKED_REASON, CI_STALE_REASON),
         )
         retire_main_fix_proof_unavailable(connection, key, at, reason=f"ticket-{state}")
     if state in TERMINAL_STATES or state in OK_COVERED_STATES:

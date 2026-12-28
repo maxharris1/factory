@@ -20,6 +20,7 @@ from lib.dispatch.helpers import (
     _ticket_block,
     plan_mode_of as plan_mode_of,
     plan_slot_for as plan_slot_for,
+    step_lineage,
 )
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import (
@@ -37,20 +38,27 @@ from lib.followups import (
     _split_write_set,
     _ungated,
     approved_design_refs,
+    followup_parent,
     missing_qa_parts,
+    parked_followup_pr,
+    parked_on_issues,
     proposed_split,
     slice_sections,
     split_comment,
     split_dependencies,
     split_issue,
     split_journeys,
+    split_limit_comment,
+    split_limit_marker,
     split_link_marker,
     split_marker,
+    split_parent,
     split_parts,
     unapproved_design_refs,
 )
 from lib.handoff import HandoffError, parse_comment, plan_deletions, plan_estimate
 from lib.journeys import Journey, QaCheck, QaPlan, qa_plan
+from lib.pr_title import SOURCES_TABLE
 from lib.queue import STOPPED_BY_APPROVER, Job, JobRequest, SQLiteJobQueue
 
 if TYPE_CHECKING:
@@ -72,25 +80,227 @@ class SplitAncestor:
     parent_pr: int
 
 
+def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
+    return connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+    ).fetchone() is not None
+
+
+def _recorded_split(connection: sqlite3.Connection, repo: str, issue: int) -> SplitAncestor | None:
+    if not _table_exists(connection, "split_lineage"):
+        return None
+    row = connection.execute(
+        "SELECT parent_issue, parent_pr FROM split_lineage WHERE repo = ? AND child_issue = ?",
+        (repo.lower(), issue),
+    ).fetchone()
+    return None if row is None else SplitAncestor(*row)
+
+
 def read_split_ancestors(connection: sqlite3.Connection, repo: str, issue: int) -> tuple[SplitAncestor, ...]:
-    if not connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'split_lineage'"
-    ).fetchone():
-        return ()
-    repo = repo.lower()
-    ancestors = []
+    ancestors: list[SplitAncestor] = []
     seen = {issue}
-    while True:
-        row = connection.execute(
-            "SELECT parent_issue, parent_pr FROM split_lineage WHERE repo = ? AND child_issue = ?",
-            (repo, issue),
-        ).fetchone()
-        if row is None or row[0] in seen:
-            return tuple(ancestors)
-        ancestor = SplitAncestor(*row)
+    while (ancestor := _recorded_split(connection, repo, issue)) and ancestor.parent_issue not in seen:
         ancestors.append(ancestor)
         issue = ancestor.parent_issue
         seen.add(issue)
+    return tuple(ancestors)
+
+
+CYCLE_DEPTH = 1_000_000
+
+
+@dataclass(frozen=True)
+class IssueDepths:
+    followup_depth: int
+    split_depth: int
+
+
+_CYCLE = IssueDepths(CYCLE_DEPTH, CYCLE_DEPTH)
+
+
+def trusted_github_logins(
+    trusted_logins: Mapping[str, Collection[str]], wake_routes: Mapping[str, Project], repo: str
+) -> frozenset[str]:
+    project = wake_routes.get(repo.lower())
+    intake_trusted = project.intake.trusted if project is not None and project.intake is not None else None
+    return frozenset(login.lower() for login in (*trusted_logins.get("github", ()), *(intake_trusted or ())))
+
+
+class WrittenIssue(Protocol):
+    @property
+    def title(self) -> str: ...
+
+    @property
+    def body(self) -> str: ...
+
+    @property
+    def author(self) -> str | None: ...
+
+
+@dataclass(frozen=True)
+class _Filing:
+    ticket_id: str
+    source_issue: int | None
+    depths: IssueDepths | None  # source_issue's stored depths, None when they are missing or not its own
+
+
+@dataclass(frozen=True)
+class RecoveredFiling:
+    """The source issue of a PR's followup_filings rows, with the depths its ancestry gives."""
+
+    ticket_id: str
+    source_issue: int
+    depths: IssueDepths
+
+
+@dataclass(frozen=True)
+class IssueAncestry:
+    depths: IssueDepths
+    split_from: tuple[int, ...]  # ancestors reached through splits alone, nearest first
+    recovered: tuple[RecoveredFiling, ...]
+
+
+def fed_issue(connection: sqlite3.Connection, repo: str, pr: int | str) -> int | None:
+    if not _table_exists(connection, "feeder_items"):
+        return None
+    row = connection.execute(
+        "SELECT CAST(issue AS INTEGER) FROM feeder_items WHERE repo = ? AND pr_number = ? AND tracker = 'github'",
+        (repo.lower(), str(pr)),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def _recorded_filing(connection: sqlite3.Connection, repo: str, issue: int) -> _Filing | None:
+    if not _table_exists(connection, "followup_filings"):
+        return None
+    row = connection.execute(
+        """
+        SELECT ticket_id, source_issue, followup_depth, split_depth FROM followup_filings
+        WHERE repo = ? AND issue_number = ?
+        ORDER BY COALESCE(followup_depth, -1) DESC, source_issue IS NULL, created_at DESC, comment_id DESC
+        LIMIT 1
+        """,
+        (repo.lower(), issue),
+    ).fetchone()
+    if row is None:
+        return None
+    ticket_id, source, followup_depth, split_depth = row
+    depths = None if followup_depth is None or split_depth is None else IssueDepths(followup_depth, split_depth)
+    if source is None or str(source) == ticket_id:  # the PR's own number stands in for an unknown source
+        fed = fed_issue(connection, repo, ticket_id)
+        if fed is not None:
+            source, depths = fed, None
+    return _Filing(ticket_id, source, depths)
+
+
+def _trusted_parked_pr(source: WrittenIssue, trusted: Collection[str]) -> int | None:
+    if (source.author or "").lower() not in trusted:
+        return None
+    return parked_followup_pr(source.title, source.body)
+
+
+def read_ancestry(
+    connection: sqlite3.Connection,
+    repo: str,
+    issue: int,
+    read_issue: Callable[[str, int], WrittenIssue],
+    trusted: Collection[str],
+) -> IssueAncestry:
+    followups = splits = 0
+    seen = {issue}
+    split_from: list[int] = []
+    unresolved: list[tuple[str, int, int, int]] = []
+    promoted = False  # a promotion's parent may also be parked: count that edge once
+
+    def is_parked(number: int) -> bool:
+        return (
+            _recorded_filing(connection, repo, number) is not None
+            or _trusted_parked_pr(read_issue(repo, number), trusted) is not None
+        )
+
+    def ancestry(total: IssueDepths) -> IssueAncestry:
+        recovered = tuple(
+            RecoveredFiling(
+                ticket_id, source,
+                _CYCLE if total == _CYCLE
+                else IssueDepths(total.followup_depth - below, total.split_depth - splits_below),
+            )
+            for ticket_id, source, below, splits_below in unresolved
+        )
+        return IssueAncestry(total, tuple(split_from), recovered)
+
+    while True:
+        parent: int | None
+        parked = split = follows = False
+        if (filing := _recorded_filing(connection, repo, issue)) is not None:
+            parent, parked = filing.source_issue, True
+        elif (recorded := _recorded_split(connection, repo, issue)) is not None:
+            parent, split = recorded.parent_issue, True
+        else:
+            source = read_issue(repo, issue)
+            body = source.body if (source.author or "").lower() in trusted else ""
+            if (parent := followup_parent(body)) is not None:
+                follows = True
+            elif (parent := split_parent(body)) is not None:
+                split = True
+            elif (pr := _trusted_parked_pr(source, trusted)) is not None:
+                parent, parked = fed_issue(connection, repo, pr), True
+            elif (parent := next(filter(is_parked, parked_on_issues(body)), None)) is not None:
+                follows = True
+        if parked or promoted:
+            followups += 1
+        splits += split
+        if parent is None:
+            return ancestry(IssueDepths(followups, splits))
+        if filing is not None and filing.depths is None:
+            unresolved.append((filing.ticket_id, parent, followups, splits))
+        if parent in seen:
+            return ancestry(_CYCLE)
+        if filing is not None and (stored := filing.depths) is not None:
+            if stored.followup_depth >= CYCLE_DEPTH:
+                return ancestry(_CYCLE)
+            return ancestry(IssueDepths(followups + stored.followup_depth, splits + stored.split_depth))
+        if split and not followups:
+            split_from.append(parent)
+        promoted = follows
+        seen.add(parent)
+        issue = parent
+
+
+def store_recovered_filings(
+    connection: sqlite3.Connection, repo: str, recovered: Iterable[RecoveredFiling]
+) -> None:
+    """Save the depths on each of the PR's rows that lacks them or was stored for the PR's own number."""
+    connection.executemany(
+        """
+        UPDATE followup_filings SET source_issue = ?, followup_depth = ?, split_depth = ?
+        WHERE repo = ? AND ticket_id = ?
+          AND (source_issue IS NULL OR CAST(source_issue AS TEXT) = ticket_id
+               OR (source_issue = ? AND (followup_depth IS NULL OR split_depth IS NULL)))
+        """,
+        [
+            (
+                row.source_issue, row.depths.followup_depth, row.depths.split_depth,
+                repo.lower(), row.ticket_id, row.source_issue,
+            )
+            for row in recovered
+        ],
+    )
+
+
+def _split_limit_reason(parent_of: Callable[[int], int | None], issue: int, limit: int) -> str | None:
+    seen = {issue}
+    for _ in range(limit):
+        parent = parent_of(issue)
+        if parent is None:
+            return None
+        if parent in seen:
+            return f"this ticket's split ancestry is a cycle through #{parent}, which counts as over split.max_depth"
+        seen.add(parent)
+        issue = parent
+    if limit == 0:
+        return "split.max_depth is 0, which turns automatic splitting off"
+    return f"this ticket is already at split depth {limit} and split.max_depth is {limit}"
 
 
 def pending_split_plans(connection: sqlite3.Connection, repo: str) -> frozenset[str]:
@@ -115,7 +325,7 @@ def pending_split_plans(connection: sqlite3.Connection, repo: str) -> frozenset[
     )
 
 
-def _split_parent_number(ticket: TrackedTicket) -> int | None:
+def source_issue_number(ticket: TrackedTicket) -> int | None:
     if not ticket.source_issue:
         return None
     raw = ticket.source_issue.removeprefix("#")
@@ -1044,6 +1254,7 @@ def _child_contract_defect(
 class _SplitCheck:
     parts: tuple[SplitPart, ...] = ()
     unmapped: str | None = None
+    capped: str | None = None
 
 
 def _intake_split(
@@ -1158,6 +1369,9 @@ class PlanPort(Protocol):
 
     @property
     def wake_routes(self) -> Mapping[str, Project]: ...
+
+    @property
+    def trusted_logins(self) -> Mapping[str, Mapping[str, frozenset[str]]]: ...
 
     def _effective_cap(
         self,
@@ -1310,6 +1524,9 @@ class PlanCoordinator:
             if mapped and over_size is not None
             else _SplitCheck()
         )
+        if check.capped is not None:
+            self._comment_split_limit(ticket, comment.id, check.capped)
+            over_size = f"{over_size}; {check.capped}"
         self.port._write_state_label(ticket, "plan-check")
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -1330,6 +1547,8 @@ class PlanCoordinator:
             ):
                 connection.commit()
                 return True, "stale-plan"
+            if over_size is not None:
+                self._record_plan_source(connection, ticket)
             if check.parts:
                 connection.execute(
                     """
@@ -1560,6 +1779,8 @@ class PlanCoordinator:
     ) -> _SplitCheck:
         if ticket.factory.tickets != "github" or not ticket.intake_label:
             return _SplitCheck()
+        if split_parts(plan_text) and (capped := self._split_limit(ticket)) is not None:
+            return _SplitCheck(capped=capped)
         return _intake_split(
             ticket,
             plan_text,
@@ -1567,6 +1788,54 @@ class PlanCoordinator:
             plan_url=plan_url,
             parent_labels=parent_labels,
         )
+
+    def _record_plan_source(self, connection: sqlite3.Connection, ticket: TrackedTicket) -> None:
+        """Keep the PR's source issue with its over-size plan, so split_undecided finds the PR
+        even when the poll has not recorded the source."""
+        if ticket.factory.tickets != "github" or ticket.source_issue is None:
+            return
+        connection.execute(
+            f"INSERT OR IGNORE INTO {SOURCES_TABLE} (repo, ticket_id, source, pr_number) VALUES (?, ?, ?, ?)",
+            (ticket.repo.lower(), ticket.ticket_id, ticket.source_issue, ticket.ticket_id),
+        )
+
+    def _split_limit(self, ticket: TrackedTicket) -> str | None:
+        limit = ticket.factory.split_max_depth
+        if limit is None:
+            return None
+        actions = self.port._review_actions(ticket)
+        trusted = trusted_github_logins(self.port.trusted_logins, self.port.wake_routes, ticket.repo)
+
+        def parent_of(issue: int) -> int | None:
+            with self.connect() as connection:
+                recorded = _recorded_split(connection, ticket.repo, issue)
+            if recorded is not None:
+                return recorded.parent_issue
+            source = actions.read_followup_issue(ticket.repo, issue)
+            return split_parent(source.body) if (source.author or "").lower() in trusted else None
+
+        return _split_limit_reason(parent_of, int(_split_issue_number(ticket)), limit)
+
+    def _comment_split_limit(
+        self, ticket: TrackedTicket, comment_id: str, reason: str, filed: tuple[int, ...] = ()
+    ) -> None:
+        self.port._review_actions(ticket).comment_once(
+            ticket, split_limit_comment(comment_id, reason, filed), split_limit_marker(comment_id)
+        )
+
+    def _record_filed_parts(self, ticket: TrackedTicket, pending: _PendingSplit) -> tuple[int, ...]:
+        """Record the lineage of each part an interrupted split already filed, filing none.
+
+        The feeder holds an unrecorded part only while its split is pending."""
+        actions = self.port._review_actions(ticket)
+        filed = tuple(
+            child
+            for number in range(1, len(split_parts(pending.plan_text)) + 1)
+            for child in actions.marked_issues(ticket.repo, split_marker(pending.comment_id, number), pending.since)
+        )
+        for child in filed:
+            self._record_split_lineage(ticket, child)
+        return filed
 
     def _pending_split(self, ticket: TrackedTicket) -> _PendingSplit | None:
         key = (ticket.repo.lower(), ticket.ticket_id)
@@ -1608,7 +1877,12 @@ class PlanCoordinator:
         ticket: TrackedTicket,
         pending: _PendingSplit,
         plan_url: str,
+        capped: str | None = None,
     ) -> None:
+        filed = self._record_filed_parts(ticket, pending)
+        if capped is not None:
+            self._comment_split_limit(ticket, pending.comment_id, capped, filed)
+        already = f"parts already filed: {', '.join(f'#{child}' for child in filed)}" if filed else None
         estimate = plan_estimate(pending.plan_text)
         over_size = (
             self._plan_over_size(ticket, estimate, plan_deletions(pending.plan_text))
@@ -1660,7 +1934,7 @@ class PlanCoordinator:
                 plan_url=plan_url,
                 plan_text=pending.plan_text,
                 generation=generation,
-                over_size=over_size or "auto-split rejected",
+                over_size="; ".join(filter(None, (over_size or "auto-split rejected", capped, already))),
             )
             connection.execute(
                 """
@@ -1692,7 +1966,7 @@ class PlanCoordinator:
     def _parent_issue_labels(
         self, ticket: TrackedTicket, actions: ReviewActions
     ) -> tuple[str, ...]:
-        parent = _split_parent_number(ticket)
+        parent = source_issue_number(ticket)
         read = getattr(actions, "issue_labels", None)
         if parent is None or read is None:
             return ()
@@ -1728,15 +2002,16 @@ class PlanCoordinator:
                 return
             ticket = _refresh_split_ticket(ticket)
             parent_labels = self._parent_issue_labels(ticket, actions)
-            parts = self._auto_split_parts(
+            check = self._auto_split_parts(
                 ticket,
                 pending.plan_text,
                 comment_id=comment_id,
                 plan_url=plan_url,
                 parent_labels=parent_labels,
-            ).parts
+            )
+            parts = check.parts
             if not parts:
-                self._park_rejected_split(ticket, pending, plan_url)
+                self._park_rejected_split(ticket, pending, plan_url, check.capped)
                 return
             labels = self._split_labels(ticket, parent_labels)
             numbers: list[int] = []
@@ -1961,19 +2236,10 @@ class PlanCoordinator:
 
     def latest_step(self, ticket: TrackedTicket) -> tuple[str, int] | None:
         with self.connect() as connection:
-            row = connection.execute(
-                """
-                SELECT recipient, generation FROM jobs
-                WHERE lower(repo) = ? AND ticket_id = ? AND action = 'plan'
-                  AND attempt = 1
-                ORDER BY created_at DESC, id DESC
-                LIMIT 1
-                """,
-                (ticket.repo.lower(), ticket.ticket_id),
-            ).fetchone()
-        if row is None:
+            lineage = step_lineage(connection, ticket.repo, ticket.ticket_id, ("plan",))
+        if not lineage:
             return None
-        return str(row["recipient"]), int(row["generation"])
+        return str(lineage[-1]["recipient"]), int(lineage[-1]["generation"])
 
 
 def gap_of(comment: Comment) -> tuple[str, str] | None:

@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from lib import device_sync, job_detail, lane_limit, routing_settings, skill_preflight, usage_readings, venue_routing
+from lib import (
+    device_sync,
+    job_detail,
+    lane_limit,
+    ownership,
+    routing_settings,
+    skill_preflight,
+    usage_readings,
+    venue_routing,
+)
 from lib.device_memory import MEMORY_WAIT
 from lib.device_sync import Blocked
 from lib.device_pool import (
@@ -33,6 +43,7 @@ from lib.device_pool import (
 )
 from lib.dispatch.constants import (
     HANDED_OFF_EXTERNALLY,
+    REVIEW_HELD_SECONDS,
     SETTLE_CLEARS,
     STACK_PARENT_CLOSED,
     STUCK_WAKE_FAILURE_LIMIT,
@@ -65,11 +76,14 @@ from lib.dispatch.helpers import (
     _stored_plan_mode,
     _writer_pairs,
     VENUE_ACTION_ROLE,
+    add_started_writers,
     fallback_candidate,
     local_has_capacity_on,
     prior_build_venue,
     resolve_venue_payload,
+    ticket_capabilities,
     routing_after_failover,
+    writers_note,
 )
 from lib.dispatch.qa import _carried_report
 from lib.dispatch.retry import _cancelled_slot_held, _harness_job_active, _has_running_job
@@ -92,6 +106,7 @@ from lib.job_state import (
     LINK_DROP_BACKOFF_SECONDS,
     MAX_LINK_DROP_REQUEUES,
     RELEASED_UNSTARTED,
+    REQUEUED_USAGE_LIMIT,
     RUN_DIED,
     STALE,
     LaggingEnd,
@@ -105,13 +120,16 @@ from lib.job_state import (
     link_drop_end,
     link_drop_requeues,
     link_drop_settled_at,
+    outage_end,
     read_placements,
     release_link_dropped,
     requeue_lagging,
     requeue_link_drop,
+    requeue_provider_outage,
     requeue_signed_out_run,
     requeue_unstarted,
     requeue_usage_limited,
+    requeues_for,
     signout_end,
     unstarted_too_long,
     usage_limit_end,
@@ -120,18 +138,28 @@ from lib.machines_yml import Device, MachinesConfig, orch_host
 from lib.max_actions import may_hand_off
 from lib.orch_yml import DEFAULT_JOB_TIMEOUT_MINUTES
 from lib.pre_ready import planned
+from lib.qa_proof_placement import (
+    ATTEMPT_UNCONFIRMED,
+    JOB_CAPABILITIES,
+    job_capabilities,
+    open_submission,
+    qualify_capabilities,
+)
 from lib.queue import (
+    CHECK_DEFERRED_EVENTS,
     CHECK_FAILED_EVENTS,
     CHECK_PASSED_EVENTS,
-    LOCAL_GATE_UNAVAILABLE,
+    CHECK_UNAVAILABLE_EVENTS,
     QA_RECIPIENT,
     RECIPIENTS,
     SLOTS_TABLE,
     STOPPED_BY_APPROVER,
+    SUBMITTED_INVALID,
     Job,
     JobRequest,
     QueueError,
     _job,
+    held_repos,
     job_venue,
     plan_round,
     restored_claim,
@@ -479,13 +507,31 @@ class JobsMixin:
                 return False
             harness = job.request.recipient
             allowed = pins.get(job.request.repo.lower())
-            return (
-                harness in HARNESSES
-                and bool(_serving_devices(config, harness, allowed))
-                and free_slots(config, harness, used, blocked, allowed=allowed) == 0
-            )
+            if harness not in HARNESSES or not _serving_devices(config, harness, allowed):
+                return False
+            if required := job_capabilities(job.request.detail):
+                allowed = self._capable_devices(config, harness, allowed, required)
+            return free_slots(config, harness, used, blocked, allowed=allowed) == 0
 
         return full
+
+    def _capable_devices(
+        self,
+        config: MachinesConfig,
+        harness: str,
+        allowed: Collection[str] | None,
+        required: Mapping[str, float],
+    ) -> frozenset[str]:
+        pairs = [
+            (account, device)
+            for device in _serving_devices(config, harness, allowed)
+            for account in config.accounts_on(device.name, harness)
+        ]
+        with self.queue.connect() as connection:
+            qualified, _ = qualify_capabilities(
+                connection, config, required, harness, pairs, self.queue.now()
+            )
+        return frozenset(device for _, device in qualified)
 
     def _memory_wait(self, config: MachinesConfig | None) -> Callable[[Job], str | None]:
         pool = getattr(self.devices, "pool", None)
@@ -818,7 +864,7 @@ class JobsMixin:
 
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job.id,)).fetchone()
-            if row is None or row["state"] != "queued":
+            if row is None or row["state"] != "queued" or open_submission(connection, job.id) is not None:
                 return False
             locked = _job(row, connection)
             request = locked.request
@@ -854,9 +900,11 @@ class JobsMixin:
                 return False
 
             detail = job_detail.as_object(request.detail)
-            routing = _detail_routing(request.detail)
-            if detail is None or routing is None:
+            if detail is None or _detail_routing(request.detail) is None:
                 return False
+            add_started_writers(connection, request.repo, request.ticket_id, detail["routing"])
+            routing = _detail_routing(json.dumps(detail))
+            assert routing is not None
             used = (
                 frozenset({request.recipient})
                 if disabled
@@ -926,7 +974,8 @@ class JobsMixin:
             if candidate is None:
                 recorded = decision("wait")
                 if disabled:
-                    self._park_off_harness_in_transaction(connection, locked)
+                    note = writers_note(picks.writers) if picks is not None and request.action == "review" else ""
+                    self._park_off_harness_in_transaction(connection, locked, note)
                 try:
                     connection.commit()
                 except sqlite3.Error as error:
@@ -944,6 +993,8 @@ class JobsMixin:
                     separators=(",", ":"), sort_keys=True,
                 ),
             )
+            if ticket is not None:
+                replacement = self._with_current_capabilities(connection, replacement, ticket)
             reason = "rerouted-disabled-harness" if disabled else "rerouted-exhausted-harness"
             recorded = decision("reroute", "unknown" if forced else placeable.basis(candidate.harness))
             self.queue.cancel(locked.id, reason, connection=connection)
@@ -960,7 +1011,9 @@ class JobsMixin:
                 self._log_job_event(locked, "queue-decision", recorded)
             return True
 
-    def _park_off_harness_in_transaction(self, connection: sqlite3.Connection, job: Job) -> None:
+    def _park_off_harness_in_transaction(
+        self, connection: sqlite3.Connection, job: Job, note: str = ""
+    ) -> None:
         """Cancel a queued job whose every eligible harness is off, and stick the ticket."""
         request = job.request
         reason = _no_eligible(request.action)
@@ -981,7 +1034,7 @@ class JobsMixin:
                 {
                     "project_bot": _detail_project_bot(request.detail),
                     "detail": f"{request.action} on {request.recipient}, which live routing turned off, "
-                    "has no eligible independent harness",
+                    f"has no eligible independent harness{note}",
                     "job_id": job.id,
                 },
                 separators=(",", ":"),
@@ -989,10 +1042,35 @@ class JobsMixin:
             ) if updated else None,
         )
 
-    def _refresh_retry_venue(
-        self, job: Job, request: JobRequest, polled: TrackedTicket | None
+    def _with_current_capabilities(
+        self, connection: sqlite3.Connection, request: JobRequest, ticket: TrackedTicket
     ) -> JobRequest:
-        """Re-evaluate execution venue for a T6 retry against live settings/overrides."""
+        """request, a copy of an earlier job's, with the host capabilities ticket needs now added to
+        its own. The venue is resolved again only when it needs one (#7728)."""
+        kind = _detail_field(request.detail, "kind")
+        if not job_capabilities(request.detail) and not ticket_capabilities(
+            ticket, action=request.action, kind=kind
+        ):
+            return request
+        return self._refresh_retry_venue(request, ticket, connection)
+
+    def _restamp_capabilities(
+        self, connection: sqlite3.Connection, job_id: str, ticket: TrackedTicket
+    ) -> None:
+        """Do the same in place for a job queued again, or moved to another harness, under its own id."""
+        row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        request = replace(_job(row, connection).request, detail=row["detail"])
+        current = self._with_current_capabilities(connection, request, ticket)
+        if current != request:
+            connection.execute("UPDATE jobs SET detail = ? WHERE id = ?", (current.detail, job_id))
+
+    def _refresh_retry_venue(
+        self,
+        request: JobRequest,
+        polled: TrackedTicket | None,
+        connection: sqlite3.Connection | None = None,
+    ) -> JobRequest:
+        """Re-evaluate execution venue for a retry against live settings/overrides."""
         if request.action not in VENUE_ACTION_ROLE or request.recipient == "grok":
             return request
         detail = job_detail.as_object(request.detail)
@@ -1001,7 +1079,12 @@ class JobsMixin:
         raw_kind = detail.get("kind")
         kind = raw_kind if isinstance(raw_kind, str) else None
         is_rebase = kind == "rebase"
-        with self._connect() as connection:
+        required = job_capabilities(request.detail)
+        if polled is not None:
+            required = {**required, **ticket_capabilities(polled, action=request.action, kind=kind)}
+        if required:
+            detail[JOB_CAPABILITIES] = required
+        with self._connect() if connection is None else contextlib.nullcontext(connection) as connection:
             pins = self._pins()
             head = self._head()
             now = self.queue.now()
@@ -1025,6 +1108,7 @@ class JobsMixin:
                     kind=kind,
                     is_rebase=is_rebase,
                     local_has_capacity=_has_cap,
+                    required_capabilities=required,
                 )
             else:
                 settings = venue_routing.live_settings(connection)
@@ -1058,12 +1142,13 @@ class JobsMixin:
                                 if request.action == "fix" and effective_action == "fix"
                                 else None
                             ),
+                            required_capabilities=tuple(required),
                         ),
                         settings,
                         ticket_override=override,
                     ).to_job_detail()
         if payload is None:
-            if "venue" not in detail:
+            if "venue" not in detail and required == job_capabilities(request.detail):
                 return request
             updated = {key: value for key, value in detail.items() if key != "venue"}
         else:
@@ -1114,6 +1199,9 @@ class JobsMixin:
             if request.recipient not in live_off:
                 return request
             placeable = self._harness_placeability(connection, placement, now)
+            add_started_writers(connection, request.repo, request.ticket_id, detail["routing"])
+            routing = _detail_routing(json.dumps(detail))
+            assert routing is not None
             builder, reviewer, picks = routing
             factory = None if polled is None else polled.factory_md or polled.factory
             kwargs = dict(
@@ -1140,7 +1228,8 @@ class JobsMixin:
             self._record_job_event_once(
                 job, f"retry-{_no_eligible(request.action)}",
                 f"{request.recipient} is turned off in live routing and no eligible "
-                "independent harness can take the T6 retry; it waits",
+                "independent harness can take the T6 retry; it waits"
+                + (writers_note(picks.writers) if picks is not None and request.action == "review" else ""),
             )
             return None
         updated = routing_after_failover(detail, request.action, candidate, job.id)
@@ -1174,6 +1263,8 @@ class JobsMixin:
                 if lane_limit.recipient_paused(connection, recipient, now, serving.get(recipient))
             }
             paused = lane_limit.paused_through(connection, now, serving)
+            held = held_repos(connection)
+            blocked = ownership.Blocked(connection)
         backed_off = self._backed_off_through()
         outstanding = self.queue.outstanding()
         queued = {job.id: job.request.recipient for job in outstanding if job.state == "queued"}
@@ -1181,6 +1272,11 @@ class JobsMixin:
             if queued.get(job_id) != recipient:
                 del self._eligible_at[job_id]
         for job in outstanding:
+            if job.state == "queued" and (
+                job.request.repo.lower() in held or blocked(job.request.repo, job.request.ticket_id)
+            ):
+                self._restart_queue_wait(job, now)
+                continue
             try:
                 if job.state == "queued" and self._failover_exhausted(job, placement, now):
                     continue
@@ -1194,6 +1290,7 @@ class JobsMixin:
                 or account_held(job)
             ):
                 self._restart_queue_wait(job, now)
+                self._tell_review_held(job, now)
                 continue
             # A queued job's last_activity_at is its queue-wait start: when
             # it was queued, or when a claim that never started was released
@@ -1225,10 +1322,38 @@ class JobsMixin:
                 if not self.queue.mark_timed_out(job) and job.state == "running":
                     self._note_timeout_held(job, now)
         for job in self.queue.unhandled_failures():
-            self._t6(job)
+            # A held repo's failed job waits for the update: its retry could not start.
+            if job.request.repo.lower() not in held and not blocked(job.request.repo, job.request.ticket_id):
+                self._t6(job)
         self._ensure_all_stuck_wakes()
         self._deliver_grok_jobs(deferred_grok_jobs)
         self.inbox.drain()
+
+    def _tell_review_held(self, job: Job, now: float) -> None:
+        """Wake Grok once for a review that usage limits held past REVIEW_HELD_SECONDS:
+        its queue wait restarts every poll, so it never times out."""
+        request = job.request
+        ticket = self._polled.get((request.repo.lower(), request.ticket_id))
+        if (
+            request.action != "review"
+            or ticket is None
+            or now - job.created_at < REVIEW_HELD_SECONDS
+            or venue_held(request.detail)
+        ):
+            return
+        self.wake_grok_once(
+            ticket,
+            reason="blocked",
+            source_comment_id=request.source_comment_id,
+            detail=self._project_wake_detail(
+                ticket,
+                f"the review queued for {request.recipient} has waited {(now - job.created_at) / 3600:.0f} hours: "
+                "it is usage-limited and no other eligible harness can take it"
+                f"{writers_note(self._started_writers(ticket))}",
+            ),
+            head=request.head,
+            once_key=f"review-held:{job.id}",
+        )
 
     def _close_abandoned_jobs(self) -> None:
         """#109: a queued job on an abandoned ticket never starts.
@@ -1326,7 +1451,9 @@ class JobsMixin:
         drop in the same poll. #679: machines.yml is reloaded first. #1226:
         each device's memory is read and an over-limit device held. #1101:
         the account doctor runs when due. #2092: then each device probe down
-        past the health threshold queues one Grok wake. #2283: then, hourly,
+        past the health threshold queues one Grok wake. #7728: then the host
+        capabilities some project or queued job needs are probed when due.
+        #2283: then, hourly,
         the orch host's disk use raises or clears its flag. A failure of any
         step is recorded and never stops the poll.
         """
@@ -1362,6 +1489,12 @@ class JobsMixin:
                 check_reachability(self.queue.now())
             except Exception as exc:
                 self.record_poll_error("devices", "-", exc, prefix="device wake:")
+        check_capabilities = getattr(self.devices, "check_capabilities", None)
+        if check_capabilities is not None:
+            try:
+                check_capabilities(self.queue.now())
+            except Exception as exc:
+                self.record_poll_error("devices", "-", exc, prefix="host capabilities:")
         check_disk = getattr(self.devices, "check_disk", None)
         if check_disk is not None:
             try:
@@ -1444,7 +1577,7 @@ class JobsMixin:
                     placement is not None
                     and facts.runner_alive is False
                     and facts.worker_gone is False
-                    and (handoff := self._handoff_candidate(job, skip_unread=True)) is not None
+                    and (handoff := self._handoff_candidate(job, skip_unread=True, posted=True)) is not None
                 ):
                     self._fail_with_leftovers(job, placement.runner_pid, handoff.comment, now)
                 elif state == DEAD:
@@ -1622,8 +1755,8 @@ class JobsMixin:
         self, job: Job, runner_pid: int | None, handoff: Comment, now: float
     ) -> None:
         """#1209: fail a job whose runner is gone and whose handoff is posted,
-        while leftovers keep its worker check RUNNING, so T6 settles it from
-        that handoff and the orphan sweep stops its scope."""
+        while leftovers keep its worker check RUNNING, so T6 settles or retries
+        it and the orphan sweep stops its scope."""
         kind = parse_comment(handoff.body).as_dict()["kind"]
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -1823,6 +1956,8 @@ class JobsMixin:
             return
         if not queue_owned and self._usage_limit_handled(job):
             return
+        if not queue_owned and self._outage_handled(job):
+            return
         if not queue_owned and self._signout_handled(job):
             return
         link_drop = self._link_drop(job)
@@ -1880,7 +2015,7 @@ class JobsMixin:
                 head=job.request.head,
                 detail=_retry_detail(job),
             )
-            request = self._refresh_retry_venue(job, request, polled)
+            request = self._refresh_retry_venue(request, polled)
             try:
                 request = self._retarget_disabled_retry(job, request, polled)
             except RoutingConfigError as error:
@@ -1889,13 +2024,7 @@ class JobsMixin:
                 return
             if request is None:
                 return
-            self.queue.enqueue_retry(
-                job.id,
-                request,
-                dedupe_key=(
-                    f"t6-retry:{job.id}:g{generation}"
-                ),
-            )
+            self._enqueue_retry(job, request)
             return
         if self._is_advisory_evidence_job(job, polled):
             self._record_job_event_once(
@@ -1987,15 +2116,20 @@ class JobsMixin:
         """#367: a run that hit its account's usage limit requeues the same
         row at once with nothing charged; placement skips that account's
         devices, and the lane gate in claim_order holds it while every
-        account serving the lane is limited (#772). True when T6 handled the job."""
+        account serving the lane is limited (#772). It does so at most
+        MAX_SAME_LIMIT_REQUEUES times for one reset time, or for limits with
+        none. True when T6 handled the job."""
         serving = self._serving().get(job.request.recipient)
         with self._connect() as connection:
             detail = usage_limit_end(connection, job.id)
             limit = lane_limit.recipient_paused(
                 connection, job.request.recipient, self.queue.now(), serving
             )
-        if detail is None:
-            return False
+            if detail is None:
+                return False
+            same = lane_limit.NO_RESET if detail.endswith(lane_limit.NO_RESET) else detail
+            if requeues_for(connection, job.id, REQUEUED_USAGE_LIMIT, same) >= lane_limit.MAX_SAME_LIMIT_REQUEUES:
+                return False
         if job.request.action == "review" and self._review_retry_waits(job):
             return True
         if limit is not None:
@@ -2006,6 +2140,25 @@ class JobsMixin:
             result = requeue_usage_limited(
                 connection, job.id, now=self.queue.now(), reason=detail
             )
+            connection.commit()
+        if result is not None:
+            self._log_job_event(job, *result)
+        return True
+
+    def _outage_handled(self, job: Job) -> bool:
+        """A run that ended on a provider outage requeues the same row with
+        nothing charged, MAX_OUTAGE_REQUEUES times at most; the hold on its
+        account paces it like a usage limit. True when T6 handled the job."""
+        with self._connect() as connection:
+            outage = outage_end(connection, job.id)
+        if outage is None or outage[1] >= lane_limit.MAX_OUTAGE_REQUEUES:
+            return False
+        if job.request.action == "review" and self._review_retry_waits(job):
+            return True
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            release_link_dropped(connection, job.id)
+            result = requeue_provider_outage(connection, job.id, now=self.queue.now(), reason=outage[0])
             connection.commit()
         if result is not None:
             self._log_job_event(job, *result)
@@ -2207,7 +2360,8 @@ class JobsMixin:
 
         A review's is a verdict from the job's recipient for the job's head
         (as a prefix, like every head compare) and round, or its questions; a
-        review job with no round or no head takes none. A builder's is from
+        review job with no round or no head takes none. A code review's APPROVE
+        needs its own job's `done`, so T6 runs that review again. A builder's is from
         the job's recipient. Questions count only when T5's _asks_questions
         finds questions in them. A plan
         counts only for the round the job posts, the one T1P accepts. A build
@@ -2222,9 +2376,34 @@ class JobsMixin:
             return None
         return _HANDOFF_UNREAD if candidate.unread else candidate.comment
 
+    def _handoff_refused(self, ticket: TrackedTicket, comment_id: str) -> bool:
+        """`orch job done` refused this comment (submitted-invalid), so it settles
+        no job. Keyed on the comment: a T6 retry cannot settle with it either."""
+        prefix = f"handoff {comment_id}:"
+        with self._connect() as connection:
+            return (
+                connection.execute(
+                    """
+                    SELECT 1 FROM job_events
+                    WHERE repo = ? AND ticket_id = ? AND event = ?
+                      AND substr(detail, 1, ?) = ?
+                    LIMIT 1
+                    """,
+                    (ticket.repo.lower(), ticket.ticket_id, SUBMITTED_INVALID, len(prefix), prefix),
+                ).fetchone()
+                is not None
+            )
+
     def _handoff_candidate(
-        self, job: Job, ticket: TrackedTicket | None = None, *, skip_unread: bool = False
+        self,
+        job: Job,
+        ticket: TrackedTicket | None = None,
+        *,
+        skip_unread: bool = False,
+        posted: bool = False,
     ) -> HandoffCandidate | None:
+        """posted: also a handoff that cannot settle the job but shows its worker
+        answered, so a job whose runner is gone is failed and its slot freed."""
         if ticket is None:
             ticket = self._polled.get((job.request.repo.lower(), job.request.ticket_id))
         if ticket is None:
@@ -2270,6 +2449,12 @@ class JobsMixin:
             outcome = self._handled_outcome(ticket, item.id)
             if outcome is None and item.edited_at is not None:
                 continue
+            if (
+                not posted
+                and fields.get("verdict") not in ("REVISE", "BLOCKED")
+                and self._handoff_refused(ticket, item.id)
+            ):
+                continue
             if kind == "questions":
                 if (
                     (update and not after_source)
@@ -2291,6 +2476,8 @@ class JobsMixin:
                 if is_evidence:
                     if not self._may_settle_evidence_check(ticket, job, item):
                         continue
+                elif not posted and fields.get("verdict") == "APPROVE":
+                    continue
                 elif self._is_evidence_job_handoff(ticket, item.id):
                     continue
             elif kind == "plan":
@@ -2360,9 +2547,9 @@ class JobsMixin:
     def _head_checks_unmet(self, ticket: TrackedTicket, comment_id: str) -> bool:
         """A ready settles no job (#503, #1463) once any of its head checks
         failed, or while a check factory.md plans for this PR never passed.
-        An unavailable local_gate counts as met here: T2 holds that ready as
-        local-gate-waiting (#1464). Keyed on the comment, not the job, so a
-        T6 retry cannot settle with it."""
+        An unavailable check, or one left to CI, counts as met here: T2 holds
+        that ready until a later try or CI decides (#1464). Keyed on the
+        comment, not the job, so a T6 retry cannot settle with it."""
         prefix = f"handoff {comment_id}:"
         with self._connect() as connection:
             events = {
@@ -2370,19 +2557,20 @@ class JobsMixin:
                 for row in connection.execute(
                     """
                     SELECT DISTINCT event FROM job_events
-                    WHERE repo = ? AND ticket_id = ? AND event IN (?, ?, ?, ?, ?)
+                    WHERE repo = ? AND ticket_id = ? AND event IN (?, ?, ?, ?, ?, ?, ?)
                       AND substr(detail, 1, ?) = ?
                     """,
                     (
                         ticket.repo.lower(), ticket.ticket_id, *CHECK_FAILED_EVENTS,
-                        *CHECK_PASSED_EVENTS, LOCAL_GATE_UNAVAILABLE, len(prefix), prefix,
+                        *CHECK_PASSED_EVENTS, *CHECK_UNAVAILABLE_EVENTS, *CHECK_DEFERRED_EVENTS,
+                        len(prefix), prefix,
                     ),
                 )
             }
         if events.intersection(CHECK_FAILED_EVENTS):
             return True
         return any(
-            check.passed_event not in events and check.unavailable_event not in events
+            events.isdisjoint((check.passed_event, check.unavailable_event, check.deferred_event))
             for check in planned(ticket.factory, ticket.pr_base)
         )
 
@@ -2687,16 +2875,26 @@ class JobsMixin:
             return True
         if request is None:
             return True
-        with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            release_link_dropped(connection, job.id)
-            connection.commit()
-        self.queue.enqueue_retry(
+        self._enqueue_retry(job, request, release_link_drop=True)
+        return True
+
+    def _enqueue_retry(self, job: Job, request: JobRequest, *, release_link_drop: bool = False) -> None:
+        def signaled() -> sqlite3.Row | None:
+            with self._connect() as connection:
+                return connection.execute(
+                    "SELECT detail FROM job_events WHERE job_id = ? AND event = ?",
+                    (job.id, ATTEMPT_UNCONFIRMED),
+                ).fetchone()
+
+        before = signaled()
+        queued = self.queue.enqueue_retry(
             job.id,
             request,
-            dedupe_key=f"t6-retry:{job.id}:g{generation}",
+            dedupe_key=f"t6-retry:{job.id}:g{request.generation}",
+            release_link_drop=release_link_drop,
         )
-        return True
+        if queued is None and before is None:
+            self._log_job_event(job, ATTEMPT_UNCONFIRMED, signaled()["detail"])
 
     def _is_advisory_evidence_job(
         self, job: Job, ticket: TrackedTicket | None = None

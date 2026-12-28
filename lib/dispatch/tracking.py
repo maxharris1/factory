@@ -6,7 +6,7 @@ import sqlite3
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import replace
 
-from lib import merged_sources, verify_upkeep
+from lib import merged_sources, ownership, verify_upkeep
 from lib.dispatch.constants import (
     _NOT_FINISHED,
     HANDED_OFF_EXTERNALLY,
@@ -21,7 +21,7 @@ from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, PollSource, TicketRef, TrackedTicket
 from lib.handoff import HandoffError, parse_comment
 from lib.pr_title import SOURCES_TABLE, TITLE_LIMIT, prefixed
-from lib.queue import QA_RECIPIENT, _has_table
+from lib.queue import QA_RECIPIENT, _has_table, held_repos
 
 
 def _staggered_first_read(now: float, key: tuple[str, str]) -> float:
@@ -375,7 +375,7 @@ class TrackingMixin:
         tracker: str,
     ) -> None:
         for ticket in candidates:
-            if ticket.factory.tickets != tracker:
+            if ticket.factory.tickets != tracker or not self.ownership.ours_to_track(ticket.repo, ticket.ticket_id):
                 continue
             for item in sorted(
                 ticket.comments,
@@ -547,6 +547,13 @@ class TrackingMixin:
                 """,
                 (HANDED_OFF_EXTERNALLY,),
             ).fetchall()
+            held_back = held_repos(connection)
+            blocked = ownership.Blocked(connection)
+        rows = [
+            row for row in rows
+            if str(row["repo"]).lower() not in held_back
+            and not blocked.unread(str(row["repo"]), str(row["ticket_id"]))
+        ]
         refs: list[TicketRef] = []
         held: list[TicketRef] = []
         probed: list[TicketRef] = []

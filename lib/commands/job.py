@@ -9,11 +9,14 @@ import re
 import sqlite3
 import sys
 import time
+from contextlib import closing
 from dataclasses import asdict
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
 from lib import (
+    config_home,
     harness_report,
     job_token,
     trace,
@@ -38,20 +41,15 @@ from lib.handoff_check import (
     gh_reader,
     problems as handoff_problems,
     ready_at,
+    turned_down,
 )
-from lib.pre_ready import (
-    ContextUnavailable,
-    HeadCheck,
-    PreReadyResult,
-    check_environ,
-    checks_for,
-    committed_checkout,
-    first_failure,
-)
+from lib.pre_ready import HeadCheckRecorder, Unmet, committed_checkout, first_unmet
+from lib.pre_ready_ci import clean_update_target, left_to_run
 from lib.queue import (
     MAX_INVALID_HANDOFFS,
     SUBMITTED_INVALID,
     ClaimProofError,
+    JobRequest,
     Proof,
     QueueError,
     SQLiteJobQueue,
@@ -64,6 +62,8 @@ from lib.wait import (
     recipient_for,
     retry_locked,
 )
+from lib.write_gate import recorded_refusal
+from lib.commands import common
 from lib.commands.common import (
     DB_ENV,
     ROOT,
@@ -164,7 +164,7 @@ def _check_handoff(
     None when it does. A read that fails (GitHub, orch.yml) exits 1 and
     records nothing; a handoff that does not fit is submitted-invalid,
     exits 1, and the MAX_INVALID_HANDOFFS-th fails the job for T6. An
-    unavailable local_gate is recorded and the job is done (#1464)."""
+    head check that could not run is recorded and the job is done (#1464)."""
     if args.handoff is None:
         return None
     try:
@@ -173,7 +173,8 @@ def _check_handoff(
             if row is None or row["state"] != "running":
                 return None
             job = job_from_row(row, connection)
-        config_path = args.orch if args.orch is not None else ROOT / "orch.yml"
+            rejected = turned_down(connection, job, args.handoff)
+        config_path = config_home.orch_yml(args.orch, root=ROOT)
         config, findings = load_orch_yml(config_path, allow_placeholders=True)
         errors = [item.message for item in findings if item.severity == "error"]
         if config is None or errors:
@@ -181,28 +182,31 @@ def _check_handoff(
         expected = expected_for(job, args.bot)
         read = gh_reader()
         found = handoff_problems(expected, args.handoff, read, config.trusted_logins)
+        if rejected is not None:
+            found.append(rejected)
         event, checked = SUBMITTED_INVALID, None
         if not found:
-            failed = _head_check_failure(queue, args, proof, config, expected, read)
+            failed = _head_check_failure(queue, args, proof, config, expected, read, job.request)
             if failed is None:
                 return None
-            check, checked = failed
+            checked = failed.result
             if checked.outcome == "unavailable":
-                retry_locked(
-                    lambda: queue.record_head_check(
-                        args.job_id, event=check.unavailable_event, comment_id=args.handoff,
-                        head=checked.head, reason=checked.reason, proof=proof,
+                for missed, why in failed.unavailable:
+                    retry_locked(
+                        lambda missed=missed, why=why: queue.record_head_check(
+                            args.job_id, event=missed, comment_id=args.handoff,
+                            head=checked.head, reason=why, proof=proof,
+                        )
                     )
-                )
                 print(
-                    f"{prog}: {check.name} unavailable {args.handoff}: {checked.reason}; "
+                    f"{prog}: {failed.name} unavailable {args.handoff}: {checked.reason}; "
                     "the ticket waits for a device that can run it",
                     file=sys.stderr,
                 )
                 if checked.tail:
                     print(checked.tail, file=sys.stderr)
                 return None
-            found, event = [f"{check.name} failed: {checked.reason}"], check.failed_event
+            found, event = [f"{failed.name} failed: {checked.reason}"], failed.failed_event
         count, job = retry_locked(
             lambda: queue.record_invalid_handoff(
                 args.job_id,
@@ -216,7 +220,7 @@ def _check_handoff(
     except ClaimProofError as exc:
         print(f"{prog}: {exc}", file=sys.stderr)
         return 2
-    except (ReadError, ContextUnavailable, ValueError, sqlite3.Error, OSError) as exc:
+    except (ReadError, ValueError, sqlite3.Error, OSError) as exc:
         print(f"{prog}: {' '.join(str(exc).split()) or type(exc).__name__}", file=sys.stderr)
         return 1
     print(f"{prog}: submitted-invalid {args.handoff}: {'; '.join(found)}", file=sys.stderr)
@@ -243,31 +247,33 @@ def _head_check_failure(
     config: OrchConfig,
     expected: Expected,
     read: Read,
-) -> tuple[HeadCheck, PreReadyResult] | None:
+    request: JobRequest,
+) -> Unmet | None:
     """#503, #1463: a fitting ready runs the base factory.md's head checks in
     a throwaway checkout of the ready's head made from the job's worktree,
-    recording each pass. None when
-    every check passed or there is nothing to run."""
+    recording each pass. A check required CI already proved there is recorded
+    without a run. None when every check passed or there is nothing to run."""
     ready = ready_at(expected, args.handoff, read)
     if ready is None:
         return None
-    checks = checks_for(waiter.GhContextSource(config), expected.repo, ready.base)
-    if not checks:
-        return None
-    worktree = Path(os.environ.get("ORCH_JOB_WORKTREE") or os.getcwd())
-    with committed_checkout(worktree, ready.head) as checkout:
-        return first_failure(
-            checks,
-            checkout,
-            ready.head,
-            check_environ(os.environ, approvals(config)),
-            lambda check: retry_locked(
-                lambda: queue.record_head_check(
-                    args.job_id, event=check.passed_event, comment_id=args.handoff,
-                    head=ready.head, proof=proof,
-                )
-            ),
-        )
+
+    record = HeadCheckRecorder(queue, args.job_id, args.handoff, ready.head, proof)
+    made = os.environ.get("ORCH_JOB_WORKTREE")
+    checkout = partial(committed_checkout, Path(made or os.getcwd()), ready.head, factory_made=bool(made))
+    return first_unmet(
+        waiter.GhContextSource(config),
+        expected.repo,
+        ready.base,
+        ready.head,
+        checkout,
+        approvals(config),
+        record.passed,
+        lambda checks: left_to_run(
+            checks, expected.repo, ready, read, record.passed,
+            lambda line: print(f"orch job done: {line}", file=sys.stderr),
+            clean_update=clean_update_target(queue, request, checkout, record.deferred),
+        ),
+    )
 
 
 def _job_cancel(argv: list[str]) -> int:
@@ -324,7 +330,7 @@ def _retry(argv: list[str]) -> int:
     parser.add_argument("--reason", required=True)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--db", type=Path)
-    parser.add_argument("--machines", type=Path, default=ROOT / "machines.yml")
+    parser.add_argument("--machines", type=Path, default=config_home.machines_yml(root=ROOT))
     args = parser.parse_args(argv)
     reason = args.reason.strip()
     if not reason:
@@ -347,6 +353,10 @@ def _retry(argv: list[str]) -> int:
         if refusal is not None:
             print(f"{prog}: {repo}#{number} {refusal}", file=sys.stderr)
             return 1
+    foreign = _foreign_ticket(args.db or os.environ.get(DB_ENV), repo, number)
+    if foreign is not None:
+        print(f"{prog}: {repo}#{number} is not this Factory's: {foreign}", file=sys.stderr)
+        return 1
     body = f"{format_header(RETRY_HEADER)}\n\nRetry requested: {reason}\n"
     try:
         comment_id = GitHubIntakeClient().post_comment(repo, number, body)
@@ -450,6 +460,20 @@ def _harness_report(argv: list[str]) -> int:
     else:
         print(harness_report.render(rows))
     return 0
+
+
+def _foreign_ticket(db: Path | str | None, repo: str, number: int) -> str | None:
+    if not db or not Path(db).is_file():
+        try:
+            shared = {item.repo.lower() for item in common._runtime_config(None).projects if item.shared_repo}
+        except (ValueError, OSError) as exc:
+            return f"no dispatcher database (pass --db or set {DB_ENV}), and {exc}"
+        return f"no dispatcher database says so (pass --db or set {DB_ENV})" if repo.lower() in shared else None
+    try:
+        with closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as connection:
+            return recorded_refusal(connection, repo, str(number))
+    except sqlite3.Error as exc:
+        return f"cannot read {db}: {' '.join(str(exc).split())}"
 
 
 def _retry_refusal(

@@ -10,12 +10,12 @@ configured environment variable at request time.
 
 Reads:
 * ahead_commits, open_pull_commits and pull_commits: for the
-  stacked-branch hold (#205), a branch's commits past its base, every open
-  PR's first 100 commits, and all of one PR's commits;
+  stacked-branch hold (#205), a branch's commits past its base, the first 100
+  commits of every open PR whose head is in the repo, and all of one PR's commits;
 * github_intake: open issues carrying the label (`issues?labels=`), and for
-  each, who applied the label: the actor of the latest `labeled` event for
-  that label (`issues/<n>/events`). That lookup is cached on the issue's
-  updated_at, which GitHub bumps on every label change;
+  each the caller takes, who applied the label: the actor of the latest
+  `labeled` event for that label (`issues/<n>/events`). That lookup is cached
+  on the issue's updated_at, which GitHub bumps on every label change;
 * linear_intake: issues in any of a repo's projects and in the workflow
   state (assigned to a listed user, for a project with linear_assignees),
   every page of them, and for each, who moved it there: the actor of the
@@ -50,6 +50,7 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, TypeVar
 from urllib.parse import quote
@@ -74,6 +75,7 @@ from lib.github_actions import (
     _repo_path,
     _status,
 )
+from lib.outbound import mask
 from lib.update_check import StackUnbounded
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -146,7 +148,7 @@ OPEN_PULLS_MAX_PAGES = 20
 OPEN_PULL_COMMITS_QUERY = (
     "query($owner: String!, $name: String!, $after: String) "
     "{ repository(owner: $owner, name: $name) { pullRequests(states: OPEN, first: 50, after: $after) "
-    "{ nodes { number baseRefName headRefName headRefOid commits(first: 100) { totalCount nodes { commit { oid } } } } "
+    "{ nodes { number isCrossRepository baseRefName headRefName headRefOid commits(first: 100) { totalCount nodes { commit { oid } } } } "
     "pageInfo { hasNextPage endCursor } } } }"
 )
 OPEN_PULLS_TTL = 60.0
@@ -188,6 +190,15 @@ def _text(value: object) -> str:
     return value if isinstance(value, str) else ""
 
 
+def assignee_logins(item: Mapping[str, Any]) -> tuple[str, ...] | None:
+    """A GitHub issue's assignees; None when the answer does not list them.
+    An assignee without a readable login still counts, as ""."""
+    listed = item.get("assignees")
+    if not isinstance(listed, list):
+        return None
+    return tuple(_text(entry.get("login")) if isinstance(entry, dict) else "" for entry in listed)
+
+
 def _issue_items(pages: Sequence[object]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for page in pages:
@@ -205,12 +216,15 @@ def _issue_items(pages: Sequence[object]) -> list[dict[str, Any]]:
 
 
 def _issue_record(item: dict[str, Any]) -> IssueRecord:
-    reason = item.get("state_reason")
+    reason, user = item.get("state_reason"), item.get("user")
+    author = user.get("login") if isinstance(user, dict) else None
     return IssueRecord(
         number=item["number"],
         state=_text(item.get("state")),
         reason=reason if isinstance(reason, str) else None,
         body=_text(item.get("body")),
+        author=author if isinstance(author, str) else None,
+        assignees=assignee_logins(item) or (),
     )
 
 
@@ -224,6 +238,10 @@ def _branch_path(branch: str) -> str:
     return quote(branch, safe="/")
 
 
+# A page's ETag, how many items it listed and its closed issues.
+_ClosedPage = tuple[str | None, tuple[int, tuple[IssueRecord, ...]]]
+
+
 class GitHubIntakeClient(GitHubReviewActions):
     """The feeder's GitHub reads and writes, on the adapter's gh seam."""
 
@@ -235,14 +253,18 @@ class GitHubIntakeClient(GitHubReviewActions):
     ):
         super().__init__(*args, **kwargs)
         self.list_pages = list_pages
-        self._applied: dict[tuple[str, int, str, str], str | None] = {}
+        self._closed_pages: dict[str, tuple[float, dict[str, _ClosedPage]]] = {}
+        self._applied: dict[tuple[str, int, str, str], tuple[str | None, float | None]] = {}
         self.clock: Callable[[], float] = time.monotonic
         self._open_pull_pages: dict[
             tuple[str, str | None], tuple[float, dict[int, OpenPull], str | None]
         ] = {}
         self._compare_pages: dict[tuple[str, str, str, int], tuple[float, int, tuple[str, ...]]] = {}
 
-    def github_intake(self, repo: str, label: str) -> list[IntakeIssue]:
+    def github_intake(
+        self, repo: str, label: str, takes: Callable[[IntakeIssue], bool] | None = None
+    ) -> list[IntakeIssue]:
+        """An issue `takes` refuses keeps applied_by None: its events are not read."""
         path = _repo_path(repo)
         found: list[IntakeIssue] = []
         endpoint = f"{path}/issues?state=open&labels={quote(label, safe='')}&per_page=100"
@@ -262,30 +284,46 @@ class GitHubIntakeClient(GitHubReviewActions):
                 )
                 if label not in labels:
                     continue
-                found.append(
-                    IntakeIssue(
-                        repo=repo,
-                        tracker="github",
-                        key=str(number),
-                        title=_text(item.get("title")),
-                        body=_text(item.get("body")),
-                        labels=labels,
-                        created_at=_epoch(item.get("created_at")),
-                        applied_by=self._applied_by(
-                            repo, number, label, _text(item.get("updated_at"))
-                        ),
-                        url=_text(item.get("html_url")) or None,
-                    )
+                issue = IntakeIssue(
+                    repo=repo,
+                    tracker="github",
+                    key=str(number),
+                    title=_text(item.get("title")),
+                    body=_text(item.get("body")),
+                    labels=labels,
+                    created_at=_epoch(item.get("created_at")),
+                    applied_by=None,
+                    url=_text(item.get("html_url")) or None,
+                    assignees=assignee_logins(item) or (),
+                    author=(item.get("user") or {}).get("login"),
                 )
+                if takes is None or takes(issue):
+                    applied_by, applied_at = self._applied_by(repo, number, label, _text(item.get("updated_at")))
+                    issue = replace(issue, applied_by=applied_by, applied_at=applied_at)
+                found.append(issue)
         return found
 
     def closed_issues_since(self, repo: str, since: float) -> tuple[IssueRecord, ...]:
+        """The feeder's cursor moves only when an issue closes, so an idle repo asks
+        for the same listing every poll: each page is read again only if it changed."""
         stamp = datetime.fromtimestamp(since, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        endpoint = f"{_repo_path(repo)}/issues?state=closed&since={stamp}&per_page=100"
-        items = _issue_items(self._pages(endpoint))
-        return tuple(
-            _issue_record(item) for item in items if _epoch(item.get("closed_at")) >= since
-        )
+
+        def parse(document: object) -> tuple[int, tuple[IssueRecord, ...]]:
+            items = _issue_items([document])
+            records = (_issue_record(item) for item in items if _epoch(item.get("closed_at")) >= since)
+            return len(document) if isinstance(document, list) else 0, tuple(records)
+
+        held_since, held = self._closed_pages.get(repo.lower(), (since, {}))
+        if held_since != since:
+            held = {}
+        read: dict[str, _ClosedPage] = {}
+        while True:
+            endpoint = f"{_repo_path(repo)}/issues?state=closed&since={stamp}&per_page=100&page={len(read) + 1}"
+            read[endpoint] = self._read_unless_unchanged(endpoint, held.get(endpoint), parse)
+            if read[endpoint][1][0] < 100:
+                break
+        self._closed_pages[repo.lower()] = since, read
+        return tuple(record for _, (_, records) in read.values() for record in records)
 
     def split_children(self, repo: str, parent: int) -> tuple[IssueRecord, ...]:
         name = _repo_path(repo).removeprefix("repos/")
@@ -341,11 +379,18 @@ class GitHubIntakeClient(GitHubReviewActions):
             raise GitHubAdapterError(f"{repo}#{number} is not an issue")
         return _issue_record(items[0])
 
-    def _applied_by(self, repo: str, number: int, label: str, updated_at: str) -> str | None:
+    def open_labelled(self, repo: str, label: str) -> list[IssueRecord]:
+        """The open issues carrying label, lowest number first."""
+        endpoint = f"{_repo_path(repo)}/issues?state=open&labels={quote(label, safe='')}&per_page=100"
+        return sorted(map(_issue_record, _issue_items(self._pages(endpoint, use_cache=False))), key=lambda i: i.number)
+
+    def _applied_by(
+        self, repo: str, number: int, label: str, updated_at: str
+    ) -> tuple[str | None, float | None]:
         key = (repo.lower(), number, label, updated_at)
         if key in self._applied:
             return self._applied[key]
-        actor: str | None = None
+        applied: tuple[str | None, float | None] = (None, None)
         for page in self._pages(f"{_repo_path(repo)}/issues/{number}/events?per_page=100"):
             if not isinstance(page, list):
                 raise GitHubAdapterError("issue events page is not a list")
@@ -357,9 +402,9 @@ class GitHubIntakeClient(GitHubReviewActions):
                     and event["label"].get("name") == label
                 ):
                     login = (event.get("actor") or {}).get("login")
-                    actor = login if isinstance(login, str) else None
-        self._applied[key] = actor
-        return actor
+                    applied = (login if isinstance(login, str) else None, _epoch(event.get("created_at")))
+        self._applied[key] = applied
+        return applied
 
     def ref_statuses(self, refs: Collection[Ref]) -> dict[Ref, RefStatus]:
         """Whether each GitHub issue or PR is done: one cached GraphQL read
@@ -596,7 +641,11 @@ class GitHubIntakeClient(GitHubReviewActions):
         listed = _graphql_repository(document).get("pullRequests")
         if not isinstance(listed, dict) or not isinstance(listed.get("nodes"), list):
             raise GitHubAdapterError("open pull request read returned no pull requests")
-        pulls = dict(_open_pull(node) for node in listed["nodes"])
+        # Only a branch of this repository can be part of a stack.
+        pulls = dict(
+            _open_pull(node) for node in listed["nodes"]
+            if not (isinstance(node, dict) and node.get("isCrossRepository") is True)
+        )
         page = listed.get("pageInfo")
         following = None
         if isinstance(page, dict) and page.get("hasNextPage") is True:
@@ -722,6 +771,19 @@ class GitHubIntakeClient(GitHubReviewActions):
         if not isinstance(body, str):
             raise GitHubAdapterError("pull request body is not readable")
         return body
+
+    def pull_owner_facts(self, repo: str, number: int) -> tuple[str, str]:
+        """(author login, body)."""
+        pull = self._json(f"{_repo_path(repo)}/pulls/{int(number)}")
+        author = (pull.get("user") or {}).get("login") if isinstance(pull, dict) else None
+        body = (pull.get("body") or "") if isinstance(pull, dict) else None
+        if not isinstance(author, str) or not author or not isinstance(body, str):
+            raise GitHubAdapterError("pull request author or body is not readable")
+        return author, body
+
+    def own_login(self) -> str:
+        """The GitHub login this Factory posts with."""
+        return self._login()
 
     def set_pull_body(self, repo: str, number: int, body: str) -> None:
         made = self._json(
@@ -1047,7 +1109,7 @@ class LinearIntakeClient:
         ]
 
     def post_linear_comment(self, issue_id: str, body: str) -> str:
-        data = self._request(LINEAR_COMMENT_MUTATION, {"issue": issue_id, "body": body})
+        data = self._request(LINEAR_COMMENT_MUTATION, {"issue": issue_id, "body": mask(body)})
         made = data.get("commentCreate") or {}
         comment = made.get("comment") or {}
         if made.get("success") is not True or not isinstance(comment.get("id"), str):

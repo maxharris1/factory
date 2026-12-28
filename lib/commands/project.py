@@ -24,7 +24,7 @@ from lib.journeys import map_ids, skill_dir
 from lib.load import load_yaml
 from lib.markdown_fences import non_fenced_lines
 from lib.orch_yml import OrchConfig
-from lib import project_drift
+from lib import config_home, project_drift
 from lib.project_adoption import AdoptionReport, discover_project
 from lib.project_identity import (
     InvalidRepoError,
@@ -1335,7 +1335,7 @@ def project_command(argv: list[str]) -> int:
     init.add_argument("--record", type=Path, required=True)
     init.add_argument("--manifest", type=Path, required=True)
     init.add_argument("--state", type=Path, required=True)
-    init.add_argument("--orch", type=Path, default=common.ROOT / "orch.yml")
+    init.add_argument("--orch", type=Path, default=config_home.orch_yml())
     init.add_argument("--features-dir", type=Path)
     init.add_argument("--json", action="store_true")
     init.set_defaults(handler=_init)
@@ -1346,7 +1346,7 @@ def project_command(argv: list[str]) -> int:
     adopt.add_argument("--manifest", type=Path)
     adopt.add_argument("--record", type=Path)
     adopt.add_argument("--as-of")
-    adopt.add_argument("--orch", type=Path, default=common.ROOT / "orch.yml")
+    adopt.add_argument("--orch", type=Path, default=config_home.orch_yml())
     adopt.add_argument("--features-dir", type=Path)
     adopt.add_argument("--json", action="store_true")
     adopt.set_defaults(handler=_adopt)
@@ -1359,7 +1359,7 @@ def project_command(argv: list[str]) -> int:
     plan.add_argument("--create-owner", action="append", default=[])
     plan.add_argument("--repo")
     plan.add_argument("--checkout", type=Path)
-    plan.add_argument("--orch", type=Path, default=common.ROOT / "orch.yml")
+    plan.add_argument("--orch", type=Path, default=config_home.orch_yml())
     plan.add_argument("--features-dir", type=Path)
     plan.add_argument("--json", action="store_true")
     plan.set_defaults(handler=_plan)
@@ -1369,7 +1369,7 @@ def project_command(argv: list[str]) -> int:
     apply.add_argument("--approver", required=True)
     apply.add_argument("--digest", required=True)
     apply.add_argument("--rehearse", type=Path)
-    apply.add_argument("--orch", type=Path, default=common.ROOT / "orch.yml")
+    apply.add_argument("--orch", type=Path, default=config_home.orch_yml())
     apply.add_argument("--features-dir", type=Path)
     apply.add_argument("--json", action="store_true")
     apply.set_defaults(handler=_apply)
@@ -1380,7 +1380,7 @@ def project_command(argv: list[str]) -> int:
         command.add_argument("--state", type=Path, required=True)
         command.add_argument("--evidence", type=Path, required=True)
         command.add_argument("--factory", type=Path)
-        command.add_argument("--orch", type=Path, default=common.ROOT / "orch.yml")
+        command.add_argument("--orch", type=Path, default=config_home.orch_yml())
         command.add_argument("--features-dir", type=Path)
         command.add_argument("--json", action="store_true")
     doctor.add_argument("--checkout", type=Path)
@@ -1392,7 +1392,7 @@ def project_command(argv: list[str]) -> int:
     drift.add_argument("--targets", type=Path, required=True)
     drift.add_argument("--ledger", type=Path)
     drift.add_argument("--as-of")
-    drift.add_argument("--orch", type=Path, default=common.ROOT / "orch.yml")
+    drift.add_argument("--orch", type=Path, default=config_home.orch_yml())
     drift.add_argument("--json", action="store_true")
     drift.set_defaults(handler=_drift)
     activate.add_argument("--authorize", action="store_true")

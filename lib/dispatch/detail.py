@@ -7,7 +7,7 @@ import json
 import re
 import sqlite3
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Literal, TypeVar
@@ -18,6 +18,8 @@ from lib.dispatch.constants import (
     APPROVE_REJECTION_NOTES,
     GROK_WAKE_REASONS,
     GROK_WAKE_SKIP,
+    LOCAL_GATE_UNFIXED,
+    LOCAL_GATE_WAITING,
     MAIN_FIX_PROOF_UNAVAILABLE,
     ORCHESTRATOR,
     ORCHESTRATOR_COMMAND_KINDS,
@@ -30,7 +32,9 @@ from lib.dispatch.helpers import (
     _detail_field,
     _detail_round_number,
     _grok_logical_key,
+    _handoff_fields,
     _is_report_evidence_job,
+    _matching_head,
     _post_to,
     _resolve_plan_routing,
     _routing_payload,
@@ -40,6 +44,7 @@ from lib.dispatch.helpers import (
     local_has_capacity_on,
     plan_mode_of,
     resolve_venue_payload,
+    ticket_capabilities,
 )
 from lib.dispatch.retry import _harness_job_active
 from lib.dispatch.types import Comment, TrackedTicket
@@ -47,14 +52,26 @@ from lib.feeder_gates import MAIN_FIX_LABEL, parse_gate_lines
 from lib.grok_delivery import GrokDeliveryError, PullDriverDelivery, wake_body
 from lib.handoff import HandoffError, parse_comment
 from lib.max_actions import wait_facts, wait_of
+from lib.pre_ready import planned
+from lib.qa_proof_placement import JOB_CAPABILITIES
 from lib.queue import (
+    HARNESS_ACTIONS,
+    LOCAL_GATE_EVENTS,
+    LOCAL_GATE_FAILED,
     LOCAL_GATE_PASSED,
+    LOCAL_GATE_UNAVAILABLE,
+    PRE_READY_DEFERRED,
+    PRE_READY_EVENTS,
+    PRE_READY_FAILED,
+    PRE_READY_PASSED,
+    PRE_READY_UNAVAILABLE,
     STOPPED_BY_APPROVER,
     Job,
     JobRequest,
     QueueError,
     cancel_active_stuck_job,
     job_from_row,
+    passed_detail,
     passed_head,
     stuck_wake_suppressed,
 )
@@ -273,25 +290,40 @@ class DetailMixin:
                 )
         self._backstop_undelivered_critical_wakes()
 
-    def _backstop_undelivered_critical_wakes(self) -> None:
-        """Raise needs_attention if any critical driver wake stays undelivered
-        (queued past driver_wake_seconds) due to webhook/429/network outages."""
+    def _undelivered_critical_wakes(self, connection: sqlite3.Connection) -> list[sqlite3.Row]:
         cutoff = self.queue.now() - self.job_states.driver_wake_seconds
         actions = sorted(CRITICAL_WAKE_ACTIONS)
         marks = ", ".join("?" for _ in actions)
+        return connection.execute(
+            f"""
+            SELECT id, repo, ticket_id, action, created_at
+            FROM jobs
+            WHERE recipient = 'grok' AND state = 'queued'
+              AND action IN ({marks}) AND created_at <= ?
+            ORDER BY created_at, id
+            """,
+            (*actions, cutoff),
+        ).fetchall()
+
+    def _flag_names_undelivered_wake(self, connection: sqlite3.Connection, repo: str, ticket_id: str) -> bool:
+        flag = connection.execute(
+            "SELECT detail FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+            (repo.lower(), ticket_id, DRIVER_WAKE_UNANSWERED),
+        ).fetchone()
+        return flag is not None and any(
+            str(row["repo"]).lower() == repo.lower()
+            and str(row["ticket_id"]) == ticket_id
+            and str(flag["detail"]).startswith(_undelivered_wake(row))
+            for row in self._undelivered_critical_wakes(connection)
+        )
+
+    def _backstop_undelivered_critical_wakes(self) -> None:
+        """Raise needs_attention if any critical driver wake stays undelivered
+        (queued past driver_wake_seconds) due to webhook/429/network outages."""
         try:
             with self._connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
-                rows = connection.execute(
-                    f"""
-                    SELECT id, repo, ticket_id, action, created_at
-                    FROM jobs
-                    WHERE recipient = 'grok' AND state = 'queued'
-                      AND action IN ({marks}) AND created_at <= ?
-                    ORDER BY created_at, id
-                    """,
-                    (*actions, cutoff),
-                ).fetchall()
+                rows = self._undelivered_critical_wakes(connection)
                 now = self.queue.now()
                 for row in rows:
                     minutes = int((now - float(row["created_at"])) // 60)
@@ -300,7 +332,7 @@ class DetailMixin:
                         str(row["repo"]),
                         str(row["ticket_id"]),
                         DRIVER_WAKE_UNANSWERED,
-                        f"{row['action']} wake {row['id']} undelivered for {minutes} min",
+                        f"{_undelivered_wake(row)} for {minutes} min",
                     )
                 connection.commit()
         except Exception as exc:
@@ -311,9 +343,10 @@ class DetailMixin:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if question_id is None:
-                self.clear_attention(
-                    repo, ticket_id, DRIVER_WAKE_UNANSWERED, connection=connection
-                )
+                if not self._flag_names_undelivered_wake(connection, repo, ticket_id):
+                    self.clear_attention(
+                        repo, ticket_id, DRIVER_WAKE_UNANSWERED, connection=connection
+                    )
                 connection.commit()
                 return
             head = ticket.current_head or "-"
@@ -628,8 +661,12 @@ class DetailMixin:
     ) -> JobRequest:
         if (
             request.action == "review"
-            and request.recipient in self.refused_harnesses
+            and request.recipient != ticket.factory.reviewer_harness
             and ticket.factory.reviewer_harness not in self.refused_harnesses
+            and (
+                request.recipient in self.refused_harnesses
+                or request.recipient in {writer.harness for writer in self._started_writers(ticket)}
+            )
         ):
             return _review_for_reviewer_of_record(ticket, request)
         return request
@@ -984,6 +1021,11 @@ class DetailMixin:
             context["plan_mode"] = resolved_mode
         if ticket.factory_md is not None or planner_pick is not None:
             context["routing"] = _routing_payload(ticket, planner=planner_pick)
+        required_capabilities = ticket_capabilities(
+            ticket, action=action, kind="rebase" if rebase_step is not None else kind
+        )
+        if required_capabilities:
+            context[JOB_CAPABILITIES] = required_capabilities
         if (
             venue_payload := self._resolve_venue_payload(
                 ticket,
@@ -992,6 +1034,7 @@ class DetailMixin:
                 kind=kind,
                 is_rebase=(rebase_step is not None),
                 planner_harness=None if planner_pick is None else planner_pick.harness,
+                required_capabilities=required_capabilities,
             )
         ) is not None:
             context["venue"] = venue_payload
@@ -1183,6 +1226,203 @@ class DetailMixin:
         )
         return next((head for row in rows if (head := passed_head(row["detail"])) is not None), None)
 
+    def _pre_ready_unmet(self, ticket: TrackedTicket, head: str) -> bool:
+        """Whether head is a build's or fix's push that its pre_ready check refused
+        or has yet to see. A push by a person or by GitHub's update button gets no
+        such check, so a head with no result ships unless a fix that may have pushed
+        it is still open. A fix queued for its first attempt has pushed nothing.
+        A check that could not run is no pass, but takes none away, and one left to
+        CI is met only while CI is green at head."""
+        if ticket.factory.pre_ready is None:
+            return False
+        readies = {
+            item.id for item in ticket.comments
+            if item.edited_at is None
+            and (fields := _handoff_fields(item)).get("kind") == "ready"
+            and _matching_head(fields.get("head", ""), head) is not None
+        }
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        with self._connect() as connection:
+            results = connection.execute(
+                "SELECT event, detail FROM job_events WHERE repo = ? AND ticket_id = ? "
+                "AND event IN (?, ?, ?, ?) ORDER BY recorded_at DESC, id DESC",
+                (*key, PRE_READY_FAILED, PRE_READY_PASSED, PRE_READY_UNAVAILABLE, PRE_READY_DEFERRED),
+            ).fetchall()
+        unproven = False
+        for row in results:
+            ready = str(row["detail"]).removeprefix("handoff ").partition(":")[0]
+            if row["event"] == PRE_READY_PASSED:
+                if passed_head(row["detail"]) == head:
+                    return False
+            elif ready in readies:
+                if row["event"] == PRE_READY_FAILED:
+                    return True
+                unproven = unproven or (
+                    row["event"] != PRE_READY_DEFERRED
+                    or self._deferred_pre_ready(ticket, ready, head) != "green"
+                )
+        if unproven:
+            return True
+        with self._connect() as connection:
+            fixes = connection.execute(
+                "SELECT head FROM jobs WHERE lower(repo) = ? AND ticket_id = ? AND action = 'fix' "
+                "AND (state = 'running' OR (state = 'queued' AND attempt > 1) "
+                "OR (state = 'failed' AND failure_handled = 0))",
+                key,
+            ).fetchall()
+        return any(_matching_head(str(row["head"] or ""), head) is None for row in fixes)
+
+    def _local_gate_missing(self, ticket: TrackedTicket, head: str) -> bool:
+        """Whether ci.local_gate applies to this PR and has no pass at exactly head."""
+        if not any(check.name == "local_gate" for check in planned(ticket.factory, ticket.pr_base)):
+            return False
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT detail FROM job_events WHERE repo = ? AND ticket_id = ? AND event = ?",
+                (ticket.repo.lower(), ticket.ticket_id, LOCAL_GATE_PASSED),
+            ).fetchall()
+        return all(passed_head(row["detail"]) != head for row in rows)
+
+    def _local_gate_failure(self, ticket: TrackedTicket, head: str) -> str | None:
+        """The reason of the newest gate result at head, when that result is a failure."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT event, detail FROM job_events WHERE repo = ? AND ticket_id = ? "
+                "AND event IN (?, ?) ORDER BY id DESC",
+                (ticket.repo.lower(), ticket.ticket_id, LOCAL_GATE_FAILED, LOCAL_GATE_UNAVAILABLE),
+            ).fetchall()
+        for row in rows:
+            _handoff, _, result = str(row["detail"]).partition(": ")
+            at, _, reason = result.partition(": ")
+            if at == f"at {head}":
+                return reason if row["event"] == LOCAL_GATE_FAILED else None
+        return None
+
+    def _gate_comment(self, ticket: TrackedTicket, comment_id: str, head: str) -> str:
+        """The comment whose tries of the gate at head go on: the newest ready's when
+        they began there, so one head never has two rows of tries."""
+        ready = self._newest_handed_over(ticket)
+        if ready is None:
+            return comment_id
+        begun = passed_detail(ready.id, head)
+        with self._connect() as connection:
+            found = connection.execute(
+                f"""
+                SELECT 1 FROM job_events WHERE repo = ? AND ticket_id = ?
+                  AND event IN ({", ".join("?" * len(LOCAL_GATE_EVENTS))}) AND substr(detail, 1, ?) = ?
+                """,
+                (ticket.repo.lower(), ticket.ticket_id, *LOCAL_GATE_EVENTS, len(begun), begun),
+            ).fetchone()
+        return comment_id if found is None else ready.id
+
+    def _wait_for_local_gate(
+        self, ticket: TrackedTicket, comment_id: str, head: str, failure: str | None = None
+    ) -> None:
+        """Record the wait, whose clock runs while the head and reason stay. With
+        failure, _watch_ci_stale shows it at once and no waiter runs the gate again."""
+        if failure is None:
+            comment_id = self._gate_comment(ticket, comment_id, head)
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO ci_waits
+                    (repo, ticket_id, comment_id, head, reason, checks, since, next_round)
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+                ON CONFLICT (repo, ticket_id) DO UPDATE SET
+                    comment_id = excluded.comment_id, head = excluded.head,
+                    reason = excluded.reason, checks = excluded.checks, next_round = NULL,
+                    since = CASE WHEN ci_waits.head = excluded.head AND ci_waits.reason = excluded.reason
+                                 THEN ci_waits.since ELSE excluded.since END
+                """,
+                (
+                    ticket.repo.lower(), ticket.ticket_id, comment_id, head,
+                    LOCAL_GATE_WAITING if failure is None else LOCAL_GATE_UNFIXED,
+                    json.dumps([failure or "gate unavailable"]), self.queue.now(),
+                ),
+            )
+        source = next((item for item in ticket.comments if item.id == comment_id), None)
+        if failure is None and source is not None:
+            self._tell_unavailable_check(ticket, source, LOCAL_GATE_WAITING)
+
+    def _end_local_gate_wait(self, connection: sqlite3.Connection, key: tuple[str, str]) -> None:
+        connection.execute(
+            "DELETE FROM ci_waits WHERE repo = ? AND ticket_id = ? AND reason IN (?, ?)",
+            (*key, LOCAL_GATE_WAITING, LOCAL_GATE_UNFIXED),
+        )
+
+    def _may_fix_local_gate(
+        self, ticket: TrackedTicket, comment_id: str, head: str, failure: str
+    ) -> bool:
+        """A held PR never becomes an automatic edit: its failure is shown
+        instead. An unread hold waits."""
+        if ticket.factory.hold_applies and self.holds.decision(ticket, head).unread is not None:
+            return False
+        if self.holds.in_play(ticket, head):
+            self._wait_for_local_gate(ticket, comment_id, head, failure)
+            return False
+        return True
+
+    def _ask_local_gate(self, ticket: TrackedTicket, comment_id: str, head: str) -> bool:
+        """Have a waiter run the gate at head (Waiter._retry_waiting_gates), asking
+        once per comment and head. The event sits on the job that posted the comment,
+        else the ticket's newest finished one. False when no job can carry it."""
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        comment_id = self._gate_comment(ticket, comment_id, head)
+        prefix = f"handoff {comment_id}:"
+        with self._connect() as connection:
+            job = connection.execute(
+                f"""
+                SELECT id FROM jobs
+                WHERE lower(repo) = ? AND ticket_id = ? AND state NOT IN ('queued', 'running')
+                  AND action IN ({", ".join("?" * len(HARNESS_ACTIONS))})
+                ORDER BY handoff_comment_id IS ? DESC, created_at DESC, rowid DESC LIMIT 1
+                """,
+                (*key, *HARNESS_ACTIONS, comment_id),
+            ).fetchone()
+            if job is None:
+                return False
+            newest = connection.execute(
+                f"""
+                SELECT detail FROM job_events WHERE repo = ? AND ticket_id = ?
+                  AND event IN ({", ".join("?" * len(LOCAL_GATE_EVENTS))}) AND substr(detail, 1, ?) = ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (*key, *LOCAL_GATE_EVENTS, len(prefix), prefix),
+            ).fetchone()
+        if newest is None or not str(newest["detail"]).startswith(passed_detail(comment_id, head)):
+            self.queue.record_head_check(
+                job["id"], event=LOCAL_GATE_UNAVAILABLE, comment_id=comment_id, head=head,
+                reason="no gate result at this head",
+            )
+        return True
+
+    def _ask_deferred_pre_ready(
+        self, ticket: TrackedTicket, comment_id: str, head: str, reason: str
+    ) -> None:
+        """Have a waiter run the review.pre_ready a ready left to CI
+        (Waiter._retry_waiting_gates), asking once: the event it records, on the job
+        that deferred the check, then replaces the deferral as the newest."""
+        prefix = f"handoff {comment_id}:"
+        events = (*PRE_READY_EVENTS, PRE_READY_DEFERRED)
+        with self._connect() as connection:
+            newest = connection.execute(
+                f"""
+                SELECT job_id, event, detail FROM job_events WHERE repo = ? AND ticket_id = ?
+                  AND event IN ({", ".join("?" * len(events))}) AND substr(detail, 1, ?) = ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (ticket.repo.lower(), ticket.ticket_id, *events, len(prefix), prefix),
+            ).fetchone()
+        if (
+            newest is not None
+            and newest["event"] == PRE_READY_DEFERRED
+            and passed_head(newest["detail"]) == head
+        ):
+            self.queue.record_head_check(
+                newest["job_id"], event=PRE_READY_UNAVAILABLE, comment_id=comment_id, head=head,
+                reason=reason,
+            )
+
     def _answers(self, ticket: TrackedTicket) -> list[dict[str, str | None]]:
         answers: list[dict[str, str | None]] = []
         for comment in ticket.comments:
@@ -1222,7 +1462,7 @@ class DetailMixin:
             and fields.get("from") in ("approver", ORCHESTRATOR)
             and (
                 ORCHESTRATOR in bots
-                or (self.approvals.app_trust and self.approvals.may_approve(comment.author))
+                or self.approvals.may_approve(comment.author)
             )
         )
         if not bots and not recovery_go:
@@ -1313,6 +1553,7 @@ class DetailMixin:
         kind: str | None = None,
         is_rebase: bool = False,
         planner_harness: str | None = None,
+        required_capabilities: Collection[str] = (),
     ) -> dict[str, object] | None:
         if action not in VENUE_ACTION_ROLE:
             return None
@@ -1351,6 +1592,7 @@ class DetailMixin:
                 kind=kind,
                 is_rebase=is_rebase,
                 local_has_capacity=_cap(connection),
+                required_capabilities=required_capabilities,
             )
         try:
             with self._connect() as conn:
@@ -1361,6 +1603,7 @@ class DetailMixin:
                     kind=kind,
                     is_rebase=is_rebase,
                     local_has_capacity=_cap(conn),
+                    required_capabilities=required_capabilities,
                 )
         except sqlite3.Error:
             return None
@@ -1372,6 +1615,10 @@ _VERDICT_AUTHOR_REJECTIONS = frozenset(
 
 
 _GH_PULL_URL = re.compile(r"^(https://[^/]+)/([^/]+/[^/]+)/pull/[1-9][0-9]*(?:[/?#].*)?$")
+
+
+def _undelivered_wake(row: sqlite3.Row) -> str:
+    return f"{row['action']} wake {row['id']} undelivered"
 
 
 def _source_issue_url(ticket: TrackedTicket) -> str | None:

@@ -54,6 +54,7 @@ from lib.brief.qa import (
 from lib.dispatch.constants import ORCHESTRATOR
 from lib.dispatch.qa import lane_policy_event, record_runner_moved, record_stale
 from lib.dispatch.schema import ensure_qa_lanes
+from lib.dispatch.types import ForeignTicketError
 from lib.factory_md import QA_RUNNERS, FactoryConfig, QaConfig, QaLane, QaLanePrerequisites
 from lib.health import LOADED_VERSION
 from lib.job_state import has_job_events, record_job_event
@@ -96,6 +97,7 @@ from lib.qa_storage import (
     Storage, StorageError, StoredObject, lane_prefix, links_for_lane, pack_key, parse_heartbeat, run_prefix,
 )
 from lib.role_context import KnowledgeContext, read_knowledge
+from lib.write_gate import WriteGate
 
 SliceKind = Literal["head", "regression", "base-check"]
 Result = Literal["PASS", "PARTIAL", "FAIL", "BLOCKED"]
@@ -1859,6 +1861,7 @@ class QaWorker:
     evidence: Mapping[str, QaStorage] = field(default_factory=dict)
     free_bytes: Callable[[Path], int] = lambda path: shutil.disk_usage(path).free
     linear: LinearClient | None = None
+    gate: WriteGate | None = None
     upload_cap: int = UPLOAD_CAP_BYTES
     place: Callable[[sqlite3.Connection, str, str], bool] = lambda connection, job_id, repo: True
     pool_machines: MachinesSource | None = field(default=None, repr=False)
@@ -4789,6 +4792,10 @@ class QaWorker:
                 (row.reason or "").startswith("launch-unresolved:") and row.reason != UNRESOLVED_PRIOR for row in rows
             ),
         )
+        if self._foreign(job.request.repo, job.request.ticket_id):
+            self.queue.finish(job.id, owner=QA_RECIPIENT, handoff_comment_id=None)
+            self._plans.pop(detail.run_id, None)
+            return
         comment_id = self.post(job.request.repo, detail.pr, body, f"<!-- qa-run {detail.run_id} -->")
         if plan.factory.tickets == "linear":
             self._ledger(plan, rows)
@@ -4853,6 +4860,9 @@ class QaWorker:
                 self._no_linear_logged.add(run_id)
                 self.log(f"qa linear {run_id}: no Linear client, left pending")
             return
+        if self._foreign(repo, ticket):
+            self._settle(run_id, "skipped", None, "not-ours")
+            return
         issue = self.linear.issue_id(ticket)
         comment_id = self.linear.find_comment(issue, f"QA run {run_id}")
         if comment_id is None:
@@ -4875,6 +4885,15 @@ class QaWorker:
             )
             comment_id = self.linear.comment(issue, body)
         self._settle(run_id, "posted", comment_id, None)
+
+    def _foreign(self, repo: str, ticket: str) -> bool:
+        """The ticket left this Factory while the run went on. The gate has logged it."""
+        try:
+            if self.gate is not None:
+                self.gate.ticket(repo, ticket, letting_go=True)
+        except ForeignTicketError:
+            return True
+        return False
 
     def _settle(self, run_id: str, state: str, comment_id: str | None, reason: str | None) -> None:
         with self.queue.connect() as connection:

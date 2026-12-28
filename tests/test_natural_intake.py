@@ -35,6 +35,7 @@ from tests.test_feeder import (
     FakeGitHub,
     FakeLinear,
     machines,
+    make_feeder,
     orch_config,
 )
 from tests.test_hooks import (
@@ -110,7 +111,7 @@ class LabelAwareFakeGitHub(FakeGitHub):
         super().__init__()
         self.by_label: dict[tuple[str, str], list[IntakeIssue]] = {}
 
-    def github_intake(self, repo: str, label: str) -> list[IntakeIssue]:
+    def github_intake(self, repo: str, label: str, takes=None) -> list[IntakeIssue]:
         self.calls.append(f"intake:{repo}:{label}")
         self._maybe_fail(f"intake:{repo}")
         if (repo, label) in self.by_label:
@@ -264,6 +265,36 @@ def test_orch_yml_rejects_invalid_natural_intake_config(
 
 
 # -- Feeder natural intake pickup, deduplication & strict fast-path ------------
+
+
+@pytest.mark.parametrize("mode", ["bootstrap", "hardening"])
+def test_backlog_label_issue_not_routed(tmp_path: Path, mode: str) -> None:
+    md = FACTORY_MD.replace("review:", f"mode: {mode}\nfollow_up:\n  backlog_label: Later\nreview:")
+    feeder, _, gh, _ = make_feeder(
+        tmp_path, orch=GITHUB_NATURAL_ORCH, github=LabelAwareFakeGitHub(), factory_text=md
+    )
+    gh.issues["owner/app"] = [_rough_github_issue("42", labels=("factory:idea", "LATER"))]
+    report = feeder.feed_once()
+    assert report.natural_queued == report.errors == 0
+    assert not gh.pulls
+
+
+@pytest.mark.parametrize("label", ["Queue:Start", "Factory:Idea"])
+def test_backlog_label_equal_to_custom_intake_stops_both_paths(tmp_path: Path, label: str) -> None:
+    md = FACTORY_MD.replace("review:", f"mode: bootstrap\nfollow_up:\n  backlog_label: {label}\nreview:")
+    feeder, _, gh, _ = make_feeder(
+        tmp_path, orch=GITHUB_NATURAL_ORCH.replace("factory:ready", "queue:start"),
+        github=LabelAwareFakeGitHub(), factory_text=md,
+    )
+    messages = []
+    feeder.log = messages.append
+    gh.issues["owner/app"] = [
+        _rough_github_issue("42", labels=("factory:idea",)),
+        _rough_github_issue("43", body=VALID_STRICT_BODY, labels=("queue:start",)),
+    ]
+    report = feeder.feed_once()
+    assert report.errors == 1 and report.natural_queued == 0 and not gh.pulls
+    assert "feeder: owner/app follow_up.backlog_label equals the intake label" in messages
 
 
 def test_rough_github_issue_enters_intake_and_deduplicates_wakes(tmp_path: Path) -> None:

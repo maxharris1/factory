@@ -30,17 +30,22 @@ back, so callers pass the connection the row came from.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
+import threading
 import uuid
-from collections.abc import Collection
+import weakref
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal, Protocol
 
-from lib import attention, exposure, job_detail, job_times, job_token, lane_limit
+from lib import attention, exposure, job_detail, job_times, job_token, lane_limit, ownership
 from lib.handoff import STATES as WORKFLOW_STATES
+from lib.schema import HARNESSES
 from lib.state_backup import (
     RESTORED,
     RESTORED_CLAIM,
@@ -93,6 +98,7 @@ PRESERVE_DEDUPE_DROPPED_ACTIONS = frozenset({"passed-to-driver"})
 STOPPED_BY_APPROVER = "stopped-by-approver"
 QA_RECIPIENT = "qa"
 RECIPIENTS = ("claude", "codex", "cursor", "gemini", "grok", QA_RECIPIENT)
+CLOUD_DEV_RECIPIENTS = ("claude", "cursor", "codex")
 STATES = ("queued", "running", "done", "failed", "cancelled")
 
 
@@ -113,6 +119,7 @@ PLACEMENTS_TABLE = "account_placements"
 # Urgent and bug marks (issue #85), tier and unblocks (#258) per ticket for
 # the claim order.
 PRIORITY_TABLE = "ticket_priority"
+HELD_REPOS_TABLE = "held_repos"
 _PRIORITY_COLUMNS = (
     ("tier", "INTEGER"), ("unblocks", "INTEGER NOT NULL DEFAULT 0"), ("own_tier", "INTEGER")
 )
@@ -156,25 +163,59 @@ _TICKET_STATE_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
 SUBMITTED_INVALID = "submitted-invalid"
 PRE_READY_FAILED = "pre-ready-failed"
 PRE_READY_PASSED = "pre-ready-passed"
+PRE_READY_UNAVAILABLE = "pre-ready-unavailable"
+PRE_READY_RETRY = "pre-ready-retry"
+PRE_READY_DEFERRED = "pre-ready-deferred"
 LOCAL_GATE_FAILED = "local-gate-failed"
 LOCAL_GATE_PASSED = "local-gate-passed"
 LOCAL_GATE_UNAVAILABLE = "local-gate-unavailable"
 LOCAL_GATE_RETRY = "local-gate-retry"
+# One head check's events, in this order: passed, failed, unavailable, retry.
+PRE_READY_EVENTS = (PRE_READY_PASSED, PRE_READY_FAILED, PRE_READY_UNAVAILABLE, PRE_READY_RETRY)
 LOCAL_GATE_EVENTS = (LOCAL_GATE_PASSED, LOCAL_GATE_FAILED, LOCAL_GATE_UNAVAILABLE, LOCAL_GATE_RETRY)
 CHECK_FAILED_EVENTS = (PRE_READY_FAILED, LOCAL_GATE_FAILED)
 CHECK_PASSED_EVENTS = (PRE_READY_PASSED, LOCAL_GATE_PASSED)
+CHECK_UNAVAILABLE_EVENTS = (PRE_READY_UNAVAILABLE, LOCAL_GATE_UNAVAILABLE)
+CHECK_DEFERRED_EVENTS = (PRE_READY_DEFERRED,)
+# Seconds before the next try, by the number of tries that could not run; the last repeats.
+CHECK_RETRY_DELAYS = (30, 60, 120, 300, 600)
+CHECK_MISSES_TO_TELL = 6
 INVALID_HANDOFF_EVENTS = (SUBMITTED_INVALID, *CHECK_FAILED_EVENTS)
-_PASSED_DETAIL = re.compile(r"handoff [^:]+: at ([0-9a-f]{40})")
+_PASSED_DETAIL = re.compile(r"handoff [^:]+: at ([0-9a-f]{40})(?: by [0-9a-f]{12})?(?:: .*)?", re.S)
 MAX_INVALID_HANDOFFS = 3
 
 
-def passed_detail(comment_id: str, head: str) -> str:
-    return f"handoff {comment_id}: at {head}"
+def passed_detail(comment_id: str, head: str, command: str | None = None) -> str:
+    """`by` names the command that ran, so a pass counts for another ready only
+    while factory.md still has that command."""
+    by = "" if command is None else f" by {hashlib.sha256(command.encode()).hexdigest()[:12]}"
+    return f"handoff {comment_id}: at {head}{by}"
 
 
-def passed_head(detail: object) -> str | None:
+def check_misses(tries: Sequence[tuple[str, float]], unavailable: str, retried: str, now: float) -> int:
+    """How many of one check's tries, as (event, recorded_at) in order, could not
+    run. A retry with no result after it broke off: the next retry shows it, or
+    the longest delay, which the waiter leaves it before it tries again."""
+    count = 0
+    for index, (event, at) in enumerate(tries):
+        if event == unavailable:
+            count += 1
+        elif event == retried:
+            count += (
+                tries[index + 1][0] == retried if index + 1 < len(tries)
+                else now - at >= CHECK_RETRY_DELAYS[-1]
+            )
+    return count
+
+
+def check_head(detail: object) -> str | None:
+    """The head a head check's event is for, None for a refused hand-off, which names none."""
     match = _PASSED_DETAIL.fullmatch(detail) if isinstance(detail, str) else None
     return match.group(1) if match else None
+
+
+# Of a pass, whatever its reason: required CI may have proved the head instead of a run.
+passed_head = check_head
 
 
 class QueueError(ValueError):
@@ -278,6 +319,94 @@ class _ClosingConnection(sqlite3.Connection):
                 advance_wal_close_mtime(path, prev_mtime_ns)
 
 
+class _Idle(list["_ReusedConnection"]):
+    """The connections one reuse_connections() block has open and nobody is using."""
+
+    ended = False
+
+
+class _ReusedConnection(sqlite3.Connection):
+    """A connection that goes back to its thread's idle list where another would close.
+
+    Leaving the outermost `with`, or close(), commits or rolls back as usual, then
+    closes the cursors it handed out (an unread one would hold an old snapshot)
+    and undoes the settings a borrower may have changed.
+    """
+
+    _db_path: Path | None = None
+    _idle: _Idle | None = None
+    _depth = 0
+
+    def _lend(self, idle: _Idle) -> None:
+        self._idle = idle
+        self._cursors: list[weakref.ref[sqlite3.Cursor]] = []
+        (self._timeout_ms,) = super().execute("PRAGMA busy_timeout").fetchone()
+
+    def _track(self, cursor: sqlite3.Cursor) -> sqlite3.Cursor:
+        self._cursors.append(weakref.ref(cursor))
+        return cursor
+
+    def cursor(self, *args, **kwargs):  # type: ignore[override]
+        return self._track(super().cursor(*args, **kwargs))
+
+    def execute(self, *args):  # type: ignore[override]
+        return self._track(super().execute(*args))
+
+    def executemany(self, *args):  # type: ignore[override]
+        return self._track(super().executemany(*args))
+
+    def __enter__(self):  # type: ignore[override]
+        if self._idle is not None and self in self._idle:
+            self._idle.remove(self)
+        self._depth += 1
+        return super().__enter__()
+
+    def __exit__(self, exc_type, exc_val, exc_tb):  # type: ignore[override]
+        self._depth -= 1
+        try:
+            return super().__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            if self._depth == 0:
+                self.close()
+
+    def close(self) -> None:
+        if self._idle is None:
+            super().close()
+            return
+        if self in self._idle:
+            return
+        if self._idle.ended:
+            self.retire()
+            return
+        self._depth = 0
+        for ref in self._cursors:
+            cursor = ref()
+            if cursor is not None:
+                cursor.close()
+        self._cursors.clear()
+        try:
+            if self.in_transaction:
+                self.rollback()
+            self.set_trace_callback(None)
+            self.row_factory = sqlite3.Row
+            self.isolation_level = ""
+            super().execute(f"PRAGMA busy_timeout = {self._timeout_ms}").close()
+        except sqlite3.Error:
+            self.retire()
+            return
+        self._idle.append(self)
+
+    def retire(self) -> None:
+        """Close for good, moving the database's mtime on as _ClosingConnection does."""
+        path = self._db_path
+        self._idle = None
+        wrote = path is not None and self.total_changes > 0
+        prev_mtime_ns = db_mtime_ns(path) if wrote else None
+        super().close()
+        if wrote:
+            advance_wal_close_mtime(path, prev_mtime_ns)
+
+
 class SQLiteJobQueue:
     def __init__(
         self,
@@ -287,6 +416,7 @@ class SQLiteJobQueue:
     ):
         self.path = path
         self.clock = clock
+        self._reuse = threading.local()
         self._initialize()
 
     def now(self) -> float:
@@ -294,6 +424,28 @@ class SQLiteJobQueue:
 
     def connect(self) -> sqlite3.Connection:
         return self._connect()
+
+    @contextmanager
+    def reuse_connections(self) -> Iterator[None]:
+        """Within this block, connect() on this thread reuses connections instead of opening one each call.
+
+        A new connection parses the whole schema before its first statement, far
+        more work than most of the reads here. Nothing stays open after the block,
+        other threads are unaffected, and a connection still in use is never
+        shared: a nested connect() gets another one.
+        """
+        if getattr(self._reuse, "idle", None) is not None:
+            yield
+            return
+        idle = _Idle()
+        self._reuse.idle = idle
+        try:
+            yield
+        finally:
+            self._reuse.idle = None
+            idle.ended = True
+            for connection in tuple(idle):
+                connection.retire()
 
     def enqueue(
         self,
@@ -314,9 +466,28 @@ class SQLiteJobQueue:
         request: JobRequest,
         *,
         dedupe_key: str,
-    ) -> tuple[Job, bool]:
+        release_link_drop: bool = False,
+    ) -> tuple[Job, bool] | None:
+        """Queue the retry, or return None and signal the operator while an
+        earlier attempt at the retry's own scope and head may still run.
+        release_link_drop frees the failed job's link-dropped slot, but only
+        when the retry is not held."""
+        from lib.job_state import release_link_dropped
+        from lib.qa_proof_placement import open_submission_for_scope, prune_holds, settle_unstarted
+
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            settle_unstarted(connection, self.now())
+            pending = open_submission_for_scope(
+                connection, request.repo, request.action, request.ticket_id,
+                request.source_comment_id, request.head,
+            )
+            if pending is not None:
+                self._signal_held_retry(connection, failed_job_id, pending)
+                connection.commit()
+                return None
+            if release_link_drop:
+                release_link_dropped(connection, failed_job_id)
             before = connection.total_changes
             job = self.enqueue_in_transaction(
                 connection,
@@ -334,6 +505,7 @@ class SQLiteJobQueue:
                 ).rowcount
                 if handled != 1:
                     raise QueueError("retry requires one unhandled failed job")
+                prune_holds(connection, besides=job.id)
                 if retire_requeued(connection, job.id, "t6-retry", now=self.now()):
                     job = _job(
                         connection.execute("SELECT * FROM jobs WHERE id = ?", (job.id,)).fetchone(),
@@ -341,6 +513,33 @@ class SQLiteJobQueue:
                     )
             connection.commit()
             return job, inserted
+
+    def _signal_held_retry(
+        self, connection: sqlite3.Connection, failed_job_id: str, pending: sqlite3.Row
+    ) -> None:
+        from lib.qa_proof_placement import ATTEMPT_UNCONFIRMED, flag_unconfirmed
+
+        failed = connection.execute(
+            "SELECT repo, ticket_id FROM jobs WHERE id = ? AND state = 'failed' AND failure_handled = 0",
+            (failed_job_id,),
+        ).fetchone()
+        if failed is None:
+            raise QueueError("retry requires one unhandled failed job")
+        now = self.now()
+        detail = flag_unconfirmed(connection, failed["repo"], failed["ticket_id"], pending, now)
+        _ensure_job_events(connection)
+        connection.execute(
+            """
+            INSERT INTO job_events (
+                job_id, repo, ticket_id, action, recipient, event, detail, recorded_at
+            )
+            SELECT id, lower(repo), ticket_id, action, recipient, ?, ?, ? FROM jobs
+            WHERE id = ? AND NOT EXISTS (
+                SELECT 1 FROM job_events WHERE job_id = jobs.id AND event = ?
+            )
+            """,
+            (ATTEMPT_UNCONFIRMED, detail, now, failed_job_id, ATTEMPT_UNCONFIRMED),
+        )
 
     def enqueue_in_transaction(
         self,
@@ -355,7 +554,7 @@ class SQLiteJobQueue:
             raise QueueError("dedupe_key must not be empty")
         job_id = uuid.uuid4().hex
         now = self.now()
-        detail, spill = job_detail.split(request.detail)
+        detail, spill = job_detail.split(_claimable_detail(request))
         connection.execute(
             """
             INSERT OR IGNORE INTO jobs (
@@ -442,6 +641,10 @@ class SQLiteJobQueue:
                 if venue is None
                 else claim_order(connection, recipient, now=now, venue=venue)
             )
+            if recipient in HARNESSES:
+                from lib.qa_proof_placement import unplaced_candidates
+
+                candidates = unplaced_candidates(connection, candidates, now, cloud=venue == "cloud")
             candidate = next(
                 (candidate for candidate in candidates if candidate.id not in excluded),
                 None,
@@ -677,9 +880,10 @@ class SQLiteJobQueue:
         comment_id: str,
         head: str,
         reason: str | None = None,
+        command: str | None = None,
         proof: Proof | None = None,
     ) -> None:
-        detail = passed_detail(comment_id, head) + ("" if reason is None else f": {reason}")
+        detail = passed_detail(comment_id, head, command) + ("" if reason is None else f": {reason}")
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             require_proof(connection, job_id, proof)
@@ -697,7 +901,13 @@ class SQLiteJobQueue:
             connection.commit()
 
     def reserve_gate_retry(
-        self, job_id: str, *, comment_id: str, head: str, expected_newest_event_id: int
+        self,
+        job_id: str,
+        *,
+        comment_id: str,
+        head: str,
+        expected_newest_event_id: int,
+        events: tuple[str, str, str, str] = LOCAL_GATE_EVENTS,
     ) -> bool:
         prefix = f"handoff {comment_id}:"
         with self._connect() as connection:
@@ -707,10 +917,10 @@ class SQLiteJobQueue:
                 f"""
                 SELECT MAX(events.id) FROM job_events AS events
                 JOIN jobs ON lower(jobs.repo) = events.repo AND jobs.ticket_id = events.ticket_id
-                WHERE jobs.id = ? AND events.event IN ({", ".join("?" * len(LOCAL_GATE_EVENTS))})
+                WHERE jobs.id = ? AND events.event IN ({", ".join("?" * len(events))})
                   AND substr(events.detail, 1, ?) = ?
                 """,
-                (job_id, *LOCAL_GATE_EVENTS, len(prefix), prefix),
+                (job_id, *events, len(prefix), prefix),
             ).fetchone()[0]
             if newest != expected_newest_event_id:
                 connection.rollback()
@@ -723,7 +933,7 @@ class SQLiteJobQueue:
                 SELECT id, lower(repo), ticket_id, action, recipient, ?, ?, ?
                 FROM jobs WHERE id = ?
                 """,
-                (LOCAL_GATE_RETRY, f"{prefix} at {head}", self.now(), job_id),
+                (events[-1], f"{prefix} at {head}", self.now(), job_id),
             )
             connection.commit()
         return True
@@ -913,8 +1123,7 @@ class SQLiteJobQueue:
         and no heartbeat since its placement is never timed out either (#460):
         its waiter may still be in preflight, and the poller's claimed release
         requeues it with no attempt charged. The checks are in the same
-        UPDATE, so a start recorded after the sweep read the job wins. A box
-        job keeps the plain timeout.
+        UPDATE, so a start recorded after the sweep read the job wins.
         """
         now = self.now()
         # Guarded on the clock the sweep read: a queued job's last_activity_at
@@ -929,8 +1138,13 @@ class SQLiteJobQueue:
         else:
             return False
         with self._connect() as connection:
+            from lib.qa_proof_placement import no_qualification_hold, no_submitted_attempt_for_job
+
+            predicate += no_submitted_attempt_for_job(connection)
             if job.state == "running":
                 predicate += _no_remote_start(connection) + _not_claimed(connection)
+            elif job.request.recipient in HARNESSES:
+                predicate += no_qualification_hold(connection)
             changed = connection.execute(
                 f"""
                 UPDATE jobs
@@ -973,8 +1187,19 @@ class SQLiteJobQueue:
             raise QueueError("failure is missing or already handled")
 
     def _connect(self) -> sqlite3.Connection:
+        idle = getattr(self._reuse, "idle", None)
+        if idle is None:
+            return self._open()
+        if idle:
+            return idle.pop()
+        connection = self._open(_ReusedConnection)
+        connection._db_path = self.path
+        connection._lend(idle)
+        return connection
+
+    def _open(self, factory: type[sqlite3.Connection] | None = None) -> sqlite3.Connection:
         connection = sqlite3.connect(
-            self.path, timeout=BUSY_TIMEOUT_SECONDS, factory=_ClosingConnection
+            self.path, timeout=BUSY_TIMEOUT_SECONDS, factory=factory or _ClosingConnection
         )
         connection._db_path = self.path
         connection.row_factory = sqlite3.Row
@@ -1211,6 +1436,29 @@ def plan_round(detail: str | None) -> int:
     return 2 if str(value.get("instruction") or "").startswith("round=2/2") else 1
 
 
+def _claimable_detail(request: JobRequest) -> str | None:
+    """Check the final recipient, including owner replays with an old venue stamp."""
+    if (request.action not in ("plan", "build", "fix")
+            or request.recipient in CLOUD_DEV_RECIPIENTS):
+        return request.detail
+    data = job_detail.as_object(request.detail)
+    if data is None:
+        return request.detail
+    stamp = data.get("venue")
+    if stamp == "cloud":
+        stamp = {"venue": "cloud"}
+    if not isinstance(stamp, dict) or stamp.get("venue") != "cloud" or stamp.get("held"):
+        return request.detail
+    # Keep explicit cloud-only and unrecognized policies closed. Do not change
+    # the harness or expose the work to a different model.
+    if stamp.get("policy") in ("cloud-first-local-fallback", "local-first-cloud-overflow", "local-only"):
+        stamp.update(venue="local", fallback_from="cloud", reason="cloud-recipient-unsupported")
+    else:
+        stamp.update(held=True, reason="cloud-recipient-unsupported")
+    data["venue"] = stamp
+    return json.dumps(data, separators=(",", ":"), sort_keys=True)
+
+
 def job_venue(detail: str | None) -> Literal["local", "cloud"]:
     """Execution venue recorded in a job's inline detail JSON; unstamped jobs default to 'local'."""
     if not detail:
@@ -1239,6 +1487,33 @@ def venue_held(detail: str | None) -> bool:
         return False
     raw = parsed.get("venue")
     return isinstance(raw, dict) and raw.get("held") is True
+
+
+def held_repos(connection: sqlite3.Connection) -> frozenset[str]:
+    """Repos (lowercased) whose factory.md this Factory's version may not work on.
+
+    The poller keeps the table (hold_repos). A held repo's queued jobs are not
+    claimed and its running ones finish."""
+    if not _has_table(connection, HELD_REPOS_TABLE):
+        return frozenset()
+    return frozenset(str(row[0]) for row in connection.execute(f"SELECT repo FROM {HELD_REPOS_TABLE}"))
+
+
+def hold_repos(connection: sqlite3.Connection, faults: Mapping[str, str | None], repos: Collection[str]) -> None:
+    """Record this cycle's reads: faults maps each repo read to why it is held, or None.
+
+    A configured repo that was not read keeps its row, and one no longer in `repos`
+    loses it. The caller commits."""
+    connection.execute(f"CREATE TABLE IF NOT EXISTS {HELD_REPOS_TABLE} (repo TEXT PRIMARY KEY, reason TEXT NOT NULL)")
+    configured = {repo.lower() for repo in repos}
+    clear = {repo.lower() for repo, fault in faults.items() if fault is None}
+    for repo in held_repos(connection):
+        if repo in clear or repo not in configured:
+            connection.execute(f"DELETE FROM {HELD_REPOS_TABLE} WHERE repo = ?", (repo,))
+    connection.executemany(
+        f"INSERT OR REPLACE INTO {HELD_REPOS_TABLE} (repo, reason) VALUES (?, ?)",
+        [(repo.lower(), fault) for repo, fault in faults.items() if fault is not None],
+    )
 
 
 def claim_order(
@@ -1273,6 +1548,8 @@ def claim_order(
         if _has_table(connection, "ticket_state")
         else ""
     )
+    held = held_repos(connection)
+    blocked = ownership.Blocked(connection)
     candidates = [
         Candidate(
             str(job_id), str(repo), str(ticket_id), str(action), float(created_at), is_resume(detail)
@@ -1286,6 +1563,7 @@ def claim_order(
             (recipient,),
         )
         if not venue_held(detail) and (venue is None or job_venue(detail) == venue)
+        and str(repo).lower() not in held and not blocked(str(repo), str(ticket_id))
     ]
     marks = priority_marks(connection) if candidates else {}
 

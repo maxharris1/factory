@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import zlib
+from pathlib import Path
 
 import pytest
 
@@ -45,6 +46,37 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         metavar="FILE:K/N",
         help="run only slice K of N of tests collected from FILE (repeatable)",
     )
+    parser.addoption(
+        "--only-file",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="collect only these test files from the directories given (repeatable)",
+    )
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    files = config.getoption("only_file")
+    if files:
+        config.pluginmanager.register(OnlyFiles(config.rootpath, files))
+
+
+class OnlyFiles:
+    """pytest builds a collector for every file in `tests/` again for each file
+    argument, so a shard of 100 files builds 100 x 830 of them. One directory
+    argument with the other files ignored collects the same tests in one pass.
+    """
+
+    def __init__(self, rootpath: Path, files: list[str]) -> None:
+        self.wanted = {rootpath / rel for rel in files}
+        missing = sorted(rel for rel in files if not (rootpath / rel).is_file())
+        if missing:
+            raise pytest.UsageError(f"--only-file: no such file: {', '.join(missing)}")
+
+    def pytest_ignore_collect(self, collection_path: Path) -> bool | None:
+        if collection_path in self.wanted or collection_path.is_dir():
+            return None
+        return True
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:

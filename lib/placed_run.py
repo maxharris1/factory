@@ -7,9 +7,10 @@ out holds one slot on one device. `orch job run` then:
   whose slot is for another bot user, that an autostart waiter claimed
   when this process is not that waiter's own child (#80), whose device is no longer in
   machines.yml, that another live `orch job run` already runs, or whose
-  earlier worker (left by a runner that died) is not confirmed gone: a
-  live recorded pid on the box, or a remote check that does not answer
-  gone. A worker's identity is never overwritten while it may still run;
+  earlier worker (left by a runner that died) is not confirmed gone: on the
+  box, a live recorded pid, or a process still in its run's tag or scope; a
+  remote check that does not answer gone; or a worker recorded while
+  machines.yml had the device in the other mode (local or remote). A worker's identity is never overwritten while it may still run;
 * records itself on the slot as the job's runner, with the hash of the
   run's secret token for an autostart job (#96, lib/job_token.py);
 * on the box (the `local: true` device), runs the command as before and
@@ -35,7 +36,12 @@ out holds one slot on one device. `orch job run` then:
   head (and branch), copying the brief beside it. Any failure there
   (a missing tool, an unreachable device, a failed clone) starts nothing:
   the job is requeued and its slot freed in one transaction, with no round
-  or attempt charged (`requeue`). The box keeps its git worktrees
+  or attempt charged, and the device is backed off. A missing tool, a
+  device that ssh cannot reach and, for the job's first two hours of it, a
+  repository host the network does not reach are not the job's fault and are
+  not counted (`requeue`, `release_unstarted`); any other
+  failure uses a free requeue, and past the budget the job is failed for T6,
+  as it is at once for a brief over the limit. The box keeps its git worktrees
   (lib/worktrees.py). Harnesses never build a remote command themselves;
 * when the command ends (done, failed or killed), releases the slot only
   once the worker is confirmed gone: a local command has exited; a remote
@@ -62,7 +68,9 @@ out holds one slot on one device. `orch job run` then:
   (lib/job_run.py's gate reports the exec), or the device answers that
   this start wrote no launch record (lib/remote.py `harness_launched`:
   the start refused, or the harness was not on the login PATH). A device
-  that cannot answer counts as started.
+  that cannot answer counts as started. Once `prepare` has returned, an error
+  or an interrupt before the start takes the same requeue (`release_unstarted`), naming
+  the error, unless a worker was recorded or another run holds the slot.
 """
 
 from __future__ import annotations
@@ -81,23 +89,42 @@ from typing import IO, BinaryIO
 
 from lib import harnesses, steer_control
 from lib.codex_sandbox import for_device
-from lib.device_monitor import remote_target
-from lib.device_pool import DevicePool, Placement, link_drop_detail, read_autostart, run_account
+from lib.device_monitor import checkable, remote_target
+from lib.device_pool import (
+    DevicePool,
+    Placement,
+    back_off,
+    link_drop_detail,
+    read_autostart,
+    run_account,
+)
 from lib.harness_env import account_unset
 from lib.harnesses import claude_steer, codex_steer
 from lib.harnesses.resume_steer import RESUME_SPECS
 from lib.job_run import OUTPUT_GRACE_SECONDS, Budget
 from lib.job_state import (
     LINK_DROP,
+    REPO_NETWORK_LIMIT_SECONDS,
     REQUEUED_EARLY_EXIT,
     RUN_DIED,
     RUN_EXITED,
     exit_reason,
+    free_requeues,
     record_job_event,
+    repo_network_down_since,
+    requeue_unreachable,
     requeue_unstarted,
 )
 from lib.machines_yml import Device, MachinesConfig
-from lib.process_tree import run_tag, scope_of, scope_unit
+from lib.process_tree import (
+    Process,
+    ProcessesUnknown,
+    Tree,
+    processes,
+    run_tag,
+    scope_of,
+    scope_unit,
+)
 from lib.queue import (
     SLOTS_TABLE,
     Proof,
@@ -288,6 +315,40 @@ class PlacedRun:
         self.requeued = bool(requeued)
         return self.requeued
 
+    def release_unstarted(
+        self,
+        reason: str,
+        *,
+        retry: bool = True,
+        backoff: Sequence[int] = (),
+        unreachable: bool = False,
+        repo_network: bool = False,
+    ) -> tuple[str, str] | None:
+        """Free the slot of a run that ended before any worker, and requeue its
+        job within the free-requeue budget (failed for T6 once it is spent, or
+        at once without `retry`). `backoff` keeps new placements of this
+        harness off the device for its nth entry on the nth failure.
+        `unreachable` (ssh cannot reach the device) counts nothing and pauses
+        the whole device, as the waiter does (requeue_unreachable).
+        `repo_network` (the device cannot reach the repository's host) does
+        the same for this harness only, until the job has failed that way for
+        REPO_NETWORK_LIMIT_SECONDS; then it is counted as any other failure.
+
+        Returns requeue_unstarted's (event, detail); None, with nothing
+        changed, when a worker is recorded or the slot is no longer this run's.
+        """
+        result = self._requeue_guarded(
+            reason,
+            "harness = ? AND runner_pid = ? AND worker_pid IS NULL "
+            "AND COALESCE(remote_started, 0) = 0",
+            retry=retry,
+            backoff=backoff,
+            unreachable=unreachable,
+            repo_network=repo_network,
+        )
+        self.requeued = result is not None
+        return result
+
     def follow(
         self,
         command: Sequence[str],
@@ -300,6 +361,7 @@ class PlacedRun:
         budget: Budget | None = None,
         secret_env: tuple[str, str] | None = None,
         steer: bool = True,
+        guard: str | None = None,
     ) -> int:
         """Launch the command detached on the device and follow it (#128).
 
@@ -320,6 +382,7 @@ class PlacedRun:
         Without `steer`, it never starts the command under `orch steer-run`
         and the follower rejects the job's steer requests: pass it only when
         `output` applies the run's `orch_steer` budget lines (#4358).
+        `guard` is start_script's.
         """
         assert self.target is not None
         # Factory, Nov 13: the waiter config is shared by every device, so a
@@ -341,6 +404,7 @@ class PlacedRun:
             unset=account_unset(self.owner, self.account_home),
             secret_env=secret_env,
             runner=runner,
+            outbound_guard=guard,
         )
         limits: dict[str, int] = {}
         if budget is not None:
@@ -646,27 +710,65 @@ class PlacedRun:
         else:
             reason = f"orch job run on {self.device.name} never started its command"
 
+        result = self._requeue_guarded(reason, "harness = ? AND runner_pid IS ?")
+        if result is None:
+            return False
+        self.requeued = True
+        self.log(f"released {self.device.name} slot of job {job_id}; {result[0]}: {result[1]}")
+        return True
+
+    def _requeue_guarded(
+        self,
+        reason: str,
+        slot_guard: str,
+        *,
+        retry: bool = True,
+        backoff: Sequence[int] = (),
+        unreachable: bool = False,
+        repo_network: bool = False,
+    ) -> tuple[str, str] | None:
+        job_id = self.placement.job_id
+        slot_params = (self.owner, self.runner)
+
         def write() -> tuple[str, str] | None:
             with self.pool.queue.connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 require_proof(connection, job_id, self.proof)
+                now = self.pool.queue.now()
+                uncounted = unreachable
+                if repo_network:
+                    since = repo_network_down_since(connection, job_id)
+                    uncounted = since is None or now - since < REPO_NETWORK_LIMIT_SECONDS
+                if uncounted:
+                    result = requeue_unreachable(
+                        connection, job_id, device=self.device.name, now=now, reason=reason,
+                        slot_guard=slot_guard, slot_params=slot_params,
+                        harness="" if unreachable else self.owner,
+                    )
+                    connection.commit()
+                    return result
+                seconds = 0
+                if backoff:
+                    seconds = backoff[min(free_requeues(connection, job_id), len(backoff) - 1)]
+                paused = f"; {self.device.name}/{self.owner} backed off {seconds}s" if seconds else ""
                 result = requeue_unstarted(
                     connection,
                     job_id,
-                    now=self.pool.queue.now(),
+                    now=now,
                     event=REQUEUED_EARLY_EXIT,
-                    reason=reason,
-                    slot_guard="harness = ? AND runner_pid IS ?",
-                    slot_params=(self.owner, self.runner),
+                    reason=reason + paused,
+                    slot_guard=slot_guard,
+                    slot_params=slot_params,
+                    retry=retry,
                 )
+                if result is not None and seconds:
+                    back_off(
+                        connection, self.device.name, until=now + seconds, reason=reason, harness=self.owner
+                    )
                 connection.commit()
                 return result
 
-        result = retry_locked(write)
-        if result is None:
-            return False
-        self.log(f"released {self.device.name} slot of job {job_id}; {result[0]}: {result[1]}")
-        return True
+        return retry_locked(write)
 
 
 def _held(settle: Callable[[], None] | None) -> bool:
@@ -734,6 +836,7 @@ def prepare(
     checked_autostart: tuple[int, str | None] | None = None,
     token_hash: str | None = None,
     proof: Proof | None = None,
+    scan: Callable[[str | None], dict[int, Process]] = processes,
 ) -> PlacedRun:
     """Record this process as the job's runner on its slot.
 
@@ -806,7 +909,7 @@ def prepare(
     # #70 F2.1: takeover is decided on the row attach_runner read while it
     # held the slot, never on the read above: a runner that recorded its
     # worker and died in between left that worker on this row.
-    _earlier_worker_gone(placement, device, transport, alive)
+    _earlier_worker_gone(placement, device, transport, alive, scan)
     if placement.worker_pid is not None or placement.remote_started:
         try:
             retry_locked(
@@ -863,18 +966,43 @@ def _earlier_worker_gone(
     device: Device,
     transport: Transport,
     alive: Callable[[int | None, str | None], bool],
+    scan: Callable[[str | None], dict[int, Process]],
 ) -> None:
     """Refuse to start while a worker an earlier, dead runner left may still run.
 
     Its identity (pid or worker tag) is on the slot; starting another
     worker would overwrite it, and the slot could then be released while
-    the earlier one still runs.
+    the earlier one still runs. A box run with no recorded tag (macOS) is
+    judged by its pid alone.
     """
     job_id = placement.job_id
+    if not checkable(placement, device):
+        raise PlacementError(
+            f"job {job_id}'s earlier worker was not recorded in {device.name}'s current mode "
+            f"(local: {str(device.local).lower()} in machines.yml), so it cannot be checked; "
+            "slot kept, nothing started"
+        )
     if device.local:
         if alive(placement.worker_pid, placement.worker_start):
             raise PlacementError(
                 f"job {job_id}'s earlier worker pid {placement.worker_pid} still runs; "
+                "slot kept, nothing started"
+            )
+        if placement.worker_pid is None or placement.run_tag is None:
+            return
+        run = Tree(
+            placement.worker_pid, placement.run_tag, scan=scan, known={}, scope=placement.run_scope
+        )
+        try:
+            left = sorted(run.track())
+        except ProcessesUnknown as exc:
+            raise PlacementError(
+                f"job {job_id}'s earlier worker cannot be confirmed gone ({exc}); "
+                "slot kept, nothing started"
+            ) from exc
+        if left:
+            raise PlacementError(
+                f"job {job_id}'s earlier worker left processes {left} running; "
                 "slot kept, nothing started"
             )
         return

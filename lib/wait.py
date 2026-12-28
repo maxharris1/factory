@@ -93,9 +93,11 @@ class WaitError(Exception):
 class ExistingJobQueue(SQLiteJobQueue):
     """F1-04's queue, restricted to a database the dispatcher already made."""
 
-    def _connect(self) -> sqlite3.Connection:
+    def _open(self, factory: type[sqlite3.Connection] | None = None) -> sqlite3.Connection:
         uri = self.path.absolute().as_uri() + "?mode=rw"
-        connection = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_SECONDS)
+        connection = sqlite3.connect(
+            uri, uri=True, timeout=BUSY_TIMEOUT_SECONDS, factory=factory or sqlite3.Connection
+        )
         connection.row_factory = sqlite3.Row
         return connection
 

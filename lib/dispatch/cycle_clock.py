@@ -10,9 +10,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Literal
 
+from lib import watchdog
 from lib.health import et
 
 PHASES = (
+    "version-holds",
+    "ownership",
     "linear-states",
     "feed",
     "github-candidates",
@@ -35,6 +38,7 @@ PHASES = (
 )
 AFTER_POLL_STEPS = (
     "backup",
+    "settings",
     "dashboard-push",
     "wait-briefs",
     "security-scans",
@@ -133,6 +137,7 @@ class CycleClock:
         finally:
             self._open = None
             self._rows.append((name, self.wall() - began, failed))
+            watchdog.beat()
 
     @contextmanager
     def step(self, name: str) -> Iterator[None]:
@@ -143,6 +148,7 @@ class CycleClock:
             yield
         finally:
             self._add("after-poll", name, self.wall() - began)
+            watchdog.beat()
 
     def add_source(self, name: str, seconds: float) -> None:
         if self._open is not None:

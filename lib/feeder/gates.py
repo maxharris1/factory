@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from lib.branch_stack import OpenPull
@@ -45,7 +46,7 @@ def gate_lines(issue: IntakeIssue) -> GateLines:
     if not issue.blocked_by:
         return lines
     linear = {Ref("linear", issue.repo.lower(), key) for key, _ in issue.blocked_by}
-    return GateLines(lines.blocked_by | linear, lines.touches, lines.conflicts_with)
+    return replace(lines, blocked_by=lines.blocked_by | linear)
 
 
 PlanMode = Literal["none", "light", "full"]
@@ -142,13 +143,29 @@ def github_intake_label(project: Project, tickets: str | None) -> str | None:
 
 
 def assignee_allowed(project: Project, issue: IntakeIssue) -> bool:
+    """Whether this Factory may take the ticket, by who it is assigned to.
+
+    A GitHub issue counts only with exactly one assignee: with several, every
+    Factory that reads it reaches the same answer, that nobody takes it."""
+    if not project.linear_project_ids:
+        logins = project.github_takers
+        return logins is None or (
+            len(issue.assignees) == 1 and issue.assignees[0].lower() in logins
+        )
     allowlists = project.intake.linear_assignees if project.intake is not None else {}
-    if not allowlists:
+    if not allowlists and not project.shared_repo:
         return True
     if issue.linear_project not in project.linear_project_ids:
         return False
-    allowed = allowlists.get(issue.linear_project)
-    return allowed is None or issue.assignee in allowed
+    allowed = project.linear_takers(issue.linear_project)
+    return allowed is None or (issue.assignee is not None and issue.assignee in allowed)
+
+
+def ours_among_several(project: Project, issue: IntakeIssue) -> bool:
+    """One of ours is among several GitHub assignees, so nobody takes the issue."""
+    if project.linear_project_ids or not project.github_takers or len(issue.assignees) < 2:
+        return False
+    return any(login.lower() in project.github_takers for login in issue.assignees)
 
 
 def _dependents_by_blocker(

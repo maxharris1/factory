@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from lib import (
-    attention, config_overlay, device_sync, heal, pstack_pin, self_deploy, skill_preflight,
+    attention, config_home, config_move, config_overlay, device_sync, heal, pstack_pin, self_deploy, skill_preflight,
 )
 from lib.dashboard import collect_snapshot
 from lib.load import load_yaml
@@ -193,6 +193,35 @@ def test_a_local_edit_is_reapplied_over_an_upstream_change(repo: Repo) -> None:
     backups = list((repo.state / "self-deploy").iterdir())
     assert len(backups) == 1
     assert (backups[0] / "files/machines.yml").read_text().startswith("line 1 slots: 4\n")
+
+
+def test_a_settings_edit_between_the_merge_and_the_write_is_refused(repo: Repo, monkeypatch) -> None:
+    write(repo.box, "machines.yml", MACHINES.replace("line 1\n", "line 1 slots: 4\n"))
+    write(repo.upstream, "machines.yml", MACHINES.replace("line 9\n", "line 9 upstream\n"))
+    repo.commit("machines")
+    old, edited = repo.head(), MACHINES.replace("line 1\n", "line 1 slots: 5\n")
+    real = config_move.settings_lock
+
+    def held_by_an_editor_first(folder, *args):
+        write(repo.box, "machines.yml", edited)
+        return real(folder, *args)
+
+    monkeypatch.setattr(config_move, "settings_lock", held_by_an_editor_first)
+    outcome, _, _ = run(repo)
+    assert (outcome.kind, outcome.detail) == ("refused", "a settings file was edited during the pass")
+    assert repo.head() == old and (repo.box / "machines.yml").read_text() == edited
+
+
+def test_a_held_settings_lock_refuses_the_pass_after_its_bound(repo: Repo, monkeypatch) -> None:
+    write(repo.upstream, "lib/code.py", "VERSION = 2\n")
+    repo.commit("code")
+    old = repo.head()
+    monkeypatch.setattr(config_move, "LOCK_SECONDS", 0.2)
+    with config_move.settings_lock(config_home.folder(repo.box)):
+        outcome, _, _ = run(repo)
+    assert outcome.kind == "refused" and "held by another settings change" in outcome.detail
+    assert repo.head() == old
+    assert run(repo)[0].kind == "deployed"
 
 
 def test_overlay_files_are_untouched(repo: Repo) -> None:
@@ -1108,3 +1137,145 @@ def test_a_deploy_pass_finding_the_lock_held_skips_and_writes_nothing(repo: Repo
     assert (state_file.read_bytes(), log(repo)) == before
     assert repo.head() == old
     assert runs.calls == [] and posts.calls == []
+
+
+# --- upstream turns the settings files into templates ----------------------------------------
+
+TEMPLATE = "template: true\npoll_seconds: 30\n"
+BOX_MACHINES = ("devices:\n  - name: box\n    local: true\n    slot_max: 6\n"
+                "    harnesses: {claude: claude-bot}\n")
+
+
+@pytest.fixture
+def settled(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> Repo:
+    """A box whose checkout holds real settings, with an empty settings folder."""
+    for name in ("ORCH_NO_LOCAL_OVERLAY", "ORCH_CONFIG", "ORCH_MACHINES"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(repo.box.parent))
+    write(repo.upstream, "machines.yml", BOX_MACHINES)
+    repo.commit("machines")
+    git(repo.box, "pull", "--quiet", "--ff-only", "origin", "main")
+    return repo
+
+
+def upstream_templates(repo: Repo) -> str:
+    write(repo.upstream, "orch.yml", TEMPLATE)
+    write(repo.upstream, "machines.yml", TEMPLATE)
+    return repo.commit("templates")
+
+
+def own(repo: Repo, name: str) -> Path:
+    return repo.box.parent / ".config/factory" / name
+
+
+@pytest.mark.parametrize("dirty", [False, True], ids=["clean", "dirty"])
+def test_a_template_upstream_moves_the_boxs_settings_out_first(settled: Repo, dirty: bool) -> None:
+    if dirty:
+        write(settled.box, "machines.yml", BOX_MACHINES.replace("slot_max: 6", "slot_max: 1"))
+    mine = {name: (settled.box / name).read_bytes() for name in ("orch.yml", "machines.yml")}
+    new = upstream_templates(settled)
+
+    outcome, _, posts = run(settled)
+
+    assert (outcome.kind, settled.head(), posts.calls) == ("deployed", new, [])
+    assert {name: own(settled, name).read_bytes() for name in mine} == mine
+    assert (settled.box / "machines.yml").read_text(encoding="utf-8") == TEMPLATE
+    assert git(settled.box, "status", "--porcelain") == ""
+    backup = settled.state / "self-deploy"
+    assert len(list(backup.glob("*/files/machines.yml"))) == int(dirty)
+
+
+@pytest.mark.parametrize("dirty", [False, True], ids=["clean", "dirty"])
+def test_a_template_upstream_leaves_settings_that_already_moved_alone(settled: Repo, dirty: bool) -> None:
+    config_move.move(settled.box)
+    own(settled, "machines.yml").write_text(BOX_MACHINES + "# newer\n", encoding="utf-8")
+    if dirty:
+        write(settled.box, "machines.yml", BOX_MACHINES + "# stale\n")
+    new = upstream_templates(settled)
+
+    assert run(settled)[0].kind == "deployed"
+
+    assert settled.head() == new
+    assert own(settled, "machines.yml").read_text(encoding="utf-8").endswith("# newer\n")
+    assert git(settled.box, "status", "--porcelain") == ""
+
+
+def test_a_dry_run_before_a_template_moves_nothing(settled: Repo) -> None:
+    upstream_templates(settled)
+    environ = {"PATH": os.environ["PATH"], "HOME": str(settled.box.parent), **GIT_ENV}
+    outcome = self_deploy.deploy(settled.box, settled.state, device="box", environ=environ,
+                                 webhook=WEBHOOK, now=NOW, install=Runs(), post=Posts(),
+                                 owner=lambda _path: True, clock=lambda: 0.0, dry_run=True)
+    assert outcome.kind == "would-deploy"
+    assert not own(settled, "orch.yml").exists()
+
+
+def held_with(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, detail: str) -> SQLiteJobQueue:
+    """One pass holds the box at its commit, changing no file, and says `detail`."""
+    monkeypatch.setattr(self_deploy, "own_repo", lambda checkout=self_deploy.ROOT: "acme/factory")
+    queue, _ = box_queue(tmp_path)
+    old, before = repo.head(), repo.snapshot()
+    new = upstream_templates(repo)
+    outcome, runs, posts = run(repo, db=queue.path)
+    assert outcome.kind == "conflict" and detail in outcome.detail
+    assert repo.head() == old and repo.snapshot() == before
+    assert runs.calls == [] and len(posts.calls) == 1
+    assert held_rows(queue) == [("box", "", "held", old, new)]
+    return queue
+
+
+def test_a_failed_move_holds_the_box_at_its_commit_until_it_works(
+    settled: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blocker = own(settled, "orch.local.yml")
+    blocker.parent.mkdir(parents=True)
+    blocker.write_text("linear: somebody\n", encoding="utf-8")
+
+    queue = held_with(settled, tmp_path, monkeypatch, "already there and differs")
+
+    blocker.unlink()
+    assert run(settled, db=queue.path, now=NOW + 120)[0].kind == "deployed"
+    assert held_rows(queue) == []
+
+
+def test_a_variable_naming_the_checkouts_file_holds_the_box(
+    settled: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Moving would not help: every program would go on to read the template."""
+    link = tmp_path / "link"
+    link.symlink_to(settled.box)
+    monkeypatch.setenv("ORCH_CONFIG", str(link / "orch.yml"))
+    held_with(settled, tmp_path, monkeypatch, "orch.yml (named by ORCH_CONFIG)")
+
+
+def test_a_rollback_after_the_move_restores_the_checkout_and_keeps_the_settings(
+    settled: Repo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write(settled.box, "machines.yml", BOX_MACHINES + "# local\n")
+    new = upstream_templates(settled)
+    real = self_deploy.Git.out
+
+    def merge_then_fail(self, *args, **kwargs):
+        result = real(self, *args, **kwargs)
+        if args[0] == "merge":
+            raise self_deploy.GitError(args, 1)
+        return result
+
+    old, before = settled.head(), settled.snapshot()
+    with monkeypatch.context() as patch:
+        patch.setattr(self_deploy.Git, "out", merge_then_fail)
+        assert run(settled)[0].kind == "rolled-back"
+    assert settled.head() == old and settled.snapshot() == before
+    assert own(settled, "machines.yml").read_text(encoding="utf-8").endswith("# local\n")
+
+    assert run(settled, now=NOW + 120)[0].kind == "deployed"
+    assert settled.head() == new
+    assert own(settled, "machines.yml").read_text(encoding="utf-8").endswith("# local\n")
+
+
+def test_a_conflict_elsewhere_moves_no_settings(settled: Repo) -> None:
+    write(settled.box, "deploy/install.sh", "#!/bin/sh\necho box\n")
+    write(settled.upstream, "deploy/install.sh", "#!/bin/sh\necho upstream\n")
+    upstream_templates(settled)
+    assert run(settled)[0].detail == "local edits conflict with upstream: deploy/install.sh"
+    assert not own(settled, "orch.yml").exists()

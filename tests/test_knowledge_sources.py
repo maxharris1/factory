@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from lib.factory_md import parse_factory_md
+from lib.factory_md import capped, parse_factory_md
 from lib.knowledge_claims import ClaimScope
 from lib.knowledge_sources import index_guidance
 from lib.orch_yml import Project
@@ -262,3 +262,14 @@ def test_git_subprocess_and_os_errors_raise_value_error(
     with pytest.raises(ValueError, match="cannot read trusted guidance with git show-ref") as info:
         index_guidance(checkout, PROJECT, factory, manifest)
     assert str(checkout) not in str(info.value)
+
+
+def test_a_read_capped_by_orch_yml_matches_the_approved_file(checkout, manifest):
+    (checkout / "factory.md").write_text(FACTORY.replace("ship: handoff", "ship: merge"))
+    _approve(checkout, "merge")
+    config, _ = parse_factory_md(FACTORY.replace("ship: handoff", "ship: merge"))
+    read = FactoryRead(PROJECT.repo, capped(config, "ready-for-review"), None)
+    project = replace(PROJECT, local_finish_line_cap="ready-for-review")
+    assert index_guidance(checkout, project, read, manifest, permitted_paths=PERMITTED)
+    with pytest.raises(ValueError, match="does not match"):
+        index_guidance(checkout, PROJECT, read, manifest)

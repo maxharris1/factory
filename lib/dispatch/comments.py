@@ -146,26 +146,6 @@ def _sanitize_claim_text(text: str, *, max_len: int | None = None) -> str:
     return cleaned[: max_len - 3].rstrip() + "..."
 
 
-def _trusted_github_login(
-    trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
-    login: str,
-) -> bool:
-    wanted = login.casefold()
-    return any(
-        key.casefold() == wanted for key in trusted_logins.get("github", {})
-    )
-
-
-def _may_approve_handoff(
-    trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
-    approvals: Approvals,
-    login: str,
-) -> bool:
-    if approvals.app_trust:
-        return approvals.may_approve(login)
-    return _trusted_github_login(trusted_logins, login)
-
-
 def _trusted_bots_for_author(
     trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
     approvals: Approvals,
@@ -197,7 +177,7 @@ def _trusted_handoff(
         and role == "orchestrator"
         and fields.get("from") == "approver"
         and fields.get("role") == "approver"
-        and _may_approve_handoff(trusted_logins, approvals, comment.author)
+        and approvals.may_approve_or_trusted(comment.author, trusted_logins.get("github", ()))
         and approvals.app_bot(comment.author) is None
     ):
         return True
@@ -216,8 +196,7 @@ def _approver_go_handoff(
 ) -> bool:
     identity = (fields.get("from"), fields.get("role"))
     return (
-        approvals.app_trust
-        and identity in ((ORCHESTRATOR, "orchestrator"), ("approver", "approver"))
+        identity in ((ORCHESTRATOR, "orchestrator"), ("approver", "approver"))
         and approvals.may_approve(comment.author)
         and approvals.app_bot(comment.author) is None
     )
@@ -769,6 +748,8 @@ class CommentsMixin:
         if not routing_paired():
             self.record_poll_exception(ticket.repo, ticket.ticket_id, deferred_error())
             return
+        if self.ownership.not_ours(ticket):
+            return
         try:
             self._process(ticket)
         finally:
@@ -918,6 +899,7 @@ class CommentsMixin:
         if only_ids is None:
             self._remember_verdicts(ticket, comments)
             self._drop_ci_wait_without_comment(ticket, comments)
+            self._settle_handled_check_wait(ticket)
         deferred: set[str] = set()
         for comment in comments:
             if only_ids is not None and comment.id not in only_ids:

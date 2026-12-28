@@ -172,6 +172,54 @@ def _rerendered(chrome: _Chrome, site: _Site, name: str = "") -> None:
                         f"{panel} re-rendered by a poll")
 
 
+def _press(chrome: _Chrome, kind: str, at: list[float]) -> None:
+    chrome.send("Input.dispatchMouseEvent", chrome.session, type=kind, x=at[0], y=at[1], button="left", clickCount=1)
+
+
+REDRAW = "window.dispatchEvent(new Event('hashchange')); window.__tile.isConnected"
+
+
+def _pressed_tile(chrome: _Chrome, site: _Site) -> list[float]:
+    _open(chrome, site, FLOOR_PAGE)
+    at = chrome.run("""(() => {
+      window.__tile = document.querySelector('#fl-work a.tile');
+      window.__tile.scrollIntoView({block: 'center'});
+      const r = window.__tile.getBoundingClientRect();
+      const now = Date.now();
+      window.__realNow = Date.now;
+      Date.now = () => now;
+      return [r.x + r.width / 2, r.y + r.height / 2];
+    })()""")
+    _press(chrome, "mousePressed", at)
+    return at
+
+
+def test_a_redraw_between_press_and_release_does_not_lose_the_click(tmp_path: Path) -> None:
+    with _chrome(tmp_path) as (chrome, site):
+        at = _pressed_tile(chrome, site)
+        assert chrome.run(REDRAW) is True
+        _press(chrome, "mouseReleased", at)
+        chrome.wait_for("location.pathname === '/ticket.html'", "the ticket of the pressed tile")
+
+
+def test_a_redraw_waits_for_the_release_and_then_happens(tmp_path: Path) -> None:
+    with _chrome(tmp_path) as (chrome, site):
+        _pressed_tile(chrome, site)
+        assert chrome.run(REDRAW) is True
+        _press(chrome, "mouseMoved", [1, 1])
+        _press(chrome, "mouseReleased", [1, 1])
+        chrome.wait_for("!window.__tile.isConnected", "the held redraw")
+        assert chrome.run("location.pathname") == f"/{FLOOR_PAGE}"
+
+
+def test_a_redraw_held_by_a_press_with_no_release_is_drawn_after_two_seconds(tmp_path: Path) -> None:
+    with _chrome(tmp_path) as (chrome, site):
+        _pressed_tile(chrome, site)
+        assert chrome.run(REDRAW) is True
+        chrome.run("Date.now = window.__realNow; true")
+        chrome.wait_for("!window.__tile.isConnected", "the held redraw")
+
+
 MOTION = [FLOOR_PAGE, "inbox.html", "backlog.html", "tickets.html", "machine.html", "accounts.html", "report.html"]
 
 
@@ -704,6 +752,18 @@ def test_browser_answers_favicon_and_blocks_non_loopback_requests(verify_lane) -
     assert ("GET", "/page") in requests and ("GET", "/favicon.ico") not in requests
     assert {"kind": "blocked", "url": "http://192.0.2.1/x"} in browser.events
     assert browser.process.poll() is not None
+
+
+def test_the_driver_clicks_an_element_that_moves_while_the_pointer_arrives(verify_lane) -> None:
+    args, pages, _ = verify_lane
+    pages["/page"] = (200, """<div id=gap></div><button>first</button><br><button>second</button><script>
+      addEventListener('mousemove', () => { document.getElementById('gap').style.height = '21px'; }, {once: true});
+      addEventListener('click', e => { window.clicked = e.target.textContent; });</script>""")
+    with verify_dashboard.chrome(CHROME, (800, 600), 30) as browser:
+        browser.send("Page.navigate", url=f"{args[1]}/page")
+        browser.wait("document.readyState === 'complete'", "page")
+        browser.click(verify_dashboard.by_text("button", "second"), "second")
+        assert browser.evaluate("window.clicked") == "second"
 
 
 @pytest.fixture

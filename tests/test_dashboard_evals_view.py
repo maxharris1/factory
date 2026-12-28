@@ -709,7 +709,7 @@ def test_evals_json_is_401_json_when_signed_out_like_the_other_snapshot_json(sit
     handler.client_address = ("127.0.0.1", 0)
     handler.headers = Message()
     handler._action_client = lambda: "127.0.0.1"
-    handler._cookie = lambda _: None
+    handler._cookies = lambda _: ["synthetic"]
     out: list[tuple[int, str, bytes]] = []
     handler._send = lambda code, data, content_type, **_: out.append((code, content_type, data))
     handler._json = lambda code, data: out.append((code, "application/json", json.dumps(data).encode()))

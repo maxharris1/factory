@@ -150,6 +150,10 @@ class BaseGh(FreshGh):
             if self.compare is None:
                 return GhResult(1, "", "gh: Server Error (HTTP 502)")
             return GhResult(0, json.dumps({"status": self.compare}), "")
+        if "/actions/runs?head_sha=" in endpoint:
+            self.calls.append(list(argv))
+            own = {"id": int(RUN), "event": "pull_request", "status": "completed", "conclusion": "success"}
+            return GhResult(0, json.dumps({"total_count": 1, "workflow_runs": [own]}), "")
         return super().__call__(argv, timeout)
 
 

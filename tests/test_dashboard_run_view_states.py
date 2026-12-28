@@ -94,7 +94,7 @@ def test_signed_out_reads_sign_in_to_read_this_run_with_the_github_button(tmp_pa
 @needs_node
 @pytest.mark.parametrize(("has_stream", "actions", "text"), [
     (False, [], "No transcript was recorded for this run."),
-    (True, [["error", 2]], "This run's transcript was kept for 14 days and is gone."),
+    (True, [["error", 2], ["settle", None]], "This run's transcript was kept for 14 days and is gone."),
 ])
 def test_a_finished_run_without_a_transcript_says_why(
     tmp_path: Path, has_stream: bool, actions: list, text: str,

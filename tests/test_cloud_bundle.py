@@ -613,6 +613,107 @@ def test_cloud_worker_build_e2e_ui_self_verify_degraded_env_and_aut0_pr_routing(
     assert "self-verify" in posted_body
 
 
+def test_secret_scan_rejection_saves_work_privately_without_push_or_publish(tmp_path: Path) -> None:
+    origin, sandbox, base_sha = _init_origin_and_sandbox(tmp_path)
+    _git(["checkout", "-b", "factory/issue-7600"], sandbox)
+    planted = "ghp_" + ("A" * 36)
+    (sandbox / "leak.py").write_text(f'TOKEN = "{planted}"\n', encoding="utf-8")
+    _git(["add", "leak.py"], sandbox)
+    _git(["commit", "-m", "add config"], sandbox)
+    head_sha = _git(["rev-parse", "HEAD"], sandbox)
+    bundle_path = tmp_path / "leak.bundle"
+    _git(["bundle", "create", str(bundle_path), f"{base_sha}..HEAD"], sandbox)
+    upload = {
+        "handoff.md": (
+            f"<!-- orch:v1 kind=ready from=claude-bot role=builder head={head_sha} -->\nReady.\n"
+        ).encode("utf-8"),
+        "manifest.json": json.dumps(
+            {"summary": "Layout.", "attachments": [{"file": "after.png", "alt": "Updated view"}]}
+        ).encode("utf-8"),
+        "artifacts.tar.gz": _make_tar_gz({"after.png": _png_bytes()}),
+        "changes.bundle": bundle_path.read_bytes(),
+    }
+
+    queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: 100.0)
+    storage = _MemoryStorage()
+    runner = _FakeRunner()
+    gh_pub = _FakePublisher("github")
+    poster = _FakePoster()
+    recovery_dir = tmp_path / ("recovery-" + "r" * 150)
+    logs: list[str] = []
+    worker = cloud_dev.CloudJobWorker(
+        queue,
+        storage=storage,
+        runners={"claude-cloud": runner},
+        repo_context=lambda _repo: cloud_dev.CloudRepoContext(
+            factory=_factory(), visibility="public", tracker="github"
+        ),
+        poster=poster,
+        publisher_for=lambda _tracker: gh_pub,
+        supported_actions=("build",),
+        bundle_finalizer=cloud_bundle.CloudBundleFinalizer(
+            remote_url_for=lambda _repo: str(origin), ensure_pr=lambda _j, _f, _b, _h: "7601"
+        ),
+        recovery_dir=recovery_dir,
+        clock=lambda: 100.0,
+        log=logs.append,
+    )
+    job = queue.enqueue(
+        JobRequest(
+            repo="maxharris1/factory",
+            ticket_id="7600",
+            action="build",
+            recipient="claude",
+            source_comment_id="c-leak",
+            timeout_seconds=1800,
+            head=base_sha,
+            detail=json.dumps(
+                {
+                    "action": "build",
+                    "gitBranchName": "factory/issue-7600",
+                    "brief_text": "Touches: leak.py\nAdd config.",
+                    "venue": {"venue": "cloud", "reason": "weighted-draw-cloud"},
+                }
+            ),
+        ),
+        dedupe_key="leaked-build",
+    )
+    assert worker.tick().launched == (job.id,)
+    prefix = cloud_dev.dev_prefix("maxharris1/factory", job.id)
+    storage.objects.update({prefix + name: data for name, data in upload.items()})
+    runner.statuses["agent-1"] = "ended"
+
+    assert worker.tick().failed == (job.id,)
+
+    assert _git(["branch", "--list", "factory/issue-7600"], origin) == ""
+    assert gh_pub.published == []
+    assert poster.calls == []
+
+    (saved,) = recovery_dir.iterdir()
+    assert recovery_dir.stat().st_mode & 0o777 == 0o700
+    assert saved.stat().st_mode & 0o777 == 0o700
+    assert {path.name: path.read_bytes() for path in saved.iterdir()} == upload
+    assert {path.stat().st_mode & 0o777 for path in saved.iterdir()} == {0o600}
+    assert storage.deleted_prefixes == [prefix]
+
+    fresh = tmp_path / "fresh"
+    _git(["clone", str(origin), str(fresh)], tmp_path)
+    assert head_sha in _git(["bundle", "list-heads", str(saved / "changes.bundle")], fresh)
+    _git(["fetch", str(saved / "changes.bundle"), "HEAD"], fresh)
+    assert _git(["rev-parse", "FETCH_HEAD"], fresh) == head_sha
+
+    with queue.connect() as conn:
+        job_row = conn.execute("SELECT state FROM jobs WHERE id = ?", (job.id,)).fetchone()
+        run_row = conn.execute(
+            "SELECT state, error FROM cloud_dev_runs WHERE job_id = ?", (job.id,)
+        ).fetchone()
+    assert (job_row["state"], run_row["state"]) == ("failed", "failed")
+    assert str(saved) in run_row["error"]
+    assert "leak.py:github-token" in run_row["error"]
+    assert any(f"git fetch {saved / 'changes.bundle'} HEAD" in line for line in logs)
+    assert planted not in run_row["error"] + "".join(logs)
+
+
 def test_cloud_bundle_blocks_intermediate_secret_binary_nul_merge_and_retries_idempotently(
     tmp_path: Path,
 ) -> None:
@@ -731,16 +832,70 @@ def test_cloud_build_and_fix_briefs_ui_vs_backend_and_degrade_contract() -> None
             "plan_text": "Step 1: edit accounts.py\nEstimate: 40",
         },
     )
-    ui_brief = render_cloud_build_brief(ui_build_job, _factory(), _targets(), visibility="public")
+    ui_factory = _factory()
+    assert ui_factory.qa is not None
+    ui_factory = FactoryConfig(
+        **{
+            **ui_factory.__dict__,
+            "qa": QaConfig(
+                **{
+                    **ui_factory.qa.__dict__,
+                    "setup": "pip install -q -r requirements.lock",
+                    "fixtures_load": "python3 scripts/qa_dashboard_reset.py reset",
+                    "lane": QaLane(
+                        boot=ui_factory.qa.lane.boot,
+                        base_url=ui_factory.qa.lane.base_url,
+                        doctor=("curl -fsS -o /dev/null http://127.0.0.1:8787/status.json",),
+                    ),
+                }
+            ),
+        }
+    )
+    ui_brief = render_cloud_build_brief(ui_build_job, ui_factory, _targets(), visibility="public")
     assert ui_brief.boot_decision.requirement == "required"
     assert ui_brief.boot_decision.degrade_contract == "report-env-failure-explicitly"
     assert "Live App Self-Verification: REQUIRED" in ui_brief.text
+    # Canonical stage order: setup -> boot -> doctor -> fixtures_load (matching lib/qa_smoke.py).
+    i_setup = ui_brief.text.index("pip install -q -r requirements.lock")
+    i_boot = ui_brief.text.index(ui_factory.qa.lane.boot)
+    i_doctor = ui_brief.text.index("curl -fsS -o /dev/null http://127.0.0.1:8787/status.json")
+    i_fixtures = ui_brief.text.index("python3 scripts/qa_dashboard_reset.py reset")
+    assert i_setup < i_boot < i_doctor < i_fixtures
     assert "kind=stuck" in ui_brief.text
+    assert f"git cat-file -e '{'a' * 40}^{{commit}}' 2>/dev/null || git fetch --no-tags origin {'a' * 40}" in ui_brief.text
+    assert f"git checkout -B feat/ui-panel {'a' * 40}" in ui_brief.text
     assert 'BASE_SHA="$(git rev-parse HEAD)"' in ui_brief.text
-    assert "git checkout -B feat/ui-panel" in ui_brief.text
     assert 'git bundle create ./cloud-out/changes.bundle "${BASE_SHA}..HEAD"' in ui_brief.text
     assert "Approved Plan" in ui_brief.text
     assert "sig123" not in repr(ui_brief)
+
+    # Multi-line commands and inline backticks in qa.setup/boot/fixtures_load escape cleanly.
+    multiline_factory = FactoryConfig(
+        **{
+            **ui_factory.__dict__,
+            "qa": QaConfig(
+                **{
+                    **ui_factory.qa.__dict__,
+                    "setup": "echo `date`\npip install -q -r requirements.lock",
+                    "fixtures_load": "echo `whoami`",
+                    "lane": QaLane(
+                        boot="export PORT=8787\npython3 server.py &",
+                        base_url=ui_factory.qa.lane.base_url,
+                        doctor=ui_factory.qa.lane.doctor,
+                    ),
+                }
+            ),
+        }
+    )
+    ml_brief = render_cloud_build_brief(ui_build_job, multiline_factory, _targets(), visibility="public")
+    assert "  ```bash\n  echo `date`\n  pip install -q -r requirements.lock\n  ```\n" in ml_brief.text
+    assert "  ```bash\n  export PORT=8787\n  python3 server.py &\n  ```\n" in ml_brief.text
+    assert "``echo `whoami` ``" in ml_brief.text or "`` echo `whoami` ``" in ml_brief.text
+
+    # Leading-dash base_ref fails closed rather than injecting a git option flag.
+    bad_ref_job = _job(action="build", head="-f", detail={"gitBranchName": "feat/bad"})
+    with pytest.raises(ValueError, match="invalid starting base_ref"):
+        render_cloud_build_brief(bad_ref_job, ui_factory, _targets(), visibility="public")
 
     # Pure backend CI/review fix (no UI paths, no qa_findings) skips live app boot.
     backend_fix_job = _job(
@@ -775,3 +930,166 @@ def test_cloud_build_and_fix_briefs_ui_vs_backend_and_degrade_contract() -> None
     assert qa_fix_brief.boot_decision.requirement == "required"
     assert "Live App Self-Verification: REQUIRED" in qa_fix_brief.text
     assert "QA Findings" in qa_fix_brief.text
+
+
+def test_a_retry_after_the_push_judges_only_the_bundle_when_the_base_moved(tmp_path: Path) -> None:
+    origin, sandbox, base_sha = _init_origin_and_sandbox(tmp_path)
+    main = _git(["rev-parse", "--abbrev-ref", "HEAD"], origin)
+    planted = "ghp_" + ("C" * 36)
+    (sandbox / "old.py").write_text(f'KEY = "{planted}"\n', encoding="utf-8")
+    _git(["add", "old.py"], sandbox)
+    _git(["commit", "-m", "older line on the base"], sandbox)
+    _git(["push", str(origin), f"HEAD:refs/heads/{main}"], sandbox)
+    base_sha = _git(["rev-parse", "HEAD"], sandbox)
+
+    _git(["checkout", "-b", "feat/no-start-head"], sandbox)
+    (sandbox / "app.py").write_text("VALUE = 8\n", encoding="utf-8")
+    _git(["add", "app.py"], sandbox)
+    _git(["commit", "-m", "clean change"], sandbox)
+    head = _git(["rev-parse", "HEAD"], sandbox)
+    bundle = tmp_path / "retry.bundle"
+    _git(["bundle", "create", str(bundle), f"{base_sha}..HEAD"], sandbox)
+
+    calls: list[str] = []
+
+    def flaky_pr(_job: Job, _factory: FactoryConfig, _branch: str, pushed: str) -> str:
+        calls.append(pushed)
+        if len(calls) == 1:
+            raise cloud_bundle.BundleError("transient gh outage after push")
+        return "7700"
+
+    finalizer = cloud_bundle.CloudBundleFinalizer(
+        remote_url_for=lambda _repo: str(origin), ensure_pr=flaky_pr, max_files=3
+    )
+    job = _job(head=None, detail={"gitBranchName": "feat/no-start-head"})
+    handoff = f"<!-- orch:v1 kind=ready from=claude-bot role=builder head={head} -->\nReady.\n"
+    with pytest.raises(cloud_bundle.BundleError, match="transient gh outage"):
+        finalizer.finalize_bundle(job, _factory(), bundle, handoff)
+
+    _git(["checkout", base_sha], sandbox)
+    (sandbox / "old.py").unlink()
+    for index in range(5):
+        (sandbox / f"new{index}.py").write_text("X = 1\n", encoding="utf-8")
+    _git(["add", "-A"], sandbox)
+    _git(["commit", "-m", "the base moves on"], sandbox)
+    _git(["push", str(origin), f"HEAD:refs/heads/{main}"], sandbox)
+
+    result = finalizer.finalize_bundle(job, _factory(), bundle, handoff)
+    assert (result.head_sha, result.pr_number) == (head, "7700")
+
+
+_PEM = "-----BEGIN " + "RSA PRIVATE KEY-----\ndummy body\n-----END RSA PRIVATE KEY-----\n"
+_OPEN_KEY = _PEM.partition("-----END")[0]
+_TOKEN = "ghp_" + "D" * 36
+_BINARY_TOKEN = "\0\n" + _TOKEN + "\n"
+_FIXTURE = "tests/key fixture.py"
+
+
+def _seed_scan_base(tmp_path: Path, content: str) -> tuple[Path, Path, str]:
+    origin, sandbox, _ = _init_origin_and_sandbox(tmp_path)
+    (sandbox / "tests").mkdir()
+    (sandbox / _FIXTURE).write_text(content, encoding="utf-8")
+    (sandbox / ".gitattributes").write_text("*.dat -diff\n", encoding="utf-8")
+    _git(["add", "-A"], sandbox)
+    _git(["commit", "-m", "seed fixture"], sandbox)
+    _git(["push", "origin", "main"], sandbox)
+    _git(["checkout", "-b", "feat/scan"], sandbox)
+    return origin, sandbox, _git(["rev-parse", "HEAD"], sandbox)
+
+
+def _finalize_scan(
+    origin: Path, sandbox: Path, base: str, *, max_scan_bytes: int = cloud_bundle.DEFAULT_MAX_SCAN_BYTES
+) -> cloud_bundle.BundleResult:
+    _git(["add", "-A"], sandbox)
+    _git(["commit", "-m", "edit fixtures"], sandbox)
+    head = _git(["rev-parse", "HEAD"], sandbox)
+    bundle = sandbox.parent / "changes.bundle"
+    _git(["bundle", "create", str(bundle), f"{base}..HEAD"], sandbox)
+    finalizer = cloud_bundle.CloudBundleFinalizer(
+        remote_url_for=lambda _repo: str(origin), max_scan_bytes=max_scan_bytes
+    )
+    return finalizer.finalize_bundle(
+        _job(head=base, detail={"gitBranchName": "feat/scan"}),
+        _factory(),
+        bundle,
+        f"<!-- orch:v1 kind=ready from=claude-bot role=builder head={head} -->\nReady.\n",
+    )
+
+
+def test_unrelated_edit_beside_preexisting_private_key_fixture_passes(tmp_path: Path) -> None:
+    content = f'KEY = """{_PEM}"""\nESCAPED = {_PEM!r}\nTOKEN = "{_TOKEN}"\n'
+    origin, sandbox, base = _seed_scan_base(tmp_path, content)
+    (sandbox / _FIXTURE).write_text(content + "VALUE = 2\n", encoding="utf-8")
+
+    result = _finalize_scan(origin, sandbox, base)
+
+    head = _git(["rev-parse", "HEAD"], sandbox)
+    assert result.head_sha == head
+    assert _git(["rev-parse", "refs/heads/feat/scan"], origin) == head
+
+
+def _assert_scan_blocked(origin: Path, sandbox: Path, base: str, path: str, pattern: str) -> None:
+    with pytest.raises(cloud_bundle.BundleSecretError) as exc:
+        _finalize_scan(origin, sandbox, base)
+    assert str(exc.value) == f"secret scan blocked push ({path}:{pattern})"
+    assert _git(["branch", "--list", "feat/scan"], origin) == ""
+
+
+@pytest.mark.parametrize(
+    ("original", "changed", "pattern"),
+    [
+        pytest.param(_PEM, _PEM.replace("dummy", "changed"), "private-key", id="body"),
+        pytest.param(_OPEN_KEY, _OPEN_KEY.replace("dummy", "changed"), "private-key", id="unterminated"),
+        pytest.param(_BINARY_TOKEN, _BINARY_TOKEN.replace("D", "E"), "github-token", id="modified-token"),
+        pytest.param(_BINARY_TOKEN, _BINARY_TOKEN + _TOKEN + "\n", "github-token", id="duplicate"),
+    ],
+)
+def test_bundle_scan_blocks_changed_or_duplicate_secrets(
+    tmp_path: Path, original: str, changed: str, pattern: str
+) -> None:
+    origin, sandbox, base = _seed_scan_base(tmp_path, original)
+    (sandbox / _FIXTURE).write_text(changed, encoding="utf-8")
+    _assert_scan_blocked(origin, sandbox, base, _FIXTURE, pattern)
+
+
+@pytest.mark.parametrize("path", ["tests/new.py", "hidden.dat", "temporary.dat"])
+def test_bundle_scan_blocks_newly_introduced_secrets(tmp_path: Path, path: str) -> None:
+    origin, sandbox, base = _seed_scan_base(tmp_path, _PEM)
+    (sandbox / path).write_text(_TOKEN + "\n", encoding="utf-8")
+    if path == "temporary.dat":
+        _git(["add", path], sandbox)
+        _git(["commit", "-m", "temporary file"], sandbox)
+        (sandbox / path).unlink()
+        (sandbox / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    _assert_scan_blocked(origin, sandbox, base, path, "github-token")
+
+
+@pytest.mark.parametrize("change", ["copy", "move", "shared-blob"])
+def test_bundle_scan_blocks_secrets_at_another_path(tmp_path: Path, change: str) -> None:
+    origin, sandbox, base = _seed_scan_base(tmp_path, _PEM)
+    path = "tests/second.dat"
+    if change == "move":
+        _git(["mv", _FIXTURE, path], sandbox)
+    else:
+        source = sandbox / _FIXTURE
+        if change == "shared-blob":
+            source.write_text(_PEM + "\0\n", encoding="utf-8")
+        (sandbox / path).write_bytes(source.read_bytes())
+    _assert_scan_blocked(origin, sandbox, base, path, "private-key")
+
+
+def test_bundle_scan_enforces_max_scan_bytes_across_new_and_base_blobs(tmp_path: Path) -> None:
+    content = _PEM + "x" * 2048 + "\n"
+    origin, sandbox, base = _seed_scan_base(tmp_path, content)
+    (sandbox / _FIXTURE).write_text(content + "VALUE = 2\n", encoding="utf-8")
+
+    with pytest.raises(cloud_bundle.BundleValidationError, match="secret-scan byte limit"):
+        _finalize_scan(origin, sandbox, base, max_scan_bytes=4096)
+    assert _git(["branch", "--list", "feat/scan"], origin) == ""
+
+
+def test_bundle_scan_rejects_missing_and_non_blob_objects(tmp_path: Path) -> None:
+    origin, _, commit = _init_origin_and_sandbox(tmp_path)
+    for oid in (b"f" * 40, commit.encode("ascii")):
+        with pytest.raises(cloud_bundle.BundleError, match="missing or invalid blob"):
+            cloud_bundle._read_blobs(origin, [oid], remaining_bytes=4096, timeout=10)

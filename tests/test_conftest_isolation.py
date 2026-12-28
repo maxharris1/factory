@@ -10,9 +10,11 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from tests import conftest
 from tests.procs import alive
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -468,3 +470,41 @@ def test_the_plugin_loads_and_configures_without_waitid() -> None:
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "False"
+
+
+@pytest.mark.parametrize("args,skipped", [
+    (["tests/test_a.py"], {"test_b.py", "test_c.py"}),
+    (["tests/../tests/test_a.py::test_x[p::q]", "tests/test_b.py::test_y"], {"test_c.py"}),
+    (["tests/test_a.py", "tests"], set()),
+    (["tests/test_a.py", "tests/test_missing.py"], set()),
+    ([], set()),
+])
+def test_only_files_the_command_line_names_are_collected(
+    tmp_path: Path, args: list[str], skipped: set[str]
+) -> None:
+    tests = tmp_path / "tests"
+    (tests / "sub").mkdir(parents=True)
+    files = [tests / name for name in ("test_a.py", "test_b.py", "test_c.py")]
+    for file in files:
+        file.touch()
+    config = SimpleNamespace(
+        args=args, stash=pytest.Stash(), option=SimpleNamespace(pyargs=False),
+        invocation_params=SimpleNamespace(dir=tmp_path),
+    )
+
+    assert {file.name for file in files if conftest.pytest_ignore_collect(file, config)} == skipped
+    assert conftest.pytest_ignore_collect(tests / "sub", config) is None
+
+
+def test_named_files_and_tests_still_run_under_the_suite_conftest(tmp_path: Path) -> None:
+    for name in ("test_a.py", "test_b.py", "test_c.py"):
+        (tmp_path / name).write_text("def test_x(): pass\ndef test_y(): pass\n", encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "tests.conftest",
+         "--rootdir", str(tmp_path), "test_a.py", str(tmp_path / "test_b.py::test_y")],
+        cwd=tmp_path, capture_output=True, text=True, timeout=120,
+        env={**os.environ, "PYTHONPATH": str(ROOT)},
+    )
+
+    assert "3 passed" in result.stdout, result.stdout + result.stderr

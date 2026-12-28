@@ -10,8 +10,9 @@ Every harness also gets cpu_cap_env (#1221): test runners default to one
 worker per host CPU, and the cap contains that. It is a constant in code,
 not a machines.yml knob.
 
-harness_environ keeps Max's approver gh profile out of every run once the
-GitHub App switch is on (#122).
+harness_environ keeps Max's approver gh profile out of every run's environment
+(#122). readable_gh_profile asks the operating system
+whether this account can read that profile, whatever the switch says.
 """
 
 from __future__ import annotations
@@ -264,16 +265,16 @@ def harness_environ(
     environ: Mapping[str, str],
     approvals: Approvals | None,
 ) -> dict[str, str]:
-    """The environment a harness run inherits (#122). With the app switch on
-    it never names Max's approver gh profile: GH_CONFIG_DIR at or inside the
+    """The environment a harness run inherits (#122). It never names Max's
+    approver gh profile once approver_gh_config_dir is set: GH_CONFIG_DIR at or inside the
     profile, or XDG_CONFIG_HOME whose gh directory is there, is dropped.
-    The run is refused when the profile is inside its HOME or its default
+    With the app switch on, the run is refused when the profile is inside its HOME or its default
     gh directory, $HOME/.config/gh, is the profile. Symlinks and bind mounts
     count as the profile, and a gh directory holding a symlink or hard link
     to one of the profile's files counts as the profile: paths are resolved
     and stat'ed, never opened."""
     env = {name: value for name, value in environ.items() if name not in TOKEN_VARIABLES}
-    if approvals is None or not approvals.app_trust or approvals.gh_config_dir is None:
+    if approvals is None or approvals.gh_config_dir is None:
         return env
     profile = approvals.gh_config_dir
     profile_files = _file_ids(profile)
@@ -282,7 +283,7 @@ def harness_environ(
     def exposes(gh_dir: str) -> bool:
         return _within(gh_dir, profile) or not profile_files.isdisjoint(_file_ids(gh_dir))
 
-    if _within(profile, home) or exposes(os.path.join(home, ".config", "gh")):
+    if approvals.app_trust and (_within(profile, home) or exposes(os.path.join(home, ".config", "gh"))):
         raise ApproverProfileExposed(
             f"the approver gh profile {profile} is reachable from the run's HOME {home}"
         )
@@ -291,6 +292,43 @@ def harness_environ(
     if "XDG_CONFIG_HOME" in env and exposes(os.path.join(env["XDG_CONFIG_HOME"], "gh")):
         del env["XDG_CONFIG_HOME"]
     return env
+
+
+# True refuses to start a waiter that can read the configured approver profile.
+# Off by default.
+REFUSE_READABLE_PROFILE = False
+
+
+def readable_gh_profile(environ: Mapping[str, str], approvals: Approvals) -> str | None:
+    """What to tell the operator when this account can read the gh credentials
+    an approver may use, else None. It checks approver_gh_config_dir, or with
+    none set the profile gh itself would pick, whose login it cannot know:
+    hosts.yml is access-checked, never opened."""
+    profile = approvals.gh_config_dir
+    try:
+        hosts = os.path.join(profile or _default_gh_dir(environ), "hosts.yml")
+        if not os.access(hosts, os.R_OK):
+            return None
+    except (OSError, ValueError):
+        return None
+    if profile is not None:
+        return (
+            f"the approver gh profile {profile} is readable by this waiter's account, so a job "
+            "it runs on this host can read it too: keep that profile under another account"
+        )
+    return (
+        f"this waiter's account can read {hosts}, and approver_gh_config_dir is not set, so orch "
+        "cannot tell whose login that is. If it is an approver's, a job on this host may be able "
+        "to approve with it; if it is the bot's own, set approver_gh_config_dir to the approver's profile"
+    )
+
+
+def _default_gh_dir(environ: Mapping[str, str]) -> str:
+    if environ.get("GH_CONFIG_DIR"):
+        return environ["GH_CONFIG_DIR"]
+    if environ.get("XDG_CONFIG_HOME"):
+        return os.path.join(environ["XDG_CONFIG_HOME"], "gh")
+    return os.path.join(environ.get("HOME") or os.path.expanduser("~"), ".config", "gh")
 
 
 def _file_ids(directory: str | os.PathLike[str]) -> set[tuple[int, int]]:

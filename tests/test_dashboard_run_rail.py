@@ -113,7 +113,7 @@ def test_plan_stream_replaces_the_seed_and_advances_segments_and_squares(tmp_pat
 
 @pytest.mark.parametrize("end", [["end", None], ["error", 2]])
 def test_only_unfinished_steps_are_struck_when_the_run_ends(tmp_path: Path, end: list) -> None:
-    live, ended = _rail(tmp_path, _job_snapshot(tmp_path), [*_frames(_plan(1, STEPS)), PLAN, end, PLAN])
+    live, ended = _rail(tmp_path, _job_snapshot(tmp_path), [*_frames(_plan(1, STEPS)), PLAN, end, ["settle", None], PLAN])
     assert not live["dropped"] and "plan dropped" not in live["text"]
     assert ended["dropped"] == [RENDER["text"], WRITE["text"]]
     assert "plan dropped" in ended["text"] and "1 of 3 done" in ended["text"]

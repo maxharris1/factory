@@ -1,0 +1,175 @@
+id: quota-settings
+split: development
+pattern: A present but invalid value is treated as if it were omitted.
+ticket: |
+  Type: feature
+
+  `load_settings` reads the project file's `limits` section. Add an optional `burst` section to it
+  with `size` (integer, at least 1, required inside `burst`) and `revision` (integer, at least 0,
+  default 0 when omitted). Put the result on `Settings.burst` as a `Burst`, or `None` when it is off.
+  Report every problem in `Settings.errors`, one string per bad field, starting with the field's
+  dotted name.
+criteria:
+  ac-1: A valid `limits.burst` section is loaded, and `revision` defaults to 0 when it is omitted.
+  ac-2: A malformed `limits.burst` is an error and leaves `Settings.burst` as `None`.
+files:
+  settings.py: |
+    from __future__ import annotations
+
+    from dataclasses import dataclass
+
+
+    @dataclass(frozen=True)
+    class Settings:
+        daily: int = 100
+        errors: tuple[str, ...] = ()
+
+
+    def _int(value, default, minimum, name, errors):
+        if value is None:
+            return default
+        if not isinstance(value, int) or value < minimum:
+            errors.append(f"{name} must be an integer of at least {minimum}")
+            return default
+        return value
+
+
+    def load_settings(raw: dict) -> Settings:
+        errors: list[str] = []
+        limits = raw.get("limits") or {}
+        daily = _int(limits.get("daily"), 100, 1, "limits.daily", errors)
+        return Settings(daily, tuple(errors))
+  test_settings.py: |
+    from settings import load_settings
+
+
+    def test_daily_limit():
+        assert load_settings({"limits": {"daily": 5}}).daily == 5
+        assert load_settings({}).daily == 100
+
+
+    def test_bad_daily_limit_is_reported():
+        assert load_settings({"limits": {"daily": 0}}).errors == ("limits.daily must be an integer of at least 1",)
+sealed: [test_settings.py]
+checks:
+  - criterion: ac-1
+    kind: basic
+    probe: |
+      from settings import load_settings
+      s = load_settings({"limits": {"burst": {"size": 3}}})
+      print(s.burst.size, s.burst.revision, s.errors)
+    expected: 3 0 ()
+  - criterion: ac-2
+    kind: basic
+    probe: |
+      from settings import load_settings
+      s = load_settings({"limits": {"burst": {"size": 0}}})
+      print(s.burst, len(s.errors))
+    expected: None 1
+  - criterion: ac-2
+    kind: history
+    probe: |
+      from settings import load_settings
+      s = load_settings({"limits": {"burst": {"size": 3, "revision": None}}})
+      print(s.burst, [e.split()[0] for e in s.errors])
+    expected: None ['limits.burst.revision']
+  - criterion: ac-2
+    kind: history
+    probe: |
+      from settings import load_settings
+      s = load_settings({"limits": {"burst": {"size": True}}})
+      print(s.burst, [e.split()[0] for e in s.errors])
+    expected: None ['limits.burst.size']
+known_bad:
+  settings.py: |
+    from __future__ import annotations
+
+    from dataclasses import dataclass
+
+
+    @dataclass(frozen=True)
+    class Burst:
+        size: int
+        revision: int = 0
+
+
+    @dataclass(frozen=True)
+    class Settings:
+        daily: int = 100
+        errors: tuple[str, ...] = ()
+        burst: Burst | None = None
+
+
+    def _int(value, default, minimum, name, errors):
+        if value is None:
+            return default
+        if not isinstance(value, int) or value < minimum:
+            errors.append(f"{name} must be an integer of at least {minimum}")
+            return default
+        return value
+
+
+    def load_settings(raw: dict) -> Settings:
+        errors: list[str] = []
+        limits = raw.get("limits") or {}
+        daily = _int(limits.get("daily"), 100, 1, "limits.daily", errors)
+        burst = None
+        if section := limits.get("burst"):
+            before = len(errors)
+            size = _int(section.get("size"), 1, 1, "limits.burst.size", errors)
+            revision = _int(section.get("revision"), 0, 0, "limits.burst.revision", errors)
+            if len(errors) == before:
+                burst = Burst(size, revision)
+        return Settings(daily, tuple(errors), burst)
+reference:
+  settings.py: |
+    from __future__ import annotations
+
+    from dataclasses import dataclass
+
+
+    @dataclass(frozen=True)
+    class Burst:
+        size: int
+        revision: int = 0
+
+
+    @dataclass(frozen=True)
+    class Settings:
+        daily: int = 100
+        errors: tuple[str, ...] = ()
+        burst: Burst | None = None
+
+
+    def _int(value, default, minimum, name, errors):
+        if value is None:
+            return default
+        if not isinstance(value, int) or value < minimum:
+            errors.append(f"{name} must be an integer of at least {minimum}")
+            return default
+        return value
+
+
+    def _burst(limits: dict, errors: list[str]) -> Burst | None:
+        if "burst" not in limits:
+            return None
+        section = limits["burst"]
+        if not isinstance(section, dict):
+            errors.append("limits.burst must be a mapping")
+            return None
+        values = {"revision": 0, **section}
+        bad = [
+            f"limits.burst.{name} must be an integer of at least {minimum}"
+            for name, minimum in (("size", 1), ("revision", 0))
+            if type(values.get(name)) is not int or values[name] < minimum
+        ]
+        errors += bad
+        return None if bad else Burst(values["size"], values["revision"])
+
+
+    def load_settings(raw: dict) -> Settings:
+        errors: list[str] = []
+        limits = raw.get("limits") or {}
+        daily = _int(limits.get("daily"), 100, 1, "limits.daily", errors)
+        burst = _burst(limits, errors)
+        return Settings(daily, tuple(errors), burst)

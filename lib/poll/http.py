@@ -12,6 +12,7 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
+from lib import watchdog
 from lib.poll.errors import PollSourceError
 
 
@@ -172,6 +173,7 @@ def post_json(
         ) from None
     finally:
         timer.cancel()
+        watchdog.beat()
     if cutoff.fired:
         raise TimeoutError
     return result

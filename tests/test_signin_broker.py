@@ -29,6 +29,8 @@ from tests.test_pair_placement import enqueue
 from tests.test_settings_apply import NOW, OWNER, ROOT
 from tests.test_signin_attempt import Attempts
 
+REPO = "owner/factory"
+
 
 class Intake:
     def __init__(self, box: Box, tmp_path: Path):
@@ -45,6 +47,7 @@ class Intake:
         settings = dict(
             relay=signin_relay.LocalRelay(self.box.spool, self.relay), machines=self.box.machines,
             db=self.box.world.db, state_dir=self.box.state, approver="maxharris1", owner=OWNER,
+            repo=REPO,
             launch=self.launch, claims=settings_apply.claim_lock(self.box.world.db),
             transport=SshTransport(), clock=lambda: NOW, spawn=self.spawn,
         )
@@ -259,6 +262,7 @@ def test_a_broker_that_knows_no_fence_admits_nothing_while_heal_restarts_it(inta
         assert account_doctor.signing_out(connection, NOW) == frozenset()
 
 
+@pytest.mark.usefixtures("local_overlay")
 def test_new_pair_added_by_settings_apply_cannot_sign_in_during_stale_broker_restart(
     intake: Intake,
 ) -> None:
@@ -914,6 +918,32 @@ def test_orch_accounts_signin_broker_serves_and_beats_until_sigterm(tmp_path: Pa
     assert beat.stopped_at is not None
 
 
+def test_the_broker_stops_once_the_settings_files_move(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                       capsys: pytest.CaptureFixture[str]) -> None:
+    attempts = Attempts(tmp_path, monkeypatch)
+    files = {"orch": _orch_yml(tmp_path, attempts.box.spool, attempts.relay), "machines": attempts.world.machines}
+    ticks: list[int] = []
+
+    def tick(self: signin_broker.Broker) -> list[object]:
+        ticks.append(1)
+        if len(ticks) == 2:
+            files["machines"] = tmp_path / "moved" / "machines.yml"
+        return []
+
+    monkeypatch.setattr(signin_broker, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(signin_broker.Broker, "tick", tick)
+    monkeypatch.setattr(signin_broker.config_home, "orch_yml", lambda given=None, *, root: files["orch"])
+    monkeypatch.setattr(signin_broker.config_home, "machines_yml", lambda given=None, *, root: files["machines"])
+    db = attempts.world.db
+
+    assert signin_broker.main(["--state", str(tmp_path), "--db", str(db)]) == 0
+
+    assert len(ticks) == 2
+    assert "the settings files moved" in capsys.readouterr().err
+    (beat,) = _brokers(db)
+    assert beat.stopped_at is not None
+
+
 def _alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -1394,3 +1424,22 @@ def test_action_for_pair_and_broker_allow_primary_and_default_ids(
     assert len(intake.launched) == 1
     assert intake.launched[0].request.id == rid
     assert intake.launched[0].home is None
+
+
+def test_a_pushed_secret_probes_and_files_under_the_factory_repo(
+    intake: Intake, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probed: list[object] = []
+    monkeypatch.setattr(signin_broker.account_vault, "store_secret", lambda *_a: tmp_path)
+    monkeypatch.setattr(signin_broker.account_vault, "fanout_account", lambda *_a, **_kw: {"pc": True})
+    monkeypatch.setattr(signin_broker.account_doctor, "run", lambda *args, **_kw: probed.append(args[4]))
+    rid = intake.box.request("push-secret")
+    secret = intake.relay / f"{rid}.secret"
+    secret.write_bytes(b"synthetic")
+    secret.chmod(0o600)
+    sqlite3.connect(intake.box.world.db).close()
+
+    (entry,) = intake.tick()
+
+    assert (entry.result, entry.error) == ("ok", None)
+    assert probed == [REPO]

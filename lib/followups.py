@@ -3,8 +3,8 @@
 From factory.md review.followup_from_round on, a reviewer tags a variant of
 an already-raised rule `[follow-up]` instead of `[blocking]`. The brief and
 the poller both ask followups_active, so they cannot disagree on the round.
-The poller parks a trusted verdict's `[follow-up]` items on one unlabelled
-issue per PR: the first verdict files it (followup_issue), later verdicts add
+The poller groups a trusted verdict's `[follow-up]` items on one issue per PR.
+The first verdict files it (followup_issue). Later verdicts add
 a comment to it while it stays open, lacks the intake label, and has not been
 auto-closed by the weekly 14-day stale follow-up sweep (followup_addition),
 and each verdict links it from the PR (link_comment). Each write carries
@@ -34,6 +34,7 @@ from lib.feeder_gates import (
 )
 from lib.handoff import plan_estimate
 from lib.journeys import Journey, qa_tag
+from lib.markdown_fences import non_fenced_lines
 
 ISSUE_BODY_LIMIT = 65536
 FOLLOWUP_STALE_SECONDS = 14 * 24 * 60 * 60
@@ -47,7 +48,10 @@ FOLLOWUP_AUTO_CLOSE_NOTICE = (
 FOLLOWUP_TITLE_PATTERN = re.compile(r"^Follow-ups from #([1-9][0-9]*) r[1-9][0-9]*$")
 FOLLOWUP_URGENT_LABELS = frozenset({"urgent", "priority:urgent"})
 DEFAULT_FOLLOWUP_INTAKE_LABEL = "factory:ready"
-_SPLIT_FROM = re.compile(r"^Split from #(\d+)\b")
+_SPLIT_FROM = re.compile(r"^Split from #(\d{1,18})\b")
+_FOLLOWUP_OF = re.compile(r"^Follow-up of #([1-9]\d{0,17})\b")
+_PARKED_ON = re.compile(r"\bparked on #([1-9]\d{0,17})\b", re.IGNORECASE)
+_FOLLOWUP_MARKER = re.compile(r"<!-- orch-followup verdict=\S+ -->")
 _SPLIT_LINK = re.compile(r"<!-- orch-split-link plan=\S+ -->")
 _SPLIT_INTO = re.compile(r"^\W{0,4}Split into #(\d+)\b", re.IGNORECASE)
 _MARKDOWN = MarkdownIt("commonmark")
@@ -94,8 +98,8 @@ def followups_active(followup_from: int | None, round_number: int | None) -> boo
     return round_number >= followup_from
 
 
-def followup_start(followup_from: int | None, block_on: str) -> int | None:
-    return 1 if block_on == "user-impact" else followup_from
+def followup_start(followup_from: int | None, block_on: str, mode: str | None = None) -> int | None:
+    return 1 if mode == "bootstrap" or block_on == "user-impact" else followup_from
 
 
 def followup_findings(body: str) -> tuple[str, ...]:
@@ -916,12 +920,34 @@ def split_journeys(
     )
 
 
-def split_parent(body: str) -> int | None:
-    for line in unfenced_lines(body):
-        match = _SPLIT_FROM.match(line)
+def _first_parent(pattern: re.Pattern[str], body: str) -> int | None:
+    for line in non_fenced_lines(body):
+        match = pattern.match(line)
         if match:
             return int(match.group(1))
     return None
+
+
+def split_parent(body: str) -> int | None:
+    return _first_parent(_SPLIT_FROM, body)
+
+
+def followup_parent(body: str) -> int | None:
+    return _first_parent(_FOLLOWUP_OF, body)
+
+
+def parked_on_issues(body: str) -> tuple[int, ...]:
+    """The issues a body says its work was parked on: how promotions named them before `Follow-up of`."""
+    found = (int(number) for line in non_fenced_lines(body) for number in _PARKED_ON.findall(line))
+    return tuple(dict.fromkeys(found))
+
+
+def parked_followup_pr(title: str, body: str) -> int | None:
+    """The PR a parked follow-up issue came from, by the title and marker Factory files it with."""
+    match = FOLLOWUP_TITLE_PATTERN.match(title)
+    if match is None or not any(_FOLLOWUP_MARKER.fullmatch(line.strip()) for line in body.splitlines()):
+        return None
+    return int(match.group(1))
 
 
 def split_record(text: str) -> str | None:
@@ -944,6 +970,24 @@ def split_comment(comment_id: str, issues: tuple[int, ...]) -> str:
     return f"The plan's proposed split is filed as {filed}.\n\n{split_link_marker(comment_id)}"
 
 
+def split_limit_marker(comment_id: str) -> str:
+    return f"<!-- orch-split-depth plan={comment_id} -->"
+
+
+def split_limit_comment(comment_id: str, reason: str, filed: tuple[int, ...] = ()) -> str:
+    already = (
+        f" Parts already filed: {', '.join(f'#{number}' for number in filed)}. "
+        "Account for them in the decision so their work is not done twice."
+        if filed
+        else ""
+    )
+    return (
+        f"This plan is over the size line, and Factory will not file its proposed split: {reason}. "
+        "The ticket stays open and waits for a decision: build it as planned, narrow its scope, "
+        f"or file the parts by hand and close this PR.{already}\n\n{split_limit_marker(comment_id)}"
+    )
+
+
 @dataclass(frozen=True)
 class FollowupFilingGroup:
     repo: str
@@ -952,6 +996,7 @@ class FollowupFilingGroup:
     comment_ids: tuple[str, ...]
     titles: tuple[str, ...]
     additions: tuple[tuple[str, str | None], ...] = ()
+    labels: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -969,6 +1014,7 @@ class FollowupIssueSnapshot:
     comment_count: int | None = None
     closed_by: str | None = None
     closed_by_type: str | None = None
+    assignees: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1311,7 +1357,9 @@ def evaluate_followup_issue_guards(
     now: float,
     intake_label: str | None = None,
     intake_labels: Collection[str] = (),
+    takers: Collection[str] | None = None,
 ) -> FollowupCandidateDecision | None:
+    """takers: on a shared repo, the lowercased logins whose issues this Factory takes."""
     if issue.repo.lower() != group.repo.lower() or issue.number != group.issue_number:
         return FollowupCandidateDecision(
             group=group, eligible=False, reason="provenance-mismatch", issue=issue
@@ -1336,8 +1384,16 @@ def evaluate_followup_issue_guards(
         return FollowupCandidateDecision(
             group=group, eligible=False, reason="too-young", issue=issue
         )
+    if takers is not None and issue.assignees and not all(name.lower() in takers for name in issue.assignees):
+        return FollowupCandidateDecision(
+            group=group, eligible=False, reason="assigned-elsewhere", issue=issue
+        )
     promotion_labels = _promotion_labels(intake_label, intake_labels)
     current_labels = {label.casefold() for label in issue.labels}
+    if any(label.casefold() in current_labels for label in group.labels):
+        return FollowupCandidateDecision(
+            group=group, eligible=False, reason="backlog-parked", issue=issue
+        )
     if current_labels & promotion_labels:
         return FollowupCandidateDecision(
             group=group, eligible=False, reason="promotion-label", issue=issue

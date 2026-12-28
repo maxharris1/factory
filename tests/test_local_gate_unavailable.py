@@ -21,11 +21,11 @@ from lib.queue import (
     LOCAL_GATE_FAILED,
     LOCAL_GATE_PASSED,
     LOCAL_GATE_UNAVAILABLE,
-    PRE_READY_FAILED,
+    PRE_READY_UNAVAILABLE,
     JobRequest,
     SQLiteJobQueue,
+    passed_detail,
 )
-from lib.waiter import LOCAL_GATE_RETRY_SECONDS
 from tests.handoff_store import env_store
 from tests.test_local_gate import (
     COMMENT,
@@ -106,13 +106,15 @@ def test_other_exits_still_fail(box: Box, capsys, command: str, reason: str) -> 
     assert [event for event, _ in _gate(box.db, box.job.id)] == [LOCAL_GATE_FAILED]
 
 
-def test_a_pre_ready_that_exits_75_still_fails(box: Box) -> None:
+def test_a_pre_ready_that_exits_75_waits_too(box: Box) -> None:
     box.ready(_factory_text("true", pre_ready="exit 75"))
 
-    assert box.done() == 1
+    assert box.done() == 0
 
-    assert box.state() == ("running", None)
-    assert [event for event, _ in _events(box.db, box.job.id)] == [PRE_READY_FAILED]
+    assert box.state() == ("done", COMMENT)
+    assert [event for event, _ in _events(box.db, box.job.id)] == [
+        PRE_READY_UNAVAILABLE, LOCAL_GATE_UNAVAILABLE,
+    ]
 
 
 def test_the_waiter_finishes_a_remote_ready_whose_gate_exits_75(tmp_path: Path, origin: str) -> None:
@@ -289,19 +291,20 @@ def _unavailable_then(tmp_path: Path, origin: str, retry: str):
     return waiter, db, job_id
 
 
-def test_the_waiter_retries_no_sooner_than_every_600_seconds(tmp_path: Path, origin: str) -> None:
+def test_the_waiter_retries_no_sooner_than_after_30_seconds(tmp_path: Path, origin: str) -> None:
     marker = tmp_path / "retried"
     waiter, db, job_id = _unavailable_then(tmp_path, origin, f"touch {marker}")
-    assert LOCAL_GATE_RETRY_SECONDS == 600
 
-    _age_events(db, 590)
+    _age_events(db, 25)
     waiter.step()
     assert not marker.exists()
 
-    _age_events(db, 601)
+    _age_events(db, 31)
     waiter.step()
     assert marker.exists()
-    assert _gate(db, job_id)[-1] == (LOCAL_GATE_PASSED, f"handoff {COMMENT}: at {origin}")
+    assert _gate(db, job_id)[-1] == (
+        LOCAL_GATE_PASSED, passed_detail(COMMENT, origin, f"touch {marker}")
+    )
 
     marker.unlink()
     _age_events(db, 5000)
@@ -321,7 +324,7 @@ def test_a_retry_that_fails_records_the_failure(tmp_path: Path, origin: str) -> 
     assert _state(db, job_id) == ("done", COMMENT)
 
 
-def test_a_retry_still_unavailable_waits_another_600_seconds(tmp_path: Path, origin: str) -> None:
+def test_a_retry_still_unavailable_waits_again(tmp_path: Path, origin: str) -> None:
     waiter, db, job_id = _unavailable_then(tmp_path, origin, "exit 75")
 
     _age_events(db, 601)
@@ -375,7 +378,7 @@ def test_a_retry_that_dies_before_its_result_still_waits_600_seconds(
     assert marker.read_text().splitlines() == ["run"]
 
 
-def test_a_retry_that_cannot_check_out_waits_600_seconds(
+def test_a_retry_that_cannot_check_out_counts_and_waits(
     tmp_path: Path, origin: str, monkeypatch
 ) -> None:
     waiter, db, job_id, log = _due_unavailable(tmp_path, origin, "exit 0")
@@ -387,9 +390,9 @@ def test_a_retry_that_cannot_check_out_waits_600_seconds(
 
     attempts = [line for line in log if "local_gate retry" in line and "not run" in line]
     assert len(attempts) == 1
-    assert LOCAL_GATE_PASSED not in [event for event, _ in _gate(db, job_id)]
+    assert [event for event, _ in _gate(db, job_id)] == [LOCAL_GATE_UNAVAILABLE] * 2
 
-    _age_events(db, 601)
+    _age_events(db, 61)
     waiter.step()
     attempts = [line for line in log if "local_gate retry" in line and "not run" in line]
     assert len(attempts) == 2

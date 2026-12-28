@@ -1,0 +1,92 @@
+#!/bin/sh
+# Runs the real git. A push also runs hooks/pre-push here (lib/outbound.py).
+# The real git is the first one behind the guard's folder, or else in front of it.
+# A script there may be a wrapper that takes this file for the real git and comes
+# back, so FACTORY_GUARD_GIT names each script tried and the next one is used. The
+# x's count how often all were tried: a git that is only a wrapper ends there.
+here=${0%/*}
+tried=${FACTORY_GUARD_GIT:-:}
+front=
+behind=
+front_new=
+behind_new=
+guards=
+rest=$PATH:
+while [ -n "$rest" ]; do
+  dir=${rest%%:*}
+  rest=${rest#*:}
+  if [ -z "$dir" ]; then
+    continue
+  elif [ -e "$dir/FACTORY_GUARD" ]; then
+    guards=1
+  elif [ -f "$dir/git" ] && [ -x "$dir/git" ]; then
+    case $tried in *":$dir/git:"*) new= ;; *) new=$dir/git ;; esac
+    if [ -n "$guards" ]; then
+      behind=${behind:-$dir/git}
+      behind_new=${behind_new:-$new}
+    else
+      front=${front:-$dir/git}
+      front_new=${front_new:-$new}
+    fi
+  fi
+done
+real=${behind_new:-$front_new}
+if [ -z "$real" ]; then
+  real=${behind:-$front}
+  tried=x${tried%%:*}:
+  spins=${tried%%:*}
+  [ "${#spins}" -lt 20 ] || real=
+fi
+[ -n "$real" ] || { echo "git: not found" >&2; exit 127; }
+first=
+IFS= read -r first 2>/dev/null < "$real"
+case $first in '#!'*) FACTORY_GUARD_GIT=$tried$real: && export FACTORY_GUARD_GIT ;; esac
+
+arg=
+value=
+for arg in "$@"; do
+  if [ -n "$value" ]; then value=; continue; fi
+  case $arg in
+    -C | -c | --git-dir | --work-tree | --namespace | --config-env | --super-prefix | --attr-source) value=1 ;;
+    -*) ;;
+    push) break ;;
+    *) exec "$real" "$@" ;;
+  esac
+done
+[ "$arg" = push ] && [ -z "$value" ] || exec "$real" "$@"
+
+# Rebuild the arguments: the guard's hooks folder goes last before `push`, so it
+# wins over any other; --no-verify then skips the repository's own hook only.
+# A push that came here before, through a wrapper, has the folder and keeps its answer.
+hooks=$(CDPATH= cd -P -- "$here/hooks" && pwd) || exit 1
+earlier=${FACTORY_GUARD_CHAIN:-1}
+FACTORY_GUARD_CHAIN=1
+state=options
+count=$#
+while [ "$count" -gt 0 ]; do
+  arg=$1
+  shift
+  count=$((count - 1))
+  case $state in
+    options)
+      case $arg in
+        -C | -c | --git-dir | --work-tree | --namespace | --config-env | --super-prefix | --attr-source)
+          case $1 in core.hooksPath=*/bin/guard/hooks) FACTORY_GUARD_CHAIN=$earlier ;; esac
+          set -- "$@" "$arg" "$1"
+          shift
+          count=$((count - 1))
+          continue ;;
+        push)
+          state=push
+          set -- "$@" -c "core.hooksPath=$hooks" ;;
+      esac ;;
+    push)
+      case $arg in
+        --) state=rest ;;
+        --no-veri | --no-verif | --no-verify) FACTORY_GUARD_CHAIN=0; continue ;;
+      esac ;;
+  esac
+  set -- "$@" "$arg"
+done
+export FACTORY_GUARD_CHAIN
+exec "$real" "$@"

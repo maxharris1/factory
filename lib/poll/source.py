@@ -12,26 +12,30 @@ import subprocess
 import threading
 import time
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Final, Literal, NamedTuple, TypeVar, cast
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-from lib import journeys, orch_yml, verify_upkeep, worktrees
+from lib import journeys, orch_yml, verify_upkeep, watchdog, worktrees
 from lib.dispatch.cycle_clock import CallKind, CycleClock
 from lib.dispatch.types import (
     CIChange,
     CheckRow,
+    DraftEvent,
+    ForeignTicketError,
     LinearState,
     LinearStateRead,
     PullReview,
     StackParent,
     StackedOn,
     ci_fresh,
+    ci_settled,
     pr_ci,
 )
 from lib.dispatcher import CIResult, Comment, ReviewActions, TicketRef, TrackedTicket
@@ -39,12 +43,15 @@ from lib.evidence.criteria import canonical_brief
 from lib.factory_md import (
     FactoryConfig,
     FactoryContext,
+    capped,
+    min_version_fault,
     parse_factory_context,
     parse_factory_md,
     trust_front_matter_changed,
 )
 from lib.feeder import resolve_verify_dir
 from lib.followups import (
+    ISSUE_BODY_LIMIT,
     LinearOpenInventoryConflict,
     LinearOpenInventoryState,
     LinearOpenInventoryStore,
@@ -54,10 +61,12 @@ from lib.github_actions import (
     CheckFacts,
     GhResult,
     GitHubReviewActions,
+    PullFilesDisagree,
     LinearReviewActions,
     PULL_BATCH_SIZE,
     PULL_FILES_LIMIT,
     PartialPullStates,
+    PullHead,
     Runner,
     _matches_required,
     _route,
@@ -66,10 +75,11 @@ from lib.github_actions import (
 )
 from lib.github_app_token import BrokerError, owner_from_args, reads_prefix
 from lib.github_http import GitHubHttp, MAX_READ_WORKERS
-from lib.hold import FACTORY_MD, ORCH_YML, glob_matches
-from lib.intake_live import GitHubIntakeClient
+from lib.hold import FACTORY_MD, ORCH_YML, LabelEvent, glob_matches
+from lib.intake_live import GitHubIntakeClient, assignee_logins
 from lib.linear_webhook import DirtyRow, missed_delivery
 from lib.orch_yml import LINEAR_POLL_SECONDS, OrchConfig, Project, resolve_job_timeout
+from lib.ownership import Marker, foreign_marker, marker_line, markers as body_markers, released_line, with_marker
 from lib.poll.cache import (
     Account,
     BACKOFF_SECONDS,
@@ -81,9 +91,11 @@ from lib.poll.cache import (
     GhCacheExpiries,
     HEAD_READ_IDLE_SECONDS,
     IntakeRisks,
+    HOLD_INPUT_UNREAD_SECONDS,
     LOGIN,
     LOGIN_ONLY_READ_ROUTES,
     LOW_PRIORITY_PHASES,
+    LabelEventsSeen,
     LastRead,
     POLL_READ_WORKERS,
     Pacing,
@@ -114,6 +126,7 @@ from lib.poll.cache import (
 from lib.poll.graphql import PullSnapshot, fetch_snapshots
 from lib.poll.errors import (
     FactoryParseError,
+    FactoryVersionError,
     GhHttpError,
     HANG_STRIKES,
     HangSkipped,
@@ -159,6 +172,7 @@ from lib.poll.github import (
 from lib.poll.http import HTTPResult, LinearTransport, post_json
 from lib.poll.linear import (
     DirtyQueue,
+    LINEAR_ASSIGNEE_QUERY,
     LINEAR_CLOSED_AT,
     LINEAR_COMMENTS_MAX_PAGES,
     LINEAR_COMMENTS_QUERY,
@@ -180,7 +194,6 @@ from lib.poll.linear import (
     LINEAR_REQUESTS_PER_HOUR,
     LINEAR_SEARCH_DEFERRAL,
     LINEAR_SEARCH_MAX_PAGES,
-    LINEAR_SEARCH_QUERY,
     LINEAR_SHARE,
     LINEAR_STATES_PAGE,
     LINEAR_STATES_QUERY,
@@ -190,6 +203,9 @@ from lib.poll.linear import (
     _MemoryLinearOpenInventoryStore,
     _closed_key,
     _hit_project,
+    issue_assignees,
+    issue_is_ours,
+    assigned_search,
     _iso_utc,
     _linear_candidate_key,
     _linear_closed,
@@ -221,6 +237,7 @@ from lib.poll.risk import (
 from lib.pr_title import SOURCE, github_source
 from lib.project_rules import FactoryRead
 from lib.update_check import own_files
+from lib.write_gate import WriteGate, WriteScope
 
 
 _Item = TypeVar("_Item")
@@ -342,7 +359,9 @@ class _ReplayedClock:
 class _OrderedReads:
     def __init__(self, source: LivePollSource, workers: int) -> None:
         self._source = source
-        self._pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+        self._pool = (
+            ThreadPoolExecutor(max_workers=workers, initializer=watchdog.join_cycle) if workers > 1 else None
+        )
         self._free = threading.Semaphore(workers)
         self._pending: list[tuple[int, Future[tuple[Effects, Any]]]] = []
         self.outcomes: dict[int, Any] = {}
@@ -401,6 +420,19 @@ def _rollup_checks(
     return snapshot.checks
 
 
+def _pull_branch(pull: Mapping[str, Any]) -> PullHead:
+    head = _object(pull.get("head"), "GitHub pull request head")
+    repo = head.get("repo")
+    return PullHead(
+        _optional_string(head.get("ref")),
+        _optional_string(repo.get("full_name")) if isinstance(repo, Mapping) else None,
+    )
+
+
+def _factory_merges(factory: FactoryConfig) -> bool:
+    return factory.finish_line == "merge" or factory.ship != "handoff"
+
+
 class LivePollSource:
     error_sink = _ReplayedSink()
     warning_sink = _ReplayedSink()
@@ -427,6 +459,7 @@ class LivePollSource:
         fed_pulls: FedPulls | None = None,
         gh_cache: GhCacheExpiries | None = None,
         required_globs: RequiredGlobs | None = None,
+        label_events_seen: LabelEventsSeen | None = None,
         github_http: GitHubHttp | None = None,
         read_workers: int = POLL_READ_WORKERS,
     ):
@@ -439,6 +472,8 @@ class LivePollSource:
         self.fed_pulls = FedPulls() if fed_pulls is None else fed_pulls
         self.gh_cache = GhCacheExpiries() if gh_cache is None else gh_cache
         self.required_globs = RequiredGlobs() if required_globs is None else required_globs
+        self._files_disagree: dict[tuple[str, str], tuple[str, float]] = {}
+        self.label_events_seen = LabelEventsSeen() if label_events_seen is None else label_events_seen
         self.environ = environ
         self.gh_runner = gh_runner
         self.linear_transport = linear_transport
@@ -464,9 +499,13 @@ class LivePollSource:
         self._last_good_context: dict[str, FactoryContext] = {}
         self._trusted_factory: dict[str, tuple[str, str]] = {}
         self._factory_warned: dict[str, str] = {}
+        self._gate_faults: dict[str, tuple[str, ...]] = {}
+        self._version_faults: dict[str, str | None] = {}
         self._ticket_cache: dict[tuple[str, str, str], TrackedTicket] = {}
         self.cycle_clock: CycleClock | None = None
-        self._write_ticket: str | None = None
+        # Per thread: a read worker starts with none, so a write there is refused.
+        self._write_scope: ContextVar[WriteScope | None] = ContextVar("write_scope", default=None)
+        self._unmarked: set[tuple[str, int]] = set()  # pull requests too long for a marker
         self._head_reads: dict[tuple[str, str, str], tuple[tuple[str, str, str], Any]] = {}
         self._head_read_last_used: dict[tuple[str, str, str], float] = {}
         self._linear_issue_cache: dict[str, dict[str, Any] | None] = {}
@@ -509,6 +548,14 @@ class LivePollSource:
         self._read_budget = _ReadBudget()
         self._tracked_turns: dict[tuple[str, str], int] = {}
         self._tracked_turn = 0
+        # Discovery on a shared repo asks this before it reads a ticket:
+        # (repo lowercased, PR number or Linear identifier) -> is it ours.
+        # The repos of one cycle are read in parallel, so it may be called
+        # from several threads. None drops nothing.
+        self.owned: Callable[[str, str], bool] | None = None
+        # Every write asks it first. None checks nothing.
+        self.write_gate: WriteGate | None = None
+        self._issue_assignees: dict[str, dict[str, tuple[str, ...]]] = {}
         # Linear webhook mode (orch.yml linear_webhook). With no webhook
         # configured none of this is read and every cycle is as before.
         self.linear_dirty: DirtyQueue | None = None
@@ -545,6 +592,7 @@ class LivePollSource:
             timeout_seconds=gh_call_timeout_seconds,
             cleared_variables=cleared,
         )
+        self.github.issue_takers = config.issue_takers
         self.gh = self.github.gh
         self._read_prefix: tuple[str, ...] = self.gh
         bot = config.poller_reads_app
@@ -604,7 +652,9 @@ class LivePollSource:
     def close(self) -> None:
         if self.github_http is not None:
             self.github_http.close()
-        for store in (self.risks, self.fed_pulls, self.gh_cache, self.required_globs):
+        for store in (
+            self.risks, self.fed_pulls, self.gh_cache, self.required_globs, self.label_events_seen
+        ):
             close = getattr(store, "close", None)
             if callable(close):
                 close()
@@ -620,10 +670,11 @@ class LivePollSource:
         actions: dict[str, ReviewActions] = {}
         for project in self.config.projects:
             if not project.linear_project_ids:
-                action: ReviewActions = GitHubReviewActions(
+                action: GitHubReviewActions = GitHubReviewActions(
                     runner=self._write_runner,
                     timeout_seconds=self.timeout_seconds,
                     cleared_variables=cleared,
+                    may_merge=project.local_finish_line_cap is None,
                 )
             else:
                 action = LinearReviewActions(
@@ -635,24 +686,132 @@ class LivePollSource:
                     timeout_seconds=self.timeout_seconds,
                     cleared_variables=cleared,
                 )
+            action.warning_sink = self.warn
+            action.issue_takers = self.github.issue_takers
+            if project.shared_repo:
+                action.check_owner = self._check_owner
             actions[project.repo.lower()] = self._ticket_scoped(action)
         return actions
 
     def _ticket_scoped(self, actions: ReviewActions) -> ReviewActions:
         for name in _REVIEW_ACTIONS:
-            setattr(actions, name, self._in_ticket(getattr(actions, name)))
+            setattr(actions, name, self._in_ticket(name, getattr(actions, name)))
         return actions
 
-    def _in_ticket(self, method: Callable[..., Any]) -> Callable[..., Any]:
+    def _check_owner(self, repo: str, body: object) -> None:
+        """The pull request as just read, right before it is merged, closed or handed off."""
+        slug = self.config.factory_owner
+        if self.write_gate is not None and slug is not None and isinstance(body, str):
+            if (reason := foreign_marker(body, slug)) is not None:
+                raise ForeignTicketError(f"not written to {repo}: {reason}")
+
+    def _in_ticket(self, name: str, method: Callable[..., Any]) -> Callable[..., Any]:
         def call(ticket: TrackedTicket, *args: Any, **kwargs: Any) -> Any:
-            outer = self._write_ticket
-            self._write_ticket = f"{ticket.repo.lower()}#{ticket.ticket_id}"
-            try:
+            fault = self._version_faults.get(ticket.repo.lower())
+            if fault is not None:
+                raise FactoryVersionError(f"{ticket.repo} factory.md: {fault}")
+            scope = WriteScope(
+                ticket.repo, ticket.ticket_id, body=ticket.pr_body,
+                # Its caller checks that the follow-up issue is still this Factory's.
+                ours=name == "comment_on_issue_once",
+                onto=kwargs["branch"] if name == "fast_forward" else None,
+            )
+            with self._scoped(scope):
                 return method(ticket, *args, **kwargs)
-            finally:
-                self._write_ticket = outer
 
         return call
+
+    @contextmanager
+    def write_scope(
+        self, repo: str, ticket_id: str | None = None, *, issue: str | None = None,
+        letting_go: bool = False, ours: bool = False, body: str | None = None,
+    ) -> Iterator[None]:
+        """What the writes inside it are for (lib/write_gate.py)."""
+        with self._scoped(WriteScope(repo, ticket_id, issue, letting_go, ours, body)):
+            yield
+
+    @contextmanager
+    def _scoped(self, scope: WriteScope) -> Iterator[None]:
+        token = self._write_scope.set(scope)
+        try:
+            yield
+        finally:
+            self._write_scope.reset(token)
+
+    def pull_owner_facts(self, repo: str, number: int) -> tuple[str, str]:
+        """(author login, body), read now."""
+        pull = _json_object(self._gh_call(f"repos/{repo}/pulls/{number}", fresh=True), "GitHub pull request")
+        body = pull.get("body")
+        if body is not None and not isinstance(body, str):
+            raise PollSourceError("pull request body is not readable")
+        author = _object(pull.get("user"), "pull request author").get("login")
+        if not isinstance(author, str) or not author:
+            raise PollSourceError("pull request author is not readable")
+        return author, body or ""
+
+    def let_go(self, repo: str, number: int, slug: str, comment: str, marker: str) -> None:
+        """Say goodbye on the pull request, then mark it as nobody's. A repeat writes nothing,
+        and nor does one that another Factory has taken since."""
+        if self._taken(self.pull_owner_facts(repo, number)[1], slug):
+            return
+        with self.write_scope(repo, issue=str(number), letting_go=True):
+            self.github.post_issue_comment_once(repo, number, comment, marker)
+            # Read again: it may have been edited or taken while the comments were read.
+            _, body = self.pull_owner_facts(repo, number)
+            if not self._taken(body, slug) and body_markers(body) != body_markers(released_line(slug)):
+                self._set_marker(repo, number, body, released_line(slug))
+
+    @staticmethod
+    def _taken(body: str, slug: str) -> bool:
+        return foreign_marker(body, slug) is not None and body_markers(body) != body_markers(released_line(slug))
+
+    def _set_marker(self, repo: str, number: int, body: str, line: str) -> None:
+        marked = with_marker(body, line)
+        if len(marked) <= ISSUE_BODY_LIMIT:
+            self.github.set_pull_body(repo, number, marked)
+        elif (repo.lower(), number) not in self._unmarked:
+            self._unmarked.add((repo.lower(), number))
+            self.warn(f"{repo}#{number} is too long for a factory-owner marker; shorten its description")
+
+    def mark_owner(
+        self, repo: str, number: int, slug: str, *, replacing: Collection[Marker] = ()
+    ) -> None:
+        """slug's marker as the pull request's only one. Another marker there is refused,
+        except those in `replacing`, which the caller has read and decided about."""
+        _, body = self.pull_owner_facts(repo, number)
+        found = body_markers(body)
+        if not found <= {Marker(slug), *replacing}:
+            raise ForeignTicketError(f"{repo}#{number} not marked: {foreign_marker(body, slug)}")
+        if found == {Marker(slug)}:
+            return
+        with self.write_scope(repo, issue=str(number)):
+            self._set_marker(repo, number, body, marker_line(slug))
+
+    def ticket_assignees(self, repo: str, issue: str, linear_id: str | None) -> tuple[str, ...] | None:
+        """Whom the source issue is assigned to now: Linear user ids or GitHub logins. None is
+        unreadable."""
+        if issue.startswith("pr:"):
+            return None
+        number = issue.removeprefix("#")
+        try:
+            if number.isdigit():
+                with self._state_lock:
+                    listed = self._issue_assignees.get(repo.lower(), {}).get(f"#{number}")
+                if listed is not None:
+                    return listed
+                answer = self._gh_call(f"repos/{repo}/issues/{number}", fresh=True)
+                return assignee_logins(_json_object(answer, "GitHub issue"))
+            document = self._linear_request(
+                {"query": LINEAR_ASSIGNEE_QUERY, "variables": {"issue": linear_id or issue}}
+            )
+            found = _object(_object(document.get("data"), "Linear data").get("issue"), "Linear issue")
+            if "assignee" not in found:
+                return None
+            if found["assignee"] is None:
+                return ()
+            return (str(_object(found["assignee"], "Linear assignee")["id"]),)
+        except (PollSourceError, KeyError):
+            return None
 
     def begin_cycle(self) -> None:
         self._factory_cache.clear()
@@ -798,6 +957,8 @@ class LivePollSource:
         exclude: frozenset[tuple[str, str]],
     ) -> list[TrackedTicket]:
         tickets: list[TrackedTicket] = []
+        with self._state_lock:
+            self._issue_assignees.pop(project.repo.lower(), None)
         try:
             factory = self._factory(project)
         except Exception as exc:
@@ -811,6 +972,16 @@ class LivePollSource:
         except Exception as exc:
             self._record(project.repo, "-", exc)
             return []
+        if project.shared_repo:
+            assignees = {
+                f"#{issue.get('number')}": logins
+                for page in pages
+                if isinstance(page, list)
+                for issue in page
+                if isinstance(issue, dict) and (logins := assignee_logins(issue)) is not None
+            }
+            with self._state_lock:
+                self._issue_assignees[project.repo.lower()] = assignees
         listed: set[str] = set()
         for item in pages:
             try:
@@ -830,7 +1001,7 @@ class LivePollSource:
                         _positive_int(issue.get("number"), "issue number")
                     )
                     listed.add(number)
-                    if (project.repo.lower(), number) in exclude:
+                    if (project.repo.lower(), number) in exclude or not self._owns(project, number):
                         continue
                     comments = (
                         None
@@ -861,6 +1032,11 @@ class LivePollSource:
                 if key[0] != project.repo.lower() or key[1] in listed
             }
         return tickets
+
+    def _owns(self, project: Project, ticket_id: str) -> bool:
+        if self.owned is None or not project.shared_repo:
+            return True
+        return self.owned(project.repo.lower(), ticket_id)
 
     def _comments_for(
         self, repo: str, number: str, issue: dict[str, Any]
@@ -893,6 +1069,13 @@ class LivePollSource:
             min(count, LINEAR_TRACKED_RESERVE) + LINEAR_PROCESS_HEADROOM
         )
 
+    def _linear_projects(self) -> dict[str, Project]:
+        return {
+            project_id: project
+            for project in self.config.projects
+            for project_id in project.linear_project_ids
+        }
+
     @_in_linear_lane("discovery")
     def linear_candidates(
         self,
@@ -901,11 +1084,7 @@ class LivePollSource:
         exclude: frozenset[str] = frozenset(),
         reserve: int = 0,
     ) -> tuple[TrackedTicket, ...]:
-        projects = {
-            project_id: project
-            for project in self.config.projects
-            for project_id in project.linear_project_ids
-        }
+        projects = self._linear_projects()
         if not projects or not self._linear_due:
             return ()
         if self.config.linear_webhook is None:
@@ -941,7 +1120,10 @@ class LivePollSource:
         those, with or without a webhook, so its row is acked unread. An
         issue outside the configured projects, completed or canceled (the
         search's own filter), or deleted is dropped without an error and
-        still acked.
+        still acked. So is, before anything is read on GitHub, one a shared
+        repo's Factory does not take: by its assignee, known only from this
+        read, or by `owned`, which spares the read when every Linear project
+        belongs to a shared repo.
         """
         tracked_reserve = min(reserve, LINEAR_TRACKED_RESERVE)
         tracked_ids = {
@@ -968,6 +1150,9 @@ class LivePollSource:
                 and row.identifier in self._linear_issue_cache
             ):
                 continue
+            if row.identifier is not None and self._owned_nowhere(projects, row.identifier):
+                self._dirty_fetched[row.issue_id] = row
+                continue
             if not self._linear_request_available(
                 LINEAR_ISSUE_QUERY,
                 reserve=tracked_reserve + LINEAR_PROCESS_HEADROOM,
@@ -980,7 +1165,9 @@ class LivePollSource:
                 if complete is None or complete.get("identifier") in exclude:
                     continue
                 project = _linear_project(complete, projects)
-                if project is None or _linear_closed(complete):
+                if project is None or _linear_closed(complete) or not issue_is_ours(complete, project):
+                    continue
+                if not self._owns(project, _ticket_hint(complete)):
                     continue
                 ticket = self._linear_ticket(project, complete)
                 if ticket.factory.tickets == "linear":
@@ -989,6 +1176,15 @@ class LivePollSource:
                 repo = project.repo if project is not None else "linear"
                 self._record(repo, row.identifier or row.issue_id, exc)
         return tuple(tickets)
+
+    def _owned_nowhere(self, projects: Mapping[str, Project], identifier: str) -> bool:
+        """No shared repo owns the ticket, and it can belong to no other project."""
+        if not all(project.shared_repo for project in projects.values()):
+            return False
+        try:
+            return not any(self._owns(project, identifier) for project in projects.values())
+        except Exception:
+            return False  # read it: the check after the read reports the error
 
     def _searched_candidates(
         self,
@@ -1007,7 +1203,7 @@ class LivePollSource:
             try:
                 found = self._linear_issues(
                     term,
-                    project_ids=tuple(projects),
+                    projects=projects,
                     reserve=(
                         tracked_reserve
                         + LINEAR_PROCESS_HEADROOM
@@ -1026,8 +1222,19 @@ class LivePollSource:
                 issue_id = issue.get("id")
                 if isinstance(issue_id, str):
                     issues[issue_id] = issue
+        hits: dict[str, Project] = {}
+        for issue_id, issue in issues.items():
+            project = _hit_project(issue, projects, exclude)
+            if project is None or not issue_is_ours(issue, project):
+                continue
+            try:
+                if self._owns(project, _ticket_hint(issue)):
+                    hits[issue_id] = project
+            except Exception as exc:
+                self._record(project.repo, _ticket_hint(issue), exc)
+                complete_listing = False
         candidate_items = sorted(
-            issues.values(),
+            (issues[issue_id] for issue_id in hits),
             key=_linear_candidate_key,
         )
         candidate_keys = [_linear_candidate_key(issue) for issue in candidate_items]
@@ -1037,23 +1244,13 @@ class LivePollSource:
             else 0
         )
         ordered_candidates = candidate_items[start:] + candidate_items[:start]
-        listed = (
-            frozenset(
-                issue_id
-                for issue_id, issue in issues.items()
-                if issue_id and _hit_project(issue, projects, exclude) is not None
-            )
-            if complete_listing
-            else None
-        )
+        listed = frozenset(filter(None, hits)) if complete_listing else None
         for issue in ordered_candidates:
             ticket_id = _ticket_hint(issue)
-            project = _hit_project(issue, projects, exclude)
-            if project is None:
-                continue
+            issue_id = issue["id"]
+            project = hits[issue_id]
             try:
-                issue_id = issue.get("id")
-                if not isinstance(issue_id, str) or not issue_id:
+                if not issue_id:
                     raise PollSourceError("Linear search issue has no id")
                 if not self._linear_request_available(
                     LINEAR_ISSUE_QUERY,
@@ -1069,6 +1266,8 @@ class LivePollSource:
                     raise PollSourceError(
                         "Linear issue is not in its configured project"
                     )
+                if not issue_is_ours(complete, project):
+                    continue
                 ticket = self._linear_ticket(project, complete)
                 if ticket.factory.tickets == "linear":
                     tickets.append(ticket)
@@ -1812,34 +2011,32 @@ class LivePollSource:
         self,
         query: str,
         *,
-        project_ids: tuple[str, ...] | None = None,
+        projects: Mapping[str, Project] | None = None,
         reserve: int = 0,
     ) -> tuple[dict[str, Any], ...]:
+        search = assigned_search(self._linear_projects() if projects is None else projects)
+        if search is None:
+            return ()
+        document_query, scope = search
         issues: list[dict[str, Any]] = []
         after: str | None = None
         pages = 0
-        if project_ids is None:
-            project_ids = tuple(
-                project_id
-                for project in self.config.projects
-                for project_id in sorted(project.linear_project_ids)
-            )
         while True:
             self._check_linear_backoff()
             if not self._linear_request_available(
-                LINEAR_SEARCH_QUERY,
+                document_query,
                 reserve=reserve,
             ):
                 self._defer(LINEAR_SEARCH_DEFERRAL)
                 break
             document = self._linear_request(
                 {
-                    "query": LINEAR_SEARCH_QUERY,
+                    "query": document_query,
                     "variables": {
                         "term": query,
                         "first": 50,
                         "after": after,
-                        "projectIds": project_ids,
+                        **scope,
                         "includeComments": True,
                     },
                 }
@@ -1990,6 +2187,8 @@ class LivePollSource:
             self._defer(budget_reason or f"Linear poll budget deferred {operation}")
 
     def _linear_request(self, document: Mapping[str, object]) -> dict[str, Any]:
+        if self.write_gate is not None:
+            self.write_gate.linear(document, self._write_scope.get())
         self._check_linear_backoff()
         self._check_hangs("linear")
         query = document.get("query")
@@ -2116,6 +2315,37 @@ class LivePollSource:
             raise PollSourceError(f"set {key_name} for Linear polling")
         return key
 
+    def host_capabilities(self) -> frozenset[str]:
+        return frozenset(name for factory in self._last_good_factory.values() for name in factory.capabilities)
+
+    def version_faults(self) -> dict[str, str | None]:
+        """Each project's repo to why this Factory's version may not work on it, else None.
+
+        A read that fails keeps the project's last answer; one never read is left out."""
+        for project in self.config.projects:
+            strikes = sum(self._hangs.values())
+            try:
+                self._factory(project)
+            except Exception as exc:
+                # A timed-out read uses up a strike, so the cycle may never repeat it.
+                # Any other failure comes back, and is recorded, when the poll reads the file.
+                if sum(self._hangs.values()) > strikes:
+                    self._record(project.repo, "-", exc)
+        return dict(self._version_faults)
+
+    def _check_version(self, repo: str, text: str) -> None:
+        """Raise when factory.md asks for a newer Factory. This comes before every other
+        check of the file, and before the last good parse: a newer file may not parse here."""
+        try:
+            fault = min_version_fault(text)
+        except ValueError:
+            if repo.lower() not in self._version_faults:
+                return  # not an answer: hold_repos keeps what an earlier process recorded
+            fault = self._version_faults[repo.lower()]
+        self._version_faults[repo.lower()] = fault
+        if fault is not None:
+            raise FactoryVersionError(f"{repo} factory.md: {fault}")
+
     def _factory(self, project: Project) -> FactoryConfig:
         identity = project.repo.lower()
         cached = self._factory_cache.get(identity)
@@ -2139,6 +2369,11 @@ class LivePollSource:
         if fresh:
             self._last_good_factory[identity] = factory
             self._factory_warned.pop(identity, None)
+            if factory.gate_faults and self._gate_faults.get(identity) != factory.gate_faults:
+                fault = f"{project.repo} factory.md: {'; '.join(factory.gate_faults)}; nothing ships until it is fixed"
+                self._error(identity, "-", FactoryParseError(fault))
+            self._gate_faults[identity] = factory.gate_faults
+        factory = capped(factory, project.local_finish_line_cap)
         self._factory_cache[identity] = factory
         return factory
 
@@ -2254,6 +2489,7 @@ class LivePollSource:
             raise PollSourceError(f"{project.repo} has no projects[].factory_ref in orch.yml")
         identity = project.repo.lower()
         text = self._factory_text(project.repo, project.factory_ref)
+        self._check_version(project.repo, text)
         parsed, findings = parse_factory_context(text, strict=False)
         if parsed is None:
             errors = [item.message for item in findings if item.severity == "error"]
@@ -2274,7 +2510,7 @@ class LivePollSource:
         if parsed is not None:
             self._last_good_context[identity] = parsed
             self._factory_warned.pop(identity, None)
-        return context
+        return replace(context, config=capped(context.config, project.local_finish_line_cap))
 
     def _last_good(self, identity: str, exc: FactoryParseError, cache: dict):
         """A factory.md parse failure falls back to the last good parse (#288).
@@ -2311,6 +2547,7 @@ class LivePollSource:
 
     def _factory_at(self, repo: str, branch: str) -> FactoryConfig:
         text = self._factory_text(repo, branch)
+        self._check_version(repo, text)
         factory, findings = parse_factory_md(text, strict=False)
         errors = [item.message for item in findings if item.severity == "error"]
         if factory is None:
@@ -2355,6 +2592,7 @@ class LivePollSource:
         if (
             not reusable(last, probed, read_at)
             or bool(last.hold_inputs) != factory.configured_hold_applies
+            or ("capability_files" in last.hold_inputs) != bool(factory.capabilities)
             or last.required_checks != _required_checks_for(factory, last.pull, main_fix=main_fix)
         ):
             last = None
@@ -2383,7 +2621,9 @@ class LivePollSource:
         if last is not None:
             comments, ci, hold_inputs, reviews = last.comments, last.ci, last.hold_inputs, last.reviews
             if _rollup_checks(snapshot, last.required_checks, main_fix=main_fix) is None:
-                ci = self.github.ci_status(project.repo, head, required_checks=last.required_checks)
+                ci = self.github.ci_status(
+                    project.repo, head, required_checks=last.required_checks, pull=_pull_branch(pull)
+                )
         else:
             if comments is None:
                 comments = (
@@ -2400,9 +2640,15 @@ class LivePollSource:
                 head,
                 required_checks=required_checks,
                 facts=_rollup_checks(snapshot, required_checks, main_fix=main_fix),
+                pull=_pull_branch(pull),
+                settle=fresh and _factory_merges(factory),
             )
-            reviews = self._reviews(project.repo, number, factory)
-            if not fresh and None not in hold_inputs.values():
+            reviews = self._reviews(project.repo, number, factory, fresh=fresh)
+            if (
+                not fresh
+                and None not in hold_inputs.values()
+                and (project.repo.lower(), number) not in self._files_disagree
+            ):
                 self._last_reads[(project.repo.lower(), number)] = LastRead(
                     probed,
                     read_at,
@@ -2431,6 +2677,7 @@ class LivePollSource:
                 )
             },
             reviews=reviews,
+            draft_events=self._draft_events(project.repo, number, factory, fresh=fresh),
             risk=self._intake_risk(project.repo, number, comments) or "high",
             job_timeout_minutes=resolve_job_timeout(self.config, project.repo),
             ticket_url=_optional_string(pull.get("html_url")),
@@ -2453,6 +2700,11 @@ class LivePollSource:
             ready_starts_review=project.ready_starts_review,
             intake_label=project.intake.label if project.intake else None,
             source_issue=source_issue,
+            assignees=(
+                None
+                if source_issue is None
+                else self._issue_assignees.get(project.repo.lower(), {}).get(source_issue)
+            ),
             pr_title=_open_title(pull),
             stack=stack,
             stacked_on=stacked_on,
@@ -2472,8 +2724,31 @@ class LivePollSource:
         sha = _optional_string(pull["base"].get("sha"))
         return None if sha is None else StackParent(*recorded, sha)
 
-    def _reviews(self, repo: str, number: str, factory: FactoryConfig) -> tuple[PullReview, ...]:
-        return self.github.list_reviews(repo, number) if factory.ship == "handoff" else ()
+    def _reviews(
+        self, repo: str, number: str, factory: FactoryConfig, *, fresh: bool
+    ) -> tuple[PullReview, ...]:
+        wanted = factory.ship == "handoff" or (fresh and factory.finish_line == "merge")
+        return self.github.list_reviews(repo, number) if wanted else ()
+
+    def _draft_events(
+        self, repo: str, number: str, factory: FactoryConfig, *, fresh: bool
+    ) -> tuple[DraftEvent, ...] | None:
+        wanted = fresh and factory.finish_line == "merge"
+        return self.github.draft_events(repo, number) if wanted else None
+
+    def reread_stops(self, ticket: TrackedTicket) -> TrackedTicket:
+        """ticket with what a person can stop its merge by read again: the PR's
+        comments, reviews and draft events."""
+        if ticket.pr_number is None:
+            return ticket
+        posted = self.github.list_comments(ticket.repo, ticket.pr_number)
+        known = {item.id: item for item in (*ticket.comments, *posted)}
+        return replace(
+            ticket,
+            comments=tuple(sorted(known.values(), key=lambda item: (item.created_at, item.id))),
+            reviews=self.github.list_reviews(ticket.repo, ticket.pr_number),
+            draft_events=self.github.draft_events(ticket.repo, ticket.pr_number),
+        )
 
     def _merged_ticket(
         self,
@@ -2531,6 +2806,23 @@ class LivePollSource:
         *,
         fresh: bool = False,
     ) -> CIResult:
+        return ci_settled(
+            self._changed_ci(repo, ticket_id, number, factory, pull, raw, hold_inputs, fresh=fresh),
+            raw.unsettled,
+        )
+
+    def _changed_ci(
+        self,
+        repo: str,
+        ticket_id: str,
+        number: str,
+        factory: FactoryConfig,
+        pull: Mapping[str, Any],
+        raw: CIResult,
+        hold_inputs: Mapping[str, Any],
+        *,
+        fresh: bool,
+    ) -> CIResult:
         ci = pr_ci(raw, factory, _pr_base(pull))
         changes = list(
             self.required_globs.observe(
@@ -2548,14 +2840,13 @@ class LivePollSource:
             files = (
                 hold_inputs["changed_files"]
                 if "changed_files" in hold_inputs
-                else self._per_head(
-                    "files", repo, number, pull, lambda: self.github.pull_files(repo, number)
-                )
+                else self._hold_files(repo, number, factory, pull)
             )
             if files is None:
                 return unread
             head = _pr_head(pull, repo, number)
-            if any(
+            # A list GitHub kept contradicting may hide a workflow file, so it counts as one.
+            if (repo.lower(), number) in self._files_disagree or any(
                 glob_matches(pattern, path)
                 for pattern in factory.ci_force_rerun_paths
                 for path in files
@@ -2590,22 +2881,21 @@ class LivePollSource:
     ) -> dict[str, Any]:
         """Issue #86: labels, diff paths and label events for a hold.
 
-        Read only on a repo whose configured hold applies (FactoryConfig.configured_hold_applies).
+        Read only on a repo whose configured hold applies (FactoryConfig.configured_hold_applies),
+        except capability_files, read on a repo with host capability rules (#7728).
         Labels and label events are read every cycle, so a label from the
         last minute is seen. Diff paths change only with the head or base,
         so they are read once per head (#440). A read that fails is recorded
         and left None, which T4 treats as held (no ship) while every other
         row still runs.
         """
-        if not factory.configured_hold_applies:
-            return {}
-        reads = {
-            "labels": self.github.pull_labels if labels is None else lambda r, n: labels,
-            "changed_files": lambda r, n: self._per_head(
-                "files", r, n, pull, lambda: self.github.pull_files(r, n)
-            ),
-            "label_events": self.github.label_events,
-        }
+        reads: dict[str, Callable[[str, str], Any]] = {}
+        if factory.capabilities:
+            reads["capability_files"] = lambda r, n: self._capability_files(r, n, factory, pull)
+        if factory.configured_hold_applies:
+            reads["changed_files"] = lambda r, n: self._hold_files(r, n, factory, pull)
+            reads["labels"] = self.github.pull_labels if labels is None else lambda r, n: labels
+            reads["label_events"] = lambda r, n: self._label_events(r, n, factory)
         found: dict[str, Any] = {}
         for name, read in reads.items():
             try:
@@ -2613,6 +2903,8 @@ class LivePollSource:
             except Exception as exc:
                 self._record(repo, number, exc)
                 found[name] = None
+        if not factory.configured_hold_applies:
+            return found
         found["factory_md_trust_changed"] = self._factory_md_trust_changed(
             repo, number, pull, found["changed_files"]
         )
@@ -2620,6 +2912,64 @@ class LivePollSource:
             repo, number, pull, found["changed_files"]
         )
         return found
+
+    def _changed_files(
+        self, repo: str, number: str, factory: FactoryConfig, pull: Mapping[str, Any]
+    ) -> tuple[str, ...]:
+        count = pull.get("changed_files")
+        if factory.configured_hold_applies and factory.hold.paths and type(count) is not int:
+            raise PollSourceError("pull request has no changed_files count, so its hold paths are unread")
+        files: tuple[str, ...] = self._per_head(
+            "files", repo, number, pull, lambda: self.github.pull_files(repo, number, count), repr(count)
+        )
+        return files
+
+    def _capability_files(
+        self, repo: str, number: str, factory: FactoryConfig, pull: Mapping[str, Any]
+    ) -> tuple[str, ...]:
+        if type(pull.get("changed_files")) is not int:
+            raise PollSourceError("pull request has no changed_files count, so its capability paths are unread")
+        return self._changed_files(repo, number, factory, pull)
+
+    def _hold_files(
+        self, repo: str, number: str, factory: FactoryConfig, pull: Mapping[str, Any]
+    ) -> tuple[str, ...]:
+        """The PR's files for its path hold. A list GitHub keeps contradicting
+        for HOLD_INPUT_UNREAD_SECONDS counts as no files listed, which holds the
+        PR until the approver's ok instead of leaving it unread for good."""
+        key = (repo.lower(), number)
+        try:
+            files = self._changed_files(repo, number, factory, pull)
+        except PullFilesDisagree as exc:
+            head = _pr_head(pull, repo, number)
+            seen_head, since = self._files_disagree.get(key, (head, self.wall()))
+            if seen_head != head:
+                since = self.wall()
+            self._files_disagree[key] = (head, since)
+            if self.wall() - since < HOLD_INPUT_UNREAD_SECONDS:
+                raise
+            self._record(repo, number, exc)
+            return ()
+        self._files_disagree.pop(key, None)
+        return files
+
+    def _label_events(
+        self, repo: str, number: str, factory: FactoryConfig
+    ) -> tuple[LabelEvent, ...]:
+        """The PR's label events. A list that lost a known event is unread, so
+        one bad answer waits out. After HOLD_INPUT_UNREAD_SECONDS it counts
+        as the hold label put on when the event went missing, which the
+        approver can clear with a later ok or by adding and removing the label."""
+        events = self.github.label_events(repo, number)
+        now = self.wall()
+        missing_since = self.label_events_seen.observe(repo, number, {event.id for event in events}, now)
+        if missing_since is None:
+            return events
+        if now - missing_since < HOLD_INPUT_UNREAD_SECONDS:
+            raise PollSourceError("GitHub label events lack one that was read before")
+        assert factory.hold is not None
+        lost = LabelEvent(f"missing-{missing_since:.0f}", "labeled", factory.hold.label, "", missing_since)
+        return (*events, lost)
 
     def _factory_md_trust_changed(
         self,
@@ -2797,6 +3147,7 @@ class LivePollSource:
         pull_facts: dict[str, Any] = {"merged": False}
         pull: Mapping[str, Any] = {}
         reviews: tuple[PullReview, ...] = ()
+        draft_events: tuple[DraftEvent, ...] | None = None
         stack = None
         if snapshot is not None and snapshot.number != pr_number:
             snapshot = None
@@ -2828,12 +3179,15 @@ class LivePollSource:
                 head,
                 required_checks=required_checks,
                 facts=_rollup_checks(snapshot, required_checks, main_fix=main_fix),
+                pull=_pull_branch(pull),
+                settle=fresh and _factory_merges(factory),
             )
             ci[head] = self._gated_ci(
                 project.repo, identifier, pr_number, factory, pull, raw, {}, fresh=fresh
             )
             github_comments = self.github.list_comments(project.repo, pr_number)
-            reviews = self._reviews(project.repo, pr_number, factory)
+            reviews = self._reviews(project.repo, pr_number, factory, fresh=fresh)
+            draft_events = self._draft_events(project.repo, pr_number, factory, fresh=fresh)
             comments = tuple(
                 sorted(
                     (*linear_comments, *github_comments),
@@ -2866,6 +3220,7 @@ class LivePollSource:
             current_head=head,
             ci=ci,
             reviews=reviews,
+            draft_events=draft_events,
             risk=self._linear_risk(project.repo, identifier, issue, comments, pr_number, pull),
             job_timeout_minutes=resolve_job_timeout(self.config, project.repo),
             ticket_url=_optional_string(issue.get("url")),
@@ -2895,6 +3250,7 @@ class LivePollSource:
             linear_closed=_linear_closed(issue),
             ready_starts_review=project.ready_starts_review,
             source_issue=identifier if pr_number is not None and SOURCE.fullmatch(identifier) else None,
+            assignees=issue_assignees(issue),
             pr_title=pr_title,
             stack=stack,
             stacked_on=stacked_on,
@@ -3221,6 +3577,8 @@ class LivePollSource:
 
     def _write_runner(self, argv: Sequence[str], timeout: float) -> GhResult:
         call = list(argv)
+        if self.write_gate is not None and not _is_gh_read(call[call.index("gh") + 1 :]):
+            self.write_gate.github(call, self._write_scope.get())
         name = _gh_source(call)
         began = self.clock()
         in_flight = self._next_seq(LOGIN)
@@ -3228,7 +3586,8 @@ class LivePollSource:
             try:
                 result = self.gh_runner(call, timeout)
             except subprocess.TimeoutExpired:
-                name = self._write_ticket or _gh_ticket(call)
+                scope = self._write_scope.get()
+                name = _gh_ticket(call) if scope is None or not (scope.ticket_id or scope.issue) else scope.name
                 raise
             finally:
                 if self.cycle_clock is not None:
@@ -3826,7 +4185,8 @@ class LivePollSource:
         self._apply(count)
 
     def _record(self, repo: str, ticket_id: str, exc: Exception) -> None:
-        if isinstance(exc, (_BudgetSpent, HangSkipped)):
+        # The repo's one factory-update-needed item says it for all of its tickets.
+        if isinstance(exc, (_BudgetSpent, HangSkipped, FactoryVersionError)):
             return
         if isinstance(exc, QuotaDeferred):
             self._defer("github quota")
@@ -3877,6 +4237,8 @@ class Abandoning:
             ok, value = done.get(timeout=seconds)
         except queue.Empty:
             raise TimeoutError from None
+        finally:
+            watchdog.beat()
         if ok:
             return value
         raise value
