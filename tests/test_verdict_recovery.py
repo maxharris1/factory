@@ -643,14 +643,7 @@ def test_a_second_dispatcher_past_the_gate_queues_no_second_review(
 ) -> None:
     flow = _alerted(tmp_path)
     winner = flow.dispatcher
-    loser = Dispatcher(
-        flow.queue.path,
-        flow.queue,
-        trusted_logins=winner.trusted_logins,
-        review_actions=winner.review_actions,
-        grok_delivery=winner.grok_delivery,
-        approvals=winner.approvals,
-    )
+    loser = _rival(flow)
     flow.now[0] += 10
     before = flow.snapshot()
 
@@ -692,6 +685,80 @@ def test_a_writer_that_starts_past_the_gate_stops_the_recovery(
 
     assert flow.post("go-recover", "/go", MAX) == "slash-go-no-target"
     assert _recoveries(flow) == []
+
+
+def _rival(flow: AppFlow) -> Dispatcher:
+    own = flow.dispatcher
+    return Dispatcher(
+        flow.queue.path,
+        flow.queue,
+        trusted_logins=own.trusted_logins,
+        review_actions=own.review_actions,
+        grok_delivery=own.grok_delivery,
+        approvals=own.approvals,
+    )
+
+
+@pytest.mark.parametrize("rival_reads_the_go", [True, False])
+def test_a_head_another_dispatcher_saw_move_past_the_gate_stops_the_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rival_reads_the_go: bool
+) -> None:
+    flow = _alerted(tmp_path)
+    rival = _rival(flow)
+    routed = flow.dispatcher._require_cross_family_review
+
+    def let_the_head_move(*args, **kwargs):
+        flow.head, flow.ci = HEADS[3], "pending"
+        moved = flow.snapshot()
+        if not rival_reads_the_go:
+            moved = replace(moved, comments=moved.comments[:-1])
+        rival.process(moved)
+        assert _outcomes(flow, "go-recover") == ["slash-go-no-target" if rival_reads_the_go else None]
+        return routed(*args, **kwargs)
+
+    monkeypatch.setattr(flow.dispatcher, "_require_cross_family_review", let_the_head_move)
+
+    assert flow.post("go-recover", "/go", MAX) == "slash-go-no-target"
+    _poll(flow, 2)
+    assert _recoveries(flow) == []
+    assert _alerts(flow) == []
+
+
+@pytest.mark.parametrize(
+    ("changed", "outcome", "queued"),
+    [
+        ({"current_head": HEADS[3]}, "slash-go-no-target", 0),
+        ({"merged": True}, "slash-go-no-target", 0),
+        ({"closed": True, "closed_at": 1.0}, "slash-go-no-target", 0),
+        ({}, RECOVERED, 1),
+    ],
+)
+def test_recovery_reads_the_pull_request_again_before_it_queues(
+    tmp_path: Path, changed: dict[str, object], outcome: str, queued: int
+) -> None:
+    flow = _alerted(tmp_path)
+    flow.dispatcher._fresh_reader = lambda ref: replace(flow.snapshot(), **changed)
+
+    assert flow.post("go-recover", "/go", MAX) == outcome
+
+    assert len(_recoveries(flow)) == queued
+
+
+def test_an_unreadable_pull_request_leaves_the_go_for_the_next_poll(tmp_path: Path) -> None:
+    flow = _alerted(tmp_path)
+
+    def unreadable(ref):
+        raise OSError("github is down")
+
+    flow.dispatcher._fresh_reader = unreadable
+    with pytest.raises(OSError, match="github is down"):
+        flow.post("go-recover", "/go", MAX)
+    assert (_outcomes(flow, "go-recover"), _recoveries(flow)) == ([None], [])
+
+    flow.dispatcher._fresh_reader = lambda ref: flow.snapshot()
+    _poll(flow)
+    assert _outcomes(flow, "go-recover") == [RECOVERED]
+    assert len(_recoveries(flow)) == 1
 
 
 def test_a_superseded_head_has_nothing_to_recover(tmp_path: Path) -> None:
@@ -826,6 +893,101 @@ def test_recovery_keeps_the_qa_result_already_reported_at_the_head(tmp_path: Pat
     assert run.qa_runs() == runs
     assert _qa_heads(run) == [QA_HEAD]
     assert run.actions.handoffs == [QA_HEAD]
+
+
+def _outcome(run: Harness, comment_id: str) -> str | None:
+    rows = run.rows("SELECT outcome FROM handled_comments WHERE comment_id = ?", comment_id)
+    return rows[0][0] if rows else None
+
+
+def _alert_count(run: Harness) -> int:
+    return len(run.rows("SELECT 1 FROM needs_attention WHERE reason = ?", ALERT))
+
+
+def _review_count(run: Harness) -> int:
+    return len(run.rows("SELECT 1 FROM jobs WHERE action = 'review'"))
+
+
+def _strand_with_qa_running(tmp_path: Path) -> tuple[Harness, Job]:
+    run = Harness(tmp_path, blocking())
+    run.post("r1", qa_ready(QA_HEAD, body=scenarios("qa-1")), head=QA_HEAD)
+    run.poll()
+    run.finish("codex", "unrelated")
+    for comment_id in ("a1", "a2"):
+        run.post(comment_id, qa_verdict(QA_HEAD, "APPROVE"))
+        run.poll()
+        assert _outcome(run, comment_id) == UNREGISTERED
+    qa = run.queue.claim("qa")
+    assert qa is not None
+    run.poll()
+    return run, qa
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+def test_recovery_waits_for_the_report_of_a_finished_qa_job(tmp_path: Path, delayed: bool) -> None:
+    run, qa = _strand_with_qa_running(tmp_path)
+
+    run.post("go-early", "/go")
+    if not delayed:
+        run.post("q1", qa_report(QA_HEAD, "PASS"))
+    run.queue.finish(qa.id, owner="qa", handoff_comment_id="q1")
+    run.poll()
+    assert _outcome(run, "go-early") == "slash-go-no-target"
+    assert _review_count(run) == 1
+    if delayed:
+        run.poll(2)
+        assert (_review_count(run), _alert_count(run)) == (1, 0)
+        run.post("q1", qa_report(QA_HEAD, "PASS"))
+        run.poll()
+    assert _outcome(run, "q1") == "qa-reported"
+    assert _alert_count(run) == 1
+
+    run.post("go-recover", "/go")
+    run.poll()
+    assert _outcome(run, "go-recover") == RECOVERED
+    run.finish("codex", "r-new")
+    run.post("r-new", qa_verdict(QA_HEAD, "APPROVE"))
+    run.poll(3)
+    approve_evidence_check(run)
+    run.poll()
+    assert run.actions.handoffs == [QA_HEAD]
+    assert _qa_heads(run) == [QA_HEAD]
+
+
+def test_a_qa_run_that_opens_past_the_gate_stops_the_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _strand_with_qa(tmp_path, qa_ran=True)
+    routed = run.dispatcher._require_cross_family_review
+
+    def let_a_run_open(*args, **kwargs):
+        with run.queue.connect() as connection:
+            connection.execute("UPDATE qa_runs SET state = 'running'")
+            connection.commit()
+        return routed(*args, **kwargs)
+
+    monkeypatch.setattr(run.dispatcher, "_require_cross_family_review", let_a_run_open)
+    run.post("go-recover", "/go")
+    run.poll()
+
+    assert _outcome(run, "go-recover") == "slash-go-no-target"
+    assert _review_count(run) == 1
+
+
+def test_a_qa_report_that_never_lands_does_not_strand_the_review_for_good(tmp_path: Path) -> None:
+    run, qa = _strand_with_qa_running(tmp_path)
+    timeout = blocking().timeout_minutes * 60
+    run.now[0] += 2 * timeout
+    run.queue.finish(qa.id, owner="qa", handoff_comment_id="q1")
+    run.poll()
+    assert _alert_count(run) == 0
+
+    run.now[0] += timeout
+    run.poll()
+    assert _alert_count(run) == 1
+    run.post("go-recover", "/go")
+    run.poll()
+    assert _outcome(run, "go-recover") == RECOVERED
 
 
 def test_a_crash_before_qa_is_queued_replays_the_same_go(

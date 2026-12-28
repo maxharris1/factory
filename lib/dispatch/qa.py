@@ -1747,6 +1747,27 @@ class QaCoordinator:
         with self.connect() as connection:
             return _status(connection, ticket.repo.lower(), ticket.ticket_id, head)
 
+    def awaits_report(self, connection: sqlite3.Connection, ticket: TrackedTicket) -> bool:
+        """An open run at the current head, until qa.timeout_minutes after its job finished."""
+        qa = ticket.factory.qa
+        if qa is None:
+            return False
+        return (
+            connection.execute(
+                """
+                SELECT 1 FROM qa_runs LEFT JOIN jobs ON jobs.id = qa_runs.job_id
+                WHERE qa_runs.repo = ? AND qa_runs.ticket_id = ? AND qa_runs.head = ?
+                  AND qa_runs.state IN ('queued', 'running')
+                  AND COALESCE(jobs.finished_at, qa_runs.started_at) > ?
+                """,
+                (
+                    ticket.repo.lower(), ticket.ticket_id, ticket.current_head,
+                    self.queue.now() - qa.timeout_minutes * 60,
+                ),
+            ).fetchone()
+            is not None
+        )
+
     def retry(self, ticket: TrackedTicket, comment: Comment, head: str) -> None:
         qa = ticket.factory.qa
         assert qa is not None

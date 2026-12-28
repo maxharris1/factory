@@ -950,18 +950,22 @@ Polling alone does not recover it.
    (`race`, `wrong-round`, `wrong-head`, `stale` or `missing`, from
    [`classify_unregistered`](../lib/dispatch/core.py)).
 2. Check that no build, fix, review or QA job is queued, running or waiting for
-   its retry. The alert clears by itself while one is.
+   its retry, and that no finished QA job's report is still unread. The alert
+   clears by itself while one is. A report that never lands holds it for
+   `qa.timeout_minutes` after its job finished.
 3. As a login in `approver_logins`, post a new comment that says only `/go`.
 
 [The recovery](../lib/dispatch/comments.py) applies the alert's own rule again,
-then queues one review at the current head and round for the configured reviewer.
+reads the PR again, then queues one review at the current head and round for the
+configured reviewer. If GitHub does not answer that read, the next poll tries the
+same `/go` again.
 It writes one of these outcomes for the `/go` comment:
 
 | Outcome | Meaning and next step |
 | --- | --- |
 | `queued-stranded-review` | One fresh review is queued and the alert clears. |
 | `stranded-review-already-queued` | Another `/go` queued it first. Wait for that review. |
-| `slash-go-no-target` | Nothing is stranded at this head, or a job or an unread verdict is pending. If the alert is still up once those settle, post `/go` again. |
+| `slash-go-no-target` | Nothing is stranded at this head, the head moved, or a job, a QA report or an unread verdict is pending. If the alert is still up once those settle, post `/go` again. |
 | `rejected-stranded-review-spent` | This head and round already had its recovery. Report a bug with the alert's causes. Only a new head or round gets another recovery. |
 | `rejected-stranded-review-cap` | The next round is past the review cap. The recovery never raises the cap. |
 | `stranded-review-route-rejected` | The configured reviewer wrote part of this PR, so its review would not be independent. |

@@ -780,6 +780,14 @@ def _pending_job(connection: sqlite3.Connection, key: tuple[str, str]) -> bool:
     )
 
 
+def _alert_raised_at(connection: sqlite3.Connection, key: tuple[str, str]) -> float | None:
+    row = connection.execute(
+        "SELECT raised_at FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+        (*key, UNREGISTERED_REVIEW),
+    ).fetchone()
+    return None if row is None else float(row["raised_at"])
+
+
 class CommentsMixin:
     def process(self, ticket: TrackedTicket) -> None:
         if not routing_paired():
@@ -917,9 +925,7 @@ class CommentsMixin:
         flag = (*key, UNREGISTERED_REVIEW)
         stranded = self._stranded_verdicts(ticket)
         with self._connect() as connection:
-            raised = connection.execute(
-                "SELECT 1 FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?", flag
-            ).fetchone()
+            raised = _alert_raised_at(connection, key)
         if not stranded:
             if raised is not None:
                 self.clear_attention(ticket.repo, ticket.ticket_id, UNREGISTERED_REVIEW)
@@ -962,7 +968,7 @@ class CommentsMixin:
         ):
             return []
         with self._connect() as connection:
-            if _pending_job(connection, key):
+            if _pending_job(connection, key) or self.qa.awaits_report(connection, ticket):
                 return []
         latest_handoff = self._latest_review_handoff(ticket)
         stranded = []
@@ -1006,6 +1012,7 @@ class CommentsMixin:
                 "SELECT 1 FROM jobs WHERE dedupe_key = ? AND source_comment_id = ?",
                 (dedupe_key, comment.id),
             ).fetchone()
+            alert = _alert_raised_at(connection, key)
         if replayed is None:
             if not self._stranded_verdicts(ticket):
                 return None
@@ -1020,6 +1027,9 @@ class CommentsMixin:
             rebase = (
                 self._rebase_scope(ticket, comment, head, review_round) if review_round > 1 else None
             )
+            fresh = self._fresh_ticket(ticket) or ticket
+            if fresh.merged or fresh.closed or fresh.current_head != head:
+                return None
 
             def recover(connection: sqlite3.Connection) -> str | None:
                 held = connection.execute(
@@ -1031,6 +1041,13 @@ class CommentsMixin:
                     if held["state"] in ("queued", "running"):
                         return "stranded-review-already-queued"
                     return "rejected-stranded-review-spent"
+                handled = connection.execute(
+                    "SELECT 1 FROM handled_comments WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
+                    (*key, comment.id),
+                ).fetchone()
+                # Another dispatcher that saw a newer head has cleared the alert this read relied on.
+                if handled is not None or _alert_raised_at(connection, key) != alert:
+                    return None
                 current = connection.execute(
                     """
                     SELECT generation FROM ticket_state
@@ -1039,7 +1056,11 @@ class CommentsMixin:
                     """,
                     (*key, completed_rounds),
                 ).fetchone()
-                if current is None or _pending_job(connection, key):
+                if (
+                    current is None
+                    or _pending_job(connection, key)
+                    or self.qa.awaits_report(connection, ticket)
+                ):
                     return None
                 self._enqueue_step(
                     connection,
