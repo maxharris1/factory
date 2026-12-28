@@ -21,7 +21,7 @@ from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, PollSource, TicketRef, TrackedTicket
 from lib.handoff import HandoffError, parse_comment
 from lib.pr_title import SOURCES_TABLE, TITLE_LIMIT, prefixed
-from lib.queue import QA_RECIPIENT, _has_table
+from lib.queue import QA_RECIPIENT, _has_table, held_repos
 
 
 def _staggered_first_read(now: float, key: tuple[str, str]) -> float:
@@ -547,6 +547,8 @@ class TrackingMixin:
                 """,
                 (HANDED_OFF_EXTERNALLY,),
             ).fetchall()
+            held_back = held_repos(connection)
+        rows = [row for row in rows if str(row["repo"]).lower() not in held_back]
         refs: list[TicketRef] = []
         held: list[TicketRef] = []
         probed: list[TicketRef] = []

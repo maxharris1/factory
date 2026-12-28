@@ -68,7 +68,7 @@ from lib.followups import (
 )
 from lib.handoff import HandoffError, parse_comment
 from lib.orch_yml import DEFAULT_JOB_TIMEOUT_MINUTES, POLL_SECONDS, OrchConfig, Project, resolve_job_timeout
-from lib.queue import Job, _job
+from lib.queue import Job, _job, held_repos, hold_repos
 from lib.wait import is_locked
 
 if TYPE_CHECKING:
@@ -107,6 +107,8 @@ class PollMixin:
         self._send_attention(self.lock_ledger)
         tracked: tuple[TrackedTicket, ...] = ()
         read_from = self.queue.now()
+        with self._phase("version-holds"):
+            self._hold_old_versions(source)
         with self._phase("linear-states"):
             self.linear_states.read(source)
             self.linear_states.apply_moves()
@@ -212,6 +214,27 @@ class PollMixin:
             raise
         if self._cycle_failures:
             raise PollCycleFailed(failed)
+
+    def _hold_old_versions(self, source: PollSource) -> None:
+        """Before any work: hold each repo whose factory.md needs a newer Factory than
+        this one, and raise its one attention item. No ticket of a held repo is read,
+        so nothing starts, ships or posts there. Its running jobs finish."""
+        read = getattr(source, "version_faults", None)
+        if read is None:
+            return
+        faults: dict[str, str | None] = read()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            hold_repos(connection, faults, {*self.wake_routes, *faults})
+            attention.sync(connection, (attention.FACTORY_UPDATE_NEEDED,), faults, {
+                (repo, "factory.md", attention.FACTORY_UPDATE_NEEDED): fault
+                for repo, fault in faults.items() if fault is not None
+            }, self.queue.now())
+            connection.commit()
+
+    def _held_repos(self) -> frozenset[str]:
+        with self._connect() as connection:
+            return held_repos(connection)
 
     def _flush_pass(self) -> None:
         if not self._send_attention(None):
@@ -358,9 +381,10 @@ class PollMixin:
 
     def _request_upkeep(self, source: PollSource, reads: tuple[project_rules.FactoryRead, ...]) -> None:
         read_surface = getattr(source, "upkeep_surface", None)
+        held = self._held_repos()
         for event in verify_upkeep.pending_events(self.queue) if read_surface is not None else ():
             project = self.wake_routes.get(event.repo)
-            if project is None or not project.factory_ref:
+            if project is None or not project.factory_ref or event.repo.lower() in held:
                 continue
             try:
                 if not verify_upkeep.already_requested(self.queue, event):
@@ -492,6 +516,7 @@ class PollMixin:
                 self._log_job_event(job, event, detail)
 
     def _unpolled_handoff_refs(self, read_from: float) -> tuple[TicketRef, ...]:
+        held = self._held_repos()
         with self._connect() as connection:
             rows = connection.execute(
                 f"""
@@ -518,6 +543,7 @@ class PollMixin:
             )
             for row in rows
             if (str(row["repo"]), str(row["ticket_id"])) not in self._polled
+            and str(row["repo"]).lower() not in held
         )
         return tuple(islice(refs, OFF_LOOP_VERIFY_READS))
 
@@ -591,8 +617,12 @@ class PollMixin:
     def _followup_writer_for(
         self, reader: FollowupReadClient
     ) -> Callable[[str], FollowupWriteClient | None]:
+        held = self._held_repos()
+
         def resolve(repo: str) -> FollowupWriteClient | None:
             key = repo.lower()
+            if key in held:
+                return None
             if self.wake_routes and key not in self.wake_routes:
                 return None
             if self.followup_writer is not None:

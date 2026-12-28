@@ -37,7 +37,7 @@ import sqlite3
 import threading
 import uuid
 import weakref
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -119,6 +119,7 @@ PLACEMENTS_TABLE = "account_placements"
 # Urgent and bug marks (issue #85), tier and unblocks (#258) per ticket for
 # the claim order.
 PRIORITY_TABLE = "ticket_priority"
+HELD_REPOS_TABLE = "held_repos"
 _PRIORITY_COLUMNS = (
     ("tier", "INTEGER"), ("unblocks", "INTEGER NOT NULL DEFAULT 0"), ("own_tier", "INTEGER")
 )
@@ -1486,6 +1487,33 @@ def venue_held(detail: str | None) -> bool:
     return isinstance(raw, dict) and raw.get("held") is True
 
 
+def held_repos(connection: sqlite3.Connection) -> frozenset[str]:
+    """Repos (lowercased) whose factory.md this Factory's version may not work on.
+
+    The poller keeps the table (hold_repos). A held repo's queued jobs are not
+    claimed and its running ones finish."""
+    if not _has_table(connection, HELD_REPOS_TABLE):
+        return frozenset()
+    return frozenset(str(row[0]) for row in connection.execute(f"SELECT repo FROM {HELD_REPOS_TABLE}"))
+
+
+def hold_repos(connection: sqlite3.Connection, faults: Mapping[str, str | None], repos: Collection[str]) -> None:
+    """Record this cycle's reads: faults maps each repo read to why it is held, or None.
+
+    A configured repo that was not read keeps its row, and one no longer in `repos`
+    loses it. The caller commits."""
+    connection.execute(f"CREATE TABLE IF NOT EXISTS {HELD_REPOS_TABLE} (repo TEXT PRIMARY KEY, reason TEXT NOT NULL)")
+    configured = {repo.lower() for repo in repos}
+    clear = {repo.lower() for repo, fault in faults.items() if fault is None}
+    for repo in held_repos(connection):
+        if repo in clear or repo not in configured:
+            connection.execute(f"DELETE FROM {HELD_REPOS_TABLE} WHERE repo = ?", (repo,))
+    connection.executemany(
+        f"INSERT OR REPLACE INTO {HELD_REPOS_TABLE} (repo, reason) VALUES (?, ?)",
+        [(repo.lower(), fault) for repo, fault in faults.items() if fault is not None],
+    )
+
+
 def claim_order(
     connection: sqlite3.Connection,
     recipient: str,
@@ -1518,6 +1546,7 @@ def claim_order(
         if _has_table(connection, "ticket_state")
         else ""
     )
+    held = held_repos(connection)
     candidates = [
         Candidate(
             str(job_id), str(repo), str(ticket_id), str(action), float(created_at), is_resume(detail)
@@ -1531,6 +1560,7 @@ def claim_order(
             (recipient,),
         )
         if not venue_held(detail) and (venue is None or job_venue(detail) == venue)
+        and str(repo).lower() not in held
     ]
     marks = priority_marks(connection) if candidates else {}
 

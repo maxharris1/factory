@@ -21,6 +21,7 @@ review:
   # verify_unavailable: true  # optional; the verify skill may not be on the base yet, so the reviewer lists it as not run
 ship: merge
 # finish_line: merge  # optional; omitted, it follows ship
+# min_factory_version: "1.0"  # optional; the oldest Factory that may work on this repo, quoted, N.N or N.N.N. `orch --version` prints yours. An older Factory, or one that cannot read the value, starts, posts and ships nothing here until it is updated; running jobs finish. Add it only after every Factory on the repo runs a version that knows it: an older one only warns about the key and carries on
 # hold:  # optional; a PR with this label, or touching these paths, waits for an approver's ok
 #   label: factory:hold
 #   approver: alice  # one login; every Factory version reads it

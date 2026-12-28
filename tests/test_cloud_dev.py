@@ -35,6 +35,7 @@ from lib.brief.cloud_dev import (
 from lib.cloud_telemetry import BATCH_MAX_BYTES, CloudRunFollower, batch_key, telemetry_prefix
 from lib.commands import cloud_dev as cloud_dev_cmd
 from lib.factory_md import FactoryConfig, QaConfig, QaLane, QaRunner
+from lib.poll.errors import FactoryVersionError
 from lib.qa_runners import (
     AgentInfo,
     AgentStatus,
@@ -880,6 +881,58 @@ def test_cloud_worker_bundle_order_crash_recovery_backoff_persistence_and_empty_
     t_unc = restarted.tick()
     assert t_unc.failed == (job3.id,)
     assert t_unc.released == ()
+
+
+def test_a_repo_that_needs_a_newer_factory_keeps_its_last_context_for_a_running_job() -> None:
+    config = SimpleNamespace(projects=(SimpleNamespace(repo="a/b", factory_ref="main"),))
+    answers: list[object] = [FactoryVersionError("too old"), _factory(), FactoryVersionError("too old"), OSError("down")]
+
+    class Source:
+        def _factory_at(self, _repo: str, _ref: str) -> FactoryConfig:
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            assert isinstance(answer, FactoryConfig)
+            return answer
+
+    lookup = cloud_dev_cmd._project_context_lookup(config, Source(), visibility_probe=lambda _repo: "private")
+    first, read, held, failed = (lookup("A/B") for _ in range(4))
+    assert first is None and failed is None
+    assert read is not None and not read.held and held == replace(read, held=True)
+
+
+def test_a_held_repo_launches_nothing_and_finishes_what_runs(tmp_path: Path) -> None:
+    now = [100.0]
+    queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: now[0])
+    storage, runner, poster = _MemoryStorage(), _FakeRunner(), _FakePoster()
+    context = [cloud_dev.CloudRepoContext(factory=_factory(), visibility="public", tracker="github")]
+
+    def add(ticket: str) -> Job:
+        return queue.enqueue(
+            JobRequest(repo="maxharris1/factory", ticket_id=ticket, action="plan", recipient="claude",
+                       source_comment_id="c", timeout_seconds=1800,
+                       detail=json.dumps({"action": "plan", "source_issue": f"#{ticket}", "instruction": "round=2/2",
+                                          "brief_text": "Touches: a.py", "venue": {"venue": "cloud"}})),
+            dedupe_key=ticket,
+        )
+
+    worker = cloud_dev.CloudJobWorker(
+        queue, storage=storage, runners={"claude-cloud": runner}, repo_context=lambda _repo: context[0],
+        poster=poster, publisher_for=lambda _t: _FakePublisher(), clock=lambda: now[0],
+    )
+    first = add("7565")
+    assert worker.tick().launched == (first.id,)
+    context[0] = replace(context[0], held=True)
+    second = add("7566")
+    storage.objects[cloud_dev.dev_prefix("maxharris1/factory", first.id) + "handoff.md"] = (
+        b"<!-- orch:v1 kind=plan from=claude-bot role=builder round=2/2 ac=met -->\nEstimate: 120\n\n- ac-1: x.\n"
+    )
+    runner.statuses["agent-1"] = "ended"
+    now[0] = 160.0
+    summary = worker.tick()
+    assert summary.finished == (first.id,) and summary.launched == summary.released == ()
+    context[0] = replace(context[0], held=False)
+    assert worker.tick().launched == (second.id,)
 
 
 def test_commands_cloud_dev_lookup_storage_and_tracker_poster() -> None:

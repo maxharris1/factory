@@ -128,6 +128,7 @@ from lib.main_fix import (
 from lib.machines_yml import MachinesConfig
 from lib.natural_intake import INTAKE_STATE_LABEL
 from lib.orch_yml import OrchConfig, Project, resolve_job_timeout
+from lib.poll.errors import FactoryVersionError
 from lib.pr_title import read_sources
 from lib.schema import AUT0_REPO
 from lib import routing_settings
@@ -784,6 +785,8 @@ class Feeder:
         errors = 0
         projects = self.projects
         for project, context in zip(projects, self.fan_out(projects, self.factory_for)):
+            if isinstance(context, FactoryVersionError):
+                continue
             if isinstance(context, Exception):
                 errors += 1
                 self.log(f"feeder: cannot read intake for {project.repo}: {safe_ship_error(context)}")

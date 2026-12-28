@@ -69,7 +69,9 @@ from lib.job_state import (
     read_placements,
 )
 from lib.pre_ready import planned
-from lib.queue import CHECK_FAILED_EVENTS, CHECK_PASSED_EVENTS, LOCAL_GATE_FAILED, JobRequest, passed_head
+from lib.queue import (
+    CHECK_FAILED_EVENTS, CHECK_PASSED_EVENTS, LOCAL_GATE_FAILED, JobRequest, held_repos, passed_head
+)
 from lib.update_check import UpdateClass, UpdateScope
 
 
@@ -2431,7 +2433,9 @@ class MergeQueueMixin:
             args = (repo.lower(),)
         query += f" ORDER BY {merge_queue_status.ORDER}"
         with self._connect() as connection:
-            return connection.execute(query, args).fetchall()
+            held = held_repos(connection)
+            rows = connection.execute(query, args).fetchall()
+        return [row for row in rows if str(row["repo"]).lower() not in held]
 
     def _superseded_by_revise(
         self,
