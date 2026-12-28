@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from lib import job_detail, ticket_memory
+from lib import attention, job_detail, ticket_memory
 from lib.approve_rule import open_blocking
 from lib.approver_commands import SlashQa, SlashQaWaive, parse_slash_go, parse_slash_qa, parse_slash_qa_waive
 from lib.dispatch.constants import FINISHED_STATES, OK_UNREAD, ORCHESTRATOR, WATCHED_STATES, WORKER_KINDS
@@ -67,6 +67,10 @@ _RECOVERS_EDITED = {
         {"answered-fix", "approve-ci-red-fix", "approve-ci-base-update", "held-base-update"}
     ),
 }
+
+UNREGISTERED_REVIEW = "unregistered-review"
+_STRANDED_AT = 2
+_ALERT_IDS = 5
 
 _RESUMED_OUTCOMES = frozenset(
     {
@@ -868,6 +872,96 @@ class CommentsMixin:
             self.qa.follow(self._polled.get(key, ticket))
         except Exception as exc:
             self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
+        try:
+            self._reconcile_unregistered_alert(self._polled.get(key, ticket))
+        except Exception as exc:
+            self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
+
+    def _reconcile_unregistered_alert(self, ticket: TrackedTicket) -> None:
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        flag = (*key, UNREGISTERED_REVIEW)
+        with self._connect() as connection:
+            rejected = {
+                str(row["comment_id"])
+                for row in connection.execute(
+                    """
+                    SELECT comment_id FROM handled_comments
+                    WHERE repo = ? AND ticket_id = ? AND outcome = 'rejected-unregistered-verdict'
+                    """,
+                    key,
+                )
+            }
+            raised = connection.execute(
+                "SELECT 1 FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?", flag
+            ).fetchone()
+        stranded = self._stranded_verdicts(ticket, rejected) if len(rejected) >= _STRANDED_AT else []
+        if len(stranded) < _STRANDED_AT:
+            if raised is not None:
+                self.clear_attention(ticket.repo, ticket.ticket_id, UNREGISTERED_REVIEW)
+            return
+        head = (ticket.current_head or "")[:12]
+        named = [
+            f"{comment.id}: {self._diagnose_unregistered(ticket, fields)}"
+            for comment, fields in stranded[-_ALERT_IDS:]
+        ]
+        if len(stranded) > _ALERT_IDS:
+            named.append(f"{len(stranded) - _ALERT_IDS} earlier")
+        detail = (
+            f"{len(stranded)} reviewer verdicts at {head} were rejected as unregistered "
+            f"({', '.join(named)}). No job is pending, so nothing will wake on its own. "
+            "Safe remediation: leave every rejected verdict rejected; do not re-post, edit or "
+            "replay one, or edit jobs or handled_comments by hand. "
+            f"An approver should start one fresh independent review at {head}."
+        )
+        with self._connect() as connection:
+            created = attention.raise_flag(connection, flag, detail, self.queue.now())
+        if created and self.log is not None:
+            self.log(f"needs attention: {ticket.repo}#{ticket.ticket_id} {UNREGISTERED_REVIEW}")
+
+    def _stranded_verdicts(
+        self, ticket: TrackedTicket, rejected: set[str]
+    ) -> list[tuple[Comment, dict[str, str]]]:
+        if (
+            ticket.current_head is None
+            or self._review_context(ticket)[0] != "review"
+            or self._is_stuck(ticket)
+        ):
+            return []
+        with self._connect() as connection:
+            pending = connection.execute(
+                """
+                SELECT 1 FROM jobs
+                WHERE lower(repo) = ? AND ticket_id = ? AND recipient != 'grok'
+                  AND (state IN ('queued', 'running') OR (state = 'failed' AND failure_handled = 0))
+                """,
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchone()
+        if pending is not None:
+            return []
+        stranded = []
+        for comment in sorted(ticket.comments, key=_comment_order):
+            if comment.edited_at is not None:
+                continue
+            try:
+                fields = parse_comment(comment.body).as_dict()
+            except HandoffError:
+                continue
+            if (
+                fields["kind"] != "verdict"
+                or _matching_head(fields.get("head") or "", ticket.current_head) is None
+                or not self._trusted_reviewer(ticket, comment, fields)
+            ):
+                continue
+            if comment.id in rejected:
+                stranded.append((comment, fields))
+            elif not _is_evidence_check_approve(fields):
+                outcome = self._handled_outcome(ticket, comment.id)
+                if outcome is None or (
+                    fields.get("verdict") == "APPROVE"
+                    and not outcome.startswith(_REJECTED_OUTCOMES)
+                ):
+                    return []
+        return stranded
 
     def _reconcile_mismatched_restart(self, ticket: TrackedTicket) -> None:
         try:
