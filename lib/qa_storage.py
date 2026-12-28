@@ -41,6 +41,7 @@ CHECKS_PHASE = "checks"
 HEARTBEAT_DIR = LIVE_DIR + "heartbeat/"
 HEARTBEAT_CAP = 1024
 HEARTBEAT_ENTRIES = 16
+TELEMETRY_MAX_BYTES = 512 * 1024
 UPLOAD_TARGETS = STARTUP_PHASES + ("checkpoint", "verdict", "result", "bundle")
 UPLOAD_OUTCOMES = ("ok", "expired", "denied", "too-large", "rejected", "server", "network", "other")
 # Lane upload links live timeout + this many seconds from signing, a finite bound
@@ -126,6 +127,7 @@ class LaneLinks:
     checkpoints: tuple[CheckpointLinks, ...] = ()
     startup: tuple[StartupLink, ...] = ()
     heartbeat: UploadLink | None = None
+    telemetry: UploadLink | None = None
 
 
 @dataclass(frozen=True)
@@ -178,11 +180,18 @@ def sweep(storage: Storage, repo: str, cutoff: datetime, *, dry_run: bool = Fals
 def links_for_lane(run_id: str, lane: int, pack_ids: Iterable[str], timeout: int, *,
                    storage: Storage, repo: str, scenario_ids: Iterable[str] = (),
                    include_startup: bool = False, include_checks: bool = False,
-                   attempt: int | None = None) -> LaneLinks:
+                   attempt: int | None = None, include_heartbeat: bool | None = None,
+                   include_telemetry: bool = False) -> LaneLinks:
     prefix = lane_prefix(repo, run_id, lane)
     _check_expires(timeout)
     if attempt is not None and (type(attempt) is not int or attempt < 1):
         raise ValueError("attempt must be a positive integer")
+    if include_heartbeat is None:
+        include_heartbeat = attempt is not None
+    if type(include_heartbeat) is not bool or type(include_telemetry) is not bool:
+        raise ValueError("include_heartbeat and include_telemetry must be booleans")
+    if attempt is None and (include_heartbeat or include_telemetry):
+        raise ValueError("heartbeat and telemetry links need an attempt")
     upload = _check_expires(timeout + UPLOAD_LAUNCH_ALLOWANCE)
     packs = [pack_key(pack_id) for pack_id in pack_ids]
     try:
@@ -205,8 +214,10 @@ def links_for_lane(run_id: str, lane: int, pack_ids: Iterable[str], timeout: int
             StartupLink(phase, storage.sign_upload(f"{prefix}{STARTUP_DIR}{phase}.json", STARTUP_RECEIPT_CAP, upload))
             for phase in (phases if include_startup else ())
         ),
-        heartbeat=None if attempt is None else storage.sign_upload(
-            f"{prefix}{HEARTBEAT_DIR}attempt-{attempt}.txt", HEARTBEAT_CAP, upload),
+        heartbeat=storage.sign_upload(
+            f"{prefix}{HEARTBEAT_DIR}attempt-{attempt}.txt", HEARTBEAT_CAP, upload) if include_heartbeat else None,
+        telemetry=storage.sign_upload_prefix(
+            f"{prefix}telemetry/a{attempt}/", TELEMETRY_MAX_BYTES, upload) if include_telemetry else None,
     )
 
 
