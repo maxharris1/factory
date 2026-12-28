@@ -179,12 +179,18 @@ def check_handoff_line(factory_root: str | None = None) -> str:
 
 
 def proof_lines(
-    detail: dict[str, object], factory_root: str | None = None, *, fix_findings: bool = False
+    detail: dict[str, object],
+    factory_root: str | None = None,
+    *,
+    fix_findings: bool = False,
+    criteria: bool = True,
 ) -> list[str]:
     ctx = compact_role_context("build", detail) or compact_role_context("fix", detail)
     items = from_detail(detail.get("proof"))
     if not items and ctx is not None and ctx.obligations and ctx.obligations.proof:
         items = tuple(Required(item.id, item.kind, item.journeys) for item in ctx.obligations.proof)
+    if not criteria:
+        return [check_handoff_line(factory_root)] if items or ctx is not None else []
     if not items:
         if ctx is None:
             return []

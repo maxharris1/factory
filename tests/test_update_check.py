@@ -13,9 +13,11 @@ from lib import update_check
 from lib.hold import ok_carries
 from lib.secret_scan import ScanResult, SecretHit
 from lib.update_check import (
+    CleanMerge,
     HeadDiff,
     MovedHead,
     classify,
+    clean_merge,
     head_diff,
     merge_update,
     moved_head_probe,
@@ -315,6 +317,60 @@ def test_a_pathspec_setting_in_the_environment_changes_nothing(
 
 
 HOLD_PATTERNS = ("src/view/**", "public/**", ".github/workflows/**")
+
+
+def merged(repo: Repo, approved: str, head: str) -> CleanMerge:
+    return clean_merge(repo.gitdir, approved, head, "refs/heads/main")
+
+
+def test_update_from_main_clean_merge_is_clean_with_base_delta_paths(repo: Repo) -> None:
+    approved, _ = repo.branches([("app.py", "line 2\n", "line 2 pr\n")], [("other.py", "1", "2")])
+    repo.git("checkout", "-q", "main")
+    repo.write("ci/check.yml", "on: push\n")
+    repo.commit("main adds a file")
+    head = repo.merge_main()
+
+    assert run(repo, approved, head).clean
+    assert merged(repo, approved, head) == CleanMerge(
+        True, "clean merge of base", frozenset({"other.py", "ci/check.yml"})
+    )
+
+
+@pytest.mark.parametrize(("side", "paths"), [("ours", {"other.py"}), ("theirs", {"app.py", "other.py"})])
+def test_update_from_main_one_side_resolution_is_trivial_not_clean(
+    repo: Repo, side: str, paths: set[str]
+) -> None:
+    approved, _ = repo.branches(
+        [("app.py", "line 5\n", "line 5 pr\n")],
+        [("app.py", "line 5\n", "line 5 main\n"), ("other.py", "1", "2")],
+    )
+    head = repo.merge_main(lambda r: r.git("checkout", f"--{side}", "app.py"))
+
+    result = run(repo, approved, head)
+    assert (result.trivial, result.clean) == (True, False)
+    assert merged(repo, approved, head) == CleanMerge(False, result.reason, frozenset(paths))
+
+
+def test_update_from_main_edited_merge_is_not_clean(repo: Repo) -> None:
+    approved, head = _merge_amended_with_an_edit(repo)
+
+    result = run(repo, approved, head)
+    assert (result.trivial, result.clean) == (False, False)
+    assert merged(repo, approved, head) == CleanMerge(
+        False, "edits outside conflict resolution: app.py", frozenset({"app.py", "other.py"})
+    )
+
+
+def test_update_from_main_clean_merge_refuses_wrong_parents_or_unknown_commit(repo: Repo) -> None:
+    approved, _ = repo.branches([("app.py", "line 5\n", "line 5 pr\n")], [("other.py", "1", "2")])
+    head = repo.merge_main()
+    off_base = clean_merge(repo.gitdir, approved, head, repo.base)
+    assert (off_base.clean, off_base.reason) == (False, "second parent is not on base")
+
+    wrong_first = merged(repo, repo.base, head)
+    assert (wrong_first.clean, wrong_first.reason) == (False, "not a merge of the approved head and base")
+
+    assert merged(repo, approved, "f" * 40) == CleanMerge(False, "check failed: ValueError")
 
 
 def held_pr(repo: Repo, pr_files: dict[str, str]) -> str:

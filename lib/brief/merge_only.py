@@ -11,14 +11,31 @@ def lead(job: Job, facts: dict, factory_root: str | None = None) -> Lead:
     base = facts["base"] or "<base branch>"
     head = facts["head"] or "the PR head"
     approved = job.request.action == "update-from-main"
+    clean_ci = approved and facts["no_ci_base"] is None
+    tests = (
+        "4. Run only the tests for the files you touched while resolving the merge, plus a short "
+        f"smoke set, {TEST_SCOPE} With no conflicts to resolve, the smoke set is enough."
+    )
     if approved:
+        parents = f"its first parent is {head}"
+        if clean_ci:
+            parents = f"its parents are {head} then the `origin/{base}` commit you merged"
+            tests = (
+                "4. If `git merge` stopped on conflicts, run only the tests for the files you touched while "
+                f"resolving the merge, plus a short smoke set, {TEST_SCOPE} If it finished with no conflicts, "
+                "run no tests: no full suite, no Playwright or other browser suite, and no proof of the "
+                "ticket's original criteria; GitHub CI checks the pushed head. Before you push a "
+                "conflict-free merge, confirm `git rev-parse 'HEAD^{tree}'` equals the tree "
+                f"`git merge-tree --write-tree {head} origin/{base}` prints, and that "
+                f"`git rev-parse 'HEAD^1' 'HEAD^2'` prints {head} then what `git rev-parse origin/{base}` prints."
+            )
         check_out = (
             f"1. Check out the PR branch at {head}, run `git fetch origin {base}`, and confirm "
             f"`{GH} pr view {facts['pr']} --json headRefOid --jq .headRefOid` prints exactly {head}."
         )
         push = (
-            "5. Push, then confirm the PR head is now your merge commit and its first parent is "
-            f"{head}. If both hold, post the ready handoff below with that head and finish the job. "
+            "5. Push, then confirm the PR head is now your merge commit and "
+            f"{parents}. If both hold, post the ready handoff below with that head and finish the job. "
             "If either does not or the check does not settle, push nothing more, post nothing and "
             "finish the job as failed (Finish the job)."
         )
@@ -31,8 +48,7 @@ def lead(job: Job, facts: dict, factory_root: str | None = None) -> Lead:
             check_out,
             f"2. `git merge origin/{base}`: a merge commit only, no rebase, no force-push.",
             "3. Resolve any conflict without changing behavior. Change nothing besides the merge resolution.",
-            "4. Run only the tests for the files you touched while resolving the merge, plus a short "
-            f"smoke set, {TEST_SCOPE} With no conflicts to resolve, the smoke set is enough.",
+            tests,
             push,
             *(_approved_notes(head, facts) if approved else ()),
             *builder_notes(job, facts, show_decided=False, run_pre_ready=False),
@@ -40,7 +56,7 @@ def lead(job: Job, facts: dict, factory_root: str | None = None) -> Lead:
         ),
         (
             f"The ready names the pushed head, a merge commit of `origin/{base}` that changes only conflict hunks.",
-            *proof_lines(detail_of(job), factory_root),
+            *proof_lines(detail_of(job), factory_root, criteria=not clean_ci),
         ),
     )
 
