@@ -1027,3 +1027,16 @@ expiry, supersession and project identity with the [knowledge store](../docs/arc
 Promote a durable lesson only after independent confirmation and appropriate review.
 Add a regression test where possible, then update the relevant guide page when the
 contract changes.
+
+## Protect the base while continuing development
+
+For projects explicitly listing their target in `ci.branches`, Factory checks
+the current branch restrictions, exact-tip push workflows and check runs on
+both commits before merging. Such targets must publish push CI. Configure
+`ci.required_checks` with names common to both revisions. An enforced update
+restriction, incomplete read or missing evidence keeps the PR waiting. The
+operator gets a `base-ci` flag and a deduplicated stale-CI wake after ten
+minutes of continuous waiting. Keep branch protection active, investigate the
+specific failed workflow and require owner authorization for exceptional
+recovery. No approval overrides a red base. Development and QA continue.
+See the [guard](../lib/protected_base.py) and [queue tests](../tests/test_protected_base.py).

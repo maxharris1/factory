@@ -10,7 +10,7 @@ from dataclasses import replace
 from functools import cache
 from typing import NamedTuple
 
-from lib import job_detail, merge_queue_status, ownership
+from lib import job_detail, merge_queue_status, ownership, protected_base
 from lib.approver_commands import parse_slash_go
 from lib.attention import DEDUPE_DROPPED
 from lib.dispatch.constants import (
@@ -837,6 +837,33 @@ class MergeQueueMixin:
                 connection, members, self._polled | self._fresh_reads, self._queue_waits, self.queue.now()
             )
             self._flag_unread_bases(connection)
+            connection.execute(
+                "DELETE FROM needs_attention WHERE reason = ? AND NOT EXISTS ("
+                "SELECT 1 FROM merge_queue_observations o WHERE o.repo = needs_attention.repo "
+                "AND o.ticket_id = needs_attention.ticket_id AND o.reason = needs_attention.reason)",
+                (protected_base.WAIT,),
+            )
+            blocked = connection.execute(
+                "SELECT repo, ticket_id, head, approval FROM merge_queue_observations "
+                "WHERE reason = ? AND since <= ?", (protected_base.WAIT, self.queue.now() - protected_base.GRACE),
+            ).fetchall()
+        for row in blocked:
+            key = row["repo"], row["ticket_id"]
+            ticket = self._polled.get(key)
+            if ticket is None or ticket.current_head != row["head"]:
+                continue
+            detail = (
+                f"Merge held: {ticket.repo}#{ticket.ticket_id} at {row['head'][:12]}. "
+                f"Owner: repository operator. Check {ticket.factory.base_branch} update restrictions, "
+                "current push CI and required candidate checks. Escalate repair exceptions to the owner."
+            )
+            with self._connect() as connection:
+                self._flag_attention_once(connection, *key, protected_base.WAIT, detail)
+            self.wake_grok_once(
+                ticket, reason="ci-stale", source_comment_id=row["approval"], detail=detail,
+                head=row["head"], once_key=f"base-ci:{row['head']}", skip_allowed=False,
+            )
+
 
     def _flag_unread_bases(self, connection: sqlite3.Connection) -> None:
         connection.execute(
@@ -1344,6 +1371,14 @@ class MergeQueueMixin:
         is not seen; that gap is accepted."""
         key = (ticket.repo.lower(), ticket.ticket_id)
         base = ticket.pr_base or ticket.factory.base_branch
+        if base in (ticket.factory.ci_branches or ()):
+            try:
+                check = self._review_actions(ticket).protected_base_wait
+                detail = check(ticket, base=base, head=head)
+            except Exception as exc:
+                detail = f"base CI unreadable ({type(exc).__name__})"
+            if detail is not None:
+                return QueueWait(protected_base.WAIT, f"{base}: {detail}")
         if self._stale_heads.get(key) != head:
             try:
                 moved = self._review_actions(ticket).base_moved(ticket, base=base, head=head)
