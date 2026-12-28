@@ -78,8 +78,8 @@ CLEAN_CI_STEP_4 = (
     f"and that `git rev-parse 'HEAD^1' 'HEAD^2'` prints {HEAD} then what `git rev-parse origin/dev` prints."
 )
 APPROVED_STEP_5 = (
-    "5. Push, then confirm the PR head is now your merge commit and its parents are "
-    f"{HEAD} then the `origin/dev` commit you merged. If both hold, post the ready handoff below with that head and finish the job. "
+    "5. Push, then confirm the PR head is now your merge commit and its first parent is "
+    f"{HEAD} and its second is the `origin/dev` commit you merged. If both hold, post the ready handoff below with that head and finish the job. "
     "If either does not or the check does not settle, push nothing more, post nothing and "
     "finish the job as failed (Finish the job)."
 )

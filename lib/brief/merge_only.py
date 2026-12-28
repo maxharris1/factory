@@ -19,7 +19,7 @@ def lead(job: Job, facts: dict, factory_root: str | None = None) -> Lead:
     if approved:
         parents = f"its first parent is {head}"
         if clean_ci:
-            parents = f"its parents are {head} then the `origin/{base}` commit you merged"
+            parents = f"its first parent is {head} and its second is the `origin/{base}` commit you merged"
             tests = (
                 "4. If `git merge` stopped on conflicts, run only the tests for the files you touched while "
                 f"resolving the merge, plus a short smoke set, {TEST_SCOPE} If it finished with no conflicts, "

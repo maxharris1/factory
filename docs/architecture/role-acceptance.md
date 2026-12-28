@@ -57,7 +57,7 @@ Brief counts exclude skill contents. Read names follow the [pinned inventory](ag
 | plan round 2 | builder, engineering, plan, adapter | 8344/8632 · 8314/8599 · 8330/8618 · 8327/8615 | 8579/8912 · 8559/8888 · 8574/8907 · 8571/8904 |
 | QA fix | builder, tdd, proof, adapter | 7784/8079 · 7656/7947 · 7684/7979 · 7681/7976 | 8432/8772 · 8314/8649 · 8341/8681 · 8338/8678 |
 | reopen | builder, tdd, proof, adapter | 8003/8298 · 7875/8166 · 7903/8198 · 7900/8195 | 8094/8434 · 7976/8311 · 8003/8343 · 8000/8340 |
-| approved merge | none | 6342/6609 · 6251/6518 · 6259/6526 · 6259/6526 | 7374/7686 · 7283/7594 · 7291/7603 · 7291/7603 |
+| approved merge | none | 6342/6609 · 6251/6518 · 6259/6526 · 6259/6526 | 7911/8223 · 7820/8131 · 7828/8140 · 7828/8140 |
 | CI log unavailable | builder, tdd, proof, adapter | 7683/7971 · 7555/7840 · 7583/7871 · 7580/7868 | 7792/8125 · 7674/8003 · 7701/8034 · 7698/8031 |
 | context unavailable | builder, engineering, tdd, proof, comments, adapter | 8568/8877 · 8478/8781 · 8478/8787 · 8475/8784 | 8633/8987 · 8553/8900 · 8552/8906 · 8549/8903 |
 | adapter unavailable | none | 4801/5061 · 4793/5054 · 4801/5061 · 4801/5061 | 4660/4965 · 4652/4957 · 4660/4965 · 4660/4965 |

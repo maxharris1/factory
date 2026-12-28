@@ -424,13 +424,34 @@ def _check(
             clone, path, stages, new_head, path_matches(shared_paths, path)
         )
     if not conflicts:
-        return "clean merge of base", merged.returncode == 0
+        clean = merged.returncode == 0 and _merges_automatically(clone, ours, theirs, tree)
+        return "clean merge of base", clean
     if both:
         return (
             f"{len(conflicts)} conflicted file(s), each hunk resolved to one side"
             " or, in a shared path, both"
         ), False
     return f"{len(conflicts)} conflicted file(s), each hunk resolved to one side", False
+
+
+def _merges_automatically(clone: Path, ours: str, theirs: str, tree: str) -> bool:
+    """Whether git merges theirs into ours as tree with no conflict under the
+    .gitattributes that ours tracks, the ones `git merge` reads on the PR
+    branch. User and system attributes do not apply. A git without
+    --attr-source (added in 2.41) fails here, so the merge is not clean."""
+    merged = _run(
+        clone,
+        f"--attr-source={ours}",
+        "-c",
+        f"core.attributesFile={os.devnull}",
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        ours,
+        theirs,
+        env={"GIT_ATTR_NOSYSTEM": "1"},
+    )
+    return merged.returncode == 0 and merged.stdout.decode("ascii").strip() == tree
 
 
 def _scope(
@@ -642,13 +663,15 @@ def merge_base(clone: Path, head: str, base_ref: str) -> str:
     return result.stdout.decode().strip()
 
 
-def _run(clone: Path, *args: str, stdin: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+def _run(
+    clone: Path, *args: str, stdin: bytes | None = None, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[bytes]:
     try:
         with _private_git_dir(clone) as git_dir:
             return subprocess.run(
                 ["git", "--git-dir", str(git_dir), *args],
                 input=stdin,
-                env=_environment(),
+                env=_environment() | (env or {}),
                 capture_output=True,
                 timeout=TIMEOUT_SECONDS,
                 check=False,
