@@ -174,8 +174,9 @@ def _idle_tile(key: str, off: bool, seed: int, height: int = 16) -> str:
 
 
 def active_local_devices(snapshot: dict) -> set[str]:
-    """Devices holding a slot or running a local job. A disabled device is
-    drawn only while it is one of these. Mirrors activeLocalDevices."""
+    """Devices holding a slot or running a local job. A disabled device
+    outside this set is hidden, or folded under Turned off on Machine. Mirrors
+    activeLocalDevices."""
     slots = snapshot.get("slots") or {}
     held = {row.get("name") for row in slots.get("devices") or () if row.get("held")}
     running = {

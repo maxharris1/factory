@@ -6969,7 +6969,27 @@ def test_saving_devices_keeps_the_hidden_disabled_ones(tmp_path, base):
     ], [{"status": 202, "body": {"id": "dev-1"}}])
     (drawer,) = [step["grab"] for step in out["steps"] if "grab" in step]
     assert re.findall(r'data-manage-device="([^"]+)"', drawer) == ["pc", "mac"]
-    assert "Primary login on box — cannot be removed here." in drawer
+    assert "Primary login on a turned-off device — cannot be removed here." in drawer
+    assert not re.search(r"\bbox2?\b", drawer)
     (post,) = live_editor._posts(out)
     assert post["body"] == {"target": "account", "op": "set", "account": "claude-b", "field": "signed_in_on",
                             "expect": ["pc", "box", "box2"], "value": ["pc", "box", "box2"]}
+
+
+@needs_node
+def test_a_hidden_primary_login_still_blocks_removal_without_being_named(tmp_path, base):
+    row = {"attr": {"data-account": "claude-b"}}
+    remove = {"attr": {"data-op": "remove-account"}, "within": row}
+    snap = _hidden_boxes(base)
+    snap["accounts"][0]["signed_in_on"][0]["primary"] = True
+    out = _drive_add(tmp_path, snap, [
+        ["click", {"attr": {"data-op": "manage-account"}, "within": row}],
+        ["grab", "mc-accounts"],
+        ["read", remove],
+        ["click", remove],
+        SETTLE,
+    ], [])
+    (drawer,) = [step["grab"] for step in out["steps"] if "grab" in step]
+    assert "Primary login on pc, a turned-off device — cannot be removed here." in drawer
+    assert next(step["read"] for step in out["steps"] if "read" in step)["disabled"] is True
+    assert live_editor._posts(out) == []

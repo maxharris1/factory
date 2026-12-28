@@ -231,7 +231,7 @@ def _pc_note(snapshot: dict) -> str:
 
 
 def _mac_holds_a_slot(snapshot: dict) -> dict:
-    """mac is disabled, so it has a card only while it holds a slot."""
+    """mac is disabled, so it is folded under Turned off unless it holds a slot."""
     next(row for row in snapshot["slots"]["devices"] if row["name"] == "mac")["held"] = 1
     return snapshot
 
