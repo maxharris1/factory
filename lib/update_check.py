@@ -437,20 +437,34 @@ def _check(
 def _merges_automatically(clone: Path, ours: str, theirs: str, tree: str) -> bool:
     """Whether git merges theirs into ours as tree with no conflict under the
     .gitattributes that ours tracks, the ones `git merge` reads on the PR
-    branch. User and system attributes do not apply. A git without
-    --attr-source (added in 2.41) fails here, so the merge is not clean."""
-    merged = _run(
-        clone,
-        f"--attr-source={ours}",
-        "-c",
-        f"core.attributesFile={os.devnull}",
-        "merge-tree",
-        "--write-tree",
-        "--no-messages",
-        ours,
-        theirs,
-        env={"GIT_ATTR_NOSYSTEM": "1"},
-    )
+    branch. User and system attributes do not apply. Git reads the rules from
+    a scratch worktree holding only those files, because --attr-source needs
+    git 2.41."""
+    with tempfile.TemporaryDirectory(prefix="orch-attributes-") as scratch:
+        worktree = Path(scratch) / "worktree"
+        worktree.mkdir()
+        env = {
+            "GIT_ATTR_NOSYSTEM": "1",
+            "GIT_INDEX_FILE": str(Path(scratch) / "index"),
+            "GIT_WORK_TREE": str(worktree),
+        }
+        inside = ("-C", str(worktree), "-c", f"core.attributesFile={os.devnull}")
+        if _run(clone, *inside, "read-tree", ours, env=env).returncode != 0:
+            return False
+        listed = _run(clone, *inside, "ls-files", "-z", env=env)
+        if listed.returncode != 0:
+            return False
+        rules = b"".join(
+            path + b"\0"
+            for path in listed.stdout.split(b"\0")
+            if path.rpartition(b"/")[2] == b".gitattributes"
+        )
+        written = _run(clone, *inside, "checkout-index", "-z", "--stdin", stdin=rules, env=env)
+        if written.returncode != 0:
+            return False
+        merged = _run(
+            clone, *inside, "merge-tree", "--write-tree", "--no-messages", ours, theirs, env=env
+        )
     return merged.returncode == 0 and merged.stdout.decode("ascii").strip() == tree
 
 

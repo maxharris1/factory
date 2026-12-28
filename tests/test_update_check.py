@@ -378,6 +378,49 @@ def test_update_from_main_conflict_from_a_tracked_merge_rule_is_not_clean(repo: 
     assert merged(repo, approved, head) == CleanMerge(False, result.reason, frozenset({"app.py"}))
 
 
+def test_update_from_main_conflict_from_a_nested_merge_rule_is_not_clean(repo: Repo) -> None:
+    repo.write("pkg/.gitattributes", "mod.py -merge\n")
+    repo.write("pkg/mod.py", BASE)
+    repo.base = repo.commit("nested merge rule")
+    approved, _ = repo.branches(
+        [("pkg/mod.py", "line 1\n", "one\n")], [("pkg/mod.py", "line 18\n", "eighteen\n")]
+    )
+    head = repo.merge_main(
+        lambda r: r.write("pkg/mod.py", BASE.replace("line 1\n", "one\n").replace("line 18\n", "eighteen\n"))
+    )
+
+    result = run(repo, approved, head)
+    assert (result.trivial, result.clean) == (True, False)
+
+
+def test_update_from_main_clean_merge_is_clean_on_git_without_attr_source(
+    repo: Repo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approved, head, stops = _separate_edits_merge(repo)
+    assert stops == 0
+    real_run = update_check._run
+
+    def git_2_38(clone: Path, *args: str, **kwargs) -> subprocess.CompletedProcess[bytes]:
+        if any(arg.startswith("--attr-source") for arg in args):
+            return subprocess.CompletedProcess(args, 129, b"", b"unknown option: --attr-source")
+        return real_run(clone, *args, **kwargs)
+
+    monkeypatch.setattr(update_check, "_run", git_2_38)
+
+    assert merged(repo, approved, head).clean
+
+
+def test_update_from_main_merge_rules_in_the_current_directory_leave_the_merge_clean(
+    repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approved, head, stops = _separate_edits_merge(repo)
+    assert stops == 0
+    (tmp_path / ".gitattributes").write_text("* -merge\n")
+    monkeypatch.chdir(tmp_path)
+
+    assert merged(repo, approved, head).clean
+
+
 def test_update_from_main_automatic_merge_beside_a_tracked_merge_rule_is_clean(repo: Repo) -> None:
     repo.write(".gitattributes", "other.py -merge\n")
     repo.base = repo.commit("merge rules")
