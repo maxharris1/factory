@@ -495,9 +495,11 @@ worker resumes its runs. A telemetry failure never fails the job
 ([follower tests](../tests/test_cloud_dev.py)).
 
 In a Claude sandbox the [collector](../lib/cloud_telemetry_collector.py) uploads the
-session's transcript, the end of each background task, and each subagent's transcript once
-the `.meta.json` beside it names the call that launched it. The batch header carries the
-session's model ([collector tests](../tests/test_cloud_telemetry.py)).
+session's transcript, and each subagent's transcript once the `.meta.json` beside it names
+the call that launched it. Of a task notification it uploads only the ids and status, and
+only when Claude recorded it as a `queued_command` attachment. One recorded as a user
+message is not uploaded, so that task keeps the status it had. The batch header carries
+the session's model ([collector tests](../tests/test_cloud_telemetry.py)).
 
 In a Cursor sandbox the [collector](../lib/cloud_telemetry_collector.py) uploads the
 session's transcript, its subagents' transcripts and Cursor's hooks. For the hooks it

@@ -930,6 +930,44 @@ def test_follower_collector_uploads_no_feedback_loop(host, sandbox, s3):
     follower.close()
 
 
+@pytest.mark.parametrize("first_end", ["queued", "typed"])
+def test_follower_collector_resumed_subagent_ends_as_it_does_locally(host, sandbox, s3, first_end):
+    fixture = Path(__file__).parent / "fixtures" / "telemetry" / "claude_subagents_stream.jsonl"
+    stream = [json.loads(line) for line in fixture.read_text().splitlines()]
+    local = telemetry.Summary("claude", telemetry.Scrubber({}))
+    for now, event in enumerate(stream):
+        local.feed(event, float(now))
+
+    def recorded(event):
+        if event["type"] != "system":
+            return event
+        queue = notification(("task-id", event["task_id"]), ("tool-use-id", event["tool_use_id"]),
+                             ("output-file", event["output_file"]), ("status", event["status"]))
+        if first_end == "typed" and event["tool_use_id"] == "toolu_a3":
+            return {"type": "user", "message": {"role": "user", "content": queue["attachment"]["prompt"]}}
+        return queue
+
+    if first_end == "typed":
+        folder = sandbox.sessions / "one" / "subagents"
+        folder.mkdir(parents=True)
+        (folder / "agent-a3.jsonl").write_text(json.dumps(said("Reviewing", "msg_sub")) + "\n")
+        (folder / "agent-a3.meta.json").write_text(json.dumps({"toolUseId": "toolu_a3"}))
+    for event in stream:
+        if event["type"] in ("assistant", "user") or event.get("subtype") == "task_notification":
+            sandbox.write(recorded(event))
+            assert sandbox.collector().pump()
+    storage = MemoryStorage()
+    storage.objects = {form["key"]: raw for form, raw in s3.posts}
+    assert host.started(storage).finish(0)
+
+    def ends(row):
+        return [(agent["description"], agent["status"]) for agent in json.loads(row["subagents"])]
+
+    assert ends(host.row()) == ends(local.row()) == [
+        ("Find the stream parser", "finished"), ("Check the CI config", "failed"), ("Review the diff", "failed"),
+        ("Summarize the run", "running")]
+
+
 @pytest.mark.parametrize(("code", "reason", "stored"), [
     (0, "finished", "finished; exit 0"), (1, "failed", "failed; exit 1"),
     (None, "cancelled", "cancelled; runner error"), (124, "timed out", "timed out; exit 124"),

@@ -1084,6 +1084,10 @@ class Collector:
 
     def _claude_events(self, record: Any, parent: str | None) -> list[dict[str, Any]]:
         if (notification := claude_task_notification(record, self.redact)) is not None:
+            # A resumed subagent's notification names the SendMessage call, not the one that launched it.
+            launches = {Path(file).stem: call_id for file, call_id in self.claude_parents.items()}
+            if launch := launches.get(f"agent-{notification['task_id']}"):
+                notification["tool_use_id"] = launch
             return [notification]
         counted = self.state.counted_calls
         event = normalize_claude_record(record, self.redact, counters_only=self.config.counters_only,
