@@ -72,7 +72,8 @@ repository, nearest parent first. Editing the child's `Split from` text cannot
 change its ancestry ([replay tests](../tests/test_dispatch_split.py)).
 With `split.max_depth` set, a ticket's split depth counts these records, and a trusted
 login's `Split from` line where an issue has none. A ticket at the limit, or in a cycle,
-files no children. Its PR stays open and waits for a decision
+files no children. Its PR stays open and waits for a decision. Before a pending split is
+parked, any part it already filed gets its lineage row, so its conflicts still hold
 ([depth tests](../tests/test_split_depth.py)).
 A child holds or closes its split parent only when a trusted login wrote the
 child issue or `split_lineage` records it. A child closed as not planned counts as

@@ -83,6 +83,7 @@ def assert_held(flow: DepthFlow, reason: str) -> None:
     assert reason in text
     [wake] = size_wakes(flow)
     assert reason in wake["detail"].splitlines()[0]
+    assert "already filed" not in text + wake["detail"]
 
 
 def legacy(parent: int, author: str = TRUSTED) -> tuple[str, str]:
@@ -242,6 +243,32 @@ def test_an_allowed_split_interrupted_between_children_still_finishes(tmp_path: 
 
     assert_split(flow)
     assert flow.actions.creates == 2
+
+
+def test_a_limit_lowered_after_the_first_child_files_no_more_and_names_it(tmp_path: Path) -> None:
+    flow = DepthFlow(tmp_path, None)
+    flow.actions.crash_after_create = True
+    with pytest.raises(SystemExit):
+        flow.split()
+    flow.actions.crash_after_create = False
+    flow.limit(0)
+    flow.actions.crash_after_post = True
+    with pytest.raises(SystemExit):
+        flow.poll()
+    flow.actions.crash_after_post = False
+
+    flow.poll()
+    flow.poll()
+
+    assert flow.actions.creates == 1
+    assert flow.state()["workflow_state"] == "waiting-max"
+    with flow.queue.connect() as connection:
+        rows = connection.execute("SELECT child_issue, parent_issue, parent_pr FROM split_lineage").fetchall()
+    assert [tuple(row) for row in rows] == [(300, ISSUE, 42)]
+    [text] = flow.limit_comments()
+    assert "Parts already filed: #300." in text
+    [wake] = size_wakes(flow)
+    assert "parts already filed: #300" in wake["detail"].splitlines()[0]
 
 
 def test_an_unreadable_ancestor_files_nothing_until_it_can_be_read(tmp_path: Path) -> None:

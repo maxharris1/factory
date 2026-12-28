@@ -949,11 +949,17 @@ def split_limit_marker(comment_id: str) -> str:
     return f"<!-- orch-split-depth plan={comment_id} -->"
 
 
-def split_limit_comment(comment_id: str, reason: str) -> str:
+def split_limit_comment(comment_id: str, reason: str, filed: tuple[int, ...] = ()) -> str:
+    already = (
+        f" Parts already filed: {', '.join(f'#{number}' for number in filed)}. "
+        "Account for them in the decision so their work is not done twice."
+        if filed
+        else ""
+    )
     return (
         f"This plan is over the size line, and Factory will not file its proposed split: {reason}. "
         "The ticket stays open and waits for a decision: build it as planned, narrow its scope, "
-        f"or file the parts by hand.\n\n{split_limit_marker(comment_id)}"
+        f"or file the parts by hand.{already}\n\n{split_limit_marker(comment_id)}"
     )
 
 

@@ -51,7 +51,7 @@ from tests.test_feeder import (
     rows,
 )
 from tests.test_feeder_template import body, go_and_brief, wakes
-from tests.test_plan_size import estimated
+from tests.test_plan_size import estimated, size_wakes
 from tests.test_split_child_risk import RiskSplitFlow
 
 HOME = "owner/app"
@@ -1688,6 +1688,39 @@ def test_lineage_partial_split_child_waits_until_its_lineage_is_recorded(tmp_pat
     assert state_of(tmp_path, child)[0] == "waiting-blocked"
     assert state_of(tmp_path, child)[1].startswith(f"waiting on #")
     assert state_of(tmp_path, forged)[0] == "fed"
+
+
+@pytest.mark.parametrize("rejected", ["depth-limit", "intake-label-gone", "contract-edited"])
+def test_lineage_partial_split_child_keeps_its_exclusion_when_the_retry_is_rejected(
+    tmp_path: Path, rejected: str
+) -> None:
+    flow = RiskSplitFlow(tmp_path, risk="high", issue_body=SPLIT_PARENT)
+    (tmp_path / "orch.db").symlink_to(flow.queue.path)
+    feeder, _, github, _ = make_feeder(tmp_path, orch=LINEAGE_ORCH, factory_text=LINEAGE_MD, box=6)
+    flow.actions.crash_after_create = True
+    with pytest.raises(SystemExit):
+        flow.plan("500", "ac=met", estimated(300, SPLIT_PLAN))
+    flow.actions.crash_after_create = False
+    github.statuses.update({ref(PARENT, SPLIT): OPEN, ref(PARENT_PR, SPLIT): OPEN_PULL})
+    child, business, unrelated = children(flow)[300], peer(900, f"#{PARENT}"), peer(901)
+    if rejected == "depth-limit":
+        flow.factory = replace(flow.factory, split_max_depth=0)
+    elif rejected == "intake-label-gone":
+        flow.intake_label = None
+    else:
+        flow.issue_body = SPLIT_PARENT + "- (req: req-audit) Audit records the check.\n"
+
+    flow.poll()
+
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert flow.actions.creates == 1
+    assert lineage_of(flow) == [(SPLIT, 300, PARENT, PARENT_PR)]
+    [wake] = size_wakes(flow)
+    assert "parts already filed: #300" in wake["detail"].splitlines()[0]
+    feed(feeder, github, business, unrelated)
+    feed(feeder, github, child, business, unrelated)
+    assert state_of(tmp_path, child) == ("waiting-blocked", "waiting on #900 (conflicts with it)")
+    assert state_of(tmp_path, business)[0] == state_of(tmp_path, unrelated)[0] == "fed"
 
 
 def test_lineage_prose_alone_establishes_nothing(tmp_path: Path) -> None:

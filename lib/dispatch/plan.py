@@ -1618,10 +1618,26 @@ class PlanCoordinator:
 
         return _split_limit_reason(parent_of, int(_split_issue_number(ticket)), limit)
 
-    def _comment_split_limit(self, ticket: TrackedTicket, comment_id: str, reason: str) -> None:
+    def _comment_split_limit(
+        self, ticket: TrackedTicket, comment_id: str, reason: str, filed: tuple[int, ...] = ()
+    ) -> None:
         self.port._review_actions(ticket).comment_once(
-            ticket, split_limit_comment(comment_id, reason), split_limit_marker(comment_id)
+            ticket, split_limit_comment(comment_id, reason, filed), split_limit_marker(comment_id)
         )
+
+    def _record_filed_parts(self, ticket: TrackedTicket, pending: _PendingSplit) -> tuple[int, ...]:
+        """Record the lineage of each part an interrupted split already filed, filing none.
+
+        The feeder holds an unrecorded part only while its split is pending."""
+        actions = self.port._review_actions(ticket)
+        filed = tuple(
+            child
+            for number in range(1, len(split_parts(pending.plan_text)) + 1)
+            for child in actions.marked_issues(ticket.repo, split_marker(pending.comment_id, number), pending.since)
+        )
+        for child in filed:
+            self._record_split_lineage(ticket, child)
+        return filed
 
     def _pending_split(self, ticket: TrackedTicket) -> _PendingSplit | None:
         key = (ticket.repo.lower(), ticket.ticket_id)
@@ -1665,6 +1681,10 @@ class PlanCoordinator:
         plan_url: str,
         capped: str | None = None,
     ) -> None:
+        filed = self._record_filed_parts(ticket, pending)
+        if capped is not None:
+            self._comment_split_limit(ticket, pending.comment_id, capped, filed)
+        already = f"parts already filed: {', '.join(f'#{child}' for child in filed)}" if filed else None
         estimate = plan_estimate(pending.plan_text)
         over_size = (
             self._plan_over_size(ticket, estimate, plan_deletions(pending.plan_text))
@@ -1716,7 +1736,7 @@ class PlanCoordinator:
                 plan_url=plan_url,
                 plan_text=pending.plan_text,
                 generation=generation,
-                over_size="; ".join(filter(None, (over_size or "auto-split rejected", capped))),
+                over_size="; ".join(filter(None, (over_size or "auto-split rejected", capped, already))),
             )
             connection.execute(
                 """
@@ -1793,8 +1813,6 @@ class PlanCoordinator:
             )
             parts = check.parts
             if not parts:
-                if check.capped is not None:
-                    self._comment_split_limit(ticket, comment_id, check.capped)
                 self._park_rejected_split(ticket, pending, plan_url, check.capped)
                 return
             labels = self._split_labels(ticket, parent_labels)
