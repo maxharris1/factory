@@ -437,6 +437,15 @@ class _StateWrite(NamedTuple):
     issue: str
 
 
+def _in_backlog(context: FactoryContext, issue: IntakeIssue) -> bool:
+    config = context.config
+    return (
+        config.mode is not None
+        and issue.tracker == "github"
+        and any(label.casefold() == config.follow_up_backlog_label.casefold() for label in issue.labels)
+    )
+
+
 def _ticket_ref(repo: str, value: str) -> Ref:
     number = value.removeprefix("#")
     return github_ref(repo, number) if number.isdigit() else Ref("linear", repo.lower(), value)
@@ -827,6 +836,15 @@ class Feeder:
                 errors += 1
                 self.log(f"feeder: cannot read intake for {project.repo}: {safe_ship_error(context)}")
                 continue
+            intake = project.intake
+            assert intake is not None
+            if context.config.mode is not None and any(
+                label and label.casefold() == context.config.follow_up_backlog_label.casefold()
+                for label in (intake.label, intake.natural_label)
+            ):
+                errors += 1
+                self.log(f"feeder: {project.repo} follow_up.backlog_label equals the intake label")
+                continue
             found.append((project, context))
         return found, errors
 
@@ -893,7 +911,11 @@ class Feeder:
         triggers: dict[int, list[IssueRecord]] = {}
         for record in closed:
             parent = split_parent(record.body)
-            if record.reason == "completed" and parent is not None and trusted_parts(parent, (record,)):
+            if (
+                record.reason in ("completed", "not_planned")
+                and parent is not None
+                and trusted_parts(parent, (record,))
+            ):
                 triggers.setdefault(parent, []).append(record)
         noted: list[int] = []
         merged_parents: set[int] = set()
@@ -1152,6 +1174,8 @@ class Feeder:
             for issue in issues:
                 if issue.repo.lower() != project.repo.lower() or not _KEY.fullmatch(issue.key):
                     continue
+                if _in_backlog(context, issue):
+                    continue
                 if not self._takes(project, issue, started) or self._let_go(issue):
                     continue
                 row = None
@@ -1259,6 +1283,8 @@ class Feeder:
             strict_label = intake.label.lower() if intake.label is not None else None
             for issue in issues:
                 if issue.repo.lower() != project.repo.lower() or not _KEY.fullmatch(issue.key):
+                    continue
+                if _in_backlog(context, issue):
                     continue
                 lower_labels = {label.lower() for label in issue.labels}
                 if issue.tracker == "github" and strict_label is not None and strict_label in lower_labels:
