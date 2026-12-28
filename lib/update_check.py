@@ -354,6 +354,14 @@ class UpdateClass:
     trivial: bool
     reason: str
     scope: UpdateScope | None = None
+    clean: bool = False
+
+
+@dataclass(frozen=True)
+class CleanMerge:
+    clean: bool
+    reason: str
+    delta_paths: frozenset[str] = frozenset()
 
 
 class _NotTrivial(Exception):
@@ -369,13 +377,23 @@ def classify(
 ) -> UpdateClass:
     """Whether new_head is a trivial update of approved_head from base_ref."""
     try:
-        return UpdateClass(
-            True, _check(clone, approved_head, new_head, base_ref, shared_paths)
-        )
+        reason, clean = _check(clone, approved_head, new_head, base_ref, shared_paths)
+        return UpdateClass(True, reason, clean=clean)
     except _NotTrivial as exc:
         return UpdateClass(False, str(exc), _scope(clone, approved_head, new_head, base_ref))
     except (OSError, subprocess.SubprocessError, ValueError, UnicodeError) as exc:
         return UpdateClass(False, f"check failed: {type(exc).__name__}")
+
+
+def clean_merge(clone: Path, approved_head: str, new_head: str, base_ref: str) -> CleanMerge:
+    """Whether new_head is git's own conflict-free merge of approved_head and
+    base_ref, and every path that differs between the two heads."""
+    result = classify(clone, approved_head, new_head, base_ref)
+    try:
+        delta = _changed_paths(clone, _resolve(clone, approved_head), _resolve(clone, new_head))
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return CleanMerge(False, f"check failed: {type(exc).__name__}")
+    return CleanMerge(result.clean, result.reason, delta)
 
 
 def _check(
@@ -384,7 +402,7 @@ def _check(
     new_head: str,
     base_ref: str,
     shared_paths: tuple[str, ...],
-) -> str:
+) -> tuple[str, bool]:
     approved = _rev(clone, f"{approved_head}^{{commit}}")
     parents = _git(clone, "rev-list", "--parents", "-n", "1", new_head).split()
     if len(parents) != 3 or parents[1] != approved:
@@ -406,13 +424,48 @@ def _check(
             clone, path, stages, new_head, path_matches(shared_paths, path)
         )
     if not conflicts:
-        return "clean merge of base"
+        clean = merged.returncode == 0 and _merges_automatically(clone, ours, theirs, tree)
+        return "clean merge of base", clean
     if both:
         return (
             f"{len(conflicts)} conflicted file(s), each hunk resolved to one side"
             " or, in a shared path, both"
+        ), False
+    return f"{len(conflicts)} conflicted file(s), each hunk resolved to one side", False
+
+
+def _merges_automatically(clone: Path, ours: str, theirs: str, tree: str) -> bool:
+    """Whether git merges theirs into ours as tree with no conflict under the
+    .gitattributes that ours tracks, the ones `git merge` reads on the PR
+    branch. User and system attributes do not apply. Git reads the rules from
+    a scratch worktree holding only those files, because --attr-source needs
+    git 2.41."""
+    with tempfile.TemporaryDirectory(prefix="orch-attributes-") as scratch:
+        worktree = Path(scratch) / "worktree"
+        worktree.mkdir()
+        env = {
+            "GIT_ATTR_NOSYSTEM": "1",
+            "GIT_INDEX_FILE": str(Path(scratch) / "index"),
+            "GIT_WORK_TREE": str(worktree),
+        }
+        inside = ("-C", str(worktree), "-c", f"core.attributesFile={os.devnull}")
+        if _run(clone, *inside, "read-tree", ours, env=env).returncode != 0:
+            return False
+        listed = _run(clone, *inside, "ls-files", "-z", env=env)
+        if listed.returncode != 0:
+            return False
+        rules = b"".join(
+            path + b"\0"
+            for path in listed.stdout.split(b"\0")
+            if path.rpartition(b"/")[2] == b".gitattributes"
         )
-    return f"{len(conflicts)} conflicted file(s), each hunk resolved to one side"
+        written = _run(clone, *inside, "checkout-index", "-z", "--stdin", stdin=rules, env=env)
+        if written.returncode != 0:
+            return False
+        merged = _run(
+            clone, *inside, "merge-tree", "--write-tree", "--no-messages", ours, theirs, env=env
+        )
+    return merged.returncode == 0 and merged.stdout.decode("ascii").strip() == tree
 
 
 def _scope(
@@ -624,13 +677,15 @@ def merge_base(clone: Path, head: str, base_ref: str) -> str:
     return result.stdout.decode().strip()
 
 
-def _run(clone: Path, *args: str, stdin: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+def _run(
+    clone: Path, *args: str, stdin: bytes | None = None, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[bytes]:
     try:
         with _private_git_dir(clone) as git_dir:
             return subprocess.run(
                 ["git", "--git-dir", str(git_dir), *args],
                 input=stdin,
-                env=_environment(),
+                env=_environment() | (env or {}),
                 capture_output=True,
                 timeout=TIMEOUT_SECONDS,
                 check=False,
