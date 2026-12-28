@@ -421,6 +421,99 @@ def test_collector_claude_normalization(sandbox, s3):
     assert not re.search("plan it|hi |Ship|Look|Run tests", json.dumps(counted))
 
 
+def queued(prompt):
+    return {"type": "attachment", "attachment": {"type": "queued_command", "prompt": prompt}}
+
+
+def notification(*tags):
+    return queued("\n".join(("<task-notification>", *(f"<{tag}>{text}</{tag}>" for tag, text in tags),
+                             "</task-notification>")))
+
+
+def test_collector_claude_subagents_and_task_notifications(sandbox, s3):
+    def asked(ident, model, *blocks):
+        return {"type": "assistant", "message": {"id": ident, "model": model, "usage": USAGE, "content": list(blocks)}}
+
+    def answered(*blocks):
+        return {"type": "user", "message": {"role": "user", "content": list(blocks)}}
+
+    def child(name, *records):
+        path = sandbox.sessions / "one" / "subagents" / f"agent-{name}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(record) + "\n" for record in records))
+        return path
+
+    def uploaded():
+        return [event.event for item in s3.batches() for event in item.events]
+
+    def launched(ident, background):
+        return tool_use(ident, "Agent", description="Look", run_in_background=background)
+
+    sandbox.write(asked("msg_0", "<synthetic>", {"type": "text", "text": "stub"}))
+    collector = sandbox.collector()
+    assert collector.pump()
+    main = [asked("msg_1", "claude-main", launched("t1", True), launched("t2", False)),
+            answered(tool_result("t1", "launched"))]
+    sandbox.write(
+        *main,
+        notification(("task-id", "a1"), ("tool-use-id", "t1"), ("output-file", "/private"), ("status", "completed"),
+                     ("summary", "private"), ("result", "private <status>failed</status>"), ("usage", "private")),
+        queued("private"),
+        queued([{"type": "text", "text": "private"}]),
+        notification(("task-id", "a1"), ("tool-use-id", "t1"), ("summary", "private <status>failed</status>")),
+        notification(("status", "failed"), ("task-id", "private")),
+    )
+    first = [asked("msg_2", "claude-sub", tool_use("s1", "Read", file_path="/w/a.py")),
+             answered(tool_result("s1", "contents"))]
+    second = [asked("msg_3", "claude-sub", {"type": "text", "text": "done"})]
+    prompt = {"type": "user", "message": {"role": "user", "content": "private"}}
+    one, two = child("a1", prompt, *first), child("a2", prompt, *second)
+    one.with_suffix(".meta.json").write_text(json.dumps({"toolUseId": "t1", "description": "private"}))
+    outside = sandbox.cwd / "outside.jsonl"
+    outside.write_text(json.dumps(said("private")) + "\n")
+    (one.parent / "agent-x.jsonl").symlink_to(outside)
+    (one.parent / "agent-x.meta.json").write_text(json.dumps({"toolUseId": "t1"}))
+    assert collector.pump()
+
+    def normalized(records, **tag):
+        return [collect.normalize_claude_record(record, str) | tag for record in records]
+
+    ended = {"type": "system", "subtype": "task_notification", "task_id": "a1", "tool_use_id": "t1",
+             "status": "completed"}
+    before = uploaded()
+    assert before[1:] == [*normalized(main), ended, *normalized(first, parent_tool_use_id="t1")]
+
+    for unusable in ("{", json.dumps({"toolUseId": "private id"}), json.dumps(["t2"])):
+        two.with_suffix(".meta.json").write_text(unusable)
+        assert collector.pump() and uploaded() == before
+    two.with_suffix(".meta.json").write_text(json.dumps({"toolUseId": "t2"}))
+    collector = sandbox.collector()
+    assert collector.pump()
+    assert uploaded() == [*before, *normalized(second, parent_tool_use_id="t2")]
+    assert collector.state.dropped == 0
+    assert not any(b"private" in raw for _, raw in s3.posts)
+    models = [item.header.model for item in s3.batches()]
+    assert models == [None] + ["claude-main"] * (len(models) - 1)
+
+    summary = telemetry.Summary("claude", telemetry.Scrubber({}))
+    for now, event in enumerate(uploaded()):
+        summary.feed(event, float(now))
+    assert {ident: agent["status"] for ident, agent in summary.live.subagents.items()} == {
+        "t1": "finished", "t2": "running"}
+    assert (summary.tokens_in, summary.tokens_out) == (4 * (5 + 7 + 11), 4 * 13)
+
+
+def test_collector_claude_final_flush_ends_with_a_subagent(sandbox, s3):
+    sandbox.write(said("main"))
+    folder = sandbox.sessions / "one" / "subagents"
+    folder.mkdir(parents=True)
+    for name in ("a1", "a2"):
+        (folder / f"agent-{name}.jsonl").write_text(json.dumps(said(name)) + "\n")
+    (folder / "agent-a1.meta.json").write_text(json.dumps({"toolUseId": "t1"}))
+    sandbox.command("stop")
+    assert [(texts([item]), item.header.final) for item in s3.batches()] == [(["main"], False), (["a1"], True)]
+
+
 def test_collector_resume_rotation_no_feedback(sandbox, s3):
     path = sandbox.write(said("one"), said("two"))
     with path.open("a") as handle:
@@ -599,6 +692,36 @@ def test_collector_redacts_tool_names(sandbox, s3):
     assert [block["name"] for block in blocks] == ["mcp__demo__[redacted]", "mcp__demo__other", "Bash"]
 
 
+@pytest.mark.parametrize("mode", ["full", "counters"])
+def test_collector_redacts_claude_ids_and_keeps_their_links(sandbox, s3, mode):
+    def record(kind, *blocks, **more):
+        return {"type": kind, "message": {"role": kind, "content": list(blocks), **more}}
+
+    launch, run = "toolu_canary_project", "toolu_run_canary_project"
+    folder = sandbox.sessions / "one" / "subagents"
+    folder.mkdir(parents=True)
+    (folder / "agent-a3.meta.json").write_text(json.dumps({"toolUseId": launch}))
+    (folder / "agent-a3.jsonl").write_text("".join(json.dumps(item) + "\n" for item in (
+        record("assistant", tool_use(run, "Bash", command="pytest -q"), id="msg_canary_project", usage=USAGE),
+        record("user", tool_result(run, "2 passed in 1s")))))
+    sandbox.write(
+        record("assistant", tool_use(launch, "Agent", description="Look", run_in_background=True), id="msg_1"),
+        *(notification(("task-id", "a3"), ("tool-use-id", ident), ("status", status))
+          for ident, status in ((launch, "completed"), ("toolu_send", "stopped"))))
+    assert sandbox.collector({"DEMO_SECRET": "canary_project", "ORCH_TELEMETRY": mode}).pump()
+
+    assert not any(b"canary" in raw for _, raw in s3.posts)
+    launched, *ended, ran, result = (event.event for item in s3.batches() for event in item.events)
+    call = "toolu_[redacted]"
+    assert launched["message"]["content"][0]["id"] == call
+    assert [(event["tool_use_id"], event["status"]) for event in ended] == [(call, "completed"), (call, "stopped")]
+    assert ran["parent_tool_use_id"] == result["parent_tool_use_id"] == call
+    assert ran["message"]["id"] == "msg_[redacted]"
+    (used,), (answer,) = ran["message"]["content"], result["message"]["content"]
+    assert used["id"] == answer["tool_use_id"] == "toolu_run_[redacted]"
+    assert answer["content"] == ("2 passed" if mode == "counters" else "2 passed in 1s")
+
+
 def test_collector_counters_mode_uploads_counts_without_tool_output(sandbox, s3):
     assert collect._TEST_COMMAND.pattern == telemetry._TEST_COMMAND.pattern
     assert collect._SUITE_SLOT.pattern == suite_slot._HELPER_RE.pattern
@@ -734,6 +857,18 @@ def test_follower_delivery_duplicates_reordering_and_gaps(host):
     assert [line for line in host.log if "6-6" in line] and [line for line in host.log if "dropped 2" in line]
 
 
+def test_follower_sets_model_from_header(host):
+    storage = MemoryStorage()
+    follower = host.started(storage)
+    for seq, (model, expected) in enumerate(((None, None), ("<synthetic>", None), ("claude-main", "claude-main"),
+                                            ("claude-other", "claude-main")), 1):
+        storage.put(seq, said(str(seq)), **({"model": model} if model else {}))
+        assert follower.poll_once() == 1
+        assert follower._session.summary.model == expected
+    assert follower.finish(0)
+    assert host.row()["events"] == 4
+
+
 def test_follower_background_poll_streams_without_a_worker_tick(host):
     storage = MemoryStorage()
     follower = host.started(storage, background=True, poll_interval=0.01)
@@ -823,6 +958,44 @@ def test_follower_collector_uploads_no_feedback_loop(host, sandbox, s3):
     assert [cycle() for _ in range(5)] == [0] * 5
     assert (len(s3.posts), host.records(), host.row()["events"]) == (uploads, records, events) == (1, records, 2)
     follower.close()
+
+
+@pytest.mark.parametrize("first_end", ["queued", "typed"])
+def test_follower_collector_resumed_subagent_ends_as_it_does_locally(host, sandbox, s3, first_end):
+    fixture = Path(__file__).parent / "fixtures" / "telemetry" / "claude_subagents_stream.jsonl"
+    stream = [json.loads(line) for line in fixture.read_text().splitlines()]
+    local = telemetry.Summary("claude", telemetry.Scrubber({}))
+    for now, event in enumerate(stream):
+        local.feed(event, float(now))
+
+    def recorded(event):
+        if event["type"] != "system":
+            return event
+        queue = notification(("task-id", event["task_id"]), ("tool-use-id", event["tool_use_id"]),
+                             ("output-file", event["output_file"]), ("status", event["status"]))
+        if first_end == "typed" and event["tool_use_id"] == "toolu_a3":
+            return {"type": "user", "message": {"role": "user", "content": queue["attachment"]["prompt"]}}
+        return queue
+
+    if first_end == "typed":
+        folder = sandbox.sessions / "one" / "subagents"
+        folder.mkdir(parents=True)
+        (folder / "agent-a3.jsonl").write_text(json.dumps(said("Reviewing", "msg_sub")) + "\n")
+        (folder / "agent-a3.meta.json").write_text(json.dumps({"toolUseId": "toolu_a3"}))
+    for event in stream:
+        if event["type"] in ("assistant", "user") or event.get("subtype") == "task_notification":
+            sandbox.write(recorded(event))
+            assert sandbox.collector().pump()
+    storage = MemoryStorage()
+    storage.objects = {form["key"]: raw for form, raw in s3.posts}
+    assert host.started(storage).finish(0)
+
+    def ends(row):
+        return [(agent["description"], agent["status"]) for agent in json.loads(row["subagents"])]
+
+    assert ends(host.row()) == ends(local.row()) == [
+        ("Find the stream parser", "finished"), ("Check the CI config", "failed"), ("Review the diff", "failed"),
+        ("Summarize the run", "running")]
 
 
 @pytest.mark.parametrize(("code", "reason", "stored"), [

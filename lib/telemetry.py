@@ -2185,10 +2185,10 @@ class LiveRun:
         agent = self.subagents.get(call_id) if call_id else None
         if agent is None:
             return
+        if task_id:  # a cloud run has no task_started, so any event may be the one that links them
+            self._tasks[task_id] = call_id
+            _drop_oldest(self._tasks, MAX_TRACKED)
         if subtype == "task_started":
-            if task_id:
-                self._tasks[task_id] = call_id
-                _drop_oldest(self._tasks, MAX_TRACKED)
             backgrounded = event.get("is_backgrounded")
             if isinstance(backgrounded, bool):
                 agent["background"] = backgrounded
