@@ -323,6 +323,7 @@ def _finalize_telemetry_on_connection(
     parent_job_id: str,
     *,
     exit_code: int | None = None,
+    reason: str | None = None,
 ) -> bool:
     has_table = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -349,7 +350,7 @@ def _finalize_telemetry_on_connection(
             at,
             elapsed,
             exit_code,
-            telemetry.exit_reason(exit_code, None),
+            telemetry.exit_reason(exit_code, reason),
             telemetry.clear_stuck_attention(existing["attention"]),
             lane_id,
             parent_job_id,
@@ -846,6 +847,15 @@ class _LocalLaneTelemetry:
             self._warn("finish-write-timeout", f"finish timed out after {TELEMETRY_FINISH_TIMEOUT:.1f}s")
             return False
         return completed[0] and session.final_written
+
+
+_LANE_EXIT: Mapping[str, tuple[int, str | None]] = {
+    "reported": (0, None),
+    "gap": (1, "failed"),
+    "timed-out": (124, "timed out"),
+    "cancelled": (143, "cancelled"),
+    "dropped": (143, "cancelled"),
+}
 
 
 @dataclass
@@ -2256,6 +2266,8 @@ class QaWorker:
                     except sqlite3.Error:
                         retained = False
                         self.log(f"qa retention: run {run_id} incomplete, database unavailable")
+                    for row in self._lanes(run_id):
+                        self._finish_follower(row, row.state, adopt=False)
                     count = self.storage(repo).delete_prefix(run_prefix(job_repo, run_id))
                     with self.queue.connect() as connection:
                         connection.execute(
@@ -2819,7 +2831,7 @@ class QaWorker:
             )
             self._progress(row, Milestone.RUNNER_ACCEPTED, accepted_at, pool_member=launched.served_by)
             self._start_telemetry(plan, row)
-            self._attach_follower(plan, row, links)
+            self._attach_follower(plan.repo, row, links)
             adopted = recovered if launched.adopted is None else launched.adopted
             if recovered and not adopted:
                 self._attribute_build(row, "launch")
@@ -4150,15 +4162,16 @@ class QaWorker:
                 self._end_stream(row)
             with self.queue.connect() as connection:
                 if finish:
-                    connection.execute(
-                        f"""
-                        UPDATE {telemetry.TABLE} SET
-                            finished_at = COALESCE((SELECT finished_at FROM qa_lanes WHERE lane_id = ?), ?),
-                            updated_at = ?
-                        WHERE job_id = ? AND parent_job_id = ? AND finished_at IS NULL
-                        """,
-                        (row.lane_id, self.queue.now(), self.queue.now(), row.lane_id, row.job_id),
-                    )
+                    if not self._progress_only():
+                        connection.execute(
+                            f"""
+                            UPDATE {telemetry.TABLE} SET
+                                finished_at = COALESCE((SELECT finished_at FROM qa_lanes WHERE lane_id = ?), ?),
+                                updated_at = ?
+                            WHERE job_id = ? AND parent_job_id = ? AND finished_at IS NULL
+                            """,
+                            (row.lane_id, self.queue.now(), self.queue.now(), row.lane_id, row.job_id),
+                        )
                     connection.execute(
                         "UPDATE qa_lanes SET activity_polls = ? WHERE lane_id = ?", (REPLAY_FINISHED, row.lane_id)
                     )
@@ -4676,6 +4689,7 @@ class QaWorker:
         if row.attempt == 2:
             self._close(row, "gap", f"dropped-twice:{reason}")
             return
+        self._finish_follower(row, "dropped")
         self._attribute_build(row, "close")
         with self.queue.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -5460,7 +5474,7 @@ class QaWorker:
         entry = self._start_telemetry(plan, row)
         if entry is not None:
             entry.poll()
-        lane = self._attach_follower(plan, row)
+        lane = self._attach_follower(plan.repo, row)
         if lane is not None:
             self._poll_follower(row, lane)
 
@@ -5479,22 +5493,22 @@ class QaWorker:
             f"qa lane {row.lane_no} of {row.run_id}: telemetry follower {stage} failed ({type(exc).__name__})"
         )
 
-    def _attach_follower(self, plan: RunPlan, row: LaneRow, links: LaneLinks | None = None) -> _CloudLane | None:
+    def _attach_follower(self, repo: str, row: LaneRow, links: LaneLinks | None = None) -> _CloudLane | None:
         lane = self._followers.get(row.lane_id)
         if lane is not None or row.lane_id in self._followed_done or not self._follows(row):
             return lane
         try:
             follower = CloudRunFollower(
-                self.storage(plan.repo),
+                self.storage(repo),
                 connect=self.queue.connect,
                 database=self.queue.path,
                 job_id=row.lane_id,
                 parent_job_id=row.job_id,
                 attempt=row.attempt,
                 bot=QA_RECIPIENT,
-                repo=plan.repo,
+                repo=repo,
                 harness=row.runner.removesuffix("-cloud"),
-                artifact_prefix=lane_prefix(plan.repo, row.run_id, row.lane_no),
+                artifact_prefix=lane_prefix(repo, row.run_id, row.lane_no),
                 log=self.log,
                 environ=self._environ(),
                 upload_links=() if links is None else _upload_links(links),
@@ -5536,16 +5550,20 @@ class QaWorker:
         lane.poll_thread = thread
         thread.join(TELEMETRY_POLL_TIMEOUT)
 
-    def _close_follower(self, row: LaneRow) -> None:
-        self._followed_done.add(row.lane_id)
+    def _finish_follower(self, row: LaneRow, state: str, *, adopt: bool = True) -> None:
+        plan = self._plans.get(row.run_id)
+        if adopt and plan is not None:
+            self._attach_follower(plan.repo, row)
         lane = self._followers.pop(row.lane_id, None)
         if lane is None:
             return
+        self._followed_done.add(row.lane_id)
         try:
-            lane.follower.close(timeout=TELEMETRY_FINISH_TIMEOUT)
+            written = lane.follower.finish(*_LANE_EXIT[state], timeout=TELEMETRY_FINISH_TIMEOUT)
+            if not written and lane.follower.has_session:
+                self._log_follower(row, "finish", RuntimeError())
         except Exception as exc:
-            if not lane.warned:
-                self._log_follower(row, "close", exc)
+            self._log_follower(row, "finish", exc)
 
     def _finalize_persisted_telemetry(
         self,
@@ -5594,25 +5612,32 @@ class QaWorker:
                 if has_table is None:
                     return
                 final_reasons = ", ".join(f"'{reason}'" for reason in FINAL_INTAKE)
+                ended = ", ".join(f"'{state}'" for state in _LANE_EXIT)
                 rows = connection.execute(
-                    f"SELECT t.job_id, t.parent_job_id, l.state FROM {telemetry.TABLE} t"
+                    f"SELECT t.job_id, t.parent_job_id, l.state, l.runner FROM {telemetry.TABLE} t"
                     " JOIN qa_lanes l ON l.lane_id = t.job_id AND l.job_id = t.parent_job_id"
-                    " WHERE t.finished_at IS NULL AND l.runner = ?"
+                    " WHERE t.finished_at IS NULL AND (l.runner = ?"
                     " AND (l.state NOT IN ('launching', 'running')"
                     f" OR l.reason IN ({final_reasons})"
-                    " OR l.reason LIKE 'timeout-stop-unconfirmed:%')",
-                    (LOCAL_DOCKER_RUNNER,),
+                    " OR l.reason LIKE 'timeout-stop-unconfirmed:%')"
+                    f" OR l.runner IN (?, ?) AND l.state IN ({ended})"
+                    " AND (l.activity_polls IS NULL OR l.activity_polls = ?))",
+                    (LOCAL_DOCKER_RUNNER, CLAUDE_CLOUD_RUNNER, CURSOR_CLOUD_RUNNER, REPLAY_FINISHED),
                 ).fetchall()
-                stale = [item for item in rows if item["job_id"] not in self._telemetry]
+                stale = [
+                    item for item in rows
+                    if item["job_id"] not in self._telemetry and item["job_id"] not in self._followers
+                ]
                 if not stale:
                     return
                 connection.execute("BEGIN IMMEDIATE")
                 for item in stale:
+                    if item["runner"] == LOCAL_DOCKER_RUNNER:
+                        exit_code, reason = (0 if item["state"] == "reported" else None), None
+                    else:
+                        exit_code, reason = _LANE_EXIT[item["state"]]
                     _finalize_telemetry_on_connection(
-                        connection,
-                        item["job_id"],
-                        item["parent_job_id"],
-                        exit_code=0 if item["state"] == "reported" else None,
+                        connection, item["job_id"], item["parent_job_id"], exit_code=exit_code, reason=reason,
                     )
                 connection.commit()
         except Exception as exc:
@@ -5623,7 +5648,6 @@ class QaWorker:
             )
 
     def _finish_telemetry(self, row: LaneRow, *, exit_code: int | None = None) -> None:
-        self._close_follower(row)
         self._telemetry_failed.discard(row.lane_id)
         deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT
         entry = self._telemetry.pop(row.lane_id, None)
@@ -5639,6 +5663,7 @@ class QaWorker:
     ) -> None:
         exit_code = 0 if state == "reported" else None
         self._finish_telemetry(row, exit_code=exit_code)
+        self._finish_follower(row, state)
         if row.launch_called_at is not None or row.agent_id is not None:
             self._attribute_build(row, "close")
         with self.queue.connect() as connection:
