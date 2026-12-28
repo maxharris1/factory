@@ -1628,12 +1628,13 @@ class QaCoordinator:
             rows = connection.execute(
                 """
                 SELECT qa_runs.run_id, qa_runs.head, qa_runs.state, jobs.id AS job_id,
-                       jobs.state AS job_state
+                       jobs.state AS job_state,
+                       jobs.state = 'done' AND jobs.finished_at <= ? AS report_overdue
                 FROM qa_runs JOIN jobs ON jobs.id = qa_runs.job_id
                 WHERE qa_runs.repo = ? AND qa_runs.ticket_id = ?
                   AND qa_runs.state IN ('queued', 'running')
                 """,
-                key,
+                (now - ticket.factory.qa.timeout_minutes * 60, *key),
             ).fetchall()
             for row in rows:
                 state, reason = _followed(row, ticket.current_head)
@@ -1748,22 +1749,16 @@ class QaCoordinator:
             return _status(connection, ticket.repo.lower(), ticket.ticket_id, head)
 
     def awaits_report(self, connection: sqlite3.Connection, ticket: TrackedTicket) -> bool:
-        """An open run at the current head, until qa.timeout_minutes after its job finished."""
-        qa = ticket.factory.qa
-        if qa is None:
+        """An open run at the current head. `follow` settles one whose report never lands."""
+        if ticket.factory.qa is None:
             return False
         return (
             connection.execute(
                 """
-                SELECT 1 FROM qa_runs LEFT JOIN jobs ON jobs.id = qa_runs.job_id
-                WHERE qa_runs.repo = ? AND qa_runs.ticket_id = ? AND qa_runs.head = ?
-                  AND qa_runs.state IN ('queued', 'running')
-                  AND COALESCE(jobs.finished_at, qa_runs.started_at) > ?
+                SELECT 1 FROM qa_runs
+                WHERE repo = ? AND ticket_id = ? AND head = ? AND state IN ('queued', 'running')
                 """,
-                (
-                    ticket.repo.lower(), ticket.ticket_id, ticket.current_head,
-                    self.queue.now() - qa.timeout_minutes * 60,
-                ),
+                (ticket.repo.lower(), ticket.ticket_id, ticket.current_head),
             ).fetchone()
             is not None
         )
@@ -2801,6 +2796,8 @@ def _followed(row: sqlite3.Row, current_head: str | None) -> tuple[str, str | No
         return "cancelled", "job-cancelled"
     if row["job_state"] in ("running", "queued"):
         return row["job_state"], None
+    if row["report_overdue"]:
+        return "cancelled", "job-failed"
     return row["state"], None
 
 

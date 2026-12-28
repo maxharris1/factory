@@ -951,8 +951,9 @@ Polling alone does not recover it.
    [`classify_unregistered`](../lib/dispatch/core.py)).
 2. Check that no build, fix, review or QA job is queued, running or waiting for
    its retry, and that no finished QA job's report is still unread. The alert
-   clears by itself while one is. A report that never lands holds it for
-   `qa.timeout_minutes` after its job finished.
+   clears by itself while one is. If a report never lands, polling closes its run as
+   `job-failed` `qa.timeout_minutes` after the job finished, and the alert returns.
+   The next `APPROVE` then retries QA, or parks it once the retries are used up.
 3. As a login in `approver_logins`, post a new comment that says only `/go`.
 
 [The recovery](../lib/dispatch/comments.py) applies the alert's own rule again,

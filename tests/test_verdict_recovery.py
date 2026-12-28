@@ -10,6 +10,7 @@ import pytest
 from lib import handoff_check
 from lib.dashboard import collect_snapshot
 from lib.dispatch.core import UnregisteredCause, classify_unregistered
+from lib.dispatch.qa import EnvFailed, Running
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatcher import Dispatcher
 from lib.orch_yml import Approvals
@@ -974,20 +975,48 @@ def test_a_qa_run_that_opens_past_the_gate_stops_the_recovery(
     assert _review_count(run) == 1
 
 
-def test_a_qa_report_that_never_lands_does_not_strand_the_review_for_good(tmp_path: Path) -> None:
+def test_recovery_reads_a_waiting_report_first_however_late_the_poll(tmp_path: Path) -> None:
+    run, qa = _strand_with_qa_running(tmp_path)
+    run.post("go-early", "/go")
+    run.post("q1", qa_report(QA_HEAD, "PASS"))
+    run.queue.finish(qa.id, owner="qa", handoff_comment_id="q1")
+    run.now[0] += blocking().timeout_minutes * 60 + 1
+    run.poll()
+
+    assert [_outcome(run, name) for name in ("go-early", "q1")] == ["slash-go-no-target", "qa-reported"]
+    assert (_review_count(run), _alert_count(run)) == (1, 1)
+
+
+def test_a_qa_report_that_never_lands_settles_the_run_and_the_approval(tmp_path: Path) -> None:
     run, qa = _strand_with_qa_running(tmp_path)
     timeout = blocking().timeout_minutes * 60
     run.now[0] += 2 * timeout
     run.queue.finish(qa.id, owner="qa", handoff_comment_id="q1")
+    run.now[0] += timeout - 1
     run.poll()
     assert _alert_count(run) == 0
+    assert run.dispatcher.qa.status(run.thread.snapshot(), QA_HEAD) == Running()
 
-    run.now[0] += timeout
+    run.now[0] += 1
+    run.post("go-early", "/go")
     run.poll()
+    assert _outcome(run, "go-early") == "slash-go-no-target"
+    assert run.dispatcher.qa.status(run.thread.snapshot(), QA_HEAD) == EnvFailed(1)
     assert _alert_count(run) == 1
+
     run.post("go-recover", "/go")
     run.poll()
     assert _outcome(run, "go-recover") == RECOVERED
+    run.finish("codex", "r-new")
+    run.post("r-new", qa_verdict(QA_HEAD, "APPROVE"))
+    run.poll(3)
+    assert _qa_heads(run) == [QA_HEAD, QA_HEAD]
+    run.finish("qa", "q2")
+    run.post("q2", qa_report(QA_HEAD, "PASS"))
+    run.poll(3)
+    approve_evidence_check(run)
+    run.poll()
+    assert run.actions.handoffs == [QA_HEAD]
 
 
 def test_a_crash_before_qa_is_queued_replays_the_same_go(
