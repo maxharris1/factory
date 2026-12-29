@@ -182,6 +182,27 @@ def test_ac2_calls_verify_review_target(policy, tracker, reason):
 
 
 TIED_BLOCK = replace(BLOCK, reviewer="REVIEWER", submitted_at=APPROVAL.submitted_at)
+
+
+@pytest.mark.parametrize("submitted_at", [989.0, 990.0])
+def test_ac2_approval_through_read_time_clears_changes(submitted_at):
+    approval = replace(APPROVAL, submitted_at=submitted_at)
+    assert evaluate_verified_dependency(POLICY, evidence(TIED_BLOCK, approval), now=NOW).satisfied
+
+
+@pytest.mark.parametrize("submitted_at", [991.0, 1001.0])
+@pytest.mark.parametrize("prior,decision", [
+    ((), APPROVAL),
+    ((TIED_BLOCK,), APPROVAL),
+    ((APPROVAL, BLOCK), DISMISSAL),
+])
+def test_ac2_rejects_decision_after_read_time(prior, decision, submitted_at):
+    snapshot = evidence(*prior, replace(decision, submitted_at=submitted_at))
+    result = evaluate_verified_dependency(POLICY, snapshot, now=NOW)
+    assert not result.satisfied and result.reason_code == "stale-read"
+    assert result.private_reason
+
+
 REVIEW_REJECTIONS = [
     ("self-review", evidence(replace(APPROVAL, reviewer="author"))),
     ("self-review", evidence(replace(APPROVAL, reviewer="Author"))),

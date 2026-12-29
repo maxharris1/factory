@@ -219,6 +219,7 @@ def evaluate_verified_dependency(
         return _reject(policy, "provider-unavailable", "Missing review snapshot")
     if problem := _read_problem(snapshot.read, now, policy.max_read_age_seconds, "review", updated_at=pr.updated_at):
         return _reject(policy, *problem)
+    assert snapshot.read.read_at is not None
 
     families = {family.strip().casefold() for family in pr.writer_families}
     contributors = {login.strip().casefold() for login in (*pr.writers, pr.author or "")}
@@ -230,6 +231,8 @@ def evaluate_verified_dependency(
         login = review.reviewer.strip().casefold()
         if not login or review.submitted_at is None or not isfinite(review.submitted_at):
             return _reject(policy, "incomplete-read", "Missing reviewer or invalid submission time")
+        if review.submitted_at > snapshot.read.read_at:
+            return _reject(policy, "stale-read", "Review was submitted after the snapshot was read")
         if review.state in _REVIEW_TIE_PRIORITY:
             key = (review.submitted_at, _REVIEW_TIE_PRIORITY[review.state])
             if login not in latest or key > latest[login]:
