@@ -125,10 +125,26 @@ def test_isolated_images_are_pinned_and_scoped(tmp_path, monkeypatch):
         "edge-runtime", "gotrue", "kong", "mailpit", "postgres", "postgrest", "realtime", "storage-api",
     }
     docker = tmp_path / "docker"
-    docker.write_text('#!/bin/sh\nif [ "$1" = info ]; then echo rootless; exit; fi\n'
-                      'echo "$@" >> "$HOME/calls"\n'
-                      'if [ "$1" = run ] && [ -f "$HOME/probe" ]; then echo "OCI runtime PRIVATE" >&2; exit 1; fi\n'
-                      'if [ -f "$HOME/fail" ]; then echo "rate limit PRIVATE" >&2; exit 1; fi\n')
+    docker.write_text("""#!/bin/sh
+if [ "$1" = info ]; then echo rootless; exit; fi
+echo "$@" >> "$HOME/calls"
+case "$1:$FAULT" in
+  pull:pull) echo "rate limit PRIVATE" >&2; exit 1 ;;
+  image:tag) echo "PRIVATE" >&2; exit 1 ;;
+  create:create) echo "OCI runtime PRIVATE" >&2; exit 125 ;;
+  start:start) echo "PRIVATE" >&2; exit 1 ;;
+  inspect:start) echo "PRIVATE cgroup" ;;
+  wait:wait) echo "PRIVATE" >&2; exit 124 ;;
+  wait:invalid) echo "PRIVATE" ;;
+  wait:range) echo 300 ;;
+  wait:exit) echo 127 ;;
+  logs:exit) echo "PRIVATE exec /bin/true" ;;
+  wait:*) echo "PRIVATE warning" >&2; echo 0 ;;
+  rm:cleanup) echo "PRIVATE" >&2; exit 1 ;;
+  rm:create) echo "no such container PRIVATE" >&2; exit 1 ;;
+  *) echo PRIVATE ;;
+esac
+""")
     docker.chmod(0o700)
     runtime = tmp_path / "runtime"
     runtime.mkdir()
@@ -140,24 +156,53 @@ def test_isolated_images_are_pinned_and_scoped(tmp_path, monkeypatch):
         monkeypatch.chdir(runtime)
         sock.bind(daemon.name)
         cmd = ["bash", PILOT / "prepare-images.sh"]
-        subprocess.run(cmd, env=env, check=True)
+        result = subprocess.run(cmd, env=env, check=True, capture_output=True, text=True)
+        assert "PRIVATE" not in result.stdout + result.stderr
+        assert result.stdout.splitlines()[-6:] == [
+            "probe_create_rc=0", "probe_start_rc=0", "probe_wait_rc=0",
+            "probe_exit=0", "probe_cleanup=removed", "container_probe=passed",
+        ]
         expected = []
         for tag, digest in rows:
             assert re.fullmatch(r"sha256:[a-f0-9]{64}", digest)
             source = f"ghcr.io/supabase/{tag.split(':')[0]}@{digest}"
             expected += [f"pull --platform linux/amd64 {source}", f"image tag {source} ghcr.io/supabase/{tag}"]
         postgres = next(digest for tag, digest in rows if tag.startswith("postgres:"))
-        expected.append("run --rm --pull=never --network=none --read-only --cap-drop ALL "
-                        f"--entrypoint /bin/true ghcr.io/supabase/postgres@{postgres}")
-        assert (tmp_path / "calls").read_text().splitlines() == expected
-        (tmp_path / "probe").touch()
-        failed = subprocess.run(cmd, env=env, capture_output=True, text=True)
-        assert failed.returncode and "container_probe=failed" in failed.stdout and "stack=runtime" in failed.stdout
-        assert "PRIVATE" not in failed.stdout + failed.stderr
-        (tmp_path / "fail").touch()
-        failed = subprocess.run(cmd, env=env, capture_output=True, text=True)
-        assert failed.returncode and "stack=rate-limit" in failed.stdout
-        assert "PRIVATE" not in failed.stdout + failed.stderr
+        calls = tmp_path / "calls"
+        actual = calls.read_text().splitlines()
+        name = actual[len(expected)].split()[2]
+        assert re.fullmatch("crm-probe-[0-9a-f-]{36}", name)
+        expected += [
+            f"create --name {name} --pull=never --network=none --read-only --cap-drop ALL "
+            f"--entrypoint /bin/true ghcr.io/supabase/postgres@{postgres}",
+            f"start {name}", f"wait {name}", f"rm -fv {name}",
+        ]
+        assert actual == expected
+        for fault, markers in [
+            ("pull", ["stack=rate-limit"]), ("tag", ["image_tag=failed"]),
+            ("create", ["probe_create_rc=125", "stack=runtime", "probe_cleanup=absent"]),
+            ("start", ["probe_start_rc=1", "probe_error=cgroup-or-session"]),
+            ("wait", ["probe_wait_rc=124"]),
+            ("exit", ["probe_wait_rc=0", "probe_exit=127", "probe_error=entrypoint"]),
+            ("invalid", ["probe_exit=unconfirmed"]),
+            ("range", ["probe_exit=unconfirmed"]),
+            ("cleanup", ["probe_exit=0", "probe_cleanup=failed"]),
+        ]:
+            calls.write_text("")
+            r = subprocess.run(cmd, env={**env, "FAULT": fault}, capture_output=True, text=True)
+            assert r.returncode and all(x in r.stdout.splitlines() for x in markers)
+            assert "PRIVATE" not in r.stdout + r.stderr and "container_probe=passed" not in r.stdout
+            actions = [line.split()[0] for line in calls.read_text().splitlines()]
+            if fault in {"pull", "tag"}:
+                assert actions == (["pull"] if fault == "pull" else ["pull", "image"])
+                continue
+            assert "container_probe=failed" in r.stdout and actions.count("rm") == 1
+            assert actions.count("create") == 1
+            assert actions.count("start") == int(fault != "create")
+            assert actions.count("wait") == int(fault not in {"create", "start"})
+            if fault not in {"create", "cleanup"}:
+                assert "probe_cleanup=removed" in r.stdout
+
 
 
 def test_boot_report_limits_output_to_known_service_milestones(tmp_path, monkeypatch):
