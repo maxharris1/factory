@@ -156,7 +156,9 @@ default from the new data root only. It never changes the home ACL.
 It stops with `data_root=failed` if the directory already exists, the ACL
 tools are missing or the access ACL changes. It also stops if Docker reports
 a different root. The fixed labels `home_default_acl` and `storage_driver`
-record conditions on the VM without names or IDs. See the
+record conditions on the VM without names or IDs. A failed query stops the
+run and prints `failed` for that label, never a guessed value. The pilot
+discards its own stderr because tool errors can name paths. See the
 [kernel check](../tests/test_crm_pilot.py).
 
 The [pilot](../scripts/crm_pilot/prove.sh) pins a public CRM revision

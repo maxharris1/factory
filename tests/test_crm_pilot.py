@@ -1,6 +1,9 @@
 """The one-shot CRM trial cannot run on PRs or accept a caller-supplied checkout."""
+import os
 from pathlib import Path
 import re
+import shutil
+import struct
 import subprocess
 import sys
 
@@ -294,11 +297,15 @@ def test_daemon_requires_user_bus_and_delegation_before_pulls(tmp_path, monkeypa
     script = (PILOT / "prove.sh").read_text()
     assert '[[ ! -r /var/run/docker.sock && ! -w /var/run/docker.sock ]]' in script
     assert 'session=/run/user/$(id -u)' in script
-    launch = script[script.index('export DOCKER_HOST='):script.index('empty_daemon()')]
+    # Run the script from its first line, without the account checks only the hosted VM can pass.
+    launch = (script[:script.index('[[ $(id -un)')]
+              + script[script.index('export DOCKER_HOST='):script.index('export SUPABASE_INTERNAL_IMAGE_REGISTRY')])
     launch = launch.replace('session=/run/user/$(id -u)', 'session=$HOME')
     stub = """#!/bin/bash
 set -eu
 cmd=${0##*/}
+echo "PRIVATE $cmd $HOME" >&2
+if [[ -n $fault && "$cmd $* " == *"$fault"* ]]; then exit 1; fi
 if [[ $cmd == docker ]]; then
   [[ $XDG_RUNTIME_DIR == "$HOME/runtime" && -z ${DBUS_SESSION_BUS_ADDRESS:-} ]]
   case "$*" in
@@ -333,15 +340,23 @@ esac
     env = {"HOME": str(tmp_path), "PATH": f"{tmp_path}:/usr/bin:/bin", "XDG_RUNTIME_DIR": str(tmp_path / "runtime"),
            "driver": "systemd 2", "delegate": "yes", "bus_rc": "0", "stop_rc": "0", "acl_rc": "0",
            "home_acl": "user:PRIVATE:---", "kept_acl": "", "access_drift": "", "storage": "overlay2",
-           "root_dir": str(tmp_path / "docker-data")}
+           "root_dir": str(tmp_path / "docker-data"), "fault": ""}
     data_root = tmp_path / "docker-data"
     before_daemon = {"bus_rc", "acl_rc", "kept_acl", "access_drift", "existing"}
+    # Each failed query must stop the run at its last fixed label, never a guessed one.
+    late_faults = {
+        f"getfacl -cpd {tmp_path} ": "home_default_acl=failed", "is-active": "daemon_error=startup",
+        "SecurityOptions": "delegation=enabled", "CgroupDriver": "delegation=enabled",
+        "DockerRootDir": "cgroup_driver=systemd-v2", "{{.Driver}}": "storage_driver=failed",
+        "docker ps": "storage_driver=overlay2", "docker volume ls": "storage_driver=overlay2",
+    }
     with socket.socket(socket.AF_UNIX) as bus, socket.socket(socket.AF_UNIX) as daemon:
         bus.bind("bus")
         daemon.bind("runtime/docker.sock")
         for override in ({}, {"bus_rc": "1"}, {"delegate": "no"}, {"driver": "none 2"}, {"stop_rc": "1"},
                          {"acl_rc": "127"}, {"kept_acl": "user:PRIVATE:---"}, {"access_drift": "user:PRIVATE:rwx"},
-                         {"existing": "directory"}, {"existing": "symlink"}, {"root_dir": "/PRIVATE"}):
+                         {"existing": "directory"}, {"existing": "symlink"}, {"root_dir": "/PRIVATE"},
+                         {"fault": f"getfacl -cpd {tmp_path}/docker-data"}, *({"fault": fault} for fault in late_faults)):
             (tmp_path / "calls").write_text("")
             (tmp_path / "stripped").unlink(missing_ok=True)
             if data_root.is_symlink():
@@ -354,12 +369,18 @@ esac
                 data_root.symlink_to(tmp_path / "runtime")
             result = subprocess.run(["bash", "-eu"], input=launch, env=env | override,
                                     capture_output=True, text=True)
-            assert bool(result.returncode) == bool(override), result.stderr
-            assert "PRIVATE" not in result.stdout + result.stderr
+            assert bool(result.returncode) == bool(override), result.stdout
+            assert result.stderr == "" and "PRIVATE" not in result.stdout and str(tmp_path) not in result.stdout
             calls = (tmp_path / "calls").read_text()
-            if before_daemon & override.keys():
+            labels = [line for line in result.stdout.splitlines() if line != "daemon_cleanup=stopped"]
+            fault = override.get("fault", "")
+            if before_daemon & override.keys() or fault.endswith("docker-data"):
                 assert "systemd-run" not in calls and "data_root=private" not in result.stdout
-                assert "bus_rc" in override or (result.stdout.splitlines()[-1], result.stderr) == ("data_root=failed", "")
+                assert "bus_rc" in override or labels[-1] == "data_root=failed"
+                continue
+            if fault:
+                assert labels[-1] == late_faults[fault]
+                assert calls.endswith("systemctl --user stop crmproof-docker.service\n") == ("systemd-run" in calls)
                 continue
             assert "data_root=private\nhome_default_acl=present\n" in result.stdout
             assert ("storage_driver=overlay2" in result.stdout) == (not {"delegate", "driver", "root_dir"} & override.keys())
@@ -375,19 +396,27 @@ esac
 def test_inherited_default_acl_breaks_volume_copy_in_user_namespace(tmp_path):
     home, volume = tmp_path / "home", tmp_path / "volume"
     home.mkdir()
-    subprocess.run(["setfacl", "-d", "-m", "u:12345:---,g:12345:---", home], check=True)
+    # Name the caller's own IDs: a worker's namespace may map no others. The child below maps none.
+    # Write the kernel's ACL format (version 2, then tag, permissions and ID) so no ACL tools are needed.
+    name, any_id = "system.posix_acl_default", 0xFFFFFFFF
+    entries = [(0x01, 7, any_id), (0x02, 0, os.getuid()), (0x04, 0, any_id), (0x08, 0, os.getgid()),
+               (0x10, 0, any_id), (0x20, 0, any_id)]
+    os.setxattr(home, name, struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries))
     # Docker copies the image data directory's xattrs onto the new volume from inside its namespace.
-    copy = ("import os,sys; name='system.posix_acl_default'; source,target=sys.argv[1:]\n"
+    copy = ("import os,sys; name,source,target=sys.argv[1:]\n"
             "if name in os.listxattr(source): os.setxattr(target, name, os.getxattr(source, name))")
     for root, strip in (("inherited", False), ("private", True)):
         data = home / root
         data.mkdir(mode=0o700)
-        if strip:
+        assert name in os.listxattr(data)
+        if strip and shutil.which("setfacl"):
             subprocess.run(["setfacl", "-k", data], check=True)
+        elif strip:
+            os.removexattr(data, name)
         image = data / "image"
         image.mkdir()
         volume.mkdir(exist_ok=True)
-        result = subprocess.run(["unshare", "--user", sys.executable, "-c", copy, image, volume],
+        result = subprocess.run(["unshare", "--user", sys.executable, "-c", copy, name, image, volume],
                                 capture_output=True, text=True)
         assert (result.returncode == 0) == strip, result.stderr
         assert ("[Errno 22] Invalid argument" in result.stderr) == (not strip), result.stderr

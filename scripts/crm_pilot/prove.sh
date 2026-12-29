@@ -2,6 +2,9 @@
 # Run only on an ephemeral Linux runner under its dedicated verification user.
 set -euo pipefail
 umask 077
+# The job log is public. Tool errors can name paths and IDs, so only the fixed
+# labels on stdout leave this script.
+exec 2>/dev/null
 root=$(cd "$(dirname "$0")" && pwd -P)
 revision=1f8d1123b274f7308ea60a976a5cf40dffcbbb58
 [[ $(id -un) == crmproof && $HOME == /home/crmproof && $PWD == "$HOME" ]]
@@ -35,12 +38,15 @@ private_data_root() {
     [[ -z $default && $(getfacl -cpa "$data_root") == "$access" ]] &&
     [[ -O $data_root && $(stat -c %a "$data_root") == 700 ]]
 }
-if ! private_data_root 2>/dev/null; then
+if ! private_data_root; then
   echo data_root=failed
   exit 1
 fi
 echo data_root=private
-home_acl=$(getfacl -cpd "$HOME")
+if ! home_acl=$(getfacl -cpd "$HOME"); then
+  echo home_default_acl=failed
+  exit 1
+fi
 if [[ -n $home_acl ]]; then echo home_default_acl=present; else echo home_default_acl=absent; fi
 stop_daemon() {
   local rc=$?
@@ -82,7 +88,11 @@ docker info --format '{{json .SecurityOptions}}' | grep -q rootless
 [[ $(docker info --format '{{.CgroupDriver}} {{.CgroupVersion}}') == 'systemd 2' ]]
 echo cgroup_driver=systemd-v2
 [[ $(docker info --format '{{.DockerRootDir}}') == "$data_root" ]]
-case $(docker info --format '{{.Driver}}') in
+if ! driver=$(docker info --format '{{.Driver}}'); then
+  echo storage_driver=failed
+  exit 1
+fi
+case $driver in
   overlay2) echo storage_driver=overlay2 ;;
   fuse-overlayfs) echo storage_driver=fuse-overlayfs ;;
   vfs) echo storage_driver=vfs ;;
