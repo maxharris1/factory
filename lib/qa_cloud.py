@@ -169,8 +169,10 @@ _RECEIPT_CAPABILITIES = frozenset({caps.APP_SERVICES, caps.FIXTURES, caps.DATAST
 _LOCAL_DOCKER_TELEMETRY_COMMAND = ("claude", "-p", "--output-format", "stream-json", "--verbose")
 TELEMETRY_FINISH_TIMEOUT = 0.5
 TELEMETRY_POLL_TIMEOUT = 0.2
-# The last read and the reader's stop each get TELEMETRY_FINISH_TIMEOUT; the rest is for the final write.
-FOLLOWER_FINISH_LIMIT = 2 * TELEMETRY_FINISH_TIMEOUT + TELEMETRY_POLL_TIMEOUT
+TELEMETRY_POLL_INTERVAL = 1
+# The wait for a read in progress, the last read and the reader's stop each get TELEMETRY_FINISH_TIMEOUT;
+# the rest is for the final write.
+FOLLOWER_FINISH_LIMIT = 3 * TELEMETRY_FINISH_TIMEOUT + TELEMETRY_POLL_TIMEOUT
 TELEMETRY_DB_TIMEOUT = 0.15
 _TELEMETRY_DB_MARGIN = 0.05
 _TELEMETRY_JOIN_MARGIN = 0.02
@@ -875,7 +877,9 @@ def _correct_exit_on_connection(connection: sqlite3.Connection, lane_id: str, pa
 
 @dataclass
 class _CloudLane:
+    row: LaneRow
     follower: CloudRunFollower
+    poll_lock: threading.Lock = field(default_factory=threading.Lock)
     poll_thread: threading.Thread | None = None
     warned: bool = False
 
@@ -1904,6 +1908,7 @@ class QaWorker:
     _telemetry: dict[str, _LocalLaneTelemetry] = field(default_factory=dict, repr=False)
     _telemetry_failed: set[str] = field(default_factory=set)
     _followers: dict[str, _CloudLane] = field(default_factory=dict, init=False, repr=False)
+    _followers_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _followed_done: set[str] = field(default_factory=set, init=False, repr=False)
     _low_disk: set[str] = field(default_factory=set)
     _skips_logged: set[tuple[str, str]] = field(default_factory=set)
@@ -4236,15 +4241,21 @@ class QaWorker:
         finally:
             lock.release()
 
+    def _cloud_lane(self, row: LaneRow) -> _CloudLane | None:
+        with self._followers_lock:
+            return self._followers.get(row.lane_id)
+
     def _live_follower(self, row: LaneRow) -> CloudRunFollower | None:
-        lane = self._followers.get(row.lane_id)
+        lane = self._cloud_lane(row)
         return lane.follower if lane is not None and lane.follower.has_session else None
 
     def _replay_lock(self, row: LaneRow) -> threading.Lock:
         return self._replay_locks.setdefault(row.lane_id, threading.Lock())
 
     def _hand_over(self, row: LaneRow) -> None:
-        """A `LaneStream` row counts replay records in `events`; the follower's session counts transcript events."""
+        """A `LaneStream` row counts replay records in `events`; the follower's session counts transcript events.
+
+        A row that is already final keeps its count: no later write would restore it."""
         with self._stream_lock:
             stream = self._streams.get(row.lane_id)
             if stream is not None:
@@ -4254,11 +4265,12 @@ class QaWorker:
         with self.queue.connect() as connection:
             telemetry.ensure_table(connection)
             connection.execute(
-                f"UPDATE {telemetry.TABLE} SET harness = ?, events = 0"
+                f"UPDATE {telemetry.TABLE} SET harness = ?,"
+                " events = CASE WHEN finished_at IS NULL THEN 0 ELSE events END"
                 " WHERE job_id = ? AND parent_job_id = ? AND harness = ?",
                 (_cloud_harness(row), row.lane_id, row.job_id, row.runner),
             )
-        lane = self._followers.get(row.lane_id)
+        lane = self._cloud_lane(row)
         if lane is not None:
             lane.follower.flush()
 
@@ -5593,7 +5605,14 @@ class QaWorker:
             entry.poll()
         lane = self._attach_follower(plan.repo, row)
         if lane is not None:
-            self._poll_follower(row, lane)
+            self._poll_follower(lane)
+
+    def poll_followers(self) -> None:
+        """Read the new telemetry batches of every followed cloud lane; safe beside a running `tick`."""
+        with self._followers_lock:
+            lanes = list(self._followers.values())
+        for lane in lanes:
+            self._poll_follower(lane)
 
     def _follows(self, row: LaneRow) -> bool:
         return (
@@ -5609,7 +5628,7 @@ class QaWorker:
         )
 
     def _attach_follower(self, repo: str, row: LaneRow, links: LaneLinks | None = None) -> _CloudLane | None:
-        lane = self._followers.get(row.lane_id)
+        lane = self._cloud_lane(row)
         if lane is not None or row.lane_id in self._followed_done or not self._follows(row):
             return lane
         try:
@@ -5636,14 +5655,18 @@ class QaWorker:
             for pack in () if links is None else links.packs:
                 follower.learn_url(pack.url)
             if follower.start():
-                lane = self._followers[row.lane_id] = _CloudLane(follower)
+                lane = _CloudLane(row, follower)
+                with self._followers_lock:
+                    self._followers[row.lane_id] = lane
         except Exception as exc:
             self._log_follower(row, "start", exc)
         if lane is None:
             self._followed_done.add(row.lane_id)
         return lane
 
-    def _poll_follower(self, row: LaneRow, lane: _CloudLane) -> None:
+    def _poll_follower(self, lane: _CloudLane) -> None:
+        row, deadline = lane.row, time.monotonic() + TELEMETRY_POLL_TIMEOUT
+
         def warn(exc: Exception) -> None:
             if not lane.warned:
                 lane.warned = True
@@ -5661,22 +5684,26 @@ class QaWorker:
                 if lock is not None:
                     lock.release()
 
-        if lane.poll_thread is not None and lane.poll_thread.is_alive():
-            warn(TimeoutError())
+        if not lane.poll_lock.acquire(timeout=TELEMETRY_POLL_TIMEOUT):
             return
-        thread = threading.Thread(target=poll, name=f"qa-follower-{row.lane_id[:12]}", daemon=True)
         try:
+            if lane.poll_thread is not None and lane.poll_thread.is_alive():
+                warn(TimeoutError())
+                return
+            thread = threading.Thread(target=poll, name=f"qa-follower-{row.lane_id[:12]}", daemon=True)
             thread.start()
+            lane.poll_thread = thread
+            thread.join(max(0.0, deadline - time.monotonic()))
         except Exception as exc:
             warn(exc)
-            return
-        lane.poll_thread = thread
-        thread.join(TELEMETRY_POLL_TIMEOUT)
+        finally:
+            lane.poll_lock.release()
 
     def _finish_follower(self, row: LaneRow, state: str, *, adopt: bool = True) -> None:
-        if adopt and row.lane_id not in self._followers:
+        if adopt and self._cloud_lane(row) is None:
             self._adopt_closing(row)
-        lane = self._followers.pop(row.lane_id, None)
+        with self._followers_lock:
+            lane = self._followers.pop(row.lane_id, None)
         if lane is None:
             return
         self._followed_done.add(row.lane_id)
@@ -5685,7 +5712,7 @@ class QaWorker:
         def finish() -> None:
             lock = None if lane.follower.has_session else self._replay_lock(row)
             try:
-                if lock is not None and not lock.acquire(timeout=TELEMETRY_POLL_TIMEOUT):
+                if lock is not None and not lock.acquire(timeout=TELEMETRY_FINISH_TIMEOUT):
                     lock = None
                     if not lane.follower.has_session:
                         lane.follower.close(timeout=TELEMETRY_FINISH_TIMEOUT)
@@ -5795,9 +5822,11 @@ class QaWorker:
                     " AND (l.activity_polls IS NULL OR l.activity_polls = ?))",
                     (LOCAL_DOCKER_RUNNER, CLAUDE_CLOUD_RUNNER, CURSOR_CLOUD_RUNNER, REPLAY_FINISHED),
                 ).fetchall()
+                with self._followers_lock:
+                    followed = set(self._followers)
                 stale = [
                     item for item in rows
-                    if item["job_id"] not in self._telemetry and item["job_id"] not in self._followers
+                    if item["job_id"] not in self._telemetry and item["job_id"] not in followed
                 ]
                 if not stale:
                     return

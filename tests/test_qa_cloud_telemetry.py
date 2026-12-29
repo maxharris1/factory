@@ -1,6 +1,7 @@
 import contextlib
 import json
 import shutil
+import signal
 import socket
 import sqlite3
 import tempfile
@@ -14,10 +15,14 @@ import pytest
 from lib import cloud_telemetry as cloud
 from lib import qa_cloud, telemetry
 from lib.browser_stream import FrameStore
-from lib.qa_storage import UploadLink
+from lib.commands import qa as qa_command
+from lib.qa_lane_progress import Milestone
+from lib.qa_storage import UploadLink, lane_prefix
 from tests import test_cloud_telemetry as parity
 from tests import test_qa_cloud as qa
 from tests.test_cloud_telemetry import s3 as s3
+from tests.test_qa_cloud import replay_root as replay_root
+from tests.test_qa_cloud_checkpoints import note, png
 from tests.test_qa_grok_cli_worker import (
     cloud_worker as cloud_worker, fake_cli as fake_cli, git_fixture as git_fixture, ready as ready,
     signed_cursor_lab as signed_cursor_lab, work_root as work_root,
@@ -611,17 +616,21 @@ def launch_cloud_lane(request, tmp_path, runner, personal_cli, environ):
     return lab, launched.brief
 
 
-def collect(s3, tmp_path, config, transcript, hooks):
+def cloud_box(s3, tmp_path, config):
+    tmp_path.mkdir()
     box = (parity.CursorSandbox if config["harness"] == "cursor" else parity.Sandbox)(tmp_path, s3)
     s3.job_id, s3.attempt, s3.prefix = config["job_id"], config["attempt"], config["prefix"]
     box.settings |= config | {"url": s3.url}
     box.config.write_text(json.dumps(box.settings))
+    return box
+
+
+def record(box, transcript, hooks):
     path = box.write(*transcript, session="parity/parity" if hooks else "one")
-    hook = parity.CursorHook(tmp_path / "hook", config=box.config)
+    hook = parity.CursorHook(box.state.parent, config=box.config)
     shared = {"conversation_id": "parity", "generation_id": "gen-1", "transcript_path": str(path)}
     for event, payload in hooks:
         hook.fire(event, shared | payload)
-    assert box.collector().pump()
 
 
 class OpenStream(qa._BlockingStream):
@@ -635,12 +644,41 @@ class OpenStream(qa._BlockingStream):
         return super().readline(limit)
 
 
-def live_lane(lab, root):
+def live_lane(lab):
     with lab.run.queue.connect() as connection:
         (lane,) = map(dict, connection.execute("SELECT * FROM qa_lanes"))
         (row,) = map(dict, connection.execute("SELECT * FROM job_telemetry"))
-    stream = root / "qa" / lane["lane_id"] / "stream.jsonl"
-    return lane, row, [json.loads(line) for line in stream.read_text().splitlines()]
+    stream = Path(row["replay_dir"]) / "stream.jsonl"
+    records = [json.loads(line) for line in stream.read_text().splitlines()]
+    assert (lane["state"], row["finished_at"]) == ("running", None)
+    assert (row["job_id"], row["parent_job_id"], row["bot"]) == (lane["lane_id"], lane["job_id"], "qa")
+    assert [record["seq"] for record in records] == list(range(1, len(records) + 1))
+    return row, records
+
+
+def local_lane(tmp_path, monkeypatch, root, harness, printed):
+    tmp_path.mkdir()
+    monkeypatch.setattr(qa_cloud, "_LOCAL_DOCKER_TELEMETRY_COMMAND", cloud._HARNESS_COMMANDS[harness])
+    stream = OpenStream(printed)
+    local = qa._LocalDockerLab(
+        tmp_path, qa._FakeLocalDockerRunner(lambda _agent: qa._FakeLogProc(stream)),
+        environ={telemetry.REPLAY_ROOT_ENV: str(root)})
+    local.silent.add((0, 1))
+    local.enqueue(ids=1, runner="local-docker")
+    try:
+        local.tick()
+        assert stream.drained.wait(10)
+        local.tick()
+        return live_lane(local)
+    finally:
+        stream.release.set()
+
+
+def strict_fixtures(harness):
+    if harness == "claude":
+        return *parity._claude_strict_parity_fixtures(), []
+    printed, hooks, transcript = parity._cursor_strict_parity_fixtures()
+    return printed, transcript, hooks
 
 
 @pytest.mark.parametrize(("runner", "personal_cli"), [
@@ -648,43 +686,21 @@ def live_lane(lab, root):
 ], ids=["claude-cloud", "cursor-cloud", "cursor-cli"])
 def test_cloud_qa_lane_matches_local_lane_live(request, tmp_path, monkeypatch, host, s3, runner, personal_cli):
     harness, environ = runner.removesuffix("-cloud"), {telemetry.REPLAY_ROOT_ENV: str(host.root)}
-    if harness == "claude":
-        (printed, transcript), hooks = parity._claude_strict_parity_fixtures(), []
-    else:
-        printed, hooks, transcript = parity._cursor_strict_parity_fixtures()
-    for name in ("cloud", "local", "box"):
-        (tmp_path / name).mkdir()
-
-    clock = parity._install_session_clock(monkeypatch)
+    printed, transcript, hooks = strict_fixtures(harness)
+    parity._install_session_clock(monkeypatch)
     monkeypatch.setattr(qa_cloud, "TELEMETRY_POLL_TIMEOUT", 10)
     lab, brief = launch_cloud_lane(request, tmp_path / "cloud", runner, personal_cli, environ)
     config = qa._collector_config(brief)
     assert "x-amz-signature" in config["fields"]
-    collect(s3, tmp_path / "box", config, transcript, hooks)
+    box = cloud_box(s3, tmp_path / "box", config)
+    record(box, transcript, hooks)
+    assert box.collector().pump()
     lab.storage.objects.update(s3.objects)
     lab.tick()
 
-    monkeypatch.setattr(qa_cloud, "_LOCAL_DOCKER_TELEMETRY_COMMAND", cloud._HARNESS_COMMANDS[harness])
-    clock.reset()
-    stream = OpenStream(printed)
-    local = qa._LocalDockerLab(
-        tmp_path / "local", qa._FakeLocalDockerRunner(lambda _agent: qa._FakeLogProc(stream)), environ=environ)
-    local.silent.add((0, 1))
-    local.enqueue(ids=1, runner="local-docker")
-    try:
-        local.tick()
-        assert stream.drained.wait(10)
-        local.tick()
-        sides = [live_lane(side, host.root) for side in (lab, local)]
-    finally:
-        stream.release.set()
-
-    for lane, row, records in sides:
-        assert (lane["state"], row["finished_at"]) == ("running", None)
-        assert (row["job_id"], row["parent_job_id"]) == (lane["lane_id"], lane["job_id"])
-        assert (row["bot"], row["harness"]) == ("qa", harness)
-        assert [record["seq"] for record in records] == list(range(1, len(records) + 1))
-    (_, cloud_row, cloud_records), (_, local_row, local_records) = sides
+    cloud_row, cloud_records = live_lane(lab)
+    local_row, local_records = local_lane(tmp_path / "local", monkeypatch, host.root, harness, printed)
+    assert cloud_row["harness"] == local_row["harness"] == harness
     assert not any(batch.header.final for batch in s3.batches())
     assert cloud_row["events"] == len(s3.seqs())
     assert {"thinking", "assistant", "tool_start", "tool_end", "plan", "subagent"} <= {
@@ -694,3 +710,267 @@ def test_cloud_qa_lane_matches_local_lane_live(request, tmp_path, monkeypatch, h
     published = json.dumps([cloud_row, cloud_records, lab.logs])
     signed = [config["url"], *(config["fields"][name] for name in ("policy", "x-amz-credential", "x-amz-signature"))]
     assert not [value for value in signed if value in published]
+
+
+def events_after_checkpoint(harness):
+    path, text = "/work/demo/later.py", "Checked the page again."
+    if harness == "claude":
+        records = [
+            claude_write("toolu_late", path),
+            {"type": "user", "message": {"role": "user", "content": [
+                parity.tool_result("toolu_late", "File created", is_error=False)]}},
+            said(text),
+        ]
+        return records, records, []
+    printed = [
+        parity.tool_call("started", "lc-late", "writeToolCall", {"path": path}),
+        parity.tool_call("completed", "lc-late", "writeToolCall", {"path": path}, success={"content": "updated"}),
+        parity.replied("local-msg-3", text),
+    ]
+    call = {"tool_use_id": "hc-late", "tool_name": "Write", "tool_input": {"file_path": path}}
+    hooks = [("preToolUse", call), ("postToolUse", call | {"tool_output": "updated"}),
+             ("afterAgentResponse", {"text": text})]
+    return printed, [parity.wrote(parity.called("StrReplace", path=path)), parity.wrote(text)], hooks
+
+
+@pytest.mark.parametrize("mode", ["private", "shared", "unset"])
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_cloud_qa_live_capture_in_every_progress_mode(request, tmp_path, monkeypatch, replay_root, s3, runner, mode):
+    harness, environ = runner.removesuffix("-cloud"), qa._replay_env(replay_root, mode)
+    printed, transcript, hooks = strict_fixtures(harness)
+    more_printed, more_transcript, more_hooks = events_after_checkpoint(harness)
+    parity._install_session_clock(monkeypatch)
+    monkeypatch.setattr(qa_cloud, "TELEMETRY_POLL_TIMEOUT", 10)
+    lab, brief = launch_cloud_lane(request, tmp_path / "cloud", runner, False, environ)
+    (lane,) = lab.worker._lanes(f"run-784-{runner}")
+    box = cloud_box(s3, tmp_path / "box", qa._collector_config(brief))
+    collector = box.collector()
+
+    def capture(transcript, hooks):
+        record(box, transcript, hooks)
+        assert collector.pump()
+        lab.storage.objects.update(s3.objects)
+        lab.worker.poll_followers()
+        return live_lane(lab)
+
+    row, records = capture(transcript, hooks)
+    replay_base = lab.run.queue.path.parent / "telemetry-qa" if mode == "unset" else replay_root / "qa"
+    assert row["replay_dir"] == str(replay_base / lane.lane_id)
+    before = local_lane(tmp_path / "local-1", monkeypatch, replay_root, harness, printed)
+    assert parity.parity_view(row, records) == parity.parity_view(*before)
+
+    def poll_progress():
+        lab.storage.listed.clear()
+        lab.worker._owe_activity(lane)
+        lab.worker.stream_activity()
+        return [prefix for prefix in lab.storage.listed if prefix.endswith("/live/")]
+
+    prefix = lane_prefix(qa.REPO, lane.run_id, lane.lane_no) + "live/"
+    lab.storage.objects |= {prefix + "qa-1.png": png(), prefix + "qa-1.json": note("qa-1", "the title shows")}
+    assert bool(poll_progress()) == (mode != "unset")
+    if mode != "unset":
+        assert qa._saved_startup(lab, lane).reached == Milestone.CHECKPOINT
+    if mode == "private":
+        assert poll_progress() == []
+
+    later_row, later_records = capture(more_transcript, more_hooks)
+    assert later_records[:len(records)] == records
+    assert later_row["events"] == len(s3.seqs()) > row["events"]
+    checkpoint = [item for item in later_records if item["kind"] == "scenario" or item.get("scenario")]
+    assert [item["kind"] for item in checkpoint] == (["scenario", "browser", "assistant"] if mode == "shared" else [])
+    assert later_records[len(records):][:len(checkpoint)] == checkpoint
+    assert later_row["has_browser"] == (1 if mode == "shared" else None)
+
+    after = local_lane(tmp_path / "local-2", monkeypatch, replay_root, harness, printed + b"".join(
+        json.dumps(event).encode() + b"\n" for event in more_printed))
+    transcript_records = [item for item in later_records if item not in checkpoint]
+    assert parity.parity_view(later_row | {"has_browser": None}, transcript_records) == parity.parity_view(*after)
+    assert not [line for line in lab.logs if "follower" in line]
+
+
+def run_qa_worker_until(monkeypatch, worker, database, after_first_tick):
+    def interrupt(_seconds):
+        after_first_tick()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(qa_command, "_runtime_config", lambda path: None)
+    monkeypatch.setattr(qa_command, "_qa_runtime", lambda *_args, **_options: worker)
+    monkeypatch.setattr(qa_command, "time", SimpleNamespace(sleep=interrupt))
+    sigterm = signal.getsignal(signal.SIGTERM)
+    try:
+        assert qa_command._qa_worker(["--db", str(database), "--tick-seconds", "60"]) == 130
+    finally:
+        signal.signal(signal.SIGTERM, sigterm)
+    assert not {"qa-sweep", "qa-stream", "qa-telemetry"} & {thread.name for thread in threading.enumerate()}
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_cloud_qa_event_visible_within_5s(request, tmp_path, monkeypatch, host, s3, runner):
+    harness, environ = runner.removesuffix("-cloud"), {telemetry.REPLAY_ROOT_ENV: str(host.root)}
+    lab, brief = launch_cloud_lane(request, tmp_path / "cloud", runner, False, environ)
+    posted, stored = parity.PostedStorage(s3), qa.LabStorage
+    monkeypatch.setattr(stored, "list_keys", lambda self, prefix, real=stored.list_keys: (
+        posted.list_keys(prefix) if "/telemetry/" in prefix else real(self, prefix)))
+    monkeypatch.setattr(stored, "fetch", lambda self, key, *args, real=stored.fetch: (
+        posted.fetch(key, *args) if "/telemetry/" in key else real(self, key, *args)))
+    box = cloud_box(s3, tmp_path / "box", qa._collector_config(brief))
+    seen = []
+
+    def shown():
+        with contextlib.suppress(ValueError, FileNotFoundError, sqlite3.OperationalError):
+            row, records = live_lane(lab)
+            return row["last_event_at"] is not None and row["events"] >= len(want) and want <= {
+                (item["kind"], item.get("text") or item.get("title")) for item in records}
+
+    def show_live_event():
+        written_at = time.monotonic()
+        if harness == "claude":
+            box.write(said("live event"))
+        else:
+            path = box.write(parity.wrote("live event"), session="live/live")
+            box.fire("preToolUse", tool_use_id="c-live", tool_name="Read", conversation_id="live",
+                     tool_input={"file_path": "/work/demo/app.py"}, transcript_path=str(path))
+        while not shown() and time.monotonic() < written_at + 5:
+            time.sleep(0.05)
+        seen.append(time.monotonic() - written_at)
+
+    want = {("assistant", "live event")} | ({("tool_start", "read")} if harness == "cursor" else set())
+    box.command("start")
+    try:
+        run_qa_worker_until(monkeypatch, lab.worker, lab.run.queue.path, show_live_event)
+    finally:
+        box.command("stop")
+    assert seen[0] < 5, lab.logs
+
+
+def test_qa_worker_polls_followers_every_second_whatever_the_tick(tmp_path, monkeypatch):
+    polled, enough = [], threading.Event()
+
+    def poll_followers():
+        polled.append(time.monotonic())
+        if len(polled) == 3:
+            enough.set()
+
+    def three_polls():
+        assert enough.wait(10)
+
+    idle = dict.fromkeys(("tick", "stream_activity", "sweep_bucket"), lambda: None)
+    worker = SimpleNamespace(**idle, has_active_work=lambda: False, poll_followers=poll_followers)
+    run_qa_worker_until(monkeypatch, worker, tmp_path / "orch.db", three_polls)
+    assert polled[2] - polled[0] >= 2 * qa_cloud.TELEMETRY_POLL_INTERVAL == 2
+
+
+@pytest.mark.parametrize("rival", ["tick", "finish"])
+def test_poll_followers_shares_a_lane_with_the_tick(tmp_path, monkeypatch, rival):
+    for name in ("TELEMETRY_POLL_TIMEOUT", "TELEMETRY_FINISH_TIMEOUT", "FOLLOWER_FINISH_LIMIT"):
+        monkeypatch.setattr(qa_cloud, name, 20)
+    lab, row = qa._followed_lab(tmp_path, {})
+    worker = lab.worker
+    qa._put_batch(lab, row, 1, *qa._edits(row.runner, "t1"))
+    worker.poll_followers()
+    qa._put_batch(lab, row, 2, *qa._edits(row.runner, "t2"), batch=2)
+
+    act = lab.tick if rival == "tick" else lambda: worker._finish_follower(row, "reported")
+    with hung_listing(lab.storage) as listing:
+        polling = threading.Thread(target=worker.poll_followers, daemon=True)
+        polling.start()
+        assert listing.entered.wait(10)
+        racing = threading.Thread(target=act, daemon=True)
+        racing.start()
+        racing.join(0.3)
+        assert racing.is_alive()
+        listing.release.set()
+        for thread in (polling, racing):
+            thread.join(20)
+            assert not thread.is_alive()
+
+    assert qa._lane_calls(lab) == [{"Write": 2}]
+    assert not [line for line in lab.logs if "follower" in line]
+    if rival == "finish":
+        final = qa._final_row(lab, row.lane_id)
+        assert final == (True, 0, "exit 0", {"Write": 2})
+        worker.poll_followers()
+        assert (qa._final_row(lab, row.lane_id), worker._followers) == (final, {})
+
+
+@pytest.mark.parametrize("holder", ["first-poll", "lane-stream"])
+def test_finish_waits_out_whoever_holds_an_unopened_lane(tmp_path, monkeypatch, replay_root, holder):
+    monkeypatch.setattr(qa_cloud, "TELEMETRY_FINISH_TIMEOUT", 20)
+    monkeypatch.setattr(qa_cloud, "FOLLOWER_FINISH_LIMIT", 60)
+    lab, row = qa._followed_lab(tmp_path, qa._replay_env(replay_root, "shared"))
+    worker, reading, release = lab.worker, threading.Event(), threading.Event()
+    lane = worker._followers[row.lane_id]
+    qa._put_batch(lab, row, 1, *qa._edits(row.runner, "t1"))
+
+    def slow_activity(_agent_id):
+        reading.set()
+        assert release.wait(30)
+        return []
+
+    with hung_listing(lab.storage) if holder == "first-poll" else contextlib.nullcontext() as listing:
+        if holder == "first-poll":
+            reading, release, hold = listing.entered, listing.release, worker.poll_followers
+        else:
+            lab.fakes[row.runner].activity, hold = slow_activity, worker.stream_activity
+            worker._owe_activity(row)
+        holding = threading.Thread(target=hold, daemon=True)
+        finishing = threading.Thread(target=worker._finish_follower, args=(row, "reported"), daemon=True)
+        try:
+            holding.start()
+            assert reading.wait(10)
+            assert not lane.follower.has_session
+            finishing.start()
+            finishing.join(2 * qa_cloud.TELEMETRY_POLL_TIMEOUT)
+            assert finishing.is_alive(), lab.logs
+        finally:
+            release.set()
+        for thread in (holding, finishing):
+            thread.join(20)
+            assert not thread.is_alive()
+
+    assert qa._final_row(lab, row.lane_id) == (True, 0, "exit 0", {"Write": 1})
+    assert not [line for line in lab.logs if "follower" in line]
+
+
+def test_finish_gives_up_on_a_first_poll_that_never_returns(tmp_path):
+    lab, row = qa._followed_lab(tmp_path, {})
+    qa._put_batch(lab, row, 1, *qa._edits(row.runner, "t1"))
+    with hung_listing(lab.storage) as listing:
+        lab.worker.poll_followers()
+        assert listing.entered.wait(10)
+        began = time.monotonic()
+        lab.worker._finish_follower(row, "reported")
+        assert time.monotonic() - began < qa_cloud.FOLLOWER_FINISH_LIMIT + 2
+        assert not listing.release.is_set()
+    assert [line for line in lab.logs if "follower" in line] == [
+        f"qa lane 1 of {row.run_id}: telemetry follower finish failed (TimeoutError)"
+    ]
+
+
+def test_late_hand_over_keeps_the_events_of_a_finished_row(tmp_path, monkeypatch, replay_root):
+    handover = qa._HandoverLab(tmp_path, replay_root, monkeypatch)
+    lab, row, worker = handover.lab, handover.row, handover.lab.worker
+    lane = worker._followers[row.lane_id]
+
+    def stored():
+        return lab.run.rows("SELECT harness, events, finished_at, exit_code FROM job_telemetry")
+
+    [(_, events, *unfinished)] = stored()
+    assert events > 1 and unfinished == [None, None]
+    qa._put_batch(lab, row, 1, said("batch one"))
+    with worker._stream_lock:
+        worker.poll_followers()
+        wait_for(lambda: lane.follower.has_session)
+        worker._finish_follower(row, "reported")
+        [(_, *final)] = stored()
+        assert (final[0], final[2]) == (events, 0) and final[1] is not None
+    lane.poll_thread.join(10)
+    assert not lane.poll_thread.is_alive()
+    assert stored() == [("claude", *final)]
+
+    records = handover.records()
+    handover.activity.say("legacy two")
+    lab.worker = lab.new_worker()
+    lab.worker._owe_activity(row)
+    lab.worker.stream_activity()
+    assert (handover.records(), stored()) == (records, [("claude", *final)])

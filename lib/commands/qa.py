@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_args
 
-from lib import health, qa_exploration, qa_fixture_db, qa_lane_investigation, qa_lane_measure, worktrees
+from lib import health, qa_cloud, qa_exploration, qa_fixture_db, qa_lane_investigation, qa_lane_measure, worktrees
 from lib import qa_runners, qa_smoke, verify_upkeep
 from lib.brief.qa import LaneKind, Scenario
 from lib.factory_md import QA_RUNNERS, FactoryConfig, QaConfig, load_factory_md
@@ -93,10 +93,14 @@ def _qa_worker(argv: list[str], *, personal_cli: PersonalCliSource | None = None
                 stop = threading.Event()
                 threads: list[threading.Thread] = []
                 try:
-                    for name, task in (("qa-sweep", worker.sweep_bucket), ("qa-stream", worker.stream_activity)):
+                    for name, task, seconds in (
+                        ("qa-sweep", worker.sweep_bucket, args.tick_seconds),
+                        ("qa-stream", worker.stream_activity, args.tick_seconds),
+                        ("qa-telemetry", worker.poll_followers, qa_cloud.TELEMETRY_POLL_INTERVAL),
+                    ):
                         thread = threading.Thread(
                             target=_until_stopped,
-                            args=(task, args.tick_seconds, stop),
+                            args=(task, seconds, stop),
                             name=name,
                             daemon=True,
                         )
