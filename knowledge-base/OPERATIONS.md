@@ -1244,3 +1244,32 @@ maintainer should run the required checks on draft PRs or mark the reviewed
 handoff ready when appropriate. Factory retains the ordinary review and ship
 gates. Project drift checks warn about common all-job draft guards on the
 trusted ref before intake. See [regressions](../tests/test_draft_ci.py).
+
+### Builder and reviewer evidence on the first CRM PR
+
+The [reusable job](../.github/workflows/crm-pr-verification.yml) accepts no
+inputs or secrets. A reviewed CRM caller pins its Factory commit. Only a
+synchronize event from the same repository on the enrolled settings PR can
+start a check. A builder push or host publication supplies the PR head.
+The [role brief](../lib/brief/crm_evidence.py) tells the builder how to report
+pending proof and the reviewer how to compare the results independently.
+Keep the full QA report, review and any release holds separate.
+
+The caller's SHA identifies CRM, so the job checks the entire verifier tree
+before executing it from Factory main. After editing the verifier, compare
+the staged tree with the workflow pin using
+`git write-tree --prefix=scripts/crm_pilot/`. The
+[source check](../scripts/crm_pilot/check-source.sh) binds the live PR ref
+to the event SHA and a reviewed integration tree before checkout. It checks
+the caller template separately, allowing a full Factory commit ID in place
+of its pin. Drift needs a new review. Never substitute a merge ref, latest
+branch or builder-provided command.
+
+The [exercise](../scripts/crm_pilot/exercise.sh) uses slot zero for the
+loopback consent simulator. It checks [settings](../scripts/crm_pilot/settings.mjs)
+at two widths, resets the local database between cases and runs the independent
+roster and prospect regression even after an assertion fails. A failed reset
+stops the exercise. Only bounded outcomes leave the machine. A successful job
+summary requires the current head, both viewport checks, independent reads,
+the regression and reseed counts, and cleanup. A skipped or missing job supplies
+no evidence. See the [scope and fault tests](../tests/test_crm_role_evidence.py).
