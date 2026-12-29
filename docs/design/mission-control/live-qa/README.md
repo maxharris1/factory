@@ -55,4 +55,4 @@ One page, `ticket.html`. The hash selects the view and the band stays:
 - Agent runs: `status.json` (`running[]`, `telemetry`, `steerable`, `steer_reason`), `tickets.json`, and the job stream `GET /api/jobs/<job>/stream` (kinds: assistant, thinking, tool_start, tool_end, plan, subagent, browser, scenario, steer, error, end). Pair tools by `call_id`.
 - QA: `GET /api/qa/runs/<run>` only. Never fetch a lane's `result.json` from the browser. `pass-test-output.txt` is fetched when a scenario's proof opens.
 - Tool rows show what the stream carries and no more: a repo-relative path for Read and Edit, a command name or "Running tests" for commands, a pass/fail count on the end event. Never arguments.
-- A lane's `feed` is `replay`, `checkpoints` or null. The page branches on that, never on the runner's name.
+- A lane's `feed` is `replay`, `checkpoints` or null. The page branches on that, never on the runner's name. A cloud lane whose whole session was streamed is `replay`, like a local lane. `checkpoints` is a cloud lane that recorded only its checkpoints.

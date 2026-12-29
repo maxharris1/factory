@@ -7,6 +7,7 @@ Replay what a QA lane saw at each scenario or follow a cloud lane as it reports 
 - `qa-lane-replay` pairs a browser frame and scrubber with key moments, a clickable plan and the lane's narration.
 - `qa-lane-expired` replaces a missing frame in the stage and its thumbnail while other frames remain usable.
 - `qa-lane-checkpoints` shows progress, results, notes and screenshots, including the wait for the first result.
+- `qa-lane-cloud-parity` gives a cloud lane with a full stream the same live thread, frames, replay and totals as a local lane, plus its cloud session link.
 - `qa-lane-phone` keeps the replay controls in reach and opens checkpoint screenshots inside the selected row.
 
 ## How to get to it (user POV)
@@ -37,6 +38,17 @@ Use the default boot and pass `Doctor` in `../SKILL.md`. See [Ticket Run](./dash
 - **Next checkpoint.** In a second tab of the phone context open `/session-drawer/`. Click `Emit checkpoint` once. Expect `checkpoint qa-3` in `#drawer-result`. Without reloading the lane, check `RUNNING`, `3 of 4 scenarios checked` and the newly selected `qa-3` marked `verified` with `Criterion 3 reads as the brief says.` and inline `000003.jpg`. Check that `qa-4` still says `waiting` with an empty Checkpoint cell and no start time. Save `checkpoints-phone-after.png`.
 - **Phone selection.** Tap `qa-2` to move the single inline screenshot into that row with `000002.jpg`. Check that there is no `Browser timeline` slider. Save `checkpoints-phone.png` and restore desktop width. Click `qa-1` to see `qa-1 · after it ran` and `000001.jpg`.
 
+### Full-stream cloud parity
+
+`#13` runs QA on `local-docker` and `#14` on `claude-cloud`, with the same telemetry and the same stream. On `/session-drawer/` read `<local>` from `#drawer-qa-twin-local` and `<cloud>` from `#drawer-qa-twin-cloud`.
+
+- **Running.** Open `/ticket.html#t=maxharris1%2Ffactory%2313` and click the `qa 1 · live` cell in `.tb-strip`. Do the same for `%2314`. On both, expect `RUNNING`, `000002.jpg` in `.ql-stage`, a `navigate` and a `checkpoint` thumbnail in `.ql-shots`, `Checking criterion 1 in the run view.` in `In its own words`, and a `Plan` where `qa-1` is a button marked `verified` and `qa-2` is `waiting`. Only `#14` shows `Open cloud session ↗`, and only the runner name differs otherwise. Save `twin-local-running.png` and `twin-cloud-running.png`.
+- **Live.** Keep `#14`'s lane open. In a second tab of the same context open `/session-drawer/` and click `Emit to QA twins` once. Expect `twins qa-2` in `#drawer-result`. Without reloading, the lane shows four thumbnails, `000004.jpg` in the stage and `qa-2` marked `verified`. Open `#13`'s lane and expect the same.
+- **Phone.** At 390 by 844 open `/ticket.html#t=maxharris1%2Ffactory%2313&qa=<local>&lane=1` and `/ticket.html#t=maxharris1%2Ffactory%2314&qa=<cloud>&lane=1`. The page is no wider than the viewport and the stage and scrubber match. `#14` shows one full-width `Open cloud session ↗`. Save `twin-local-phone.png` and `twin-cloud-phone.png`, then restore desktop width.
+- **Finished.** On `/session-drawer/` click `Finish QA twins` and expect `finished qa twins`. Open `/ticket.html#t=maxharris1%2Ffactory%2313&qa=<local>` and `/ticket.html#t=maxharris1%2Ffactory%2314&qa=<cloud>`. Both read `PASS`, `2 of 2 verified` and `cost so far $0.57`. Under `Lanes` both offer `replay`, and `#14` also offers `cloud session ↗`.
+- **Replay.** Click `replay` on each. Both read `REPORTED` with the same four thumbnails and plan. On `#14` click the first `navigate` thumbnail for `000001.jpg`, then `qa-1` in `Plan` for its checkpoint screenshot `000002.jpg`. Save `twin-local-finished.png` and `twin-cloud-finished.png`.
+- **Final totals.** Click `full transcript` on each. `This run · final` reads `$0.57`, `210k` tokens in, `19` tool calls and `3` files touched on both. Save `twin-local-final.png` and `twin-cloud-final.png`.
+
 ### Missing image
 
 - **Expired key frame.** In a new tab of the signed-in context, before navigation, route only the last seeded frame with `await page.route('**/api/jobs/7777aaaa7777bbbb7777aaaa7777bbbb/browser/frames/000004.jpg', route => route.fulfill({status: 404}))`. Open `/ticket.html#t=maxharris1%2Ffactory%237&qa=<run>&lane=1`. Wait for the fourth thumbnail to be current. Both `.ql-stage` and `.ql-shot[aria-current="true"] .ql-preview` must read `frame expired` and contain no `img`. Save `qa-lane-expired.png`. Click the third thumbnail for `000003.jpg` while the fourth preview still says `frame expired`. Close this tab.
@@ -46,6 +58,7 @@ Use the default boot and pass `Doctor` in `../SKILL.md`. See [Ticket Run](./dash
 ## Gotchas
 
 - Use `#drawer-qa-run` for replay and `#drawer-qa-live` for `Emit checkpoint` on #7. The empty lane on #4 has its own fixed address. Leave the external cloud session links unopened.
+- `Emit to QA twins` works once and `Finish QA twins` once per boot, so check the running twins first.
 - The checkpoint fixture starts with two results and adds one per click. Use a fresh boot to repeat the transition. The replay's `LIVE` button follows the last frame even on a reported lane.
 
 ## Source paths
