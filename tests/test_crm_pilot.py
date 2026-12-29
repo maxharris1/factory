@@ -247,3 +247,80 @@ echo "::error::PRIVATE"
         log.write_text("Starting database...\n")
         (tmp_path / "stack.exit").write_text("0\n")
         assert report() == ["supabase_start=passed", "boot_phase=database", "service_events=unavailable"]
+
+
+def test_manager_lifetime_is_scoped_to_disposable_account():
+    launch = yaml.safe_load(WORKFLOW.read_text())["jobs"]["prove"]["steps"][1]["run"]
+    assert 'test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs' in launch
+    assert 'proof_uid=$(id -u crmproof)' in launch
+    assert "enable-linger" not in launch
+    assert launch.index('sudo systemctl start "$manager"') < launch.index("sudo -u crmproof env -i")
+    # Exercise the actual outer trap without sudo or a user manager.
+    script = launch[launch.index('manager="user@'):launch.index('sudo -u crmproof env -i')]
+    fake = """
+set -eu
+proof_uid=12345
+sudo() {
+  echo "$*"
+  if [[ $2 == stop ]]; then return "$stop_rc"; fi
+}
+"""
+    for pilot_rc, stop_rc in [(0, 0), (7, 0), (0, 1)]:
+        result = subprocess.run(["bash"], input=fake + script + f"exit {pilot_rc}",
+                                env={"stop_rc": str(stop_rc)}, text=True, capture_output=True)
+        assert result.returncode == (pilot_rc or stop_rc)
+        assert "systemctl stop user@12345.service user-runtime-dir@12345.service" in result.stdout
+        assert ("isolated_crm_trial=passed" in result.stdout) == (result.returncode == 0)
+
+
+def test_daemon_requires_user_bus_and_delegation_before_pulls(tmp_path, monkeypatch):
+    import socket
+    script = (PILOT / "prove.sh").read_text()
+    assert '[[ ! -r /var/run/docker.sock && ! -w /var/run/docker.sock ]]' in script
+    assert 'session=/run/user/$(id -u)' in script
+    launch = script[script.index('export DOCKER_HOST='):script.index('empty_daemon()')]
+    launch = launch.replace('session=/run/user/$(id -u)', 'session=$HOME')
+    stub = """#!/bin/bash
+set -eu
+cmd=${0##*/}
+if [[ $cmd == docker ]]; then
+  [[ $XDG_RUNTIME_DIR == "$HOME/runtime" && -z ${DBUS_SESSION_BUS_ADDRESS:-} ]]
+  case "$*" in
+    *SecurityOptions*) echo rootless ;;
+    *CgroupDriver*) echo "$driver" ;;
+  esac
+  exit 0
+fi
+[[ $XDG_RUNTIME_DIR == "$HOME" && $DBUS_SESSION_BUS_ADDRESS == "unix:path=$HOME/bus" ]]
+echo "$cmd $*" >>calls
+case "$cmd $*" in
+  "busctl --user "*) exit "$bus_rc" ;;
+  "systemctl --user show "*) echo "$delegate" ;;
+  "systemctl --user stop "*) exit "$stop_rc" ;;
+esac
+"""
+    for command in ("docker", "systemctl", "systemd-run", "busctl"):
+        (tmp_path / command).write_text(stub)
+        (tmp_path / command).chmod(0o700)
+    tmp_path.chmod(0o700)
+    (tmp_path / "runtime").mkdir()
+    monkeypatch.chdir(tmp_path)
+    env = {"HOME": str(tmp_path), "PATH": f"{tmp_path}:/usr/bin:/bin", "XDG_RUNTIME_DIR": str(tmp_path / "runtime"),
+           "driver": "systemd 2", "delegate": "yes", "bus_rc": "0", "stop_rc": "0"}
+    with socket.socket(socket.AF_UNIX) as bus, socket.socket(socket.AF_UNIX) as daemon:
+        bus.bind("bus")
+        daemon.bind("runtime/docker.sock")
+        for override in ({}, {"bus_rc": "1"}, {"delegate": "no"}, {"driver": "none 2"}, {"stop_rc": "1"}):
+            (tmp_path / "calls").write_text("")
+            result = subprocess.run(["bash", "-eu"], input=launch, env=env | override,
+                                    capture_output=True, text=True)
+            assert result.returncode == int(bool(override)), result.stderr
+            calls = (tmp_path / "calls").read_text()
+            if "bus_rc" in override:
+                assert "systemd-run" not in calls
+                continue
+            assert "systemd-run --user --quiet --unit=crmproof-docker.service --property=Delegate=yes" in calls
+            assert "-- /usr/bin/env -i HOME=" in calls
+            assert f"--host=unix://{tmp_path}/runtime/docker.sock --exec-opt native.cgroupdriver=systemd" in calls
+            assert calls.endswith("systemctl --user stop crmproof-docker.service\n")
+            assert ("daemon_cleanup=failed" in result.stdout) == ("stop_rc" in override)

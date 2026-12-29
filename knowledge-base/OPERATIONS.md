@@ -138,6 +138,14 @@ Ubuntu supplies RootlessKit. The unprivileged account downloads only
 The workflow checks its SHA-256 before execution. The hosted image supplies
 the engine. A missing package or failed digest check stops the job.
 
+The workflow starts a systemd user manager for the disposable account.
+Its transient rootless Docker service requires a working user bus, delegated
+cgroups and the systemd driver on cgroup v2. The checkout retains its
+private Docker socket under the account home. On exit, the pilot stops
+the service and the workflow stops the manager and runtime directory.
+Only a successful proof and cleanup emit the final pass marker.
+See the [session tests](../tests/test_crm_pilot.py).
+
 The [pilot](../scripts/crm_pilot/prove.sh) pins a public CRM revision
 containing the offline Edge dependencies. Changing that pin requires
 review of the exact source. The [exercise](../scripts/crm_pilot/exercise.sh)
