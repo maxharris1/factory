@@ -1,6 +1,7 @@
 import contextlib
 import json
 import shutil
+import socket
 import sqlite3
 import tempfile
 import threading
@@ -11,9 +12,16 @@ from types import SimpleNamespace
 import pytest
 
 from lib import cloud_telemetry as cloud
-from lib import telemetry
+from lib import qa_cloud, telemetry
 from lib.browser_stream import FrameStore
 from lib.qa_storage import UploadLink
+from tests import test_cloud_telemetry as parity
+from tests import test_qa_cloud as qa
+from tests.test_cloud_telemetry import s3 as s3
+from tests.test_qa_grok_cli_worker import (
+    cloud_worker as cloud_worker, fake_cli as fake_cli, git_fixture as git_fixture, ready as ready,
+    signed_cursor_lab as signed_cursor_lab, work_root as work_root,
+)
 
 LANE, QA_JOB = "lane-1", "qa-job"
 ARTIFACTS = "qa/demo/run-1/lane-1/"
@@ -574,3 +582,115 @@ def test_qa_follower_adopts_lane_stream_records(host):
     assert (host.replay / "browser" / "frames" / "000001.jpg").read_bytes() == b"old png"
     row = host.row()
     assert (row["events"], row["files_touched"], json.loads(row["tool_calls"])) == (3, 1, {"Write": 1})
+
+
+@pytest.fixture
+def no_rest(monkeypatch):
+    connect = socket.socket.connect
+
+    def loopback_only(sock, address):
+        assert address[0] == "127.0.0.1", address
+        return connect(sock, address)
+
+    monkeypatch.setattr(socket.socket, "connect", loopback_only)
+
+
+def launch_cloud_lane(request, tmp_path, runner, personal_cli, environ):
+    if personal_cli:
+        lab, _restart = request.getfixturevalue("signed_cursor_lab")
+    else:
+        lab = qa._signed_lab(tmp_path, runner)
+    lab.silent.add((0, 1))
+    lab.worker.environ = environ
+    lab.enqueue(ids=1, runner=runner, head=lab.current_head)
+    lab.tick()
+    if personal_cli:
+        (sent,) = request.getfixturevalue("cloud_worker").cli.invocations()
+        return lab, sent["stdin"]
+    (launched,) = lab.launched()
+    return lab, launched.brief
+
+
+def collect(s3, tmp_path, config, transcript, hooks):
+    box = (parity.CursorSandbox if config["harness"] == "cursor" else parity.Sandbox)(tmp_path, s3)
+    s3.job_id, s3.attempt, s3.prefix = config["job_id"], config["attempt"], config["prefix"]
+    box.settings |= config | {"url": s3.url}
+    box.config.write_text(json.dumps(box.settings))
+    path = box.write(*transcript, session="parity/parity" if hooks else "one")
+    hook = parity.CursorHook(tmp_path / "hook", config=box.config)
+    shared = {"conversation_id": "parity", "generation_id": "gen-1", "transcript_path": str(path)}
+    for event, payload in hooks:
+        hook.fire(event, shared | payload)
+    assert box.collector().pump()
+
+
+class OpenStream(qa._BlockingStream):
+    def __init__(self, raw):
+        self.release, self.drained = threading.Event(), threading.Event()
+        super().__init__(self.release, initial=raw)
+
+    def readline(self, limit=-1):
+        if self._initial.tell() == len(self._initial.getbuffer()):
+            self.drained.set()
+        return super().readline(limit)
+
+
+def live_lane(lab, root):
+    with lab.run.queue.connect() as connection:
+        (lane,) = map(dict, connection.execute("SELECT * FROM qa_lanes"))
+        (row,) = map(dict, connection.execute("SELECT * FROM job_telemetry"))
+    stream = root / "qa" / lane["lane_id"] / "stream.jsonl"
+    return lane, row, [json.loads(line) for line in stream.read_text().splitlines()]
+
+
+@pytest.mark.parametrize(("runner", "personal_cli"), [
+    ("claude-cloud", False), ("cursor-cloud", False), ("cursor-cloud", True),
+], ids=["claude-cloud", "cursor-cloud", "cursor-cli"])
+def test_cloud_qa_lane_matches_local_lane_live(request, tmp_path, monkeypatch, host, s3, runner, personal_cli):
+    harness, environ = runner.removesuffix("-cloud"), {telemetry.REPLAY_ROOT_ENV: str(host.root)}
+    if harness == "claude":
+        (printed, transcript), hooks = parity._claude_strict_parity_fixtures(), []
+    else:
+        printed, hooks, transcript = parity._cursor_strict_parity_fixtures()
+    for name in ("cloud", "local", "box"):
+        (tmp_path / name).mkdir()
+
+    clock = parity._install_session_clock(monkeypatch)
+    monkeypatch.setattr(qa_cloud, "TELEMETRY_POLL_TIMEOUT", 10)
+    lab, brief = launch_cloud_lane(request, tmp_path / "cloud", runner, personal_cli, environ)
+    config = qa._collector_config(brief)
+    assert "x-amz-signature" in config["fields"]
+    collect(s3, tmp_path / "box", config, transcript, hooks)
+    lab.storage.objects.update(s3.objects)
+    lab.tick()
+
+    monkeypatch.setattr(qa_cloud, "_LOCAL_DOCKER_TELEMETRY_COMMAND", cloud._HARNESS_COMMANDS[harness])
+    clock.reset()
+    stream = OpenStream(printed)
+    local = qa._LocalDockerLab(
+        tmp_path / "local", qa._FakeLocalDockerRunner(lambda _agent: qa._FakeLogProc(stream)), environ=environ)
+    local.silent.add((0, 1))
+    local.enqueue(ids=1, runner="local-docker")
+    try:
+        local.tick()
+        assert stream.drained.wait(10)
+        local.tick()
+        sides = [live_lane(side, host.root) for side in (lab, local)]
+    finally:
+        stream.release.set()
+
+    for lane, row, records in sides:
+        assert (lane["state"], row["finished_at"]) == ("running", None)
+        assert (row["job_id"], row["parent_job_id"]) == (lane["lane_id"], lane["job_id"])
+        assert (row["bot"], row["harness"]) == ("qa", harness)
+        assert [record["seq"] for record in records] == list(range(1, len(records) + 1))
+    (_, cloud_row, cloud_records), (_, local_row, local_records) = sides
+    assert not any(batch.header.final for batch in s3.batches())
+    assert cloud_row["events"] == len(s3.seqs())
+    assert {"thinking", "assistant", "tool_start", "tool_end", "plan", "subagent"} <= {
+        record["kind"] for record in cloud_records}
+    assert parity.parity_view(cloud_row, cloud_records) == parity.parity_view(local_row, local_records)
+
+    published = json.dumps([cloud_row, cloud_records, lab.logs])
+    signed = [config["url"], *(config["fields"][name] for name in ("policy", "x-amz-credential", "x-amz-signature"))]
+    assert not [value for value in signed if value in published]
