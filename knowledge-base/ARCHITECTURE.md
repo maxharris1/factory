@@ -622,17 +622,21 @@ file, or git would show it, the collector writes nothing and uploads transcripts
 
 The [QA worker](../lib/qa_cloud.py) keeps the same follower for each running
 `claude-cloud` and `cursor-cloud` lane, writing a `job_telemetry` row whose `job_id` is
-the lane and whose `parent_job_id` is the QA job. It attaches only while no older replay
-writer owns the lane: `ORCH_REPLAY_ROOT` is unset or equals `ORCH_QA_PROGRESS_ROOT`.
-Each tick waits at most 0.2 seconds per lane for new batches. Before a lane's end state
-is stored, the worker reads its last batches and writes the final row with that state's
-exit: `reported` 0, `gap` 1, `timed-out` 124, `cancelled` and `dropped` 143. A restarted
-worker follows its running lanes again, including one that closes or is cancelled on its
-first tick. The final read and write get at most 1.2 seconds per lane. When a close is
-interrupted and the lane later ends another way, storing the new state corrects the exit.
-Each tick also gives a closed lane's unfinished or mismatched row its state's exit, once
-no older replay poll is owed. A follower failure never changes the lane or its verdict
-([QA follower tests](../tests/test_qa_cloud.py)).
+the lane and whose `parent_job_id` is the QA job. With a shared `ORCH_REPLAY_ROOT` the
+worker's older `LaneStream` writes the replay log until the first batch opens the
+follower's session, which sets the row's `harness` to `claude` or `cursor`; a restarted
+worker reads that to leave the lane to the follower. From then on the follower writes the
+log and the row, skips a message `LaneStream` already logged, and the
+worker passes it the lane's checkpoints. Each tick waits at most 0.2 seconds per lane for
+new batches. Before a lane's end state is stored, the worker reads its last batches and
+writes the final row with that state's exit: `reported` 0, `gap` 1, `timed-out` 124,
+`cancelled` and `dropped` 143; checkpoints uploaded with the result are appended after
+that. A restarted worker follows its running lanes again, including one that closes or is
+cancelled on its first tick. The final read and write get at most 1.2 seconds per lane.
+When a close is interrupted and the lane later ends another way, storing the new state
+corrects the exit. Each tick also gives a closed lane's unfinished or mismatched row its
+state's exit, once no older replay poll is owed. A follower failure never changes the lane
+or its verdict ([QA follower tests](../tests/test_qa_cloud.py)).
 
 The long-running worker writes a [health heartbeat](../lib/health.py) naming the
 commit it loaded, so [self-heal](../lib/heal.py) restarts it when the checkout moves

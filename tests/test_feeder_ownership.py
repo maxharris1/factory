@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import pytest
 from lib import attention, ownership
 from lib.feeder import IntakeIssue
 from lib.ownership import Marker, Owned, marker_line, markers, released_line
+from lib.write_gate import WriteGate, WriteScope
 from tests.test_feeder import (
     BASE_SHA,
     GITHUB_ORCH,
@@ -373,3 +375,51 @@ def test_a_repo_that_is_not_shared_builds_on_what_it_finds(tmp_path: Path, track
     assert found == "pull" or "factory-owner" not in board.github.pulls[(board.repo, number)]["body"]
     assert [base for _, base, _ in board.github.commits] == ([] if found else [BASE_SHA])
     assert board.row() is None and board.told() == []
+
+
+def gate_notes(board: Board) -> None:
+    """The feeder's held notes pass the real write gate, as LivePollSource's do."""
+    gate, scopes = WriteGate(board.queue.connect, board.feeder.config), []
+
+    @contextmanager
+    def write_scope(repo: str, ticket_id: str | None = None, **values) -> Iterator[None]:
+        scopes.append(WriteScope(repo, ticket_id, **values))
+        try:
+            yield
+        finally:
+            scopes.pop()
+
+    post = board.github.post_issue_comment_once
+
+    def gated(repo: str, number: int, body: str, marker: str) -> str:
+        gate.github(["gh", "api", "-X", "POST", f"repos/{repo}/issues/{number}/comments"], scopes[-1])
+        return post(repo, number, body, marker)
+
+    board.feeder.write_scope = write_scope
+    board.github.post_issue_comment_once = gated  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize("lost", ["labels", "pull"], ids=["pr-recorded", "pr-found-by-branch"])
+@pytest.mark.parametrize("owner", ["alice", "bob"])
+def test_a_held_note_goes_only_on_a_pull_request_that_is_still_ours(tmp_path: Path, owner: str, lost: str) -> None:
+    board = Board(tmp_path, "github")
+    gate_notes(board)
+    if lost == "labels":
+        board.github.fail["labels"] = 1
+    else:
+        open_pull = board.github.open_draft_pull
+
+        def interrupted(repo: str, **values: str) -> int:
+            open_pull(repo, **values)
+            raise RuntimeError("lost response")
+
+        board.github.open_draft_pull = interrupted  # type: ignore[method-assign]
+    assert board.feed() == []
+    posted = board.commented()
+    board.github.pulls[(board.repo, 501)]["body"] = marker_line(owner)
+    board.feeder.config = replace(board.feeder.config, refused_harnesses=("claude",))
+
+    for _ in range(2):
+        report = board.feeder.feed_once()
+        assert (report.blocked, report.errors) == (1, 0)
+        assert board.commented() == posted + (owner == "alice")

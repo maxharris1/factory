@@ -735,6 +735,16 @@ def _brief(
     )
 
 
+HELD_MARKER = "<!-- factory-feeder-held -->"
+
+
+def held_note(reason: str) -> str:
+    return (
+        f"Factory feeder: this PR is held and has no go yet: {reason}. The feeder posts the go "
+        f"when that clears; nothing needs doing on this PR until then.\n\n{HELD_MARKER}"
+    )
+
+
 def _go(issue: IntakeIssue, *, state: str, risk: str, number: int, visible: bool) -> str:
     return format_comment(
         Handoff(
