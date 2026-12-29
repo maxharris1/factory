@@ -6,6 +6,7 @@ import sqlite3
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from lib import protected_base
 from lib.approve_rule import ApproveRefusal
 from lib.dispatch.constants import (
     HARNESS_WORK,
@@ -1343,11 +1344,20 @@ class ReviewShipper:
             dispatcher._ask_local_gate(ticket, request.approve_comment_id, head)
             dispatcher._wait_for_local_gate(ticket, request.approve_comment_id, head)
             raise RetryableStateError(f"ci.local_gate has no pass at {head}")
-        if ticket.factory.finish_line == "merge" and not ticket.merged:
-            wait = dispatcher._stale_base_wait(ticket, head)
-            if wait is not None:
-                raise RetryableStateError(f"{head} waits: {wait.detail}")
         if not ticket.merged:
+            # after: writes the configured branch even when the finish line is
+            # ready-for-review. Preserve the queue's separate ancestry check.
+            target = ticket.factory.base_branch
+            wait = None
+            if ticket.factory.finish_line == "merge":
+                wait = dispatcher._stale_base_wait(ticket, head)
+            if wait is None and (ticket.factory.finish_line != "merge" or ticket.pr_base not in (None, target)):
+                wait = dispatcher._protected_base_wait(ticket, target, head)
+            if wait is not None:
+                if wait.code == protected_base.WAIT:
+                    key = (ticket.repo.lower(), ticket.ticket_id)
+                    dispatcher._external_base_waits[key] = (request.approve_comment_id, head)
+                raise RetryableStateError(f"{head} waits: {wait.detail}")
             if dispatcher._checks_unproven(ticket, head) or dispatcher._pre_ready_unmet(ticket, head):
                 raise RetryableStateError(f"review.pre_ready is not proven at {head}")
             self._check_stops(request, ticket, latest[0], ok)

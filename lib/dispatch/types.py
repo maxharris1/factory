@@ -332,6 +332,7 @@ def ci_required(result: CIResult, required: tuple[str, ...]) -> CIResult:
             "pending",
             pending=pending,
             checks=result.checks,
+            statuses=result.statuses,
             workflow_runs_error=result.workflow_runs_error,
         )
     return CIResult(
@@ -724,6 +725,8 @@ class ReviewActions(Protocol):
         base branch points.
         """
         ...
+
+    def protected_base_wait(self, ticket: TrackedTicket, *, base: str, head: str) -> str | None: ...
 
     def base_moved(self, ticket: TrackedTicket, *, base: str, head: str) -> bool:
         """Whether head's merge base with base is not base's tip, read at call time."""

@@ -83,6 +83,14 @@ class BoardActions(FakeReviewActions):
         self.pull_events.append("reopen")
         self.board.pr(ticket.ticket_id, ticket.repo).closed = False
 
+    def protected_base_wait(self, ticket: TrackedTicket, *, base: str, head: str) -> str | None:
+        # The board's base is green unless a test supplies a separate base check.
+        assert base == (ticket.pr_base or ticket.factory.base_branch)
+        pr = self.board.pr(ticket.ticket_id, ticket.repo)
+        if head != pr.head or pr.ci.get(head) != "success":
+            return "candidate checks not verified"
+        return None
+
     def base_moved(self, ticket: TrackedTicket, *, base: str, head: str) -> bool:
         assert base == (ticket.pr_base or ticket.factory.base_branch)
         self.base_reads.append(ticket.ticket_id)

@@ -29,6 +29,22 @@ add the intake label after the park; the feeder then removes the backlog label i
 natural intake label releases nothing
 ([intake cases](../tests/test_followup_depth.py)).
 
+## Protect the base while continuing development
+
+For projects explicitly listing their target in `ci.branches`, Factory checks
+the current branch restrictions, exact-tip push workflows and check runs on
+both commits before merging. A check pinned to a GitHub App needs a success
+from that app. External approval also checks the fast-forward target, even
+when the configured finish line is ready for review. A blocked external ship
+can raise the same alert without joining the queue. Such targets must publish push CI. Configure
+`ci.required_checks` with names common to both revisions. An enforced update
+restriction, incomplete read or missing evidence keeps the PR waiting. The
+operator gets a `base-ci` flag and a deduplicated stale-CI wake after ten
+minutes of continuous waiting. Keep branch protection active, investigate the
+specific failed workflow and require owner authorization for exceptional
+recovery. No approval overrides a red base. Development and QA continue.
+See the [guard](../lib/protected_base.py) and [queue tests](../tests/test_protected_base.py).
+
 ## Read a held feed
 
 When a feed fails after its PR opened and another ticket then takes its path or conflict, the
@@ -1126,3 +1142,13 @@ expiry, supersession and project identity with the [knowledge store](../docs/arc
 Promote a durable lesson only after independent confirmation and appropriate review.
 Add a regression test where possible, then update the relevant guide page when the
 contract changes.
+
+## Draft CI waits
+
+A builder handoff waiting ten minutes on a draft with only skipped or neutral
+checks can raise one `ci-stale` wake per head. With `ci.required_checks`, an
+unrelated green job cannot satisfy a missing required pattern. The repository
+maintainer should run the required checks on draft PRs or mark the reviewed
+handoff ready when appropriate. Factory retains the ordinary review and ship
+gates. Project drift checks warn about common all-job draft guards on the
+trusted ref before intake. See [regressions](../tests/test_draft_ci.py).
