@@ -11,7 +11,8 @@ ReasonCode = Literal[
     "mode-not-selected", "unauthorized-mode", "incomplete-policy", "untrusted-state-mapping",
     "provider-unavailable", "incomplete-read", "stale-read", "generic-started-state",
     "state-mapping-mismatch", "state-not-ready-for-review", "pr-inactive", "pr-mismatch",
-    "invalid-sha", "moved-head", "moved-base",
+    "invalid-sha", "moved-head", "moved-base", "missing-approval", "self-review",
+    "changes-requested", "stale-evidence",
 ]
 REASON_CODES = frozenset(get_args(ReasonCode))
 _FULL_SHA = re.compile(r"[0-9a-f]{40}")
@@ -55,6 +56,35 @@ class PullRequestSnapshot:
     head_sha: str | None
     updated_at: float | None
     read: ReadEnvelope
+    author: str | None = None
+    writers: frozenset[str] = frozenset()
+    writer_families: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class ReviewRecord:
+    reviewer: str
+    state: str
+    head_sha: str | None
+    base_sha: str | None
+    submitted_at: float | None
+    reviewer_family: str | None = None
+    trusted: bool = False
+
+
+@dataclass(frozen=True)
+class ReviewsSnapshot:
+    reviews: tuple[ReviewRecord, ...]
+    read: ReadEnvelope
+
+
+@dataclass(frozen=True)
+class VerifiedDependencyEvidence:
+    tracker: TrackerStateSnapshot | None = None
+    pull_request: PullRequestSnapshot | None = None
+    reviews: ReviewsSnapshot | None = None
+    checks: object | None = None
+    contract_artifact: object | None = None
 
 
 @dataclass(frozen=True)
@@ -170,3 +200,65 @@ def verify_review_target(
     if policy.expected_base_sha is not None and pr.base_sha != policy.expected_base_sha:
         return _reject(policy, "moved-base", "PR base differs from the expected commit")
     return VerifiedDependencyResult(True, policy.mode, source_sha=pr.head_sha, base_sha=pr.base_sha, pr_number=pr.number)
+
+
+_REVIEW_TIE_PRIORITY = {"APPROVED": 0, "DISMISSED": 1, "CHANGES_REQUESTED": 2}
+
+
+def evaluate_verified_dependency(
+    policy: VerifiedDependencyPolicy, evidence: VerifiedDependencyEvidence, *, now: float
+) -> VerifiedDependencyResult:
+    pr = evidence.pull_request
+    target = verify_review_target(policy, evidence.tracker, pr, now=now)
+    if not target.satisfied:
+        return target
+    assert pr is not None
+
+    snapshot = evidence.reviews
+    if snapshot is None:
+        return _reject(policy, "provider-unavailable", "Missing review snapshot")
+    if problem := _read_problem(snapshot.read, now, policy.max_read_age_seconds, "review", updated_at=pr.updated_at):
+        return _reject(policy, *problem)
+    assert snapshot.read.read_at is not None
+
+    families = {family.strip().casefold() for family in pr.writer_families}
+    contributors = {login.strip().casefold() for login in (*pr.writers, pr.author or "")}
+    if "" in contributors or not families or "" in families:
+        return _reject(policy, "incomplete-read", "Missing PR author or writer identity")
+
+    latest: dict[str, tuple[float, int]] = {}
+    for review in snapshot.reviews:
+        login = review.reviewer.strip().casefold()
+        if not login or review.submitted_at is None or not isfinite(review.submitted_at):
+            return _reject(policy, "incomplete-read", "Missing reviewer or invalid submission time")
+        if review.submitted_at > snapshot.read.read_at:
+            return _reject(policy, "stale-read", "Review was submitted after the snapshot was read")
+        if review.state in _REVIEW_TIE_PRIORITY:
+            key = (review.submitted_at, _REVIEW_TIE_PRIORITY[review.state])
+            if login not in latest or key > latest[login]:
+                latest[login] = key
+
+    if any(priority == _REVIEW_TIE_PRIORITY["CHANGES_REQUESTED"] for _, priority in latest.values()):
+        return _reject(policy, "changes-requested", "An active review requests changes")
+
+    stale = self_review = False
+    for review in snapshot.reviews:
+        if review.state != "APPROVED" or review.trusted is not True:
+            continue
+        login = review.reviewer.strip().casefold()
+        if latest[login] != (review.submitted_at, _REVIEW_TIE_PRIORITY["APPROVED"]):
+            continue
+        if (review.head_sha, review.base_sha) != (target.source_sha, target.base_sha):
+            stale = True
+            continue
+        family = (review.reviewer_family or "").strip().casefold()
+        if login in contributors or not family or family in families:
+            self_review = True
+            continue
+        return target
+
+    if self_review:
+        return _reject(policy, "self-review", "Approval lacks an independent reviewer")
+    if stale:
+        return _reject(policy, "stale-evidence", "Approval does not cover the current head and base")
+    return _reject(policy, "missing-approval", "Missing trusted approval")
