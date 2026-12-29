@@ -29,6 +29,7 @@ from concurrent.futures import Future
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path, PurePosixPath
 from queue import Empty, SimpleQueue
 from typing import IO, Any, Literal, NamedTuple, Protocol, TypedDict, cast, get_args
@@ -88,7 +89,9 @@ from lib.qa_runners.claude_cloud import (
     RUNNER_NAME as CLAUDE_CLOUD_RUNNER, BriefTooLarge, ClaudeCloudRunner, ProjectSetupFailure, check_brief,
     launch_failure_class, project_setup_failure, unresolved_cause as claude_unresolved_cause,
 )
-from lib.qa_runners.cursor_cloud import RUNNER_NAME as CURSOR_CLOUD_RUNNER, LocalCursorRefusal
+from lib.qa_runners.cursor_cloud import (
+    RUNNER_NAME as CURSOR_CLOUD_RUNNER, LocalCursorRefusal, activity_text as cursor_activity_text,
+)
 from lib.qa_runners.gemini_trial import (
     NEON_LOW, PROVIDER as GEMINI_TRIAL_RUNNER, GeminiTrialRunner, stop_profile, teardown_refusal,
 )
@@ -1768,8 +1771,10 @@ def serving_accounts_for(runners: Mapping[str, Runner]) -> dict[str, dict[str, f
 
 @dataclass
 class LaneStream:
-    replay: telemetry.Replay
+    replay: telemetry.Replay | None
     written: set[str]
+    followed: bool = False
+    has_browser: bool = False
     recorded: bool = False
     frames: FrameStore | None = None
     settled: set[str] = field(default_factory=set)
@@ -1890,6 +1895,7 @@ class QaWorker:
     _closing_listing: dict[str, _ClosingListing] = field(default_factory=dict, repr=False)
     _settled_startup: dict[str, set[str]] = field(default_factory=dict, repr=False)
     _stream_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _replay_locks: dict[str, threading.Lock] = field(default_factory=dict, init=False, repr=False)
     _owed_polls: SimpleQueue[LaneRow] = field(default_factory=SimpleQueue, repr=False)
     _poll_gap: tuple[float, int] | None = field(default=None, init=False, repr=False)
     _replay_notes: dict[str, str] = field(default_factory=dict)
@@ -3839,14 +3845,17 @@ class QaWorker:
                     final.refused = True
                     return
                 receipts_only = not private and hasattr(self.runners.get(row.runner), "activity")
-                if not private and not receipts_only:
+                if not private and not receipts_only and self._live_follower(row) is None:
                     with self._stream_lock:
                         current = self._streams.get(row.lane_id)
-                        if current is None or current.replay.log.path.parent != target.directory:
+                        if current is None or (
+                            current.replay is not None and current.replay.log.path.parent != target.directory
+                        ):
                             stream = self._open_stream(row, target)
                             if stream is None:
                                 return
-                            stream.replay.log.close()
+                            if stream.replay is not None:
+                                stream.replay.log.close()
                 try:
                     reached = self._reached(row, strict=True)
                 except Exception:
@@ -4191,15 +4200,76 @@ class QaWorker:
                 return times, False
         if private:
             return times, self._poll_progress(row, repo)
+        if follower := self._live_follower(row):
+            return self._poll_stream(row, repo, target, activity, times, follower)
+        lock = self._replay_lock(row)
+        if not lock.acquire(timeout=TELEMETRY_POLL_TIMEOUT):
+            return 0, False
+        try:
+            return self._poll_stream(row, repo, target, activity, times, self._live_follower(row))
+        finally:
+            lock.release()
+
+    def _live_follower(self, row: LaneRow) -> CloudRunFollower | None:
+        lane = self._followers.get(row.lane_id)
+        return lane.follower if lane is not None and lane.follower.has_session else None
+
+    def _replay_lock(self, row: LaneRow) -> threading.Lock:
+        return self._replay_locks.setdefault(row.lane_id, threading.Lock())
+
+    def _hand_over(self, row: LaneRow) -> None:
+        """A `LaneStream` row counts replay records in `events`; the follower's session counts transcript events."""
         with self._stream_lock:
-            stream = self._streams.get(row.lane_id) or self._open_stream(row, target)
+            stream = self._streams.get(row.lane_id)
+            if stream is not None:
+                self._close_stream(stream)
+                stream.replay = stream.frames = None
+                stream.followed = True
+        with self.queue.connect() as connection:
+            telemetry.ensure_table(connection)
+            connection.execute(
+                f"UPDATE {telemetry.TABLE} SET harness = ?, events = 0"
+                " WHERE job_id = ? AND parent_job_id = ? AND harness = ?",
+                (_cloud_harness(row), row.lane_id, row.job_id, row.runner),
+            )
+        self._followers[row.lane_id].follower.flush()
+
+    def _handed_over(self, row: LaneRow) -> bool:
+        """Whether a follower ever opened its session on this lane, in this worker or an earlier one."""
+        with self.queue.connect() as connection:
+            telemetry.ensure_table(connection)
+            stored = connection.execute(
+                f"SELECT harness FROM {telemetry.TABLE} WHERE job_id = ? AND parent_job_id = ?",
+                (row.lane_id, row.job_id),
+            ).fetchone()
+        return stored is not None and stored[0] == _cloud_harness(row) != row.runner
+
+    def _mark_browser(self, row: LaneRow) -> None:
+        with self.queue.connect() as connection:
+            connection.execute(
+                f"UPDATE {telemetry.TABLE} SET has_browser = 1 WHERE job_id = ? AND parent_job_id = ?",
+                (row.lane_id, row.job_id),
+            )
+
+    def _poll_stream(
+        self, row: LaneRow, repo: str, target: telemetry.ReplayTarget,
+        activity: Callable[[str], list[ActivityEntry]] | None, times: int, follower: CloudRunFollower | None,
+    ) -> tuple[int, bool]:
+        with self._stream_lock:
+            stream = self._streams.get(row.lane_id)
+            if stream is None or (stream.replay is None and self._appends_late_checkpoints(row)):
+                followed = stream is not None and stream.followed
+                stream = self._open_stream(row, target, followed=followed or follower is not None)
             if stream is None:
                 self._progress(row, unavailable=True)
                 return 0, False
             self._streams[row.lane_id] = stream
-        replay = stream.replay
+        if stream.followed and stream.has_browser:
+            self._mark_browser(row)
+            stream.has_browser = False
+        replay = None if stream.followed or follower is not None else stream.replay
         first_activity_at = None
-        if activity is not None and not stream.recorded:
+        if replay is not None and activity is not None and not stream.recorded:
             with self.queue.connect() as connection:
                 _upsert_lane_telemetry(connection, row, repo, replay, self.queue.now())
             stream.recorded = True
@@ -4219,20 +4289,21 @@ class QaWorker:
                     if key in stream.written:
                         continue
                     observed_at = self.queue.now()
-                    replay.emit(observed_at, entry.kind, text=replay.preview(entry.text), id=key)
-                    if not replay.log.available:
-                        self._progress(row, unavailable=True)
-                        self._end_stream(row)
-                        return polled, False
+                    if replay is not None:
+                        replay.emit(observed_at, entry.kind, text=replay.preview(entry.text), id=key)
+                        if not replay.log.available:
+                            self._progress(row, unavailable=True)
+                            self._end_stream(row)
+                            return polled, False
                     stream.written.add(key)
                     if first_activity_at is None:
                         first_activity_at = observed_at
         if self._gets_checkpoints(row.runner):
-            if not self._checkpoints(row, repo, target, stream, first_activity_at):
+            if not self._checkpoints(row, repo, target, stream, first_activity_at, follower):
                 return times, False
         elif first_activity_at is not None:
             self._progress(row, Milestone.FIRST_ACTIVITY, first_activity_at)
-        if activity is not None:
+        if replay is not None and activity is not None:
             with self.queue.connect() as connection:
                 _upsert_lane_telemetry(connection, row, repo, replay, self.queue.now())
         return times, True
@@ -4320,6 +4391,7 @@ class QaWorker:
 
     def _checkpoints(
         self, row: LaneRow, repo: str, target: telemetry.ReplayTarget, stream: LaneStream, first_activity_at: float | None,
+        follower: CloudRunFollower | None,
     ) -> bool:
         where = f"qa lane {row.lane_no} of {row.run_id}"
         storage = self.storage(repo)
@@ -4335,7 +4407,10 @@ class QaWorker:
         confirmed = False
         failed = False
         closed = row.state not in OPEN
-        replay = stream.replay
+        replay = None if follower is not None else stream.replay
+        reached = self._reached(row)
+        if follower is None and replay is None and reached is not None and reached >= Milestone.CHECKPOINT:
+            pairs = {}
 
         def fetch(key: str, cap: int) -> bytes | None:
             nonlocal failed
@@ -4354,7 +4429,7 @@ class QaWorker:
             stream.waited.add(key)
             return True
 
-        def emit(kind: str, **fields: object) -> bool:
+        def emit(replay: telemetry.Replay, kind: str, **fields: object) -> bool:
             replay.emit(self.queue.now(), kind, **fields)
             if not replay.log.available:
                 self._progress(row, unavailable=True)
@@ -4392,8 +4467,15 @@ class QaWorker:
             if not confirmed and (checkpoint is not None or image is not None):
                 self._record_read(row, repo, [Milestone.CHECKPOINT], False, keys)
                 confirmed = True
+            if replay is None:
+                if follower is not None and (
+                    _relay_checkpoint(follower, stream, sid, frame_key, note_key, checkpoint, image)
+                    or not wait(next(iter(pending.values())))
+                ):
+                    stream.settled.update(pending.values())
+                continue
             if checkpoint is not None and sid not in stream.written:
-                if not emit("scenario", id=sid, phase="end", result=checkpoint[0]):
+                if not emit(replay, "scenario", id=sid, phase="end", result=checkpoint[0]):
                     return False
             if image is not None:
                 if stream.frames is None:
@@ -4405,14 +4487,14 @@ class QaWorker:
                 )
                 if frame_id is not None:
                     if not emit(
-                        "browser", frame_id=frame_id, url="", action="checkpoint", key_moment=True,
+                        replay, "browser", frame_id=frame_id, url="", action="checkpoint", key_moment=True,
                         scenario=sid, id=frame_key,
                     ):
                         return False
                     browser = True
             if checkpoint is not None and note_key not in stream.written:
                 text = replay.scrub(checkpoint[1], CHECKPOINT_NOTE_TEXT)
-                if not emit("assistant", text=text, scenario=sid, id=note_key):
+                if not emit(replay, "assistant", text=text, scenario=sid, id=note_key):
                     return False
                 activity = text[:LIVE_ACTIVITY_LIMIT]
             stream.settled.update(pending.values())
@@ -4427,7 +4509,10 @@ class QaWorker:
                 self._record_read(row, repo, milestones, failed or startup_failed, keys)
             elif failed:
                 self._progress(row, unavailable=True)
-        if browser or activity is not None:
+        if stream.followed:
+            if browser:
+                self._mark_browser(row)
+        elif replay is not None and (browser or activity is not None):
             with self.queue.connect() as connection:
                 _upsert_lane_telemetry(
                     connection, row, repo, replay, self.queue.now(), activity=activity, browser=browser
@@ -4439,8 +4524,18 @@ class QaWorker:
             self._replay_notes[row.lane_id] = line
             self.log(f"qa lane {row.lane_no} of {row.run_id}: {line}")
 
-    def _open_stream(self, row: LaneRow, target: telemetry.ReplayTarget) -> LaneStream | None:
+    def _appends_late_checkpoints(self, row: LaneRow) -> bool:
+        return (
+            row.state not in OPEN and self._live_follower(row) is None and telemetry.text_enabled(self._environ())
+        )
+
+    def _open_stream(
+        self, row: LaneRow, target: telemetry.ReplayTarget, *, followed: bool = False,
+    ) -> LaneStream | None:
         path = target.directory / telemetry.REPLAY_LOG_NAME
+        followed = followed or self._handed_over(row)
+        if followed and not self._appends_late_checkpoints(row):
+            return LaneStream(None, _logged(path).ids, followed=True)
         log = telemetry.EventLog(
             path, log=lambda _: self._note(row, "replay log off"), shared_root=target.shared_root, whole_lines=True
         )
@@ -4449,11 +4544,19 @@ class QaWorker:
         self._replay_notes.pop(row.lane_id, None)
         replay = telemetry.Replay(log, telemetry.Scrubber(self.environ))
         try:
-            replay.seq, written = _written(path)
+            logged = _logged(path)
         except Exception:
             log.close()
             raise
-        return LaneStream(replay, written)
+        replay.seq = logged.seq
+        return LaneStream(replay, logged.ids, followed=followed, has_browser=logged.has_browser)
+
+    @staticmethod
+    def _close_stream(stream: LaneStream) -> None:
+        if stream.replay is not None:
+            stream.replay.log.close()
+        if stream.frames is not None:
+            stream.frames.close()
 
     def _end_stream(self, row: LaneRow) -> None:
         self._replay_notes.pop(row.lane_id, None)
@@ -4465,9 +4568,7 @@ class QaWorker:
         with self._stream_lock:
             stream = self._streams.pop(row.lane_id, None)
         if stream is not None:
-            stream.replay.log.close()
-            if stream.frames is not None:
-                stream.frames.close()
+            self._close_stream(stream)
 
     def _mark_final_intake(self, row: LaneRow, trigger: str) -> None:
         with self.queue.connect() as connection:
@@ -5465,13 +5566,11 @@ class QaWorker:
             self._poll_follower(row, lane)
 
     def _follows(self, row: LaneRow) -> bool:
-        env = self._environ()
         return (
             row.runner in (CLAUDE_CLOUD_RUNNER, CURSOR_CLOUD_RUNNER)
             and self.storage is not None
             and bool(row.agent_id)
-            and telemetry.enabled(env)
-            and (not env.get(telemetry.REPLAY_ROOT_ENV) or self._progress_only())
+            and telemetry.enabled(self._environ())
         )
 
     def _log_follower(self, row: LaneRow, stage: str, exc: Exception) -> None:
@@ -5493,7 +5592,7 @@ class QaWorker:
                 attempt=row.attempt,
                 bot=QA_RECIPIENT,
                 repo=plan.repo,
-                harness=row.runner.removesuffix("-cloud"),
+                harness=_cloud_harness(row),
                 artifact_prefix=lane_prefix(plan.repo, row.run_id, row.lane_no),
                 log=self.log,
                 environ=self._environ(),
@@ -5501,6 +5600,8 @@ class QaWorker:
                 background=False,
                 scenarios=tuple(map(s_id, row.scenarios)),
                 defer_session_until_batch=True,
+                on_session_start=partial(self._hand_over, row),
+                activity_text=cursor_activity_text if row.runner == CURSOR_CLOUD_RUNNER else str,
             )
             for pack in () if links is None else links.packs:
                 follower.learn_url(pack.url)
@@ -5519,10 +5620,16 @@ class QaWorker:
                 self._log_follower(row, "poll", exc)
 
         def poll() -> None:
+            lock = None if lane.follower.has_session else self._replay_lock(row)
+            if lock is not None and not lock.acquire(timeout=TELEMETRY_POLL_TIMEOUT):
+                return
             try:
                 lane.follower.poll_once()
             except Exception as exc:
                 warn(exc)
+            finally:
+                if lock is not None:
+                    lock.release()
 
         if lane.poll_thread is not None and lane.poll_thread.is_alive():
             warn(TimeoutError())
@@ -5962,8 +6069,18 @@ def checkpoint_keys(lane_id: str, scenarios: Sequence[str]) -> dict[str, str]:
     }
 
 
-def _written(path: Path) -> tuple[int, set[str]]:
-    seq, written = 0, set()
+def _cloud_harness(row: LaneRow) -> str:
+    return row.runner.removesuffix("-cloud")
+
+
+class _Logged(NamedTuple):
+    seq: int
+    ids: set[str]
+    has_browser: bool
+
+
+def _logged(path: Path) -> _Logged:
+    seq, ids, has_browser = 0, set(), False
     for generation in (path.with_name(path.name + ".1"), path):
         try:
             fd = os.open(generation, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -5979,9 +6096,30 @@ def _written(path: Path) -> tuple[int, set[str]]:
                     continue
                 if type(record.get("seq")) is int:
                     seq = max(seq, record["seq"])
-                if isinstance(record.get("id"), str):
-                    written.add(record["id"])
-    return seq, written
+                has_browser |= record.get("kind") == "browser"
+                if isinstance(record.get("id"), str) and record.get("phase") != "start":
+                    ids.add(record["id"])
+    return _Logged(seq, ids, has_browser)
+
+
+def _relay_checkpoint(
+    follower: CloudRunFollower, stream: LaneStream, sid: str, frame_key: str, note_key: str,
+    checkpoint: tuple[str, str] | None, image: bytes | None,
+) -> bool:
+    records: list[tuple[str, str, dict[str, Any]]] = []
+    if checkpoint is not None:
+        records.append((sid, "scenario", {"result": checkpoint[0]}))
+    if image is not None:
+        records.append((frame_key, "browser", {"image": image}))
+    if checkpoint is not None:
+        records.append((note_key, "assistant", {"text": checkpoint[1]}))
+    refused = False
+    for record_id, kind, fields in records:
+        if follower.record_checkpoint(record_id, kind, scenario=sid, **fields):
+            stream.written.add(record_id)
+        else:
+            refused = True
+    return not refused
 
 
 def _upsert_lane_telemetry(

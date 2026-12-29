@@ -395,6 +395,11 @@ def _redact_message(text: str, secret: str) -> str:
     return "".join(parts)
 
 
+def activity_text(text: str) -> str:
+    """One transcript message as `CursorCloudRunner.activity` returns it."""
+    return _redact_message(text, "")
+
+
 def _activity_entries(reply: dict[str, object], secret: str) -> list[ActivityEntry]:
     messages = reply.get("messages")
     if not isinstance(messages, list):

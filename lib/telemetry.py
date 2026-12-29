@@ -1689,6 +1689,7 @@ class Replay:
         self._io_lock = threading.Lock()
         self._closed = False
         self._on_emit: Callable[[int, str, str], None] | None = None
+        self.already_logged: Callable[[str], bool] | None = None
         self._scenario_slots: dict[int, tuple[str, str]] = {}
         self._catchup_seq = 0
         self._held_scenarios: list[tuple[str, str]] = []
@@ -1960,6 +1961,8 @@ class Replay:
             if ident not in self.pending:
                 continue
             text = self.pending.pop(ident)
+            if text is not None and self.already_logged is not None and self.already_logged(text):
+                continue
             seq = self.emit(now, "assistant", **({"text": HIDDEN} if text is None else self.assistant_text(text)))
             if seq is not None and text is not None and self._on_emit is not None:
                 self._on_emit(seq, "assistant", text)

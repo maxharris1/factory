@@ -8,7 +8,7 @@ import stat
 import tempfile
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -340,6 +340,7 @@ class _PriorSideRecords:
     slots: dict[int, _SideRecord] = field(default_factory=dict)
     ids: set[str] = field(default_factory=set)
     has_browser: bool = False
+    activity: list[str] = field(default_factory=list)
 
 
 def _scan_prior_side_records(log: telemetry.EventLog, cancel: threading.Event) -> _PriorSideRecords:
@@ -363,6 +364,8 @@ def _scan_prior_side_records(log: telemetry.EventLog, cancel: threading.Event) -
                         continue
                     if kind in ("browser", "assistant"):
                         prior.ids.add(ident)
+                        if "scenario" not in record and isinstance(record.get("text"), str):
+                            prior.activity.append(record["text"])
                         prior.slots[seq] = _SideRecord(
                             kind, {name: value for name, value in record.items() if name not in ("seq", "ts", "kind")})
                     elif kind == "scenario" and record.get("phase") == "end":
@@ -387,7 +390,9 @@ class CloudRunFollower:
     `defer_session_until_batch`: nothing is written until the first valid batch
     arrives, so a run that uploads none leaves no row and no replay log.
 
-    `on_session_start`: runs once, after the session opens and before its first event is fed."""
+    `on_session_start`: runs once, after the session opens and before its first event is fed.
+
+    `activity_text`: how the runner's `activity` rewrites a message, to match one `LaneStream` already logged."""
 
     def __init__(
         self, storage: Storage, *, connect: telemetry.Connect, database: Path, job_id: str, attempt: int, bot: str,
@@ -395,7 +400,7 @@ class CloudRunFollower:
         upload_links: Iterable[UploadLink] = (), poll_interval: float = 1.0, max_batch_bytes: int = BATCH_MAX_BYTES,
         max_log_bytes: int = telemetry.MAX_LOG_BYTES, background: bool = True, parent_job_id: str | None = None,
         scenarios: Iterable[str] = (), defer_session_until_batch: bool = False,
-        on_session_start: Callable[[], None] | None = None,
+        on_session_start: Callable[[], None] | None = None, activity_text: Callable[[str], str] = str,
     ) -> None:
         if harness not in SUPPORTED_HARNESSES:
             raise ValueError("unsupported cloud harness")
@@ -418,6 +423,7 @@ class CloudRunFollower:
         self._scenarios = tuple(scenarios)
         self._defer_session = defer_session_until_batch
         self._on_session_start = on_session_start
+        self._activity_text = activity_text
         self._scrubber = CloudEventScrubber()
         for link in upload_links:
             self._scrubber.learn_upload_link(link)
@@ -517,12 +523,26 @@ class CloudRunFollower:
         return session
 
     def _adopt_prior_side_records(self, session: telemetry.Session) -> None:
-        """Re-emit an earlier writer's side records at their own seqs, so the replay log's catch-up still matches."""
+        """Re-emit an earlier writer's side records at their own seqs, so the replay log's catch-up still matches.
+
+        A transcript message `LaneStream` already logged is not logged again, once per logged copy."""
         replay = session.replay
         if replay is None or not replay.log.pending_reset or not session._load_prior_scenarios(replay):
             return
         prior = _scan_prior_side_records(replay.log, self._cancel_scan)
         fill_scenario_slots = replay._fill_scenario_slots
+
+        def preview(text: str) -> str:
+            return replay.preview(self._scrubber.scrub_text(text)).strip()
+
+        logged = Counter(map(preview, prior.activity))
+
+        def already_logged(message: str) -> bool:
+            text = preview(self._activity_text(message))
+            if not logged[text]:
+                return False
+            logged[text] -= 1
+            return True
 
         def fill_slots(now: float) -> None:
             fill_scenario_slots(now)
@@ -538,6 +558,7 @@ class CloudRunFollower:
             self._side_slots = prior.slots
             session._has_browser |= prior.has_browser
             replay._fill_scenario_slots = fill_slots
+            replay.already_logged = already_logged
             fill_slots(session.clock())
 
     def _release_checkpoints(self, replay: telemetry.Replay, now: float) -> None:
