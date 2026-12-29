@@ -155,7 +155,12 @@ pull stops before creating the stack. Start and reset use the same
 registry and private daemon. Before fetching CRM, the pilot executes
 only `/bin/true` from the pinned Postgres image without networking or
 capabilities. This checks container execution separately from image pulls.
-A probe pass does not prove database health.
+The probe runs Docker create, start and wait separately within one 60-second
+budget. Each stage reports its command exit code. The wait command returns
+the container's exit code on stdout, which the probe checks separately.
+A pass requires a zero container exit and confirmed cleanup. The parent
+checks for leftover containers and volumes before fetching CRM. A probe
+pass does not prove database health. See the [failure cases](../tests/test_crm_pilot.py).
 
 If the supervisor exits with code 4, the [boot report](../scripts/crm_pilot/boot-status.sh)
 shows whether Supabase returned successfully, its last recognized phase
