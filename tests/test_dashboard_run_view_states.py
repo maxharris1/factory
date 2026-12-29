@@ -6,8 +6,9 @@ import pytest
 
 from lib.dashboard import render_static_assets, tickets_json
 from tests.dashboard_test_support import needs_node, run_harness
+from tests.test_dashboard_run_rail import TWIN_STATES, twin_views
 from tests.test_dashboard_run_view import (
-    ENDED, HARNESS, RUN, SIGNED_IN, THREAD, _finished_job, _frames, _job_snapshot, _session, _streamed,
+    ENDED, HARNESS, NO_STREAM, RUN, SIGNED_IN, THREAD, _finished_job, _frames, _job_snapshot, _session, _streamed,
 )
 from tests.test_dashboard_story import LIVE_ROW, RUNNING, STORY_IDS, _live_snapshot, _patched, _query
 from tests.test_dashboard_ticket_view import HASH
@@ -103,3 +104,27 @@ def test_a_finished_run_without_a_transcript_says_why(
     job = _finished_job(snapshot, has_stream)
     steps = _steps(tmp_path, snapshot, SIGNED_IN, actions, HASH + "&job=" + job)
     assert steps[-1]["thread"]["text"] == text + ENDED
+
+
+TWIN_THREADS = {
+    "queued": {"badge": "", "notice": NO_STREAM, "sources": []},
+    "starting": {"badge": "LIVE", "notice": NO_STREAM, "sources": []},
+    "live": {"badge": "LIVE", "notice": None, "sources": [["/api/jobs/<job>/stream", 1]]},
+    "reconnecting": {"badge": "LIVE", "drop": "Stream dropped. Reconnecting from event 14…"},
+    "finished": {"badge": "REPLAY", "notice": None, "sources": [["/api/jobs/<job>/stream", 2]]},
+    "failed": {"badge": "REPLAY", "notice": None, "sources": [["/api/jobs/<job>/stream", 2]]},
+    "expired": {"badge": "REPLAY", "notice": "This run's transcript was kept for 14 days and is gone."},
+    "connecting": {"badge": "LIVE", "notice": None, "sources": [["/api/jobs/<job>/stream", 0]]},
+}
+
+
+@needs_node
+@pytest.mark.parametrize("state", [*TWIN_STATES, "connecting"])
+def test_local_and_cloud_twins_show_the_same_thread_in_every_state(tmp_path: Path, state: str) -> None:
+    local, cloud = twin_views(tmp_path, HARNESS, state, [RUN, THREAD])
+    assert local == cloud
+    run = local[0]["run"]
+    assert {key: run[key] for key in TWIN_THREADS[state]} == TWIN_THREADS[state]
+    said = [row["text"] for row in run["rows"] if row["cls"] == "rv-say"]
+    streamed = state in ("live", "reconnecting", "finished", "failed")
+    assert said == ([["Reading the drawer code."], ["frame 14"]] if streamed else [])

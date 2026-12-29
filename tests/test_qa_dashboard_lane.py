@@ -1145,8 +1145,9 @@ def test_the_sign_in_lane_lists_the_live_drawer_job_as_steerable_on_its_floor_ti
         "device": "pc", "job_state": "running", "stale_cause": None, "stuck": False, "overdue": False,
         "stoppable": True, "round": None}
     (pc,) = (device for device in snapshot["slots"]["devices"] if device["name"] == "pc")
-    assert (pc["held"], snapshot["slots"]["held"]) == (len(rows), {"pc": len(rows)})
-    assert snapshot["slots"]["box"] == {"name": "pc", "running": len(rows), "slot_max": pc["slot_max"]}
+    seated = sum(row.get("venue") != "cloud" for row in rows.values())
+    assert (pc["held"], snapshot["slots"]["held"]) == (seated, {"pc": seated})
+    assert snapshot["slots"]["box"] == {"name": "pc", "running": seated, "slot_max": pc["slot_max"]}
 
 
 def test_the_sign_in_lane_seeds_a_running_thoughts_job_with_each_providers_thought(tmp_path: Path) -> None:

@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from lib import dashboard_cli, item_owner, steer_control, telemetry, usage_readings, wait_brief  # noqa: E402
+from lib import cloud_dev, dashboard_cli, item_owner, steer_control, telemetry, usage_readings, wait_brief  # noqa: E402
 from lib.dashboard import EVALS, wait_key, write_snapshot_pages  # noqa: E402
 from lib.dashboard_evals import collect_weekly  # noqa: E402
 from lib.device_pool import SLOTS_TABLE, DevicePool  # noqa: E402
@@ -297,6 +297,7 @@ DRAWER_THOUGHTS = (
     {"kind": "thinking", "text": "Cursor checks who calls the parser.", "duration_ms": 3000},
     {"kind": "thinking", "text": None, "duration_ms": None},
 )
+DRAWER_TWINS = {"twin_local": "11", "twin_cloud": "12"}
 DRAWER_PAUSED = "none"
 DRAWER_PAUSED_ATTENTION = {"quiet_seconds": 0, "stuck": False, "looping": False, "tests_failing": False, "paused": True}
 DRAWER_REPLAY_STEER = {"kind": "steer", "actor": "qa-approver", "op": "pause", "text": None, "status": "queued",
@@ -647,12 +648,27 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
         source_comment_id="qa-10-thoughts", timeout_seconds=600,
     ), dedupe_key="qa-lane-10-thoughts")
     jobs["thoughts"] = queue.claim("claude").id
+    for name, ticket in DRAWER_TWINS.items():
+        venue = name.removeprefix("twin_")
+        queue.enqueue(JobRequest(
+            repo=REPO, ticket_id=ticket, action="build", recipient="claude", source_comment_id=f"qa-{ticket}-twin",
+            timeout_seconds=600, detail=json.dumps({"venue": venue}),
+        ), dedupe_key=f"qa-lane-{ticket}-twin")
+        jobs[name] = queue.claim("claude", venue=venue).id
     queue.finish(live_qa, owner="qa", handoff_comment_id=DRAWER_QA_LIVE_COMMENT)
     pool = DevicePool(queue, load_machines_yml(ROOT / "machines.yml", allow_template=True)[0])
     with queue.connect() as connection:
-        connection.execute(
+        connection.executemany(
             f"INSERT INTO {SLOTS_TABLE} (job_id, device, harness, os_user, placed_at) VALUES (?, ?, ?, ?, ?)",
-            (jobs["live"], pool.config.orch_host, "claude", "claude-bot", now),
+            [(jobs[name], pool.config.orch_host, "claude", "claude-bot", now) for name in ("live", "twin_local")],
+        )
+        cloud_dev.ensure_tables(connection)
+        connection.execute(
+            "INSERT INTO cloud_dev_runs (job_id, repo, ticket_id, action, recipient, runner, environment, state, "
+            "artifact_prefix, started_at, updated_at) "
+            "VALUES (?, ?, ?, 'build', 'claude', 'claude-cloud', 'factory-qa', 'launched', ?, ?, ?)",
+            (jobs["twin_cloud"], REPO, DRAWER_TWINS["twin_cloud"], cloud_dev.dev_prefix(REPO, jobs["twin_cloud"]),
+             now, now),
         )
     pool.record_steer(jobs["live"], True, "ok")
     with sqlite3.connect(queue.path) as connection:
@@ -666,15 +682,14 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
             if name != "none":
                 directory.mkdir(parents=True)
             if name == "live":
-                frames = directory / "browser" / "frames"
-                frames.mkdir(parents=True)
-                for _, record in DRAWER_TRANSCRIPT:
-                    if record["kind"] == "browser":
-                        (frames / f"{record['frame_id']}.jpg").write_bytes(DRAWER_FRAME)
+                write_live_frames(directory)
             insert_telemetry(connection, jobs[name], recipient, now, None if name == "none" else directory,
                              attention=DRAWER_PAUSED_ATTENTION if name == DRAWER_PAUSED else None,
                              **DRAWER_TELEMETRY.get(name, {}))
         insert_telemetry(connection, jobs["thoughts"], "claude", now, replay / jobs["thoughts"])
+        for name in DRAWER_TWINS:
+            write_live_frames(replay / jobs[name])
+            insert_telemetry(connection, jobs[name], "claude", now, replay / jobs[name], **DRAWER_TELEMETRY["live"])
         jobs[DRAWER_REPLAY] = connection.execute(
             "SELECT id FROM jobs WHERE repo = ? AND ticket_id = '4' AND action = 'build' AND state = 'done'", (REPO,),
         ).fetchone()[0]
@@ -687,8 +702,9 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
                          **DRAWER_TELEMETRY[DRAWER_REPLAY])
         seed_drawer_qa_lanes(connection, run, replay, now, live_qa)
     (run / "drawer.json").write_text(json.dumps(jobs), encoding="utf-8")
-    for offset, record in DRAWER_TRANSCRIPT:
-        emit(run, {"ts": now - 30 + offset, **record})
+    for name in ("live", *DRAWER_TWINS):
+        for offset, record in DRAWER_TRANSCRIPT:
+            emit(run, {"ts": now - 30 + offset, **record}, name=name)
     for record in DRAWER_THOUGHTS:
         emit(run, record, name="thoughts")
     for _ in range(3):
@@ -697,6 +713,14 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
     for offset, record in enumerate(DRAWER_REPLAY_BROWSER, 1):
         emit(run, {"ts": now - 40 + offset, **record}, name=DRAWER_REPLAY)
     return jobs
+
+
+def write_live_frames(directory: Path) -> None:
+    frames = directory / "browser" / "frames"
+    frames.mkdir(parents=True)
+    for _, record in DRAWER_TRANSCRIPT:
+        if record["kind"] == "browser":
+            (frames / f"{record['frame_id']}.jpg").write_bytes(DRAWER_FRAME)
 
 
 def _write_lane_stream(
@@ -1022,6 +1046,12 @@ def emit(run: Path, fields: dict | None = None, name: str = "live") -> int:
     return append(run, json.loads((run / "drawer.json").read_text())[name], fields)
 
 
+def emit_twins(run: Path) -> int:
+    ts = time.time()
+    (seq,) = {emit(run, {"ts": ts}, name=name) for name in DRAWER_TWINS}
+    return seq
+
+
 def append(
     run: Path,
     job: str,
@@ -1032,7 +1062,9 @@ def append(
     stream = run / "replay" / job / "stream.jsonl"
     stream.parent.mkdir(parents=True, exist_ok=True)
     seq = len(stream.read_text(encoding="utf-8").splitlines()) + 1 if stream.exists() else 1
-    record = {"seq": seq, "ts": time.time(), **(fields or {"kind": "assistant", "text": f"frame {seq}"})}
+    fields = fields or {}
+    narration = {} if "kind" in fields else {"kind": "assistant", "text": f"frame {seq}"}
+    record = {"seq": seq, "ts": time.time(), **narration, **fields}
     with stream.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record) + "\n")
     if connection is not None:
@@ -1308,6 +1340,7 @@ class SessionDrawer(SignInLane):
             f'<p id="drawer-qa-live">{DRAWER_QA_CHECKPOINT_RUN}</p>'
             + "".join(f'<p id="drawer-qa-parked-{ticket}">{run}</p>' for ticket, run in self.parked.items()) +
             f'<form method="post" action="{DRAWER_PREFIX}/emit"><button>Emit frame</button></form>'
+            f'<form method="post" action="{DRAWER_PREFIX}/emit-twins"><button>Emit to both twins</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/deliver"><button>Deliver steer</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/reject"><button>Reject steer</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/browser"><button>Emit browser frame</button></form>'
@@ -1324,6 +1357,8 @@ class SessionDrawer(SignInLane):
         with self.controls:
             if path == f"{DRAWER_PREFIX}/emit":
                 return f"emitted seq {emit(self.run)}"
+            if path == f"{DRAWER_PREFIX}/emit-twins":
+                return f"emitted seq {emit_twins(self.run)} to both"
             if path == f"{DRAWER_PREFIX}/browser":
                 seq, frame_id = emit_browser(self.run)
                 return f"emitted seq {seq} (frame {frame_id})"

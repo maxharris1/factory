@@ -332,7 +332,7 @@ def test_tickets_board_table_and_story_render_cloud_badges_with_parity(tmp_path:
     running_html = running_out["html"]["storyview"]
     assert '<span class="chip tb-cloud">☁ cloud</span>' in running_html
     assert "☁ cloud (claude-cloud)" in running_html
-    assert "Running in cloud — live transcript is not streamed locally." in running_html
+    assert "No transcript was recorded for this run." in running_html
 
     queued_out = run_harness(
         tmp_path / "story_queued",
@@ -348,8 +348,7 @@ def test_tickets_board_table_and_story_render_cloud_badges_with_parity(tmp_path:
     )
     queued_html = queued_out["html"]["storyview"]
     assert '<span class="chip tb-cloud">☁ cloud</span>' in queued_html
-    assert "Queued for cloud — waiting for a cloud slot." in queued_html
-    assert "Running in cloud" not in queued_html
+    assert "No transcript was recorded for this run." in queued_html
 
 
 @needs_node

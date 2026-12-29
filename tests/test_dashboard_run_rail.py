@@ -1,4 +1,5 @@
 import copy
+import json
 import re
 import sqlite3
 import time
@@ -10,7 +11,7 @@ import pytest
 from lib import dashboard_telemetry
 from lib.dashboard import collect_snapshot, render_static_assets, tickets_json
 from tests.dashboard_test_support import _Chrome, _open, needs_chrome, needs_node, run_harness
-from tests.test_dashboard_run_view import HARNESS, SIGNED_IN, _finished_job, _frames, _job_snapshot, _running
+from tests.test_dashboard_run_view import HARNESS, RUN, SIGNED_IN, _finished_job, _frames, _job_snapshot, _running
 from tests.test_dashboard_story import RUNNING, STORY_IDS, _patched, _query
 from tests.test_dashboard_ticket_view import HASH
 from tests.test_qa_dashboard_lane import _drawer_button, _load_lane, boot, ready_url
@@ -181,6 +182,94 @@ def _drawer_lane(tmp_path: Path) -> tuple:
 
 def _lane_snapshot(run: Path, now: float) -> dict:
     return collect_snapshot(run / "orch.db", run / "missing.log", now=now)
+
+
+TWIN_STATES = ("queued", "starting", "live", "reconnecting", "finished", "failed", "expired")
+TWIN_LOCATION = re.compile(r"( · )?☁ cloud( \(claude-cloud\))?|(?<=LIVE)pc")
+
+
+def _set_twins(lane, run: Path, now: float, jobs: list[str], state: str) -> None:
+    with sqlite3.connect(run / "orch.db") as connection:
+        def each(sql: str, *values) -> None:
+            connection.executemany(sql, [(*values, job) for job in jobs])
+
+        if state in ("queued", "starting"):
+            each("DELETE FROM job_telemetry WHERE job_id = ?")
+        if state == "queued":
+            each("UPDATE jobs SET state = 'queued' WHERE id = ?")
+        if state in ("queued", "finished", "failed", "expired"):
+            each("DELETE FROM device_slots WHERE job_id = ?")
+            each("DELETE FROM cloud_dev_runs WHERE job_id = ?")
+        if state in ("finished", "failed", "expired"):
+            each("UPDATE jobs SET state = ? WHERE id = ?", "failed" if state == "failed" else "done")
+            each("UPDATE job_telemetry SET finished_at = ? WHERE job_id = ?", now)
+            for ticket in lane.DRAWER_TWINS.values():
+                connection.execute("INSERT INTO tracked_tickets (repo, ticket_id, tracker, tracked_at) "
+                                   "VALUES (?, ?, 'github', ?)", (lane.REPO, ticket, now - 120))
+                connection.execute("INSERT INTO ticket_state (repo, ticket_id, gate_count, stuck, workflow_state, "
+                                   "review_round) VALUES (?, ?, 0, 0, 'building', 0)", (lane.REPO, ticket))
+                connection.execute("INSERT INTO ticket_transitions (repo, ticket_id, from_state, to_state, at, source) "
+                                   "VALUES (?, ?, NULL, 'building', ?, 'poller')", (lane.REPO, ticket, now - 60))
+
+
+def _twin_records(run: Path, job: str) -> list[dict]:
+    return [json.loads(line) for line in (run / "replay" / job / "stream.jsonl").read_text().splitlines()]
+
+
+def twin_views(tmp_path: Path, harness: str, state: str, probes: list) -> list[list[dict]]:
+    lane, run, now, jobs = _drawer_lane(tmp_path)
+    lane.emit_twins(run)
+    twins = [jobs[name] for name in lane.DRAWER_TWINS]
+    streaming = _lane_snapshot(run, now + 1)
+    _set_twins(lane, run, now, twins, "starting" if state == "connecting" else state)
+    snapshot = _lane_snapshot(run, now + 1)
+    script, views = render_static_assets(snapshot)["app.js"], []
+    for job, ticket in zip(twins, lane.DRAWER_TWINS.values()):
+        frames = _frames(*_twin_records(run, job))
+        actions = {"live": frames, "reconnecting": [*frames, ["error", 0]], "finished": [*frames, ["end", None]],
+                   "failed": [*frames, ["end", None]], "expired": [["error", 2], ["settle", None]],
+                   "connecting": [["poll", streaming], ["poll", {}]]}.get(state, [])
+        where = "#t=" + urllib.parse.quote(f"{lane.REPO}#{ticket}", safe="") + "&job=" + job
+        steps = run_harness(tmp_path / ticket, harness, script, snapshot, "story", STORY_IDS, actions + probes, where,
+                            tickets_json(snapshot), SIGNED_IN)["steps"]
+        shown = json.dumps([s for s in steps if "stream" not in s], ensure_ascii=False)
+        views.append(json.loads(TWIN_LOCATION.sub("", shown.replace(job, "<job>").replace(job[:8], "<job>"))))
+    return views
+
+
+def test_status_json_publishes_the_same_telemetry_for_the_local_and_cloud_twins(tmp_path: Path) -> None:
+    lane, run, now, jobs = _drawer_lane(tmp_path)
+    twins = [jobs[name] for name in lane.DRAWER_TWINS]
+    lane.emit_twins(run)
+    rows = {"".join(row["job_parts"]): row for row in _lane_snapshot(run, now + 1)["running"]}
+    local, cloud = (dict(rows[job]["telemetry"], job=None) for job in twins)
+    assert local == cloud and local["cost_usd"] == 0.42 and local["has_stream"] is True
+    assert (rows[twins[0]].get("venue"), rows[twins[1]]["venue"]) == (None, "cloud")
+    assert rows[twins[0]]["elapsed_seconds"] == rows[twins[1]]["elapsed_seconds"] == 1
+    assert _twin_records(run, twins[0]) == _twin_records(run, twins[1])
+
+
+@pytest.mark.parametrize(("state", "badge", "title", "plan", "activity", "cost"), [
+    ("queued", [], "Building", "No plan published", None, "no reading"),
+    ("starting", ["LIVE"], "Building", "No plan published", None, "no reading"),
+    ("live", ["LIVE"], "Render tool cards", "1 of 3 done", "2 actions", "$0.42"),
+    ("reconnecting", ["LIVE"], "Render tool cards", "1 of 3 done", "2 actions", "$0.42"),
+    ("finished", ["REPLAY"], "Completed", "1 of 3 done", "2 actions", "$0.42"),
+    ("failed", ["REPLAY"], "Crashed", "1 of 3 done", "2 actions", "$0.42"),
+    ("expired", ["REPLAY"], "Completed", "", None, "$0.42"),
+])
+def test_local_and_cloud_twins_show_the_same_rail_in_every_state(
+    tmp_path: Path, state: str, badge: list, title: str, plan: str, activity: str | None, cost: str,
+) -> None:
+    local, cloud = twin_views(tmp_path, RAIL, state, [HEAD, PLAN, CARDS, RUN])
+    assert local == cloud
+    head, rail, cards, run = (next(iter(step.values())) for step in local)
+    assert head["badge"] == badge and title in head["text"]
+    assert plan in rail["text"]
+    assert cards["run"]["tiles"][0] == [cost, "cost"]
+    assert (cards["tests"] is None) == (cost == "no reading")
+    shown = next(iter(run["rail"]), "")
+    assert shown == f"Activity {activity}" if activity else not shown.startswith("Activity")
 
 
 def test_the_seeded_replay_keeps_its_duration_after_twelve_newer_completions(tmp_path: Path) -> None:
