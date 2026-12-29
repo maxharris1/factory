@@ -132,6 +132,14 @@ edge. Lineage stays within one repository and covers GitHub tickets only, not
 Linear. Work already fed is never re-gated. The new rule applies only to new
 admissions ([lineage tests](../tests/test_feeder_gates.py)).
 
+The [feeder gates](../lib/feeder_gates.py) still require a merged PR or completed
+ticket. The offline [review target check](../lib/verified_dependency.py) accepts
+only an authorized `verified-review-head` policy. It matches fresh snapshots to
+the trusted project, state ID, name and optional team, then checks the open,
+non-draft PR against the expected repository, number and base branch. It returns
+the full head and base commit IDs for further checks. A generic `started` state
+alone is insufficient ([target tests](../tests/test_verified_dependency.py)).
+
 A new `followup_filings` row records the source issue of the PR whose review made the
 follow-up. When the ticket names none, that is the issue of the PR's `feeder_items` row, or
 the PR's own number if there is no such row. With `follow_up.max_depth` set, the
@@ -191,6 +199,17 @@ the disposition via `HonorOverrule` only when every failure matches the stop ori
 remain in `waiting-max` until an authorized operator step; pre-migration stops with `NULL`
 origin columns stay untrusted and require a fresh round rather than guessed origin
 ([parked-stop recovery](OPERATIONS.md#recover-a-parked-qa-repeat-stop)).
+
+## What can a tracker share in an offline contract packet?
+
+The [packet API](../lib/contract_packet.py) generates a repeatable example from a
+contract slug, version and seed. V1 export and verification both apply the
+[public text scanner](../lib/artifact_store.py) and require three short `syn-`
+strings, a priority from 1 to 5 and a Boolean `actionable` flag. Consumers can
+check the format and digest offline. Neither check authenticates the producer
+or proves which generator produced the values. A separate private record binds
+the packet to the evidence digest, source revision and intended consumer
+([round-trip and refusal tests](../tests/test_contract_packet.py)).
 
 ## What does the offline journey verifier see?
 
