@@ -31,6 +31,11 @@ exec(compile(src, "cursor_usage.py", "exec"), ns)
 ns.update(json.loads(sys.argv[3]))
 raise SystemExit(ns["run"](sys.argv[2]))
 """
+SIGNALS_MISS_THE_MAIN_THREAD = """
+import signal, threading
+threading.Thread(target=threading.Event().wait, daemon=True).start()
+signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGTERM, signal.SIGHUP, signal.SIGINT))
+"""
 
 FAKE_CURSOR_AGENT = r"""
 import json, os, sys, time
@@ -196,6 +201,22 @@ def test_a_signal_still_prints_one_line(tmp_path: Path, serve, signum: int) -> N
 
     assert one_safe_line(child.returncode, stdout, stderr) == {"weekly": None, "why": "failed"}
     assert server.requests == [("/usage", f"Bearer {TOKEN}")]
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT], ids=["SIGTERM", "SIGHUP", "SIGINT"])
+def test_a_signal_that_does_not_interrupt_the_wait_still_stops_the_reader(tmp_path: Path, serve, signum: int) -> None:
+    server = serve(body=echoed(SERVER_REPLY), stall=True)
+    argv, kwargs = reader(tmp_path, server.url, cli=False, overrides={"TIMEOUT_SECONDS": STALL_SECONDS * 2})
+    argv[argv.index(PRELUDE)] = SIGNALS_MISS_THE_MAIN_THREAD + PRELUDE
+    child = subprocess.Popen(argv, **kwargs)
+    try:
+        assert server.seen.wait(10)
+        child.send_signal(signum)
+        stdout, stderr = child.communicate(timeout=STALL_SECONDS / 2)
+    finally:
+        child.kill()
+
+    assert one_safe_line(child.returncode, stdout, stderr) == {"weekly": None, "why": "failed"}
 
 
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT], ids=["SIGTERM", "SIGHUP", "SIGINT"])

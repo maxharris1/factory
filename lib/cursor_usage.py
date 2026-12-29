@@ -42,11 +42,13 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 
 ENDPOINT = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage"
 DEADLINE_SECONDS = 20.0
+TICK_SECONDS = 0.25
 TIMEOUT_SECONDS = 5.0
 MAX_BYTES = 256 * 1024
 WHY = ("no login", "refused", "timed out", "too much output", "unexpected reply", "no number", "failed")
@@ -59,13 +61,18 @@ class _Stopped(BaseException):
     pass
 
 
-def _ignore_signals() -> None:
+def _handle_signals(handler: object) -> None:
     for signum in SIGNALS:
-        signal.signal(signum, signal.SIG_IGN)
+        signal.signal(signum, handler)
+
+
+def _drop(signum: int, frame: object) -> None:
+    pass
 
 
 def _stop(signum: int, frame: object) -> None:
-    _ignore_signals()
+    # Not SIG_IGN: CPython prints to stderr when a signal it already noted has become ignored.
+    _handle_signals(_drop)
     raise _Stopped(signum)
 
 
@@ -197,19 +204,28 @@ def read_usage(url: str) -> dict:
 
 
 def run(url: str) -> int:
+    deadline = time.monotonic() + DEADLINE_SECONDS
+
+    def tick(signum: int, frame: object) -> None:
+        if time.monotonic() >= deadline:
+            _stop(signum, frame)
+
     try:
         try:
-            for signum in SIGNALS:
-                signal.signal(signum, _stop)
-            signal.setitimer(signal.ITIMER_REAL, DEADLINE_SECONDS)
+            _handle_signals(_stop)
+            signal.signal(signal.SIGALRM, tick)
+            # CPython can note a signal just before a system call blocks, and the call then waits
+            # its full time before the handler runs. Each tick interrupts the call.
+            signal.setitimer(signal.ITIMER_REAL, TICK_SECONDS, TICK_SECONDS)
             outcome = read_usage(url)
         finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            _ignore_signals()
+            _handle_signals(_drop)
     except _Stopped as stopped:
         outcome = _no("timed out" if stopped.args[0] == signal.SIGALRM else "failed")
     except BaseException:
         outcome = _no("failed")
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    _handle_signals(signal.SIG_IGN)
     sys.stdout.write(json.dumps(outcome, allow_nan=False) + "\n")
     return 0
 
