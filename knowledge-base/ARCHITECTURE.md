@@ -113,6 +113,12 @@ all its own parts are done. With no such replacement the parent stays open.
 While a ticket whose plan proposed a split still has a live PR, its issue stays open even
 if every filed part is done ([close tests](../tests/test_split_parent_close.py)).
 
+When the [feeder](../lib/feeder/runner.py) needs a new Linear branch, it uses the
+issue's `gitBranchName` verbatim for the branch, PR head and ownership record.
+If the name is missing, invalid or names a different ticket, strict intake leaves
+the ticket in `waiting-blocked` with the reason
+([branch and retry tests](../tests/test_linear_branch_identity.py)).
+
 The [feeder](../lib/feeder/runner.py) reads `split_lineage` once per poll.
 A `Conflicts with` edge that names a split parent's issue or PR then holds against
 every recorded descendant, in either admission order
