@@ -43,3 +43,18 @@ def test_pilot_is_pinned_and_checks_teardown():
     assert "db reset --local" in exercise
     assert "edge-check.mjs" in exercise
     assert "scripts/check-local-crm.sh" in script
+
+
+def test_hosted_rootless_launcher_verified_before_it_can_run():
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["prove"]["steps"]
+    setup, launch = (step["run"] for step in steps)
+    assert "docker-ce-rootless-extras" not in setup
+    assert "fuse-overlayfs rootlesskit" in setup
+    assert "sudo chmod 700 /home/crmproof" in setup
+    assert "raw.githubusercontent.com/moby/moby/v28.0.4/contrib/dockerd-rootless.sh" in launch
+    assert re.search(r"[0-9a-f]{64}  bin/dockerd-rootless.sh' [|] sha256sum -c -", launch)
+    markers = [
+        "sudo -u crmproof env -i", "curl --fail", "sha256sum -c -",
+        "chmod 700 bin/dockerd-rootless.sh", 'export PATH="$HOME/bin:$PATH"', "bash factory/scripts/crm_pilot/prove.sh",
+    ]
+    assert [launch.index(m) for m in markers] == sorted(launch.index(m) for m in markers)

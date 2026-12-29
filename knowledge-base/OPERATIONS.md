@@ -133,7 +133,12 @@ separate non-admin account with private rootless Docker. It uses no
 provider login or deployment environment. It never enrolls a machine,
 selects a reviewer, retries QA or changes a merge hold.
 
-The [launcher](../scripts/crm_pilot/prove.sh) pins a public CRM revision
+Ubuntu supplies RootlessKit. The unprivileged account downloads only
+[Moby's rootless launcher](https://github.com/moby/moby/blob/v28.0.4/contrib/dockerd-rootless.sh).
+The workflow checks its SHA-256 before execution. The hosted image supplies
+the engine. A missing package or failed digest check stops the job.
+
+The [pilot](../scripts/crm_pilot/prove.sh) pins a public CRM revision
 containing the offline Edge dependencies. Changing that pin requires
 review of the exact source. The [exercise](../scripts/crm_pilot/exercise.sh)
 requires both Edge Functions to reach their own authentication code,
