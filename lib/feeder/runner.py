@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass, replace
 from functools import partial
 from typing import NamedTuple, NoReturn, Protocol, TypeVar
 
-from lib import attention, intake_pause, lane_limit, live_settings, merged_sources, ownership
+from lib import attention, github_actions, intake_pause, lane_limit, live_settings, merged_sources, ownership
 from lib.branch_stack import OpenPull, stack_wait, stacked_pulls
 from lib.device_pool import account_loads, free_slots, harness_placeable, placement_blocked, slots_in_use
 from lib.device_sync import Blocked
@@ -120,7 +120,6 @@ from lib.feeder_gates import (
     stacked_lines,
 )
 from lib.followups import FollowupIssueSnapshot, has_marker, split_marker_plans, split_parent
-from lib.github_actions import TIMEOUT_SECONDS
 from lib.journeys import NO_VERIFY, map_ids, map_problems, qa_plan
 from lib.main_fix import (
     MAIN_FIX_TABLE,
@@ -176,6 +175,7 @@ SPLIT_RECHECK_MAX_PER_CYCLE = 5  # cap due rechecks per repo per poll to stay we
 FACTORY_LABEL = "factory"
 
 INTAKE_REFUSED = "intake-refused"  # needs_attention reason
+LINEAR_BRANCH_INVALID = "linear-branch-invalid"
 TARGET_BRANCH_MISSING = "target-branch-missing"
 
 LINEAR_PRIORITIES = (1, 2, 3, 4)  # Urgent, High, Medium, Low; 0 is no priority
@@ -196,7 +196,7 @@ _FED_WITHOUT_JOB = f"""
 """
 
 SKILL_WALK_READS = 64
-CLAIM_SECONDS = 15 * TIMEOUT_SECONDS
+CLAIM_SECONDS = 15 * github_actions.TIMEOUT_SECONDS
 
 _FEED_BEGUN = (
     f"FROM {FEEDER_TABLE} WHERE repo = ? AND issue = ? "
@@ -456,6 +456,24 @@ class _StateWrite(NamedTuple):
 class _DepthPark(NamedTuple):
     label_applied_at: float | None
     released: bool
+
+
+def validate_linear_branch(branch: object, *, issue_key: str | None = None) -> str | None:
+    ticket = issue_key or "Linear issue"
+    if not isinstance(branch, str) or not branch:
+        return f"{ticket} has no gitBranchName (got {branch!r})"
+    name = f"{ticket} gitBranchName {branch!r}"
+    if any(ch.isspace() for ch in branch):
+        return f"{name} contains whitespace"
+    if ".." in branch:
+        return f"{name} contains '..'"
+    if branch.startswith("refs/"):
+        return f"{name} must be a branch name without the 'refs/' prefix"
+    if not _BRANCH.fullmatch(branch) or not github_actions._github_branch(branch):
+        return f"{name} is not a valid feeder branch name"
+    if issue_key is not None and not ownership.names_ticket(branch, issue_key):
+        return f"{name} must name ticket {issue_key}"
+    return None
 
 
 def _has_backlog_label(context: FactoryContext, issue: IntakeIssue) -> bool:
@@ -1321,7 +1339,7 @@ class Feeder:
                         issue=issue,
                         lines=gate_lines(issue),
                         template=parse_intake(
-                            issue.body, issue.labels, head=self._branch_for(issue), issue=issue,
+                            issue.body, issue.labels, head=self._head_branch_for(issue), issue=issue,
                         ),
                     )
                 )
@@ -1598,7 +1616,7 @@ class Feeder:
         branch = (owned and owned.active and owned.branch) or self._branch_for(issue)
         if project.shared_repo:
             number, found = self._own_pull(issue, branch)
-            self._claim(issue, number)
+            self._claim(issue, number, branch)
         else:
             number = self.github.find_pull(repo, branch)
             found = number is not None or self.github.branch_sha(repo, branch) is not None
@@ -1648,7 +1666,7 @@ class Feeder:
         owned = self._owned(issue)
         return owned is not None and owned.active and owned.source == "takeover"
 
-    def _claim(self, issue: IntakeIssue, number: int | None) -> None:
+    def _claim(self, issue: IntakeIssue, number: int | None, branch: str) -> None:
         """Record a ticket of a shared repo as ours, before the first write about it."""
         owned = self._owned(issue)
         if issue.repo.lower() not in self._shared or (owned is not None and owned.active):
@@ -1659,7 +1677,7 @@ class Feeder:
                 connection, issue.repo, issue.key, slug=self.config.factory_owner, state="owned", source="feeder",
                 now=self.queue.now(),
                 ticket_id=issue.key if issue.tracker == "linear" else number and str(number),
-                pr_number=None if number is None else str(number), branch=self._branch_for(issue),
+                pr_number=None if number is None else str(number), branch=branch,
                 linear_id=issue.linear_id,
             )
 
@@ -3472,7 +3490,7 @@ class Feeder:
             if wait is not None:
                 raise _Held(wait, number)
         self._start_feed(candidate, number)
-        self._claim(issue, number)
+        self._claim(issue, number, branch)
         parent = self._stack_parent(row, repo, base, tips)
         risk = str(row["risk"])
         if risk not in ("low", "high"):
@@ -3818,11 +3836,19 @@ class Feeder:
             _bare_author(key) for key, bots in table.items() if ORCHESTRATOR in bots
         )
 
+    def _head_branch_for(self, issue: IntakeIssue) -> str | None:
+        try:
+            return self._branch_for(issue)
+        except _Held:
+            return None
+
     def _branch_for(self, issue: IntakeIssue) -> str:
         if issue.tracker == "linear":
-            if issue.branch and _BRANCH.fullmatch(issue.branch):
-                return issue.branch
-            return f"factory/{issue.key.lower()}"
+            reason = validate_linear_branch(issue.branch, issue_key=issue.key)
+            if reason is not None:
+                raise _Held(Wait(reason, LINEAR_BRANCH_INVALID))
+            assert issue.branch is not None
+            return issue.branch
         return self._issue_branch(issue.repo, issue.key)
 
     def _issue_branch(self, repo: str, number: str) -> str:

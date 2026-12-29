@@ -32,7 +32,7 @@ Ask one question at a time with options and a default when outcome, scope, fidel
 
 ## Phase 2. Executive alignment brief
 
-Summarize substantial scope, exclusions, decisions, proof, slices, fidelity and fixture gaps. Seek sign-off once if needed. Drafting grants no filing authority. Source scope changes.
+Summarize substantial scope, exclusions, decisions, proof, slices, fidelity and fixture gaps. Seek sign-off once if needed. A draft request is not filing authority. Source scope changes.
 
 ## Phase 3. Pre-slice and write
 

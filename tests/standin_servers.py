@@ -871,7 +871,7 @@ class StandIn:
         return self._linear_facts(item) | {
             "__typename": "Issue", "identifier": item.identifier, "title": item.title,
             "description": item.description, "url": f"https://linear.app/team/issue/{item.identifier}",
-            "branchName": item.branch, "priority": 0, "creator": {"id": item.creator},
+            "parent": None, "branchName": item.branch, "priority": 0, "creator": {"id": item.creator},
             "state": _state_node(item.state),
             "team": {"id": "team-1", "key": item.identifier.partition("-")[0],
                      "states": connection([_state_node(name) for name, _, _ in STATES])},
