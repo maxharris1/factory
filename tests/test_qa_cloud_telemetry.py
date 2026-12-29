@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from lib import cloud_telemetry as cloud
+from lib import cloud_telemetry_collector as collect
 from lib import qa_cloud, telemetry
 from lib.browser_stream import FrameStore
 from lib.commands import qa as qa_command
@@ -974,3 +975,207 @@ def test_late_hand_over_keeps_the_events_of_a_finished_row(tmp_path, monkeypatch
     lab.worker._owe_activity(row)
     lab.worker.stream_activity()
     assert (handover.records(), stored()) == (records, [("claude", *final)])
+
+
+def lane_snapshot(lab, lane):
+    with lab.run.queue.connect() as connection:
+        (row,) = map(dict, connection.execute(
+            "SELECT * FROM job_telemetry WHERE job_id = ?", (lane.lane_id,)
+        ))
+    return row, (Path(row["replay_dir"]) / "stream.jsonl").read_bytes()
+
+
+def replay_call_ids(stream):
+    return [record["call_id"] for record in map(json.loads, stream.splitlines()) if record["kind"] == "tool_start"]
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["same-worker", "restarted"])
+@pytest.mark.parametrize(("runner", "tool"), [("claude-cloud", "Write"), ("cursor-cloud", "edit")])
+def test_retried_cloud_lane_isolates_each_attempt(tmp_path, replay_root, runner, tool, restart):
+    lab, first = qa._followed_lab(tmp_path, qa._progress_env(replay_root), runner)
+    edits = qa._edits(runner, "original")
+    qa._put_batch(lab, first, 1, *edits)
+    qa._settle_followers(lab)
+    lab.broken[(0, 1)] = lambda result: result.pop("commit")
+    lab.silent = {(0, 2)}
+    lab.tick(2)
+
+    dropped, retry = lab.worker._lanes(first.run_id)
+    assert (dropped.state, retry.state, retry.attempt, retry.lane_no) == ("dropped", "running", 2, 2)
+    assert retry.lane_id != first.lane_id
+    assert qa._final_row(lab, first.lane_id) == (True, *qa._LANE_EXITS["dropped"], {tool: 1})
+    before, original = lane_snapshot(lab, first)
+    assert replay_call_ids(original) == ["original"]
+    lab.storage.listed.clear()
+    qa._put_batch(lab, retry, 1, *qa._edits(runner, "retry"))
+    qa._settle_followers(lab)
+    assert qa._final_row(lab, retry.lane_id) == (False, None, None, {tool: 1})
+    if restart:
+        qa._restart(lab)
+
+    next_seq = len(edits) + 1
+    qa._put_batch(lab, first, next_seq, *qa._edits(runner, "late"), batch=2)
+    qa._put_batch(lab, retry, next_seq, *qa._edits(runner, "resumed"), batch=2)
+    qa._put_batch(lab, retry, 2 * len(edits) + 1, *qa._edits(runner, "misbound"), job_id=first.lane_id, batch=3)
+    qa._settle_followers(lab)
+    assert any("refused: job_id_mismatch" in line for line in lab.logs)
+    lab.silent.clear()
+    lab.tick(2)
+
+    assert lab.header()["result"] == "PASS"
+    assert lab.lanes()[1][3] == "reported"
+    assert set(qa._telemetry_listings(lab)) == {cloud.telemetry_prefix(lane_prefix(qa.REPO, retry.run_id, 2), 2)}
+    assert lane_snapshot(lab, first) == (before, original)
+    assert qa._final_row(lab, retry.lane_id) == (True, *qa._LANE_EXITS["reported"], {tool: 2})
+    after, stream = lane_snapshot(lab, retry)
+    assert before["parent_job_id"] == after["parent_job_id"] == first.job_id
+    assert before["replay_dir"] != after["replay_dir"]
+    assert after["events"] == 2 * len(edits)
+    assert replay_call_ids(stream) == ["retry", "resumed"]
+
+
+@pytest.mark.parametrize("state", ["reported", "cancelled", "timed-out"])
+@pytest.mark.parametrize(("runner", "tool"), [("claude-cloud", "Write"), ("cursor-cloud", "edit")])
+def test_final_cloud_row_survives_late_batches_restart_and_sweep(tmp_path, replay_root, monkeypatch, runner, tool, state):
+    lab = qa.Lab(tmp_path, lanes=1, runners=(runner,), gate="block")
+    lab.worker.environ = qa._progress_env(replay_root)
+    qa._ready_thread(lab)
+    lab.silent.add((0, 1))
+    lab.tick()
+    lane = qa._only_lane(lab)
+    assert lane.runner == runner
+    if state == "reported":
+        lab.silent.clear()
+    elif state == "cancelled":
+        qa._cancel_by_new_head(lab)
+    else:
+        lab.run.now[0] = lane.started_at + 300
+    edits = qa._edits(runner, "final")
+    qa._put_batch(lab, lane, 1, *edits, final=True)
+    lab.tick()
+
+    assert qa._only_lane(lab).state == state
+    assert qa._final_row(lab, lane.lane_id) == (True, *qa._LANE_EXITS[state], {tool: 1})
+    row, stream = lane_snapshot(lab, lane)
+    assert row["events"] == len(edits)
+    assert replay_call_ids(stream) == ["final"]
+    qa._put_batch(lab, lane, len(edits) + 1, *qa._edits(runner, "late"), batch=2, turns=99)
+    lab.tick()
+    lab.worker.poll_followers()
+    lab.worker.stream_activity()
+    assert lane_snapshot(lab, lane) == (row, stream)
+    qa._restart(lab)
+    lab.tick()
+
+    at_delete = []
+    delete = lab.storage.delete_prefix
+
+    def record_delete(prefix):
+        at_delete.append(lane_snapshot(lab, lane))
+        return delete(prefix)
+
+    monkeypatch.setattr(lab.storage, "delete_prefix", record_delete)
+    lab.run.dispatcher.record_terminal(qa.REPO, lab.run.thread.base.ticket_id, "merged")
+    lab.worker.sweep_bucket()
+    assert at_delete == [(row, stream)]
+    assert not qa.run_objects(lab, lane.run_id)
+    assert lane_snapshot(lab, lane) == (row, stream)
+
+
+def test_cloud_qa_telemetry_link_is_scoped_by_the_store_and_never_published(request, tmp_path, replay_root, no_rest):
+    lab, brief = launch_cloud_lane(request, tmp_path, "claude-cloud", False, qa._progress_env(replay_root))
+    config = qa._collector_config(brief)
+    fields = config["fields"]
+    signed = [fields[name] for name in ("policy", "x-amz-credential", "x-amz-signature")]
+    (lane,) = lab.worker._lanes("run-784-claude-cloud")
+    root = lane_prefix(qa.REPO, lane.run_id, lane.lane_no)
+    statuses = []
+
+    class Handler(parity.FakeS3Handler):
+        def send_response(self, code, message=None):
+            statuses.append(code)
+            super().send_response(code, message)
+
+    with parity.PolicyS3() as store, contextlib.ExitStack() as stack:
+        store.RequestHandlerClass = Handler
+        threading.Thread(target=store.serve_forever, daemon=True).start()
+        stack.callback(store.shutdown)
+        box = cloud_box(store, tmp_path / "box", config)
+        box.write(parity.said("collector " + " ".join([store.url, *signed])))
+        assert box.collector().pump()
+        (key,) = store.objects
+        raw = store.objects[key]
+        assert key == cloud.batch_key(config["prefix"], 1, 1)
+        assert b"collector" in raw and not any(value.encode() in raw for value in [store.url, *signed])
+        for other in (
+            cloud.telemetry_prefix(lane_prefix(qa.REPO, lane.run_id, 2), 1),
+            cloud.telemetry_prefix(lane_prefix(qa.REPO, "other-run", 1), 1),
+            cloud.telemetry_prefix(root, 2), root,
+        ):
+            assert not collect.post_multipart(store.url, fields, cloud.batch_key(other, 1, 1), raw, 5)
+        assert statuses == [204, 403, 403, 403, 403]
+        assert store.objects == {key: raw}
+        lab.storage.objects[key] = raw
+
+    qa._put_batch(lab, lane, 2, parity.said("host " + " ".join([config["url"], *signed]), "msg_2"), batch=2)
+    qa._settle_followers(lab)
+    live, records = live_lane(lab)
+    assert live["events"] == 2
+    assert [record["text"].split()[0] for record in records] == ["collector", "host"]
+    qa._assert_reports_pass(lab)
+    row, stream = lane_snapshot(lab, lane)
+    state = telemetry.state_dir(lane.lane_id, "qa", lab.run.queue.path, lab.worker.environ)
+    log = (state / telemetry.RAW_LOG_NAME).read_text()
+    assert "collector" in log and "host" in log
+    published = json.dumps([lab.logs, lab.posted, live, records, row]) + stream.decode() + log
+    assert not any(value in published for value in [config["url"], store.url, *signed])
+
+
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL"])
+@pytest.mark.parametrize("failure", ["upload-refused", "refused-batches", "poll", "finish"])
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_telemetry_failure_leaves_the_lane_verdict_unchanged(request, tmp_path, monkeypatch, runner, failure, verdict):
+    def report(lab):
+        if verdict == "FAIL":
+            lab.head_outcome["qa-1"] = "failed"
+        lab.silent.clear()
+        lab.tick(4)
+        qa.assert_no_signed_link(lab)
+        return lab.header()["result"], lab.run.rows("SELECT state, reason, result FROM qa_lanes ORDER BY lane_no")
+
+    off, _ = qa._followed_lab(tmp_path / "off", {telemetry.TELEMETRY_ENV: "off"}, runner)
+    baseline = report(off)
+    assert baseline[0] == verdict
+    assert not qa._telemetry_listings(off)
+
+    lab, lane = qa._followed_lab(tmp_path / "on", {}, runner)
+    config = qa._collector_config(lab.launched()[0].brief)
+    if failure == "upload-refused":
+        store = request.getfixturevalue("s3")
+        box = cloud_box(store, tmp_path / "box", config)
+        box.write(parity.said("upload") if runner == "claude-cloud" else parity.wrote("upload"))
+        store.refuse = 1
+        assert not box.collector().pump()
+        assert store.refuse == 0 and not store.objects
+    elif failure == "refused-batches":
+        prefix = config["prefix"]
+        lab.storage.objects[cloud.batch_key(prefix, 1, 1)] = b"x" * (cloud.BATCH_MAX_BYTES + 1)
+        qa._put_batch(lab, lane, 2, said("wrong lane"), job_id="other")
+        qa._put_batch(lab, lane, 3, said("wrong attempt"), attempt=2)
+        lab.storage.objects[cloud.batch_key(prefix, 4, 4)] = b"{"
+    else:
+        def fail(*args, **kwargs):
+            raise RuntimeError(config["url"])
+
+        qa._put_batch(lab, lane, 1, *qa._edits(runner, "edit"))
+        monkeypatch.setattr(cloud.CloudRunFollower, "poll_once" if failure == "poll" else "finish", fail)
+
+    qa._settle_followers(lab)
+    assert qa._telemetry_listings(lab) or failure == "poll"
+    if failure == "refused-batches":
+        for reason in ("not fetched (StorageError)", "job_id_mismatch", "attempt_mismatch", "invalid_header"):
+            assert any(line.endswith(reason) for line in lab.logs)
+        assert not qa.lane_telemetry(lab)
+    assert report(lab) == baseline
+    if failure in ("poll", "finish"):
+        assert f"qa lane 1 of {lane.run_id}: telemetry follower {failure} failed (RuntimeError)" in lab.logs
