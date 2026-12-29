@@ -355,3 +355,41 @@ def test_a_failed_target_read_keeps_only_that_tickets_flag(tmp_path: Path) -> No
     assert rows(tmp_path / "orch.db")["7"]["state"] == "fed"
     assert rows(tmp_path / "orch.db")["8"]["state"] == "waiting-blocked"
     assert flags(tmp_path) == {(HOME, "8", "target-branch-missing")}
+
+
+@pytest.mark.parametrize("mention", [
+    "AUT-4", "[AUT-4](https://linear.app/x/issue/AUT-4/group)", '<issue label="AUT-4" />',
+])
+def test_review_group_routes_to_linear_parent(tmp_path: Path, mention: str) -> None:
+    github, linear = FakeGitHub(), FakeLinear()
+    branch = "max/aut-4-review"
+    github.branches[(LINEAR_REPO, branch)] = TARGET_SHA
+    feeder, _, _, _ = make_feeder(
+        tmp_path, orch=LINEAR_ORCH, github=github, linear=linear, factory_text=LINEAR_FACTORY_MD
+    )
+    ticket = linear_ticket(targeted(f"Review group: {mention}\nTarget branch: `{branch}`"))
+    linear.issues = [replace(ticket, parent_identifier="AUT-4", parent_branch=branch)]
+    assert len(feeder.feed_once().fed) == 1
+    assert pull_on(github, ticket.branch)["base"] == branch
+    assert f"Review group AUT-4 integrates on `{branch}`" in linear.posted["uuid-AUT-7"][0].body
+
+
+@pytest.mark.parametrize(("group", "target", "parent"), [
+    ("AUT-4", "max/aut-4-review", None),
+    ("AUT-4", "max/aut-4-review", "AUT-5"),
+    ("AUT-4", "max/aut-4-stale", "AUT-4"),
+    ("AUT-4", "default", "AUT-4"),
+    ("AUT-4", "dev", "AUT-4"),
+    ("AUT-4\nReview group: AUT-4", "max/aut-4-review", "AUT-4"),
+    ("", "max/aut-4-review", "AUT-4"),
+])
+def test_wrong_group_refused_before_writes(tmp_path: Path, group: str, target: str, parent: str | None) -> None:
+    github, linear = FakeGitHub(), FakeLinear()
+    github.branches[(LINEAR_REPO, target)] = TARGET_SHA
+    feeder, _, _, _ = make_feeder(
+        tmp_path, orch=LINEAR_ORCH, github=github, linear=linear, factory_text=LINEAR_FACTORY_MD
+    )
+    ticket = linear_ticket(targeted(f"Review group: {group}\nTarget branch: {target}"))
+    linear.issues = [replace(ticket, parent_identifier=parent, parent_branch="max/aut-4-review")]
+    assert feeder.feed_once().refused == 1
+    assert not github.commits and not github.pulls and not github.posted

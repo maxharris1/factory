@@ -105,6 +105,7 @@ LINEAR_HISTORY_QUERY = (
 # uses (poll_source.py LINEAR_ISSUE_QUERY), so the node key is gitBranchName.
 _LINEAR_INTAKE_SELECTION = (
     "{ nodes { id identifier title description url gitBranchName: branchName priority createdAt "
+    "parent { identifier gitBranchName: branchName } "
     "project { id } assignee { id } creator { id } "
     "labels(first: 20) { nodes { name } } "
     f"history(first: 25) {_HISTORY_FIELDS} "
@@ -1010,6 +1011,9 @@ class LinearIntakeClient:
             priority = node.get("priority")
             project = (node.get("project") or {}).get("id")
             assignee = (node.get("assignee") or {}).get("id")
+            parent = node.get("parent")
+            if not isinstance(parent, dict):
+                parent = {}
             found.append(
                 IntakeIssue(
                     repo=repo,
@@ -1027,6 +1031,8 @@ class LinearIntakeClient:
                     url=_text(node.get("url")) or None,
                     linear_id=issue_id,
                     branch=_text(node.get("gitBranchName")) or None,
+                    parent_identifier=_text(parent.get("identifier")) or None,
+                    parent_branch=_text(parent.get("gitBranchName")) or None,
                     priority=priority if isinstance(priority, int) else None,
                     blocked_by=_linear_blockers(self._relations(issue_id, node)),
                     linear_project=project if isinstance(project, str) else None,
