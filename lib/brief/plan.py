@@ -49,6 +49,9 @@ def lead(job: Job, facts: dict, mode: str | None = None) -> Lead:
             "3. Estimate all added and deleted lines in all files: production code, tests, test fixtures, "
             "snapshots, and docs. Put `Estimate: <n>` on its own line in the plan body before any "
             "`## Proposed split`. `orch job done` requires it.",
+            "   Optional, on the next line: `Breakdown: production=<n> tests=<n> fixtures=<n> docs=<n>`, "
+            "summing to the estimate, with snapshots under fixtures and all other lines under docs. "
+            "It explains a size stop and never changes the size.",
             "4. The size check multiplies the estimate by "
             f"{padding_text(facts['plan_padding_factor'])} and rounds up. "
             f"Above {facts['plan_max_lines']} lines or {facts['plan_max_criteria']} criteria, add a "
