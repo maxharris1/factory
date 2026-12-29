@@ -14,6 +14,7 @@ from lib.factory_md import HoldConfig, effective_estimate, padded_estimate, pars
 from lib.feeder import parse_intake
 from lib.dispatch.types import AlreadyMergedShip, TrackedTicket
 from lib.followups import SplitPart, has_marker, proposed_split, split_link_marker, split_parts
+from lib.handoff import Breakdown, plan_breakdown, plan_deletions, plan_estimate
 from lib.queue import Job
 from tests.test_approver_credential import APP_BOT, MAX, grok_wakes
 from tests.test_brief import FACTORY_MD, FACTORY_ROOT
@@ -111,17 +112,17 @@ def test_deletions_count_a_tenth_rounded_up(estimate: int, deletions: int | None
 
 
 @pytest.mark.parametrize(
-    ("settings", "estimate", "outcome", "padding"),
+    ("settings", "estimate", "outcome", "padding", "stop"),
     [
-        ({}, 250, "queued-plan-build", ""),
-        ({}, 251, "waiting-max-size", "estimate=251 x1.6=402 (line 400)"),
-        (CUSTOM, 80, "queued-plan-build", ""),
-        (CUSTOM, 81, "waiting-max-size", "estimate=81 x1.25=102 (line 100)"),
-        (NEAR, 80, "waiting-max-size", "estimate=80 x1.250001=101 (line 100)"),
+        ({}, 250, "queued-plan-build", "", ""),
+        ({}, 251, "waiting-max-size", "estimate=251 x1.6=402 (line 400)", "padded 402 over line 400"),
+        (CUSTOM, 80, "queued-plan-build", "", ""),
+        (CUSTOM, 81, "waiting-max-size", "estimate=81 x1.25=102 (line 100)", "padded 102 over line 100"),
+        (NEAR, 80, "waiting-max-size", "estimate=80 x1.250001=101 (line 100)", "padded 101 over line 100"),
     ],
 )
 def test_the_line_sits_between_the_padded_estimates(
-    tmp_path: Path, settings: dict, estimate: int, outcome: str, padding: str
+    tmp_path: Path, settings: dict, estimate: int, outcome: str, padding: str, stop: str
 ) -> None:
     flow = SizeFlow(tmp_path, **settings)
 
@@ -138,7 +139,8 @@ def test_the_line_sits_between_the_padded_estimates(
     assert job_count(flow.queue, "build") == 0
     [wake] = size_wakes(flow)
     assert wake["detail"] == (
-        f"plan-over-size: {padding}, criteria=2 (line 5), {PR}500\n{SPLIT.strip()}"
+        f"plan-over-size: {padding}, criteria=2 (line 5), {PR}500\n"
+        f"breakdown: unavailable (none given)\nstop: {stop}\n{SPLIT.strip()}"
     )
 
 
@@ -165,7 +167,9 @@ def test_the_project_sets_its_own_line(tmp_path: Path) -> None:
     assert flow.plan("500", "ac=met", estimated(40, "Plan.\n")) == "waiting-max-size"
     [wake] = size_wakes(flow)
     assert wake["detail"] == (
-        f"plan-over-size: estimate=40 x1.6=64 (line 50), criteria=2 (line 1), {PR}500\nno split proposed"
+        f"plan-over-size: estimate=40 x1.6=64 (line 50), criteria=2 (line 1), {PR}500\n"
+        "breakdown: unavailable (none given)\nstop: padded 64 over line 50; criteria 2 over line 1\n"
+        "no split proposed"
     )
 
 
@@ -667,6 +671,177 @@ def test_zero_or_out_of_range_deletions_keep_the_plain_estimate(tmp_path: Path, 
 
     [wake] = size_wakes(flow)
     assert wake["detail"].startswith("plan-over-size: estimate=251 x1.6=402 (line 400), criteria=2 (line 5), ")
+
+
+@pytest.mark.parametrize(
+    ("line", "breakdown"),
+    [
+        (
+            "Breakdown: production=120 tests=80 fixtures=700 docs=100",
+            Breakdown((("production", 120), ("tests", 80), ("fixtures", 700), ("docs", 100))),
+        ),
+        ("  Breakdown:  docs=0   tests=1000  ", Breakdown((("tests", 1000), ("docs", 0)))),
+        ("Breakdown: fixtures=900", Breakdown((("fixtures", 900),), "inconsistent")),
+        ("Breakdown: fixtures=1000\nBreakdown: tests=5", Breakdown((("fixtures", 1000),))),
+        ("The breakdown: tests=1000", Breakdown((), "none given")),
+    ],
+    ids=["all", "subset-any-order", "sum-off", "first-line-wins", "prose"],
+)
+def test_breakdown_parses_each_category_and_any_subset(line: str, breakdown: Breakdown) -> None:
+    body = f"Estimate: 1000\n{line}\n\n{PLAN_BODY}"
+
+    assert plan_breakdown(body) == breakdown
+    assert plan_estimate(body) == 1000
+
+
+@pytest.mark.parametrize("plan_mode", ["full", "light"])
+def test_the_plan_brief_asks_for_an_optional_breakdown(plan_mode: str) -> None:
+    text = render_brief(
+        brief_job("plan", plan_mode=plan_mode), bot="claude-bot", factory_root=FACTORY_ROOT, context=None
+    )
+
+    estimate, ask = text[text.index("3. Estimate "):].splitlines()[:2]
+    assert "Put `Estimate: <n>`" in estimate and "`orch job done` requires it." in estimate
+    assert "Optional" in ask and "`Breakdown: production=<n> tests=<n> fixtures=<n> docs=<n>`" in ask
+    assert "never changes the size" in ask
+
+
+@pytest.mark.parametrize(
+    ("criteria", "sizes", "first", "breakdown", "stop"),
+    [
+        (
+            2,
+            "Estimate: 251",
+            "estimate=251 x1.6=402 (line 400), criteria=2 (line 5)",
+            "unavailable (none given)",
+            "padded 402 over line 400",
+        ),
+        (
+            2,
+            "Estimate: 1000\nDeletions: 500\nBreakdown: production=120 tests=80 fixtures=700 docs=100",
+            "estimate=1000 deletions=500 effective=550 x1.6=880 (line 400), criteria=2 (line 5)",
+            "production=120 tests=80 fixtures=700 docs=100 (sums to estimate 1000)",
+            "padded 880 over line 400",
+        ),
+        (
+            6,
+            "Estimate: 10\nBreakdown: production=4 tests=6",
+            "estimate=10 x1.6=16 (line 400), criteria=6 (line 5)",
+            "production=4 tests=6 (sums to estimate 10)",
+            "criteria 6 over line 5",
+        ),
+    ],
+    ids=["plain", "deletions", "criteria-only"],
+)
+def test_the_size_wake_audits_total_breakdown_credit_padding_line_and_stop(
+    tmp_path: Path, criteria: int, sizes: str, first: str, breakdown: str, stop: str
+) -> None:
+    flow = SizeFlow(tmp_path, criteria=criteria)
+
+    assert flow.plan("500", "ac=met", f"{sizes}\n\n{PLAN_BODY}") == "waiting-max-size"
+
+    [wake] = size_wakes(flow)
+    assert wake["detail"] == (
+        f"plan-over-size: {first}, {PR}500\nbreakdown: {breakdown}\nstop: {stop}\n{SPLIT.strip()}"
+    )
+    assert wake["detail"].count("deletions=") == ("Deletions:" in sizes)
+
+
+@pytest.mark.parametrize(
+    ("max_lines", "first", "stop"),
+    [
+        (
+            400,
+            "estimate=300 x1.6=480 (line 400), criteria=2 (line 5)",
+            "padded 480 over line 400; auto-split rejected",
+        ),
+        (1000, "auto-split rejected", "auto-split rejected"),
+    ],
+    ids=["still-over", "line-raised-since"],
+)
+def test_the_size_wake_of_a_rejected_split_audits_it_too(
+    tmp_path: Path, max_lines: int, first: str, stop: str
+) -> None:
+    flow = SplitFlow(tmp_path, fail_at=1)
+    body = f"Estimate: 300\nBreakdown: production=300\n\n{SPLIT_BODY}"
+    assert flow.plan("500", "ac=met", body) == "auto-split"
+    assert flow.state()["workflow_state"] == "plan-check"
+    flow.intake_label = None
+    flow.factory = replace(flow.factory, plan_max_lines=max_lines)
+
+    flow.poll()
+
+    assert flow.state()["workflow_state"] == "waiting-max"
+    [wake] = size_wakes(flow)
+    assert wake["detail"].splitlines()[:3] == [
+        f"plan-over-size: {first}, {PR}500",
+        "breakdown: production=300 (sums to estimate 300)",
+        f"stop: {stop}",
+    ]
+
+
+def sized(tmp_path: Path, name: str, estimate: int, line: str = "") -> tuple[str, list[str]]:
+    root = tmp_path / name
+    root.mkdir()
+    flow = SizeFlow(root)
+    body = f"Estimate: {estimate}\n{line}\n\n{PLAN_BODY}"
+    plain = f"Estimate: {estimate}\n\n{PLAN_BODY}"
+    assert (plan_estimate(body), plan_deletions(body)) == (plan_estimate(plain), plan_deletions(plain))
+    outcome = flow.plan("500", "ac=met", body)
+    return outcome, [text for wake in size_wakes(flow) for text in wake["detail"].splitlines()]
+
+
+@pytest.mark.parametrize(("estimate", "outcome"), [(250, "queued-plan-build"), (251, "waiting-max-size")])
+def test_equal_totals_size_the_same_whatever_the_mix(tmp_path: Path, estimate: int, outcome: str) -> None:
+    bulk = estimate - 51
+    production_heavy = f"production={bulk} tests=40 fixtures=10 docs=1"
+    fixture_heavy = f"production=11 tests=40 fixtures={bulk}"
+
+    first, source_wake = sized(tmp_path, "production", estimate, f"Breakdown: {production_heavy}")
+    second, fixture_wake = sized(tmp_path, "fixtures", estimate, f"Breakdown: {fixture_heavy}")
+
+    assert first == second == outcome
+    if outcome == "queued-plan-build":
+        assert source_wake == fixture_wake == []
+        return
+    assert source_wake.pop(1) == f"breakdown: {production_heavy} (sums to estimate {estimate})"
+    assert fixture_wake.pop(1) == f"breakdown: {fixture_heavy} (sums to estimate {estimate})"
+    assert source_wake == fixture_wake
+
+
+@pytest.mark.parametrize("estimate", [250, 251])
+@pytest.mark.parametrize(
+    ("line", "why"),
+    [
+        ("", "none given"),
+        ("Breakdown:", "malformed"),
+        ("Breakdown: production=200 other=51", "malformed"),
+        ("Breakdown: tests=200 tests=51", "malformed"),
+        ("Breakdown: production=256 tests=-5", "malformed"),
+        ("Breakdown: tests=1,000", "malformed"),
+        ("Breakdown: tests=1234567890", "malformed"),
+        ("Breakdown: mostly fixtures", "malformed"),
+        ("Breakdown: production=100 tests=100", "inconsistent: sums to 200, estimate 251"),
+        ("Breakdown: production=100 tests=200", "inconsistent: sums to 300, estimate 251"),
+    ],
+    ids=[
+        "old-plan", "bare", "unknown-key", "duplicate-key", "negative", "comma", "ten-digits", "words",
+        "sum-under-the-line", "sum-over",
+    ],
+)
+def test_an_unusable_breakdown_is_unavailable_and_never_sizes(
+    tmp_path: Path, estimate: int, line: str, why: str
+) -> None:
+    outcome, wake = sized(tmp_path, "plan", estimate, line)
+
+    if estimate == 250:
+        assert (outcome, wake) == ("queued-plan-build", [])
+        return
+    assert outcome == "waiting-max-size"
+    assert "\n".join(wake) == (
+        f"plan-over-size: estimate=251 x1.6=402 (line 400), criteria=2 (line 5), {PR}500\n"
+        f"breakdown: unavailable ({why})\nstop: padded 402 over line 400\n{SPLIT.strip()}"
+    )
 
 
 def _part(*criteria: str, title: str = "Cleanup", risk: str | None = None) -> SplitPart:

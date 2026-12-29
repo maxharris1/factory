@@ -9,7 +9,8 @@ criterion it left unmapped. A verdict from an evidence-check review names
 check=qa-evidence. A plan states its expected changed lines in the
 body as an Estimate: <n> line, which plan_estimate reads, and may name
 the pure deletions within it as a Deletions: <n> line, which plan_deletions
-reads.
+reads. It may also explain the estimate in a Breakdown: line, which
+plan_breakdown reads and no size check uses.
 A qa reports a QA run at a full 40-character head (issue #758). It alone
 carries the QA_KEYS: result, cause, scope, lanes, env, runner, arm and attempt.
 cause (product or drift) says what a FAIL was.
@@ -22,7 +23,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from lib.schema import AUT0_REPO, HARNESSES, TICKETS
 
@@ -138,7 +139,9 @@ _UNSAT = re.compile(r"^ac-[1-9][0-9]*$")
 _NUMBER_TEXT = r"\s*([-+]?[0-9]\S*(?:\s+[0-9]\S*)*)"
 _ESTIMATE_LINE = re.compile(r"^Estimate:" + _NUMBER_TEXT)
 _DELETIONS_LINE = re.compile(r"^Deletions:" + _NUMBER_TEXT)
+_BREAKDOWN_LINE = re.compile(r"^Breakdown:(.*)")
 _ESTIMATE = re.compile(r"0|[1-9][0-9]{0,8}")
+BREAKDOWN_KEYS = ("production", "tests", "fixtures", "docs")
 
 
 class HandoffError(ValueError):
@@ -156,6 +159,16 @@ class Handoff:
 
     def as_dict(self) -> dict[str, str]:
         return dict(self.fields)
+
+
+@dataclass(frozen=True)
+class Breakdown:
+    counts: tuple[tuple[str, int], ...]
+    problem: str | None = None
+
+    @property
+    def total(self) -> int:
+        return sum(count for _, count in self.counts)
 
 
 def parse_header_line(line: str) -> dict[str, str]:
@@ -285,6 +298,27 @@ def plan_deletions(body: str) -> int | None:
     """The pure deletions within the estimate, from the first Deletions:
     line, by the plan_estimate rules (issue #4253)."""
     return _whole_number(_first_number_text(body, _DELETIONS_LINE))
+
+
+def plan_breakdown(body: str) -> Breakdown:
+    """The estimate by BREAKDOWN_KEYS, from the first Breakdown: line:
+    <key>=<n> words, each key at most once, that sum to plan_estimate.
+    fixtures includes snapshots; docs includes every other line."""
+    lines = (_BREAKDOWN_LINE.match(line.strip()) for line in body.splitlines())
+    match = next(filter(None, lines), None)
+    if match is None:
+        return Breakdown((), "none given")
+    found: dict[str, int] = {}
+    for word in match.group(1).split():
+        key, _, text = word.partition("=")
+        count = _whole_number(text)
+        if key not in BREAKDOWN_KEYS or key in found or count is None:
+            return Breakdown((), "malformed")
+        found[key] = count
+    if not found:
+        return Breakdown((), "malformed")
+    breakdown = Breakdown(tuple((key, found[key]) for key in BREAKDOWN_KEYS if key in found))
+    return breakdown if breakdown.total == plan_estimate(body) else replace(breakdown, problem="inconsistent")
 
 
 def _first_number_text(body: str, pattern: re.Pattern[str]) -> str | None:

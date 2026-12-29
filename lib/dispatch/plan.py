@@ -10,7 +10,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from graphlib import CycleError, TopologicalSorter
-from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, runtime_checkable
 
 from lib.dispatch.bookkeeping import LockLedger, locked_write
 from lib.dispatch.helpers import (
@@ -59,7 +59,7 @@ from lib.followups import (
     split_parts,
     unapproved_design_refs,
 )
-from lib.handoff import HandoffError, parse_comment, plan_deletions, plan_estimate
+from lib.handoff import HandoffError, parse_comment, plan_breakdown, plan_deletions, plan_estimate
 from lib.journeys import Journey, QaCheck, QaPlan, qa_plan
 from lib.pr_title import SOURCES_TABLE
 from lib.queue import STOPPED_BY_APPROVER, Job, JobRequest, SQLiteJobQueue
@@ -1360,6 +1360,22 @@ def _child_contract_defect(
     return None
 
 
+class _OverSize(NamedTuple):
+    reason: str
+    stop: str
+
+
+def _breakdown_text(plan_text: str) -> str:
+    breakdown = plan_breakdown(plan_text)
+    estimate = plan_estimate(plan_text)
+    if breakdown.problem == "inconsistent":
+        return f"unavailable (inconsistent: sums to {breakdown.total}, estimate {estimate})"
+    if breakdown.problem is not None:
+        return f"unavailable ({breakdown.problem})"
+    counts = " ".join(f"{key}={count}" for key, count in breakdown.counts)
+    return f"{counts} (sums to estimate {estimate})"
+
+
 @dataclass(frozen=True)
 class _SplitCheck:
     parts: tuple[SplitPart, ...] = ()
@@ -1634,9 +1650,9 @@ class PlanCoordinator:
             if mapped and over_size is not None
             else _SplitCheck()
         )
-        if check.capped is not None:
+        if over_size is not None and check.capped is not None:
             self._comment_split_limit(ticket, comment.id, check.capped)
-            over_size = f"{over_size}; {check.capped}"
+            over_size = over_size._replace(reason=f"{over_size.reason}; {check.capped}")
         self.port._write_state_label(ticket, "plan-check")
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -1852,7 +1868,7 @@ class PlanCoordinator:
         plan_url: str,
         plan_text: str,
         generation: int,
-        over_size: str,
+        over_size: _OverSize,
     ) -> None:
         self.queue.enqueue_in_transaction(
             connection,
@@ -1867,7 +1883,9 @@ class PlanCoordinator:
                     generation=generation,
                     detail=self.port._project_wake_detail(
                         ticket,
-                        f"plan-over-size: {over_size}, {plan_url}\n"
+                        f"plan-over-size: {over_size.reason}, {plan_url}\n"
+                        f"breakdown: {_breakdown_text(plan_text)}\n"
+                        f"stop: {over_size.stop}\n"
                         f"{proposed_split(plan_text)}",
                     ),
                 )
@@ -2002,6 +2020,11 @@ class PlanCoordinator:
             if estimate is not None
             else None
         )
+        rejected = "auto-split rejected"
+        parked = _OverSize(
+            reason="; ".join(filter(None, (over_size.reason if over_size else rejected, capped, already))),
+            stop=f"{over_size.stop}; {rejected}" if over_size else rejected,
+        )
         key = (ticket.repo.lower(), ticket.ticket_id)
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -2047,7 +2070,7 @@ class PlanCoordinator:
                 plan_url=plan_url,
                 plan_text=pending.plan_text,
                 generation=generation,
-                over_size="; ".join(filter(None, (over_size or "auto-split rejected", capped, already))),
+                over_size=parked,
             )
             connection.execute(
                 """
@@ -2242,7 +2265,7 @@ class PlanCoordinator:
 
     def _plan_over_size(
         self, ticket: TrackedTicket, estimate: int, deletions: int | None
-    ) -> str | None:
+    ) -> _OverSize | None:
         """Why the plan is over the line, or None when it is not."""
         from lib.dispatch.detail import _ticket_criteria
 
@@ -2252,12 +2275,18 @@ class PlanCoordinator:
         factor = ticket.factory.plan_padding_factor
         effective = effective_estimate(estimate, deletions)
         padded = padded_estimate(effective, factor)
-        if padded <= max_lines and criteria <= max_criteria:
+        stops = []
+        if padded > max_lines:
+            stops.append(f"padded {padded} over line {max_lines}")
+        if criteria > max_criteria:
+            stops.append(f"criteria {criteria} over line {max_criteria}")
+        if not stops:
             return None
         weighed = f" deletions={deletions} effective={effective}" if effective != estimate else ""
-        return (
-            f"estimate={estimate}{weighed} x{padding_text(factor)}={padded} (line {max_lines}), "
-            f"criteria={criteria} (line {max_criteria})"
+        return _OverSize(
+            reason=f"estimate={estimate}{weighed} x{padding_text(factor)}={padded} (line {max_lines}), "
+            f"criteria={criteria} (line {max_criteria})",
+            stop="; ".join(stops),
         )
 
     def _open_plan_check(
