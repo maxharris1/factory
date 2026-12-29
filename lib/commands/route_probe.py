@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import ipaddress
+import json
+import os
 import re
 import ssl
+import stat
 from dataclasses import InitVar, dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
+
+from lib.config_overlay import overlay_enabled, overlay_path
+from lib.orch_yml import load_orch_yml
 
 Vantage = Literal["remote", "local"]
 Outcome = Literal["http_response", "redirect_refused", "oversize_body", "timeout", "tls_error", "transport_error"]
@@ -18,6 +26,7 @@ HttpClass = Literal[
 ]
 
 BODY_CAP = 1024 * 1024
+CONFIG_CAP = 64 * 1024
 _HEADERS = (("Accept", "application/json"), ("User-Agent", "factory-route-probe"), ("Connection", "close"))
 _SHARED_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -28,6 +37,15 @@ _EXACT_CLASSES: dict[int, HttpClass] = {401: "http_401", 403: "http_403", 503: "
 _CLASSES: dict[int, HttpClass] = {2: "http_2xx", 3: "http_3xx", 4: "http_4xx", 5: "http_5xx"}
 _INTERIM_CAP = 10
 _APPROVAL = object()
+_VANTAGES: tuple[Vantage, ...] = ("remote", "local")
+_ENV_LINE_BREAK = re.compile("[\r\x85\u2028\u2029]")
+# A value systemd's env-file.c ends on its own line. Once a bare character starts the value,
+# it reads a quote as a literal character.
+_ENV_VALUE = re.compile(
+    r"""[ \t]*(?:(?:'[^']*'|"(?:[^"\\]|\\.)*")[ \t]*)*(?:(?:[^ \t'"\\]|\\.)(?:[^\\]|\\.)*)?"""
+)
+_ENV_ADDRESS = re.compile(r"""(["']?)([0-9.]*)\1""")
+_PORT = re.compile(r"[0-9]{1,5}")
 
 
 class ProbeRefusal(Exception):
@@ -87,6 +105,115 @@ def approved_origin(vantage: Vantage, url: str) -> Origin:
     if port is None:
         port = 443 if vantage == "remote" else 0
     return Origin(vantage, parts.scheme, parts.hostname or "", port, _APPROVAL)
+
+
+def _read_text(path: str | Path) -> str:
+    try:
+        with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ProbeRefusal("config_unreadable")
+            raw = source.read(CONFIG_CAP + 1)
+    except (OSError, ValueError):
+        raise ProbeRefusal("config_unreadable") from None
+    if len(raw) <= CONFIG_CAP and b"\0" not in raw:
+        with contextlib.suppress(UnicodeDecodeError):
+            return raw.decode("utf-8")
+    raise ProbeRefusal("config_invalid")
+
+
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise ProbeRefusal("config_invalid")
+    return found
+
+
+def load_config(path: str | Path) -> dict[Vantage, Origin]:
+    """Read `{"remote": url, "local": url}`, either key optional."""
+    text = _read_text(path)
+    try:
+        data = json.loads(text, object_pairs_hook=_unique_keys)
+    except (ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict) or data.keys() - set(_VANTAGES):
+        raise ProbeRefusal("config_invalid")
+    if not all(isinstance(url, str) for url in data.values()):
+        raise ProbeRefusal("config_invalid")
+    if not data:
+        raise ProbeRefusal("no_origin")
+    return {vantage: approved_origin(vantage, data[vantage]) for vantage in _VANTAGES if vantage in data}
+
+
+def load_orch(path: str | Path) -> dict[Vantage, Origin]:
+    """Read the one `qa_storage.evidence_url` the projects share."""
+    path = Path(path)
+    _read_text(path)
+    if overlay_enabled() and os.path.lexists(overlay_path(path)):
+        _read_text(overlay_path(path))
+    try:
+        config, findings = load_orch_yml(path)
+    except OSError:
+        raise ProbeRefusal("config_unreadable") from None
+    except UnicodeError:
+        config, findings = None, []
+    if config is None or any(finding.severity == "error" for finding in findings):
+        raise ProbeRefusal("config_invalid")
+    stores = [project.qa_storage for project in config.projects if project.qa_storage]
+    urls = {store.evidence_url for store in stores if store.evidence_url}
+    if not urls:
+        raise ProbeRefusal("no_origin")
+    if len(urls) > 1:
+        raise ProbeRefusal("ambiguous_origin")
+    return {"remote": approved_origin("remote", urls.pop())}
+
+
+def load_http_env(path: str | Path) -> dict[Vantage, Origin]:
+    """Read TAILNET_IP and DASHBOARD_PORT, refusing any line systemd could join to the next."""
+    kept: dict[str, str] = {}
+    for line in _read_text(path).split("\n"):
+        line = line.removesuffix("\r")
+        if _ENV_LINE_BREAK.search(line):
+            raise ProbeRefusal("config_invalid")
+        text = line.strip(" \t")
+        if not text:
+            continue
+        if text[0] in "#;":
+            if line.endswith("\\"):
+                raise ProbeRefusal("config_invalid")
+            continue
+        key, equals, value = line.partition("=")
+        key = key.strip(" \t")
+        if not key or not equals or not _ENV_VALUE.fullmatch(value):
+            raise ProbeRefusal("config_invalid")
+        if key in ("TAILNET_IP", "DASHBOARD_PORT"):
+            plain = _ENV_ADDRESS.fullmatch(value.strip(" \t"))
+            if key in kept or not plain:
+                raise ProbeRefusal("config_invalid")
+            kept[key] = plain[2]
+    port = kept.get("DASHBOARD_PORT", "8787")
+    if not _PORT.fullmatch(port):
+        raise ProbeRefusal("config_invalid")
+    if not kept.get("TAILNET_IP"):
+        raise ProbeRefusal("no_origin")
+    if _ip(kept["TAILNET_IP"]) is None:
+        raise ProbeRefusal("config_invalid")
+    return {"local": approved_origin("local", f"http://{kept['TAILNET_IP']}:{port}")}
+
+
+def _origins(
+    *, config: str | Path | None = None, orch: str | Path | None = None, http_env: str | Path | None = None,
+) -> tuple[Origin, ...]:
+    found: dict[Vantage, Origin] = {}
+    for load, path in ((load_config, config), (load_orch, orch), (load_http_env, http_env)):
+        if path is None:
+            continue
+        loaded = load(path)
+        if found.keys() & loaded.keys():
+            raise ProbeRefusal("ambiguous_origin")
+        found |= loaded
+    if not found:
+        raise ProbeRefusal("no_origin")
+    return tuple(found[vantage] for vantage in _VANTAGES if vantage in found)
 
 
 class _FinalResponse(http.client.HTTPResponse):
