@@ -14,7 +14,16 @@ dockerd-rootless.sh >daemon.log 2>&1 &
 daemon=$!
 trap 'kill -TERM "$daemon" 2>/dev/null || true' EXIT
 for _ in {1..60}; do
-  kill -0 "$daemon"
+  if ! kill -0 "$daemon" 2>/dev/null; then
+    if grep -qi 'operation not permitted' daemon.log; then
+      echo 'daemon_error=permission'
+    elif grep -qi 'no space left' daemon.log; then
+      echo 'daemon_error=disk'
+    else
+      echo 'daemon_error=startup'
+    fi
+    exit 1
+  fi
   if docker info >/dev/null 2>&1; then break; fi
   sleep 1
 done
@@ -28,6 +37,10 @@ empty_daemon() {
 }
 empty_daemon
 echo 'stage=pinned-source'
+# Container users map to subordinate UIDs. Let them read bind-mounted files
+# while keeping the home and runtime directories private to the test account.
+[[ $(stat -c %a "$HOME") == 700 && $(stat -c %a "$XDG_RUNTIME_DIR") == 700 ]]
+umask 022
 git init -q crm
 cd crm
 git fetch -q --depth=1 https://github.com/aut0-code/aut0-crm.git "$revision"
