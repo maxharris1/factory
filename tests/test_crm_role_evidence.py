@@ -250,6 +250,10 @@ def _assert_unverified(verdict, reason):
 def test_reviewed_identity_is_pinned():
     reviewed = Reviewed()
     assert f"expected={reviewed.caller_template_sha256}\n" in (PILOT / "check-source.sh").read_text()
+    assert (reviewed.factory_pin, reviewed.workflow_sha256) == (
+        "da39daa34f5b88aa803fbc828212c7a09b242c75",
+        "1fe6590825eccd5e32ee3bb6302526102fd81ebac67067e936f6f84ab393b7ee",
+    )
     assert reviewed.workflow_sha256 == hashlib.sha256(WORKFLOW.read_bytes()).hexdigest()
 
     def git(*args):
@@ -257,7 +261,12 @@ def test_reviewed_identity_is_pinned():
 
     path = WORKFLOW.relative_to(ROOT).as_posix()
     assert reviewed.workflow_ref == f"maxharris1/factory/{path}"
-    assert git("rev-parse", f"{reviewed.factory_pin}:{path}") == git("hash-object", path)
+    pin = subprocess.run(["git", "cat-file", "-e", reviewed.factory_pin], cwd=ROOT)
+    if pin.returncode == 1:
+        assert git("rev-parse", "--is-shallow-repository") == "true"
+    else:
+        pin.check_returncode()
+        assert git("rev-parse", f"{reviewed.factory_pin}:{path}") == git("hash-object", path)
     job, = yaml.safe_load(WORKFLOW.read_text())["jobs"].values()
     assert job["name"] == reviewed.job_name
     assert tuple(step["name"] for step in job["steps"]) == reviewed.steps
