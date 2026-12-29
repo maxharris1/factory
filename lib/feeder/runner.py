@@ -605,7 +605,7 @@ class Feeder:
         main_errors += self._file_main_fixes(mains, now)
         candidates, read_repos, read_errors = self._candidates(contexts)
         read_errors += context_errors + main_errors
-        if not self._record_seen(candidates, now):
+        if not self._record_seen(candidates, read_repos, now):
             self.log("feeder: intake not recorded, orch.db is locked; feeding next poll")
             return FeedReport(eligible=len(candidates), errors=read_errors + 1)
         self._mark_done()
@@ -3185,7 +3185,9 @@ class Feeder:
 
     # -- bookkeeping -------------------------------------------------------------
 
-    def _record_seen(self, candidates: Sequence[_Candidate], now: float) -> bool:
+    def _record_seen(
+        self, candidates: Sequence[_Candidate], read_repos: Collection[str], now: float
+    ) -> bool:
         unstarted = ", ".join(f"'{state}'" for state in UNSTARTED)
 
         def work(connection: sqlite3.Connection) -> None:
@@ -3261,10 +3263,10 @@ class Feeder:
             )
             # A ticket that lost its signal before its feed began is forgotten;
             # a begun one is kept forever, so it is never opened twice.
-            connection.execute(
-                f"DELETE FROM {FEEDER_TABLE} WHERE seen_at < ? AND state IN ({unstarted}) "
-                f"AND {FEED_NOT_BEGUN}",
-                (now,),
+            connection.executemany(
+                f"DELETE FROM {FEEDER_TABLE} WHERE repo = ? AND seen_at < ? "
+                f"AND state IN ({unstarted}) AND {FEED_NOT_BEGUN}",
+                [(repo, now) for repo in sorted(read_repos)],
             )
 
         return bookkeeping_write(
