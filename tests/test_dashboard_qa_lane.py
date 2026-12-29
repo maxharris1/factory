@@ -509,3 +509,78 @@ def test_a_stream_closed_by_a_sign_out_elsewhere_asks_for_a_sign_in(tmp_path: Pa
     (closed,) = _lane(tmp_path, [["message", {"kind": "assistant", "seq": 1, "text": "Checking Next."}],
                                  ["streamfail", None], ["settle", None], LOOK], session=session, detail=LIVE_LANE)
     assert "Sign in to watch this lane." in closed["view"] and "Playback problem" not in closed["view"]
+
+
+CLOUD = {**LANE, "runner": "claude-cloud", "state": "running", "agent_url": "https://claude.ai/code/session_1"}
+CLOUD_RUN = {**LIVE_RUN, "lanes": [CLOUD]}
+JUMP = {"button": "qa-1"}
+
+
+def _checkpoint(seq: int, scenario: str) -> list:
+    return ["message", {"kind": "browser", "seq": seq, "ts": 1800000000 + seq, "frame_id": f"{seq:06d}", "url": "",
+                        "action": "checkpoint", "key_moment": True, "scenario": scenario}]
+
+
+@needs_node
+def test_a_full_stream_cloud_lane_renders_the_same_replay_as_a_local_lane(tmp_path: Path) -> None:
+    actions = [["message", {"kind": "assistant", "seq": 1, "text": "Checking Next."}], _frame(2, "navigate"),
+               _end(3, "s-1"), _checkpoint(4, "s-1"), LOOK, ["end", None], LOOK]
+    seen = {}
+    for name, lane in (("local", {**CLOUD, "runner": "local-docker", "agent_url": None}), ("cloud", CLOUD)):
+        (tmp_path / name).mkdir()
+        seen[name] = _lane(tmp_path / name, actions, detail={**CLOUD_RUN, "lanes": [lane]})
+    for local, cloud in zip(seen["local"], seen["cloud"], strict=True):
+        for part in ("stage", "shots", "ticks", "range", "heading", "sources"):
+            assert cloud[part] == local[part]
+        assert cloud["view"].replace("claude-cloud", "local-docker").replace("Open cloud session ↗", "") == local["view"]
+        assert cloud["pages"].count(CLOUD["agent_url"]) == 2
+        assert "Open cloud session" not in local["view"]
+        assert RUN + "&lane=1&job=" + JOB.rsplit("/", 1)[1] in cloud["pages"]
+
+
+@needs_node
+def test_a_cloud_lane_before_its_first_frame_then_plans_and_shows_its_checkpoint(tmp_path: Path) -> None:
+    waiting = {**CLOUD_RUN, "lanes": [{**CLOUD, "has_browser": False}]}
+    before, checked, jumped = _lane(tmp_path, [
+        LOOK, _end(1, "s-1"), _checkpoint(2, "s-1"), _frame(3, "navigate"), LOOK, ["click", JUMP], LOOK,
+    ], detail=waiting)
+    assert before["range"] is None and "0 of 4" not in before["view"] and "Plan" in before["view"]
+    assert "scenarios checked" not in before["view"] and "Open cloud session ↗" in before["view"]
+    assert checked["heading"] == "qa-1" + GRADED["scenarios"][0]["pass_test"] and "1 of 4 done" in checked["view"]
+    assert FRAMES + "000002.jpg" in checked["shots"] and checked["ticks"] == ["qa-1", "checkpoint", "navigate"]
+    assert FRAMES + "000003.jpg" in checked["stage"]
+    assert FRAMES + "000002.jpg" in jumped["stage"]
+
+
+@needs_node
+def test_a_late_checkpoint_belongs_to_its_own_scenario_not_the_running_one(tmp_path: Path) -> None:
+    (lane,) = _lane(tmp_path, [
+        ["message", {"kind": "scenario", "seq": 1, "id": "s-2", "phase": "start"}], _end(2, "s-1"),
+        _checkpoint(3, "s-1"), _frame(4, "navigate"), LOOK,
+    ], detail=CLOUD_RUN)
+    assert lane["ticks"] == ["qa-1", "checkpoint", "qa-2", "navigate"]
+    assert lane["heading"] == "qa-2" + GRADED["scenarios"][1]["pass_test"]
+
+
+@needs_node
+def test_a_cloud_replay_refuses_a_session_link_that_is_not_https(tmp_path: Path) -> None:
+    (lane,) = _lane(tmp_path, [LOOK], detail={**CLOUD_RUN, "lanes": [{**CLOUD, "agent_url": "http://claude.ai/x"}]})
+    assert "Open cloud session" not in lane["view"] and "http://claude.ai/x" not in lane["pages"]
+
+
+@needs_node
+def test_a_reported_cloud_lane_replays_and_opens_its_transcript(tmp_path: Path) -> None:
+    href = RUN + "&lane=1&job=" + JOB.rsplit("/", 1)[1]
+    replay, run = _lane(tmp_path, [
+        _end(1, "s-1"), _checkpoint(2, "s-1"), ["end", None], LOOK, ["hashchange", href], ["settle", None], LOOK,
+    ], detail={**REPLAY, "lanes": [{**CLOUD, "state": "reported"}]})
+    assert "REPORTED" in replay["view"] and FRAMES + "000002.jpg" in replay["stage"]
+    assert href in replay["pages"] and run["sources"] == [[STREAM, 2], [STREAM, 0]]
+
+
+@needs_node
+def test_a_legacy_cloud_lane_keeps_its_checkpoint_table(tmp_path: Path) -> None:
+    (lane,) = _lane(tmp_path, [_end(1, "s-1"), _checkpoint(2, "s-1"), LOOK],
+                    detail={**CLOUD_RUN, "lanes": [{**CLOUD, "feed": "checkpoints"}]})
+    assert lane["heading"] == "1 of 4 scenarios checked" and lane["range"] is None
+    assert [row[-1] for row in lane["rows"]] == ["verified", "waiting", "waiting", "waiting"]

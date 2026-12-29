@@ -25,7 +25,7 @@ from urllib.parse import quote
 from lib import qa_cloud, qa_evidence, qa_exploration
 from lib.brief.qa import AFTER_SCREENSHOT, PASS_OUTPUT, Scenario as LaneScenario, design_ref_ok
 from lib.dashboard import _id_parts, _qa_agent_url
-from lib.dashboard_telemetry import _text
+from lib.dashboard_telemetry import HARNESSES, _text
 from lib.design_contract import is_private_link
 from lib.dispatch.schema import QA_LANE_STATES
 from lib.factory_md import QA_RUNNERS, _SKILL
@@ -1076,7 +1076,7 @@ def _lane_rows(connection: sqlite3.Connection, run_id: str, tables: set[str]) ->
     has_telemetry = "job_id" in telemetry
     t_cols = ", ".join(
         f"t.{col} AS t_{col}" if has_telemetry and col in telemetry else f"NULL AS t_{col}"
-        for col in ("replay_dir", "has_browser", "elapsed_seconds")
+        for col in ("replay_dir", "has_browser", "elapsed_seconds", "harness")
     )
     join = "LEFT JOIN job_telemetry AS t ON t.job_id = l.lane_id" if has_telemetry else ""
     cursor = connection.execute(
@@ -1675,7 +1675,7 @@ def _environment_summary(
         if method is not None and method not in methods:
             methods.append(method)
         browser = lane.get("t_has_browser") == 1
-        stream = isinstance(lane.get("t_replay_dir"), str) and bool(lane.get("t_replay_dir"))
+        stream = _has_stream(lane)
         has_browser = has_browser or browser
         has_replay = has_replay or stream
         lane_no = lane.get("lane_no")
@@ -1799,9 +1799,16 @@ def _findings(value: object) -> list[dict[str, str | None]]:
     ]
 
 
+def _has_stream(row: dict[str, object]) -> bool:
+    return isinstance(row["t_replay_dir"], str) and bool(row["t_replay_dir"])
+
+
 def _feed(row: dict[str, object]) -> str | None:
+    """Checkpoint-only cloud lanes store the runner name as their harness; a followed session stores the real one."""
     if row["runner"] == LOCAL_DOCKER_RUNNER:
         return "replay" if row["t_has_browser"] == 1 else None
+    if _has_stream(row) and row["t_harness"] in HARNESSES:
+        return "replay"
     return "checkpoints" if row["t_has_browser"] == 1 or _qa_agent_url(row["agent_url"]) else None
 
 
@@ -1822,7 +1829,7 @@ def _lane(row: dict[str, object], files: list[dict[str, object]] | None) -> dict
         "reason": _scrub(row["reason"], REASON_LIMIT),
         "agent_url": _qa_agent_url(row["agent_url"]),
         "scenarios": scenarios,
-        "has_stream": isinstance(row["t_replay_dir"], str) and bool(row["t_replay_dir"]),
+        "has_stream": _has_stream(row),
         "has_browser": row["t_has_browser"] == 1,
         "feed": feed,
         "checkpoint_keys": checkpoint_keys(row["lane_id"], scenarios)

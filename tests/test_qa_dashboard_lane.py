@@ -1097,6 +1097,57 @@ def test_the_session_drawer_emits_cloud_qa_checkpoints(tmp_path: Path) -> None:
         process.wait(timeout=10)
 
 
+def test_the_session_drawer_qa_twins_match_while_running_and_after_they_finish(tmp_path: Path) -> None:
+    lane = _load_lane()
+    process = boot(tmp_path)
+    try:
+        origin = ready_url(process).rstrip("/")
+        browser = _signed_in_drawer(origin, lane)
+        page = browser.call(f"{lane.DRAWER_PREFIX}/")[1].decode()
+        runs = {name: re.search(rf'<p id="drawer-qa-twin-{name}">([0-9a-f]{{32}})</p>', page).group(1)
+                for name in lane.TWINS}
+        root = tmp_path / "lane" / "run" / "session-drawer"
+
+        def twins() -> list[dict]:
+            details = [browser.json(f"/api/qa/runs/{runs[name]}")[1] for name in ("local", "cloud")]
+            rows = []
+            for name, detail in zip(("local", "cloud"), details, strict=True):
+                (row,) = detail["lanes"]
+                assert row["runner"] == lane.TWINS[name]["runner"]
+                assert row["agent_url"] == lane.TWINS[name]["agent_url"]
+                rows.append({"state": detail["state"], "verdict": detail["verdict"],
+                             "results": [s["result"] for s in detail["scenarios"]],
+                             **{key: row[key] for key in ("state", "feed", "has_stream", "checkpoint_keys", "scenarios")},
+                             "stream": _records(root, lane.TWINS[name]["lane"])})
+            return rows
+
+        local, cloud = twins()
+        assert local == cloud and (local["state"], local["feed"]) == ("running", "replay")
+        live = {"".join(r["lane"]): r["telemetry"] for r in browser.json("/status.json")[1]["qa"]["lanes"] if r["lane"]}
+        running = [live[lane.TWINS[name]["lane"]] for name in ("local", "cloud")]
+        assert _drawer_button(origin, lane, "twins-emit") == "twins qa-2"
+        assert _drawer_button(origin, lane, "twins-emit") == "no scenario left"
+        assert _drawer_button(origin, lane, "twins-finish") == "finished qa twins"
+        assert _drawer_button(origin, lane, "twins-finish") == "no running qa twins"
+        local, cloud = twins()
+        deadline = time.monotonic() + 15
+        while True:
+            recent = {row["job"]: row for row in browser.json("/status.json")[1]["telemetry"]["recent"]}
+            ended = [recent.get(lane.TWINS[name]["lane"][:8]) for name in ("local", "cloud")]
+            if all(ended) or time.monotonic() > deadline:
+                break
+            time.sleep(0.2)
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+    totals = ("harness", "cost_usd", "tokens_in", "tokens_cached", "tokens_out", "tool_calls", "files_touched", "commands")
+    assert [running[0][key] for key in totals] == [running[1][key] for key in totals]
+    assert local == cloud and (local["state"], local["feed"]) == ("reported", "replay")
+    assert (local["verdict"], local["results"]) == ("PASS", ["verified", "verified"])
+    assert all(row and row["finished"] and row["cost_usd"] == 0.57 for row in ended)
+    assert [ended[0][key] for key in totals] == [ended[1][key] for key in totals]
+
+
 def test_the_session_drawer_lane_reports_its_running_qa_run_on_a_button(tmp_path: Path) -> None:
     lane = _load_lane()
     process = boot(tmp_path)

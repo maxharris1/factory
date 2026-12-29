@@ -518,14 +518,15 @@ def _add_telemetry(
     elapsed_seconds: float = 10.0,
     replay_dir: str | None = None,
     has_browser: int | None = None,
+    harness: str = "claude",
 ) -> None:
     ensure_telemetry_table(connection)
     connection.execute(
         "INSERT INTO job_telemetry (job_id, bot, harness, repo, started_at, updated_at, elapsed_seconds, "
         "events, turns, tool_calls, files_touched, commands, test_runs, tokens_in, tokens_cached, "
         "tokens_out, steps, replay_dir, has_browser) "
-        "VALUES (?, 'claude-bot', 'claude', 'maxharris1/factory', ?, ?, ?, 1, 1, '{}', 0, 0, 0, 0, 0, 0, '[]', ?, ?)",
-        (job_id, NOW - 600, NOW - 540, elapsed_seconds, replay_dir, has_browser),
+        "VALUES (?, 'claude-bot', ?, 'maxharris1/factory', ?, ?, ?, 1, 1, '{}', 0, 0, 0, 0, 0, 0, '[]', ?, ?)",
+        (job_id, harness, NOW - 600, NOW - 540, elapsed_seconds, replay_dir, has_browser),
     )
 
 
@@ -660,6 +661,7 @@ def test_a_lane_carries_telemetry_and_result_facts(tmp_path: Path) -> None:
             elapsed_seconds=42.5,
             replay_dir="/srv/factory/replay/lane-1",
             has_browser=1,
+            harness="claude-cloud",
         )
         _add_lane(
             connection,
@@ -814,6 +816,33 @@ def test_lane_feed_names_replay_checkpoints_or_none(tmp_path: Path) -> None:
     assert detail is not None
     assert [lane["feed"] for lane in detail["lanes"]] == ["replay", "checkpoints", None, None, "checkpoints", None]
     assert [bool(lane["checkpoint_keys"]) for lane in detail["lanes"]] == [False, True, False, False, True, False]
+
+
+@pytest.mark.parametrize(("runner", "harness", "replay_dir", "feed"), [
+    ("claude-cloud", "claude", "/srv/replay/lane", "replay"),
+    ("cursor-cloud", "cursor", "/srv/replay/lane", "replay"),
+    ("claude-cloud", "claude-cloud", "/srv/replay/lane", "checkpoints"),
+    ("cursor-cloud", "cursor-cloud", "/srv/replay/lane", "checkpoints"),
+    ("claude-cloud", "claude", "", "checkpoints"),
+    ("claude-cloud", "claude", None, "checkpoints"),
+])
+@pytest.mark.parametrize("has_browser", [0, 1])
+def test_only_a_cloud_lane_with_a_full_stream_gets_the_replay_feed(
+    tmp_path: Path, runner: str, harness: str, replay_dir: str | None, feed: str, has_browser: int,
+) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={})
+    with sqlite3.connect(db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), runner=runner, agent_url="https://claude.ai/code/session_1")
+        _add_telemetry(connection, job_id=_lane_id(1), harness=harness, replay_dir=replay_dir, has_browser=has_browser)
+
+    detail = _detail(db)
+
+    assert detail is not None
+    (lane,) = detail["lanes"]
+    assert (lane["feed"], lane["agent_url"]) == (feed, "https://claude.ai/code/session_1")
+    assert lane["checkpoint_keys"] == ({} if feed == "replay" else checkpoint_keys(_lane_id(1), ["qa-1"]))
+    assert [row["feed"] for row in detail["evidence"]["environment"]["lanes"]] == [feed]
 
 
 def test_checkpoint_keys_name_the_stream_ids_the_cloud_worker_gives_each_checkpoint() -> None:

@@ -20,11 +20,11 @@ def test_signed_in_floor_qa_tiles(floor_lane) -> None:
     chrome.run(f"{agent}.click()")
     chrome.wait_for("!!document.querySelector('.rv-auth button')", "run sign-in")
     chrome.run("document.querySelector('.rv-auth button').click()")
-    chrome.wait_for("!!document.querySelector('#run-rail button.rr-step')", "signed in")
+    chrome.wait_for("!!document.querySelector('#run-thread .rv-say')", "signed in")
     _open(chrome, url, "document.querySelector('#link-text')?.textContent === 'LIVE'")
     chrome.run("document.fonts.ready.then(() => true)")
     tiles = "[...document.querySelectorAll('#fl-qa .tile')]"
-    assert chrome.run(f"{tiles}.length") == 4
+    assert chrome.run(f"{tiles}.length") == 6
     chrome.wait_for(f"{tiles}.every(t => t.offsetHeight === {agent}.offsetHeight)", "desktop tile heights")
     assert chrome.run(rf"""{tiles}.every(t => t.matches('a[href]') && !t.querySelector('a, button')
         && t.querySelector('.chip').textContent === 'qa' && /factory#\d+/.test(t.textContent)

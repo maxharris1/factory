@@ -424,6 +424,16 @@ HELD_LANE_TRANSCRIPT = tuple(
         )),
     ))
 )
+TWIN_SCENARIOS = {"qa-1": "verified", "qa-2": "verified"}
+TWIN_HEAD = "13" * 20
+TWINS = {
+    "local": {"ticket": "13", "run": "1313131313131313" * 2, "lane": "1313aaaa1313bbbb" * 2, "comment": "9000000130",
+              "runner": "local-docker", "agent_url": None},
+    "cloud": {"ticket": "14", "run": "1414141414141414" * 2, "lane": "1414aaaa1414bbbb" * 2, "comment": "9000000140",
+              "runner": "claude-cloud", "agent_url": "https://claude.ai/code/session_qa-twin-cloud"},
+}
+TWIN_TELEMETRY = {"cost_usd": 0.57, "tokens_in": 210000, "tokens_cached": 168000, "tokens_out": 7300, "turns": 11,
+                  "commands": 6, "files_touched": 3, "tool_calls": json.dumps({"Bash": 14, "Read": 5})}
 DRAWER_BURST = 40
 DRAWER_HEARTBEAT_SECONDS = 15.0
 PARKED_HEAD = "8a" * 20
@@ -474,16 +484,18 @@ def png(rgb: tuple[int, int, int], width: int = 64, height: int = 40) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
-def write_qa_evidence(root: Path, ticket: str = "5", run_id: str = QA_RUN["run_id"]) -> Path:
+def write_qa_evidence(
+    root: Path, ticket: str = "5", run_id: str = QA_RUN["run_id"], scenarios: dict[str, str] = QA_SCENARIOS,
+) -> Path:
     """Write a run folder at <root>/<owner>/<name>/<ticket>/<run_id>, as DirectEvidence serves it."""
     folder = root / REPO / ticket / run_id
     lane = folder / "lane-1"
-    for sid, rgb in zip(QA_SCENARIOS, ((158, 206, 106), (224, 175, 104))):
+    for sid, rgb in zip(scenarios, ((158, 206, 106), (224, 175, 104))):
         (lane / sid).mkdir(parents=True)
         (lane / sid / "shot.png").write_bytes(png(rgb))
     (lane / "result.json").write_text(json.dumps(
-        {"scenarios": [{"id": sid, "result": result} for sid, result in QA_SCENARIOS.items()]}))
-    (lane / "manifest.json").write_text(json.dumps({"files": [{"path": f"{sid}/shot.png"} for sid in QA_SCENARIOS]}))
+        {"scenarios": [{"id": sid, "result": result} for sid, result in scenarios.items()]}))
+    (lane / "manifest.json").write_text(json.dumps({"files": [{"path": f"{sid}/shot.png"} for sid in scenarios]}))
     return folder
 
 
@@ -1001,6 +1013,108 @@ def seed_parked_qa(queue: SQLiteJobQueue, now: float) -> dict[str, str]:
     return shown
 
 
+def seed_qa_twins(queue: SQLiteJobQueue, run: Path, now: float) -> None:
+    """#13 runs QA on local-docker and #14 on claude-cloud, with the same telemetry and the same stream."""
+    states = ("intake", "building", "review")
+    at = walked(states, now)
+    live = [{**scenario, "criterion": "ac-1"} for scenario in HELD_SCENARIOS[:len(TWIN_SCENARIOS)]]
+    for twin in TWINS.values():
+        ticket = twin["ticket"]
+        with queue.connect() as connection:
+            connection.execute(
+                "INSERT INTO tracked_tickets (repo, ticket_id, tracker, tracked_at) VALUES (?, ?, 'github', ?)",
+                (REPO, ticket, at["intake"]),
+            )
+            connection.execute(
+                "INSERT INTO ticket_state (repo, ticket_id, gate_count, stuck, workflow_state, review_round) "
+                "VALUES (?, ?, 0, 0, 'review', 1)", (REPO, ticket),
+            )
+            connection.executemany(
+                "INSERT INTO ticket_transitions (repo, ticket_id, from_state, to_state, at, source) "
+                "VALUES (?, ?, ?, ?, ?, 'poller')",
+                [(REPO, ticket, before, after, at[after]) for before, after in zip((None, *states), states)],
+            )
+            connection.execute(
+                "INSERT INTO ticket_sources (repo, ticket_id, source, pr_number) VALUES (?, ?, ?, ?)",
+                (REPO, ticket, f"#{ticket}", ticket),
+            )
+        queue.enqueue(JobRequest(
+            repo=REPO, ticket_id=ticket, action="qa", recipient="qa", source_comment_id=f"qa-{ticket}-twin",
+            timeout_seconds=600, detail=json.dumps({"pr_number": int(ticket), "live": live}),
+        ), dedupe_key=f"qa-lane-{ticket}-twin")
+        job = queue.claim("qa").id
+        with queue.connect() as connection:
+            connection.execute(
+                "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, "
+                "started_at) VALUES (?, ?, ?, ?, 1, 'full', ?, 'primary', ?, 'running', ?)",
+                (twin["run"], REPO, ticket, TWIN_HEAD, twin["runner"], job, now - 50),
+            )
+            connection.execute(
+                "INSERT INTO qa_lanes (lane_id, run_id, job_id, slice, kind, lane_no, scenarios, commit_sha, "
+                "base_commit, runner, agent_url, state, attempt, started_at) "
+                "VALUES (?, ?, ?, 0, 'head', 1, ?, ?, ?, ?, ?, 'running', 1, ?)",
+                (twin["lane"], twin["run"], job, json.dumps(list(TWIN_SCENARIOS)), TWIN_HEAD, HELD_BASE,
+                 twin["runner"], twin["agent_url"], now - 45),
+            )
+            insert_telemetry(connection, twin["lane"], "claude", now, run / "replay" / twin["lane"],
+                             has_browser=True, parent_job_id=job, **TWIN_TELEMETRY)
+    emit_twins(run)
+
+
+def emit_twins(run: Path) -> str:
+    replay = run / "replay"
+    n = len(list((replay / TWINS["local"]["lane"] / "browser" / "frames").glob("*.jpg"))) // 2 + 1
+    if n > len(TWIN_SCENARIOS):
+        return "no scenario left"
+    sid, page, shot = f"s-{n}", f"{2 * n - 1:06d}", f"{2 * n:06d}"
+    ts = time.time()
+    records = (
+        {"kind": "assistant", "text": f"Checking criterion {n} in the run view."},
+        {"kind": "browser", "frame_id": page, "url": f"http://127.0.0.1/{DRAWER_IGNORED}/twin-{n}",
+         "action": "navigate", "key_moment": True},
+        {"kind": "scenario", "id": sid, "phase": "end", "result": TWIN_SCENARIOS[f"qa-{n}"]},
+        {"kind": "browser", "frame_id": shot, "url": "", "action": "checkpoint", "key_moment": True, "scenario": sid},
+        {"kind": "assistant", "text": HELD_SCENARIOS[n - 1]["passes"], "scenario": sid},
+    )
+    for twin in TWINS.values():
+        frames = replay / twin["lane"] / "browser" / "frames"
+        frames.mkdir(parents=True, exist_ok=True)
+        for frame_id in (page, shot):
+            (frames / f"{frame_id}.jpg").write_bytes(HELD_LANE_FRAMES[frame_id])
+        for record in records:
+            append(run, twin["lane"], {"ts": ts, **record})
+    return f"twins qa-{n}"
+
+
+def finish_twins(run: Path) -> str:
+    result = json.dumps({"status": "PASS", "scenarios": [
+        {"id": "s-" + qa.removeprefix("qa-"), "result": verdict} for qa, verdict in TWIN_SCENARIOS.items()]})
+    queue = SQLiteJobQueue(run / "orch.db", clock=time.time)
+    now = time.time()
+    for twin in TWINS.values():
+        with queue.connect() as connection:
+            row = connection.execute(
+                "SELECT job_id FROM qa_runs WHERE run_id = ? AND state = 'running'", (twin["run"],)).fetchone()
+        if row is None:
+            return "no running qa twins"
+        queue.finish(row[0], owner="qa", handoff_comment_id=twin["comment"])
+        evidence = write_qa_evidence(evidence_root(run), twin["ticket"], twin["run"], TWIN_SCENARIOS)
+        with queue.connect() as connection:
+            connection.execute(
+                "UPDATE qa_runs SET state = 'reported', result = 'PASS', comment_id = ?, finished_at = ?, "
+                "evidence_dir = ? WHERE run_id = ?", (twin["comment"], now, str(evidence), twin["run"]),
+            )
+            connection.execute(
+                "UPDATE qa_lanes SET state = 'reported', result = ?, finished_at = ? WHERE lane_id = ?",
+                (result, now, twin["lane"]),
+            )
+            connection.execute(
+                "UPDATE job_telemetry SET finished_at = ?, updated_at = ?, exit_code = 0 WHERE job_id = ?",
+                (now, now, twin["lane"]),
+            )
+    return "finished qa twins"
+
+
 def insert_telemetry(
     connection: sqlite3.Connection, job: str, recipient: str, now: float, directory: Path | None,
     finished_at: float | None = None, attention: dict | None = None, has_browser: bool = False, **fields: object,
@@ -1310,8 +1424,10 @@ class SessionDrawer(SignInLane):
         self.jobs = seed_drawer_jobs(queue, run, now)
         self.qa_run = seed_held_qa(queue, run, now)
         self.parked = seed_parked_qa(queue, now)
+        seed_qa_twins(queue, run, now)
         heartbeat(run)
-        asks = {DRAWER_REVIEW: ("4", "`orch:v1 kind=verdict from=codex-bot role=reviewer verdict=REVISE`")}
+        asks = {DRAWER_REVIEW: ("4", "`orch:v1 kind=verdict from=codex-bot role=reviewer verdict=REVISE`"),
+                **{twin["comment"]: (twin["ticket"], "QA passed.") for twin in TWINS.values()}}
         super().__init__(auth_server(http, run, run / "comments.jsonl", asks, settings=True,
                                      heads={int(HELD_TICKET): HELD_HEAD,
                                             **{int(ticket): PARKED_HEAD for ticket in PARKED_RUNS}}))
@@ -1338,7 +1454,8 @@ class SessionDrawer(SignInLane):
             f'<p id="drawer-qa-blocked">{HELD_BLOCKED_RUN}</p>'
             f'<p id="drawer-qa-live-run">{DRAWER_QA_LIVE_RUN}</p>'
             f'<p id="drawer-qa-live">{DRAWER_QA_CHECKPOINT_RUN}</p>'
-            + "".join(f'<p id="drawer-qa-parked-{ticket}">{run}</p>' for ticket, run in self.parked.items()) +
+            + "".join(f'<p id="drawer-qa-parked-{ticket}">{run}</p>' for ticket, run in self.parked.items())
+            + "".join(f'<p id="drawer-qa-twin-{name}">{twin["run"]}</p>' for name, twin in TWINS.items()) +
             f'<form method="post" action="{DRAWER_PREFIX}/emit"><button>Emit frame</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/emit-twins"><button>Emit to both twins</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/deliver"><button>Deliver steer</button></form>'
@@ -1349,6 +1466,8 @@ class SessionDrawer(SignInLane):
             f'<form method="post" action="{DRAWER_PREFIX}/end"><button>End stream</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/report-qa"><button>Report QA run</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/checkpoint"><button>Emit checkpoint</button></form>'
+            f'<form method="post" action="{DRAWER_PREFIX}/twins-emit"><button>Emit to QA twins</button></form>'
+            f'<form method="post" action="{DRAWER_PREFIX}/twins-finish"><button>Finish QA twins</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/move-head"><button>Move the head of #9</button></form>'
             f'<output id="drawer-result">{escape(result)}</output>'
         ).encode()
@@ -1377,6 +1496,10 @@ class SessionDrawer(SignInLane):
                 return report_qa(self.run)
             if path == f"{DRAWER_PREFIX}/checkpoint":
                 return emit_checkpoint(self.run)
+            if path == f"{DRAWER_PREFIX}/twins-emit":
+                return emit_twins(self.run)
+            if path == f"{DRAWER_PREFIX}/twins-finish":
+                return finish_twins(self.run)
             if path == f"{DRAWER_PREFIX}/move-head":
                 self.server.github.heads[9] = PARKED_MOVED_HEAD
                 return f"moved #9 to {PARKED_MOVED_HEAD[:12]}"

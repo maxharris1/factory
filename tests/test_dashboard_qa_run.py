@@ -303,6 +303,19 @@ def test_a_checkpoints_lane_offers_its_cloud_session_instead_of_a_replay(tmp_pat
 
 
 @needs_node
+def test_a_full_stream_cloud_lane_offers_its_replay_and_its_cloud_session(tmp_path: Path) -> None:
+    cloud = {**GRADED["lanes"][0], "runner": "claude-cloud", "feed": "replay",
+             "agent_url": "https://claude.ai/code/session_1"}
+    unsafe = {**cloud, "lane_no": 2, "agent_url": "http://claude.ai/code/session_2"}
+    (strip,) = _qa_cell(tmp_path, {"/api/session": QA_SESSION, f"/api/qa/runs/{RUN_ID}": {
+        "status": 200, "body": {**GRADED, "lanes": [cloud, unsafe]}}})
+    replays = [f"{HASH}&qa={RUN_ID}&lane={n}" for n in (1, 2)]
+    assert [p for p in strip["pages"] if "&lane=" in p or "claude.ai" in p] == [
+        replays[0], cloud["agent_url"], replays[1]]
+    assert strip["view"].count("cloud session ↗") == 1
+
+
+@needs_node
 def test_an_all_verified_run_says_so_and_counts_criteria_not_run_live(tmp_path: Path) -> None:
     passed = {**GRADED, "verdict": "PASS",
               "scenarios": [{**s, "result": "verified"} for s in GRADED["scenarios"]]}
