@@ -105,3 +105,41 @@ def test_stack_launcher_only_narrows_pinned_start(tmp_path):
             "--no-install", "supabase", *args, "--exclude",
             "studio,postgres-meta,imgproxy,logflare,vector,supavisor",
         ]
+
+
+def test_isolated_images_are_pinned_and_scoped(tmp_path, monkeypatch):
+    import socket
+    launcher = (PILOT / "prove.sh").read_text()
+    assert launcher.index("export SUPABASE_INTERNAL_IMAGE_REGISTRY=ghcr.io") < launcher.index("prepare-images.sh")
+    assert launcher.index("prepare-images.sh") < launcher.index("scripts/check-local-crm.sh")
+    rows = [line.split() for line in (PILOT / "images.lock").read_text().splitlines()]
+    assert len(rows) == 8
+    assert {tag.split(":")[0] for tag, _ in rows} == {
+        "edge-runtime", "gotrue", "kong", "mailpit", "postgres", "postgrest", "realtime", "storage-api",
+    }
+    docker = tmp_path / "docker"
+    docker.write_text('#!/bin/sh\nif [ "$1" = info ]; then echo rootless; exit; fi\n'
+                      'echo "$@" >> "$HOME/calls"\n'
+                      'if [ -f "$HOME/fail" ]; then echo "rate limit PRIVATE" >&2; exit 1; fi\n')
+    docker.chmod(0o700)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    daemon = runtime / "docker.sock"
+    env = {"HOME": str(tmp_path), "PATH": f"{tmp_path}:/usr/bin:/bin", "DOCKER_HOST": f"unix://{daemon}",
+           "SUPABASE_INTERNAL_IMAGE_REGISTRY": "ghcr.io"}
+    with socket.socket(socket.AF_UNIX) as sock:
+        # A deep CI temp directory can exceed the Unix socket path limit.
+        monkeypatch.chdir(runtime)
+        sock.bind(daemon.name)
+        cmd = ["bash", PILOT / "prepare-images.sh"]
+        subprocess.run(cmd, env=env, check=True)
+        expected = []
+        for tag, digest in rows:
+            assert re.fullmatch(r"sha256:[a-f0-9]{64}", digest)
+            source = f"ghcr.io/supabase/{tag.split(':')[0]}@{digest}"
+            expected += [f"pull --platform linux/amd64 {source}", f"image tag {source} ghcr.io/supabase/{tag}"]
+        assert (tmp_path / "calls").read_text().splitlines() == expected
+        (tmp_path / "fail").touch()
+        failed = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        assert failed.returncode and "stack=rate-limit" in failed.stdout
+        assert "PRIVATE" not in failed.stdout + failed.stderr

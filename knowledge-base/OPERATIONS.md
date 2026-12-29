@@ -147,6 +147,13 @@ and teardown. Treat a missing final pass marker as unverified. Use the
 last stage and supervisor exit code to identify setup, boot, exercise
 or cleanup failures. No raw browser output belongs in the public log.
 
+The [image preparation step](../scripts/crm_pilot/prepare-images.sh)
+uses Supabase's public GitHub container registry, with Linux amd64
+manifest digests from [images.lock](../scripts/crm_pilot/images.lock).
+Keep the image set aligned with the pinned CRM Supabase CLI. A failed
+pull stops before creating the stack. Start and reset use the same
+registry and private daemon.
+
 The pilot uses a [narrow launch wrapper](../scripts/crm_pilot/bin/npx)
 for the pinned supervisor. It skips Studio, Postgres Meta, image processing,
 logging and pooling services. It retains Supabase health checks, Edge,
