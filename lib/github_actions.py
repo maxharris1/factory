@@ -638,6 +638,14 @@ class GitHubReviewActions:
             raise GitHubAdapterError("the compare response has no ahead_by count")
         return ahead
 
+    def protected_base_wait(self, ticket: TrackedTicket, *, base: str, head: str) -> str | None:
+        from lib.protected_base import blocker
+
+        def read(path: str) -> object:
+            return self._json(f"{_repo_path(ticket.repo)}/{path}", use_cache=False)
+
+        return blocker(read, _branch(base), _sha(head, "candidate"), ticket.factory.ci_required_checks)
+
     def base_moved(self, ticket: TrackedTicket, *, base: str, head: str) -> bool:
         base = quote(_branch(base), safe="/")
         endpoint = f"{_repo_path(ticket.repo)}/compare/{base}...{_sha(head, 'head')}?per_page=1"
