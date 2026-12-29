@@ -1,0 +1,50 @@
+name: Disposable CRM verification
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: crm-verification
+  cancel-in-progress: false
+
+jobs:
+  prove:
+    if: github.repository == 'maxharris1/factory' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Prepare a separate unprivileged account on this disposable VM
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_KIND" = github-hosted
+          command -v docker
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends uidmap slirp4netns fuse-overlayfs
+          command -v dockerd-rootless.sh || sudo apt-get install -y docker-ce-rootless-extras
+          command -v dockerd-rootless.sh
+          sudo useradd --user-group --create-home --shell /bin/bash crmproof
+          sudo install -m 700 -d -o crmproof -g crmproof /home/crmproof/runtime
+          node_bin=$(find "$RUNNER_TOOL_CACHE/node" -path '*/24.*/x64/bin/node' -type f | sort -V | tail -1)
+          test -x "$node_bin"
+          echo "NODE_BIN=$(dirname "$node_bin")" >> "$GITHUB_ENV"
+      - name: Check the pinned CRM build against private Docker
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_KIND" = github-hosted
+          # Public source only. Never expose the Actions workspace or job environment to the checkout.
+          cd /tmp
+          sudo -u crmproof env -i PATH="$NODE_BIN:/usr/local/bin:/usr/bin:/bin" \
+            HOME=/home/crmproof USER=crmproof XDG_RUNTIME_DIR=/home/crmproof/runtime \
+            GIT_TERMINAL_PROMPT=0 FACTORY_COMMIT="$GITHUB_SHA" bash -eu <<'PILOT'
+          umask 077
+          cd "$HOME"
+          git init -q factory
+          git -C factory fetch -q --depth=1 https://github.com/maxharris1/factory.git "$FACTORY_COMMIT"
+          git -C factory checkout -q FETCH_HEAD -- scripts/crm_pilot
+          bash factory/scripts/crm_pilot/prove.sh
+          PILOT
